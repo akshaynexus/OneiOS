@@ -1,0 +1,25 @@
+# Galaxy S24 FE host profile (SM-S721B, r12s, Exynos 2400e / s5e9945).
+# Based on the unprivileged One UI probe in docs/s24-fe.md. Runtime registration
+# is pending a rooted bring-up.
+
+[host]
+name = "galaxy-s24-fe"
+label = "Galaxy S24 FE (SM-S721B, s5e9945)"
+models = ["SM-S721B"]
+devices = ["r12s"]
+socs = ["s5e9945"]
+platforms = ["erd9945"]
+takeover = false
+
+[panel]
+fallback = "1080x2340@120"
+
+[cpu]
+topology = "exynos-10core"
+
+[memory]
+ram = "auto"
+
+[gpu]
+# The phone exposes Samsung sgpu. Its OneiOS renderer path needs a live test.
+backend = "2d"
