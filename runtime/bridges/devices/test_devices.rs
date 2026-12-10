@@ -536,7 +536,9 @@ fn net_device() {
     // A data frame that finds the ring empty waits for the guest's kick of the receive queue (2026-11-23): a buffer
     // posted once the wait has begun takes it; the receive function says whether the guest got the frame.
     let slot1 = g.slot(1);
-    let _ = virtio_net::take_ring_waits(); // nothing has waited yet: the counts below are this frame's alone
+    // Poll and reset this device's counters, not the last device opened by another test.
+    let counts = Arc::clone(&dev.lock().rx);
+    let _ = counts.take_waits();
     std::thread::scope(|s| {
         let rx = Arc::clone(&guest_rx);
         let data = seen;
@@ -544,7 +546,7 @@ fn net_device() {
         // The frame must be in its wait before the buffer goes up: a spawned thread on a loaded host can start
         // after a fixed sleep, take the buffer without ever waiting, and leave the longest wait below at 0.
         for _ in 0..100 {
-            if virtio_net::ring_waits().0 != 0 {
+            if counts.waited.load(std::sync::atomic::Ordering::Relaxed) != 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -558,7 +560,7 @@ fn net_device() {
     assert!(!guest_rx(&seen[..60]), "no buffer: dropped after the wait");
     assert!(t0.elapsed() >= Duration::from_millis(virtio_net::DATA_WAIT_MS - 2));
     // Other parallel fixtures create en0 too. Read statistics from the ring this test exercised.
-    let (waited, longest_us) = dev.lock().rx.take_waits();
+    let (waited, longest_us) = counts.take_waits();
     assert!(waited >= 2 && longest_us >= 3000, "{waited} {longest_us}");
     // A frame of the Wi-Fi station's own type (0x88b5) is not dropped at once: it waits for a buffer. One posted 10 ms
     // later takes it; with none, it is dropped after the wait (50 ms).

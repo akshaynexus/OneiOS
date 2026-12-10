@@ -249,13 +249,6 @@ pub fn take_ring_waits() -> (u64, u64) {
     counts.map_or((0, 0), |c| c.take_waits())
 }
 
-/// The same two counts without taking them: [`take_ring_waits`] resets them, and the net device's test waits with
-/// this until a frame's wait has begun before it returns a buffer to the ring.
-pub fn ring_waits() -> (u64, u64) {
-    let counts = LAST.lock().unwrap_or_else(PoisonError::into_inner).upgrade();
-    counts.map_or((0, 0), |c| (c.waited.load(Ordering::Relaxed), c.longest_us.load(Ordering::Relaxed)))
-}
-
 static LAST: Mutex<Weak<RxCounts>> = Mutex::new(Weak::new());
 
 #[cfg(test)]
