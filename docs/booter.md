@@ -2070,6 +2070,12 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   Estimate DRM presentation FPS from completions divided by that window, not from queued copies or successful
   commits. Only matching flip events or signalled out-fences are counted; timeout retirements, fence poll errors,
   SETCRTC and DIRTYFB provide no confirmed count. A fence/event is a driver signal, not an optical measurement.
+  For experiments on Qualcomm DRM, set `ONEIOS_DISPLAY_SCALE=1` in the xnuhost environment to let the atomic
+  primary plane scale an independently configured, smaller guest frame of the panel's exact aspect ratio
+  (for example, 720×1560 to 1080×2340). This does not select a smaller guest resolution or change the refresh
+  rate. With the flag unset or when the driver refuses the atomic setup, the normal centered frame is retained.
+  This option still copies pixels; experimental DMA-BUF scanout from guest pages is not included. The PR's
+  Samsung S25 test kernel rejected that import, and guest buffer ownership through KMS retirement was unverified.
   The commit p50/p95/max is the time in the unlocked KMS ioctl; flip/interval timing helps detect pacing stalls
   (interval p50/p95/p99). Also note that
   `gpu3d_kgsl/policy.rs` only widens the frame budget above `8333 us` (120 Hz) when the render interval exceeds
