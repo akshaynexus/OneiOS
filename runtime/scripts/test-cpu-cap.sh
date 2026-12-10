@@ -13,7 +13,7 @@ TEST_SH=${ONEIOS_TEST_SH:-/bin/sh}
 # map only this test process to an unprivileged uid in a user namespace (the host suite already requires userns).
 if [ "$(id -u)" = 0 ]; then
     command -v unshare >/dev/null 2>&1 || { echo "thermal-cap test: unshare is required to run safely as an unprivileged user" >&2; exit 1; }
-    exec unshare --user --map-user=65534 --map-group=65534 -- "$SELF"
+    exec unshare --user --map-user=65534 --map-group=65534 -- "$TEST_SH" "$SELF"
 fi
 
 TMP_CANDIDATE=${TMPDIR:-/tmp}
