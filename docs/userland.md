@@ -400,7 +400,13 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   `Sandbox: no system container path found for ID "com.apple.akd"` after akd starts [U].
 - **FairPlay's device root was the constant fallback** (`oneios-fairplay: FairPlayIOKit started in software (device
   root constant fallback (the Data store's node was not in the registry))`): fixed in hosted 0118's archive
-  (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid does not use this service.
+  (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid **does** use this service:
+  it opens FairPlayIOKit and calls selector **100** (`in=144 out=144`), and in a boot where the bridge answered
+  `0xe00002c7` the Anisette provisioning ended `-43004`. Since 2026-12-10 the bridge answers selector 100 with
+  the software device-identity certificate in the frame's payload (the same multiplexed RPC shape selector 21
+  stages), so provisioning can complete; the honest boundary (no content key, no SEP) is unchanged. What a
+  staged boot must show: `oneios-fairplay: selector 100 (provisioning (adid))` from `adid`, a `0x0` result, then
+  `ADIProvisioningEnd` without `failed`. Not yet phone-booted.
 
 **The profile.** Like a Hackintosh's SMBIOS: keys of the session config (`STAGE/config/xnuhost.conf`, docs/booter.md),
 each unset by default (then the tree is byte for byte the one of before, and so is MobileGestalt's cache identity),
@@ -414,7 +420,7 @@ checked by one rule for xnuhost and oneios-tool (`runtime/switches/src/identity.
 | `identity-model=` | 6-15 of A-Z 0-9 `/`, starts `M`, ends `/A`, one slash (e.g. `MXYZ3HN/A`) | root `model-number`, NUL-padded to 32 bytes | MobileGestalt `ModelNumber` and the region of `RegionInfo` (the two letters before `/A`); Settings > General > About "Model Number" |
 | `identity-ecid=` | hex, not 0 | `/chosen unique-chip-id` instead of the one kept with the Data store (`DATA/unique-chip-id`, which stays) | MobileGestalt `UniqueChipID` (adid), the UDID; the guest's MAC addresses follow it |
 | `identity-udid-version=` | `2` (or `off`) | `/product udid-version` | MobileGestalt `UniqueDeviceID` = `00008150-<ECID in 16 hex>` (adid; the `missing value for property udid-version` line goes away) |
-| `identity-production-fuses=` | `0\|1` (default `0`, opt-in `=1`; `=1` caused `Setup.app` "Unable to Activate" in `v0.1.62`/`v0.1.63`, issue #109, when `liboneios-activation.dylib` is not staged) | `/chosen` sets all five fuse keys (`certificate-production-status`, `effective-production-status-ap`, `certificate-security-mode`, `effective-security-mode-ap`, `effective-security-mode-sep`) to `1`, and root gets 32-byte NUL-padded `region-info` (`LL/A`) and `regulatory-model-number` (public model code, e.g. `A3257` for `iPhone18,2`, no personal serial/IMEI) | Opt-in global production-fused identity for Apple ID / App Store daemons; requires `liboneios-activation.dylib` staged in `/System/Library/Extensions/` (`oneios-tool build sapd`, docs/sapd.md) so `mobileactivationd` stays activated. Default `0` keeps dev fuses so `mobileactivationd` hactivates natively and skips `Setup.app` |
+| `identity-production-fuses=` | `auto\|0\|1` (default `auto`; legacy `yes\|true\|on\|no\|false\|off` also accepted) | `/chosen` sets all five fuse keys (`certificate-production-status`, `effective-production-status-ap`, `certificate-security-mode`, `effective-security-mode-ap`, `effective-security-mode-sep`) to `1`, and root gets 32-byte NUL-padded `region-info` (`LL/A`) and `regulatory-model-number` (public model code, e.g. `A3257` for `iPhone18,2`, no personal serial/IMEI) | Guarded production-fused identity for Apple ID / App Store daemons (`docs/sapd.md`): `auto` enables production fuses **only** when all four safety gates pass — `sheng-gpu-addon=0` is not set, `oneios-appleid-compat=0` is not set, the kernel supports hosted 0124 (`oneios-appleid-compat`), and the loaded boot addon carries a non-empty `addons/liboneios-activation.dylib` — otherwise it stays dev-fused (`0`) so `mobileactivationd` hactivates natively and never traps `Setup.app` in `"Unable to Activate"` (issue #109). `0` forces dev fuses; `1` forces production fuses (with a `WARNING` log when any gate is unmet). Proof (`xnuhost.log`): `identity: production-fuses=<auto\|0\|1> -> <0\|1> (<reason>)` |
 
 Each value is `off` or unset for "as before". The whole tree changes MobileGestalt's cache identity (`/chosen
 oneios-identity`, hosted 0084 drops the cache once); `/baseband` is hashed only when present. A serial, MLB or model
@@ -592,8 +598,10 @@ What xnuhost gives a 20F66 image set now (the runtime alone, no image remake; `r
 `/product product-id` = the iPhone X's (`fd079b298144a7deb4d7c87fef3eb474d8f0e7eb`, from `DeviceTree.d22ap` of the
 same restore file, `oneios-tool remotezip get` + `image im4p` + `xnuloader-inspect adt`; entry 36 of the table),
 `/product product-description` = `product-name` = "OneiOS guest" (ours), and the root's `serial-number` for the
-made-up serial `ONEIOS16A56` (never an Apple serial; since 2026-12-05 the plain text NUL-padded to 32 bytes, as ARM
-XNU's `IOPlatformExpertDevice::configureDefaults` reads it: the Mac layout written before showed `A56`, section 4c). The root's `model` (iPhone18,2) and `target-type` (V54) stay as they are, so the jetsam
+made-up serial `ONEIOS16A56` (never an Apple serial; the default, and what the A56 shows; the Galaxy A55's host row
+sets `ios16-serial=ONEIOS16A55`, so its About shows that; 8 to 20 characters of A-Z and 0-9, the plain text NUL-padded to
+32 bytes as ARM XNU's `IOPlatformExpertDevice::configureDefaults` reads it: the Mac layout written before showed
+`A56`, section 4c). The root's `model` (iPhone18,2) and `target-type` (V54) stay as they are, so the jetsam
 properties and every per-board table follow what they followed before; whether 16.5 wants D22's there too is open.
 The tree changes, so `/chosen oneios-identity` changes and MobileGestalt's cache is made again once (hosted 0084).
 iOS 27 (any other build) without an identity tree: since 2026-12-06 the iPhone18,2's `product-id`

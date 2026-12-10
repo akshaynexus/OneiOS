@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 10] = [
+static TABLE: [HostDevice; 12] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -223,6 +223,9 @@ static TABLE: [HostDevice; 10] = [
     // Bluetooth HAL (HIDL or AIDL) and bridge node names are [U], as for the S25 Ultra. The SoC rule as the S25 Ultra's
     // [I] (same SM8750): the thresholds come from this phone's own trips, read at the bridge's start and logged
     // ("thermal: the SoC rule: ... the kernel's trips: ..."), never under 95/105 C.
+    // Issue #149 / initialfox PR #151: on SM-S931B, the deadline/shorter hold and unchanged One UI CPU ceilings
+    // lowered heat at the same workload. Apply the early skin/CPU clamp to this row only; keep resolution,
+    // vendor protections and the switch/return policy unchanged. GPU startup and the reset are not verified fixed.
     HostDevice {
         name: "galaxy-s25",
         label: "Galaxy S25 (SM-S931, SM8750)",
@@ -245,7 +248,7 @@ static TABLE: [HostDevice; 10] = [
             "clocks-top=oneui",
             "gpu-level=deadline",
             "gpu-anim-hold-ms=400",
-            "cpu-ui-hold-ms=250",
+            "cpu-ui-hold-ms=100",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=320",
@@ -321,6 +324,15 @@ static TABLE: [HostDevice; 10] = [
     // not a default here: session-mode=takeover turns it on (xnuhost's config), session-mode=hosted keeps it off on every
     // phone. The native-touchscreen priority (xnuhost's input::accept_touch) and the cpu-hw-trip-* exclusion (thermal)
     // already apply on every phone.
+    // hz=60 and clocks-top=oneui [F YMGPwcca/OneiOS integration/sm8850-upstream, deploy/sm8850-upstream/README.md,
+    // SM-S948B S948BXXS4BZIG, 2026-12-07; not booted with this row]: the fork's physical sessions of upstream's runtime
+    // run the guest at hz=60 (its session.conf) with One UI's CPU ceilings kept through the takeover (2ced4b8a).
+    // Session 27060: guest ready, two 1440x3120 scanouts, and its thermal guard still returned at a 91.1 C CPU zone
+    // (cpu-1-1-1) with the stock ceilings; at 80% of them the guest ran 155.4 s to a normal in-place return (13584);
+    // Metal ran in 22370 (26.6-31.2 guest frames/s at 1440x3120 @3x). The hardware tops (clocks-top=hardware: the
+    // switch lifts One UI's caps) would run this phone hotter than any session it has had. hz=120 or
+    // clocks-top=hardware in xnuhost.conf take them back. The fork's 80% ceiling has no key here (clocks-top=oneui
+    // keeps One UI's, never under 60% of the top).
     HostDevice {
         name: "galaxy-s26-ultra",
         label: "Galaxy S26 Ultra (SM-S948, SM8850)",
@@ -332,13 +344,17 @@ static TABLE: [HostDevice; 10] = [
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
-            "gpu-level=hold",
+            "gpu-level=deadline",
+            "s26-gpu-refresh-budget=1",
+            "s26-gpu-blob-prep=1",
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
+            "hz=60",
+            "clocks-top=oneui",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &[
@@ -457,6 +473,50 @@ static TABLE: [HostDevice; 10] = [
         env: NONE,
         takeover: false,
     },
+    // Galaxy A55 5G (SM-A556, a55x, Exynos 1480), docs/a55.md, profiles/host-galaxy-a55-s5e8845.toml. [F] the phone's
+    // own kernel (6.1.162-android14-11, read in a chroot on 2026-12-05): /sys/devices/soc0/machine "Samsung A55X MEA
+    // OPEN board based on S5E8845", the device tree's compatible samsung,s5e8845; the OneOS profile's probe of
+    // 2026-11-08 (SM-A556B, a55x, s5e8845, one 1080x2340 panel on port 131, density 450, backlight panel max 761,
+    // sec_touchscreen, composer3). [F] the DRM facts: /dev/dri/renderD128 reports the amdgpu UAPI, version 3.42.0,
+    // device 0x73a0, family 147 (AMDGPU_FAMILY_XCLIPSE), 2 CUs, 1 shader engine; /dev/udmabuf 64 MiB / 1024 runs.
+    // The panel: the DRM connector's modes 1080x2340@120/60 [F]. No KGSL (Xclipse 530 on sgpu/amdgpu).
+    // gpu=2d [I] (2026-12-05, the first path): the 3D renderer is the A56's Xclipse 540 (GFX11) plug-in, untested on
+    // this older GFX10.3 part, so the first A55 boot composites on the CPU. gpu=auto (or the image's xnuhost.conf)
+    // can try the renderer later, once a phone has run its self-test.
+    // The guest frame 720x1560 @2x at 60 Hz [I]: the A56's (the same 360x780 points as 1080x2340 @3x, 2.25x fewer
+    // pixels for the CPU compositor; the display helper scales it to the panel). return-graceful-ms=4000 [I] (the
+    // same hosted kernel 0106 window as the A56's); astc=0 (as the A56: ASTC was measured on an Adreno phone only).
+    // ios16-serial=ONEIOS16A55: iOS 16.5's About shows this phone's serial, not the A56's ONEIOS16A56 (the default;
+    // made up either way, never an Apple serial).
+    // ram-heap=1 [F] (2026-12-06): the phone's sgpu calls dma_buf->ops->get_flags on every PRIME import
+    // (amdgpu_dma_buf.c:361), which a udmabuf lacks (oops at NULL-4, docs/a55.md); the guest's RAM is 4 MiB dma-bufs of
+    // /dev/dma_heap/system instead, which have the op (4 MiB: measured 2026-12-08, a late chunk's page map 5.2 us
+    // against 11.4 us at 16 MiB).
+    // Haptics: sec_vibrator_inputff is an evdev force-feedback device [F], so the default evdev search stays and the
+    // A56's treble haptics is not set. Touch, battery and thermal node names [U]: samsung stays. ARMv8.2 with no PAC
+    // [F] (cpuinfo has no paca/pacg), so non-pac-emu=auto turns on.
+    HostDevice {
+        name: "galaxy-a55",
+        label: "Galaxy A55 (SM-A556, Exynos 1480)",
+        models: &["SM-A556"],
+        devices: &["a55x"],
+        socs: &["s5e8845"],
+        platforms: &["s5e8845"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "ios16-serial=ONEIOS16A55",
+            "ram-heap=1",
+        ],
+        env: NONE,
+        takeover: false,
+    },
     // Xiaomi Mi A3 (laurel_sprout, SM6125 / Snapdragon 665 / Trinket; docs/laurel-sprout.md,
     // profiles/host-xiaomi-mi-a3-sm6125.toml). [F] Mi A3, laurel_sprout, SM6125/Trinket, platform trinket
     // (akshaynexus/iOSPlus10 laurel-sprout b2ffcac): 4x Kryo 260 Gold (0x51AF8002) + 4x Kryo 260 Silver (0x51AF8014),
@@ -503,6 +563,35 @@ static TABLE: [HostDevice; 10] = [
             "sensors-hz=25",
         ],
         env: &["ONEIOS_BRIGHT_MAX=2047"],
+        takeover: false,
+    },
+    // Galaxy Z Flip6, docs/flip6.md, profiles/host-galaxy-flip6-sm8650.toml. [F] SM-F741*, b6q, SM8650,
+    // platform pineapple (probe on the owner's SM-F741B, 2026-12-08: F741BXXU4EZJC, Android 17 One UI 9,
+    // kernel 6.1.162-android14-11 — the same kernel build as the S24 Ultra's record; root KernelSU).
+    // panel-fallback=1080x2640@120 [F]: the main panel (DRM DSI-1) is 1080x2640 command mode at
+    // 120/96/60/48/30/24/10 Hz; the cover panel (DSI-2, 720x748@60) is not a target. GPU: Adreno 750 v2
+    // (/dev/kgsl-3d0, /dev/udmabuf present, CONFIG_UDMABUF=y), the same drm2kgsl path as the S24 Ultra.
+    // CPU: Cortex-X4 x1 / A720 x5 / A520 x2 (the SM8650 topology), hardware PAC, so `non-pac-emu` stays off.
+    // Input [F]: sec_touchscreen (main), sec_touchscreen2 (cover), a "flip" lid switch; the touch bridge
+    // must take the main panel's device — which one it picks is [U] until a phone run.
+    // Not set (all [U]): session-mode=takeover (first port: hosted only, takeover: false), encoder,
+    // a backlight cap (panel0-backlight max 12750 [F], no cap assumed), the thermal trips.
+    // This row sits before galaxy-s23 on purpose: the S23 must stay the last row
+    // (tools/oneios-tool devices.rs, the_manifest_lists_every_host_row).
+    HostDevice {
+        name: "galaxy-flip6",
+        label: "Galaxy Z Flip6 (SM-F741, SM8650)",
+        models: &["SM-F741"],
+        devices: &["b6q"],
+        socs: &["SM8650"],
+        platforms: &["pineapple"],
+        config: &[
+            "panel-fallback=1080x2640@120",
+            "hw-backend-fallback=1",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
     // Galaxy S23 (base), docs/s23.md, profiles/host-galaxy-s23-sm8550.toml. [F] SM-S911*, dm1q, SM8550, platform

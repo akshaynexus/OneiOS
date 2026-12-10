@@ -285,6 +285,120 @@ named!(
     NonPacEmu { Auto = "auto", Off = "0", On = "1" }
 );
 
+/// identity-production-fuses=: auto (default: enable production fuses only when the loaded boot addon carries
+/// `addons/liboneios-activation.dylib`, the kernel supports hosted 0124 `oneios-appleid-compat`, and neither
+/// `sheng-gpu-addon=0` nor `oneios-appleid-compat=0` disables it; otherwise stay dev-fused so `mobileactivationd`
+/// hactivates natively without trapping Setup.app, issue #109) | 0 (always dev-fused) | 1 (force production fuses
+/// even without the shim). Legacy boolean spellings (`no`/`false`/`off`, `yes`/`true`/`on`) are also accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProductionFusesMode {
+    Auto,
+    Off,
+    On,
+}
+
+impl ProductionFusesMode {
+    pub const ALL: &'static [ProductionFusesMode] = &[Self::Auto, Self::Off, Self::On];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "0",
+            Self::On => "1",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "0" | "no" | "false" | "off" => Some(Self::Off),
+            "1" | "yes" | "true" | "on" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ProductionFusesMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome of resolving `identity-production-fuses` against the loaded boot addon, kernel image, and guest boot-args.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductionFusesDecision {
+    pub enabled: bool,
+    pub reason: &'static str,
+    pub missing_shim_warning: bool,
+}
+
+/// Whether the last whitespace-delimited `<key>=<value>` token in `boot_args` sets `<key>` to `0`.
+fn boot_arg_is_zero(boot_args: &str, key: &str) -> bool {
+    boot_args
+        .split_whitespace()
+        .filter_map(|tok| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
+        .next_back()
+        == Some("0")
+}
+
+/// Resolve whether the device tree should advertise production fuses (`/chosen` production/security-mode keys +
+/// root `region-info` and `regulatory-model-number`).
+///
+/// Under [`ProductionFusesMode::Auto`], production fuses activate only when all four safety gates hold:
+/// 1. `sheng-gpu-addon=0` is not set (so hosted 0031 mounts the boot addon into `/System/Library/Extensions/`),
+/// 2. `oneios-appleid-compat=0` is not set (so hosted 0124 injects `liboneios-activation.dylib` into `mobileactivationd`),
+/// 3. the kernel collection supports hosted 0124 (`oneios-appleid-compat` present), and
+/// 4. the loaded boot addon carries a non-empty `addons/liboneios-activation.dylib`.
+///
+/// Otherwise `Auto` stays dev-fused (`enabled = false`) so `mobileactivationd` hactivates natively without trapping
+/// `Setup.app` in "Unable to Activate" (issue #109).
+pub fn resolve_production_fuses(
+    mode: ProductionFusesMode,
+    addon_has_activation: bool,
+    kernel_supports_compat: bool,
+    boot_args: &str,
+) -> ProductionFusesDecision {
+    if mode == ProductionFusesMode::Off {
+        return ProductionFusesDecision {
+            enabled: false,
+            reason: "identity-production-fuses=0 (dev fuses)",
+            missing_shim_warning: false,
+        };
+    }
+    let sheng_off = boot_arg_is_zero(boot_args, "sheng-gpu-addon");
+    let compat_off = boot_arg_is_zero(boot_args, "oneios-appleid-compat");
+    let missing_reason = if sheng_off {
+        Some("sheng-gpu-addon=0 disables boot addon mount")
+    } else if compat_off {
+        Some("oneios-appleid-compat=0 disables liboneios-activation.dylib injection")
+    } else if !kernel_supports_compat {
+        Some("kernel predates 0124 oneios-appleid-compat injection")
+    } else if !addon_has_activation {
+        Some("addons/liboneios-activation.dylib absent from boot addon")
+    } else {
+        None
+    };
+    match mode {
+        ProductionFusesMode::Off => unreachable!(),
+        ProductionFusesMode::Auto => match missing_reason {
+            Some(reason) => ProductionFusesDecision { enabled: false, reason, missing_shim_warning: false },
+            None => ProductionFusesDecision {
+                enabled: true,
+                reason: "addons/liboneios-activation.dylib present in boot addon and kernel supports oneios-appleid-compat",
+                missing_shim_warning: false,
+            },
+        },
+        ProductionFusesMode::On => match missing_reason {
+            Some(reason) => ProductionFusesDecision { enabled: true, reason, missing_shim_warning: true },
+            None => ProductionFusesDecision {
+                enabled: true,
+                reason: "identity-production-fuses=1 (addons/liboneios-activation.dylib present and kernel supports oneios-appleid-compat)",
+                missing_shim_warning: false,
+            },
+        },
+    }
+}
+
 impl DisplayFormat {
     /// include/xnuhost/pixels.h's XH_PIXELS_*.
     pub fn pixels(self) -> u32 {
@@ -508,6 +622,7 @@ const GIVEN_KEYS: &[&str] = &[
     "ram-session-reserve",
     "ram-fit",
     "ram-huge",
+    "ram-heap",
     "ram-gpu-reserve",
     "ram-pagetable-percent",
     "ram-hold-percent",
@@ -525,8 +640,10 @@ const GIVEN_KEYS: &[&str] = &[
     "corner-radius",
     "artwork-subtype",
     "ios16-fixup",
+    "ios16-serial",
     "display-direct",
     "touch-exclusive",
+    "touch-wake-gesture",
     "session-mode",
     "takeover-stops",
     "takeover-reclaim",
@@ -536,6 +653,7 @@ const GIVEN_KEYS: &[&str] = &[
     "pen-mirror",
     "sensors",
     "sensors-hz",
+    "s24-motion-coalesce",
     "sensors-light",
     "product-id",
     "memory-class",
@@ -565,6 +683,7 @@ const GIVEN_KEYS: &[&str] = &[
     "cpu-pin-core-ctl",
     "wifi-cell-if-no-wifi",
     "cell-iradio",
+    "native-cellular",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -593,6 +712,10 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-kgsl-ui-rb",
     "gpu-off-level",
     "gpu-anim-hold-ms",
+    "s26-gpu-refresh-budget",
+    "s26-gpu-blob-prep",
+    "gpu-frame-offload",
+    "task-trim-pacing",
     "cpu-ui-hold-ms",
     "frame-gap-probe",
     "stop-loop",
@@ -674,6 +797,10 @@ pub struct Config {
     pub ram_fit_on: bool,
     /// ram-huge=0|1 (1): 2 MiB host pages for the RAM where the host allows them (fix-ram-hugepages)
     pub ram_huge: bool,
+    /// ram-heap=0|1 (0): the RAM is 4 MiB dma-bufs from /dev/dma_heap/system (the Galaxy A55: its amdgpu calls the
+    /// dma-buf ops' get_flags on an import, which a udmabuf has not). Their pages are allocated, not prefaulted, locked
+    /// or given back, and their size is fixed at the start.
+    pub ram_heap: bool,
     /// ram-gpu-reserve=SIZE (256 MiB): KGSL's own memory and the GPU's host buffers
     pub ram_gpu_reserve: u64,
     /// ram-pagetable-percent=N (0): page tables, % of the guest's RAM, on top of ram-task-cost
@@ -736,6 +863,10 @@ pub struct Config {
     pub artwork_subtype: u32,
     /// the iOS 16.5 (20F66) text fixups (ios16_fixups: CoreImage's OpenGL ES fallback answers no context): on by default
     pub ios16_fixup: bool,
+    /// ios16-serial=: the serial number an iOS 16.5 guest shows (Settings > General > About), 8 to 20 characters of
+    /// A-Z and 0-9; ONEIOS16A56 (IOS16_SERIAL) unless a host row or the configuration names another (the Galaxy A55's
+    /// row: ONEIOS16A55).
+    pub ios16_serial: String,
     pub text_fixups: TextFixups,
     /// read /dev/input
     pub input: bool,
@@ -746,6 +877,8 @@ pub struct Config {
     /// it on (the side keys still read, never grabbed). Whether it was given: given("touch-exclusive") (session-mode=
     /// takeover then keeps that value)
     pub touch_exclusive: bool,
+    /// Forward a supported native touchscreen wake event in Takeover (default on).
+    pub touch_wake_gesture: bool,
     /// session-mode=hosted (default: the session as before, byte for byte) or takeover (the opt-in Android takeover,
     /// docs/booter.md 2.9d: the host table must allow it, mode=takeover); given("session-mode"): the command line wins
     /// over the image set's
@@ -774,6 +907,8 @@ pub struct Config {
     pub sensors: Sensors,
     /// sensors-hz=N (5..200, default 50): the accelerometer's and gyroscope's rate (the magnetometer's at most 25)
     pub sensors_hz: u32,
+    /// Rollback for cadence-limited delivery on positively identified SM-S928B / SM-S928U.
+    s24_motion_coalesce: bool,
     /// sensors-light=N: the hub's Nth ambient_light sensor; unset (auto): the first that does not say "rear"
     pub sensors_light: Option<u32>,
     /// product-id=auto|off (auto): /product product-id of an iOS 27 set without an identity tree: the iPhone18,2's
@@ -836,6 +971,8 @@ pub struct Config {
     pub wifi_cell_if_no_wifi: Option<bool>,
     /// cell-iradio=0|1: in wifi=cell, xnuhost becomes rild's IRadio client for the SIM's slot (None: ONEIOS_CELL_IRADIO).
     pub cell_iradio: Option<bool>,
+    /// None selects native radio automatically on supported Takeover sessions; false keeps the legacy path.
+    pub native_cellular: Option<bool>,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -863,11 +1000,11 @@ pub struct Config {
     pub identity_model: Option<String>,
     /// identity-udid-version: /product udid-version (2: UniqueDeviceID is CHIPID-ECID, as on the iPhone18,2)
     pub identity_udid_version: Option<u32>,
-    /// identity-production-fuses=0|1 (default 0): opt-in production-fused DT properties in `/chosen` and
-    /// root `region-info`/`regulatory-model-number` (requires `liboneios-activation.dylib` staged in the guest addon
-    /// alongside `oneios-appleid-compat=1`; without that dylib, production fuses break native hactivation and trap
-    /// Setup.app in "Unable to Activate", issue #109).
-    pub identity_production_fuses: bool,
+    /// identity-production-fuses=auto|0|1 (default auto): production-fused DT properties in `/chosen` and
+    /// root `region-info`/`regulatory-model-number`. `auto` enables them only when `addons/liboneios-activation.dylib`
+    /// is present in the loaded boot addon, the kernel supports `oneios-appleid-compat`, and neither
+    /// `sheng-gpu-addon=0` nor `oneios-appleid-compat=0` disables it (issue #109).
+    pub identity_production_fuses: ProductionFusesMode,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -908,6 +1045,12 @@ pub struct Config {
     /// foreground app launches (`Class::Front`) so app open/close animations do not step down `Top -> Mid -> Governor`
     /// after a launch-fault stall (2026-12-03 FPS-reality audit: `addon24446` logged `up +87/down +85`, `over budget +257`).
     pub gpu_anim_hold_ms: u32,
+    pub s26_gpu_refresh_budget: bool,
+    pub s26_gpu_blob_prep: bool,
+    /// Frame transfers outside the virtio-GPU core lock, scoped to a confirmed S25 Ultra model.
+    pub gpu_frame_offload: bool,
+    /// Paced task trimming under ordinary pressure, scoped to a confirmed S25 Ultra model.
+    pub task_trim_pacing: bool,
     /// cpu-ui-hold-ms (0, off): keeps the clamp of the last interactive turn for this many milliseconds
     /// at idle entry under uclamp-rule=work.
     pub cpu_ui_hold_ms: u32,
@@ -963,6 +1106,11 @@ pub struct Config {
     pub host_root: String,
     pub host: Option<Host>,
     pub host_line: String,
+    // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
+    confirmed_s24_ultra_b: bool,
+    native_touch_wake_host: bool,
+    s24_motion_coalesce_host: bool,
+    s25_plus_gpsd_loop_host: bool,
     /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
     /// instead of refusing to boot the image.
     pub conf_warnings: Vec<String>,
@@ -1048,9 +1196,9 @@ impl Config {
             (None, _) => "unset (MobileGestalt's own)".to_owned(),
         };
         let model = self.identity_model.as_deref().unwrap_or("unset");
-        let fuses = if self.identity_production_fuses { ", production-fuses 1" } else { "" };
+        let fuses = self.identity_production_fuses.as_str();
         format!(
-            "identity: profile serial {}, mlb {}, imei {}, model {model}, ecid {ecid}, udid-version {udid}{fuses}",
+            "identity: profile serial {}, mlb {}, imei {}, model {model}, ecid {ecid}, udid-version {udid}, production-fuses {fuses}",
             text(&self.identity_serial),
             text(&self.identity_mlb),
             text(&self.identity_imei)
@@ -1061,6 +1209,12 @@ impl Config {
 /// One of a setting's names.
 fn named<T>(parsed: Option<T>) -> Result<T, BadSetting> {
     parsed.ok_or(BadSetting)
+}
+
+/// ios16-serial=: 8 to 20 characters of A-Z and 0-9, the loader's serial_number_property rule (the plain text,
+/// NUL-padded to 32 bytes).
+fn ios16_serial_ok(value: &str) -> bool {
+    xnuloader::machine::serial_number_property(value).is_some()
 }
 
 /// memory-class=: exact match against the catalog's choice list (off, auto, or a CoreUI class ID).
@@ -1201,6 +1355,7 @@ impl Config {
             ram_unlock_below: RAM_UNLOCK_BELOW,
             ram_fit_on: true,
             ram_huge: true,
+            ram_heap: false,
             ram_gpu_reserve: RAM_GPU_RESERVE,
             ram_pagetable_percent: RAM_PAGETABLE_PERCENT,
             ram_hold_percent: RAM_HOLD_PERCENT,
@@ -1232,10 +1387,12 @@ impl Config {
             corner_radius: 0,
             artwork_subtype: 0,
             ios16_fixup: true,
+            ios16_serial: IOS16_SERIAL.to_owned(),
             text_fixups: TextFixups::default(),
             input: true,
             display_direct: true,
             touch_exclusive: false, // the touchscreen grab: a bench preview, or session-mode=takeover (which turns it on)
+            touch_wake_gesture: true,
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
             takeover_reclaim: true,
@@ -1276,6 +1433,7 @@ impl Config {
             cpu_pin_core_ctl: None,
             wifi_cell_if_no_wifi: None,
             cell_iradio: None,
+            native_cellular: None,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1290,7 +1448,7 @@ impl Config {
             identity_ecid: None,
             identity_model: None,
             identity_udid_version: None,
-            identity_production_fuses: false,
+            identity_production_fuses: ProductionFusesMode::Auto,
             astc: true,
             display_resolution: DisplayResolution::Auto,
             display_hz: DisplayHz::Auto,
@@ -1304,6 +1462,10 @@ impl Config {
             gpu_kgsl_ui_rb: false,
             gpu_off_level: true,
             gpu_anim_hold_ms: 0,
+            s26_gpu_refresh_budget: false,
+            s26_gpu_blob_prep: false,
+            gpu_frame_offload: false,
+            task_trim_pacing: false,
             cpu_ui_hold_ms: 0,
             frame_gap_probe: false,
             stop_loop: StopLoop::Wait,
@@ -1329,6 +1491,11 @@ impl Config {
             host_root: String::new(),
             host: None,
             host_line: String::new(),
+            confirmed_s24_ultra_b: false,
+            native_touch_wake_host: false,
+            s24_motion_coalesce_host: false,
+            s24_motion_coalesce: true,
+            s25_plus_gpsd_loop_host: false,
             conf_warnings: Vec::new(),
         }
     }
@@ -1425,6 +1592,7 @@ impl Config {
             "ram-session-reserve" => self.ram_session_reserve = headroom_size(value)?,
             "ram-fit" => self.ram_fit_on = flag(value)?,
             "ram-huge" => self.ram_huge = flag(value)?,
+            "ram-heap" => self.ram_heap = flag(value)?,
             "ram-gpu-reserve" => self.ram_gpu_reserve = headroom_size(value)?,
             "ram-pagetable-percent" => self.ram_pagetable_percent = number(value, 0, 50)?,
             "ram-hold-percent" => self.ram_hold_percent = number(value, 0, 50)?,
@@ -1466,6 +1634,10 @@ impl Config {
                 self.artwork_subtype = subtype;
             }
             "ios16-fixup" => self.ios16_fixup = flag(value)?,
+            "ios16-serial" => {
+                fmt_ok(ios16_serial_ok(value))?;
+                self.ios16_serial = value.to_owned();
+            }
             "text-fixup" => {
                 // FILE,OFFSET,ORIGINAL,REPLACEMENT in hex, as UniXNU's [payload] text_fixups (the kernel checks them again)
                 let commas = value.bytes().filter(|&b| b == b',').count();
@@ -1475,6 +1647,7 @@ impl Config {
             "input" => self.input = flag(value)?,
             "display-direct" => self.display_direct = flag(value)?,
             "touch-exclusive" => self.touch_exclusive = flag(value)?,
+            "touch-wake-gesture" => self.touch_wake_gesture = flag(value)?,
             // hosted (the default) or takeover (docs/booter.md 2.9d): the finish checks the host table and the mode
             "session-mode" => self.session_mode = named(SessionMode::parse(value))?,
             // the switch's stop list in session-mode=takeover: checked here, done by the switch
@@ -1492,6 +1665,7 @@ impl Config {
             "pen-mirror" => self.pen_mirror = flag(value)?,
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
+            "s24-motion-coalesce" => self.s24_motion_coalesce = flag(value)?,
             "sensors-light" => {
                 self.sensors_light = if value == "auto" { None } else { Some(number(value, 0, 7)?) };
             }
@@ -1540,6 +1714,7 @@ impl Config {
             "cpu-pin-core-ctl" => self.cpu_pin_core_ctl = Some(flag(value)?),
             "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
+            "native-cellular" => self.native_cellular = Some(flag(value)?),
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -1566,7 +1741,9 @@ impl Config {
                 self.identity_udid_version =
                     if value == "off" { None } else { Some(named(identity::parse_udid_version(value))?) };
             }
-            "identity-production-fuses" => self.identity_production_fuses = flag(value)?,
+            "identity-production-fuses" => {
+                self.identity_production_fuses = named(ProductionFusesMode::parse(value))?;
+            }
             "astc" => self.astc = flag(value)?,
             "display-resolution" => self.display_resolution = named(DisplayResolution::parse(value))?,
             "display-hz" => self.display_hz = named(DisplayHz::parse(value))?,
@@ -1598,6 +1775,10 @@ impl Config {
             "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = flag(value)?,
             "gpu-off-level" => self.gpu_off_level = flag(value)?,
             "gpu-anim-hold-ms" => self.gpu_anim_hold_ms = number(value, 0, 10_000)?,
+            "s26-gpu-refresh-budget" => self.s26_gpu_refresh_budget = flag(value)?,
+            "s26-gpu-blob-prep" => self.s26_gpu_blob_prep = flag(value)?,
+            "gpu-frame-offload" => self.gpu_frame_offload = flag(value)?,
+            "task-trim-pacing" => self.task_trim_pacing = flag(value)?,
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms = number(value, 0, 10_000)?,
             "frame-gap-probe" => self.frame_gap_probe = flag(value)?,
             "stop-loop" => self.stop_loop = named(StopLoop::parse(value))?,
@@ -1837,6 +2018,7 @@ impl Config {
         // sensors=, sensors-hz=, sensors-light= of the image set: how a phone session turns the sensor hub off (sensors=off) or to ssc.
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
+        take!(self, image, "s24-motion-coalesce", s24_motion_coalesce);
         take!(self, image, "sensors-light", sensors_light);
         take!(self, image, "product-id", product_id);
         take!(self, image, "memory-class", memory_class);
@@ -1874,6 +2056,7 @@ impl Config {
             self.display = image.display;
         }
         take!(self, image, "touch-exclusive", touch_exclusive);
+        take!(self, image, "touch-wake-gesture", touch_wake_gesture);
         // session-mode= of the image set / session config when the command line has none.
         take!(self, image, "session-mode", session_mode);
         if self.selftest {
@@ -1978,6 +2161,22 @@ impl Config {
         take!(self, image, "gpu-kgsl-ui-rb", gpu_kgsl_ui_rb);
         take!(self, image, "gpu-off-level", gpu_off_level);
         take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
+        take!(self, image, "s26-gpu-refresh-budget", s26_gpu_refresh_budget);
+        take!(self, image, "s26-gpu-blob-prep", s26_gpu_blob_prep);
+        take!(self, image, "gpu-frame-offload", gpu_frame_offload);
+        take!(self, image, "task-trim-pacing", task_trim_pacing);
+        // These experiments are S25 Ultra only. A SoC/platform match (or a forced row with a different model)
+        // cannot opt in another phone. Explicit zero wins, including from an existing configuration.
+        self.gpu_frame_offload = device.gpu_frame_offload
+            && ((!self.given("gpu-frame-offload") && !image.given("gpu-frame-offload")) || self.gpu_frame_offload);
+        self.task_trim_pacing = device.task_trim_pacing
+            && ((!self.given("task-trim-pacing") && !image.given("task-trim-pacing")) || self.task_trim_pacing);
+        if !self.given("s26-gpu-refresh-budget") && !image.given("s26-gpu-refresh-budget") {
+            self.s26_gpu_refresh_budget = device.s26_gpu_refresh_budget;
+        }
+        if !self.given("s26-gpu-blob-prep") && !image.given("s26-gpu-blob-prep") {
+            self.s26_gpu_blob_prep = device.s26_gpu_blob_prep;
+        }
         if !self.given("gpu-anim-hold-ms") && !image.given("gpu-anim-hold-ms") && device.given("gpu-anim-hold-ms") {
             self.gpu_anim_hold_ms = device.gpu_anim_hold_ms;
         }
@@ -2040,6 +2239,7 @@ impl Config {
             self.wifi_cell_if_no_wifi = device.wifi_cell_if_no_wifi;
         }
         take!(self, image, "cell-iradio", cell_iradio);
+        take!(self, image, "native-cellular", native_cellular);
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
         }
@@ -2087,16 +2287,16 @@ impl Config {
         take!(self, image, "scale", scale);
         // The host phone's guest frame (width, height and its UI scale, taken as one): only where neither the command line
         // nor the image set gives a width or a height. Its scale then wins over the image set's, which is the scale of the
-        // panel-sized frame roottweak made the image for, but not over the command line's. The galaxy-a56 row: 720x1560 @2x,
+        // panel-sized frame roottweak made the image for, but not over the command line's. The galaxy-a56/a55 rows: 720x1560 @2x,
         // the fork's A56 frame since 2026-11-22 (Musicalista/OneiOS-A56 c83b9ca: the same 360x780 points as 1080x2340 @3x,
         // 2.25x fewer pixels for the CPU compositor; the display helper scales it to the panel).
-        // return-graceful-ms: the command line's, else the image set's (finish_ram), else the host phone's (galaxy-a56: 4000,
+        // return-graceful-ms: the command line's, else the image set's (finish_ram), else the host phone's (galaxy-a56/a55: 4000,
         // in which kernel 0106 sends logd SIGTERM so iOS's log reaches the Data store).
         if !self.given("return-graceful-ms") && !image.given("return-graceful-ms") && device.given("return-graceful-ms")
         {
             self.return_graceful_ms = device.return_graceful_ms;
         }
-        // astc: the command line's, else the image set's (the take below), else the host phone's (galaxy-a56: 0, its GPU
+        // astc: the command line's, else the image set's (the take below), else the host phone's (galaxy-a56/a55: 0, its GPU
         // is not the Adreno this was measured on).
         if !self.given("astc") && !image.given("astc") && device.given("astc") {
             self.astc = device.astc;
@@ -2165,6 +2365,10 @@ impl Config {
             }
         }
         take!(self, image, "ios16-fixup", ios16_fixup);
+        take!(self, image, "ios16-serial", ios16_serial);
+        if !self.given("ios16-serial") && !image.given("ios16-serial") && device.given("ios16-serial") {
+            self.ios16_serial.clone_from(&device.ios16_serial);
+        }
         if self.text_fixups.is_empty() {
             self.text_fixups = image.text_fixups.clone();
         }
@@ -2310,6 +2514,13 @@ impl Config {
         // Option C (2026-11-23, off unless asked): faulted in as used, each page locked as it comes in, free pages given
         // back: ram-giveback=1's way with a lock on fault (session/memory.rs ram_fix_start). Never prefaulted.
         take!(self, image, "ram-ondemand", ram_ondemand);
+        // ram-heap: 4 MiB dma-bufs from the system dma-heap, their pages allocated at once (the Galaxy A55's amdgpu
+        // cannot import a udmabuf; mem.rs says why several, not one). Nothing to prefault, lock or give back; mlock
+        // cannot pin a PFNMAP mapping.
+        take!(self, image, "ram-heap", ram_heap);
+        if !self.given("ram-heap") && !image.given("ram-heap") && device.given("ram-heap") {
+            self.ram_heap = device.ram_heap;
+        }
         if self.ram_ondemand {
             self.ram_giveback = true;
         }
@@ -2326,6 +2537,15 @@ impl Config {
         }
         if !self.ram_prefault {
             self.ram_lock = false;
+        }
+        // ram-heap overrides the four above: the heap allocates its pages at once, so there is nothing to prefault,
+        // lock, lock on fault or give back (mlock cannot pin a PFNMAP mapping).
+        if self.ram_heap {
+            self.ram_ondemand = false;
+            self.ram_giveback = false;
+            self.ram_prefault = false;
+            self.ram_lock = false;
+            self.ram_huge = false;
         }
         take!(self, image, "ram-unlock-below", ram_unlock_below);
         // A locked RAM always has its valve: under it the host may swap the guest again rather than reclaim every other
@@ -2365,6 +2585,9 @@ impl Config {
         }
         take!(self, image, "ram-fit", ram_fit_on);
         take!(self, image, "ram-huge", ram_huge);
+        if self.ram_heap {
+            self.ram_huge = false;
+        }
         take!(self, image, "ram-gpu-reserve", ram_gpu_reserve);
         if !self.given("ram-gpu-reserve") && !image.given("ram-gpu-reserve") && device.given("ram-gpu-reserve") {
             self.ram_gpu_reserve = device.ram_gpu_reserve;
@@ -2488,6 +2711,10 @@ impl Config {
             self.host_root = image.host_root.clone();
         }
         self.host = None;
+        self.confirmed_s24_ultra_b = false;
+        self.native_touch_wake_host = false;
+        self.s24_motion_coalesce_host = false;
+        self.s25_plus_gpsd_loop_host = false;
         let (entry, facts, why) =
             bhw::host_choose(&self.host_device, &self.host_props, &self.host_root).map_err(|why| {
                 ConfigError::new(format!("{why} (host-device: auto, none or one of {})", bhw::host_names()))
@@ -2523,6 +2750,17 @@ impl Config {
             return Ok((device, auto_backend));
         };
         self.host = Some(Host(entry));
+        if entry.name == "galaxy-s25-ultra"
+            && facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
+        {
+            device.gpu_frame_offload = true;
+            device.task_trim_pacing = true;
+        }
+        self.confirmed_s24_ultra_b = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
+        self.native_touch_wake_host = native_touch_wake_host(entry, &facts);
+        self.s24_motion_coalesce_host = entry.name == "galaxy-s24-ultra"
+            && ["SM-S928B", "SM-S928U"].iter().any(|model| facts.model.eq_ignore_ascii_case(model));
+        self.s25_plus_gpsd_loop_host = entry.name == "galaxy-s25-plus" && facts.model.eq_ignore_ascii_case("SM-S936B");
         let mut taken = Vec::new();
         for pair in entry.config.iter() {
             let bad = |what: &str| ConfigError::new(format!("host table: {}: {pair} is {what}", entry.name));
@@ -2582,6 +2820,31 @@ impl Config {
             }
             None => format!("host-info: device=none takeover=no ({why}; read: {})", bhw::host_describe(&facts)),
         })
+    }
+
+    /// Host/session policy only; input::start must also find the native evdev KEY_WAKEUP capability.
+    pub(crate) fn wants_native_touch_wake(&self) -> bool {
+        self.native_touch_wake_host
+            && self.touch_wake_gesture
+            && self.session_mode == SessionMode::Takeover
+            && self.touch_exclusive
+    }
+
+    /// Automatic candidate applies only to the SM-S928B where the orientation churn was captured.
+    pub(crate) fn s24_motion_stability(&self) -> bool {
+        self.confirmed_s24_ultra_b
+    }
+
+    pub(crate) fn s24_motion_coalesce(&self) -> bool {
+        self.s24_motion_coalesce_host && self.s24_motion_coalesce
+    }
+
+    /// Suppress the GNSS daemon that repeatedly aborts without a guest GNSS SPI service on this S25+.
+    pub fn apply_s25_plus_gpsd_workaround(&mut self, build: Option<&str>, size: usize) -> bool {
+        self.s25_plus_gpsd_loop_host
+            && build == Some("24B156")
+            && !self.legacy_boot_args
+            && disable_job_boot_arg(&mut self.boot_args, size, "com.apple.gpsd")
     }
 
     /// Whether the session reads the side keys: every session does; only the bench preview's grab (touch-exclusive=1
@@ -2659,6 +2922,8 @@ impl Config {
             | "thermal-cap-uclamp-max"
             | "display-ack"
             | "gpu-anim-hold-ms"
+            | "s26-gpu-refresh-budget"
+            | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
             | "pen"
             | "encoder"
@@ -2670,6 +2935,8 @@ impl Config {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "ram-heap"
+            | "ios16-serial"
             | "sensors-hz"
             | "memory-class"
             | "brightness-hold-off"
@@ -2788,6 +3055,8 @@ fn device_key(key: &str) -> bool {
             | "thermal-cap-uclamp-max"
             | "display-ack"
             | "gpu-anim-hold-ms"
+            | "s26-gpu-refresh-budget"
+            | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
             | "hz"
             | "width"
@@ -2795,6 +3064,7 @@ fn device_key(key: &str) -> bool {
             | "scale"
             | "return-graceful-ms"
             | "astc"
+            | "ios16-serial"
             | "pen"
             | "encoder"
             | "session-mode"
@@ -2805,6 +3075,7 @@ fn device_key(key: &str) -> bool {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "ram-heap"
             | "sensors-hz"
             | "memory-class"
             | "brightness-hold-off"
@@ -2908,6 +3179,38 @@ pub fn add_boot_args(args: &mut String, size: usize, add: &str) -> Result<(), No
         }
     }
     Ok(())
+}
+
+/// Append one label to the effective hosted-0125 list, without replacing a user's other labels.
+fn disable_job_boot_arg(args: &mut String, size: usize, label: &str) -> bool {
+    const ADD: &str = "oneios-disable-jobs-add";
+    let has_label = |list: &str| list.split(',').any(|entry| entry == label);
+    if args.split_ascii_whitespace().find_map(|w| w.strip_prefix("oneios-enable-jobs=")).is_some_and(has_label) {
+        // 0044 re-enables the persisted launchd entry. Do not auto-disable it again in 0125.
+        return false;
+    }
+    if let Some((start, word)) = args.match_indices(ADD).find_map(|(start, _)| {
+        if start != 0 && !args.as_bytes()[start - 1].is_ascii_whitespace() {
+            return None;
+        }
+        let word = args[start..].split_ascii_whitespace().next()?;
+        boot_arg_named(word, ADD).then_some((start, word))
+    }) {
+        let Some((_, list)) = word.split_once('=') else { return false };
+        if list == "-" || has_label(list) {
+            return false;
+        }
+        let sep = if list.is_empty() || list.ends_with(',') { "" } else { "," };
+        // hosted 0125 reads the added labels into a 512-byte C buffer (including the NUL).
+        if list.len() + sep.len() + label.len() >= 512 || args.len() + sep.len() + label.len() >= size {
+            return false;
+        }
+        let end = start + word.len();
+        args.insert_str(end, &format!("{sep}{label}"));
+        true
+    } else {
+        append_arg(args, size, &format!("{ADD}={label}")).is_ok()
+    }
 }
 
 /// Whether `args` has `name=` as a word's start (at the start of the text or after a space).
@@ -3285,7 +3588,7 @@ pub const IOS27_PRODUCT_ID: [u8; 20] = [
 ];
 
 /// The serial number an iOS 16.5 guest shows (Settings > General > About): OneiOS's own, made up, the same on every
-/// phone; never an Apple serial. 11 characters, the most XNU's IODTPlatformExpert gives from serial-number.
+/// phone; never an Apple serial.
 pub const IOS16_SERIAL: &str = "ONEIOS16A56";
 
 /// xh_panel_native: the panel's native mode among the modes of its connector: the largest, at its highest refresh
@@ -3393,6 +3696,35 @@ impl FitTerms {
     }
 }
 
+/// On these OLED Samsung Takeover devices, the native Samsung touchscreen can
+/// advertise a firmware wake event. A forced host row or a related SoC alone
+/// is not sufficient. Preserve the established SM-S928B path when optional
+/// hardware properties are absent, but never when they contradict its model.
+fn native_touch_wake_host(host: &HostDevice, facts: &bhw::HostFacts) -> bool {
+    if !host.takeover
+        || !matches!(
+            host.name,
+            "galaxy-s23"
+                | "galaxy-s24-ultra"
+                | "galaxy-s25"
+                | "galaxy-s25-plus"
+                | "galaxy-s25-ultra"
+                | "galaxy-s26"
+                | "galaxy-s26-ultra"
+        )
+    {
+        return false;
+    }
+    let established = host.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
+    let soc = if facts.soc_model.is_empty() { &facts.machine } else { &facts.soc_model };
+    host.models
+        .iter()
+        .any(|prefix| facts.model.get(..prefix.len()).is_some_and(|part| part.eq_ignore_ascii_case(prefix)))
+        && (host.devices.iter().any(|name| facts.device.eq_ignore_ascii_case(name))
+            || established && facts.device.is_empty())
+        && (host.socs.iter().any(|name| soc.eq_ignore_ascii_case(name)) || established && soc.is_empty())
+}
+
 impl Config {
     /// The value of a switch of xnuhost.conf (a catalog row with Place::Conf) as the switches line writes it; None for
     /// a name that is not one (`config::tests::the_catalog` checks every row has one).
@@ -3400,6 +3732,7 @@ impl Config {
         let on = |b: bool| if b { "1" } else { "0" }.to_string();
         Some(match name {
             "session-mode" => self.session_mode.as_str().to_string(),
+            "touch-wake-gesture" => on(self.touch_wake_gesture),
             "takeover-stops" if self.takeover_stops.is_empty() => "default".to_string(),
             "takeover-stops" => self.takeover_stops.clone(),
             "stop-loop" => self.stop_loop.as_str().to_string(),
@@ -3412,6 +3745,10 @@ impl Config {
             "ram-ondemand" => on(self.ram_ondemand),
             "uclamp-rule" => self.uclamp_rule.as_str().to_string(),
             "gpu-down" => self.gpu_down.as_str().to_string(),
+            "s26-gpu-refresh-budget" => on(self.s26_gpu_refresh_budget),
+            "s26-gpu-blob-prep" => on(self.s26_gpu_blob_prep),
+            "gpu-frame-offload" => on(self.gpu_frame_offload),
+            "task-trim-pacing" => on(self.task_trim_pacing),
             "gpu-kgsl-ui-rb" => on(self.gpu_kgsl_ui_rb),
             "gpu-off-level" => on(self.gpu_off_level),
             "gpu-blob-entries" => self.gpu_blob_entries.to_string(),
@@ -3449,7 +3786,7 @@ impl Config {
             "gunyah-vcpus" => self.gunyah_vcpus.to_string(),
             "gunyah-crosvm" => self.gunyah_crosvm.clone(),
             "gunyah-force" => on(self.gunyah_force),
-            "identity-production-fuses" => on(self.identity_production_fuses),
+            "identity-production-fuses" => self.identity_production_fuses.as_str().to_string(),
             _ => return None,
         })
     }

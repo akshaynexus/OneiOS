@@ -122,6 +122,12 @@ pub enum Command {
         #[arg(long)]
         gl: Option<PathBuf>,
     },
+    /// Check boot add-on archives, CDHash lists, and kernel provenance on an unpacked release
+    CheckReleaseAddons {
+        stage: PathBuf,
+        #[arg(long)]
+        source: PathBuf,
+    },
     /// The boot addon (the kernel.kc.gpuaddon sidecar, NGPUADD2) with the Metal plug-in (addons/, hosted 0031), the
     /// capture plug-in (camera/, hosted 0090), OneiOS services (oneios/, hosted 0121), or a composition of them, and
     /// OUTPUT.cdhashes (its Mach-O files' CDHashes, for the image's owner-trust.json; `phone addon OUTPUT` stages both)
@@ -136,12 +142,15 @@ pub enum Command {
         /// the Galaxy A56's OpenGL ES, OneiOSRadeonGL.bundle (userland/metal-amd/gl), beside the Metal plug-in
         #[arg(long)]
         gl: Option<PathBuf>,
+        /// compatibility shim dylibs directory (liboneios-{appleid,activation,location}.dylib) under addons/
+        #[arg(long, value_name = "DIR")]
+        compat: Option<PathBuf>,
         /// an existing NGPUADD2 sidecar whose files are kept (Metal/camera behavior is not displaced)
         #[arg(long)]
         merge: Option<PathBuf>,
-        /// with --merge: the files of --metal, --gl, --camera and --service-tree replace the same paths of the merged
-        /// sidecar (and --camera all of its camera/), to rebuild one component of a staged addon; without it a
-        /// duplicate path is refused
+        /// with --merge: the files of --metal, --gl, --camera, --compat and --service-tree replace the same paths of
+        /// the merged sidecar (and --camera all of its camera/), to rebuild one component of a staged addon; without it
+        /// a duplicate path is refused
         #[arg(long, requires = "merge")]
         replace: bool,
         /// a TREE/oneios service addon layout: services.d, enabled, sapd payload and optional bin/oneios-init (0121)
@@ -201,11 +210,13 @@ fn run(command: Command) -> anyhow::Result<i32> {
             metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0)
         }
         Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
-        Command::Addon { output, metal, camera, gl, merge, replace, service_tree } => metal::addon_with(
+        Command::CheckReleaseAddons { stage, source } => addon::check_release(&stage, &source).map(|()| 0),
+        Command::Addon { output, metal, camera, gl, compat, merge, replace, service_tree } => metal::addon_with(
             &output,
             metal.as_deref(),
             camera.as_deref(),
             gl.as_deref(),
+            compat.as_deref(),
             merge.as_deref(),
             replace,
             service_tree.as_deref(),
@@ -221,6 +232,7 @@ pub fn main(command: Command) -> i32 {
         Command::MachoCheck { .. } => "macho-check",
         Command::Tbds { .. } => "tbds",
         Command::TbdDiff { .. } => "tbd-diff",
+        Command::CheckReleaseAddons { .. } => "check-release-addons",
         Command::MetalStageEdit { .. }
         | Command::MetalRecord { .. }
         | Command::BundleRecord { .. }

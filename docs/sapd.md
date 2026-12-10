@@ -53,7 +53,18 @@ API FFI), `machine` + `shims` (the SAP guest: memory regions, scratch, SysV call
 the shim services the Apple binaries import), `protocol` (the SAP setup certificate GET + exchange POST),
 `signer`, `service` (the HTTP `/sign` + `/healthz` surface on the loopback).
 
+One port from [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) (MIT, (c) 2026
+dipa-studio), which builds its own store chain on this crate: `Xar::open_file_at` opens the payload's
+bzip2 stream with a direct mid-payload seek (one ranged request) where read-and-discard would pull every
+skipped byte through the reader. Their hardware-ID override patch is **not** taken: OneiOS's compiled-in
+`SAP_HARDWARE_ID` marker is the identity the working auth chain is bound to.
+
 ## The build
+
+`oneios-tool build guest compat` builds the in-tree Apple ID, activation, and location shims plus the
+FairPlay companion for the default release add-on. It does not build standalone SAPD or fetch Apple assets.
+The release checks the two hosted kernel patches and logs inclusion per guest build. The separate SAPD kit
+below is separate from the runtime package.
 
 The Rust guest builder owns the orchestration (no Python, no Go module in the tree, no Apple file in the
 repo — everything it downloads or builds lands in git-ignored `out/`):
@@ -95,7 +106,11 @@ host/assets. The iOS component additionally needs the repo's ld64 SDK toolchain 
 needs ldid (found in `PATH` or the iOS cctools directory). Missing tools for an explicitly selected
 component are errors. A phone boot remains a separate Mac-driven test.
 
-## Staging into the image (opt-in)
+## Staging into the image
+
+A local repository-backed image build requires the complete phone kit by default and rejects a
+missing or unsigned component before staging. Use `--no-sapd` to opt out explicitly. The app's
+phone-only image builder does not install this local kit or acquire its Apple assets by default.
 
 `sapd` is too big for the RAM disk, so it goes in the flash image like the reference. On OneiOS the
 mapping is:
@@ -195,10 +210,14 @@ Each shim is injected automatically when its dylib is present in `/System/Librar
   `mobileactivationd`: interposes `MGCopyAnswer` strictly inside `mobileactivationd` to answer dev-fuse values
   (`CertificateProductionStatus=0`, `EffectiveProductionStatusAp=0`, `CertificateSecurityMode=1`,
   `EffectiveSecurityModeSEP=1`) and hooks `-[DeviceType should_hactivate]` -> `YES` (leaving
-  `-[MobileActivationDaemon getActivationStateWithCompletionBlock:]` untouched). Opt-in pair with
-  `identity-production-fuses=1` in `xnuhost.conf` (default `0`, docs/userland.md section 4c) only when
-  `liboneios-activation.dylib` is actually staged in the guest addon (without it, `identity-production-fuses=1`
-  causes `Setup.app` to loop on "Unable to Activate", issue #109).
+  `-[MobileActivationDaemon getActivationStateWithCompletionBlock:]` untouched). Automatically paired with
+  `identity-production-fuses=auto` (default, docs/userland.md section 4c): `xnuhost` enables production fuses in
+  the device tree **only** when all four safety gates hold — `addons/liboneios-activation.dylib` is non-empty in
+  the loaded `gpuaddon`, the kernel carries hosted 0124's `oneios-appleid-compat` injection, and neither
+  `sheng-gpu-addon=0` nor `oneios-appleid-compat=0` is set in boot-args — otherwise staying dev-fused (`0`) so
+  `Setup.app` can never loop on `"Unable to Activate"` (issue #109; `identity-production-fuses=0` forces dev fuses,
+  `=1` forces production fuses with a warning if any gate is unmet; proof in `xnuhost.log`:
+  `identity: production-fuses=<auto|0|1> -> <0|1> (<reason>)`).
 - `/System/Library/Extensions/liboneios-location.dylib` (`tools/sapd/compat/OneiOSLocation.mm`) -> `locationd`:
   hooks `-[CLMescalSigner initInSilo:]` -> `nil` so `locationd` takes its own SAP-init failure path instead of
   blocking its silo on `fairplayd`.
@@ -321,5 +340,5 @@ Weather showing a forecast are the acceptance proxies.
 
 ## Not one-boot probe
 
-This is a real service (a signer + a boot job + an opt-in image stage), not a probe. The only "probe"
+This is a real service (a signer + a boot job + a local image stage), not a probe. The only "probe"
 surface is a cheap lasting `sign(N bytes) -> …` log line that a staged boot needs to prove the chain.

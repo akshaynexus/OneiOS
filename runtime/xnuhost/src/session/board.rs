@@ -84,6 +84,21 @@ impl Slots {
 }
 
 /// A word added to the boot arguments unless they name it already, within boot-args' room. Err: no room.
+fn add_s24_motion_stability(args: &mut String, s24_ultra_b: bool) -> Result<(), config::NoRoom> {
+    let mut words = args.split_whitespace();
+    let enabled = words.clone().find_map(|word| word.strip_prefix("oneios-motion=")).is_some_and(|mask| {
+        let bits = mask
+            .strip_prefix("0x")
+            .or_else(|| mask.strip_prefix("0X"))
+            .map_or_else(|| mask.parse::<u32>(), |hex| u32::from_str_radix(hex, 16));
+        bits.is_ok_and(|mask| mask & 0x4 != 0)
+    });
+    if s24_ultra_b && enabled && !words.any(|word| word.starts_with("oneios-motion-stable=")) {
+        add_boot_arg(args, "oneios-motion-stable=1")?;
+    }
+    Ok(())
+}
+
 pub fn add_boot_arg(args: &mut String, word: &str) -> Result<(), config::NoRoom> {
     config::add_boot_args(args, config::BOOT_ARGS_SIZE, word)
 }
@@ -262,7 +277,7 @@ impl Session {
         crate::arm64_emu::set_active(emu_active);
         xh_core::insn::TEXT_FIXUP_NON_PAC.store(emu_active, std::sync::atomic::Ordering::Relaxed);
         if is_arm64e && !has_hw_pac {
-            if config.non_pac_emu == config::NonPacEmu::On {
+            if emu_active {
                 logi!("non-pac-emu: allowing arm64e kernel on non-PAC host via software SIGILL emulation + 1:1 ARMv8.0 patching");
             } else {
                 loge!(
@@ -366,7 +381,16 @@ impl Session {
                                                         // A direct display helper copies frames from the memfd: it maps the file from offset 0, which is m.head bytes
                                                         // below the window (mem.rs, fix-ram-hugepages), so the address of offset 0 is fd_phys, not phys. With phys,
                                                         // every page of a frame was read 16 KiB too low, from another guest page: the screen showed stripes.
-        display::set_ram(m.fd, m.fd_phys, m.head + m.size);
+        if m.chunks != 0 {
+            // ram-heap: the RAM is several dma-bufs, and the helper takes one file from its offset 0 (the first chunk
+            // only); xnuhost copies the frames itself (the helper never answers on the A55 anyway, docs/a55.md).
+            logi!(
+                "display: direct frames off: the guest's RAM is {} dma-bufs (ram-heap=1); xnuhost copies the frames",
+                m.chunks
+            );
+        } else {
+            display::set_ram(m.fd, m.fd_phys, m.head + m.size);
+        }
         self.boot_fb_pa = phys + window + pool_bytes + media_bytes;
         if mem::kva().is_ok() {
             let m = mem::state();
@@ -426,6 +450,45 @@ impl Session {
         gic::map();
         uart::init(xm::BOARD_UART);
         self.image_set_open(config)?;
+        if config.boot_args.split_ascii_whitespace().any(|word| word.starts_with("oneios-native-cellular=")) {
+            // Only advertise the guest service after the host worker is ready. A direct boot argument
+            // cannot override native-cellular=0 or enable an unqualified session.
+            config.boot_args = config
+                .boot_args
+                .split_ascii_whitespace()
+                .filter(|word| !word.starts_with("oneios-native-cellular="))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        if config.native_cellular != Some(false) {
+            let eligibility = super::bridges::native_cellular_host_status(config).and_then(|()| {
+                let supported_build = self.image_set.as_ref().is_some_and(|s| native_cellular_guest_build(&s.build));
+                let marker = b"oneios-baseband-abi-v1";
+                let conflicting_kext =
+                    kernel.entries.iter().any(|entry| entry.name.starts_with("com.apple.driver.AppleBaseband"));
+                if !supported_build || conflicting_kext || !image.windows(marker.len()).any(|w| w == marker) {
+                    return Err("requires iOS 24A446 or 24B156 and a matching rebuilt baseband kernel without a conflicting kext");
+                }
+                Ok(())
+            });
+            self.bridges.native_cellular_candidate = match native_cellular_choice(config.native_cellular, eligibility) {
+                Ok(enabled) => enabled,
+                Err(why) => {
+                    loge!("cellular: {why}");
+                    return Err(BootFailed);
+                }
+            };
+            if !self.bridges.native_cellular_candidate
+                && config
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| matches!(host.0.name, "galaxy-s24-ultra" | "galaxy-s25-ultra"))
+            {
+                if let Err(why) = eligibility {
+                    logi!("cellular: keeping existing network path ({why})");
+                }
+            }
+        }
         // iOS 16.5 (20F66, the Galaxy A56's userland): the kernel's 16.5 switches the image set's xnuhost.conf may not
         // name yet (kernel 0103-0105, config::IOS16_BOOT_ARGS), so an image made before them needs no remake.
         if self.image_set.as_ref().is_some_and(|s| s.build == "20F66") {
@@ -564,6 +627,7 @@ impl Session {
             } else {
                 let o = sensors::Options {
                     hz: config.sensors_hz,
+                    coalesce_motion: config.s24_motion_coalesce(),
                     light_index: config.sensors_light.map(|v| v as usize),
                     ..sensors::Options::default()
                 };
@@ -609,6 +673,10 @@ impl Session {
                                 loge!("sensors: no room in the boot arguments for oneios-motion={mask}");
                                 return Err(BootFailed);
                             }
+                            let use_stability = config.s24_motion_stability();
+                            if add_s24_motion_stability(&mut config.boot_args, use_stability).is_err() {
+                                logi!("sensors: orientation stability skipped: no room in the boot arguments");
+                            }
                             guest.push(format!("motion device /arm-io/input-{input_n} at {} Hz", hub.hz()));
                             motion_dev = Some(dev);
                         }
@@ -624,7 +692,11 @@ impl Session {
                         let args: Vec<&str> = config
                             .boot_args
                             .split_whitespace()
-                            .filter(|w| w.starts_with("oneios-motion=") || w.starts_with("oneios-als-spu="))
+                            .filter(|w| {
+                                w.starts_with("oneios-motion=")
+                                    || w.starts_with("oneios-motion-stable=")
+                                    || w.starts_with("oneios-als-spu=")
+                            })
                             .collect();
                         let s = hub.found().service;
                         logi!(
@@ -657,6 +729,10 @@ impl Session {
         if pool_bytes != 0 {
             // The GPU's level and priorities (gpu3d_kgsl, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
             std::env::set_var("ONEIOS_GPU_LEVEL", config.gpu_level.as_str());
+            let ultra = config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+            // Device defaults and user overrides affect only the S26 Ultra profile.
+            let hz = if ultra && config.s26_gpu_refresh_budget { self.fb.2 } else { 0 };
+            crate::gpu3d_kgsl::set_refresh_budget(hz);
             std::env::set_var("ONEIOS_GPU_KGSL_UI_RB", if config.gpu_kgsl_ui_rb { "1" } else { "0" });
             if !config.gpu_priority {
                 std::env::set_var("ONEIOS_GPU_PRIORITY", "off");
@@ -682,7 +758,7 @@ impl Session {
                     addon_read = Some(addon);
                     found
                 },
-                || gpu3d_amdgpu::selftest::run(sys.clone(), node, gpu_log),
+                || gpu3d_amdgpu::selftest::run(sys.clone(), node, m.heap, gpu_log),
             );
             let fail = |why: String| {
                 if config.gpu == Gpu::ThreeD {
@@ -710,9 +786,12 @@ impl Session {
                         m.fd,
                         m.fd_phys,
                         m.head + m.size,
+                        &mem::chunk_fds(),
+                        crate::mem::RAM_CHUNK_SHIFT,
                         pool,
                         phys + window,
                         pool_bytes,
+                        m.heap,
                         gpu_log,
                     );
                     match opened {
@@ -783,7 +862,16 @@ impl Session {
         }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
-        let gpu_dev = virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;
+        let prepare_blobs = config.s26_gpu_blob_prep && config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+        let gpu_dev = if config.gpu_frame_offload && have_3d && kgsl {
+            logi!("gpu: S25 Ultra frame transfers run outside the virtio core lock");
+            virtio_gpu::create_3d_offloading_frames(base, spi, fb_width, fb_height, gpu, prepare_blobs)
+        } else if prepare_blobs {
+            virtio_gpu::create_3d_preparing_blobs(base, spi, fb_width, fb_height, gpu)
+        } else {
+            virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu)
+        }
+        .ok_or(BootFailed)?;
         self.gpu = Some(gpu_dev);
         slots.add(DeviceKind::Gpu);
         // The hardware backend of each bridge (hw-backend, onebridges::hw): set before any of them opens.
@@ -814,7 +902,17 @@ impl Session {
             });
             // The bench preview leaves the side keys to the Android that runs under it; every session reads them.
             let read_keys = config.reads_side_keys();
-            if input::start(&input_dev, ipen, fb_width, fb_height, config.touch_exclusive, read_keys).is_err() {
+            if input::start(
+                &input_dev,
+                ipen,
+                fb_width,
+                fb_height,
+                config.touch_exclusive,
+                read_keys,
+                config.wants_native_touch_wake(),
+            )
+            .is_err()
+            {
                 if config.touch_exclusive {
                     loge!(
                         "input: exclusive touchscreen unavailable; refusing to boot guest, Android input stays usable"
@@ -878,11 +976,11 @@ impl Session {
         let build = self.image_set.as_ref().map(|s| s.build.as_str());
         if build == Some("20F66") {
             machine.product_id = Some(config::IOS16_PRODUCT_ID);
-            machine.serial_number = Some(config::IOS16_SERIAL.into());
+            machine.serial_number = Some(config.ios16_serial.clone());
             logi!(
                 "ios16: /product product-id {} (the iPhone X's, MobileGestalt's product), serial-number {}",
                 config::IOS16_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                config::IOS16_SERIAL
+                config.ios16_serial
             );
         } else if config.identity.is_empty() {
             let motion_on = has_motion_dev || motion_boot_arg_on(&config.boot_args);
@@ -916,7 +1014,6 @@ impl Session {
         machine.imei = config.identity_imei.clone();
         machine.model_number = config.identity_model.clone();
         machine.udid_version = config.identity_udid_version;
-        machine.production_fuses = config.identity_production_fuses;
         logi!("{identity}");
         machine.display_width = fb_width;
         machine.display_height = fb_height;
@@ -994,6 +1091,31 @@ impl Session {
                     crate::addon::runtime_addon(&config.runtime, self.image_set.as_ref().map(|s| s.build.as_str()))
                 }),
         };
+        let addon_has_activation =
+            crate::addon::addon_has_file(addon.as_ref().map(|a| a.blob.as_slice()), crate::addon::ACTIVATION_DYLIB);
+        let kernel_supports_compat = image
+            .windows(crate::addon::APPLEID_COMPAT_BOOT_ARG.len())
+            .any(|w| w == crate::addon::APPLEID_COMPAT_BOOT_ARG);
+        let fuses_decision = config::resolve_production_fuses(
+            config.identity_production_fuses,
+            addon_has_activation,
+            kernel_supports_compat,
+            &config.boot_args,
+        );
+        machine.production_fuses = fuses_decision.enabled;
+        logi!(
+            "identity: production-fuses={} -> {} ({})",
+            config.identity_production_fuses.as_str(),
+            u8::from(fuses_decision.enabled),
+            fuses_decision.reason
+        );
+        if fuses_decision.missing_shim_warning {
+            loge!(
+                "identity: WARNING: identity-production-fuses=1 forced without active liboneios-activation.dylib ({}); \
+                 Setup.app may loop on Unable to Activate",
+                fuses_decision.reason
+            );
+        }
         let policies = sidecar(&config.kernel, "vroot", 128 << 20);
         // Apple's trust caches of the set (IM4P) and the owner module, as the sidecar the kernel takes, unless one is
         // shipped.
@@ -1116,6 +1238,10 @@ impl Session {
                     return Err(BootFailed);
                 }
             }
+        }
+        let boot_arg_size = if long_boot_args { config::BOOT_ARGS_SIZE } else { config::BOOT_ARGS_SIZE_OLD_KERNEL };
+        if config.apply_s25_plus_gpsd_workaround(build, boot_arg_size) {
+            logi!("location: suppressing gpsd on SM-S936B / 24B156 (guest GNSS service unavailable)");
         }
         let request = BootRequest {
             image: &image,
@@ -1345,6 +1471,22 @@ mod tests {
     }
 
     #[test]
+    fn s24_motion_stability_only_adds_the_candidate_when_orientation_is_present() {
+        for (s24, input, out) in [
+            (true, "oneios-motion=15", "oneios-motion=15 oneios-motion-stable=1"),
+            (true, "oneios-motion=0x7", "oneios-motion=0x7 oneios-motion-stable=1"),
+            (true, "oneios-motion=0", "oneios-motion=0"),
+            (true, "oneios-motion=3", "oneios-motion=3"),
+            (true, "oneios-motion=15 oneios-motion-stable=0", "oneios-motion=15 oneios-motion-stable=0"),
+            (false, "oneios-motion=15", "oneios-motion=15"),
+        ] {
+            let mut args = input.to_string();
+            add_s24_motion_stability(&mut args, s24).unwrap();
+            assert_eq!(args, out);
+        }
+    }
+
+    #[test]
     fn slots_follow_the_board() {
         let mut s = Slots { kinds: Vec::new() };
         assert_eq!(s.next(), (xm::BOARD_VIRTIO, xm::BOARD_VIRTIO_SPI));
@@ -1379,5 +1521,42 @@ mod tests {
         assert_eq!(discover_a64_table("", &img_s, ""), Some((cfg_tbl.to_string_lossy().into_owned(), false)));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Auto is enabled on eligible sessions but falls back without failing a boot. Explicit on is strict.
+fn native_cellular_choice(request: Option<bool>, eligible: Result<(), &'static str>) -> Result<bool, &'static str> {
+    match request {
+        Some(false) => Ok(false),
+        Some(true) => eligible.map(|()| true),
+        None => Ok(eligible.is_ok()),
+    }
+}
+
+/// Keep the experimental bridge to the two explicit iPhone18,2 guest profiles.
+/// A new OS build needs its userland-to-baseband ABI checked before widening this.
+fn native_cellular_guest_build(build: &str) -> bool {
+    matches!(build, "24A446" | "24B156")
+}
+
+#[cfg(test)]
+mod native_cellular_tests {
+    use super::{native_cellular_choice, native_cellular_guest_build};
+
+    #[test]
+    fn native_cellular_auto_falls_back_and_off_always_wins() {
+        assert_eq!(native_cellular_choice(None, Ok(())), Ok(true));
+        assert_eq!(native_cellular_choice(None, Err("unsupported")), Ok(false));
+        assert_eq!(native_cellular_choice(Some(false), Ok(())), Ok(false));
+        assert_eq!(native_cellular_choice(Some(true), Err("unsupported")), Err("unsupported"));
+    }
+
+    #[test]
+    fn native_cellular_allows_pinned_ios_builds_only() {
+        assert!(native_cellular_guest_build("24A446"));
+        assert!(native_cellular_guest_build("24B156"));
+        for other in ["", "20F66", "24B157", "24A445"] {
+            assert!(!native_cellular_guest_build(other));
+        }
     }
 }

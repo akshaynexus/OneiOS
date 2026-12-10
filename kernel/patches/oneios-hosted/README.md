@@ -3147,6 +3147,22 @@ cloning unsigned user-client vtables. S24 Ultra defaults stay unchanged (`oneios
 phone boot compares `frame:`, `touch:`, and `thermal:` lines. Proof line when enabled:
 `oneios-display: relbuf_info enabled (oneios-display-relbuf=1, SupportRelbufInfoCb=1)`.
 
+**FairPlay selector 100 — adid's Anisette provisioning (2026-12-10, from a live S24 Ultra issue report).** A boot
+where App Store and Weather browsed but Apple ID sign-in failed (`Verification Failed. An unknown error occurred.`)
+logged `adid` calling FairPlayIOKit selector **100** `(in=144 out=144)`; the bridge's `0xe00002c7` made
+`ADIProvisioningEnd` fail `-43004`. On boot 24A446 that bridge log line was never in the pulled ioslog (fairplayd
+never reached a selector there), so this is the first client-side evidence of a high selector, and it fixes the
+claim in `docs/userland.md` 4c that "adid does not use this service". The 144-byte buffer is the multiplexed FairPlay
+RPC frame selector 21 stages (`[u32 handler/sub-op][u8 hdr[20]][u8 payload N][u32 payloadLen][i32 status]`), so
+`OneiOSFairPlay.cpp` now answers it in place: the self-signed `OFP1` identity certificate into the payload, then the
+consumed length and a success status at the tail; a smaller query (>= 4 bytes) gets the 4-byte version/status word.
+Serviceable with the software identity, so it is answered rather than refused; content keys stay refused. `fetchplay`
+selector 100 is published in the registry (`OneiOSFairPlayProvisioningSelector`). Host-tested (`kernel/tests/host.sh`
+pins the number, the dispatch, the frame and the registry property; `cargo test -p oneios-corefp` pins the mirrored
+table). **Not phone-booted**: the proof line is `oneios-fairplay: selector 100 (provisioning (adid)) from adid: 0x0`
+then `ADIProvisioningEnd` without `failed`. The static ABI pass (`fairplay/ABI-fairplayd.md`) could not read it
+because selectors above the four spilled immediates are obfuscator-computed.
+
 **AppleKeyStore (`keystore/OneiOSKeyStoreSelectors.inc`, `OneiOSKeyStore.cpp`, `build_oneios_keystore.rs`).** Ported
 from `brunostjohn/ios-on-switch-lmao` (`AKSSelectors.h`, `NativeKeyStoreEvents.cpp`, `BSD-2-Clause-Patent`, commit
 `9f681c3358`): adds iOS 27 selectors `8` (`aks_lock_device`), `23` (`aks_get_bag_uuid`, stable per-device RFC 9562

@@ -66,6 +66,40 @@ const TURNIP_CROSS_ARGS_DARWIN: &str = r"''.join('%s = %r\n' % (k, flags + ([] i
 const TURNIP_CROSS_ARGS_WHY: &str =
     "Mesa's cross c/cpp/objc args get -D_DARWIN_C_SOURCE (flex 2.6.10's scanners define _POSIX_C_SOURCE, which hides Darwin's Dl_info from ir3_lexer.c)";
 
+/// OneiOS-owned additions applied after the public UniXNU pin's patch list, in order.
+/// Used for both Rust staging and the generated compiler manifest.
+pub const MESA_PATCHES: &[&str] = &[
+    "trace-turnip-init.patch",
+    // userland/metal/turnip-idle-bo-cache.patch: the idle trim of Turnip's BO cache, applied after the trace patch.
+    "turnip-idle-bo-cache.patch",
+    // userland/metal/turnip-submit-split.patch (Droid-VM/UniXNU fb9fb47): a kernel submission ends only where a
+    // command buffer begins, after the idle one.
+    "turnip-submit-split.patch",
+    // userland/metal/turnip-clear-unused-sp-xs-bases.patch (Mesa 78fd465c, CHIP >= A8XX): clear unused SP_xS_BASEs.
+    "turnip-clear-unused-sp-xs-bases.patch",
+    // userland/metal/turnip-a8xx-no-fs-tex-prefetch.patch (CHIP.A8XX): disable has_fs_tex_prefetch on a8xx_base (Adreno 830).
+    "turnip-a8xx-no-fs-tex-prefetch.patch",
+    // userland/metal/turnip-a8xx-bindless-invalidate.patch (CHIP >= A8XX): emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d.
+    "turnip-a8xx-bindless-invalidate.patch",
+    // userland/metal/turnip-a830-double-pvtmem.patch (Mesa 791d6d0f, QCTDD10982019, a8xx gen1 only): double per-SP size of per-wave private memory layout.
+    "turnip-a830-double-pvtmem.patch",
+    // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
+    "turnip-gmem-mutable-swap.patch",
+    // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
+    "turnip-darwin-lazy-mappable-and-ro.patch",
+    // userland/metal/turnip-descriptor-set-align.patch (Mesa cd38201d): 64-byte bindless descriptor-set alignment + alloc_high=false on reset.
+    "turnip-descriptor-set-align.patch",
+    // userland/metal/turnip-dynamic-feedback-gmem.patch: prevent tu6_draw_common early exit skipping dynamic feedback-loop disable_gmem on Adreno 750.
+    "turnip-dynamic-feedback-gmem.patch",
+    // userland/metal/turnip-a750-sysmem-clear-coherency.patch: Adreno 750 has_generic_clear SYSMEM CCU flush + conditional BLIT cache clean.
+    "turnip-a750-sysmem-clear-coherency.patch",
+    // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
+    "turnip-a750-sysmem-prim-mode.patch",
+    // emiliauh/OneiOS fa97c5b76: bind each client to the address range returned by its live connection.
+    "turnip-darwin-device-va-refresh.patch",
+    "turnip-darwin-live-va-diagnostic.patch",
+];
+
 /// `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]`: what build.sh's `stage` changes in the staged copy ROOT. With `rt`, the
 /// plug-in script links the bridge on metal2vulkan-rt (userland/metal/rt/build.sh ios builds it into the place the script
 /// reads) instead of building the old one.
@@ -78,32 +112,12 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     match &mut source {
         Value::Object(m) => match m.get_mut("patches") {
             Some(Value::Array(a)) => {
-                a.push(Value::String("patches/mesa/trace-turnip-init.patch".into()));
-                // userland/metal/turnip-idle-bo-cache.patch: the idle trim of Turnip's BO cache, applied after the trace patch.
-                a.push(Value::String("patches/mesa/turnip-idle-bo-cache.patch".into()));
-                // userland/metal/turnip-submit-split.patch (Droid-VM/UniXNU fb9fb47): a kernel submission ends only where a
-                // command buffer begins, after the idle one.
-                a.push(Value::String("patches/mesa/turnip-submit-split.patch".into()));
-                // userland/metal/turnip-clear-unused-sp-xs-bases.patch (Mesa 78fd465c, CHIP >= A8XX): clear unused SP_xS_BASEs.
-                a.push(Value::String("patches/mesa/turnip-clear-unused-sp-xs-bases.patch".into()));
-                // userland/metal/turnip-a8xx-no-fs-tex-prefetch.patch (CHIP.A8XX): disable has_fs_tex_prefetch on a8xx_base (Adreno 830).
-                a.push(Value::String("patches/mesa/turnip-a8xx-no-fs-tex-prefetch.patch".into()));
-                // userland/metal/turnip-a8xx-bindless-invalidate.patch (CHIP >= A8XX): emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d.
-                a.push(Value::String("patches/mesa/turnip-a8xx-bindless-invalidate.patch".into()));
-                // userland/metal/turnip-a830-double-pvtmem.patch (Mesa 791d6d0f, QCTDD10982019, a8xx gen1 only): double per-SP size of per-wave private memory layout.
-                a.push(Value::String("patches/mesa/turnip-a830-double-pvtmem.patch".into()));
-                // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
-                a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
-                // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
-                a.push(Value::String("patches/mesa/turnip-darwin-lazy-mappable-and-ro.patch".into()));
-                // userland/metal/turnip-descriptor-set-align.patch (Mesa cd38201d): 64-byte bindless descriptor-set alignment + alloc_high=false on reset.
-                a.push(Value::String("patches/mesa/turnip-descriptor-set-align.patch".into()));
-                // userland/metal/turnip-dynamic-feedback-gmem.patch: prevent tu6_draw_common early exit skipping dynamic feedback-loop disable_gmem on Adreno 750.
-                a.push(Value::String("patches/mesa/turnip-dynamic-feedback-gmem.patch".into()));
-                // userland/metal/turnip-a750-sysmem-clear-coherency.patch: Adreno 750 has_generic_clear SYSMEM CCU flush + conditional BLIT cache clean.
-                a.push(Value::String("patches/mesa/turnip-a750-sysmem-clear-coherency.patch".into()));
-                // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
-                a.push(Value::String("patches/mesa/turnip-a750-sysmem-prim-mode.patch".into()));
+                for name in MESA_PATCHES {
+                    let path = format!("patches/mesa/{name}");
+                    if !a.iter().any(|entry| matches!(entry, Value::String(existing) if existing == &path)) {
+                        a.push(Value::String(path));
+                    }
+                }
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },
@@ -1214,6 +1228,19 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "  id<MTLDevice> device=gDeviceObject;if(!device)return;\n",
                 "  std::vector<id<MTLLibrary>> loaded;\n",
                 "  for(const std::string &file:libraries){NSError *e=nil;id<MTLLibrary> l=[device newLibraryWithFile:[NSString stringWithUTF8String:file.c_str()] error:&e];if(l)loaded.push_back(l);}\n",
+                "  // This cache is private to replay; foreground/archive callers and pipeline keys are unchanged.\n",
+                "  using FunctionCache=std::unordered_map<std::string,id<MTLFunction>>;\n",
+                "  std::vector<FunctionCache> functions(loaded.size());\n",
+                "  const size_t maxFunctions=256;size_t cached=0,resolved=0,reused=0;\n",
+                "  auto resolve=[&](size_t i,const std::string &token,const std::string &constants,MTLFunctionConstantValues *values) {\n",
+                "   // token includes SOURCE@SPECIALIZED, and library slot is part of the identity.\n",
+                "   std::string key=token;key.push_back('\\0');key+=constants;\n",
+                "   auto &cache=functions[i];auto it=cache.find(key);\n",
+                "   if(it!=cache.end()){reused++;return it->second;}\n",
+                "   resolved++;id<MTLFunction> function=oneiosPrewarmFunction(loaded[i],token,values);\n",
+                "   if(function && cached<maxFunctions){cache.emplace(std::move(key),function);cached++;}\n",
+                "   return function;  // preserve lookup order, and retry every miss as before\n",
+                "  };\n",
                 "  unsigned made=0,refused=0,kept=0;size_t done=0;\n",
                 "  for(const std::string &text:lines) {\n",
                 "   if(++done>oneiosKeptMost())break;\n",
@@ -1224,12 +1251,12 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "    MTLFunctionConstantValues *vc=nil,*fc=nil;\n",
                 "    if(!oneiosPrewarmConstants(p.vertexConstants,&vc) || !oneiosPrewarmConstants(p.fragmentConstants,&fc)){refused++;continue;}\n",
                 "    bool found=false;\n",
-                "    for(id<MTLLibrary> library:loaded) {\n",
-                "     id<MTLFunction> vf=oneiosPrewarmFunction(library,p.vertex,vc);\n",
+                "    for(size_t i=0;i<loaded.size();i++) {\n",
+                "     id<MTLFunction> vf=resolve(i,p.vertex,p.vertexConstants,vc);\n",
                 "     if(!vf)continue;\n",
                 "     id<MTLFunction> ff=nil;\n",
                 "     if(p.fragment!=\"-\" && !p.fragment.empty()) {\n",
-                "      ff=oneiosPrewarmFunction(library,p.fragment,fc);\n",
+                "      ff=resolve(i,p.fragment,p.fragmentConstants,fc);\n",
                 "      if(!ff)continue;\n",
                 "     }\n",
                 "     d.vertexFunction=vf;d.fragmentFunction=ff;found=true;break;\n",
@@ -1245,6 +1272,7 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "  }\n",
                 "  NBLOG(@\"native-metal: prewarm: %u of %zu descriptors made in %llu ms (%u refused, %u already kept)\",made,lines.size(),\n",
                 "        (unsigned long long)((nowUs()-began)/1000),refused,kept);\n",
+                "  NBLOG(@\"native-metal: prewarm functions: %zu resolved, %zu reused, %zu retained\",resolved,reused,cached);\n",
                 "  if(oneiosArchiveOn())oneiosArchiveSay(\"at the boot pass's end\");\n",
                 "  oneiosCacheSay(\"at the boot pass's end\");\n",
                 " });\n",
@@ -1522,27 +1550,31 @@ pub fn gpuaddon(bundle: &Path, output: &Path, gl: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// `ios addon OUTPUT [--metal BUNDLE] [--camera DIR]`: the boot addon (the kernel.kc.gpuaddon sidecar) with the Metal
-/// plug-in under addons/ (hosted 0031's union), the capture plug-in under camera/ (hosted 0090's), or both; and
-/// OUTPUT.cdhashes, one `CDHASH NAME` line for each Mach-O file in it: the CDHashes the image's owner-trust.json must
-/// list (`oneios-tool phone addon OUTPUT` adds them).
+/// `ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--compat DIR]`: the boot addon (the kernel.kc.gpuaddon sidecar)
+/// with the Metal plug-in under addons/ (hosted 0031's union), the capture plug-in under camera/ (hosted 0090's),
+/// the 3 compat shims under addons/ (hosted 0031), or any combination; and OUTPUT.cdhashes, one `CDHASH NAME` line
+/// for each Mach-O file in it: the CDHashes the image's owner-trust.json must list (`oneios-tool phone addon OUTPUT`
+/// adds them).
 pub fn addon(output: &Path, metal: Option<&Path>, camera: Option<&Path>, gl: Option<&Path>) -> Result<()> {
-    addon_with(output, metal, camera, gl, None, false, None)
+    addon_with(output, metal, camera, gl, None, None, false, None)
 }
 
-/// The composable form of [`addon`]. `merge` keeps an existing sidecar's Metal/camera (or other) files;
-/// `service_tree` adds the OneiOS service namespace from a TREE/oneios layout (hosted 0121).
+/// The composable form of [`addon`]. `compat` adds the 3 signed compatibility shim dylibs under `addons/`;
+/// `merge` keeps an existing sidecar's Metal/camera (or other) files; `service_tree` adds the OneiOS service
+/// namespace from a TREE/oneios layout (hosted 0121).
+#[allow(clippy::too_many_arguments)]
 pub fn addon_with(
     output: &Path,
     metal: Option<&Path>,
     camera: Option<&Path>,
     gl: Option<&Path>,
+    compat: Option<&Path>,
     merge: Option<&Path>,
     replace: bool,
     service_tree: Option<&Path>,
 ) -> Result<()> {
-    if metal.is_none() && camera.is_none() && merge.is_none() && service_tree.is_none() {
-        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --service-tree DIR or --merge ADDON: nothing to put in it");
+    if metal.is_none() && camera.is_none() && compat.is_none() && merge.is_none() && service_tree.is_none() {
+        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --compat DIR, --service-tree DIR or --merge ADDON: nothing to put in it");
     }
     let mut files = if let Some(path) = merge {
         let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
@@ -1559,6 +1591,9 @@ pub fn addon_with(
     }
     if let Some(dir) = camera {
         added.extend(camera_files(dir)?);
+    }
+    if let Some(dir) = compat {
+        added.extend(boot_addon::compat_files(dir)?);
     }
     if let Some(tree) = service_tree {
         added.extend(boot_addon::service_tree_files(tree)?);
@@ -2063,6 +2098,12 @@ mod tests {
         assert!(text.contains("nmb_heap_new_texture_swizzle("));
         assert!(text.contains("@property(nonatomic,copy) NSString *sourceName;"));
         assert!(text.contains("prewarm2.log"));
+        assert!(text.contains("std::vector<FunctionCache> functions(loaded.size())"));
+        assert!(text.contains("if(function && cached<maxFunctions)"));
+        assert!(text.contains("resolve(i,p.vertex,p.vertexConstants,vc)"));
+        assert!(text.contains("resolve(i,p.fragment,p.fragmentConstants,fc)"));
+        assert!(text.contains("native-metal: prewarm functions:"));
+
         assert!(text.contains("getenv(\"ONEIOS_PREWARM\");return v && !strcmp(v,\"1\")"));
         assert!(text.contains("getenv(\"ONEIOS_PREWARM_ARCHIVE\");return v && !strcmp(v,\"1\")"));
         assert!(text.contains("native-metal: shader cache (%s):"));
@@ -2133,6 +2174,89 @@ mod tests {
         assert!(addon(&dir.join("x"), None, None, None).is_err());
         std::fs::write(dir.join("other.dylib"), b"x").unwrap();
         assert!(addon(&dir.join("x"), None, Some(&dir.join("other.dylib")), None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn addon_with_compat_packs_dylibs_and_writes_cdhashes() {
+        use sha2::Digest;
+        let dir = std::env::temp_dir().join(format!("oneios-ios-addon-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let compat = dir.join("compat");
+        std::fs::create_dir_all(&compat).unwrap();
+
+        let make_signed = |ident: &str| -> Vec<u8> {
+            let payload = ident.as_bytes();
+            let mut ident_z = ident.as_bytes().to_vec();
+            ident_z.push(0);
+            let hash_offset = 44 + ident_z.len() as u32;
+            let code_hash = sha2::Sha256::digest(payload).to_vec();
+            let mut fields = Vec::new();
+            for value in [0x20400u32, 0x2, hash_offset, 44, 0, 1, payload.len() as u32] {
+                fields.extend_from_slice(&value.to_be_bytes());
+            }
+            fields.extend_from_slice(&[32, 2, 0, 12]);
+            fields.extend_from_slice(&0u32.to_be_bytes());
+            let mut directory = vec![0xFADE0C02u32.to_be_bytes().as_slice()].concat();
+            directory.extend_from_slice(&((8 + fields.len() + ident_z.len() + code_hash.len()) as u32).to_be_bytes());
+            directory.extend_from_slice(&fields);
+            directory.extend_from_slice(&ident_z);
+            directory.extend_from_slice(&code_hash);
+            let mut signature = Vec::new();
+            for value in [0xFADE0CC0u32, 20 + directory.len() as u32, 1, 0, 20] {
+                signature.extend_from_slice(&value.to_be_bytes());
+            }
+            signature.extend_from_slice(&directory);
+            let build: Vec<u8> =
+                [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+            let commands_size = build.len() as u32 + 16;
+            let signature_offset = 32 + commands_size + payload.len() as u32;
+            let mut data = Vec::new();
+            for value in [0xFEEDFACFu32, 0x0100000C, 0x8000_0002u32, 6, 2, commands_size, 0, 0] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(&build);
+            for value in [0x1Du32, 16, signature_offset, signature.len() as u32] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(payload);
+            data.extend_from_slice(&signature);
+            data
+        };
+
+        let mut expected_hashes = String::new();
+        for (name, id) in [
+            ("liboneios-appleid.dylib", "org.oneios.compat.appleid"),
+            ("liboneios-activation.dylib", "org.oneios.compat.activation"),
+            ("liboneios-location.dylib", "org.oneios.compat.location"),
+        ] {
+            let bytes = make_signed(id);
+            let cd = oneios_tweaks::macho::describe(&bytes).unwrap()[0].cdhash.clone();
+            expected_hashes.push_str(&format!("{cd} addons/{name}\n"));
+            std::fs::write(compat.join(name), bytes).unwrap();
+        }
+
+        let out = dir.join("compat.gpuaddon");
+        addon_with(&out, None, None, None, Some(&compat), None, false, None).unwrap();
+        let files = read_gpuaddon(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(
+            files.iter().map(|(n, m, _)| (n.as_str(), *m)).collect::<Vec<_>>(),
+            vec![
+                ("addons/liboneios-appleid.dylib", 0o755),
+                ("addons/liboneios-activation.dylib", 0o755),
+                ("addons/liboneios-location.dylib", 0o755),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("compat.gpuaddon.cdhashes")).unwrap(), expected_hashes);
+
+        // Unsigned compat dylib is refused
+        std::fs::write(compat.join("liboneios-activation.dylib"), b"unsigned").unwrap();
+        assert!(addon_with(&dir.join("bad1.gpuaddon"), None, None, None, Some(&compat), None, false, None).is_err());
+
+        // Missing compat dylib is refused
+        std::fs::remove_file(compat.join("liboneios-activation.dylib")).unwrap();
+        assert!(addon_with(&dir.join("bad2.gpuaddon"), None, None, None, Some(&compat), None, false, None).is_err());
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

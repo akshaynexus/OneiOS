@@ -199,6 +199,16 @@ pub const SWITCHES: &[Switch] = &[
             "Takeover only: vm.swappiness for the session (One UI's is put back on the way back); keep: not touched.",
         )
     },
+    Switch {
+        part: "metal",
+        warning: Some("Experimental; requires a rebuilt Metal RT add-on and has not been tested on a phone."),
+        ..text(
+            arg("oneios-blur-render-pass", BOOL, "0", None),
+            "Display",
+            "QuartzCore render-pass blur",
+            "1: request QuartzCore's alternate blur path in backboardd. 0: leave the default blur path unchanged.",
+        )
+    },
     text(
         conf("task-trim", BOOL, "1", Some("0")),
         "Memory",
@@ -471,6 +481,16 @@ pub const SWITCHES: &[Switch] = &[
          2026-12-08). oneui: One UI's scaling_max_freq and cpufreq_max_limit stay as they were at the switch (the \
          S25 Ultra's default: its prime cores 3.28 instead of 4.47 GHz).",
     ),
+    Switch {
+        line: false, // The input reader logs activation only after checking the touchscreen capability.
+        ..text(
+            conf("touch-wake-gesture", BOOL, "1", Some("0")),
+            "Input",
+            "Hardware double-tap to wake",
+            "Forward a firmware wake event from the native touchscreen on supported OLED Takeover phones. \
+             This does not change touch power or firmware settings. 0: do not forward wake events.",
+        )
+    },
     text(
         conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
         "Input",
@@ -545,15 +565,18 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        also: &["yes", "true", "on", "no", "false", "off"],
         phone: Phone::NotBooted,
         line: false,
         ..text(
-            conf("identity-production-fuses", BOOL, "0", Some("0")),
+            conf("identity-production-fuses", Kind::Choice(&["auto", "0", "1"]), "auto", Some("0")),
             "iOS",
             "Production-fused DT identity",
-            "0: dev-fused default so mobileactivationd hactivates natively and skips Setup.app without shims. \
-             1: opt-in production fuses in /chosen + root region-info (LL/A) and regulatory-model-number \
-             (requires liboneios-activation.dylib staged in the guest addon).",
+            "auto: advertise production fuses in /chosen + root region-info (LL/A) and regulatory-model-number only \
+             when the loaded boot addon carries addons/liboneios-activation.dylib, the kernel supports \
+             oneios-appleid-compat, and neither sheng-gpu-addon=0 nor oneios-appleid-compat=0 is set; otherwise stay \
+             dev-fused (0) so mobileactivationd hactivates natively without trapping Setup.app (issue #109). 0: \
+             always dev-fused. 1: force production fuses even without the shim.",
         )
     },
     Switch {
@@ -976,6 +999,7 @@ pub const KEYS: &[Key] = &[
     headroom("ram-session-reserve"),
     flag("ram-fit"),
     flag("ram-huge"),
+    flag("ram-heap"),
     headroom("ram-gpu-reserve"),
     int("ram-pagetable-percent", 0, 50),
     int("ram-hold-percent", 0, 50),
@@ -993,6 +1017,7 @@ pub const KEYS: &[Key] = &[
     int("corner-radius", 0, 200),
     int("artwork-subtype", 0, 10000),
     flag("ios16-fixup"),
+    key("ios16-serial", Kind::Text { max_len: 20 }),
     Key { many: true, ..key("text-fixup", Kind::Text { max_len: 160 }) },
     flag("input"),
     flag("display-direct"),
@@ -1034,12 +1059,18 @@ pub const KEYS: &[Key] = &[
     flag("cpu-pin-core-ctl"),
     flag("wifi-cell-if-no-wifi"),
     flag("cell-iradio"),
+    flag("native-cellular"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
     int("thermal-cap-dwell-ms", 0, 600000),
     int("thermal-cap-uclamp-max", 0, 1023),
     int("gpu-anim-hold-ms", 0, 10000),
+    flag("s26-gpu-refresh-budget"),
+    flag("s26-gpu-blob-prep"),
+    flag("s24-motion-coalesce"),
+    flag("gpu-frame-offload"),
+    flag("task-trim-pacing"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),
@@ -1352,10 +1383,14 @@ mod tests {
         assert!(check(&w, "a b").is_err());
         let pf = switch("identity-production-fuses").unwrap();
         assert_eq!(pf.place, Place::Conf);
-        assert_eq!(pf.default, "0");
+        assert_eq!(pf.default, "auto");
+        assert_eq!(pf.off, Some("0"));
         assert!(!pf.line);
-        assert!(check(&pf.rule(), "0").is_ok() && check(&pf.rule(), "1").is_ok() && check(&pf.rule(), "yes").is_ok());
+        for ok in ["auto", "0", "1", "yes", "no", "true", "false", "on", "off"] {
+            assert!(check(&pf.rule(), ok).is_ok(), "{ok}");
+        }
         assert!(check(&pf.rule(), "2").is_err());
+        assert!(check(&pf.rule(), "maybe").is_err());
         let dr = switch("display-resolution").unwrap();
         assert_eq!(dr.place, Place::Conf);
         assert_eq!(dr.default, "auto");
@@ -1378,6 +1413,18 @@ mod tests {
         assert!(!compat.line);
         assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
         assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());
+    }
+
+    #[test]
+    fn render_pass_blur_is_an_opt_in_metal_boot_arg() {
+        let s = switch("oneios-blur-render-pass").unwrap();
+        assert_eq!(s.place, Place::BootArg);
+        assert_eq!(s.part, "metal");
+        assert_eq!(s.phone, Phone::NotBooted);
+        assert_eq!(s.default, "0");
+        assert!(s.line);
+        assert!(check(&s.rule(), "0").is_ok() && check(&s.rule(), "1").is_ok());
+        assert!(check(&s.rule(), "2").is_err() && check(&s.rule(), "yes").is_err());
     }
 
     #[test]

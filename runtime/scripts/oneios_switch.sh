@@ -141,6 +141,13 @@ ask_return() { # <why>
     esac
     return 0
 }
+# getevent -pl's capability listing: every evdev node advertising either volume key.
+# One key may be on a different node, for example after an input device reconnects.
+volume_devices() {
+    awk '/^add device/ {
+        dev = ($NF ~ /^\/dev\/input\/event[0-9]+$/) ? $NF : ""
+    } /KEY_VOLUME(UP|DOWN)/ && dev != "" { print dev }' | sort -u
+}
 # A key reader is started in a session of its own (setsid), so it leads a
 # process group that holds only itself, its getevent and its timers: the
 # return, and a reader that finds it is no longer this session's, end the
@@ -1041,7 +1048,8 @@ case "$MODE" in
     --usb-watch)
         # The session's USB watcher, started once One UI's framework is stopped
         # (above, "USB AND ADB DURING A SESSION"); its lines go to control/usb.log.
-        # Every 3 s it reads the gadget and logs it when it changed. A cable that
+        # Every 3 s it checks the cable; the full gadget state is sampled when the cable
+        # changes and every tenth poll (nominally 30 s), and logged only when different. A cable that
         # is not online (usb/online not 1, unreadable included) puts it offline at
         # once: no repair at all while unplugged. Two cable=1 samples in a row bring
         # it online again (a one-sample VBUS bounce does not, and does not reset the
@@ -1072,12 +1080,20 @@ case "$MODE" in
         act() { [ "$REPAIR" = 1 ] || return 0; "$@"; }
         udc_put() { [ "$REPAIR" = 1 ] || return 0; echo "$1" 2>/dev/null > "$UDC_FILE"; }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
-        last=""; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0
+        last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0
         while [ ! -e "$CTL/usb-watch.off" ]; do
-            case "$(cat "$CTL/state" 2>/dev/null)" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
-            now=$(usb_now)
-            [ "$now" = "$last" ] || { usay "$now"; last=$now; }
-            cable=$(usb_read "$T/sys/class/power_supply/usb/online")
+            # The shell's own read for the state and the cable (no process per sample, as --cpu-cap does). The
+            # gadget's whole line (usb_now: about 15 processes) only when the cable changed and every 10th sample (30 s):
+            # it is a log line only, the repairs below read what they need (2026-12-08, S25+ procs: watchers at 21 % of a core).
+            st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
+            case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
+            # A sysfs read may yield data without a newline; keep it even if read reports EOF.
+            cable=""; IFS= read -r cable 2>/dev/null < "$T/sys/class/power_supply/usb/online" || :
+            if [ "$cable" != "$was_cable" ] || [ $((n % 10)) = 0 ]; then
+                now=$(usb_now)
+                [ "$now" = "$last" ] || { usay "$now"; last=$now; }
+                was_cable=$cable
+            fi
             # Offline at once on anything but cable=1 (no adbd, config or UDC write while unplugged); online again
             # only after two cable=1 samples in a row, so a VBUS bounce never resets the re-arm budget
             # (SuperManzDev/oneios-s25u-bringup 109c3bce, thermalsafe4).
@@ -1381,8 +1397,10 @@ case "$MODE" in
                 if e=$(printf V 2>&1 > "$wd"); then now="$now $wd:written"; else now="$now $wd:refused($e)"; fi
             done
             for w in /sys/class/watchdog/watchdog*; do
-                [ "$(cat "$w/state" 2>/dev/null)" = active ] || continue
-                case "$(cat "$w/identity" 2>/dev/null)" in *[Ss]oft*) ;; *) continue ;; esac
+                ws=""; IFS= read -r ws 2>/dev/null < "$w/state" || : # no process per file
+                [ "$ws" = active ] || continue
+                wi=""; IFS= read -r wi 2>/dev/null < "$w/identity" || :
+                case "$wi" in *[Ss]oft*) ;; *) continue ;; esac
                 d=/dev/${w##*/}
                 [ -c "$d" ] || continue
                 if e=$(printf V 2>&1 > "$d"); then now="$now $d:kicked"; else now="$now $d:refused($e)"; fi
@@ -1552,15 +1570,49 @@ case "$MODE" in
         reader_start
         TMO=""
         command -v timeout >/dev/null 2>&1 && TMO="timeout 2"
-        n=0 miss=0
-        while [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ]; do
-            st=$(for kd in "$@"; do $TMO getevent -pl "$kd" 2>/dev/null; done)
+        n=0 miss=0 refresh=0
+        while cur=""; IFS= read -r cur 2>/dev/null < "$KS/session" || :; [ "$cur" = "$tok" ]; do
+            st=$(for kd in "$@"; do
+                if keys=$($TMO getevent -pl "$kd" 2>/dev/null); then
+                    printf '%s\n' "$keys"
+                else
+                    echo ONEIOS_KEY_READ_FAILED
+                fi
+            done)
+            # Compare entire tokens: getevent prints idle capabilities without the
+            # literal asterisk that means EVIOCGKEY has the key down.
             held=0
-            case "$st" in *"KEY_VOLUMEUP*"*) case "$st" in *"KEY_VOLUMEDOWN*"*) held=1 ;; esac ;; esac
-            if [ $held = 1 ]; then n=$((n + 1)); miss=0
-            elif [ $n -gt 0 ]; then miss=$((miss + 1)); [ $miss -lt 2 ] || { n=0; miss=0; }
+            if printf '%s\n' "$st" | awk '{
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "KEY_VOLUMEUP*") up = 1
+                    if ($i == "KEY_VOLUMEDOWN*") down = 1
+                }
+            } END { exit !(up && down) }'; then held=1
+            fi
+            # A failed read contributes no held keys. Rediscover evdev nodes if
+            # one went away or was reused for a device with no volume capability.
+            # Rate-limit the full scan while the input device is unavailable.
+            have_devices=0
+            case "$st" in
+                *ONEIOS_KEY_READ_FAILED*) ;;
+                *KEY_VOLUMEUP*) case "$st" in *KEY_VOLUMEDOWN*) have_devices=1 ;; esac ;;
+            esac
+            if [ "$refresh" -gt 0 ]; then refresh=$((refresh - 1)); fi
+            if [ "$have_devices" -eq 0 ] && [ "$refresh" -eq 0 ]; then
+                refresh=4
+                if all=$($TMO getevent -pl 2>/dev/null); then
+                    devices=$(printf '%s\n' "$all" | volume_devices)
+                    # Intentional split: volume_devices emits only /dev/input/eventN lines.
+                    # shellcheck disable=SC2086
+                    [ -z "$devices" ] || set -- $devices
+                fi
+            fi
+            if [ "$held" -eq 1 ]; then n=$((n + 1)); miss=0
+            elif [ "$n" -gt 0 ]; then miss=$((miss + 1)); [ "$miss" -lt 2 ] || { n=0; miss=0; }
             fi
             if [ $n -ge 7 ]; then
+                # The final ioctl, especially on a removed device, can outlive its session.
+                [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ] || break
                 n=0 miss=0
                 ask_return "keys: Volume Up + Volume Down down for 3 s (polled)"
             fi
@@ -1621,7 +1673,8 @@ case "$MODE" in
             # A return someone else started (the app, adb, the key readers) is
             # theirs, with its own guard. Any other state, an unreadable one
             # included, is still this session.
-            case "$(cat "$CTL/state" 2>/dev/null)" in
+            st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || : # no process each second
+            case "$st" in
                 returning|returned) echo "$(date '+%F %T') watcher: a return is under way or done; nothing to do"; exit 0 ;;
             esac
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
@@ -1783,7 +1836,8 @@ command -v ps >/dev/null 2>&1 || refuse "no ps: the key readers could not be tol
 KEYS=$(getevent -pl 2>/dev/null)
 case "$KEYS" in *KEY_VOLUMEUP*) ;; *) refuse "no Volume Up key found (getevent)" ;; esac
 case "$KEYS" in *KEY_VOLUMEDOWN*) ;; *) refuse "no Volume Down key found (getevent)" ;; esac
-KDEVS=$(printf '%s\n' "$KEYS" | awk '/^add device/ { dev = $NF } /KEY_VOLUME(UP|DOWN)/ { print dev }' | sort -u)
+KDEVS=$(printf '%s\n' "$KEYS" | volume_devices)
+[ -n "$KDEVS" ] || refuse "no evdev nodes for the volume keys (getevent)"
 BAT=/sys/class/power_supply/battery
 CAP=$(cat $BAT/capacity 2>/dev/null)
 BST=$(cat $BAT/status 2>/dev/null)

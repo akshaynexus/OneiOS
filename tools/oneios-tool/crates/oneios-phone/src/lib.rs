@@ -7,6 +7,7 @@
 
 pub mod adb;
 pub mod app;
+mod benchmark;
 pub mod checks;
 pub mod cpu;
 pub mod cycle;
@@ -22,9 +23,11 @@ pub mod procs;
 pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
+pub mod screenshot;
 pub mod session;
 pub mod sim;
 pub mod sparse;
+pub mod standby;
 pub mod wifi;
 
 pub use checks::{checks_main, ChecksCli};
@@ -43,12 +46,26 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Run or report a native-display benchmark (logs stay local)
+    Benchmark {
+        #[command(subcommand)]
+        command: benchmark::Command,
+    },
     /// Root, the host phone (the table entry xnuhost will pick), the installed app, the session, and what
     /// `oneios_root.sh status` says (read only)
     Status {
         /// Again every SECONDS (default 5) until Ctrl-C
         #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "5")]
         watch: Option<u64>,
+    },
+    /// Read-only screen-off case, battery, CPU and suspend metrics as TSV (five seconds between samples)
+    Standby {
+        /// Short label attached to every row (ASCII letters, digits, hyphens or underscores)
+        #[arg(value_parser = standby::parse_label)]
+        label: String,
+        /// Number of samples (2–120)
+        #[arg(value_parser = clap::value_parser!(u32).range(2..=120))]
+        count: u32,
     },
     /// The session's logs by name: print, filter, follow live, save (runs beside a session: read only)
     Log(LogArgs),
@@ -170,6 +187,12 @@ pub enum Command {
     Inject {
         #[command(subcommand)]
         command: InjectCommand,
+    },
+    /// Take the guest's standard iOS screenshot in native takeover and save the new PNG.
+    Screenshot {
+        /// A new PNG output path on this computer.
+        #[arg(long)]
+        out: std::path::PathBuf,
     },
     /// Only during a session: the panel's level (/sys/class/backlight/panel0-backlight/brightness)
     Backlight {
@@ -408,6 +431,12 @@ pub enum SimCommand {
     },
     /// Pre-switch eSIM & eUICC readiness check (eUICC state, slot-switch mode, active/stored counts, LPA services)
     Esim,
+    /// Read eSIM profile counts in a running iOS Takeover session (no changes)
+    Profiles {
+        /// Physical modem slot to query; this does not select or change the active SIM
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        slot: u8,
+    },
     /// Probe Samsung `rild` AIDL `IRadio*` v2 HALs over `/dev/binder` using `cellctl` (read-only by default; `--live` in a session)
     Probe {
         /// Restrict to slot 1 or 2 (default: both slots)
@@ -430,6 +459,8 @@ pub enum SimCommand {
 
 #[derive(clap::Subcommand)]
 pub enum InjectCommand {
+    /// Press and release the guest's power key once (takeover only).
+    Power,
     /// One tap at X Y (percent of the screen)
     Tap { x: f64, y: f64 },
     /// A swipe from X1 Y1 to X2 Y2 (percent) in STEPS moves over MS milliseconds (defaults 12 and 200: a quick
@@ -583,7 +614,9 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
 pub fn main(cli: Cli) -> i32 {
     let serial = cli.serial.as_deref();
     let result = match cli.command {
+        Command::Benchmark { command } => benchmark::execute(serial, command),
         Command::SparseWrite { out, gunzip, expect_size } => phone::sparse_write(&out, gunzip, expect_size),
+        Command::Standby { label, count } => Adb::connect(serial).and_then(|adb| standby::run(&adb, &label, count)),
         Command::Status { watch: None } => Adb::connect(serial).and_then(|adb| phone::status(&adb)),
         Command::Status { watch: Some(seconds) } => Adb::connect(serial).and_then(|adb| {
             log::catch_stop();
@@ -631,6 +664,7 @@ pub fn main(cli: Cli) -> i32 {
             None => sim::status(&adb, true, &None),
             Some(SimCommand::Status { detail, save }) => sim::status(&adb, detail, &save),
             Some(SimCommand::Esim) => sim::esim(&adb),
+            Some(SimCommand::Profiles { slot }) => sim::profiles(&adb, slot),
             Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) => {
                 sim::probe(&adb, slot, binary.as_deref(), live, timeout_ms, &save)
             }
@@ -646,8 +680,12 @@ pub fn main(cli: Cli) -> i32 {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
         }
+        Command::Inject { command: InjectCommand::Power } => {
+            Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
+        }
         Command::Inject { command } => {
             let g = match command {
+                InjectCommand::Power => unreachable!("power is handled above"),
                 InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
                 InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
                     session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }
@@ -655,6 +693,7 @@ pub fn main(cli: Cli) -> i32 {
             };
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
+        Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
         Command::Backlight { command: BacklightCommand::Status } => {
             Adb::connect(serial).and_then(|adb| session::backlight_status(&adb))
         }
@@ -826,6 +865,23 @@ mod cli_tests {
     }
 
     #[test]
+    fn phone_standby_requires_a_safe_label_and_bounded_count() {
+        let parsed =
+            TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "standby", "ios-locked", "60"]).unwrap();
+        assert_eq!(parsed.cli.serial.as_deref(), Some("TEST"));
+        match parsed.cli.command {
+            Command::Standby { label, count } => {
+                assert_eq!(label, "ios-locked");
+                assert_eq!(count, 60);
+            }
+            _ => panic!("expected standby"),
+        }
+        for (label, count) in [("a b", "5"), ("ios", "1"), ("ios", "121")] {
+            assert!(TestPhoneCli::try_parse_from(["phone", "standby", label, count]).is_err());
+        }
+    }
+
+    #[test]
     fn phone_ioslog_and_pull_log_live_args_parse() {
         let parsed = TestPhoneCli::try_parse_from([
             "phone",
@@ -883,6 +939,10 @@ mod cli_tests {
 
         let esim = TestPhoneCli::try_parse_from(["phone", "sim", "esim"]).unwrap();
         assert!(matches!(esim.cli.command, Command::Sim { command: Some(SimCommand::Esim) }));
+        let profiles = TestPhoneCli::try_parse_from(["phone", "sim", "profiles", "--slot", "2"]).unwrap();
+        assert!(matches!(profiles.cli.command, Command::Sim { command: Some(SimCommand::Profiles { slot: 2 }) }));
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "profiles"]).is_err());
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "profiles", "--slot", "3"]).is_err());
 
         let probe =
             TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"])

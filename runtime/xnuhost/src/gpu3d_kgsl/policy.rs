@@ -510,6 +510,16 @@ impl Policy {
         }
     }
 
+    /// Use the guest's refresh when no explicit work-interval deadline is available.
+    pub fn set_refresh_budget(&mut self, hz: u32) -> bool {
+        if !(24..=240).contains(&hz) {
+            return false;
+        }
+        self.budget_us = (1_000_000 + hz / 2) / hz;
+        self.slow_budget_us = self.budget_us.max(16_667);
+        true
+    }
+
     /// Enables the 3-tier `Governor <-> Mid <-> Top` ladder using hardware ratio `mid_hw_x16` (`top_hz / mid_hz * 16`).
     /// Disabled automatically when `down_at_bottom` (`gpu-down=bottom`) is active.
     pub fn configure_mid(&mut self, mid_hw_x16: u32) {
@@ -874,7 +884,7 @@ impl Policy {
                     && fast_for_hw
                     && (self.misses == 0
                         || (self.fast_at_top >= MID_DECAY_DELAY
-                            && (self.fast_at_top - MID_DECAY_DELAY) % MID_DECAY_STEP == 0))
+                            && (self.fast_at_top - MID_DECAY_DELAY).is_multiple_of(MID_DECAY_STEP)))
                 {
                     self.mid_x16 = (self.mid_x16 - 1).max(hw_ratio);
                 }
@@ -904,7 +914,7 @@ impl Policy {
                     true
                 } else {
                     self.fast_at_top >= POST_MISS_DECAY_DELAY
-                        && (self.fast_at_top - POST_MISS_DECAY_DELAY) % POST_MISS_DECAY_STEP == 0
+                        && (self.fast_at_top - POST_MISS_DECAY_DELAY).is_multiple_of(POST_MISS_DECAY_STEP)
                 };
                 if decay {
                     // A spike at the governor's clock (e.g. during boot) must not lock the GPU at TOP forever:
