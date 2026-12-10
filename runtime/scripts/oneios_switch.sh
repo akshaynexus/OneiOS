@@ -849,33 +849,27 @@ takeover_checks() { # <xnuhost to ask>
     [ $n -gt 0 ] || refuse "session-mode=takeover (from $SMODE_FROM): no CPU policy for its CPU cap (/sys/devices/system/cpu/cpufreq/policy*)"
     [ -r "$T/sys/class/power_supply/battery/temp" ] ||
         refuse "session-mode=takeover (from $SMODE_FROM): the cell's temperature, its CPU cap's input, is not readable"
-    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); a CPU cap from the cell's temperature (50 C up); the way back as in every session"
+    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); a thermal CPU cap (battery at 50 C or supported case sensor); the way back as in every session"
 }
 
-# The Android takeover's CPU cap (--cpu-cap): levels from the cell (power_supply/battery/temp, in tenths of a degree
-# C) only; the case (Samsung's lrp; the board thermistor where there is none) is read and logged, never a level.
-# Re-judged 2026-11-23 from the hosted sessions of that day (OneiOS out/session-logs/2026-11-23-mac-*): a hosted
-# session has no cap of ours either (One UI's SSRM goes with system_server in both modes) and runs on the kernel's own
-# trips (the SoC at 92-95 C), with the case at 44-50.1 C and the cell up to 43.6 C. The first cap (case 46/48/50 C,
-# cell 46/47/48 C) would have cut the clocks at once in such a session and ended it at the case's 50 C. The case is
-# the skin, not the hardware, and the kernel's junction trips already protect the SoC; what nothing in a session
-# guards is the cell while the SoC heats it (the kernel's battery driver stops charging and, far higher, shuts the
-# phone down, but caps no CPU). So the cap acts only on the cell, above anything a hosted session reached:
-#   level 1: the cell at 50 C: each policy's scaling_max_freq at 80 % of its top
-#   level 2: the cell at 52 C: 60 %
-#   level 3: the cell at 55 C: still 60 %, and a return to One UI is asked (in place, as every return:
-#            session/return.request)
-# A level is left one step at a time when the cell is 2 C under it for 3 readings in a row. 50-55 C sits under the
-# usual 60 C discharge limit of a Li-ion cell [a guess: Samsung's own battery limits were not read on the phone].
+# The Android takeover's CPU cap (--cpu-cap) uses the battery readings on all devices.
+# On the Galaxy S25 base SM-S931B (pa1q / SM8750), validated lrp readings may also cap:
+#   level 1: cell 50 C or case 45 C: each policy's scaling_max_freq at 80 % of its top
+#   level 2: cell 52 C or case 47 C: 60 %
+#   level 3: cell 55 C: still 60 %, and a return to One UI is asked in place.
+# A level is left one step at a time when the readings that drive it are 2 C below
+# its threshold for three readings in a row. Case alone does not ask for a return.
 # Only scaling_max_freq of the policies clocks_save saved is written, never above the top clocks_tops wrote, never
 # under cpuinfo_min_freq; never scaling_min_freq, a thermal node, a GPU node or /sys/power.
 CAP_EVERY=2
 CAP_CELL_LIMIT=550
-cap_level() { # <case> <cell> <margin>, tenths of a degree: LV, the level those readings ask for (the case is not one)
+cap_level() { # <eligible case or empty> <cell> <margin>, tenths of a degree
     cl_b=$(($2 + $3))
-    if [ $cl_b -ge $CAP_CELL_LIMIT ]; then LV=3
-    elif [ $cl_b -ge 520 ]; then LV=2
-    elif [ $cl_b -ge 500 ]; then LV=1
+    cl_c=0
+    [ -z "$1" ] || cl_c=$(($1 + $3))
+    if [ "$cl_b" -ge "$CAP_CELL_LIMIT" ]; then LV=3
+    elif [ "$cl_b" -ge 520 ] || [ "$cl_c" -ge 470 ]; then LV=2
+    elif [ "$cl_b" -ge 500 ] || [ "$cl_c" -ge 450 ]; then LV=1
     else LV=0; fi
 }
 cap_pct() { case "$1" in 0) PCT=100 ;; 1) PCT=80 ;; *) PCT=60 ;; esac; }
@@ -967,6 +961,10 @@ case "$MODE" in
         csay() { echo "$(date '+%F %T') cpu-cap: $*"; }
         CASE_F="$T/sys/class/power_supply/battery/lrp" CASE_N=lrp
         [ -r "$CASE_F" ] || CASE_F="$T/sys/class/sec/sec-ap-thermistor/temperature" CASE_N=sec-ap-thermistor
+        case_cap=no
+        case "$(getprop ro.product.model):$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" in
+            SM-S931B:pa1q:SM8750:lrp) case_cap=yes ;;
+        esac
         CELL_F="$T/sys/class/power_supply/battery/temp"
         NODES=$(cap_policies "$CTL/base/clocks")
         [ -n "$NODES" ] || { csay "no CPU policy in $CTL/base/clocks: nothing to cap"; exit 0; }
@@ -1004,7 +1002,7 @@ case "$MODE" in
         }
         LEVEL=0 CASE=0 CELL=0 low=0 bad="" asked=0 t=0
         echo 0 > "$CTL/cpu-cap.level"
-        csay "watching every $CAP_EVERY s: case $CASE_F, cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; level 0: the hardware's top (clocks_tops)"
+        csay "watching every $CAP_EVERY s: case $CASE_F (cap=$case_cap), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; level 0: the hardware's top (clocks_tops)"
         while :; do
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) csay "the session is over (state '$st'): the cap ends at level $LEVEL"; exit 0 ;; esac
@@ -1012,23 +1010,29 @@ case "$MODE" in
             c="" b=""
             read -r c < "$CASE_F" 2>/dev/null
             read -r b < "$CELL_F" 2>/dev/null
-            # The cell decides; the case is only logged (a case that cannot be read is "?").
+            # Preserve the battery requirement; an unreadable case must not substitute a fake temperature.
             case "${c#-}" in ''|*[!0-9]*) c="" ;; esac
             case "${b#-}" in
                 ''|*[!0-9]*)
                     [ -n "$bad" ] || csay "the cell's reading is not a number (cell '$b', case '$c'): the level stays $LEVEL"
-                    bad=1 ;;
+                    bad=1 low=0 ;;
                 *)
                     bad="" CASE=$c CELL=$b
-                    cap_level "$CASE" "$CELL" 0
+                    cap_case=""
+                    [ "$case_cap" != yes ] || cap_case=$CASE
+                    cap_level "$cap_case" "$CELL" 0
                     if [ "$LV" -gt "$LEVEL" ]; then
                         # Up at once (level 3 caps as level 2 and asks for the return).
                         LEVEL=$LV low=0
                         cap_write "$LEVEL" || exit 0
                     elif [ "$LV" -lt "$LEVEL" ] && [ "$LEVEL" -lt 3 ]; then
-                        # Down one step only when the cell is 2 C under this level for 3 readings in a row.
-                        cap_level "$CASE" "$CELL" 20
-                        if [ "$LV" -lt "$LEVEL" ]; then low=$((low + 1)); else low=0; fi
+                        # Down one step after the active sensors stay 2 C below threshold for three readings.
+                        cap_level "$cap_case" "$CELL" 20
+                        if [ "$LV" -lt "$LEVEL" ] && { [ "$case_cap" != yes ] || [ -n "$cap_case" ]; }; then
+                            low=$((low + 1))
+                        else
+                            low=0
+                        fi
                         if [ $low -ge 3 ]; then LEVEL=$((LEVEL - 1)) low=0; cap_write "$LEVEL" || exit 0; fi
                     else
                         low=0
@@ -1036,7 +1040,7 @@ case "$MODE" in
                     if [ "$LEVEL" = 3 ] && [ $asked = 0 ]; then
                         asked=1
                         [ -e "$SESSION/return.request" ] ||
-                            echo "thermal: the Android takeover's limit: cell $(deg "$CELL") (limit $(deg "$CAP_CELL_LIMIT")), case $(tdeg "$CASE") ($CASE_N, not a limit) at $(date '+%F %T')" > "$SESSION/return.request"
+                            echo "thermal: the Android takeover's limit: cell $(deg "$CELL") (limit $(deg "$CAP_CELL_LIMIT")), case $(tdeg "$CASE") ($CASE_N) at $(date '+%F %T')" > "$SESSION/return.request"
                         csay "level 3: a return to One UI is asked (session/return.request); the cap stays at 60 % until it ends"
                     fi ;;
             esac
@@ -2039,7 +2043,7 @@ kill -9 $(pidof zygote64) $(pidof zygote) 2>/dev/null
 rmdir "$CTL/stop.lock" 2>/dev/null
 # system_server is gone, so nothing of One UI writes the clock caps any more.
 clocks_tops
-# The Android takeover's CPU cap: from the hardware's top just written, lower only when the cell is hot (50 C up).
+# The Android takeover CPU cap uses the battery, plus the S25 base case sensor where supported.
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
 if [ "$SMODE" = takeover ]; then

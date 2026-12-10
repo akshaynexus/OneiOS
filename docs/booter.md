@@ -2343,11 +2343,17 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   starts after the input began (the boot's, the first vCPU's), which the C left to the exit. A grab that the kernel
   refuses ends the start (`input: touch-exclusive: EVIOCGRAB ... refused`), which is a return like any exit.
 - Nothing else of xnuhost changes: the bridges, the CPU placement, the RAM, the display are the session's. The mode's
-  other parts are the fork's (its stops of Android's services, the CPU cap from the cell at 50 C, the chord and the
+  other parts are the fork's (its stops of Android's services, the CPU cap, the chord and the
   in-place return, the restart only where that cannot work: [oneos/interface.md](../oneos/interface.md) 4a); xnuhost
   has nothing of them to put back. The RAM the stops free is in `MemAvailable` when xnuhost starts (the switch waits
   for each to end first), so `ram=auto` (2.2) gives the guest its share of it with no setting of its own; the
   headroom (`ram-session-reserve`) stays the measured one (below, "The RAM").
+- **CPU cap:** The Takeover watcher limits CPU clocks from a 50 C battery reading and asks for return at 55 C.
+  On Galaxy S25 SM-S931B (pa1q / SM8750), a readable Samsung `lrp` case sensor can also cap clocks at 45 C
+  (80%) or 47 C (60%); it does not trigger a return. Recovery steps down after three consecutive valid readings
+  at least 2 C below the active thresholds. No vendor-service stop list changed. Inspect `control/cpu-cap.log`
+  for the sensor, selected level and per-policy readback: the Galaxy S25 must be retested to see whether the cap
+  holds with its vendor performance services running.
 
 `xnuhost --host-info [--host-device ...] [--host-props FILE] [--config FILE]` prints one line and exits 0 (2 for a
 `host-device=` that names no row), without an image: `host-info: device=galaxy-s24-ultra takeover=yes (matched by
