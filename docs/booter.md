@@ -2343,17 +2343,26 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   starts after the input began (the boot's, the first vCPU's), which the C left to the exit. A grab that the kernel
   refuses ends the start (`input: touch-exclusive: EVIOCGRAB ... refused`), which is a return like any exit.
 - Nothing else of xnuhost changes: the bridges, the CPU placement, the RAM, the display are the session's. The mode's
-  other parts are the fork's (its stops of Android's services, the CPU cap, the chord and the
-  in-place return, the restart only where that cannot work: [oneos/interface.md](../oneos/interface.md) 4a); xnuhost
+  other parts are the fork's (its stops of Android's services, the independent case and battery CPU caps, the chord
+  and the in-place return, the restart only where that cannot work: [oneos/interface.md](../oneos/interface.md) 4a); xnuhost
   has nothing of them to put back. The RAM the stops free is in `MemAvailable` when xnuhost starts (the switch waits
   for each to end first), so `ram=auto` (2.2) gives the guest its share of it with no setting of its own; the
   headroom (`ram-session-reserve`) stays the measured one (below, "The RAM").
-- **CPU cap:** The Takeover watcher limits CPU clocks from a 50 C battery reading and asks for return at 55 C.
-  On Galaxy S25 SM-S931B (pa1q / SM8750), a readable Samsung `lrp` case sensor can also cap clocks at 45 C
-  (80%) or 47 C (60%); it does not trigger a return. Recovery steps down after three consecutive valid readings
-  at least 2 C below the active thresholds. No vendor-service stop list changed. Inspect `control/cpu-cap.log`
-  for the sensor, selected level and per-policy readback: the Galaxy S25 must be retested to see whether the cap
-  holds with its vendor performance services running.
+  The runtime switch applies the stricter of these two `scaling_max_freq` caps. The reversible case cap uses the
+  Samsung `lrp` case sensor (or the board thermistor fallback): 45/47/50 C selects 80/65/50 % of each saved CPU
+  policy's top on other phones. On the Galaxy S25 SM-S931B (pa1q / SM8750), the runtime watcher uses battery only
+  by default. Set `s25-case-cpu-cap=1` in the session config (for example, `oneios-tool phone conf set s25-case-cpu-cap=1`
+  before switching) to opt in to `lrp` at 45/47 C (80/60 %). With no readable `lrp`, it stays battery-only.
+  Set it back to `0` to return to battery-only for the next session. This does not affect the battery cap or
+  change other models. Check `control/cpu-cap.log` for the active policy and clock readback. The case level cools
+  down one step after 3 consecutive readings more than 2 C below that level's threshold. An unreadable or invalid
+  sample resets the recovery streak without relaxing the cap. The independent battery cap retains 50/52/55 C
+  at 80/60/60 % and its existing 2 C / 3-sample recovery
+  for levels 1-2; **battery level 3 alone** requests `session/return.request` and holds its 60 % cap until return.
+  A case-only level 3 is reversible and never requests return; if both caps are active,
+  the lower percentage applies (for example, case level 3 caps at 50 % while battery level 3 still requests return
+  with its own 60 % cap). The switch writes only CPU `scaling_max_freq`, bounded by the saved top and hardware
+  minimum; it does not write thermal, GPU, or power nodes.
 
 `xnuhost --host-info [--host-device ...] [--host-props FILE] [--config FILE]` prints one line and exits 0 (2 for a
 `host-device=` that names no row), without an image: `host-info: device=galaxy-s24-ultra takeover=yes (matched by
