@@ -837,8 +837,9 @@ fn blob_rows_bgrx_parallel(scan: &Scan, entries: &[Entry], rect: &Rect, dst: &Fr
 /// assembled relative to the tile's start, across segment boundaries). One pass over the frame, row by row: each guest
 /// segment is taken as one slice and split between the tiles at the tile boundaries, not one `guest` walk a tile row.
 /// False: a segment is not guest RAM, the blob is shorter than the frame, the stride cannot hold a row, or `out` is too
-/// small. Not cryptographic: a change that keeps a tile's word sum and rotated-xor is missed, which screen content
-/// (unlike an adversary) does not arrange.
+/// small. Per-row hashes are folded with the row index and an odd multiplier, so the 64 rows of a solid tile never
+/// cancel (a plain rotate-and-xor would give every solid tile the same hash). Not cryptographic: a change that keeps
+/// a tile's word sum and rotated-xor is missed, which screen content (unlike an adversary) does not arrange.
 pub(crate) fn blob_tile_hashes(
     entries: &[Entry],
     offset: u64,
@@ -904,7 +905,7 @@ pub(crate) fn blob_tile_hashes(
                         words += 1;
                     }
                     let i = (y / tile) as usize * tiles_x as usize + (x / tile) as usize;
-                    out[i] = out[i].rotate_left(7) ^ mix_tile(sum, xr, words);
+                    out[i] = fold_tile_row(out[i], mix_tile(sum, xr, words), y);
                     x += tw;
                     if x >= width {
                         break;
@@ -920,6 +921,14 @@ pub(crate) fn blob_tile_hashes(
         seg_start = ss;
     }
     true
+}
+
+/// Folds one tile row's hash into the tile's. Multiplication by an odd constant (invertible) with the row index mixed
+/// in: 64 identical rows (a solid tile has exactly that many) cannot cancel the way a plain rotate-and-xor does, where
+/// the 64 rotations of one value xor back to zero and every solid tile then hashed to the same number.
+#[inline]
+fn fold_tile_row(acc: u64, row: u64, y: u32) -> u64 {
+    acc.wrapping_mul(0xFF51_AFD7_ED55_8CCD).wrapping_add(row ^ u64::from(y).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
 /// The mixed per-row hash of one tile row: the sum of its u64 words, their rotated xor, and the word count.

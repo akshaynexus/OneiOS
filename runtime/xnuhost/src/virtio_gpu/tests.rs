@@ -1780,6 +1780,34 @@ fn blob_tile_hashes_track_changed_tiles_across_segment_splits() {
     assert!(!blob_tile_hashes(&elsewhere, 0, stride, (w, h), 64, &mut out), "a segment that is not RAM");
 }
 
+/// Solid tiles (`blob_tile_hashes`): a 64x64 tile is 64 identical rows, which a rotate-and-xor row fold cancels to
+/// one value whatever the colour. Two solid colours must hash differently, and a solid-colour change must show up as
+/// damage: the regression was that every solid tile hashed to 0.
+#[test]
+fn blob_tile_hashes_distinguish_solid_colours() {
+    testing::install();
+    let (w, h) = (64u32, 64u32);
+    let stride = w * 4;
+    let bytes = (stride * h) as usize;
+    let ram = GuestRam::new(bytes);
+    let entries = vec![Entry::new(ram.pa(0), bytes as u32)];
+    let mut hashes = Vec::new();
+    for colour in [[0x00u8, 0x00, 0x00, 0xff], [0x11, 0x22, 0x33, 0xff], [0xff, 0xff, 0xff, 0xff]] {
+        let mut frame = vec![0u8; bytes];
+        for pixel in frame.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&colour);
+        }
+        ram.write(0, &frame);
+        let mut out = vec![0u64; 1];
+        assert!(blob_tile_hashes(&entries, 0, stride, (w, h), 64, &mut out), "one solid tile");
+        hashes.push(out[0]);
+    }
+    assert_ne!(hashes[0], hashes[1], "black and a dark grey must hash differently");
+    assert_ne!(hashes[1], hashes[2], "a dark grey and white must hash differently");
+    assert_ne!(hashes[0], hashes[2], "black and white must hash differently");
+    assert!(hashes.iter().all(|&h| h != 0), "no solid tile folds to zero: {hashes:?}");
+}
+
 /// Parallel 4-strip `blob_rows_bgrx` (`xh-drm-copy` + `xh-drm-cp1..3`) matches single-threaded `Gpu::rows_into`
 /// byte-for-byte across S24 Ultra dimensions/mismatched strides (`1440x3120`, `scan.stride 5888 != d.stride 5760`),
 /// multi-segment guest backings including mid-pixel segment splits, partial dirty rects, matching strides with

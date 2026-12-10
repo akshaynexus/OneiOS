@@ -3601,6 +3601,11 @@ fn drm_apply_commit(d: &Display, drm: &mut Drm, c: PendingCommit, result: Commit
                 drm.present = Present::Dirty;
                 let (front, full) = (drm.chain.front, drm.full(&d.frame));
                 drm.chain.failed(front, full);
+                // The copied frame was never shown: the panel still holds the frame before it, so the copy thread's
+                // tile baseline (committed when its copy finished) no longer describes the panel. Invalidate it, or
+                // the next flush of the same pixels would take the skip branch and the full repair copy of `front`,
+                // which `failed` just marked stale, would never run.
+                drm.damage_epoch = drm.damage_epoch.wrapping_add(1);
             }
             Present::Dirty => {
                 drm.chain.submitting = None;

@@ -628,26 +628,28 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     assert!(q.supersede().is_none()); // queue already empty, but generation bumped
     assert!(!q.is_current(popped_gen)); // xh-drm-copy sees stale gen and skips drawing old pixels
 
-    // Case C: two rapid async posts preserve disjoint damage but only notify once.
+    // Case C: two rapid async posts preserve disjoint damage but only notify once. The rectangles are far apart on
+    // purpose: DamageSet merges rectangles that touch (even at a corner), so a touching pair would come back as one.
     let (g3, _, wake3) = q.post(make_job(12, (0, 0, 50, 50)), false).unwrap();
-    let (g4, _, wake4) = q.post(make_job(13, (50, 50, 50, 50)), false).unwrap();
+    let (g4, _, wake4) = q.post(make_job(13, (200, 200, 50, 50)), false).unwrap();
     assert!(wake3 && !wake4);
     assert!(!q.is_current(g3) && q.is_current(g4));
     let (_, merged) = q.take().unwrap();
     assert_eq!(merged.seq, 13);
-    assert_eq!(merged.damage.rects(), &[(50, 50, 50, 50), (0, 0, 50, 50)]);
+    assert_eq!(merged.damage.rects(), &[(200, 200, 50, 50), (0, 0, 50, 50)]);
 
     // Case D: display-ack=send on DRM path: empty mailbox acks at enqueue, a second unpopped frame falls back to done
     // backpressure while preserving merged damage, and once popped the next frame acks at enqueue again.
     let (g_send1, ack_send1, wake_send1) = q.post(make_job(20, (0, 0, 40, 40)), true).unwrap();
     assert!(ack_send1, "empty DRM mailbox answers at enqueue under display-ack=send");
-    let (g_send2, ack_send2, wake_send2) = q.post(make_job(21, (40, 40, 40, 40)), true).unwrap();
+    // Disjoint again: a corner-touching pair would be merged into one rectangle by DamageSet.
+    let (g_send2, ack_send2, wake_send2) = q.post(make_job(21, (200, 200, 40, 40)), true).unwrap();
     assert!(!ack_send2, "second unpopped frame falls back to done backpressure");
     assert!(wake_send1 && !wake_send2);
     assert!(!q.is_current(g_send1) && q.is_current(g_send2));
     let (_, j_merged) = q.take().unwrap();
     assert_eq!((j_merged.seq, j_merged.acked), (21, false));
-    assert_eq!(j_merged.damage.rects(), &[(40, 40, 40, 40), (0, 0, 40, 40)]);
+    assert_eq!(j_merged.damage.rects(), &[(200, 200, 40, 40), (0, 0, 40, 40)]);
     let (_, ack_send3, wake_send3) = q.post(make_job(22, (0, 0, 10, 10)), true).unwrap();
     assert!(ack_send3, "once copy thread popped prior job, next frame acks at enqueue again");
     assert!(wake_send3, "draining the mailbox rearms its next wake");
