@@ -3,6 +3,9 @@
 
 #include "submit_wire.hpp"
 
+#include <chrono>
+#include <thread>
+
 namespace oneios::arcturus {
 
 // One link owns one IOKit connection; all commands are serialized by its
@@ -50,6 +53,89 @@ public:
         return 0;
     }
 
+    // The host provides a single response mailbox per context (HOST3D
+    // blob 0). Keep it mapped until the owning IOKit connection closes.
+    int open_control() {
+        if (failed_ || !rings_ || control_)
+            return EINVAL;
+        const int result = [this]() {
+            std::vector<uint8_t> in(32), out(8);
+            put32(in, 0, 2); // HOST3D
+            put32(in, 4, 1); // MAPPABLE
+            put64(in, 8, control_bytes);
+            if (const int e = link_.call(3, in, out))
+                return e;
+            if (out.size() != 8 || !read32(out, 0) || !read32(out, 4))
+                return EPROTO;
+            const Blob mailbox{read32(out, 0), read32(out, 4), control_bytes};
+            void* mapped = nullptr;
+            if (const int e = map(mailbox, mapped))
+                return e;
+            const auto addr = reinterpret_cast<uintptr_t>(mapped);
+            if ((addr & 3) || addr > UINTPTR_MAX - control_bytes)
+                return EPROTO;
+            auto* words = static_cast<uint32_t*>(mapped);
+            const auto offset = __atomic_load_n(words + 1, __ATOMIC_ACQUIRE);
+            if (offset < 8 || (offset & 3) || offset > control_bytes - 32)
+                return EPROTO;
+            control_ = words;
+            response_ = words + offset / sizeof(uint32_t);
+            return 0;
+        }();
+        if (result)
+            failed_ = true; // Opening twice could lose the original mailbox.
+        return result;
+    }
+
+    int get_param(uint32_t param, uint64_t& value) {
+        value = 0;
+        std::vector<uint8_t> fields(24);
+        put32(fields, 0, 0x10); // Linux MSM_PIPE_3D0
+        put32(fields, 4, param);
+        const int e = control_ioctl(0xc0186440, fields, true);
+        if (!e)
+            value = read64(fields, 8);
+        return e;
+    }
+
+    int va_aperture(uint64_t& base, uint64_t& bytes) {
+        base = bytes = 0;
+        uint64_t start = 0, size = 0;
+        if (const int e = get_param(0x0e, start))
+            return e;
+        if (const int e = get_param(0x0f, size))
+            return e;
+        if (!start || !size || ((start | size) & 4095) || start > UINT64_MAX - size)
+            return EPROTO;
+        base = start;
+        bytes = size;
+        return 0;
+    }
+
+    int create_queue(uint32_t priority, uint32_t& queue) {
+        queue = 0;
+        std::vector<uint8_t> fields(12);
+        put32(fields, 4, priority);
+        const int e = control_ioctl(0xc00c644a, fields, true);
+        if (e)
+            return e;
+        queue = read32(fields, 8);
+        if (!queue) {
+            failed_ = true;
+            return EPROTO;
+        }
+        return 0;
+    }
+
+    // Queue ownership and outstanding GPU fences must already be checked.
+    int close_queue(uint32_t queue) {
+        if (!queue)
+            return EINVAL;
+        std::vector<uint8_t> fields(4);
+        put32(fields, 0, queue);
+        return control_ioctl(0x4004644b, fields, false);
+    }
+
     // address == 0 creates guest pages. A nonzero address imports pages
     // already owned and retained by the caller (for example, an IOSurface).
     // The caller allocates this aligned IOVA from the context's real VA range.
@@ -59,7 +145,7 @@ public:
             ((iova | bytes | address) & 4095) || iova > UINT64_MAX - bytes ||
             uint64_t(address) > UINTPTR_MAX - bytes)
             return EINVAL;
-        if (next_blob_ > UINT32_MAX)
+        if (next_blob_ > UINT32_MAX || sequence_ == UINT32_MAX)
             return EOVERFLOW;
         constexpr size_t args = 32, gem = 40;
         const uint32_t id = static_cast<uint32_t>(next_blob_++);
@@ -129,6 +215,8 @@ public:
         if (failed_ || ring == 0 || ring >= rings_ || command.size() < 36 || command.size() > 65536 ||
             command.size() % 4 || read32(command, 0) != 7 || read32(command, 4) != command.size())
             return EINVAL;
+        if (sequence_ == UINT32_MAX)
+            return EOVERFLOW;
         std::vector<uint8_t> in(16 + command.size()), out(8);
         put32(in, 0, 1); // Return a real virtio fence.
         put32(in, 4, ring);
@@ -159,6 +247,57 @@ public:
     }
 
 private:
+    int control_ioctl(uint32_t command, std::vector<uint8_t>& fields, bool copy_out) {
+        if (failed_ || !control_)
+            return EINVAL;
+        if (sequence_ == UINT32_MAX)
+            return EOVERFLOW; // Never accept a response from before a wrap.
+        const uint32_t seq = ++sequence_;
+        const uint32_t response_bytes = 8 + (copy_out ? static_cast<uint32_t>(fields.size()) : 0);
+        std::vector<uint8_t> in(36 + fields.size()), out(8);
+        put32(in, 8, static_cast<uint32_t>(in.size() - 16));
+        put32(in, 16, 2); // MSM_CCMD_IOCTL_SIMPLE
+        put32(in, 20, static_cast<uint32_t>(in.size() - 16));
+        put32(in, 24, seq);
+        put32(in, 32, command);
+        for (size_t i = 0; i < fields.size(); ++i)
+            in[36 + i] = fields[i];
+        const auto abort = [this](int error) {
+            failed_ = true; // Do not race a late write into the same mailbox.
+            return error;
+        };
+        __atomic_store_n(response_ + 1, uint32_t(1), __ATOMIC_RELAXED); // invalid errno sentinel
+        __atomic_store_n(response_, response_bytes, __ATOMIC_RELEASE);
+        if (const int e = link_.call(5, in, out))
+            return abort(e);
+        if (out.size() != 8 || read64(out, 0))
+            return abort(EPROTO); // This command did not request a fence.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        for (;;) {
+            const auto seen = __atomic_load_n(control_, __ATOMIC_ACQUIRE);
+            if (seen == seq)
+                break;
+            if (seen > seq)
+                return abort(EPROTO);
+            if (std::chrono::steady_clock::now() >= until)
+                return abort(ETIMEDOUT);
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        if (__atomic_load_n(response_, __ATOMIC_RELAXED) != response_bytes)
+            return abort(EPROTO);
+        const uint32_t status = __atomic_load_n(response_ + 1, __ATOMIC_RELAXED);
+        if (status) {
+            const uint32_t error = 0u - status;
+            return error <= 4095 ? int(error) : abort(EPROTO);
+        }
+        if (copy_out) {
+            const volatile auto* payload = reinterpret_cast<const volatile uint8_t*>(response_ + 2);
+            for (size_t i = 0; i < fields.size(); ++i)
+                fields[i] = payload[i];
+        }
+        return 0;
+    }
+
     using DetailBuffer = std::vector<uint8_t>;
     static void put32(DetailBuffer& b, size_t i, uint32_t v) { detail::put32(b, i, v); }
     static void put64(DetailBuffer& b, size_t i, uint64_t v) { detail::put64(b, i, v); }
@@ -169,6 +308,9 @@ private:
         return uint64_t(read32(b, i)) | (uint64_t(read32(b, i + 4)) << 32);
     }
 
+    static constexpr uint64_t control_bytes = 16384;
+    uint32_t* control_ = nullptr;
+    uint32_t* response_ = nullptr;
     Link& link_;
     uint32_t rings_ = 0;
     bool failed_ = false;

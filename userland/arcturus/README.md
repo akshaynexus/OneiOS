@@ -27,6 +27,11 @@ reuse addresses or release a surface as if the submission never ran. The
 protocol regression uses a fake link; the IOKit implementation is not yet
 linked into an iOS target.
 
+The native-context control mailbox queries the real per-context GPU VA
+aperture and opens/closes submit queues. It checks reply sizes, sequence
+numbers and errors before using results; a late or malformed reply makes
+the connection unusable instead of reusing a potentially busy mailbox.
+
 The Adreno 750 tile-geometry patch applies to the exact upstream revision
 below. It does not enable A750 on the phone or pass the A750 ID off as
 A635. The 96-pixel horizontal granularity cannot use power-of-two
@@ -35,8 +40,8 @@ rounding. The existing A635 path remains the default upstream path.
 Remaining before staging:
 
 - Implement the HakiosGPU request adapter over the connection: query
-  the per-context GPU VA aperture and submit queues, manage BO and
-  IOSurface ownership, coordinate surface access, and retire resources
+  the per-context limits, allocate GPU VA, connect queue IDs to their
+  rings and fences, manage BO and IOSurface ownership, and retire resources
   after their fences. Bind it to the upstream engine transport factory.
 - Finish FD750 shader compiler selection and chip-specific PM4, including
   CCU/cache transitions, A7xx state, and format/compression handling;
