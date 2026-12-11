@@ -277,12 +277,6 @@ fn call(binder: *mut AIBinder, method: u32, what: &str, fill: impl FnOnce(&mut A
     call_with_status(binder, method, what, fill).ok()
 }
 
-#[derive(Clone, Copy)]
-enum CallFailure {
-    Transport,
-    Service { exception: i32, status: i32 },
-}
-
 fn call_with_status(
     binder: *mut AIBinder,
     method: u32,
@@ -785,12 +779,8 @@ impl HalBackend {
         let reply = call_with_status(session, SESSION_CONFIGURE_STREAMS, step, |p| {
             write_configuration_for(p, width, height, physical_id)
         })
-        .map_err(|failure| match failure {
-            // AIDL EX_SERVICE_SPECIFIC with camera.common.Status
-            // ILLEGAL_ARGUMENT or OPERATION_NOT_SUPPORTED. Binder death,
-            // permission failures, and busy cameras are not size failures.
-            CallFailure::Service { exception: -8, status: 1 | 4 } => "unsupported stream configuration",
-            _ => step,
+        .map_err(|failure| {
+            if preview_configuration_refused(failure) { "unsupported stream configuration" } else { step }
         })?;
         let Some(hal) = read_hal_stream(&mut AParcelRef(reply.0.0)) else {
             cam_log!("hal: configureStreams: the answer could not be read");
