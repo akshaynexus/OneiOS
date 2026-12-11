@@ -37,8 +37,10 @@ padded buffer size; the buffer is uploaded at pipeline creation, not per draw or
 The 64 KiB private limit and existing compute behavior are unchanged. The separate render buffer
 path is capped at 1 MiB per stage. No wallpaper or watchdog settings are changed.
 
-The translator regression assembles Flocon-sized tables for both stages, verifies descriptor-free
-SPIR-V and round-trips the pipeline cache. The runtime test checks allocation sizes and padding.
+`oneios-tool build guest metal-rt test` runs the runtime unit tests and the targeted translator
+regression. The latter requires `llvm-as` and `spirv-val` and fails if they are missing.
+It assembles Flocon-sized tables for both stages, verifies descriptor-free SPIR-V, and
+round-trips the pipeline cache. The runtime test checks allocation sizes and padding.
 On device, verify that Flocon compiles and draws through lock/wake before attributing any temperature or
 frame-rate improvement to the change.
 

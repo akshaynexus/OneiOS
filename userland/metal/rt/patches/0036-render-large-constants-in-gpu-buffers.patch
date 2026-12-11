@@ -635,10 +635,9 @@ index 0000000..86b64f3
 +!9 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
 diff --git a/crates/metal2vulkan/tests/render_constants.rs b/crates/metal2vulkan/tests/render_constants.rs
 new file mode 100644
-index 0000000..c761826
 --- /dev/null
 +++ b/crates/metal2vulkan/tests/render_constants.rs
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,100 @@
 +//! Regression for large constants in identity vertex and fragment shaders.
 +
 +use metal2vulkan::cache::PipelineArtifact;
@@ -661,6 +660,10 @@ index 0000000..c761826
 +    let bc = match llvm_assemble(&path) {
 +        Ok(bytes) => bytes,
 +        Err(AssembleError::Missing(why)) => {
++            assert!(
++                std::env::var_os("ONEIOS_REQUIRE_RENDER_TEST_TOOLS").is_none(),
++                "llvm-as is required for oneios-tool metal-rt test: {why}"
++            );
 +            eprintln!("SKIPPED llvm-as: {why}");
 +            return;
 +        }
@@ -708,7 +711,13 @@ index 0000000..c761826
 +        assert!(s.spirv.len() < 4096, "the blob leaked into the shader");
 +        match spirv_val(&s.spirv, "vulkan1.3", &[]) {
 +            Ok(()) => {}
-+            Err(L3Failure::Tooling(why)) => eprintln!("SKIPPED spirv-val: {why}"),
++            Err(L3Failure::Tooling(why)) => {
++                assert!(
++                    std::env::var_os("ONEIOS_REQUIRE_RENDER_TEST_TOOLS").is_none(),
++                    "spirv-val is required for oneios-tool metal-rt test: {why}"
++                );
++                eprintln!("SKIPPED spirv-val: {why}");
++            }
 +            Err(err) => panic!("invalid render constant SPIR-V: {err:?}"),
 +        }
 +    }
