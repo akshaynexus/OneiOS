@@ -1748,6 +1748,15 @@ fn stage_kb(stage: &str, build: Option<&str>) -> String {
 /// The stage's writable cached Apple kernelcache (`<stage>/kb-<build>/kernelcache.macho` or `<stage>/kb/kernelcache.macho`),
 /// used when `kb` lives inside read-only `runtime/lib/kb/` and the IPSW profile has no kernelcache member (e.g. A56 20F66).
 fn stage_cached_kernelcache(stage: &str, build: Option<&str>) -> Option<String> {
+    // OneOS keeps the 24A446 cache for the 20F66 image in kb/, even when
+    // 24A446 is not the runtime's default kernel. Pairing files still come
+    // from the selected kernel's kb directory; prelink verifies the hash.
+    if build == Some("20F66") {
+        let legacy = format!("{stage}/kb/kernelcache.macho");
+        if Path::new(&legacy).is_file() {
+            return Some(legacy);
+        }
+    }
     let other_build = runtime_json(stage)
         .ok()
         .and_then(|v| kernels_entry(&v, build))
@@ -1944,6 +1953,32 @@ fn make_image(rq: &Rq) -> Result<Done, Fail> {
 #[cfg(test)]
 mod stage_profile_tests {
     use super::*;
+
+    #[test]
+    fn ios16_finds_apps_cached_24a446_with_24b156_default() {
+        let dir = std::env::temp_dir().join(format!("oneios-serve-ios16-cache-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("runtime/lib/kb/24A446")).unwrap();
+        std::fs::create_dir_all(dir.join("kb")).unwrap();
+        std::fs::create_dir_all(dir.join("kb-24A446")).unwrap();
+        std::fs::write(
+            dir.join("runtime/runtime.json"),
+            r#"{"kernel":{"profile":"ios-27.2.1-24B156","path":"kernel/xnu.macho"},"kernels":[{"build":"24A446","path":"kernel/24A446/xnu.macho"}]}"#,
+        )
+        .unwrap();
+        let stage = dir.to_str().unwrap();
+        let legacy = format!("{stage}/kb/kernelcache.macho");
+        let versioned = format!("{stage}/kb-24A446/kernelcache.macho");
+        assert_eq!(stage_cached_kernelcache(stage, Some("20F66")), None);
+        std::fs::write(&legacy, b"app cache").unwrap();
+        assert_eq!(stage_cached_kernelcache(stage, Some("20F66")), Some(legacy.clone()));
+        assert_eq!(stage_kb(stage, Some("20F66")), format!("{stage}/runtime/lib/kb/24A446"));
+        assert_eq!(stage_cached_kernelcache(stage, Some("24A446")), None);
+        std::fs::write(&versioned, b"versioned cache").unwrap();
+        assert_eq!(stage_cached_kernelcache(stage, Some("20F66")), Some(legacy.clone()));
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(stage_cached_kernelcache(stage, Some("20F66")), Some(versioned));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn stage_kernel_and_pairings_follow_package_default_and_ios16_compatibility() {
