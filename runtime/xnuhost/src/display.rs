@@ -2612,14 +2612,23 @@ mod kms {
     const _: () = assert!(SYNC_FILE_INFO == 0xc038_3e04);
 
     pub fn fence_completed(fd: RawFd) -> bool {
-        // Zero num_fences asks only for summary status (no fence array copy).
-        let mut info = SyncFileInfo::default();
-        loop {
+        fence_completed_by(|| {
+            // Zero num_fences asks only for summary status (no fence array copy).
+            let mut info = SyncFileInfo::default();
             if call(fd, SYNC_FILE_INFO, &mut info) {
-                return info.status == 1;
+                Ok(info.status)
+            } else {
+                Err(std::io::Error::last_os_error())
             }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return false;
+        })
+    }
+
+    pub(super) fn fence_completed_by(mut query: impl FnMut() -> std::io::Result<i32>) -> bool {
+        loop {
+            match query() {
+                Ok(status) => return status == 1,
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(_) => return false,
             }
         }
     }

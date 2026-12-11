@@ -1667,6 +1667,29 @@ fn kms_timeout_keeps_both_buffers_owned_until_actual_completion() {
 }
 
 #[test]
+fn kms_fence_completion_requires_successful_sync_file_status() {
+    for (statuses, expected) in [
+        (&[Ok(1)][..], true),
+        (&[Ok(0)][..], false),
+        (&[Ok(-libc::ECANCELED)][..], false),
+        (&[Err(libc::EIO)][..], false),
+        (&[Err(libc::EINTR), Ok(1)][..], true),
+        (&[Err(libc::EINTR), Err(libc::EIO)][..], false),
+    ] {
+        let mut results = statuses.iter().copied();
+        assert_eq!(
+            kms::fence_completed_by(|| results
+                .next()
+                .expect("unexpected retry")
+                .map_err(std::io::Error::from_raw_os_error)),
+            expected,
+            "{statuses:?}",
+        );
+        assert!(results.next().is_none(), "missed retry: {statuses:?}");
+    }
+}
+
+#[test]
 fn readable_non_sync_file_cannot_confirm_a_kms_fence() {
     let readable = dsys::memfd("not-a-kms-fence", 1).unwrap();
     assert!(!kms::fence_completed(readable.as_raw_fd()));
