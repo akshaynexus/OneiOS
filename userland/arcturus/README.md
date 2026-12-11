@@ -32,17 +32,28 @@ aperture and opens/closes submit queues. It checks reply sizes, sequence
 numbers and errors before using results; a late or malformed reply makes
 the connection unusable instead of reusing a potentially busy mailbox.
 
+The owned-buffer table reserves aligned space inside the reported aperture,
+maps buffers on demand and tracks host fence tokens by submit queue. A
+buffer address is not reused until the native context is drained and its
+close is acknowledged: the pinned guest driver can defer even an unused
+buffer's close while unrelated work is outstanding. This first version
+chooses correctness over close latency. The standalone Transport dispatches
+owned-buffer operations to this table and refuses IOSurface requests until
+their cross-process lifetime and writer synchronization are implemented.
+It does not replace the upstream engine factory.
+
 The Adreno 750 tile-geometry patch applies to the exact upstream revision
 below. It does not enable A750 on the phone or pass the A750 ID off as
 A635. The 96-pixel horizontal granularity cannot use power-of-two
-rounding. The existing A635 path remains the default upstream path.
+rounding. The second patch adds independently tested A7xx cache events,
+render-thread selection, and render-completion packet encoders, based on
+the [pinned Mesa event table][events]. They are not yet called by the
+renderer. The existing A635 path remains the default upstream path.
 
 Remaining before staging:
 
-- Implement the HakiosGPU request adapter over the connection: query
-  the per-context limits, allocate GPU VA, connect queue IDs to their
-  rings and fences, manage BO and IOSurface ownership, and retire resources
-  after their fences. Bind it to the upstream engine transport factory.
+- Add IOSurface import, ownership and writer synchronization to the
+  standalone Transport. Connect the full transport to the engine factory.
 - Finish FD750 shader compiler selection and chip-specific PM4, including
   CCU/cache transitions, A7xx state, and format/compression handling;
   isolate compiled shader caches by chip and compiler.
@@ -52,3 +63,4 @@ Remaining before staging:
   times, case temperature, and SoC temperature at native resolution.
 
 [arc]: https://github.com/oosexgang/hakios-xnu-kernel/tree/81aa0e7c76d9a6ff1242a58c4d3dc1709766fe8e/graphics/arcturus
+[events]: https://github.com/Droid-VM/mesa/blob/cecc0e96d7193c72356a31abb0cc589e4fc0415e/src/freedreno/common/freedreno_gpu_event.h

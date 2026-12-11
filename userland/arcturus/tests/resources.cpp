@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: MIT
+#include "../hosted_transport.hpp"
+
+#include <array>
+#include <cassert>
+#include <set>
+
+using namespace oneios::arcturus;
+namespace engine = ::arcturus::engine;
+
+class Device final : public Link {
+public:
+    int call(uint32_t op, const std::vector<uint8_t>& in, std::vector<uint8_t>& out) override {
+        switch (op) {
+        case 0: detail::put64(out, 0, 1); break;
+        case 2: detail::put32(out, 0, 1); break;
+        case 3:
+            if (word(in, 0) == 2) {
+                detail::put32(out, 0, 1);
+                detail::put32(out, 4, 2);
+            } else {
+                next_address = wide(in, 48);
+                detail::put32(out, 0, next_bo);
+                detail::put32(out, 4, next_bo + 100);
+                ++next_bo;
+            }
+            break;
+        case 4:
+            if (word(in, 0) == 1)
+                detail::put64(out, 0, uintptr_t(mailbox.data()));
+            else {
+                assert(word(in, 0) >= 10 && word(in, 0) < next_bo);
+                ++maps;
+                detail::put64(out, 0, uintptr_t(bo_memory.data()));
+            }
+            detail::put64(out, 8, sizeof(mailbox));
+            break;
+        case 5:
+            if (word(in, 16) == 2) {
+                mailbox[5] = 0;
+                switch (word(in, 32)) {
+                case 0xc0186440: {
+                    const auto param = word(in, 40);
+                    assert(param == 0x0e || param == 0x0f || param == 7);
+                    mailbox[8] = param == 0x0e ? 0x100000 : param == 0x0f ? 65536 : 2;
+                    mailbox[9] = 0;
+                    break;
+                }
+                case 0xc00c644a: mailbox[8] = next_queue++; break;
+                case 0x4004644b: ++queue_closes; break;
+                default: assert(false);
+                }
+                mailbox[0] = word(in, 24);
+                break;
+            }
+            assert(word(in, 16) == 7);
+            assert(word(in, 4) == (word(in, 36) == 8 ? 1u : 2u));
+            if (!drop_fence)
+                detail::put64(out, 0, next_fence++);
+            break;
+        case 6:
+            ++waits;
+            return completed.count(wide(in, 8)) ? 0 : ETIMEDOUT;
+        case 8: ++closes; return close_error;
+        default: assert(false);
+        }
+        return 0;
+    }
+
+    static uint32_t word(const std::vector<uint8_t>& b, size_t at) {
+        return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 |
+               uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
+    }
+    static uint64_t wide(const std::vector<uint8_t>& b, size_t at) {
+        return word(b, at) | (uint64_t(word(b, at + 4)) << 32);
+    }
+
+    std::array<uint32_t, 4096> mailbox{0, 16}, bo_memory{};
+    uint32_t next_bo = 10, next_queue = 8;
+    uint64_t next_address = 0, next_fence = 0x100000001ull;
+    std::set<uint64_t> completed;
+    int waits = 0, maps = 0, closes = 0, queue_closes = 0, close_error = 0;
+    bool drop_fence = false;
+};
+
+int main() {
+    Device dev;
+    VirtioConnection conn(dev);
+    Resources r(conn);
+    assert(r.initialize(3) == 0);
+    uint32_t cmd = 0, pixels = 0, spare = 0, other = 0;
+    assert(r.allocate(4096, cmd) == EINVAL);
+    assert(r.allocate(16384, cmd) == 0 && dev.next_address == 0x100000);
+    assert(r.allocate(16384, pixels) == 0 && dev.next_address == 0x104000);
+    assert(r.allocate(16384, spare) == 0 && dev.next_address == 0x108000);
+    assert(r.allocate(16384, other) == 0 && dev.next_address == 0x10c000);
+    uint32_t first = 0, second = 0, unused = 0;
+    assert(r.allocate(16384, unused) == ENOMEM && !unused);
+    assert(r.create_queue(0, first) == 0 && first == 8);
+    assert(r.create_queue(1, second) == 0 && second == 9);
+    assert(r.create_queue(2, unused) == EINVAL && !unused);
+
+    engine::MsmSubmitBo bos[]{{1, cmd, 0}, {2, pixels, 0}};
+    assert(r.iova(cmd, bos[0].presumed) == 0);
+    assert(r.iova(pixels, bos[1].presumed) == 0);
+    engine::MsmSubmitCmd run{1, 0, 0, 16, 0, 0, 0};
+    engine::MsmGemSubmit work{};
+    work.flags = engine::kPipe3D;
+    work.fence_fd = -1;
+    work.bos = uintptr_t(bos);
+    work.cmds = uintptr_t(&run);
+    work.nr_bos = 2;
+    work.nr_cmds = 1;
+    work.queueid = first;
+    assert(r.submit(work) == 0 && work.fence == 1);
+    assert(r.submit(work) == 0 && work.fence == 2);
+    work.queueid = second;
+    assert(r.submit(work) == 0 && work.fence == 1);
+
+    const auto poll = Resources::Clock::now();
+    dev.completed.insert(0x100000003ull);
+    assert(r.wait(second, 1, poll) == 0);
+    assert(r.release(spare, poll) == ETIMEDOUT && dev.closes == 0); // unrelated work still holds the kernel close
+    dev.completed.insert(0x100000002ull);
+    assert(r.synchronize(pixels, poll) == ETIMEDOUT); // first token still pending
+    dev.completed.insert(0x100000001ull);
+    assert(r.synchronize(pixels, poll) == 0);
+    assert(r.release(spare, poll) == 0 && dev.closes == 1);
+    assert(r.allocate(16384, unused) == 0 && dev.next_address == 0x108000);
+    assert(r.close_queue(first, poll) == 0 && dev.queue_closes == 1);
+    assert(r.release(pixels, poll) == 0 && dev.closes == 2);
+
+    // An ambiguous acknowledgment cannot release any address.
+    dev.close_error = EIO;
+    assert(r.release(other, poll) == EIO && dev.closes == 3);
+    assert(r.release(other, poll) == ENOENT && dev.closes == 3);
+    assert(r.allocate(16384, unused) == EINVAL);
+
+    auto fake = std::make_unique<Device>();
+    Device* wire = fake.get();
+    std::unique_ptr<engine::Transport> transport;
+    assert(HostedTransport::open(std::move(fake), transport) == 0);
+    uint32_t handle = 0;
+    engine::MsmGemNew args{16384, engine::kBoGpuReadOnly, 0};
+    assert(transport->call(engine::kGemNew, &args, sizeof(args) - 1) == EINVAL);
+    assert(transport->call(engine::kGemNew, &args, sizeof(args)) == 0);
+    handle = args.handle;
+    assert(transport->map(handle, 16385) == nullptr && wire->maps == 0);
+    assert(transport->map(handle, 16384) == wire->bo_memory.data());
+    assert(transport->map(handle, 16384) == wire->bo_memory.data() && wire->maps == 1);
+    engine::MsmGemInfo info{handle, engine::kInfoGetIova, 0, 0, 0};
+    assert(transport->call(engine::kGemInfo, &info, sizeof(info)) == 0 && info.value == 0x100000);
+    engine::MsmSubmitQueue queue{0, 0, 0};
+    assert(transport->call(engine::kSubmitQueueNew, &queue, sizeof(queue)) == 0);
+    engine::MsmSubmitBo ro[]{{3, handle, info.value}};
+    work.bos = uintptr_t(ro);
+    work.nr_bos = 1;
+    work.queueid = queue.id;
+    assert(transport->call(engine::kGemSubmit, &work, sizeof(work)) == EPERM);
+    ro[0].flags = 1;
+    assert(transport->call(engine::kGemSubmit, &work, sizeof(work)) == 0 && work.fence == 1);
+    engine::MsmWaitFence wait{};
+    wait.fence = work.fence;
+    wait.queueid = queue.id;
+    assert(transport->call(engine::kWaitFence, &wait, sizeof(wait)) == ETIMEDOUT);
+    wire->completed.insert(0x100000001ull);
+    assert(transport->call(engine::kWaitFence, &wait, sizeof(wait)) == 0);
+    engine::HakiosSurface surface{};
+    assert(transport->call(engine::kHakiosSurface, &surface, sizeof(surface)) == ENOTSUP);
+    engine::DrmGemClose close{handle, 0};
+    assert(transport->call(engine::kGemClose, &close, sizeof(close)) == 0);
+}

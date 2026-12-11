@@ -139,7 +139,7 @@ public:
     // address == 0 creates guest pages. A nonzero address imports pages
     // already owned and retained by the caller (for example, an IOSurface).
     // The caller allocates this aligned IOVA from the context's real VA range.
-    int create(uint64_t iova, uint64_t bytes, uintptr_t address, Blob& blob) {
+    int create(uint64_t iova, uint64_t bytes, uintptr_t address, Blob& blob, bool gpu_read_only = false) {
         constexpr uint64_t max_blob = 256ull << 20;
         if (failed_ || !rings_ || blob.handle || !bytes || bytes > max_blob || !iova ||
             ((iova | bytes | address) & 4095) || iova > UINT64_MAX - bytes ||
@@ -168,7 +168,7 @@ public:
         put32(in, args + 8, ++sequence_);
         put64(in, args + 16, iova);
         put64(in, args + 24, bytes);
-        put32(in, args + 32, 0x80080000u); // GUEST_ALLOC | CACHED_COHERENT
+        put32(in, args + 32, 0x80080000u | (gpu_read_only ? 2 : 0)); // GUEST_ALLOC, CACHED_COHERENT, optional GPU_READONLY
         put32(in, args + 36, id);
         if (int e = link_.call(address ? 9 : 3, in, out)) {
             failed_ = true;
