@@ -444,20 +444,20 @@ fn damage_track_skips_unchanged_and_marks_changed_tiles() {
     t.commit(3);
     assert!(t.valid);
     assert_eq!(t.epoch, 3);
-    assert!(t.diff().is_empty(), "an unchanged frame is skipped");
+    assert!(t.diff().0.is_empty(), "an unchanged frame is skipped");
     // The second tile of the first row changes: its rectangle only.
     t.scratch[1] = 0x5678;
-    assert_eq!(t.diff().rects(), &[(64, 0, 64, 64)]);
+    assert_eq!(t.diff().0.rects(), &[(64, 0, 64, 64)]);
     // Two adjacent tiles on one row merge into one rectangle.
     t.scratch[2] = 0x9abc;
     t.scratch[0] = 0xdead;
-    assert_eq!(t.diff().rects(), &[(0, 0, 192, 64)]);
+    assert_eq!(t.diff().0.rects(), &[(0, 0, 192, 64)]);
     // A tile of the next row (12 tiles a row at 720 px) merges into the strip above it.
     t.scratch[12] = 0xbeef;
-    let merged = t.diff();
+    let (merged, _) = t.diff();
     assert_eq!(merged.rects(), &[(0, 0, 192, 128)]);
     t.commit(3);
-    assert!(t.diff().is_empty(), "after a commit the frame is the baseline");
+    assert!(t.diff().0.is_empty(), "after a commit the frame is the baseline");
     // A resolution (and stride) change: no baseline can be compared with, the grid is rebuilt.
     assert!(!t.prepare(1080, 2340, 4320));
     assert!(!t.valid);
@@ -474,12 +474,12 @@ fn damage_track_rejects_tiles_after_fallback_during_hash() {
     assert!(!track.prepare(128, 64, 512));
     track.commit(4);
     let full = DamageSet::full(128, 64);
-    let identical = track.diff();
+    let (identical, _) = track.diff();
     assert!(track.damage_at_epoch(4, identical, full).is_empty());
     assert_eq!(track.damage_at_epoch(5, identical, full).rects(), full.rects());
 
     track.scratch[1] = 1;
-    let partial = track.diff();
+    let (partial, _) = track.diff();
     assert_eq!(track.damage_at_epoch(4, partial, full).rects(), &[(64, 0, 64, 64)]);
     assert_eq!(track.damage_at_epoch(5, partial, full).rects(), full.rects());
 }
@@ -1983,7 +1983,7 @@ fn damage_track_bypasses_hashing_during_active_full_motion_and_resumes_at_idle()
     let (do_hash, gap) = track.begin_frame(1_008_333);
     assert!(do_hash);
     assert!(gap < MOTION_GAP_US);
-    track.note_diff(gap, &DamageSet::full(1440, 3120));
+    track.note_diff(gap, 1440 * 3120);
     for i in 1..=u64::from(MOTION_BYPASS_FRAMES) {
         let (do_hash, _) = track.begin_frame(1_008_333 + (i as i64) * 8_333);
         assert!(!do_hash, "active motion frame {i} should bypass tile hashing");
@@ -1994,10 +1994,32 @@ fn damage_track_bypasses_hashing_during_active_full_motion_and_resumes_at_idle()
     assert!(do_hash, "periodic probe must re-enable hashing");
 
     // Re-arm motion bypass, then simulate motion pausing (>= MOTION_GAP_US): bypass clears immediately.
-    track.note_diff(8_333, &DamageSet::full(1440, 3120));
+    track.note_diff(8_333, 1440 * 3120 / 2);
     let (do_hash, gap) = track.begin_frame(probe_t + MOTION_GAP_US + 1_000);
     assert!(do_hash, "pause >= MOTION_GAP_US must resume tile hashing immediately");
-    track.note_diff(gap, &DamageSet::from_rect((0, 0, 64, 64)));
+    track.note_diff(gap, 64 * 64);
     let (do_hash, _) = track.begin_frame(probe_t + MOTION_GAP_US + 9_333);
     assert!(do_hash, "small partial damage must stay in tile-diff mode");
+}
+
+#[test]
+fn sparse_tile_damage_does_not_arm_motion_bypass() {
+    let mut track = DamageTrack::new();
+    let (w, h) = (17 * DAMAGE_TILE, 17 * DAMAGE_TILE);
+    track.prepare(w, h, w * 4);
+    track.begin_frame(1_000_000);
+    track.commit(0);
+
+    // Nine separated changes along the diagonal exhaust the eight rectangles,
+    // so the copy hint becomes the whole panel even though only nine tiles differ.
+    for i in (0..17).step_by(2) {
+        track.scratch[i * 17 + i] = 1;
+    }
+    let (do_hash, gap) = track.begin_frame(1_008_333);
+    assert!(do_hash);
+    let (copy, changed_area) = track.diff();
+    assert_eq!(copy.bbox(), (0, 0, w, h));
+    assert_eq!(changed_area, 9 * u64::from(DAMAGE_TILE).pow(2));
+    track.note_diff(gap, changed_area);
+    assert!(track.begin_frame(1_016_666).0, "sparse damage must keep hashing");
 }
