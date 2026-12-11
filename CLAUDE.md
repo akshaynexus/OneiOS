@@ -28,10 +28,8 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > with a background task and wait for its completion notice; follow a live log with `oneios-tool phone log --follow`
 > under a filter. Never a polling loop, in the foreground or the background.
 
-> **Wait with the Monitor tool, never `tmux wait-for` (2026-11-25).** A long job (release, build, tests) runs in tmux
-> with its output in a log file; follow it with the Monitor tool on `tail -n 0 -F LOG | grep --line-buffered -E
-> "<progress>|<the end line>|error|FAILED"` (every end, the failures too, not only success), and read the log when
-> its end line arrives. No `tmux wait-for` in the foreground or in a background task, no `sleep`.
+> **Follow long jobs via logs, not polling (2026-11-25).** Use the environment's job monitor when available.
+> Read the result and exit status before reporting success or failure.
 
 > **Always skip the tests lane in releases (2026-12-11).** Build releases with
 > `scripts/release/release.sh VERSION --skip-tests`: host tests are run and fixed separately before the release,
@@ -134,34 +132,43 @@ not; mark guesses as guesses.
 
 ## The build host and long jobs
 
-- **Every build, test, release, and phone boot runs on the Linux build laptop (updated 2026-12-11):** `ssh akshay@100.76.16.53`
-  (Linux, 20 cores; checkout `/home/akshay/Documents/GitHub/OneiOS` with `secrets/oneios-debug.keystore` and `inputs/`).
-  Drive the phone directly from this machine over local `adb` (USB or wireless ADB; check `adb devices -l` and
-  `adb mdns services`) using `oneios-tool phone` — do **not** assume the phone is on the Mac or hand off to the Mac for
-  phone boots. Run long jobs in tmux with their output in a log that ends with a line such as `EXIT=$?`, and follow that
-  log with the Monitor tool. Releases are made here (`scripts/release/release.sh`).
-- The Mac (`/Users/akshaycm/Documents/GitRepos/OneiOS`) is only an optional secondary machine for editing/pushing, not
-  the phone host. Its own build path (Xcode, the NDK, Apple's `container` for `runtime/host-tests.sh`) still works, but
-  do not run builds, tests, or phone boots there.
-- Builds: `oneios-tool build all --profile 24B156` for the complete flow, or standalone stages such as
-  `oneios-tool build kernel --profile 24B156 --out <name>` (never the default tree), `build runtime`, `build guest`,
-  `build image`, and `build package` (`docs/building.md`, `kernel/prelink/README.md`). `scripts/bg.sh NAME CMD` runs a
-  job in tmux if it must outlive the session.
-- Never end your turn while one of your builds, copies or boots runs: wait for its notice, read the result, commit.
-- **Disk:** check `df -h /System/Volumes/Data` before a kernel build or a copy. Do not keep copies of `data.img` (a
-  32 GiB sparse file): read iOS's log with `phone pull-log`. Remove a worktree and its branch once it is merged.
-- **Clean out old builds and logs regularly (owner's rule, 2026-12-06).** At the end of a work block, and before a
-  kernel build when less than 100 GiB is free, run `./clean.sh` (a dry run), then `./clean.sh --yes kernel tests
-  release logs worktrees` (`build` only when no other agent builds or tests). Also remove what `clean.sh` does not
-  know: the dated per-boot folders and logs in `out/` (`out/bootN-*`, `out/*-YYYYMMDD*`) once their findings are in
-  the docs, a superseded `out/kernel-hosted-*` or Metal tree, and worktrees under `~/.t3/worktrees/OneiOS` whose
-  branch is pushed and unused for 2 days. Keep what the phone runs now and the one you can stage back (`phone sums`),
-  the latest boot's logs, `out/dsc-*`, `out/dsc-index`, `inputs/` and `secrets/`. Archive uncommitted work
-  (`git diff`, the untracked files) to `out/worktree-archive-DATE/` before removing a worktree that has any.
+- **Default for contributors:** build and test on your own supported local machine or a runner you control.
+  Follow [Building OneiOS](docs/building.md) for platform requirements. Do not search for, contact, or
+  assume access to the maintainer's machines. If a job requires hardware or tooling you do not have,
+  run the checks you can and report what you could not verify.
+- **Optional maintainer preference (only for `akshaynexus`):** check the active GitHub.com account in
+  the current shell. Apply the preference below only if `gh` is installed, the request succeeds, and
+  the login is exactly `akshaynexus`. Otherwise keep the contributor default. Do not sign in, switch
+  accounts, or install `gh` to activate this preference.
+
+  ```sh
+  if command -v gh >/dev/null 2>&1 &&
+      oneios_login="$(gh api --hostname github.com user --jq .login 2>/dev/null)" &&
+      [ "$oneios_login" = akshaynexus ]; then
+      # The maintainer preferences below apply.
+      :
+  fi
+  ```
+
+  - For Linux build and test jobs, use the current machine if it is already a suitable Linux host.
+    Otherwise use the maintainer's configured Linux runner over Tailscale when it is available and
+    authorized. Use the configured macOS machine for macOS-specific tooling or other work it supports;
+    either machine may already be the current local machine. Use only endpoints already configured
+    and authorized for this session. The GitHub login check does not grant access to a machine or phone.
+  - Run device tests from whichever authorized host actually sees the test phone in `adb devices -l`.
+    If no suitable machine or phone is available, report the limitation rather than assuming a host.
+- **Build entry points:** `oneios-tool build all --profile 24B156` for the complete flow, or standalone
+  stages such as `oneios-tool build kernel --profile 24B156 --out <name>`, `build runtime`, `build guest`,
+  `build image` and `build package`. See [Building OneiOS](docs/building.md) and the
+  [prelink guide](kernel/prelink/README.md). Check free space on the actual build volume before a
+  kernel build or large copy. Avoid copying the sparse `data.img` just to read logs.
+- For long jobs, save output to a log and verify the exit status. Use the environment's job monitor
+  if available, or `scripts/bg.sh NAME CMD` on a host with tmux for jobs that must outlive the session.
+  Preview cleanup with `./clean.sh` and preserve active builds, uncommitted work, and rollback artifacts.
 
 ## The phone
 
-Drive the phone directly on this Linux build laptop via local `adb` (USB or wireless ADB; check `adb devices -l` and
+Use an authorized test phone connected to your chosen host via `adb` (USB or wireless; check `adb devices -l` and
 `adb mdns services`) and `oneios-tool phone` (`status`, `switch --version-code N`, `return`, `stage
 runtime|runtime-asis|image`, `manifest DIR --stage`, `conf show|push|set|unset|clear`, `sums`, `log [--follow] [--grep] [--pen]`, `pull-log`,
 `display-restart`, `touch`, `pen`, `backlight`, `cpu`, `hw`, `procs`), `oneios-tool app` and `cycle`. Use adb only where the CLI has
