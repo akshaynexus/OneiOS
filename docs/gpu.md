@@ -1165,7 +1165,9 @@ Fitted scanouts update one guest-sized shadow before redraw: a partial update
 therefore preserves pixels from the previous frame. The async copy thread and
 Vulkan worker remain available for non-fitted modes only.
 `display: DRM CPU fit` identifies this path; a transfer-only GPU copy cannot
-resize, so it should report zero GPU bytes here. This fallback does not claim
+resize, so it should report zero GPU bytes here. `display: DRM fit:` reports
+successful panel writes, visible CPU bytes, and total fit/copy time separately
+from guest flush counts. This fallback does not claim
 hardware scaling or a performance improvement.
 
 xnuhost waits for transfer completion before queuing the buffer to KMS and answering the guest

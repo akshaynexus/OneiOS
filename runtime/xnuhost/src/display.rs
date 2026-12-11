@@ -734,7 +734,7 @@ struct Display {
     drm_gpu_blit: bool,
     drm_fit: bool,
     /// Retain row/column buffers across fitted frames; only used under drm_write.
-    drm_fit_scratch: Mutex<FitScratch>,
+    drm_fit_state: Mutex<FitState>,
     runtime: String,
     /// True once a connected SHM display helper disconnected (EOF/EPIPE/ECONNRESET) or `close()` ran, until another
     /// helper connects (`helper_attach`): tells `gpu3d_kgsl` not to keep boosting the GPU/vCPUs while headless.
@@ -4183,6 +4183,45 @@ struct FitScratch {
     widths: (u32, u32),
 }
 
+#[derive(Default)]
+struct FitState {
+    scratch: FitScratch,
+    stats: FitStats,
+}
+
+#[derive(Default)]
+struct FitStats {
+    since_us: Option<i64>,
+    writes: u64,
+    bytes: u64,
+    copy_us: u64,
+}
+
+impl FitStats {
+    /// Count only successful writes, excluding queue wait and stride padding.
+    fn record(&mut self, start_us: i64, end_us: i64, size: (u32, u32)) -> Option<Self> {
+        let since = *self.since_us.get_or_insert(start_us);
+        let previous = if end_us.saturating_sub(since) >= 10_000_000 {
+            Some(std::mem::replace(self, Self { since_us: Some(start_us), ..Self::default() }))
+        } else {
+            None
+        };
+        self.writes += 1;
+        self.bytes += u64::from(size.0) * u64::from(size.1) * 4;
+        self.copy_us += end_us.saturating_sub(start_us).max(0) as u64;
+        previous
+    }
+
+    fn note(&self) {
+        logi!(
+            "display: DRM fit: {} writes, CPU copied {} bytes in {} us, GPU copied 0 bytes",
+            self.writes,
+            self.bytes,
+            self.copy_us,
+        );
+    }
+}
+
 /// Fit an oversized 8-bit frame to the panel without changing guest or panel modes.
 fn fit_bgrx(
     (width, height): (u32, u32),
@@ -4992,7 +5031,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         ack_send: c.display_ack_send,
         drm_gpu_blit: c.display_drm_gpu_blit && !drm_fit && c.session_mode == config::SessionMode::Takeover,
         drm_fit,
-        drm_fit_scratch: Mutex::new(FitScratch::default()),
+        drm_fit_state: Mutex::new(FitState::default()),
         runtime: c.runtime.clone(),
         headless: AtomicBool::new(false),
         drm_wake: drm.as_ref().and_then(|_| {
@@ -5106,8 +5145,15 @@ pub fn flush(x: u32, y: u32, w: u32, h: u32) {
         };
         if let Some(full) = fit {
             drm_sync_frame(d, m, full, &mut |view, _| {
-                let mut scratch = d.drm_fit_scratch.lock().unwrap_or_else(|e| e.into_inner());
-                copy_fitted_shadow(&frame, view, &mut scratch)
+                let mut fit = d.drm_fit_state.lock().unwrap_or_else(|e| e.into_inner());
+                let start = now_us();
+                let written = copy_fitted_shadow(&frame, view, &mut fit.scratch);
+                if written {
+                    if let Some(window) = fit.stats.record(start, now_us(), (view.width, view.height)) {
+                        window.note();
+                    }
+                }
+                written
             });
         } else {
             drm_sync_frame(d, m, (x, y, w, h), &mut |view, r| copy_frame(&frame, view, r));

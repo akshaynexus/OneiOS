@@ -1862,3 +1862,15 @@ fn drm_cpu_fit_keeps_unmodified_pixels_after_partial_shadow_update() {
     first[4..8].copy_from_slice(&replacement);
     assert_eq!(next, first);
 }
+
+#[test]
+fn drm_fit_stats_count_panel_bytes_and_only_the_fitted_write_time() {
+    let mut stats = FitStats::default();
+    let size = (1080, 2340);
+    let bytes = 1080 * 2340 * 4;
+    assert!(stats.record(100, 300, size).is_none());
+    assert!(stats.record(1_000, 1_100, size).is_none());
+    let first = stats.record(10_000_100, 10_000_500, size).unwrap();
+    assert_eq!((first.writes, first.bytes, first.copy_us), (2, 2 * bytes, 300));
+    assert_eq!((stats.writes, stats.bytes, stats.copy_us), (1, bytes, 400));
+}
