@@ -59,8 +59,12 @@ client checks for the V2 reply before using it; V1 clients keep their
 existing behavior. This is not a kernel build or a policy change. Do not
 enable mixed-client shared rendering on the strength of V2 alone:
 legacy writers do not necessarily honor strict readers, and CPU
-IOSurface locking still uses the existing V1 trap behavior. Integration
-needs to hold tickets and surface leases through actual completion.
+IOSurface locking still uses the existing V1 trap behavior. The resource
+table now binds each isolated strict ticket to its actual queue fence. It
+abandons tickets on pre-submit failure and retains the ticket and imported
+surface after a timeout or an ambiguous host submit. This path is exercised
+with a fake link only; the production transport still refuses shared-surface
+submissions and does not supply the ticket client.
 
 After applying `0003-droidvm-surface-ticket-v2.patch` at the root of the
 [pinned Droid-VM guest source][guest], the host harness can check the actual
@@ -81,9 +85,8 @@ renderer. The existing A635 path remains the default upstream path.
 Remaining before staging:
 
 - Compile and test the V2 ticket patch and IOSurface provider on the
-  actual guest. Integrate the checked ticket lifetime at submission and
-  completion, including mixed writer/reader behavior, before connecting
-  the full transport to the engine factory.
+  actual guest. Verify all writers, readers and CPU locks honor the same
+  strict protocol before connecting the transport to the engine factory.
 - Finish FD750 shader compiler selection and chip-specific PM4, including
   CCU/cache transitions, A7xx state, and format/compression handling;
   isolate compiled shader caches by chip and compiler.

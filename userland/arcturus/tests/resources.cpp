@@ -89,6 +89,32 @@ public:
             ++waits;
             return completed.count(wide(in, 8)) ? 0 : ETIMEDOUT;
         case 8: ++closes; return close_error;
+        case 11: {
+            const auto action = word(in, 12);
+            uint64_t ticket = wide(in, 0);
+            if (action == 3) {
+                detail::put64(out, 0, 0x5375726641636332ull);
+                break;
+            }
+            if (action == 4) {
+                assert(!ticket && word(in, 8) == 1);
+                assert(word(in, 16) == 42 && word(in, 20) == 1);
+                ticket = ++last_ticket;
+                live_tickets.insert(ticket);
+            } else {
+                assert(live_tickets.count(ticket) == 1);
+                if (action == 5 && ticket_timeout)
+                    return ETIMEDOUT;
+                if (action == 6) {
+                    live_tickets.erase(ticket);
+                    ++ticket_ends;
+                } else {
+                    assert(action == 5);
+                }
+            }
+            detail::put64(out, 0, ticket);
+            break;
+        }
         default: assert(false);
         }
         return 0;
@@ -108,6 +134,10 @@ public:
     std::set<uint64_t> completed;
     int waits = 0, maps = 0, closes = 0, queue_closes = 0, close_error = 0, imports = 0, import_error = 0;
     bool drop_fence = false;
+    bool ticket_timeout = false;
+    uint64_t last_ticket = 0;
+    int ticket_ends = 0;
+    std::set<uint64_t> live_tickets;
 };
 
 int main() {
@@ -236,4 +266,44 @@ int main() {
     require_link_closed = true;
     transport.reset();
     assert(link_gone && owners == 0);
+
+    // This injection is only used by the host harness. Real shared rendering
+    // stays disabled until all writers and CPU access honor strict ordering.
+    require_link_closed = false;
+    Device strict;
+    VirtioConnection strict_conn(strict);
+    SurfaceTickets tickets(strict);
+    assert(tickets.negotiate() == 0);
+    Resources guarded(strict_conn, &tickets);
+    assert(guarded.initialize(3) == 0);
+    assert(guarded.create_queue(0, first) == 0);
+    assert(guarded.allocate(16384, cmd) == 0);
+    surface.handle = 0;
+    assert(guarded.surface(surface, test_surface) == 0);
+    bos[0] = {1, cmd, 0};
+    bos[1] = {2, surface.handle, 0};
+    assert(guarded.iova(cmd, bos[0].presumed) == 0);
+    assert(guarded.iova(surface.handle, bos[1].presumed) == 0);
+    work.bos = uintptr_t(bos);
+    work.nr_bos = 2;
+    work.queueid = first;
+
+    strict.ticket_timeout = true;
+    assert(guarded.submit(work) == ETIMEDOUT && !work.fence);
+    assert(strict.ticket_ends == 1 && strict.live_tickets.empty());
+    assert(strict.next_fence == 0x100000001ull); // No host submit.
+    strict.ticket_timeout = false;
+    assert(guarded.submit(work) == 0 && work.fence == 1);
+    assert(strict.live_tickets.size() == 1 && owners == 1);
+    assert(guarded.wait(first, 1, poll) == ETIMEDOUT && strict.ticket_ends == 1);
+    assert(guarded.submit(work) == ETIMEDOUT && !work.fence); // Prior ticket still owns the surface.
+    assert(strict.live_tickets.size() == 1 && strict.last_ticket == 2);
+    strict.completed.insert(0x100000001ull);
+    assert(guarded.wait(first, 1, poll) == 0 && strict.ticket_ends == 2);
+    assert(strict.live_tickets.empty() && owners == 1);
+
+    strict.drop_fence = true;
+    assert(guarded.submit(work) == EPROTO && !work.fence);
+    assert(strict.live_tickets.size() == 1 && owners == 1);
+    assert(guarded.release(surface.handle, poll) == ENOENT && strict.closes == 0);
 }

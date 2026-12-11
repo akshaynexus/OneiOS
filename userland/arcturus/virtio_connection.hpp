@@ -247,6 +247,8 @@ public:
     }
 
 private:
+    friend class Resources;
+
     int control_ioctl(uint32_t command, std::vector<uint8_t>& fields, bool copy_out) {
         if (failed_ || !control_)
             return EINVAL;

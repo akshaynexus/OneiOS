@@ -66,6 +66,8 @@ public:
     int end(uint64_t ticket) { return finish_op(end_op, ticket); }
 
 private:
+    friend class Resources;
+
     static constexpr uint32_t ask = 3, begin = 4, wait_op = 5, end_op = 6;
 
     int fail(int e) {

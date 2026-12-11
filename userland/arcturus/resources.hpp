@@ -3,6 +3,7 @@
 
 #include "submit_from_arcturus.hpp"
 #include "surface_lease.hpp"
+#include "surface_tickets.hpp"
 #include "virtio_connection.hpp"
 
 #include <map>
@@ -16,7 +17,11 @@ public:
     using Clock = std::chrono::steady_clock;
     using Deadline = Clock::time_point;
 
-    explicit Resources(VirtioConnection& conn) : conn_(conn) {}
+    // Only an isolated, fully strict producer/consumer set may inject a negotiated
+    // ticket client. The production transport never supplies one yet.
+    explicit Resources(VirtioConnection& conn, SurfaceTickets* isolated_tickets = nullptr)
+        : conn_(conn), tickets_(isolated_tickets && &isolated_tickets->link_ == &conn.link_
+                                  ? isolated_tickets : nullptr) {}
     Resources(const Resources&) = delete;
     Resources& operator=(const Resources&) = delete;
 
@@ -187,17 +192,24 @@ public:
         if (const int e = encode_arcturus_submit(work, 0, stamp, resolve, wire))
             return e;
         const auto* table = reinterpret_cast<const ::arcturus::engine::MsmSubmitBo*>(uintptr_t(work.bos));
+        std::map<uint32_t, bool> surfaces;
         for (size_t i = 0; i < used.size(); ++i) {
-            // Import is testable in isolation. No surface GPU work until
-            // cross-client writer synchronization can fail closed.
-            if (used[i]->surface)
+            const bool write = (table[i].flags & 2) != 0;
+            if (used[i]->surface && !tickets_)
                 return ENOTSUP;
-            if (used[i]->gpu_read_only && (table[i].flags & 2))
+            if (used[i]->gpu_read_only && write)
                 return EPERM;
+            if (used[i]->surface)
+                surfaces[used[i]->surface] |= write;
         }
-        // Track before handing work to the host. If execution is ambiguous,
-        // permit no resource recycling; teardown owns all pinned objects.
-        auto& token = queue.pending.emplace(stamp, 0).first->second;
+        uint64_t ticket = 0;
+        if (!surfaces.empty()) {
+            if (const int e = begin_surfaces(surfaces, ticket))
+                return e;
+        }
+        // Track before handing work to the host. An ambiguous submission keeps
+        // both the ticket and the surface lease pinned for connection teardown.
+        auto& token = queue.pending.emplace(stamp, Pending{0, ticket}).first->second.fence;
         for (auto* b : used)
             b->last[work.queueid] = stamp;
         if (const int e = conn_.submit(queue.ring, wire, token)) {
@@ -222,8 +234,14 @@ public:
             const auto item = queue.pending.begin();
             const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 deadline - Clock::now()).count();
-            if (const int e = conn_.wait(queue.ring, item->second, remaining > 0 ? uint64_t(remaining) : 0))
+            if (const int e = conn_.wait(queue.ring, item->second.fence, remaining > 0 ? uint64_t(remaining) : 0))
                 return e;
+            if (item->second.surface_ticket) {
+                if (const int e = tickets_->end(item->second.surface_ticket)) {
+                    failed_ = true;
+                    return e;
+                }
+            }
             queue.retired = item->first;
             queue.pending.erase(item);
         }
@@ -231,6 +249,41 @@ public:
     }
 
 private:
+    int begin_surfaces(const std::map<uint32_t, bool>& uses, uint64_t& ticket) {
+        if (uses.size() > 256)
+            return EINVAL;
+        // A strict wait cannot retire our own tickets. Drain earlier surface
+        // work in this context first, keeping ordinary BO submissions unchanged.
+        const auto deadline = Clock::now() + std::chrono::seconds(1);
+        for (auto& entry : queues_) {
+            uint32_t last_surface = 0;
+            for (const auto& [stamp, pending] : entry.second.pending) {
+                if (pending.surface_ticket)
+                    last_surface = stamp;
+            }
+            if (last_surface) {
+                if (const int e = wait(entry.first, last_surface, deadline))
+                    return e;
+            }
+        }
+        std::vector<SurfaceAccess> records;
+        records.reserve(uses.size());
+        for (const auto& [id, write] : uses)
+            records.push_back({id, write});
+        if (const int e = tickets_->register_uses(records, ticket)) {
+            if (e != ENOSPC && e != EBUSY)
+                failed_ = true;
+            return e;
+        }
+        if (const int e = tickets_->wait(ticket)) {
+            // No host submit has run yet, so abandoning this ticket is safe.
+            if (tickets_->end(ticket))
+                failed_ = true;
+            return e;
+        }
+        return 0;
+    }
+
     static void describe_surface(::arcturus::engine::HakiosSurface& args, const SurfaceLease& s) {
         args.size = s.bytes;
         args.offset = 0;
@@ -292,13 +345,18 @@ private:
         SurfaceLease lease;
         std::map<uint32_t, uint32_t> last;
     };
+    struct Pending {
+        uint64_t fence;
+        uint64_t surface_ticket;
+    };
     struct Queue {
         uint32_t ring;
         uint32_t issued;
         uint32_t retired;
-        std::map<uint32_t, uint64_t> pending;
+        std::map<uint32_t, Pending> pending;
     };
     VirtioConnection& conn_;
+    SurfaceTickets* const tickets_;
     uint64_t base_ = 0;
     uint64_t limit_ = 0;
     uint32_t priorities_ = 0;
