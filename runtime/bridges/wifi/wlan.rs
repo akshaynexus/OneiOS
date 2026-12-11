@@ -212,6 +212,44 @@ fn recv_packet_batch(fd: RawFd, buffers: &mut [u8]) -> Result<impl Iterator<Item
     }))
 }
 
+/// Service one level-triggered poll turn. Stop wins over all I/O; a queue kick
+/// gets a send attempt before RX even if there was no deadline at poll entry.
+fn poll_frame_turn(
+    packet: RawFd,
+    stop: RawFd,
+    kick: RawFd,
+    deadline: Option<Instant>,
+    flush: impl FnOnce(Instant),
+    receive_batch: impl FnOnce(),
+) -> std::io::Result<bool> {
+    let out = if deadline.is_some() { libc::POLLOUT } else { 0 };
+    let mut fds = [
+        libc::pollfd { fd: packet, events: libc::POLLIN | out, revents: 0 },
+        libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: kick, events: libc::POLLIN, revents: 0 },
+    ];
+    xh_core::fd::poll_slice(&mut fds, uplink::poll_ms(Instant::now(), deadline), false)?;
+    if fds[1].revents != 0 {
+        return Ok(false);
+    }
+    let kicked = fds[2].revents & libc::POLLIN != 0;
+    if kicked {
+        let mut v = [0u8; 8];
+        // SAFETY: kick is the caller's eventfd and the buffer fits its count.
+        let _ = unsafe { libc::read(kick, v.as_mut_ptr().cast(), v.len()) };
+    }
+    let now = Instant::now();
+    if kicked || fds[0].revents & libc::POLLOUT != 0 || deadline.is_some_and(|d| now >= d) {
+        flush(now);
+    }
+    // Remaining packets keep the socket readable for the next turn. A read
+    // on POLLERR consumes the pending socket error.
+    if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
+        receive_batch();
+    }
+    Ok(true)
+}
+
 /// Each netlink message of a datagram: (type, flags, seq, the message).
 fn messages(buf: &[u8]) -> impl Iterator<Item = (u16, u16, u32, &[u8])> {
     let mut rest = buf;
@@ -828,43 +866,23 @@ impl Wlan {
         br_info!("wifi: DHCP: {line}");
     }
 
-    /// wlan0's frames to the guest, and the guest's frames that wait for the socket's send buffer (wifi::uplink):
-    /// while any waits, the poll also watches POLLOUT and ends at the oldest one's bound.
+    /// wlan0's frames to the guest, and the guest's frames that wait for the socket's send buffer.
     fn frames_loop(&self) {
         let mut buffers = vec![0u8; RX_BATCH * RX_SLOT_LEN];
         while self.running.load(Ordering::Acquire) {
-            let deadline = self.uplink.deadline();
-            let out = if deadline.is_some() { libc::POLLOUT } else { 0 };
-            let mut fds = [
-                libc::pollfd { fd: self.packet.as_raw_fd(), events: libc::POLLIN | out, revents: 0 },
-                libc::pollfd { fd: self.wake.0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: self.kick.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            ];
-            match xh_core::fd::poll_slice(&mut fds, uplink::poll_ms(Instant::now(), deadline), false) {
-                Ok(_) => {}
+            match poll_frame_turn(
+                self.packet.as_raw_fd(),
+                self.wake.0.as_raw_fd(),
+                self.kick.as_raw_fd(),
+                self.uplink.deadline(),
+                |now| {
+                    self.uplink.flush(now, VNET_HDR, &self.traffic, |p| self.packet_send(p));
+                },
+                || self.receive_batch(&mut buffers),
+            ) {
+                Ok(true) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-            if fds[1].revents != 0 {
-                break;
-            }
-            let kicked = fds[2].revents & libc::POLLIN != 0;
-            if kicked {
-                let mut v = [0u8; 8];
-                // SAFETY: our eventfd and an 8-byte buffer (its count, reset by the read).
-                let _ = unsafe { libc::read(self.kick.as_raw_fd(), v.as_mut_ptr().cast(), 8) };
-            }
-            // A first held frame can arrive after the deadline snapshot. Its
-            // kick must give TX a turn even when this poll didn't ask for POLLOUT.
-            let now = Instant::now();
-            if kicked || fds[0].revents & libc::POLLOUT != 0 || deadline.is_some_and(|d| now >= d) {
-                self.uplink.flush(now, VNET_HDR, &self.traffic, |p| self.packet_send(p));
-            }
-            // One RX batch before revisiting stop and TX. poll is level-triggered:
-            // any remaining packets keep the socket readable on the next pass.
-            // POLLERR too: recv consumes a pending socket error.
-            if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
-                self.receive_batch(&mut buffers);
+                _ => break,
             }
         }
     }
@@ -1031,7 +1049,10 @@ impl Radio for WlanRadio {
             if w.joined_scan_flags.swap(at, Ordering::Relaxed) != at
                 || w.traffic.joined_scans.load(Ordering::Relaxed) == 0
             {
-                br_info!("wifi: scans while joined: flags 0x{:x} (low priority 0x1, low span 0x100; the ones the driver takes)", JOINED_SCAN_FLAGS[at]);
+                br_info!(
+                    "wifi: scans while joined: flags 0x{:x} (low priority 0x1, low span 0x100; the ones the driver takes)",
+                    JOINED_SCAN_FLAGS[at]
+                );
             }
             Traffic::add(&w.traffic.joined_scans, 1);
             w.traffic.joined_scan_flags.store(u64::from(JOINED_SCAN_FLAGS[at]), Ordering::Relaxed);
@@ -1627,7 +1648,11 @@ fn close_session(s: Session) {
         t.rx_udp_cut,
         t.rx_ring_full,
         t.rx_errors,
-        frames::RxDrop::ALL.iter().map(|k| format!("{} {}", t.rx_drops[*k as usize], k.name())).collect::<Vec<_>>().join(", "),
+        frames::RxDrop::ALL
+            .iter()
+            .map(|k| format!("{} {}", t.rx_drops[*k as usize], k.name()))
+            .collect::<Vec<_>>()
+            .join(", "),
         t.tx_refused,
         t.tx_failed,
         t.tx_waited,
@@ -1843,29 +1868,60 @@ impl WonderOps for PhoneWonder {
 mod tests {
     use super::*;
 
-    /// nl80211's, netlink's and AF_PACKET's numbers above against the build host's headers.
     #[test]
-    fn full_packet_batch_leaves_rx_and_an_independent_wake_pollable() {
+    fn poll_turn_services_the_first_tx_kick_and_stops_during_an_rx_burst() {
+        use std::cell::RefCell;
         use std::os::unix::net::UnixDatagram;
 
         let (tx, rx) = UnixDatagram::pair().unwrap();
-        let (wake_tx, wake_rx) = UnixDatagram::pair().unwrap();
+        let (stop_tx, stop_rx) = UnixDatagram::pair().unwrap();
+        // SAFETY: creates a new eventfd; checked and owned below.
+        let fd = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(fd >= 0);
+        // SAFETY: fd is a newly owned descriptor from eventfd.
+        let kick = unsafe { OwnedFd::from_raw_fd(fd) };
         for n in 0..RX_BATCH as u8 + 2 {
             tx.send(&[n]).unwrap();
         }
-        wake_tx.send(&[1]).unwrap();
 
         let mut storage = vec![0; RX_BATCH * RX_SLOT_LEN];
-        let first: Vec<u8> = recv_packet_batch(rx.as_raw_fd(), &mut storage).unwrap().map(|packet| packet[0]).collect();
+        let actions = RefCell::new(Vec::new());
+        let mut first = Vec::new();
+        assert!(poll_frame_turn(
+            rx.as_raw_fd(),
+            stop_rx.as_raw_fd(),
+            kick.as_raw_fd(),
+            None,
+            |_| actions.borrow_mut().push("tx"),
+            || {
+                actions.borrow_mut().push("rx");
+                first.extend(recv_packet_batch(rx.as_raw_fd(), &mut storage).unwrap().map(|packet| packet[0]));
+            },
+        )
+        .unwrap());
+        assert_eq!(actions.into_inner(), ["tx", "rx"]);
         assert_eq!(first, (0..RX_BATCH as u8).collect::<Vec<_>>());
-        assert_eq!(poll([rx.as_raw_fd(), wake_rx.as_raw_fd()], 0).unwrap(), [libc::POLLIN, libc::POLLIN],);
-        assert_eq!(wake_rx.recv(&mut [0]).unwrap(), 1);
+        assert_eq!(poll([rx.as_raw_fd(), kick.as_raw_fd()], 0).unwrap(), [libc::POLLIN, 0]);
+
+        stop_tx.send(&[1]).unwrap();
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: kick is a live eventfd and one has exactly the eight bytes it reads.
+        assert_eq!(unsafe { libc::write(kick.as_raw_fd(), one.as_ptr().cast(), one.len()) }, 8);
+        assert!(!poll_frame_turn(
+            rx.as_raw_fd(),
+            stop_rx.as_raw_fd(),
+            kick.as_raw_fd(),
+            None,
+            |_| panic!("stop must preempt send"),
+            || panic!("stop must preempt the next receive batch"),
+        )
+        .unwrap());
         let remaining: Vec<u8> =
             recv_packet_batch(rx.as_raw_fd(), &mut storage).unwrap().map(|packet| packet[0]).collect();
         assert_eq!(remaining, [RX_BATCH as u8, RX_BATCH as u8 + 1]);
-        assert!(matches!(recv_packet_batch(rx.as_raw_fd(), &mut storage), Err(rc) if rc == -libc::EAGAIN));
     }
 
+    /// nl80211's, netlink's and AF_PACKET's numbers above against the build host's headers.
     #[test]
     fn numbers_match_the_c_headers() {
         let v = |x: u16| i64::from(x);
