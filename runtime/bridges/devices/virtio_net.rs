@@ -417,6 +417,59 @@ mod tests {
     }
 
     #[test]
+    fn rx_batch_flushes_interrupt_before_full_ring_wait() {
+        install();
+        let rx_slot: Arc<Mutex<Option<RxFn>>> = Arc::default();
+        let opener: NetOpen = {
+            let rx_slot = Arc::clone(&rx_slot);
+            Box::new(move |_, rx| {
+                *rx_slot.lock().unwrap() = Some(rx);
+                Some(Box::new(NoopBackend(Arc::new(AtomicU64::new(0)))) as Box<dyn NetBackend>)
+            })
+        };
+        let dev = create(0, 48, &NetConfig::default(), Some(opener)).unwrap();
+        let guest_rx = rx_slot.lock().unwrap().take().unwrap();
+        let ram = GuestRam::new(0x30000);
+        let mut drv = Driver::up(dev.clone(), NET_F_MAC, 2, 16, ram.pa(0)).unwrap();
+        for i in 0..2usize {
+            drv.post(0, &[(ram.pa(0x10000 + i * 2048), 2048, true)]);
+        }
+        let frame = [0x55u8; 64];
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delivered_in_sender = Arc::clone(&delivered);
+        let sender = std::thread::spawn(move || {
+            let _batch = RxBatch::new();
+            assert!(guest_rx(&frame));
+            assert!(guest_rx(&frame));
+            // Ring is now full while `_batch` is still open: sending a 3rd frame must flush the pending
+            // interrupt before waiting so the guest wakes, reaps, and refills a buffer.
+            let ok = guest_rx(&frame);
+            delivered_in_sender.store(ok, Ordering::Release);
+            ok
+        });
+        // Guest waits for the flushed interrupt raised by the 3rd frame's full-ring path (while `_batch` is open).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while dev.mmio_read(0x60, 4) & 1 == 0 {
+            assert!(Instant::now() < deadline, "RxBatch::flush() did not raise interrupt before full-ring wait");
+            std::thread::yield_now();
+        }
+        assert!(!delivered.load(Ordering::Acquire), "3rd frame must still be waiting until a buffer is returned");
+        dev.mmio_write(0x64, 4, 1);
+        for _ in 0..2 {
+            assert_eq!(drv.reap(0).map(|(_, used)| used), Some((NET_HDR + frame.len()) as u32));
+        }
+        // Return one fresh RX buffer (kicking queue 0) so the blocked 3rd frame completes.
+        drv.post(0, &[(ram.pa(0x14000), 2048, true)]);
+        assert!(sender.join().unwrap(), "3rd frame should finish delivery after guest returns a buffer");
+        assert!(dev.lock().rx.waited.load(Ordering::Relaxed) >= 1);
+        assert_eq!(dev.lock().rx.dropped.load(Ordering::Relaxed), 0);
+        // Batch drop raises the interrupt for the 3rd frame.
+        assert_ne!(dev.mmio_read(0x60, 4) & 1, 0);
+        assert_eq!(drv.reap(0).map(|(_, used)| used), Some((NET_HDR + frame.len()) as u32));
+        assert!(drv.reap(0).is_none());
+    }
+
+    #[test]
     #[ignore]
     fn bench_net_tx_rx() {
         const ITERS: usize = 50_000;
