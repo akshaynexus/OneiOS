@@ -903,7 +903,7 @@ runners. It runs three lanes in parallel, each with its log in `out/release-loca
   package checks (drm2kgsl, `elf-check.sh`, the members, `check-phone-tool.sh`) and the bundle in runtime.json
   (its target and CDHashes are in `runtime.json`);
 - **apk**: `app/` as it is checked out, signed with the debug key below, then `check-apk.sh`, plus a check that
-  the APK's signer is that key;
+  the APK's signer is that key and that it carries the tracker key ("The tracker key" below);
 - **tests**: `check-tracked-files.sh`, `check-invariants.sh`, `bash -n`, shellcheck when it is installed, and the host tests.
 
 When all three pass, it checks every `.sha256` and writes the notes: the changelog since the last `v` tag, see the top
@@ -978,6 +978,22 @@ Notes on the build:
   `app/` at `5ffc71c`. All three lanes passed in 240 s, with Gradle's and cargo's caches warm. The files: the runtime
   package (12,938,612 bytes, 26 members, kernel in), `oneios-tool-0.1.14-android-arm64`, and
   `OneOS-oneios-0.5.49-debug.apk` (no `.py`, signer `8b3be966…`, the key below). The publish was tried with v0.1.14 (below, "Released").
+
+### The tracker key
+
+The OneOS app files OneiOS reports (`POST /api/reports`) and the opt-in session performance telemetry
+(`POST /api/telemetry`) on the iOSOnAnd tracker with an API key of scope `report:write`, built into the APK as
+`BuildConfig.ONEIOS_TRACKER_KEY` (the fork's `app/build.gradle.kts`: `-Poneios.trackerKey`, `ONEIOS_TRACKER_KEY`, or
+`~/.oneios-tracker-key`). An APK without it only offers "Copy & open GitHub": every APK up to v0.1.80 was built that
+way, and the tracker had no report at all on 2026-12-12.
+- **Build machine:** the key in `~/.oneios-tracker-key` (one line, `chmod 600`). `scripts/release/release.sh`
+  passes it to Gradle, refuses to build the APK without one (unless `ONEIOS_ALLOW_NO_TRACKER_KEY=1`), and checks that
+  the key's string is in the APK's dex.
+- **CI:** the secret `ONEIOS_TRACKER_KEY` of akshaynexus/OneiOS; without it the run warns and the APK cannot send.
+- **Make one:** in the iOSOnAnd checkout, `TRACKER_URL=https://hackios.appaiproxy.com node cli.mjs keys-create --name
+  "OneOS app" --scopes report:write` (or the profile's API keys page). The key ships inside a public APK, so it can only
+  file reports and telemetry; the tracker's proof-of-work challenge and per-device, per-IP and per-key quotas bound
+  what it can do. Revoke and replace it there if it is abused.
 
 ### The debug key
 

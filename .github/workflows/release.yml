@@ -402,9 +402,20 @@ jobs:
       # run under it too when it is installed.
       - name: mksh for the script tests
         run: sudo apt-get install -y --no-install-recommends mksh || echo "::warning::mksh could not be installed; the script tests run under dash only"
+      # The iOSOnAnd tracker key (report:write): without it the APK only offers "copy and open GitHub" and no report
+      # or opt-in telemetry reaches the tracker (scripts/release/release.sh refuses a keyless APK; CI warns).
+      - name: Tracker key
+        env:
+          ONEIOS_TRACKER_KEY: ${{ secrets.ONEIOS_TRACKER_KEY }}
+        run: |
+          if [ -z "$ONEIOS_TRACKER_KEY" ]; then
+            echo "::warning::secret ONEIOS_TRACKER_KEY is not set: this APK cannot send reports or telemetry to the tracker"
+          fi
       - name: Unit tests and the debug APK (full edition, no packed sets)
         timeout-minutes: 40
         working-directory: app/app-android
+        env:
+          ONEIOS_TRACKER_KEY: ${{ secrets.ONEIOS_TRACKER_KEY }}
         run: timeout --signal=TERM --kill-after=30s 35m ./gradlew --parallel --build-cache --max-workers="$(nproc)" --console=plain --init-script "$GITHUB_WORKSPACE/.github/scripts/gradle-test-events.gradle" test assembleFullDebug
       - name: Name the APK, its version
         id: apk
