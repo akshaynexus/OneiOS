@@ -649,7 +649,11 @@ mod tests {
             ) -> Result<(), i32> {
                 let mut attempts = self.attempts.lock().unwrap();
                 attempts.push((c.id.clone(), w, h, lo, hi));
-                if attempts.len() == 1 { Err(self.first) } else { self.second }
+                if attempts.len() == 1 {
+                    Err(self.first)
+                } else {
+                    self.second
+                }
             }
             fn stop(&mut self) {}
         }

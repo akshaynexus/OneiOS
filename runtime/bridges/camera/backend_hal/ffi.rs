@@ -780,9 +780,13 @@ impl HalBackend {
             write_configuration_for(p, width, height, physical_id)
         })
         .map_err(|failure| {
-            if preview_configuration_refused(failure) { "unsupported stream configuration" } else { step }
+            if preview_configuration_refused(failure) {
+                "unsupported stream configuration"
+            } else {
+                step
+            }
         })?;
-        let Some(hal) = read_hal_stream(&mut AParcelRef(reply.0.0)) else {
+        let Some(hal) = read_hal_stream(&mut AParcelRef(reply.0 .0)) else {
             cam_log!("hal: configureStreams: the answer could not be read");
             return Err(step);
         };
