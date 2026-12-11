@@ -180,6 +180,38 @@ fn recv(fd: RawFd, buf: &mut [u8], flags: i32) -> Result<usize, i32> {
     }
 }
 
+/// One nonblocking socket batch. Derive the iovecs from a mutable borrow
+/// for the syscall; only read the packet slots once the kernel has returned.
+fn recv_packet_batch(fd: RawFd, buffers: &mut [u8]) -> Result<impl Iterator<Item = &[u8]>, i32> {
+    let mut slots = buffers.chunks_exact_mut(RX_SLOT_LEN);
+    let mut iovecs: [libc::iovec; RX_BATCH] = std::array::from_fn(|_| {
+        let buffer = slots.next().expect("RX_BATCH packet slots");
+        libc::iovec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() }
+    });
+    // SAFETY: zeroed mmsghdr fields represent an empty message. Each message
+    // gets one distinct writable slot, vlen is the full array's length, and
+    // MSG_DONTWAIT keeps the frames thread responsive.
+    let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { std::mem::zeroed() };
+    for (msg, iovec) in msgs.iter_mut().zip(&mut iovecs) {
+        msg.msg_hdr.msg_iov = iovec;
+        msg.msg_hdr.msg_iovlen = 1;
+    }
+    // SAFETY: all messages and their writable iovecs stay valid until return,
+    // and the packet storage is not accessed through any other reference here.
+    let n = unsafe {
+        libc::recvmmsg(fd, msgs.as_mut_ptr(), RX_BATCH as libc::c_uint, libc::MSG_DONTWAIT, std::ptr::null_mut())
+    };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    Ok(buffers.chunks_exact(RX_SLOT_LEN).zip(msgs).take(n as usize).filter_map(|(slot, msg)| {
+        if msg.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+            return None;
+        }
+        slot.get(..msg.msg_len as usize)
+    }))
+}
+
 /// Each netlink message of a datagram: (type, flags, seq, the message).
 fn messages(buf: &[u8]) -> impl Iterator<Item = (u16, u16, u32, &[u8])> {
     let mut rest = buf;
@@ -800,17 +832,6 @@ impl Wlan {
     /// while any waits, the poll also watches POLLOUT and ends at the oldest one's bound.
     fn frames_loop(&self) {
         let mut buffers = vec![0u8; RX_BATCH * RX_SLOT_LEN];
-        let mut iovecs: [libc::iovec; RX_BATCH] = std::array::from_fn(|i| libc::iovec {
-            // SAFETY: i < RX_BATCH, so the offset stays inside `buffers` (RX_BATCH * RX_SLOT_LEN bytes).
-            iov_base: unsafe { buffers.as_mut_ptr().add(i * RX_SLOT_LEN).cast() },
-            iov_len: RX_SLOT_LEN,
-        });
-        // SAFETY: zeroed mmsghdr array populated with each slot's iovec below.
-        let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { std::mem::zeroed() };
-        for i in 0..RX_BATCH {
-            msgs[i].msg_hdr.msg_iov = &mut iovecs[i];
-            msgs[i].msg_hdr.msg_iovlen = 1;
-        }
         while self.running.load(Ordering::Acquire) {
             let deadline = self.uplink.deadline();
             let out = if deadline.is_some() { libc::POLLOUT } else { 0 };
@@ -827,109 +848,85 @@ impl Wlan {
             if fds[1].revents != 0 {
                 break;
             }
-            if fds[2].revents & libc::POLLIN != 0 {
+            let kicked = fds[2].revents & libc::POLLIN != 0;
+            if kicked {
                 let mut v = [0u8; 8];
                 // SAFETY: our eventfd and an 8-byte buffer (its count, reset by the read).
                 let _ = unsafe { libc::read(self.kick.as_raw_fd(), v.as_mut_ptr().cast(), 8) };
             }
-            if let Some(d) = deadline {
-                let now = Instant::now();
-                if fds[0].revents & libc::POLLOUT != 0 || now >= d {
-                    self.uplink.flush(now, VNET_HDR, &self.traffic, |p| self.packet_send(p));
-                }
+            // A first held frame can arrive after the deadline snapshot. Its
+            // kick must give TX a turn even when this poll didn't ask for POLLOUT.
+            let now = Instant::now();
+            if kicked || fds[0].revents & libc::POLLOUT != 0 || deadline.is_some_and(|d| now >= d) {
+                self.uplink.flush(now, VNET_HDR, &self.traffic, |p| self.packet_send(p));
             }
-            // POLLERR too: a recv takes the socket's error (ENETDOWN when wlan0 went down), or poll would answer at
-            // once again and again
+            // One RX batch before revisiting stop and TX. poll is level-triggered:
+            // any remaining packets keep the socket readable on the next pass.
+            // POLLERR too: recv consumes a pending socket error.
             if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
-                self.receive(&buffers, &mut msgs);
+                self.receive_batch(&mut buffers);
             }
         }
     }
 
-    /// Drains wlan0's AF_PACKET socket in batches of up to `RX_BATCH` frames via `recvmmsg` (up to 32x fewer host
-    /// syscalls on 5 GHz bursts), continuing past non-guest frames and single-frame `EINVAL` FISA UDP errors instead
-    /// of exiting the drain loop prematurely.
-    fn receive(&self, buffers: &[u8], msgs: &mut [libc::mmsghdr; RX_BATCH]) {
-        loop {
-            // SAFETY: msgs points into `buffers` (fixed for the thread's lifetime) with RX_SLOT_LEN per slot.
-            let got_msgs = unsafe {
-                libc::recvmmsg(
-                    self.packet.as_raw_fd(),
-                    msgs.as_mut_ptr(),
-                    RX_BATCH as libc::c_uint,
-                    libc::MSG_DONTWAIT,
-                    std::ptr::null_mut(),
-                )
-            };
-            if got_msgs < 0 {
-                let rc = last_errno();
-                if rc == -libc::EAGAIN || rc == -libc::EINTR {
-                    return;
-                }
-                // EINVAL: the kernel could not describe a coalesced frame in a virtio_net_hdr (Linux 6.1 FISA UDP
-                // aggregation; UDP_L4 came in 6.2). Count it and keep draining queued frames instead of stopping.
-                Traffic::add(&self.traffic.rx_errors, 1);
-                self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
-                if rc == -libc::EINVAL {
-                    continue;
+    fn receive_batch(&self, buffers: &mut [u8]) {
+        let packets = match recv_packet_batch(self.packet.as_raw_fd(), buffers) {
+            Ok(packets) => packets,
+            Err(rc) => {
+                if rc != -libc::EAGAIN && rc != -libc::EINTR {
+                    // Includes EINVAL for a coalesced UDP packet Linux 6.1
+                    // cannot describe. Don't retry past this poll pass.
+                    Traffic::add(&self.traffic.rx_errors, 1);
+                    self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
                 }
                 return;
             }
-            if got_msgs == 0 {
-                return;
+        };
+        let t = &self.traffic;
+        let (mut total_taken, mut total_bytes, mut total_full) = (0u64, 0u64, 0u64);
+        for buffer in packets {
+            if buffer.len() < VNET_HDR + 14 {
+                continue;
             }
-            let count = (got_msgs as usize).min(RX_BATCH);
-            let t = &self.traffic;
-            let (mut total_taken, mut total_bytes, mut total_full) = (0u64, 0u64, 0u64);
-            for i in 0..count {
-                let got = msgs[i].msg_len as usize;
-                if !(VNET_HDR + 14..=RX_SLOT_LEN).contains(&got) {
-                    continue;
-                }
-                let buffer = &buffers[i * RX_SLOT_LEN..i * RX_SLOT_LEN + got];
-                let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
-                let frame = &buffer[VNET_HDR..got];
-                if !frames::to_guest(frame, &self.mac) {
-                    continue;
-                }
-                self.say_dhcp(frame, false);
-                // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
-                let gso = gso_type & !VIRTIO_NET_HDR_GSO_ECN;
-                let coalesced = gso != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
-                let mut take = |f: &[u8]| {
-                    if self.deliver(f) {
-                        total_taken += 1;
-                        total_bytes += f.len() as u64;
-                    } else {
-                        total_full += 1;
-                    }
-                };
-                let udp = gso == VIRTIO_NET_HDR_GSO_UDP_L4;
-                let n = if udp {
-                    frames::segment_udp(frame, gso_size, &mut take)
+            let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
+            let frame = &buffer[VNET_HDR..];
+            if !frames::to_guest(frame, &self.mac) {
+                continue;
+            }
+            self.say_dhcp(frame, false);
+            // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
+            let gso = gso_type & !VIRTIO_NET_HDR_GSO_ECN;
+            let coalesced = gso != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
+            let mut take = |f: &[u8]| {
+                if self.deliver(f) {
+                    total_taken += 1;
+                    total_bytes += f.len() as u64;
                 } else {
-                    let mss = if gso != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
-                    frames::segment(frame, mss, coalesced, &mut take)
-                };
-                if n == 0 {
-                    self.dropped(frame, flags, gso_type, gso_size);
-                } else if n > 1 {
-                    Traffic::add(&t.rx_cut, 1);
-                    if udp {
-                        Traffic::add(&t.rx_udp_cut, 1);
-                    }
+                    total_full += 1;
+                }
+            };
+            let udp = gso == VIRTIO_NET_HDR_GSO_UDP_L4;
+            let n = if udp {
+                frames::segment_udp(frame, gso_size, &mut take)
+            } else {
+                let mss = if gso != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
+                frames::segment(frame, mss, coalesced, &mut take)
+            };
+            if n == 0 {
+                self.dropped(frame, flags, gso_type, gso_size);
+            } else if n > 1 {
+                Traffic::add(&t.rx_cut, 1);
+                if udp {
+                    Traffic::add(&t.rx_udp_cut, 1);
                 }
             }
-            if total_taken > 0 {
-                Traffic::add(&t.rx_frames, total_taken);
-                Traffic::add(&t.rx_bytes, total_bytes);
-            }
-            if total_full > 0 {
-                Traffic::add(&t.rx_ring_full, total_full);
-            }
-            if count < RX_BATCH {
-                return;
-            }
+        }
+        if total_taken > 0 {
+            Traffic::add(&t.rx_frames, total_taken);
+            Traffic::add(&t.rx_bytes, total_bytes);
+        }
+        if total_full > 0 {
+            Traffic::add(&t.rx_ring_full, total_full);
         }
     }
 
@@ -1847,6 +1844,28 @@ mod tests {
     use super::*;
 
     /// nl80211's, netlink's and AF_PACKET's numbers above against the build host's headers.
+    #[test]
+    fn full_packet_batch_leaves_rx_and_an_independent_wake_pollable() {
+        use std::os::unix::net::UnixDatagram;
+
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        let (wake_tx, wake_rx) = UnixDatagram::pair().unwrap();
+        for n in 0..RX_BATCH as u8 + 2 {
+            tx.send(&[n]).unwrap();
+        }
+        wake_tx.send(&[1]).unwrap();
+
+        let mut storage = vec![0; RX_BATCH * RX_SLOT_LEN];
+        let first: Vec<u8> = recv_packet_batch(rx.as_raw_fd(), &mut storage).unwrap().map(|packet| packet[0]).collect();
+        assert_eq!(first, (0..RX_BATCH as u8).collect::<Vec<_>>());
+        assert_eq!(poll([rx.as_raw_fd(), wake_rx.as_raw_fd()], 0).unwrap(), [libc::POLLIN, libc::POLLIN],);
+        assert_eq!(wake_rx.recv(&mut [0]).unwrap(), 1);
+        let remaining: Vec<u8> =
+            recv_packet_batch(rx.as_raw_fd(), &mut storage).unwrap().map(|packet| packet[0]).collect();
+        assert_eq!(remaining, [RX_BATCH as u8, RX_BATCH as u8 + 1]);
+        assert!(matches!(recv_packet_batch(rx.as_raw_fd(), &mut storage), Err(rc) if rc == -libc::EAGAIN));
+    }
+
     #[test]
     fn numbers_match_the_c_headers() {
         let v = |x: u16| i64::from(x);
