@@ -82,14 +82,33 @@ render-thread selection, and render-completion packet encoders, based on
 the [pinned Mesa event table][events]. They are not yet called by the
 renderer. The existing A635 path remains the default upstream path.
 
+`0004-fd750-host-compiler.patch` selects the native FD750 IR3 row
+(`0x43051401`, as listed in the [pinned Mesa device table][mesa-devices])
+for a separate host-only compiler test. It separates cached stages and
+kernels from A635 builds, and the native live-device entry point refuses
+this compiler-only build. It does not select a renderer or change the
+shipping plug-in.
+
+Apply patches 0001, 0002 and 0004 to the pinned [Arcturus source][arc], then
+run from `graphics/arcturus` with HakiOS's patched Mesa 25.0.7 host build and
+`llvm-as` available:
+
+```sh
+make test-fd750-compiler MESA=1 MESA_SRC=/path/to/patched/mesa MESA_BUILD=/path/to/build
+```
+
+The test compiles synthetic compute, vertex and fragment shaders, links the
+graphics stages and verifies cached shader bytes in an isolated directory.
+It issues no GPU submits.
+
 Remaining before staging:
 
 - Compile and test the V2 ticket patch and IOSurface provider on the
   actual guest. Verify all writers, readers and CPU locks honor the same
   strict protocol before connecting the transport to the engine factory.
-- Finish FD750 shader compiler selection and chip-specific PM4, including
-  CCU/cache transitions, A7xx state, and format/compression handling;
-  isolate compiled shader caches by chip and compiler.
+- Connect FD750 shader compilation to the compatible renderer and finish
+  chip-specific PM4, including CCU/cache transitions, A7xx state, and
+  format/compression handling. Keep caches isolated by chip and compiler.
 - Build and register a separate experimental guest plug-in for 24B156.
   Keep the current Metal bundle as the rollback path. Confirm the new
   plug-in paints frames before comparing app-switch and scrolling frame
@@ -99,3 +118,4 @@ Remaining before staging:
 [events]: https://github.com/Droid-VM/mesa/blob/cecc0e96d7193c72356a31abb0cc589e4fc0415e/src/freedreno/common/freedreno_gpu_event.h
 [tunnel]: https://github.com/Droid-VM/UniXNU-droidvm/blob/f9121cdc629d64cbd148980cdeef1f069c7f0068/package/DroidVMVirtioGpu3D.cpp#L958-L1018
 [guest]: https://github.com/Droid-VM/UniXNU-droidvm/tree/f9121cdc629d64cbd148980cdeef1f069c7f0068
+[mesa-devices]: https://github.com/Droid-VM/mesa/blob/cecc0e96d7193c72356a31abb0cc589e4fc0415e/src/freedreno/common/freedreno_devices.py#L1228-L1231
