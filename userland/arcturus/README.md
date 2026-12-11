@@ -101,13 +101,23 @@ The test compiles synthetic compute, vertex and fragment shaders, links the
 graphics stages and verifies cached shader bytes in an isolated directory.
 It issues no GPU submits.
 
+`0005-fd750-sysmem-pass-boundaries.patch` adds FD750-only sysmem pass
+begin/end encoders. The begin selects the render thread, cleans the CCUs
+before invalidating them, and programs the FD750 cache layout. The end
+cleans render writes before emitting a diagnostic completion word;
+the host queue fence still owns resource lifetime. The caller must set
+up FD750 static and vertex-attribute state first. This is not a complete
+draw path and neither encoder is called by the shipping plug-in. Apply
+after 0004 and run `make test` for exact packet order and the unchanged
+A635 render suite.
+
 Remaining before staging:
 
 - Compile and test the V2 ticket patch and IOSurface provider on the
   actual guest. Verify all writers, readers and CPU locks honor the same
   strict protocol before connecting the transport to the engine factory.
 - Connect FD750 shader compilation to the compatible renderer and finish
-  chip-specific PM4, including CCU/cache transitions, A7xx state, and
+  chip-specific PM4, including integration of the sysmem boundaries, A7xx draw state, and
   format/compression handling. Keep caches isolated by chip and compiler.
 - Build and register a separate experimental guest plug-in for 24B156.
   Keep the current Metal bundle as the rollback path. Confirm the new
