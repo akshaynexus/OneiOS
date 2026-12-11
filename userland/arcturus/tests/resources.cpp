@@ -8,8 +8,24 @@
 using namespace oneios::arcturus;
 namespace engine = ::arcturus::engine;
 
+int owners = 0, lookups = 0;
+bool link_gone = false, require_link_closed = false;
+
+int test_surface(uint32_t id, SurfaceLease& v) {
+    ++lookups;
+    ++owners;
+    v.owner = std::shared_ptr<void>(reinterpret_cast<void*>(1), [](void*) { assert(!require_link_closed || link_gone); --owners; });
+    v.address = id == 42 ? 0x200000 : 0x200001;
+    v.bytes = 16384;
+    v.width = v.height = 32;
+    v.row_bytes = 128;
+    v.format = surface_bgra;
+    return 0;
+}
+
 class Device final : public Link {
 public:
+    ~Device() override { link_gone = true; }
     int call(uint32_t op, const std::vector<uint8_t>& in, std::vector<uint8_t>& out) override {
         switch (op) {
         case 0: detail::put64(out, 0, 1); break;
@@ -24,6 +40,17 @@ public:
                 detail::put32(out, 4, next_bo + 100);
                 ++next_bo;
             }
+            break;
+        case 9:
+            ++imports;
+            assert(wide(in, 0) == 0x200000 && wide(in, 8) == 16384);
+            assert(owners && word(in, 32) == 3);
+            next_address = wide(in, 48);
+            if (import_error)
+                return import_error;
+            detail::put32(out, 0, next_bo);
+            detail::put32(out, 4, next_bo + 100);
+            ++next_bo;
             break;
         case 4:
             if (word(in, 0) == 1)
@@ -79,7 +106,7 @@ public:
     uint32_t next_bo = 10, next_queue = 8;
     uint64_t next_address = 0, next_fence = 0x100000001ull;
     std::set<uint64_t> completed;
-    int waits = 0, maps = 0, closes = 0, queue_closes = 0, close_error = 0;
+    int waits = 0, maps = 0, closes = 0, queue_closes = 0, close_error = 0, imports = 0, import_error = 0;
     bool drop_fence = false;
 };
 
@@ -166,7 +193,47 @@ int main() {
     wire->completed.insert(0x100000001ull);
     assert(transport->call(engine::kWaitFence, &wait, sizeof(wait)) == 0);
     engine::HakiosSurface surface{};
+    surface.surface = 42;
     assert(transport->call(engine::kHakiosSurface, &surface, sizeof(surface)) == ENOTSUP);
     engine::DrmGemClose close{handle, 0};
     assert(transport->call(engine::kGemClose, &close, sizeof(close)) == 0);
+    transport.reset();
+
+    fake = std::make_unique<Device>();
+    wire = fake.get();
+    assert(HostedTransport::open(std::move(fake), transport, test_surface) == 0);
+    surface.handle = engine::kHakiosDescribe;
+    assert(transport->call(engine::kHakiosSurface, &surface, sizeof(surface)) == 0);
+    assert(surface.handle == engine::kHakiosDescribe && surface.width == 32 && surface.rowBytes == 128);
+    assert(lookups == 1 && !owners && !wire->imports);
+    surface.surface = 41;
+    surface.handle = 0;
+    assert(transport->call(engine::kHakiosSurface, &surface, sizeof(surface)) == ENOTSUP);
+    assert(!owners && !wire->imports);
+    surface.surface = 42;
+    assert(transport->call(engine::kHakiosSurface, &surface, sizeof(surface)) == 0);
+    assert(surface.handle && wire->imports == 1 && owners == 1);
+    const uint32_t imported = surface.handle;
+    surface.handle = 0;
+    assert(transport->call(engine::kHakiosSurface, &surface, sizeof(surface)) == 0);
+    assert(surface.handle == imported && lookups == 3 && wire->imports == 1 && owners == 1);
+    queue.id = 0;
+    assert(transport->call(engine::kSubmitQueueNew, &queue, sizeof(queue)) == 0);
+    info.handle = imported;
+    assert(transport->call(engine::kGemInfo, &info, sizeof(info)) == 0);
+    ro[0] = {1, imported, info.value};
+    work.queueid = queue.id;
+    assert(transport->call(engine::kGemSubmit, &work, sizeof(work)) == ENOTSUP); // writer synchronization not enabled
+    close.handle = imported;
+    assert(transport->call(engine::kGemClose, &close, sizeof(close)) == 0);
+    assert(wire->closes == 1 && owners == 0);
+
+    surface.handle = 0;
+    wire->import_error = EIO;
+    link_gone = false;
+    assert(transport->call(engine::kHakiosSurface, &surface, sizeof(surface)) == EIO);
+    assert(!surface.handle && owners == 1); // failed import remains retained until teardown
+    require_link_closed = true;
+    transport.reset();
+    assert(link_gone && owners == 0);
 }

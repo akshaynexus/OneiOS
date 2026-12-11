@@ -9,18 +9,24 @@
 namespace oneios::arcturus {
 
 // Standalone implementation of the engine interface; deliberately not its
-// default factory. The IOSurface request must fail until shared owners and
-// writer tickets are represented on both sides of the connection.
+// default factory. Importing an IOSurface is supported with an explicit
+// provider; submitting shared-surface work is not enabled.
 class HostedTransport final : public ::arcturus::engine::Transport {
 public:
-    static int open(std::unique_ptr<Link> link, std::unique_ptr<Transport>& out) {
+    static int open(std::unique_ptr<Link> link, std::unique_ptr<Transport>& out, SurfaceLookup lookup = nullptr) {
         if (!link || out)
             return EINVAL;
-        auto device = std::unique_ptr<HostedTransport>(new HostedTransport(std::move(link)));
+        auto device = std::unique_ptr<HostedTransport>(new HostedTransport(std::move(link), lookup));
         if (const int e = device->resources_.initialize(64))
             return e;
         out = std::move(device);
         return 0;
+    }
+
+    ~HostedTransport() override {
+        // Let the owning user-client drain and release imported mappings
+        // before dropping the use counts in the live resource table.
+        link_.reset();
     }
 
     int call(uint32_t request, void* data, size_t size) override {
@@ -82,8 +88,12 @@ public:
                 uint64_t ignored;
                 return resources_.iova(a.handle, ignored);
             });
+        case e::kHakiosSurface:
+            return apply<e::HakiosSurface>(data, size, [&](auto& a) {
+                return resources_.surface(a, lookup_);
+            });
         default:
-            return ENOTSUP; // Includes the HakiosGPU IOSurface import op.
+            return ENOTSUP;
         }
     }
 
@@ -102,8 +112,8 @@ public:
     }
 
 private:
-    explicit HostedTransport(std::unique_ptr<Link> link)
-        : link_(std::move(link)), conn_(*link_), resources_(conn_) {}
+    explicit HostedTransport(std::unique_ptr<Link> link, SurfaceLookup lookup)
+        : link_(std::move(link)), conn_(*link_), resources_(conn_), lookup_(lookup) {}
 
     static Resources::Deadline close_deadline() {
         return Resources::Clock::now() + std::chrono::seconds(1);
@@ -134,5 +144,6 @@ private:
     std::unique_ptr<Link> link_;
     VirtioConnection conn_;
     Resources resources_;
+    SurfaceLookup lookup_;
 };
 } // namespace oneios::arcturus

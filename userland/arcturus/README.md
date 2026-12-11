@@ -38,9 +38,18 @@ buffer address is not reused until the native context is drained and its
 close is acknowledged: the pinned guest driver can defer even an unused
 buffer's close while unrelated work is outstanding. This first version
 chooses correctness over close latency. The standalone Transport dispatches
-owned-buffer operations to this table and refuses IOSurface requests until
-their cross-process lifetime and writer synchronization are implemented.
-It does not replace the upstream engine factory.
+owned-buffer operations to this table. With its explicit Darwin provider,
+it can describe and import already-accessible packed BGRA IOSurfaces. The
+provider retains the object and its use count until the buffer is released,
+and refuses layouts that would need rounding outside the allocation. A
+failed import retains the surface until connection teardown. The provider
+is not linked into an iOS target yet.
+
+Submitting a shared surface still fails explicitly. The pinned tunnel's
+[existing surface-use protocol][tunnel] can acknowledge a ticket even when
+its table ran out of slots, and its writer-wait reply does not distinguish
+completion from timeout. Do not treat that acknowledgment as ordering.
+The stock engine factory is unchanged.
 
 The Adreno 750 tile-geometry patch applies to the exact upstream revision
 below. It does not enable A750 on the phone or pass the A750 ID off as
@@ -52,8 +61,10 @@ renderer. The existing A635 path remains the default upstream path.
 
 Remaining before staging:
 
-- Add IOSurface import, ownership and writer synchronization to the
-  standalone Transport. Connect the full transport to the engine factory.
+- Make cross-process writer synchronization report incomplete registration
+  and timed-out waits to the caller, then wire it into shared-surface
+  submissions. Compile and verify the IOSurface provider and connect the
+  full transport to the engine factory.
 - Finish FD750 shader compiler selection and chip-specific PM4, including
   CCU/cache transitions, A7xx state, and format/compression handling;
   isolate compiled shader caches by chip and compiler.
@@ -64,3 +75,4 @@ Remaining before staging:
 
 [arc]: https://github.com/oosexgang/hakios-xnu-kernel/tree/81aa0e7c76d9a6ff1242a58c4d3dc1709766fe8e/graphics/arcturus
 [events]: https://github.com/Droid-VM/mesa/blob/cecc0e96d7193c72356a31abb0cc589e4fc0415e/src/freedreno/common/freedreno_gpu_event.h
+[tunnel]: https://github.com/Droid-VM/UniXNU-droidvm/blob/f9121cdc629d64cbd148980cdeef1f069c7f0068/package/DroidVMVirtioGpu3D.cpp#L958-L1018

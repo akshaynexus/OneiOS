@@ -2,6 +2,7 @@
 #pragma once
 
 #include "submit_from_arcturus.hpp"
+#include "surface_lease.hpp"
 #include "virtio_connection.hpp"
 
 #include <map>
@@ -40,32 +41,35 @@ public:
     }
 
     int allocate(uint64_t bytes, uint32_t& handle, bool gpu_read_only = false) {
-        handle = 0;
-        if (failed_ || !base_ || !bytes || (bytes & (alignment - 1)) || bytes > 256ull << 20)
+        return allocate_impl(bytes, handle, gpu_read_only, 0, {});
+    }
+
+    int surface(::arcturus::engine::HakiosSurface& args, SurfaceLookup lookup) {
+        using ::arcturus::engine::kHakiosDescribe;
+        if (failed_ || !base_ || !args.surface)
             return EINVAL;
-        uint64_t iova = align_up(base_);
-        if (!iova)
-            return ENOMEM;
-        for (const auto& entry : addresses_) {
-            if (iova <= entry.first && bytes <= entry.first - iova)
-                break;
-            // Existing addresses and BO sizes are aligned and bounded by limit_.
-            iova = entry.first + bos_.at(entry.second).blob.bytes;
+        if (!lookup)
+            return ENOTSUP;
+        const bool describe = args.handle == kHakiosDescribe;
+        if (args.handle && !describe)
+            return EINVAL;
+        const auto cached = surface_handles_.find(args.surface);
+        if (cached != surface_handles_.end()) {
+            describe_surface(args, bos_.at(cached->second).lease);
+            if (!describe)
+                args.handle = cached->second;
+            return 0;
         }
-        if (!iova || iova > limit_ || bytes > limit_ - iova)
-            return ENOMEM;
-        Blob blob;
-        if (const int e = conn_.create(iova, bytes, 0, blob, gpu_read_only)) {
-            failed_ = true;
+        SurfaceLease lease;
+        if (const int e = lookup(args.surface, lease))
             return e;
-        }
-        if (!bos_.emplace(blob.handle, Buffer{blob, iova, nullptr, gpu_read_only, {}}).second) {
-            failed_ = true; // A duplicated live handle cannot safely be closed.
-            return EPROTO;
-        }
-        addresses_.emplace(iova, blob.handle);
-        handle = blob.handle;
-        return 0;
+        if (!valid_surface(lease))
+            return ENOTSUP;
+        describe_surface(args, lease);
+        if (describe)
+            return 0;
+        const uint64_t bytes = lease.bytes;
+        return allocate_impl(bytes, args.handle, false, args.surface, std::move(lease));
     }
 
     int mapping(uint32_t handle, uint64_t bytes, void*& address) {
@@ -122,6 +126,8 @@ public:
             return e;
         }
         addresses_.erase(b->second.iova);
+        if (b->second.surface)
+            surface_handles_.erase(b->second.surface);
         bos_.erase(b);
         return 0;
     }
@@ -182,6 +188,10 @@ public:
             return e;
         const auto* table = reinterpret_cast<const ::arcturus::engine::MsmSubmitBo*>(uintptr_t(work.bos));
         for (size_t i = 0; i < used.size(); ++i) {
+            // Import is testable in isolation. No surface GPU work until
+            // cross-client writer synchronization can fail closed.
+            if (used[i]->surface)
+                return ENOTSUP;
             if (used[i]->gpu_read_only && (table[i].flags & 2))
                 return EPERM;
         }
@@ -221,6 +231,51 @@ public:
     }
 
 private:
+    static void describe_surface(::arcturus::engine::HakiosSurface& args, const SurfaceLease& s) {
+        args.size = s.bytes;
+        args.offset = 0;
+        args.rowBytes = s.row_bytes;
+        args.width = s.width;
+        args.height = s.height;
+        args.pixelFormat = s.format;
+        args.planes = s.planes;
+    }
+
+    int allocate_impl(uint64_t bytes, uint32_t& handle, bool gpu_read_only,
+                      uint32_t surface, SurfaceLease lease) {
+        handle = 0;
+        if (failed_ || !base_ || !bytes || (bytes & (alignment - 1)) || bytes > 256ull << 20)
+            return EINVAL;
+        uint64_t iova = align_up(base_);
+        if (!iova)
+            return ENOMEM;
+        for (const auto& entry : addresses_) {
+            if (iova <= entry.first && bytes <= entry.first - iova)
+                break;
+            // Existing addresses and BO sizes are aligned and bounded by limit_.
+            iova = entry.first + bos_.at(entry.second).blob.bytes;
+        }
+        if (!iova || iova > limit_ || bytes > limit_ - iova)
+            return ENOMEM;
+        Blob blob;
+        if (const int e = conn_.create(iova, bytes, lease.address, blob, gpu_read_only)) {
+            failed_surface_ = std::move(lease.owner);
+            failed_ = true;
+            return e;
+        }
+        if (bos_.count(blob.handle)) {
+            failed_surface_ = std::move(lease.owner);
+            failed_ = true; // A duplicated live handle cannot safely be closed.
+            return EPROTO;
+        }
+        bos_.emplace(blob.handle, Buffer{blob, iova, nullptr, gpu_read_only, surface, std::move(lease), {}});
+        if (surface)
+            surface_handles_.emplace(surface, blob.handle);
+        addresses_.emplace(iova, blob.handle);
+        handle = blob.handle;
+        return 0;
+    }
+
     static constexpr uint64_t alignment = 16384;
     static constexpr size_t max_pending = 4096;
 
@@ -233,6 +288,8 @@ private:
         uint64_t iova;
         void* mapping;
         bool gpu_read_only;
+        uint32_t surface;
+        SurfaceLease lease;
         std::map<uint32_t, uint32_t> last;
     };
     struct Queue {
@@ -248,6 +305,10 @@ private:
     bool failed_ = false;
     std::map<uint32_t, Buffer> bos_;
     std::map<uint64_t, uint32_t> addresses_;
+    std::map<uint32_t, uint32_t> surface_handles_;
+    // A failed import may already have exposed the pages to the host.
+    // The enclosing Transport closes the link before this is dropped.
+    std::shared_ptr<void> failed_surface_;
     std::map<uint32_t, Queue> queues_;
 };
 } // namespace oneios::arcturus
