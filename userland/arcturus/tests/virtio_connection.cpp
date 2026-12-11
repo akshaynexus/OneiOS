@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../virtio_connection.hpp"
+#include <array>
 #include <cassert>
 
 using namespace oneios::arcturus;
@@ -18,6 +19,12 @@ public:
             out[0] = 3;
             return 0;
         case 3:
+            if (in.size() == 32) {
+                out[0] = 31;
+                out[4] = 32;
+                return 0;
+            }
+            [[fallthrough]];
         case 9:
             assert(in.size() == 72 && in[9] == 0x10);
             assert(in[32] == 3 && in[36] == 40 && in[48] == 0 && in[49] == 0x40);
@@ -30,6 +37,11 @@ public:
             out[4] = 71;
             return 0;
         case 4:
+            if (in[0] == 31) {
+                detail::put64(out, 0, reinterpret_cast<uintptr_t>(mailbox.data()));
+                detail::put64(out, 8, sizeof(mailbox));
+                return 0;
+            }
             assert(in.size() == 8 && in[0] == 23);
             out[1] = 0x80;
             out[9] = short_map ? 1 : 0x10;
@@ -43,13 +55,18 @@ public:
             return 0;
         case 6:
             assert(in.size() == 24 && in[0] == 1 && in[8] == 23 && in[14] == 1 && in[16] == 20);
-            return ETIMEDOUT;
+            if (reject_during_wait)
+                ++mailbox[2];
+            return wait_status;
         case 8:
             assert(in.size() == 8 && in[0] == 23);
             return close_error;
         default: assert(false); return EINVAL;
         }
     }
+    std::array<uint32_t, 4096> mailbox{0, 16};
+    int wait_status = ETIMEDOUT;
+    bool reject_during_wait = false;
     unsigned count = 0;
     bool short_map = false;
     bool lost_fence = false;
@@ -81,14 +98,22 @@ int main() {
     assert(encode_submit(1, 1, 1, {{blob.resource, 1, 0x4000, 4096}}, {{0, 0, 16}}, command) == 0);
     uint64_t fence = 0;
     assert(conn.submit(2, command, fence) == EINVAL);
+    assert(conn.submit(1, command, fence) == EINVAL); // no async error mailbox
+    assert(conn.open_control() == 0);
     assert(conn.submit(1, command, fence) == 0 && fence == ((1ull << 48) | 23));
     assert(conn.wait(1, fence, 20) == ETIMEDOUT);
+    link.wait_status = 0;
+    assert(conn.wait(1, fence, 20) == 0);
+    link.reject_during_wait = true;
+    assert(conn.wait(1, fence, 20) == EIO);
+    assert(conn.wait(1, fence, 20) == EINVAL);
+    assert(conn.close(blob) == EINVAL && blob.handle);
     // The fake expects the sequence of the previous request; use a second fresh connection for error paths.
     FakeLink lost;
     lost.lost_fence = true;
     VirtioConnection fail(lost);
     Blob stranded;
-    assert(fail.initialize(2) == 0);
+    assert(fail.initialize(2) == 0 && fail.open_control() == 0);
     assert(fail.create(0x4000, 4096, 0, stranded) == 0);
     Blob extra;
     assert(fail.create(0x4000, 4096, 0x8000, extra) == 0);

@@ -13,6 +13,7 @@ The sapd option enables the boot service without editing the OS launchd cache; o
 daemons load the Mescal hook from hosted patch 0124 (exec-time `DYLD_INSERT_LIBRARIES`, gated on the sapd
 enabled marker), not from the launchd cache. See docs/sapd.md.
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
+`build guest arcturus --guest-source PATH` runs the host fixture against the patched guest ticket handlers.
 
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
 script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](todo_rust.md).

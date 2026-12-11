@@ -24,7 +24,8 @@ resource close, fenced execution, and fence waits. It preserves distinct
 guest handles, host resource IDs and 64-bit returned fences. An ambiguous
 allocation or submit stops the connection rather than allowing callers to
 reuse addresses or release a surface as if the submission never ran. The
-protocol regression uses a fake link; the IOKit implementation is not yet
+connection also checks the native-context async error counter after a fence retires.
+A rejected draw cannot appear as a successful one. The protocol regression uses a fake link; the IOKit implementation is not yet
 linked into an iOS target.
 
 The native-context control mailbox queries the real per-context GPU VA
@@ -71,7 +72,7 @@ After applying `0003-droidvm-surface-ticket-v2.patch` at the root of the
 patched handlers with stub locks:
 
 ```sh
-python3 userland/arcturus/tests/surface_ticket_host.py /path/to/UniXNU-droidvm/package/DroidVMVirtioGpu3D.cpp
+oneios-tool build guest arcturus --guest-source /path/to/UniXNU-droidvm/package/DroidVMVirtioGpu3D.cpp
 ```
 
 The Adreno 750 tile-geometry patch applies to the exact upstream revision

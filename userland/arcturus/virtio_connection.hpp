@@ -76,9 +76,10 @@ public:
                 return EPROTO;
             auto* words = static_cast<uint32_t*>(mapped);
             const auto offset = __atomic_load_n(words + 1, __ATOMIC_ACQUIRE);
-            if (offset < 8 || (offset & 3) || offset > control_bytes - 32)
+            if (offset < 12 || (offset & 3) || offset > control_bytes - 32)
                 return EPROTO;
             control_ = words;
+            async_error_ = __atomic_load_n(words + 2, __ATOMIC_ACQUIRE);
             response_ = words + offset / sizeof(uint32_t);
             return 0;
         }();
@@ -212,11 +213,13 @@ public:
 
     int submit(uint32_t ring, const std::vector<uint8_t>& command, uint64_t& fence) {
         fence = 0;
-        if (failed_ || ring == 0 || ring >= rings_ || command.size() < 36 || command.size() > 65536 ||
+        if (failed_ || !control_ || ring == 0 || ring >= rings_ || command.size() < 36 || command.size() > 65536 ||
             command.size() % 4 || read32(command, 0) != 7 || read32(command, 4) != command.size())
             return EINVAL;
         if (sequence_ == UINT32_MAX)
             return EOVERFLOW;
+        if (const int e = check_async_error())
+            return e;
         std::vector<uint8_t> in(16 + command.size()), out(8);
         put32(in, 0, 1); // Return a real virtio fence.
         put32(in, 4, ring);
@@ -237,17 +240,30 @@ public:
     }
 
     int wait(uint32_t ring, uint64_t fence, uint64_t timeout_ns) {
-        if (failed_ || ring == 0 || ring >= rings_ || !fence)
+        if (failed_ || !control_ || ring == 0 || ring >= rings_ || !fence)
             return EINVAL;
         std::vector<uint8_t> in(24), out;
         put32(in, 0, ring);
         put64(in, 8, fence);
         put64(in, 16, timeout_ns);
-        return link_.call(6, in, out);
+        if (const int e = link_.call(6, in, out))
+            return e;
+        return check_async_error();
     }
 
 private:
     friend class Resources;
+
+    int check_async_error() {
+        // MSM shmem word 2: a rejected draw can still retire its fence.
+        // This is a context-wide counter, so fail closed rather than guess
+        // which of several queued operations the host rejected.
+        if (__atomic_load_n(control_ + 2, __ATOMIC_ACQUIRE) != async_error_) {
+            failed_ = true;
+            return EIO;
+        }
+        return 0;
+    }
 
     int control_ioctl(uint32_t command, std::vector<uint8_t>& fields, bool copy_out) {
         if (failed_ || !control_)
@@ -311,6 +327,7 @@ private:
     }
 
     static constexpr uint64_t control_bytes = 16384;
+    uint32_t async_error_ = 0;
     uint32_t* control_ = nullptr;
     uint32_t* response_ = nullptr;
     Link& link_;

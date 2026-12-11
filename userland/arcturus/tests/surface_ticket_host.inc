@@ -1,19 +1,4 @@
-#!/usr/bin/env python3
-"""Run the opt-in ticket handlers from the patched pinned guest source.
-
-Usage: python3 surface_ticket_host.py PATH_TO_DroidVMVirtioGpu3D.cpp
-Host stubs check state and return values, not real XNU lock scheduling.
-"""
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-
-source = Path(sys.argv[1]).read_text()
-end_uses = source[source.index("uint32_t endSurfaceUses("):source.index("// A lock of `surface`")]
-strict = source[source.index("enum : uint32_t {\n    SurfaceAwaitWriters"):source.index("constexpr uint64_t SurfaceWaitAnswer")]
-harness = r"""
+// SPDX-License-Identifier: MIT
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -38,7 +23,7 @@ int IOLockSleepDeadline(IOLock*, void*, uint64_t, int) {
     if (during_sleep) during_sleep();
     return THREAD_TIMED_OUT;
 }
-""" + source[source.index("struct SurfaceUse {"):source.index("const OSMetaClass *gSurfaceClientMeta;")] + end_uses + strict + r"""
+// ONEIOS_INSERT_GUEST_HANDLERS
 int main() {
     IOLock lock;
     Client first, second, unrelated;
@@ -78,13 +63,3 @@ int main() {
     assert(endSurfaceUses(&first, 0) == 4); // client teardown
     assert(gSurfaceUseCount == 3 && gStrictSurfaceUseCount == 3);
 }
-"""
-with tempfile.TemporaryDirectory() as d:
-    cpp = Path(d) / "ticket.cpp"
-    target = Path(d) / "ticket"
-    cpp.write_text(harness)
-    subprocess.run(
-        [os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined", str(cpp), "-o", str(target)],
-        check=True,
-    )
-    subprocess.run([str(target)], check=True)
