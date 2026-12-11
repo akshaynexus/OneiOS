@@ -1161,6 +1161,9 @@ on a Qualcomm Vulkan driver with DMA-BUF import support for both buffers.
 An oversized 32-bit guest scanout (for example 1290×2796 on the Galaxy S26's
 1080×2340 panel) is fitted on the CPU into the unchanged native KMS mode
 instead of dropping frames. The guest size and panel refresh are unchanged.
+Fitted scanouts update one guest-sized shadow before redraw: a partial update
+therefore preserves pixels from the previous frame. The async copy thread and
+Vulkan worker remain available for non-fitted modes only.
 `display: DRM CPU fit` identifies this path; a transfer-only GPU copy cannot
 resize, so it should report zero GPU bytes here. This fallback does not claim
 hardware scaling or a performance improvement.
