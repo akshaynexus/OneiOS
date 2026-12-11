@@ -4712,22 +4712,21 @@ impl DamageTrack {
     /// Updates active-motion bypass after a valid tile diff: when at least half of the frame changed during an active
     /// burst (`gap_us < MOTION_GAP_US`), bypass tile hashing for the next [`MOTION_BYPASS_FRAMES`] frames so 120 Hz
     /// animations avoid double-reading the scanout; otherwise stay in tile-diff mode for idle skipping / partial copy.
-    fn note_diff(&mut self, gap_us: i64, damage: &DamageSet) {
+    fn note_diff(&mut self, gap_us: i64, changed_area: u64) {
         let total = u64::from(self.w) * u64::from(self.h);
         if total == 0 || gap_us >= MOTION_GAP_US {
             self.motion_bypass = 0;
             return;
         }
-        let changed: u64 = damage.rects().iter().map(|&(_, _, w, h)| u64::from(w) * u64::from(h)).sum();
-        if changed.saturating_mul(2) >= total {
+        if changed_area.saturating_mul(2) >= total {
             self.motion_bypass = MOTION_BYPASS_FRAMES;
         } else {
             self.motion_bypass = 0;
         }
     }
 
-    /// The tiles that differ from the baseline, as rectangles (empty: the frame is unchanged and can be skipped).
-    fn diff(&self) -> DamageSet {
+    /// Copy rectangles and the area of the changed tiles, before rectangle merging adds unchanged pixels.
+    fn diff(&self) -> (DamageSet, u64) {
         changed_tiles(&self.baseline, &self.scratch, self.tiles_x, self.tiles_y, DAMAGE_TILE, self.w, self.h)
     }
 
@@ -4960,6 +4959,7 @@ fn drm_copy_main() {
         }
         let full = DamageSet::full(output_w, output_h);
         let mut candidate = full;
+        let mut motion_sample = None;
         let mut hashed = false;
         let trackable =
             job.size == (d.frame.width, d.frame.height) && u64::from(job.stride) >= u64::from(job.size.0) * 4;
@@ -4977,8 +4977,9 @@ fn drm_copy_main() {
                     &mut track.scratch,
                 );
                 if same_geometry && track.valid && hashed {
-                    candidate = track.diff();
-                    track.note_diff(gap_us, &candidate);
+                    let (rects, changed_area) = track.diff();
+                    candidate = rects;
+                    motion_sample = Some((gap_us, changed_area));
                 }
             }
         } else {
@@ -4992,6 +4993,9 @@ fn drm_copy_main() {
             let drm = lock_drm(m);
             (drm.damage_epoch, track.damage_at_epoch(drm.damage_epoch, candidate, full))
         };
+        if let Some((gap_us, changed_area)) = motion_sample.filter(|_| track.epoch == epoch) {
+            track.note_diff(gap_us, changed_area);
+        }
         if damage.is_empty() {
             // Nothing on the panel changes: no copy, no KMS commit, no dma-buf framebuffer made. The guest's flush is
             // still answered, and the flush is still counted (with no bytes copied).

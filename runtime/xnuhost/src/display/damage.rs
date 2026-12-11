@@ -148,7 +148,8 @@ impl PartialEq<Rect> for DamageSet {
 
 /// The tiles of `tiles_x` x `tiles_y` that differ between two frames' hashes, as rectangles of `tile` pixels
 /// (clipped to `w` x `h`). Adjacent changed tiles merge into one rectangle (a row of tiles of a changed strip is one
-/// copy); more than [`MAX_DAMAGE_RECTS`] separate regions become one box.
+/// copy); more than [`MAX_DAMAGE_RECTS`] separate regions become one box. Also returns the pixel area of
+/// changed tiles before merging, so the caller can distinguish broad motion from sparse, scattered damage.
 pub(crate) fn changed_tiles(
     old: &[u64],
     new: &[u64],
@@ -157,8 +158,9 @@ pub(crate) fn changed_tiles(
     tile: u32,
     w: u32,
     h: u32,
-) -> DamageSet {
+) -> (DamageSet, u64) {
     let mut d = DamageSet::EMPTY;
+    let mut changed_area = 0;
     for ty in 0..tiles_y {
         for tx in 0..tiles_x {
             let i = (ty * tiles_x + tx) as usize;
@@ -167,10 +169,13 @@ pub(crate) fn changed_tiles(
             }
             let x = tx.saturating_mul(tile);
             let y = ty.saturating_mul(tile);
-            d.add((x, y, tile.min(w.saturating_sub(x)), tile.min(h.saturating_sub(y))));
+            let tw = tile.min(w.saturating_sub(x));
+            let th = tile.min(h.saturating_sub(y));
+            changed_area += u64::from(tw) * u64::from(th);
+            d.add((x, y, tw, th));
         }
     }
-    d
+    (d, changed_area)
 }
 
 #[cfg(test)]
@@ -217,7 +222,8 @@ mod tests {
         new[row(1)] = 8; // (0, 64)
         new[row(1) + 1] = 8; // (64, 64)
         new[row(2) + 3] = 8; // (192, 128)
-        let d = changed_tiles(&old, &new, tx, ty, 64, 256, 192);
+        let (d, area) = changed_tiles(&old, &new, tx, ty, 64, 256, 192);
+        assert_eq!(area, 3 * 64 * 64);
         assert_eq!(d.rects(), &[(0, 64, 128, 64), (192, 128, 64, 64)]);
     }
 
@@ -227,13 +233,16 @@ mod tests {
         let old = vec![1u64; 6];
         let mut new = old.clone();
         new[5] = 2; // last tile: 128..192 x 64..100 (the bottom row is 36 px, the rightmost tile is not clipped)
-        let d = changed_tiles(&old, &new, tx, ty, 64, 200, 100);
+        let (d, area) = changed_tiles(&old, &new, tx, ty, 64, 200, 100);
+        assert_eq!(area, 64 * 36);
         assert_eq!(d.bbox(), (128, 64, 64, 36));
     }
 
     #[test]
     fn no_change_is_empty() {
         let old = vec![3u64; 12];
-        assert!(changed_tiles(&old, &old, 4, 3, 64, 256, 192).is_empty());
+        let (d, area) = changed_tiles(&old, &old, 4, 3, 64, 256, 192);
+        assert!(d.is_empty());
+        assert_eq!(area, 0);
     }
 }
