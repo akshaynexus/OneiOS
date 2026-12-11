@@ -18,6 +18,15 @@ resolves handles inside the current context, and bounds the command
 ranges and total packet size. No kernel hooks or host policy changes are
 required by the encoder.
 
+The standalone connection layer opens the existing IOKit user client and
+implements native-context creation, owned and imported blobs, CPU mapping,
+resource close, fenced execution, and fence waits. It preserves distinct
+guest handles, host resource IDs and 64-bit returned fences. An ambiguous
+allocation or submit stops the connection rather than allowing callers to
+reuse addresses or release a surface as if the submission never ran. The
+protocol regression uses a fake link; the IOKit implementation is not yet
+linked into an iOS target.
+
 The Adreno 750 tile-geometry patch applies to the exact upstream revision
 below. It does not enable A750 on the phone or pass the A750 ID off as
 A635. The 96-pixel horizontal granularity cannot use power-of-two
@@ -25,9 +34,10 @@ rounding. The existing A635 path remains the default upstream path.
 
 Remaining before staging:
 
-- Implement BO allocation, IOSurface ownership/import, mapping and
-  retirement per context; bind submissions to the existing tunnel and
-  return its real fence results.
+- Implement the HakiosGPU request adapter over the connection: query
+  the per-context GPU VA aperture and submit queues, manage BO and
+  IOSurface ownership, coordinate surface access, and retire resources
+  after their fences. Bind it to the upstream engine transport factory.
 - Finish FD750 shader compiler selection and chip-specific PM4, including
   CCU/cache transitions, A7xx state, and format/compression handling;
   isolate compiled shader caches by chip and compiler.
