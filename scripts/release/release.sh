@@ -24,8 +24,8 @@
 #   apk      app/ as it is checked out (its commit must be on the fork's origin/oneios): the guest app, then
 #            ./gradlew test assembleFullDebug signed with secrets/oneios-debug.keystore, .github/scripts/check-apk.sh,
 #            and the APK's signer must be that key;
-#            the APK carries the iOSOnAnd tracker key (report:write, ONEIOS_TRACKER_KEY or ~/.oneios-tracker-key; refused
-#            without one unless ONEIOS_ALLOW_NO_TRACKER_KEY=1) so reports and opt-in telemetry reach POST /api/reports
+#            the APK carries the iOSOnAnd tracker key (report:write, ONEIOS_TRACKER_KEY or ~/.oneios-tracker-key; optional,
+#            but refused without one on rogstrixlaptop and Akshays-MacBook-Air unless ONEIOS_ALLOW_NO_TRACKER_KEY=1) so reports and opt-in telemetry reach POST /api/reports
 #            and /api/telemetry instead of only the GitHub fallback;
 #   tests    .github/scripts/check-tracked-files.sh, .github/scripts/check-invariants.sh and the host tests CI runs (each in its own temporary folder).
 #   kit      the SAPD kit the phone fetches without a PC (docs/releases.md, "The SAPD kit"): `oneios-tool build kit
@@ -380,11 +380,20 @@ lane_apk() {
   # silently falls back to "copy and open GitHub" and nothing reaches POST /api/reports (every APK up to v0.1.80).
   local tracker_key=${ONEIOS_TRACKER_KEY:-}
   [ -n "$tracker_key" ] || tracker_key=$(tr -d '[:space:]' < "$HOME/.oneios-tracker-key" 2>/dev/null || true)
-  if [ -z "$tracker_key" ] && [ "${ONEIOS_ALLOW_NO_TRACKER_KEY:-}" != 1 ]; then
-    echo "no tracker key: put the report:write key in ~/.oneios-tracker-key (chmod 600) or ONEIOS_TRACKER_KEY;"
-    echo "  make one with: node cli.mjs keys-create --name 'OneOS app' --scopes report:write (iOSOnAnd, TRACKER_URL=https://hackios.appaiproxy.com)"
-    echo "  ONEIOS_ALLOW_NO_TRACKER_KEY=1 builds an APK that cannot send reports or telemetry"
-    return 1
+  # Optional everywhere (forks and contributors build without one), required only on the owner's release machines
+  # (the build laptop rogstrixlaptop and Akshays-MacBook-Air), whose APKs are the published ones.
+  local host; host=$(hostname -s 2>/dev/null || hostname); host=${host%.local}
+  if [ -z "$tracker_key" ]; then
+    case "$host" in
+      rogstrixlaptop | Akshays-MacBook-Air)
+        if [ "${ONEIOS_ALLOW_NO_TRACKER_KEY:-}" != 1 ]; then
+          echo "no tracker key on $host: put the report:write key in ~/.oneios-tracker-key (chmod 600) or ONEIOS_TRACKER_KEY;"
+          echo "  make one with: node cli.mjs keys-create --name 'OneOS app' --scopes report:write (iOSOnAnd, TRACKER_URL=https://hackios.appaiproxy.com)"
+          echo "  ONEIOS_ALLOW_NO_TRACKER_KEY=1 builds an APK that cannot send reports or telemetry"
+          return 1
+        fi ;;
+    esac
+    echo "apk: no tracker key: this APK offers only Copy & open GitHub, no tracker reports or telemetry"
   fi
   local apk_workers=${JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)}
   ( cd app/app-android && ONEIOS_TRACKER_KEY="$tracker_key" ./gradlew --no-daemon --max-workers="$apk_workers" test assembleFullDebug \

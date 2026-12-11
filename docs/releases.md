@@ -987,8 +987,10 @@ The OneOS app files OneiOS reports (`POST /api/reports`) and the opt-in session 
 `~/.oneios-tracker-key`). An APK without it only offers "Copy & open GitHub": every APK up to v0.1.80 was built that
 way, and the tracker had no report at all on 2026-12-12.
 - **Build machine:** the key in `~/.oneios-tracker-key` (one line, `chmod 600`). `scripts/release/release.sh`
-  passes it to Gradle, refuses to build the APK without one (unless `ONEIOS_ALLOW_NO_TRACKER_KEY=1`), and checks that
-  the key's string is in the APK's dex.
+  passes it to Gradle and checks that the key's string is in the APK's dex. The key is optional: any other
+  machine (a fork, a contributor) builds an APK without it, with a warning. Only on the owner's release machines
+  (hostname `rogstrixlaptop` or `Akshays-MacBook-Air`) does it refuse to build the APK without one, unless
+  `ONEIOS_ALLOW_NO_TRACKER_KEY=1`.
 - **CI:** the secret `ONEIOS_TRACKER_KEY` of akshaynexus/OneiOS; without it the run warns and the APK cannot send.
 - **Make one:** in the iOSOnAnd checkout, `TRACKER_URL=https://hackios.appaiproxy.com node cli.mjs keys-create --name
   "OneOS app" --scopes report:write` (or the profile's API keys page). The key ships inside a public APK, so it can only
