@@ -15,6 +15,7 @@ int errno_for(kern_return_t kr) {
     case kIOReturnNoMemory: return ENOMEM;
     case kIOReturnBadArgument: return EINVAL;
     case kIOReturnBusy: return EBUSY;
+    case kIOReturnNoResources: return ENOSPC;
     case kIOReturnTimeout: return ETIMEDOUT;
     case kIOReturnNotPermitted: return EPERM;
     case kIOReturnUnsupported: return ENOTSUP;
@@ -29,7 +30,7 @@ public:
     ~IokitLink() override { IOServiceClose(connection_); }
 
     int call(uint32_t op, const std::vector<uint8_t>& input, std::vector<uint8_t>& reply) override {
-        if (op > 9 || input.size() > 65536 + 32)
+        if ((op > 9 && op != 11) || input.size() > 65536 + 32)
             return EINVAL;
         std::vector<uint8_t> wire(8 + input.size());
         detail::put32(wire, 0, 0x4e544e4c);

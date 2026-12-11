@@ -51,6 +51,25 @@ its table ran out of slots, and its writer-wait reply does not distinguish
 completion from timeout. Do not treat that acknowledgment as ordering.
 The stock engine factory is unchanged.
 
+A separate, unapplied patch against the pinned Droid-VM guest source
+adds an opt-in V2 ticket operation. It validates all records before
+registering any, rejects batch overflow, checks ticket ownership, and
+reports a timeout instead of saying the writer completed. The standalone
+client checks for the V2 reply before using it; V1 clients keep their
+existing behavior. This is not a kernel build or a policy change. Do not
+enable mixed-client shared rendering on the strength of V2 alone:
+legacy writers do not necessarily honor strict readers, and CPU
+IOSurface locking still uses the existing V1 trap behavior. Integration
+needs to hold tickets and surface leases through actual completion.
+
+After applying `0003-droidvm-surface-ticket-v2.patch` at the root of the
+[pinned Droid-VM guest source][guest], the host harness can check the actual
+patched handlers with stub locks:
+
+```sh
+python3 userland/arcturus/tests/surface_ticket_host.py /path/to/UniXNU-droidvm/package/DroidVMVirtioGpu3D.cpp
+```
+
 The Adreno 750 tile-geometry patch applies to the exact upstream revision
 below. It does not enable A750 on the phone or pass the A750 ID off as
 A635. The 96-pixel horizontal granularity cannot use power-of-two
@@ -61,10 +80,10 @@ renderer. The existing A635 path remains the default upstream path.
 
 Remaining before staging:
 
-- Make cross-process writer synchronization report incomplete registration
-  and timed-out waits to the caller, then wire it into shared-surface
-  submissions. Compile and verify the IOSurface provider and connect the
-  full transport to the engine factory.
+- Compile and test the V2 ticket patch and IOSurface provider on the
+  actual guest. Integrate the checked ticket lifetime at submission and
+  completion, including mixed writer/reader behavior, before connecting
+  the full transport to the engine factory.
 - Finish FD750 shader compiler selection and chip-specific PM4, including
   CCU/cache transitions, A7xx state, and format/compression handling;
   isolate compiled shader caches by chip and compiler.
@@ -76,3 +95,4 @@ Remaining before staging:
 [arc]: https://github.com/oosexgang/hakios-xnu-kernel/tree/81aa0e7c76d9a6ff1242a58c4d3dc1709766fe8e/graphics/arcturus
 [events]: https://github.com/Droid-VM/mesa/blob/cecc0e96d7193c72356a31abb0cc589e4fc0415e/src/freedreno/common/freedreno_gpu_event.h
 [tunnel]: https://github.com/Droid-VM/UniXNU-droidvm/blob/f9121cdc629d64cbd148980cdeef1f069c7f0068/package/DroidVMVirtioGpu3D.cpp#L958-L1018
+[guest]: https://github.com/Droid-VM/UniXNU-droidvm/tree/f9121cdc629d64cbd148980cdeef1f069c7f0068
