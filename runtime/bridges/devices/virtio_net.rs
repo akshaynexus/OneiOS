@@ -68,10 +68,60 @@ impl RxCounts {
     }
 }
 
+#[derive(Default)]
+struct BatchState {
+    depth: usize,
+    pending: Option<Weak<Virtio<NetDevice>>>,
+}
+
 thread_local! {
     /// Set while the device hands a guest's frame to the backend (on the vCPU): a frame for the guest made there
     /// does not wait for buffers.
     static IN_SEND: Cell<bool> = const { Cell::new(false) };
+    /// Coalesces RX queue interrupts across a host receive batch (e.g. one `recvmmsg` burst).
+    static RX_BATCH: RefCell<BatchState> = const { RefCell::new(BatchState { depth: 0, pending: None }) };
+}
+
+/// RAII scope that coalesces virtio-net RX interrupts: frames pushed while active use `push_quiet` and raise
+/// queue 0's interrupt once on drop (or immediately before sleeping when the RX ring is full).
+pub struct RxBatch(());
+
+impl RxBatch {
+    pub fn new() -> Self {
+        RX_BATCH.with(|b| b.borrow_mut().depth += 1);
+        Self(())
+    }
+
+    /// Raises queue 0's interrupt now if any frames were pushed quietly in the current batch.
+    pub fn flush() {
+        let pending = RX_BATCH.with(|b| b.borrow_mut().pending.take());
+        if let Some(dev) = pending.and_then(|w| w.upgrade()) {
+            dev.signal_queue(0);
+        }
+    }
+}
+
+impl Default for RxBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for RxBatch {
+    fn drop(&mut self) {
+        let pending = RX_BATCH.with(|b| {
+            let mut st = b.borrow_mut();
+            st.depth = st.depth.saturating_sub(1);
+            if st.depth == 0 {
+                st.pending.take()
+            } else {
+                None
+            }
+        });
+        if let Some(dev) = pending.and_then(|w| w.upgrade()) {
+            dev.signal_queue(0);
+        }
+    }
 }
 
 /// The device's state.
@@ -164,7 +214,7 @@ pub(crate) fn config_word(config: &[u8], offset: u32, size: u32) -> u32 {
 
 /// A frame for the guest (the backend's thread, or the backend's send answering DHCP on a vCPU). True when the guest
 /// got it.
-fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8]) -> bool {
+fn to_guest(dev: &Arc<Virtio<NetDevice>>, posted: &Posted, rx: &RxCounts, frame: &[u8]) -> bool {
     let control = is_control(frame);
     let max_len = if control { CONTROL_FRAME_MAX } else { FRAME_MAX };
     if frame.len() > max_len {
@@ -187,6 +237,8 @@ fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8
             break (guard, head, n);
         }
         drop(guard);
+        // Wake the guest immediately if quiet-pushed frames are waiting in the used ring so it drains and refills.
+        RxBatch::flush();
         let t0 = *started.get_or_insert_with(|| {
             rx.waited.fetch_add(1, Ordering::Relaxed);
             Instant::now()
@@ -212,7 +264,22 @@ fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8
     } else {
         rx.dropped.fetch_add(1, Ordering::Relaxed);
     }
-    dev.push(0, head, done as u32);
+    let batched = RX_BATCH.with(|b| {
+        let mut st = b.borrow_mut();
+        if st.depth > 0 {
+            if st.pending.is_none() {
+                st.pending = Some(Arc::downgrade(dev));
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if batched {
+        dev.push_quiet(0, head, done as u32);
+    } else {
+        dev.push(0, head, done as u32);
+    }
     drop(guard);
     ok
 }
@@ -312,6 +379,41 @@ mod tests {
         assert!(!IN_SEND.with(Cell::get));
         assert_eq!(*seen.lock().unwrap(), [ordinary, jumbo]);
         assert_eq!(dev.lock().tx_frames.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn rx_batch_coalesces_interrupts_and_flushes_on_drop() {
+        install();
+        let rx_slot: Arc<Mutex<Option<RxFn>>> = Arc::default();
+        let opener: NetOpen = {
+            let rx_slot = Arc::clone(&rx_slot);
+            Box::new(move |_, rx| {
+                *rx_slot.lock().unwrap() = Some(rx);
+                Some(Box::new(NoopBackend(Arc::new(AtomicU64::new(0)))) as Box<dyn NetBackend>)
+            })
+        };
+        let dev = create(0, 47, &NetConfig::default(), Some(opener)).unwrap();
+        let guest_rx = rx_slot.lock().unwrap().take().unwrap();
+        let ram = GuestRam::new(0x30000);
+        let mut drv = Driver::up(dev.clone(), NET_F_MAC, 2, 16, ram.pa(0)).unwrap();
+        for i in 0..4usize {
+            drv.post(0, &[(ram.pa(0x10000 + i * 2048), 2048, true)]);
+        }
+        let frame = [0x42u8; 64];
+        {
+            let _batch = RxBatch::new();
+            for _ in 0..4 {
+                assert!(guest_rx(&frame));
+            }
+            // No interrupt raised yet while inside RxBatch.
+            assert_eq!(dev.mmio_read(0x60, 4), 0);
+        }
+        // Single interrupt raised on batch drop, with all 4 frames ready in the used ring.
+        assert_ne!(dev.mmio_read(0x60, 4) & 1, 0);
+        for _ in 0..4 {
+            assert_eq!(drv.reap(0).map(|(_, used)| used), Some((NET_HDR + frame.len()) as u32));
+        }
+        assert!(drv.reap(0).is_none());
     }
 
     #[test]
