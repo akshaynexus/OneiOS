@@ -646,7 +646,7 @@ static COPY_POOL: OnceLock<CopyPool> = OnceLock::new();
 /// (Qualcomm SDE DPU scanout) see every pixel written into `pgprot_writecombine` KMS dumb buffers before
 /// `DRM_IOCTL_MODE_ATOMIC` flips the framebuffer.
 #[inline]
-fn wc_store_barrier() {
+pub(crate) fn wc_store_barrier() {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: Pure memory barrier with no stack or flag side effects.
     unsafe {
@@ -1003,6 +1003,42 @@ pub(crate) fn blob_rows_bgrx(
         }
     }
     Gpu::rows_into(&scan, entries, &clipped, dst, BGRX8) == RESP_OK_NODATA
+}
+
+/// Fit the guest's blob into the native DRM slot. Advance along the segments
+/// with the requested source rows, without staging or copying a full frame twice.
+pub(crate) fn blob_fit_bgrx(
+    mut entries: &[Entry],
+    offset: u64,
+    stride: u32,
+    size: (u32, u32),
+    dst: &Frame,
+    scratch: &mut crate::display::FitScratch,
+) -> bool {
+    let row_bytes = u64::from(size.0) * 4;
+    let Some(last_row) = size.1.checked_sub(1) else { return false };
+    let Some(required) =
+        (u64::from(last_row) * u64::from(stride)).checked_add(offset).and_then(|v| v.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    let available = entries.iter().try_fold(0u64, |sum, entry| sum.checked_add(u64::from(entry.length)));
+    if row_bytes > u64::from(stride) || available.is_none_or(|len| len < required) {
+        return false;
+    }
+    let mut first = 0u64;
+    crate::display::fit_bgrx(size, dst, scratch, |sy, row| {
+        let Some(at) = (u64::from(sy) * u64::from(stride)).checked_add(offset) else { return false };
+        while let Some((entry, rest)) = entries.split_first() {
+            let Some(end) = first.checked_add(u64::from(entry.length)) else { return false };
+            if end > at {
+                break;
+            }
+            first = end;
+            entries = rest;
+        }
+        segments_read(entries, at - first, row)
+    })
 }
 
 /// What the command lanes share (C: everything `cmd` guards).

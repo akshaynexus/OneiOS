@@ -1798,3 +1798,40 @@ fn drm_blit_requires_a_complete_native_linear_frame() {
     assert_eq!(drm_blit_layout(native, native, 1u64 << 32, pitch, [end]), None);
     assert_eq!(drm_blit_layout(native, native, 0, pitch, [65 << 20]), None);
 }
+
+#[test]
+fn drm_cpu_fit_downscales_all_rows_without_touching_padding() {
+    let mut dst = [0xa5; 32];
+    // SAFETY: `dst` remains live and this test is the only writer.
+    let frame = unsafe { Frame::new(NonNull::new(dst.as_mut_ptr()).unwrap(), dst.len(), 3, 2, 16, pixels::BGRX8) };
+    let mut read_rows = Vec::new();
+    assert!(fit_bgrx((6, 4), &frame, &mut FitScratch::default(), |y, row| {
+        read_rows.push(y);
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *pixel = [x as u8, y as u8, 7, 9];
+        }
+        true
+    }));
+    assert_eq!(read_rows, [0, 2]);
+    assert_eq!(&dst[..16], &[0, 0, 7, 9, 2, 0, 7, 9, 4, 0, 7, 9, 0xa5, 0xa5, 0xa5, 0xa5]);
+    assert_eq!(&dst[16..], &[0, 2, 7, 9, 2, 2, 7, 9, 4, 2, 7, 9, 0xa5, 0xa5, 0xa5, 0xa5]);
+}
+
+#[test]
+fn drm_cpu_fit_clears_letterbox_and_rejects_short_slots() {
+    let mut dst = [0xa5; 72];
+    let mut make = |len| {
+        // SAFETY: the test owns the live backing bytes until their last use.
+        unsafe { Frame::new(NonNull::new(dst.as_mut_ptr()).unwrap(), len, 4, 4, 18, pixels::BGRX8) }
+    };
+    assert!(!fit_bgrx((8, 4), &make(69), &mut FitScratch::default(), |_, _| panic!("do not read source")));
+    assert!(fit_bgrx((8, 4), &make(72), &mut FitScratch::default(), |_, row| {
+        row.fill(0xff);
+        true
+    }));
+    for y in 0..4 {
+        let r = &dst[y * 18..(y + 1) * 18];
+        assert_eq!(&r[..16], &[if y == 0 || y == 3 { 0 } else { 0xff }; 16]);
+        assert_eq!(&r[16..], &[0xa5; 2]);
+    }
+}
