@@ -239,7 +239,7 @@ and its completion handler `@?`, `-[SSVFairPlaySAPSession signData:completionBlo
 and `+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]` carries three arguments (class,
 selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24B156. Every hook of an activator
 is tried whatever the others did (`oneios_try_hook`): a selector whose ABI a build does not have no longer keeps
-the remaining hooks of the same activator from being installed, and the activator reports the first refusal.
+the remaining hooks of the same activator from being installed, and the activator reports the first refusal. A refused hook is remembered for the life of the process (`oneios_refused_hooks`): the activator runs again on every dyld image add, and before 2026-12-12 it re-checked and re-logged the same refusal each time (4117 `Unexpected` lines in one 24A446 boot, 1578 of them from `AppStore`, for `reversePushSamplingPercentageForTask:`, whose 24A446 encoding `@24@0:8@16` returns an object where the table expects `d`).
 
 - `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
   `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as

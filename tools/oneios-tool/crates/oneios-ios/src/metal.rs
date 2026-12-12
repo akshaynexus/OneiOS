@@ -98,6 +98,9 @@ pub const MESA_PATCHES: &[&str] = &[
     // emiliauh/OneiOS fa97c5b76: bind each client to the address range returned by its live connection.
     "turnip-darwin-device-va-refresh.patch",
     "turnip-darwin-live-va-diagnostic.patch",
+    // userland/metal/mesa-vk-sync-any-backoff.patch: Mesa's generic ANY wait over several timelines sleeps (50 us
+    // doubling to 500 us) between passes instead of spinning zero-timeout IOKit fence checks.
+    "mesa-vk-sync-any-backoff.patch",
 ];
 
 /// `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]`: what build.sh's `stage` changes in the staged copy ROOT. With `rt`, the
