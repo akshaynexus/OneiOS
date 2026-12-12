@@ -61,10 +61,35 @@ control channel and preserve their lifetime through fence completion.
    only after the native runtime meets the cutover criteria; retain the
    hardware support code. Do not flip an existing device profile untested.
 
-The draft #274 public A/B reported 25.29 and 29.60 confirmed FPS, with
-different starting case temperatures. The separately supplied ~32 FPS
-captures are not that pair. Re-measure a matched hosted baseline before
-assigning any speedup to the new architecture.
+## Existing phone baseline
+
+These are confirmed KMS presentations in the S24 Ultra app-cycle workload.
+The percentile columns are the worst reported windows, not global percentiles.
+
+| Run | KMS FPS | Worst-window p95 / p99 | Case / SoC peak |
+|---|---:|---:|---:|
+| ab-perf7-1 | 31.99 | 100.7 / 183.1 ms | 48.6 / 95.3 °C |
+| ab-perf7-2 | 32.09 | 117.4 / 199.8 ms | 50.1 / 97.0 °C |
+| ab-perf9-1 | 32.90 | 117.4 / 199.7 ms | 47.2 / 94.6 °C |
+
+The `versions:` lines identify OneiOS 0.1.83 and iOS **27.2.1
+(24B156)** in all three logs. They are historical references, not a matched
+baseline for a native test using **27.0.1 (24A446)**. The draft #274 public A/B
+(25.29 and 29.60 FPS) is a different pair with different starting temperatures.
+Measure the hosted path on 24A446 under matched conditions before comparing it
+with the native boot. No staged image or benchmark threshold changes follow
+from these historical numbers.
+
+## First bridge to reuse
+
+Start with Qualcomm motion when the platform supports it. The existing
+`runtime/bridges/sensors` collection is independent of XNU; the current
+`xnuhost` delivery into virtio input is not. Put the adapter on the driver
+service side and use a private, bounded transport with one producer per feed.
+Test units, pause and resume, and backpressure. Leave Android's sensor provider
+available for data the SSC bridge does not supply; never treat a raw sample as
+fused orientation or confuse the sensor clock with the host monotonic clock.
+The first boot gate still comes before granting any new hardware access.
 
 ## Validation status
 
