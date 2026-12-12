@@ -504,7 +504,8 @@ fn run(
     }
     DirBuilder::new().mode(0o700).create(out).context("create a new private benchmark output directory")?;
     log::catch_stop();
-    guard(&adb, out, CASE_START)?;
+    // A cold start only for a run that boots the guest; a run on a running guest starts under the stop limit.
+    guard(&adb, out, if boot { CASE_START } else { CASE_STOP })?;
     let return_from = if boot { Some(return_mark(&adb)?) } else { None };
     let result = (|| -> Result<()> {
         let raw = if boot {
