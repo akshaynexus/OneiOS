@@ -1963,6 +1963,15 @@ zip streamed as ~64 KiB base64 rows); the app-side wiring lands in the OneOS rep
 moved to `oneios-common::logs` for this: one list for `phone log`, `log-list`, `log-summary`, `log redact` and
 `log bundle` (README "log bundle" has the rules and the tests).
 
+For opt-in performance sharing, `serve`'s `telemetry-sessions` lists up to 32 closed retained sessions,
+newest first. `report-attest` with `performance_only: true` and one listed `session_id` returns attested
+FPS, temperatures, battery current and fault counts, and the version recorded for that boot. It never
+returns logs, process names, diagnostic messages, or settings. Include the listed
+`session_fingerprint` to catch a selection that changed after listing. Oversized logs (over 32 MiB)
+and logs without recorded version or performance data are not submitted. The runtime does not upload
+anything: OneOS asks the user before sending. A diagnostic-only text report can use
+`include_metrics: false` to attest without sharing measurements.
+
 A user crash's neighbourhood in the dyld shared cache (`sym find` from the index, `sym callers` reading the cache;
 tools/oneios-tool/README.md "sym"): which image defines a name or sends a selector, and which branches reach an
 address. For iOS 16.5 the cache is `out/ios16-cache` (20F66's SystemOS cryptex, `image apfs-copy`); its slide is in the
