@@ -467,6 +467,7 @@ static TABLE: [HostDevice; 15] = [
             "height=1560",
             "scale=2",
             "hz=60",
+            "display-hz=60",
             "return-graceful-ms=4000",
             "astc=0",
             "hw-backend-haptics=treble",
