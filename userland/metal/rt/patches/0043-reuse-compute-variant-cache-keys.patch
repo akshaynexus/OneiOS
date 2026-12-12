@@ -77,12 +77,7 @@ diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-r
  }
  
  /// The variant of the kernel `function` under `inputs` (the emulated-SIMD-group or the
-@@ -1530,18 +1529,16 @@
-     inputs: &LoweringInputs,
-     found: Found,
- ) -> Result<(CompiledFunction, ComputePipeline), Lowered> {
--    let translator = &core.translator;
-     let budget = Budget::standard();
+@@ -1535,13 +1534,12 @@
      let compiled = match found {
          Found::Lowered(compiled) => compiled,
          Found::Refused(why) => return Err(Lowered::Refused(why)),
@@ -98,7 +93,7 @@ diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-r
                  Ok(compiled) => compiled,
                  Err(TranslationError::Unsupported(refused)) => {
                      let why = VariantRefusal::of(&refused);
-@@ -1617,18 +1614,31 @@
+@@ -1617,18 +1615,31 @@
      budget: &Budget,
      entries: &StageEntries,
  ) -> Result<CompiledFunction, TranslationError> {
