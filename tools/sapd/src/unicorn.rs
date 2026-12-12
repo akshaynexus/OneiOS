@@ -17,6 +17,9 @@ const UC_ARCH_X86: c_int = 4;
 const UC_MODE_64: c_int = 8;
 const UC_PROT_ALL: u32 = 7;
 const UC_QUERY_TIMEOUT: c_int = 4;
+// UC_CTL_WRITE(UC_CTL_TCG_BUFFER_SIZE, 1) in Unicorn 2.1.
+const SET_TCG_BUFFER_SIZE: c_int = 13 | (1 << 26) | (1 << 30);
+const TCG_BUFFER_BYTES: u32 = 64 << 20;
 
 // The hook type: UC_HOOK_CODE = 1 << 2.
 const UC_HOOK_CODE: c_int = 1 << 2;
@@ -35,6 +38,7 @@ pub const REG_R9: c_int = 107;
 extern "C" {
     fn uc_version(major: *mut u32, minor: *mut u32) -> u32;
     fn uc_open(arch: c_int, mode: c_int, uc: *mut *mut c_void) -> c_int;
+    fn uc_ctl(uc: *mut c_void, control: c_int, ...) -> c_int;
     fn uc_close(uc: *mut c_void) -> c_int;
     fn uc_query(uc: *mut c_void, query: c_int, result: *mut u64) -> c_int;
     fn uc_strerror(code: c_int) -> *const c_char;
@@ -95,7 +99,11 @@ impl Engine {
         }
         let mut handle = std::ptr::null_mut();
         check(unsafe { uc_open(UC_ARCH_X86, UC_MODE_64, &mut handle) }, "open")?;
-        Ok(Engine { handle, hook_ids: Vec::new() })
+        let engine = Engine { handle, hook_ids: Vec::new() };
+        // The iOS JIT protects this whole mapping on each W^X transition.
+        // Set its capacity before Unicorn lazily initializes the translator.
+        check(unsafe { uc_ctl(handle, SET_TCG_BUFFER_SIZE, TCG_BUFFER_BYTES) }, "set code cache size")?;
+        Ok(engine)
     }
 
     pub fn mem_map(&mut self, address: u64, size: u64) -> crate::Result<()> {
@@ -217,6 +225,23 @@ unsafe impl Send for Engine {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_size_and_timeout_survive_engine_reuse() {
+        let mut engine = Engine::new().unwrap();
+        engine.mem_map(0x1000, 4096).unwrap();
+        let mut size = 0u32;
+        let get_size = 13 | (1 << 26) | (2u32 << 30) as c_int;
+        check(unsafe { uc_ctl(engine.handle, get_size, &mut size as *mut u32) }, "read code cache size").unwrap();
+        assert_eq!(size, TCG_BUFFER_BYTES);
+        // A NOP ends early, a self-jump reaches the deadline, then another NOP
+        // demonstrates that a timeout did not poison the next invocation.
+        engine.mem_write(0x1000, &[0x90, 0xeb, 0xfe]).unwrap();
+        engine.start_bounded(0x1000, 0x1001, 1_000_000).unwrap();
+        let err = engine.start_bounded(0x1001, 0x1003, 10_000).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        engine.start_bounded(0x1000, 0x1001, 1_000_000).unwrap();
+    }
 
     #[test]
     fn version_is_linked() {

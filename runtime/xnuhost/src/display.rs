@@ -4627,6 +4627,13 @@ const DAMAGE_TILE: u32 = 64;
 const MOTION_GAP_US: i64 = 40_000;
 const MOTION_BYPASS_FRAMES: u8 = 24;
 
+/// Share of the frame's tiles (3 of 4) whose union, over the hashed frames one KMS buffer misses between its writes,
+/// arms the motion bypass even when no single frame changed half the screen. A buffer of the rotating chain copies that
+/// union (`Chain::stale`), so past it the tile hash only adds a full-scanout read to a copy that is nearly whole anyway
+/// (the 2026-12-12 S24 Ultra log: `damage: 98% copied` with almost every frame hashed and the GPU blit off).
+const MOTION_UNION_NUM: u64 = 3;
+const MOTION_UNION_DEN: u64 = 4;
+
 /// The copy thread's tile baseline: the hashes of the frame last put on the panel, and the geometry they belong to.
 /// The guest's flush rectangle is only a hint (SurfaceFlinger flushes the whole scanout for a moving clock), so the
 /// frame is compared tile by tile against this baseline instead (fanned across `COPY_POOL`'s 4 threads). During
@@ -4652,6 +4659,12 @@ struct DamageTrack {
     motion_bypass: u8,
     /// Timestamp (`now_us()`) of the previous frame handled by this tracker (0 before first frame).
     last_frame_us: i64,
+    /// Per tile: the `diffs` count of the last valid diff that changed it (0: none since the history started over).
+    /// The union of the last few diffs is what a rotating KMS buffer copies; a per-tile walk (1127 tiles at the
+    /// S24 Ultra's panel), never a pixel scan.
+    changed_at: Vec<u64>,
+    /// Valid diffs counted so far; bumped past the history window whenever the baseline is lost.
+    diffs: u64,
 }
 
 impl DamageTrack {
@@ -4668,7 +4681,14 @@ impl DamageTrack {
             valid: false,
             motion_bypass: 0,
             last_frame_us: 0,
+            changed_at: Vec::new(),
+            diffs: 0,
         }
+    }
+
+    /// Forget the changed-tile history: changes before a lost baseline (a bypassed or failed frame) are unknown.
+    fn forget_history(&mut self) {
+        self.diffs = self.diffs.wrapping_add(DRM_BUFFERS as u64 + 1);
     }
 
     /// Sizes the tile grid for a `w` x `h` frame of `stride` bytes. True when that is the same geometry as the
@@ -4691,6 +4711,9 @@ impl DamageTrack {
         self.baseline.resize(n, 0);
         self.scratch.clear();
         self.scratch.resize(n, 0);
+        self.changed_at.clear();
+        self.changed_at.resize(n, 0);
+        self.forget_history();
         self.valid = false;
         self.motion_bypass = 0;
         false
@@ -4709,20 +4732,33 @@ impl DamageTrack {
         (true, gap_us)
     }
 
-    /// Updates active-motion bypass after a valid tile diff: when at least half of the frame changed during an active
-    /// burst (`gap_us < MOTION_GAP_US`), bypass tile hashing for the next [`MOTION_BYPASS_FRAMES`] frames so 120 Hz
-    /// animations avoid double-reading the scanout; otherwise stay in tile-diff mode for idle skipping / partial copy.
-    fn note_diff(&mut self, gap_us: i64, changed_area: u64) {
+    /// Updates active-motion bypass after a valid tile diff (called before `commit`, while `baseline` is still the
+    /// previous frame). During an active burst (`gap_us < MOTION_GAP_US`) the next [`MOTION_BYPASS_FRAMES`] frames
+    /// bypass tile hashing when at least half of this frame changed, or when the union of the tiles changed over the
+    /// last `window` diffs (the KMS buffers one buffer misses between its writes) covers [`MOTION_UNION_NUM`] /
+    /// [`MOTION_UNION_DEN`] of the frame: that buffer copies the union whatever the hash says, so the hash would only
+    /// read the scanout a second time. Otherwise stay in tile-diff mode for idle skipping / partial copy. The union
+    /// counts only content changes seen by valid diffs, never the stale debt a bypass leaves in the buffers, so a small
+    /// animation after a bypass does not re-arm it.
+    fn note_diff(&mut self, gap_us: i64, changed_area: u64, window: usize) {
+        self.diffs = self.diffs.wrapping_add(1);
+        let window = (window.clamp(1, DRM_BUFFERS)) as u64;
+        let mut union_tiles = 0u64;
+        for ((at, old), new) in self.changed_at.iter_mut().zip(&self.baseline).zip(&self.scratch) {
+            if old != new {
+                *at = self.diffs;
+            }
+            union_tiles += u64::from(*at != 0 && self.diffs.wrapping_sub(*at) < window);
+        }
         let total = u64::from(self.w) * u64::from(self.h);
-        if total == 0 || gap_us >= MOTION_GAP_US {
+        let tiles = self.changed_at.len() as u64;
+        if total == 0 || tiles == 0 || gap_us >= MOTION_GAP_US {
             self.motion_bypass = 0;
             return;
         }
-        if changed_area.saturating_mul(2) >= total {
-            self.motion_bypass = MOTION_BYPASS_FRAMES;
-        } else {
-            self.motion_bypass = 0;
-        }
+        let broad = changed_area.saturating_mul(2) >= total
+            || union_tiles.saturating_mul(MOTION_UNION_DEN) >= tiles.saturating_mul(MOTION_UNION_NUM);
+        self.motion_bypass = if broad { MOTION_BYPASS_FRAMES } else { 0 };
     }
 
     /// Copy rectangles and the area of the changed tiles, before rectangle merging adds unchanged pixels.
@@ -4747,6 +4783,9 @@ impl DamageTrack {
     }
 
     fn invalidate(&mut self) {
+        if self.valid {
+            self.forget_history();
+        }
         self.valid = false;
     }
 }
@@ -4901,6 +4940,8 @@ fn drm_copy_main() {
     let (output_w, output_h) = lock_drm(m).view_size(&d.frame);
     let (mut jobs, mut superseded, mut queued_bytes, mut copied_bytes, mut prepared, mut skipped, mut frame_bytes) =
         (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    // Frames whose tiles were hashed, and frames that went past the hash (motion bypass), for the 10 s line.
+    let (mut hashed_frames, mut bypassed_frames) = (0u64, 0u64);
     loop {
         let (gen, job) = {
             let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
@@ -4922,7 +4963,8 @@ fn drm_copy_main() {
                 logi!(
                     "display: drm damage: {jobs} copy jobs ({superseded} superseded after dequeue), \
                      queued damage {queued_bytes} bytes, CPU copied {copied_bytes} bytes, GPU copied {gpu_bytes} bytes \
-                     in {gpu_us} us, {prepared} frames prepared, damage: {pct:.1}% copied, {skipped} frames skipped"
+                     in {gpu_us} us, {prepared} frames prepared, tiles hashed for {hashed_frames} frames, \
+                     {bypassed_frames} frames past the hash (motion), damage: {pct:.1}% copied, {skipped} frames skipped"
                 );
                 stages.note();
             }
@@ -4930,6 +4972,7 @@ fn drm_copy_main() {
             damage_note_at = t0;
             (jobs, superseded, queued_bytes, copied_bytes, prepared, skipped, frame_bytes, gpu_bytes, gpu_us) =
                 (0, 0, 0, 0, 0, 0, 0, 0, 0);
+            (hashed_frames, bypassed_frames) = (0, 0);
         }
         jobs += 1;
         stages.dequeued(job.posted_us, t0);
@@ -4967,6 +5010,7 @@ fn drm_copy_main() {
             let same_geometry = track.prepare(job.size.0, job.size.1, job.stride);
             let (do_hash, gap_us) = track.begin_frame(t0);
             if do_hash {
+                hashed_frames += 1;
                 track.scratch.fill(0);
                 hashed = crate::virtio_gpu::blob_tile_hashes(
                     &job.entries,
@@ -4981,6 +5025,8 @@ fn drm_copy_main() {
                     candidate = rects;
                     motion_sample = Some((gap_us, changed_area));
                 }
+            } else {
+                bypassed_frames += 1;
             }
         } else {
             // Not the frame the tile grid describes (another resolution, a stride that cannot hold it): copy it all
@@ -4989,12 +5035,14 @@ fn drm_copy_main() {
         }
         // Read the epoch after hashing: the flip thread can switch to DIRTYFB and mark the front buffer stale
         // without taking drm_write. A stale baseline must force a full repair, even for identical pixels.
-        let (epoch, damage) = {
+        // The window of the motion union: the buffers a written buffer misses between its writes (one under DIRTYFB).
+        let (epoch, damage, window) = {
             let drm = lock_drm(m);
-            (drm.damage_epoch, track.damage_at_epoch(drm.damage_epoch, candidate, full))
+            let window = if drm.present == Present::Dirty { 1 } else { drm.chain.n };
+            (drm.damage_epoch, track.damage_at_epoch(drm.damage_epoch, candidate, full), window)
         };
         if let Some((gap_us, changed_area)) = motion_sample.filter(|_| track.epoch == epoch) {
-            track.note_diff(gap_us, changed_area);
+            track.note_diff(gap_us, changed_area, window);
         }
         if damage.is_empty() {
             // Nothing on the panel changes: no copy, no KMS commit, no dma-buf framebuffer made. The guest's flush is

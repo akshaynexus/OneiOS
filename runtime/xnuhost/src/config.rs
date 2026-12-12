@@ -42,10 +42,11 @@ pub const TEXT_FIXUPS_SIZE: usize = 1024;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const STEP_256M: u64 = 256 * MIB;
+const RAM_ALIGNMENT: u64 = 2 * MIB;
 
 /// ram-view=auto: an iPhone18,2's DRAM.
 pub const RAM_VIEW_AUTO: u64 = 12 << 30;
-/// ram=auto (docs/booter.md 1): min(percent % of total, total - floor), rounded down to 256 MiB, at most RAM_MAX.
+/// ram=auto (docs/booter.md 1): share of total before the floor, fit and alignment are applied.
 pub const RAM_AUTO_PERCENT: u32 = 90;
 pub const RAM_AUTO_FLOOR: u64 = 3 << 29; // 1.5 GiB
 /// ram-session-reserve: the host's MemAvailable that what fits leaves at the session's peak, after the guest, its tasks
@@ -822,7 +823,7 @@ pub struct Config {
     /// what fits and the MemAvailable it came from (both 0: not known)
     pub ram_fit: u64,
     pub ram_fit_available: u64,
-    /// The most RAM that can be held locked beside the session's needs, in 256 MiB steps: ram_fit rounded down when the
+    /// The most RAM that can be held locked beside the session's needs: ram_fit rounded down when the
     /// lock is expected to work (ram_lock_expected), else 0. The one figure a mode that puts more behind the locked
     /// part (iOS's own compressor, fix-ios-compressor) reads; ram=auto with the lock takes min(this, share, floor).
     pub ram_lock_fit: u64,
@@ -2663,7 +2664,8 @@ impl Config {
         let (total, available) = known.unwrap_or((0, 0));
         self.ram_fit = if known.is_some() { ram_fit(available, &self.fit_terms()) } else { 0 };
         self.ram_fit_available = available;
-        self.ram_lock_fit = if self.ram_lock_expected { self.ram_fit & !(STEP_256M - 1) } else { 0 };
+        let step = self.ram_auto_step();
+        self.ram_lock_fit = if self.ram_lock_expected { self.ram_fit & !(step - 1) } else { 0 };
         if self.ram_bytes == 0 {
             if known.is_none() {
                 // Not Linux, or no /proc: the size of the time before ram=auto.
@@ -2671,7 +2673,7 @@ impl Config {
                 self.ram_bytes = 4 << 30;
             } else {
                 let fit = if self.ram_fit_on { Some(self.ram_fit) } else { None };
-                let (ram, bound) = ram_fit_auto(total, self.ram_percent, self.ram_host_floor, fit);
+                let (ram, bound) = ram_fit_aligned(total, self.ram_percent, self.ram_host_floor, fit, step);
                 if ram == 0 {
                     return Err(ConfigError::new(format!(
                         "ram=auto: this host has {} MiB, {} MiB of it available; {}% of it, all but {} MiB, or what fits \
@@ -2689,7 +2691,7 @@ impl Config {
                 self.ram_auto_available = available;
             }
         }
-        if self.ram_bytes & 0x1fffff != 0 || self.ram_bytes < STEP_256M || self.ram_bytes > RAM_MAX {
+        if self.ram_bytes & (RAM_ALIGNMENT - 1) != 0 || self.ram_bytes < STEP_256M || self.ram_bytes > RAM_MAX {
             return Err(ConfigError::new(format!(
                 "--ram must be a multiple of 2 MiB, at least 256 MiB, at most {} GiB",
                 RAM_MAX >> 30
@@ -2698,8 +2700,27 @@ impl Config {
         Ok(())
     }
 
+    /// Only use the full aligned fit on the measured S24 Ultra with fixed, locked RAM. The safety
+    /// margin is part of ram_fit itself, independent of rounding.
+    pub(crate) fn ram_auto_step(&self) -> u64 {
+        if self.confirmed_s24_ultra_b
+            && self.mode == Mode::Takeover
+            && self.session_mode == SessionMode::Takeover
+            && self.ram_fit_on
+            && !self.ram_fit_terms_old
+            && self.ram_lock_expected
+            && self.ram_lock
+            && self.ram_prefault
+            && !self.ram_giveback
+        {
+            RAM_ALIGNMENT
+        } else {
+            STEP_256M
+        }
+    }
+
     /// Re-reads `ram_meminfo` after the display helper connects (while Android finishes stopping) and grows `ram_bytes`
-    /// when `ram=auto` was used and host `MemAvailable` rose enough to fit more guest RAM (256 MiB steps).
+    /// when `ram=auto` was used and host `MemAvailable` rose enough to fit more guest RAM.
     ///
     /// Never shrinks, never overrides an explicit `ram=SIZE`, and is a no-op when `MemAvailable` did not rise.
     /// Returns `Some((old_available, new_available, old_ram, new_ram))` when the guest's RAM grew.
@@ -2710,8 +2731,10 @@ impl Config {
         let (total, available) = meminfo(&self.ram_meminfo)?;
         let new_fit = ram_fit(available, &self.fit_terms());
         let fit = if self.ram_fit_on { Some(new_fit) } else { None };
-        let (new_ram, new_bound) = ram_fit_auto(total, self.ram_percent, self.ram_host_floor, fit);
-        if new_ram <= self.ram_bytes || new_ram & 0x1fffff != 0 || !(STEP_256M..=RAM_MAX).contains(&new_ram) {
+        let step = self.ram_auto_step();
+        let (new_ram, new_bound) = ram_fit_aligned(total, self.ram_percent, self.ram_host_floor, fit, step);
+        if new_ram <= self.ram_bytes || new_ram & (RAM_ALIGNMENT - 1) != 0 || !(STEP_256M..=RAM_MAX).contains(&new_ram)
+        {
             return None;
         }
         let old_available = self.ram_auto_available;
@@ -2722,7 +2745,7 @@ impl Config {
         self.ram_auto_bound = new_bound;
         self.ram_fit = new_fit;
         self.ram_fit_available = available;
-        self.ram_lock_fit = if self.ram_lock_expected { new_fit & !(STEP_256M - 1) } else { 0 };
+        self.ram_lock_fit = if self.ram_lock_expected { new_fit & !(step - 1) } else { 0 };
         Some((old_available, available, old_ram, new_ram))
     }
 
@@ -3705,13 +3728,7 @@ fn share_and_left(total: u64, percent: u32, floor: u64) -> (u64, u64) {
 /// xh_ram_auto, ram=auto (docs/booter.md 1): min(percent % of total, total - floor), rounded down to 256 MiB, at most
 /// RAM_MAX; 0 when that leaves the guest less than 1 GiB.
 pub fn ram_auto(total: u64, percent: u32, floor: u64) -> u64 {
-    let (share, left) = share_and_left(total, percent, floor);
-    let ram = (share.min(left) & !(STEP_256M - 1)).min(RAM_MAX);
-    if ram >= GIB {
-        ram
-    } else {
-        0
-    }
+    ram_fit_auto(total, percent, floor, None).0
 }
 
 /// What the session needs outside the guest's RAM at its peak (ram_fit's terms, docs/booter.md 2.2, "What fits").
@@ -4094,21 +4111,26 @@ pub fn host_change_text(before: &[(&str, u64)], free_before: u64, after: &[(&str
 /// xh_ram_fit_auto, ram=auto: ram_auto and, unless `fit` is None (ram-fit=0), no more than `fit`, in 256 MiB steps; 0
 /// under 1 GiB. The bound says which of the three decided (None with 0).
 pub fn ram_fit_auto(total: u64, percent: u32, floor: u64, fit: Option<u64>) -> (u64, Option<RamBound>) {
-    let mut ram = ram_auto(total, percent, floor);
+    ram_fit_aligned(total, percent, floor, fit, STEP_256M)
+}
+
+fn ram_fit_aligned(total: u64, percent: u32, floor: u64, fit: Option<u64>, step: u64) -> (u64, Option<RamBound>) {
     let (share, left) = share_and_left(total, percent, floor);
+    let mut ram = share.min(left).min(RAM_MAX) & !(step - 1);
     let mut why = if share <= left { RamBound::Share } else { RamBound::Floor };
-    if let Some(fit) = fit.filter(|_| ram != 0) {
+    if let Some(fit) = fit {
         // No more than the host can hold beside what the session needs outside the guest (ram_fit): nothing to swap.
-        let fits = fit & !(STEP_256M - 1);
+        let fits = fit & !(step - 1);
         if fits < ram {
             ram = fits;
             why = RamBound::Available;
         }
-        if ram < GIB {
-            ram = 0;
-        }
     }
-    (ram, (ram != 0).then_some(why))
+    if ram < GIB {
+        (0, None)
+    } else {
+        (ram, Some(why))
+    }
 }
 
 /// xh_swap_note: the host swaps the guest's RAM: say so once past 64 MiB, then at each further 256 MiB. `next` (0 at

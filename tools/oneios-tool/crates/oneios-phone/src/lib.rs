@@ -496,7 +496,7 @@ pub enum BacklightCommand {
 
 #[derive(clap::Args)]
 pub struct LogArgs {
-    /// Which log: xnuhost (default, session/ or Treble logs/), ioslog (live iOS os_log), treble-init, switch, return, outcome, display, bootui, watchdog, usb, or logs/xnuhost-<epoch>.log
+    /// Which log: xnuhost (default, session/ or Treble logs/), ioslog (live iOS os_log), treble-init, switch, return, outcome, display, bootui, cpu-cap, watchdog, usb, or logs/xnuhost-<epoch>.log
     #[arg(long, default_value = "xnuhost")]
     file: String,
     /// The named logs with their sizes, and the earlier sessions' (the fork's `oneios_root.sh logs`)

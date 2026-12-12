@@ -59,6 +59,20 @@ bzip2 stream with a direct mid-payload seek (one ranged request) where read-and-
 skipped byte through the reader. Their hardware-ID override patch is **not** taken: OneiOS's compiled-in
 `SAP_HARDWARE_ID` marker is the identity the working auth chain is bound to.
 
+## CPU and memory during warm-up
+
+On the S24 Ultra on 2026-12-12, one 30-second `oneios-top: sapd-ios` interval recorded
+180,454 calls to `__semwait_signal` (334) and 15,803 VM protections. Unicorn 2.1.4's timeout
+thread requested a wake every two microseconds throughout each guest call. The iOS patch now
+waits on a dispatch semaphore until completion or the same 60-second deadline. If allocation
+fails it retains the upstream bounded timer. The signer still owns one engine at a time.
+
+The engine requests a 64 MiB translation cache before initialization. This reduces the virtual
+range that changes between writable and executable on iOS from the arm64 default of 1 GiB.
+Only touched pages count towards resident memory. The loader also compacts a verified universal
+binary in its own allocation before mapping the x86-64 slice. To roll back, restore the previous
+signed service add-on with `oneios-tool phone addon` before the next boot.
+
 ## The build
 
 `oneios-tool build guest compat` builds the in-tree Apple ID, activation, and location shims plus the
@@ -275,6 +289,19 @@ committed — it is built from hakios's pinned sources, credited in docs/referen
 pinned commit is the guest builder's `HAKIOS_INJECT_COMMIT` / `--hakios-inject-commit` setting.
 
 ## Host tests
+
+For an offline startup benchmark with the verified assets already in `out/sapd`, run from
+`tools/sapd` in a fresh process:
+
+```sh
+cargo test --release --lib bench_offline_initialize -- --ignored --nocapture
+```
+
+The benchmark includes cache verification, machine setup, initialization and teardown. It reports
+process CPU, peak RSS and voluntary switches on Linux. Seven paired runs on 2026-12-12 gave median
+peak RSS of 60,400 KiB before and 56,684 KiB after, with CPU time of 71.2 and 74.0 ms respectively.
+The host wheel retains the upstream timer. Measure the iOS timer separately with `oneios-top` syscall
+334 counts during warm-up, `oneios-cpu`, `sapd: signer ready` and a completed signature.
 
 `scripts/sapd/host-test.sh` runs on the build host:
 1. `cargo test` in `tools/sapd` — config/protocol validation, the cpio + XAR readers, the Mach-O loader

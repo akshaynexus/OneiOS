@@ -2505,6 +2505,7 @@ oneios-tool phone stage image DIR             # files of an image set at their p
                                               #   each file (manifest.json's size and SHA-256), finish image; each pushed
                                               #   copy removed once received (from YumikoHayamato/OneiOS 1fadd759)
 oneios-tool phone status --watch [SECONDS]    # the same again every 5 s until Ctrl-C
+oneios-tool phone log --file cpu-cap           # takeover thermal limits and changes to CPU frequency ceilings
 oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-auto] [filters] [--since S] [--analyze]
                                               #   resolves both OneOS (`session/xnuhost.log`, `session/ioslog.log`, `control/display.log`) and Treble (`logs/xnuhost.log`, `logs/ioslog.log`, `logs/treble-init.log`, `logs/display.log`)
 oneios-tool phone ioslog [--tail N] [--follow] [--grep REGEX] [--save PATH | --save-auto] [--since S]

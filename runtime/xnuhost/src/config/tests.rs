@@ -936,6 +936,57 @@ fn ram_config() {
 }
 
 #[test]
+fn ram_auto_s24_locked_uses_largest_aligned_fit() {
+    let dir = testdir("ram-s24-fit");
+    let image = image_set(&dir, "image");
+    let meminfo = dir.join("meminfo");
+    let mem = |available: u64| {
+        write(&meminfo, &format!("MemTotal: {} kB\nMemAvailable: {} kB\n", 11084 * 1024, available * 1024));
+    };
+    let props = host_props(&dir, "s24", "SM-S928B", "SM8650");
+    let other = host_props(&dir, "other", "SM-S928U", "SM8650");
+    let start = |path: &str, can_lock, extra: &str| {
+        run_lock(
+            &[
+                "--image",
+                &image,
+                "--set",
+                &format!("ram-meminfo={}", meminfo.display()),
+                "--set",
+                &format!("host-root={}", dir.display()),
+                "--set",
+                &format!("host-props={path}"),
+                "--set",
+                "ram-session-reserve=2048M",
+                "--set",
+                extra,
+            ],
+            can_lock,
+        )
+        .unwrap()
+    };
+    // SM-S928B, 2026-12-12. The old rounding discarded 134 usable MiB.
+    mem(8777);
+    let mut c = start(&props, true, "ram=auto");
+    assert_eq!(c.ram_bytes, 5254 * M);
+    assert_eq!(c.ram_lock_fit, c.ram_bytes);
+    assert_eq!(c.ram_session_reserve, 2048 * M);
+    let terms = c.fit_terms();
+    assert!(terms.left_at_peak(c.ram_auto_available, c.ram_bytes) >= terms.reserve as i64);
+    assert!(terms.left_at_peak(c.ram_auto_available, c.ram_bytes + 2 * M) < terms.reserve as i64);
+    assert_eq!(start(&props, true, "ram=5G").ram_bytes, 5120 * M);
+    assert_eq!(start(&other, true, "ram=auto").ram_bytes, 5120 * M);
+    assert_eq!(start(&props, false, "ram=auto").ram_bytes, 5120 * M);
+    assert_eq!(start(&props, true, "session-mode=hosted").ram_auto_step(), STEP_256M);
+    assert_eq!(start(&props, true, "ram-ondemand=1").ram_auto_step(), STEP_256M);
+    assert_eq!(start(&props, true, "ram-session-reserve=2304M").ram_bytes, 5014 * M);
+    mem(8779);
+    assert_eq!(c.refresh_ram_auto(), Some((8777 * M, 8779 * M, 5254 * M, 5256 * M)));
+    assert_eq!(c.ram_lock_fit, c.ram_bytes);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn ram_auto_refresh() {
     let dir = testdir("ram-refresh");
     let image = image_set(&dir, "image");

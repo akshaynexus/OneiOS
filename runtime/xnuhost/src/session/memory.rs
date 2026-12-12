@@ -833,7 +833,7 @@ pub fn ram_choice_log(config: &Config) {
                 "memory: ram={} MiB is more than this host can hold without swapping it ({} MiB fit): the host will swap iOS's RAM; give ram=auto or ram={}M",
                 config.ram_bytes >> 20,
                 config.ram_fit >> 20,
-                (config.ram_fit >> 20) & !255
+                (config.ram_fit & !(config.ram_auto_step() - 1)) >> 20
             );
         }
         return;
@@ -846,7 +846,7 @@ pub fn ram_choice_log(config: &Config) {
         None => "?",
     };
     logi!(
-        "memory: ram=auto: host MemTotal {} MiB, MemAvailable {} MiB; the guest gets {} MiB: the least of {}% ({} MiB), MemTotal less the host's floor of {} MiB ({} MiB) and {}, in 256 MiB steps ({} decides)",
+        "memory: ram=auto: host MemTotal {} MiB, MemAvailable {} MiB; the guest gets {} MiB: the least of {}% ({} MiB), MemTotal less the host's floor of {} MiB ({} MiB) and {}, in {} MiB steps ({} decides)",
         total >> 20,
         config.ram_auto_available >> 20,
         config.ram_bytes >> 20,
@@ -855,6 +855,7 @@ pub fn ram_choice_log(config: &Config) {
         floor >> 20,
         total.saturating_sub(floor) >> 20,
         if config.ram_fit_on { fits.as_str() } else { "nothing else (ram-fit=0)" },
+        config.ram_auto_step() >> 20,
         bound
     );
 }

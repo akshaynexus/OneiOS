@@ -350,6 +350,10 @@ by `scripts/sapd/build.sh` into `out/sapd`) of ipatool v2.7.0's SAP engine; haki
 `inject_store.c` (built from a pinned hakios commit) hook the AMS Mescal classes in the store/AMS
 daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent.
 
+The iOS service waits for guest completion or timeout on a semaphore during emulation. Its translator
+uses a 64 MiB code cache and the loader compacts universal binaries in place. See
+[SAP warm-up and memory](sapd.md#cpu-and-memory-during-warm-up) for measurement and rollback.
+
 - `oneios-tool build image ... --patch-sapd out/sapd`
   stages it from local materials: a `oneios-init` service
   (`oneios/services.d/sapd.conf` + `enabled/sapd`) under `/private/var/oneios` starts `sapd-ios` at boot;

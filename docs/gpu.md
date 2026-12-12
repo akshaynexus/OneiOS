@@ -607,6 +607,35 @@ callback (the GPU's work and KGSL's wake-up); "submit calls" is the time spent i
 sees beyond that is the virtio round trip and the guest's own wake-ups. The render server's contexts are those named
 `xnu:backboardd`. Not yet run on the phone.
 
+**The submit and retire threads' locks and clamps** (2026-12-12, host-tested, not booted). Two fixes from the phone's
+`out/session-logs/slow.log` (S24 Ultra, 2026-12-12): `gpu: 10 s host: ... submit calls mean 75-155 us max 22090 us;
+... blobs made 261, mean 6188 us max 30477 us` while `perf: cpuN: ... waited for a host CPU 31-41%`, and frame
+intervals of p95 25-100 ms.
+- *Lock order.* `d2k::submit_fence` holds the renderer's lock when a fence retires inside it (ring 0, or a queue with
+  no out-fence: `kgsl_renderer_submit_fence`), and `fence_retired` then takes the stats lock (`ST`). `note_pages` (an
+  app's blob over a surface another process maps) held `ST` while it asked the renderer whether the other blob still
+  exists: the other order. The fast lane retiring a render-server fence and the slow lane making an app's blob could wait
+  for each other for ever, every GPU command and the display stopped. `note_pages` now releases `ST` for that check and
+  looks the two contexts up again after it (`St::other_process`). `ST` is never held across a renderer call. Test:
+  `gpu3d_kgsl::tests::shown_surfaces_while_fences_retire_inline` (inline ring-0 retires on one thread, 400 widget and
+  render-server blobs over one page on another; with the old order it stopped every run, exit 102 after its 60 s
+  watchdog).
+- *The lanes' clamp.* The command lanes are named `xh-gpu-fast` (the render server's SUBMIT_3D, its KGSL ioctl and
+  fence, the display's flush) and `xh-gpu-slow` (apps' commands and blobs, which hold the device's `core` lock the fast
+  lane waits for), and each takes the non-realtime UI `uclamp.min 384` the DRM copy threads have (`SCHED_OTHER`, no
+  nice or affinity change; 384 is under every thermal step's `thermal-cap-uclamp-max`, 640 on the S24 Ultra). Before,
+  both ran at uclamp 0, where the scheduler puts idle-looking threads: a little core at its low clock, which lengthened
+  each blob's hold on `core` and each submit. The thread that retires the render server's fences (drm2kgsl's timeline
+  wait, made in C) takes the same clamp once, the first time it retires one of them (`render_fence_thread`); other
+  contexts' fence threads keep the default. One line per lane at the start: `virtio-gpu: lane xh-gpu-fast: uclamp.min
+  384 (set; SCHED_OTHER, not realtime)` (`refused by the host` where the kernel has no uclamp). Rollback: revert; there
+  is no switch, as for the copy threads.
+- Proof lines for the next phone boot: the two `virtio-gpu: lane ...: (set; ...)` lines; `gpu: 10 s host:` with
+  `submit calls` max and `blobs made` mean below the figures above under the same workload; `frame: 10 s:` interval
+  p95 and "flush -> the next frame's first GPU submission" p95; `thermal:` lines no hotter than the baseline.
+- Not changed: `s26-gpu-blob-prep` (udmabufs made outside `core`, a third of each blob's time in these lines) stays the
+  S26 Ultra's only; turning it on for the S24 Ultra is a device default, which needs an A/B boot first.
+
 **Session rules** (`docs/booter.md` 2.9): nothing new outside the process. KGSL contexts, the VBO and the dma-bufs
 are descriptors of xnuhost and go with it at SIGKILL; drm2kgsl's fence threads are ordinary threads.
 

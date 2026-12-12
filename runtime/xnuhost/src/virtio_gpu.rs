@@ -462,13 +462,24 @@ impl FlushNote {
 
 /// Non-realtime UI utilisation clamp (`uclamp.min = 384`, matching Samsung One UI Hyper `UCLAMP_MIN_BOOST` 350-400 so
 /// copy threads land on fast mid/big cores without pinning them to 3.4 GHz / 95 C; keeping `SCHED_OTHER` and existing
-/// nice/cgroup/namespace). Best-effort: silently ignored on hosts without uclamp (`ENOSYS`/`EINVAL`/`EPERM`).
-fn apply_ui_uclamp() {
+/// nice/cgroup/namespace). Best-effort: ignored on hosts without uclamp (`ENOSYS`/`EINVAL`/`EPERM`); false then.
+/// 384 stays under every thermal step's `thermal-cap-uclamp-max` ceiling of the device profiles (S24 Ultra 640).
+/// Also the command lanes' ([`worker`], [`slow_worker`]) and the render server's fence threads' (gpu3d_kgsl.rs).
+pub(crate) fn apply_ui_uclamp() -> bool {
     // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
     const FLAGS: u64 = 0x08 | 0x10 | 0x20;
-    const UI_UCLAMP_MIN: u32 = 384;
-    while crate::task::sched_setattr_uclamp(0, FLAGS, UI_UCLAMP_MIN, 0) != 0 && xh_core::sys::errno() == libc::EINTR {}
+    loop {
+        if crate::task::sched_setattr_uclamp(0, FLAGS, UI_UCLAMP_MIN, 0) == 0 {
+            return true;
+        }
+        if xh_core::sys::errno() != libc::EINTR {
+            return false;
+        }
+    }
 }
+
+/// [`apply_ui_uclamp`]'s `uclamp.min`.
+pub(crate) const UI_UCLAMP_MIN: u32 = 384;
 
 /// Number of horizontal strips for large DRM scanout copies (`xh-drm-copy` + 3 persistent workers `xh-drm-cp1..3`).
 const COPY_STRIPS: usize = 4;
@@ -2692,7 +2703,27 @@ fn preflight_blob_request_with(request: &[u8], ram_contains: impl Fn(Entry) -> b
     (total >= size).then_some(entries)
 }
 
+/// The command lanes' thread names (`oneios-tool phone procs`, top's threads).
+const FAST_LANE: &str = "xh-gpu-fast";
+const SLOW_LANE: &str = "xh-gpu-slow";
+
+/// A lane's start: the UI `uclamp.min` the DRM copy threads have, and one line saying whether it took. The fast lane
+/// carries every render-server frame (its SUBMIT_3D, the KGSL ioctl, its fence); the slow lane holds `core`, which the
+/// fast lane waits for, while it makes an app's blob (3-10 ms each at uclamp 0, 2026-12-12 `gpu: 10 s host` lines:
+/// `blobs made 261, mean 6188 us`). Without a clamp both went where the scheduler put idle-looking threads, a little
+/// core at its low clock, while the vCPUs waited 31-41% for a host CPU.
+fn lane_start(name: &str) {
+    let ok = apply_ui_uclamp();
+    logi!(
+        "virtio-gpu: lane {}: uclamp.min {} ({}; SCHED_OTHER, not realtime)",
+        name,
+        UI_UCLAMP_MIN,
+        if ok { "set" } else { "refused by the host: the scheduler's default" }
+    );
+}
+
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
+    lane_start(SLOW_LANE);
     let g = dev.device();
     loop {
         let job = {
@@ -2749,6 +2780,7 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
 }
 
 fn worker(dev: Arc<Virtio<Gpu>>) {
+    lane_start(FAST_LANE);
     let g = dev.device();
     let wake = g.wake.as_ref().expect("the 3D device's eventfd").as_raw_fd();
     let mut iov = vec![Viov::EMPTY; WORKER_IOV];
@@ -3063,8 +3095,8 @@ fn create_in_modes(
             }
         }));
         let (d1, d2) = (dev.clone(), dev.clone());
-        std::thread::Builder::new().spawn(move || worker(d1)).ok()?;
-        std::thread::Builder::new().spawn(move || slow_worker(d2)).ok()?;
+        std::thread::Builder::new().name(FAST_LANE.into()).spawn(move || worker(d1)).ok()?;
+        std::thread::Builder::new().name(SLOW_LANE.into()).spawn(move || slow_worker(d2)).ok()?;
     }
     Some(dev)
 }

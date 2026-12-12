@@ -28,6 +28,9 @@ fn main() {
         );
     }
 
+    // A rebuilt iOS archive can keep its path when the timeout or JIT patch changes.
+    println!("cargo:rerun-if-changed={}", lib.display());
+
     let dir = lib.parent().unwrap();
     println!("cargo:rustc-link-search=native={}", dir.display());
     let name = lib.file_name().unwrap().to_string_lossy();
