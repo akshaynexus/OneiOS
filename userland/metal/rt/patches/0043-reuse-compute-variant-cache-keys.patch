@@ -93,7 +93,7 @@ diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-r
                  Ok(compiled) => compiled,
                  Err(TranslationError::Unsupported(refused)) => {
                      let why = VariantRefusal::of(&refused);
-@@ -1617,18 +1615,31 @@
+@@ -1617,17 +1615,30 @@
      budget: &Budget,
      entries: &StageEntries,
  ) -> Result<CompiledFunction, TranslationError> {
