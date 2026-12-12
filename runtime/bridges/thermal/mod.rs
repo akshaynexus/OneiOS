@@ -402,11 +402,14 @@ impl Group {
         // (and hides real spikes).
         if kind.starts_with("cpu-hw-trip-") {
             None
-        } else if kind.starts_with("cpu-") || kind.starts_with("cpuss-") {
+        } else if kind.starts_with("cpu-")
+            || kind.starts_with("cpuss-")
+            || crate::hw::treble::is_exynos_cpu_cluster(kind)
+        {
             Some(Group::Cpu)
         } else if kind.starts_with("gpuss-") {
             Some(Group::Gpu)
-        } else if kind == "ddr" {
+        } else if kind == "ddr" || kind.eq_ignore_ascii_case("MIF") {
             Some(Group::Ddr)
         } else if kind == "xo-therm" {
             Some(Group::Xo)
@@ -475,8 +478,8 @@ fn median(mut v: Vec<i32>) -> i32 {
 }
 
 impl Sensors {
-    /// Finds the zones of interest under root/sys/class/thermal (cpu-*, cpuss-*, gpuss-*, ddr, xo-therm). None when no
-    /// sensor of any kind can be read (no zone, no thermistor, no battery temperature).
+    /// Finds the zones of interest under root/sys/class/thermal (see Group::of). None when no sensor of any kind
+    /// can be read (no zone, no thermistor, no battery temperature).
     pub fn find(root: &str) -> Option<Sensors> {
         let dir = format!("{root}/sys/class/thermal");
         let (mut passive, mut hot, mut zones) = (Vec::new(), Vec::new(), Vec::new());

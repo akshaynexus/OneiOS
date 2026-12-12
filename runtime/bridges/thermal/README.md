@@ -28,9 +28,9 @@ are 50-60 C above it. This bridge does, inside xnuhost only.
 
 | Reading | Node | Note |
 |---|---|---|
-| cpu | the hottest genuine `cpu-*` / `cpuss-*` temperature zone of `/sys/class/thermal` | millidegrees; an off sensor (-273 C) is skipped; `cpu-hw-trip-*` hardware trip pseudo-zones are excluded |
+| cpu | the hottest genuine `cpu-*`, `cpuss-*`, or Exynos `CPUCL0` / `CPUCL1` / `CPUCL2` temperature zone of `/sys/class/thermal` | millidegrees; an off sensor (-273 C) is skipped; `cpu-hw-trip-*` hardware trip pseudo-zones are excluded |
 | gpu | the hottest `gpuss-*` zone | |
-| ddr, xo | `ddr`, `xo-therm` | |
+| ddr, xo | `ddr` (Exynos: `MIF`), `xo-therm` | |
 | soc | the hottest of cpu, gpu, ddr, with the zone's name | |
 | ap (board) | `/sys/class/sec/sec-ap-thermistor/temperature` | tenths; Samsung's board thermistor by the SoC |
 | battery | `/sys/class/power_supply/battery/temp` | tenths |

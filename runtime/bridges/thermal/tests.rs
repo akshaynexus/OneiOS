@@ -767,3 +767,24 @@ fn clocks_read_with_stat_reuses_discovered_policies() {
     let line = Clocks::line(&c1, &c2).unwrap();
     assert!(line.contains("policy0 (cpu0-1) busy 15%, mean 1750 of 2000 MHz"), "{line}");
 }
+
+#[test]
+fn exynos_sysfs_cluster_and_memory_temperatures() {
+    let b = Base::new("exynos-zones");
+    b.zone(0, "CPUCL0", 42_000);
+    b.zone(1, "CPUCL1", 50_000);
+    b.zone(2, "CPUCL2", 65_000);
+    b.zone(3, "MIF", 70_000);
+    b.zone(4, "CPUCL2-trip", 105_000);
+    b.zone(5, "cpu-hw-trip-0", 105_000);
+
+    let samsung = Sensors::find(&b.0).unwrap();
+    assert_eq!(samsung.zones.len(), 4);
+    let raw = samsung.read();
+    assert_eq!((raw.cpu, raw.ddr, raw.soc, raw.soc_zone.as_str()), (650, 700, 700, "MIF"));
+
+    let treble = TrebleZones::find(&b.0).unwrap();
+    assert_eq!(treble.zones.len(), 4);
+    let (raw, _) = treble.read();
+    assert_eq!((raw.cpu, raw.ddr, raw.soc, raw.soc_zone.as_str()), (650, 700, 700, "MIF"));
+}
