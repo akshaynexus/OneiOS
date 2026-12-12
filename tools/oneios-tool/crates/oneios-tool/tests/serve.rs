@@ -2113,66 +2113,6 @@ fn the_log_bundle_collects_redacts_and_packs() {
 }
 
 #[test]
-fn telemetry_sessions_attest_the_selected_version_without_log_text() {
-    let b = Box::new("telemetry-sessions");
-    fn fixture(version: &str, frames: u32) -> String {
-        format!(
-            "[0.000] xnuhost I versions: runtime {version} (git test-only)\n\
-             [30.000] xnuhost I display: 30 s: flushes {frames}\n\
-             [31.000] xnuhost E display: failed at user@example.net\n"
-        )
-    }
-    let latest = fixture("0.1.81", 3300);
-    let first = fixture("0.1.75", 2400);
-    b.put("stage/session/xnuhost.log", latest.as_bytes());
-    b.put("stage/logs/xnuhost-999999999.log", first.as_bytes());
-    b.put("stage/logs/xnuhost-1000000000.log", latest.as_bytes());
-    std::os::unix::fs::symlink(b.stage("session/xnuhost.log"), b.stage("logs/xnuhost-1000000001.log")).unwrap();
-    let mut s = Serve::start(&b, &[]);
-    let list = s.ask(json!({"id": "list", "cmd": "telemetry-sessions"}));
-    let sessions = list["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 3, "{list}");
-    assert_eq!(sessions[0]["id"], "session");
-    assert_eq!(sessions[1]["id"], "logs/xnuhost-1000000000.log");
-    assert_eq!(sessions[1]["fingerprint"], sessions[0]["fingerprint"]);
-    assert_eq!(sessions[2]["runtime_version"], "0.1.75");
-    let mut request = json!({
-        "id": "perf", "cmd": "report-attest", "performance_only": true,
-        "session_id": sessions[2]["id"], "session_fingerprint": sessions[2]["fingerprint"],
-        "challenge_nonce": "test-nonce", "challenge_sig": "test-signature",
-        "challenge_expires": "2030-01-01T00:00:00Z", "challenge_difficulty": 0,
-    });
-    let selected = s.ask(request.clone());
-    assert_eq!(selected["ev"], "ok", "{selected}");
-    assert_eq!(selected["metrics"]["runtime_version"], "0.1.75");
-    assert_eq!(selected["metrics"]["fps"]["avg"], 80.0);
-    assert!(!selected.to_string().contains("example.net"));
-    use sha2::Digest as _;
-    let hash = format!("{:x}", sha2::Sha256::digest(selected["metrics_json"].as_str().unwrap().as_bytes()));
-    assert_eq!(selected["attestation"]["metrics_sha256"], hash);
-    assert_eq!(selected["fingerprint"], sessions[2]["fingerprint"]);
-
-    request["id"] = json!("stale");
-    request["session_fingerprint"] = json!("stale");
-    assert_eq!(s.ask(request.clone())["code"], "session-changed");
-
-    request["id"] = json!("escape");
-    request["session_id"] = json!("logs/../session/xnuhost.log");
-    assert_eq!(s.ask(request.clone())["code"], "not-found");
-
-    request["id"] = json!("private");
-    request.as_object_mut().unwrap().remove("session_id");
-    request.as_object_mut().unwrap().remove("session_fingerprint");
-    request["performance_only"] = json!(false);
-    request["include_metrics"] = json!(false);
-    let private = s.ask(request);
-    assert_eq!(private["ev"], "ok", "{private}");
-    assert!(private.get("metrics").is_none());
-    assert_eq!(private["attestation"]["metrics_sha256"], "");
-    s.end(true);
-}
-
-#[test]
 fn the_runtime_check_refuses_a_file_of_apples() {
     let b = Box::new("package");
     b.put("stage/runtime/bin/xnuhost", b"\x7fELF not really");
@@ -2947,4 +2887,64 @@ fn log_summary_and_plain_error_fields() {
     let (status, rest, _) = s.end(true);
     assert_eq!(status, 0);
     clean_bye(&rest, "eof");
+}
+
+#[test]
+fn telemetry_sessions_attest_the_selected_version_without_log_text() {
+    let b = Box::new("telemetry-sessions");
+    fn fixture(version: &str, frames: u32) -> String {
+        format!(
+            "[0.000] xnuhost I versions: runtime {version} (git test-only)\n\
+             [30.000] xnuhost I display: 30 s: flushes {frames}\n\
+             [31.000] xnuhost E display: failed at user@example.net\n"
+        )
+    }
+    let latest = fixture("0.1.81", 3300);
+    let first = fixture("0.1.75", 2400);
+    b.put("stage/session/xnuhost.log", latest.as_bytes());
+    b.put("stage/logs/xnuhost-999999999.log", first.as_bytes());
+    b.put("stage/logs/xnuhost-1000000000.log", latest.as_bytes());
+    std::os::unix::fs::symlink(b.stage("session/xnuhost.log"), b.stage("logs/xnuhost-1000000001.log")).unwrap();
+    let mut s = Serve::start(&b, &[]);
+    let list = s.ask(json!({"id": "list", "cmd": "telemetry-sessions"}));
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 3, "{list}");
+    assert_eq!(sessions[0]["id"], "session");
+    assert_eq!(sessions[1]["id"], "logs/xnuhost-1000000000.log");
+    assert_eq!(sessions[1]["fingerprint"], sessions[0]["fingerprint"]);
+    assert_eq!(sessions[2]["runtime_version"], "0.1.75");
+    let mut request = json!({
+        "id": "perf", "cmd": "report-attest", "performance_only": true,
+        "session_id": sessions[2]["id"], "session_fingerprint": sessions[2]["fingerprint"],
+        "challenge_nonce": "test-nonce", "challenge_sig": "test-signature",
+        "challenge_expires": "2030-01-01T00:00:00Z", "challenge_difficulty": 0,
+    });
+    let selected = s.ask(request.clone());
+    assert_eq!(selected["ev"], "ok", "{selected}");
+    assert_eq!(selected["metrics"]["runtime_version"], "0.1.75");
+    assert_eq!(selected["metrics"]["fps"]["avg"], 80.0);
+    assert!(!selected.to_string().contains("example.net"));
+    use sha2::Digest as _;
+    let hash = format!("{:x}", sha2::Sha256::digest(selected["metrics_json"].as_str().unwrap().as_bytes()));
+    assert_eq!(selected["attestation"]["metrics_sha256"], hash);
+    assert_eq!(selected["fingerprint"], sessions[2]["fingerprint"]);
+
+    request["id"] = json!("stale");
+    request["session_fingerprint"] = json!("stale");
+    assert_eq!(s.ask(request.clone())["code"], "session-changed");
+
+    request["id"] = json!("escape");
+    request["session_id"] = json!("logs/../session/xnuhost.log");
+    assert_eq!(s.ask(request.clone())["code"], "not-found");
+
+    request["id"] = json!("private");
+    request.as_object_mut().unwrap().remove("session_id");
+    request.as_object_mut().unwrap().remove("session_fingerprint");
+    request["performance_only"] = json!(false);
+    request["include_metrics"] = json!(false);
+    let private = s.ask(request);
+    assert_eq!(private["ev"], "ok", "{private}");
+    assert!(private.get("metrics").is_none());
+    assert_eq!(private["attestation"]["metrics_sha256"], "");
+    s.end(true);
 }
