@@ -107,15 +107,20 @@ kernel/fetch.sh                        # the kernel's sources at the commits of 
 **Cleaning up (2026-12-05).** `./clean.sh` (repo root) removes build outputs and caches. Without `--yes` it is a dry
 run that lists each path and its size. Categories: `build` (the default: cargo `target/` and `target-*` dirs, the
 runtime's and the app's `build/` and `.gradle`), `kernel` (`out/kernel*`, `out/hosted-*`, `out/prelink*`), `tests`,
-`release`, `logs` (`logs/`, `out/session-logs`), `images` (`out/image*`, only when named), `worktrees` (only those
-merged into `origin/main` with no uncommitted changes), `all` (everything but `images` and `worktrees`). It never
+`release`, `logs` (`logs/`, `out/session-logs`), `images` (`out/image*`, only when named), `worktrees` (since
+2026-12-12 every worktree of the repo, wherever it is: under `out/`, T3 Code's `~/.t3/worktrees/OneiOS`, or elsewhere;
+removed only with no tracked changes and its commits safe on origin: merged into `origin/main`, or the branch pushed
+and its pull request merged (squash merges count), or pushed, or detached on an origin branch, and unused for 2
+days; untracked files are archived to `out/worktree-archive-DATE/` first; folders in `~/.t3/worktrees/OneiOS` that
+are no longer worktrees are reported, never removed), `all` (everything but `images` and `worktrees`). It never
 touches `inputs/`, `secrets/`, `external/`, `Firmware/`, tracked files or a directory that holds one. It checks
 each path with git, the `app/` submodule's paths with that submodule's git.
 
 ```sh
 ./clean.sh                  # what `build` would remove (2026-12-05 on the laptop: 33 GB in OneiOS-120fix)
 ./clean.sh --yes build kernel
-./clean.sh worktrees        # merged, clean worktrees and their branches; --yes removes them
+./clean.sh worktrees        # finished worktrees (also ~/.t3/worktrees/OneiOS) and their branches; --yes removes them
+                            # (2026-12-12 on the laptop: 24G, five T3 worktrees of merged PRs #135-#137, #174, #175)
 ```
 
 ## 1. The iOS 27 image set
