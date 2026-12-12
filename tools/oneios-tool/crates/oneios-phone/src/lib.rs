@@ -28,6 +28,7 @@ pub mod screenshot;
 pub mod session;
 pub mod sim;
 pub mod sparse;
+pub mod speed;
 pub mod standby;
 pub mod wifi;
 
@@ -401,6 +402,24 @@ pub enum TouchCommand {
 
 #[derive(clap::Subcommand)]
 pub enum WifiCommand {
+    /// iOS's download speed: Safari opens fast.com (taps, iOS's own keyboard), wlan0's counters once a second, fast.com's
+    /// result as a screenshot and the bridge's `wifi:` lines, all in OUT (docs/hardware.md 3, "Measuring the speed")
+    Speed {
+        /// Where speed.tsv, summary.txt, wifi.log and fast.png go
+        out: String,
+        /// How long wlan0 is sampled (5 to 300)
+        #[arg(long, default_value_t = 45)]
+        seconds: u32,
+        /// Safari's icon on the Home Screen or the dock, X and Y in percent of the screen
+        #[arg(long, num_args = 2, value_names = ["X", "Y"], default_values_t = [38.0, 92.0])]
+        safari: Vec<f64>,
+        /// Do not open fast.com (a test already started by hand): only measure
+        #[arg(long)]
+        no_open: bool,
+        /// No screenshot of the result at the end
+        #[arg(long)]
+        no_screenshot: bool,
+    },
     /// `wifictl p2p`: every radio and interface, the Wonder block, the verdicts, Wonder's files (read only), then a summary
     P2p {
         /// The station whose radio the verdicts are for
@@ -672,6 +691,20 @@ pub fn main(cli: Cli) -> i32 {
         Command::Hw { out } => Adb::connect(serial).and_then(|adb| hw::hw(&adb, &out)),
         Command::Wifi { command: WifiCommand::P2p { station, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save))
+        }
+        Command::Wifi { command: WifiCommand::Speed { out, seconds, safari, no_open, no_screenshot } } => {
+            Adb::connect(serial).and_then(|adb| {
+                speed::run(
+                    &adb,
+                    &speed::Speed {
+                        out: out.into(),
+                        seconds,
+                        safari: (safari[0], safari[1]),
+                        open: !no_open,
+                        screenshot: !no_screenshot,
+                    },
+                )
+            })
         }
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))

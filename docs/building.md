@@ -1007,6 +1007,8 @@ $T phone wifi p2p                  # the staged wifictl p2p as root (read only):
                                    #   AirDrop verdicts, Wonder's files; then a summary of those lines (--save FILE keeps the report)
 $T phone wifi wonder --seconds 30 --freq 5745   # wifictl wonder: a monitor interface on Wonder's radio beside wlan0,
                                    #   AWDL's frames counted, everything closed after, wlan0's link checked (docs/hardware.md 4a)
+$T phone wifi speed out/speed   # in a session: fast.com in Safari by taps, wlan0's rate each second (peak, busy mean),
+                                   #   the run's wifi: lines and a screenshot (docs/hardware.md 3; key map not calibrated yet)
 $T phone qrtr                      # read only: whether a root process reaches the sensor hub (SSC) over QRTR (the staged
                                    #   sensorctl qrtr: QRTR's nodes and services, service 400 and one lookup); --sensors: each
                                    #   SUID with its attributes; --binary STAGE/bin/sensorctl before the runtime is staged (pushed,

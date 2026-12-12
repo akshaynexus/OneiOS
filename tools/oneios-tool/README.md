@@ -2549,6 +2549,9 @@ oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifict
                                               #   the AirDrop verdicts, Wonder's files; then a summary of those lines
 oneios-tool phone wifi wonder [--seconds 30] [--freq 2437|5220|5745] [--country CC] [--save FILE]
                                               # wifictl wonder (docs/hardware.md 4a), its lines as they come (adb exec-out)
+oneios-tool phone wifi speed OUT [--seconds 45] [--safari X Y] [--no-open] [--no-screenshot]
+                                              # fast.com in iOS's Safari by taps; wlan0's rx/tx each second: OUT/speed.tsv, summary.txt,
+                                              #   wifi.log (xnuhost's wifi: lines of the run), fast.png (key map not calibrated yet)
 oneios-tool phone sim [status [--detail] [--save FILE] | esim | probe [--slot 1|2] [--binary FILE] [--live] [--timeout-ms N] [--save FILE]]
                                               # read only (docs/cellular.md): SIM1/SIM2 state, active/stored eSIM counts,
                                               #   default IPv4 uplink, `wifi=cell` verdict, and AIDL IRadio* v2 HAL probe
