@@ -4004,18 +4004,18 @@ impl Pressure {
 
 /// Next state of the task-trim pressure mode (docs/booter.md 2.2, "The trim"). ram=auto sizes the guest so that
 /// MemAvailable lands at the headroom at the session's peak, so sitting just under `reserve + TRIM_PRESSURE_MARGIN`
-/// is the planned steady state, not pressure: in the band down to TRIM_PRESSURE_DEEP under it the mode turns on only
-/// while the host also swaps in at least TRIM_PRESSURE_SWAP_IN bytes a second (`swap_in_rate`); deeper it turns on
-/// whatever the swap. It stays on until MemAvailable recovers to at least `PRESSURE_CALM_MARGIN` (128 MiB) above the
-/// threshold, so it does not flap at the boundary. The phone, 2026-12-12 (S24 Ultra, 5286 MiB locked, headroom
-/// 2048 MiB): MemAvailable 1731-2000 MiB, swap-ins 25-63 pages a 30 s, and the 10 s pressed trim unmapped 43-131
-/// tasks a minute (1-2 s of unmaps, the slowest 92-413 ms; 1-15 s and 708 ms in 0.1.83) that faulted straight back.
-pub fn trim_pressure_step(was_pressed: bool, available: u64, reserve: u64, swap_in_rate: u64) -> bool {
+/// is the planned steady state, not pressure. Deep pressure (TRIM_PRESSURE_DEEP or more under it) turns the mode on
+/// whatever the swap and holds it until MemAvailable is `PRESSURE_CALM_MARGIN` (128 MiB) above that deep line. In the
+/// band above it the mode is on only while the host swapped in at least TRIM_PRESSURE_SWAP_IN bytes a second within
+/// the last PRESSURE_CALM_S seconds (`swapped_recently`): a burst holds it 30 s, never the whole session. The phone,
+/// 2026-12-12 (S24 Ultra, 5286 MiB locked, headroom 2048 MiB): MemAvailable 1731-2000 MiB, swap-ins 25-63 pages a
+/// 30 s, and the 10 s pressed trim unmapped 38-131 tasks a minute (1-2 s of unmaps, the slowest 92-413 ms; 1-15 s and
+/// 708 ms in 0.1.83) that faulted straight back; with only a swap-in gate one early burst latched it for good.
+pub fn trim_pressure_step(was_pressed: bool, available: u64, reserve: u64, swapped_recently: bool) -> bool {
     let near = reserve + TRIM_PRESSURE_MARGIN;
-    if was_pressed {
-        return available < near + PRESSURE_CALM_MARGIN;
-    }
-    available < near.saturating_sub(TRIM_PRESSURE_DEEP) || (available < near && swap_in_rate >= TRIM_PRESSURE_SWAP_IN)
+    let deep = near.saturating_sub(TRIM_PRESSURE_DEEP);
+    let deep_line = if was_pressed { deep + PRESSURE_CALM_MARGIN } else { deep };
+    available < deep_line || (available < near && swapped_recently)
 }
 
 /// Log phrasing for the task-trim pressure threshold (`reserve` included when known at runtime).

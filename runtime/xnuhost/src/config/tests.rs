@@ -746,27 +746,32 @@ fn task_trim_pressure_hysteresis() {
     assert_eq!(TASK_TRIM_IDLE_PRESSED, 10);
     assert_eq!(PRESSURE_CALM_MARGIN, 128 * M);
     // Steady-state S24 Ultra MemAvailable (1818-2237 MiB with 5632 MiB locked) never trips pressure trim.
-    let swapping = TRIM_PRESSURE_SWAP_IN;
     for mib in [2237, 2048, 2000, 1818, 1664, 1536] {
-        assert!(!trim_pressure_step(false, mib * M, r, swapping), "should not trip at {mib} MiB");
+        assert!(!trim_pressure_step(false, mib * M, r, true), "should not trip at {mib} MiB");
     }
-    // Just under the headroom with no swap-ins (2026-12-12: 25-63 pages a 30 s) is the fit's planned steady state.
+    // Just under the headroom with no recent swap-in burst (2026-12-12: 25-63 pages a 30 s) is the fit's planned
+    // steady state; a burst in the last PRESSURE_CALM_S turns it on, and it goes off when the burst ages out even
+    // though MemAvailable never climbs back over the headroom (one early burst used to latch it for the session).
     assert_eq!(TRIM_PRESSURE_DEEP, 256 * M);
     assert_eq!(TRIM_PRESSURE_SWAP_IN, 1 << 20);
     for mib in [1535, 1400, 1281] {
-        assert!(!trim_pressure_step(false, mib * M, r, 0), "no swap-ins: should not trip at {mib} MiB");
-        assert!(!trim_pressure_step(false, mib * M, r, swapping - 1), "light swap-ins: no trip at {mib} MiB");
-        assert!(trim_pressure_step(false, mib * M, r, swapping), "swapping in: should trip at {mib} MiB");
+        assert!(!trim_pressure_step(false, mib * M, r, false), "no swap-ins: should not trip at {mib} MiB");
+        assert!(trim_pressure_step(false, mib * M, r, true), "swapping in: should trip at {mib} MiB");
+        assert!(trim_pressure_step(true, mib * M, r, true), "still swapping: stays on at {mib} MiB");
     }
-    // TRIM_PRESSURE_DEEP under the headroom trips whatever the swap.
-    assert!(trim_pressure_step(false, 1279 * M, r, 0));
-    assert!(!trim_pressure_step(false, 1280 * M, r, 0));
-    // Hysteresis: once on, it holds until reserve + 128 MiB (1664 MiB), swap or not.
-    assert!(trim_pressure_step(true, 1535 * M, r, 0));
-    assert!(trim_pressure_step(true, 1536 * M, r, 0));
-    assert!(trim_pressure_step(true, 1663 * M, r, 0));
-    assert!(!trim_pressure_step(true, 1664 * M, r, swapping));
-    assert!(!trim_pressure_step(true, 1818 * M, r, 0));
+    // When the burst is over it goes off, above the deep line's own hysteresis (1280 + 128 MiB).
+    for mib in [1535, 1450, 1408] {
+        assert!(!trim_pressure_step(true, mib * M, r, false), "burst over: off at {mib} MiB");
+    }
+    // TRIM_PRESSURE_DEEP under the headroom trips whatever the swap, and holds until 128 MiB above that line.
+    assert!(trim_pressure_step(false, 1279 * M, r, false));
+    assert!(!trim_pressure_step(false, 1280 * M, r, false));
+    assert!(trim_pressure_step(true, 1280 * M, r, false));
+    assert!(trim_pressure_step(true, 1407 * M, r, false));
+    assert!(!trim_pressure_step(true, 1408 * M, r, false));
+    // Over the headroom it is off, swap or not.
+    assert!(!trim_pressure_step(true, 1536 * M, r, true));
+    assert!(!trim_pressure_step(true, 1818 * M, r, true));
     // Log phrasing omits any "and 0 MiB" suffix when TRIM_PRESSURE_MARGIN is 0.
     assert_eq!(trim_pressure_limit_text(Some(r)), "under the headroom (1536 MiB)");
     assert_eq!(trim_pressure_limit_text(None), "under the headroom");
