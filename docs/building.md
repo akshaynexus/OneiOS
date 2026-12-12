@@ -1964,6 +1964,9 @@ omissions or shortening in the manifest and summary. The redacted contents and c
 the 32 MiB tracker limit. The ZIP is streamed as ~64 KiB base64 rows. The stage's log-name table
 moved to `oneios-common::logs` for this: one list for `phone log`, `log-list`, `log-summary`, `log redact` and
 `log bundle` (README "log bundle" has the rules and the tests).
+The app can request only the latest session, budget excerpts across retained sessions, or select a single
+archived runtime log. A selected archive never includes the current iOS log or settings. The report can omit
+structured telemetry independently of the redacted diagnostics.
 
 A user crash's neighbourhood in the dyld shared cache (`sym find` from the index, `sym callers` reading the cache;
 tools/oneios-tool/README.md "sym"): which image defines a name or sends a selector, and which branches reach an

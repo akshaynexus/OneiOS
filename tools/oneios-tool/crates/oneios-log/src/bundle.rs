@@ -189,8 +189,20 @@ pub fn file_name_of(id: &str) -> String {
 /// `logs/xnuhost-<epoch>.log`, the update logs (`logs/update-*.log`) when there are any, and the small ones —
 /// iOS's live log, the switch, the return, the display helper, the watchdog feeder, the USB watcher. Missing
 /// ones are named in the bundle, not an error.
-fn default_ids(stage: &str) -> Vec<String> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum History {
+    #[default]
+    Legacy,
+    Latest,
+    All,
+}
+
+fn default_ids(stage: &str, history: History) -> Vec<String> {
     let mut ids = vec!["xnuhost".to_owned()];
+    if history == History::Latest {
+        ids.extend(["ioslog", "switch", "return", "display", "watchdog", "usb"].map(str::to_owned));
+        return ids;
+    }
     let mut earlier: Vec<(u64, String)> = std::fs::read_dir(format!("{stage}/logs"))
         .into_iter()
         .flatten()
@@ -202,7 +214,8 @@ fn default_ids(stage: &str) -> Vec<String> {
         })
         .collect();
     earlier.sort();
-    ids.extend(earlier.iter().rev().take(5).map(|(_, name)| format!("logs/{name}")));
+    let archives = if history == History::All { earlier.len() } else { 5 };
+    ids.extend(earlier.iter().rev().take(archives).map(|(_, name)| format!("logs/{name}")));
     let mut updates: Vec<String> = std::fs::read_dir(format!("{stage}/logs"))
         .into_iter()
         .flatten()
@@ -222,7 +235,15 @@ fn default_ids(stage: &str) -> Vec<String> {
 /// `switch`, `return`, `display`, `watchdog` or `feeder`, `usb`, `logs/xnuhost-<epoch>.log`), `session` for the
 /// session's log, or an update log `logs/update-<stamp>.log`.
 pub fn stage_inputs(stage: &str, include: &[String]) -> Result<(Vec<Input>, Vec<String>)> {
-    let wanted = if include.is_empty() { default_ids(stage) } else { include.to_vec() };
+    stage_inputs_for_history(stage, include, History::Legacy)
+}
+
+pub fn stage_inputs_for_history(
+    stage: &str,
+    include: &[String],
+    history: History,
+) -> Result<(Vec<Input>, Vec<String>)> {
+    let wanted = if include.is_empty() { default_ids(stage, history) } else { include.to_vec() };
     let mut inputs: Vec<Input> = Vec::new();
     let mut missing = Vec::new();
     for id in &wanted {
@@ -284,25 +305,39 @@ pub struct Options<'a> {
 /// Collect, redact, check and pack: the zip goes to `out`, what it holds comes back. The engine's `--check` rescan
 /// runs over every redacted log before it is packed; a survivor fails the bundle.
 pub fn build(inputs: &[Input], o: &Options, out: &mut dyn Write) -> Result<Bundle> {
-    build_inner(inputs.iter(), o, None, out)
+    build_selected(inputs, o, History::Legacy, false, true, out)
 }
 
 /// The upload path, unlike a private export, keeps bounded tails so a large live os_log does not block the report.
 pub fn build_for_tracker(inputs: &[Input], o: &Options, out: &mut dyn Write) -> Result<Bundle> {
-    if !o.redact {
+    build_selected(inputs, o, History::Legacy, true, true, out)
+}
+
+pub fn build_selected(
+    inputs: &[Input],
+    o: &Options,
+    history: History,
+    for_tracker: bool,
+    include_metrics: bool,
+    out: &mut dyn Write,
+) -> Result<Bundle> {
+    if for_tracker && !o.redact {
         bail!("tracker bundles must be redacted");
     }
     let mut ordered: Vec<_> = inputs.iter().collect();
-    // Stable sort keeps newest-first history after the active logs and small helper diagnostics.
-    ordered.sort_by_key(|input| tracker_priority(&input.name));
-    build_inner(ordered.into_iter(), o, Some(o.max_bytes.min(TRACKER_MAX_BYTES)), out)
+    if for_tracker {
+        // Stable sort keeps newest-first history after the active logs and before old update records.
+        ordered.sort_by_key(|input| tracker_priority(&input.name));
+    }
+    build_inner(&ordered, o, for_tracker.then(|| o.max_bytes.min(TRACKER_MAX_BYTES)), history, include_metrics, out)
 }
 
 fn tracker_priority(name: &str) -> u8 {
     match name {
         "xnuhost-session.log" => 0,
         "ioslog.log" | "ioslog-last-boot.txt" => 1,
-        _ if name.starts_with("xnuhost-") || name.starts_with("update-") => 3,
+        _ if name.starts_with("xnuhost-") => 3,
+        _ if name.starts_with("update-") => 4,
         _ => 2,
     }
 }
@@ -338,10 +373,12 @@ fn clean_member(engine: &mut Engine, text: &str, name: &str) -> Result<String> {
     Ok(clean)
 }
 
-fn build_inner<'a>(
-    inputs: impl Iterator<Item = &'a Input>,
+fn build_inner(
+    inputs: &[&Input],
     o: &Options,
     tracker_cap: Option<u64>,
+    history: History,
+    include_metrics: bool,
     out: &mut dyn Write,
 ) -> Result<Bundle> {
     let mut engine = Engine::new();
@@ -351,18 +388,33 @@ fn build_inner<'a>(
     let mut summary_source: Option<(String, String)> = None;
     // Leave room for redaction expansion and ZIP/summary overhead.
     let mut remaining = tracker_cap.map(|cap| cap * 3 / 4);
-    for (index, input) in inputs.enumerate() {
+    let mut archives_left = inputs.iter().take(128).filter(|i| tracker_priority(&i.name) == 3).count() as u64;
+    for (index, input) in inputs.iter().enumerate() {
         let (bytes, original) = if let Some(left) = remaining {
             // The server accepts at most 256 members. Bound both metadata and individual log tails.
             if index >= 128 {
                 bundle.reductions.push("additional historical logs omitted (entry limit)".to_owned());
                 break;
             }
-            let per_file = match tracker_priority(&input.name) {
-                0 => 12 << 20,
-                1 => 8 << 20,
-                _ => 1 << 20,
+            let priority = tracker_priority(&input.name);
+            let per_file = if history == History::All && archives_left != 0 {
+                match priority {
+                    0 => left.min(8 << 20) / 2,
+                    1 => left.min(8 << 20) / 2,
+                    2 => left.min(512 << 10) / 2,
+                    3 => left / archives_left,
+                    _ => left.min(1 << 20),
+                }
+            } else {
+                match priority {
+                    0 => 12 << 20,
+                    1 => 8 << 20,
+                    _ => 1 << 20,
+                }
             };
+            if priority == 3 {
+                archives_left -= 1;
+            }
             read_tail(&input.path, left.min(per_file)).map_err(|e| anyhow!("{}: {e}", input.name))?
         } else {
             let bytes = std::fs::read(&input.path).map_err(|e| anyhow!("{}: {e}", input.path.display()))?;
@@ -370,16 +422,12 @@ fn build_inner<'a>(
             (bytes, len)
         };
         let plain = bytes.len() as u64;
-        let name = if tracker_cap.is_some() {
-            clean_member(&mut engine, &input.name, "member name")?
-        } else {
-            input.name.clone()
-        };
+        let name = if o.redact { clean_member(&mut engine, &input.name, "member name")? } else { input.name.clone() };
+        if o.redact && (bytes.contains(&0) || bundle.files.iter().any(|(existing, _)| existing == &name)) {
+            bundle.reductions.push(format!("{name}: omitted (binary or duplicate member)"));
+            continue;
+        }
         if let Some(left) = &mut remaining {
-            if bytes.contains(&0) || bundle.files.iter().any(|(existing, _)| existing == &name) {
-                bundle.reductions.push(format!("{name}: omitted (binary or duplicate member)"));
-                continue;
-            }
             if plain < original {
                 bundle.reductions.push(format!("{name}: kept newest {plain} of {original} bytes"));
                 if plain == 0 {
@@ -389,14 +437,8 @@ fn build_inner<'a>(
             *left -= plain;
         }
         bundle.raw_bytes += plain;
-        let binary = bytes[..bytes.len().min(8192)].contains(&0);
-        let keep = binary || !o.redact;
-        let data = if keep {
-            manifest.push_str(&format!(
-                "{}: kept as is ({})\n",
-                name,
-                if binary { "binary (NUL in the first 8 KiB)" } else { "redact off" }
-            ));
+        let data = if !o.redact {
+            manifest.push_str(&format!("{name}: kept as is (redact off)\n"));
             bytes
         } else {
             let (text, counts, lines) = engine.redact(&String::from_utf8_lossy(&bytes));
@@ -423,7 +465,7 @@ fn build_inner<'a>(
     }
     bundle.summary = summary_text(&summary_source);
     let mut telem_summary = String::new();
-    if let Some((path, text)) = &summary_source {
+    if let Some((path, text)) = summary_source.as_ref().filter(|_| include_metrics) {
         let mut t = crate::telemetry::extract(text);
         if let Some(stage_dir) = std::path::Path::new(path).parent().and_then(|p| p.parent()) {
             t.config = crate::telemetry::redacted_config_lines(&stage_dir.display().to_string(), &mut engine);
@@ -847,6 +889,33 @@ mod tests {
         assert!(files.values().map(Vec::len).sum::<usize>() <= options.max_bytes as usize);
         assert!(zip.len() <= options.max_bytes as usize);
         assert!(build_for_tracker(&inputs, &Options { redact: false, ..options }, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn explicit_history_scopes_and_binary_omission() {
+        let stage = Stage::new("history");
+        for n in 0..7 {
+            std::fs::write(stage.root.join(format!("stage/logs/xnuhost-179420000{n}.log")), "previous session\n")
+                .unwrap();
+        }
+        let (latest, _) = stage_inputs_for_history(&stage.stage(), &[], History::Latest).unwrap();
+        assert!(!latest.iter().any(|i| tracker_priority(&i.name) >= 3));
+        let (all, _) = stage_inputs_for_history(&stage.stage(), &[], History::All).unwrap();
+        let archives: Vec<_> = all.iter().filter(|i| tracker_priority(&i.name) == 3).collect();
+        assert_eq!(archives.len(), 9);
+        assert_eq!(archives[0].name, "xnuhost-1794200006.log");
+        let options = Options { report: None, redact: true, max_bytes: 16384 };
+        let mut zip = Vec::new();
+        let bundle = build_selected(&all, &options, History::All, true, false, &mut zip).unwrap();
+        assert_eq!(bundle.files.iter().filter(|(n, _)| tracker_priority(n) == 3).count(), 9);
+        assert!(bundle.telemetry.is_none());
+        let old = stage.input("logs/xnuhost-1794200000.log");
+        std::fs::write(&old.path, b"binary\0do not share").unwrap();
+        let mut local = Vec::new();
+        let bundle = build(&[old], &options, &mut local).unwrap();
+        assert!(bundle.files.is_empty());
+        assert_eq!(bundle.reductions.len(), 1);
+        assert!(!unzip(&local).iter().any(|(name, _)| name.ends_with(".log")));
     }
 
     #[test]

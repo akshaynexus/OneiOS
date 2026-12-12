@@ -2439,6 +2439,12 @@ they keep recent line-aligned tails, prioritizing the live xnuhost and iOS logs,
 Both the unpacked redacted members and the ZIP must fit the 32 MiB tracker cap (or a smaller requested
 `max_bytes`); redaction is mandatory. The redactor covers the tracker's 40-hex and Luhn digit checks even
 when a value touches letters or underscores, and redacts the report draft before packing.
+For explicit sharing choices, use `history_scope: "latest"` for the current session and its live diagnostics,
+or `history_scope: "all"` for the retained xnuhost history (a share of the byte budget per archive). An
+explicit `include: ["logs/xnuhost-<epoch>.log"]` shares only the selected historical runtime log, without
+current-session diagnostics or config. `include_metrics: false` excludes extracted telemetry and config;
+redacted diagnostic logs can still contain their original timing and temperature lines. Binary members are
+omitted whenever redaction is requested, including for local file sharing.
 
 ```sh
 ONEIOS_LOG_DIR=<folder with *.log> tools/oneios-tool/tests/log/run.sh
