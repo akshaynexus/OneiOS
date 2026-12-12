@@ -2384,7 +2384,9 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   headroom (`ram-session-reserve`) stays the measured one (below, "The RAM").
   The runtime switch applies the stricter of these two `scaling_max_freq` caps. The reversible case cap uses the
   Samsung `lrp` case sensor (or the board thermistor fallback): 45/47/50 C selects 80/65/50 % of each saved CPU
-  policy's top on other phones. On the Galaxy S25 SM-S931B (pa1q / SM8750), the runtime watcher uses battery only
+  policy's top on other phones. On the Galaxy S24 Ultra (e3q / SM8650 with `lrp`) the owner raised the case steps to
+  50/53/55 C on 2026-12-12 (same 80/65/50 %); `s24-case-cpu-cap=standard` in the session config puts back 45/47/50 C
+  for the next session. On the Galaxy S25 SM-S931B (pa1q / SM8750), the runtime watcher uses battery only
   by default. Set `s25-case-cpu-cap=1` in the session config (for example, `oneios-tool phone conf set s25-case-cpu-cap=1`
   before switching) to opt in to `lrp` at 45/47 C (80/60 %). With no readable `lrp`, it stays battery-only.
   Set it back to `0` to return to battery-only for the next session. This does not affect the battery cap or

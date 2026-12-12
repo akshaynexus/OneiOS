@@ -182,6 +182,53 @@ equals_file "$stage/control/cpu-cap.level" 0
 cleanup
 echo 'thermal-cap test: pass (S25 opt-in does not act on an unverified fallback sensor)'
 
+s24_fixture() {
+    cat > "$FIXTURE/bin/getprop" <<'GETPROP'
+#!/bin/sh
+case "$1" in
+    ro.product.model) echo SM-S928B ;;
+    ro.product.device) echo e3q ;;
+    ro.soc.model) echo SM8650 ;;
+esac
+GETPROP
+    chmod 700 "$FIXTURE/bin/getprop"
+    mkdir -p "$stage/config"
+}
+
+# S24 Ultra (owner, 2026-12-12): 47 C no longer caps; 50/53/55 C give 80/65/50 %; case heat alone never returns.
+new_fixture 470 300
+s24_fixture
+printf '500 300\n530 300\n550 300\n' > "$FIXTURE/thermal-next"
+run_cap
+contains 'policy=s24u-hot'
+contains 'level 1 (80 % of each policy'
+contains 'level 2 (65 % of each policy'
+contains 'level 3 (50 % of each policy'
+equals_file "$stage/control/cpu-cap.level" 3
+[ ! -e "$stage/session/return.request" ] || fail 'S24 case heat alone requested return'
+cleanup
+echo 'thermal-cap test: pass (S24 Ultra case steps at 50/53/55 C)'
+
+new_fixture 470 550
+s24_fixture
+: > "$FIXTURE/thermal-next"
+run_cap
+contains 'policy=s24u-hot'
+contains 'battery level 3: a return to One UI is asked'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
+cleanup
+echo 'thermal-cap test: pass (S24 Ultra battery safety unchanged)'
+
+new_fixture 470 300
+s24_fixture
+printf 's24-case-cpu-cap=standard\n' > "$stage/config/xnuhost.conf"
+: > "$FIXTURE/thermal-next"
+run_cap
+contains 'policy=standard'
+contains 'level 2 (65 % of each policy'
+cleanup
+echo 'thermal-cap test: pass (s24-case-cpu-cap=standard restores 45/47/50 C)'
+
 # The real switch can only pick DRM when a matching runtime opts in and a card
 # exists. A user config or a hosted session must never be switched out from
 # under Android's display service.
