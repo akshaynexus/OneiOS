@@ -94,8 +94,21 @@ available for data the SSC bridge does not supply; never treat a raw sample as
 fused orientation or confuse the sensor clock with the host monotonic clock.
 The first boot gate still comes before granting any new hardware access.
 
+## Supervisor wire boundary
+
+`runtime/native/bridge` is a OneiOS-owned prototype library, not a build of
+GPL runtime code. Wire version 1 uses a fixed eight-byte frame: `ONRT`,
+little-endian protocol version, message byte, and a zero reserved byte.
+The engine sends Hello then Ready; the host can request Stop after readiness,
+and the engine can report Stopped. Unknown, malformed and out-of-order
+messages fail closed. No message opens a file, grants device access, or
+signals any process. The eventual supervisor owns the private stream,
+startup deadlines, cancellation, and cleanup regardless of the engine's
+report. Its endpoint is not wired into switching or any release yet.
+
 ## Validation status
 
-This commit records a verified upstream pin and does not change the hosted
+The draft records a verified upstream pin and has five isolated Rust
+protocol tests covering encoding, ordering, malformed input and EOF. It does not change the hosted
 runtime, app, or release entry points. The Rust ikernel, phone boot, driver
 parity, performance and recovery are not yet implemented or validated here.
