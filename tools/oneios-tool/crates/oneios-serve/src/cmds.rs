@@ -1461,9 +1461,21 @@ fn log_summary(rq: &Rq) -> Result<Done, Fail> {
 fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     use base64::Engine as _;
     use serde_json::Value;
+    use std::io::Read as _;
     let report = rq.req.opt_str("report")?;
     let include = rq.req.list("include")?;
     let redact = rq.req.opt_flag("redact")?.unwrap_or(true);
+    let include_metrics = rq.req.opt_flag("include_metrics")?.unwrap_or(true);
+    use oneios_log::bundle::History;
+    let history = match rq.req.opt_str("history_scope")?.as_deref() {
+        None => History::Legacy,
+        Some("latest") => History::Latest,
+        Some("all") => History::All,
+        _ => return Err(Fail::usage("log-bundle: history_scope must be latest or all".to_owned())),
+    };
+    if history != History::Legacy && !include.is_empty() {
+        return Err(Fail::usage("log-bundle: choose either history_scope or specific log IDs".to_owned()));
+    }
     let max_bytes = rq.req.opt_u64("max_bytes")?.unwrap_or(oneios_log::bundle::DEFAULT_MAX_BYTES);
     let ch_nonce = rq.req.opt_str("challenge_nonce")?;
     let ch_sig = rq.req.opt_str("challenge_sig")?;
@@ -1477,7 +1489,7 @@ fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
         (None, None, None, None) => None,
         _ => return Err(Fail::usage("log-bundle: all four challenge fields are required".to_owned())),
     };
-    let (inputs, missing) = oneios_log::bundle::stage_inputs(&rq.cx.stage, &include)
+    let (inputs, missing) = oneios_log::bundle::stage_inputs_for_history(&rq.cx.stage, &include, history)
         .map_err(|e| Fail::usage(format!("log-bundle: {e:#}")))?;
     if inputs.is_empty() {
         return Err(Fail::refused("not-found", "no log of the stage is there (log-list names which are)".to_owned()));
@@ -1491,15 +1503,24 @@ fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
         .map_err(|e| io(&temp.path().display().to_string(), e))?;
     let file = std::fs::File::create(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
     let options = oneios_log::bundle::Options { report: report.as_deref(), redact, max_bytes };
-    let build = if challenge.is_some() { oneios_log::bundle::build_for_tracker } else { oneios_log::bundle::build };
     let mut writer = std::io::BufWriter::new(file);
-    let bundle = build(&inputs, &options, &mut writer).map_err(|e| Fail::failed(format!("{e:#}")))?;
+    let bundle =
+        oneios_log::bundle::build_selected(&inputs, &options, challenge.is_some(), include_metrics, &mut writer)
+            .map_err(|e| Fail::failed(format!("{e:#}")))?;
     writer.into_inner().map_err(|e| io(&temp.path().display().to_string(), e.into_error()))?;
-    let bytes = std::fs::read(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
-    drop(temp); // the zip is in memory now: the temp file goes
-    for (n, chunk) in bytes.chunks(48 << 10).enumerate() {
+    let mut file = std::fs::File::open(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
+    let mut buf = [0u8; 48 << 10];
+    let mut left = bundle.zip_bytes;
+    for n in 0u64.. {
+        if left == 0 {
+            break;
+        }
+        let size = left.min(buf.len() as u64) as usize;
+        let chunk = &mut buf[..size];
+        file.read_exact(chunk).map_err(|e| io(&temp.path().display().to_string(), e))?;
+        left -= size as u64;
         let text = base64::engine::general_purpose::STANDARD.encode(chunk);
-        rq.row("b64", &[("n", json!(n as u64)), ("text", json!(text))]);
+        rq.row("b64", &[("n", json!(n)), ("text", json!(text))]);
     }
     let files: Vec<Value> = bundle.files.iter().map(|(name, bytes)| json!({"name": name, "bytes": bytes})).collect();
     let redactions: Value = Value::Object(
