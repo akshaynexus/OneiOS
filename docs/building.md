@@ -1959,12 +1959,12 @@ FILE] [--no-redact] [--max-bytes B] [--out FILE]` collects a stage's logs, redac
 redact `--check` over every member before it is packed, and writes one zip — the logs under their usual names plus
 `report.md`, `redaction-manifest.txt` and `summary.txt`. Over `--max-bytes` (default 64 MiB) the local CLI and
 private ZIP export refuse instead of truncating. For OneOS tracker uploads, `serve log-bundle` with a tracker
-challenge keeps recent complete log lines, prioritizes the current runtime and iOS logs, and lists any
-omissions or shortening in the manifest and summary. The redacted contents and compressed ZIP must each fit
-the 32 MiB tracker limit. The ZIP is streamed as ~64 KiB base64 rows. The stage's log-name table
+challenge packs complete redacted logs with lossless compression. The selected source logs and the
+compressed ZIP may each be up to 100 MB, and the tracker rejects rather than partially scanning anything
+that expands beyond 128 MiB. The ZIP is streamed as ~64 KiB base64 rows. The stage's log-name table
 moved to `oneios-common::logs` for this: one list for `phone log`, `log-list`, `log-summary`, `log redact` and
 `log bundle` (README "log bundle" has the rules and the tests).
-The app can request only the latest session, budget excerpts across retained sessions, or select a single
+The app can request only the latest session, all retained sessions within the size budget, or select a single
 archived runtime log. A selected archive never includes the current iOS log or settings. The report can omit
 structured telemetry independently of the redacted diagnostics.
 

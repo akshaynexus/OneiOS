@@ -1461,6 +1461,7 @@ fn log_summary(rq: &Rq) -> Result<Done, Fail> {
 fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     use base64::Engine as _;
     use serde_json::Value;
+    use std::io::Read as _;
     let report = rq.req.opt_str("report")?;
     let include = rq.req.list("include")?;
     let redact = rq.req.opt_flag("redact")?.unwrap_or(true);
@@ -1503,21 +1504,23 @@ fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     let file = std::fs::File::create(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
     let options = oneios_log::bundle::Options { report: report.as_deref(), redact, max_bytes };
     let mut writer = std::io::BufWriter::new(file);
-    let bundle = oneios_log::bundle::build_selected(
-        &inputs,
-        &options,
-        history,
-        challenge.is_some(),
-        include_metrics,
-        &mut writer,
-    )
-    .map_err(|e| Fail::failed(format!("{e:#}")))?;
+    let bundle =
+        oneios_log::bundle::build_selected(&inputs, &options, challenge.is_some(), include_metrics, &mut writer)
+            .map_err(|e| Fail::failed(format!("{e:#}")))?;
     writer.into_inner().map_err(|e| io(&temp.path().display().to_string(), e.into_error()))?;
-    let bytes = std::fs::read(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
-    drop(temp); // the zip is in memory now: the temp file goes
-    for (n, chunk) in bytes.chunks(48 << 10).enumerate() {
+    let mut file = std::fs::File::open(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
+    let mut buf = [0u8; 48 << 10];
+    let mut left = bundle.zip_bytes;
+    for n in 0u64.. {
+        if left == 0 {
+            break;
+        }
+        let size = left.min(buf.len() as u64) as usize;
+        let chunk = &mut buf[..size];
+        file.read_exact(chunk).map_err(|e| io(&temp.path().display().to_string(), e))?;
+        left -= size as u64;
         let text = base64::engine::general_purpose::STANDARD.encode(chunk);
-        rq.row("b64", &[("n", json!(n as u64)), ("text", json!(text))]);
+        rq.row("b64", &[("n", json!(n)), ("text", json!(text))]);
     }
     let files: Vec<Value> = bundle.files.iter().map(|(name, bytes)| json!({"name": name, "bytes": bytes})).collect();
     let redactions: Value = Value::Object(

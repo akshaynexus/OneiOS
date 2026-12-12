@@ -18,14 +18,16 @@ use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use oneios_common::logs::rel_path_of;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The raw-bytes cap of a bundle without "max_bytes".
 pub const DEFAULT_MAX_BYTES: u64 = 64 << 20;
-/// Keep both the upload and the tracker's scan of the decompressed ZIP within 32 MiB.
-const TRACKER_MAX_BYTES: u64 = 32 << 20;
+/// Decimal 100 MB transport and selected-source limit for an attested report.
+pub const TRACKER_MAX_BYTES: u64 = 100_000_000;
+/// Redaction placeholders and metadata can expand the original text.
+const TRACKER_SCAN_BYTES: u64 = 128 << 20;
 /// The report draft is cut here (`report.md`).
 const REPORT_MAX: usize = 32 << 10;
 /// The raw bytes of one base64 chunk of the streamed zip (its base64 stays under 64 KiB).
@@ -67,6 +69,7 @@ pub struct Bundle {
 /// and GitHub; the tests round-trip it.
 struct Zip<W: Write> {
     out: W,
+    compression: Compression,
     /// `(name, crc, packed, plain, dos time, dos date, offset)` per member, for the central directory.
     entries: Vec<(String, u32, u32, u32, u16, u16, u32)>,
     written: u64,
@@ -74,7 +77,7 @@ struct Zip<W: Write> {
 
 impl<W: Write> Zip<W> {
     fn new(out: W) -> Zip<W> {
-        Zip { out, entries: Vec::new(), written: 0 }
+        Zip { out, compression: Compression::default(), entries: Vec::new(), written: 0 }
     }
 
     fn add(&mut self, name: &str, data: &[u8], mtime: Option<SystemTime>) -> std::io::Result<()> {
@@ -83,7 +86,7 @@ impl<W: Write> Zip<W> {
             crc.update(data);
             crc.sum()
         };
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(6));
+        let mut encoder = DeflateEncoder::new(Vec::new(), self.compression);
         encoder.write_all(data)?;
         let packed = encoder.finish()?;
         let (date, time) = dos_time(mtime);
@@ -305,18 +308,17 @@ pub struct Options<'a> {
 /// Collect, redact, check and pack: the zip goes to `out`, what it holds comes back. The engine's `--check` rescan
 /// runs over every redacted log before it is packed; a survivor fails the bundle.
 pub fn build(inputs: &[Input], o: &Options, out: &mut dyn Write) -> Result<Bundle> {
-    build_selected(inputs, o, History::Legacy, false, true, out)
+    build_selected(inputs, o, false, true, out)
 }
 
-/// The upload path, unlike a private export, keeps bounded tails so a large live os_log does not block the report.
+/// Attested uploads preserve the complete selected text after redaction.
 pub fn build_for_tracker(inputs: &[Input], o: &Options, out: &mut dyn Write) -> Result<Bundle> {
-    build_selected(inputs, o, History::Legacy, true, true, out)
+    build_selected(inputs, o, true, true, out)
 }
 
 pub fn build_selected(
     inputs: &[Input],
     o: &Options,
-    history: History,
     for_tracker: bool,
     include_metrics: bool,
     out: &mut dyn Write,
@@ -324,14 +326,10 @@ pub fn build_selected(
     if for_tracker && !o.redact {
         bail!("tracker bundles must be redacted");
     }
-    let mut ordered: Vec<_> = inputs.iter().collect();
-    if for_tracker {
-        // Stable sort keeps newest-first history after the active logs and before old update records.
-        ordered.sort_by_key(|input| tracker_priority(&input.name));
-    }
-    build_inner(&ordered, o, for_tracker.then(|| o.max_bytes.min(TRACKER_MAX_BYTES)), history, include_metrics, out)
+    build_inner(inputs, o, for_tracker.then(|| o.max_bytes.min(TRACKER_MAX_BYTES)), include_metrics, out)
 }
 
+#[cfg(test)]
 fn tracker_priority(name: &str) -> u8 {
     match name {
         "xnuhost-session.log" => 0,
@@ -340,29 +338,6 @@ fn tracker_priority(name: &str) -> u8 {
         _ if name.starts_with("update-") => 4,
         _ => 2,
     }
-}
-
-/// Read at most a bounded suffix from a snapshot of the file, even if the writer is still appending.
-fn read_tail(path: &std::path::Path, limit: u64) -> std::io::Result<(Vec<u8>, u64)> {
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    let start = len.saturating_sub(limit);
-    let at_line_start = if start == 0 || limit == 0 {
-        true
-    } else {
-        file.seek(SeekFrom::Start(start - 1))?;
-        let mut previous = [0];
-        file.read_exact(&mut previous)?;
-        previous[0] == b'\n'
-    };
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.take(len - start).read_to_end(&mut bytes)?;
-    if !at_line_start {
-        let skip = bytes.iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |i| i + 1);
-        bytes.drain(..skip);
-    }
-    Ok((bytes, len))
 }
 
 fn clean_member(engine: &mut Engine, text: &str, name: &str) -> Result<String> {
@@ -374,67 +349,54 @@ fn clean_member(engine: &mut Engine, text: &str, name: &str) -> Result<String> {
 }
 
 fn build_inner(
-    inputs: &[&Input],
+    inputs: &[Input],
     o: &Options,
     tracker_cap: Option<u64>,
-    history: History,
     include_metrics: bool,
     out: &mut dyn Write,
 ) -> Result<Bundle> {
     let mut engine = Engine::new();
-    let mut redacted: Vec<(String, Vec<u8>, Option<SystemTime>)> = Vec::new();
+    // Pack one log at a time. Neither all raw logs nor all redacted logs stay in memory.
+    let mut zip = Zip::new(Vec::new());
+    if tracker_cap.is_some() {
+        zip.compression = Compression::best();
+    }
+    let mut redacted_bytes = 0;
+    let now = Some(SystemTime::now());
     let mut manifest = String::from("# redaction manifest: counts only, never values\n");
     let mut bundle = Bundle { missing: Vec::new(), ..Default::default() };
     let mut summary_source: Option<(String, String)> = None;
-    // Leave room for redaction expansion and ZIP/summary overhead.
-    let mut remaining = tracker_cap.map(|cap| cap * 3 / 4);
-    let mut archives_left = inputs.iter().take(128).filter(|i| tracker_priority(&i.name) == 3).count() as u64;
-    for (index, input) in inputs.iter().enumerate() {
-        let (bytes, original) = if let Some(left) = remaining {
-            // The server accepts at most 256 members. Bound both metadata and individual log tails.
-            if index >= 128 {
-                bundle.reductions.push("additional historical logs omitted (entry limit)".to_owned());
-                break;
+    if tracker_cap.is_some() && inputs.len() > 253 {
+        bail!("the tracker supports at most 253 selected log files; choose fewer");
+    }
+    if tracker_cap.is_some() {
+        checked_total(inputs, TRACKER_MAX_BYTES)
+            .map_err(|why| anyhow!("could not pack all selected logs within the 100 MB limit: {why}"))?;
+    }
+    for input in inputs {
+        let bytes = if tracker_cap.is_some() {
+            let mut bytes = Vec::new();
+            let left = TRACKER_MAX_BYTES - bundle.raw_bytes;
+            std::fs::File::open(&input.path)
+                .and_then(|file| file.take(left + 1).read_to_end(&mut bytes))
+                .map_err(|e| anyhow!("{}: {e}", input.name))?;
+            if bytes.len() as u64 > left {
+                bail!("selected logs exceed 100 MB; choose fewer sessions or share a private ZIP");
             }
-            let priority = tracker_priority(&input.name);
-            let per_file = if history == History::All && archives_left != 0 {
-                match priority {
-                    0 => left.min(8 << 20) / 2,
-                    1 => left.min(8 << 20) / 2,
-                    2 => left.min(512 << 10) / 2,
-                    3 => left / archives_left,
-                    _ => left.min(1 << 20),
-                }
-            } else {
-                match priority {
-                    0 => 12 << 20,
-                    1 => 8 << 20,
-                    _ => 1 << 20,
-                }
-            };
-            if priority == 3 {
-                archives_left -= 1;
-            }
-            read_tail(&input.path, left.min(per_file)).map_err(|e| anyhow!("{}: {e}", input.name))?
+            bytes
         } else {
-            let bytes = std::fs::read(&input.path).map_err(|e| anyhow!("{}: {e}", input.path.display()))?;
-            let len = bytes.len() as u64;
-            (bytes, len)
+            std::fs::read(&input.path).map_err(|e| anyhow!("{}: {e}", input.path.display()))?
         };
         let plain = bytes.len() as u64;
         let name = if o.redact { clean_member(&mut engine, &input.name, "member name")? } else { input.name.clone() };
-        if o.redact && (bytes.contains(&0) || bundle.files.iter().any(|(existing, _)| existing == &name)) {
+        let unreadable = bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
+        let duplicate = bundle.files.iter().any(|(existing, _)| existing == &name);
+        if o.redact && (unreadable || duplicate) {
+            if tracker_cap.is_some() {
+                bail!("{name} cannot be safely redacted as a distinct UTF-8 log; nothing uploaded");
+            }
             bundle.reductions.push(format!("{name}: omitted (binary or duplicate member)"));
             continue;
-        }
-        if let Some(left) = &mut remaining {
-            if plain < original {
-                bundle.reductions.push(format!("{name}: kept newest {plain} of {original} bytes"));
-                if plain == 0 {
-                    continue;
-                }
-            }
-            *left -= plain;
         }
         bundle.raw_bytes += plain;
         let data = if !o.redact {
@@ -458,7 +420,8 @@ fn build_inner(
         };
         bundle.files.push((name.clone(), plain));
         let mtime = std::fs::metadata(&input.path).and_then(|m| m.modified()).ok();
-        redacted.push((name, data, mtime));
+        redacted_bytes += data.len() as u64;
+        zip.add(&name, &data, mtime.or(now)).map_err(|e| anyhow!("{name}: {e}"))?;
     }
     if !bundle.survivors.is_empty() {
         bail!("{} identifier(s) survived the redaction (file:line on stderr): attach nothing", bundle.survivors.len());
@@ -501,25 +464,18 @@ fn build_inner(
     if o.redact {
         sum_text = clean_member(&mut engine, &sum_text, "summary.txt")?;
     }
-    if let Some(cap) = tracker_cap {
-        let total_text = redacted.iter().map(|(_, bytes, _)| bytes.len() as u64).sum::<u64>()
-            + (report.len() + manifest.len() + sum_text.len()) as u64;
-        if total_text > cap {
-            bail!("the redacted tracker bundle exceeds the {cap}-byte scan limit");
+    if tracker_cap.is_some() {
+        let total_text = redacted_bytes + (report.len() + manifest.len() + sum_text.len()) as u64;
+        if total_text > TRACKER_SCAN_BYTES {
+            bail!("the redacted tracker bundle exceeds the {TRACKER_SCAN_BYTES}-byte scan limit");
         }
     }
 
-    // The zip: the logs, the report, the manifest and the summary.
-    let mtime = Some(SystemTime::now());
-    let mut zip = Zip::new(Vec::new());
-    for (name, data, modified) in &redacted {
-        zip.add(name, data, modified.or(mtime)).map_err(|e| anyhow!("{}: {e}", name))?;
-    }
     if !report.is_empty() {
-        zip.add("report.md", report.as_bytes(), mtime).map_err(|e| anyhow!("report.md: {e}"))?;
+        zip.add("report.md", report.as_bytes(), now).map_err(|e| anyhow!("report.md: {e}"))?;
     }
-    zip.add("redaction-manifest.txt", manifest.as_bytes(), mtime).map_err(|e| anyhow!("manifest: {e}"))?;
-    zip.add("summary.txt", sum_text.as_bytes(), mtime).map_err(|e| anyhow!("summary: {e}"))?;
+    zip.add("redaction-manifest.txt", manifest.as_bytes(), now).map_err(|e| anyhow!("manifest: {e}"))?;
+    zip.add("summary.txt", sum_text.as_bytes(), now).map_err(|e| anyhow!("summary: {e}"))?;
     let bytes = zip.finish().map_err(|e| anyhow!("the zip could not be written: {e}"))?;
     if tracker_cap.is_some_and(|cap| bytes.len() as u64 > cap) {
         bail!("the compressed tracker bundle exceeds the upload limit");
@@ -862,34 +818,46 @@ mod tests {
     }
 
     #[test]
-    fn tracker_keeps_recent_complete_lines_and_redacts_report_text() {
+    fn tracker_keeps_complete_lines_and_redacts_report_text() {
         let stage = Stage::new("tracker");
         let ioslog = PathBuf::from(stage.stage()).join(rel_path_of("ioslog").unwrap());
-        let mut file = std::fs::File::create(&ioslog).unwrap();
-        let recent = "oversize log marker\n".repeat(900)
+        let original = "first event\r\n".to_owned()
+            + &"oversize log marker\n".repeat(900)
             + "latest S24 frame\nref_Z0123456789abcdef0123456789abcdef01234567Z\nkey_A4111111111111111Z\n";
-        let size = 75_192_636;
-        file.seek(SeekFrom::Start(size - recent.len() as u64)).unwrap();
-        file.write_all(recent.as_bytes()).unwrap();
-        drop(file);
+        std::fs::write(&ioslog, &original).unwrap();
         let (inputs, _) = stage_inputs(&stage.stage(), &[]).unwrap();
         let options = Options { report: Some("id=A4111111111111111Z"), redact: true, max_bytes: 16384 };
         assert!(checked_total(&inputs, options.max_bytes).is_err());
         let mut zip = Vec::new();
         let bundle = build_for_tracker(&inputs, &options, &mut zip).unwrap();
-        assert!(bundle.reductions.iter().any(|note| note.starts_with("ioslog.log: kept newest")));
+        assert!(bundle.reductions.is_empty());
         let files: BTreeMap<_, _> = unzip(&zip).into_iter().collect();
         let live = std::str::from_utf8(&files["ioslog.log"]).unwrap();
-        assert!(live.starts_with("oversize log marker\n") && live.contains("latest S24 frame"));
-        assert!(live.contains("ref_Z[udid:1]Z") && live.contains("key_A[imei:2]Z"), "{live}");
+        assert_eq!(
+            live,
+            original
+                .replace("0123456789abcdef0123456789abcdef01234567", "[udid:1]")
+                .replace("4111111111111111", "[imei:2]")
+        );
         assert_eq!(files["report.md"], b"id=A[imei:2]Z");
-        for name in ["redaction-manifest.txt", "summary.txt"] {
-            let text = std::str::from_utf8(&files[name]).unwrap();
-            assert!(text.contains("ioslog.log: kept newest") && text.contains("of 75192636 bytes"), "{text}");
-        }
-        assert!(files.values().map(Vec::len).sum::<usize>() <= options.max_bytes as usize);
         assert!(zip.len() <= options.max_bytes as usize);
         assert!(build_for_tracker(&inputs, &Options { redact: false, ..options }, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn tracker_rejects_unredactable_or_oversize_logs_instead_of_omitting() {
+        let stage = Stage::new("lossless-refuse");
+        let input = stage.input("switch");
+        let options = Options { report: None, redact: true, max_bytes: TRACKER_MAX_BYTES };
+        std::fs::write(&input.path, b"binary\0log").unwrap();
+        let mut zip = Vec::new();
+        assert!(build_for_tracker(std::slice::from_ref(&input), &options, &mut zip)
+            .unwrap_err()
+            .to_string()
+            .contains("safely redacted"));
+        std::fs::File::create(&input.path).unwrap().set_len(TRACKER_MAX_BYTES + 1).unwrap();
+        assert!(build_for_tracker(&[input], &options, &mut zip).unwrap_err().to_string().contains("100 MB limit"));
+        assert!(zip.is_empty());
     }
 
     #[test]
@@ -907,7 +875,7 @@ mod tests {
         assert_eq!(archives[0].name, "xnuhost-1794200006.log");
         let options = Options { report: None, redact: true, max_bytes: 16384 };
         let mut zip = Vec::new();
-        let bundle = build_selected(&all, &options, History::All, true, false, &mut zip).unwrap();
+        let bundle = build_selected(&all, &options, true, false, &mut zip).unwrap();
         assert_eq!(bundle.files.iter().filter(|(n, _)| tracker_priority(n) == 3).count(), 9);
         assert!(bundle.telemetry.is_none());
         let old = stage.input("logs/xnuhost-1794200000.log");
