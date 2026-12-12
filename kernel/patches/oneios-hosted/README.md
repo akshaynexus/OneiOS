@@ -2784,6 +2784,11 @@ exact basename matches (preserving any already-present variable), letting `libma
 kernel's `vm_reclaim` ring. Logs `oneios-malloc: PATH gets libmalloc's deferred reclaim (N of 3 variables added;
 oneios-malloc-reclaim)`. Host-tested (`kernel/tests/host.sh`); pending phone A/B boot.
 
+The S24 Ultra's host row (`runtime/bridges/hw/host_device.rs`) names `backboardd,SpringBoard` and, since 2026-12-12,
+`com.apple.WebKit.Networking`: in that day's apps benchmark it ran at 99-120% of a guest CPU with 196,116 page faults
+(4.05 s) and 28,267 unmaps of its own memory in one `oneios-top` window, malloc churn that costs about 30 us a fault
+here. Not yet phone-booted with the new name.
+
 ## storage/OneiOSHostedDisk.cpp: the `oneios-disk:` line (2026-11-29)
 
 After `YumikoHayamato/OneiOS` `0432e7df`'s disk counters (its disk part only; its chunk-hash timing has no

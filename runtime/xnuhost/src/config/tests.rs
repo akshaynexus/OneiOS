@@ -1673,7 +1673,7 @@ fn host_device() {
     s24.thermal_cap_uclamp_max = Some(640);
     s24.thermal_cap_dwell_ms = 30_000;
     s24.boot_args = format!(
-        "{} oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 \
+        "{} oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard,com.apple.WebKit.Networking oneios-icons-generation=8 \
          oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,\
          com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 \
          oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
