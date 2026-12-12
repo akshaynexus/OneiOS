@@ -353,7 +353,8 @@ impl Chain {
         let b = (0..self.n)
             .filter(|&b| !self.is_busy(b))
             .find(|&b| Some(b) != self.ready)
-            .or_else(|| self.ready.filter(|&b| !self.is_busy(b)))?;
+            // An imported surface (display-drm-scanout, `b >= n`) is never written: only a dumb buffer is a target.
+            .or_else(|| self.ready.filter(|&b| b < self.n && !self.is_busy(b)))?;
         if self.ready == Some(b) {
             self.ready = None;
             self.replaced += 1;
@@ -694,9 +695,50 @@ struct Drm {
     /// 2D, Camera) has put its own frame on the panel. The copy thread then compares nothing and copies the whole
     /// frame once: what is on the panel is no longer the frame its hashes describe.
     damage_epoch: u64,
+    /// display-drm-scanout: iOS's own surfaces imported as framebuffers, the chain's buffers `DRM_BUFFERS + i`
+    /// ([`drm_scanout`]).
+    scan: [Option<ScanSlot>; SCAN_SLOTS],
+    /// Direct scanout refused for this session (its line said why): every frame is copied.
+    scan_off: bool,
+    /// Frames shown by direct scanout, for the 10 s copy line.
+    scanned: u64,
+}
+
+/// iOS's surfaces kept imported at once: backboardd rotates two (docs/switches.md `oneios-complete-on-post`), and a
+/// spare pair covers a resize or a second render server.
+const SCAN_SLOTS: usize = 4;
+
+/// One of iOS's surfaces as a KMS framebuffer: shown with no copy. Its flush is answered once the frame is on the
+/// panel (its commit retired), never before: until then the surface it replaces may still be scanned, and iOS draws
+/// into that one next (2 surfaces).
+struct ScanSlot {
+    entries: crate::virtio_gpu::BlobEntries,
+    offset: u32,
+    stride: u32,
+    fb: u32,
+    handle: u32,
+    /// The flush of the frame queued or in flight from this surface: (answer, sequence, posted at, us).
+    pending: Option<(Done, u64, i64)>,
 }
 
 impl Drm {
+    /// The framebuffer of chain buffer `b`: a dumb buffer, or an imported surface (`DRM_BUFFERS + i`).
+    fn fb_of(&self, b: usize) -> u32 {
+        match b.checked_sub(DRM_BUFFERS) {
+            Some(i) => self.scan.get(i).and_then(Option::as_ref).map_or(0, |s| s.fb),
+            None => self.bufs.get(b).map_or(0, |buf| buf.fb),
+        }
+    }
+
+    /// The flush waiting on chain buffer `b`, taken (none for a dumb buffer).
+    fn scan_pending_take(&mut self, b: usize) -> Option<(Done, u64, i64)> {
+        self.scan.get_mut(b.checked_sub(DRM_BUFFERS)?)?.as_mut()?.pending.take()
+    }
+
+    /// Every flush still waiting on an imported surface (the session's end).
+    fn scan_pending_all(&mut self) -> Vec<(Done, u64, i64)> {
+        self.scan.iter_mut().flatten().filter_map(|s| s.pending.take()).collect()
+    }
     fn needs_fit(&self, f: &Frame) -> bool {
         f.width > self.w || f.height > self.h
     }
@@ -776,6 +818,8 @@ struct Display {
     /// display-ack=send: direct frames are answered at the send (docs/switches.md; config.rs "display-ack")
     ack_send: bool,
     drm_gpu_blit: bool,
+    /// display-drm-scanout: iOS's surfaces shown with no copy (drm_scanout); never answered at the send
+    drm_scanout: bool,
     drm_fit: bool,
     /// Retain row/column buffers across fitted frames; only used under drm_write.
     drm_fit_state: Mutex<FitState>,
@@ -897,8 +941,8 @@ impl Client {
 /// Direct frames: guest RAM is the memfd `fd`, guest physical `phys` at offset 0, `size` bytes.
 pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
     let Some(d) = DISPLAY.get() else { return };
-    if d.drm.is_some() && d.drm_gpu_blit {
-        // The DRM GPU worker needs the same process-lifetime RAM fd as the renderer, not the helper's slot table.
+    if d.drm.is_some() && (d.drm_gpu_blit || d.drm_scanout) {
+        // The DRM GPU worker and the direct scanout's imports need the same process-lifetime RAM fd as the renderer, not the helper's slot table.
         let mut c = client(d);
         (c.ram_fd, c.ram_phys, c.ram_size) = (fd, phys, size);
         return;
@@ -2563,6 +2607,69 @@ mod kms {
         fd: i32,
     }
 
+    const PRIME_FD_TO_HANDLE: u32 = iowr(0x2e, std::mem::size_of::<PrimeHandle>());
+    const GEM_CLOSE: u32 = iow(0x09, std::mem::size_of::<GemClose>());
+    const ADDFB2: u32 = iowr(0xb8, std::mem::size_of::<FbCmd2>());
+    const RMFB: u32 = iowr(0xaf, std::mem::size_of::<u32>());
+
+    #[repr(C)]
+    struct GemClose {
+        handle: u32,
+        pad: u32,
+    }
+
+    /// drm_mode_fb_cmd2 (104 bytes: the modifiers are 8-byte aligned).
+    #[repr(C)]
+    #[derive(Default)]
+    struct FbCmd2 {
+        fb_id: u32,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        flags: u32,
+        handles: [u32; 4],
+        pitches: [u32; 4],
+        offsets: [u32; 4],
+        modifier: [u64; 4],
+    }
+    const _: () = assert!(std::mem::size_of::<FbCmd2>() == 104);
+
+    /// A dma-buf as an XRGB8888 framebuffer of `width` x `height`, rows of `pitch` bytes from byte `offset` (linear):
+    /// (framebuffer id, GEM handle). Both are released by [`release_framebuffer`].
+    pub(super) fn import_framebuffer(
+        raw: RawFd,
+        dmabuf: &OwnedFd,
+        (width, height): (u32, u32),
+        pitch: u32,
+        offset: u32,
+    ) -> Result<(u32, u32), String> {
+        let mut prime = PrimeHandle { handle: 0, flags: 0, fd: dmabuf.as_raw_fd() };
+        if !call(raw, PRIME_FD_TO_HANDLE, &mut prime) {
+            return Err(format!("PRIME_FD_TO_HANDLE: {}", std::io::Error::last_os_error()));
+        }
+        let mut fb = FbCmd2 { width, height, pixel_format: DRM_FORMAT_XRGB8888, ..Default::default() };
+        (fb.handles[0], fb.pitches[0], fb.offsets[0]) = (prime.handle, pitch, offset);
+        if !call(raw, ADDFB2, &mut fb) {
+            let why =
+                format!("ADDFB2 {width}x{height} pitch {pitch} offset {offset}: {}", std::io::Error::last_os_error());
+            release_framebuffer(raw, 0, prime.handle);
+            return Err(why);
+        }
+        Ok((fb.fb_id, prime.handle))
+    }
+
+    /// Removes a framebuffer of [`import_framebuffer`] (fb 0: none) and closes its GEM handle.
+    pub(super) fn release_framebuffer(raw: RawFd, fb: u32, handle: u32) {
+        let mut id = fb;
+        if fb != 0 {
+            call(raw, RMFB, &mut id);
+        }
+        let mut close = GemClose { handle, pad: 0 };
+        if handle != 0 {
+            call(raw, GEM_CLOSE, &mut close);
+        }
+    }
+
     pub(super) fn export_buffer(raw: RawFd, handle: u32) -> std::io::Result<OwnedFd> {
         let mut prime = PrimeHandle { handle, flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32, fd: -1 };
         if !call(raw, PRIME_HANDLE_TO_FD, &mut prime) {
@@ -3589,6 +3696,9 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             last_retire_us: 0,
             last_note_us: now_us(),
             damage_epoch: 0,
+            scan: std::array::from_fn(|_| None),
+            scan_off: false,
+            scanned: 0,
         });
     }
     loge!("display: no connected KMS connector");
@@ -3937,12 +4047,15 @@ fn drm_frame_locked(
     if drm.closed {
         return false;
     }
+    // A direct-scanout frame still waiting unsubmitted is replaced and never shown: its flush is answered now.
+    let replaced = drm.chain.ready.filter(|&r| r != b).and_then(|r| drm.scan_pending_take(r));
     let ready_now = drm.chain.queue_ready(b);
     if !ready_now {
         drm.flipped_later += 1;
     }
     drm_note(&mut drm);
     drop(drm);
+    drm_scan_answer(replaced.into_iter().collect());
     if ready_now {
         drm_wake_flip_thread(d);
     }
@@ -4069,7 +4182,7 @@ fn drm_take_commit(drm: &mut Drm) -> Option<PendingCommit> {
     drm.chain.begin_submit().map(|buf| PendingCommit {
         present: drm.present,
         buf,
-        fb: drm.bufs[buf].fb,
+        fb: drm.fb_of(buf),
         crtc: drm.crtc,
         connector: drm.connector,
         mode: drm.mode,
@@ -4184,6 +4297,8 @@ fn drm_events_main() {
             }
         }
         drop(polled_fences);
+        // Flushes of direct-scanout frames now on the panel, answered once the lock is let go.
+        let mut scan_answers = ScanAnswers::default();
         let commit = {
             let mut drm = lock_drm(m);
             if drm.closed {
@@ -4197,6 +4312,7 @@ fn drm_events_main() {
             if still_fences {
                 if let Some(seq) = fence_seq {
                     while let Some(inf) = drm.chain.retire_up_to_seq(seq, &signalled_seqs) {
+                        scan_answers.0.extend(drm.scan_pending_take(inf.buf));
                         if signalled_seqs.contains(&inf.seq) {
                             drm_record_retire(&mut drm, inf.since_us, now);
                         }
@@ -4223,6 +4339,7 @@ fn drm_events_main() {
                     if let Some(oldest) = tracked {
                         if seq == oldest {
                             if let Some(inf) = drm.chain.retire_oldest_confirmed() {
+                                scan_answers.0.extend(drm.scan_pending_take(inf.buf));
                                 drm_record_retire(&mut drm, inf.since_us, now);
                             }
                         } else {
@@ -4247,6 +4364,7 @@ fn drm_events_main() {
             }
             drm_take_commit(&mut drm)
         };
+        drop(scan_answers);
         if let Some(c) = commit {
             // Execute the KMS commit ioctl completely unlocked so `xh-drm-copy` never stalls behind it.
             let t0 = now_us();
@@ -4549,7 +4667,7 @@ fn drm_post(
                 acked: false,
                 done: done.clone(),
             },
-            d.ack_send && !d.drm_gpu_blit,
+            d.ack_send && !d.drm_gpu_blit && !d.drm_scanout,
         ) else {
             return false;
         };
@@ -4920,6 +5038,138 @@ fn drm_blit_layout(
     Some((offset, drm_frame_span(size, offset, stride, len)?))
 }
 
+/// Answers flushes of frames shown (or never to be shown) by direct scanout. Called with no lock held.
+fn drm_scan_answer(answers: Vec<(Done, u64, i64)>) {
+    for (done, seq, posted_us) in answers {
+        crate::frame_path::answered((now_us() - posted_us).max(0) as u64);
+        done(seq);
+    }
+}
+
+/// Flushes the flip thread took off retired surfaces: answered when this is dropped, on every way out of the loop's
+/// turn (declare it before the `Drm` guard so the guard is released first).
+#[derive(Default)]
+struct ScanAnswers(Vec<(Done, u64, i64)>);
+
+impl Drop for ScanAnswers {
+    fn drop(&mut self) {
+        drm_scan_answer(std::mem::take(&mut self.0));
+    }
+}
+
+/// display-drm-scanout: puts iOS's surface itself on the panel, with no copy (the zero-copy present of
+/// docs/plan-native-runtime-prompt.md 4.6; iDroid shows its frames the same way, an AHardwareBuffer to the app's layer).
+/// The surface's pages (guest RAM) become a dma-buf (`udmabuf_for_scanout`, as the GPU blit's source), the dma-buf a
+/// KMS framebuffer (`PRIME_FD_TO_HANDLE` + `ADDFB2`, kept while iOS keeps the surface: backboardd rotates two), checked
+/// once with a test-only atomic commit, then queued on the chain like a written dumb buffer. The flush is answered when
+/// the commit retires (the frame is on the panel, so the surface it replaced is free for iOS to draw into), not at the
+/// send and not after a copy. `Some(job)` (given back): the frame is not one the panel can take as it is (another
+/// size, a commit mode other than atomic, late flips, a refused import): the caller copies it. A refused import or test
+/// turns direct scanout off for the session with one line.
+fn drm_scanout(d: &Display, m: &Mutex<Drm>, job: DrmJob) -> Option<DrmJob> {
+    if job.acked {
+        return Some(job); // answered at the send already: iOS may draw into it at once
+    }
+    let (ram_fd, phys, size) = {
+        let c = client(d);
+        (c.ram_fd, c.ram_phys, c.ram_size)
+    };
+    let mut drm = lock_drm(m);
+    if drm.scan_off || drm.closed || drm.present != Present::Atomic || drm.late != 0 || ram_fd < 0 {
+        return Some(job);
+    }
+    let Some(target) = drm.atomic else { return Some(job) };
+    let panel = (drm.w, drm.h);
+    let Some((offset, _)) =
+        drm_blit_layout(panel, job.size, job.offset, job.stride, job.entries.iter().map(|e| e.length))
+    else {
+        return Some(job);
+    };
+    let same = |s: &ScanSlot| Arc::ptr_eq(&s.entries, &job.entries) && s.offset == offset && s.stride == job.stride;
+    let i = match drm.scan.iter().position(|s| s.as_ref().is_some_and(same)) {
+        Some(i) => i,
+        None => {
+            // A free slot, or one whose surface is neither on the panel, in a commit, nor waiting to be shown.
+            let free = |drm: &Drm, i: usize| {
+                let b = DRM_BUFFERS + i;
+                drm.scan[i].as_ref().is_none_or(|s| s.pending.is_none())
+                    && !drm.chain.is_busy(b)
+                    && drm.chain.ready != Some(b)
+            };
+            let Some(i) =
+                (0..SCAN_SLOTS).find(|&i| drm.scan[i].is_none()).or_else(|| (0..SCAN_SLOTS).find(|&i| free(&drm, i)))
+            else {
+                return Some(job);
+            };
+            let raw = drm.fd.as_raw_fd();
+            if let Some(old) = drm.scan[i].take() {
+                kms::release_framebuffer(raw, old.fb, old.handle);
+            }
+            let made = crate::gpu3d::udmabuf_for_scanout(ram_fd, phys, size, &job.entries)
+                .map_err(|e| format!("guest DMA-BUF: errno {}", e.0))
+                .and_then(|fd| kms::import_framebuffer(raw, &fd, panel, job.stride, offset))
+                .and_then(|(fb, handle)| match kms::test_atomic_flip(raw, target, fb) {
+                    Ok(()) => Ok((fb, handle)),
+                    Err(why) => {
+                        kms::release_framebuffer(raw, fb, handle);
+                        Err(why)
+                    }
+                });
+            match made {
+                Ok((fb, handle)) => {
+                    if drm.scanned == 0 && drm.scan.iter().all(Option::is_none) {
+                        logi!(
+                            "display: direct scanout: iOS's surface is the panel's framebuffer {fb} ({}x{}, pitch \
+                             {}, offset {offset}): no copy",
+                            panel.0,
+                            panel.1,
+                            job.stride
+                        );
+                    }
+                    drm.scan[i] = Some(ScanSlot {
+                        entries: job.entries.clone(),
+                        offset,
+                        stride: job.stride,
+                        fb,
+                        handle,
+                        pending: None,
+                    });
+                    i
+                }
+                Err(why) => {
+                    drm.scan_off = true;
+                    logi!("display: direct scanout off for this session ({why}); iOS's frames are copied as before");
+                    return Some(job);
+                }
+            }
+        }
+    };
+    let b = DRM_BUFFERS + i;
+    let mut answers = Vec::new();
+    // A frame waiting unsubmitted is replaced by this one and is never shown: its flush is answered now.
+    if let Some(r) = drm.chain.ready.filter(|&r| r != b) {
+        answers.extend(drm.scan_pending_take(r));
+    }
+    if let Some(slot) = drm.scan[i].as_mut() {
+        answers.extend(slot.pending.replace((job.done.clone(), job.seq, job.posted_us)));
+    }
+    // The dumb buffers do not hold this frame: a later copied frame repairs all of a buffer.
+    let (w, h) = panel;
+    drm.chain.damage_many(&[(0, 0, w, h)]);
+    drm.scanned += 1;
+    let ready_now = drm.chain.queue_ready(b);
+    if !ready_now {
+        drm.flipped_later += 1;
+    }
+    drm_note(&mut drm);
+    drop(drm);
+    drm_scan_answer(answers);
+    if ready_now {
+        drm_wake_flip_thread(d);
+    }
+    None
+}
+
 /// The DRM copy thread: takes the posted frame (asleep on drm_job_posted while there is none), copies it into the
 /// panel's next buffer (fanning large rectangles across a persistent 4-strip copy pool: `xh-drm-copy` + `xh-drm-cp1..3`,
 /// all non-realtime `SCHED_OTHER` with UI `uclamp.min`) and puts that on the panel (drm_frame_locked), then answers
@@ -4962,13 +5212,15 @@ fn drm_copy_main() {
         let t0 = now_us();
         if t0.saturating_sub(damage_note_at) >= 10_000_000 {
             if jobs != 0 {
+                let scanned = std::mem::take(&mut lock_drm(m).scanned);
                 let pct =
                     if frame_bytes == 0 { 0.0 } else { (copied_bytes + gpu_bytes) as f64 * 100.0 / frame_bytes as f64 };
                 logi!(
                     "display: drm damage: {jobs} copy jobs ({superseded} superseded after dequeue), \
                      queued damage {queued_bytes} bytes, CPU copied {copied_bytes} bytes, GPU copied {gpu_bytes} bytes \
                      in {gpu_us} us, {prepared} frames prepared, tiles hashed for {hashed_frames} frames, \
-                     {bypassed_frames} frames past the hash (motion), damage: {pct:.1}% copied, {skipped} frames skipped"
+                     {bypassed_frames} frames past the hash (motion), damage: {pct:.1}% copied, {skipped} frames skipped, \
+                     {scanned} shown by direct scanout with no copy"
                 );
                 stages.note();
             }
@@ -5004,6 +5256,21 @@ fn drm_copy_main() {
             }
             continue;
         }
+        // display-drm-scanout: the surface itself goes on the panel; no hash, no copy. The tile baseline no longer
+        // describes the dumb buffers' frame, so the next copied frame copies all of it.
+        let job = if d.drm_scanout {
+            match drm_scanout(d, m, job) {
+                None => {
+                    track.invalidate();
+                    drop(writer);
+                    note.note((now_us() - t0).max(0) as u64, 0);
+                    continue;
+                }
+                Some(job) => job,
+            }
+        } else {
+            job
+        };
         let full = DamageSet::full(output_w, output_h);
         let mut candidate = full;
         let mut motion_sample = None;
@@ -5118,7 +5385,7 @@ fn drm_dirty(d: &Display, drm: &Drm, target: usize, (x, y, w, h): (u32, u32, u32
     let (width, height) = drm.view_size(&d.frame);
     let mut clip = drm_dirty_clip(drm.w, drm.h, width, height, (x, y, w, h));
     let mut dirty = kms::FbDirty {
-        fb_id: drm.bufs[target].fb,
+        fb_id: drm.fb_of(target),
         clips_ptr: &mut clip as *mut _ as u64,
         num_clips: 1,
         ..Default::default()
@@ -5242,6 +5509,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         present_ahb: c.display_present_ahb,
         ack_send: c.display_ack_send,
         drm_gpu_blit: c.display_drm_gpu_blit && !drm_fit && c.session_mode == config::SessionMode::Takeover,
+        drm_scanout: c.display_drm_scanout && !drm_fit && c.session_mode == config::SessionMode::Takeover,
         drm_fit,
         drm_fit_state: Mutex::new(FitState::default()),
         runtime: c.runtime.clone(),
@@ -5436,9 +5704,12 @@ pub fn close() {
                 (old.done)(old.seq);
             }
         }
+        // Flushes still waiting on an imported surface: the session ends, iOS is told now (after the lock).
+        let mut scan_answers = ScanAnswers::default();
         {
             let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());
             drm.closed = true;
+            scan_answers.0 = drm.scan_pending_all();
             drm.chain.clear_inflight();
             let deadline = now_us() + FLIP_WAIT_MS as i64 * 1000;
             while drm.chain.submitting.is_some() {
@@ -5457,6 +5728,7 @@ pub fn close() {
             }
             kms::call::<u8>(drm.fd.as_raw_fd(), kms::DROP_MASTER, std::ptr::null_mut());
         }
+        drop(scan_answers);
         d.drm_flipped.notify_all();
         drm_wake_flip_thread(d);
     }

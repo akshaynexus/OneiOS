@@ -3919,6 +3919,10 @@ fn s24_takeover_drm_performance_defaults_are_scoped_and_overridable() {
             )
             .unwrap();
         assert!(overrides.display_drm_gpu_blit && !overrides.gpu_kgsl_ui_rb);
+        // display-drm-scanout (2026-12-12): off unless set; a session's set turns it on.
+        assert!(!drm.display_drm_scanout);
+        let scanout = rig.finish_sets(Some(&props), None, &["display=drm", "display-drm-scanout=1"]).unwrap();
+        assert!(scanout.display_drm_scanout);
         assert_eq!((overrides.hz, overrides.gpu_level), (60, GpuLevel::Deadline));
         write(
             PathBuf::from(&image).join("xnuhost.conf"),

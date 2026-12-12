@@ -1836,6 +1836,9 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
         last_retire_us: 0,
         last_note_us: 0,
         damage_epoch: 0,
+        scan: std::array::from_fn(|_| None),
+        scan_off: false,
+        scanned: 0,
     };
     let panel_view = drm.view(&guest, 0).expect("the guest frame fits the panel");
 
@@ -2095,4 +2098,33 @@ fn rotation_union_ignores_changes_before_a_lost_baseline_and_dirtyfb() {
     // One buffer (DIRTYFB) copies only this frame's damage: no union.
     let (armed, _) = quarter_frames(&mut track, &[3, 0, 1], 1, t);
     assert!(!armed);
+}
+
+/// display-drm-scanout (2026-12-12): an imported surface (`DRM_BUFFERS + i`) is queued, committed and retired like a
+/// dumb buffer, but it is never handed to the copy as a buffer to write: with every dumb buffer on the panel or in a
+/// commit and the surface waiting in `ready`, `begin` gives nothing (before, it gave the surface's index and the copy
+/// indexed `stale` out of bounds). Retiring the surface's commit makes it the front.
+#[test]
+fn kms_chain_never_writes_an_imported_surface() {
+    let mut c = Chain::new(4, 1440, 3120);
+    c.set_max_inflight(MAX_INFLIGHT);
+    let surface = DRM_BUFFERS;
+    for (b, seq) in [(1, 1), (2, 2)] {
+        assert!(c.queue_ready(b));
+        assert_eq!(c.begin_submit(), Some(b));
+        c.finish_submit_ok(b, seq, 0, None);
+    }
+    c.submitting = Some(3); // buffers 0 (front), 1 and 2 (in flight) and 3 (in a commit ioctl): all busy
+    assert!(!c.queue_ready(surface));
+    assert!(c.begin().is_none(), "an imported surface is never a copy target");
+    c.submitting = None;
+    let done = c.retire_up_to_seq(1, &[1]).unwrap();
+    assert_eq!((done.buf, c.front), (1, 1));
+    assert_eq!(c.begin_submit(), Some(surface));
+    c.finish_submit_ok(surface, 3, 0, None);
+    c.retire_up_to_seq(2, &[2]).unwrap();
+    let shown = c.retire_up_to_seq(3, &[3]).unwrap();
+    assert_eq!((shown.buf, c.front), (surface, surface));
+    // With the surface on the panel, every dumb buffer is free for a later copied frame.
+    assert!(matches!(c.begin(), Some((0, _))));
 }

@@ -1191,6 +1191,13 @@ including configuration precedence and counter deltas. Phone validation is pendi
 
 
 
+### Native DRM Takeover: direct scanout
+
+`display-drm-scanout=1` (2026-12-12, off by default, not booted) skips the copy instead of moving it to the GPU: the
+guest surface's pages become a dma-buf and a KMS framebuffer of their own, shown by an atomic commit, and the flush is
+answered when that commit retires. It needs atomic KMS and a native-size 32-bit scanout; anything else, or a refused
+import, uses the copy (CPU, or the Vulkan copy above). The `display: drm damage` line counts the frames it showed.
+
 ### Native DRM Takeover: experimental Vulkan damage copy
 
 `display-drm-gpu-blit=1` asks the Android build's dynamic `bin/oneios-drm-blit` worker to copy the

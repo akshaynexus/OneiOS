@@ -715,10 +715,11 @@ pub fn main() -> i32 {
     // device or bridge starts.
     logi!("{}", config.switches_line());
     logi!(
-        "performance switches: display={} display-drm-gpu-blit={} gpu-level={} gpu-anim-hold-ms={} \
+        "performance switches: display={} display-drm-gpu-blit={} display-drm-scanout={} gpu-level={} gpu-anim-hold-ms={} \
          ram-session-reserve-mib={} thermal-cap-dwell-ms={} thermal-cap-uclamp-max={}",
         config.display,
         u8::from(config.display_drm_gpu_blit),
+        u8::from(config.display_drm_scanout),
         config.gpu_level,
         config.gpu_anim_hold_ms,
         config.ram_session_reserve >> 20,

@@ -425,6 +425,16 @@ pub const SWITCHES: &[Switch] = &[
             "On compatible native atomic DRM and Qualcomm Vulkan drivers, copy damaged scanout directly to KMS buffers on the GPU. Unsupported paths keep the CPU copy. Off leaves display acknowledgement unchanged.",
         )
     },
+    Switch {
+        part: "display",
+        line: false,
+        ..text(
+            conf("display-drm-scanout", BOOL, "0", Some("0")),
+            "Display",
+            "Direct scanout in DRM Takeover",
+            "Show iOS's own frames on the panel with no copy (native size, atomic KMS). Each frame is answered once it is on the panel. Anything the display cannot take falls back to the CPU copy.",
+        )
+    },
     text(
         conf("decoder", Kind::Choice(&["auto", "off"]), "auto", Some("off")),
         "Video",

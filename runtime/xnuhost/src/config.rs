@@ -712,6 +712,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display-present",
     "display-ack",
     "display-drm-gpu-blit",
+    "display-drm-scanout",
     "decoder",
     "decoder-codecs",
     "astc",
@@ -1039,6 +1040,10 @@ pub struct Config {
     pub display_ack_send: bool,
     /// Experimental Vulkan copy for compatible native atomic DRM Takeover sessions.
     pub display_drm_gpu_blit: bool,
+    /// display-drm-scanout (2026-12-12): iOS's own surfaces imported as KMS framebuffers and shown with no copy (DRM
+    /// Takeover, native size, atomic KMS); the flush is answered when its frame is on the panel (display.rs
+    /// `drm_scanout`). Off: the CPU copy of each frame, as before.
+    pub display_drm_scanout: bool,
     /// display-present (ahb, 2026-11-25): the helper posts its frames in write-only AHardwareBuffers on a child of the
     /// layer (oneios-display xhd::present, ported from YumikoHayamato/OneiOS cdb297bbf: no CPU cache maintenance of the
     /// whole buffer at each lock and post); window: through the layer's window, as before
@@ -1471,6 +1476,7 @@ impl Config {
             display_present_ahb: true,
             display_ack_send: false,
             display_drm_gpu_blit: false,
+            display_drm_scanout: false,
             decoder: Decoder::Auto,
             decoder_codecs: oneencoder::switches::ALL_CODECS,
             gpu_blob_entries: GPU_BLOB_ENTRIES,
@@ -1779,6 +1785,7 @@ impl Config {
                 })?
             }
             "display-drm-gpu-blit" => self.display_drm_gpu_blit = flag(value)?,
+            "display-drm-scanout" => self.display_drm_scanout = flag(value)?,
             "display-ack" => {
                 self.display_ack_send = named(match value {
                     "send" => Some(true),
@@ -2176,6 +2183,7 @@ impl Config {
         take!(self, image, "display-present", display_present_ahb);
         take!(self, image, "display-ack", display_ack_send);
         take!(self, image, "display-drm-gpu-blit", display_drm_gpu_blit);
+        take!(self, image, "display-drm-scanout", display_drm_scanout);
         if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
             self.display_ack_send = device.display_ack_send;
         }
@@ -2194,6 +2202,12 @@ impl Config {
                 && device.given("display-drm-gpu-blit")
             {
                 self.display_drm_gpu_blit = device.display_drm_gpu_blit;
+            }
+            if !self.given("display-drm-scanout")
+                && !image.given("display-drm-scanout")
+                && device.given("display-drm-scanout")
+            {
+                self.display_drm_scanout = device.display_drm_scanout;
             }
         }
         take!(self, image, "gpu-off-level", gpu_off_level);
@@ -3010,6 +3024,7 @@ impl Config {
             | "thermal-cap-uclamp-max"
             | "display-ack"
             | "display-drm-gpu-blit"
+            | "display-drm-scanout"
             | "gpu-kgsl-ui-rb"
             | "gpu-anim-hold-ms"
             | "s26-gpu-refresh-budget"
@@ -3145,6 +3160,7 @@ fn device_key(key: &str) -> bool {
             | "thermal-cap-uclamp-max"
             | "display-ack"
             | "display-drm-gpu-blit"
+            | "display-drm-scanout"
             | "gpu-kgsl-ui-rb"
             | "gpu-anim-hold-ms"
             | "s26-gpu-refresh-budget"
@@ -3855,6 +3871,7 @@ impl Config {
             "display-hz" => self.display_hz.as_str().to_string(),
             "display-post" => (if self.display_post_serial { "serial" } else { "apart" }).to_string(),
             "display-drm-gpu-blit" => on(self.display_drm_gpu_blit),
+            "display-drm-scanout" => on(self.display_drm_scanout),
             "display-ack" => (if self.display_ack_send { "send" } else { "done" }).to_string(),
             "display-present" => (if self.display_present_ahb { "ahb" } else { "window" }).to_string(),
             "decoder" => self.decoder.as_str().to_string(),
