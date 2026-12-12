@@ -2420,6 +2420,11 @@ logs `out/boot13-ytmusic-{xnuhost,ioslog}.log`; host-tested only, awaiting boot1
    `TU_DARWIN_BO_CACHE_MB=32`, and `TU_DARWIN_BO_CACHE_SMALL_MB=8` (reclaimed after 30 s idle by
    `tu_darwin_bo_cache_trim_idle`). (**S24 Ultra default change: requires boot14 A/B verification before any tagged
    release.**)
+   `cameracaptured` (2026-12-12) gets `iconservicesagent`'s budget (`BLOCK_MIB=2`, `FREE_RESERVE_MS=300`, `IDLE_MS=100`,
+   `IDLE_MAX_MIB=4`, `TU_DARWIN_BO_CACHE_MB=4`, `TU_DARWIN_BO_CACHE_SMALL_MB=2`): its ShaderPreloader reached 183 MB
+   against the stock `InactiveHard 150 MB` with 35-47 MiB of GPU blobs, and jetsam killed it every 22-27 s while launchd
+   relaunched it at once (110-130% of a guest CPU each). The image-side floor is `daemons.toml`'s `[[jetsam]]`
+   (docs/userland.md, "Jetsam limits"). Built; not yet booted.
 4. **Hardware decoder & `WebKit.WebContent` faults verified from `boot13`:** `ONEIOS CODEC` registered cleanly
    (`H264, HEVC, VP9, AV1`), `WebKit.GPU[433]` opened it without sandbox denials (`'decs'` / `'dcap'`, 0 errors), and
    YouTube Music played audio-only Opus after detaching a 20 s `vp09` preview element before decoding frames (no video
