@@ -702,6 +702,17 @@ pub fn main() -> i32 {
     // The switches (docs/switches.md): one line with each one's value, and each set where it acts, once, before any
     // device or bridge starts.
     logi!("{}", config.switches_line());
+    logi!(
+        "performance switches: display={} display-drm-gpu-blit={} gpu-level={} gpu-anim-hold-ms={} \
+         ram-session-reserve-mib={} thermal-cap-dwell-ms={} thermal-cap-uclamp-max={}",
+        config.display,
+        u8::from(config.display_drm_gpu_blit),
+        config.gpu_level,
+        config.gpu_anim_hold_ms,
+        config.ram_session_reserve >> 20,
+        config.thermal_cap_dwell_ms,
+        config.thermal_cap_uclamp_max.map_or_else(|| "off".to_owned(), |n| n.to_string()),
+    );
     set_switches(&config);
     // virtio's health lines (docs/booter.md 2.9b)
     xh_core::virtio::set_log(true);

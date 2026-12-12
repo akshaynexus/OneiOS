@@ -2444,8 +2444,11 @@ when a value touches letters or underscores, and redacts the report draft before
 For explicit sharing choices, use `history_scope: "latest"` for the current session and its live diagnostics,
 or `history_scope: "all"` for all retained xnuhost logs within the limits. An
 explicit `include: ["logs/xnuhost-<epoch>.log"]` shares only the selected historical runtime log, without
-current-session diagnostics or config. `include_metrics: false` excludes extracted telemetry and config;
-redacted diagnostic logs can still contain their original timing and temperature lines. Binary members are
+current-session diagnostics or config. Each session in a redacted ZIP gets a `summary.txt` entry with its
+recorded runtime version and safe performance switches. Older logs only show switches they already
+recorded; no current settings are substituted. `include_metrics: false` excludes structured telemetry and
+the current config; the diagnostics still include their own startup settings and original timing and
+temperature lines. Binary members are
 omitted whenever redaction is requested, including for local file sharing.
 
 ```sh
