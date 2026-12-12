@@ -2221,6 +2221,14 @@ while [ $n -lt 150 ] && [ ! -s "$SESSION/xnuhost.pid" ]; do
     sleep 0.2; n=$((n + 1))
 done
 XP=$(cat "$SESSION/xnuhost.pid" 2>/dev/null)
+# xnuhost up to 0.1.83 rewrote its pid file in place (truncate, then write): read in that window it
+# is empty (the phone, 2026-12-12 15:09:21: "did not start after 0 s (pid '')" stopped a healthy session). Read
+# again for up to 1 s before calling the start failed.
+r=0
+while [ -z "$XP" ] && [ $r -lt 5 ]; do
+    sleep 0.2; r=$((r + 1))
+    XP=$(cat "$SESSION/xnuhost.pid" 2>/dev/null)
+done
 XNS=$(readlink "/proc/$XP/ns/mnt" 2>/dev/null)
 if [ -z "$XP" ] || [ -z "$XNS" ] || [ "$XNS" = "$INIT_NS" ]; then
     echo "!!! xnuhost did not start after $((n / 5)) s (pid '${XP}', namespace '${XNS}'); the last lines of $SESSION/xnuhost.log: $(tail -n 6 "$SESSION/xnuhost.log" | tr '\n' '|')"

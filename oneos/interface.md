@@ -171,7 +171,9 @@ SELinux stays as One UI had it, usually Enforcing), detached, in a **new mount n
 - **Who waits for it (the OneOS app after 0.5.80, fork branch `fix/xnuhost-end-record`, 2026-11-23).** The switch's inner
   shell (`oneios_switch.sh --inner`) starts xnuhost in the foreground and waits for it: a shell of its own writes its
   pid to `/data/session/xnuhost.pid` and `exec`s xnuhost, so that file holds xnuhost's own pid as before (xnuhost
-  writes it again itself). xnuhost's parent is the inner shell, not init. Started in the foreground, xnuhost gets
+  writes it again itself: since 2026-12-12 only when it differs, through `xnuhost.pid.tmp` and a rename, because an in-place
+  rewrite could be read empty and the switch then stopped a healthy session; the switch also reads an empty pid file
+  again for up to 1 s). xnuhost's parent is the inner shell, not init. Started in the foreground, xnuhost gets
   SIGINT and SIGQUIT at their default (a shell without job control starts a `&` command with both ignored). When
   xnuhost ends, the shell writes `oneios inner: DATE TIME xnuhost PID ended: exit N` or `... ended: killed by signal S
   (NAME)` (a wait status of 128 + S) to the log, and `pid PID exit N` or `pid PID signal S` to
