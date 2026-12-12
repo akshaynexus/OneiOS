@@ -19,11 +19,13 @@
 //! attempts at the configured cadence even if the hub delivers more samples.
 
 mod motion_handoff;
+mod motion_source;
 pub mod pb;
 pub mod qrtr;
 mod raw_motion;
 pub mod sns;
 pub use motion_handoff::{MotionChannels, MotionHandoff};
+pub use motion_source::MotionSource;
 pub use raw_motion::{MotionSampleTime, RawMotionAxes, RawMotionFn, RawMotionSample};
 
 #[cfg(test)]
@@ -499,12 +501,18 @@ pub fn list(
     Ok((service, out))
 }
 
-/// The running hub, for [`display`].
-static ACTIVE: Mutex<Option<Weak<Hub>>> = Mutex::new(None);
+struct ActiveHub {
+    hub: Weak<Hub>,
+    follows_hosted_display: bool,
+}
+
+/// One worker per process. The native source controls its own activation.
+static ACTIVE: Mutex<Option<ActiveHub>> = Mutex::new(None);
 
 /// iOS's display went on or off (the bridge device's power message): streams stop while it is off.
 pub fn display(on: bool) {
-    let hub = lock(&ACTIVE).as_ref().and_then(Weak::upgrade);
+    let hub =
+        lock(&ACTIVE).as_ref().filter(|active| active.follows_hosted_display).and_then(|active| active.hub.upgrade());
     if let Some(h) = hub {
         h.set_active(on);
     }
@@ -676,13 +684,18 @@ impl Hub {
         if thread.is_some() || self.stop.load(Relaxed) {
             return false;
         }
+        let mut active = lock(&ACTIVE);
+        if active.as_ref().is_some_and(|owner| owner.hub.strong_count() != 0) {
+            return false;
+        }
+        let follows_hosted_display = raw_motion.is_none();
         let me = Arc::clone(self);
         let Ok(handle) = xh_core::thread::spawn("sensors", move || me.worker(listeners, raw_motion)) else {
             br_error!("sensors: the hub's thread did not start: nothing is streamed");
             return false;
         };
         *thread = Some(handle);
-        *lock(&ACTIVE) = Some(Arc::downgrade(self));
+        *active = Some(ActiveHub { hub: Arc::downgrade(self), follows_hosted_display });
         true
     }
 
@@ -710,7 +723,10 @@ impl Hub {
         for s in lock(&self.sensors).iter_mut() {
             s.stop(&service);
         }
-        *lock(&ACTIVE) = None;
+        let mut active = lock(&ACTIVE);
+        if active.as_ref().is_some_and(|owner| std::ptr::eq(owner.hub.as_ptr(), self)) {
+            *active = None;
+        }
     }
 
     fn rate(&self, sensor: &Sensor) -> f32 {

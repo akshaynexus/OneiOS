@@ -10,3 +10,4 @@ workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
+onebridges.workspace = true

@@ -12,7 +12,6 @@ pub enum Error {
     InsufficientHeadroom,
     ReadbackMismatch,
     ChildNotEmpty,
-    WiredSetIncomplete,
 }
 
 fn bytes(value: &str) -> Result<u64, Error> {
@@ -93,28 +92,35 @@ pub struct Evidence<'a> {
     pub swap_accounting: bool,
 }
 
-/// All sizes must be multiples of the host page size. Use the existing
-/// configured recovery reserve; this policy never replaces it with a default.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryLimit {
+    /// Allow all of the capacity left after keeping the configured allowances.
+    Maximum,
+    /// An explicitly configured child limit. Admission fails if it cannot fit.
+    Exact(u64),
+}
+
+/// All sizes must be multiples of the host page size. The supervisor must
+/// supply the configured recovery reserve and account for future host charges
+/// outside the child's cgroup.
 #[derive(Clone, Copy, Debug)]
 pub struct Request {
     pub page_size: u64,
-    pub requested_max: u64,
-    pub minimum_high: u64,
+    pub limit: MemoryLimit,
+    pub minimum: u64,
     pub recovery_reserve: u64,
-    /// Working set to protect through memory.min, within the calculated high limit.
-    pub working_set: u64,
-    /// Memory that the bootstrap must prefault and lock before handing off to the guest.
-    pub wired_bytes: u64,
-    /// Leave this gap between memory.high and memory.max for reclaim.
+    /// Future charges outside the child, including OneiOS host services as applicable.
+    /// Omit memory already charged when the capacity snapshot was taken.
+    pub host_overhead: u64,
+    /// Start guest reclaim this far below the hard ceiling.
+    /// This does not reduce the available memory.
     pub pressure_margin: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Plan {
-    min: u64,
-    high: u64,
+    reclaim_at: u64,
     max: u64,
-    wired_bytes: u64,
     recovery_reserve: u64,
 }
 
@@ -152,11 +158,11 @@ fn populated(events: &str) -> Result<bool, Error> {
 
 impl Plan {
     pub fn memory_min(self) -> u64 {
-        self.min
+        0
     }
 
-    pub fn memory_high(self) -> u64 {
-        self.high
+    pub fn memory_high(self) -> Limit {
+        Limit::Max
     }
     pub fn memory_max(self) -> u64 {
         self.max
@@ -165,8 +171,8 @@ impl Plan {
         0
     }
 
-    pub fn wired_bytes(self) -> u64 {
-        self.wired_bytes
+    pub fn reclaim_threshold(self) -> u64 {
+        self.reclaim_at
     }
 
     /// Verify the limits on a fresh child before admitting the bootstrap. A
@@ -174,8 +180,8 @@ impl Plan {
     /// Exclusive ownership is required through bootstrap attachment because
     /// cgroup files are read separately.
     pub fn validate_empty_child(self, child: ChildReadback<'_>) -> Result<(), Error> {
-        if Limit::parse(child.memory_min)? != Limit::Bytes(self.min)
-            || Limit::parse(child.memory_high)? != Limit::Bytes(self.high)
+        if Limit::parse(child.memory_min)? != Limit::Bytes(self.memory_min())
+            || Limit::parse(child.memory_high)? != self.memory_high()
             || Limit::parse(child.memory_max)? != Limit::Bytes(self.max)
             || Limit::parse(child.memory_swap_max)? != Limit::Bytes(self.swap_max())
             || bytes(child.memory_swap_current)? != 0
@@ -187,20 +193,10 @@ impl Plan {
         }
         Ok(())
     }
-
-    /// Count only distinct bytes successfully prefaulted and locked by the
-    /// bootstrap. A requested length or an MLOCK_ONFAULT registration cannot
-    /// establish this. The supervisor keeps the guest blocked until this passes.
-    pub fn validate_wired_set(self, prefaulted_and_locked: u64) -> Result<(), Error> {
-        if prefaulted_and_locked != self.wired_bytes {
-            return Err(Error::WiredSetIncomplete);
-        }
-        Ok(())
-    }
 }
 
 /// Budget an initially empty child from a fresh host and complete ancestor
-/// snapshot. The returned values are a ceiling, not an allocation/reservation.
+/// snapshot. Linux charges pages as the session's tasks and drivers use them.
 pub fn plan(request: Request, evidence: Evidence<'_>) -> Result<Plan, Error> {
     if !evidence.memory_enabled_for_child || !evidence.swap_accounting {
         return Err(Error::MissingController);
@@ -208,21 +204,15 @@ pub fn plan(request: Request, evidence: Evidence<'_>) -> Result<Plan, Error> {
     let ancestors = evidence.complete_ancestors.ok_or(Error::MissingAncestorSnapshot)?;
     let page = request.page_size;
     if !page.is_power_of_two()
-        || [
-            request.requested_max,
-            request.minimum_high,
-            request.recovery_reserve,
-            request.working_set,
-            request.pressure_margin,
-        ]
-        .into_iter()
-        .any(|value| value == 0 || value % page != 0)
-        || !request.wired_bytes.is_multiple_of(page)
-        || request.wired_bytes > request.working_set
+        || [request.minimum, request.recovery_reserve, request.pressure_margin]
+            .into_iter()
+            .any(|value| value == 0 || value % page != 0)
+        || !request.host_overhead.is_multiple_of(page)
+        || matches!(request.limit, MemoryLimit::Exact(size) if size < request.minimum || !size.is_multiple_of(page))
     {
         return Err(Error::InvalidValue);
     }
-    let mut capacity = evidence.host.0;
+    let mut capacity = evidence.host.0.checked_sub(request.recovery_reserve).ok_or(Error::InsufficientHeadroom)?;
     for ancestor in ancestors {
         for limit in [ancestor.max, ancestor.high] {
             if let Limit::Bytes(limit) = limit {
@@ -231,19 +221,16 @@ pub fn plan(request: Request, evidence: Evidence<'_>) -> Result<Plan, Error> {
             }
         }
     }
-    let budget = capacity.checked_sub(request.recovery_reserve).ok_or(Error::InsufficientHeadroom)?;
-    let max = request.requested_max.min(budget - budget % page);
-    let high = max.checked_sub(request.pressure_margin).ok_or(Error::InsufficientHeadroom)?;
-    if high < request.minimum_high.max(request.working_set) {
+    let budget = capacity.checked_sub(request.host_overhead).ok_or(Error::InsufficientHeadroom)?;
+    let available = budget - budget % page;
+    let max = match request.limit {
+        MemoryLimit::Maximum => available,
+        MemoryLimit::Exact(size) => size,
+    };
+    if max < request.minimum || max > available || max <= request.pressure_margin {
         return Err(Error::InsufficientHeadroom);
     }
-    Ok(Plan {
-        min: request.working_set,
-        high,
-        max,
-        wired_bytes: request.wired_bytes,
-        recovery_reserve: request.recovery_reserve,
-    })
+    Ok(Plan { max, reclaim_at: max - request.pressure_margin, recovery_reserve: request.recovery_reserve })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -272,7 +259,8 @@ pub struct Candidate {
     /// True only for a task whose membership was verified in this guest.
     pub in_guest: bool,
     pub protected: bool,
-    /// Best-effort estimate of private reclaimable bytes (not total RSS).
+    /// Best-effort estimate of private reclaimable charges outside the wired
+    /// pool, not total RSS or views of pool pages.
     pub private_bytes: u64,
 }
 
@@ -299,7 +287,7 @@ pub fn pressure(
     if swap_current != 0 || host.0 < plan.recovery_reserve || current >= plan.max {
         return Decision::ReturnToHost;
     }
-    if current < plan.high {
+    if current <= plan.reclaim_at {
         return Decision::WithinBudget;
     }
     candidates

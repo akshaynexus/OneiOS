@@ -4,6 +4,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod motion;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod supervisor;
 #[cfg(unix)]
 pub mod unix;

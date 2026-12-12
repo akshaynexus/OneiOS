@@ -1,30 +1,27 @@
 # Native guest memory policy
 
-The native supervisor supplies fresh `/proc/meminfo` data and the
-`memory.current`, `memory.high`, and `memory.max` values for the complete
-non-root ancestor chain. Admission budgets from the tightest limit and leaves
-the configured One UI recovery reserve. It rounds down to a host page and
-rejects a budget that cannot support the required working set and reclaim
-margin. The working set becomes the requested `memory.min`. The kernel can
-reduce effective protection when ancestor budgets are tighter.
+ikernel processes use normal Linux mappings. Linux charges pages to the session
+as they are used and reclaims them normally. The native session starts without
+a preallocated RAM pool or a protected minimum.
 
-Before letting the bootstrap attach, the supervisor applies the plan to an
-exclusive, empty child group, including `memory.swap.max=0`.
-`validate_empty_child` checks the configured limits, `cgroup.events`, and
-current memory and swap charges. Keep ownership through attachment because
-these reads do not constitute an atomic snapshot. The bootstrap must enter the
-group before allocating guest memory. It must prefault and successfully lock
-the required wired ranges before handing control to guest code.
-`validate_wired_set` checks the distinct bytes actually wired.
+The supervisor reads fresh `MemAvailable` and the limits and current charges
+of the complete non-root cgroup ancestry. Maximum mode permits the tightest
+available capacity after keeping the configured One UI reserve and future
+host-service overhead. An explicit aligned child ceiling is accepted exactly
+when it fits. The kernel's hard ceiling is `memory.max`. The lower reclaim
+threshold is advisory and carries no separate kernel throttle.
 
-During a session, `pressure` uses fresh memory and swap charges together with
-host `MemAvailable`. Any guest swap use or loss of recovery headroom requests
-return to One UI. Above `memory.high` it can suggest one suspended or
-background guest app for reclaim. Revalidate its process birth identity and
-guest membership before acting and take a fresh pressure sample before
-choosing again.
+Before giving the bootstrap control, the supervisor sets `memory.swap.max=0`
+on an exclusive child cgroup, verifies all limit readbacks and checks that
+the child has no occupants or stale memory and swap charges. Guest processes
+must join before allocating guest memory. Verify zero swap, memory accounting,
+effective CPU affinity, and a normal and failed return on the phone.
 
-The policy does not write cgroup files, prefault or lock pages, or act on a
-reclaim decision. Those operations belong to the supervisor and bootstrap. The
-crate is standalone, and the no-swap and wiring behavior has fixture coverage
-only. Run `cargo test --offline` in this directory.
+During a session, the policy requests orderly return if memory usage reaches
+the hard ceiling, the guest has swap charges, or the host loses its recovery
+reserve. Earlier pressure can suggest reclaiming one suspended or background
+app. Revalidate birth identity and guest membership before acting, then
+observe pressure again before choosing another task.
+
+This crate computes policy and validates evidence. It writes no cgroup files
+and sends no process signals. Run `cargo test --locked --offline` here.

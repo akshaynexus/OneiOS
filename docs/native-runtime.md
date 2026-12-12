@@ -83,16 +83,21 @@ Measure the hosted path on 24A446 under matched conditions before comparing it
 with the native boot. No staged image or benchmark threshold changes follow
 from these historical numbers.
 
-## First bridge to reuse
+## Graphics first and the motion bridge
 
-Start with Qualcomm motion when the platform supports it. The existing
-`runtime/bridges/sensors` collection is independent of XNU; the current
-`xnuhost` delivery into virtio input is not. Put the adapter on the driver
-service side and use a private, bounded transport with one producer per feed.
-Test units, pause and resume, and backpressure. Leave Android's sensor provider
-available for data the SSC bridge does not supply; never treat a raw sample as
-fused orientation or confuse the sensor clock with the host monotonic clock.
-The first boot gate still comes before granting any new hardware access.
+After a confined launchd boot, prioritize backboardd and SpringBoard with
+GPU-accelerated composition, touch and display presentation. Compare the
+existing Metal capabilities on Adreno 750 and target sustained confirmed
+presentations at native 1440×3120 and 120 Hz. Record intervals against the
+8.33 ms refresh period, missed refreshes, and the p95 and p99 frame times
+during sustained motion. A compositor flush or panel mode alone cannot
+establish graphical parity. Bring up other hardware services after this path.
+
+The Qualcomm motion adapter owns the SSC source and drains one latest
+sample per channel over a private stream. The GPL engine has a matching
+snapshot client. Each frame preserves the physical units and the clock
+domain. The host sensor worker stays independent of protocol I/O, and
+hosted XNU continues to use its virtio input adapter.
 
 ## Supervisor wire boundary
 
@@ -112,23 +117,23 @@ with the OneiOS switch integration.
 ## Validation status
 
 The upstream gitlink remains the pinned C++ reference. There are 18 host
-tests for the lifecycle and child supervisor, nine for memory admission and
-pressure, and three for display layout and buffer retirement. Android ARM64
-compile checks passed for all three. The app and release entry points still
+tests for the lifecycle and child supervisor, three for motion transport,
+nine for memory admission and pressure, and three for display layout and
+buffer retirement. Android ARM64 compile checks passed. The app and release entry points still
 use hosted XNU. Native phone boot, driver parity, performance and recovery
 are unverified.
 
 ## Maintainer handoff
 
 The memory and display crates under `runtime/native/` are standalone. The
-memory crate computes cgroup limits, checks no-swap and wired memory evidence,
+memory crate computes cgroup limits, checks the no-swap policy,
 and requests return when recovery headroom is lost. The display crate
 distinguishes confirmed presentation from ignored completion events and
 only retires a buffer after confirmed replacement. Live cgroup and DRM
 integration remain open.
 
-The motion path now exposes raw SSC samples and a bounded, nonblocking
-handoff queue. Its native provider and wire codec are not implemented.
+The motion provider and wire format are host-tested. Connection ownership
+in the session launcher and iOS-visible motion services remain open.
 The separate GPL draft provides offline loading, synthetic mapping tests,
 and early Mach IPC code. It does not launch iOS. The next gate is a
 protected Android ARM64 runner and a verified `launchd` boot on 24A446;
@@ -146,7 +151,7 @@ available for differential tests.
 |---|---|---|
 | Guest startup | Checked Mach-O and dyld plans, synthetic mapping tests, commpage payloads, and ARM64 register ABI | Confined Android ARM64 loader with live mappings, shared cache, signature and policy enforcement, then the first `launchd` on 24A446 |
 | Mach and BSD | Message layouts, process-local port rights, bounded inline FIFO delivery, and a memfd arena tested between processes | Move queues and port objects into the arena, add cross-process notification, rights transfer and MIG, then implement BSD, VM, threads, signals and kevent for the daemons that launchd starts |
-| Supervisor and memory | Bounded lifecycle and direct-child supervision, with tested memory admission | Set up the session's cgroup and verify no-swap policy and One UI reserve before starting the guest. Reap descendants on return and add live jetsam and pressure accounting |
+| Supervisor and memory | Direct-child supervision and maximum-capacity no-swap admission | Attach the bootstrap before guest allocation, preserve the measured return reserve, reap descendants and add live jetsam |
 | IOKit and hardware | Existing hosted bridges and native raw-motion samples | Publish services over a bounded interface that leaves Android file descriptors with their owning bridge. Start with motion, then verify touch, pen, audio, Wi-Fi, Bluetooth, camera, cellular, haptics, sensors, battery, brightness, thermal, AWDL, keystore and encoder |
 | GPU and display | Existing Metal backend and tested native frame ownership model | Carry frame and fence lifetime across the native boundary. Test direct 1440×3120 scanout at 120 Hz using confirmed KMS completions and account for copied bytes |
 | Phone acceptance | Historical 24B156 app benchmark | Matched hosted/native 24A446 runs on SM-S928B. Measure launches, frame pacing, case and SoC temperatures, Wi-Fi throughput and a normal and failed guest's return to One UI |
@@ -171,13 +176,22 @@ The comparisons below describe implementation paths.
 | Display | `kernel/display_link.h` hands AHardwareBuffers to an Android layer with acquire and release fences. | Preserve the OneiOS DRM takeover. Export, import and test the actual IOSurface's format, pitch, modifier and fences. Retire buffers only after a confirmed replacement or disable. Keep the existing safe copy path available while measuring confirmed KMS flips and copy bytes. |
 | Wi-Fi and other hardware | `bsd_net.cpp` uses Android sockets. `bsd_if.cpp` exposes `en0` from Android network data. The Android app supplies panel and device services via `hostlink.cpp`. | Port Darwin sockets, interface addresses, routing, DNS and poll semantics. Keep the existing Wi-Fi bridge for wifid control and AWDL. Reuse OneiOS hardware bridges and add the IOKit service contracts for the guest daemons. Validate every service against the existing phone baseline. |
 
-In the recorded hosted session the guest held 5,120 MiB, with a configured
-2,048 MiB recovery reserve and separate runtime allowances. The native model
-can remove the fixed guest RAM arena and let iOS allocate within the measured
-session budget. The usable total still depends on free memory, cgroup
-headroom, wired allocations and GPU usage. The S24 case-temperature CPU cap
-also remains in force. Success means more work completed per unit of CPU and
-memory under the same thermal limits.
+OneOS starts its Android GSI in a private mount namespace, pivots to the
+guest root, and execs the guest zygote on the running Samsung kernel.
+The GSI gets Linux process scheduling and Linux memory directly. It uses
+the vendor graphics driver through Android's existing hardware stack.
+The GSI launch path has no guest RAM image or vCPUs.
+
+In the recorded hosted session the phone reported 11,084 MiB of Linux
+MemTotal. Xnuhost held 5,120 MiB after deducting the configured 2,048 MiB
+recovery reserve and hosted runtime allowances. The native design removes
+the hosted vCPU and guest-physical mapping overhead. It uses all eight
+cores subject to existing thermal controls. Native iOS processes use Linux
+mappings as the GSI does. The native session sets its no-swap policy through
+the child cgroup and lets Linux allocate and reclaim pages normally.
+Maximum mode permits the largest usable budget after measured host needs
+and return headroom, without preallocating RAM or setting a protected
+minimum. Live cgroup and guest VM integration remain open.
 
 Retiring xnuhost requires equivalent guest behavior as well as faster call
 and memory paths. Boot the same 24A446 image to launchd, compare daemon and

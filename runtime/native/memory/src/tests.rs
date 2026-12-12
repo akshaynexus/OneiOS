@@ -10,11 +10,10 @@ const EVENTS_EMPTY: &str = "populated 0\nfrozen 0\n";
 fn request() -> Request {
     Request {
         page_size: PAGE,
-        requested_max: 8 * GIB,
-        minimum_high: GIB,
+        limit: MemoryLimit::Maximum,
+        minimum: GIB,
         recovery_reserve: 2 * GIB,
-        working_set: GIB,
-        wired_bytes: GIB / 4,
+        host_overhead: GIB / 2,
         pressure_margin: GIB / 2,
     }
 }
@@ -49,9 +48,10 @@ fn host_meminfo_uses_unique_available_ram_and_ignores_swap() {
 fn budget_retains_the_reserve_and_rounds_down_to_a_page() {
     let host = HostAvailable::parse_meminfo("MemTotal: 12582912 kB\nMemAvailable: 8388611 kB\n").unwrap();
     let plan = plan(request(), Evidence { host, ..evidence(&[]) }).unwrap();
-    assert_eq!(plan.memory_min(), GIB);
-    assert_eq!(plan.memory_high(), 5 * GIB + GIB / 2);
-    assert_eq!(plan.memory_max(), 6 * GIB);
+    assert_eq!(plan.memory_min(), 0);
+    assert_eq!(plan.reclaim_threshold(), 5 * GIB);
+    assert_eq!(plan.memory_max(), 5 * GIB + GIB / 2);
+    assert_eq!(plan.memory_max() + request().host_overhead + request().recovery_reserve, 8 * GIB);
     assert_eq!(plan.swap_max(), 0);
 }
 
@@ -61,8 +61,8 @@ fn most_restrictive_ancestor_high_or_max_bounds_the_budget() {
     let max = Ancestor::parse("2147483648\n", "max\n", "7516192768\n").unwrap();
     for ancestors in [&[high][..], &[max], &[high, max]] {
         let plan = plan(request(), evidence(ancestors)).unwrap();
-        assert_eq!(plan.memory_max(), 3 * GIB);
-        assert_eq!(plan.memory_high(), 2 * GIB + GIB / 2);
+        assert_eq!(plan.memory_max(), 4 * GIB + GIB / 2);
+        assert_eq!(plan.reclaim_threshold(), 4 * GIB);
     }
 }
 
@@ -70,8 +70,8 @@ fn most_restrictive_ancestor_high_or_max_bounds_the_budget() {
 fn admission_refuses_insufficient_capacity_and_missing_controller_evidence() {
     let over_high = Ancestor::parse("1073741825\n", "1073741824\n", "max\n").unwrap();
     assert_eq!(plan(request(), evidence(&[over_high])), Err(Error::InsufficientHeadroom));
-    let request_with_large_working_set = Request { working_set: 6 * GIB, ..request() };
-    assert_eq!(plan(request_with_large_working_set, evidence(&[])), Err(Error::InsufficientHeadroom));
+    let request_with_large_minimum = Request { minimum: 6 * GIB, ..request() };
+    assert_eq!(plan(request_with_large_minimum, evidence(&[])), Err(Error::InsufficientHeadroom));
     for evidence in [
         Evidence { swap_accounting: false, ..evidence(&[]) },
         Evidence { memory_enabled_for_child: false, ..evidence(&[]) },
@@ -85,22 +85,34 @@ fn admission_refuses_insufficient_capacity_and_missing_controller_evidence() {
 }
 
 #[test]
-fn admission_refuses_impossible_lock_targets_and_unaligned_values() {
+fn admission_refuses_impossible_limits_and_unaligned_values() {
     for invalid in [
         Request { page_size: 0, ..request() },
         Request { recovery_reserve: 2 * GIB + 1, ..request() },
-        Request { wired_bytes: PAGE + 1, ..request() },
-        Request { wired_bytes: GIB + PAGE, ..request() },
+        Request { limit: MemoryLimit::Exact(GIB + 1), ..request() },
+        Request { limit: MemoryLimit::Exact(GIB - PAGE), ..request() },
+        Request { host_overhead: 1, ..request() },
     ] {
         assert_eq!(plan(invalid, evidence(&[])), Err(Error::InvalidValue));
     }
 }
 
+#[test]
+fn explicit_limit_neither_grows_nor_shrinks() {
+    let plan_for_limit = |limit| plan(Request { limit: MemoryLimit::Exact(limit), ..request() }, evidence(&[]));
+    let explicit = 2 * GIB;
+    let fixed = plan_for_limit(explicit).unwrap();
+    assert_eq!(fixed.memory_max(), explicit);
+    let maximum = plan(request(), evidence(&[])).unwrap().memory_max();
+    assert_eq!(plan_for_limit(maximum).unwrap().memory_max(), maximum);
+    assert_eq!(plan_for_limit(maximum + PAGE), Err(Error::InsufficientHeadroom));
+}
+
 fn readback() -> ChildReadback<'static> {
     ChildReadback {
-        memory_min: "1073741824\n",
-        memory_high: "5905580032\n",
-        memory_max: "6442450944\n",
+        memory_min: "0\n",
+        memory_high: "max\n",
+        memory_max: "5905580032\n",
         memory_current: "0\n",
         memory_swap_max: "0\n",
         memory_swap_current: "0\n",
@@ -115,8 +127,8 @@ fn admission_verifies_child_controls_and_empty_state() {
     for mismatch in [
         ChildReadback { memory_swap_max: "max\n", ..readback() },
         ChildReadback { memory_swap_current: "4096\n", ..readback() },
-        ChildReadback { memory_min: "0\n", ..readback() },
-        ChildReadback { memory_high: "max\n", ..readback() },
+        ChildReadback { memory_min: "4096\n", ..readback() },
+        ChildReadback { memory_high: "5368709120\n", ..readback() },
         ChildReadback { memory_max: "max\n", ..readback() },
     ] {
         assert_eq!(plan.validate_empty_child(mismatch), Err(Error::ReadbackMismatch));
@@ -132,16 +144,6 @@ fn admission_verifies_child_controls_and_empty_state() {
     }
 }
 
-#[test]
-fn bootstrap_must_establish_the_entire_wired_set() {
-    let request = request();
-    let plan = plan(request, evidence(&[])).unwrap();
-    assert_eq!(plan.wired_bytes(), request.wired_bytes);
-    assert_eq!(plan.validate_wired_set(request.wired_bytes), Ok(()));
-    assert_eq!(plan.validate_wired_set(request.wired_bytes - PAGE), Err(Error::WiredSetIncomplete));
-    assert_eq!(plan.validate_wired_set(request.wired_bytes + PAGE), Err(Error::WiredSetIncomplete));
-}
-
 fn candidate(pid: u32, kind: TaskKind, private_bytes: u64) -> Candidate {
     Candidate { id: TaskId { pid, start_ticks: 100 }, kind, in_guest: true, protected: false, private_bytes }
 }
@@ -150,9 +152,9 @@ fn candidate(pid: u32, kind: TaskKind, private_bytes: u64) -> Candidate {
 fn pressure_requests_return_when_the_host_reserve_or_no_swap_rule_is_breached() {
     let plan = plan(request(), evidence(&[])).unwrap();
     let host = HostAvailable(request().recovery_reserve);
-    assert_eq!(pressure(plan, plan.min, 0, host, &[]), Decision::WithinBudget);
-    assert_eq!(pressure(plan, plan.min, 1, host, &[]), Decision::ReturnToHost);
-    assert_eq!(pressure(plan, plan.min, 0, HostAvailable(host.0 - 1), &[]), Decision::ReturnToHost);
+    assert_eq!(pressure(plan, plan.reclaim_at, 0, host, &[]), Decision::WithinBudget);
+    assert_eq!(pressure(plan, plan.reclaim_at, 1, host, &[]), Decision::ReturnToHost);
+    assert_eq!(pressure(plan, plan.reclaim_at, 0, HostAvailable(host.0 - 1), &[]), Decision::ReturnToHost);
     assert_eq!(pressure(plan, plan.max, 0, host, &[]), Decision::ReturnToHost);
 }
 
@@ -175,7 +177,7 @@ fn pressure_prefers_suspended_apps_and_excludes_host_or_protected_tasks() {
         candidate(49, TaskKind::Suspended, 0),
         Candidate { id: TaskId { pid: 50, start_ticks: 0 }, ..candidate(50, TaskKind::Suspended, GIB) },
     ];
-    assert_eq!(pressure(plan, plan.high, 0, host, &excluded), Decision::NoEligibleVictim);
-    assert_eq!(pressure(plan, plan.high, 0, host, &[a, b, small, background]), Decision::ReclaimOne(b.id));
-    assert_eq!(pressure(plan, plan.high - 1, 0, host, &[a]), Decision::WithinBudget);
+    assert_eq!(pressure(plan, plan.reclaim_at + PAGE, 0, host, &excluded), Decision::NoEligibleVictim);
+    assert_eq!(pressure(plan, plan.reclaim_at + PAGE, 0, host, &[a, b, small, background]), Decision::ReclaimOne(b.id));
+    assert_eq!(pressure(plan, plan.reclaim_at, 0, host, &[a]), Decision::WithinBudget);
 }

@@ -203,11 +203,14 @@ fused orientation, rotation quaternion, or gravity-subtracted acceleration. SSC 
 are tagged separately from host monotonic nanoseconds and unknown time. An adapter must
 not emit a host-clock timestamp from SSC ticks unless it has verified a clock conversion.
 
-This API adds no guest protocol, panel connection, runtime selection, or readiness claim.
-For an iDroid adapter, verify the exact pinned panel protocol and preserve the Android
-sensor source when SSC permissions or the expected feed are unavailable.
+The native host adapter can use `MotionSource::open` to discover only the three raw motion
+sensors and start the existing SSC worker. It honors the configured motion switch and rate.
+One worker owns the hub in a process. The adapter controls the native feed through
+`MotionSource::set_active` and drains it through `take_latest`. Dropping the source disconnects
+the queue and stops and joins the SSC worker. Hosted display events continue to govern the
+hosted feed. These APIs leave sensor fusion and fallback to the adapter.
 
-`MotionHandoff` is an optional in-process handoff for a future adapter. Its callback never
+`MotionHandoff` is the in-process bounded queue. Its callback never
 waits and retains at most one unread sample per channel. A producer that hits a busy drain
 drops that reading and counts it; replacing an unread sample also counts as missed. Drain
 the three slots, then write to the transport outside the lock. The handoff starts paused.
@@ -215,4 +218,6 @@ On pause, unread samples are discarded and a producer already in flight cannot c
 sample through a pause/resume transition. Disconnect clears the queue permanently; create
 a new handoff for a new connection. The transport owns batches already taken from the
 queue and must serialize its own sends with pause/disconnect, discarding any undelivered
-batch. This does not start or wire a device/runtime.
+batch. The lifecycle host test starts the real worker with an eventfd and a fake sensor list.
+It covers worker exclusivity, activation, discard on pause, and cleanup. Live QRTR behavior
+of the native source is unverified.
