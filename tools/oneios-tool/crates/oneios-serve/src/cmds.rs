@@ -142,6 +142,13 @@ pub static ALL: &[Spec] = &[
     Spec { name: "log-summary", heavy: false, pausable: false, steps: &[], run: log_summary },
     Spec { name: "log-bundle", heavy: false, pausable: false, steps: &[], run: log_bundle },
     Spec { name: "report-attest", heavy: false, pausable: false, steps: &[], run: report_attest },
+    Spec {
+        name: "telemetry-sessions",
+        heavy: false,
+        pausable: false,
+        steps: &[],
+        run: crate::telemetry_sessions::list,
+    },
     Spec { name: "cpu", heavy: false, pausable: false, steps: &[], run: cpu },
 ];
 
@@ -1539,15 +1546,33 @@ fn report_attest(rq: &Rq) -> Result<Done, Fail> {
     let sig = rq.req.str("challenge_sig")?;
     let expires_at = rq.req.str("challenge_expires")?;
     let diff = rq.req.u64("challenge_difficulty")?;
+    let performance_only = rq.req.opt_flag("performance_only")?.unwrap_or(false);
+    let include_metrics = rq.req.opt_flag("include_metrics")?.unwrap_or(true);
+    let selected = rq.req.opt_str("session_id")?;
+    let expected = rq.req.opt_str("session_fingerprint")?;
     rq.req.done()?;
+    if (!performance_only && (selected.is_some() || expected.is_some())) || (performance_only && !include_metrics) {
+        return Err(Fail::usage("session selection requires performance_only; performance_only requires metrics"));
+    }
+    let (telemetry, fingerprint) = if performance_only {
+        let (metrics, fingerprint) =
+            crate::telemetry_sessions::read(rq, selected.as_deref().unwrap_or("session"), expected.as_deref())?;
+        (Some(metrics), Some(fingerprint))
+    } else if include_metrics {
+        let session_path = format!("{}/session/xnuhost.log", rq.cx.stage.trim_end_matches('/'));
+        (
+            std::fs::read(&session_path).ok().map(|raw| {
+                let mut eng = oneios_log::redact::Engine::new();
+                let (clean, _, _) = eng.redact(&String::from_utf8_lossy(&raw));
+                oneios_log::telemetry::extract(&clean).to_json()
+            }),
+            None,
+        )
+    } else {
+        (None, None)
+    };
     let fp =
         oneios_log::attest::device_fp_for_stage(&rq.cx.stage).map_err(|e| Fail::failed(format!("device_fp: {e:#}")))?;
-    let session_path = format!("{}/session/xnuhost.log", rq.cx.stage.trim_end_matches('/'));
-    let telemetry = std::fs::read(&session_path).ok().map(|raw| {
-        let mut eng = oneios_log::redact::Engine::new();
-        let (clean, _, _) = eng.redact(&String::from_utf8_lossy(&raw));
-        oneios_log::telemetry::extract(&clean).to_json()
-    });
     let metrics_json = telemetry.as_ref().map(|m| serde_json::to_string(m).unwrap_or_default()).unwrap_or_default();
     let metrics_sha =
         if metrics_json.is_empty() { String::new() } else { oneios_log::attest::sha256_hex(metrics_json.as_bytes()) };
@@ -1555,6 +1580,9 @@ fn report_attest(rq: &Rq) -> Result<Done, Fail> {
     let att = oneios_log::attest::solve_pow(&ch, &fp, "", &metrics_sha)
         .map_err(|e| Fail::failed(format!("attest: {e:#}")))?;
     let mut done = Done::new("attested").f("attestation", att.to_json());
+    if let Some(fingerprint) = fingerprint {
+        done = done.f("fingerprint", fingerprint);
+    }
     if let Some(m) = telemetry {
         done = done.f("metrics", m).f("metrics_json", metrics_json);
     }
