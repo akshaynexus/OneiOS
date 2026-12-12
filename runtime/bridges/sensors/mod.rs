@@ -18,10 +18,12 @@
 //! change. The legacy path offers one guest motion frame per accelerometer sample. The coalesced path bounds
 //! attempts at the configured cadence even if the hub delivers more samples.
 
+mod motion_handoff;
 pub mod pb;
 pub mod qrtr;
 mod raw_motion;
 pub mod sns;
+pub use motion_handoff::{MotionChannels, MotionHandoff};
 pub use raw_motion::{MotionSampleTime, RawMotionAxes, RawMotionFn, RawMotionSample};
 
 #[cfg(test)]

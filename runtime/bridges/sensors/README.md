@@ -206,3 +206,13 @@ not emit a host-clock timestamp from SSC ticks unless it has verified a clock co
 This API adds no guest protocol, panel connection, runtime selection, or readiness claim.
 For an iDroid adapter, verify the exact pinned panel protocol and preserve the Android
 sensor source when SSC permissions or the expected feed are unavailable.
+
+`MotionHandoff` is an optional in-process handoff for a future adapter. Its callback never
+waits and retains at most one unread sample per channel. A producer that hits a busy drain
+drops that reading and counts it; replacing an unread sample also counts as missed. Drain
+the three slots, then write to the transport outside the lock. The handoff starts paused.
+On pause, unread samples are discarded and a producer already in flight cannot carry a
+sample through a pause/resume transition. Disconnect clears the queue permanently; create
+a new handoff for a new connection. The transport owns batches already taken from the
+queue and must serialize its own sends with pause/disconnect, discarding any undelivered
+batch. This does not start or wire a device/runtime.
