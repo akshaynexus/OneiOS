@@ -2113,6 +2113,25 @@ fn the_log_bundle_collects_redacts_and_packs() {
 }
 
 #[test]
+fn challenged_log_bundle_keeps_the_full_log() {
+    let b = Box::new("tracker-log-bundle");
+    b.put("stage/session/xnuhost.log", b"[    1.000] versions: runtime v0.1.81\n");
+    b.put("stage/session/ioslog.log", "active log line\n".repeat(1024).as_bytes());
+    let mut s = Serve::start(&b, &[]);
+    let ok = s.ask(json!({
+        "id": "tracker", "cmd": "log-bundle", "max_bytes": 16384,
+        "challenge_nonce": "test-nonce", "challenge_sig": "test-signature",
+        "challenge_expires": "2030-01-01T00:00:00Z", "challenge_difficulty": 0
+    }));
+    assert_eq!(ok["ev"], "ok", "{ok}");
+    assert!(ok["reductions"].is_null(), "{ok}");
+    assert_eq!(ok["files"][1]["bytes"], "active log line\n".len() * 1024, "{ok}");
+    assert_eq!(ok["attestation"]["bundle_sha256"], ok["sha256"], "{ok}");
+    assert!(ok["bytes"].as_u64().unwrap() <= 16384, "{ok}");
+    s.end(true);
+}
+
+#[test]
 fn the_runtime_check_refuses_a_file_of_apples() {
     let b = Box::new("package");
     b.put("stage/runtime/bin/xnuhost", b"\x7fELF not really");

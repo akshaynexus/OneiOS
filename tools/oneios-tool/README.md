@@ -2434,6 +2434,20 @@ over-cap refusal, the name-collision refusal, the DOS-time clamp) and serve's
 redaction counts, a refusal at `max_bytes: 10`); a CLI smoke run on a synthetic stage opened with the system
 `unzip`, identifiers gone, manifest and summary in place. The zip has not been through the app's reader yet.
 
+Tracker submissions use the same `log-bundle` request with all four challenge fields. They preserve all
+selected log text except identifier redaction, and use lossless DEFLATE. The combined source logs and
+compressed ZIP may each be up to 100,000,000 bytes. An optional lower `max_bytes` limits the ZIP, not its
+original logs. The tracker fully scans up to 128 MiB of unpacked text, allowing room for metadata and
+redaction placeholders. Unredactable logs are rejected explicitly rather than omitted. The redactor covers
+the tracker's 40-hex and Luhn digit checks even
+when a value touches letters or underscores, and redacts the report draft before packing.
+For explicit sharing choices, use `history_scope: "latest"` for the current session and its live diagnostics,
+or `history_scope: "all"` for all retained xnuhost logs within the limits. An
+explicit `include: ["logs/xnuhost-<epoch>.log"]` shares only the selected historical runtime log, without
+current-session diagnostics or config. `include_metrics: false` excludes extracted telemetry and config;
+redacted diagnostic logs can still contain their original timing and temperature lines. Binary members are
+omitted whenever redaction is requested, including for local file sharing.
+
 ```sh
 ONEIOS_LOG_DIR=<folder with *.log> tools/oneios-tool/tests/log/run.sh
 ```
