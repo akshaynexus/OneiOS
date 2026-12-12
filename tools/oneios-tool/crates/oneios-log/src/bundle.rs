@@ -305,6 +305,88 @@ pub struct Options<'a> {
     pub max_bytes: u64,
 }
 
+/// A compact comparison alongside explicitly selected raw logs. Read only startup
+/// records from the same log, never the phone's current configuration.
+fn session_switches(text: &str) -> String {
+    use std::collections::BTreeMap;
+
+    let mut version = "not recorded";
+    let mut switches = BTreeMap::new();
+    for line in text.lines().filter(|line| line.starts_with('[')) {
+        let Some((stamp, payload)) = line[1..].split_once("] ") else { continue };
+        if stamp.trim().parse::<f64>().is_err() {
+            continue;
+        }
+        let Some(host) = payload.strip_prefix("xnuhost I ") else { continue };
+        if host.starts_with("xnuhost: session ABI") {
+            version = "not recorded";
+            switches.clear();
+        } else if let Some(v) = host.strip_prefix("versions: runtime ").and_then(|v| v.split_whitespace().next()) {
+            let numeric = v.strip_prefix('v').unwrap_or(v);
+            let fields: Vec<_> = numeric.strip_suffix("-dev").unwrap_or(numeric).split('.').collect();
+            if fields.len() == 3
+                && fields.iter().all(|s| !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                version = v;
+            }
+        } else if let Some(words) = host
+            .strip_prefix("switches: ")
+            .and_then(|s| s.split_once(" (docs/switches.md)").map(|(words, _)| words))
+            .or_else(|| host.strip_prefix("performance switches: "))
+        {
+            for (key, value) in words.split_whitespace().filter_map(|word| word.split_once('=')) {
+                // Never copy arbitrary args, paths, identity keys, or values out of the log.
+                let n = |max: u32| {
+                    !value.is_empty()
+                        && value.len() <= 7
+                        && value.bytes().all(|b| b.is_ascii_digit())
+                        && value.parse::<u32>().is_ok_and(|n| n <= max)
+                };
+                let accepted = match key {
+                    "display" => matches!(value, "drm" | "shm" | "none"),
+                    "display-resolution" => matches!(value, "auto" | "native" | "balanced"),
+                    "display-hz" => value == "auto" || n(240),
+                    "display-ack" => matches!(value, "send" | "done"),
+                    "display-present" => matches!(value, "ahb" | "window"),
+                    "display-post" => matches!(value, "serial" | "apart"),
+                    "display-drm-gpu-blit"
+                    | "gpu-kgsl-ui-rb"
+                    | "gpu-frame-offload"
+                    | "timer-coalesce"
+                    | "frame-gap-probe"
+                    | "ram-ondemand"
+                    | "task-trim"
+                    | "s25-case-cpu-cap" => {
+                        matches!(value, "0" | "1")
+                    }
+                    "gpu-level" => matches!(value, "deadline" | "hold" | "governor"),
+                    "gpu-down" => matches!(value, "governor" | "bottom"),
+                    "session-mode" => matches!(value, "hosted" | "takeover"),
+                    "uclamp-rule" => matches!(value, "work" | "all"),
+                    "cpu-ui-hold-ms" | "gpu-anim-hold-ms" => n(10_000),
+                    "sensors-hz" => n(1_000),
+                    "ram-session-reserve-mib" => n(65_536),
+                    "thermal-cap-dwell-ms" => n(1_800_000),
+                    "thermal-cap-uclamp-max" => value == "off" || n(1_024),
+                    _ => false,
+                };
+                if accepted {
+                    switches.insert(key, value);
+                }
+            }
+        }
+    }
+    let mut row = format!("runtime: {version}\n");
+    if switches.is_empty() {
+        row.push_str("performance switches: not recorded\n");
+    } else {
+        for (key, value) in switches {
+            row.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    row
+}
+
 /// Collect, redact, check and pack: the zip goes to `out`, what it holds comes back. The engine's `--check` rescan
 /// runs over every redacted log before it is packed; a survivor fails the bundle.
 pub fn build(inputs: &[Input], o: &Options, out: &mut dyn Write) -> Result<Bundle> {
@@ -366,6 +448,7 @@ fn build_inner(
     let mut manifest = String::from("# redaction manifest: counts only, never values\n");
     let mut bundle = Bundle { missing: Vec::new(), ..Default::default() };
     let mut summary_source: Option<(String, String)> = None;
+    let mut session_settings = String::new();
     if tracker_cap.is_some() && inputs.len() > 253 {
         bail!("the tracker supports at most 253 selected log files; choose fewer");
     }
@@ -410,6 +493,16 @@ fn build_inner(
                 format!("{name}: {} ({} line(s))\n", fmt_counts(&counts), lines)
             };
             manifest.push_str(&line);
+            if name == "xnuhost-session.log"
+                || name
+                    .strip_prefix("xnuhost-")
+                    .and_then(|n| n.strip_suffix(".log"))
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+            {
+                use std::fmt::Write as _;
+                let _ = writeln!(session_settings, "\n[{name}]");
+                session_settings.push_str(&session_switches(&text));
+            }
             if input.name == "xnuhost-session.log" {
                 summary_source = Some((input.path.display().to_string(), text.clone()));
             }
@@ -457,6 +550,10 @@ fn build_inner(
     manifest.push_str(&format!("total: {}\n", fmt_counts(engine.totals())));
     bundle.redactions = engine.totals().clone();
     let mut sum_text = summary_txt(&bundle);
+    if !session_settings.is_empty() {
+        sum_text.push_str("\n== Recorded session settings (from the selected logs) ==\n");
+        sum_text.push_str(&session_settings);
+    }
     if !telem_summary.is_empty() {
         sum_text.push_str("\n== worked / failed / config ==\n");
         sum_text.push_str(&telem_summary);
@@ -885,6 +982,52 @@ mod tests {
         assert!(bundle.files.is_empty());
         assert_eq!(bundle.reductions.len(), 1);
         assert!(!unzip(&local).iter().any(|(name, _)| name.ends_with(".log")));
+    }
+
+    #[test]
+    fn selected_history_uses_each_logs_recorded_switches() {
+        let stage = Stage::new("recorded-settings");
+        let latest = stage.input("xnuhost");
+        let archive = stage.input("logs/xnuhost-1794200001.log");
+        let incomplete = stage.input("logs/xnuhost-1794200002.log");
+        std::fs::create_dir_all(stage.root.join("stage/config")).unwrap();
+        std::fs::write(stage.root.join("stage/config/xnuhost.conf"), "display-hz=60\n").unwrap();
+        std::fs::write(
+            &latest.path,
+            "[   0.001] xnuhost I xnuhost: session ABI 2\n\
+             [   0.002] xnuhost I versions: runtime 0.1.82 (git unknown)\n\
+             [   0.003] xnuhost I switches: display-hz=120 display-resolution=native (docs/switches.md); all at their defaults\n\
+             [   0.004] xnuhost I performance switches: display=drm display-drm-gpu-blit=0 gpu-level=hold\n",
+        ).unwrap();
+        std::fs::write(
+            &archive.path,
+            "[   0.001] xnuhost I versions: runtime 0.1.58 (git unknown)\n\
+             [   0.002] xnuhost I switches: display-hz=90 identity-serial=secret gpu-level=not-a-real-policy (docs/switches.md); all at their defaults\n\
+             [   0.003] guest switches: display-hz=60 (docs/switches.md)\n",
+        ).unwrap();
+        std::fs::write(
+            &incomplete.path,
+            "[   0.001] xnuhost I versions: runtime 0.1.58 (git unknown)\n\
+             [   0.002] xnuhost I switches: display-hz=90 (docs/switches.md); all at their defaults\n\
+             [   0.001] xnuhost I xnuhost: session ABI 2\n",
+        )
+        .unwrap();
+        let options = Options { report: None, redact: true, max_bytes: TRACKER_MAX_BYTES };
+        let mut zip = Vec::new();
+        let bundle = build_selected(&[latest, archive, incomplete], &options, true, false, &mut zip).unwrap();
+        assert!(bundle.telemetry.is_none());
+        let files: BTreeMap<_, _> = unzip(&zip).into_iter().collect();
+        let summary = std::str::from_utf8(&files["summary.txt"]).unwrap();
+        let section = summary.split_once("== Recorded session settings").unwrap().1;
+        assert!(section
+            .contains("[xnuhost-session.log]\nruntime: 0.1.82\ndisplay=drm\ndisplay-drm-gpu-blit=0\ndisplay-hz=120"));
+        assert!(section.contains("[xnuhost-1794200001.log]\nruntime: 0.1.58\ndisplay-hz=90\n"));
+        assert!(
+            section.contains("[xnuhost-1794200002.log]\nruntime: not recorded\nperformance switches: not recorded\n")
+        );
+        for forbidden in ["display-hz=60", "identity-serial", "secret", "not-a-real-policy"] {
+            assert!(!section.contains(forbidden), "{forbidden}: {section}");
+        }
     }
 
     #[test]

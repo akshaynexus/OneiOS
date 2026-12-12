@@ -1965,8 +1965,10 @@ that expands beyond 128 MiB. The ZIP is streamed as ~64 KiB base64 rows. The sta
 moved to `oneios-common::logs` for this: one list for `phone log`, `log-list`, `log-summary`, `log redact` and
 `log bundle` (README "log bundle" has the rules and the tests).
 The app can request only the latest session, all retained sessions within the size budget, or select a single
-archived runtime log. A selected archive never includes the current iOS log or settings. The report can omit
-structured telemetry independently of the redacted diagnostics.
+archived runtime log. A selected archive never includes the current iOS log or settings. Each redacted ZIP
+indexes the selected sessions in `summary.txt`, with the runtime version and allowlisted performance
+switches recorded at that launch. Missing history is marked as not recorded, never guessed from current
+settings. The report can omit structured telemetry independently of the redacted diagnostics.
 
 For opt-in performance sharing, `serve`'s `telemetry-sessions` lists up to 32 closed retained sessions,
 newest first. `report-attest` with `performance_only: true` and one listed `session_id` returns attested
