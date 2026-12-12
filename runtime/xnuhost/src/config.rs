@@ -189,6 +189,13 @@ named!(
     Mode { Takeover = "takeover", Bench = "bench" }
 );
 named!(
+    /// engine=: what runs iOS. xnu (the default: Apple's XNU hosted in this process, vCPUs and virtio) or ikernel
+    /// (`--mode ikernel`: the ikernel executable runs iOS's processes as Linux processes and xnuhost is its driver bridge
+    /// and supervisor, ikernel_host/; docs/booter.md "ikernel mode"). `runtime=` is the runtime folder, so the switch is
+    /// named `engine=`; `mode=ikernel` sets it too.
+    Engine { Xnu = "xnu", Ikernel = "ikernel" }
+);
+named!(
     /// session-mode=: hosted (built-in default for unknown/other phones: iOS runs beside One UI) or takeover (Android
     /// takeover, docs/booter.md 2.9d: default on S23/S24/S25/S26 Snapdragon Galaxy flagships when mode=takeover and
     /// input=1; turns the native touchscreen's grab on unless touch-exclusive= was given; explicit session-mode=hosted
@@ -606,6 +613,7 @@ macro_rules! take {
 
 /// The keys whose being given decides a merge or a default ([`Config::given`]).
 const GIVEN_KEYS: &[&str] = &[
+    "engine",
     "gpu",
     "gpu-level",
     "gpu-priority",
@@ -744,6 +752,10 @@ pub struct Config {
 
     pub session_abi: i32,
     pub mode: Mode,
+    /// engine= (xnu): what runs iOS; ikernel_host/ for `ikernel`
+    pub engine: Engine,
+    /// ikernel-* keys (ikernel_host::options): read in every mode, used with engine=ikernel only
+    pub ikernel: crate::ikernel_host::options::Settings,
     pub runtime: String,
     pub image: String,
     pub data: String,
@@ -1337,6 +1349,8 @@ impl Config {
             unsupported_display: None,
             session_abi: 1,
             mode: Mode::Takeover,
+            engine: Engine::Xnu,
+            ikernel: crate::ikernel_host::options::Settings::default(),
             runtime: String::new(),
             image: String::new(),
             data: String::new(),
@@ -1535,6 +1549,17 @@ impl Config {
         let fmt_ok = |ok: bool| if ok { Ok(()) } else { Err(SetError::BadValue) };
         match key {
             "session-abi" => self.session_abi = parse::atoi(value),
+            // `--mode ikernel`: the session is still the OneOS one (mode=takeover); what runs iOS changes.
+            "mode" if value == "ikernel" => {
+                self.engine = Engine::Ikernel;
+                self.given.insert("engine");
+            }
+            "engine" => self.engine = named(Engine::parse(value))?,
+            _ if key.starts_with("ikernel-") => match self.ikernel.set(key, value) {
+                Ok(()) => {}
+                Err(crate::ikernel_host::options::KeyError::Unknown) => return Err(SetError::UnknownKey),
+                Err(crate::ikernel_host::options::KeyError::Bad) => return Err(SetError::BadValue),
+            },
             "mode" => {
                 text(value, 16)?;
                 match Mode::parse(value) {
@@ -2059,6 +2084,7 @@ impl Config {
         take!(self, image, "s25-case-cpu-cap", s25_case_cpu_cap);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
         take!(self, image, "takeover-swappiness", takeover_swappiness);
+        take!(self, image, "engine", engine);
         // display= of the image set (image/xnuhost.conf or overlay/userland/xnuhost.conf): until 2026-11-27 it was
         // parsed into `image` and dropped, so display=drm in takeover left xnuhost on shm while the switch stopped
         // surfaceflinger and skipped oneios-display (black panel). The command line still wins.
@@ -2474,6 +2500,10 @@ impl Config {
         if self.disks.is_empty() {
             self.disks = image.disks.clone();
         }
+        // engine=ikernel: no kernel, no disks, no guest RAM (finish_ikernel).
+        if self.engine == Engine::Ikernel {
+            return self.finish_ikernel(&image);
+        }
         if self.kernel.is_empty() {
             match exists(&self.image, "kernel.kc").or_else(|| exists(&self.image, "kernel.macho")) {
                 Some(path) => self.kernel = path,
@@ -2487,6 +2517,30 @@ impl Config {
             self.image_disks()?;
         }
         self.finish_ram(&image, &device, can_lock)
+    }
+
+    /// engine=ikernel's finish (ikernel_host/): the ikernel-* keys of the image set and the session config under the
+    /// command line's, the paths filled, the panel driven by DRM takeover at its own mode. Nothing of the hosted
+    /// machine: no kernel, no disks and no guest RAM block (finish_ram does not run: ram=, ram-percent=, the fit, the
+    /// lock and the prefault size a block this mode does not have; iOS's processes allocate like any Linux process).
+    fn finish_ikernel(&mut self, image: &Config) -> Result<(), ConfigError> {
+        self.ikernel.merge_under(&image.ikernel);
+        let (runtime, image_dir, data) = (self.runtime.clone(), self.image.clone(), self.data.clone());
+        self.ikernel.resolve(&runtime, &image_dir, &data, &|p| Path::new(p).is_file());
+        if !self.given("display") && !image.given("display") {
+            self.display = DisplayBackend::Drm;
+        }
+        if self.display != DisplayBackend::Drm {
+            return Err(ConfigError::new("engine=ikernel shows iOS by DRM takeover: it needs display=drm"));
+        }
+        // iOS draws at the panel's own size: the frame is the panel's mode (display::init reads it from KMS).
+        self.width = 0;
+        self.height = 0;
+        self.ram_bytes = 0;
+        self.ram_lock_expected = false;
+        self.ram_lock_fit = 0;
+        self.ram_fit = 0;
+        Ok(())
     }
 
     /// The image set's volumes (oneios-tool build image): read-only APFS containers, in this order; the Data store; the

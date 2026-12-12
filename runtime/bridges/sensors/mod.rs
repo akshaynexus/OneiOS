@@ -18,9 +18,16 @@
 //! change. The legacy path offers one guest motion frame per accelerometer sample. The coalesced path bounds
 //! attempts at the configured cadence even if the hub delivers more samples.
 
+mod motion_handoff;
+mod motion_source;
 pub mod pb;
 pub mod qrtr;
+mod raw_motion;
 pub mod sns;
+pub use motion_handoff::{MotionChannels, MotionHandoff};
+pub use motion_source::MotionSource;
+pub use raw_motion::{MotionSampleTime, RawMotionAxes, RawMotionFn, RawMotionSample};
+
 #[cfg(test)]
 mod tests;
 
@@ -494,12 +501,18 @@ pub fn list(
     Ok((service, out))
 }
 
-/// The running hub, for [`display`].
-static ACTIVE: Mutex<Option<Weak<Hub>>> = Mutex::new(None);
+struct ActiveHub {
+    hub: Weak<Hub>,
+    follows_hosted_display: bool,
+}
+
+/// One worker per process. The native source controls its own activation.
+static ACTIVE: Mutex<Option<ActiveHub>> = Mutex::new(None);
 
 /// iOS's display went on or off (the bridge device's power message): streams stop while it is off.
 pub fn display(on: bool) {
-    let hub = lock(&ACTIVE).as_ref().and_then(Weak::upgrade);
+    let hub =
+        lock(&ACTIVE).as_ref().filter(|active| active.follows_hosted_display).and_then(|active| active.hub.upgrade());
     if let Some(h) = hub {
         h.set_active(on);
     }
@@ -654,13 +667,35 @@ impl Hub {
 
     /// Streams on a thread of its own with all optional sensor listeners (motion, light, barometer, proximity).
     pub fn start_with(self: &Arc<Hub>, listeners: Listeners) -> bool {
+        self.start_worker(listeners, None)
+    }
+
+    /// Stream physical motion without the hosted guest's aggregated frames or fixed-point units.
+    /// Only the accelerometer, gyroscope, and magnetometer are started.
+    pub fn start_with_raw_motion(self: &Arc<Hub>, motion: RawMotionFn) -> bool {
+        if ![Kind::Accel, Kind::Gyro, Kind::Mag].into_iter().any(|kind| self.has(kind)) {
+            return false;
+        }
+        self.start_worker(Listeners::default(), Some(motion))
+    }
+
+    fn start_worker(self: &Arc<Hub>, listeners: Listeners, raw_motion: Option<RawMotionFn>) -> bool {
+        let mut thread = lock(&self.thread);
+        if thread.is_some() || self.stop.load(Relaxed) {
+            return false;
+        }
+        let mut active = lock(&ACTIVE);
+        if active.as_ref().is_some_and(|owner| owner.hub.strong_count() != 0) {
+            return false;
+        }
+        let follows_hosted_display = raw_motion.is_none();
         let me = Arc::clone(self);
-        let Ok(handle) = xh_core::thread::spawn("sensors", move || me.worker(listeners)) else {
+        let Ok(handle) = xh_core::thread::spawn("sensors", move || me.worker(listeners, raw_motion)) else {
             br_error!("sensors: the hub's thread did not start: nothing is streamed");
             return false;
         };
-        *lock(&self.thread) = Some(handle);
-        *lock(&ACTIVE) = Some(Arc::downgrade(self));
+        *thread = Some(handle);
+        *active = Some(ActiveHub { hub: Arc::downgrade(self), follows_hosted_display });
         true
     }
 
@@ -688,7 +723,10 @@ impl Hub {
         for s in lock(&self.sensors).iter_mut() {
             s.stop(&service);
         }
-        *lock(&ACTIVE) = None;
+        let mut active = lock(&ACTIVE);
+        if active.as_ref().is_some_and(|owner| std::ptr::eq(owner.hub.as_ptr(), self)) {
+            *active = None;
+        }
     }
 
     fn rate(&self, sensor: &Sensor) -> f32 {
@@ -722,9 +760,10 @@ impl Hub {
         }
     }
 
-    fn worker(&self, listeners: Listeners) {
+    fn worker(&self, listeners: Listeners, raw_motion: Option<RawMotionFn>) {
         let mut sensors = std::mem::take(&mut *lock(&self.sensors));
         sensors.retain(|sensor| match sensor.kind {
+            Kind::Light if raw_motion.is_some() => false,
             Kind::Pressure => listeners.pressure.is_some(),
             Kind::Proximity => listeners.proximity.is_some(),
             _ => true,
@@ -807,9 +846,9 @@ impl Hub {
                 if p.revents == 0 || sensors[i].dead || self.stop.load(Relaxed) {
                     continue;
                 }
-                // Bound each turn with coalescing enabled: a hot motion socket must not starve
+                // Bound each turn with coalescing or raw delivery: a hot motion socket must not starve
                 // the delivery deadline, ALS, proximity or the shutdown eventfd.
-                let mut remaining = if cadence.is_some() { 32 } else { usize::MAX };
+                let mut remaining = if cadence.is_some() || raw_motion.is_some() { 32 } else { usize::MAX };
                 while remaining != 0 {
                     remaining -= 1;
                     let s = &mut sensors[i];
@@ -831,7 +870,7 @@ impl Hub {
                     }
                     let kind = s.kind;
                     let range = s.attrs.as_ref().and_then(|a| a.range);
-                    self.take(kind, range, &buf[..p.len], &mut m, &listeners, &mut cadence, on);
+                    self.take(kind, range, &buf[..p.len], &mut m, &listeners, &mut cadence, on, raw_motion.as_ref());
                 }
             }
             if let (Some(c), Some(f)) = (&mut cadence, &listeners.motion) {
@@ -878,6 +917,7 @@ impl Hub {
         listeners: &Listeners,
         cadence: &mut Option<MotionCadence>,
         on: bool,
+        raw_motion: Option<&RawMotionFn>,
     ) {
         match sns::parse(d) {
             Some(Sns::Response { result, error, .. }) if result != 0 => {
@@ -923,6 +963,15 @@ impl Hub {
                         continue;
                     }
                     self.counts.samples[kind.index()].fetch_add(1, Relaxed);
+                    if let Some(raw) = raw_motion {
+                        if on && e.msg_id == sns::MSG_SENSOR_EVENT {
+                            if let Some(sample) = RawMotionSample::from_ssc(kind, &v, e.timestamp) {
+                                raw(sample);
+                            }
+                        }
+                        // Never replace a physical event with a previously read value from another channel.
+                        continue;
+                    }
                     let three = |v: &[f32]| [v[0], *v.get(1).unwrap_or(&0.0), *v.get(2).unwrap_or(&0.0)];
                     match kind {
                         Kind::Accel => {
