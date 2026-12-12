@@ -96,34 +96,36 @@ The first boot gate still comes before granting any new hardware access.
 
 ## Supervisor wire boundary
 
-`runtime/native/bridge` is a OneiOS-owned prototype library, not a build of
-GPL runtime code. Wire version 1 uses a fixed eight-byte frame: `ONRT`,
+`runtime/native/bridge` owns the OneiOS lifecycle protocol.
+Wire version 1 uses a fixed eight-byte frame: `ONRT`,
 little-endian protocol version, message byte, and a zero reserved byte.
 The engine sends Hello then Ready; the host can request Stop after readiness,
 and the engine can report Stopped. Unknown, malformed and out-of-order
 messages fail closed. No message opens a file, grants device access, or
-signals any process. The eventual supervisor owns the private stream,
-startup deadlines, cancellation, and cleanup regardless of the engine's
-report. Its endpoint is not wired into switching or any release yet.
-The Unix control wrapper applies one absolute deadline per startup or stop
-exchange, including partial frames. Failure closes the control channel; a
-Stopped reply does not remove the supervisor's duty to reap the child.
+signals any process. The Linux and Android supervisor owns the child and
+passes a private duplex stream as its file descriptor 0. Startup uses one
+deadline and can be cancelled. Shutdown requires both Stopped and successful
+child exit by the same deadline. Failure closes the stream, terminates the
+child and reaps it. Session namespace setup and descendant cleanup remain
+with the OneiOS switch integration.
 
 ## Validation status
 
-The draft records a verified upstream pin and has nine isolated Rust
-protocol tests covering encoding, ordering, malformed input, deadlines, socket shutdown and EOF. It does not change the hosted
-runtime, app, or release entry points. The Rust ikernel, phone boot, driver
-parity, performance and recovery are not yet implemented or validated here.
+The upstream gitlink remains the pinned C++ reference. There are 18 host
+tests for the lifecycle and child supervisor, nine for memory admission and
+pressure, and three for display layout and buffer retirement. Android ARM64
+compile checks passed for all three. The app and release entry points still
+use hosted XNU. Native phone boot, driver parity, performance and recovery
+are unverified.
 
 ## Maintainer handoff
 
-The experimental memory and display crates under `runtime/native/` are
-preserved prototypes, intentionally outside the runtime workspace. The memory
-crate calculates and checks proposed cgroup limits without touching live
-cgroups. The display crate validates packed linear buffer descriptors and
-tracks pending and active ownership without DRM calls. Both need behavioral
-tests before integration, and neither changes the hosted runtime.
+The memory and display crates under `runtime/native/` are standalone. The
+memory crate computes cgroup limits, checks no-swap and wired memory evidence,
+and requests return when recovery headroom is lost. The display crate
+distinguishes confirmed presentation from ignored completion events and
+only retires a buffer after confirmed replacement. Live cgroup and DRM
+integration remain open.
 
 The motion path now exposes raw SSC samples and a bounded, nonblocking
 handoff queue. Its native provider and wire codec are not implemented.
@@ -131,3 +133,56 @@ The separate GPL draft provides offline loading, synthetic mapping tests,
 and early Mach IPC code. It does not launch iOS. The next gate is a
 protected Android ARM64 runner and a verified `launchd` boot on 24A446;
 see the linked drafts for the validation results and remaining parity work.
+
+## Implementation order after takeover
+
+The port lives in the GPL fork's `rust/ikernel`. Its shared ARM64 register ABI
+is the contract for the Mach and BSD handlers. Keep the tested loader and Mach
+IPC crates as inputs to that work. OneiOS owns the supervisor, the memory
+budget, the hardware adapters and the switch. The C++ reference remains
+available for differential tests.
+
+| Workstream | Current handoff | Next integration gate |
+|---|---|---|
+| Guest startup | Checked Mach-O and dyld plans, synthetic mapping tests, commpage payloads, and ARM64 register ABI | Confined Android ARM64 loader with live mappings, shared cache, signature and policy enforcement, then the first `launchd` on 24A446 |
+| Mach and BSD | Message layouts, process-local port rights, bounded inline FIFO delivery, and a memfd arena tested between processes | Move queues and port objects into the arena, add cross-process notification, rights transfer and MIG, then implement BSD, VM, threads, signals and kevent for the daemons that launchd starts |
+| Supervisor and memory | Bounded lifecycle and direct-child supervision, with tested memory admission | Set up the session's cgroup and verify no-swap policy and One UI reserve before starting the guest. Reap descendants on return and add live jetsam and pressure accounting |
+| IOKit and hardware | Existing hosted bridges and native raw-motion samples | Publish services over a bounded interface that leaves Android file descriptors with their owning bridge. Start with motion, then verify touch, pen, audio, Wi-Fi, Bluetooth, camera, cellular, haptics, sensors, battery, brightness, thermal, AWDL, keystore and encoder |
+| GPU and display | Existing Metal backend and tested native frame ownership model | Carry frame and fence lifetime across the native boundary. Test direct 1440×3120 scanout at 120 Hz using confirmed KMS completions and account for copied bytes |
+| Phone acceptance | Historical 24B156 app benchmark | Matched hosted/native 24A446 runs on SM-S928B. Measure launches, frame pacing, case and SoC temperatures, Wi-Fi throughput and a normal and failed guest's return to One UI |
+
+The first phone milestone is a supervised, confined `launchd` process on the
+specified image. A successful plan, build, or lifecycle handshake is a host
+milestone. Keep hosted XNU available through phone validation and obtain the
+owner's approval before cutover.
+
+## What ikernel can use on the S24 Ultra
+
+This assessment follows the pinned iDroid implementation and the OneiOS
+takeover contract. iDroid's tested firmware and its listed GPU tests are
+different from the target iPhone18,2 24A446 image and the SM-S928B's Adreno 750.
+The comparisons below describe implementation paths.
+
+| Resource | What the C++ reference does | What OneiOS must port or retain |
+|---|---|---|
+| CPU | `loader.cpp`, `proc.cpp` and `threads.cpp` run firmware code in Linux processes and threads. `trap.cpp` and `entry.S` dispatch Darwin calls. | Use Linux scheduling with all eight cores available in the session. Finish process creation, thread state, TLS, signal delivery, workqueues and call dispatch. Reuse OneiOS thermal and recovery policy. Measure CPU busy time, run-queue wait, clocks and syscall time at the same temperatures. |
+| Memory | `vm.cpp`, `memobj.cpp` and `shm.cpp` use host mappings, shared file-backed pages and a memfd arena. The 8 GiB arena is virtual and commits pages on access. The 96 GiB guest ceiling is an address-space boundary. | Use native faults and shared cache pages, port guest VM semantics, and size the cgroup from current memory and ancestor limits. Keep the configured One UI reserve and zero-swap policy. Account for the GPU service and shared buffers, prefault and lock wired pages, and add jetsam before relying on memory pressure in a live session. |
+| GPU | The iOS Metal bundle sends requests through `kernel/gpu.cpp` and `gpu_link.h` to a separate `gpu-host`. metal2vulkan runs Vulkan on the Android GPU. | Reuse the shipping Metal capabilities and evaluate the existing Vulkan backend on Adreno 750. Use the reference's GPU service as the initial comparison path. Treat per-process Turnip/KGSL as a follow-on design requiring driver, accounting and isolation validation. Measure GPU submissions, fence timing and memory use. |
+| Display | `kernel/display_link.h` hands AHardwareBuffers to an Android layer with acquire and release fences. | Preserve the OneiOS DRM takeover. Export, import and test the actual IOSurface's format, pitch, modifier and fences. Retire buffers only after a confirmed replacement or disable. Keep the existing safe copy path available while measuring confirmed KMS flips and copy bytes. |
+| Wi-Fi and other hardware | `bsd_net.cpp` uses Android sockets. `bsd_if.cpp` exposes `en0` from Android network data. The Android app supplies panel and device services via `hostlink.cpp`. | Port Darwin sockets, interface addresses, routing, DNS and poll semantics. Keep the existing Wi-Fi bridge for wifid control and AWDL. Reuse OneiOS hardware bridges and add the IOKit service contracts for the guest daemons. Validate every service against the existing phone baseline. |
+
+In the recorded hosted session the guest held 5,120 MiB, with a configured
+2,048 MiB recovery reserve and separate runtime allowances. The native model
+can remove the fixed guest RAM arena and let iOS allocate within the measured
+session budget. The usable total still depends on free memory, cgroup
+headroom, wired allocations and GPU usage. The S24 case-temperature CPU cap
+also remains in force. Success means more work completed per unit of CPU and
+memory under the same thermal limits.
+
+Retiring xnuhost requires equivalent guest behavior as well as faster call
+and memory paths. Boot the same 24A446 image to launchd, compare daemon and
+app lifecycle behavior, validate the hardware services and display, and
+verify return to One UI after both a normal stop and an engine failure.
+The final matched run measures sustained native-resolution KMS presentations,
+touch-to-frame latency, app launch and close timing, swap, CPU and GPU time,
+Wi-Fi throughput and thermal behavior before requesting a default change.

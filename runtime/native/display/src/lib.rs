@@ -48,11 +48,11 @@ impl Descriptor {
             return Err(LayoutError::Modifier);
         }
         let row = self.width.checked_mul(4).ok_or(LayoutError::Overflow)?;
-        if self.pitch < row || self.pitch % 4 != 0 {
+        if self.pitch < row || !self.pitch.is_multiple_of(4) {
             return Err(LayoutError::Pitch);
         }
         // KMS framebuffer descriptors carry the plane offset in a 32-bit field.
-        if self.offset > u64::from(u32::MAX) || self.offset % 4 != 0 {
+        if self.offset > u64::from(u32::MAX) || !self.offset.is_multiple_of(4) {
             return Err(LayoutError::Offset);
         }
         let end = self
@@ -87,7 +87,13 @@ pub enum QueueError {
     TicketsExhausted,
 }
 
-pub struct Submission<B> {
+#[derive(Debug, Eq, PartialEq)]
+pub enum Completion<B> {
+    Ignored,
+    Presented { retired: Option<B> },
+}
+
+struct Submission<B> {
     ticket: Ticket,
     buffer: B,
 }
@@ -132,12 +138,12 @@ impl<B> Scanout<B> {
 
     /// Completion of this specific commit installs the pending buffer as active. Only the *previous*
     /// active buffer may be returned at this point. Other ticket IDs or statuses change nothing.
-    pub fn complete(&mut self, ticket: Ticket, release: FenceStatus) -> Option<B> {
+    pub fn complete(&mut self, ticket: Ticket, release: FenceStatus) -> Completion<B> {
         if release != FenceStatus::Signaled {
-            return None;
+            return Completion::Ignored;
         }
-        let buffer = self.take_pending(ticket)?;
-        self.active.replace(buffer)
+        let Some(buffer) = self.take_pending(ticket) else { return Completion::Ignored };
+        Completion::Presented { retired: self.active.replace(buffer) }
     }
 
     /// Returns the last active buffer once the caller proves the output is no longer reading it.
@@ -162,5 +168,61 @@ impl<B> Scanout<B> {
             return None;
         }
         self.pending.take().map(|pending| pending.buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_flip_counts_and_only_the_previous_active_buffer_retires() {
+        let mut output = Scanout::default();
+        let first = output.queue(1, FenceStatus::Signaled).unwrap();
+        assert_eq!(output.active(), None);
+        assert_eq!(output.confirmed_disabled(), None);
+        assert_eq!(output.complete(first, FenceStatus::Signaled), Completion::Presented { retired: None });
+        assert_eq!(output.active(), Some(&1));
+
+        let second = output.queue(2, FenceStatus::Signaled).unwrap();
+        assert_eq!(output.complete(first, FenceStatus::Signaled), Completion::Ignored);
+        assert_eq!(output.complete(second, FenceStatus::Failed), Completion::Ignored);
+        assert_eq!(output.pending_ticket(), Some(second));
+        assert_eq!(output.active(), Some(&1));
+        assert_eq!(output.complete(second, FenceStatus::Signaled), Completion::Presented { retired: Some(1) });
+        assert_eq!(output.active(), Some(&2));
+        assert_eq!(output.confirmed_disabled(), Some(2));
+    }
+
+    #[test]
+    fn rejected_acquire_and_proven_rejected_commit_return_the_candidate() {
+        let mut output = Scanout::default();
+        for fence in [FenceStatus::Pending, FenceStatus::Failed, FenceStatus::Unavailable] {
+            assert_eq!(output.queue(1, fence), Err((QueueError::AcquireNotReady(fence), 1)));
+        }
+        let ticket = output.queue(1, FenceStatus::Signaled).unwrap();
+        assert_eq!(output.queue(2, FenceStatus::Signaled), Err((QueueError::InFlight, 2)));
+        assert_eq!(output.definitely_rejected(ticket), Some(1));
+        assert_eq!(output.complete(ticket, FenceStatus::Signaled), Completion::Ignored);
+        assert_eq!(output.active(), None);
+    }
+
+    #[test]
+    fn validates_exact_visible_size_without_last_row_padding() {
+        let descriptor = Descriptor {
+            width: 1440,
+            height: 3120,
+            fourcc: XRGB8888,
+            modifier: MOD_LINEAR,
+            pitch: 6144,
+            offset: 4096,
+            allocation_bytes: 4096 + 3119 * 6144 + 1440 * 4,
+        };
+        assert_eq!(descriptor.visible_end(), Ok(descriptor.allocation_bytes));
+        assert_eq!(
+            Descriptor { allocation_bytes: descriptor.allocation_bytes - 1, ..descriptor }.visible_end(),
+            Err(LayoutError::AllocationTooSmall)
+        );
+        assert_eq!(Descriptor { modifier: 1, ..descriptor }.visible_end(), Err(LayoutError::Modifier));
     }
 }

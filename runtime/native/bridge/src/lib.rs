@@ -1,8 +1,10 @@
 //! OneiOS-owned handshake between session supervision and a separate native engine.
 //! This version only reports lifecycle; it grants no hardware access.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod supervisor;
 #[cfg(unix)]
 pub mod unix;
 

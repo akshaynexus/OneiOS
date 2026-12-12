@@ -11,6 +11,8 @@ pub enum Error {
     MissingAncestorSnapshot,
     InsufficientHeadroom,
     ReadbackMismatch,
+    ChildNotEmpty,
+    WiredSetIncomplete,
 }
 
 fn bytes(value: &str) -> Result<u64, Error> {
@@ -99,17 +101,60 @@ pub struct Request {
     pub requested_max: u64,
     pub minimum_high: u64,
     pub recovery_reserve: u64,
+    /// Working set to protect through memory.min, within the calculated high limit.
+    pub working_set: u64,
+    /// Memory that the bootstrap must prefault and lock before handing off to the guest.
+    pub wired_bytes: u64,
     /// Leave this gap between memory.high and memory.max for reclaim.
     pub pressure_margin: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Plan {
+    min: u64,
     high: u64,
     max: u64,
+    wired_bytes: u64,
+    recovery_reserve: u64,
+}
+
+/// Readbacks for a single cgroup owned exclusively by the session supervisor.
+/// Every field comes from the named cgroup v2 file.
+#[derive(Clone, Copy, Debug)]
+pub struct ChildReadback<'a> {
+    pub memory_min: &'a str,
+    pub memory_high: &'a str,
+    pub memory_max: &'a str,
+    pub memory_current: &'a str,
+    pub memory_swap_max: &'a str,
+    pub memory_swap_current: &'a str,
+    pub cgroup_events: &'a str,
+}
+
+fn populated(events: &str) -> Result<bool, Error> {
+    let mut populated = None;
+    for line in events.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("populated") {
+            continue;
+        }
+        let value = match fields.next() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => return Err(Error::InvalidValue),
+        };
+        if fields.next().is_some() || populated.replace(value).is_some() {
+            return Err(Error::InvalidValue);
+        }
+    }
+    populated.ok_or(Error::InvalidValue)
 }
 
 impl Plan {
+    pub fn memory_min(self) -> u64 {
+        self.min
+    }
+
     pub fn memory_high(self) -> u64 {
         self.high
     }
@@ -120,15 +165,35 @@ impl Plan {
         0
     }
 
-    /// Read back the actual child before starting a guest; an inherited or
-    /// raced setting must not silently disable the guard or allow swap.
-    pub fn validate_readback(self, high: &str, max: &str, swap_max: &str, swap_current: &str) -> Result<(), Error> {
-        if Limit::parse(high)? != Limit::Bytes(self.high)
-            || Limit::parse(max)? != Limit::Bytes(self.max)
-            || Limit::parse(swap_max)? != Limit::Bytes(self.swap_max())
-            || bytes(swap_current)? != 0
+    pub fn wired_bytes(self) -> u64 {
+        self.wired_bytes
+    }
+
+    /// Verify the limits on a fresh child before admitting the bootstrap. A
+    /// group can be unpopulated and still carry charges from an earlier run.
+    /// Exclusive ownership is required through bootstrap attachment because
+    /// cgroup files are read separately.
+    pub fn validate_empty_child(self, child: ChildReadback<'_>) -> Result<(), Error> {
+        if Limit::parse(child.memory_min)? != Limit::Bytes(self.min)
+            || Limit::parse(child.memory_high)? != Limit::Bytes(self.high)
+            || Limit::parse(child.memory_max)? != Limit::Bytes(self.max)
+            || Limit::parse(child.memory_swap_max)? != Limit::Bytes(self.swap_max())
+            || bytes(child.memory_swap_current)? != 0
         {
             return Err(Error::ReadbackMismatch);
+        }
+        if populated(child.cgroup_events)? || bytes(child.memory_current)? != 0 {
+            return Err(Error::ChildNotEmpty);
+        }
+        Ok(())
+    }
+
+    /// Count only distinct bytes successfully prefaulted and locked by the
+    /// bootstrap. A requested length or an MLOCK_ONFAULT registration cannot
+    /// establish this. The supervisor keeps the guest blocked until this passes.
+    pub fn validate_wired_set(self, prefaulted_and_locked: u64) -> Result<(), Error> {
+        if prefaulted_and_locked != self.wired_bytes {
+            return Err(Error::WiredSetIncomplete);
         }
         Ok(())
     }
@@ -143,9 +208,17 @@ pub fn plan(request: Request, evidence: Evidence<'_>) -> Result<Plan, Error> {
     let ancestors = evidence.complete_ancestors.ok_or(Error::MissingAncestorSnapshot)?;
     let page = request.page_size;
     if !page.is_power_of_two()
-        || [request.requested_max, request.minimum_high, request.recovery_reserve, request.pressure_margin]
-            .into_iter()
-            .any(|value| value == 0 || value % page != 0)
+        || [
+            request.requested_max,
+            request.minimum_high,
+            request.recovery_reserve,
+            request.working_set,
+            request.pressure_margin,
+        ]
+        .into_iter()
+        .any(|value| value == 0 || value % page != 0)
+        || !request.wired_bytes.is_multiple_of(page)
+        || request.wired_bytes > request.working_set
     {
         return Err(Error::InvalidValue);
     }
@@ -161,10 +234,16 @@ pub fn plan(request: Request, evidence: Evidence<'_>) -> Result<Plan, Error> {
     let budget = capacity.checked_sub(request.recovery_reserve).ok_or(Error::InsufficientHeadroom)?;
     let max = request.requested_max.min(budget - budget % page);
     let high = max.checked_sub(request.pressure_margin).ok_or(Error::InsufficientHeadroom)?;
-    if high < request.minimum_high {
+    if high < request.minimum_high.max(request.working_set) {
         return Err(Error::InsufficientHeadroom);
     }
-    Ok(Plan { high, max })
+    Ok(Plan {
+        min: request.working_set,
+        high,
+        max,
+        wired_bytes: request.wired_bytes,
+        recovery_reserve: request.recovery_reserve,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -210,8 +289,14 @@ pub enum Decision {
 /// Choose at most one victim per fresh pressure observation, preferring
 /// suspended apps and then more private bytes. Re-read pressure and confirm
 /// identity and membership before execution; this is not an OOM guarantee.
-pub fn pressure(plan: Plan, current: u64, recovery_reserve_intact: bool, candidates: &[Candidate]) -> Decision {
-    if !recovery_reserve_intact || current >= plan.max {
+pub fn pressure(
+    plan: Plan,
+    current: u64,
+    swap_current: u64,
+    host: HostAvailable,
+    candidates: &[Candidate],
+) -> Decision {
+    if swap_current != 0 || host.0 < plan.recovery_reserve || current >= plan.max {
         return Decision::ReturnToHost;
     }
     if current < plan.high {
@@ -231,3 +316,6 @@ pub fn pressure(plan: Plan, current: u64, recovery_reserve_intact: bool, candida
         .map(|candidate| Decision::ReclaimOne(candidate.id))
         .unwrap_or(Decision::NoEligibleVictim)
 }
+
+#[cfg(test)]
+mod tests;

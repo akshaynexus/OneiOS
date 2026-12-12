@@ -46,6 +46,17 @@ impl Control {
         self.finish(result)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn clone_stream(&self) -> io::Result<UnixStream> {
+        self.stream.try_clone()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn abort(&mut self) {
+        self.state = HostState::Failed;
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
     fn finish(&mut self, result: io::Result<()>) -> io::Result<()> {
         if result.is_err() {
             self.state = HostState::Failed;
