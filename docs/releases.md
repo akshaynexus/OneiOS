@@ -1031,3 +1031,38 @@ had keys of their own), the fork's `docs/oneios.md` "CI".
 ```sh
 for r in akshaynexus/OneiOS akshaynexus/OneOS; do base64 -w0 secrets/oneios-debug.keystore | gh secret set ONEIOS_DEBUG_KEYSTORE_B64 -R "$r"; done
 ```
+
+
+## Galaxy A37 profile changes (unreleased)
+
+The branch `port/galaxy-a37-host-profile` adds an experimental host-identification profile for the Samsung Galaxy A37 5G (`SM-A376B`). These changes are **not released** and do not mean that iOS has been booted or validated on the A37.
+
+### What the A37 changes do
+
+- **Host detection:** matches the exact model, device codename, SoC and board platform (`SM-A376B`, `a37x`, `s5e8845`, `erd8845`). This prevents the A37 from accidentally selecting the Galaxy A55 profile just because both report the same SoC family.
+- **Conservative display configuration:** selects a 2D rendering path and a 60 Hz display cap. This is a cautious configuration choice, not a measured performance result.
+- **Hosted-only operation:** Android takeover remains disabled. The profile does not replace Android, flash partitions or install an iOS ROM.
+- **Device manifest:** marks the A37 as `tested: false` and lists iOS 16.5 (20F66) as a target image only. Listing an image does not prove that it boots.
+- **Host verification tests:** add positive and negative stand-in cases to check that the A37 is recognized only when all expected identifiers match. These tests still need to be run by CI.
+- **Hardware notes:** document the facts read from the owner's phone and clearly separate confirmed properties from assumptions and unverified features.
+
+### A37 validation status
+
+No A37 iOS boot, GPU memory-import test, touch-session test, audio test, peripheral test, thermal test or return-to-One-UI test has been completed. The SGPU memory-import path is deliberately left unconfigured because the related A55 path has a documented hazard. Do not treat this profile as ready for a guest session.
+
+### Release asset glossary
+
+Every public release note and asset explanation should be written in English. The standard assets mean:
+
+| Asset | Purpose |
+|---|---|
+| `oneios-runtime-<version>-arm64.tar.zst` | Compressed OneiOS runtime package for supported ARM64 Android devices. |
+| `oneios-runtime-<version>-arm64.tar.zst.sha256` | SHA-256 checksum used to verify the runtime archive. |
+| `oneios-tool-<version>-android-arm64` | Standalone Android ARM64 command-line tool included in the runtime package. |
+| `oneios-tool-<version>-android-arm64.sha256` | SHA-256 checksum used to verify the standalone tool. |
+| `OneOS-oneios-<versionName>-debug.apk` | Debug APK for the OneOS companion app; it is not an iOS firmware image or a ROM. |
+| `*.apk.sha256` | SHA-256 checksum used to verify the APK. |
+| `sapd-kit-<version>.tar.zst` | Optional separate SAPD helper kit, when that release workflow builds it. |
+| `*.sha256` | A checksum sidecar; it is used to detect incomplete or altered downloads and is not installed. |
+
+A checksum file does not contain the software itself. A successful checksum check confirms file integrity against the published checksum; it does not prove device compatibility or successful boot.
