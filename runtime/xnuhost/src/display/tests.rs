@@ -452,10 +452,11 @@ fn damage_track_skips_unchanged_and_marks_changed_tiles() {
     t.scratch[2] = 0x9abc;
     t.scratch[0] = 0xdead;
     assert_eq!(t.diff().0.rects(), &[(0, 0, 192, 64)]);
-    // A tile of the next row (12 tiles a row at 720 px) merges into the strip above it.
+    // A tile of the next row (12 tiles a row at 720 px) forms an L with the strip above it.
+    // Keep both dirty runs without copying the unchanged tiles to the right of the lower tile.
     t.scratch[12] = 0xbeef;
-    let (merged, _) = t.diff();
-    assert_eq!(merged.rects(), &[(0, 0, 192, 128)]);
+    let (damage, _) = t.diff();
+    assert_eq!(damage.rects(), &[(0, 0, 192, 64), (0, 64, 64, 64)]);
     t.commit(3);
     assert!(t.diff().0.is_empty(), "after a commit the frame is the baseline");
     // A resolution (and stride) change: no baseline can be compared with, the grid is rebuilt.
