@@ -112,6 +112,11 @@ pub const TASK_TRIM_IDLE: u32 = 30;
 /// (1536 + 512 = 2048 MiB) engaged pressure mode immediately and the 2 s idle timeout caused a trim/refault storm.
 pub const TRIM_PRESSURE_MARGIN: u64 = 0;
 pub const TASK_TRIM_IDLE_PRESSED: u32 = 10;
+/// Under the headroom by less than this, the trim's pressure mode also needs the host to swap in (trim_pressure_step).
+pub const TRIM_PRESSURE_DEEP: u64 = 256 << 20;
+/// The swap-in rate (bytes a second) that counts as pressure in that band: a quarter of PRESSURE_SWAP_IN, the rate
+/// under which a pressure event ends.
+pub const TRIM_PRESSURE_SWAP_IN: u64 = PRESSURE_SWAP_IN / 4;
 /// The host's pressure line (docs/booter.md 2.2, "The host's pressure"): swap-ins at or over this many bytes a second
 /// over 5 s start an event (the phone, 2026-11-23: 31-42 MB/s at the end, 0.1-2.5 MB/s before).
 pub const PRESSURE_SWAP_IN: u64 = 4 << 20;
@@ -3997,12 +4002,20 @@ impl Pressure {
     }
 }
 
-/// Next state of the task-trim pressure mode (docs/booter.md 2.2, "The trim"): turns on when host MemAvailable falls
-/// under `reserve + TRIM_PRESSURE_MARGIN`, and stays on until MemAvailable recovers to at least `PRESSURE_CALM_MARGIN`
-/// (128 MiB) above that threshold so it does not flap at the boundary.
-pub fn trim_pressure_step(was_pressed: bool, available: u64, reserve: u64) -> bool {
+/// Next state of the task-trim pressure mode (docs/booter.md 2.2, "The trim"). ram=auto sizes the guest so that
+/// MemAvailable lands at the headroom at the session's peak, so sitting just under `reserve + TRIM_PRESSURE_MARGIN`
+/// is the planned steady state, not pressure: in the band down to TRIM_PRESSURE_DEEP under it the mode turns on only
+/// while the host also swaps in at least TRIM_PRESSURE_SWAP_IN bytes a second (`swap_in_rate`); deeper it turns on
+/// whatever the swap. It stays on until MemAvailable recovers to at least `PRESSURE_CALM_MARGIN` (128 MiB) above the
+/// threshold, so it does not flap at the boundary. The phone, 2026-12-12 (S24 Ultra, 5286 MiB locked, headroom
+/// 2048 MiB): MemAvailable 1731-2000 MiB, swap-ins 25-63 pages a 30 s, and the 10 s pressed trim unmapped 43-131
+/// tasks a minute (1-2 s of unmaps, the slowest 92-413 ms; 1-15 s and 708 ms in 0.1.83) that faulted straight back.
+pub fn trim_pressure_step(was_pressed: bool, available: u64, reserve: u64, swap_in_rate: u64) -> bool {
     let near = reserve + TRIM_PRESSURE_MARGIN;
-    available < if was_pressed { near + PRESSURE_CALM_MARGIN } else { near }
+    if was_pressed {
+        return available < near + PRESSURE_CALM_MARGIN;
+    }
+    available < near.saturating_sub(TRIM_PRESSURE_DEEP) || (available < near && swap_in_rate >= TRIM_PRESSURE_SWAP_IN)
 }
 
 /// Log phrasing for the task-trim pressure threshold (`reserve` included when known at runtime).

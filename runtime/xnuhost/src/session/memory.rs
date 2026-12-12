@@ -358,9 +358,9 @@ impl MemoryWatch {
         let reserve = config.ram_session_reserve;
         self.low_watch(config, now, available);
         // The trim's pressure mode (task.rs, "The trim"): with MemAvailable under the headroom (plus
-        // TRIM_PRESSURE_MARGIN), tasks idle TASK_TRIM_IDLE_PRESSED s are trimmed; off again PRESSURE_CALM_MARGIN
-        // (128 MiB) above that (no flapping at the line).
-        let pressed = config::trim_pressure_step(self.trim_pressed, available, reserve);
+        // TRIM_PRESSURE_MARGIN) and the host swapping in, or TRIM_PRESSURE_DEEP under it, tasks idle
+        // TASK_TRIM_IDLE_PRESSED s are trimmed; off again PRESSURE_CALM_MARGIN (128 MiB) above that (no flapping).
+        let pressed = config::trim_pressure_step(self.trim_pressed, available, reserve, rate);
         let budgeted = if config.task_trim && crate::task::trim_pacing_enabled(config) {
             // The real phone's /proc/meminfo and /proc/pressure/memory refer to the same host.
             // Don't combine synthetic or alternate meminfo samples with unrelated host PSI.

@@ -550,13 +550,14 @@ multiple of 2 MiB away from the link base, which is the slide the kernel finds w
     gets one unmap of its whole iOS range from its service thread, and Linux frees its VMAs and page tables there at
     once; what the task touches again it faults in (one fill each, as after any flush). An iOS session has a few busy
     tasks and hundreds of daemons that sleep for minutes, so most of the tasks' term goes back to the host. The trim
-    has a pressure mode: with host MemAvailable under the headroom (`ram-session-reserve`, `TRIM_PRESSURE_MARGIN = 0`),
-    tasks idle 10 s (`TASK_TRIM_IDLE_PRESSED`) are trimmed — with a per-task re-trim cooldown of `task-trim-idle` (30 s)
+    has a pressure mode: with host MemAvailable under the headroom (`ram-session-reserve`, `TRIM_PRESSURE_MARGIN = 0`)
+    while the host swaps in at least 1 MiB/s (`TRIM_PRESSURE_SWAP_IN`), or 256 MiB or more under it
+    (`TRIM_PRESSURE_DEEP`) whatever the swap, tasks idle 10 s (`TASK_TRIM_IDLE_PRESSED`) are trimmed — with a per-task re-trim cooldown of `task-trim-idle` (30 s)
     so a task that wakes and refaults is not hammered repeatedly — and 30 s again 128 MiB above the headroom
     (`PRESSURE_CALM_MARGIN`). Until 2026-11-29 the margin was 512 MiB (2048 MiB over the 1536 MiB locked headroom) and
     the pressed idle time 2 s: on v0.1.49 Galaxy S24 Ultra (5632 MiB locked, steady-state MemAvailable 1818-2237 MiB)
     pressure mode tripped immediately and re-trimmed active tasks in a tight loop (+857 to +1324 trims/min, 687k page
-    faults/30 s, SpringBoard hangs). Section 2.6, "The trim", has the code's side.
+    faults/30 s, SpringBoard hangs). Until 2026-12-12 MemAvailable alone decided it, but ram=auto puts MemAvailable at the headroom at the session's peak by design: on the S24 Ultra (5286 MiB locked, `ram-session-reserve=2048M`) it sat at 1731-2000 MiB with swap-ins of 25-63 pages a 30 s, and the pressed trim unmapped 43-131 tasks a minute (1-2 s of unmaps, the slowest 92-413 ms; 0.1.83: up to 15 s and 708 ms) that faulted straight back in. Host-tested (`config::tests::task_trim_pressure_hysteresis`), not yet phone-booted. Section 2.6, "The trim", has the code's side.
     - **What fits with it**: of `ram-tasks` (400), `ram-tasks-awake` (150) at `ram-task-cost` (4 MiB) and the rest at
       `ram-task-idle-cost` (1 MiB): 850 MiB instead of 1600. Both numbers are estimates: no log yet counts the tasks
       that ran in 30 s (the trim's own line does from now on), and 1 MiB for a trimmed task (its threads' kernel stacks,
