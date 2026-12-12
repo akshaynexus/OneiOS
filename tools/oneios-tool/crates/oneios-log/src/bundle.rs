@@ -877,6 +877,7 @@ mod tests {
         assert!(checked_total(&inputs, options.max_bytes).is_err());
         let mut zip = Vec::new();
         let bundle = build_for_tracker(&inputs, &options, &mut zip).unwrap();
+        assert_eq!(bundle.reductions.len(), 1);
         let files: BTreeMap<_, _> = unzip(&zip).into_iter().collect();
         let live = std::str::from_utf8(&files["ioslog.log"]).unwrap();
         assert!(live.starts_with("oversize log marker\n") && live.contains("latest S24 frame"));
