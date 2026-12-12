@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+pub mod unix;
+
 use std::io::{self, Read, Write};
 
 const MAGIC: [u8; 4] = *b"ONRT";
@@ -124,15 +127,9 @@ mod tests {
         for (i, val) in [(0, 0), (4, 2), (6, 99), (7, 1)] {
             let mut raw = good.clone();
             raw[i] = val;
-            assert_eq!(
-                Message::read(raw.as_slice()).unwrap_err().kind(),
-                io::ErrorKind::InvalidData
-            );
+            assert_eq!(Message::read(raw.as_slice()).unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
-        assert_eq!(
-            Message::read(&good[..7]).unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
+        assert_eq!(Message::read(&good[..7]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

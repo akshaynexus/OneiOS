@@ -105,10 +105,13 @@ messages fail closed. No message opens a file, grants device access, or
 signals any process. The eventual supervisor owns the private stream,
 startup deadlines, cancellation, and cleanup regardless of the engine's
 report. Its endpoint is not wired into switching or any release yet.
+The Unix control wrapper applies one absolute deadline per startup or stop
+exchange, including partial frames. Failure closes the control channel; a
+Stopped reply does not remove the supervisor's duty to reap the child.
 
 ## Validation status
 
-The draft records a verified upstream pin and has five isolated Rust
-protocol tests covering encoding, ordering, malformed input and EOF. It does not change the hosted
+The draft records a verified upstream pin and has nine isolated Rust
+protocol tests covering encoding, ordering, malformed input, deadlines, socket shutdown and EOF. It does not change the hosted
 runtime, app, or release entry points. The Rust ikernel, phone boot, driver
 parity, performance and recovery are not yet implemented or validated here.
