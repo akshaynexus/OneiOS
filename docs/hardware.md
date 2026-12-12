@@ -593,8 +593,10 @@ Changed (runtime and the Wi-Fi archive of the hosted kernel):
    closed (...)` line has the same totals with bytes. Since the 19:40 session an `EAGAIN` waits instead and the line
    counts the waits (section "The uplink's full send buffer" below).
 2. **The receive ring waits instead of dropping** (`devices/virtio_net.rs`): a data frame that finds no buffer waits
-   for the guest's kick of the receive queue (a condition variable, not a poll) up to 20 ms, a frame of the station's
-   own type up to 50 ms (it polled every millisecond before). The bridge's receive thread blocks meanwhile and the
+   for the guest's kick of the receive queue (a condition variable, not a poll) up to 150 ms (20 ms until 2026-12-12:
+   that cap dropped 51 frames in the fastest minute on record, 1 in 5000 and a TCP loss each, which held downloads
+   near 100-120 Mb/s; 150 ms is what the 16 MiB socket buffer holds at 400 Mb/s), a frame of the station's own type up
+   to 50 ms (it polled every millisecond before). The bridge's receive thread blocks meanwhile and the
    AF_PACKET socket's buffer, now 4 MiB (`SO_RCVBUFFORCE`, as root; about 200 KiB before), holds what comes from
    wlan0, as a NIC's ring and its host's queue would. A frame made on the guest's own transmit (the tap backend's
    DHCP answer, on the vCPU) never waits. The receive function now says whether the guest took the frame.
@@ -652,7 +654,7 @@ Changed (runtime only):
 1. **A frame that finds the send buffer full waits** (`wifi/uplink.rs`). It goes on a list, in order; the guest's
    next frames wait behind it, so the radio still sends them in the guest's order. The frames thread watches the
    socket's `POLLOUT` while any frame waits (an eventfd wakes it for the first one; poll(2), not a loop) and sends
-   them then. A frame that waited 20 ms (the receive ring's bound for a data frame) is dropped; 256 frames wait at
+   them then. A frame that waited 20 ms is dropped; 256 frames wait at
    most. The guest's vCPU never waits on the socket: it sends, or puts the frame on the list; its next frame first
    sends the waiting ones as far as the socket takes them (the frames thread may be in the receive ring's wait for
    the guest's buffers; while the buffer stays full this costs the one refused send a frame cost before).
