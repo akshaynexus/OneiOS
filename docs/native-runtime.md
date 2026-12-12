@@ -115,3 +115,19 @@ The draft records a verified upstream pin and has nine isolated Rust
 protocol tests covering encoding, ordering, malformed input, deadlines, socket shutdown and EOF. It does not change the hosted
 runtime, app, or release entry points. The Rust ikernel, phone boot, driver
 parity, performance and recovery are not yet implemented or validated here.
+
+## Maintainer handoff
+
+The experimental memory and display crates under `runtime/native/` are
+preserved prototypes, intentionally outside the runtime workspace. The memory
+crate calculates and checks proposed cgroup limits without touching live
+cgroups. The display crate validates packed linear buffer descriptors and
+tracks pending and active ownership without DRM calls. Both need behavioral
+tests before integration, and neither changes the hosted runtime.
+
+The motion path now exposes raw SSC samples and a bounded, nonblocking
+handoff queue. Its native provider and wire codec are not implemented.
+The separate GPL draft provides offline loading, synthetic mapping tests,
+and early Mach IPC code. It does not launch iOS. The next gate is a
+protected Android ARM64 runner and a verified `launchd` boot on 24A446;
+see the linked drafts for the validation results and remaining parity work.
