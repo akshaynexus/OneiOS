@@ -33,6 +33,8 @@ pub mod gpu3d_kgsl_svm;
 pub mod hostcalls;
 /// The host's memory in full: the breakdown lines (docs/booter.md 2.2).
 pub mod hostmem;
+/// engine=ikernel: xnuhost as ikernel's driver bridge and supervisor (docs/booter.md "ikernel mode").
+pub mod ikernel_host;
 /// The image set.
 pub mod imageset;
 /// /dev/input into virtio-input.

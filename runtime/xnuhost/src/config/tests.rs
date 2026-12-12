@@ -3933,3 +3933,67 @@ fn s25_ultra_perf_defaults_are_scoped_and_reversible() {
     }
     fs::remove_dir_all(dir).ok();
 }
+
+/// engine=ikernel (`--mode ikernel`): no kernel, no disks, no guest RAM block, the panel by DRM takeover; the
+/// ikernel-* keys of the image set under the command line's. The owner's rule for this mode: no RAM sizing runs (a
+/// meminfo that would refuse any guest RAM block passes), and the start line says no cap.
+#[test]
+fn ikernel_engine_has_no_ram_block_and_no_caps() {
+    let dir = testdir("ikernel");
+    let image = dir.join("image");
+    fs::create_dir_all(&image).unwrap();
+    write(image.join("xnuhost.conf"), "ikernel-panel-port=28000\nikernel-ppi=460\nram=6G\n");
+    // 512 MiB of RAM: the hosted engine refuses it (less than the guest's 1 GiB), this one sizes nothing.
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:  524288 kB\nMemAvailable: 262144 kB\n");
+    let image = image.to_str().unwrap().to_owned();
+    let mi = format!("ram-meminfo={}", meminfo.display());
+    let hosted = run(&["--image", &image, "--set", &mi, "--set", "host-device=none"]);
+    assert!(hosted.is_err(), "the hosted engine needs a kernel and RAM");
+    let c = run(&[
+        "--image",
+        &image,
+        "--runtime",
+        "/rt",
+        "--data",
+        "/d",
+        "--mode",
+        "ikernel",
+        "--set",
+        &mi,
+        "--set",
+        "host-device=none",
+        "--set",
+        "ikernel-ppi=500",
+    ])
+    .expect("ikernel mode finishes without a kernel or RAM");
+    assert_eq!(c.engine, Engine::Ikernel);
+    assert_eq!(c.mode, Mode::Takeover, "still the OneOS session");
+    assert_eq!(c.display, DisplayBackend::Drm);
+    assert_eq!((c.width, c.height), (0, 0), "the panel's own mode");
+    assert_eq!(c.ram_bytes, 0, "no guest RAM block");
+    assert!(!c.ram_lock_expected, "no lock");
+    assert_eq!((c.ram_fit, c.ram_lock_fit), (0, 0), "no fit");
+    assert!(c.disks.is_empty() && c.kernel.is_empty(), "no hosted machine");
+    assert_eq!(c.ikernel.panel_port, 28000, "the image set's key");
+    assert_eq!(c.ikernel.ppi, 500, "the command line wins");
+    assert_eq!(c.ikernel.bin, "/rt/bin/ikernel");
+    assert_eq!(c.ikernel.scratch, "/d/ikernel-scratch");
+    assert!(c.ikernel.realtime, "realtime on by default in this mode");
+    let r = crate::ikernel_host::options::Resources::of(&c.ikernel, 8, c.ram_session_reserve);
+    assert!(r.line().starts_with("ikernel: cpus=8 ram=all gpu=uncapped "));
+    assert_eq!(
+        (r.ram_block, r.memory_max, r.ram_lock, r.gpu_capped, r.cpu_freq_capped),
+        (None, None, false, false, false)
+    );
+    // engine= is the key; the default stays xnu.
+    assert_eq!(Config::new().engine, Engine::Xnu);
+    let mut e = Config::new();
+    assert!(e.set("engine", "ikernel").is_ok() && e.engine == Engine::Ikernel && e.given("engine"));
+    assert!(e.set("engine", "linux").is_err());
+    assert!(e.set("ikernel-realtime", "0").is_ok() && !e.ikernel.realtime);
+    assert!(e.set("ikernel-unknown", "1").is_err());
+    // display=shm is refused: this mode shows iOS by DRM takeover.
+    let shm = run(&["--image", &image, "--mode", "ikernel", "--display", "shm", "--set", "host-device=none"]);
+    assert!(shm.is_err());
+}

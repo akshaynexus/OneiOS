@@ -2720,6 +2720,39 @@ launchd job that exits, crashes or is disabled (launchd writes those to logd, no
 backboardd and SpringBoard are spawned and when they exit; today the summary finds them by the first guest line
 that names them, and `oneios-tool ioslog` reads the job states from the Data store after the session.
 
+### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`; 2026-12-12, not booted)
+
+`engine=xnu|ikernel` (default `xnu`; `--mode ikernel` is the same as `--set engine=ikernel` and keeps `mode=takeover`,
+the OneOS session; `runtime=` stays the runtime folder) chooses what runs iOS. With `ikernel`, xnuhost starts the
+ikernel executable (a separate GPL program, `runtime/ikernel`) as an ordinary child and is its driver bridge and
+session supervisor (`runtime/xnuhost/src/ikernel_host/`, design in `docs/native-runtime.md`). Nothing of the hosted
+machine runs: no kernel collection, no disks, no vCPUs, no virtio, no guest RAM block. The finish (`finish_ikernel`)
+skips `finish_ram` entirely, so `ram=`, `ram-percent=`, the fit, the lock, the prefault, the task trim and the pressure
+valve do not exist in this mode; iOS's processes allocate and free like any Linux process (the owner's decision: the
+whole phone, like OneOS's Android GSI). The panel is DRM takeover at its own mode (`display=drm` is forced unless
+given; `display=shm` is refused).
+
+| Key | Default | What |
+|---|---|---|
+| `engine` | `xnu` | `ikernel` selects this mode |
+| `ikernel-bin` | `<runtime>/bin/ikernel` | the executable |
+| `ikernel-root` | `<image>/ikernel-root` | the firmware root iOS's files are read from |
+| `ikernel-scratch` | `<data>/ikernel-scratch` | shared memory objects and the battery and torch sockets |
+| `ikernel-program` | `/sbin/launchd` | the first program (a guest path) |
+| `ikernel-gpu-host` | `auto` (`<runtime>/bin/ikernel-gpuhost` if present, else `off`) | the GPU host; ikernel gets `--gpu @oneios-ikernel-gpu` |
+| `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
+| `ikernel-ppi` | `505` | the panel density iOS is told |
+| `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
+| `ikernel-log` | empty | ikernel's own `--log` mask |
+
+ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
+S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu] [--log M] /sbin/launchd`; no RAM size, CPU set
+or GPU level. The start line `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off
+return-reserve=NMiB realtime=on|off` is what a phone run is checked by.
+
+Tests: `cargo test -p xnuhost --lib ikernel` (the codecs, the settings, the command line and
+`config::tests::ikernel_engine_has_no_ram_block_and_no_caps`).
+
 ## 3. What each XNU subsystem gets from the host
 
 | XNU needs | From the host | By |
