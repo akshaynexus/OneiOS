@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use super::{build_jobs, checked, output_checked, output_text, IosEnv, Result};
 
-const RT_PIN: &str = "89fb4207967f7a354d3ae96b9d5f09d3ba852ad4";
+const RT_PIN: &str = "d8735b75f08b42544c610bf86999dafd00c3c54d";
 const PLUGIN_INCLUDES: &[(&str, &str)] = &[
     ("drivers/brightness/BacklightMode.inc", "backboardd brightness control"),
     ("userland/metal/DisplayWide.inc", "optional FP16 framebuffer"),
@@ -824,6 +824,15 @@ fn rt_test(work: &Path, source: &Path, jobs: usize) -> Result<()> {
             .args(["test", "-p", "metal2vulkan-runtime", "--lib", "--jobs"])
             .arg(jobs.to_string()),
         "metal2vulkan-rt unit tests",
+    )?;
+    job::step("Metal RT compressed-texture usage regression");
+    checked(
+        Command::new("cargo")
+            .current_dir(source)
+            .env("CARGO_TARGET_DIR", work.join("target"))
+            .args(["test", "-p", "metal2vulkan", "--test", "compressed_usage", "--jobs"])
+            .arg(jobs.to_string()),
+        "metal2vulkan-rt compressed-texture usage regression",
     )?;
     job::step("Metal RT render-constant regression");
     checked(
