@@ -19,8 +19,9 @@ realtime threads for the threads iOS marks realtime.
 ## Rules for every part
 
 - After each finished unit (a module, a command, a test group): `cargo fmt`, tests, commit with a pathspec, update the
-  part's handoff note in the same commit, then `git pull --rebase origin native-runtime/ikernel-rust` and
-  `git push origin native-runtime/ikernel-rust`. Never hold more than one unit uncommitted.
+  part's handoff note in the same commit, then `git push origin native-runtime/ikernel-rust`. All parts share
+  one worktree, so never `git pull --rebase`, `git stash` or `git checkout --` (they would touch other parts' uncommitted
+  files); only this worktree pushes the branch. If a push is rejected, do not force: say so in the handoff note. Never hold more than one unit uncommitted.
 - When a run is about to stop (usage limit, error, end of the task): commit what compiles, record the rest in the
   handoff note (done, in progress, next step, failing tests), push.
 - One-to-one: same names, behaviour, constants and log text as the C++/Go so runs can be diffed.
