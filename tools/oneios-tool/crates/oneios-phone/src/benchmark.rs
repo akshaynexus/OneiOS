@@ -16,6 +16,7 @@ use std::{
 };
 
 const LIMIT: usize = 16 * 1024 * 1024;
+const DEFAULT_APP_DWELL_MS: u64 = 4_000;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -35,6 +36,9 @@ pub enum Command {
         /// Boot the already staged guest (idle or lock-wake); restore One UI on exit.
         #[arg(long)]
         boot: bool,
+        /// Time to leave each app open before sending Home (`apps` only); default 4000 ms.
+        #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1_500..=10_000))]
+        app_dwell_ms: Option<u64>,
     },
 }
 
@@ -56,6 +60,13 @@ impl Phase {
             Self::Apps => "apps",
             Self::Audio => "audio",
         }
+    }
+
+    fn app_dwell_ms(self, requested: Option<u64>) -> Result<u64> {
+        if self != Self::Apps && requested.is_some() {
+            bail!("--app-dwell-ms is only for the apps workload");
+        }
+        Ok(requested.unwrap_or(DEFAULT_APP_DWELL_MS))
     }
 
     fn check(self, xy: &[f64], boot: bool) -> Result<()> {
@@ -329,7 +340,7 @@ fn window_for_phase(phase: Phase, before: &str, after: &str) -> Result<Window> {
     Ok(Window { label: phase.name().into(), range: Some((a, b)) })
 }
 
-fn workload(adb: &Adb, out: &Path, phase: Phase, xy: &[f64], before: &str) -> Result<()> {
+fn workload(adb: &Adb, out: &Path, phase: Phase, xy: &[f64], before: &str, app_dwell_ms: u64) -> Result<()> {
     let wait = |ms| pace(adb, out, ms);
     let gesture = |g| {
         guard(adb, out, 400)?;
@@ -365,10 +376,13 @@ fn workload(adb: &Adb, out: &Path, phase: Phase, xy: &[f64], before: &str) -> Re
             }
         }
         Phase::Apps => {
+            let note = format!("Apps: {app_dwell_ms} ms between tap and Home (fixed dwell; app readiness and launch latency are not measured).\n");
+            save(out, "apps-workload.txt", &note)?;
+            print!("{note}");
             for _ in 0..9 {
                 for i in [0, 2] {
                     tap(i)?;
-                    wait(1500)?;
+                    wait(app_dwell_ms)?;
                     home()?;
                     wait(1000)?;
                 }
@@ -460,8 +474,16 @@ fn restore(adb: &Adb, before: u64) -> Result<Option<String>> {
     }
 }
 
-fn run(serial: Option<&str>, out: &Path, phase: Phase, xy: &[f64], boot: bool) -> Result<()> {
+fn run(
+    serial: Option<&str>,
+    out: &Path,
+    phase: Phase,
+    xy: &[f64],
+    boot: bool,
+    app_dwell_ms: Option<u64>,
+) -> Result<()> {
     phase.check(xy, boot)?;
+    let app_dwell_ms = phase.app_dwell_ms(app_dwell_ms)?;
     if boot && serial.is_none() && std::env::var("ANDROID_SERIAL").ok().is_none_or(|s| s.is_empty()) {
         bail!("name the phone explicitly with --serial or ANDROID_SERIAL before --boot");
     }
@@ -502,7 +524,7 @@ fn run(serial: Option<&str>, out: &Path, phase: Phase, xy: &[f64], boot: bool) -
             bail!("guest is not ready in the expected native 1440x3120@120 mode");
         }
         save(out, "start.log", &raw)?;
-        workload(&adb, out, phase, xy, &raw)
+        workload(&adb, out, phase, xy, &raw, app_dwell_ms)
     })();
     if result.is_err() && !out.join("xnuhost.log").exists() {
         let _ = take(&adb, out, "xnuhost.log");
@@ -541,7 +563,9 @@ pub fn execute(serial: Option<&str>, cmd: Command) -> Result<()> {
             print!("{}", report(&String::from_utf8_lossy(&raw), &windows(&args)?)?);
             Ok(())
         }
-        Command::Run { out, phase, coordinates, boot } => run(serial, &out, phase, &coordinates, boot),
+        Command::Run { out, phase, coordinates, boot, app_dwell_ms } => {
+            run(serial, &out, phase, &coordinates, boot, app_dwell_ms)
+        }
     }
 }
 
@@ -583,6 +607,33 @@ mod tests {
         let mixed = report(&log, &[Window { label: "mixed".into(), range: None }]).unwrap();
         assert!(mixed.contains("3100 confirmed completions / 32.2 reported s (3 windows) = 96.27 FPS"));
         assert!(mixed.contains("not sustained-motion FPS"));
+    }
+
+    #[test]
+    fn apps_dwell_defaults_to_four_seconds_and_overrides_are_apps_only() {
+        assert_eq!(Phase::Apps.app_dwell_ms(None).unwrap(), 4_000);
+        assert_eq!(Phase::Apps.app_dwell_ms(Some(6_000)).unwrap(), 6_000);
+        assert!(Phase::Safari.app_dwell_ms(Some(6_000)).is_err());
+    }
+
+    #[test]
+    fn apps_dwell_bounds_are_enforced_by_the_cli() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: Command,
+        }
+
+        for (ms, valid) in [("1499", false), ("1500", true), ("10000", true), ("10001", false)] {
+            let parsed =
+                Cli::try_parse_from(["benchmark", "run", "out", "apps", "10", "20", "30", "40", "--app-dwell-ms", ms]);
+            assert_eq!(parsed.is_ok(), valid, "dwell {ms}");
+            if let Ok(Cli { command: Command::Run { app_dwell_ms, .. } }) = parsed {
+                assert_eq!(app_dwell_ms, Some(ms.parse::<u64>().unwrap()));
+            }
+        }
     }
 
     #[test]
