@@ -1540,6 +1540,21 @@ fn s25_plus_gpsd_workaround_is_scoped_and_reversible() {
 }
 
 #[test]
+fn a35_host_profile_allows_only_hosted_2d() {
+    let dir = testdir("a35-hosted");
+    let image = image_set(&dir, "image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal: 7600000 kB\nMemAvailable: 6500000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.display().to_string(), root: dir.display().to_string() };
+    let c = rig.finish(None, Some("galaxy-a35"), Some("gpu=auto")).unwrap();
+    assert_eq!(c.session_mode, SessionMode::Hosted);
+    assert_eq!(c.gpu, Gpu::TwoD);
+    assert!(rig.finish(None, Some("galaxy-a35"), Some("gpu=3d")).is_err());
+    assert!(rig.finish(None, Some("galaxy-a35"), Some("session-mode=takeover")).is_err());
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn a55_serial_follows_host_image_and_cli_precedence() {
     let dir = testdir("a55-serial");
     let image = image_set(&dir, "image");

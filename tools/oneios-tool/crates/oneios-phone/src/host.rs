@@ -366,6 +366,29 @@ pub const TABLE: &[HostDevice] = &[
         env: &[],
         takeover: false,
     },
+    HostDevice {
+        name: "galaxy-a35",
+        label: "Galaxy A35 5G (SM-A356B, Exynos 1380)",
+        models: &["SM-A356B"],
+        devices: &["a35x"],
+        socs: &["s5e8835"],
+        platforms: &["s5e8835", "erd8835"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &[],
+        takeover: false,
+    },
 ];
 
 /// What was read (an empty string: not there).
@@ -427,6 +450,15 @@ fn compatible_has(list: &str, name: &str) -> bool {
 /// The entry the facts match, in host_device.rs's order, and the fact that matched it.
 pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
+    // A35 defaults are confined to the exact model and board verified by the contributor.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-a35"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
     // Do not apply this unverified port to other SM8450 phones or the Exynos S22+.
     if let Some(e) = TABLE.iter().find(|e| {
         e.name == "galaxy-s22-plus"
@@ -436,7 +468,7 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    let candidates = || TABLE.iter().filter(|e| e.name != "galaxy-s22-plus");
+    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35"));
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -648,6 +680,25 @@ mod tests {
             } else {
                 assert!(found.is_none(), "unexpected host row for {model}/{device}/{soc}");
             }
+        }
+    }
+
+    #[test]
+    fn a35_matches_the_exact_device_only() {
+        let good = facts("SM-A356B", "a35x", "s5e8835", "s5e8835");
+        let row = matched(&good).unwrap().0;
+        assert_eq!(row.name, "galaxy-a35");
+        assert!(!row.takeover);
+        assert!(row.config.contains(&"gpu=2d"));
+        for (model, device, soc) in [
+            ("SM-A356E", "a35x", "s5e8835"),
+            ("SM-A356B-test", "a35x", "s5e8835"),
+            ("SM-A546B", "a54x", "s5e8835"),
+            ("SM-A356B", "", "s5e8835"),
+            ("SM-A356B", "a35x", ""),
+            ("", "a35x", "s5e8835"),
+        ] {
+            assert!(matched(&facts(model, device, "s5e8835", soc)).is_none());
         }
     }
 
