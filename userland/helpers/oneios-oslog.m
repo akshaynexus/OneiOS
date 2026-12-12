@@ -44,6 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
@@ -1237,6 +1238,14 @@ int main(int argc, char **argv) {
           (pred_cstr && *pred_cstr) ? ", predicate=" : "",
           (pred_cstr && *pred_cstr) ? pred_cstr : "");
     }
+
+    // A diagnostic, never ahead of iOS's own work: the whole process in the Darwin background band (lower scheduling
+    // priority, CPU and I/O throttled). On the S24 Ultra, 2026-12-12, it ran at 20-49% of a guest CPU at the default
+    // band beside a render server that waited for vCPUs; it reads the store every poll_sec and catches up when it can.
+#if defined(PRIO_DARWIN_PROCESS) && defined(PRIO_DARWIN_BG)
+    if (setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG) != 0)
+      say(true, "oneios-oslog: the background band was refused: %s", strerror(errno));
+#endif
 
     dispatch_async(g_ctrl_queue, ^{
       start_when_output_ready();
