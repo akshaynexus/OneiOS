@@ -2433,6 +2433,13 @@ over-cap refusal, the name-collision refusal, the DOS-time clamp) and serve's
 redaction counts, a refusal at `max_bytes: 10`); a CLI smoke run on a synthetic stage opened with the system
 `unzip`, identifiers gone, manifest and summary in place. The zip has not been through the app's reader yet.
 
+Tracker submissions use the same `log-bundle` request with all four challenge fields. Unlike a private ZIP,
+they keep recent line-aligned tails, prioritizing the live xnuhost and iOS logs, and omit binary logs. The
+`reductions` response field, `redaction-manifest.txt`, and `summary.txt` describe shortened or omitted logs.
+Both the unpacked redacted members and the ZIP must fit the 32 MiB tracker cap (or a smaller requested
+`max_bytes`); redaction is mandatory. The redactor covers the tracker's 40-hex and Luhn digit checks even
+when a value touches letters or underscores, and redacts the report draft before packing.
+
 ```sh
 ONEIOS_LOG_DIR=<folder with *.log> tools/oneios-tool/tests/log/run.sh
 ```

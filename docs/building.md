@@ -1957,9 +1957,11 @@ oneios-tool log redact xnuhost.log ioslog.txt --out redacted --check  # files or
 The same job in one step for the app (2026-12-09): `oneios-tool log bundle [--stage DIR] [--include ID]... [--report
 FILE] [--no-redact] [--max-bytes B] [--out FILE]` collects a stage's logs, redacts them with one engine, runs the
 redact `--check` over every member before it is packed, and writes one zip — the logs under their usual names plus
-`report.md`, `redaction-manifest.txt` and `summary.txt`. Over `--max-bytes` (default 64 MiB) it refuses instead of
-truncating. This is the engine of `serve`'s `log-bundle` request, which the OneOS app calls for a bug report (the
-zip streamed as ~64 KiB base64 rows); the app-side wiring lands in the OneOS repo. The stage's log-name table
+`report.md`, `redaction-manifest.txt` and `summary.txt`. Over `--max-bytes` (default 64 MiB) the local CLI and
+private ZIP export refuse instead of truncating. For OneOS tracker uploads, `serve log-bundle` with a tracker
+challenge keeps recent complete log lines, prioritizes the current runtime and iOS logs, and lists any
+omissions or shortening in the manifest and summary. The redacted contents and compressed ZIP must each fit
+the 32 MiB tracker limit. The ZIP is streamed as ~64 KiB base64 rows. The stage's log-name table
 moved to `oneios-common::logs` for this: one list for `phone log`, `log-list`, `log-summary`, `log redact` and
 `log bundle` (README "log bundle" has the rules and the tests).
 

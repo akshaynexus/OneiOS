@@ -1470,20 +1470,31 @@ fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     let ch_expires = rq.req.opt_str("challenge_expires")?;
     let ch_difficulty = rq.req.opt_u64("challenge_difficulty")?;
     rq.req.done()?;
+    let challenge = match (ch_nonce, ch_sig, ch_expires, ch_difficulty) {
+        (Some(nonce), Some(sig), Some(expires_at), Some(diff)) => {
+            Some(oneios_log::attest::Challenge { nonce, sig, expires_at, difficulty: diff.min(24) as u8 })
+        }
+        (None, None, None, None) => None,
+        _ => return Err(Fail::usage("log-bundle: all four challenge fields are required".to_owned())),
+    };
     let (inputs, missing) = oneios_log::bundle::stage_inputs(&rq.cx.stage, &include)
         .map_err(|e| Fail::usage(format!("log-bundle: {e:#}")))?;
     if inputs.is_empty() {
         return Err(Fail::refused("not-found", "no log of the stage is there (log-list names which are)".to_owned()));
     }
-    oneios_log::bundle::checked_total(&inputs, max_bytes).map_err(|why| Fail::refused("too-big", why))?;
+    if challenge.is_none() {
+        oneios_log::bundle::checked_total(&inputs, max_bytes).map_err(|why| Fail::refused("too-big", why))?;
+    }
     // The zip is assembled under the stage's work/ and removed after it is streamed (a cancel removes it too).
     let temp = job::temp(format!("{}/work/log-bundle-{}.zip", rq.cx.stage.trim_end_matches('/'), std::process::id()));
     std::fs::create_dir_all(Path::new(&temp.path()).parent().expect("under work/"))
         .map_err(|e| io(&temp.path().display().to_string(), e))?;
     let file = std::fs::File::create(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
     let options = oneios_log::bundle::Options { report: report.as_deref(), redact, max_bytes };
-    let bundle = oneios_log::bundle::build(&inputs, &options, &mut std::io::BufWriter::new(file))
-        .map_err(|e| Fail::failed(format!("{e:#}")))?;
+    let build = if challenge.is_some() { oneios_log::bundle::build_for_tracker } else { oneios_log::bundle::build };
+    let mut writer = std::io::BufWriter::new(file);
+    let bundle = build(&inputs, &options, &mut writer).map_err(|e| Fail::failed(format!("{e:#}")))?;
+    writer.into_inner().map_err(|e| io(&temp.path().display().to_string(), e.into_error()))?;
     let bytes = std::fs::read(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
     drop(temp); // the zip is in memory now: the temp file goes
     for (n, chunk) in bytes.chunks(48 << 10).enumerate() {
@@ -1510,14 +1521,16 @@ fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     if !missing.is_empty() {
         done = done.f("missing", json!(missing));
     }
+    if !bundle.reductions.is_empty() {
+        done = done.f("reductions", json!(bundle.reductions));
+    }
     if let Some(summary) = bundle.summary {
         done = done.f("summary", summary);
     }
     if let Some(metrics) = bundle.telemetry {
         done = done.f("metrics", metrics).f("metrics_json", metrics_json.clone());
     }
-    if let (Some(nonce), Some(sig), Some(expires_at), Some(diff)) = (ch_nonce, ch_sig, ch_expires, ch_difficulty) {
-        let ch = oneios_log::attest::Challenge { nonce, sig, expires_at, difficulty: diff.min(24) as u8 };
+    if let Some(ch) = challenge {
         let fp = oneios_log::attest::device_fp_for_stage(&rq.cx.stage)
             .map_err(|e| Fail::failed(format!("device_fp: {e:#}")))?;
         let metrics_sha = if metrics_json.is_empty() {
