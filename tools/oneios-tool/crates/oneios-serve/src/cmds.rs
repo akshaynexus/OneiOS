@@ -1514,6 +1514,7 @@ fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     let bundle =
         oneios_log::bundle::build_selected(&inputs, &options, challenge.is_some(), include_metrics, &mut writer)
             .map_err(|e| Fail::failed(format!("{e:#}")))?;
+    let metrics_json = report_metrics_json(bundle.telemetry.as_ref(), challenge.is_some())?;
     writer.into_inner().map_err(|e| io(&temp.path().display().to_string(), e.into_error()))?;
     let mut file = std::fs::File::open(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
     let mut buf = [0u8; 48 << 10];
@@ -1533,8 +1534,6 @@ fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     let redactions: Value = Value::Object(
         bundle.redactions.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
     );
-    let metrics_json =
-        bundle.telemetry.as_ref().map(|m| serde_json::to_string(m).unwrap_or_default()).unwrap_or_default();
     let mut done = Done::new(format!(
         "{} log(s), {} in the zip, SHA-256 {}",
         bundle.files.len(),
@@ -1607,7 +1606,7 @@ fn report_attest(rq: &Rq) -> Result<Done, Fail> {
     };
     let fp =
         oneios_log::attest::device_fp_for_stage(&rq.cx.stage).map_err(|e| Fail::failed(format!("device_fp: {e:#}")))?;
-    let metrics_json = telemetry.as_ref().map(|m| serde_json::to_string(m).unwrap_or_default()).unwrap_or_default();
+    let metrics_json = report_metrics_json(telemetry.as_ref(), true)?;
     let metrics_sha =
         if metrics_json.is_empty() { String::new() } else { oneios_log::attest::sha256_hex(metrics_json.as_bytes()) };
     let ch = oneios_log::attest::Challenge { nonce, sig, expires_at, difficulty: diff.min(24) as u8 };
@@ -1621,6 +1620,16 @@ fn report_attest(rq: &Rq) -> Result<Done, Fail> {
         done = done.f("metrics", m).f("metrics_json", metrics_json);
     }
     Ok(done)
+}
+
+fn report_metrics_json(metrics: Option<&serde_json::Value>, for_tracker: bool) -> Result<String, Fail> {
+    const TRACKER_METRICS_MAX_BYTES: usize = 64 << 10;
+    let Some(metrics) = metrics else { return Ok(String::new()) };
+    let json = serde_json::to_string(metrics).map_err(|e| Fail::failed(format!("metrics JSON: {e}")))?;
+    if for_tracker && json.len() > TRACKER_METRICS_MAX_BYTES {
+        return Err(Fail::refused("too-big", "tracker metrics exceed 64 KiB".to_owned()));
+    }
+    Ok(json)
 }
 
 fn cpu(rq: &Rq) -> Result<Done, Fail> {

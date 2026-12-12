@@ -2,7 +2,7 @@
 //! FPS history (`display: N s: flushes M`), temperature and battery discharge history
 //! (`thermal: N s: host CPU ...; battery T C, Discharging -X mA, case C C, SoC S C`), thermal
 //! level transitions (`thermal: <level> (was ...)`), and kernel/host fault counts via
-//! [`crate::app_summary::summarize_text`]. Output is compact, capped (at most 60 samples per
+//! [`crate::app_summary::summarize_text`]. Output is compact, capped (at most 300 samples per
 //! series), and contains no personal or hardware identifiers.
 
 use crate::app_summary;
@@ -11,7 +11,7 @@ use crate::summary::{part_of, PARTS};
 use serde_json::{json, Value};
 use std::path::Path;
 
-const MAX_SAMPLES: usize = 60;
+const MAX_SAMPLES: usize = 300;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FpsPoint {
@@ -43,7 +43,8 @@ pub struct Telemetry {
     pub peak_level: Option<String>,
     pub panics: usize,
     pub kernel_faults: usize,
-    pub host_faults: usize,
+    pub host_call_faults: usize,
+    pub host_thread_faults: usize,
     pub jetsam: usize,
     pub crashes: usize,
     pub exit_reason: Option<String>,
@@ -183,7 +184,8 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
         return Telemetry::default();
     };
     let start_t = last_boot.start_time.unwrap_or(0.0);
-    let end_t = log.recs.get(last_boot.end.saturating_sub(1)).and_then(|r| r.time).unwrap_or(start_t);
+    let records = &log.recs[last_boot.first..last_boot.end];
+    let end_t = records.iter().rev().find_map(|r| r.time).unwrap_or(start_t);
     let duration_s = (end_t - start_t).max(0.0).round() as u64;
 
     let mut fps_samples = Vec::new();
@@ -191,12 +193,13 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
     let mut battery_samples = Vec::new();
     let mut peak_level: Option<String> = None;
     let mut kernel_faults = 0usize;
-    let mut host_faults = 0usize;
+    let mut host_call_faults = 0;
+    let mut host_thread_faults = 0;
     let mut jetsam = 0usize;
     let mut part_seen = vec![false; PARTS.len()];
     let mut part_problem: Vec<Option<String>> = vec![None; PARTS.len()];
 
-    for r in &log.recs[last_boot.first..last_boot.end] {
+    for r in records {
         let rel_t = (r.time.unwrap_or(start_t) - start_t).max(0.0).round() as u64;
         let line = r.text.as_str();
         if let Some(pidx) = part_of(r) {
@@ -204,6 +207,18 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
             if part_problem[pidx].is_none() && (matches!(r.src, Src::Host('E')) || looks_like_problem(line)) {
                 part_problem[pidx] = Some(line.chars().take(160).collect());
             }
+        }
+        let fault = match r.src {
+            Src::Host(_) => line.strip_prefix("!! ").unwrap_or(line),
+            Src::Raw => line.strip_prefix("xnuhost !! ").unwrap_or(""),
+            Src::Guest => "",
+        };
+        if fault.starts_with("kernel fault with no exception upcall") {
+            kernel_faults += 1;
+        } else if fault.starts_with("fault inside a host call:") {
+            host_call_faults += 1;
+        } else if fault.starts_with("fault on a host thread:") {
+            host_thread_faults += 1;
         }
         match r.src {
             Src::Host(_) => {
@@ -237,7 +252,7 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
                         }
                     } else if rest.contains(": host CPU ") {
                         let bat_c = parse_number_after(rest, "; battery ");
-                        let case_c = parse_number_after(rest, ", case ");
+                        let case_c = parse_number_after(rest, " case ");
                         let soc_c = parse_number_after(rest, ", SoC ");
                         if soc_c.is_some() || case_c.is_some() || bat_c.is_some() {
                             temp_samples.push(TempPoint {
@@ -247,30 +262,21 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
                                 bat_c: bat_c.map(round1),
                             });
                         }
-                        // Parse battery state and mA after "; battery <temp> C, "
-                        if let Some(b_idx) = rest.find("; battery ") {
-                            let tail = &rest[b_idx + "; battery ".len()..];
-                            if let Some(c_idx) = tail.find(" C, ") {
-                                let after_c = &tail[c_idx + 4..];
-                                let state =
-                                    after_c.split(|c: char| c == ' ' || c == ',').next().unwrap_or("").to_string();
-                                let ma = parse_number_after(after_c, " ").and_then(|v| {
-                                    if after_c.contains("mA") {
-                                        Some(v.round() as i64)
-                                    } else {
-                                        None
-                                    }
-                                });
-                                if !state.is_empty() || ma.is_some() {
-                                    battery_samples.push(BatteryPoint { t: rel_t, ma, state });
-                                }
+                        if let Some((_, reading)) = rest.split_once("; battery ") {
+                            let reading = reading.split(';').next().unwrap_or(reading);
+                            if let Some((_, status)) = reading.split_once(", ") {
+                                let status = status.split(',').next().unwrap_or(status);
+                                let (state, current) = status.rsplit_once(' ').unwrap_or((status, ""));
+                                let (state, ma) = if current == "mA" {
+                                    let (state, ma) = state.rsplit_once(' ').unwrap_or((state, ""));
+                                    (state, ma.parse::<i64>().ok())
+                                } else {
+                                    (status, None)
+                                };
+                                battery_samples.push(BatteryPoint { t: rel_t, ma, state: state.to_owned() });
                             }
                         }
                     }
-                } else if line.starts_with("kernel fault with no exception upcall") {
-                    kernel_faults += 1;
-                } else if line.starts_with("fault inside a host call:") || line.starts_with("fault on a host thread:") {
-                    host_faults += 1;
                 }
             }
             Src::Guest => {
@@ -285,7 +291,10 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
         }
     }
 
-    let app_sum = app_summary::summarize(text.lines(), true);
+    let app_sum = app_summary::summarize(
+        text.lines().skip(last_boot.first_line - 1).take(last_boot.last_line - last_boot.first_line + 1),
+        true,
+    );
     let crashes = app_sum.deaths.iter().map(|d| d.count).sum();
     let mut worked = Vec::new();
     let mut failed = Vec::new();
@@ -308,7 +317,8 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
         peak_level,
         panics: app_sum.panics,
         kernel_faults,
-        host_faults,
+        host_call_faults,
+        host_thread_faults,
         jetsam,
         crashes,
         exit_reason: Some(app_sum.end.text).filter(|s| !s.is_empty()),
@@ -346,12 +356,6 @@ pub fn performance_only(text: &str) -> Option<Value> {
     let log = parse::parse("xnuhost-session.log", text.as_bytes());
     let version = runtime_version(&log)?;
     let mut t = extract_log(text, &log);
-    // Only the boot whose version we are reporting contributes crash/panic counts.
-    let boot = boots(&log).pop()?;
-    let summary =
-        app_summary::summarize(text.lines().skip(boot.first_line - 1).take(boot.last_line - boot.first_line + 1), true);
-    t.panics = summary.panics;
-    t.crashes = summary.deaths.iter().map(|d| d.count).sum();
     t.fps_samples.retain(|p| (0.0..=1000.0).contains(&p.fps));
     let valid_temp = |val: Option<f64>| val.filter(|v| (-50.0..=180.0).contains(v));
     for point in &mut t.temp_samples {
@@ -460,7 +464,9 @@ impl Telemetry {
             "faults": {
                 "panics": self.panics,
                 "kernel_faults": self.kernel_faults,
-                "host_faults": self.host_faults,
+                "host_faults": self.host_call_faults + self.host_thread_faults,
+                "host_call_faults": self.host_call_faults,
+                "host_thread_faults": self.host_thread_faults,
                 "jetsam": self.jetsam,
                 "crashes": self.crashes,
             },
@@ -510,11 +516,13 @@ mod tests {
         let log = "\
 [   0.000] xnuhost I xnuhost: starting iOS 27
 [  30.000] xnuhost I display: 30 s: flushes 1800, copy mean 420 us, max 900 us
-[  30.000] xnuhost I thermal: 30 s: host CPU 45% of 800% (sys 10%, user 30%, irq 5%), swap in 0 out 0 KiB/s, xnuhost 200%; battery 38.5 C, Discharging -1200 mA, case 39.2 C, SoC 72.4 C (cpu-0)
+[  30.000] xnuhost I thermal: 30 s: host CPU 45% of 800% (sys 10%, user 30%, irq 5%), swap in 0 out 0 KiB/s, xnuhost 200%; battery 38.5 C, Discharging -1200 mA; case 39.2 C, SoC 72.4 C (cpu-0)
 [  60.000] xnuhost I display: 30 s: flushes 3600, copy mean 380 us, max 700 us
 [  60.000] xnuhost I thermal: fair (was nominal; by SoC): case 41.0 C, SoC 81.5 C (cpu-0), battery 40.1 C
 [  65.000] xnuhost I kernel fault with no exception upcall
 [  70.000] xnuhost I return: clean return to One UI
+xnuhost !! fault inside a host call: signal, address 0x0
+xnuhost !! fault on a host thread: signal, address 0x0
 ";
         let t = extract(log);
         assert_eq!(t.duration_s, 70);
@@ -526,8 +534,38 @@ mod tests {
         let j = t.to_json();
         assert_eq!(j["fps"]["avg"], 90.0);
         assert_eq!(j["temp"]["soc_max_c"], 81.5);
+        assert_eq!(j["temp"]["samples"][0]["case"], 39.2);
         assert_eq!(j["battery"]["discharge_avg_ma"], 1200);
         assert_eq!(j["faults"]["kernel_faults"], 1);
+        assert_eq!(j["faults"]["host_faults"], 2);
+        assert_eq!(j["faults"]["host_call_faults"], 1);
+        assert_eq!(j["faults"]["host_thread_faults"], 1);
+    }
+
+    #[test]
+    fn performance_series_keep_endpoints_and_summarize_all_readings() {
+        use std::fmt::Write as _;
+
+        let mut log = String::from("[0] xnuhost I versions: runtime 0.1.81\n");
+        for t in 1..=400 {
+            let flushes = if t == 100 { 120 } else { 60 };
+            writeln!(log, "[{t}] xnuhost I display: 1 s: flushes {flushes}").unwrap();
+            writeln!(
+                log,
+                "[{t}] xnuhost I thermal: 1 s: host CPU 20%; battery -, Not charging -20 mA; case 30 C, SoC 50 C"
+            )
+            .unwrap();
+        }
+        let j = performance_only(&log).unwrap();
+        for key in ["fps", "temp", "battery"] {
+            let samples = j[key]["samples"].as_array().unwrap();
+            assert_eq!(samples.len(), 300);
+            assert_eq!(samples[0]["t"], 1);
+            assert_eq!(samples[299]["t"], 400);
+        }
+        assert_eq!(j["fps"]["max"], 120.0);
+        assert_eq!(j["battery"]["samples"][0]["ma"], -20);
+        assert!(j["battery"]["samples"][0].get("state").is_none());
     }
 
     #[test]

@@ -1,5 +1,14 @@
 # Releases
 
+## Unreleased reporting changes
+
+- [OneOS app](https://github.com/akshaynexus/OneOS/commit/2f859b5b) streams verified private ZIP uploads.
+  Local exports have no default size cap. Tracker uploads allow 100 MB compressed and 256 MiB expanded.
+- [Tracker](https://github.com/akshaynexus/iOSOnAnd/commit/3d86c8a) shows admins up to 300 samples per
+  opt-in session series and a fault breakdown. Public responses keep aggregate metrics.
+- Host-tested with the Android model and debug build, Rust log and serve tests, and local tracker API tests.
+  No phone boot or device upload was tested.
+
 Owner: release-kernel. Builder: `oneios-tool build package` (`build_package.rs`). Support: `runtime/package/`, `.github/workflows/release.yml`,
 `.github/scripts/`, `kernel/publish.sh`.
 

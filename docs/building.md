@@ -1957,11 +1957,12 @@ oneios-tool log redact xnuhost.log ioslog.txt --out redacted --check  # files or
 The same job in one step for the app (2026-12-09): `oneios-tool log bundle [--stage DIR] [--include ID]... [--report
 FILE] [--no-redact] [--max-bytes B] [--out FILE]` collects a stage's logs, redacts them with one engine, runs the
 redact `--check` over every member before it is packed, and writes one zip — the logs under their usual names plus
-`report.md`, `redaction-manifest.txt` and `summary.txt`. Over `--max-bytes` (default 64 MiB) the local CLI and
-private ZIP export refuse instead of truncating. For OneOS tracker uploads, `serve log-bundle` with a tracker
-challenge packs complete redacted logs with lossless compression. The selected source logs and the
-compressed ZIP may each be up to 100 MB, and the tracker rejects rather than partially scanning anything
-that expands beyond 128 MiB. The ZIP is streamed as ~64 KiB base64 rows. The stage's log-name table
+`report.md`, `redaction-manifest.txt` and `summary.txt`. Over `--max-bytes` the local CLI and
+private ZIP export refuse instead of truncating. Omit the option or use 0 to leave private exports uncapped.
+With a tracker challenge, `serve log-bundle` packs complete redacted logs with lossless compression. The
+combined source logs are bounded at 256 MiB, and the same limit applies to the unpacked redacted ZIP,
+including the report, manifest and summary. The compressed ZIP may be up to 100 MB (100,000,000 bytes).
+Attested metrics JSON may be up to 64 KiB. The ZIP is streamed as ~64 KiB base64 rows. The stage's log-name table
 moved to `oneios-common::logs` for this: one list for `phone log`, `log-list`, `log-summary`, `log redact` and
 `log bundle` (README "log bundle" has the rules and the tests).
 The app can request only the latest session, all retained sessions within the size budget, or select a single
@@ -1978,6 +1979,24 @@ returns logs, process names, diagnostic messages, or settings. Include the liste
 and logs without recorded version or performance data are not submitted. The runtime does not upload
 anything: OneOS asks the user before sending. A diagnostic-only text report can use
 `include_metrics: false` to attest without sharing measurements.
+
+Each metrics series includes up to 300 points, sampled across the recorded readings with both endpoints
+retained. Aggregates use all eligible readings. The tracker receives elapsed seconds in `duration_s` and
+in each sample's `t`. The series use the following fields.
+
+| Object | Aggregates | Sample fields |
+|---|---|---|
+| `fps` | `avg`, `min`, `max` | `t`, `v` (display flushes per second) |
+| `temp` | `soc_avg_c`, `soc_max_c`, `case_max_c`, `battery_max_c` | `t`, optional `soc`, `case`, `bat` (°C) |
+| `battery` | `discharge_avg_ma`, `discharge_peak_ma` | `t`, `ma` (signed mA) |
+
+Unavailable aggregates are null. `faults` contains counts for `panics`, `kernel_faults`,
+`host_faults`, `host_call_faults`, `host_thread_faults`, `jetsam`, and `crashes`.
+`host_faults` is the sum of the two host fault counts. Performance-only reports also include
+the recorded `runtime_version`. The attestation binds the exact `metrics_json` string. Diagnostic metrics
+also carry `temp.peak_level`, `battery.samples[].state` (with nullable `ma`),
+`faults.exit_reason`, `faults.first_panic`, `worked` (subsystem names), `failed` (objects with `part` and
+`detail`), and `config` (redacted setting lines where available).
 
 A user crash's neighbourhood in the dyld shared cache (`sym find` from the index, `sym callers` reading the cache;
 tools/oneios-tool/README.md "sym"): which image defines a name or sends a selector, and which branches reach an

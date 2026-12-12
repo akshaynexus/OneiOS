@@ -22,12 +22,12 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The raw-bytes cap of a bundle without "max_bytes".
-pub const DEFAULT_MAX_BYTES: u64 = 64 << 20;
-/// Decimal 100 MB transport and selected-source limit for an attested report.
+/// Zero leaves private bundles without an application-level size cap.
+pub const DEFAULT_MAX_BYTES: u64 = 0;
+/// Decimal 100 MB compressed ZIP limit for an attested report.
 pub const TRACKER_MAX_BYTES: u64 = 100_000_000;
-/// Redaction placeholders and metadata can expand the original text.
-const TRACKER_SCAN_BYTES: u64 = 128 << 20;
+/// Expanded ZIP scan limit, also used to bound selected-source reads.
+const TRACKER_SCAN_BYTES: u64 = 256 << 20;
 /// The report draft is cut here (`report.md`).
 const REPORT_MAX: usize = 32 << 10;
 /// The raw bytes of one base64 chunk of the streamed zip (its base64 stays under 64 KiB).
@@ -281,8 +281,8 @@ pub fn checked_total(inputs: &[Input], max_bytes: u64) -> Result<u64, String> {
     let mut total = 0u64;
     for input in inputs {
         let size = std::fs::metadata(&input.path).map_err(|e| format!("{}: {e}", input.path.display()))?.len();
-        total += size;
-        if total > max_bytes {
+        total = total.checked_add(size).ok_or("the combined log size exceeds u64")?;
+        if max_bytes != 0 && total > max_bytes {
             return Err(format!(
                 "the logs are over the cap already at {}: {} bytes together, \"max_bytes\" is {max_bytes}",
                 input.name, total
@@ -301,7 +301,7 @@ pub struct Options<'a> {
     pub report: Option<&'a str>,
     /// Redact every log (the default); off, the bundle is for the owner's own machine only.
     pub redact: bool,
-    /// The raw-bytes cap ([`checked_total`] refuses above it before the work).
+    /// Source cap for private bundles, ZIP cap for tracker bundles. Zero uses the destination default.
     pub max_bytes: u64,
 }
 
@@ -408,7 +408,13 @@ pub fn build_selected(
     if for_tracker && !o.redact {
         bail!("tracker bundles must be redacted");
     }
-    build_inner(inputs, o, for_tracker.then(|| o.max_bytes.min(TRACKER_MAX_BYTES)), include_metrics, out)
+    build_inner(
+        inputs,
+        o,
+        for_tracker.then(|| if o.max_bytes == 0 { TRACKER_MAX_BYTES } else { o.max_bytes.min(TRACKER_MAX_BYTES) }),
+        include_metrics,
+        out,
+    )
 }
 
 #[cfg(test)]
@@ -453,18 +459,18 @@ fn build_inner(
         bail!("the tracker supports at most 253 selected log files; choose fewer");
     }
     if tracker_cap.is_some() {
-        checked_total(inputs, TRACKER_MAX_BYTES)
-            .map_err(|why| anyhow!("could not pack all selected logs within the 100 MB limit: {why}"))?;
+        checked_total(inputs, TRACKER_SCAN_BYTES)
+            .map_err(|why| anyhow!("could not pack all selected logs within the 256 MiB source limit: {why}"))?;
     }
     for input in inputs {
         let bytes = if tracker_cap.is_some() {
             let mut bytes = Vec::new();
-            let left = TRACKER_MAX_BYTES - bundle.raw_bytes;
+            let left = TRACKER_SCAN_BYTES - bundle.raw_bytes;
             std::fs::File::open(&input.path)
                 .and_then(|file| file.take(left + 1).read_to_end(&mut bytes))
                 .map_err(|e| anyhow!("{}: {e}", input.name))?;
             if bytes.len() as u64 > left {
-                bail!("selected logs exceed 100 MB; choose fewer sessions or share a private ZIP");
+                bail!("selected logs exceed the 256 MiB source limit; choose fewer sessions or share a private ZIP");
             }
             bytes
         } else {
@@ -514,6 +520,9 @@ fn build_inner(
         bundle.files.push((name.clone(), plain));
         let mtime = std::fs::metadata(&input.path).and_then(|m| m.modified()).ok();
         redacted_bytes += data.len() as u64;
+        if tracker_cap.is_some() && redacted_bytes > TRACKER_SCAN_BYTES {
+            bail!("the redacted tracker bundle exceeds the {TRACKER_SCAN_BYTES}-byte scan limit");
+        }
         zip.add(&name, &data, mtime.or(now)).map_err(|e| anyhow!("{name}: {e}"))?;
     }
     if !bundle.survivors.is_empty() {
@@ -642,7 +651,7 @@ pub struct Args {
     /// Keep the identifiers as they are: the bundle is for the owner's own machine only
     #[arg(long = "no-redact")]
     pub no_redact: bool,
-    /// Refuse when the logs are more than this many bytes together
+    /// Refuse when the logs are more than this many bytes together (0 leaves the size uncapped)
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_BYTES)]
     pub max_bytes: u64,
     /// The zip to write (default ./oneios-logs-<stamp>.zip)
@@ -910,6 +919,8 @@ mod tests {
         let inputs = vec![stage.input("xnuhost")];
         let total = checked_total(&inputs, DEFAULT_MAX_BYTES).unwrap();
         assert!(total > 0);
+        std::fs::File::options().write(true).open(&inputs[0].path).unwrap().set_len(75_000_000).unwrap();
+        assert_eq!(checked_total(&inputs, DEFAULT_MAX_BYTES).unwrap(), 75_000_000);
         let why = checked_total(&inputs, 10).unwrap_err();
         assert!(why.contains("over the cap") && why.contains("max_bytes"), "{why}");
     }
@@ -942,18 +953,45 @@ mod tests {
     }
 
     #[test]
+    fn tracker_accepts_compressible_logs_above_the_wire_limit() {
+        let stage = Stage::new("tracker-large");
+        let input = stage.input("switch");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&input.path).unwrap());
+        let line = "frame ".repeat(128) + "\n";
+        let block = line.repeat(1024);
+        for _ in 0..=TRACKER_MAX_BYTES / block.len() as u64 {
+            file.write_all(block.as_bytes()).unwrap();
+        }
+        file.write_all(b"last event id=A4111111111111111Z\n").unwrap();
+        file.flush().unwrap();
+
+        let mut zip = Vec::new();
+        let options = Options { report: None, redact: true, max_bytes: 0 };
+        let bundle = build_for_tracker(&[input], &options, &mut zip).unwrap();
+        assert!(bundle.raw_bytes > TRACKER_MAX_BYTES);
+        assert!(bundle.zip_bytes <= TRACKER_MAX_BYTES);
+        let (_, log) = unzip(&zip).into_iter().find(|(name, _)| name == "switch.log").unwrap();
+        assert!(log.ends_with(b"last event id=A[imei:1]Z\n"));
+        assert_eq!(log.len() as u64, bundle.raw_bytes - 8);
+    }
+
+    #[test]
     fn tracker_rejects_unredactable_or_oversize_logs_instead_of_omitting() {
         let stage = Stage::new("lossless-refuse");
         let input = stage.input("switch");
-        let options = Options { report: None, redact: true, max_bytes: TRACKER_MAX_BYTES };
+        let options = Options { report: None, redact: true, max_bytes: DEFAULT_MAX_BYTES };
+        build_for_tracker(std::slice::from_ref(&input), &options, &mut Vec::new()).unwrap();
         std::fs::write(&input.path, b"binary\0log").unwrap();
         let mut zip = Vec::new();
         assert!(build_for_tracker(std::slice::from_ref(&input), &options, &mut zip)
             .unwrap_err()
             .to_string()
             .contains("safely redacted"));
-        std::fs::File::create(&input.path).unwrap().set_len(TRACKER_MAX_BYTES + 1).unwrap();
-        assert!(build_for_tracker(&[input], &options, &mut zip).unwrap_err().to_string().contains("100 MB limit"));
+        std::fs::File::create(&input.path).unwrap().set_len(TRACKER_SCAN_BYTES + 1).unwrap();
+        assert!(build_for_tracker(&[input], &options, &mut zip)
+            .unwrap_err()
+            .to_string()
+            .contains("256 MiB source limit"));
         assert!(zip.is_empty());
     }
 
