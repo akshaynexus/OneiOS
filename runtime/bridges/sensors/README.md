@@ -187,3 +187,22 @@ cargo test -p xnuhost motion            # the guest's motion device: its frames,
 
 Not tested on the host: a real hub (no QRTR on the build laptop). The stand-in phone tests `oneios-tool phone qrtr`
 (`tools/oneios-tool/tests/phone/qrtr.sh`).
+
+### Reuse outside the hosted XNU runtime
+
+`Hub::start_with_raw_motion` is the alternative to the hosted aggregate callback. It starts
+only accel/gyro/magnetometer streams and offers each valid physical report exactly once,
+with no fixed-point encoding or reuse of a stale reading from another channel. The caller
+must provide a nonblocking callback and handle its own rate negotiation and bounded delivery
+queue. `Hub::set_active(false)` stops the streams; the raw path does not forward reports
+while paused. Hosted XNU keeps its current callback and units.
+
+Raw records report portrait axes (x right, y toward the top, z out of the screen), signed g
+(face-up at rest is approximately -1 g), radians per second, or microteslas. A record has no
+fused orientation, rotation quaternion, or gravity-subtracted acceleration. SSC tick counts
+are tagged separately from host monotonic nanoseconds and unknown time. An adapter must
+not emit a host-clock timestamp from SSC ticks unless it has verified a clock conversion.
+
+This API adds no guest protocol, panel connection, runtime selection, or readiness claim.
+For an iDroid adapter, verify the exact pinned panel protocol and preserve the Android
+sensor source when SSC permissions or the expected feed are unavailable.
