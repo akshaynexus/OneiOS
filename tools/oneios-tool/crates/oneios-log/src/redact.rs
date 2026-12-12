@@ -555,16 +555,18 @@ fn apply(line: &str, cands: Vec<Cand>, ids: &mut Ids, counts: &mut Counts) -> St
 
 /// A whole text redacted, line by line; `lines` counts the lines that changed.
 fn redact_text(text: &str, ids: &mut Ids, counts: &mut Counts, lines: &mut usize) -> String {
-    text.split('\n')
-        .map(|line| {
-            let red = redact_line(line, ids, counts);
-            if red != line {
-                *lines += 1;
-            }
-            red
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(text.len());
+    for (n, line) in text.split('\n').enumerate() {
+        if n != 0 {
+            out.push('\n');
+        }
+        let red = redact_line(line, ids, counts);
+        if red != line {
+            *lines += 1;
+        }
+        out.push_str(&red);
+    }
+    out
 }
 
 /// The `--check` rescan: the lines (1-based) and kinds that a text still carries. A throwaway id map — only
