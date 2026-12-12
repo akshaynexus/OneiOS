@@ -10,7 +10,10 @@ phone-validated with the required hardware features and safe return.
 
 The [iDroid source pin](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
 is maintained as a GPL-3.0 submodule, not vendored source. The upstream C++
-runtime is a reference and comparison target, not the deliverable. A Rust
+runtime is a reference and comparison target, not the deliverable. The
+[Rust port fork](https://github.com/akshaynexus/ikernel-oneios) starts at the
+same source pin. Move the gitlink to a fork revision only once its Rust
+implementation and tests are available. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.
 The MIT OneiOS tree contains its own driver code, supervision, and the bridge
