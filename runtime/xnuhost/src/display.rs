@@ -4619,7 +4619,7 @@ impl DrmCopyStages {
 /// One damage tile's side, in source pixels: 64 x 64 (16 KiB of B,G,R,X). A cursor or a clock covers a tile or two;
 /// at the 1440 x 3120 panel that is 23 x 49 = 1127 hashes (9 KiB), at the 720 x 1560 upscale source 12 x 25 = 300
 /// (2.4 KiB). A larger tile would copy 4x more per small change; a smaller one would produce more rectangles before
-/// the 8-rectangle cap folds them into the whole frame.
+/// the 8-rectangle cap starts coalescing neighbours.
 const DAMAGE_TILE: u32 = 64;
 
 /// Active-motion gap threshold (40 ms = >=25 Hz animation/scroll bursts) and consecutive frames to bypass tile

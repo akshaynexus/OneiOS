@@ -646,8 +646,7 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     assert!(q.supersede().is_none()); // queue already empty, but generation bumped
     assert!(!q.is_current(popped_gen)); // xh-drm-copy sees stale gen and skips drawing old pixels
 
-    // Case C: two rapid async posts preserve disjoint damage but only notify once. The rectangles are far apart on
-    // purpose: DamageSet merges rectangles that touch (even at a corner), so a touching pair would come back as one.
+    // Case C: two rapid async posts preserve disjoint damage but only notify once.
     let (g3, _, wake3) = q.post(make_job(12, (0, 0, 50, 50)), false).unwrap();
     let (g4, _, wake4) = q.post(make_job(13, (200, 200, 50, 50)), false).unwrap();
     assert!(wake3 && !wake4);
@@ -660,7 +659,6 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     // backpressure while preserving merged damage, and once popped the next frame acks at enqueue again.
     let (g_send1, ack_send1, wake_send1) = q.post(make_job(20, (0, 0, 40, 40)), true).unwrap();
     assert!(ack_send1, "empty DRM mailbox answers at enqueue under display-ack=send");
-    // Disjoint again: a corner-touching pair would be merged into one rectangle by DamageSet.
     let (g_send2, ack_send2, wake_send2) = q.post(make_job(21, (200, 200, 40, 40)), true).unwrap();
     assert!(!ack_send2, "second unpopped frame falls back to done backpressure");
     assert!(wake_send1 && !wake_send2);
@@ -690,17 +688,19 @@ fn drm_damage_avoids_copying_the_gap_and_bounds_fragmentation() {
     damage.add((1376, 3056, 64, 64));
     assert_eq!(damage.rects(), &[(0, 0, 64, 64), (1376, 3056, 64, 64)]);
     assert_eq!(damage.bbox(), (0, 0, 1440, 3120));
-    // A tile touching the first one extends it (damage.rs merges rectangles that overlap or touch).
+    // A tile touching the first one extends it (damage.rs joins these aligned rectangles).
     damage.add((64, 0, 64, 64));
     assert_eq!(damage.rects(), &[(1376, 3056, 64, 64), (0, 0, 128, 64)]);
-    // Up to MAX_DAMAGE_RECTS separate regions are kept; the next folds them into the box of them all.
+    // Up to MAX_DAMAGE_RECTS separate regions are kept; the next merges the cheapest pair.
     let mut many = DamageSet::EMPTY;
     for i in 0..damage::MAX_DAMAGE_RECTS as u32 {
         many.add((i * 16, 0, 8, 8));
     }
     assert_eq!(many.rects().len(), damage::MAX_DAMAGE_RECTS);
     many.add((900, 900, 10, 10));
-    assert_eq!(many.rects(), &[(0, 0, 910, 910)], "the ninth becomes the box of them all");
+    assert_eq!(many.rects().len(), damage::MAX_DAMAGE_RECTS);
+    assert!(many.rects().contains(&(900, 900, 10, 10)));
+    assert!(many.rects().contains(&(0, 0, 24, 8)));
     // A whole-frame write absorbs later partial damage.
     let mut full = DamageSet::full(1440, 3120);
     full.add((10, 20, 30, 40));
@@ -2010,8 +2010,7 @@ fn sparse_tile_damage_does_not_arm_motion_bypass() {
     track.begin_frame(1_000_000);
     track.commit(0);
 
-    // Nine separated changes along the diagonal exhaust the eight rectangles,
-    // so the copy hint becomes the whole panel even though only nine tiles differ.
+    // Nine separated changes exhaust the cap, but motion must still use the number of changed pixels.
     for i in (0..17).step_by(2) {
         track.scratch[i * 17 + i] = 1;
     }
