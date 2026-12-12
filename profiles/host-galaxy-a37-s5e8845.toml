@@ -17,8 +17,8 @@ kernel = "6.1.162-android14-11"        # [F] owner-provided device information
 root = "[U] (not a port default)"
 
 [cpu]
-# [F] /proc/cpuinfo MIDR part values: 4x Cortex-A55 (0xd05) + 4x Cortex-A720 (0xd41).
-topology = "a720-4 + a55-4"
+# [F] /proc/cpuinfo MIDR parts: 4x Cortex-A55 (0xd05) + 4x Cortex-A78 (0xd41). Linux ARM CPU IDs map 0xd41 to A78; A720 is 0xd81. Samsung Exynos 1480 specs agree.
+topology = "a78-4 + a55-4"
 nvcpu_default = 8
 
 [memory]
@@ -29,9 +29,9 @@ swap_gb = 8
 
 [gpu]
 # [F] renderD128 uevent reports DRIVER=sgpu; /dev/udmabuf and /dev/dma_heap/system exist.
-# vendor/device and module version sysfs files were absent. Xclipse 530 is the SoC-family identification [I].
+# vendor/device and module version sysfs files were absent. Samsung identifies Exynos 1480's GPU as Xclipse 530 [F]; the phone's active DRM driver is sgpu.
 # A55 has a documented sgpu/udmabuf import fault; A37 has not been tested for it.
-chip_name = "Samsung sgpu (Exynos 1480 / Xclipse 530 family)"
+chip_name = "Samsung Xclipse 530 (DRM driver: sgpu)"
 kgsl_device = "none"
 dri_device = "/dev/dri/renderD128"
 udmabuf = "[F] /dev/udmabuf exists; size_limit_mb and list_limit not yet read"
@@ -41,7 +41,7 @@ display_hz = 60 # explicit guest refresh cap; parser maps this to display-hz=60
 ram_heap = "[U] deliberately not enabled until A37 import path is validated"
 
 [panel]
-# [F] 1080x2340 panel; owner reports 120/60 Hz modes.
+# [F] Samsung: 6.7-inch FHD+ 1080x2340 Super AMOLED, up to 120 Hz; owner reports 120/60 Hz modes.
 native_resolution = "1080x2340"
 refresh_hz = 120
 fallback = "1080x2340@120"
