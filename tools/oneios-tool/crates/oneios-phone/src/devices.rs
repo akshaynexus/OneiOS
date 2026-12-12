@@ -86,7 +86,7 @@ fn device_tested(name: &str) -> bool {
 
 fn device_images(name: &str) -> &'static [&'static str] {
     match name {
-        "galaxy-a56" | "galaxy-a55" | "galaxy-a35" => &["20F66"],
+        "galaxy-a56" | "galaxy-a55" | "galaxy-a37" | "galaxy-a35" => &["20F66"],
         _ => &["24B156", "24A446"],
     }
 }
@@ -94,6 +94,7 @@ fn device_images(name: &str) -> &'static [&'static str] {
 fn device_note(name: &str) -> Option<&'static str> {
     match name {
         "galaxy-s24-ultra" => None,
+        "galaxy-a37" => Some("Experimental hosted-only Galaxy A37 profile. The device properties, SGPU node, display and touch device were read on an SM-A376B, but no iOS boot, graphics, touch session or in-place return to One UI has been verified. The A55 on the same SoC family has a documented SGPU/udmabuf import hazard; the A37 memory-import path has not been tested, so do not start a guest until it is validated. Android takeover is disabled."),
         "galaxy-s26-ultra" => Some("On the Galaxy S26 Ultra iOS ran only in another fork's root-only test, never through this switch; its watchdog hand-off and the return to One UI in place are not verified there. A return that fails restarts the phone into One UI."),
         "galaxy-s25-ultra" => Some("On the Galaxy S25 Ultra this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25-ultra host row; another fork reports sessions and a return in place on an SM-S938B, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25 Ultra here. A return that fails restarts the phone into One UI."),
         "galaxy-s25-plus" => Some("On the Galaxy S25+ this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25-plus host row (1440x3120@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25+ here. A return that fails restarts the phone into One UI."),
