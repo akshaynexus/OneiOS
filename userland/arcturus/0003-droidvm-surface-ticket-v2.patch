@@ -1,0 +1,169 @@
+diff --git a/package/DroidVMVirtioGpu3D.cpp b/package/DroidVMVirtioGpu3D.cpp
+index c50a153..9be1205 100644
+--- a/package/DroidVMVirtioGpu3D.cpp
++++ b/package/DroidVMVirtioGpu3D.cpp
+@@ -863,9 +863,9 @@ IOReturn hold(Client *c, uint64_t ticket, uint64_t &answer) {
+ // IOSurfaces each command buffer uses as it commits it (a ticket, with each surface marked written or only read) and ends the
+ // ticket once the command buffer has completed. The IOSurface user client's lock trap (XNU calls droidvm_user_client_trap_hook)
+ // waits for the tickets begun before it: a read lock for those writing the surface, a write lock for every one using it.
+-struct SurfaceUse { uint32_t surface; bool write; Client *client; uint64_t ticket; };
++struct SurfaceUse { uint32_t surface; bool write, strict; Client *client; uint64_t ticket; };
+ SurfaceUse gSurfaceUses[MaxSurfaceUses];
+-uint32_t gSurfaceUseCount, gSurfaceWaiters;
++uint32_t gSurfaceUseCount, gStrictSurfaceUseCount, gSurfaceWaiters;
+ uint64_t gSurfaceTickets;                // tickets given, the latest
+ IOLock *gSurfaceLock;
+ const OSMetaClass *gSurfaceClientMeta;   // IOSurfaceRootUserClient's, once seen
+@@ -881,6 +881,7 @@ uint32_t endSurfaceUses(Client *c, uint64_t ticket) {
+     uint32_t ended = 0;
+     for (uint32_t i = 0; i < gSurfaceUseCount;) {
+         if (gSurfaceUses[i].client == c && (!ticket || gSurfaceUses[i].ticket == ticket)) {
++            if (gSurfaceUses[i].strict) --gStrictSurfaceUseCount;
+             gSurfaceUses[i] = gSurfaceUses[--gSurfaceUseCount];
+             ++ended;
+         } else {
+@@ -977,21 +978,121 @@ void awaitWriters(Client *c, uint64_t ticket) {
+ }
+ // What a caller asks of surfaceAccess in the pad word: wait for the writers of its ticket's read surfaces (awaitWriters), or
+ // whether this kernel does (the answer is SurfaceWaitAnswer; an older one began a ticket of no surfaces, which the caller ends).
+-enum : uint32_t { SurfaceAwaitWriters = 1, SurfaceAskAwait = 2 };
++enum : uint32_t {
++    SurfaceAwaitWriters = 1, SurfaceAskAwait = 2,
++    SurfaceAskStrict = 3, SurfaceBeginStrict = 4, SurfaceWaitStrict = 5, SurfaceEndStrict = 6
++};
++constexpr uint64_t SurfaceStrictAnswer = 0x5375726641636332ULL; // SurfAcc2
++struct SurfaceRecord { uint32_t surface, written; };
++
++// gSurfaceLock held. Only tickets which completed an atomic strict begin
++// qualify. A legacy ticket may have lost some of its registered records.
++bool ownsStrictSurfaceTicket(Client *c, uint64_t ticket) {
++    for (uint32_t i = 0; i < gSurfaceUseCount; ++i) {
++        const auto &use = gSurfaceUses[i];
++        if (use.client == c && use.ticket == ticket && use.strict) return true;
++    }
++    return false;
++}
++
++bool isStrictSurfaceTicket(uint64_t ticket) {
++    for (uint32_t i = 0; i < gSurfaceUseCount; ++i)
++        if (gSurfaceUses[i].ticket == ticket && gSurfaceUses[i].strict) return true;
++    return false;
++}
++
++// Strict clients wait on all earlier conflicting tickets, including those
++// from a different queue of the same process. A strict wait preserves FIFO
++// by never waiting on a later ticket.
++bool conflictsWithEarlierSurfaceUse(Client *c, uint64_t ticket) {
++    for (uint32_t i = 0; i < gSurfaceUseCount; ++i) {
++        const auto &mine = gSurfaceUses[i];
++        if (mine.client != c || mine.ticket != ticket) continue;
++        for (uint32_t j = 0; j < gSurfaceUseCount; ++j) {
++            const auto &other = gSurfaceUses[j];
++            if (other.ticket < ticket && other.surface == mine.surface && (mine.write || other.write))
++                return true;
++        }
++    }
++    return false;
++}
++
++IOReturn strictSurfaceAccess(Client *c, uint32_t op, uint64_t ticket, uint32_t count, const uint8_t *records,
++                             IOLock *lock, uint64_t &answer) {
++    answer = 0;
++    if (op == SurfaceAskStrict) {
++        if (ticket || count) return kIOReturnBadArgument;
++        answer = SurfaceStrictAnswer;
++        return kIOReturnSuccess;
++    }
++    if (op == SurfaceBeginStrict) {
++        if (ticket || !count) return kIOReturnBadArgument;
++        // Decode and validate all records before taking the lock; the
++        // IOKit method's input is stable, but need not be aligned.
++        SurfaceRecord parsed[MaxSurfacesPerCall];
++        memcpy(parsed, records, count * sizeof(SurfaceRecord));
++        for (uint32_t i = 0; i < count; ++i) {
++            if (!parsed[i].surface || parsed[i].written > 1) return kIOReturnBadArgument;
++            for (uint32_t j = 0; j < i; ++j)
++                if (parsed[j].surface == parsed[i].surface) return kIOReturnBadArgument;
++        }
++        IOLockLock(lock);
++        if (count > MaxSurfaceUses - gSurfaceUseCount || gSurfaceTickets == UINT64_MAX) {
++            IOLockUnlock(lock);
++            return kIOReturnNoResources;
++        }
++        answer = ++gSurfaceTickets;
++        for (uint32_t i = 0; i < count; ++i)
++            gSurfaceUses[gSurfaceUseCount++] = {parsed[i].surface, parsed[i].written != 0, true, c, answer};
++        gStrictSurfaceUseCount += count;
++        droidvm_surface_stats[0] = droidvm_surface_stats[0] + 1;
++        IOLockUnlock(lock);
++        return kIOReturnSuccess;
++    }
++    if (!ticket || count) return kIOReturnBadArgument;
++    IOLockLock(lock);
++    IOReturn status = kIOReturnSuccess;
++    if (!ownsStrictSurfaceTicket(c, ticket)) {
++        status = kIOReturnNotPermitted;
++    } else if (op == SurfaceEndStrict) {
++        endSurfaceUses(c, ticket);
++        droidvm_surface_stats[1] = droidvm_surface_stats[1] + 1;
++    } else if (op == SurfaceWaitStrict) {
++        uint64_t deadline = 0;
++        clock_interval_to_deadline(droidvm_surface_read_wait_ms, kMillisecondScale, &deadline);
++        while (conflictsWithEarlierSurfaceUse(c, ticket)) {
++            ++gSurfaceWaiters;
++            const int woke = IOLockSleepDeadline(lock, &gSurfaceUses, deadline, THREAD_UNINT);
++            --gSurfaceWaiters;
++            if (!ownsStrictSurfaceTicket(c, ticket)) { status = kIOReturnNotPermitted; break; }
++            if (woke == THREAD_TIMED_OUT && conflictsWithEarlierSurfaceUse(c, ticket)) {
++                status = kIOReturnTimeout;
++                break;
++            }
++        }
++    } else {
++        status = kIOReturnUnsupported;
++    }
++    if (status == kIOReturnSuccess) answer = ticket;
++    IOLockUnlock(lock);
++    return status;
++}
+ constexpr uint64_t SurfaceWaitAnswer = 0x5265616457616974ULL;   // "ReadWait"
+ // OpSurfaceAccess. In: {ticket, count, pad} then count records {IOSurface ID, written}; out: the ticket. Ticket 0 begins one with
+ // these surfaces; a ticket of the caller's adds them to it; a ticket with no surfaces ends it. pad SurfaceAwaitWriters with a
+ // ticket and no surfaces waits for the writers of its read surfaces instead; pad SurfaceAskAwait answers SurfaceWaitAnswer.
+ IOReturn surfaceAccess(Client *c, const void *in, size_t inSize, uint64_t &answer) {
+     struct Head { uint64_t ticket; uint32_t count, pad; };
+-    struct Record { uint32_t surface, written; };
+     Head head;
+     if (inSize < sizeof head) return kIOReturnBadArgument;
+     memcpy(&head, in, sizeof head);
+-    if (head.count > MaxSurfacesPerCall || inSize != sizeof head + head.count * sizeof(Record)) return kIOReturnBadArgument;
++    if (head.count > MaxSurfacesPerCall || inSize != sizeof head + head.count * sizeof(SurfaceRecord)) return kIOReturnBadArgument;
+     IOLock *lock = surfaceLock();
+     if (!lock) return kIOReturnNoMemory;
+     if (!droidvm_user_client_trap_hook) droidvm_user_client_trap_hook = &surfaceTrap;   // locks wait once there is work to wait for
++    if (head.pad >= SurfaceAskStrict && head.pad <= SurfaceEndStrict)
++        return strictSurfaceAccess(c, head.pad, head.ticket, head.count,
++                                   static_cast<const uint8_t *>(in) + sizeof head, lock, answer);
+     if (head.pad == SurfaceAskAwait && !head.ticket && !head.count) { answer = SurfaceWaitAnswer; return kIOReturnSuccess; }
+     if (head.pad == SurfaceAwaitWriters) {
+         if (!head.ticket || head.count) return kIOReturnBadArgument;
+@@ -1007,15 +1108,17 @@ IOReturn surfaceAccess(Client *c, const void *in, size_t inSize, uint64_t &answe
+         droidvm_surface_stats[1] = droidvm_surface_stats[1] + 1;
+     } else if (head.ticket > gSurfaceTickets) {
+         status = kIOReturnBadArgument;
++    } else if (head.ticket && gStrictSurfaceUseCount && isStrictSurfaceTicket(head.ticket)) {
++        status = kIOReturnNotPermitted;
+     } else {
+         if (!head.ticket) droidvm_surface_stats[0] = droidvm_surface_stats[0] + 1;
+         answer = head.ticket ? head.ticket : ++gSurfaceTickets;
+         const uint8_t *records = static_cast<const uint8_t *>(in) + sizeof head;
+         for (uint32_t i = 0; i < head.count; ++i) {
+-            Record record;
++            SurfaceRecord record;
+             memcpy(&record, records + i * sizeof record, sizeof record);
+             if (gSurfaceUseCount == MaxSurfaceUses) { droidvm_surface_stats[3] = droidvm_surface_stats[3] + 1; continue; }
+-            gSurfaceUses[gSurfaceUseCount++] = {record.surface, record.written != 0, c, answer};
++            gSurfaceUses[gSurfaceUseCount++] = {record.surface, record.written != 0, false, c, answer};
+         }
+     }
+     IOLockUnlock(lock);

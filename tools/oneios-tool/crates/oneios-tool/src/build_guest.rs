@@ -10,6 +10,8 @@ use oneios_common::job;
 use oneios_ios::{macho::MachO, metal, sign};
 use rayon::prelude::*;
 
+#[path = "build_arcturus.rs"]
+mod arcturus_build;
 #[path = "build_fairplay.rs"]
 mod fairplay_build;
 #[path = "build_metal.rs"]
@@ -157,6 +159,12 @@ enum Action {
     Addon(AddonOutput),
     /// Prepare the metal2vulkan-rt source, host checks/tests, or iOS bridge.
     MetalRt(RtOutput),
+    /// Check experimental Arcturus surface ticket handlers on the host.
+    Arcturus {
+        /// Path to DroidVMVirtioGpu3D.cpp with the V2 ticket patch applied.
+        #[arg(long)]
+        guest_source: PathBuf,
+    },
     /// Build sapd and fetch its verified assets; injection is explicit here.
     Sapd(sapd_build::Options),
     /// Validate and manifest local FairPlay/CoreFP materials (no network).
@@ -182,6 +190,9 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
 }
 
 fn execute(root: &Path, action: Action) -> Result<()> {
+    if let Action::Arcturus { guest_source } = &action {
+        return arcturus_build::test_surface_ticket(root, guest_source);
+    }
     if let Action::Radeon { out } = &action {
         return build_radeon(root, out.as_deref());
     }
@@ -205,7 +216,12 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         Action::Camera(settings) => &settings.guest,
         Action::Addon(settings) => &settings.guest,
         Action::Metal(settings) => &settings.guest,
-        Action::Compat(_) | Action::MetalRt(_) | Action::Sapd(_) | Action::Fairplay(_) | Action::Radeon { .. } => {
+        Action::Compat(_)
+        | Action::MetalRt(_)
+        | Action::Sapd(_)
+        | Action::Fairplay(_)
+        | Action::Arcturus { .. }
+        | Action::Radeon { .. } => {
             unreachable!()
         }
     };

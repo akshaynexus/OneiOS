@@ -30,6 +30,11 @@ xnuhost: src/virtio_gpu.rs (the device) -> src/gpu3d.rs -> src/gpu3d_kgsl.rs    
 drm2kgsl (external/virglrenderer src/drm/drm2kgsl, linked in) -> ioctl on /dev/kgsl-3d0      ran on the phone (2026-11-23)
 ```
 
+The experimental Arcturus connection treats a change to the MSM shared async-error
+counter as a failed draw even when the transport fence retires. It closes off further
+use of that context rather than presenting stale output. This does not change the
+shipping Metal path.
+
 ## 2. Host side (`runtime/xnuhost`)
 
 The [frame handoff changes](idroid-frame-handoff.md) retain disjoint DRM damage and publish simultaneous virtio-GPU fence completions with one queue notification. They do not change render resolution.

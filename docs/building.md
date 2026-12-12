@@ -79,6 +79,10 @@ one out. The FairPlay bridge must be compiled into the supplied kernel and is en
 (`oneios-fairplay=0` disables it). The sapd kit is included by default in the new Data seed. It leaves the stock
 OS launchd cache intact and does not migrate an existing Data store.
 
+To run the experimental Arcturus ticket host fixture, use
+`oneios-tool build guest arcturus --guest-source PATH` after applying the ticket
+patch to the pinned guest source (see [Arcturus](../userland/arcturus/README.md)).
+
 ## 0. Prerequisites
 
 | Tool | For | Notes |

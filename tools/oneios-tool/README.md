@@ -18,6 +18,7 @@ IR support) and `spirv-val` (SPIRV-Tools with Vulkan 1.3 validation). This comma
 require a handset or iOS SDK.
 
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
+`build guest arcturus --guest-source PATH` runs the host fixture against the patched guest ticket handlers.
 
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
 script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](todo_rust.md).
