@@ -278,3 +278,8 @@ pin changed; the commits are those read. Taken since (fix/s24-fps-heat-camera, 2
   source for the GMU's HFI protocol, not a blob, and is not needed here.
 - A pin moves by a new commit in `scripts/setup/get-references.sh` (or `kernel/pins.sh` for the kernel's four), with
   the reason in the commit message.
+
+
+## Native runtime reference pin
+
+The GPL-3.0 iDroid source is pinned at `23408440acd7d2b1155d2ba399cb14f0999a1724` in `external/ikernel-oneios` for the separate Rust ikernel port. See [Native iOS runtime](native-runtime.md) for the licensing and driver boundaries. This is not an input to existing hosted builds.
