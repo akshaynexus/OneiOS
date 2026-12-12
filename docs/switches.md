@@ -141,7 +141,7 @@ the same camera plug-in; they differ in the bridge's runtime (`userland/metal/rt
 
 | Add-on | Built by | Default | What |
 |---|---|---|---|
-| rt | `scripts/release/release.sh` (default) / `oneios-tool build guest metal` | **yes for releases** (since v0.1.38) | metal2vulkan `development` 89fb42079 (`metal2vulkan-runtime` 0.2) with `userland/metal/rt/patches` 0001-0021 and the rewritten bridge |
+| rt | `scripts/release/release.sh` (default) / `oneios-tool build guest metal` | **yes for releases** (since v0.1.38) | metal2vulkan `development` d8735b75 (`metal2vulkan-runtime` 0.2) with `userland/metal/rt/patches` 0001-0038 and the rewritten bridge |
 | 624bab3 | `scripts/release/release.sh --metal-legacy` / `oneios-tool build guest metal --no-metal-rt` | fallback only (publishing requires `ONEIOS_ALLOW_LEGACY_METAL=1`) | the old runtime and its 56 patches; kept as the fallback |
 
 Each build writes `NativeAdrenoMetal.runtime` (`624bab3` or `rt`) beside its bundle; the CDHashes of a pair the Mac
