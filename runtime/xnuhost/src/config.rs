@@ -2800,7 +2800,8 @@ impl Config {
             && self.input
             && (!configured_mode || self.session_mode == SessionMode::Takeover);
         let s24_drm = s24_takeover && self.display == DisplayBackend::Drm;
-        let drm_defaults: &[&str] = if s24_drm { &["gpu-kgsl-ui-rb=1", "display-drm-gpu-blit=1"] } else { &[] };
+        // Keep the experimental Vulkan copy opt-in: it delays flush ACKs even if its worker falls back to CPU copy.
+        let drm_defaults: &[&str] = if s24_drm { &["gpu-kgsl-ui-rb=1"] } else { &[] };
         // Keep S24 Ultra's usage-based GPU/CPU hold defaults (`gpu-level=hold`, `gpu-anim-hold-ms=1200`,
         // `cpu-ui-hold-ms=250`) intact on Takeover so Adreno 750 ramps to 1000 MHz during active frames and
         // drops back to the governor at idle (instead of starting active frames at 80 MHz under `deadline`).

@@ -106,7 +106,7 @@ static TABLE: [HostDevice; 13] = [
     // up under load and to 0 at idle with full hardware clocks available), sensors-hz=20, ram-session-reserve=2048M,
     // thermal-cap-uclamp-max=640 + thermal-cap-dwell-ms=30000 (keeps case safeguard without holding 43% for 2 min),
     // and hosted 0115/0117/0122/0125/prox/baro + oneios-fault-around=8 (Boot 15k showed 5.1M TLB fills/30s with
-    // fault-around=0). Confirmed SM-S928 Takeover DRM also enables gpu-kgsl-ui-rb=1 and display-drm-gpu-blit=1 via
+    // fault-around=0). Confirmed SM-S928 Takeover DRM also enables gpu-kgsl-ui-rb=1 via
     // xnuhost's host layer. Explicit xnuhost.conf or CLI settings always win.
     // env (2026-12-06, Boot11 S24 Ultra A/B proof): ONEIOS_CPU_FAST_FIRST=1 + ONEIOS_CPU_PIN_CORE_CTL=1 dropped first
     // frame 79 s -> 44 s (-44%), host IRQ CPU 47-64% -> 12-25%, active scroll hit 45-49 fps (p50 10.5 ms), touch read
