@@ -29,8 +29,14 @@ const NET_HDR: usize = 12;
 const CONTROL_TYPE: u16 = 0x88b5;
 const CONTROL_FRAME_MAX: usize = crate::wifi::proto::OW_AWDL_FRAME_MAX;
 pub const CONTROL_WAIT_MS: u64 = 50;
-/// How long a data frame waits for the guest to give buffers back before it is dropped.
-pub const DATA_WAIT_MS: u64 = 20;
+/// How long a data frame waits for the guest to give buffers back before it is dropped. A drop here is a TCP loss,
+/// and TCP halves its window for each: 20 ms (until 2026-12-12) dropped 51 frames in the fastest Wi-Fi minute on
+/// record (1796972397.log 115191: 272832 frames, 1204 waits, the longest that got a buffer 20085 us, the cap), about
+/// 1 in 5000, which holds a download near 100 Mb/s whatever the radio does. While the frame waits, the AF_PACKET
+/// socket's receive buffer (wifi::wlan's PACKET_RCVBUF, 16 MiB after the kernel doubles it, about 7000 frames) holds
+/// what comes in, as a NIC's host queue would: about 200 ms at 400 Mb/s, so 150 ms waits out a stalled guest without
+/// the host dropping first. The frames thread waits; the guest's own sends do not (they go out on its vCPU).
+pub const DATA_WAIT_MS: u64 = 150;
 
 fn is_control(frame: &[u8]) -> bool {
     frame.len() >= 14 && u16::from_be_bytes([frame[12], frame[13]]) == CONTROL_TYPE

@@ -385,6 +385,14 @@ impl St {
         self.ctx.iter_mut().find(|c| c.id == id)
     }
 
+    /// The slots of contexts `id` and `other` when both live and belong to two processes (two contexts of one Metal
+    /// process share a name): note_pages's pair.
+    fn other_process(&self, id: u32, other: u32) -> Option<(usize, usize)> {
+        let ai = self.ctx.iter().position(|c| c.id == id)?;
+        let oi = self.ctx.iter().position(|c| c.id == other)?;
+        (ai != oi && self.ctx[ai].name() != self.ctx[oi].name()).then_some((ai, oi))
+    }
+
     fn class_of(&self, name: &[u8], hint: u8, qos: u8, shown: bool) -> Class {
         policy::class_of(name, hint, qos, shown, self.background.as_deref(), self.front.as_deref())
     }
@@ -553,6 +561,7 @@ impl St {
 /// drm2kgsl's retire callback: the stats, the level's frame, then the device's answer.
 fn fence_retired(ctx: u32, ring: u32, fence: u64) {
     let now = now_us();
+    let mut render = false;
     let (step_down, retire) = {
         let mut g = st();
         let Some(s) = g.as_mut() else { return };
@@ -561,6 +570,7 @@ fn fence_retired(ctx: u32, ring: u32, fence: u64) {
         let mut fg_done = 0;
         let mut t = std::mem::take(&mut s.t);
         if let Some(c) = s.find(ctx).filter(|_| (ring as usize) < STAT_RINGS) {
+            render = c.render;
             let r = ring as usize;
             // Mergeable fences: this one and every earlier one of the ring are done.
             while c.count[r] > 0 {
@@ -609,8 +619,26 @@ fn fence_retired(ctx: u32, ring: u32, fence: u64) {
     if let Some(action) = step_down {
         apply_action(action);
     }
+    if render {
+        render_fence_thread();
+    }
     if let Some(f) = retire {
         f(ctx, ring, fence);
+    }
+}
+
+thread_local! {
+    static UI_CLAMPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The thread that retires the render server's fences (drm2kgsl's wait on a timeline, made in C) wakes when the GPU
+/// is done and hands the frame's fence back to the guest: the lanes' UI `uclamp.min` (virtio_gpu.rs lane_start), once
+/// per thread, the first time it retires one of the render server's fences. Other contexts' threads keep the
+/// scheduler's default.
+fn render_fence_thread() {
+    if !UI_CLAMPED.get() {
+        UI_CLAMPED.set(true);
+        crate::virtio_gpu::apply_ui_uclamp();
     }
 }
 
@@ -740,19 +768,30 @@ impl Kgsl {
     /// the two is the render server, the other is `shown`, which keeps it out of the background class for the rest of
     /// its life (a widget renderer, a poster, a keyboard: the user sees what it draws). Two contexts of one process
     /// (every Metal process holds two) are not another process. On the device's lanes, as virglrenderer's tables are.
+    ///
+    /// `ST` is never held across a renderer call here: `d2k::submit_fence` holds the renderer's lock when a fence
+    /// retires inline (ring 0, or a queue with no out-fence) and [`fence_retired`] then takes `ST`, so `ST` -> renderer
+    /// lock would be the other order: the slow lane (an app's blob over a surface the render server also maps) and the
+    /// fast lane (a fence of the render server) waiting for each other for ever, every GPU command stopped.
     fn note_pages(&self, id: u32, res: u32, page: u64) {
-        let seen = {
+        let other = {
             let mut g = st();
             let Some(s) = g.as_mut() else { return };
             let Some(other) = s.pages.note(page, res, id) else { return };
-            let (Some(ai), Some(oi)) =
-                (s.ctx.iter().position(|c| c.id == id), s.ctx.iter().position(|c| c.id == other.ctx))
-            else {
-                return;
-            };
-            if ai == oi || !d2k::resource_exists(other.res) || s.ctx[ai].name() == s.ctx[oi].name() {
+            if s.other_process(id, other.ctx).is_none() {
                 return;
             }
+            other
+        };
+        // The other's blob may be gone already (its pages reused): the renderer's lock, with `ST` released.
+        if !d2k::resource_exists(other.res) {
+            return;
+        }
+        let seen = {
+            let mut g = st();
+            let Some(s) = g.as_mut() else { return };
+            // Looked up again: a context may have ended while `ST` was released.
+            let Some((ai, oi)) = s.other_process(id, other.ctx) else { return };
             s.ctx[ai].shared = true;
             s.ctx[oi].shared = true;
             if s.ctx[ai].render == s.ctx[oi].render {

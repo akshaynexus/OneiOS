@@ -104,6 +104,9 @@ pub struct MemoryWatch {
     pressure_swap_ins: u64,
     /// the trim's pressure mode (task.rs, "The trim"): on under the headroom (plus TRIM_PRESSURE_MARGIN)
     trim_pressed: bool,
+    /// when the host last swapped in at TRIM_PRESSURE_SWAP_IN or more (mono s): the trim's shallow pressure lasts
+    /// PRESSURE_CALM_S after it
+    trim_swap_at: Option<u64>,
     trim_budgeted: bool,
     trim_psi: Option<TrimPsi>,
     /// the host before the prefault (the hold line, held_tick): its memory by user, MemFree, MemAvailable, the THP
@@ -358,9 +361,13 @@ impl MemoryWatch {
         let reserve = config.ram_session_reserve;
         self.low_watch(config, now, available);
         // The trim's pressure mode (task.rs, "The trim"): with MemAvailable under the headroom (plus
-        // TRIM_PRESSURE_MARGIN), tasks idle TASK_TRIM_IDLE_PRESSED s are trimmed; off again PRESSURE_CALM_MARGIN
-        // (128 MiB) above that (no flapping at the line).
-        let pressed = config::trim_pressure_step(self.trim_pressed, available, reserve);
+        // TRIM_PRESSURE_MARGIN) and a swap-in burst in the last PRESSURE_CALM_S, or TRIM_PRESSURE_DEEP under
+        // it, tasks idle TASK_TRIM_IDLE_PRESSED s are trimmed (config::trim_pressure_step has the exits).
+        if rate >= config::TRIM_PRESSURE_SWAP_IN {
+            self.trim_swap_at = Some(now);
+        }
+        let swapped_recently = self.trim_swap_at.is_some_and(|at| now - at < config::PRESSURE_CALM_S);
+        let pressed = config::trim_pressure_step(self.trim_pressed, available, reserve, swapped_recently);
         let budgeted = if config.task_trim && crate::task::trim_pacing_enabled(config) {
             // The real phone's /proc/meminfo and /proc/pressure/memory refer to the same host.
             // Don't combine synthetic or alternate meminfo samples with unrelated host PSI.
@@ -833,7 +840,7 @@ pub fn ram_choice_log(config: &Config) {
                 "memory: ram={} MiB is more than this host can hold without swapping it ({} MiB fit): the host will swap iOS's RAM; give ram=auto or ram={}M",
                 config.ram_bytes >> 20,
                 config.ram_fit >> 20,
-                (config.ram_fit >> 20) & !255
+                (config.ram_fit & !(config.ram_auto_step() - 1)) >> 20
             );
         }
         return;
@@ -846,7 +853,7 @@ pub fn ram_choice_log(config: &Config) {
         None => "?",
     };
     logi!(
-        "memory: ram=auto: host MemTotal {} MiB, MemAvailable {} MiB; the guest gets {} MiB: the least of {}% ({} MiB), MemTotal less the host's floor of {} MiB ({} MiB) and {}, in 256 MiB steps ({} decides)",
+        "memory: ram=auto: host MemTotal {} MiB, MemAvailable {} MiB; the guest gets {} MiB: the least of {}% ({} MiB), MemTotal less the host's floor of {} MiB ({} MiB) and {}, in {} MiB steps ({} decides)",
         total >> 20,
         config.ram_auto_available >> 20,
         config.ram_bytes >> 20,
@@ -855,6 +862,7 @@ pub fn ram_choice_log(config: &Config) {
         floor >> 20,
         total.saturating_sub(floor) >> 20,
         if config.ram_fit_on { fits.as_str() } else { "nothing else (ram-fit=0)" },
+        config.ram_auto_step() >> 20,
         bound
     );
 }

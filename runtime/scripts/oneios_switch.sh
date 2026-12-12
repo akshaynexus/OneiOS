@@ -867,7 +867,8 @@ takeover_checks() { # <xnuhost to ask>
 
 # The Android takeover's CPU cap (--cpu-cap) uses two independent readings in tenths of a degree C. The case sensor
 # (Samsung's lrp; the board thermistor where there is none) applies the reversible cap already used by the app's
-# takeover path: 45/47/50 C, with 2 C hysteresis, at 80/65/50 % of each policy's top. The cell
+# takeover path: 45/47/50 C (the S24 Ultra: 50/53/55 C since 2026-12-12, s24-case-cpu-cap), with 2 C hysteresis, at
+# 80/65/50 % of each policy's top. The cell
 # (power_supply/battery/temp) retains its own safety thresholds: 50 C -> 80 %, 52 C -> 60 %, and 55 C -> 60 % plus
 # a return to One UI (session/return.request). A case-only level 3 never asks for a return. The stricter of the two
 # requested percentages is applied. A case level falls one step only after it is 2 C below that level for 3
@@ -888,6 +889,14 @@ cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
 }
 cap_case_level() { # <case> <margin>, tenths of a degree: LV; matches app/switcher/assets/oneos_switch.sh
     cl_b=$(($1 + $2))
+    if [ "$CASE_POLICY" = s24u-hot ]; then
+        # The S24 Ultra's owner-chosen case steps (2026-12-12): 50/53/55 C at the same 80/65/50 %.
+        if [ "$cl_b" -ge 550 ]; then LV=3
+        elif [ "$cl_b" -ge 530 ]; then LV=2
+        elif [ "$cl_b" -ge 500 ]; then LV=1
+        else LV=0; fi
+        return 0
+    fi
     if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge 500 ]; then LV=3
     elif [ $cl_b -ge 470 ]; then LV=2
     elif [ $cl_b -ge 450 ]; then LV=1
@@ -1006,6 +1015,11 @@ case "$MODE" in
             case "$(takeover_conf s25-case-cpu-cap):$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" in
                 1:pa1q:SM8750:lrp|yes:pa1q:SM8750:lrp|true:pa1q:SM8750:lrp) CASE_POLICY=s25-lrp ;;
             esac
+        fi
+        # Galaxy S24 Ultra (e3q / SM8650, lrp): the owner raised the case steps to 50/53/55 C (2026-12-12);
+        # s24-case-cpu-cap=standard in the session config puts back 45/47/50 C. The battery cap is unchanged.
+        if [ "$CASE_POLICY:$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" = standard:e3q:SM8650:lrp ]; then
+            case "$(takeover_conf s24-case-cpu-cap)" in standard|0|no|false) ;; *) CASE_POLICY=s24u-hot ;; esac
         fi
         CELL_F="$T/sys/class/power_supply/battery/temp"
         cap_case_step() {
@@ -2151,7 +2165,8 @@ kill -9 $(pidof zygote64) $(pidof zygote) 2>/dev/null
 rmdir "$CTL/stop.lock" 2>/dev/null
 # system_server is gone, so nothing of One UI writes the clock caps any more.
 clocks_tops
-# The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; only battery level 3 asks for return.
+# The Android takeover's CPU cap: case 45/47/50 C (S24 Ultra 50/53/55 C), battery 50/52/55 C; only battery level 3 asks for
+# return.
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
 if [ "$SMODE" = takeover ]; then
@@ -2206,6 +2221,14 @@ while [ $n -lt 150 ] && [ ! -s "$SESSION/xnuhost.pid" ]; do
     sleep 0.2; n=$((n + 1))
 done
 XP=$(cat "$SESSION/xnuhost.pid" 2>/dev/null)
+# xnuhost up to 0.1.83 rewrote its pid file in place (truncate, then write): read in that window it
+# is empty (the phone, 2026-12-12 15:09:21: "did not start after 0 s (pid '')" stopped a healthy session). Read
+# again for up to 1 s before calling the start failed.
+r=0
+while [ -z "$XP" ] && [ $r -lt 5 ]; do
+    sleep 0.2; r=$((r + 1))
+    XP=$(cat "$SESSION/xnuhost.pid" 2>/dev/null)
+done
 XNS=$(readlink "/proc/$XP/ns/mnt" 2>/dev/null)
 if [ -z "$XP" ] || [ -z "$XNS" ] || [ "$XNS" = "$INIT_NS" ]; then
     echo "!!! xnuhost did not start after $((n / 5)) s (pid '${XP}', namespace '${XNS}'); the last lines of $SESSION/xnuhost.log: $(tail -n 6 "$SESSION/xnuhost.log" | tr '\n' '|')"

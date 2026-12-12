@@ -5,7 +5,7 @@ with the toolchain of `scripts/ios` (docs/building.md section 9): Xcode's clang,
 cross toolchain on Linux, linked against the guest's iOS 27 stubs and signed by the same Rust signer as
 `oneios-tool ios sign`. Independent compilations run in parallel under the tool's bounded job count. OUT_DIR defaults
 to `out/userland/helpers`. `oneios-tool build helpers host [OUT_DIR]` (or `--host`) builds the four testable helpers
-for the host without the iOS SDK. Built on the Mac (Xcode 27.2) on 2026-11-12; not built on Linux since the theos
+for the host without the iOS SDK. Both builds generate `oneios-jetsam-overlay.h` (the Supplemental cryptex jetsam overlay of `userland/config/daemons.toml`'s `[[jetsam]]` floors, as one C string) in OUT_DIR, compile it into `oneios-init` (`-DONEIOS_JETSAM_OVERLAY=1 -include`) and delete it afterwards. Built on the Mac (Xcode 27.2) on 2026-11-12; not built on Linux since the theos
 branch went.
 
 | File | What | Host test |

@@ -105,6 +105,16 @@ guest flush at mailbox enqueue, even when it falls back to a CPU copy. Set it ba
 behavior, including any configured early ACK. A device run must show nonzero `GPU copied` bytes in
 `display: drm damage` before claiming acceleration. No phone result yet.
 
+**Direct scanout** (`display-drm-scanout=1`, 2026-12-12, off by default, not booted) is step 3 for DRM Takeover: the
+guest's frame is a virtio-gpu blob in guest RAM, so xnuhost makes those pages a dma-buf (`udmabuf_for_scanout`), imports
+it as a KMS framebuffer (`PRIME_FD_TO_HANDLE`, `ADDFB2`, XRGB8888 at the guest's pitch), checks it once with a
+test-only atomic commit, and queues it on the swap chain like a written dumb buffer. Up to four imported surfaces are
+kept (backboardd rotates two). The flush is answered only when the commit that shows the surface retires, so iOS never
+draws into what the panel is reading. Frames that do not fit (another size, non-atomic modes, late flips) are copied
+as before; a refused import or test turns it off for the session. Proof lines: `display: direct scanout: iOS's surface
+is the panel's framebuffer` once, and `N shown by direct scanout with no copy` in each `display: drm damage` line, with
+the CPU copy's bytes near zero.
+
 Steps 2 and 3 get a switch of their own (`display-zero-copy=0|1`) when they are code; step 1's is `display-present`.
 Measure step 1 first (a boot with `ahb` against one with `window`): if the helper's share of a core and its copy time
 fall as on the S25, the CPU copy left is the 5.5-6.8 ms read of the guest's pages, which step 2 removes.

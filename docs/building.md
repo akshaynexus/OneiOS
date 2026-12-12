@@ -978,6 +978,7 @@ $T phone log --gpu --tail 200      # named filters: --panic --markers --display 
 $T phone log --follow --save-auto  # also into out/session-logs/DATE/live-HHMMSS.log; --analyze: timeline and stacks at the end
 $T phone log --list                # the logs by name: xnuhost, ioslog (live iOS os_log stream), treble-init, switch, return, outcome, display, bootui, watchdog, usb, logs/xnuhost-<epoch>.log
 $T phone ioslog --follow           # live iOS os_log stream (from guest oneios-oslog -> /dev/oneios-oslog -> session/ioslog.log) without returning to Android
+$T phone log --file cpu-cap        # takeover thermal limits and changes to CPU frequency ceilings
 $T phone log --file usb            # the session's USB watcher: the gadget and adbd, its repairs (oneos/interface.md 6a)
 $T phone log --file bootui         # the OneOS boot-screen renderer (control/bootui/renderer.log)
 $T phone log --grep 'xnuhost I usb: ' # xnuhost's own "usb: state ..., config ..., UDC ..." lines (docs/booter.md 2.9a)
@@ -1006,6 +1007,8 @@ $T phone wifi p2p                  # the staged wifictl p2p as root (read only):
                                    #   AirDrop verdicts, Wonder's files; then a summary of those lines (--save FILE keeps the report)
 $T phone wifi wonder --seconds 30 --freq 5745   # wifictl wonder: a monitor interface on Wonder's radio beside wlan0,
                                    #   AWDL's frames counted, everything closed after, wlan0's link checked (docs/hardware.md 4a)
+$T phone wifi speed out/speed   # in a session: fast.com in Safari by taps, wlan0's rate each second (peak, busy mean),
+                                   #   the run's wifi: lines and a screenshot (docs/hardware.md 3; key map not calibrated yet)
 $T phone qrtr                      # read only: whether a root process reaches the sensor hub (SSC) over QRTR (the staged
                                    #   sensorctl qrtr: QRTR's nodes and services, service 400 and one lookup); --sensors: each
                                    #   SUID with its attributes; --binary STAGE/bin/sensorctl before the runtime is staged (pushed,

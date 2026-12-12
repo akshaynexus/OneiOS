@@ -747,15 +747,31 @@ fn task_trim_pressure_hysteresis() {
     assert_eq!(PRESSURE_CALM_MARGIN, 128 * M);
     // Steady-state S24 Ultra MemAvailable (1818-2237 MiB with 5632 MiB locked) never trips pressure trim.
     for mib in [2237, 2048, 2000, 1818, 1664, 1536] {
-        assert!(!trim_pressure_step(false, mib * M, r), "should not trip at {mib} MiB");
+        assert!(!trim_pressure_step(false, mib * M, r, true), "should not trip at {mib} MiB");
     }
-    // Dropping under the headroom engages pressure mode; hysteresis holds until reserve + 128 MiB (1664 MiB).
-    assert!(trim_pressure_step(false, 1535 * M, r));
-    assert!(trim_pressure_step(true, 1535 * M, r));
-    assert!(trim_pressure_step(true, 1536 * M, r));
-    assert!(trim_pressure_step(true, 1663 * M, r));
-    assert!(!trim_pressure_step(true, 1664 * M, r));
-    assert!(!trim_pressure_step(true, 1818 * M, r));
+    // Just under the headroom with no recent swap-in burst (2026-12-12: 25-63 pages a 30 s) is the fit's planned
+    // steady state; a burst in the last PRESSURE_CALM_S turns it on, and it goes off when the burst ages out even
+    // though MemAvailable never climbs back over the headroom (one early burst used to latch it for the session).
+    assert_eq!(TRIM_PRESSURE_DEEP, 256 * M);
+    assert_eq!(TRIM_PRESSURE_SWAP_IN, 1 << 20);
+    for mib in [1535, 1400, 1281] {
+        assert!(!trim_pressure_step(false, mib * M, r, false), "no swap-ins: should not trip at {mib} MiB");
+        assert!(trim_pressure_step(false, mib * M, r, true), "swapping in: should trip at {mib} MiB");
+        assert!(trim_pressure_step(true, mib * M, r, true), "still swapping: stays on at {mib} MiB");
+    }
+    // When the burst is over it goes off, above the deep line's own hysteresis (1280 + 128 MiB).
+    for mib in [1535, 1450, 1408] {
+        assert!(!trim_pressure_step(true, mib * M, r, false), "burst over: off at {mib} MiB");
+    }
+    // TRIM_PRESSURE_DEEP under the headroom trips whatever the swap, and holds until 128 MiB above that line.
+    assert!(trim_pressure_step(false, 1279 * M, r, false));
+    assert!(!trim_pressure_step(false, 1280 * M, r, false));
+    assert!(trim_pressure_step(true, 1280 * M, r, false));
+    assert!(trim_pressure_step(true, 1407 * M, r, false));
+    assert!(!trim_pressure_step(true, 1408 * M, r, false));
+    // Over the headroom it is off, swap or not.
+    assert!(!trim_pressure_step(true, 1536 * M, r, true));
+    assert!(!trim_pressure_step(true, 1818 * M, r, true));
     // Log phrasing omits any "and 0 MiB" suffix when TRIM_PRESSURE_MARGIN is 0.
     assert_eq!(trim_pressure_limit_text(Some(r)), "under the headroom (1536 MiB)");
     assert_eq!(trim_pressure_limit_text(None), "under the headroom");
@@ -933,6 +949,57 @@ fn ram_config() {
     let c = run(&["--image", &image, "--set", "ram-ondemand=0"]).unwrap();
     assert!(!c.ram_ondemand && !c.ram_giveback && c.ram_prefault);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ram_auto_s24_locked_uses_largest_aligned_fit() {
+    let dir = testdir("ram-s24-fit");
+    let image = image_set(&dir, "image");
+    let meminfo = dir.join("meminfo");
+    let mem = |available: u64| {
+        write(&meminfo, &format!("MemTotal: {} kB\nMemAvailable: {} kB\n", 11084 * 1024, available * 1024));
+    };
+    let props = host_props(&dir, "s24", "SM-S928B", "SM8650");
+    let other = host_props(&dir, "other", "SM-S928U", "SM8650");
+    let start = |path: &str, can_lock, extra: &str| {
+        run_lock(
+            &[
+                "--image",
+                &image,
+                "--set",
+                &format!("ram-meminfo={}", meminfo.display()),
+                "--set",
+                &format!("host-root={}", dir.display()),
+                "--set",
+                &format!("host-props={path}"),
+                "--set",
+                "ram-session-reserve=2048M",
+                "--set",
+                extra,
+            ],
+            can_lock,
+        )
+        .unwrap()
+    };
+    // SM-S928B, 2026-12-12. The old rounding discarded 134 usable MiB.
+    mem(8777);
+    let mut c = start(&props, true, "ram=auto");
+    assert_eq!(c.ram_bytes, 5254 * M);
+    assert_eq!(c.ram_lock_fit, c.ram_bytes);
+    assert_eq!(c.ram_session_reserve, 2048 * M);
+    let terms = c.fit_terms();
+    assert!(terms.left_at_peak(c.ram_auto_available, c.ram_bytes) >= terms.reserve as i64);
+    assert!(terms.left_at_peak(c.ram_auto_available, c.ram_bytes + 2 * M) < terms.reserve as i64);
+    assert_eq!(start(&props, true, "ram=5G").ram_bytes, 5120 * M);
+    assert_eq!(start(&other, true, "ram=auto").ram_bytes, 5120 * M);
+    assert_eq!(start(&props, false, "ram=auto").ram_bytes, 5120 * M);
+    assert_eq!(start(&props, true, "session-mode=hosted").ram_auto_step(), STEP_256M);
+    assert_eq!(start(&props, true, "ram-ondemand=1").ram_auto_step(), STEP_256M);
+    assert_eq!(start(&props, true, "ram-session-reserve=2304M").ram_bytes, 5014 * M);
+    mem(8779);
+    assert_eq!(c.refresh_ram_auto(), Some((8777 * M, 8779 * M, 5254 * M, 5256 * M)));
+    assert_eq!(c.ram_lock_fit, c.ram_bytes);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1606,7 +1673,7 @@ fn host_device() {
     s24.thermal_cap_uclamp_max = Some(640);
     s24.thermal_cap_dwell_ms = 30_000;
     s24.boot_args = format!(
-        "{} oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 \
+        "{} oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard,com.apple.WebKit.Networking oneios-icons-generation=8 \
          oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,\
          com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 \
          oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
@@ -3852,6 +3919,10 @@ fn s24_takeover_drm_performance_defaults_are_scoped_and_overridable() {
             )
             .unwrap();
         assert!(overrides.display_drm_gpu_blit && !overrides.gpu_kgsl_ui_rb);
+        // display-drm-scanout (2026-12-12): off unless set; a session's set turns it on.
+        assert!(!drm.display_drm_scanout);
+        let scanout = rig.finish_sets(Some(&props), None, &["display=drm", "display-drm-scanout=1"]).unwrap();
+        assert!(scanout.display_drm_scanout);
         assert_eq!((overrides.hz, overrides.gpu_level), (60, GpuLevel::Deadline));
         write(
             PathBuf::from(&image).join("xnuhost.conf"),

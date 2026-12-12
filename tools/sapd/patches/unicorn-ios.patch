@@ -74,3 +74,44 @@
  static void save_jit_state(uc_engine *uc)
  {
      if (!uc->nested) {
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -382,2 +382,3 @@
+     QemuThread timer;    // timer for emulation timeout
++    void *timer_done;    // iOS dispatch semaphore owned until timer join
+     uint64_t timeout;    // timeout for uc_emu_start()
+--- a/uc.c
++++ b/uc.c
+@@ -14,2 +14,3 @@
+ #include <time.h> // nanosleep
++#include <dispatch/dispatch.h>
+ #include <string.h>
+@@ -1015,2 +1016,13 @@
+     struct uc_struct *uc = arg;
++    // sapd always runs a single, non-nested emulation per engine. A
++    // completion signal cancels the deadline even before this thread starts.
++    // Keep the upstream bounded timer if semaphore allocation ever fails.
++    if (uc->timer_done) {
++        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, uc->timeout);
++        if (dispatch_semaphore_wait(uc->timer_done, deadline) != 0) {
++            uc->timed_out = true;
++            uc_emu_stop(uc);
++        }
++        return NULL;
++    }
+     int64_t current_time = get_clock();
+@@ -1038,2 +1050,3 @@
+     uc->timeout = timeout;
++    uc->timer_done = dispatch_semaphore_create(0);
+     qemu_thread_create(uc, &uc->timer, "timeout", _timeout_fn, uc,
+@@ -1245,3 +1258,10 @@
+         // wait for the timer to finish
++        if (uc->timer_done) {
++            dispatch_semaphore_signal(uc->timer_done);
++        }
+         qemu_thread_join(&uc->timer);
++        if (uc->timer_done) {
++            dispatch_release(uc->timer_done);
++            uc->timer_done = NULL;
++        }
+     }

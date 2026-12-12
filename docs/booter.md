@@ -84,7 +84,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `DIR/data.seed` | as present | a tar seed is served as the last read-only disk (the guest makes the Data volume and unpacks it); an APFS seed image is copied into a new store |
 | `--session DIR` | none | `xnuhost.pid`, `ready`, `return.request`, `display.sock` |
 | `--cpus` | the host's cores, at most 8 | 1 to 8 |
-| `--ram SIZE` or `--ram auto` (`ram=`) | `auto` | the guest's RAM: a multiple of 2 MiB, 256 MiB to 64 GiB. `auto`: the least of `ram-percent` of the host's `MemTotal`, `MemTotal` less `ram-host-floor`, and what fits beside the session's needs (section 2.2, "What fits"), rounded down to 256 MiB (below). A size given by hand that is more than fits is used, with an error line saying so |
+| `--ram SIZE` or `--ram auto` (`ram=`) | `auto` | the guest's RAM: a multiple of 2 MiB, 256 MiB to 64 GiB. `auto`: the least of `ram-percent` of the host's `MemTotal`, `MemTotal` less `ram-host-floor`, and what fits beside the session's needs (section 2.2, "What fits"), rounded down to 2 MiB for fixed locked SM-S928B takeover or 256 MiB otherwise (below). A size given by hand that is more than fits is used, with an error line saying so |
 | `--set ram-fit=0\|1` | 1 | 1: `ram=auto` takes no more than what fits (2026-11-14); 0: as before (share and floor only) |
 | `--set ram-gpu-reserve=SIZE` | 256M | what fits leaves this for KGSL's own memory and the helpers (the GPU's blobs are in the guest's RAM: section 2.2, "The terms of 2026-11-23") |
 | `--set ram-tasks=N` | 400 | what fits is sized for this many iOS tasks at once, 0 to 4096 (2026-11-23) |
@@ -147,20 +147,29 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--set ram-giveback=0\|1` | **0** (since fix-ram-locked, 2026-11-15) | 0: the RAM is **held fixed and locked for the session** (section 2.2, "Fixed RAM": prefaulted, `mlock`ed, no free pages given back; the owner's rule: iOS's RAM is never swapped). 1: 0058's way again (faulted in as used, free pages given back, the host may swap it); one setting flips it back |
 | `--set ram-ondemand=0\|1` (also in `xnuhost.conf`; takeover-ram, 2026-11-23) | **0** | **Option C, for the owner to choose; against the rule that iOS's RAM is fixed (2026-11-15).** 1: the RAM is not prefaulted; each page is locked as iOS first touches it (`mlock2` `MLOCK_ONFAULT`: the host never swaps a page it holds), iOS's free pages are given back (`ram-giveback=1`'s way, kernel 0058), the valve and the locked headroom stay. With `ram=SIZE` above what fits the top is backed only while iOS uses it; when iOS fills it the valve opens (the host may swap it from there) or the kernel's OOM killer ends xnuhost (section 2.2, "On demand") |
 | `--set ram-prefault=0\|1`, `ram-lock=0\|1` | 1, 1 (with `ram-giveback=0`) | prefault the whole memfd on a nice-19 thread, `mlock`ing it as it goes; at the first `mlock` that fails the prefault stops and what is locked stays locked (where it fails at the first step, EPERM or an RLIMIT_MEMLOCK under 16 MiB, nothing is prefaulted); nothing is prefaulted unlocked unless `ram-lock=0`; neither if the RAM is more than fits |
-| `--set ram-session-reserve=SIZE` | 1536M where the lock can work (CAP_IPC_LOCK, or no RLIMIT_MEMLOCK), else 1792M (768M and 1G before 2026-11-23) | the headroom: MemAvailable what fits leaves the host at the session's peak, and the level of the pressure line (section 2.2, "What fits"); with the lock never less than `ram-unlock-below` + 256 MiB; the lock is tried only if the RAM is within what fits. **SIZE needs a unit**: this key, `ram-host-floor`, `ram-gpu-reserve` and `ram-unlock-below` take 0 or at least 1 MiB (2026-12-06), so a bare `2048` (bytes) is refused with a warning and the default stays; it had been taken as 2 KiB, raised to 512 MiB, and Boot 15 locked 6656 MiB until the host swapped and xnuhost was killed. Write `2048M` or `2G` |
+| `--set ram-session-reserve=SIZE` | 2048M on S24 Ultra, otherwise 1536M where the lock can work (CAP_IPC_LOCK, or no RLIMIT_MEMLOCK), else 1792M (768M and 1G before 2026-11-23) | the headroom: MemAvailable what fits leaves the host at the session's peak, and the level of the pressure line (section 2.2, "What fits"); with the lock never less than `ram-unlock-below` + 256 MiB; the lock is tried only if the RAM is within what fits. **SIZE needs a unit**: this key, `ram-host-floor`, `ram-gpu-reserve` and `ram-unlock-below` take 0 or at least 1 MiB (2026-12-06), so a bare `2048` (bytes) is refused with a warning and the default stays; it had been taken as 2 KiB, raised to 512 MiB, and Boot 15 locked 6656 MiB until the host swapped and xnuhost was killed. Write `2048M` or `2G` |
 | `--set ram-view=SIZE\|auto\|off` (also in `xnuhost.conf`) | **off** (until a phone boot proves it) | the memory view (section 2.2, "The memory view"): iOS is told SIZE of DRAM (`auto` = 12 GiB, an iPhone18,2's) over the same locked RAM: `hw.memsize_physical`, an iPhone18,2's per-process limits scaled to SIZE, and room in iOS's compressor for SIZE (`kern.compressor_pool_multiplier`). The RAM itself stays `ram=` (with `ram=auto`, the most that fits locked) |
 | `--set ram-unlock-below=SIZE` | 256M | with the RAM locked, the valve: the host's `MemAvailable` under this (read once a second by the main loop, and before each prefault step) unlocks it once for the rest of the session; with the lock at least 128M (0 or less is raised to 128M, with a line) |
 
 **The guest's RAM (`ram=auto`, the owner's decision of 2026-11-12: iOS gets at least 90% of the phone's RAM).**
 In a session One UI's apps and system_server are gone, but the host still needs memory beside the guest: the guest gets
-`min(ram-percent% of MemTotal, MemTotal - ram-host-floor, what fits)`, rounded down to 256 MiB, where what fits
+`min(ram-percent% of MemTotal, MemTotal - ram-host-floor, what fits)`, rounded down to the sizing step, where what fits
 (2026-11-14, section 2.2) is what MemAvailable at the start holds beside the session's needs outside the guest. On the
 phone (MemTotal 11,084 MiB) the first two gave 9,472 MiB, and Linux swapped 2,126 MiB of it out (section 2.2, "What
 fits"). A host where that leaves the guest less than 1 GiB is refused (exit 2, "give --ram SIZE"); a host
 with no `/proc/meminfo` gets the old 4 GiB. By default (since fix-ram-locked, 2026-11-15) the RAM is held fixed and
 locked for the session (section 2.2, "Fixed RAM"); with `ram-giveback=1` it is a memfd that is never populated or
-locked: the host gives it pages only as the guest touches them (`ram_discard` gives them back). The log says what was
-chosen, and then what the host has left:
+locked: the host gives it pages only as the guest touches them (`ram_discard` gives them back).
+
+The sizing step is 2 MiB on a detected SM-S928B in takeover with `ram-fit=1`, the current task-based fit,
+prefault and an available whole-RAM lock. Other configurations keep 256 MiB steps. Both the initial choice and
+the display-connect refresh use the same alignment. The 2026-12-12 session reported 8,777 MiB available at startup,
+2,048 MiB of configured headroom and a 5,255 MiB fit. A host test with those inputs selects 5,254 MiB instead of
+5,120 MiB. This is a calculation, not a new phone measurement. The reserve, pressure thresholds and emergency
+unlock stay unchanged. To reproduce the previous allocation for that session, use `ram=5120M` only if it still
+fits on the next boot. Return to `ram=auto` for adaptive sizing.
+
+The log says what was chosen, and then what the host has left:
 
 ```text
 memory: ram=auto: host MemTotal M MiB, MemAvailable A MiB; the guest gets G MiB: the least of 90% (.. MiB), MemTotal less the host's floor of 1536 MiB (.. MiB) and what fits beside the session's needs: F MiB (MemAvailable A MiB less 1024 MiB headroom, 256 MiB for the GPU and 8% of the guest for page tables), in 256 MiB steps (what fits decides)
@@ -431,7 +440,7 @@ multiple of 2 MiB away from the link base, which is the slide the kernel finds w
     since 2026-11-23, "The trim" below) and `ram-tasks * ram-task-cost` without it. Since 2026-11-29 (issue #100,
     `Config::refresh_ram_auto` + `mem::grow`), when `ram=auto` was used xnuhost re-reads `ram-meminfo` once more right
     after `display::init` connects and before `mem::map` — if Android finished reclaiming stopped services during that
-    window and `MemAvailable` rose by at least one 256 MiB step, the shrink-sealed RAM memfd is grown via `ftruncate`
+    window and the new fit allows at least one more sizing step, the shrink-sealed RAM memfd is grown via `ftruncate`
     and `memory: ram=auto refreshed after display connect:` is logged (grows only, never shrinks, never overrides an
     explicit `ram=SIZE`). The rest of this point and the next
     ones are the history of the terms. As of 2026-11-14:
@@ -441,7 +450,7 @@ multiple of 2 MiB away from the link base, which is the slide the kernel finds w
   - The page tables: every iOS task is a Linux process with its own page tables over the memfd, and the same pages are
     mapped by many tasks (the shared cache, the shared region): 575 MiB for 7,263 MiB held, 7.9 %, so 8 % of the guest.
     Almost all of it is the tasks' (fix-ram-hugepages, below: xnuhost's own window costs size / 512, 14 MiB at 7 GiB),
-    so 2 MiB host pages do not change this term (`config.ram_lock_fit` is the locked size that fits, in 256 MiB steps).
+    so 2 MiB host pages do not change this term (`config.ram_lock_fit` is the locked size that fits, rounded down to the sizing step).
   - The GPU: KGSL's own memory for xnuhost (contexts, ringbuffers, the import tables and IOMMU tables of the blobs, about
     1 % of the blobs' bytes [estimate]): 256 MiB. The `memory: fixed RAM` line prints KGSL's per-process files, so the
     next phone boot gives the steady figure.
@@ -541,13 +550,14 @@ multiple of 2 MiB away from the link base, which is the slide the kernel finds w
     gets one unmap of its whole iOS range from its service thread, and Linux frees its VMAs and page tables there at
     once; what the task touches again it faults in (one fill each, as after any flush). An iOS session has a few busy
     tasks and hundreds of daemons that sleep for minutes, so most of the tasks' term goes back to the host. The trim
-    has a pressure mode: with host MemAvailable under the headroom (`ram-session-reserve`, `TRIM_PRESSURE_MARGIN = 0`),
-    tasks idle 10 s (`TASK_TRIM_IDLE_PRESSED`) are trimmed — with a per-task re-trim cooldown of `task-trim-idle` (30 s)
+    has a pressure mode: with host MemAvailable under the headroom (`ram-session-reserve`, `TRIM_PRESSURE_MARGIN = 0`)
+    and a host swap-in burst of at least 1 MiB/s (`TRIM_PRESSURE_SWAP_IN`) in the last 30 s (`PRESSURE_CALM_S`), or 256
+    MiB or more under it (`TRIM_PRESSURE_DEEP`) whatever the swap, tasks idle 10 s (`TASK_TRIM_IDLE_PRESSED`) are trimmed — with a per-task re-trim cooldown of `task-trim-idle` (30 s)
     so a task that wakes and refaults is not hammered repeatedly — and 30 s again 128 MiB above the headroom
     (`PRESSURE_CALM_MARGIN`). Until 2026-11-29 the margin was 512 MiB (2048 MiB over the 1536 MiB locked headroom) and
     the pressed idle time 2 s: on v0.1.49 Galaxy S24 Ultra (5632 MiB locked, steady-state MemAvailable 1818-2237 MiB)
     pressure mode tripped immediately and re-trimmed active tasks in a tight loop (+857 to +1324 trims/min, 687k page
-    faults/30 s, SpringBoard hangs). Section 2.6, "The trim", has the code's side.
+    faults/30 s, SpringBoard hangs). Until 2026-12-12 MemAvailable alone decided it, but ram=auto puts MemAvailable at the headroom at the session's peak by design: on the S24 Ultra (5286 MiB locked, `ram-session-reserve=2048M`) it sat at 1731-2000 MiB with swap-ins of 25-63 pages a 30 s, and the pressed trim unmapped 43-131 tasks a minute (1-2 s of unmaps, the slowest 92-413 ms; 0.1.83: up to 15 s and 708 ms) that faulted straight back in. A first fix (swap-ins only to enter, the old exit 128 MiB over the headroom) was booted the same day and one early burst latched the mode for the whole session (38-129 pressed trims a minute again), so the shallow mode now ends 30 s after the last burst and only the deep line keeps the 128 MiB hysteresis. Host-tested (`config::tests::task_trim_pressure_hysteresis`); the second fix is not yet phone-booted. Section 2.6, "The trim", has the code's side.
     - **What fits with it**: of `ram-tasks` (400), `ram-tasks-awake` (150) at `ram-task-cost` (4 MiB) and the rest at
       `ram-task-idle-cost` (1 MiB): 850 MiB instead of 1600. Both numbers are estimates: no log yet counts the tasks
       that ran in 30 s (the trim's own line does from now on), and 1 MiB for a trimmed task (its threads' kernel stacks,
@@ -1187,10 +1197,17 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
 **What changed.**
 
 - **`cpu-pin` (default 1).** With the CPU plan (the bridges on: the phone), each vCPU thread is on one host CPU of its
-  plan's mask (the rank-th of its kind: on the S24 Ultra vCPU *i* on CPU *i*), and the iOS thread it runs and the task's
+  plan's mask (on the S24 Ultra the first P vCPU, vCPU 2, uses CPU 7 by default), and the iOS thread it runs and the task's
   service thread, when that vCPU gives it an order, go on the same CPU. A hand-off is then a switch on one core. Across
   cores it is a wake-up of another CPU (an IPI, the way out of idle) each way. The thermal step's masks still apply: a
-  narrowed mask gives the vCPUs of a kind its CPUs in turn. `cpu-pin=0` is the old placement (any core of the kind).
+  narrowed mask with fewer cores than vCPUs of a kind lets them share those cores. `cpu-pin=0` allows any core of the kind.
+  xnuhost computes the final masks at startup and after a thermal affinity change, before publishing the new
+  placement epoch. Each user-thread release reads one atomic mask, avoiding a temporary vector and a scan of the
+  CPU plan. To compare the two lookup paths on the host, run `cargo test --release -p xnuhost --lib
+  placement_lookup_benchmark -- --ignored --nocapture` in `runtime/`. This measures lookup cost only.
+  The separate takeover case and battery clock limits still apply. On the S24 Ultra, a 47 C case reading
+  selects a 65% ceiling even when the guest reports CPU step 0. Compare the switcher's `cpu-cap:` lines with
+  xnuhost's `thermal: 30 s clocks:` lines when investigating reduced clocks.
   `cpu-pin=2` also pins with no plan, vCPU *i* on CPU *i* (for `check-arm64.sh bench`).
   Three CPU placement overrides (enabled via host-table environment defaults, or explicitly via `xnuhost.conf` / env):
   `ONEIOS_CPU_FAST_FIRST=1` (or `cpu-fast-first=1` in `xnuhost.conf`) orders P vCPUs fastest host core first
@@ -2050,12 +2067,18 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   The guest's flush rectangle is only a hint. With a valid baseline, an identical hashed frame is neither
   copied nor flipped (its flush is still answered and counted as skipped); local changes copy only their tiles
   (`display/damage.rs`). Each target buffer takes the union of damage since it was last written. If at least half the
-  frame is dirty and the gap is under 40 ms, the next 24 close-spaced frames bypass hashing and take the whole-frame
-  path even if their pixels are identical. A gap of 40 ms or more ends the bypass early. The first successful hashed
+  frame is dirty and the gap is under 250 ms (40 ms before 2026-12-12: app launches on the S24 Ultra run at 100-170 ms gaps, so it never armed), the next 24 close-spaced frames bypass hashing and take the whole-frame
+  path even if their pixels are identical. Since 2026-12-12 the bypass also arms when the union of the tiles changed
+  over the last hashed frames one KMS buffer misses between its writes (the chain's buffer count; one under `DIRTYFB`)
+  covers 3/4 of the tiles: that buffer copies the union anyway, so the hash only read the scanout twice (the
+  2026-12-12 S24 Ultra log showed `damage: 98% copied` with nearly every frame hashed and the GPU blit unavailable).
+  The union counts only changes seen by valid diffs, and is forgotten when the baseline is lost, so the stale debt a
+  bypass leaves in the buffers never re-arms it. A gap of 250 ms or more ends the bypass early. The first successful hashed
   frame after bypass is copied whole to rebuild the baseline before the next tile comparison. A
   synchronous `drm_sync_frame` (console, 2D, Camera) bumps `Drm::damage_epoch` and costs the next copied frame one
   whole-frame copy; so does the last step down to `DIRTYFB`, because the frame that step drops was never shown. The
-  same 10 s line ends with `damage: N% copied, M frames skipped`, and `DIRTYFB` copies the stale set rectangle by
+  same 10 s line gives `tiles hashed for H frames, B frames past the hash (motion)` and ends with
+  `damage: N% copied, M frames skipped`, and `DIRTYFB` copies the stale set rectangle by
   rectangle instead of as one bounding box (only `scanout_write`/`flush` keep one rectangle). On the guest side (`OneiOSDisplay.cpp`), `droidvm_virtio_complete_on_post`
   now defaults to `0` (`oneios-complete-on-post=1` opts back in) because live S24 Ultra logs showed `backboardd`
   rotates 2 framebuffer surfaces (not 3), so retiring on post let the GPU overwrite Surface 0 while `xh-drm-copy` was
@@ -2362,7 +2385,9 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   headroom (`ram-session-reserve`) stays the measured one (below, "The RAM").
   The runtime switch applies the stricter of these two `scaling_max_freq` caps. The reversible case cap uses the
   Samsung `lrp` case sensor (or the board thermistor fallback): 45/47/50 C selects 80/65/50 % of each saved CPU
-  policy's top on other phones. On the Galaxy S25 SM-S931B (pa1q / SM8750), the runtime watcher uses battery only
+  policy's top on other phones. On the Galaxy S24 Ultra (e3q / SM8650 with `lrp`) the owner raised the case steps to
+  50/53/55 C on 2026-12-12 (same 80/65/50 %); `s24-case-cpu-cap=standard` in the session config puts back 45/47/50 C
+  for the next session. On the Galaxy S25 SM-S931B (pa1q / SM8750), the runtime watcher uses battery only
   by default. Set `s25-case-cpu-cap=1` in the session config (for example, `oneios-tool phone conf set s25-case-cpu-cap=1`
   before switching) to opt in to `lrp` at 45/47 C (80/60 %). With no readable `lrp`, it stays battery-only.
   Set it back to `0` to return to battery-only for the next session. This does not affect the battery cap or

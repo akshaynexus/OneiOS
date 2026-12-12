@@ -309,19 +309,31 @@ static VERSIONS: OnceLock<String> = OnceLock::new();
 /// ready-content-wait, set at the start.
 static READY_WAIT: AtomicU32 = AtomicU32::new(READY_CONTENT_WAIT);
 
-/// Writes `<session>/<name>` (0600, replaced whole); nothing without a session folder.
+/// Writes `<session>/<name>` (0600, replaced whole); nothing without a session folder. Written to `<name>.tmp` and
+/// renamed over the file, so a reader never sees it empty: the switch reads `xnuhost.pid` as soon as the inner shell
+/// wrote it, and on the phone, 2026-12-12 15:09:21, it read this rewrite's truncated file ("xnuhost did not start
+/// after 0 s (pid '')") and stopped a healthy session. A file that already holds `content` is left alone.
 fn session_file(name: &str, content: &str) {
     let Some(dir) = SESSION_DIR.get().filter(|d| !d.is_empty()) else { return };
     let path = format!("{dir}/{name}");
     if path.len() >= 600 {
         return;
     }
-    let file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
-    match file {
-        Ok(mut f) => {
-            let _ = f.write_all(content.as_bytes());
-        }
-        Err(e) => loge!("session: {}: {}", path, xh_core::sys::error_text(&e)),
+    if std::fs::read(&path).is_ok_and(|old| old == content.as_bytes()) {
+        return;
+    }
+    let tmp = format!("{path}.tmp");
+    let written = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(content.as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        loge!("session: {}: {}", path, xh_core::sys::error_text(&e));
     }
 }
 
@@ -703,10 +715,11 @@ pub fn main() -> i32 {
     // device or bridge starts.
     logi!("{}", config.switches_line());
     logi!(
-        "performance switches: display={} display-drm-gpu-blit={} gpu-level={} gpu-anim-hold-ms={} \
+        "performance switches: display={} display-drm-gpu-blit={} display-drm-scanout={} gpu-level={} gpu-anim-hold-ms={} \
          ram-session-reserve-mib={} thermal-cap-dwell-ms={} thermal-cap-uclamp-max={}",
         config.display,
         u8::from(config.display_drm_gpu_blit),
+        u8::from(config.display_drm_scanout),
         config.gpu_level,
         config.gpu_anim_hold_ms,
         config.ram_session_reserve >> 20,

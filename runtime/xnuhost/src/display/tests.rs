@@ -1836,6 +1836,9 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
         last_retire_us: 0,
         last_note_us: 0,
         damage_epoch: 0,
+        scan: std::array::from_fn(|_| None),
+        scan_off: false,
+        scanned: 0,
     };
     let panel_view = drm.view(&guest, 0).expect("the guest frame fits the panel");
 
@@ -1984,7 +1987,7 @@ fn damage_track_bypasses_hashing_during_active_full_motion_and_resumes_at_idle()
     let (do_hash, gap) = track.begin_frame(1_008_333);
     assert!(do_hash);
     assert!(gap < MOTION_GAP_US);
-    track.note_diff(gap, 1440 * 3120);
+    track.note_diff(gap, 1440 * 3120, DRM_BUFFERS);
     for i in 1..=u64::from(MOTION_BYPASS_FRAMES) {
         let (do_hash, _) = track.begin_frame(1_008_333 + (i as i64) * 8_333);
         assert!(!do_hash, "active motion frame {i} should bypass tile hashing");
@@ -1995,12 +1998,33 @@ fn damage_track_bypasses_hashing_during_active_full_motion_and_resumes_at_idle()
     assert!(do_hash, "periodic probe must re-enable hashing");
 
     // Re-arm motion bypass, then simulate motion pausing (>= MOTION_GAP_US): bypass clears immediately.
-    track.note_diff(8_333, 1440 * 3120 / 2);
+    track.note_diff(8_333, 1440 * 3120 / 2, DRM_BUFFERS);
     let (do_hash, gap) = track.begin_frame(probe_t + MOTION_GAP_US + 1_000);
     assert!(do_hash, "pause >= MOTION_GAP_US must resume tile hashing immediately");
-    track.note_diff(gap, 64 * 64);
+    track.note_diff(gap, 64 * 64, DRM_BUFFERS);
     let (do_hash, _) = track.begin_frame(probe_t + MOTION_GAP_US + 9_333);
     assert!(do_hash, "small partial damage must stay in tile-diff mode");
+}
+
+/// The 2026-12-12 S24 Ultra app launches: whole-screen changes arriving 100-170 ms apart are still motion. Under the old
+/// 40 ms gate they never armed the bypass (2 of 285 frames past the hash) and every frame was read twice.
+#[test]
+fn slow_full_frame_motion_still_arms_bypass() {
+    let mut track = DamageTrack::new();
+    assert!(!track.prepare(1440, 3120, 1440 * 4));
+    let mut t = 1_000_000;
+    track.begin_frame(t);
+    track.commit(0);
+    t += 167_800;
+    let (do_hash, gap) = track.begin_frame(t);
+    assert!(do_hash);
+    track.note_diff(gap, 1440 * 3120, DRM_BUFFERS);
+    for i in 1..=4 {
+        t += 134_200;
+        assert!(!track.begin_frame(t).0, "frame {i} at a 134 ms gap should bypass the hash");
+    }
+    t += MOTION_GAP_US;
+    assert!(track.begin_frame(t).0, "a still screen (gap >= MOTION_GAP_US) hashes again");
 }
 
 #[test]
@@ -2020,6 +2044,87 @@ fn sparse_tile_damage_does_not_arm_motion_bypass() {
     let (copy, changed_area) = track.diff();
     assert_eq!(copy.bbox(), (0, 0, w, h));
     assert_eq!(changed_area, 9 * u64::from(DAMAGE_TILE).pow(2));
-    track.note_diff(gap, changed_area);
+    track.note_diff(gap, changed_area, DRM_BUFFERS);
     assert!(track.begin_frame(1_016_666).0, "sparse damage must keep hashing");
+}
+
+/// One tile row (a quarter of a 4 x 4 tile frame) changes per frame at 120 Hz: no frame reaches half the screen, but
+/// a rotating KMS buffer copies the union of what it missed, so hashing stops paying once that union is 3/4.
+fn quarter_frames(track: &mut DamageTrack, rows: &[usize], window: usize, mut t: i64) -> (bool, i64) {
+    let mut armed = false;
+    for &row in rows {
+        for tile in &mut track.scratch[row * 4..row * 4 + 4] {
+            *tile = tile.wrapping_add(1);
+        }
+        let (do_hash, gap) = track.begin_frame(t);
+        assert!(do_hash);
+        let (_, changed) = track.diff();
+        assert_eq!(changed, 4 * u64::from(DAMAGE_TILE).pow(2));
+        track.note_diff(gap, changed, window);
+        armed = track.motion_bypass != 0;
+        track.commit(0);
+        t += 8_333;
+    }
+    (armed, t)
+}
+
+#[test]
+fn rotation_union_of_partial_motion_arms_bypass() {
+    let side = 4 * DAMAGE_TILE;
+    let mut track = DamageTrack::new();
+    track.prepare(side, side, side * 4);
+    track.begin_frame(1_000_000);
+    track.commit(0);
+    let (armed, t) = quarter_frames(&mut track, &[0, 1], DRM_BUFFERS, 1_008_333);
+    assert!(!armed, "half the tiles over the rotation keeps hashing");
+    let (armed, t) = quarter_frames(&mut track, &[2], DRM_BUFFERS, t);
+    assert!(armed, "3 of 4 tiles changed within one buffer rotation: the copy is nearly whole, skip the hash");
+    assert!(!track.begin_frame(t).0);
+}
+
+#[test]
+fn rotation_union_ignores_changes_before_a_lost_baseline_and_dirtyfb() {
+    let side = 4 * DAMAGE_TILE;
+    let mut track = DamageTrack::new();
+    track.prepare(side, side, side * 4);
+    track.begin_frame(1_000_000);
+    track.commit(0);
+    let (_, t) = quarter_frames(&mut track, &[0, 1], DRM_BUFFERS, 1_008_333);
+    // A bypassed or failed frame: what changed before it is not what the next buffers miss any more.
+    track.invalidate();
+    track.commit(0);
+    let (armed, t) = quarter_frames(&mut track, &[2], DRM_BUFFERS, t);
+    assert!(!armed, "a quarter after a lost baseline must not re-arm from the old history");
+    // One buffer (DIRTYFB) copies only this frame's damage: no union.
+    let (armed, _) = quarter_frames(&mut track, &[3, 0, 1], 1, t);
+    assert!(!armed);
+}
+
+/// display-drm-scanout (2026-12-12): an imported surface (`DRM_BUFFERS + i`) is queued, committed and retired like a
+/// dumb buffer, but it is never handed to the copy as a buffer to write: with every dumb buffer on the panel or in a
+/// commit and the surface waiting in `ready`, `begin` gives nothing (before, it gave the surface's index and the copy
+/// indexed `stale` out of bounds). Retiring the surface's commit makes it the front.
+#[test]
+fn kms_chain_never_writes_an_imported_surface() {
+    let mut c = Chain::new(4, 1440, 3120);
+    c.set_max_inflight(MAX_INFLIGHT);
+    let surface = DRM_BUFFERS;
+    for (b, seq) in [(1, 1), (2, 2)] {
+        assert!(c.queue_ready(b));
+        assert_eq!(c.begin_submit(), Some(b));
+        c.finish_submit_ok(b, seq, 0, None);
+    }
+    c.submitting = Some(3); // buffers 0 (front), 1 and 2 (in flight) and 3 (in a commit ioctl): all busy
+    assert!(!c.queue_ready(surface));
+    assert!(c.begin().is_none(), "an imported surface is never a copy target");
+    c.submitting = None;
+    let done = c.retire_up_to_seq(1, &[1]).unwrap();
+    assert_eq!((done.buf, c.front), (1, 1));
+    assert_eq!(c.begin_submit(), Some(surface));
+    c.finish_submit_ok(surface, 3, 0, None);
+    c.retire_up_to_seq(2, &[2]).unwrap();
+    let shown = c.retire_up_to_seq(3, &[3]).unwrap();
+    assert_eq!((shown.buf, c.front), (surface, surface));
+    // With the surface on the panel, every dumb buffer is free for a later copied frame.
+    assert!(matches!(c.begin(), Some((0, _))));
 }

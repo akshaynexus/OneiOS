@@ -3,8 +3,8 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -42,6 +42,8 @@ pub struct MediaPool {
 
 /// The CPU plan as made: the thermal steps narrow `plan` within `base`.
 struct Placement {
+    /// Final per-vCPU masks, refreshed before publishing a new PLACE_EPOCH. A release needs only one load.
+    masks: Vec<AtomicU64>,
     plan: CpuPlan,
     base: CpuPlan,
     host: Option<Topology>,
@@ -59,12 +61,37 @@ static PLACEMENT: OnceLock<Placement> = OnceLock::new();
 /// the hand-off between them is then a switch on one core, not a wake-up of another (docs/booter.md 2.6a: 3 us for a
 /// system call there and back against 30 us across cores). Otherwise, and whenever a thermal step leaves fewer CPUs
 /// than vCPUs of the kind (pin_mask) or Qualcomm `core_ctl` isolates idle cores in that cluster, the plan's whole mask.
-fn place_mask(p: &Placement, vcpu: usize) -> u64 {
+fn compute_place_mask(p: &Placement, vcpu: usize) -> u64 {
     let mask = p.plan.v[vcpu].affinity(); // the thermal step may narrow it
     if !p.pin || mask == 0 || (p.core_ctl_mask & mask) != 0 {
         return mask;
     }
     p.plan.pin_mask(&p.base, vcpu)
+}
+
+impl Placement {
+    fn new(
+        plan: CpuPlan,
+        host: Option<Topology>,
+        pin: bool,
+        core_ctl_mask: u64,
+        cpufreq: Option<Arc<Cpufreq>>,
+    ) -> Self {
+        let masks = (0..plan.nvcpu()).map(|_| AtomicU64::new(0)).collect();
+        let p = Self { masks, base: plan.clone(), plan, host, pin, core_ctl_mask, cpufreq };
+        p.refresh_masks();
+        p
+    }
+
+    fn refresh_masks(&self) {
+        for (i, mask) in self.masks.iter().enumerate() {
+            mask.store(compute_place_mask(self, i), Release);
+        }
+    }
+}
+
+fn place_mask(p: &Placement, vcpu: usize) -> u64 {
+    p.masks[vcpu].load(Acquire)
 }
 
 fn current_place_mask(vcpu: usize) -> u64 {
@@ -220,6 +247,7 @@ fn thermal_step(state: &thermal::State) {
         return;
     }
     p.plan.cap(&p.base, host, state.cap);
+    p.refresh_masks();
     task::PLACE_EPOCH.fetch_add(1, AcqRel);
     for i in 0..p.plan.nvcpu() {
         let tid = vcpu_tid(i);
@@ -386,7 +414,7 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         config.cpu_pin_core_ctl.unwrap_or_else(|| std::env::var("ONEIOS_CPU_PIN_CORE_CTL").is_ok_and(|v| v == "1"));
     let host_core_ctl = host.core_ctl_mask();
     let core_ctl_mask = if pin_core_ctl { 0 } else { host_core_ctl };
-    let placement = Placement { base: plan.clone(), plan, host: Some(host), pin, core_ctl_mask, cpufreq };
+    let placement = Placement::new(plan, Some(host), pin, core_ctl_mask, cpufreq);
     let p = PLACEMENT.get_or_init(|| placement);
     cpu::set_place(Some(place));
     cpu::set_place_mask(Some(current_place_mask));
@@ -438,7 +466,7 @@ fn pin_by_index(config: &Config) {
         plan.v.push(v);
     }
     // the masks are single CPUs already: no pinning within them
-    let placement = Placement { base: plan.clone(), plan, host: None, pin: false, core_ctl_mask: 0, cpufreq: None };
+    let placement = Placement::new(plan, None, false, 0, None);
     let _ = PLACEMENT.set(placement);
     cpu::set_place(Some(place));
     cpu::set_place_mask(Some(current_place_mask));
@@ -1498,12 +1526,69 @@ pub fn request_shutdown() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{bcpu, compute_place_mask, place_mask, CpuPlan, Placement, Relaxed};
     use super::{
         clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr,
         SCHED_FLAG_UCLAMP_BOTH, SCHED_FLAG_UCLAMP_MAX,
     };
     use crate::cpu;
     use std::path::PathBuf;
+
+    fn pinned_plan() -> CpuPlan {
+        let mut plan = CpuPlan::default();
+        for host_cpu in [0, 1, 7, 2, 3, 4, 5, 6] {
+            let little = host_cpu < 2;
+            let v = bcpu::Vcpu {
+                kind: if little { bcpu::CoreKind::E } else { bcpu::CoreKind::P },
+                host_cpu,
+                ..Default::default()
+            };
+            v.affinity.store(if little { 3 } else { 0xfc }, Relaxed);
+            plan.v.push(v);
+        }
+        plan
+    }
+
+    #[test]
+    fn placement_masks_follow_thermal_changes_and_core_ctl() {
+        let p = Placement::new(pinned_plan(), None, true, 0, None);
+        assert_eq!(place_mask(&p, 2), 0x80);
+        for mask in [0x63, 0xfc] {
+            for v in &p.plan.v[2..] {
+                v.affinity.store(mask, Relaxed);
+            }
+            p.refresh_masks();
+            for i in 0..8 {
+                assert_eq!(place_mask(&p, i), compute_place_mask(&p, i));
+            }
+            assert_eq!(place_mask(&p, 2), if mask == 0x63 { 0x63 } else { 0x80 });
+        }
+        let shared = Placement::new(pinned_plan(), None, true, 0xe0, None);
+        assert_eq!(place_mask(&shared, 2), 0xfc);
+        assert_eq!(place_mask(&shared, 0), 1);
+        let unpinned = Placement::new(pinned_plan(), None, false, 0, None);
+        assert_eq!(place_mask(&unpinned, 0), 3);
+    }
+
+    #[test]
+    #[ignore = "run with --release --ignored --nocapture to compare placement lookup cost"]
+    fn placement_lookup_benchmark() {
+        use std::hint::black_box;
+        let p = Placement::new(pinned_plan(), None, true, 0, None);
+        const N: usize = 2_000_000;
+        for (name, lookup) in
+            [("recompute", compute_place_mask as fn(&Placement, usize) -> u64), ("cached", place_mask)]
+        {
+            let start = std::time::Instant::now();
+            let mut sum = 0;
+            for i in 0..N {
+                sum += black_box(lookup(black_box(&p), i % 8));
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(sum, (N / 8 * 255) as u64);
+            eprintln!("{name}: {N} placement lookups in {elapsed:?}");
+        }
+    }
 
     #[test]
     fn native_cellular_boot_args_keep_user_jobs_or_leave_input_unchanged() {
