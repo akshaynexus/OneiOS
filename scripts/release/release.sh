@@ -401,7 +401,11 @@ lane_apk() {
       -Pandroid.injected.signing.key.alias=androiddebugkey -Pandroid.injected.signing.key.password=android )
   [ -s "$src" ] || { echo "no $src"; return 1; }
   if [ -n "$tracker_key" ]; then
-    unzip -p "$src" 'classes*.dex' | grep -a -q -F "$tracker_key" \
+    # grep -c reads the whole stream: grep -q would stop at the first match, unzip would die of SIGPIPE and
+    # pipefail would fail the check although the key is there (v0.1.81's first run).
+    local key_hits
+    key_hits=$(unzip -p "$src" 'classes*.dex' | grep -a -c -F "$tracker_key" || true)
+    [ "${key_hits:-0}" -gt 0 ] \
       || { echo "the APK does not carry the tracker key (BuildConfig.ONEIOS_TRACKER_KEY is empty)"; return 1; }
     echo "apk: tracker key ${tracker_key:0:12}... embedded (reports and telemetry go to the tracker)"
   fi
