@@ -722,7 +722,7 @@ impl Kgsl {
         // for future cross-context attachments.
         if chunks.len() == 1 {
             let c = chunks.pop().unwrap();
-            d2k::set_guest_blob_chunks(id, blob_id, vec![(c.fd, c.size)]).map_err(|_| Errno(libc::EINVAL))?;
+            d2k::set_guest_blob(id, blob_id, c.fd, c.size).map_err(|_| Errno(libc::EINVAL))?;
         } else if chunks.len() > 1 {
             let copies: Result<Vec<_>, Errno> = chunks.iter().map(|c| Ok((dup(c)?, c.size))).collect();
             let copies = copies.map_err(|_| Errno(libc::EINVAL))?;
