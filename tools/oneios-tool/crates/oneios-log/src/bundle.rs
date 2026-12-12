@@ -988,8 +988,8 @@ mod tests {
     fn selected_history_uses_each_logs_recorded_switches() {
         let stage = Stage::new("recorded-settings");
         let latest = stage.input("xnuhost");
-        let archive = stage.input("logs/xnuhost-1794200001.log");
-        let incomplete = stage.input("logs/xnuhost-1794200002.log");
+        let archive = stage.input("logs/xnuhost-1794000000.log");
+        let incomplete = stage.input("logs/xnuhost-1794100000.log");
         std::fs::create_dir_all(stage.root.join("stage/config")).unwrap();
         std::fs::write(stage.root.join("stage/config/xnuhost.conf"), "display-hz=60\n").unwrap();
         std::fs::write(
@@ -1021,9 +1021,9 @@ mod tests {
         let section = summary.split_once("== Recorded session settings").unwrap().1;
         assert!(section
             .contains("[xnuhost-session.log]\nruntime: 0.1.82\ndisplay=drm\ndisplay-drm-gpu-blit=0\ndisplay-hz=120"));
-        assert!(section.contains("[xnuhost-1794200001.log]\nruntime: 0.1.58\ndisplay-hz=90\n"));
+        assert!(section.contains("[xnuhost-1794000000.log]\nruntime: 0.1.58\ndisplay-hz=90\n"));
         assert!(
-            section.contains("[xnuhost-1794200002.log]\nruntime: not recorded\nperformance switches: not recorded\n")
+            section.contains("[xnuhost-1794100000.log]\nruntime: not recorded\nperformance switches: not recorded\n")
         );
         for forbidden in ["display-hz=60", "identity-serial", "secret", "not-a-real-policy"] {
             assert!(!section.contains(forbidden), "{forbidden}: {section}");
