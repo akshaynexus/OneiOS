@@ -2003,6 +2003,27 @@ fn damage_track_bypasses_hashing_during_active_full_motion_and_resumes_at_idle()
     assert!(do_hash, "small partial damage must stay in tile-diff mode");
 }
 
+/// The 2026-12-12 S24 Ultra app launches: whole-screen changes arriving 100-170 ms apart are still motion. Under the old
+/// 40 ms gate they never armed the bypass (2 of 285 frames past the hash) and every frame was read twice.
+#[test]
+fn slow_full_frame_motion_still_arms_bypass() {
+    let mut track = DamageTrack::new();
+    assert!(!track.prepare(1440, 3120, 1440 * 4));
+    let mut t = 1_000_000;
+    track.begin_frame(t);
+    track.commit(0);
+    t += 167_800;
+    let (do_hash, gap) = track.begin_frame(t);
+    assert!(do_hash);
+    track.note_diff(gap, 1440 * 3120, DRM_BUFFERS);
+    for i in 1..=4 {
+        t += 134_200;
+        assert!(!track.begin_frame(t).0, "frame {i} at a 134 ms gap should bypass the hash");
+    }
+    t += MOTION_GAP_US;
+    assert!(track.begin_frame(t).0, "a still screen (gap >= MOTION_GAP_US) hashes again");
+}
+
 #[test]
 fn sparse_tile_damage_does_not_arm_motion_bypass() {
     let mut track = DamageTrack::new();

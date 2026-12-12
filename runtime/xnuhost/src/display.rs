@@ -4622,9 +4622,13 @@ impl DrmCopyStages {
 /// the 8-rectangle cap starts coalescing neighbours.
 const DAMAGE_TILE: u32 = 64;
 
-/// Active-motion gap threshold (40 ms = >=25 Hz animation/scroll bursts) and consecutive frames to bypass tile
-/// hashing once a full-frame animation is detected, avoiding a redundant full-scanout read before every parallel copy.
-const MOTION_GAP_US: i64 = 40_000;
+/// Active-motion gap threshold and consecutive frames to bypass tile hashing. 250 ms (40 ms before 2026-12-12): on the
+/// S24 Ultra an app launch delivers frames 100-170 ms apart (p95) while the whole screen changes, so a 40 ms gate never
+/// armed the bypass (2 of 285 frames) and every slow frame was read twice. A truly still screen sends no flushes, and
+/// an unchanged flush is caught by the next hash, at most [`MOTION_BYPASS_FRAMES`] frames later.
+/// The bypass skips tile hashing once a full-frame animation is detected, avoiding a redundant full-scanout read
+/// before every parallel copy.
+const MOTION_GAP_US: i64 = 250_000;
 const MOTION_BYPASS_FRAMES: u8 = 24;
 
 /// Share of the frame's tiles (3 of 4) whose union, over the hashed frames one KMS buffer misses between its writes,
@@ -4637,7 +4641,7 @@ const MOTION_UNION_DEN: u64 = 4;
 /// The copy thread's tile baseline: the hashes of the frame last put on the panel, and the geometry they belong to.
 /// The guest's flush rectangle is only a hint (SurfaceFlinger flushes the whole scanout for a moving clock), so the
 /// frame is compared tile by tile against this baseline instead (fanned across `COPY_POOL`'s 4 threads). During
-/// sustained full-frame animations (`>= 50%` of pixels changing at `< 40 ms` cadence), tile hashing is bypassed for
+/// sustained full-frame animations (`>= 50%` of pixels, or 3/4 over one buffer rotation, changing at `< MOTION_GAP_US` cadence), tile hashing is bypassed for
 /// up to [`MOTION_BYPASS_FRAMES`] frames so active 120 Hz frames go straight to the 4-thread parallel copy without
 /// reading the scanout twice. Memory: one u64 per tile (9 KiB at the S24 Ultra's panel, 2.4 KiB at 720x1560).
 struct DamageTrack {

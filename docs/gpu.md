@@ -563,8 +563,8 @@ not yet booted). DRM damage tracking hashes 64x64 scanout tiles (`virtio_gpu::bl
 and splits eligible frames into tile-row bands across the four copy-pool threads. With a valid baseline, identical
 hashed frames skip both copy and flip; changed frames copy their damaged tiles (`display/damage.rs`), and each buffer
 takes the union of damage since its last write. If a valid diff marks at least half the frame dirty at a gap under
-40 ms, up to 24 subsequent frames bypass hashing and take the whole-frame copy path, even if identical. A gap of
-40 ms or more resumes hashing immediately. Bypassed frames invalidate the baseline; the first successful hashed frame
+250 ms (40 ms before 2026-12-12), up to 24 subsequent frames bypass hashing and take the whole-frame copy path, even if identical. A gap of
+250 ms or more resumes hashing immediately. Bypassed frames invalidate the baseline; the first successful hashed frame
 afterward copies whole to rebuild it. A sync (console/2D/Camera) frame, or
 the fallback to `DIRTYFB`, invalidates the tile baseline so the repair is a whole frame; `DIRTYFB` copies the disjoint
 tiles, only synchronous writers keep one rectangle. The same line ends with `damage: N% copied, M frames skipped`.

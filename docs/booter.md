@@ -2066,13 +2066,13 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   The guest's flush rectangle is only a hint. With a valid baseline, an identical hashed frame is neither
   copied nor flipped (its flush is still answered and counted as skipped); local changes copy only their tiles
   (`display/damage.rs`). Each target buffer takes the union of damage since it was last written. If at least half the
-  frame is dirty and the gap is under 40 ms, the next 24 close-spaced frames bypass hashing and take the whole-frame
+  frame is dirty and the gap is under 250 ms (40 ms before 2026-12-12: app launches on the S24 Ultra run at 100-170 ms gaps, so it never armed), the next 24 close-spaced frames bypass hashing and take the whole-frame
   path even if their pixels are identical. Since 2026-12-12 the bypass also arms when the union of the tiles changed
   over the last hashed frames one KMS buffer misses between its writes (the chain's buffer count; one under `DIRTYFB`)
   covers 3/4 of the tiles: that buffer copies the union anyway, so the hash only read the scanout twice (the
   2026-12-12 S24 Ultra log showed `damage: 98% copied` with nearly every frame hashed and the GPU blit unavailable).
   The union counts only changes seen by valid diffs, and is forgotten when the baseline is lost, so the stale debt a
-  bypass leaves in the buffers never re-arms it. A gap of 40 ms or more ends the bypass early. The first successful hashed
+  bypass leaves in the buffers never re-arms it. A gap of 250 ms or more ends the bypass early. The first successful hashed
   frame after bypass is copied whole to rebuild the baseline before the next tile comparison. A
   synchronous `drm_sync_frame` (console, 2D, Camera) bumps `Drm::damage_epoch` and costs the next copied frame one
   whole-frame copy; so does the last step down to `DIRTYFB`, because the frame that step drops was never shown. The
