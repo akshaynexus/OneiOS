@@ -252,6 +252,7 @@ pub const TABLE: &[HostDevice] = &[
             "height=1560",
             "scale=2",
             "hz=60",
+            "display-hz=60",
             "return-graceful-ms=4000",
             "astc=0",
             "hw-backend-haptics=treble",
@@ -274,10 +275,44 @@ pub const TABLE: &[HostDevice] = &[
             "height=1560",
             "scale=2",
             "hz=60",
-            "return-graceful-ms=4000",
+            "display-hz=60",
+            "return-graceful-ms=4000"
             "astc=0",
             "ios16-serial=ONEIOS16A55",
             "ram-heap=1",
+        ],
+        env: &[],
+        takeover: false,
+    },
+    // Galaxy A37 5G (SM-A376B, a37x, Exynos 1480 / s5e8845), docs/a37.md and
+    // profiles/host-galaxy-a37-s5e8845.toml. [F] owner read-only probe (2026-12-12):
+    // ro.product.model=SM-A376B, ro.product.device=a37x, ro.soc.model=s5e8845,
+    // ro.board.platform=erd8845, ro.hardware/ro.boot.hardware/ro.product.board=s5e8845.
+    // CPU [F]: 4x Cortex-A55 (MIDR part 0xd05) + 4x Cortex-A720 (0xd41); 8 CPUs.
+    // GPU [F]: renderD128 uevent DRIVER=sgpu, OF_NAME=sgpu; /dev/udmabuf and
+    // /dev/dma_heap/system exist. DRM vendor/device and module version are not exposed by these sysfs paths [U].
+    // The A55's documented sgpu/udmabuf PRIME-import fault is a reason for caution, not proof of the same fault on A37.
+    // Keep gpu=2d and do not set ram-heap=1 until the A37 memory-import path is independently validated.
+    // Panel 1080x2340 [F], 120/60 Hz [F from the owner's earlier display probe]; guest 720x1560 @2x, 60 Hz [I].
+    // Touch [F]: sec_touchscreen; side keys gpio_keys / s2mpu15-power-keys. Android 17, kernel 6.1.162-android14-11.
+    // No iOS boot, GPU self-test, peripheral bridge, or return to One UI is verified. Hosted only; takeover stays off.
+    HostDevice {
+        name: "galaxy-a37",
+        label: "Galaxy A37 5G (SM-A376B, Exynos 1480)",
+        models: &["SM-A376B"],
+        devices: &["a37x"],
+        socs: &["s5e8845"],
+        platforms: &["erd8845"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "ios16-serial=ONEIOS16A37",
         ],
         env: &[],
         takeover: false,

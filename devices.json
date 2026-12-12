@@ -210,6 +210,28 @@
     },
     {
       "devices": [
+        "a37x"
+      ],
+      "images": [
+        "20F66"
+      ],
+      "label": "Galaxy A37 5G (SM-A376B, Exynos 1480)",
+      "models": [
+        "SM-A376B"
+      ],
+      "name": "galaxy-a37",
+      "note": "Experimental hosted-only Galaxy A37 profile. The device properties, SGPU node, display and touch device were read on an SM-A376B, but no iOS boot, graphics, touch session or in-place return to One UI has been verified. The A55 on the same SoC family has a documented SGPU/udmabuf import hazard; the A37 memory-import path has not been tested, so do not start a guest until it is validated. Android takeover is disabled.",
+      "platforms": [
+        "erd8845"
+      ],
+      "socs": [
+        "s5e8845"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
         "laurel_sprout"
       ],
       "images": [

@@ -1,0 +1,68 @@
+# Host profile record for the Galaxy A37 5G (SM-A376B, Samsung Exynos 1480 / s5e8845).
+# This is a documentation record; runtime defaults come from runtime/bridges/hw/host_device.rs.
+# Experimental hosted-only profile. No iOS session has been booted or validated on this phone.
+# The A37's sgpu/udmabuf PRIME-import behavior is unknown. Do not start a guest until that path is checked.
+
+[host]
+name = "galaxy-a37"
+label = "Galaxy A37 5G (SM-A376B, Exynos 1480)"
+models = ["SM-A376B"]                 # [F] ro.product.model
+devices = ["a37x"]                    # [F] ro.product.device and ro.product.vendor.device
+socs = ["s5e8845"]                    # [F] ro.soc.model and ro.product.board
+platforms = ["erd8845"]               # [F] ro.board.platform
+takeover = false
+form = "bar"
+android_os = "Android 17"              # [F] ro.build.version.release
+kernel = "6.1.162-android14-11"        # [F] owner-provided device information
+root = "[U] (not a port default)"
+
+[cpu]
+# [F] /proc/cpuinfo MIDR parts: 4x Cortex-A55 (0xd05) + 4x Cortex-A78 (0xd41). Linux ARM CPU IDs map 0xd41 to A78; A720 is 0xd81. Samsung Exynos 1480 specs agree.
+topology = "a78-4 + a55-4"
+nvcpu_default = 8
+
+[memory]
+# [F] /proc/meminfo: 7586000 kB total RAM, 8388604 kB swap.
+mem_total_gb = 8
+usable_gb = 7.2
+swap_gb = 8
+
+[gpu]
+# [F] renderD128 uevent reports DRIVER=sgpu; /dev/udmabuf and /dev/dma_heap/system exist.
+# vendor/device and module version sysfs files were absent. Samsung identifies Exynos 1480's GPU as Xclipse 530 [F]; the phone's active DRM driver is sgpu.
+# A55 has a documented sgpu/udmabuf import fault; A37 has not been tested for it.
+chip_name = "Samsung Xclipse 530 (DRM driver: sgpu)"
+kgsl_device = "none"
+dri_device = "/dev/dri/renderD128"
+udmabuf = "[F] /dev/udmabuf exists; size_limit_mb and list_limit not yet read"
+system_heap = "[F] /dev/dma_heap/system exists"
+backend = "2d"
+display_hz = 60 # explicit guest refresh cap; parser maps this to display-hz=60
+ram_heap = "[U] deliberately not enabled until A37 import path is validated"
+
+[panel]
+# [F] Samsung: 6.7-inch FHD+ 1080x2340 Super AMOLED, up to 120 Hz; owner reports 120/60 Hz modes.
+native_resolution = "1080x2340"
+refresh_hz = 120
+fallback = "1080x2340@120"
+modes_hz = "120/60"
+guest_frame = "720x1560 @2x, 60 Hz [I]"
+
+[input]
+# [F] getevent -p: event5 sec_touchscreen, event6 sec_touchpad;
+# event0 gpio_keys and event1 s2mpu15-power-keys; event3 sec_vibrator_inputff.
+touch = "sec_touchscreen (event5)"
+touchpad = "sec_touchpad (event6)"
+side_keys = "gpio_keys / s2mpu15-power-keys (never grab)"
+vibrator = "sec_vibrator_inputff (event3)"
+
+[peripherals]
+# [U] Wi-Fi/BT, audio, charger, camera, thermal and in-place return are unverified.
+wifi_bt = "[U] (unverified)"
+audio = "[U] (unverified)"
+charger = "[U] (unverified)"
+camera = "[U] (unverified)"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1
