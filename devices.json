@@ -299,6 +299,29 @@
       ],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "a35x"
+      ],
+      "images": [
+        "20F66"
+      ],
+      "label": "Galaxy A35 5G (SM-A356B, Exynos 1380)",
+      "models": [
+        "SM-A356B"
+      ],
+      "name": "galaxy-a35",
+      "note": "Experimental hosted-only Galaxy A35 5G (SM-A356B, Exynos 1380): iOS 16.5 (20F66), 2D display. A contributor reached the lock screen; touch and return to One UI still need verification.",
+      "platforms": [
+        "s5e8835",
+        "erd8835"
+      ],
+      "socs": [
+        "s5e8835"
+      ],
+      "takeover": false,
+      "tested": false
     }
   ],
   "images": [

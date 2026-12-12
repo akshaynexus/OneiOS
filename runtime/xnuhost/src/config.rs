@@ -2133,6 +2133,12 @@ impl Config {
         if !self.given("gpu") {
             self.gpu = if image.given("gpu") { image.gpu } else { device.gpu };
         }
+        if self.host.is_some_and(|host| host.0.name == "galaxy-a35") {
+            if self.gpu == Gpu::ThreeD {
+                return Err(ConfigError::new("the experimental Galaxy A35 profile supports only 2D graphics"));
+            }
+            self.gpu = Gpu::TwoD;
+        }
         if self.gpu_node.is_empty() {
             self.gpu_node = image.gpu_node.clone();
         }

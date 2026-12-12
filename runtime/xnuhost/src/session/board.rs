@@ -177,7 +177,14 @@ impl Session {
     // ---- the image set (imageset.rs): which disk is which volume, and the checks on what the guest reads ----------
 
     fn image_set_open(&mut self, config: &Config) -> Result<(), BootFailed> {
-        match ImageSet::load(&config.image) {
+        let image = ImageSet::load(&config.image);
+        if config.host.is_some_and(|host| host.0.name == "galaxy-a35")
+            && image.as_ref().is_ok_and(|set| set.as_ref().is_none_or(|set| set.build != "20F66"))
+        {
+            loge!("Galaxy A35 requires an iOS 16.5 (20F66) image set");
+            return Err(BootFailed);
+        }
+        match image {
             Err(e) => {
                 loge!("image set {}: {}", config.image, e);
                 Err(BootFailed)
