@@ -37,6 +37,7 @@ dri_device = "/dev/dri/renderD128"
 udmabuf = "[F] /dev/udmabuf exists; size_limit_mb and list_limit not yet read"
 system_heap = "[F] /dev/dma_heap/system exists"
 backend = "2d"
+display_hz = 60 # conservative 60 Hz cap; avoids an untested 120 Hz guest path
 ram_heap = "[U] deliberately not enabled until A37 import path is validated"
 
 [panel]
