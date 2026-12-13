@@ -1,26 +1,52 @@
-# Contributing to OneiOS
+# Contributing to Julfys-iOS
 
-PRs welcome — especially ports to other phones. This file is the whole process; [CLAUDE.md](CLAUDE.md) has the
-working rules agents and humans both follow, [docs/forks.md](docs/forks.md) maps every known fork.
+Thanks for helping. Julfys-iOS runs iOS 27 on the Samsung Galaxy S23, and the most useful contributions are fixes for the [known issues](README.en.md#known-issues): GPU lag, Wi-Fi bugs, and the untested areas (display refresh rate, Bluetooth, sensors, camera).
+
+This file is the whole process.
+
+## Before you start
+
+- Check the open [issues](https://github.com/julfy-0/Julfys-iOS/issues) and pull requests so you don't duplicate work.
+- For anything bigger than a small fix, open an issue first and describe what you plan to change.
+- This project is built on [OneiOS](https://github.com/akshaynexus/OneiOS). Bugs that are not specific to the S23 may belong upstream.
 
 ## How to send a PR
 
-1. Fork, branch from `main`, keep the branch focused (one device or one fix).
-2. Commit with a pathspec (`git commit -- <your paths>`), never `git add -A`.
-3. Every change updates its docs in the same commit — [CLAUDE.md](CLAUDE.md) has the change-to-doc table
-   (tl;dr: code + its README/section + tests, together).
-4. Prove it: host tests (`runtime/host-tests.sh` and friends), and hardware validation for device changes.
-   Say what ran and what didn't — "not run on the phone" is honest, silence is not.
-5. Open the PR against `akshaynexus/OneiOS` `main`. Draft is fine while the phone proof is pending; mark what the
-   phone run must show.
+1. Fork the repo and branch from `s23-perf-on-main`, the main development branch. Keep the branch focused: one fix or one feature.
+2. Commit only the files you changed (`git commit -- <your paths>`). Avoid `git add -A`, so stray files don't slip in.
+3. Update the docs in the same commit. If you change behavior, update the README sections it affects (all four languages, or at least the English one; say so in the PR if translations are pending).
+4. Test your change and say exactly what you ran. "Not tested on the phone" is fine to write, silence is not.
+5. Open the PR against `julfy-0/Julfys-iOS`, branch `s23-perf-on-main`. A draft PR is fine while device testing is pending.
 
-Hard nos: no Apple files in git (IPSWs, kernelcaches, kexts, `kernel.kc` — fetch scripts pull them to `out/` and
-`inputs/`, both gitignored); no new Python (use `oneios-tool`, the Rust tool, or plain POSIX shell); no changing
-the S24 Ultra defaults for another device's sake.
+## What to include in the PR
 
-## Add a device
+- **What and why:** a short description of the change.
+- **Device and software:** the S23 model (e.g. `SM-S911B`), One UI version, how you get root, and the iOS build you tested.
+- **Result:** what you saw on the phone, with logs or a short video if the change touches graphics, Wi-Fi, or audio.
+- **Status table:** if your change moves a feature in the README status table (for example Wi-Fi from 🟡 to ✅), update the row and mention it.
 
-Follow the [device porting guide](docs/porting.md) from read-only hardware discovery through the host
-tables, manifest, host tests and first hosted boot. Start with the Rust CLI's `phone status` and
-`phone hw`, not the historical S25 probe. Check [known devices and forks](docs/forks.md) before
-starting, and label what is host-tested versus confirmed on a real phone.
+## Hard rules
+
+- **No Apple files in git.** Never commit IPSWs, kernelcaches, kexts, or generated iOS images. They stay in git-ignored folders, and the tooling fetches them from Apple's CDN.
+- **Don't break the way back.** The Volume Up + Volume Down return to One UI must keep working. Changes must not grab the side keys exclusively or write to `/sys/power`.
+- **Keep it S23-first.** Support for other phones is welcome, but it must live behind its own profile and must not change S23 behavior.
+
+## Reporting bugs
+
+Open an issue with:
+
+- device model, One UI version, and root method;
+- iOS build and Julfys-iOS version;
+- what you did, what you expected, and what happened;
+- the runtime log (attach it as a file, not pasted inline).
+
+## Adding another device
+
+1. Collect a read-only hardware baseline from the phone first (model, SoC, display, GPU). Don't start by changing anything.
+2. Add a separate device profile instead of editing the S23 one. <!-- UPDATE: path to the profiles folder / profile format -->
+3. Mark clearly in your PR what is only host-tested and what is confirmed on a real phone.
+4. For a broader porting walkthrough, see the upstream [OneiOS porting guide](https://github.com/akshaynexus/OneiOS/blob/main/docs/porting.md).
+
+## License
+
+By contributing, you agree that your changes are licensed under the project's [MIT License](LICENSE).
