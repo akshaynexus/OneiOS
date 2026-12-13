@@ -267,7 +267,7 @@ static void say(bool to_console, const char *fmt, ...) {
 }
 
 static void check_bootargs(bool *disabled, bool *enable_all, bool *enable_live) {
-  char buf[1024];
+  char buf[4096]; // the whole boot-args (the kernel takes 4095 bytes; the S25 Ultra's are 1113, zm50)
   size_t len = sizeof(buf) - 1;
   if (sysctlbyname("kern.bootargs", buf, &len, NULL, 0) != 0) return;
   buf[len] = '\0';

@@ -225,12 +225,15 @@ labels = [
 
 # ---- jetsam memory floors: Metal-using system daemons and XPC services -------------------------------------
 # NativeAdrenoMetal + Turnip + metal2vulkan-rt carry a >16 MiB GPU slab baseline, which trips iOS's stock 15 MB
-# per-process daemon jetsam limit (JETSAM_REASON_MEMORY_PERPROCESSLIMIT). Raised via the Supplemental cryptex
-# jetsam overlay on a sealed root (/private/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties/
-# com.apple.jetsamproperties.cryptex.plist, merged by iOS 27 launchd; /private/var/oneios/preboot is union-bound
-# over /private/preboot by hosted 0004) and in-place in com.apple.jetsamproperties.*.plist on a rw root.
+# per-process daemon jetsam limit (JETSAM_REASON_MEMORY_PERPROCESSLIMIT). On a sealed root the hosted kernel raises the
+# limits of `process` (the name memorystatus prints) to these floors whenever they are set (hosted 0134; the list
+# reaches every Data store as the boot addon's jetsam/floors, `oneios-tool ios addon --jetsam`). The Data seed's
+# Supplemental cryptex jetsam overlay (/private/preboot/Cryptexes/Supplemental/...) is still written but launchd
+# 3298.42.1 reads it only in extended research mode, so it does nothing here (docs/userland.md "Jetsam limits").
+# On a rw root: in-place in com.apple.jetsamproperties.*.plist. A floor never lowers a limit.
 [[jetsam]]
 label = "com.apple.iconservices.iconservicesagent"
+process = "iconservicesagent"
 kinds = ["Daemon"]
 active_soft_mb = 128
 inactive_hard_mb = 128
@@ -238,7 +241,32 @@ source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): iconservicesagent loads Nat
 
 [[jetsam]]
 label = "com.apple.MapKit.SnapshotService"
+process = "com.apple.MapKit.SnapshotService"
 kinds = ["Daemon", "XPCService"]
 active_soft_mb = 128
 inactive_hard_mb = 128
 source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): com.apple.MapKit.SnapshotService was killed by memorystatus per-process-limit at 15959-16799 KB (type:daemon, JETSAM_REASON_MEMORY_PERPROCESSLIMIT) under Metal/RenderBox snapshot load"
+
+[[jetsam]]
+label = "com.apple.cameracaptured"
+process = "cameracaptured"
+kinds = ["Daemon"]
+active_soft_mb = 768
+inactive_hard_mb = 768
+source = "phone S25 Ultra ioslog (2026-12-09, NativeAdrenoMetal 9804ee4c + half3 constants): once SoftISP, StyleEngine and Vision got their Metal functions, cameracaptured held 279+66 MiB of GPU memory (oneios-gpu-clients) and memorystatus killed it every ~14 s: 'exceeded mem limit: InactiveHard 150 MB (fatal)', killing_specific_process (per-process-limit 140, type:daemon) at 245596 KB; launchd restarted it 20 times in 5 min. It is in band 140 and not RunningBoard-managed, so the inactive limit applies while the Camera app is in front"
+
+[[jetsam]]
+label = "org.oneios.sapd"
+process = "sapd-ios"
+kinds = ["Daemon"]
+active_soft_mb = 256
+inactive_hard_mb = 256
+source = "sapd-ios runs Unicorn 2.1.4 + Apple CoreFP x86-64 JIT code buffers for App Store Mescal signing; raising its jetsam floor to 256 MB prevents per-process-limit kills during SAP setup and burst signing"
+
+[[jetsam]]
+label = "org.oneios.ipa"
+process = "oneios-ipa"
+kinds = ["Daemon"]
+active_soft_mb = 192
+inactive_hard_mb = 192
+source = "oneios-ipa extracts, ad-hoc signs, and installs IPA bundles (ZIP inflation + Mach-O hashing/signing buffers); a 192 MB jetsam floor prevents per-process-limit kills on larger IPA payloads"
