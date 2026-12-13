@@ -739,7 +739,7 @@ static bool installGate(char *why, size_t whySize) {
 }
 
 static bool bootWord(const char *word) {
-    char args[1100] = {};
+    char args[4096] = {}; // the kernel takes 4095 bytes of boot-args; the S25 Ultra's are past 1100 (zm50)
     size_t size = sizeof args - 1;
     if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return false;
     const size_t length = strlen(word);

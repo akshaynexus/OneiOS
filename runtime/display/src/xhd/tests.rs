@@ -224,6 +224,53 @@ fn test_copy() {
     assert!(dst[0] == 0xee && dst[DS * 4] == 0xee && dst[DS + 7] == 0xee && dst[DS + 24] == 0xee);
 }
 
+#[test]
+fn test_copy_parallel_matches_single_threaded() {
+    pool::set_enabled_for_test(true);
+    const FW: u32 = 96;
+    const FH: u32 = 131; // >= PARALLEL_MIN_ROWS (64) and not divisible by 4
+    let cases = [
+        (FORMAT_BGRX, BUFFER_BGRA_8888, 4usize, 4usize),
+        (FORMAT_BGRX, BUFFER_RGBX_8888, 4, 4),
+        (FORMAT_BGRX, BUFFER_RGBA_FP16, 4, 8),
+        (FORMAT_RGBA16F, BUFFER_RGBA_FP16, 8, 8),
+        (FORMAT_RGBA16F, BUFFER_BGRA_8888, 8, 4),
+        (FORMAT_RGBA16F, BUFFER_RGBX_8888, 8, 4),
+    ];
+    let rects = [
+        Rect::whole(FW, FH),
+        Rect::new(13, 19, 71, 95), // partial dirty rect with h >= 64
+        Rect::new(5, 7, 40, 64),   // exact threshold h == 64
+    ];
+    for &(format, buffer, in_bpp, out_bpp) in &cases {
+        let src_stride = FW as usize * in_bpp + 16;
+        let dst_stride = FW as usize * out_bpp + 24;
+        let mut src = vec![0u8; FH as usize * src_stride];
+        if format == FORMAT_RGBA16F {
+            // Valid finite IEEE 754 half-float values (including negative and >1.0 extended range).
+            let samples: [u16; 8] = [0x0000, 0x3555, 0x3800, 0x3c00, 0x3e00, 0x4000, 0xbc00, 0x399a];
+            for (i, chunk) in src.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                *chunk = samples[(i * 5 + 3) % samples.len()].to_le_bytes();
+            }
+        } else {
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(29).wrapping_add(11)) & 0xff) as u8;
+            }
+        }
+        for &r in &rects {
+            // Also verify tight last-row destination buffer (no trailing stride padding after last row's pixels).
+            let tight_len = (r.y + r.h - 1) as usize * dst_stride + (r.x + r.w) as usize * out_bpp;
+            for dst_len in [FH as usize * dst_stride, tight_len] {
+                let mut dst_par = vec![0xa5u8; dst_len];
+                let mut dst_seq = vec![0xa5u8; dst_len];
+                assert_eq!(copy(&mut dst_par, dst_stride, buffer, &src, src_stride, format, r), Ok(()));
+                assert_eq!(copy_single_threaded(&mut dst_seq, dst_stride, buffer, &src, src_stride, format, r), Ok(()));
+                assert_eq!(dst_par, dst_seq, "mismatch for format={format} buffer={buffer} rect={r:?} len={dst_len}");
+            }
+        }
+    }
+}
+
 // ---- direct frames: guest RAM and the table from xnuhost, the rows copied from scattered segments -----------------
 
 const RAM: usize = 0x10000;
@@ -300,6 +347,7 @@ fn test_direct() {
             w: 8,
             h: H,
             format: 1,
+            same: 0,
         }
     });
     let mem = Message::new(Kind::Memory, RAM as u32, 0, SLOTS as u32, SLOT as u32);
@@ -741,10 +789,24 @@ fn test_protocol() {
 /// The table's layout is xnuhost's too (its display.rs writes this Slot; 64 bytes, as the C's struct direct_slot).
 #[test]
 fn test_slot_layout() {
-    let s = Slot { seq: 1, offset: 2, stride: 3, width: 4, height: 5, nsegs: 6, x: 7, y: 8, w: 9, h: 10, format: 11 };
+    let s = Slot {
+        seq: 1,
+        offset: 2,
+        stride: 3,
+        width: 4,
+        height: 5,
+        nsegs: 6,
+        x: 7,
+        y: 8,
+        w: 9,
+        h: 10,
+        format: 11,
+        same: 12,
+    };
     let b = s.encode();
     assert_eq!(b.len(), 64);
     assert_eq!(le::u32(&b, 48), 11);
+    assert_eq!(le::u32(&b, 52), 12);
     assert_eq!(Slot::decode(&b), s);
     assert_eq!(Seg::decode(&Seg { offset: 5, length: 6 }.encode()), Seg { offset: 5, length: 6 });
     assert_eq!(Message::parse(&Message::new(Kind::Frame, 1, 2, 3, 4).to_bytes()).unwrap().kind(), Some(Kind::Frame));
@@ -878,6 +940,7 @@ impl RunGuest {
             w: RW,
             h: RH,
             format: 1,
+            same: 0,
         };
         self.table.bytes_mut()[base..base + Slot::BYTES].copy_from_slice(&s.encode());
         let seg = Seg { offset: 0, length: self.bytes as u64 };

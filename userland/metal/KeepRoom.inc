@@ -25,7 +25,7 @@
 
 __attribute__((constructor)) static void oneiosKeepRoom() {
     unsigned mib = 8;
-    char args[1024] = {};
+    char args[4096] = {}; // the kernel takes 4095 bytes of boot-args; the S25 Ultra's are past 1100 (zm50)
     size_t size = sizeof(args) - 1;
     if (!sysctlbyname("kern.bootargs", args, &size, nullptr, 0)) {
         if (const char *word = strstr(args, "oneios-keep-room=")) mib = (unsigned)strtoul(word + strlen("oneios-keep-room="), nullptr, 10);

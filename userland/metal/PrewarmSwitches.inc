@@ -45,7 +45,7 @@ static bool bootValue(const char *args, const char *key, char *out, size_t size)
 }
 
 __attribute__((constructor)) static void apply() {
-    char args[1100] = {};
+    char args[4096] = {}; // the kernel takes 4095 bytes of boot-args; the S25 Ultra's are past 1100 (zm50)
     size_t size = sizeof(args) - 1;
     if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return;
     char said[192] = {};

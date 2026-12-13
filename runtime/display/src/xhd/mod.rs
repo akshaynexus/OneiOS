@@ -15,6 +15,7 @@ use std::path::Path;
 pub mod buffers;
 pub mod child;
 pub mod direct;
+pub(crate) mod pool;
 pub mod present;
 pub mod protocol;
 pub mod run;
@@ -169,20 +170,119 @@ pub fn copy(
     format: u32,
     r: Rect,
 ) -> Result<()> {
-    let (input, output) = match (pixels::bpp(format) as usize, buffer_bpp(buffer)) {
-        (0, _) | (_, None) => return Err(Errno(libc::EINVAL)),
-        (i, Some(o)) => (i, o),
-    };
-    let w = r.w as usize;
-    for row in r.y as usize..r.y as usize + r.h as usize {
-        let s = &src[row * src_stride + r.x as usize * input..][..w * input];
-        let d = &mut dst[row * dst_stride + r.x as usize * output..][..w * output];
+    copy_impl(dst, dst_stride, buffer, src, src_stride, format, r, r.h >= pool::PARALLEL_MIN_ROWS && pool::enabled())
+}
+
+#[cfg(test)]
+pub(crate) fn copy_single_threaded(
+    dst: &mut [u8],
+    dst_stride: usize,
+    buffer: i32,
+    src: &[u8],
+    src_stride: usize,
+    format: u32,
+    r: Rect,
+) -> Result<()> {
+    copy_impl(dst, dst_stride, buffer, src, src_stride, format, r, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_rows(
+    dst: &mut [u8],
+    dst_stride: usize,
+    buffer: i32,
+    src: &[u8],
+    src_stride: usize,
+    format: u32,
+    x: usize,
+    w: usize,
+    y0: usize,
+    rows: usize,
+    input: usize,
+    output: usize,
+) {
+    let x_in = x * input;
+    let x_out = x * output;
+    let len_in = w * input;
+    let len_out = w * output;
+    for i in 0..rows {
+        let s = &src[(y0 + i) * src_stride + x_in..][..len_in];
+        let d = &mut dst[i * dst_stride + x_out..][..len_out];
         match (format, buffer) {
             (FORMAT_RGBA16F, BUFFER_RGBA_FP16) | (FORMAT_BGRX, BUFFER_BGRA_8888) => d.copy_from_slice(s),
             (FORMAT_RGBA16F, _) => pixels::rgba16f_to_8(d, s, buffer == BUFFER_RGBX_8888),
             (_, BUFFER_RGBA_FP16) => pixels::bgrx8_to_rgba16f(d, s),
             _ => swap_bgrx(d, s),
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_impl(
+    dst: &mut [u8],
+    dst_stride: usize,
+    buffer: i32,
+    src: &[u8],
+    src_stride: usize,
+    format: u32,
+    r: Rect,
+    parallel: bool,
+) -> Result<()> {
+    let (input, output) = match (pixels::bpp(format) as usize, buffer_bpp(buffer)) {
+        (0, _) | (_, None) => return Err(Errno(libc::EINVAL)),
+        (i, Some(o)) => (i, o),
+    };
+    if r.is_empty() {
+        return Ok(());
+    }
+    let w = r.w as usize;
+    let h = r.h as usize;
+    let y_start = r.y as usize;
+    let x = r.x as usize;
+
+    let pool = if parallel { Some(pool::strip_pool()) } else { None };
+    if let Some(pool) = pool.filter(|p| p.workers() > 1 && h >= p.workers()) {
+        struct CopyStrip<'a> {
+            dst: &'a mut [u8],
+            y0: usize,
+            rows: usize,
+        }
+        let n = pool.workers();
+        let mut strips = Vec::with_capacity(n);
+        let mut rem = &mut dst[y_start * dst_stride..];
+        for i in 0..n {
+            let dy0 = i * h / n;
+            let dy1 = (i + 1) * h / n;
+            let rows = dy1 - dy0;
+            let slice = if i + 1 < n {
+                let (head, tail) = rem.split_at_mut(rows * dst_stride);
+                rem = tail;
+                head
+            } else {
+                std::mem::take(&mut rem)
+            };
+            strips.push(CopyStrip { dst: slice, y0: y_start + dy0, rows });
+        }
+        pool.for_each_mut(&mut strips, |strip| {
+            copy_rows(
+                strip.dst, dst_stride, buffer, src, src_stride, format, x, w, strip.y0, strip.rows, input, output,
+            );
+        });
+    } else {
+        copy_rows(
+            &mut dst[y_start * dst_stride..],
+            dst_stride,
+            buffer,
+            src,
+            src_stride,
+            format,
+            x,
+            w,
+            y_start,
+            h,
+            input,
+            output,
+        );
     }
     Ok(())
 }

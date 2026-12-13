@@ -171,7 +171,7 @@ static void range(id self, SEL selector, Range asked) {
 __attribute__((constructor)) static void oneiosDisplayLinks() {
     using namespace oneios_display_links;
     if (!strcmp(getprogname(), "backboardd")) return;   // the render server runs no UIKit animations
-    char args[1024] = {};
+    char args[4096] = {}; // the kernel takes 4095 bytes of boot-args; the S25 Ultra's are past 1100 (zm50)
     size_t size = sizeof(args) - 1;
     if (!sysctlbyname("kern.bootargs", args, &size, nullptr, 0) && strstr(args, "oneios-dl-full=0")) return;
     Class link = objc_getClass("CADisplayLink");

@@ -52,7 +52,7 @@ static void added(const struct mach_header *, intptr_t) { (void)hook(); }
 
 __attribute__((constructor)) static void oneiosSnapshotFormat() {
     if (strcmp(getprogname(), "SpringBoard")) return;
-    char args[1024] = {};
+    char args[4096] = {}; // the kernel takes 4095 bytes of boot-args; the S25 Ultra's are past 1100 (zm50)
     size_t size = sizeof(args) - 1;
     if (!sysctlbyname("kern.bootargs", args, &size, nullptr, 0) && strstr(args, "oneios-snapshot-astc=1")) return;
     if (oneios_snapshots::hook()) return;

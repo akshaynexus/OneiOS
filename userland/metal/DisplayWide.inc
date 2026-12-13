@@ -33,7 +33,7 @@
 
 __attribute__((constructor)) static void oneiosDisplayWide() {
     if (strcmp(getprogname(), "backboardd")) return;
-    char args[1024] = {};
+    char args[4096] = {}; // the kernel takes 4095 bytes of boot-args; the S25 Ultra's are past 1100 (zm50)
     size_t size = sizeof(args) - 1;
     if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) || !strstr(args, "oneios-display-wide=1")) return;
     setenv("CA_FORCE_FP16_FRAMEBUFFER", "1", 1);

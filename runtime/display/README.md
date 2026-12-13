@@ -213,6 +213,41 @@ hello, 4 the layer's buffers failed, 5 an exception (the framework's classes cha
 It grabs no input device, uses no realtime thread, writes nothing under `/sys/power`, and changes nothing that
 outlives surfaceflinger.
 
+## Frames that are the one before again: `display-same` (2026-12-12, not booted)
+
+Why. Every direct frame was read whole against the snapshot, 12-18 MB of guest RAM and as much of the snapshot,
+whatever changed: an unchanged frame cost the S24 Ultra's helper 2.1-3.4 ms ("guest pages read in one pass for mean
+2.1-3.4 ms" with 1-3% of the rows changed, out/session-logs/ret/return.log), and 30-80% of the frames xnuhost sent were
+unchanged (e.g. `388 frames from xnuhost, 270 unchanged`). On the S25 Ultra under iOS's Camera (zm137, 2026-12-12)
+the helper was `app_process 24%` of a core on the `thermal: 30 s processes:` line at 44-55 frames a second, xnuhost's
+`display:` line saying its copies took a mean 3.8-4.3 ms, and the `frame:` line counted 46-274 flushes in 10 s with no
+GPU work before them.
+
+How. xnuhost (display.rs `post_locked`) marks a direct frame `same` in its slot (byte 52 of the 64, padding before;
+`Slot::same`) when it is the next frame after the last one sent, of the same guest buffer (a hash of its segments) at
+the same offset, stride and size, and no GPU work was asked for or finished between the two flushes: `GPU_WORK` counts
+every `SUBMIT_3D` of a guest context and every fence of one retired (virtio_gpu.rs, whatever the GPU back end), the
+display's own frame fences not. The helper (`Snapshot::same_as_before`) takes the mark only right after it read that
+frame before whole into its snapshot (seq one more, nothing of xnuhost's put over it since, the same size), and checks
+it: one row in 16 (`SAME_CHECK`), a different one each frame, is compared with the snapshot. Equal: the frame is
+answered unchanged and nothing more is read (1/16 of the read). A row that differs: the frame is read whole as before.
+What the GPU rule cannot see is a CPU write into a buffer already shown; the check finds one at once when it spans 16
+rows, and a smaller one within 16 such frames, or at the next frame without the mark (read whole). An xnuhost before
+this writes 0 there (never marked); a helper before this ignores it (reads whole).
+
+Also since 2026-12-12: a tile of a changed row is compared byte for byte with the snapshot before anything is hashed
+(equal: unchanged, since a tile with a hash holds exactly the bytes it describes), and a tile that differs is copied
+and hashed once, from the snapshot's copy (before: hashed from guest RAM, then again after the copy). A hash still
+equal after the copy means only X bytes changed: nothing posted, as before.
+
+Lines: xnuhost's `display: 10 s: ...; N direct frames sent as the one before again (display-same: ...)`; the helper's
+`oneios-display: direct damage: ... N frames xnuhost said were the one before again, taken with 1 row in 16 checked (M
+of them read whole: a checked row differed)`, and its `guest pages read in one pass for mean ... ms` and `this process
+N% of a core` show what it saved. Off: `display-same=0` (docs/switches.md). Tests: `xhd::snapshot::tests::
+same_frame_is_checked_not_read`, `xhd::tests::test_slot_layout`, xnuhost's `display::tests::the_same_frame_again`;
+the benches `bench_snapshot_update_1440x3120` and `bench_snapshot_update_camera_1179x2556` (`cargo test -p
+oneios-display --release --lib bench_snapshot -- --ignored --nocapture`).
+
 ## Write-only buffers: `display-present=ahb` (2026-11-25, not booted)
 
 Ported from YumikoHayamato/OneiOS `cdb297bbf` (the S25 Ultra fork of this repository, CREDITS.md; their C in
@@ -472,3 +507,23 @@ frame, the boot screen ends, and the panel is black as before. On the phone, rea
 frame of its own: all black ...` (where the old rule was ready) and `guest ready: first frame with content, T s and N
 frames after the guest's first (black) frame`; in `control/bootui.log` the feeder's `the boot screen ends` line at
 the same time, and on the glass the boot screen until the Apple logo.
+
+- **Row strips and the motion copy, `display-strips` (2026-12-12, host-tested only, not phone-booted).** Behind the
+  options bit `OPTION_STRIPS` (`src/xhd/protocol.rs`), which xnuhost sends only with `display-strips=1` (the
+  galaxy-s25-ultra host row; every other host keeps the one-thread scan of before), `Snapshot::scan`
+  (`src/xhd/snapshot.rs`) and `xhd::copy` (`src/xhd/mod.rs`) split a frame of at least 64 rows across a 4-thread
+  `StripPool` (`src/xhd/pool.rs`: 3 condvar workers and the caller), each strip with its own `Walk` cursor;
+  `Direct::is_stale` still catches a slot reused during the read. After 2 consecutive frames with at least half the rows
+  changed, the next 8 frames copy whole rows without the per-tile compares and hashes (`scan_rows_bypass`), the tile
+  hashes zeroed so the next normal scan finds a still screen at once. `run.rs` formats and prints its stats and wakes
+  its condvars outside `pipe.lock()` (all hosts). The helper says `oneios-display: display-strips on: ...` once at the
+  options, and its stats line counts `N motion-bypass` frames. Tests: `cargo test -p oneios-display` (40 unit tests,
+  with the strips both on and off, 24 `displayctl`, 1 `java_modes`).
+  - What it can win, from zm188/zm189 (runtime 0.1.71, before this): the helper's copy was confirmed a mean 1.9 ms
+    after the send (174 periods of 10 s, the worst period 9.2), its maximum under 15 ms in 170 of them; the frame rate was
+    already 120.0 in the camera scene and the UI's slow frames sat in the render server's CPU time, not in this copy.
+    Expected: a shorter copy and `pipe.lock()` hold (about 1-2 ms), not more frames a second.
+  - Removed in the audit of 2026-12-12: a direct `guest RAM -> AHardwareBuffer` copy during the motion frames (commit
+    a545a065). A failed copy (the slot reused, `ESTALE`) posted a half-written buffer as a whole-screen damage, the
+    reader waited for the poster's buffer (the reader never waits for a buffer), and it ran on every host with
+    `display-present=ahb`, the S24 Ultra's default, without a switch.

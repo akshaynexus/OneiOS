@@ -66,6 +66,9 @@ pub const DONE_UNCHANGED: u32 = 2;
 pub const OPTION_SERIAL_POST: u32 = 1;
 /// The options' flags: the frames go in write-only buffers on a child of the layer (display-present=ahb, xhd::present).
 pub const OPTION_PRESENT_AHB: u32 = 2;
+/// The options' flags: frames are scanned and copied in row strips by four threads, and sustained full-screen motion
+/// skips the per-tile hashing (display-strips=on, xhd::pool; the galaxy-s25-ultra row only, 2026-12-12).
+pub const OPTION_STRIPS: u32 = 4;
 
 /// One message: a magic and four little-endian words (struct xhd_message, 20 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +325,7 @@ pub fn drain_direct(
             Some(Kind::Options) => {
                 if let Some(d) = direct.as_deref_mut() {
                     d.options = m.a;
+                    super::pool::set_enabled(m.a & OPTION_STRIPS != 0);
                 }
             }
             Some(Kind::Flush) => {

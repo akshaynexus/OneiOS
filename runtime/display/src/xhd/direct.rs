@@ -10,8 +10,10 @@ use xh_core::bytes::le;
 
 /// A slot of the direct table, as xnuhost writes it (struct xhd_slot, 64 bytes): the frame `seq`, rows of `stride`
 /// bytes from byte `offset` of the segments (the guest's pages as offsets into the RAM memfd, in the scanout's order),
-/// `width` x `height`, the rectangle x, y, w, h changed, format 1 (B,G,R,X/A). seq is written last. The slot's
-/// `nsegs` segments ([`Seg`]) follow it in the table.
+/// `width` x `height`, the rectangle x, y, w, h changed, format 1 (B,G,R,X/A), and `same` (2026-12-12; 0 from an older
+/// xnuhost, whose padding it was): 1 when xnuhost knows the frame is the one of seq - 1 again (the same guest buffer
+/// at the same place, no GPU submission between the two flushes). seq is written last. The slot's `nsegs` segments
+/// ([`Seg`]) follow it in the table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Slot {
     pub seq: u64,
@@ -25,6 +27,7 @@ pub struct Slot {
     pub w: u32,
     pub h: u32,
     pub format: u32,
+    pub same: u32,
 }
 
 impl Slot {
@@ -45,6 +48,7 @@ impl Slot {
             w: le::u32(b, 40),
             h: le::u32(b, 44),
             format: le::u32(b, 48),
+            same: le::u32(b, 52),
         }
     }
 
@@ -53,7 +57,8 @@ impl Slot {
         let mut out = [0u8; Slot::BYTES];
         out[0..8].copy_from_slice(&self.seq.to_le_bytes());
         out[8..16].copy_from_slice(&self.offset.to_le_bytes());
-        let words = [self.stride, self.width, self.height, self.nsegs, self.x, self.y, self.w, self.h, self.format];
+        let words =
+            [self.stride, self.width, self.height, self.nsegs, self.x, self.y, self.w, self.h, self.format, self.same];
         for (i, v) in words.into_iter().enumerate() {
             out[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -196,6 +201,20 @@ impl Direct {
         Ok(Walk { ram: mem.ram.bytes(), segs: &table[base + Slot::BYTES..], s, at: 0, start: 0 })
     }
 
+    /// Returns true if the pending slot's sequence word no longer matches `expected_seq` (reused mid-read).
+    pub(crate) fn is_stale(&self, expected_seq: u64) -> bool {
+        let (Some(mem), Some(p)) = (&self.memory, self.pending) else { return true };
+        if p.slot >= mem.slots || p.seq != expected_seq {
+            return true;
+        }
+        let base = p.slot as usize * mem.slot_bytes as usize;
+        // SAFETY: base is a multiple of slot_bytes (a multiple of 8) in a page-aligned map, so the seq word is aligned;
+        // xnuhost writes it with a release store, read here with acquire.
+        let seq =
+            unsafe { &*(mem.table.as_ptr().add(base + Slot::SEQ_OFFSET) as *const AtomicU64) }.load(Ordering::Acquire);
+        seq != expected_seq
+    }
+
     /// Copy a rectangle of the pending frame (`only`, or None: the slot's changed rectangle; clipped to the frame and
     /// to dst_width x dst_height) from guest RAM into a B,G,R,X/A buffer (swap: R,G,B,X, alpha 0xff). The rectangle
     /// copied, or the error: a slot that changed (ESTALE) or does not fit RAM (EINVAL) copies nothing more.
@@ -225,6 +244,7 @@ impl Direct {
 }
 
 /// A cursor over a slot's segments, for rows that only go forward.
+#[derive(Clone, Copy)]
 pub(crate) struct Walk<'a> {
     ram: &'a [u8],
     segs: &'a [u8],

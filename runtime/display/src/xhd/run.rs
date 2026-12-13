@@ -115,6 +115,11 @@ struct Stats {
     scanned_bytes: u64,
     snapshot_bytes: u64,
     equal_rows: u64,
+    /// frames xnuhost said were the one before again, taken after the rows checked agreed; and those a row differed in
+    same: u64,
+    same_differed: u64,
+    /// frames copied whole via motion-bypass fast path (no per-tile memcmp/hashing)
+    motion_bypass: u64,
     delay_us: i64,
     delay_max: i64,
     /// from a read's answer to the post that showed it (the buffer wait, the fill), per post
@@ -124,25 +129,46 @@ struct Stats {
     cpu: i64,
 }
 
+/// Snapshot of a completed 10 s statistics window, formatted and logged outside `pipe.lock()`.
+struct StatsReport {
+    stats: Stats,
+    now: i64,
+    cpu: i64,
+    buffers_seen: usize,
+    forgotten: u64,
+}
+
 impl Stats {
     fn new(since: i64, cpu: i64) -> Stats {
         Stats { since, cpu, ..Stats::default() }
     }
 
-    /// Reported when a frame comes and 10 s have passed since the last report: no timer, so nothing at all when idle.
-    fn report(&mut self, frame_height: u32, buffers_seen: usize, forgotten: u64) {
+    /// Takes a completed 10 s window when one is due (called under `pipe.lock()`), resetting counters immediately so
+    /// formatting and `eprintln!` happen after the lock is dropped.
+    fn take_report(&mut self, buffers_seen: usize, forgotten: u64) -> Option<StatsReport> {
         let now = sys::now_us();
         if now - self.since < 10_000_000 {
-            return;
+            return None;
         }
         let cpu = sys::cpu_us();
-        let seen = self.posted + self.unchanged;
+        let stats = std::mem::replace(self, Stats::new(now, cpu));
+        Some(StatsReport { stats, now, cpu, buffers_seen, forgotten })
+    }
+}
+
+impl StatsReport {
+    /// Logs the completed 10 s window without holding any mutex.
+    fn print(self, frame_height: u32) {
+        let s = self.stats;
+        let now = self.now;
+        let cpu = self.cpu;
+        let seen = s.posted + s.unchanged;
         let mean = |sum: i64, n: u64| if n > 0 { sum as f64 / 1000.0 / n as f64 } else { 0.0 };
-        let delay = if self.delays > 0 {
+        let delay = if s.delays > 0 {
             format!(
                 "from {:.1} ms after xnuhost sent the frame (mean; max {:.1} ms)",
-                self.delay_us as f64 / 1000.0 / self.delays as f64,
-                self.delay_max as f64 / 1000.0
+                s.delay_us as f64 / 1000.0 / s.delays as f64,
+                s.delay_max as f64 / 1000.0
             )
         } else {
             "the send times not known (an xnuhost before 2026-11-22)".to_string()
@@ -154,31 +180,39 @@ impl Stats {
              RAM, {:.0}% of the rows changed, {:.0}% filled); guest pages read in one pass for mean {:.1} ms, max {:.1} \
              ms, {delay}; buffer wait mean {:.1} ms; copy mean {:.1} ms, max {:.1} ms; posted mean {:.1} ms, max {:.1} \
              ms after the read's answer; {} buffers seen ({} forgotten); this process {:.0}% of a core",
-            (now - self.since) as f64 / 1e6,
-            self.unchanged,
-            self.posted,
-            self.direct,
-            share(self.rows_changed, self.reads),
-            share(self.rows_filled, self.posted),
-            mean(self.read_us, self.reads),
-            self.read_max as f64 / 1000.0,
-            mean(self.lock_us, self.posted),
-            mean(self.copy_us, self.posted),
-            self.copy_max as f64 / 1000.0,
-            mean(self.shown_us, self.posted),
-            self.shown_max as f64 / 1000.0,
-            buffers_seen,
-            forgotten,
-            (cpu - self.cpu) as f64 * 100.0 / (now - self.since) as f64
+            (now - s.since) as f64 / 1e6,
+            s.unchanged,
+            s.posted,
+            s.direct,
+            share(s.rows_changed, s.reads),
+            share(s.rows_filled, s.posted),
+            mean(s.read_us, s.reads),
+            s.read_max as f64 / 1000.0,
+            mean(s.lock_us, s.posted),
+            mean(s.copy_us, s.posted),
+            s.copy_max as f64 / 1000.0,
+            mean(s.shown_us, s.posted),
+            s.shown_max as f64 / 1000.0,
+            self.buffers_seen,
+            self.forgotten,
+            (cpu - s.cpu) as f64 * 100.0 / (now - s.since) as f64
         );
-        if self.reads != 0 {
+        if s.reads != 0 {
             eprintln!(
                 "oneios-display: direct damage: {} reads, producer {} bytes, scanned {} bytes, \
-                 snapshot copied {} bytes, {} equal rows skipped hashing",
-                self.reads, self.reported_bytes, self.scanned_bytes, self.snapshot_bytes, self.equal_rows
+                 snapshot copied {} bytes, {} equal rows skipped hashing, {} motion-bypass; {} frames xnuhost said were \
+                 the one before again, taken with 1 row in {} checked ({} of them read whole: a checked row differed)",
+                s.reads,
+                s.reported_bytes,
+                s.scanned_bytes,
+                s.snapshot_bytes,
+                s.equal_rows,
+                s.motion_bypass,
+                s.same,
+                super::snapshot::SAME_CHECK,
+                s.same_differed
             );
         }
-        *self = Stats::new(now, cpu);
     }
 }
 
@@ -418,6 +452,7 @@ fn read_loop(
             pending = Rect::EMPTY;
         }
         let mut flags = None;
+        let mut refused_err = None;
         if let Some(p) = direct.pending {
             // The guest's pages, read once and at once (the time since xnuhost sent the frame is logged: a late start
             // is as bad as a long read).
@@ -438,6 +473,9 @@ fn read_loop(
             sh.stats.scanned_bytes += scan.scanned_bytes;
             sh.stats.snapshot_bytes += scan.snapshot_bytes;
             sh.stats.equal_rows += scan.equal_rows;
+            sh.stats.same += scan.same;
+            sh.stats.same_differed += scan.same_differed;
+            sh.stats.motion_bypass += scan.motion_bypass;
             let read = sys::now_us() - t0;
             sh.stats.reads += 1;
             sh.stats.read_us += read;
@@ -448,7 +486,7 @@ fn read_loop(
                     // was read is in the snapshot and goes to the layer with the next post.
                     refused += 1;
                     if refused == 1 {
-                        eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
+                        refused_err = Some(e);
                     }
                     flags = Some(DONE_FAILED);
                     unposted.union(&got);
@@ -475,14 +513,22 @@ fn read_loop(
                 sh.changed_at = sys::now_us();
             }
             sh.changed.union(&changed);
+        }
+        let report = sh.stats.take_report(sh.buffers_seen, sh.forgotten);
+        drop(s);
+        if notified {
             pipe.work.notify_one();
         }
-        sh.stats.report(f.height, sh.buffers_seen, sh.forgotten);
-        drop(s);
         // Answered once the frame is in the snapshot, the helper's own copy, which the poster fills from: the guest
         // draws its next frame while this one waits for a buffer and is posted.
         if let Some(flags) = flags {
             answer(fd, direct, flags);
+        }
+        if let Some(e) = refused_err {
+            eprintln!("oneios-display: a direct frame could not be read from guest RAM ({e})");
+        }
+        if let Some(report) = report {
+            report.print(f.height);
         }
         // display-post=serial (xnuhost's options): nothing more is read until this change is posted, the timing of the
         // one loop before 2026-11-24 (a frame that comes meanwhile waits for the buffer and the fill).
@@ -604,7 +650,8 @@ fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, 
         let t3 = sys::now_us();
         if frames == 0 {
             let now = layer.dataspace();
-            let waited = match pipe.lock().held {
+            let held = pipe.lock().held;
+            let waited = match held {
                 Some((seconds, flushes)) => {
                     format!("; held {seconds:.1} s for session/ready, {flushes} wakes for flushes not shown")
                 }
@@ -624,20 +671,22 @@ fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, 
             );
         }
         frames += 1;
-        let mut s = pipe.lock();
-        s.frames = frames;
-        pipe.posted.notify_all();
-        s.buffers_seen = buffers.len();
-        s.forgotten = buffers.forgotten;
-        let st = &mut s.stats;
-        st.posted += 1;
-        st.rows_filled += filled;
-        st.lock_us += t1 - t0;
-        st.copy_us += t2 - t1;
-        st.copy_max = st.copy_max.max(t2 - t1);
-        if changed_at != 0 {
-            st.shown_us += t3 - changed_at;
-            st.shown_max = st.shown_max.max(t3 - changed_at);
+        {
+            let mut s = pipe.lock();
+            s.frames = frames;
+            s.buffers_seen = buffers.len();
+            s.forgotten = buffers.forgotten;
+            let st = &mut s.stats;
+            st.posted += 1;
+            st.rows_filled += filled;
+            st.lock_us += t1 - t0;
+            st.copy_us += t2 - t1;
+            st.copy_max = st.copy_max.max(t2 - t1);
+            if changed_at != 0 {
+                st.shown_us += t3 - changed_at;
+                st.shown_max = st.shown_max.max(t3 - changed_at);
+            }
         }
+        pipe.posted.notify_all();
     }
 }

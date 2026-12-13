@@ -24,7 +24,7 @@
 __attribute__((constructor)) static void oneiosCompileDeadline() {
     if (!strcmp(getprogname(), "backboardd")) return;
     unsigned seconds = 120;
-    char args[1024] = {};
+    char args[4096] = {}; // the kernel takes 4095 bytes of boot-args; the S25 Ultra's are past 1100 (zm50)
     size_t size = sizeof(args) - 1;
     if (!sysctlbyname("kern.bootargs", args, &size, nullptr, 0)) {
         if (const char *word = strstr(args, "oneios-compile-s=")) seconds = (unsigned)strtoul(word + strlen("oneios-compile-s="), nullptr, 10);
