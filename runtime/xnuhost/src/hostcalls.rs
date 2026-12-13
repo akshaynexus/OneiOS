@@ -212,11 +212,39 @@ mod calls {
         }
         // SAFETY: the kernel passes `size` bytes of user text it owns, 4-aligned (checked).
         let words = unsafe { std::slice::from_raw_parts_mut(text as *mut u32, (size / 4) as usize) };
-        if crate::arm64_emu::is_active() {
-            crate::arm64_emu::user_text_fixup(text as u64, words)
-        } else {
-            xh_core::insn::text_fixup(words)
+        // timebase-inline=1: mach_absolute_time's trap stubs read the counter in place (first: the fixups below mark
+        // a `svc` on a host without seccomp). 2 words a stub.
+        let inlined = xh_core::insn::abstime_inline(words) * 2;
+        if inlined != 0 {
+            abstime_page_line(text as u64, words);
         }
+        inlined
+            + if crate::arm64_emu::is_active() {
+                crate::arm64_emu::user_text_fixup(text as u64, words)
+            } else {
+                xh_core::insn::text_fixup(words)
+            }
+    }
+
+    /// One line for each page whose mach_absolute_time stubs were read in place, while 18 or fewer were (timebase-inline,
+    /// 2026-12-11; zm125 counted 6 stubs where 24B156's shared cache has 4: libsystem_kernel's pair and dyld's
+    /// in-cache copy). The page's kernel address (the same twice: the page was read in again and fixed again), each
+    /// stub's word in it, and the two words before the first (dyld's and libsystem_kernel's code differ there).
+    fn abstime_page_line(kva: u64, words: &[u32]) {
+        let total = xh_core::insn::ABSTIME_STUBS.load(std::sync::atomic::Ordering::Relaxed);
+        if total > 16 + 2 {
+            return;
+        }
+        let at: Vec<usize> =
+            (0..words.len().saturating_sub(1)).filter(|&i| words[i] == xh_core::insn::MRS_X0_CNTVCTSS).collect();
+        let word = |i: usize| words.get(i).copied().unwrap_or(0);
+        let before = at.first().map_or([0; 2], |&i| [word(i.wrapping_sub(2)), word(i.wrapping_sub(1))]);
+        logi!(
+            "timebase: page {kva:#x}: stubs read in place at words {at:?} (before the first: {:08x} {:08x}); {total} \
+             so far",
+            before[0],
+            before[1]
+        );
     }
 
     pub(crate) unsafe extern "C" fn task_create(_cpu: *mut XhCpu, out: *mut u64) -> i64 {

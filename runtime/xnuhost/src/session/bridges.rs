@@ -59,21 +59,60 @@ static PLACEMENT: OnceLock<Placement> = OnceLock::new();
 /// the hand-off between them is then a switch on one core, not a wake-up of another (docs/booter.md 2.6a: 3 us for a
 /// system call there and back against 30 us across cores). Otherwise, and whenever a thermal step leaves fewer CPUs
 /// than vCPUs of the kind (pin_mask) or Qualcomm `core_ctl` isolates idle cores in that cluster, the plan's whole mask.
+/// clocks-top-hold: what the switch did to Samsung's cpufreq_max_limit, from its `control/base/clocks` beside the
+/// session folder (`/data/session` -> `/data/control/base/clocks` in the session's namespace), with a line either way.
+fn clocks_top_hold(session: &str) -> Option<thermal::TopHold> {
+    let path = std::path::Path::new(session).parent()?.join("control/base/clocks");
+    let hold = std::fs::read_to_string(&path).ok().and_then(|text| thermal::TopHold::from_clocks(&text));
+    if hold.is_none() {
+        logi!(
+            "thermal: clocks-top-hold: nothing to hold ({} has no cpufreq_max_limit line the switch moved off a ceiling \
+             One UI had)",
+            path.display()
+        );
+    }
+    hold
+}
+
 fn place_mask(p: &Placement, vcpu: usize) -> u64 {
     let mask = p.plan.v[vcpu].affinity(); // the thermal step may narrow it
     if !p.pin || mask == 0 || (p.core_ctl_mask & mask) != 0 {
         return mask;
     }
-    p.plan.pin_mask(&p.base, vcpu)
+    let pin = p.plan.pin_mask(&p.base, vcpu);
+    // cpu-pin-escape-ms (stall.rs): a vCPU its one core does not run is off it for a hold, on the others of its mask.
+    if cpu::escaped(vcpu) {
+        return crate::stall::escape_mask(pin, mask);
+    }
+    pin
 }
 
 fn current_place_mask(vcpu: usize) -> u64 {
     PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()).map_or(0, |p| place_mask(p, vcpu))
 }
 
+/// thread-mask=cluster (rt-trap2): an iOS thread's host CPUs on vCPU `vcpu`, the plan's mask of the vCPU (its kind's
+/// cores, as a thermal step leaves them; the stall watch's escape cores among them), not its one pinned core.
+fn thread_cluster_mask(p: &Placement, vcpu: usize) -> u64 {
+    match p.plan.v[vcpu].affinity() {
+        0 => place_mask(p, vcpu),
+        mask => mask,
+    }
+}
+
+fn current_thread_mask(vcpu: usize) -> u64 {
+    PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()).map_or(0, |p| thread_cluster_mask(p, vcpu))
+}
+
 fn place(tid: i32, vcpu: usize) {
     let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
-    let mask = place_mask(p, vcpu);
+    // An iOS thread or a service thread (not the vCPU's own) with thread-mask=cluster: its kind's whole mask.
+    let thread = tid != 0 && tid != vcpu_tid(vcpu);
+    let mask = if thread && cpu::THREAD_MASK_CLUSTER.load(Relaxed) {
+        thread_cluster_mask(p, vcpu)
+    } else {
+        place_mask(p, vcpu)
+    };
     if let Err(e) = bcpu::set_affinity(tid, mask) {
         if tid == 0 {
             loge!("cpu: vCPU {} on host CPUs {:#x}: {}", vcpu, mask, xh_core::sys::error_text(&e));
@@ -390,6 +429,7 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
     let p = PLACEMENT.get_or_init(|| placement);
     cpu::set_place(Some(place));
     cpu::set_place_mask(Some(current_place_mask));
+    cpu::set_thread_mask(Some(current_thread_mask));
     cpu::set_uclamp(Some(vcpu_uclamp));
     let host = p.host.as_ref().expect("the host's topology");
     logi!(
@@ -442,6 +482,7 @@ fn pin_by_index(config: &Config) {
     let _ = PLACEMENT.set(placement);
     cpu::set_place(Some(place));
     cpu::set_place_mask(Some(current_place_mask));
+    cpu::set_thread_mask(Some(current_thread_mask));
     logi!("cpu: cpu-pin=2: vCPU i and the iOS thread it runs on host CPU i");
 }
 
@@ -1002,6 +1043,9 @@ impl Bridges {
         if config.thermal_cap_dwell_ms != 0 {
             topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
         }
+        if config.clocks_top_hold {
+            topts.top_hold = clocks_top_hold(&config.session);
+        }
         let ceiling = config.thermal_cap_uclamp_max.unwrap_or_else(|| {
             std::env::var("ONEIOS_THERMAL_CAP_UCLAMP_MAX").ok().map_or(0, |text| cpu::parse_thermal_ceiling(&text))
         });
@@ -1080,7 +1124,7 @@ impl Bridges {
             let interval_ns = motion_interval_ns(config.sensors_hz);
             let motion: Option<MotionFn> = motion_dev.map(|dev| {
                 let limiter = crate::motion::RateLimiter::new(interval_ns);
-                Arc::new(move |m: &Motion| limiter.send(&dev, m)) as MotionFn
+                Arc::new(move |m: &Motion| limiter.deliver(&dev, m)) as MotionFn
             });
             let light: Option<LightFn> = self
                 .brightness
@@ -1292,6 +1336,44 @@ impl Bridges {
             if let Some(helper) = runtime_bin(&config.runtime, "oneios-camera") {
                 onebridges::hw::select(Bridge::Camera, Backend::Unset);
                 let backend = std::env::var("ONEIOS_CAMERA_BACKEND").ok();
+                // camera-frame= wins over a host row's ONEIOS_CAMERA_FRAME (galaxy-s25-ultra: max); the helper inherits
+                // it, and this process reads it once, at the guest's first look at the device's config.
+                if let Some(frame) = &config.camera_frame {
+                    std::env::set_var("ONEIOS_CAMERA_FRAME", frame);
+                }
+                // camera-still= (2026-12-10): a photograph from a still stream beside the preview; 0 the rollback
+                if let Some(still) = config.camera_still {
+                    std::env::set_var("ONEIOS_CAMERA_STILL", if still { "1" } else { "0" });
+                }
+                // camera-provider-pageout= (2026-12-11) wins over the host row's ONEIOS_CAMERA_PROVIDER_PAGEOUT (galaxy-s25-ultra:
+                // 10): the provider's memory paged out that long after a close (onecamera::provider); 0 the rollback
+                if let Some(s) = config.camera_provider_pageout {
+                    std::env::set_var("ONEIOS_CAMERA_PROVIDER_PAGEOUT", s.to_string());
+                }
+                // camera-second= (2026-12-12) wins over the host row's ONEIOS_CAMERA_SECOND (galaxy-s25-ultra: 1): a second
+                // camera beside the stream for a multi-camera session (the device reads it once, at its creation below;
+                // the guest's oneios-camera-second= word follows the same key, config.rs)
+                if let Some(second) = config.camera_second {
+                    std::env::set_var("ONEIOS_CAMERA_SECOND", if second { "1" } else { "0" });
+                }
+                // The lens switch's A/B switches from the session config (2026-12-11; `phone conf set` without a
+                // rebuild): camera-zoom-ramp=, camera-inflight=, camera-vendor-tags=, camera-vendor-set=,
+                // camera-zoom-style= win over the environment's.
+                for (name, value) in camera_helper_env(config) {
+                    std::env::set_var(name, value);
+                }
+                let (fw, fh) = onecamera::meta::frame_limit();
+                logi!(
+                    "camera: frames up to {fw}x{fh} (camera-frame=, ONEIOS_CAMERA_FRAME); still streams {} (camera-still=); \
+                     the camera provider's memory paged out {} (camera-provider-pageout=)",
+                    if onecamera::core::still_enabled((fw, fh)) { "on" } else { "off" },
+                    onecamera::provider::pageout_idle()
+                        .map_or("never".to_string(), |d| format!("{} s after a close", d.as_secs()))
+                );
+                logi!(
+                    "camera: a second camera beside the stream: {} (camera-second=, ONEIOS_CAMERA_SECOND)",
+                    if onecamera::virtio_camera::second_enabled() { "on" } else { "off" }
+                );
                 self.camera = Camera::helper(&helper, backend.as_deref()).map(Arc::new);
                 if let Some(cam) = &self.camera {
                     let (base, spi) = slots.next();
@@ -1345,10 +1427,22 @@ impl Bridges {
     /// The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists.
     /// MobileGestalt answers still-camera and the facing ones once and keeps them in its cache, so they must be in the
     /// tree from the first boot: the list is waited for here, asleep (the phone, 2026-11-22: it came 170 ms after the
-    /// helper's start, 115 ms after the tree had been placed), at most 3 s. No list, or no camera in it: no nodes.
-    pub fn describe_cameras(&self, config: &mut Config, machine: &mut Machine) {
+    /// helper's start, 115 ms after the tree had been placed), at most 3 s; after a camera provider restart this session
+    /// (`host-provider-swap-max`) the helper's own wait for the provider to register again and 3 s more
+    /// ([`camera_list_wait`]). No list, or no camera in it: no nodes.
+    /// `avgestalt`: (the kernel has hosted 0135, the boot addon has liboneios-avgestalt.dylib), for camera-model=.
+    pub fn describe_cameras(&self, config: &mut Config, machine: &mut Machine, avgestalt: (bool, bool)) {
         let Some(camera) = &self.camera else { return };
-        let list = camera.list(onecamera::proto::OC_MAX_CAMERAS as usize, Duration::from_millis(3000));
+        let restarted = crate::hostmem::provider_restarted_at();
+        let list = camera.list(onecamera::proto::OC_MAX_CAMERAS as usize, camera_list_wait(restarted.is_some()));
+        if let Some(at) = restarted {
+            logi!(
+                "camera: the helper's list ({} cameras) came {} ms after the camera provider's restart (waited {} s at most)",
+                list.len(),
+                at.elapsed().as_millis(),
+                camera_list_wait(true).as_secs()
+            );
+        }
         for c in &list {
             if c.role == OC_ROLE_FRONT {
                 machine.cameras |= xm::CAMERA_FRONT;
@@ -1372,7 +1466,7 @@ impl Bridges {
             list.len()
         );
         if machine.cameras != 0 {
-            Self::camera_identity(config, machine);
+            Self::camera_identity(config, machine, avgestalt);
         }
     }
 
@@ -1382,7 +1476,7 @@ impl Bridges {
     /// opens and the Camera app stays black (the phone, 2026-11-23: "unable to find a stream with port type PortTypeBack",
     /// err -12780). The kernel's per-process owner-hide-vmm tells only cameracaptured (every caller of the check is in
     /// it) that it is not in one; bluetoothd and the others keep the VM.
-    fn camera_identity(config: &mut Config, machine: &mut Machine) {
+    fn camera_identity(config: &mut Config, machine: &mut Machine, avgestalt: (bool, bool)) {
         let hide = config.camera_vm == CameraVm::Hide;
         let added = if hide {
             cfg::boot_args_hide_vmm_add(&mut config.boot_args, cfg::BOOT_ARGS_SIZE, "cameracaptured")
@@ -1403,20 +1497,43 @@ impl Bridges {
         // folder and AVGestalt's table go by, and CommCenter's TelephonyUtilParseHardwareModel parses (it reads the
         // string from the end: a letter, digits, then the suffix; the default ONEIOSV54AP parses as V54AP does,
         // which OneiOSAP did not). The default is in no AVGestalt table (VirtualAudio starts; the kernel, hosted
-        // 0088, shows CMCapture.framework/<name less AP> as a link to V54); V54AP stops all audio
-        // (docs/hardware.md 7).
+        // 0088, shows CMCapture.framework/<name less AP> as a link to V54). V54AP (the S25 Ultra's row) gives every
+        // camera client V54's features and VirtualAudio the webcam key, which hosted 0135's shim answers false in
+        // audiomxd; without 0135 or the shim the row's name goes back to the default (docs/hardware.md 7).
+        let row = config.camera_model_device;
+        let audio = cfg::camera_model_audio(config, avgestalt.0, avgestalt.1, cfg::BOOT_ARGS_SIZE);
         machine.unique_model = Some(config.camera_model.clone());
         let v54 = config.camera_model == "V54AP";
-        logi!(
-            "camera: unique-model {} (camera-model=): CMCapture's tables {}, AVGestalt {}",
-            config.camera_model,
-            if v54 { "in V54" } else { "through the kernel's link to V54" },
-            if v54 {
-                "answers V54's (its webcam subport stops VirtualAudio)"
-            } else {
-                "has no entry (VirtualAudio builds no webcam subport)"
+        let avgestalt = match audio {
+            cfg::CameraModelAudio::Default => "has no entry (VirtualAudio builds no webcam subport)".to_owned(),
+            cfg::CameraModelAudio::Shim => {
+                "answers its table's; audiomxd's webcam key answers false (oneios-avgestalt-audio=1, hosted 0135's \
+                 liboneios-avgestalt.dylib)"
+                    .to_owned()
             }
-        );
+            cfg::CameraModelAudio::Given => {
+                "answers its table's; audiomxd's shim as the boot arguments' oneios-avgestalt-audio= says".to_owned()
+            }
+            cfg::CameraModelAudio::Reverted(why) => {
+                format!("has no entry: the host row's camera-model= taken back, {why} (VirtualAudio would not start)")
+            }
+            cfg::CameraModelAudio::NoShim(why) => {
+                format!("answers its table's with no shim, {why}: VirtualAudio's webcam subport stops all audio")
+            }
+        };
+        let log = |line: String| {
+            if matches!(audio, cfg::CameraModelAudio::NoShim(_)) {
+                loge!("{}", line)
+            } else {
+                logi!("{}", line)
+            }
+        };
+        log(format!(
+            "camera: unique-model {} (camera-model={}): CMCapture's tables {}, AVGestalt {avgestalt}",
+            config.camera_model,
+            if row { ", the host row's" } else { "" },
+            if v54 { "in V54" } else { "through the kernel's link to V54" },
+        ));
     }
 
     /// Every 60 s: the haptics' counters when they moved (docs/booter.md "Health lines"). Before, they were one line at
@@ -1497,6 +1614,47 @@ fn runtime_path(runtime: &str, name: &str) -> Option<String> {
     (!runtime.is_empty()).then(|| format!("{runtime}/bin/{name}"))
 }
 
+/// The camera helper's environment from the session config's lens-switch keys (2026-12-11): camera-zoom-ramp=N
+/// (ONEIOS_CAMERA_ZOOM_RAMP), camera-inflight=N (ONEIOS_CAMERA_INFLIGHT; 0: the HAL's own bound), camera-vendor-tags=
+/// (ONEIOS_CAMERA_VENDOR_TAGS), camera-vendor-set= (ONEIOS_CAMERA_VENDOR_SET), camera-zoom-style=
+/// (ONEIOS_CAMERA_ZOOM_STYLE), camera-lens-guard= (ONEIOS_CAMERA_LENS_GUARD). A key not set leaves the environment's value
+/// (a host row's, or none).
+fn camera_helper_env(config: &Config) -> Vec<(&'static str, String)> {
+    let mut env = Vec::new();
+    if let Some(n) = config.camera_zoom_ramp {
+        env.push(("ONEIOS_CAMERA_ZOOM_RAMP", n.to_string()));
+    }
+    if let Some(n) = config.camera_inflight {
+        env.push(("ONEIOS_CAMERA_INFLIGHT", n.to_string()));
+    }
+    if let Some(v) = &config.camera_vendor_tags {
+        env.push(("ONEIOS_CAMERA_VENDOR_TAGS", v.clone()));
+    }
+    if let Some(v) = &config.camera_vendor_set {
+        env.push(("ONEIOS_CAMERA_VENDOR_SET", v.clone()));
+    }
+    if let Some(v) = &config.camera_zoom_style {
+        env.push(("ONEIOS_CAMERA_ZOOM_STYLE", v.clone()));
+    }
+    if let Some(v) = &config.camera_lens_guard {
+        env.push(("ONEIOS_CAMERA_LENS_GUARD", v.clone()));
+    }
+    env
+}
+
+/// How long xnuhost waits for the camera helper's list before the device tree is built: 3 s, or, when this session
+/// restarted a camera provider (`host-provider-swap-max`), the helper's own wait for a declared provider to register
+/// again ([`onecamera::provider::PROVIDER_WAIT`], counted from the helper's start, which is before this wait) and 3 s
+/// more. The list wakes the wait the moment it comes, so the longer bound costs only the time the provider takes.
+pub fn camera_list_wait(provider_restarted: bool) -> Duration {
+    let list = Duration::from_millis(3000);
+    if provider_restarted {
+        onecamera::provider::PROVIDER_WAIT + list
+    } else {
+        list
+    }
+}
+
 /// Whether a bridge's request for the guest to shut down could be sent (the return's graceful path).
 pub fn request_shutdown() -> bool {
     devices::request_shutdown()
@@ -1505,7 +1663,7 @@ pub fn request_shutdown() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr,
+        camera_helper_env, clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr,
         SCHED_FLAG_UCLAMP_BOTH, SCHED_FLAG_UCLAMP_MAX,
     };
     use crate::cpu;
@@ -1615,6 +1773,29 @@ mod tests {
     }
 
     #[test]
+    fn camera_lens_switch_keys_reach_the_helper() {
+        let mut c = crate::config::Config::default();
+        assert!(camera_helper_env(&c).is_empty());
+        c.camera_zoom_ramp = Some(4);
+        c.camera_inflight = Some(0);
+        c.camera_vendor_tags = Some("all".into());
+        c.camera_vendor_set = Some("0x810f0000:i:1".into());
+        c.camera_zoom_style = Some("samsung-client".into());
+        c.camera_lens_guard = Some("0".into());
+        assert_eq!(
+            camera_helper_env(&c),
+            vec![
+                ("ONEIOS_CAMERA_ZOOM_RAMP", "4".to_string()),
+                ("ONEIOS_CAMERA_INFLIGHT", "0".to_string()),
+                ("ONEIOS_CAMERA_VENDOR_TAGS", "all".to_string()),
+                ("ONEIOS_CAMERA_VENDOR_SET", "0x810f0000:i:1".to_string()),
+                ("ONEIOS_CAMERA_ZOOM_STYLE", "samsung-client".to_string()),
+                ("ONEIOS_CAMERA_LENS_GUARD", "0".to_string())
+            ]
+        );
+    }
+
+    #[test]
     fn motion_rate_limiter_honors_sensors_hz() {
         assert_eq!(motion_interval_ns(50), crate::motion::MIN_INTERVAL_NS);
         assert_eq!(motion_interval_ns(25), 40_000_000);
@@ -1640,6 +1821,16 @@ mod tests {
         );
         assert_eq!(resolve_oslog_path_from(None, "", true), Some(PathBuf::from("logs/ioslog.log")));
         assert_eq!(resolve_oslog_path_from(None, "", false), None);
+    }
+
+    // zm108, zm129: the helper started 3.46-3.50 s after host-provider-swap-max restarted the camera provider and its
+    // list (0 cameras) came at once; xnuhost waited 3 s at most. After a restart it waits past the helper's own wait.
+    #[test]
+    fn the_camera_list_waits_for_a_restarted_provider() {
+        use std::time::Duration;
+        assert_eq!(super::camera_list_wait(false), Duration::from_secs(3));
+        assert_eq!(super::camera_list_wait(true), onecamera::provider::PROVIDER_WAIT + Duration::from_secs(3));
+        assert!(super::camera_list_wait(true) > onecamera::provider::PROVIDER_WAIT);
     }
 }
 

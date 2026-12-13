@@ -1,0 +1,616 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -447,6 +447,11 @@
+     * chunk 0 (so that mem_id != 0 still means "has backing"), and the chunks own the ids and fds. */
+    struct kgsl_chunk *chunks;
+    uint32_t nr_chunks;
++   /* ONEIOS (0019): the import cache's key of a single-dma-buf guest BO (k1 0: none), and the KGSL flags it was
++    * imported with (gpu-blob-cache, kgsl_blob_cache_*). */
++   uint64_t cache_k1, cache_k2, cache_gen;
++   uint32_t cache_flags;
++   bool cache_recur;   /* v2: made again over pages freed before (or taken from the cache): may be kept at its free */
+ };
+ DEFINE_CAST(drm_object, kgsl_object)
+ 
+@@ -498,6 +503,13 @@
+    /* ONEIOS: the same slot for a blob that comes as several dma-bufs (see kgsl_object.chunks). */
+    struct kgsl_chunk *pending_chunks;
+    uint32_t pending_nr_chunks;
++   /* ONEIOS (0019): the key xnuhost gave for the blob it is about to create (cache miss: the object takes it),
++    * or the cached import it took for it (hit: its mem_id and dma-buf stand for the pending fd). */
++   uint64_t pending_k1, pending_k2, pending_gen;
++   uint32_t pending_hit_mem, pending_hit_flags;
++   int pending_hit_fd;
++   bool destroying;
++   bool pending_recur;   /* v2: the coming blob is made again over pages freed before */
+ 
+    /* The guest hands a guest-allocated BO's pages back to its own allocator once the resource
+     * is gone, so a stale VBO range of such a BO maps pages the guest has since given to something
+@@ -1400,6 +1412,474 @@
+    return dobj ? to_kgsl_object(dobj) : NULL;
+ }
+ 
++/*
++ * ONEIOS (0019): the import cache (xnuhost's gpu-blob-cache=N, 0 the default: off). A guest-allocated BO of one dma-buf
++ * costs a udmabuf over its pages, a GPUOBJ_IMPORT and a bind; Metal frees and makes BOs over the same guest pages all
++ * the time (perf2/ig5: 293-864 blobs in 10 s at a mean of 0.4-5.4 ms, max 16 ms, the render server's in its command
++ * lane). A freed one is kept here, unbound, with its KGSL id and its udmabuf, under the key xnuhost gave for it: the
++ * exact list of its guest pages and its size (k1, k2: two hashes of the list; size). The next blob of the same context
++ * over the same pages takes it (kgsl_blob_cache_take): no udmabuf, no import, only the bind at its new iova.
++ * Kept only when it is safe to give back as is:
++ *  - the context unbinds freed BOs (so the cached import maps nothing the GPU can reach) and is not going away;
++ *  - one dma-buf, no host mapping, imported IO-coherent and still so (GPUOBJ_INFO): no cache maintenance is owed;
++ *  - gen: xnuhost's discard generation when the blob was made; a hole punched in the guest's RAM since (free-page
++ *    reporting) moves it, and the entry is stale: freed, never reused (the udmabuf would hold the old pages).
++ * Bounded by count (N) and bytes (max_bytes), oldest out first; a context's entries go with it.
++ *
++ * v2 (2026-12-13, after nano1: 17% reuse, the cache at its cap from the first minute, ~1000 evictions per 10 s, and each
++ * eviction's KGSL free and udmabuf close inside the trap that parked the new entry, under the front lock: 136-397
++ * frees in 215-344 ms per 10 s):
++ *  - frees off the caller's trap: an entry evicted, aged or stale goes to the reap queue, and the cache's own thread
++ *    (kgsl_blob_cache_reaper) frees it; a context's end still frees its own at once, before its KGSL fd goes;
++ *  - only recurring keys: a freed BO is parked only when its key was freed and made again before (the ghost table of
++ *    the keys freed and not kept, kgsl_blob_cache_take marks a blob made again over a ghost's pages); a one-off blob is
++ *    freed as without the cache, so a miss costs what it cost before;
++ *  - per-context bounds: the render server's context (OG_CLASS_RENDER) may hold up to N entries and max_bytes, any
++ *    other context N/8 (at least 4) and max_bytes/8; a context over its bound gives up its own oldest, and the global
++ *    bound takes the oldest of another context than the render server's first;
++ *  - age: an entry not taken within KGSL_BLOB_CACHE_AGE_NS (1.5 s) is freed by the thread;
++ *  - per-context counts for the 10 s line (drm2kgsl_renderer_blob_cache_rows).
++ */
++#define KGSL_BLOB_CACHE_AGE_NS 1500000000ull
++#define KGSL_BLOB_CACHE_GHOST_NS 10000000000ull
++#define KGSL_BLOB_CACHE_SLOTS 1024
++#define KGSL_BLOB_CACHE_GHOSTS 1024
++#define KGSL_BLOB_CACHE_REAP 1024
++#define KGSL_BLOB_CACHE_ROWS 32
++struct kgsl_blob_cache_entry {
++   struct kgsl_context *kctx;   /* NULL: free slot */
++   int kgsl_fd;
++   uint32_t mem_id, kgsl_flags;
++   int dmabuf_fd;
++   uint64_t k1, k2, gen, size, stamp, at_ns;
++};
++struct kgsl_blob_cache_ghost {
++   struct kgsl_context *kctx;   /* NULL: none */
++   uint64_t k1, k2, size, at_ns;
++};
++struct kgsl_blob_cache_reap {
++   struct kgsl_context *kctx;
++   int kgsl_fd, dmabuf_fd;
++   uint32_t mem_id;
++};
++struct kgsl_blob_cache_row {
++   struct kgsl_context *kctx;   /* NULL: free row */
++   char name[24];
++   uint64_t takes, hits, parked;   /* since the last read */
++   uint32_t n;
++   uint64_t bytes;
++};
++static struct {
++   pthread_mutex_t lock;
++   pthread_cond_t wake;
++   /* held by whoever frees a queued import (the thread, or a drain) for the whole free; taken after `lock` */
++   pthread_mutex_t reaping;
++   bool thread;
++   struct kgsl_blob_cache_entry e[KGSL_BLOB_CACHE_SLOTS];
++   struct kgsl_blob_cache_ghost ghost[KGSL_BLOB_CACHE_GHOSTS];
++   uint32_t ghost_next;
++   struct kgsl_blob_cache_reap reap[KGSL_BLOB_CACHE_REAP];
++   uint32_t reap_head, reap_n;
++   struct kgsl_blob_cache_row row[KGSL_BLOB_CACHE_ROWS];
++   uint32_t max_n, n;
++   uint64_t max_bytes, bytes, stamp;
++   uint64_t takes, hits, parked, evicted, stale, refused, aged, oneoff, reaped, inline_frees;
++} g_blob_cache = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER,
++                   .reaping = PTHREAD_MUTEX_INITIALIZER };
++
++static uint64_t
++kgsl_blob_cache_now(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++/* The context's row (made when `make`), NULL when none (all rows taken). lock held. */
++static struct kgsl_blob_cache_row *
++kgsl_blob_cache_row(struct kgsl_context *kctx, bool make)
++{
++   struct kgsl_blob_cache_row *free_row = NULL;
++   for (unsigned i = 0; i < KGSL_BLOB_CACHE_ROWS; i++) {
++      if (g_blob_cache.row[i].kctx == kctx)
++         return &g_blob_cache.row[i];
++      if (!g_blob_cache.row[i].kctx && !free_row)
++         free_row = &g_blob_cache.row[i];
++   }
++   if (!make || !free_row)
++      return NULL;
++   memset(free_row, 0, sizeof(*free_row));
++   free_row->kctx = kctx;
++   const char *name = kctx->oneios_name[0] ? kctx->oneios_name : "?";
++   if (!strncmp(name, "xnu:", 4))
++      name += 4;
++   snprintf(free_row->name, sizeof(free_row->name), "%s", name);
++   return free_row;
++}
++
++/* An entry out of the cache: its import to the reap queue (freed by the thread), or freed here when the queue is full
++ * or `now` (a context's end: before its KGSL fd goes). lock held. */
++static void
++kgsl_blob_cache_drop_locked(struct kgsl_blob_cache_entry *e, bool now)
++{
++   struct kgsl_blob_cache_row *row = kgsl_blob_cache_row(e->kctx, false);
++   if (row) {
++      row->n--;
++      row->bytes -= e->size;
++   }
++   if (!now && g_blob_cache.thread && g_blob_cache.reap_n < KGSL_BLOB_CACHE_REAP) {
++      uint32_t at = (g_blob_cache.reap_head + g_blob_cache.reap_n++) % KGSL_BLOB_CACHE_REAP;
++      g_blob_cache.reap[at] = (struct kgsl_blob_cache_reap) {
++         .kctx = e->kctx, .kgsl_fd = e->kgsl_fd, .dmabuf_fd = e->dmabuf_fd, .mem_id = e->mem_id,
++      };
++      pthread_cond_signal(&g_blob_cache.wake);
++   } else {
++      kgsl_free_gpuobj(e->kgsl_fd, e->mem_id);
++      if (e->dmabuf_fd >= 0)
++         close(e->dmabuf_fd);
++      g_blob_cache.inline_frees++;
++   }
++   g_blob_cache.n--;
++   g_blob_cache.bytes -= e->size;
++   memset(e, 0, sizeof(*e));
++}
++
++/* The entries not taken within KGSL_BLOB_CACHE_AGE_NS (all of them with `all`), out. lock held. */
++static void
++kgsl_blob_cache_age_locked(uint64_t now, bool all)
++{
++   for (unsigned i = 0; i < KGSL_BLOB_CACHE_SLOTS; i++) {
++      struct kgsl_blob_cache_entry *e = &g_blob_cache.e[i];
++      if (e->kctx && (all || now - e->at_ns >= KGSL_BLOB_CACHE_AGE_NS)) {
++         g_blob_cache.aged++;
++         kgsl_blob_cache_drop_locked(e, false);
++      }
++   }
++}
++
++/* The reap queue, freed: each import with `lock` let go (the caller's trap never waits for these ioctls) and
++ * `reaping` held, so that a context's end (kgsl_blob_cache_forget) waits for a free on its fd. lock held. */
++static void
++kgsl_blob_cache_reap_locked(void)
++{
++   while (g_blob_cache.reap_n) {
++      struct kgsl_blob_cache_reap r = g_blob_cache.reap[g_blob_cache.reap_head];
++      g_blob_cache.reap_head = (g_blob_cache.reap_head + 1) % KGSL_BLOB_CACHE_REAP;
++      g_blob_cache.reap_n--;
++      if (r.kgsl_fd < 0)   /* freed at its context's end already */
++         continue;
++      pthread_mutex_lock(&g_blob_cache.reaping);
++      pthread_mutex_unlock(&g_blob_cache.lock);
++      kgsl_free_gpuobj(r.kgsl_fd, r.mem_id);
++      if (r.dmabuf_fd >= 0)
++         close(r.dmabuf_fd);
++      pthread_mutex_unlock(&g_blob_cache.reaping);
++      pthread_mutex_lock(&g_blob_cache.lock);
++      g_blob_cache.reaped++;
++   }
++}
++
++/* The cache's own thread: every 250 ms (or when woken) the aged entries out and the reap queue freed. */
++static void *
++kgsl_blob_cache_reaper(void *arg)
++{
++   (void)arg;
++   pthread_mutex_lock(&g_blob_cache.lock);
++   for (;;) {
++      struct timespec until;
++      clock_gettime(CLOCK_REALTIME, &until);
++      until.tv_nsec += 250000000;
++      if (until.tv_nsec >= 1000000000) {
++         until.tv_sec++;
++         until.tv_nsec -= 1000000000;
++      }
++      if (!g_blob_cache.reap_n)
++         pthread_cond_timedwait(&g_blob_cache.wake, &g_blob_cache.lock, &until);
++      kgsl_blob_cache_age_locked(kgsl_blob_cache_now(), false);
++      kgsl_blob_cache_reap_locked();
++   }
++   return NULL;
++}
++
++/* Called by xnuhost (gpu3d_kgsl.rs) when the setting is read: 0 empties the cache and turns it off. */
++void drm2kgsl_renderer_blob_cache_set(uint32_t max_n, uint64_t max_bytes);
++void
++drm2kgsl_renderer_blob_cache_set(uint32_t max_n, uint64_t max_bytes)
++{
++   pthread_mutex_lock(&g_blob_cache.lock);
++   g_blob_cache.max_n = MIN2(max_n, KGSL_BLOB_CACHE_SLOTS);
++   g_blob_cache.max_bytes = max_bytes;
++   if (g_blob_cache.max_n && !g_blob_cache.thread) {
++      pthread_t t;
++      pthread_attr_t attr;
++      pthread_attr_init(&attr);
++      pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++      g_blob_cache.thread = !pthread_create(&t, &attr, kgsl_blob_cache_reaper, NULL);
++      pthread_attr_destroy(&attr);
++   }
++   for (unsigned i = 0; i < KGSL_BLOB_CACHE_SLOTS; i++) {
++      struct kgsl_blob_cache_entry *e = &g_blob_cache.e[i];
++      if (e->kctx && (!g_blob_cache.max_n || g_blob_cache.n > g_blob_cache.max_n || g_blob_cache.bytes > max_bytes))
++         kgsl_blob_cache_drop_locked(e, false);
++   }
++   pthread_mutex_unlock(&g_blob_cache.lock);
++}
++
++/* For tests and the report: the queue freed now; with `age_all`, every entry aged out first. */
++void drm2kgsl_renderer_blob_cache_drain(int age_all);
++void
++drm2kgsl_renderer_blob_cache_drain(int age_all)
++{
++   pthread_mutex_lock(&g_blob_cache.lock);
++   if (age_all)
++      kgsl_blob_cache_age_locked(kgsl_blob_cache_now(), true);
++   kgsl_blob_cache_reap_locked();
++   pthread_mutex_unlock(&g_blob_cache.lock);
++}
++
++/* out: takes, hits, parked, evicted, stale, refused (kept nothing), entries now, bytes now, aged, one-off (not kept:
++ * not recurring), freed by the thread, freed in the caller's call (a context's end, a full queue). */
++void drm2kgsl_renderer_blob_cache_stats(uint64_t out[12]);
++void
++drm2kgsl_renderer_blob_cache_stats(uint64_t out[12])
++{
++   pthread_mutex_lock(&g_blob_cache.lock);
++   out[0] = g_blob_cache.takes;
++   out[1] = g_blob_cache.hits;
++   out[2] = g_blob_cache.parked;
++   out[3] = g_blob_cache.evicted;
++   out[4] = g_blob_cache.stale;
++   out[5] = g_blob_cache.refused;
++   out[6] = g_blob_cache.n;
++   out[7] = g_blob_cache.bytes;
++   out[8] = g_blob_cache.aged;
++   out[9] = g_blob_cache.oneoff;
++   out[10] = g_blob_cache.reaped;
++   out[11] = g_blob_cache.inline_frees;
++   pthread_mutex_unlock(&g_blob_cache.lock);
++}
++
++/* The contexts' counts since the last read (then zeroed): up to `max` rows of name (24 bytes each), then takes, hits,
++ * parked, entries now. Returns the rows written. */
++int drm2kgsl_renderer_blob_cache_rows(char *names, uint64_t *counts, int max);
++int
++drm2kgsl_renderer_blob_cache_rows(char *names, uint64_t *counts, int max)
++{
++   int n = 0;
++   pthread_mutex_lock(&g_blob_cache.lock);
++   for (unsigned i = 0; i < KGSL_BLOB_CACHE_ROWS && n < max; i++) {
++      struct kgsl_blob_cache_row *r = &g_blob_cache.row[i];
++      if (!r->kctx || (!r->takes && !r->parked && !r->n))
++         continue;
++      memcpy(names + 24 * n, r->name, 24);
++      counts[4 * n] = r->takes;
++      counts[4 * n + 1] = r->hits;
++      counts[4 * n + 2] = r->parked;
++      counts[4 * n + 3] = r->n;
++      r->takes = r->hits = r->parked = 0;
++      n++;
++   }
++   pthread_mutex_unlock(&g_blob_cache.lock);
++   return n;
++}
++
++/* The context's entries, queued frees and ghosts (it is going away): freed before its KGSL fd goes, and a free of
++ * the thread's on its fd finished (`reaping`). */
++static void
++kgsl_blob_cache_forget(struct kgsl_context *kctx)
++{
++   pthread_mutex_lock(&g_blob_cache.lock);
++   for (unsigned i = 0; i < KGSL_BLOB_CACHE_SLOTS; i++)
++      if (g_blob_cache.e[i].kctx == kctx)
++         kgsl_blob_cache_drop_locked(&g_blob_cache.e[i], true);
++   for (uint32_t k = 0; k < g_blob_cache.reap_n; k++) {
++      struct kgsl_blob_cache_reap *r = &g_blob_cache.reap[(g_blob_cache.reap_head + k) % KGSL_BLOB_CACHE_REAP];
++      if (r->kctx != kctx)
++         continue;
++      kgsl_free_gpuobj(r->kgsl_fd, r->mem_id);
++      if (r->dmabuf_fd >= 0)
++         close(r->dmabuf_fd);
++      r->kgsl_fd = -1;   /* the thread skips it */
++      r->dmabuf_fd = -1;
++      r->mem_id = 0;
++      g_blob_cache.inline_frees++;
++   }
++   for (unsigned i = 0; i < KGSL_BLOB_CACHE_GHOSTS; i++)
++      if (g_blob_cache.ghost[i].kctx == kctx)
++         g_blob_cache.ghost[i].kctx = NULL;
++   struct kgsl_blob_cache_row *row = kgsl_blob_cache_row(kctx, false);
++   if (row)
++      row->kctx = NULL;
++   pthread_mutex_lock(&g_blob_cache.reaping);   /* a free of the thread's on this fd is over */
++   pthread_mutex_unlock(&g_blob_cache.reaping);
++   pthread_mutex_unlock(&g_blob_cache.lock);
++}
++
++/* Before xnuhost makes the blob's dma-buf: 1 when a cached import of exactly these pages is now the pending one (no
++ * dma-buf is to be set for it), 0 when not (then the key goes to the object the coming get_blob completes, marked
++ * recurring when a ghost of these pages says they were freed before). */
++static int
++kgsl_blob_cache_take(struct kgsl_context *kctx, uint64_t k1, uint64_t k2, uint64_t gen, uint64_t size)
++{
++   if (kctx->pending_hit_fd >= 0) {   /* a take not followed by its get_blob: not reused, freed */
++      kgsl_free_gpuobj(kctx->base.fd, kctx->pending_hit_mem);
++      close(kctx->pending_hit_fd);
++      kctx->pending_hit_fd = -1;
++   }
++   kctx->pending_k1 = kctx->pending_k2 = kctx->pending_gen = 0;
++   kctx->pending_recur = false;
++   if (!k1)
++      return 0;
++   int hit = 0;
++   bool stale = false;
++   pthread_mutex_lock(&g_blob_cache.lock);
++   if (g_blob_cache.max_n) {
++      g_blob_cache.takes++;
++      struct kgsl_blob_cache_row *row = kgsl_blob_cache_row(kctx, true);
++      if (row)
++         row->takes++;
++      for (unsigned i = 0; i < KGSL_BLOB_CACHE_SLOTS; i++) {
++         struct kgsl_blob_cache_entry *e = &g_blob_cache.e[i];
++         if (e->kctx != kctx || e->k1 != k1 || e->k2 != k2 || e->size != size)
++            continue;
++         if (e->gen != gen) {
++            g_blob_cache.stale++;
++            stale = true;   /* these pages recur all the same */
++            kgsl_blob_cache_drop_locked(e, false);
++            continue;
++         }
++         kctx->pending_hit_mem = e->mem_id;
++         kctx->pending_hit_flags = e->kgsl_flags;
++         kctx->pending_hit_fd = e->dmabuf_fd;
++         if (row) {
++            row->n--;
++            row->bytes -= e->size;
++            row->hits++;
++         }
++         g_blob_cache.n--;
++         g_blob_cache.bytes -= e->size;
++         memset(e, 0, sizeof(*e));
++         g_blob_cache.hits++;
++         hit = 1;
++         break;
++      }
++      kctx->pending_recur = hit || stale;
++      if (!kctx->pending_recur) {   /* made again over pages freed before (a ghost): this one is kept at its free */
++         uint64_t now = kgsl_blob_cache_now();
++         for (unsigned i = 0; i < KGSL_BLOB_CACHE_GHOSTS; i++) {
++            struct kgsl_blob_cache_ghost *g = &g_blob_cache.ghost[i];
++            if (g->kctx == kctx && g->k1 == k1 && g->k2 == k2 && g->size == size &&
++                now - g->at_ns < KGSL_BLOB_CACHE_GHOST_NS) {
++               g->kctx = NULL;
++               kctx->pending_recur = true;
++               break;
++            }
++         }
++      }
++      kctx->pending_k1 = k1;
++      kctx->pending_k2 = k2;
++      kctx->pending_gen = gen;
++   }
++   pthread_mutex_unlock(&g_blob_cache.lock);
++   return hit;
++}
++
++/* Room for one more entry of `kctx` (`size` bytes): its own oldest out while it is over its bound, then the oldest of
++ * another context than the render server's (the render server's own oldest only when no other is left) while the
++ * cache is over its. lock held. */
++static void
++kgsl_blob_cache_room_locked(struct kgsl_context *kctx, struct kgsl_blob_cache_row *row, uint64_t size)
++{
++   const bool render = kctx->oneios_class == OG_CLASS_RENDER;
++   const uint32_t cap_n = render ? g_blob_cache.max_n : MAX2(4u, g_blob_cache.max_n / 8);
++   const uint64_t cap_bytes = render ? g_blob_cache.max_bytes : g_blob_cache.max_bytes / 8;
++   while (row && row->n && (row->n >= cap_n || row->bytes + size > cap_bytes)) {
++      struct kgsl_blob_cache_entry *old = NULL;
++      for (unsigned i = 0; i < KGSL_BLOB_CACHE_SLOTS; i++)
++         if (g_blob_cache.e[i].kctx == kctx && (!old || g_blob_cache.e[i].stamp < old->stamp))
++            old = &g_blob_cache.e[i];
++      if (!old)
++         break;
++      g_blob_cache.evicted++;
++      kgsl_blob_cache_drop_locked(old, false);
++   }
++   while (g_blob_cache.n && (g_blob_cache.n >= g_blob_cache.max_n ||
++                             g_blob_cache.bytes + size > g_blob_cache.max_bytes)) {
++      struct kgsl_blob_cache_entry *old = NULL;
++      bool old_render = true;
++      for (unsigned i = 0; i < KGSL_BLOB_CACHE_SLOTS; i++) {
++         struct kgsl_blob_cache_entry *e = &g_blob_cache.e[i];
++         if (!e->kctx)
++            continue;
++         const bool r = e->kctx->oneios_class == OG_CLASS_RENDER;
++         if (!old || (old_render && !r) || (old_render == r && e->stamp < old->stamp)) {
++            old = e;
++            old_render = r;
++         }
++      }
++      if (!old)
++         break;
++      g_blob_cache.evicted++;
++      kgsl_blob_cache_drop_locked(old, false);
++   }
++}
++
++/* At a guest BO's free, after its unbind: true when its import was kept (then it is no longer the object's). */
++static bool
++kgsl_blob_cache_park(struct kgsl_context *kctx, struct kgsl_object *obj)
++{
++   if (!obj->cache_k1 || !obj->guest_alloc || obj->nr_chunks || obj->host_map || obj->map || obj->arena_backed ||
++       !kctx->unbind_freed || kctx->destroying || obj->dmabuf_fd < 0 || !(obj->cache_flags & KGSL_MEMFLAGS_IOCOHERENT))
++      return false;
++   pthread_mutex_lock(&g_blob_cache.lock);
++   bool on = g_blob_cache.max_n && obj->blob_size <= g_blob_cache.max_bytes;
++   if (on && !obj->cache_recur) {   /* a one-off so far: freed as before, its key remembered (a ghost) */
++      g_blob_cache.ghost[g_blob_cache.ghost_next] = (struct kgsl_blob_cache_ghost) {
++         .kctx = kctx, .k1 = obj->cache_k1, .k2 = obj->cache_k2, .size = obj->blob_size,
++         .at_ns = kgsl_blob_cache_now(),
++      };
++      g_blob_cache.ghost_next = (g_blob_cache.ghost_next + 1) % KGSL_BLOB_CACHE_GHOSTS;
++      g_blob_cache.oneoff++;
++      on = false;
++   }
++   pthread_mutex_unlock(&g_blob_cache.lock);
++   if (!on)
++      return false;
++   struct kgsl_gpuobj_info info = { .id = obj->mem_id };
++   if (kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_GPUOBJ_INFO, &info) || !(info.flags & KGSL_MEMFLAGS_IOCOHERENT)) {
++      pthread_mutex_lock(&g_blob_cache.lock);
++      g_blob_cache.refused++;
++      pthread_mutex_unlock(&g_blob_cache.lock);
++      return false;
++   }
++   pthread_mutex_lock(&g_blob_cache.lock);
++   struct kgsl_blob_cache_row *row = kgsl_blob_cache_row(kctx, true);
++   kgsl_blob_cache_room_locked(kctx, row, obj->blob_size);
++   struct kgsl_blob_cache_entry *slot = NULL;
++   for (unsigned i = 0; i < KGSL_BLOB_CACHE_SLOTS && !slot; i++)
++      if (!g_blob_cache.e[i].kctx)
++         slot = &g_blob_cache.e[i];
++   if (slot && g_blob_cache.n < g_blob_cache.max_n) {
++      *slot = (struct kgsl_blob_cache_entry) {
++         .kctx = kctx, .kgsl_fd = kctx->base.fd, .mem_id = obj->mem_id, .kgsl_flags = obj->cache_flags,
++         .dmabuf_fd = obj->dmabuf_fd, .k1 = obj->cache_k1, .k2 = obj->cache_k2, .gen = obj->cache_gen,
++         .size = obj->blob_size, .stamp = ++g_blob_cache.stamp, .at_ns = kgsl_blob_cache_now(),
++      };
++      g_blob_cache.n++;
++      g_blob_cache.bytes += obj->blob_size;
++      g_blob_cache.parked++;
++      if (row) {
++         row->n++;
++         row->bytes += obj->blob_size;
++         row->parked++;
++      }
++   } else {
++      slot = NULL;
++   }
++   pthread_mutex_unlock(&g_blob_cache.lock);
++   return slot != NULL;
++}
++
+ static void
+ kgsl_renderer_free_object(struct drm_context *dctx, struct drm_object *dobj)
+ {
+@@ -1480,9 +1960,14 @@
+     * slice goes before the free (an unbind names its child, so a BO bound since over part of the
+     * range keeps its own), and a later access through a stale VA reads KGSL's zero page instead
+     * of pages the guest reused.  The guest has waited for this context's submissions first. */
++   int unbound = -1;   /* ONEIOS (0019): only an import unbound without an error may be kept */
+    if (kctx->unbind_freed && obj->guest_alloc)
+-      kgsl_vbo_op(kctx, obj->mem_id, kctx->va_slice_base, kctx->va_slice_size,
+-                  KGSL_GPUMEM_RANGE_OP_UNBIND);
++      unbound = kgsl_vbo_op(kctx, obj->mem_id, kctx->va_slice_base, kctx->va_slice_size,
++                            KGSL_GPUMEM_RANGE_OP_UNBIND);
++   if (!unbound && kgsl_blob_cache_park(kctx, obj)) {   /* ONEIOS (0019): the import, unbound, kept for these pages */
++      free(obj);
++      return;
++   }
+ 
+    kgsl_free_gpuobj(dctx->fd, obj->mem_id); /* releases the useraddr pin first */
+ 
+@@ -3260,6 +3745,13 @@
+       close(kctx->pending_guest_fd);
+       kctx->pending_guest_fd = -1;
+    }
++   if (kctx->pending_hit_fd >= 0) {   /* ONEIOS (0019): a cached import taken for a blob that failed: freed */
++      kgsl_free_gpuobj(kctx->base.fd, kctx->pending_hit_mem);
++      close(kctx->pending_hit_fd);
++      kctx->pending_hit_fd = -1;
++   }
++   kctx->pending_k1 = kctx->pending_k2 = kctx->pending_gen = 0;
++   kctx->pending_recur = false;
+ }
+ 
+ static int
+@@ -3357,6 +3849,14 @@
+    return 0;
+ }
+ 
++/* ONEIOS (0019): for xnuhost (oneios_drm2kgsl.h), before it makes a guest blob's dma-buf. */
++int drm2kgsl_renderer_blob_cache_take(struct virgl_context *vctx, uint64_t k1, uint64_t k2, uint64_t gen, uint64_t size);
++int
++drm2kgsl_renderer_blob_cache_take(struct virgl_context *vctx, uint64_t k1, uint64_t k2, uint64_t gen, uint64_t size)
++{
++   return kgsl_blob_cache_take(to_kgsl_context(to_drm_context(vctx)), k1, k2, gen, size);
++}
++
+ /* ONEIOS: kgsl_renderer_attach_resource() for a resource another context (or the display) made
+  * from `n` dma-bufs: this context imports each and knows the resource by `res_id`; its iova comes
+  * with GEM_SET_IOVA. The fds stay the caller's. Nothing to do when the context has the resource. */
+@@ -3499,18 +3999,39 @@
+       drm_dbg("guest-alloc completed blob_id=%" PRIu64 " chunks=%u iova=0x%" PRIx64,
+               blob_id, n, obj->iova);
+    } else if (obj->guest_alloc) {
+-      if (kctx->pending_guest_fd < 0) {
++      /* ONEIOS (0019): a cached import of exactly these pages (kgsl_blob_cache_take) stands for the dma-buf. */
++      const bool hit = kctx->pending_hit_fd >= 0;
++      if (kctx->pending_guest_fd < 0 && !hit) {
+          drm_err("guest-alloc blob_id=%" PRIu64 " has no dma-buf from the VMM; "
+                  "is udmabuf enabled and CREATE_GUEST_HANDLE set?", blob_id);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+          return -ENOENT;
+       }
+-      int gfd = kctx->pending_guest_fd;
++      if (hit && kctx->pending_guest_fd >= 0) {   /* both: the cached one is used, the new one is not needed */
++         close(kctx->pending_guest_fd);
++         kctx->pending_guest_fd = -1;
++      }
++      int gfd = hit ? kctx->pending_hit_fd : kctx->pending_guest_fd;
+       kctx->pending_guest_fd = -1;
++      kctx->pending_hit_fd = -1;
+ 
+       uint32_t kgsl_flags = kgsl_guest_memflags(obj->flags & (MSM_BO_CACHED_COHERENT | MSM_BO_CACHED), obj->blob_size);
+ 
+-      uint32_t mem_id = kgsl_import_dmabuf(dctx->fd, gfd, kgsl_flags);
++      uint32_t mem_id;
++      if (hit && kctx->pending_hit_flags == kgsl_flags) {
++         mem_id = kctx->pending_hit_mem;
++      } else {
++         if (hit)   /* other flags than its import's: imported again from the same dma-buf */
++            kgsl_free_gpuobj(dctx->fd, kctx->pending_hit_mem);
++         mem_id = kgsl_import_dmabuf(dctx->fd, gfd, kgsl_flags);
++      }
++      obj->cache_k1 = kctx->pending_k1;
++      obj->cache_k2 = kctx->pending_k2;
++      obj->cache_gen = kctx->pending_gen;
++      obj->cache_flags = kgsl_flags;
++      obj->cache_recur = kctx->pending_recur;
++      kctx->pending_recur = false;
++      kctx->pending_k1 = kctx->pending_k2 = kctx->pending_gen = 0;
+       if (!mem_id) {
+          close(gfd);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+@@ -3690,6 +4211,7 @@
+    struct kgsl_context *kctx = to_kgsl_context(dctx);
+ 
+    kgsl_diag_report("context-destroy");
++   kctx->destroying = true;   /* ONEIOS (0019): its objects freed from now on are not cached */
+ 
+    for (unsigned i = 0; i < g_nr_timelines; i++)
+       drm_timeline_fini(&kctx->timelines[i]);
+@@ -3727,6 +4249,7 @@
+    }
+ 
+    kgsl_drop_pending_guest(kctx);
++   kgsl_blob_cache_forget(kctx);   /* ONEIOS (0019): the cached imports of this context, before its KGSL fd goes */
+ 
+    drm_context_deinit(dctx); /* frees remaining objects via free_object */
+ 
+@@ -3837,6 +4360,7 @@
+ 
+    kctx->use_wait_timestamp = kgsl_use_wait_timestamp();
+    kctx->pending_guest_fd = -1;   /* calloc gives 0, which is a valid fd */
++   kctx->pending_hit_fd = -1;     /* ONEIOS (0019) */
+    if (debug_name)                /* ONEIOS (0008): for its queues' log lines */
+       snprintf(kctx->oneios_name, sizeof(kctx->oneios_name), "%.*s", (int)strnlen(debug_name, debug_len), debug_name);
+    kctx->unbind_freed = !getenv("NCTX_KEEP_FREED_RANGES");

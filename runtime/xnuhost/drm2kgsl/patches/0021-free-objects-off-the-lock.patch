@@ -1,0 +1,51 @@
+ONEIOS (0021, rt-spam1, 2026-12-13; gpu-free-async): a freed object's release (GPUOBJ_FREE on a dup of the
+context's KGSL descriptor, its host mappings, its dma-buf's close) queued for the glue's release thread
+(glue/oneios_glue.c), not done under xnuhost's front lock on the command lane. Off: as before.
+
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -1880,6 +1880,13 @@
+    return slot != NULL;
+ }
+ 
++/* ONEIOS (0021, gpu-free-async): runtime/xnuhost/drm2kgsl/glue/oneios_glue.c's release thread.  A freed object's
++ * maps, KGSL object and descriptor go to it once the object is out of the tables and its range unbound, so the unref
++ * (under xnuhost's front lock, on the command lane) does not wait for munmap, GPUOBJ_FREE and the dma-buf's release.
++ * 0: off or not queued, released here as before.  Its order: GPUOBJ_FREE, the munmaps, the close. */
++int oneios_d2k_release_later(int kgsl_fd, uint32_t mem_id, void *map, size_t map_size, void *map2, size_t map2_size,
++                             int fd);
++
+ static void
+ kgsl_renderer_free_object(struct drm_context *dctx, struct drm_object *dobj)
+ {
+@@ -1904,7 +1911,7 @@
+ 
+    /* ONEIOS: a chunked BO: the same order as below (unbind, free, close), per chunk. */
+    if (obj->nr_chunks) {
+-      if (obj->map)
++      if (obj->map && !oneios_d2k_release_later(-1, 0, obj->map, obj->blob_size, NULL, 0, -1)) /* ONEIOS (0021) */
+          munmap(obj->map, obj->blob_size);
+       if (kctx->unbind_freed && obj->guest_alloc) {
+          /* ONEIOS (0012): unbind all chunks in one BIND_RANGES ioctl instead of one per chunk. */
+@@ -1936,6 +1943,8 @@
+          }
+       }
+       for (uint32_t i = 0; i < obj->nr_chunks; i++) {
++         if (oneios_d2k_release_later(dctx->fd, obj->chunks[i].mem_id, NULL, 0, NULL, 0, obj->chunks[i].fd))
++            continue; /* ONEIOS (0021) */
+          kgsl_free_gpuobj(dctx->fd, obj->chunks[i].mem_id);
+          if (obj->chunks[i].fd >= 0)
+             close(obj->chunks[i].fd);
+@@ -1969,6 +1978,12 @@
+       return;
+    }
+ 
++   /* ONEIOS (0021): the KGSL object, its host mapping and its dma-buf, released by the release thread as below. */
++   if (oneios_d2k_release_later(dctx->fd, obj->mem_id, obj->host_map, obj->host_map ? obj->host_map_size : 0, NULL, 0,
++                                obj->dmabuf_fd)) {
++      free(obj);
++      return;
++   }
+    kgsl_free_gpuobj(dctx->fd, obj->mem_id); /* releases the useraddr pin first */
+ 
+    if (obj->host_map)

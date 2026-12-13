@@ -1788,6 +1788,23 @@ fn drm_copy_packed_bgrx_spans_only_the_clipped_rows() {
     assert_eq!(&dst[2 * STRIDE..], &src[2 * STRIDE..]);
 }
 
+/// display-same: only the very next frame, of the same buffer at the same place and size, with no GPU work between.
+#[test]
+fn the_same_frame_again() {
+    let a = LastDirect { seq: 7, buffer: 11, offset: 0, stride: 64, width: 16, height: 8, gpu_work: 3 };
+    let next = LastDirect { seq: 8, ..a };
+    assert!(next.same_as(Some(a)));
+    assert!(!next.same_as(None), "nothing sent before");
+    assert!(!LastDirect { seq: 9, ..a }.same_as(Some(a)), "a frame between");
+    assert!(!LastDirect { buffer: 12, ..next }.same_as(Some(a)), "another buffer");
+    assert!(!LastDirect { offset: 4096, ..next }.same_as(Some(a)), "another place in it");
+    assert!(!LastDirect { width: 15, ..next }.same_as(Some(a)), "another size");
+    assert!(!LastDirect { gpu_work: 4, ..next }.same_as(Some(a)), "GPU work between");
+    let before = GPU_WORK.load(Ordering::Acquire);
+    gpu_work();
+    assert!(GPU_WORK.load(Ordering::Acquire) > before);
+}
+
 #[test]
 fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
     const PANEL_W: u32 = 1440;

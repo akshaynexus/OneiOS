@@ -232,6 +232,20 @@ takeover_stopped() {
         case " $TAKEOVER_STOPPABLE " in *" $s "*) echo "$s" ;; esac
     done
 }
+# takeover-stops=strip's services (oneios_switch.sh TAKEOVER_STRIP and TAKEOVER_STRIP_RIL, the same names): not on
+# zygote's restart list, so this return starts each one itself, and one that does not run again is a line, not the
+# failsafe (2026-12-11, the owner: a reboot back to One UI is enough; a reboot brings it back). They are started before
+# Gate A's checks (below, before its daemon checks) and waited for after Gate B. TAKEOVER_STRIP_OLD: what a switch of
+# 2026-12-11 before this fix also stopped (installd: zm100 and zm102 ended in Gate A's failsafe, "installd is stopped,
+# was running at the switch"), started the same way when control/base/stopped names it.
+TAKEOVER_STRIP="statsd incidentd traced traced_probes storaged update_engine credstore gatekeeperd vendor.gatekeeper-default mediadrm vendor.drm-clearkey-service vendor.drm-widevine-hal gnss_service loc_launcher sec-biometrics-face-aidl vendor.fingerprint-default vendor.nfc_hal_service vendor.secure_element_hal_service uwb_hal_service vendor.samsung.hardware.tlc.blockchain-default vendor.samsung.hardware.tlc.payment-default tlc-ucm-hal-aidl vaultkeeper vaultkeeper_aidl vendor.trustedui vendor.trusteduilistener hdcp_hal engmode_hal factory_ssc emservice ewlogd dsmsd proca sbauth pageboostd perfsdkserver cass spqr_service hermesd fabric_crypto vendor.C2PAInternetService vendor.c2pa BCS-daemon DR-daemon SMD-daemon vendor.diag-router vendor.ss_ramdump vendor.cnss_dumpcollector vendor.qwesd"
+TAKEOVER_STRIP_RIL="ril-daemon multiclient-daemon imsd vendor.qms vendor.dataadpl vendor.ipacm vendor.ipacm-diag"
+TAKEOVER_STRIP_OLD="installd"
+takeover_stripped() {
+    for s in $(cat "$BASE/stopped" 2>/dev/null); do
+        case " $TAKEOVER_STRIP $TAKEOVER_STRIP_RIL $TAKEOVER_STRIP_OLD " in *" $s "*) echo "$s" ;; esac
+    done
+}
 # The USB gadget and adbd back to One UI's (oneios_switch.sh, "USB AND ADB
 # DURING A SESSION": control/base/usb, recorded at the switch), before One UI's
 # zygote starts, so that its UsbDeviceManager finds them as it left them. Only
@@ -720,6 +734,14 @@ if [ -n "$XP" ]; then
     while [ ! -s "$S/session/xnuhost.exit" ] && [ $n -lt 5 ] && [ -n "$ip" ] && is_ours "$ip" "oneios_switch.sh --inner"; do sleep 0.2; n=$((n + 1)); done
 fi
 [ ! -s "$S/session/xnuhost.exit" ] || say "xnuhost's end, as its inner shell recorded it: $(head -n 1 "$S/session/xnuhost.exit" | head -c 80 | tr -cd "a-z0-9 ?")"
+# Whether iOS saved its Data store before the stop (hosted 0138, docs/booter.md "The return"): the guest's sync line and
+# xnuhost's end of the graceful wait, from the last 256 KiB of xnuhost's log; logged only, nothing waits on it.
+if [ -n "$XP" ] && [ -f "$S/session/xnuhost.log" ] && [ ! -L "$S/session/xnuhost.log" ]; then
+    synced=$(tail -c 262144 "$S/session/xnuhost.log" 2>/dev/null | tr -d '\000' |
+        grep -a -E "oneios-power: return: the Data store synced|return: (iOS shut down in|graceful shutdown timed out)" |
+        tail -n 2 | sed 's/^\[[ 0-9.]*\] //' | tr -cd "a-zA-Z0-9 .,:;()=/_\n-" | tr '\n' ' ' | head -c 240)
+    say "the guest's Data store at the stop: ${synced:-no sync line (return-graceful-ms=0, a kernel without 0138, or iOS not up)}"
+fi
 end_helper "$CTL/inner.pid" --inner
 # Everything that is left, clean end or not: the cgroup at once (the kernel
 # ends every member, forks included), then by pid, five rounds.
@@ -821,7 +843,9 @@ if [ "$TAKEOVER" = 1 ]; then
         [ $cn -lt 5 ] || end_helper "$CTL/cpu-cap.pid" --cpu-cap
         sleep 0.2; cn=$((cn + 1))
     done
-    [ $calive = 0 ] || failsafe "the Android takeover's CPU cap ($(cat "$CTL/cpu-cap.pid" 2>/dev/null)) could not be ended: it could cap One UI's clocks after the return"
+    # Not the failsafe (2026-12-11): the cap ends by itself on the state the return wrote (returning), and a cap left
+    # would only slow One UI until a restart; a restart loses root on a phone rooted by a kernel module and drops USB.
+    [ $calive = 0 ] || say "Android takeover: its CPU cap ($(cat "$CTL/cpu-cap.pid" 2>/dev/null)) did not end 2 s after its kill (logged only: it ends on the state 'returning'; a restart puts One UI's clocks back)"
     say "Android takeover: its CPU cap ended at level $CAP_LEVEL ($(tail -n 1 "$CTL/cpu-cap.log" 2>/dev/null | cut -c1-200))"
 fi
 # One UI's clock caps and floors from the switch's baseline (oneios_switch.sh,
@@ -849,7 +873,7 @@ if [ -e "$CTL/clocks.set" ]; then
     rm -f "$CTL/clocks.set"
 fi
 if [ "$TAKEOVER" = 1 ] && grep -q '/scaling_max_freq$' "$CTL/clocks.unwritten" 2>/dev/null; then
-    failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be written back to One UI's value"
+    say "Android takeover: its CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be written back to One UI's value (logged only: One UI runs slower until a restart)"
 fi
 
 # The switch ended before it stopped One UI's zygote (it marks the stop):
@@ -913,6 +937,18 @@ added=$(awk '{ print $5 }' "$P/1/mountinfo" | sort | comm -13 "$BASE/mounts" - 2
 # The daemons One UI cannot get back without a boot. surfaceflinger is not one
 # of them: it is restarted below with the composer, so its pid is only logged.
 SF_BASE=""
+# The strip list's services (takeover_stripped) started again before the checks below: Gate A and Gate B require
+# installd, which a switch before this fix stopped (zm100, zm102: the failsafe). ctl.start only; installd waited for
+# (5 s at most); the rest are waited for after Gate B.
+stripped=$(takeover_stripped)
+if [ -n "$stripped" ]; then
+    for svc in $stripped; do [ "$(getprop "init.svc.$svc")" = running ] || setprop ctl.start "$svc"; done
+    n=0
+    while [ $n -lt 50 ] && echo " $stripped " | grep -q " installd " && [ "$(getprop init.svc.installd)" != running ]; do
+        sleep 0.2; n=$((n + 1))
+    done
+    say "Android takeover: its strip list started again before Gate A's checks: $(echo $stripped | wc -w) services"
+fi
 while read -r name pids; do
     now=$(pidof "$name" 2>/dev/null | tr ' ' ',')
     if [ "$name" = surfaceflinger ]; then
@@ -927,7 +963,7 @@ for svc in vold keystore2 servicemanager hwservicemanager logd lmkd installd; do
     [ "$(getprop init.svc.$svc)" = running ] || failsafe "$svc is $(getprop init.svc.$svc), was running at the switch"
 done
 # The shmem THP mode back to what the switch found (shmem_restore above).
-shmem_restore failsafe
+shmem_restore say
 # vm.swappiness back to what the switch found (the takeover's takeover-swappiness=; swappiness_restore above).
 swappiness_restore
 [ "$(getenforce 2>/dev/null)" = "$(cat "$BASE/selinux")" ] || failsafe "SELinux is $(getenforce 2>/dev/null), was $(cat "$BASE/selinux")"
@@ -936,6 +972,15 @@ swappiness_restore
 # only (values can be personal), and nothing is written back.
 changed=$(getprop | awk -F'\\]: \\[' 'NR == FNR { b[$1] = $2; next } $1 ~ /^\[persist\./ && (!($1 in b) || b[$1] != $2) { sub(/^\[/, "", $1); print $1 }' "$BASE/props" - 2>/dev/null | head -n 20 | tr '\n' ' ')
 say "Gate A: no session process, the stage mounted nowhere, vold, keystore2 and servicemanager as at the switch, SELinux $(getenforce 2>/dev/null), shmem_enabled $(cat "$SHMEM_EN" 2>/dev/null || echo -); persist properties that differ from the switch: ${changed:-none}"
+# oneios_xhmap (xnuhost's xhmap=auto, runtime/xhmap/README.md): unloaded with no session process left (the tasks'
+# VMAs held it). Not a condition of the way back: a module that stays loaded only keeps /proc/oneios_xhmap.
+if grep -q '^oneios_xhmap ' /proc/modules 2>/dev/null; then
+    if rmmod oneios_xhmap 2>/dev/null; then
+        say "xhmap: oneios_xhmap unloaded"
+    else
+        say "xhmap: oneios_xhmap stays loaded (users: $(awk '$1 == "oneios_xhmap" { print $3 }' /proc/modules)); the next session takes it as it is"
+    fi
+fi
 
 step "[3/5] Gate B: One UI's display and services" 75
 # The stop loop must be gone before anything starts (its last ctl.stop can
@@ -1075,19 +1120,38 @@ if [ -n "$(pidof zygote_next 2>/dev/null)" ] && [ "$(base_prop init.svc.zygote_n
     setprop ctl.restart zygote_next
 fi
 # The Android takeover's stops: zygote's restart list above started each one
-# again; each must run again before One UI's framework starts, else the restart
-# (OneiOS docs/plan-ios-first-session.md 4, rule 5). One more ctl.start for one
-# that does not run (yet), 10 s at most for each. netd below, at its own step.
+# again. One more ctl.start for one that does not run (yet), 10 s at most for
+# each. Only netd is the restart (One UI's framework waits for it for ever);
+# any other that does not run again is a line (2026-12-11: a restart loses
+# root on a phone rooted by a kernel module and drops USB, and One UI runs
+# without a camera server, a media extractor or wificond until one; the plan's
+# rule 5, docs/plan-ios-first-session.md 4, said the restart). netd below.
 running_again() { # <service>
     [ "$(getprop "init.svc.$1")" = running ] || setprop ctl.start "$1"
     n=0
     while [ $n -lt 50 ] && [ "$(getprop "init.svc.$1")" != running ]; do sleep 0.2; n=$((n + 1)); done
     st=$(getprop "init.svc.$1")
-    [ "$st" = running ] || failsafe "the Android takeover stopped $1 for the session, and it does not run again (init.svc.$1 '${st}')"
+    if [ "$st" != running ]; then
+        [ "$1" != netd ] || failsafe "the Android takeover stopped $1 for the session, and it does not run again (init.svc.$1 '${st}')"
+        notback="$notback $1('${st}')"
+        return 0
+    fi
     back="$back $1"
 }
-back=""
+back="" notback=""
 for svc in $(takeover_stopped); do [ "$svc" = netd ] || running_again "$svc"; done
+# takeover-stops=strip's (started before Gate A's checks): one more ctl.start for one that does not run, then
+# 10 s at most for all of them; the ones still down are named.
+if [ -n "$stripped" ]; then
+    for svc in $stripped; do [ "$(getprop "init.svc.$svc")" = running ] || setprop ctl.start "$svc"; done
+    n=0 down=$stripped
+    while [ $n -lt 50 ] && [ -n "$down" ]; do
+        sleep 0.2; n=$((n + 1)) still=""
+        for svc in $down; do [ "$(getprop "init.svc.$svc")" = running ] || still="$still $svc"; done
+        down=$still
+    done
+    say "Android takeover: its strip list started again: $(echo $stripped | wc -w) services${down:+; not running after 10 s:$down (no failsafe for these: a reboot brings them back)}"
+fi
 # netd's restart is on zygote's list too (the new system_server needs a fresh
 # DnsResolver); where its own onrestart starts zygote, that is the start.
 # A netd that the Android takeover stopped is started (init runs onrestart only
@@ -1096,6 +1160,7 @@ zw=0
 if takeover_stopped | grep -qx netd; then setprop ctl.start netd; running_again netd; zw=20
 else setprop ctl.restart netd; fi
 [ -z "$back" ] || say "Android takeover: its stops run again:$back (control/base/stopped)"
+[ -z "$notback" ] || say "Android takeover: its stops not running again after 10 s:$notback (no failsafe for these: One UI starts without them; a reboot brings them back)"
 n=$zw
 while [ $n -lt 20 ] && [ "$(getprop init.svc.zygote)" != running ]; do sleep 0.5; n=$((n + 1)); done
 [ "$(getprop init.svc.zygote)" = running ] || setprop ctl.start zygote

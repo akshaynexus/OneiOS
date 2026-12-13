@@ -1,4 +1,4 @@
-# What the OneOS fork expects (session ABI 1)
+`ready`, `return.request`, `tmp/`, the baseline, the screen recorder's FIFOs `screen-record` and `screen-record.done` and its frames `screen-record.d/` (xnuhost makes them; docs/booter.md 2.8a) | switch, xnuhost |the screen recorder's FIFOs `screen-record` and `screen-record.done` and its frames `screen-record.d/` (xnuhost makes them; docs/booter.md 2.8a), # What the OneOS fork expects (session ABI 1)
 
 Owner: oneos. The fork is `akshaynexus/OneOS`, branch `oneios` (`/home/akshay/Documents/GitHub/OneOS`), and the
 submodule `app/` of this repository (`.gitmodules`: `branch = oneios`; CI builds the head of that branch, not the
@@ -125,7 +125,7 @@ A tool the package lacks is shown as "Not in this runtime", not as a failure.
 | `image.sha256`, `image.ids` | `sha256sum` list of `image/`; `dev:inode:size:mtime` of each file | root at staging |
 | `config/xnuhost.conf` | optional mutable user/session config, outside `image/` and `manifest.json` (2026-11-29); overrides `image/xnuhost.conf` and `image/overlay/userland/xnuhost.conf`, survives image/runtime restaging. Visible to xnuhost as `/data/config/xnuhost.conf` | `oneios-tool phone conf` (and follow-up app `do_conf`) |
 | `data/` | the guest's writable state (Data store, anything xnuhost keeps). Survives a new runtime or image | xnuhost |
-| `session/` | this session: `xnuhost.pid`, `xnuhost.log`, `xnuhost.exit` (how xnuhost ended, the inner shell's record, section 4), `ready`, `return.request`, `tmp/`, the baseline | switch, xnuhost |
+| `session/` | this session: `xnuhost.pid`, `xnuhost.log`, `xnuhost.exit` (how xnuhost ended, the inner shell's record, section 4), `ready`, `return.request`, `tmp/`, the baseline, the screen recorder's FIFOs `screen-record` and `screen-record.done` and its frames `screen-record.d/` (xnuhost makes them; docs/booter.md 2.8a) | switch, xnuhost |
 | `logs/` | earlier sessions' `xnuhost-<epoch>.log` (the last 5; the next switch moves `session/xnuhost.log` there, so the epoch is that switch's time and the file's own time is its session's last line) | switch |
 | `switch.log`, `return.log`, `return.outcome`, `control/display.log`, `control/watchdog_feeder.log`, `control/usb.log` | the fork's own logs: the switch, the return with the watcher and the key readers, how the last return ended, the display helper's output, the watchdog feeder, the session's USB watcher (section 6a) | switch, return |
 | `tool/` | `TMPDIR` of `runtime/bin/oneios-tool serve` (section 9) | root's `tool` |
@@ -282,9 +282,22 @@ new step to the way back. `default` (or no line): `cameraserver` (the camera bri
 `mediametrics` was removed from `default` on 2026-11-28 because `oneios-encoder`'s `AMediaCodec` blocks in
 `libmediametrics` when `mediametrics` is held stopped; a Wi-Fi join and an encode without `netd`/`media` are not yet
 checked on the phone. `none`: no stop. A service is stopped only when `init.svc.NAME` says `running`
-and an `.rc` file of `/system`, `/system_ext`, `/product`, `/vendor`, `/odm` or `/apex/*/etc` defines it without the
-`critical` option; otherwise it is named in the line as not stopped (`no such service`, `critical in its .rc`, `no .rc
-names it`). xnuhost checks the same word (`config.rs` `TAKEOVER_STOPPABLE`) and names it in its takeover line.
+and `strip_never` does not keep it, and an `.rc` file of `/system`, `/system_ext`, `/product`, `/vendor`, `/odm`, their
+`etc/init/hw` folders, `/vendor_dlkm`, `/system_dlkm` or `/apex/*/etc` defines it without the `critical` or
+`reboot_on_failure` option; otherwise it is named in the line as not stopped (`no such service`, `never stopped: WHY`,
+`critical in its .rc`, `reboot_on_failure in its .rc`, `no .rc names it`). xnuhost checks the same word (`config.rs` `TAKEOVER_STOPPABLE`) and names it in its takeover line.
+`strip` (the S25 Ultra row's default: on 2026-12-11, off after zm100 and zm102 ended in the return's Gate A failsafe on
+`installd`, which the list had, and on again after zm104 and zm105 returned in place with USB up): `default`'s five, the switch's
+`TAKEOVER_STRIP` and, unless a session config names `wifi=cell`, `cell-iradio=1` or `wifi-cell-if-no-wifi=1`,
+`TAKEOVER_STRIP_RIL`; every name of every list is kept when `strip_never` names it (USB, adb, the managers the return's
+gates require, installd among them, thermal, power, the watchdogs) or the phone's `.rc` gives it `critical` or
+`reboot_on_failure` (the `.rc` folders now include `/system/etc/init/hw`, `/vendor/etc/init/hw`, `/vendor_dlkm`,
+`/system_dlkm`, and since the USB fix of 2026-12-11 the `hw` folders of `/system_ext`, `/product` and `/odm`); a name is also kept when an `on property:init.svc.NAME=...` block of an `.rc` reboots or touches USB (its commands name `powerctl`, `reboot`, `usb`, `adb`, `UDC` or `gadget`: `NAME(an .rc trigger on its state reboots or touches USB)`), and the diag services and the IPA's (`vendor.ipacm*`, `vendor.dataadpl`) when One UI's gadget has `diag` or tethers (`strip_usb_read`); adbd no longer running or the gadget's UDC changed after the stops starts every stopped service again at once (`Android takeover: USB changed after the stops (...): every service stopped here started again: NAMES`; [docs/booter.md](../docs/booter.md) 2.9d, "USB never drops"); the return starts them before its Gate A checks. One UI services no bridge, the camera or the display uses ([docs/booter.md](../docs/booter.md) 2.9d), with the same skip rules. The stop
+loop does not watch them; the return starts each with `ctl.start`, waits 10 s at most for all, and names those still
+down in `return.log` (`Android takeover: its strip list started again: N services[; not running after 10 s: ...]`)
+with no failsafe (owner, 2026-12-11: a reboot back to One UI is enough on that phone). In a hosted session (the app's takeover toggle off) the switch asks `--host-info` too, and the word `strip` alone runs these stops and the memory steps (`hosted_strip_check`), nothing else of the takeover. With xnuhost's `xhmap=auto` (the S25 Ultra row) xnuhost loads the oneios_xhmap kernel module at its start, and the return unloads it after Gate A (`xhmap: oneios_xhmap unloaded`; one that stays loaded is not a failure: the next session takes it as it is). When no `xnuhost.conf` names a
+list, the switch takes the row's word from `--host-info`'s ` takeover-stops=WORD` (`from the phone's host row
+(takeover-stops=strip, xnuhost --host-info)` in the preflight line).
 
 **What the mode changes, and how each is put back:**
 
@@ -293,6 +306,7 @@ names it`). xnuhost checks the same word (`config.rs` `TAKEOVER_STOPPABLE`) and 
 | xnuhost's command line: section 4's, plus `--set session-mode=takeover` (`--inner`, from `control/base/mode`) | the switch | - |
 | `EVIOCGRAB` of the native touchscreen `sec_touchscreen` (never a key device: the chord's devices are read as always) | xnuhost | the kernel, when xnuhost's file closes: every exit, a SIGKILL, the return's kill of the namespace |
 | `setprop ctl.stop NAME` of each service of the stop list (`takeover_stops`, after zygote's stop, system_server's end and the cap's start, before the stop loop and xnuhost): each name written to `control/base/stopped` before its stop; then up to 5 s for init to say each is no longer running, so `ram=auto` sees the RAM they held. Line: `Android takeover: stopped NAMES (from ...; control/base/stopped)[; not stopped: NAME(why) ...][; still running after 5 s: ...]; host MemAvailable A -> B MiB`. Nothing persistent: a reboot brings each back | the switch | the stop loop keeps them stopped (another service's `onrestart` can start them); the return starts them with zygote's restart list in Gate B (`ctl.restart cameraserver`, `ctl.start media mediaextractor mediametrics`, `ctl.restart wificond`, `ctl.restart perfmond media.tuner` when they ran at the switch), then for each name of `control/base/stopped` (only names of the list) one more `ctl.start` if it does not run and up to 10 s for `init.svc.NAME=running`, before One UI's zygote; a stopped `netd` gets `ctl.start` instead of `ctl.restart` (init runs `onrestart` only for a running service) and zygote is started at once. `return.log`: `Android takeover: its stops run again: NAMES (control/base/stopped)` |
+| `setprop ctl.restart NAME` of the sensors multihal and the audio HAL (`takeover_hal_restart`, 2026-12-12, right after the stops; only with `takeover-stops=strip`; `takeover-hal-restart=0` off; [docs/booter.md](../docs/booter.md) 2.9d "The HALs system_server leaves spinning"): the services whose `.rc` program is `android.hardware.sensors-service.multihal` or `audiohalservice.qti`, running and not critical, `reboot_on_failure` or watched by a USB/reboot trigger; up to 5 s for init to say each runs; line `Android takeover: HALs restarted with system_server gone ...` | the switch | nothing: they run, and system_server finds them at the return |
 | The memory steps (`takeover_memory`, takeover-ram 2026-11-23, right after the stops, before the stop loop and xnuhost; [docs/booter.md](../docs/booter.md) 2.9d "More RAM in the takeover"), from the last line of the image's `xnuhost.conf` files: `takeover-reclaim=1` (the default; `0` off): `sync`, `echo 3 > /proc/sys/vm/drop_caches`, `echo 1` to each `/sys/block/zram*/compact`; line `Android takeover: caches dropped, zram compacted on N device(s) (takeover-reclaim=1; nothing to put back); host MemAvailable A -> B MiB, MemFree .. -> .. MiB, zram's RAM .. -> .. MiB, dma-buf heap pools .. -> .. MiB`. `takeover-swappiness=N` (0-200; `keep`, the default: nothing): One UI's `/proc/sys/vm/swappiness` written to `control/base/swappiness` first, then N; line `Android takeover: vm.swappiness OLD -> N for the session (takeover-swappiness=N; control/base/swappiness: the return writes OLD back)`. A word it does not take is logged and changes nothing (xnuhost's `--host-info --config` in the preflight refuses it first) | the switch | the caches: nothing (they fill again as One UI reads). `vm.swappiness`: every return (both of its ways: One UI stopped, and a switch that ended before) writes `control/base/swappiness` back and reads it back (`return.log`: `vm.swappiness back: OLD`; a failed write is logged, never the failsafe: a restart sets One UI's own) |
 | `scaling_max_freq` of each cpufreq policy that `clocks_save` saved, lowered by the CPU cap (`oneios_switch.sh --cpu-cap`, in init's namespace, root cgroup, no OOM score or nice of its own) from the cell (`power_supply/battery/temp`) only: level 1 (80 % of the policy's top) at 50 C, level 2 (60 %) at 52 C, level 3 (60 %, and `session/return.request` `thermal: the Android takeover's limit: cell ...`) at 55 C; down one level when the cell is 2 C under it for 3 readings (2 s each). The case (`lrp`, else `sec-ap-thermistor`) is read and logged (`?` when it cannot be read), never a level. Never `scaling_min_freq`, a thermal node, a GPU node, `/sys/power` | the switch's cap | the return: `control/cpu-cap.off`, the cap killed and waited for (2 s), then section 4's clock restore writes One UI's saved values (on every path that stopped One UI, a killed xnuhost's too) |
 | `control/base/mode` (`takeover`), `control/base/stopped`, `control/base/swappiness`, `control/cpu-cap.{pid,level,log,off,ended}` | the switch, the cap | the next switch removes `control/` |
@@ -323,14 +337,16 @@ What the experiment had and this mode does not ([docs/s26.md](../docs/s26.md)): 
 60-600 s deadline, `oom_score_adj -1000` on its workers, a 40 % cap from the first second, KEYCODE_WAKEUP pulses, the
 S26-only watchdog path, the one-shot APFS clone.
 
-**The way back** is section 6's, unchanged: the chord and the in-place return first. In this mode the return adds three
-reasons for its failsafe restart, each where the in-place return cannot put One UI back: a stopped service that does
-not run again (`FAILSAFE: the Android takeover stopped NAME for the session, and it does not run again
-(init.svc.NAME 'STATE')`, before One UI's framework starts), the cap still running 2 s after it was killed (`FAILSAFE:
-the Android takeover's CPU cap (PID) could not be ended`), and a policy's `scaling_max_freq` that cannot be written
-back while the cap was at level 1 or more (`FAILSAFE: the Android takeover's CPU cap is still in force: NODE could not
-be written back`). At level 0 a node that cannot be written back is logged only, as in `hosted`. `return.log` says
-`Android takeover: its CPU cap ended at level N (...)`.
+**The way back** is section 6's, unchanged: the chord and the in-place return first. In this mode the return adds one
+reason for its failsafe restart: a stopped `netd` that does not run again (`FAILSAFE: the Android takeover stopped netd
+for the session, and it does not run again (init.svc.netd 'STATE')`; One UI's framework waits for netd for ever).
+Since 2026-12-11 (the owner: USB must never drop; a restart loses root on a phone rooted by a kernel module) the rest
+are lines: any other stop that does not run again (`Android takeover: its stops not running again after 10 s: NAME('STATE')
+... (no failsafe for these ...)`), the cap still running 2 s after it was killed (`Android takeover: its CPU cap (PID)
+did not end 2 s after its kill (logged only ...)`: it ends on the state `returning`), and a policy's `scaling_max_freq`
+that cannot be written back while the cap was at level 1 or more (`Android takeover: its CPU cap is still in force:
+NODE could not be written back to One UI's value (logged only ...)`). `return.log` says `Android takeover: its CPU cap
+ended at level N (...)`. `shmem_enabled` not written back is a line in both modes (One UI never advises).
 
 ## 5. What xnuhost must do for the switch
 

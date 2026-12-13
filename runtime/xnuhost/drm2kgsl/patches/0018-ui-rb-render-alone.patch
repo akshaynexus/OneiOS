@@ -1,0 +1,13 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -2203,7 +2203,9 @@
+       const char *env = getenv("ONEIOS_GPU_PRIORITY");
+       by_class = !env || strcmp(env, "off");
+       const char *rb = getenv("ONEIOS_GPU_KGSL_UI_RB");
+-      ui_rb = rb && !strcmp(rb, "1");
++      /* ONEIOS (0018, 2026-12-13): gpu-kgsl-ui-rb 0, 1 or 2 (2: the render server alone in the second ringbuffer, the front
++       * app with the default at 8; oneios_gpu_policy.h og_kgsl_priority_for). Anything else: 0. */
++      ui_rb = rb && rb[0] >= '0' && rb[0] <= '2' && !rb[1] ? rb[0] - '0' : 0;
+    }
+    /* ONEIOS (0016): a queue the guest asks above its process's default priority (the lowest of g_nr_timelines, gpu-rings) runs at
+     * the front app's KGSL priority at most (og_kgsl_queue_priority): a camera daemon's preview on a queue of its own preempts

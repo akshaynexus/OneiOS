@@ -24,6 +24,11 @@ use xh_core::{loge, logi};
 pub const ACTIVATION_DYLIB: &str = "addons/liboneios-activation.dylib";
 /// Boot-arg token checked in the kernel collection bytes to prove hosted 0124 (`oneios-appleid-compat`) is present.
 pub const APPLEID_COMPAT_BOOT_ARG: &[u8] = b"oneios-appleid-compat";
+/// audiomxd's AVGestalt shim in the boot addon (oneios-tool's `metal::AVGESTALT_SHIM` under `addons/`; shown at
+/// `/System/Library/Extensions/` by hosted 0031, inserted into audiomxd by hosted 0135; docs/hardware.md 7).
+pub const AVGESTALT_DYLIB: &str = "addons/liboneios-avgestalt.dylib";
+/// Boot-arg token checked in the kernel collection bytes to prove hosted 0135 (`oneios-avgestalt-audio`) is present.
+pub const AVGESTALT_AUDIO_BOOT_ARG: &[u8] = b"oneios-avgestalt-audio";
 
 /// Whether `addon` is a valid NGPUADD2 boot addon carrying a non-empty entry at `wanted`.
 ///

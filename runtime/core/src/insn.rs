@@ -3,7 +3,7 @@
 //! stores that hit a trapped device page, and system-register accesses that are undefined at EL0. Encodings: Arm ARM
 //! (DDI 0487), C4.1 "A64 instruction set encoding". Also the TPIDRRO_EL0 text fixup of iOS's code pages.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// An integer load or store (`xh_mem_insn`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemInsn {
@@ -423,9 +423,112 @@ pub fn text_fixup_with(text: &mut [u32], non_pac: bool) -> u32 {
     count
 }
 
+// ---- mach_absolute_time in place (timebase-inline=1, 2026-12-11) ---------------------------------------------------
+/// `mrs x0, CNTVCTSS_EL0` (FEAT_ECV's self-synchronised virtual counter: no `isb` needed before it).
+pub const MRS_X0_CNTVCTSS: u32 = 0xd53b_e0c0;
+/// `movn w16, #2` / `movn w16, #3`: libsystem_kernel's `mach_absolute_time_kernel` (trap -3) and
+/// `mach_continuous_time_kernel` (trap -4) load the trap number with these (the 64-bit `movn x16` forms also match).
+const ABSTIME_TRAP_NUMBERS: [u32; 4] = [0x1280_0050, 0x9280_0050, 0x1280_0070, 0x9280_0070];
+
+/// The `add x0, x0, x0, lsr #k` that scales the counter by `num / den` when that is `1 + 1 / 2^k` (19.2 MHz into the
+/// guest's 24 MHz: 5/4, k = 2), or None for any other scale. `c + (c >> k)` equals the stub's
+/// `(c / den) * num + (c % den) * num / den` for every `c` (with `c = q * den + r`: `num * q + r` both ways, `r < den`).
+pub fn abstime_add_word(num: u32, den: u32) -> Option<u32> {
+    if den < 2 || !den.is_power_of_two() || num != den + 1 {
+        return None;
+    }
+    Some(0x8b40_0000 | (den.trailing_zeros() << 10))
+}
+
+/// The `add` word [`abstime_fixup`] puts in (from [`abstime_add_word`]); 0: off. Set once before the first task.
+pub static ABSTIME_ADD: AtomicU32 = AtomicU32::new(0);
+/// The trap stubs [`abstime_fixup`] rewrote since the session began (the `timebase:` line).
+pub static ABSTIME_STUBS: AtomicU64 = AtomicU64::new(0);
+
+/// Rewrites, in one page of user code, each `movn w16, #2|#3; svc #0x80; ret` (the stubs of `mach_absolute_time`
+/// and `mach_continuous_time` when the commpage says USER_TIMEBASE_NONE, as with a scaled timebase) into
+/// `mrs x0, CNTVCTSS_EL0; add x0, x0, x0, lsr #k; ret`: the same value the stub's SIGSYS handler computes (hosted XNU
+/// never sleeps, so continuous time is absolute time), without the signal. `add` is [`abstime_add_word`]'s; 0 leaves
+/// the page. A standalone executable's header page is left whole (exec hashes it); a shared-cache dylib's header page
+/// only past its load commands. A stub split across two pages keeps its trap. Returns the stubs rewritten.
+pub fn abstime_fixup(text: &mut [u32], add: u32) -> u32 {
+    if add == 0 {
+        return 0;
+    }
+    let start = match (is_macho_header_page(text), dsc_dylib_header_end_word(text)) {
+        (false, _) => 0,
+        (true, Some(end)) => end,
+        (true, None) => return 0,
+    };
+    let (mut i, mut count) = (start, 0);
+    while i + 3 <= text.len() {
+        if text[i + 1] == SVC_80 && text[i + 2] == RET_INSN && ABSTIME_TRAP_NUMBERS.contains(&text[i]) {
+            text[i] = MRS_X0_CNTVCTSS;
+            text[i + 1] = add;
+            count += 1;
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+/// [`abstime_fixup`] with [`ABSTIME_ADD`], counted in [`ABSTIME_STUBS`]: the page-in hook's call (before the other
+/// fixups, which would mark the `svc` on a host without seccomp).
+pub fn abstime_inline(text: &mut [u32]) -> u32 {
+    let n = abstime_fixup(text, ABSTIME_ADD.load(Ordering::Relaxed));
+    if n != 0 {
+        ABSTIME_STUBS.fetch_add(u64::from(n), Ordering::Relaxed);
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abstime_in_place() {
+        // 19.2 MHz -> 24 MHz: 5/4, add x0, x0, x0, lsr #2; 1/1, 125/96 or 3/2 have none
+        assert_eq!(abstime_add_word(5, 4), Some(0x8b40_0800));
+        assert_eq!(abstime_add_word(3, 2), Some(0x8b40_0400));
+        assert_eq!(abstime_add_word(1, 1), None);
+        assert_eq!(abstime_add_word(125, 96), None);
+        assert_eq!(abstime_add_word(7, 4), None);
+        assert_eq!(abstime_add_word(1, 0), None);
+        // the value is the stub's (c / den) * num + (c % den) * num / den, for every remainder and near the top
+        for c in (0u64..4096).chain([u64::MAX / 2 - 7, (1 << 62) - 3, 19_200_000 * 86_400 * 365 + 1]) {
+            let (num, den) = (5u64, 4u64);
+            assert_eq!(c + (c >> 2), (c / den) * num + (c % den) * num / den, "{c}");
+        }
+        // 24B156's libsystem_kernel: mach_absolute_time_kernel then mach_continuous_time_kernel, 12 bytes apart
+        let add = abstime_add_word(5, 4).unwrap();
+        let mut page = vec![NOP_INSN; 1024];
+        page[100..106].copy_from_slice(&[0x1280_0050, SVC_80, RET_INSN, 0x1280_0070, SVC_80, RET_INSN]);
+        page[200..203].copy_from_slice(&[0x1280_0010, SVC_80, RET_INSN]); // another trap (-1): left
+        page[1022..1024].copy_from_slice(&[0x1280_0050, SVC_80]); // split across pages: left
+        assert_eq!(abstime_fixup(&mut page, 0), 0);
+        let before = page.clone();
+        assert_eq!(abstime_fixup(&mut page, add), 2);
+        assert_eq!(page[100..106], [MRS_X0_CNTVCTSS, add, RET_INSN, MRS_X0_CNTVCTSS, add, RET_INSN]);
+        assert_eq!(page[200..203], before[200..203]);
+        assert_eq!(page[1022..], before[1022..]);
+        assert_eq!(abstime_fixup(&mut page, add), 0); // a second pass finds nothing
+                                                      // the other fixups leave the rewritten words alone
+        assert!([MRS_X0_CNTVCTSS, add].iter().all(|&w| fixup_word(w, true, true).is_none()));
+        // a standalone executable's header page is left; a shared-cache dylib's past its load commands only
+        let mut header = vec![NOP_INSN; 1024];
+        header[..7].copy_from_slice(&[MH_MAGIC_64, CPU_TYPE_ARM64, 0, 2, 1, 64, 0]);
+        header[300..303].copy_from_slice(&[0x1280_0050, SVC_80, RET_INSN]);
+        assert_eq!(abstime_fixup(&mut header, add), 0);
+        header[3] = MH_DYLIB;
+        header[6] = MH_DYLIB_IN_CACHE;
+        header[20..23].copy_from_slice(&[0x1280_0050, SVC_80, RET_INSN]); // inside its 96 bytes of load commands
+        assert_eq!(abstime_fixup(&mut header, add), 1);
+        assert_eq!(header[20], 0x1280_0050);
+        assert_eq!(header[300], MRS_X0_CNTVCTSS);
+    }
 
     // test_xnuhost.c test_insn
     #[test]

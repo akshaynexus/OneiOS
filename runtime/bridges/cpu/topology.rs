@@ -539,21 +539,28 @@ impl CpuPlan {
         if mask == 0 {
             return mask;
         }
-        let same: Vec<usize> = (0..base.nvcpu()).filter(|&j| base.v[j].kind == me.kind).collect();
-        let rank = same.iter().filter(|&&j| j < vcpu).count();
+        // The vCPUs of its kind counted in one pass, nothing allocated: thread_run asks this at every placement
+        // (rt-trap1, 2026-12-13: a Vec here was a heap allocation and free per placement request).
+        let (mut same, mut rank, mut homes) = (0usize, 0usize, 0u64);
+        for (j, w) in base.v.iter().enumerate().filter(|(_, w)| w.kind == me.kind) {
+            same += 1;
+            rank += usize::from(j < vcpu);
+            if w.host_cpu < 64 {
+                homes |= 1 << w.host_cpu;
+            }
+        }
         // One core each only while there are enough: with more vCPUs of a kind than cores in the mask (a thermal step),
         // a pinned vCPU waits behind the others on its core while another core of the mask idles, and a vCPU preempted
         // while it holds a kernel lock holds up every vCPU spinning on that lock (phone, 2026-11-13: three P vCPUs on
         // each of two cores at "trapping"; interrupts up to 953 ms, system calls up to 639 ms). Then the whole mask:
         // Linux spreads them.
-        if same.len() > mask.count_ones() as usize {
+        if same > mask.count_ones() as usize {
             return mask;
         }
         // While the mask still holds every core the vCPUs of this kind were described as (no thermal step took one), the
         // vCPU runs on its own: in CPU order that is the rank-th CPU below as well; with make_ordered's fast_first it is
         // the prime core for the first P vCPU.
-        let homes = same.iter().filter(|&&j| base.v[j].host_cpu < 64).fold(0u64, |m, &j| m | 1 << base.v[j].host_cpu);
-        if me.host_cpu < 64 && homes.count_ones() as usize == same.len() && mask & homes == homes {
+        if me.host_cpu < 64 && homes.count_ones() as usize == same && mask & homes == homes {
             return 1 << me.host_cpu;
         }
         (0..64).filter(|i| mask >> i & 1 != 0).nth(rank).map_or(mask, |i| 1 << i)

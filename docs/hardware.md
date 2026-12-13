@@ -31,7 +31,7 @@ for Android, and the kernel-side drivers compile and link-check against the kern
 | Bluetooth | `drivers/bluetooth` (port of iOSPlus10's transport) on `drivers/bridge` | `runtime/bridges/bt`: the HAL over `/dev/hwbinder` (HIDL), or over `/dev/binder` when the phone has only the AIDL HAL (the Galaxy A56, 2026-11-24; host-tested, not run on an A56) | both built; on by default in a session since 2026-11-11; the HAL (HIDL 1.1) is found in every session, but until 2026-11-23 bluetoothd never powered on (in a VM it powers on only with transport 10). Fixed 2026-11-23 (section 4, "Bluetooth powers on"): the nub's transport-encoding 10 and `BT_HCI_TRANSPORT=H4:POSIX` in bluetoothd's environment (hosted 0087); host-tested and built, not yet booted |
 | AirDrop | `drivers/net/awdl/` (portable C11 AWDL protocol core, `BSD-2-Clause-Patent`, ported from `brunostjohn/ios-on-switch-lmao` through `e3f17fb2a9`) + `kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch` (NECP `SIGNING_IDENTIFIER` outside `APP_ID` with drop-flag `0x08` session retry, from `0150b66424`) + `kernel/patches/oneios-hosted/net/OneiOSAwdl.{cpp,h}`, `OneiOSAwdlNeighbor.{c,h}` (`awdl0` `ifnet`, `IFEF_AWDL`/`ND6ALT`, MTU `1560` (1600 B on-air encap budget) with `1420` fallback, `OW_AWDL_TX_DONE` completion, `IO80211InterfaceRole="AirLink"`, user-client event ring, `VIRTUAL_IF_CREATE`/`DELETE`/`STATE` on `en0`); `drivers/bluetooth/oneios_bt_h4.c` + `oneios_bt_coex.h` (BLE duplicate-filter bypass on `0xfce2` sub-op `0x1e` cleared on `0x0c03` reset + AWDL-active LE scan window/duty-cycle shaping on `0x200b`/`0x2041`, from `fcb9e9c885`) | `runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `proto.rs`, `wlan.rs`, `devices/virtio_net.rs` (live Wonder 1.5 PASSTHRU vdev bridge `wonder0`/`wondertap0` over `OW_AWDL_*`, jumbo 1600 B AWDL MPDUs, `OW_AWDL_TX_DONE` completion, `guest_awdl_mac` echo drop, lazy open on `OW_AWDL_ENABLE`, guaranteed teardown on disable/exit), `wifictl p2p` and `wifictl wonder` (`oneios-tool phone wifi p2p\|wonder`) | **ported and host-tested (2026-11-29, not yet booted on phone)**: `0113` applies cleanly to XNU `necp.{h,c}`; C11 AWDL core tests, `onebridges` `awdl`/`proto`/`virtio_net` tests, `oneios-kernel` `net_transport` golden tests, `kernel/tests/host.sh`, and Bluetooth dup-bypass + coex scan-shaping tests all pass; requires kernel rebuild (`0113` + `liboneiosnet.a` + `liboneiosdrivers.a`), runtime rebuild (`xnuhost`), and phone boot to verify live AirDrop with an iPhone (section 4a) |
 | Haptics | `drivers/haptics` (port of iOSPlus10's LaurelVibrator and haptic node) and, since 2026-11-12, the Actuator IOAudio2Device of the audio archive (UI and keyboard taps) | `runtime/bridges/haptics`: evdev force feedback | **fully working on the phone (the owner, 2026-11-28, SM-S928B)**: UI, keyboard, Core Haptics and system haptics through the Actuator + hosted 0078/0086 and the evdev force-feedback bridge (section 5) |
-| Audio | `DroidVMVirtioSnd.c` + `DroidVMAudio.cpp`: the hosted kernel's audio archive since 2026-11-12 (before: not built, no device in iOS) | `devices/virtio_snd.rs`, `audio/aaudio_helper.rs` (`oneios-audio`) | helper run on the phone beside One UI (plays and records, 0 underruns, about 130 ms); host-tested against a fake AAudio; in sessions iOS's I/O thread failed for large buffers (system sounds 3 s late or lost): hosted 0052, not yet run; no volume (audiomxd threw at every volume set: no hardware volume control on the Speaker) and the host at One UI's media volume: the control and the host at full scale, 2026-11-22, not yet on the phone (section 6, "Volume") |
+| Audio | `DroidVMVirtioSnd.c` + `DroidVMAudio.cpp`: the hosted kernel's audio archive since 2026-11-12 (before: not built, no device in iOS) | `devices/virtio_snd.rs`, `audio/aaudio_helper.rs` (`oneios-audio`) | helper run on the phone beside One UI (plays and records, 0 underruns, about 130 ms); host-tested against a fake AAudio; in sessions iOS's I/O thread failed for large buffers (system sounds 3 s late or lost): hosted 0052, not yet run; no volume (audiomxd threw at every volume set: no hardware volume control on the Speaker) and the host at One UI's media volume: the control and the host at full scale, 2026-11-22, not yet on the phone (section 6, "Volume"); S25 Ultra 2026-12-12: no sound after the switch's HAL restart (an uninitialized audio policy) and silent gaps in recordings, both fixed host-side, booted zm186: the speaker stream ran at full volume, the microphone held 617 periods of guest stalls and dropped 0 (section 6, "No sound from the speaker ...", "Silent gaps ..."); gaps still heard in every recording under load (dual1: the guest's engine stalled 300-500 ms while iOS read on time): since fix-mic-ring xnuhost writes the Mic's ring itself, built, not booted (section 6, "Gaps in every recording under load") |
 | Camera | `drivers/camera`: the `oneios,camera` transport, `/dev/oneios-camera`; `userland/camera`: the capture plug-in (`H9ISPCaptureDeviceCreate`) — Samsung-side sensor/CCIs and provider inventory for this device: `docs/s24u-firmware-mining.md` §3 (HP2 on CCI-0, IMX854 shared slot-6 on CCI-2, UniHAL gate `vendor.camera.unihal.enable=true`) | `runtime/bridges/camera`: helper `oneios-camera` (provider HAL in a session, Camera2 NDK with One UI), ring, device, `camctl` | host and kernel sides built and host-tested; in iOS (2026-11-22) the plug-in makes its device, CMCapture made no source (no `/product unique-model`: fixed with the camera nodes, not run yet, section 7); one phone run (2026-11-11): cameraserver lists 4 cameras and opens one for a root client, no frame arrived (no binder threads in the process: fixed, the fix not yet run on the phone); the HAL back end never run (section 7) |
 | Backlight and light sensor | `drivers/brightness`: the backlight service (port of iOSPlus10's `AppleARMBacklight`), the light readings; the HID light sensor device, built into the hosted kernel's HID archive | `runtime/bridges/brightness`: the backlight sysfs node, `als_rear` by evdev, `brightctl` | both built; host tested; in a PC boot the HID device starts and Apple's `AppleUSBALSService` attaches to it; on the phone backboardd finds the service; the slider reached no request because CoreBrightness ran VMBLControl (fixed 2026-11-12 in backboardd through the Metal plug-in, not yet run; section 7a) |
 | Motion sensors and the front light (2026-11-25; on by default since the merge into main: xnuhost `sensors=auto`, `sensors=off` turns it off; the motion half was off in v0.1.30: its kernel class `AppleSPUHIDDevice` clashed with `com.apple.driver.AppleSPU`'s and v0.1.29 panicked at kernel start on the S24 Ultra; on again on fix/motion-spu-clash, where `prelink roots` leaves AppleSPU and the kexts that link it out of both collections and xnuhost gives the motion device only to a collection without it; the front light sensor stays either way) | the HID archive: UniXNU-droidvm's `AppleSPUHIDDevice`s (accelerometer, gyroscope, orientation) and a compass (`oneios-motion=MASK`); the light sensor as an iPhone's SPU ALS (`oneios-als-spu=1`) | `runtime/bridges/sensors`: the sensor hub (SSC) over QRTR (QMI 400, ported from ios-redfin), xnuhost's motion device `/arm-io/input-N`; `sensorctl`, `oneios-tool phone qrtr` | host-tested and built. On the S24 Ultra (v0.1.29, 2026-11-25 05:05) the hub answered a root process (`sensors: on: ssc (sensors=auto): service 400 ...`, `sensors: streaming: accelerometer, gyroscope, magnetometer, light`), then the kernel panicked on the AppleSPU clash; On Boot 15e (2026-12-06) the kernel's motion devices sent about 1120 reports a minute and CoreBrightness ramped on the front light, but CoreMotion said `No accelerometer`: the tree had no `/product product-id`, so every `MGIsDeviceOfType` was NO and CoreMotion knew no platform (no rotation, no CMMotionManager, CMSuppressionManager unavailable); xnuhost gives the iPhone18,2's since (`product-id=auto`), not booted (section 7i, "iOS did not use the motion sensors") |
@@ -1179,6 +1179,22 @@ on, not off; the 0 comes from a tap on a button that showed on (Wi-Fi on, not jo
 **To turn it on again: open Control Center and tap the Wi-Fi button once** (it turns blue; wifid logs `Set user auto
 join enabled requested by "..." enabled 1`). The Settings switch off and on, or a tap on a network, also works.
 
+
+### The microphone's 10 s start and Samsung's enterprise policy service (2026-12-10; booted on the S25 Ultra, zm31)
+
+Every microphone start in a session took about 10 s (`microphone: opened and started in 10046 ms`, S25 Ultra zm26-zm30).
+An audioserver stack taken 4 s into a start (zm30, `debuggerd -b`) shows where: `AudioPolicyService::startInput` ->
+`EDMNativeHelper::nativeLoggerEventAsUser` (`libedmnativehelper.so`) -> `android::getService()` -> libbinder's
+`getService` sleeping. Samsung's enterprise policy service, `edmnativehelper` (interface `mdm.edmnativehelperservice`),
+lives in system_server, which a session stops; libedmnativehelper answers "enabled" itself when the service is absent,
+after the wait. The audio helper (`runtime/bridges/audio/oneios_audio.rs`, `edm_stand_in`) now registers a stand-in
+under that name before its first microphone start when nothing serves it: all 14 calls of `BnEDMNativeHelperService`
+(each answers one int32, no status header) answer 1, "enabled", so nothing is allowed that was not. Its binder dies with
+the helper; at the return system_server registers the name again. Nothing is done while the real service runs.
+`ONEIOS_AUDIO_EDM_STAND_IN=0` turns it off. Proof lines to look for: `oneios-audio: edmnativehelper is not running
+(system_server is stopped): a stand-in that answers "enabled" is registered (status 0)`, then `microphone: opened and
+started in N ms` with N far under 10000. zm31 (S25 Ultra): the stand-in registered (status 0), then `microphone: opened
+and started in 103 ms` and `77 ms`, and a 14.6 s recording sent 2916 periods with 0 lost.
 ### Missing, unknown
 
 - Seen in a session (2026-11-12): wifid takes en0, scans, lists the networks, joins an open network through the
@@ -3461,7 +3477,8 @@ webcam key in audiomxd; VirtualAudio then built a webcam subport with no DSP lis
 never started: no Speaker, no volume, no haptics (the Actuator is a VirtualAudio device too). Cause, fix (the name
 "OneiOSAP" (now "ONEIOSV54AP") and hosted 0088's link `CMCapture.framework/<name> -> V54`; `camera-model=V54AP` the old name) and the
 phone lines: section 7, "The model name stopped all audio". `oneios-tool ioslog health` says in its `audio` line
-whether VirtualAudio started (`started 1`) and which precondition failed.
+whether VirtualAudio started (`started 1`) and which precondition failed. V54AP with the sound kept (the S25 Ultra,
+2026-12-10): section 7, "The webcam key in audiomxd".
 
 ### The guest's signal in the speaker report (2026-11-29)
 
@@ -3662,6 +3679,152 @@ with `sent` going up; the guest's `ONEIOS AUDIO: ... N captured; virtio-snd ... 
 stopped: ...` and `virtio-snd: microphone capture ended (the guest stopped it) after N s: N periods to the guest`. If the
 guest still gets 0 periods, the capture line's `reads from the helper` and `no free buffer` counts say which side to fix.
 
+### No sound from the speaker since the switch restarts the audio HAL (fix-audio-silent-policy, 2026-12-12; host-tested; booted zm186)
+
+**What the logs show** (S25 Ultra, `out/session-logs/`): every session from zm137 (2026-12-12 03:02) on, the owner's
+`audio-1827` included, has `oneios-audio: host volume: the audio policy did not say One UI's media volume (index 0 status
+0, maximum -1 status 0): not changed`; every earlier one (zm136 and before, back to `baseline-20261209`) has `host volume:
+One UI's media volume on the speaker was index 4 of 15; set to the maximum for the session`. The rest of the path works:
+`speaker open: ... MMAP exclusive: the DSP reads the buffer`, `speaker stopped by the guest: ... 3709440 played, ...
+guest PCM peak 32767/32768`, the guest's `DroidVMAudio: speaker volume 128 of 128`. The runtime (0.1.71, c79291798d0e)
+and the switch's 57 stops are the same in zm136 and zm137. What changed between them is `ac7a93a7` (2026-12-12 02:57,
+`runtime/scripts/oneios_switch.sh` `takeover_hal_restart`): with takeover-stops=strip it restarts
+`audiohalservice.qti` after zygote's stop, and init restarts audioserver with its HAL (on the phone: `audioserver`,
+`audiohalservice.qti` and `secaudiohalaidl` all started at 17:38:46, the switch at 17:38:50). A new audioserver's
+audio policy has no volume range and index 0 for every group until AudioService calls `initStreamVolume`, and with
+system_server stopped nothing does: the MMAP stream played at volume 0.
+
+**Fix** (`runtime/bridges/audio/aaudio_helper.rs` `host_volume_full`, `oneios_audio.rs`): when the policy answers with
+no range (status 0, maximum <= 0), the helper does what AudioService does at an audioserver start:
+`AudioSystem::initStreamVolume(AUDIO_STREAM_MUSIC, 0, steps)` (found by its mangled name in `libaudioclient.so` or
+`libaudiobase.so`, where the S25 Ultra has it; `steps` from `ro.config.media_vol_steps`, else 15), then, as before, the
+media index on the speaker at its maximum. That index was the new policy's, not One UI's, so it is not put back when
+the helper ends (the return restarts audioserver and AudioService sets One UI's indexes). The HAL restart (it stops a
+core spinning for the whole session) stays. `ONEIOS_AUDIO_HOST_VOLUME=keep` still leaves the policy alone.
+
+**Tested (host):** `cargo test -p onebridges audio_helper` (runtime): the fake policy starts with index 0 and maximum
+-1; the helper calls `initStreamVolume` once, the index goes to 15, nothing is put back. Not booted.
+
+**Phone proof lines:** `oneios-audio: host volume: the audio policy had no media volume range (index 0, maximum -1:
+...); initStreamVolume(music, 0, 15): status 0; now index 0 status 0, maximum 15 status 0`, then `host volume: One UI's
+media volume on the speaker was index 0 of 15; set to the maximum for the session: ... (... the index was the new
+audio policy's, not One UI's: not put back)`, and sound from the speaker. A policy that One UI's AudioService did set
+(no HAL restart) still gives the old line `... was index N of 15; set to the maximum ...`.
+
+### Silent gaps of 30-140 ms in every recording: the periods of a guest stall held, not dropped (fix-mic-gaps, 2026-12-12; host-tested, not booted)
+
+**What the recordings and logs show:** the owner's videos have silent runs (ffmpeg decode, |sample| <= 4 for 10 ms or
+more): `IMG_0300.MOV` (zm173, 50 s) 4 runs, 257 ms (116 ms at 6.29 s, 57 + 12 + 73 ms at 23.2 s); `IMG_0327.MOV` (zm184)
+72 ms at 9.38 s. The helper loses nothing (`oneios-audio: microphone running: ... 0 lost (xnuhost behind), 0 short, 0
+xruns`). xnuhost's capture line counts periods it had no receive buffer for (`virtio-snd: microphone capture ended ...
+39234 periods to the guest, 58 with no free buffer`, zm173; 141 in another 64 s recording), and the guest counts periods
+it found no filled buffer for (`ONEIOS AUDIO: ... engine 24374 periods, 95 late ... 54 rx empty`), the two rising with
+the engine's `late` periods. How the guest takes them (UniXNU-droidvm f9121cd, `DroidVMVirtioSnd.c`,
+`DroidVMAudio.cpp`): 16 receive buffers (80 ms) posted at START, the Mic engine takes one per 5 ms on its own clock and
+writes silence for a period with none (`droidvm_snd_capture`: `rx_empty`), posts the buffer again at once, and after a
+stall it does not wait: it runs the late periods one after the other. When the guest stalled longer than its filled
+buffers, xnuhost dropped every period recorded meanwhile, and the catch-up found nothing: silence for the stall's
+length.
+
+**Fix** (`runtime/bridges/devices/virtio_snd.rs`): a period the guest has no buffer for is held (a backlog of at most
+500 ms, the oldest dropped past it), and the receive queue's kick (the guest posting a buffer again, on its vCPU, inside
+the engine's catch-up loop) fills that buffer from the backlog at once, oldest first. So the catch-up reads the stall's
+sound in order instead of silence. A backlog the guest does not drain is lead, not a stall (its 16 buffers stay full
+while it posts one per period): held 250 ms with posts less than 20 ms apart, it is dropped, so the recording's latency
+stays what it was (at most the 16 buffers). A START clears what the last recording held. What this does not cover: a
+stall of xnuhost as a whole (the capture thread too), where the guest's catch-up can still run before the capture
+thread has read the helper's periods; the 10 s line below says which case a gap was.
+
+**A lasting line** (only while the microphone records), every 10 s: `virtio-snd: microphone 10 s: N periods to the
+guest, N held for a guest with no free buffer (N given late from the backlog, peak N ms, N ms held now), N dropped
+(backlog over 500 ms), N trimmed (held 250 ms behind 16 full buffers)`; the end line gives the same counts for the whole
+recording. Before, these periods were the end line's `with no free buffer`: lost.
+
+**Tested (host):** `cargo test -p onebridges virtio_snd`: `capture_holds_periods_through_a_guest_stall_and_gives_them_at_the_repost`
+(2 buffers posted, 6 periods recorded, the 4 the guest had no buffer for given in order as it posts its buffers again,
+0 dropped) and `a_backlog_the_guest_does_not_drain_is_trimmed_after_250_ms`; the earlier capture tests and the ignored
+`bench_snd_transmit_capture` (0 dropped) pass. Not booted.
+
+**zm186 (2026-12-12, booted):** `initStreamVolume(music, 0, 15): status 0` and `set to the maximum for the session` at each speaker open; a 104.9 s capture: 20964 periods, 617 held, 617 given late from the backlog (at most 350 ms), 0 dropped, 0 trimmed. Not yet measured: the silent runs of a recording with speech (IMG_0333 was a silent room). Audibility to be confirmed by ear.
+
+**Phone proof lines:** during a recording, `virtio-snd: microphone 10 s: ...` with `held` above 0 when
+the guest stalled and the same number `given late from the backlog`, `0 dropped`; the end line's `dropped` 0. In the
+recording, the silent runs (measure: `ffmpeg -v error -i IMG.MOV -map 0:a:0 -ac 1 -f s16le - | od -An -v -td2 -w2`
+and count runs of |sample| <= 4 of 480 or more, as above) gone or shorter. The guest's `rx empty` counts only what
+xnuhost had not read yet (the whole-process stall case).
+
+### Gaps in every recording under load: xnuhost writes the Mic's ring itself (fix-mic-ring, 2026-12-12; host-tested, built, not booted)
+
+**What the logs show** (`out/session-logs/dual1`, a 57 s Telegram video message with both cameras, xnuhost 350%): the
+helper lost nothing (`oneios-audio: microphone running: ... 0 lost (xnuhost behind), 0 short, 0 xruns`) and xnuhost
+dropped nothing (`virtio-snd: microphone 10 s: 2000 periods to the guest, 514-619 held for a guest with no free buffer
+(... peak 345-450 ms) ... 0 dropped`), yet the owner heard many gaps. The guest's engines were stalled for hundreds of
+ms at a time (`ONEIOS AUDIO: speaker engine: 6001 periods, taken late by 55005 us on average (max 496926)`; `engine
+17784 periods, 6085 late`), while iOS's HAL kept to its clock (the speaker's HAL wrote up to 20081 frames, 418 ms,
+ahead of its stalled engine). The Mic engine (`DroidVMAudio.cpp` `run`) wrote each period into iOS's ring when it ran;
+the HAL reads a period once the clock is past its end and the input safety offset (480 frames, 10 ms). A period the
+engine wrote more than 5 ms late had already been read (as the last ring's audio or silence), and the catch-up wrote the
+held sound into places iOS had passed: a third of the engine's periods. The backlog of fix-mic-gaps kept the sound but
+could not give it back in time. The stall is in the guest's scheduling of its kernel threads under load; the host's
+own lateness of timers and interrupts was at most about 85 ms in the same window (`stall: 10 s: ...`).
+
+**Fix:** no guest thread in the microphone's path. At the Mic's StartIO, after the input stream's START, the guest gives
+xnuhost the ring (`DroidVMVirtioSnd.c` as staged, `staged/audio.rs` TRANSPORT: vendor control request 0x4f01
+`CAPTURE_RING`: the ring's guest physical segments from `getPhysicalSegment`, its frames, the input safety offset, iOS's
+input volume and the device clock's position now). xnuhost's capture thread (`virtio_snd.rs` `HostRing`) then writes
+each 240-frame period from the helper straight into the ring at its place on the device clock (the guest's absolute
+time; xnuhost counts it with CLOCK_MONOTONIC_RAW, the same counter, no NTP slew), a lead ahead of the clock: 40 ms at
+the start (the helper's 20 ms bursts and the host's jitter). A period that comes after iOS has read its place (the
+host itself late by more than the lead and the safety offset) moves the stream onto the clock again and leaves silence,
+not the last ring's audio, and the lead grows by 10 ms (at most what the ring allows: 12000 - 480 - 4096 - 480 frames
+ahead); a burst too far ahead of the clock (a backlog, clock drift) is taken back to the lead. The frames past the
+newest are zeroed up to where iOS still reads the last cycle. iOS's input volume (`'vlme'`) goes to xnuhost with
+request 0x4f02 `CAPTURE_GAIN`, applied as it writes. The engine thread still publishes the zero time stamps (ideal
+host times: a late one is still on the line) and writes nothing into the ring. An xnuhost without the requests answers
+NOT_SUPP (not counted as an error) and the receive queue stays the path, as before; boot-arg `oneios-audio-mic-host=0`
+chooses it too. A START or STOP of the input stream lets xnuhost forget the ring. Every device profile; the speaker and
+the Actuator are not changed.
+
+What it costs: the recorded sound lands about 40 ms after it reaches xnuhost (before: about 0-20 ms after, then late by
+the engine's stalls). iOS's `input latency` is unchanged (240 frames); videos' sound may sit up to about 30 ms later
+against the picture than before (a guess, not measured).
+
+**Lasting lines:** guest (`OneiOSAudio.c`'s report, every 10 s while the microphone records): `ONEIOS AUDIO: mic: N
+periods in 10 s written into iOS's ring by xnuhost (lead N frames); the engine N past the HAL's read (harmless here:
+time stamps only)`, or with the receive queue `ONEIOS AUDIO: mic: N periods in 10 s from virtio-snd's queue: N written
+after the HAL's read (N ms of gap), N frames zero-filled (...)`: the gaps the old path made, counted. At the first start:
+`DroidVMAudio: mic: xnuhost writes iOS's ring itself (12000 frames in N segment(s), lead 1920 frames): no guest thread in
+the microphone's path (fix-mic-ring, oneios-audio-mic-host=1)` or `DroidVMAudio: mic: the engine fills the ring from
+virtio-snd's receive queue (...)`. xnuhost: `virtio-snd: microphone: xnuhost writes iOS's ring itself (fix-mic-ring):
+12000 frames in N segment(s), input safety offset 480, lead 40 ms, at most 144 ms ahead, gain 65536 of 65536` at each
+start, and the 10 s and end lines end with `; N periods written into iOS's ring by xnuhost (fix-mic-ring: no guest
+thread in the path), lead N ms, N..N ms ahead of the device clock, N late (N ms of silence: arrived after iOS read their
+place), N early (N ms taken back to stay on the clock)`.
+Their first count is named `N periods through the receive queue` since 2026-12-13 (it was `N periods to the guest`): 0 when
+xnuhost writes the ring, the ring's own count is the one after `;`.
+
+**Tested (host):** `cargo test -p onebridges virtio_snd`: `the_host_ring_puts_each_period_at_its_place_on_the_clock`
+(60 bursts of four periods across two segments and the ring's end at half volume: each at clock + 1920 + 240 k, 0 late,
+0 early, the frames past the newest zeroed), `the_host_ring_slips_late_and_early_periods_back_onto_the_clock` (a period
+200 ms late: silence between, lead 2400; 200 ms of periods at once: taken back), `the_host_ring_refuses_what_it_cannot_write`,
+`capture_writes_the_ring_the_guest_gave_through_the_control_queue` (no ring before START; START, CAPTURE_RING answered
+with the lead 1920, the helper's 8 periods each in the ring once, no receive buffer used, STOP forgets it); the earlier
+virtio-snd tests pass. `cargo test -p oneios-kernel` (the edit lists on the pinned sources and the synthetic golden,
+`staged.sha256`), `kernel/tests/host.sh`. Kernel built on the Mac (see the commit); not booted.
+
+**Phone proof lines** (a recording under load, e.g. a Telegram video message with both cameras): the guest's
+`DroidVMAudio: mic: xnuhost writes iOS's ring itself ...` once; `ONEIOS AUDIO: mic: ... written into iOS's ring by
+xnuhost` every 10 s, its `the engine N past the HAL's read` the stalls that used to be gaps; xnuhost's `virtio-snd:
+microphone 10 s: ... N periods written into iOS's ring by xnuhost ..., 0 late (0 ms of silence ...)` (late above 0: the
+host itself late, the lead then grows). In the recording, the silent runs (measured as in fix-mic-gaps above) gone.
+
+**ig2 (2026-12-12, booted rt-mic1 + kernel-mic1, Instagram's story camera):** `virtio-snd: microphone: xnuhost writes
+iOS's ring itself (fix-mic-ring): 12000 frames in 1 segment(s) ...`, the guest's `DroidVMAudio: mic: xnuhost writes iOS's
+ring itself`, and at the end `760 periods written into iOS's ring by xnuhost ..., lead 40 ms, 37..55 ms ahead of the
+device clock, 0 late (0 ms of silence ...), 0 early`; the guest's `ONEIOS AUDIO: mic: 787 periods in 10 s written into
+iOS's ring by xnuhost (lead 1920 frames); the engine 96 past the HAL's read (harmless here ...)`: 96 periods the old
+path would have lost. The path works on the phone; a recording with speech to measure the silent runs is still to do.
+
 ### Missing, unknown
 
 - **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`
@@ -3688,6 +3851,9 @@ guest still gets 0 periods, the capture line's `reads from the helper` and `no f
 
 ## 7. Camera (fable-camera, 2026-11-11; camera, 2026-11-12)
 
+What CMCapture asks for from the shutter to the saved photograph, Live Photo, video and portrait, stage by stage,
+with the gap list (static analysis of 24B156, 2026-12-11, not booted): [camera-pipeline.md](camera-pipeline.md).
+
 If the vendor HAL explicitly rejects the selected preview stream configuration, the camera
 helper tries one smaller advertised size of the same aspect ratio on the same physical or logical
 camera. Malformed replies, camera-in-use, permission problems and transport errors do not change
@@ -3705,6 +3871,56 @@ next session must show: `userland/camera/README.md`. The host side's first phone
 the cameras are listed and one opens, no frame arrived; the cause is fixed in the code and the fix has not run on
 the phone yet ("The first phone run" below). Also `runtime/bridges/camera/README.md` (the host, the phone commands),
 `drivers/camera/README.md`.
+
+**The host's frame delivery (2026-12-11, zm111-zm115; host-tested, built as `out/runtime-post1`, not booted).** A frame
+buffer the guest posts gets at once the newest frame made while it had none (xnuhost's `CameraDevice::kick`; rollback
+`ONEIOS_CAMERA_POST_DELIVER=0`), and a still's 18 MiB copy runs on a helper thread of its own, outside the stream's
+lock, so the preview behind it is not held up at each photograph (rollback `ONEIOS_CAMERA_STILL_THREAD=0`). Lines:
+`camera: 10 s ... P of them handed out at its next post`, `hal: 10 s: ... the longest wait for the HAL's next picture G
+ms`, `hal: still N ...; copied in C ms on the still thread`. `runtime/bridges/camera/README.md`, "Frames at the guest's
+post".
+
+**A zoom change's path to the HAL, and the frame buffers' map (2026-12-11, zm111-zm116; host-tested, built as
+`out/runtime-post2`, the kernel half as `out/kernel-ocd2-stage`; not booted).** Where the camera offers `CONTROL_SETTINGS_OVERRIDE` ZOOM,
+a zoom change's request asks it, so the HAL applies the new ratio to the requests already in flight instead of after
+them (about 165 ms at 30 fps; rollback `ONEIOS_CAMERA_ZOOM_OVERRIDE=0`). Two A/B switches, off by default:
+`ONEIOS_CAMERA_ZOOM_RAMP=N` (a lens jump as N requests that climb to the ratio) and `ONEIOS_CAMERA_INFLIGHT=N` (fewer
+requests in flight). The helper lists the provider's vendor tags that may steer a lens switch once a start (a lasting
+tool). In the kernel, `AppleH9CamIn`'s memory type 0 is now a physical-range descriptor, since the kernel-address one
+never mapped (`frame buffers not mapped (0xe00002c2)` since zm110; rollback `oneios-camera-map=0`). zm119 booted it: the
+map was made, and cameracaptured died of SIGBUS at its first read of a picture (`code=0x2`, no page table entry), at
+each of 16 camera starts, because the buffers began 12 KiB into a 16 KiB page and IOKit's physical memory entry for such a range has a
+negative offset; kernel-ocd3 puts the buffers on whole 16 KiB pages and maps a physical range only then (built, not
+booted). zm121 booted kernel-ocd3: no SIGBUS, but the map fell back (`not on whole pages`); kernel-ocd4 aligns
+the buffers by their physical address and logs the region's addresses (built, not booted).
+`runtime/bridges/camera/README.md`, "A zoom change ahead of the requests in flight"; `drivers/camera/README.md`, "The
+frame buffers' map".
+
+**The lens switch's A/B from the session config (2026-12-11; host-tested, built as `out/runtime-post5`, not booted).**
+zm119 confirmed the S25 Ultra's HAL offers no `CONTROL_SETTINGS_OVERRIDE` ZOOM (`a zoom change waits behind the
+requests in flight`, 8 in flight). `camera-zoom-ramp=N`, `camera-inflight=N` and `camera-vendor-set=0xID:T:V,...` are
+session-config keys now (`oneios-tool phone conf set`, no rebuild); zm123 booted `camera-inflight=3`: the HAL fell to
+20.9-22.1 fps with 73-75 waits over 50 ms every 10 s, so that cap stays unset on the S25 Ultra; the helper lists the HAL template's own values of
+the lens switch's vendor sections at each open. The provider's vendor tags came without names in zm119;
+`oneios-tool phone camera tags` names them from cameraserver, and `phone camera watch` shows what Samsung's Camera app
+sends across a lens switch (both in One UI, read only). `runtime/bridges/camera/README.md`, same section.
+
+**Samsung's own lens switch (2026-12-11, `camera-zoom-style=samsung|samsung-client`, off by default; host-tested,
+built as `out/runtime-post6`, not booted).** Samsung's Camera app (its APK and zm122's logcat in One UI) tells the
+HAL of a lens tap before it zooms. `samsung.android.control.zoomJumpTargetRatio` with `transientAction` 1 makes the
+HAL start the target lens at the first request, 22-24 ms after the tap, while the zoom is still 1x (`[SAT_DBG] ... A:
+[0:1:1:0]`). It then ramps `samsung.android.scaler.zoomRatio` frame by frame (1x to 3x in 367 ms), so the lens is
+streaming before the threshold. Ours sent one `CONTROL_ZOOM_RATIO` jump and waited 194-600 ms for the lens. The switch
+sends the zoom the same way (and with `samsung-client`, the session values `shootingMode` 1 and `cameraClient` 0).
+`oneios-tool phone camera sat` reads the HAL's lines that prove it. `runtime/bridges/camera/README.md`, "Samsung's own
+lens switch".
+
+**Frames scaled on the host to the guest's pool (2026-12-11, `ONEIOS_CAMERA_SCALE=1`, off by default; host-tested,
+built as `out/runtime-post3`, not booted).** With the switch on, the camera helper delivers a size the camera lacks
+that the guest asks (the plug-in's 2304x1650 preview pool from the camera's 1920x1440): the centre of the picture at that
+aspect, scaled in the conversion's one pass (3.5 ms a frame on the build PC), so the guest's hub can copy instead of
+scaling (3.6-9.4 ms a frame in zm115). The plug-in's half (asking that size, skipping its scaler) is not done yet.
+`runtime/bridges/camera/README.md`, "Frames scaled on the host to the guest's pool".
 
 **The 2026-11-22 sessions (main 203a9e7, kernel with 0082; iOS's own log `out/session-logs/2026-11-22/s7-ioslog`):
 the plug-in route works up to the device; CMCapture then had no model name.** In order: the kernel published
@@ -3926,6 +4142,83 @@ range {-64, 0}` (`ioslog health`: `audio ... started 1, webcam 0`); in xnuhost's
 above 0 after a haptic; the kernel's `oneios-cmcapture-model: ... stage 5, status 0`; and for the camera the back stream
 still opens (`ONEIOS CAMERA: ... streams asked for`, the `camera#0` count on the `virtio: 60 s` line).
 
+### The webcam key in audiomxd: V54AP for the cameras, false for VirtualAudio (hosted 0135, 2026-12-10; phone-booted, cam9)
+
+**Booted 2026-12-10 00:49 (S25 Ultra, `out/session-logs/cam9`):** xnuhost `camera: unique-model V54AP (camera-model=,
+the host row's) ...` and `OneiOS avgestalt-inject: audiomxd gets DYLD_INSERT_LIBRARIES=...`; iOS `OneiOSAVGestalt:
+audiomxd: webcam key AVGQ3J3FEVOOCNOKKTK3XQPUQ47DYY answered NO (AVGestalt's table: YES)`, `Ending Deferred
+Initialization`, `VA Init Status: 0` (sound kept); the Camera app added `[Back Camera]` as its input. The back camera's
+open then hung in Samsung's provider, left hung by the previous session (`runtime/bridges/camera/README.md`, "A hung
+provider").
+
+**The fault (S25 Ultra, 2026-12-09):** with `OneiOSAP` the Camera app had no rear camera (wide, ultra-wide, tele) and
+none of their modes: every AVGestalt camera answer is false for a name in no row (section 7, "S25 Ultra: the per-frame
+asserts", and `userland/camera/README.md`, "No back camera in the Camera app"). `camera-model=V54AP` gives the Camera
+app V54's answers and stops all audio (above).
+
+**Cause, traced in 24B156 [F, read in `out/ios27-cache-24B156` and the phone image's
+`/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio`]:**
+- `AVGestaltGetBoolAnswer` (AVFCapture, 0x1adcbd2a8) is `[_sAVGestaltBoolDataBase objectForKey:key]` after the
+  `avgestalt_buildDataBase` once-block, which fills the table per process from `AVGestaltGetDeviceFeatures(
+  FigCaptureGetModelSpecificName())`: nothing is cached across processes.
+- VirtualAudio.plugin is outside the shared cache. It imports `AVFoundation/_AVGestaltGetBoolAnswer` (its GOT 0x76c900,
+  stub 0x575164) and asks it only one key, `AVFoundation/_AVGQ3J3FEVOOCNOKKTK3XQPUQ47DYY` (GOT 0x76dcd0), at two
+  call sites (0x16def0 in the routing settings' setup, 0x4b08f0 in `New_VirtualAudio_PlugIn`'s path). Its other
+  camera checks go by MobileGestalt directly (`MGGetBoolAnswer`, `MGGetProductType`).
+- Why the webcam subport has no DSP list: VirtualAudio's input processing is off when its preference
+  `com.apple.audio.virtualaudio` `DisableInputProcessing` (else `DisableAudioProcessing`) is set (0x2a7dbc, 0x2a7ca8)
+  **or** the product id of 0x17098 is 0xc4 or 0xc5; this guest logs `Input processing disabled` with neither
+  preference written, so it is the product (iPhone18,2). Turning input processing on is therefore not a setting
+  (candidate (c) dropped); the webcam DSP list is built only on that path.
+- So the smallest fix is in audiomxd alone: the webcam key false for VirtualAudio, every other answer V54's.
+
+**Fix:**
+- `userland/camera/OneiOSAVGestalt.c` -> `liboneios-avgestalt.dylib`: a `__interpose` of `AVGestaltGetBoolAnswer`
+  (linked against AVFoundation, as VirtualAudio is, so the tuple names the same function). That key: false, and one
+  iOS-log line the first time; any other key: AVFCapture's answer. dyld applies an inserted library's interposing to
+  later `dlopen`ed images (VirtualAudio, loaded by the HAL), but not to calls inside the shared cache (direct branches),
+  so nothing else in audiomxd changes. Built and signed by `oneios-tool build guest camera` beside the capture plug-in
+  (identifier `com.oneios.avgestalt`, `cdhashes.txt` second line) and packed as `addons/liboneios-avgestalt.dylib` in
+  the camera's and the guest's boot addon (0031 shows it at `/System/Library/Extensions/`).
+- Hosted 0135 (`kernel/patches/oneios-hosted/README.md`, "0135"): with `oneios-avgestalt-audio=1` (default 0) an exec
+  whose leaf is `audiomxd` gets `DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-avgestalt.dylib`,
+  get-task-allow and no `CS_RESTRICT`, as 0124 does for its daemons, while the dylib is there.
+- xnuhost: `camera-model=` is a host-row default now, and the S25 Ultra's row (`galaxy-s25-ultra`) gives `V54AP`.
+  `config::camera_model_audio`, at the device tree: a name other than the default (`ONEIOSV54AP`) adds `oneios-avgestalt-audio=1` when
+  the kernel collection has 0135 (its token `oneios-avgestalt-audio`) and the boot addon has
+  `addons/liboneios-avgestalt.dylib`; without either, the row's name goes back to the default `ONEIOSV54AP` (a phone row never stops
+  the sound), and a name the owner gave (`--set`, the session config) is kept with an error line. An
+  `oneios-avgestalt-audio=` already in the boot arguments is kept (`=0` for an A/B without the shim). The S24 Ultra and
+  every other row keep the default (`ONEIOSV54AP`, `OneiOSAP` until 2026-12-10); nothing is injected there.
+- Off: `oneios-tool phone conf set camera-model=ONEIOSV54AP` (the rollback: the default, no insert), or
+  `boot-args-add=oneios-avgestalt-audio=0` (V54AP without the shim: no sound). A change of the name makes
+  MobileGestalt's cache again once (hosted 0084's identity), as before.
+
+**Tested (2026-12-10):** `cargo test -p xnuhost` (319; `camera_model_audio` every case, the S25 Ultra row's V54AP and
+the command line over it), `cargo test -p onebridges host`, `cargo test -p oneios-ios -p oneios-tool` (the camera
+folder's shim under `addons/`, an unsigned one refused), `kernel/tests/host.sh` (0135's gate, default, scoping and
+classifier), `.github/scripts/check-invariants.sh`. Built on the Mac: the kernel with 0134 and 0135 (`oneios-tool
+build kernel --profile 24B156`, Xcode 27.2: `xnu.macho` `56f272d9…`, prelinked `kernel.kc` `26f71c33…`, stubs 666
+good / 0 bad, audit 0 failures; the token `oneios-avgestalt-audio` and the `OneiOS avgestalt-inject:` line are in the
+collection), and `oneios-tool build guest camera --build 24B156` (`liboneios-avgestalt.dylib` CDHash `10d4833d…`,
+arm64e, 4 KiB pages, `macho-check` PASS, `__AUTH_CONST,__interpose`: our function over
+`AVFoundation/_AVGestaltGetBoolAnswer`; `H9ISP.gpuaddon` 2 files, 2 CDHashes). [U] whether loading AVFoundation into
+audiomxd before its `main` (the insert's dependency; VirtualAudio loads it later anyway) changes its start: `Ending
+Deferred Initialization` answers it. [U] whether CMCaptureGestalt's V54 answers in cameracaptured need anything the
+plug-in lacks (the v0.1.16 boot with V54AP stopped before a frame for other reasons). Not booted.
+
+**The phone's proof (S25 Ultra, the new kernel, runtime and camera addon):** `xnuhost.log`: `camera: unique-model V54AP
+(camera-model=, the host row's): CMCapture's tables in V54, AVGestalt answers its table's; audiomxd's webcam key answers
+false (oneios-avgestalt-audio=1, hosted 0135's liboneios-avgestalt.dylib)`, `oneios-avgestalt-audio=1` in the
+`placed: ... boot-args` line, and the kernel's `OneiOS avgestalt-inject: audiomxd gets
+DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-avgestalt.dylib`. iOS's log (`phone pull-log`):
+`OneiOSAVGestalt: loaded in audiomxd`, `OneiOSAVGestalt: audiomxd: webcam key AVGQ3J3FEVOOCNOKKTK3XQPUQ47DYY answered
+NO (AVGestalt's table: YES)` (YES proves the V54 row is found), no `Creating subport config for webcam recording`,
+`Ending Deferred Initialization`, `VA Init Status: 0` (`ioslog health`: `audio ... started 1, webcam 0`), sound and
+haptics as in the proof above; in the Camera app the lens buttons (0.5x, 1x, the telephotos) and Photo/Portrait, and no
+`Attempted to change to mode Photo with an unsupported device`. Without the kernel or the addon: `camera: unique-model
+OneiOSAP (camera-model=, the host row's): ... AVGestalt has no entry: the host row's camera-model= taken back, ...`.
+
 ### The phone [F]
 
 - Sensors (module files in
@@ -4000,7 +4293,11 @@ with no error.
   are accepted and ignored.
 - **A frame**: NV12, at most 1920x1080, 4:2:0 BT.601 full range (iOS's `420f`), a sequence number that rises by one
   per frame the camera made, the sensor's time, the camera's role and how it is turned. Copies: gralloc buffer ->
-  ring (conversion), ring -> guest buffer, guest buffer -> reader (read()), reader -> IOSurface.
+  ring (conversion), ring -> guest buffer, guest buffer -> reader (read()), reader -> IOSurface. Since 2026-12-11 each
+  frame also carries the HAL's capture result (ISO and boost, exposure time, f-number, focal length, AE, AF and AWB
+  states, white balance gains; since 2026-12-12 the zoom ratio the frame shows and its physical camera) after its
+  picture, versioned on both wires (`OC_FRAME_META`, `ONEIOS_CAMERA_META`;
+  `drivers/camera/README.md` "The frame's capture result"; host-tested, not booted).
 - **What iOS needs** [F the 24A446 cache for the loader; F iOSPlus10 `docs/laurel_sprout/camera.md` section 3 for the
   rest]: Apple's ISP firmware protocol cannot be served by another camera, so the IOKit side is only a name:
   `AppleH9CamIn`, which CMCapture's probe matches and for which it loads `H9ISP.mediacapture` from
@@ -4023,7 +4320,7 @@ Values are the iPhone18,2's (`out/kernel-inputs/24A446/devicetree.bin`, `xnuload
 | `/arm-io/isp` `camera-rear` | u32 1 | a back camera is listed (wide, ultra-wide or a telephoto) | `rear-facing-camera`; `still-camera` (Camera.app's `SBAppTags`) |
 | `/arm-io/isp` `camera-front` | u32 1 | the front camera is listed | `front-facing-camera`; `still-camera` |
 | `/product/camera` | empty node | either | `video-camera` (presence) |
-| `/product` `unique-model` | "ONEIOSV54AP" since 2026-12-10 (`camera-model=`; "V54AP" 2026-11-22 to 2026-11-23, "OneiOSAP" 2026-11-23 to 2026-12-10) | either; `camera-model=` wins over an identity tree's own | `HWModelDescriptionForCamera`: CMCapture's model folder `ONEIOSV54`, hosted 0088's link to `V54` (the model name stopped all audio, above; the 24B156 CommCenter parse, "The model name and CommCenter") |
+| `/product` `unique-model` | "ONEIOSV54AP" since 2026-12-10 (`camera-model=`; "V54AP" 2026-11-22 to 2026-11-23, "OneiOSAP" 2026-11-23 to 2026-12-10; "V54AP" on the S25 Ultra's host row from 2026-12-10 with hosted 0135's audiomxd shim) | either; `camera-model=` wins over an identity tree's own | `HWModelDescriptionForCamera`: CMCapture's model folder `ONEIOSV54`, hosted 0088's link to `V54` (the model name stopped all audio, above; the 24B156 CommCenter parse, "The model name and CommCenter") |
 
 Left out on purpose: `/arm-io/isp`'s other properties (`compatible "isp,isp-generic-ex|isp,s5l8960x"`, `reg`, the
 exclave services: no driver may match the node); `/product/camera`'s feature flags (the iPhone's has about 80: `flash`,
@@ -4324,11 +4621,726 @@ single remaining graph-build blocker (188/188 failures):
   restarted at the return; its name is not known yet (`getprop | grep -i 'init.svc.*camera'` on the phone).
 - Stills above 1920x1080, exposure/focus/zoom/flash from iOS, two cameras at once: not done.
 
+
+### S25 Ultra: the first live picture (2026-12-09; phone-booted)
+
+Two fixes brought the first live preview in iOS's Camera app on the S25 Ultra (SM-S938B, `24B156`): the plug-in now
+reports per-output colour properties the way CMCapture checks them (the StillImage output's 15630 loop is gone,
+`userland/camera/README.md`, 2026-12-09), and the HAL back end registers a stand-in
+`android.frameworks.sensorservice.ISensorManager/default` when system_server is stopped, since Samsung's provider
+otherwise waits for it for ever and gives no frame (`runtime/bridges/camera/README.md`, "In a session on the S25
+Ultra"). Proof lines are in those two files. Left: per-frame asserts in cameracaptured (`cfISPMotionData`,
+`targetFNumber != 0`, `supportedScalingConfiguration`, about 30 a second each), the photo and video paths, the back
+cameras in the Camera app, and the Metal plug-in's SoftISP functions (`EntryNotFound`).
+
+Later the same night (`out/session-logs/cam5`, `cam6`; camera plug-in 12747c11, Metal plug-in 9804ee4c plus the
+3-component function constants): the per-frame asserts and SoftISP's Metal refusals are gone (`cfISPMotionData`,
+`targetFNumber`, `supportedScalingConfiguration`, `err=-73633`, `texture cache`, `function is nil`: 0 lines each),
+the plug-in says `frame metadata for format N`, `scaler: no M2M capabilities ... 16 answered` and `still: the still
+image coordinator's transitions are said (4 of 4 FigStateMachine calls wrapped)`, and the live preview still runs
+(`camera: on: 1920x1080 at 30 fps`). The shutter still gives no photo (the Photonic engine's resource coordinator
+fails). With the Metal functions made, cameracaptured hits its stock 150 MB inactive jetsam limit and is killed every
+~14 s; `daemons.toml` raises it to 768 MB for new images (docs/userland.md).
+
+### S25 Ultra: the per-frame asserts, the photo and the back camera (2026-12-09; built and host-tested, not booted)
+
+From the `cam4` boot (`out/session-logs/cam4`): cameracaptured spent 28-68% of a CPU logging four asserts a frame,
+all for frame metadata a real ISP attaches. The plug-in now attaches it on every frame (`QuadraBinningFactor`, the
+sensor rects, `OpticalCenter`, `CurrentFocusPosition`, the focal lengths, `TargetFNumber`, `AESignals`,
+`ExposureMode` and a 48-byte `ISPMotionData`), and answers 16 for `+[FigM2MController maxUpscale]`/`maxDownscale`
+when CMImaging found no M2M scaler (0 x 0), which `BWPixelTransferNode` asserted on (`supportedScalingConfiguration`).
+`pixelSum.c:418` stays: the graph's 884-pixel-wide preview buffer, not the plug-in's. The photo stops in the still
+image coordinator after `captureStillImageNowWithSettings:` (the Photonic engine's resource coordinator failed after
+the SoftISP Metal failures); a lasting `still: A -> B` log of its state machine now shows where. The Camera app finds
+no back camera because AVFCapture's AVGestalt answers every camera question false for the model `OneiOSAP` (in none of
+its 41 rows): xnuhost's `camera-model=`, not the plug-in (since 2026-12-10 the S25 Ultra's row gives `V54AP` with
+audiomxd's AVGestalt shim: "The webcam key in audiomxd" above). Details, the CMCapture keys and the proof lines:
+`userland/camera/README.md`, "2026-12-09, later".
+
+### The zoom ratio from iOS to the HAL (2026-12-10; host-tested and built, not booted)
+
+The torch's path carries a zoom ratio too, so the phone's logical rear camera (S25 Ultra camera 0,
+`CAM_AUTO_NORMAL_UW_W_T_MCX`: 0.6x ultra-wide, 1x wide, 3x and 5x teles) switches lenses itself while one host
+stream runs. The plug-in calls `oneios_camera_reader_set_zoom` or `oneios_camera_control_transient(ONEIOS_CAMERA_ZOOM,
+...)` (`userland/camera/README.md`, "Zoom: the reader's API"); the kernel checks `ONEIOS_CAMERA_ZOOM = 8` (role, ratio
+x1000 in 100..100000) and sends `OC_CMD_ZOOM = 5` at once, with or without a stream (`drivers/camera/README.md`,
+"Zoom"); xnuhost passes it to the helper (`Kind::Zoom`), whose core keeps the last ratio per role and gives it to a
+running stream of that role and to every start of it. The HAL back end clamps it to the camera's
+`CONTROL_ZOOM_RATIO_RANGE` and puts `CONTROL_ZOOM_RATIO` into the repeating request's settings (no restart), and into
+the template at the open. Lines: `hal: camera 0 zoom 3.00 (range 0.60-100.00)` (at most one a second),
+`hal: camera 0 zoom 3.00 at the open (range ...)`; `runtime/bridges/camera/README.md`, "Zoom from iOS". The guest's
+camera list does not carry the range (no room in `struct oc_camera`). Phone check still to do: `camctl --backend hal
+--zoom 3 capture`, then a pinch in the Camera app with `oneios-tool phone log --grep zoom`.
+
+### A multi-camera session: the camera that does not run gives black frames (tg1, 2026-12-12; camera-lens65 booted tg2; camera-lens66 host-tested, not booted)
+
+Telegram's round video message builds an `AVCaptureMultiCamSession` of the back and the front camera (AVFoundation
+says multi-cam is supported for the model V54AP, a per-process table we do not change inside apps). The phone runs
+one camera at a time: the front's Start closed the back's stream, which then gave no frame, the session's
+configuration never became live, and `startRunning` timed out after 9 s (`Timed out waiting for session to start`);
+the recording started and stopped in the same instant (`encoder: session 4: H.264 400x400 ... closed after 0.0 s`).
+Since camera-lens65 the front keeps or takes the one camera in such a session and the other camera's streams go on
+as dark streams: black frames with real frame metadata at the running camera's times (the first 4, then one in
+15, the first at once since camera-lens66), until their graph stops them or the camera is free for them. Rollback
+`oneios-camera-multicam-dark=0`. Booted tg2 (camera-lens65): the session started (`DidStartRunning` 3.7 s after
+`startRunning`, no timeout), but Telegram's recorder began 6.9 s after the finger, 0.65 s before it left, and the
+message was dropped as too short. Booted tg3: a 15 s hold recorded and sent the round video; Telegram's flip inside
+the recorder showed black, because in its dual camera mode the flip changes nothing in the session (it only takes the
+other data output's frames) and the back is the dark stream. Two cameras at once (the back's real picture beside the
+front's) are still not done. With iOS's Low Power Mode on, Telegram uses one camera and flips by restarting the
+session with the back's virtual camera (not tried on the phone). Details, the start's time table, lines and the
+phone checks: `userland/camera/README.md` "tg3", "tg2" and "tg1: a multi-camera session".
+
+### Two cameras at once: the front runs beside the back in a multi-camera session (2026-12-12; booted as dual1)
+
+The S25 Ultra's HAL lists the front camera with the back logical camera as a pair it runs at once (`dumpsys
+media.camera`: `Concurrent ID combinations: { 1 0 } { 3 0 }`). On its host row (`ONEIOS_CAMERA_SECOND=1`, the boot
+word `oneios-camera-second=1`; `camera-second=0` is the rollback; every other phone: off, the dark stream above) a
+multi-camera session gets real frames of both: a second camera helper process runs the front (capped at 1920x1440 and
+30 fps, refused beside a stream above 2560x1440 or 30 fps), the `oneios,camera` device puts its frames on the one
+frame queue with their camera in each header (`OC_CMD_START2`/`STOP2`), the kernel's reads never pass a frame over
+for one of the other camera (`ONEIOS_CAMERA_SECOND`), and the plug-in's hub, which runs the back camera with its
+lenses, zoom and photographs as with one camera, gives the front's frames to the front's streams as it reads them. A
+second camera that is refused or gives no frame for 2.5 s falls back to the dark stream for that session. Details:
+`userland/camera/README.md` "Two cameras at once", `drivers/camera/README.md`, `runtime/bridges/camera/README.md`.
+Built: runtime `out/rt-dual1`, kernel `out/kernel-dual1` (sha256 `b4a876b4a8270bb1`), addon `out/addon-dual1`
+(camera-lens67).
+
+**camera-zoom1 (2026-12-13; built, not booted).** perf1's Instagram story zoomed by a held finger near 3x twitched
+(+6.6% / -8.1% of the field of view every 30-40 ms): each `ZoomFactor` Instagram set at a step of the finger sent the
+HAL the lens's own field (1.00x) between the iOS zoom's placed 3.05-3.58x, so the HAL's smooth zoom restarted from 1x
+every 3-4 frames and the placement flipped. While iOS's zoom is placed, those sends are left out; the placing has a
+0.92 hysteresis and a 500 ms dwell. `userland/camera/README.md` "camera-zoom1"; addon `out/addon-zoom1`.
+
+**camera-zoom2 (2026-12-13; built, not booted).** perf2 (camera-zoom1 booted) still flipped at story D's zoom
+reversal, and no `ZoomFactor` send did it. In low light the HAL moved the placed 3.12x from the telephoto to the wide
+on its own, and the hold's end then dropped the picture 7% in two frames. Separately, iOS's crop stepped every other
+frame while our guess stepped every frame, so every other frame was placed a step (2.2%) ahead. Now a hold's end
+eases over 400 ms (`oneios-camera-hold-end-ease=0`: as before), and a crop iOS steps on a two-frame beat is guessed
+on that beat. `userland/camera/README.md` "camera-zoom2"; addon `out/addon-zoom2` (on `out/addon-ig5`).
+
+**camera-zoom3 (2026-12-13; built, not booted).** In ig5's story 2, iOS's crop stepped every third frame. The guess now
+follows a beat of two to four frames read from the ring (`OCF_IOS_STAIR_MAX`). `userland/camera/README.md`
+"camera-zoom3"; addon `out/addon-ig6` (on `out/addon-perf4`).
+
+**camera-zoom4 (2026-12-13; built, not booted).** In all1's story 2 one frame was 7.0% larger than the one before and
+the next 7.9% smaller (8967/9018 ms). That frame was in the HAL's own zoom ramp on the wide, before its cut to the 3x
+camera, where the frames' results said 1.37, 1.40, 1.52, 1.56: one picture was not at the zoom its result said. It was
+not the hold's end, the cut, or the crop guess. While the HAL's zoom moves, each frame's picture is now matched small
+against the frame before's, and a picture 2.5-15% off its result's zoom is placed at the zoom it shows
+(`oneios-camera-own-check=0`: as the result says). camera-zoom5 runs that check, and the cut's match, as jobs of the
+scaler's helpers: no single-threaded per-frame work. `userland/camera/README.md` "camera-zoom4" and "camera-zoom5";
+addon `out/addon-zoom5` (on `out/addon-ig8`).
+
+**camera-zoom6 (2026-12-13; built, not booted).** blob0 (addon-zoom5) showed one frame +7.3-8.5% then back in all three
+video stories, and trap2 (addon-ig8, without zoom4 and zoom5) showed the same in its first story. So it was not a
+zoom4/5 regression. It is the HAL's cut from the wide to its 3x camera, and all1's story 2 was the same event (zoom4's
+reading of it, "not the cut", was wrong). The new camera's second frame showed a picture 8% off the field its result
+said. zoom4's check starts over at a camera change and skipped it. The first 8 master frames after a cut are now each
+matched, as shown, against the frame before (the cut's own thumbnails, on the scaler's helpers). A frame 2.5-15% off
+is made again at the scale its picture shows (`oneios-camera-cut-follow=0`: as placed). `userland/camera/README.md`
+"camera-zoom6"; addon `out/addon-zoom6` (on `out/addon-ig8`).
+
+**dual1 booted it (2026-12-12, S25 Ultra; `out/session-logs/dual1/xnuhost.log`, the whole iOS log
+`out/session-logs/dual1-live/ioslog.txt`).** A 46 s Telegram video message was recorded and sent with both cameras
+running: `camera: second camera on: 1920x1440 at 30 fps`, `hub (camera 1): the second camera 2's first frame:
+1920x1440, 1461 ms after it was asked`, the flip in the recorder showed the back camera's real picture, and at the end
+`stream Front Ultra Wide Camera: stopped (a stream of the second camera: 1112 frames, 1050 pictures given)`. What the
+boot showed beside that:
+
+- **The front's picture was near black and without colour: the room, not the path.** Each camera's frames carry
+  their own capture result. The front's said `ISO 2901 (sensitivity 2901 x boost 100%), 33.2 ms, f/2.2` on every
+  frame, `AE converged`: the most its AE gives at 30 fps. The back beside it was at ISO 3016-4074, 30 ms, f/1.7. tg3,
+  an hour before with the room's lamp on, had the front at the same ISO 2901 and 33.2 ms with a well exposed picture
+  and white balance gains R 1.54 B 2.62 (a warm lamp); dual1's gains are R 1.83 B 1.73 on the front and R 1.97 B 1.75
+  on the back (no lamp: the screens' light). The front's frames go through the same scaler as with one camera
+  (`PrimaryScaler: window 1080x1440 at 420,0 of the 1920x1440 frame into 1080x1440`, '420v'). To check: the same
+  session with the light on; the front's `the host's exposure:` line then says less than ISO 2901 or the picture is
+  as tg3's.
+- **The pinch zoomed, and Telegram took the zoom back.** Telegram's round video recorder sets the zoom while the
+  fingers move and ramps it to 1.0 when a pinch longer than 0.5 s ends (`VideoMessageCameraScreen.handlePinch`:
+  `setZoomDelta`, then `rampZoom(1.0, rate: 8.0)`). Both pinches reached the HAL: `lens: zoom 1.38x of the wide (Back
+  Camera 1.38, ZoomFactor)`, `2.00x`, then `1.25x`, `4.98x`; `oneios-camera: hal: camera 0 zoom 2.00`, `zoom 2.89`
+  (the lens guard's cap), and after each `the HAL's picture (1.00x of the wide) whole`. A screenshot after the pinch
+  shows 1.0x by Telegram's design; a zoom is seen only in a screenshot or a recording taken during the pinch.
+- **About 20 frames a second from each camera: the guest and the host had no CPU left, not the frame buffers.**
+  `oneios-cpu: 10 s: ... (all 767-787%)` of 800 (kernel_task 146-232%, cameracaptured 129-181%, Telegram 132-173%,
+  backboardd 127-149%), `thermal: 30 s: host CPU 774% of 800`, `oneios-mem: free 26 MiB ... compressor 582 MiB holding
+  1747 MiB`. The hub's own work is small (`its threads' time in the rows 12.6 ms a frame, 26.5% of a CPU`); its reads
+  waited 29 ms a frame and its gaps were threads not run (`a gap of 440 ms ... 421 ms outside them; the hub's CPU time
+  meanwhile 23.9 ms`). The host's `made while it had no buffer posted` counts the frames made during those gaps. With
+  one camera the same recording ran at 24-28 frames a second and 558-725% (tg3). Not changed. What would help is less
+  work in the session as a whole; in the camera path only the hand-out of the two cameras on two threads (a held
+  frame buffer for each camera in the kernel node) is left, and it gives no CPU back.
+- **The pulled iOS log had no camera line.** `phone pull-log` beside the open session read the store's newest
+  checkpoint, which had no line without a subsystem (none of the kernel's, none of the plug-in's `ONEIOS CAMERA`
+  lines); the live stream had them, most in the rotated `session/ioslog.log.1`. `phone pull-log DIR --live` now takes
+  the rotated file first (`c5beac2c`).
+
+### Lens switches and the Photo to Video switch (2026-12-11; camera-lens1 booted zm95, camera-lens2 booted zm97, camera-lens3 booted zm98 and zm99, camera-lens4 host-tested and built, not booted; camera-lens5 built, not booted)
+
+After a lens switch the preview lagged while the new lens's preview pool was made, wired and touched on the plug-in's
+hub thread (zm66's 4x switch: 9 new 5.5 MiB buffers, a 112.9 ms frame, 397 page faults a frame). The plug-in now makes
+and wires the other lenses' preview buffers ahead on one serial maker queue, within each pool's bound, at most 48 MiB
+a lens, and only while the guest keeps 256 MiB free; the same queue makes the Live Photo reserve (now only for a graph
+whose own staging node compresses) and the photograph's early buffers (now stopped when the guest is short of memory).
+Each switch is measured by the lasting line `hub (camera N): lens switch to CAMERA: ...`. On the host, a start that
+picks the same HAL session (iOS's Photo to Video switch: 1920x1440 at 30 fps with the 4080x3060 still both times)
+keeps the stream instead of closing and opening the camera (about 0.5 s, and zm91 lost the zoom). Rollbacks:
+`boot-args-add=oneios-camera-lens-warm=0`, `ONEIOS_CAMERA_RESTART=always` (`docs/switches.md`). Details and proof
+lines: `userland/camera/README.md`, "Lens switches", and `runtime/bridges/camera/README.md`, "The same session kept".
+Not fixed: the Live Photo's software JPEG, which still drains the preview pool in photo mode (100-301 drops a 10 s).
+
+zm95 booted it. The first frame came 45-117 ms after a switch, but frames were steady only after 1.3-2.7 s. The
+warm-up was refused (the guest at 48-103 MiB free), the new lens had no Live Photo reserve for 8 s, and the host still
+reopened the HAL, because the kernel's restart is a stop and a start. The first photograph on the 4x tele failed
+-17401, -12780: it had no StillImage record of its own and took '420f', which NRF's registration does not downsample.
+
+`camera-lens2` (not booted) changes four things:
+- A lens without its own record takes another lens's, else the format's size in 'xf20'.
+- The lenses' PrimaryScaler outputs of one shape share one pool and one reserve, so a switch makes no buffer.
+- The lenses share one photograph pool.
+- The helper holds a guest's stop back 500 ms, so the restart's start keeps the session.
+
+Rollbacks: `oneios-camera-lens-share=0`, `oneios-camera-still-size=format`, `ONEIOS_CAMERA_RESTART=always`
+(`userland/camera/README.md`, "zm95: camera-lens1 booted; ...").
+
+zm97 booted `camera-lens2`. Photographs on the 4x tele and at 1x worked. The switches still dropped 81-88 frames, with
+hand-outs of up to 224-259 ms. The host stayed at 30 fps through each switch: the HAL switches its sensor inside the
+same session, on a zoom request. In the guest, free memory was 14 MiB, and cameracaptured made about 230 MiB of GPU
+resources at each switch. The tele joined the group's pool only at its switch, so 12 buffers were made there.
+
+`camera-lens3` (not booted) changes four things:
+- The tele is merged into the group's pool ahead of the switch, and its buffers are made then.
+- The switch line runs until the preview is steady. It names the dropped frames' output, the parts of the worst
+  hand-out, the Metal allocations and the guest's free memory.
+- xnuhost adds a `frame: camera zoom:` line: the display's intervals around each zoom change.
+- The host helper counts the close's flush answers instead of logging them as errors.
+
+The owner's bar for a switch is no dropped frame. Reaching it also needs about 250 MiB more free in the guest at a
+switch, and the Live Photo's JPEG not holding preview buffers (`userland/camera/README.md`, "zm97: ...").
+
+zm98 and zm99 booted `camera-lens3`. Later switches had 0 dropped frames (zm99: steady 66-78 ms after the switch), but
+the first photo-mode switches dropped 133-234 frames: the group's preview pool was bounded at 9 a graph pool, and the
+wide and the ultra-wide share one, so three lenses had 18. Every movie's stop was held until the next graph change
+(-11818 "Recording Stopped" 63-74 s later; the file kept its video): the Audio Mix analysis node of the cinematic audio
+mode has no SoundAnalysis session here and never passed the Stop on. The front camera's movie had no video: its
+stabilization's setup fails -12780 (cause not found yet).
+
+`camera-lens4` (not booted) changes three things:
+- The group's preview pool is bounded at 9 for each lens it serves (27 for three), and the ultra-wide's buffers are
+  made ahead too.
+- A movie's cinematic audio mode is answered mono in cameracaptured, so no Audio Mix node holds the stop
+  (rollback `oneios-camera-cinematic-audio=1`).
+- Each lens answers an optical centre one physical pixel off the middle, which ends the
+  `widerOpticalCenterOffset` asserts (rollback `oneios-camera-optical-centre=0`).
+
+Not fixed: the front camera's movie (`userland/camera/README.md`, "zm98 and zm99: ..."). Its stabilizer fails because
+CMCapture sizes the front PrimaryScaler 1560x1560 with no `CropRect` for a 1080x1920 movie (traced there, static).
+`camera-lens5` (built, not booted) adds a lasting `config:` line per output (Width, Height, pixel format, `CropRect`,
+the format index and its sensor, front-end scaler and FES crop sizes), said when it changes.
+
+zm104 booted `camera-lens5` with the host short of memory. The first tele switch dropped 341 frames at the share's
+bound 27, the UW switch 78 at bound 33, and the 1x switches were steady only after 4.6-6.5 s. The share counted all three
+lenses and the group made three Live Photo reserves, about 780-900 MiB of preview surfaces and Metal converted images,
+though CMCapture streams only two lenses at once. `camera-lens6` (host-tested, not booted):
+- The group's one preview pool holds two lenses' buffers (18, or 22 at MinimumBufferCount 8), and the group has one
+  Live Photo reserve, claimed before it is made. Rollback: `oneios-camera-share-lenses=all` (`docs/switches.md`).
+- The black outside a placed 10-bit picture is written eight bytes at a time (zm99: 9.3 ms of a frame).
+- The switch line is split in two (iOS cut its memory part) and names the longest interval of the sensor's own times,
+  to tell the HAL's lens change from the guest's gap.
+
+Details and proof lines: `userland/camera/README.md`, "zm104: camera-lens5 booted; ...".
+
+zm106 booted `camera-lens6` (bound 18 seen). The wide and tele switches' longest gaps (107-152 ms) match the sensor's own
+interval: the HAL changes its physical sensor inside the session. The ultra-wide's 75.6 ms gap is the guest's. The first
+tele switch made 8 new preview buffers on the hub at 83 MiB free, and the telephoto made a second Live Photo reserve
+(7.4 s): it had no streaming outputs at 1x, so it was merged and claimed only at its switch. `camera-lens7`
+(host-tested, not booted):
+- The group's preview pool is made to its bound ahead, whatever lens raised it.
+- The reserve is claimed by the graph pool's shape.
+- The plug-in's `host_statistics64` call no longer logs a kernel error each time.
+- A third switch line lists the late frames with the sensor's own interval.
+
+Not changed: the converted images (Metal runtime work).
+Details: `userland/camera/README.md`, "zm106: camera-lens6 booted; ...".
+
+`camera-lens8` (host-tested, not booted) covers the HAL's camera change. For 1.5 s after a zoom that passes a camera, or
+a master change, the hub keeps a copy of each frame. When no frame comes 2 1/3 frame times after the last (1 1/3 in
+camera-lens8), it hands that copy out again with the next frame time and a capture ID of its own, at most 8 in a row.
+The preview keeps its cadence through the HAL's 107-152 ms gap, and iOS's zoom goes on over the last picture.
+Rollback: `oneios-camera-cover=0`. Details: `userland/camera/README.md`, "The HAL's lens change covered".
+
+zm110 booted camera-lens8. `camera-lens9` (host-tested, not booted) fixes what it showed:
+- The video graph streams the master alone, but the group's one preview pool held two lenses' buffers (22 of 9.7 MiB,
+  208 MiB wired). The share now holds the lenses CMCapture streams (photo 2, video 1: 11). Rollback
+  `oneios-camera-share-lenses=2`.
+- The tele switch's "8 new graph buffers" were the Live Photo reserve's 4 and a photograph's 4; the preview's pool
+  had its bound. The cost line now splits them by kind, and a reserve's buffer no longer counts as the pool's.
+- "10 of 13 made" was a pool already at its bound 22; the fill line now says so.
+- The cover's first copy came at 44 ms for the hub's own late reads (60-65 ms, the sensor at 23-33 ms); it now comes at
+  78 ms (2 1/3 frame times), past that jitter and inside the HAL's gap.
+Details: `userland/camera/README.md`, "zm110: camera-lens8 booted; ...".
+
+zm112 booted camera-lens9: the first tele switch dropped 235 frames: the group's one Live Photo reserve was made and
+wired inside its window (asked after the staging node's first 8 JPEGs, which came 36 s after the start), with the guest
+at 15 MiB free; its "8 the Live Photo reserve's" were that one reserve's 4 buffers counted by two outputs.
+`camera-lens11` (host-tested, not booted) asks the photo graph's reserve at the camera's start, never in a switch's
+window, and counts a reserve buffer once (`oneios-camera-live-reserve-early=0` the rollback). Details:
+`userland/camera/README.md`, "zm112: camera-lens9 booted; the Live Photo reserve ...".
+
+zm114 booted camera-lens11: the reserve at the start was made in 9678 ms in front of the photograph's buffers, whose
+23 s job then ran through the first ultra-wide and telephoto switches (182 and 555 frames dropped), and 2.9 s into the
+telephoto's the preview stopped for good (every frame dropped to the log's end, one thread of cameracaptured spinning,
+not named by any line). zm115 (the reserve after the JPEGs, the kernel's control-call fix, the GPU runtime's held
+imports fix) did not stop; its first telephoto switch dropped 276 frames with the guest at 1 MiB free, the four later
+switches 0, and one Live Photo's movie failed -11800 (no intermediate JPEG in the 23 s before the still: 4 encodes of
+6.5-17.9 s). `camera-lens12` (host-tested, not booted): the reserve after the 8 JPEGs again and never in a switch's
+window (`oneios-camera-live-reserve-early=1` for camera-lens11's), the JPEG lanes' copies asked at the photo graph's
+start on a user-initiated queue (`oneios-camera-jpeg-copies-early=0`), the lanes at default QoS
+(`oneios-camera-jpeg-qos=utility`), and the hub names cameracaptured's busiest threads when a 10 s window drops as
+many output frames as it read (`oneios-camera-stall-threads=0`). Details: `userland/camera/README.md`, "zm113-zm115:
+the reserve after the JPEGs again ...".
+
+**Live Photo off (2026-12-11, the owner's decision; `camera-lens14`, host-tested, not booted).** Boot argument
+`oneios-camera-live-photo=0`: the plug-in's format wrapper takes `IrisSupported` out of the Photo format CMCapture
+makes, so no client can enable Live Photo capture (`isLivePhotoCaptureSupported` NO; the Camera checks it and makes a
+still) and cameracaptured builds no staging node: no software JPEG of every preview frame, no lanes, copies or
+reserve, no movie pools. The Camera's LIVE button stays, without effect. The S25 Ultra's host row adds the word (a
+runtime built before that: set it in the session config; `oneios-camera-live-photo=1` there is the rollback); on
+every other row Live Photo is on as before.
+Details: `userland/camera/README.md`, "Live Photo off with `oneios-camera-live-photo=0`".
+
+**The master's picture alone in photo mode (2026-12-11, `docs/camera-redesign.md` B1; `camera-lens15`, host-tested, not
+booted).** A secondary lens of the back group (one host stream cut into the lenses) is given no frames on its
+streaming outputs in photo mode too (CMCapture asks the ultra-wide beside the wide; video mode already had none): the
+hub scales each frame once and the group's one preview pool holds one lens's buffers (9, not 18). Rollback
+`oneios-camera-secondaries=config`. `oneios-camera-ahead=0` (not the default) makes nothing ahead: the photograph's
+buffers at the shutter, no Live Photo reserve, the lanes' copies not wired; to boot after the GPU runtime's memory
+cut. The frame buffers' failed map (`0xe00002c2`) is the kernel's `rejecting attempt to extract from kernel_object`
+(the `KMA_KOBJECT` region described by kernel addresses); fixed in the driver (`drivers/camera/README.md`), the
+plug-in unchanged. Details: `userland/camera/README.md`, "The master's picture alone in photo mode ...".
+
+**A map that cannot be read (2026-12-11, zm119; built as `out/camera-lens16`, host-tested, not booted).** With the
+driver's physical-range map (kernel-ocd2) the map came back good and the first read of a picture's first byte was
+EXC_BAD_ACCESS `code=0x2` (`far page 0x0 managed=-1`): cameracaptured died at each of zm119's 16 camera starts, no
+preview. The access was the hub's first page touch (`ldrb`, in bounds); the kernel could not serve a read of the
+range it had mapped (the kernel's side, above and `drivers/camera/README.md`; `oneios-camera-map=0` is the copy
+again, zm120).
+The plug-in now reads a map's ends, and each picture's ends at a new offset of it, through the kernel first
+(`vm_read_overwrite`: an error, not a fault); a failed check unmaps the buffers and the copy is read, with
+`frame buffers mapped but not readable (0x.., the region's protection ...)` in the hub's pages line. Details:
+`userland/camera/README.md`, "A map that cannot be read no longer kills cameracaptured".
+
+**zm120 and zm121: what a lens switch shows (2026-12-11; the fixes built as `out/camera-lens17`, host-tested, not
+booted).** zm120 (`camera-lens15`, Live Photo off, map off) and zm121 (`camera-lens16`, `kernel-ocd3`,
+`runtime-post4`) booted: 12 lens switches, 0 frames dropped in 11 (54 in zm120's ultra-wide switch while recording, the
+guest's free memory 78 to 3 MiB). A switch is not yet smooth to the eye. The HAL takes 1.00-1.04 s to change lens with
+its one stream, and until then the new lens's frames are the old picture placed small with black around it (going
+wider) or a blurred crop (going narrower). The HAL gives no frame for 100-320 ms at its change and the cover handed out
+0 copies in 5 of 11 such gaps. Exposure and white balance step and settle over 1-2 s (the wide starts 1.3-1.9 stops
+dark after the telephoto). A photograph stops the displayed preview for 1565 ms (zm120) or 715 ms (zm121). zm121's
+mapped read was not exercised (`as a kernel address range (not on whole pages)`, the map refused, frames copied).
+`camera-lens17`: the photograph's buffers a pool is short of are made one a second while the compressor is quiet and
+the file-backed memory holds them (zm120 made 3 of 4 at the shutter in 140-821 ms each: the free count never held one
+above the 256 MiB headroom); the gap line's CPU time is read through `thread_info` (the thread clock stands still in
+the hosted kernel: `0.0 ms` in all 39 lines) and it says what the cover's sleeps ran over; the switch line splits the
+worst hand-out's scaling. The table of the switches and what is left by lane: `userland/camera/README.md`, "zm120 and
+zm121".
+
+**The look of a lens switch (2026-12-11; built as `out/camera-lens18`, host-tested, not booted).** A correction first:
+the 1.00-1.04 s above is the once-a-second limit of the plug-in's `lens:` line, not the HAL's time. The HAL's camera
+changed 0.4-0.7 s after the switch, at its 100-320 ms without a frame; the plug-in took the picture for the new field 4
+frames after its zoom, so going wider the old picture was shown small with black around it for 4 frames, then as if it
+were the wider lens's, and the wider camera's picture cut in 1.78 to 9 times wider. With `oneios-camera-lens-hold=1`
+(on the `galaxy-s25-ultra` row): each frame's field comes from the camera that made it (the frames' focal length, each
+camera's widest field learned); going wider the master's old picture is held at what iOS shows (no black, no shrink)
+until the wider camera's first frame, which starts at the held framing and eases to the one asked over 200 ms; and the
+first frames of another camera get a gain and chroma offsets that start at the last old frame's brightness and colour
+and go to none over 700 ms (`oneios-camera-lens-blend=0`: as they come). `userland/camera/README.md`, "The look of a
+lens switch".
+
+**What is shown eased at most 9% a frame (2026-12-12, zm134; camera-lens22 with runtime-post19, host-tested, not
+booted).** iOS jumps its own zoom at a lens button, so a zoom in showed the new zoom from the new master's first frame
+(1x -> 4.3x in one frame) and a zoom out the hold's 200 ms ease (2.07 times between two frames from 9x to 1x). The
+plug-in now eases what the master's frames show through every zoom change, at most 9% a frame from rest and back, never
+wider than the HAL's picture (`ocf_zoom_ease_step`; 1x -> 4.3x 19 frames, 633 ms at 30 fps). The host sends a zoom out
+to the HAL at once and a zoom in as a ramp 4 requests shorter than the ease, so the HAL's picture stays under it and the
+cut lands inside it. `oneios-camera-lens-ease=0`: camera-lens21's hold. `userland/camera/README.md`, "zm134".
+
+**A camera's widest field learned at the cut (2026-12-12, zm136-zm137; camera-lens23, host-tested, not booted).** The
+0.6x -> 4.3x lens button passes the wide (ultra-wide -> wide -> telephoto): with the ease at 9% a frame what is shown
+needs some 13 frames from 1x to 3x, longer than the HAL takes to bring up the wide, and only the wide gives a picture
+that wide in between. Its one forced step (1.20 in zm136, 1.31 in zm137) was the telephoto's widest field taken as
+4.30x (it had only been seen steady there) at the cut's 3.3x frames; the frame where the HAL changes its camera now
+teaches that camera's widest field. The switch lines' frame lists, cut at 512 bytes, follow in lines of their own, and a
+zoom past a lens edge that keeps iOS's master (4.3x -> 9x) is measured as a switch too. `userland/camera/README.md`,
+"zm136-zm137".
+
+**No black in a zoom out's ramp; a lens kept out for a near subject or low light (2026-12-12, zm141; camera-lens25
+with runtime-post23, host-tested, not booted).** In iOS's delayed zoom mode the preview crops each frame by the zoom
+its model computed D frames before (`BWZoomDelayBuffer`). The plug-in learns D, so the crops of the frames it places
+ahead are known, not guessed. Each guess also has a lower bound the placement keeps whole (zm141: black around the
+picture at 78-88% of the width before 8x -> 1x's cut). The camera helper's lens guard (`ONEIOS_CAMERA_LENS_GUARD`, the
+galaxy-s25-ultra row `3x:2.9:0.40:3.8,5x:4.9:0.80:4.0`; rollback `camera-lens-guard=0`) caps the HAL's ratio below the
+3x's or 5x's cut when the frame's focus distance is nearer than that lens's minimum focus, or the ISO it would need is
+over 3200. The plug-in crops the rest, as Samsung's Camera app does (zm141's cuts: parallax, blur and a darker
+picture on a plant at 0.27 m). zm142: capped at 3.2x, the HAL still started the 3x from Samsung's jump target, so
+runtime-post25 sends a capped zoom without it, caps under the lenses' own ratios (2.9x, 4.9x) and says each
+decision; zm143-zm172: the light rule kept the 3x and 5x out of every boot (the room: the wide at ISO 1700-3300 and 30
+ms, about 14 lux; the 3x would be at 0.35-0.62 of the wide's brightness at its ISO ceiling of 2089), which is what the
+guard is for; `LIGHT` 0 in an entry (runtime-post31, not booted) drops the light rule for that lens, and the
+ultra-wide's frames are no longer read as the wide's (`runtime/bridges/camera/README.md`, "zm143-zm172"); camera-lens26 keeps iOS's delay learned last through a ramp (zm142's 8x -> 1x: 63 crops guessed). zm143: the guard
+worked (the HAL at 2.90x at most); camera-lens27 learns the delay from crops up to 1.5% off the model's and bounds a
+known crop so the wide fills the screen until a late ultra wide comes (zm143: black at 84-97% for 4 frames). zm144:
+the plug-in took the guard's cap (the wide at 2.90x for 4.30x or 9.01x) for the HAL's upper limit and that limit's
+picture for the field asked, so the steady "4x" and "8x" were the HAL's 2.90x uncropped and 8x -> 1x began with a
+3.4 times step (the "flash"); camera-lens28 keeps the frame's own field at an upper limit and crops the rest (1.48 at
+4x, 3.11 at 8x). zm145: a direct 4x -> 0.5x placed one frame 2.1 times too tight. It counted 2 frames dropped in the
+hand-over as steps of iOS's ramp, but iOS's ramp steps only on frames it gets. camera-lens29 takes the drops off and gives the group's
+preview pool two lenses' buffers for 2 s after a master change. camera-lens30 makes what is shown follow iOS's own
+per-frame zoom (an iPhone's animation). It catches up at most 10% faster than iOS moves where the HAL's picture lags, and eases
+at 9% a frame only while iOS stands still (`oneios-camera-lens-follow=0`: the ease alone). `userland/camera/README.md`,
+"zm141" to "zm146" and "camera-lens30". zm146: every zoom out from the guarded wide began a frame too far on. A gap of
+56 ms with no frame, at the master change, was counted as a step of iOS's ramp. camera-lens31 counts the frames
+given to iOS (`oneios-camera-ios-sent=0`: by time). zm147: the handler's prediction of iOS's crop ran 1-3 frames
+ahead at a zoom out's start (8x -> 1x placed for 4.02 where iOS cropped 8.59: x1.5 in, x0.45 out). camera-lens32 keeps
+each prediction near the model's last zoom, at most 4 times its last steps and 5% a frame (`oneios-camera-predict-bound=0`:
+as predicted; "zm147"). camera-lens33 (zm148, zm149): at most 2 times the model's last steps, and the lower bound
+bounded too (the direct 4x -> 0.5x placed for 3.65 where iOS cropped 7.03). The model is used only while it is fed:
+video's handler calls without the applied zoom left the photo mode's 2.00, and the video's 4x showed the guarded wide
+shrunk on black. zm150: on the guarded wide (its picture 1.3 times wider than the crop) camera-lens34 keeps the
+prediction within one model step (the 8x -> 1x placed for 4.02 where iOS cropped 7.92 again), and gives the preview
+pool two lenses' bound during a photograph (`oneios-camera-share-still=0`: the master's alone; "zm150"). zm151: a zoom
+in of iOS's own the HAL's picture covers is shown at least 95% of the field asked (the direct 0.5x -> 8x had been a box
+at 0.18 on black; `oneios-camera-cover-in=0`: eased 9% a frame; camera-lens35, "zm151"). zm153: a zoom out on the
+guarded wide's steady picture is placed at most one iOS step a frame under iOS's last said crop (a frame after a gap had
+been 1.25 tighter; camera-lens36, "zm153"). camera-lens37: at a cut between the HAL's cameras the new one's picture is
+shifted to match the last frame before it (a 96x72 luma block match, +-8%) and eased out over 300 ms, inside the
+frame's field (`oneios-camera-cut-align=0`: none; "camera-lens37: the cut's alignment"). camera-lens38: the prediction
+is bounded with the delay learned 0 too (zm155's zoom outs from the guarded wide had placed for the handler's 4.02
+where iOS cropped 7.92; "zm155"). camera-lens39: the cut's match brings both frames to one field (zm156's wide pictures
+held whole against the ultra-wide's cropped 0.56-0.88), takes each thumbnail sample as its cell's mean and compares by
+correlation over +-12% of the width (zm156's 8 cuts matched none; "zm156"). camera-lens40: a skip of iOS's zoom ramp
+(zm157's 8x -> 1x: its crop 5.58 -> 3.66 in a frame) is spread over the frames after it, and a step past a ramp's in
+the way the ramp moved is no longer taken as a jump (it had eased from rest: a zoom in inside the zoom out;
+`oneios-camera-ramp-skip=0`: followed as it comes; camera-lens41: only with the lens hold, the S25 Ultra's row; "zm157");
+camera-lens43: the cut between two physical lenses made seamless (zm158's 0.5x -> 1x stepped x1.17 in scale, in contrast
+and in sharpness in one frame): the cut's match finds the new picture's scale too (0.8-1.2) and shows it at the old's,
+the new frames' luma matched in mean and spread (a gain and an offset, eased out over 500 ms), and the last frame before
+the cut dissolved over the new one's first, 70% eased to none over 180 ms (each with the lens hold;
+`oneios-camera-cut-scale=0`, `oneios-camera-lens-spread=0`, `oneios-camera-cut-dissolve=0`; host-tested, not booted;
+"zm158"); camera-lens44: a 1x -> 0.5x glides to the wide picture's edge by the cut, each frame placed for iOS's crop
+of the frame after it (zm160's hold: black around the picture at 0.90-0.92 of the screen, then a stop), and the
+dissolve lays only the old picture, feathered, at the first new frame's field, the cut's alignment held through it
+(zm160's ghosts; `oneios-camera-cut-glide=0`; host-tested, not booted; "zm160"); camera-lens45: the kept frame laid
+through the two frames' windows (zm162's doubled edges as the screen zoomed out after the cut) and the dissolve's time
+counted twice over a fast zoom (host-tested, not booted; "zm162"); camera-lens46: a zoom out never steps in (zm163:
+the screen crops each frame by its own crop): iOS's delay kept for a zoom out (2 frames) and a zoom in (0) apart, the
+gliding frames placed for their own crops to 1.05 times the picture's edge, and a said crop kept to its own frame
+(`oneios-camera-ios-delay-way=0`, `oneios-camera-cut-glide-next=1`; host-tested, not booted; "zm163");
+camera-lens47: iOS's delay kept by the way and the model's zoom (zm165: CMCapture changes it near a lens's switch-over,
+a zoom out's 2 frames then 1 or 3; camera-lens46 started each zoom out with the last one's 1, 10% in), and a zoom out
+past the HAL's picture glides from iOS's first step at one even pace whatever the distance (the 8x -> 0.5x no longer
+follows iOS's 12-20% steps, stands, then rushes) (`oneios-camera-ios-delay-zoom=0`, `oneios-camera-glide-room=1`;
+host-tested, not booted; "zm165");
+camera-lens48: iOS's crop of each frame is its model's zoom fudged (zm166: `BWZoomCommandHandler` maps [2, 8] onto
+[1.7754, 7.634] and leaves zooms under 2, so at 1x the wide crops 1.00, not 1.13, and a 1x -> 0.5x's first ramp step
+is iOS's own 12% in; the selector's fudged 1.775 took a 0.5x -> 1x for a zoom out, black at the cut): the fudge learned
+from the handler, the target unfudged for the guess, the guess fudged, and the screen moving only toward iOS's target,
+never back nor past it (`oneios-camera-ios-fudge=0`; host-tested, not booted; "zm166");
+camera-lens49: iOS's model zooms and the handler's prediction unfudged by the learned fudge, not one ratio (zm167: the
+fudge is continuous, [1, 2], [2, 8] and [8, 16] end to end, and the ratio of a frame 2 older put the model 1.6-3% off:
+crops placed 2-4% off iOS's, black at 0.96, the delay matched a frame off), and a glide's cut timed from the zoom's
+send (the 8x -> 1x's screen 1.375 times behind iOS at the cut, then 34% a frame) (`oneios-camera-glide-send=0`;
+host-tested, not booted; "zm167");
+camera-lens50: the photograph's EV- frame levelled to its EV0 frames at the bias's brightness (zm168-zm169: every
+photograph lost, NRF's fusion err -73367: its flicker check takes the rows at the metadata's square-root brightness ratio,
+2 at -2 EV, and the HAL's EV- frame of a brighter scene was 2.32-2.45 darker, the kept ones 2.16-2.31)
+(`oneios-camera-evm-level=0`; host-tested, not booted; "zm169: the photographs NRF gave up"); and video mode's lens switches
+placed from the handler's prediction, not a stale photo-mode guess (zm169: every video switch `0 predicted, 31 guessed`,
+the screen and the movie stepping 10-17% a frame; `oneios-camera-video-predict=0`; host-tested, not booted; "zm169:
+video mode's lens switches"); camera-lens51: in video mode a zoom out below 1x asks the HAL's wide for 1x first
+(`oneios-camera-wide-first=0`), a frame the handler predicts no ramp for keeps the last steps carried on
+(`oneios-camera-video-guess=0`), and a switch's every frame is traced with its sensor time (`oneios-camera-trace-all=0`;
+zm170; host-tested, not booted; "zm170: video mode's switches"); camera-lens52: video mode's frames take the zoom iOS applied
+(`updateAppliedZoomFactorForDelayedISPAppliedZoomFactor:` wrapped), its delay learned in video (`oneios-camera-video-applied=0`;
+host-tested, not booted; "Video mode's frames take the zoom iOS applied"); camera-lens54: a master switch's own frames
+traced (a crossing of the HAL's camera range no longer restarts the trace while the switch's window is open, and a master
+that flaps within 300 ms keeps one trace; each frame says its lens and its stream's ZoomFactor), and a flapping master's
+frame placed for its own lens, not given the other lens's window (zm172's 0.5x -> 8x: +183%, -183%; no switch;
+host-tested, not booted; "zm172: the switches to 8x traced");
+camera-lens55: the cut's match and cross-dissolve on video mode's 10-bit `x420` preview too (zm171-zm172: every video 0.5x -> 1x a hard cut, no `the cut from the HAL's camera` line in a video session; `oneios-camera-cut-align=0`, `oneios-camera-cut-dissolve=0`; host-tested, not booted; "zm172: video's 0.5x -> 1x cut");
+camera-lens56: the frames' times given to iOS at the sensor's pace, not when the guest read them (zm174: iOS's zoom ramp advances by them, the 0.5x -> 1x stepping +3.7% then +12.5% beside 20 and 40 ms intervals; `oneios-camera-sensor-pts=0`; host-tested, not booted; "zm174: the 0.5x -> 1x jump was in iOS's ramp");
+camera-lens57: in video mode the ultra-wide master's picture at the HAL's 0.60x limit (the lens is 0.563x) placed toward its true field over iOS's crop, whole at 0.5x and its own at the hand-over to the wide (zm175; the -6.4% frame it was made for was camera-lens58's, zm176; `oneios-camera-limit-place=0`; host-tested, not booted; "zm175: the one -6.4% frame");
+camera-lens58: a picture wider than its lens cropped to the lens's field within the 10% slack too (zm176: the HAL's ultra-wide zooms itself to 0.93x before its cut to the wide, that frame shown whole 7% wider: one frame -6.4%, the cut matched at x1.07 and its dissolve doubled; `oneios-camera-exact-crop=0`; host-tested, not booted; "zm176: the -6.4% frame");
+camera-lens59: the front's square Center Stage video formats (`1080p30` 1920x1920 and the others on `Video-FES-30`, `DynamicAspectRatioSupported`) given a square crop, not the portrait 1560x2496 one of the stream format they share (zm179: the Camera app's front video lookup, `cam_frontFacingFormatForVideoConfiguration:...useSquareFormat:`, found no format and the front movie stayed on the 4032x3024 photo format, the encoder's start failing -12904: no video track); and a back stream given back while it streams, then closed by the front's start, opened again when the next graph sets its outputs (zm179: the flip back to the rear froze on the front's last frame, the rear never reopened); `oneios-camera-crop-turn=0`; host-tested, not booted; "zm179: the front movie and the flip back to the rear");
+camera-lens60: a stream format's FES crop opened to its square FES output, each source format given its own orientation's crop back from its post-GDC crop (zm181: CMCapture dropped every front device format wider than the shared portrait crop, 1560, at `FigCaptureSourceBackingsProvider.m:7879`, so the HDR10 1920x1920 `x420` `1080p30-10Bit` the Camera app's front video asks for never existed; lens59's square crop came after that check); `oneios-camera-crop-turn=0`; host-tested, not booted; "zm181: the front movie's formats were dropped");
+camera-lens61: an oblong output in a square buffer (the front's dynamic aspect ratio: PrimaryScaler 2112x1320 in a 2112x2112 pool) filled at its configured size from the buffer's origin, its ValidBufferRect that size (zm182: the whole square was filled and said valid, and the front video's viewfinder stayed black while its movie had a picture); `oneios-camera-output-region=0`; host-tested, booted zm186: the front movie IMG_0333 clean, no green band; "zm182: the front video's viewfinder was black");
+camera-lens62: the configured size kept across the graph's second configuration of an output, which has its BufferPool and no size (zm183: lens61's region never engaged, the viewfinder still black); host-tested, not booted; "zm183: lens61's region never engaged");
+camera-lens63: lens61's region (an oblong output filled at its configured size in its square buffer) off by default (zm184: it engaged, the front video's viewfinder stayed black, the cause backboardd's refused `RGB104202PPACKED` texture over the 10-bit preview, and the front movie IMG_0327 regressed, a green band over its left quarter); every buffer filled whole as in camera-lens60; `oneios-camera-output-region=1` turns it on; host-tested, not booted; "zm184: the region engaged, the viewfinder stayed black and the front movie regressed");
+camera-lens51v: a group's stream `ZoomFactor` (in video mode iOS's ISP zoom, its zoom in the group's units over 1.153: 1.54 at
+the wide's 1x) is no longer sent to the HAL as a crop of the lens: video's 1x was the wide at 1.54x (the movie 0.60 x 0.45
+of the wide's field; now iOS's own cut, 0.892 x 0.669) and the HAL crept 1.00 -> 1.54x after each return to the wide
+(`oneios-camera-group-zoom=0`; zm170; host-tested, not booted; "zm170: video mode's 1x was the wide at 1.54x");
+`runtime/bridges/camera/README.md`, "The lens
+guard".
+
+**Each frame placed for iOS's own zoom of it (2026-12-12, zm140's screen recording; camera-lens24, host-tested, not
+booted).** iOS's stream selector gets a lens button's target at once, but the preview crops each frame by the zoom
+`BWZoomCommandHandler` ramps for that frame's time (200-500 ms). Placed for the target, the recording showed the new
+master's first frames 1.8 (1x -> 0.5x) and 7.8 (8x -> 1x) times too tight, our 9% ease on top of iOS's ramp, and the
+3x picture at half the screen with black around it (4x -> 8x), while the switch lines (computed with the same target)
+said 1.09-1.10. The plug-in now follows the handler's per-frame calls and its own prediction of the next frame,
+places each master frame for iOS's crop of it, and the switch lines measure what the screen shows (iOS's crop of each
+frame, black around the picture counted); rollback `oneios-camera-ios-ramp=0`. `screen-frames` measures steps of up to
+11 times and frames with black. `userland/camera/README.md`, "zm140".
+
+**The scaler's rows in runs (2026-12-11, zm121's profile; built as `out/camera-lens19`, host-tested, not booted).** 43 %
+of cameracaptured's profile samples in zm121 were the scaler's nearest-neighbour loop, a byte at a time through the
+column map (the photo preview, 1920x1440 into 1800x1350). The full-range 8-bit rows are now copied in runs of
+consecutive source bytes, 16 bytes at a time: 0.69 to 0.14 ms a frame on one thread of the Mac (4.8 times), the same
+bytes (the tests compare both ways). The 10-bit and video-range rows are unchanged. `oneios-camera-scale-runs=0`:
+column by column. `userland/camera/README.md`, "The scaler's rows copied in runs".
+
+**zm130 and zm132 (camera-lens20 booted); camera-lens21 (2026-12-12; built as `out/camera-lens21`, host-tested, not
+booted).** camera-lens20 in photo mode: no frame dropped at a lens switch, 0-6 late, the look held (the old picture
+held until the new camera's first frame, the framing eased in 200 ms). Its one pass on the hub's thread cut the worst
+scaling of a switch (12-34 ms to 3-18 ms) and doubled the time of a frame's scaling (the photo preview 2.0-2.3 ms, the
+movie's 10-bit preview 11-13 ms): the buffers are not in a cache, which its bench did not show. Two hand-outs stalled,
+236.9 ms in the scaler (zm130) and 321.4 ms in CMCapture's handler (zm132): in zm132 no process of the guest logged
+for 322 ms and the display got no frame for 331.9 ms while the host's own threads ran, so the guest's threads were not
+run by the host (the kernel lane's timer and wake lateness, not a camera path); video mode's dropped frames with the
+pool at its bound were the frames and late copies handed out in a run after such a stall. `camera-lens21`: each frame
+is placed by the zoom and the physical camera its own capture result says (the host's `0915d752`: `zoom_milli`,
+`physical`), which makes the framing exact through the HAL's lag and the Samsung style's ramp and starts the hold's
+ease at the frame whose camera changed (`oneios-camera-frame-zoom=0`: the 4-frame guess); a scaling job with an output
+over 4 MiB (the movie preview) runs in bands made by the hub and 3 threads of the scaler's own, none of which the hub
+waits for unless it is in the middle of a band (`oneios-camera-scale-helpers=0`: dispatch_apply's workers), a smaller
+one stays one pass (`oneios-camera-scale-one-pass=1`: all in one pass); the cover keeps the last frame when it is
+armed after that frame was read (zm132's first switch to the ultra-wide: the HAL's cold sensor start gave no frame for
+233 ms and no copy went out) and no longer hands out copies whose time has passed; the 10 s scaler line says the
+scaler's threads' time a frame and as a share of a CPU, and the worst hand-out line the scaling's longest 16 rows (a
+thread that was not run). The scaling itself cannot be left out in the plug-in: the frame is in the kernel's buffers
+and the graph takes its pool's IOSurfaces, one pass from one to the other; leaving it out needs the host to write into
+the graph's buffer (the kernel driver's and the host helper's work first). The host's CPU was at 522-559 % of 800 in
+photo mode with xnuhost at 54-100 % of it and the SoC at 103-107 C; some 300 % is there before the camera opens. The
+tables, the tests and the proof lines: `userland/camera/README.md`, "zm130 and zm132".
+
+**zm125 and zm127 (camera-lens19 booted, the host's `android` and `samsung-client` zoom styles); camera-lens20
+(2026-12-12; built as `out/camera-lens20`, host-tested; booted zm130 and zm132, above).** Photo-mode switches dropped no frame (0-2 late,
+steady from 67-888 ms); in movie mode the telephoto switch dropped 6 (zm127) and 14 (zm125) frames with 10 and 36 late.
+The slow hand-outs (12-74 ms) were all scaling, and not its work: each frame woke up to 8 band threads, and a thread
+woken in the hosted kernel waits up to 29.6 ms; the movie preview's 10-bit rows and every toned frame also went a sample
+at a time. Three gaps got no copy from the cover because one of its 2 ms sleeps took 76-108 ms, and two of zm127's gaps
+were frames that had come and that the hub slept past. `camera-lens20`: the scaler takes 16 samples at a time (NEON:
+one load or one table lookup a block), with the range conversion and the blend's tone as arithmetic on them, and a
+preview or movie frame is scaled in one pass on the hub's thread with no band woken (the Mac, one thread: the photo
+preview 0.69 to 0.13 ms, the movie preview 1.20 to 0.34 ms, the same bytes); the cover's read waits on a thread of its
+own that wakes the hub, so no sleep stands between a frame and its hand-out; the held picture's crop is no longer taken
+a step and a half ahead after a lens button (zm125's 9x to 1x was shown 2.13 times too tight for 84 ms); and a switch
+writes what it showed frame by frame (`lens switch to X, its picture: ...`). Rollbacks:
+`oneios-camera-scale-simd=0`, `oneios-camera-scale-one-pass=0`. Left for the host and kernel lanes: each frame's
+applied zoom in its capture result (the framing during the Samsung style's ramp is a guess without it). The tables,
+the tests and the proof lines: `userland/camera/README.md`, "zm125 and zm127".
+
+zm116 booted camera-lens12: the lanes' copies in 705 ms at the start and the lanes at default QoS as expected; the
+first telephoto switch still dropped 288 frames and the second photograph's Live Photo movie failed -11800. The camera
+was opened 18 s after the boot and the guest had 30 MiB free from its third second (the home screen's and the camera's
+GPU memory 235 to 1197 MiB, the still processing set-up's 260 MiB heap and pools, the photograph's 139.6 MiB); the
+first photograph, 8 s into the switch, added the bracket's fusion (cameracaptured 318 MiB larger in 0.3 s) and the Live
+Photo movie's pipeline (37 more wired surfaces). No pool is made for the new lens. The stall's lines named no spinning
+thread (under one CPU in all). `camera-lens13` (host-tested, not booted): the reserve's job waits for a lens switch's
+end (zm116's ran 9 s into the switch), the lanes' encode figures on a line of their own with `thread_info`'s CPU time,
+and a stall thread's line says why its stack was not read. Details and the levers left: `userland/camera/README.md`,
+"zm116: camera-lens12 booted; where the memory of the first minute goes ...".
+
+zm111 booted camera-lens8: every switch dropped 0 frames, but the first tele and the ultra-wide switches had gaps of
+207-295 ms between frames that the armed cover did not fill (0 copies), while the host made frames with no guest buffer
+posted: the hub thread did not read. `camera-lens10` (host-tested, not booted) adds a lasting line for each gap of
+100 ms or more in a switch: the time in the reads (and the longest read that does not wait, which a zoom control
+holding the kernel camera lock would show), the time outside them, and the hub thread's CPU time; the switch line
+times the zoom sends. The kernel driver no longer holds its node lock across a control call's host round trip (up to
+200 ms): the request is made under `ocd_lock` and sent under the transport's own command lock, so a read never waits
+for a zoom (`drivers/camera/README.md`; built as `out/kernel-ocd1`, not booted). Details: `userland/camera/README.md`,
+"zm111: camera-lens8 booted; ...".
+
+zm104 also showed three capture failures (host-tested, built as `out/camera-video1`, not booted):
+- Every front photograph failed -73247: the frames said `QuadraBinningFactor` 1, so NRF asked the front's Quadra
+  tuning, which V54 does not have. The front's frames now say 0 (the plain tuning). Rollback `oneios-camera-front-qbf=1`.
+- The front movie had no video (VIS -12780): CMCapture cut the square 1560x1560 out of the 1560x2496 FES crop, because
+  the scalers' native size was the square FES output. A format with a FES crop now gives its scalers that crop as
+  their native size. Rollback `oneios-camera-scaler-native=fes`. The landscape front movie is still not fixed.
+- An indoor back photograph failed -11800: the host's EV- frame at a quarter of the AE's 30 ms was banded by the 50 Hz
+  lamps, and NRF refused it (-73367). The camera bridge now keeps such a frame on the lamps' 10 ms grid and lowers the
+  ISO by the rest. Rollback `ONEIOS_CAMERA_EVM_FLICKER=off`.
+
+Details and proof lines: `userland/camera/README.md`, "zm104: the front photograph, the front movie and an indoor
+photograph", and `runtime/bridges/camera/README.md`.
+
+zm107 booted `camera-video1`. The front photograph works and the flicker grid lines came. The front movie was still
+square (`CropRect 0,468 1560x1560`, VIS -12780). Its shape comes from the format's post-GDC crop, not from the
+scalers' native size. `camera-video2` (host-tested, not booted):
+- A square FES output with a FES crop (the front's) now says that crop as `PostGDCCropWidth`/`Height`. The scalers
+  have the FES output's size again. Rollback `oneios-camera-postgdc=fes`, which replaces
+  `oneios-camera-scaler-native=fes`.
+- For the landscape front movie, `FigCaptureSourceVideoFormat` turns a landscape device format's crops to its own
+  orientation when it shares the portrait 10x16 stream format. Rollback `oneios-camera-crop-turn=0`.
+- The Live Photo -11800 came from a Portrait-mode photograph that took 12.6 s to render. By then the staging node's
+  ring had lost the frames before the still, so the movie had 1.05 s of video. Not changed here.
+
+Details: `userland/camera/README.md`, "zm107: camera-video1 booted; ...".
+
+zm110-zm112 (`camera-video3` and the runtime's encoder helper; host-tested, not booted):
+- A session's second movie was never coded (zm110). The encoder helper's MediaCodec stayed at its end of stream after
+  the first movie's drain, and CMCapture keeps one compression session across movies. The guest's encoder held the
+  preview buffers, so every frame dropped and the shutter showed `CaptureUnavailable`. A codec that ended is now
+  flushed before its next frame or drain, and the next frame is a key frame. Line: `session N: flushed after its
+  drain, coding again from a key frame` (`runtime/bridges/encoder/README.md`).
+- The front movie's VIS failed -12780 because the front had no camera pose: it has no lens group, and CMCapture's own
+  identity default is for other platforms. The front stream now answers `CameraViewMatrix` with that identity.
+  Rollback `oneios-camera-front-view-matrix=0`.
+- The photograph's buffers made before the shutter are now counted once, from the free memory at the job's start, and
+  made at once. zm112 made 2 of 4 with 1200 MiB free at its start. A pool left short is topped up (since camera-lens17 also one buffer a second while the compressor is quiet and the
+  file-backed memory holds it) when the memory is
+  back.
+
+Details: `userland/camera/README.md`, "zm110-zm112: ...".
+
+### The Live Photo's intermediate JPEGs on lanes (2026-12-11; host-tested and built, not booted)
+
+With Live Photo on, CMCapture's staging node compresses every preview frame to JPEG inside its frame callback, on its
+queue. Without JPEG hardware in the guest, CMPhoto's software encoder took 19-77 ms a frame, and held the preview
+buffer the whole time, so the Live Photo's movie got 9-21 fps (zm90-zm95). The plug-in now encodes on 2 lanes off that
+queue. Each frame is copied into a buffer of its own first, so the preview buffer goes back after a copy of about
+0.5 ms. Lane 0 uses the staging node's compressor and lane 1 one made like it, and each call hands back the JPEG of
+2 frames before. Rollback: `boot-args-add=oneios-camera-jpeg-lanes=0` (`docs/switches.md`). Details and proof lines:
+`userland/camera/README.md`, "The Live Photo's intermediate JPEGs on lanes".
+
+zm96 (camera-jpeg1) saved and paired the Live Photo, but its movie stayed at 8.18 fps. In calm the lanes kept up and the
+staging node still got only 20-24 fps, because the hub dropped frames for want of a PrimaryScaler buffer. At the
+shutter the guest's CPUs were full and an encode took 126 ms. camera-jpeg2 (built, not booted) gives the staging
+node's compressors quality 0.75 instead of their byte budget (about 0.95; 24% cheaper on the Mac,
+`oneios-camera-jpeg-quality`). It waits at most 8 ms for a busy lane and then leaves the frame out
+(`oneios-camera-jpeg-skip=0` waits), and it makes the lanes' copies in plain memory (README "zm96, and camera-jpeg2").
+
+zm97 (camera-jpeg2) gave the valve 2.88 and 8.26 fps. While the copies were made (4.3-4.7 s from the first frame) each
+preview buffer was kept until its encode, and the hub dropped 50 and 31 frames in those 10 s; once they were made it
+dropped none until the photograph. camera-jpeg3 (built, not booted) never keeps a preview buffer and never makes the
+staging node wait. Each frame is copied into a free copy (about 1 ms) and queued for the lanes, or left out when none is
+free, and the oldest JPEG done is handed back. The copies are made when the compressor learns its format and kept for the
+process, and the lanes run at utility QoS so the preview wins the CPU (`oneios-camera-jpeg-utility=0` restores
+user-initiated; README "zm97, and camera-jpeg3"). Since camera-lens12
+(host-tested, not booted) the copies are asked at the group's photo graph's start and made on a user-initiated queue, and
+the lanes run at default QoS (`oneios-camera-jpeg-qos=utility` the rollback; README "zm113-zm115: ...").
+
+### Video sizes and rates: 4K, high speed, the 4:3 photo frame (2026-12-10; host-tested, not booted)
+
+The camera path carried at most 1920x1080 (the kernel's three buffers, the host's ring, the plug-in's reader). Since
+2026-12-10 it carries up to 4096x3072 (`OC_MAX_WIDTH` x `OC_MAX_HEIGHT`): a 3840x2160 recording and the 4032x3024 photo
+frame. How large a frame really is, the kernel and the host agree at start without a protocol version (the host's
+largest picture in config offset 4, the kernel's buffer room in each request; either side from before: 1920x1080), so
+any older part keeps 1080p (`drivers/camera/README.md`, "Frame sizes up to 4096x3072"). The host's limit is
+`camera-frame=` (`1080p` default, `4k`, `max`, `WxH`; the `galaxy-s25-ultra` row: `max`; the S24 Ultra keeps 1080p).
+The helper reads each size's top rate and the HAL's high-speed video list; a start above the size's top rate with a
+high-speed entry (1080p120/240, 4K120 where listed) opens a constrained high-speed session with batched requests
+(`runtime/bridges/camera/README.md`, "Sizes and rates"). The plug-in reads a frame where it lies in the kernel's buffers
+(AppleH9CamIn selector 3, mapped read-only; `userland/camera/README.md`, "Frames up to 4096x3072"), so one copy remains
+(host ring to guest buffer: 373 MB/s at 4K30, 746 MB/s at 4K60).
+
+The encoder side (`runtime/bridges/encoder/README.md`, "4K and high-rate recordings"): the media pool is 56 MiB when the
+camera's frames go beyond 1080p (four 4K NV12 pictures are 49.8 MB, more than the 48 MiB pool), an encoder's coded
+buffers are as many as fit (one at least), an HEVC session at a recording's size without controls from the guest is
+coded as video (VBR, 2 s GOP) instead of as all-intra stills, and the bitrate cap is 100 Mbit/s from 4K up. Lines:
+helper `camera N (role) modes: ...`, `hal: camera N (role) WxH at lo-hi fps[, high-speed session, batches of B] (asked
+..., room R)`, xnuhost `camera: frames up to 4096x3072`, kernel `ONEIOS CAMERA: on: ... frame buffers of 18874432 bytes
+(the host's frames: 18874368 bytes at most)`. Booted on the S25 Ultra (2026-12-10, zm28): `camera: frames up to 4096x3072`, `3 frame buffers of 18874432 bytes (the host's frames: 18874368 bytes at most)`, `hal: camera 0 (wide) 4080x3060 at 30-30 fps (asked 4096x2932 at 30, room 18874368)`, `camera: on: 4080x3060 at 30 fps`; the S24 Ultra not booted with it.
+
 ## 7a. Panel backlight and ambient light (fable-brightness, 2026-11-11)
 
 Details and the phone test: `runtime/bridges/brightness/README.md`, `drivers/brightness/README.md`. The panel's own
 per-VRR brightness/gamma banks and HBM↔refresh coupling (why a 120 Hz jump can flicker without both banks eager):
 `docs/s24u-firmware-mining.md` §1.3.
+
+### S25 Ultra: the photo's M2M scaler and the stretched preview (2026-12-10; phone-booted, cam8)
+
+- **The photo path's M2M scaler.** CMImaging's `FigM2MController` drives Apple's M2M scaler
+  (`IOSurfaceAcceleratorCreate`), which the phone lacks, so it answered nil and `PyramidStage` (NRFV4) asserted
+  `_m2mController` (PyramidStageV4.m:868, err -73339) before the Photonic engine's resource coordinator gave up. The
+  camera plug-in now makes the controller without an accelerator and does its transforms, black fills and shared
+  events in software (`userland/camera/oneios_camera_m2m.c`, `oneios_camera_m2m_objc.c`; lines `m2m: ...`).
+- **No stretched picture.** The plug-in scaled the whole 1920x1080 frame into every buffer, ignoring each output's
+  `CropRect`: the front camera's 884x1178 preview (format 34, 2112x2112, `CropRect` 264,0 1584x2112) was squeezed
+  about 2.4 times across. Each output now reads a window of the frame (`oneios_camera_frame_window`, one `window:`
+  line per output), never stretched.
+  Booted 2026-12-10 (`out/session-logs/cam8`): `m2m: no M2M scaler (IOSurfaceAcceleratorCreate failed): FigM2MController
+  made in software` and `PrimaryScaler: window 810x1080 at 554,0 of the 1920x1080 frame into 884x1178`; the preview
+  is no longer squeezed (screenshot). `ValidBufferRect` in each frame's metadata is now the output buffer's own size,
+  not the format's (`mscsn_updateValidBufferRect: ... exceeds pixel buffer size` came on every frame).
+- **Zoom.** The stream's `ZoomFactor` (1..8, stored since the plug-in began) now crops each output's window to its
+  middle 1/zoom (`oneios_camera_zoom_window`); the `window:` line says the zoom, at most once a second while it
+  changes. The front camera has no pinch zoom in Photo mode on an iPhone (cam8: no `ZoomFactor` was set), so this waits
+  for the rear cameras on the phone. Host-tested, not booted.
+- **Upside down front picture.** Android's front sensors are mounted at 270 degrees (the helper's `orientation`;
+  `turned 270` in the first-frame line) and the back ones at 90, while iOS takes every buffer as an iPhone's, at 90:
+  the front preview was upside down (seen by the owner, cam8). A frame at 270 is now given half a turn after scaling
+  (`oneios_camera_turn180`, plane by plane in place) and its window is taken from the frame's mirrored place; the
+  first-frame line ends `(given half a turn: iOS takes 90)`. Host-tested, not booted.
+- **The back lenses (0.5x, 1x and the telephoto buttons).** iOS saw the back wide camera alone: V54's ultra-wide,
+  telephoto and the virtual Dual Wide, Dual and Triple cameras were disabled ("Failed to open streams for device Back
+  Telephoto Camera"), so the Camera app had 1x and 2x only. The plug-in now publishes a `PortTypeBackSuperWide` and a
+  `PortTypeBackTelephoto` stream and V54's three synchronized streams groups (laid out as H16ISP's group), all fed by
+  the phone's logical back camera 0: the zoom of the lens in use, against the wide camera, goes to the helper as the
+  HAL's `CONTROL_ZOOM_RATIO` (`ONEIOS_CAMERA_ZOOM`), and Samsung's own lens switching takes the 0.6x, 1x, 3x or 5x
+  camera. One reader thread feeds every back stream iOS runs (every frame, or one in the ratio iOS sets when it
+  enables frame skipping). `userland/camera/README.md` "The back lenses" has the details and the lines. Phone boots zm1 to zm6
+  (2026-12-10): the Camera app shows .5, 1x, 2, 4 and 8 and selects the Back Triple Camera. To get there, the plug-in
+  now merges the base device's formats, answers the group's `Extrinsics`, lists the Triple group first, and answers
+  iOS 27's Primary/Secondary property names. Before those fixes cameracaptured crashed in a loop or failed every start.
+  The preview was still black: `BWMultiStreamCameraSourceNode.m:5198`. zm8's `output ids:` line showed the cause: the
+  ultra-wide (V54 `geometricDistortionCorrection=true`) asked for GDC on its preview and video outputs, and no output
+  ID could take that. The HAL already corrects distortion, so GDC is now answered off (`oneios_camera_no_gdc`, line
+  `gdc: ...`), proved in zm9. zm10 then answered the stream's `SensorDimensions` and `OpticalCenter`, which the
+  preview stitcher needs (the graph now builds, all three lenses get frames), and the frames now carry
+  `SynchronizedStreamsCaptureID` and `SynchronizedStreamsIsMaster`: without them the frame synchronizer dropped every
+  Triple preview frame (zm11). zm12 booted it: the 1x preview is live. The frames also carry `CurrentFrameRate`, without
+  which the lens switch's recentering ramp threw "Invalid frame rate" and cameracaptured aborted (zm12); zm13 proved it (.5x works). The master's frames now
+  also carry the secondary lenses' metadata (`SynchronizedStreamsSlaveMetadataByPortType`) and settled AE, AWB and AF,
+  so iOS can switch to the telephoto at 4x instead of cropping the wide picture, and they name the telephoto in
+  `AutoFocusRecommendedPrimaryPortType`. Phone-booted (zm18, 2026-12-10): at 4x iOS makes the telephoto the master
+  ("Recommending stream switch from PortTypeBack to PortTypeBackTelephoto based on reason 0") and the HAL gets zoom
+  4.30 (the 3x telephoto); 8x is iOS's software crop of it (iOS sets no zoom on the device past the lens choice), so
+  the 5x periscope is not reached yet. The guest's boot arguments are read whole now (they are over 1024 bytes and the
+  camera switches were silently off); `oneios-camera-trace=1` turns on CMCapture's stream-selector trace.
+  The 5x periscope: the plug-in follows iOS's zoom through the stream selector, gives the HAL the whole zoom once it
+  passes the next camera (3x with the wide master, 5x with the telephoto master) and places the HAL's picture at 1/crop
+  in the middle of each buffer, so iOS's software crop shows it at the right field of view (userland/camera/README.md;
+  phone-booted zm20: 8x gives the HAL 9.01x, Samsung's 5x periscope).
+  From zm35 to zm51 the telephoto was never made the master again: the hub gave the secondaries (`StreamingOutputsEnabled`
+  0) no frame, so their metadata aged out of the master's frames (`... the metadata of 1 secondary lens(es)` once, then
+  none) and 4x and 8x were the wide master's crops of the HAL's placed 3x and 5x pictures. Fixed (2026-12-10,
+  host-tested and built, not booted): a lens given no frame still shares its metadata every 5 frames
+  (`ocf_member_do`); rollback `oneios-camera-secondary-md=0`. Each button's HAL zoom and camera, and the proof lines, are in
+  userland/camera/README.md "The secondary lenses' metadata without their frames".
+  zm52 booted it: the telephoto became the master at 4 (`hal: camera 0 zoom 4.30`), then the guest ran out of memory
+  (cameracaptured 1512+872 MiB, 64 preview surfaces each converted by the Metal runtime into a 29 MiB RGBA16Float image)
+  and jetsam killed the Camera app; the GPU path's. The frames now also carry `PinholeCameraFocalLength` (preview
+  stabilization asserted without it every frame) and the 3A controls are taken (host-tested, built, not booted).
+  zm53: a photograph failed at NRF's registration (`RegWarpPP.m:901` `largestPyramidLevel0ImageWidth`, frames 2-4
+  skipped -17401, -12780): the plug-in's StillImage pool was the format's 4224x3024, CMCapture's still pipeline 4032x3024.
+  The pool now takes the size of CMCapture's own `<port>_StillImage_BufferPool` (host-tested, built, not booted;
+  rollback `oneios-camera-still-size=format`; userland/camera/README.md "zm53").
+  zm56 booted it: the size was taken, the assert stayed; NRF downsamples the registration input of 10-bit frames only
+  (`shouldDownsampleRWPPInputWithPixelFormat:`), and CMCapture's still pool is `xf20`: the pool now takes that format
+  too (host-tested, built, not booted; userland/camera/README.md "zm56").
+  zm55 (a6906664): the hub held 28-30 fps through the switches and 4 showed the telephoto at once; the telephoto's
+  frames were the whole 1x picture while the wide was the master, so the preview registration failed 1.5 times a second
+  (`BWAdaptiveCorrectionPreviewRegistration.m:1463`). Each lens now shows the HAL's picture at its own field
+  (host-tested, built, not booted; rollback `oneios-camera-lens-place=master`; userland/camera/README.md "zm55").
+- **A wedged camera provider.** In one boot the Samsung provider (`sec-camera-provider`) hung in its cDSP ML init
+  (threads in `fastrpc_wait_for_completion`, last line `libbitml_nsp_79na_skel.so`), so the helper's `open` never
+  returned and there was no `camera: on`. `setprop ctl.restart sec-camera-provider` from One UI cleared it; a
+  provider at rest has at most one thread in `fastrpc_wait_for_completion`.
 
 ### The phone
 
@@ -4606,6 +5618,21 @@ SpringBoard about 70 %. Two new lines say where the heat goes at the next boot, 
   xnuhost's own CPU; the battery's temperature, status and current; case and SoC): `runtime/bridges/thermal/README.md`.
   The periodic line and `thermalctl watch` report signed milliamps using the battery bridge's sticky µA detection.
   `ONEIOS_BATTERY_CURRENT_UNIT=u` or `=m` overrides that detection.
+- `thermal: 30 s processes: ...` (2026-12-12, right after it): the same 30 s split by process: xnuhost, iOS's task
+  processes (not in xnuhost's own share: each iOS task is a host process of its own), our helpers, kernel threads and
+  the rest of the host by program, the busiest named: `runtime/bridges/thermal/README.md` "Which processes".
+- `thermal: 30 s busy threads: ...` (post20): the busiest thread of each process outside iOS at a quarter of a core or
+  more, its state, switches a second and system call. zm135 found One UI's audio HAL and sensors multihal spinning all
+  session once system_server ended; the switch restarts them since post20 (`takeover-hal-restart`, docs/booter.md 2.9d;
+  booted zm137: idle host about 70% of 800, the phone 34-35 C).
+  With iOS's Camera open (zm137) the same lines named the camera provider (`vendor.samsung.hardware.camera.provider-service_64`)
+  at 63-66% and the display helper (`app_process 24%`). The provider is not ours to cut: Samsung's own Camera app on
+  One UI (Photo, 1x, still, 15 s of `top`, 2026-12-12, out/zm-sam3/measure.txt and measure2.txt, not in git) had it at
+  104% of a core, eight threads near 8% each (the per-frame pipeline's workers), `Uni:JobCore-0` 5%, `MOTION_ESTI`
+  five of 0.5%, `VDIS` and scene/object detection threads, with the app 8.4% and cameraserver 4.4%: our session's
+  63-66% is its normal pipeline, less than under Samsung's app, nothing our requests add. The display helper is ours:
+  `display-same` (post26, runtime/display/README.md "Frames that are the one before again") stops it reading frames
+  that are the one before again.
 - `oneios-cpu-sys: 10 s: ...` after each `oneios-cpu:` line (the gpu archive, `OneiOSAdreno.cpp`): the same busiest
   processes' kernel time. **backboardd's 300 %:** its share in kernel time is its system calls, faults and IOKit calls,
   among them the framebuffer swap. A BGRA frame is presented from the surface's own pages (no copy in the guest; the
@@ -4778,7 +5805,26 @@ Samsung's `cpufreq_limit` driver (`drivers/cpufreq/cpufreq_limit.c` of the SM865
 one value to `cpufreq_max_limit` and the driver keeps a freq QoS max request per cluster of its own, which a write of
 `scaling_max_freq` cannot lift; `-1` releases it. All cooling devices were at 0, `msm_performance` `cpu_max_freq`
 unlimited and WALT's `sched_fmax_cap` only on cluster 0 (1804800). The fork now releases `cpufreq_limit` first and puts
-it back last (fork 2nd commit; tested against a fake sysfs, not yet on the phone). xnuhost itself writes none of them.
+it back last (fork 2nd commit; tested against a fake sysfs, not yet on the phone). xnuhost itself writes none of them,
+except `cpufreq_max_limit` with `clocks-top-hold=1` (below).
+
+**Samsung's HyPer HAL puts One UI's ceiling back (S25 Ultra, 2026-12-13).** `vendor.samsung.hardware.hyper-service` keeps
+running in a session (only system_server and the takeover's list stop) and still serves Samsung's camera HAL, which our
+camera bridge drives. Its `/vendor/etc/hyper/config_*.json` resource `CPUMaxFreq` writes `cpufreq_max_limit`. The
+camera HAL's adaptive-perf boosts take a 1 s lock (`chxsecadaptiveperf.cpp AcquireHyperVIntOverLimit`, then
+`HYPER-HAL ... [OverLimit / 2438400] [CPUMaxFreq / 2438400] [CPUMinFreq / 2246400] [TIMEOUT / 1000]`). As the lock ends,
+HyPer writes back the ceiling it knew from before the switch: SSRM's 1689600, which the driver's `vtable` turns into
+1785600 on the six P cores and 1689600 on the prime pair (`cpufreq_limit/info`: `[0] min(-1), max(1689600)`). The switch's
+`-1` (`clocks-top=hardware`) is gone from then on. spam3 ran under 1785/1689 MHz from S2 to its end (the first
+boost at about 104401-104431 s, case 39-40 C, battery 29-34 C), and so did the next session from its first boost
+(06:24:03, `ceiling now` from 106664 s). Read on the phone, read only: logcat, `cpufreq_limit/info`, `vtable` and
+`control/base/clocks`. The thermal engine (`vendor.samsung.hardware.thermal-service`, `thermal-engine-v2`) and the perf
+HAL do not write the node. The kernel's cooling devices act on the policies' own QoS requests. **`clocks-top-hold=1`**
+(`runtime/bridges/thermal/tophold.rs`, default 0) has the thermal bridge write the switch's value back at its 5 s step
+whenever the node reads exactly One UI's saved value. Any other value, such as a live lock's 2438400, is left alone, as
+are every kernel guard and xnuhost's own step. Lines: `thermal: clocks-top-hold: ... held at the switch's -1` at the
+start, and `thermal: Samsung's cpufreq_max_limit read One UI's 1689600 again ... written back ... put back N so far` at
+each restore. Host-tested, not booted.
 
 ### Missing, unknown
 
@@ -5212,6 +6258,24 @@ HEVC SPS has there, so the hvcC carried `03` bytes as flags and level 0; they ar
 `OneiOSCodec.c` prints the start line, the device's own line, and every 30 s while a figure moves the counters of
 the three files (with the last message type the host has no case for) and the session lines `DroidVMVTHost.cpp`
 keeps (`codec/README.md` has the lines and what each failed step means).
+Since 2026-12-12 (edit 11) the encoder keeps each frame surface's kernel mapping for the session, as the decoder does:
+upstream mapped and unmapped the whole surface for every picture, which made a 1080p recording cost kernel_task
+50-130 % of a vCPU and stalled the camera preview (`codec/README.md` "The encoder's surface mappings kept";
+`oneios-codec-keep-maps=0` the old way).
+Since edit 12 (2026-12-12) a coded picture's two buffers (its NAL units and its sample buffer) are kept in the session
+too: upstream took them from `IOMalloc` for every picture, kernel memory of their own past a page or two, mapped and
+unmapped again (zm130's 116 Mbit/s recording: 270 kernel page maps a picture; `codec/README.md` "The coded picture's
+buffers kept"; `oneios-codec-keep-coded=0` the old way).
+
+Since edit 13 (2026-12-12, zm187; built as `out/kernel-igprops` and `out/runtime-igprops`; booted zm188 (Instagram Story camera 4.5 min, front and flip, no crash; 0 `Compression property`); the Camera's movie at 8416743 bit/s, gop 30, 30 fps) the encoder
+lists the properties an app sets (`esup`: `AverageBitRate`, `ConstantBitRate`, `DataRateLimits`, `ExpectedFrameRate`,
+`MaxKeyFrameInterval`, `MaxKeyFrameIntervalDuration`, `AllowFrameReordering`, `AllowTemporalCompression`,
+`ProfileLevel`, `RealTime`, two hints, H.264's `H264EntropyMode`), keeps what `eset` and `emul` set, and gives the bit
+rate, the frame rate and the key frame interval to the device as V4L2 controls; xnuhost's device opens MediaCodec at
+the session's first picture, so they configure it. Upstream listed `UsingHardwareAcceleratedVideoEncoder` alone:
+Instagram's Story camera ended with AVAssetWriterInput's `Compression property AverageBitRate is not supported for
+video codec type hvc1` (`codec/README.md` "The encoder's properties"; `runtime/bridges/encoder/README.md` "MediaCodec
+opens at the first picture"; `oneios-codec-props=0` the old lists).
 
 Limits [F from the code]: a session's buffers come from the 48 MiB pool, first fit (each of two sessions had a fixed half
 until 2026-11-24), about 9 bytes a pixel for an encoder; four sessions at a time, encoders and decoders. The decoder:
@@ -5337,6 +6401,228 @@ the phone).** No tile was coded, for two reasons ([codec README](../kernel/patch
      `ignore_open_step_on_thread()` so warm-up calls cannot overwrite the main thread's global `OPEN_STEP` watchdog
      state. Not booted on the phone yet.
 
+### A recording saved with no picture (S25 Ultra boot zm38, 2026-12-10)
+
+The Camera app recorded 43 s (`cameracaptured[439]` 13:44:39.7 to 13:45:23) and Photos showed a blank movie. The
+logs (`out/session-logs/zm38`) show the encoder was never given a picture:
+- The guest opened the session as for any video (`'+enc' 'eset' 'esta' 'Epba' 'esup' 'ecop' 'ecop' 'epfr'`, then
+  `'einv' '-enc'` at the end) and sent **no** `'efrm'`; `ONEIOS CODEC: counters: ... sessions 5, frames in 0 out 0,
+  errors 0`; xnuhost's `encoder: session 4: HEVC 1920x1080 on mediacodec-helper: 8-bit` and no coded unit. No decode
+  session came after: the movie had nothing to decode.
+- The movie writer says why: `BWQuickTimeMovieFileSinkNode _doEndRecordingAtTime:... early termination err code:
+  -16414, wrote: 64249.4367-64293.2141, primary video: inf--inf/NaN` (audio only). Every movie frame was dropped
+  before the compressor by the video stabilization node: `VIS: N. error -12783, VIS Processor ready callback,
+  generating drop` (10 logged, the logger's limit), after `FigMotionProcessingUtilities.c:2787 "val"` (-12783) and
+  `:500 "number"` (-12780) on each frame. Read in 24B156's CMCapture: `:2787` is `FigMotionComputeAverageSpherePosition`
+  failing for want of `kFigCaptureStreamMetadata_ExposureTime` (a CFNumber double) in the frame's metadata, then
+  `FrameRollingShutterSkew` (SInt32) and `ISPHallData`; `:500` is `FigMotionComputeFramePTSOffsetFromISPCrop` failing
+  for want of `RollingShutterSkew` (SInt32), then `RawSensorHeight` and `SensorReadoutRect`. The Live Photo movie of
+  13:43:17 (`cameracaptured[60]`) ended the same way (`we were expecting transform data but didn't get any`, `primary
+  video: inf--inf`).
+- **So the cause is the camera's frame metadata (the plug-in's `frame_metadata()`, `userland/camera`), not the codec.**
+  The codec's path for a movie (`efrm`) is still unproven on a phone; the tile path codes (`frames in 248 out 236` on
+  2026-12-09).
+- **The fix (2026-12-10, `userland/camera`, 85762a30; booted zm40, below):** each frame now carries
+  `ExposureTime` (double, seconds), `FrameRollingShutterSkew` and `RollingShutterSkew` (SInt32, microseconds), and the
+  format's `RawSensorWidth`, `RawSensorHeight` and `SensorReadoutRect`; `ISPHallData` stays absent (CMCapture and the
+  `VideoStabilizationV2.bundle` processor tolerate it). The host does not pass the HAL's exposure through yet, so the
+  values are an estimate from the rate (half the frame interval; a readout of 3/4 of it, at most 33 ms). The chain, the
+  keys' types and the line `stream NAME: motion metadata: ...` are in `userland/camera/README.md` "The movie's video
+  stabilization". Proof on the next boot: no `generating drop` and no `FigMotionProcessingUtilities.c:2787`/`:500`,
+  `'efrm'` in `ONEIOS CODEC: message` lines, `encoder: session N: 10 s: frames in ~300, coded ...`, the movie writer's
+  `primary video:` with real times, and a movie that plays.
+- **zm40 (2026-12-10, that fix booted):** the motion keys' errors were gone, but VIS still dropped every movie frame,
+  now with -12785 (`<>:2131`, `smBuf.centerIndex >= 0`) after the first 91 frames: V54's video formats say
+  `VideoSTFSupported`, so VIS ran the video tone filter, which drops every frame silently when the frame has no
+  `LTMLookUpTables` (the ISP's local tone map curves, which a software ISP does not make), while each frame's motion
+  metadata still filled the smoothing ring until it ran under. **Fix (af969c24; booted zm42, below):**
+  `OneiOSCamera.c` `oneios_camera_no_video_stf` answers `-[FigCaptureSourceVideoFormat isVideoSTFSupported]` NO (line
+  `stf: ... answered off`; rollback `oneios-camera-stf=1`). Details in `userland/camera/README.md` "The movie's VIS
+  without the video tone filter". Proof: no `VIS: N. error -12785`, `frames in ~300` in the encoder's 10 s line.
+- **zm42 (2026-12-10, that fix booted):** the `stf:` line came and for the first time frames reached the encoder
+  (`session 3 closed after 20.6 s (HEVC 1920x1080): frames in 6, coded 6`). Two faults remain. (1) The Camera app
+  asked cinematic extended enhanced stabilization (`VIS:5,0`), whose 1.5 s look-ahead held the frames: the first one
+  reached the encoder 5.9 s after the start, cameracaptured's GPU memory went 357 -> 1932 -> 2343 MiB, the guest to
+  148 MiB available, and jetsam killed the Camera app. **Fix (e67e16f6; booted zm44: standard VIS, the Camera not killed):** `OneiOSCamera.c`
+  `oneios_camera_standard_vis` makes the video formats without the three cinematic stabilization keys, so the movie is
+  stabilized in standard mode (line `vis: ...`; rollback `oneios-camera-cvis=1`). (2) Some VIS renders fail with
+  -12782 ("GPU rendering has failed"): the GPU runtime refuses VIS's draw (`native-metal: command buffer refused:
+  drawIndexedPrimitives: indexed draw: a draw with AttachmentFormats is not built`). Read, not proven: VIS draws such a
+  frame in one pass into a two-plane YCbCr texture of the output, which our bridge makes only as a converted read view
+  (rt 0011). Not fixed in the camera; left to the GPU path. Details in `userland/camera/README.md` "The movie's
+  look-ahead and VIS's refused draws".
+- **The lasting line (2026-12-10, `runtime/bridges/encoder/media_device.rs`, df876a77; booted zm42 and every boot since):** each encoder
+  session says its own counts 10 s after it opens (always, so a session that is given no picture says so then), every
+  10 s after while a count moves, and when it closes: `encoder: session N: 10 s: frames in N, coded N (keyframes N), N
+  KiB, errors N[: no picture from the guest since the open]` and `encoder: session N closed after S s (HEVC WxH):
+  frames in N, coded N (keyframes N), N KiB, errors N; not coded N[; no picture from the guest]`. A recording that
+  works shows about 300 frames in and coded per 10 s at 30 fps, keyframes 5 a window (the 2 s GOP), and at the close
+  `not coded` 0 or a few.
+- **Where the movie is (zm42-zm51, the lines above booted):** VIS no longer drops every frame (no `VIS: N. error -12783`
+  or `-12785` from zm42 on, the `stf:` line each boot) and the encoder codes what it is given, but only a few frames a
+  second reach it: zm42 `encoder: session 3: 10 s: frames in 0, ...: no picture from the guest since the open`, then
+  `frames in 2`; zm49 `session 7: 10 s: frames in 39, coded 38 (keyframes 2), 3229 KiB, errors 0`; zm51 `session 4: 10 s:
+  frames in 38, coded 38 (keyframes 2), 3508 KiB, errors 0`. The rest are VIS's refused draws (the GPU path, above).
+- **The photograph (zm43-zm51):** cameracaptured's memory named and cut (c1737906, 01fc1185; zm45: no `FigWiredMemory
+  mlock() failed`, no kill, `oneios-gpu-clients: ... cameracaptured 1771+671 MiB`), the frames' SensorID (284a215e;
+  zm49/zm51 `sensor ID 0x0903`) and ToneCurve 1 (ba3c3329; zm51 the four `NRF tuning ...: DenoiseAndSharpening found,
+  NoiseModel found, Fusion found, ToneMapping found` and `GGM is < (1) >, portType = < PortTypeBack >, processingType = 1`)
+  took the photograph into NRF's denoise. It stops there now (zm51): the Metal runtime refuses textures in a
+  Shared-storage heap (`FigMetalAllocatorBackend-Shared-PhotonicEngine`; Fault `... newTextureWithDescriptor:sizeAlign:fault:
+  returned retTex is nil`, `DenoiseFusePipelineV4.m:741`, -73465, the photo -12780); the GPU path's fix. Details in
+  `userland/camera/README.md` "zm49: the sensor's tuning found".
+- **The flip button (zm28, zm58; built and host-tested, not booted):** the front session failed -12780
+  (`FigCaptureSessionConfiguration.m:3006`) because the formats sent to the Camera app still listed depth data formats
+  the server answers nil, and the app asked one. The capture plug-in now takes `SupportedDepthDataFormats` out of each
+  format's dictionary and takes a configuration naming a depth format without it (rollback
+  `oneios-camera-front-depth-formats=1`). Details in `userland/camera/README.md` "The flip button's -12780".
+- **Smart HDR's EV- frame (zm57; host-tested and built, not booted):** NRF's UB fusion stopped at `EVM frame is
+  missing` (`UBProcessorV4.m:3767`) and `averageLTMCurveValid` (`NRFMetadataV4.m:1027`): CMCapture planned the bracket
+  all EV0 and the frames carried no LTM curves. The plug-in now makes the last StillImage bracket frame an EV- frame
+  (-2 EV): `ONEIOS_CAMERA_EXPOSURE` goes through the kernel (`OC_CMD_EXPOSURE`) to the helper, whose HAL back end
+  exposes three requests at the AE's exposure time x 1/4 at the same ISO (AE off for that request) and says the frame's
+  exposure in its header; the frame is tagged `RequestedExposureBias` -2, every photograph frame carries neutral LTM
+  metadata (rollbacks `oneios-camera-hdr-evm=0`, `oneios-camera-frame-ltm=0`). Needs the kernel, the runtime and the
+  plug-in of the change. Details in `userland/camera/README.md` "The photograph's EV- frame and its LTM metadata",
+  `drivers/camera/README.md` "Exposure", `runtime/bridges/camera/README.md` "Exposure from iOS".
+- **Smart HDR after zm63 (zm63 booted bbc25b4e; the fix host-tested and built, not booted):** the EV- frame was real
+  (`hal: frame 215 exposed at -2.00 EV ... luma mean 41 against 86`) and the `ltcFrameIndex`/`averageLTMCurveValid`
+  asserts were gone, but NRF still said `EVM frame is missing`. CMCapture writes each frame's `RequestedExposureBias`
+  from its own bracket plan (`unifiedBracketedCaptureParams`, all EV0), over the plug-in's tag. Then
+  `GainMapStageV4.m:596 Unable to get LTM LUT data`: the gain map stage also reads the `_HLG` LTM keys, which we did not
+  send. The plug-in now answers CMCapture's plan getter with a copy whose EV- frame says `MainExposureBias` -2 (rollback
+  `oneios-camera-hdr-plan=0`), and sends the four `_HLG` keys with the neutral curves. Plug-in only. Details in
+  `userland/camera/README.md` "The photograph's EV- frame and its LTM metadata" (zm63).
+- **Smart HDR's soft LTM gains (zm65 booted c006773c; the fix host-tested and built, not booted):** zm65 proved the
+  plan fix: `its EV- frame at -2.0 EV`, no `EVM frame is missing`, all four frames added. The photograph then stopped
+  in `-[LTMExtractMetadataV2 extractFrom:toDriverInput:ltmGeometry:]` with `ispDGain is nil`, then `ltmEV0Metadata is
+  nil`, -73378 and -12780. That method requires `ispDGain`, `LuxLevel`, `AGC`, `ExposureTime`, `sensorDGain` and
+  `ExposureBias`. Every frame now carries `ispDGain` and `sensorDGain` 256 (1.0, 8.8 fixed point), `ExposureBias` 0
+  and `AGC` from the header's ISO (rollback `oneios-camera-frame-gains=0`). Plug-in only. Details in
+  `userland/camera/README.md` "The photograph's soft LTM gains". zm67 then stopped at `Missing metadata`: the same
+  method also requires `RealizedExposureBias`, `ExposureTradeOffRatio`, `FaceBasedGlobalExposureBoostRatio` and
+  (SIFR) `SIFRExposureBias`, now sent with neutral values, and a lasting line lists each photograph frame's keys
+  (camera-hdr5, booted zm68: those failures gone). zm68 then stopped at `Missing or incorrect global CCM`: every frame
+  now carries `ColorCorrectionMatrix`, the identity as 9 float32 (camera-still1, not booted). A lasting `exit:` line
+  names the caller of cameracaptured's zm68 `exit(1)`.
+- **A photograph from a still stream beside the preview (Live Photo; host-tested and built, not booted):** each
+  photograph switched the stream to 4080x3060 (the preview and Iris's movie at about 11 fps, Live Photo -11800, the EV-
+  frame 3 s late). Now, as Android's own camera does, the helper's HAL back end configures a second output at the
+  photograph's size beside the preview and takes each photograph frame as one capture request to both
+  (`hal: still stream WxH beside the preview`), the bias on that request only. The kernel carries the still size
+  (FORMAT's `d`), the still command (`ONEIOS_CAMERA_STILL`) and the still's frame (header `still`). The plug-in's hub
+  asks each photograph frame as a still and keeps the preview. It takes the photograph the old way after 90 frames
+  without the still, or for the session when the host has no still stream. On the S25 Ultra row only (frames above
+  1080p). Rollbacks: xnuhost `camera-still=0`, boot argument `oneios-camera-still-stream=0`. Needs the kernel, the
+  runtime and the plug-in of the change. Details: `drivers/camera/README.md` and `runtime/bridges/camera/README.md` "A
+  still stream beside the stream", `userland/camera/README.md` "The photograph from a still stream".
+- **The capture pipeline's camera-side gaps (2026-12-11; host-tested and built as camera-still3, not booted):** plug-in
+  only, each read in the 24B156 disassembly first (`docs/camera-pipeline.md` section 8, gaps 2, 5, 8, 9, 10).
+  The Live Photo's intermediate JPEGs decode in software: `BWPhotoDecompressor`'s options asked `AccelerationMode` 2
+  (hardware only: -16992, `E00002CD`), now 1 where CMPhoto has no JPEG decoder hardware (rollback
+  `oneios-camera-jpeg-decode=hardware`). Every frame carries `BrightnessValue` (APEX, from the host's exposure time
+  and ISO and the f-number), `ISOSpeedRating`, `ISOBase` 100, `FocalLenIn35mmFilm`, `MeteringMode` 5,
+  `DigitalZoomRatio` 1, the lock flags `AELocked`, `AELimitsReached`, `AFLocked`, `AWBLocked` NO and `AFStable` YES
+  (rollback `oneios-camera-frame-exif=0`), and the six AWB gains 4096, neutral (rollback `oneios-camera-frame-awb=0`).
+  The capture type does not change. `isDeferredPhotoProcessingSupported` answers NO (rollback
+  `oneios-camera-deferred=1`). Not done: `CCT`, the HAL's real white balance gains and its AE and AF state (the
+  frame's wire has no room), a real `LuxLevel`. Details in `userland/camera/README.md` "The capture pipeline's
+  camera-side gaps".
+- **The coded frames lost on the way back (zm48-zm63; kernel built and host-tested, not booted):** each recording
+  since zm48 coded a few frames a second and played blank: zm63's 16 s at 1920x1080 `to the guest 318 (dropped 49)
+  ... frames in 37 out 28, errors 8 (last: step 83 value 137)`, and cameracaptured's `VTEncoderSessionEmitEncodedFrame
+  failed with error -12894, frame 28: sbuf PTS 0.000, 0 bytes` six times, two seconds apart. A coded frame goes back
+  to the guest as `Eemt` pieces of 16 KiB, back to back; the user client's queue held 256 KiB (one or two 1080p
+  frames of about 160 KiB) and dropped what did not fit, so frames reached the framework without their first pieces
+  (-12894, an empty sample buffer) or without their last (no answer: the encoder's worker waited 2 s, step 83). **Fix
+  (staged edit 9, `staged/codec_paravirt.rs`):** the queue holds 4 MiB, and a send that does not fit waits for the
+  guest's read (selector 4 wakes it, at most 2 s) instead of being dropped; the counters line adds `waited for room N,
+  at most N ms`. Proof: `dropped 0`, no step 83, `frames in` = `frames out`, no -12894, a clip that plays. Details in
+  `kernel/patches/oneios-hosted/codec/README.md` "A coded frame's pieces and the guest's queue".
+
+### The HDR photograph's gain map (S25 Ultra zm73, fixed 2026-12-11; host-tested, not booted)
+
+zm73's HEIC declared a gain map with no data: the gain map is a 2016x1512 one-plane `L008` surface, and the tile
+session's lookup refused it (`DroidVMVTHost: step 97`, `lookup 68: 0 planes`) because it took two-plane surfaces only.
+Codec edit 10 (`tools/oneios-tool/crates/oneios-kernel/src/staged/codec.rs`; `kernel/patches/oneios-hosted/codec/README.md`)
+takes an `L008` surface: its width, height and bytes per row are read from IOSurface's lock result at 0x28, 0x30
+and 0x38 (from 24B156's `IOSurfaceClientGetWidth`, `GetHeight` and `GetBytesPerRow`), `etil` accepts the format,
+and `oneios_yuv_copy_area` gives the tile neutral chroma (128, or 0x8000 into P010), so it is coded monochrome as
+4:2:0. Host test: `test_picture` mono (fails 6 checks without the change). It is a guess that CMPhoto accepts a
+4:2:0 gain map stream with neutral chroma. Proof on the next HDR photograph: no `step 97` for the gain map's session,
+and its `encoder: session N closed` line shows `Cb 128 Cr 128`.
+zm80 coded the full surface's first three tiles and refused the first edge tile, a 512x512 surface of its own with a
+one-plane table (`lookup 69: 0 planes 1`); since 2026-12-11 (not booted) an `L008` surface of one plane takes plane 0
+from the table, and the lookup's line names the surface's format.
+
+### The photograph's tone (S25 Ultra zm77 to zm88; exposure fixed and booted in zm80, the green fixed and booted in zm88, the tone fix not booted)
+
+zm77's and zm78's photographs were the first true pictures (a dark room at night) but too dark, with green lamps:
+zm78's mean Y 1.43 of 255 against its own preview's 3.3 in the same view, shadows at about 0.27 of the preview, the
+lamps' halo green. zm78 booted f1d828ca, which sent the square root as `GlobalToneCurveLookUpTable`: nothing changed.
+The reading then (wrong, see zm88 below): the tone mapping skips that curve (`LTMOutputMode_FinalLuma 1`), NRFV4's
+LTM kernel squares the fused RGB and only the LTM tables take it back off, and the plug-in sent identity tables. Then
+the tables (and `_HLG`) are the square root and the global curves the identity again (`ocf_ltm_neutral`); each input
+frame of a photograph says its mean (`the photograph's frame N is given (..., mean Y y Cb cb Cr cr)`)
+against the encoder's `input Y` of the photograph. Host test: `tests/test_formats.c` (each curve squared is the
+identity; the mean of an NV12 picture). Proof: `photographs: LTM metadata on each frame (square-root LTM tables:
+...)`, the frames' `mean Y` near session 3's `input Y`. Open: the green halo (cause not found), and the gain map's
+tile -12902 (zm77). Details in `docs/camera-pipeline.md` 2.3 "The LTM kernel and the photograph's tone curves" and gap 1b.
+
+zm79 booted that (camera-still6): the input frames were already dark. Frames 1 to 3 (0 EV) said `mean Y 2 Cb 128 Cr
+128`, frame 4 (-2 EV) `mean Y 4 Cb 129 Cr 130`; the photograph's encoder session 3 `input Y 0`, the decoded mean 1.36.
+NRF kept roughly what it was given. The stills at 0 EV were under the AE (29.994 ms ISO 4085, the preview's own), the
+-2 EV one manual at 7.499 ms ISO 4085, and that one was the brighter (`hal: frame 869 exposed at -2.00 EV: ... luma
+mean 7 against 2 of frame 868`; zm77 and zm78 the same): at night the HAL's manual frame at the AE's ISO gives more
+light than its AE frames, so the bracket was upside down. In daylight (zm75, zm76, 19.98 ms ISO 92) the -2 EV frame was
+right (luma 46 against 90). **Fixed 2026-12-11, host-tested and built, not booted:** every still is a manual request at
+the AE's latest values with the AE off, the -2 EV one at a quarter of that time and the same ISO; the request after a
+manual one gives the AE back even when the next still already waits (`runtime/bridges/camera/README.md`, "The stills'
+exposure"; rollback `ONEIOS_CAMERA_STILL_EV0=ae`). The lamps: the photograph's bright pixels are green with R equal to B
+(zm79 1000x750: Y 64-127 at RGB 51/124/52, Cb and Cr both about 26 below 128) where the preview's are neutral
+(92/94/90), as if Cr had taken Cb's value. The helper's `hal: still TAG as the HAL gave it (...): ...; N bright samples
+(Y 64+, ...) Cb Cr` and the plug-in's `the photograph is given (...; N bright samples (Y 64+) Cb Cr)` now measure the
+lamps of the same still on both sides, the way the encoder's line measures the output.
+
+zm80 booted that (runtime-still3, camera-still7): the 0 EV stills, manual at the AE's values, came out at `luma mean 8
+against 1` of the AE frames and `mean Y 5` (zm79: 2); the photograph decoded to a mean of 1.97 (zm79: 1.36). The
+video's encoder `input Y 19` is not a brighter stream: the video's surfaces are `420v` (video range), so 19 is 16 plus
+about 3 of full range, the preview's level. The lamps are green in the coded picture itself (its tiles and thumbnail
+decoded to YCbCr: Y 64-127 at Cb 107 Cr 102) where the stills' bright samples are neutral on both sides (`Cb 125 Cr
+127`): the guest's processing makes it. NRFV4's colour matrix (the identity, read as 9 float32), its spatial CCM (off)
+and MIWB (skipped) are ruled out, and its `applyLTM` keeps a neutral pixel neutral; the stage is not found yet
+(`docs/camera-pipeline.md` gap 1b).
+
+zm84 (metal-preview10, the GPU readback tool on `correctGTC` and the fusion bands) found where: the green is made by
+NRF itself, from a colour-space mismatch our metadata caused, not by the Metal translator. The stills are `xf20`, so
+NRF's pyramid kernels (`kernelRec709Downsample{Y,CbCr}`) make signed chroma (0 neutral; zm84 `0.006 0.001`), but the
+frames' ToneCurve 1 without a `BlackLevel` made NRF's `inputColorSpace` 1, in which `correctGTC` and the fusion take
+the pyramid's chroma as biased (0.5 neutral): `correctGTC` turned the neutral levels to `0.217 0.165` and the fusion's
+coarse bands came out `-0.204 -0.247`. **Fixed 2026-12-11, host-tested and built (`out/camera-black1`), not booted:**
+every full range frame (`420f`, `xf20`, ...) carries `BlackLevel` 0, so NRF takes `inputColorSpace` 2 (gamma 2, full
+range BT.601, signed pyramid chroma, no `correctGTC`), as with an iPhone ISP's 10-bit frames. Rollback
+`oneios-camera-frame-black-level=0`. Details in `userland/camera/README.md` "The photograph's green: NRF's input colour
+space 2" and `docs/camera-pipeline.md` gap 1b.
+
+zm88 (camera-still12) booted that: the photograph is neutral (decoded RGB 30/30/29, the fused chroma at 0), but much
+darker than its preview (encoder `input Y 28` against the stills' 68), with crushed shadows. Two earlier readings were
+wrong: the photograph's tone mapping runs in `outputMode` 0 (it writes textures 9 and 2), so `gtcFinal` is applied;
+and none of our curves was ever used: NRF's tuning turns on Smart HDR's haze estimation for the back camera, and its
+soft LTM writes its own LTM tables and global curves over every frame's (zm77-zm88: a 65-entry `ltc` texture, ours 33).
+In input colour space 2 the fused frame sits at the EV- frame's level (LTM input 0.157, EV0 pyramid 0.267) and the
+soft LTM's curves gave 0.118. **Fixed 2026-12-11, host-tested and built (`out/camera-tone1`), not booted:** the
+plug-in answers `-[SoftLTM isHazeCorrectionEnabled:]` (and `...ForPortType:`) NO, and makes the curves for NRF's LTM
+kernel: linear 65-entry LTM tables (x1 on an EV0 frame, on the EV- frame the gain back to the EV0 level, (EV0 mean Y /
+EV- mean Y)^2, with a shoulder that keeps the highlights), `GlobalLTMLookUpTable` the identity with two toe entries,
+`GlobalToneCurveLookUpTable` the square root. A model of the kernel in the host tests takes zm88's 0.157 to 0.274.
+Rollback `oneios-camera-photo-tone=0`. Details in `userland/camera/README.md` "The photograph's tone" and
+`docs/camera-pipeline.md` 2.3 and gap 1b.
+
+zm89 booted it (e0497de9) and the photograph was black: with 33 entries NRF binds its fixed 33 x 8 x 6 ltc texture (an
+iPhone ISP's 8 x 6 tiles) and our 16 x 12 tiles were written outside it (`r tex 4 R16Unorm 33x8`, all 0). **Fixed
+2026-12-11, host-tested and built (`out/camera-tone2`), not booted:** 65 entries, for which NRF makes a texture of the
+blob's own tiles (65 x 16 x 12, as the soft LTM's).
+
 ### The video decoder (fix/hw-decode, 2026-11-24; host-tested, built; not yet booted on the phone)
 
 **The fault [F, `out/session-logs/2026-11-24-mac-gpumem/live.log`].** YouTube in Safari lagged and the phone got hot.
@@ -5372,16 +6658,118 @@ decoder"):
 
 **The lines.**
 - xnuhost: `decoder: on: mediacodec-helper backend, H.264, HEVC, VP9, AV1 (decoder-codecs=)`,
-  `decoder: session N: VP9 1920x1080 on mediacodec-helper`, and
+  `decoder: session N: VP9 1920x1080 on mediacodec-helper (opened in X ms on the vCPU)` (with
+  `decoder-open-async=1`: `(opened in X ms off the vCPU; K asked meanwhile)`), and
   `decoder: session N: pictures 1920x1080 at a stride of S`.
 - The helper: `encoder: helper: decoder: VP9 1920x1080: c2.qti.vp9.decoder, opened in N ms` and
   `encoder: helper: decoder: VP9 1920x1080: output ..., taken`.
 - Every 60 s while frames are decoded: `decoder: 60 s: decoded H.264 N, HEVC N, VP9 N, AV1 N of N fed; decode time
-  avg A ms, max M ms; dropped N; sessions N, opens refused N (mediacodec-helper)`.
+  avg A ms, max M ms; dropped N (at a drain's end D, at close C, not placed P, refused R); sessions N, opens refused N
+  (mediacodec-helper), opens with every session in use F; opens N (M off the vCPU, decoder-open-async), open time avg
+  X ms, max Y ms; frames queued while opening F` (the open timing since 2026-12-13; the drops by why and the opens
+  with all 4 sessions in use, the guest's `DroidVMVTHost: stage 1 failed: 12`, since rt-dec2).
+- rt-dec2 (2026-12-13): the helper says each drain that ended with frames fed and no picture (the first 3 of an open
+  attempt in a row, then every 100th): `encoder: helper: decoder: AV1 1080x1920: c2.qti.av1.decoder.low_latency: a
+  drain ended with 3 frame(s) fed and no picture (its output format never had a stride; empty outputs 0); 1 such
+  drain(s) in a row (decoder-fallback=0: kept)`, and with `decoder-fallback=1` the attempt it leaves: `...: 2 drains in
+  a row ended with frames fed and no picture (...): left for this codec (decoder-fallback=1), the next open takes the
+  next decoder`. dec1 (2026-12-13): AV1 decoded 0 of 38 fed (Instagram, c2.qti.av1.decoder.low_latency, 17 sessions)
+  and H.264 4 of 64 (Telegram's 384x384 stickers, c2.qti.avc.decoder.low_latency, one frame and a drain each); every
+  session that lost its pictures had an output format with no stride and no picture (`stride -1, slice height -1`),
+  every one that gave one had a stride (HEVC 42 of 42, H.264 4). VideoToolbox: `decoded 0 dropped 1` per sticker
+  session in 35-48 ms. Our guess (not proved): MediaCodec could not hand the component's pictures over as bytes and
+  gave none; the line above says it on the next boot, and `decoder-fallback=1` takes the next decoder, the
+  platform's software one (`c2.android.*`, AV1: dav1d then libgav1) last.
+- **AV1 on Qualcomm: the frames lacked a temporal delimiter (rt-av1, 2026-12-13).** The guess above was wrong for AV1.
+  - In dec2 (Instagram), the phone's logcat (read only) showed each input of `c2.qti.av1.decoder` and
+    `c2.qti.av1.decoder.low_latency` come back from the firmware with `V4L2_BUF_FLAG_ERROR`. `libqcodec2_v4l2codec.so`
+    `QC2V4l2PollThread::prepareInputsForDispatch` tests the returned buffer's flag 0x40 and logs
+    `QC2V4L2PollThread: [v4lav1DL_881] Unsupported input buffer`, three times for three frames.
+  - The firmware never parsed a sequence: the output format stayed the configured one (`stride -1`), where HEVC's
+    gives `stride 768`.
+  - dav1d decoded the same bytes (`stride 1080`), 18 of 58 at avg 513 ms. An ffmpeg IVF decoded 15 of 15 on
+    `c2.qti.av1.decoder` (`encctl decode`, 2026-12-03). ffmpeg's IVF muxer inserts a temporal delimiter OBU before
+    every frame; AV1 in MP4 drops them, and VideoToolbox's samples (the guest's `dfrm`, with the av1C's sequence
+    header before the first) have none.
+  - `decoder-av1-td=1` (default 0) puts the delimiter (`0x12 0x00`) at the start of each such frame, before any
+    sequence header put in front of it.
+  - The line, once a session: `encoder: helper: decoder: AV1 1080x1920: its frames have no temporal delimiter (AV1
+    from MP4): one is put before each (decoder-av1-td=1)`. With the switch at 0 the line names the refusal instead.
+  - Reproduce on the phone with `encctl decode t-av1.ivf --strip-td` (MP4-style frames) and add `--av1-td` for the
+    fix.
+  - Host-tested; not booted. The firmware's exact rule (whether a delimiter must start every temporal unit) is
+    inferred from the IVF/MP4 difference; the boot will prove or disprove it.
+  - keep2 (2026-12-13, Instagram, `decoder-av1-td=1`): still no picture from `c2.qti.av1.decoder(.low_latency)` for
+    1080x1920 and 1440x2560 (`a drain ended with 3 frame(s) fed and no picture (its output format never had a
+    stride)`). The other IVF/MP4 difference: AV1 in ISOBMFF lets a sample's last OBU (and the av1C's configOBUs'
+    last) leave out its size field (`obu_has_size_field 0`: it runs to the end of the sample), where the
+    low-overhead format an IVF carries gives every OBU its size. `decoder-av1-sizes=1` (default 0) gives a frame's
+    last OBU its size (`decoder::av1_sized`; a frame whose OBUs all have one is not copied).
+  - A lasting line, once a decoder session, whatever the switches: `encoder: helper: decoder: AV1 1080x1920: first
+    frame N bytes, OBUs (type, size): 1 size S, 6 to the end (B bytes, no size field); first bytes 0a 0b ...; sizes
+    added to its last OBU|to none (decoder-av1-sizes=N)`: what the guest feeds (the av1C's sequence header first),
+    to compare with what `encctl decode t-av1.ivf` feeds. A sequence header without its size field in the guest's
+    configOBUs (the first OBU reading "to the end") cannot be split from the frame here: that would need the
+    guest's `streamHeaders` (kernel gen codec) to add it. Host-tested; not booted.
+  - `encctl decode` on the S25 Ultra (2026-12-13, One UI, `c2.qti.av1.decoder`): a libaom 1080x1920 IVF decodes 60 of
+    60 with `--strip-td` (no delimiters, as MP4 samples) as well as without it, and 1, 3 or 8 frame files decode all
+    their frames at the drain. So the missing temporal delimiter is not why Instagram's frames gave no picture, and
+    neither is a short run before a drain. What the guest feeds for Instagram differs in another way: `decoder-dump=1`
+    (default 0, a lasting tool) saves each VP9 or AV1 session's first 120 frames, as fed, as an IVF under
+    `/data/local/tmp/oneios/decdump` for `encctl decode` to replay.
+  - **The cause (2026-12-13, decoder-dump on the S25 Ultra): two different sequence headers.** Instagram's AV1 samples
+    carry their own sequence header OBU, and the guest also puts the av1C's configOBUs (a sequence header) before a
+    session's first frame: each first frame fed was `OBUs (type, size): 1 size 15, 1 size 15, 6 size N`, and the two
+    headers differ (`... df bf 80 5f 02 ...` in the av1C, `... df bf 9d 5f 32 ...` in the sample). dav1d takes the
+    last; Qualcomm's AV1 firmware gives no picture. The 10 sessions saved from Instagram reels (608x1080 to
+    1440x2560) replayed with `encctl decode` on One UI: 0 of 21 frames as fed; 21 of 21 with the first sequence header
+    cut out (decode avg 34-47 ms). `decoder-av1-seq=1` (default 0) keeps only the last sequence header before a frame
+    (`decoder::av1_one_sequence_header`), and the header sent again after a drain is that last one too
+    (`decoder::stream_headers`); line once a session: `decoder: WHAT: a frame with more than one sequence header
+    (the av1C's, then the stream's own): only the last kept (decoder-av1-seq=1)`. `decoder-av1-td` and
+    `decoder-av1-sizes` are not needed for it.
+    Phone-booted 2026-12-13 (S25 Ultra, rt-av1seq: xnuhost 7545fdee, oneios-encoder 055bcf3e, kernel-pread1,
+    `decoder-av1-seq=1` with `decoder-av1-td=0`, `decoder-av1-sizes=0`): 8 reels flicked in Instagram, every AV1 session on
+    `c2.qti.av1.decoder.low_latency` got an output with a stride (`stride 1152` at 1080x1920, `1536` at 1440x2560), and
+    `decoder: 60 s: decoded ... AV1 1957 of 1957 fed; decode time avg 7.5 ms, max 26 ms; dropped 0`, no drain without
+    a picture and no fallback to dav1d (before: 0 pictures, dav1d 18 of 58 at avg 513 ms).
+    Since 2026-12-13 the galaxy-s25-ultra host row sets `decoder-av1-seq=1` (runtime/bridges/hw/host_device.rs); other
+    phones keep 0. Rollback: `oneios-tool phone conf set decoder-av1-seq=0`.
+  Since rt-spam3 (2026-12-13), when the helper says them, it ends with `; of the decode time (N pictures): waiting
+  for the guest's capture buffers avg W ms, copying into them avg C ms (max M ms, decoder-place-threads=T)`. The
+  decode time runs from a frame's feed to its picture placed in a CAPTURE buffer, so it includes the wait for one
+  the guest has freed (it keeps 4) and the copy. dec1's HEVC `decode time avg 117-186 ms, max 789 ms` cannot be
+  split without this tail; the guest's `dfrm to Demt avg 39-192 ms` is the same span. The tail answers whether the
+  codec, the guest's buffers or our copy takes it.
 - The guest: `ONEIOS CODEC: decoded: avc1 N, hvc1 N, vp09 N, av01 N; dropped ...; dfrm to Demt avg N us, max N us
   (N frames)` at the codec report's 30 s cadence.
 
-**Switches:** `decoder=auto|off`, `decoder-codecs=` (docs/switches.md).
+**Switches:** `decoder=auto|off`, `decoder-codecs=`, `decoder-open-async=0|1` (2026-12-13, off: the open off the
+vCPU, its STREAMON answered at once; runtime/bridges/encoder/README.md), `decoder-place-threads=0..8` (rt-spam3,
+2026-12-13, 0: one thread, as before): the picture's copy from MediaCodec's output buffer into the CAPTURE buffer in
+N strips of rows on N scoped threads of the helper (`OutLayout::place_split`), never one thread's 3 MiB copy per
+picture on the frame path (docs/switches.md), `decoder-fallback=0|1` (rt-dec2, 2026-12-13, 0: off):
+an open attempt whose drains end twice in a row with frames fed and no picture is left for its codec in the helper
+process, the next open taking the next attempt; with it the platform's software decoders are the last attempts
+(docs/switches.md).
+
+**The CAPTURE buffers and the surfaces (2026-12-13, rt-dec3 + kernel dec3; host-tested, built, not booted).** spam3
+(Instagram, HEVC 720x1280): decode avg 137-171 ms a picture, of it 67-89 ms waiting for a CAPTURE buffer, the copy under
+1 ms; videocodecd held 468 imported IOSurfaces of 1-2 MiB (661 MiB wired) for about 90 s. The guest had 4 CAPTURE
+buffers (`DroidVMVTHost: capture 720x1280 stride 768, 4 buffers`: the device's `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE` 2
+plus its own two), and its worker gave each back only after the Dbuf round trip to VideoToolbox, the copy into the
+surface and the Demt round trip (`workerMain`, one picture at a time). Each Dbuf's surface is looked up through the
+session's own IOSurface client, which holds every surface it looked up until the session closes.
+- `decoder-capture-buffers=N` (xnuhost, 0..12; 0, the default: 4, as before): the device answers N less two, so the
+  guest asks N; each session takes at most a third of the 48 MiB pool (720x1280: 11, 1080x1920: 5, never fewer than 4).
+- `oneios-dec-early-requeue=1` (boot argument, codec edit 14; 0, the default: as before): the guest gives the CAPTURE
+  buffer back as soon as its picture is copied into the surface, before the Demt round trip (not a drain's LAST buffer).
+- Lasting lines: xnuhost's decoder line ends with `; capture buffers B a session (N asked, decoder-capture-buffers=K);
+  as a picture left, the guest held avg H of them, all of them A times` (A: the pictures after which the decoder had no
+  buffer left); the guest's `ONEIOS CODEC: decoder buffers: CAPTURE given back as the picture was copied E, after the
+  Demt D (dec-early-requeue X); surfaces the decoder sessions hold S (most M), looked up L since boot, B beyond a
+  session's table`, with the decoded line every 30 s. S and M say whether the 468 surfaces are the sessions' lookups
+  (ours, held until the session closes) or VideoToolbox's own pool; that is not known yet.
 
 **Tested [F, the build laptop].**
 - `cargo test -p oneencoder`: the decoder's unit tests, and `tests/decoder.rs`. That test runs the guest's V4L2
@@ -5435,7 +6823,7 @@ environment variable that is set) > the table's default > the built-in default.
 | Name | Matched by | Defaults it changes | Why, and what is not set |
 |---|---|---|---|
 | `galaxy-s24-ultra` | `SM-S928*` (every S24 Ultra model number: below), `e3q`, SoC `SM8650`, platform `pineapple` | `pen=auto`, `encoder=auto`, `session-mode=takeover`, `display-ack=send`, `gpu-level=hold`, `gpu-anim-hold-ms=1200`, `cpu-ui-hold-ms=250`, `sensors-hz=20`, `ram-session-reserve=2048M`, `thermal-cap-uclamp-max=448`, `thermal-cap-dwell-ms=120000`, `boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1`, `ONEIOS_CPU_FAST_FIRST=1`, `ONEIOS_CPU_PIN_CORE_CTL=1` (2026-12-07) | the home device: promoted from the owner's stable Boot 15k/15l S24 Ultra config (settled at 114–168% host CPU, case 30.2 °C, SoC 37–57 °C, 0 thermal bounces; vs issue #133 defaults at 740% CPU / 50.5 °C case / 26 bounces under legacy `0x63` crowding without uclamp or `0115`/`0117`/`0125`). SM-S928 Takeover replaces the listed clock holds with `gpu-level=deadline`, `gpu-anim-hold-ms=0` and `cpu-ui-hold-ms=100`. The updated switch defaults to DRM when a DRM card is present and no display override is set; only DRM Takeover defaults to `gpu-kgsl-ui-rb=1`. It uses the parallel CPU display copy unless `display-drm-gpu-blit=1` is set explicitly. Older switch scripts retain SHM unless configured explicitly. Hosted mode and other model families keep their existing defaults. `takeover: true`: `session-mode=takeover` is default in sessions (`session-mode=hosted` overrides) |
-| `galaxy-s25-ultra` | `SM-S938*`, `pa3q`, `SM8750`, platform `sun` [F] (YumikoHayamato/OneiOS: the fork's SM-S938B) | `panel-fallback=1440x3120@120`, `width=880`, `height=1912`, `scale=2`, `hz=60` (2026-12-08, DriftCore647), `pen=auto`, `encoder=auto`, `session-mode=takeover`, `display-ack=send`, `gpu-level=deadline` (2026-12-08; was `hold` + `gpu-anim-hold-ms=1200`), `cpu-ui-hold-ms=250`, `sensors-hz=20`, `ram-session-reserve=2048M`, `thermal-cap-uclamp-max=320` (2026-12-08; was 448), `thermal-cap-dwell-ms=120000`, `boot-args-add` (built-in buttons/haptics + `0117`/`0122`/`0125`/prox/baro), `ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3`, `ONEIOS_THERMAL_SKIN=39,42,44,46,47` (2026-12-08: the step from a 47 C case), `ONEIOS_CPU_FAST_FIRST=1`, `ONEIOS_CPU_PIN_CORE_CTL=1`, `ONEIOS_CPU_ALL_P=1` | [F] the fork's sessions 1-7 (2026-11-19, One UI 9.0) + DriftCore647 sessions 1-19 + S24 Ultra Boot 15k/15l thermal/efficiency defaults (2026-12-07). Not set: the backlight (`panel0-backlight` max 12750 [F], One UI's manual top not measured on this phone; the S26's 2300 is not assumed). `ONEIOS_CPU_ALL_P=1` puts all 8 homogeneous Oryon cores in P so no `oneios-cpufreq-classes` override is added |
+| `galaxy-s25-ultra` | `SM-S938*`, `pa3q`, `SM8750`, platform `sun` [F] (YumikoHayamato/OneiOS: the fork's SM-S938B) | `panel-fallback=1440x3120@120`, `width=880`, `height=1912`, `scale=2`, `hz=60` (2026-12-08, DriftCore647), `pen=auto`, `encoder=auto`, `session-mode=takeover`, `display-ack=send`, `gpu-level=deadline` (2026-12-08; was `hold` + `gpu-anim-hold-ms=1200`), `cpu-ui-hold-ms=250`, `gpu-kgsl-ui-rb=1` (2026-12-12, not booted: the render server's GPU work above cameracaptured's still jobs, zm149's photo freezes; [gpu.md](gpu.md) 2.2b), `sensors-hz=20`, `ram-session-reserve=1024M` (2026-12-12: 2048M before; zm188/zm189 at 1664M kept the host at 1296-1342 MiB at its lowest while iOS starved, so 6656 MiB instead of 6144, not booted; docs/booter.md 2.2. 2026-12-11: 1664M with `ram-fit-rbin=1` from f59ccb68 until zm110 starved the guest at 5632 MiB: [booter.md](booter.md) 2.2, "zm104 and the Rbin term"), `boot-args-add` also XNU's `memorystatus_reaper_minimum_age_seconds=60 memorystatus_reaper_threshold_mb=1536` (the long-idle reaper from the first minute: [userland.md](userland.md), "The long-idle reaper"), `thermal-cap-uclamp-max=320` (2026-12-08; was 448), `thermal-cap-dwell-ms=120000`, `boot-args-add` (built-in buttons/haptics + `0117`/`0122`/`0125`/prox/baro + `oneios-fault-around=8`, kept after the 2026-12-11 A/B, [booter.md](booter.md) 2.2 "What fits on the S25 Ultra"; `oneios-fault-around-shared=0`, hosted 0136, 2026-12-11, not booted), `host-provider-swap-max=64M` (2026-12-11; was 1024M), `takeover-stops=strip` (2026-12-11; off after zm100 and zm102 ended in its Gate A failsafe on installd, on again since zm104 and zm105 returned in place with USB up: [booter.md](booter.md) 2.9d), `xhmap=auto` (2026-12-11, the oneios_xhmap module, [runtime/xhmap/README.md](../runtime/xhmap/README.md); booted in zm104 and zm105: unreclaimable slab 311-370 MiB), `ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3`, `ONEIOS_THERMAL_SKIN=39,42,44,46,47` (2026-12-08: the step from a 47 C case), `ONEIOS_CPU_FAST_FIRST=1`, `ONEIOS_CPU_PIN_CORE_CTL=1`, `ONEIOS_CPU_ALL_P=1`, `ONEIOS_CAMERA_FRAME=max`, `ONEIOS_CAMERA_PROVIDER_PAGEOUT=10` (2026-12-11: the camera provider's memory paged out 10 s after a close, runtime/bridges/camera/README.md; not booted), `ONEIOS_CAMERA_LENS_GUARD=3x:2.9:0.40:3.8,5x:4.9:0.80:4.0` (2026-12-12, runtime-post23: the 3x and 5x kept out of the HAL's ratio for a subject nearer than they focus or low light; `camera-lens-guard=0` the rollback; not booted); with its `takeover-stops=strip` the switch also restarts the sensors multihal and the audio HAL after its stops (`takeover-hal-restart=1`, 2026-12-12, booted zm137: the two HALs' 180-200% of spin gone, docs/booter.md 2.9d) | [F] the fork's sessions 1-7 (2026-11-19, One UI 9.0) + DriftCore647 sessions 1-19 + S24 Ultra Boot 15k/15l thermal/efficiency defaults (2026-12-07). Not set: the backlight (`panel0-backlight` max 12750 [F], One UI's manual top not measured on this phone; the S26's 2300 is not assumed). `ONEIOS_CPU_ALL_P=1` puts all 8 homogeneous Oryon cores in P so no `oneios-cpufreq-classes` override is added |
 | `galaxy-s25` | `SM-S931*`, `pa1q`, `SM8750`, `sun` [F] (the `S931BXXUCDZIF` vendor_boot DT compatible list) | `panel-fallback=1080x2340@120`, `corner-radius=34`, `encoder=auto`, `session-mode=takeover`, `hw-backend-thermal=treble`, `hw-backend-fallback=1`, `display-ack=send`, `clocks-top=oneui`, `gpu-level=deadline`, `gpu-anim-hold-ms=400`, `cpu-ui-hold-ms=100`, `sensors-hz=20`, `ram-session-reserve=2048M`, `thermal-cap-uclamp-max=320`, `thermal-cap-dwell-ms=60000`, `boot-args-add` (built-in buttons/haptics + `0117`/`0122`/`0125`/prox/baro), `ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3`, `ONEIOS_THERMAL_SKIN=39,42,44,46,47`, `ONEIOS_CPU_FAST_FIRST=1`, `ONEIOS_CPU_PIN_CORE_CTL=1` | [F] a 1080x2340 panel (`PA1_S6E3FAE_AMB616FL03`) with 34 dp / 102 px rounded corners (`corner-radius=34`, NoNameBuilder/OneiOS `120df342`); built-in side and power keys (`23b9b85f`); case temperature from the stock `android.hardware.thermal` HAL `SKIN` sensor with file fallback (`9bed1282`); the base-model efficiency defaults do not establish a fix for delayed GPU startup or hard resets (#149) |
 | `galaxy-s25-plus` | `SM-S936*`, `pa2q`, `SM8750`, `sun` [F] | `panel-fallback=1440x3120@120`, `hw-backend-haptics=treble`, `hw-backend-fallback=1`, `encoder=auto`, `session-mode=takeover`, `display-ack=send`, `gpu-level=hold`, `gpu-anim-hold-ms=1200`, `cpu-ui-hold-ms=250`, `sensors-hz=20`, `ram-session-reserve=2048M`, `thermal-cap-uclamp-max=448`, `thermal-cap-dwell-ms=120000`, `boot-args-add` (built-in buttons/haptics + `0117`/`0122`/`0125`/prox/baro), `ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3`, `ONEIOS_CPU_FAST_FIRST=1`, `ONEIOS_CPU_PIN_CORE_CTL=1` | [F] QHD+ 1440x3120@120 panel, built-in side/power keys, hardware encoder, Treble `IVibrator` haptics default with evdev fallback (native `sec_vibrator_inputff` unverified `[U]`), plus the shared 12 GB Snapdragon flagship thermal/efficiency defaults (2026-12-07) |
 | `galaxy-s26-ultra` | `SM-S948*`, `m3q`, SoC `SM8850`, platform `canoe` [F] (YMGPwcca/OneiOS: the fork's SM-S948B, `S948BXXS4BZIG`; codename and platform since 2026-11-23, `docs/s26.md`) | `encoder=auto`, `session-mode=takeover`, `display-ack=send`, `gpu-level=deadline`, `s26-gpu-refresh-budget=1`, `s26-gpu-blob-prep=1`, `gpu-anim-hold-ms=1200`, `cpu-ui-hold-ms=250`, `sensors-hz=20`, `ram-session-reserve=2048M`, `thermal-cap-uclamp-max=448`, `thermal-cap-dwell-ms=120000`, `hz=60`, `clocks-top=oneui`, `boot-args-add` (`0117`/`0122`/`0125`/prox/baro), `ONEIOS_BRIGHT_MAX=2300`, `ONEIOS_AUDIO_PROBE_PREFILL=1`, `ONEIOS_CPU_FAST_FIRST=1`, `ONEIOS_CPU_PIN_CORE_CTL=1` | [F] `ONEIOS_AUDIO_PROBE_PREFILL=1` + `ONEIOS_BRIGHT_MAX=2300` (conservative manual top vs 12750 HBM), plus the shared 12 GB+ Snapdragon flagship thermal/efficiency defaults (2026-12-07). `hz=60` + `clocks-top=oneui` [F] (2026-12-08, YMGPwcca/OneiOS `integration/sm8850-upstream`: its SM-S948B sessions of 2026-12-07 ran upstream's runtime at `hz=60` with One UI's CPU ceilings and still hit a 91.1 C CPU zone; not booted with this row, `docs/s26.md`). `takeover: true` (`session-mode=hosted` overrides) |
@@ -5458,7 +6846,7 @@ each one below: `runtime/bridges/hw/test_hw_backend.rs`, `host.rs`, `scripts/por
 | SM-S928N, SM-S9280 | Korea, China | e3q, SM8650 [I]; not booted with iOS |
 | SC-52E, SCG26 | Japan (docomo, au) | not `SM-S928`, codename [U]: they get this entry by their SoC (`SM8650`, the SoC's entry, no defaults either); the OneOS fork's profile (`SM-S928*` and `e3q` and `SM8650`, all three) does not match them, so its iOS 27 card warns them as another phone (not refused) |
 
-Which keys an entry may hold: xnuhost settings that `config.rs` merges as device defaults (`gpu`, `panel-fallback`, `corner-radius`, `artwork-subtype`, `boot-args-add`, `thermal-cap`, `thermal-cap-dwell-ms`, `thermal-cap-uclamp-max`, `display-ack`, `gpu-anim-hold-ms`, `cpu-ui-hold-ms`, `gpu-level`, `s26-gpu-refresh-budget`, `s26-gpu-blob-prep`, `hz`, `width`, `height` and `scale` (one frame), `ram-heap`, `ios16-serial`, `return-graceful-ms`, `astc`, `pen`, `encoder`, `session-mode`, `wifi`, `sensors-hz`, `memory-class`, `brightness-hold-off`, `task-trim-idle`, `cpu-pin`, `wifi-cell-if-no-wifi`, `cell-iradio`, `ram-*`, `hw-backend*`; an entry with another key makes xnuhost refuse to start, and the test `config::tests::host_device` forces every entry and checks each default lands), and environment variables a bridge reads (`ONEIOS_BRIGHT_MAX`, `ONEIOS_THERMAL_SOC_TRIPS`, `ONEIOS_THERMAL_SOC_SAMPLES`, `ONEIOS_THERMAL_CAP_DWELL_MS`, `ONEIOS_CPU_*`; xnuhost sets them while it has one thread, without overwriting a variable the session set). **Unknown Android phones** (no matching row, with Android properties present and `host-device` not `none`) default haptics to the Treble `IVibrator` HAL with evdev fallback (`hw-backend-haptics=treble`, `hw-backend-fallback=1`) unless `hw-backend` or `hw-backend-haptics` is set explicitly; phones with verified native `sec_vibrator_inputff` (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`, `galaxy-s26-ultra`) stay on the native evdev backend. `gpu`'s default moved with this: unset until the config's finish (C: `xh_config_finish`), so an image set's `gpu=` is now taken (it was read and dropped before; no image this tree writes has one).
+Which keys an entry may hold: xnuhost settings that `config.rs` merges as device defaults (`gpu`, `panel-fallback`, `corner-radius`, `artwork-subtype`, `boot-args-add`, `thermal-cap`, `thermal-cap-dwell-ms`, `thermal-cap-uclamp-max`, `display-ack`, `gpu-anim-hold-ms`, `cpu-ui-hold-ms`, `gpu-kgsl-ui-rb` (2026-12-12), `gpu-level`, `s26-gpu-refresh-budget`, `s26-gpu-blob-prep`, `hz`, `width`, `height` and `scale` (one frame), `ram-heap`, `ios16-serial`, `return-graceful-ms`, `astc`, `pen`, `encoder`, `session-mode`, `wifi`, `sensors-hz`, `memory-class`, `brightness-hold-off`, `task-trim-idle`, `cpu-pin`, `wifi-cell-if-no-wifi`, `cell-iradio`, `ram-*`, `hw-backend*`; an entry with another key makes xnuhost refuse to start, and the test `config::tests::host_device` forces every entry and checks each default lands), and environment variables a bridge reads (`ONEIOS_BRIGHT_MAX`, `ONEIOS_THERMAL_SOC_TRIPS`, `ONEIOS_THERMAL_SOC_SAMPLES`, `ONEIOS_THERMAL_CAP_DWELL_MS`, `ONEIOS_CPU_*`; xnuhost sets them while it has one thread, without overwriting a variable the session set). **Unknown Android phones** (no matching row, with Android properties present and `host-device` not `none`) default haptics to the Treble `IVibrator` HAL with evdev fallback (`hw-backend-haptics=treble`, `hw-backend-fallback=1`) unless `hw-backend` or `hw-backend-haptics` is set explicitly; phones with verified native `sec_vibrator_inputff` (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`, `galaxy-s26-ultra`) stay on the native evdev backend. `gpu`'s default moved with this: unset until the config's finish (C: `xh_config_finish`), so an image set's `gpu=` is now taken (it was read and dropped before; no image this tree writes has one).
 
 **The log line** (xnuhost's start, right after `xnuhost: session ABI ...`):
 
@@ -5605,6 +6993,12 @@ limits scaled to the host panel's 500 nits; a brightness default, so with an A/B
   and the image set's `sensors-hz=` win): half the reports; rotation is computed by the guest from each frame and needs
   no more. The S24 Ultra keeps 50. Not booted. Left: demand-driven reports (none while no client set a report
   interval), which needs a Report Interval feature in the motion devices' descriptors (`DroidVMMotionHid.inc`).
+- **Batching (2026-12-12, host-tested, not booted).** `sensors-batch-ms=N` (the galaxy-s25-ultra row: 50) asks the hub
+  for one report of the motion sensors a period, not one a sample (zm130 under the Camera: 94614 reports a minute each
+  for the accelerometer and gyroscope, the hub at 1920 Hz); each report gives the guest its latest sample once; a refused
+  period streams as before. Booted as zm133: 36 samples a read; its 888 frames a minute (14.8 Hz) were xnuhost's pacing
+  refusing reports a few ms early, fixed by a grid of due times (post18). `runtime/bridges/sensors/README.md` "Batching"
+  has the proof lines and the rollback.
 
 **S23 and S26 Ultra motion cadence candidate.** [Issue #281](https://github.com/akshaynexus/OneiOS/issues/281) and
 [BlueOutside's S26 Ultra capture](https://github.com/BlueOutside/OneiOS/commit/7322048779af2e7d5482dea678d5cd62cea4d8fe)
@@ -5684,6 +7078,51 @@ host whose cores are all P but of different speeds lends its slowest cores to th
 read-only phone probe (`tools/probe/s25-probe.sh`), and — for the S25 Ultra (SM-S938, pa3q) — the Adreno 830 fence
 default (`0007-a830`), `virgl_fence_table_init`, the host profile, `scripts/port/verify-host.sh`,
 `scripts/phone/ssh-forward.sh` and the guest shell builders ([s25.md](s25.md), "Galaxy S25 Ultra"). The S24 Ultra sections above stay as they were.
+- **Photo, Video and the front camera on the S25 Ultra (2026-12-10, zm23-zm26).** The photo request reaches our lens
+  group (`StillImageCaptureNow` listed on the group) and a still is given through a pool of ours; the output handlers are
+  kept only when they are blocks (CMCapture sets them to `NSNull` when the graph stops: that was the SIGBUS at the switch
+  from Photo to Video); video green ghost mitigation and the inferred depth type are answered off. Details, proof lines
+  and what is still open (the Photonic engine's -6680, the recording that never starts): `userland/camera/README.md`.
+- **12 MP frames, sensor IDs and the frame rate on the S25 Ultra (2026-12-10, zm27-zm29).** The 4K runtime, kernel and
+  plug-in together carry 4080x3060 at 30 fps from the HAL to the guest (`camera: on: 4080x3060 at 30 fps`). The
+  ultra-wide and telephoto streams have V54's sensor IDs (0x0972, 0x0973) instead of 0, which stopped every video
+  frame at the motion attachments; the front camera no longer aborts (its formats deliver no depth); the photo's
+  compressed formats are answered off. Open: the preview reaches the graph at about one frame a second, at 1080p and
+  12 MP alike, because handing a frame to the graph takes seconds (the 10 s rate lines of the helper, xnuhost and the
+  plug-in: `runtime/bridges/camera/README.md`, "The frame rate, at each step"); the microphone opened in 10 s (fixed in zm31: 103 ms). zm31: with the camera provider's leak cleared the guest got
+  5376 MiB instead of 2816 and the frames reached it at 13.6 fps instead of 0.6-0.9 (`runtime/bridges/camera/README.md`,
+  "Samsung's camera provider keeps each session's memory").
+  The hub still scaled every 4080x3060 frame into the 2304x1650 preview on the CPU (101 ms a frame, 8.9 fps): since
+  camera-pf2 (2026-12-10; built and host-tested, not booted) it asks the phone's camera for the preview's own size and
+  the host takes 1920x1440, which the ISP scales in hardware; a photograph asks the full picture for its frame
+  (`userland/camera/README.md`, "The preview at the ISP's size"; off: `oneios-camera-preview-ask=0`). The same build
+  keeps a stream given back while it streams running for the next graph, so the switch from PHOTO to VIDEO no longer
+  freezes the preview and records no frame (zm31; "A stream given back while it streams").
+  zm34 booted camera-pf2: the PHOTO to VIDEO switch no longer froze, but the preview was still asked at 4080x2920 (the
+  Photo format's PrimaryScaler configuration has no Width or Height, only its pool) and each 12 MP frame was scaled
+  into all three back lenses' buffers (the group's secondary configuration, telephoto with its streaming outputs off,
+  was not applied): 8.8-21.9 fps, 24-118 ms of scaling a frame. Since camera-pf3 (built, not booted) the hub takes an
+  output's size from its pool and the group applies `SecondaryStreamConfigurationByPortType` (one or two buffers a
+  frame, not three) (`userland/camera/README.md`, "The preview at the ISP's size", zm34).
+  zm35 booted it: the host streamed 1920x1440 at 30 fps, the hub handed out 13-24 fps with 21-48 ms of scaling a frame
+  for about 1 ms of arithmetic (24-728 page faults a frame while the pageout ran hard), and a photograph's 12 MP frames
+  were scaled into the preview before the still (707 ms a frame). Since 2026-12-10 (host-tested, not booted) the
+  plug-in wires the graph's buffers and the frame buffers it touches each frame (`oneios-camera-wire=0` off), splits
+  the scaling into bands of rows over the CPUs (`oneios-camera-bands=0` off), gives a photograph's frame to the still
+  output first and not to the preview (`oneios-camera-still-first=0` off), and keeps the preview's ask while no output
+  is sized between two graphs (`userland/camera/README.md`, "The preview's faults, the scaler's bands and a photograph
+  first"). zm37 booted it: 28.9-29.4 fps to the guest, the hub 13-24 fps; the buffers' touch fell from 19.4 ms to
+  0.07-0.44 ms a frame, but the guest ran out of memory (cameracaptured's own Metal 1.7 GiB, `oneios-mem: free 1 MiB`)
+  and the frame buffers' map was refused, so each frame was copied into a pageable 18.9 MB buffer the kernel wired for
+  each read. Since then (built, not booted) the wired set is bounded (24, let go when unfilled) and the copy asks the
+  frame's size into a wired part of that buffer ("The wired set bounded, the copy's room and its wiring").
+  zm52 (a lens-switching run) fell from 21.7 to 2.6-5.1 fps with 3101 page faults a frame, 19-93 new graph buffers a
+  10 s and the guest at 22 MiB free (wired 4300 MiB: GPU 2308, IOSurfaces 906) until jetsam killed the camera: the
+  graph's pools (`MaximumBufferAge 0`) grew by every frame a lagging graph held, each new surface faulting and
+  converted into a Metal image of its own. Since then (host-tested, not booted) a streaming output's pool makes at most
+  its `MinimumBufferCount` plus the 3 the hub holds and a frame is dropped when none is idle
+  (`oneios-camera-pool-bound=0` off), and the lenses' buffers stay wired 30 s unfilled, so a switch back does not wire
+  them again (`userland/camera/README.md`, "The graph's pools bounded, the lenses' buffers kept wired").
 
 ### S26 Ultra baseband experiment
 

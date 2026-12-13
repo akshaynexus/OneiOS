@@ -57,6 +57,26 @@ fn motion_boot_arg_on(boot_args: &str) -> bool {
 /// the guest maps. 48 MiB fits 1080p-class widget/screenshot snapshots across the device's session slots; with the 8
 /// MiB GPU pool it stays under the hosted kernel's 64 MiB mappable-pool bound (the RAM layout below).
 pub const MEDIA_POOL_BYTES: u64 = 48 << 20;
+/// The media pool of a host whose camera gives more than 1920x1080 (camera-frame=, ONEIOS_CAMERA_FRAME; the
+/// galaxy-s25-ultra row: max): a 3840x2160 recording's four NV12 OUTPUT pictures are 49.8 MB, more than 48 MiB, and
+/// with one or two coded buffers need about 54-59 MB. 56 MiB with the 8 MiB GPU pool is the hosted kernel's 64 MiB.
+pub const MEDIA_POOL_BYTES_4K: u64 = 56 << 20;
+// Checked when built: within the hosted kernel's bound (0024-gpu-pool) with the GPU pool, and room for a 4K recording's
+// four NV12 OUTPUT pictures and one coded buffer (media_device.rs).
+const _: () = assert!(GPU_POOL_BYTES + MEDIA_POOL_BYTES_4K <= 64 << 20);
+const _: () = assert!(MEDIA_POOL_BYTES_4K >= 4 * 3840 * 2160 * 3 / 2 + 3840 * 2160 / 2 + 65536);
+
+/// The media pool for this session: [`MEDIA_POOL_BYTES_4K`] when the camera's frames go beyond 1920x1080, else
+/// [`MEDIA_POOL_BYTES`] (the S24 Ultra and the other rows, unchanged).
+pub fn media_pool_bytes(camera_frame: Option<&str>) -> u64 {
+    let env = std::env::var("ONEIOS_CAMERA_FRAME").ok();
+    let (w, h) = onecamera::meta::frame_limit_of(camera_frame.or(env.as_deref()));
+    if w > 1920 || h > 1080 {
+        MEDIA_POOL_BYTES_4K
+    } else {
+        MEDIA_POOL_BYTES
+    }
+}
 
 /// Where the kernel was placed: the first vCPU's start.
 pub struct Placed {
@@ -324,7 +344,7 @@ impl Session {
         // context's response buffer), then the video encoder's media pool (its V4L2 OUTPUT/CAPTURE buffers), then the
         // boot framebuffer the kernel's console draws into. The GPU pool and the media pool both lie between the
         // window's end and the framebuffer, which the hosted kernel lets a task map (0024-gpu-pool.patch,
-        // hosted_pa_in_gpu_pool, up to 64 MiB): GPU_POOL_BYTES + MEDIA_POOL_BYTES must stay under that.
+        // hosted_pa_in_gpu_pool, up to 64 MiB): GPU_POOL_BYTES + the media pool (media_pool_bytes) must stay under that.
         let (fb_width, fb_height) = (self.fb.0, self.fb.1);
         let fb_bytes = (fb_width as u64 * fb_height as u64 * 4 + 0x1f_ffff) & !0x1f_ffff;
         // An amdgpu host without KGSL (the Galaxy A56) under gpu=auto whose kernel's gpuaddon has no A56 plug-in is laid
@@ -352,7 +372,8 @@ impl Session {
             logi!("gpu: 2D only: {}", why);
         }
         let pool_bytes = if config.gpu != Gpu::TwoD && early_2d.is_none() { GPU_POOL_BYTES } else { 0 };
-        let media_bytes = if config.encoder != Encoder::Off { MEDIA_POOL_BYTES } else { 0 };
+        let media_bytes =
+            if config.encoder != Encoder::Off { media_pool_bytes(config.camera_frame.as_deref()) } else { 0 };
         let window = config.ram_bytes - fb_bytes - pool_bytes - media_bytes;
         // 2 MiB host pages for the RAM where this kernel allows them (fix-ram-hugepages; ramfix huge_choose): shmem THP
         // by madvise, only with the RAM held fixed (a give-back's pieces would split them).
@@ -536,6 +557,16 @@ impl Session {
             },
             u8::from(config.blk_late_flush)
         );
+        // blk-parallel-reads (2026-12-13, default off): a read served with the device's lock let go, when the driver takes it.
+        logi!(
+            "disk: reads {} (blk-parallel-reads={})",
+            if config.blk_parallel_reads {
+                "of several vCPUs overlap when the guest's driver asks for that (F_PARALLEL_READS)"
+            } else {
+                "one at a time per disk"
+            },
+            u8::from(config.blk_parallel_reads)
+        );
         self.disk_identity = vec![DiskIdentity::default(); config.disks.len()];
         for i in 0..config.disks.len() {
             let c = config.disks[i].clone();
@@ -545,7 +576,8 @@ impl Session {
             })?;
             self.image_set_disk(config, i, &disk)?;
             let (base, spi) = slots.next();
-            virtio_blk::create(base, spi, disk.clone(), config.blk_late_flush).ok_or(BootFailed)?;
+            virtio_blk::create(base, spi, disk.clone(), config.blk_late_flush, config.blk_parallel_reads)
+                .ok_or(BootFailed)?;
             let id = &self.disk_identity[i];
             logi!(
                 "disk {}: {}, {} MiB, {}{}{}{}",
@@ -640,6 +672,7 @@ impl Session {
                 let o = sensors::Options {
                     hz: config.sensors_hz,
                     coalesce_motion: config.coalesce_motion(),
+                    batch_ms: config.sensors_batch_ms,
                     light_index: config.sensors_light.map(|v| v as usize),
                     ..sensors::Options::default()
                 };
@@ -745,7 +778,12 @@ impl Session {
             // Device defaults and user overrides affect only the S26 Ultra profile.
             let hz = if ultra && config.s26_gpu_refresh_budget { self.fb.2 } else { 0 };
             crate::gpu3d_kgsl::set_refresh_budget(hz);
-            std::env::set_var("ONEIOS_GPU_KGSL_UI_RB", if config.gpu_kgsl_ui_rb { "1" } else { "0" });
+            std::env::set_var("ONEIOS_GPU_KGSL_UI_RB", config.gpu_kgsl_ui_rb.to_string());
+            // gpu-rings (2026-12-12, zm153): the submit-queue priorities and fence rings drm2kgsl offers (its DRM2KGSL_PRIORITIES).
+            std::env::set_var("DRM2KGSL_PRIORITIES", config.gpu_rings.clamp(1, 3).to_string());
+            // The camera daemon's GPU address room (= its GPU heap) is the render server's on the S25 Ultra: the photo's
+            // Photonic engine buffers outgrew a client's 2 GiB (zm38, zm39; gpu3d_kgsl::set_va_rooms, docs/gpu.md 2.3).
+            crate::gpu3d_kgsl::set_va_rooms(config.host.is_some_and(|h| h.0.name == "galaxy-s25-ultra"));
             if !config.gpu_priority {
                 std::env::set_var("ONEIOS_GPU_PRIORITY", "off");
             }
@@ -874,10 +912,21 @@ impl Session {
         }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
-        let prepare_blobs = config.s26_gpu_blob_prep && config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+        let prepare_blobs = should_prepare_blobs(config);
         let gpu_dev = if config.gpu_frame_offload && have_3d && kgsl {
-            logi!("gpu: S25 Ultra frame transfers run outside the virtio core lock");
-            virtio_gpu::create_3d_offloading_frames(base, spi, fb_width, fb_height, gpu, prepare_blobs)
+            logi!(
+                "gpu: S25 Ultra frame transfers run outside the virtio core lock{}",
+                if config.gpu_flush_yield { " (gpu-flush-yield=1)" } else { "" }
+            );
+            virtio_gpu::create_3d_offloading_frames(
+                base,
+                spi,
+                fb_width,
+                fb_height,
+                gpu,
+                prepare_blobs,
+                config.gpu_flush_yield,
+            )
         } else if prepare_blobs {
             virtio_gpu::create_3d_preparing_blobs(base, spi, fb_width, fb_height, gpu)
         } else {
@@ -980,7 +1029,23 @@ impl Session {
         machine.target_type = Some("V54".into()); // its board: iOS finds com.apple.jetsamproperties.V54.plist by it
                                                   // The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists;
                                                   // with them cameracaptured's owner-hide-vmm and /product unique-model (camera-vm=, camera-model=).
-        self.bridges.describe_cameras(config, &mut machine);
+                                                  // camera-model= other than the default needs hosted 0135 and the boot addon's liboneios-avgestalt.dylib
+                                                  // (audiomxd's webcam key, docs/hardware.md 7): the addon is read here (kept for the kernel's sidecar below).
+        let addon = addon_read.take().unwrap_or_else(|| {
+            sidecar(&config.kernel, "gpuaddon", 64 << 20)
+                .map(|blob| crate::addon::Addon { blob, cdhashes: Vec::new() })
+                .or_else(|| {
+                    crate::addon::runtime_addon(&config.runtime, self.image_set.as_ref().map(|s| s.build.as_str()))
+                })
+        });
+        let avgestalt = (
+            image
+                .windows(crate::addon::AVGESTALT_AUDIO_BOOT_ARG.len())
+                .any(|w| w == crate::addon::AVGESTALT_AUDIO_BOOT_ARG),
+            crate::addon::addon_has_file(addon.as_ref().map(|a| a.blob.as_slice()), crate::addon::AVGESTALT_DYLIB),
+        );
+        addon_read = Some(addon);
+        self.bridges.describe_cameras(config, &mut machine, avgestalt);
         // iOS 16.5 (20F66) finds its product by /product product-id (the iPhone X's) and shows the root's serial-number:
         // without them bluetoothd had no chip and crashed every 10 s, and About had no model name and no serial
         // (docs/userland.md, "The iOS 16.5 identity"). iOS 27 compares product-id too (MGIsDeviceOfType: CoreMotion's
@@ -1432,6 +1497,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn media_pool_follows_the_camera_frame() {
+        assert_eq!(media_pool_bytes(Some("1080p")), MEDIA_POOL_BYTES);
+        assert_eq!(media_pool_bytes(Some("max")), MEDIA_POOL_BYTES_4K);
+        assert_eq!(media_pool_bytes(Some("3840x2160")), MEDIA_POOL_BYTES_4K);
+    }
+
+    #[test]
     fn shipped_tree_merge() {
         let mut tree = Node::new("device-tree");
         tree.add("chosen").set_str("ours", "1").unwrap();
@@ -1549,6 +1621,56 @@ fn native_cellular_choice(request: Option<bool>, eligible: Result<(), &'static s
 /// A new OS build needs its userland-to-baseband ABI checked before widening this.
 fn native_cellular_guest_build(build: &str, s26_ultra: bool) -> bool {
     build == "24B156" || (!s26_ultra && build == "24A446")
+}
+
+/// Prepare guest udmabuf blobs outside the virtio-gpu core lock and `drm2kgsl` lock on Galaxy S25 Ultra and S26 Ultra
+/// so slow-lane `UDMABUF_CREATE_LIST` ioctls do not stall `backboardd`'s fast-lane `CMD_SUBMIT_3D`.
+/// Preserves `s26-gpu-blob-prep=0` as an explicit off-switch and leaves Galaxy S24 Ultra untouched.
+fn should_prepare_blobs(config: &Config) -> bool {
+    match config.host.map(|h| h.0.name) {
+        Some("galaxy-s26-ultra") => config.s26_gpu_blob_prep,
+        Some("galaxy-s25-ultra") => !config.given("s26-gpu-blob-prep") || config.s26_gpu_blob_prep,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod prepare_blobs_tests {
+    use super::should_prepare_blobs;
+    use crate::config::{Config, Host};
+
+    fn host(name: &str) -> Host {
+        Host(onebridges::hw::host_find(name).expect("host device"))
+    }
+
+    #[test]
+    fn s25_ultra_enables_blob_prep_by_default_with_off_switch() {
+        let mut c = Config::default();
+        c.host = Some(host("galaxy-s25-ultra"));
+        assert!(should_prepare_blobs(&c));
+
+        c.set("s26-gpu-blob-prep", "0").unwrap();
+        assert!(!should_prepare_blobs(&c));
+
+        c.set("s26-gpu-blob-prep", "1").unwrap();
+        assert!(should_prepare_blobs(&c));
+    }
+
+    #[test]
+    fn s26_ultra_follows_config_flag_and_s24_ultra_stays_off() {
+        let mut s26 = Config::default();
+        s26.host = Some(host("galaxy-s26-ultra"));
+        s26.s26_gpu_blob_prep = true;
+        assert!(should_prepare_blobs(&s26));
+        s26.set("s26-gpu-blob-prep", "0").unwrap();
+        assert!(!should_prepare_blobs(&s26));
+
+        let mut s24 = Config::default();
+        s24.host = Some(host("galaxy-s24-ultra"));
+        assert!(!should_prepare_blobs(&s24));
+        s24.set("s26-gpu-blob-prep", "1").unwrap();
+        assert!(!should_prepare_blobs(&s24));
+    }
 }
 
 #[cfg(test)]

@@ -41,12 +41,14 @@ enum To {
     Allow,
     Kill,
     List,
+    Ioctl,
 }
 
 /// Every system call traps (SIGSYS), except the stub's own: those whose instruction pointer is inside the stub's text
 /// and whose number the stub uses. mmap from the stub must name the RAM (its one memfd, or one of the dma-buf chunk
 /// descriptors of `ram-heap`), the trap memfd, or no file. iOS code issues `svc #0x80` with XNU's number in x16; Linux
-/// would read x8 and run something else, so nothing issued from outside the stub may reach Linux. Returns the
+/// would read x8 and run something else, so nothing issued from outside the stub may reach Linux. With oneios_xhmap
+/// (xhmap_fd not -1) the stub may also mmap that file and ioctl it, and no other file. Returns the
 /// instruction count, 0 when the text crosses a 4 GiB line.
 pub fn filter(
     f: &mut [XsFilterInsn; XS_FILTER_MAX],
@@ -55,6 +57,7 @@ pub fn filter(
     ram_fd: i32,
     ram_chunks: (i32, i32),
     trap_fd: i32,
+    xhmap_fd: i32,
 ) -> u32 {
     const ALLOWED: [u32; 11] = [
         98,  // futex
@@ -82,16 +85,27 @@ pub fn filter(
     insn(BPF_JGE_K, To::Next, To::Trap, text_lo as u32);
     insn(BPF_JGE_K, To::Trap, To::Next, text_hi as u32);
     insn(BPF_LD_W_ABS, To::Next, To::Next, 0); // system call number
-    insn(BPF_JEQ_K, To::Next, To::List, 222); // mmap: its file descriptor is argument 4
+    let xhmap = xhmap_fd >= 0;
+    insn(BPF_JEQ_K, To::Next, if xhmap { To::Ioctl } else { To::List }, 222); // mmap: its file descriptor is argument 4
     insn(BPF_LD_W_ABS, To::Next, To::Next, 16 + 4 * 8);
     // mmap from the stub: the RAM (the one memfd, or one of the ram-heap dma-buf chunk descriptors: they are one run,
     // admitted in two instructions, as a test per chunk does not fit XS_FILTER_MAX), the trap memfd, or anonymous
     // memory. A chunk left out of the run traps from the stub itself, and launchd's first maps cannot be made.
     insn(BPF_JEQ_K, To::Allow, To::Next, ram_fd as u32);
     insn(BPF_JEQ_K, To::Allow, To::Next, trap_fd as u32);
-    insn(BPF_JEQ_K, To::Allow, To::Next, 0xffff_ffff);
+    if xhmap {
+        insn(BPF_JEQ_K, To::Allow, To::Next, xhmap_fd as u32);
+    }
+    insn(BPF_JEQ_K, To::Allow, To::Next, 0xffff_ffff); // or anonymous memory
     insn(BPF_JGE_K, To::Next, To::Trap, ram_chunks.0 as u32); // < the run: trap
     insn(BPF_JGE_K, To::Trap, To::Allow, ram_chunks.1 as u32 + 1); // > the run: trap, else allow
+    let ioctl = prog.len();
+    if xhmap {
+        // ioctl (29), on the xhmap file only: its file descriptor is argument 0 (the accumulator still holds the number)
+        prog.push((BPF_JEQ_K, To::Next, To::List, 29));
+        prog.push((BPF_LD_W_ABS, To::Next, To::Next, 16));
+        prog.push((BPF_JEQ_K, To::Allow, To::Trap, xhmap_fd as u32));
+    }
     let list = prog.len();
     prog.push((BPF_LD_W_ABS, To::Next, To::Next, 0));
     for nr in ALLOWED {
@@ -110,6 +124,7 @@ pub fn filter(
             To::Allow => (allow - (i + 1)) as u8,
             To::Kill => (kill - (i + 1)) as u8,
             To::List => (list - (i + 1)) as u8,
+            To::Ioctl => (ioctl - (i + 1)) as u8,
         }
     };
     for (i, &(code, t, fl, k)) in prog.iter().enumerate() {
@@ -130,6 +145,56 @@ pub struct TaskCounts {
     pub fatal: u64,
     pub live: u32,
     pub most: u32,
+    /// 2026-12-13: the time the vCPUs waited in `destroy` for the kills of the tasks they ended (the kill to the
+    /// factory's report, the kernel's pmap_destroy holding its vCPU with interrupts masked), in all and the longest one
+    /// since the last line (`tick` starts it again).
+    pub wait_us: u64,
+    pub wait_max_us: u64,
+    /// task-death-async (2026-12-13): the destroys that returned once the kill was sent (no thread of the task
+    /// released), and of those reported dead since, how many and the time from the kill to the factory's report, in all
+    /// and the longest since the last line.
+    pub unwaited: u64,
+    pub reported: u64,
+    pub death_us: u64,
+    pub death_max_us: u64,
+}
+
+/// The 60 s line of mach_absolute_time with a scaled timebase (2026-12-11), when either count moved:
+///   timebase: 60 s: 1843200 mach_absolute_time traps through the stub's SIGSYS (30720/s); 4 stubs read the counter in place (+0)
+/// `traps`: the -3/-4 traps the stubs answered in `seconds`; `stubs`: the trap stubs rewritten since the start
+/// (timebase-inline), `before` at the last line.
+pub fn timebase_line(traps: u64, seconds: u64, stubs: u64, before: u64) -> Option<String> {
+    if traps == 0 && stubs == before {
+        return None;
+    }
+    Some(format!(
+        "timebase: {} s: {} mach_absolute_time traps through the stub's SIGSYS ({}/s); {} stubs read the counter in \
+         place (+{})",
+        seconds,
+        traps,
+        traps / seconds.max(1),
+        stubs,
+        stubs - before.min(stubs)
+    ))
+}
+
+/// The task-death-async part of the tasks line (empty while no destroy returned before the death):
+///   ; +9 deaths not waited for (task-death-async): +9 reported, the kill to the report 61.2 ms on average (the longest 102.5 ms)
+fn unwaited_text(now: &TaskCounts, before: &TaskCounts) -> String {
+    let unwaited = now.unwaited - before.unwaited.min(now.unwaited);
+    let reported = now.reported - before.reported.min(now.reported);
+    if unwaited == 0 && reported == 0 {
+        return String::new();
+    }
+    let mean = (now.death_us - before.death_us.min(now.death_us)) / reported.max(1);
+    format!(
+        "; +{unwaited} deaths not waited for (task-death-async): +{reported} reported, the kill to the report {}.{} ms on \
+         average (the longest {}.{} ms)",
+        mean / 1000,
+        mean % 1000 / 100,
+        now.death_max_us / 1000,
+        now.death_max_us % 1000 / 100
+    )
 }
 
 /// One line when a count moved since `before`, every 60 s:
@@ -145,11 +210,17 @@ pub fn health_line(now: &TaskCounts, before: &TaskCounts, seconds: u64) -> Optio
     if made == 0 && ended == 0 && died == 0 && fatal == 0 && refused == 0 {
         return None;
     }
+    let waited = now.wait_us - before.wait_us.min(now.wait_us);
     Some(format!(
         "tasks: {seconds} s: +{made} made, +{ended} ended by the kernel, +{died} died on their own, +{fatal} fatal traps, \
-         +{refused} refused; live {} (most {})",
-        now.live, now.most
-    ))
+         +{refused} refused; live {} (most {}); the vCPUs waited {}.{} ms on the ended ones' deaths (the longest {}.{} ms)",
+        now.live,
+        now.most,
+        waited / 1000,
+        waited % 1000 / 100,
+        now.wait_max_us / 1000,
+        now.wait_max_us % 1000 / 100
+    ) + &unwaited_text(now, before))
 }
 
 // ---- the trim (docs/booter.md 2.6, "The trim"; portable: unit-tested) -------------------------------------------
@@ -422,6 +493,37 @@ pub const fn needs_thread_uclamp_syscall(cached: u32, lo: u32, hi: u32) -> (bool
     }
 }
 
+/// thread-uclamp-down-ms (rt-trap2, 2026-12-13; 0, the default: off): counter ticks a thread waits before the clamp it
+/// carries is lowered. A thread that moves between vCPUs takes each vCPU's clamp, one `sched_setattr` a move (perf4:
+/// 43.8k in 30 s); with the wait, a short visit to a vCPU asking less keeps the higher clamp it had and makes no call.
+pub static UCLAMP_DOWN_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static UCLAMP_DOWN_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets thread-uclamp-down-ms (the session, before the vCPUs start).
+pub fn set_uclamp_down(ms: u32) {
+    UCLAMP_DOWN_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+    UCLAMP_DOWN_TICKS.store(u64::from(ms) * crate::cpu::counter_hz() / 1000, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a thread carrying packed `cached` (as [`needs_thread_uclamp_syscall`]) gets `(lo, hi)` at `now`, and the
+/// stamp of its first wish for a lower clamp to keep (`since`: the one kept, 0 none). Only a lower `uclamp.min` under
+/// the same ceiling waits, `hold` ticks from its first wish; a raise, a new ceiling (a thermal step's must go at once)
+/// and `hold` 0 go now and clear the stamp.
+pub const fn uclamp_change_now(cached: u32, lo: u32, hi: u32, since: u64, now: u64, hold: u64) -> (bool, u64) {
+    let (clo, chi) = if cached == 0 { (0, 1024) } else { ((cached - 1) & 0x7ff, (cached - 1) >> 11) };
+    if hold == 0 || lo >= clo || hi != chi {
+        return (true, 0);
+    }
+    if since == 0 {
+        return (false, now);
+    }
+    if now.saturating_sub(since) >= hold {
+        (true, 0)
+    } else {
+        (false, since)
+    }
+}
+
 /// Computes the hand-off spin budget (in counter ticks) for one release:
 /// - Explicit `spin-host`/`spin-task` config (`Some(t)`) always wins verbatim.
 /// - Otherwise (`None`), returns `adaptive_ticks` only when `multi_core` is true (vCPU and iOS thread can run
@@ -439,6 +541,48 @@ pub const fn effective_spin_ticks(
         None if multi_core && last_turn_ticks != 0 && last_turn_ticks <= hot_ticks => adaptive_ticks,
         None => 0,
     }
+}
+
+/// rt-trap3 (2026-12-13): one task's share of the trip line's period: its name (the guest's, from its GPU context;
+/// empty: not known), its process, its traps (stays with both hand-offs measured) and their host cost (prep + down + up)
+/// in ns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskTrips {
+    pub name: String,
+    pub pid: i32,
+    pub traps: u64,
+    pub ns: u64,
+}
+
+/// `perf: 10 s by task: ...`: the `top` tasks with the most traps in the period, each with its traps and their host
+/// cost, in all and per guest frame (`frames`: the period's guest flushes, the `frame:` line's count; 0: no frame, the
+/// "a frame" figures are left out). None when no task trapped.
+pub fn by_task_text(seconds: f64, frames: u64, mut rows: Vec<TaskTrips>, top: usize) -> Option<String> {
+    rows.retain(|r| r.traps != 0);
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by(|a, b| b.traps.cmp(&a.traps).then(b.ns.cmp(&a.ns)));
+    let (all_traps, all_ns) = rows.iter().fold((0u64, 0u64), |(t, n), r| (t + r.traps, n + r.ns));
+    let mut parts = Vec::new();
+    for r in rows.iter().take(top) {
+        let who = if r.name.is_empty() { format!("pid {}", r.pid) } else { format!("{} pid {}", r.name, r.pid) };
+        let (traps_pf, trip_pf) = if frames == 0 {
+            (String::new(), String::new())
+        } else {
+            let f = frames as f64;
+            (format!(" ({:.0} a frame)", r.traps as f64 / f), format!(" ({:.1} us a frame)", r.ns as f64 / 1000.0 / f))
+        };
+        parts.push(format!("{who}: traps {}{traps_pf}, trip {:.1} ms{trip_pf}", r.traps, r.ns as f64 / 1e6));
+    }
+    Some(format!(
+        "perf: {seconds:.0} s by task ({} tasks, {} traps, trip {:.1} ms; {} guest frames): {}",
+        rows.len(),
+        all_traps,
+        all_ns as f64 / 1e6,
+        frames,
+        parts.join("; ")
+    ))
 }
 
 /// Refreshes a `to_host` snapshot after retiring an acknowledged deferred-map batch (`XS_HOST_OPS_ACK`): if the stub
@@ -529,6 +673,9 @@ mod machine {
         zombie: AtomicBool,
         /// the kernel destroys it (destroy): its exit is not "on its own"
         killing: AtomicBool,
+        /// task-death-async: the counter when its destroy sent the kill and returned (0: not such a destroy, or its
+        /// death already counted or given up on after 20 s)
+        killed_at: AtomicU64,
         pid: AtomicI32,
         exit_status: AtomicU32,
         /// Identity of this task-table slot, read and advanced under TABLES.
@@ -564,6 +711,11 @@ mod machine {
         trim_completed: AtomicU64,
         trim_streak: AtomicU32,
         trimmed: AtomicBool,
+        /// rt-trap3: its traps with both hand-offs measured and their host cost (ns), since its creation; the 10 s by-task
+        /// line takes the period's part. Its guest name (the GPU context's, name_task), length first.
+        traps: AtomicU64,
+        trap_ns: AtomicU64,
+        name: Mutex<(u8, [u8; 32])>,
     }
 
     impl Task {
@@ -573,6 +725,7 @@ mod machine {
                 dead: AtomicBool::new(false),
                 zombie: AtomicBool::new(false),
                 killing: AtomicBool::new(false),
+                killed_at: AtomicU64::new(0),
                 pid: AtomicI32::new(0),
                 exit_status: AtomicU32::new(0),
                 generation: AtomicU64::new(0),
@@ -588,6 +741,9 @@ mod machine {
                 trim_completed: AtomicU64::new(0),
                 trim_streak: AtomicU32::new(0),
                 trimmed: AtomicBool::new(false),
+                traps: AtomicU64::new(0),
+                trap_ns: AtomicU64::new(0),
+                name: Mutex::new((0, [0; 32])),
             }
         }
         fn dead(&self) -> bool {
@@ -617,6 +773,8 @@ mod machine {
         affinity: AtomicU64,
         /// the uclamp it carries, (min | max << 11) + 1 (0: never set; the uclamp hook)
         uclamp: AtomicU32,
+        /// thread-uclamp-down-ms (rt-trap2): the counter when it first wanted a lower clamp than it carries (0: not)
+        uclamp_low_at: AtomicU64,
         /// counter: its last release
         released_at: AtomicU64,
     }
@@ -631,6 +789,7 @@ mod machine {
                 epoch: AtomicU32::new(0),
                 affinity: AtomicU64::new(0),
                 uclamp: AtomicU32::new(0),
+                uclamp_low_at: AtomicU64::new(0),
                 released_at: AtomicU64::new(0),
             }
         }
@@ -654,7 +813,21 @@ mod machine {
         areas: [[0; AREA_BYTES]; MAX_TASKS],
         reply_pid: 0,
         reply_ready: false,
-        counts: TaskCounts { made: 0, refused: 0, ended: 0, died: 0, fatal: 0, live: 0, most: 0 },
+        counts: TaskCounts {
+            made: 0,
+            refused: 0,
+            ended: 0,
+            died: 0,
+            fatal: 0,
+            live: 0,
+            most: 0,
+            wait_us: 0,
+            wait_max_us: 0,
+            unwaited: 0,
+            reported: 0,
+            death_us: 0,
+            death_max_us: 0,
+        },
     });
     static REPLY: Condvar = Condvar::new();
     static FATAL: AtomicU64 = AtomicU64::new(0);
@@ -663,6 +836,10 @@ mod machine {
     static SECCOMP: AtomicBool = AtomicBool::new(false);
     /// map-defer (default on)
     static MAP_DEFER: AtomicBool = AtomicBool::new(true);
+    /// protect-defer (default off): defer task_protect (0149) into the task's pending queue when running == 0
+    static PROTECT_DEFER: AtomicBool = AtomicBool::new(false);
+    /// task-death-async (default off)
+    static DEATH_ASYNC: AtomicBool = AtomicBool::new(false);
     /// counter ticks: explicit spin-host, spin-task (when configured) and bounded adaptive multi-core spin limits
     static SPIN_HOST_CONFIGURED: AtomicBool = AtomicBool::new(false);
     static SPIN_TASK_CONFIGURED: AtomicBool = AtomicBool::new(false);
@@ -879,9 +1056,34 @@ mod machine {
     /// Each thread slot's in-stub trap count at the last 60 s line (per-minute counts for the `by last pc` split).
     static STUB_SEEN: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 
+    /// Each thread slot's mach_absolute_time trap count (the stub's `abstime_traps`) at the last 60 s line, and the
+    /// traps of threads gone since (banked when their slot is released).
+    static ABSTIME_SEEN: [AtomicU32; MAX_SLOTS] = [const { AtomicU32::new(0) }; MAX_SLOTS];
+    static ABSTIME_BANKED: AtomicU64 = AtomicU64::new(0);
+    /// The stubs rewritten (xh_core::insn::ABSTIME_STUBS) at the last 60 s line.
+    static ABSTIME_STUBS_SAID: AtomicU64 = AtomicU64::new(0);
+
+    /// The traps since the last call of a live thread slot (its counter wraps at 2^32).
+    fn abstime_since(slot: u32) -> u64 {
+        if TRAP.load(Relaxed) == 0 {
+            return 0;
+        }
+        let now = word!(trap_page(slot), abstime_traps).load(Relaxed);
+        u64::from(now.wrapping_sub(ABSTIME_SEEN[slot as usize].swap(now, Relaxed)))
+    }
+
+    /// Banks a thread's mach_absolute_time traps before its slot is released (the slot is zeroed when it is taken).
+    fn bank_abstime(slot: u32) {
+        if (slot as usize) < MAX_SLOTS {
+            ABSTIME_BANKED.fetch_add(abstime_since(slot), Relaxed);
+            ABSTIME_SEEN[slot as usize].store(0, Relaxed);
+        }
+    }
+
     /// Banks a thread's in-stub `SIGILL` fast-path counters before its trap slot is released.
     /// Zero work on hardware-PAC hosts (`arm64_emu::is_active() == false`).
     fn bank_thread_stub_stats(slot: u32) {
+        bank_abstime(slot);
         if crate::arm64_emu::is_active() {
             crate::arm64_emu::bank_stub_stats(read_thread_stub_stats(slot));
             if let Some(seen) = STUB_SEEN.get(slot as usize) {
@@ -949,6 +1151,41 @@ mod machine {
         t.zombie.store(false, Relaxed);
     }
 
+    /// task-death-async: a task its destroy did not wait for is reported dead: the kill to the report, counted. TABLES held.
+    fn death_reported(tb: &mut Tables, t: &Task) {
+        let at = t.killed_at.swap(0, Relaxed);
+        if at == 0 {
+            return;
+        }
+        let us = cpu::counter().saturating_sub(at) * 1_000_000 / cpu::counter_hz().max(1);
+        tb.counts.reported += 1;
+        tb.counts.death_us += us;
+        tb.counts.death_max_us = tb.counts.death_max_us.max(us);
+        if us >= 250_000 {
+            logi!(
+                "tasks: pid {} took {} ms to die (the kill to the factory's report; not waited for)",
+                t.pid(),
+                us / 1000
+            );
+        }
+    }
+
+    /// task-death-async, from tick: a task killed and not reported dead in 20 s gets the slow-death line once (its slots
+    /// stay taken until it dies, as before).
+    fn deaths_overdue() {
+        let hz = cpu::counter_hz().max(1);
+        let now = cpu::counter();
+        for t in TASKS.iter() {
+            let at = t.killed_at.load(Relaxed);
+            if at != 0
+                && now.saturating_sub(at) / hz >= 20
+                && t.killed_at.compare_exchange(at, 0, Relaxed, Relaxed).is_ok()
+            {
+                loge!("tasks: pid {} did not die in 20 s after its kill (not waited for): its slots are kept until it does", t.pid());
+            }
+        }
+    }
+
     fn reader_main() {
         while let Some(m) = recv(SOCK.load(Relaxed)) {
             let mut tb = tables();
@@ -979,6 +1216,7 @@ mod machine {
                     }
                     mark_dead(t, m.status);
                     if t.zombie.load(Relaxed) {
+                        death_reported(&mut tb, t);
                         task_release(&mut tb, t);
                     }
                     t.exited.notify_all();
@@ -1109,7 +1347,8 @@ mod machine {
         cfg.timebase_num = tb_num;
         cfg.timebase_den = tb_den;
         cfg.non_pac_emu = u32::from(crate::arm64_emu::is_active());
-        cfg._pad_emu = 0;
+        // oneios_xhmap (xhmap.rs): its file, bound to the RAM memfd, or -1 (each map an mmap, as before).
+        cfg.xhmap_fd = crate::xhmap::setup(c, m.fd);
         // The hand-off (xnuhost-abi's stub.rs): how long each side spins before it sleeps. Explicit `spin-host` /
         // `spin-task` win verbatim; when unset, bounded adaptive spin (`ADAPTIVE_SPIN_US`) engages only on multi-core
         // affinity masks during hot trap bursts (`<= ADAPTIVE_SPIN_HOT_US`).
@@ -1122,6 +1361,8 @@ mod machine {
         SPIN_TASK_CONFIGURED.store(c.spin_task.is_some(), Relaxed);
         SPIN_TASK.store(u64::from(c.spin_task.unwrap_or(SPIN_TASK_US)) * hz / 1_000_000, Relaxed);
         MAP_DEFER.store(c.map_defer, Relaxed);
+        PROTECT_DEFER.store(c.protect_defer, Relaxed);
+        DEATH_ASYNC.store(c.task_death_async, Relaxed);
         // Is the filter usable here? (qemu-user and some kernels have no seccomp.) Asked in a child so that xnuhost
         // itself never carries a filter.
         let mut seccomp = false;
@@ -1148,8 +1389,11 @@ mod machine {
             seccomp = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
         }
         let chunks = crate::mem::chunk_fd_range();
-        cfg.filter_length =
-            if seccomp { filter(&mut cfg.filter, base, base + text as u64, m.fd, chunks, trap_fd) } else { 0 };
+        cfg.filter_length = if seccomp {
+            filter(&mut cfg.filter, base, base + text as u64, m.fd, chunks, trap_fd, cfg.xhmap_fd)
+        } else {
+            0
+        };
         if seccomp && cfg.filter_length == 0 {
             loge!("tasks: filter construction failed");
             return Err(crate::mem::SetupFailed);
@@ -1207,7 +1451,7 @@ mod machine {
         };
         logi!(
             "tasks: factory pid {}, stub region 0x{:x}, stub {} bytes, filter {} instructions{}; hand-off spins {} (vCPU) \
-             and {} (iOS thread), maps {}",
+             and {} (iOS thread), maps {}{}",
             factory,
             base,
             text,
@@ -1215,7 +1459,8 @@ mod machine {
             if cfg.non_pac_emu != 0 { ", non-pac-emu stub fast-path on" } else { "" },
             host_spin_desc,
             task_spin_desc,
-            if c.map_defer { "carried by the next release (map-defer=1)" } else { "ordered one by one (map-defer=0)" }
+            if c.map_defer { "carried by the next release (map-defer=1)" } else { "ordered one by one (map-defer=0)" },
+            if c.map_defer && c.protect_defer { ", protects deferred when idle (protect-defer=1)" } else { "" }
         );
         let pace_trim = c.task_trim_pacing;
         cpu::IDLE_UCLAMP_NO_BOOST.store(pace_trim, Relaxed);
@@ -1253,7 +1498,21 @@ mod machine {
     pub fn tick() {
         static LAST: Mutex<(u64, TaskCounts, crate::arm64_emu::Stats)> = Mutex::new((
             0,
-            TaskCounts { made: 0, refused: 0, ended: 0, died: 0, fatal: 0, live: 0, most: 0 },
+            TaskCounts {
+                made: 0,
+                refused: 0,
+                ended: 0,
+                died: 0,
+                fatal: 0,
+                live: 0,
+                most: 0,
+                wait_us: 0,
+                wait_max_us: 0,
+                unwaited: 0,
+                reported: 0,
+                death_us: 0,
+                death_max_us: 0,
+            },
             crate::arm64_emu::Stats::ZERO,
         ));
         let now = xh_core::time::monotonic_ns() / 1_000_000_000;
@@ -1265,10 +1524,14 @@ mod machine {
         if now - last.0 < 60 {
             return;
         }
+        deaths_overdue();
         let elapsed = now - last.0;
         let (mut c, (live_stub, recent_stub)) = {
-            let tb = tables();
-            (tb.counts, collect_live_stub_stats(&tb))
+            let mut tb = tables();
+            let c = tb.counts;
+            tb.counts.wait_max_us = 0; // the longest death wait is of the window
+            tb.counts.death_max_us = 0;
+            (c, collect_live_stub_stats(&tb))
         };
         for (task, pc, hits) in recent_stub {
             crate::arm64_emu::note_stub_hits_at(task, pc, hits);
@@ -1276,6 +1539,10 @@ mod machine {
         c.fatal = FATAL.load(Relaxed);
         if let Some(line) = health_line(&c, &last.1, elapsed) {
             logi!("{}", line);
+            // oneios_xhmap's counters beside it (xhmap.rs; none when it is off): a few ioctls a minute.
+            if let Some(s) = crate::xhmap::stats() {
+                logi!("{}", crate::xhmap::stats_text(&s));
+            }
         }
         let emu_now = if crate::arm64_emu::is_active() {
             let s = crate::arm64_emu::stats_with_live_stub(live_stub);
@@ -1308,6 +1575,24 @@ mod machine {
             s.said = s.counts;
             s.most_awake = s.look.awake;
             s.most_ns = 0;
+        }
+        // mach_absolute_time's traps this minute and the stubs read in place (timebase-inline), when the timebase is
+        // scaled (else user space reads the counter itself and there are none).
+        if crate::cpu::timebase_scale().0 != crate::cpu::timebase_scale().1 {
+            let traps = {
+                let _tb = tables();
+                THREADS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, th)| th.used.load(Relaxed))
+                    .map(|(s, _)| abstime_since(s as u32))
+                    .sum::<u64>()
+            } + ABSTIME_BANKED.swap(0, Relaxed);
+            let stubs = xh_core::insn::ABSTIME_STUBS.load(Relaxed);
+            let before = ABSTIME_STUBS_SAID.swap(stubs, Relaxed);
+            if let Some(line) = timebase_line(traps, elapsed, stubs, before) {
+                logi!("{}", line);
+            }
         }
         *last = (now, c, emu_now);
     }
@@ -1665,6 +1950,61 @@ mod machine {
         tables().counts.live
     }
 
+    /// rt-trap3: names the task whose process is `pid` with the guest's name for it (`name`, as the GPU context's:
+    /// "xnu:backboardd"; the "xnu:" is left out) for the by-task line. A pid no live task has is ignored, and a task keeps its first name.
+    pub fn name_task(pid: i32, name: &[u8]) {
+        if pid <= 0 {
+            return;
+        }
+        let name = name.strip_prefix(b"xnu:").unwrap_or(name);
+        let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+        if let Some(t) = TASKS.iter().find(|t| t.used.load(Acquire) && t.pid() == pid && !t.dead()) {
+            let mut g = t.name.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0 != 0 {
+                return; // the first name stays: a later context's kick may have been another task's (virtio_gpu kick_pid)
+            }
+            let n = name.len().min(g.1.len());
+            g.1[..n].copy_from_slice(&name[..n]);
+            g.0 = n as u8;
+        }
+    }
+
+    /// rt-trap3: the by-task line, with the trip line (perf, every 10 s): each live task's traps and their host cost
+    /// since the line before (a task made since then counts from 0), the top 3 said; `frames` the guest flushes since then.
+    pub fn by_task_tick(seconds: f64, frames: u64) {
+        // (generation, traps, ns) of each task-table slot at the line before
+        static LAST: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_empty() {
+            last.resize(MAX_TASKS, (0, 0, 0));
+            // the first call: every task's figures so far are the base, no line (they span more than the period)
+            for (t, l) in TASKS.iter().zip(last.iter_mut()) {
+                *l = (t.generation.load(Relaxed), t.traps.load(Relaxed), t.trap_ns.load(Relaxed));
+            }
+            return;
+        }
+        let mut rows = Vec::new();
+        for (t, l) in TASKS.iter().zip(last.iter_mut()) {
+            if !t.used.load(Acquire) {
+                continue;
+            }
+            let (generation, traps, ns) = (t.generation.load(Relaxed), t.traps.load(Relaxed), t.trap_ns.load(Relaxed));
+            let (then_traps, then_ns) = if l.0 == generation { (l.1, l.2) } else { (0, 0) };
+            *l = (generation, traps, ns);
+            if traps > then_traps {
+                let name = {
+                    let g = t.name.lock().unwrap_or_else(|e| e.into_inner());
+                    String::from_utf8_lossy(&g.1[..g.0 as usize]).into_owned()
+                };
+                rows.push(TaskTrips { name, pid: t.pid(), traps: traps - then_traps, ns: ns.saturating_sub(then_ns) });
+            }
+        }
+        drop(last);
+        if let Some(line) = by_task_text(seconds, frames, rows, 3) {
+            logi!("{}", line);
+        }
+    }
+
     pub fn shutdown() {
         let sock = SOCK.swap(-1, AcqRel);
         if sock < 0 {
@@ -1760,7 +2100,11 @@ mod machine {
             loge!(
                 "tasks: pid {}: a deferred {} (va 0x{:x}, size 0x{:x}, prot {}) failed {}: {}",
                 t.pid(),
-                if op.op == XS_OP_UNMAP { "unmap" } else { "map" },
+                match op.op {
+                    XS_OP_UNMAP => "unmap",
+                    XS_OP_PROTECT => "protect",
+                    _ => "map",
+                },
                 op.va,
                 op.size,
                 op.prot,
@@ -1833,7 +2177,7 @@ mod machine {
         let epoch = PLACE_EPOCH.load(Acquire);
         if let (Some(place), Some(v)) = (cpu::place_hook(), cpu::current()) {
             if needs_place(placed.vcpu, placed.epoch, v.index(), epoch) {
-                let want_mask = cpu::place_mask_for(v.index());
+                let want_mask = cpu::place_mask_cached(v, epoch);
                 if needs_affinity_syscall(placed.mask, want_mask) {
                     place(t.pid(), v.index());
                     if want_mask != 0 {
@@ -1926,6 +2270,7 @@ mod machine {
         t.dead.store(false, Relaxed);
         t.zombie.store(false, Relaxed);
         t.killing.store(false, Relaxed);
+        t.killed_at.store(0, Relaxed);
         t.pid.store(0, Relaxed);
         t.exit_status.store(0, Relaxed);
         t.service_slot.store(slot, Relaxed);
@@ -1939,6 +2284,9 @@ mod machine {
         t.trim_completed.store(0, Relaxed);
         t.trim_streak.store(0, Relaxed);
         t.trimmed.store(false, Relaxed);
+        t.traps.store(0, Relaxed);
+        t.trap_ns.store(0, Relaxed);
+        t.name.lock().unwrap_or_else(|e| e.into_inner()).0 = 0;
         tb.areas[ti] = [0; AREA_BYTES];
         tb.reply_ready = false;
         if !send(SOCK.load(Relaxed), &Message { kind: M_SPAWN, pid: 0, slot, status: 0 }) {
@@ -1998,6 +2346,33 @@ mod machine {
         if owner {
             tb.counts.ended += 1;
         }
+        // task-death-async (2026-12-13; nano1: "the vCPUs waited 803.3 ms on the ended ones' deaths (the longest 103.4
+        // ms)" in a minute of app closes, each wait a vCPU held with interrupts masked in the kernel's task end): when
+        // no thread of the task is released (`running` 0: nothing of the task can touch its memory, and the kernel
+        // releases none of an ended task's threads again), the destroy sends the kill and returns. The task stays a
+        // zombie (its handle and slots taken) until the factory reports the exit (reader_main releases it), as after a
+        // 20 s death before.
+        if owner && !t.dead() && DEATH_ASYNC.load(Relaxed) && t.running.load(SeqCst) == 0 {
+            drop(tb);
+            t.killed_at.store(cpu::counter(), Relaxed);
+            send(SOCK.load(Relaxed), &Message { kind: M_KILL, pid, slot: 0, status: 0 });
+            kill_task(pid, |p| {
+                // SAFETY: a signal to the task's process (p > 0).
+                unsafe { libc::kill(p, libc::SIGKILL) };
+            });
+            let mut tb = tables();
+            tb.counts.unwaited += 1;
+            if same_task() {
+                if t.dead() {
+                    // Reported between the kill and here (reader_main saw no zombie yet): released now.
+                    death_reported(&mut tb, t);
+                    task_release(&mut tb, t);
+                } else {
+                    t.zombie.store(true, Relaxed);
+                }
+            }
+            return 0;
+        }
         if !t.dead() {
             let began;
             if owner {
@@ -2015,6 +2390,11 @@ mod machine {
             }
             tb = wait_for_exit(&t.exited, tb, began + Duration::from_secs(20), |_| same_task() && !t.dead());
             // Preserve the slow-death diagnostic: iOS's own watchdogs count this vCPU's wait too.
+            let waited_us = began.elapsed().as_micros() as u64;
+            if owner {
+                tb.counts.wait_us += waited_us;
+                tb.counts.wait_max_us = tb.counts.wait_max_us.max(waited_us);
+            }
             let waited_ms = began.elapsed().as_millis();
             if owner && waited_ms >= 250 {
                 logi!(
@@ -2163,7 +2543,50 @@ mod machine {
         if !user_range(va, size) {
             return neg(libc::EINVAL);
         }
-        order(t, &[XsOp { op: XS_OP_PROTECT, prot, va, size, ..ZERO_OP }])
+        let op = XsOp { op: XS_OP_PROTECT, prot, va, size, ..ZERO_OP };
+        let p = perf::current();
+        if MAP_DEFER.load(Relaxed) && PROTECT_DEFER.load(Relaxed) {
+            // Exact same TLB-flush ordering as `unmap`: when no thread of the task is running (`running == 0`), queue
+            // the protect behind earlier pending ops and mark `q.nunmaps += 1` so `take_queue` sets `unmaps_out` and
+            // holds back other releases until the stub finishes it inline. The stub's `mem_op` already falls back to
+            // unmap/zap on error, preserving 0149's flush-on-failure semantics.
+            let mut q = t.qlock();
+            let dead = t.dead();
+            let n = t.npending.load(Relaxed) as usize;
+            let saved = if dead { None } else { queue_join(t, &mut q, &op) };
+            let mut joined = saved.is_some();
+            let mut queued = false;
+            if !dead && (joined || n < PENDING_MAX) {
+                if !joined {
+                    q.pending[n] = op;
+                }
+                q.nunmaps += 1;
+                if !joined {
+                    t.npending.store(n as u32 + 1, SeqCst);
+                }
+                queued = t.running.load(SeqCst) == 0;
+                if !queued {
+                    q.nunmaps -= 1;
+                    if let Some(before) = saved {
+                        q.pending[n - 1] = before;
+                    } else {
+                        t.npending.store(n as u32, SeqCst);
+                    }
+                    joined = false;
+                }
+            }
+            drop(q);
+            if queued {
+                p.count(Count::ProtectsDeferred, 1);
+                p.count(Count::OpsJoined, joined as u64);
+                return 0;
+            }
+            if dead {
+                return neg(libc::ESRCH);
+            }
+        }
+        p.count(Count::ProtectsOrdered, 1);
+        order(t, &[op])
     }
 
     /// The deferred maps and unmaps of a task, ordered now (before a read or write of its memory from outside), and the
@@ -2180,16 +2603,9 @@ mod machine {
     fn vm_rw(handle: u64, va: u64, buffer: *mut libc::c_void, size: u64, write: bool) -> i64 {
         let Some(t) = task_of(handle).filter(|t| !t.dead()) else { return neg(libc::ESRCH) };
         flush_pending(t);
-        let local = libc::iovec { iov_base: buffer, iov_len: size as usize };
-        let remote = libc::iovec { iov_base: va as usize as *mut libc::c_void, iov_len: size as usize };
-        // SAFETY: the kernel's buffer of `size` bytes; the remote side is checked by the kernel (EFAULT).
-        let n = unsafe {
-            if write {
-                libc::process_vm_writev(t.pid(), &local, 1, &remote, 1, 0)
-            } else {
-                libc::process_vm_readv(t.pid(), &local, 1, &remote, 1, 0)
-            }
-        };
+        // The kernel's buffer of `size` bytes: process_vm_*v, or /proc/PID/mem with oneios_xhmap (xhmap::task_rw).
+        // SAFETY: the caller's buffer of `size` bytes (vm_rw's contract).
+        let n = unsafe { crate::xhmap::task_rw(t.pid(), va, buffer, size as usize, write) };
         if n < 0 {
             neg(errno())
         } else {
@@ -2225,6 +2641,7 @@ mod machine {
         th.epoch.store(0, Relaxed);
         th.affinity.store(0, Relaxed);
         th.uclamp.store(0, Relaxed);
+        th.uclamp_low_at.store(0, Relaxed);
         th.released_at.store(0, Relaxed);
         th.used.store(true, Release);
         drop(tb);
@@ -2372,10 +2789,11 @@ mod machine {
                     break;
                 }
                 let mut pair = [0u64; 2];
-                let local = libc::iovec { iov_base: pair.as_mut_ptr() as *mut libc::c_void, iov_len: 16 };
-                let remote = libc::iovec { iov_base: fp as usize as *mut libc::c_void, iov_len: 16 };
-                // SAFETY: reads 16 bytes of the task into `pair`.
-                if unsafe { libc::process_vm_readv(t.pid(), &local, 1, &remote, 1, 0) } != 16 {
+                // 16 bytes of the task into `pair` (xhmap::task_rw: /proc/PID/mem where process_vm_readv cannot read).
+                // SAFETY: `pair` is 16 bytes of ours.
+                if unsafe { crate::xhmap::task_rw(t.pid(), fp, pair.as_mut_ptr() as *mut libc::c_void, 16, false) }
+                    != 16
+                {
                     break;
                 }
                 line.push_str(&format!(" 0x{:x}", pair[1] & 0x7fff_ffff_ffff));
@@ -2432,6 +2850,52 @@ mod machine {
         // own signal, after which thread_run kicks (and says a refusal) as before.
         let _ = v.run_word.compare_exchange(w | 1, w, AcqRel, Relaxed);
         false
+    }
+
+    /// The stall watch's reading of vCPU `v` (stall.rs), and the iOS thread it waits for (pid, tid; 0: none). Words the
+    /// hand-off writes anyway; the trap page of a released thread is a slot of the trap memfd, mapped for the
+    /// process's life, so reading it from this other thread is safe whatever the thread does meanwhile.
+    pub fn stall_view(v: &Vcpu) -> (crate::stall::View, i32, u32) {
+        let mut view = crate::stall::View {
+            started: v.started.load(Relaxed) && v.tid.load(Relaxed) > 0,
+            idle: v.idle.load(Relaxed) != 0,
+            irq_pending: v.cpu.irq_pending.load(Relaxed) != 0,
+            idle_wake_at: v.idle_wake_at.load(Relaxed),
+            sig_sent_at: v.sig_sent_at.load(Relaxed),
+            idle_until: v.idle_until.load(Relaxed),
+            timer_host_at: v.timer_host_at.load(Relaxed),
+            ..Default::default()
+        };
+        let word = v.run_word.load(SeqCst);
+        let tp = v.run_tp.load(Relaxed) as *mut XsTrapPage;
+        if word == 0 || tp.is_null() {
+            return (view, 0, 0);
+        }
+        let (pid, tid) = (v.run_pid.load(Relaxed), v.run_tid.load(Relaxed));
+        view.released_at = v.run_released_at.load(Relaxed);
+        view.kicked_at = v.run_kicked_at.load(Relaxed);
+        view.woken_at = word64!(tp, t_woken).load(Relaxed);
+        view.entered_at = word64!(tp, t_enter).load(Relaxed);
+        view.trapped = word!(tp, to_host).load(Acquire) == XS_HOST_TRAPPED;
+        // The same release still (its number; the kick bit may have come): else what was read is of two releases.
+        let again = v.run_word.load(SeqCst);
+        if again >> 1 != word >> 1 {
+            return (view, 0, 0);
+        }
+        view.run_word = again;
+        (view, pid, tid)
+    }
+
+    /// The stall watch found the iOS thread vCPU `v` released asleep although it was released: its wake again (a wake
+    /// with nobody asleep does nothing). True if the release is still the one the watch read.
+    pub fn stall_wake_released(v: &Vcpu, released_at: u64) -> bool {
+        let tp = v.run_tp.load(Relaxed) as *mut XsTrapPage;
+        if tp.is_null() || v.run_word.load(SeqCst) == 0 || v.run_released_at.load(Relaxed) != released_at {
+            return false;
+        }
+        // SAFETY: a field address of a trap page, mapped for the process's life.
+        futex(unsafe { addr_of_mut!((*tp).to_task) }, libc::FUTEX_WAKE, 1, None);
+        true
     }
 
     /// thread_run's end, for perf: the trap's kind and when it was handed to the kernel.
@@ -2500,14 +2964,16 @@ mod machine {
         }
         // iOS code runs on the task's Linux thread, not on the vCPU's: it follows the vCPU's host CPUs.
         let epoch = PLACE_EPOCH.load(Acquire);
-        let want_mask = cpu::place_mask_for(index);
+        let want_mask = cpu::place_mask_cached(v, epoch);
         if let Some(place) = cpu::place_hook() {
             if needs_place(th.placed.load(Relaxed), th.epoch.load(Relaxed), index, epoch) {
                 let tid = word!(tp, tid).load(Acquire);
                 if tid != 0 {
                     let was = th.placed.load(Relaxed) as usize;
                     if needs_affinity_syscall(th.affinity.load(Relaxed), want_mask) {
+                        let call = cpu::counter();
                         place(tid as i32, index);
+                        p.step(Step::PlaceCall, perf::ticks_ns(cpu::counter() - call));
                         if want_mask != 0 {
                             th.affinity.store(want_mask, Relaxed);
                         }
@@ -2542,20 +3008,40 @@ mod machine {
             // thread's held clamp and extends the hold (cpu::stamp_ui_turn); idle()'s drop to 0 waits it out.
             cpu::stamp_ui_turn(v, class, entered, lo);
             let cached = th.uclamp.load(Relaxed);
-            let (need_sys, want) = needs_thread_uclamp_syscall(cached, lo, hi);
+            let (mut need_sys, want) = needs_thread_uclamp_syscall(cached, lo, hi);
+            let mut deferred = false;
+            // thread-uclamp-down-ms (rt-trap2): a lower clamp alone waits until the thread has wanted it that long; a
+            // raise, a ceiling change and an equal clamp go as before (and end the wait).
+            if need_sys {
+                let since = th.uclamp_low_at.load(Relaxed);
+                let (now, stamp) = uclamp_change_now(cached, lo, hi, since, entered, UCLAMP_DOWN_TICKS.load(Relaxed));
+                if stamp != since {
+                    th.uclamp_low_at.store(stamp, Relaxed);
+                }
+                if !now {
+                    (need_sys, deferred) = (false, true);
+                    p.count(Count::UclampDeferred, 1);
+                }
+            } else if th.uclamp_low_at.load(Relaxed) != 0 {
+                th.uclamp_low_at.store(0, Relaxed);
+            }
             if need_sys {
                 let tid = word!(tp, tid).load(Acquire);
                 if tid != 0 {
                     // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN | UTIL_CLAMP_MAX
-                    if sched_setattr_uclamp(tid as i32, 0x18 | 0x20 | 0x40, lo, hi) == 0 || errno() != libc::EINTR {
+                    let call = cpu::counter();
+                    let rc = sched_setattr_uclamp(tid as i32, 0x18 | 0x20 | 0x40, lo, hi);
+                    p.step(Step::UclampCall, perf::ticks_ns(cpu::counter() - call));
+                    if rc == 0 || errno() != libc::EINTR {
                         th.uclamp.store(want, Relaxed);
                     }
                     p.count(Count::UclampSets, 1);
                 }
-            } else if cached != want {
+            } else if cached != want && !deferred {
                 th.uclamp.store(want, Relaxed);
             }
         }
+        let mut placed_epoch = epoch;
         let multi_core = want_mask.count_ones() > 1;
         let adaptive_spin = ADAPTIVE_SPIN_TICKS.load(Relaxed);
         let hot_ticks = ADAPTIVE_HOT_TICKS.load(Relaxed);
@@ -2590,12 +3076,15 @@ mod machine {
             word!(tp, to_host).store(XS_HOST_PENDING, Release);
             // From here a raise of this vCPU's line may kick the thread itself (kick): before the release, so that a raise
             // that comes first is a kick that stays pending in the stub and stops the thread before its first instruction.
+            // The stall watch (stall.rs) reads the release's time and trap page once the word is not 0.
+            let released = cpu::counter();
             v.run_pid.store(t.pid(), Relaxed);
             v.run_tid.store(word!(tp, tid).load(Acquire), Relaxed);
+            v.run_tp.store(tp as usize, Relaxed);
+            v.run_released_at.store(released, Relaxed);
             let seq = v.run_seq.load(Relaxed) + 1;
             v.run_seq.store(seq, Relaxed);
             v.run_word.store(seq << 1, SeqCst);
-            let released = cpu::counter();
             p.count(Count::PrepTicks, released - entered); // placement, uclamp, the queue: host work before the hand-off
             th.released_at.store(released, Relaxed);
             // The trim: the task is awake again; if it was trimmed, it faults its pages in again from here.
@@ -2677,6 +3166,7 @@ mod machine {
                         p.count(Count::KicksAgain, 1);
                     } else if send {
                         kicked_at = kicked_last;
+                        v.run_kicked_at.store(kicked_last, Relaxed); // for the stall watch, as a raiser's kick
                     } else {
                         // a raiser's kick, sent from its own thread (kick)
                         let at = v.run_kicked_at.load(Relaxed);
@@ -2709,6 +3199,27 @@ mod machine {
                     sleeping = true;
                     continue; // look at the words once more before the first sleep
                 }
+                // The vCPU's host CPUs changed while it waits (the stall watch took it off its core, or put it back,
+                // and its signal ended the sleep below; a thermal step): the thread it waits for follows now, not at
+                // its next release, which is what it cannot get to on a core that does not run it.
+                let now_epoch = PLACE_EPOCH.load(Relaxed);
+                if now_epoch != placed_epoch {
+                    placed_epoch = now_epoch;
+                    let (tid, mask) = (word!(tp, tid).load(Acquire), cpu::place_mask_cached(v, now_epoch));
+                    if let (Some(place), true) = (cpu::place_hook(), tid != 0) {
+                        if needs_affinity_syscall(th.affinity.load(Relaxed), mask) {
+                            let call = cpu::counter();
+                            place(tid as i32, index);
+                            p.step(Step::PlaceCall, perf::ticks_ns(cpu::counter() - call));
+                            if mask != 0 {
+                                th.affinity.store(mask, Relaxed);
+                            }
+                            p.count(Count::Places, 1);
+                        }
+                        th.epoch.store(now_epoch, Relaxed);
+                    }
+                    continue; // the words once more: the trap may be there
+                }
                 p.count(Count::HostSleeps, 1);
                 futex(to_host.as_ptr(), libc::FUTEX_WAIT, event, Some(&step));
             }
@@ -2739,11 +3250,20 @@ mod machine {
             }
             // The two hand-offs of this stay (counter ticks of the same clock in both processes).
             let (woken, entered_stub) = (word64!(tp, t_woken).load(Relaxed), word64!(tp, t_enter).load(Relaxed));
-            if woken >= released && woken <= seen {
+            let (down_ok, up_ok) = (woken >= released && woken <= seen, entered_stub >= woken && entered_stub <= seen);
+            if down_ok {
                 p.step(Step::Down, perf::ticks_ns(woken - released));
             }
-            if entered_stub >= woken && entered_stub <= seen {
+            if up_ok {
                 p.step(Step::Up, perf::ticks_ns(seen - entered_stub));
+            }
+            // rt-trap1: the stay's host cost, prep + down + up (perf's 10 s trip line)
+            if down_ok && up_ok {
+                let trip = perf::ticks_ns((released - entered) + (woken - released) + (seen - entered_stub));
+                p.step(Step::Trip, trip);
+                // rt-trap3: the task's share (the 10 s by-task line)
+                t.traps.fetch_add(1, Relaxed);
+                t.trap_ns.fetch_add(trip, Relaxed);
             }
             if word!(tp, slept).load(Relaxed) != 0 {
                 p.count(Count::TaskSleeps, 1);
@@ -2871,6 +3391,8 @@ mod machine {
     pub fn live() -> u32 {
         0
     }
+    pub fn name_task(_pid: i32, _name: &[u8]) {}
+    pub fn by_task_tick(_seconds: f64, _frames: u64) {}
     /// No tasks here: the caller signals the vCPU.
     pub fn kick(_v: &crate::cpu::Vcpu) -> bool {
         false
@@ -2990,6 +3512,42 @@ mod tests {
         0xdead
     }
 
+    #[test]
+    fn the_timebase_line() {
+        assert_eq!(timebase_line(0, 60, 4, 4), None);
+        assert_eq!(
+            timebase_line(1_843_200, 60, 0, 0).as_deref(),
+            Some(
+                "timebase: 60 s: 1843200 mach_absolute_time traps through the stub's SIGSYS (30720/s); 0 stubs read the \
+                 counter in place (+0)"
+            )
+        );
+        assert!(timebase_line(0, 60, 4, 0).unwrap().ends_with("4 stubs read the counter in place (+4)"));
+    }
+
+    /// rt-trap3: the by-task line: the top tasks by traps, their names or pids, the per-frame figures only with frames.
+    #[test]
+    fn by_task_line() {
+        let row = |name: &str, pid, traps, ns| TaskTrips { name: name.into(), pid, traps, ns };
+        assert_eq!(by_task_text(10.0, 600, vec![row("x", 1, 0, 0)], 3), None);
+        let rows = vec![
+            row("", 501, 2_000, 4_000_000),
+            row("backboardd", 467, 45_000, 900_000_000),
+            row("SpringBoard", 480, 9_000, 90_000_000),
+            row("Instagram", 610, 12_000, 120_000_000),
+        ];
+        let line = by_task_text(10.0, 600, rows.clone(), 3).unwrap();
+        assert_eq!(
+            line,
+            "perf: 10 s by task (4 tasks, 68000 traps, trip 1114.0 ms; 600 guest frames): backboardd pid 467: traps \
+             45000 (75 a frame), trip 900.0 ms (1500.0 us a frame); Instagram pid 610: traps 12000 (20 a frame), trip \
+             120.0 ms (200.0 us a frame); SpringBoard pid 480: traps 9000 (15 a frame), trip 90.0 ms (150.0 us a frame)"
+        );
+        let line = by_task_text(10.0, 0, rows, 4).unwrap();
+        assert!(line.ends_with("; pid 501: traps 2000, trip 4.0 ms"), "{line}");
+        assert!(line.contains("backboardd pid 467: traps 45000, trip 900.0 ms;"), "{line}");
+    }
+
     /// No kill of pid 0 (xnuhost's or the factory's own group) or below (-1: every process); a task's pid is killed.
     #[test]
     fn a_task_kill_never_names_a_group() {
@@ -3009,7 +3567,7 @@ mod tests {
         let (lo, none) = (0x7e_0000_0000u64, [0u64; 6]);
         let hi = lo + 3000;
         // the RAM: one memfd 5, and (ram-heap) the chunk descriptors 7..9
-        let n = filter(&mut f, lo, hi, 5, (7, 9), 6) as usize;
+        let n = filter(&mut f, lo, hi, 5, (7, 9), 6, -1) as usize;
         assert!(n > 0 && n <= XS_FILTER_MAX);
         let f = &f[..n];
         let (trap, allow, kill, arm) =
@@ -3039,18 +3597,56 @@ mod tests {
         assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 10, 0], arm), trap); // past them
         assert_eq!(bpf_run(f, 98, lo + 0x100, &none, 0xc000_003e), kill); // another architecture's call
         let mut g = [XsFilterInsn { code: 0, jt: 0, jf: 0, k: 0 }; XS_FILTER_MAX];
-        assert_eq!(filter(&mut g, 0xffff_f000, 0x1_0000_1000, 5, (7, 9), 6), 0); // text across a 4 GiB line
+        assert_eq!(filter(&mut g, 0xffff_f000, 0x1_0000_1000, 5, (7, 9), 6, -1), 0); // text across a 4 GiB line
+        assert_eq!(bpf_run(f, 29, lo + 0x100, &[9, 0, 0, 0, 0, 0], arm), trap); // no ioctl without oneios_xhmap
 
         // one memfd: no chunk run, so a descriptor of a file is still a trap
         let mut m = [XsFilterInsn { code: 0, jt: 0, jf: 0, k: 0 }; XS_FILTER_MAX];
-        let n = filter(&mut m, lo, hi, 5, (1, 0), 6) as usize;
+        let n = filter(&mut m, lo, hi, 5, (1, 0), 6, -1) as usize;
         assert_eq!(bpf_run(&m[..n], 222, lo + 0x100, &[0, 0, 0, 0, 7, 0], arm), trap);
+    }
+
+    #[test]
+    fn seccomp_filter_with_xhmap() {
+        let mut f = [XsFilterInsn { code: 0, jt: 0, jf: 0, k: 0 }; XS_FILTER_MAX];
+        let (lo, none) = (0x7e_0000_0000u64, [0u64; 6]);
+        // one memfd (no ram-heap chunk run), the trap memfd 6, the xhmap file 9
+        let n = filter(&mut f, lo, lo + 3000, 5, (1, 0), 6, 9) as usize;
+        assert!(n > 0 && n <= XS_FILTER_MAX);
+        let f = &f[..n];
+        let (trap, allow, arm) = (SECCOMP_RET_TRAP, SECCOMP_RET_ALLOW, AUDIT_ARCH_AARCH64);
+        // the stub's ioctls on the xhmap file pass, on any other file or from iOS code they trap
+        assert_eq!(bpf_run(f, 29, lo + 0x100, &[9, 0xA540_0004, 0, 0, 0, 0], arm), allow);
+        assert_eq!(bpf_run(f, 29, lo + 0x100, &[5, 0, 0, 0, 0, 0], arm), trap);
+        assert_eq!(bpf_run(f, 29, 0x1_0000_4000, &[9, 0, 0, 0, 0, 0], arm), trap);
+        // mmap of the xhmap file, the two memfds, anonymous memory; nothing else
+        for fd in [9, 5, 6, u64::MAX] {
+            assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, fd, 0], arm), allow);
+        }
+        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 7, 0], arm), trap);
+        // the rest as without it
+        assert_eq!(bpf_run(f, 226, lo + 8, &none, arm), allow);
+        assert_eq!(bpf_run(f, 56, lo + 0x100, &none, arm), trap);
     }
 
     #[test]
     fn tasks_health_line() {
         // tasks: nothing moved, no line; a move, one line with the differences and the live count
-        let before = TaskCounts { made: 10, refused: 0, ended: 4, died: 0, fatal: 1, live: 6, most: 7 };
+        let before = TaskCounts {
+            made: 10,
+            refused: 0,
+            ended: 4,
+            died: 0,
+            fatal: 1,
+            live: 6,
+            most: 7,
+            wait_us: 900,
+            wait_max_us: 0,
+            unwaited: 0,
+            reported: 0,
+            death_us: 0,
+            death_max_us: 0,
+        };
         let mut now = before;
         assert_eq!(health_line(&now, &before, 60), None);
         now.made += 3;
@@ -3058,10 +3654,26 @@ mod tests {
         now.died = 1;
         now.live = 7;
         now.most = 8;
+        now.wait_us += 12_345;
+        now.wait_max_us = 8_400;
         assert_eq!(
             health_line(&now, &before, 60).as_deref(),
             Some(
-                "tasks: 60 s: +3 made, +2 ended by the kernel, +1 died on their own, +0 fatal traps, +0 refused; live 7 (most 8)"
+                "tasks: 60 s: +3 made, +2 ended by the kernel, +1 died on their own, +0 fatal traps, +0 refused; live 7 (most 8); \
+                 the vCPUs waited 12.3 ms on the ended ones' deaths (the longest 8.4 ms)"
+            )
+        );
+        // task-death-async: the destroys not waited for, and the deaths reported since, with their mean and longest
+        now.unwaited += 9;
+        now.reported += 8;
+        now.death_us += 8 * 61_250;
+        now.death_max_us = 102_500;
+        assert_eq!(
+            health_line(&now, &before, 60).as_deref(),
+            Some(
+                "tasks: 60 s: +3 made, +2 ended by the kernel, +1 died on their own, +0 fatal traps, +0 refused; live 7 (most 8); \
+                 the vCPUs waited 12.3 ms on the ended ones' deaths (the longest 8.4 ms); +9 deaths not waited for \
+                 (task-death-async): +8 reported, the kill to the report 61.2 ms on average (the longest 102.5 ms)"
             )
         );
     }
@@ -3243,6 +3855,14 @@ mod tests {
         assert!(need, "raising floor 0 -> 512 must invoke sched_setattr");
         assert_eq!(needs_thread_uclamp_syscall(packed512, 512, 1024), (false, packed512));
         assert_eq!(needs_thread_uclamp_syscall(packed512, 0, 1024), (true, packed0));
+        // thread-uclamp-down-ms (rt-trap2): only a lower floor under the same ceiling waits, `hold` from its first wish.
+        assert_eq!(uclamp_change_now(packed512, 0, 1024, 0, 100, 0), (true, 0), "hold 0: at once");
+        assert_eq!(uclamp_change_now(packed512, 0, 1024, 0, 100, 50), (false, 100), "first wish: stamped");
+        assert_eq!(uclamp_change_now(packed512, 0, 1024, 100, 120, 50), (false, 100), "still within the hold");
+        assert_eq!(uclamp_change_now(packed512, 64, 1024, 100, 150, 50), (true, 0), "held long enough");
+        assert_eq!(uclamp_change_now(packed0, 512, 1024, 0, 100, 50), (true, 0), "a raise goes at once");
+        assert_eq!(uclamp_change_now(packed512, 0, 448, 0, 100, 50), (true, 0), "a new ceiling goes at once");
+        assert_eq!(uclamp_change_now(0, 0, 448, 0, 100, 50), (true, 0), "a fresh thread's first ceiling");
 
         // uclamp 64-unit bucketing + 2 ms downward hysteresis on active vCPUs.
         assert_eq!(crate::cpu::quantize_uclamp(0), 0);

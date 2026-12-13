@@ -512,7 +512,137 @@ pub fn kva() -> Result<(), SetupFailed> {
     }
     MEM.kva.store(base, Relaxed);
     MEM.kva_size.store(KVA_TOP - base, Relaxed);
+    kva_xhmap(base, KVA_TOP - base);
     Ok(())
+}
+
+/// The kernel's range as one VMA of oneios_xhmap (xhmap=auto, 2026-12-11): each kernel_map was an mmap of the memfd
+/// over the reservation, MAP_POPULATE, in xnuhost's own address space: one VMA a map (about 100,000 of them in a camera
+/// session), the address space's lock taken for writing, the page tables filled by a fault. The guest's kernel pmap
+/// holds its global TLB lock across the call with interrupts masked, and the other vCPUs spin on it: zm118 (camera,
+/// steady preview) held it 51 us a take and waited 29.8 s in 30 s (99% of a vCPU), the kernel's vm_fault 298 us a
+/// fault. With the module the call writes the page table entries (an ioctl, no VMA, no fault). Whatever stops it, the
+/// reservation stays and each map is an mmap as before, with one line saying why.
+fn kva_xhmap(base: u64, size: u64) {
+    let Some(fd) = crate::xhmap::kernel_range(MEM.fd.load(Relaxed), base, size) else { return };
+    let fd = match fd {
+        Ok(fd) => fd,
+        Err(why) => {
+            logi!("xhmap: the kernel's range: an mmap a map, as before ({why})");
+            return;
+        }
+    };
+    // SAFETY: replaces our own reservation (kva, just made) with one shared mapping of the module's file.
+    let p = unsafe {
+        libc::mmap(
+            base as usize as *mut _,
+            size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_FIXED,
+            fd,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED || p as u64 != base {
+        let e = strerror(errno());
+        // A failed MAP_FIXED may have unmapped the reservation already: take it again (NOREPLACE: never over another).
+        let again = reserve(base, size, true);
+        logi!(
+            "xhmap: the kernel's range: an mmap a map, as before (mapping the module over it: {e}{})",
+            if again as u64 == base { "" } else { "; the reservation not taken again" }
+        );
+        return;
+    }
+    KX.store(fd, Relaxed);
+    logi!(
+        "xhmap: the kernel's range 0x{base:x}..0x{:x} is one VMA of the module: each kernel map and unmap writes its \
+         page table entries (rollback: xhmap=tasks)",
+        base + size
+    );
+}
+
+/// The module's file when the kernel's range is its VMA (kva_xhmap), else -1.
+static KX: AtomicI32 = AtomicI32::new(-1);
+
+/// What the kernel's maps or unmaps cost on the host (the lasting `perf:   kernel maps` line): calls, bytes, counter
+/// ticks in the call, the longest call since the last report, failures.
+struct OpStats {
+    calls: AtomicU64,
+    bytes: AtomicU64,
+    ticks: AtomicU64,
+    max: AtomicU64,
+    failed: AtomicU64,
+}
+
+impl OpStats {
+    const fn new() -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
+            max: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, bytes: u64, ticks: u64, failed: bool) {
+        self.calls.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(bytes, Relaxed);
+        self.ticks.fetch_add(ticks, Relaxed);
+        self.max.fetch_max(ticks, Relaxed);
+        self.failed.fetch_add(failed as u64, Relaxed);
+    }
+
+    /// calls, bytes, ticks, failed (cumulative) and the longest call since the last take (reset).
+    fn take(&self) -> [u64; 5] {
+        let max = self.max.swap(0, Relaxed);
+        [self.calls.load(Relaxed), self.bytes.load(Relaxed), self.ticks.load(Relaxed), self.failed.load(Relaxed), max]
+    }
+}
+
+static KMAPS: OpStats = OpStats::new();
+static KUNMAPS: OpStats = OpStats::new();
+/// The cumulative figures at the last report (map, then unmap: calls, bytes, ticks, failed).
+static KLAST: std::sync::Mutex<[u64; 8]> = std::sync::Mutex::new([0; 8]);
+
+/// The lasting line of the perf report (perf::log, every 30 s and at the stop): the host's side of the kernel pmap's
+/// entries, which the guest's kernel makes under its global TLB lock (the `oneios-perf:   pmap:` line's `TLB lock`).
+pub fn kernel_maps_line(since_start: bool) -> String {
+    let (m, u) = (KMAPS.take(), KUNMAPS.take());
+    let mut last = KLAST.lock().unwrap_or_else(|e| e.into_inner());
+    let then = if since_start { [0; 8] } else { *last };
+    *last = [m[0], m[1], m[2], m[3], u[0], u[1], u[2], u[3]];
+    let d = |now: &[u64; 5], at: usize| -> [u64; 5] {
+        [
+            now[0] - then[at],
+            now[1] - then[at + 1],
+            crate::perf::ticks_ns(now[2] - then[at + 2]),
+            now[3] - then[at + 3],
+            crate::perf::ticks_ns(now[4]),
+        ]
+    };
+    kernel_maps_text(KX.load(Relaxed) >= 0, d(&m, 0), d(&u, 4))
+}
+
+/// The line from [calls, bytes, ns, failed, longest ns] of the maps and the unmaps.
+fn kernel_maps_text(xhmap: bool, map: [u64; 5], unmap: [u64; 5]) -> String {
+    let part = |name: &str, s: [u64; 5]| {
+        format!(
+            "{name} {} ({} MiB) in {} ms, {:.1} us each, longest {:.1} us{}",
+            s[0],
+            s[1] >> 20,
+            s[2] / 1_000_000,
+            s[2] as f64 / s[0].max(1) as f64 / 1000.0,
+            s[4] as f64 / 1000.0,
+            if s[3] != 0 { format!(", {} failed", s[3]) } else { String::new() }
+        )
+    };
+    format!(
+        "perf:   kernel maps (the host's side of the kernel pmap's entries, under the guest's TLB lock; {}): {}; {}",
+        if xhmap { "page table entries by oneios_xhmap" } else { "an mmap each" },
+        part("maps", map),
+        part("unmaps", unmap)
+    )
 }
 
 fn page_mask() -> u64 {
@@ -528,6 +658,23 @@ pub fn kernel_map(va: u64, size: u64, prot: u32, phys: u64) -> i64 {
     let m = state();
     if (va | size | phys) & page_mask() != 0 || !in_kva(&m, va, size) || ram(phys, size).is_none() {
         return -(libc::EINVAL as i64);
+    }
+    let began = crate::cpu::counter();
+    let r = kernel_map_now(&m, va, size, prot, phys);
+    KMAPS.add(size, crate::cpu::counter() - began, r != 0);
+    r
+}
+
+fn kernel_map_now(m: &Mem, va: u64, size: u64, prot: u32, phys: u64) -> i64 {
+    let kx = KX.load(Relaxed);
+    if kx >= 0 {
+        return crate::xhmap::range(
+            kx,
+            prot & (XH_PROT_READ | XH_PROT_WRITE | XH_PROT_EXEC),
+            va,
+            size,
+            phys - m.fd_phys,
+        );
     }
     let p = [(XH_PROT_READ, libc::PROT_READ), (XH_PROT_WRITE, libc::PROT_WRITE), (XH_PROT_EXEC, libc::PROT_EXEC)]
         .iter()
@@ -574,6 +721,17 @@ pub fn kernel_unmap(va: u64, size: u64) -> i64 {
     let m = state();
     if (va | size) & page_mask() != 0 || !in_kva(&m, va, size) {
         return -(libc::EINVAL as i64);
+    }
+    let began = crate::cpu::counter();
+    let r = kernel_unmap_now(va, size);
+    KUNMAPS.add(size, crate::cpu::counter() - began, r != 0);
+    r
+}
+
+fn kernel_unmap_now(va: u64, size: u64) -> i64 {
+    let kx = KX.load(Relaxed);
+    if kx >= 0 {
+        return crate::xhmap::range(kx, 0, va, size, 0);
     }
     // SAFETY: replaces pages inside the kernel's own reservation (checked above) with an inaccessible reservation.
     let at = unsafe {
@@ -634,6 +792,28 @@ pub(crate) mod tests {
             MEM.phys.store(0, Relaxed);
             MEM.size.store(0, Relaxed);
         }
+    }
+
+    #[test]
+    fn the_kernel_maps_line() {
+        let line = kernel_maps_text(
+            true,
+            [241_746, 241_746 << 14, 12_087_300_000, 0, 9_100],
+            [22_595, 1 << 30, 90_380_000, 2, 41_000],
+        );
+        assert_eq!(
+            line,
+            "perf:   kernel maps (the host's side of the kernel pmap's entries, under the guest's TLB lock; page table \
+             entries by oneios_xhmap): maps 241746 (3777 MiB) in 12087 ms, 50.0 us each, longest 9.1 us; unmaps 22595 \
+             (1024 MiB) in 90 ms, 4.0 us each, longest 41.0 us, 2 failed"
+        );
+        assert!(kernel_maps_text(false, [0; 5], [0; 5]).contains("an mmap each): maps 0 (0 MiB) in 0 ms, 0.0 us each"));
+        // The cumulative counters and the last report's: an interval line counts what came since.
+        KMAPS.add(1 << 14, 0, false);
+        let first = kernel_maps_line(false);
+        KMAPS.add(1 << 14, 0, true);
+        assert!(kernel_maps_line(false).contains("maps 1 (0 MiB)") && kernel_maps_line(true).contains("1 failed"));
+        assert!(first.contains("maps ") && !first.contains("unmaps 1 "));
     }
 
     #[test]

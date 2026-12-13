@@ -68,7 +68,10 @@ pub struct XsConfig {
     /// Non-zero when xnuhost runs in ARMv8.0 software PAC/LSE/RCpc emulation mode (`non-pac-emu`); enables the
     /// in-stub `SIGILL` fast path inside `xs_handler` (0 on hardware-PAC hosts such as Galaxy S24 Ultra).
     pub non_pac_emu: u32,
-    pub _pad_emu: u32,
+    /// The oneios_xhmap file (xnuhost's /proc/oneios_xhmap, bound to the guest RAM memfd; runtime/xhmap/README.md): the
+    /// task's iOS range from XS_XHMAP_LO to `base` is one VMA of it, and its maps, unmaps and protects there are
+    /// ioctls on it (xhmap_cmd). -1: each map is an mmap of the memfd, as before.
+    pub xhmap_fd: i32,
     /// ram-heap=1: byte `off` of the RAM file is in dma-buf `off >> ram_chunk_shift`, at descriptor
     /// `((b + XS_RAM_FDS_OFF) as *const i32)[off >> ram_chunk_shift]`, offset `off & ((1 << shift) - 1)`. 0: the one
     /// memfd `ram_fd` (or the one dma-buf a test gives the renderer).
@@ -112,7 +115,9 @@ pub struct XsTrapPage {
     pub pac_set: u32,
     pub pac_enabled: u32,
     pub booted: u32,
-    pub reserved: u32,
+    /// the stub: the mach_absolute_time and mach_continuous_time traps (-3, -4) its SIGSYS handler answered (wraps);
+    /// read by xnuhost's 60 s `timebase:` line
+    pub abstime_traps: u32,
     /// xnuhost waits for to_host in a futex (else it spins or is not waiting)
     pub host_sleeping: u32,
     /// the stub waits for to_task in a futex
@@ -172,6 +177,43 @@ pub const XS_OP_EXIT: u32 = 5;
 /// the task's deferred maps and unmaps (up to 256) and the order itself
 pub const XS_OPS_MAX: usize = 320;
 
+// ---- oneios_xhmap (runtime/xhmap/xhmap.c; its ioctl encoding, kept in step) ---------------------------------------
+/// The xhmap VMA's start: above mmap_min_addr (32 KiB on Android); a map below it is an mmap as before.
+pub const XS_XHMAP_LO: u64 = 0x10000;
+/// The most 4 KiB pages one ioctl takes (19 bits).
+pub const XH_MAX_PAGES: u64 = 0x7ffff;
+pub const XH_BIND: u32 = 0;
+pub const XH_MAP: u32 = 1;
+pub const XH_ZAP: u32 = 2;
+pub const XH_STATS: u32 = 3;
+/// XH_STATS's counters: pages held, maps, zaps, live VMAs, failed orders.
+pub const XH_STAT_NAMES: [&str; 5] = ["pages held", "maps", "zaps", "VMAs", "failed"];
+
+/// The ioctl's cmd: [31:24] 0xA5, [23:22] op, [21:19] prot (1 read, 2 write, 4 exec), [18:0] 4 KiB pages.
+pub const fn xhmap_cmd(op: u32, prot: u32, pages: u64) -> u32 {
+    0xA5 << 24 | (op & 3) << 22 | (prot & 7) << 19 | (pages & XH_MAX_PAGES) as u32
+}
+
+/// A map, unmap or protect of [va, va + size) split at the xhmap VMA [lo, hi): the part below it, the part in it, the
+/// part above it (each (va, size), size 0 when there is none). The parts outside are mmap, munmap or mprotect as before;
+/// the part in it an ioctl (an unmap of all of [lo, hi) a munmap and the VMA again, which frees its page tables).
+pub fn xhmap_split(va: u64, size: u64, lo: u64, hi: u64) -> [(u64, u64); 3] {
+    let end = va.saturating_add(size);
+    let clamp = |a: u64, b: u64| if a < b { (a, b - a) } else { (a, 0) };
+    let below = clamp(va, if end < lo { end } else { lo });
+    let a = if va > lo { va } else { lo };
+    let b = if end < hi { end } else { hi };
+    let inside = clamp(a, b);
+    let c = if va > hi { va } else { hi };
+    let above = clamp(c, end);
+    [below, inside, above]
+}
+
+/// The ioctl's arg of XH_MAP and XH_ZAP: [26:0] va >> 12 (va below 2^39), [63:27] the memfd offset >> 12.
+pub const fn xhmap_arg(va: u64, offset: u64) -> u64 {
+    (va >> 12) & ((1 << 27) - 1) | (offset >> 12) << 27
+}
+
 /// A map is mmap(MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE): the page tables are filled in the same call, so the
 /// toucher's retried instruction does not take a second (Linux) fault on the page it was just given.
 pub const XS_MAP_POPULATE: u32 = 0x8000;
@@ -184,10 +226,11 @@ impl XsOp {
     ///   longer map; the same range again: the later map (MAP_FIXED replaces); a contained subset in either direction
     ///   with the same protection and backing offset: keep the larger map;
     /// - unmap + unmap: adjacent or overlapping ranges: one unmap of both;
-    /// - unmap + map of the same range: the map alone (MAP_FIXED replaces the old mapping in one step);
-    /// - map + unmap of the same range: the unmap alone (nothing ran between them that could use the map).
+    /// - protect + protect: adjacent or overlapping ranges with the same protection: one protect of both;
+    /// - unmap + map or protect + map of the same range: the map alone (MAP_FIXED replaces the old mapping in one step);
+    /// - map + unmap or protect + unmap of the same range: the unmap alone (nothing ran between them).
     ///
-    /// Anything else (a protect, a clone, ranges that only overlap) stays as two entries.
+    /// Anything else (a clone, ranges that only overlap with different ops or protections) stays as two entries.
     pub fn queue_join(&mut self, op: &XsOp) -> bool {
         let end = self.va.wrapping_add(self.size);
         let op_end = op.va.wrapping_add(op.size);
@@ -246,7 +289,24 @@ impl XsOp {
                 self.va = lo;
                 true
             }
-            (XS_OP_UNMAP, XS_OP_MAP) | (XS_OP_MAP, XS_OP_UNMAP) if same => {
+            (XS_OP_PROTECT, XS_OP_PROTECT) if self.prot == op.prot => {
+                let (Some(a_end), Some(b_end)) = (self.va.checked_add(self.size), op.va.checked_add(op.size)) else {
+                    return false;
+                };
+                if op.va > a_end || b_end < self.va {
+                    return false;
+                }
+                let lo = op.va.min(self.va);
+                self.size = b_end.max(a_end) - lo;
+                self.va = lo;
+                true
+            }
+            (XS_OP_UNMAP, XS_OP_MAP)
+            | (XS_OP_MAP, XS_OP_UNMAP)
+            | (XS_OP_PROTECT, XS_OP_UNMAP)
+            | (XS_OP_PROTECT, XS_OP_MAP)
+                if same =>
+            {
                 *self = *op;
                 true
             }
@@ -394,6 +454,28 @@ const _: () = assert!(
 mod tests {
     use super::*;
 
+    #[test]
+    fn xhmap_encoding() {
+        // In step with runtime/xhmap/xhmap.c: XH_OP, XH_PROT, XH_PAGES and the arg's two fields.
+        assert_eq!(xhmap_cmd(XH_MAP, 5, 4), 0xA5 << 24 | 1 << 22 | 5 << 19 | 4);
+        assert_eq!(xhmap_cmd(XH_ZAP, 0, XH_MAX_PAGES), 0xa587_ffff);
+        assert_eq!(xhmap_cmd(XH_STATS, 0, 0) >> 22 & 3, 3);
+        let arg = xhmap_arg(0x7d_ffff_f000, 0x1_4000_0000);
+        assert_eq!(arg & ((1 << 27) - 1), 0x7d_ffff_f000 >> 12);
+        assert_eq!(arg >> 27, 0x1_4000_0000 >> 12);
+    }
+
+    #[test]
+    fn xhmap_split_parts() {
+        let (lo, hi) = (0x10000, 0x7e_0000_0000);
+        assert_eq!(xhmap_split(0x100000, 0x4000, lo, hi), [(0x100000, 0), (0x100000, 0x4000), (hi, 0)]);
+        assert_eq!(xhmap_split(0, hi, lo, hi), [(0, lo), (lo, hi - lo), (hi, 0)]);
+        assert_eq!(xhmap_split(0x8000, 0x10000, lo, hi), [(0x8000, 0x8000), (lo, 0x8000), (hi, 0)]);
+        assert_eq!(xhmap_split(0x8000, 0x4000, lo, hi), [(0x8000, 0x4000), (lo, 0), (hi, 0)]);
+        assert_eq!(xhmap_split(hi, 0x1000, lo, hi), [(hi, 0), (hi, 0), (hi, 0x1000)]);
+        assert_eq!(xhmap_split(hi - 0x1000, 0x2000, lo, hi), [(hi - 0x1000, 0), (hi - 0x1000, 0x1000), (hi, 0x1000)]);
+    }
+
     // The syndromes are the hardware's, as Linux passes them on in esr_context for a user address: EC 0x24 (data
     // abort from a lower EL) with IL, ISS.CM (bit 8), ISS.WnR (bit 6) and the fault status code.
     #[test]
@@ -485,10 +567,25 @@ mod tests {
         last = qop(XS_OP_UNMAP, 0x500000, 2 * P, 0, 0);
         assert!(!last.queue_join(&qop(XS_OP_MAP, 0x500000, P, 3, 0)));
         assert!(last.op == XS_OP_UNMAP && last.size == 2 * P);
-        // a protect or a clone never joins
+        // protects: adjacent/overlapping with same protection join; different prot or disjoint stay separate
         last = qop(XS_OP_PROTECT, 0x600000, P, 1, 0);
-        assert!(!last.queue_join(&qop(XS_OP_PROTECT, 0x600000 + P, P, 1, 0)));
-        assert!(!last.queue_join(&qop(XS_OP_UNMAP, 0x600000, P, 0, 0)));
+        assert!(last.queue_join(&qop(XS_OP_PROTECT, 0x600000 + P, P, 1, 0)));
+        assert_eq!(last, qop(XS_OP_PROTECT, 0x600000, 2 * P, 1, 0));
+        assert!(last.queue_join(&qop(XS_OP_PROTECT, 0x600000 - P, P, 1, 0)));
+        assert_eq!(last, qop(XS_OP_PROTECT, 0x600000 - P, 3 * P, 1, 0));
+        assert!(!last.queue_join(&qop(XS_OP_PROTECT, 0x600000 + 2 * P, P, 5, 0)) && last.size == 3 * P);
+        assert!(!last.queue_join(&qop(XS_OP_PROTECT, 0x600000 + 4 * P, P, 1, 0)) && last.size == 3 * P);
+        // protect + unmap / map of the same range collapses to the later op; different size stays separate
+        last = qop(XS_OP_PROTECT, 0x600000, P, 1, 0);
+        assert!(!last.queue_join(&qop(XS_OP_UNMAP, 0x600000, 2 * P, 0, 0)) && last.op == XS_OP_PROTECT);
+        assert!(last.queue_join(&qop(XS_OP_UNMAP, 0x600000, P, 0, 0)) && last.op == XS_OP_UNMAP);
+        last = qop(XS_OP_PROTECT, 0x600000, P, 1, 0);
+        assert!(last.queue_join(&qop(XS_OP_MAP, 0x600000, P, 3, 0x20000)));
+        assert_eq!(last, qop(XS_OP_MAP, 0x600000, P, 3, 0x20000));
+        // a clone never joins
+        last = qop(XS_OP_CLONE, 0, 0, 0, 0);
+        assert!(!last.queue_join(&qop(XS_OP_CLONE, 0, 0, 0, 0)));
+        assert!(!last.queue_join(&qop(XS_OP_UNMAP, 0, 0, 0, 0)));
     }
 
     #[test]

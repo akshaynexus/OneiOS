@@ -117,20 +117,36 @@ static inline enum og_class og_class_of(const char *name, size_t n, uint8_t hint
   return c == OG_CLASS_BACKGROUND && shown ? OG_CLASS_DEFAULT : c;
 }
 
-// The KGSL priority (0 highest, 15 lowest; four to a ringbuffer, KGSL_CONTEXT_PRIORITY_SHIFT 12) of a class's queues: the
-// render server and the front app 4 (the second ringbuffer), everything else 8 (the third), background included. Not 12
-// (the fourth, 2026-11-15 #42 to fix-gpu-widgets): KGSL runs a lower ringbuffer only while every higher one is empty, so its
-// fences had no bound, and the class a queue was made with (by name or by role at the context's creation) stays its
-// priority for good. None takes the first ringbuffer (0-3, Android's compositor's). Every class gets an explicit one, so
-// the order holds whatever the kernel's default for KGSL_CONTEXT_PRIORITY_UNDEF is.
-static inline unsigned og_kgsl_priority_for(enum og_class c, bool ui_rb)
+// The KGSL priority (0 highest, 15 lowest; four to a ringbuffer, KGSL_CONTEXT_PRIORITY_SHIFT 12) of a class's queues, by
+// gpu-kgsl-ui-rb (`ui_rb`): 0, every class 8 (the third ringbuffer, out of Android's UI one); 1, the render server and the
+// front app 4 (the second), everything else 8; 2 (2026-12-13, scroll1), the render server alone 4, the front app with the
+// rest at 8, so the render server's frames preempt the app's long command buffers (perf2's Instagram scroll: its 36-111 ms
+// command buffers in backboardd's ringbuffer held the render server's fences up to 175 ms). Background is never under 8
+// (not 12, the fourth, 2026-11-15 #42 to fix-gpu-widgets): KGSL runs a lower ringbuffer only while every higher one is
+// empty, so its fences had no bound, and the class a queue was made with (by name or by role at the context's creation)
+// stays its priority for good. None takes the first ringbuffer (0-3, Android's compositor's). Every class gets an explicit
+// one, so the order holds whatever the kernel's default for KGSL_CONTEXT_PRIORITY_UNDEF is.
+static inline unsigned og_kgsl_priority_for(enum og_class c, unsigned ui_rb)
 {
-  return (c == OG_CLASS_RENDER || c == OG_CLASS_FRONT) && ui_rb ? 4u : 8u;
+  if (c == OG_CLASS_RENDER && ui_rb) return 4u;
+  return c == OG_CLASS_FRONT && ui_rb == 1 ? 4u : 8u;
 }
 
 static inline unsigned og_kgsl_priority(enum og_class c)
 {
-  return og_kgsl_priority_for(c, true);
+  return og_kgsl_priority_for(c, 1);
+}
+
+// The KGSL priority of one submit queue (drm2kgsl patch 0016, 2026-12-12, zm153): its class's, but a queue whose guest priority
+// (msm: 0 highest, `rings` of them) is above the lowest, its process's default, runs at the render server's at most. So a guest
+// that puts a process's preview on a queue of its own at a higher priority (cameracaptured: its preview waited up to 306 ms
+// behind its own still jobs in one queue) has it preempt the process's other work. Only with ui_rb does the render server's
+// differ (4 against 8); never the first ringbuffer.
+static inline unsigned og_kgsl_queue_priority(enum og_class c, unsigned ui_rb, unsigned prio, unsigned rings)
+{
+  const unsigned own = og_kgsl_priority_for(c, ui_rb);
+  const unsigned boost = og_kgsl_priority_for(OG_CLASS_RENDER, ui_rb);
+  return prio + 1 < rings && boost < own ? boost : own;
 }
 
 // ---- whose surfaces another process reads ----------------------------------------------------------------------------

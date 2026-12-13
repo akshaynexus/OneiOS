@@ -500,6 +500,7 @@ fn ram_arithmetic() {
         idle_cost: 0,
         hold_percent: 0,
         pagetable_percent: pt,
+        carveout: 0,
     };
     assert_eq!(ram_fit(7 * G, &old(r)) / M, 5451); // (7168 - 1280) / 1.08
     assert!(ram_fit(r + gr + 108 * M, &old(r)) == 100 * M && ram_fit(r + gr, &old(r)) == 0 && ram_fit(0, &old(r)) == 0);
@@ -514,7 +515,8 @@ fn ram_arithmetic() {
                 awake: 0,
                 idle_cost: 0,
                 hold_percent: 0,
-                pagetable_percent: 0
+                pagetable_percent: 0,
+                carveout: 0
             }
         ),
         6 * G
@@ -558,6 +560,33 @@ fn ram_arithmetic() {
     assert!(8561 * M - 6912 * M - 6912 * M * pt as u64 / 100 - gr > RAM_UNLOCK_BELOW + 512 * M);
 }
 
+#[test]
+fn ram_fit_rbin_2026_12_11() {
+    // Samsung's Rbin region (ram-fit-rbin): MemAvailable counts RbinFree + RbinCached; the guest's RAM cannot use it and
+    // the camera takes all of it. zm104's start (S25 Ultra, MemAvailable 9580 MiB, RbinFree 393 + RbinCached 3).
+    let dir = testdir("rbin");
+    let meminfo = dir.join("meminfo");
+    write(
+        &meminfo,
+        "MemTotal:       11379000 kB\nMemAvailable:    9809920 kB\nRbinTotal:        409600 kB\nRbinAlloced:        2048 kB\nRbinFree:         402432 kB\nRbinCached:         3072 kB\n",
+    );
+    assert_eq!(rbin_bytes(&meminfo), 396 * M);
+    assert_eq!(rbin_bytes(dir.join("none")), 0);
+    // the fit: 2048M of headroom without the term, 1664M with it, give the same guest at that start (6005 and 5994
+    // MiB: (9580 - 2048 - 256 - 850) / 1.07 and (9580 - 1664 - 256 - 850 - 396) / 1.07)
+    let t = FitTerms { awake: RAM_TASKS_AWAKE, ..locked_terms(2048 * M) };
+    let with = FitTerms { reserve: 1664 * M, carveout: 396 * M, ..t };
+    assert_eq!((ram_fit(9580 * M, &t) / M, ram_fit(9580 * M, &with) / M), (6005, 5994));
+    assert_eq!(with.fixed() - t.fixed(), 12 * M);
+    // what is left at the peak counts it too: the camera's, never the host's to give
+    assert_eq!(t.left_at_peak(9580 * M, 5888 * M) - with.left_at_peak(9580 * M, 5888 * M), 396 * M as i64);
+    // the key, and the S25 Ultra row's
+    let mut c = Config::new();
+    assert!(!c.ram_fit_rbin && c.set("ram-fit-rbin", "1").is_ok() && c.ram_fit_rbin);
+    assert!(c.set("ram-fit-rbin", "2").is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The terms of ram=auto with the lock, as on the phone (2026-11-23).
 fn locked_terms(reserve: u64) -> FitTerms {
     FitTerms {
@@ -569,6 +598,7 @@ fn locked_terms(reserve: u64) -> FitTerms {
         idle_cost: RAM_TASK_IDLE_COST,
         hold_percent: RAM_HOLD_PERCENT,
         pagetable_percent: RAM_PAGETABLE_PERCENT,
+        carveout: 0,
     }
 }
 
@@ -587,6 +617,7 @@ fn ram_fit_sessions_2026_11_23() {
         idle_cost: 0,
         hold_percent: 0,
         pagetable_percent: 8,
+        carveout: 0,
     };
     assert_eq!(ram_fit(8445 * M, &then) / M, 5686);
     assert_eq!(ram_fit(8561 * M, &then) / M, 5793);
@@ -1060,7 +1091,67 @@ fn boot_argument_helpers() {
     assert!(c.set("camera-model", "OneiOSAP").is_ok() && c.camera_model == "OneiOSAP");
     assert!(c.set("camera-model", "V54").is_err() && c.set("camera-model", "AP").is_err());
     assert!(c.set("camera-model", "../V54AP").is_err() && c.set("camera-model", "One iOSAP").is_err());
-    // product-id= (iOS 27's /product product-id without an identity tree): auto by default, off; nothing else. The id
+    // camera_model_audio (hosted 0135, docs/hardware.md 7): the default needs nothing; another name gets
+    // oneios-avgestalt-audio=1 with the kernel's 0135 and the addon's shim; without either the host row's name goes back
+    // to the default (ONEIOSV54AP) and the owner's is kept (an error line: no sound); the boot arguments' own word wins
+    let audio = |model: &str, row: bool, args: &str, kernel: bool, shim: bool, size: usize| {
+        let mut c = Config::new();
+        c.camera_model = model.to_owned();
+        c.camera_model_device = row;
+        c.boot_args = args.to_owned();
+        let r = camera_model_audio(&mut c, kernel, shim, size);
+        (r, c.camera_model, c.camera_model_device, c.boot_args)
+    };
+    let s = |v: &str| v.to_owned();
+    assert_eq!(
+        audio("ONEIOSV54AP", false, "-v", false, false, 64),
+        (CameraModelAudio::Default, s("ONEIOSV54AP"), false, s("-v"))
+    );
+    assert_eq!(
+        audio("ONEIOSV54AP", true, "-v", true, true, 64),
+        (CameraModelAudio::Default, s("ONEIOSV54AP"), true, s("-v"))
+    );
+    assert_eq!(
+        audio("V54AP", true, "-v", true, true, 64),
+        (CameraModelAudio::Shim, s("V54AP"), true, s("-v oneios-avgestalt-audio=1"))
+    );
+    assert_eq!(
+        audio("V54AP", false, "", true, true, 64),
+        (CameraModelAudio::Shim, s("V54AP"), false, s("oneios-avgestalt-audio=1"))
+    );
+    assert_eq!(
+        audio("V54AP", true, "-v oneios-avgestalt-audio=0", true, true, 64),
+        (CameraModelAudio::Given, s("V54AP"), true, s("-v oneios-avgestalt-audio=0"))
+    );
+    // "oneios-avgestalt-audiox=1" is another argument, not this one
+    assert_eq!(audio("V54AP", true, "oneios-avgestalt-audiox=1", true, true, 64).0, CameraModelAudio::Shim);
+    assert_eq!(
+        audio("V54AP", true, "-v", false, true, 64),
+        (CameraModelAudio::Reverted("the kernel has no hosted 0135"), s("ONEIOSV54AP"), false, s("-v"))
+    );
+    assert_eq!(
+        audio("V54AP", true, "-v", true, false, 64),
+        (
+            CameraModelAudio::Reverted("the boot addon has no addons/liboneios-avgestalt.dylib"),
+            s("ONEIOSV54AP"),
+            false,
+            s("-v")
+        )
+    );
+    assert_eq!(
+        audio("V54AP", true, "-v", true, true, 20),
+        (
+            CameraModelAudio::Reverted("no room in the boot arguments for oneios-avgestalt-audio=1"),
+            s("ONEIOSV54AP"),
+            false,
+            s("-v")
+        )
+    );
+    assert_eq!(
+        audio("V54AP", false, "-v", false, false, 64),
+        (CameraModelAudio::NoShim("the kernel has no hosted 0135"), s("V54AP"), false, s("-v"))
+    );
+    // product-id=(iOS 27's /product product-id without an identity tree): auto by default, off; nothing else. The id
     // is V54's 20 bytes (MGIsDeviceOfType compares all 20; CoreMotion's check has them, 0x1a842e978 of 24B156)
     let mut c = Config::new();
     assert!(c.product_id && c.switch_value("product-id").as_deref() == Some("auto"));
@@ -1179,6 +1270,20 @@ fn display_mode() {
     assert!(r.set("cpu-ui-hold-ms", "150").is_ok() && r.cpu_ui_hold_ms == 150);
     assert!(r.set("cpu-ui-hold-ms", "0").is_ok() && r.cpu_ui_hold_ms == 0);
     assert!(r.set("cpu-ui-hold-ms", "10001").is_err());
+    // rt-trap2: both off by default everywhere (not booted)
+    assert!(!c.thread_mask_cluster && c.thread_uclamp_down_ms == 0);
+    assert!(r.set("thread-mask", "cluster").is_ok() && r.thread_mask_cluster);
+    assert!(r.set("thread-mask", "pin").is_ok() && !r.thread_mask_cluster);
+    assert!(r.set("thread-mask", "all").is_err());
+    assert!(r.set("thread-uclamp-down-ms", "20").is_ok() && r.thread_uclamp_down_ms == 20);
+    assert!(r.set("thread-uclamp-down-ms", "1001").is_err());
+    assert_eq!(
+        c.cpu_pin_escape_ms, 0,
+        "cpu-pin-escape-ms defaults to 0 (S24 Ultra unchanged: the stalls are only said)"
+    );
+    assert!(r.set("cpu-pin-escape-ms", "8").is_ok() && r.cpu_pin_escape_ms == 8);
+    assert!(r.set("cpu-pin-escape-ms", "0").is_ok() && r.cpu_pin_escape_ms == 0);
+    assert!(r.set("cpu-pin-escape-ms", "1001").is_err());
     assert!(!c.frame_gap_probe, "frame-gap-probe defaults off");
     assert!(r.set("frame-gap-probe", "1").is_ok() && r.frame_gap_probe);
     assert!(r.set("frame-gap-probe", "0").is_ok() && !r.frame_gap_probe);
@@ -1721,19 +1826,43 @@ fn host_device() {
     assert!(c.touch_exclusive);
     assert!(c.display_ack_send && c.gpu_level == GpuLevel::Deadline);
     assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (0, 250, 20));
-    assert_eq!(c.ram_session_reserve, 2048 << 20);
+    // ram-session-reserve=1024M and no Rbin term (2026-12-12: zm188/zm189 at 1664M kept the host at 1296-1342 MiB at its
+    // lowest while iOS starved; 2026-12-11, zm110: 1664M with ram-fit-rbin=1 fitted under the step); ram-fit-rbin stays
+    // an opt-in key
+    assert!(c.ram_session_reserve == 1024 << 20 && !c.ram_fit_rbin && c.ram_rbin == 0);
+    // what ram=auto gives from zm188's start (MemAvailable 9436 MiB): 6656 MiB, 512 more than at 1664M
+    let mib = 1u64 << 20;
+    assert_eq!(crate::config::ram_fit(9436 * mib, &c.fit_terms()) & !(256 * mib - 1), 6656 * mib);
+    // the long-idle reaper from the session's first minute, as the Camera opens (XNU's own boot-args)
+    assert!(c.boot_args.contains("memorystatus_reaper_minimum_age_seconds=60 memorystatus_reaper_threshold_mb=1536"));
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(320), 120_000));
     assert!(c.clocks_top_oneui);
+    // camera-model=V54AP from the row (the Camera app's rear cameras; camera_model_audio takes it back without 0135)
+    assert!(c.camera_model == "V54AP" && c.camera_model_device && c.host_line.contains("camera-model=V54AP"));
+    // host-provider-swap-max=64M from the row (2026-12-11; 1024M until then): Samsung's camera provider restarted at
+    // every start after a camera session (hostmem.rs)
+    assert_eq!(c.host_provider_swap_max, 64 << 20);
+    // takeover-stops=strip from the row again (2026-12-11: zm104 and zm105 returned in place with USB up); the session
+    // config's default is the rollback
+    assert_eq!(c.takeover_stops, "strip");
+    assert!(c.takeover_line().unwrap().contains("takeover-stops=strip; "), "{:?}", c.takeover_line());
+    let own = rig.finish_sets(Some(&props), None, &["takeover-stops=default"]).unwrap();
+    assert!(own.takeover_stops == "default" && own.takeover_line().unwrap().contains("takeover-stops=default; "));
+    // the command line's (or the session config's) camera-model= wins over the row's: the rollback
+    let own = rig.finish_sets(Some(&props), None, &["camera-model=ONEIOSV54AP"]).unwrap();
+    assert!(own.camera_model == "ONEIOSV54AP" && !own.camera_model_device);
+    assert!(own.host_line.contains("camera-model=V54AP not taken (the command line or the image set gives it)"));
     assert!(
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
             && c.boot_args.contains("oneios-button-haptics=1")
-            && c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard")
+            && c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard oneios-nano-madvise=warning")
             && c.boot_args.contains("oneios-disable-jobs-add=com.apple.mediaanalysisd,")
     );
+    assert!(c.xhmap, "the S25 Ultra row's xhmap=auto");
     assert!(
         c.host_line.contains(
             "; defaults: panel-fallback=1440x3120@120, width=1179, height=2556, scale=3, artwork-subtype=2556, corner-radius=19, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
-        ) && c.host_line.contains("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
+        ) && c.host_line.contains("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, camera-model=V54AP, host-provider-swap-max=64M, xhmap=auto, takeover-stops=strip, return-graceful-ms=8000, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
         "{}",
         c.host_line
     );
@@ -1764,13 +1893,40 @@ fn host_device() {
     c.gpu_level = GpuLevel::Deadline;
     c.gpu_anim_hold_ms = 0;
     c.cpu_ui_hold_ms = 0;
+    assert_eq!(c.cpu_pin_escape_ms, 8, "the galaxy-s25-ultra row: cpu-pin-escape-ms=8");
+    c.cpu_pin_escape_ms = 0;
     c.sensors_hz = 50;
+    assert_eq!(
+        c.gpu_kgsl_ui_rb, 2,
+        "the galaxy-s25-ultra row: gpu-kgsl-ui-rb=2 (the render server alone above the app and the camera)"
+    );
+    c.gpu_kgsl_ui_rb = 0;
+    assert!(c.display_strips, "the galaxy-s25-ultra row: display-strips=1 (the display helper copies in row strips)");
+    c.display_strips = false;
+    assert!(
+        c.decoder_av1_seq,
+        "the galaxy-s25-ultra row: decoder-av1-seq=1 (Qualcomm's AV1 decoder takes Instagram's frames)"
+    );
+    c.decoder_av1_seq = false;
+    assert_eq!(
+        c.return_graceful_ms, 8000,
+        "the galaxy-s25-ultra row: return-graceful-ms=8000 (hosted 0138 syncs the Data store)"
+    );
+    c.return_graceful_ms = off.return_graceful_ms;
+    c.sensors_batch_ms = 0;
     c.ram_session_reserve = off.ram_session_reserve;
     c.ram_fit = off.ram_fit;
     c.thermal_cap_uclamp_max = None;
     c.clocks_top_oneui = false;
     c.thermal_cap_dwell_ms = 0;
     c.boot_args = off.boot_args.clone();
+    (c.camera_model, c.camera_model_device) = (off.camera_model.clone(), false);
+    c.host_provider_swap_max = 0;
+    c.takeover_stops.clear();
+    c.xhmap = false;
+    (c.ram_relief_below, c.ram_unlock_below) = (off.ram_relief_below, off.ram_unlock_below);
+    c.ram_fit_rbin = false;
+    c.timebase_inline = false;
     assert_eq!(c, off);
     // The S25: 1080x2340 panel fallback, corner-radius=34, built-in side keys, treble thermal SKIN with fallback,
     // takeover session default, flagship thermal/efficiency defaults, and SM8750 CPU placement env defaults.
@@ -1785,7 +1941,10 @@ fn host_device() {
     assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms), (400, 100));
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(320), 60_000));
     assert!(c.boot_args.contains("oneios-hid-buttons-builtin=1") && c.boot_args.contains("oneios-button-haptics=1"));
-    assert!(c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard"));
+    assert!(
+        c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard")
+            && !c.boot_args.contains("oneios-nano-madvise")
+    );
     assert!(c.hw.choose(Bridge::Thermal, Backend::Unset).0 == Backend::Treble && c.hw.fallback_allowed());
     assert!(
         c.host_line.contains("; defaults: panel-fallback=1080x2340@120, corner-radius=34, boot-args-add=")
@@ -2317,9 +2476,13 @@ fn session_mode() {
     // takeover-stops=: the switch's stop list, checked here (default, none, or names of TAKEOVER_STOPPABLE, each once),
     // named in the takeover line, from the image set or the command line; hosted accepts it and does nothing with it.
     let mut c = Config::new();
-    for ok in
-        ["default", "none", "netd", "cameraserver,mediaextractor,mediametrics,media.tuner,perfmond,wificond,netd,media"]
-    {
+    for ok in [
+        "default",
+        "none",
+        "strip",
+        "netd",
+        "cameraserver,mediaextractor,mediametrics,media.tuner,perfmond,wificond,netd,media",
+    ] {
         assert!(c.set("takeover-stops", ok).is_ok() && c.takeover_stops == ok, "{ok}");
     }
     for bad in ["", "zygote", "netd,netd", "netd,", "vold", "surfaceflinger", "media,keystore2", "NETD"] {
@@ -2378,7 +2541,7 @@ fn session_mode() {
     );
     assert_eq!(
         host_info_line(&rig, &s25u, None),
-        "host-info: device=galaxy-s25-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S938B)"
+        "host-info: device=galaxy-s25-ultra takeover=yes clocks-top=oneui takeover-stops=strip (matched by ro.product.model=SM-S938B)"
     );
     assert_eq!(
         host_info_line(&rig, &s25, None),
@@ -2404,6 +2567,28 @@ fn session_mode() {
         host_info_line(&rig, &pixel, Some("galaxy-s26-ultra")),
         "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (host-device=galaxy-s26-ultra (forced))"
     );
+    // takeover-stops: a --config file (the switch passes each xnuhost.conf) wins over the row's strip; the S24 Ultra
+    // row has none, so a conf's word is the only one it prints.
+    write(&conf, "takeover-stops=default\n");
+    let given = |props: &str| {
+        let mut c = Config::new();
+        args(
+            &mut c,
+            &["--host-info", "--host-props", props, "--host-root", &rig.root, "--config", conf.to_str().unwrap()],
+        )
+        .map(|()| c.host_info_line().unwrap_or_default())
+        .unwrap_or_default()
+    };
+    assert_eq!(
+        given(&s25u),
+        "host-info: device=galaxy-s25-ultra takeover=yes clocks-top=oneui takeover-stops=default (matched by ro.product.model=SM-S938B)"
+    );
+    write(&conf, "takeover-stops=strip\n");
+    assert_eq!(
+        given(&s24),
+        "host-info: device=galaxy-s24-ultra takeover=yes takeover-stops=strip takeover-display=drm (matched by ro.product.model=SM-S928B)"
+    );
+    fs::remove_file(&conf).unwrap();
     assert_eq!(host_info_line(&rig, &s24, Some("pixel-11")), "refused");
     let missing = dir.join("no-such.props");
     assert_eq!(host_info_line(&rig, missing.to_str().unwrap(), None), "refused");
@@ -2435,6 +2620,7 @@ fn the_switches() {
         ("gpu-blob-entries", "16384"),
         ("gpu-down", "bottom"),
         ("gpu-kgsl-ui-rb", "1"),
+        ("gpu-kgsl-ui-rb", "2"),
         ("gpu-off-level", "0"),
         ("stop-loop", "poll"),
         ("uclamp-rule", "all"),
@@ -2463,6 +2649,7 @@ fn the_switches() {
         ("decoder-codecs", ""),
         ("gpu-down", "top"),
         ("gpu-kgsl-ui-rb", "on"),
+        ("gpu-kgsl-ui-rb", "3"),
         ("gpu-off-level", "off"),
         ("stop-loop", "sleep"),
         ("uclamp-rule", "some"),
@@ -2495,12 +2682,14 @@ fn the_switches() {
     assert!(line.contains(" wifi-joined-scan=plain ") && line.contains(" gpu-blob-entries=16384 "), "{line}");
     assert!(
         line.contains(
-            " display-post=serial display-present=window display-ack=send decoder=off decoder-codecs=vp9,av1 astc=0 "
+            " display-post=serial display-present=window display-ack=send display-strips=0 decoder=off decoder-codecs=vp9,av1 astc=0 "
         ),
         "{line}"
     );
     assert!(
-        line.contains(" memory-class=auto brightness-hold-off=1 clocks-top=hardware haptic-min-intensity=150 "),
+        line.contains(
+            " memory-class=auto brightness-hold-off=1 clocks-top=hardware clocks-top-hold=0 haptic-min-intensity=150 "
+        ),
         "{line}"
     );
     // Each kernel switch by its key (orumanayurpanjayat-ux/OneiOS 0f57b388): a new switch placed between two others
@@ -2563,13 +2752,13 @@ fn the_switches() {
     // sensors-als (2026-11-25): the hub's switches after decoder-codecs, then the opt-in conf switches, then the guest's two before oneios-wifi-rssi
     let mut s = Config::default();
     assert!(s.switches_line().contains(
-        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
+        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-batch-ms=0 sensors-light=auto product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware clocks-top-hold=0 haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
     ));
     assert!(s.set("sensors", "ssc").is_ok() && s.set("sensors-light", "1").is_ok());
     s.boot_args = "oneios-motion=15 oneios-als-spu=1".into();
     let line = s.switches_line();
     assert!(
-        line.contains(" sensors=ssc sensors-hz=50 sensors-light=1 product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware haptic-min-intensity=0 oneios-motion=15 oneios-als-spu=1 "),
+        line.contains(" sensors=ssc sensors-hz=50 sensors-batch-ms=0 sensors-light=1 product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware clocks-top-hold=0 haptic-min-intensity=0 oneios-motion=15 oneios-als-spu=1 "),
         "{line}"
     );
     assert!(line.ends_with("not at the default: sensors sensors-light oneios-motion oneios-als-spu"), "{line}");
@@ -2579,7 +2768,7 @@ fn the_switches() {
     let mut m = Config::default();
     assert!(m.switches_line().contains(
         " stop-loop=wait takeover-reclaim=1 takeover-swappiness=keep \
-         oneios-blur-render-pass=0 task-trim=1 timer-coalesce=1 ram-fit-terms=tasks ram-ondemand=0 "
+         oneios-blur-render-pass=0 task-trim=1 xhmap=off timer-coalesce=1 ram-fit-terms=tasks ram-ondemand=0 "
     ));
     let blur = Config { boot_args: "oneios-blur-render-pass=1".into(), ..Config::default() };
     let line = blur.switches_line();
@@ -2842,11 +3031,14 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 16] = [
+    const LOOSE: [&str; 19] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
         "camera-model",
+        "camera-frame",      // 1080p, 4k, max or WxH (onecamera::meta::frame_limit_parse)
+        "camera-vendor-set", // 0xID:i|b|l|f:VALUE of vendor tags (onecamera::backend_hal::parse_vendor_sets)
+        "camera-lens-guard", // 0 or NAME:CAP:MIN_FOCUS_M:LIGHT,... (onecamera::backend_hal::parse_guard_lenses)
         "clusters",
         "disk",
         "disk-rw",
@@ -3863,12 +4055,12 @@ fn s24_takeover_drm_performance_defaults_are_scoped_and_overridable() {
     for model in ["SM-S928B", "SM-S928U1"] {
         let props = host_props(&dir, model, model, "SM8650");
         let drm = rig.finish(Some(&props), None, Some("display=drm")).unwrap();
-        assert!(!drm.display_drm_gpu_blit && drm.gpu_kgsl_ui_rb);
+        assert!(!drm.display_drm_gpu_blit && drm.gpu_kgsl_ui_rb == 1);
         assert!(drm.display_ack_send);
         assert_eq!((drm.gpu_level, drm.gpu_anim_hold_ms, drm.cpu_ui_hold_ms), (GpuLevel::Hold, 1200, 250));
         let old_switch = rig.finish(Some(&props), None, None).unwrap();
         assert_eq!(old_switch.display, DisplayBackend::Shm);
-        assert!(!old_switch.display_drm_gpu_blit && !old_switch.gpu_kgsl_ui_rb);
+        assert!(!old_switch.display_drm_gpu_blit && old_switch.gpu_kgsl_ui_rb == 0);
         let overrides = rig
             .finish_sets(
                 Some(&props),
@@ -3876,20 +4068,21 @@ fn s24_takeover_drm_performance_defaults_are_scoped_and_overridable() {
                 &["display=drm", "gpu-kgsl-ui-rb=0", "display-drm-gpu-blit=1", "display-hz=60", "gpu-level=deadline"],
             )
             .unwrap();
-        assert!(overrides.display_drm_gpu_blit && !overrides.gpu_kgsl_ui_rb);
+        assert!(overrides.display_drm_gpu_blit && overrides.gpu_kgsl_ui_rb == 0);
         assert_eq!((overrides.hz, overrides.gpu_level), (60, GpuLevel::Deadline));
         write(
             PathBuf::from(&image).join("xnuhost.conf"),
             "display=drm\ndisplay-drm-gpu-blit=1\ngpu-kgsl-ui-rb=0\ncpu-ui-hold-ms=175\n",
         );
         let image_override = rig.finish(Some(&props), None, None).unwrap();
-        assert!(image_override.display_drm_gpu_blit && !image_override.gpu_kgsl_ui_rb);
+        assert!(image_override.display_drm_gpu_blit && image_override.gpu_kgsl_ui_rb == 0);
         assert_eq!(image_override.cpu_ui_hold_ms, 175);
         fs::remove_file(PathBuf::from(&image).join("xnuhost.conf")).unwrap();
     }
     let s25 = host_props(&dir, "s25", "SM-S938B", "SM8750");
     let other = rig.finish(Some(&s25), None, Some("display=drm")).unwrap();
-    assert!(!other.display_drm_gpu_blit && !other.gpu_kgsl_ui_rb);
+    // The S24 Ultra's DRM blit stays off on the S25 Ultra; its own row gives gpu-kgsl-ui-rb=2 (s25u-camera-120fps, scroll1).
+    assert!(!other.display_drm_gpu_blit && other.gpu_kgsl_ui_rb == 2);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3941,7 +4134,14 @@ fn s25_ultra_perf_defaults_are_scoped_and_reversible() {
     let s25u = host_props(&dir, "s25u", "SM-S938U", "SM8750");
     let cfg = rig.finish(Some(&s25u), None, None).unwrap();
     assert!(cfg.gpu_frame_offload && cfg.task_trim_pacing);
+    assert!(cfg.timebase_inline);
+    let cfg = rig.finish_sets(Some(&s25u), None, &["timebase-inline=0"]).unwrap();
+    assert!(!cfg.timebase_inline);
     let cfg = rig.finish_sets(Some(&s25u), None, &["gpu-frame-offload=0", "task-trim-pacing=0"]).unwrap();
+    // gpu-kgsl-ui-rb (2026-12-12, zm149's photo freezes; 2 since 2026-12-13, perf2's scroll): the row's 2, a session config's 0 or 1 wins
+    assert_eq!(cfg.gpu_kgsl_ui_rb, 2);
+    assert_eq!(rig.finish_sets(Some(&s25u), None, &["gpu-kgsl-ui-rb=0"]).unwrap().gpu_kgsl_ui_rb, 0);
+    assert_eq!(rig.finish_sets(Some(&s25u), None, &["gpu-kgsl-ui-rb=1"]).unwrap().gpu_kgsl_ui_rb, 1);
     assert!(!cfg.gpu_frame_offload && !cfg.task_trim_pacing);
     for (name, model, soc) in [
         ("s24u", "SM-S928B", "SM8650"),
@@ -3955,6 +4155,111 @@ fn s25_ultra_perf_defaults_are_scoped_and_reversible() {
             .finish_sets(Some(&other), Some("galaxy-s25-ultra"), &["gpu-frame-offload=1", "task-trim-pacing=1"])
             .unwrap();
         assert!(!cfg.gpu_frame_offload && !cfg.task_trim_pacing);
+        // timebase-inline: off by default on every other phone, an explicit 1 honoured (it checks ECV itself)
+        assert!(!rig.finish(Some(&other), None, None).unwrap().timebase_inline);
+        // (an SM8750 with no model is taken as this row, as for its other keys)
+        let ui_rb = rig.finish(Some(&other), None, None).unwrap().gpu_kgsl_ui_rb;
+        assert_eq!(ui_rb != 0, name == "soc-only", "{name}: gpu-kgsl-ui-rb only on the galaxy-s25-ultra row");
+        assert!(rig.finish_sets(Some(&other), None, &["timebase-inline=1"]).unwrap().timebase_inline);
+    }
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn xhmap_kernel_range_switch() {
+    // xhmap=auto: the tasks' maps and the kernel's own range on the module; tasks: only the tasks' (the rollback).
+    let mut c = Config::default();
+    assert!(!c.xhmap && c.xhmap_kernel && c.switch_value("xhmap").as_deref() == Some("off"));
+    assert!(c.set("xhmap", "auto").is_ok() && c.xhmap && c.xhmap_kernel);
+    assert_eq!(c.switch_value("xhmap").as_deref(), Some("auto"));
+    assert!(c.set("xhmap", "tasks").is_ok() && c.xhmap && !c.xhmap_kernel);
+    assert_eq!(c.switch_value("xhmap").as_deref(), Some("tasks"));
+    assert!(c.set("xhmap", "off").is_ok() && !c.xhmap);
+    assert!(c.set("xhmap", "kernel").is_err());
+}
+
+#[test]
+fn camera_lens_switch_keys() {
+    // camera-zoom-ramp=, camera-inflight=, camera-vendor-tags= (2026-12-11): the lens switch's A/B from the session
+    // config; unset leaves the helper's environment alone.
+    let mut c = Config::default();
+    assert_eq!((c.camera_zoom_ramp, c.camera_inflight, c.camera_vendor_tags.as_deref()), (None, None, None));
+    assert!(c.set("camera-zoom-ramp", "4").is_ok() && c.camera_zoom_ramp == Some(4));
+    assert!(c.set("camera-zoom-ramp", "31").is_err());
+    assert!(c.set("camera-inflight", "3").is_ok() && c.camera_inflight == Some(3));
+    assert!(c.set("camera-inflight", "0").is_ok() && c.camera_inflight == Some(0));
+    assert!(c.set("camera-inflight", "17").is_err());
+    assert!(c.set("camera-vendor-tags", "all").is_ok() && c.camera_vendor_tags.as_deref() == Some("all"));
+    assert!(c.set("camera-vendor-tags", "some").is_err());
+    assert!(c.set("camera-vendor-set", "0x810f0000:i:1,0x80f10002:b:3").is_ok());
+    assert_eq!(c.camera_vendor_set.as_deref(), Some("0x810f0000:i:1,0x80f10002:b:3"));
+    assert!(c.set("camera-vendor-set", "0x10034:i:1").is_err()); // not a vendor tag
+    assert_eq!(c.camera_zoom_style, None);
+    assert!(c.set("camera-zoom-style", "samsung-client").is_ok());
+    assert_eq!(c.camera_zoom_style.as_deref(), Some("samsung-client"));
+    assert!(c.set("camera-zoom-style", "apple").is_err());
+    assert_eq!(c.camera_lens_guard, None);
+    assert!(c.set("camera-lens-guard", "0").is_ok() && c.camera_lens_guard.as_deref() == Some("0"));
+    assert!(c.set("camera-lens-guard", "3x:3.2:0.40:3.8").is_ok());
+    assert_eq!(c.camera_lens_guard.as_deref(), Some("3x:3.2:0.40:3.8"));
+    // LIGHT 0: no light rule for that lens (the near rule alone)
+    assert!(c.set("camera-lens-guard", "3x:2.9:0.40:0,5x:4.9:0.80:0").is_ok());
+    assert!(c.set("camera-lens-guard", "3x:3.2").is_err() && c.set("camera-lens-guard", "1").is_err());
+}
+
+/// camera-second= (2026-12-12): the S25 Ultra row runs a second camera beside the stream (its env word
+/// ONEIOS_CAMERA_SECOND=1, set by the session, and the guest's oneios-camera-second=1); the key turns both off (the
+/// rollback) or, on another phone, on; unset elsewhere: no word at all.
+#[test]
+fn camera_second_switch() {
+    let mut c = Config::default();
+    assert_eq!(c.camera_second, None);
+    assert!(c.set("camera-second", "1").is_ok() && c.camera_second == Some(true));
+    assert!(c.set("camera-second", "0").is_ok() && c.camera_second == Some(false));
+    assert!(c.set("camera-second", "2").is_err());
+
+    let dir = testdir("camera-second");
+    let image = image_set(&dir, "host-image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
+    let count = |args: &str, word: &str| args.split_ascii_whitespace().filter(|w| *w == word).count();
+    let s25u = host_props(&dir, "s25u", "SM-S938B", "SM8750");
+    let c = rig.finish(Some(&s25u), None, None).unwrap();
+    assert_eq!(c.camera_second, None);
+    assert_eq!(count(&c.boot_args, "oneios-camera-second=1"), 1, "the row's word: {}", c.boot_args);
+    let c = rig.finish(Some(&s25u), None, Some("camera-second=0")).unwrap();
+    assert_eq!(c.camera_second, Some(false));
+    assert_eq!(count(&c.boot_args, "oneios-camera-second=0"), 1, "{}", c.boot_args);
+    assert!(!c.boot_args.contains("oneios-camera-second=1"), "the key wins over the row: {}", c.boot_args);
+    // the S24 Ultra: nothing, unless asked
+    let s24u = host_props(&dir, "s24u", "SM-S928B", "SM8650");
+    let c = rig.finish(Some(&s24u), None, None).unwrap();
+    assert!(!c.boot_args.contains("oneios-camera-second="), "{}", c.boot_args);
+    let c = rig.finish(Some(&s24u), None, Some("camera-second=1")).unwrap();
+    assert_eq!(count(&c.boot_args, "oneios-camera-second=1"), 1, "{}", c.boot_args);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// perf5 (2026-12-13): the S25 Ultra row's relief before the valve and its valve at the lock's floor; a session config's
+/// value wins; every other row keeps the valve at 256 MiB and no relief.
+#[test]
+fn s25_ultra_relief_before_the_valve() {
+    const M: u64 = 1 << 20;
+    let dir = testdir("s25u-relief");
+    let image = image_set(&dir, "host-image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
+    let s25u = host_props(&dir, "s25u", "SM-S938B", "SM8750");
+    let cfg = rig.finish(Some(&s25u), None, None).unwrap();
+    assert_eq!((cfg.ram_relief_below, cfg.ram_unlock_below), (768 * M, 128 * M));
+    let cfg = rig.finish_sets(Some(&s25u), None, &["ram-relief-below=0", "ram-unlock-below=256M"]).unwrap();
+    assert_eq!((cfg.ram_relief_below, cfg.ram_unlock_below), (0, 256 * M));
+    for (name, model, soc) in [("s24u", "SM-S928B", "SM8650"), ("s25p", "SM-S936B", "SM8750")] {
+        let other = host_props(&dir, name, model, soc);
+        let cfg = rig.finish(Some(&other), None, None).unwrap();
+        assert_eq!((cfg.ram_relief_below, cfg.ram_unlock_below), (0, 256 * M), "{name}");
     }
     fs::remove_dir_all(dir).ok();
 }

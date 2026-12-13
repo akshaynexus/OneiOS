@@ -47,11 +47,15 @@ fn scenario(name: &str, body: fn()) {
         "classes"
             | "shown_surfaces"
             | "teardown_destroys_drawctxts_before_unbind"
+            | "free_async_releases_after_the_unref"
             | "submit_fence_error_rolls_back_pending"
             | "lowest_clears_vcpu_boost_and_queue_reuse"
             | "idle_releases_vcpu_boost"
             | "tiered_uclamp_and_l3_constraint"
             | "l3_constraint_enodev_disables_once"
+            | "blob_cache"
+            | "blob_share"
+            | "blob_helpers"
     );
     if !udmabuf && !policy {
         println!("drm2kgsl on a stand-in KGSL: {name}: skipped (no /dev/udmabuf here: the memory scenarios need it)");
@@ -924,6 +928,135 @@ fn teardown_destroys_drawctxts_before_unbind() {
     });
 }
 
+/// gpu-blob-share (patch 0022, rt-spam2): the render server's blob over the pages of an app's live surface binds the
+/// app's import (no udmabuf, no import); each free unbinds its own range and only the last frees the KGSL object; other
+/// pages, other flags of nothing, and the switch off import as before; the importer's context may go first.
+#[test]
+fn blob_share() {
+    scenario("blob_share", || {
+        BLOB_SHARE.store(true, Ordering::Relaxed);
+        let r = renderer(kgsl::A830);
+        let app = r.context_named(1, 1, "xnu:Instagram").unwrap();
+        let rs = r.context_named(2, 11, "xnu:backboardd").unwrap();
+        let p = pages(1 << 20, 0x4000);
+        let bound = || with(|s| s.binds.iter().rev().find(|b| b.op == RANGE_OP_BIND).map(|b| (b.target, b.child)));
+
+        // the app's surface: its own import, shareable
+        assert_eq!(r.guest_buffer(&app, 2, 1, app.slice + (16 << 20), 0x4000, &p), Ok(()));
+        let (_, child) = bound().unwrap();
+        let (imports, live) = with(|s| (s.imports, s.live()));
+        let s0 = d2k::blob_share_stats();
+        assert!(s0.registered == 1 && s0.live == 1 && s0.shared == 0, "{s0:?}");
+
+        // the render server's blob over the same pages: the app's import, bound in the render server's own slice
+        let t0 = st().as_ref().map(|s| (s.t.rs_makes, s.t.rs_over_live)).unwrap();
+        assert_eq!(r.guest_buffer(&rs, 3, 1, rs.slice + (16 << 20), 0x4000, &p), Ok(()));
+        assert_eq!(with(|s| (s.imports, s.live())), (imports, live), "no new import");
+        // (one VBO for the process, a slice of it per context: bound at the render server's iova)
+        assert_eq!(bound(), Some((rs.slice + (16 << 20) - r.va_start, child)), "the same KGSL object, at its iova");
+        let s1 = d2k::blob_share_stats();
+        assert!(s1.shared == 1 && s1.shared_render == 1 && s1.live == 1 && s1.looks == 2, "{s1:?}");
+        assert!(
+            blob_share_line(10, &s1, &s0).starts_with("gpu: 10 s blobs shared 1 of 1 looked up (the render server 1)")
+        );
+
+        let t1 = st().as_ref().map(|s| (s.t.rs_makes, s.t.rs_over_live)).unwrap();
+        assert_eq!((t1.0 - t0.0, t1.1 - t0.1), (1, 1), "counted over the app's live pages");
+        // the render server's second blob over the same live pages: an import of its own (one object per context and
+        // import: a free unbinds its child over the whole slice)
+        assert_eq!(r.guest_buffer(&rs, 12, 5, rs.slice + (80 << 20), 0x4000, &p), Ok(()));
+        assert_eq!(with(|s| s.imports), imports + 1, "not shared twice in one context");
+        r.gpu.unref(12);
+        let imports = imports + 1;
+
+        // other pages: an import of their own
+        assert_eq!(r.guest_buffer(&rs, 4, 2, rs.slice + (32 << 20), 0x4000, &pages(2 << 20, 0x4000)), Ok(()));
+        assert_eq!(with(|s| s.imports), imports + 1);
+        assert_eq!(d2k::blob_share_stats().registered, 3);
+
+        // the app's free: its range unbound, the KGSL object kept for the render server
+        stand().events.clear();
+        r.gpu.unref(2);
+        let ev = stand().events.clone();
+        assert!(ev.contains(&("unbind", child)) && !ev.contains(&("free", child)), "{ev:?}");
+        // the render server's free: the last ref, the object freed after its unbind
+        stand().events.clear();
+        r.gpu.unref(3);
+        let ev = stand().events.clone();
+        let unbind = ev.iter().position(|&e| e == ("unbind", child)).expect("unbound");
+        let free = ev.iter().position(|&e| e == ("free", child)).expect("freed with the last ref");
+        assert!(unbind < free, "{ev:?}");
+        let s2 = d2k::blob_share_stats();
+        assert!(s2.last == 2 && s2.live == 1, "{s2:?}"); // res 4's import is still live
+
+        // the importer's context goes first: the share lives on in the render server's context
+        let q = pages(3 << 20, 0x4000);
+        assert_eq!(r.guest_buffer(&app, 5, 3, app.slice + (48 << 20), 0x4000, &q), Ok(()));
+        let (_, qchild) = bound().unwrap();
+        assert_eq!(r.guest_buffer(&rs, 6, 3, rs.slice + (48 << 20), 0x4000, &q), Ok(()));
+        stand().events.clear();
+        r.gpu.unref(5);
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(1);
+        assert!(!stand().events.contains(&("free", qchild)), "kept while the render server binds it");
+        r.gpu.unref(6);
+        assert!(stand().events.contains(&("free", qchild)), "freed with the render server's free");
+
+        // off: the same pages imported anew by each
+        let shared = d2k::blob_share_stats().shared;
+        assert_eq!(shared, 2);
+        d2k::blob_share_set(false);
+        BLOB_SHARE.store(false, Ordering::Relaxed);
+        let app2 = r.context_named(7, 17, "xnu:Instagram").unwrap();
+        let before = with(|s| s.imports);
+        assert_eq!(r.guest_buffer(&app2, 8, 1, app2.slice + (16 << 20), 0x4000, &p), Ok(()));
+        assert_eq!(r.guest_buffer(&rs, 9, 4, rs.slice + (64 << 20), 0x4000, &p), Ok(()));
+        assert_eq!(with(|s| s.imports), before + 2);
+        assert_eq!(d2k::blob_share_stats().shared, shared);
+        for res in [8, 9, 4, 17, 11] {
+            r.gpu.unref(res);
+        }
+        r.gpu.ctx_destroy(7);
+        r.gpu.ctx_destroy(2);
+    });
+}
+
+/// gpu-free-async (patch 0021, rt-spam1): an unref'd guest buffer's range is unbound in the call, its KGSL object freed
+/// by the release thread (after the unbind, never before), and the counts say it; off again, a free is in the call.
+#[test]
+fn free_async_releases_after_the_unref() {
+    scenario("free_async_releases_after_the_unref", || {
+        let r = renderer(kgsl::A750);
+        let c = r.context_open(1, 1).unwrap();
+        assert_eq!(r.guest_buffer(&c, 2, 1, c.slice + (16 << 20), 0x4000, &pages(1 << 20, 0x4000)), Ok(()));
+        assert_eq!(r.guest_buffer(&c, 3, 2, c.slice + (32 << 20), 0x4000, &pages(2 << 20, 0x4000)), Ok(()));
+        let before = d2k::release_stats();
+        d2k::release_set(true);
+        stand().events.clear();
+        r.gpu.unref(2);
+        r.gpu.unref(3);
+        d2k::release_flush();
+        let ev = stand().events.clone();
+        let frees: Vec<usize> = ev.iter().enumerate().filter_map(|(i, &(k, _))| (k == "free").then_some(i)).collect();
+        assert_eq!(frees.len(), 2, "both objects freed by the release thread: {ev:?}");
+        for &f in &frees {
+            let id = ev[f].1;
+            let unbind = ev.iter().position(|&(k, i)| k == "unbind" && i == id).expect("its range unbound");
+            assert!(unbind < f, "an object's unbind before its free: {ev:?}");
+        }
+        let after = d2k::release_stats();
+        assert!(after.queued - before.queued >= 2 && after.done - before.done == after.queued - before.queued);
+        assert_eq!(after.pending, 0);
+        // off: the free is the unref's own again
+        d2k::release_set(false);
+        assert_eq!(r.guest_buffer(&c, 4, 3, c.slice + (48 << 20), 0x4000, &pages(3 << 20, 0x4000)), Ok(()));
+        stand().events.clear();
+        r.gpu.unref(4);
+        assert!(stand().events.iter().any(|&(k, _)| k == "free"), "freed in the call when off");
+        assert_eq!(d2k::release_stats().queued, after.queued);
+    });
+}
+
 /// Failed `submit_fence` (e.g. out-of-range ring) must roll back `fg_pending` and `c.pending` instead of leaking them.
 #[test]
 fn submit_fence_error_rolls_back_pending() {
@@ -1260,4 +1393,252 @@ fn l3_constraint_enodev_disables_once() {
         r.gpu.unref(1);
         r.gpu.ctx_destroy(1);
     });
+}
+
+/// drm2kgsl patch 0019 v2 (gpu-blob-cache): a freed guest blob is kept only once its pages recur (freed, then made
+/// again: the first free is a one-off, freed as before); a kept import, unbound, serves the context's next blob over
+/// exactly the same pages (no new import, one bind at the new iova); other pages, another context, a coherence KGSL
+/// dropped or a hole punched in the guest's RAM since (the discard generation) each get an import of their own; the
+/// cache's bounds hold, its evictions and aged entries are freed by the cache's thread (here: drained), not in the
+/// call; the per-process counts add up; the context's end frees what it kept, and nothing is left.
+#[test]
+fn blob_cache() {
+    scenario("blob_cache", || {
+        BLOB_CACHE.store(2, Ordering::Relaxed);
+        let r = renderer(kgsl::A830);
+        let base = with(|s| s.live());
+        let c = r.context_open(1, 1).unwrap();
+        let other = r.context_open(2, 11).unwrap();
+        let p = pages(1 << 20, 0x4000);
+        let at = |k: u64| c.slice + (k << 20);
+
+        // the first free of these pages: a one-off, freed as without the cache
+        assert_eq!(r.guest_buffer(&c, 2, 1, at(16), 0x4000, &p), Ok(()));
+        let live = with(|s| s.live());
+        r.gpu.unref(2);
+        assert!(with(|s| s.live()) < live, "a one-off is freed");
+        let s0 = d2k::blob_cache_stats();
+        assert!(s0.oneoff == 1 && s0.parked == 0 && s0.entries == 0, "{s0:?}");
+
+        // made again over the same pages: recurring, so kept at its free
+        assert_eq!(r.guest_buffer(&c, 3, 2, at(32), 0x4000, &p), Ok(()));
+        let (imports, live) = with(|s| (s.imports, s.live()));
+        r.gpu.unref(3);
+        assert_eq!(with(|s| s.live()), live, "the import is kept, not freed");
+        let s1 = d2k::blob_cache_stats();
+        assert!(s1.parked == 1 && s1.entries == 1 && s1.bytes == 0x4000, "{s1:?}");
+
+        // the same pages again, at another iova: the kept import, bound there
+        assert_eq!(r.guest_buffer(&c, 4, 3, at(48), 0x4000, &p), Ok(()));
+        assert_eq!(with(|s| s.imports), imports, "no new import for the same pages");
+        let s2 = d2k::blob_cache_stats();
+        assert!(s2.hits == 1 && s2.entries == 0, "{s2:?}");
+        assert!(
+            with(|s| s.binds.iter().any(|b| b.op == RANGE_OP_BIND && b.target == at(48) - r.va_start)),
+            "bound at the new iova"
+        );
+
+        // other pages, and the same pages in another context: imports of their own
+        assert_eq!(r.guest_buffer(&c, 5, 4, at(64), 0x4000, &pages(2 << 20, 0x4000)), Ok(()));
+        assert_eq!(r.guest_buffer(&other, 6, 1, other.slice + (16 << 20), 0x4000, &p), Ok(()));
+        assert_eq!(with(|s| s.imports), imports + 2);
+
+        // a hole punched since it was kept: stale, freed by the cache's thread, imported again
+        r.gpu.unref(4); // taken from the cache: recurring, kept again
+        assert_eq!(d2k::blob_cache_stats().entries, 1);
+        crate::discard::GENERATION.fetch_add(1, Ordering::Release);
+        assert_eq!(r.guest_buffer(&c, 7, 5, at(80), 0x4000, &p), Ok(()));
+        let s3 = d2k::blob_cache_stats();
+        assert!(s3.stale == 1 && s3.hits == 1 && s3.inline_frees == 0, "{s3:?}");
+        assert_eq!(with(|s| s.imports), imports + 3);
+
+        // the bound: at most 2 kept, the oldest out first (freed by the thread, not in the call)
+        let q = pages(3 << 20, 0x4000);
+        r.gpu.unref(5); // a one-off (pages 2 MiB)
+        assert_eq!(r.guest_buffer(&c, 8, 6, at(96), 0x4000, &pages(2 << 20, 0x4000)), Ok(()));
+        assert_eq!(r.guest_buffer(&c, 9, 7, at(112), 0x4000, &q), Ok(()));
+        r.gpu.unref(9); // a one-off (pages 3 MiB)
+        assert_eq!(r.guest_buffer(&c, 10, 8, at(128), 0x4000, &q), Ok(()));
+        r.gpu.unref(7); // recurring (p)
+        r.gpu.unref(8); // recurring (2 MiB)
+        r.gpu.unref(10); // recurring (3 MiB): the oldest (p) out
+        let s4 = d2k::blob_cache_stats();
+        assert!(s4.entries == 2 && s4.evicted == 1 && s4.inline_frees == 0, "{s4:?}");
+        d2k::blob_cache_drain(false);
+        assert!(d2k::blob_cache_stats().reaped >= 2, "the stale and the evicted one, freed by the queue");
+
+        // per process: this context looked up 7 blobs and took 1 (the other context 1, none)
+        let rows = d2k::blob_cache_rows();
+        let mine: u64 = rows.iter().filter(|w| w.takes >= 7).map(|w| w.hits).sum();
+        assert_eq!(mine, 1, "{rows:?}");
+        assert!(d2k::blob_cache_rows().iter().all(|w| w.takes == 0), "each read starts the counts again");
+
+        // age: entries not taken in time are freed by the thread
+        d2k::blob_cache_drain(true);
+        let s5 = d2k::blob_cache_stats();
+        assert!(s5.entries == 0 && s5.aged == 2, "{s5:?}");
+
+        // a coherence KGSL dropped: not kept
+        let n = pages(4 << 20, 0x4000);
+        assert_eq!(r.guest_buffer(&c, 13, 9, at(16), 0x4000, &n), Ok(()));
+        r.gpu.unref(13);
+        stand().no_io_coherence = true;
+        assert_eq!(r.guest_buffer(&c, 14, 10, at(32), 0x4000, &n), Ok(()));
+        r.gpu.unref(14);
+        stand().no_io_coherence = false;
+        assert_eq!(d2k::blob_cache_stats().refused, 1);
+
+        // the contexts' ends free every import, kept or not
+        r.gpu.unref(6);
+        r.gpu.ctx_destroy(1);
+        r.gpu.ctx_destroy(2);
+        d2k::blob_cache_drain(false);
+        let s6 = d2k::blob_cache_stats();
+        assert!(s6.entries == 0 && s6.bytes == 0, "{s6:?}");
+        assert_eq!(with(|s| s.live()), base, "every import freed");
+        // the teardown line's counts: both destroys and the unrefs, each timed under the front lock
+        let td = d2k::teardown_stats();
+        assert!(td.destroys == 2 && td.unrefs >= 6 && td.destroy_ns > 0, "{td:?}");
+    });
+}
+
+/// patch 0019 v2's 10 s line: the window's counts, where the frees went, and the processes that looked up the most.
+#[test]
+fn blob_cache_line_text() {
+    let was = d2k::BlobCacheStats { takes: 10, hits: 2, parked: 3, ..Default::default() };
+    let c = d2k::BlobCacheStats {
+        takes: 310,
+        hits: 122,
+        parked: 133,
+        evicted: 2,
+        aged: 8,
+        oneoff: 150,
+        reaped: 10,
+        entries: 40,
+        bytes: 12 << 20,
+        ..Default::default()
+    };
+    let row = |name: &str, takes, hits| d2k::BlobCacheRow { name: name.into(), takes, hits, ..Default::default() };
+    let rows = [row("Instagram", 50, 2), row("idle", 0, 0), row("backboardd", 250, 118)];
+    assert_eq!(
+        blob_cache_line(10, &c, &was, &rows),
+        "gpu: 10 s blobs reused 120 of 300 (cache 40, 12 MiB); kept +130, evicted +2, aged +8, stale +0, not kept +0, \
+         one-off +150; freed by the cache's thread +10, in the call +0; by process: backboardd 118/250, Instagram 2/50"
+    );
+}
+
+/// gpu-blob-helpers (drm2kgsl patch 0020): a context's blobs made on helpers, answered at once; the context's next
+/// command waits for them; each imported outside drm2kgsl's lock and bound; a make that fails after the answer leaves
+/// no resource and is counted; a resource id still being made is refused; the cache's hit path still binds.
+#[test]
+fn blob_helpers() {
+    scenario("blob_helpers", || {
+        BLOB_HELPERS.store(2, Ordering::Relaxed);
+        BLOB_CACHE.store(4, Ordering::Relaxed);
+        let r = renderer(kgsl::A830);
+        let base = with(|s| s.live());
+        let c = r.context_open(1, 1).unwrap();
+        let at = |k: u64| c.slice + (k << 20);
+        let (s0, imports) = (d2k::blob_steps(), with(|s| s.imports));
+        for k in 0..4u32 {
+            let p = pages(u64::from(4 + k) << 20, 0x4000);
+            assert_eq!(r.guest_buffer(&c, 20 + k, 1 + k, at(16 * u64::from(1 + k)), 0x4000, &p), Ok(()));
+        }
+        // no GEM_NEW for blob 99: the lane answers, the helper's make fails
+        let p = pages(9 << 20, 0x4000);
+        assert_eq!(r.gpu.create_blob(c.id, 30, BLOB_HOST3D_GUEST, BLOB_FLAG_GUEST_HANDLE, 99, 0x4000, &p), Ok(()));
+        // a resource being made (or made) is refused, as one that exists
+        assert!(r.gpu.create_blob(c.id, 20, BLOB_HOST3D_GUEST, BLOB_FLAG_GUEST_HANDLE, 98, 0x4000, &p).is_err());
+        // no such context: refused by the lane
+        assert!(r.gpu.create_blob(7, 31, BLOB_HOST3D_GUEST, BLOB_FLAG_GUEST_HANDLE, 1, 0x4000, &p).is_err());
+
+        // the context's next command: its blobs made first
+        assert_ne!(r.queue_new(&c, 0), 0);
+        assert_eq!(with(|s| s.imports), imports + 4);
+        for k in 0..4u32 {
+            assert!(d2k::resource_exists(20 + k), "resource {}", 20 + k);
+            let target = at(16 * u64::from(1 + k)) - r.va_start;
+            assert!(with(|s| s.binds.iter().any(|b| b.op == RANGE_OP_BIND && b.target == target)), "bound");
+        }
+        assert!(!d2k::resource_exists(30));
+        assert_eq!(BLOB_JOB_FAILED.load(Ordering::Relaxed), 1);
+        let s1 = d2k::blob_steps();
+        assert!(s1.early - s0.early == 4 && s1.imports - s0.imports == 4 && s1.binds - s0.binds == 4, "{s1:?}");
+        assert!(s1.locks > s0.locks && s1.lock_held_ns > s0.lock_held_ns, "{s1:?}");
+
+        // made again over the same pages after a free (recurring, kept): the cache's hit on a helper, bound again
+        r.gpu.unref(20);
+        assert_eq!(r.guest_buffer(&c, 40, 5, at(96), 0x4000, &pages(4 << 20, 0x4000)), Ok(()));
+        r.gpu.unref(40); // settles 40: kept
+        let imports = with(|s| s.imports);
+        assert_eq!(r.guest_buffer(&c, 41, 6, at(112), 0x4000, &pages(4 << 20, 0x4000)), Ok(()));
+        assert_ne!(r.queue_new(&c, 0), 0);
+        assert!(d2k::resource_exists(41));
+        assert_eq!(with(|s| s.imports), imports, "the kept import, no new one");
+        assert!(d2k::blob_cache_stats().hits >= 1);
+
+        for res in [21, 22, 23, 41] {
+            r.gpu.unref(res);
+        }
+        r.gpu.ctx_destroy(1);
+        d2k::blob_cache_drain(false);
+        assert_eq!(with(|s| s.live()), base, "every import freed");
+    });
+}
+
+#[test]
+fn blob_steps_line_text() {
+    let t = Totals {
+        blob_n: 200,
+        udma_sum: 260_000,
+        take_sum: 2_000,
+        jobs: 180,
+        lane_waits: 12,
+        lane_wait_sum: 34_560,
+        lane_wait_max: 8_120,
+        ..Default::default()
+    };
+    let was = d2k::BlobSteps { imports: 10, import_ns: 1_000_000, early: 5, binds: 10, ..Default::default() };
+    let s = d2k::BlobSteps {
+        imports: 210,
+        import_ns: 181_000_000,
+        early: 185,
+        early_ns: 0,
+        binds: 210,
+        bind_ns: 50_000_000,
+        locks: 600,
+        lock_wait_ns: 80_000_000,
+        lock_held_ns: 230_000_000,
+    };
+    assert_eq!(
+        blob_steps_line(10, &t, &s, &was, 0),
+        "gpu: 10 s blob makes: 200 made, per make udmabufs 1300 us, KGSL imports 900 us (180 outside drm2kgsl's lock), \
+         binds 250 us, cache takes 10 us; drm2kgsl's lock waited 400 us and held 1150 us per make"
+    );
+    assert!(blob_steps_line(10, &t, &s, &was, 2).ends_with(
+        "; on 2 helpers: +180 made off the lanes, +0 failed after the answer; the lanes waited for them +12 times, \
+         34.5 ms (the longest 8.1 ms)"
+    ));
+    // rt-spam2: the render server's makes over pages another context holds live (what gpu-blob-share saves)
+    let t = Totals { blob_n: 200, rs_makes: 150, rs_over_live: 120, ..Default::default() };
+    assert!(blob_steps_line(10, &t, &s, &was, 0)
+        .ends_with("per make; the render server's over pages another context holds live 120 of 150"));
+}
+
+/// gpu-free-async (patch 0021): the teardown line's tail says the period's releases on the release thread; nothing
+/// with the switch off and nothing queued.
+#[test]
+fn release_tail_text() {
+    let was = d2k::ReleaseStats { queued: 10, done: 10, ns: 5_000_000, max_ns: 0, refused: 1, pending: 0 };
+    let now = d2k::ReleaseStats { queued: 239, done: 237, ns: 321_400_000, max_ns: 11_600_000, refused: 3, pending: 2 };
+    assert_eq!(
+        release_tail(&now, &was, true),
+        "; released off the lock (gpu-free-async=1) 227 in 316.4 ms (the longest 11.6 ms), queued 229, in the call 2, \
+         waiting 2"
+    );
+    assert_eq!(release_tail(&was, &was, false), "");
+    assert_eq!(
+        release_tail(&was, &was, true).split(" in ").next(),
+        Some("; released off the lock (gpu-free-async=1) 0")
+    );
 }

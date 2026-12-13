@@ -1,0 +1,28 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -2205,7 +2205,10 @@
+       const char *rb = getenv("ONEIOS_GPU_KGSL_UI_RB");
+       ui_rb = rb && !strcmp(rb, "1");
+    }
+-   const uint32_t priority = by_class ? ((og_kgsl_priority_for(kctx->oneios_class, ui_rb) << KGSL_CONTEXT_PRIORITY_SHIFT) & KGSL_CONTEXT_PRIORITY_MASK)
++   /* ONEIOS (0016): a queue the guest asks above its process's default priority (the lowest of g_nr_timelines, gpu-rings) runs at
++    * the front app's KGSL priority at most (og_kgsl_queue_priority): a camera daemon's preview on a queue of its own preempts
++    * its still jobs (zm153: up to 306 ms behind them in one queue). One ring: every queue is the lowest, nothing changes. */
++   const uint32_t priority = by_class ? ((og_kgsl_queue_priority(kctx->oneios_class, ui_rb, prio, g_nr_timelines) << KGSL_CONTEXT_PRIORITY_SHIFT) & KGSL_CONTEXT_PRIORITY_MASK)
+                                       : kgsl_priority_flags(prio);
+    struct kgsl_drawctxt_create req = {
+       .flags = KGSL_CONTEXT_SAVE_GMEM |
+@@ -2234,10 +2237,10 @@
+    *out_id = req.drawctxt_id;
+    static uint32_t logged;
+    if (p_atomic_inc_return(&logged) <= 64)
+-      _drm_log(VIRGL_LOG_LEVEL_WARNING, "queue %u of %.*s: %s, KGSL priority %u%s\n", req.drawctxt_id, (int)sizeof(kctx->oneios_name),
+-               kctx->oneios_name[0] ? kctx->oneios_name : "?", og_class_name(kctx->oneios_class),
++      _drm_log(VIRGL_LOG_LEVEL_WARNING, "queue %u of %.*s: %s, KGSL priority %u%s (the guest's queue priority %u of %u)\n", req.drawctxt_id,
++               (int)sizeof(kctx->oneios_name), kctx->oneios_name[0] ? kctx->oneios_name : "?", og_class_name(kctx->oneios_class),
+                (req.flags & KGSL_CONTEXT_PRIORITY_MASK) >> KGSL_CONTEXT_PRIORITY_SHIFT,
+-               req.flags & KGSL_CONTEXT_PRIORITY_MASK ? "" : " (none asked: the kernel's default)");
++               req.flags & KGSL_CONTEXT_PRIORITY_MASK ? "" : " (none asked: the kernel's default)", prio, g_nr_timelines);
+    return 0;
+ }
+ 

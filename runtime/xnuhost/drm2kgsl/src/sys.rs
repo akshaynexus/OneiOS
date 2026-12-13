@@ -108,6 +108,7 @@ mod tests {
     /// is handed over without a dup.
     #[test]
     fn fence_timelines() {
+        let _one = crate::FD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(super::fence_check(), 0, "glue/oneios_fence_check.c's check number");
     }
 }

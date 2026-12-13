@@ -1,0 +1,22 @@
+ONEIOS 0017: bounded 500 ms chunked poll() in drm_fence.c thread_sync (2026-12-12).
+
+The sync_file fence wait in thread_sync() previously called poll(..., -1) (wait forever), so if a GPU fence
+stalled during teardown, drm_timeline_fini() could hang indefinitely in thrd_join(). Poll in 500 ms chunks
+while !stop_sync_thread (matching the bounded wait_timestamp() loop on the timestamp path), so a stuck fence
+exits cleanly on teardown while normal fence completions still wake immediately with zero extra latency.
+--- a/src/drm/drm_fence.c
++++ b/src/drm/drm_fence.c
+@@ -114,7 +114,12 @@
+                                              fence->ctx_id, fence->timestamp)
+                   : 0;
+       } else {
+-         ret = poll(&(struct pollfd){fence->fd, POLLIN}, 1, -1); /* wait forever */
++         /* ONEIOS 0017: bounded 500 ms chunked poll so drm_timeline_fini()
++          * can never hang in thrd_join() if a GPU sync_file fence is stuck. */
++         struct pollfd pfd = { .fd = fence->fd, .events = POLLIN };
++         do {
++            ret = poll(&pfd, 1, 500);
++         } while (ret == 0 && !__atomic_load_n(&timeline->stop_sync_thread, __ATOMIC_ACQUIRE));
+       }
+       mtx_lock(&timeline->fence_mutex);
+ 

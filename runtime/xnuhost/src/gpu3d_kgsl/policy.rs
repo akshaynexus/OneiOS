@@ -166,25 +166,39 @@ pub fn class_of(name: &[u8], hint: u8, qos: u8, shown: bool, background: Option<
     }
 }
 
-/// The KGSL priority (0 highest, 15 lowest; four to a ringbuffer, KGSL_CONTEXT_PRIORITY_SHIFT 12) of a class's queues:
-/// the render server and the front app 4 (the second ringbuffer), everything else 8 (the third), background included.
-/// Not 12 (the fourth, 2026-11-15 #42 to fix-gpu-widgets): KGSL runs a lower ringbuffer only while every higher one is
-/// empty, so its fences had no bound, and the class a queue was made with (by name or by role at the context's
-/// creation) stays its priority for good. None takes the first ringbuffer (0-3, Android's compositor's). Every class
-/// gets an explicit one, so the order holds whatever the kernel's default for KGSL_CONTEXT_PRIORITY_UNDEF is.
-/// The KGSL priority (0 highest, 15 lowest; four to a ringbuffer, KGSL_CONTEXT_PRIORITY_SHIFT 12) of a class's queues.
-/// With `ui_rb = false` (`gpu-kgsl-ui-rb=0`, default), every class gets 8 (third ringbuffer), keeping iOS's render server
-/// and front app out of Android's UI ringbuffer (4-7). With `ui_rb = true` (`gpu-kgsl-ui-rb=1`), render server and front
-/// app get 4 (second ringbuffer), everything else 8.
-pub fn kgsl_priority_for(c: Class, ui_rb: bool) -> u32 {
+/// The KGSL priority (0 highest, 15 lowest; four to a ringbuffer, KGSL_CONTEXT_PRIORITY_SHIFT 12) of a class's queues,
+/// by `gpu-kgsl-ui-rb` (`ui_rb`, oneios_gpu_policy.h og_kgsl_priority_for): 0 (the default), every class 8 (the third
+/// ringbuffer), out of Android's UI ringbuffer (4-7); 1, the render server and the front app 4 (the second ringbuffer),
+/// everything else 8; 2 (2026-12-13, scroll1), the render server alone 4 and the front app with the rest at 8, so the
+/// render server's frames preempt the app's long command buffers (perf2's Instagram scroll: 36-111 ms command buffers
+/// in backboardd's ringbuffer held its fences up to 175 ms). Never 12 (the fourth, 2026-11-15 #42 to fix-gpu-widgets):
+/// KGSL runs a lower ringbuffer only while every higher one is empty, so its fences had no bound, and the class a queue
+/// was made with (by name or by role at the context's creation) stays its priority for good. None takes the first
+/// ringbuffer (0-3, Android's compositor's). Every class gets an explicit one, so the order holds whatever the kernel's
+/// default for KGSL_CONTEXT_PRIORITY_UNDEF is.
+pub fn kgsl_priority_for(c: Class, ui_rb: u8) -> u32 {
     match c {
-        Class::Render | Class::Front if ui_rb => 4,
+        Class::Render if ui_rb != 0 => 4,
+        Class::Front if ui_rb == 1 => 4,
         _ => 8,
     }
 }
 
 pub fn kgsl_priority(c: Class) -> u32 {
-    kgsl_priority_for(c, true)
+    kgsl_priority_for(c, 1)
+}
+
+/// The KGSL priority of one submit queue (drm2kgsl patch 0016, oneios_gpu_policy.h og_kgsl_queue_priority): its class's, but a
+/// queue whose guest priority `prio` (msm: 0 highest, `rings` of them, `gpu-rings`) is above the lowest, its process's default,
+/// runs at the render server's at most: with `ui_rb` 4 against the default 8, so a camera daemon's preview queue preempts its
+/// still jobs (zm153: the preview waited up to 306 ms behind them in one queue).
+pub fn kgsl_queue_priority(c: Class, ui_rb: u8, prio: u32, rings: u32) -> u32 {
+    let (own, boost) = (kgsl_priority_for(c, ui_rb), kgsl_priority_for(Class::Render, ui_rb));
+    if prio + 1 < rings && boost < own {
+        boost
+    } else {
+        own
+    }
 }
 
 // ---- whose surfaces another process reads ------------------------------------------------------------------------------

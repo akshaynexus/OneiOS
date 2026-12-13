@@ -55,10 +55,14 @@ pub mod propwait;
 pub mod ramfix;
 /// When the guest is up.
 pub mod ready;
+/// The host's relief before the valve: Android's caches and memory first.
+pub mod relief;
 /// The return's graceful-shutdown state machine.
 pub mod ret;
 /// The session, the main loop, the stop.
 pub mod session;
+/// The stall watch: a vCPU or its iOS thread the host does not run; the escape from a pinned core.
+pub mod stall;
 /// Trapped system registers.
 pub mod sysreg;
 /// iOS tasks as processes.
@@ -73,3 +77,5 @@ pub mod virtio_blk;
 pub mod virtio_gpu;
 /// The virtio input device.
 pub mod virtio_input;
+/// oneios_xhmap: one VMA per task for the guest RAM's maps (runtime/xhmap/README.md).
+pub mod xhmap;

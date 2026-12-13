@@ -156,7 +156,7 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
-        also: &["default", "none"],
+        also: &["default", "none", "strip"],
         phone: Phone::Tested,
         part: "fork",
         line: false,
@@ -164,8 +164,9 @@ pub const SWITCHES: &[Switch] = &[
             conf("takeover-stops", Kind::List { items: &TAKEOVER_STOPPABLE, unique: true, trim: false }, "default", None),
             "Session",
             "Takeover: services stopped",
-            "Takeover only: the One UI services the switch stops (default: its own list; none: none; or names, \
-             comma separated). They are started again on the way back.",
+            "Takeover only: the One UI services the switch stops (default: its own list; none: none; strip: its own list \
+             and every service of its strip list that no bridge, the camera or the display uses (the S25 Ultra row's \
+             default); or names, comma separated). They are started again on the way back.",
         )
     },
     Switch {
@@ -227,6 +228,15 @@ pub const SWITCHES: &[Switch] = &[
          keeps its mappings (the sizing before).",
     ),
     text(
+        conf("xhmap", Kind::Choice(&["off", "auto", "tasks"]), "off", Some("off")),
+        "Memory",
+        "One host mapping per task",
+        "auto (the Galaxy S25 Ultra's default): xnuhost loads the oneios_xhmap kernel module and each iOS task's \
+         memory is one host mapping instead of one per page it maps, which leaves the host about 1 GiB more for iOS. The \
+         iOS kernel's own memory is one host mapping too, so its maps no longer stall the other CPUs. tasks: only \
+         the tasks' memory. off: a mapping per map, as before.",
+    ),
+    text(
         conf("timer-coalesce", BOOL, "1", Some("0")),
         "CPU",
         "Coalesce timers",
@@ -279,11 +289,20 @@ pub const SWITCHES: &[Switch] = &[
          only when it would fit at the lowest clock (before: on the S24 Ultra it stayed at the top).",
     ),
     text(
-        conf("gpu-kgsl-ui-rb", BOOL, "0", Some("1")),
+        conf("gpu-rings", Kind::Int { min: 1, max: 3 }, "1", None),
+        "GPU",
+        "GPU submit-queue rings",
+        "1: one submit-queue priority and fence ring for the guest, as before. 2 or 3: that many, so a guest that splits a \
+         process's work into several queues gets each its own ring, and a queue that asks a higher priority than its process's \
+         default runs at the render server's KGSL priority (with gpu-kgsl-ui-rb=1 or 2: 4, above the camera's still jobs at 8).",
+    ),
+    text(
+        conf("gpu-kgsl-ui-rb", Kind::Int { min: 0, max: 2 }, "0", Some("1")),
         "GPU",
         "Skip Android UI GPU ringbuffer",
         "0: the render server and front app run at KGSL priority 8 (out of Android's 4-7 UI ringbuffer, avoiding tile-memory \
-         collisions with One UI). 1: priority 4 (in the UI ringbuffer, as before).",
+         collisions with One UI). 1: priority 4 (in the UI ringbuffer, as before). 2: the render server alone at 4, the \
+         front app at 8 with the rest, so the app's long GPU work cannot hold the screen's frames.",
     ),
     text(
         conf("gpu-off-level", BOOL, "1", Some("0")),
@@ -305,11 +324,65 @@ pub const SWITCHES: &[Switch] = &[
         "Report vCPU activity and host runqueue wait between consecutive display flushes.",
     ),
     text(
+        conf("cpu-pin-escape-ms", Kind::Int { min: 0, max: 1000 }, "0", None),
+        "CPU",
+        "Leave a core that does not run the vCPU",
+        "With cpu-pin, a vCPU whose thread (or the iOS thread it runs) has waited this many ms for its one host core \
+         runs on the other cores of its kind until 50 ms after the wait ends (500 ms at most). 0: such waits are only reported (stall: lines).",
+    ),
+    text(
+        conf("thread-mask", Kind::Choice(&["pin", "cluster"]), "pin", None),
+        "CPU",
+        "iOS thread host CPUs",
+        "pin: an iOS thread runs on its vCPU's one core (a move between vCPUs is a sched_setaffinity). cluster: on the \
+         whole mask of its vCPU's kind, so a move needs no call; the vCPU stays pinned. Not booted yet.",
+    ),
+    text(
+        conf("thread-uclamp-down-ms", Kind::Int { min: 0, max: 1000 }, "0", None),
+        "CPU",
+        "Delay an iOS thread's lower clamp",
+        "Milliseconds an iOS thread must keep wanting a lower uclamp.min before it gets it (a raise goes at once). 0: at \
+         once. Not booted yet.",
+    ),
+    text(
         conf("gpu-blob-entries", Kind::Int { min: 16384, max: 65532 }, "65532", Some("16384")),
         "GPU",
         "GPU blob size limit",
         "The most entries of one guest 3D blob the GPU device takes. 16384: the limit before 78c4b86 (a large blob of \
          single pages was refused).",
+    ),
+    text(
+        conf("gpu-blob-cache", Kind::Int { min: 0, max: 1024 }, "0", None),
+        "GPU",
+        "Reuse freed GPU blob imports",
+        "The most freed guest GPU blobs (one dma-buf each, IO-coherent) whose host udmabuf and KGSL import are kept, \
+         unbound, for the same app's next blob over exactly the same pages (at most 256 MiB): it then costs only a bind. \
+         Kept only once its pages recur, freed after 1.5 s unused and by the cache's own thread (v2). 0: every blob is \
+         imported anew (as before). A hole punched in iOS's RAM since makes a kept one stale.",
+    ),
+    text(
+        conf("gpu-blob-helpers", Kind::Int { min: 0, max: 8 }, "0", None),
+        "GPU",
+        "Make GPU blobs on helper threads",
+        "An app's guest GPU blobs (the udmabuf over its pages, the KGSL import and bind) made on this many helper threads \
+         instead of the app's command lane, the KGSL import outside the renderer's lock; the app's next command that \
+         may name a blob waits for it. 0: each blob made in its lane, as before.",
+    ),
+    text(
+        conf("gpu-free-async", BOOL, "0", None),
+        "GPU",
+        "Free GPU objects off the command lane",
+        "A freed GPU object's release (the KGSL free, its host mappings, its dma-buf's close) done by one release thread of \
+         the renderer, not in the unref that holds the renderer's lock and the command lane (an app's close frees its blobs \
+         in a burst; the render server's commands waited behind it). 0: released in the unref, as before.",
+    ),
+    text(
+        conf("gpu-blob-share", BOOL, "0", None),
+        "GPU",
+        "Share live GPU imports of the same pages",
+        "A GPU buffer made over exactly the pages of one another context imported and still holds (the render server \
+         compositing an app's surface) uses that import: no udmabuf, no KGSL import, only the bind. 0: every buffer is \
+         imported on its own, as before.",
     ),
     Switch {
         phone: Phone::Tested,
@@ -425,6 +498,17 @@ pub const SWITCHES: &[Switch] = &[
             "On compatible native atomic DRM and Qualcomm Vulkan drivers, copy damaged scanout directly to KMS buffers on the GPU. Unsupported paths keep the CPU copy. Off leaves display acknowledgement unchanged.",
         )
     },
+    Switch {
+        part: "display",
+        ..text(
+            conf("display-strips", BOOL, "0", Some("0")),
+            "Display",
+            "Display helper copies in row strips",
+            "The display helper scans and copies each frame in 4 row strips on 4 threads, and copies sustained \
+             full-screen motion without its per-tile hashes. The Galaxy S25 Ultra row turns it on; other hosts keep \
+             the one-thread copy. Off is the rollback.",
+        )
+    },
     text(
         conf("decoder", Kind::Choice(&["auto", "off"]), "auto", Some("off")),
         "Video",
@@ -457,6 +541,12 @@ pub const SWITCHES: &[Switch] = &[
         "Sensors",
         "Motion sensor rate",
         "The accelerometer's and gyroscope's rate on the hub, in Hz (the magnetometer at most 25).",
+    ),
+    text(
+        conf("sensors-batch-ms", Kind::Int { min: 0, max: 1000 }, "0", None),
+        "Sensors",
+        "Motion sensor batching",
+        "The hub sends the motion sensors' samples in one report this often, in ms (0: a report a sample).",
     ),
     Switch {
         also: &["auto"],
@@ -501,6 +591,14 @@ pub const SWITCHES: &[Switch] = &[
         "hardware: the switch lifts One UI's CPU caps to the hardware's top for the session (every phone before \
          2026-12-08). oneui: One UI's scaling_max_freq and cpufreq_max_limit stay as they were at the switch (the \
          S25 Ultra's default: its prime cores 3.28 instead of 4.47 GHz).",
+    ),
+    text(
+        conf("clocks-top-hold", BOOL, "0", None),
+        "Thermal",
+        "Hold the lifted CPU ceiling",
+        "1: the thermal bridge writes the switch's value to Samsung's cpufreq_max_limit again whenever it reads \
+         One UI's saved ceiling (Samsung's HyPer HAL puts it back when a camera boost ends; spam3 ran at \
+         1785/1689 MHz from then on). Checked every 5 s; nothing with clocks-top=oneui. 0: as before.",
     ),
     Switch {
         line: false, // The input reader logs activation only after checking the touchscreen capability.
@@ -957,6 +1055,17 @@ pub const SWITCHES: &[Switch] = &[
              0: off.",
         )
     },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-resident-fault-around", Kind::Int { min: 0, max: 32 }, "0", None),
+            "Memory",
+            "Resident fault-around (IOSurface/anon)",
+            "Pre-map up to N (0..32) clean already-resident adjacent pages in the same vm_map_entry of an internal \
+             object (IOSurface, shared memory, malloc) on read or non-COW write faults (hosted 0151). 0: off.",
+        )
+    },
 ];
 
 const fn key(name: &'static str, kind: Kind) -> Key {
@@ -1005,6 +1114,9 @@ pub const KEYS: &[Key] = &[
     key("gpu-level", Kind::Choice(&["deadline", "hold", "governor"])),
     key("gpu-node", Kind::Text { max_len: 128 }),
     int("gpu-priority", 0, 1),
+    // the switch restarts the HALs system_server leaves spinning (oneios_switch.sh takeover_hal_restart; zm135)
+    key("takeover-hal-restart", Kind::Choice(&["0", "1"])),
+    key("display-same", Kind::Choice(&["0", "1"])),
     int("cpus", 1, 8),
     // (xnuhost takes up to 2^64 - 1; JSON readers that keep a long stop at 2^63 - 1)
     Key { also: &["auto"], ..key("ram", Kind::Size { min: 1, max: i64::MAX as u64 }) },
@@ -1018,14 +1130,17 @@ pub const KEYS: &[Key] = &[
     flag("ram-prefault"),
     flag("ram-lock"),
     headroom("ram-session-reserve"),
+    flag("ram-fit-rbin"),
     flag("ram-fit"),
     flag("ram-huge"),
     flag("ram-heap"),
     headroom("ram-gpu-reserve"),
+    headroom("host-provider-swap-max"),
     int("ram-pagetable-percent", 0, 50),
     int("ram-hold-percent", 0, 50),
     int("ram-tasks", 0, 4096),
     sized("ram-task-cost"),
+    headroom("ram-relief-below"),
     headroom("ram-unlock-below"),
     int("return-graceful-ms", 0, 120000),
     int("ready-content-wait", 0, 480),
@@ -1054,6 +1169,27 @@ pub const KEYS: &[Key] = &[
     key("encoder", Kind::Choice(&["off", "auto", "sim"])),
     key("camera-vm", Kind::Choice(&["hide", "show"])),
     key("camera-model", Kind::Text { max_len: 16 }),
+    // camera-frame=1080p|4k|max|WxH: the largest camera picture the host gives (2026-12-10; the S25 Ultra row: max)
+    key("camera-frame", Kind::Text { max_len: 10 }),
+    // camera-still=0|1: a photograph from a still stream beside the preview (2026-12-10; on where frames go above 1080p)
+    flag("camera-still"),
+    // camera-provider-pageout=S: the camera provider's memory paged out S s after a close (2026-12-11; 0: off)
+    int("camera-provider-pageout", 0, 3600),
+    // camera-zoom-ramp=N: a lens jump as N requests climbing to the ratio (2026-12-11, A/B; 0: one request)
+    int("camera-zoom-ramp", 0, 30),
+    // camera-inflight=N: at most N requests in flight to the camera HAL (2026-12-11, A/B; 0: the HAL's bound)
+    int("camera-inflight", 0, 16),
+    // camera-vendor-tags=lens|all: the camera provider's vendor tags the helper lists once a start (2026-12-11)
+    key("camera-vendor-tags", Kind::Choice(&["lens", "all"])),
+    // camera-vendor-set=0xID:i|b|l|f:VALUE,...: vendor tags in every camera request (2026-12-11, A/B; unset: none)
+    key("camera-vendor-set", Kind::Text { max_len: 256 }),
+    // camera-zoom-style=android|samsung|samsung-client: the zoom as Samsung's Camera app gives it (2026-12-11, A/B)
+    key("camera-zoom-style", Kind::Choice(&["android", "samsung", "samsung-client"])),
+    // camera-lens-guard=0|NAME:CAP:MIN_FOCUS_M:LIGHT,...: lenses kept out of the HAL's ratio for a near subject or low light
+    // (2026-12-12, runtime-post23; the S25 Ultra row: its 3x and 5x; 0: off)
+    key("camera-lens-guard", Kind::Text { max_len: 128 }),
+    // camera-second=0|1: a second camera beside the stream, a multi-camera session's (2026-12-12; the S25 Ultra row: 1)
+    flag("camera-second"),
     flag("bridges"),
     key("keystore-tee-alias", Kind::Text { max_len: 48 }),
     // The device-identity profile (identity.rs, docs/userland.md "The device identity"): unset = no property, as before.
@@ -1072,6 +1208,7 @@ pub const KEYS: &[Key] = &[
     flag("legacy-boot-args"),
     flag("setway-skip"),
     flag("blk-late-flush"),
+    flag("blk-parallel-reads"),
     int("perf-log", 0, 86400),
     int("spin-host", 0, 1000),
     int("spin-task", 0, 1000),
@@ -1083,6 +1220,8 @@ pub const KEYS: &[Key] = &[
     flag("native-cellular"),
     flag("s26-cellular"),
     flag("map-defer"),
+    // protect-defer=1: task_protect (0149) deferred into the task's pending queue when no thread of the task runs
+    flag("protect-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
     int("thermal-cap-dwell-ms", 0, 600000),
@@ -1093,7 +1232,29 @@ pub const KEYS: &[Key] = &[
     flag("s24-motion-coalesce"),
     flag("motion-coalesce"),
     flag("gpu-frame-offload"),
+    // gpu-flush-yield=1: yield fast_waiting during offloaded work_blob_flush display I/O so slow_worker runs concurrently
+    flag("gpu-flush-yield"),
     flag("task-trim-pacing"),
+    // timebase-inline=1: mach_absolute_time read in place, no trap -3/-4 (2026-12-11, A/B; needs FEAT_ECV and a 1+1/2^k scale)
+    flag("timebase-inline"),
+    // task-death-async=1: a task's destroy does not hold its vCPU until the process is gone (2026-12-13, A/B)
+    flag("task-death-async"),
+    // decoder-open-async=1: a decoder opens off the vCPU, its STREAMON answered at once (2026-12-13, A/B)
+    flag("decoder-open-async"),
+    // decoder-place-threads=N: a decoded picture's copy into the guest's buffer in N strips on N threads (2026-12-13, A/B)
+    int("decoder-place-threads", 0, 8),
+    // decoder-capture-buffers=N: the CAPTURE buffers a decoder session asks for (0: 4, as before; 2026-12-13, A/B)
+    int("decoder-capture-buffers", 0, 12),
+    // decoder-fallback=1: a decoder that loses every picture is left for the next (software last) (2026-12-13, A/B)
+    flag("decoder-fallback"),
+    // decoder-av1-td=1: an AV1 frame without a temporal delimiter (MP4 samples) gets one (2026-12-13, A/B)
+    flag("decoder-av1-td"),
+    // decoder-av1-sizes=1: an AV1 frame's last OBU without its size field gets one (2026-12-13, A/B)
+    flag("decoder-av1-sizes"),
+    // decoder-dump=1: the first frames of each VP9/AV1 decoder session saved as IVF under /data/local/tmp/oneios/decdump (2026-12-13, a tool)
+    flag("decoder-dump"),
+    // decoder-av1-seq=1: an AV1 frame with more than one sequence header keeps only the last (2026-12-13, A/B)
+    flag("decoder-av1-seq"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),
@@ -1351,7 +1512,8 @@ mod tests {
     #[test]
     fn a_ram_headroom_is_zero_or_at_least_a_mib() {
         // Boot 15 (2026-12-06): `ram-session-reserve=2048` (bytes) became a 512 MiB headroom and the host swapped.
-        for name in ["ram-host-floor", "ram-session-reserve", "ram-gpu-reserve", "ram-unlock-below"] {
+        for name in ["ram-host-floor", "ram-session-reserve", "ram-gpu-reserve", "ram-unlock-below", "ram-relief-below"]
+        {
             let rule = key_named(name).unwrap().rule();
             for bad in ["2048", "1023K", "lots"] {
                 assert!(check(&rule, bad).is_err(), "{name}={bad}");
@@ -1396,7 +1558,7 @@ mod tests {
         assert!(check(&v, "0").is_ok() && check(&v, "24").is_ok() && check(&v, "120").is_ok());
         assert!(check(&v, "23").is_err() && check(&v, "+60").is_err());
         let l = switch("takeover-stops").unwrap().rule();
-        assert!(check(&l, "default").is_ok() && check(&l, "netd,media").is_ok());
+        assert!(check(&l, "default").is_ok() && check(&l, "strip").is_ok() && check(&l, "netd,media").is_ok());
         assert!(check(&l, "netd,netd").is_err() && check(&l, "netd, media").is_err() && check(&l, "").is_err());
         let d = switch("decoder-codecs").unwrap().rule();
         assert!(check(&d, "vp9, av1").is_ok() && check(&d, "h264,h264").is_ok());

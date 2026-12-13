@@ -22,6 +22,9 @@
 #             an x86_64 PC, as it is on an arm64 host (the container on a Mac: check only, with the Mac's binaries)
 #   port      scripts/port/test-verify-host.sh: the read-only phone preflight against stand-in phones (S24 Ultra, S25
 #             Ultra, S25, S26 Ultra, A56, and refusals)
+#   takeover-strip runtime/scripts/test-takeover-strip.sh: the Android takeover's strip list (takeover-stops=strip) in
+#             oneios_switch.sh against a fake phone, the return's copy of the list, the USB guards (diag, tethering,
+#             .rc triggers, the undo when adbd or the gadget goes) and the return's failsafe reasons (a fixed list)
 #   thermal-cap runtime/scripts/test-cpu-cap.sh: the real Android-takeover CPU-cap loop against fake sysfs, including
 #             case-level-3 cool-down and the battery-level-3 return request
 #   metal-amd only with METAL_AMD=1: the Galaxy A56's guest GPU stack. On Linux, userland/metal-amd/host-test.sh (the
@@ -116,6 +119,7 @@ suite() {
   else results+=("boot: skipped (no NDK here: the static xnuhost and the test kernel need it)"); fi
   part port sh scripts/port/test-verify-host.sh
   part net-script sh runtime/bridges/net/test-oneios-net.sh
+  part takeover-strip sh runtime/scripts/test-takeover-strip.sh
   part thermal-cap sh runtime/scripts/test-cpu-cap.sh
   part display-link-policy "${CXX:-c++}" -std=c++17 -Werror -Wall -Wextra -fsyntax-only userland/metal/tests/display_links_policy.cpp
   # METAL_AMD=1: the A56's guest Mesa and its Metal layer (Mesa builds of several minutes each and about 1.7 GB in

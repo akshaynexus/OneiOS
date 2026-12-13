@@ -1,0 +1,170 @@
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -3897,6 +3897,125 @@
+    return 0;
+ }
+ 
++/*
++ * ONEIOS (0020): what a guest blob's make costs, by step, for xnuhost's `gpu: 10 s blob makes:` line, and the KGSL
++ * import outside xnuhost's front lock (gpu-blob-helpers=N). A make is a udmabuf over the blob's pages (xnuhost), its
++ * GPUOBJ_IMPORT (dma_buf attach and map: the udmabuf's page list, and the GPU's page table) and its bind at the iova
++ * the guest chose (BIND_RANGES into the context's VBO). nano1 and all1 (2026-12-13): the render server's makes at a mean
++ * of 2.8-5.9 ms in a busy 10 s, the udmabufs 45% of it, the rest unsplit. These count the import and the bind:
++ *   imports, their ns (all imports of a make, in the lock or not), those made outside the lock and their ns, binds,
++ *   their ns.
++ * Atomic: the imports outside the lock run on xnuhost's helpers at once.
++ */
++static struct {
++   uint64_t imports, import_ns, early, early_ns, binds, bind_ns;
++} g_blob_steps;
++
++static inline void
++kgsl_blob_step(uint64_t *n, uint64_t *ns, uint64_t count, uint64_t since)
++{
++   p_atomic_add(n, count);
++   p_atomic_add(ns, kgsl_blob_cache_now() - since);
++}
++
++void drm2kgsl_renderer_blob_steps(uint64_t out[6]);
++void
++drm2kgsl_renderer_blob_steps(uint64_t out[6])
++{
++   out[0] = p_atomic_read(&g_blob_steps.imports);
++   out[1] = p_atomic_read(&g_blob_steps.import_ns);
++   out[2] = p_atomic_read(&g_blob_steps.early);
++   out[3] = p_atomic_read(&g_blob_steps.early_ns);
++   out[4] = p_atomic_read(&g_blob_steps.binds);
++   out[5] = p_atomic_read(&g_blob_steps.bind_ns);
++}
++
++/* For an import outside the front lock: the KGSL descriptor of the context and the flags get_blob() will import
++ * guest blob `blob_id` with (its GEM_NEW's), 0; -ENOENT when no such guest-allocated object of `size` bytes waits for
++ * its blob. The object stays in the table (get_blob takes it). Under the lock. */
++int drm2kgsl_renderer_blob_import_args(struct virgl_context *vctx, uint64_t blob_id, uint64_t size, int *kgsl_fd,
++                                       uint32_t *kgsl_flags);
++int
++drm2kgsl_renderer_blob_import_args(struct virgl_context *vctx, uint64_t blob_id, uint64_t size, int *kgsl_fd,
++                                   uint32_t *kgsl_flags)
++{
++   struct drm_context *dctx = to_drm_context(vctx);
++   if (!blob_id || blob_id >> 32)
++      return -ENOENT;
++   struct hash_entry *e = _mesa_hash_table_search(dctx->blob_table, (void *)(uintptr_t)blob_id);
++   if (!e || !e->data)
++      return -ENOENT;
++   struct kgsl_object *obj = to_kgsl_object(e->data);
++   if (!obj->guest_alloc || obj->exported || obj->blob_size != size)
++      return -ENOENT;
++   *kgsl_fd = dctx->fd;
++   *kgsl_flags = kgsl_guest_memflags(obj->flags & (MSM_BO_CACHED_COHERENT | MSM_BO_CACHED), obj->blob_size);
++   return 0;
++}
++
++/* GPUOBJ_IMPORT of `dmabuf_fd` by the context's KGSL descriptor (blob_import_args), without the front lock: the
++ * KGSL id, 0 when it failed. The context lives on: xnuhost's lanes wait for its helpers before a destroy. */
++uint32_t drm2kgsl_renderer_blob_import(int kgsl_fd, int dmabuf_fd, uint32_t kgsl_flags);
++uint32_t
++drm2kgsl_renderer_blob_import(int kgsl_fd, int dmabuf_fd, uint32_t kgsl_flags)
++{
++   const uint64_t t = kgsl_blob_cache_now();
++   const uint32_t id = kgsl_import_dmabuf(kgsl_fd, dmabuf_fd, kgsl_flags);
++   const uint64_t ns = kgsl_blob_cache_now() - t;
++   p_atomic_add(&g_blob_steps.early, 1);
++   p_atomic_add(&g_blob_steps.early_ns, ns);
++   p_atomic_add(&g_blob_steps.imports, 1);
++   p_atomic_add(&g_blob_steps.import_ns, ns);
++   return id;
++}
++
++/* An import of blob_import()'s that no get_blob() took. */
++void drm2kgsl_renderer_blob_import_free(int kgsl_fd, uint32_t mem_id);
++void
++drm2kgsl_renderer_blob_import_free(int kgsl_fd, uint32_t mem_id)
++{
++   if (mem_id)
++      kgsl_free_gpuobj(kgsl_fd, mem_id);
++}
++
++/* The import cache's state for the context's coming get_blob(), as a miss of kgsl_blob_cache_take() left it (keys[0]
++ * k1, [1] k2, [2] the discard generation, [3] 1 when the pages recur): read after the take, given back with
++ * blob_park() before the get_blob, so that blobs of one context made at once on xnuhost's helpers keep their own. */
++void drm2kgsl_renderer_blob_pending(struct virgl_context *vctx, uint64_t keys[4]);
++void
++drm2kgsl_renderer_blob_pending(struct virgl_context *vctx, uint64_t keys[4])
++{
++   struct kgsl_context *kctx = to_kgsl_context(to_drm_context(vctx));
++   keys[0] = kctx->pending_k1;
++   keys[1] = kctx->pending_k2;
++   keys[2] = kctx->pending_gen;
++   keys[3] = kctx->pending_recur;
++}
++
++/* Before a get_blob(): the import cache's state (blob_pending's keys) and, with `dmabuf_fd` >= 0, blob_import()'s
++ * import of it (`mem_id`, `kgsl_flags`), parked as a cache hit is: get_blob binds it and takes the fd. Anything parked
++ * before for the context and not taken is freed. Takes the fd, also when it fails. */
++int drm2kgsl_renderer_blob_park(struct virgl_context *vctx, const uint64_t keys[4], int dmabuf_fd, uint32_t mem_id,
++                                uint32_t kgsl_flags);
++int
++drm2kgsl_renderer_blob_park(struct virgl_context *vctx, const uint64_t keys[4], int dmabuf_fd, uint32_t mem_id,
++                            uint32_t kgsl_flags)
++{
++   struct kgsl_context *kctx = to_kgsl_context(to_drm_context(vctx));
++   kgsl_drop_pending_guest(kctx);
++   kctx->pending_k1 = keys[0];
++   kctx->pending_k2 = keys[1];
++   kctx->pending_gen = keys[2];
++   kctx->pending_recur = keys[3] != 0;
++   if (dmabuf_fd >= 0) {
++      kctx->pending_hit_fd = dmabuf_fd;
++      kctx->pending_hit_mem = mem_id;
++      kctx->pending_hit_flags = kgsl_flags;
++   }
++   return 0;
++}
++
++
+ static int
+ drm2kgsl_renderer_get_blob(struct virgl_context *vctx, uint32_t res_id, uint64_t blob_id,
+                        uint64_t blob_size, uint32_t blob_flags,
+@@ -3979,7 +4098,10 @@
+          return -EINVAL;
+       }
+       uint32_t kgsl_flags = kgsl_guest_memflags(obj->flags & (MSM_BO_CACHED_COHERENT | MSM_BO_CACHED), obj->blob_size);
+-      if (kgsl_chunks_import(dctx->fd, chunks, n, kgsl_flags)) {
++      const uint64_t t_import = kgsl_blob_cache_now();   /* ONEIOS (0020): the steps */
++      const int import_failed = kgsl_chunks_import(dctx->fd, chunks, n, kgsl_flags);
++      kgsl_blob_step(&g_blob_steps.imports, &g_blob_steps.import_ns, n, t_import);
++      if (import_failed) {
+          kgsl_chunks_drop(dctx->fd, chunks, n);
+          kgsl_renderer_free_object(dctx, &obj->base);   /* ONEIOS: retrieved, so ours */
+          return -ENOMEM;
+@@ -3989,7 +4111,9 @@
+       obj->mem_id = chunks[0].mem_id;
+       obj->dmabuf_fd = chunks[0].fd;   /* the resource gets a dup of it below; the chunks own it */
+ 
++      const uint64_t t_bind = kgsl_blob_cache_now();
+       int bret = kgsl_vbo_bind(kctx, obj, obj->iova);
++      kgsl_blob_step(&g_blob_steps.binds, &g_blob_steps.bind_ns, 1, t_bind);
+       if (bret) {
+          drm_err("guest-alloc bind failed blob_id=%" PRIu64 " iova=0x%" PRIx64 " (%u chunks)",
+                  blob_id, obj->iova, n);
+@@ -4023,7 +4147,9 @@
+       } else {
+          if (hit)   /* other flags than its import's: imported again from the same dma-buf */
+             kgsl_free_gpuobj(dctx->fd, kctx->pending_hit_mem);
++         const uint64_t t_import = kgsl_blob_cache_now();   /* ONEIOS (0020) */
+          mem_id = kgsl_import_dmabuf(dctx->fd, gfd, kgsl_flags);
++         kgsl_blob_step(&g_blob_steps.imports, &g_blob_steps.import_ns, 1, t_import);
+       }
+       obj->cache_k1 = kctx->pending_k1;
+       obj->cache_k2 = kctx->pending_k2;
+@@ -4040,7 +4166,9 @@
+       obj->mem_id = mem_id;
+       obj->dmabuf_fd = gfd;   /* handed to the resource below; KGSL keeps its own reference */
+ 
++      const uint64_t t_bind = kgsl_blob_cache_now();
+       int bret = kgsl_vbo_bind(kctx, obj, obj->iova);
++      kgsl_blob_step(&g_blob_steps.binds, &g_blob_steps.bind_ns, 1, t_bind);
+       if (bret) {
+          drm_err("guest-alloc bind failed blob_id=%" PRIu64 " iova=0x%" PRIx64,
+                  blob_id, obj->iova);

@@ -2301,7 +2301,8 @@ fn blocked_post(reset: bool) {
     board.st().direct = true;
     board.st().post_inline = true;
     let registry = virtio::Registry::new();
-    let dev = create_in_modes(&registry, 0, 43, 8, 4, Some(Box::new(fake.clone())), board.clone(), true, true).unwrap();
+    let dev = create_in_modes(&registry, 0, 43, 8, 4, Some(Box::new(fake.clone())), board.clone(), true, true, false)
+        .unwrap();
     let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
     let mut g = Guest { ram, d, board: board.clone(), dev: dev.clone() };
     g.clear();
@@ -2525,4 +2526,110 @@ fn slow_completion_signals_only_the_ready_fast_dependency() {
     assert!(lanes.finish_slow(None), "an uncreated resource falls back to the FIFO cutoff");
     assert_eq!(lanes.fast_waiting, 1);
     assert!(!lanes.is_idle(), "later slow jobs need not finish before resuming fast work");
+}
+
+/// With `gpu-flush-yield=1` (`flush_yield = true`), `work_blob_flush` drops `fast_waiting` while off-core display I/O
+/// runs, so a queued slow-lane `CMD_SUBMIT_3D` completes concurrently instead of stalling behind the display copy/post.
+/// With `flush_yield = false` (default), `slow_worker` stays blocked on `fast_waiting != 0` until the post finishes.
+#[test]
+fn offload_flush_yield_unblocks_slow_lane_during_display_io() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    for yield_on_flush in [false, true] {
+        testing::install();
+        let ram = GuestRam::new(1 << 20);
+        let fake = Arc::new(Fake::default());
+        let board = Arc::new(FakeBoard::default());
+        board.st().frame_answer = true;
+        board.display(8, 4, 32, 0);
+        board.st().direct = true;
+        board.st().post_inline = true;
+        let registry = virtio::Registry::new();
+        let dev = create_in_modes(
+            &registry,
+            0,
+            43,
+            8,
+            4,
+            Some(Box::new(fake.clone())),
+            board.clone(),
+            true,
+            true,
+            yield_on_flush,
+        )
+        .unwrap();
+        let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+        let mut g = Guest { ram, d, board: board.clone(), dev: dev.clone() };
+
+        // Create slow context 1 ("test"), scanout blob 20, and set scanout.
+        g.clear();
+        for (i, v) in [(0, CMD_CTX_CREATE), (4, 1), (6, 4), (7, gpu3d::CAPSET_DRM)] {
+            g.cmd(i, v);
+        }
+        g.cmd_bytes(8, b"test");
+        assert_eq!(g.g(24, 0, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+        g.clear();
+        for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (6, 20), (7, 1), (8, 8), (9, 1), (12, 4096)] {
+            g.cmd(i, v);
+        }
+        g.extra_u64s(&[g.pa(0x40000), 4096]);
+        assert_eq!(g.g(14, 16, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+        g.clear();
+        for (i, v) in [(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (11, 20), (12, 8), (13, 4), (14, FMT_BGRX), (16, 32)]
+        {
+            g.cmd(i, v);
+        }
+        assert_eq!(g.g(24, 0, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+        // First flush completes normally so first_frame is already set.
+        g.clear();
+        for (i, v) in [(0, CMD_RESOURCE_FLUSH), (8, 8), (9, 4), (10, 20)] {
+            g.cmd(i, v);
+        }
+        assert_eq!(g.g(12, 0, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+        // Hold the next flush inside board.post, and queue a slow-lane SUBMIT_3D ahead of it in the same kick so
+        // worker() pushes the SUBMIT_3D to slow_worker and then immediately enters work_blob_flush.
+        let (started_tx, started) = channel();
+        let (resume, resume_rx) = channel();
+        board.st().post_sync = Some((started_tx, resume_rx));
+        let (sub_req, sub_resp, fl_req, fl_resp) = (0x30000, 0x31000, 0x30200, 0x31200);
+        g.ram.fill(sub_req, 0, 64);
+        g.ram.fill(sub_resp, 0xee, HDR);
+        g.ram.fill(fl_req, 0, 64);
+        g.ram.fill(fl_resp, 0xee, HDR);
+        for (i, v) in [(0, CMD_SUBMIT_3D), (4, 1), (6, 8)] {
+            g.ram.set_u32(sub_req + 4 * i, v);
+        }
+        g.ram.write(sub_req + 32, b"slowcmd!");
+        for (i, v) in [(0, CMD_RESOURCE_FLUSH), (8, 8), (9, 4), (10, 20)] {
+            g.ram.set_u32(fl_req + 4 * i, v);
+        }
+        g.d.send_at(0, 0, &[(g.pa(sub_req), 40, false), (g.pa(sub_resp), HDR as u32, true)], false);
+        g.d.send_at(0, 2, &[(g.pa(fl_req), 48, false), (g.pa(fl_resp), HDR as u32, true)], false);
+        g.d.kick(0);
+        started.recv_timeout(Duration::from_secs(2)).expect("offloaded post did not start");
+
+        let wait_ms = if yield_on_flush { 1000 } else { 50 };
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        while g.ram.u32(sub_resp) == 0xeeee_eeee && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if yield_on_flush {
+            assert_eq!(g.ram.u32(sub_resp), RESP_OK_NODATA, "slow_worker should run during yielded display flush");
+        } else {
+            assert_eq!(g.ram.u32(sub_resp), 0xeeee_eeee, "default path keeps slow_worker paused during flush");
+        }
+        resume.send(()).unwrap();
+        idle(&dev);
+        assert_eq!(g.ram.u32(sub_resp), RESP_OK_NODATA);
+        assert_eq!(g.ram.u32(fl_resp), RESP_OK_NODATA);
+        assert_eq!(fast_waiting(&dev), 0, "fast_waiting must stay balanced after flush yield");
+        shutdown(&dev);
+    }
 }

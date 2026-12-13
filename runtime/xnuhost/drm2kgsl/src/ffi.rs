@@ -31,6 +31,7 @@ extern "C" {
     pub fn oneios_d2k_attach(id: u32, res: u32, on: bool, fds: *const c_int, sizes: *const u64, n: c_uint) -> c_int;
     pub fn oneios_d2k_unref(res: u32);
     pub fn oneios_d2k_policy_priority(cls: c_uint) -> c_uint;
+    pub fn oneios_d2k_policy_queue_priority(cls: c_uint, ui_rb: c_uint, prio: c_uint, rings: c_uint) -> c_uint;
     pub fn oneios_d2k_policy_class_name(cls: c_uint) -> *const c_char;
 
     pub fn drm2kgsl_renderer_hold_stats(holds: *mut u64, keepalives: *mut u64);
@@ -44,4 +45,35 @@ extern "C" {
         plain: *mut u64,
         unreadable: *mut u64,
     );
+    pub fn oneios_d2k_blob_cache_take(id: u32, k1: u64, k2: u64, generation: u64, size: u64) -> c_int;
+    pub fn drm2kgsl_renderer_blob_cache_set(max_n: u32, max_bytes: u64);
+    pub fn drm2kgsl_renderer_blob_cache_stats(out: *mut u64);
+    pub fn drm2kgsl_renderer_blob_cache_rows(names: *mut c_char, counts: *mut u64, max: c_int) -> c_int;
+    pub fn drm2kgsl_renderer_blob_cache_drain(age_all: c_int);
+    pub fn drm2kgsl_renderer_blob_share_set(on: c_int);
+    pub fn drm2kgsl_renderer_blob_share_stats(out: *mut u64);
+    pub fn drm2kgsl_renderer_blob_steps(out: *mut u64);
+    pub fn oneios_d2k_release_set(on: c_int);
+    pub fn oneios_d2k_release_later(
+        kgsl_fd: c_int,
+        mem_id: u32,
+        map: *mut c_void,
+        map_size: usize,
+        map2: *mut c_void,
+        map2_size: usize,
+        fd: c_int,
+    ) -> c_int;
+    pub fn oneios_d2k_release_stats(out: *mut u64);
+    pub fn oneios_d2k_release_flush();
+    pub fn oneios_d2k_blob_import_args(
+        id: u32,
+        blob_id: u64,
+        size: u64,
+        kgsl_fd: *mut c_int,
+        kgsl_flags: *mut u32,
+    ) -> c_int;
+    pub fn drm2kgsl_renderer_blob_import(kgsl_fd: c_int, dmabuf_fd: c_int, kgsl_flags: u32) -> u32;
+    pub fn drm2kgsl_renderer_blob_import_free(kgsl_fd: c_int, mem_id: u32);
+    pub fn oneios_d2k_blob_pending(id: u32, keys: *mut u64);
+    pub fn oneios_d2k_blob_park(id: u32, keys: *const u64, dmabuf_fd: c_int, mem_id: u32, kgsl_flags: u32) -> c_int;
 }

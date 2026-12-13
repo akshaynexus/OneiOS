@@ -620,15 +620,19 @@ const GIVEN_KEYS: &[&str] = &[
     "ram-prefault",
     "ram-lock",
     "ram-session-reserve",
+    "ram-fit-rbin",
     "ram-fit",
     "ram-huge",
     "ram-heap",
     "ram-gpu-reserve",
+    "host-provider-swap-max",
+    "xhmap",
     "ram-pagetable-percent",
     "ram-hold-percent",
     "ram-tasks",
     "ram-task-cost",
     "ram-fit-terms",
+    "ram-relief-below",
     "ram-unlock-below",
     "return-graceful-ms",
     "ready-content-wait",
@@ -642,12 +646,14 @@ const GIVEN_KEYS: &[&str] = &[
     "ios16-fixup",
     "ios16-serial",
     "display-direct",
+    "display-same",
     "touch-exclusive",
     "touch-wake-gesture",
     "session-mode",
     "takeover-stops",
     "s25-case-cpu-cap",
     "takeover-reclaim",
+    "takeover-hal-restart",
     "takeover-swappiness",
     "pen",
     "pen-rotate",
@@ -655,12 +661,14 @@ const GIVEN_KEYS: &[&str] = &[
     "sensors",
     "sensors-hz",
     "s24-motion-coalesce",
+    "sensors-batch-ms",
     "motion-coalesce",
     "sensors-light",
     "product-id",
     "memory-class",
     "brightness-hold-off",
     "clocks-top",
+    "clocks-top-hold",
     "haptic-min-intensity",
     "vm-backend",
     "gunyah-mem-mib",
@@ -670,6 +678,16 @@ const GIVEN_KEYS: &[&str] = &[
     "encoder",
     "camera-vm",
     "camera-model",
+    "camera-frame",
+    "camera-still",
+    "camera-provider-pageout",
+    "camera-zoom-ramp",
+    "camera-inflight",
+    "camera-vendor-tags",
+    "camera-vendor-set",
+    "camera-zoom-style",
+    "camera-lens-guard",
+    "camera-second",
     "bridges",
     "wifi",
     "bluetooth",
@@ -677,6 +695,7 @@ const GIVEN_KEYS: &[&str] = &[
     "haptics-native-impacts",
     "setway-skip",
     "blk-late-flush",
+    "blk-parallel-reads",
     "perf-log",
     "spin-host",
     "spin-task",
@@ -688,6 +707,7 @@ const GIVEN_KEYS: &[&str] = &[
     "native-cellular",
     "s26-cellular",
     "map-defer",
+    "protect-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
     "wifi-buffers",
@@ -708,19 +728,39 @@ const GIVEN_KEYS: &[&str] = &[
     "display-present",
     "display-ack",
     "display-drm-gpu-blit",
+    "display-strips",
     "decoder",
     "decoder-codecs",
+    "decoder-open-async",
+    "decoder-place-threads",
+    "decoder-capture-buffers",
+    "decoder-fallback",
+    "decoder-av1-td",
+    "decoder-av1-sizes",
+    "decoder-dump",
+    "decoder-av1-seq",
     "astc",
     "gpu-blob-entries",
+    "gpu-blob-cache",
+    "gpu-blob-helpers",
+    "gpu-free-async",
+    "gpu-blob-share",
     "gpu-down",
     "gpu-kgsl-ui-rb",
+    "gpu-rings",
     "gpu-off-level",
     "gpu-anim-hold-ms",
     "s26-gpu-refresh-budget",
     "s26-gpu-blob-prep",
     "gpu-frame-offload",
+    "gpu-flush-yield",
     "task-trim-pacing",
+    "timebase-inline",
+    "task-death-async",
     "cpu-ui-hold-ms",
+    "cpu-pin-escape-ms",
+    "thread-mask",
+    "thread-uclamp-down-ms",
     "frame-gap-probe",
     "stop-loop",
     "uclamp-rule",
@@ -796,6 +836,9 @@ pub struct Config {
     pub ram_session_reserve: u64,
     /// ram-unlock-below=SIZE (256 MiB): the valve; with the lock at least RAM_UNLOCK_MIN
     pub ram_unlock_below: u64,
+    /// ram-relief-below=SIZE (0: off): with the RAM locked, under this MemAvailable xnuhost takes from Android first
+    /// (relief.rs: the caches dropped, zram compacted, the other processes' anonymous memory paged out), before the valve
+    pub ram_relief_below: u64,
     /// What fits (2026-11-14): ram=auto and the lock take no more than ram_fit of MemAvailable at the start.
     /// ram-fit=0|1 (1); 0: ram=auto as before 2026-11-14 (share and floor only)
     pub ram_fit_on: bool,
@@ -807,6 +850,23 @@ pub struct Config {
     pub ram_heap: bool,
     /// ram-gpu-reserve=SIZE (256 MiB): KGSL's own memory and the GPU's host buffers
     pub ram_gpu_reserve: u64,
+    /// host-provider-swap-max=SIZE (0: off; the S25 Ultra row 1024M): a camera provider HAL with more swap than this is
+    /// restarted before the guest's RAM is sized (hostmem::restart_swollen_providers)
+    pub host_provider_swap_max: u64,
+    /// xhmap=off|auto|tasks (off; the S25 Ultra row auto): oneios_xhmap, one VMA per task for the guest RAM's maps (xhmap.rs,
+    /// runtime/xhmap/README.md); auto loads it at the start and maps as before when it cannot
+    pub xhmap: bool,
+    /// with xhmap: the kernel's own range is one VMA of the module too, its maps ioctls (mem::kernel_map; auto, the
+    /// default); false with xhmap=tasks: each kernel map an mmap, as before (2026-12-11)
+    pub xhmap_kernel: bool,
+    /// ram-fit-rbin=0|1 (0; the S25 Ultra row 1): ram=auto takes Samsung's Rbin region (RbinFree + RbinCached of
+    /// /proc/meminfo) off MemAvailable: Samsung counts it there, the guest's RAM cannot use it, and the camera takes
+    /// all of it (RbinAlloced 382-394 of 400 MiB at every camera session's lowest, zm97 and zm99)
+    pub ram_fit_rbin: bool,
+    /// What of Rbin the last fit took off, bytes (0: ram-fit-rbin=0, or no Rbin)
+    pub ram_rbin: u64,
+    /// What that restart did, logged once the log is open (empty: nothing)
+    pub host_tidy_line: String,
     /// ram-pagetable-percent=N (0): page tables, % of the guest's RAM, on top of ram-task-cost
     pub ram_pagetable_percent: u32,
     /// ram-hold-percent=N (7): what holding the guest's RAM costs the host beyond its bytes, % of it
@@ -899,6 +959,14 @@ pub struct Config {
     /// oneos/interface.md 4a): the caches dropped and zram compacted; vm.swappiness for the session, put back by the
     /// return. xnuhost only checks the words and names a value other than the default in the takeover line.
     pub takeover_reclaim: bool,
+    /// takeover-hal-restart=0|1 (1): with takeover-stops=strip, the switch restarts the HALs system_server leaves
+    /// spinning when it ends (the sensors multihal, the audio HAL; zm135: two cores all session). xnuhost only checks the
+    /// word.
+    pub takeover_hal_restart: bool,
+    /// display-same=0|1 (1, 2026-12-12): a direct frame of the same guest buffer as the frame before, with no GPU submission
+    /// between the two flushes, is marked so in its slot; the helper then checks one row in 16 against its snapshot instead
+    /// of reading the whole frame (display.rs `same`, runtime/display/README.md). 0: every frame is read whole.
+    pub display_same: bool,
     pub takeover_swappiness: Option<u32>,
     /// --host-info: print the host table's answer for this phone (host-info: device=... takeover=...) and exit
     pub host_info: bool,
@@ -915,6 +983,9 @@ pub struct Config {
     pub sensors_hz: u32,
     /// Rollback for cadence-limited delivery on positively identified SM-S928B / SM-S928U.
     s24_motion_coalesce: bool,
+    /// sensors-batch-ms=N (0..1000, 0 default: none): the motion sensors' batch period at the hub (onebridges::sensors
+    /// Options::batch_ms): their samples come in one report a period, not one a sample. The galaxy-s25-ultra row: 50.
+    pub sensors_batch_ms: u32,
     /// Opt in to cadence-limited delivery on the captured S23 and S26 Ultra models.
     motion_coalesce: bool,
     /// sensors-light=N: the hub's Nth ambient_light sensor; unset (auto): the first that does not say "rear"
@@ -932,6 +1003,11 @@ pub struct Config {
     /// cpufreq_max_limit as they were at the switch instead of lifting them to the hardware's top (docs/s25.md, the
     /// S25 Ultra heat of 2026-12-08). xnuhost itself runs the same either way.
     pub clocks_top_oneui: bool,
+    /// clocks-top-hold=0|1 (0; 2026-12-13): the thermal bridge holds Samsung's cpufreq_max_limit at the switch's value
+    /// (control/base/clocks), written again at its 5 s step whenever it reads One UI's saved value: Samsung's HyPer HAL
+    /// writes that back as a camera HAL boost ends (spam3: 1785/1689 MHz for the rest of the session). bridges/thermal
+    /// tophold.rs; nothing with clocks-top=oneui (the switch keeps One UI's value).
+    pub clocks_top_hold: bool,
     /// haptic-min-intensity=0..1000 (0): drop vibration requests weaker than N of 1000 (haptics bridge)
     pub haptic_min_intensity: u32,
     /// vm-backend=xnuhost|auto|kvm|gunyah (default xnuhost; docs/gunyah.md): opt-in native EL1 VM backend selection.
@@ -952,8 +1028,51 @@ pub struct Config {
     /// and parsed by CommCenter's TelephonyUtilParseHardwareModel as the working "V54AP" is (it reads the string
     /// from the end and needs a letter, digits and then the suffix; "OneiOSAP" has no digit and aborted the
     /// native radio on 24B156). V54AP: the iPhone's name, as from 2026-11-23 to the fix (AVGestalt answers V54's
-    /// features, and VirtualAudio's webcam subport stops all audio). 3-15 letters and digits ending in "AP"
+    /// features, and VirtualAudio's webcam subport stops all audio, unless hosted 0135 gives audiomxd
+    /// liboneios-avgestalt.dylib: [`camera_model_audio`]). 3-15 letters and digits ending in "AP"
     pub camera_model: String,
+    /// camera_model is the host row's (galaxy-s25-ultra: V54AP), not the command line's or the image set's: a session
+    /// without hosted 0135 or without the addon's shim goes back to the default ([`camera_model_audio`]).
+    pub camera_model_device: bool,
+    /// camera-frame=1080p|4k|max|WxH: the largest camera picture the host gives the guest (ONEIOS_CAMERA_FRAME; None: that
+    /// environment decides, which a host row sets: galaxy-s25-ultra max; unset 1080p). The guest's frame buffers follow
+    /// it (config offset OC_CONFIG_FRAME_BYTES); 1080p is the rollback.
+    pub camera_frame: Option<String>,
+    /// camera-still=0|1 (2026-12-10): whether the camera helper takes the guest's still streams, a photograph's
+    /// picture from a second HAL output beside the preview (ONEIOS_CAMERA_STILL; None: on wherever frames go above
+    /// 1920x1080, the S25 Ultra's row). 0 is the rollback: every photograph switches the stream to its size.
+    pub camera_still: Option<bool>,
+    /// camera-second=0|1 (2026-12-12): a second camera beside the stream, a multi-camera session's (iOS's
+    /// AVCaptureMultiCamSession: the front camera beside the wide one; OC_CMD_START2). Wins over the host row's
+    /// ONEIOS_CAMERA_SECOND (galaxy-s25-ultra: 1) and its boot word oneios-camera-second=1 (None: the row decides;
+    /// elsewhere off). 0 is the rollback: ONEIOS_CAMERA_SECOND=0 for the device and oneios-camera-second=0 for the guest.
+    pub camera_second: Option<bool>,
+    /// camera-provider-pageout=S (2026-12-11): seconds after a camera's close before the helper pages out the camera
+    /// provider's anonymous memory (ONEIOS_CAMERA_PROVIDER_PAGEOUT, onecamera::provider; None: the host row's or off;
+    /// 0: off, the rollback)
+    pub camera_provider_pageout: Option<u32>,
+    /// camera-zoom-ramp=N (2026-12-11, an A/B switch): a lens jump of 1.5x or more goes to the HAL as N requests that
+    /// climb to the new ratio (ONEIOS_CAMERA_ZOOM_RAMP in the helper's environment; 0: one request; None: the
+    /// environment's, off unless set). Settable with `oneios-tool phone conf set` without a rebuild.
+    pub camera_zoom_ramp: Option<u32>,
+    /// camera-inflight=N (2026-12-11, an A/B switch): at most N requests in flight to the camera HAL instead of its own
+    /// bound, so a zoom change reaches it sooner (ONEIOS_CAMERA_INFLIGHT; 0: the HAL's; None: the environment's).
+    pub camera_inflight: Option<u32>,
+    /// camera-vendor-tags=lens|all (2026-12-11): which of the camera provider's vendor tags the helper lists once a
+    /// start (ONEIOS_CAMERA_VENDOR_TAGS; None: lens, those of the lens switch's words).
+    pub camera_vendor_tags: Option<String>,
+    /// camera-vendor-set=0xID:TYPE:VALUE[,...] (2026-12-11, an A/B switch): vendor tags the camera helper puts in every
+    /// request (ONEIOS_CAMERA_VENDOR_SET; TYPE i int32, b byte, l int64, f float; vendor tags only). None: none.
+    pub camera_vendor_set: Option<String>,
+    /// camera-zoom-style=android|samsung|samsung-client (2026-12-11, an A/B switch): how the camera helper gives the
+    /// zoom to the HAL: CONTROL_ZOOM_RATIO (android), or as Samsung's Camera app does (samsung: its zoom ratio tag, a lens
+    /// jump's target and ramp; samsung-client: and its session values). ONEIOS_CAMERA_ZOOM_STYLE; None: the environment's.
+    pub camera_zoom_style: Option<String>,
+    /// camera-lens-guard=0|NAME:CAP:MIN_FOCUS_M:LIGHT,... (2026-12-12, runtime-post23; empty as 0): the lenses the camera helper keeps out
+    /// of the HAL's ratio while the subject is nearer than they focus or the light too low for them
+    /// (ONEIOS_CAMERA_LENS_GUARD, onecamera::backend_hal::LensGuard; galaxy-s25-ultra's row: its 3x and 5x). 0: off, the
+    /// rollback. None: the environment's.
+    pub camera_lens_guard: Option<String>,
     /// start the task factory
     pub tasks: bool,
     /// uid of iOS task processes; None = xnuhost's own
@@ -965,6 +1084,9 @@ pub struct Config {
     pub setway_skip: bool,
     /// virtio_blk.rs: the Data store's flushes on a thread of their own, completed later (the guest driver asks): on
     pub blk_late_flush: bool,
+    /// virtio_blk.rs (2026-12-13): offer F_PARALLEL_READS, a read served with the device's lock let go, so reads of
+    /// several vCPUs overlap (the guest driver of kernel 0151 takes it): off by default
+    pub blk_parallel_reads: bool,
     /// perf.rs: seconds between two "perf:" reports; 0 = only at the stop and on SIGQUIT; None = perf's default (30)
     pub perf_log: Option<u32>,
     /// task.rs: microseconds a vCPU (spin-host) and an iOS thread (spin-task) spin for the other side of a hand-off
@@ -987,6 +1109,8 @@ pub struct Config {
     pub s26_cellular: bool,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
+    /// task.rs (default off): task_protect orders (0149) ride on the next release when no thread of the task runs
+    pub protect_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
     /// wifi-ring-wait, wifi-send-wait, wifi-buffers (1), wifi-joined-scan (cache): the Wi-Fi bridge
     pub wifi_ring_wait: bool,
@@ -1039,6 +1163,10 @@ pub struct Config {
     pub display_ack_send: bool,
     /// Experimental Vulkan copy for compatible native atomic DRM Takeover sessions.
     pub display_drm_gpu_blit: bool,
+    /// display-strips (2026-12-12): the display helper scans and copies each direct frame in 4 row strips (its
+    /// xhd::pool threads) and copies sustained full-screen motion without the per-tile hashes (OPTION_STRIPS). Off by
+    /// default; the galaxy-s25-ultra row sets it on (not booted when written). Rollback: display-strips=0.
+    pub display_strips: bool,
     /// display-present (ahb, 2026-11-25): the helper posts its frames in write-only AHardwareBuffers on a child of the
     /// layer (oneios-display xhd::present, ported from YumikoHayamato/OneiOS cdb297bbf: no CPU cache maintenance of the
     /// whole buffer at each lock and post); window: through the layer's window, as before
@@ -1046,12 +1174,56 @@ pub struct Config {
     /// decoder (auto), decoder-codecs (h264,hevc,vp9,av1; bits of oneencoder::proto::DECODER_CODECS): the video decoder
     pub decoder: Decoder,
     pub decoder_codecs: u32,
+    /// decoder-open-async (2026-12-13, default off): a decoder opens on the media device's opener thread, its STREAMON
+    /// answered at once (bridges/encoder media_device.rs; blob0's Instagram: the opens held vCPUs 20-33 ms each)
+    pub decoder_open_async: bool,
+    /// decoder-place-threads=0..8 (0, the default: one thread): a decoded picture's copy into the guest's CAPTURE buffer in
+    /// N strips on N threads of the decoder helper (rt-spam3; docs/hardware.md)
+    pub decoder_place_threads: u32,
+    /// decoder-capture-buffers=0..12 (0, the default: 4, as before; 1..3 count as 4): the CAPTURE buffers a decoder
+    /// session asks for, each at most a third of the media pool (bridges/encoder media_device.rs; docs/hardware.md)
+    pub decoder_capture_buffers: u32,
+    /// decoder-fallback (rt-dec2, 2026-12-13, default off): a decoder component whose drains end with frames fed and no
+    /// picture (dec1: c2.qti.av1 and c2.qti.avc low_latency) is left for its codec after 2 in a row, the platform's
+    /// software decoder last (bridges/encoder switches.rs; docs/hardware.md)
+    pub decoder_fallback: bool,
+    /// decoder-av1-td (rt-av1, 2026-12-13, default off): an AV1 frame with no temporal delimiter at its start (every MP4
+    /// sample: dec2's Instagram AV1) gets one (not needed: Qualcomm's refusals were two sequence headers, decoder-av1-seq).
+    /// bridges/encoder switches.rs, decoder.rs; docs/hardware.md
+    pub decoder_av1_td: bool,
+    /// decoder-av1-sizes (2026-12-13, default off): an AV1 frame's last OBU without its size field (allowed in MP4)
+    /// gets one, the low-overhead format Qualcomm's AV1 decoder parses. bridges/encoder switches.rs; docs/hardware.md
+    pub decoder_av1_sizes: bool,
+    /// decoder-dump (2026-12-13, default off): the first frames of each VP9 or AV1 decoder session, as the guest fed
+    /// them, saved as IVF files under /data/local/tmp/oneios/decdump (for `encctl decode FILE`). bridges/encoder
+    /// switches.rs, decode_ndk.rs; docs/hardware.md
+    pub decoder_dump: bool,
+    /// decoder-av1-seq (2026-12-13, default off; the galaxy-s25-ultra row: on): an AV1 frame with more than one sequence
+    /// header (the av1C's the guest puts first, then the stream's own) keeps only the last; Qualcomm's AV1 decoder
+    /// gives no picture for Instagram's frames otherwise. bridges/encoder switches.rs, decoder.rs; docs/hardware.md
+    pub decoder_av1_seq: bool,
     /// gpu-blob-entries=N (65532, 78c4b86; 16384 before): the most entries of a guest 3D blob the device takes
     pub gpu_blob_entries: u32,
+    /// gpu-blob-cache=N (0: off; at most 1024): freed guest blob imports drm2kgsl keeps for a blob over the same pages
+    /// (drm2kgsl patch 0019, docs/gpu.md 2.1 "0019")
+    pub gpu_blob_cache: u32,
+    /// gpu-blob-helpers=N (0: off; at most 8): a context's guest blobs made on N helper threads, the KGSL import outside
+    /// drm2kgsl's lock (drm2kgsl patch 0020, docs/gpu.md 2.1c)
+    pub gpu_blob_helpers: u32,
+    /// gpu-free-async (0: off): a freed GPU object's release (GPUOBJ_FREE, munmaps, its dma-buf's close) on drm2kgsl's release
+    /// thread, not under its front lock on the command lane (drm2kgsl patch 0021, docs/gpu.md 2.1d)
+    pub gpu_free_async: bool,
+    /// gpu-blob-share (0: off): a guest blob over exactly the pages of a live import (another context's: the render server
+    /// compositing an app's IOSurface) binds that import, no udmabuf and no GPUOBJ_IMPORT (drm2kgsl patch 0022, docs/gpu.md 2.1e)
+    pub gpu_blob_share: bool,
     /// gpu-down (governor): when the GPU level leaves the top
     pub gpu_down: GpuDown,
-    /// gpu-kgsl-ui-rb (0): keep render server and front app out of Android's UI ringbuffer (4-7)
-    pub gpu_kgsl_ui_rb: bool,
+    /// gpu-kgsl-ui-rb (0): 0 keeps the render server and the front app out of Android's UI ringbuffer (4-7, KGSL
+    /// priority 8); 1 puts both at 4; 2 (2026-12-13) the render server alone at 4, the front app at 8 (policy.rs)
+    pub gpu_kgsl_ui_rb: u8,
+    /// gpu-rings=N (1, 1-3): the submit-queue priorities drm2kgsl offers the guest (DRM2KGSL_PRIORITIES), each its own fence
+    /// ring; a queue that asks a higher one than its process's default runs at the front app's KGSL priority (patch 0016)
+    pub gpu_rings: u32,
     /// gpu-off-level (1): hold KGSL at its lowest level while iOS's display is off
     pub gpu_off_level: bool,
     /// gpu-anim-hold-ms (0, off): opt-in animation-window GPU residency floor in ms (0..=10000; also
@@ -1062,12 +1234,33 @@ pub struct Config {
     pub s26_gpu_refresh_budget: bool,
     pub s26_gpu_blob_prep: bool,
     /// Frame transfers outside the virtio-GPU core lock, scoped to a confirmed S25 Ultra model.
+    /// virtio_gpu.rs (2026-12-13, default off): with gpu-frame-offload=1, release fast_waiting while work_blob_flush
+    /// runs display copy/post outside core so slow_worker can submit app GPU work concurrently.
+    pub gpu_flush_yield: bool,
     pub gpu_frame_offload: bool,
     /// Paced task trimming under ordinary pressure, scoped to a confirmed S25 Ultra model.
     pub task_trim_pacing: bool,
+    /// timebase-inline (2026-12-11; on by default on a confirmed S25 Ultra since zm125, else off): with a scaled timebase (19.2 MHz into 24 MHz) and FEAT_ECV, the trap
+    /// stubs of mach_absolute_time and mach_continuous_time read the counter in place at page-in instead of trapping
+    /// to the stub's SIGSYS (xh_core::insn::abstime_fixup). Off: each call is a signal, as before.
+    pub timebase_inline: bool,
+    /// task-death-async (2026-12-13, default off): task.rs destroy returns once the kill is sent when none of the
+    /// task's threads is released; its slots stay taken (a zombie) until the factory reports the exit
+    pub task_death_async: bool,
     /// cpu-ui-hold-ms (0, off): keeps the clamp of the last interactive turn for this many milliseconds
     /// at idle entry under uclamp-rule=work.
     pub cpu_ui_hold_ms: u32,
+    /// thread-mask=pin|cluster (rt-trap2, 2026-12-13; pin, the default): with cluster, an iOS thread (and a task's
+    /// service thread) gets its vCPU's kind's whole mask, not the vCPU's one core, so a move between vCPUs of a kind is
+    /// no sched_setaffinity; the vCPU's own thread stays pinned. Not booted: off everywhere.
+    pub thread_mask_cluster: bool,
+    /// thread-uclamp-down-ms=N (rt-trap2; 0..1000, 0 the default: at once): an iOS thread's lower uclamp.min waits
+    /// until it has wanted it N ms (a raise or a ceiling change goes at once). Not booted: off everywhere.
+    pub thread_uclamp_down_ms: u32,
+    /// cpu-pin-escape-ms=N (0..1000; 0, off: the waits are only reported, from 40 ms): with cpu-pin, a vCPU whose
+    /// thread, or the iOS thread it runs, is runnable and has waited N ms for its one core leaves the core until 50 ms after the stall (500 ms at most)
+    /// (stall.rs: the other cores of its kind). The galaxy-s25-ultra row: 8.
+    pub cpu_pin_escape_ms: u32,
     /// frame-gap-probe (0, off): reports aggregate vCPU activity between consecutive flushes.
     /// Reads each started vCPU's schedstat at every flush when enabled.
     pub frame_gap_probe: bool,
@@ -1165,9 +1358,11 @@ use oneios_switches::identity;
 /// checked on the phone). The list is the switch catalog's (oneios-switches), which oneios-tool's `conf` checks with.
 pub use oneios_switches::TAKEOVER_STOPPABLE;
 
-/// takeover-stops=: default, none, or names of TAKEOVER_STOPPABLE separated by commas, each once.
+/// takeover-stops=: default, none, strip (the switch's default list and its strip list, oneios_switch.sh
+/// TAKEOVER_STRIP; no host row names it since zm100 and zm102), or names of TAKEOVER_STOPPABLE separated by commas,
+/// each once.
 fn takeover_stops_ok(value: &str) -> bool {
-    if value == "default" || value == "none" {
+    if value == "default" || value == "none" || value == "strip" {
         return true;
     }
     let names: Vec<&str> = value.split(',').collect();
@@ -1179,6 +1374,52 @@ fn takeover_stops_ok(value: &str) -> bool {
 /// the kernel, hosted 0088, makes a link of that name), so nothing else reaches the device tree or a path.
 fn camera_model_ok(value: &str) -> bool {
     (3..=15).contains(&value.len()) && value.ends_with("AP") && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// What [`camera_model_audio`] did for VirtualAudio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraModelAudio {
+    /// camera-model= is the default (ONEIOSV54AP, in no AVGestalt table): the webcam key is false everywhere.
+    Default,
+    /// oneios-avgestalt-audio=1 added: audiomxd gets liboneios-avgestalt.dylib (hosted 0135).
+    Shim,
+    /// the boot arguments name oneios-avgestalt-audio already (the owner's =0 or =1 is kept).
+    Given,
+    /// the host row's name taken back to the default, for the reason given (VirtualAudio would not start).
+    Reverted(&'static str),
+    /// a name the command line or the image set gives, kept without the shim, for the reason given: no sound.
+    NoShim(&'static str),
+}
+
+/// camera-model= and audiomxd (docs/hardware.md 7, "The webcam key in audiomxd"): a name in AVFCapture's AVGestalt
+/// table (V54AP) gives every camera client that model's features, and gives VirtualAudio, in audiomxd, the webcam key,
+/// whose subport has no DSP list here: no sound. Hosted 0135 inserts liboneios-avgestalt.dylib (the boot addon's
+/// addons/) into audiomxd when the boot arguments say oneios-avgestalt-audio=1, and the dylib answers that key false.
+/// With `kernel` (the collection has 0135's token) and `shim` (the addon has the dylib) the argument is added; without
+/// either, the host row's name goes back to [`CAMERA_MODEL`] (a phone row never stops the sound), and a name the owner
+/// gave is kept as asked.
+pub fn camera_model_audio(config: &mut Config, kernel: bool, shim: bool, size: usize) -> CameraModelAudio {
+    if config.camera_model == CAMERA_MODEL {
+        return CameraModelAudio::Default;
+    }
+    let missing = if !kernel {
+        "the kernel has no hosted 0135"
+    } else if !shim {
+        "the boot addon has no addons/liboneios-avgestalt.dylib"
+    } else if boot_arg_named(&config.boot_args, "oneios-avgestalt-audio") {
+        return CameraModelAudio::Given;
+    } else if append_arg(&mut config.boot_args, size, "oneios-avgestalt-audio=1").is_ok() {
+        return CameraModelAudio::Shim;
+    } else {
+        "no room in the boot arguments for oneios-avgestalt-audio=1"
+    };
+    if config.camera_model_device {
+        config.camera_model = CAMERA_MODEL.to_owned();
+        config.camera_model_device = false;
+        CameraModelAudio::Reverted(missing)
+    } else {
+        CameraModelAudio::NoShim(missing)
+    }
 }
 
 /// The device-identity profile's text keys (identity-serial, identity-mlb, identity-imei): "off" is unset (None, no
@@ -1368,10 +1609,17 @@ impl Config {
             ram_lock_expected: false,
             ram_session_reserve: RAM_SESSION_RESERVE,
             ram_unlock_below: RAM_UNLOCK_BELOW,
+            ram_relief_below: 0,
             ram_fit_on: true,
             ram_huge: true,
             ram_heap: false,
             ram_gpu_reserve: RAM_GPU_RESERVE,
+            host_provider_swap_max: 0,
+            xhmap: false,
+            xhmap_kernel: true,
+            ram_fit_rbin: false,
+            ram_rbin: 0,
+            host_tidy_line: String::new(),
             ram_pagetable_percent: RAM_PAGETABLE_PERCENT,
             ram_hold_percent: RAM_HOLD_PERCENT,
             ram_tasks: RAM_TASKS,
@@ -1412,6 +1660,8 @@ impl Config {
             takeover_stops: String::new(),
             s25_case_cpu_cap: false,
             takeover_reclaim: true,
+            takeover_hal_restart: true,
+            display_same: true,
             takeover_swappiness: None,
             host_info: false,
             touch_sleep: true,
@@ -1426,6 +1676,7 @@ impl Config {
             memory_class: MemoryClass::Off,
             brightness_hold_off: false,
             clocks_top_oneui: false,
+            clocks_top_hold: false,
             haptic_min_intensity: 0,
             vm_backend: VmBackend::Xnuhost,
             gunyah_mem_mib: 0,
@@ -1435,12 +1686,24 @@ impl Config {
             encoder: Encoder::Off,
             camera_vm: CameraVm::Hide,
             camera_model: CAMERA_MODEL.to_owned(),
+            camera_model_device: false,
+            camera_frame: None,
+            camera_still: None,
+            camera_second: None,
+            camera_provider_pageout: None,
+            camera_zoom_ramp: None,
+            camera_inflight: None,
+            camera_vendor_tags: None,
+            camera_zoom_style: None,
+            camera_lens_guard: None,
+            camera_vendor_set: None,
             tasks: true,
             task_uid: None,
             log_level: Level::Info,
             legacy_boot_args: false,
             setway_skip: true,
             blk_late_flush: true,
+            blk_parallel_reads: false,
             perf_log: None,
             spin_host: None,
             spin_task: None,
@@ -1452,6 +1715,7 @@ impl Config {
             native_cellular: None,
             s26_cellular: false,
             map_defer: true,
+            protect_defer: false,
             wifi_ring_wait: true,
             wifi_send_wait: true,
             wifi_buffers: true,
@@ -1473,18 +1737,38 @@ impl Config {
             display_present_ahb: true,
             display_ack_send: false,
             display_drm_gpu_blit: false,
+            display_strips: false,
             decoder: Decoder::Auto,
             decoder_codecs: oneencoder::switches::ALL_CODECS,
+            decoder_open_async: false,
+            decoder_place_threads: 0,
+            decoder_capture_buffers: 0,
+            decoder_fallback: false,
+            decoder_av1_td: false,
+            decoder_av1_sizes: false,
+            decoder_dump: false,
+            decoder_av1_seq: false,
             gpu_blob_entries: GPU_BLOB_ENTRIES,
+            gpu_blob_cache: 0,
+            gpu_blob_helpers: 0,
+            gpu_free_async: false,
+            gpu_blob_share: false,
             gpu_down: GpuDown::Governor,
-            gpu_kgsl_ui_rb: false,
+            gpu_kgsl_ui_rb: 0,
+            gpu_rings: 1,
             gpu_off_level: true,
             gpu_anim_hold_ms: 0,
             s26_gpu_refresh_budget: false,
             s26_gpu_blob_prep: false,
+            gpu_flush_yield: false,
             gpu_frame_offload: false,
             task_trim_pacing: false,
+            timebase_inline: false,
+            task_death_async: false,
             cpu_ui_hold_ms: 0,
+            cpu_pin_escape_ms: 0,
+            thread_mask_cluster: false,
+            thread_uclamp_down_ms: 0,
             frame_gap_probe: false,
             stop_loop: StopLoop::Wait,
             uclamp_rule: UclampRule::Work,
@@ -1515,6 +1799,7 @@ impl Config {
             motion_coalesce_candidate_host: false,
             motion_coalesce: false,
             s24_motion_coalesce: true,
+            sensors_batch_ms: 0,
             s25_plus_gpsd_loop_host: false,
             conf_warnings: Vec::new(),
         }
@@ -1606,14 +1891,24 @@ impl Config {
             "host-mem-log" => self.host_mem_log = number(value, 0, 86400)?,
             "usb-log" => self.usb_log = number(value, 0, 3600)?,
             "ram-giveback" => self.ram_giveback = flag(value)?,
+            "xhmap" => {
+                (self.xhmap, self.xhmap_kernel) = match value {
+                    "off" => (false, true),
+                    "auto" => (true, true),
+                    "tasks" => (true, false),
+                    _ => return Err(BadSetting.into()),
+                }
+            }
             "ram-ondemand" => self.ram_ondemand = flag(value)?,
             "ram-prefault" => self.ram_prefault = flag(value)?,
             "ram-lock" => self.ram_lock = flag(value)?,
             "ram-session-reserve" => self.ram_session_reserve = headroom_size(value)?,
+            "ram-fit-rbin" => self.ram_fit_rbin = flag(value)?,
             "ram-fit" => self.ram_fit_on = flag(value)?,
             "ram-huge" => self.ram_huge = flag(value)?,
             "ram-heap" => self.ram_heap = flag(value)?,
             "ram-gpu-reserve" => self.ram_gpu_reserve = headroom_size(value)?,
+            "host-provider-swap-max" => self.host_provider_swap_max = headroom_size(value)?,
             "ram-pagetable-percent" => self.ram_pagetable_percent = number(value, 0, 50)?,
             "ram-hold-percent" => self.ram_hold_percent = number(value, 0, 50)?,
             "ram-tasks" => self.ram_tasks = number(value, 0, 4096)?,
@@ -1626,6 +1921,7 @@ impl Config {
                 }
             }
             "ram-unlock-below" => self.ram_unlock_below = headroom_size(value)?,
+            "ram-relief-below" => self.ram_relief_below = headroom_size(value)?,
             "return-graceful-ms" => self.return_graceful_ms = number(value, 0, 120000)?,
             "ready-content-wait" => self.ready_content_wait = number(value, 0, 480)?,
             "width" => self.width = parse::atoi(value) as u32,
@@ -1675,6 +1971,8 @@ impl Config {
             "takeover-stops" => return Err(SetError::BadValue),
             "s25-case-cpu-cap" => self.s25_case_cpu_cap = flag(value)?,
             "takeover-reclaim" => self.takeover_reclaim = flag(value)?,
+            "takeover-hal-restart" => self.takeover_hal_restart = flag(value)?,
+            "display-same" => self.display_same = flag(value)?,
             "takeover-swappiness" if value == "keep" => self.takeover_swappiness = None,
             "takeover-swappiness" => self.takeover_swappiness = Some(number(value, 0, 200)?),
             "input-script" => self.input_script = text(value, 512)?,
@@ -1687,6 +1985,7 @@ impl Config {
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
             "s24-motion-coalesce" => self.s24_motion_coalesce = flag(value)?,
+            "sensors-batch-ms" => self.sensors_batch_ms = number(value, 0, 1000)?,
             "motion-coalesce" => self.motion_coalesce = flag(value)?,
             "sensors-light" => {
                 self.sensors_light = if value == "auto" { None } else { Some(number(value, 0, 7)?) };
@@ -1698,6 +1997,7 @@ impl Config {
             "memory-class" => self.memory_class = named(parse_memory_class(value))?,
             "brightness-hold-off" => self.brightness_hold_off = flag(value)?,
             "clocks-top" => self.clocks_top_oneui = named_bool(value, "hardware", "oneui")?,
+            "clocks-top-hold" => self.clocks_top_hold = flag(value)?,
             "haptic-min-intensity" => self.haptic_min_intensity = number(value, 0, 1000)?,
             "vm-backend" => self.vm_backend = named(VmBackend::parse(value))?,
             "gunyah-mem-mib" => self.gunyah_mem_mib = number(value, 0, 65536)?,
@@ -1709,6 +2009,36 @@ impl Config {
             "camera-model" => {
                 fmt_ok(camera_model_ok(value))?;
                 self.camera_model = value.to_owned();
+            }
+            "camera-frame" => {
+                fmt_ok(onecamera::meta::frame_limit_parse(value).is_some())?;
+                self.camera_frame = Some(value.trim().to_owned());
+            }
+            "camera-still" => self.camera_still = Some(flag(value)?),
+            "camera-second" => self.camera_second = Some(flag(value)?),
+            "camera-provider-pageout" => self.camera_provider_pageout = Some(number(value, 0, 3600)?),
+            "camera-zoom-ramp" => self.camera_zoom_ramp = Some(number(value, 0, 30)?),
+            "camera-inflight" => self.camera_inflight = Some(number(value, 0, 16)?),
+            "camera-vendor-tags" => {
+                fmt_ok(matches!(value.trim(), "lens" | "all"))?;
+                self.camera_vendor_tags = Some(value.trim().to_owned());
+            }
+            "camera-zoom-style" => {
+                fmt_ok(matches!(value.trim(), "android" | "samsung" | "samsung-client"))?;
+                self.camera_zoom_style = Some(value.trim().to_owned());
+            }
+            "camera-lens-guard" => {
+                let v = value.trim();
+                fmt_ok(
+                    v.is_empty()
+                        || v == "0"
+                        || (!onecamera::backend_hal::parse_guard_lenses(v).is_empty() && v.len() < 128),
+                )?;
+                self.camera_lens_guard = Some(v.to_owned());
+            }
+            "camera-vendor-set" => {
+                fmt_ok(onecamera::backend_hal::parse_vendor_sets(value).is_ok() && value.len() < 256)?;
+                self.camera_vendor_set = Some(value.trim().to_owned());
             }
             "bridges" => self.bridges = flag(value)?,
             "clusters" => {
@@ -1722,6 +2052,7 @@ impl Config {
             "legacy-boot-args" => self.legacy_boot_args = flag(value)?,
             "setway-skip" => self.setway_skip = flag(value)?,
             "blk-late-flush" => self.blk_late_flush = flag(value)?,
+            "blk-parallel-reads" => self.blk_parallel_reads = flag(value)?,
             "perf-log" => self.perf_log = Some(number(value, 0, 86400)?),
             "spin-host" => self.spin_host = Some(number(value, 0, 1000)?),
             "spin-task" => self.spin_task = Some(number(value, 0, 1000)?),
@@ -1739,6 +2070,7 @@ impl Config {
             "native-cellular" => self.native_cellular = Some(flag(value)?),
             "s26-cellular" => self.s26_cellular = flag(value)?,
             "map-defer" => self.map_defer = flag(value)?,
+            "protect-defer" => self.protect_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
             "wifi-buffers" => self.wifi_buffers = flag(value)?,
@@ -1785,6 +2117,7 @@ impl Config {
                 })?
             }
             "display-drm-gpu-blit" => self.display_drm_gpu_blit = flag(value)?,
+            "display-strips" => self.display_strips = flag(value)?,
             "display-ack" => {
                 self.display_ack_send = named(match value {
                     "send" => Some(true),
@@ -1794,16 +2127,35 @@ impl Config {
             }
             "decoder" => self.decoder = named(Decoder::parse(value))?,
             "decoder-codecs" => self.decoder_codecs = named(oneencoder::switches::parse_codecs(value))?,
+            "decoder-open-async" => self.decoder_open_async = flag(value)?,
+            "decoder-place-threads" => self.decoder_place_threads = number(value, 0, 8)?,
+            "decoder-capture-buffers" => self.decoder_capture_buffers = number(value, 0, 12)?,
+            "decoder-fallback" => self.decoder_fallback = flag(value)?,
+            "decoder-av1-td" => self.decoder_av1_td = flag(value)?,
+            "decoder-av1-sizes" => self.decoder_av1_sizes = flag(value)?,
+            "decoder-dump" => self.decoder_dump = flag(value)?,
+            "decoder-av1-seq" => self.decoder_av1_seq = flag(value)?,
             "gpu-blob-entries" => self.gpu_blob_entries = number(value, 16384, i64::from(GPU_BLOB_ENTRIES))?,
+            "gpu-blob-cache" => self.gpu_blob_cache = number(value, 0, 1024)?,
+            "gpu-blob-helpers" => self.gpu_blob_helpers = number(value, 0, 8)?,
+            "gpu-free-async" => self.gpu_free_async = flag(value)?,
+            "gpu-blob-share" => self.gpu_blob_share = flag(value)?,
             "gpu-down" => self.gpu_down = named(GpuDown::parse(value))?,
-            "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = flag(value)?,
+            "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = number(value, 0, 2)? as u8,
+            "gpu-rings" => self.gpu_rings = number(value, 1, 3)?,
             "gpu-off-level" => self.gpu_off_level = flag(value)?,
             "gpu-anim-hold-ms" => self.gpu_anim_hold_ms = number(value, 0, 10_000)?,
             "s26-gpu-refresh-budget" => self.s26_gpu_refresh_budget = flag(value)?,
             "s26-gpu-blob-prep" => self.s26_gpu_blob_prep = flag(value)?,
             "gpu-frame-offload" => self.gpu_frame_offload = flag(value)?,
+            "gpu-flush-yield" => self.gpu_flush_yield = flag(value)?,
             "task-trim-pacing" => self.task_trim_pacing = flag(value)?,
+            "timebase-inline" => self.timebase_inline = flag(value)?,
+            "task-death-async" => self.task_death_async = flag(value)?,
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms = number(value, 0, 10_000)?,
+            "cpu-pin-escape-ms" => self.cpu_pin_escape_ms = number(value, 0, 1000)?,
+            "thread-mask" => self.thread_mask_cluster = named_bool(value, "pin", "cluster")?,
+            "thread-uclamp-down-ms" => self.thread_uclamp_down_ms = number(value, 0, 1000)?,
             "frame-gap-probe" => self.frame_gap_probe = flag(value)?,
             "stop-loop" => self.stop_loop = named(StopLoop::parse(value))?,
             "uclamp-rule" => self.uclamp_rule = named(UclampRule::parse(value))?,
@@ -2043,12 +2395,14 @@ impl Config {
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
         take!(self, image, "s24-motion-coalesce", s24_motion_coalesce);
+        take!(self, image, "sensors-batch-ms", sensors_batch_ms);
         take!(self, image, "motion-coalesce", motion_coalesce);
         take!(self, image, "sensors-light", sensors_light);
         take!(self, image, "product-id", product_id);
         take!(self, image, "memory-class", memory_class);
         take!(self, image, "brightness-hold-off", brightness_hold_off);
         take!(self, image, "clocks-top", clocks_top_oneui);
+        take!(self, image, "clocks-top-hold", clocks_top_hold);
         take!(self, image, "haptic-min-intensity", haptic_min_intensity);
         take!(self, image, "vm-backend", vm_backend);
         take!(self, image, "gunyah-mem-mib", gunyah_mem_mib);
@@ -2060,6 +2414,16 @@ impl Config {
         take!(self, image, "encoder", encoder);
         take!(self, image, "camera-vm", camera_vm);
         take!(self, image, "camera-model", camera_model);
+        take!(self, image, "camera-frame", camera_frame);
+        take!(self, image, "camera-still", camera_still);
+        take!(self, image, "camera-second", camera_second);
+        take!(self, image, "camera-provider-pageout", camera_provider_pageout);
+        take!(self, image, "camera-zoom-ramp", camera_zoom_ramp);
+        take!(self, image, "camera-inflight", camera_inflight);
+        take!(self, image, "camera-vendor-tags", camera_vendor_tags);
+        take!(self, image, "camera-zoom-style", camera_zoom_style);
+        take!(self, image, "camera-lens-guard", camera_lens_guard);
+        take!(self, image, "camera-vendor-set", camera_vendor_set);
         // The device-identity profile (identity-*): the session config (`oneios-tool phone identity`) sets it.
         take!(self, image, "identity-serial", identity_serial);
         take!(self, image, "identity-mlb", identity_mlb);
@@ -2071,6 +2435,8 @@ impl Config {
         take!(self, image, "takeover-stops", takeover_stops);
         take!(self, image, "s25-case-cpu-cap", s25_case_cpu_cap);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
+        take!(self, image, "takeover-hal-restart", takeover_hal_restart);
+        take!(self, image, "display-same", display_same);
         take!(self, image, "takeover-swappiness", takeover_swappiness);
         // display= of the image set (image/xnuhost.conf or overlay/userland/xnuhost.conf): until 2026-11-27 it was
         // parsed into `image` and dropped, so display=drm in takeover left xnuhost on shm while the switch stopped
@@ -2166,12 +2532,14 @@ impl Config {
         }
         take!(self, image, "setway-skip", setway_skip);
         take!(self, image, "blk-late-flush", blk_late_flush);
+        take!(self, image, "blk-parallel-reads", blk_parallel_reads);
         take!(self, image, "perf-log", perf_log);
         take!(self, image, "spin-host", spin_host);
         take!(self, image, "gpu-level", gpu_level);
         take!(self, image, "gpu-priority", gpu_priority);
         take!(self, image, "spin-task", spin_task);
         take!(self, image, "map-defer", map_defer);
+        take!(self, image, "protect-defer", protect_defer);
         take!(self, image, "wifi-ring-wait", wifi_ring_wait);
         take!(self, image, "wifi-send-wait", wifi_send_wait);
         take!(self, image, "wifi-buffers", wifi_buffers);
@@ -2183,38 +2551,71 @@ impl Config {
         take!(self, image, "display-present", display_present_ahb);
         take!(self, image, "display-ack", display_ack_send);
         take!(self, image, "display-drm-gpu-blit", display_drm_gpu_blit);
+        take!(self, image, "display-strips", display_strips);
+        // display-strips: the host row's (galaxy-s25-ultra: on, 2026-12-12) unless the command line or image set says.
+        if !self.given("display-strips") && !image.given("display-strips") && device.given("display-strips") {
+            self.display_strips = device.display_strips;
+        }
         if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
             self.display_ack_send = device.display_ack_send;
         }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
+        take!(self, image, "decoder-open-async", decoder_open_async);
+        take!(self, image, "decoder-place-threads", decoder_place_threads);
+        take!(self, image, "decoder-capture-buffers", decoder_capture_buffers);
+        take!(self, image, "decoder-fallback", decoder_fallback);
+        take!(self, image, "decoder-av1-td", decoder_av1_td);
+        take!(self, image, "decoder-av1-sizes", decoder_av1_sizes);
+        take!(self, image, "decoder-dump", decoder_dump);
+        take!(self, image, "decoder-av1-seq", decoder_av1_seq);
+        // decoder-av1-seq: the host row's (galaxy-s25-ultra: on, 2026-12-13) unless the command line or image set says.
+        if !self.given("decoder-av1-seq") && !image.given("decoder-av1-seq") && device.given("decoder-av1-seq") {
+            self.decoder_av1_seq = device.decoder_av1_seq;
+        }
         take!(self, image, "astc", astc);
         take!(self, image, "gpu-blob-entries", gpu_blob_entries);
+        take!(self, image, "gpu-blob-cache", gpu_blob_cache);
+        take!(self, image, "gpu-blob-helpers", gpu_blob_helpers);
+        take!(self, image, "gpu-free-async", gpu_free_async);
+        take!(self, image, "gpu-blob-share", gpu_blob_share);
         take!(self, image, "gpu-down", gpu_down);
         take!(self, image, "gpu-kgsl-ui-rb", gpu_kgsl_ui_rb);
-        if takeover_mode && self.display == DisplayBackend::Drm {
-            if !self.given("gpu-kgsl-ui-rb") && !image.given("gpu-kgsl-ui-rb") && device.given("gpu-kgsl-ui-rb") {
-                self.gpu_kgsl_ui_rb = device.gpu_kgsl_ui_rb;
-            }
-            if !self.given("display-drm-gpu-blit")
-                && !image.given("display-drm-gpu-blit")
-                && device.given("display-drm-gpu-blit")
-            {
-                self.display_drm_gpu_blit = device.display_drm_gpu_blit;
-            }
+        take!(self, image, "gpu-rings", gpu_rings);
+        // gpu-kgsl-ui-rb: the host row's (galaxy-s25-ultra: 2 since 2026-12-13, the render server alone above the camera's
+        // work and the front app's, 1 from 2026-12-12;
+        // galaxy-s24-ultra: 1 only in a DRM Takeover, where its row gets it).
+        if !self.given("gpu-kgsl-ui-rb") && !image.given("gpu-kgsl-ui-rb") && device.given("gpu-kgsl-ui-rb") {
+            self.gpu_kgsl_ui_rb = device.gpu_kgsl_ui_rb;
+        }
+        if takeover_mode
+            && self.display == DisplayBackend::Drm
+            && !self.given("display-drm-gpu-blit")
+            && !image.given("display-drm-gpu-blit")
+            && device.given("display-drm-gpu-blit")
+        {
+            self.display_drm_gpu_blit = device.display_drm_gpu_blit;
         }
         take!(self, image, "gpu-off-level", gpu_off_level);
         take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
         take!(self, image, "s26-gpu-refresh-budget", s26_gpu_refresh_budget);
         take!(self, image, "s26-gpu-blob-prep", s26_gpu_blob_prep);
         take!(self, image, "gpu-frame-offload", gpu_frame_offload);
+        take!(self, image, "gpu-flush-yield", gpu_flush_yield);
         take!(self, image, "task-trim-pacing", task_trim_pacing);
+        take!(self, image, "timebase-inline", timebase_inline);
+        take!(self, image, "task-death-async", task_death_async);
         // These experiments are S25 Ultra only. A SoC/platform match (or a forced row with a different model)
         // cannot opt in another phone. Explicit zero wins, including from an existing configuration.
         self.gpu_frame_offload = device.gpu_frame_offload
             && ((!self.given("gpu-frame-offload") && !image.given("gpu-frame-offload")) || self.gpu_frame_offload);
         self.task_trim_pacing = device.task_trim_pacing
             && ((!self.given("task-trim-pacing") && !image.given("task-trim-pacing")) || self.task_trim_pacing);
+        // timebase-inline: on by default on a confirmed S25 Ultra (zm125); elsewhere off unless set (it checks ECV and
+        // the scale itself). An explicit 0 wins everywhere.
+        if !self.given("timebase-inline") && !image.given("timebase-inline") {
+            self.timebase_inline = device.timebase_inline;
+        }
         if !self.given("s26-gpu-refresh-budget") && !image.given("s26-gpu-refresh-budget") {
             self.s26_gpu_refresh_budget = device.s26_gpu_refresh_budget;
         }
@@ -2228,6 +2629,13 @@ impl Config {
         if !self.given("cpu-ui-hold-ms") && !image.given("cpu-ui-hold-ms") && device.given("cpu-ui-hold-ms") {
             self.cpu_ui_hold_ms = device.cpu_ui_hold_ms;
         }
+        // cpu-pin-escape-ms (2026-12-12): the stall watch's escape of the host row (galaxy-s25-ultra: 8).
+        take!(self, image, "cpu-pin-escape-ms", cpu_pin_escape_ms);
+        if !self.given("cpu-pin-escape-ms") && !image.given("cpu-pin-escape-ms") && device.given("cpu-pin-escape-ms") {
+            self.cpu_pin_escape_ms = device.cpu_pin_escape_ms;
+        }
+        take!(self, image, "thread-mask", thread_mask_cluster);
+        take!(self, image, "thread-uclamp-down-ms", thread_uclamp_down_ms);
         take!(self, image, "frame-gap-probe", frame_gap_probe);
         take!(self, image, "stop-loop", stop_loop);
         take!(self, image, "uclamp-rule", uclamp_rule);
@@ -2247,6 +2655,9 @@ impl Config {
         }
         if !self.given("clocks-top") && !image.given("clocks-top") && device.given("clocks-top") {
             self.clocks_top_oneui = device.clocks_top_oneui;
+        }
+        if !self.given("clocks-top-hold") && !image.given("clocks-top-hold") && device.given("clocks-top-hold") {
+            self.clocks_top_hold = device.clocks_top_hold;
         }
         take!(self, image, "timer-coalesce", timer_coalesce);
         take!(self, image, "non-pac-emu", non_pac_emu);
@@ -2356,6 +2767,19 @@ impl Config {
         if !self.given("encoder") && !image.given("encoder") && device.given("encoder") {
             self.encoder = device.encoder;
         }
+        // camera-model=: the command line's, else the image set's (the take above), else the host phone's
+        // (galaxy-s25-ultra: V54AP, 2026-12-10: the Camera app's rear cameras), which the session takes back to the
+        // default without hosted 0135 or the addon's shim (camera_model_audio, docs/hardware.md 7).
+        if !self.given("camera-model") && !image.given("camera-model") && device.given("camera-model") {
+            self.camera_model = device.camera_model.clone();
+            self.camera_model_device = true;
+        }
+        // takeover-stops=: the command line's, else the image set's (the take above), else the host phone's
+        // (galaxy-s25-ultra: strip, 2026-12-11). xnuhost only names it; the switch reads the same answer from
+        // --host-info (host_info_line) and does the stops.
+        if !self.given("takeover-stops") && !image.given("takeover-stops") && device.given("takeover-stops") {
+            self.takeover_stops = device.takeover_stops.clone();
+        }
         self.apply_device_wifi_gpu_level(&image, &device);
         // sensors-hz: the command line's, else the image set's (the take above), else the host phone's (the Xiaomi Mi A3:
         // 25, 2026-12-01). Each motion frame becomes an accelerometer, a gyroscope and a compass HID report that
@@ -2364,6 +2788,10 @@ impl Config {
         // Cortex-A73 with the display on. Rotation needs the orientation only, which the guest computes per frame.
         if !self.given("sensors-hz") && !image.given("sensors-hz") && device.given("sensors-hz") {
             self.sensors_hz = device.sensors_hz;
+        }
+        // sensors-batch-ms (2026-12-12): the motion sensors' batch period of the host row (galaxy-s25-ultra: 50).
+        if !self.given("sensors-batch-ms") && !image.given("sensors-batch-ms") && device.given("sensors-batch-ms") {
+            self.sensors_batch_ms = device.sensors_batch_ms;
         }
         match self.display_resolution {
             DisplayResolution::Auto => {
@@ -2436,6 +2864,18 @@ impl Config {
                 "boot-args-add does not fit beside the guest boot args ({} bytes at most)",
                 BOOT_ARGS_SIZE - 1
             )));
+        }
+        // camera-second= (2026-12-12) wins over the host row's oneios-camera-second=1 (galaxy-s25-ultra): its word goes
+        // in before the row's, which is then not added (the capture plug-in reads it; session/bridges.rs sets the
+        // device's ONEIOS_CAMERA_SECOND the same way). A boot-args-add that names it wins over both.
+        if let Some(on) = self.camera_second {
+            let word = if on { "oneios-camera-second=1" } else { "oneios-camera-second=0" };
+            if add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, word).is_err() {
+                return Err(ConfigError::new(format!(
+                    "camera-second: the boot arguments are full ({} bytes at most)",
+                    BOOT_ARGS_SIZE - 1
+                )));
+            }
         }
         if !device.boot_args_add.is_empty()
             && add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, &device.boot_args_add).is_err()
@@ -2593,6 +3033,13 @@ impl Config {
             self.ram_huge = false;
         }
         take!(self, image, "ram-unlock-below", ram_unlock_below);
+        if !self.given("ram-unlock-below") && !image.given("ram-unlock-below") && device.given("ram-unlock-below") {
+            self.ram_unlock_below = device.ram_unlock_below;
+        }
+        take!(self, image, "ram-relief-below", ram_relief_below);
+        if !self.given("ram-relief-below") && !image.given("ram-relief-below") && device.given("ram-relief-below") {
+            self.ram_relief_below = device.ram_relief_below;
+        }
         // A locked RAM always has its valve: under it the host may swap the guest again rather than reclaim every other
         // process's pages (the fork's watcher's, surfaceflinger's) on the way to its OOM killer. The way back must fit.
         if (self.ram_lock || self.ram_ondemand) && self.ram_unlock_below < RAM_UNLOCK_MIN {
@@ -2637,6 +3084,22 @@ impl Config {
         if !self.given("ram-gpu-reserve") && !image.given("ram-gpu-reserve") && device.given("ram-gpu-reserve") {
             self.ram_gpu_reserve = device.ram_gpu_reserve;
         }
+        take!(self, image, "xhmap", xhmap);
+        take!(self, image, "xhmap", xhmap_kernel);
+        if !self.given("xhmap") && !image.given("xhmap") && device.given("xhmap") {
+            (self.xhmap, self.xhmap_kernel) = (device.xhmap, device.xhmap_kernel);
+        }
+        take!(self, image, "host-provider-swap-max", host_provider_swap_max);
+        if !self.given("host-provider-swap-max")
+            && !image.given("host-provider-swap-max")
+            && device.given("host-provider-swap-max")
+        {
+            self.host_provider_swap_max = device.host_provider_swap_max;
+        }
+        take!(self, image, "ram-fit-rbin", ram_fit_rbin);
+        if !self.given("ram-fit-rbin") && !image.given("ram-fit-rbin") && device.given("ram-fit-rbin") {
+            self.ram_fit_rbin = device.ram_fit_rbin;
+        }
         take!(self, image, "ram-pagetable-percent", ram_pagetable_percent);
         take!(self, image, "ram-hold-percent", ram_hold_percent);
         take!(self, image, "ram-tasks", ram_tasks);
@@ -2673,7 +3136,14 @@ impl Config {
         // session needs outside the guest at its peak (2026-11-23): what holding the RAM costs (a share of it), the iOS
         // tasks' page tables and kernel memory (per task), KGSL's own memory, and the headroom the host keeps. With the RAM locked the host can neither swap nor reclaim it, so this is the bound; the page
         // cache MemAvailable counts is taken (the host reclaims cache, never the locked RAM).
+        // A camera provider that kept every session's memory (host-provider-swap-max): restarted first, so MemAvailable
+        // below counts what it held. Only where the setting is on and the host is this phone (the real /proc/meminfo).
+        if self.host_provider_swap_max > 0 && self.ram_meminfo == "/proc/meminfo" {
+            self.host_tidy_line =
+                crate::hostmem::restart_swollen_providers(self.host_provider_swap_max).unwrap_or_default();
+        }
         let known = meminfo(&self.ram_meminfo);
+        self.ram_rbin = if self.ram_fit_rbin { rbin_bytes(&self.ram_meminfo) } else { 0 };
         let (total, available) = known.unwrap_or((0, 0));
         self.ram_fit = if known.is_some() { ram_fit(available, &self.fit_terms()) } else { 0 };
         self.ram_fit_available = available;
@@ -2722,7 +3192,8 @@ impl Config {
             return None;
         }
         let (total, available) = meminfo(&self.ram_meminfo)?;
-        let new_fit = ram_fit(available, &self.fit_terms());
+        let rbin = if self.ram_fit_rbin { rbin_bytes(&self.ram_meminfo) } else { 0 };
+        let new_fit = ram_fit(available, &FitTerms { carveout: rbin, ..self.fit_terms() });
         let fit = if self.ram_fit_on { Some(new_fit) } else { None };
         let (new_ram, new_bound) = ram_fit_auto(total, self.ram_percent, self.ram_host_floor, fit);
         if new_ram <= self.ram_bytes || new_ram & 0x1fffff != 0 || !(STEP_256M..=RAM_MAX).contains(&new_ram) {
@@ -2735,6 +3206,7 @@ impl Config {
         self.ram_auto_available = available;
         self.ram_auto_bound = new_bound;
         self.ram_fit = new_fit;
+        self.ram_rbin = rbin;
         self.ram_fit_available = available;
         self.ram_lock_fit = if self.ram_lock_expected { new_fit & !(STEP_256M - 1) } else { 0 };
         Some((old_available, available, old_ram, new_ram))
@@ -2801,6 +3273,8 @@ impl Config {
         {
             device.gpu_frame_offload = true;
             device.task_trim_pacing = true;
+            // timebase-inline (2026-12-11): zm125 booted it here (ECV yes, 0 traps a minute, 6 stubs in place).
+            device.timebase_inline = true;
         }
         self.confirmed_s24_ultra_b = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
         self.native_touch_wake_host = native_touch_wake_host(entry, &facts);
@@ -2878,6 +3352,13 @@ impl Config {
                 } else {
                     e.config.contains(&"clocks-top=oneui")
                 };
+                // takeover-stops (the switch reads it here when no xnuhost.conf names it, 2026-12-11): the command line's
+                // or the conf files', else the row's (galaxy-s25-ultra: strip), else nothing (the switch's default).
+                let stops = if self.given("takeover-stops") {
+                    self.takeover_stops.clone()
+                } else {
+                    e.config.iter().find_map(|c| c.strip_prefix("takeover-stops=")).unwrap_or("").to_owned()
+                };
                 // Older switch scripts ignore this token and keep their old
                 // backend. Only the matching new wrapper can opt into DRM here:
                 // it must arrange SurfaceFlinger/composer handoff before launch.
@@ -2890,10 +3371,11 @@ impl Config {
                     ""
                 };
                 format!(
-                    "host-info: device={} takeover={}{}{takeover_display} ({why})",
+                    "host-info: device={} takeover={}{}{}{takeover_display} ({why})",
                     e.name,
                     if e.takeover { "yes" } else { "no" },
-                    if oneui { " clocks-top=oneui" } else { "" }
+                    if oneui { " clocks-top=oneui" } else { "" },
+                    if stops.is_empty() { String::new() } else { format!(" takeover-stops={stops}") }
                 )
             }
             None => format!("host-info: device=none takeover=no ({why}; read: {})", bhw::host_describe(&facts)),
@@ -3001,11 +3483,14 @@ impl Config {
             | "thermal-cap-uclamp-max"
             | "display-ack"
             | "display-drm-gpu-blit"
+            | "display-strips"
+            | "decoder-av1-seq"
             | "gpu-kgsl-ui-rb"
             | "gpu-anim-hold-ms"
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
+            | "cpu-pin-escape-ms"
             | "pen"
             | "encoder"
             | "session-mode"
@@ -3016,16 +3501,23 @@ impl Config {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "ram-relief-below"
+            | "ram-unlock-below"
+            | "ram-fit-rbin"
             | "ram-heap"
             | "ios16-serial"
             | "sensors-hz"
+            | "sensors-batch-ms"
             | "memory-class"
             | "brightness-hold-off"
             | "clocks-top"
+            | "clocks-top-hold"
             | "task-trim-idle"
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "camera-model"
+            | "takeover-stops"
             | "s26-cellular" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
@@ -3153,11 +3645,14 @@ fn device_key(key: &str) -> bool {
             | "thermal-cap-uclamp-max"
             | "display-ack"
             | "display-drm-gpu-blit"
+            | "display-strips"
+            | "decoder-av1-seq"
             | "gpu-kgsl-ui-rb"
             | "gpu-anim-hold-ms"
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
+            | "cpu-pin-escape-ms"
             | "hz"
             | "width"
             | "height"
@@ -3171,19 +3666,28 @@ fn device_key(key: &str) -> bool {
             | "wifi"
             | "gpu-level"
             | "ram-gpu-reserve"
+            | "host-provider-swap-max"
+            | "xhmap"
             | "ram-tasks"
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "ram-relief-below"
+            | "ram-unlock-below"
+            | "ram-fit-rbin"
             | "ram-heap"
             | "sensors-hz"
+            | "sensors-batch-ms"
             | "memory-class"
             | "brightness-hold-off"
             | "clocks-top"
+            | "clocks-top-hold"
             | "task-trim-idle"
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "camera-model"
+            | "takeover-stops"
             | "s26-cellular"
     ) || key.starts_with("hw-backend")
 }
@@ -3768,13 +4272,16 @@ pub struct FitTerms {
     /// ram-hold-percent and ram-pagetable-percent: what scales with the guest's size, % of it
     pub hold_percent: u32,
     pub pagetable_percent: u32,
+    /// ram-fit-rbin: Samsung's Rbin region as MemAvailable counts it (RbinFree + RbinCached), which the camera takes
+    /// and the guest's RAM cannot use; 0 without it
+    pub carveout: u64,
 }
 
 impl FitTerms {
     /// What does not scale with the guest's size: the headroom, the GPU's and the tasks' (each term < 1 TiB, at most
     /// 4096 tasks: no overflow).
     pub fn fixed(&self) -> u64 {
-        self.reserve + self.gpu + self.tasks_bytes()
+        self.reserve + self.gpu + self.tasks_bytes() + self.carveout
     }
 
     /// The tasks' term: `awake` of them (at most all) at task_cost, the others trimmed at idle_cost.
@@ -3792,7 +4299,7 @@ impl FitTerms {
     /// guest, its share, the tasks and the GPU (the headroom is what this must stay above); negative when it does not
     /// fit at all.
     pub fn left_at_peak(&self, available: u64, ram: u64) -> i64 {
-        let need = ram + ram * self.percent() / 100 + self.gpu + self.tasks_bytes();
+        let need = ram + ram * self.percent() / 100 + self.gpu + self.tasks_bytes() + self.carveout;
         available as i64 - need as i64
     }
 }
@@ -3847,6 +4354,12 @@ impl Config {
             "takeover-reclaim" => on(self.takeover_reclaim),
             "takeover-swappiness" => self.takeover_swappiness.map_or("keep".to_string(), |n| n.to_string()),
             "task-trim" => on(self.task_trim),
+            "xhmap" => (match (self.xhmap, self.xhmap_kernel) {
+                (false, _) => "off",
+                (true, true) => "auto",
+                (true, false) => "tasks",
+            })
+            .to_string(),
             "timer-coalesce" => on(self.timer_coalesce),
             "non-pac-emu" => self.non_pac_emu.as_str().to_string(),
             "ram-fit-terms" => (if self.ram_fit_terms_old { "old" } else { "tasks" }).to_string(),
@@ -3856,10 +4369,19 @@ impl Config {
             "s26-gpu-refresh-budget" => on(self.s26_gpu_refresh_budget),
             "s26-gpu-blob-prep" => on(self.s26_gpu_blob_prep),
             "gpu-frame-offload" => on(self.gpu_frame_offload),
+            "gpu-flush-yield" => on(self.gpu_flush_yield),
             "task-trim-pacing" => on(self.task_trim_pacing),
-            "gpu-kgsl-ui-rb" => on(self.gpu_kgsl_ui_rb),
+            "timebase-inline" => on(self.timebase_inline),
+            "task-death-async" => on(self.task_death_async),
+            "protect-defer" => on(self.protect_defer),
+            "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb.to_string(),
+            "gpu-rings" => self.gpu_rings.to_string(),
             "gpu-off-level" => on(self.gpu_off_level),
             "gpu-blob-entries" => self.gpu_blob_entries.to_string(),
+            "gpu-blob-cache" => self.gpu_blob_cache.to_string(),
+            "gpu-blob-helpers" => self.gpu_blob_helpers.to_string(),
+            "gpu-free-async" => on(self.gpu_free_async),
+            "gpu-blob-share" => on(self.gpu_blob_share),
             "wifi-ring-wait" => on(self.wifi_ring_wait),
             "wifi-send-wait" => on(self.wifi_send_wait),
             "wifi-buffers" => on(self.wifi_buffers),
@@ -3870,14 +4392,24 @@ impl Config {
             "display-hz" => self.display_hz.as_str().to_string(),
             "display-post" => (if self.display_post_serial { "serial" } else { "apart" }).to_string(),
             "display-drm-gpu-blit" => on(self.display_drm_gpu_blit),
+            "display-strips" => on(self.display_strips),
             "display-ack" => (if self.display_ack_send { "send" } else { "done" }).to_string(),
             "display-present" => (if self.display_present_ahb { "ahb" } else { "window" }).to_string(),
             "decoder" => self.decoder.as_str().to_string(),
             "decoder-codecs" => oneencoder::switches::codecs_text(self.decoder_codecs),
+            "decoder-open-async" => on(self.decoder_open_async),
+            "decoder-place-threads" => self.decoder_place_threads.to_string(),
+            "decoder-capture-buffers" => self.decoder_capture_buffers.to_string(),
+            "decoder-fallback" => on(self.decoder_fallback),
+            "decoder-av1-td" => on(self.decoder_av1_td),
+            "decoder-av1-sizes" => on(self.decoder_av1_sizes),
+            "decoder-dump" => on(self.decoder_dump),
+            "decoder-av1-seq" => on(self.decoder_av1_seq),
             "astc" => on(self.astc),
             // sensors-als (2026-11-25): the sensor hub; the guest switches xnuhost adds are boot-args (the catalog's)
             "sensors" => self.sensors.as_str().to_string(),
             "sensors-hz" => self.sensors_hz.to_string(),
+            "sensors-batch-ms" => self.sensors_batch_ms.to_string(),
             "sensors-light" => self.sensors_light.map_or("auto".to_string(), |n| n.to_string()),
             "product-id" => (if self.product_id { "auto" } else { "off" }).to_string(),
             "memory-class" => match self.memory_class {
@@ -3887,8 +4419,12 @@ impl Config {
             },
             "brightness-hold-off" => on(self.brightness_hold_off),
             "clocks-top" => (if self.clocks_top_oneui { "oneui" } else { "hardware" }).to_string(),
+            "clocks-top-hold" => on(self.clocks_top_hold),
             "haptic-min-intensity" => self.haptic_min_intensity.to_string(),
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms.to_string(),
+            "cpu-pin-escape-ms" => self.cpu_pin_escape_ms.to_string(),
+            "thread-mask" => (if self.thread_mask_cluster { "cluster" } else { "pin" }).to_string(),
+            "thread-uclamp-down-ms" => self.thread_uclamp_down_ms.to_string(),
             "frame-gap-probe" => on(self.frame_gap_probe),
             "vm-backend" => self.vm_backend.as_str().to_string(),
             "gunyah-mem-mib" => self.gunyah_mem_mib.to_string(),
@@ -3949,6 +4485,7 @@ impl Config {
             idle_cost: self.ram_task_idle_cost,
             hold_percent: self.ram_hold_percent,
             pagetable_percent: self.ram_pagetable_percent,
+            carveout: self.ram_rbin,
         }
     }
 }
@@ -4160,6 +4697,14 @@ pub fn swap_note(swapped: u64, next: &mut u64) -> bool {
     // Said once over 64 MiB, then again at each further 256 MiB: the next level is the first one at or above it.
     *next = SWAP_NOTE_FIRST + (swapped - SWAP_NOTE_FIRST).div_ceil(SWAP_NOTE_STEP) * SWAP_NOTE_STEP;
     true
+}
+
+/// Samsung's Rbin region as MemAvailable counts it: RbinFree + RbinCached of a /proc/meminfo file, bytes (0 without
+/// them). The phone, zm97/zm99/zm104 (2026-12-11): MemAvailable = MemFree + page cache + reclaimable slab - the
+/// reserves + RbinFree + RbinCached to within 20-90 MiB; the guest's shmem never lands in Rbin (only clean page cache
+/// and the vendor's camera heap use it), and at every camera session's lowest RbinAlloced was 382-394 of 400 MiB.
+pub fn rbin_bytes(path: impl AsRef<Path>) -> u64 {
+    proc_values(path, &["RbinFree", "RbinCached"]).iter().flatten().sum()
 }
 
 /// xh_meminfo: MemTotal and MemAvailable of a /proc/meminfo file, in bytes; None when the file has not both (or a

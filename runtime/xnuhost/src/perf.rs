@@ -97,6 +97,39 @@ impl Hist {
         self.max_ns
     }
 
+    /// What was added since `then` (an earlier snapshot of the same histogram): the counts, the sum and the buckets;
+    /// the maximum is the top of the highest bucket that grew (never above the histogram's own maximum), so it is good
+    /// to a bucket's width (19%).
+    pub fn since(&self, then: &Hist) -> Hist {
+        let mut d = Hist {
+            n: self.n.saturating_sub(then.n),
+            sum_ns: self.sum_ns.saturating_sub(then.sum_ns),
+            ..Hist::default()
+        };
+        for (b, (now, was)) in self.b.iter().zip(&then.b).enumerate() {
+            d.b[b] = now.saturating_sub(*was);
+            if d.b[b] != 0 {
+                d.max_ns = bucket_top(b).min(self.max_ns);
+            }
+        }
+        d
+    }
+
+    /// Adds another histogram's samples.
+    pub fn merge(&mut self, o: &Hist) {
+        self.n += o.n;
+        self.sum_ns += o.sum_ns;
+        self.max_ns = self.max_ns.max(o.max_ns);
+        for (b, n) in self.b.iter_mut().zip(&o.b) {
+            *b += n;
+        }
+    }
+
+    /// The samples in the buckets above `ns`'s (longer than about `ns`).
+    pub fn over(&self, ns: u64) -> u64 {
+        self.b[(bucket_of(ns) + 1).min(HIST_BUCKETS)..].iter().sum()
+    }
+
     /// Adds now - then (then: None for since the start); the maximum is since the start.
     fn add_delta(&mut self, now: &Hist, then: Option<&Hist>) {
         let then = then.map_or((0, 0), |t| (t.n, t.sum_ns));
@@ -116,7 +149,7 @@ pub struct LiveHist {
 }
 
 impl LiveHist {
-    const fn new() -> LiveHist {
+    pub(crate) const fn new() -> LiveHist {
         LiveHist {
             n: Counter::new(),
             sum_ns: Counter::new(),
@@ -135,7 +168,7 @@ impl LiveHist {
         self.b[bucket_of(ns)].add(1);
     }
 
-    fn snapshot(&self) -> Hist {
+    pub(crate) fn snapshot(&self) -> Hist {
         Hist {
             n: self.n.get(),
             sum_ns: self.sum_ns.get(),
@@ -169,8 +202,15 @@ pub enum Step {
     /// a running thread was signalled (the vCPU's interrupt line rose; by the raiser itself since 2026-11-23,
     /// task::kick, else by the vCPU) -> the vCPU has the thread's trap
     Kick,
+    /// rt-trap1 (2026-12-13): one stay's host cost, the kernel's work and the iOS thread's own run taken out: the host's
+    /// work before the release (placement, uclamp, the queue), the hand-off down and the hand-off up of the trap that
+    /// ended it (signal delivery to the stub's handler not included)
+    Trip,
+    /// the sched_setaffinity (placement hook) and sched_setattr (an iOS thread's uclamp) calls a release made
+    PlaceCall,
+    UclampCall,
 }
-pub const STEPS: usize = 12;
+pub const STEPS: usize = 15;
 const STEP_NAMES: [&str; STEPS] = [
     "up (trap->vCPU)",
     "down (vCPU->task)",
@@ -184,6 +224,9 @@ const STEP_NAMES: [&str; STEPS] = [
     "order: clone",
     "maps by release",
     "kick",
+    "trip (prep+down+up)",
+    "setaffinity call",
+    "uclamp call",
 ];
 
 /// The counts a vCPU keeps.
@@ -201,6 +244,9 @@ pub enum Count {
     /// task_unmap calls queued (no thread of the task ran) / sent as an order
     UnmapsDeferred,
     UnmapsOrdered,
+    /// task_protect calls queued (protect-defer=1, no thread of the task ran) / sent as an order
+    ProtectsDeferred,
+    ProtectsOrdered,
     /// the kernel's timer_set calls; those that reached timer_settime
     TimerSets,
     TimerCalls,
@@ -236,8 +282,10 @@ pub enum Count {
     /// armed the host timer for it (cpu::timer_signal)
     TimerKept,
     TimerRearms,
+    /// thread-uclamp-down-ms (rt-trap2): releases that left a thread's higher clamp in place (a lowering waiting)
+    UclampDeferred,
 }
-const COUNTS: usize = 28;
+const COUNTS: usize = Count::UclampDeferred as usize + 1;
 
 /// `xh_perf`: a vCPU's histograms and counts, and thread_run's bookkeeping between two calls.
 #[derive(Debug)]
@@ -459,10 +507,15 @@ pub fn log(since_start: bool) {
     let [sys, fault, irq, other] = kinds;
     let traps: u64 = kinds.iter().sum();
     use Count::*;
+    let protects = if sum.count(ProtectsDeferred) != 0 || sum.count(ProtectsOrdered) != 0 {
+        format!("; task_protect {} queued, {} ordered", sum.count(ProtectsDeferred), sum.count(ProtectsOrdered))
+    } else {
+        String::new()
+    };
     logi!(
         "perf: {:.1} s{}: {} task traps ({:.0}/s): syscall {}, fault {}, interrupt {}, other {}; futex sleeps: vCPU {}, \
          iOS thread {} (of {} hand-offs each way); futex wakes {} + {}; task_map {} carried by a release, {} ordered; \
-         task_unmap {} queued, {} ordered; timer_set {} ({} to the host timer, {} kept it; {} early signals armed it again)",
+         task_unmap {} queued, {} ordered{}; timer_set {} ({} to the host timer, {} kept it; {} early signals armed it again)",
         seconds,
         if since_start { " since the start" } else { "" },
         traps,
@@ -480,6 +533,7 @@ pub fn log(since_start: bool) {
         sum.count(MapsOrdered),
         sum.count(UnmapsDeferred),
         sum.count(UnmapsOrdered),
+        protects,
         sum.count(TimerSets),
         sum.count(TimerCalls),
         sum.count(TimerKept),
@@ -509,6 +563,8 @@ pub fn log(since_start: bool) {
         sum.count(PlacesAcross),
         ticks_ns(sum.count(PrepTicks)) as f64 / releases as f64 / 1000.0
     );
+    // 2026-12-11: what the kernel pmap's own entries cost on the host, under the guest's global TLB lock (mem.rs).
+    logi!("{}", crate::mem::kernel_maps_line(since_start));
     for (name, h) in STEP_NAMES.iter().zip(&sum.h) {
         hist_line(name, h);
     }
@@ -571,8 +627,91 @@ pub fn log(since_start: bool) {
     }
 }
 
+/// rt-trap1 (2026-12-13): the 10 s trip line's sums at its previous line (all vCPUs), and when.
+struct TripLine {
+    at: u64,
+    h: [Hist; 5],
+    prep_ticks: u64,
+    deferred: u64,
+    frames: u64,
+}
+
+static TRIP_LINE: Mutex<Option<TripLine>> = Mutex::new(None);
+
+/// The steps of the trip line, in its order.
+const TRIP_STEPS: [Step; 5] = [Step::Trip, Step::Up, Step::Down, Step::PlaceCall, Step::UclampCall];
+
+/// `perf: 10 s trip: ...`: one stay's host cost (prep + down + up, [`Step::Trip`]) as p50/p95/p99 and its parts, and
+/// the placement and uclamp system calls the releases made, from the deltas `d` (TRIP_STEPS' order) and the prep
+/// ticks' sum in ns.
+fn trip_text(seconds: f64, d: &[Hist; 5], prep_ns: u64, deferred: u64, cluster: bool, down_ms: u32) -> String {
+    let us = |ns: u64| ns as f64 / 1000.0;
+    let mean = |h: &Hist| if h.n == 0 { 0.0 } else { h.sum_ns as f64 / h.n as f64 / 1000.0 };
+    let [trip, up, down, place, uclamp] = d;
+    format!(
+        "perf: {seconds:.0} s trip: n {}, p50 {:.2}, p95 {:.2}, p99 {:.2} us (prep mean {:.2}, down p50 {:.2}, up p50 \
+         {:.2} us); setaffinity {} calls, mean {:.2} us, p95 {:.2} us; uclamp {} calls, mean {:.2} us, p95 {:.2} us; \
+         uclamp lowerings held back {deferred} (thread-uclamp-down-ms={down_ms}); thread masks: {}",
+        trip.n,
+        us(trip.quantile(0.5)),
+        us(trip.quantile(0.95)),
+        us(trip.quantile(0.99)),
+        if down.n == 0 { 0.0 } else { prep_ns as f64 / down.n as f64 / 1000.0 },
+        us(down.quantile(0.5)),
+        us(up.quantile(0.5)),
+        place.n,
+        mean(place),
+        us(place.quantile(0.95)),
+        uclamp.n,
+        mean(uclamp),
+        us(uclamp.quantile(0.95)),
+        if cluster { "cluster" } else { "pin" },
+    )
+}
+
+/// The trip line every 10 s (the main loop's tick): a few histograms per vCPU summed, nothing on the trap path.
+fn trip_tick() {
+    let now = cpu::counter();
+    let mut guard = TRIP_LINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = guard.as_ref() {
+        if ticks_ns(now - last.at) < 10_000_000_000 {
+            return;
+        }
+    }
+    let mut h: [Hist; 5] = Default::default();
+    let mut prep_ticks = 0u64;
+    let mut deferred = 0u64;
+    let frames = crate::frame_path::FLUSHES.load(Relaxed);
+    for v in cpu::vcpus() {
+        for (sum, s) in h.iter_mut().zip(TRIP_STEPS) {
+            sum.merge(&v.perf.h[s as usize].snapshot());
+        }
+        prep_ticks += v.perf.get(Count::PrepTicks);
+        deferred += v.perf.get(Count::UclampDeferred);
+    }
+    if let Some(last) = guard.as_ref() {
+        let d: [Hist; 5] = std::array::from_fn(|i| h[i].since(&last.h[i]));
+        if d[0].n != 0 {
+            let seconds = ticks_ns(now - last.at) as f64 / 1e9;
+            logi!(
+                "{}",
+                trip_text(
+                    seconds,
+                    &d,
+                    ticks_ns(prep_ticks.saturating_sub(last.prep_ticks)),
+                    deferred.saturating_sub(last.deferred),
+                    cpu::THREAD_MASK_CLUSTER.load(Relaxed),
+                    crate::task::UCLAMP_DOWN_MS.load(Relaxed),
+                )
+            );
+            crate::task::by_task_tick(seconds, frames.saturating_sub(last.frames));
+        }
+    }
+    *guard = Some(TripLine { at: now, h, prep_ticks, deferred, frames });
+}
 /// Main loop: a report every perf-log seconds.
 pub fn tick() {
+    trip_tick();
     let due = {
         let g = reporter();
         let Some(r) = g.as_ref() else { return };
@@ -586,6 +725,30 @@ pub fn tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trip_line_text() {
+        let mut d: [Hist; 5] = Default::default();
+        for ns in [8_000u64, 9_000, 10_000, 12_000, 40_000] {
+            d[0].add(ns);
+        }
+        d[1].add(5_000);
+        d[2].add(3_000);
+        d[2].add(3_000);
+        d[3].add(6_000);
+        d[4].add(4_000);
+        let text = trip_text(10.0, &d, 7_000, 12, true, 20);
+        assert!(text.starts_with("perf: 10 s trip: n 5, p50 "), "{text}");
+        assert!(text.contains("(prep mean 3.50, down p50 3.00, up p50 5.00 us)"), "{text}");
+        assert!(text.contains("setaffinity 1 calls, mean 6.00 us"), "{text}");
+        assert!(text.contains("uclamp 1 calls, mean 4.00 us"), "{text}");
+        assert!(
+            text.ends_with("uclamp lowerings held back 12 (thread-uclamp-down-ms=20); thread masks: cluster"),
+            "{text}"
+        );
+        let empty: [Hist; 5] = Default::default();
+        assert!(trip_text(10.0, &empty, 0, 0, false, 0).contains("n 0, p50 0.00"));
+    }
 
     #[test]
     fn hist() {
@@ -615,6 +778,19 @@ mod tests {
         let mut plain = Hist::default();
         [3, 900, 5000, 1 << 40].into_iter().for_each(|ns| plain.add(ns));
         assert_eq!(live.snapshot(), plain);
+        // since: what a second snapshot added; over: the buckets above a time; merge
+        let then = live.snapshot();
+        for ns in [100_000, 3_000_000, 3_100_000, 80_000_000] {
+            live.add(ns);
+        }
+        let d = live.snapshot().since(&then);
+        assert!(d.n == 4 && d.sum_ns == 86_200_000, "{d:?}");
+        assert!((80_000_000..=80_000_000 * 5 / 4).contains(&d.max_ns), "{}", d.max_ns);
+        assert_eq!((d.over(1_000_000), d.over(10_000_000), d.over(100_000_000)), (3, 1, 0));
+        let mut sum = Hist::default();
+        sum.merge(&d);
+        sum.merge(&d);
+        assert!(sum.n == 8 && sum.over(1_000_000) == 6 && sum.max_ns == d.max_ns);
     }
 
     #[test]

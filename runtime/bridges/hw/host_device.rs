@@ -76,7 +76,8 @@ const NONE: &[&str] = &[];
 // The one place that says what differs per host phone. Rules (docs/hardware.md, "The host device"):
 //   - an entry holds only settings that already exist as options: an xnuhost setting that the config merges as a device
 //     default (gpu, panel-fallback, hz, width/height/scale (one frame), return-graceful-ms, astc, pen, encoder,
-//     session-mode, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), or
+//     session-mode, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, ram-fit-rbin, host-provider-swap-max,
+//     hw-backend*), or
 //     an environment variable a bridge reads;
 //   - the home device (the S24 Ultra) defaults pen=auto, encoder=auto, session-mode=takeover, ONEIOS_CPU_FAST_FIRST=1,
 //     and ONEIOS_CPU_PIN_CORE_CTL=1 (Boot11 A/B-proved 2026-12-06);
@@ -162,8 +163,139 @@ static TABLE: [HostDevice; 14] = [
     //   deferred libmalloc reclamation for UI servers plus disabling non-applicable background jobs (mediaanalysisd,
     //   intelligenceflowd, PerfPowerServices). Camera stays enabled (metal2vulkan-rt, not legacy 624bab3), native 120 Hz
     //   panel-fallback, S Pen, and hardware encoder stay enabled.
-    // - oneios-fault-around=8 [F] (hosted 0046+0050; DriftCore 2c07baaf + live SM-S938B log showing 129,245 table fills/30 s
-    //   with fault-around maps 0): maps up to 8 adjacent resident pages on a fill, cutting page-fault churn on SM8750.
+    // - oneios-fault-around=8 [F] (hosted 0046+0050; DriftCore 2c07baaf, 2026-12-07): maps up to 8 adjacent resident pages
+    //   on a fill. Kept on after an A/B (docs/booter.md 2.2 "What fits on the S25 Ultra"): zm94 without it (2026-12-11)
+    //   had the unreclaimable slab peak 1120 MiB (zm92 with it: 1503) but the lowest MemAvailable only 853 MiB (782), so
+    //   ram=auto stayed 5376 MiB, and the camera's 140 MiB of photograph buffers took 14.4 s to touch (3.7 s), the Live
+    //   Photo's valve 514 ms after the still (206) and its movie 12.9 fps (21.0). Its cost, measured before the A/B: zm32-zm92 (60 sessions): each 30 s at
+    //   the boot made 0.7-1.3 million demand maps and 1.3-2.9 million fault-around maps, about 5 per table fill; under 2 %
+    //   of maps joined the one before (`perf: queue: N joined`), so each is one 16 KiB mmap of the RAM memfd, one VMA
+    //   (vm_area_struct 200 B + vma_lock 64 B + maple nodes) in the task. The unreclaimable slab rose 414 -> 1300-1550 MiB
+    //   in the first 90 s with page tables 46 -> 480-650 MiB, and the trim never gave the slab back (zm64: page tables
+    //   539 -> 275 MiB, slab 1319 -> 1196). The fills it saved: with it 31-37 % of faults were table fills, without it
+    //   (the S24 Ultra, 2026-11-12) about half, so about 1 in 5 of its maps was used [estimate], under 0046's own bar
+    //   ("worth it only when most neighbours get used") and under the map's cost against a trap's (8-38 us a map,
+    //   userland/camera/README.md). zm94 ran without it from a build of 3164b6c1 (the row without it). A session
+    //   config's boot-args-add comes before the row's and a key it names is not added again (Config::finish,
+    //   add_boot_args), so `phone conf set boot-args-add=oneios-fault-around=0` turns it off for one session.
+    // - oneios-fault-around-shared=0 [I] (hosted 0136, 2026-12-11; not booted): fault-around leaves the shared region's
+    //   (the dyld shared cache's) windows to demand fills and keeps its windows elsewhere, so the camera's photograph
+    //   buffers keep their 3.7 s; each map it does not make is one VMA less in the task for the task's life. A kernel
+    //   without 0136 ignores the word. `oneios-perf:   0136: fault-around maps in the shared region N, windows left
+    //   there M` says what it left. Rollback: `phone conf set boot-args-add=oneios-fault-around-shared=1`.
+    // - oneios-ycbcr-share=1 oneios-ycbcr-narrow=1 [I] (2026-12-10, rt patch 0049, userland/metal/rt/RtSwitches.inc): the
+    //   textures over one two-plane YCbCr surface share one converted image, and a code format's image is RGBA8/RGB10A2
+    //   (half the bytes). zm47/zm48: cameracaptured's converted images grew with the frames (cv 25/734M, 60/1375M) and
+    //   jetsam killed the Camera. Off on every other row (each texture its own RGBA16Float image, as before); the
+    //   "OneiOS rt switches:" line of each process says ycbcr_share= ycbcr_narrow=. Not booted yet.
+    // - oneios-camera-gpu-pool=1 [I] (2026-12-10, rt patch 0052, userland/metal/rt/RtSwitches.inc): cameracaptured alone rounds a
+    //   GPU allocation longer than its 4 MiB unit up to one of 8 classes between two powers of two and keeps a freed one 1 s,
+    //   up to 128 MiB a class, so the next frame's intermediate of another size takes it. zm55: a lens switch's zoom made and
+    //   freed 125-361 host allocations a 10 s (2.7-4.8 ms each) and the preview fell to 1.5-6 fps for 4-6 s. Off on every
+    //   other row (each long allocation its take's length, 250 ms and 16 MiB idle, as before); the "OneiOS rt switches:" line
+    //   says long_steps=8 in cameracaptured. Not booted yet.
+    // - oneios-camera-surface-copies=1 [I] (2026-12-10, rt patch 0053, userland/metal/rt/RtSwitches.inc): cameracaptured
+    //   alone decodes a two-plane camera surface into its texture's image once per new picture (the surface's IOSurface seed
+    //   moved, or a GPU write rt tracked), not at every submission that samples it. zm59/zm60: GT cp 1860-3970 decodes a 10 s
+    //   for 9-30 pictures a second, the preview at 3-6.5 fps. Off on every other row (each submission decodes, as before); the
+    //   "OneiOS rt switches:" line says surface_copies_kept=1 in cameracaptured. zm61 booted the first version: stale
+    //   pictures (nothing announced, a copy settling another import's texture); zm62 with =0 was right. Fixed 2026-12-10
+    //   (frontend surfaceImport, rt OverCopy::same_source), not booted; rollback oneios-camera-surface-copies=0.
+    //   2026-12-11 (rt patch 0054, zm66: GT cp still 3-4 times the new pictures): the textures over one plane of a surface
+    //   (R8/RG8 of a '420f' camera surface, BGRA) keep their copy by the same rule, under the same word; their own off
+    //   switch is oneios-camera-plane-copies=0 (surface_planes_kept= in the line). Not booted yet.
+    // - oneios-gpu-fence-waiter=1 [I] (2026-12-11, rt patch 0054, userland/metal/rt/RtSwitches.inc): every process waits for
+    //   its GPU work on a thread of its own, one fence at a time, a kernel wait. rt's completion thread otherwise waits on
+    //   its progress and wake semaphores together, and Turnip's emulated timeline semaphores answer a wait on several by
+    //   polling each with no sleep (Mesa's __vk_sync_wait_many): zm66 had cameracaptured at 172-345 % CPU and backboardd
+    //   at 87-162 % with 120-208 thousand mach_msg2 traps a 30 s each, and 3-4 ms of waitUntilCompleted for command
+    //   buffers of 0.35 ms on the GPU. Off on every other row (the wait on several, as before); the "OneiOS rt switches:"
+    //   line says fence_waiter=1 in every process, and a busy client's GV row wm 0 with fw counting. Not booted yet;
+    //   rollback oneios-gpu-fence-waiter=0.
+    // - oneios-heap-lazy=1 [I] (2026-12-11, the rt bridge's heaps, userland/metal/rt/RtSwitches.inc): an MTLHeap takes its
+    //   memory at its first placement and gives it back 2 s after its last resource went (at once under memory pressure).
+    //   zm113/zm115: cameracaptured made a 288 MiB heap at the camera's start or its first lens switch and a 384 MiB one
+    //   later, nothing placed in either at any 60 s sample (GH heap 44/305M used 4M top 288/0), wired while the guest had
+    //   1 MiB free and the first tele switch dropped 276 frames. Off on every other row (a heap takes its size at its
+    //   making, as before); the "OneiOS rt switches:" line says lazy_heaps=1, and the GH row's heap bytes fall under its
+    //   top heap's size. Not booted yet; rollback oneios-heap-lazy=0.
+    // - oneios-surface-in-place=1 [I] (2026-12-11, rt patch 0057, userland/metal/rt/RtSwitches.inc): a texture over an
+    //   IOSurface's plane or a no-copy buffer lies in place where Turnip's linear image takes its rows, with no image of
+    //   its own and no copy in or back at each submission; render targets and two-plane (YCbCr) textures stay as they
+    //   were. zm113: 72 MiB of such copies in cameracaptured, up to 216 MiB in backboardd. Off on every other row; the
+    //   line says host_in_place=1. Not booted yet; rollback oneios-surface-in-place=0 (=2: render targets too, an A/B).
+    // - oneios-ycbcr-narrow-converted=1 [I] (2026-12-11, rt patch 0058, userland/metal/rt/RtSwitches.inc): an 8-bit
+    //   two-plane format read converted (YCBCR8_420_2P, what backboardd makes of the camera's preview surfaces) is held in
+    //   RGB10A2Unorm, half the bytes of RGBA16Float (zm115: backboardd 8-15 images of 21 MiB, 169-324 MiB). Off on every
+    //   other row; the "OneiOS rt switches:" line says ycbcr_narrow_converted=1. Not booted yet; rollback
+    //   oneios-ycbcr-narrow-converted=0.
+    // - oneios-ycbcr-ring=8 [I] (2026-12-11, the rt bridge's texture.rs, userland/metal/rt/RtSwitches.inc): in every
+    //   process only the 8 surfaces used last (3 in backboardd) keep the converted RGBA image of their two-plane textures;
+    //   an older one's goes once the command buffers made until then retired and is made again, at the same index, at the
+    //   texture's next use (zm115: cameracaptured 23-24 images, 265-385 MiB, each surface in a frame once a pool's cycle).
+    //   Off on every other row; the line says ycbcr_ring=8 (3 in backboardd), the GM row's cv stays near it and the
+    //   "GY ring pk rm tb" row counts. Not booted yet; rollback oneios-ycbcr-ring=0.
+    // - oneios-pool-wakes=1 [I] (2026-12-11, rt patch 0059, userland/metal/rt/RtSwitches.inc): the GPU runtime's memory
+    //   pool wakes its block-maker thread at a take or a give-back of a block only where that leaves the thread something
+    //   to do, not at each (zm118, the Camera's preview: backboardd 600 psynch_cvbroad, 1700 psynch_cvwait and 540
+    //   psynch_mutexwait traps a second, 130-175 % of a CPU). Off on every other row; the line says pool_wakes=1 and the
+    //   "GP ev N mk N" row has the thread's passes (mk) far under the pool's events (ev). Not booted yet; rollback
+    //   oneios-pool-wakes=0.
+    // - oneios-clock-counter=1 [I] (2026-12-11, rt patch 0060, userland/metal/rt/RtSwitches.inc): the GPU runtime reads
+    //   its host clock from the CPU's counter (CNTVCT_EL0, placed on CLOCK_MONOTONIC by one reading of it a second), not
+    //   by a clock_gettime at each read: with the 24 MHz virtual timebase on this phone's 19.2 MHz counter every
+    //   mach_absolute_time is trap -3 through the SIGSYS stub, and clock_gettime(CLOCK_MONOTONIC) reaches it through
+    //   gettimeofday (zm121, the Camera's preview, a profile of backboardd's task process: 11.8 % of its CPU samples
+    //   under the runtime's clock reads, about ten at each texture Core Animation made). Off on every other row; the
+    //   line says clock_counter=1 and the GP row's "ck calls/readings" has about one reading a second. Not booted yet;
+    //   rollback oneios-clock-counter=0.
+    // - Not on this row (opt-in boot words, 2026-12-12): oneios-camera-queue-yield=1 (rt 0062; zm157/zm158: harmless,
+    //   no gain), oneios-camera-gpu-depth=N (rt 0063/0064; zm159: photographs stopped after the first) and
+    //   oneios-camera-gpu-fast-lane=1 (rt 0068, with gpu-rings=2 in the phone's config; not booted). docs/gpu.md.
+    // - oneios-gpu-free-trim-mib=128 [I] (2026-12-12, rt patch 0073, the bridge's nmb_device_set_memory_tight, the
+    //   frontend's idle timer; docs/gpu.md "The GPU pool under low free memory"): every Metal process reads the guest's
+    //   free pages every 2 s; under 128 MiB its pool keeps a surplus idle block at most 250 ms and 32 MiB of them a class
+    //   (backboardd's is 2 s and 512 MiB here), its empty slabs and idle heap blocks go at once; back at 256 MiB free
+    //   after 10 s at least. zm188/zm189 with no camera running (an Instagram launch, Spotlight and widgets): the guest
+    //   at 95-253 MiB free with pageout at 46-48k page_protect flushes a 30 s, while the system's pressure level stayed
+    //   normal, so the pressure trim (WARN/CRITICAL) never ran (with the Camera: 1-90 MiB free). Off on every
+    //   other row; an older plug-in or bridge ignores the word. `native-metal: guest free N MiB under 128 MiB
+    //   (oneios-gpu-free-trim-mib): GPU pool tight ...` and `... back to its keep after S s tight` in iOS's log. Not
+    //   booted; rollback `phone conf set boot-args-add=oneios-gpu-free-trim-mib=0`.
+    // - oneios-camera-live-photo=0 [I] (2026-12-11, the owner: Live Photo may be off; userland/camera/OneiOSCamera.c
+    //   "Live Photo off"): the capture plug-in makes the Photo format without IrisSupported, so no client enables Live
+    //   Photo capture and cameracaptured builds no staging node: no software JPEG of every preview frame (150-250 % of
+    //   a CPU in photo mode, zm115 and zm116), no JPEG lanes, copies or reserve, no movie pools at the first photograph.
+    //   A photograph is a still; the Camera's LIVE button stays, without effect. On every other row Live Photo is as
+    //   CMCapture's format says; an older plug-in ignores the word. `live photo: off (oneios-camera-live-photo=0): ...`
+    //   in iOS's log. Not booted yet; rollback `phone conf set boot-args-add=oneios-camera-live-photo=1`.
+    // - oneios-camera-lens-hold=1 [I] (2026-12-11, the owner: a lens switch as smooth as an iPhone's; zm120, zm121;
+    //   userland/camera/README.md "The look of a lens switch"): going to a wider lens the capture plug-in holds the
+    //   old picture at what iOS shows until the HAL's wider camera gives its first frame (no black around a shrunk
+    //   picture), eases to it over 200 ms, and eases another camera's brightness and colour in over 700 ms. Off on
+    //   every other row; an older plug-in ignores the word. `lens: oneios-camera-lens-hold=1: ...` in iOS's log. Not
+    //   booted yet; rollback `phone conf set boot-args-add=oneios-camera-lens-hold=0`.
+    // - oneios-camera-second=1 [I] (2026-12-12, the owner: two cameras at once; Telegram's round video message, iOS's
+    //   AVCaptureMultiCamSession of the wide and the front camera, the HAL's concurrent pair { 1 0 }): the capture
+    //   plug-in asks the host for the session's second camera (OC_CMD_START2), which a second camera helper runs with a
+    //   ring of its own (ONEIOS_CAMERA_SECOND=1 in this row's env; runtime/bridges/camera/README.md "Two cameras at
+    //   once"). Off on every other row. Not booted yet; rollback `phone conf set camera-second=0` (both words off).
+    // - memorystatus_reaper_minimum_age_seconds=60 memorystatus_reaper_threshold_mb=1536 [I] (2026-12-11, XNU's own
+    //   boot-args, kern_memorystatus.c): the long-idle reaper. Below the reaper threshold XNU kills the idle band's
+    //   processes (band 0, relaunch probability low or unknown) that have been there longer than the minimum age:
+    //   daemons that ran at the boot or once and went idle, never an app on screen or a process with work in hand. On
+    //   this guest (5.4-5.8 GiB, XNU's "medium" class) the defaults are 240 s and 20 % of the RAM (1111 MiB), so a
+    //   Camera opened in a session's first four minutes, which a switch always is, met no reapable process: zm110's
+    //   four sweeps at 973-1302 MiB available killed 0, and the Camera's buffers came from compressing 1.0-1.1 GiB of
+    //   those daemons' memory (380-446 MiB of compressor in RAM, kernel_task at 100-250 % of a CPU, 796 MiB compressed
+    //   in the 3 s of the first tele switch, 19 MiB free at its lowest). 1536 starts the sweeps as the Camera opens
+    //   (available 2591 -> 1505 MiB in its first 30 s at zm110) instead of at its deepest. The proof: the oneios-mem
+    //   jetsam line says "reaper 1536 MiB", `ioslog health`'s jetsam row counts "long-idle exit", and the kernel's
+    //   "reaper sweep ended, N processes killed, M MB freed". Not booted yet; rollback: boot-args-add=
+    //   memorystatus_reaper_minimum_age_seconds=240 memorystatus_reaper_threshold_mb=1111 in the session config.
+    // - oneios-gpu-observer-threads (rt 0055) is NOT on this row (2026-12-11): zm72 booted it at 512 and the photo
+    //   engine refused its setup (Fig assert "_constrainedRegDownsample2D.maxTotalThreadsPerThreadgroup >= 32 * 32",
+    //   -12786/-16808): CMCapture needs 1024-thread threadgroups. The switch stays, off by default, for A/B only.
     // - com.apple.biomed and com.apple.modelcatalogd added to oneios-disable-jobs-add (2026-12-08, the owner's decision;
     //   [F] emiliauh's SM-S938 logs: biomed at 86-99% of one CPU for a whole session). The line passes 1023 bytes with
     //   them, so it needs a kernel with hosted 0130 (4096 bytes); on an older kernel xnuhost drops these two labels first
@@ -181,6 +313,13 @@ static TABLE: [HostDevice; 14] = [
     // - ONEIOS_THERMAL_SKIN=39,42,44,46,47 and thermal-cap-uclamp-max=320: the step (SLEEPING) from a 47 C case
     //   instead of 50 C (iOS's TRAPPING stays at 46 C) and a lower ceiling: at 448 the step held the policies at a
     //   mean 2.7-3.0 GHz and the case still rose 50.2 -> 55.7 C in five minutes (v0.1.66 held at 47.0-49.1 C).
+    // Camera (2026-12-10, docs/hardware.md 7 "The webcam key in audiomxd"; built and host-tested, not booted):
+    // - camera-model=V54AP [I]: with the default (ONEIOSV54AP; OneiOSAP until 2026-12-10) AVFCapture's AVGestalt has
+    //   no row for the phone, and the Camera app showed no rear cameras (wide, ultra-wide, tele) nor their features;
+    //   V54AP gives every camera client V54's answers. VirtualAudio's webcam key is answered false in audiomxd by hosted
+    //   0135's liboneios-avgestalt.dylib (xnuhost adds oneios-avgestalt-audio=1); a kernel without 0135 or an addon
+    //   without the dylib takes the row's name back to the default (config::camera_model_audio), so the row never
+    //   stops the sound. camera-model=ONEIOSV54AP in the session config is the rollback.
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -196,18 +335,99 @@ static TABLE: [HostDevice; 14] = [
             "artwork-subtype=2556",
             "corner-radius=19",
             "hz=60",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
+            // oneios-nano-madvise=warning (hosted 0145, 2026-12-13, not booted): backboardd and SpringBoard (named by
+            // oneios-malloc-reclaim, whose MallocNanoZone=1 engages nano) give empty nano blocks back on a memory pressure
+            // notice instead of one madvise trap a block (perf4: backboardd 15-30k madvise in 30 s). Rollback:
+            // `phone conf set boot-args-add=oneios-nano-madvise=immediate`.
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-nano-madvise=warning oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-fault-around-shared=0 oneios-ycbcr-share=1 oneios-ycbcr-narrow=1 oneios-camera-gpu-pool=1 oneios-camera-surface-copies=1 oneios-gpu-fence-waiter=1 oneios-heap-lazy=1 oneios-surface-in-place=1 oneios-ycbcr-narrow-converted=1 oneios-ycbcr-ring=8 oneios-pool-wakes=1 oneios-clock-counter=1 oneios-gpu-free-trim-mib=128 oneios-camera-live-photo=0 oneios-camera-lens-hold=1 memorystatus_reaper_minimum_age_seconds=60 memorystatus_reaper_threshold_mb=1536 oneios-camera-second=1",
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
+            // display-strips=1 (2026-12-12, not booted): the display helper scans and copies each frame in 4 row strips and
+            // copies sustained full-screen motion without its per-tile hashes (oneios-display xhd::pool, OPTION_STRIPS).
+            // zm188/zm189: its copy on one thread is confirmed a mean 1.9 ms after the send (worst 10 s period 9.2), its
+            // maximum under 15 ms in 170 of 174 periods: a shorter copy, not more frames. Rollback: display-strips=0 (the session config).
+            "display-strips=1",
+            // decoder-av1-seq=1 (2026-12-13, phone-booted): of the sequence headers before an AV1 frame only the last is fed
+            // (the guest puts the av1C's first; Instagram's frames carry their own, which differs). Without it
+            // c2.qti.av1 gave no picture and Instagram's AV1 fell back to dav1d (18 of 58, avg 513 ms); with it
+            // "decoded ... AV1 1957 of 1957 fed; decode time avg 7.5 ms". Rollback: decoder-av1-seq=0 (the session config).
+            "decoder-av1-seq=1",
             "gpu-level=deadline",
             "cpu-ui-hold-ms=250",
+            // cpu-pin-escape-ms=8 (2026-12-12, not booted): this row keeps each vCPU and its iOS thread on one core
+            // (cpu-pin with core_ctl), and zm130-zm133 had that pair not run for 131-307 ms a few times a minute under
+            // the Camera while the host had idle cores (perf: down 232.9 ms and kick 232.8 ms in one period, up =
+            // kick = 131.5 ms; the audio thread woken 219-306 ms late). The stall watch (xnuhost's stall.rs) moves a
+            // vCPU whose runnable thread has waited 8 ms for its core to the other cores until 50 ms after the stall (500 ms at most), and says each
+            // stall (stall: lines). Rollback: cpu-pin-escape-ms=0 (the lines stay, from 40 ms).
+            "cpu-pin-escape-ms=8",
+            // gpu-kgsl-ui-rb=1 (2026-12-12): the render server (backboardd) and the front app at KGSL priority 4,
+            // a ringbuffer above every other iOS context (8). At each photograph zm149's screen froze about 0.3 s: the
+            // still jobs of cameracaptured shared backboardd's ringbuffer (both 8), where KGSL runs a context's
+            // submission to its end before the next ("gpu: 10 s fences over 100 ms: xnu:backboardd 6 (max 255 ms),
+            // xnu:cameracaptured 19 (max 413 ms)"); a higher ringbuffer preempts a lower one. The UI ringbuffer is One
+            // UI's, which this row's takeover (session-mode=takeover, takeover-stops=strip) leaves unused. Rollback:
+            // gpu-kgsl-ui-rb=0 (the session config).
+            // gpu-kgsl-ui-rb=2 since 2026-12-13 (scroll1, host-tested, not booted): the render server alone at 4, the front app
+            // at 8 with the camera's work. perf2's Instagram scroll had the app's 36-111 ms command buffers in backboardd's
+            // ringbuffer (both at 4): "fences over 100 ms: xnu:backboardd 6 (max 175 ms), xnu:Instagram 9 (max 180 ms)", frame
+            // interval p95 58.7 max 180.6 ms; now the render server's frames preempt the app's work. Rollback: gpu-kgsl-ui-rb=1.
+            "gpu-kgsl-ui-rb=2",
             "sensors-hz=20",
-            "ram-session-reserve=2048M",
+            // sensors-batch-ms=50 (2026-12-12, not booted): the hub sends the motion sensors' samples in one report a
+            // 50 ms (our sensors-hz=20 period), not one a sample: zm130 read 94614 accelerometer and as many gyroscope
+            // reports a minute under the Camera (1920 Hz physical, another client's rate), 93463 of them dropped. A hub
+            // that refuses the period streams as before (the bridge asks again without it). Rollback: sensors-batch-ms=0.
+            "sensors-batch-ms=50",
+            // 2026-12-11: ram-fit-rbin is off again in this row (the key stays, opt-in). With it and 1664M, zm110's
+            // start (MemAvailable 9462 MiB) fitted 5881 MiB, 7 under the 5888 step: the guest got 5632 and starved the
+            // Camera inside iOS (57 MiB free at the first tele switch, 19 at its lowest, 796 MiB compressed in 3 s)
+            // while the host's lowest stayed at 608 MiB. 2048M without it is zm105's and zm106's row (5888 MiB, the
+            // host's lowest 504 and 623); at zm110's start it fits 5896. Rollback: ram-fit-rbin=1
+            // ram-session-reserve=1664M in the session config.
+            // 2026-12-12 (not booted): ram-session-reserve=1024M (was 2048M; the phone's session config had 1664M). Since
+            // xhmap and the provider's restart the host has room to spare beside a 6144 MiB guest while the guest starves:
+            // zm188/zm189 (1664M, 6144 MiB locked from MemAvailable 9436/9455) had the host's lowest at 1342/1296 MiB, at
+            // the Camera's launch, with 0 MiB of iOS swapped and host swap-ins under 1 MB/s, while iOS had 1-130 MiB free
+            // for minutes and compressed 1.6 GiB. The strip leaves little to take: Android's processes held 319-377 MiB
+            // of anonymous memory at the start (94 of it xnuhost's, the rest HALs a session uses), the strip freed 126.
+            // ram=auto stays the fit from MemAvailable at the start (after the strip): (A - 1024 - 256 - 850) / 1.07 =
+            // 6656 MiB from zm188's 9436 (6912 needs 896M), the host's lowest about 750 MiB [estimate: 1296-1342 less
+            // 512 more guest and its 7 %], over the 400-500 MiB the Camera sessions needed (docs/booter.md 2.2). Rollback:
+            // ram-session-reserve=1664M (or 2048M) in the session config; a session config's value wins over the row's.
+            "ram-session-reserve=1024M",
+            // 2026-12-13 (perf5, not booted): Android before iOS. perf2's valve opened at 253 MiB during the Instagram story
+            // camera and 115-147 MiB of iOS's RAM stayed swapped through the stress after it. Under 768 MiB xnuhost first
+            // drops the caches (the dma-buf heaps' pools among them), compacts zram and pages out the other processes'
+            // anonymous memory (xnuhost relief.rs, `memory: relief:`); the valve, the last resort, at the lock's floor of
+            // 128 MiB (under it the kernel's OOM killer ends xnuhost first, oom_score_adj 500, and the watcher returns).
+            // Rollback: ram-relief-below=0 and ram-unlock-below=256M in the session config.
+            "ram-relief-below=768M",
+            "ram-unlock-below=128M",
             "thermal-cap-uclamp-max=320",
             "thermal-cap-dwell-ms=120000",
         "clocks-top=oneui",
+            "camera-model=V54AP",
+            // 2026-12-10: Samsung's camera provider kept 11 GiB (swap) of the sessions' cameras: restarted at the start.
+            // 2026-12-11: at every start after a camera session (zm88-zm97: it kept 647-1657 MiB of swap from the last
+            // one, and the starts without a restart had 250-320 MiB less MemAvailable); after one, the 19 vendor.samsung processes held 17 MiB of swap in all.
+            "host-provider-swap-max=64M",
+            // 2026-12-11: oneios_xhmap, one VMA per iOS task for the guest RAM's maps instead of one per map (about
+            // 950 MiB of VMA slab in a session; runtime/xhmap/README.md). xhmap=off in the session config is the rollback.
+            "xhmap=auto",
+            // 2026-12-11: the Android takeover's strip list (oneios_switch.sh TAKEOVER_STRIP; the owner: strip Android as far
+            // as the camera, the display and the bridges allow). Off after zm100 and zm102 (the return's failsafe: Gate A
+            // requires installd, which the list had; fixed in e53ef52b, USB kept whatever happens in a3dcc91a); back since
+            // zm104 and zm105 returned in place with USB up. takeover-stops=default in the session config is the rollback.
+            "takeover-stops=strip",
+            // 2026-12-12 (not booted): the return asks iOS to save the Data store before the stop (docs/booter.md "The
+            // return"): with hosted 0138 the kernel waits for logd (at most 2 s), syncs every writable mount and halts,
+            // so the wait ends with `return: iOS shut down in N ms`; a kernel without 0138 runs to the 8 s deadline (0106:
+            // logd's log saved). Before, the stop took iOS's last writes in guest memory with it. Rollback:
+            // return-graceful-ms=0 in the session config.
+            "return-graceful-ms=8000",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -216,6 +436,22 @@ static TABLE: [HostDevice; 14] = [
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",
+            // 2026-12-10: 3840x2160 video and the 4:3 12 MP frames (camera-frame=1080p is the rollback)
+            "ONEIOS_CAMERA_FRAME=max",
+            // 2026-12-12 ([I] not booted): a second camera beside the stream, run by a second camera helper with its own ring
+            // (OC_CMD_START2: the front camera beside the wide one, at most 1920x1440 at 30 fps, beside a stream of at most
+            // 2560x1440 at 30 fps). Rollback: `phone conf set camera-second=0`.
+            "ONEIOS_CAMERA_SECOND=1",
+            // 2026-12-11: the camera provider's anonymous memory paged out 10 s after a close (onecamera::provider; it kept
+            // 1.3-2.0 GiB after each Camera session, zm89-zm106). camera-provider-pageout=0 in the session config is the
+            // rollback.
+            "ONEIOS_CAMERA_PROVIDER_PAGEOUT=10",
+            // 2026-12-12 (runtime-post23, not booted): the camera helper keeps the 3x out of the HAL's ratio (capped at 2.9x)
+            // while the subject is nearer than its 0.40 m or the light would need more than ISO 3200 of it, the 5x (4.9x,
+            // 0.80 m) the same (runtime-post25: the caps under the lenses' own 3x and 5x, as zm142's 3.2x with the
+            // jump target still started the 3x); the capture plug-in crops the rest (zm141: parallax, blur and a darker picture at each cut
+            // on a plant 0.27 m away, where Samsung's app keeps the wide). camera-lens-guard=0 is the rollback.
+            "ONEIOS_CAMERA_LENS_GUARD=3x:2.9:0.40:3.8,5x:4.9:0.80:4.0",
         ],
         takeover: true,
     },

@@ -18,6 +18,11 @@ mod ffi;
 mod ffi;
 mod ffi_caps;
 mod renderer;
+
+/// Tests that open and close descriptors, or check a descriptor number (sys::tests::fence_timelines' check 6), run one at
+/// a time: a number closed by one may be reused by the other between its close and the check.
+#[cfg(test)]
+pub(crate) static FD_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub use renderer::*;
 
 /// Whether this build has the renderer (external/virglrenderer was there).

@@ -1312,6 +1312,7 @@ pub struct Gpu {
     board: Arc<dyn Board>,
     prepare_blobs: bool,
     offload_frames: bool,
+    flush_yield: bool,
     // Acquired before core by the offload path. Serializes scanout changes, blob retirement, frame I/O and teardown.
     frame_io: Mutex<()>,
     core: Mutex<Core>,
@@ -1324,6 +1325,10 @@ pub struct Gpu {
     gen: AtomicU64,
     /// set by [`shutdown`] so fast/slow worker threads stop accepting commands, tear down contexts, and exit cleanly
     stopping: AtomicBool,
+    /// rt-trap3: the process of the task the kicking vCPU last released (its last kick's), so CTX_CREATE can name the task
+    /// for perf's by-task line: the guest makes a context in the creating task's own call and waits for it (a guess per
+    /// context, docs/booter.md 2.6g)
+    kick_pid: std::sync::atomic::AtomicI32,
     /// eventfd: the control queue was kicked (written from the trap handler)
     wake: Option<OwnedFd>,
     dev: OnceLock<Weak<Virtio<Gpu>>>,
@@ -1681,6 +1686,9 @@ impl Gpu {
     /// Remove matching commands under the lanes lock, then notify the guest without it.
     /// A missing ring drains the whole context on teardown.
     fn retire(&self, ctx: u32, ring: Option<u32>, fence: u64) {
+        if ctx != 0 {
+            crate::display::gpu_work(); // a context's fence (ctx 0: the display's own frames)
+        }
         let done = lock(&self.lanes).fences.take_completed(ctx, ring, fence);
         let Some(first) = done.first else { return };
         if done.rest.is_empty() {
@@ -1751,6 +1759,7 @@ impl Gpu {
                     return Some(if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC });
                 }
                 c.ctx.push(Ctx { id: h.ctx, fast: name.starts_with(b"xnu:backboardd") });
+                crate::task::name_task(self.kick_pid.load(Ordering::Relaxed), name);
                 // context_init's bits 8-23: the creating task's role and its thread's QoS (OneiOSAdreno.cpp
                 // oneios_gpu_hint).
                 b.hint(h.ctx, [(a(1) >> 8) as u8, (a(1) >> 16) as u8, 0]);
@@ -1776,6 +1785,7 @@ impl Gpu {
                 if size == 0 || size > left - 8 {
                     return Some(RESP_ERR_INVALID_PARAMETER);
                 }
+                crate::display::gpu_work(); // display-same: GPU work between two flushes
                 let b = b?;
                 b.hint(h.ctx, h.pad); // the submitting task's role, QoS and frame deadline
                 if b.submit(h.ctx, &body[8..8 + size]).is_err() {
@@ -2321,7 +2331,19 @@ impl Gpu {
     }
 
     /// Complete a validated blob flush with frame_io held, but without core over display or pixel work.
-    fn work_blob_flush(&self, head: u16, iov: &[Viov], gen: u64, input: Hdr, rect: Rect, id: u32) -> Option<u32> {
+    /// When `fast_lane && self.flush_yield`, drops `fast_waiting` while off-core display I/O runs so `slow_worker`
+    /// can execute queued app GPU commands concurrently instead of stalling on `slow_cv`.
+    #[allow(clippy::too_many_arguments)]
+    fn work_blob_flush(
+        &self,
+        head: u16,
+        iov: &[Viov],
+        gen: u64,
+        input: Hdr,
+        rect: Rect,
+        id: u32,
+        fast_lane: bool,
+    ) -> Option<u32> {
         let mut c = lock(&self.core);
         let blob = c.blob(id)?;
         let scan = c.scan;
@@ -2392,12 +2414,16 @@ impl Gpu {
             self.hold(p);
             let r = [clipped.x, clipped.y, clipped.w, clipped.h];
             let done = self.done.get().expect("the device's done");
-            if !live()
-                || !self.board.post(&entries, scan.offset as u64, scan.stride, scan.width, scan.height, r, seq, done)
-            {
+            let posted = {
+                let _yield = (fast_lane && self.flush_yield).then(|| FlushYield::enter(self));
+                live()
+                    && self.board.post(&entries, scan.offset as u64, scan.stride, scan.width, scan.height, r, seq, done)
+            };
+            if !posted {
                 if live() {
                     let format = if d.format == 0 { BGRX8 } else { d.format };
                     // Unlike normal copy, a helper refusal keeps the already-written successful command response.
+                    let _yield = (fast_lane && self.flush_yield).then(|| FlushYield::enter(self));
                     if Gpu::rows_into(&scan, &entries, &clipped, &d, format) == RESP_OK_NODATA && live() {
                         self.board.flush(r[0], r[1], r[2], r[3]);
                     }
@@ -2410,21 +2436,26 @@ impl Gpu {
         let gbpp = format_bpp(scan.format) as u64;
         let mut bytes = 0;
         let mut status = RESP_OK_NODATA;
-        let drm = self.board.scanout_write([clipped.x, clipped.y, clipped.w, clipped.h], &mut |view, [x, y, w, h]| {
-            let r = Rect { x, y, w, h };
-            let (w, h) = r.clip(scan.width.min(view.width), scan.height.min(view.height));
-            if w == 0 || h == 0 {
-                return true;
+        let drm = {
+            let _yield = (fast_lane && self.flush_yield).then(|| FlushYield::enter(self));
+            let drm =
+                self.board.scanout_write([clipped.x, clipped.y, clipped.w, clipped.h], &mut |view, [x, y, w, h]| {
+                    let r = Rect { x, y, w, h };
+                    let (w, h) = r.clip(scan.width.min(view.width), scan.height.min(view.height));
+                    if w == 0 || h == 0 {
+                        return true;
+                    }
+                    bytes = w as u64 * h as u64 * gbpp;
+                    status = Gpu::rows_into(&scan, &entries, &Rect { w, h, ..r }, view, BGRX8);
+                    status == RESP_OK_NODATA
+                });
+            if drm.is_none() && live() {
+                let format = if d.format == 0 { BGRX8 } else { d.format };
+                bytes = clipped.w as u64 * clipped.h as u64 * gbpp;
+                status = Gpu::rows_into(&scan, &entries, &clipped, &d, format);
             }
-            bytes = w as u64 * h as u64 * gbpp;
-            status = Gpu::rows_into(&scan, &entries, &Rect { w, h, ..r }, view, BGRX8);
-            status == RESP_OK_NODATA
-        });
-        if drm.is_none() && live() {
-            let format = if d.format == 0 { BGRX8 } else { d.format };
-            bytes = clipped.w as u64 * clipped.h as u64 * gbpp;
-            status = Gpu::rows_into(&scan, &entries, &clipped, &d, format);
-        }
+            drm
+        };
         let end = time::monotonic_ns();
         if !live() {
             return Some(RESP_ERR_UNSPEC);
@@ -2469,7 +2500,15 @@ impl Gpu {
 
     /// Serves a chain and answers it (now, or when its fence retires). With `may_wait`, a command that names a
     /// resource the slow lane may still be making is not answered: None, and the caller runs it again later.
-    fn work(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool, prepared: Option<PreparedBlob>) -> Option<u32> {
+    fn work(
+        &self,
+        head: u16,
+        iov: &[Viov],
+        gen: u64,
+        may_wait: bool,
+        fast_lane: bool,
+        prepared: Option<PreparedBlob>,
+    ) -> Option<u32> {
         let mut raw = [0; HDR];
         let header =
             (self.offload_frames && prepared.is_none() && virtio::read_chain(iov, 0, &mut raw) == HDR).then_some(&raw);
@@ -2491,7 +2530,7 @@ impl Gpu {
                 && virtio::read_chain(iov, HDR, &mut body) == body.len()
             {
                 let id = le::u32(&body, 16);
-                if let Some(status) = self.work_blob_flush(head, iov, gen, input, Rect::decode(&body), id) {
+                if let Some(status) = self.work_blob_flush(head, iov, gen, input, Rect::decode(&body), id, fast_lane) {
                     return Some(status);
                 }
             }
@@ -2602,6 +2641,23 @@ impl Gpu {
             }
         }
         slow
+    }
+}
+
+/// RAII guard for `gpu-flush-yield=1`: drops the fast lane's `fast_waiting` claim while off-core display I/O runs,
+/// waking `slow_worker`, and unconditionally reclaims it on drop (including early returns).
+struct FlushYield<'a>(&'a Gpu);
+
+impl<'a> FlushYield<'a> {
+    fn enter(gpu: &'a Gpu) -> Self {
+        gpu.fast_want(false);
+        Self(gpu)
+    }
+}
+
+impl Drop for FlushYield<'_> {
+    fn drop(&mut self) {
+        self.0.fast_want(true);
     }
 }
 
@@ -2731,7 +2787,7 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
             if g.stopping.load(Ordering::Acquire) {
                 return;
             }
-            let status = g.work(job.head, &job.iov, job.gen, false, prepared);
+            let status = g.work(job.head, &job.iov, job.gen, false, false, prepared);
             created_res = match prepared_res {
                 Some(id) if status == Some(RESP_OK_NODATA) => Some(id),
                 Some(_) => None,
@@ -2803,7 +2859,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 }
                 continue;
             }
-            if g.work(head, chain, gen, true, None).is_none() {
+            if g.work(head, chain, gen, true, true, None).is_none() {
                 let wanted_res = missing_resource_id(chain);
                 let mut handed_back = false;
                 {
@@ -2845,7 +2901,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 if g.stopping.load(Ordering::Acquire) {
                     break;
                 }
-                g.work(head, chain, gen, false, None);
+                g.work(head, chain, gen, false, true, None);
             }
         }
         g.fast_want(false);
@@ -2893,6 +2949,9 @@ impl virtio::Device for Gpu {
     }
 
     fn kick(&self, _dev: &Virtio<Self>, _queue: u32) {
+        if let Some(v) = crate::cpu::current() {
+            self.kick_pid.store(v.run_pid.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         if !self.stopping.load(Ordering::Acquire) {
             self.wake(false);
         }
@@ -2957,7 +3016,7 @@ fn create_in_mode(
     board: Arc<dyn Board>,
     prepare_blobs: bool,
 ) -> Option<GpuDev> {
-    create_in_modes(registry, base, spi, width, height, b, board, prepare_blobs, false)
+    create_in_modes(registry, base, spi, width, height, b, board, prepare_blobs, false, false)
 }
 
 /// Offload blob scanout I/O from core with the same guest display format and sync contract.
@@ -2968,8 +3027,20 @@ pub fn create_3d_offloading_frames(
     height: u32,
     b: Option<Box<dyn Gpu3d>>,
     prepare_blobs: bool,
+    flush_yield: bool,
 ) -> Option<GpuDev> {
-    create_in_modes(virtio::Registry::global(), base, spi, width, height, b, Arc::new(Machine), prepare_blobs, true)
+    create_in_modes(
+        virtio::Registry::global(),
+        base,
+        spi,
+        width,
+        height,
+        b,
+        Arc::new(Machine),
+        prepare_blobs,
+        true,
+        flush_yield,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2983,6 +3054,7 @@ fn create_in_modes(
     board: Arc<dyn Board>,
     prepare_blobs: bool,
     offload_frames: bool,
+    flush_yield: bool,
 ) -> Option<GpuDev> {
     let three_d = b.is_some();
     let wake = if three_d {
@@ -3023,6 +3095,7 @@ fn create_in_modes(
         board,
         prepare_blobs,
         offload_frames: three_d && offload_frames,
+        flush_yield: three_d && offload_frames && flush_yield,
         frame_io: Mutex::new(()),
         core: Mutex::new(core),
         lanes: Mutex::new(Lanes::default()),
@@ -3031,6 +3104,7 @@ fn create_in_modes(
         fast_cv: Condvar::new(),
         gen: AtomicU64::new(0),
         stopping: AtomicBool::new(false),
+        kick_pid: std::sync::atomic::AtomicI32::new(0),
         wake,
         dev: OnceLock::new(),
         done: OnceLock::new(),

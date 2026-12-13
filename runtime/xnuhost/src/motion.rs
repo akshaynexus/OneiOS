@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use onebridges::sensors::{self, Motion};
+use onebridges::sensors::{self, Motion, MotionSent};
 use xh_core::virtio::Virtio;
 
 use crate::virtio_input::{self, Input, InputDev};
@@ -30,42 +30,61 @@ pub const MAX_WAITING: u32 = 60;
 /// reports; capping at 50 Hz matches the guest's consumer rate and cuts ~80% of wasted motion IRQs.
 pub const MIN_INTERVAL_NS: u64 = 20_000_000;
 
-/// Monotonic rate limiter for host sensor-hub motion callbacks (`MIN_INTERVAL_NS` = 50 Hz).
+/// Monotonic rate limiter for host sensor-hub motion callbacks (`MIN_INTERVAL_NS` = 50 Hz): at most one frame a period
+/// on average, on a grid of due times, and a frame up to a quarter period early still goes. A batched hub
+/// (sensors-batch-ms) sends a report about every period, a little early or late each time: the old rule (at least a
+/// whole period since the last frame) refused about every other one (zm133: 888 frames a minute at sensors-hz=20, 14.8
+/// Hz, with 1595 refused and counted as "no buffers").
 pub struct RateLimiter {
     min_interval_ns: u64,
-    last_ns: AtomicU64,
+    /// the next frame's due time (0: none yet)
+    due_ns: AtomicU64,
 }
 
 impl RateLimiter {
     pub const fn new(min_interval_ns: u64) -> Self {
-        Self { min_interval_ns, last_ns: AtomicU64::new(0) }
+        Self { min_interval_ns, due_ns: AtomicU64::new(0) }
     }
 
-    /// True if a frame at `now_ns` (monotonic ns, > 0) should be delivered; updates `last_ns` when allowed.
+    /// True if a frame at `now_ns` (monotonic ns, > 0) should be delivered; moves the due time when allowed.
     pub fn allow(&self, now_ns: u64) -> bool {
-        if self.min_interval_ns == 0 {
+        let p = self.min_interval_ns;
+        if p == 0 {
             return true;
         }
         let now = now_ns.max(1);
-        let prev = self.last_ns.load(Ordering::Relaxed);
-        if prev != 0 && now.saturating_sub(prev) < self.min_interval_ns {
+        let early = p / 4;
+        let due = self.due_ns.load(Ordering::Relaxed);
+        if due != 0 && now.saturating_add(early) < due {
             return false;
         }
-        self.last_ns.store(now, Ordering::Relaxed);
+        // the next slot one period after this one's; never closer than three quarters of a period to this frame, and a
+        // frame a period or more late starts the grid again from itself
+        let next = if due == 0 || now >= due.saturating_add(p) { now + p } else { (due + p).max(now + p - early) };
+        self.due_ns.store(next, Ordering::Relaxed);
         true
     }
 
     /// Sends `m` at explicit monotonic timestamp `now_ns` when allowed by the rate limit and backlog bound.
     pub fn send_at(&self, dev: &Virtio<Input>, m: &Motion, now_ns: u64) -> bool {
-        if !self.allow(now_ns) {
-            return false;
-        }
-        send(dev, m)
+        self.deliver_at(dev, m, now_ns) == MotionSent::Sent
     }
 
-    /// Sends `m` using the host monotonic clock when allowed by the rate limit and backlog bound.
-    pub fn send(&self, dev: &Virtio<Input>, m: &Motion) -> bool {
-        self.send_at(dev, m, xh_core::time::monotonic_ns())
+    /// What became of `m` at `now_ns`: paced (within the period), or sent, or refused for the guest's backlog.
+    pub fn deliver_at(&self, dev: &Virtio<Input>, m: &Motion, now_ns: u64) -> MotionSent {
+        if !self.allow(now_ns) {
+            return MotionSent::Paced;
+        }
+        if send(dev, m) {
+            MotionSent::Sent
+        } else {
+            MotionSent::Full
+        }
+    }
+
+    /// As `deliver_at`, on the host monotonic clock.
+    pub fn deliver(&self, dev: &Virtio<Input>, m: &Motion) -> MotionSent {
+        self.deliver_at(dev, m, xh_core::time::monotonic_ns())
     }
 }
 
@@ -132,8 +151,6 @@ mod tests {
 
     #[test]
     fn rate_limiter_caps_high_rate_hub_to_50hz() {
-        let dev = virtio_input::create(0, 0).unwrap();
-        guest_device(&dev, true);
         let m = Motion {
             accel: [0.0, 0.0, 9.80665],
             gyro: [0.0, 0.0, 0.0],
@@ -142,15 +159,47 @@ mod tests {
             have_mag: true,
         };
         let limiter = RateLimiter::new(MIN_INTERVAL_NS); // 20 ms = 50 Hz
-                                                         // Feed 236 Hz samples (~4.237 ms apart) for 100 ms (24 samples): only 5 fit in 100 ms (0, 21.2, 42.4, 63.6, 84.7 ms).
-        let mut accepted = 0u32;
+                                                         // 236 Hz samples (~4.237 ms apart) for 1 s: 50 frames (the grid), none closer than 15 ms
         let step_ns = 4_237_288u64;
-        for i in 0..24u64 {
-            if limiter.send_at(&dev, &m, 1_000_000_000 + i * step_ns) {
+        let (mut accepted, mut last, mut closest) = (0u32, 0u64, u64::MAX);
+        for i in 0..236u64 {
+            let t = 1_000_000_000 + i * step_ns;
+            if limiter.allow(t) {
+                if last != 0 {
+                    closest = closest.min(t - last);
+                }
+                (accepted, last) = (accepted + 1, t);
+            }
+        }
+        assert!((49..=51).contains(&accepted), "{accepted}");
+        assert!(closest >= 15_000_000, "{closest}");
+        // and the frames reach the device while the guest has room
+        let dev = virtio_input::create(0, 0).unwrap();
+        guest_device(&dev, true);
+        let limiter = RateLimiter::new(MIN_INTERVAL_NS);
+        assert_eq!(limiter.deliver_at(&dev, &m, 1_000_000_000), MotionSent::Sent);
+        assert_eq!(limiter.deliver_at(&dev, &m, 1_004_000_000), MotionSent::Paced);
+        assert_eq!(virtio_input::backlog(&dev), 10);
+    }
+
+    #[test]
+    fn batched_reports_near_the_period_all_go() {
+        // zm133: sensors-hz=20 (50 ms) and the hub's 50 ms batches, two reports a period, each a little early or late
+        let limiter = RateLimiter::new(50_000_000);
+        let mut accepted = 0;
+        for i in 0..1200u64 {
+            // reports every 25 ms with +-6 ms of jitter
+            let jitter = [0i64, 6, -5, 3, -6, 2, 5, -2][(i % 8) as usize] * 1_000_000;
+            let t = (1_000_000_000 + i as i64 * 25_000_000 + jitter) as u64;
+            if limiter.allow(t) {
                 accepted += 1;
             }
         }
-        assert_eq!(accepted, 5, "236 Hz sensor stream over 100 ms must throttle to 5 frames (~50 Hz)");
-        assert_eq!(virtio_input::backlog(&dev), 50);
+        // 30 s at 20 Hz: 600 (the old rule took about 450, zm133's 14.8 Hz)
+        assert!((595..=601).contains(&accepted), "{accepted}");
+        // one report a period, late and early by turns: every one goes
+        let limiter = RateLimiter::new(50_000_000);
+        let all = (0..100u64).filter(|i| limiter.allow(1_000_000_000 + i * 50_000_000 + (i % 2) * 8_000_000)).count();
+        assert_eq!(all, 100);
     }
 }

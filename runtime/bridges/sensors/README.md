@@ -49,6 +49,64 @@ barometer and proximity callbacks stay event-driven. This changes guest delivery
 pressure, not the hub's actual interrupt/wakeup rate: the existing SSC wake-up
 mode and wire requests are preserved until on-device batching is validated.
 
+## Batching (`sensors-batch-ms=N`, 2026-12-12; host-tested, not booted)
+
+zm130 (S25 Ultra): under the Camera the hub ran the accelerometer and gyroscope at 1920 Hz physical (another
+client's rate, the camera provider's [I]; 240 Hz before the Camera) for our 30 Hz request, and sent each of our
+clients a report a sample: 94614 accelerometer and 94614 gyroscope reports a minute, each a datagram xnuhost's
+sensor thread woke for, parsed and, for the accelerometer, offered to the guest (93463 of them dropped, the guest's
+buffers full). A SEE client gets every sample of the shared physical stream; the 513 config's rate is a floor.
+
+- With `sensors-batch-ms=N` (0 off, the default; the `galaxy-s25-ultra` host row: 50, its `sensors-hz=20` period)
+  the accelerometer, gyroscope and magnetometer configs carry `sns_std_request.batching = { batch_period N*1000 us }`:
+  the hub holds a stream's samples and sends them in one report a period (a jumbo report when large), as the Android
+  HAL's maxReportLatency does. The bridge waits for the hub's answer to that config (at most the open's timeout); a
+  refusal or no answer is logged (`sensors: accelerometer: the hub took no batch period of 50 ms: ...`, at most 6
+  times) and the config is sent again without it, as before. The batch_spec's wire type (uint32, varint) is from
+  the HAL's use of libssc's sns_std.proto, not from a file here [I]: a hub that reads it otherwise refuses, and the
+  fallback covers it.
+- Every report (batched or not) gives the guest its latest accelerometer sample once, with the latest gyroscope and
+  magnetometer values; the samples before it in the same report are counted, not offered. Without batching a report
+  carries one sample, so nothing changes there.
+- The `sensors: 60 s` line says `motion reads N for M samples (X a read, batch period 50 ms | batch period 50 ms
+  refused | no batch period)`: N datagrams read from the three motion sockets. zm130 would have said about 190000
+  reads for 190000 samples under the Camera.
+
+Proof lines on a phone: no `took no batch period` line; `motion reads` near 3 x 20 x 60 = 3600 a minute (with the
+magnetometer's own) against the samples' 190000 under the Camera; `motion frames to the guest` as before (about
+1150 a minute) with `dropped` near 0; iOS's rotation still follows the phone. Rollback: `oneios-tool phone conf set
+sensors-batch-ms=0`.
+
+**Booted as zm133 (post16).** `motion reads 6164 for 224872 samples (36.5 a read, batch period 50 ms)` under the
+Camera (zm130: one read a sample), no `took no batch period` line: the hub takes the period, and sends about two
+reports a period a sensor. But `888 motion frames to the guest, 1595 dropped (the guest had no buffers)` (zm130: about
+1150 frames): the frames were not refused by the guest but by xnuhost's `sensors-hz` pacing (`motion::RateLimiter`),
+which took a frame only a whole period (50 ms) after the last one, so a report a few ms early waited for the next, and
+counted that as "no buffers". Fixed (post18): the limiter keeps a grid of due times, one frame a period on average, and
+takes a frame up to a quarter period early (never closer than three quarters of a period to the one before; a frame a
+period late starts the grid again); the listener now says what became of a frame (`MotionSent`: sent, full, paced),
+and the line says `N dropped (the guest had no buffers), M paced (sensors-hz)`. Host tests: 25 ms reports with +-6 ms
+of jitter at 20 Hz give 600 frames in 30 s (the old rule about 450); 236 Hz samples give 50 a second, none closer than
+15 ms. Proof lines for the next boot: `motion frames to the guest` near 1200 a minute at the S25 Ultra's
+`sensors-hz=20`, `dropped` near 0, `paced` the rest.
+
+Not done: stopping the streams while no iOS client listens. In zm130 the guest took 1151-1157 frames every minute
+before and during the Camera (a listener all session: backboardd's orientation), so such a pause would not have
+started there; the streams already stop while iOS's display is off.
+
+## The 240 Hz physical rate and the multihal (zm135, 2026-12-12)
+
+zm135's `sensors: 60 s` lines: `accelerometer 30.0 Hz requested / 240.0 Hz physical; gyroscope 30.0 Hz requested / 240.0
+Hz physical`, while `thermal: 30 s processes:` had `android.hardware.sensors-service.multihal` at 79-99% of a core all
+session (0% in One UI after the return). Our request is 30 Hz; the 240 Hz is another SEE client's, and with zygote
+stopped the likeliest holder (a reading of the timing, not traced) is the multihal, still serving the sensors
+system_server had activated before it ended.
+Since post20 the switch restarts the multihal (with the audio HAL) once after its stops (`takeover-hal-restart`,
+docs/booter.md 2.9d), so nothing holds those streams. Proof on the phone: `... 30.0 Hz requested / 30.0 Hz physical`
+outside the camera, and the multihal gone from the busy processes of the `thermal: 30 s processes:` line.
+Booted in zm137 (2026-12-12): `30.0 Hz requested / 30.0 Hz physical` with the camera closed, the multihal gone from the
+busy processes; with the camera open `1920.0 Hz physical` (the camera provider's own request, as before).
+
 ## Files
 
 | File | What |

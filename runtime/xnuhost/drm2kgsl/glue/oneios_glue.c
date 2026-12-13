@@ -6,11 +6,14 @@
 // src/gpu3d_kgsl.c did (the stats, the GPU's policy, the chunk lists, the checks, the log lines) is Rust's
 // (runtime/xnuhost/src/gpu3d_kgsl.rs). Compiled by build.rs with the renderer's own flags.
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "virgl_context.h"
@@ -212,10 +215,209 @@ void oneios_d2k_unref(uint32_t res)
   if (!r) return;
   struct virgl_context_foreach_args args = { .callback = detach_one, .data = r };
   virgl_context_foreach(&args);
+  // patch 0021 (gpu-free-async): the resource's own descriptor (its dma-buf: the last close releases its pages) is
+  // closed by the release thread, not under the front lock.
+  if (r->fd_type != VIRGL_RESOURCE_FD_INVALID && r->fd_type != VIRGL_RESOURCE_OPAQUE_HANDLE && r->fd >= 0 &&
+      oneios_d2k_release_later(-1, 0, NULL, 0, NULL, 0, r->fd))
+    r->fd_type = VIRGL_RESOURCE_FD_INVALID;
   virgl_resource_remove(res);
+}
+
+// patch 0019: a freed import of exactly these pages for context `id`'s next guest blob (oneios_drm2kgsl.h).
+int oneios_d2k_blob_cache_take(uint32_t id, uint64_t k1, uint64_t k2, uint64_t gen, uint64_t size)
+{
+  struct virgl_context *ctx = virgl_context_lookup(id);
+  return ctx ? drm2kgsl_renderer_blob_cache_take(ctx, k1, k2, gen, size) : 0;
+}
+
+// patch 0020: an import outside the front lock (gpu-blob-helpers), and the cache keys a job carries across it.
+int oneios_d2k_blob_import_args(uint32_t id, uint64_t blob_id, uint64_t size, int *kgsl_fd, uint32_t *kgsl_flags)
+{
+  struct virgl_context *ctx = virgl_context_lookup(id);
+  return ctx ? drm2kgsl_renderer_blob_import_args(ctx, blob_id, size, kgsl_fd, kgsl_flags) : -EINVAL;
+}
+
+void oneios_d2k_blob_pending(uint32_t id, uint64_t keys[4])
+{
+  struct virgl_context *ctx = virgl_context_lookup(id);
+  if (ctx) drm2kgsl_renderer_blob_pending(ctx, keys);
+  else memset(keys, 0, 4 * sizeof *keys);
+}
+
+int oneios_d2k_blob_park(uint32_t id, const uint64_t keys[4], int dmabuf_fd, uint32_t mem_id, uint32_t kgsl_flags)
+{
+  struct virgl_context *ctx = virgl_context_lookup(id);
+  if (!ctx) {
+    if (dmabuf_fd >= 0) close(dmabuf_fd);   // taken, also when it fails (the caller frees the import)
+    return -EINVAL;
+  }
+  return drm2kgsl_renderer_blob_park(ctx, keys, dmabuf_fd, mem_id, kgsl_flags);
 }
 
 // The two parts of oneios_gpu_policy.h the patched renderer uses itself, for the Rust test that checks Rust's policy
 // (runtime/xnuhost/src/gpu3d_kgsl/policy.rs) says the same.
 unsigned oneios_d2k_policy_priority(unsigned cls) { return og_kgsl_priority((enum og_class)cls); }
+unsigned oneios_d2k_policy_queue_priority(unsigned cls, unsigned ui_rb, unsigned prio, unsigned rings)
+{
+   return og_kgsl_queue_priority((enum og_class)cls, ui_rb, prio, rings);
+}
 const char *oneios_d2k_policy_class_name(unsigned cls) { return og_class_name((enum og_class)cls); }
+
+// ---- patch 0021: freed objects released off the front lock (gpu-free-async) -------------------------------------
+// blob3 (2026-12-13, extreme app spam): a resource's unref held drm2kgsl's front lock and the command lane 1.4 ms on
+// average, at most 11.6 ms (`gpu: 10 s teardown: ... resources freed 229 in 316.4 ms`), and an app's close frees its
+// blobs in a burst, so the render server's next commands queued behind a burst on the lane. Most of an unref is the
+// release of what the object held: its host mappings (munmap), its KGSL object (GPUOBJ_FREE: the GPU's page table)
+// and its dma-buf (the last close releases the udmabuf's pinned pages). Nothing can reach them once the object is out
+// of the renderer's tables (its range in the context's VBO is unbound in the call, as before), so with the switch on
+// the call takes them out and queues them here, and one thread of ours releases them in order, outside every lock.
+// The KGSL descriptor is a dup() of the context's (a context that goes before its job keeps it valid; the ids are the
+// process's). A full queue, or a dup that fails, releases in the call as before.
+#define ONEIOS_RELEASE_SLOTS 4096
+
+struct oneios_release_job {
+  int kgsl_fd;        // a dup of the context's, -1: no KGSL object
+  uint32_t mem_id;
+  void *map;          // munmap'd, NULL: none
+  size_t map_size;
+  void *map2;
+  size_t map2_size;
+  int fd;             // closed, -1: none
+};
+
+static struct {
+  pthread_mutex_t lock;
+  pthread_cond_t wake, idle;
+  int on, started, busy;
+  unsigned head, count;
+  struct oneios_release_job jobs[ONEIOS_RELEASE_SLOTS];
+  // queued, released, their ns, the longest ns (since the last read), refused (released in the call)
+  uint64_t queued, done, ns, max_ns, refused;
+} g_release;
+static pthread_once_t g_release_once = PTHREAD_ONCE_INIT;
+static void release_init(void)
+{
+  pthread_mutex_init(&g_release.lock, NULL);
+  pthread_cond_init(&g_release.wake, NULL);
+  pthread_cond_init(&g_release.idle, NULL);
+}
+
+static uint64_t release_now_ns(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static void release_one(const struct oneios_release_job *j)
+{
+  // the order of kgsl_renderer_free_object: the KGSL object first (it releases its useraddr pin), then the maps
+  if (j->kgsl_fd >= 0) {
+    if (j->mem_id) drm2kgsl_renderer_blob_import_free(j->kgsl_fd, j->mem_id);
+    close(j->kgsl_fd);
+  }
+  if (j->map) munmap(j->map, j->map_size);
+  if (j->map2) munmap(j->map2, j->map2_size);
+  if (j->fd >= 0) close(j->fd);
+}
+
+static void *release_thread(void *arg)
+{
+  (void)arg;
+  pthread_mutex_lock(&g_release.lock);
+  for (;;) {
+    while (!g_release.count) {
+      g_release.busy = 0;
+      pthread_cond_broadcast(&g_release.idle);
+      pthread_cond_wait(&g_release.wake, &g_release.lock);
+    }
+    g_release.busy = 1;
+    struct oneios_release_job j = g_release.jobs[g_release.head];
+    g_release.head = (g_release.head + 1) % ONEIOS_RELEASE_SLOTS;
+    g_release.count--;
+    pthread_mutex_unlock(&g_release.lock);
+    const uint64_t t0 = release_now_ns();
+    release_one(&j);
+    const uint64_t took = release_now_ns() - t0;
+    pthread_mutex_lock(&g_release.lock);
+    g_release.done++;
+    g_release.ns += took;
+    if (took > g_release.max_ns) g_release.max_ns = took;
+  }
+  return NULL;
+}
+
+void oneios_d2k_release_set(int on)
+{
+  pthread_once(&g_release_once, release_init);
+  pthread_mutex_lock(&g_release.lock);
+  g_release.on = on != 0;
+  pthread_mutex_unlock(&g_release.lock);
+}
+
+int oneios_d2k_release_on(void)
+{
+  return __atomic_load_n(&g_release.on, __ATOMIC_RELAXED);
+}
+
+int oneios_d2k_release_later(int kgsl_fd, uint32_t mem_id, void *map, size_t map_size, void *map2, size_t map2_size,
+                             int fd)
+{
+  if (!oneios_d2k_release_on()) return 0;
+  pthread_once(&g_release_once, release_init);
+  struct oneios_release_job j = { -1, mem_id, map, map_size, map2, map2_size, fd };
+  if (kgsl_fd >= 0 && (j.kgsl_fd = dup(kgsl_fd)) < 0) {
+    pthread_mutex_lock(&g_release.lock);
+    g_release.refused++;
+    pthread_mutex_unlock(&g_release.lock);
+    return 0;
+  }
+  pthread_mutex_lock(&g_release.lock);
+  if (!g_release.started) {
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&thread, &attr, release_thread, NULL) == 0) {
+      g_release.started = 1;
+#if defined(__linux__)
+      pthread_setname_np(thread, "xh-gpu-free");
+#endif
+    }
+    pthread_attr_destroy(&attr);
+  }
+  if (!g_release.started || g_release.count == ONEIOS_RELEASE_SLOTS) {
+    g_release.refused++;
+    pthread_mutex_unlock(&g_release.lock);
+    if (j.kgsl_fd >= 0) close(j.kgsl_fd);
+    return 0;
+  }
+  g_release.jobs[(g_release.head + g_release.count) % ONEIOS_RELEASE_SLOTS] = j;
+  g_release.count++;
+  g_release.queued++;
+  pthread_cond_signal(&g_release.wake);
+  pthread_mutex_unlock(&g_release.lock);
+  return 1;
+}
+
+void oneios_d2k_release_stats(uint64_t out[6])
+{
+  pthread_once(&g_release_once, release_init);
+  pthread_mutex_lock(&g_release.lock);
+  out[0] = g_release.queued;
+  out[1] = g_release.done;
+  out[2] = g_release.ns;
+  out[3] = g_release.max_ns;
+  out[4] = g_release.refused;
+  out[5] = g_release.count;
+  g_release.max_ns = 0;
+  pthread_mutex_unlock(&g_release.lock);
+}
+
+void oneios_d2k_release_flush(void)
+{
+  pthread_once(&g_release_once, release_init);
+  pthread_mutex_lock(&g_release.lock);
+  while (g_release.count || g_release.busy) pthread_cond_wait(&g_release.idle, &g_release.lock);
+  pthread_mutex_unlock(&g_release.lock);
+}

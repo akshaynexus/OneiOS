@@ -210,10 +210,66 @@ compressing and decompressing, much of it the guest's RAM), `/proc/self/stat`'s 
 task processes not included), and `power_supply/battery/temp`, `current_now` (normalized to mA, preserving the sign) and `status`, with the case and SoC readings this bridge already has. Percentages are of one
 CPU, as top shows them (all eight busy = 800). A part that cannot be read says `-`. Read only; nothing is written.
 How to read it: high `swap` with high `sys` is the host swapping the guest's RAM (the memory fix is another agent's,
-`ram=` held fixed); `xnuhost` far below `host CPU` is other processes (the display helper, surfaceflinger, KGSL's
+`ram=` held fixed); `xnuhost` far below `host CPU` is other processes (iOS's own task processes, the display helper, surfaceflinger, KGSL's
 threads, zram's kswapd); `Charging` with a large current while the case rises is the charger's heat on top.
 Tests: `cargo test -p onebridges thermal::tests::load` (the line from fake `/proc` and battery files, missing files, the
 worker's line at its period). Not run on the phone.
+
+**Which processes (2026-12-12):** right after it, one more line (`procs.rs`):
+
+```
+thermal: 30 s processes: xnuhost 63%; iOS's task processes 120% in 342 (pid 4301 90%, pid 4302 30%, ...); ours 15% (oneios-camera 15%); kernel threads 10% (kworker 10%, ...); the rest of the host 160% (vendor.samsung.hardware.camera.provider-service_64 120%, surfaceflinger 40%, ...); read in 6 ms
+```
+
+Why: `xnuhost N%` is the xnuhost process alone. Each iOS task (backboardd, cameracaptured, SpringBoard, ...) is a host
+process of its own, a child of the task factory `xnuhost-tasks`, so iOS's own code was in the rest with One UI's: in
+zm133's camera preview (S25 Ultra, 2026-12-12) the host was at 529-547% of 800 with `xnuhost 63-73%`, the vCPUs'
+`perf: qos` turns of iOS threads summing to about 120% more, and nothing named the remaining ~340%. The line sums
+every process's utime + stime between two readings (`Procs::read`: the folder `/proc` and each `/proc/PID/stat`, once
+a period, on the worker) and splits them: xnuhost; iOS's task processes (`kind`: a `xnuhost-tasks` child of xnuhost
+and its children; the three busiest by pid, `oneios-tool phone profile --name NAME` matches an iOS name to one); ours
+(xnuhost's other descendants and any `oneios*` program: the camera, display, encoder and audio helpers); kernel threads
+(children of kthreadd, grouped by the name before `/`); and the rest of the host by program, the busiest eight, the
+twelve busiest named by their command line's program (the comm is cut at 15 bytes). `read in N ms` is the reading's
+own cost. Read only; it adds the one scan every 30 s to the load line's named files. Tests: `cargo test -p onebridges
+thermal::tests::processes_line` (a fake `/proc` with xnuhost, its factory and two tasks, a helper, a kernel worker and
+a provider named by its command line). Built into post19; first on the phone in zm135 (2026-12-12): it found
+`audiohalservice.qti 90-99%` and `android.hardware.sensors-service.multihal 58-99%` in every window (docs/booter.md
+2.9d, "The HALs system_server leaves spinning"). Proof on the phone: the line after each `thermal: 30 s: host CPU`
+line, its five shares adding up to about the host's `host CPU` (the irq share of `/proc/stat` is in no process).
+
+**Since post20 (2026-12-12):** a process is the same between two readings when its pid and start time are. post19
+compared names, and a kworker's name carries the workqueue it ran last (`kworker/u17:3-events` then
+`kworker/u17:3+kgsl_worker`), so a kworker that changed queue counted its whole life: zm135's `kworker 78%`, `132%`
+are too high by that. Kernel threads are now grouped by name and workqueue or device (`kernel_group`:
+`kworker/u17:3+kgsl_worker` -> `kworker kgsl_worker`, `irq/245-kgsl_3d0` -> `irq kgsl_3d0`). And a second line, for each
+process outside iOS (ours or the rest of the host, not a kernel thread) that took a quarter of a core or more in the
+last interval (`hot`, at most four), its busiest thread:
+
+```
+thermal: 30 s busy threads: audiohalservice.qti[1234] 99%: thread 'pal_loop' 98% R, 12 switches/s, in running (user space); android.hardware.sensors-service.multihal[1500] 97%: thread 'HwBinder:1500_1' 96% S, 41000 switches/s, in futex, wchan futex_wait_queue
+```
+
+Its threads are read (`/proc/PID/task/TID/stat` and `status`) when it is found busy and at the next reading, so the line
+comes from the second busy interval on; the state letter, the context switches a second and the system call and
+kernel function at the reading (`/proc/PID/task/TID/syscall`, `wchan`; arm64 numbers named by `syscall_name`) tell a
+thread that spins in user space (`R`, few switches, `running`) from one that polls with no timeout or blocks and wakes
+(many switches, `ppoll`/`futex`/`ioctl`). Tests: `thermal::tests::processes_line` (a kworker that changed queue, a
+provider's spinning thread). Built into post20; first booted in zm137 (2026-12-12), where it showed the camera's
+host cost: `vendor.samsung.hardware.camera.provider-service_64 63-66%` and `app_process 24%` with the camera open,
+the provider's busiest thread only 7% (`'vendor.samsung.' 7% S, 362-369 switches/s, in futex`).
+
+**Since post24 (2026-12-12):** the busy threads line also gives the process's thread count and its busiest thread
+groups by name, digits and the separators around them taken out (`thread_group`: `CamX-Thread-12` -> `CamX-Thread`,
+`HwBinder:1500_2` -> `HwBinder`), the four busiest: `...; 87 threads, by name 'CamX-Thread' 30% in 24, 'chi' 12% in 6,
+...`. A process whose time is spread over many threads (zm137's provider) shows where it goes. And `app_process` is
+named by the class it runs (`app_process OneiOSDisplay`: zm137's `app_process 24%` was our display helper, started
+by the switch and so no descendant of xnuhost), and a program whose name holds `OneiOS` is counted as ours. Tests:
+`thermal::tests::processes_line`, `processes_line_display_helper_is_ours`. Not booted yet (post24).
+
+**What zm137 named (2026-12-12):** the camera provider at 63-66% under iOS's Camera is its normal pipeline (104% under
+Samsung's own Camera app on One UI, docs/hardware.md beside the thermal lines); the `app_process OneiOSDisplay` 24% is
+ours, cut by `display-same` (post26, runtime/display/README.md).
 
 **What the clocks did (2026-11-23):** with the load line, one more (`Clocks::read`, `Clocks::line` in `clocks.rs`):
 
@@ -225,9 +281,13 @@ For each cpufreq policy that exists of policy0..policy15 (by name): its CPUs (`r
 period (`/proc/stat`'s `cpuN` lines: all ticks less idle and iowait), and its frequency residency from
 `policyN/stats/time_in_state` (every moment at a frequency, idle or not): the mean frequency, the top (`cpuinfo_max_freq`,
 or the highest listed when a boost frequency is above it), the share at 95% of the top or more and at half or less. A
-policy without time counted says so. Why and how to read it: docs/booter.md 2.6e (with One UI's power HAL gone the
+policy without time counted says so. **The ceiling (rt-spam2, 2026-12-13):** the policy's `scaling_max_freq` at the later sample (every frequency QoS
+request together: a thermal cooling device, One UI's limits) is added as `, ceiling now N MHz` when it is under 95% of
+the top. dec1 (2026-12-13) showed policy6 under half its top 97-100% of the time for 15 minutes at 14-64% busy, which
+a governor alone does not do; this line says whether a ceiling held it there. Why and how to read it: docs/booter.md 2.6e (with One UI's power HAL gone the
 governor alone picks the clocks). Tests: `cargo test -p onebridges thermal::tests::clocks` (a fake S24 Ultra's four
-policies, the X4's boost frequency, two samples). Not run on the phone.
+policies, the X4's boost frequency, two samples), and `clocks_read_with_stat_reuses_discovered_policies` (the ceiling said
+under the top, not at it). Not run on the phone.
 
 **Charging.** The line shows the charge current and status; the bridge does not and will not change charging (nothing
 is written, nothing under `/sys/power`). Samsung's charger already limits current by the case sensor `lrp` (37-39 C,
@@ -235,6 +295,25 @@ is written, nothing under `/sys/power`). Samsung's charger already limits curren
 node) would be the OneOS fork's job, set at the switch and restored at the return, like its CPU caps; worth asking
 for only if the line shows the case still rising with a large `Charging` current while the guest is idle [not
 decided; the nodes named are Samsung's usual ones, not read on this phone].
+
+## clocks-top-hold: the switch's lift of Samsung's ceiling, held (opt-in, 2026-12-13)
+
+This is the one write this bridge can make outside xnuhost (`tophold.rs`, xnuhost's `clocks-top-hold=1`, default 0).
+With `clocks-top=hardware` the switch writes `-1` to Samsung's
+`/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit`. Samsung's HyPer HAL still runs in a session. When a camera
+HAL boost lock ends, HyPer writes One UI's pre-switch ceiling back: 1689600 on the S25 Ultra, which is 1785 MHz on the
+P cores and 1689 MHz on the prime cores (spam3, and the session after it). The bridge reads the switch's
+`control/base/clocks` once at the start: the node's line gives One UI's value and the switch's. At every 5 s step it
+reads the node and writes the switch's value again only when the node reads exactly One UI's value. It leaves alone
+any other value (a live lock's), the kernel's thermal zones, LMh and the step above.
+
+Lines:
+- At the start: `thermal: clocks-top-hold: Samsung's cpufreq_max_limit held at the switch's -1: ...`. It says
+  `nothing to hold` when the switch did not move the node (`clocks-top=oneui`).
+- At each restore: `thermal: Samsung's cpufreq_max_limit read One UI's 1689600 again (HyPer's restore after a lock):
+  written back to the switch's -1 (clocks-top-hold; put back N so far this session)`.
+
+docs/hardware.md 7d has the phone's reading.
 
 ## Messages
 

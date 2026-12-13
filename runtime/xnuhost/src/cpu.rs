@@ -13,7 +13,7 @@
 //! only on its host stack (host calls) or its signal stack, and on aarch64-linux-android Rust's thread-locals go
 //! through pthread keys.
 
-use crate::perf::{Counter, Perf};
+use crate::perf::{Counter, LiveHist, Perf};
 use crate::sysreg::SysregState;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use xnuhost_abi::{XhCpu, XhFrame, XhUpcalls};
@@ -204,10 +204,29 @@ pub struct Vcpu {
     pub run_tid: AtomicU32,
     pub run_seq: AtomicU64,
     pub run_kicked_at: AtomicU64,
+    /// The stall watch (stall.rs), counter ticks, 0 = none. `run_tp` and `run_released_at`: the released thread's trap
+    /// page and the release (written before `run_word`). `idle_wake_at`: another thread raised the idle vCPU's line and
+    /// woke its futex. `sig_sent_at`: another thread signalled this vCPU's thread for its line (the oldest signal not
+    /// yet taken; the handler clears it). `idle_until`: the idle wait's end for the timer. `escape_until`: off its
+    /// pinned core until then (cpu-pin-escape-ms; written by the watch).
+    pub run_tp: AtomicUsize,
+    pub run_released_at: AtomicU64,
+    pub idle_wake_at: AtomicU64,
+    pub sig_sent_at: AtomicU64,
+    pub idle_until: AtomicU64,
+    pub escape_until: AtomicU64,
+    /// How late this vCPU took its timer (the deadline -> the line raised) and an interrupt another thread sent it
+    /// (`idle_wake_at`, `sig_sent_at` -> taken): the stall watch's 10 s line. Indexed by LATE_*: one histogram for the
+    /// signal handler and one for the idle wait each, so each has one writer that nothing interrupts.
+    pub late: [LiveHist; 4],
     /// The uclamp.min this vCPU's own thread carries ([`own_uclamp`], set on that thread only; 0 = Linux's default).
     pub own_uclamp: AtomicU32,
     /// Counter tick when `own_uclamp` was last raised or refreshed during active execution (2 ms downward hysteresis).
     pub own_uclamp_at: AtomicU64,
+    /// rt-trap1: [`place_mask_cached`]'s mask of this vCPU and the tag it was made at ((1 << 32) | PLACE_EPOCH; 0 =
+    /// none). The vCPU's own thread only.
+    place_mask: AtomicU64,
+    place_mask_tag: AtomicU64,
     /// cpu-ui-hold-ms (fix/120fps-latency): the last interactive (realtime/UI) turn's clamp, held by [`idle_clamp`]
     /// until this counter tick (0: expired) so the next beat's work does not start on a cold host core.
     pub ui_until: AtomicU64,
@@ -249,8 +268,17 @@ impl Vcpu {
             run_tid: AtomicU32::new(0),
             run_seq: AtomicU64::new(0),
             run_kicked_at: AtomicU64::new(0),
+            run_tp: AtomicUsize::new(0),
+            run_released_at: AtomicU64::new(0),
+            idle_wake_at: AtomicU64::new(0),
+            sig_sent_at: AtomicU64::new(0),
+            idle_until: AtomicU64::new(0),
+            escape_until: AtomicU64::new(0),
+            late: [const { LiveHist::new() }; 4],
             own_uclamp: AtomicU32::new(0),
             own_uclamp_at: AtomicU64::new(0),
+            place_mask: AtomicU64::new(0),
+            place_mask_tag: AtomicU64::new(0),
             ui_until: AtomicU64::new(0),
             ui_clamp: AtomicU32::new(0),
             gap_wall: AtomicU64::new(0),
@@ -366,6 +394,12 @@ pub type UclampFn = fn(vcpu: usize) -> u32;
 
 static PLACE: AtomicUsize = AtomicUsize::new(0);
 static PLACE_MASK: AtomicUsize = AtomicUsize::new(0);
+/// thread-mask=cluster (rt-trap2): the mask an iOS thread gets (the session's hook, [`set_thread_mask`]).
+static THREAD_MASK: AtomicUsize = AtomicUsize::new(0);
+/// thread-mask=cluster (rt-trap2, 2026-12-13; off, the default: pin): an iOS thread, and a task's service thread, get
+/// the whole mask of their vCPU's kind instead of the vCPU's one core, so a move between vCPUs of a kind is no
+/// `sched_setaffinity` (perf4: 76.7k in 30 s). The vCPU's own thread stays on its core.
+pub static THREAD_MASK_CLUSTER: AtomicBool = AtomicBool::new(false);
 static UCLAMP: AtomicUsize = AtomicUsize::new(0);
 /// drm2kgsl's vCPU clamp while a constrained queue animates (its patch 0008 calls drm2kgsl_vcpu_uclamp): 0 = none.
 /// Only [`release_floor`] reads it: the frame's threads get it at their release, nothing else (2026-11-23).
@@ -574,13 +608,15 @@ fn set_own_uclamp(v: &Vcpu, lo: u32, idle: bool) {
     v.perf.count(crate::perf::Count::VcpuUclampSets, 1);
 }
 
-/// Active-execution variant of [`own_uclamp`]: quantizes `lo` to 64-unit buckets, applies upward changes immediately,
-/// and holds downward drops for 2 ms (`counter_hz / 500`) so rapid context switches between UI and default/background
-/// threads do not hammer `sched_setattr`.
+/// Active-execution variant of [`own_uclamp`]: floors `lo` with any active `cpu-ui-hold-ms` UI floor
+/// ([`idle_clamp`]) before applying `THERMAL_UCLAMP_MAX`, quantizes to 64-unit buckets, applies upward changes
+/// immediately, and holds downward drops for 2 ms (`counter_hz / 500`) so rapid context switches between UI and
+/// default/background threads do not hammer `sched_setattr` or drop the host core's clock mid-burst.
 pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
     if UCLAMP_ALL.load(Relaxed) {
         return;
     }
+    let lo = lo.max(idle_clamp(v, now_ticks));
     let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
     let (clamped, _) = thread_clamp(lo, hi);
     let want = quantize_uclamp(clamped).min(hi);
@@ -713,11 +749,77 @@ pub fn set_place_mask(f: Option<PlaceMaskFn>) {
 pub fn place_mask_for(vcpu: usize) -> u64 {
     bits_fn::<PlaceMaskFn>(PLACE_MASK.load(Acquire)).map_or(0, |f| f(vcpu))
 }
+pub fn set_thread_mask(f: Option<PlaceMaskFn>) {
+    THREAD_MASK.store(fn_bits(f), Release);
+}
+/// The host CPUs an iOS thread released on vCPU `vcpu` gets: with thread-mask=cluster the hook's (its kind's whole
+/// mask), else the vCPU's own ([`place_mask_for`]).
+pub fn thread_mask_for(vcpu: usize) -> u64 {
+    match bits_fn::<PlaceMaskFn>(THREAD_MASK.load(Acquire)) {
+        Some(f) if THREAD_MASK_CLUSTER.load(Relaxed) => f(vcpu),
+        _ => place_mask_for(vcpu),
+    }
+}
+
+/// rt-trap1 (2026-12-13): [`thread_mask_for`] (the mask of the iOS threads `v` releases) as at `epoch` (task::PLACE_EPOCH, read before this call), made once
+/// per epoch: every change of a vCPU's mask (a thermal step, the stall watch's escape and return) bumps the epoch after
+/// it. thread_run asked for the mask at every release before (all1: about 830k releases in 30 s). Only `v`'s own thread
+/// calls it.
+pub fn place_mask_cached(v: &Vcpu, epoch: u32) -> u64 {
+    let tag = 1 << 32 | u64::from(epoch);
+    if v.place_mask_tag.load(Relaxed) == tag {
+        return v.place_mask.load(Relaxed);
+    }
+    let mask = thread_mask_for(v.index());
+    // 0: no plan yet (or none): asked again next time, so a plan set later is never hidden.
+    if mask != 0 {
+        v.place_mask.store(mask, Relaxed);
+        v.place_mask_tag.store(tag, Relaxed);
+    }
+    mask
+}
+
 pub fn set_uclamp(f: Option<UclampFn>) {
     UCLAMP.store(fn_bits(f), Release);
 }
 pub fn uclamp_hook() -> Option<UclampFn> {
     bits_fn(UCLAMP.load(Acquire))
+}
+
+// ---- the stall watch's stamps (stall.rs) ---------------------------------------------------------------------------
+/// Whether vCPU `vcpu` is off its pinned core now (cpu-pin-escape-ms: the stall watch moved it for a hold).
+pub fn escaped(vcpu: usize) -> bool {
+    vcpu < MAX_CPUS && VCPUS[vcpu].escape_until.load(Relaxed) != 0
+}
+
+/// `Vcpu::late`: the timer's line raised by its signal's handler, by the idle wait; an interrupt of another thread
+/// taken by the kick signal's handler, by the idle wait.
+pub const LATE_TIMER: usize = 0;
+pub const LATE_IDLE_TIMER: usize = 1;
+pub const LATE_SIGNAL: usize = 2;
+pub const LATE_IDLE_WAKE: usize = 3;
+
+/// The vCPU's own thread took what another thread sent it (`stamp`: `idle_wake_at` or `sig_sent_at`): how late, for
+/// the 10 s line (`hist`: LATE_IDLE_WAKE or LATE_SIGNAL), and the stamp cleared. A load when nothing was sent.
+#[cfg_attr(any(not(xh_machine), test), allow(dead_code))]
+#[inline]
+fn wake_taken(v: &Vcpu, stamp: &AtomicU64, hist: usize) {
+    let sent = stamp.load(Relaxed);
+    if sent != 0 {
+        stamp.store(0, Relaxed);
+        let now = counter();
+        if now > sent {
+            v.late[hist].add(crate::perf::ticks_ns(now - sent));
+        }
+    }
+}
+
+/// The vCPU's own thread raises its timer's line at `now`: how late after `deadline`, for the 10 s line (`hist`:
+/// LATE_TIMER or LATE_IDLE_TIMER).
+#[cfg_attr(any(not(xh_machine), test), allow(dead_code))]
+#[inline]
+fn timer_taken(v: &Vcpu, hist: usize, deadline: u64, now: u64) {
+    v.late[hist].add(crate::perf::ticks_ns(now.saturating_sub(deadline)));
 }
 
 /// Why [`start`] did not start a vCPU.
@@ -974,6 +1076,8 @@ mod machine {
             m.perf.count(crate::perf::Count::Kicks, 1);
         }
         if v.idle.load(Acquire) != 0 {
+            // the stall watch: woken now (read only while it is still idle with its line up; idle clears it)
+            v.idle_wake_at.store(counter(), Relaxed);
             futex(&v.cpu.irq_pending, libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, 1, None);
         } else if crate::task::kick(v) {
             // it waits for an iOS thread: that thread is kicked
@@ -981,7 +1085,28 @@ mod machine {
                 m.perf.count(crate::perf::Count::KicksDirect, 1);
             }
         } else {
+            // the stall watch: the oldest signal its handler has not taken yet (the handler clears it)
+            let _ = v.sig_sent_at.compare_exchange(0, counter(), Relaxed, Relaxed);
             tgkill(getpid(), v.tid.load(Acquire), sig_kick());
+        }
+    }
+
+    /// The stall watch moved vCPU `index` (its thread's host CPUs changed): its thread, if it sleeps in thread_run's
+    /// wait, wakes and places the iOS thread it released again. A signal that diverts nothing (a host call).
+    pub fn poke(index: usize) {
+        if index < ncpu() {
+            let tid = VCPUS[index].tid.load(Acquire);
+            if tid > 0 {
+                tgkill(getpid(), tid, sig_kick());
+            }
+        }
+    }
+
+    /// The stall watch found idle vCPU `index` asleep with its line up: the idle wait's wake again (a wake with nobody
+    /// asleep does nothing).
+    pub fn wake_idle(index: usize) {
+        if index < ncpu() {
+            futex(&VCPUS[index].cpu.irq_pending, libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, 1, None);
         }
     }
 
@@ -1123,6 +1248,7 @@ mod machine {
 
     pub fn idle(v: &Vcpu) {
         let began = counter();
+        v.idle_wake_at.store(0, Relaxed); // a wake of an earlier idle: not this one's
         v.idle.store(1, Release);
         // An idle vCPU's thread carries no floor: what wakes it (a timer, an IPI) is the kernel's own short work, and a
         // clamp left from the last thread it ran made each of those wakes ask the host for that thread's clock (the
@@ -1148,17 +1274,29 @@ mod machine {
                 if deadline <= now {
                     if gic::pending(v.index()) {
                         v.cpu.irq_pending.store(1, Release);
+                        timer_taken(v, LATE_IDLE_TIMER, deadline, now);
                         break;
                     }
                     // due but not enabled or masked at the GIC: nothing to deliver; sleep the step
-                } else if (deadline - now) / hz == 0 {
-                    step =
-                        libc::timespec { tv_sec: 0, tv_nsec: ticks_to_ns(deadline - now, hz) as libc::c_long + 1000 };
+                    v.idle_until.store(0, Relaxed);
+                } else {
+                    // the stall watch: this wait ends by then, whatever the step
+                    v.idle_until.store(deadline, Relaxed);
+                    if (deadline - now) / hz == 0 {
+                        step = libc::timespec {
+                            tv_sec: 0,
+                            tv_nsec: ticks_to_ns(deadline - now, hz) as libc::c_long + 1000,
+                        };
+                    }
                 }
+            } else {
+                v.idle_until.store(0, Relaxed);
             }
             futex(&v.cpu.irq_pending, libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, 0, Some(&step));
         }
+        v.idle_until.store(0, Relaxed);
         v.idle.store(0, Release);
+        wake_taken(v, &v.idle_wake_at, LATE_IDLE_WAKE);
         v.perf.count(crate::perf::Count::TicksIdle, counter() - began);
     }
 
@@ -1492,6 +1630,8 @@ mod machine {
                     unsafe { libc::pause() };
                 }
             }
+            // the stall watch: a signal another thread sent for this vCPU's line is taken here
+            wake_taken(v, &v.sig_sent_at, LATE_SIGNAL);
             if signo == sig_timer() {
                 if v.timer_programming.load(Acquire) {
                     v.timer_signal_pending.store(true, Release);
@@ -1502,6 +1642,9 @@ mod machine {
                     return restore();
                 }
                 v.cpu.irq_pending.store(1, Release);
+                if v.timer_armed.load(Relaxed) {
+                    timer_taken(v, LATE_TIMER, v.timer_deadline.load(Relaxed), counter());
+                }
             }
             maybe_interrupt(v, uc);
             return restore();
@@ -1677,6 +1820,21 @@ mod machine {
         let (tid, me) = unsafe { (libc::gettid(), libc::pthread_self()) };
         v.tid.store(tid, Release);
         v.thread.store(me as usize, Release);
+        // The host's timer slack: Linux ends this thread's timed sleeps (the idle wait to the guest timer's deadline)
+        // up to that much late, and a thread inherits it from the one that made it; Android gives a background app's
+        // threads 40 ms (its task profiles), and xnuhost descends from an app's shell. The kernel's default, 50 us,
+        // whatever came.
+        // SAFETY: prctl of this thread's timer slack, with plain numbers.
+        let slack = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK) };
+        // SAFETY: as above.
+        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 50_000 as libc::c_ulong) };
+        if index == 0 || slack > 50_000 {
+            xh_core::logi!(
+                "cpu{}: the host's timer slack as inherited: {} us; the vCPU's thread takes 50 us",
+                index,
+                slack / 1000
+            );
+        }
         let (tpidr, x18): (u64, u64);
         // SAFETY: reads this thread's TPIDR_EL0 and x18 (the host's, restored around every host call and signal).
         unsafe {
@@ -1942,6 +2100,8 @@ mod machine {
         false
     }
     pub fn wake_irq(_index: usize) {}
+    pub fn poke(_index: usize) {}
+    pub fn wake_idle(_index: usize) {}
     pub fn timer_set(v: &Vcpu, deadline: u64) {
         v.timer_armed.store(deadline != u64::MAX, Relaxed);
         v.timer_deadline.store(deadline, Relaxed);
@@ -2005,6 +2165,7 @@ pub(crate) mod tests {
     /// thermal-cap-uclamp-max: the switch's values, the step's ceiling, and the release pair never min above max.
     #[test]
     fn thermal_ceiling_and_thread_clamp() {
+        let _m = machine();
         assert_eq!(parse_thermal_ceiling("448"), 448);
         assert_eq!(parse_thermal_ceiling(" 1 "), 1);
         for off in ["0", "1024", "4096", "", "-1", "high"] {
@@ -2071,6 +2232,52 @@ pub(crate) mod tests {
         assert_eq!(v.ui_until.load(Relaxed), now + 20 * hz);
         assert_eq!(idle_clamp(v, now + 20 * hz), 0);
         set_ui_hold(10);
+    }
+
+    #[test]
+    fn own_uclamp_active_preserves_ui_hold_floor_and_respects_thermal_cap() {
+        let _m = machine();
+        init(2).unwrap();
+        let hz = counter_hz();
+        let ms = hz / 1000;
+        let v = vcpu(0);
+        let prev_all = UCLAMP_ALL.swap(false, Relaxed);
+        let prev_hi = THERMAL_UCLAMP_MAX.swap(1024, Relaxed);
+        let prev_hold = UI_HOLD_TICKS.load(Relaxed);
+        v.own_uclamp.store(0, Relaxed);
+        v.own_uclamp_at.store(0, Relaxed);
+        v.ui_until.store(0, Relaxed);
+        v.ui_clamp.store(0, Relaxed);
+
+        set_ui_hold(20);
+        let t0 = 100 * hz;
+        stamp_ui_turn(v, 1, t0, 768);
+        own_uclamp_active(v, 768, t0);
+        assert_eq!(v.own_uclamp.load(Relaxed), 768);
+
+        // Intervening background turn (>2 ms after last raise, still within 20 ms UI hold) keeps the UI floor.
+        let t1 = t0 + 5 * ms;
+        own_uclamp_active(v, 0, t1);
+        assert_eq!(v.own_uclamp.load(Relaxed), 768);
+
+        // Thermal ceiling still caps the held UI floor when active.
+        THERMAL_UCLAMP_MAX.store(448, Relaxed);
+        let t2 = t1 + 5 * ms;
+        own_uclamp_active(v, 0, t2);
+        assert_eq!(v.own_uclamp.load(Relaxed), 448);
+
+        // Once the UI hold expires (now >= ui_until) and thermal ceiling is lifted, a background turn drops to 0.
+        THERMAL_UCLAMP_MAX.store(1024, Relaxed);
+        let t3 = t0 + 20 * ms;
+        own_uclamp_active(v, 0, t3);
+        assert_eq!(v.own_uclamp.load(Relaxed), 0);
+
+        // Restore shared globals.
+        UCLAMP_ALL.store(prev_all, Relaxed);
+        THERMAL_UCLAMP_MAX.store(prev_hi, Relaxed);
+        UI_HOLD_TICKS.store(prev_hold, Relaxed);
+        v.ui_until.store(0, Relaxed);
+        v.ui_clamp.store(0, Relaxed);
     }
 
     /// The floor a release gives (2026-11-23): drm2kgsl's animation clamp only reaches the frame's threads.

@@ -1,0 +1,304 @@
+ONEIOS (0022, rt-spam2, 2026-12-13; gpu-blob-share): a live guest-BO import shared by its pages. A context's blob over
+exactly the pages (and discard generation, and KGSL flags) of a live single-dma-buf import, another context's (the
+render server compositing an app's IOSurface), binds that import into its own VBO: no udmabuf, no GPUOBJ_IMPORT.
+Imports are counted; each object unbinds its own range at its free and the last one frees the KGSL object. Off unless
+xnuhost sets drm2kgsl_renderer_blob_share_set(1). Counts: drm2kgsl_renderer_blob_share_stats.
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -452,6 +452,7 @@
+    uint64_t cache_k1, cache_k2, cache_gen;
+    uint32_t cache_flags;
+    bool cache_recur;   /* v2: made again over pages freed before (or taken from the cache): may be kept at its free */
++   struct kgsl_blob_share *share;   /* ONEIOS (0022): the live import it shares (gpu-blob-share), NULL: its own */
+ };
+ DEFINE_CAST(drm_object, kgsl_object)
+ 
+@@ -510,6 +511,7 @@
+    int pending_hit_fd;
+    bool destroying;
+    bool pending_recur;   /* v2: the coming blob is made again over pages freed before */
++   struct kgsl_blob_share *pending_share;   /* ONEIOS (0022): the pending hit is a share (a ref of it) */
+ 
+    /* The guest hands a guest-allocated BO's pages back to its own allocator once the resource
+     * is gone, so a stale VBO range of such a BO maps pages the guest has since given to something
+@@ -1413,6 +1415,186 @@
+ }
+ 
+ /*
++ * ONEIOS (0022, rt-spam2, 2026-12-13): live imports shared by their pages (xnuhost's gpu-blob-share=1; 0, the default:
++ * off). The render server makes a guest BO over the pages of a surface another process already made one over (an
++ * app's IOSurface it composites: the guest's `pages of another process's surfaces`). Each such make cost a udmabuf
++ * over the pages, a GPUOBJ_IMPORT and a bind (blob3 H4, extreme app spam: 200-305 makes in 10 s at 2-3 ms under load,
++ * nearly all of it in the udmabuf and the import), and the import cache (0019) cannot help: the other import is alive,
++ * in another context. KGSL's ids are the process's (every context's descriptor is xnuhost's), so a live import of
++ * exactly these pages (the same key as 0019's: the page list's two hashes, the size, the discard generation) and the
++ * same KGSL flags is bound into this context's VBO as it is: no udmabuf, no import, only the bind. The import is
++ * counted (refs): an object of it unbinds its own range at its free, and only the last one frees the KGSL object.
++ * Each share holds a dup of the dma-buf for its resource. A bind KGSL refuses for a shared import falls back to an
++ * import of the object's own (counted). Kept to single-dma-buf guest BOs of contexts that unbind freed BOs, and to one
++ * object per context (an object's free unbinds its child over its context's whole slice), at most 8 contexts an import.
++ */
++#define KGSL_BLOB_SHARES 2048
++#define KGSL_BLOB_SHARE_HOLDERS 8
++struct kgsl_blob_share {
++   uint32_t refs;   /* 0: free slot */
++   /* the contexts holding it, one ref each: an object's free unbinds its child over its context's whole slice, so two
++    * objects of one context never share an import */
++   struct kgsl_context *holders[KGSL_BLOB_SHARE_HOLDERS];
++   uint32_t mem_id, kgsl_flags;
++   int dmabuf_fd;   /* the share's own dup, closed with the last ref */
++   uint64_t k1, k2, gen, size;
++};
++static struct {
++   pthread_mutex_t lock;
++   bool on;
++   uint32_t live;
++   struct kgsl_blob_share s[KGSL_BLOB_SHARES];
++   /* looks (makes with a key), shared, shared by the render server, imports registered, freed with the last ref,
++    * table full, binds refused (imported anew) */
++   uint64_t looks, shared, shared_render, registered, last, full, refused;
++} g_share = { .lock = PTHREAD_MUTEX_INITIALIZER };
++
++void drm2kgsl_renderer_blob_share_set(int on);
++void
++drm2kgsl_renderer_blob_share_set(int on)
++{
++   pthread_mutex_lock(&g_share.lock);
++   g_share.on = on != 0;
++   pthread_mutex_unlock(&g_share.lock);
++}
++
++void drm2kgsl_renderer_blob_share_stats(uint64_t out[8]);
++void
++drm2kgsl_renderer_blob_share_stats(uint64_t out[8])
++{
++   pthread_mutex_lock(&g_share.lock);
++   out[0] = g_share.looks;
++   out[1] = g_share.shared;
++   out[2] = g_share.shared_render;
++   out[3] = g_share.registered;
++   out[4] = g_share.last;
++   out[5] = g_share.full;
++   out[6] = g_share.refused;
++   out[7] = g_share.live;
++   pthread_mutex_unlock(&g_share.lock);
++}
++
++static bool
++kgsl_blob_share_on(void)
++{
++   return p_atomic_read(&g_share.on);
++}
++
++/* A live import of these pages for `kctx`'s coming get_blob: its id, flags and a dup of its dma-buf in the context's
++ * pending hit (as a cache hit), one more ref. */
++static bool
++kgsl_blob_share_take(struct kgsl_context *kctx, uint64_t k1, uint64_t k2, uint64_t gen, uint64_t size)
++{
++   bool took = false;
++   pthread_mutex_lock(&g_share.lock);
++   if (g_share.on && k1) {
++      g_share.looks++;
++      for (unsigned i = 0; i < KGSL_BLOB_SHARES && !took; i++) {
++         struct kgsl_blob_share *e = &g_share.s[i];
++         if (!e->refs || e->k1 != k1 || e->k2 != k2 || e->size != size || e->gen != gen)
++            continue;
++         if (e->refs >= KGSL_BLOB_SHARE_HOLDERS)
++            continue;
++         bool held = false;   /* this context holds it already: an import of its own */
++         for (unsigned h = 0; h < e->refs; h++)
++            held |= e->holders[h] == kctx;
++         if (held)
++            continue;
++         int fd = os_dupfd_cloexec(e->dmabuf_fd);
++         if (fd < 0)
++            break;
++         e->holders[e->refs++] = kctx;
++         kctx->pending_hit_mem = e->mem_id;
++         kctx->pending_hit_flags = e->kgsl_flags;
++         kctx->pending_hit_fd = fd;
++         kctx->pending_share = e;
++         g_share.shared++;
++         if (kctx->oneios_class == OG_CLASS_RENDER)
++            g_share.shared_render++;
++         took = true;
++      }
++   }
++   pthread_mutex_unlock(&g_share.lock);
++   return took;
++}
++
++/* `kctx`'s ref less; true when it was the last (the caller frees the KGSL object). */
++static bool
++kgsl_blob_share_put(struct kgsl_blob_share *e, struct kgsl_context *kctx)
++{
++   bool last = false;
++   pthread_mutex_lock(&g_share.lock);
++   for (unsigned h = 0; h < e->refs; h++) {
++      if (e->holders[h] == kctx) {
++         e->holders[h] = e->holders[e->refs - 1];
++         break;
++      }
++   }
++   if (e->refs && --e->refs == 0) {
++      close(e->dmabuf_fd);
++      memset(e, 0, sizeof(*e));
++      g_share.live--;
++      g_share.last++;
++      last = true;
++   }
++   pthread_mutex_unlock(&g_share.lock);
++   return last;
++}
++
++/* A pending hit that was a share and is not used: its ref back (the KGSL object freed only with the last). */
++static void
++kgsl_blob_share_drop_pending(struct kgsl_context *kctx)
++{
++   if (kctx->pending_share && kgsl_blob_share_put(kctx->pending_share, kctx))
++      kgsl_free_gpuobj(kctx->base.fd, kctx->pending_hit_mem);
++   kctx->pending_share = NULL;
++}
++
++/* KGSL refused to bind `obj`'s shared import into its context: its ref back (the KGSL object freed with the last), counted; the caller imports one of its own. */
++static void
++kgsl_blob_share_refused(struct kgsl_context *kctx, struct kgsl_object *obj)
++{
++   pthread_mutex_lock(&g_share.lock);
++   g_share.refused++;
++   pthread_mutex_unlock(&g_share.lock);
++   if (kgsl_blob_share_put(obj->share, kctx))
++      kgsl_free_gpuobj(kctx->base.fd, obj->mem_id);
++   obj->share = NULL;
++   obj->mem_id = 0;
++}
++
++/* A fresh single-dma-buf import of a keyed guest BO: shareable from now on. */
++static void
++kgsl_blob_share_register(struct kgsl_context *kctx, struct kgsl_object *obj)
++{
++   if (!kgsl_blob_share_on() || obj->share || !obj->cache_k1 || !kctx->unbind_freed || kctx->destroying ||
++       obj->dmabuf_fd < 0)
++      return;
++   int fd = os_dupfd_cloexec(obj->dmabuf_fd);
++   if (fd < 0)
++      return;
++   pthread_mutex_lock(&g_share.lock);
++   struct kgsl_blob_share *slot = NULL;
++   for (unsigned i = 0; i < KGSL_BLOB_SHARES && !slot; i++)
++      if (!g_share.s[i].refs)
++         slot = &g_share.s[i];
++   if (slot) {
++      *slot = (struct kgsl_blob_share) {
++         .refs = 1, .holders = { kctx }, .mem_id = obj->mem_id, .kgsl_flags = obj->cache_flags, .dmabuf_fd = fd,
++         .k1 = obj->cache_k1, .k2 = obj->cache_k2, .gen = obj->cache_gen, .size = obj->blob_size,
++      };
++      g_share.live++;
++      g_share.registered++;
++      obj->share = slot;
++   } else {
++      g_share.full++;
++   }
++   pthread_mutex_unlock(&g_share.lock);
++   if (!slot)
++      close(fd);
++}
++
++/*
+  * ONEIOS (0019): the import cache (xnuhost's gpu-blob-cache=N, 0 the default: off). A guest-allocated BO of one dma-buf
+  * costs a udmabuf over its pages, a GPUOBJ_IMPORT and a bind; Metal frees and makes BOs over the same guest pages all
+  * the time (perf2/ig5: 293-864 blobs in 10 s at a mean of 0.4-5.4 ms, max 16 ms, the render server's in its command
+@@ -1722,7 +1904,10 @@
+ kgsl_blob_cache_take(struct kgsl_context *kctx, uint64_t k1, uint64_t k2, uint64_t gen, uint64_t size)
+ {
+    if (kctx->pending_hit_fd >= 0) {   /* a take not followed by its get_blob: not reused, freed */
+-      kgsl_free_gpuobj(kctx->base.fd, kctx->pending_hit_mem);
++      if (kctx->pending_share)   /* ONEIOS (0022): a share: its ref back */
++         kgsl_blob_share_drop_pending(kctx);
++      else
++         kgsl_free_gpuobj(kctx->base.fd, kctx->pending_hit_mem);
+       close(kctx->pending_hit_fd);
+       kctx->pending_hit_fd = -1;
+    }
+@@ -1781,6 +1966,13 @@
+       kctx->pending_gen = gen;
+    }
+    pthread_mutex_unlock(&g_blob_cache.lock);
++   /* ONEIOS (0022): no cached import: a live one of these pages (another context's, often another process's surface) */
++   if (!hit && kgsl_blob_share_on()) {
++      hit = kgsl_blob_share_take(kctx, k1, k2, gen, size);
++      kctx->pending_k1 = k1;   /* the import made on a miss is registered under them */
++      kctx->pending_k2 = k2;
++      kctx->pending_gen = gen;
++   }
+    return hit;
+ }
+ 
+@@ -1973,6 +2165,21 @@
+    if (kctx->unbind_freed && obj->guest_alloc)
+       unbound = kgsl_vbo_op(kctx, obj->mem_id, kctx->va_slice_base, kctx->va_slice_size,
+                             KGSL_GPUMEM_RANGE_OP_UNBIND);
++   if (obj->share) {   /* ONEIOS (0022): a shared import: its range is unbound; the KGSL object goes with the last ref */
++      const bool last = kgsl_blob_share_put(obj->share, kctx);
++      obj->share = NULL;
++      if (!last) {
++         if (!oneios_d2k_release_later(-1, 0, obj->host_map, obj->host_map ? obj->host_map_size : 0, NULL, 0,
++                                       obj->dmabuf_fd)) {
++            if (obj->host_map)
++               munmap(obj->host_map, obj->host_map_size);
++            if (obj->dmabuf_fd >= 0)
++               close(obj->dmabuf_fd);
++         }
++         free(obj);
++         return;
++      }
++   }
+    if (!unbound && kgsl_blob_cache_park(kctx, obj)) {   /* ONEIOS (0019): the import, unbound, kept for these pages */
+       free(obj);
+       return;
+@@ -3761,7 +3968,10 @@
+       kctx->pending_guest_fd = -1;
+    }
+    if (kctx->pending_hit_fd >= 0) {   /* ONEIOS (0019): a cached import taken for a blob that failed: freed */
+-      kgsl_free_gpuobj(kctx->base.fd, kctx->pending_hit_mem);
++      if (kctx->pending_share)   /* ONEIOS (0022): a share: its ref back */
++         kgsl_blob_share_drop_pending(kctx);
++      else
++         kgsl_free_gpuobj(kctx->base.fd, kctx->pending_hit_mem);
+       close(kctx->pending_hit_fd);
+       kctx->pending_hit_fd = -1;
+    }
+@@ -4159,8 +4369,12 @@
+       uint32_t mem_id;
+       if (hit && kctx->pending_hit_flags == kgsl_flags) {
+          mem_id = kctx->pending_hit_mem;
++         obj->share = kctx->pending_share;   /* ONEIOS (0022): NULL for the cache's own import */
++         kctx->pending_share = NULL;
+       } else {
+-         if (hit)   /* other flags than its import's: imported again from the same dma-buf */
++         if (hit && kctx->pending_share)   /* ONEIOS (0022): a share of other flags: its ref back, imported anew */
++            kgsl_blob_share_drop_pending(kctx);
++         else if (hit)   /* other flags than its import's: imported again from the same dma-buf */
+             kgsl_free_gpuobj(dctx->fd, kctx->pending_hit_mem);
+          const uint64_t t_import = kgsl_blob_cache_now();   /* ONEIOS (0020) */
+          mem_id = kgsl_import_dmabuf(dctx->fd, gfd, kgsl_flags);
+@@ -4184,6 +4398,19 @@
+       const uint64_t t_bind = kgsl_blob_cache_now();
+       int bret = kgsl_vbo_bind(kctx, obj, obj->iova);
+       kgsl_blob_step(&g_blob_steps.binds, &g_blob_steps.bind_ns, 1, t_bind);
++      if (bret && obj->share) {   /* ONEIOS (0022): KGSL refused the shared import here: one of its own */
++         kgsl_blob_share_refused(kctx, obj);
++         mem_id = obj->mem_id = kgsl_import_dmabuf(dctx->fd, gfd, kgsl_flags);
++         if (mem_id) {
++            bret = kgsl_vbo_bind(kctx, obj, obj->iova);
++         } else {   /* freed below as an object without an import: its dma-buf closed here */
++            close(gfd);
++            obj->dmabuf_fd = -1;
++            bret = -ENOMEM;
++         }
++      }
++      if (!bret && !obj->share)   /* ONEIOS (0022): its own import, shareable from now on */
++         kgsl_blob_share_register(kctx, obj);
+       if (bret) {
+          drm_err("guest-alloc bind failed blob_id=%" PRIu64 " iova=0x%" PRIx64,
+                  blob_id, obj->iova);

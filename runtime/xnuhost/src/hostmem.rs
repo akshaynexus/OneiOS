@@ -5,9 +5,11 @@
 //! the kernel's own (slab, stacks, page tables, vmalloc, per-CPU), the kept processes, zram's pool, the dma-buf heaps'
 //! page pools, KGSL's pool, the vendor's regions (Samsung's RBIN, ION), the watermarks MemAvailable keeps back.
 //!
-//! One line at the start (before the guest's RAM is held) and one at the session's lowest MemAvailable (written at the
-//! stop): `memory: the host at the start ...` and `memory: the host at its lowest ...`. Read only, and cheap: a few
-//! small files, one walk of /proc/PID/status (at most once a minute). The pure parts below are host-tested.
+//! Lines at the start (before the guest's RAM is held) and at the session's lowest MemAvailable (written at the stop):
+//! `memory: the host at the start ...` and `memory: the host at its lowest ...`, each followed by its `, more:`,
+//! `, slab by cache (MiB):` and `, processes by anonymous memory (MiB):` lines (2026-12-11: one line of all of it was
+//! cut at 1023 bytes). Read only, and cheap: a few small files, /proc/slabinfo, one walk of /proc/PID/status (at most
+//! every 10 s at a new low). The pure parts below are host-tested.
 
 use std::fmt::Write as _;
 
@@ -120,9 +122,12 @@ pub fn meminfo_text(m: &[(String, u64)]) -> String {
         g("SwapTotal"),
         g("SwapCached"),
     );
+    // A region's free part (CmaFree, RbinFree) is printed at 0 too where its total is there: the camera takes all of it
+    // (zm97, zm99: CmaFree 303-309 MiB at the start, under 1 MiB at the lowest, so the line did not say so).
+    let region_free = |k: &str| k.strip_suffix("Free").is_some_and(|r| get(m, &format!("{r}Total")) != 0);
     let others: Vec<String> = m
         .iter()
-        .filter(|(k, v)| *v >= MIB && !STANDARD.contains(&k.as_str()))
+        .filter(|(k, v)| (*v >= MIB || region_free(k)) && !STANDARD.contains(&k.as_str()))
         .map(|(k, v)| format!("{k} {}", v / MIB))
         .collect();
     if !others.is_empty() {
@@ -244,6 +249,93 @@ pub fn walk_procs() -> Vec<Proc> {
         .collect()
 }
 
+// ---- a camera provider that keeps what it was given (host-provider-swap-max) ---------------------------------------
+
+/// Whether a process's name is a camera provider HAL's (`vendor.samsung.hardware.camera.provider-service_64`,
+/// `android.hardware.camera.provider@2.7-service`, ...). /proc's Name is cut at 15 bytes, so the command line is read.
+pub fn is_camera_provider(cmdline: &str) -> bool {
+    let program = cmdline.split('\0').next().unwrap_or("");
+    let base = program.rsplit('/').next().unwrap_or(program);
+    base.contains("camera.provider")
+}
+
+/// The camera providers to restart: those whose swap is above `max` bytes (0: none), as (pid, swap).
+pub fn swollen(providers: &[(i32, u64)], max: u64) -> Vec<(i32, u64)> {
+    if max == 0 {
+        return Vec::new();
+    }
+    providers.iter().copied().filter(|&(_, swap)| swap > max).collect()
+}
+
+/// When [`restart_swollen_providers`] last ended a camera provider (None: never in this process).
+static RESTARTED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// When this session restarted a camera provider (`host-provider-swap-max`), if it did: the camera's list waits for it
+/// to register again (zm108, zm129: the helper started 3.46-3.50 s after the restart, before Samsung's provider was
+/// registered again, took `external/0` with no camera, and iOS had no camera all session; 3.66 s and more was enough).
+pub fn provider_restarted_at() -> Option<std::time::Instant> {
+    *RESTARTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Samsung's camera provider keeps what each camera session gave it (2026-12-10, S25 Ultra: after 12 h and about 30
+/// sessions with the camera, `vendor.samsung.hardware.camera.provider-service_64` held 11.1 GiB of swap in 171046
+/// mappings, 2.4 GiB of the host's RAM in zram, and the guest got 2816 MiB of 11 GiB; one restart gave back MemAvailable
+/// 4.3 -> 7.3 GiB). Before the guest's RAM is sized, each camera provider above `max` bytes of swap is ended with
+/// SIGTERM; init starts it again (it is a HAL service: One UI's camera and the camera helper find it once more), and
+/// this waits up to 3 s for each one's memory to be freed. One line says what was done, None when nothing was.
+pub fn restart_swollen_providers(max: u64) -> Option<String> {
+    if max == 0 {
+        return None;
+    }
+    let Ok(dir) = std::fs::read_dir("/proc") else { return None };
+    let providers: Vec<(i32, u64)> = dir
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+        .filter(|&pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|c| is_camera_provider(&String::from_utf8_lossy(&c)))
+        })
+        .filter_map(|pid| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            Some((pid, parse_status(&status)?.swap))
+        })
+        .collect();
+    let restart = swollen(&providers, max);
+    if restart.is_empty() {
+        return None;
+    }
+    let mut done = Vec::new();
+    *RESTARTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+    for (pid, swap) in restart {
+        // SAFETY: pidfd_open(2) and kill(2) on a pid just read; poll(2) on the descriptor, closed here.
+        let outcome = unsafe {
+            let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32;
+            if libc::kill(pid, libc::SIGTERM) != 0 {
+                if fd >= 0 {
+                    libc::close(fd);
+                }
+                "could not be ended"
+            } else if fd < 0 {
+                "ended"
+            } else {
+                let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                let gone = libc::poll(&mut p, 1, 3000) == 1;
+                libc::close(fd);
+                if gone {
+                    "ended, its memory freed"
+                } else {
+                    "ended, still exiting after 3 s"
+                }
+            }
+        };
+        done.push(format!("pid {pid} with {} MiB of swap: {outcome}", swap / MIB));
+    }
+    Some(format!(
+        "memory: a camera provider held more than {} MiB of swap (host-provider-swap-max): {}; init starts it again",
+        max / MIB,
+        done.join("; ")
+    ))
+}
 /// The zram devices, each zram_text; "" without one.
 fn zram_all(page: u64) -> String {
     let Ok(dir) = std::fs::read_dir("/sys/block") else { return String::new() };
@@ -300,28 +392,85 @@ fn pools_text(page: u64) -> String {
     parts.join("; ")
 }
 
-/// The line's text: meminfo in full (`meminfo` the file xnuhost reads, ram-meminfo), zram, the pools and vm settings,
-/// and with `procs` the walk's top 14 by name. "" when meminfo cannot be read.
-pub fn breakdown(meminfo: &str, procs: bool) -> String {
-    let Ok(text) = std::fs::read_to_string(meminfo) else { return String::new() };
+/// /proc/slabinfo's caches by the RAM their slabs hold (num_slabs x pagesperslab pages, what SUnreclaim and
+/// SReclaimable count), largest first, the first `top` of those with 1 MiB or more: "vm_area_struct 640 (3312k in
+/// use), vma_lock 205 (3310k), ...; all caches S MiB; VMAs N" (N: vm_area_struct objects in use, every process's
+/// maps). None when the text has no cache line. Version 2.1's columns: name active_objs num_objs objsize objperslab
+/// pagesperslab : tunables .. : slabdata active_slabs num_slabs sharedavail.
+pub fn slab_text(slabinfo: &str, page: u64, top: usize) -> Option<String> {
+    let mut caches: Vec<(&str, u64, u64)> = slabinfo
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("slabinfo"))
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let slabdata = w.iter().position(|x| *x == "slabdata")?;
+            let num = |i: usize| w.get(i).and_then(|x| x.parse::<u64>().ok());
+            let (active, per_slab, slabs) = (num(1)?, num(5)?, num(slabdata + 2)?);
+            Some((w[0], slabs * per_slab * page, active))
+        })
+        .collect();
+    if caches.is_empty() {
+        return None;
+    }
+    let all: u64 = caches.iter().map(|c| c.1).sum();
+    let vmas = caches.iter().find(|c| c.0 == "vm_area_struct").map(|c| c.2);
+    caches.sort_by_key(|c| std::cmp::Reverse(c.1));
+    let listed: Vec<String> = caches
+        .iter()
+        .filter(|c| c.1 >= MIB)
+        .take(top)
+        .map(|(name, bytes, active)| format!("{name} {} ({}k in use)", bytes / MIB, active / 1000))
+        .collect();
+    let mut s = format!("{}; all caches {} MiB", listed.join(", "), all / MIB);
+    if let Some(n) = vmas {
+        let _ = write!(s, "; VMAs {}k", n / 1000);
+    }
+    Some(s)
+}
+
+/// slab_text of this host's /proc/slabinfo (root only; None where it cannot be read), the largest 8 caches. One read of
+/// a few hundred lines: only at the start, a new low and a pressure event.
+pub fn slab_now() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/slabinfo").ok()?;
+    slab_text(&text, xh_core::sys::page_size(), 8)
+}
+
+/// The breakdown's parts, each a line of its own (a log line holds 1023 bytes: one line of all of it was cut, the
+/// processes first): meminfo in full (`meminfo` the file xnuhost reads, ram-meminfo); zram, the pools and vm settings;
+/// the slab by cache (slab_now). Empty when meminfo cannot be read; a part that has nothing is left out.
+pub struct Breakdown {
+    pub meminfo: String,
+    pub more: String,
+    pub slab: Option<String>,
+}
+
+/// The breakdown now (Breakdown); None when meminfo cannot be read.
+pub fn breakdown(meminfo: &str) -> Option<Breakdown> {
+    let text = std::fs::read_to_string(meminfo).ok()?;
     let m = parse_meminfo(&text);
     if get(&m, "MemTotal") == 0 {
-        return String::new();
+        return None;
     }
     let page = xh_core::sys::page_size();
-    let mut s = meminfo_text(&m);
-    let z = zram_all(page);
-    if !z.is_empty() {
-        let _ = write!(s, "; {z}");
+    let more: Vec<String> = [zram_all(page), pools_text(page)].into_iter().filter(|s| !s.is_empty()).collect();
+    Some(Breakdown { meminfo: meminfo_text(&m), more: more.join("; "), slab: slab_now() })
+}
+
+/// The breakdown's lines under `head` ("memory: the host at the start (...)"): the meminfo part on the head's own line
+/// (as before), then `head, more: ...`, `head, slab by cache (MiB): ...`, and with `procs` (the walk's text)
+/// `head, processes by anonymous memory (MiB): ...`.
+pub fn breakdown_lines(head: &str, b: &Breakdown, procs: Option<&str>) -> Vec<String> {
+    let mut lines = vec![format!("{head}: {}", b.meminfo)];
+    if !b.more.is_empty() {
+        lines.push(format!("{head}, more: {}", b.more));
     }
-    let p = pools_text(page);
-    if !p.is_empty() {
-        let _ = write!(s, "; {p}");
+    if let Some(s) = &b.slab {
+        lines.push(format!("{head}, slab by cache (MiB): {s}"));
     }
-    if procs {
-        let _ = write!(s, "; processes by anonymous memory (MiB): {}", procs_text(&walk_procs(), 14));
+    if let Some(p) = procs {
+        lines.push(format!("{head}, processes by anonymous memory (MiB): {p}"));
     }
-    s
+    lines
 }
 
 #[cfg(test)]
@@ -344,8 +493,9 @@ HugePages_Total:       0\nHugepagesize:       2048 kB\n";
         assert!(t.starts_with("MemTotal 11083, MemFree 878, MemAvailable 8458; anonymous 400, page cache 5759"), "{t}");
         assert!(t.contains("the kernel's: unreclaimable slab 300, reclaimable slab 200, kernel stacks 40, page tables 60, vmalloc 150, per-CPU 12"), "{t}");
         assert!(t.contains("swap 547 of 12287 used"), "{t}");
-        // the vendor's and CMA as the kernel names them; under 1 MiB (CmaFree, RbinAlloced) left out
-        assert!(t.ends_with("; other keys: CmaTotal 400, RbinTotal 700"), "{t}");
+        // the vendor's and CMA as the kernel names them; under 1 MiB left out (RbinAlloced), but a region's free part
+        // (CmaFree) is said at 0 where its total is there
+        assert!(t.ends_with("; other keys: CmaTotal 400, CmaFree 0, RbinTotal 700"), "{t}");
     }
 
     #[test]
@@ -377,5 +527,48 @@ HugePages_Total:       0\nHugepagesize:       2048 kB\n";
             "surfaceflinger 92 (swap 31), xnuhost-task x2 2 (shmem 4); all 4 processes: anonymous 94 MiB, swap 31 MiB"
         );
         assert_eq!(procs_text(&list, 1), "surfaceflinger 92 (swap 31); all 4 processes: anonymous 94 MiB, swap 31 MiB");
+    }
+
+    #[test]
+    fn slab_by_cache() {
+        // the S25 Ultra's /proc/slabinfo on One UI (2026-12-11), four caches
+        let text = "slabinfo - version: 2.1\n\
+# name            <active_objs> <num_objs> <objsize> <objperslab> <pagesperslab> : tunables <limit> <batchcount> <sharedfactor> : slabdata <active_slabs> <num_slabs> <sharedavail>\n\
+vma_lock          379890 515392     64   64    1 : tunables    0    0    0 : slabdata   8053   8053      0\n\
+vm_area_struct    379732 406940    200   20    1 : tunables    0    0    0 : slabdata  20347  20347      0\n\
+task_struct         5980   7254   4800    6    8 : tunables    0    0    0 : slabdata   1209   1209      0\n\
+kmalloc-8              5      8      8  512    1 : tunables    0    0    0 : slabdata      1      1      0\n";
+        let s = slab_text(text, 4096, 8).unwrap();
+        assert_eq!(
+            s,
+            "vm_area_struct 79 (379k in use), task_struct 37 (5k in use), vma_lock 31 (379k in use); all caches 148 MiB; VMAs 379k"
+        );
+        assert_eq!(slab_text(text, 4096, 1).unwrap(), "vm_area_struct 79 (379k in use); all caches 148 MiB; VMAs 379k");
+        assert!(slab_text("slabinfo - version: 2.1\n", 4096, 8).is_none());
+        let b = Breakdown { meminfo: "MemTotal 1".into(), more: String::new(), slab: Some("x 1".into()) };
+        assert_eq!(
+            breakdown_lines("memory: h", &b, Some("p 1")),
+            [
+                "memory: h: MemTotal 1",
+                "memory: h, slab by cache (MiB): x 1",
+                "memory: h, processes by anonymous memory (MiB): p 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn camera_providers_by_command_line() {
+        assert!(is_camera_provider("/vendor/bin/hw/vendor.samsung.hardware.camera.provider-service_64\0"));
+        assert!(is_camera_provider("/vendor/bin/hw/android.hardware.camera.provider@2.7-service-google\0-x"));
+        assert!(!is_camera_provider("/system/bin/cameraserver\0"));
+        assert!(!is_camera_provider(""));
+    }
+
+    #[test]
+    fn swollen_providers_above_the_limit_only() {
+        let p = [(5346, 11_646_044 * 1024), (900, 20 * MIB)];
+        assert_eq!(swollen(&p, 1024 * MIB), vec![(5346, 11_646_044 * 1024)]);
+        assert!(swollen(&p, 0).is_empty(), "0 is off");
+        assert!(swollen(&p, 64 * 1024 * MIB).is_empty());
     }
 }

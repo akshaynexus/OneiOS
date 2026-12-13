@@ -51,3 +51,8 @@ path = "examples/machine_smoke.rs"
 [[bin]]
 name = "oneios-drm-blit"
 path = "src/display/oneios_drm_blit.rs"
+
+# handoff: the trap hand-off's wake (futex or pipe) between two processes; --ignored: under CPU hogs (rt-trap3)
+[[test]]
+name = "handoff"
+path = "tests/handoff.rs"

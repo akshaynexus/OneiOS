@@ -10,6 +10,14 @@
 //! F_BARRIERFSYNC of iOS (SQLite, plists) held a vCPU, with the guest's timers and IPIs on it waiting.
 //! Config blk-late-flush=0 does not offer the bit (the flush on the vCPU, as before).
 //!
+//! Parallel reads (2026-12-13, config blk-parallel-reads, default off): F_PARALLEL_READS (bit 22, OneiOS's own) is
+//! offered; a driver that takes it (OneiOSHostedDisk with read slots) posts reads from several threads at once and
+//! waits for each request's status byte, and a read is served with the device's lock let go (Virtio::unlocked), so
+//! the preads of several vCPUs overlap instead of queueing on one lock per disk (combo1 H4: 462 ms of gate wait per
+//! 10 s, vCPUs in pread64). Writes and flushes stay inside the lock, in order. The status byte is written last, after
+//! a release fence. The minute line then ends "; reads outside the device's lock R, at most N at once, taking the lock
+//! back T ms (longest L ms)".
+//!
 //! A lasting line per disk, once a minute while it is used (docs/booter.md "Disks"):
 //!   disk N: 60 s: reads R (M MiB, T ms, slowest S ms), writes W (M MiB, T ms, slowest S ms), flushes F (on its thread:
 //!   T ms, mean A ms, slowest S ms)
@@ -28,6 +36,10 @@ pub const F_RO: u64 = 1 << 5;
 pub const F_BLK_SIZE: u64 = 1 << 6;
 pub const F_FLUSH: u64 = 1 << 9;
 pub const F_LATE_FLUSH: u64 = 1 << 23;
+/// OneiOS's own (2026-12-13, blk-parallel-reads, default off): a read is served with the device's lock let go
+/// ([`Virtio::unlocked`]), so the reads of several vCPUs overlap; the driver that takes the bit posts reads from several
+/// threads at once and waits for its own request's status byte, not for the used index (kernel 0151).
+pub const F_PARALLEL_READS: u64 = 1 << 22;
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
@@ -50,6 +62,10 @@ struct Stats {
     read_max_ns: u64,
     write_max_ns: u64,
     flush_max_ns: u64,
+    /// F_PARALLEL_READS: reads served with the lock let go, the time taking it back after them and its longest
+    unlocked_reads: u64,
+    relock_ns: u64,
+    relock_max_ns: u64,
 }
 
 /// What the flush thread is given: one request at a time, as the driver sends them.
@@ -73,6 +89,9 @@ pub struct BlkDev {
     wake: Condvar,
     /// the device itself, for the flush thread
     me: OnceLock<Weak<Virtio<BlkDev>>>,
+    /// F_PARALLEL_READS: reads in the host now, and the most at once since the last line
+    in_flight: AtomicU32,
+    in_flight_max: AtomicU32,
 }
 
 pub type BlkDevice = Arc<Virtio<BlkDev>>;
@@ -117,8 +136,20 @@ impl BlkDev {
             return;
         }
         let s = &l.s;
+        // F_PARALLEL_READS: how many reads ran with the lock let go, the most at once, and the wait to take it back.
+        let parallel = if s.unlocked_reads != 0 {
+            format!(
+                "; reads outside the device's lock {}, at most {} at once, taking the lock back {:.0} ms (longest {:.2} ms)",
+                s.unlocked_reads,
+                self.in_flight_max.swap(0, Ordering::Relaxed),
+                ms(s.relock_ns),
+                ms(s.relock_max_ns)
+            )
+        } else {
+            String::new()
+        };
         logi!(
-            "disk {}: {:.0} s: reads {} ({:.1} MiB, {:.0} ms, slowest {:.1} ms), writes {} ({:.1} MiB, {:.0} ms, slowest {:.1} ms), flushes {} ({}: {:.0} ms, mean {:.2} ms, slowest {:.1} ms)",
+            "disk {}: {:.0} s: reads {} ({:.1} MiB, {:.0} ms, slowest {:.1} ms), writes {} ({:.1} MiB, {:.0} ms, slowest {:.1} ms), flushes {} ({}: {:.0} ms, mean {:.2} ms, slowest {:.1} ms){}",
             self.index,
             (at - l.window_start) as f64 / 1e9,
             s.reads,
@@ -133,7 +164,8 @@ impl BlkDev {
             if late_on { "on its thread" } else { "on the vCPU" },
             ms(s.flush_ns),
             if s.flushes != 0 { ms(s.flush_ns) / s.flushes as f64 } else { 0.0 },
-            ms(s.flush_max_ns)
+            ms(s.flush_max_ns),
+            parallel
         );
         l.s = Stats::default();
         l.window_start = at;
@@ -210,31 +242,12 @@ impl BlkDev {
     pub fn disk(&self) -> &Arc<Blk> {
         &self.disk
     }
-}
 
-impl Device for BlkDev {
-    fn handle(&self, dev: &Virtio<Self>, _queue: u32, head: u16, iov: &[Viov]) -> Option<u32> {
-        let n = iov.len();
-        // header (readable, 16 bytes), data parts, status (writable, 1 byte, last)
-        if n < 2 || iov[0].writable() || iov[0].len() != 16 || !iov[n - 1].writable() || iov[n - 1].is_empty() {
-            return Some(0);
-        }
-        let mut header = [0u8; 16];
-        iov[0].read_at(0, &mut header);
-        let kind = u32::from_le_bytes(header[..4].try_into().expect("4 bytes"));
-        let sector = u64::from_le_bytes(header[8..].try_into().expect("8 bytes"));
-        let late_on = dev.driver_features() & F_LATE_FLUSH != 0;
-        if kind == T_FLUSH && late_on && self.late_flush(head, iov[n - 1]) {
-            return None; // completed by the flush thread
-        }
-        let began = monotonic_ns();
-        let mut status = S_OK;
-        let start = sector.wrapping_mul(512);
-        let (mut offset, mut written) = (start, 0u64);
-        if sector > u64::MAX / 512 {
-            status = S_IOERR;
-        }
-        for part in &iov[1..n - 1] {
+    /// A request's data parts from `start`: (status, the offset after them, the bytes written for the guest). Needs none
+    /// of the transport's state (a read runs with the device's lock let go under F_PARALLEL_READS).
+    fn serve(&self, kind: u32, start: u64, parts: &[Viov], first: u8) -> (u8, u64, u64) {
+        let (mut status, mut offset, mut written) = (first, start, 0u64);
+        for part in parts {
             if status != S_OK {
                 break;
             }
@@ -260,6 +273,44 @@ impl Device for BlkDev {
             }
             offset = offset.wrapping_add(part.len() as u64);
         }
+        (status, offset, written)
+    }
+}
+
+impl Device for BlkDev {
+    fn handle(&self, dev: &Virtio<Self>, _queue: u32, head: u16, iov: &[Viov]) -> Option<u32> {
+        let n = iov.len();
+        // header (readable, 16 bytes), data parts, status (writable, 1 byte, last)
+        if n < 2 || iov[0].writable() || iov[0].len() != 16 || !iov[n - 1].writable() || iov[n - 1].is_empty() {
+            return Some(0);
+        }
+        let mut header = [0u8; 16];
+        iov[0].read_at(0, &mut header);
+        let kind = u32::from_le_bytes(header[..4].try_into().expect("4 bytes"));
+        let sector = u64::from_le_bytes(header[8..].try_into().expect("8 bytes"));
+        let features = dev.driver_features();
+        let late_on = features & F_LATE_FLUSH != 0;
+        if kind == T_FLUSH && late_on && self.late_flush(head, iov[n - 1]) {
+            return None; // completed by the flush thread
+        }
+        let began = monotonic_ns();
+        let start = sector.wrapping_mul(512);
+        let first = if sector > u64::MAX / 512 { S_IOERR } else { S_OK };
+        let parts = &iov[1..n - 1];
+        let (mut status, offset, written) = if kind == T_IN && first == S_OK && features & F_PARALLEL_READS != 0 {
+            // F_PARALLEL_READS: the read with the device's lock let go; other vCPUs serve their own requests meanwhile.
+            let now = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+            self.in_flight_max.fetch_max(now, Ordering::Relaxed);
+            let (r, relock) = dev.unlocked(|| self.serve(kind, start, parts, first));
+            self.in_flight.fetch_sub(1, Ordering::Relaxed);
+            let mut l = self.late();
+            l.s.unlocked_reads += 1;
+            l.s.relock_ns += relock;
+            l.s.relock_max_ns = l.s.relock_max_ns.max(relock);
+            r
+        } else {
+            self.serve(kind, start, parts, first)
+        };
         if kind == T_FLUSH {
             status = if self.disk.flush().is_ok() { S_OK } else { S_IOERR };
         } else if !matches!(kind, T_IN | T_OUT | T_GET_ID) {
@@ -281,6 +332,8 @@ impl Device for BlkDev {
                 status
             );
         }
+        // The data before the status: a driver of F_PARALLEL_READS polls the status byte, not the used index.
+        std::sync::atomic::fence(Ordering::Release);
         iov[n - 1].write_at(0, &[status]);
         Some(written as u32 + 1)
     }
@@ -309,12 +362,16 @@ impl Device for BlkDev {
 }
 
 /// xh_virtio_blk_create: the device of `disk` at `base` (0: no MMIO window, the tests) with interrupt `spi`.
-/// `late_flush`: offer F_LATE_FLUSH on a writable disk (config blk-late-flush).
-pub fn create(base: u64, spi: u32, disk: Arc<Blk>, late_flush: bool) -> Option<BlkDevice> {
+/// `late_flush`: offer F_LATE_FLUSH on a writable disk (config blk-late-flush). `parallel_reads`: offer F_PARALLEL_READS
+/// (config blk-parallel-reads, default off).
+pub fn create(base: u64, spi: u32, disk: Arc<Blk>, late_flush: bool, parallel_reads: bool) -> Option<BlkDevice> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let writable = disk.writable();
-    let features =
-        if writable { 0 } else { F_RO } | F_BLK_SIZE | F_FLUSH | if writable && late_flush { F_LATE_FLUSH } else { 0 };
+    let features = if writable { 0 } else { F_RO }
+        | F_BLK_SIZE
+        | F_FLUSH
+        | if writable && late_flush { F_LATE_FLUSH } else { 0 }
+        | if parallel_reads { F_PARALLEL_READS } else { 0 };
     let info = Info { device_id: 2, features, nqueues: 1, manual: 0 };
     let late = Late {
         thread_up: false,
@@ -327,7 +384,15 @@ pub fn create(base: u64, spi: u32, disk: Arc<Blk>, late_flush: bool) -> Option<B
         window_start: 0,
     };
     let index = COUNT.fetch_add(1, Ordering::Relaxed);
-    let device = BlkDev { disk, index, late: Mutex::new(late), wake: Condvar::new(), me: OnceLock::new() };
+    let device = BlkDev {
+        disk,
+        index,
+        late: Mutex::new(late),
+        wake: Condvar::new(),
+        me: OnceLock::new(),
+        in_flight: AtomicU32::new(0),
+        in_flight_max: AtomicU32::new(0),
+    };
     match Virtio::create(base, spi, info, device, "virtio-blk") {
         Ok(dev) => {
             let _ = dev.device().me.set(Arc::downgrade(&dev));

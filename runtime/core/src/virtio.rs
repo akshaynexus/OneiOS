@@ -617,6 +617,24 @@ impl<D: Device> Virtio<D> {
         Guard { virtio: self, _raw: raw }
     }
 
+    /// Runs `f` with the device's lock let go once, from a handler ([`Device::handle`]) whose work needs none of the
+    /// transport's state (virtio_blk's reads with blk-parallel-reads): other vCPUs' notifies take and serve their chains
+    /// meanwhile. A lock this thread holds more than once stays held (no overlap, nothing breaks); on a thread that does
+    /// not hold it, `f` simply runs. Returns `f`'s result and the nanoseconds spent taking the lock back.
+    pub fn unlocked<R>(&self, f: impl FnOnce() -> R) -> (R, u64) {
+        // SAFETY: an initialized recursive mutex; unlocking one this thread does not hold returns EPERM and changes
+        // nothing, and only a successful unlock is paired with the lock below.
+        let let_go = unsafe { libc::pthread_mutex_unlock(self.lock.0.get()) } == 0;
+        let r = f();
+        if !let_go {
+            return (r, 0);
+        }
+        let asked = crate::time::monotonic_ns();
+        // SAFETY: as above; this thread let it go once and takes it back once.
+        unsafe { libc::pthread_mutex_lock(self.lock.0.get()) };
+        (r, crate::time::monotonic_ns().saturating_sub(asked))
+    }
+
     /// The device's state without the lock, for a state that is itself thread-safe (atomics).
     pub fn device(&self) -> &D
     where

@@ -209,6 +209,8 @@ fn hub() -> Hub {
         sensors: Mutex::new(Vec::new()),
         hz: 50,
         coalesce_motion: false,
+        batch_us: None,
+        timeout: Duration::from_millis(10),
         wake: eventfd().unwrap(),
         active: AtomicBool::new(true),
         stop: AtomicBool::new(false),
@@ -224,17 +226,22 @@ fn samples_reach_the_listeners_and_are_counted() {
     let f2 = Arc::clone(&frames);
     let motion: MotionFn = Arc::new(move |m: &Motion| {
         f2.lock().unwrap().push(*m);
-        f2.lock().unwrap().len() < 2 // the second frame "dropped"
+        if f2.lock().unwrap().len() < 2 {
+            MotionSent::Sent
+        } else {
+            MotionSent::Full
+        } // the second frame "dropped"
     });
     let lux = Arc::new(Mutex::new(Vec::new()));
     let l2 = Arc::clone(&lux);
     let light: LightFn = Arc::new(move |v| l2.lock().unwrap().push(v));
     let mut m = Motion::default();
     let listeners = Listeners { motion: Some(motion), light: Some(light), ..Listeners::default() };
-    // a gyro sample first (kept, no frame), then two accel samples (two frames)
+    // a gyro sample first (kept, no frame), then two reports of two accel samples each: a frame a report, the latest
     let gyro =
         sns_report(&ACC, &[(1025, Writer::new().float(1, 0.5).float(1, 0.0).float(1, -0.5).varint(2, 3).done())]);
     h.take(Kind::Gyro, None, &gyro, &mut m, &listeners, &mut None, true);
+    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut None, true);
     h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut None, true);
     let got = frames.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
@@ -243,7 +250,7 @@ fn samples_reach_the_listeners_and_are_counted() {
     h.take(Kind::Light, None, &light_msg, &mut m, &listeners, &mut None, true);
     assert_eq!(*lux.lock().unwrap(), [312_500]);
     let c = &h.counts;
-    assert_eq!((c.samples[0].load(Relaxed), c.samples[1].load(Relaxed), c.samples[3].load(Relaxed)), (2, 1, 1));
+    assert_eq!((c.samples[0].load(Relaxed), c.samples[1].load(Relaxed), c.samples[3].load(Relaxed)), (4, 1, 1));
     assert_eq!((c.frames.load(Relaxed), c.dropped.load(Relaxed), c.last_millilux.load(Relaxed)), (1, 1, 312_500));
     // an attribute event or an empty sample is no sample
     let empty = Listeners::default();
@@ -251,13 +258,13 @@ fn samples_reach_the_listeners_and_are_counted() {
     assert_eq!(c.samples[3].load(Relaxed), 1);
     // the stats line says the minute's counts
     let log = crate::log::Capture::start();
-    let mut shown = [0u64; 10];
+    let mut shown = [0u64; 12];
     h.stats_line(&mut shown, 0);
     let lines = log.texts();
     assert!(
         lines.iter().any(|l| l.contains(
-            "sensors: 60 s: accelerometer 2, gyroscope 1, magnetometer 0 samples; 1 motion frames to the guest, 1 dropped \
-             (the guest had no buffers); light 1 readings, last 312.500 lux; paused 0 s"
+            "sensors: 60 s: accelerometer 4, gyroscope 1, magnetometer 0 samples; 1 motion frames to the guest, 1 dropped \
+             (the guest had no buffers), 0 paced (sensors-hz); light 1 readings, last 312.500 lux; paused 0 s"
         )),
         "{lines:?}"
     );
@@ -344,7 +351,7 @@ fn barometer_and_proximity_decode_units_and_rates() {
     assert_eq!(*prox_got.lock().unwrap(), [(true, 412), (false, 18)]);
 
     let log = crate::log::Capture::start();
-    let mut shown = [0u64; 10];
+    let mut shown = [0u64; 12];
     h.stats_line(&mut shown, 0);
     let lines = log.texts();
     assert!(
@@ -433,6 +440,61 @@ fn encoded_motion_burst_does_not_reach_a_full_guest_on_each_sample() {
     let cadence = cadence.as_mut().unwrap();
     assert_eq!(cadence.attempt(Instant::now(), |m| m.accel[1] > 9.0), Some(true));
     assert!(cadence.deadline(Instant::now()).is_none());
+}
+
+#[test]
+fn a_batched_stream_request_carries_its_period_before_the_config() {
+    let cfg = sns::sensor_config(30.0);
+    // without a period: the bytes of before (the recorded request)
+    assert_eq!(
+        sns::client_request_batched(&ACC, sns::MSG_SENSOR_CONFIG, &cfg, sns::DELIVERY_WAKEUP, None),
+        sns::client_request(&ACC, sns::MSG_SENSOR_CONFIG, &cfg, sns::DELIVERY_WAKEUP)
+    );
+    let req = sns::client_request_batched(&ACC, sns::MSG_SENSOR_CONFIG, &cfg, sns::DELIVERY_WAKEUP, Some(50_000));
+    let top = pb::fields(&req).unwrap();
+    let request = top.iter().find(|f| f.num == 4 && f.wire == pb::LEN).unwrap();
+    let inner = pb::fields(request.data).unwrap();
+    assert_eq!(inner.iter().map(|f| f.num).collect::<Vec<_>>(), [1, 2]);
+    let spec = pb::fields(inner[0].data).unwrap();
+    assert_eq!((spec.len(), spec[0].num, spec[0].wire, spec[0].v), (1, 1, pb::VARINT, 50_000));
+    assert_eq!(inner[1].data, &cfg[..]);
+}
+
+#[test]
+fn a_batched_report_gives_the_guest_its_latest_sample_once_and_the_line_counts_reads() {
+    let mut h = hub();
+    h.batch_us = Some(50_000);
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let f2 = Arc::clone(&frames);
+    let motion: MotionFn = Arc::new(move |m: &Motion| {
+        f2.lock().unwrap().push(*m);
+        MotionSent::Sent
+    });
+    let listeners = Listeners { motion: Some(motion), ..Listeners::default() };
+    let sample = |x: f32| (1025, Writer::new().float(1, x).float(1, 0.0).float(1, 0.0).varint(2, 3).done());
+    // one 50 ms report of a 1920 Hz stream: 96 samples
+    let events: Vec<_> = (0..96).map(|i| sample(i as f32)).collect();
+    let mut m = Motion::default();
+    h.take(Kind::Accel, None, &sns_report(&ACC, &events), &mut m, &listeners, &mut None, true);
+    h.counts.reads.fetch_add(1, Relaxed);
+    let got = frames.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].accel[0], 95.0);
+    assert_eq!((h.counts.samples[0].load(Relaxed), h.counts.frames.load(Relaxed)), (96, 1));
+    let log = crate::log::Capture::start();
+    let mut shown = [0u64; 12];
+    h.stats_line(&mut shown, 0);
+    assert!(
+        log.texts().iter().any(|l| l.contains("; motion reads 1 for 96 samples (96.0 a read, batch period 50 ms)")),
+        "{:?}",
+        log.texts()
+    );
+    h.counts.batch_refused.fetch_add(1, Relaxed);
+    h.take(Kind::Accel, None, &sns_report(&ACC, &[sample(1.0)]), &mut m, &listeners, &mut None, true);
+    h.counts.reads.fetch_add(1, Relaxed);
+    log.clear();
+    h.stats_line(&mut shown, 0);
+    assert!(log.texts().iter().any(|l| l.contains("batch period 50 ms refused")), "{:?}", log.texts());
 }
 
 #[test]

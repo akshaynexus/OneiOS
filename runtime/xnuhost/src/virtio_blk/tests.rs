@@ -56,7 +56,7 @@ fn virtio_blk() {
     let disk = Blk::open(&ro).unwrap();
     assert!(disk.bytes() == 64 * 512 && !disk.writable());
     let g = Guest::new();
-    let dev = create(0, 40, disk, true).unwrap();
+    let dev = create(0, 40, disk, true, false).unwrap();
     let r = |off: u64| dev.mmio_read(off, 4) as u32;
     let w = |off: u64, v: u32| dev.mmio_write(off, 4, v as u64);
     assert_eq!(r(8), 2);
@@ -111,7 +111,7 @@ fn virtio_blk() {
     drop(store);
     let store = Blk::open(&rw).unwrap(); // a second start keeps the data
     assert!(store.read(1 << 20, &mut sector).is_ok() && sector[0] == 0xee);
-    let wdev = create(0, 41, store.clone(), true).unwrap();
+    let wdev = create(0, 41, store.clone(), true, false).unwrap();
     let wr = |off: u64| wdev.mmio_read(off, 4) as u32;
     wdev.mmio_write(0x14, 4, 0);
     assert_eq!(wr(0x10) & F_RO as u32, 0);
@@ -147,7 +147,7 @@ fn virtio_blk() {
     assert!(wd.send(0, &g.rw(512, true), true) == Some(513) && g.ram.read(DATA, 8)[7] == 0x55);
     assert_eq!(store.flushes(), 2);
     // With blk-late-flush=0 the bit is not offered.
-    let w2 = create(0, 43, store.clone(), false).unwrap();
+    let w2 = create(0, 43, store.clone(), false, false).unwrap();
     w2.mmio_write(0x14, 4, 0);
     assert_eq!(w2.mmio_read(0x10, 4) as u32 & F_LATE_FLUSH as u32, 0);
     drop((wd, d));
@@ -164,5 +164,46 @@ fn virtio_blk() {
     };
     let store = Blk::open(&fresh).unwrap();
     assert!(store.read(4096, &mut sector).is_ok() && sector[0] == 0); // a tar seed is not a disk image
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// blk-parallel-reads (2026-12-13): F_PARALLEL_READS is offered only when the switch is on; a driver that takes it gets
+// its reads served with the device's lock let go (counted for the disk's line), with the same data and status.
+#[test]
+fn virtio_blk_parallel_reads() {
+    let dir = std::env::temp_dir().join(format!("xnuhost-vblk-par-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ro.img");
+    let image: Vec<u8> = (0..64u8).flat_map(|s| [s + 1; 512]).collect();
+    fs::write(&path, &image).unwrap();
+    let ro = DiskConfig { path: path.to_str().unwrap().into(), ..Default::default() };
+    let g = Guest::new();
+    let off = create(0, 44, Blk::open(&ro).unwrap(), true, false).unwrap();
+    off.mmio_write(0x14, 4, 0);
+    assert_eq!(off.mmio_read(0x10, 4) as u32 & F_PARALLEL_READS as u32, 0, "not offered with the switch off");
+    let dev = create(0, 45, Blk::open(&ro).unwrap(), true, true).unwrap();
+    dev.mmio_write(0x14, 4, 0);
+    assert!(dev.mmio_read(0x10, 4) as u32 & F_PARALLEL_READS as u32 != 0);
+    let mut d = up(&dev, F_RO | F_PARALLEL_READS, &g).unwrap();
+    for sector in [5u64, 9] {
+        g.req(T_IN, sector);
+        g.ram.fill(STATUS, 0xff, 1);
+        assert_eq!(d.send(0, &g.rw(1024, true), true), Some(1025));
+        let data = g.ram.read(DATA, 1024);
+        assert!(g.status() == 0 && data[0] == sector as u8 + 1 && data[512] == sector as u8 + 2);
+        dev.mmio_write(0x64, 4, 1);
+    }
+    assert_eq!(dev.device().late().s.unlocked_reads, 2);
+    assert_eq!(dev.device().in_flight.load(Ordering::Relaxed), 0);
+    assert_eq!(dev.device().in_flight_max.load(Ordering::Relaxed), 1);
+    g.req(T_IN, 64); // past the end: the error as before
+    assert!(d.send(0, &g.rw(512, true), true) == Some(1) && g.status() == 1);
+    // a driver without the bit: served inside the lock, not counted
+    let mut d2 = up(&dev, F_RO, &g).unwrap();
+    g.req(T_IN, 3);
+    assert_eq!(d2.send(0, &g.rw(512, true), true), Some(513));
+    assert_eq!(dev.device().late().s.unlocked_reads, 3, "only the parallel driver's reads (2 + the failed one)");
+    drop((d, d2));
     let _ = fs::remove_dir_all(&dir);
 }

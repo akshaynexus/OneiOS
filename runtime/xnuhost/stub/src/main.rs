@@ -37,6 +37,7 @@ const NR_GETTID: usize = 178;
 const NR_MUNMAP: usize = 215;
 const NR_MMAP: usize = 222;
 const NR_MPROTECT: usize = 226;
+const NR_IOCTL: usize = 29;
 const NR_SECCOMP: usize = 277;
 
 const FUTEX_WAIT: usize = 0;
@@ -930,6 +931,7 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
             {
                 let c = counter();
                 (*mc).regs[0] = (c / den).wrapping_mul(num).wrapping_add((c % den).wrapping_mul(num) / den);
+                (*tp).abstime_traps = (*tp).abstime_traps.wrapping_add(1);
                 return;
             }
         }
@@ -1031,18 +1033,19 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
             sys!(NR_EXIT, 0);
         }
 
-        // Maps, and unmaps given while none of the task's threads ran, that the kernel gave for this task since its
-        // last order (task.rs, map-defer): carried out here, in their order, before the thread runs again, while
-        // xnuhost holds the task's order lock; then XS_HOST_OPS_ACK is published on to_host so a host FUTEX_WAIT
-        // cannot miss the wakeup.
+        // Maps, and unmaps or protects given while none of the task's threads ran, that the kernel gave for this task
+        // since its last order (task.rs, map-defer / protect-defer): carried out here, in their order, before the
+        // thread runs again, while xnuhost holds the task's order lock; then XS_HOST_OPS_ACK is published on to_host so
+        // a host FUTEX_WAIT cannot miss the wakeup.
         let nops = (*tp).nops;
         if nops != 0 {
             let ops = (tp as *mut u8).add(XS_OPS_OFF as usize) as *mut XsOp;
             for i in 0..nops.min(XS_THREAD_OPS) as usize {
                 let op = ops.add(i);
                 let r = match (*op).op {
-                    XS_OP_MAP => ram_mmap(config, (*op).va, (*op).size, ((*op).prot & 7) as usize, (*op).offset),
-                    XS_OP_UNMAP => sys!(NR_MUNMAP, (*op).va, (*op).size),
+                    o @ (XS_OP_MAP | XS_OP_UNMAP | XS_OP_PROTECT) => {
+                        mem_op(config, o, (*op).prot, (*op).va, (*op).size, (*op).offset)
+                    }
                     _ => ENOSYS,
                 };
                 (*op).result = if r > 0 { 0 } else { r };
@@ -1161,6 +1164,74 @@ fn new_thread(config: *mut XsConfig, index: u64, offset: u64) -> i64 {
     }
 }
 
+// ---- maps, unmaps and protects --------------------------------------------------------------------------------------
+/// The task's one oneios_xhmap VMA over [XS_XHMAP_LO, base) (runtime/xhmap/README.md); without it (the module refused
+/// the mmap) the task maps as before: xhmap_fd -1 in its own copy of the config page.
+fn xhmap_vma(config: *mut XsConfig) {
+    // SAFETY: the stub's config page, private to this task since the fork.
+    unsafe {
+        let fd = (*config).xhmap_fd;
+        if fd < 0 {
+            return;
+        }
+        let lo = XS_XHMAP_LO;
+        let r = sys!(NR_MMAP, lo, (*config).base - lo, PROT_RW, MAP_SHARED | MAP_FIXED, fd, 0);
+        if r as u64 != lo {
+            (*config).xhmap_fd = -1;
+        }
+    }
+}
+
+/// An order's map, unmap or protect (XS_OP_MAP, XS_OP_UNMAP, XS_OP_PROTECT): an mmap of the RAM memfd, a munmap or an
+/// mprotect; with oneios_xhmap, an ioctl on the task's one VMA for the part of the range in it (a protect clears the
+/// entries there: XNU fills what is touched again, as after the trim). 0 or a negative errno.
+fn mem_op(config: *mut XsConfig, op: u32, prot: u32, va: u64, size: u64, offset: u64) -> i64 {
+    // SAFETY: the stub's config page.
+    let (fd, base) = unsafe { ((*config).xhmap_fd, (*config).base) };
+    let plain = |va: u64, size: u64, offset: u64| -> i64 {
+        match op {
+            // the RAM's one memfd, or (ram-heap) its dma-buf chunks: ram_mmap
+            XS_OP_MAP => ram_mmap(config, va, size, (prot & 7) as usize, offset),
+            XS_OP_UNMAP => sys!(NR_MUNMAP, va, size),
+            // The kernel's 0149 (oneios-protect-keep-read) lowers a range's protection and keeps its pages mapped. An
+            // mprotect over a hole (a page never filled) fails part way with ENOMEM and leaves the pages after the hole
+            // as they were: the range is unmapped then, the flush the kernel would have made (its pages fault and are
+            // filled again).
+            XS_OP_PROTECT => match sys!(NR_MPROTECT, va, size, prot & 7) {
+                r if r < 0 => sys!(NR_MUNMAP, va, size),
+                r => r,
+            },
+            _ => ENOSYS,
+        }
+    };
+    if fd < 0 {
+        return plain(va, size, offset);
+    }
+    if op == XS_OP_UNMAP && va <= XS_XHMAP_LO && va.saturating_add(size) >= base {
+        // The trim: everything, the VMA too, so that Linux frees its page tables; then the VMA again.
+        let r = sys!(NR_MUNMAP, va, size);
+        xhmap_vma(config);
+        return r;
+    }
+    let [below, inside, above] = xhmap_split(va, size, XS_XHMAP_LO, base);
+    let mut r = 0;
+    if below.1 != 0 {
+        r = plain(below.0, below.1, offset);
+    }
+    let xop = if op == XS_OP_MAP && prot & 7 != 0 { XH_MAP } else { XH_ZAP };
+    let mut at = 0;
+    while r == 0 && at < inside.1 {
+        let pages = ((inside.1 - at) >> 12).min(XH_MAX_PAGES);
+        let arg = xhmap_arg(inside.0 + at, offset + (inside.0 - va) + at);
+        r = sys!(NR_IOCTL, fd, xhmap_cmd(xop, prot, pages), arg);
+        at += pages << 12;
+    }
+    if r == 0 && above.1 != 0 {
+        r = plain(above.0, above.1, offset + (above.0 - va));
+    }
+    r
+}
+
 // ---- the service thread -------------------------------------------------------------------------
 /// One map of the RAM, split at the dma-buf chunks' boundaries where the RAM is several (`ram-heap=1`, mem.rs): a
 /// system-heap dma-buf's mmap walks its scatter-gather list from the buffer's start, and one 2.3 GiB buffer's pages are
@@ -1209,12 +1280,9 @@ fn service(config: *mut XsConfig, sp: *mut XsServicePage) -> ! {
             for i in 0..((*sp).count as usize).min(XS_OPS_MAX) {
                 let op = ops.add(i);
                 match (*op).op {
-                    XS_OP_MAP => {
-                        (*op).result =
-                            ram_mmap(config, (*op).va, (*op).size, ((*op).prot & 7) as usize, (*op).offset);
+                    o @ (XS_OP_MAP | XS_OP_UNMAP | XS_OP_PROTECT) => {
+                        (*op).result = mem_op(config, o, (*op).prot, (*op).va, (*op).size, (*op).offset)
                     }
-                    XS_OP_UNMAP => (*op).result = sys!(NR_MUNMAP, (*op).va, (*op).size),
-                    XS_OP_PROTECT => (*op).result = sys!(NR_MPROTECT, (*op).va, (*op).size, (*op).prot & 7),
                     XS_OP_CLONE => (*op).result = new_thread(config, (*op).va, (*op).offset),
                     XS_OP_EXIT => {
                         sys!(NR_EXIT_GROUP, 0);
@@ -1242,6 +1310,8 @@ extern "C" fn xs_main() -> ! {
 
     // Everything the child inherited from the factory goes: the task's address space is XNU's to fill.
     sys!(NR_MUNMAP, 0, base);
+    // With oneios_xhmap: the task's iOS range is one VMA from here on (xhmap_vma; -1 in xhmap_fd if refused).
+    xhmap_vma(config);
     for bits in [52u32, 48, 47, 42, 39, 36] {
         let top = 1u64 << bits;
         if top > end && sys!(NR_MUNMAP, end, top - end) == 0 {

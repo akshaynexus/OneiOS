@@ -626,3 +626,55 @@ fn push_batch_returns_chains_in_order_and_respects_interrupt_suppression() {
     assert_eq!([d.reap(0), d.reap(0), d.reap(0)].map(|item| item.map(|(_, len)| len)), [Some(4), Some(8), Some(12)]);
     assert_eq!(testing::spi_raised(78), raised + 1);
 }
+
+// Virtio::unlocked (blk-parallel-reads, 2026-12-13): a handler lets the device's lock go for its work, so another thread
+// takes the lock (another vCPU's notify) meanwhile; the handler has it again after, and a thread that does not hold the
+// lock just runs the work.
+struct LetGo {
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl Device for LetGo {
+    fn handle(&self, dev: &Virtio<Self>, _queue: u32, _head: u16, _iov: &[Viov]) -> Option<u32> {
+        let ((), _relock_ns) = dev.unlocked(|| {
+            let _ = self.entered.lock().unwrap().send(());
+            let _ = self.go.lock().unwrap().recv();
+        });
+        Some(0)
+    }
+}
+
+#[test]
+fn unlocked_lets_others_in() {
+    testing::install();
+    let reg = Registry::new();
+    let (go, wait) = std::sync::mpsc::channel();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let dev = Virtio::create_in(
+        &reg,
+        0,
+        53,
+        Info { device_id: 96, nqueues: 1, ..Info::default() },
+        LetGo { entered: Mutex::new(entered_tx), go: Mutex::new(wait) },
+        "virtio-letgo",
+    )
+    .unwrap();
+    let ram = GuestRam::new(0x20000);
+    let mut d = Driver::up(dev.clone(), 0, 1, 8, ram.pa(0)).unwrap();
+    let pa = ram.pa(0x8000);
+    let guest = std::thread::spawn(move || d.send(0, &[(pa, 8, true)], true));
+    entered.recv().unwrap();
+    // The handler is in its work with the lock let go: this thread takes the lock and reads a register.
+    let other = dev.clone();
+    let took = std::thread::spawn(move || {
+        let _g = other.lock();
+        other.mmio_read(0x70, 4)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(took & 4, 4, "the driver is up (status DRIVER_OK)");
+    go.send(()).unwrap();
+    assert_eq!(guest.join().unwrap(), Some(0));
+    // Not holding the lock: the work just runs, nothing to take back.
+    assert_eq!(dev.unlocked(|| 7), (7, 0));
+}

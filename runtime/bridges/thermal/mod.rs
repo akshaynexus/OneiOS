@@ -2,7 +2,9 @@
 //! The thermal bridge: the phone's temperatures and a thermal pressure level for iOS, and the step by which xnuhost
 //! holds itself back. Reads Linux's thermal zones (/sys/class/thermal), Samsung's board thermistors
 //! (/sys/class/sec/sec-*-thermistor) and the battery's own sensors (/sys/class/power_supply/battery), read only;
-//! nothing outside the process is changed. README.md here has the sensors, the levels and why.
+//! nothing outside the process is changed, except one node with clocks-top-hold (tophold.rs: Samsung's
+//! cpufreq_max_limit, the switch's value written again when HyPer puts One UI's back).
+//! README.md here has the sensors, the levels and why.
 //!
 //! In a session One UI's system_server is gone, and with it Samsung's skin-temperature policy (SSRM). The kernel's own
 //! trips (the CPU and GPU junction at 90-110 C, LMh in hardware) keep running and cap every process, xnuhost's threads
@@ -14,13 +16,17 @@
 
 mod clocks;
 mod load;
+mod procs;
 mod session;
 #[cfg(test)]
 mod tests;
+mod tophold;
 
 pub use clocks::{cpu_list, cpu_ticks, Clocks, PolicyClocks};
 pub use load::{stat_ticks, HostLoad, LOAD_MS};
+pub use procs::{Kind, Proc, Procs};
 pub use session::{Listener, Options, Thermal};
+pub use tophold::{Held, TopHold};
 
 use crate::hal::{self, Temperature};
 

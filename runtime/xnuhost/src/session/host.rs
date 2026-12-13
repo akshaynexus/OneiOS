@@ -96,6 +96,40 @@ fn user_va_bits() -> u32 {
     0
 }
 
+/// Whether the CPU has FEAT_ECV and Linux lets user space read CNTVCTSS_EL0 (HWCAP2_ECV): the counter read without an
+/// `isb` that timebase-inline puts in place of mach_absolute_time's trap.
+pub fn has_ecv() -> bool {
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    {
+        const HWCAP2_ECV: u64 = 1 << 19;
+        // SAFETY: getauxval has no preconditions.
+        let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) };
+        hwcap2 & HWCAP2_ECV != 0
+    }
+    #[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
+    {
+        false
+    }
+}
+
+/// timebase-inline's `add` word ([`xh_core::insn::abstime_add_word`]) for this session, or why it stays off: the switch,
+/// an unscaled timebase (no trap to save), a scale not `1 + 1/2^k`, or no FEAT_ECV.
+pub fn timebase_inline(on: bool, num: u32, den: u32, ecv: bool) -> Result<u32, &'static str> {
+    if !on {
+        return Err("off (timebase-inline=1 turns it on)");
+    }
+    if num == den {
+        return Err("off: the timebase is not scaled, user space reads the counter itself");
+    }
+    let Some(add) = xh_core::insn::abstime_add_word(num, den) else {
+        return Err("off: the scale is not 1 + 1/2^k");
+    };
+    if !ecv {
+        return Err("off: no FEAT_ECV (CNTVCTSS_EL0), the trap stays");
+    }
+    Ok(add)
+}
+
 /// main.c's host_facts: what the hosted kernel is told of this host (XhInfo), and its line.
 pub fn host_facts() {
     #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
@@ -132,12 +166,13 @@ pub fn host_facts() {
             "present but keys differ between threads"
         };
         logi!(
-            "host: page {}, user VA {} bits, counter {} Hz, PAC {}{}",
+            "host: page {}, user VA {} bits, counter {} Hz, PAC {}{}, ECV {}",
             info.host_page_size,
             info.user_va_bits,
             info.timebase_hz,
             pac,
-            if keys_off { ", per-thread key control" } else { "" }
+            if keys_off { ", per-thread key control" } else { "" },
+            if has_ecv() { "yes" } else { "no" }
         );
     }
     #[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
@@ -207,5 +242,19 @@ pub fn selftest(config: &Config) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timebase_inline;
+
+    #[test]
+    fn timebase_in_place_needs_the_switch_a_scale_and_ecv() {
+        assert_eq!(timebase_inline(true, 5, 4, true), Ok(0x8b40_0800));
+        assert!(timebase_inline(false, 5, 4, true).is_err());
+        assert!(timebase_inline(true, 1, 1, true).is_err());
+        assert!(timebase_inline(true, 125, 96, true).is_err());
+        assert!(timebase_inline(true, 5, 4, false).unwrap_err().contains("ECV"));
     }
 }

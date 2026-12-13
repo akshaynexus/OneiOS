@@ -113,6 +113,9 @@ mod ndk {
     type GetMax = unsafe extern "C" fn(*const Attributes, *mut i32) -> i32;
     type SetIndex = unsafe extern "C" fn(*const Attributes, i32, u32) -> i32;
     type SetIndexMuted = unsafe extern "C" fn(*const Attributes, i32, bool, u32) -> i32;
+    /// AudioSystem::initStreamVolume(audio_stream_type_t, int indexMin, int indexMax).
+    type InitStream = unsafe extern "C" fn(u32, i32, i32) -> i32;
+    const STREAM_MUSIC: u32 = 3;
 
     #[derive(Clone, Copy)]
     struct Volume {
@@ -120,6 +123,7 @@ mod ndk {
         max: usize,
         set: usize,
         set_muted: usize,
+        init: usize,
     }
 
     fn volume() -> Volume {
@@ -145,6 +149,7 @@ mod ndk {
                 set_muted: f(
                     c"_ZN7android11AudioSystem27setVolumeIndexForAttributesERK18audio_attributes_tib15audio_devices_t",
                 ),
+                init: f(c"_ZN7android11AudioSystem16initStreamVolumeE19audio_stream_type_tii"),
             }
         })
     }
@@ -226,8 +231,115 @@ mod ndk {
         }
     }
 
+    /// Samsung's enterprise policy service as audioserver asks for it (2026-12-10, S25 Ultra zm30, an audioserver stack
+    /// during a recording's start: `AudioPolicyService::startInput` -> `EDMNativeHelper::nativeLoggerEventAsUser` ->
+    /// `android::getService()` -> libbinder's getService sleeping). It lives in system_server, which a session stops,
+    /// so every start of the microphone waited about 10 s for it (`microphone: opened and started in 10046 ms`) and then
+    /// went on as if allowed: libedmnativehelper answers "enabled" itself when there is no service.
+    const EDM_NAME: &CStr = c"edmnativehelper";
+    const EDM_DESCRIPTOR: &CStr = c"mdm.edmnativehelperservice";
+    /// IEDMNativeHelperService's 14 calls (isCameraEnabled, isMicrophoneEnabled, isAudioRecordAllowed, the audit
+    /// log, ...): BnEDMNativeHelperService answers each with one int32, no status header.
+    const EDM_LAST_CALL: u32 = 14;
+    const UNKNOWN_TRANSACTION: i32 = -74;
+
+    type ClassCreate = extern "C" fn(*mut c_void) -> *mut c_void;
+    type ClassDestroy = extern "C" fn(*mut c_void);
+    type OnTransact = extern "C" fn(*mut c_void, u32, *const c_void, *mut c_void) -> i32;
+    type ClassDefine = extern "C" fn(*const c_char, ClassCreate, ClassDestroy, OnTransact) -> *mut c_void;
+    type BinderNew = extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type CheckService = extern "C" fn(*const c_char) -> *mut c_void;
+    type AddService = extern "C" fn(*mut c_void, *const c_char) -> i32;
+    type DecStrong = extern "C" fn(*mut c_void);
+    type WriteInt32 = extern "C" fn(*mut c_void, i32) -> i32;
+    type StartPool = extern "C" fn();
+    static EDM_WRITE_INT32: OnceLock<usize> = OnceLock::new();
+
+    extern "C" fn edm_create(args: *mut c_void) -> *mut c_void {
+        args
+    }
+    extern "C" fn edm_destroy(_: *mut c_void) {}
+    extern "C" fn edm_transact(_: *mut c_void, code: u32, _: *const c_void, out: *mut c_void) -> i32 {
+        let Some(&write) = EDM_WRITE_INT32.get() else { return UNKNOWN_TRANSACTION };
+        if !(1..=EDM_LAST_CALL).contains(&code) {
+            return UNKNOWN_TRANSACTION;
+        }
+        // SAFETY: AParcel_writeInt32 by its C signature, on the reply parcel the binder library gave this call.
+        unsafe { std::mem::transmute::<usize, WriteInt32>(write)(out, 1) }
+    }
+
+    /// With system_server stopped nothing serves `edmnativehelper`: before the first microphone start this process
+    /// registers a stand-in that answers every call "enabled" (what libedmnativehelper answers without a service, so
+    /// nothing is allowed that was not), and audioserver's wait ends at once. Its binder dies with this helper; at the
+    /// return system_server registers the name again. Nothing is done while the real service runs. One lasting line
+    /// says what was done; ONEIOS_AUDIO_EDM_STAND_IN=0 turns it off.
+    pub fn edm_stand_in() {
+        static DONE: OnceLock<()> = OnceLock::new();
+        DONE.get_or_init(|| {
+            if std::env::var("ONEIOS_AUDIO_EDM_STAND_IN").is_ok_and(|v| v.starts_with('0')) {
+                eprintln!("oneios-audio: edmnativehelper stand-in: off (ONEIOS_AUDIO_EDM_STAND_IN=0)");
+                return;
+            }
+            // SAFETY: dlopen of the platform's NDK binder library; each symbol is called by its C signature; the class
+            // and the binder live for the process's life.
+            unsafe {
+                if libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW).is_null() {
+                    eprintln!("oneios-audio: edmnativehelper stand-in: no libbinder_ndk.so");
+                    return;
+                }
+                let get = |name: &CStr| libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+                let (check, add, define, new, dec, write, start) = (
+                    get(c"AServiceManager_checkService"),
+                    get(c"AServiceManager_addService"),
+                    get(c"AIBinder_Class_define"),
+                    get(c"AIBinder_new"),
+                    get(c"AIBinder_decStrong"),
+                    get(c"AParcel_writeInt32"),
+                    get(c"ABinderProcess_startThreadPool"),
+                );
+                if [check, add, define, new, dec, write, start].iter().any(|p| p.is_null()) {
+                    eprintln!("oneios-audio: edmnativehelper stand-in: libbinder_ndk lacks a platform symbol");
+                    return;
+                }
+                let found = std::mem::transmute::<*mut c_void, CheckService>(check)(EDM_NAME.as_ptr());
+                if !found.is_null() {
+                    std::mem::transmute::<*mut c_void, DecStrong>(dec)(found);
+                    return; // system_server runs: its own service answers
+                }
+                let _ = EDM_WRITE_INT32.set(write as usize);
+                let class = std::mem::transmute::<*mut c_void, ClassDefine>(define)(
+                    EDM_DESCRIPTOR.as_ptr(),
+                    edm_create,
+                    edm_destroy,
+                    edm_transact,
+                );
+                let binder = if class.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    std::mem::transmute::<*mut c_void, BinderNew>(new)(class, std::ptr::null_mut())
+                };
+                if binder.is_null() {
+                    eprintln!("oneios-audio: edmnativehelper stand-in: none could be made");
+                    return;
+                }
+                std::mem::transmute::<*mut c_void, StartPool>(start)(); // its calls arrive on the binder threads
+                let status = std::mem::transmute::<*mut c_void, AddService>(add)(binder, EDM_NAME.as_ptr());
+                if status != 0 {
+                    std::mem::transmute::<*mut c_void, DecStrong>(dec)(binder);
+                }
+                eprintln!(
+                    "oneios-audio: edmnativehelper is not running (system_server is stopped): a stand-in that answers \
+                     \"enabled\" {} (status {status})",
+                    if status == 0 { "is registered" } else { "was refused" }
+                );
+            }
+        });
+    }
     impl AAudio for Ndk {
         fn open(&self, r: &StreamRequest) -> Result<Arc<dyn AStream>, i32> {
+            if !r.output {
+                edm_stand_in();
+            }
             let mut b = std::ptr::null_mut();
             // SAFETY: a builder made, set and deleted here; the stream pointer is ours once opened.
             unsafe {
@@ -271,7 +383,13 @@ mod ndk {
         }
         fn volume_calls(&self) -> VolumeCalls {
             let v = volume();
-            VolumeCalls { get: v.get != 0, max: v.max != 0, set: v.set != 0, set_muted: v.set_muted != 0 }
+            VolumeCalls {
+                get: v.get != 0,
+                max: v.max != 0,
+                set: v.set != 0,
+                set_muted: v.set_muted != 0,
+                init: v.init != 0,
+            }
         }
         fn volume_index(&self) -> (i32, i32) {
             let mut index = -1;
@@ -285,6 +403,21 @@ mod ndk {
             // SAFETY: as above.
             let rc = unsafe { std::mem::transmute::<usize, GetMax>(volume().max)(&MEDIA, &mut max) };
             (rc, max)
+        }
+        fn init_volume(&self) -> (i32, i32) {
+            // AudioService's maximum of STREAM_MUSIC: ro.config.media_vol_steps, else its default of 15.
+            let mut value = [0 as c_char; 92];
+            // SAFETY: a NUL-terminated name and a PROP_VALUE_MAX (92) byte value, as __system_property_get requires.
+            let n = unsafe { libc::__system_property_get(c"ro.config.media_vol_steps".as_ptr(), value.as_mut_ptr()) };
+            // SAFETY: __system_property_get NUL-terminates what it wrote.
+            let steps = (n > 0)
+                .then(|| unsafe { CStr::from_ptr(value.as_ptr()) }.to_str().ok()?.trim().parse::<i32>().ok())
+                .flatten()
+                .filter(|s| (1..=100).contains(s))
+                .unwrap_or(15);
+            // SAFETY: the function found under its mangled name (the signature it names).
+            let rc = unsafe { std::mem::transmute::<usize, InitStream>(volume().init)(STREAM_MUSIC, 0, steps) };
+            (rc, steps)
         }
         fn set_volume_index(&self, index: i32) -> i32 {
             let v = volume();

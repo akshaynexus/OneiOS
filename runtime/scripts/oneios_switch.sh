@@ -674,6 +674,38 @@ cap_policies() {
 # word (config.rs TAKEOVER_STOPPABLE).
 TAKEOVER_STOPPABLE="cameraserver mediaextractor mediametrics media.tuner perfmond wificond netd media"
 TAKEOVER_DEFAULT="cameraserver mediaextractor media.tuner perfmond wificond"
+# takeover-stops=strip (2026-12-11): the default list and these, init services of One UI that nothing of a session
+# uses (the owner: "you can strip android as much as you want ... i just want to be able to go back to oneui when the
+# phone reboots"): telemetry and traces, update_engine, lock-screen auth, DRM, biometrics, NFC, secure element, UWB,
+# payment and TEE apps, location, Samsung's diagnostics and dump collectors. zm102 (2026-12-11, a hosted session):
+# 55 stopped, host MemAvailable 9581 MiB at the start (zm99 9093), the guest 5888 MiB (5376), the host's lowest 1400 MiB
+# (826). zm100 and zm102 then ended in the return's failsafe (reboot,oneios-inplace-failsafe): the list had installd,
+# which the return's Gate A requires running (the strip list was started again only after Gate B); installd is off the
+# list and strip_never keeps it, and the return starts the strip list before Gate A. No host row names strip (a
+# session config's takeover-stops=strip runs it) until a boot proves the return. Not watched by the stop loop (zygote
+# does not restart them); the return starts each again without the failsafe. Each name of every list is checked again
+# at the stop: strip_never and the phone's .rc (rc_kinds: critical, reboot_on_failure, or a trigger on its state that reboots or touches USB) keep it; a stop after which adbd no longer runs or the gadget is unbound starts every stopped service again at once. TAKEOVER_STRIP_RIL is
+# the modem's part, kept when a session config names wifi=cell, cell-iradio=1 or wifi-cell-if-no-wifi=1.
+TAKEOVER_STRIP="statsd incidentd traced traced_probes storaged update_engine credstore gatekeeperd vendor.gatekeeper-default mediadrm vendor.drm-clearkey-service vendor.drm-widevine-hal gnss_service loc_launcher sec-biometrics-face-aidl vendor.fingerprint-default vendor.nfc_hal_service vendor.secure_element_hal_service uwb_hal_service vendor.samsung.hardware.tlc.blockchain-default vendor.samsung.hardware.tlc.payment-default tlc-ucm-hal-aidl vaultkeeper vaultkeeper_aidl vendor.trustedui vendor.trusteduilistener hdcp_hal engmode_hal factory_ssc emservice ewlogd dsmsd proca sbauth pageboostd perfsdkserver cass spqr_service hermesd fabric_crypto vendor.C2PAInternetService vendor.c2pa BCS-daemon DR-daemon SMD-daemon vendor.diag-router vendor.ss_ramdump vendor.cnss_dumpcollector vendor.qwesd"
+TAKEOVER_STRIP_RIL="ril-daemon multiclient-daemon imsd vendor.qms vendor.dataadpl vendor.ipacm vendor.ipacm-diag"
+# A service no stop list may stop, whatever names it (a list of the switch, a session config): what keeps USB and adb
+# up, what the return's gates require running (installd, vold, keystore2, the service managers, logd, lmkd), what init
+# or the kernel needs for the way back (ueventd, apexd, zygote, thermal, health, power, the watchdogs). Prints the
+# reason, or nothing. STRIP_USB (strip_usb_read, at the stop): One UI's USB functions; a gadget with diag keeps every
+# diag service (vendor.diag-router serves the diag function), one that tethers (rndis, ncm, rmnet, gsi, ecm) keeps the
+# IPA's (vendor.ipacm, vendor.dataadpl) (2026-12-11, the owner: "make sure the usb NEVER drops again").
+strip_never() { # <service>
+    case "$1" in
+        *usb*|*adb*|*mtp*|*gadget*|*ptp*) echo "USB or adb"; return 0 ;;
+        init|ueventd|logd|lmkd|apexd*|vold*|installd|*servicemanager*|keystore*|zygote*) echo "a manager the way back needs"; return 0 ;;
+        *thermal*|*watchdog*|*wdog*|*health*|*power*|*suspend*|*charger*|*battery*) echo "thermal, power or a watchdog"; return 0 ;;
+    esac
+    case "$1" in
+        *diag*) case "${STRIP_USB:-}" in *diag*) echo "USB: One UI's gadget has diag ($STRIP_USB)" ;; esac ;;
+        *ipacm*|*dataadpl*) case "${STRIP_USB:-}" in *rndis*|*ncm*|*rmnet*|*gsi*|*ecm*) echo "USB: One UI's gadget tethers ($STRIP_USB)" ;; esac ;;
+    esac
+}
+strip_usb_read() { STRIP_USB="$(getprop sys.usb.config),$(getprop persist.sys.usb.config),$(getprop sys.usb.state)"; }
 DISPLAY_BACK=shm
 DISPLAY_FROM_PROFILE=0
 display_back_pick() {
@@ -688,17 +720,32 @@ composer_svc_find() {
     done
     getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer'
 }
+# takeover-stops=strip: the default list, the strip list and (unless a session config uses the modem) its modem part.
+takeover_strip_list() {
+    TSTOPS="$TAKEOVER_DEFAULT $TAKEOVER_STRIP"
+    case "$(takeover_conf wifi),$(takeover_conf cell-iradio),$(takeover_conf wifi-cell-if-no-wifi)" in
+        cell,*|*,1,*|*,1) TSTOPS_FROM="$TSTOPS_FROM; the modem's services kept (wifi=cell, cell-iradio=1 or wifi-cell-if-no-wifi=1)" ;;
+        *) TSTOPS="$TSTOPS $TAKEOVER_STRIP_RIL" ;;
+    esac
+}
 # TSTOPS: the names, in order (empty for none); TSTOPS_FROM: where they come from. Refuses a word it does not know.
+# $1 (optional): the host row's word from xnuhost --host-info (takeover-stops=WORD), used when no xnuhost.conf has one.
 takeover_stops_pick() {
     display_back_pick
-    TSTOPS=$TAKEOVER_DEFAULT TSTOPS_FROM="the default list"
-    v=$(cat "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf" 2>/dev/null |
-        sed -n 's/^[[:space:]]*takeover-stops=//p' | tail -n 1 | tr -d ' \t\r')
-    [ -n "$v" ] || return 0
-    TSTOPS_FROM="the image's xnuhost.conf (takeover-stops=$v)"
+    TSTOPS=$TAKEOVER_DEFAULT TSTOPS_FROM="the default list" TSTOPS_WORD=default
+    v=$(takeover_conf takeover-stops)
+    if [ -n "$v" ]; then
+        TSTOPS_FROM="the image's xnuhost.conf (takeover-stops=$v)"
+    elif [ -n "${1:-}" ]; then
+        v=$1 TSTOPS_FROM="the phone's host row (takeover-stops=$v, xnuhost --host-info)"
+    else
+        return 0
+    fi
+    TSTOPS_WORD=$v
     case "$v" in
         default) return 0 ;;
         none) TSTOPS=""; return 0 ;;
+        strip) takeover_strip_list; return 0 ;;
     esac
     TSTOPS=""
     for s in $(echo "$v" | tr ',' ' '); do
@@ -708,22 +755,43 @@ takeover_stops_pick() {
     done
     case ",$v," in *,,*) refuse "takeover-stops: '$v' (in the image's xnuhost.conf) has an empty name" ;; esac
 }
-# How init defines service $1, from the .rc files it reads (named folders, one awk for all): "critical" (the service
-# has the critical option: never stopped), "found", or nothing (no .rc names it: not stopped either).
-rc_kind() {
-    rk_s=$1
+# How init defines each service named (one awk over the .rc files init reads, for all of them): a line "NAME:KIND" for
+# each name an .rc defines or triggers on, KIND one of "critical" (the service has the critical option: init reboots
+# the phone into the bootloader after 4 of its ends in 4 minutes), "reboot_on_failure" (init reboots when it ends other
+# than by exit 0), "trigger" (an `on property:init.svc.NAME=...` block reboots or touches USB or adb: its commands name
+# powerctl, reboot, usb, adb, UDC or gadget; init runs it when the stop or the return's start sets that property), or
+# "found". Only "found" is stopped. A name no .rc defines has no line.
+rc_kinds() { # <service>...
+    rk_names="$*"
     # Only files that are there: a folder with no .rc leaves its pattern as it is, and some awks end at a missing file.
     set --
-    for rk_f in "$T"/system/etc/init/*.rc "$T"/system_ext/etc/init/*.rc "$T"/product/etc/init/*.rc \
-        "$T"/vendor/etc/init/*.rc "$T"/odm/etc/init/*.rc "$T"/apex/*/etc/*.rc; do
+    for rk_f in "$T"/system/etc/init/hw/*.rc "$T"/system/etc/init/*.rc "$T"/system_ext/etc/init/hw/*.rc \
+        "$T"/system_ext/etc/init/*.rc "$T"/product/etc/init/hw/*.rc "$T"/product/etc/init/*.rc \
+        "$T"/vendor/etc/init/hw/*.rc "$T"/vendor/etc/init/*.rc "$T"/odm/etc/init/hw/*.rc "$T"/odm/etc/init/*.rc \
+        "$T"/vendor_dlkm/etc/init/*.rc "$T"/system_dlkm/etc/init/*.rc "$T"/apex/*/etc/*.rc; do
         [ -f "$rk_f" ] && set -- "$@" "$rk_f"
     done
     [ $# -gt 0 ] || return 0
-    awk -v s="$rk_s" 'FNR == 1 { in_ = 0 }
-        $1 == "service" { in_ = ($2 == s); if (in_) f = 1; next }
-        $1 == "on" || $1 == "import" { in_ = 0 }
-        in_ && $1 == "critical" { c = 1 }
-        END { if (c) print "critical"; else if (f) print "found" }' "$@" 2>/dev/null
+    awk -v names="$rk_names" 'BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+        FNR == 1 { svc = ""; trig = "" }
+        $1 == "service" { svc = (($2 in want) ? $2 : ""); trig = ""; if (svc != "") found[svc] = 1; next }
+        $1 == "on" {
+            svc = ""; trig = ""
+            for (i = 2; i <= NF; i++) {
+                p = $i
+                if (sub(/^property:init\.svc\./, "", p)) { sub(/=.*$/, "", p); if (p in want) trig = trig " " p }
+            }
+            next
+        }
+        $1 == "import" { svc = ""; trig = ""; next }
+        svc != "" && $1 == "critical" { crit[svc] = 1 }
+        svc != "" && $1 == "reboot_on_failure" { rof[svc] = 1 }
+        trig != "" && $1 !~ /^#/ && /powerctl|reboot|usb|adb|UDC|gadget/ {
+            m = split(trig, t, " "); for (i = 1; i <= m; i++) { tr[t[i]] = 1; found[t[i]] = 1 }
+        }
+        END {
+            for (s in found) print s ":" ((s in crit) ? "critical" : (s in rof) ? "reboot_on_failure" : (s in tr) ? "trigger" : "found")
+        }' "$@" 2>/dev/null
 }
 mem_avail() { awk '$1 == "MemAvailable:" { print int($2 / 1024); exit }' "$P/meminfo" 2>/dev/null; }
 # The stops (--takeover-stops), after zygote's stop and system_server's end, before the stop loop and xnuhost start:
@@ -741,14 +809,21 @@ takeover_stops() {
     fi
     [ -n "$stops" ] || { echo "Android takeover: no service of Android stopped (takeover-stops=none)"; return 0; }
     before=$(mem_avail)
+    # USB and adb as they are before the stops: the same after them, or every stop is undone (below).
+    strip_usb_read
+    adb0=$(getprop init.svc.adbd) udc0=$(usb_read "$UDC_FILE")
+    kinds=" $(rc_kinds $stops | tr '\n' ' ') "
     done_="" kept=""
     for s in $stops; do
         st=$(getprop "init.svc.$s")
         [ "$st" = running ] || { kept="$kept $s(${st:-no such service})"; continue; }
-        k=$(rc_kind "$s")
-        case "$k" in
-            critical) kept="$kept $s(critical in its .rc)"; continue ;;
-            found) ;;
+        nv=$(strip_never "$s")
+        [ -z "$nv" ] || { kept="$kept $s(never stopped: $nv)"; continue; }
+        case "$kinds" in
+            *" $s:critical "*) kept="$kept $s(critical in its .rc)"; continue ;;
+            *" $s:reboot_on_failure "*) kept="$kept $s(reboot_on_failure in its .rc)"; continue ;;
+            *" $s:trigger "*) kept="$kept $s(an .rc trigger on its state reboots or touches USB)"; continue ;;
+            *" $s:found "*) ;;
             *) kept="$kept $s(no .rc names it)"; continue ;;
         esac
         echo "$s" >> "$CTL/base/stopped" || { kept="$kept $s(control/base/stopped not written)"; continue; }
@@ -762,8 +837,70 @@ takeover_stops() {
         [ -n "$up" ] || break
         sleep 0.2; n=$((n + 1))
     done
+    # adbd stopped or the gadget unbound by a stop (a service this list should not have had): every service stopped
+    # here is started again at once, and the line says so; the session goes on without the strip.
+    adb1=$(getprop init.svc.adbd) udc1=$(usb_read "$UDC_FILE")
+    if { [ "$adb0" = running ] && [ "$adb1" != running ]; } || { [ -n "$udc0" ] && [ "$udc0" != none ] && [ "$udc1" != "$udc0" ]; }; then
+        rm -f "$CTL/base/stopped"
+        for s in $done_; do setprop ctl.start "$s"; done
+        [ "$adb1" = running ] || setprop ctl.start adbd
+        echo "Android takeover: USB changed after the stops (adbd $adb0 -> $adb1, UDC '$udc0' -> '$udc1'): every service stopped here started again:$done_"
+        done_=""
+    fi
     after=$(mem_avail)
     echo "Android takeover: stopped${done_:- nothing} (from $TSTOPS_FROM; control/base/stopped)${kept:+; not stopped:$kept}${up:+; still running after 5 s:$up}; host MemAvailable ${before:-?} -> ${after:-?} MiB"
+}
+# The HALs that spin once system_server is gone (zm135, S25 Ultra, 2026-12-12: xnuhost's "thermal: 30 s processes:"
+# line had audiohalservice.qti at 94-99% and android.hardware.sensors-service.multihal at 79-99% of a core in every
+# 30 s of the session, camera or not, iOS silent and still; both at 0% in One UI right after the return; the
+# accelerometer and gyroscope at 240 Hz physical while xnuhost asked 30 Hz and no other Android client was left).
+# Their client, system_server, ends with zygote's stop while it has streams open in them (the sensors it had
+# activated, the audio HAL's callbacks), and they keep serving it. Restarted once here, after the stops and before
+# xnuhost, they come back with no client: nothing activates a sensor of the multihal, and audioserver (which init
+# restarts with its HAL) opens only what the session's audio helper asks for. The return needs nothing: system_server
+# finds them running. Only with takeover-stops=strip (the S25 Ultra's row); takeover-hal-restart=0 in a session
+# config turns it off. A service that is critical, reboot_on_failure or has a USB/reboot trigger in its .rc is not
+# restarted (rc_kinds).
+TAKEOVER_HAL_RESTART="android.hardware.sensors-service.multihal audiohalservice.qti"
+rc_services_of() { # <program base name>...: "service" lines of the .rc files whose program is one of them, their names
+    rs_names="$*"
+    set --
+    for rs_f in "$T"/vendor/etc/init/hw/*.rc "$T"/vendor/etc/init/*.rc "$T"/odm/etc/init/hw/*.rc "$T"/odm/etc/init/*.rc \
+        "$T"/system/etc/init/*.rc "$T"/system_ext/etc/init/*.rc "$T"/apex/*/etc/*.rc; do
+        [ -f "$rs_f" ] && set -- "$@" "$rs_f"
+    done
+    [ $# -gt 0 ] || return 0
+    awk -v names="$rs_names" 'BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+        $1 == "service" && NF >= 3 { p = $3; sub(/.*\//, "", p); if (p in want) print $2 }' "$@" 2>/dev/null | sort -u
+}
+takeover_hal_restart() {
+    [ "$TSTOPS_WORD" = strip ] || return 0
+    if [ "$(takeover_conf takeover-hal-restart)" = 0 ]; then
+        echo "Android takeover: the HALs system_server used are not restarted (takeover-hal-restart=0)"
+        return 0
+    fi
+    hr_svcs=$(rc_services_of $TAKEOVER_HAL_RESTART | tr '\n' ' ')
+    [ -n "$hr_svcs" ] || { echo "Android takeover: no .rc names a service of $TAKEOVER_HAL_RESTART: none restarted"; return 0; }
+    hr_kinds=" $(rc_kinds $hr_svcs | tr '\n' ' ') "
+    hr_done="" hr_kept=""
+    for s in $hr_svcs; do
+        [ "$(getprop "init.svc.$s")" = running ] || { hr_kept="$hr_kept $s(not running)"; continue; }
+        case "$hr_kinds" in
+            *" $s:found "*) ;;
+            *) hr_kept="$hr_kept $s(critical, reboot_on_failure or a trigger in its .rc)"; continue ;;
+        esac
+        setprop ctl.restart "$s"
+        hr_done="$hr_done $s"
+    done
+    # up to 5 s for init to say each runs again
+    n=0
+    while [ $n -lt 25 ]; do
+        hr_down=""
+        for s in $hr_done; do [ "$(getprop "init.svc.$s")" = running ] || hr_down="$hr_down $s"; done
+        [ -n "$hr_down" ] || break
+        sleep 0.2; n=$((n + 1))
+    done
+    echo "Android takeover: HALs restarted with system_server gone (they spun serving it; takeover-hal-restart=0 keeps them):${hr_done:- none}${hr_kept:+; not restarted:$hr_kept}${hr_down:+; not running again after 5 s:$hr_down}"
 }
 # The Android takeover's memory steps (--takeover-memory; OneiOS docs/booter.md 2.9d, "More RAM in the takeover"; the
 # owner, 2026-11-23: "at least 10 GB of RAM for iOS"), after its stops and before xnuhost, so that ram=auto sees what
@@ -831,19 +968,45 @@ takeover_memory() {
         echo "Android takeover: vm.swappiness $old could not be written: left as it is"
     fi
 }
+host_info() { # <xnuhost to ask>: INFO (its host-info line) and INFO_RC
+    INFO=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>&1 </dev/null)
+    INFO_RC=$?
+    INFO=$(printf '%s\n' "$INFO" | grep -m1 '^host-info: ')
+}
+# The strip in a hosted session (2026-12-11, zm99: the S25 Ultra's sessions are hosted, the app's takeover toggle off,
+# so takeover_checks never ran and the row's takeover-stops=strip stopped nothing). Only the word strip (a conf's,
+# or a host row's: none names it since zm100): its stops and the memory steps run as in the takeover, at the same point; nothing else of the
+# takeover (no CPU cap, no touch grab, SurfaceFlinger kept). A conf's takeover-stops=default turns it off. A runtime
+# without --host-info: no strip, one line.
+hosted_strip_check() { # <xnuhost to ask>
+    HSTRIP=0
+    host_info "$1"
+    if [ "$INFO_RC" != 0 ] || [ -z "$INFO" ]; then
+        echo "Android strip: none (the runtime's xnuhost does not answer --host-info)"
+        return 0
+    fi
+    row_stops=$(printf '%s\n' "$INFO" | sed -n 's/.* takeover-stops=\([a-z.,_-]*\) .*/\1/p')
+    takeover_stops_pick "$row_stops"
+    if [ "$TSTOPS_WORD" = strip ]; then
+        HSTRIP=1
+        echo "Android strip (a hosted session; ${INFO#host-info: }): One UI's services stopped for the session: $(echo $TSTOPS | wc -w) names (from $TSTOPS_FROM); started again by the return, without its failsafe"
+    fi
+}
 takeover_checks() { # <xnuhost to ask>
     checking "Checking Android takeover mode (xnuhost --host-info)…"
     # The stop list first: a word xnuhost does not know would make it refuse the conf below, with a less clear line.
     takeover_stops_pick
-    info=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>&1 </dev/null)
-    rc=$?
-    info=$(printf '%s\n' "$info" | grep -m1 '^host-info: ')
+    host_info "$1"
+    info=$INFO rc=$INFO_RC
     [ $rc = 0 ] && [ -n "$info" ] ||
         refuse "session-mode=takeover (from $SMODE_FROM): the runtime ${R_VERSION:-?}'s xnuhost does not answer --host-info (a runtime from before the Android takeover): get a newer runtime, or switch without the takeover"
     case "$info" in
         *" takeover=yes "*) ;;
         *) refuse "session-mode=takeover (from $SMODE_FROM) is not supported on this phone (${info#host-info: }): switch without the Android takeover" ;;
     esac
+    # The host row's stop list (galaxy-s25-ultra: strip), when no xnuhost.conf names one.
+    row_stops=$(printf '%s\n' "$info" | sed -n 's/.* takeover-stops=\([a-z.,_-]*\) .*/\1/p')
+    [ -z "$row_stops" ] || takeover_stops_pick "$row_stops"
     case "$DISPLAY_EXPLICIT:$info" in
         "0:"*" takeover-display=drm "*)
             # Use the profile only when the runtime saw no explicit display
@@ -982,8 +1145,9 @@ case "$MODE" in
         # for xnuhost's --host-info (ONEIOS_TEST_XNUHOST). Prints what the preflight prints; refuses as it refuses.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         session_mode_pick
-        [ "$SMODE" = hosted ] || takeover_checks "${ONEIOS_TEST_XNUHOST:-$T/none}"
-        echo "MODE OK $SMODE"
+        if [ "$SMODE" = hosted ]; then hosted_strip_check "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        else takeover_checks "${ONEIOS_TEST_XNUHOST:-$T/none}"; fi
+        echo "MODE OK $SMODE${HSTRIP:+ strip=$HSTRIP}"
         exit 0 ;;
     --cpu-cap)
         # The Android takeover's CPU cap ("THE SESSION MODE" above), started by the switch once system_server is
@@ -1484,6 +1648,7 @@ case "$MODE" in
         mkdir -p "$CTL/base"
         takeover_stops_pick
         takeover_stops
+        takeover_hal_restart
         exit 0 ;;
     --takeover-memory)
         # The tests' way in: the Android takeover's memory steps as the switch makes them.
@@ -1964,7 +2129,7 @@ set -- $(stat -f -c '%a %S' /data 2>/dev/null)
 [ "$APP" != 1 ] || [ "${ONEIOS_ACK_EXPERIMENTAL:-0}" = 1 ] || refuse "the experimental tick was not given"
 # The session mode ("THE SESSION MODE" above): hosted adds nothing here; takeover asks the staged xnuhost.
 session_mode_pick
-[ "$SMODE" = hosted ] || takeover_checks "$X"
+if [ "$SMODE" = hosted ]; then hosted_strip_check "$X"; else takeover_checks "$X"; fi
 # The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
 clocks_top_pick "$X"
 
@@ -2164,7 +2329,13 @@ if [ "$SMODE" = takeover ]; then
     # Its stops (takeover_stops): recorded in control/base/stopped before each, so the stop loop below keeps them
     # stopped and every return starts them again; before xnuhost, so that ram=auto gives the guest what they held.
     takeover_stops
+    takeover_hal_restart
     # Its memory steps (takeover_memory): the caches dropped, zram compacted, vm.swappiness if the image asks for it.
+    takeover_memory
+elif [ "${HSTRIP:-0}" = 1 ]; then
+    # A hosted session with takeover-stops=strip (hosted_strip_check): the same stops and memory steps, nothing else.
+    takeover_stops
+    takeover_hal_restart
     takeover_memory
 fi
 "$BB" setsid /system/bin/sh "$SELF" --stop-loop "$X" </dev/null >/dev/null 2>&1 &

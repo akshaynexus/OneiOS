@@ -30,6 +30,11 @@ pub static DISCARD: DiscardStats = DiscardStats {
 /// stops its reporting for the boot (0058: "free pages are no longer given back").
 pub static FIXED_REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// Moved after every hole punched in the guest's RAM (once the punch is done, before the host call answers): the
+/// GPU's import cache (gpu-blob-cache, drm2kgsl patch 0019) keeps a freed blob's udmabuf, which holds the pages it
+/// was made over; after a punch the guest's pages there are new ones, so an entry made before is stale and never reused.
+pub static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 use xh_core::time::monotonic_ns as mono_ns;
 
 /// [phys, phys + size) of the RAM memfd `fd`, whose first byte is physical address `fd_base`. Allowed only inside the
@@ -62,6 +67,7 @@ pub fn ram_discard_fd(fd: RawFd, fd_base: u64, lo: u64, len: u64, phys: u64, siz
         )
     };
     let r = if r != 0 { -(errno() as i64) } else { 0 };
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     DISCARD.ns.fetch_add(mono_ns() - t0, Relaxed);
     DISCARD.calls.fetch_add(1, Relaxed);
     if r != 0 {

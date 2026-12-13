@@ -7,7 +7,8 @@
 //!   flush -> the next frame's first GPU submission (the render server's CPU and its waits) 5.0/20.0/60.0; first
 //!   submission -> flush 3.0/9.0/20.0, of it GPU (submission -> retired, 119 fences) 2.0/6.0/18.0 and retired -> the
 //!   guest's flush 1.0/4.0/10.0; the helper's answer 6.0/12.0/40.0; touch -> next flush 20.0/60.0/90.0 (45 touches);
-//!   3 flushes with no GPU work before them
+//!   3 flushes with no GPU work before them; motion (both neighbours under 100 ms) 118 intervals 8.4/12.6/60.0, over
+//!   20 ms 3, over 50 ms 1
 //! ```
 //!
 //! `frame-gap-probe` (opt-in, `docs/switches.md`) bins vCPU wall between consecutive flushes by iOS turns,
@@ -24,18 +25,26 @@
 //! intervals under BURST_US count in it (a frame after a pause is no frame rate). The helper's own line
 //! (`oneios-display: 10 s: ...`, control/display.log) has the rest: its read, its buffer wait, its post.
 //!
+//! Motion: an interval whose neighbours on both sides are under 100 ms (the screen animated before and after it), with
+//! the count over 20 ms (a missed beat at 60 Hz, two at 120 Hz) and over 50 ms. The plain interval also holds idle
+//! redraws under 0.5 s apart (the Clock icon's second hand: about 7.5 a second), which make its p95 look like a
+//! stall between gestures; the motion figures leave them out (2026-12-09, the S25 Ultra stutter benchmark).
+//!
 //! The helper's answer is when the guest's flush stopped waiting: with `display-ack=send` (the default is `done`),
 //! that is the frame's send to the helper (sub-millisecond), and the helper's copy shows in the 10 s display line
 //! instead ("the helper's copies confirmed after").
 //!
 //! Cost: a lock and a few stores per event (about 2000 a second at most), no allocation, nothing when idle.
 use crate::perf::Hist;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 use xh_core::logi;
 
 /// Whether the frame-gap probe samples and reports (off: the default; session.rs, `frame-gap-probe`).
 static PROBE: AtomicBool = AtomicBool::new(false);
+
+/// rt-trap3: the guest's flushes since the start (the frames of perf's by-task line).
+pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
 /// session.rs: turn the frame-gap probe on.
 pub fn set_probe(on: bool) {
@@ -44,6 +53,14 @@ pub fn set_probe(on: bool) {
 
 /// Two flushes further apart than this are a pause, not a frame interval.
 pub const BURST_US: u64 = 500_000;
+/// An interval is motion when the intervals on both sides of it are shorter than this (10 fps or better): the screen
+/// was animating before and after it (stalls 50-99 ms long in a row still count, each beside the other). Idle redraws (the Clock icon's second hand, about 7.5 a second) and the first
+/// frame after an animation ended are not motion; a hitch inside a scroll or an app launch is.
+pub const MOTION_NEIGHBOUR_US: u64 = 100_000;
+/// A motion interval over this missed at least one beat at 60 Hz (two at 120 Hz): a visible hitch.
+pub const HITCH_US: u64 = 20_000;
+/// A motion interval over this is a stall (three or more beats lost at 60 Hz).
+pub const STALL_US: u64 = 50_000;
 /// The report's period.
 pub const PERIOD_US: u64 = 10_000_000;
 /// Reference budget, not the measured panel cadence. Slower guest content may intentionally exceed it.
@@ -130,6 +147,13 @@ struct State {
     no_gpu: u64,
     touches: u64,
     interval: Hist,
+    /// the last interval (0: none, or a pause came after it), and the interval before it, kept until the next flush
+    /// says whether it was motion (both neighbours under MOTION_NEIGHBOUR_US)
+    last_interval: u64,
+    pending: Option<(u64, u64)>,
+    motion: Hist,
+    hitches: u64,
+    stalls: u64,
     before_gpu: Hist,
     to_flush: Hist,
     gpu: Hist,
@@ -232,6 +256,22 @@ impl State {
         }
     }
 
+    /// A new interval `iv`: the pending one (the interval before it) is motion when its own previous interval and
+    /// `iv` are both under MOTION_NEIGHBOUR_US; then `iv` waits for its own next neighbour.
+    fn motion_step(&mut self, iv: u64) {
+        if let Some((before, pending)) = self.pending.take() {
+            if before < MOTION_NEIGHBOUR_US && iv < MOTION_NEIGHBOUR_US {
+                add(&mut self.motion, pending);
+                self.hitches += u64::from(pending > HITCH_US);
+                self.stalls += u64::from(pending > STALL_US);
+            }
+        }
+        if self.last_interval != 0 {
+            self.pending = Some((self.last_interval, iv));
+        }
+        self.last_interval = iv;
+    }
+
     /// The flush's own counts, as before.
     fn flush_counts(&mut self, now: u64) {
         self.flushes += 1;
@@ -239,8 +279,13 @@ impl State {
             self.since = now;
         }
         if self.last_flush != 0 && now >= self.last_flush && now - self.last_flush < BURST_US {
+            let iv = now - self.last_flush;
             self.burst += 1;
-            add(&mut self.interval, now - self.last_flush);
+            add(&mut self.interval, iv);
+            self.motion_step(iv);
+        } else {
+            self.last_interval = 0;
+            self.pending = None;
         }
         if self.first_submit != 0 && now >= self.first_submit {
             if self.last_flush != 0
@@ -283,9 +328,99 @@ pub fn touch(scan: u64) {
 
 /// The guest flushed its scanout: a frame.
 pub fn flush(now: u64) {
+    FLUSHES.fetch_add(1, Relaxed);
     let snap = PROBE.load(Relaxed).then(crate::cpu::gap_sample);
     with(|s| s.flush_and_gap(now, snap));
+    zoom_step(now);
     report(now);
+}
+
+/// The display around a camera's zoom changes (2026-12-11, zm97), a lasting line: each lens switch or step of the zoom
+/// dial reaches xnuhost as the guest's zoom command (onecamera's `ZOOM_AT_US`, `ZOOMS`); from the first one until
+/// ZOOM_TAIL_US after the last, the intervals between the guest's flushes are counted, and when the window ends one line
+/// says them: the owner's bar is a switch whose animation drops no frame, every time.
+///
+/// ```text
+/// frame: camera zoom: 1 zoom changes from the guest (a lens switch or the zoom dial), 61 display frames in 2380 ms
+///   (25.6/s); interval ms p50/p95/max 33.6/134.2/309.0; over 8.4 ms (a beat missed at 120 Hz) 58, over 16.7 ms 52,
+///   over 33.4 ms 20
+/// ```
+pub const ZOOM_TAIL_US: u64 = 2_000_000;
+/// One beat at 120 Hz (8.33 ms) and a little: an interval over it missed a beat.
+pub const BEAT_120_US: u64 = 8_400;
+
+#[derive(Default)]
+struct ZoomWin {
+    /// the guest's zoom count already seen
+    seen: u64,
+    /// the window's first zoom (0: no window)
+    start: u64,
+    zooms: u64,
+    last_flush: u64,
+    frames: u64,
+    interval: Hist,
+    over_beat: u64,
+    over_60: u64,
+    over_30: u64,
+}
+
+impl ZoomWin {
+    /// A flush at `now` with the guest's latest zoom at `at` and its count `count`; the line once a window ended.
+    fn step(&mut self, now: u64, at: u64, count: u64) -> Option<String> {
+        if self.start != 0 && count == self.seen && now >= at.saturating_add(ZOOM_TAIL_US) {
+            let line = self.line(now);
+            *self = ZoomWin { seen: count, last_flush: now, ..ZoomWin::default() };
+            return Some(line);
+        }
+        if count != self.seen {
+            if self.start == 0 && at != 0 && now < at.saturating_add(ZOOM_TAIL_US) {
+                self.start = at;
+            }
+            if self.start != 0 {
+                self.zooms += count.wrapping_sub(self.seen);
+            }
+            self.seen = count;
+        }
+        if self.start != 0 && self.last_flush != 0 && now > self.last_flush && now - self.last_flush < BURST_US {
+            let iv = now - self.last_flush;
+            self.frames += 1;
+            add(&mut self.interval, iv);
+            self.over_beat += u64::from(iv > BEAT_120_US);
+            self.over_60 += u64::from(iv > 2 * BEAT_120_US);
+            self.over_30 += u64::from(iv > 4 * BEAT_120_US);
+        }
+        self.last_flush = now;
+        None
+    }
+
+    fn line(&self, now: u64) -> String {
+        let ms = now.saturating_sub(self.start) as f64 / 1e3;
+        format!(
+            "frame: camera zoom: {} zoom changes from the guest (a lens switch or the zoom dial), {} display frames in \
+             {ms:.0} ms ({:.1}/s); interval ms p50/p95/max {}; over 8.4 ms (a beat missed at 120 Hz) {}, over 16.7 ms {}, \
+             over 33.4 ms {}",
+            self.zooms,
+            self.frames,
+            self.frames as f64 * 1e3 / ms.max(0.001),
+            three(&self.interval),
+            self.over_beat,
+            self.over_60,
+            self.over_30
+        )
+    }
+}
+
+static ZOOM_WIN: Mutex<Option<ZoomWin>> = Mutex::new(None);
+
+/// At each flush: the camera zoom window's step, its line when it ended.
+fn zoom_step(now: u64) {
+    let at = onecamera::virtio_camera::ZOOM_AT_US.load(Relaxed);
+    let count = onecamera::virtio_camera::ZOOMS.load(Relaxed);
+    let line =
+        ZOOM_WIN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(ZoomWin::default).step(now, at, count);
+    if let Some(line) = line {
+        logi!("{}", line);
+    }
 }
 
 /// The helper answered a frame `took` us after xnuhost handed it over (the guest's flush waited that long).
@@ -323,12 +458,23 @@ impl State {
         let line = format_line(self, secs);
         let gap_line = (self.gaps != 0).then(|| format_gap_line(self, secs));
         let slow_line = self.slow.line();
+        let (last_flush, first_submit, last_retire, last_fence_start, touch, last_interval, pending) = (
+            self.last_flush,
+            self.first_submit,
+            self.last_retire,
+            self.last_fence_start,
+            self.touch,
+            self.last_interval,
+            self.pending,
+        );
         *self = State {
-            last_flush: self.last_flush,
-            first_submit: self.first_submit,
-            last_retire: self.last_retire,
-            last_fence_start: self.last_fence_start,
-            touch: self.touch,
+            last_flush,
+            first_submit,
+            last_retire,
+            last_fence_start,
+            touch,
+            last_interval,
+            pending,
             ..State::default()
         };
         (line, gap_line, slow_line)
@@ -370,7 +516,8 @@ fn format_line(s: &State, secs: f64) -> Option<String> {
         "frame: {secs:.0} s: {} guest frames ({:.1}/s), {} of them under 0.5 s apart; ms p50/p95/max: interval {}; flush \
          -> the next frame's first GPU submission (the render server's CPU and its waits) {}; first submission -> flush \
          {}, of it GPU (submission -> retired, {} fences) {} and retired -> the guest's flush {}; the helper's answer \
-         {}{touches}; {} flushes with no GPU work before them",
+         {}{touches}; {} flushes with no GPU work before them; motion (both neighbours under 100 ms) {} intervals {}, over \
+         20 ms {}, over 50 ms {}",
         s.flushes,
         s.flushes as f64 / secs.max(0.001),
         s.burst,
@@ -381,13 +528,47 @@ fn format_line(s: &State, secs: f64) -> Option<String> {
         three(&s.gpu),
         three(&s.retired_to_flush),
         three(&s.answer),
-        s.no_gpu
+        s.no_gpu,
+        s.motion.n,
+        three(&s.motion),
+        s.hitches,
+        s.stalls
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A camera zoom window: no window without a zoom; from the zoom, the flush intervals counted (8.3 ms beats, one
+    /// 40 ms stall) until ZOOM_TAIL_US after the last zoom, a second zoom inside it extends it, then one line.
+    #[test]
+    fn camera_zoom_window() {
+        let mut w = ZoomWin::default();
+        let mut t = 10_000_000u64;
+        for _ in 0..10 {
+            t += 8_333;
+            assert!(w.step(t, 0, 0).is_none());
+        }
+        assert_eq!(w.frames, 0);
+        let zoom = t + 1_000;
+        let mut line = None;
+        let mut i = 0;
+        while line.is_none() && i < 1000 {
+            t += if i == 30 { 40_000 } else { 8_333 };
+            let (at, count) = if t > zoom + 1_000_000 { (zoom + 1_000_000, 2) } else { (zoom, 1) };
+            line = w.step(t, at, count);
+            i += 1;
+        }
+        let line = line.expect("the window ends");
+        assert!(line.starts_with("frame: camera zoom: 2 zoom changes from the guest"), "{line}");
+        assert!(line.contains("over 16.7 ms 1, over 33.4 ms 1"), "{line}");
+        assert!(t >= zoom + 1_000_000 + ZOOM_TAIL_US && t < zoom + 1_000_000 + ZOOM_TAIL_US + 50_000, "{t}");
+        assert!(w.start == 0 && w.frames == 0 && w.step(t + 8_333, zoom + 1_000_000, 2).is_none());
+        // a zoom long before the first flush seen opens no window
+        let mut w = ZoomWin::default();
+        assert!(w.step(50_000_000, 1_000_000, 7).is_none() && w.start == 0 && w.seen == 7);
+    }
 
     /// The stages of a stream of frames: 8 ms apart, the render server's CPU 3 ms, its GPU work 4 ms, the guest's
     /// flush 1 ms after the retirement, a touch 7 ms before a flush; a pause of a second is no interval; a flush with no
@@ -421,6 +602,43 @@ mod tests {
         assert!(line.contains("retired -> the guest's flush 1.0/1.0/1.0"), "{line}");
         assert!(line.contains("touch -> next flush 7.0/7.0/7.0 (1 touches)"), "{line}");
         assert!(line.contains("the helper's answer -"), "{line}");
+    }
+
+    /// Motion: an animation at 8 ms with one 60 ms hitch inside it, its end (an idle 120 ms frame), then idle redraws
+    /// 134 ms apart (the Clock icon's second hand). Only intervals with both neighbours under 100 ms count: the first
+    /// interval (nothing before it) and the animation's last (an idle frame after it) do not, nor any idle one; the
+    /// hitch does, as a hitch and a stall. A pause forgets the neighbours.
+    #[test]
+    fn motion() {
+        let mut s = State::default();
+        let mut t = 1_000_000u64;
+        s.flush(t);
+        for iv in std::iter::repeat_n(8_000, 10)
+            .chain([60_000])
+            .chain(std::iter::repeat_n(8_000, 10))
+            .chain([120_000])
+            .chain(std::iter::repeat_n(134_000, 5))
+        {
+            t += iv;
+            s.flush(t);
+        }
+        assert_eq!(s.motion.n, 19);
+        assert_eq!((s.hitches, s.stalls), (1, 1));
+        let line = format_line(&s, 10.0).unwrap();
+        assert!(
+            line.ends_with(
+                "; motion (both neighbours under 100 ms) 19 intervals 8.4/60.0/60.0, over 20 ms 1, over 50 ms 1"
+            ),
+            "{line}"
+        );
+        t += 1_000_000; // a pause
+        s.flush(t);
+        assert!(s.pending.is_none() && s.last_interval == 0);
+        for _ in 0..3 {
+            t += 8_000;
+            s.flush(t);
+        }
+        assert_eq!(s.motion.n, 20); // of the three after the pause only the middle one has two neighbours
     }
 
     #[test]

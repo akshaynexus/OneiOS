@@ -13,8 +13,9 @@ pub mod policy;
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use xh_core::bytes::le;
 
 use drm2kgsl_sys as d2k;
@@ -26,12 +27,17 @@ use crate::gpu3d::{self, Chunk, Entry, Errno, Gpu3d, LogFn, Retire};
 static SINK: AtomicUsize = AtomicUsize::new(0);
 /// gpu-down=bottom (docs/switches.md), set once by session.rs before the GPU opens.
 pub static DOWN_AT_BOTTOM: AtomicBool = AtomicBool::new(false);
-/// gpu-kgsl-ui-rb=1 (docs/switches.md), set once by session.rs before the GPU opens.
-pub static UI_RB: AtomicBool = AtomicBool::new(false);
+/// gpu-kgsl-ui-rb (0-2, docs/switches.md, policy::kgsl_priority_for), set once by session.rs before the GPU opens.
+pub static UI_RB: AtomicU8 = AtomicU8::new(0);
 /// gpu-off-level=1 (docs/switches.md), set once by session.rs before the GPU opens.
 pub static OFF_LEVEL: AtomicBool = AtomicBool::new(true);
 /// gpu-anim-hold-ms=N (default 0 = off; docs/gpu.md), set once by session.rs before the GPU opens.
 pub static ANIM_HOLD_MS: AtomicU64 = AtomicU64::new(0);
+/// gpu-blob-cache=N (0, the default: off; docs/switches.md, docs/gpu.md 2.1 "0019"): the most freed guest blob imports
+/// drm2kgsl keeps for a blob over the same pages, set once by session.rs before the GPU opens.
+pub static BLOB_CACHE: AtomicU32 = AtomicU32::new(0);
+/// The cache's bytes bound (the imports of guest RAM it holds; their pages stay the guest's).
+pub const BLOB_CACHE_BYTES: u64 = 256 << 20;
 /// True once `open()` has initialized `drm2kgsl` in this process, so `quiesce()` never touches uninitialized C state.
 static OPENED: AtomicBool = AtomicBool::new(false);
 
@@ -49,7 +55,178 @@ struct MidSysfs {
     active: bool,
 }
 
-static MID_SYSFS: Mutex<Option<MidSysfs>> = Mutex::new(None);
+struct SysfsState {
+    mid: Option<MidSysfs>,
+    /// Coalesced desired mid-floor state (`Some(true)` = `mid_idx`, `Some(false)` = `orig_idx`).
+    desired_mid_floor: Option<bool>,
+    /// Coalesced pending `touch_wake` request.
+    pending_touch_wake: bool,
+    /// True while the worker thread is executing a sysfs write outside the lock.
+    in_flight: bool,
+    /// Set on drop/shutdown so the worker drains any pending mid-floor restore and exits cleanly.
+    stop: bool,
+}
+
+impl SysfsState {
+    fn take_mid_write(&mut self) -> Option<(bool, usize)> {
+        let desired = self.desired_mid_floor.take()?;
+        let m = self.mid.as_ref()?;
+        if m.active == desired {
+            return None;
+        }
+        let idx = if desired { m.mid_idx } else { m.orig_idx };
+        Some((desired, idx))
+    }
+}
+
+struct SysfsShared {
+    state: Mutex<SysfsState>,
+    wake: Condvar,
+    drained: Condvar,
+}
+
+impl SysfsShared {
+    fn drain(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.in_flight || g.desired_mid_floor.is_some() || (!g.stop && g.pending_touch_wake) {
+            g = self.drained.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Single lightweight, zero-polling background worker for KGSL sysfs writes (`min_pwrlevel` and `touch_wake`).
+/// Keeps synchronous sysfs I/O off the virtio-gpu `submit()` and input hot threads while coalescing rapid updates.
+struct SysfsWorker {
+    shared: Arc<SysfsShared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SysfsWorker {
+    fn spawn<F, G>(name: &str, mid: Option<MidSysfs>, write_mid: F, write_touch_wake: G) -> Option<Self>
+    where
+        F: Fn(usize) -> bool + Send + 'static,
+        G: Fn() + Send + 'static,
+    {
+        let shared = Arc::new(SysfsShared {
+            state: Mutex::new(SysfsState {
+                mid,
+                desired_mid_floor: None,
+                pending_touch_wake: false,
+                in_flight: false,
+                stop: false,
+            }),
+            wake: Condvar::new(),
+            drained: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                loop {
+                    let (mid_write, do_touch_wake) = {
+                        let mut g = worker_shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let mid_write = g.take_mid_write();
+                            let do_touch_wake = if g.stop {
+                                // Drop stale touch_wake on shutdown; still drain any pending mid-floor restore.
+                                g.pending_touch_wake = false;
+                                false
+                            } else {
+                                std::mem::take(&mut g.pending_touch_wake)
+                            };
+                            if mid_write.is_some() || do_touch_wake {
+                                g.in_flight = true;
+                                break (mid_write, do_touch_wake);
+                            }
+                            if g.stop {
+                                g.in_flight = false;
+                                worker_shared.drained.notify_all();
+                                return;
+                            }
+                            g.in_flight = false;
+                            worker_shared.drained.notify_all();
+                            g = worker_shared.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    if let Some((on, idx)) = mid_write {
+                        if write_mid(idx) {
+                            let mut g = worker_shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(m) = g.mid.as_mut() {
+                                m.active = on;
+                            }
+                        }
+                    }
+                    if do_touch_wake {
+                        write_touch_wake();
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { shared, handle: Some(handle) })
+    }
+
+    /// A new probe's record (a later `level_start`). None keeps the one there (as `MID_SYSFS` was kept before
+    /// 2026-12-12): dropping a record whose floor is written would leave `min_pwrlevel` at the mid level with nothing to
+    /// restore it. A record replacing one whose floor is written (or being written) keeps that one's One UI value and
+    /// state, so the restore still writes One UI's level (a probe while the floor is held reads the mid level).
+    fn set_mid_sysfs(&self, mid: Option<MidSysfs>) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut new) = mid else { return };
+        let in_flight = g.in_flight;
+        if let Some(old) = g.mid.as_ref().filter(|o| o.active || in_flight) {
+            new.orig_idx = old.orig_idx;
+            new.active = old.active;
+        }
+        g.mid = Some(new);
+    }
+
+    fn request_mid_floor(&self, on: bool) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stop {
+            return;
+        }
+        let Some(m) = g.mid.as_ref() else { return };
+        if g.desired_mid_floor == Some(on) || (g.desired_mid_floor.is_none() && !g.in_flight && m.active == on) {
+            return;
+        }
+        g.desired_mid_floor = Some(on);
+        self.shared.wake.notify_one();
+    }
+
+    fn request_touch_wake(&self) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stop || g.pending_touch_wake {
+            return;
+        }
+        g.pending_touch_wake = true;
+        self.shared.wake.notify_one();
+    }
+
+    fn clear_pending_touch_wake(&self) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending_touch_wake = false;
+    }
+
+    #[cfg(test)]
+    fn drain(&self) {
+        self.shared.drain();
+    }
+}
+
+impl Drop for SysfsWorker {
+    fn drop(&mut self) {
+        {
+            let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.stop = true;
+            self.shared.wake.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+static SYSFS_WORKER: Mutex<Option<SysfsWorker>> = Mutex::new(None);
 static TOUCH_WAKE_OK: AtomicBool = AtomicBool::new(false);
 static LAST_TOUCH_WAKE_NS: AtomicU64 = AtomicU64::new(0);
 struct MidWatch {
@@ -89,15 +266,194 @@ impl MidWatch {
 
 static MID_WATCH: MidWatch = MidWatch::new();
 
-fn set_mid_floor(on: bool) {
-    let mut g = MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(m) = g.as_mut() else { return };
-    if m.active == on {
-        return;
+// ---- the GPU address room of a process (drm2kgsl patch 0004; docs/gpu.md 2.3) ------------------------------------------
+// drm2kgsl gives each context its own part of the VBO's addresses: a context named in DRM2KGSL_VA_RENDER_NAMES
+// DRM2KGSL_VA_RENDER_GB (12), any other DRM2KGSL_VA_CLIENT_GB (2). The guest's Turnip takes that room as the process's
+// whole GPU heap (tu_get_system_heap_size: the smaller of 3/4 of the guest's RAM and the room), and refuses every
+// vkAllocateMemory, an IOSurface's import included, once the process holds it all.
+
+/// drm2kgsl's own default list (patch 0004): the render server.
+const VA_RENDER_NAMES: &str = "xnu:backboardd";
+/// The list on a Galaxy S25 Ultra: the render server and the camera daemon. cameracaptured's Photonic engine (Smart
+/// HDR) holds 2 GiB of GPU memory when a photo's processing buffers are made (zm38: 1443+600 MiB; zm39: 1425+584), so in
+/// a 2 GiB room the next allocation was refused and the photo ended -12780. In the render server's room its heap is 3/4
+/// of the guest's RAM (about 4 GiB). Two contexts of 12 GiB more: 48 of the phone's 192 GiB for the two daemons.
+const VA_RENDER_NAMES_CAMERA: &str = "xnu:backboardd,xnu:cameracaptured";
+
+/// Sets DRM2KGSL_VA_RENDER_NAMES before the first context when `camera` (the galaxy-s25-ultra host row) and nothing
+/// set it already (an environment that sets it, a test or a debugging run, keeps its own).
+pub fn set_va_rooms(camera: bool) {
+    if camera && std::env::var_os("DRM2KGSL_VA_RENDER_NAMES").is_none() {
+        std::env::set_var("DRM2KGSL_VA_RENDER_NAMES", VA_RENDER_NAMES_CAMERA);
     }
-    let idx = if on { m.mid_idx } else { m.orig_idx };
-    if std::fs::write(MIN_PWRLEVEL_PATH, format!("{idx}\n")).is_ok() {
-        m.active = on;
+}
+
+/// The import cache's 10 s line (drm2kgsl patch 0019 v2, gpu-blob-cache):
+///   gpu: 10 s blobs reused 120 of 300 (cache 40, 12 MiB); kept +130, evicted +2, aged +8, stale +0, not kept +0,
+///   one-off +150; freed by the cache's thread +10, in the call +0; by process: backboardd 118/250, Instagram 2/50
+/// `rows`: the contexts' counts of the window (looked up, reused), the most looked up first, at most 4.
+/// gpu-free-async (patch 0021): the teardown line's tail, the period's releases on drm2kgsl's release thread (outside the front
+/// lock and the command lane), from the counts now and at the last line. Empty with the switch off and nothing queued.
+fn release_tail(now: &d2k::ReleaseStats, was: &d2k::ReleaseStats, on: bool) -> String {
+    let queued = now.queued - was.queued;
+    if !on && queued == 0 {
+        return String::new();
+    }
+    let ms = |ns: u64| format!("{}.{}", ns / 1_000_000, ns % 1_000_000 / 100_000);
+    format!(
+        "; released off the lock (gpu-free-async={}) {} in {} ms (the longest {} ms), queued {}, in the call {}, waiting {}",
+        u8::from(on),
+        now.done - was.done,
+        ms(now.ns - was.ns),
+        ms(now.max_ns),
+        queued,
+        now.refused - was.refused,
+        now.pending
+    )
+}
+
+/// gpu-blob-share's 10 s line (drm2kgsl patch 0022):
+///   gpu: 10 s blobs shared 150 of 300 looked up (the render server 140); imports shareable +120, freed with their last
+///   ref +118, live 40; table full +0, binds refused +0
+fn blob_share_line(secs: u64, s: &d2k::BlobShareStats, was: &d2k::BlobShareStats) -> String {
+    format!(
+        "gpu: {} s blobs shared {} of {} looked up (the render server {}); imports shareable +{}, freed with their last \
+         ref +{}, live {}; table full +{}, binds refused +{}",
+        secs,
+        s.shared - was.shared,
+        s.looks - was.looks,
+        s.shared_render - was.shared_render,
+        s.registered - was.registered,
+        s.last - was.last,
+        s.live,
+        s.full - was.full,
+        s.refused - was.refused
+    )
+}
+
+fn blob_cache_line(
+    secs: u64,
+    c: &d2k::BlobCacheStats,
+    was: &d2k::BlobCacheStats,
+    rows: &[d2k::BlobCacheRow],
+) -> String {
+    let mut line = format!(
+        "gpu: {} s blobs reused {} of {} (cache {}, {} MiB); kept +{}, evicted +{}, aged +{}, stale +{}, not kept +{}, \
+         one-off +{}; freed by the cache's thread +{}, in the call +{}",
+        secs,
+        c.hits - was.hits,
+        c.takes - was.takes,
+        c.entries,
+        c.bytes >> 20,
+        c.parked - was.parked,
+        c.evicted - was.evicted,
+        c.aged - was.aged,
+        c.stale - was.stale,
+        c.refused - was.refused,
+        c.oneoff - was.oneoff,
+        c.reaped - was.reaped,
+        c.inline_frees - was.inline_frees
+    );
+    let mut rows: Vec<&d2k::BlobCacheRow> = rows.iter().filter(|r| r.takes != 0).collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.takes));
+    for (i, r) in rows.iter().take(4).enumerate() {
+        line.push_str(if i == 0 { "; by process: " } else { ", " });
+        line.push_str(&format!("{} {}/{}", r.name, r.hits, r.takes));
+    }
+    line
+}
+
+/// A blob make by step (drm2kgsl patch 0020), its means per blob made in the window:
+///   gpu: 10 s blob makes: 200 made, per make udmabufs 1300 us, KGSL imports 900 us (180 outside drm2kgsl's lock),
+///   binds 250 us, cache takes 10 us; drm2kgsl's lock waited 400 us and held 1150 us per make
+/// and with gpu-blob-helpers=N:
+///   ...; on 2 helpers: +180 made off the lanes, +0 failed after the answer; the lanes waited for them +12 times,
+///   34.5 ms (the longest 8.1 ms)
+/// The make itself (the host line's "blobs made N, mean X us") is the sum of these and the rest (tables, dup).
+fn blob_steps_line(secs: u64, t: &Totals, s: &d2k::BlobSteps, was: &d2k::BlobSteps, helpers: u32) -> String {
+    let n = t.blob_n.max(1);
+    let us = |ns: u64| ns / 1000 / n;
+    let ms = |us: u64| format!("{}.{}", us / 1000, us % 1000 / 100);
+    let mut line = format!(
+        "gpu: {} s blob makes: {} made, per make udmabufs {} us, KGSL imports {} us ({} outside drm2kgsl's lock), binds \
+         {} us, cache takes {} us; drm2kgsl's lock waited {} us and held {} us per make",
+        secs,
+        t.blob_n,
+        t.udma_sum / n,
+        us(s.import_ns - was.import_ns),
+        s.early - was.early,
+        us(s.bind_ns - was.bind_ns),
+        t.take_sum / n,
+        us(s.lock_wait_ns - was.lock_wait_ns),
+        us(s.lock_held_ns - was.lock_held_ns)
+    );
+    if t.rs_makes != 0 {
+        line.push_str(&format!(
+            "; the render server's over pages another context holds live {} of {}",
+            t.rs_over_live, t.rs_makes
+        ));
+    }
+    if helpers != 0 {
+        line.push_str(&format!(
+            "; on {} helpers: +{} made off the lanes, +{} failed after the answer; the lanes waited for them +{} times, \
+             {} ms (the longest {} ms)",
+            helpers,
+            t.jobs,
+            t.job_failed,
+            t.lane_waits,
+            ms(t.lane_wait_sum),
+            ms(t.lane_wait_max)
+        ));
+    }
+    line
+}
+
+/// The rooms as drm2kgsl reads them (patch 0004's parsing: a client's at least 2 GiB, the render's at least a
+/// client's), for the open's line: "12 GiB for xnu:backboardd,xnu:cameracaptured, 2 GiB for any other".
+fn va_rooms_text(names: Option<&str>, render_gb: Option<&str>, client_gb: Option<&str>) -> String {
+    let gb = |v: Option<&str>, default: u64| {
+        v.filter(|s| !s.is_empty())
+            .and_then(|s| match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None => s.parse().ok(),
+            })
+            .unwrap_or(default)
+    };
+    let client = gb(client_gb, 2).max(2);
+    let render = gb(render_gb, 12).max(client);
+    format!("{render} GiB for {}, {client} GiB for any other", names.unwrap_or(VA_RENDER_NAMES))
+}
+
+fn va_rooms() -> String {
+    let var = |k: &str| std::env::var(k).ok();
+    va_rooms_text(
+        var("DRM2KGSL_VA_RENDER_NAMES").as_deref(),
+        var("DRM2KGSL_VA_RENDER_GB").as_deref(),
+        var("DRM2KGSL_VA_CLIENT_GB").as_deref(),
+    )
+}
+
+fn set_mid_floor(on: bool) {
+    let g = SYSFS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(worker) = g.as_ref() {
+        worker.request_mid_floor(on);
+    }
+}
+
+fn request_touch_wake() {
+    let g = SYSFS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(worker) = g.as_ref() {
+        worker.request_touch_wake();
+    }
+}
+
+fn drain_sysfs() {
+    let shared = {
+        let g = SYSFS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|w| Arc::clone(&w.shared))
+    };
+    if let Some(shared) = shared {
+        shared.drain();
     }
 }
 
@@ -176,7 +532,7 @@ pub fn touch_activity(gesture_start: bool) {
         let last = LAST_TOUCH_WAKE_NS.load(Ordering::Relaxed);
         if gesture_start || now_ns.saturating_sub(last) >= TOUCH_WAKE_COOLDOWN_NS {
             LAST_TOUCH_WAKE_NS.store(now_ns, Ordering::Relaxed);
-            let _ = std::fs::write(TOUCH_WAKE_PATH, b"1\n");
+            request_touch_wake();
         }
     }
     let action = {
@@ -193,7 +549,13 @@ pub fn touch_activity(gesture_start: bool) {
 /// and clears vCPU GPU boost immediately without blocking on renderer locks (safe on session teardown and
 /// display-helper disconnect).
 pub fn quiesce() {
-    set_mid_floor(false);
+    {
+        let g = SYSFS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = g.as_ref() {
+            worker.clear_pending_touch_wake();
+            worker.request_mid_floor(false);
+        }
+    }
     crate::cpu::clear_gpu_boost();
     if OPENED.load(Ordering::Acquire) {
         d2k::set_tier(0);
@@ -250,7 +612,8 @@ struct Pending {
 /// One context's figures and its class. The GPU's policy (policy.rs): the context's name, the guest's last hint, its
 /// class from them, the frame its last GEM_SUBMIT started (for the fence that follows), and each ring's last
 /// retirement. `shown`: the render server reads one of its surfaces; `shared`: another process does (the render
-/// server or not); Pages, create_blob. `slow`, `slow_max`: its fences over FENCE_SLOW_US since the last 10 s line.
+/// server or not); Pages, create_blob. `slow`, `slow_max`: its fences over FENCE_SLOW_US since the last 10 s line; `slow_behind`: the most of one of them
+/// spent behind its own queue's earlier work.
 // Keep this non-Copy: each state also owns 256 pending fence slots.
 struct StatCtx {
     id: u32,
@@ -269,6 +632,7 @@ struct StatCtx {
     shared: bool,
     slow: u64,
     slow_max: u64,
+    slow_behind: u64,
     next: Frame,
     last_retire: [u64; STAT_RINGS],
 }
@@ -296,6 +660,7 @@ impl StatCtx {
         shared: false,
         slow: 0,
         slow_max: 0,
+        slow_behind: 0,
         next: Frame { level: policy::Level::Governor, cold: false, render: false, budget_us: 0 },
         last_retire: [0; STAT_RINGS],
     };
@@ -323,6 +688,18 @@ struct Totals {
     blob_sum: u64,
     blob_max: u64,
     udma_sum: u64,
+    /// blob makes (patch 0020): the import cache's takes; gpu-blob-helpers: jobs queued, failed after the answer, the
+    /// lanes' waits for them (count, us, the longest)
+    take_sum: u64,
+    jobs: u64,
+    job_failed: u64,
+    lane_waits: u64,
+    lane_wait_sum: u64,
+    lane_wait_max: u64,
+    /// rt-spam2 (lasting, whatever gpu-blob-share says): the render server's blobs made over guest pages, and of them those
+    /// whose first page another live context had made a blob over (an app's surface it composites: what a share saves)
+    rs_makes: u64,
+    rs_over_live: u64,
 }
 
 /// The 10 s lines' last figures of the level.
@@ -351,6 +728,15 @@ struct St {
     plain: u64,
     unreadable: u64,
     imports_said: bool,
+    /// the import cache's figures at the last 10 s line (drm2kgsl patch 0019)
+    cache: d2k::BlobCacheStats,
+    teardown: d2k::TeardownStats,
+    /// gpu-free-async (patch 0021): the release thread's counts at the last line
+    release: d2k::ReleaseStats,
+    /// gpu-blob-share (patch 0022): the shares' counts at the last line
+    share: d2k::BlobShareStats,
+    /// a blob make's steps at the last 10 s line (drm2kgsl patch 0020)
+    steps: d2k::BlobSteps,
     /// The level (policy.rs) and the 10 s line's last figures of it.
     pol: Policy,
     /// the name lists (None: the policy's defaults)
@@ -495,22 +881,25 @@ impl St {
                 more += 1;
                 c.slow = 0;
                 c.slow_max = 0;
+                c.slow_behind = 0;
                 continue;
             }
             let now_waiting =
                 if waiting != 0 { format!(", one waiting now {} ms", waiting / 1000) } else { String::new() };
             line += &format!(
-                "{}{} {} (max {} ms{}; {})",
+                "{}{} {} (max {} ms, behind its own queue's earlier work at most {} ms{}; {})",
                 if shown != 0 { ", " } else { "" },
                 String::from_utf8_lossy(c.name()),
                 c.slow,
                 c.slow_max / 1000,
+                c.slow_behind / 1000,
                 now_waiting,
                 c.cls.name()
             );
             shown += 1;
             c.slow = 0;
             c.slow_max = 0;
+            c.slow_behind = 0;
         }
         if shown != 0 {
             say!(
@@ -545,6 +934,60 @@ impl St {
             self.imports_said = true;
             (self.dropped, self.plain, self.unreadable) = (i.dropped, i.plain, i.unreadable);
         }
+        // The import cache (drm2kgsl patch 0019, gpu-blob-cache): of the guest blobs looked up, those that took a freed
+        // import of the same pages (no udmabuf, no KGSL import); what it holds now.
+        if BLOB_CACHE.load(Ordering::Relaxed) != 0 {
+            let c = d2k::blob_cache_stats();
+            let was = self.cache;
+            // v2: by process (the most looked up first), and where the frees went (the cache's thread, not the trap)
+            let rows = d2k::blob_cache_rows();
+            if c.takes != was.takes || c.entries != was.entries {
+                say!(1, "{}", blob_cache_line(secs, &c, &was, &rows));
+            }
+            self.cache = c;
+        }
+        // Live imports shared by their pages (drm2kgsl patch 0022, gpu-blob-share): of the guest blobs looked up, those that
+        // bound another context's live import of the same pages (the render server's of an app's surface).
+        if BLOB_SHARE.load(Ordering::Relaxed) {
+            let sh = d2k::blob_share_stats();
+            if sh.looks != self.share.looks || sh.live != self.share.live {
+                say!(1, "{}", blob_share_line(secs, &sh, &self.share));
+            }
+            self.share = sh;
+        }
+        // Teardown under drm2kgsl's one front lock (2026-12-13, the app-close half of app spam): the contexts destroyed and
+        // the resources freed, how long they held it, and the submits that waited for it meanwhile (the render server's).
+        let td = d2k::teardown_stats();
+        let was = self.teardown;
+        let rel = d2k::release_stats();
+        if td.destroys != was.destroys || td.unrefs != was.unrefs || td.waits != was.waits {
+            let ms = |ns: u64| format!("{}.{}", ns / 1_000_000, ns % 1_000_000 / 100_000);
+            say!(
+                1,
+                "gpu: {} s teardown: contexts destroyed {} in {} ms (the longest {} ms), resources freed {} in {} ms (the \
+                 longest {} ms); submits waited behind them {} times, {} ms (the longest {} ms){}",
+                secs,
+                td.destroys - was.destroys,
+                ms(td.destroy_ns - was.destroy_ns),
+                ms(td.destroy_max_ns),
+                td.unrefs - was.unrefs,
+                ms(td.unref_ns - was.unref_ns),
+                ms(td.unref_max_ns),
+                td.waits - was.waits,
+                ms(td.wait_ns - was.wait_ns),
+                ms(td.wait_max_ns),
+                release_tail(&rel, &self.release, FREE_ASYNC.load(Ordering::Relaxed))
+            );
+        }
+        self.release = rel;
+        // A blob make by step (drm2kgsl patch 0020): what of its mean the udmabufs, KGSL's imports and binds, the cache's
+        // takes and drm2kgsl's lock were, and (gpu-blob-helpers) the jobs on the helpers and the lanes' waits for them.
+        let steps = d2k::blob_steps();
+        if self.t.blob_n != 0 || self.t.jobs != 0 {
+            say!(1, "{}", blob_steps_line(secs, &self.t, &steps, &self.steps, BLOB_HELPERS.load(Ordering::Relaxed)));
+        }
+        self.steps = steps;
+        self.teardown = td;
         self.since = now;
         self.t = Totals::default();
     }
@@ -581,6 +1024,10 @@ fn fence_retired(ctx: u32, ring: u32, fence: u64) {
                 if took >= policy::FENCE_SLOW_US {
                     c.slow += 1;
                     c.slow_max = c.slow_max.max(took);
+                    // The part spent behind the same queue's earlier work (its previous retirement after this one's
+                    // submission): one in-order KGSL queue a process's Metal queues all share (zm152: cameracaptured's preview
+                    // behind its own photograph's jobs), apart from this job's own GPU time and other queues' work.
+                    c.slow_behind = c.slow_behind.max(c.last_retire[r].saturating_sub(p.at).min(took));
                 }
                 if !p.bg {
                     fg_done += 1;
@@ -634,22 +1081,61 @@ fn has_gem_submit(commands: &[u8]) -> bool {
     false
 }
 
+/// The import cache's key of a guest blob (drm2kgsl patch 0019): two independent 64-bit hashes of its exact page list
+/// (every entry's address and length, in order, and how many) and its size. Never 0 in `k1` (0 is "no key"). Two lists
+/// alike in both are taken for the same pages: 128 bits, with the size and the entry count in both.
+fn blob_key(entries: &[Entry], size: u64) -> (u64, u64) {
+    // FNV-1a over the words, and a splitmix64 chain: different mixing, so one collision does not make the other.
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x9e37_79b9_7f4a_7c15 ^ size;
+    let mut word = |w: u64| {
+        for byte in w.to_le_bytes() {
+            a = (a ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        b = b.wrapping_add(w).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = b;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        b = z ^ (z >> 31);
+    };
+    word(size);
+    word(entries.len() as u64);
+    for e in entries {
+        word(e.addr);
+        word(u64::from(e.length));
+    }
+    (a.max(1), b)
+}
+
 /// The renderer: drm2kgsl and what xnuhost keeps around it.
 struct Kgsl {
     capset: d2k::Capset,
+    pool_host: usize,
+    pool_size: u64,
+    /// What makes guest blobs, on the lanes or (gpu-blob-helpers) on its helpers.
+    m: Arc<Maker>,
+}
+
+/// A guest blob's make: the guest RAM its pages are in, the chunked blobs, and (gpu-blob-helpers=N) the jobs on its
+/// helpers.
+struct Maker {
     ram_fd: RawFd,
     ram_phys: u64,
     ram_size: u64,
-    pool_host: usize,
-    pool_size: u64,
     /// Blobs of more than one udmabuf. One udmabuf holds at most 64 MiB and 1024 runs of pages (gpu3d.rs), so a larger
     /// or more scattered blob is several, "chunks". virglrenderer's resource has room for one fd; the chunks of such a
     /// resource are kept here, by resource id, for a second context that attaches it (drm2kgsl imports every chunk
-    /// again). Only the device's lanes come here.
+    /// again). The device's lanes and the blob helpers come here.
     chunked: Mutex<HashMap<u32, Vec<Chunk>>>,
+    /// gpu-blob-helpers: the jobs queued and running, the helpers' wake-up, and a job's end (for the lanes that wait).
+    jobs: Mutex<Jobs>,
+    work: Condvar,
+    done: Condvar,
+    /// jobs queued or running (0: no lane needs the lock to know it has nothing to wait for)
+    pending: AtomicU32,
 }
 
-impl Kgsl {
+impl Maker {
     fn chunked(&self) -> MutexGuard<'_, HashMap<u32, Vec<Chunk>>> {
         self.chunked.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -668,6 +1154,28 @@ impl Kgsl {
     ) -> Result<(), Errno> {
         if res == 0 || d2k::resource_exists(res) {
             return Err(Errno(libc::EINVAL));
+        }
+        // gpu-blob-cache (drm2kgsl patch 0019): a context's blob over exactly the pages of one it freed takes that one's
+        // import (its udmabuf and KGSL id), unbound since; only the bind at the new iova is left (get_blob). The
+        // discard generation is read here, while the guest holds these pages for this blob: a hole punched since an
+        // entry was made makes it stale.
+        if id != 0
+            && blob_mem != gpu3d::BLOB_GUEST
+            && !entries.is_empty()
+            && (BLOB_CACHE.load(Ordering::Relaxed) != 0 || BLOB_SHARE.load(Ordering::Relaxed))
+        {
+            let generation = crate::discard::GENERATION.load(Ordering::Acquire);
+            let (k1, k2) = blob_key(entries, size);
+            let t0 = now_us();
+            let hit = d2k::blob_cache_take(id, k1, k2, generation, size);
+            let t1 = now_us();
+            if let Some(s) = st().as_mut() {
+                s.t.take_sum += t1 - t0;
+            }
+            if hit {
+                drop(prepared); // a udmabuf made outside the lane for it is not needed: closed
+                return d2k::get_blob(id, res, blob_id, size, flags & !gpu3d::BLOB_FLAG_GUEST_HANDLE);
+            }
         }
         // The guest's pages; with more than one chunk the list stays ours (chunked).
         let already_prepared = prepared.is_some();
@@ -744,12 +1252,16 @@ impl Kgsl {
         let seen = {
             let mut g = st();
             let Some(s) = g.as_mut() else { return };
+            let me = s.ctx.iter().position(|c| c.id == id);
+            let render = me.is_some_and(|i| s.ctx[i].render);
+            s.t.rs_makes += u64::from(render);
             let Some(other) = s.pages.note(page, res, id) else { return };
-            let (Some(ai), Some(oi)) =
-                (s.ctx.iter().position(|c| c.id == id), s.ctx.iter().position(|c| c.id == other.ctx))
-            else {
+            let (Some(ai), Some(oi)) = (me, s.ctx.iter().position(|c| c.id == other.ctx)) else {
                 return;
             };
+            if render && ai != oi && d2k::resource_exists(other.res) {
+                s.t.rs_over_live += 1;
+            }
             if ai == oi || !d2k::resource_exists(other.res) || s.ctx[ai].name() == s.ctx[oi].name() {
                 return;
             }
@@ -786,6 +1298,226 @@ impl Kgsl {
             cls.name(),
             if cls != was { " now, not background" } else { ")" }
         );
+    }
+}
+
+/// gpu-blob-helpers=N (0, the default: off; docs/switches.md, docs/gpu.md 2.1c): a context's guest blob is made on one of
+/// N helper threads instead of its lane, the KGSL import outside drm2kgsl's lock. Set once by session.rs before the GPU
+/// opens.
+pub static BLOB_HELPERS: AtomicU32 = AtomicU32::new(0);
+
+/// gpu-free-async (rt-spam1, 2026-12-13; off by default; docs/switches.md, docs/gpu.md 2.1d): a freed object's release on
+/// drm2kgsl's release thread (patch 0021), not in the unref under its front lock on the command lane.
+pub static FREE_ASYNC: AtomicBool = AtomicBool::new(false);
+/// gpu-blob-share (rt-spam2, 2026-12-13; off by default; docs/switches.md, docs/gpu.md 2.1e): a guest blob over exactly the
+/// pages of a live import (another context's) binds that import: no udmabuf, no GPUOBJ_IMPORT (drm2kgsl patch 0022).
+pub static BLOB_SHARE: AtomicBool = AtomicBool::new(false);
+/// The helpers' makes that failed after the lane had answered the guest (since the start; the tests read it).
+static BLOB_JOB_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// One guest blob for a helper: the lane checked what it can answer at once (the resource is new, the context lives).
+struct BlobJob {
+    id: u32,
+    res: u32,
+    flags: u32,
+    blob_id: u64,
+    size: u64,
+    entries: Vec<Entry>,
+    prepared: Option<Vec<Chunk>>,
+}
+
+/// The helpers' work: queued jobs, the contexts and resources with a job queued or running, the helpers started.
+#[derive(Default)]
+struct Jobs {
+    queue: std::collections::VecDeque<BlobJob>,
+    by_ctx: HashMap<u32, u32>,
+    res: std::collections::HashSet<u32>,
+    helpers: u32,
+}
+
+impl Maker {
+    /// gpu-blob-helpers: queues a guest blob of context `id` for a helper (started here, up to `helpers` of them).
+    /// The lane answers the guest at once: the guest made the blob detached (DroidVMVirtioGpu3D's async_create) and
+    /// names it only in later commands, each of which waits for the context's or the resource's jobs first
+    /// ([`Maker::settle`]). EINVAL for what the lane can tell now: no context, a resource that exists or is queued.
+    fn queue(self: &Arc<Self>, job: BlobJob, helpers: u32) -> Result<(), Errno> {
+        let mut j = self.jobs();
+        if job.res == 0 || j.res.contains(&job.res) || d2k::resource_exists(job.res) || !d2k::context_exists(job.id) {
+            return Err(Errno(libc::EINVAL));
+        }
+        if j.helpers < helpers {
+            let me = Arc::clone(self);
+            let name = format!("xh-gpu-blob{}", j.helpers);
+            match std::thread::Builder::new().name(name).spawn(move || me.helper()) {
+                Ok(_) => j.helpers += 1,
+                Err(e) if j.helpers == 0 => {
+                    say!(0, "gpu: blob helper: {}; blobs made on the lanes", e);
+                    return Err(Errno(libc::EAGAIN));
+                }
+                Err(_) => {}
+            }
+        }
+        *j.by_ctx.entry(job.id).or_insert(0) += 1;
+        j.res.insert(job.res);
+        j.queue.push_back(job);
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        drop(j);
+        self.work.notify_one();
+        if let Some(s) = st().as_mut() {
+            s.t.jobs += 1;
+        }
+        Ok(())
+    }
+
+    fn jobs(&self) -> MutexGuard<'_, Jobs> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A helper: each job's make, its counts, then the lanes that wait for it woken.
+    fn helper(self: Arc<Self>) {
+        loop {
+            let job = {
+                let mut j = self.jobs();
+                loop {
+                    if let Some(job) = j.queue.pop_front() {
+                        break job;
+                    }
+                    j = self.work.wait(j).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let (id, res, size, first) = (job.id, job.res, job.size, job.entries.first().map(|e| e.addr));
+            let start = now_us();
+            let r = self.make_job(job);
+            let took = now_us() - start;
+            if let Some(s) = st().as_mut() {
+                s.t.blob_n += 1;
+                s.t.blob_sum += took;
+                s.t.blob_max = s.t.blob_max.max(took);
+                if r.is_err() {
+                    s.t.job_failed += 1;
+                }
+                s.report(start + took);
+            }
+            match (r, first) {
+                (Ok(()), Some(page)) => self.note_pages(id, res, page),
+                (Err(e), _) => {
+                    let k = BLOB_JOB_FAILED.fetch_add(1, Ordering::Relaxed);
+                    if k < 32 || k.is_multiple_of(1024) {
+                        say!(
+                            0,
+                            "gpu: blob {} of context {} ({} bytes) failed on a helper after the guest's answer ({} so far): \
+                             {}",
+                            res,
+                            id,
+                            size,
+                            k + 1,
+                            e
+                        );
+                    }
+                }
+                _ => {}
+            }
+            let mut j = self.jobs();
+            if let Some(n) = j.by_ctx.get_mut(&id) {
+                *n -= 1;
+                if *n == 0 {
+                    j.by_ctx.remove(&id);
+                }
+            }
+            j.res.remove(&res);
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            drop(j);
+            self.done.notify_all();
+        }
+    }
+
+    /// A helper's make (gpu-blob-helpers): as [`Maker::create_blob_now`], but its renderer calls never split by another
+    /// blob of the same context (the take and a hit's get_blob in one hold of drm2kgsl's lock; the keys of a miss carried
+    /// to the get_blob), and a blob of one dma-buf imported into KGSL outside that lock before its get_blob binds it.
+    fn make_job(&self, job: BlobJob) -> Result<(), Errno> {
+        let BlobJob { id, res, flags, blob_id, size, entries, prepared } = job;
+        let flags = flags & !gpu3d::BLOB_FLAG_GUEST_HANDLE;
+        let mut keys = [0u64; 4];
+        if BLOB_CACHE.load(Ordering::Relaxed) != 0 || BLOB_SHARE.load(Ordering::Relaxed) {
+            let generation = crate::discard::GENERATION.load(Ordering::Acquire);
+            let (k1, k2) = blob_key(&entries, size);
+            let t0 = now_us();
+            let taken = d2k::blob_cache_take_get(id, k1, k2, generation, size, res, blob_id, flags);
+            let t1 = now_us();
+            if let Some(s) = st().as_mut() {
+                s.t.take_sum += t1 - t0;
+            }
+            match taken {
+                d2k::Taken::Hit(r) => return r, // the udmabuf made outside the lane (prepared), if any, is closed
+                d2k::Taken::Miss(k) => keys = k,
+            }
+        }
+        let mut chunks = match prepared {
+            Some(c) => c,
+            None => {
+                let u0 = now_us();
+                let made = gpu3d::udmabufs(self.ram_fd, self.ram_phys, self.ram_size, &entries);
+                let u1 = now_us();
+                if let Some(s) = st().as_mut() {
+                    s.t.udma_sum += u1 - u0;
+                }
+                made?
+            }
+        };
+        if chunks.len() == 1 {
+            let c = chunks.pop().unwrap();
+            // KGSL's import of the dma-buf, here, outside drm2kgsl's lock (the other lanes' submits do not wait for it)
+            let early = d2k::blob_import_args(id, blob_id, size).and_then(|(kgsl_fd, kgsl_flags)| {
+                let mem = d2k::blob_import(kgsl_fd, c.fd.as_fd(), kgsl_flags);
+                (mem != 0).then_some(d2k::Early { kgsl_fd, mem, flags: kgsl_flags })
+            });
+            return d2k::guest_blob_get(id, keys, c.fd, early, res, blob_id, size, flags);
+        }
+        if chunks.is_empty() {
+            return Err(Errno(libc::ENOMEM));
+        }
+        let copies: Result<Vec<_>, Errno> =
+            chunks.iter().map(|c| Ok((c.fd.try_clone().map_err(|_| Errno(libc::EMFILE))?, c.size))).collect();
+        d2k::guest_blob_chunks_get(id, keys, copies?, res, blob_id, size, flags)?;
+        self.chunked().insert(res, chunks);
+        Ok(())
+    }
+
+    /// A lane waits for the helpers' jobs `busy` names (none queued or running: no lock taken), the wait counted.
+    fn settle(&self, busy: impl Fn(&Jobs) -> bool) {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut j = self.jobs();
+        if !busy(&j) {
+            return;
+        }
+        let start = now_us();
+        while busy(&j) {
+            j = self.done.wait(j).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(j);
+        let took = now_us() - start;
+        if let Some(s) = st().as_mut() {
+            s.t.lane_waits += 1;
+            s.t.lane_wait_sum += took;
+            s.t.lane_wait_max = s.t.lane_wait_max.max(took);
+        }
+    }
+
+    /// Before a command of context `id`: its blobs made.
+    fn settle_ctx(&self, id: u32) {
+        self.settle(|j| j.by_ctx.contains_key(&id));
+    }
+
+    /// Before a command that names resource `res`: its blob made.
+    fn settle_res(&self, res: u32) {
+        self.settle(|j| j.res.contains(&res));
+    }
+
+    /// Every job done (the renderer's shutdown).
+    fn settle_all(&self) {
+        self.settle(|j| !j.by_ctx.is_empty() || !j.queue.is_empty());
     }
 }
 
@@ -932,7 +1664,8 @@ impl Gpu3d for Kgsl {
     }
 
     fn ctx_destroy(&self, id: u32) {
-        d2k::context_destroy(id);
+        self.m.settle_ctx(id);
+        let held = d2k::context_destroy(id);
         let mut g = st();
         let Some(s) = g.as_mut() else { return };
         if id == 0 {
@@ -940,6 +1673,19 @@ impl Gpu3d for Kgsl {
         }
         let Some(i) = s.ctx.iter().position(|c| c.id == id) else { return };
         let c = &s.ctx[i];
+        // A destroy that held drm2kgsl's front lock 4 ms or more, by name (the app-close half of app spam): the render
+        // server's submits wait that long (the 10 s teardown line counts them).
+        if held >= 4_000_000 {
+            say!(
+                1,
+                "gpu: context {} ({}) destroyed in {}.{} ms under drm2kgsl's lock (its drawctxts, slice unbind, objects \
+                 freed)",
+                id,
+                String::from_utf8_lossy(c.name()),
+                held / 1_000_000,
+                held % 1_000_000 / 100_000
+            );
+        }
         // its fences that will never retire now
         let fg = (0..STAT_RINGS)
             .flat_map(|r| (0..c.count[r]).map(move |k| (r, k)))
@@ -950,7 +1696,8 @@ impl Gpu3d for Kgsl {
     }
 
     fn submit(&self, id: u32, commands: &[u8]) -> Result<(), Errno> {
-        // Virgl resolves the context while submitting; don't take its mutex for a separate lookup.
+        self.m.settle_ctx(id); // gpu-blob-helpers: the blobs it may name are made first
+                               // Virgl resolves the context while submitting; don't take its mutex for a separate lookup.
         if id == 0 || commands.len() & 3 != 0 {
             return Err(Errno(libc::EINVAL));
         }
@@ -1020,6 +1767,7 @@ impl Gpu3d for Kgsl {
     }
 
     fn submit_fence(&self, id: u32, ring: u32, fence: u64) -> Result<(), Errno> {
+        self.m.settle_ctx(id);
         // As with submit, the actual operation validates the context under the renderer lock.
         if id == 0 {
             return Err(Errno(libc::EINVAL));
@@ -1078,8 +1826,14 @@ impl Gpu3d for Kgsl {
         size: u64,
         entries: &[Entry],
     ) -> Result<(), Errno> {
+        let helpers = BLOB_HELPERS.load(Ordering::Relaxed);
+        if helpers != 0 && id != 0 && blob_mem != gpu3d::BLOB_GUEST && !entries.is_empty() {
+            let job = BlobJob { id, res, flags, blob_id, size, entries: entries.to_vec(), prepared: None };
+            return self.m.queue(job, helpers);
+        }
+        self.m.settle_res(res); // a resource id a helper is still making is refused below, as one that exists
         let start = now_us();
-        let r = self.create_blob_now(id, res, blob_mem, flags, blob_id, size, entries, None);
+        let r = self.m.create_blob_now(id, res, blob_mem, flags, blob_id, size, entries, None);
         let took = now_us() - start;
         if let Some(s) = st().as_mut() {
             s.t.blob_n += 1;
@@ -1089,7 +1843,7 @@ impl Gpu3d for Kgsl {
         }
         if r.is_ok() && id != 0 && blob_mem != gpu3d::BLOB_GUEST {
             if let Some(first) = entries.first() {
-                self.note_pages(id, res, first.addr);
+                self.m.note_pages(id, res, first.addr);
             }
         }
         r
@@ -1097,7 +1851,7 @@ impl Gpu3d for Kgsl {
 
     fn prepare_guest_blob(&self, entries: &[Entry]) -> Option<Vec<Chunk>> {
         // No renderer resource or context calls here. Owned FDs close on refusal or reset.
-        gpu3d::udmabufs(self.ram_fd, self.ram_phys, self.ram_size, entries).ok()
+        gpu3d::udmabufs(self.m.ram_fd, self.m.ram_phys, self.m.ram_size, entries).ok()
     }
 
     fn commit_guest_blob(
@@ -1111,8 +1865,14 @@ impl Gpu3d for Kgsl {
         entries: &[Entry],
         chunks: Vec<Chunk>,
     ) -> Result<(), Errno> {
+        let helpers = BLOB_HELPERS.load(Ordering::Relaxed);
+        if helpers != 0 && id != 0 && mem != gpu3d::BLOB_GUEST && !entries.is_empty() {
+            let job = BlobJob { id, res, flags, blob_id, size, entries: entries.to_vec(), prepared: Some(chunks) };
+            return self.m.queue(job, helpers);
+        }
+        self.m.settle_res(res);
         let start = now_us();
-        let result = self.create_blob_now(id, res, mem, flags, blob_id, size, entries, Some(chunks));
+        let result = self.m.create_blob_now(id, res, mem, flags, blob_id, size, entries, Some(chunks));
         let took = now_us() - start;
         if let Some(s) = st().as_mut() {
             s.t.blob_n += 1;
@@ -1122,13 +1882,14 @@ impl Gpu3d for Kgsl {
         }
         if result.is_ok() && id != 0 {
             if let Some(first) = entries.first() {
-                self.note_pages(id, res, first.addr);
+                self.m.note_pages(id, res, first.addr);
             }
         }
         result
     }
 
     fn map_blob(&self, res: u32) -> Result<(u64, u32), Errno> {
+        self.m.settle_res(res);
         let (ptr, size, info) = d2k::resource_map(res).ok_or(Errno(libc::EINVAL))?;
         let at = ptr.map_or(0, |p| p.as_ptr() as usize);
         let (lo, hi) = (self.pool_host, self.pool_host + self.pool_size as usize);
@@ -1139,10 +1900,12 @@ impl Gpu3d for Kgsl {
     }
 
     fn attach(&self, id: u32, res: u32, on: bool) -> Result<(), Errno> {
+        self.m.settle_ctx(id);
+        self.m.settle_res(res);
         if !d2k::context_exists(id) || !d2k::resource_exists(res) {
             return Err(Errno(libc::EINVAL));
         }
-        let chunked = self.chunked();
+        let chunked = self.m.chunked();
         let views = match chunked.get(&res).filter(|_| on) {
             Some(chunks) => gpu3d::chunk_views(chunks),
             None => Vec::new(),
@@ -1151,11 +1914,12 @@ impl Gpu3d for Kgsl {
     }
 
     fn unref(&self, res: u32) {
+        self.m.settle_res(res);
         if !d2k::resource_exists(res) {
             return;
         }
         d2k::unref(res);
-        self.chunked().remove(&res);
+        self.m.chunked().remove(&res);
     }
 
     fn set_retire(&self, retire: Retire) {
@@ -1165,7 +1929,9 @@ impl Gpu3d for Kgsl {
     }
 
     fn shutdown(&self) {
+        self.m.settle_all();
         quiesce();
+        drain_sysfs();
     }
 }
 
@@ -1240,6 +2006,7 @@ fn level_start(s: &mut St) {
         s.pol.ratio_x16 = (top * 16 / bottom) as u32;
     }
     let mut mid_desc = String::new();
+    let mut mid_sysfs = None;
     if m == Mode::Deadline && !s.pol.down_at_bottom {
         if let Some(mid) = policy::pick_mid_level(&freqs) {
             if let Some(sysfs) = probe_mid_sysfs(mid) {
@@ -1247,7 +2014,7 @@ fn level_start(s: &mut St) {
                     "; interactive mid {} MHz (pwrlevel {}, orig {}, uclamp 384/640)",
                     sysfs.mid_mhz, sysfs.mid_idx, sysfs.orig_idx
                 );
-                *MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner()) = Some(sysfs);
+                mid_sysfs = Some(sysfs);
                 s.pol.configure_mid(mid.mid_x16);
                 if !MID_WATCH_STARTED.swap(true, Ordering::AcqRel) {
                     let _ = std::thread::Builder::new().name("xh-gpu-mid".into()).spawn(mid_watchdog_main);
@@ -1256,6 +2023,21 @@ fn level_start(s: &mut St) {
         }
     }
     let tw = m == Mode::Deadline && probe_touch_wake();
+    if mid_sysfs.is_some() || tw {
+        let mut g = SYSFS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = g.as_ref() {
+            worker.set_mid_sysfs(mid_sysfs);
+        } else {
+            *g = SysfsWorker::spawn(
+                "xh-gpu-sysfs",
+                mid_sysfs,
+                |idx| std::fs::write(MIN_PWRLEVEL_PATH, format!("{idx}\n")).is_ok(),
+                || {
+                    let _ = std::fs::write(TOUCH_WAKE_PATH, b"1\n");
+                },
+            );
+        }
+    }
     TOUCH_WAKE_OK.store(tw, Ordering::Relaxed);
     s.background = std::env::var("ONEIOS_GPU_BACKGROUND").ok();
     s.front = std::env::var("ONEIOS_GPU_FRONT").ok();
@@ -1263,6 +2045,19 @@ fn level_start(s: &mut St) {
     let off = priority.as_deref() == Some("off");
     s.priority_on = !off; // as patch 0008 reads it
     d2k::set_tier(0); // drm2kgsl's level is ours from now on (patch 0008/0015)
+    let cache = BLOB_CACHE.load(Ordering::Relaxed);
+    d2k::blob_cache_set(cache, BLOB_CACHE_BYTES); // patch 0019 (0: off)
+    d2k::release_set(FREE_ASYNC.load(Ordering::Relaxed)); // patch 0021 (off: released in the unref)
+    d2k::blob_share_set(BLOB_SHARE.load(Ordering::Relaxed)); // patch 0022 (off: every blob imported on its own)
+    if cache != 0 {
+        say!(
+            1,
+            "gpu: blob import cache on (gpu-blob-cache={}): freed guest blobs of one dma-buf kept, at most {} and {} MiB",
+            cache,
+            cache,
+            BLOB_CACHE_BYTES >> 20
+        );
+    }
     say!(
         1,
         "gpu: level: {}; KGSL's clocks {}-{} MHz (top/lowest x{}.{:02}){}{}; touch_wake={}; priority by the owner's class {}; \
@@ -1282,7 +2077,9 @@ fn level_start(s: &mut St) {
         if tw { "on" } else { "off" },
         if off {
             "off (gpu-priority=0)"
-        } else if UI_RB.load(Ordering::Relaxed) {
+        } else if UI_RB.load(Ordering::Relaxed) == 2 {
+            "on (render server 4 alone, above the front app; front, default and background 8; background at the lowest level at a still screen)"
+        } else if UI_RB.load(Ordering::Relaxed) == 1 {
             "on (render server and front 4, default and background 8; background at the lowest level at a still screen)"
         } else {
             "on (all classes 8, out of Android UI ringbuffer; lowest level on idle background or display off)"
@@ -1370,6 +2167,11 @@ pub fn open(
         plain: 0,
         unreadable: 0,
         imports_said: false,
+        cache: d2k::BlobCacheStats::default(),
+        teardown: d2k::TeardownStats::default(),
+        release: d2k::ReleaseStats::default(),
+        share: d2k::BlobShareStats::default(),
+        steps: d2k::BlobSteps::default(),
         pol: Policy::new(Mode::Deadline),
         background: None,
         front: None,
@@ -1387,7 +2189,7 @@ pub fn open(
     say!(
         1,
         "gpu: drm2kgsl on {}: chip 0x{:x} (gpu id {}), GPU addresses 0x{:x} + {} GiB, {} priorities; pool {} MiB; guest pages \
-         in udmabufs of up to {} MiB and {} runs",
+         in udmabufs of up to {} MiB and {} runs; a process's GPU address room (its GPU heap's bound) {}",
         d2k::DEVICE_NODE,
         caps.chip_id,
         caps.gpu_id,
@@ -1396,16 +2198,23 @@ pub fn open(
         caps.priorities,
         pool_size >> 20,
         chunk_bytes >> 20,
-        chunk_runs
+        chunk_runs,
+        va_rooms()
     );
     Ok(Box::new(Kgsl {
         capset,
-        ram_fd,
-        ram_phys,
-        ram_size,
         pool_host: pool_host as usize,
         pool_size,
-        chunked: Mutex::new(HashMap::new()),
+        m: Arc::new(Maker {
+            ram_fd,
+            ram_phys,
+            ram_size,
+            chunked: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(Jobs::default()),
+            work: Condvar::new(),
+            done: Condvar::new(),
+            pending: AtomicU32::new(0),
+        }),
     }))
 }
 
@@ -1427,5 +2236,188 @@ mod mid_watch_tests {
         watch.notify();
         assert!(!watch.wait_if_current(before_policy_read, Some(Duration::ZERO)));
         assert!(watch.wait_if_current(watch.generation(), Some(Duration::ZERO)));
+    }
+}
+
+#[cfg(test)]
+mod sysfs_worker_tests {
+    use super::{MidSysfs, SysfsWorker};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct Gate {
+        state: Mutex<(bool, bool)>, // (entered, released)
+        cv: Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Self {
+            Self { state: Mutex::new((false, false)), cv: Condvar::new() }
+        }
+
+        fn enter_and_wait(&self) {
+            let mut g = self.state.lock().unwrap();
+            g.0 = true;
+            self.cv.notify_all();
+            while !g.1 {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
+
+        fn wait_entered(&self) {
+            let mut g = self.state.lock().unwrap();
+            while !g.0 {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            let mut g = self.state.lock().unwrap();
+            g.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    #[test]
+    fn non_blocking_dispatch_and_coalescing() {
+        let mid_writes = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let wake_writes = Arc::new(AtomicUsize::new(0));
+        let first_write_gate = Arc::new(Gate::new());
+
+        let mid_writes_w = Arc::clone(&mid_writes);
+        let wake_writes_w = Arc::clone(&wake_writes);
+        let gate_w = Arc::clone(&first_write_gate);
+        let mid_calls = Arc::new(AtomicUsize::new(0));
+        let mid_calls_w = Arc::clone(&mid_calls);
+
+        let worker = SysfsWorker::spawn(
+            "test-kgsl-sysfs",
+            Some(MidSysfs { orig_idx: 10, mid_idx: 5, mid_mhz: 629, active: false }),
+            move |idx| {
+                if mid_calls_w.fetch_add(1, Ordering::AcqRel) == 0 {
+                    gate_w.enter_and_wait();
+                }
+                mid_writes_w.lock().unwrap().push(idx);
+                true
+            },
+            move || {
+                wake_writes_w.fetch_add(1, Ordering::AcqRel);
+            },
+        )
+        .expect("spawn sysfs worker");
+
+        // Trigger the first write (mid_idx = 5) and wait until the worker is blocked inside it.
+        worker.request_mid_floor(true);
+        first_write_gate.wait_entered();
+
+        // While the worker is blocked on sysfs I/O, hot-path calls must return immediately and coalesce.
+        worker.request_mid_floor(false);
+        worker.request_mid_floor(true);
+        worker.request_mid_floor(false);
+        worker.request_touch_wake();
+        worker.request_touch_wake();
+        worker.request_touch_wake();
+
+        first_write_gate.release();
+        worker.drain();
+
+        // First write applied mid_idx (5); the 3 rapid toggles coalesced to a single restore (orig_idx = 10).
+        // The 3 rapid touch_wake requests coalesced into 1 write.
+        assert_eq!(*mid_writes.lock().unwrap(), vec![5, 10]);
+        assert_eq!(wake_writes.load(Ordering::Acquire), 1);
+
+        // Requesting the already-applied state (false) is a no-op with no extra sysfs write.
+        worker.request_mid_floor(false);
+        worker.drain();
+        assert_eq!(*mid_writes.lock().unwrap(), vec![5, 10]);
+    }
+
+    /// A later probe never loses a written floor: None keeps the record, and a new record over an active one keeps One
+    /// UI's level, so the restore at the end writes it (audit 2026-12-12).
+    #[test]
+    fn a_later_probe_keeps_the_restore_of_a_written_floor() {
+        let mid_writes = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let w = Arc::clone(&mid_writes);
+        let worker = SysfsWorker::spawn(
+            "test-kgsl-sysfs-reprobe",
+            Some(MidSysfs { orig_idx: 10, mid_idx: 5, mid_mhz: 629, active: false }),
+            move |idx| {
+                w.lock().unwrap().push(idx);
+                true
+            },
+            || {},
+        )
+        .expect("spawn sysfs worker");
+        worker.request_mid_floor(true);
+        worker.drain();
+        worker.set_mid_sysfs(None);
+        // A probe while the floor is held reads the mid level as One UI's.
+        worker.set_mid_sysfs(Some(MidSysfs { orig_idx: 5, mid_idx: 4, mid_mhz: 700, active: false }));
+        worker.request_mid_floor(false);
+        drop(worker);
+        assert_eq!(*mid_writes.lock().unwrap(), vec![5, 10]);
+    }
+
+    #[test]
+    fn in_flight_cancel_avoids_redundant_write_and_drop_drains_restore() {
+        let mid_writes = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let wake_writes = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Gate::new());
+
+        let mid_writes_w = Arc::clone(&mid_writes);
+        let wake_writes_w = Arc::clone(&wake_writes);
+        let gate_w = Arc::clone(&gate);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_w = Arc::clone(&calls);
+
+        let worker = SysfsWorker::spawn(
+            "test-kgsl-sysfs-drop",
+            Some(MidSysfs { orig_idx: 9, mid_idx: 4, mid_mhz: 629, active: false }),
+            move |idx| {
+                if calls_w.fetch_add(1, Ordering::AcqRel) == 0 {
+                    gate_w.enter_and_wait();
+                }
+                mid_writes_w.lock().unwrap().push(idx);
+                true
+            },
+            move || {
+                wake_writes_w.fetch_add(1, Ordering::AcqRel);
+            },
+        )
+        .expect("spawn sysfs worker");
+
+        // Start write of mid_idx (4), toggle false then back to true while in-flight: final state matches active (true).
+        worker.request_mid_floor(true);
+        gate.wait_entered();
+        worker.request_mid_floor(false);
+        worker.request_mid_floor(true);
+        gate.release();
+        worker.drain();
+        assert_eq!(*mid_writes.lock().unwrap(), vec![4]);
+
+        // Queue a restore to orig_idx (9) right before dropping: Drop must drain the restore cleanly.
+        worker.request_mid_floor(false);
+        drop(worker);
+        assert_eq!(*mid_writes.lock().unwrap(), vec![4, 9]);
+        assert_eq!(wake_writes.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod va_room_tests {
+    use super::{va_rooms_text, VA_RENDER_NAMES_CAMERA};
+
+    /// The open's line says the rooms drm2kgsl patch 0004 gives: its defaults, the camera daemon's list, and its
+    /// clamps (a client at least 2 GiB, the render server at least a client).
+    #[test]
+    fn rooms_as_drm2kgsl_reads_them() {
+        assert_eq!(va_rooms_text(None, None, None), "12 GiB for xnu:backboardd, 2 GiB for any other");
+        assert_eq!(
+            va_rooms_text(Some(VA_RENDER_NAMES_CAMERA), None, None),
+            "12 GiB for xnu:backboardd,xnu:cameracaptured, 2 GiB for any other"
+        );
+        assert_eq!(va_rooms_text(None, Some("1"), Some("0")), "2 GiB for xnu:backboardd, 2 GiB for any other");
+        assert_eq!(va_rooms_text(None, Some("0x10"), Some("4")), "16 GiB for xnu:backboardd, 4 GiB for any other");
+        assert_eq!(va_rooms_text(None, Some("x"), Some("")), "12 GiB for xnu:backboardd, 2 GiB for any other");
     }
 }

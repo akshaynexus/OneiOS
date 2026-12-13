@@ -1,0 +1,35 @@
+# oneios_xhmap's kernel ABI for the Galaxy S25 Ultra (SM-S938B) kernel build S938BXXUCDZIF (Linux 6.6.127, GKI android15-6.6).
+# vermagic: the phone's vendor modules' (modinfo of any /vendor_dlkm/lib/modules/*.ko).
+# crc: each symbol the module uses, as the phone's kernel exports it (its __kcrctab; checked against the vendor
+# modules' __versions where they use the symbol). oneios-tool build xhmap refuses a symbol missing here.
+vermagic 6.6.127-android15-8-p33f4ffe-abogkiS938BXXUCDZIF-4k SMP preempt mod_unload modversions aarch64
+crc __folio_put 0xbeb2d36d
+crc __page_pinner_put_page 0xf7bb5639
+crc _printk 0x92997ed8
+crc alt_cb_patch_nops 0xa65c6def
+crc caches_clean_inval_pou 0xc2e168ab
+crc down_write 0x28ed2847
+crc fget 0x84927b20
+crc find_vma 0x6fc018bf
+crc fput 0x14dfd179
+crc kasan_flag_enabled 0xa6f6226c
+crc memstart_addr 0x9688de8b
+crc module_put 0x58e6cc92
+crc page_pinner_inited 0xacfe4142
+crc proc_create 0xe128d1f6
+crc proc_remove 0x64f41fdc
+crc shmem_read_mapping_page_gfp 0xbfa59fef
+crc try_module_get 0x53262c5b
+crc up_write 0x20d81059
+crc vfree 0x999e8297
+crc vm_get_page_prot 0x2c91e17c
+crc vmf_insert_pfn_prot 0x0899f032
+crc vzalloc 0x40a9b349
+crc zap_vma_ptes 0xe348cff0
+crc memset 0xdcb764ad
+crc memcpy 0x4829a47e
+crc __rcu_read_unlock 0x2469810f
+crc _raw_spin_unlock 0xb5b54b34
+crc contpte_ptep_get 0xd728a45d
+crc follow_pte 0xea69ac7d
+crc __rcu_read_lock 0x8d522714

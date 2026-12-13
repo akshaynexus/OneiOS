@@ -16,6 +16,8 @@ use crate::ramfix::{self, Counters, Ramfix};
 
 /// The host at its lowest (low_watch): a new look at each 64 MiB further down.
 const LOW_STEP: u64 = 64 << 20;
+/// The processes' walk of a new low: at most once in this many seconds.
+const LOW_PROCS_S: u64 = 10;
 
 /// Conservative initial limits, to be calibrated with matched phone traces. A deep deficit or a stall
 /// bypasses the budget; missing/stale PSI keeps the old reclaim policy rather than suppressing reclaim.
@@ -112,7 +114,7 @@ pub struct MemoryWatch {
     held_said: bool,
     /// the host at its lowest MemAvailable since the start (the breakdown at the stop, hostmem.rs): when (s), MemAvailable,
     /// the line's text; the last walk of the processes (when, its list); the start (s)
-    low: Option<(u64, u64, String)>,
+    low: Option<(u64, u64, crate::hostmem::Breakdown)>,
     low_procs: Option<(u64, String)>,
     started: Option<u64>,
 }
@@ -151,9 +153,12 @@ impl MemoryWatch {
         self.started = Some(mono_s());
         // The host in full before the guest takes anything (hostmem.rs): where the RAM that MemAvailable does not
         // count is, and the processes that are left (the takeover's kept services among them).
-        let b = crate::hostmem::breakdown(&config.ram_meminfo, true);
-        if !b.is_empty() {
-            logi!("memory: the host at the start (before the guest's RAM is held; MiB): {b}");
+        if let Some(b) = crate::hostmem::breakdown(&config.ram_meminfo) {
+            let procs = crate::hostmem::procs_text(&crate::hostmem::walk_procs(), 14);
+            let head = "memory: the host at the start (before the guest's RAM is held; MiB)";
+            for line in crate::hostmem::breakdown_lines(head, &b, Some(&procs)) {
+                logi!("{line}");
+            }
         }
         if config.ram_heap {
             // The dma-heap's pages are allocated and unreclaimable from the start (config.rs ram-heap): iOS's RAM is
@@ -440,6 +445,18 @@ impl MemoryWatch {
                     score.map_or("-".to_owned(), |s| s.to_string()),
                     adj.map_or("-".to_owned(), |s| s.to_string())
                 );
+                // What "the rest" and the slab are, and who holds the anonymous memory: the breakdown in full, once per
+                // event (/proc/meminfo's vendor keys: CMA, Rbin, the system dma-buf heap; zram, the heaps' pools, KGSL;
+                // the slab by cache; the processes walked, 20-40 ms). zm104 (2026-12-11): "the rest 1890" at the
+                // shortage, and a log pulled while the session runs has none of the stop's lowest lines.
+                if let Some(b) = crate::hostmem::breakdown(&config.ram_meminfo) {
+                    let procs = crate::hostmem::procs_text(&crate::hostmem::walk_procs(), 14);
+                    for line in
+                        crate::hostmem::breakdown_lines("memory: the host at the shortage (MiB)", &b, Some(&procs))
+                    {
+                        logi!("{line}");
+                    }
+                }
             }
             Some(config::PressureNote::Over { seconds, lowest, swapped_in }) => {
                 logi!(
@@ -454,18 +471,18 @@ impl MemoryWatch {
     }
 
     /// The host at its lowest (hostmem.rs): at each new low of MemAvailable, 64 MiB under the last, a look in full (the
-    /// processes walked at most once a minute), kept for the stop's line. Cheap: a handful of looks in a session.
+    /// slab by cache, the processes walked at most every LOW_PROCS_S seconds), kept for the stop's lines. Cheap: a
+    /// handful of looks in a session.
     fn low_watch(&mut self, config: &Config, now: u64, available: u64) {
         if self.started.is_none() || self.low.as_ref().is_some_and(|l| available + LOW_STEP > l.1) {
             return;
         }
-        let b = crate::hostmem::breakdown(&config.ram_meminfo, false);
-        if b.is_empty() {
-            return;
-        }
+        let Some(b) = crate::hostmem::breakdown(&config.ram_meminfo) else { return };
         self.low = Some((now, available, b));
-        // The processes (one read of each /proc/PID/status, the iOS tasks among them): at most once a minute.
-        if self.low_procs.as_ref().is_none_or(|(walked, _)| now - walked >= 60) {
+        // The processes (one read of each /proc/PID/status, the iOS tasks among them, 20-40 ms): at most every
+        // LOW_PROCS_S. Once a minute (before 2026-12-11) left the walk of zm92's lowest 45 s old, before the camera
+        // opened, so it named none of the camera's 440 MiB of anonymous memory.
+        if self.low_procs.as_ref().is_none_or(|(walked, _)| now - walked >= LOW_PROCS_S) {
             self.low_procs = Some((now, crate::hostmem::procs_text(&crate::hostmem::walk_procs(), 14)));
         }
     }
@@ -690,14 +707,20 @@ impl MemoryWatch {
     /// so busy vCPUs cannot starve it as they could the prefault's nice-19 thread, where it ran before 2026-11-15. One
     /// read of /proc/meminfo a second while locked, nothing otherwise. The munlock it may do (once a session) holds
     /// this loop for as long as it takes; the fork's kill is the backstop under everything.
-    pub fn ram_valve_tick(&mut self) {
+    pub fn ram_valve_tick(&mut self, config: &Config) {
         let now = mono_s();
         if self.valve_last == Some(now) {
             return;
         }
         self.valve_last = Some(now);
         let Some(r) = self.ramfix else { return };
-        if let Some((available, true)) = r.valve_tick(mem::state().host) {
+        let read = r.valve_tick(mem::state().host);
+        // The relief before the valve (relief.rs): Android's caches and memory first, on a thread of its own, while the
+        // RAM is still locked (the valve opens only under its own, lower level).
+        if let Some((available, false)) = read {
+            crate::relief::tick(now, available, config.ram_relief_below, r.opts.unlock_below, &config.ram_meminfo);
+        }
+        if let Some((available, true)) = read {
             loge!(
                 "memory: host MemAvailable {} MiB is under ram-unlock-below ({} MiB): the guest's RAM is unlocked for the rest of the session; the host may swap it now (it stays held, nothing is given back)",
                 available >> 20,
@@ -708,21 +731,20 @@ impl MemoryWatch {
 
     /// The stop: what was held to the end; the prefault ends.
     pub fn stop(&self) {
-        if let Some((at, available, text)) = &self.low {
+        if let Some((at, available, b)) = &self.low {
             let start = self.started.unwrap_or(0);
-            let procs = self.low_procs.as_ref().map_or(String::new(), |(walked, list)| {
-                format!(
-                    "; processes by anonymous memory ({} s after the start; MiB): {list}",
-                    walked.saturating_sub(start)
-                )
-            });
-            logi!(
-                "memory: the host at its lowest MemAvailable ({} MiB, {} s after the start; MiB): {}{}",
+            let procs = self
+                .low_procs
+                .as_ref()
+                .map(|(walked, list)| format!("{} s after the start: {list}", walked.saturating_sub(start)));
+            let head = format!(
+                "memory: the host at its lowest MemAvailable ({} MiB, {} s after the start; MiB)",
                 available >> 20,
-                at.saturating_sub(start),
-                text,
-                procs
+                at.saturating_sub(start)
             );
+            for line in crate::hostmem::breakdown_lines(&head, b, procs.as_deref()) {
+                logi!("{line}");
+            }
         }
         let locked = self.ramfix.map_or(0, |r| {
             ramfix::stop(r);
@@ -787,7 +809,7 @@ pub fn ram_choice_log(config: &Config) {
             format!("{} tasks at {} KiB", t.tasks, t.task_cost >> 10)
         };
         format!(
-            "what fits beside the session's needs{}: {} MiB (MemAvailable {} MiB less {} MiB headroom{}, {} MiB for the GPU's own, {} ({} MiB: their page tables and kernel memory) and {}% of the guest for holding it{}); the host keeps about {} MiB at the peak",
+            "what fits beside the session's needs{}: {} MiB (MemAvailable {} MiB less {} MiB headroom{}, {} MiB for the GPU's own, {}{} ({} MiB: their page tables and kernel memory) and {}% of the guest for holding it{}); the host keeps about {} MiB at the peak",
             if config.ram_fit_terms_old { " (ram-fit-terms=old: the terms before 2026-11-23)" } else { "" },
             config.ram_fit >> 20,
             config.ram_fit_available >> 20,
@@ -800,6 +822,11 @@ pub fn ram_choice_log(config: &Config) {
                 ""
             },
             t.gpu >> 20,
+            if t.carveout != 0 {
+                format!("{} MiB of Samsung's Rbin region (ram-fit-rbin: the camera's, never the guest's), ", t.carveout >> 20)
+            } else {
+                String::new()
+            },
             tasks,
             t.tasks_bytes() >> 20,
             t.hold_percent,

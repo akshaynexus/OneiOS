@@ -58,6 +58,9 @@ pub unsafe fn oneios_d2k_unref(_: u32) {}
 pub unsafe fn oneios_d2k_policy_priority(_: c_uint) -> c_uint {
     0
 }
+pub unsafe fn oneios_d2k_policy_queue_priority(_: c_uint, _: c_uint, _: c_uint, _: c_uint) -> c_uint {
+    0
+}
 pub unsafe fn oneios_d2k_policy_class_name(_: c_uint) -> *const c_char {
     c"".as_ptr()
 }
@@ -72,4 +75,52 @@ pub unsafe fn drm2kgsl_renderer_import_stats(
     _: *mut u64,
     _: *mut u64,
 ) {
+}
+pub unsafe fn oneios_d2k_blob_cache_take(_: u32, _: u64, _: u64, _: u64, _: u64) -> c_int {
+    0
+}
+pub unsafe fn drm2kgsl_renderer_blob_cache_set(_: u32, _: u64) {}
+pub unsafe fn drm2kgsl_renderer_blob_cache_stats(_: *mut u64) {}
+pub unsafe fn drm2kgsl_renderer_blob_cache_rows(_: *mut c_char, _: *mut u64, _: c_int) -> c_int {
+    0
+}
+pub unsafe fn drm2kgsl_renderer_blob_cache_drain(_: c_int) {}
+pub unsafe fn drm2kgsl_renderer_blob_share_set(_: c_int) {}
+pub unsafe fn drm2kgsl_renderer_blob_share_stats(_: *mut u64) {}
+pub unsafe fn drm2kgsl_renderer_blob_steps(_: *mut u64) {}
+pub unsafe fn oneios_d2k_release_set(_: c_int) {}
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn oneios_d2k_release_later(
+    _: c_int,
+    _: u32,
+    _: *mut c_void,
+    _: usize,
+    _: *mut c_void,
+    _: usize,
+    _: c_int,
+) -> c_int {
+    0
+}
+pub unsafe fn oneios_d2k_release_stats(o: *mut u64) {
+    // SAFETY: the caller's six outputs.
+    unsafe { std::ptr::write_bytes(o, 0, 6) }
+}
+pub unsafe fn oneios_d2k_release_flush() {}
+pub unsafe fn oneios_d2k_blob_import_args(_: u32, _: u64, _: u64, _: *mut c_int, _: *mut u32) -> c_int {
+    -libc::ENOENT
+}
+pub unsafe fn drm2kgsl_renderer_blob_import(_: c_int, _: c_int, _: u32) -> u32 {
+    0
+}
+pub unsafe fn drm2kgsl_renderer_blob_import_free(_: c_int, _: u32) {}
+pub unsafe fn oneios_d2k_blob_pending(_: u32, keys: *mut u64) {
+    // SAFETY: the caller passes four words.
+    unsafe { std::ptr::write_bytes(keys, 0, 4) }
+}
+pub unsafe fn oneios_d2k_blob_park(_: u32, _: *const u64, dmabuf_fd: c_int, _: u32, _: u32) -> c_int {
+    if dmabuf_fd >= 0 {
+        // SAFETY: the fd is ours to close (taken, also when it fails).
+        unsafe { libc::close(dmabuf_fd) };
+    }
+    -libc::EINVAL
 }

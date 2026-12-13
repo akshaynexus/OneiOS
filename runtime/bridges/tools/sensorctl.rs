@@ -165,7 +165,7 @@ fn stream(args: &[String]) -> i32 {
         let mut g = l1.lock().unwrap();
         g.0 = *m;
         g.1 += 1;
-        true
+        sensors::MotionSent::Sent
     });
     let light: sensors::LightFn = Arc::new(move |mlx| {
         let mut g = l2.lock().unwrap();

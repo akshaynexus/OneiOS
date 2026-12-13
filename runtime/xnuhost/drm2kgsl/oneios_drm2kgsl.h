@@ -4,6 +4,7 @@
 #ifndef ONEIOS_DRM2KGSL_H
 #define ONEIOS_DRM2KGSL_H
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct virgl_context;
@@ -30,4 +31,39 @@ void drm2kgsl_renderer_set_class(struct virgl_context *ctx, unsigned cls, bool l
 // those: asked IO-coherent and kept it, asked and lost it (KGSL dropped it), asked without it, flags not readable.
 void drm2kgsl_renderer_import_stats(uint64_t *imports, uint64_t *checked, uint64_t *kept, uint64_t *dropped, uint64_t *plain,
                                     uint64_t *unreadable);
+// patch 0019, the import cache (gpu-blob-cache): before a guest blob's dma-buf is made, take a freed import of exactly
+// these pages (k1, k2: hashes of the page list; size; gen: xnuhost's discard generation): 1 when it now stands for the
+// dma-buf (none is to be set), 0 when not (k1 0: no key). set: the most entries (0: off, emptied) and bytes. stats:
+// takes, hits, parked, evicted, stale, refused, entries, bytes, aged, one-off, freed by its thread, freed inline (v2).
+// rows: per context since the last read, 24-byte names and takes, hits, parked, entries; drain: the queue freed now
+// (age_all: every entry aged out first; tests).
+int drm2kgsl_renderer_blob_cache_take(struct virgl_context *ctx, uint64_t k1, uint64_t k2, uint64_t gen, uint64_t size);
+void drm2kgsl_renderer_blob_cache_set(uint32_t max_n, uint64_t max_bytes);
+void drm2kgsl_renderer_blob_cache_stats(uint64_t out[12]);
+int drm2kgsl_renderer_blob_cache_rows(char *names, uint64_t *counts, int max);
+void drm2kgsl_renderer_blob_cache_drain(int age_all);
+// patch 0020, a blob make by step (xnuhost's `gpu: 10 s blob makes:` line) and the import outside the front lock
+// (gpu-blob-helpers): steps: imports, their ns, those of them outside the lock, their ns, binds, their ns. import_args:
+// the context's KGSL descriptor and the flags get_blob() imports guest blob `blob_id` with (-ENOENT: no such object of
+// `size` bytes waits). import: GPUOBJ_IMPORT without the lock (the KGSL id, 0: failed); import_free: one no get_blob
+// took. pending: the import cache's keys a take left for the coming get_blob (k1, k2, generation, recurring); park: those
+// keys given back and, with dmabuf_fd >= 0, an import of it parked as a cache hit is (takes the fd).
+void drm2kgsl_renderer_blob_steps(uint64_t out[6]);
+// patch 0021 (gpu-free-async; glue/oneios_glue.c): a freed object's release (its maps, its KGSL object on a dup of
+// kgsl_fd, its descriptor) queued for the release thread, outside the front lock; 0: off, or not queued (release it in
+// the call). set: on or off. stats: queued, released, their ns, the longest ns since the last call, refused, queued now.
+// flush: waits until the queue is empty.
+void oneios_d2k_release_set(int on);
+int oneios_d2k_release_on(void);
+int oneios_d2k_release_later(int kgsl_fd, uint32_t mem_id, void *map, size_t map_size, void *map2, size_t map2_size,
+                             int fd);
+void oneios_d2k_release_stats(uint64_t out[6]);
+void oneios_d2k_release_flush(void);
+int drm2kgsl_renderer_blob_import_args(struct virgl_context *ctx, uint64_t blob_id, uint64_t size, int *kgsl_fd,
+                                       uint32_t *kgsl_flags);
+uint32_t drm2kgsl_renderer_blob_import(int kgsl_fd, int dmabuf_fd, uint32_t kgsl_flags);
+void drm2kgsl_renderer_blob_import_free(int kgsl_fd, uint32_t mem_id);
+void drm2kgsl_renderer_blob_pending(struct virgl_context *ctx, uint64_t keys[4]);
+int drm2kgsl_renderer_blob_park(struct virgl_context *ctx, const uint64_t keys[4], int dmabuf_fd, uint32_t mem_id,
+                                uint32_t kgsl_flags);
 #endif

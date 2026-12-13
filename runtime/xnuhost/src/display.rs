@@ -40,7 +40,7 @@ use xh_core::bytes::le;
 
 use oneios_display::sys::{self as dsys, Errno, Map};
 use oneios_display::xhd::{
-    Kind, Message, Seg, Slot, DONE_FAILED, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, PANEL_DIRECT,
+    Kind, Message, Seg, Slot, DONE_FAILED, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, OPTION_STRIPS, PANEL_DIRECT,
 };
 use xh_core::{loge, logi, pixels};
 
@@ -115,6 +115,105 @@ const DIRECT_SEGS: usize = 16384; // the guest display's MaxEntries (virtio_gpu.
 const DIRECT_TIMEOUT_MS: i64 = 100;
 const DIRECT_SLOT_BYTES: usize = Slot::BYTES + DIRECT_SEGS * Seg::BYTES;
 const OUTSTANDING: usize = 16;
+/// Number of recently seen scanout backing tables cached in [`SegCache`] (covers triple-buffered surfaces plus one spare).
+const SEG_CACHE_CAP: usize = 4;
+
+struct SegCacheEntry {
+    ram_phys: u64,
+    ram_size: u64,
+    entries_raw: Vec<(u64, u32)>,
+    buffer: u64,
+    count: usize,
+    encoded: Vec<u8>,
+}
+
+/// Small LRU cache of validated, FNV-1a-hashed, coalesced and pre-encoded direct-scanout segment tables.
+/// Keyed by exact `(ram_phys, ram_size)` and the full `(addr, length)` sequence so hits are guaranteed exact
+/// while avoiding per-frame validation, hashing, coalescing, and per-segment encoding for steady triple-buffered surfaces.
+#[derive(Default)]
+struct SegCache {
+    /// Most-recently-used at index 0, up to [`SEG_CACHE_CAP`] entries.
+    entries: Vec<SegCacheEntry>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl SegCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Writes the coalesced segment table for `entries` into `segs` and returns `(count, buffer_hash)`.
+    /// Returns `None` if any entry lies outside `[ram_phys, ram_phys + ram_size)` or exceeds `DIRECT_SEGS`.
+    fn encode_into(
+        &mut self,
+        ram_phys: u64,
+        ram_size: u64,
+        entries: &[Entry],
+        segs: &mut [u8],
+    ) -> Option<(usize, u64)> {
+        if let Some(pos) = self.entries.iter().position(|c| {
+            c.ram_phys == ram_phys
+                && c.ram_size == ram_size
+                && c.entries_raw.len() == entries.len()
+                && c.entries_raw.iter().zip(entries.iter()).all(|(&(a, l), e)| a == e.addr && l == e.length)
+        }) {
+            if pos > 0 {
+                self.entries[..=pos].rotate_right(1);
+            }
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            let hit = &self.entries[0];
+            segs[..hit.encoded.len()].copy_from_slice(&hit.encoded);
+            return Some((hit.count, hit.buffer));
+        }
+
+        let mut count = 0usize;
+        let mut last: Option<Seg> = None;
+        // FNV-1a over the segments: the guest buffer's identity, for display-same.
+        let mut buffer = 0xcbf2_9ce4_8422_2325u64;
+        let mut encoded = Vec::with_capacity(entries.len().min(DIRECT_SEGS) * Seg::BYTES);
+        for e in entries {
+            let (pa, len) = (e.addr, e.length as u64);
+            if pa < ram_phys || len > ram_size || pa - ram_phys > ram_size - len {
+                return None; // not RAM: the copy here instead
+            }
+            let at = pa - ram_phys;
+            for v in [at, len] {
+                buffer = (buffer ^ v).wrapping_mul(0x0100_0000_01b3);
+            }
+            if let Some(l) = last.as_mut().filter(|l| l.offset + l.length == at) {
+                l.length += len;
+                let start = (count - 1) * Seg::BYTES;
+                encoded[start..start + Seg::BYTES].copy_from_slice(&l.encode());
+                continue;
+            }
+            if count == DIRECT_SEGS {
+                return None;
+            }
+            let s = Seg { offset: at, length: len };
+            encoded.extend_from_slice(&s.encode());
+            last = Some(s);
+            count += 1;
+        }
+        segs[..encoded.len()].copy_from_slice(&encoded);
+        encoded.shrink_to_fit();
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        let entries_raw: Vec<(u64, u32)> = entries.iter().map(|e| (e.addr, e.length)).collect();
+        if self.entries.len() == SEG_CACHE_CAP {
+            self.entries.pop();
+        }
+        self.entries.insert(0, SegCacheEntry { ram_phys, ram_size, entries_raw, buffer, count, encoded });
+        Some((count, buffer))
+    }
+}
 
 #[derive(Clone)]
 struct Outstanding {
@@ -161,6 +260,8 @@ struct Stats {
     copy_confirms: u64,
     copy_total_us: u64,
     copy_max_us: u64,
+    /// display-same: frames marked the same as the one before (the helper checks a few rows instead of reading it)
+    same: u64,
 }
 
 struct Table {
@@ -180,6 +281,39 @@ struct Client {
     table: Option<Table>,
     out: Vec<Outstanding>,
     stats: Stats,
+    /// the last direct frame sent (display-same): which guest buffer, where, and the GPU work counter then
+    last: Option<LastDirect>,
+    /// LRU cache of coalesced and pre-encoded direct-scanout segment tables
+    seg_cache: SegCache,
+}
+
+/// What makes a direct frame the one before it again (display-same): the frame number, the guest buffer (a hash of
+/// its segments), its place in it and size, and [`GPU_WORK`] when it was sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LastDirect {
+    seq: u64,
+    buffer: u64,
+    offset: u64,
+    stride: u32,
+    width: u32,
+    height: u32,
+    gpu_work: u64,
+}
+
+impl LastDirect {
+    /// This frame is `prev`'s again: the next frame after it, the same buffer, place and size, no GPU work between.
+    fn same_as(&self, prev: Option<LastDirect>) -> bool {
+        prev.is_some_and(|p| p.seq.wrapping_add(1) == self.seq && p == LastDirect { seq: p.seq, ..*self })
+    }
+}
+
+/// Counts every 3D submission of a guest context and every fence of one retired (virtio_gpu.rs, any GPU back end):
+/// equal at two flushes, no GPU work was asked for or finished between them.
+static GPU_WORK: AtomicU64 = AtomicU64::new(0);
+
+/// A guest context's 3D submission, or one of its fences retired (virtio_gpu.rs).
+pub fn gpu_work() {
+    GPU_WORK.fetch_add(1, Ordering::AcqRel);
 }
 
 /// One KMS dumb buffer.
@@ -773,8 +907,12 @@ struct Display {
     serial_post: bool,
     /// display-present=ahb: the helper posts into write-only buffers on a child of its layer (docs/switches.md)
     present_ahb: bool,
+    /// display-strips: the helper scans and copies in row strips, motion without the per-tile hashes (OPTION_STRIPS)
+    strips: bool,
     /// display-ack=send: direct frames are answered at the send (docs/switches.md; config.rs "display-ack")
     ack_send: bool,
+    /// display-same (on by default): a frame of the same guest buffer with no GPU work since the one before is marked so
+    same: bool,
     drm_gpu_blit: bool,
     drm_fit: bool,
     /// Retain row/column buffers across fitted frames; only used under drm_write.
@@ -888,9 +1026,11 @@ impl Client {
     /// The helper is gone (or replaced): its socket closed, a new generation.
     fn drop_helper(&mut self) {
         self.fd = None;
+        self.last = None;
         self.gen += 1;
         self.direct = false;
         self.memory = false;
+        self.seg_cache.clear();
     }
 }
 
@@ -901,6 +1041,7 @@ pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
         // The DRM GPU worker needs the same process-lifetime RAM fd as the renderer, not the helper's slot table.
         let mut c = client(d);
         (c.ram_fd, c.ram_phys, c.ram_size) = (fd, phys, size);
+        c.seg_cache.clear();
         return;
     }
     if d.backend != DisplayBackend::Shm || !d.direct_enabled {
@@ -918,6 +1059,7 @@ pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
     };
     let mut c = client(d);
     (c.ram_fd, c.ram_phys, c.ram_size, c.table) = (fd, phys, size, Some(table));
+    c.seg_cache.clear();
     if let Some(fd) = c.fd.as_ref().map(|f| f.as_raw_fd()) {
         // SAFETY: the client's descriptor, held by `c`.
         c.send_memory(unsafe { BorrowedFd::borrow_raw(fd) }, d.direct_enabled);
@@ -955,6 +1097,7 @@ pub fn post(
     if d.drm.is_some() {
         let posted = drm_post(d, entries, offset, stride, (width, height), rect, seq, done);
         if posted {
+            record::guest_frame(entries, offset, stride, width, height, seq);
             crate::input::frame_shown();
         }
         return posted;
@@ -986,6 +1129,7 @@ pub fn post(
     // frames (the default since the helper copies them) said "no guest frame after the touch-down" for every gesture
     // (out/session-logs/2026-11-22/kbd-debug: all 66 gestures, the helper showing 153 frames in 10 s).
     if posted {
+        record::guest_frame(entries, offset, stride, width, height, seq);
         crate::input::frame_shown();
     }
     posted
@@ -1009,34 +1153,26 @@ fn post_locked(
     if d.backend != DisplayBackend::Shm || c.fd.is_none() || !c.direct || !c.memory {
         return (false, false);
     }
+    // Taken now: a frame not sent below leaves no "last" for the next one to be the same as.
+    let prev = c.last.take();
     let (ram_phys, ram_size) = (c.ram_phys, c.ram_size);
     let Some(table) = c.table.as_mut() else { return (false, false) };
     let at = (seq % DIRECT_SLOTS as u64) as usize * DIRECT_SLOT_BYTES;
     let slot_bytes = &mut table.map.bytes_mut()[at..at + DIRECT_SLOT_BYTES];
     let (head, segs) = slot_bytes.split_at_mut(Slot::BYTES);
-    let mut count = 0usize;
-    let mut last: Option<Seg> = None;
-    for e in entries {
-        let (pa, len) = (e.addr, e.length as u64);
-        if pa < ram_phys || len > ram_size || pa - ram_phys > ram_size - len {
-            return (false, false); // not RAM: the copy here instead
-        }
-        let at = pa - ram_phys;
-        if let Some(l) = last.as_mut().filter(|l| l.offset + l.length == at) {
-            l.length += len;
-            segs[(count - 1) * Seg::BYTES..count * Seg::BYTES].copy_from_slice(&l.encode());
-            continue;
-        }
-        if count == DIRECT_SEGS {
-            return (false, false);
-        }
-        let s = Seg { offset: at, length: len };
-        segs[count * Seg::BYTES..(count + 1) * Seg::BYTES].copy_from_slice(&s.encode());
-        last = Some(s);
-        count += 1;
-    }
+    let Some((count, buffer)) = c.seg_cache.encode_into(ram_phys, ram_size, entries, segs) else {
+        return (false, false);
+    };
     let [x, y, w, h] = rect;
-    let slot = Slot { seq: 0, offset, stride, width, height, nsegs: count as u32, x, y, w, h, format: 1 };
+    // display-same: this frame is the one before it again when it is the next one after it, of the same guest buffer at
+    // the same place, and no GPU work was asked for or retired since (the compositor swapped its surface again without
+    // drawing). The helper then checks a few rows against its snapshot instead of reading 12-18 MB (runtime/display
+    // README "Frames that are the one before again"). A CPU write into a shown buffer is what this cannot see; the
+    // helper's check catches it.
+    let this = LastDirect { seq, buffer, offset, stride, width, height, gpu_work: GPU_WORK.load(Ordering::Acquire) };
+    let same = d.same && this.same_as(prev);
+    let slot =
+        Slot { seq: 0, offset, stride, width, height, nsegs: count as u32, x, y, w, h, format: 1, same: same as u32 };
     head.copy_from_slice(&slot.encode());
     // SAFETY: the slot's first 8 bytes, 8-aligned (the map is page-aligned and slots are 64-byte multiples apart), are
     // the seq the helper reads with acquire: written last, with release.
@@ -1059,6 +1195,10 @@ fn post_locked(
             *dropped_helper = true;
         }
         return (false, false);
+    }
+    c.last = Some(this);
+    if same {
+        c.stats.same += 1;
     }
     // display-ack=send: while the helper is at most `DIRECT_SLOTS - 1` frames behind (the slot table's recycle
     // distance: this frame's slot is rewritten by the one `DIRECT_SLOTS` seqs later), the guest's flush is answered
@@ -1126,7 +1266,7 @@ fn reader_main(fd: OwnedFd, gen: u64) {
         }
         done.answer();
         let now = now_us();
-        let (report, frames, total, max, timeouts, copies, acks, confirms, copy_total, copy_max) = {
+        let (report, frames, total, max, timeouts, copies, acks, confirms, copy_total, copy_max, same) = {
             let mut c = client(d);
             c.take_done(0, now - DIRECT_TIMEOUT_MS * 1000, &mut done, true);
             let report = now - c.stats.since_us >= 10_000_000;
@@ -1142,6 +1282,7 @@ fn reader_main(fd: OwnedFd, gen: u64) {
                 s.copy_confirms,
                 s.copy_total_us,
                 s.copy_max_us,
+                s.same,
             );
             if report {
                 c.stats = Stats { since_us: now, ..Stats::default() };
@@ -1160,6 +1301,14 @@ fn reader_main(fd: OwnedFd, gen: u64) {
                 )
             } else {
                 String::new()
+            };
+            let acked = if same != 0 {
+                format!(
+                    "{acked}; {same} direct frames sent as the one before again (display-same: the same guest buffer, no GPU work \
+                     between; the helper checks a few rows of them, not all)"
+                )
+            } else {
+                acked
             };
             logi!(
                 "display: 10 s: {} frames copied by the helper from guest RAM (its answer: mean {:.1} ms, max {:.1} ms; since \
@@ -1204,8 +1353,10 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
     // display-post=serial: the old timing (a helper older than 2026-11-24 ignores the message and has it anyway);
     // display-present=ahb (the default): write-only buffers on a child of the layer (a helper older than 2026-11-25
     // ignores the bit and keeps the window). Nothing is sent when neither is asked.
-    let options =
-        (if d.serial_post { OPTION_SERIAL_POST } else { 0 }) | (if d.present_ahb { OPTION_PRESENT_AHB } else { 0 });
+    // display-strips=on (the galaxy-s25-ultra row): OPTION_STRIPS (a helper older than 2026-12-12 ignores the bit).
+    let options = (if d.serial_post { OPTION_SERIAL_POST } else { 0 })
+        | (if d.present_ahb { OPTION_PRESENT_AHB } else { 0 })
+        | (if d.strips { OPTION_STRIPS } else { 0 });
     if options != 0 {
         let _ = Message::new(Kind::Options, options, 0, 0, 0).send(fd.as_fd(), &[], 0);
     }
@@ -5188,7 +5339,9 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         direct_enabled: c.display_direct,
         serial_post: c.display_post_serial,
         present_ahb: c.display_present_ahb,
+        strips: c.display_strips,
         ack_send: c.display_ack_send,
+        same: c.display_same,
         drm_gpu_blit: c.display_drm_gpu_blit && !drm_fit && c.session_mode == config::SessionMode::Takeover,
         drm_fit,
         drm_fit_state: Mutex::new(FitState::default()),
@@ -5216,6 +5369,8 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
             table: None,
             out: Vec::with_capacity(OUTSTANDING),
             stats: Stats::default(),
+            last: None,
+            seg_cache: SegCache::default(),
         }),
     };
     if DISPLAY.set(display).is_err() {
@@ -5288,6 +5443,9 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         stride,
         if format == pixels::RGBA16F { "rgba16f" } else { "bgrx" }
     );
+    if session {
+        record::start(&c.session); // the screen recorder's FIFOs (record.rs)
+    }
     Ok((width, height, mode.hz))
 }
 
@@ -5297,6 +5455,7 @@ static DROPPED: AtomicU32 = AtomicU32::new(0);
 pub fn flush(x: u32, y: u32, w: u32, h: u32) {
     crate::input::frame_shown(); // input.rs's touch-to-frame measurement
     let Some(d) = DISPLAY.get() else { return };
+    record::host_frame(&d.frame);
     if let Some(m) = d.drm.as_ref() {
         let frame = d.frame;
         let fit = {
@@ -5410,5 +5569,142 @@ pub fn close() {
     }
 }
 
+mod record;
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod seg_cache_tests {
+    use super::*;
+
+    const RAM_PHYS: u64 = 0x8_0000_0000;
+    const RAM_SIZE: u64 = 0x2_0000_0000;
+
+    fn sample_entries(base_offset: u64) -> Vec<Entry> {
+        let base = RAM_PHYS + base_offset;
+        vec![
+            // Contiguous 3-page run -> coalesces into 1 segment of 0x3000 bytes
+            Entry::new(base, 0x1000),
+            Entry::new(base + 0x1000, 0x1000),
+            Entry::new(base + 0x2000, 0x1000),
+            // Non-contiguous gap
+            Entry::new(base + 0x10000, 0x4000),
+            Entry::new(base + 0x14000, 0x2000),
+            // Another disjoint page
+            Entry::new(base + 0x30000, 0x1000),
+        ]
+    }
+
+    #[test]
+    fn cache_hit_matches_miss_bytes_count_and_hash() {
+        let mut cache = SegCache::default();
+        let entries = sample_entries(0x0100_0000);
+        let mut segs_miss = vec![0xAAu8; 16 * Seg::BYTES];
+        let mut segs_hit = vec![0x55u8; 16 * Seg::BYTES];
+
+        let (count_miss, hash_miss) = cache.encode_into(RAM_PHYS, RAM_SIZE, &entries, &mut segs_miss).unwrap();
+        assert_eq!(cache.misses, 1);
+        assert_eq!(cache.hits, 0);
+        assert_eq!(count_miss, 3);
+
+        // Verify coalesced segments explicitly.
+        let expected_segs = [
+            Seg { offset: 0x0100_0000, length: 0x3000 },
+            Seg { offset: 0x0101_0000, length: 0x6000 },
+            Seg { offset: 0x0103_0000, length: 0x1000 },
+        ];
+        for (i, expected) in expected_segs.iter().enumerate() {
+            assert_eq!(&segs_miss[i * Seg::BYTES..(i + 1) * Seg::BYTES], &expected.encode());
+        }
+
+        // Second call must hit and produce byte-for-byte identical encoded bytes, count, and FNV-1a hash.
+        let (count_hit, hash_hit) = cache.encode_into(RAM_PHYS, RAM_SIZE, &entries, &mut segs_hit).unwrap();
+        assert_eq!(cache.misses, 1);
+        assert_eq!(cache.hits, 1);
+        assert_eq!(count_hit, count_miss);
+        assert_eq!(hash_hit, hash_miss);
+        assert_eq!(&segs_hit[..count_hit * Seg::BYTES], &segs_miss[..count_miss * Seg::BYTES]);
+    }
+
+    #[test]
+    fn triple_buffered_rotation_hits_100_percent_after_warmup() {
+        let mut cache = SegCache::default();
+        let surfaces = [sample_entries(0x0100_0000), sample_entries(0x0400_0000), sample_entries(0x0700_0000)];
+        let mut expected: Vec<(usize, u64, Vec<u8>)> = Vec::new();
+
+        // Warmup: A -> B -> C (3 misses).
+        for s in &surfaces {
+            let mut segs = vec![0u8; 16 * Seg::BYTES];
+            let (count, hash) = cache.encode_into(RAM_PHYS, RAM_SIZE, s, &mut segs).unwrap();
+            expected.push((count, hash, segs[..count * Seg::BYTES].to_vec()));
+        }
+        assert_eq!(cache.misses, 3);
+        assert_eq!(cache.hits, 0);
+
+        // Subsequent rotations: A -> B -> C -> A -> B -> C (100% hits).
+        for _ in 0..4 {
+            for (s, (exp_count, exp_hash, exp_bytes)) in surfaces.iter().zip(expected.iter()) {
+                let mut segs = vec![0xFFu8; 16 * Seg::BYTES];
+                let (count, hash) = cache.encode_into(RAM_PHYS, RAM_SIZE, s, &mut segs).unwrap();
+                assert_eq!(count, *exp_count);
+                assert_eq!(hash, *exp_hash);
+                assert_eq!(&segs[..count * Seg::BYTES], exp_bytes.as_slice());
+            }
+        }
+        assert_eq!(cache.misses, 3);
+        assert_eq!(cache.hits, 12);
+    }
+
+    #[test]
+    fn mutating_addr_or_length_misses_cleanly() {
+        let mut cache = SegCache::default();
+        let base = sample_entries(0x0200_0000);
+        let mut segs_base = vec![0u8; 16 * Seg::BYTES];
+        let (count_base, hash_base) = cache.encode_into(RAM_PHYS, RAM_SIZE, &base, &mut segs_base).unwrap();
+        assert_eq!((cache.hits, cache.misses), (0, 1));
+
+        // Mutate a single entry's addr: must miss and produce a different hash/encoding.
+        let mut addr_mut = base.clone();
+        addr_mut[2].addr += 0x4000;
+        let mut segs_addr = vec![0u8; 16 * Seg::BYTES];
+        let (count_addr, hash_addr) = cache.encode_into(RAM_PHYS, RAM_SIZE, &addr_mut, &mut segs_addr).unwrap();
+        assert_eq!((cache.hits, cache.misses), (0, 2));
+        assert_eq!(count_addr, count_base + 1);
+        assert_ne!(hash_addr, hash_base);
+        assert_ne!(&segs_addr[..count_addr * Seg::BYTES], &segs_base[..count_base * Seg::BYTES]);
+
+        // Mutate a single entry's length: must miss and produce a different hash/encoding.
+        let mut len_mut = base.clone();
+        len_mut[3].length += 0x1000;
+        let mut segs_len = vec![0u8; 16 * Seg::BYTES];
+        let (count_len, hash_len) = cache.encode_into(RAM_PHYS, RAM_SIZE, &len_mut, &mut segs_len).unwrap();
+        assert_eq!((cache.hits, cache.misses), (0, 3));
+        assert_ne!(hash_len, hash_base);
+        assert_ne!(&segs_len[..count_len * Seg::BYTES], &segs_base[..count_base * Seg::BYTES]);
+
+        // Changing ram_phys or ram_size must also miss cleanly.
+        let mut segs_ram = vec![0u8; 16 * Seg::BYTES];
+        let (_, hash_ram) = cache.encode_into(RAM_PHYS - 0x1000, RAM_SIZE + 0x1000, &base, &mut segs_ram).unwrap();
+        assert_eq!((cache.hits, cache.misses), (0, 4));
+        assert_ne!(hash_ram, hash_base);
+
+        // Out-of-RAM entry returns None without corrupting existing cached entries.
+        let mut invalid = base.clone();
+        invalid[0].addr = RAM_PHYS - 0x1000;
+        let mut segs_inv = vec![0u8; 16 * Seg::BYTES];
+        assert!(cache.encode_into(RAM_PHYS, RAM_SIZE, &invalid, &mut segs_inv).is_none());
+        assert_eq!((cache.hits, cache.misses), (0, 4));
+
+        // Original entry still hits.
+        let mut segs_again = vec![0u8; 16 * Seg::BYTES];
+        let (count_again, hash_again) = cache.encode_into(RAM_PHYS, RAM_SIZE, &base, &mut segs_again).unwrap();
+        assert_eq!((cache.hits, cache.misses), (1, 4));
+        assert_eq!((count_again, hash_again), (count_base, hash_base));
+
+        // Clearing invalidates all entries.
+        cache.clear();
+        let _ = cache.encode_into(RAM_PHYS, RAM_SIZE, &base, &mut segs_again).unwrap();
+        assert_eq!((cache.hits, cache.misses), (1, 5));
+    }
+}

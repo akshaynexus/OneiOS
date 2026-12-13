@@ -2,9 +2,10 @@
 //! The thermal bridge's session (thermal.c's second half): the worker that reads the sensors from the start (the cap
 //! is the host's own protection and does not wait for the guest), its two listeners, the load line.
 
+use super::tophold::Held;
 use super::{
-    deci_text, decide, dwell_cap, from_hal, level_name, parse_limits, Clocks, HostLoad, Limits, Raw, Sensors, State,
-    TrebleZones,
+    deci_text, decide, dwell_cap, from_hal, level_name, parse_limits, procs, Clocks, HostLoad, Limits, Procs, Raw,
+    Sensors, State, TopHold, TrebleZones,
 };
 use super::{BY_BATTERY, BY_SKIN, BY_SOC, LOAD_MS, POLL_MS, SOC_SAMPLES_MAX, UNKNOWN};
 use crate::battery::Units;
@@ -45,6 +46,9 @@ pub struct Options {
     /// 0: none (today). `thermal-cap-dwell-ms`: once the step stands, a lower one applies only after this long (a
     /// raise applies at once); see [`super::dwell_cap`] and the S24 Ultra's threshold ride it stops.
     pub cap_dwell_ms: u32,
+    /// clocks-top-hold (xnuhost, default off): Samsung's cpufreq_max_limit held at the switch's value, checked at
+    /// every step (tophold.rs). None: not held.
+    pub top_hold: Option<TopHold>,
 }
 
 impl Options {
@@ -132,10 +136,16 @@ struct Run {
     battery_units: Units,
     /// The last clocks sample (the "thermal: N s clocks:" line, with the load line).
     clocks: Clocks,
+    /// The last reading of every host process (the "thermal: N s processes:" line).
+    procs: Procs,
+    /// The processes whose threads are read (busy in the last interval).
+    watch: Vec<i32>,
     hal_failed: bool,
     /// Where the case came from in the treble backend: "SKIN" from the HAL, or "lrp"/"ap thermistor"/"unknown" when
     /// the HAL left SKIN out and the files answered (the open line says which).
     case_from: &'static str,
+    /// clocks-top-hold: the node to hold (tophold.rs), checked at every step.
+    top_hold: Option<TopHold>,
 }
 
 struct Shared {
@@ -261,12 +271,65 @@ impl Shared {
         let (now, stat_text) = HostLoad::read_with_stat(&self.sensors.root, &mut run.battery_units);
         let page = xh_core::sys::page_size();
         br_info!("thermal: {}", HostLoad::line(&run.load, &now, Some(&run.now.raw), page));
+        // Which processes the host CPU went to (procs.rs): iOS's task processes are not in xnuhost's share. The
+        // threads of the processes that were busy in the last interval are read with it (the busy threads line).
+        let root = &self.sensors.root;
+        let mut procs = Procs::read(root, &run.watch);
+        let named: std::collections::HashMap<i32, String> = procs::busiest_host(&run.procs, &procs, 12)
+            .into_iter()
+            .filter_map(|pid| Some((pid, procs::read_program(root, pid)?)))
+            .collect();
+        let dt = now.total().saturating_sub(run.load.total());
+        let ncpu = u64::from(now.ncpu.max(1));
+        let seconds = (now.ms.saturating_sub(run.load.ms) + 500) / 1000;
+        if let Some(line) = procs::line(&run.procs, &procs, dt, ncpu, seconds, &|pid| named.get(&pid).cloned()) {
+            br_info!("thermal: {line}");
+        }
+        let name = |pid: i32| {
+            named.get(&pid).cloned().or_else(|| procs.procs.get(&pid).map(|p| p.comm.clone())).unwrap_or_default()
+        };
+        let doing = |pid: i32, tid: i32| procs::read_doing(root, pid, tid);
+        if let Some(line) = procs::threads_line(&run.procs, &procs, dt, ncpu, seconds, &name, &doing) {
+            br_info!("thermal: {line}");
+        }
+        // The busy ones now: their threads are read at once (and again at the next reading), so the next line has
+        // both ends.
+        let hot = procs::hot(&run.procs, &procs, dt, ncpu);
+        let new: Vec<i32> = hot.iter().copied().filter(|p| !run.watch.contains(p)).collect();
+        procs.read_threads(root, &new);
+        run.watch = hot;
+        run.procs = procs;
         run.load = now;
         let clocks = Clocks::read_with_stat(&self.sensors.root, stat_text.as_deref(), Some(&run.clocks));
         if let Some(line) = Clocks::line(&run.clocks, &clocks) {
             br_info!("thermal: {line}");
         }
         run.clocks = clocks;
+    }
+
+    /// With the lock held: clocks-top-hold (tophold.rs). Every line says the count, so the last one is the total.
+    fn hold_top(&self, run: &mut Run) {
+        let Some(hold) = run.top_hold.as_mut() else { return };
+        match hold.check(&self.sensors.root) {
+            Held::Nothing => {}
+            Held::PutBack => br_info!(
+                "thermal: Samsung's cpufreq_max_limit read One UI's {} again (HyPer's restore after a lock): \
+                 written back to the switch's {} (clocks-top-hold; put back {} so far this session)",
+                hold.oneui,
+                hold.session,
+                hold.held
+            ),
+            // The first failure and every 100th after it: a node that refuses once refuses every 5 s.
+            Held::Failed(e) if hold.failed % 100 == 1 => br_error!(
+                "thermal: Samsung's cpufreq_max_limit read One UI's {} again; writing the switch's {} failed: {} \
+                 (clocks-top-hold; {} failures)",
+                hold.oneui,
+                hold.session,
+                e,
+                hold.failed
+            ),
+            Held::Failed(_) => {}
+        }
     }
 
     fn worker(&self) {
@@ -277,6 +340,7 @@ impl Shared {
                 break;
             }
             self.step(&mut run);
+            self.hold_top(&mut run);
             self.load_tick(&mut run);
             let now = monotonic_ms();
             // The dwell (`cap_dwell_ms`): the cap the session runs under. A raise, and every cap when the dwell is
@@ -414,6 +478,7 @@ impl Thermal {
         let mut battery_units = Units::for_current(if o.environment { Units::current_override() } else { None });
         let (load, stat_text) = HostLoad::read_with_stat(&sensors.root, &mut battery_units);
         let clocks = Clocks::read_with_stat(&sensors.root, stat_text.as_deref(), None);
+        let procs = Procs::read(&sensors.root, &[]);
         let shared = Shared {
             sensors,
             treble_supplement,
@@ -423,7 +488,7 @@ impl Thermal {
             cap_off,
             cap_dwell_ms,
             load_ms,
-            run: Mutex::new(Run { load, battery_units, clocks, ..empty_run() }),
+            run: Mutex::new(Run { load, battery_units, clocks, procs, top_hold: o.top_hold.clone(), ..empty_run() }),
             wake: Condvar::new(),
         };
         let raw = {
@@ -494,6 +559,9 @@ impl Thermal {
             deci_text(s.sensors.trip_hot),
             s.sensors.trip_zones
         );
+        if let Some(h) = &o.top_hold {
+            br_info!("thermal: clocks-top-hold: {h}, checked every {poll_ms} ms");
+        }
         Some(t)
     }
 
@@ -546,8 +614,11 @@ fn empty_run() -> Run {
         load: HostLoad::default(),
         battery_units: Units::default(),
         clocks: Clocks::default(),
+        procs: Procs::default(),
+        watch: Vec::new(),
         hal_failed: false,
         case_from: "unknown",
+        top_hold: None,
     }
 }
 

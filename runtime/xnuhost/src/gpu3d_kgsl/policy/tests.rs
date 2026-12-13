@@ -81,7 +81,52 @@ fn classes() {
     assert!(kgsl_priority(Class::Default) == 8 && kgsl_priority(Class::Background) == 8);
     for c in [Class::Default, Class::Render, Class::Front, Class::Background] {
         assert!((4..=11).contains(&kgsl_priority(c)));
-        assert_eq!(kgsl_priority_for(c, false), 8);
+        assert_eq!(kgsl_priority_for(c, 0), 8);
+    }
+}
+
+/// One submit queue's priority (patch 0016): a queue asking above its process's default (the lowest of `rings`) runs at the
+/// front app's; the default queue, one ring, or no UI ringbuffer: the class's, as before. Never the first ringbuffer.
+#[test]
+fn queue_priority() {
+    // zm153's camera daemon (default class) with gpu-kgsl-ui-rb=1: its default queue 8, a higher queue 4
+    assert_eq!(kgsl_queue_priority(Class::Default, 1, 2, 3), 8);
+    assert_eq!(kgsl_queue_priority(Class::Default, 1, 1, 3), 4);
+    assert_eq!(kgsl_queue_priority(Class::Default, 1, 0, 3), 4);
+    assert_eq!(kgsl_queue_priority(Class::Background, 1, 0, 2), 4);
+    // one ring (gpu-rings=1, the default): every queue is the lowest, nothing changes
+    for c in [Class::Default, Class::Render, Class::Front, Class::Background] {
+        assert_eq!(kgsl_queue_priority(c, 1, 0, 1), kgsl_priority_for(c, 1));
+        // without the UI ringbuffer every class is 8, whatever the queue asks
+        assert_eq!(kgsl_queue_priority(c, 0, 0, 3), 8);
+        for prio in 0..3 {
+            assert!(kgsl_queue_priority(c, 1, prio, 3) >= 4);
+        }
+    }
+    // the render server never moves
+    assert_eq!(kgsl_queue_priority(Class::Render, 1, 0, 3), 4);
+}
+
+/// gpu-kgsl-ui-rb=2 (2026-12-13, scroll1): the render server alone in the second ringbuffer. perf2's Instagram scroll had
+/// its 36-111 ms command buffers in backboardd's ringbuffer (both at 4) and backboardd's fences waited up to 175 ms; the
+/// front app now runs with the default at 8, under the render server, which preempts it. A queue asking above its
+/// process's default still runs at the render server's (zm153's camera preview), and nothing takes the first ringbuffer.
+#[test]
+fn render_server_alone() {
+    assert_eq!(kgsl_priority_for(Class::Render, 2), 4);
+    for c in [Class::Front, Class::Default, Class::Background] {
+        assert_eq!(kgsl_priority_for(c, 2), 8, "{c:?}");
+        assert_eq!(kgsl_queue_priority(c, 2, 0, 1), 8, "{c:?}: one ring, nothing changes");
+        assert_eq!(kgsl_queue_priority(c, 2, 0, 3), 4, "{c:?}: a queue above its default");
+        assert_eq!(kgsl_queue_priority(c, 2, 2, 3), 8, "{c:?}: its default queue");
+    }
+    assert!(kgsl_priority_for(Class::Render, 2) < kgsl_priority_for(Class::Front, 2));
+    // 1 is as before: the front app with the render server
+    assert_eq!(kgsl_priority_for(Class::Front, 1), kgsl_priority_for(Class::Render, 1));
+    for ui_rb in 0..=2 {
+        for c in [Class::Default, Class::Render, Class::Front, Class::Background] {
+            assert!((4..=11).contains(&kgsl_priority_for(c, ui_rb)));
+        }
     }
 }
 
@@ -96,6 +141,14 @@ fn the_renderers_header_agrees() {
     for c in [Class::Default, Class::Render, Class::Front, Class::Background] {
         assert_eq!(drm2kgsl_sys::policy_priority(c as u32), kgsl_priority(c));
         assert_eq!(drm2kgsl_sys::policy_class_name(c as u32), c.name());
+        for (ui_rb, prio, rings) in
+            [(1, 0, 3), (1, 1, 3), (1, 2, 3), (1, 0, 1), (0, 0, 3), (1, 0, 2), (2, 0, 1), (2, 0, 3), (2, 2, 3)]
+        {
+            assert_eq!(
+                drm2kgsl_sys::policy_queue_priority(c as u32, ui_rb, prio, rings),
+                kgsl_queue_priority(c, ui_rb, prio, rings)
+            );
+        }
     }
 }
 

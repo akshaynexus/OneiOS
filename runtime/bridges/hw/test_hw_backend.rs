@@ -71,6 +71,10 @@ fn host_device() {
                     | "display-ack"
                     | "gpu-anim-hold-ms"
                     | "cpu-ui-hold-ms"
+                    | "cpu-pin-escape-ms"
+                    | "gpu-kgsl-ui-rb"
+                    | "display-strips"
+                    | "decoder-av1-seq"
                     | "hz"
                     | "width"
                     | "height"
@@ -92,6 +96,7 @@ fn host_device() {
                     | "ram-session-reserve"
                     | "ram-heap"
                     | "sensors-hz"
+                    | "sensors-batch-ms"
                     | "memory-class"
                     | "brightness-hold-off"
                     | "clocks-top"
@@ -99,6 +104,13 @@ fn host_device() {
                     | "cpu-pin"
                     | "wifi-cell-if-no-wifi"
                     | "cell-iradio"
+                    | "camera-model"
+                    | "host-provider-swap-max"
+                    | "takeover-stops"
+                    | "xhmap"
+                    | "ram-fit-rbin"
+                    | "ram-relief-below"
+                    | "ram-unlock-below"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
         }
@@ -112,7 +124,11 @@ fn host_device() {
                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
                     || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
                     || v.starts_with("ONEIOS_CPU_ALL_P=")
-                    || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI="),
+                    || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI=")
+                    || v.starts_with("ONEIOS_CAMERA_FRAME=")
+                    || v.starts_with("ONEIOS_CAMERA_PROVIDER_PAGEOUT=")
+                    || v.starts_with("ONEIOS_CAMERA_SECOND=")
+                    || v.starts_with("ONEIOS_CAMERA_LENS_GUARD="),
                 "{v}"
             );
         }
@@ -135,10 +151,12 @@ fn host_device() {
             && t[0].config.contains(&"sensors-hz=20")
             && t[0].config.contains(&"ram-session-reserve=2048M")
             && t[0].config.iter().any(|c| c.contains("oneios-fault-around=8"))
+            && !t[0].config.iter().any(|c| c.starts_with("camera-model="))
             && t[0].env == ["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"]
             && t[0].takeover
     );
-    // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 + oneios-fault-around=8;
+    // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 + oneios-fault-around=8
+    // (kept after the 2026-12-11 A/B: without it the camera's buffers touched 4 times slower and no more RAM fitted);
     // since 2026-12-08 the cooler @3x frame (1179x2556 @3x subtype 2556 corner-radius 19 at 60 Hz, gpu-level=deadline) and the earlier step.
     let s25u = host_find("galaxy-s25-ultra").unwrap();
     assert!(
@@ -160,8 +178,50 @@ fn host_device() {
             && s25u.config.contains(&"pen=auto")
             && s25u.config.contains(&"encoder=auto")
             && s25u.config.iter().any(|c| c.starts_with("boot-args-add=") && c.contains("oneios-fault-around=8"))
+            // hosted 0136: fault-around off the shared region (2026-12-11)
+            && s25u.config.iter().any(|c| c.starts_with("boot-args-add=") && c.contains("oneios-fault-around-shared=0"))
+            && s25u.config.iter().any(|c| {
+                c.starts_with("boot-args-add=")
+                    && c.contains("oneios-ycbcr-share=1")
+                    && c.contains("oneios-ycbcr-narrow=1")
+                    && c.contains("oneios-camera-gpu-pool=1")
+                    && c.contains("oneios-camera-surface-copies=1")
+                    && c.contains("oneios-gpu-fence-waiter=1")
+                    // the rt bridge's lazy heaps and rt 0057's textures over surfaces in place (2026-12-11, zm115)
+                    && c.contains("oneios-heap-lazy=1")
+                    && c.contains("oneios-surface-in-place=1")
+                    // rt 0058's narrow converted images and the bridge's two-plane ring (2026-12-11)
+                    && c.contains("oneios-ycbcr-narrow-converted=1")
+                    && c.contains("oneios-ycbcr-ring=8")
+                    // rt 0059's pool wakes (2026-12-11, zm118)
+                    && c.contains("oneios-pool-wakes=1")
+                    // rt 0060's host clock from the counter (2026-12-11, zm121)
+                    && c.contains("oneios-clock-counter=1")
+                    // rt 0073: the GPU pool tight under 128 MiB of guest free memory (2026-12-12, zm188/zm189)
+                    && c.contains("oneios-gpu-free-trim-mib=128")
+                    // Live Photo off: the plug-in's Photo format without IrisSupported (2026-12-11)
+                    && c.contains("oneios-camera-live-photo=0")
+                    // a lens switch's look: the old picture held, the new one eased in (2026-12-11)
+                    && c.contains("oneios-camera-lens-hold=1")
+                    // two cameras at once: a multi-camera session's second camera (2026-12-12, not booted)
+                    && c.contains("oneios-camera-second=1")
+                    // rt 0062 to 0064 are opt-in, not on the row (2026-12-12: zm159 stopped photographs with the bound)
+                    && !c.contains("oneios-camera-queue-yield=")
+                    && !c.contains("oneios-camera-gpu-depth=")
+                    // rt 0068, the fast lane: opt-in, not booted
+                    && !c.contains("oneios-camera-gpu-fast-lane=")
+                    // XNU's long-idle reaper from the session's first minute (2026-12-11, zm110)
+                    && c.contains("memorystatus_reaper_minimum_age_seconds=60 memorystatus_reaper_threshold_mb=1536")
+            })
+            && s25u.config.contains(&"camera-model=V54AP")
+            && s25u.env.contains(&"ONEIOS_CAMERA_SECOND=1")
             && s25u.takeover
     );
+    // The second camera (2026-12-12) is the S25 Ultra's only: no other row has its word or its boot argument.
+    for e in t.iter().filter(|e| e.name != "galaxy-s25-ultra") {
+        assert!(!e.env.iter().any(|v| v.starts_with("ONEIOS_CAMERA_SECOND=")), "{}", e.name);
+        assert!(!e.config.iter().any(|c| c.contains("oneios-camera-second=")), "{}", e.name);
+    }
     assert!(std::ptr::eq(host_find("GALAXY-A56").unwrap(), &t[7]) && host_find("pixel").is_none());
     assert!(std::ptr::eq(host_find("GALAXY-A55").unwrap(), &t[8]));
     assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[9]));
@@ -594,4 +654,14 @@ fn settings_choice_and_lines() {
     );
     settings.configure(&HwSettings::default());
     assert!(select(Bridge::Haptics, Backend::Unset) == Backend::Samsung && !hw_current().fallback_allowed());
+}
+
+#[test]
+fn ycbcr_image_words_are_the_s25_ultras_alone() {
+    // rt 0049's shared and narrow two-plane images are an S25 Ultra default (its host row's boot words); every other
+    // row, the S24 Ultra's first, keeps the runtime's default (an image per texture, RGBA16Float).
+    for row in host_table() {
+        let words = row.config.iter().any(|c| c.contains("oneios-ycbcr-share=") || c.contains("oneios-ycbcr-narrow="));
+        assert_eq!(words, row.name == "galaxy-s25-ultra", "{}", row.name);
+    }
 }

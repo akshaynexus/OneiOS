@@ -26,6 +26,10 @@ int  oneios_d2k_get_blob(uint32_t id, uint32_t res, uint64_t blob_id, uint64_t s
 int  oneios_d2k_resource_map(uint32_t res, void **ptr, uint64_t *size, uint32_t *map_info);
 int  oneios_d2k_attach(uint32_t id, uint32_t res, bool on, const int *fds, const uint64_t *sizes, unsigned n);
 void oneios_d2k_unref(uint32_t res);
+int  oneios_d2k_blob_cache_take(uint32_t id, uint64_t k1, uint64_t k2, uint64_t gen, uint64_t size);
+int  oneios_d2k_blob_import_args(uint32_t id, uint64_t blob_id, uint64_t size, int *kgsl_fd, uint32_t *kgsl_flags);
+void oneios_d2k_blob_pending(uint32_t id, uint64_t keys[4]);
+int  oneios_d2k_blob_park(uint32_t id, const uint64_t keys[4], int dmabuf_fd, uint32_t mem_id, uint32_t kgsl_flags);
 unsigned oneios_d2k_policy_priority(unsigned cls);
 const char *oneios_d2k_policy_class_name(unsigned cls);
 #endif

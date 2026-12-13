@@ -588,14 +588,29 @@ fn set_switches(config: &Config) {
     };
     oneencoder::switches::set(ten, config.encoder_warmup);
     oneencoder::switches::set_decoder(config.decoder == crate::config::Decoder::Auto, config.decoder_codecs);
+    oneencoder::switches::set_decoder_open_async(config.decoder_open_async);
+    oneencoder::switches::set_decoder_place_threads(config.decoder_place_threads);
+    oneencoder::switches::set_decoder_capture_buffers(config.decoder_capture_buffers);
+    oneencoder::switches::set_decoder_fallback(config.decoder_fallback);
+    oneencoder::switches::set_decoder_av1_td(config.decoder_av1_td);
+    oneencoder::switches::set_decoder_av1_sizes(config.decoder_av1_sizes);
+    oneencoder::switches::set_decoder_dump(config.decoder_dump);
+    oneencoder::switches::set_decoder_av1_seq(config.decoder_av1_seq);
     crate::virtio_gpu::set_blob_entries(config.gpu_blob_entries);
     crate::cpu::UCLAMP_ALL.store(config.uclamp_rule == crate::config::UclampRule::All, Ordering::Relaxed);
     crate::cpu::TIMER_COALESCE.store(config.timer_coalesce, Ordering::Relaxed);
     crate::gpu3d_kgsl::DOWN_AT_BOTTOM.store(config.gpu_down == GpuDown::Bottom, Ordering::Relaxed);
     crate::gpu3d_kgsl::UI_RB.store(config.gpu_kgsl_ui_rb, Ordering::Relaxed);
+    crate::gpu3d_kgsl::BLOB_CACHE.store(config.gpu_blob_cache, Ordering::Relaxed);
+    crate::gpu3d_kgsl::BLOB_HELPERS.store(config.gpu_blob_helpers, Ordering::Relaxed);
+    crate::gpu3d_kgsl::FREE_ASYNC.store(config.gpu_free_async, Ordering::Relaxed);
+    crate::gpu3d_kgsl::BLOB_SHARE.store(config.gpu_blob_share, Ordering::Relaxed);
     crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
     crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
     crate::cpu::set_ui_hold(u64::from(config.cpu_ui_hold_ms));
+    crate::stall::set_escape(config.cpu_pin_escape_ms);
+    crate::cpu::THREAD_MASK_CLUSTER.store(config.thread_mask_cluster, Ordering::Relaxed);
+    crate::task::set_uclamp_down(config.thread_uclamp_down_ms);
     crate::frame_path::set_probe(config.frame_gap_probe);
 }
 
@@ -687,6 +702,9 @@ pub fn main() -> i32 {
         return EXIT_SETUP;
     }
     xh_core::log::open(None, config.log_level);
+    if !config.host_tidy_line.is_empty() {
+        logi!("{}", config.host_tidy_line);
+    }
     let _ = SESSION_DIR.set(config.session.clone());
     READY_WAIT.store(config.ready_content_wait, Ordering::Relaxed);
     logi!("xnuhost: session ABI {}, mode {}, pid {}", config.session_abi, config.mode, std::process::id());
@@ -703,10 +721,11 @@ pub fn main() -> i32 {
     // device or bridge starts.
     logi!("{}", config.switches_line());
     logi!(
-        "performance switches: display={} display-drm-gpu-blit={} gpu-level={} gpu-anim-hold-ms={} \
+        "performance switches: display={} display-drm-gpu-blit={} display-strips={} gpu-level={} gpu-anim-hold-ms={} \
          ram-session-reserve-mib={} thermal-cap-dwell-ms={} thermal-cap-uclamp-max={}",
         config.display,
         u8::from(config.display_drm_gpu_blit),
+        u8::from(config.display_strips),
         config.gpu_level,
         config.gpu_anim_hold_ms,
         config.ram_session_reserve >> 20,
@@ -726,6 +745,11 @@ pub fn main() -> i32 {
     }
     // Only in the opt-in mode: the default session's log has no such line (docs/booter.md 2.9d).
     if let Some(line) = config.takeover_line() {
+        logi!("{}", line);
+    }
+    // What the switch stopped of One UI for this session, in either mode (its control/base/stopped, beside the session
+    // folder; zm99: the strip ran nowhere and no xnuhost line said so). Lasting: one read at the start.
+    if let Some(line) = stopped_line(&config.session) {
         logi!("{}", line);
     }
     if let Some(h) = config.host {
@@ -749,14 +773,24 @@ pub fn main() -> i32 {
     }
     let (tb_num, tb_den, guest_hz) = config::timebase_scale(&config.boot_args, host_hz);
     cpu::set_timebase_scale(tb_num, tb_den);
+    // timebase-inline=1 (2026-12-11): mach_absolute_time's and mach_continuous_time's trap stubs read the counter in
+    // place at page-in (hostcalls text_fixup), armed before the first task; the stub's SIGSYS path stays for the rest.
+    let inline = match host::timebase_inline(config.timebase_inline, tb_num, tb_den, host::has_ecv()) {
+        Ok(add) => {
+            xh_core::insn::ABSTIME_ADD.store(add, Ordering::Relaxed);
+            format!("on (mrs CNTVCTSS_EL0; add lsr #{})", tb_den.trailing_zeros())
+        }
+        Err(why) => why.to_string(),
+    };
     if tb_num != tb_den {
         logi!(
-            "timebase: {} Hz host -> {} Hz guest ({}/{}; droidvm-timebase-hz={}, stub fast-path on)",
+            "timebase: {} Hz host -> {} Hz guest ({}/{}; droidvm-timebase-hz={}, stub fast-path on); in place: {}",
             host_hz,
             guest_hz,
             tb_num,
             tb_den,
-            guest_hz
+            guest_hz,
+            inline
         );
     }
 
@@ -897,6 +931,7 @@ pub fn main() -> i32 {
         input::stop();
         return EXIT_SETUP;
     }
+    crate::stall::start();
     let _ = ARGV.set(argv);
     *xh_core::thread::lock(&GPU) = s.gpu.take();
     *xh_core::thread::lock(&BRIDGES) = Some(std::mem::take(&mut s.bridges));
@@ -980,7 +1015,7 @@ fn run(config: &'static Config) -> i32 {
             s.memory.swap_watch(config); // "memory: the host swaps iOS's RAM" when it does (nothing while all is locked)
             s.memory.pressure_watch(config); // "memory: the host is short of memory" once per event (every 5 s a look)
             step(Step::RamValve);
-            s.memory.ram_valve_tick(); // the lock's valve, once a second while locked
+            s.memory.ram_valve_tick(config); // the relief and the lock's valve, once a second while locked
             step(Step::HugeReport);
             s.memory.huge_tick(config); // "memory: 2 MiB pages (the prefault done): ..." once
             step(Step::UsbWatch);
@@ -1125,9 +1160,38 @@ fn end_session() -> i32 {
     code
 }
 
+/// The switch's stops of One UI for this session: its `control/base/stopped` (one name a line), beside the session
+/// folder (`/data/session` -> `/data/control/base/stopped` in the session's namespace). None without the file or a name.
+fn stopped_line(session: &str) -> Option<String> {
+    let dir = std::path::Path::new(session).parent()?;
+    let text = std::fs::read_to_string(dir.join("control/base/stopped")).ok()?;
+    stopped_text(&text)
+}
+
+fn stopped_text(text: &str) -> Option<String> {
+    let names: Vec<&str> = text.split_whitespace().collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "session: the switch stopped {} of One UI's services for this session (control/base/stopped; the return starts them again): {}",
+            names.len(),
+            names.join(" ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stopped_line() {
+        assert_eq!(stopped_text(""), None);
+        assert_eq!(stopped_text("\n"), None);
+        assert_eq!(
+            stopped_text("cameraserver\nstatsd\n").as_deref(),
+            Some("session: the switch stopped 2 of One UI's services for this session (control/base/stopped; the return starts them again): cameraserver statsd")
+        );
+    }
 
     #[test]
     fn stop_keeps_the_first() {
