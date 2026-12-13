@@ -35,21 +35,28 @@ $T build guest all --build 24B156
 $T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
 $T build helpers core
 $T build package 0.0.0-dev
+$T build xhmap [OUT]                                  # the S25 Ultra's oneios_xhmap.ko (out/xhmap; needs out/xhmap/kheaders.ko)
 $T build image --help
 $T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
 $T build all --no-camera --no-sapd --no-fairplay     # explicitly omit those default components
+$T build all --no-xhmap                              # leave out oneios_xhmap (built only when out/xhmap/kheaders.ko is there)
 $T build guest all --no-compat                        # explicitly omit the 4 compatibility dylibs from build guest all
 $T build guest metal --no-metal-rt                   # legacy bridge (missing some current frontend ABI exports)
 ```
 
 Run the runtime host suite explicitly with `$T build runtime --test`. The kernel command prints the path to pass as
-`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 4 signed compatibility dylibs
-(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, and the FairPlay companion
-`liboneios-fairplay.dylib` from `tools/sapd/fairplay_serve.c`, reusing the sapd build when sapd is enabled), and packs
-them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`). `build compat` compiles and signs all four;
-a hand-made addon may still omit the FairPlay companion, but a normal release must carry all four — the release gate
-(`oneios-tool ios check-release-addons`; [`docs/releases.md`](releases.md)) recomputes each one's CDHash from the
-addon's bytes.
+`--kernel-kc`. The guest command produces the Metal bundle, camera plugin (with audiomxd's AVGestalt shim
+`liboneios-avgestalt.dylib`, packed as `addons/liboneios-avgestalt.dylib`; hosted 0135, 2026-12-10), and the 4 signed
+compatibility dylibs (`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, and the
+FairPlay companion `liboneios-fairplay.dylib` from `tools/sapd/fairplay_serve.c`, reusing the sapd build when sapd is
+enabled), and packs them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`). `build compat` compiles and
+signs all four; a hand-made addon may still omit the FairPlay companion, but a normal release must carry all four — the
+release gate (`oneios-tool ios check-release-addons`; [`docs/releases.md`](releases.md)) recomputes each one's CDHash
+from the addon's bytes.
+`build xhmap` builds the kernel module `oneios_xhmap.ko` (one VMA per iOS task, the S25 Ultra's `xhmap=auto`) against
+the phone's own kernel headers, the tarball in its `kheaders.ko` (`adb exec-out su -c 'cat $(ls /system_dlkm/lib/modules/kheaders.ko /vendor_dlkm/lib/modules/kheaders.ko 2>/dev/null | head -n 1)' > out/xhmap/kheaders.ko`, read-only), with the CRCs of
+`runtime/xhmap/kabi/<build>.txt`; it is not part of the runtime package (`build package` refuses `.ko`) and is staged by
+hand as `runtime/lib/oneios_xhmap.ko` ([runtime/xhmap/README.md](../runtime/xhmap/README.md)).
 
 The CLI prints build phases, completed work, speed, and the estimated time left for phases with a measurable
 total. Interactive `build all` defaults to `--progress bars`: one live bar per lane with phase, amount, speed,
@@ -898,6 +905,9 @@ at the start. Edit session settings on the phone in the separate mutable config 
 with `oneios-tool phone conf set KEY=VALUE` / `phone conf push FILE` (outside `image/` and `manifest.json`: never needs
 `phone manifest --stage` and never invalidates the image set). Legacy `image/overlay/userland/xnuhost.conf` is still read
 as a lower-precedence fallback and ignored by manifest verification.
+`phone conf push`, `set` and `unset` check keys against the tool's built-in switch catalog and whatever only the
+phone's `STAGE/runtime/lib/switches.json` adds, so keys of a newer runtime need no `--force`. When the tool itself is
+older than the checkout's `runtime/switches/src/lib.rs`, an unknown key's error says so: rebuild the tool.
 
 With One UI running, `oneios-tool phone pull-kernel NEW_DIR` saves the current `kernel.kc` and
 `kernel.kc.hashes` before a test boot. It verifies the bytes against the phone's image manifest.
@@ -919,6 +929,56 @@ Mode. This uses the normal iOS installer. It does not create an iOS USB connecti
 change signing or install system apps. If only `adb devices` can see the phone, the iOS guest is not an
 install target for this command yet. Verify the requested UDID: another paired device is a valid
 destination if explicitly selected.
+
+### Preparing a decrypted IPA (`ios prep-ipa`) and on-device ad-hoc install (`oneios-ipa`)
+
+To prepare an already-decrypted third-party `.ipa` on the host (checking `LC_ENCRYPTION_INFO_64` `cryptid == 0`
+on every Mach-O, optionally removing un-runnable encrypted `PlugIns/*.appex` or `Extensions/*.appex`
+extensions, removing `UISupportedDevices` from every bundle `Info.plist`, ad-hoc signing every kept Mach-O with
+Procursus `ldid -Cadhoc -Hsha256` while preserving embedded entitlements and the code-signing identifier (a bundle's
+executable signs as its `CFBundleIdentifier`, any other Mach-O keeps the identifier it had), and exporting its
+`.cdhashes` list):
+
+```sh
+oneios-tool ios prep-ipa ./App_decrypted.ipa --out out/ipa-ready --strip-encrypted-plugins
+```
+
+On the guest (requires a hosted kernel with patch `0137`, `oneios-amfi-bootarg-state=3` and `thid_should_crash=0` in `boot-args-add`, and `userland/store/oneios-ipa`
+staged in the service addon as `oneios/sapd/bin/oneios-ipa` with `appwatch.conf`): `oneios-ipa watch` reloads
+`/private/var/oneios/user-trust.bin` into `kern.oneios_trust_load` at boot and listens on port `8098`
+(`GET /healthz`, `GET /apps`, `POST /install?strip_encrypted_plugins=1`). Streaming a prepared `.ipa` to
+`POST /install` unpacks it with flat-memory zlib, ad-hoc signs all Mach-Os on fresh vnodes (preserving
+entitlements and `teamOffset`), loads their CDHashes into `kern.oneios_trust_load` (and persists them to
+`user-trust.bin`), and installs the bundle as a regular User app through InstallCoordination's
+`+[IXAppInstallCoordinator installApplication:consumeSource:options:completion:]` / stock `installd` (iOS 27 returns
+`unimpErr` for `LSApplicationWorkspace installApplication:`). `oneios-ipa` also drops `UISupportedDevices` before it
+signs, so a raw thinned IPA installs too. `POST /install` answers `{"ok":true,...}` only when `installd` finished the
+install; a refusal answers an error with `installd`'s reason and logs `oneios-ipa: install of ... refused: ...`.
+
+Two `installd` refusals that leave only a placeholder icon (tapping it says "Unable to Install"):
+`MIInstallerErrorDomain` 86 (`UISupportedDevices` of an App Store-thinned IPA does not list the guest's `iPhone18,2`)
+and 77 (the main executable's signing identifier is not its bundle identifier). Both are handled by `prep-ipa` and
+`oneios-ipa` as above; check for them with `oneios-tool phone pull-log DIR` and `grep MIInstallerErrorDomain`.
+OneiOS does not decrypt FairPlay DRM-encrypted binaries (`cryptid != 0` on required binaries is refused).
+
+Apps that install but close at their splash screen (YouTube, Instagram): an app trusted through
+`kern.oneios_trust_load` runs as a platform binary (`TFRO_PLATFORM`, AMFI logs "System process was launched as an
+application unexpectedly"), so XNU gives it the strictest Mach IPC policy. The crash reporters these apps install
+call `task_set_exception_ports` with a non-identity-protected behaviour (`EXCEPTION_DEFAULT`), which that policy
+answers with a fatal `EXC_GUARD` (`type=0x1 flavor=0x6`, `kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE`; launchd: "exit reason
+(namespace: 23 code: 0x20000006800000xx) - OS_REASON_GUARD"). A third-party app on an iPhone is not under that policy.
+The session therefore adds `thid_should_crash=0` to `boot-args-add` (XNU's own switch: the violation is ignored and the
+exception port is set). `phone conf set` does not change `boot-args-add`: edit the whole line and `phone conf push FILE`
+with One UI running. Check with `phone pull-log DIR` and `grep 'EXC_GUARD AST: type=0x1 flavor=0x6'`. Rollback:
+take `thid_should_crash=0` out of `boot-args-add` again. The lasting fix (not done: the hosted kernel is built in the
+owner's other work tree) is to leave binaries matched only by a `kern.oneios_trust_load` module out of
+`CS_PLATFORM_BINARY` for the main executable, so they run under the third-party policy.
+
+Phone-booted on the S25 Ultra (iOS 27.2.1 `24B156`, 2026-12-12): Telegram, YouTube, WhatsApp and Instagram installed;
+`POST /install` answered HTTP 500 with `MIInstallerErrorDomain` 77 for a mismatched identifier and HTTP 200 for the raw
+YouTube IPA (daemon still up, `UISupportedDevices` dropped on the guest). Before `thid_should_crash=0` YouTube and
+Instagram died about 2 s after launch with the `EXC_GUARD` above; with it, YouTube reached "Welcome to YouTube" and
+Instagram "Join Instagram", and the boot's log has no `flavor=0x6` guard kill.
 
 ### System apps after an iOS upgrade
 
@@ -999,6 +1059,21 @@ $T phone backlight set 5350        # 1..12750; the return writes One UI's own va
 $T phone inject swipe 50 99.5 50 60   # only during a session: home (swipe up from the bottom edge), percent of the screen
 $T phone inject swipe 75 50 10 50     # on the Cover Sheet: the camera page (a 200 ms flick; --ms 1500 is a drag the page takes back)
 $T phone inject tap 50 50             # one tap
+$T phone inject pinch 50 45 15 60      # two fingers moving apart: a zoom in (TO < FROM: out)
+$T phone inject drag 50,81.7 50,55 50,81.7 --hold 2000 --ms 8000   # a held finger slid up then down: Instagram story zoom while recording
+$T phone inject seq --file tools/oneios-tool/bench/home.seq   # a whole burst of gestures run on the phone back to back (no adb round trip between them; the frames paced by deadline, at least 120 a second while a finger moves): the high-pace stress scenarios in tools/oneios-tool/bench/ (home/Spotlight/Control Center, app open-close spam, Instagram and Telegram flicks)
+$T phone benchmark run out/bench-a stutter 84.5 37.9   # only during a session, on the Home Screen: 4 rounds of 6 Home page
+                                   #   flicks and 3 bursts of 4 open/close cycles of the app whose icon is at X Y (percent);
+                                   #   the case temperature is read before every gesture (stops above 40.0 C), logs and
+                                   #   report.txt into the new folder. Phases: idle, lock-wake, safari X Y, apps X1 Y1 X2 Y2,
+                                   #   audio X Y, stutter X Y. S24 Ultra (native 1440x3120@120 KMS) and S25 Ultra (display
+                                   #   helper: `guest ready: first frame` is enough); --boot (idle, lock-wake) is S24 Ultra only
+$T phone benchmark report out/bench-a.log home 4000 4225   # no phone: a saved xnuhost.log (a run's, or phone log --save's)
+                                   #   per LABEL START END window: KMS FPS (S24 Ultra), frame: lines' mean FPS, median and worst
+                                   #   window interval p50/p95/max, stutter windows (p95 > 16.67 ms) and severe (> 50 ms), motion
+                                   #   hitches/stalls per 100 motion frames (the A/B figure), worst flush -> GPU submission,
+                                   #   GPU and touch p95, the helper's copy latency, GPU level shares,
+                                   #   peak case/battery/SoC temperatures (tools/oneios-tool/README.md "benchmark")
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
@@ -1006,6 +1081,14 @@ $T phone wifi p2p                  # the staged wifictl p2p as root (read only):
                                    #   AirDrop verdicts, Wonder's files; then a summary of those lines (--save FILE keeps the report)
 $T phone wifi wonder --seconds 30 --freq 5745   # wifictl wonder: a monitor interface on Wonder's radio beside wlan0,
                                    #   AWDL's frames counted, everything closed after, wlan0's link checked (docs/hardware.md 4a)
+$T phone camera tags               # read only, in One UI: the camera provider's vendor tags with names (dumpsys media.camera),
+                                   #   those of the lens switch's words (--all, --grep TEXT, --save FILE)
+$T phone camera watch --seconds 30 # read only, in One UI: cameraserver's tag monitor while you zoom across the lenses in
+                                   #   Samsung's Camera app: each tag's values in requests and results (--tags, --save FILE;
+                                   #   runtime/bridges/camera/README.md, the lens switch)
+$T phone camera sat                # read only: the camera HAL's lens-switch lines in logcat ([SAT_DBG]: the lenses it streams at
+                                   #   each zoom; InitSATConfig, [HAL][SESSION]; Samsung's Camera app's taps; the HAL's alignment:
+                                   #   ARC_SAT, ARC_CTL, MCXCore, WarperGPU; --save FILE)
 $T phone qrtr                      # read only: whether a root process reaches the sensor hub (SSC) over QRTR (the staged
                                    #   sensorctl qrtr: QRTR's nodes and services, service 400 and one lookup); --sensors: each
                                    #   SUID with its attributes; --binary STAGE/bin/sensorctl before the runtime is staged (pushed,
@@ -1013,12 +1096,25 @@ $T phone qrtr                      # read only: whether a root process reaches t
 $T phone procs                     # every process with its CPU share and RAM (read only, with or without a session):
                                    #   what of One UI still runs beside iOS and what it costs (docs/plan-ios-first-session.md)
 $T phone procs --seconds 30 --raw > procs.raw; $T phone procs --from procs.raw --sort mem   # keep a capture; its report by RAM
+$T phone profile                   # during a session: simpleperf on the busiest iOS task process (--pid PID: another; --name backboardd: by iOS name), 8 s at
+                                   #   2000 Hz, frame-pointer call graphs: host kernel vs iOS code, the trap path's share (futex
+                                   #   hand-off, seccomp, signals, mmap), the top kernel functions and iOS addresses (oneios-tool sym)
+$T phone screen-record --seconds 10 DIR   # during a session: every frame iOS presents, as xnuhost gets it (Android's screenrecord
+                                   #   does not see them), 1/3 (--scale S), into DIR; then $T screen-frames DIR [--mp4 F]: the
+                                   #   intervals (all, and "while the picture changes": the idle 10 Hz repeats
+                                   #   before and after left out), repeats, field-of-view steps (up to 11 times) and black around
+                                   #   the picture, frame by frame (tools/oneios-tool/README.md)
+$T screen-frames --movie IMG.MOV DIR  # the same reading of a movie iOS recorded (ffmpeg decodes it into DIR)
 $T phone pull-log DIR               # iOS's log only, in seconds and beside an open session: the runtime's oneios-tool
                                    #   reads the staged store on the phone (ioslog show), only the gzipped text crosses
                                    #   adb (11 MB for 615713 entries, 9.4 s on 2026-11-22), then DIR/ioslog.txt,
                                    #   ioslog-health.txt, ioslog-keyboard.txt and ioslog-haptics.txt here. Use it, not pull-data, for logs.
-                                   #   Pass `--live` to pull the live `session/ioslog.log` stream directly (also used automatically
+                                   #   Pass `--live` to pull the live `session/ioslog.log` stream directly, the rotated `ioslog.log.1` first (also used automatically
                                    #   as fallback when an open session's APFS checkpoint has no entries for the current boot yet).
+$T phone pull-photo DIR             # the newest photograph of the Camera roll and its Live Photo movie (DIR/IMG_NNNN.HEIC,
+                                   #   IMG_NNNN.MOV) out of the staged store, without copying it: the runtime's oneios-tool
+                                   #   lists DCIM and copies the files on the phone (image apfs-ls, apfs-copy, newest
+                                   #   checkpoint), only they cross adb. --path GUEST_PATH: one file of the Data volume instead
 $T phone pull-data OUT --ioslog    # the Data store's copy (no session open), then ioslog boots, checks and health
                                    #   (the health report: ioslog-health.txt beside OUT, its lines printed). In chunks
                                    #   (--chunk 256 MiB), each checked against the phone's sha256 and tried again when its
@@ -1045,7 +1141,7 @@ $T cycle --only return,collect --name NAME                 # end a session that 
 | `watch` | Reads `session/xnuhost.log`'s new lines every 2 s, and after a switch only once the file changed at or after the phone's second of the switch (until the switch replaces it, about 40 s in, it is the last session's: its first-frame line made the watch say "ready after 0 s", 2026-11-12) and prints each marker once with its time: xnuhost, kernel, darwin, bsd-root, init, launchd, backboardd, SpringBoard, ready (the first frame), PANIC, end. On a panic, when the session ends by itself, or after `--ready-timeout` (300 s) without the first frame: straight to the return, and the cycle's status is 1 |
 | `hold` | `--hold S` seconds, else until Ctrl-C. Ctrl-C returns, unless `--stay`, which leaves the session open (end it with `phone return` or `cycle --only return,collect`). A panic or the session's own end during the hold returns |
 | `return` | `session/return.request`, then waits (180 s) for `One UI restored` in what `return.log` gained |
-| `collect` | `out/session-logs/DATE/NAME/`: `xnuhost.log`, the last 2000 lines of `switch.log` and `return.log`, `return.outcome`, `sums.txt`, and `summary.md` (versions, hashes, each step's time and result, the markers with their times, the panics, the way back). `--pull-data` adds the Data store's copy and `ioslog` (boots, checks, health). **`ioslog-health.txt`** (iOS's own counts of the last boot: hangs, watchdog kills, XPC timeouts, jetsam kills, crashes, stuck idle demotions, encode failures, VirtualAudio's start, whether CoreMotion and CoreBrightness use the sensors; `oneios-tool ioslog health`, section 10) is written from the folder's `data.img` (this run's `--pull-data`, or an earlier run's of the same `--name`), else from an `ioslog.txt` in the folder (iOS's log as text, `ioslog show ... -o`); its head and one line per kind are printed and go into `summary.md`; a folder with neither gets a line that says so. The summary's result line names every step its Steps table has as failed (`every step that ran ended well` only when none did), and a failed `collect` ends the cycle with status 1. A run that did not watch (`--only return,collect` after `--only stage,switch,watch` with the same `--name`) reads the markers from the saved `xnuhost.log` (this folder's copy, else the phone's `session/xnuhost.log`) and says so |
+| `collect` | `out/session-logs/DATE/NAME/`: `xnuhost.log`, the last 2000 lines of `switch.log` and `return.log`, `return.outcome`, `sums.txt`, and `summary.md` (versions, hashes, each step's time and result, the markers with their times, the panics, the way back). `--pull-data` adds the Data store's copy and `ioslog` (boots, checks, health). **`ioslog-health.txt`** (iOS's own counts of the last boot: hangs, watchdog kills, XPC timeouts, jetsam kills, crashes, respawn storms, failed SQLite opens, stuck idle demotions, encode failures, VirtualAudio's start, whether CoreMotion and CoreBrightness use the sensors; `oneios-tool ioslog health`, section 10) is written from the folder's `data.img` (this run's `--pull-data`, or an earlier run's of the same `--name`), else from an `ioslog.txt` in the folder (iOS's log as text, `ioslog show ... -o`); its head and one line per kind are printed and go into `summary.md`; a folder with neither gets a line that says so. The summary's result line names every step its Steps table has as failed (`every step that ran ended well` only when none did), and a failed `collect` ends the cycle with status 1. A run that did not watch (`--only return,collect` after `--only stage,switch,watch` with the same `--name`) reads the markers from the saved `xnuhost.log` (this folder's copy, else the phone's `session/xnuhost.log`) and says so |
 
 A cycle takes one phone lock (`out/phone.lock` of the main checkout, also from a worktree) and refuses when
 another cycle holds it. That lock is this tool's own: **the coordinator's `phone-lock.sh` is still the lock between
@@ -1168,6 +1264,9 @@ restore the baseline (`phone-baseline.txt` next to that script) before you relea
    `oneios-tool ios addon OUT --camera out/userland/camera [--metal out/userland/NativeAdrenoMetal.bundle] [--compat out/compat]`, then
    `oneios-tool phone addon OUT` (the sidecar `image/kernel.kc.gpuaddon`, its CDHashes into `owner-trust.json`, a
    manifest); the kernel writes it into the Data store at the next boot. `phone addon --remove` takes it away.
+   `daemons.toml`'s jetsam floors reach an existing store the same way: `ios addon OUT --merge STAGED --jetsam` adds
+   `jetsam/floors` (`PROCESS ACTIVE_MB INACTIVE_MB` lines), which a hosted 0134 kernel applies at spawn (`build guest`'s
+   and `build metal`'s addons always have it).
 2. **Start** (the app's own path, the same preflight and the tick):
 
    ```sh
@@ -1567,7 +1666,13 @@ oneios-tool ios tbd-diff A B                                               # two
 
 **The Metal plug-in's build (2026-11-23).** `userland/metal/build.sh turnip` sets Turnip's build directory up again when
 the inputs of its cross file changed (record: `out/metal/root/build/mesa-tu-ios27.cross-inputs`); the copies of
-`userland/metal/patches/metal2vulkan` are not applied (docs/gpu.md section 7, "Build notes").
+`userland/metal/patches/metal2vulkan` are not applied (docs/gpu.md section 7, "Build notes"). Since 2026-12-12
+`oneios-tool build guest metal` also sets it up again when it was configured for another work tree's Mesa source
+(`meson-info/meson-info.json`'s `directories.source` is not `WORK/root/.cache/mesa-work`): a `--work` directory copied
+from another kept compiling the other tree, so a Mesa patch applied in this one was not in the driver
+(`out/metal-mem1-work` built `out/metal-m2-work`'s source; found with `turnip-darwin-fast-queue.patch`, the first Mesa
+patch added since the copy). The line: `metal: Turnip's build directory was configured for A, not B: configuring a
+fresh one`.
 The default Metal staging call also stays compatible with macOS's Bash 3.2: its optional `--rt` flag is added only for
 `METAL_RUNTIME=rt`, without expanding an empty array under `set -u`.
 
@@ -1626,7 +1731,9 @@ rustup toolchain install 1.98.0 && rustup +1.98.0 component add rust-src
 # macOS: brew install ninja glslang shaderc spirv-tools bison llvm; uv pip install --python "$(command -v python3)" meson mako pyyaml
 scripts/bg.sh metal userland/metal/build.sh
 # -> out/userland/NativeAdrenoMetal.bundle, NativeAdrenoMetal.build.json, NativeAdrenoMetal.check.txt,
-#    NativeAdrenoMetal.gpuaddon and NativeAdrenoMetal.gpuaddon.cdhashes (ready for `oneios-tool phone addon`)
+#    NativeAdrenoMetal.gpuaddon and NativeAdrenoMetal.gpuaddon.cdhashes (ready for `oneios-tool phone addon`),
+#    and beside them (never in the bundle or the addon) NativeAdrenoMetal.dSYM and NativeAdrenoMetal.map, which name
+#    the frontend's Rust frames in a `phone profile` (the shipped binary keeps only its exported names)
 # iOS 27.2.1 (24B156; userland/metal/hooks/iPhone18,2-24B156.json): the same into out/userland-24B156 (METAL_OUT for another)
 scripts/bg.sh metal272 env ONEIOS_METAL_TARGET="iPhone18,2 24B156" userland/metal/build.sh
 # The bridge on metal2vulkan-rt instead (userland/metal/rt/README.md), in out/metal-rt and out/userland-rt:
@@ -1781,7 +1888,8 @@ helper's restart, the touch IC's wake and the panel's level; since 2026-11-23 `p
 and RAM; since 2026-11-25 `phone qrtr`, whether the sensor hub answers over QRTR, read only;
 `phone system-apps` prepares upgrade staging or requests a stock-app registration rebuild in section 6; since 2026-12-05
 `phone identity`, the device-identity profile of the session config: show, generate, imei --from-phone, clear,
-docs/userland.md 4c), `app` (the fork's app of
+docs/userland.md 4c), since 2026-12-12 `phone screen-record` (every frame iOS presents in a session, from xnuhost) and its reader
+`screen-frames` (intervals, repeats, the field of view's steps, black around the picture, `--mp4` through ffmpeg; `--movie` reads a recorded movie), `app` (the fork's app of
 section 7: version, doctor, build, install, stage-scripts) and `cycle` (one test cycle: build, tests, stage, switch, watch, hold, return, collect). Since 2026-11-21 also
 `image tweaks` (the root tweaks and the image build's userland hook: the port of `userland/roottweak` and
 `userland/image-hook`, `apply`, `hook`, `daemons`, `cdhash`, `boot-check`; compared with the Python by
@@ -1903,7 +2011,7 @@ memorystatus' `timed out stuck process`, `CMPhotoCompressionSessionAddImage ... 
 start in audiomxd: `started` (`Ending Deferred Initialization`; 0 means no sound, volume or haptics all session), its
 webcam subport, the precondition that failed (file:line and text), `VA Init Status` and the calls refused after it; and
 (since 2026-12-06) `sensors`: CoreMotion's `No accelerometer` faults, the HID services it found, CoreBrightness' light
-readings and auto-brightness ramps (docs/hardware.md 7i). A count is a number of
+readings and auto-brightness ramps (docs/hardware.md 7i). Since 2026-12-12 also `respawns` (launchd's throttled restarts by job: a respawn storm, zm187's `com.apple.lskdd 513` behind kernel_task 15-19% at idle) and `sqlite-open` (libsqlite3's failed read/write opens, `errno 0` apart: assetsd's temporary files with `oneios-container-fix=1`, the start of its SIGTRAP crash loop). A count is a number of
 log lines. `cycle`'s `collect` and `phone pull-data --ioslog` write the report with its details to
 `ioslog-health.txt` and print its lines (section 6). The kinds are one table in
 `tools/oneios-tool/crates/oneios-ioslog/src/health.rs` (`KINDS`): a new kind is a new row. The command, its output,
@@ -1935,6 +2043,7 @@ oneios-tool log summary xnuhost.log --last 60       # the rows of the boot's las
 oneios-tool log timeline xnuhost.log                # the same stages among every milestone, in the log's order
 oneios-tool log perf xnuhost.log                    # the perf tables; host vCPUs with host_wait% (schedstat, 2026-11-23)
 oneios-tool log cpu xnuhost.log                     # iOS's CPU by process, the host's vCPUs by QoS and each policy's clocks
+oneios-tool log mem xnuhost.log                     # the guest's RAM: memory, wired owners, GPU by process, textures by kind, copies by cause, the pool; notes: the least available, piled render targets, refused command buffers (GF rf)
 ```
 
 A pulled log bundle made safe for a public GitHub issue (2026-12-09): `oneios-tool log redact IN... [--out DIR]

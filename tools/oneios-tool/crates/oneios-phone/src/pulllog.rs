@@ -42,13 +42,18 @@ pub fn phone_script(tool: &str, store: &str, tmp: &str, boot: &str) -> String {
 
 /// The phone's side for `--live` (and open-session fallback): gzip the live `oneios-oslog` stream
 /// (`session/ioslog.log` or `logs/ioslog.log`) to `tmp_gz` without modifying the source, and print its size.
+/// The stream's file is rotated at its size limit (`ioslog.log` -> `ioslog.log.1`, xnuhost's oslog device): the
+/// rotated one goes first, as a gzip member of its own (2026-12-12, dual1: a pull 4 s after a rotation at 64 MiB had
+/// the last seconds only; the kernel's and the camera plug-in's lines of the test were all in `ioslog.log.1`).
 pub fn live_phone_script(live_path: &str, tmp_gz: &str) -> String {
     format!(
         "set -e\n\
-         [ -s {live_path} ] || {{ echo 'no non-empty live ioslog at {live_path}'; exit 3; }}\n\
+         [ -s {live_path} ] || [ -s {live_path}.1 ] || {{ echo 'no non-empty live ioslog at {live_path}'; exit 3; }}\n\
          mkdir -p {dir}\n\
          rm -f {tmp_gz}\n\
-         {BUSYBOX} gzip -1 -c {live_path} > {tmp_gz}\n\
+         for f in {live_path}.1 {live_path}; do\n\
+         if [ -s $f ]; then {BUSYBOX} gzip -1 -c $f >> {tmp_gz}; fi\n\
+         done\n\
          {BUSYBOX} stat -c %s {tmp_gz}\n",
         dir = Path::new(tmp_gz).parent().map(|p| p.display().to_string()).unwrap_or_else(|| ".".into()),
     )
@@ -241,7 +246,9 @@ mod tests {
         assert!(s.starts_with("set -e\n"));
         assert!(s.contains("[ -s /s/session/ioslog.log ] ||"));
         assert!(s.contains("mkdir -p /s/logs\n"));
-        assert!(s.contains(&format!("{BUSYBOX} gzip -1 -c /s/session/ioslog.log > /s/logs/pull-log.txt.gz\n")));
+        assert!(s.contains("[ -s /s/session/ioslog.log ] || [ -s /s/session/ioslog.log.1 ] ||"));
+        assert!(s.contains("for f in /s/session/ioslog.log.1 /s/session/ioslog.log; do\n"));
+        assert!(s.contains(&format!("if [ -s $f ]; then {BUSYBOX} gzip -1 -c $f >> /s/logs/pull-log.txt.gz; fi\n")));
         assert!(s.ends_with(&format!("{BUSYBOX} stat -c %s /s/logs/pull-log.txt.gz\n")));
     }
 

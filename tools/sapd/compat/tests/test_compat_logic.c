@@ -175,6 +175,27 @@ static void test_store_download_decisions(void)
     assert(oneios_store_should_auto_download_stdq_c(0, 1, 1, 0, 0, "STDQ") == 0);
     assert(oneios_store_should_auto_download_stdq_c(0, 1, 0, 1, 0, "STDQ") == 0);
     assert(oneios_store_should_auto_download_stdq_c(0, 1, 0, 0, 1, "STDQ") == 0);
+
+    // ONEIOS_STORE_DOWNLOAD=1 gate (strict "1" only).
+    assert(oneios_store_download_enabled_c("1") == 1);
+    assert(oneios_store_download_enabled_c("0") == 0);
+    assert(oneios_store_download_enabled_c("") == 0);
+    assert(oneios_store_download_enabled_c("true") == 0);
+    assert(oneios_store_download_enabled_c("10") == 0);
+    assert(oneios_store_download_enabled_c(NULL) == 0);
+
+    // Sync/async AMSURLProtocolHandler download path classification.
+    int is_buy = -1, is_volume = -1;
+    assert(oneios_store_classify_download_path_c("/WebObjects/MZBuy.woa/wa/buyProduct", &is_buy, &is_volume) == 1);
+    assert(is_buy == 1 && is_volume == 0);
+    assert(oneios_store_classify_download_path_c("/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct", &is_buy,
+                                                 &is_volume) == 1);
+    assert(is_buy == 0 && is_volume == 1);
+    assert(oneios_store_classify_download_path_c("/WebObjects/MZStore.woa/wa/viewSoftware", &is_buy, &is_volume) == 0);
+    assert(is_buy == 0 && is_volume == 0);
+    assert(oneios_store_classify_download_path_c(NULL, &is_buy, &is_volume) == 0);
+    assert(is_buy == 0 && is_volume == 0);
+    assert(oneios_store_classify_download_path_c("/WebObjects/MZBuy.woa/wa/buyProduct", NULL, NULL) == 1);
 }
 
 static void test_absinthe_bag_json(void)
@@ -262,6 +283,43 @@ static void test_type_matching(void)
     assert(oneios_type_matches_c("d", "f") == 0);
     assert(oneios_type_matches_c(NULL, "@") == 0);
     assert(oneios_type_matches_c("@", NULL) == 0);
+
+    /* iOS 27.2.1 AppleMediaServices Mescal + async decodeMutableData ABI tables:
+     * completion handlers arrive as `@?` blocks and must match `"@"`. */
+    {
+        const char *fairplay_session_expected[] = {"@", ":", "@", "@", "@", "@"};
+        const char *fairplay_session_actual[] = {"@", ":", "@", "@", "@", "@?"};
+        assert(oneios_type_matches_c("v", "v") == 1);
+        for (size_t i = 0; i < 6; ++i)
+            assert(oneios_type_matches_c(fairplay_session_expected[i], fairplay_session_actual[i]) == 1);
+
+        const char *decode_async_expected[] = {"@", ":", "@", "@", "@"};
+        const char *decode_async_actual[] = {"@", ":", "@", "@", "@?"};
+        for (size_t i = 0; i < 5; ++i)
+            assert(oneios_type_matches_c(decode_async_expected[i], decode_async_actual[i]) == 1);
+
+        const char *mescal_session_expected[] = {"@", ":", "@", "@", "^@"};
+        for (size_t i = 0; i < 5; ++i)
+            assert(oneios_type_matches_c(mescal_session_expected[i], mescal_session_expected[i]) == 1);
+
+        const char *mescal_fp_expected[] = {"@", ":", "@", "^@"};
+        for (size_t i = 0; i < 4; ++i)
+            assert(oneios_type_matches_c(mescal_fp_expected[i], mescal_fp_expected[i]) == 1);
+
+        /* Swift extended ObjC type encoding observed on iOS 27.2.1 (24B156) phone boot:
+         * libobjc method_getNumberOfArguments() miscounts this as 51 args; our parser must match 6 args. */
+        const char *swift_enc =
+            "v48@0:8@\"NSData\"16@\"<AMSBagProtocol>\"24@\"NSString\"32@?<v@?@\"NSData\"@\"NSError\">40";
+        assert(oneios_method_encoding_matches_c(swift_enc, "v", fairplay_session_expected, 6) == 1);
+        assert(oneios_method_encoding_matches_c(swift_enc, "@", fairplay_session_expected, 6) == 0);
+        assert(oneios_method_encoding_matches_c(swift_enc, "v", fairplay_session_expected, 5) == 0);
+
+        /* +[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:] on iOS 27.2.1 returns `@` */
+        const char *task_args[] = {"@", ":", "@"};
+        assert(oneios_method_encoding_matches_c("@24@0:8@16", "@", task_args, 3) == 1);
+        assert(oneios_method_encoding_matches_c("d24@0:8@16", "d", task_args, 3) == 1);
+        assert(oneios_method_encoding_matches_c("@24@0:8@16", "d", task_args, 3) == 0);
+    }
 }
 
 int main(void)

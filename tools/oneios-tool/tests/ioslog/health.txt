@@ -40,4 +40,10 @@ its second line: Hang detected: 1.25s (always-on hang reporting)
 2026-11-15 09:07:00.014000Z audiomxd[111] Default [com.apple.coreaudio:va_vaplug]    VirtualAudio_PlugIn.mm:2220  VA Init Status: 1
 2026-11-15 09:07:09.000000Z audiomxd[111] Error [com.apple.coreaudio:va_utils ]    VirtualAudio_PlugIn.mm:5943  EXCEPTION (std::logic_error) [mDeferredInitializationState != PlugInInitializeState::Initialized is true]: "VirtualAudio PlugIn is not initialized yet"
 2026-11-15 09:07:09.002000Z audiomxd[111] Error [com.apple.coreaudio:va_utils ]    VirtualAudio_PlugIn.mm:5943  EXCEPTION (std::logic_error) [mDeferredInitializationState != PlugInInitializeState::Initialized is true]: "VirtualAudio PlugIn is not initialized yet"
+2026-11-15 09:08:00.000000Z launchd[1] Simpledump [user/501/com.example.keyd:] Service only ran for 0 seconds. Pushing respawn out by 1 seconds.
+2026-11-15 09:08:01.000000Z launchd[1] Simpledump [user/501/com.example.keyd:] Service only ran for 0 seconds. Pushing respawn out by 1 seconds.
+2026-11-15 09:08:02.000000Z launchd[1] Simpledump [system/com.example.netd:] Service only ran for 1 second. Pushing respawn out by 9 seconds.
+2026-11-15 09:09:00.000000Z photosd[319] Default [com.apple.libsqlite3:logging] Failed to open '/var/mobile/tmp/com.example.photosd//etilqs_0123456789abcdef' for read/write access (Undefined error: 0). Attemping to open as read-only
+2026-11-15 09:09:01.000000Z photosd[319] Default [com.apple.libsqlite3:logging] Failed to open '/var/mobile/tmp/com.example.photosd//etilqs_fedcba9876543210' for read/write access (Undefined error: 0). Attemping to open as read-only
+2026-11-15 09:09:02.000000Z contactsd[249] Default [com.apple.libsqlite3:logging] Failed to open '/private/var/mobile/Library/Contacts/Contacts.sqlitedb' for read/write access (Operation not permitted). Attemping to open as read-only
 2026-11-15 09:10:00.000000Z SpringBoard[30] Default [com.apple.SpringBoard:Common] the last entry

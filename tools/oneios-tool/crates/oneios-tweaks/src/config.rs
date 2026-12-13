@@ -125,6 +125,9 @@ pub struct Group {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JetsamFloor {
     pub label: String,
+    /// the process name memorystatus knows the job by (its p_name, as `memorystatus: NAME [PID] exceeded mem limit`
+    /// prints it): hosted 0134 raises that process's limits to these floors
+    pub process: String,
     pub kinds: Vec<String>,
     pub active_soft_mb: i64,
     pub inactive_hard_mb: i64,
@@ -142,6 +145,12 @@ pub struct Daemons {
     pub groups: Vec<(String, Group)>,
     /// minimum jetsam memory limits (MiB) for Metal-using system daemons and XPC services
     pub jetsam: Vec<JetsamFloor>,
+}
+
+/// A process name hosted 0134 matches (its `oneios_jetsam_floors_parse`): 1 to 32 bytes (p_name's 2 * MAXCOMLEN) of
+/// letters, digits, `.`, `_` and `-`.
+pub fn jetsam_process_name(name: &str) -> bool {
+    (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn strs(v: Option<&toml::Value>) -> Vec<String> {
@@ -181,6 +190,7 @@ impl Daemons {
         if let Some(entries) = raw.get("jetsam").and_then(|j| j.as_array()) {
             for e in entries {
                 let label = e.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let process = e.get("process").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let source = e.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let mut kinds = strs(e.get("kinds"));
                 if kinds.is_empty() {
@@ -196,7 +206,10 @@ impl Daemons {
                         bail!(Refused(format!("daemons.toml: [[jetsam]] {label}: unknown kind {kind}")));
                     }
                 }
-                jetsam.push(JetsamFloor { label, kinds, active_soft_mb, inactive_hard_mb, source });
+                if !jetsam_process_name(&process) {
+                    bail!(Refused(format!("daemons.toml: [[jetsam]] {label}: process must be the job's process name as memorystatus prints it, 1-32 of A-Z a-z 0-9 . _ -")));
+                }
+                jetsam.push(JetsamFloor { label, process, kinds, active_soft_mb, inactive_hard_mb, source });
             }
         }
         let keep_list = strs(keep.get("labels"));
@@ -245,9 +258,13 @@ impl Daemons {
             }
         }
         let mut jetsam_seen = HashSet::new();
+        let mut process_seen = HashSet::new();
         for j in &self.jetsam {
             if !jetsam_seen.insert(&j.label) {
                 problems.push(format!("{} appears twice in [[jetsam]]", j.label));
+            }
+            if !process_seen.insert(&j.process) {
+                problems.push(format!("process {} appears twice in [[jetsam]]", j.process));
             }
         }
         if !problems.is_empty() {

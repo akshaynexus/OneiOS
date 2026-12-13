@@ -4,7 +4,8 @@
 //! The hosted kernel's speaker and microphone: build/oneios-audio/liboneiosaudio.a, built between the two kernel
 //! passes from the compile records of the first.
 //!
-//!   DroidVMVirtioSnd.c   UniXNU-droidvm's virtio-snd transport (external/UniXNU-droidvm/package), unchanged, compiled
+//!   DroidVMVirtioSnd.c   UniXNU-droidvm's virtio-snd transport (external/UniXNU-droidvm/package), staged with xnuhost's
+//!                        vendor requests (staged/audio.rs TRANSPORT, fix-mic-ring: xnuhost writes the Mic's ring), compiled
 //!                        as its iPadOS 27 board does (Mach universe, -DDROIDVM_DEVICE_DYNAMIC=1: its rings and buffers
 //!                        come from one region allocated at start): xnuhost's /arm-io/virtio-snd
 //!   DroidVMAudio.cpp     UniXNU-droidvm's two IOAudio2Devices (VirtualAudio's "Speaker" and "Mic"), staged with boot
@@ -25,6 +26,8 @@
 //! clock_delay_until's, as before 2026-11-24; default 1: time-constraint threads of the guest, no timer slop),
 //! oneios-audio-curve=0 (the speaker's volume linear over -64..0 dB, as before 2026-11-25; default 1: UniXNU-sheng's
 //! curve, -36 x (1 - step/128)^2 dB, staged/audio.rs "fix-audio-curve").
+//! oneios-audio-mic-host=0 (the Mic engine fills its ring from virtio-snd's receive queue, as before 2026-12-12; default 1:
+//! xnuhost writes the ring itself, staged/audio.rs "fix-mic-ring").
 //!
 //! The Speaker's volume (2026-11-22): a hardware volume control in its "controls" (VirtualAudio's speaker route is
 //! HardwareOnly), set by the HAL's SetControlValue, applied to each period before the transport (staged/audio.rs,
@@ -47,7 +50,10 @@
 //! DroidVMAudio.cpp, which is the upstream source with the edit list applied.
 
 use crate::gen::{self, fail, Compile, Ctx};
-use crate::staged::{audio::AUDIO, OUTPUT_LATENCY};
+use crate::staged::{
+    audio::{AUDIO, TRANSPORT},
+    OUTPUT_LATENCY,
+};
 use anyhow::Result;
 use oneios_common::json::Value;
 use std::path::{Path, PathBuf};
@@ -59,6 +65,13 @@ const REQUIRED: [&str; 4] =
 pub fn staged_text(text: String) -> Result<String> {
     gen::replace_once(text, AUDIO, |anchor| {
         format!("build-oneios-audio: DroidVMAudio.cpp no longer has exactly one `{}`", gen::first(anchor.trim(), 90))
+    })
+}
+
+/// DroidVMVirtioSnd.c with xnuhost's vendor requests (fix-mic-ring: the Mic's ring written by xnuhost).
+pub fn staged_transport(text: String) -> Result<String> {
+    gen::replace_once(text, TRANSPORT, |anchor| {
+        format!("build-oneios-audio: DroidVMVirtioSnd.c no longer has exactly one `{}`", gen::first(anchor.trim(), 90))
     })
 }
 
@@ -104,9 +117,11 @@ pub fn main() -> Result<()> {
         ["-I".to_string(), gen::s(&package)].into_iter().chain(extra.iter().map(|e| e.to_string())).collect()
     };
     let mach = ctx.record("mach")?;
+    let staged_snd = out.join("DroidVMVirtioSnd.c");
+    gen::write_text(&staged_snd, &staged_transport(gen::read_text(&transport)?)?)?;
     let transport_object = compile.object(
         &mach,
-        &transport,
+        &staged_snd,
         &out.join("DroidVMVirtioSnd.o"),
         &include(&["-DDROIDVM_DEVICE_DYNAMIC=1"]),
     )?;
@@ -132,7 +147,7 @@ pub fn main() -> Result<()> {
     }
     // The staged source in the script's place (the module comment).
     let mut list = Value::list();
-    for path in [transport, devices, package.join("DroidVMDmaRegion.h"), start, staged] {
+    for path in [transport, devices, package.join("DroidVMDmaRegion.h"), start, staged, staged_snd] {
         list.push(gen::source_entry(ctx.relative(&path).unwrap_or_else(|_| gen::s(&path)), None, &path)?);
     }
     let mut listing = Value::dict();

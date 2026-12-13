@@ -1059,17 +1059,43 @@ pub fn user_conf_install_script() -> String {
 /// Validates user `xnuhost.conf` text against the built-in switch catalog. Returns warnings; fails on errors unless
 /// `force` is true (or if the text exceeds `USER_CONF_MAX`).
 pub fn validate_user_conf(text: &str, force: bool) -> Result<Vec<String>> {
+    validate_user_conf_with(&oneios_conf::catalog::Catalog::builtin(), text, force)
+}
+
+/// [`validate_user_conf`] against `cat` (`phone conf`: this tool's catalog and the phone runtime's, [`phone_catalog`]).
+pub fn validate_user_conf_with(cat: &oneios_conf::catalog::Catalog, text: &str, force: bool) -> Result<Vec<String>> {
     if text.len() > USER_CONF_MAX {
         bail!("xnuhost.conf is {} bytes (limit: {USER_CONF_MAX} bytes)", text.len());
     }
-    let cat = oneios_conf::catalog::Catalog::builtin();
-    let parsed = oneios_conf::conf::parse(&cat, text);
+    let parsed = oneios_conf::conf::parse(cat, text);
     let warnings: Vec<String> = parsed.warnings.iter().map(|w| format!("line {}: {}", w.line, w.message)).collect();
     if !parsed.errors.is_empty() && !force {
         let errs: Vec<String> = parsed.errors.iter().map(|e| format!("  line {}: {}", e.line, e.message)).collect();
         bail!("xnuhost.conf has {} error(s) (pass --force to push anyway):\n{}", parsed.errors.len(), errs.join("\n"));
     }
     Ok(warnings)
+}
+
+/// The switch catalog `phone conf` checks a file with: this tool's own, and what only the phone's runtime knows
+/// (`STAGE/runtime/lib/switches.json`, when it has one that reads). So a key either knows is no error: a runtime
+/// newer than this binary, or a new xnuhost staged as-is beside an older catalog file. A key both know keeps this
+/// tool's rule.
+pub fn phone_catalog(adb: &Adb) -> oneios_conf::catalog::Catalog {
+    let own = oneios_conf::catalog::Catalog::builtin();
+    let Ok(r) = adb.root(&format!("cat {STAGE}/runtime/lib/switches.json 2>/dev/null\n")) else { return own };
+    if !r.ok() || r.out.trim().is_empty() {
+        return own;
+    }
+    let phone = oneios_common::json::parse(&r.out)
+        .map_err(|e| e.to_string())
+        .and_then(oneios_conf::catalog::Catalog::from_json);
+    match phone {
+        Ok(phone) => own.with_missing_from(&phone),
+        Err(e) => {
+            eprintln!("warning: the phone's runtime/lib/switches.json: {e}; this tool's catalog only");
+            own
+        }
+    }
 }
 
 fn push_user_conf_text(adb: &Adb, text: &str) -> Result<()> {
@@ -1140,7 +1166,7 @@ pub fn conf_show(adb: &Adb) -> Result<()> {
 /// `manifest.json` or `image/`.
 pub fn conf_push(adb: &Adb, file: &str, force: bool) -> Result<()> {
     let text = fs::read_to_string(file).with_context(|| file.to_string())?;
-    for w in validate_user_conf(&text, force)? {
+    for w in validate_user_conf_with(&phone_catalog(adb), &text, force)? {
         eprintln!("warning: {w}");
     }
     push_user_conf_text(adb, &text)
@@ -1152,7 +1178,7 @@ pub fn conf_edit(adb: &Adb, changes: &[oneios_conf::conf::Change]) -> Result<()>
     adb.need_root()?;
     adb.refuse_in_session()?;
     let current = read_user_conf_text(adb)?.unwrap_or_default();
-    let cat = oneios_conf::catalog::Catalog::builtin();
+    let cat = phone_catalog(adb);
     let next = oneios_conf::conf::edit(&cat, &current, changes).map_err(|e| anyhow!("{e}"))?;
     if next == current && !current.is_empty() {
         println!("{USER_CONF}: unchanged");

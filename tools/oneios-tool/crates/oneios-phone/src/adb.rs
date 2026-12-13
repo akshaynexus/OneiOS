@@ -226,12 +226,14 @@ pub fn last_lines(text: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join(" | ")
 }
 
-/// A word that goes into a script for root's shell: only what cannot be read as shell syntax.
+/// A word that goes into a script for root's shell: only what cannot be read as shell syntax. An absolute path
+/// (one leading `/`) is plain too; an empty part after it (`//`, a trailing `/`) or a `..` part is not.
 pub fn plain(word: &str, what: &str) -> Result<()> {
-    let ok = !word.is_empty()
+    let rest = word.strip_prefix('/').unwrap_or(word);
+    let ok = !rest.is_empty()
         && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/,".contains(&b))
         && !word.starts_with('-')
-        && !word.split('/').any(|part| part == ".." || part.is_empty());
+        && !rest.split('/').any(|part| part == ".." || part.is_empty());
     if !ok {
         bail!("{what} \"{word}\" has characters this tool does not put into a root shell (letters, digits and ._+-/ only)");
     }
@@ -241,6 +243,16 @@ pub fn plain(word: &str, what: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// zm139: `phone screen-record` gave plain() an absolute path and was refused for its leading `/`.
+    #[test]
+    fn plain_takes_an_absolute_path() {
+        assert!(plain("/data/local/tmp/oneios/session/screen-record.d", "dir").is_ok());
+        assert!(plain("session/screen-record.d", "dir").is_ok());
+        for bad in ["", "/", "//data", "/data//x", "/data/", "/data/../x", "-x", "/data/a b", "/data/$x"] {
+            assert!(plain(bad, "dir").is_err(), "{bad} should be refused");
+        }
+    }
 
     /// What the phone runs for the session check, byte for byte: the stand-in phone maps /proc on a host without
     /// one (macOS); the tool must not send anything else to make the stand-in pass.

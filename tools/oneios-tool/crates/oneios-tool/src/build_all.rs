@@ -100,6 +100,10 @@ struct Options {
     /// Explicitly use the legacy 624bab3 Metal bridge instead of metal2vulkan-rt.
     #[arg(long)]
     no_metal_rt: bool,
+    /// Do not build the oneios_xhmap kernel module (built only when out/xhmap/kheaders.ko, the phone's kernel
+    /// headers, is there).
+    #[arg(long)]
+    no_xhmap: bool,
 }
 
 struct Plan {
@@ -115,6 +119,8 @@ struct Plan {
     radeon: PathBuf,
     image_out: PathBuf,
     runtime_stage: PathBuf,
+    /// out/xhmap when the phone's kheaders.ko is there and --no-xhmap is not given: the xhmap lane's output.
+    xhmap: Option<PathBuf>,
 }
 
 impl Plan {
@@ -136,6 +142,7 @@ impl Plan {
             radeon: root.join("out/metal-amd"),
             image_out,
             runtime_stage,
+            xhmap: Some(root.join("out/xhmap")).filter(|dir| !options.no_xhmap && dir.join("kheaders.ko").is_file()),
             options,
         }
     }
@@ -272,6 +279,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
                 text(&plan.helpers),
             ],
         ));
+    }
+    if let Some(out) = &plan.xhmap {
+        lanes.push(Lane::new("xhmap", 1, vec!["xhmap".into(), text(out)]));
     }
     lanes
 }
@@ -916,6 +926,22 @@ mod tests {
         assert!(image.contains(&"--patch-fairplay".into()));
         assert!(image.contains(&"--pack".into()));
         assert_eq!(image.iter().filter(|arg| *arg == "--no-fetch").count(), 1);
+    }
+
+    #[test]
+    fn the_xhmap_lane_only_with_the_phone_headers() {
+        let root = std::env::temp_dir().join(format!("oneios-build-all-xhmap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let plan = Plan::new(&root, parse(&[]).unwrap());
+        assert!(plan.xhmap.is_none() && !build_lanes(&plan, 4).iter().any(|lane| lane.name == "xhmap"));
+        fs::create_dir_all(root.join("out/xhmap")).unwrap();
+        fs::write(root.join("out/xhmap/kheaders.ko"), b"").unwrap();
+        let plan = Plan::new(&root, parse(&[]).unwrap());
+        let lanes = build_lanes(&plan, 4);
+        let xhmap = lanes.iter().find(|lane| lane.name == "xhmap").unwrap();
+        assert_eq!(xhmap.args, ["xhmap".to_string(), root.join("out/xhmap").to_string_lossy().into_owned()]);
+        assert!(Plan::new(&root, parse(&["--no-xhmap"]).unwrap()).xhmap.is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

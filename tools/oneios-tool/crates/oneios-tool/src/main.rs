@@ -18,6 +18,7 @@ mod build_kit;
 mod build_package;
 mod build_progress;
 mod build_runtime;
+mod build_xhmap;
 
 #[derive(Subcommand)]
 enum BuildCommand {
@@ -94,6 +95,9 @@ enum Tool {
         #[command(subcommand)]
         command: oneios_ioslog::Command,
     },
+    /// The frames of `phone screen-record`: each one's interval, the repeats, the step of the field of view between
+    /// two frames in a region (the camera preview's by default); --mp4 FILE writes them as a video (ffmpeg)
+    ScreenFrames(oneios_phone::screenrec::FramesArgs),
     /// The phone on adb: status, sim, switch, return, stage, sums, log, pull-data, sparse-write
     Phone(oneios_phone::Cli),
     /// The OneOS fork's app: version, build, doctor, install, stage-scripts
@@ -251,6 +255,13 @@ fn main() {
                     2
                 }
             }),
+            Some("xhmap") => std::process::exit(match build_root() {
+                Ok(root) => build_xhmap::run_cli(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build xhmap: {error}");
+                    2
+                }
+            }),
             Some("helpers") => std::process::exit(match build_root() {
                 Ok(root) => build_helpers::run(&root, &args[3..]),
                 Err(error) => {
@@ -353,6 +364,13 @@ fn main() {
             Tool::Image { command } => oneios_image::main(command),
             Tool::Ioslog { command } => oneios_ioslog::main(command),
             Tool::Phone(cli) => oneios_phone::main(cli),
+            Tool::ScreenFrames(args) => match oneios_phone::screenrec::frames(&args) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("screen-frames: {e:#}");
+                    1
+                }
+            },
             Tool::App(cli) => oneios_phone::app_main(cli),
             Tool::Cycle(args) => oneios_phone::cycle::main(args),
             Tool::Remotezip { args } => oneios_image::remotezip::main(&args),

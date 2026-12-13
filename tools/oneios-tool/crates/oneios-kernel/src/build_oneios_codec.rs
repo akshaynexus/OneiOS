@@ -41,6 +41,7 @@ use crate::gen::{self, fail, Compile, Ctx};
 use crate::staged::codec::CODEC_HOST;
 use crate::staged::codec_decode::CODEC_DECODER;
 use crate::staged::codec_paravirt::CODEC_PARAVIRT;
+use crate::staged::codec_props::CODEC_PROPS;
 use crate::staged::codec_transport::CODEC_TRANSPORT;
 use anyhow::Result;
 use oneios_common::json::Value;
@@ -58,12 +59,17 @@ pub const REQUIRED: [&str; 4] = [
 pub const SESSION: [&str; 4] =
     ["_droidvm_vthost_available", "_droidvm_vthost_message", "_droidvm_media_ioctl", "_droidvm_media_mmap"];
 
-/// DroidVMVTHost.cpp with the encoder's edits (staged/codec.rs: 1 to 5) and the decoder's (staged/codec_decode.rs: 6).
+/// DroidVMVTHost.cpp with the encoder's edits (staged/codec.rs: 1 to 5 and 10 to 12), the decoder's (staged/codec_decode.rs: 6)
+/// and the encoder's properties (staged/codec_props.rs: 13).
 pub fn staged_text(text: String) -> Result<String> {
     let gone = |anchor: &str| {
         format!("build-oneios-codec: DroidVMVTHost.cpp no longer has exactly one `{}`", gen::first(anchor.trim(), 90))
     };
-    gen::replace_once(gen::replace_once(text, CODEC_HOST, gone)?, CODEC_DECODER, gone)
+    gen::replace_once(
+        gen::replace_once(gen::replace_once(text, CODEC_HOST, gone)?, CODEC_DECODER, gone)?,
+        CODEC_PROPS,
+        gone,
+    )
 }
 
 /// DroidVMVirtioMedia.c with the transport's edit (staged/codec_transport.rs: 7).
@@ -120,6 +126,8 @@ pub fn main() -> Result<()> {
     let picture = here.join("OneiOSCodecPicture.h");
     // the transport's wait policy and line (edit 7; host-tested by tests/test_wait.c)
     let wait = here.join("OneiOSCodecWait.h");
+    // the encoder's properties (edit 13; host-tested by tests/test_props.c)
+    let props = here.join("OneiOSCodecProps.h");
     gen::need_files(
         &[
             ctx.repo.join("drivers/sources.txt"),
@@ -131,6 +139,7 @@ pub fn main() -> Result<()> {
             headers[1].clone(),
             picture.clone(),
             wait.clone(),
+            props.clone(),
             ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
             ctx.records.join("osfmk/DEVELOPMENT/startup.o.json"),
         ],
@@ -194,9 +203,19 @@ pub fn main() -> Result<()> {
     }
     // The staged source last, as the audio archive lists its own (the upstream source with the edit list applied).
     let mut list = Value::list();
-    for path in
-        [transport, host, paravirt, headers[0].clone(), headers[1].clone(), picture, wait, start, staged_media, staged]
-    {
+    for path in [
+        transport,
+        host,
+        paravirt,
+        headers[0].clone(),
+        headers[1].clone(),
+        picture,
+        wait,
+        props,
+        start,
+        staged_media,
+        staged,
+    ] {
         list.push(gen::source_entry(ctx.relative(&path).unwrap_or_else(|_| gen::s(&path)), None, &path)?);
     }
     let mut listing = Value::dict();

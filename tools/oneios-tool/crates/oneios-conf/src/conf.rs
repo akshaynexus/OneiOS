@@ -101,7 +101,8 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
                 p.errors.push(Note {
                     line: n,
                     message: format!(
-                        "{key} is not a key of xnuhost.conf (ignored with a warning by xnuhost; older xnuhost refuses the file)"
+                        "{key} is not a key of xnuhost.conf (ignored with a warning by xnuhost; older xnuhost refuses the file){}",
+                        crate::catalog::stale_note().map(|s| format!("; {s}")).unwrap_or_default()
                     ),
                 });
                 p.unknown.push(key.to_string());
@@ -236,10 +237,13 @@ pub fn edit(cat: &Catalog, text: &str, changes: &[Change]) -> Result<String, Str
                 Place::Conf
             }
             Known::Key(_) => {
-                return Err(format!("{name}: not changed by `conf set` (edit the whole file: `conf write`)"))
+                return Err(format!("{name}: not changed by `conf set` (edit the whole file: `conf write`, or `phone conf push FILE` for the phone)"))
             }
             Known::Prefix | Known::None => {
-                return Err(format!("{name}: not a switch of the catalog (`oneios-tool switches`)"))
+                return Err(format!(
+                    "{name}: not a switch of the catalog (`oneios-tool switches`){}",
+                    crate::catalog::stale_note().map(|s| format!("; {s}")).unwrap_or_default()
+                ))
             }
         };
         if let Some(v) = value.as_deref().filter(|v| v.contains(['\n', '\r'])) {

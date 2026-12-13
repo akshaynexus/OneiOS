@@ -34,6 +34,14 @@
     uint32_t outputBytes = 1;
     bool tenBit = false;
     int32_t tileOpenError = 0;
+    // OneiOS (kernel gen codec, edit 13): the properties set (eset, emul) and what of them the device was given last.
+    oneios_codec_props props = {};
+    oneios_codec_asked propsGiven = {0, 0, 0, -1};
+    // OneiOS (kernel gen codec, edit 12, 2026-12-12): the worker's buffers for a coded picture (0: its length-prefixed NAL
+    // units, handleCoded; 1: its sample buffer atoms, emitEncoded), kept for the session and grown in 256 KiB steps
+    // (codedBuffer); freed by teardown.
+    uint8_t *codedScratch[2] = {};
+    uint32_t codedScratchSize[2] = {};
 // (before anchor 3)
         w.header(s->tiles ? cc("TEcd") : cc("Efds"), FlagHostRequest, s->uuid, request);   // OneiOS: TEcd, a tile session's
 // (before anchor 4)
@@ -50,9 +58,11 @@
     // OneiOS (kernel gen codec): the device's size (codedWidth x codedHeight) and samples (NV12 or P010), from the frame's
     // part of the surface.
     const uint32_t w = s->codedWidth, h = s->codedHeight, need = w * h * 3 / 2 * s->outputBytes;
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
-    IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
-    const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
+    // OneiOS (kernel gen codec, edit 11): the surface's kept kernel mapping (encoderSurface); memory and map stay null for
+    // it and are set for a one-picture mapping, which the lines after the copy complete and release as before.
+    IOMemoryDescriptor *memory = nullptr;
+    IOMemoryMap *map = nullptr;
+    const uint8_t *surface = encoderSurface(s, view, &memory, &map);
     if (surface && need <= out.length && copyArea(out.bytes, s->outputBytes, w, h, surface, view, originX, originY, areaWidth, areaHeight)) {
         // copied: counted by the samples it had and the device takes (8-bit, 10-bit as P010, 10-bit as 8-bit)
         const unsigned path = surfaceSampleBytes(view.format) == 1 ? 0 : s->outputBytes == 2 ? 1 : 2;
@@ -64,11 +74,24 @@
 // OneiOS (kernel gen codec, 2026-11-23): the pictures copied for the device: 8-bit, 10-bit as P010, 10-bit as 8-bit
 // (OneiOSCodec.c's counters line).
 extern "C" { volatile uint32_t oneios_codec_pictures[3]; }
+// OneiOS (kernel gen codec, edit 11, 2026-12-12): the encoder's surface mappings: kept for the session, pictures that
+// used a kept one, one-picture mappings (OneiOSCodec.c's pictures line); 0 in oneios_codec_keep_maps (boot argument
+// oneios-codec-keep-maps=0, read by OneiOSCodec.c) maps every picture alone, as before.
+extern "C" { volatile uint32_t oneios_codec_maps[3]; uint32_t oneios_codec_keep_maps = 1; }
+// OneiOS (kernel gen codec, edit 12, 2026-12-12): coded pictures' buffers: kept ones made or grown, ones taken for a
+// picture alone; 0 in oneios_codec_keep_coded (boot argument oneios-codec-keep-coded=0) takes every one alone, as before.
+extern "C" { volatile uint32_t oneios_codec_coded[2]; uint32_t oneios_codec_keep_coded = 1; }
+// OneiOS (kernel gen codec, edit 13, 2026-12-12): the encoder's properties (OneiOSCodecProps.h, host-tested): kept,
+// not listed or of another kind, sessions' asks given to the device; 0 in oneios_codec_props_on (boot argument
+// oneios-codec-props=0) lists UsingHardwareAcceleratedVideoEncoder alone and drops every set, as before.
+#include "OneiOSCodecProps.h"
+extern "C" { volatile uint32_t oneios_codec_props_counts[3]; uint32_t oneios_codec_props_on = 1; }
 // (before anchor 7)
 // OneiOS (kernel gen codec): the bytes a sample of a surface the encoder takes: 1 for 420v and 420f, 2 for x420 and xf20
-// (10 bits in the high bits of 16: P010's layout); 0 for any other.
+// (10 bits in the high bits of 16: P010's layout), 1 for L008 (one plane, the gain map's: coded monochrome, edit 10); 0 for
+// any other.
 uint32_t surfaceSampleBytes(uint32_t format) {
-    if (format == cc("420v") || format == cc("420f")) return 1;
+    if (format == cc("420v") || format == cc("420f") || format == cc("L008")) return 1;
     if (format == cc("x420") || format == cc("xf20")) return 2;
     return 0;
 }
@@ -83,6 +106,37 @@ bool copyArea(uint8_t *to, uint32_t toBytes, uint32_t w, uint32_t h, const uint8
                                          {view.plane[1].offset, view.plane[1].width, view.plane[1].height, view.plane[1].bytesPerRow}};
     return oneios_yuv_copy_area(to, toBytes, w, h, surface, surfaceSampleBytes(view.format), planes, originX, originY, areaWidth,
                                 areaHeight) != 0;
+}
+
+// OneiOS (kernel gen codec, edit 11, 2026-12-12): the frame's surface through its kernel mapping, made at the surface's first
+// picture and kept for the session as the decoder's are (Session::mappedSurfaces, at most 16, released by teardown; only
+// the encoder's worker calls this). Upstream wired, mapped and unmapped the whole surface for every picture: about 1000
+// kernel page maps a 1080p frame, the whole 12 MP surface for every 512x512 tile of a HEIC (zm127: 1.1-2.2 GiB of kernel
+// maps a 30 s while recording, kernel_task at 100-130 % of a vCPU, the preview's frames up to 690 ms apart). The pages
+// are wired only while the mapping is made, so a process that frees its surface never waits for the session. A surface
+// past the 16, or with oneios-codec-keep-maps=0, is mapped for its picture alone: *memory (prepared) and *map are set,
+// and the caller completes and releases them after the copy, as before.
+const uint8_t *encoderSurface(Session *s, const SurfaceView &view, IOMemoryDescriptor **memory, IOMemoryMap **map) {
+    for (unsigned i = 0; i < s->mappedCount; ++i) {
+        if (s->mappedSurfaces[i].id == view.id && s->mappedSurfaces[i].base == view.base) {
+            oneios_codec_maps[1] = oneios_codec_maps[1] + 1;
+            return s->mappedSurfaces[i].bytes;
+        }
+    }
+    IOMemoryDescriptor *m = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
+    if (!m || m->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(m); return nullptr; }
+    IOMemoryMap *mm = m->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    uint8_t *bytes = mm ? reinterpret_cast<uint8_t *>(mm->getVirtualAddress()) : nullptr;
+    if (bytes && oneios_codec_keep_maps && s->mappedCount < 16) {
+        m->complete();
+        s->mappedSurfaces[s->mappedCount++] = {view.id, view.base, m, mm, bytes};
+        oneios_codec_maps[0] = oneios_codec_maps[0] + 1;
+        return bytes;
+    }
+    oneios_codec_maps[2] = oneios_codec_maps[2] + 1;
+    *memory = m;
+    *map = mm;
+    return bytes;
 }
 
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
@@ -148,6 +202,137 @@ void tileAttributes(Session *s) {
 
 int openEncoder(Session *s, uint32_t width, uint32_t height, bool tiles, bool tenBit, bool announce);
 
+// OneiOS (kernel gen codec, edit 13): what the session's properties ask, to the open device: only what changed since
+// it was given last. VIDIOC_S_PARM (22) and VIDIOC_S_CTRL (28) of virtio-media; a struct v4l2_streamparm is 204 bytes
+// (the type, then v4l2_outputparm: capability, outputmode, timeperframe). A tile session gives none.
+void giveProperties(Session *s) {
+    enum : uint32_t { IocSParm = 22, IocSCtrl = 28, CidGopSize = 0x009909cb, CidBitrateMode = 0x009909ce, CidBitrate = 0x009909cf };
+    if (!s->open || !s->encoder || s->tiles) return;
+    oneios_codec_asked asked;
+    oneios_codec_props_asked(&s->props, &asked);
+    bool changed = false;
+    auto control = [&](uint32_t id, uint32_t value) {
+        uint32_t c[2] = {id, value};
+        const int r = ioctl(s, IocSCtrl, c, sizeof c, sizeof c);
+        if (r) failed(110, r);
+        changed = true;
+    };
+    if (asked.fps && asked.fps != s->propsGiven.fps) {
+        uint32_t parm[51] = {TypeOutputMplane, 0, 0, 1, asked.fps};
+        const int r = ioctl(s, IocSParm, parm, sizeof parm, sizeof parm);
+        if (r) failed(111, r);
+        changed = true;
+    }
+    if (asked.cbr != s->propsGiven.cbr) control(CidBitrateMode, asked.cbr ? 1 : 0);   // V4L2_MPEG_VIDEO_BITRATE_MODE_CBR, _VBR
+    if (asked.gop >= 0 && asked.gop != s->propsGiven.gop) control(CidGopSize, uint32_t(asked.gop));
+    if (asked.bitrate && asked.bitrate != s->propsGiven.bitrate) control(CidBitrate, asked.bitrate);
+    if (!changed) return;
+    s->propsGiven = asked;
+    oneios_codec_props_counts[2] = oneios_codec_props_counts[2] + 1;
+    trace("encoder session %u asks the device: %u bit/s%s, %u fps, key frames every %d (0, -1: its own)", s->v4l2, asked.bitrate,
+          asked.cbr ? " constant" : "", asked.fps, asked.gop);
+}
+
+void countProperty(int index) {
+    const int slot = index >= 0 ? 0 : 1;
+    oneios_codec_props_counts[slot] = oneios_codec_props_counts[slot] + 1;
+}
+
+// eset: one property (,key its name, ,val its value, both property lists).
+void setEncoderProperty(Session *s, const uint8_t *m, uint32_t n) {
+    Param key, value;
+    char name[96] = "";
+    oneios_plist list;
+    if (!param(m, n, cc(",key"), key) || !plistString(key.value, key.size, name, sizeof name) ||
+        !param(m, n, cc(",val"), value) || !oneios_plist_open(&list, value.value, value.size)) return;
+    countProperty(oneios_codec_prop_set(&s->props, hevcSession(s), name, &list, list.top));
+    giveProperties(s);
+}
+
+// emul: several (,pro a dictionary of them).
+void setEncoderProperties(Session *s, const uint8_t *m, uint32_t n) {
+    Param all;
+    oneios_plist list;
+    oneios_plist_value dictionary;
+    if (!param(m, n, cc(",pro"), all) || !oneios_plist_open(&list, all.value, all.size) ||
+        !oneios_plist_object(&list, list.top, &dictionary) || dictionary.kind != 'd') return;
+    for (uint32_t i = 0; i < dictionary.length; ++i) {
+        char name[96];
+        if (!oneios_plist_string(&list, oneios_plist_ref(&list, &dictionary, i), name, sizeof name)) continue;
+        countProperty(oneios_codec_prop_set(&s->props, hevcSession(s), name, &list,
+                                            oneios_plist_ref(&list, &dictionary, dictionary.length + i)));
+    }
+    giveProperties(s);
+}
+
+// ecop of a listed property: what was set, or the encoder's own. False for a name not listed (the caller answers).
+bool copyEncoderProperty(Client *c, const Header &h, const Session *s, const char *name) {
+    const bool hevc = hevcSession(s);
+    const int index = oneios_codec_prop_index(name, hevc);
+    if (index < 0) return false;
+    Plist *p = new Plist();
+    if (!p) return false;
+    uint8_t buffer[256];
+    int value = -1;
+    switch (oneios_codec_prop_table[index].kind) {
+    case 'n': value = p->integer(oneios_codec_prop_number(&s->props, index)); break;
+    case 'b': value = p->boolean(oneios_codec_prop_number(&s->props, index) != 0); break;
+    case 'e': value = p->string(oneios_codec_prop_text(&s->props, index, hevc)); break;
+    default: {
+        // DataRateLimits: the tightest pair as bytes a second, or no pair
+        int pair[2] = {-1, -1};
+        const bool limited = oneios_codec_prop_is_set(&s->props, index) && s->props.limit_bps > 0;
+        if (limited) { pair[0] = p->integer(s->props.limit_bps / 8); pair[1] = p->integer(1); }
+        value = p->array(pair, limited ? 2 : 0);
+        break;
+    }
+    }
+    Writer w(buffer, sizeof buffer);
+    w.header(h.type, FlagReply, h.uuid, h.request);
+    w.s32(cc(",err"), 0);
+    w.plist(cc(",val"), *p, value);
+    const bool sent = w.ok() && sendToGuest(c, w, buffer);
+    delete p;
+    return sent;
+}
+
+// esup of an encoder session: UsingHardwareAcceleratedVideoEncoder (read only) and OneiOSCodecProps.h's table, each
+// {PropertyType, ReadWriteStatus} (an array's has no type name). False when it was not sent (the caller answers as before).
+bool encoderSupportedProperties(Client *c, const Header &h, const Session *s) {
+    enum : uint32_t { Bytes = 2048 };
+    Plist *p = new Plist();
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(Bytes));
+    bool sent = false;
+    if (p && buffer) {
+        const bool hevc = hevcSession(s);
+        const int typeKey = p->string("PropertyType"), statusKey = p->string("ReadWriteStatus");
+        const int readWrite = p->string("ReadWrite"), readOnly = p->string("ReadOnly");
+        const int boolean = p->string("Boolean"), number = p->string("Number"), enumeration = p->string("Enumeration");
+        int names[ONEIOS_PROP_COUNT + 1], values[ONEIOS_PROP_COUNT + 1];
+        uint32_t count = 0;
+        const int keys[2] = {statusKey, typeKey};
+        const int hardware[2] = {readOnly, boolean};
+        names[count] = p->string("UsingHardwareAcceleratedVideoEncoder");
+        values[count++] = p->dict(keys, hardware, 2);
+        for (int i = 0; i < ONEIOS_PROP_COUNT; ++i) {
+            if (!oneios_codec_prop_listed(i, hevc)) continue;
+            const char kind = oneios_codec_prop_table[i].kind;
+            const int entry[2] = {readWrite, kind == 'n' ? number : kind == 'b' ? boolean : enumeration};
+            names[count] = p->string(oneios_codec_prop_table[i].name);
+            values[count++] = p->dict(keys, entry, kind == 'a' ? 1 : 2);
+        }
+        const int supported = p->dict(names, values, count);
+        Writer w(buffer, Bytes);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.plist(cc(",sup"), *p, supported);
+        sent = w.ok() && sendToGuest(c, w, buffer);
+    }
+    if (buffer) IOFree(buffer, Bytes);
+    delete p;
+    return sent;
+}
+
 bool sessionSize(uint32_t width, uint32_t height) {
     return width && height && !(width & 1) && !(height & 1) && width <= 16384 && height <= 16384;
 }
@@ -211,6 +396,9 @@ int openEncoder(Session *s, uint32_t width, uint32_t height, bool tiles, bool te
         if (!r) { s->outputBytes = f.pixelformat == cc("010P") ? 2 : 1; break; }
     }
     if (r) { failed(92, r); return -12911; }
+    // OneiOS (kernel gen codec, edit 13): the session's properties to the newly opened device, before it streams.
+    s->propsGiven = {0, 0, 0, -1};
+    giveProperties(s);
 // (before anchor 14)
     if (announce && !tiles) encoderPixelBufferAttributes(s);   // OneiOS: Epba; a tile session's TEsa went at ests
     trace("encoder session %u %ux%u%s coded %ux%u %s %c%c%c%c", s->v4l2, width, height, tiles ? " tiles" : "", s->codedWidth,
@@ -338,6 +526,13 @@ volatile uint32_t droidvm_vthost_trace_count;
 volatile uint32_t oneios_decode_frames[4], oneios_decode_dropped[4];
 volatile uint64_t oneios_decode_us_sum;
 volatile uint32_t oneios_decode_us_count, oneios_decode_us_max;
+// OneiOS (kernel gen codec, edit 14, 2026-12-13): oneios-dec-early-requeue=1 (read by OneiOSCodec.c; 0, the default: as
+// before) gives a CAPTURE buffer back as soon as its picture is in the surface; the buffers given back early and after the
+// Demt; the surfaces the decoder sessions hold looked up now, the most at once since OneiOSCodec.c's last line, the
+// lookups, and those beyond the 48 a session's table keeps.
+uint32_t oneios_decode_early_requeue = 0;
+volatile uint32_t oneios_decode_requeues[2];
+volatile uint32_t oneios_decode_surfaces[4];
 }
 // (before decoder anchor 1)
     bool replyHasSurface = false;
@@ -351,6 +546,8 @@ volatile uint32_t oneios_decode_us_count, oneios_decode_us_max;
     unsigned givenNext = 0;
     struct { uint32_t id; uint64_t base; IOMemoryDescriptor *memory; IOMemoryMap *map; uint8_t *bytes; } mappedSurfaces[16] = {};
     unsigned mappedCount = 0;
+    // OneiOS (edit 14): the surfaces this decoder session looked up (held by its IOSurface client until it closes).
+    uint32_t decodeLookups = 0;
 };
 // (before decoder anchor 2)
 // OneiOS (kernel gen codec, 2026-11-24): the decoder's codecs, in the order of the counters and of the device's bits:
@@ -462,11 +659,12 @@ void countDecoded(Session *s, int64_t frame, bool decoded) {
     if (!hostRequest(s, w, message, request) || s->replyError || !s->replyHasSurface) {
         failed(31, s->replyError);
         countDecoded(s, frame, false);   // OneiOS: counted
-        return;
+        return false;
     }
 // (before decoder anchor 6)
     if (hostRequest(s, e, message, emit)) droidvm_vthost_frames_out = droidvm_vthost_frames_out + 1;
     countDecoded(s, frame, bytesused != 0);   // OneiOS (2026-11-24): the decoder's counters
+    return early;
 }
 // (before decoder anchor 7)
         e.u32(cc(",inf"), 2);   // kVTDecodeInfo_FrameDropped
@@ -668,4 +866,136 @@ extern "C" {
     }
     s->mappedCount = 0;
     memset(s->given, 0, sizeof s->given);   // a new session's frame IDs start again
+    // OneiOS (kernel gen codec, edit 12): the encoder's kept buffers for coded pictures (the worker has stopped).
+    for (unsigned i = 0; i < 2; ++i) {
+        if (s->codedScratch[i]) IOFree(s->codedScratch[i], s->codedScratchSize[i]);
+        s->codedScratch[i] = nullptr;
+        s->codedScratchSize[i] = 0;
+    }
 }
+// (lookupSurface: edit 10)
+        // OneiOS (kernel gen codec, edit 10): a one-plane L008 surface (the HDR gain map, zm73's `lookup 68: 0 planes`)
+        // has no plane table (planes 0); its size and rows are the surface's own: width, height and bytes per row at the
+        // lock result's 0x28, 0x30 and 0x38 (IOSurfaceClientGetWidth, GetHeight and GetBytesPerRow read the client
+        // object's 0x98, 0xa0 and 0xa8, less 0x70, as format 0x48 and planes 0x58 are; 24B156's IOSurface.framework).
+        // Plane 1 stays all zero: the copy gives the picture neutral chroma (OneiOSCodecPicture.h).
+        // zm80: after three tiles of the full surface the edge tile came in a 512x512 surface of its own with a one-plane
+        // table (`lookup 69: 0 planes 1`, size 0x40000: one byte a texel, L008 by its size; that line had no format),
+        // refused as two-plane-only. Such a surface's plane 0 is the table's.
+        if (view.planes <= 1 && view.format == cc("L008")) {
+            if (view.planes == 0) view.plane[0] = {u64(0x28), u64(0x30), 0, u64(0x38)};
+            view.plane[1] = {0, 0, 0, 0};
+            good = view.id == id && view.base && view.size && view.plane[0].width && view.plane[0].height &&
+                   view.plane[0].bytesPerRow >= view.plane[0].width &&
+                   view.plane[0].offset + view.plane[0].bytesPerRow * view.plane[0].height <= view.size;
+            if (!good) failed(40, int32_t(view.planes));
+        } else {
+        good = view.id == id && view.base && view.size && view.planes == 2;
+        if (!good) failed(40, int32_t(view.planes));
+        }
+    } else {
+        failed(41, status);
+    }
+    trace("lookup %u: %#x planes %u format %c%c%c%c base %#llx size %#llx", id, status, view.planes,
+          char(view.format >> 24), char(view.format >> 16), char(view.format >> 8), char(view.format), view.base, view.size);
+// (edit 12: the coded picture's buffers)
+// OneiOS (kernel gen codec, edit 12, 2026-12-12): a buffer of at least `bytes` for a coded picture, kept in the session
+// (Session::codedScratch[slot], grown in 256 KiB steps, freed by teardown; only the encoder's worker calls this). Upstream
+// took two of a coded picture's size from IOMalloc for every picture and gave them back after it: past a page or two
+// each is kernel memory of its own, every page of it mapped and unmapped again (zm130's 1080p recording at 116 Mbit/s:
+// about 520 KiB a picture, 270 kernel page maps a picture, 852 MiB a 30 s, under the guest's TLB lock). *own is set where
+// the buffer is the caller's to free: oneios-codec-keep-coded=0 (oneios_codec_keep_coded 0) or no memory for the kept one.
+uint8_t *codedBuffer(Session *s, unsigned slot, uint32_t bytes, bool *own) {
+    *own = false;
+    if (oneios_codec_keep_coded) {
+        if (s->codedScratchSize[slot] >= bytes) return s->codedScratch[slot];
+        if (s->codedScratch[slot]) IOFree(s->codedScratch[slot], s->codedScratchSize[slot]);
+        const uint32_t size = (bytes + 0x3ffffu) & ~0x3ffffu;
+        s->codedScratch[slot] = size >= bytes ? static_cast<uint8_t *>(IOMalloc(size)) : nullptr;
+        s->codedScratchSize[slot] = s->codedScratch[slot] ? size : 0;
+        if (s->codedScratch[slot]) {
+            oneios_codec_coded[0] = oneios_codec_coded[0] + 1;
+            return s->codedScratch[slot];
+        }
+    }
+    oneios_codec_coded[1] = oneios_codec_coded[1] + 1;
+    *own = true;
+    return static_cast<uint8_t *>(IOMalloc(bytes));
+}
+
+// Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
+// (edit 12: emitEncoded's)
+    // OneiOS (kernel gen codec, edit 12): a coded picture's sample buffer in the session's kept buffer (codedBuffer, the
+    // worker's); a dropped frame's (no data, 4 KiB, answered from any thread) from IOMalloc, as before.
+    bool sbufOwn = true;
+    uint8_t *sbuf = data ? codedBuffer(s, 1, capacity, &sbufOwn) : static_cast<uint8_t *>(IOMalloc(capacity));
+    uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
+    if (!sbuf || !message) { if (sbuf && sbufOwn) IOFree(sbuf, capacity); if (message) IOFree(message, MaxGuestMessage); return; }
+// (edit 12: emitEncoded's end)
+    if (sbufOwn) IOFree(sbuf, capacity);   // OneiOS (kernel gen codec, edit 12)
+    IOFree(message, MaxGuestMessage);
+}
+// (edit 12: handleCoded's)
+    bool avccOwn = false;   // OneiOS (kernel gen codec, edit 12): the session's kept buffer (codedBuffer)
+    uint8_t *avcc = codedBuffer(s, 0, bytesused + 64, &avccOwn);
+    if (!avcc) return;
+// (edit 12: handleCoded's end)
+    if (avccOwn) IOFree(avcc, bytesused + 64);   // OneiOS (kernel gen codec, edit 12)
+}
+// (edit 13: the encoder's properties: eset and emul, esup, ecop)
+    case cc("eset"): case cc("emul"): case cc("epfr"):
+        // OneiOS (kernel gen codec, edit 13): an encoder's properties kept and given to the device.
+        if (s && s->encoder && oneios_codec_props_on) {
+            if (h.type == cc("eset")) setEncoderProperty(s, m, n);
+            else if (h.type == cc("emul")) setEncoderProperties(s, m, n);
+        }
+        replyStatus(c, h, 0);
+        break;
+    case cc("dsup"): case cc("esup"):
+        // OneiOS (kernel gen codec, edit 13): an encoder session lists the properties it takes.
+        if (h.type == cc("esup") && s && s->encoder && oneios_codec_props_on && encoderSupportedProperties(c, h, s)) break;
+        supportedProperties(c, h);
+        break;
+        if (param(m, n, cc(",key"), key)) plistString(key.value, key.size, name, sizeof name);
+        // OneiOS (kernel gen codec, edit 13): a listed property of an encoder session is answered with its value.
+        if (h.type == cc("ecop") && s && s->encoder && oneios_codec_props_on && copyEncoderProperty(c, h, s, name)) break;
+// (edit 14: the decoder's CAPTURE buffers and surfaces)
+void requeueCapture(Session *s, unsigned index);
+// OneiOS (edit 14): whether the CAPTURE buffer went back to the device here (`early`: as soon as the picture is copied).
+bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused, bool early) {
+    if (bytesused) copyFrame(s, buffer, surface);
+    // OneiOS (edit 14): the buffer is the device's again before the Demt round trip.
+    if (early) {
+        requeueCapture(s, index);
+        __atomic_fetch_add(&oneios_decode_requeues[0], 1u, __ATOMIC_RELAXED);
+    }
+        } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
+            s->capture[e.index].queued = false;
+            bool requeued = false;   // OneiOS (edit 14)
+            if (e.bytesused && !(e.flags & BufFlagError)) {
+                requeued = emitFrame(s, e.index, e.sec, e.bytesused, oneios_decode_early_requeue && !(e.flags & BufFlagLast));
+                forgetFrame(s, e.sec);
+            }
+            if (e.flags & BufFlagLast) endDrain(s);
+            if (!requeued) {
+                requeueCapture(s, e.index);
+                __atomic_fetch_add(&oneios_decode_requeues[1], 1u, __ATOMIC_RELAXED);
+            }
+        } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
+            endDrain(s);
+                if (surface && s->knownCount >= 48) __atomic_fetch_add(&oneios_decode_surfaces[3], 1u, __ATOMIC_RELAXED);
+                if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
+                // OneiOS (edit 14): one more surface the session's client holds until it closes.
+                if (surface) {
+                    s->decodeLookups++;
+                    const uint32_t now = __atomic_add_fetch(&oneios_decode_surfaces[0], 1u, __ATOMIC_RELAXED);
+                    uint32_t most = oneios_decode_surfaces[1];
+                    while (now > most && !__atomic_compare_exchange_n(&oneios_decode_surfaces[1], &most, now, false,
+                                                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                    __atomic_fetch_add(&oneios_decode_surfaces[2], 1u, __ATOMIC_RELAXED);
+                }
+        s->knownCount = 0;
+        // OneiOS (edit 14): the client's close gave its surfaces back.
+        __atomic_fetch_sub(&oneios_decode_surfaces[0], s->decodeLookups, __ATOMIC_RELAXED);
+        s->decodeLookups = 0;
+        IOLockUnlock(s->surfaceLock);

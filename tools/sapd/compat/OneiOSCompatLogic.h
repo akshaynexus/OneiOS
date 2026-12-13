@@ -221,6 +221,25 @@ static inline int oneios_store_should_auto_download_stdq_c(int is_iap, int statu
     return pricing_parameters == NULL || pricing_parameters[0] == '\0' || strcmp(pricing_parameters, "STDQ") == 0;
 }
 
+/* Opt-in download path gate (ONEIOS_STORE_DOWNLOAD=1). */
+static inline int oneios_store_download_enabled_c(const char *env)
+{
+    return env != NULL && strcmp(env, "1") == 0;
+}
+
+/* Classify whether an AMSURLProtocolHandler response path belongs to buyProduct or
+ * volumeStoreDownloadProduct (shared by the sync and async decodeMutableData hooks). */
+static inline int oneios_store_classify_download_path_c(const char *path, int *is_buy_out, int *is_volume_out)
+{
+    int is_buy = (path != NULL && strstr(path, "buyProduct") != NULL) ? 1 : 0;
+    int is_volume = (path != NULL && strstr(path, "volumeStoreDownloadProduct") != NULL) ? 1 : 0;
+    if (is_buy_out)
+        *is_buy_out = is_buy;
+    if (is_volume_out)
+        *is_volume_out = is_volume;
+    return (is_buy || is_volume) ? 1 : 0;
+}
+
 /* --- Objective-C method type encodings: "is this the ABI the hook was written for?" --- */
 
 /* BOOL: `B` (the modern bool) or `c` (char, what older frameworks declare). */
@@ -257,6 +276,143 @@ static inline int oneios_type_matches_c(const char *expected, const char *actual
     if (!strcmp(expected, "@"))
         return !strcmp(actual, "@") || !strcmp(actual, "@?");
     return !strcmp(expected, actual);
+}
+
+/* Parse the next simplified type token from an Objective-C or Swift extended method type encoding
+ * (e.g. `v48@0:8@"NSData"16@"<AMSBagProtocol>"24@"NSString"32@?<v@?@"NSData"@"NSError">40`).
+ * Apple's libobjc `method_getNumberOfArguments()` miscounts Swift extended `@"..."` / `@?<...>`
+ * encodings (reporting 51 args on iOS 27.2.1's `AMSMescalFairplaySession`), so we walk the raw
+ * encoding directly, stripping stack offsets, qualifiers, quoted class names, and block signatures. */
+static inline int oneios_next_objc_type_c(const char **cursor, char *out, size_t out_size)
+{
+    if (!cursor || !*cursor || !out || out_size < 4)
+        return 0;
+    const char *p = *cursor;
+    while (*p) {
+        if ((*p >= '0' && *p <= '9') || *p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' ||
+            *p == 'V') {
+            ++p;
+            continue;
+        }
+        break;
+    }
+    if (*p == '\0') {
+        *cursor = p;
+        return 0;
+    }
+    size_t n = 0;
+    if (*p == '^') {
+        out[n++] = *p++;
+        if (*p == '@') {
+            out[n++] = *p++;
+            if (*p == '?') {
+                out[n++] = *p++;
+                if (*p == '<') {
+                    int depth = 0;
+                    int in_quote = 0;
+                    while (*p) {
+                        if (*p == '"')
+                            in_quote = !in_quote;
+                        else if (!in_quote && *p == '<')
+                            ++depth;
+                        else if (!in_quote && *p == '>') {
+                            --depth;
+                            ++p;
+                            if (depth == 0)
+                                break;
+                            continue;
+                        }
+                        ++p;
+                    }
+                }
+            } else if (*p == '"') {
+                ++p;
+                while (*p && *p != '"')
+                    ++p;
+                if (*p == '"')
+                    ++p;
+            }
+        } else if (*p && n + 1 < out_size) {
+            out[n++] = *p++;
+        }
+    } else if (*p == '@') {
+        out[n++] = *p++;
+        if (*p == '?') {
+            out[n++] = *p++;
+            if (*p == '<') {
+                int depth = 0;
+                int in_quote = 0;
+                while (*p) {
+                    if (*p == '"')
+                        in_quote = !in_quote;
+                    else if (!in_quote && *p == '<')
+                        ++depth;
+                    else if (!in_quote && *p == '>') {
+                        --depth;
+                        ++p;
+                        if (depth == 0)
+                            break;
+                        continue;
+                    }
+                    ++p;
+                }
+            }
+        } else if (*p == '"') {
+            ++p;
+            while (*p && *p != '"')
+                ++p;
+            if (*p == '"')
+                ++p;
+        }
+    } else if (*p == '{' || *p == '(' || *p == '[') {
+        char open = *p;
+        char close = (open == '{') ? '}' : (open == '(') ? ')' : ']';
+        int depth = 0;
+        while (*p) {
+            if (n + 1 < out_size)
+                out[n++] = *p;
+            if (*p == open)
+                ++depth;
+            else if (*p == close) {
+                --depth;
+                ++p;
+                if (depth == 0)
+                    break;
+                continue;
+            }
+            ++p;
+        }
+    } else {
+        out[n++] = *p++;
+    }
+    out[n] = '\0';
+    while (*p >= '0' && *p <= '9')
+        ++p;
+    *cursor = p;
+    return 1;
+}
+
+static inline int oneios_method_encoding_matches_c(const char *encoding, const char *expectedRet,
+                                                   const char *const *expectedArgs, unsigned argCount)
+{
+    if (!encoding || !expectedRet)
+        return 0;
+    const char *p = encoding;
+    char token[32];
+    if (!oneios_next_objc_type_c(&p, token, sizeof token))
+        return 0;
+    if (!oneios_type_matches_c(expectedRet, token))
+        return 0;
+    for (unsigned i = 0; i < argCount; ++i) {
+        if (!oneios_next_objc_type_c(&p, token, sizeof token))
+            return 0;
+        if (!oneios_type_matches_c(expectedArgs[i], token))
+            return 0;
+    }
+    /* Must have no extra arguments beyond argCount. */
+    if (oneios_next_objc_type_c(&p, token, sizeof token))
+        return 0;
+    return 1;
 }
 
 #ifdef __cplusplus

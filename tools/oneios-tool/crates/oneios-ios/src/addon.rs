@@ -5,6 +5,12 @@
 //! signed arm64e `oneios/bin/oneios-init`; hosted 0121 unions those four directories over their counterparts below
 //! `/private/var/oneios`. It never carries or writes an Apple OS path. Metal (`addons/`) and camera (`camera/`) files
 //! remain independent and may share the same sidecar.
+//!
+//! The one other OneiOS file is [`JETSAM_FLOORS`], `jetsam/floors`: `daemons.toml`'s `[[jetsam]]` floors as
+//! `PROCESS ACTIVE_MB INACTIVE_MB` lines ([`jetsam_files`]), which hosted 0134 reads at the addon's install and
+//! applies whenever memorystatus sets a process's limits, so the floors reach every Data store. It is outside
+//! `oneios/` on purpose: a kernel without 0134 writes it below `/private/var/ngpu` and leaves it unused, where an
+//! unknown `oneios/` path would make 0121 refuse the whole addon (Metal included).
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeSet;
@@ -23,6 +29,11 @@ pub type AddonFile = (String, u32, Vec<u8>);
 /// The executables a service addon may place under `oneios/bin/`.
 pub const SERVICE_MANAGER: &str = "oneios/bin/oneios-init";
 pub const SERVICE_OSLOG: &str = "oneios/bin/oneios-oslog";
+
+/// The jetsam floors' place in an addon (hosted 0134), the most bytes and floors 0134 accepts.
+pub const JETSAM_FLOORS: &str = "jetsam/floors";
+pub const JETSAM_FLOORS_MAX: u64 = 4096;
+pub const JETSAM_FLOORS_COUNT: usize = 32;
 
 /// The 3 in-tree OneiOS compatibility shim dylibs packed under `addons/` (hosted 0031).
 pub const COMPAT_DYLIBS: [&str; 3] =
@@ -114,7 +125,83 @@ pub fn validate_file(name: &str, mode: u32, size: u64) -> Result<()> {
     if name.starts_with("oneios/") {
         validate_service_file(name, mode, size)?;
     }
+    if name.starts_with("jetsam/") {
+        validate_jetsam_file(name, mode, size)?;
+    }
     Ok(())
+}
+
+/// Hosted 0134's check of the `jetsam/` folder: the one floors file, mode 0644, 1 byte to 4 KiB.
+pub fn validate_jetsam_file(name: &str, mode: u32, size: u64) -> Result<()> {
+    if name != JETSAM_FLOORS {
+        bail!("{name}: the only jetsam/ file of an addon is {JETSAM_FLOORS}");
+    }
+    if mode != 0o644 || size == 0 || size > JETSAM_FLOORS_MAX {
+        bail!("{name}: the jetsam floors must be mode 0644 and 1..={JETSAM_FLOORS_MAX} bytes");
+    }
+    Ok(())
+}
+
+/// The floors in the text hosted 0134 reads (its `oneios_jetsam_floors_parse`, the same grammar): lines of
+/// `PROCESS ACTIVE_MB INACTIVE_MB` with single spaces, `#` comment lines and empty lines, at most
+/// [`JETSAM_FLOORS_COUNT`] floors, each process once, each limit 1..=1048576 MB. The kernel refuses the whole file for
+/// one wrong line, and so does this.
+pub fn parse_jetsam_floors(text: &[u8]) -> Result<Vec<(String, u32, u32)>> {
+    let text = std::str::from_utf8(text).map_err(|_| anyhow!("jetsam floors: not ASCII text"))?;
+    let mut floors: Vec<(String, u32, u32)> = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(' ').collect();
+        let limit = |s: &str| {
+            (!s.is_empty() && s.len() <= 7 && s.bytes().all(|b| b.is_ascii_digit()) && !s.starts_with('0'))
+                .then(|| s.parse::<u32>().ok())
+                .flatten()
+                .filter(|v| (1..=1 << 20).contains(v))
+        };
+        let [process, active, inactive] = fields.as_slice() else {
+            bail!("jetsam floors line {}: not PROCESS ACTIVE_MB INACTIVE_MB", index + 1);
+        };
+        let (Some(active), Some(inactive)) = (limit(active), limit(inactive)) else {
+            bail!("jetsam floors line {}: a limit is not 1..=1048576 MB", index + 1);
+        };
+        if !oneios_tweaks::config::jetsam_process_name(process) || floors.iter().any(|f| f.0 == *process) {
+            bail!("jetsam floors line {}: {process:?} is not a new process name", index + 1);
+        }
+        if floors.len() == JETSAM_FLOORS_COUNT {
+            bail!("jetsam floors: more than {JETSAM_FLOORS_COUNT}");
+        }
+        floors.push((process.to_string(), active, inactive));
+    }
+    if floors.is_empty() {
+        bail!("jetsam floors: none");
+    }
+    Ok(floors)
+}
+
+/// The floors file's bytes as well: what [`parse_jetsam_floors`] accepts.
+pub fn validate_jetsam_data(name: &str, mode: u32, data: &[u8]) -> Result<()> {
+    validate_jetsam_file(name, mode, data.len() as u64)?;
+    parse_jetsam_floors(data).with_context(|| name.to_string())?;
+    Ok(())
+}
+
+/// `ios addon --jetsam`: `daemons.toml`'s `[[jetsam]]` floors (`config`: a folder holding a `daemons.toml` that
+/// replaces the tool's own) as [`JETSAM_FLOORS`], one `PROCESS ACTIVE_MB INACTIVE_MB` line a floor, for hosted 0134.
+pub fn jetsam_files(config: Option<&Path>) -> Result<Vec<AddonFile>> {
+    let daemons = oneios_tweaks::config::daemons(config).map_err(|e| anyhow!("daemons.toml: {e}"))?;
+    if daemons.jetsam.is_empty() {
+        bail!("daemons.toml has no [[jetsam]] floors: nothing to carry");
+    }
+    let mut text =
+        String::from("# OneiOS jetsam floors (daemons.toml [[jetsam]], hosted 0134): PROCESS ACTIVE_MB INACTIVE_MB\n");
+    for f in &daemons.jetsam {
+        text += &format!("{} {} {}\n", f.process, f.active_soft_mb, f.inactive_hard_mb);
+    }
+    let data = text.into_bytes();
+    validate_jetsam_data(JETSAM_FLOORS, 0o644, &data)?;
+    Ok(vec![(JETSAM_FLOORS.into(), 0o644, data)])
 }
 
 fn pad(value: &mut Vec<u8>) {
@@ -133,6 +220,9 @@ pub fn pack(files: &[AddonFile]) -> Result<Vec<u8>> {
         validate_file(name, *mode, data.len() as u64)?;
         if name.starts_with("oneios/") {
             validate_service_data(name, *mode, data)?;
+        }
+        if name.starts_with("jetsam/") {
+            validate_jetsam_data(name, *mode, data)?;
         }
         if !names.insert(name) {
             bail!("{name}: duplicate addon path");
@@ -237,6 +327,9 @@ pub fn read(blob: &[u8]) -> Result<Vec<AddonFile>> {
         }
         if name.starts_with("oneios/") {
             validate_service_data(&name, mode, &data)?;
+        }
+        if name.starts_with("jetsam/") {
+            validate_jetsam_data(&name, mode, &data)?;
         }
         out.push((name, mode, data));
         at = at.checked_add(packed_padded).ok_or_else(|| anyhow!("addon offset overflow"))?;
@@ -779,6 +872,52 @@ mod tests {
         let service = 24 + 24 + "oneios/".len();
         bad[service..service + 5].copy_from_slice(b"bin/x");
         assert!(read(&bad).is_err(), "accepted mutated namespace: {:?}", read(&bad));
+    }
+
+    #[test]
+    fn the_jetsam_floors_are_daemons_toml_s_and_nothing_else() {
+        let files = jetsam_files(None).unwrap();
+        let [(name, mode, data)] = files.as_slice() else { panic!("one file") };
+        assert_eq!((name.as_str(), *mode), (JETSAM_FLOORS, 0o644));
+        let floors = parse_jetsam_floors(data).unwrap();
+        let daemons = oneios_tweaks::config::daemons(None).unwrap();
+        assert_eq!(floors.len(), daemons.jetsam.len());
+        assert!(floors.contains(&("cameracaptured".into(), 768, 768)), "{floors:?}");
+        assert!(floors.contains(&("iconservicesagent".into(), 128, 128)), "{floors:?}");
+        assert_eq!(read(&pack(&files).unwrap()).unwrap(), files);
+        // only the one name, mode and size
+        assert!(validate_jetsam_file("jetsam/other", 0o644, 10).is_err());
+        assert!(validate_jetsam_file(JETSAM_FLOORS, 0o755, 10).is_err());
+        assert!(validate_jetsam_file(JETSAM_FLOORS, 0o644, 0).is_err());
+        assert!(validate_jetsam_file(JETSAM_FLOORS, 0o644, JETSAM_FLOORS_MAX + 1).is_err());
+        assert!(pack(&[file("jetsam/other", data)]).is_err());
+        // the kernel's grammar (kernel/tests/host.sh runs the same cases through oneios_jetsam_floors_parse)
+        let ok = |text: &str| parse_jetsam_floors(text.as_bytes()).unwrap();
+        assert_eq!(ok("# c\n\na 1 2\nb.c-d_e 1048576 7"), [("a".into(), 1, 2), ("b.c-d_e".into(), 1 << 20, 7)]);
+        let many: String = (0..JETSAM_FLOORS_COUNT).map(|i| format!("p{i} 1 1\n")).collect();
+        assert_eq!(ok(&many).len(), JETSAM_FLOORS_COUNT);
+        for bad in [
+            "",
+            "# only a comment\n",
+            "a 1",
+            "a 1 2 3",
+            "a  1 2",
+            "a 1 2 ",
+            " a 1 2",
+            "a 0 2",
+            "a 1 1048577",
+            "a 01 2",
+            "a -1 2",
+            "a 1 x",
+            "a/b 1 2",
+            "a 1 2\na 3 4",
+            "abcdefghijklmnopqrstuvwxyz0123456 1 2",
+            "a\t1 2",
+            "a 1 2\r",
+        ] {
+            assert!(parse_jetsam_floors(bad.as_bytes()).is_err(), "accepted {bad:?}");
+        }
+        assert!(parse_jetsam_floors(format!("{many}q 1 1\n").as_bytes()).is_err());
     }
 
     #[test]

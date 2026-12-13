@@ -157,9 +157,6 @@ impl<'a> SapdBuild<'a> {
             .args([
                 "-G",
                 "Ninja",
-                "-DCMAKE_AR=/usr/bin/llvm-ar",
-                "-DCMAKE_RANLIB=/usr/bin/llvm-ranlib",
-                "-DCMAKE_INSTALL_NAME_TOOL=/usr/bin/llvm-install-name-tool",
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_SHARED_LIBS=OFF",
                 "-DUNICORN_ARCH=x86",
@@ -173,6 +170,15 @@ impl<'a> SapdBuild<'a> {
             .arg(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}"))
             .arg(format!("-DCMAKE_C_COMPILER={}", wrappers.join("clang").display()))
             .arg(format!("-DCMAKE_CXX_COMPILER={}", wrappers.join("clang++").display()));
+        // A Linux host cross-builds with LLVM's Mach-O archiver; a Mac has no
+        // /usr/bin/llvm-ar and its own (Xcode's) ar/ranlib already write Mach-O.
+        if Path::new("/usr/bin/llvm-ar").is_file() {
+            configure.args([
+                "-DCMAKE_AR=/usr/bin/llvm-ar",
+                "-DCMAKE_RANLIB=/usr/bin/llvm-ranlib",
+                "-DCMAKE_INSTALL_NAME_TOOL=/usr/bin/llvm-install-name-tool",
+            ]);
+        }
         ios.apply(&mut configure);
         checked(&mut configure, "configure Unicorn for iOS")?;
         checked(

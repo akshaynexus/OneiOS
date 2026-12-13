@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <os/log.h>
@@ -55,6 +56,9 @@ static BOOL oneios_fairplay_agent_hooked;
 /* Store hooks (ported from ios-redfin libmescal.m). */
 static IMP oneios_original_ssv_signature_with_data;
 static IMP oneios_original_ssv_sign_data_completion;
+static IMP oneios_original_mescal_fairplay_session_sign_data;
+static IMP oneios_original_mescal_session_sign_data;
+static IMP oneios_original_mescal_fairplay_sign_data;
 static IMP oneios_original_ams_data_task_signpost;
 static IMP oneios_original_ams_data_task_completion;
 static IMP oneios_original_ams_data_task;
@@ -66,8 +70,12 @@ static IMP oneios_original_reverse_push_sampling_percentage;
 static IMP oneios_original_set_reverse_push_type;
 static IMP oneios_original_reverse_push_type;
 static IMP oneios_original_store_protocol_decode;
+static IMP oneios_original_store_protocol_decode_async;
 static BOOL oneios_ssv_signature_with_data_hooked;
 static BOOL oneios_ssv_sign_data_completion_hooked;
+static BOOL oneios_mescal_fairplay_session_sign_data_hooked;
+static BOOL oneios_mescal_session_sign_data_hooked;
+static BOOL oneios_mescal_fairplay_sign_data_hooked;
 static BOOL oneios_ams_data_task_signpost_hooked;
 static BOOL oneios_ams_data_task_completion_hooked;
 static BOOL oneios_ams_data_task_hooked;
@@ -79,6 +87,7 @@ static BOOL oneios_reverse_push_sampling_percentage_hooked;
 static BOOL oneios_set_reverse_push_type_hooked;
 static BOOL oneios_reverse_push_type_hooked;
 static BOOL oneios_store_protocol_decode_hooked;
+static BOOL oneios_store_protocol_decode_async_hooked;
 static os_unfair_lock oneios_store_compat_cache_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, NSString *> *oneios_store_compat_cache;
 static char oneios_store_context_key;
@@ -273,6 +282,9 @@ static BOOL oneios_is_own_method(Class cls, Method method, SEL selector)
 static BOOL oneios_matches_signature(Method method, const char *expectedRet, const char *const *expectedArgs,
                                      unsigned argCount)
 {
+    const char *encoding = method_getTypeEncoding(method);
+    if (encoding && oneios_method_encoding_matches_c(encoding, expectedRet, expectedArgs, argCount))
+        return YES;
     if (method_getNumberOfArguments(method) != argCount)
         return NO;
     char *ret = method_copyReturnType(method);
@@ -637,8 +649,7 @@ static NSString *oneios_store_user_agent(void)
 
 static BOOL oneios_store_download_enabled(void)
 {
-    const char *env = getenv("ONEIOS_STORE_DOWNLOAD");
-    return env && strcmp(env, "1") == 0;
+    return oneios_store_download_enabled_c(getenv("ONEIOS_STORE_DOWNLOAD")) != 0;
 }
 
 static oneios_os_version_t oneios_store_device_os_version(void)
@@ -1424,6 +1435,79 @@ static void oneios_ssv_sign_data_completion(id self, SEL selector, id data,
     });
 }
 
+/* --- iOS 27.2.1 AppleMediaServices Mescal signing -> loopback sapd --- */
+static void oneios_mescal_fairplay_session_sign_data(id self, SEL selector, id data, id bag, id logKey,
+                                                     void (^completionHandler)(NSData *, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, id, id, void (^)(NSData *, NSError *))>(
+        oneios_original_mescal_fairplay_session_sign_data);
+    if (![data isKindOfClass:NSData.class] || !completionHandler) {
+        original(self, selector, data, bag, logKey, completionHandler);
+        return;
+    }
+    NSUInteger inputLength = static_cast<NSData *>(data).length;
+    oneios_sapd_sign_async(data, 20.0, ^(NSData *signature, NSError *error) {
+        if (signature.length > 0) {
+            os_log(OS_LOG_DEFAULT,
+                   "OneiOSAppleID: AMSMescalFairplaySession signData(async) %lu B -> sapd %lu B",
+                   static_cast<unsigned long>(inputLength), static_cast<unsigned long>(signature.length));
+            completionHandler(signature, nil);
+            return;
+        }
+        os_log_error(OS_LOG_DEFAULT,
+                     "OneiOSAppleID: AMSMescalFairplaySession signData(async) %lu B -> sapd unavailable "
+                     "(%{public}@), falling back to native signing",
+                     static_cast<unsigned long>(inputLength), error);
+        original(self, selector, data, bag, logKey, completionHandler);
+    });
+}
+
+static id oneios_mescal_session_sign_data(id self, SEL selector, id data, id bag, NSError *__autoreleasing *error)
+{
+    auto original =
+        reinterpret_cast<id (*)(id, SEL, id, id, NSError *__autoreleasing *)>(oneios_original_mescal_session_sign_data);
+    if (![data isKindOfClass:NSData.class])
+        return original(self, selector, data, bag, error);
+    NSUInteger inputLength = static_cast<NSData *>(data).length;
+    NSError *sapdError = nil;
+    NSData *signature = oneios_sapd_sign_sync(data, &sapdError);
+    if (signature.length > 0) {
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: AMSMescalSession signData:bag:error: %lu B -> sapd %lu B",
+               static_cast<unsigned long>(inputLength), static_cast<unsigned long>(signature.length));
+        if (error)
+            *error = nil;
+        return signature;
+    }
+    os_log_error(OS_LOG_DEFAULT,
+                 "OneiOSAppleID: AMSMescalSession signData:bag:error: %lu B -> sapd unavailable (%{public}@), "
+                 "falling back to native signing",
+                 static_cast<unsigned long>(inputLength), sapdError);
+    return original(self, selector, data, bag, error);
+}
+
+static id oneios_mescal_fairplay_sign_data(id self, SEL selector, id data, NSError *__autoreleasing *error)
+{
+    auto original =
+        reinterpret_cast<id (*)(id, SEL, id, NSError *__autoreleasing *)>(oneios_original_mescal_fairplay_sign_data);
+    if (![data isKindOfClass:NSData.class])
+        return original(self, selector, data, error);
+    NSUInteger inputLength = static_cast<NSData *>(data).length;
+    NSError *sapdError = nil;
+    NSData *signature = oneios_sapd_sign_sync(data, &sapdError);
+    if (signature.length > 0) {
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: AMSMescalFairPlay signData:error: %lu B -> sapd %lu B",
+               static_cast<unsigned long>(inputLength), static_cast<unsigned long>(signature.length));
+        if (error)
+            *error = nil;
+        return signature;
+    }
+    os_log_error(OS_LOG_DEFAULT,
+                 "OneiOSAppleID: AMSMescalFairPlay signData:error: %lu B -> sapd unavailable (%{public}@), "
+                 "falling back to native signing",
+                 static_cast<unsigned long>(inputLength), sapdError);
+    return original(self, selector, data, error);
+}
+
 /* --- One consistent store User-Agent, with the opt-in STDRDL download rewrite --- */
 static id oneios_maybe_rewrite_store_request(id request)
 {
@@ -1607,6 +1691,26 @@ static double oneios_reverse_push_sampling_percentage(id self, SEL selector, id 
     return 0.0;
 }
 
+static id oneios_reverse_push_sampling_percentage_obj(id self, SEL selector, id task)
+{
+    if (oneios_original_reverse_push_sampling_percentage) {
+        auto original = reinterpret_cast<id (*)(id, SEL, id)>(oneios_original_reverse_push_sampling_percentage);
+        id res = original(self, selector, task);
+        Class promiseCls = objc_getClass("AMSPromise");
+        if (promiseCls && res && [res isKindOfClass:promiseCls]) {
+            SEL promiseSel = sel_registerName("promiseWithResult:");
+            if ([promiseCls respondsToSelector:promiseSel]) {
+                return reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend)(promiseCls, promiseSel, @(0.0));
+            }
+        }
+        if (res && [res isKindOfClass:[NSNumber class]]) {
+            return @(0.0);
+        }
+        return res;
+    }
+    return @(0.0);
+}
+
 static void oneios_set_reverse_push_type(id self, SEL selector, long long type)
 {
     (void)type;
@@ -1634,15 +1738,8 @@ static int oneios_store_status_is_zero(NSDictionary *dictionary)
     return 0;
 }
 
-static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id taskObject,
-                                       NSError *__autoreleasing *error)
+static id oneios_store_process_decoded_response(id decoded, id mutableData, id taskObject)
 {
-    auto original = reinterpret_cast<id (*)(id, SEL, id, id, NSError *__autoreleasing *)>(
-        oneios_original_store_protocol_decode);
-    id decoded = original(self, selector, mutableData, taskObject, error);
-    if (!decoded || (error && *error != nil) || !oneios_store_download_enabled())
-        return decoded;
-
     NSURLSessionTask *task =
         [taskObject isKindOfClass:NSURLSessionTask.class] ? static_cast<NSURLSessionTask *>(taskObject) : nil;
     if (!task)
@@ -1655,10 +1752,13 @@ static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id
 
     NSString *host = response.URL.host;
     NSString *path = response.URL.path;
-    BOOL isBuyProduct = [path containsString:@"buyProduct"];
-    BOOL isVolumeDownload = [path containsString:@"volumeStoreDownloadProduct"];
-    if ((!isBuyProduct && !isVolumeDownload) || !oneios_store_host_is_itunes_c(host.UTF8String))
+    int isBuyProductFlag = 0;
+    int isVolumeDownloadFlag = 0;
+    if (!oneios_store_classify_download_path_c(path.UTF8String, &isBuyProductFlag, &isVolumeDownloadFlag) ||
+        !oneios_store_host_is_itunes_c(host.UTF8String))
         return decoded;
+    BOOL isBuyProduct = isBuyProductFlag != 0;
+    BOOL isVolumeDownload = isVolumeDownloadFlag != 0;
     NSDictionary *dictionary = static_cast<NSDictionary *>(decoded);
 
     NSURLRequest *currentRequest = task.currentRequest ?: task.originalRequest;
@@ -1793,6 +1893,33 @@ static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id
     return decoded;
 }
 
+static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id taskObject,
+                                       NSError *__autoreleasing *error)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL, id, id, NSError *__autoreleasing *)>(
+        oneios_original_store_protocol_decode);
+    id decoded = original(self, selector, mutableData, taskObject, error);
+    if (!decoded || (error && *error != nil) || !oneios_store_download_enabled())
+        return decoded;
+    return oneios_store_process_decoded_response(decoded, mutableData, taskObject);
+}
+
+static void oneios_store_protocol_decode_async(id self, SEL selector, id mutableData, id taskObject,
+                                               void (^completionHandler)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, id, void (^)(id, NSError *))>(
+        oneios_original_store_protocol_decode_async);
+    if (!completionHandler || !oneios_store_download_enabled()) {
+        original(self, selector, mutableData, taskObject, completionHandler);
+        return;
+    }
+    original(self, selector, mutableData, taskObject, ^(id decoded, NSError *decodeError) {
+        if (decoded && !decodeError && oneios_store_download_enabled())
+            decoded = oneios_store_process_decoded_response(decoded, mutableData, taskObject);
+        completionHandler(decoded, decodeError);
+    });
+}
+
 // One hook of an activator, tried whatever the others did. A selector whose ABI this build does not have must
 // not keep the remaining hooks of the same activator from being installed: iOS 27.2.1 (24B156) changed three of
 // them, and the old chain (the next hook only when the previous one succeeded) left the rest unhooked after the
@@ -1829,6 +1956,45 @@ BOOL oneios_appleid_activate_store_signing(Class ssvFairPlaySAPSession, NSError 
                     sizeof(kCompletionArgs) / sizeof(kCompletionArgs[0]),
                     reinterpret_cast<IMP>(oneios_ssv_sign_data_completion), &oneios_original_ssv_sign_data_completion,
                     &oneios_ssv_sign_data_completion_hooked, @"-[SSVFairPlaySAPSession signData:completionBlock:]");
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
+    return ok;
+}
+
+BOOL oneios_appleid_activate_mescal_signing(Class amsMescalFairplaySession, Class amsMescalSession,
+                                            Class amsMescalFairPlay, NSError **error)
+{
+    if (!amsMescalFairplaySession && !amsMescalSession && !amsMescalFairPlay)
+        return YES;
+    static const char *const kFairplaySessionArgs[] = {"@", ":", "@", "@", "@", "@"};
+    static const char *const kMescalSessionArgs[] = {"@", ":", "@", "@", "^@"};
+    static const char *const kMescalFairPlayArgs[] = {"@", ":", "@", "^@"};
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = YES;
+    NSError *first = nil;
+    if (amsMescalFairplaySession) {
+        oneios_try_hook(&ok, &first, amsMescalFairplaySession, "signData:bag:logKey:completionHandler:", "v",
+                        kFairplaySessionArgs, sizeof(kFairplaySessionArgs) / sizeof(kFairplaySessionArgs[0]),
+                        reinterpret_cast<IMP>(oneios_mescal_fairplay_session_sign_data),
+                        &oneios_original_mescal_fairplay_session_sign_data,
+                        &oneios_mescal_fairplay_session_sign_data_hooked,
+                        @"-[AMSMescalFairplaySession signData:bag:logKey:completionHandler:]");
+    }
+    if (amsMescalSession) {
+        oneios_try_hook(&ok, &first, amsMescalSession, "signData:bag:error:", "@", kMescalSessionArgs,
+                        sizeof(kMescalSessionArgs) / sizeof(kMescalSessionArgs[0]),
+                        reinterpret_cast<IMP>(oneios_mescal_session_sign_data),
+                        &oneios_original_mescal_session_sign_data, &oneios_mescal_session_sign_data_hooked,
+                        @"-[AMSMescalSession signData:bag:error:]");
+    }
+    if (amsMescalFairPlay) {
+        oneios_try_hook(&ok, &first, amsMescalFairPlay, "signData:error:", "@", kMescalFairPlayArgs,
+                        sizeof(kMescalFairPlayArgs) / sizeof(kMescalFairPlayArgs[0]),
+                        reinterpret_cast<IMP>(oneios_mescal_fairplay_sign_data),
+                        &oneios_original_mescal_fairplay_sign_data, &oneios_mescal_fairplay_sign_data_hooked,
+                        @"-[AMSMescalFairPlay signData:error:]");
+    }
     os_unfair_lock_unlock(&oneios_appleid_lock);
     if (!ok && error)
         *error = first;
@@ -1923,13 +2089,24 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
     BOOL ok = YES;
     NSError *first = nil;
     if (purchaseProtocolHandler) {
-        oneios_try_hook(&ok, &first, object_getClass(purchaseProtocolHandler),
-                        "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
-                        sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
-                        reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
-                        &oneios_original_reverse_push_sampling_percentage,
-                        &oneios_reverse_push_sampling_percentage_hooked,
-                        @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
+        Class meta = object_getClass(purchaseProtocolHandler);
+        Method m = class_getInstanceMethod(meta, sel_registerName("reversePushSamplingPercentageForTask:"));
+        const char *enc = m ? method_getTypeEncoding(m) : NULL;
+        if (enc && enc[0] == '@') {
+            oneios_try_hook(&ok, &first, meta, "reversePushSamplingPercentageForTask:", "@", kTaskArgs,
+                            sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
+                            reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage_obj),
+                            &oneios_original_reverse_push_sampling_percentage,
+                            &oneios_reverse_push_sampling_percentage_hooked,
+                            @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
+        } else {
+            oneios_try_hook(&ok, &first, meta, "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
+                            sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
+                            reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
+                            &oneios_original_reverse_push_sampling_percentage,
+                            &oneios_reverse_push_sampling_percentage_hooked,
+                            @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
+        }
     }
     if (urlRequestProperties) {
         oneios_try_hook(&ok, &first, urlRequestProperties, "setReversePushType:", "v", kSetterTypeArgs,
@@ -1955,14 +2132,23 @@ BOOL oneios_appleid_activate_store_download(Class amsURLProtocolHandler, NSError
         return YES;
     if (!amsURLProtocolHandler)
         return YES;
-    static const char *const kDecodeArgs[] = {"@", ":", "@", "@", "^@"};
+    static const char *const kDecodeSyncArgs[] = {"@", ":", "@", "@", "^@"};
+    static const char *const kDecodeAsyncArgs[] = {"@", ":", "@", "@", "@"};
     os_unfair_lock_lock(&oneios_appleid_lock);
-    BOOL ok = oneios_replace_method(amsURLProtocolHandler, "decodeMutableData:task:error:", "@", kDecodeArgs,
-                                    sizeof(kDecodeArgs) / sizeof(kDecodeArgs[0]),
-                                    reinterpret_cast<IMP>(oneios_store_protocol_decode),
-                                    &oneios_original_store_protocol_decode, &oneios_store_protocol_decode_hooked,
-                                    @"-[AMSURLProtocolHandler decodeMutableData:task:error:]", error);
+    BOOL ok = YES;
+    NSError *first = nil;
+    oneios_try_hook(&ok, &first, amsURLProtocolHandler, "decodeMutableData:task:error:", "@", kDecodeSyncArgs,
+                    sizeof(kDecodeSyncArgs) / sizeof(kDecodeSyncArgs[0]),
+                    reinterpret_cast<IMP>(oneios_store_protocol_decode), &oneios_original_store_protocol_decode,
+                    &oneios_store_protocol_decode_hooked, @"-[AMSURLProtocolHandler decodeMutableData:task:error:]");
+    oneios_try_hook(&ok, &first, amsURLProtocolHandler, "decodeMutableData:task:completionHandler:", "v",
+                    kDecodeAsyncArgs, sizeof(kDecodeAsyncArgs) / sizeof(kDecodeAsyncArgs[0]),
+                    reinterpret_cast<IMP>(oneios_store_protocol_decode_async),
+                    &oneios_original_store_protocol_decode_async, &oneios_store_protocol_decode_async_hooked,
+                    @"-[AMSURLProtocolHandler decodeMutableData:task:completionHandler:]");
     os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
     return ok;
 }
 
@@ -1988,6 +2174,9 @@ void oneios_appleid_reset_for_test(void)
     oneios_fairplay_agent_hooked = NO;
     oneios_original_ssv_signature_with_data = NULL;
     oneios_original_ssv_sign_data_completion = NULL;
+    oneios_original_mescal_fairplay_session_sign_data = NULL;
+    oneios_original_mescal_session_sign_data = NULL;
+    oneios_original_mescal_fairplay_sign_data = NULL;
     oneios_original_ams_data_task_signpost = NULL;
     oneios_original_ams_data_task_completion = NULL;
     oneios_original_ams_data_task = NULL;
@@ -1999,8 +2188,12 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_set_reverse_push_type = NULL;
     oneios_original_reverse_push_type = NULL;
     oneios_original_store_protocol_decode = NULL;
+    oneios_original_store_protocol_decode_async = NULL;
     oneios_ssv_signature_with_data_hooked = NO;
     oneios_ssv_sign_data_completion_hooked = NO;
+    oneios_mescal_fairplay_session_sign_data_hooked = NO;
+    oneios_mescal_session_sign_data_hooked = NO;
+    oneios_mescal_fairplay_sign_data_hooked = NO;
     oneios_ams_data_task_signpost_hooked = NO;
     oneios_ams_data_task_completion_hooked = NO;
     oneios_ams_data_task_hooked = NO;
@@ -2012,6 +2205,7 @@ void oneios_appleid_reset_for_test(void)
     oneios_set_reverse_push_type_hooked = NO;
     oneios_reverse_push_type_hooked = NO;
     oneios_store_protocol_decode_hooked = NO;
+    oneios_store_protocol_decode_async_hooked = NO;
     os_unfair_lock_lock(&oneios_store_compat_cache_lock);
     oneios_store_compat_cache = nil;
     os_unfair_lock_unlock(&oneios_store_compat_cache_lock);
@@ -2106,9 +2300,15 @@ static void oneios_appleid_apply(void)
             os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
         }
         if (oneios_active_roles & kOneiOSAppleIDRoleStore) {
-            /* 1. SSV FairPlay SAP signing -> loopback sapd (the Apple ID sign-in gap). */
+            /* 1. SSV FairPlay SAP signing + iOS 27.2.1 AMS Mescal signing -> loopback sapd. */
             error = nil;
             if (!oneios_appleid_activate_store_signing(objc_getClass("SSVFairPlaySAPSession"), &error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
+            error = nil;
+            Class mescalFairplaySession = objc_getClass("AMSMescalFairplaySession")
+                                              ?: objc_getClass("AppleMediaServices.AMSMescalFairplaySession");
+            if (!oneios_appleid_activate_mescal_signing(mescalFairplaySession, objc_getClass("AMSMescalSession"),
+                                                        objc_getClass("AMSMescalFairPlay"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
             /* 2. One consistent store User-Agent across MZAuth, pd.itunes, entitlements.itunes
              *    and buyProduct (X-Token/UA binding). */

@@ -183,3 +183,50 @@ extern "C" {
 // (before decoder anchor 22)
     OSSafeReleaseNULL(s->holder);
 }
+// (lookupSurface: edit 10)
+        good = view.id == id && view.base && view.size && view.planes == 2;
+        if (!good) failed(40, int32_t(view.planes));
+    } else {
+        failed(41, status);
+    }
+    trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes, view.base, view.size);
+// (edit 12: the coded picture's buffers)
+// Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
+// (edit 12: emitEncoded's)
+    uint8_t *sbuf = static_cast<uint8_t *>(IOMalloc(capacity));
+    uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
+    if (!sbuf || !message) { if (sbuf) IOFree(sbuf, capacity); if (message) IOFree(message, MaxGuestMessage); return; }
+// (edit 12: emitEncoded's end)
+    IOFree(sbuf, capacity);
+    IOFree(message, MaxGuestMessage);
+}
+// (edit 12: handleCoded's)
+    uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(bytesused + 64));
+    if (!avcc) return;
+// (edit 12: handleCoded's end)
+    IOFree(avcc, bytesused + 64);
+}
+// (edit 13: the encoder's properties: eset and emul, esup, ecop)
+    case cc("eset"): case cc("emul"): case cc("epfr"):
+        replyStatus(c, h, 0);
+        break;
+    case cc("dsup"): case cc("esup"):
+        supportedProperties(c, h);
+        break;
+        if (param(m, n, cc(",key"), key)) plistString(key.value, key.size, name, sizeof name);
+// (edit 14: the decoder's CAPTURE buffers and surfaces)
+void emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
+    if (bytesused) copyFrame(s, buffer, surface);
+        } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
+            s->capture[e.index].queued = false;
+            if (e.bytesused && !(e.flags & BufFlagError)) {
+                emitFrame(s, e.index, e.sec, e.bytesused);
+                forgetFrame(s, e.sec);
+            }
+            if (e.flags & BufFlagLast) endDrain(s);
+            requeueCapture(s, e.index);
+        } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
+            endDrain(s);
+                if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
+        s->knownCount = 0;
+        IOLockUnlock(s->surfaceLock);

@@ -22,6 +22,7 @@ extern "C" { volatile uint64_t oneios_actuator_frames; void proc_selfname(char *
     uint32_t channels() const { return isInput ? InputChannels : isActuator ? oneios_actuator_channels : OutputChannels; }
 // (before anchor 3)
         if (isActuator) oneios_haptic_actuator_running(true); else transportSet(!isInput, true);
+        if (isInput) oneiosMicHost();   // OneiOS (fix-mic-ring): the ring to xnuhost, after the stream's START
 // (before anchor 4)
         if (isActuator) oneios_haptic_actuator_running(false); else transportSet(!isInput, false);
 // (before anchor 5)
@@ -81,6 +82,14 @@ extern "C" { volatile uint64_t oneios_actuator_frames; void proc_selfname(char *
     if (device->isActuator) oneios_haptic_actuator_event(5, type, 0);   // OneiOS: a mapping
 // (before anchor 19)
 uint32_t droidvm_snd_capture(int16_t *frames, uint32_t count);
+// OneiOS (fix-mic-ring): xnuhost writes the Mic's ring (DroidVMVirtioSnd.c as staged): the lead it answered, 0 when it
+// does not; iOS's input volume (Q16) to it. oneios-audio-mic-host=0: the receive queue. The counters: OneiOSAudio.c.
+uint32_t droidvm_snd_capture_ring(const uint64_t *segments, uint32_t count, uint32_t ring_frames, uint64_t start_time,
+                                  uint32_t gain, uint32_t safety);
+void droidvm_snd_capture_gain(uint32_t gain);
+uint32_t oneios_mic_host = 1;
+volatile uint32_t oneios_mic_host_on, oneios_mic_host_lead, oneios_mic_host_refused;
+volatile uint64_t oneios_mic_periods, oneios_mic_late, oneios_mic_zero_frames;
 // OneiOS (fix-audio-latency): the speaker's ring (oneios-audio-ring) and its engine's timing (OneiOSAudio.c reports it).
 uint32_t oneios_speaker_ring = 12000;
 uint32_t oneios_speaker_safety = 480;   // OneiOS (fix-audio-crackle): 10 ms safety offset (oneios-audio-safety=)
@@ -109,6 +118,10 @@ volatile uint64_t oneios_speaker_periods, oneios_speaker_late_sum, oneios_speake
     uint32_t oneiosSetVolume(uint64_t value, IORegistryEntry *client);   // OneiOS: the speaker's volume control
     uint32_t oneiosSetMicSources(const uint32_t *ids, uint32_t count, IORegistryEntry *client);   // OneiOS: the Mic's input data sources
     uint32_t oneiosSetMicVolume(uint64_t value, IORegistryEntry *client);   // OneiOS (fix-mic-volume): the Mic's input volume
+    bool oneiosHostRing = false;   // OneiOS (fix-mic-ring): xnuhost writes this Mic's ring
+    bool oneiosRingWired = false;   // OneiOS (fix-mic-ring): the ring prepared once, for its physical segments
+    void oneiosMicHost();
+    void oneiosMicPeriod(uint64_t done, uint32_t captured);
     bool oneiosRealtimeSaid = false;
     void oneiosRealtime();                // OneiOS (fix-audio-late): the engine's thread realtime (oneios-audio-rt)
     void oneiosWait(uint64_t deadline);   // OneiOS (fix-audio-late): to the period's deadline, no timer slop
@@ -122,6 +135,55 @@ volatile uint64_t oneios_speaker_periods, oneios_speaker_late_sum, oneios_speake
     if (isInput) setNumber(e, "input safety offset", oneios_mic_safety);   // OneiOS (fix-mic-capture)
 // (before anchor 24)
 void DroidVMAudioDevice::engineMain(void *self, wait_result_t) { static_cast<DroidVMAudioDevice *>(self)->run(); }
+
+// OneiOS (fix-mic-ring): at the Mic's StartIO (its lock held, the input stream started): the ring's guest physical
+// segments to xnuhost, which then writes each recorded period at its place on the device clock (startTime). Logged
+// at the first start and when the path changes.
+void DroidVMAudioDevice::oneiosMicHost() {
+    uint64_t segments[16];
+    uint32_t n = 0, lead = 0;
+    const IOByteCount total = ring->getLength();
+    IOByteCount at = 0;
+    if (oneios_mic_host && !oneiosRingWired) oneiosRingWired = ring->prepare() == kIOReturnSuccess;
+    while (oneios_mic_host && at < total && n < 8) {
+        IOByteCount length = 0;
+        const addr64_t pa = ring->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
+        if (!pa || !length) break;
+        if (length > total - at) length = total - at;
+        segments[2 * n] = pa;
+        segments[2 * n + 1] = length;
+        n++;
+        at += length;
+    }
+    if (oneios_mic_host && n && at == total) {
+        IOLockLock(gTransportLock);
+        lead = droidvm_snd_capture_ring(segments, n, ringFrames, startTime, oneios_mic_gain, oneios_mic_safety);
+        IOLockUnlock(gTransportLock);
+    }
+    oneiosHostRing = lead != 0;
+    oneios_mic_host_on = oneiosHostRing;
+    if (lead) oneios_mic_host_lead = lead;
+    else if (oneios_mic_host) { const uint32_t r = oneios_mic_host_refused + 1; oneios_mic_host_refused = r; }
+    static int said = -1;
+    if (said == int(oneiosHostRing)) return;
+    said = int(oneiosHostRing);
+    if (lead)
+        IOLog("DroidVMAudio: mic: xnuhost writes iOS's ring itself (%u frames in %u segment(s), lead %u frames): no guest "
+              "thread in the microphone's path (fix-mic-ring, oneios-audio-mic-host=1)\n", ringFrames, n, lead);
+    else
+        IOLog("DroidVMAudio: mic: the engine fills the ring from virtio-snd's receive queue (%s)\n",
+              !oneios_mic_host ? "oneios-audio-mic-host=0" : at != total ? "the ring's pages not found" :
+              "xnuhost did not take the ring: an older runtime");
+}
+
+// OneiOS (fix-mic-ring): one Mic period passed by the engine: frames zero-filled (no period from virtio-snd), and whether
+// the engine came after the HAL could read it (the clock past its end and the input safety offset): with the receive
+// queue a gap in the recording; with xnuhost writing the ring harmless (the engine only keeps the time stamps).
+void DroidVMAudioDevice::oneiosMicPeriod(uint64_t done, uint32_t captured) {
+    oneios_mic_periods = oneios_mic_periods + 1;
+    if (captured < PeriodFrames) oneios_mic_zero_frames = oneios_mic_zero_frames + (PeriodFrames - captured);
+    if (mach_absolute_time() > startTime + absolute(done + PeriodFrames + oneios_mic_safety)) oneios_mic_late = oneios_mic_late + 1;
+}
 
 // OneiOS (fix-audio-late): the engine's thread (the caller) as a time-constraint thread of one period: period and
 // constraint 5 ms, computation 2.5 ms (XNU raises a computation under half the constraint to that). A kernel thread
@@ -284,6 +346,11 @@ uint32_t DroidVMAudioDevice::oneiosSetMicVolume(uint64_t value, IORegistryEntry 
     const bool changed = v != oneios_mic_volume;
     oneios_mic_gain = oneios_volume_gain[v];
     oneios_mic_volume = v;
+    if (oneiosHostRing) {   // OneiOS (fix-mic-ring): xnuhost applies it as it writes the ring
+        IOLockLock(gTransportLock);
+        droidvm_snd_capture_gain(oneios_mic_gain);
+        IOLockUnlock(gTransportLock);
+    }
     if (OSArray *a = oneiosMicAllControls()) {
         setProperty("controls", a);
         if (client) client->setProperty("controls", a);
@@ -319,7 +386,7 @@ uint32_t DroidVMAudioDevice::oneiosSetMicVolume(uint64_t value, IORegistryEntry 
             memcpy(wrapped + part * ch, buffer, (PeriodFrames - part) * 2 * ch);
         }
 // (before anchor 27)
-        if (at == wrapped) {   // OneiOS: back into the ring (the microphone's frames; the speaker's silence)
+        if (at == wrapped && !(isInput && oneiosHostRing)) {   // OneiOS: back into the ring (the microphone's frames; the speaker's silence)
             memcpy(buffer + first * ch, wrapped, part * 2 * ch);
             memcpy(buffer, wrapped + part * ch, (PeriodFrames - part) * 2 * ch);
         }
@@ -348,6 +415,7 @@ uint32_t DroidVMAudioDevice::oneiosSetMicVolume(uint64_t value, IORegistryEntry 
     PE_parse_boot_argn("oneios-audio-mic-safety", &oneios_mic_safety, sizeof(oneios_mic_safety));
     if (oneios_mic_safety < PeriodFrames) oneios_mic_safety = PeriodFrames;
     if (oneios_mic_safety > 4096) oneios_mic_safety = 4096;
+    PE_parse_boot_argn("oneios-audio-mic-host", &oneios_mic_host, sizeof(oneios_mic_host));   // OneiOS (fix-mic-ring)
     // OneiOS (fix-audio-late): oneios-audio-rt=0: the engines at kernel priority, their wait clock_delay_until's.
     PE_parse_boot_argn("oneios-audio-rt", &oneios_audio_rt, sizeof(oneios_audio_rt));
     // OneiOS (fix-audio-curve): oneios-audio-curve=0: the volume linear over -64..0 dB, as before 2026-11-25.
@@ -532,8 +600,11 @@ void oneiosMicGain(int16_t *s, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);
 }
 // (before anchor 34)
-            const uint32_t captured = droidvm_snd_capture(at, PeriodFrames);
-            oneiosMicGain(at, captured * ch);   // OneiOS (fix-mic-volume): iOS's input volume
+            // OneiOS (fix-mic-ring): with xnuhost writing the ring the period is in place already (gain applied there):
+            // nothing taken, nothing zeroed
+            const uint32_t captured = oneiosHostRing ? uint32_t(PeriodFrames) : droidvm_snd_capture(at, PeriodFrames);
+            if (!oneiosHostRing) oneiosMicGain(at, captured * ch);   // OneiOS (fix-mic-volume): iOS's input volume
+            oneiosMicPeriod(done, captured);
 // (before anchor 35)
     // OneiOS: the speaker's volume; the Mic's input data sources ('dsrc'/'ssrc') and its input volume
     if (OSArray *a = isInput ? oneiosMicAllControls() : oneiosControls(speakerEngine())) { e->setProperty("controls", a); a->release(); }

@@ -8,6 +8,7 @@ pub mod codesign;
 pub mod diff;
 pub mod macho;
 pub mod metal;
+pub mod prep_ipa;
 pub mod sign;
 pub mod tbd;
 pub mod tbds;
@@ -128,8 +129,23 @@ pub enum Command {
         #[arg(long)]
         source: PathBuf,
     },
+    /// Inspect, strip optional encrypted plugins from, and ad-hoc sign a decrypted .ipa for OneiOS
+    PrepIpa {
+        /// Path to a local decrypted .ipa archive
+        ipa: PathBuf,
+        /// Output directory for the prepared .ipa, .cdhashes, and .json report
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Remove optional PlugIns/*.appex extensions whose Mach-O still has cryptid != 0
+        #[arg(long)]
+        strip_encrypted_plugins: bool,
+        /// Skip ad-hoc re-signing with ldid (inspect and repack only)
+        #[arg(long)]
+        no_sign: bool,
+    },
     /// The boot addon (the kernel.kc.gpuaddon sidecar, NGPUADD2) with the Metal plug-in (addons/, hosted 0031), the
-    /// capture plug-in (camera/, hosted 0090), OneiOS services (oneios/, hosted 0121), or a composition of them, and
+    /// capture plug-in (camera/, hosted 0090), OneiOS services (oneios/, hosted 0121), the jetsam floors (jetsam/,
+    /// hosted 0134), or a composition of them, and
     /// OUTPUT.cdhashes (its Mach-O files' CDHashes, for the image's owner-trust.json; `phone addon OUTPUT` stages both)
     Addon {
         output: PathBuf,
@@ -156,6 +172,10 @@ pub enum Command {
         /// a TREE/oneios service addon layout: services.d, enabled, sapd payload and optional bin/oneios-init (0121)
         #[arg(long, value_name = "DIR")]
         service_tree: Option<PathBuf>,
+        /// daemons.toml's [[jetsam]] floors as jetsam/floors (PROCESS ACTIVE_MB INACTIVE_MB lines): hosted 0134 raises
+        /// those processes' memorystatus limits to them on every Data store
+        #[arg(long)]
+        jetsam: bool,
     },
 }
 
@@ -210,18 +230,24 @@ fn run(command: Command) -> anyhow::Result<i32> {
             metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0)
         }
         Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
+        Command::Addon { output, metal, camera, gl, compat, merge, replace, service_tree, jetsam } => {
+            metal::addon_with(
+                &output,
+                metal.as_deref(),
+                camera.as_deref(),
+                gl.as_deref(),
+                compat.as_deref(),
+                merge.as_deref(),
+                replace,
+                service_tree.as_deref(),
+                jetsam,
+            )
+            .map(|()| 0)
+        }
         Command::CheckReleaseAddons { stage, source } => addon::check_release(&stage, &source).map(|()| 0),
-        Command::Addon { output, metal, camera, gl, compat, merge, replace, service_tree } => metal::addon_with(
-            &output,
-            metal.as_deref(),
-            camera.as_deref(),
-            gl.as_deref(),
-            compat.as_deref(),
-            merge.as_deref(),
-            replace,
-            service_tree.as_deref(),
-        )
-        .map(|()| 0),
+        Command::PrepIpa { ipa, out, strip_encrypted_plugins, no_sign } => {
+            prep_ipa::run(&prep_ipa::Options { ipa, out, strip_encrypted_plugins, no_sign })
+        }
     }
 }
 
@@ -233,6 +259,7 @@ pub fn main(command: Command) -> i32 {
         Command::Tbds { .. } => "tbds",
         Command::TbdDiff { .. } => "tbd-diff",
         Command::CheckReleaseAddons { .. } => "check-release-addons",
+        Command::PrepIpa { .. } => "prep-ipa",
         Command::MetalStageEdit { .. }
         | Command::MetalRecord { .. }
         | Command::BundleRecord { .. }

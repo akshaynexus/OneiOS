@@ -305,6 +305,8 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             None,
             false,
             None,
+            // the jetsam floors of daemons.toml for an existing Data store (hosted 0134; an older kernel leaves it unused)
+            true,
         )?;
     }
     Ok(())
@@ -595,8 +597,12 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
         "OneiOSCaptureDevice.c",
         "oneios_camera_formats.c",
         "oneios_camera_pool.c",
+        "oneios_camera_lanes.c",
         "oneios_camera_scale.c",
         "oneios_camera_reader.c",
+        "oneios_camera_m2m.c",
+        "oneios_camera_m2m_objc.c",
+        "OneiOSInference.c",
     ];
     job::step("camera compile");
     let progress = job::Progress::new("camera compile", "objects", files.len() as u64);
@@ -669,8 +675,39 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
     if !line.contains(&format!("{expected_arch} pages=4096")) {
         return Err(format!("camera plugin is not {expected_arch} with 4 KiB signature pages: {line}").into());
     }
-    fs::write(out.join("cdhashes.txt"), format!("{line}\n"))?;
     println!("{line}");
+
+    // audiomxd's AVGestalt shim (docs/hardware.md 7, "The webcam key in audiomxd"): VirtualAudio's webcam key NO with a
+    // camera-model= in AVGestalt's table. Linked against AVFoundation as VirtualAudio is, so its __interpose tuple names
+    // the AVGestaltGetBoolAnswer VirtualAudio binds; packed under addons/ beside the plug-in (metal::camera_files).
+    job::step("camera avgestalt shim");
+    let shim = out.join(metal::AVGESTALT_SHIM);
+    let mut cc = Command::new(root.join("scripts/ios/ios-clang"));
+    cc.current_dir(root).arg("-target").arg(&ios.target);
+    ios.apply(&mut cc);
+    // -not_for_dyld_shared_cache: the linker refuses interposing tuples in a dylib it takes as cache-eligible
+    cc.args(["-O2", "-Wall", "-Wextra", "-Werror", "-dynamiclib", "-Wl,-not_for_dyld_shared_cache", "-install_name"])
+        .arg(format!("/System/Library/Extensions/{}", metal::AVGESTALT_SHIM))
+        .arg(source.join("OneiOSAVGestalt.c"));
+    for framework in ["CoreFoundation", "AVFoundation"] {
+        cc.args(["-framework", framework]);
+    }
+    checked(cc.arg("-o").arg(&shim), "avgestalt shim compiler")?;
+    let data = fs::read(&shim)?;
+    let macho = MachO::parse(&data)?;
+    if macho.arch() != expected_arch {
+        return Err(format!("avgestalt shim compiler did not produce an {expected_arch} dylib").into());
+    }
+    if !macho.symbols()?.iter().any(|symbol| symbol.name == "_AVGestaltGetBoolAnswer" && symbol.is_undefined()) {
+        return Err("avgestalt shim does not bind AVGestaltGetBoolAnswer (nothing for its __interpose to name)".into());
+    }
+    let path = shim.to_str().ok_or("avgestalt shim path is not valid UTF-8")?;
+    let shim_line = sign::sign(path, "com.oneios.avgestalt", None, &allocator)?.line();
+    if !shim_line.contains(&format!("{expected_arch} pages=4096")) {
+        return Err(format!("avgestalt shim is not {expected_arch} with 4 KiB signature pages: {shim_line}").into());
+    }
+    println!("{shim_line}");
+    fs::write(out.join("cdhashes.txt"), format!("{line}\n{shim_line}\n"))?;
     metal::addon(&out.join("H9ISP.gpuaddon"), None, Some(&out), None)?;
     println!("built {}", plugin.display());
     Ok(())

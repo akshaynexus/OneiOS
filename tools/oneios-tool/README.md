@@ -2,7 +2,9 @@
 
 `oneios-tool build all --profile 24B156` runs the complete fetch, kernel, guest, helper, runtime-package, SAPD-kit
 and image flow with shared caches and full available-CPU parallelism. `oneios-tool build --help` also lists every
-standalone fetch, kernel, runtime, guest, image, package, helper and kit builder.
+standalone fetch, kernel, runtime, guest, image, package, helper and kit builder, and `build xhmap` (the S25 Ultra's
+oneios_xhmap kernel module against the phone's own headers; runtime/xhmap/README.md; in `build all` when
+`out/xhmap/kheaders.ko` is there, `--no-xhmap` leaves it out).
 `build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
 The guest builder uses
@@ -955,7 +957,7 @@ oneios-tool ios macho-check [--tbd DIR | --sdk] [--local DYLIB]... [--arch A] FI
 oneios-tool ios tbds [--cache DIR] [--image systemos.img] [--out DIR] [NAME...]   # the guest's .tbd stubs (out/ios27-tbd; an arm64 cache, iOS 16.5's, gives arm64-ios stubs)
 oneios-tool ios tbd-diff [--a-listed] [--show N] A B                            # two stub trees, by what the linker reads
 oneios-tool ios codesign ARGS...                         # `codesign` for the Metal build's scripts (shim/codesign runs it)
-oneios-tool ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]   # userland/metal/build.sh stage: the staged copy's changes (since 2026-11-23 also: m2v-spare-command-pools.patch and m2v-idle-memory.patch in the bridge's list; since 2026-11-25 the shader fixes 90101, 90102 and their switch 90110 after them, on unless oneios-m2v-shader-fix=0 (since 2026-11-25), then m2v-compile-deadline.patch; turnip-idle-bo-cache.patch and turnip-submit-split.patch in the Mesa list; the camera edits of the frontend (since 2026-11-25 also NativeMetal 3c46b5e: the rebuilt compute function kept until the reflection is read); the command pool and GPU memory rows' calls in the plug-in; with --rt, METAL_RUNTIME=rt: the plug-in script links userland/metal/rt's bridge and does not build the old one)
+oneios-tool ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]   # userland/metal/build.sh stage: the staged copy's changes (since 2026-11-23 also: m2v-spare-command-pools.patch and m2v-idle-memory.patch in the bridge's list; since 2026-11-25 the shader fixes 90101, 90102 and their switch 90110 after them, on unless oneios-m2v-shader-fix=0 (since 2026-11-25), then m2v-compile-deadline.patch; turnip-idle-bo-cache.patch and turnip-submit-split.patch in the Mesa list; the camera edits of the frontend (since 2026-11-25 also NativeMetal 3c46b5e: the rebuilt compute function kept until the reflection is read; since 2026-12-09 the capture edits: functionConstantsDictionary, MTLResidencySet, the specialized-function refusals said in the log); the command pool and GPU memory rows' calls in the plug-in; with --rt, METAL_RUNTIME=rt: the plug-in script links userland/metal/rt's bridge and does not build the old one; since 2026-12-13 (ig7, ig8: thread_info, not the thread clock) a slow library make adds `native-metal: library make ...`: its read, make, thread CPU and task faults, docs/gpu.md 5.26; since 2026-12-13 (lib1) a make first asks the bridge for the library made before in the process from the same bytes, and the line ends with the cache's counts, oneios-library-cache=0 off, docs/gpu.md 5.27; lib2: a file's first make parsed from its mapping (oneios-library-map=0 off), the line's functions asked of made and makes mapped or copied, docs/gpu.md 5.28)
 oneios-tool ios metal-record ROOT BUNDLE RECORD HOOKS TARGET   # build.sh finish: NativeAdrenoMetal.build.json
 oneios-tool ios bundle-record ROOT BUNDLE RECORD TARGET [NAME[=COMMIT]...]   # package.sh 3c: an A56 bundle's build record (CDHashes, pins)
 oneios-tool image a56-gpu-place --stage STAGE --out DIR   # the app at Update the kernel: an iOS 16.5 set's kernel.kc.gpuaddon, owner-trust.json, manifest.json
@@ -998,8 +1000,10 @@ oneios-tool image sapd-place --stage STAGE --out DIR --kit KITDIR
 oneios-tool ios gpuaddon BUNDLE OUTPUT [--gl GLBUNDLE]   # build.sh addon: the kernel.kc.gpuaddon sidecar (NGPUADD2); addons/NativeAdrenoMetal.bundle, or addons/OneiOSRadeonMetal.bundle for a folder of that name (the A56, userland/metal-amd); --gl: the A56's OneiOSRadeonGL.bundle beside it (userland/metal-amd/gl)
 oneios-tool ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--gl GLBUNDLE] [--compat DIR]   # the boot addon with the Metal and/or the capture plug-in, the A56's OpenGL ES, and/or the signed compatibility companions (`build guest compat`), plus OUTPUT.cdhashes (hosted 0031, 0090)
 oneios-tool ios addon OUTPUT --merge STAGED.gpuaddon --camera DIR --replace   # rebuild one component of a staged addon: the files given replace the same paths (--camera: all of camera/), the rest (Metal, compat shims, sapd, inject dylibs, services) is kept; without --replace a duplicate path is refused (2026-12-06)
+oneios-tool ios addon OUTPUT --merge STAGED.gpuaddon --jetsam   # add daemons.toml's [[jetsam]] floors as jetsam/floors: lines `PROCESS ACTIVE_MB INACTIVE_MB` (single spaces, `#` comments, PROCESS the name memorystatus prints, 1-32 of A-Z a-z 0-9 . _ -, each once; limits 1-1048576 MB; at most 32 floors, 4 KiB, mode 0644), checked before packing and reading with the kernel's grammar. A hosted 0134 kernel raises those processes' limits at spawn on any Data store (launchd 3298.42.1 ignores the seed's Supplemental overlay outside extended research mode). `build guest`'s kernel.kc.gpuaddon and `build metal`'s NativeAdrenoMetal.gpuaddon always carry it (2026-12-10)
 # Local SAPD preflight rejects incomplete kits; public release validation does not install SAPD.
 oneios-tool ios check-release-addons STAGE --source REPO  # read-only archive, CDHash and kernel provenance verification
+oneios-tool ios prep-ipa FILE.ipa --out DIR [--strip-encrypted-plugins] [--no-sign]  # inspect a decrypted .ipa (verify cryptid=0, optionally strip encrypted PlugIns/Extensions .appex), drop UISupportedDevices from every Info.plist, ad-hoc sign every Mach-O with ldid -Cadhoc -Hsha256 preserving entitlements and the signing identifier (bundle executables sign as their CFBundleIdentifier), write prepared .ipa, .cdhashes and .json report
 oneios-tool build guest compat [--out DIR]   # compile and sign the four in-tree compatibility companions (Apple ID, activation, location, and the FairPlay fallback) into DIR (default: `out/compat`) with `ios sign` (fallback `ldid -S`) and verify each arm64e Mach-O + CDHash
 ```
 
@@ -1012,7 +1016,7 @@ oneios-tool build guest compat [--out DIR]   # compile and sign the four in-tree
 | `metal-stage-edit` | build.sh `stage`'s inline Python | nothing | on copies of the pinned Droid-VM-UniXNU and NativeMetal trees, with and without the clang-23 warning: the same staged tree (`diff -r`) and the same lines; a hooks file of another revision is refused with the same message |
 | `metal-record` | build.sh `finish`'s inline Python | scripts/ios/env.sh's variables | the same record and lines on the bundle in `out/userland`, but for its `check` text (`ios macho-check`) |
 | `gpuaddon` | build.sh `addon`'s inline Python | nothing | the same sidecar byte for byte (12,286,344 bytes, 5 files: flate2's zlib-rs writes zlib's level 9 stream). Since 2026-11-24 a bundle folder named `OneiOSRadeonMetal.bundle` (the Galaxy A56's plug-in, `userland/metal-amd`) keeps its name: `addons/OneiOSRadeonMetal.bundle/...` and `addons/OneiOSRadeonMetal.publish`; any other folder is `NativeAdrenoMetal` as before (unit test `the_a56_bundle_keeps_its_name_in_the_sidecar`). Since 2026-11-25 `--gl OneiOSRadeonGL.bundle` (also `ios addon --gl`) adds the A56's OpenGL ES after it: `addons/OneiOSRadeonGL.bundle/...`, no marker; a GL bundle given as the Metal one, or another folder as `--gl`, is refused (unit test `the_a56_gl_bundle_goes_beside_the_metal_plugin`) |
-| `addon` | nothing (new, 2026-11-23) | `image tweaks cdhash`'s Mach-O reader (oneios-tweaks) | new: its Metal part is `gpuaddon`'s byte for byte (unit test); the capture plug-in goes to `camera/MediaCapture/H9ISP.mediacapture`, which hosted 0090 mounts; `--compat DIR` (since 2026-12-07) packs the required three signed compatibility companions and the FairPlay fallback when available from `build guest compat` (`addons/liboneios-{appleid,activation,location}.dylib`, mode `0755`, each verified signed via `oneios-tweaks::macho::describe`, refusing missing or unsigned files); `OUTPUT.cdhashes` has one `CDHASH NAME` line for each Mach-O file in it, for `phone addon` and release `kernel/gpuaddon.cdhashes`. `userland/camera/build.sh` makes `H9ISP.gpuaddon` with it |
+| `addon` | nothing (new, 2026-11-23) | `image tweaks cdhash`'s Mach-O reader (oneios-tweaks) | new: its Metal part is `gpuaddon`'s byte for byte (unit test); the capture plug-in goes to `camera/MediaCapture/H9ISP.mediacapture`, which hosted 0090 mounts, and (since 2026-12-10) a `--camera DIR` holding `liboneios-avgestalt.dylib` (`build guest camera`'s audiomxd shim, hosted 0135) adds it as `addons/liboneios-avgestalt.dylib` (`0755`, refused unsigned; absent: nothing); `--compat DIR` (since 2026-12-07) packs the required three signed compatibility companions and the FairPlay fallback when available from `build guest compat` (`addons/liboneios-{appleid,activation,location}.dylib`, mode `0755`, each verified signed via `oneios-tweaks::macho::describe`, refusing missing or unsigned files); `OUTPUT.cdhashes` has one `CDHASH NAME` line for each Mach-O file in it, for `phone addon` and release `kernel/gpuaddon.cdhashes`. `userland/camera/build.sh` makes `H9ISP.gpuaddon` with it |
 
 `tbds` writes TBD v4 as the 24A446 stubs were laid out (one item per line); weak definitions and thread-local
 variables in their own lists (the `ipsw` stubs had them in `symbols`), an Objective-C class in `objc-classes` when
@@ -1157,12 +1161,14 @@ oneios-tool ioslog health                                  # on the phone itself
 Its output for the tests' log (`tests/ioslog/health.txt`, **written by hand, not a session**):
 
 ```
-tests/ioslog/health.txt: the entries of a text file (ioslog show's), 42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)
+tests/ioslog/health.txt: the entries of a text file (ioslog show's), 48 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)
 hangs              8  109.7 s in all, longest 61.27 s (Preferences), 5 over 1 s; Preferences 4 (64.9 s, longest 61.27 s, 2 over 1 s), SpringBoard 2 (40.1 s, longest 39.34 s, 1 over 1 s), MobileSafari 2 (4.8 s, longest 3.50 s, 2 over 1 s)
 watchdog           5  chronod 3, SpringBoard 1, backboardd 1; named: com.example.clock.widget 2, com.example.weather.widget 2
 xpc-timeouts       4  SpringBoard 3, Preferences 1; services: com.example.photos.service 2, com.example.settings.service 1
 jetsam             4  MobileSafari 2, Preferences 1, nfcd 1
 crashes            3  chronod 2, Preferences 1
+respawns           3  com.example.keyd 2, com.example.netd 1
+sqlite-open        3  errno 0 2, other 1; photosd 2, contactsd 1; folders: /var/mobile/tmp/com.example.photosd// 2, /private/var/mobile/Library/Contacts/ 1
 stuck-idle         3  profiled 2, coreauthd 1
 encode-fail        3  chronod 2, SpringBoard 1; errors: kCMBaseObjectError_UnsupportedOperation [-12782] 2, -16993 1
 audio              6  started 0, webcam 1, failed at 1, failed 1, status 1, not ready 2; audiomxd 6; failures: RoutingSettings_N71.cpp:1196 1, webcamRecordingDSPList && "Need valid DSPConfig for webcam recording" 1
@@ -1210,8 +1216,10 @@ The kinds are one table, `KINDS` in `crates/oneios-ioslog/src/health.rs`:
 | `hangs` | `Hang detected: N s` (HangTracer, `[com.apple.hangtracer:]`; `0.52s` and `0.52 s`) | the process that logged the line: the one that hung | total seconds, the longest and who, how many over 1 s (1.00 s is not over) |
 | `watchdog` | `RBSProcessExitStatus\| domain:watchdog` (`exit status`), `Extension process termination watchdogged` (`extension`), `watchdog fired` in any case (`fired`) | the process that logged the line | `named:` RunningBoard's name of the process at the line's start (`[xpcservice<NAME(...)>:PID]`), else the first reverse-DNS name in the line |
 | `xpc-timeouts` | `Initial XPC call to server timed out` (`initial call`), `Default XPC timeout` (`default`), `XPC timeout` (`timeout`) | the process that logged the line: the client | `services:` the first reverse-DNS name in the line |
-| `jetsam` | `memorystatus: killing_idle_process` (`idle exit`: a clean daemon ended while idle), `memorystatus: killing` (`kill`: every other reason) | the process the line names (`pid N [NAME]`, `process N [NAME]`) | |
+| `jetsam` | `memorystatus: killing_idle_process pid N [NAME] (long-idle-exit ` (`long-idle exit`: the reaper's kill of a process idle longer than its minimum age, below the reaper threshold; XNU's `memorystatus_reaper_*` boot-args, 2026-12-11), `memorystatus: killing_idle_process` (`idle exit`: a clean daemon ended while idle), `memorystatus: killing` (`kill`: every other reason) | the process the line names (`pid N [NAME]`, `process N [NAME]`) | |
 | `crashes` | the kernel's `NAME[PID] Corpse allowed N of 5` (`corpse`), `NAME[PID] Corpse failure, too many` (`too many corpses`) | the process the line names | |
+| `respawns` | launchd's `Service only ran for N seconds. Pushing respawn out` (`throttled`: a job that exited at once and is started again, about once a second; 2026-12-12) | the job the line names (`[user/501/NAME:]`, `[system/NAME:]`) | a respawn storm costs an exec of xpcproxy and of the job each time (about 0.2 s of a vCPU here), counted as `kernel_task` in `oneios-cpu`: zm187 `com.apple.lskdd 513` in 10 min (exit(92) after the FairPlay bridge's selectors 6 and 18, kernel_task 15-19% at idle), audio-1827 2279 |
+| `sqlite-open` | libsqlite3's `Failed to open 'PATH' for read/write access (Undefined error: 0)` (`errno 0`), any other `Failed to open 'PATH' for read/write access` (`other`) (2026-12-12) | the process that logged the line | `folders:` the files' folders; the line gives each text's count. `errno 0` under `/var/mobile/tmp/com.apple.assetsd//` is the precursor of assetsd's SIGTRAP crash loop with `oneios-container-fix=1` (0129): zm187 384, zm186 160, audio-1827 608, 0 in zm180-zm184 |
 | `stuck-idle` | `timed out stuck process` (`memorystatus_perform_idle_demotion() timed out stuck process PID [NAME], moving to idle band`) | the process the line names | |
 | `encode-fail` | `CMPhotoCompressionSessionAddImage ... err =` | the process that logged the line | `errors:` what follows `err =`: a name of up to three words with its number (`kCMBaseObjectError_UnsupportedOperation [-12782]`, `unknown error [-12900]`), else one word (`-16993`). Until 2026-11-22 a name of more words was cut to its first (`unknown`) |
 | `audio` | VirtualAudio's start in audiomxd (2026-11-23: no sound, volume or haptics in the v0.1.16 boot): `Ending Deferred Initialization` (`started`; 0: VirtualAudio never started), `Creating subport config for webcam recording` (`webcam`: made only when AVFCapture's AVGestalt answers its webcam key, `docs/hardware.md` 7), `FILE:LINE  PRECONDITION FAILURE` (`failed at`), `Precondition failure: TEXT` (`failed`), `VA Init Status: N` with N not 0 (`status`), `VirtualAudio PlugIn is not initialized yet` (`not ready`: each call refused after a failed start) | the process that logged the line (audiomxd) | `failures:` the file and line of a failed precondition and its text; the line gives each text's count (`texts_in_line`) |
@@ -2253,6 +2261,57 @@ Limits:
 - `xnu.macho`'s own `__DWARF` sections (source 2) were not met in a real file; a dSYM (sources 1 and 3 share the
   reader) and the debug map were.
 
+**`log mem` (2026-12-11): the guest's RAM over time.** The owner (2026-12-11): iOS runs on 3 GB, so a 5.6-5.9 GiB
+guest that starves in the Camera is ours to explain. `oneios-tool log mem LOG [--json | --csv]`
+(`crates/oneios-log/src/mem.rs`) reads only lines the guest already writes in every boot and gives six tables and
+the notes:
+
+- memory (`oneios-mem`, every 30 s): `ram`, `free`, `active`, `inactive`, `speculative`, `wired`, `compressor` and
+  what it holds (`comp_holds`), `file` (file-backed), `anonymous`, `purgeable`, `available` (memorystatus available,
+  the figure jetsam and the reaper compare with their thresholds);
+- wired (`oneios-wired`, every 60 s; hosted 0097): `wired`, the GPU's blobs `gpu_own` (pages the GPU driver
+  allocated: Turnip's BOs) and `gpu_imported` (a process's own pages wired for the GPU: IOSurfaces, no-copy buffers;
+  counted again with their owners), then the owners `IOKIT` (the GPU's own blobs are in it), `IOSurface` (the kext),
+  `MLOCK`, `PTE`, `ZONE`, `kernel` (RESERVED, STOLEN, SECURITY), `other` (the rest of the owners), and the
+  compressor's RAM, which is apart from `wired`;
+- GPU by process: each Metal process's `GM`/`GH` rows (`pool`, `used`, `empty`, `dedicated`, `converted` and
+  `converted_n` (the YCbCr surfaces' converted images), `heaps`, `heap_used`, `textures`, `shared_buf`), with the
+  latest `oneios-gpu-clients` figure of that process (`own`, `imported`; the clients line cuts a name at 15
+  characters);
+- textures by kind and process (2026-12-11, the Metal runtime's `GK rt` and `GK vw` rows, every 60 s): `targets`
+  and `plain` (textures of their own memory that are render targets, or none), `over` (textures over a buffer or one
+  plane of a surface), `in_heaps`, each a count and its `_mib` by the descriptors; `two_plane`, `views`, `big` (of
+  the first two, those of 8 MiB and more), `copies` (of `over`, those held as an image of their own and not in
+  place), `shadows`, `blocks_held_mib` and `blocks_sparse_mib` (the texture blocks held, and those under a quarter
+  placed); and from the `GH top` row before them, where the process's biggest heap is 32 MiB or more, `top_heap`
+  (`a` automatic, `p` placement), `top_live` (the resources made in it and not yet gone) and `top_reach_mib` (the
+  furthest end of any resource ever made in it);
+- copies by cause (the `GO` rows, each kind once a process): `process`, `cause` (`pitch`, `align`, `imgmem`,
+  `reach`, `host`, `linear`), `format` (the Metal pixel format), `width`, `height`, `usage` (the MTLTextureUsage
+  bits);
+- the pool (the `GP` rows, a 10 s): `events`, `passes` (the block-maker thread's), `clock_calls` and `clock_reads`;
+- the notes: the sample with the least memorystatus available, the wired owners and the GPU by process at that time,
+  the converted images (the last `GM cv` of each process), the most wired and the most GPU own of the boot; each
+  process's copies of its textures over surfaces at its last `GK` row with the `GO` kinds by cause; the pool's
+  busiest 10 s of a process with 1000 events or more (and whether its thread made a pass for nearly each event);
+  each process's biggest heap by the `GH top` row where it reached furthest (size, kind, live resources, reach;
+  2026-12-12: the last row of a boot is often an empty heap); and (2026-12-12, `docs/gpu.md` 5.13) for a process
+  that held 1000 render targets of its own memory or more at a `GK rt` row, `NAME held N render targets of its own
+  memory (M MiB) at T ...`, and for the `GF rf N REASON` rows (the command buffers that ended without their work
+  done), `NAME: N command buffers ended without their work done (GF rf), the first row at T: REASON`.
+
+Tested: `cargo test -p oneios-log` (`tests/synthetic.rs` `mem_tables`, the forms of zm111's lines and of zm124's
+`GK`, `GO` and `GP` rows with a `GH top` row) and on zm104, zm106, zm110, zm111 and zm124's logs (zm124: `backboardd
+88 copies of 153 (119 MiB, kinds by cause: align 3, imgmem 1, pitch 27)`, `the pool's busiest 10 s in backboardd:
+68660 events, 77009 passes`); 2026-12-12 on zm126 (`backboardd held 15983 render targets of its own memory (2704
+MiB) at 22624.145`), zm124 (no such note) and zm127, with `mem_tables` reading a `GK rt 15979/2703M` row and two
+`GF rf` rows. What zm111 (the S25 Ultra, 5886 MiB) gives: at the home screen wired 1544 MiB
+(GPU own 755: backboardd 407, MercuryPosterExtension 105), anonymous 1144, file-backed 3348; in the Camera, at the
+least available (1270 MiB), wired 3362 (GPU own 1383 and imported 1036; IOSurface 417, MLOCK 218, PTE 209, ZONE
+193), the compressor 341 MiB holding 988, file-backed 1242, anonymous 1087; cameracaptured 881+363 and backboardd
+659+219. After the Camera closed, cameracaptured's `GH ... sbuf 408M` and `oneios-gpu-kinds: cameracaptured ... wired
+IOSurface 44 (408 MiB)` stayed to the end of the log: the frontend's held surface imports (docs/gpu.md 5.4).
+
 **`log thermal` (2026-12-03): the thermal bridge's side.** Five tables from the bridge's own lines: the level changes
 (`level`, `was`, `by` which rule, and the case/SoC/zone/battery readings), the host's cap steps (`step`, the level,
 the mask the P vCPUs sit on), the load line (host CPU %, sys/user/irq, swap in/out, xnuhost %, battery C and state
@@ -2276,7 +2335,7 @@ wait for a host CPU (schedstat, docs/booter.md 2.6a); empty for an older log. Te
 two tables of the host: `host vCPUs by QoS` from xnuhost's `perf: qos:` line (each vCPU per period: `cpu`, `kind`
 E or P, `realtime%`, `ui%`, `default%`, `background%` of its wall time in an iOS thread's turn of that class) and `host
 clocks` from the thermal bridge's `thermal: N s clocks:` line (each cpufreq policy per period: `policy`, `cpus`,
-`busy%`, `mean_mhz`, `top_mhz`, `at_top%`, `under_half%`; a policy with no time counted has `-`). What the lines are:
+`busy%`, `mean_mhz`, `top_mhz`, `at_top%`, `under_half%`, `ceiling_mhz` (rt-spam2: the line's `ceiling now N MHz`, blank when the policy's scaling_max_freq is at its top); a policy with no time counted has `-`). What the lines are:
 docs/booter.md 2.6e. A log from before 2026-11-23 has neither: both tables are empty.
 
 **`log summary` (2026-11-22): a session's health on one screen.** Its second line is xnuhost's last `versions:` line
@@ -2521,6 +2580,9 @@ oneios-tool phone conf show                   # read STAGE/config/xnuhost.conf (
 oneios-tool phone conf push FILE [--force]    # validate and stage FILE as STAGE/config/xnuhost.conf (no manifest update)
 oneios-tool phone conf set NAME=VALUE...      # edit STAGE/config/xnuhost.conf in place (no manifest update)
 oneios-tool phone conf unset NAME...          # remove settings from STAGE/config/xnuhost.conf
+                                              #   push, set and unset check keys against this tool's switch catalog plus what only the phone's
+                                              #   STAGE/runtime/lib/switches.json knows (a newer runtime's keys need no --force); an unknown key's
+                                              #   error says when this binary is older than the checkout's runtime/switches/src/lib.rs (rebuild it)
 oneios-tool phone conf clear                  # remove STAGE/config/xnuhost.conf (fall back to image/host defaults)
 oneios-tool phone identity show [--reveal]    # the device-identity profile (identity-* keys of STAGE/config/xnuhost.conf), the Data store's ECID and the UDID it gives, the phone's own IMEI (masked to the last four characters unless --reveal; read only)
 oneios-tool phone identity generate [--force] [--no-udid]   # a made-up serial (10), MLB (17) and model number (MXXXXrr/A) from /dev/urandom here, and identity-udid-version=2, into the session config (--force replaces existing ones)
@@ -2544,8 +2606,14 @@ oneios-tool phone pen status                  # /sys/class/sec/sec_epen/enabled 
 oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then reads it back
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
-oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
+oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves (at least one per 8.3 ms) over MS ms (a page flick by default)
+oneios-tool phone inject pinch X Y FROM TO [--steps 20] [--ms 600]   # two fingers at X Y, FROM to TO percent of the width apart (TO > FROM: zoom in)
+oneios-tool phone inject drag X,Y X,Y... [--hold 500] [--steps 30] [--ms 1000]   # one finger down at the first point, held, then dragged through the rest (each leg --ms): Instagram hold-to-record with zoom by sliding up/down
+oneios-tool phone inject seq [STEP...] [--file F]   # gestures and waits run back to back in one script on the phone: `tap X Y`, `swipe X1 Y1 X2 Y2 [MS [STEPS]]`, `pinch ...`, `drag HOLD MS X,Y...`, `wait MS`, `repeat N` ... `end` (`;` separates, `#` comments); stress scenarios in bench/*.seq
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
+oneios-tool phone screen-record --seconds N [--scale 3] [--keep] OUT_DIR
+                                              # every frame iOS presents for N s (1-120), as xnuhost gets it, 1/SCALE, into
+                                              #   OUT_DIR/frames.rgb, frames.tsv, summary.txt ("screen-record" below)
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)
 oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifictl p2p as root (read only): every radio, Wonder,
@@ -2558,6 +2626,27 @@ oneios-tool phone sim [status [--detail] [--save FILE] | esim | probe [--slot 1|
                                               #   (never prints ICCID, IMSI, EID, phone numbers, or cell identities; skips
                                               #   dumpsys gracefully during an open iOS session; `probe --live` queries live
                                               #   rild callbacks via cellctl inside a session)
+oneios-tool phone camera tags [--all] [--grep TEXT] [--save FILE]
+                                              # read only, in One UI (not during a session): the camera provider's vendor
+                                              #   tags with id, type and section.name from `dumpsys media.camera`; those of
+                                              #   the lens switch's words unless --all (2026-12-11; tested with its parser's
+                                              #   unit tests, not run on a phone yet)
+oneios-tool phone camera watch [--tags A,B] [--seconds 30] [--save FILE]
+                                              # read only, in One UI: `cmd media.camera watch` over the zoom, the active
+                                              #   physical camera, the crop and the lens switch's vendor tags while you zoom
+                                              #   across the lenses in Samsung's Camera app; each tag's values in requests and
+                                              #   results; the monitor is stopped and cleared after. An id it shows goes to
+                                              #   camera-vendor-set= (docs/switches.md)
+oneios-tool phone camera sat [--save FILE]
+                                              # read only, after a lens switch in Samsung's Camera app or in a session: the
+                                              #   camera HAL's lens-switch lines in logcat (all buffers): `[SAT_DBG] [frame]
+                                              #   [zoom] A: [uw:w:t3:t5], M : master`, `InitSATConfig` (isSamsungCamera,
+                                              #   cameraClient), `[HAL][SESSION]` session values, the app's lens taps and
+                                              #   jump targets, and (2026-12-12) the HAL's own lens alignment: ARC_SAT,
+                                              #   ARC_CTL, MCXCore, WarperGPU; counts, the last 60 of each but MCXCore, whose
+                                              #   every-frame lines come once per distinct message with a count (2026-12-11; tested with its filter's
+                                              #   unit test, not run on a phone yet). `watch` now follows Samsung's lens tags
+                                              #   (samsung.android.scaler.zoomRatio, zoomJumpTargetRatio, ...) first
 oneios-tool phone sim profiles --slot 1        # or --slot 2; a supported S24/S25 Ultra must already be in exclusive Takeover
                                               # reports enabled/disabled/unknown profile counts, never identifiers; no profile changes
                                               # host-tested only; not validated on Samsung firmware
@@ -2567,6 +2656,9 @@ oneios-tool phone qrtr [--sensors] [--binary FILE] [--save FILE]
                                               #   service (400) is there and answers a lookup; --sensors: every SUID and its
                                               #   attributes (no stream). --binary: this machine's sensorctl pushed to
                                               #   /data/local/tmp/oneios-sensorctl, run, removed (runtime/bridges/sensors/README.md)
+oneios-tool phone profile [--pid PID] [--seconds 8] [--hz 2000] [--top 15] [--raw] [--from FILE]
+                                              # during a session: where an iOS task's host CPU goes (simpleperf; the
+                                              #   trap path's share, kernel functions, iOS addresses)
 oneios-tool phone procs [--seconds 5] [--sort cpu|mem] [--top N] [--kernel] [--raw] [--from FILE]
                                               # every process with its CPU share and RAM, with or without a session (read only):
                                               #   the session, the fork's watchers, the kernel's threads, and each Android or
@@ -2575,14 +2667,66 @@ oneios-tool phone pull-log DIR [--boot last|UUID] [--live] [--keep]   # iOS's lo
                                               #   oneios-tool on the staged store; an open session is fine, its newest
                                               #   checkpoint is read, falling back automatically to the live `session/ioslog.log`
                                               #   stream when an open session's APFS checkpoint has no entries yet; `--live` pulls
-                                              #   the live stream directly), only the gzipped text crosses adb; then DIR/ioslog.txt,
+                                              #   the live stream directly, the rotated `ioslog.log.1` first; use it beside an open session: the checkpoint
+                                              #   of the 2026-12-12 dual1 pull had no line without a subsystem, so none of the kernel's or the camera
+                                              #   plug-in's `ONEIOS CAMERA` lines, while the live stream had all 484), only the gzipped text crosses adb; then DIR/ioslog.txt,
                                               #   ioslog-health.txt, ioslog-keyboard.txt, ioslog-haptics.txt. 2026-11-22: 615713 entries, 11 MB over
                                               #   adb, 9.4 s (pull-data: 0.8-2.8 GB, about 7.5 min, the session ended first).
+oneios-tool phone pull-photo DIR [--path GUEST_PATH] [--keep]     # the newest photograph of the Camera roll with its Live Photo movie
+                                              #   (the highest IMG_NNNN with a HEIC, JPG, DNG or PNG in the highest NNNAPPLE, and
+                                              #   every file of that name), or one file of the Data volume: apfs-ls and apfs-copy
+                                              #   run on the phone (the runtime's oneios-tool, the newest checkpoint; an open
+                                              #   session is fine), only the files cross adb, the copies on the phone are removed.
+                                              #   2026-12-11: zm73's IMG_0043.HEIC (2.3 MB) and IMG_0043.MOV.
 oneios-tool phone pull-data OUT [--ioslog]    # data/data.img in chunks, each checked against the phone's sha256, zero runs as holes;
                                               #   run again after a stop and it goes on (OUT.part, OUT.part.progress)
                                               #   [--chunk MIB] [--retries 5] [--backoff 2] [--stall 120] [--verify chunk|end] [--restart]
 oneios-tool phone sparse-write OUT [--gunzip] [--expect-size N]   # stdin to OUT, zero runs as holes (no phone)
+oneios-tool phone benchmark run OUT PHASE [X Y ...] [--boot]   # a bounded workload on an open session, logs into the new
+                                              #   folder OUT ("benchmark" below); PHASE: idle, lock-wake, safari X Y, apps X1 Y1 X2 Y2,
+                                              #   audio X Y, stutter X Y. S24 Ultra (SM-S928) and S25 Ultra (SM-S938); --boot S24 Ultra only
+oneios-tool phone benchmark report LOG [LABEL START END ...]   # a saved xnuhost.log (a run's or `phone log --save`'s) summed
+                                              #   per window of monotonic log seconds (no phone)
 ```
+
+**benchmark: A/B numbers for UI smoothness (2026-12-09).** `phone benchmark run OUT PHASE` drives a fixed workload
+through `phone inject` on a session that is already open (`--boot` instead switches into the staged guest and returns
+to One UI after; idle and lock-wake only, and only on the S24 Ultra: the return in place is not verified on the
+S25 Ultra). It reads the case temperature (`/sys/class/power_supply/battery/lrp`) before every gesture and stops above
+40.0 C (38.0 C at the start), stops on Ctrl-C, and writes into the new private folder OUT: `start.log`,
+`xnuhost.log` (the host log after the workload), `case.tsv`, `workloads.tsv` (the phase's window: from 12 s after
+the start to 12 s before the end) and `report.txt`. The host phone is found from `ro.product.model`: on the
+S24 Ultra the guest must be ready in the native `1440x3120@120` KMS mode, on the S25 Ultra (frames through the
+display helper) a `guest ready: first frame` line is enough. The `stutter` phase takes one app icon's position on
+the Home Screen in percent (e.g. `84.5 37.9`, the Camera icon) and runs 4 rounds of: 6 Home page
+flicks alternating left and right (x 85 to 15 and back at y 50, 12 steps, 150 ms, 350 ms apart), then 3 bursts of 4
+open/close cycles of that app (tap, 250 ms, home swipe 99.5 to 60, 250 ms) with 3 s after each burst. Each gesture's
+adb round trips and its temperature read add to those pauses, so a burst takes longer than the pauses alone.
+
+`phone benchmark report LOG [LABEL START END ...]` needs no phone. Per window (or the whole log, marked as not
+sustained-motion FPS) it prints: the S24 Ultra's confirmed KMS completions and FPS with the worst interval p95/p99
+(`display: 10 s: KMS ...` lines); from the `frame: 10 s` lines, guest frames over the seconds those lines cover
+(mean FPS; a 10 s with no frame prints no line), the interval p50/p95/max of the median window (each value the
+median over the windows) and of the worst window (highest p95), the count of stutter windows (interval p95 above
+16.67 ms, two 120 Hz refreshes) and severe ones (above 50 ms), the motion figures summed over the windows (from a runtime
+with the `frame:` line's motion clause, 2026-12-09: intervals whose neighbours on both sides are under 100 ms, the
+hitches over 20 ms and stalls over 50 ms per 100 of them, and the worst window's motion p95; the A/B number, since the
+plain interval p95 also holds the idle redraws between gestures, such as the Clock icon's second hand at about 7.5 a
+second), and the worst p95 of flush to the next GPU
+submission, of the GPU's own time and of touch to the next flush; the display helper's copy and answer latency
+(`display: 10 s: ... frames copied by the helper`); the GPU level's share of frames at the top, at mid and lower
+(`gpu: 10 s level`); and the peak case, battery and SoC temperatures (`thermal:` lines). A 10 s line counts in a
+window only when its whole 10 s lies inside. An A/B on the S25 Ultra:
+
+```sh
+oneios-tool phone benchmark run out/bench-a stutter 84.5 37.9   # session open on the Home Screen, Camera's icon at 84.5 37.9
+oneios-tool phone log --save out/bench-a.log                    # or keep the whole session's log
+oneios-tool phone benchmark report out/bench-a.log home 4000 4225   # LABEL START END in the log's monotonic seconds
+```
+
+Tested: unit tests (`crates/oneios-phone/src/benchmark.rs`: real S25 Ultra `frame:`, `display:`, `gpu:` and
+`thermal:` lines; the S24 Ultra's KMS lines; the stutter plan; the phone models). `report` ran on the S25 Ultra
+session log of 2026-12-09; the `stutter` workload has not run on a phone yet.
 
 **The host phone in `status` (2026-11-21).** After `root: yes`, one line: `host: galaxy-s24-ultra (Galaxy S24 Ultra
 (SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto` (xnuhost's table's S24 Ultra row since 7c70ef93; this mirror followed on 2026-11-28), or for another known phone its
@@ -2811,6 +2955,53 @@ suite's process group while a session ran stopped it with none left, in both mod
 `/proc` pointed at nothing (the Mac's case) failed 12 and 31 (above). **Linux only**: macOS itself was not run
 here; there, `stand-in` is the only mode, and the GNU tools and perl's setsid are the Mac's.
 
+### screen-record and screen-frames: what iOS showed, frame by frame (2026-12-12)
+
+In a takeover session Android's `screenrecord` does not see iOS's frames (they do not go through SurfaceFlinger's
+capture), and iOS's own screen recording adds its load to what it records. xnuhost's recorder (`runtime/xnuhost/src/display/record.rs`, docs/booter.md "The screen
+recorder") takes every frame the guest presents, as xnuhost gets it, downscaled by a whole factor (the middle pixel of
+each block), with its present time.
+
+```
+oneios-tool phone screen-record --seconds 10 out/rec-zm140       # 1/3 (393x852 of the S25 Ultra's 1179x2556), R,G,B
+oneios-tool screen-frames out/rec-zm140                          # intervals, repeats, the field of view's steps
+oneios-tool screen-frames out/rec-zm140 --mp4 out/rec-zm140.mp4  # also a 120 fps H.264 video (ffmpeg on this computer)
+oneios-tool screen-frames out/rec-zm140 --roi 0.1,0.25,0.9,0.65 --over 9.5
+oneios-tool screen-frames --movie out/photos/zm169/IMG_0289.MOV out/rec/zm169-movie   # a recorded movie, the same reading
+```
+
+- `phone screen-record` writes `SECONDS SCALE` into the FIFO `session/screen-record` and waits (no polling) on the FIFO
+  `session/screen-record.done`, where xnuhost says its summary line (also in `xnuhost.log`: `display: screen recorder:
+  N frames in S s ... D dropped ..., R reused ..., the copy X ms a frame, at most Y`). It then copies
+  `session/screen-record.d/` (`frames.rgb`: the frames one after another; `frames.tsv`: a header with the size, then a
+  line a frame: number, present and copy time in ns of CLOCK_MONOTONIC, `reused` or `-`) and removes it from the
+  phone (`--keep`: not). About 1 MB a frame at 1/3: 10 s of a 60 fps preview is about 600 MB on the phone's /data.
+- Its cost: nothing in xnuhost until asked but one atomic load a frame (and a thread blocked in open(2)); while
+  recording, a queue push on the present path, and the reading and writing on xnuhost's own `xh-screenrec` thread.
+  A frame the thread reaches after the guest presented the same surface again is marked `reused` (its pixels may be
+  the next frame's); more than 8 behind, frames are dropped and counted.
+- `screen-frames` writes `frames-analysis.tsv` (a line a frame: interval, mean difference, the zoom factor from the
+  frame before, the step in percent, how well that fits, the share of the width the picture covers, flags) and
+  prints: the rate, the intervals (p50/p95/max, over 50 ms), the same while the picture changes (a second line,
+  "while the picture changes": from the first frame that differs from the one before to the last, p50/p95/p99/max,
+  over 34 and 50 ms, since 2026-12-13: before and after it iOS presents the same picture at its 10 Hz idle rate, and
+  a recording longer than its gestures had p95 ~100 ms from that tail alone; use this line for a bench), the repeats, the largest step of the field of view
+  between two frames, every step of `--over` percent or more, and the frames with black around the picture (`black`
+  in the flags; the least share of the width). `--movie FILE` (since 2026-12-12, zm169: the recorded movie jumps as
+  the screen does) reads a movie instead (iOS's .MOV, an .mp4): ffprobe gives its size, rotation and each frame's time,
+  ffmpeg decodes it turned upright at `--movie-width` (480) into DIR's `frames.rgb` and `frames.tsv`, and the same
+  reading follows, the region then the whole picture but a 5% margin unless `--roi` is given (about 1.2 GB for a 31 s
+  1080p movie at 480x854). The field of view is measured in `--roi` (fractions of the frame; by
+  default the camera app's 4:3 preview): the magnification about its middle that best maps the frame before onto
+  this one (a zoom out the other way round, so the region stays inside the frame), searched in log steps of 4 % (one
+  sample in 4) then 0.2 % over 11 times either way, the brightness of each taken out. A step is not measured (`-` in
+  the zoom and step columns, counted in the summary) when the fit is under 0.2 (a flat picture, or one that changed
+  for another reason), when the best lies at the search's edge, or when either frame has black in the region
+  (columns of mean luma under 3 and none over 8). camera-lens24: the first search covered +-40 % and printed its limit
+  (1.522, 0.657) for zm140's larger steps and its half-size black-bordered frame. Tested on host (synthetic frames:
+  1.09, 1.2, 1.31, 1/1.15, 1.8, 3 and 1/2.5 found within 1 %, a picture at half the width found 0.50); zm140's
+  recording (`out/rec/zm140a`) read again with it.
+
 ### The process list (`procs`, 2026-11-23)
 
 `phone procs` answers "what of One UI still runs beside iOS, and what does it cost" (`docs/plan-ios-first-session.md`:
@@ -2868,6 +3059,68 @@ parentheses, the groups, each figure of a session's report, both orders, one rea
 names no xnuhost, a shell loop's ended commands, the roles), and `tests/phone/procs.sh` from `run.sh` on a stand-in
 phone with a made-up `/proc`, `ps`, `sleep` and `getprop` (the same scene through adb's stand-in, what was sent to
 the phone, `--raw` and `--from`, a process that ended before the read).
+
+### Where a task's host CPU goes (`phone profile`, 2026-12-09)
+
+Each iOS task is a host process (`xnuhost-tasks`) whose threads run iOS code natively and trap into xnuhost for each
+system call and fault. `phone profile` samples one such process with Android's own `simpleperf` (in /system/bin), so
+both halves show: the host kernel's part of each trap and the iOS code.
+
+```bash
+oneios-tool phone profile                     # the busiest xnuhost-tasks process over 1 s, 8 s at 2000 Hz
+oneios-tool phone profile --pid 21056 --seconds 6 --top 25
+oneios-tool phone profile --name backboardd     # by iOS name: its task process matched by CPU over 10 s (below)
+oneios-tool phone profile --raw > prof.raw; oneios-tool phone profile --from prof.raw   # keep a capture
+```
+
+- It prints the task process (pid, threads: match it to the guest's `oneios-cpu` line by thread count), the split
+  between the host kernel and iOS code (the trap stub's region, 0x7e00000000 and up, counted apart), the trap path's
+  parts by inclusive share (`el0_svc`, `do_futex`, `futex_wake`, `__secure_computing`, `__arm64_sys_rt_sigreturn`,
+  `vm_mmap_pgoff`, `do_notify_resume`, `do_mem_abort`), the kernel functions by self share, and the iOS addresses
+  sampled (name them with `oneios-tool sym --slide SLIDE ADDR...`; a sampled PC is not a return address, so `sym`
+  cannot guess the slide from them).
+- The record uses frame-pointer call graphs: with `-g` (DWARF) simpleperf spent minutes unwinding on the phone. Its
+  data file (`/data/local/tmp/oneios-profile.data`) is removed after the report.
+- First reading (S25 Ultra, backboardd during Home Screen swipes at 120 Hz, 2026-12-09): host kernel 45.8%, iOS code
+  53.8% (the stub 3.8%); `futex_wake` 17.2% inclusive (the stub waking a vCPU thread that slept after its spin),
+  seccomp 5.5%, signal delivery 6.9%, sigreturn 4.5%.
+
+- **`--name NAME` (2026-12-12).** A task process carries no iOS name (its comm is `xnuhost-tasks`, the kernel tells
+  xnuhost nothing at exec), so `--name backboardd` reads every task process's CPU over 10 s (`/proc/PID/stat`, named
+  files only, as the busiest pick) and the guest's last `oneios-cpu: 10 s:` line from xnuhost's log, and takes the
+  task process of the same rank as NAME among the guest's busy processes. It prints both columns (`backboardd[62] 75%
+  <-> pid 16804 78%  <- profiled`) so the match can be judged: it holds for the busy processes whose shares stand
+  apart (backboardd, cameracaptured under the Camera), and is a guess where two shares are close or NAME is not busy
+  (then it says so and asks for `--pid`). The windows of the two readings are not the same 10 s, a guess too.
+  `cargo test -p oneios-phone profile` (`a_name_is_matched_to_the_task_process_of_the_same_rank`); not run on a phone.
+- **iOS code through `/proc/oneios_xhmap` (2026-12-12).** Since the task processes map iOS's code through xnuhost's
+  `/proc/oneios_xhmap`, simpleperf names that code `oneios_xhmap[+ADDR]` (dso `/proc/oneios_xhmap`), not
+  `unknown[+ADDR]`; the report counted it as "other" (zm127's backboardd: "iOS code 0.3%, other 89.5%"). Both are
+  iOS code now, ADDR being the iOS address itself (the mapping's file offset is the guest's VA), and the addresses
+  seen only in call chains are listed too, by inclusive share (each 2 bytes short of its return address, as
+  simpleperf gives them). Naming them:
+  - The shared cache: `sym --slide SLIDE`. The slide is a sampled `_objc_msgSend` address minus its unslid one:
+    `sym find _objc_msgSend` lists ten copies (0x188000800, 0x190000800, ... 0x1d0000800), so take the slide that
+    names the other hot addresses `libsystem_malloc`/`libsystem_platform`/QuartzCore rather than data symbols
+    (zm127: `0x1a1f44800` gave `0x19F44000`; `0x1F44000` named nonsense).
+  - NativeAdrenoMetal and Turnip load outside the cache at a base of their own per process: the base is the one at
+    which every call-chain address minus 2 minus the base falls just after a `bl`/`blr` in the binary (zm127's
+    backboardd: NativeAdrenoMetal at 0x11ccf0000, Turnip at 0x11acf0000, 12 of 12 each); then
+    `llvm-symbolizer --obj OUT/NativeAdrenoMetal.dSYM` on the offsets. The shipped binaries keep only exported names,
+    so use the dSYM the Metal build now leaves beside the bundle (`build_metal.rs`, docs/building.md); without it a
+    Rust frame takes the name of the export before it.
+  - zm127's photo preview, by image (self share of 8 s): backboardd NativeAdrenoMetal 24.3%, QuartzCore 21.4%,
+    Turnip 10.7%, the host kernel 10.2%, libsystem_malloc 9.7%, libobjc 8.3%, memmove 4.4%; cameracaptured the camera
+    plug-in (`H9ISP.mediacapture` of out/camera-lens19, at 0x100350000) 34.9%, of it `scale_band` 33.7%
+    (`oneios_camera_scale.c`: give_frame, oneios_camera_scale_nv12_window, scale_run, its worker threads),
+    CMCapture's `PixelSumASM` 15.9%, CoreFoundation 12.6%.
+
+Tested: `cargo test -p oneios-phone profile` (the busiest pick from two readings, a report's sections and its
+render, the record's options, the ps name of a task process, `ios_code_through_the_xhmap_is_ios_code` on zm127's
+lines). Phone run (S25 Ultra, 2026-12-09, Home Screen
+swipes): it picked a 26-thread task process at 62% of a core; host kernel 44.7%, iOS code 55.1% (stub 2.8%),
+`futex_wake` 16.0%, seccomp 4.9%, signal delivery 6.7%, sigreturn 4.5%. `ps -A -o NAME=` shows a task process as
+`[xnuhost-tasks]` (its comm is `xnuhost`).
 
 ### The session's own commands (`display-restart`, `touch`, `backlight`)
 
@@ -3006,7 +3259,22 @@ by its evdev name (`sec_touchscreen`) and range (`getevent -p`), then writes mul
 that node; xnuhost holds it with EVIOCGRAB, so the frames reach iOS. Each frame is one write by the shell's builtin
 `print` on a descriptor opened once, with `usleep` between moves: a swipe has a known speed (default 12 moves in 200
 ms, a flick). One forked `sendevent` per event made a slow, uneven drag, and the Cover Sheet's camera page snapped back
-from it (Boot 15f). Points are percents (x across, y down).
+from it (Boot 15f). Points are percents (x across, y down). `phone inject pinch X Y FROM TO` (2026-12-10) puts two fingers
+(slots 0 and 1, `BTN_TOOL_DOUBLETAP`) on a horizontal line through X Y and moves them from FROM to TO percent of the
+screen's width apart (default 20 moves in 600 ms): a zoom in Camera, Photos or Maps.
+
+**The pace of injected frames (2026-12-13).** A pause between frames was a forked toybox `usleep`, and the fork added
+up behind every frame: ig5's and perf2's `home.seq` swipes of 6 moves in 80-120 ms took 170-291 ms, a frame every
+23-50 ms in xnuhost's `input: touch:` lines (a real finger: every 7.5-8.8 ms), so iOS redrew a dragged page, Control
+Center or Notification Center only that often and the recording's p95 measured the injector. Now the script defines
+`a` and `w` once (`PACE` in `session.rs`): mksh's `EPOCHREALTIME` gives the time without a fork, each pause ends at its
+deadline from the gesture's start (a late wake shortens the next pause instead of adding up; a `wait` step is anchored
+at its own start), and `sleep` takes the rest (mksh's builtin, else toybox's). A shell without `EPOCHREALTIME` sleeps
+each pause's nominal length. And no leg moves in fewer frames than the panel would report a finger at 120 a second
+(`moves`: 6 moves asked in 80 ms become 10; `--steps` is a minimum, 200 at most). Tested: unit tests of the script's
+text and the move counts; the `a`/`w` functions run under bash and busybox ash on the PC (24 frames 8.3 ms apart and a
+150 ms wait: 352 ms for 350); not run on the phone yet. The proof on the phone: `injected N gestures ... in M ms` near
+the sequence's written length, and the injected swipes' `input: touch: ... a frame every 8..9 ms`.
 
 **`phone backlight status`, `phone backlight set N`.** `status` prints
 `/sys/class/backlight/panel0-backlight/brightness`, `max_brightness` beside it, and One UI's own value as the
@@ -3720,6 +3988,14 @@ On 2026-11-25 (fix/audio-volume-rt) the edit list gained the block "fix-audio-cu
 recomputes the two staged tables from the formula. `staged.sha256` has the staged `DroidVMAudio.cpp` of
 `HOSTED_OUT=audiovol` (only that line re-recorded).
 
+On 2026-12-12 (fix-mic-ring, `docs/hardware.md` section 6, "Gaps in every recording under load") `kernel gen audio` also
+stages the transport: `build/oneios-audio/DroidVMVirtioSnd.c` from the edit list `staged/audio.rs` `TRANSPORT`
+(`build_oneios_audio::staged_transport`: xnuhost's vendor requests `CAPTURE_RING` and `CAPTURE_GAIN`), compiled in place
+of the pinned file and listed in `objects.json`; the edit list `AUDIO` gained the block "fix-mic-ring" (its anchors
+text of the earlier blocks and of `synthetic/audio.in`, which is unchanged; `audio.out` has the result).
+`staged.sha256` has the staged `DroidVMAudio.cpp` of the pinned source (`96b03361...`, 64,124 bytes; only that line
+re-recorded, from `staged::audio::tests`).
+
 Shared: `gen.rs` (where a generator runs, Python's file and process calls as the scripts used them, the steps every
 script repeated), `drivers_build.rs` (`drivers/build.py`: `record`, `command`, and since 2026-11-13 the whole script), `macho_object.rs` (a compiled
 object's symbols and the signed entries of a vtable), `staged/` (the edit lists of the staged sources).
@@ -3757,6 +4033,8 @@ golden` in `crates/oneios-kernel`, 15 of 15.
 `__mod_init_func`, `__GLOBAL__sub_I_DroidVMVTParavirt.cpp` global), the sessions behind it (`DroidVMVTHost.cpp`,
 staged into the archive's folder with the edits of `staged/codec.rs`, the encoder's 1 to 5 (the hvcC's profile,
 tier and level bytes without the SPS's emulation prevention bytes, the tile session, 10-bit pictures), and
+`staged/codec_props.rs`, the encoder's properties, 13 (2026-12-12: `esup`, `eset`, `emul`, `ecop`; its helpers in
+`kernel/patches/oneios-hosted/codec/OneiOSCodecProps.h`),
 `staged/codec_decode.rs`, the decoder's 6 (2026-11-24: VP9 and AV1, `dcap`, `dcan`, the surfaces' kernel mappings
 kept, the decode counters; `kernel/patches/oneios-hosted/codec/README.md` "The decoder")) and `kernel/patches/oneios-hosted/codec/OneiOSCodec.c`. It requires
 eight definitions (the start, the transport, the registration and its initializer, and the four calls between the
@@ -3951,6 +4229,7 @@ Differences that are on purpose:
   one they lay in). A pair of the matcher without a name (47 data pairs of `ffbe95f7`) is no name; where such a
   target sits in a kext's import table, `lead-imports` stops with a message (the script: a TypeError).
 - `series-check` lists the patches that are not in the series by name (the script: in the folder's order).
+- `series-check` also checks every `.patch` under `kernel/patches`: each hunk header's line counts must match its body (2026-12-13; 0151 as first written claimed 66, 170 and 22 lines where its hunks had 82, 174 and 21, which `git apply` calls a corrupt patch, and only the Mac's kernel build found it). One line a bad hunk: `series-check: PATH:LINE: hunk header "@@ ..." does not match its body (O old, N new lines)`.
 - `oneios-tool cycle` runs `prelink stubs-check` of its own binary; when stubs are bad its message is the count
   line and the first three bad stubs (it was the output's last four lines, which had lost the count).
 

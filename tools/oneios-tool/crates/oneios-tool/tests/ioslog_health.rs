@@ -24,8 +24,19 @@ fn health(args: &[&str]) -> (i32, String, String) {
     )
 }
 
-const KINDS: [&str; 9] =
-    ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"];
+const KINDS: [&str; 11] = [
+    "hangs",
+    "watchdog",
+    "xpc-timeouts",
+    "jetsam",
+    "crashes",
+    "respawns",
+    "sqlite-open",
+    "stuck-idle",
+    "encode-fail",
+    "audio",
+    "sensors",
+];
 
 #[test]
 fn the_command() {
@@ -39,7 +50,7 @@ fn the_command() {
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 1 + KINDS.len(), "{out}");
-    assert!(lines[0].ends_with(": the entries of a text file (ioslog show's), 42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)"), "{out}");
+    assert!(lines[0].ends_with(": the entries of a text file (ioslog show's), 48 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)"), "{out}");
     for (line, kind) in lines[1..].iter().zip(KINDS) {
         assert!(line.starts_with(kind) && !line.starts_with(' '), "{line}");
     }

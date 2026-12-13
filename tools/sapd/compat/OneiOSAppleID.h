@@ -16,6 +16,8 @@ BOOL oneios_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeycha
 BOOL oneios_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class failingBagValueClass, NSError **error);
 BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error);
 BOOL oneios_appleid_activate_store_signing(Class ssvFairPlaySAPSession, NSError **error);
+BOOL oneios_appleid_activate_mescal_signing(Class amsMescalFairplaySession, Class amsMescalSession,
+                                            Class amsMescalFairPlay, NSError **error);
 BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **error);
 BOOL oneios_appleid_activate_storefront(Class account, Class httpURLResponse, NSError **error);
 BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class urlRequestProperties, NSError **error);

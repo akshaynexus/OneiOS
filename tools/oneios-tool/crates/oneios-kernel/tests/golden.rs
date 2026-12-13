@@ -172,6 +172,11 @@ fn the_codec_edit_writes_its_frozen_text_and_fits_the_pinned_source() {
         "s->tiles ? cc(\",til\") : cc(\",frm\")",
         "h.type = s->finishType ? s->finishType : cc(\"ecfr\");",
         "bool cropSps(Session *s)",
+        // edit 10 (2026-12-11): the gain map's one-plane L008 surface looked up and taken by the copy
+        "if (view.planes <= 1 && view.format == cc(\"L008\")) {",
+        "if (view.planes == 0) view.plane[0] = {u64(0x28), u64(0x30), 0, u64(0x38)};",
+        "planes %u format %c%c%c%c base",
+        "format == cc(\"420f\") || format == cc(\"L008\")) return 1;",
         "oneios_hevc_sps_crop(s->spsIn, s->spsInSize, s->width, s->height, s->sps, sizeof s->sps)",
         "oneios_yuv_copy_area(to, toBytes, w, h, surface, surfaceSampleBytes(view.format), planes,",
         "if (crop && !cropSps(s)) failed(102, int32_t(n));",
@@ -184,6 +189,18 @@ fn the_codec_edit_writes_its_frozen_text_and_fits_the_pinned_source() {
         "if (const int error = openForPicture(s, surfaces[0], view)) return error;",
         "(s->tiles || s->codedWidth != s->width || s->codedHeight != s->height)",
         "oneios_codec_pictures[path] = oneios_codec_pictures[path] + 1;",
+        // edit 11 (2026-12-12): the encoder's surface mapping kept for the session, as the decoder's
+        "const uint8_t *surface = encoderSurface(s, view, &memory, &map);",
+        "s->mappedSurfaces[s->mappedCount++] = {view.id, view.base, m, mm, bytes};",
+        "extern \"C\" { volatile uint32_t oneios_codec_maps[3]; uint32_t oneios_codec_keep_maps = 1; }",
+        // edit 13 (2026-12-12, zm187): the encoder lists its properties (esup), keeps what eset and emul set, gives the
+        // device the bit rate, frame rate and key frame interval before it streams, and answers ecop
+        "#include \"OneiOSCodecProps.h\"",
+        "if (h.type == cc(\"esup\") && s && s->encoder && oneios_codec_props_on && encoderSupportedProperties(c, h, s)) break;",
+        "if (h.type == cc(\"eset\")) setEncoderProperty(s, m, n);",
+        "else if (h.type == cc(\"emul\")) setEncoderProperties(s, m, n);",
+        "&& copyEncoderProperty(c, h, s, name)) break;",
+        "s->propsGiven = {0, 0, 0, -1};\n    giveProperties(s);",
     ] {
         assert!(staged.contains(text), "{text}");
     }
@@ -193,6 +210,43 @@ fn the_codec_edit_writes_its_frozen_text_and_fits_the_pinned_source() {
     assert!(at("bool cropSps(Session *s)") < at("void handleCoded("));
     assert!(at("bool encodeSurface(") < at("int queueEncodeFrame("));
     assert!(at("uint32_t surfaceSampleBytes(") < at("bool feedFrame(Session *s)"));
+    // edit 11: the helper after the Session (its kept mappings) and before feedFrame; the encoder maps a surface only there
+    assert!(
+        at("unsigned mappedCount = 0;") < at("const uint8_t *encoderSurface(")
+            && at("const uint8_t *encoderSurface(") < at("bool feedFrame(Session *s)")
+    );
+    assert_eq!(staged.matches("IOMemoryDescriptor::withAddressRange(view.base, view.size").count(), 1);
+    // edit 12 (2026-12-12): a coded picture's two buffers are the session's kept ones; the helper after the Session's fields
+    // and before both users; teardown frees them; only a dropped frame's sample buffer still comes from IOMalloc.
+    assert!(
+        at("uint8_t *codedScratch[2] = {};") < at("uint8_t *codedBuffer(")
+            && at("uint8_t *codedBuffer(") < at("void emitEncoded(")
+    );
+    assert!(at("uint8_t *codedBuffer(") < at("void handleCoded("));
+    // edit 14 (2026-12-13): the decoder's CAPTURE buffer goes back after the copy when asked, else after the Demt as
+    // before (one requeue a picture either way), and the decoder sessions' surface lookups are counted and given back.
+    assert!(
+        at("if (bytesused) copyFrame(s, buffer, surface);") < at("    if (early) {\n        requeueCapture(s, index);")
+    );
+    assert!(
+        at("    if (early) {\n        requeueCapture(s, index);")
+            < at("e.header(cc(\"Demt\"), FlagHostRequest, s->uuid, emit);")
+    );
+    assert!(staged.contains("oneios_decode_early_requeue && !(e.flags & BufFlagLast)"));
+    assert!(staged.contains("if (!requeued) {\n                requeueCapture(s, e.index);"));
+    assert!(staged.contains("uint32_t oneios_decode_early_requeue = 0;"));
+    assert_eq!(staged.matches("s->decodeLookups++;").count(), 1);
+    assert_eq!(staged.matches("__atomic_fetch_sub(&oneios_decode_surfaces[0], s->decodeLookups").count(), 1);
+    assert!(!staged.contains("IOMalloc(bytesused + 64)"));
+    assert!(staged.contains("uint8_t *avcc = codedBuffer(s, 0, bytesused + 64, &avccOwn);"));
+    assert!(staged.contains("if (avccOwn) IOFree(avcc, bytesused + 64);"));
+    assert!(staged.contains(
+        "uint8_t *sbuf = data ? codedBuffer(s, 1, capacity, &sbufOwn) : static_cast<uint8_t *>(IOMalloc(capacity));"
+    ));
+    assert_eq!(staged.matches("IOFree(sbuf, capacity)").count(), 2);
+    assert!(staged.contains("if (s->codedScratch[i]) IOFree(s->codedScratch[i], s->codedScratchSize[i]);"));
+    assert!(staged
+        .contains("extern \"C\" { volatile uint32_t oneios_codec_coded[2]; uint32_t oneios_codec_keep_coded = 1; }"));
     assert!(
         at("int openForPicture(") < at("int queueEncodeTile(")
             && at("int openForPicture(") < at("int queueEncodeFrame(")
@@ -218,8 +272,8 @@ fn the_codec_edit_writes_its_frozen_text_and_fits_the_pinned_source() {
         assert!(staged.contains(text), "{text}");
     }
     assert!(!staged.contains("decoderDevice() == ~0u ? 0 : 2"));
-    assert!(at("uint32_t decoderCodecs()") < at("void emitFrame(") && at("int codecIndex(") < at("void copyFrame("));
-    assert!(at("void countDecoded(") < at("void emitFrame(") && at("void refreshCapture(") < at("void workerMain("));
+    assert!(at("uint32_t decoderCodecs()") < at("bool emitFrame(") && at("int codecIndex(") < at("void copyFrame("));
+    assert!(at("void countDecoded(") < at("bool emitFrame(") && at("void refreshCapture(") < at("void workerMain("));
     assert!(
         at("bool streamHeaders(") < at("int startSession(")
             && at("int32_t acceptFormat(") < at("int droidvm_vthost_message(")

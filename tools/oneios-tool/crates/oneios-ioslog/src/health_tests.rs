@@ -28,7 +28,19 @@ fn the_table() {
     let names: Vec<&str> = KINDS.iter().map(|k| k.name).collect();
     assert_eq!(
         names,
-        ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"]
+        [
+            "hangs",
+            "watchdog",
+            "xpc-timeouts",
+            "jetsam",
+            "crashes",
+            "respawns",
+            "sqlite-open",
+            "stuck-idle",
+            "encode-fail",
+            "audio",
+            "sensors"
+        ]
     );
     for kind in KINDS {
         assert!(!kind.texts.is_empty() && !kind.what.is_empty() && !kind.name.contains(' '), "{}", kind.name);
@@ -42,8 +54,8 @@ fn the_table() {
 #[test]
 fn the_fixture() {
     let r = report(FIXTURE);
-    assert_eq!(r.entries, 42);
-    assert_eq!(r.head(), "health.txt: the entries of a text file (ioslog show's), 42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)");
+    assert_eq!(r.entries, 48);
+    assert_eq!(r.head(), "health.txt: the entries of a text file (ioslog show's), 48 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)");
 
     // hangs: by the process that hung, with the seconds
     let hangs = kind(&r, "hangs");
@@ -77,12 +89,24 @@ fn the_fixture() {
 
     // the kernel's lines: by the process they name
     let jetsam = kind(&r, "jetsam");
-    assert_eq!((jetsam.all.count, jetsam.texts.as_slice()), (4, &[1u64, 3][..]));
+    assert_eq!((jetsam.all.count, jetsam.texts.as_slice()), (4, &[0u64, 1, 3][..]));
     assert_eq!(counts(&jetsam.names), [("MobileSafari", 2), ("Preferences", 1), ("nfcd", 1)]);
     assert_eq!(counts(&jetsam.loggers), [("kernel", 4)]);
     let crashes = kind(&r, "crashes");
     assert_eq!((crashes.all.count, crashes.texts.as_slice()), (3, &[2u64, 1][..]));
     assert_eq!(counts(&crashes.names), [("chronod", 2), ("Preferences", 1)]);
+    // launchd's throttled respawns: by the job the line names (user/501/ or system/)
+    let respawns = kind(&r, "respawns");
+    assert_eq!(respawns.all.count, 3);
+    assert_eq!(counts(&respawns.names), [("com.example.keyd", 2), ("com.example.netd", 1)]);
+    // libsqlite3's failed read/write opens: errno 0 apart, by the logger; the names are the folders
+    let sqlite = kind(&r, "sqlite-open");
+    assert_eq!((sqlite.all.count, sqlite.texts.as_slice()), (3, &[2u64, 1][..]));
+    assert_eq!(counts(&sqlite.loggers), [("photosd", 2), ("contactsd", 1)]);
+    assert_eq!(
+        counts(&sqlite.names),
+        [("/var/mobile/tmp/com.example.photosd//", 2), ("/private/var/mobile/Library/Contacts/", 1)]
+    );
     let stuck = kind(&r, "stuck-idle");
     assert_eq!(counts(&stuck.names), [("profiled", 2), ("coreauthd", 1)]);
 
@@ -110,6 +134,8 @@ fn the_lines() {
             "xpc-timeouts       4  SpringBoard 3, Preferences 1; services: com.example.photos.service 2, com.example.settings.service 1",
             "jetsam             4  MobileSafari 2, Preferences 1, and 1 more with 1",
             "crashes            3  chronod 2, Preferences 1",
+            "respawns           3  com.example.keyd 2, com.example.netd 1",
+            "sqlite-open        3  errno 0 2, other 1; photosd 2, contactsd 1; folders: /var/mobile/tmp/com.example.photosd// 2, /private/var/mobile/Library/Contacts/ 1",
             "stuck-idle         3  profiled 2, coreauthd 1",
             "encode-fail        3  chronod 2, SpringBoard 1; errors: kCMBaseObjectError_UnsupportedOperation [-12782] 2, -16993 1",
             "audio              6  started 0, webcam 1, failed at 1, failed 1, status 1, not ready 2; audiomxd 6; failures: RoutingSettings_N71.cpp:1196 1, webcamRecordingDSPList && \"Need valid DSPConfig for webcam recording\" 1",
@@ -139,7 +165,7 @@ fn the_lines() {
 fn nothing_found() {
     let r = report("2026-11-15 09:00:00.000000Z SpringBoard[30] Default [com.apple.SpringBoard:Common] a quiet boot\n");
     assert_eq!(r.entries, 1);
-    assert_eq!(r.summary(TOP), ["hangs              0", "watchdog           0", "xpc-timeouts       0", "jetsam             0", "crashes            0", "stuck-idle         0", "encode-fail        0", "audio              0  started 0, webcam 0, failed at 0, failed 0, status 0, not ready 0", "sensors            0  no accelerometer 0, no deviceMotion 0, orientation timeout 0, hid services 0, lux 0, ramps 0"]);
+    assert_eq!(r.summary(TOP), ["hangs              0", "watchdog           0", "xpc-timeouts       0", "jetsam             0", "crashes            0", "respawns           0", "sqlite-open        0  errno 0 0, other 0", "stuck-idle         0", "encode-fail        0", "audio              0  started 0, webcam 0, failed at 0, failed 0, status 0, not ready 0", "sensors            0  no accelerometer 0, no deviceMotion 0, orientation timeout 0, hid services 0, lux 0, ramps 0"]);
     assert!(r.text(TOP, true).contains("hangs              0\n    counts: HangTracer's"));
     // no entry at all: the head says so, and has no times
     let r = report("not a line of ioslog show\n");
@@ -193,7 +219,7 @@ fn the_sources() {
     assert!(is_text(text) && !is_text(dir.to_str().unwrap()) && !is_text("/nonexistent/log.txt"));
     // a text file: every entry, whatever `last` or `all`; a boot by its UUID cannot be chosen
     let r = read(text, &How::default(), "last", 0).unwrap();
-    assert_eq!((r.entries, kind(&r, "hangs").all.count), (42, 8));
+    assert_eq!((r.entries, kind(&r, "hangs").all.count), (48, 8));
     assert!(read(text, &How::default(), "all", 0).is_ok());
     let e = read(text, &How::default(), "9A6A", 0).err().unwrap().to_string();
     assert!(
@@ -209,7 +235,7 @@ fn the_sources() {
     let lines = write(text, &out).unwrap();
     assert_eq!(lines.len(), 1 + KINDS.len());
     assert!(
-        lines[0].ends_with("42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)")
+        lines[0].ends_with("48 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)")
             && lines[1].starts_with("hangs              8  109.7 s in all")
     );
     let saved = std::fs::read_to_string(&out).unwrap();
@@ -330,4 +356,19 @@ fn sensors_in_use() {
         r.line(sensors, TOP),
         "sensors            7  no accelerometer 2, no deviceMotion 1, orientation timeout 1, hid services 1, lux 1, ramps 1; backboardd 5, SpringBoard 2; usage pairs: {65280, 8} 1"
     );
+}
+
+#[test]
+fn the_reapers_kills() {
+    // XNU 12377's kill line (kern_memorystatus.c memorystatus_kill_proc): the reaper's cause is long-idle-exit, an
+    // idle-band kill below the idle threshold idle-exit; both are killing_idle_process lines (zm110, 2026-12-11: the
+    // reaper's sweeps killed none while every daemon was younger than its 240 s minimum age)
+    let r = report(concat!(
+        "2026-12-11 18:11:29.000000Z kernel.development[0] Default [com.apple.xnu:memorystatus] memorystatus: killing_idle_process pid 144 [mediasetupd] (long-idle-exit 0 75s rf:- type:daemon) 4096KB - memorystatus_available_pages: 284367 compressor_size:112027\n",
+        "2026-12-11 18:11:30.000000Z kernel.development[0] Default [com.apple.xnu:memorystatus] memorystatus: killing_idle_process pid 146 [mapspushd] (idle-exit 0 12s rf:- type:daemon) 2048KB - memorystatus_available_pages: 120000 compressor_size:112027\n",
+        "2026-12-11 18:14:21.580596Z kernel.development[0] Default [com.apple.xnu:memorystatus] 5802.557 memorystatus: killing_specific_process pid 179 [icloudmailagent] (per-process-limit 0 3s rf:- type:daemon) 11655KB - memorystatus_available_pages: 320308\n",
+    ));
+    let jetsam = kind(&r, "jetsam");
+    assert_eq!((jetsam.all.count, jetsam.texts.as_slice()), (3, &[1u64, 1, 1][..]));
+    assert_eq!(counts(&jetsam.names), [("icloudmailagent", 1), ("mapspushd", 1), ("mediasetupd", 1)]);
 }

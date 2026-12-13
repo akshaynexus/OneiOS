@@ -113,6 +113,62 @@ impl Catalog {
         }
         Known::None
     }
+
+    /// This catalog with what only `other` knows added (its switches, keys and prefixes this one lacks): `phone conf`
+    /// checks against this tool's catalog and the phone's runtime's `lib/switches.json`, so a key either knows is no
+    /// error (a runtime newer than this tool, or this tool newer than the phone's catalog: `runtime-asis` keeps the
+    /// old file beside a new xnuhost). The JSON stays this catalog's.
+    pub fn with_missing_from(mut self, other: &Catalog) -> Catalog {
+        for s in &other.switches {
+            if self.switch(&s.name).is_none() {
+                self.switches.push(s.clone());
+            }
+        }
+        for k in &other.keys {
+            if !self.keys.iter().any(|m| m.name == k.name) {
+                self.keys.push(k.clone());
+            }
+        }
+        for p in &other.prefixes {
+            if !self.prefixes.contains(p) {
+                self.prefixes.push(p.clone());
+            }
+        }
+        self
+    }
+}
+
+/// The switch catalog's source this binary was built from (runtime/switches/src/lib.rs).
+const BUILT_FROM: &str = include_str!("../../../../../runtime/switches/src/lib.rs");
+
+/// When the checkout this tool runs from (its binary's or the working directory's) has another switch catalog than
+/// the one built in: the note an unknown key's error carries (this tool is older than the catalog: rebuild it).
+pub fn stale_note() -> Option<&'static str> {
+    static NOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NOTE.get_or_init(|| {
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            roots.extend(exe.ancestors().skip(1).map(Path::to_path_buf));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.extend(cwd.ancestors().map(Path::to_path_buf));
+        }
+        let source = roots.iter().map(|r| r.join("runtime/switches/src/lib.rs")).find(|p| p.is_file())?;
+        let text = std::fs::read_to_string(&source).ok()?;
+        stale_against(&text).then(|| {
+            format!(
+                "this oneios-tool was built from an older switch catalog than {} (rebuild it: cargo build --release \
+                 --manifest-path tools/oneios-tool/Cargo.toml)",
+                source.display()
+            )
+        })
+    })
+    .as_deref()
+}
+
+/// Whether the catalog source `text` differs from the one built in.
+pub fn stale_against(text: &str) -> bool {
+    text != BUILT_FROM
 }
 
 fn text(v: &Value, key: &str) -> Result<String, String> {
@@ -239,6 +295,24 @@ mod tests {
     use super::*;
 
     /// The JSON reads back to the same rules (so a runtime's lib/switches.json checks as the built-in catalog does).
+    /// A key only the other catalog knows is known after the merge; this catalog's own rule wins for one both know.
+    #[test]
+    fn merge_and_stale() {
+        let mine = Catalog::builtin();
+        let mut other = Catalog::builtin();
+        let name = other.keys[0].name.clone();
+        other.keys[0].name = "a-key-from-a-newer-runtime".into();
+        let mut fewer = Catalog::builtin();
+        fewer.keys.retain(|k| k.name != name);
+        assert!(matches!(fewer.known("a-key-from-a-newer-runtime"), Known::None));
+        let merged = fewer.with_missing_from(&other);
+        assert!(matches!(merged.known("a-key-from-a-newer-runtime"), Known::Key(_)));
+        assert!(matches!(merged.known(&name), Known::None), "only what the other knows is added");
+        assert_eq!(mine.clone().with_missing_from(&mine).keys.len(), mine.keys.len());
+        assert!(!stale_against(BUILT_FROM));
+        assert!(stale_against("pub const SWITCHES: &[Switch] = &[];"));
+    }
+
     #[test]
     fn json_round_trip() {
         let c = Catalog::builtin();

@@ -434,7 +434,7 @@ fn reports_log() -> String {
     t += "[   341.000] xnuhost I perf:   kernel: syscall    n    11001  mean  384.52  p50   40.96  p90  196.61  p99 10485.76  max  242913.6 us\n";
     t += "[   341.000] xnuhost I perf: cpu3: 19% of a core; of its wall time 28% kernel, 6% an iOS thread's turn, 66% idle; 754 traps/s; last on host CPU 3; waited for a host CPU 12% (runnable, not running)\n";
     t += "[   341.000] xnuhost I perf: qos: the iOS threads' turns, % of each vCPU's wall time (realtime/UI/default/background): cpu0 E 0/2/10/40, cpu7 P 3/30/5/0\n";
-    t += "[   342.000] xnuhost I thermal: 30 s clocks: policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%; policy7 (cpu7) busy 12%, no time counted\n";
+    t += "[   342.000] xnuhost I thermal: 30 s clocks: policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%, ceiling now 1804 MHz; policy7 (cpu7) busy 12%, no time counted\n";
     t += "[   400.000] xnuhost I thermal: on: 29 zones; case 30.6 C (lrp), SoC 52.9 C (cpu-2-1-1), battery 29.5 C; nominal; read every 5000 ms\n";
     t += "[   410.000] xnuhost I thermal: heavy (was nominal; by SoC): case 38.4 C, SoC 95.3 C (cpu-2-1-1), battery 33.8 C\n";
     t += "[   420.000] xnuhost I thermal: 30 s: host CPU 742% of 800 (sys 340%, user 347%, irq 55%), swap in 11 out 0 KiB/s, xnuhost 297%; battery 37.7 C, Full -920 mA; case 47.3 C, SoC 95.0 C (cpu-1-0-1)\n";
@@ -559,11 +559,12 @@ fn report_tables() {
             Cell::Int(1478),
             Cell::Int(2265),
             Cell::Int(33),
-            Cell::Int(33)
+            Cell::Int(33),
+            Cell::Int(1804)
         ]
     );
     // -2: the text "cpu7"; -1: no number
-    assert_eq!(ints(&tables[3].rows[1]), [342_000, 50, 7, -2, 12, -1, -1, -1, -1]);
+    assert_eq!(ints(&tables[3].rows[1]), [342_000, 50, 7, -2, 12, -1, -1, -1, -1, -1]);
     assert_eq!(
         tables[1].rows[2],
         [
@@ -1067,4 +1068,79 @@ fn bench_log_parse_and_summary() {
         mb / total_elapsed.as_secs_f64(),
         mb
     );
+}
+
+/// `log mem`: the memory, wired and GPU tables from the guest's lasting lines (the forms of zm111), and the least available note.
+#[test]
+fn mem_tables() {
+    let text = concat!(
+        "[  6175.890] guest     oneios-mem: free 5775 MiB (5775 given back, 0 held), active 0, inactive 11, speculative 0, throttled 0, wired 278, compressor 0 MiB holding 0 MiB\n",
+        "[  6175.890] guest     oneios-mem: purgeable 0, file-backed 0, anonymous 11, secluded 0 MiB; memorystatus available 5775 MiB; RAM 5886 MiB\n",
+        "[  6208.954] guest     oneios-gpu-clients: backboardd 188+23 MiB, cameracaptured 21+0 MiB\n",
+        "[  6238.797] guest     oneios-wired: 1544 MiB: kernelcache 76, boot 278 (stolen 10, booter 0), zones 182 of a 24576 MiB map; compressor 0 apart; GPU blobs: own 755, imported 127 (counted with their owners too)\n",
+        "[  6238.797] guest     oneios-wired: owners (MiB): RESERVED 102, IOKIT 921, PTE 168, ZONE 182, STOLEN 10, SECURITY 66, kext com.apple.iokit.IOSurface 20, MLOCK 5, rest 2, unnamed 68\n",
+        "[  6260.661] guest     oneios-gpu-text: cameracaptured[60] GM p 18/651M u 633M e 0/0M d 0/0M\n",
+        "[  6260.669] guest     oneios-gpu-text: cameracaptured[60] GM cv 18/265M t 35 sh 0M bo -0M tuc 10M\n",
+        "[  6260.707] guest     oneios-gpu-text: cameracaptured[60] GH heap 22/293M used 0M top 288/0 1/0 1/0\n",
+        "[  6260.708] guest     oneios-gpu-text: cameracaptured[60] GH tex 333M pbuf 0M sbuf 149M\n",
+        "[  6269.333] guest     oneios-mem: free 1 MiB (1 given back, 0 held), active 1586, inactive 1571, speculative 15, throttled 0, wired 2868, compressor 13 MiB holding 64 MiB\n",
+        "[  6269.333] guest     oneios-mem: purgeable 18, file-backed 1527, anonymous 1646, secluded 0 MiB; memorystatus available 1528 MiB; RAM 5886 MiB\n",
+        "[  6320.707] guest     oneios-gpu-text: cameracaptured[60] GH heap 25/267M used 1M top 260/0 1/0 1/0\n",
+        "[  6320.708] guest     oneios-gpu-text: cameracaptured[60] GH tex 142M pbuf 0M sbuf 237M\n",
+        "[  6320.709] guest     oneios-gpu-text: cameracaptured[60] GH top p n 14 r 96M\n",
+        "[  6320.710] guest     oneios-gpu-text: cameracaptured[60] GK rt 7/0M tx 16/2M ob 19/40M hp 35/0M yc 10\n",
+        "[  6320.711] guest     oneios-gpu-text: cameracaptured[60] GK vw 0 big 0/0M co 11 sh 0/0M hd 150M sp 0M\n",
+        "[  6320.712] guest     oneios-gpu-text: cameracaptured[60] GO pitch f80 1179x2556 u1\n",
+        "[  6320.713] guest     oneios-gpu-text: cameracaptured[60] GO pitch f1 143x59 u1\n",
+        "[  6320.714] guest     oneios-gpu-text: cameracaptured[60] GO host f10 2304x1650 u4\n",
+        "[  6320.715] guest     oneios-gpu-text: backboardd[62] GP ev 61182 mk 68538 ck 440187/10\n",
+        "[  6330.715] guest     oneios-gpu-text: backboardd[62] GP ev 68660 mk 77009 ck 551386/10\n",
+        "[  6340.715] guest     oneios-gpu-text: SpringBoard[30] GK rt 1/2M tx 3/0M ob 0/0M hp 0/0M yc 0\n",
+        "[  6340.716] guest     oneios-gpu-text: SpringBoard[30] GK vw 2 big 0/0M co 0 sh 0/0M hd 16M sp 4M\n",
+        "[  6350.715] guest     oneios-gpu-text: backboardd[62] GK rt 15979/2703M tx 3/0M ob 143/106M hp 248/38M yc 10\n",
+        "[  6350.716] guest     oneios-gpu-text: backboardd[62] GK vw 0 big 28/364M co 67 sh 0/0M hd 3262M sp 0M\n",
+        "[  6350.717] guest     oneios-gpu-text: backboardd[62] GF rf 293 renderCommandEncoder: render encoder: a gap\n",
+        "[  6360.717] guest     oneios-gpu-text: backboardd[62] GF rf 7 commit: another\n",
+    );
+    let log = parse::parse("m", text.as_bytes());
+    let (tables, notes) = oneios_log::mem::mem(&log);
+    assert_eq!(tables.len(), 6);
+    // the kinds table: a process's GK rows with the GH top before them; one with no big heap has no top cells
+    assert_eq!(tables[3].rows.len(), 3);
+    assert_eq!(tables[3].rows[0][2], Cell::text("cameracaptured"));
+    assert_eq!(ints(&tables[3].rows[0][3..20]), [7, 0, 16, 2, 19, 40, 35, 0, 10, 0, 0, 0, 11, 0, 0, 150, 0]);
+    assert_eq!(tables[3].rows[0][20..], [Cell::text("p"), Cell::Int(14), Cell::Int(96)]);
+    assert_eq!(tables[3].rows[1][2], Cell::text("SpringBoard"));
+    assert_eq!(ints(&tables[3].rows[1][3..20]), [1, 2, 3, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 16, 4]);
+    assert_eq!(tables[3].rows[1][20..], [Cell::None, Cell::None, Cell::None]);
+    // the copies table: the cause, the format, the size, the usage
+    assert_eq!(tables[4].rows.len(), 3);
+    assert_eq!(tables[4].rows[0][2..4], [Cell::text("cameracaptured"), Cell::text("pitch")]);
+    assert_eq!(ints(&tables[4].rows[0][4..]), [80, 1179, 2556, 1]);
+    assert_eq!(tables[4].rows[2][3], Cell::text("host"));
+    // the pool table
+    assert_eq!(tables[5].rows.len(), 2);
+    assert_eq!(ints(&tables[5].rows[1][3..]), [68660, 77009, 551386, 10]);
+    let note = |part: &str| assert!(notes.iter().any(|n| n.contains(part)), "no {part:?} in {notes:?}");
+    note("cameracaptured 11 copies of 19 (40 MiB, kinds by cause: pitch 2)");
+    note("the pool's busiest 10 s in backboardd: 68660 events, 77009 passes of its block-maker thread at 6330.715");
+    note("the biggest heap of cameracaptured, at the row where it reached furthest: 260 MiB, placement (the program names each offset), 14 resources live, reached 96 MiB");
+    // a pile of render targets (zm126) and the refused command buffers' rows: their sum and the first row's reason
+    note("backboardd held 15979 render targets of its own memory (2703 MiB) at 6350.716");
+    note("backboardd: 300 command buffers ended without their work done (GF rf), the first row at 6350.717: renderCommandEncoder: render encoder: a gap");
+    assert!(!notes.iter().any(|n| n.contains("cameracaptured held")), "{notes:?}");
+    assert_eq!(tables[0].rows.len(), 2);
+    assert_eq!(ints(&tables[0].rows[1][2..]), [5886, 1, 1586, 1571, 15, 2868, 13, 64, 1527, 1646, 18, 1528]);
+    // wired 1544: GPU own 755, imported 127, IOKIT 921, IOSurface 20, MLOCK 5, PTE 168, ZONE 182, the kernel's fixed 178
+    // (RESERVED, STOLEN, SECURITY), other 70 (rest, unnamed), the compressor 0
+    assert_eq!(ints(&tables[1].rows[0][2..]), [1544, 755, 127, 921, 20, 5, 168, 182, 178, 70, 0]);
+    assert_eq!(tables[2].rows[0][2..5], [Cell::text("cameracaptured"), Cell::Int(21), Cell::Int(0)]);
+    assert_eq!(ints(&tables[2].rows[0][5..]), [651, 633, 0, 0, 265, 18, 293, 0, 333, 149]);
+    assert!(
+        notes[0].starts_with("least available: 1528 MiB at 6269.333 (line 11) of 5886 MiB: free 1, wired 2868"),
+        "{notes:?}"
+    );
+    assert!(notes[1].contains("GPU own 755, imported 127"), "{notes:?}");
+    assert!(notes[2].contains("backboardd 188+23, cameracaptured 21+0"), "{notes:?}");
+    assert!(notes[3].contains("265 MiB"), "{notes:?}");
 }

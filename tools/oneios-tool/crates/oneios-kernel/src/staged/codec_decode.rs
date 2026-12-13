@@ -399,6 +399,85 @@ extern "C" {
     }
     s->mappedCount = 0;
     memset(s->given, 0, sizeof s->given);   // a new session's frame IDs start again
+    // OneiOS (kernel gen codec, edit 12): the encoder's kept buffers for coded pictures (the worker has stopped).
+    for (unsigned i = 0; i < 2; ++i) {
+        if (s->codedScratch[i]) IOFree(s->codedScratch[i], s->codedScratchSize[i]);
+        s->codedScratch[i] = nullptr;
+        s->codedScratchSize[i] = 0;
+    }
 }
+"#),
+    // Edit 14 (2026-12-13): the decoder's CAPTURE buffers and surfaces. spam3 (Instagram, HEVC 720x1280): decode avg
+    // 137-171 ms a picture, of it 67-89 ms waiting for a CAPTURE buffer the guest had not given back (it had 4). The
+    // worker gave a buffer back only after the Dbuf round trip, the copy and the Demt round trip; with
+    // oneios-dec-early-requeue=1 it is queued again as soon as its picture is copied into the surface (not for a drain's
+    // LAST buffer), so the Demt round trip no longer holds it. The counters say which way each went, and the surfaces the
+    // decoder sessions hold through the session's IOSurface client (each lookup is held until the session ends).
+    ("volatile uint32_t oneios_decode_us_count, oneios_decode_us_max;\n}\n",
+     r#"volatile uint32_t oneios_decode_us_count, oneios_decode_us_max;
+// OneiOS (kernel gen codec, edit 14, 2026-12-13): oneios-dec-early-requeue=1 (read by OneiOSCodec.c; 0, the default: as
+// before) gives a CAPTURE buffer back as soon as its picture is in the surface; the buffers given back early and after the
+// Demt; the surfaces the decoder sessions hold looked up now, the most at once since OneiOSCodec.c's last line, the
+// lookups, and those beyond the 48 a session's table keeps.
+uint32_t oneios_decode_early_requeue = 0;
+volatile uint32_t oneios_decode_requeues[2];
+volatile uint32_t oneios_decode_surfaces[4];
+}
+"#),
+    ("    unsigned mappedCount = 0;\n};\n",
+     r#"    unsigned mappedCount = 0;
+    // OneiOS (edit 14): the surfaces this decoder session looked up (held by its IOSurface client until it closes).
+    uint32_t decodeLookups = 0;
+};
+"#),
+    ("void emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {\n",
+     r#"void requeueCapture(Session *s, unsigned index);
+// OneiOS (edit 14): whether the CAPTURE buffer went back to the device here (`early`: as soon as the picture is copied).
+bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused, bool early) {
+"#),
+    ("        failed(31, s->replyError);\n        countDecoded(s, frame, false);   // OneiOS: counted\n        return;\n",
+     "        failed(31, s->replyError);\n        countDecoded(s, frame, false);   // OneiOS: counted\n        return false;\n"),
+    ("    if (bytesused) copyFrame(s, buffer, surface);\n",
+     r#"    if (bytesused) copyFrame(s, buffer, surface);
+    // OneiOS (edit 14): the buffer is the device's again before the Demt round trip.
+    if (early) {
+        requeueCapture(s, index);
+        __atomic_fetch_add(&oneios_decode_requeues[0], 1u, __ATOMIC_RELAXED);
+    }
+"#),
+    ("    countDecoded(s, frame, bytesused != 0);   // OneiOS (2026-11-24): the decoder's counters\n}\n",
+     "    countDecoded(s, frame, bytesused != 0);   // OneiOS (2026-11-24): the decoder's counters\n    return early;\n}\n"),
+    ("                emitFrame(s, e.index, e.sec, e.bytesused);\n",
+     "                requeued = emitFrame(s, e.index, e.sec, e.bytesused, oneios_decode_early_requeue && !(e.flags & BufFlagLast));\n"),
+    ("            s->capture[e.index].queued = false;\n            if (e.bytesused && !(e.flags & BufFlagError)) {\n                requeued",
+     "            s->capture[e.index].queued = false;\n            bool requeued = false;   // OneiOS (edit 14)\n            if (e.bytesused && !(e.flags & BufFlagError)) {\n                requeued"),
+    ("            if (e.flags & BufFlagLast) endDrain(s);\n            requeueCapture(s, e.index);\n        } else if (e.kind == MediaEvtEvent && e.type == EventEos) {\n            endDrain(s);\n",
+     r#"            if (e.flags & BufFlagLast) endDrain(s);
+            if (!requeued) {
+                requeueCapture(s, e.index);
+                __atomic_fetch_add(&oneios_decode_requeues[1], 1u, __ATOMIC_RELAXED);
+            }
+        } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
+            endDrain(s);
+"#),
+    ("                if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};\n",
+     r#"                if (surface && s->knownCount >= 48) __atomic_fetch_add(&oneios_decode_surfaces[3], 1u, __ATOMIC_RELAXED);
+                if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
+                // OneiOS (edit 14): one more surface the session's client holds until it closes.
+                if (surface) {
+                    s->decodeLookups++;
+                    const uint32_t now = __atomic_add_fetch(&oneios_decode_surfaces[0], 1u, __ATOMIC_RELAXED);
+                    uint32_t most = oneios_decode_surfaces[1];
+                    while (now > most && !__atomic_compare_exchange_n(&oneios_decode_surfaces[1], &most, now, false,
+                                                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                    __atomic_fetch_add(&oneios_decode_surfaces[2], 1u, __ATOMIC_RELAXED);
+                }
+"#),
+    ("        s->knownCount = 0;\n        IOLockUnlock(s->surfaceLock);\n",
+     r#"        s->knownCount = 0;
+        // OneiOS (edit 14): the client's close gave its surfaces back.
+        __atomic_fetch_sub(&oneios_decode_surfaces[0], s->decodeLookups, __ATOMIC_RELAXED);
+        s->decodeLookups = 0;
+        IOLockUnlock(s->surfaceLock);
 "#),
 ];

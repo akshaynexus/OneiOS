@@ -64,18 +64,30 @@ pub const TABLE: &[HostDevice] = &[
             "artwork-subtype=2556",
             "corner-radius=19",
             "hz=60",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-nano-madvise=warning oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-fault-around-shared=0 oneios-ycbcr-share=1 oneios-ycbcr-narrow=1 oneios-camera-gpu-pool=1 oneios-camera-surface-copies=1 oneios-gpu-fence-waiter=1 oneios-heap-lazy=1 oneios-surface-in-place=1 oneios-ycbcr-narrow-converted=1 oneios-ycbcr-ring=8 oneios-pool-wakes=1 oneios-clock-counter=1 oneios-gpu-free-trim-mib=128 oneios-camera-live-photo=0 oneios-camera-lens-hold=1 memorystatus_reaper_minimum_age_seconds=60 memorystatus_reaper_threshold_mb=1536 oneios-camera-second=1",
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
+            "display-strips=1",
+            "decoder-av1-seq=1",
             "gpu-level=deadline",
             "cpu-ui-hold-ms=250",
+            "cpu-pin-escape-ms=8",
+            "gpu-kgsl-ui-rb=2",
             "sensors-hz=20",
-            "ram-session-reserve=2048M",
+            "sensors-batch-ms=50",
+            "ram-session-reserve=1024M",
+            "ram-relief-below=768M",
+            "ram-unlock-below=128M",
             "thermal-cap-uclamp-max=320",
             "thermal-cap-dwell-ms=120000",
         "clocks-top=oneui",
+            "camera-model=V54AP",
+            "host-provider-swap-max=64M",
+            "xhmap=auto",
+            "takeover-stops=strip",
+            "return-graceful-ms=8000",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -84,6 +96,10 @@ pub const TABLE: &[HostDevice] = &[
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",
+            "ONEIOS_CAMERA_FRAME=max",
+            "ONEIOS_CAMERA_SECOND=1",
+            "ONEIOS_CAMERA_PROVIDER_PAGEOUT=10",
+            "ONEIOS_CAMERA_LENS_GUARD=3x:2.9:0.40:3.8,5x:4.9:0.80:4.0",
         ],
         takeover: true,
     },
@@ -631,8 +647,9 @@ mod tests {
         assert!(line(&f).ends_with("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"));
         let f = parse("ro.product.model=SM-S938B\nro.product.device=pa3q\nro.soc.model=SM8750\n");
         assert!(line(&f).starts_with("host: galaxy-s25-ultra (Galaxy S25 Ultra (SM-S938, SM8750)), matched by ro.product.model=SM-S938B; defaults: panel-fallback=1440x3120@120, width=1179, height=2556, scale=3, artwork-subtype=2556, corner-radius=19, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"));
-        assert!(line(&f).contains("oneios-fault-around=8"));
-        assert!(line(&f).ends_with("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1"));
+        assert!(line(&f)
+            .contains("oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-fault-around-shared=0 oneios-ycbcr-share=1 oneios-ycbcr-narrow=1 oneios-camera-gpu-pool=1 oneios-camera-surface-copies=1 oneios-gpu-fence-waiter=1 oneios-heap-lazy=1 oneios-surface-in-place=1 oneios-ycbcr-narrow-converted=1 oneios-ycbcr-ring=8 oneios-pool-wakes=1 oneios-clock-counter=1 oneios-gpu-free-trim-mib=128 oneios-camera-live-photo=0"));
+        assert!(line(&f).ends_with("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, camera-model=V54AP, host-provider-swap-max=64M, xhmap=auto, takeover-stops=strip, return-graceful-ms=8000, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1, ONEIOS_CAMERA_FRAME=max, ONEIOS_CAMERA_SECOND=1, ONEIOS_CAMERA_PROVIDER_PAGEOUT=10, ONEIOS_CAMERA_LENS_GUARD=3x:2.9:0.40:3.8,5x:4.9:0.80:4.0"));
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
         assert!(line(&f).contains("defaults: encoder=auto, session-mode=takeover, display-ack=send"));
         assert!(line(&f).ends_with(

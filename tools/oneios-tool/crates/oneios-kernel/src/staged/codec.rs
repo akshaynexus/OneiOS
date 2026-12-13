@@ -45,6 +45,35 @@
 ///    its high byte). A tile session's SPS is always cropped to the tile size (the host may code it larger than asked,
 ///    to its encoder's smallest). oneios_codec_pictures[] counts the pictures copied: 8-bit, 10-bit as P010, 10-bit as
 ///    8-bit (OneiOSCodec.c's counters line).
+/// 10. The gain map's one-plane surface (2026-12-11, zm73: `step 97`, `lookup 68: 0 planes`, the HEIC's gain map without
+///    data). lookupSurface takes an 'L008' surface, which has no plane table: its width, height and bytes per row are
+///    the surface's own, at the lock result's 0x28, 0x30, 0x38 (24B156's IOSurfaceClientGetWidth, GetHeight and
+///    GetBytesPerRow read the client object's 0x98, 0xa0, 0xa8; the result is the object less 0x70, as the format at
+///    0x48 and the plane count at 0x58 are), plane 1 all zero; surfaceSampleBytes gives L008 1, and the copy
+///    (OneiOSCodecPicture.h) gives such a surface's picture neutral chroma: the tile is coded monochrome.
+///    zm80: three tiles of the full surface coded, then the first edge tile refused: it came in a 512x512 surface of its
+///    own whose plane table has one plane (`lookup 69: 0 planes 1`, 0x40000 bytes: L008 by its size, a guess until the
+///    line names it); an L008 surface of one plane takes plane 0 from the table. The lookup's line names the format.
+/// 11. The encoder's surface mappings kept (2026-12-12, zm121, zm125, zm127): feedFrame wired, mapped into the kernel and
+///    unmapped the whole surface for every picture, as the decoder did before edit 6: about 1000 kernel page maps for a
+///    recording's 1080p frame and the whole 12 MP surface (about 4600) for every 512x512 tile of a HEIC. While a video
+///    recorded, xnuhost's `perf: kernel maps` were 1.1-2.2 GiB a 30 s with as much unmapped (3-150 MiB without a
+///    recording), the longest 15-84 ms under the guest's TLB lock, kernel_task (the encoder's worker is a kernel thread)
+///    at 50-130 % of a vCPU, the host's CPUs 670-715 % of 800 with the vCPUs waiting for one 25-35 % of their time, and
+///    cameracaptured's displayed preview frames 160-690 ms apart (20-25 fps against the HAL's 30). The surface's kernel
+///    mapping is now made at its first picture and kept for the session, as the decoder's are (the same `mappedSurfaces`
+///    of the Session, at most 16, released by teardown): the recorder's pool hands the same few surfaces out again and
+///    again, and a HEIC's tiles come from one surface. The pages are wired only while the mapping is made, so a process
+///    that frees its surface never waits for the session; a 17th surface is mapped for its picture alone, as before.
+///    oneios_codec_maps[] counts the mappings kept, the pictures that used a kept one, and the one-picture mappings
+///    (OneiOSCodec.c's pictures line). Boot argument oneios-codec-keep-maps=0: every picture mapped alone, as before.
+/// 12. The coded picture's buffers kept (2026-12-12, zm130): handleCoded and emitEncoded took two buffers of the coded
+///    picture's size from IOMalloc for every picture and gave them back after it; past a page or two each is kernel
+///    memory of its own, every page mapped and unmapped again. zm130's 1080p recording, coded at 116 Mbit/s (about 520
+///    KiB a picture), had 270 kernel page maps a picture (211726 in its 30 s), xnuhost's `perf: kernel maps` 852 MiB and
+///    kernel_task at 51-77 %. codedBuffer keeps both in the Session (codedScratch, grown in 256 KiB steps, freed by
+///    teardown; the worker's alone). oneios_codec_coded[] counts the kept ones made or grown and the ones taken for a
+///    picture alone (OneiOSCodec.c's coded buffers line). Boot argument oneios-codec-keep-coded=0: as before.
 pub const CODEC_HOST: &[(&str, &str)] = &[
     ("    memcpy(out + at, s->sps + 3, 12); at += 12;   // profile space/tier/idc, compatibility flags, constraint flags, level\n",
      concat!("    // OneiOS (kernel gen codec): the twelve bytes without the stream's emulation prevention bytes (00 00 03 -> 00 00),\n",
@@ -84,6 +113,11 @@ pub const CODEC_HOST: &[(&str, &str)] = &[
     uint32_t outputBytes = 1;
     bool tenBit = false;
     int32_t tileOpenError = 0;
+    // OneiOS (kernel gen codec, edit 12, 2026-12-12): the worker's buffers for a coded picture (0: its length-prefixed NAL
+    // units, handleCoded; 1: its sample buffer atoms, emitEncoded), kept for the session and grown in 256 KiB steps
+    // (codedBuffer); freed by teardown.
+    uint8_t *codedScratch[2] = {};
+    uint32_t codedScratchSize[2] = {};
 "#),
     // TEcd for a tile session.
     ("        w.header(cc(\"Efds\"), FlagHostRequest, s->uuid, request);\n",
@@ -119,9 +153,11 @@ pub const CODEC_HOST: &[(&str, &str)] = &[
     // OneiOS (kernel gen codec): the device's size (codedWidth x codedHeight) and samples (NV12 or P010), from the frame's
     // part of the surface.
     const uint32_t w = s->codedWidth, h = s->codedHeight, need = w * h * 3 / 2 * s->outputBytes;
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
-    IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
-    const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
+    // OneiOS (kernel gen codec, edit 11): the surface's kept kernel mapping (encoderSurface); memory and map stay null for
+    // it and are set for a one-picture mapping, which the lines after the copy complete and release as before.
+    IOMemoryDescriptor *memory = nullptr;
+    IOMemoryMap *map = nullptr;
+    const uint8_t *surface = encoderSurface(s, view, &memory, &map);
     if (surface && need <= out.length && copyArea(out.bytes, s->outputBytes, w, h, surface, view, originX, originY, areaWidth, areaHeight)) {
         // copied: counted by the samples it had and the device takes (8-bit, 10-bit as P010, 10-bit as 8-bit)
         const unsigned path = surfaceSampleBytes(view.format) == 1 ? 0 : s->outputBytes == 2 ? 1 : 2;
@@ -133,13 +169,21 @@ pub const CODEC_HOST: &[(&str, &str)] = &[
      concat!("#include \"DroidVMVTWire.h\"\n#include \"OneiOSCodecPicture.h\"   // OneiOS (kernel gen codec): oneios_yuv_copy_area, oneios_hevc_sps_crop\n",
              "// OneiOS (kernel gen codec, 2026-11-23): the pictures copied for the device: 8-bit, 10-bit as P010, 10-bit as 8-bit\n",
              "// (OneiOSCodec.c's counters line).\n",
-             "extern \"C\" { volatile uint32_t oneios_codec_pictures[3]; }\n")),
+             "extern \"C\" { volatile uint32_t oneios_codec_pictures[3]; }\n",
+             "// OneiOS (kernel gen codec, edit 11, 2026-12-12): the encoder's surface mappings: kept for the session, pictures that\n",
+             "// used a kept one, one-picture mappings (OneiOSCodec.c's pictures line); 0 in oneios_codec_keep_maps (boot argument\n",
+             "// oneios-codec-keep-maps=0, read by OneiOSCodec.c) maps every picture alone, as before.\n",
+             "extern \"C\" { volatile uint32_t oneios_codec_maps[3]; uint32_t oneios_codec_keep_maps = 1; }\n",
+             "// OneiOS (kernel gen codec, edit 12, 2026-12-12): coded pictures' buffers: kept ones made or grown, ones taken for a\n",
+             "// picture alone; 0 in oneios_codec_keep_coded (boot argument oneios-codec-keep-coded=0) takes every one alone, as before.\n",
+             "extern \"C\" { volatile uint32_t oneios_codec_coded[2]; uint32_t oneios_codec_keep_coded = 1; }\n")),
     // The copy of a frame's part (before feedFrame, which calls it).
     ("// The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).\n",
      r#"// OneiOS (kernel gen codec): the bytes a sample of a surface the encoder takes: 1 for 420v and 420f, 2 for x420 and xf20
-// (10 bits in the high bits of 16: P010's layout); 0 for any other.
+// (10 bits in the high bits of 16: P010's layout), 1 for L008 (one plane, the gain map's: coded monochrome, edit 10); 0 for
+// any other.
 uint32_t surfaceSampleBytes(uint32_t format) {
-    if (format == cc("420v") || format == cc("420f")) return 1;
+    if (format == cc("420v") || format == cc("420f") || format == cc("L008")) return 1;
     if (format == cc("x420") || format == cc("xf20")) return 2;
     return 0;
 }
@@ -154,6 +198,37 @@ bool copyArea(uint8_t *to, uint32_t toBytes, uint32_t w, uint32_t h, const uint8
                                          {view.plane[1].offset, view.plane[1].width, view.plane[1].height, view.plane[1].bytesPerRow}};
     return oneios_yuv_copy_area(to, toBytes, w, h, surface, surfaceSampleBytes(view.format), planes, originX, originY, areaWidth,
                                 areaHeight) != 0;
+}
+
+// OneiOS (kernel gen codec, edit 11, 2026-12-12): the frame's surface through its kernel mapping, made at the surface's first
+// picture and kept for the session as the decoder's are (Session::mappedSurfaces, at most 16, released by teardown; only
+// the encoder's worker calls this). Upstream wired, mapped and unmapped the whole surface for every picture: about 1000
+// kernel page maps a 1080p frame, the whole 12 MP surface for every 512x512 tile of a HEIC (zm127: 1.1-2.2 GiB of kernel
+// maps a 30 s while recording, kernel_task at 100-130 % of a vCPU, the preview's frames up to 690 ms apart). The pages
+// are wired only while the mapping is made, so a process that frees its surface never waits for the session. A surface
+// past the 16, or with oneios-codec-keep-maps=0, is mapped for its picture alone: *memory (prepared) and *map are set,
+// and the caller completes and releases them after the copy, as before.
+const uint8_t *encoderSurface(Session *s, const SurfaceView &view, IOMemoryDescriptor **memory, IOMemoryMap **map) {
+    for (unsigned i = 0; i < s->mappedCount; ++i) {
+        if (s->mappedSurfaces[i].id == view.id && s->mappedSurfaces[i].base == view.base) {
+            oneios_codec_maps[1] = oneios_codec_maps[1] + 1;
+            return s->mappedSurfaces[i].bytes;
+        }
+    }
+    IOMemoryDescriptor *m = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
+    if (!m || m->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(m); return nullptr; }
+    IOMemoryMap *mm = m->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    uint8_t *bytes = mm ? reinterpret_cast<uint8_t *>(mm->getVirtualAddress()) : nullptr;
+    if (bytes && oneios_codec_keep_maps && s->mappedCount < 16) {
+        m->complete();
+        s->mappedSurfaces[s->mappedCount++] = {view.id, view.base, m, mm, bytes};
+        oneios_codec_maps[0] = oneios_codec_maps[0] + 1;
+        return bytes;
+    }
+    oneios_codec_maps[2] = oneios_codec_maps[2] + 1;
+    *memory = m;
+    *map = mm;
+    return bytes;
 }
 
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
@@ -460,4 +535,79 @@ int queueEncodeTile(Session *s, const uint8_t *m, uint32_t n, const uint32_t *su
 "#),
     ("    case cc(\"ecfr\"):\n        if (s && s->workerRunning) {\n            IOLockLock(s->lock);\n            s->finishWanted = true;\n",
      "    case cc(\"ecfr\"): case cc(\"ecti\"):   // OneiOS: ecti, a tile session's, answered as ecfr\n        if (s && s->workerRunning) {\n            IOLockLock(s->lock);\n            s->finishType = h.type;\n            s->finishWanted = true;\n"),
+    // A one-plane L008 surface (the gain map) looked up (edit 10).
+    ("        good = view.id == id && view.base && view.size && view.planes == 2;\n",
+     r#"        // OneiOS (kernel gen codec, edit 10): a one-plane L008 surface (the HDR gain map, zm73's `lookup 68: 0 planes`)
+        // has no plane table (planes 0); its size and rows are the surface's own: width, height and bytes per row at the
+        // lock result's 0x28, 0x30 and 0x38 (IOSurfaceClientGetWidth, GetHeight and GetBytesPerRow read the client
+        // object's 0x98, 0xa0 and 0xa8, less 0x70, as format 0x48 and planes 0x58 are; 24B156's IOSurface.framework).
+        // Plane 1 stays all zero: the copy gives the picture neutral chroma (OneiOSCodecPicture.h).
+        // zm80: after three tiles of the full surface the edge tile came in a 512x512 surface of its own with a one-plane
+        // table (`lookup 69: 0 planes 1`, size 0x40000: one byte a texel, L008 by its size; that line had no format),
+        // refused as two-plane-only. Such a surface's plane 0 is the table's.
+        if (view.planes <= 1 && view.format == cc("L008")) {
+            if (view.planes == 0) view.plane[0] = {u64(0x28), u64(0x30), 0, u64(0x38)};
+            view.plane[1] = {0, 0, 0, 0};
+            good = view.id == id && view.base && view.size && view.plane[0].width && view.plane[0].height &&
+                   view.plane[0].bytesPerRow >= view.plane[0].width &&
+                   view.plane[0].offset + view.plane[0].bytesPerRow * view.plane[0].height <= view.size;
+            if (!good) failed(40, int32_t(view.planes));
+        } else {
+        good = view.id == id && view.base && view.size && view.planes == 2;
+"#),
+    ("        if (!good) failed(40, int32_t(view.planes));\n    } else {\n        failed(41, status);\n    }\n",
+     "        if (!good) failed(40, int32_t(view.planes));\n        }\n    } else {\n        failed(41, status);\n    }\n"),
+    // The lookup's line says the surface's format too (edit 10, zm80: which surfaces the gain map's tiles come in).
+    ("    trace(\"lookup %u: %#x planes %u base %#llx size %#llx\", id, status, view.planes, view.base, view.size);\n",
+     concat!(
+         "    trace(\"lookup %u: %#x planes %u format %c%c%c%c base %#llx size %#llx\", id, status, view.planes,\n",
+         "          char(view.format >> 24), char(view.format >> 16), char(view.format >> 8), char(view.format), view.base, view.size);\n"
+     )),
+    // Edit 12: the coded picture's buffers kept for the session (before emitEncoded, the first user).
+    ("// Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).\n",
+     r#"// OneiOS (kernel gen codec, edit 12, 2026-12-12): a buffer of at least `bytes` for a coded picture, kept in the session
+// (Session::codedScratch[slot], grown in 256 KiB steps, freed by teardown; only the encoder's worker calls this). Upstream
+// took two of a coded picture's size from IOMalloc for every picture and gave them back after it: past a page or two
+// each is kernel memory of its own, every page of it mapped and unmapped again (zm130's 1080p recording at 116 Mbit/s:
+// about 520 KiB a picture, 270 kernel page maps a picture, 852 MiB a 30 s, under the guest's TLB lock). *own is set where
+// the buffer is the caller's to free: oneios-codec-keep-coded=0 (oneios_codec_keep_coded 0) or no memory for the kept one.
+uint8_t *codedBuffer(Session *s, unsigned slot, uint32_t bytes, bool *own) {
+    *own = false;
+    if (oneios_codec_keep_coded) {
+        if (s->codedScratchSize[slot] >= bytes) return s->codedScratch[slot];
+        if (s->codedScratch[slot]) IOFree(s->codedScratch[slot], s->codedScratchSize[slot]);
+        const uint32_t size = (bytes + 0x3ffffu) & ~0x3ffffu;
+        s->codedScratch[slot] = size >= bytes ? static_cast<uint8_t *>(IOMalloc(size)) : nullptr;
+        s->codedScratchSize[slot] = s->codedScratch[slot] ? size : 0;
+        if (s->codedScratch[slot]) {
+            oneios_codec_coded[0] = oneios_codec_coded[0] + 1;
+            return s->codedScratch[slot];
+        }
+    }
+    oneios_codec_coded[1] = oneios_codec_coded[1] + 1;
+    *own = true;
+    return static_cast<uint8_t *>(IOMalloc(bytes));
+}
+
+// Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
+"#),
+    ("    uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(bytesused + 64));\n    if (!avcc) return;\n",
+     concat!("    bool avccOwn = false;   // OneiOS (kernel gen codec, edit 12): the session's kept buffer (codedBuffer)\n",
+             "    uint8_t *avcc = codedBuffer(s, 0, bytesused + 64, &avccOwn);\n",
+             "    if (!avcc) return;\n")),
+    ("    IOFree(avcc, bytesused + 64);\n}\n",
+     "    if (avccOwn) IOFree(avcc, bytesused + 64);   // OneiOS (kernel gen codec, edit 12)\n}\n"),
+    (r#"    uint8_t *sbuf = static_cast<uint8_t *>(IOMalloc(capacity));
+    uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
+    if (!sbuf || !message) { if (sbuf) IOFree(sbuf, capacity); if (message) IOFree(message, MaxGuestMessage); return; }
+"#,
+     r#"    // OneiOS (kernel gen codec, edit 12): a coded picture's sample buffer in the session's kept buffer (codedBuffer, the
+    // worker's); a dropped frame's (no data, 4 KiB, answered from any thread) from IOMalloc, as before.
+    bool sbufOwn = true;
+    uint8_t *sbuf = data ? codedBuffer(s, 1, capacity, &sbufOwn) : static_cast<uint8_t *>(IOMalloc(capacity));
+    uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
+    if (!sbuf || !message) { if (sbuf && sbufOwn) IOFree(sbuf, capacity); if (message) IOFree(message, MaxGuestMessage); return; }
+"#),
+    ("    IOFree(sbuf, capacity);\n    IOFree(message, MaxGuestMessage);\n}\n",
+     "    if (sbufOwn) IOFree(sbuf, capacity);   // OneiOS (kernel gen codec, edit 12)\n    IOFree(message, MaxGuestMessage);\n}\n"),
 ];

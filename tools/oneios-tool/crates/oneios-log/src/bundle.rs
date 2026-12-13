@@ -350,7 +350,7 @@ fn session_switches(text: &str) -> String {
                     "display-present" => matches!(value, "ahb" | "window"),
                     "display-post" => matches!(value, "serial" | "apart"),
                     "display-drm-gpu-blit"
-                    | "gpu-kgsl-ui-rb"
+                    | "display-strips"
                     | "gpu-frame-offload"
                     | "timer-coalesce"
                     | "frame-gap-probe"
@@ -359,6 +359,7 @@ fn session_switches(text: &str) -> String {
                     | "s25-case-cpu-cap" => {
                         matches!(value, "0" | "1")
                     }
+                    "gpu-kgsl-ui-rb" => matches!(value, "0" | "1" | "2"),
                     "gpu-level" => matches!(value, "deadline" | "hold" | "governor"),
                     "gpu-down" => matches!(value, "governor" | "bottom"),
                     "session-mode" => matches!(value, "hosted" | "takeover"),

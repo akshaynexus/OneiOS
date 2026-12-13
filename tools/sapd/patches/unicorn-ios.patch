@@ -1,3 +1,56 @@
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1019,7 +1019,7 @@
+ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
+ {
+     TCGContext *tcg_ctx = uc->tcg_ctx;
+-    int prot = PROT_WRITE | PROT_READ | PROT_EXEC;
++    int prot = PROT_WRITE | PROT_READ;
+     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+     size_t size = tcg_ctx->code_gen_buffer_size;
+     void *buf;
+@@ -1030,6 +1030,7 @@
+     if (buf == MAP_FAILED) {
+         return NULL;
+     }
++    tcg_ctx->ipatool_buffer_exec = 0;   /* mapped read-write above */
+ 
+ #ifdef __mips__
+     if (cross_256mb(buf, size)) {
+@@ -2172,7 +2173,32 @@
+ }
+ 
+ 
+-#if defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) && (defined(__arm__) || defined(__aarch64__))
++/* iOS CLI processes cannot use MAP_JIT outside an app sandbox. Toggle the
++ * translation buffer between writable and executable instead of using RWX.
++ * OneiOS: only when the protection changes. JIT_CALLBACK_GUARD puts the state
++ * back after every hook callback (each shim call) and restore_jit_state at
++ * every API return; with pthread_jit_write_protect_np that is a register
++ * write, here it was an mprotect of the whole 1 GiB buffer each time (sapd-ios:
++ * 2,002 a 30 s period at 166 us). */
++void ipatool_jit_write_protect(struct uc_struct *uc, int enabled)
++{
++    TCGContext *ctx = uc->tcg_ctx;
++    int want = enabled ? 1 : 0;
++    if (ctx && ctx->initial_buffer && ctx->ipatool_buffer_exec == want) {
++        return;
++    }
++    if (ctx && ctx->initial_buffer &&
++        mprotect(ctx->initial_buffer, ctx->initial_buffer_size,
++                 PROT_READ | (enabled ? PROT_EXEC : PROT_WRITE)) != 0) {
++        perror("protect Unicorn translation buffer");
++        abort();
++    }
++    if (ctx && ctx->initial_buffer) {
++        ctx->ipatool_buffer_exec = want;
++    }
++}
++
++#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+ static bool tb_exec_is_locked(struct uc_struct *uc)
+ {
+     return uc->current_executable;
 --- a/qemu/configure
 +++ b/qemu/configure
 @@ -2152,7 +2152,7 @@
@@ -29,39 +82,17 @@
  
  #define JIT_CALLBACK_GUARD(x)                       \
  {                                                   \
---- a/qemu/accel/tcg/translate-all.c
-+++ b/qemu/accel/tcg/translate-all.c
-@@ -1019,7 +1019,7 @@
- static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
- {
-     TCGContext *tcg_ctx = uc->tcg_ctx;
--    int prot = PROT_WRITE | PROT_READ | PROT_EXEC;
-+    int prot = PROT_WRITE | PROT_READ;
-     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
-     size_t size = tcg_ctx->code_gen_buffer_size;
-     void *buf;
-@@ -2172,7 +2172,20 @@
- }
- 
- 
--#if defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) && (defined(__arm__) || defined(__aarch64__))
-+/* iOS CLI processes cannot use MAP_JIT outside an app sandbox. Toggle the
-+ * translation buffer between writable and executable instead of using RWX. */
-+void ipatool_jit_write_protect(struct uc_struct *uc, int enabled)
-+{
-+    TCGContext *ctx = uc->tcg_ctx;
-+    if (ctx && ctx->initial_buffer &&
-+        mprotect(ctx->initial_buffer, ctx->initial_buffer_size,
-+                 PROT_READ | (enabled ? PROT_EXEC : PROT_WRITE)) != 0) {
-+        perror("protect Unicorn translation buffer");
-+        abort();
-+    }
-+}
-+
-+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
- static bool tb_exec_is_locked(struct uc_struct *uc)
- {
-     return uc->current_executable;
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -651,6 +651,8 @@
+     void *code_gen_buffer;
+     void *initial_buffer;
+     size_t initial_buffer_size;
++    /* OneiOS/ipatool iOS: the translation buffer's protection now (0 read-write, 1 read-execute) */
++    int ipatool_buffer_exec;
+     size_t code_gen_buffer_size;
+     void *code_gen_ptr;
+     void *data_gen_ptr;
 --- a/uc.c
 +++ b/uc.c
 @@ -35,8 +35,7 @@

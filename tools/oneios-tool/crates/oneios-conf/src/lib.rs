@@ -209,8 +209,12 @@ fn write_file(path: &Path, text: &str) -> Result<(), Refused> {
 /// The file's text for a change: it must be UTF-8 (a change keeps every other byte as it is).
 fn text_for_change(path: &Path) -> Result<String, Refused> {
     match file::read(path) {
-        Ok(Some(b)) => String::from_utf8(b)
-            .map_err(|_| Refused::new(format!("{}: not UTF-8 text; edit it whole (`conf write`)", path.display()))),
+        Ok(Some(b)) => String::from_utf8(b).map_err(|_| {
+            Refused::new(format!(
+                "{}: not UTF-8 text; edit it whole (`conf write`, or `phone conf push FILE` for the phone)",
+                path.display()
+            ))
+        }),
         Ok(None) => Ok(String::new()),
         Err(e) => Err(Refused::new(format!("{}: {e}", path.display()))),
     }

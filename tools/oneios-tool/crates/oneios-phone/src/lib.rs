@@ -8,6 +8,7 @@
 pub mod adb;
 pub mod app;
 mod benchmark;
+pub mod camera;
 pub mod checks;
 pub mod cpu;
 pub mod cycle;
@@ -21,9 +22,12 @@ pub mod local;
 pub mod log;
 pub mod phone;
 pub mod procs;
+pub mod profile;
 pub mod pull;
 pub mod pulllog;
+pub mod pullphoto;
 pub mod qrtr;
+pub mod screenrec;
 pub mod screenshot;
 pub mod session;
 pub mod sim;
@@ -55,7 +59,7 @@ pub enum Command {
         #[arg(long)]
         ios_udid: String,
     },
-    /// Run or report a native-display benchmark (logs stay local)
+    /// Run or report a UI smoothness benchmark: S24 Ultra native KMS, S25 Ultra display helper (logs stay local)
     Benchmark {
         #[command(subcommand)]
         command: benchmark::Command,
@@ -147,6 +151,13 @@ pub enum Command {
         #[command(subcommand)]
         command: WifiCommand,
     },
+    /// One UI's camera stack through cameraserver, read only, in One UI (not during a session): `tags` (the camera
+    /// provider's vendor tags with their names) and `watch` (which tags Samsung's Camera app sends and gets across a lens
+    /// switch, from cameraserver's tag monitor). The lens switch's A/B: docs/hardware.md, runtime/bridges/camera/README.md
+    Camera {
+        #[command(subcommand)]
+        command: CameraCommand,
+    },
     /// Read-only SIM, eSIM, mobile data uplink (`wifi=cell` verdict), and Samsung `rild` AIDL `IRadio*` v2 inspection
     /// (docs/cellular.md): never prints ICCID, IMSI, EID, phone numbers, or cell identities
     Sim {
@@ -167,6 +178,32 @@ pub enum Command {
         /// Also write what the phone printed to FILE
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
+    },
+    /// Where one iOS task's host CPU goes, during a session: simpleperf on its xnuhost-tasks process (the busiest one
+    /// unless --pid), the trap path's share (futex hand-off, seccomp, signals, mmap) and the iOS addresses sampled
+    Profile {
+        /// The task process (host pid); without it, the busiest xnuhost-tasks process over one second
+        #[arg(long, value_name = "PID")]
+        pid: Option<u32>,
+        /// The iOS process by name (backboardd, cameracaptured): its task process found by CPU over 10 s against the
+        /// guest's oneios-cpu line of the same span (by rank; printed with the match)
+        #[arg(long, value_name = "NAME", conflicts_with = "pid")]
+        name: Option<String>,
+        /// Seconds to sample
+        #[arg(long, value_name = "SECONDS", default_value_t = 8, value_parser = clap::value_parser!(u64).range(1..=120))]
+        seconds: u64,
+        /// Samples a second
+        #[arg(long, value_name = "HZ", default_value_t = 2000, value_parser = clap::value_parser!(u32).range(100..=20000))]
+        hz: u32,
+        /// Lines in each list
+        #[arg(long, value_name = "N", default_value_t = 15)]
+        top: usize,
+        /// Print what the phone gave, as it came (keep it: --from reads it again)
+        #[arg(long)]
+        raw: bool,
+        /// Read FILE (the output of --raw) and not a phone
+        #[arg(long, value_name = "FILE")]
+        from: Option<String>,
     },
     /// Every process with its CPU share and RAM, read only, with or without a session: the session's own processes,
     /// the fork's watchers, the kernel's threads, and each Android or vendor process that still runs beside iOS (its
@@ -196,6 +233,21 @@ pub enum Command {
     Inject {
         #[command(subcommand)]
         command: InjectCommand,
+    },
+    /// Only during a session: every frame iOS presents for SECONDS, as xnuhost gets it (Android's screenrecord does not
+    /// see them), downscaled 1/SCALE, into OUT_DIR (frames.rgb, frames.tsv); read them with `oneios-tool screen-frames`
+    ScreenRecord {
+        /// How long (1-120)
+        #[arg(long)]
+        seconds: u32,
+        /// The downscale, a whole factor (1-8)
+        #[arg(long, default_value_t = 3)]
+        scale: u32,
+        /// Keep the frames on the phone (session/screen-record.d) after the copy
+        #[arg(long)]
+        keep: bool,
+        /// The folder on this computer
+        out: std::path::PathBuf,
     },
     /// Take the guest's standard iOS screenshot in native takeover and save the new PNG.
     Screenshot {
@@ -311,6 +363,18 @@ pub enum Command {
         /// Pull the live os_log stream (session/ioslog.log or logs/ioslog.log) directly without reading data.img
         #[arg(long)]
         live: bool,
+    },
+    /// One file or folder of iOS's Data store without copying the store, by default the newest photograph of the
+    /// Camera roll with its Live Photo movie (OUT_DIR/IMG_NNNN.HEIC, IMG_NNNN.MOV): the runtime's oneios-tool reads the
+    /// staged store on the phone (`image apfs-ls`, `image apfs-copy`, its newest checkpoint) and only the files cross adb
+    PullPhoto {
+        out_dir: String,
+        /// A file of the Data volume instead (e.g. /mobile/Media/DCIM/100APPLE/IMG_0043.HEIC)
+        #[arg(long, value_name = "GUEST_PATH")]
+        path: Option<String>,
+        /// Keep the copies on the phone (STAGE/work/pull-photo)
+        #[arg(long)]
+        keep: bool,
     },
     /// stdin to OUT with zero runs as holes (no phone needed)
     SparseWrite {
@@ -428,6 +492,43 @@ pub enum WifiCommand {
 }
 
 #[derive(clap::Subcommand)]
+pub enum CameraCommand {
+    /// The vendor tags with id, type and `section.name` (`dumpsys media.camera`); those of the lens switch's words
+    Tags {
+        /// Every vendor tag
+        #[arg(long)]
+        all: bool,
+        /// Only tags whose `section.name` has TEXT
+        #[arg(long, value_name = "TEXT")]
+        grep: Option<String>,
+        /// Also write the whole dump to FILE
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
+    /// cameraserver's tag monitor for SECONDS while you zoom across the lenses in Samsung's Camera app: each tag's
+    /// values in requests and results
+    Watch {
+        /// Comma-separated `section.name` tags (default: the zoom, the active physical camera, the crop and every
+        /// vendor tag of the lens switch's words)
+        #[arg(long, value_name = "TAGS")]
+        tags: Option<String>,
+        /// Seconds to watch
+        #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(5..=300))]
+        seconds: u64,
+        /// Also write what cameraserver printed to FILE
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
+    /// The HAL's lens-switch lines in logcat: the lenses it streams at each zoom ([SAT_DBG]), its SAT set-up and the
+    /// session values it got, Samsung's Camera app's lens taps and jump targets
+    Sat {
+        /// Also write the lines to FILE
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand)]
 pub enum SimCommand {
     /// SIM1/SIM2 state, active/stored eSIM counts, default network and `wifi=cell` verdict (default when omitted)
     Status {
@@ -484,6 +585,51 @@ pub enum InjectCommand {
         #[arg(long, default_value_t = 200)]
         ms: u32,
     },
+    /// Two fingers at X Y moving from FROM to TO percent of the screen's width apart (TO > FROM: a zoom in), in
+    /// STEPS moves over MS milliseconds (defaults 20 and 600)
+    Pinch {
+        x: f64,
+        y: f64,
+        from: f64,
+        to: f64,
+        #[arg(long, default_value_t = 20)]
+        steps: u32,
+        #[arg(long, default_value_t = 600)]
+        ms: u32,
+    },
+    /// One finger down at the first X,Y, held --hold MS, then moved through each next X,Y (each leg in STEPS moves
+    /// over MS milliseconds), then lifted: a long press that turns into a drag, e.g. Instagram's hold-to-record story
+    /// with the finger slid up to zoom in and down to zoom out: `drag 50,81.7 50,55 50,81.7 --hold 1500 --ms 8000`
+    Drag {
+        /// Points as X,Y in percent of the screen (1 to 50)
+        #[arg(required = true, num_args = 1..=50)]
+        points: Vec<String>,
+        #[arg(long, default_value_t = 500)]
+        hold: u32,
+        #[arg(long, default_value_t = 30)]
+        steps: u32,
+        #[arg(long, default_value_t = 1000)]
+        ms: u32,
+    },
+    /// A whole sequence of gestures run back to back on the phone in one go (no adb round trip between them), for
+    /// high-pace stress runs: STEPs, or lines of --file, each `tap X Y`, `swipe X1 Y1 X2 Y2 [MS [STEPS]]`,
+    /// `pinch X Y FROM TO [MS [STEPS]]`, `drag HOLD_MS MS X,Y X,Y ...`, `wait MS`, or `repeat N` ... `end`; `;` also
+    /// separates steps, `#` starts a comment. Scenarios: tools/oneios-tool/bench/*.seq
+    Seq {
+        steps: Vec<String>,
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
+    },
+}
+
+/// `X,Y` in percent of the screen.
+fn point(s: &str) -> anyhow::Result<(f64, f64)> {
+    use anyhow::Context;
+    let (x, y) = s.split_once(',').with_context(|| format!("{s:?} is not X,Y"))?;
+    Ok((
+        x.trim().parse().with_context(|| format!("x in {s:?}"))?,
+        y.trim().parse().with_context(|| format!("y in {s:?}"))?,
+    ))
 }
 
 #[derive(clap::Subcommand)]
@@ -676,6 +822,11 @@ pub fn main(cli: Cli) -> i32 {
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))
         }
+        Command::Camera { command } => Adb::connect(serial).and_then(|adb| match command {
+            CameraCommand::Tags { all, grep, save } => camera::tags(&adb, all, grep.as_deref(), &save),
+            CameraCommand::Watch { tags, seconds, save } => camera::watch(&adb, tags.as_deref(), seconds, &save),
+            CameraCommand::Sat { save } => camera::sat(&adb, &save),
+        }),
         Command::Sim { command } => Adb::connect(serial).and_then(|adb| match command {
             None => sim::status(&adb, true, &None),
             Some(SimCommand::Status { detail, save }) => sim::status(&adb, detail, &save),
@@ -688,6 +839,14 @@ pub fn main(cli: Cli) -> i32 {
         Command::Qrtr { sensors, binary, save } => {
             Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save))
         }
+        Command::Profile { pid, name, seconds, hz, top, raw, from } => {
+            let o = profile::Options { pid, name, seconds, hz, top, raw, from };
+            if o.from.is_some() {
+                profile::profile(None, &o)
+            } else {
+                Adb::connect(serial).and_then(|adb| profile::profile(Some(&adb), &o))
+            }
+        }
         Command::Procs { seconds, sort, top, kernel, raw, from } => {
             let o = procs::Options { seconds, sort, top, kernel, raw, from };
             if o.from.is_some() {
@@ -699,15 +858,38 @@ pub fn main(cli: Cli) -> i32 {
         Command::Inject { command: InjectCommand::Power } => {
             Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
         }
+        Command::Inject { command: InjectCommand::Seq { steps, file } } => {
+            let mut lines = Vec::new();
+            let read = match &file {
+                Some(f) => std::fs::read_to_string(f)
+                    .map(|t| lines.extend(t.lines().map(String::from)))
+                    .map_err(|e| anyhow::anyhow!("{f}: {e}")),
+                None => Ok(()),
+            };
+            lines.extend(steps);
+            read.and_then(|()| session::parse_steps(&lines))
+                .and_then(|st| Adb::connect(serial).and_then(|adb| session::inject_seq(&adb, &st)))
+        }
         Command::Inject { command } => {
             let g = match command {
-                InjectCommand::Power => unreachable!("power is handled above"),
-                InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
+                InjectCommand::Power | InjectCommand::Seq { .. } => unreachable!("handled above"),
+                InjectCommand::Tap { x, y } => Ok(session::Gesture::Tap { x, y }),
                 InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
-                    session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }
+                    Ok(session::Gesture::Swipe { x1, y1, x2, y2, steps, ms })
                 }
+                InjectCommand::Pinch { x, y, from, to, steps, ms } => {
+                    Ok(session::Gesture::Pinch { x, y, from, to, steps, ms })
+                }
+                InjectCommand::Drag { points, hold, steps, ms } => points
+                    .iter()
+                    .map(|p| point(p))
+                    .collect::<anyhow::Result<Vec<_>>>()
+                    .map(|points| session::Gesture::Drag { points, hold_ms: hold, steps, ms }),
             };
-            Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
+            g.and_then(|g| Adb::connect(serial).and_then(|adb| session::inject(&adb, &g)))
+        }
+        Command::ScreenRecord { seconds, scale, keep, out } => {
+            Adb::connect(serial).and_then(|adb| screenrec::record(&adb, seconds, scale, &out, keep))
         }
         Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
         Command::Backlight { command: BacklightCommand::Status } => {
@@ -762,6 +944,9 @@ pub fn main(cli: Cli) -> i32 {
         }
         Command::PullLog { out_dir, boot, keep, live } => {
             Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live))
+        }
+        Command::PullPhoto { out_dir, path, keep } => {
+            Adb::connect(serial).and_then(|adb| pullphoto::pull_photo(&adb, &out_dir, path.as_deref(), keep))
         }
         Command::PullData { out, chunk, retries, backoff, stall, verify, restart, ioslog } => Adb::connect(serial)
             .and_then(|adb| {
@@ -947,6 +1132,34 @@ mod cli_tests {
             }
             _ => panic!("expected Command::PullLog"),
         }
+
+        let photo =
+            TestPhoneCli::try_parse_from(["phone", "pull-photo", "out/photo", "--path", "/mobile/x.HEIC"]).unwrap();
+        match photo.cli.command {
+            Command::PullPhoto { out_dir, path, keep } => {
+                assert_eq!(out_dir, "out/photo");
+                assert_eq!(path.as_deref(), Some("/mobile/x.HEIC"));
+                assert!(!keep);
+            }
+            _ => panic!("expected Command::PullPhoto"),
+        }
+    }
+
+    #[test]
+    fn phone_camera_subcommands_parse() {
+        let t = TestPhoneCli::try_parse_from(["phone", "camera", "tags", "--grep", "transition"]).unwrap();
+        assert!(matches!(
+            t.cli.command,
+            Command::Camera { command: CameraCommand::Tags { all: false, grep: Some(_), save: None } }
+        ));
+        assert!(TestPhoneCli::try_parse_from(["phone", "screen-record", "--seconds", "10", "out/rec"]).is_ok());
+        assert!(TestPhoneCli::try_parse_from(["phone", "screen-record", "out/rec"]).is_err()); // --seconds is needed
+        let w = TestPhoneCli::try_parse_from(["phone", "camera", "watch", "--seconds", "20"]).unwrap();
+        assert!(matches!(
+            w.cli.command,
+            Command::Camera { command: CameraCommand::Watch { tags: None, seconds: 20, save: None } }
+        ));
+        assert!(TestPhoneCli::try_parse_from(["phone", "camera", "watch", "--seconds", "1"]).is_err());
     }
 
     #[test]

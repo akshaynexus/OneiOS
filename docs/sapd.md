@@ -82,7 +82,9 @@ is `host,assets`. `build guest all` requires the **complete** kit (`host,ios,ass
 `--no-sapd` is explicit. Normal builds do not run test suites.
 
 1. **Unicorn 2.1.4** — the pinned, SHA-256-verified host wheel; for iOS, the pinned tarball with
-   ipatool's iOS patch (`tools/sapd/patches/unicorn-ios.patch`, MIT), built by cmake into `libunicorn.a`.
+   ipatool's iOS patch (`tools/sapd/patches/unicorn-ios.patch`, MIT), built by cmake into `libunicorn.a`. On
+   Linux the archive is written by `/usr/bin/llvm-ar`/`llvm-ranlib`; on a Mac (no `/usr/bin/llvm-ar`) by Xcode's
+   own `ar`/`ranlib` (before 2026-12-13 the Mac lane failed at `libunicorn-common.a` with exit 127).
 2. **The Rust crate** — `cargo build` for the host and/or `--target aarch64-apple-ios` for the phone; the
    iOS binary is signed with ldid + `tools/sapd/sapd-ent.plist` when ldid is available. The complete
    default kit also requires ldid for its injection libraries and fails clearly when it is absent.
@@ -366,6 +368,46 @@ certificate fetch succeeds. After a successful warm-up, requests reuse the same 
 handling concurrent client connections on per-connection worker threads. The listener binds before starting the
 warm-up so a failed bind does not start a setup exchange. The App Store open on Today with its stories and
 Weather showing a forecast are the acceptance proxies.
+
+**iOS 27.2.1 (`24B156`) Storefront & Download Extensions (2026-12-12, host-tested + Xcode 27.2 built, not yet phone-booted):**
+- `kernel/patches/oneios-hosted/0124-sapd-dyld-inject.patch`: opt-in `oneios-store-download=1` (default `0`) injects
+  `ONEIOS_STORE_DOWNLOAD=1` alongside `DYLD_INSERT_LIBRARIES` for Apple ID / store targets, enabling the ported
+  `ios-redfin` `STDRDL -> volumeStoreDownloadProduct`, `STDQ` auto-download, `MinimumOSVersion` compatibility search,
+  and transient `5002` retry hooks in `OneiOSAppleID.mm`.
+- `tools/sapd/compat/OneiOSAppleID.mm`: adds iOS 27 Swift `AMSMescalFairplaySession` (`signData:bag:logKey:completionHandler:`),
+  `AMSMescalSession` (`signData:bag:error:`), and `AMSMescalFairPlay` (`signData:error:`) hooks to loopback `sapd`, plus
+  async `AMSURLProtocolHandler` (`decodeMutableData:task:completionHandler:`) sharing the same download processor as the
+  synchronous decoder.
+- `tools/sapd/src/main.rs` + `userland/config/daemons.toml`: raises `sapd-ios` active/inactive jetsam limits to 256 MB
+  (both self-raised via `memorystatus_control` on iOS startup and enforced from spawn by hosted `0134` `jetsam/floors`),
+  avoiding launchd's default 6 MB inactive limit killing Unicorn during startup.
+- `kernel/patches/oneios-hosted/0137-dynamic-trust-cache-and-adhoc-install.patch` + `userland/store/`: adds runtime
+  root-only v2 TrustCache loading (`kern.oneios_trust_load`, `oneios-dynamic-trust=1` default) and opt-in AMFI
+  bootarg-state override (`oneios-amfi-bootarg-state=3`, default `0`) so stock `installd` and `SpringBoard` install
+  and launch ad-hoc signed unencrypted User apps via `oneios-ipa` without a reboot or FairPlay DRM bypass.
+
+**No polling, no per-call protection flips (2026-12-13, host-tested + built, not yet phone-booted):** the spam1
+boot's `oneios-top` line had `sapd-ios` at 27,608 `__semwait_signal` (call 334) and 2,002 `mprotect` (call 74,
+166 us each) in one 30 s period, with 19,351 resident vm_faults behind them. Both came from Unicorn, not from
+sapd's own threads:
+- `uc_emu_start` with a timeout starts a timer thread that sleeps 2 us at a time (`usleep(TIMEOUT_STEP)` in
+  `uc.c` `_timeout_fn`) until the run ends. `tools/sapd/src/unicorn.rs` now keeps the limit itself: one watchdog
+  thread per engine waits on a condition variable until the run's deadline or until the run ends and wakes it,
+  and calls `uc_emu_stop` only when the deadline passes while the run is armed (the timeout error is the same).
+  Unicorn is started with timeout 0; its own timer is used only if the watchdog thread cannot be made.
+- ipatool's iOS patch replaced `pthread_jit_write_protect_np` (a register write) with an `mprotect` of the whole
+  translation buffer, and Unicorn calls it after every hook callback (`JIT_CALLBACK_GUARD`, each shim call) and
+  at every API return (`restore_jit_state`), mostly asking for the protection the buffer already has.
+  `tools/sapd/patches/unicorn-ios.patch` now records the buffer's protection (`ipatool_buffer_exec` in
+  `TCGContext`) and calls `mprotect` only when it changes; W^X is kept.
+Host tests: `cargo test` in `tools/sapd` (28 tests: a watchdog test that a run past its deadline is stopped once
+and a run that ends in time never is, and a real Unicorn run ended at its end address and an endless `jmp $`
+stopped by the deadline), and `scripts/sapd/host-test.sh` PASS (the real engine through the watchdog: cert,
+setup and a 501-byte `X-Apple-ActionSignature` from Apple's servers). The patch applies to the pinned 2.1.4
+tarball; `oneios-tool build guest sapd --component ios --no-host --no-assets` on the Mac built `sapd-ios` with it
+(unsigned there; ldid-signed with `sapd-ent.plist` here, sha256 `80bc180f...`).
+What a boot should show: `sapd-ios` in `oneios-top` with `__semwait_signal` near 0 and `mprotect` a small
+fraction of 2,002 per 30 s while signing, and its resident faults down with them.
 
 ## References
 

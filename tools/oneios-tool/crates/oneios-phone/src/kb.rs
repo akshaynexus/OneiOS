@@ -239,7 +239,11 @@ mod tests {
         for build in ["24A446", "24B156"] {
             let files = sources(&repo, build).unwrap();
             assert!(files.iter().any(|(n, _)| n == "match/fixtures/fileset-24A446-symbols.json"), "{build}");
-            assert_eq!(files.len(), 9, "{build}: {files:?}");
+            // The six records and the filesets the matcher folders hold: 23F84 and 24A446 in external/XnuPrelink and
+            // the kernel base's kit; a third (a macOS build's) only where the upstream UniXNU kit is checked out too.
+            assert_eq!(files.iter().filter(|(n, _)| !n.starts_with("match/")).count(), 6, "{build}: {files:?}");
+            assert!(files.iter().any(|(n, _)| n == "match/fixtures/fileset-23F84-symbols.json"), "{build}");
+            assert!((8..=9).contains(&files.len()), "{build}: {files:?}");
         }
     }
 }
