@@ -200,6 +200,9 @@ fn virtio_device() {
     let dev = onecamera::virtio_camera::create(0x0a00_0000, 40, Some(Arc::clone(&camera))).expect("the device");
     assert_eq!(dev.mmio_read(0x08, 4), u64::from(OC_VIRTIO_DEVICE_ID));
     assert_eq!(dev.mmio_read(0x100, 4), u64::from(OC_PROTO_VERSION));
+    // ONEIOS_CAMERA_FRAME unset: this host delivers 1920x1080 at most, and says so
+    assert_eq!(dev.mmio_read(0x100 + u64::from(OC_CONFIG_FRAME_BYTES), 4), u64::from(OC_FRAME_BYTES_LEGACY));
+    assert_eq!(dev.mmio_read(0x108, 4), 0);
     let rings = GuestRam::new(2 * RING_BYTES as usize);
     let driver = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0, 2, QN, rings.pa(0)).expect("the guest's driver");
     let mut g = Guest { driver, _rings: rings, io: GuestRam::new(0x1000) };
@@ -215,7 +218,7 @@ fn virtio_device() {
     assert!(len == Some(8) && reply.status == libc::ENOTSUP as u32);
     let start =
         |role, width, height, fps| OcRequest { code: OC_CMD_START, role, width, height, fps, ..Default::default() };
-    let (len, reply) = g.command(&start(OC_ROLE_WIDE, 4000, 3000, 0));
+    let (len, reply) = g.command(&start(OC_ROLE_WIDE, OC_MAX_WIDTH + 2, 3000, 0));
     assert!(len == Some(8) && reply.status == libc::EINVAL as u32);
 
     // Start with three buffers posted: frames arrive in them, in order, each the test picture.
@@ -295,6 +298,29 @@ fn virtio_device() {
     assert!(len == Some(8) && reply.status == 0);
     let (len, reply) = g.command(&OcRequest { code: OC_CMD_TORCH, role: 0, width: 0, ..Default::default() });
     assert!(len == Some(8) && reply.status == 0);
+    // Zoom over Queue 0: a ratio x1000 for the running camera (role 0) or a role, whether or not it streams; outside
+    // 100..=100000 or a value that is not a role: EINVAL. The wide stream keeps running (no restart).
+    for (role, ratio, status) in [
+        (0, 3000, 0),
+        (OC_ROLE_WIDE, 600, 0),
+        (OC_ROLE_TELE5, 5000, 0),
+        (OC_ROLE_WIDE, 99, libc::EINVAL),
+        (OC_ROLE_WIDE, 100_001, libc::EINVAL),
+        (OC_ROLE_OTHER + 1, 1000, libc::EINVAL),
+    ] {
+        let (len, reply) = g.command(&OcRequest { code: OC_CMD_ZOOM, role, width: ratio, ..Default::default() });
+        assert!(len == Some(8) && reply.status == status as u32, "zoom {role} {ratio}: {}", reply.status);
+    }
+    g.post_frame(buffer(1), OC_BUFFER_BYTES);
+    let (pa, n) = g.wait_frame().expect("wide frames go on after the zoom");
+    assert!(n > OC_FRAME_DATA && frame_at(pa).role == OC_ROLE_WIDE);
+    // A buffer posted while a frame made with none posted waits in the ring is filled at the post (the device's kick,
+    // 2026-12-11), not at the helper's next frame: it is back before the post returns.
+    nap(100);
+    g.post_frame(buffer(2), OC_BUFFER_BYTES);
+    let (id, n) = g.driver.reap(OC_QUEUE_FRAME).expect("the waiting frame goes into the buffer at its post");
+    let pa = g.driver.desc_addr(OC_QUEUE_FRAME, id % u32::from(QN));
+    assert!(n > OC_FRAME_DATA && frame_at(pa).role == OC_ROLE_WIDE && frame_at(pa).status == 0);
     // A guest that resets the device with the camera on: the camera is stopped.
     g.driver.write(0x70, 0);
     nap(150);
@@ -304,4 +330,134 @@ fn virtio_device() {
     nap(100);
     assert_eq!(camera.frame(&mut none, &mut picture), Err(ReadError::Again));
     camera.close(); // the device keeps its Arc; the helper goes with its socket
+}
+
+/// Closes the helpers when dropped (a test's end, or its panic): their frames go into guest buffers of the test.
+struct CloseOnDrop(Arc<Camera>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Two cameras at once (2026-12-12, a multi-camera session: OC_CMD_START2): the stream's wide camera and the second
+/// camera's front one, each from its own helper process, through the one frame queue, each frame with its role and a
+/// sequence of its own; STOP2 leaves the stream running; START2 is refused with the switch off, without a stream, for
+/// another pair and beside a stream too fast for it.
+#[test]
+fn second_camera() {
+    testing::install();
+    let camera = Arc::new(Camera::helper(HELPER, Some("test")).expect("the helper starts"));
+    assert_eq!(camera.list(OC_MAX_CAMERAS as usize, Duration::from_secs(5)).len(), 5);
+    let start2 =
+        |role, width, height, fps| OcRequest { code: OC_CMD_START2, role, width, height, fps, ..Default::default() };
+    let start =
+        |role, width, height, fps| OcRequest { code: OC_CMD_START, role, width, height, fps, ..Default::default() };
+
+    // The switch off (every phone but the S25 Ultra): ENOTSUP, whatever runs.
+    {
+        let off = onecamera::virtio_camera::create_with(0x0a10_0000, 41, Some(Arc::clone(&camera)), false)
+            .expect("the device");
+        let rings = GuestRam::new(2 * RING_BYTES as usize);
+        let driver = Driver::up(off.clone() as Arc<dyn MmioDevice>, 0, 2, QN, rings.pa(0)).expect("the driver");
+        let mut g = Guest { driver, _rings: rings, io: GuestRam::new(0x1000) };
+        let (len, reply) = g.command(&start2(OC_ROLE_FRONT, 640, 480, 30));
+        assert!(len == Some(8) && reply.status == libc::ENOTSUP as u32, "{}", reply.status);
+        assert!(camera.second_if_any().is_none(), "no second helper is started with the switch off");
+    }
+
+    let dev = onecamera::virtio_camera::create_with(0x0a20_0000, 42, Some(Arc::clone(&camera)), true).expect("on");
+    let rings = GuestRam::new(2 * RING_BYTES as usize);
+    let driver = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0, 2, QN, rings.pa(0)).expect("the guest's driver");
+    let mut g = Guest { driver, _rings: rings, io: GuestRam::new(0x1000) };
+    let status = |g: &mut Guest, r: &OcRequest| {
+        let (len, reply) = g.command(r);
+        assert_eq!(len, Some(8));
+        reply.status as i32
+    };
+    // No stream: EAGAIN. Another pair, or sizes beyond the transport's: EINVAL.
+    assert_eq!(status(&mut g, &start2(OC_ROLE_FRONT, 640, 480, 30)), libc::EAGAIN);
+    assert_eq!(status(&mut g, &start2(OC_ROLE_ULTRAWIDE, 640, 480, 30)), libc::EINVAL);
+    assert_eq!(status(&mut g, &start2(OC_ROLE_FRONT, OC_MAX_WIDTH + 2, 480, 30)), libc::EINVAL);
+    assert_eq!(status(&mut g, &start(OC_ROLE_TELE3, 640, 480, 30)), 0);
+    assert_eq!(status(&mut g, &start2(OC_ROLE_FRONT, 640, 480, 30)), libc::EINVAL, "only beside the wide camera");
+    // Beside a stream faster than OC_SECOND_FPS: EBUSY.
+    assert_eq!(status(&mut g, &start(OC_ROLE_WIDE, 640, 480, 60)), 0);
+    assert_eq!(status(&mut g, &start2(OC_ROLE_FRONT, 640, 480, 30)), libc::EBUSY);
+    assert!(camera.second_if_any().is_none());
+
+    // The wide stream and the front camera beside it.
+    let buffers = GuestRam::new(4 * OC_BUFFER_BYTES as usize);
+    let buffer = |i: usize| buffers.pa(i * OC_BUFFER_BYTES as usize);
+    // the helpers stop writing into the guest buffers before they go, also when an assertion fails
+    let _closed = CloseOnDrop(Arc::clone(&camera));
+    for i in 0..4 {
+        g.post_frame(buffer(i), OC_BUFFER_BYTES);
+    }
+    assert_eq!(status(&mut g, &start(OC_ROLE_WIDE, 640, 480, 30)), 0);
+    assert_eq!(status(&mut g, &start2(OC_ROLE_FRONT, 320, 240, 0)), 0);
+    let second = camera.second_if_any().expect("the second camera's helper");
+    assert_ne!(second.pid(), camera.pid());
+    let (mut wide, mut front, mut order) = ((0, 0u64), (0, 0u64), Vec::new());
+    for _ in 0..400 {
+        if wide.0 >= 8 && front.0 >= 8 {
+            break;
+        }
+        let Some((pa, n)) = g.wait_frame() else { break };
+        let f = frame_at(pa);
+        assert!(f.magic == OC_FRAME_MAGIC && f.status == 0 && n > OC_FRAME_DATA, "status {}", f.status);
+        let picture = bytes_at(pa + u64::from(OC_FRAME_DATA), f.bytes.min(OC_FRAME_BYTES_MAX) as usize);
+        assert!(is_test_picture(&f, picture));
+        if f.role == OC_ROLE_WIDE && f.fps == 60 && wide.0 == 0 {
+            // the 60 fps run's last frame, made before the helper took the restart (a race of any restart)
+            g.post_frame(pa, OC_BUFFER_BYTES);
+            continue;
+        }
+        let lane = match f.role {
+            OC_ROLE_WIDE => {
+                assert!(f.width == 640 && f.height == 480 && f.fps == 30);
+                &mut wide
+            }
+            OC_ROLE_FRONT => {
+                assert!(f.width == 320 && f.height == 240 && f.fps == 30, "the second camera at 0 fps asks 30");
+                &mut front
+            }
+            role => panic!("a frame of role {role}"),
+        };
+        assert!(f.sequence > lane.1, "each camera's sequence goes up: {} after {}", f.sequence, lane.1);
+        *lane = (lane.0 + 1, f.sequence);
+        order.push(f.role);
+        g.post_frame(pa, OC_BUFFER_BYTES);
+    }
+    assert!(wide.0 >= 8 && front.0 >= 8, "frames of both cameras: {} wide, {} front", wide.0, front.0);
+    assert!(order.windows(2).any(|w| w[0] != w[1]), "interleaved: {order:?}");
+    assert!(dev.lock().second_counts().0 >= 8);
+    // A zoom of the front camera goes to the second camera's helper; the stream goes on.
+    let zoom = OcRequest { code: OC_CMD_ZOOM, role: OC_ROLE_FRONT, width: 2000, ..Default::default() };
+    assert_eq!(status(&mut g, &zoom), 0);
+
+    // STOP2: the stream goes on, alone; STOP2 again: 0.
+    assert_eq!(status(&mut g, &OcRequest { code: OC_CMD_STOP2, ..Default::default() }), 0);
+    assert_eq!(dev.lock().second_counts(), (0, 0));
+    for _ in 0..4 {
+        let Some((pa, _)) = g.wait_frame() else { break };
+        g.post_frame(pa, OC_BUFFER_BYTES);
+    }
+    for _ in 0..10 {
+        let (pa, n) = g.wait_frame().expect("the stream goes on after STOP2");
+        assert!(n > OC_FRAME_DATA && frame_at(pa).role == OC_ROLE_WIDE && frame_at(pa).status == 0);
+        g.post_frame(pa, OC_BUFFER_BYTES);
+    }
+    assert_eq!(status(&mut g, &OcRequest { code: OC_CMD_STOP2, ..Default::default() }), 0);
+
+    // START2 again: the same helper; a START of another role stops the second camera.
+    assert_eq!(status(&mut g, &start2(OC_ROLE_FRONT, 640, 480, 30)), 0);
+    assert_eq!(camera.second_if_any().map(|s| s.pid()), Some(second.pid()));
+    assert_eq!(status(&mut g, &start(OC_ROLE_ULTRAWIDE, 640, 480, 30)), 0);
+    assert_eq!(dev.lock().second_counts(), (0, 0));
+    assert_eq!(status(&mut g, &start2(OC_ROLE_FRONT, 640, 480, 30)), libc::EINVAL);
+    drop(second);
+    camera.close(); // the second camera's helper first, then the stream's
+    assert!(camera.second_if_any().is_none());
 }

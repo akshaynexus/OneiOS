@@ -10,12 +10,17 @@
 #import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include "OneiOSCamera.h"
+#include "oneios_camera_pool.h"
+#include "oneios_camera_formats.h"
 #include "oneios_camera.h"
+#include "oneios_camera_reader.h"
+#include <sys/mman.h>
 
 typedef struct OpaqueCMBaseObject *Obj;
 struct base_class { uint64_t version, size; void *equal, *invalidate, *finalize, *desc;
@@ -64,7 +69,8 @@ int main(void)
                              .format = OC_FMT_NV12, .bytes = sizeof picture, .role = OC_ROLE_WIDE, .orientation = 90, .fps = 30 };
     struct oneios_camera_frame header;
     oca_header(&header, &wire, OC_FACING_BACK, mach_absolute_time());
-    NSMutableData *file = [NSMutableData dataWithLength:2 * sizeof(struct oneios_camera_command)];
+    // the reader writes FORMAT, then META (2026-12-11: the capture results), then reads the frame
+    NSMutableData *file = [NSMutableData dataWithLength:3 * sizeof(struct oneios_camera_command)];
     [file appendBytes:&header length:sizeof header];
     [file appendBytes:picture length:sizeof picture];
     CHECK([file writeToFile:@(node) atomically:NO]);
@@ -118,7 +124,7 @@ int main(void)
             d[(id)kCVPixelBufferWidthKey] != nil && d[(id)kCVPixelBufferHeightKey] != nil &&
             d[(id)kCVPixelBufferBytesPerRowAlignmentKey] != nil &&
             d[(id)kCVPixelBufferPlaneAlignmentKey] != nil &&
-            [d[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] == kCVPixelFormatType_14Bayer_BGGR);
+            [d[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] == 0x62766338u /* 'bvc8', as an iPhone18,2 ISP (5f190277) */);
     }
     // WhiteBalanceGain: listed (CMCapture asks it with requireSupported) and 1.0 each in 4.12 fixed point
     NSDictionary *wb = (__bridge_transfer NSDictionary *)prop(stream, "WhiteBalanceGain");
@@ -156,13 +162,48 @@ int main(void)
     NSDictionary *attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
                              (id)kCVPixelBufferWidthKey: @32, (id)kCVPixelBufferHeightKey: @24, (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
     CHECK(CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attrs, &pool) == 0);
-    __block int given = 0; __block int y_left = -1, y_right = -1, c = -1;
+    __block int given = 0; __block int y_left = -1, y_right = -1, c = -1; __block bool pts_valid = false;
+    __block int tone_curve = -1, sensor_id = -1;
+    // EXIF, the gain map's BrightnessValue, the white balance gains and the lock flags (docs/camera-pipeline.md 1.4, 3.3, 3.5)
+    __block int focal35 = -1, metering = -1, iso_base = -1, awb_r = -1, awb_combo_b = -1, ae_locked = -1, af_stable = -1, has_cct = -1;
+    __block double brightness = -1000; __block bool brightness_float = false;
+    CFStringRef (^mdk)(const char *) = ^CFStringRef(const char *name) {
+      char symbol[96];
+      snprintf(symbol, sizeof(symbol), "kFigCaptureStreamMetadata_%s", name);
+      CFStringRef *k = dlsym(RTLD_DEFAULT, symbol);
+      return k && *k ? *k : (__bridge CFStringRef)[NSString stringWithUTF8String:name];
+    };
+    CFStringRef *tc_key = dlsym(RTLD_DEFAULT, "kFigCaptureStreamMetadata_ToneCurve"), *si_key = dlsym(RTLD_DEFAULT, "kFigCaptureStreamMetadata_SensorID");
+    CFStringRef *md_key = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+    CFStringRef *pts_key = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp");
     void (^handler)(CVPixelBufferRef, CMTime) = ^(CVPixelBufferRef pb, CMTime t) {
-      (void)t;
       CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
       const uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
       y_left = yp[0]; y_right = yp[31]; c = cp[0];
       CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+      // the frame statistics' pts (the still image device machine waits for a valid one): the frame's own time
+      CFDictionaryRef md = md_key ? CVBufferCopyAttachment(pb, *md_key, NULL) : NULL;
+      CFDictionaryRef od = md ? CFDictionaryGetValue(md, pts_key ? *pts_key : CFSTR("OriginalPresentationTimeStamp")) : NULL;
+      CMTime ot = od ? CMTimeMakeFromDictionary(od) : kCMTimeInvalid;
+      pts_valid = CMTIME_IS_VALID(ot) && CMTimeCompare(ot, t) == 0;
+      // NRF's tuning lookup (zm45, zm49): the sensor ID and the tone curve 1 (DefaultUBMode tuning) in every frame
+      CFNumberRef tc = md ? CFDictionaryGetValue(md, tc_key ? *tc_key : CFSTR("ToneCurve")) : NULL, si = md ? CFDictionaryGetValue(md, si_key ? *si_key : CFSTR("SensorID")) : NULL;
+      if (tc) CFNumberGetValue(tc, kCFNumberIntType, &tone_curve);
+      if (si) CFNumberGetValue(si, kCFNumberIntType, &sensor_id);
+      if (md) {
+        CFNumberRef n;
+        if ((n = CFDictionaryGetValue(md, mdk("FocalLenIn35mmFilm")))) CFNumberGetValue(n, kCFNumberIntType, &focal35);
+        if ((n = CFDictionaryGetValue(md, mdk("MeteringMode")))) CFNumberGetValue(n, kCFNumberIntType, &metering);
+        if ((n = CFDictionaryGetValue(md, mdk("ISOBase")))) CFNumberGetValue(n, kCFNumberIntType, &iso_base);
+        if ((n = CFDictionaryGetValue(md, mdk("AWBRGain")))) CFNumberGetValue(n, kCFNumberIntType, &awb_r);
+        if ((n = CFDictionaryGetValue(md, mdk("AWBComboBGain")))) CFNumberGetValue(n, kCFNumberIntType, &awb_combo_b);
+        if ((n = CFDictionaryGetValue(md, mdk("BrightnessValue")))) { CFNumberGetValue(n, kCFNumberDoubleType, &brightness); brightness_float = CFNumberIsFloatType(n); }
+        CFBooleanRef b;
+        if ((b = CFDictionaryGetValue(md, mdk("AELocked")))) ae_locked = CFBooleanGetValue(b);
+        if ((b = CFDictionaryGetValue(md, mdk("AFStable")))) af_stable = CFBooleanGetValue(b);
+        has_cct = CFDictionaryContainsKey(md, mdk("CCT"));
+      }
+      if (md) CFRelease(md);
       given++;
     };
     const struct vtable *sv = vt(stream);
@@ -180,16 +221,207 @@ int main(void)
     CHECK(sc->start(stream) == 0);          // frames are given once the graph starts; the reader opens the node
     for (int i = 0; i < 300 && given == 0; i++) usleep(10000);
     CHECK(given >= 1);
+    CHECK(pts_valid);
+    CHECK(tone_curve == 1 && sensor_id == 0x0903);
+    // every frame: the lens's 35 mm focal length, pattern metering, ISO 100 at gain 1.0, neutral white balance gains (4096),
+    // nothing locked, focus stable, a BrightnessValue (a float, an APEX value) and no made-up CCT
+    CHECK(focal35 >= 10 && focal35 <= 300 && metering == 5 && iso_base == 100);
+    CHECK(awb_r == 4096 && awb_combo_b == 4096 && ae_locked == 0 && af_stable == 1 && has_cct == 0);
+    CHECK(brightness_float && brightness >= -20.0 && brightness <= 20.0);
     CHECK(y_left == 0 && y_right == 31 * 2 * 4 && c == 128);   // column 62 of 64 at x = 31 of 32
     CHECK(sc->stop(stream) == 0);
     CHECK(dc->request(device, streams, NULL) == 0 && dc->relinquish(device, streams, NULL) == 0);
     CHECK(sc->stop(stream) == 0);
     CFRelease(device);
+    // A streaming output's pool bounded (zm52): with every buffer still held by the graph, a pool of MinimumBufferCount 2
+    // makes ocp_pool_bound(2) buffers and no more; unbounded (stills, oneios-camera-pool-bound=0) it grows.
+    {
+      CVPixelBufferPoolRef small = NULL;
+      NSDictionary *pool_attrs = @{ (id)kCVPixelBufferPoolMinimumBufferCountKey: @2, (id)kCVPixelBufferPoolMaximumBufferAgeKey: @0 };
+      CHECK(CVPixelBufferPoolCreate(NULL, (__bridge CFDictionaryRef)pool_attrs, (__bridge CFDictionaryRef)attrs, &small) == 0);
+      void *taken[16];
+      unsigned n = 0;
+      while (n < 16 && (taken[n] = oneios_camera_pool_buffer(small, true)) != NULL) n++;
+      CHECK(n == ocp_pool_bound(2));
+      CVPixelBufferRelease(taken[0]);
+      taken[0] = oneios_camera_pool_buffer(small, true);   // one back: the pool gives it again
+      CHECK(taken[0] != NULL && oneios_camera_pool_buffer(small, true) == NULL);
+      void *more = oneios_camera_pool_buffer(small, false);
+      CHECK(more != NULL);
+      if (more) CVPixelBufferRelease(more);
+      for (unsigned i = 0; i < n; i++) if (taken[i]) CVPixelBufferRelease(taken[i]);
+      CVPixelBufferPoolRelease(small);
+    }
+    // The Live Photo reserve (zm88): made ahead (its OCP_LIVE_RESERVE buffers taken and given back), it gives those same
+    // surfaces again and never makes another: no surface is made on the hub, and the graph's lag cannot grow it.
+    {
+      CVPixelBufferPoolRef reserve = NULL;
+      NSDictionary *pool_attrs = @{ (id)kCVPixelBufferPoolMinimumBufferCountKey: @(OCP_LIVE_RESERVE),
+                                    (id)kCVPixelBufferPoolMaximumBufferAgeKey: @0 };
+      CHECK(CVPixelBufferPoolCreate(NULL, (__bridge CFDictionaryRef)pool_attrs, (__bridge CFDictionaryRef)attrs, &reserve) == 0);
+      CVPixelBufferRef r[OCP_LIVE_RESERVE + 1] = { NULL };
+      IOSurfaceID ids[OCP_LIVE_RESERVE] = { 0 };
+      unsigned made = 0, same = 0;
+      for (unsigned i = 0; i < OCP_LIVE_RESERVE; i++) {
+        r[i] = oneios_camera_reserve_buffer(reserve);
+        if (r[i] != NULL) {
+          made++;
+          ids[i] = CVPixelBufferGetIOSurface(r[i]) ? IOSurfaceGetID(CVPixelBufferGetIOSurface(r[i])) : 0;
+        }
+      }
+      CHECK(made == OCP_LIVE_RESERVE && oneios_camera_reserve_buffer(reserve) == NULL);
+      for (unsigned i = 0; i < OCP_LIVE_RESERVE; i++) if (r[i]) CVPixelBufferRelease(r[i]);
+      for (unsigned i = 0; i < OCP_LIVE_RESERVE; i++) {
+        r[i] = oneios_camera_reserve_buffer(reserve);
+        IOSurfaceID id = r[i] && CVPixelBufferGetIOSurface(r[i]) ? IOSurfaceGetID(CVPixelBufferGetIOSurface(r[i])) : 0;
+        for (unsigned k = 0; k < OCP_LIVE_RESERVE; k++) if (id != 0 && id == ids[k]) { same++; break; }
+      }
+      CHECK(same == OCP_LIVE_RESERVE);
+      r[OCP_LIVE_RESERVE] = oneios_camera_reserve_buffer(reserve);
+      CHECK(r[OCP_LIVE_RESERVE] == NULL);
+      for (unsigned i = 0; i <= OCP_LIVE_RESERVE; i++) if (r[i]) CVPixelBufferRelease(r[i]);
+      CVPixelBufferPoolRelease(reserve);
+    }
+    // The photograph's buffers made before the shutter (zm86-zm90): the pool own_pool makes keeps the 4 buffers made
+    // ahead (no age-out) and gives those same surfaces to the bracket's 4 asks, none new.
+    {
+      CVPixelBufferPoolRef still = (CVPixelBufferPoolRef)oneios_camera_still_pool(64, 48, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+      CVPixelBufferRef b[OCF_STILL_EARLY_BUFFERS] = { NULL };
+      IOSurfaceID ids[OCF_STILL_EARLY_BUFFERS] = { 0 };
+      unsigned made = 0, same = 0;
+      CHECK(still != NULL);
+      NSDictionary *pa = still ? (__bridge NSDictionary *)CVPixelBufferPoolGetAttributes(still) : nil;
+      CHECK(pa != nil && [pa[(id)kCVPixelBufferPoolMaximumBufferAgeKey] doubleValue] == 0.0);
+      for (unsigned i = 0; still && i < OCF_STILL_EARLY_BUFFERS; i++) {
+        if (CVPixelBufferPoolCreatePixelBuffer(NULL, still, &b[i]) == 0 && b[i] && CVPixelBufferGetIOSurface(b[i])) {
+          ids[i] = IOSurfaceGetID(CVPixelBufferGetIOSurface(b[i]));
+          made++;
+        }
+      }
+      CHECK(made == OCF_STILL_EARLY_BUFFERS && b[0] && CVPixelBufferGetWidth(b[0]) == 64 &&
+            CVPixelBufferGetPixelFormatType(b[0]) == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+      for (unsigned i = 0; i < OCF_STILL_EARLY_BUFFERS; i++) if (b[i]) { CVPixelBufferRelease(b[i]); b[i] = NULL; }
+      for (unsigned i = 0; still && i < OCF_STILL_EARLY_BUFFERS; i++) {
+        IOSurfaceID id = CVPixelBufferPoolCreatePixelBuffer(NULL, still, &b[i]) == 0 && b[i] && CVPixelBufferGetIOSurface(b[i]) ?
+            IOSurfaceGetID(CVPixelBufferGetIOSurface(b[i])) : 0;
+        for (unsigned k = 0; k < OCF_STILL_EARLY_BUFFERS; k++) if (id != 0 && id == ids[k]) { same++; break; }
+      }
+      CHECK(same == OCF_STILL_EARLY_BUFFERS);
+      for (unsigned i = 0; i < OCF_STILL_EARLY_BUFFERS; i++) if (b[i]) CVPixelBufferRelease(b[i]);
+      if (still) CVPixelBufferPoolRelease(still);
+    }
     // The scalers alone: 420v levels and BGRA.
     uint8_t y[4 * 4], cc[2 * 4], bgra[4 * 4 * 4];
     CHECK(oneios_camera_scale_nv12(&header, picture, y, 4, cc, 4, 4, 4, true) == 0 && y[0] == 16 && cc[0] == (uint8_t)(16 + 128 * 224 / 255));
     CHECK(oneios_camera_scale_bgra(&header, picture, bgra, 16, 4, 4) == 0 && bgra[3] == 255 && bgra[4 * 2 + 1] == bgra[4 * 2]);
     CHECK(oneios_camera_scale_nv12(&header, picture, y, 2, cc, 4, 4, 4, false) == -EINVAL);
+    // The intermediate JPEG options without RequireHardwareCodec: a copy without the key replaces the dictionary.
+    {
+      CFStringRef hw = CFSTR("RequireHardwareCodec"), q = CFSTR("Quality");
+      const void *keys[] = { hw, q }, *vals[] = { kCFBooleanTrue, kCFBooleanFalse };
+      const void *slot = CFDictionaryCreate(NULL, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+      const void *was = slot;
+      CHECK(oneios_camera_jpeg_options_software(&slot, hw) && slot != was);
+      CHECK(!CFDictionaryContainsKey(slot, hw) && CFDictionaryContainsKey(slot, q) && CFDictionaryGetCount(slot) == 1);
+      CHECK(!oneios_camera_jpeg_options_software(&slot, hw));   // already without it: untouched
+      const void *none = NULL;
+      CHECK(!oneios_camera_jpeg_options_software(&none, hw) && none == NULL);
+      CFRelease(slot);
+    }
+    // The photo decompressor's options: AccelerationMode 2 (hardware only) becomes 1 (software) in a copy; another mode,
+    // no mode or no dictionary is left alone.
+    {
+      CFStringRef accel = CFSTR("AccelerationMode"), hp = CFSTR("HighPriority");
+      const void *keys[] = { accel, hp }, *vals[] = { (__bridge CFNumberRef)@2, kCFBooleanTrue };
+      const void *slot = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+      CFDictionarySetValue((CFMutableDictionaryRef)slot, keys[0], vals[0]);
+      CFDictionarySetValue((CFMutableDictionaryRef)slot, keys[1], vals[1]);
+      const void *was = slot;
+      int mode = -1;
+      CHECK(oneios_camera_decompression_options_software(&slot, accel) && slot != was);
+      CHECK(CFNumberGetValue(CFDictionaryGetValue(slot, accel), kCFNumberIntType, &mode) && mode == 1);
+      CHECK(CFDictionaryGetValue(slot, hp) == kCFBooleanTrue && CFDictionaryGetCount(slot) == 2);
+      was = slot;
+      CHECK(!oneios_camera_decompression_options_software(&slot, accel) && slot == was);   // software already: untouched
+      CFDictionaryRemoveValue((CFMutableDictionaryRef)slot, accel);
+      CHECK(!oneios_camera_decompression_options_software(&slot, accel) && slot == was);   // CMPhoto's own choice: untouched
+      const void *none = NULL;
+      CHECK(!oneios_camera_decompression_options_software(&none, accel) && none == NULL);
+      CFRelease(slot);
+    }
+  }
+  // Live Photo off (oneios-camera-live-photo=0): a format's dictionary loses its two Iris keys in a copy; one without
+  // them is left alone. Then CMCapture's own class, wrapped: a format made of a dictionary with IrisSupported answers
+  // isIrisSupported NO and keeps no such key in what it sends a client. Last: the wrap stays for the process.
+  @autoreleasepool {
+    NSDictionary *with = @{ @"IrisSupported": @YES, @"IrisVideoStabilizationSupported": @YES, @"Width": @4032, @"Height": @3024 };
+    NSDictionary *plain = @{ @"Width": @1920, @"Height": @1080 };
+    CFDictionaryRef without = oneios_camera_format_without_iris((__bridge CFDictionaryRef)with);
+    CHECK(without != NULL && CFDictionaryGetCount(without) == 2 && !CFDictionaryContainsKey(without, CFSTR("IrisSupported")));
+    CHECK(without != NULL && !CFDictionaryContainsKey(without, CFSTR("IrisVideoStabilizationSupported")) &&
+          CFDictionaryContainsKey(without, CFSTR("Width")) && with.count == 4);
+    if (without != NULL) CFRelease(without);
+    CHECK(oneios_camera_format_without_iris((__bridge CFDictionaryRef)plain) == NULL && oneios_camera_format_without_iris(NULL) == NULL);
+    CHECK(oneios_camera_format_without_iris((__bridge CFArrayRef)@[]) == NULL);
+    Class format_class = objc_getClass("FigCaptureSourceVideoFormat");
+    SEL init = sel_registerName("initWithFigCaptureStreamFormatDictionary:");
+    SEL iris = sel_registerName("isIrisSupported");
+    // CMCapture refuses a format without its name ("Format is missing FigCaptureSourceFormatKey_Name"): its own key
+    const CFStringRef *name_key = dlsym(RTLD_DEFAULT, "FigCaptureSourceFormatKey_Name");
+    NSMutableDictionary *named = [with mutableCopy];
+    named[name_key != NULL && *name_key != NULL ? (__bridge NSString *)*name_key : @"Name"] = @"Photo";
+    if (format_class != Nil && [format_class instancesRespondToSelector:init] && [format_class instancesRespondToSelector:iris]) {
+      // init consumes the alloc's reference and returns one: said to ARC
+      typedef id (*make_fn)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
+      make_fn make = (make_fn)objc_msgSend;
+      BOOL (*asks)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+      id before = nil, after = nil;
+      BOOL was = NO, made = NO;
+      @try {
+        before = make([format_class alloc], init, named);
+        was = before != nil && asks(before, iris);
+        made = YES;
+      } @catch (NSException *e) {
+        fprintf(stderr, "test: macOS's FigCaptureSourceVideoFormat refuses a small dictionary (%s): the wrap is not exercised\n",
+                e.reason.UTF8String);
+      }
+      CHECK(oneios_camera_live_photo_on());           // this Mac's boot arguments have no oneios-camera-live-photo=0
+      CHECK(oneios_camera_live_photo_hook() && oneios_camera_live_photo_hook());
+      if (made && before != nil) {
+        after = make([format_class alloc], init, named);
+        CHECK(after != nil && was && !asks(after, iris));
+        if (after != nil && [after respondsToSelector:sel_registerName("formatDictionary")]) {
+          NSDictionary *kept = ((id (*)(id, SEL))objc_msgSend)(after, sel_registerName("formatDictionary"));
+          CHECK(kept[@"IrisSupported"] == nil && [kept[@"Width"] intValue] == 4032);
+        }
+        CHECK(!asks(before, iris));                    // the getter of a format made before the wrap answers NO too
+      }
+    } else {
+      fprintf(stderr, "test: no FigCaptureSourceVideoFormat here: the wrap is not exercised\n");
+    }
+  }
+  // The reader's check of a map before a frame is read out of it (zm119: a map the kernel gave and no read of which
+  // could be served killed cameracaptured at each camera start): a readable range passes, a range of no access and a
+  // range given back are an error returned, not a fault, with the region's protection.
+  {
+    size_t page = (size_t)getpagesize(), bytes = 4 * page;
+    uint8_t *good = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *none = mmap(NULL, bytes, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *tail = mmap(NULL, bytes, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
+    int prot = 77;
+
+    CHECK(good != MAP_FAILED && none != MAP_FAILED && tail != MAP_FAILED);
+    CHECK(oneios_camera_reader_map_check(good, bytes, &prot) == 0 && prot == -1);
+    CHECK(oneios_camera_reader_map_check(good + 64, bytes - 64, &prot) == 0);
+    prot = 77;
+    CHECK(oneios_camera_reader_map_check(none, bytes, &prot) != 0 && prot == 0);     // a region, no read
+    CHECK(mprotect(tail + 3 * page, page, PROT_NONE) == 0);
+    prot = 77;
+    CHECK(oneios_camera_reader_map_check(tail, bytes, &prot) != 0 && prot == 0);     // the last byte alone
+    CHECK(oneios_camera_reader_map_check(tail, 3 * page, &prot) == 0);
+    munmap(good, bytes);
+    munmap(none, bytes);
+    munmap(tail, bytes);
   }
   printf("camera device (Mac, macOS CMCapture): %d checks, %d failed\n", checks, failures);
   return failures != 0;

@@ -22,6 +22,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <vm/vm_kern_xnu.h>
+#include <kern/locks.h>
 #include "oneios_camera.h"
 
 extern void delay(int usec);
@@ -32,7 +33,6 @@ extern int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
 enum {
     OC_QSIZE = 16,                  // descriptors of each queue
     OC_BUFFERS = 3,                 // frame buffers: one being read, one filled meanwhile, one spare
-    OC_BUFFER_SPAN = (OC_BUFFER_BYTES + 4095) & ~4095,
     VIRTQ_DESC_F_NEXT = 1, VIRTQ_DESC_F_WRITE = 2, VIRTQ_AVAIL_F_NO_INTERRUPT = 1,
     OC_ERROR_IO = 5, OC_ERROR_AGAIN = 35,       // EIO, EAGAIN (the Mach universe has no errno.h)
 };
@@ -46,6 +46,8 @@ static struct {
     uint64_t region_pa;
     uint8_t *control_ring, *frame_ring, *command, *buffers;
     uint16_t control_head, frame_head, frame_used;
+    uint32_t room;                  // picture bytes a frame buffer holds (the host's OC_CONFIG_FRAME_BYTES, else legacy)
+    uint64_t span;                  // bytes from one frame buffer to the next (OC_FRAME_DATA + room, whole pages)
     bool up, interrupt;
 } oc;
 
@@ -69,20 +71,48 @@ static void oc_write64(unsigned offset, uint64_t value) {
 }
 static inline void oc_barrier(void) { __asm__ volatile("dmb osh" ::: "memory"); }
 static uint64_t oc_pa(const void *p) { return oc.region_pa + ((vm_offset_t)p - oc.region); }
-static uint8_t *oc_buffer(unsigned index) { return oc.buffers + (uint64_t)index * OC_BUFFER_SPAN; }
+static uint8_t *oc_buffer(unsigned index) { return oc.buffers + (uint64_t)index * oc.span; }
 
-static bool oc_memory(void) {
-    const uint64_t size = 3 * 4096 + (uint64_t)OC_BUFFERS * OC_BUFFER_SPAN;
+// The rings, the command page and three frame buffers of `room` picture bytes, in one contiguous region. A host that
+// delivers more than 1920x1080 (S25 Ultra: 4096x3072, 3 x 18.9 MB) needs more than an older one (3 x 3.1 MB); when
+// that much contiguous memory is not to be had, the legacy room is taken, and the host hears it in every START.
+static bool oc_memory(uint32_t room) {
     vm_offset_t address = 0;
     if (oc.region) return true;
-    if (kmem_alloc_contig(kernel_map, &address, size, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return false;
+    for (;;) {
+        // the capture result after the picture (OC_FRAME_META_ROOM) fits the page rounding but for a room of whole pages.
+        // Each buffer starts on a page of the kernel's (16 KiB; 2026-12-11): memory type 0 maps them into the reader as
+        // a physical range, and IOKit builds that range's memory entry from the page that holds its start: for buffers
+        // 12 KiB into a page (after the rings) the entry's offset is -12 KiB (memoryReferenceCreate: offset +
+        // trunc_page(pa) - pa) and memoryReferenceMap looks up offset 0 below it. zm119's cameracaptured got a map
+        // and died of SIGBUS at its first read of a picture (vm_fault KERN_PROTECTION_FAILURE, no page table entry)
+        // at each of 16 camera starts. The GPU pool's physical ranges, which map, start on pages.
+        const uint64_t span = ((uint64_t)OC_FRAME_DATA + room + OC_FRAME_META_ROOM + OC_PAGE - 1) & ~(uint64_t)(OC_PAGE - 1);
+        // one page more than the rings and the buffers need: the buffers start on the first 16 KiB page of physical
+        // memory after the rings (zm121: with the buffers one page into the region the map still said `not on whole
+        // pages`; what decides IOKit's physical map is the physical address, so it is aligned, not the kernel's)
+        const uint64_t size = 2 * (uint64_t)OC_PAGE + (uint64_t)OC_BUFFERS * span;
+        if (kmem_alloc_contig(kernel_map, &address, size, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+            oc.room = room;
+            oc.span = span;
+            break;
+        }
+        if (room <= OC_FRAME_BYTES_LEGACY) return false;
+        printf("ONEIOS CAMERA: no %llu contiguous bytes for frames of %u bytes: 1920x1080 frames\n", (unsigned long long)size, room);
+        room = OC_FRAME_BYTES_LEGACY;
+    }
     oc.region = address;
     oc.region_pa = kvtophys(address);
     uint8_t *at = (uint8_t *)address;
     oc.control_ring = at;
     oc.frame_ring = at + 4096;
     oc.command = at + 2 * 4096;
-    oc.buffers = at + 3 * 4096;
+    /* the rings and the command page above (12 KiB), then the buffers from the next 16 KiB boundary of physical memory */
+    const uint64_t first = ((oc.region_pa + 3 * 4096 + OC_PAGE - 1) & ~(uint64_t)(OC_PAGE - 1)) - oc.region_pa;
+    oc.buffers = at + first;
+    printf("ONEIOS CAMERA: frame region of %llu bytes at 0x%llx (physical 0x%llx), the buffers from +0x%llx (physical 0x%llx)\n",
+        (unsigned long long)(2 * (uint64_t)OC_PAGE + (uint64_t)OC_BUFFERS * oc.span), (unsigned long long)address,
+        (unsigned long long)oc.region_pa, (unsigned long long)first, (unsigned long long)(oc.region_pa + first));
     return true;
 }
 
@@ -114,7 +144,8 @@ static bool oc_queue(unsigned queue, uint8_t *page) {
 static void oc_post(unsigned index) {
     struct oc_desc *descriptors = (struct oc_desc *)oc.frame_ring;
     volatile uint16_t *available = (volatile uint16_t *)(oc.frame_ring + 1024);
-    descriptors[index] = (struct oc_desc){oc_pa(oc_buffer(index)), OC_BUFFER_BYTES, VIRTQ_DESC_F_WRITE, 0};
+    // room for the capture result after a picture that fills the room (OC_FRAME_META, 2026-12-11)
+    descriptors[index] = (struct oc_desc){oc_pa(oc_buffer(index)), OC_FRAME_DATA + oc.room + OC_FRAME_META_ROOM, VIRTQ_DESC_F_WRITE, 0};
     available[2 + oc.frame_head % OC_QSIZE] = (uint16_t)index;
     oc_barrier();
     available[1] = ++oc.frame_head;
@@ -146,8 +177,36 @@ static const char *oc_bring_up(void) {
 
 bool oneios_camera_up(void) { return oc.up; }
 
+uint32_t oneios_camera_room(void) { return oc.up ? oc.room : 0; }
+
+bool oneios_camera_frames(uintptr_t *address, uint64_t *span, unsigned *count) {
+    if (!oc.up) return false;
+    *address = (uintptr_t)oc.buffers;
+    *span = oc.span;
+    *count = OC_BUFFERS;
+    return true;
+}
+
+uint64_t oneios_camera_frames_pa(void) {
+    return oc.up ? oc_pa(oc.buffers) : 0;
+}
+
+// The command queue's one request at a time (2026-12-11, zm111): its own lock, so a control command's round trip (up to
+// 200 ms below) is made without the node's lock (oneios_camera_dev.c, ocd_control_send) and the frame reads go on.
+static LCK_GRP_DECLARE(oc_cmd_grp, "oneios_camera_cmd");
+static LCK_MTX_DECLARE(oc_cmd_lock, &oc_cmd_grp);
+
+static int oc_command_locked(const struct oc_request *request, struct oc_reply *reply);
+
 int oneios_camera_command(const struct oc_request *request, struct oc_reply *reply) {
     if (!oc.up) return OC_ERROR_IO;
+    lck_mtx_lock(&oc_cmd_lock);
+    int result = oc_command_locked(request, reply);
+    lck_mtx_unlock(&oc_cmd_lock);
+    return result;
+}
+
+static int oc_command_locked(const struct oc_request *request, struct oc_reply *reply) {
     struct oc_desc *descriptors = (struct oc_desc *)oc.control_ring;
     volatile uint16_t *available = (volatile uint16_t *)(oc.control_ring + 1024);
     volatile uint16_t *used = (volatile uint16_t *)(oc.control_ring + 2048);
@@ -178,12 +237,13 @@ void oneios_camera_release(unsigned buffer) {
     oc_write32(0x50, OC_QUEUE_FRAME);
 }
 
-int oneios_camera_poll(struct oc_frame *frame, const uint8_t **picture, unsigned *buffer) {
+int oneios_camera_poll(struct oc_frame *frame, const uint8_t **picture, unsigned *buffer, uint32_t *written_out) {
     if (!oc.up) return OC_ERROR_IO;
     volatile uint16_t *used = (volatile uint16_t *)(oc.frame_ring + 2048);
     const volatile uint32_t *ring = (const volatile uint32_t *)(oc.frame_ring + 2052);
     int result = OC_ERROR_AGAIN;
     unsigned held = OC_BUFFERS;
+    uint32_t held_written = 0;
     oc_barrier();
     while (used[1] != oc.frame_used) {
         uint32_t id = ring[(oc.frame_used % OC_QSIZE) * 2];
@@ -200,16 +260,25 @@ int oneios_camera_poll(struct oc_frame *frame, const uint8_t **picture, unsigned
             continue;
         }
         if (!oca_frame_ok(&header, written)) { oneios_camera_release(id); continue; }      // nothing in it, or nonsense
+        // Two cameras at once (OC_CMD_START2, 2026-12-12): a frame of the other camera is not passed over. The one held
+        // is given now; this one stays in the used ring for the next poll.
+        if (held < OC_BUFFERS && !oca_passes_over(frame, &header)) { --oc.frame_used; break; }
         if (held < OC_BUFFERS) { oneios_camera_release(held); oneios_camera_counts[2]++; }  // an older frame: pass over it
         held = id;
+        held_written = written;
         *frame = header;
         result = 0;
+        // A still (OC_CMD_STILL, 2026-12-10) is never passed over: it is given now, and the frames after it stay in the
+        // used ring for the next poll (the newest of them is then taken as always).
+        if (oca_frame_is_still(&header)) break;
     }
     uint32_t pending = oc_read32(0x60) & 3;
     if (pending) oc_write32(0x64, pending);
     if (result == 0 && held < OC_BUFFERS) {
         *picture = oc_buffer(held) + OC_FRAME_DATA;
         *buffer = held;
+        // never past the buffer the guest posted (what oca_meta reads lies within it)
+        *written_out = held_written < OC_FRAME_DATA + oc.room + OC_FRAME_META_ROOM ? held_written : OC_FRAME_DATA + oc.room + OC_FRAME_META_ROOM;
         oneios_camera_counts[1]++;
     }
     return result;
@@ -252,7 +321,9 @@ void oneios_camera_start(void) {
         return;
     }
     oneios_camera_stage = 2;
-    if (!oc_memory()) { printf("ONEIOS CAMERA: off: no memory for the frame buffers\n"); return; }
+    // The largest picture this host delivers (0 from an older host: 1920x1080); the frame buffers are made to hold it.
+    uint32_t host_bytes = oc_read32(0x100 + OC_CONFIG_FRAME_BYTES);
+    if (!oc_memory(oc_room(host_bytes))) { printf("ONEIOS CAMERA: off: no memory for the frame buffers\n"); return; }
     const char *why = oc_bring_up();
     if (why) {
         printf("ONEIOS CAMERA: off: %s\n", why);
@@ -269,11 +340,11 @@ void oneios_camera_start(void) {
         oc.interrupt = armcpu_spi_attach(intid, false, oc_interrupt, NULL, NULL, NULL) == 0;
     }
     if (oc.interrupt) { *(volatile uint16_t *)(oc.frame_ring + 1024) = 0; oc_barrier(); }
-    struct oc_request ask = {.code = OC_CMD_INFO};
+    struct oc_request ask = {.code = OC_CMD_INFO, .room = oc.room};
     struct oc_reply cameras;
     uint32_t count = oneios_camera_command(&ask, &cameras) == 0 && cameras.status == 0 ? cameras.count : 0;
-    printf("ONEIOS CAMERA: on: %u cameras from the host so far, %u frame buffers of %u bytes, %s\n", count, (unsigned)OC_BUFFERS,
-           (unsigned)OC_BUFFER_BYTES, oc.interrupt ? "interrupt" : "polling");
+    printf("ONEIOS CAMERA: on: %u cameras from the host so far, %u frame buffers of %u bytes (the host's frames: %u bytes at most), %s\n",
+           count, (unsigned)OC_BUFFERS, (unsigned)(OC_FRAME_DATA + oc.room), host_bytes, oc.interrupt ? "interrupt" : "polling");
     oneios_camera_dev_attach();
     oneios_camera_service_start(count);     // AppleH9CamIn: CMCapture's probe loads the capture plug-in for it
 }

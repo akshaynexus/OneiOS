@@ -8,7 +8,9 @@
  *
  * read() copies the picture out of the transport's buffer (mmap of a character device gives ENODEV
  * in this XNU, kern_mman.c); the buffer goes back to the host after the copy, so a picture is never
- * torn. The plug-in puts it into an IOSurface (userland/camera).
+ * torn. The plug-in puts it into an IOSurface (userland/camera). The IOKit user client also reads without that copy
+ * (oneios_camera_session_read_held): the reader maps the frame buffers read-only and keeps the newest one until its next
+ * read, while the host fills the other two.
  *
  * The node's work is also the session API of oneios_camera.h (oneios_camera_session_*): the IOKit
  * user client of AppleH9CamIn (OneiOSCameraService.cpp) uses it, because cameracaptured's sandbox
@@ -31,6 +33,7 @@
 #define OCD_FIRST_MS    6000            /* the camera opens: sensor power, the HAL's pipeline */
 #define OCD_NEXT_MS     1000
 #define OCD_TICK_MS     10              /* the reader looks this often even without the interrupt */
+#define OCD_NONE        0xffffffffu     /* no buffer held */
 
 static LCK_GRP_DECLARE(ocd_grp, "oneios_camera");
 static LCK_MTX_DECLARE(ocd_lock, &ocd_grp);
@@ -43,7 +46,10 @@ static struct {
 	uint32_t ncameras;
 	struct oc_camera cameras[OC_MAX_CAMERAS];
 	uint64_t frames;
-} d;
+	uint32_t held;                  /* the frame buffer a held read gave the reader (OCD_NONE: none) */
+} d = { .held = OCD_NONE };
+
+static void ocd_unhold(void);
 
 static uint32_t
 ocd_facing(uint32_t role)
@@ -60,7 +66,7 @@ ocd_facing(uint32_t role)
 static void
 ocd_list(void)
 {
-	struct oc_request ask = { .code = OC_CMD_INFO };
+	struct oc_request ask = { .code = OC_CMD_INFO, .room = oneios_camera_room() };
 	struct oc_reply reply;
 
 	if (d.ncameras == 0 && oneios_camera_up() && oneios_camera_command(&ask, &reply) == 0 && reply.status == 0 &&
@@ -70,21 +76,61 @@ ocd_list(void)
 	}
 }
 
-/* Sends a validated ONEIOS_CAMERA_TORCH command to the host. Called with ocd_lock held; does not require d.open. */
+/*
+ * A control command (oca_is_control: TORCH, ZOOM, EXPOSURE, STILL) in two steps (2026-12-11, zm111). The request is made
+ * from the session's state with ocd_lock held (ocd_control_request; it does not require d.open: role 0 is the open
+ * session's camera when there is one), and sent to the host after ocd_lock is dropped (ocd_control_send:
+ * oneios_camera_command serializes the commands under its own lock). The round trip was made with ocd_lock held: the
+ * host answers in its trap handler, and the guest waits for the answer up to 200 ms (oneios_camera_command), so every
+ * read meanwhile, the capture plug-in's read that does not wait included (its cover of the HAL's lens change), waited
+ * for a zoom, an exposure or a still ask; zm111's lens switches had gaps of 207-295 ms between frames with the cover
+ * armed and no copy, and the host made 13-36 frames with no buffer of the guest posted.
+ */
 static int
-ocd_torch(const struct oneios_camera_command *command)
+ocd_control_request(const struct oneios_camera_command *command, struct oc_request *req)
 {
-	struct oc_request req;
-	struct oc_reply reply;
-
 	if (!oneios_camera_up()) {
 		return ENXIO;
 	}
-	oca_torch_request(d.open ? &d.state : NULL, command, &req);
-	if (oneios_camera_command(&req, &reply)) {
+	oca_control_request(d.open ? &d.state : NULL, command, req);
+	return 0;
+}
+
+/* Called without ocd_lock: the request to the host and its verdict. */
+static int
+ocd_control_send(const struct oc_request *req)
+{
+	struct oc_reply reply;
+
+	if (oneios_camera_command(req, &reply)) {
 		return EIO;
 	}
 	return (int)reply.status;
+}
+
+/*
+ * The second camera (ONEIOS_CAMERA_SECOND, 2026-12-12), with ocd_lock held and the session's camera started: what the
+ * state asks of the host now (oca_second_due) is sent, a START2 or a STOP2. 0, or the host's errno for a START2 (the
+ * second camera is then not asked any more: oca_second_done). The host answers at once (it starts the camera by
+ * itself); the command is one a session sends a few times, not per frame.
+ */
+static int
+ocd_second_sync(void)
+{
+	enum oca_second_do what = oca_second_due(&d.state);
+	struct oc_request req = { .code = OC_CMD_STOP2 };
+	struct oc_reply reply;
+	int e;
+
+	if (what == OCA_SECOND_NONE) {
+		return 0;
+	}
+	if (what == OCA_SECOND_START) {
+		oca_second_request(&d.state, oneios_camera_room(), &req);
+	}
+	e = oneios_camera_command(&req, &reply) ? EIO : (int)reply.status;
+	oca_second_done(&d.state, what, e);
+	return what == OCA_SECOND_START ? e : 0;
 }
 
 static void
@@ -108,13 +154,14 @@ ocd_start(void)
 	struct oc_frame stale;
 	const uint8_t *picture;
 	unsigned buffer;
+	uint32_t written;
 
 	/* Frames of the stream before, if any, are not this one's. */
-	while (oneios_camera_poll(&stale, &picture, &buffer) == 0) {
+	while (oneios_camera_poll(&stale, &picture, &buffer, &written) == 0) {
 		oneios_camera_release(buffer);
 	}
 	ocd_list();
-	oca_request(&d.state, &start);
+	oca_request(&d.state, oneios_camera_room(), &start);
 	if (oneios_camera_command(&start, &reply)) {
 		return EIO;
 	}
@@ -124,6 +171,7 @@ ocd_start(void)
 	d.state.started = true;
 	d.state.restart = false;
 	d.first = true;
+	(void)ocd_second_sync();          /* the second camera asked before this start, or again after a restart */
 	return 0;
 }
 
@@ -149,29 +197,45 @@ void
 oneios_camera_session_close(void)
 {
 	lck_mtx_lock(&ocd_lock);
+	ocd_unhold();
+	d.state.second = 0;
+	if (d.state.started) {
+		(void)ocd_second_sync();  /* the second camera is closed with it */
+	} else if (d.state.second_started) {
+		struct oc_request stop2 = { .code = OC_CMD_STOP2 };
+		struct oc_reply reply;
+
+		(void)oneios_camera_command(&stop2, &reply);
+		d.state.second_started = false;
+	}
 	ocd_stop();                     /* the camera is closed on the host: no light, no power */
 	d.open = false;
 	lck_mtx_unlock(&ocd_lock);
 }
 
-int
-oneios_camera_session_read(oneios_camera_copy_fn copy, void *ctx, size_t room, bool nowait, size_t *given)
+/* The buffer a held read left with the reader: back to the host (called with ocd_lock held). */
+static void
+ocd_unhold(void)
 {
-	struct oneios_camera_frame header;
-	struct oc_frame frame;
-	const uint8_t *picture = NULL;
-	unsigned buffer = 0;
+	if (d.held != OCD_NONE) {
+		oneios_camera_release(d.held);
+		d.held = OCD_NONE;
+	}
+}
+
+/*
+ * The newest frame, waiting as read() does (called with ocd_lock held): 0 with its header, picture and buffer (the
+ * caller gives it back or keeps it), else the errno.
+ */
+static int
+ocd_next(bool nowait, struct oc_frame *frame, const uint8_t **picture, unsigned *buffer, uint32_t *written)
+{
 	int e = 0, waited = 0;
 
-	*given = 0;
-	if (room < sizeof(header)) {
-		return EINVAL;
-	}
-	lck_mtx_lock(&ocd_lock);
 	if (!d.open) {
-		lck_mtx_unlock(&ocd_lock);
 		return ENXIO;
 	}
+	ocd_unhold();                   /* what the reader held is done with: the host may fill it */
 	if (d.state.restart) {
 		ocd_stop();
 	}
@@ -179,7 +243,7 @@ oneios_camera_session_read(oneios_camera_copy_fn copy, void *ctx, size_t room, b
 		e = ocd_start();
 	}
 	while (!e) {
-		e = oneios_camera_poll(&frame, &picture, &buffer);
+		e = oneios_camera_poll(frame, picture, buffer, written);
 		if (e != EAGAIN) {
 			break;                  /* a frame (0), or the camera stopped */
 		}
@@ -201,17 +265,46 @@ oneios_camera_session_read(oneios_camera_copy_fn copy, void *ctx, size_t room, b
 		d.state.started = false;        /* the host closed the camera: the next read starts it again */
 	}
 	if (!e) {
-		size_t bytes = MIN((size_t)frame.bytes, room - sizeof(header));
-
 		d.first = false;
 		d.frames++;
+	}
+	return e;
+}
+
+int
+oneios_camera_session_read(oneios_camera_copy_fn copy, void *ctx, size_t room, bool nowait, size_t *given)
+{
+	struct oneios_camera_frame header;
+	struct oneios_camera_meta meta;
+	struct oc_frame frame;
+	const uint8_t *picture = NULL;
+	unsigned buffer = 0;
+	uint32_t written = 0;
+	int e;
+
+	*given = 0;
+	if (room < sizeof(header)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&ocd_lock);
+	e = ocd_next(nowait, &frame, &picture, &buffer, &written);
+	if (!e) {
+		/* the capture result after the header when the reader asked for it (ONEIOS_CAMERA_META, 2026-12-11) */
+		size_t at = oca_header_bytes(&d.state, room);
+		size_t bytes = MIN((size_t)frame.bytes, room - at);
+
 		oca_header(&header, &frame, ocd_facing(frame.role), mach_absolute_time());
+		header.header_bytes = (uint32_t)at;
 		e = copy(ctx, &header, sizeof(header), 0);
+		if (!e && at > sizeof(header)) {
+			oca_meta(&meta, &frame, picture, written);
+			e = copy(ctx, &meta, sizeof(meta), sizeof(header));
+		}
 		if (!e && bytes > 0) {
-			e = copy(ctx, picture, bytes, sizeof(header));
+			e = copy(ctx, picture, bytes, at);
 		}
 		if (!e) {
-			*given = sizeof(header) + bytes;
+			*given = at + bytes;
 		}
 		oneios_camera_release(buffer);
 	}
@@ -220,8 +313,43 @@ oneios_camera_session_read(oneios_camera_copy_fn copy, void *ctx, size_t room, b
 }
 
 int
+oneios_camera_session_read_held(struct oneios_camera_frame *header, struct oneios_camera_meta *meta, bool nowait,
+    uint32_t *buffer, uint64_t *offset, uint32_t *bytes)
+{
+	struct oc_frame frame;
+	const uint8_t *picture = NULL;
+	uintptr_t first = 0;
+	uint64_t span = 0;
+	unsigned held = 0, count = 0;
+	uint32_t written = 0;
+	int e;
+
+	lck_mtx_lock(&ocd_lock);
+	e = ocd_next(nowait, &frame, &picture, &held, &written);
+	if (!e && !oneios_camera_frames(&first, &span, &count)) {
+		oneios_camera_release(held);
+		e = ENXIO;
+	}
+	if (!e) {
+		oca_header(header, &frame, ocd_facing(frame.role), mach_absolute_time());
+		if (meta != NULL && d.state.meta) {
+			header->header_bytes = ONEIOS_CAMERA_HEADER_META_BYTES;
+			oca_meta(meta, &frame, picture, written);
+		}
+		d.held = held;
+		*buffer = held;
+		*offset = (uint64_t)((uintptr_t)picture - first);
+		*bytes = frame.bytes;
+	}
+	lck_mtx_unlock(&ocd_lock);
+	return e;
+}
+
+int
 oneios_camera_session_command(const struct oneios_camera_command *command)
 {
+	struct oc_request req = { 0 };
+	bool send = false;
 	int e;
 
 	lck_mtx_lock(&ocd_lock);
@@ -236,10 +364,39 @@ oneios_camera_session_command(const struct oneios_camera_command *command)
 			}
 			e = have ? 0 : ENODEV;
 		}
-	} else if (!e && command->command == ONEIOS_CAMERA_TORCH) {
-		e = ocd_torch(command);
+	} else if (!e && command->command == ONEIOS_CAMERA_SECOND) {
+		if (d.open && d.state.started) {
+			e = ocd_second_sync();          /* else with the session's start (ocd_start) */
+		}
+	} else if (!e && oca_is_control(command->command)) {
+		e = ocd_control_request(command, &req);
+		send = e == 0;
 	}
 	lck_mtx_unlock(&ocd_lock);
+	if (send) {
+		e = ocd_control_send(&req);     /* without ocd_lock: the reads go on meanwhile */
+	}
+	return e;
+}
+
+int
+oneios_camera_session_control(const struct oneios_camera_command *command)
+{
+	struct oc_request req = { 0 };
+	int e;
+
+	if (!oca_is_control(command->command)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&ocd_lock);
+	e = oca_command(&d.state, command);       /* validation only: a control command changes no state */
+	if (!e) {
+		e = ocd_control_request(command, &req);
+	}
+	lck_mtx_unlock(&ocd_lock);
+	if (!e) {
+		e = ocd_control_send(&req);     /* without ocd_lock: the reads go on meanwhile */
+	}
 	return e;
 }
 
@@ -251,15 +408,8 @@ oneios_camera_session_torch(uint32_t role, uint32_t level_milli)
 		.a = role,
 		.b = level_milli,
 	};
-	int e;
 
-	lck_mtx_lock(&ocd_lock);
-	e = oca_command(&d.state, &command);
-	if (!e) {
-		e = ocd_torch(&command);
-	}
-	lck_mtx_unlock(&ocd_lock);
-	return e;
+	return oneios_camera_session_control(&command);
 }
 
 uint32_t

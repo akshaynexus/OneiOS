@@ -26,6 +26,11 @@ fn camera_proto() {
         ("OC_FRAME_BYTES_MAX", OC_FRAME_BYTES_MAX.into()),
         ("OC_BUFFER_BYTES", OC_BUFFER_BYTES.into()),
         ("OC_MAX_CAMERAS", OC_MAX_CAMERAS.into()),
+        ("OC_LEGACY_WIDTH", OC_LEGACY_WIDTH.into()),
+        ("OC_LEGACY_HEIGHT", OC_LEGACY_HEIGHT.into()),
+        ("OC_FRAME_BYTES_LEGACY", OC_FRAME_BYTES_LEGACY.into()),
+        ("OC_CONFIG_VERSION", OC_CONFIG_VERSION.into()),
+        ("OC_CONFIG_FRAME_BYTES", OC_CONFIG_FRAME_BYTES.into()),
         ("OC_ROLE_NONE", OC_ROLE_NONE.into()),
         ("OC_ROLE_WIDE", OC_ROLE_WIDE.into()),
         ("OC_ROLE_FRONT", OC_ROLE_FRONT.into()),
@@ -34,6 +39,9 @@ fn camera_proto() {
         ("OC_ROLE_TELE5", OC_ROLE_TELE5.into()),
         ("OC_ROLE_OTHER", OC_ROLE_OTHER.into()),
         ("OC_FMT_NV12", OC_FMT_NV12.into()),
+        ("OC_FMT_MASK", OC_FMT_MASK.into()),
+        ("OC_FRAME_STILL", OC_FRAME_STILL.into()),
+        ("OC_STILL_TAG_MAX", OC_STILL_TAG_MAX.into()),
         ("OC_FACING_FRONT", OC_FACING_FRONT as u64),
         ("OC_FACING_BACK", OC_FACING_BACK as u64),
         ("OC_FACING_EXTERNAL", OC_FACING_EXTERNAL as u64),
@@ -41,14 +49,70 @@ fn camera_proto() {
         ("OC_CMD_START", OC_CMD_START.into()),
         ("OC_CMD_STOP", OC_CMD_STOP.into()),
         ("OC_CMD_TORCH", OC_CMD_TORCH.into()),
+        ("OC_CMD_ZOOM", OC_CMD_ZOOM.into()),
+        ("OC_CMD_EXPOSURE", OC_CMD_EXPOSURE.into()),
+        ("OC_CMD_STILL", OC_CMD_STILL.into()),
+        ("OC_CMD_START2", OC_CMD_START2.into()),
+        ("OC_CMD_STOP2", OC_CMD_STOP2.into()),
+        ("OC_SECOND_WIDTH", OC_SECOND_WIDTH.into()),
+        ("OC_SECOND_HEIGHT", OC_SECOND_HEIGHT.into()),
+        ("OC_SECOND_FPS", OC_SECOND_FPS.into()),
+        ("OC_SECOND_BESIDE_WIDTH", OC_SECOND_BESIDE_WIDTH.into()),
+        ("OC_SECOND_BESIDE_HEIGHT", OC_SECOND_BESIDE_HEIGHT.into()),
+        ("OC_EXPOSURE_BIAS_MIN", i64::from(OC_EXPOSURE_BIAS_MIN) as u64),
+        ("OC_EXPOSURE_BIAS_MAX", OC_EXPOSURE_BIAS_MAX as u64),
+        ("OC_EXPOSURE_FRAMES_MAX", OC_EXPOSURE_FRAMES_MAX.into()),
         ("OC_FRAME_MAGIC", OC_FRAME_MAGIC.into()),
+        ("OC_FRAME_META", OC_FRAME_META.into()),
+        ("OC_FRAME_META_ROOM", OC_FRAME_META_ROOM.into()),
+        ("OC_META_MAGIC", OC_META_MAGIC.into()),
+        ("OC_META_VERSION", OC_META_VERSION.into()),
+        ("OC_META_BYTES_V1", OC_META_BYTES_V1.into()),
+        ("OC_META_BYTES_V2", OC_META_BYTES_V2.into()),
+        ("OC_META_SENSITIVITY", OC_META_SENSITIVITY.into()),
+        ("OC_META_BOOST", OC_META_BOOST.into()),
+        ("OC_META_SENSITIVITY_MAX", OC_META_SENSITIVITY_MAX.into()),
+        ("OC_META_EXPOSURE", OC_META_EXPOSURE.into()),
+        ("OC_META_FRAME_DURATION", OC_META_FRAME_DURATION.into()),
+        ("OC_META_APERTURE", OC_META_APERTURE.into()),
+        ("OC_META_FOCAL", OC_META_FOCAL.into()),
+        ("OC_META_AE_STATE", OC_META_AE_STATE.into()),
+        ("OC_META_AF_STATE", OC_META_AF_STATE.into()),
+        ("OC_META_AWB_STATE", OC_META_AWB_STATE.into()),
+        ("OC_META_GAINS", OC_META_GAINS.into()),
+        ("OC_META_CCT", OC_META_CCT.into()),
+        ("OC_META_ZOOM", OC_META_ZOOM.into()),
+        ("OC_META_PHYSICAL", OC_META_PHYSICAL.into()),
     ];
     let mut probe = Probe::new(&header, &[]);
     for (name, _) in consts {
         probe.ask(name, name);
     }
+    // oc_second_cap and oc_second_beside (2026-12-12) give what second_cap and second_beside give
+    let second_cases: &[(u32, u32, u32, u32)] = &[
+        (1920, 1080, 30, OC_FRAME_BYTES_MAX),
+        (1280, 720, 0, 0),
+        (640, 480, 60, 0),
+        (640, 480, 24, 1000),
+        (4032, 3024, 30, OC_FRAME_BYTES_MAX),
+        (3840, 2160, 120, u32::MAX),
+        (2560, 1440, 30, 0),
+        (8, 4000, 30, 100),
+    ];
+    for (i, &(w, h, fps, room)) in second_cases.iter().enumerate() {
+        for (n, value) in ["width", "height", "fps", "r"].iter().enumerate() {
+            probe.ask(
+                &format!("cap{i}.{n}"),
+                &format!(
+                    "({{ uint32_t width = {w}u, height = {h}u, fps = {fps}u; uint32_t r = \
+                     oc_second_cap(&width, &height, &fps, {room}u); {value}; }})"
+                ),
+            );
+        }
+        probe.ask(&format!("beside{i}"), &format!("oc_second_beside({w}u, {h}u, {fps}u)"));
+    }
     probe
-        .layout("struct oc_request", &["code", "role", "width", "height", "fps", "reserved"])
+        .layout("struct oc_request", &["code", "role", "width", "height", "fps", "room", "still_width", "still_height"])
         .layout(
             "struct oc_camera",
             &["role", "facing", "orientation", "max_width", "max_height", "max_fps", "focal_um", "equiv35_mm"],
@@ -72,8 +136,40 @@ fn camera_proto() {
                 "reserved",
             ],
         );
+    let meta_fields = [
+        "magic",
+        "version",
+        "bytes",
+        "known",
+        "sensitivity",
+        "boost",
+        "sensitivity_max",
+        "exposure_ns",
+        "frame_ns",
+        "aperture_milli",
+        "focal_um",
+        "cct_k",
+        "ae_state",
+        "af_state",
+        "awb_state",
+        "reserved",
+        "gains_milli",
+        "zoom_milli",
+        "physical",
+    ];
+    probe.layout("struct oc_frame_meta", &meta_fields);
     let Some(values) = probe.run() else { return };
     check_consts(&header, &values, consts, &[]);
+    for (i, &(w, h, fps, room)) in second_cases.iter().enumerate() {
+        let (cw, ch, cfps, croom) = second_cap(w, h, fps, room);
+        let c: Vec<u64> = (0..4).map(|n| values[&format!("cap{i}.{n}")]).collect();
+        assert_eq!(c, [cw, ch, cfps, croom].map(u64::from), "oc_second_cap({w}, {h}, {fps}, {room})");
+        assert_eq!(
+            values[&format!("beside{i}")],
+            u64::from(second_beside(w, h, fps)),
+            "oc_second_beside({w}, {h}, {fps})"
+        );
+    }
     check_layout(
         &values,
         "struct oc_request",
@@ -84,7 +180,9 @@ fn camera_proto() {
             field!(OcRequest, width),
             field!(OcRequest, height),
             field!(OcRequest, fps),
-            field!(OcRequest, reserved),
+            field!(OcRequest, room),
+            field!(OcRequest, still_width),
+            field!(OcRequest, still_height),
         ],
     );
     check_layout(
@@ -128,6 +226,33 @@ fn camera_proto() {
             field!(OcFrame, reserved),
         ],
     );
+    type M = OcFrameMeta;
+    check_layout(
+        &values,
+        "struct oc_frame_meta",
+        size_of::<M>(),
+        &[
+            field!(M, magic),
+            field!(M, version),
+            field!(M, bytes),
+            field!(M, known),
+            field!(M, sensitivity),
+            field!(M, boost),
+            field!(M, sensitivity_max),
+            field!(M, exposure_ns),
+            field!(M, frame_ns),
+            field!(M, aperture_milli),
+            field!(M, focal_um),
+            field!(M, cct_k),
+            field!(M, ae_state),
+            field!(M, af_state),
+            field!(M, awb_state),
+            field!(M, reserved),
+            field!(M, gains_milli),
+            field!(M, zoom_milli),
+            field!(M, physical),
+        ],
+    );
 }
 
 #[test]
@@ -149,6 +274,52 @@ fn camera_abi() {
         ("ONEIOS_CAMERA_MODE", ONEIOS_CAMERA_MODE.into()),
         ("ONEIOS_CAMERA_FORMAT", ONEIOS_CAMERA_FORMAT.into()),
         ("ONEIOS_CAMERA_TORCH", ONEIOS_CAMERA_TORCH.into()),
+        ("ONEIOS_CAMERA_ZOOM", ONEIOS_CAMERA_ZOOM.into()),
+        ("ONEIOS_CAMERA_ZOOM_MIN", ONEIOS_CAMERA_ZOOM_MIN.into()),
+        ("ONEIOS_CAMERA_ZOOM_MAX", ONEIOS_CAMERA_ZOOM_MAX.into()),
+        ("ONEIOS_CAMERA_STILL", ONEIOS_CAMERA_STILL.into()),
+        ("ONEIOS_CAMERA_STILL_FRAME", ONEIOS_CAMERA_STILL_FRAME.into()),
+        ("ONEIOS_CAMERA_STILL_TAG_MAX", ONEIOS_CAMERA_STILL_TAG_MAX.into()),
+        ("ONEIOS_CAMERA_EXPOSURE_MIN", i64::from(ONEIOS_CAMERA_EXPOSURE_MIN) as u64),
+        ("ONEIOS_CAMERA_EXPOSURE_MAX", ONEIOS_CAMERA_EXPOSURE_MAX.into()),
+        ("ONEIOS_CAMERA_EXPOSURE_FRAMES_MAX", ONEIOS_CAMERA_EXPOSURE_FRAMES_MAX.into()),
+        ("ONEIOS_CAMERA_META", ONEIOS_CAMERA_META.into()),
+        ("ONEIOS_CAMERA_SECOND", ONEIOS_CAMERA_SECOND.into()),
+        ("ONEIOS_CAMERA_META_VERSION", ONEIOS_CAMERA_META_VERSION.into()),
+        ("ONEIOS_CAMERA_META_MAGIC", ONEIOS_CAMERA_META_MAGIC.into()),
+        ("ONEIOS_CAMERA_HEADER_META_BYTES", ONEIOS_CAMERA_HEADER_META_BYTES.into()),
+        ("ONEIOS_CAMERA_META_SENSITIVITY", ONEIOS_CAMERA_META_SENSITIVITY.into()),
+        ("ONEIOS_CAMERA_META_BOOST", ONEIOS_CAMERA_META_BOOST.into()),
+        ("ONEIOS_CAMERA_META_SENSITIVITY_MAX", ONEIOS_CAMERA_META_SENSITIVITY_MAX.into()),
+        ("ONEIOS_CAMERA_META_EXPOSURE", ONEIOS_CAMERA_META_EXPOSURE.into()),
+        ("ONEIOS_CAMERA_META_FRAME_DURATION", ONEIOS_CAMERA_META_FRAME_DURATION.into()),
+        ("ONEIOS_CAMERA_META_APERTURE", ONEIOS_CAMERA_META_APERTURE.into()),
+        ("ONEIOS_CAMERA_META_FOCAL", ONEIOS_CAMERA_META_FOCAL.into()),
+        ("ONEIOS_CAMERA_META_AE_STATE", ONEIOS_CAMERA_META_AE_STATE.into()),
+        ("ONEIOS_CAMERA_META_AF_STATE", ONEIOS_CAMERA_META_AF_STATE.into()),
+        ("ONEIOS_CAMERA_META_AWB_STATE", ONEIOS_CAMERA_META_AWB_STATE.into()),
+        ("ONEIOS_CAMERA_META_GAINS", ONEIOS_CAMERA_META_GAINS.into()),
+        ("ONEIOS_CAMERA_META_CCT", ONEIOS_CAMERA_META_CCT.into()),
+        ("ONEIOS_CAMERA_META_ZOOM", ONEIOS_CAMERA_META_ZOOM.into()),
+        ("ONEIOS_CAMERA_META_PHYSICAL", ONEIOS_CAMERA_META_PHYSICAL.into()),
+        ("ONEIOS_CAMERA_META_ALL", ONEIOS_CAMERA_META_ALL.into()),
+        ("ONEIOS_CAMERA_AE_INACTIVE", ONEIOS_CAMERA_AE_INACTIVE.into()),
+        ("ONEIOS_CAMERA_AE_SEARCHING", ONEIOS_CAMERA_AE_SEARCHING.into()),
+        ("ONEIOS_CAMERA_AE_CONVERGED", ONEIOS_CAMERA_AE_CONVERGED.into()),
+        ("ONEIOS_CAMERA_AE_LOCKED", ONEIOS_CAMERA_AE_LOCKED.into()),
+        ("ONEIOS_CAMERA_AE_FLASH_REQUIRED", ONEIOS_CAMERA_AE_FLASH_REQUIRED.into()),
+        ("ONEIOS_CAMERA_AE_PRECAPTURE", ONEIOS_CAMERA_AE_PRECAPTURE.into()),
+        ("ONEIOS_CAMERA_AF_INACTIVE", ONEIOS_CAMERA_AF_INACTIVE.into()),
+        ("ONEIOS_CAMERA_AF_PASSIVE_SCAN", ONEIOS_CAMERA_AF_PASSIVE_SCAN.into()),
+        ("ONEIOS_CAMERA_AF_PASSIVE_FOCUSED", ONEIOS_CAMERA_AF_PASSIVE_FOCUSED.into()),
+        ("ONEIOS_CAMERA_AF_ACTIVE_SCAN", ONEIOS_CAMERA_AF_ACTIVE_SCAN.into()),
+        ("ONEIOS_CAMERA_AF_FOCUSED_LOCKED", ONEIOS_CAMERA_AF_FOCUSED_LOCKED.into()),
+        ("ONEIOS_CAMERA_AF_NOT_FOCUSED_LOCKED", ONEIOS_CAMERA_AF_NOT_FOCUSED_LOCKED.into()),
+        ("ONEIOS_CAMERA_AF_PASSIVE_UNFOCUSED", ONEIOS_CAMERA_AF_PASSIVE_UNFOCUSED.into()),
+        ("ONEIOS_CAMERA_AWB_INACTIVE", ONEIOS_CAMERA_AWB_INACTIVE.into()),
+        ("ONEIOS_CAMERA_AWB_SEARCHING", ONEIOS_CAMERA_AWB_SEARCHING.into()),
+        ("ONEIOS_CAMERA_AWB_CONVERGED", ONEIOS_CAMERA_AWB_CONVERGED.into()),
+        ("ONEIOS_CAMERA_AWB_LOCKED", ONEIOS_CAMERA_AWB_LOCKED.into()),
     ];
     let mut probe = Probe::new(&header, &[]);
     for (name, _) in consts {
@@ -186,14 +357,35 @@ fn camera_abi() {
         "sensor",
         "focus",
         "mode",
-        "focus_min",
+        "still",
         "focus_max",
         "sensor_w",
         "sensor_h",
     ];
     probe
         .layout("struct oneios_camera_frame", &frame_fields)
-        .layout("struct oneios_camera_command", &["command", "bytes", "a", "b", "c", "d"]);
+        .layout("struct oneios_camera_command", &["command", "bytes", "a", "b", "c", "d"])
+        .layout(
+            "struct oneios_camera_meta",
+            &[
+                "magic",
+                "known",
+                "sensitivity",
+                "boost",
+                "sensitivity_max",
+                "aperture_milli",
+                "exposure_ns",
+                "frame_ns",
+                "focal_um",
+                "cct_k",
+                "ae_state",
+                "af_state",
+                "awb_state",
+                "physical",
+                "gains_milli",
+                "zoom_milli",
+            ],
+        );
     let Some(values) = probe.run() else { return };
     check_consts(&header, &values, consts, &["ONEIOS_CAMERA_DEVICE", "ONEIOS_CAMERA_MAGIC"]);
     assert_eq!(values["sizeof device"], device.len() as u64 + 1);
@@ -232,7 +424,7 @@ fn camera_abi() {
             field!(F, sensor),
             field!(F, focus),
             field!(F, mode),
-            field!(F, focus_min),
+            field!(F, still),
             field!(F, focus_max),
             field!(F, sensor_w),
             field!(F, sensor_h),
@@ -244,6 +436,30 @@ fn camera_abi() {
         "struct oneios_camera_command",
         size_of::<C>(),
         &[field!(C, command), field!(C, bytes), field!(C, a), field!(C, b), field!(C, c), field!(C, d)],
+    );
+    type Me = OneiosCameraMeta;
+    check_layout(
+        &values,
+        "struct oneios_camera_meta",
+        size_of::<Me>(),
+        &[
+            field!(Me, magic),
+            field!(Me, known),
+            field!(Me, sensitivity),
+            field!(Me, boost),
+            field!(Me, sensitivity_max),
+            field!(Me, aperture_milli),
+            field!(Me, exposure_ns),
+            field!(Me, frame_ns),
+            field!(Me, focal_um),
+            field!(Me, cct_k),
+            field!(Me, ae_state),
+            field!(Me, af_state),
+            field!(Me, awb_state),
+            field!(Me, physical),
+            field!(Me, gains_milli),
+            field!(Me, zoom_milli),
+        ],
     );
 }
 
@@ -292,9 +508,29 @@ fn ndk_numbers() {
         ("ACAMERA_FLASH_MODE_SINGLE", FLASH_MODE_SINGLE.into()),
         ("ACAMERA_FLASH_MODE_TORCH", FLASH_MODE_TORCH.into()),
         ("ACAMERA_LENS_FACING", CAM_TAG_LENS_FACING.into()),
+        ("ACAMERA_COLOR_CORRECTION_GAINS", CAM_TAG_COLOR_CORRECTION_GAINS.into()),
+        ("ACAMERA_CONTROL_AE_STATE", CAM_TAG_AE_STATE.into()),
+        ("ACAMERA_CONTROL_AF_STATE", CAM_TAG_AF_STATE.into()),
+        ("ACAMERA_CONTROL_AWB_STATE", CAM_TAG_AWB_STATE.into()),
+        ("ACAMERA_CONTROL_POST_RAW_SENSITIVITY_BOOST", CAM_TAG_POST_RAW_SENSITIVITY_BOOST.into()),
+        ("ACAMERA_LENS_APERTURE", CAM_TAG_LENS_APERTURE.into()),
+        ("ACAMERA_LENS_FOCAL_LENGTH", CAM_TAG_LENS_FOCAL_LENGTH.into()),
+        ("ACAMERA_SENSOR_INFO_SENSITIVITY_RANGE", CAM_TAG_SENSITIVITY_RANGE.into()),
+        ("ACAMERA_SENSOR_SENSITIVITY", CAM_TAG_SENSOR_SENSITIVITY.into()),
+        ("ACAMERA_SENSOR_EXPOSURE_TIME", CAM_TAG_SENSOR_EXPOSURE_TIME.into()),
+        ("ACAMERA_CONTROL_AE_STATE_CONVERGED", ONEIOS_CAMERA_AE_CONVERGED.into()),
+        ("ACAMERA_CONTROL_AE_STATE_FLASH_REQUIRED", ONEIOS_CAMERA_AE_FLASH_REQUIRED.into()),
+        ("ACAMERA_CONTROL_AF_STATE_FOCUSED_LOCKED", ONEIOS_CAMERA_AF_FOCUSED_LOCKED.into()),
+        ("ACAMERA_CONTROL_AF_STATE_PASSIVE_UNFOCUSED", ONEIOS_CAMERA_AF_PASSIVE_UNFOCUSED.into()),
+        ("ACAMERA_CONTROL_AWB_STATE_LOCKED", ONEIOS_CAMERA_AWB_LOCKED.into()),
         ("ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS", CAM_TAG_FOCAL_LENGTHS.into()),
         ("ACAMERA_REQUEST_AVAILABLE_CAPABILITIES", CAM_TAG_CAPABILITIES.into()),
         ("ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS", CAM_TAG_STREAM_CONFIGURATIONS.into()),
+        ("ACAMERA_SCALER_AVAILABLE_MIN_FRAME_DURATIONS", CAM_TAG_MIN_FRAME_DURATIONS.into()),
+        (
+            "ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO",
+            CAPABILITY_CONSTRAINED_HIGH_SPEED_VIDEO.into(),
+        ),
         ("ACAMERA_SENSOR_ORIENTATION", CAM_TAG_SENSOR_ORIENTATION.into()),
         ("ACAMERA_SENSOR_INFO_PHYSICAL_SIZE", CAM_TAG_PHYSICAL_SIZE.into()),
         ("ACAMERA_SENSOR_INFO_PIXEL_ARRAY_SIZE", CAM_TAG_PIXEL_ARRAY_SIZE.into()),

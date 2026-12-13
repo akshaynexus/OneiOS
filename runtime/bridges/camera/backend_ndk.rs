@@ -669,6 +669,8 @@ mod ffi {
         request: *mut ACaptureRequest,
         session: *mut ACameraCaptureSession,
         torch_sysfs: Option<String>,
+        /// the zoom ratio the core asked for, put in the next start's request (0: none, then camctl --zoom's)
+        zoom: f32,
     }
 
     // SAFETY: the NDK's camera objects may be used from any thread; the back end is used by one thread at a time
@@ -687,6 +689,7 @@ mod ffi {
                 request: null_mut(),
                 session: null_mut(),
                 torch_sysfs: None,
+                zoom: 0.0,
             }
         }
     }
@@ -873,7 +876,7 @@ mod ffi {
                         status_name(status)
                     );
                 }
-                let zoom = zoom();
+                let zoom = if self.zoom > 0.0 { self.zoom } else { zoom() };
                 if zoom > 0.0 {
                     let status = ACaptureRequest_setEntry_float(self.request, ACAMERA_CONTROL_ZOOM_RATIO, 1, &zoom);
                     cam_log!("ndk: zoom ratio {:.2} in the request: status {status} {}", zoom, status_name(status));
@@ -1060,6 +1063,12 @@ mod ffi {
                 return Ok(());
             }
             Err(libc::ENOSYS)
+        }
+
+        /// For the next start only: a running NDK stream keeps its request (the helper uses the HAL in a session).
+        fn set_zoom(&mut self, camera: &CamInfo, ratio_milli: u32) -> Result<(), i32> {
+            self.zoom = crate::backend_hal::zoom_ratio(ratio_milli, camera.zoom_range).unwrap_or(0.0);
+            Ok(())
         }
     }
 

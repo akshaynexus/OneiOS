@@ -8,10 +8,17 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 ${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I. -I../../drivers/camera \
-  oneios_camera_reader.c tests/test_reader.c -o "$out"
+  oneios_camera_reader.c tests/test_reader.c -lpthread -o "$out"
 "$out"
 # the stream formats CMCapture matches (its 24A446 rule), the scalers and the pool lifecycle: plain C
 ${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I. -I../../drivers/camera \
-  oneios_camera_formats.c oneios_camera_pool.c oneios_camera_scale.c tests/test_formats.c -o "$out"
+  oneios_camera_formats.c oneios_camera_pool.c oneios_camera_scale.c tests/test_formats.c -lm -lpthread -o "$out"
+"$out"
+${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I. -I../../drivers/camera \
+  oneios_camera_m2m.c tests/test_m2m.c -lm -o "$out"
+"$out"
+# the Live Photo JPEG lanes (oneios_camera_lanes.c): order, workers at once, a full queue refused, never waited on, drain and destroy
+${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I. \
+  oneios_camera_lanes.c tests/test_lanes.c -lpthread -o "$out"
 "$out"
 tests/host-mac.sh 2>/dev/null | tail -1

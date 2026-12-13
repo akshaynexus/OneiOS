@@ -7,7 +7,7 @@
  *   cc -std=c11 -O2 -Wall -Wextra -Werror -D_DEFAULT_SOURCE \
  *      -Iuserland/camera -Idrivers/camera \
  *      userland/camera/tests/bench_scale.c userland/camera/oneios_camera_scale.c \
- *      -o /tmp/bench_scale
+ *      -pthread -o /tmp/bench_scale
  * Run:
  *   /tmp/bench_scale
  */
@@ -16,7 +16,45 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <time.h>
+
+/* A pthread apply for the bands (the plug-in uses dispatch_apply_f): one thread a band but the first, run here. */
+struct band_arg {
+	void *context;
+	void (*work)(void *, size_t);
+	size_t index;
+};
+
+static void *
+band_thread(void *p)
+{
+	struct band_arg *a = p;
+
+	a->work(a->context, a->index);
+	return NULL;
+}
+
+static void
+thread_apply(size_t count, void *context, void (*work)(void *, size_t))
+{
+	pthread_t t[16];
+	struct band_arg a[16];
+
+	for (size_t i = 1; i < count && i < 16; i++) {
+		a[i] = (struct band_arg){ context, work, i };
+		if (pthread_create(&t[i], NULL, band_thread, &a[i]) != 0) {
+			work(context, i);
+			t[i] = 0;
+		}
+	}
+	work(context, 0);
+	for (size_t i = 1; i < count && i < 16; i++) {
+		if (t[i] != 0) {
+			pthread_join(t[i], NULL);
+		}
+	}
+}
 
 enum {
 	SRC_W = 1920,
@@ -45,6 +83,45 @@ xmalloc(size_t n)
 		exit(1);
 	}
 	return p;
+}
+
+/* One window of a src_w x src_h NV12 frame into a full-range two-plane buffer, `frames` times: ms a frame. */
+static uint64_t
+bench_window(const char *name, uint32_t src_w, uint32_t src_h, struct oneios_camera_window win, uint32_t dst_w, uint32_t dst_h,
+    int frames)
+{
+	struct oneios_camera_frame h;
+	uint8_t *src = xmalloc((size_t)src_w * src_h * 3 / 2);
+	size_t ys = ((size_t)dst_w + 63) & ~(size_t)63;
+	uint8_t *y = xmalloc(ys * dst_h), *c = xmalloc(ys * (dst_h / 2));
+	uint64_t acc = 0;
+	double t0, ms;
+
+	for (size_t i = 0; i < (size_t)src_w * src_h * 3 / 2; i++) {
+		src[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+	}
+	memset(&h, 0, sizeof h);
+	h.width = src_w;
+	h.height = src_h;
+	h.stride = src_w;
+	h.format = ONEIOS_CAMERA_NV12;
+	if (oneios_camera_scale_nv12_window(&h, src, y, ys, c, ys, dst_w, dst_h, false, &win) != 0) {
+		fprintf(stderr, "%s failed\n", name);
+		exit(1);
+	}
+	t0 = now_ms();
+	for (int f = 0; f < frames; f++) {
+		if (oneios_camera_scale_nv12_window(&h, src, y, ys, c, ys, dst_w, dst_h, false, &win) != 0) {
+			exit(1);
+		}
+		acc += y[f] + c[f];
+	}
+	ms = (now_ms() - t0) / frames;
+	printf("BENCH %s: %.2f ms a frame (%.1f fps)\n", name, ms, 1000.0 / ms);
+	free(src);
+	free(y);
+	free(c);
+	return acc;
 }
 
 int
@@ -131,6 +208,24 @@ main(void)
 	}
 	ms = now_ms() - t0;
 	printf("BENCH camera_scale_bgra_1080p_to_720p: %.2f ms (%.1f fps)\n", ms, (double)FRAMES / (ms / 1000.0));
+
+	/* (e)-(g) the phone's cases (zm35): the preview, the photograph and a preview made from the photograph's frame */
+	acc += bench_window("camera_scale_nv12_zm35_preview_1920x1440_to_2304x1650", 1920, 1440,
+	    (struct oneios_camera_window){ 0, 32, 1920, 1374 }, 2304, 1650, 100);
+	acc += bench_window("camera_scale_nv12_zm35_still_4080x3060_to_4224x3024", 4080, 3060,
+	    (struct oneios_camera_window){ 0, 70, 4080, 2920 }, 4224, 3024, 20);
+	acc += bench_window("camera_scale_nv12_zm35_preview_from_4080x3060_to_2304x1650", 4080, 3060,
+	    (struct oneios_camera_window){ 0, 68, 4080, 2922 }, 2304, 1650, 50);
+
+	/* the same three in 8 bands of rows (dispatch_apply_f on the phone; threads here) */
+	oneios_camera_scale_set_apply(thread_apply, 8);
+	acc += bench_window("camera_scale_nv12_zm35_preview_8_bands", 1920, 1440, (struct oneios_camera_window){ 0, 32, 1920, 1374 },
+	    2304, 1650, 100);
+	acc += bench_window("camera_scale_nv12_zm35_still_8_bands", 4080, 3060, (struct oneios_camera_window){ 0, 70, 4080, 2920 },
+	    4224, 3024, 20);
+	acc += bench_window("camera_scale_nv12_zm35_preview_from_12mp_8_bands", 4080, 3060,
+	    (struct oneios_camera_window){ 0, 68, 4080, 2922 }, 2304, 1650, 50);
+	oneios_camera_scale_set_apply(NULL, 1);
 
 	g_sink = acc;
 

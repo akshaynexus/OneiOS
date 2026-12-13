@@ -13,25 +13,51 @@ pub enum Kind {
     Hello = 1,
     /// helper -> xnuhost: a = count, then `OcCamera[count]`
     Cameras = 2,
-    /// xnuhost -> helper: a = role, b = width, c = height, d = fps
+    /// xnuhost -> helper: a = role, b = width, c = height, d = fps, seq = the picture bytes the guest's frame buffers
+    /// hold (0: no limit but the helper's own), status = the photograph's size for a still stream beside the stream,
+    /// width << 16 | height (0: none; [`crate::proto::OcRequest::still_width`])
     Start = 3,
     /// xnuhost -> helper
     Stop = 4,
-    /// helper -> xnuhost: status = errno (0 = running), a = running, b = width, c = height, d = fps
+    /// helper -> xnuhost: status = errno (0 = running), a = running, b = width, c = height, d = fps, seq = the still
+    /// stream's size, width << 32 | height (0: none: [`Kind::Still`] is ENOTSUP)
     State = 5,
     /// helper -> xnuhost: a frame is in the ring; seq = its sequence
     Frame = 6,
     /// xnuhost -> helper: torch / flashlight control; a = role (0 = default rear wide), b = level (0..=1000, 0 = off)
     Torch = 7,
+    /// xnuhost -> helper: zoom; a = role (0 = the running, else the last camera; [`ZOOM_ALL_ROLES`] = every role),
+    /// b = ratio x1000 (0 = forget it: the camera's own default at its next start)
+    Zoom = 8,
+    /// xnuhost -> helper: exposure bias (Smart HDR's EV- frame); a = role (0 = the running camera), b = bias in milli-EV
+    /// (an i32), c = frames ([`crate::proto::OC_CMD_EXPOSURE`])
+    Exposure = 9,
+    /// xnuhost -> helper: one picture on the still stream (2026-12-10, [`crate::proto::OC_CMD_STILL`]); a = role (0 = the
+    /// running camera), b = bias in milli-EV (an i32), c = tag
+    Still = 10,
 }
 
 impl Kind {
     pub fn from_wire(kind: u32) -> Option<Kind> {
-        [Kind::Hello, Kind::Cameras, Kind::Start, Kind::Stop, Kind::State, Kind::Frame, Kind::Torch]
-            .into_iter()
-            .find(|k| *k as u32 == kind)
+        [
+            Kind::Hello,
+            Kind::Cameras,
+            Kind::Start,
+            Kind::Stop,
+            Kind::State,
+            Kind::Frame,
+            Kind::Torch,
+            Kind::Zoom,
+            Kind::Exposure,
+            Kind::Still,
+        ]
+        .into_iter()
+        .find(|k| *k as u32 == kind)
     }
 }
+
+/// [`Kind::Zoom`]'s `a` for every role (a guest reset forgets every ratio).
+pub const ZOOM_ALL_ROLES: u32 = u32::MAX;
 
 /// `struct cam_msg { uint32_t kind, status, a, b, c, d; uint64_t seq; }`
 #[repr(C)]

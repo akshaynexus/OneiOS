@@ -85,6 +85,142 @@ pub fn yuv_to_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) {
     }
 }
 
+// ---- scaling into the guest's size (2026-12-11, docs/camera-redesign.md C2) -------------------------------------
+/// The part of a `src_w` x `src_h` picture that an `out_w` x `out_h` frame shows: the largest window of the frame's
+/// aspect, centred (x, y, w, h; even, so the chroma planes take it at half). The plug-in's hub trims a frame the same
+/// way when CMCapture gives no crop (`OneiOSCaptureDevice.c`, the frame's window).
+pub fn centre_window(src_w: usize, src_h: usize, out_w: usize, out_h: usize) -> (usize, usize, usize, usize) {
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return (0, 0, src_w, src_h);
+    }
+    // src_w / src_h against out_w / out_h, in integers
+    let (w, h) = if src_w * out_h > src_h * out_w {
+        ((src_h * out_w / out_h) & !1, src_h & !1)
+    } else {
+        (src_w & !1, (src_w * out_h / out_w) & !1)
+    };
+    let (w, h) = (w.max(2).min(src_w), h.max(2).min(src_h));
+    (((src_w - w) / 2) & !1, ((src_h - h) / 2) & !1, w, h)
+}
+
+/// Where each output sample comes from along one axis: the first source sample and the weight of the next (0-256),
+/// for `out` samples over `count` source samples starting at `from` (pixel centres matched, edges clamped).
+fn taps(from: usize, count: usize, out: usize) -> Vec<(usize, u32)> {
+    let last = from + count.max(1) - 1;
+    (0..out)
+        .map(|o| {
+            // (o + 0.5) * count / out - 0.5 in 1/256 steps
+            let at = ((2 * o + 1) * count * 256 / (2 * out)) as i64 - 128;
+            let at = at.max(0) as usize;
+            let (first, weight) = (from + at / 256, (at % 256) as u32);
+            if first >= last {
+                (last, 0)
+            } else {
+                (first, weight)
+            }
+        })
+        .collect()
+}
+
+/// Two source rows blended with the weight `fy` (0-256) of the second, as 8.8 fixed point in u16 (255 x 256 fits):
+/// one loop the compiler vectorizes.
+#[inline]
+fn vertical(top: &[u8], bottom: &[u8], fy: u32, v: &mut [u16]) {
+    let (wa, wb) = ((256 - fy) as u16, fy as u16);
+    for ((s, &a), &b) in v.iter_mut().zip(top).zip(bottom) {
+        *s = (u16::from(a) * wa + u16::from(b) * wb) >> 8;
+    }
+}
+
+/// One row of the output from a row of vertically blended samples `v` (the window's width and one more, the last
+/// repeated): each output sample the horizontal blend at its tap.
+#[inline]
+fn horizontal(v: &[u16], xs: &[(usize, u32)], out: &mut [u8]) {
+    // the taps rise ([`taps`]): the last one's pair within `v` holds every one's
+    let n = out.len().min(xs.len());
+    assert!(n == 0 || xs[n - 1].0 + 1 < v.len());
+    for (d, &(i, fx)) in out.iter_mut().zip(xs) {
+        // SAFETY: i + 1 < v.len() for every tap, by the assertion above (taps never fall).
+        let (a, b) = unsafe { (u32::from(*v.get_unchecked(i)), u32::from(*v.get_unchecked(i + 1))) };
+        *d = ((a * (256 - fx) + b * fx + 128) >> 8) as u8;
+    }
+}
+
+/// The same for a row of CbCr pairs: `v` the blended pairs (one pair more, the last repeated), `line` the output's.
+#[inline]
+fn horizontal_pairs(v: &[u16], xs: &[(usize, u32)], line: &mut [u8]) {
+    let n = (line.len() / 2).min(xs.len());
+    assert!(n == 0 || 2 * xs[n - 1].0 + 3 < v.len());
+    // whole pairs only (a last odd byte left), one length check a pair: the same on both MSRVs, 1.85 here and 1.88
+    // with `as_chunks_mut` (clippy 1.100's chunks_exact_to_as_chunks at 1.88)
+    for (pair, &(i, fx)) in line.chunks_mut(2).zip(xs) {
+        let [cb, cr] = pair else { break };
+        // SAFETY: 2 i + 3 < v.len() for every tap, by the assertion above (taps never fall).
+        let s = unsafe { v.get_unchecked(2 * i..2 * i + 4) };
+        let (b0, r0, b1, r1) = (u32::from(s[0]), u32::from(s[1]), u32::from(s[2]), u32::from(s[3]));
+        *cb = ((b0 * (256 - fx) + b1 * fx + 128) >> 8) as u8;
+        *cr = ((r0 * (256 - fx) + r1 * fx + 128) >> 8) as u8;
+    }
+}
+
+/// `window` (x, y, w, h, even) of `src` scaled into `dst` as an `out_w` x `out_h` NV12 frame with rows `out_w` apart
+/// (bilinear, 8-bit weights; both sizes even). The conversion and the scaling are one pass: each output row blends its
+/// two source rows across the window (vectorized), then takes its columns from that row. An interleaved CbCr source
+/// (the gralloc's usual layout) is blended as one row of pairs.
+pub fn yuv_scale_to_nv12(
+    src: &Yuv<'_>,
+    window: (usize, usize, usize, usize),
+    dst: &mut [u8],
+    out_w: usize,
+    out_h: usize,
+) {
+    let (wx, wy, ww, wh) = window;
+    let (xs, ys) = (taps(0, ww, out_w), taps(wy, wh, out_h));
+    let mut v = vec![0u16; ww + 2];
+    for (row, &(y0, fy)) in ys.iter().enumerate() {
+        let y1 = (y0 + 1).min(src.height - 1);
+        let top = &src.y[y0 * src.y_stride + wx..][..ww];
+        let bottom = &src.y[y1 * src.y_stride + wx..][..ww];
+        vertical(top, bottom, fy, &mut v[..ww]);
+        v[ww] = v[ww - 1];
+        horizontal(&v, &xs, &mut dst[row * out_w..][..out_w]);
+    }
+    let (cw, ch) = (out_w / 2, out_h / 2);
+    let (cx, cww) = (wx / 2, ww / 2);
+    let src_ch = src.height.div_ceil(2);
+    let (cxs, cys) = (taps(0, cww, cw), taps(wy / 2, wh / 2, ch));
+    let chroma = &mut dst[out_w * out_h..];
+    let step = src.c_step;
+    let pairs = step == 2 && std::ptr::eq(src.cr.as_ptr(), src.cb.as_ptr().wrapping_add(1));
+    let (mut vb, mut vr) = (vec![0u16; cww + 1], vec![0u16; cww + 1]);
+    for (row, &(y0, fy)) in cys.iter().enumerate() {
+        let y1 = (y0 + 1).min(src_ch - 1);
+        let line = &mut chroma[row * out_w..][..cw * 2];
+        if pairs && y1 + 1 < src_ch {
+            // CbCr pairs, rows whole (the last row of such a plane may be one byte short: `Yuv::spans`): both planes in
+            // one blend
+            let top = &src.cb[y0 * src.c_stride + cx * 2..][..cww * 2];
+            let bottom = &src.cb[y1 * src.c_stride + cx * 2..][..cww * 2];
+            vertical(top, bottom, fy, &mut v[..cww * 2]);
+            (v[cww * 2], v[cww * 2 + 1]) = (v[cww * 2 - 2], v[cww * 2 - 1]);
+            horizontal_pairs(&v, &cxs, line);
+            continue;
+        }
+        for (plane, vp) in [(src.cb, &mut vb), (src.cr, &mut vr)] {
+            let (top, bottom) = (&plane[y0 * src.c_stride + cx * step..], &plane[y1 * src.c_stride + cx * step..]);
+            for (i, s) in vp[..cww].iter_mut().enumerate() {
+                let (a, b) = (u32::from(top[i * step]), u32::from(bottom[i * step]));
+                *s = ((a * (256 - fy) + b * fy) >> 8) as u16;
+            }
+            vp[cww] = vp[cww - 1];
+        }
+        for (i, (&b, &r)) in vb.iter().zip(&vr).enumerate() {
+            (v[2 * i], v[2 * i + 1]) = (b, r);
+        }
+        horizontal_pairs(&v, &cxs, line);
+    }
+}
+
 fn clamp8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
@@ -204,6 +340,66 @@ pub fn png_write(path: &str, rgb: &[u8], width: usize, height: usize) -> io::Res
 mod tests {
     use super::*;
     use xh_core::bytes::be;
+
+    /// A planar test picture: luma a ramp across, chroma constant.
+    fn planes(w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let y = (0..w * h).map(|i| ((i % w) * 255 / (w - 1)) as u8).collect();
+        (y, vec![90; w * h / 4], vec![200; w * h / 4])
+    }
+
+    #[test]
+    fn the_centre_window() {
+        // the S25 Ultra's 4:3 stream into the hub's 2304x1650 pool: rows trimmed, columns whole
+        assert_eq!(centre_window(1920, 1440, 2304, 1650), (0, 32, 1920, 1374));
+        // a wider stream into a 4:3 frame: columns trimmed
+        assert_eq!(centre_window(1920, 1080, 1440, 1080), (240, 0, 1440, 1080));
+        assert_eq!(centre_window(1920, 1440, 960, 720), (0, 0, 1920, 1440));
+        assert_eq!(centre_window(1920, 1440, 0, 720), (0, 0, 1920, 1440));
+    }
+
+    #[test]
+    fn scaling_at_the_same_size_is_the_conversion() {
+        let (w, h) = (64, 48);
+        let (y, cb, cr) = planes(w, h);
+        let src = Yuv { y: &y, cb: &cb, cr: &cr, y_stride: w, c_stride: w / 2, c_step: 1, width: w, height: h };
+        let (mut a, mut b) = (vec![0u8; w * h * 3 / 2], vec![0u8; w * h * 3 / 2]);
+        yuv_to_nv12(&src, &mut a, w);
+        yuv_scale_to_nv12(&src, (0, 0, w, h), &mut b, w, h);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn scaling_up_and_down() {
+        let (w, h) = (64, 48);
+        let (y, cb, cr) = planes(w, h);
+        let src = Yuv { y: &y, cb: &cb, cr: &cr, y_stride: w, c_stride: w / 2, c_step: 1, width: w, height: h };
+        for (ow, oh) in [(96, 66), (32, 24), (40, 40)] {
+            let window = centre_window(w, h, ow, oh);
+            let mut out = vec![0u8; ow * oh * 3 / 2];
+            yuv_scale_to_nv12(&src, window, &mut out, ow, oh);
+            // the ramp stays a ramp from black to white, the same in every row; the chroma stays constant
+            let row = &out[..ow];
+            assert!(row.windows(2).all(|p| p[1] >= p[0]), "{ow}x{oh}: {row:?}");
+            // whole columns: black to white; trimmed (a square from 4:3): the middle third of the ramp around grey
+            if window.0 == 0 {
+                assert!(row[0] < 8 && row[ow - 1] > 247, "{ow}x{oh}: {row:?}");
+            } else {
+                assert!(row[0] > 24 && row[ow - 1] < 231 && row[ow / 2].abs_diff(128) < 8, "{ow}x{oh}: {row:?}");
+            }
+            assert!((1..oh).all(|r| out[r * ow..][..ow] == *row));
+            assert!(out[ow * oh..].chunks(2).all(|p| p == [90, 200]), "{ow}x{oh}");
+            // a chroma that varies, planar and interleaved (the gralloc's layout): the same frame
+            let cb: Vec<u8> = (0..w * h / 4).map(|i| (i * 7 % 251) as u8).collect();
+            let cr: Vec<u8> = (0..w * h / 4).map(|i| (i * 13 % 241) as u8).collect();
+            let planar = Yuv { cb: &cb, cr: &cr, ..src };
+            let pairs: Vec<u8> = cb.iter().zip(&cr).flat_map(|(&b, &r)| [b, r]).collect();
+            let nv12 = Yuv { cb: &pairs, cr: &pairs[1..], c_stride: w, c_step: 2, ..src };
+            let (mut a, mut b) = (vec![0u8; ow * oh * 3 / 2], vec![0u8; ow * oh * 3 / 2]);
+            yuv_scale_to_nv12(&planar, window, &mut a, ow, oh);
+            yuv_scale_to_nv12(&nv12, window, &mut b, ow, oh);
+            assert_eq!(a, b, "{ow}x{oh}");
+        }
+    }
 
     #[test]
     fn to_nv12() {

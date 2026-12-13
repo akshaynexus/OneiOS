@@ -14,7 +14,7 @@
 //!   --frames N                    default 60
 //!   --out FILE.png                default /data/local/tmp/oneios-camera-<camera>.png
 //!   --nv12 FILE                   also the same frame's raw NV12
-//!   --zoom RATIO                  ndk only: a zoom ratio in the request (3 or 5 on the logical rear camera picks a telephoto)
+//!   --zoom RATIO                  a zoom ratio in the request (0.6, 3 or 5 on the logical rear camera: its lenses)
 //!   -v                            the steps, the session's and device's callbacks, the first captures and every 30th
 //!   -vv                           every capture callback and every picture (the diagnostic run)
 //! ```
@@ -84,11 +84,16 @@ fn print_camera(index: usize, c: &CamInfo) {
     } else {
         String::new()
     };
+    let zoom = match c.zoom_range {
+        (lo, hi) if lo > 0.0 => format!("zoom {lo:.2}-{hi:.2} "),
+        _ => String::new(),
+    };
     let flags = format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}",
         if c.logical { "logical " } else { "" },
         if c.hal_buffers { "hal-buffers " } else { "" },
         flash,
+        zoom,
         if c.parent.is_empty() { "" } else { "physical camera of id " },
         c.parent
     );
@@ -439,6 +444,14 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
             return 1;
         }
     };
+    // --zoom through the core, the way iOS's zoom comes (every back end; the HAL clamps it to the camera's range).
+    if o.zoom > 0.0 {
+        let role = core.cameras()[index].role as u32;
+        if let Err(err) = core.set_zoom(role, (o.zoom * 1000.0).round() as u32) {
+            println!("zoom {}: {}", o.zoom, strerror(err));
+            return 1;
+        }
+    }
     let mut last = 0;
     let started = now();
     if let Err(err) = core.start(index, o.width, o.height, o.fps) {
@@ -516,7 +529,7 @@ mod tests {
         assert!(o.command == "torch" && o.torch_milli == 1000);
         assert!(options(&args("torch 1500")).is_none());
         assert!(options(&args("")).is_none());
-        assert!(options(&args("--size 4000x3000 capture")).is_none());
+        assert!(options(&args("--size 8160x6120 capture")).is_none());
         assert!(options(&args("--size big capture")).is_none());
         assert!(options(&args("list capture")).is_none());
         assert!(options(&args("--frames 0 list")).is_none());

@@ -26,6 +26,7 @@ pub mod core;
 pub mod meta;
 pub mod msg;
 pub mod proto;
+pub mod provider;
 pub mod ring;
 pub mod spawn;
 

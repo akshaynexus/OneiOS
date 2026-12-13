@@ -70,3 +70,46 @@ pub fn reap_nowait(pid: libc::pid_t) {
     // SAFETY: a plain call on our own child.
     unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
 }
+
+/// Waits at most `limit` for our child `pid` to end and reaps it: the time it took, or None when it had not ended
+/// (then it is reaped later, or by init). The wait is a poll(2) on a pidfd, not a loop; without pidfd_open (a kernel
+/// before 5.3) it does not wait.
+pub fn reap_within(pid: libc::pid_t, limit: std::time::Duration) -> Option<std::time::Duration> {
+    let started = std::time::Instant::now();
+    // SAFETY: pidfd_open(2) of our own child; the descriptor is closed below.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
+    if pidfd >= 0 {
+        let mut wait = libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 };
+        let ms = limit.as_millis().min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: one valid pollfd; then our own descriptor, closed once.
+        unsafe {
+            libc::poll(&mut wait, 1, ms);
+            libc::close(pidfd);
+        }
+    }
+    // SAFETY: a plain call on our own child.
+    let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    (reaped == pid).then(|| started.elapsed())
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::reap_within;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    #[test]
+    // The children are reaped by reap_within (waitpid on their pid), which clippy cannot see.
+    #[allow(clippy::zombie_processes)]
+    fn a_child_that_ends_is_reaped_and_one_that_does_not_is_left() {
+        let done = Command::new("true").spawn().expect("true");
+        let took = reap_within(done.id() as libc::pid_t, Duration::from_secs(5));
+        assert!(took.is_some_and(|t| t < Duration::from_secs(5)));
+
+        // `cat` waits on its open stdin: it has not ended after 50 ms, then ends with it.
+        let mut held = Command::new("cat").stdin(Stdio::piped()).spawn().expect("cat");
+        assert_eq!(reap_within(held.id() as libc::pid_t, Duration::from_millis(50)), None);
+        drop(held.stdin.take());
+        assert!(reap_within(held.id() as libc::pid_t, Duration::from_secs(5)).is_some());
+    }
+}

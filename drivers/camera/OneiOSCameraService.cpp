@@ -31,10 +31,19 @@
  * with the same session as /dev/oneios-camera (oneios_camera_dev.c): one client at a time.
  *
  *   selector 0  INFO     out: struct oneios_camera_info (the host's cameras; does not acquire the exclusive session)
- *   selector 1  COMMAND  in: struct oneios_camera_command (oneios_camera_abi.h): which camera, what size, or torch
- *                        (ONEIOS_CAMERA_TORCH on a non-streaming client goes straight to oneios_camera_session_torch)
- *   selector 2  READ     in: scalar 0 = 1 for "do not wait"; out: the frame as the node gives it (header, then the
- *                        picture) into the caller's structure buffer; scalar 0 = bytes given
+ *   selector 1  COMMAND  in: struct oneios_camera_command (oneios_camera_abi.h): which camera, what size, torch or zoom
+ *                        (ONEIOS_CAMERA_TORCH, _ZOOM and _EXPOSURE on a non-streaming client go straight to
+ *                        oneios_camera_session_control, without taking the session)
+ *   selector 2  READ     in: scalar 0 = 1 for "do not wait"; out: the frame as the node gives it (header, the capture
+ *                        result after ONEIOS_CAMERA_META, then the picture at header_bytes) into the caller's
+ *                        structure buffer; scalar 0 = bytes given
+ *   selector 3  READ_MAPPED  in: scalar 0 as READ; out: the header (struct oneios_camera_frame) in the structure
+ *                        buffer, followed by the frame's capture result (struct oneios_camera_meta, header_bytes 192)
+ *                        after ONEIOS_CAMERA_META when the buffer has room for both (2026-12-11; an older kernel
+ *                        writes the 120 bytes alone); scalars: 0 the frame buffer, 1 the picture's offset in memory type 0, 2 its bytes. No
+ *                        copy: the buffer stays the client's until its next read (oneios_camera_session_read_held)
+ *   memory type 0        the frame buffers, mapped read-only (clientMemoryForType; opens the session as READ does). An
+ *                        older kernel answers kIOReturnUnsupported to both: the plug-in then uses READ
  *
  * IOService:/IOResources/oneios-camera/AppleH9CamIn, properties OneiOSCameras (the host's count) and OneiOSNote.
  * Boot argument oneios-camera-plugin=0: no AppleH9CamIn (the probe finds nothing, as before; /dev/oneios-camera stays).
@@ -71,11 +80,15 @@ OSDefineMetaClassAndStructors(AppleH9CamIn, IOService);
 class AppleH9CamInUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(AppleH9CamInUserClient);
 	bool fOpen;
+	bool fMapSaid;          /* the memory type 0 line, once a client */
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
 	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
+private:
+	IOReturn session(void);
 };
 
 OSDefineMetaClassAndStructors(AppleH9CamInUserClient, IOUserClient);
@@ -126,6 +139,7 @@ bool
 AppleH9CamInUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
 {
 	fOpen = false;
+	fMapSaid = false;
 	return IOUserClient::initWithTask(owningTask, securityID, type, properties);
 }
 
@@ -161,6 +175,84 @@ ocs_copy(void *ctx, const void *src, size_t bytes, size_t at)
 	return 0;
 }
 
+/* The exclusive session, opened at the client's first command, read or mapping. */
+IOReturn
+AppleH9CamInUserClient::session(void)
+{
+	if (!fOpen) {
+		int e = oneios_camera_session_open();
+		if (e) {
+			return errno_to_ioreturn(e);
+		}
+		fOpen = true;
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleH9CamInUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+{
+	uintptr_t first = 0;
+	uint64_t span = 0;
+	unsigned count = 0;
+	IOReturn r;
+
+	if (type != 0) {
+		return kIOReturnBadArgument;
+	}
+	if ((r = session()) != kIOReturnSuccess) {
+		return r;
+	}
+	if (!oneios_camera_frames(&first, &span, &count)) {
+		return kIOReturnNotAttached;
+	}
+	/*
+	 * The buffers as a physical range (2026-12-11): every boot since zm110 the plug-in's map came back
+	 * kIOReturnBadArgument (`frame buffers not mapped (0xe00002c2)`, IOConnectMapMemory64's answer to any map that
+	 * fails) and it copied 4 MiB a frame instead. The kernel-address descriptor of a KMA_KOBJECT region has to be
+	 * wired through a UPL of the kernel object, which the VM refuses for a user mapping (a guess from the code: no
+	 * kernel log line names it). The region is physically contiguous (kmem_alloc_contig), and a physical descriptor
+	 * maps into a task as virtio-gpu's pool does (0024-gpu-pool). Boot argument oneios-camera-map=0: the kernel-address
+	 * descriptor as before.
+	 */
+	static int physical = -1;
+	if (physical < 0) {
+		uint32_t on = 1;
+		(void)PE_parse_boot_argn("oneios-camera-map", &on, sizeof(on));
+		physical = on != 0;
+	}
+	/*
+	 * Only a range of whole pages (2026-12-11): IOKit's memory entry for a physical range that starts inside a page
+	 * has a negative offset (memoryReferenceCreate), and the reader's map of it has no page behind it (zm119: the
+	 * buffers were 12 KiB into a page and cameracaptured died of SIGBUS at its first read of a picture, 16 times).
+	 * oc_memory puts them on pages now; a range that is not on whole pages keeps the kernel-address descriptor. The
+	 * physical address and the span decide it, not the kernel address (zm121: `not on whole pages` with the buffers one
+	 * 16 KiB page into the region by their kernel address; oc_memory now aligns them by the physical one).
+	 */
+	uint64_t pa = physical ? oneios_camera_frames_pa() : 0;
+	uint64_t asked = oneios_camera_frames_pa();
+	bool whole = ((pa | span) & (OC_PAGE - 1)) == 0;
+	if (!whole) {
+		pa = 0;
+	}
+	IOMemoryDescriptor *frames = pa != 0
+	    ? IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, (IOByteCount)(span * count), kIODirectionOut)
+	    : IOMemoryDescriptor::withAddressRange((mach_vm_address_t)first, span * count, kIODirectionOut, kernel_task);
+	if (!fMapSaid) {
+		fMapSaid = true;
+		IOLog("AppleH9CamIn: memory type 0: %u frame buffers of %llu bytes as %s%s%llx%s\n", count,
+		    (unsigned long long)span, pa != 0 ? "a physical range" : "a kernel address range",
+		    physical && !whole ? " (not on whole pages: physical 0x" : " at physical 0x", (unsigned long long)asked,
+		    physical && !whole ? ")" : (frames == nullptr ? ": no descriptor" : ""));
+	}
+	if (frames == nullptr) {
+		return kIOReturnNoMemory;
+	}
+	*options = kIOMapReadOnly;
+	*memory = frames;               /* IOUserClient maps it and releases it */
+	return kIOReturnSuccess;
+}
+
 IOReturn
 AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
     OSObject *target, void *reference)
@@ -185,8 +277,8 @@ AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 			return kIOReturnBadArgument;
 		}
 		memcpy(&command, args->structureInput, sizeof(command));
-		if (command.command == ONEIOS_CAMERA_TORCH && !fOpen) {
-			return errno_to_ioreturn(oneios_camera_session_torch(command.a, command.b));
+		if (oca_is_control(command.command) && !fOpen) {
+			return errno_to_ioreturn(oneios_camera_session_control(&command));
 		}
 		if (!fOpen) {
 			int e = oneios_camera_session_open();
@@ -231,6 +323,38 @@ AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 		args->scalarOutput[0] = given;
 		args->scalarOutputCount = 1;
 		return errno_to_ioreturn(e);
+	}
+	case 3: {
+		/* the header, and the capture result after it when the reader asked for it and has room (ONEIOS_CAMERA_META) */
+		struct {
+			struct oneios_camera_frame header;
+			struct oneios_camera_meta meta;
+		} out;
+		uint32_t buffer = 0, bytes = 0;
+		uint64_t offset = 0;
+		bool nowait = args->scalarInputCount >= 1 && args->scalarInput[0] != 0;
+		IOReturn r;
+
+		static_assert(sizeof(out) == ONEIOS_CAMERA_HEADER_META_BYTES, "the header, then the capture result");
+		if (args->structureOutputDescriptor != nullptr || args->structureOutputSize < sizeof(out.header) ||
+		    args->scalarOutputCount < 3) {
+			return kIOReturnBadArgument;
+		}
+		if ((r = session()) != kIOReturnSuccess) {
+			return r;
+		}
+		int e = oneios_camera_session_read_held(&out.header, args->structureOutputSize >= sizeof(out) ? &out.meta : nullptr,
+		    nowait, &buffer, &offset, &bytes);
+		if (e) {
+			return errno_to_ioreturn(e);
+		}
+		memcpy(args->structureOutput, &out, out.header.header_bytes);
+		args->structureOutputSize = out.header.header_bytes;
+		args->scalarOutput[0] = buffer;
+		args->scalarOutput[1] = offset;
+		args->scalarOutput[2] = bytes;
+		args->scalarOutputCount = 3;
+		return kIOReturnSuccess;
 	}
 	default:
 		return kIOReturnUnsupported;

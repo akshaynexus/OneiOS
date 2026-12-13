@@ -130,3 +130,33 @@ ocp_next_pts(uint64_t raw_time, uint64_t now_time, uint64_t *last_pts)
 	}
 	return t;
 }
+
+unsigned
+ocp_pool_bound(unsigned minimum_count)
+{
+	return minimum_count == 0 ? 0 : minimum_count + OCP_HELD;
+}
+
+unsigned
+ocp_live_reserve(unsigned minimum_count, bool live_jpeg)
+{
+	return minimum_count != 0 && live_jpeg ? OCP_LIVE_RESERVE : 0;
+}
+
+void *
+ocp_acquire_reserved(struct ocp_held *held, const struct ocp_ops *ops, void *ctx, const struct ocp_ops *reserve_ops,
+    void *reserve_ctx, unsigned max_tries, unsigned *skipped_in_use, bool *from_reserve)
+{
+	void *buf = ocp_acquire(held, ops, ctx, max_tries, skipped_in_use);
+
+	if (from_reserve != NULL) {
+		*from_reserve = false;
+	}
+	if (buf == NULL && reserve_ops != NULL && reserve_ctx != NULL) {
+		buf = ocp_acquire(held, reserve_ops, reserve_ctx, max_tries, skipped_in_use);
+		if (buf != NULL && from_reserve != NULL) {
+			*from_reserve = true;
+		}
+	}
+	return buf;
+}
