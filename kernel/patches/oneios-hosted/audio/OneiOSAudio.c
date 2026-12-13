@@ -9,7 +9,9 @@
 // engine's timing (`speaker engine: ...`: how late it took its periods, how far ahead the HAL wrote: iOS's I/O buffer
 // and safety offset as used), and one line of the engines' late periods by device and size (`late periods: ...`,
 // fix-audio-late), and after iOS changed the volume where it settled (`speaker volume N of 128 (-X.Y dB applied ...)`,
-// fix-audio-curve). oneios-audio-report=0 leaves it out.
+// fix-audio-curve), and every 10 s while the microphone records one line of its periods and who wrote them (`mic: ...`,
+// fix-mic-ring: xnuhost into iOS's ring, or the engine from virtio-snd's queue with its gaps). oneios-audio-report=0
+// leaves it out.
 //
 // oneios-audio-selftest=SECONDS (1..10): 3 s after the start, a 1 kHz sine at -30 dBFS (quiet at any media volume)
 // straight into the transport, before iOS's audio server runs: the guest kernel -> virtio-snd -> oneios-audio ->
@@ -49,6 +51,11 @@ extern volatile uint64_t oneios_speaker_late_1ms, oneios_speaker_late_5ms, oneio
 extern volatile uint32_t oneios_speaker_volume, oneios_speaker_gain, oneios_speaker_volume_sets, oneios_speaker_db10;
 extern uint32_t oneios_audio_curve;
 
+// fix-mic-ring: the Mic's path and its periods (DroidVMAudio.cpp as staged).
+extern uint32_t oneios_mic_host;
+extern volatile uint32_t oneios_mic_host_on, oneios_mic_host_lead, oneios_mic_host_refused;
+extern volatile uint64_t oneios_mic_periods, oneios_mic_late, oneios_mic_zero_frames;
+
 // fix-audio-curve: when iOS changed the volume since the last report, where it settled (the change lines of
 // DroidVMAudio.cpp stop after the 16th, and a slider's drag is many changes): the step, the dB applied, the curve.
 static void oneios_audio_volume_report(void) {
@@ -84,12 +91,34 @@ static void oneios_audio_speaker_report(void) {
     oneios_speaker_late_max = 0; oneios_speaker_lead_max = 0; oneios_speaker_lead_min = ~0ULL;
 }
 
+// fix-mic-ring (2026-12-12): every 10 s while the microphone records, its periods since the last line and who wrote them.
+// xnuhost writing the ring (the default): the engine only keeps the time stamps, so its lateness past the HAL's read is
+// harmless (xnuhost's `virtio-snd: microphone 10 s: ... written into iOS's ring` line has the gaps). The receive queue
+// (oneios-audio-mic-host=0, an older xnuhost): each period the engine wrote after the HAL could read its place is a gap
+// in the recording (5 ms each), and each frame with no period from virtio-snd is silence.
+static void oneios_audio_mic_report(void) {
+    static uint64_t periods, late, zero;
+    const uint64_t p = oneios_mic_periods - periods, l = oneios_mic_late - late, z = oneios_mic_zero_frames - zero;
+    periods = oneios_mic_periods; late = oneios_mic_late; zero = oneios_mic_zero_frames;
+    if (!p) return;
+    if (oneios_mic_host_on)
+        printf("ONEIOS AUDIO: mic: %llu periods in 10 s written into iOS's ring by xnuhost (lead %u frames); the engine %llu "
+               "past the HAL's read (harmless here: time stamps only)\n", p, oneios_mic_host_lead, l);
+    else
+        printf("ONEIOS AUDIO: mic: %llu periods in 10 s from virtio-snd's queue: %llu written after the HAL's read (%llu ms of gap), "
+               "%llu frames zero-filled (%s)\n", p, l, l * 5, z,
+               oneios_mic_host ? "xnuhost did not take the ring" : "oneios-audio-mic-host=0");
+}
+
 static void oneios_audio_report(void *arg, wait_result_t result) {
     (void)arg; (void)result;
     uint64_t last = 0;
     uint32_t last_clients = 0;
+    uint32_t ticks = 0;
     for (;;) {
-        IOSleep(30000);
+        IOSleep(10000);
+        oneios_audio_mic_report();
+        if (++ticks % 3) continue;   // the rest every 30 s
         oneios_audio_speaker_report();
         oneios_audio_volume_report();
         const uint64_t moved = droidvm_audio_periods + droidvm_audio_selectors + droidvm_snd_errors;

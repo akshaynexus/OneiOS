@@ -1,0 +1,150 @@
+diff --git a/osfmk/arm64/hosted/hosted_machine.c b/osfmk/arm64/hosted/hosted_machine.c
+--- a/osfmk/arm64/hosted/hosted_machine.c
++++ b/osfmk/arm64/hosted/hosted_machine.c
+@@ -932,25 +932,117 @@
+ 		return;
+ 	}
+ 	char line[HOSTED_HANG_FRAMES * 16 + 1];
+-	size_t used = 0;
+-	line[0] = 0;
+-	for (uint32_t i = 0; i < depth; i++) {
+-		used += (size_t)snprintf(line + used, sizeof(line) - used, " 0x%llx", (unsigned long long)frames[i]);
+-	}
++	size_t used;
+ 	if (svc) {
+ 		printf("oneios-hang: %s[%d] main thread 0x%llx blocked %llu ms: hint 0x%x event 0x%llx state 0x%x, svc x16 %lld; "
+-		    "kind 0x%08x: 0x%llx 0x%llx%s\n", hosted_hang_name, pid, (unsigned long long)thread_tid(thread),
++		    "kind 0x%08x: pc 0x%llx lr 0x%llx\n", hosted_hang_name, pid, (unsigned long long)thread_tid(thread),
+ 		    (unsigned long long)ms, hint, (unsigned long long)VM_KERNEL_UNSLIDE_OR_PERM(thread->wait_event), thread->state,
+-		    (long long)trap, signature, (unsigned long long)(pc & 0x7fffffffffffULL), (unsigned long long)(lr & 0x7fffffffffffULL), line);
++		    (long long)trap, signature, (unsigned long long)(pc & 0x7fffffffffffULL), (unsigned long long)(lr & 0x7fffffffffffULL));
+ 	} else {
+ 		printf("oneios-hang: %s[%d] main thread 0x%llx blocked %llu ms: hint 0x%x event 0x%llx state 0x%x, fault esr 0x%x far 0x%llx; "
+-		    "kind 0x%08x: 0x%llx 0x%llx%s\n", hosted_hang_name, pid, (unsigned long long)thread_tid(thread),
++		    "kind 0x%08x: pc 0x%llx lr 0x%llx\n", hosted_hang_name, pid, (unsigned long long)thread_tid(thread),
+ 		    (unsigned long long)ms, hint, (unsigned long long)VM_KERNEL_UNSLIDE_OR_PERM(thread->wait_event), thread->state,
+ 		    esr, (unsigned long long)far, signature, (unsigned long long)(pc & 0x7fffffffffffULL),
+-		    (unsigned long long)(lr & 0x7fffffffffffULL), line);
++		    (unsigned long long)(lr & 0x7fffffffffffULL));
++	}
++	/* 0142: the frames on lines of their own (hang1's one line was cut after 10 of them by the console's line) */
++	for (uint32_t i = 0; i < depth; i += 6) {
++		used = 0;
++		line[0] = 0;
++		for (uint32_t j = i; j < depth && j < i + 6; j++) {
++			used += (size_t)snprintf(line + used, sizeof(line) - used, " 0x%llx", (unsigned long long)frames[j]);
++		}
++		printf("oneios-hang: %s[%d] kind 0x%08x frames %u-%u:%s\n", hosted_hang_name, pid, signature, i + 1,
++		    i + 6 < depth ? i + 6 : depth, line);
+ 	}
+ }
+ 
++/*
++ * 0142: where a busy main thread is. hang1 (2026-12-13) had Instagram's main thread running or runnable in every sample
++ * for 2.3-3 s at the first story camera of each process, and 0141 said only that. While a busy stall goes on, each
++ * sample (100 ms) takes the thread's saved user state (its last entry to the kernel: the trap, or the fault's class)
++ * with pc, lr and two return addresses up its frame pointers; at its end the four most seen are said:
++ * `oneios-hang: NAME[pid] busy sample N/M: svc x16 T | esr class C, pc P lr L F0 F1`. A thread on a CPU in user mode now
++ * shows its last entry's; with hundreds of switches a second that is a recent one.
++ */
++#define HOSTED_HANG_SAMPLES 48
++struct hosted_hang_sample { uint64_t pc, lr, f0, f1; int64_t trap; uint32_t class, n; };
++static struct hosted_hang_sample hosted_hang_busy[HOSTED_HANG_SAMPLES];
++static uint32_t hosted_hang_busy_kinds, hosted_hang_busy_taken;
++
++static void
++hosted_hang_sample_busy(task_t task, thread_t thread)
++{
++	arm_saved_state_t *state = get_user_regs(thread);
++	uint64_t frames[2] = { 0, 0 }, fp;
++	struct hosted_hang_sample s = { 0 };
++	if (state == NULL) {
++		return;
++	}
++	s.pc = get_saved_state_pc(state) & 0x7fffffffffffULL;
++	s.lr = get_saved_state_lr(state) & 0x7fffffffffffULL;
++	s.class = (uint32_t)get_saved_state_esr(state) >> 26;
++	s.trap = s.class == 0x15 ? (int64_t)get_saved_state_reg(state, 16) : 0;
++	fp = get_saved_state_fp(state);
++	vm_map_t map = get_task_map_reference(task);
++	for (int depth = 0; map != VM_MAP_NULL && depth < 2 && fp != 0 && (fp & 7) == 0; depth++) {
++		uint64_t pair[2];
++		if (vm_map_read_user(map, (vm_map_address_t)fp, pair, sizeof(pair)) != KERN_SUCCESS) {
++			break;
++		}
++		frames[depth] = pair[1] & 0x7fffffffffffULL;
++		if (pair[0] <= fp) {
++			break;
++		}
++		fp = pair[0];
++	}
++	if (map != VM_MAP_NULL) {
++		vm_map_deallocate(map);
++	}
++	s.f0 = frames[0];
++	s.f1 = frames[1];
++	hosted_hang_busy_taken++;
++	for (uint32_t i = 0; i < hosted_hang_busy_kinds; i++) {
++		struct hosted_hang_sample *k = &hosted_hang_busy[i];
++		if (k->pc == s.pc && k->lr == s.lr && k->f0 == s.f0 && k->f1 == s.f1 && k->class == s.class && k->trap == s.trap) {
++			k->n++;
++			return;
++		}
++	}
++	if (hosted_hang_busy_kinds < HOSTED_HANG_SAMPLES) {
++		s.n = 1;
++		hosted_hang_busy[hosted_hang_busy_kinds++] = s;
++	}
++}
++
++static void
++hosted_hang_say_busy(int pid)
++{
++	for (int said = 0; said < 4; said++) {
++		struct hosted_hang_sample *top = NULL;
++		for (uint32_t i = 0; i < hosted_hang_busy_kinds; i++) {
++			if (hosted_hang_busy[i].n != 0 && (top == NULL || hosted_hang_busy[i].n > top->n)) {
++				top = &hosted_hang_busy[i];
++			}
++		}
++		if (top == NULL) {
++			break;
++		}
++		if (top->class == 0x15) {
++			printf("oneios-hang: %s[%d] busy sample %u/%u: svc x16 %lld, pc 0x%llx lr 0x%llx 0x%llx 0x%llx\n", hosted_hang_name,
++			    pid, top->n, hosted_hang_busy_taken, (long long)top->trap, (unsigned long long)top->pc,
++			    (unsigned long long)top->lr, (unsigned long long)top->f0, (unsigned long long)top->f1);
++		} else {
++			printf("oneios-hang: %s[%d] busy sample %u/%u: esr class 0x%x, pc 0x%llx lr 0x%llx 0x%llx 0x%llx\n",
++			    hosted_hang_name, pid, top->n, hosted_hang_busy_taken, top->class, (unsigned long long)top->pc,
++			    (unsigned long long)top->lr, (unsigned long long)top->f0, (unsigned long long)top->f1);
++		}
++		top->n = 0;
++	}
++	hosted_hang_busy_kinds = 0;
++	hosted_hang_busy_taken = 0;
++}
++
+ static void
+ hosted_hang_thread(__unused void *arg, __unused wait_result_t result)
+ {
+@@ -985,10 +1077,18 @@
+ 			if (said) {
+ 				printf("oneios-hang: %s[%d] main thread on after %llu ms %s\n", hosted_hang_name, last_pid,
+ 				    (unsigned long long)ms, last_waiting ? "blocked" : "busy");
++				if (!last_waiting) {
++					hosted_hang_say_busy(last_pid);   /* 0142 */
++				}
+ 			}
+ 			since = now;
+ 			said = false;
+-		} else if (!said && ms >= hosted_hang_ms) {
++			hosted_hang_busy_kinds = 0;            /* 0142: a new streak's samples */
++			hosted_hang_busy_taken = 0;
++		} else if (!waiting) {
++			hosted_hang_sample_busy(task, thread);  /* 0142 */
++		}
++		if (same && !said && ms >= hosted_hang_ms) {
+ 			said = true;
+ 			if (waiting) {
+ 				hosted_hang_say_blocked(task, thread, pid, ms);

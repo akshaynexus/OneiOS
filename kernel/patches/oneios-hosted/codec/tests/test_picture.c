@@ -6,6 +6,8 @@
 //             a surface of a padded row, a picture coded larger than the tile, parts that do not start inside
 //   copy16    oneios_yuv_copy_area on made-up 10-bit surfaces (x420, xf20: 16-bit samples): into P010 as they are,
 //             into NV12 as their high bytes, the same cases; an 8-bit surface into P010; rows shorter than the plane
+//   mono      oneios_yuv_copy_area on a one-plane 8-bit surface (the gain map's L008, 2016x1512): luma as it is, chroma
+//             neutral, into NV12 and P010
 //   sps       oneios_hevc_sps_crop on HEVC SPSs: a made-up one built field by field here (no window; a window of its
 //             own; sub-layers; emulation prevention bytes in and out), read back field by field
 //   stream    with a FILE: the HEVC stream FILE (Annex B, as an encoder wrote it at WxH) with every SPS cropped to
@@ -229,6 +231,38 @@ static int read_sps(const uint8_t *nal, uint32_t n, struct fields *f) {
     return !r.bad && r.at == r.size;
 }
 
+// A one-plane 8-bit surface (the gain map's 'L008': CMPhoto's 2016x1512, rows padded to 2048 bytes, plane 1 all zero):
+// its tiles' luma as it is, the last column and row repeated, and the chroma neutral (128; 0x8000 into P010). A two-plane
+// surface whose plane 1 is not given still refuses a part past its chroma.
+static void test_mono(void) {
+    const uint32_t sw = 2016, sh = 1512, stride = 2048;
+    uint8_t *s = calloc(1, (size_t)stride * sh);
+    for (uint32_t y = 0; y < sh; ++y) for (uint32_t x = 0; x < sw; ++x) s[(size_t)y * stride + x] = (uint8_t)(x + 3 * y);
+    const struct oneios_nv12_plane plane[2] = {{0, sw, sh, stride}, {0, 0, 0, 0}};
+    uint8_t *to = malloc(512 * 512 * 3 / 2 * 2);
+    const uint32_t tiles[3][2] = {{0, 0}, {1536, 1024}, {512, 1024}};   // inside, at both edges (480 x 488 left), at the bottom
+    for (int t = 0; t < 3; ++t) {
+        const uint32_t ox = tiles[t][0], oy = tiles[t][1];
+        int ok = oneios_yuv_copy_area(to, ONEIOS_SAMPLE8, 512, 512, s, ONEIOS_SAMPLE8, plane, ox, oy, 512, 512);
+        const uint32_t lw = sw - ox < 512 ? sw - ox : 512, lh = sh - oy < 512 ? sh - oy : 512;
+        for (uint32_t y = 0; ok && y < 512; ++y) for (uint32_t x = 0; x < 512; ++x) {
+            const uint32_t sx = ox + (x < lw ? x : lw - 1), sy = oy + (y < lh ? y : lh - 1);
+            if (to[y * 512 + x] != (uint8_t)(sx + 3 * sy)) { ok = 0; break; }
+        }
+        for (uint32_t i = 0; ok && i < 512 * 256; ++i) ok = to[512 * 512 + i] == 128;
+        CHECK(ok, "a one-plane tile at (%u, %u): its luma, chroma 128", ox, oy);
+        ok = oneios_yuv_copy_area(to, ONEIOS_SAMPLE16, 512, 512, s, ONEIOS_SAMPLE8, plane, ox, oy, 512, 512);
+        for (uint32_t i = 0; ok && i < 512 * 256; ++i) ok = to[2 * (512 * 512 + i)] == 0 && to[2 * (512 * 512 + i) + 1] == 0x80;
+        for (uint32_t x = 0; ok && x < lw; ++x) ok = to[2 * x + 1] == (uint8_t)(ox + x + 3 * oy) && to[2 * x] == (uint8_t)((ox + x + 3 * oy) & 0xc0);
+        CHECK(ok, "a one-plane tile at (%u, %u) into P010: luma v * 257, chroma 0x8000", ox, oy);
+    }
+    CHECK(!oneios_yuv_copy_area(to, ONEIOS_SAMPLE8, 512, 512, s, ONEIOS_SAMPLE8, plane, sw, 0, 512, 512), "a one-plane part past the surface");
+    const struct oneios_nv12_plane cut[2] = {{0, sw, sh, stride}, {(uint64_t)stride * sh, sw / 2, 0, stride}};
+    CHECK(!oneios_yuv_copy_area(to, ONEIOS_SAMPLE8, 512, 512, s, ONEIOS_SAMPLE8, cut, 0, 0, 512, 512), "a two-plane surface without chroma rows");
+    free(to);
+    free(s);
+}
+
 static void test_sps(void) {
     uint8_t in[256], out[256];
     struct fields f;
@@ -300,6 +334,7 @@ int main(int argc, char **argv) {
     if (argc == 6 && !strcmp(argv[1], "stream")) return crop_stream(argv[2], (uint32_t)atoi(argv[3]), (uint32_t)atoi(argv[4]), argv[5]);
     test_copy();
     test_copy16();
+    test_mono();
     test_sps();
     printf("test_picture: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

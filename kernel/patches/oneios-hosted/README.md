@@ -371,6 +371,14 @@ Built on the Mac (`HOSTED_OUT=perf`, series through 0044, DEVELOPMENT and the RE
   7 extra maps per window per flush.
 - Built on the Mac (series through 0051, with the other agents' 0047-0049, DEVELOPMENT and the RELEASE
   reference); not run.
+- **The S25 Ultra, 2026-12-07..12-10** (`oneios-fault-around=8` in its host row; 60 sessions zm32-zm92): 1.3-2.9
+  million fault-around maps per 30 s at the boot against 0.7-1.3 million demand maps, about 5 per table fill; under 2 %
+  joined the map before, so each was a VMA of its own in the task. Table fills were 31-37 % of the faults (about half
+  without fault-around on the S24 Ultra's first boot), so about 1 in 5 of the maps was used [estimate], under this
+  patch's own bar. An A/B on 2026-12-11 kept it on the row ([docs/booter.md](../../../docs/booter.md) 2.2, "What fits on the S25
+  Ultra"): zm94 without it had 383 MiB less unreclaimable slab at its peak (1120 vs 1503 MiB) but its lowest
+  MemAvailable only 71 MiB higher (853 vs 782), so no more guest RAM fitted, and the camera's 140 MiB of photograph
+  buffers took 14.4 s to touch (zm92: 3.7 s), the Live Photo's movie 12.9 fps (21.0).
 
 ## 0039-gpu-client-list-and-texts.patch (gpu, 2026-11-12)
 
@@ -660,8 +668,8 @@ Nothing ran on the phone.
 
 No numbered patch: an archive (`oneios-tool kernel gen audio`, hooked into `kernel/build-hosted.sh` like `hid/`)
 whose start, `oneios_audio_start` (`audio/OneiOSAudio.c`), is the last call of `oneios_drivers_start` (weak in
-`drivers/bridge/OneiOSBridge.c`). It holds UniXNU-droidvm's virtio-snd transport (`DroidVMVirtioSnd.c`, unchanged,
-`-DDROIDVM_DEVICE_DYNAMIC=1`) and its two IOAudio2Devices (`DroidVMAudio.cpp`, staged with the boot arguments
+`drivers/bridge/OneiOSBridge.c`). It holds UniXNU-droidvm's virtio-snd transport (`DroidVMVirtioSnd.c`, unchanged until 2026-12-12, since staged
+with xnuhost's vendor requests of fix-mic-ring, `-DDROIDVM_DEVICE_DYNAMIC=1`) and its two IOAudio2Devices (`DroidVMAudio.cpp`, staged with the boot arguments
 `oneios-audio-out-uid`, `oneios-audio-in-uid`, `oneios-audio-latency`; its static initializer out of
 `__mod_init_func`, as the HID archive's: `droidvm_audio_attach` runs it in its own module load). Before it the
 hosted kernel had no audio device. Log lines, boot arguments and what was measured: `docs/hardware.md` section 6.
@@ -703,6 +711,15 @@ publishes a multi-selector input data source control (`OneiosMicSourceID = 2`, `
 `'mc01'..'mc04'`) and accepts `SetControlValue` (selector 2) and `SetMultiControlValue` (selector 8), so CoreAudio's
 HAL serves `'ssrc'` and VirtualAudio's `RoutingHandler_PlaybackAndRecord_GenericConfig1` no longer fails recording
 routes with `AURemoteIO -10851` / Safari `-66637`. Host-tested (`cargo test -p oneios-kernel`); not booted on the phone.
+
+Since 2026-12-12 (fix-mic-ring; host-tested, built, not booted) xnuhost writes the microphone into the Mic engine's ring
+itself: the staged `DroidVMVirtioSnd.c` (`staged/audio.rs` TRANSPORT) sends the ring's guest physical segments, its
+frames, the input safety offset, iOS's input volume and the device clock's position at the Mic's StartIO (vendor control
+request 0x4f01; 0x4f02 for a volume change), and the engine thread only keeps the zero time stamps. Under load the
+engine was stalled 300-500 ms at a time while the HAL read the ring on time: a third of its periods came after the HAL
+had read their place, the gaps of every recording. `oneios-audio-mic-host=0` or an older xnuhost: the receive queue,
+as before. `OneiOSAudio.c` reports the Mic every 10 s while it records (`ONEIOS AUDIO: mic: ...`). `docs/hardware.md`
+section 6, "Gaps in every recording under load".
 
 ### The Actuator device (media, 2026-11-12)
 
@@ -2782,7 +2799,8 @@ When `oneios-malloc-reclaim=NAME[,NAME...]` is set in boot-args (default empty: 
 in `bsd/kern/kern_exec.c` adds `MallocNanoZone=1`, `MallocAllowInternalSecurity=1`, and `MallocDeferredReclaim=1` to
 exact basename matches (preserving any already-present variable), letting `libmalloc`'s xzone batch freed pages in the
 kernel's `vm_reclaim` ring. Logs `oneios-malloc: PATH gets libmalloc's deferred reclaim (N of 3 variables added;
-oneios-malloc-reclaim)`. Host-tested (`kernel/tests/host.sh`); pending phone A/B boot.
+oneios-malloc-reclaim)`. Host-tested (`kernel/tests/host.sh`); pending phone A/B boot. Since `0145` the line says `N of
+M variables added; nano madvise POLICY` (`oneios-nano-madvise`: nano's madvise policy for the same processes).
 
 ## storage/OneiOSHostedDisk.cpp: the `oneios-disk:` line (2026-11-29)
 
@@ -2800,6 +2818,21 @@ other's requests. Counted under the disk's gate (two `mach_absolute_time` reads 
 report only tries the gate: a disk whose gate is held (a late flush sleeps up to a minute) prints at the next report,
 whose seconds are then the time since its last line, so the report thread never waits for a disk. The GPU archive
 calls `oneios_disk_report` through a weak symbol. Built (`HOSTED_OUT=prb`); **not booted.**
+
+## storage/OneiOSHostedDisk.cpp: parallel reads (2026-12-13)
+
+On combo1's extreme home bench the cold launches (Maps, App Store, Photos) waited for each other on the disk's one
+gate (`oneios-disk: systemos +36310 requests ... gate 462 ms (max 8.7 ms)` in 10 s) while the vCPUs sat in `pread64`.
+When xnuhost offers `F_PARALLEL_READS` (bit 22, OneiOS's own; `blk-parallel-reads=1`, default off) the driver takes it
+and uses a 16-entry queue (avail ring at +256, used ring at +512, requests and status bytes from +1024): slot 0 is the
+gate's (writes, flushes, the first read: in order, as before, with the 1 MiB bounce buffer), slots 1-4 are reads',
+each with descriptors 3s..3s+2 and a 256 KiB bounce buffer. A read takes a free slot (asleep on `IOLockSleep` when all
+four are busy), posts under a short ring lock, notifies and waits for its own status byte (xnuhost writes it after the
+data, and serves the read with its device lock let go, so several vCPUs' reads overlap). A slot whose read times out
+(5 s) is never used again, without a reset; with every slot lost reads take the gate. The 10 s line gains
+`, parallel reads +R (T timed out) K KiB, device D ms, in flight max N, slot wait W ms (max U us)`. Without the bit
+nothing changes (8 entries, the used index). Built as kernel-pread1 (HEAD 28ba24d0: combo1 + 0149 + 0150 + this; audit 0
+failures): `kernel.kc` 2ef4d73a..., `kernel.kc.hashes` 55569e34...; not booted.
 
 ## storage/OneiOSHostedStorage.cpp + OneiOSHostedDisk.cpp: APFS / `IOBSD` AB-BA deadlock fix (2026-11-30)
 
@@ -3072,10 +3105,12 @@ On a store without sapd the marker is absent and the patch is inert; no S24 Ultr
 non-sapd boot.
 
 Proof line: each gated exec logs `OneiOS sapd-inject: <leaf> gets DYLD_INSERT_LIBRARIES=/System/Library/Extensions/...`
-to the kernel console (`xnuhost.log`). Host-tested (`kernel/tests/host.sh`, `oneios-sapd` unit tests) and
+to the kernel console (`xnuhost.log`). With opt-in `oneios-store-download=1` (TUNABLE, **default 0**), targets that
+receive `ONEIOS_INJECT_APPLEID` also get `ONEIOS_STORE_DOWNLOAD=1` appended to their environment (logged at the tail of
+the `OneiOS sapd-inject:` line). Host-tested (`kernel/tests/host.sh`, `oneios-sapd` unit tests) and
 phone-verified on S24 Ultra (2026-12-06, 24B156): `liboneios-fairplay.dylib` stayed resident in `fairplayd.H2`,
 `libhakios-mescal.dylib` signed live through `sapd` (501-byte signatures), Weather loaded forecasts, and App Store
-loaded Today/catalog with zero crashes.
+loaded Today/catalog with zero crashes (`oneios-store-download=1` host-tested only, not booted yet).
 
 ## 0125-disable-jobs-add.patch (2026-12-06, ported from S25 Ultra `2c07baaf`)
 
@@ -3193,6 +3228,24 @@ Ported from `emiliauh/OneiOS@10fc36d8d9` (originally `0127` there, renumbered an
 
 **Tested:** `kernel/tests/host.sh` (`tests/test_container_fix.c` + invariants), `.github/scripts/check-invariants.sh`, and zero-offset `git apply --check` against XNU `12377.121.6` + `0001..0128`. **Host-tested only, not phone-booted.**
 
+**Booted with `oneios-container-fix=1` (S25 Ultra SM-S938B, zm186, 2026-12-12; the switch is in the phone's session
+config for the IPA/store work, `boot-args-add=... oneios-container-fix=1`; not in zm174-zm184): the Photos library
+broke, fixed by 0139.** The kernel said `oneios-container: dirs ok=11/11` and `/private/var marked
+MNTK_SYSTEM|MNTK_SYSTEMDATA (f_flags_ext=0x1 cp_vis=0x80)`. With `MNT_CPROTECT` visible, libsqlite3 no longer strips its
+protection flags (`volume does not support data protection, stripping SQLITE_OPEN_FILEPROTECTION_* flags`) and creates
+every temporary file with `guarded_open_dprotected_np(..., O_CREAT, class)`. APFS refuses a class on a volume without
+content protection (kernel: `apfs_is_valid_class:2477: disk6s3 rejecting class open (class 2) because we're not content
+protected`, 309 in zm186 boot 1: class 2 279 times, 6 25 times, 1 5 times; 46 in zm184 without the switch, from callers
+that always ask a class), and the open comes back -1 with errno 0: `Failed to open
+'/var/mobile/tmp/com.apple.assetsd//etilqs_...' for read/write access (Undefined error: 0)` and `os_unix.c:53094: (0)
+open(...)` (248 times in boot 1, 160 in boot 2; also BackgroundShortcutRunner; 0 in zm180-zm184), then
+`NSSQLiteErrorDomain ... Rebuild [21]`, `_abortFromMocExecFail_NSMOC_SQLITE_MISUSE_21` and `com.apple.assetsd ...
+exited due to SIGTRAP` every 32-67 s (7 times in boot 1, 4 in boot 2). Each assetsd starts the library's file-system
+rebuild again and dies in it, so a Camera movie ingested in between (`PhotoKit Camera Ingest: Created asset IMG_0331.MOV`,
+18:12:50) is gone by the next start's DCIM scan (18:13:15: only IMG_0330.HEIC). This is what lost IMG_0331/0332/0334/0335
+(`out/session-logs/zm186/`). The switch stays: 0139 keeps such a class as 0022's attribute instead of handing it to
+APFS, so the temporary files open and 0129's container mapping and `MNT_CPROTECT` visibility are unchanged.
+
 ## 0130-boot-line-4096.patch (a 4096-byte boot-args line, 2026-12-08)
 
 **Why.** Apple's arm64 `boot_args` carries a 1024-byte command line. The S25 Ultra's host row already used about 1000
@@ -3213,3 +3266,775 @@ end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter
 **Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
 the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
 `config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**
+
+## 0134-jetsam-floors.patch (daemons.toml's jetsam floors in the kernel, 2026-12-10)
+
+0134 to 0136 were 0131 to 0133 on the `s25u-camera-120fps` branch until its merge with `main` of 2026-12-12, whose own
+0131 (cellular Messages migration), 0132 (verified root at power-off) and 0133 (cameracaptured restored) came first;
+renumbered, their contents unchanged but for the number in 0136's perf line (a kernel built before prints `0133:`).
+
+**Why.** `daemons.toml`'s `[[jetsam]]` floors were meant to reach launchd through the Supplemental cryptex jetsam
+overlay that `image tweaks` writes into a new image's Data seed
+(`oneios/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties/com.apple.jetsamproperties.cryptex.plist`,
+shown at `/private/preboot/...` by 0004's cryptex views). They never applied:
+
+- launchd 3298.42.1 (24B156) merges the bootstrap `SupplementalJetsamProperties` only when the commpage byte at
+  `_COMM_PAGE_SECURITY_RESEARCH_DEVICE_ERM_ACTIVE` (+0x342, `extended_research_mode_state()`) is set, that is, in
+  extended research mode, which the hosted kernel never enables. Its other ways in are a DDI or cryptex overlay
+  loader relative to a mounted root, and the XPC `load-jetsam-properties-path` request, which needs a private launchd
+  entitlement. Found by reading launchd's code (summary only).
+- Phone logs agree: with the seed's 128 MB floors in place, memorystatus still killed iconservicesagent at 15 MB and
+  MapKit.SnapshotService at 14 MB.
+- On the S25 Ultra (2026-12-09, `cam6`), once the camera's Metal functions built, cameracaptured held 279+66 MiB of GPU
+  memory and memorystatus killed it every ~14 s at its stock `InactiveHard 150 MB (fatal)`. An existing Data store
+  never got even the seed's file.
+
+**What it changes.** The kernel applies the floors itself, whatever the store:
+
+- A boot addon may carry `jetsam/floors` (`oneios-tool ios addon --jetsam`; `build guest`'s `kernel.kc.gpuaddon` and
+  `build metal`'s `NativeAdrenoMetal.gpuaddon` always carry it), made from `daemons.toml`'s `[[jetsam]]` `process`,
+  `active_mb` and `inactive_mb`. It has lines `PROCESS ACTIVE_MB INACTIVE_MB` with single spaces, plus `#` comments and
+  empty lines. PROCESS is the name memorystatus prints (`proc_best_name`, 1-32 of `A-Z a-z 0-9 . _ -`, each once).
+  The limits are 1 to 1048576 MB. The file holds at most 32 floors and 4 KiB. oneios-tool checks the file before
+  packing and reading with the same grammar (`parse_jetsam_floors`).
+- `native_gpu_addon_install` hands the inflated file to `oneios_jetsam_floors_load` before launchd starts, and also
+  writes it below `/private/var/ngpu` as a record. A file with one wrong line is refused whole (the stock limits stay).
+- `memstat_set_memlimits_locked`, the one place where posix_spawn's jetsam attributes and memorystatus_control's
+  `SET_MEMLIMIT_PROPERTIES` set a process's limits, calls `oneios_jetsam_floor_apply`. This runs after the `-1` defaults
+  are resolved (and after DEVELOPMENT's `p_memlimit_increase`). For a process whose `proc_best_name` matches a floor,
+  each positive limit below the floor is raised to it. A floor never lowers a limit and never limits an unlimited one.
+  Fatal or not stays as launchd asked, except that a limit raised away from the default task limit is no longer forced
+  fatal by the JetsamProperties workaround below it. posix_spawn reaches this after `exec_activate_image`, so the name
+  is the new image's.
+- The file lives outside `oneios/` on purpose: 0121 refuses the whole addon for an unknown `oneios/` path, so a new
+  addon on a kernel without 0134 would lose its Metal plug-in. A kernel without 0134 writes `jetsam/floors` below
+  `/private/var/ngpu` like any other file and ignores it.
+- On by default when the addon holds the file; `oneios-jetsam-floors=0` is the opt-out. The lines:
+  `oneios-jetsam-floors: 3 floors from the boot addon: iconservicesagent 128/128 MB, ...` once a boot, and
+  `oneios-jetsam-floors: cameracaptured [PID]: active 150 -> 768 MB, inactive 150 -> 768 MB` for each spawn it raised
+  (a few a boot: only the listed daemons).
+
+**Tested:** `kernel/tests/host.sh` builds `oneios_jetsam_floors_parse` from the patch and runs it on the same good and
+bad cases as oneios-tool's `the_jetsam_floors_are_daemons_toml_s_and_nothing_else`. It also checks the boot-arg default,
+the install hook and the place of the apply call. Built into a kernel on the Mac (xnu-12377.121.6, 24B156,
+`ONEIOS_CRYPTO=original`, Xcode 27.2: `xnu.macho` `f95a36c5…`), prelinked against 24B156's kernelcache (`kernel.kc`
+`d2f604db…`, stubs 666 good / 0 bad, audit 0 failures).
+
+**Booted on the S25 Ultra (SM-S938B, 2026-12-10, runtime 0.1.71, 24B156, the existing Data store, `kernel.kc`
+`d2f604db…`, a boot addon with `build metal`'s new Metal plug-in plus `jetsam/floors`):**
+- `oneios-jetsam-floors: 3 floors from the boot addon: iconservicesagent 128/128 MB, com.apple.MapKit.SnapshotService
+  128/128 MB, cameracaptured 768/768 MB`.
+- At their spawns: `cameracaptured [60]: active 4310 -> 4310 MB, inactive 150 -> 768 MB`, `iconservicesagent [191]:
+  ... inactive 15 -> 128 MB`, `com.apple.MapKit.SnapshotService [362]: ... inactive 14 -> 128 MB`.
+- With Camera open about 6 minutes (`camera: on: 1920x1080 at 30 fps`, a photo asked), cameracaptured stayed pid 60.
+  iOS's log (`phone pull-log`) has no `exceeded mem limit` for any of the three. The one jetsam kill of the boot was
+  icloudmailagent (`InactiveHard 8 MB`), which has no floor.
+- Before 0134 (`cam6`, same Metal), memorystatus killed cameracaptured every ~14 s at `InactiveHard 150 MB (fatal)`.
+- The session ended with exit 0 and no panic. The way back took 39 s.
+- Logs: `out/session-logs/2026-12-10/jetsam-0131/` (git-ignored).
+
+## 0135-avgestalt-audiomxd-inject.patch (audiomxd's AVGestalt shim, 2026-12-10)
+
+**Why.** The Camera app shows the rear cameras and their modes only when AVFCapture's AVGestalt finds the phone's
+model name in its table (`/product unique-model` less "AP"); with `V54AP` every row also answers the webcam key
+`AVGQ3J3FEVOOCNOKKTK3XQPUQ47DYY` true, and in audiomxd VirtualAudio.plugin then builds a webcam subport whose DSP list
+exists only with input processing, which it turns off for this product: no sound, volume or haptics (docs/hardware.md
+7, "The model name stopped all audio" and "The webcam key in audiomxd"). VirtualAudio is outside the shared cache and
+asks that key through its own GOT, so an inserted library's `__interpose` reaches it.
+
+**What.** In `bsd/kern/kern_exec.c`, beside 0124's hook: `oneios_avgestalt_inject_target()` checks the boot-arg
+`oneios-avgestalt-audio` (TUNABLE, **default 0**) before reading any image field, then the executable's leaf
+(`audiomxd` only, `oneios_avgestalt_classify`), then (0124's `oneios_path_present`) that
+`/System/Library/Extensions/liboneios-avgestalt.dylib` is there (0031's union of the boot addon's `addons/`), cached
+only when found. For such an exec `exec_extract_strings` adds
+`DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-avgestalt.dylib` (only when 0124 added nothing to it), and
+the image is marked get-task-allow without `CS_RESTRICT` so dyld honours the insert, as 0124 does. The dylib
+(`userland/camera/OneiOSAVGestalt.c`, built by `oneios-tool build guest camera`) answers that one key false and passes
+every other to AVFCapture. xnuhost adds `oneios-avgestalt-audio=1` only with a `camera-model=` other than `OneiOSAP`
+(the S25 Ultra's host row: `V54AP`) when the collection has this patch (the token `oneios-avgestalt-audio`) and the
+boot addon has the dylib (`config::camera_model_audio`); `oneios-avgestalt-audio=0` in the boot arguments keeps it off.
+Proof line (`xnuhost.log`): `OneiOS avgestalt-inject: audiomxd gets
+DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-avgestalt.dylib`.
+
+**Tested:** `kernel/tests/host.sh` (the series entry, the default 0, the gate before any image read, get-task-allow
+only inside the gated check, the dylib name shared with oneios-tool's `metal::AVGESTALT_SHIM`, the token xnuhost looks
+for, and `oneios_avgestalt_classify` built from the patch: audiomxd alone); `.github/scripts/check-invariants.sh`.
+Built into a kernel on the Mac with 0134 (xnu-12377.121.6, 24B156, Xcode 27.2: `xnu.macho` `56f272d9…`), prelinked
+(`kernel.kc` `26f71c33…`, stubs 666 good / 0 bad, audit 0 failures).
+**Not booted.**
+
+## 0136-fault-around-shared.patch (fault-around off the shared region, 2026-12-11)
+
+**Why.** Each map the hosted pmap makes in a user task is one 16 KiB `mmap` of the RAM memfd in that task's Linux
+process: one VMA (`vm_area_struct` about 200 B, `vma_lock` 64 B, maple nodes) and a share of a page table, kept for the
+task's life (the trim's unmaps cost 103 ms a task, docs/booter.md 2.2). On the S25 Ultra with `oneios-fault-around=8`
+(0046+0050) fault-around made two thirds of all user maps. zm94 (the row without fault-around, 2026-12-11): the
+unreclaimable slab's peak 1120 MiB against 1503 (zm92 with it), but the camera's 140 MiB of photograph buffers took
+14.4 s to touch against 3.7 s, so fault-around stayed on. The dyld shared cache (the pmap's nested region, 0045) is the
+one range where every resident page's entry already allows access, so a fill there maps its whole window.
+
+**What.** `hosted_fill_around_locked` asks `hosted_nested_block(pmap->nested_pmap, va)` once per fill. With the boot-arg
+`oneios-fault-around-shared=0` (TUNABLE, **default 1**: as before) a fill in the region returns before 0050's window slot
+(so the window is not marked done) and maps only the faulting page; windows elsewhere are unchanged. Two counters: the
+fault-around maps made in the region and the windows left there. The perf report (0041) prints them every report:
+`oneios-perf:   0136: fault-around maps in the shared region N, windows left there M (oneios-fault-around-shared=S)`.
+The S25 Ultra's host row (`runtime/bridges/hw/host_device.rs`) adds `oneios-fault-around-shared=0` to its boot-args-add;
+a kernel without 0136 ignores the word. Rollback for one session: `oneios-tool phone conf set
+boot-args-add=oneios-fault-around-shared=1` (a session config's boot-args-add comes first and a key it names is not
+added again from the row).
+
+**What to compare on the phone (A/B against a session with `=1`):** the `0136:` line (with `=1` its first figure is the
+share of fault-around maps that `=0` removes), the `pmap: user maps` and fault-around figures of the `oneios-perf:`
+lines, the `memory:` lines' slab and page tables at the peak and the lowest MemAvailable, the camera's photograph
+buffers' touch time (userland/camera/README.md), and app launch smoothness (`frame:` lines): each page of the shared
+cache a task touches is then its own fault and fill.
+
+**Tested:** `kernel/tests/host.sh` (in the series, the default 1, the region's test before 0050's slot, the perf line,
+the row's word); `.github/scripts/check-invariants.sh`. The patch applies to the still4 build's patched tree
+(`patch -p1 --dry-run` over `osfmk/arm64/hosted/hosted_pmap.h` and `hosted_user.c` from
+`kernel-hosted-still4-24B156`). **Built, not booted** (2026-12-11): `out/kernel-133/kernel.kc`, sha256 `2a8671c22d27...`,
+the still4 series plus 0136 (the phone's kernel until then: `out/kernel-still4`, `5c7c90ff10a1...`). Staged with
+`oneios-tool phone manifest out/kernel-133 --stage` (kernel.kc and kernel.kc.hashes); the rollback is the same with
+`out/kernel-still4`. With oneios_xhmap on (the S25 Ultra row's `xhmap=auto`, docs/booter.md 2.2) a map is no longer a
+VMA, so the slab 0136 was made for is gone already; what is left to gain is fewer entries and ioctls, against one
+fault a page of the shared cache [estimate]: the A/B above decides whether the row keeps `=0`.
+
+## 0137-dynamic-trust-cache-and-adhoc-install.patch (dynamic TrustCache v2 loader + AMFI bootarg-state override, 2026-12-12)
+
+**Why.** Installing third-party or ad-hoc signed IPA apps at runtime requires trusting newly installed binary CDHashes
+in XNU's TrustCache without rebooting, and optionally reporting AMFI bootarg-state bits to install/validation daemons
+querying `__mac_syscall("AMFI", 0x60, &state)`.
+
+**What.**
+- **Part A (`bsd/kern/kern_trustcache.c`, `#if XNU_HOSTED`):**
+  - `oneios-dynamic-trust` (TUNABLE, **default 1**; `=0` disables all three pieces): enables `allow_legacy_caches = true`
+    in `trust_cache_runtime_init()` before `SECURITY_READ_ONLY_LATE` lockdown so `trust_cache_rt->allowLegacyTC` is set.
+  - Root-only `SYSCTL_PROC` `kern.oneios_trust_load` (`CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED`, no
+    `CTLFLAG_ANYBODY`): checks `oneios_dynamic_trust != 0` first, then `kauth_cred_getuid(kauth_cred_get()) == 0`,
+    validates the incoming TrustCache v2 blob (`oneios_trust_module_valid`: 24-byte header, version 2, 1..40000
+    24-byte entries up to 1 MiB, exact size match, strictly increasing 20-byte hashes), and calls
+    `amfi->TrustCache.loadModule(trust_cache_rt, kTCTypeLegacy, ...)` under `trust_cache_rt_lock`. Duplicate modules
+    free allocations and return `0` (idempotent); success logs `oneios-trust: loaded dynamic module (%u entries, total %u)`.
+  - In `xnu_query_trust_cache()`, when `oneios_dynamic_trust != 0`, `query_type == kTCQueryTypeStatic`,
+    `tc_ret.error == kTCReturnNotFound`, and at least one dynamic module is loaded, also queries `kTCQueryTypeLoadable`
+    under the same shared lock so `amfi-only-platform-code=1` lookups find dynamically trusted user app binaries.
+- **Part B (`security/mac_base.c`, `#if XNU_HOSTED`):**
+  - `oneios-amfi-bootarg-state` (`TUNABLE_WRITEABLE`, **default 0** so S24 Ultra defaults are untouched) exposed via
+    root-only `SYSCTL_UINT` `kern.oneios_amfi_bootarg_state` (`CTLFLAG_RW | CTLFLAG_LOCKED`, no `CTLFLAG_ANYBODY`).
+  - In `__mac_syscall()`, at `done:` after MAC checks and policy dispatch, checks `oneios_amfi_bootarg_state != 0`
+    first before any `strcmp`/`copyin`/`copyout`: for `uap->call == 0x60`, non-NULL `uap->arg`, non-`"check"` stage, and
+    `strcmp(target, "AMFI") == 0`, copies in `uint64_t state` if `error == 0`, ORs in the override bits, copies out
+    `state`, and returns `0` on successful copyout.
+
+**Tested:** `kernel/tests/host.sh` (series entry, default values, root-only sysctl flags, gate ordering, and
+`kernel/patches/oneios-hosted/tests/test_dynamic_trust.c` testing `oneios_trust_module_valid` extracted directly from
+the patch); `.github/scripts/check-invariants.sh`; `patch -p1 --fuzz=0` against `xnu-12377-src` (`kern_trustcache.c`
+and `0129`-patched `security/mac_base.c`). **Host-tested only, not booted.**
+
+## 0138-return-data-sync.patch (the return saves the Data store, 2026-12-12)
+
+Booted zm188 (2026-12-12 20:53): `the Data store synced: 2 writable mounts in 34 ms; halting the guest`, `iOS shut down in 2104 ms`; IMG_0336.MOV, recorded a minute before `phone return`, was in the store after it.
+
+**Why.** With `return-graceful-ms=0` (the S24 and S25 Ultra rows until now) the return stopped the vCPUs at once: what
+APFS still held in guest memory (its dirty buffers, the open transaction, a file's pages) never reached `data.img`,
+whatever the host synced after. With the window on (the A56 rows, 4000 ms), 0106 only sent logd `SIGTERM` and iOS ran
+to the deadline, so the same was lost there, 4 s later. A movie finished just before `oneios-tool phone return`, and the
+Photos library's rows for it, could be lost that way.
+
+**What.** In `bsd/kern/kern_sig.c` (`#if XNU_HOSTED`, extending 0106's `oneios_power_request()`): after 0106's
+`SIGTERM` to logd (the pids it signalled are kept), a kernel thread (`kernel_thread_start`, not the thread call's pool:
+it blocks) waits for those pids to end, at most 2 s in 20 ms steps (launchd's new logd has another pid and is not
+waited for), then runs `VFS_SYNC(mp, MNT_WAIT, ...)` on every writable mount (`vfs_iterate`; APFS commits its
+transaction and waits for the writes, which xnuhost's virtio-blk puts in the Data store's file), says so and halts the
+guest with `XH_HALT_OFF`. xnuhost's graceful wait then ends at once (`return: iOS shut down in N ms`) instead of at its
+deadline; xnuhost's stop syncs the host side as before. The bound is xnuhost's deadline (`return-graceful-ms`), never
+this thread: a sync that does not come back is killed with the rest, and the return script's 20 s and `SIGKILL` stay
+under everything. A second ask starts no second thread. `oneios-return-sync=0` (read before the thread starts) is the
+rollback to 0106 alone. Lines:
+
+    oneios-power: return asked: SIGTERM to logd (N process(es))
+    oneios-power: return: logd ended in N ms (M of K)        (or: logd still running after N ms (M of K))
+    oneios-power: return: the Data store synced: N writable mounts in M ms; halting the guest
+
+The host half: the `galaxy-s25-ultra` row turns the window on (`return-graceful-ms=8000`, docs/booter.md "The
+return"); the S24 Ultra's default stays 0.
+
+**Tested:** `kernel/tests/return-sync.sh` (run by `kernel/tests/host.sh`): the patch's own code from `oneios_power_*`
+compiled on the host with stubs for the kernel's calls (gcc and clang, `-Werror`): two logd gone after three looks
+(60 ms), a logd that never ends (2000 ms, synced all the same), no logd, the opt-out (no thread, no halt), a second
+ask; the read-only root never synced, every writable mount synced with `MNT_WAIT` before the halt, the halt
+`XH_HALT_OFF`. `git apply` of 0100, 0106 and 0138 on xnu-12377.121.6's `kern_sig.c`. **Not built into a kernel by this
+change's tests, not booted.**
+
+## 0139-dpclass-create-attribute.patch (a class asked at creation on the unencrypted Data volume, 2026-12-12)
+
+Booted zm188: `oneios-dpclass: a new file's class 4 kept as an attribute on the unencrypted Data volume`, with `oneios-container-fix=1` on: 0 `rejecting class open`, 0 `etilqs ... Undefined error: 0` (zm186: 248 and 160), 0 assetsd SIGTRAP (zm187: 9); `ioslog health` sqlite-open errno 0: 0.
+
+**Why.** `open_dprotected_np`, `guarded_open_dprotected_np` and `openat_dprotected_np` with `O_CREAT` put the asked
+protection class in the create's `vnode_attr`. The Data volume here is an unencrypted APFS volume (no Secure Enclave),
+and APFS refuses a class on it: `apfs_is_valid_class:2477: disk6s3 rejecting class open (class 2) because we're not
+content protected`, and the open fails (libsqlite3 sees -1 with errno 0). It happened 46 times in zm184; with 0129's
+`MNT_CPROTECT` visibility (`oneios-container-fix=1`) libsqlite3 asks a class for every temporary file, 309 times in
+zm186's first boot, and assetsd died in a loop and dropped Camera movies (see "0129", zm186). Classes on this volume
+are 0022's emulation (an extended attribute, nothing encrypted) everywhere else already: `VNOP_SETATTR` and
+`VNOP_GETATTR` keep and read them; only the create handed the class to APFS.
+
+**What 0139 changes.** In `vn_open_auth`'s create (`bsd/vfs/vfs_vnops.c`), when 0127's
+`oneios_data_volume_unencrypted(dvp)` holds and a class 1-7 is asked, the class is taken out of what APFS is asked to
+create; after the create it is set on the new file with `vnode_setattr` (0022's attribute), so
+`F_GETPROTECTIONCLASS` reads it back, and it is put back in the `vnode_attr` for a retry (`EKEEPLOOKING`, a create
+race). A class that cannot be kept is said and the file reads as class D, the open still succeeds. No class, class 0,
+a class over 7, a volume with content protection (`MNT_CPROTECT` in `mnt_flag`), a read-only volume and
+`owner-dataprotect=0` are as before. Lines (always on, at most 9 a boot):
+`oneios-dpclass: a new file's class N kept as an attribute on the unencrypted Data volume (first: NAME[PID]);
+oneios-dpclass-create=0 hands it to APFS` once, and `oneios-dpclass: class N not kept on a new file of NAME[PID]:
+errno E (it reads as class D)` at most 8 times. `oneios-dpclass-create=0` (checked first) is the rollback. It does not
+depend on `oneios-container-fix`: 0129's mapping, directories and `MNT_CPROTECT` visibility are unchanged.
+
+**Tested:** `kernel/tests/dpclass-create.sh` (from `kernel/tests/host.sh`): the patch's helpers compiled on the host
+with stubs (gcc and clang, `-Werror`): class 2 taken from APFS's request and kept on the new file with one line, a
+second class with no line, no class / class 0 / class 8 / another volume left to APFS, the opt-out, a failing keep
+said 8 times at most; the call site takes the class before `vn_open_auth_do_create` and keeps it after. `git apply`
+on the series through 0138; `.github/scripts/check-invariants.sh`. Built into `out/kernel-dpclass-create/kernel.kc`
+(24B156). **Not booted.** Proof lines for the next S25 Ultra boot with `oneios-container-fix=1`: 0
+`rejecting class open` and 0 `etilqs.*Undefined error: 0` in `ioslog.txt`, 0 `com.apple.assetsd .* exited due to
+SIGTRAP`, `oneios-dpclass: a new file's class` once in `xnuhost.log`, and `oneios-container: /private/var marked
+MNTK_SYSTEM|MNTK_SYSTEMDATA` still there.
+
+## 0140-thrash-jetsam-available.patch (compressor thrashing kills only while memory is short, 2026-12-13)
+
+**What the logs show** (ig2, S25 Ultra, Instagram's story camera held 25 s): `memorystatus: killing due to
+"vm-compressor-thrashing" - compression_ratio=2`, then `killing_idle_process pid 50 [keybagd] (vm-compressor-thrashing
+...) 1121KB`, while `oneios-mem` gave memorystatus available 2254-2700 MiB (idle threshold 546 MiB, critical 242), free
+about 460 MiB and the compressor at 413 MiB of RAM holding 1254 MiB (room for 6068 MiB, `low on space no`). The same
+kill is in most camera sessions (chk1, dual1-live, zm15-zm186). XNU's detector (`vm_compressor_is_thrashing`,
+`compute_swapout_target_age`) fires on more than 50 decompressions per 10 ms of recently compressed pages over at least
+500 ms, which the hosted camera pipelines reach with memory to spare; the kill takes an idle daemon and returns almost
+nothing.
+
+**Fix** (`bsd/kern/kern_memorystatus_policy.c`, `memstat_evaluate_health_conditions`, under `XNU_HOSTED`): the
+thrashing counts as unhealthy only while the available pages are under the idle threshold (`below_idle` of
+`memstat_evaluate_page_shortage`), where a kill gives back memory that is wanted. When it is not acted on, the detector's
+sample restarts as after a kill (`vm_thrashing_jetsam_done`), so it re-arms. A compressor low on space or exhausted, the
+page shortage causes and the file-cache thrashing are unchanged. Boot-arg `oneios-thrash-jetsam=1`: the stock rule.
+
+**Lasting line:** `oneios-mem: compressor thrashing with memory available: not a kill (N so far; 0140,
+oneios-thrash-jetsam=1: the stock rule)` at the first and every 100th; the `oneios-mem: jetsam: kills since boot`
+line no longer gains `vm-compressor-thrashing` while memory is available.
+
+**Tested:** applies to xnu-12377.121.6 (`git apply --check`), `kernel/tests/host.sh`; built on the Mac (kernel-ig3).
+Not booted. Phone proof: the line above in a camera session and no `killing due to "vm-compressor-thrashing"` while
+`memorystatus available` is above the idle threshold.
+
+## 0141-hang-sampler.patch (where an app's main thread waits when it stops answering, 2026-12-13)
+
+**Why.** ig2 and chk1 (2026-12-12, S25 Ultra) have Instagram's main thread held 1.1 s at a story recording's start:
+the camera service had started the session and posted its deferred start, which Instagram handled only 1.1 s later.
+Its audio start took 150-370 ms (docs/hardware.md, ig2), the Metal lines (docs/gpu.md 5.18) were not in that build,
+and no log said what the main thread waited on.
+
+**What it does.** With `oneios-hang-proc=NAME` (as `proc_best_name` gives it, e.g. `Instagram`) a kernel thread
+started from `hosted_user_backtrace_start` looks at that process's first thread (its main thread) every 100 ms: its
+state, wait event and context switch count, read under a reference (the task found under `tasks_threads_lock`, the
+thread under the task's lock). A thread blocked on the same wait with no switch in between for `oneios-hang-ms` (300)
+is said once:
+
+    oneios-hang: Instagram[409] main thread 0x1a2b blocked 300 ms: hint 0xe event 0x... state 0x1, svc x16 301; kind 0x1234abcd: PC LR FRAMES
+
+(`hint` is `kern/block_hint.h`'s: 0x2 a port receive, 0x6 a semaphore, 0xb a pthread mutex, 0xe a condition
+variable, 0x14 the compressor, 0x16-0x1d paging; `svc x16` the trap, negative for a Mach trap; a fault prints its
+`esr` and `far` instead), and when it moves on, `... main thread on after N ms blocked`. A thread running or runnable
+in every sample for that long is `busy`. The same kind again (the same hint, trap and frames, 64 kinds) is a short
+line with a count, so an idle run loop's wait is one full line. The frames are read from the task's map
+(`vm_map_read_user`, at most 16, frame pointers 8-aligned and rising) only once a stall crosses the bound; `oneios-tool
+sym` names them.
+
+**Off by default.** Without the boot argument no thread starts and no task or thread is looked at: the gate is the
+first statement of `hosted_hang_start`. Use it in a boot that tests a fix and take it out after (CLAUDE.md).
+
+**Proof.** `oneios-hang: watching Instagram's main thread (stalls of 300 ms; oneios-hang-proc)` in xnuhost.log at
+boot, then the stall lines around a story's start. Built; not booted.
+
+## 0142-hang-busy-samples.patch (where a busy main thread is, 2026-12-13)
+
+**What hang1 showed** (S25 Ultra, kernel-hang1, `oneios-hang-proc=Instagram`): at the first story camera of each
+Instagram process the main thread was running or runnable in every sample for 2.3-3 s (`busy 302 ms ... on after 2327
+ms busy`, `on after 3036 ms busy`, 11-140 context switches in the first 300 ms), and 0141 said no more. The one blocked
+stall, 5163 ms in `svc x16 -47`, symbolized with `oneios-tool sym` (slide 0x1f134000): `mach_msg2_trap`,
+`mach_msg2_internal`, `mach_msg_overwrite`, `mach_msg`, `__CFRunLoopServiceMachPort`, `__CFRunLoopRun`,
+`_CFRunLoopRunSpecificWithOptions`, `GSEventRunModal`, `UIApplicationMain`: the idle run loop waiting for an event, not
+a hang. Its line was cut after 10 frames by the console's line length.
+
+**What it adds.** While a busy stall goes on, every sample takes the thread's saved user state (its last entry to the
+kernel: the trap number of a `svc`, else the exception class, and pc, lr and two return addresses up the frame
+pointers, read from the task's map), counted by kind (48 kinds a stall). At the stall's end the four most seen follow
+the `on after N ms busy` line:
+
+    oneios-hang: Instagram[412] busy sample 9/23: svc x16 -36, pc 0x... lr 0x... 0x... 0x...
+    oneios-hang: Instagram[412] busy sample 6/23: esr class 0x24, pc 0x... lr 0x... 0x... 0x...
+
+(class 0x24 a data abort from user mode: a page fault; 0x20 an instruction fetch's). A thread in user mode on a CPU
+at the sample shows its last entry's state; with hundreds of switches a second that is a recent one. A blocked stall's
+frames now follow on lines of their own, six to a line (`oneios-hang: NAME[pid] kind K frames 1-6: ...`). Same gate as
+0141: nothing runs without `oneios-hang-proc`. Built; not booted.
+
+## 0143-vm-fault-around.patch (a read fault maps its resident neighbours, 2026-12-13)
+
+**What perf2 and ig5 showed** (S25 Ultra, app launch and close spam): the launches spend their kernel time in vm_fault.
+dyld protects its `__TPRO_CONST` data in the shared region with `VM_PROT_COPY` (every one from the same dyld pc),
+which unnests 22-29 of the region's 32 MiB nested blocks per process start; afterwards every page of those blocks
+comes back through vm_fault, one fault and one trap hand-off each. perf2: Preferences 10,287 vm_faults at 77 us with
+22 unnests. ig5: Instagram 106-126k vm_faults in 30 s, and `oneios-top` windows with unnests at 13 us a fault against
+7 us without. ig5's 1.3-1.5 s first-submission-to-flush gaps are Instagram's main thread busy in data aborts (esr
+0x24 at memmove and libobjc). The pages are resident (the shared cache is in use by every process); only the task's
+own mappings are missing.
+
+**What it changes.** `oneios-vm-fault-around=N` (boot word; 0, the default, is off; else 2-64 pages, rounded down to a
+power of 2). After a task's read or execute fault that `vm_fault` resolved (handle_user_abort; never a write fault),
+`hosted_vm_fault_around` read-faults each other page of the aligned N-page window that the task's pmap does not map
+yet, with the new `fi_hosted_resident_only` bit of `vm_object_fault_info`. With that bit `vm_fault_internal` maps the
+page only where its fast path would map it as it is, and gives up (`KERN_FAILURE`, before anything is allocated,
+copied, paged in or slept on) unless all of these hold: a read fault, the entry not wired and not TPRO, no copy
+needed, the top object a file's (not internal, no shadow, no copy-delay copy, no pager trip, not blocked or
+contiguous), a whole 16 KiB page; the page resident in that object and not busy, absent, in error, restarting,
+cleaning, in the laundry, on the pageout queue, a guard or private page; code signing: never tainted or nx, and in a
+code-signed object or an executable entry already validated (no validation is started here). The page is then mapped
+by the ordinary path, with the entry's own protection and the hosted text fixups (`hosted_text_fix_page`) as for any
+fault. The neighbours are mapped in the trap the task is already in; a later touch is a fill from the tables (about
+2 us) instead of a vm_fault (5-77 us). A neighbour's map is not counted as a fault of the task. The lookup of a
+neighbour in an entry with no object yet gives it its (empty, anonymous) object, as the task's first touch would, and
+then gives up.
+
+**Lasting lines.** Each `oneios-top:` process line now says how its vm_faults of the period were resolved:
+
+    oneios-top: Instagram[412] cpu 61%, 9120 traps 812345 us: vm_fault 4210 (54321 us), fills 2210, own unmaps 12;
+        resolved: zero fill 1200, copy 310, page-in 40, decompressed 15, resident 2645; calls ...
+
+(one line on the phone; zero fill: anonymous memory; copy: copy-on-write or copy-on-read; page-in: from a file;
+decompressed: from the compressor; resident: the page was there and only the mapping was missing). Always on with
+`oneios-top`. The perf report adds
+
+    oneios-perf:   0143: vm fault-around windows W, neighbours tried T, mapped M (oneios-vm-fault-around=N)
+
+**A/B on the phone.** Boot kernel-fault1 with and without `oneios-vm-fault-around=16` (in `boot-args-add`) through
+the same appspam/home stress: the proof is fewer `vm_fault` per launching process in `oneios-top` with `resident`
+the part that falls, `mapped` near `tried` in the 0143 line, and the stress's frame p95/max and hang lines. Rollback:
+drop the word (the default is off). Built; not booted.
+
+## 0144-unnest-refill.patch (the pages a task had in an unnested block come back as fills, 2026-12-13)
+
+**Why.** 0143 maps a fault's resident neighbours, but an unnest's cost is in the whole 32 MiB block.
+- **The cost.** In perf4, xpcproxy took 239 unnests (183,931 vm_faults, 1.96 s), and each app launch took 23-32
+  (SpringBoard 32, Instagram 28, Telegram 26). The shared region counted 5,842 unnests in one oneios-perf period.
+- **What an unnest does.** It takes a task's block out of the shared tables (`pmap_unnest_options_internal`: the
+  twig entry cleared, then `PMAP_UPDATE_TLBS` over the block). Under xnuhost that flush is a `task_unmap` of the
+  whole block: every host mapping the task had there goes. The task's own tables have no entry, so every page it uses
+  again is a vm_fault (5-77 us).
+- **Why the narrow form is not used.** The tables cannot be unnested more narrowly than the 32 MiB twig: the shared
+  L3 table is shared. Copying the shared entries into a private table would need the pv bookkeeping that only
+  `pmap_enter` does.
+
+**What it changes.** `oneios-unnest-refill=N` (boot word; 0, the default, is off; else at most N VM pages a block,
+up to 8192).
+- **At the unnest.** Before the unnest's flush (`vm_range_lock_pmap_unnest_and_clip`, with the gate checked first),
+  the block's 0101 page bitmap (the pages this task had host-mapped there) is copied into one of 8 slots of the pmap
+  (`hosted_unnest_keep`, `Z_NOWAIT`). If no slot or memory is free, the block is dropped: it is left to vm_fault, as
+  before.
+- **At the next fault.** At the task's next fault in that block that vm_fault resolves (`handle_user_abort`, any
+  access, with the gate checked first), the slot is taken. Each kept page the task's pmap does not map yet is then
+  read-faulted with 0143's `fi_hosted_resident_only` (`hosted_unnest_refill`). It is mapped only as vm_fault's fast
+  path would map it: a plain resident file page, cs-validated. Otherwise the fault gives up at once: no zero fill, no
+  copy, no pager, no sleep.
+- **The result.** The task's later use of those pages is a fill from its tables (about 2 us). A block the task never
+  touches again costs only its kept 1 KiB bitmap, freed with the task. A process that unnests and then execs
+  (xpcproxy) mostly never refills.
+- **Locking.** The slots and bitmaps are read and written under the pmap's TLB word, and the faults run with no lock
+  held, as 0143's do.
+
+**Lasting line.**
+
+    oneios-perf:   0144: unnest refill: blocks kept K (dropped D), refilled R, pages tried T, mapped M (oneios-unnest-refill=N)
+
+**A/B on the phone.** Boot kernel-fault2 with `oneios-vm-fault-around=16`, with and without `oneios-unnest-refill=2048`,
+through the same appspam and home stress. The proof is fewer `vm_fault` per launching process in `oneios-top` (the
+`resident` part), `mapped` near `tried` in the 0144 line, and the stress's frame p95/max. Rollback: drop the word (the
+default is off). Built on the Mac 2026-12-13 as kernel-fault2 (0001-0144; `kernel.kc` sha256
+`a53f66a5851ca32e211dd9f326530ecdb915c8e9601efe08c09e21ad80851eab`, `kernel.kc.hashes`
+`59779966f2b54554de4f9e6a398d5a246cebc601526826d22fec5706ea3806c8`; audit 0 failures). Not booted.
+
+## 0145-nano-madvise-policy.patch (nano gives empty blocks back on a pressure notice, not one madvise a block, 2026-12-13)
+
+**What it fixes.** `backboardd` still made 15,000-30,000 `madvise` calls in 30 s with `0117` on (perf4: 28,267 in the
+30 s from 90924 s, `oneios-top`'s call 75; every boot since `0117` has it on, so there is no `0117`-off baseline in the
+logs). `0116` already skips their kernel work (each is 1-4 us in the kernel), so what is left is the trap itself,
+about 12 us of hand-off up and down (`perf: up (trap->vCPU)` p50 5.1 us, `down` p50 6.1 us). The cause is in `0117`:
+its `MallocNanoZone=1` engages libmalloc's nano (on iOS, xzone's deferred reclaim needs nano: without it `defer_tiny`
+and `defer_small` are turned off), and nano's madvise policy is `immediate` by default: `nanov2_free_to_block_inline`
+returns a 16 KiB block for `madvise(MADV_FREE_REUSABLE)` as soon as its last slot is freed, one trap per block, which
+a UI server's alloc/free churn does all the time (libmalloc `nanov2_malloc.c`; the `MallocNanoMadvisePolicy` string is
+in the iOS 27 dyld cache).
+
+**The change.** `oneios-nano-madvise=warning|critical` (absent or `immediate`: nothing added, stock) makes `0117`'s
+`oneios_malloc_reclaim_env_add` add `MallocNanoMadvisePolicy=warning` (or `critical`) to the processes
+`oneios-malloc-reclaim` names. `nanov2_init` reads it from the environment in every build (not a development-only
+variable, unlike `MallocDeferredReclaim`). Nano then leaves empty blocks marked madvisable and gives them back in
+`nanov2_pressure_relief`, which libmalloc's memory pressure handler calls on a warning. While memory is ample `0116`
+skipped those madvises' work anyway, so the memory held is the same; under pressure they are given back on the notice
+instead of at each free. 0117's exec line now says `(N of 4 variables added; nano madvise warning; oneios-malloc-reclaim,
+oneios-nano-madvise)`. An unknown value is ignored with `oneios-malloc: oneios-nano-madvise=X is not immediate, warning
+or critical: ignored`.
+
+**Lasting line.** `bsd/kern/kern_mman.c` counts every `madvise` call by its advice (one atomic add, the advice only),
+and `oneios-perf` prints beside `0116`'s line:
+
+```text
+oneios-perf:   0145: madvise calls reusable R reuse U free F dontneed D other O (oneios-nano-madvise=warning)
+```
+
+With `oneios-top`'s per-process `75 N` it says which advice a process's madvise traps are.
+
+**Where it is on.** The Galaxy S25 Ultra row (`runtime/bridges/hw/host_device.rs`, `galaxy-s25-ultra`) adds
+`oneios-nano-madvise=warning`; no other row does, and the kernel's default is off. Rollback without a rebuild:
+`oneios-tool phone conf set boot-args-add=oneios-nano-madvise=immediate` (the session config's words come before the
+row's). Host-tested (`kernel/tests/host.sh` 0145: the policy only after 0117's name check, only warning or critical
+add a variable, the count reads only the advice). Built; **not booted.**
+
+**Proof on the phone.** `oneios-malloc: /usr/libexec/backboardd gets libmalloc's deferred reclaim (4 of 4 variables
+added; nano madvise warning; ...)`; `backboardd`'s call `75` in `oneios-top` falls from 15-30k a 30 s to the
+`reuse`/other rest, and the `0145` line's `reusable` falls by about as much. Watch that `backboardd`'s footprint
+(`oneios-mem`) does not grow over a long session.
+
+## 0146-fault-around-file-only.patch (0143's check made useful, 2026-12-13)
+
+**What all1 showed** (kernel-fault1 with `oneios-vm-fault-around=16`): 2,708,739 windows, 27,265,262 neighbours tried,
+100,035 mapped (0.4%). Late periods showed `tried 216239, mapped 0`. App switching got worse than perf4 (appspam p95
+100.5 ms against 54.3). Some of that came from the 30% denser injection, and the share is not separated.
+
+**Why, from the code.**
+1. **Wasted windows.** The window ran after every resolved read fault. Most of a launch's read faults are anonymous
+   zero fill (all1: Instagram 361k of 557k, Telegram 305k of 331k), where no neighbour can ever be mapped. Each try
+   still cost a map lookup and an object lookup.
+2. **Shared-cache pages refused.** The check refused any object with a copy-delay copy (`vo_copy`). dyld's
+   `VM_PROT_COPY` protects make a copy of the shared cache's objects in every process, so every shared-cache neighbour
+   was refused: the very pages 0143 was for.
+3. **Why removing that refusal is safe.** For a read fault the copy does not matter. The path after the check maps
+   such a page without write: the fast path's "read fault anywhere: must disallow write"
+   (`prot &= ~VM_PROT_WRITE`), the same as the task's own read fault. Only a write fault must push the page to the
+   copy first, and the resident-only faults are reads.
+
+**What it changes.**
+- **Files only.** `hosted_vm_fault_around` tries a window only when the fault's entry is a file's mapping or a submap
+  (the shared region). One shared range lock on the fault's page decides, before any neighbour; it never waits, and an
+  entry locked exclusive at that moment (being changed) is counted as not tried.
+- **Copy-delay copies allowed.** The check no longer refuses an object that has a copy-delay copy.
+- **Still refused:** anonymous objects, shadowed objects, pages that are absent, busy or unusual, and code signing not
+  validated, tainted or nx. 0144's refill uses the same check.
+- **Words.** `oneios-vm-fault-around` and `oneios-unnest-refill` are unchanged and both still default to off.
+
+**Lasting line.** The first reason for each refusal is counted:
+
+    oneios-perf:   0146: vm fault-around refused: shape S, anonymous A, shadowed H, not resident N, busy B, code signing C; windows of anonymous memory not tried W
+
+**A/B on the phone.** Boot with `oneios-vm-fault-around=16`. The proof is the 0143 line's `mapped` as a fair part of
+`tried`, `tried` far lower than all1's, and the 0146 line saying what is still refused. Then compare the appspam frames
+against the run without the word. Rollback: drop the word.
+
+Built as kernel-fault3 (0141-0146 on 24B156, audit 0 failures): `out/kernel-fault3/kernel.kc` sha256
+`f21ca8581bfa161d99f4eadf7aa117fb8bcf075e6d682d8f0e548c3011f26aea`, `kernel.kc.hashes`
+`1c76ade3c1bf03ff54a57541a8aacb9e38ee9b4cf176ba1a2e280722c1bbdd9d`. Not booted.
+
+## 0147-zero-fill-around.patch (zero fill-around for anonymous memory, 2026-12-13)
+
+**Why.** Instagram's story start stalls its main thread on page faults, and most of them are zero fills (story 3:
+62k faults, 42k zero fill; the cold open 95k faults, 25k page-ins). A malloc region or a stack grows one 16 KiB page
+per fault, and each page costs a trap hand-off plus a vm_fault.
+
+**What it changes** (`oneios-zero-fill-around=K`, default 0 = off, at most 16):
+- After a resolved fault (sleh, the word checked before the call), `hosted_zero_fill_around` reads the fault's entry
+  under a never-waiting shared range lock on that page (no submap descended).
+- **Only private anonymous memory:** the entry is unwired, not shared, needs no copy, and is not JIT, TPRO, a superpage
+  or IOKit-accounted (the hosted build has no MTE, so no tagged entries). Its object is anonymous, alive, unshadowed,
+  has no copy object, and is not true-shared, physically contiguous or purgeable. An object with a compressor pager is
+  taken (0147b), but a page the pager holds (or whose state it does not know) ends the run: only a page absent from
+  both the object and the compressor is filled, so a fill is always a zero fill, never a decompression.
+- **Which pages:** the next K pages of the same entry (the previous K when the entry is a stack, `VM_MEMORY_STACK`),
+  each neither mapped in the pmap nor present in the object; the run stops at the first present page or the entry's
+  end, never into another entry.
+- **How:** each page goes through `vm_fault_internal` itself with the fault's read/write type (never execute), so it
+  is zero filled, charged to the task's ledgers and footprint, and mapped exactly as the task's own fault would map it.
+  `fi_no_sleep` and the new `fi_hosted_prefill` mean a fill never waits on a busy page or for free memory (a memory
+  shortage ends the run with `KERN_ABORTED`). No fill runs while `vm_page_free_count` is under
+  `vm_page_free_min + K` (0147b; 0147 used `vm_page_free_target`, around which iOS runs). The fills are not
+  counted as the task's faults in 0143's per-process kind split.
+- **Cost:** up to K pages (K x 16 KiB) of footprint per fault that the task may never touch; that is the A/B's question.
+
+**Lasting line** (only while the word is set):
+
+    oneios-perf:   0147: zero fill-around (oneios-zero-fill-around=K): windows W, pages tried T, filled F; windows with the next page there P, compressed C; faults skipped for free memory S; refused: lock L, map M, entry E, object O, shadowed H, copy Y, true share R, purgeable U, footprint limit F (0147d); since 0147e `windows W (down D)`
+
+W counts the faults whose entry qualified; P and C the windows that stopped at their first neighbour (mapped or in
+the object; held by the compressor). The refusals: the range or entry lock not taken (never waited for), no entry of
+this map at the page, the entry (needs a copy, shared, wired, JIT, TPRO, superpage, IOKit, protection), the object
+(none, not anonymous, not alive, physically contiguous), shadowed, a copy object, true share, purgeable.
+
+**A/B on the phone.** Boot with `oneios-zero-fill-around=8`. The proof is `filled` close to `tried`, the per-process
+zero-fill fault count (oneios-top) falling by about that much, the story-start main-thread stall shorter, and no
+jetsam or footprint warnings that the run without the word did not have. Rollback: drop the word.
+
+Built as kernel-fault4 (0141-0147 on 24B156, audit 0 failures): `out/kernel-fault4/kernel.kc` sha256
+`2ab3b42ee79e520c642a16aaa2d43182004648e627efdddb632deae1e5941bb4`, `kernel.kc.hashes`
+`8daa6d484e6aa96c3bdbd034aa140921e8d2ea4a439a9fd2187478bfd792423d`.
+
+**0147b (2026-12-13), after the trap2 boot** (kernel-fault4, `oneios-zero-fill-around=8`): windows 0, tried 0, filled 0
+on all 43 lines; 4.2M faults counted as "entries not private anonymous" and 1.04M skipped for free memory over the
+boot. The one count lumped every refusal together, so the boot does not say which check refused; two checks were
+wrong for iOS whatever the rest shows: `!o->pager_created` refuses every object the compressor has ever taken a page
+from (most long-lived malloc objects under iOS's memory use), and `vm_page_free_target` is the level the pageout
+daemon holds free memory at, so faults were skipped whenever memory was in normal use. 0147b takes compressor-backed
+objects page by page (`vm_object_compressor_pager_state_get` ABSENT only), bounds by `vm_page_free_min`, and counts
+each refusal by reason, the range lock's failure included (it returned uncounted before), so the next boot names the
+check if windows stay at 0. Built as kernel-fault5 (0141-0147b on 24B156, audit 0 failures): `out/kernel-fault5/kernel.kc`
+sha256 `f3ac5022e6b9c5a44b692271e743fb209c06d3ffa99800e6ce537dd2edd0df24`, `kernel.kc.hashes`
+`53b95f4d9c377261311b703e636cd3dca87aadd3d8102d1736dd721a009e89a4`. Not booted.
+
+**0147c (2026-12-13), after the blob3 boot** (kernel-fault5, `oneios-zero-fill-around=8`): windows 0 on every line;
+refused: map 5,536,783, lock 7; 45,032 faults skipped for free memory. The "map" check refused every entry for a
+reason in 0147 itself, not in the faults: `vm_map_range_sh_lock()` (`__vmrl_lock`, `vm_map_lock.c`) writes
+`BAD_MAP_VALUE` into the map pointer it is given once the lock is taken, so the check `lmap != map` after the lock was
+true on every successful lock, whatever the entry. 0146 never compared it, which is why its windows were tried. The
+map the entry was found in is now read from the context (`vm_map_lock_ctx_get_map(ctx) != map`); every other condition
+stays (no submap entry, the fault's page inside the entry, private, unwired, unshadowed anonymous, no copy, not
+purgeable, the compressor's pages left to the task, the free-memory bound, never waiting). `kernel/tests/host.sh`
+checks that the patch never compares `lmap` with the map again.
+Built as kernel-fault6 (0141-0147c on 24B156, audit 0 failures): `out/kernel-fault6/kernel.kc` sha256
+`4734e9e1d8af295edb55850bff8d36e9f1102178af79c20b46274de92d0cb5a6`, `kernel.kc.hashes`
+`9abf0a283390c939933f8b662aeca7682a75f43051e569144375311f78f81e86`. Not booted.
+
+**0147d (2026-12-13), after the spam1 boot** (kernel-fault6, `oneios-zero-fill-around=8`): 0147 worked (836k windows,
+1.43M pages filled, no panic, hangs over 1 s gone), but the boot had 7 daemon corpses against dec1's 2. None was a
+bad-access crash. spotlightknowledged.updater stopped on its own Swift check of a directory's file protection class,
+and containermanagerd went over its 6 MB InactiveHard limit, which dec1 did too. The other five were EXC_RESOURCE
+memory high watermark corpses that dec1 did not have: lsd 16 MB, amsengagementd 20 MB, icloudmailagent 8 MB,
+financed 15 MB, oneios-ipa 192 MB. A filled page that the task never touches still counts in its footprint, so a
+daemon with a small limit went over it. 0147d fills a task only when its footprint limit (`get_task_phys_footprint_limit`,
+the ledger limit memorystatus sets; an unlimited ledger counts as infinite) is at least 256 MiB, and only while its
+footprint plus the window stays under three quarters of that limit. Apps, whose limits are GBs, keep the fill. A
+fault in a map that is not the current task's is refused as "map". The 30 s line adds `footprint limit F`.
+Built as kernel-fault7 (0141-0147d on 24B156, audit 0 failures): `out/kernel-fault7/kernel.kc` sha256
+`b9efda9d0af8fc33878e9f2709cf57a0ee5199a8f23a4eba8c9c6bc38baed811`, `kernel.kc.hashes`
+`16caa9ab01cde8b9aa674511292954c388d5f81eda57c84a1951028c22106ce9`. Not booted.
+
+## 0148-resident-fault-why.patch (why a page in memory was not in the task's tables, 2026-12-13)
+
+**What the logs show.** oneios-top's "resident" count is a vm_fault whose page was already in memory: the task's
+entry did not allow the access, so the fill failed and the trap went on to vm_fault (about 28 us a fault on the phone,
+against 3 us for a fill: spam1's 30 s line, 278,968 vm_faults in 7,968,663 us, 165,893 fills in 456,784 us). The two
+big sources in spam1 and dec1 behave differently:
+
+- **SpringBoard comes in bursts, not per frame.** 46,278 resident faults in the 30 s of H4 (04:23:44), but 0-2 in most
+  periods; every burst (spam1: 9,117, 5,021, 6,427, 46,278, 23,192; dec1: 9,036, 7,297, 13,560, 22,774) falls in a
+  period where free memory went down to 28-244 MiB (wired up 500 MiB for a while) and the 0101 line's page_protect
+  flushes (pmap_disconnect and pmap_page_protect) were in the tens of thousands (45,783 at 04:23:44, 62,652 at
+  04:25:14; 11-160 in quiet periods). That is the pageout taking SpringBoard's pages out of its tables under memory
+  pressure, then SpringBoard using them again: stock XNU, not a mapping our pmap dropped. The burst periods also have
+  SpringBoard's zero fills (30,395 at 04:23:44): pages the pageout freed. A guess until the line below names the
+  dropper.
+- **backboardd follows its vm_protect calls.** 6.0-6.6 resident faults per vm_protect in every busy period of both
+  boots (12,528 for 1,907 calls; 31,886 for 4,963; 16,503 for 2,495), whatever the free memory. vm_map_protect never
+  gives write to the pmap (stock: "it would cause copy-on-write to fail"), so after read-only -> read-write the first
+  write to each page is a protection fault that vm_fault resolves as resident. sapd-ios shows the same with mprotect
+  (19,351 resident for 2,002 calls).
+
+**The lasting count.** Each user pmap keeps 32 words of the pages its last flushes dropped (`pmap->hosted_drops`,
+`osfmk/arm64/hosted/hosted_miss.h`): the page, 0101's cause (remove, protect, page_protect, refmod, ...), and whether a
+kernel thread (the pageout, the compressor: `current_map() == kernel_map`) or a task's thread flushed. A flush of more
+than 16 pages notes its first 16; a flush of the whole address space notes none. When a trap's fill fails, the trap
+path (`hosted_user_miss`, under the same locks as the fill) takes the page's word and, with the entry it saw, names the
+miss; the class rides to vm_fault in bits 3..6 of the thread's `hosted_refill` (16 KiB pages leave bits 3..13 free;
+the refill reads only the page and bits 0..2). vm_fault, resolving a task's fault as resident, counts the class and
+the entry's VM tag (`fault_info->user_tag`). Two lines every period:
+
+    oneios-perf:   0148: resident vm_faults R: no entry: dropped by the kernel (pageout) K, by a task's page op T, removed M, other flush O, not dropped lately N; read-only on write: after vm_protect P, after a page op Q, other U; other X; not from a user trap Z; drops noted D (wide W)
+    oneios-perf:   0148: resident by VM tag: TAG:N ... (six); vm_protect write rearm (oneios-protect-rearm-write=V): entries E, pages A; refused: entry F, object J, page G, entry not read-only H
+
+and oneios-top's per-process count becomes `resident R (dropped by the kernel K, read-only after vm_protect P, not
+dropped lately N)`. "Not dropped lately" is a page never mapped in this task (a shared or inherited page touched the
+first time) or one whose note was overwritten. "Not from a user trap" is vm_fault on user memory without a trap (a
+kernel copy's fault). The tag numbers are `VM_MEMORY_*` (`osfmk/mach/vm_statistics.h`).
+
+**The fix for the vm_protect half, `oneios-protect-rearm-write=1` (default 0).** When vm_map_protect gives an entry
+write back, `hosted_protect_rearm_entry` (`vm/vm_map.c`) re-arms the pages vm_fault would make writable at once: in
+the entry's own anonymous object, with no copy object and no copy needed, not JIT, TPRO, user debug or superpage, not
+purgeable volatile or empty, not code signed; the page resident and plain (not busy, absent, in error, unusual, being
+cleaned or laundered, precious), mapped for write before (`vmp_wpmapped`, so this only gives back what the read-only
+protect took) and without code-signing state. For each, `hosted_pmap_rearm_write` (`hosted_pmap.h`) marks a valid,
+read-only entry of that page "writable, not yet modified" (`pte_set_was_writeable`, the state pmap_enter gives a
+clean page mapped for write), under the pmap's lock shared and the page's PV lock as arm_fast_fault takes them. No
+access is given there: the entry stays read-only, the host mapping is untouched, and the first write is the modified
+fault that arm_fast_fault takes on the fill path (0101's fast fill), which sets the page modified. A later
+pmap_page_protect or pmap_protect clears the mark as before.
+
+**Tested.** `kernel/tests/miss-class.c` (built by `kernel/tests/host.sh` from the header in the patch): the drop words
+name only their page, every class follows from the entry and the word, and the class goes in and out of 20,000 random
+refill words without changing the page or the access bits. host.sh also checks that the rearm stays default 0 and keeps
+the `vmp_wpmapped` condition. `git apply` of the whole series, no offset. Built as kernel-fault8 (0141-0148 on 24B156, on
+top of kernel-fault7, audit 0 failures, 666 stubs good): `out/kernel-fault8/kernel.kc` sha256
+`51925a1cb7b92aae977bf145dd556749b0b93631a27883bd103f1279c419dda3`, `kernel.kc.hashes`
+`554112a26a352f29c2215065bc2bd98c1ec3ece45007d0fd4acec7343b60b779`. Not booted.
+
+**A/B on the phone.** Boot kernel-fault8 with the same session as spam1, once as is and once with
+`oneios-protect-rearm-write=1`. The proof: the 0148 line naming SpringBoard's bursts (pageout or not); backboardd's
+"read-only after vm_protect" near its resident count without the word and near 0 with it, the rearm line's pages close
+to that count, and backboardd's vm_fault count and time on oneios-top falling while `frame:`, `touch:` and `thermal:`
+stay as they were. Rollback: drop the word.
+
+**0147e (2026-12-13), after the spam3 boot** (`oneios-zero-fill-around=8`, `oneios-hang-proc=Telegram`). Telegram's
+main thread stayed busy up to 2.4 s while scrolling. Its busy samples, named by `oneios-tool sym`, show Telegram's own
+work: JPEG decode, CoreGraphics bitmap drawing (`CGBlt_fillBytes`, `argb32_image`, `CGBitmapContextCreateImage`),
+CoreText shaping, data detectors, and Core Animation's encoder. More than half of those samples were page faults
+(ESR class 0x24) in memmove and memset into fresh memory, plus bitmap `vm_allocate`/`munmap` calls. Its worst 30 s:
+146k traps, 3.66 s in them, 67k vm_faults (1.31 s), 58k of them zero fills. The 0147 line of the same window:
+37.6k windows, of which 29.9k found the next page up there already, so 48.7k pages filled, about 1.3 a window. The
+faults run downward, as in a bitmap drawn bottom-up or a backward copy. 0147 grew a window down only in a stack. 0147e
+grows it down in any entry when the page above the fault is there (mapped or in the object) and the page below is
+absent. Every other condition of the window stays as it was. The 30 s line's `windows W` becomes `windows W (down D)`.
+Built as kernel-fault9 (0141-0148 on 24B156, so with 0148 too; audit 0 failures): `out/kernel-fault9/kernel.kc` sha256
+`9c7b45b264207d2c4c27b0af5f12a70be525294ab6285dc5e35f1d15ac8ac83f`, `kernel.kc.hashes`
+`e8c88f908f9c5bf02ddd5a712712f0555bac8b6d3f85170444e9c11cba2feeb3`. Not booted.
+
+**kernel-combo1 (2026-12-13)**: built from this repo's HEAD (758ac81e), the one kernel for the next boot. It has
+0141-0148 with 0147c-e, and the codec's edit 14 (`oneios-dec-early-requeue`, commit 424378bf; the codec README).
+`oneios-tool build kernel --profile 24B156 --out combo1` on the Mac, audit 0 failures. Checked in the compiled source:
+0147e's down windows and its line in `vm_fault.c` and `hosted_user.c`, and `oneios-dec-early-requeue` in
+`OneiOSCodec.o` and `kernel.kc`. `out/kernel-combo1/kernel.kc` sha256
+`4bd42930d0bb81cec26376d094c2baf0d18d4a3bb42c82b21969ba79c3b1862d`, `kernel.kc.hashes`
+`74da1b992edcddb0b9d2b72d2dd0c2b09a802a1268202ae16d56a86ad3ae7e53`. Not booted.
+
+## 0149-protect-keep-read.patch (a read-only vm_protect keeps the host mappings, 2026-12-13)
+
+**Why.** blob0 (`oneios-hang-proc=Instagram`): Instagram's two longest main-thread busy stalls, 3.85 s and 3.96 s, had
+as their most seen busy samples `mach_vm_protect` called from FBSharedFramework (`0x3789c`, a wrapper around
+`vm_protect(mach_task_self(), addr, size, 0, prot)`, reached from its read-only and read-write helpers at `0x4fe98` and
+`0x4fea0`) and data aborts (ESR class 0x24) in `_platform_strncmp` called from `0x4f7b4` (`strncmp(key, entry, 256)`
+over a table, the function that also logs "BreakpadKeyValue() : error"). The image was named by matching the samples'
+return addresses against the decrypted IPA's disassembly (4 KiB slide `0x11269d000`; the dyld cache's slide
+`0x1784c000` for the system frames, `oneios-tool sym`). It is Breakpad's crash-key store: for every key Instagram
+sets, the store is made read-write, searched with strncmp, written and made read-only again. Instagram made 9,148
+`mach_vm_protect` calls in that 30 s (`oneios-top`, 26 us each). 0080 flushes an entry whose host protection changes,
+so each read-only protect unmapped the store's pages in the host and the next key's strncmp faulted on every page
+again: a trap and a fill each, where an iPhone only changes the page table entries.
+
+**What.** `oneios-protect-keep-read=1` (default 0: the S24 Ultra's flush is unchanged). In
+`pmap_protect_options_internal`, a user pmap's protect whose every changed entry kept its page and only lost write
+(`hosted_pte_prot` after = before minus write, not 0), all to one protection, and which changed every page of the span
+it would flush, is `hosted_tlb_protect_region`: under the pmap's TLB word, a `task_protect` of the span to that
+protection, so the pages stay mapped for reading. Anything else (another change, a page left unchanged in the span, a
+nested or kernel pmap) is flushed as before. A failed order is the flush (`hosted_task_unmap_locked`, the 0148 drop
+note), counted. On the host: xnuhost's stub mprotects the part outside the `oneios_xhmap` VMA and unmaps it if
+mprotect fails (a hole: a page never filled); inside the VMA the module, given `XH_ZAP` with a read-only protection,
+puts the present entries back with it (`xh_keep`, a batch of 64 at a time: the pfns read with `follow_pte`, the batch
+cleared, each put in again) and leaves absent ones absent. An older module clears them (the flush, as before), so a
+mixed install is safe. One line every 30 s:
+
+    oneios-perf:   0149: protect keeps read (oneios-protect-keep-read=V): spans S, pages P; orders failed (flushed) F
+
+**Tested.** `kernel/tests/host.sh` test 53 (the gate first and default 0, the conditions, the whole-span rule, the
+failure flush, the line; the stub's unmap fallback; the module keeps only for a read-only protect): 53/53.
+`.github/scripts/check-invariants.sh` ok. The module builds against the phone's kheaders with the kabi CRCs
+(`oneios-tool build xhmap`, 30 symbols, no new one). Built as kernel-keep1 (0141-0149 with 0147c-e and the codec's edit 14, i.e. combo1 plus 0149; `oneios-tool build kernel --profile 24B156 --out keep1` on the Mac, audit 0 failures, the 0149 line found in `kernel.kc`): `out/kernel-keep1/kernel.kc` sha256
+`2950a4823fea460c316629eb2b74494cfba3eaa1c07467e65ebbf5a360d8d310`, `kernel.kc.hashes`
+`7ba5fa9e9aca34b5a9a805506499cc5570a334200453277a5b235375ea992f00`. xnuhost with the stub change: `out/rt-keep1/bin/xnuhost`
+sha256 `5f209526a4de62eb9f8bc434da67080c9d40fd1268543a9c3fb394f34b806aa9`; the module `out/rt-keep1/lib/oneios_xhmap.ko`
+sha256 `65c9235707e3d7a4bd890c73912dea2a1c2877d43e2e59545d7181b42ef4a6ae`. Not booted.
+
+**On the phone.** Stage kernel-keep1, `out/rt-keep1/bin/xnuhost` and `out/rt-keep1/lib/oneios_xhmap.ko` (the module
+is loaded at the session's start), and add `oneios-protect-keep-read=1` with `oneios-hang-proc=Instagram`. The proof:
+the 0149 line with spans in the thousands while Instagram runs and `orders failed` near 0; Instagram's `vm_fault`
+count and its `resident` share on `oneios-top` falling; its `oneios-hang` busy samples no longer led by `mach_vm_protect`
+and `_platform_strncmp`; `frame:`, `touch:` and `thermal:` as before. Rollback: drop the word.
+
+## 0150-iokit-method-cost.patch (what each IOKit external method costs, by process, 2026-12-13)
+
+**Why.** In blob0, `io_connect_method` was the last kernel entry in 23 of Instagram's main-thread busy samples, but no
+line said which user client or selector it was or what it cost. 0029's `oneios-iouc=NAME` logs only the first call of
+each (class, selector) and its status changes.
+
+**What.** `is_io_connect_method` times `callExternalMethod` (`mach_absolute_time` before and after) per (process, user
+client class, selector) in a table of 512 slots. A slot is claimed with one compare-and-swap of its key, the counts are
+atomic adds, the maximum is a compare-and-swap. There is no lock and no allocation on the hot path. `oneios-iouc-cost=0`
+turns it off (default 1). The boot-arg is read before the clock or the client. Each 30 s oneios-perf block (in
+`hosted_user.c`, after the 0149 line) reads and zeroes the slots, prints the period's totals and its top 8 by time, and
+frees the slots that saw no call. A call that races that freeing can count in the slot's next owner: a report, not an
+account.
+
+    oneios-perf:   0150: IOKit methods (oneios-iouc-cost=1): calls N, T us; slots used U, calls not counted (full) F
+    oneios-perf:   0150:   NAME[pid] CLASS selector S: calls C, T us, mean M us, max X us
+
+Only the synchronous `is_io_connect_method` is counted (not the async method or the old struct variants), and only
+the method itself: the Mach message round trip around it is in the `mach traps: -47` mean.
+
+**What the existing logs already say (blob0).** Instagram's `mach_msg2` calls (`-47`, which carry every IOKit method)
+averaged 8-25 us of kernel work across its 30 s periods. Its GPU use is small (the oneios-gpu-text lines show 53
+command queues and no slow ops). The IOSurface lock waits for GPU writers (`oneios-gpu-sync`: waited +0) were 0. So the
+23 samples most likely show how often the main thread calls IOKit, not a costly method of ours. No user client was
+changed on a guess. The 0150 lines of the next boot name the method and its cost.
+
+**Tested.** `kernel/tests/host.sh` test 54 (the gate first, no lock or allocation in the note, the CAS claim, the
+lines): 54/54. `check-invariants.sh` ok. Built as kernel-keep2 (combo1 + 0149 + 0150; `oneios-tool build kernel --profile 24B156 --out keep2` on the Mac, audit 0
+failures; the 0149 and 0150 lines found in `kernel.kc`): `out/kernel-keep2/kernel.kc` sha256
+`4b4f6233820002b7751cf565cb938abce49ee433f71dc7b02266b0d8122089f1`, `kernel.kc.hashes`
+`f322de94971cf9edc5c5c14706d4281244865a8655f7f9f243dde3d266e41b25`. Not booted.
+
+**On the phone.** kernel-keep2 with keep1's runtime (`out/rt-keep1`), `oneios-protect-keep-read=1`. During the
+extreme-instagram run: the 0150 lines naming `Instagram[pid] CLASS selector S`, with the mean and max per call, and
+`calls not counted (full)` 0. Rollback: `oneios-iouc-cost=0`.
+
+## 0151-resident-fault-around.patch (resident fault-around for internal and IOSurface objects, 2026-12-13)
+
+**Why.** `pread1` I2 (`0148`) logged 89,268 resident `vm_fault`s in 30 s (`not dropped lately 67,739`), led by
+`VM_MEMORY_IOSURFACE` (tag 88: 45,601), anonymous/shared memory (tag 0: 26,184), `MALLOC_SMALL` (tag 2: 9,273), and
+tag 54 (2,416). `keep2` H4/G3 showed the same storm in `SpringBoard` (42,672 resident), `backboardd` (32,523),
+`Photos` (17,755), `Maps` (14,232), and `MobileNotes` (11,294). Neither `0146` nor `0147` touches these faults:
+`0146` (`oneios-vm-fault-around`) skips all `object->internal` objects assuming anonymous memory only zero-fills
+(skipping 48,432 windows per 30 s and refusing 4,390/4,396 submap tries as `anonymous`) and runs on read faults only,
+while `0147` (`oneios-zero-fill-around`) stops immediately when the next page is already resident (`windows with the
+next page there 30,832` of 39,543).
+
+**What.** `oneios-resident-fault-around=N` (default `0`, off; capped at `32` pages). The `sleh.c` hook checks
+`hosted_resident_fault_around_pages != 0` first, then calls `hosted_resident_fault_around(map, vm_fault_addr,
+fault_type)` after any resolved user fault (read or write). It takes a never-waiting shared range lock
+(`VMRL_SH_STREAM | VMRL_SH_TRY_LOCK_ENTRY | VMRL_SH_NO_DESCEND_TRANSPARENT`, checking `vm_map_lock_ctx_get_map(ctx)
+== map`) and one `vm_object_lock_shared(o)` on an `object->internal` object (unshadowed, alive, not physically
+contiguous, not blocked, not volatile/empty purgeable; write faults additionally require `!e->needs_copy`,
+`e->protection & VM_PROT_WRITE`, and `o->vo_copy == VM_OBJECT_NULL` so copy-on-write is never triggered). It steps
+forward (or downward when the page above is mapped and the page below is unmapped and resident) strictly within
+`[e->vme_start, e->vme_end)`, collecting up to `N` unmapped, clean, already-resident pages, and maps only those via
+`vm_fault_internal` with `fi_no_sleep = TRUE`, `fi_hosted_resident_only = TRUE`, and new bit
+`fi_hosted_resident_anon = TRUE`. When no clean resident neighbour exists, zero `vm_fault_internal` calls are made.
+Pages are already resident, so task physical footprint does not increase. Each 30 s `oneios-perf` block prints
+(when enabled):
+
+    oneios-perf:   0151: resident fault-around (oneios-resident-fault-around=N): windows W (down D, empty E), pages tried T, mapped M; refused: lock ..., map ..., entry ..., object ..., shadowed ..., copy ..., purgeable ...
+
+The bounds, direction, and protection/copy rules live in `osfmk/arm64/hosted/hosted_resident_around.h` and are tested
+on the host by `kernel/tests/resident-fault-around.c`.
+
+**Tested.** `kernel/tests/host.sh` (extracted `hosted_resident_around.h` compiled with `-Wall -Wextra -Werror` and
+sanitizers + static patch invariants for default 0, gate-before-call, non-blocking lock, `vm_map_lock_ctx_get_map`,
+no COW on writes, and 30 s line) and `.github/scripts/check-invariants.sh`. Not booted on a phone.
+
+**On the phone.** Boot with `boot-args-add=oneios-resident-fault-around=16` (alongside `map-defer=1`, which coalesces
+consecutive pre-mapped pages into one `XH_MAP` call). Proof: `oneios-perf:   0151: resident fault-around` showing
+high `mapped` counts with `tried == mapped`, and `0148: resident` + `oneios-top` resident `vm_fault`s (especially tag
+88 and tag 0) dropping sharply during I2, H4, and G3. Rollback: drop the boot-arg (default `0`).
+
+**Built 2026-12-13 as kernel-gem1** (pread1's series + 0151; `oneios-tool build kernel --profile 24B156 --out gem1` on the
+Mac, audit 0 failures): `kernel.kc` sha256 `e8dc338567bef998...`. The patch as first committed did not apply (its hunk
+headers claimed 66, 170 and 22 lines where the hunks had 82, 174 and 21; `git apply`: corrupt patch at line 327). The
+headers were recounted with the body unchanged, and `oneios-tool kernel series-check` now refuses such a header.
+
+**Booted 2026-12-13 (gem1, `oneios-resident-fault-around=16`): no use as written.** Over 30 s of the extreme benchmark it
+tried 427,031 pages and mapped 7,406 (1.7%). The other 98% were `vm_fault_internal` calls that failed after taking the
+map and object locks, and resident faults stayed at 62,913. That boot also ran `gpu-blob-helpers=2`, and H4 had 20
+frames over 50 ms; without both, gem2 had 11 and the gem0 baseline 10 (docs/booter.md, protect-defer). Keep the word at
+0. Before another try, find why `vm_fault_internal` refuses the pages the pre-scan accepts.

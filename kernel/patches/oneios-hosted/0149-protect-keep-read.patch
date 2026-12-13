@@ -1,0 +1,147 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -374,6 +374,9 @@
+ static bool hosted_protect_changes(pmap_t pmap, pt_entry_t before, pt_entry_t after);
+ static bool hosted_protect_sparse(pmap_t pmap);
+ static void hosted_protect_count(unsigned runs);
++/* 0149: a write-protect that keeps the host mappings, read-only (hosted_pmap.h) */
++static bool hosted_protect_keepable(pmap_t pmap, pt_entry_t before, pt_entry_t after, uint32_t *prot);
++static bool hosted_tlb_protect_region(pmap_t pmap, uint64_t va, uint64_t end, uint32_t prot);
+ /*
+  * 0101: why the pmap flushes (hosted_pmap.h counts the flushes and the task unmaps they give by it, the oneios-perf
+  * "flushes by cause" line). Set right before the flush; the flush takes it and puts it back to OTHER.
+@@ -5655,6 +5658,9 @@
+ 	unsigned int npages = 0;
+ #if XNU_HOSTED
+ 	struct hosted_protect_ranges hosted_changed = { 0 };   /* 0080, bounded sparse ranges */
++	uint32_t hosted_keep_prot = 0;                         /* 0149: the one protection the changed entries go to */
++	bool hosted_keep = true;                               /* 0149: every changed entry only lost write */
++	uint64_t hosted_keep_bytes = 0;                       /* 0149: the changed entries' bytes */
+ #endif /* XNU_HOSTED */
+ 
+ 	pmap_lock(pmap, PMAP_LOCK_EXCLUSIVE);
+@@ -5816,6 +5822,8 @@
+ #if XNU_HOSTED
+ 			if (hosted_protect_changes(pmap, spte, tmplate)) {
+ 				hosted_protect_add(&hosted_changed, va, va + pmap_page_size);
++				hosted_keep = hosted_keep && hosted_protect_keepable(pmap, spte, tmplate, &hosted_keep_prot);
++				hosted_keep_bytes += pmap_page_size;
+ 			}
+ #endif /* XNU_HOSTED */
+ 
+@@ -5840,7 +5848,16 @@
+ 		 * (shared region) or commpage pmap keeps the one span: each of its flushes goes to every task that filled the
+ 		 * block (hosted_tlb_flush_region), and runs would multiply that fan-out.
+ 		 */
+-		if (hosted_changed.n != 0) {
++		/*
++		 * 0149 (oneios-protect-keep-read=1): a user pmap's span whose every entry changed and only lost write (a
++		 * vm_protect to read-only: Breakpad's crash-key store in Instagram, made writable and read-only again around
++		 * each key) keeps its host mappings, made read-only (task_protect), instead of being unmapped and faulted in
++		 * again page by page on the next read. Anything else: the flush, as before.
++		 */
++		const bool hosted_kept = hosted_changed.n != 0 && hosted_keep && !hosted_changed.wide &&
++		    hosted_keep_bytes == hosted_changed.hi - hosted_changed.lo &&
++		    hosted_tlb_protect_region(pmap, hosted_changed.lo, hosted_changed.hi, hosted_keep_prot);
++		if (hosted_changed.n != 0 && !hosted_kept) {
+ 			const bool runs = !hosted_changed.wide && hosted_changed.n > 1 && hosted_protect_sparse(pmap);
+ 			hosted_protect_count(runs ? hosted_changed.n : 0);
+ 			if (!runs) {
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -1675,6 +1675,70 @@
+ 	hosted_tlb_flush_region(pmap, 0, hosted_info.user_va_limit);
+ }
+ 
++/*
++ * 0149: a write-protect that keeps the host mappings. blob0 (2026-12-13, oneios-hang-proc=Instagram): Instagram's
++ * longest busy stalls (3.85 and 3.96 s on its main thread) were FBSharedFramework's Breakpad crash-key store, made
++ * writable with vm_protect, searched with strncmp, written and made read-only again for every key, about 4,600 keys in
++ * 30 s (mach_vm_protect 9,148 calls). The read-only vm_protect unmapped the store's pages in the host (0080: an entry
++ * whose host protection changes is flushed), so the next key's strncmp faulted on each page again (esr class 0x24 in
++ * _platform_strncmp under the store's lookup), each a trap and a fill. With oneios-protect-keep-read=1 (default 0: the
++ * S24 Ultra's flush is unchanged) a user pmap's protect whose every changed entry kept its page and only lost write,
++ * all to one protection, and which changed every page of its span, is a task_protect of the span to that protection:
++ * the pages stay mapped for reading. xnuhost's stub mprotects (and unmaps the span if mprotect fails, as on a hole), or
++ * with oneios_xhmap asks the module to put the span's present entries back read-only (an older module clears them: the
++ * flush, as before). A failed order is the flush. Counted: spans kept, their pages, and orders that failed (the flush).
++ */
++static TUNABLE(uint32_t, hosted_protect_keep_read, "oneios-protect-keep-read", 0);
++static uint64_t hosted_keep_spans, hosted_keep_pages, hosted_keep_failed;
++
++static bool
++hosted_protect_keepable(pmap_t pmap, pt_entry_t before, pt_entry_t after, uint32_t *prot)
++{
++	if (hosted_protect_keep_read == 0 || hosted_protect_flush_all != 0 || pmap == kernel_pmap ||
++	    pmap->type != PMAP_TYPE_USER || pte_to_pa(before) != pte_to_pa(after)) {
++		return false;
++	}
++	uint32_t b = hosted_pte_prot(before, true), a = hosted_pte_prot(after, true);
++	if (a == 0 || !(b & XH_PROT_WRITE) || a != (b & ~(uint32_t)XH_PROT_WRITE) || (*prot != 0 && *prot != a)) {
++		return false;
++	}
++	*prot = a;
++	return true;
++}
++
++/* [va, end) of a user pmap, every entry changed to `prot` (read-only): its host mappings made `prot`. False: not done. */
++static bool
++hosted_tlb_protect_region(pmap_t pmap, uint64_t va, uint64_t end, uint32_t prot)
++{
++	if (hosted_protect_keep_read == 0 || pmap->type != PMAP_TYPE_USER || prot == 0 || (prot & XH_PROT_WRITE) ||
++	    ((va | end) & ARM_PGMASK) != 0 || va >= end || end > hosted_info.user_va_limit) {
++		return false;
++	}
++	uint32_t old = hosted_utlb_lock(pmap);
++	if (pmap->hosted_task != 0 && (int64_t)HPC(task_protect, pmap->hosted_task, va, end - va, prot, 0) < 0) {
++		/* the order failed: the flush, as before (the pages fault and are filled again) */
++		hosted_task_unmap_locked(pmap, va, end - va);
++		hosted_drop_note(pmap, va, end, HOSTED_WHY_PROTECT);
++		os_atomic_inc(&hosted_keep_failed, relaxed);
++	} else {
++		os_atomic_inc(&hosted_keep_spans, relaxed);
++		os_atomic_add(&hosted_keep_pages, (end - va) >> ARM_PGSHIFT, relaxed);
++	}
++	hosted_utlb_unlock(pmap, old);
++	return true;
++}
++
++/* out: spans kept read-only, their pages, orders that failed (flushed); oneios-protect-keep-read */
++void hosted_pmap_keep_stats(uint64_t out[4]);
++void
++hosted_pmap_keep_stats(uint64_t out[4])
++{
++	out[0] = os_atomic_load(&hosted_keep_spans, relaxed);
++	out[1] = os_atomic_load(&hosted_keep_pages, relaxed);
++	out[2] = os_atomic_load(&hosted_keep_failed, relaxed);
++	out[3] = hosted_protect_keep_read;
++}
++
+ /* ---- copyin / copyout ------------------------------------------------------------------------ */
+ 
+ /*
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1567,6 +1567,19 @@
+ 			    "%llu, object %llu, page %llu, entry not read-only %llu\n", line, hosted_protect_rearm_write, ra[0], ra[1],
+ 			    ra[2], ra[3], ra[4], ra[5]);
+ 		}
++		{
++			/* 0149: the read-only vm_protects whose host mappings were kept, read-only (hosted_pmap.h) */
++			extern void hosted_pmap_keep_stats(uint64_t out[4]);
++			static uint64_t keep_last[3];
++			uint64_t keep[4];
++			hosted_pmap_keep_stats(keep);
++			printf("oneios-perf:   0149: protect keeps read (oneios-protect-keep-read=%llu): spans %llu, pages %llu; "
++			    "orders failed (flushed) %llu\n", keep[3], keep[0] - keep_last[0], keep[1] - keep_last[1],
++			    keep[2] - keep_last[2]);
++			keep_last[0] = keep[0];
++			keep_last[1] = keep[1];
++			keep_last[2] = keep[2];
++		}
+ 		/* 0075: the fills' time is their own (a fill whose thread was switched out is counted here, not timed); the kernel's
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "

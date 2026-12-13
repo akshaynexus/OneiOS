@@ -3,7 +3,8 @@
 No source here. The kernel side is UniXNU-droidvm's (f9121cd): `package/DroidVMAudio.cpp` (two `IOAudio2Device`s,
 "Speaker" and "Mic") over `DroidVMVirtioSnd.c` (virtio-snd: 48 kHz S16, stereo out, mono in, 240-frame periods).
 They are built into the hosted kernel by its audio archive, `oneios-tool kernel gen audio`
-(since 2026-11-12; before, they were not built at all and iOS had no audio device): the transport unchanged,
+(since 2026-11-12; before, they were not built at all and iOS had no audio device): the transport unchanged (until
+2026-12-12: since then staged with xnuhost's vendor requests, fix-mic-ring below),
 `DroidVMAudio.cpp` staged with boot arguments for its UIDs and its output latency, and `OneiOSAudio.c`, the start
 that `oneios_drivers_start` calls.
 
@@ -108,3 +109,15 @@ the stream when the open returns (`aaudio_helper.rs`). START, STOP and PROBE wai
 are logged if still lost (`backend.rs`). Each recording ends with one `virtio-snd: microphone capture ended (...)` line
 giving the periods delivered to the guest (`virtio_snd.rs`). `docs/hardware.md` section 6, "The microphone's open off the
 helper's main loop".
+
+Since 2026-12-12 (fix-mic-ring; host-tested, built, not booted) xnuhost writes the microphone straight into the Mic
+engine's ring. The transport is staged too (`staged/audio.rs` TRANSPORT): `droidvm_snd_capture_ring` sends the ring's
+guest physical segments, its frames, the input safety offset, iOS's input volume and the device clock's position
+(vendor control request 0x4f01 `CAPTURE_RING`, answered with xnuhost's lead) and `droidvm_snd_capture_gain` a volume
+change (0x4f02); an xnuhost without them answers NOT_SUPP, not counted as an error. The Mic's StartIO sends the ring after
+the input stream's START; its engine then takes nothing from the receive queue and writes nothing into the ring (it keeps
+the zero time stamps). Boot-arg `oneios-audio-mic-host=0` (or an older xnuhost): the receive queue, as before. The engine
+thread was stalled 300-500 ms at a time under load while iOS's HAL read the ring on time, so a third of the periods came
+after their place had been read: the gaps of every recording. Log: `DroidVMAudio: mic: xnuhost writes iOS's ring itself
+...` and `ONEIOS AUDIO: mic: ...` every 10 s while the Mic records (`OneiOSAudio.c`). `docs/hardware.md` section 6,
+"Gaps in every recording under load".

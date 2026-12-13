@@ -62,7 +62,13 @@ enum : uint32_t { opRead = 0, opWrite = 1, opFlush = 4 };
 // featureLateFlush: OneiOS's own (the top device bit, unused by virtio-blk): the host serves a flush on a thread of its
 // own and completes it later, and this driver waits for it asleep. Without it xnuhost ran fdatasync(2) of the Data store
 // inside the notify call, so the vCPU was the host's until the phone's file system had written everything out.
-enum : uint32_t { featureReadOnly = 1U << 5, featureFlush = 1U << 9, featureLateFlush = 1U << 23 };
+// featureParallelReads: OneiOS's own too (2026-12-13, xnuhost's blk-parallel-reads, default off): the host serves a read
+// with its device lock let go, so this driver posts reads from several threads at once, each on a slot of its own with
+// its own bounce buffer, without the gate; writes, flushes and the first read stay on the gate (slot 0).
+enum : uint32_t { featureReadOnly = 1U << 5, featureFlush = 1U << 9, featureParallelReads = 1U << 22, featureLateFlush = 1U << 23 };
+constexpr unsigned parallelQueueSize = 16;      // 3 descriptors a slot: the gate's and readSlots reads
+constexpr unsigned readSlots = 4;
+constexpr unsigned readSlotSize = 256U << 10;   // a parallel read's bounce buffer; longer reads go in parts
 constexpr unsigned lateFlushWaitMs = 60000;    // a flush that takes longer resets the disk (fails the request)
 struct Descriptor { uint64_t address; uint32_t length; uint16_t flags; uint16_t next; };
 struct Request { uint32_t operation; uint32_t reserved; uint64_t sector; };
@@ -77,6 +83,15 @@ class OneiOSHostedDisk : public IOBlockStorageDevice {
   IOBufferMemoryDescriptor *queueMemory = nullptr;
   IOBufferMemoryDescriptor *transferMemory = nullptr;
   IOLock *gate = nullptr;
+  IOLock *ring = nullptr;             // featureParallelReads: the avail ring's index, shared by the gate and the slots
+  IOLock *slotLock = nullptr;         // featureParallelReads: the free slots and their counts
+  IOBufferMemoryDescriptor *slotMemory[readSlots + 1] = {};
+  uint64_t slotPhysical[readSlots + 1] = {};
+  uint32_t freeSlots = 0, usableSlots = 0;
+  bool parallel = false;             // featureParallelReads accepted
+  // Parallel reads' counts for the disk's line (under slotLock, ticks): reads, timeouts, bytes, their wait, reads in
+  // flight now and the most at once, the wait for a free slot and its longest.
+  struct Parallel { uint64_t reads, timeouts, bytes, wait, slotWait, slotWaitMax; uint32_t inFlight, inFlightMax; } par = {}, parTold = {};
   uint64_t registers = 0;            // the window's physical address
   uint64_t queuePhysical = 0;
   uint64_t transferPhysical = 0;
@@ -103,6 +118,11 @@ class OneiOSHostedDisk : public IOBlockStorageDevice {
   bool configureQueue();
   void identity(IOService *provider);
   IOReturn transfer(uint32_t operation, uint64_t sector, uint32_t bytes);
+  IOReturn transferSlot(unsigned slot, uint32_t operation, uint64_t sector, uint32_t bytes, uint64_t buffer);
+  unsigned takeSlot();
+  void giveSlot(unsigned slot, bool lost);
+  void parallelTally(uint32_t bytes, uint64_t asked, bool answered);
+  bool makeSlots();
   // For oneios_disk_report (a lasting line, after YumikoHayamato/OneiOS 0432e7df), counted under the gate in ticks: the
   // requests (and how many timed out) and their bytes, the device's wait for them and its longest, the flushes and their
   // wait, the callers' wait for the gate and its longest. `told`: what the last line printed, `toldAt` when.
@@ -173,7 +193,30 @@ bool OneiOSHostedDisk::reset()
   return read32(0x70) == 0;
 }
 
+// featureParallelReads: the locks and a bounce buffer for each read slot. False (the driver then does not take the
+// feature) when anything cannot be had.
+bool OneiOSHostedDisk::makeSlots()
+{
+  if (!ring) ring = IOLockAlloc();
+  if (!slotLock) slotLock = IOLockAlloc();
+  if (!ring || !slotLock) return false;
+  for (unsigned s = 1; s <= readSlots; ++s) {
+    if (!slotMemory[s]) {
+      slotMemory[s] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        readSlotSize, 4096);
+      if (!slotMemory[s]) return false;
+    }
+    IOByteCount length = 0;
+    slotPhysical[s] = slotMemory[s]->getPhysicalSegment(0, &length);
+    if (!slotPhysical[s] || length < readSlotSize) return false;
+  }
+  freeSlots = usableSlots = ((1U << (readSlots + 1)) - 1) & ~1U;
+  return true;
+}
+
 bool OneiOSHostedDisk::configureQueue()
+
 {
   if (!reset()) return false;
   write32(0x70, 1);
@@ -187,13 +230,15 @@ bool OneiOSHostedDisk::configureQueue()
   flushes = (lowFeatures & featureFlush) != 0;
   lateFlush = flushes && (lowFeatures & featureLateFlush) != 0;
   write32(0x24, 0);
-  write32(0x20, lowFeatures & (featureReadOnly | featureFlush | featureLateFlush));
+  parallel = (lowFeatures & featureParallelReads) && makeSlots();
+  write32(0x20, (lowFeatures & (featureReadOnly | featureFlush | featureLateFlush)) | (parallel ? featureParallelReads : 0));
   write32(0x24, 1);
   write32(0x20, 1);
   write32(0x70, 11);
   if (!(read32(0x70) & 8)) return false;
   write32(0x30, 0);
-  if (read32(0x44) || read32(0x34) < queueSize) return false;
+  const unsigned entries = parallel ? parallelQueueSize : queueSize;
+  if (read32(0x44) || read32(0x34) < entries) return false;
   queueMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
     static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous), 4096, 4096);
   transferMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
@@ -205,13 +250,15 @@ bool OneiOSHostedDisk::configureQueue()
   if (!queuePhysical || !transferPhysical || queueLength < 4096 || transferLength < transferSize) return false;
   bzero(queueMemory->getBytesNoCopy(), 4096);
   // No used-buffer interrupts: the host serves the queue inside the notify call.
-  *reinterpret_cast<volatile uint16_t *>(static_cast<unsigned char *>(queueMemory->getBytesNoCopy()) + 128) = 1;
+  *reinterpret_cast<volatile uint16_t *>(static_cast<unsigned char *>(queueMemory->getBytesNoCopy()) + (parallel ? 256 : 128)) = 1;
   availableIndex = usedIndex = 0;
   dmaBarrier();
-  write32(0x38, queueSize);
+  // featureParallelReads: 16 entries (256 bytes of descriptors), the avail ring at 256, the used ring at 512, the
+  // requests and status bytes from 1024 (transferSlot).
+  write32(0x38, entries);
   writeAddress(0x80, queuePhysical);
-  writeAddress(0x90, queuePhysical + 128);
-  writeAddress(0xa0, queuePhysical + 256);
+  writeAddress(0x90, queuePhysical + (parallel ? 256 : 128));
+  writeAddress(0xa0, queuePhysical + (parallel ? 512 : 256));
   write32(0x44, 1);
   bool stable = false;
   for (unsigned attempt = 0; attempt < 8; ++attempt) {
@@ -229,43 +276,64 @@ bool OneiOSHostedDisk::configureQueue()
   return online;
 }
 
-// One request: header, the transfer buffer (not for a flush), status. Called with the gate held.
-IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_t bytes)
+// One request on `slot`: header, a transfer buffer at `buffer` (not for a flush), status. Slot 0 is the gate's (called
+// with the gate held); slots 1..readSlots are parallel reads' (featureParallelReads; each held alone, see takeSlot).
+// Without featureParallelReads the queue is the old one (8 entries, request at 512, status at 528) and the answer is
+// the used index; with it the queue has 16 entries, slot s's descriptors are 3s..3s+2, its request at 1024 + 32s and its
+// status 16 bytes after, and each caller waits for its own status byte (the host writes it after the data), since other
+// vCPUs' requests move the used index.
+IOReturn OneiOSHostedDisk::transferSlot(unsigned slot, uint32_t operation, uint64_t sector, uint32_t bytes,
+                                        uint64_t buffer)
 {
   if (!online) return kIOReturnNotReady;
-  if (operation != opFlush && (!bytes || bytes > transferSize || (bytes & 511) || sector >= capacity ||
+  const uint32_t limit = slot ? readSlotSize : transferSize;
+  if (operation != opFlush && (!bytes || bytes > limit || (bytes & 511) || sector >= capacity ||
       bytes / 512 > capacity - sector)) return kIOReturnBadArgument;
   auto *queue = static_cast<unsigned char *>(queueMemory->getBytesNoCopy());
   auto *descriptors = reinterpret_cast<Descriptor *>(queue);
-  auto *request = reinterpret_cast<Request *>(queue + 512);
-  volatile uint8_t *status = queue + 528;
+  const unsigned requestAt = parallel ? 1024 + 32 * slot : 512, statusAt = requestAt + 16;
+  const uint16_t first = static_cast<uint16_t>(parallel ? 3 * slot : 0);
+  const unsigned entries = parallel ? parallelQueueSize : queueSize;
+  auto *request = reinterpret_cast<Request *>(queue + requestAt);
+  volatile uint8_t *status = queue + statusAt;
   *request = {operation, 0, operation == opFlush ? 0 : sector};
   *status = 0xff;
   if (operation == opFlush) {
-    descriptors[0] = {queuePhysical + 512, sizeof(Request), 1, 1};
-    descriptors[1] = {queuePhysical + 528, 1, 2, 0};
+    descriptors[first] = {queuePhysical + requestAt, sizeof(Request), 1, static_cast<uint16_t>(first + 1)};
+    descriptors[first + 1] = {queuePhysical + statusAt, 1, 2, 0};
   } else {
-    descriptors[0] = {queuePhysical + 512, sizeof(Request), 1, 1};
-    descriptors[1] = {transferPhysical, bytes, static_cast<uint16_t>(operation == opRead ? 3 : 1), 2};
-    descriptors[2] = {queuePhysical + 528, 1, 2, 0};
+    descriptors[first] = {queuePhysical + requestAt, sizeof(Request), 1, static_cast<uint16_t>(first + 1)};
+    descriptors[first + 1] = {buffer, bytes, static_cast<uint16_t>(operation == opRead ? 3 : 1),
+                              static_cast<uint16_t>(first + 2)};
+    descriptors[first + 2] = {queuePhysical + statusAt, 1, 2, 0};
   }
-  auto *available = reinterpret_cast<volatile uint16_t *>(queue + 128);
-  available[2 + availableIndex % queueSize] = 0;
+  auto *available = reinterpret_cast<volatile uint16_t *>(queue + (parallel ? 256 : 128));
+  if (parallel) IOLockLock(ring);   // the avail ring is shared by the gate and the read slots
+  available[2 + availableIndex % entries] = first;
   dmaBarrier();
   ++availableIndex;
   available[1] = availableIndex;
   dmaBarrier();
+  if (parallel) IOLockUnlock(ring);
   const uint64_t asked = mach_absolute_time();   // the notify too: xnuhost serves the queue inside it
   write32(0x50, 0);
   auto *used = reinterpret_cast<volatile uint16_t *>(queue + 256);
   // A late flush (featureLateFlush) is answered by the host's flush thread: the caller sleeps between looks, so its
   // vCPU runs other threads (or idles) while the phone writes the Data store out. Everything else is answered inside
-  // the notify; the short spin is for a device model that answers a little later.
+  // a notify (with featureParallelReads perhaps another vCPU's); the short spin is for a device model that answers a
+  // little later.
   const bool late = operation == opFlush && lateFlush;
   uint64_t deadline;
   clock_interval_to_deadline(late ? lateFlushWaitMs : 5000, kMillisecondScale, &deadline);
-  while (used[1] == usedIndex) {
+  while (parallel ? *status == 0xff : used[1] == usedIndex) {
     if (mach_absolute_time() >= deadline) {
+      if (slot) {
+        // A parallel read that is not answered: its slot is never used again (the host may still write it), the others
+        // and the gate go on.
+        parallelTally(bytes, asked, false);
+        __atomic_fetch_add(&oneios_hosted_disk_failures, 1, __ATOMIC_RELAXED);
+        return kIOReturnTimeout;
+      }
       tally(operation, bytes, asked, false);
       reset();
       __atomic_fetch_add(&oneios_hosted_disk_failures, 1, __ATOMIC_RELAXED);
@@ -275,12 +343,18 @@ IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_
     if (late) IOSleep(1);
     else IODelay(10);
   }
-  tally(operation, bytes, asked, true);
+  if (slot) parallelTally(bytes, asked, true);
+  else tally(operation, bytes, asked, true);
   dmaBarrier();
-  auto *element = reinterpret_cast<volatile Used *>(queue + 260) + usedIndex % queueSize;
-  bool valid = used[1] == static_cast<uint16_t>(usedIndex + 1) && element->id == 0 && *status == 0 &&
-               (operation != opRead || element->length >= bytes + 1);
-  ++usedIndex;
+  bool valid;
+  if (parallel) {
+    valid = *status == 0;
+  } else {
+    auto *element = reinterpret_cast<volatile Used *>(queue + 260) + usedIndex % queueSize;
+    valid = used[1] == static_cast<uint16_t>(usedIndex + 1) && element->id == 0 && *status == 0 &&
+            (operation != opRead || element->length >= bytes + 1);
+    ++usedIndex;
+  }
   uint32_t interrupts = read32(0x60) & 3;
   if (interrupts) write32(0x64, interrupts);
   if (!valid) {
@@ -290,6 +364,54 @@ IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_
   }
   __atomic_fetch_add(&oneios_hosted_disk_requests, 1, __ATOMIC_RELAXED);
   return kIOReturnSuccess;
+}
+
+IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_t bytes)
+{
+  return transferSlot(0, operation, sector, bytes, transferPhysical);
+}
+
+// featureParallelReads: a free read slot (1..readSlots), waited for asleep when all are busy; 0 when every slot was
+// lost to a timeout (the caller takes the gate's path). The wait is counted for the disk's line.
+unsigned OneiOSHostedDisk::takeSlot()
+{
+  const uint64_t start = mach_absolute_time();
+  IOLockLock(slotLock);
+  while (!(freeSlots & usableSlots) && usableSlots) IOLockSleep(slotLock, &freeSlots, THREAD_UNINT);
+  unsigned slot = 0;
+  if (freeSlots & usableSlots) {
+    slot = static_cast<unsigned>(__builtin_ctz(freeSlots & usableSlots));
+    freeSlots &= ~(1U << slot);
+    const uint32_t now = ++par.inFlight;
+    if (now > par.inFlightMax) par.inFlightMax = now;
+  }
+  const uint64_t waited = mach_absolute_time() - start;
+  par.slotWait += waited;
+  if (waited > par.slotWaitMax) par.slotWaitMax = waited;
+  IOLockUnlock(slotLock);
+  return slot;
+}
+
+void OneiOSHostedDisk::giveSlot(unsigned slot, bool lost)
+{
+  IOLockLock(slotLock);
+  par.inFlight--;
+  if (lost) usableSlots &= ~(1U << slot);
+  else freeSlots |= 1U << slot;
+  IOLockUnlock(slotLock);
+  IOLockWakeup(slotLock, &freeSlots, false);
+}
+
+// A parallel read's end, answered or timed out (its own counts, under slotLock).
+void OneiOSHostedDisk::parallelTally(uint32_t bytes, uint64_t asked, bool answered)
+{
+  const uint64_t waited = mach_absolute_time() - asked;
+  IOLockLock(slotLock);
+  par.reads++;
+  par.wait += waited;
+  if (answered) par.bytes += bytes;
+  else par.timeouts++;
+  IOLockUnlock(slotLock);
 }
 
 // The gate, with the time its caller waited for it counted (the requests of other callers before this one).
@@ -329,13 +451,29 @@ void OneiOSHostedDisk::report(uint32_t every)
   toldAt = at;
   work.waitMax = work.gateMax = 0;
   IOLockUnlock(gate);
-  if (now.requests == was.requests) return;
+  Parallel pnow = {}, pwas = {};
+  if (parallel) {
+    IOLockLock(slotLock);
+    pnow = par;
+    pwas = parTold;
+    parTold = par;
+    par.slotWaitMax = 0;
+    par.inFlightMax = par.inFlight;
+    IOLockUnlock(slotLock);
+  }
+  if (now.requests == was.requests && pnow.reads == pwas.reads) return;
   const auto us = [](uint64_t ticks) { uint64_t ns = 0; absolutetime_to_nanoseconds(ticks, &ns); return ns / 1000; };
   const uint64_t seconds = since ? (us(at - since) + 500000) / 1000000 : every;
+  char extra[192] = "";
+  if (parallel) {
+    snprintf(extra, sizeof(extra), ", parallel reads +%llu (%llu timed out) %llu KiB, device %llu ms, in flight max %u, slot wait %llu ms (max %llu us)",
+             pnow.reads - pwas.reads, pnow.timeouts - pwas.timeouts, (pnow.bytes - pwas.bytes) >> 10, us(pnow.wait - pwas.wait) / 1000,
+             pnow.inFlightMax, us(pnow.slotWait - pwas.slotWait) / 1000, us(pnow.slotWaitMax));
+  }
   IOLog("oneios-disk: %llu s: %s +%llu requests (%llu timed out) %llu KiB, device %llu ms (max %llu us), flushes %llu (%llu ms), "
-        "gate %llu ms (max %llu us)\n", seconds, role[0] ? role : "?", now.requests - was.requests, now.timeouts - was.timeouts,
+        "gate %llu ms (max %llu us)%s\n", seconds, role[0] ? role : "?", now.requests - was.requests, now.timeouts - was.timeouts,
         (now.bytes - was.bytes) >> 10, us(now.wait - was.wait) / 1000, us(now.waitMax), now.flushes - was.flushes,
-        us(now.flushWait - was.flushWait) / 1000, us(now.gate - was.gate) / 1000, us(now.gateMax));
+        us(now.flushWait - was.flushWait) / 1000, us(now.gate - was.gate) / 1000, us(now.gateMax), extra);
 }
 
 extern "C" void oneios_disk_report(uint32_t every)
@@ -432,6 +570,28 @@ IOReturn OneiOSHostedDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
   if (!reading && !writable) return kIOReturnNotWritable;
   uint64_t actual = 0;
   IOReturn result = kIOReturnNotReady;
+  // featureParallelReads: a read on a slot of its own, beside other reads and the gate's requests (a write is not
+  // ordered against a read in flight at the same time, as on any disk; writes and flushes keep their order on the gate).
+  if (reading && parallel) {
+    if (const unsigned slot = takeSlot()) {
+      auto *bounce = slotMemory[slot]->getBytesNoCopy();
+      bool lost = false;
+      while (online && actual < count * 512) {
+        uint32_t bytes = static_cast<uint32_t>(count * 512 - actual > readSlotSize ? readSlotSize : count * 512 - actual);
+        result = transferSlot(slot, opRead, block + actual / 512, bytes, slotPhysical[slot]);
+        lost = result == kIOReturnTimeout;
+        if (result) break;
+        if (buffer->writeBytes(actual, bounce, bytes) != bytes) {
+          result = kIOReturnIOError;
+          break;
+        }
+        actual += bytes;
+      }
+      giveSlot(slot, lost);
+      completion->action(completion->target, completion->parameter, result, actual);
+      return kIOReturnSuccess;
+    }
+  }
   lockGate();
   while (online && actual < count * 512) {
     uint32_t bytes = static_cast<uint32_t>(count * 512 - actual > transferSize ? transferSize : count * 512 - actual);
@@ -495,6 +655,9 @@ void OneiOSHostedDisk::free()
   if (queueMemory) { queueMemory->release(); queueMemory = nullptr; }
   if (transferMemory) { transferMemory->release(); transferMemory = nullptr; }
   if (gate) { IOLockFree(gate); gate = nullptr; }
+  for (auto *&memory : slotMemory) if (memory) { memory->release(); memory = nullptr; }
+  if (ring) { IOLockFree(ring); ring = nullptr; }
+  if (slotLock) { IOLockFree(slotLock); slotLock = nullptr; }
   IOBlockStorageDevice::free();
 }
 

@@ -32,7 +32,7 @@ static BOOL oneiosInitBLControl(id self, SEL command, long long mode) {
 
 __attribute__((constructor)) static void oneiosBacklightMode() {
     if (strcmp(getprogname(), "backboardd")) return;
-    char args[1024] = {};
+    char args[4096] = {}; // the whole boot-args (the S25 Ultra's are 1113 bytes, zm50)
     size_t size = sizeof(args) - 1;
     if (!sysctlbyname("kern.bootargs", args, &size, nullptr, 0) && strstr(args, "oneios-bl-mode=0")) {
         os_log(OS_LOG_DEFAULT, "OneiOS backlight: oneios-bl-mode=0: CoreBrightness keeps its own mode");
@@ -83,7 +83,7 @@ static BOOL oneiosUseSync(id self, SEL command, id display) {
 
 __attribute__((constructor)) static void oneiosBacklightSync() {
     if (strcmp(getprogname(), "backboardd")) return;
-    char args[1024] = {};
+    char args[4096] = {}; // the whole boot-args (the S25 Ultra's are 1113 bytes, zm50)
     size_t size = sizeof(args) - 1;
     if (!sysctlbyname("kern.bootargs", args, &size, nullptr, 0) && strstr(args, "oneios-bl-sync=1")) {
         os_log(OS_LOG_DEFAULT, "OneiOS backlight: oneios-bl-sync=1: CoreBrightness keeps frame-synchronous brightness");

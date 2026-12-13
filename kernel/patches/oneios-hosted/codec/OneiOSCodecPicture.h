@@ -44,13 +44,16 @@ static inline void oneios_row_copy(uint8_t *line, uint32_t to, const uint8_t *ro
 // The part (origin_x, origin_y: even; area_width x area_height) of a two-plane 4:2:0 surface of `from`-byte samples into
 // `to`, a tightly packed picture of `to`-byte samples: w x h luma then w x h/2 interleaved chroma (w even; rows of w * to
 // bytes). Plane widths count samples (plane 1's chroma pairs), bytes_per_row bytes. 0 when the part does not start
-// inside the surface.
+// inside the surface. A one-plane surface (plane 1 all zero: the gain map's 'L008', 2026-12-11) gives its luma alone, and
+// the picture's chroma is the neutral value (128; 0x8000 in 16 bits, P010's 512): a monochrome picture.
 static inline int oneios_yuv_copy_area(uint8_t *to, uint32_t to_bytes, uint32_t w, uint32_t h, const uint8_t *surface,
                                        uint32_t from_bytes, const struct oneios_nv12_plane plane[2], uint32_t origin_x,
                                        uint32_t origin_y, uint32_t area_width, uint32_t area_height) {
     if ((to_bytes != ONEIOS_SAMPLE8 && to_bytes != ONEIOS_SAMPLE16) || (from_bytes != ONEIOS_SAMPLE8 && from_bytes != ONEIOS_SAMPLE16))
         return 0;
-    if (origin_x >= plane[0].width || origin_y >= plane[0].height || origin_y / 2 >= plane[1].height || w < 2 || h < 2) return 0;
+    const int mono = !plane[1].offset && !plane[1].width && !plane[1].height && !plane[1].bytes_per_row;
+    if (origin_x >= plane[0].width || origin_y >= plane[0].height || (!mono && origin_y / 2 >= plane[1].height) || w < 2 || h < 2)
+        return 0;
     uint64_t luma_width = plane[0].width - origin_x, luma_height = plane[0].height - origin_y;
     const uint64_t luma_row = plane[0].bytes_per_row / from_bytes;   // samples
     if (luma_row <= origin_x) return 0;
@@ -58,14 +61,19 @@ static inline int oneios_yuv_copy_area(uint8_t *to, uint32_t to_bytes, uint32_t 
     if (luma_width > area_width) luma_width = area_width;
     if (luma_height > area_height) luma_height = area_height;
     if (luma_width > w) luma_width = w;
-    const uint64_t row_samples = plane[1].bytes_per_row / from_bytes;
-    const uint64_t chroma_row = plane[1].width * 2 < row_samples ? plane[1].width * 2 : row_samples;   // samples, U and V
-    if (chroma_row <= origin_x) return 0;
-    uint64_t chroma_width = (chroma_row - origin_x) & ~(uint64_t)1, chroma_height = plane[1].height - origin_y / 2;
-    if (chroma_width > ((luma_width + 1) & ~(uint64_t)1)) chroma_width = (luma_width + 1) & ~(uint64_t)1;
-    if (chroma_width > (w & ~1u)) chroma_width = w & ~1u;
-    if (chroma_height > (luma_height + 1) / 2) chroma_height = (luma_height + 1) / 2;
-    if (!luma_width || !luma_height || !chroma_width || !chroma_height) return 0;
+    uint64_t chroma_width = 0, chroma_height = 0;
+    if (!mono) {
+        const uint64_t row_samples = plane[1].bytes_per_row / from_bytes;
+        const uint64_t chroma_row = plane[1].width * 2 < row_samples ? plane[1].width * 2 : row_samples;   // samples, U and V
+        if (chroma_row <= origin_x) return 0;
+        chroma_width = (chroma_row - origin_x) & ~(uint64_t)1;
+        chroma_height = plane[1].height - origin_y / 2;
+        if (chroma_width > ((luma_width + 1) & ~(uint64_t)1)) chroma_width = (luma_width + 1) & ~(uint64_t)1;
+        if (chroma_width > (w & ~1u)) chroma_width = w & ~1u;
+        if (chroma_height > (luma_height + 1) / 2) chroma_height = (luma_height + 1) / 2;
+        if (!chroma_width || !chroma_height) return 0;
+    }
+    if (!luma_width || !luma_height) return 0;
     for (uint32_t y = 0; y < h; ++y) {
         const uint64_t from = origin_y + (y < luma_height ? y : luma_height - 1);
         const uint8_t *row = surface + plane[0].offset + from * plane[0].bytes_per_row + (uint64_t)origin_x * from_bytes;
@@ -75,6 +83,10 @@ static inline int oneios_yuv_copy_area(uint8_t *to, uint32_t to_bytes, uint32_t 
         for (uint64_t x = luma_width; x < w; ++x) oneios_sample_put(line, to_bytes, x, last);
     }
     uint8_t *chroma = to + (uint64_t)w * h * to_bytes;
+    if (mono) {
+        for (uint64_t i = 0; i < (uint64_t)w * (h / 2); ++i) oneios_sample_put(chroma, to_bytes, i, 0x8000u);
+        return 1;
+    }
     for (uint32_t y = 0; y < h / 2; ++y) {
         const uint64_t from = origin_y / 2 + (y < chroma_height ? y : chroma_height - 1);
         const uint8_t *row = surface + plane[1].offset + from * plane[1].bytes_per_row + (uint64_t)origin_x * from_bytes;

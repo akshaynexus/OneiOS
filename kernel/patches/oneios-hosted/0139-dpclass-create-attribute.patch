@@ -1,0 +1,113 @@
+# A protection class asked at creation on the unencrypted Data volume (2026-12-12): open_dprotected_np,
+# guarded_open_dprotected_np and openat_dprotected_np with O_CREAT pass a class that APFS refuses on a volume without
+# content protection ("apfs_is_valid_class: ... rejecting class open (class 2) because we're not content protected",
+# 46 in zm184, 309 in zm186); the open fails and libsqlite3 sees -1 with errno 0. With 0129's MNT_CPROTECT visibility
+# (oneios-container-fix=1) libsqlite3 asks a class for every temporary file, so assetsd could not open
+# /var/mobile/tmp/com.apple.assetsd//etilqs_* ("Undefined error: 0"), aborted in its Core Data rebuild (SIGTRAP) every
+# 32-67 s and dropped the Camera movies ingested in between (zm186). vn_open_auth now takes the class out of what
+# APFS is asked to create when 0127's oneios_data_volume_unencrypted() holds and keeps it on the new file as 0022's
+# attribute (VNOP_SETATTR's emulation), so F_GETPROTECTIONCLASS reads it back. One line at the first kept class:
+# `oneios-dpclass: a new file's class N kept as an attribute on the unencrypted Data volume (first: NAME[PID])`.
+# oneios-dpclass-create=0 (checked first) hands the class to APFS as before. README.md, "0139".
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -111,6 +111,75 @@
+ #include <IOKit/IOBSD.h>
+ #include <libkern/section_keywords.h>
+ 
++#if XNU_HOSTED
++#include <pexpert/pexpert.h>
++
++/*
++ * OneiOS hosted (0139): a protection class asked at creation (open_dprotected_np, guarded_open_dprotected_np,
++ * openat_dprotected_np with O_CREAT) on the unencrypted APFS Data volume. APFS refuses it there
++ * ("apfs_is_valid_class: ... rejecting class open (class 2) because we're not content protected") and the open
++ * fails; libsqlite3 sees -1 with errno 0 ("Failed to open '/var/mobile/tmp/<id>//etilqs_...' ... (Undefined
++ * error: 0)") once the volume shows MNT_CPROTECT (0129, oneios-container-fix=1), and assetsd dies in its Core Data
++ * rebuild. The class is taken out of what APFS is asked to create and kept on the new file as 0022's attribute
++ * (the class F_GETPROTECTIONCLASS then reads back). oneios-dpclass-create=0 (checked first) hands it to APFS as
++ * before.
++ */
++#define ONEIOS_DPCLASS_MAX 7
++
++static int
++oneios_dpclass_create_enabled(void)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		uint32_t value = 1;
++		(void)PE_parse_boot_argn("oneios-dpclass-create", &value, sizeof(value));
++		enabled = (value != 0);
++	}
++	return enabled;
++}
++
++/* True (and the class taken out of vap) when the class must not reach APFS. */
++static bool
++oneios_dpclass_take(vnode_t dvp, struct vnode_attr *vap, uint32_t *classp)
++{
++	if (!oneios_dpclass_create_enabled() || vap == NULL || !VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
++		return false;
++	}
++	uint32_t class = (uint32_t)vap->va_dataprotect_class;
++	if (class == 0 || class > ONEIOS_DPCLASS_MAX || !oneios_data_volume_unencrypted(dvp)) {
++		return false;
++	}
++	*classp = class;
++	VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	return true;
++}
++
++static uint32_t oneios_dpclass_kept;
++static uint32_t oneios_dpclass_failed;
++
++/* The class on the new file, through VNOP_SETATTR's 0022 emulation (an extended attribute; nothing is encrypted). */
++static void
++oneios_dpclass_keep(vnode_t vp, uint32_t class, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_dataprotect_class, class);
++	int error = vnode_setattr(vp, &va, ctx);
++	char name[MAXCOMLEN + 1];
++	if (error == 0) {
++		if (os_atomic_inc_orig(&oneios_dpclass_kept, relaxed) == 0) {
++			proc_selfname(name, sizeof(name));
++			printf("oneios-dpclass: a new file's class %u kept as an attribute on the unencrypted Data volume "
++			    "(first: %s[%d]); oneios-dpclass-create=0 hands it to APFS\n", class, name, proc_selfpid());
++		}
++	} else if (os_atomic_inc_orig(&oneios_dpclass_failed, relaxed) < 8) {
++		proc_selfname(name, sizeof(name));
++		printf("oneios-dpclass: class %u not kept on a new file of %s[%d]: errno %d (it reads as class D)\n",
++		    class, name, proc_selfpid(), error);
++	}
++}
++#endif /* XNU_HOSTED */
++
+ static int vn_closefile(struct fileglob *fp, vfs_context_t ctx);
+ static int vn_ioctl(struct fileproc *fp, u_long com, caddr_t data,
+     vfs_context_t ctx);
+@@ -506,10 +575,23 @@
+ 				ndp->ni_cnd.cn_flags &= ~CN_RAW_ENCRYPTED;
+ 			}
+ #endif /* XNU_HOSTED */
++#if XNU_HOSTED
++			uint32_t oneios_dpclass = 0;
++			bool oneios_dpclass_moved = oneios_dpclass_take(dvp, vap, &oneios_dpclass);
++#endif /* XNU_HOSTED */
+ 			error = vn_open_auth_do_create(ndp, vap, fmode, &did_create, &did_open, ctx);
+ 
+ 			dvp = ndp->ni_dvp;
+ 			vp = ndp->ni_vp;
++#if XNU_HOSTED
++			if (oneios_dpclass_moved) {
++				/* Back in vap for a retry (EKEEPLOOKING, a create race); on a new file, 0022's attribute. */
++				VATTR_SET(vap, va_dataprotect_class, oneios_dpclass);
++				if (error == 0 && did_create && vp != NULLVP) {
++					oneios_dpclass_keep(vp, oneios_dpclass, ctx);
++				}
++			}
++#endif /* XNU_HOSTED */
+ 
+ 			/* Detected a node that the filesystem couldn't handle */
+ 			if (error == EKEEPLOOKING) {

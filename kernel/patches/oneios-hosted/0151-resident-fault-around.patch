@@ -1,0 +1,363 @@
+diff --git a/osfmk/arm64/hosted/hosted_resident_around.h b/osfmk/arm64/hosted/hosted_resident_around.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/hosted/hosted_resident_around.h
+@@ -0,0 +1,82 @@
++/*
++ * OneiOS hosted 0151 (oneios-resident-fault-around=N, default 0): window bounds, direction choice, and
++ * protection/copy eligibility shared by vm_fault.c and kernel/tests/resident-fault-around.c.
++ *
++ * Standalone (stdint.h and stdbool.h only), so kernel/tests/host.sh builds and tests it against the host C compiler.
++ */
++#ifndef _ARM64_HOSTED_RESIDENT_AROUND_H_
++#define _ARM64_HOSTED_RESIDENT_AROUND_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define HOSTED_RESIDENT_AROUND_MAX 32u
++
++static inline uint32_t
++hosted_resident_around_cap(uint32_t asked)
++{
++	return asked > HOSTED_RESIDENT_AROUND_MAX ? HOSTED_RESIDENT_AROUND_MAX : asked;
++}
++
++/*
++ * Grow downward when the page immediately above is already mapped and the page immediately below is unmapped in the
++ * pmap yet resident in the object (bottom-up IOSurface / bitmap scans, as in 0147e).
++ */
++static inline bool
++hosted_resident_around_use_down(uint64_t self, uint64_t start, uint64_t end, uint64_t page_size,
++    bool above_mapped, bool below_mapped, bool below_resident)
++{
++	if (page_size == 0 || start > self || self >= end) {
++		return false;
++	}
++	if (self - start < page_size || end - self <= page_size) {
++		return false;
++	}
++	return above_mapped && !below_mapped && below_resident;
++}
++
++/* Candidate address at `step` pages (1..=cap) forward or backward from `self`, strictly inside `[start, end)`. */
++static inline bool
++hosted_resident_around_step_va(uint64_t self, uint32_t step, bool down, uint64_t start, uint64_t end,
++    uint64_t page_size, uint64_t *out)
++{
++	if (step == 0 || page_size == 0 || start > self || self >= end) {
++		return false;
++	}
++	uint64_t delta = (uint64_t)step * page_size;
++	if (delta / page_size != (uint64_t)step) {
++		return false;
++	}
++	if (down) {
++		if (self - start < delta) {
++			return false;
++		}
++		*out = self - delta;
++		return true;
++	}
++	if (end - self <= delta) {
++		return false;
++	}
++	*out = self + delta;
++	return true;
++}
++
++/*
++ * Protection and copy-object gate shared with vm_fault_internal's fi_hosted_resident_only check:
++ * - file-only (anon == false, 0143/0146): read-only faults only (copy-delay copies stay read-only);
++ * - anonymous/IOSurface resident-around (anon == true, 0151): read faults always allowed (mapped read-only if a copy
++ *   exists); write faults allowed only when the entry permits write and the object has no copy object (never COW).
++ */
++static inline bool
++hosted_resident_around_prot_ok(bool anon, bool want_read, bool want_write, bool entry_write, bool has_copy)
++{
++	if (!want_read) {
++		return false;
++	}
++	if (!anon) {
++		return !want_write;
++	}
++	return !want_write || (entry_write && !has_copy);
++}
++
++#endif /* _ARM64_HOSTED_RESIDENT_AROUND_H_ */
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1087,6 +1087,7 @@
+ extern void hosted_unnest_refill_perf(uint64_t out[4]);           /* 0144, vm_fault.c */
+ extern void hosted_vm_fault_around_refusals(uint64_t out[7]);     /* 0146, vm_fault.c */
+ extern void hosted_zero_fill_around_perf(uint64_t out[17]);        /* 0147, vm_fault.c */
++extern void hosted_resident_fault_around_perf(uint64_t out[13]);  /* 0151, vm_fault.c */
+ struct hosted_copyio_stats {                    /* hosted_copyio.c's, the same layout */
+ 	uint64_t copies, faults, unresolved;
+ };
+@@ -1585,6 +1586,25 @@
+ 			extern void hosted_iouc_cost_report(void);
+ 			hosted_iouc_cost_report();
+ 		}
++		{
++			/* 0151: oneios-resident-fault-around, anonymous/IOSurface resident neighbour pre-maps (vm_fault.c) */
++			static uint64_t rfa_last[12];
++			uint64_t rfa[13];
++			hosted_resident_fault_around_perf(rfa);
++			if (rfa[12] != 0) {
++				uint64_t d[12];
++				for (unsigned i = 0; i < 12; i++) {
++					d[i] = rfa[i] - rfa_last[i];
++				}
++				printf("oneios-perf:   0151: resident fault-around (oneios-resident-fault-around=%llu): windows %llu "
++				    "(down %llu, empty %llu), pages tried %llu, mapped %llu; refused: lock %llu, map %llu, "
++				    "entry %llu, object %llu, shadowed %llu, copy %llu, purgeable %llu\n", rfa[12], d[0], d[1],
++				    d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]);
++			}
++			for (unsigned i = 0; i < 12; i++) {
++				rfa_last[i] = rfa[i];
++			}
++		}
+ 		/* 0075: the fills' time is their own (a fill whose thread was switched out is counted here, not timed); the kernel's
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -73,6 +73,9 @@
+ /* OneiOS hosted 0147 (vm_fault.c): oneios-zero-fill-around, the next pages of a private anonymous entry zero filled */
+ extern uint32_t hosted_zero_fill_around_pages;
+ extern void hosted_zero_fill_around(vm_map_t map, vm_map_offset_t vaddr, vm_prot_t fault_type);
++/* OneiOS hosted 0151 (vm_fault.c): oneios-resident-fault-around, resident neighbours of an internal/IOSurface object */
++extern uint32_t hosted_resident_fault_around_pages;
++extern void hosted_resident_fault_around(vm_map_t map, vm_map_offset_t vaddr, vm_prot_t fault_type);
+ #endif /* XNU_HOSTED */
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map_xnu.h>
+@@ -1998,6 +2001,10 @@
+ 				if (__improbable(hosted_zero_fill_around_pages != 0) && result == KERN_SUCCESS) {
+ 					hosted_zero_fill_around(map, vm_fault_addr, fault_type);
+ 				}
++				/* 0151: the gate first; then resident neighbours in an anonymous/IOSurface object, read or non-COW write */
++				if (__improbable(hosted_resident_fault_around_pages != 0) && result == KERN_SUCCESS) {
++					hosted_resident_fault_around(map, vm_fault_addr, fault_type);
++				}
+ #endif /* XNU_HOSTED */
+ 			}
+ 		}
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4696,6 +4696,174 @@
+ 	out[15] = hosted_zero_fill_around_pages;
+ 	out[16] = os_atomic_load(&hosted_zfa_down, relaxed);
+ }
++
++#include <arm64/hosted/hosted_resident_around.h>   /* 0151 */
++
++/*
++ * OneiOS hosted 0151: oneios-resident-fault-around=N (default 0, off; capped at HOSTED_RESIDENT_AROUND_MAX = 32).
++ * 0146 skips all object->internal objects assuming anonymous memory has no resident neighbours, and 0147 stops at the
++ * first resident page. On the phone (pread1 I2: 89,268 resident vm_faults in 30 s, led by VM_MEMORY_IOSURFACE tag 88
++ * at 45,601, tag 0 at 26,184, MALLOC_SMALL tag 2 at 9,273; keep2 H4/G3: SpringBoard 42.7k, backboardd 32.5k, Photos
++ * 17.8k, Maps 14.2k) multi-megabyte IOSurface and shared anonymous mappings already have resident pages in an
++ * object->internal object, yet each 16 KiB page faults individually.
++ *
++ * After a resolved user fault in an internal object, pre-scan up to N adjacent pages within the same vm_map_entry
++ * under one non-blocking shared range lock and one shared vm_object_lock_shared; collect only unmapped, clean,
++ * already-resident pages, and map them via vm_fault_internal with fi_no_sleep + fi_hosted_resident_only +
++ * fi_hosted_resident_anon. Never allocates pages (zero footprint growth), never decompresses, never sleeps, never
++ * triggers COW (write faults require !needs_copy and vo_copy == NULL), and never crosses vm_map_entry boundaries.
++ */
++TUNABLE(uint32_t, hosted_resident_fault_around_pages, "oneios-resident-fault-around", 0);
++enum {
++	HRA_LOCK,       /* shared range lock busy (never waited for) */
++	HRA_MAP,        /* submap, hole, or entry not in this map */
++	HRA_ENTRY,      /* wired, needs_copy, JIT, TPRO, superpage, or insufficient protection */
++	HRA_OBJECT,     /* NULL, not internal, not alive, terminating, phys_contiguous, or blocked_access */
++	HRA_SHADOW,     /* shadowed object (leave COW/shadow lookup to task's own fault) */
++	HRA_COPY,       /* write fault on an object with vo_copy != NULL (never trigger COW) */
++	HRA_PURGEABLE,  /* volatile or empty purgeable object */
++	HRA_NR
++};
++static uint64_t hosted_rfa_windows, hosted_rfa_down, hosted_rfa_empty, hosted_rfa_tried, hosted_rfa_mapped;
++static uint64_t hosted_rfa_refused[HRA_NR];
++
++static inline bool
++hosted_resident_page_clean(vm_object_t o, vm_page_t hm, vm_prot_t entry_prot)
++{
++	return hm != VM_PAGE_NULL && !hm->vmp_busy && !hm->vmp_unusual && !hm->vmp_laundry && !hm->vmp_cleaning &&
++	    !vm_page_is_guard(hm) && !vm_page_is_private(hm) && hm->vmp_q_state != VM_PAGE_ON_PAGEOUT_Q &&
++	    hm->vmp_cs_tainted == VMP_CS_ALL_FALSE && hm->vmp_cs_nx == VMP_CS_ALL_FALSE &&
++	    (!o->code_signed || hm->vmp_cs_validated == VMP_CS_ALL_TRUE) &&
++	    (!(entry_prot & VM_PROT_EXECUTE) || hm->vmp_cs_validated == VMP_CS_ALL_TRUE);
++}
++
++void hosted_resident_fault_around(vm_map_t map, vm_map_offset_t vaddr, vm_prot_t fault_type);
++void
++hosted_resident_fault_around(vm_map_t map, vm_map_offset_t vaddr, vm_prot_t fault_type)
++{
++	uint32_t k = hosted_resident_around_cap(hosted_resident_fault_around_pages);
++	if (k == 0 || map == VM_MAP_NULL || map == kernel_map || VM_MAP_PAGE_SIZE(map) != PAGE_SIZE) {
++		return;
++	}
++	const bool want_write = (fault_type & VM_PROT_WRITE) != 0;
++	VM_MAP_LOCK_CTX_DECLARE(ctx);
++	vm_map_t lmap = map;
++	pmap_t pmap = vm_map_pmap(map);
++	vm_map_offset_t self = vm_map_trunc_page(vaddr, PAGE_MASK);
++	vm_map_offset_t va[HOSTED_RESIDENT_AROUND_MAX];
++	uint32_t n = 0;
++	kern_return_t kr = KERN_SUCCESS;
++	int why = -1;
++	bool down = false;
++
++	/* Never-waiting shared range lock on the faulted page (0147c: inspect the map via ctx, not lmap). */
++	if (vm_map_range_sh_lock(ctx, &lmap, self, self + PAGE_SIZE,
++	    VMRL_SH_STREAM | VMRL_SH_TRY_LOCK_ENTRY | VMRL_SH_NO_DESCEND_TRANSPARENT) != KERN_SUCCESS) {
++		os_atomic_inc(&hosted_rfa_refused[HRA_LOCK], relaxed);
++		return;
++	}
++	vm_map_entry_t e = vm_map_range_stream_next_with_error(ctx, &kr);
++	vm_object_t o = VM_OBJECT_NULL;
++	if (kr != KERN_SUCCESS) {
++		why = HRA_LOCK;
++	} else if (e == VM_MAP_ENTRY_NULL || vm_map_lock_ctx_get_map(ctx) != map || e->is_sub_map ||
++	    e->vme_start > self || self >= e->vme_end) {
++		why = HRA_MAP;
++	} else if (e->needs_copy || e->wired_count != 0 || e->user_wired_count != 0 || e->used_for_jit ||
++	    e->used_for_tpro || e->superpage_size || !(e->protection & VM_PROT_READ) ||
++	    (want_write && !(e->protection & VM_PROT_WRITE))) {
++		why = HRA_ENTRY;
++	} else if ((o = VME_OBJECT(e)) == VM_OBJECT_NULL || !o->internal || !o->alive || o->terminating ||
++	    o->phys_contiguous || o->blocked_access) {
++		why = HRA_OBJECT;
++	} else {
++		vm_object_lock_shared(o);
++		if (!o->alive || o->terminating || o->phys_contiguous || o->blocked_access) {
++			why = HRA_OBJECT;
++		} else if (o->shadow != VM_OBJECT_NULL) {
++			why = HRA_SHADOW;
++		} else if (o->purgable == VM_PURGABLE_VOLATILE || o->purgable == VM_PURGABLE_EMPTY) {
++			why = HRA_PURGEABLE;
++		} else if (!hosted_resident_around_prot_ok(true, true, want_write,
++		    (e->protection & VM_PROT_WRITE) != 0, o->vo_copy != VM_OBJECT_NULL)) {
++			why = HRA_COPY;
++		} else {
++			bool above_mapped = false, below_mapped = false, below_res = false;
++			if (self - e->vme_start >= PAGE_SIZE && e->vme_end - self > PAGE_SIZE) {
++				vm_map_offset_t up = self + PAGE_SIZE, below = self - PAGE_SIZE;
++				vm_object_offset_t boff = vm_object_trunc_page(VME_OFFSET(e) + (below - e->vme_start));
++				above_mapped = pmap_find_phys(pmap, up) != 0;
++				below_mapped = pmap_find_phys(pmap, below) != 0;
++				below_res = !below_mapped &&
++				    hosted_resident_page_clean(o, vm_page_lookup(o, boff), e->protection);
++			}
++			down = hosted_resident_around_use_down(self, e->vme_start, e->vme_end, PAGE_SIZE,
++			    above_mapped, below_mapped, below_res);
++			for (uint32_t i = 1; i <= k; i++) {
++				uint64_t next_va = 0;
++				if (!hosted_resident_around_step_va(self, i, down, e->vme_start, e->vme_end, PAGE_SIZE,
++				    &next_va)) {
++					break;
++				}
++				vm_map_offset_t v = (vm_map_offset_t)next_va;
++				if (pmap_find_phys(pmap, v) != 0) {
++					break;
++				}
++				vm_object_offset_t off = vm_object_trunc_page(VME_OFFSET(e) + (v - e->vme_start));
++				if (!hosted_resident_page_clean(o, vm_page_lookup(o, off), e->protection)) {
++					break;
++				}
++				va[n++] = v;
++			}
++		}
++		vm_object_unlock(o);
++	}
++	vm_map_range_sh_unlock(ctx, &lmap);
++	if (why >= 0) {
++		os_atomic_inc(&hosted_rfa_refused[why], relaxed);
++		return;
++	}
++	os_atomic_inc(&hosted_rfa_windows, relaxed);
++	if (down) {
++		os_atomic_inc(&hosted_rfa_down, relaxed);
++	}
++	if (n == 0) {
++		os_atomic_inc(&hosted_rfa_empty, relaxed);
++		return;
++	}
++
++	const vm_prot_t want_prot = want_write ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
++	uint64_t mapped = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		struct vm_object_fault_info fi = {
++			.interruptible = THREAD_UNINT,
++			.fi_no_sleep = TRUE,
++			.fi_hosted_resident_only = TRUE,
++			.fi_hosted_resident_anon = TRUE,
++		};
++		if (vm_fault_internal(map, va[i], want_prot, VM_KERN_MEMORY_NONE, NULL, 0, NULL, &fi, NULL) == KERN_SUCCESS) {
++			mapped++;
++		}
++	}
++	os_atomic_add(&hosted_rfa_tried, n, relaxed);
++	os_atomic_add(&hosted_rfa_mapped, mapped, relaxed);
++}
++
++/* hosted_user.c's 30 s oneios-perf report: [0] windows, [1] down, [2] empty, [3] tried, [4] mapped, [5..11] refused, [12] word */
++void hosted_resident_fault_around_perf(uint64_t out[13]);
++void
++hosted_resident_fault_around_perf(uint64_t out[13])
++{
++	out[0] = os_atomic_load(&hosted_rfa_windows, relaxed);
++	out[1] = os_atomic_load(&hosted_rfa_down, relaxed);
++	out[2] = os_atomic_load(&hosted_rfa_empty, relaxed);
++	out[3] = os_atomic_load(&hosted_rfa_tried, relaxed);
++	out[4] = os_atomic_load(&hosted_rfa_mapped, relaxed);
++	for (unsigned i = 0; i < HRA_NR; i++) {
++		out[5 + i] = os_atomic_load(&hosted_rfa_refused[i], relaxed);
++	}
++	out[12] = hosted_resident_fault_around_pages;
++}
+ #endif /* XNU_HOSTED */
+ 
+ static boolean_t
+@@ -5625,13 +5793,21 @@
+ 		 * read fault: mapped without write below, as the task's own read fault would be).
+ 		 */
+ 		vm_page_t hm = VM_PAGE_NULL;
++		const bool hosted_anon = fault_info->fi_hosted_resident_anon;
++		const bool hosted_prot_ok = hosted_resident_around_prot_ok(hosted_anon,
++		    (fault_type & VM_PROT_READ) != 0 && (fault_type & ~(VM_PROT_READ | VM_PROT_WRITE)) == 0,
++		    (fault_type & VM_PROT_WRITE) != 0, (prot & VM_PROT_WRITE) != 0,
++		    object->vo_copy != VM_OBJECT_NULL);
+ 		unsigned why = HVR_NR;
+-		if (wired || need_copy || fault_type != VM_PROT_READ || fault_info->fi_used_for_tpro ||
++		if (wired || need_copy || !hosted_prot_ok || fault_info->fi_used_for_tpro ||
+ 		    fault_info->fi_change_wiring || fault_page_size != PAGE_SIZE || fault_phys_offset != 0 ||
+ 		    object->phys_contiguous || object->blocked_access) {
+ 			why = HVR_SHAPE;
+-		} else if (object->internal) {
++		} else if (object->internal && !hosted_anon) {
+ 			why = HVR_ANON;
++		} else if (hosted_anon && (!object->internal || object->purgable == VM_PURGABLE_VOLATILE ||
++		    object->purgable == VM_PURGABLE_EMPTY)) {
++			why = HVR_ANON;
+ 		} else if (object->shadow != VM_OBJECT_NULL) {
+ 			why = HVR_SHADOW;
+ 		} else if ((hm = vm_page_lookup(object, vm_object_trunc_page(offset))) == VM_PAGE_NULL) {
+diff --git a/osfmk/vm/vm_object_xnu.h b/osfmk/vm/vm_object_xnu.h
+--- a/osfmk/vm/vm_object_xnu.h
++++ b/osfmk/vm/vm_object_xnu.h
+@@ -126,7 +126,8 @@
+ #if XNU_HOSTED
+ 	/* boolean_t */ fi_hosted_resident_only:1,       /* OneiOS hosted 0143: map only a plain resident page, else fail */
+ 	/* boolean_t */ fi_hosted_prefill:1,             /* OneiOS hosted 0147: a zero fill-around page: never wait for memory */
+-	    __vm_object_fault_info_unused_bits:17;
++	/* boolean_t */ fi_hosted_resident_anon:1,       /* OneiOS hosted 0151: resident fault-around for object->internal */
++	    __vm_object_fault_info_unused_bits:16;
+ #else
+ 	    __vm_object_fault_info_unused_bits:19;
+ #endif /* XNU_HOSTED */

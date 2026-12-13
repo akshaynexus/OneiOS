@@ -1,0 +1,275 @@
+# OneiOS hosted (0137): runtime dynamic TrustCache v2 loader + opt-in AMFI bootarg-state override.
+#
+# Part A (bsd/kern/kern_trustcache.c):
+#   - Enable allow_legacy_caches in trust_cache_runtime_init() when oneios-dynamic-trust != 0 (default 1)
+#     so trust_cache_rt->allowLegacyTC is set before SECURITY_READ_ONLY_LATE lockdown.
+#   - Add root-only SYSCTL_PROC kern.oneios_trust_load (CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED)
+#     accepting validated TrustCache v2 modules (up to 1 MiB, strictly increasing 20-byte cdhashes) and
+#     loading them into trust_cache_rt via amfi->TrustCache.loadModule(..., kTCTypeLegacy, ...).
+#   - In xnu_query_trust_cache(), when kTCQueryTypeStatic returns kTCReturnNotFound and dynamic modules
+#     have been loaded (with oneios-dynamic-trust != 0), fall back to kTCQueryTypeLoadable under the same
+#     shared lock so amfi-only-platform-code=1 lookups also see dynamically trusted user app binaries.
+#
+# Part B (security/mac_base.c):
+#   - Add opt-in boot-arg/sysctl kern.oneios_amfi_bootarg_state (TUNABLE_WRITEABLE, default 0 so S24 Ultra
+#     defaults are untouched; root-only writable without CTLFLAG_ANYBODY).
+#   - In __mac_syscall(), gated on oneios_amfi_bootarg_state != 0 FIRST (before strcmp/copyin/copyout),
+#     OR the override bits into the uint64_t output of __mac_syscall("AMFI", 0x60, &state) after MAC
+#     permission checks and policy dispatch.
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -47,6 +47,11 @@
+ #include <IOKit/IOBSD.h>
+ #include <img4/firmware.h>
+ #include <TrustCache/API.h>
++#if XNU_HOSTED
++#include <kern/startup.h>
++#include <sys/errno.h>
++#include <sys/kauth.h>
++#endif
+ 
+ static bool boot_os_tc_loaded = false;
+ static bool boot_app_tc_loaded = false;
+@@ -567,6 +572,66 @@ static struct {
+ } trust_cache_mut_rt_reserved;
+ SECURITY_READ_ONLY_LATE(TrustCacheMutableRuntime_t*) trust_cache_mut_rt = &trust_cache_mut_rt_reserved.runtime;
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0137): root-only dynamic TrustCache v2 module loader (kern.oneios_trust_load).
++ * Default on (oneios-dynamic-trust=0 disables allowLegacyTC, the sysctl, and the static->loadable fallback).
++ */
++#define ONEIOS_TRUST_MODULE_HEADER_BYTES 24u
++#define ONEIOS_TRUST_MODULE_ENTRY_BYTES  24u
++#define ONEIOS_TRUST_MODULE_HASH_BYTES   20u
++#define ONEIOS_TRUST_MODULE_MAX_BYTES    (1024u * 1024u)
++#define ONEIOS_TRUST_MODULE_MAX_ENTRIES  40000u
++
++static TUNABLE(int, oneios_dynamic_trust, "oneios-dynamic-trust", 1);
++static uint32_t oneios_dynamic_trust_modules = 0;
++
++/* oneios_trust_module_valid_begin */
++static uint32_t
++oneios_trust_read_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] |
++	       ((uint32_t)p[1] << 8) |
++	       ((uint32_t)p[2] << 16) |
++	       ((uint32_t)p[3] << 24);
++}
++
++static bool
++oneios_trust_module_valid(const uint8_t *buf, size_t len, uint32_t *entries_out)
++{
++	if (buf == NULL || len < ONEIOS_TRUST_MODULE_HEADER_BYTES || len > ONEIOS_TRUST_MODULE_MAX_BYTES) {
++		return false;
++	}
++	uint32_t version = oneios_trust_read_le32(buf);
++	if (version != 2u) {
++		return false;
++	}
++	/* Bytes 4..20 carry the 16-byte TrustCache UUID. */
++	uint32_t num_entries = oneios_trust_read_le32(buf + 20u);
++	if (num_entries == 0u || num_entries > ONEIOS_TRUST_MODULE_MAX_ENTRIES) {
++		return false;
++	}
++	size_t expected_len = (size_t)ONEIOS_TRUST_MODULE_HEADER_BYTES +
++	    (size_t)num_entries * (size_t)ONEIOS_TRUST_MODULE_ENTRY_BYTES;
++	if (expected_len != len) {
++		return false;
++	}
++	for (uint32_t i = 1u; i < num_entries; i++) {
++		const uint8_t *prev = buf + ONEIOS_TRUST_MODULE_HEADER_BYTES +
++		    (size_t)(i - 1u) * ONEIOS_TRUST_MODULE_ENTRY_BYTES;
++		const uint8_t *cur = prev + ONEIOS_TRUST_MODULE_ENTRY_BYTES;
++		if (memcmp(prev, cur, ONEIOS_TRUST_MODULE_HASH_BYTES) >= 0) {
++			return false;
++		}
++	}
++	if (entries_out != NULL) {
++		*entries_out = num_entries;
++	}
++	return true;
++}
++/* oneios_trust_module_valid_end */
++#endif /* XNU_HOSTED */
++
+ void
+ trust_cache_runtime_init(void)
+ {
+@@ -586,6 +651,12 @@ trust_cache_runtime_init(void)
+ #ifdef XNU_PLATFORM_BridgeOS
+ 	allow_legacy_caches = true;
+ #endif
++
++#if XNU_HOSTED
++	if (oneios_dynamic_trust != 0) {
++		allow_legacy_caches = true;
++	}
++#endif
+ 
+ 	/* Image4 interface needs to be available */
+ 	if (img4if == NULL) {
+@@ -611,6 +682,83 @@ trust_cache_runtime_init(void)
+ 	lck_rw_init(&trust_cache_rt_lock, &trust_cache_lck_grp, 0);
+ }
+ 
++#if XNU_HOSTED
++static int
++sysctl_oneios_trust_load SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (oneios_dynamic_trust == 0) {
++		return EPERM;
++	}
++	if (kauth_cred_getuid(kauth_cred_get()) != 0) {
++		return EPERM;
++	}
++	if (amfi == NULL || amfi->TrustCache.loadModule == NULL) {
++		return ENOTSUP;
++	}
++	if (req->newptr == USER_ADDR_NULL ||
++	    req->newlen < ONEIOS_TRUST_MODULE_HEADER_BYTES ||
++	    req->newlen > ONEIOS_TRUST_MODULE_MAX_BYTES) {
++		return EINVAL;
++	}
++
++	size_t len = req->newlen;
++	uint8_t *module = (uint8_t *)kalloc_data(len, Z_WAITOK);
++	if (module == NULL) {
++		return ENOMEM;
++	}
++
++	int error = SYSCTL_IN(req, module, len);
++	if (error != 0) {
++		kfree_data(module, len);
++		return error;
++	}
++
++	uint32_t entries = 0;
++	if (!oneios_trust_module_valid(module, len, &entries)) {
++		kfree_data(module, len);
++		return EINVAL;
++	}
++
++	TrustCache_t *trust_cache = kalloc_type(TrustCache_t, Z_WAITOK_ZERO);
++	if (trust_cache == NULL) {
++		kfree_data(module, len);
++		return ENOMEM;
++	}
++
++	lck_rw_lock_exclusive(&trust_cache_rt_lock);
++	TCReturn_t tc_ret = amfi->TrustCache.loadModule(
++		trust_cache_rt,
++		kTCTypeLegacy,
++		trust_cache,
++		(const uintptr_t)module, len);
++	lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++
++	if (tc_ret.error == kTCReturnSuccess) {
++		uint32_t total = os_atomic_inc(&oneios_dynamic_trust_modules, release);
++		printf("oneios-trust: loaded dynamic module (%u entries, total %u)\n",
++		    entries, total);
++		return 0;
++	}
++
++	kfree_data(module, len);
++	kfree_type(TrustCache_t, trust_cache);
++
++	if (tc_ret.error == kTCReturnDuplicate) {
++		return 0;
++	}
++
++	printf("oneios-trust: loadModule rejected dynamic module (TCReturn: 0x%02X | 0x%02X | %u)\n",
++	    tc_ret.component, tc_ret.error, tc_ret.uniqueError);
++	return EINVAL;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, oneios_trust_load,
++	CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
++	0, 0, sysctl_oneios_trust_load, "",
++	"OneiOS dynamic TrustCache v2 module loader");
++#endif /* XNU_HOSTED */
++
+ static kern_return_t
+ xnu_unload_trust_cache(__unused uuid_t uuid)
+ {
+@@ -758,6 +906,19 @@ xnu_query_trust_cache(
+ 		query_type,
+ 		cdhash,
+ 		query_token);
++
++#if XNU_HOSTED
++	if (oneios_dynamic_trust != 0 &&
++	    query_type == kTCQueryTypeStatic &&
++	    tc_ret.error == kTCReturnNotFound &&
++	    os_atomic_load(&oneios_dynamic_trust_modules, acquire) > 0) {
++		tc_ret = amfi->TrustCache.query(
++			trust_cache_rt,
++			kTCQueryTypeLoadable,
++			cdhash,
++			query_token);
++	}
++#endif
+ 
+ 	/* Unlock the runtime */
+ 	lck_rw_unlock_shared(&trust_cache_rt_lock);
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -98,6 +98,7 @@
+ #include <kern/task.h>
+ #if XNU_HOSTED
+ #include <os/atomic_private.h>
++#include <kern/startup.h>
+ #include <pexpert/pexpert.h>
+ #endif
+ 
+@@ -1582,6 +1583,16 @@ oneios_log_mac_syscall_enotsup(proc_t p, const char *target, int call,
+ 	    call,
+ 	    stage != NULL ? stage : "?");
+ }
++
++/*
++ * 0137: Opt-in AMFI bootarg-state (__mac_syscall("AMFI", 0x60, &state)) override bits.
++ * Default 0 preserves S24 Ultra behavior. Writable only by root via kern.oneios_amfi_bootarg_state
++ * (no CTLFLAG_ANYBODY); TUNABLE_WRITEABLE keeps storage out of SECURITY_READ_ONLY_LATE.
++ */
++static TUNABLE_WRITEABLE(uint32_t, oneios_amfi_bootarg_state, "oneios-amfi-bootarg-state", 0);
++SYSCTL_UINT(_kern, OID_AUTO, oneios_amfi_bootarg_state,
++    CTLFLAG_RW | CTLFLAG_LOCKED, &oneios_amfi_bootarg_state, 0,
++    "OneiOS AMFI bootarg-state override bits");
+ #endif /* XNU_HOSTED */
+ 
+ /*
+@@ -1668,6 +1679,29 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 
+ done:
+ #if XNU_HOSTED
++	{
++		uint32_t amfi_bits = os_atomic_load(&oneios_amfi_bootarg_state, relaxed);
++		if (amfi_bits != 0 &&
++		    uap->call == 0x60 &&
++		    uap->arg != USER_ADDR_NULL &&
++		    strcmp(oneios_stage, "check") != 0 &&
++		    strcmp(target, "AMFI") == 0) {
++			uint64_t state = 0;
++			int copy_err = 0;
++			if (error == 0) {
++				copy_err = copyin(uap->arg, &state, sizeof(state));
++			}
++			if (copy_err == 0) {
++				state |= (uint64_t)amfi_bits;
++				copy_err = copyout(&state, uap->arg, sizeof(state));
++				if (copy_err == 0) {
++					error = 0;
++				} else {
++					error = copy_err;
++				}
++			}
++		}
++	}
+ 	if (error == ENOTSUP) {
+ 		oneios_log_mac_syscall_enotsup(p, target, uap->call, oneios_stage, error);
+ 	}

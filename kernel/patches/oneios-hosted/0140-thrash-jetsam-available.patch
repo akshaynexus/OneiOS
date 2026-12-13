@@ -1,0 +1,47 @@
+diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_policy.c
+index 486a682..786f3c7 100644
+--- a/bsd/kern/kern_memorystatus_policy.c
++++ b/bsd/kern/kern_memorystatus_policy.c
+@@ -73,6 +73,24 @@ extern bool     memstat_reaper_is_currently_sweeping;
+ 
+ extern vm_pressure_level_t memorystatus_vm_pressure_level;
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0140, fix-thrash-jetsam, 2026-12-13): compressor thrashing is a reason to kill only while memory is
++ * short. vm_compressor_is_thrashing() says yes when more than 5000 pages a second come back out of the compressor (50
++ * per 10 ms) and 95% of them were compressed recently. A camera or a recording app on the hosted kernel does that with
++ * gigabytes available: ig2 (S25 Ultra, Instagram's story camera) killed keybagd for "vm-compressor-thrashing" with
++ * memorystatus_available at 2254-2700 MiB (idle threshold 546 MiB) and the compressor at 413 MiB of 6068, and the kill
++ * gave nothing back (keybagd: 1 MiB). Here the thrashing counts as unhealthy only while the available pages are under
++ * the idle threshold (memstat_evaluate_page_shortage's below_idle), where a kill returns memory that is wanted. When it
++ * is not acted on, the detector restarts its sample as after a kill (vm_thrashing_jetsam_done), so it re-arms instead
++ * of waiting for a kill that does not come. A compressor low on space or exhausted still kills as before. One line at
++ * the first thrashing not acted on and at every 100th. oneios-thrash-jetsam=1: the stock rule (thrashing alone kills).
++ */
++static TUNABLE(uint32_t, oneios_thrash_jetsam, "oneios-thrash-jetsam", 0);
++static uint32_t _Atomic oneios_thrash_ignored = 0;
++extern void vm_thrashing_jetsam_done(void);
++#endif /* XNU_HOSTED */
++
+ static void
+ memstat_evaluate_health_conditions(memorystatus_system_health_t status)
+ {
+@@ -89,6 +107,17 @@ memstat_evaluate_health_conditions(memorystatus_system_health_t status)
+ 		&status->msh_available_pages_below_critical,
+ 		&status->msh_available_pages_below_reaper);
+ 	status->msh_compressor_is_thrashing = !memorystatus_swap_all_apps && vm_compressor_is_thrashing();
++#if XNU_HOSTED
++	if (status->msh_compressor_is_thrashing && !oneios_thrash_jetsam && !status->msh_available_pages_below_idle) {
++		status->msh_compressor_is_thrashing = false;
++		vm_thrashing_jetsam_done();   /* the detector restarts its sample, as after a kill */
++		uint32_t n = os_atomic_inc(&oneios_thrash_ignored, relaxed);
++		if (n == 1 || n % 100 == 0) {
++			printf("oneios-mem: compressor thrashing with memory available: not a kill (%u so far; 0140, "
++			    "oneios-thrash-jetsam=1: the stock rule)\n", n);
++		}
++	}
++#endif /* XNU_HOSTED */
+ #if CONFIG_PHANTOM_CACHE
+ 	status->msh_phantom_cache_pressure = os_atomic_load(&memorystatus_phantom_cache_pressure, relaxed);
+ #else

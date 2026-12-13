@@ -1,3 +1,4 @@
+| `oneios-dec-early-requeue=1` | (2026-12-13, edit 14) the decoder gives a picture's CAPTURE buffer back as soon as the picture is copied into its surface, before the Demt round trip (not a drain's LAST buffer); default 0: after the Demt, as upstream. "The decoder's CAPTURE buffers" below |
 # codec/: the video encoder and decoder (hevc-encoder, hevc-guest, 2026-11-15)
 
 Owner: the encoder agent. The host side: `runtime/bridges/encoder`. The whole path and the route: `docs/hardware.md`,
@@ -58,6 +59,38 @@ paravirtualization service, exactly as the Metal and camera plug-ins are iOS-sid
 8. **The service's sandbox grant** (2026-12-04, `staged/codec_paravirt.rs`, "The sandbox grant" below):
    `NativeSandboxGrantProcess = "com.apple.WebKit*,videocodecd"` on the service, so the WebKit GPU process's
    VideoToolbox open is not left to a profile that refuses the paravirtualization class ("The sandbox grant" below).
+9. **The guest's queue waited for, not dropped** (2026-12-10, `staged/codec_paravirt.rs`, "A coded frame's
+   pieces and the guest's queue" below): the queue to the guest 4 MiB (from 256 KiB), and a send that does not fit
+   waits for the guest to read it (selector 4 wakes it; at most 2 s) instead of being dropped; selector 4 is taken
+   outside the user client's lock, and a send on the guest's own thread never waits.
+10. **The gain map's one-plane surface** (2026-12-11, `staged/codec.rs`): the HDR photograph's gain map is a
+   2016x1512 `L008` surface (one 8-bit plane), which the lookup refused (`step 97`, `lookup 68: 0 planes`: it took
+   two-plane surfaces only), so zm73's HEIC declared a gain map with no data. `lookupSurface` now takes an `L008`
+   surface with no plane table: its width, height and bytes per row are the surface's own, at the lock result's
+   0x28, 0x30 and 0x38 (24B156's `IOSurfaceClientGetWidth`, `GetHeight` and `GetBytesPerRow` read the client object's
+   0x98, 0xa0, 0xa8; the lock result is the object less 0x70, as the format at 0x48 and the plane count at 0x58 the
+   lookup already read), checked against the surface's size; `etil` takes `L008` (step 101 no longer refuses it); and
+   the copy (`oneios_yuv_copy_area`, `OneiOSCodecPicture.h`) gives a one-plane surface's luma as it is and the
+   picture's chroma the neutral 128 (0x8000 into P010): the tile is coded monochrome as 4:2:0. Host test:
+   `test_picture` "mono" (a 2016x1512 plane, rows of 2048 bytes; tiles inside, at both edges, into NV12 and P010).
+   Whether CMPhoto takes a 4:2:0 gain map stream with neutral chroma is not known (a guess; its own encoder may code
+   4:0:0). Not booted. Proof: no `step 97` or `lookup N: 0 planes` for the gain map's session, and its `encoder:
+   session N closed ... input Y y Cb 128 Cr 128`.
+   **zm80 (kernel-still3, booted):** the full surface was taken (`lookup 55: 0 planes 0 ... size 0x2f8040`, `encoder
+   session 5 512x512 tiles`), three tiles coded, then the first edge tile refused: it came in a 512x512 surface of its
+   own with a one-plane table (`lookup 69: 0 planes 1 ... size 0x40000`; `errors 2 (last: step 97 value 69)`), and the
+   HEIC had 3 of its 12 gain map tiles. **Fixed 2026-12-11, built as `out/kernel-still4` (audit 0 failures, kernel.kc sha256
+   `5c7c90ff10a1ec47da930c3cf3f59e97c7d99dc0eacb200dfd40f8f955cdfca5`), not booted:** an `L008`
+   surface of one plane takes plane 0 from the table (offset, width, height, rows checked against the size); the
+   lookup's line now names the format (`lookup N: 0 planes 1 format L008 ...`; that its format is `L008` is read from
+   its size, a guess until that line). Proof: no `step 97` in the gain map's session; `encoder: session N closed` with
+   12 tiles in; the HEIC's gain map with 12 coded tiles.
+
+13. **The encoder's properties** (2026-12-12, zm187, `staged/codec_props.rs` and `OneiOSCodecProps.h`; "The encoder's
+   properties" below): `esup` lists the properties an app sets on an encoder (`AverageBitRate`, `ExpectedFrameRate`,
+   `MaxKeyFrameInterval`, `ProfileLevel`, ...), `eset` and `emul` keep them, the bit rate, frame rate and key frame
+   interval go to the device as V4L2 controls, and `ecop` answers them. Upstream listed
+   `UsingHardwareAcceleratedVideoEncoder` alone, and AVAssetWriterInput raised on Instagram's `AverageBitRate`.
 
 The hvcC's twelve bytes of profile, tier and level. Upstream copies them from the SPS as the stream has them
 (`memcpy(out + at, s->sps + 3, 12)`). Every
@@ -168,6 +201,9 @@ line).
 | `droidvm-vt-paravirt=1` | publish the service. xnuhost adds it when `encoder=auto` or `encoder=sim` gave the guest a device. Without it the classes are registered (stage 1) and root can publish later: `sysctl kern.droidvm_vt_paravirt=1` |
 | `oneios-codec-report=0` | no report thread |
 | `oneios-codec-irq=0` | (2026-11-25, edit 7) the transport polls its event queue as the pin does (1 ms while a session streams, 50 ms otherwise) instead of waiting on the device's interrupt; default 1. `docs/switches.md` |
+| `oneios-codec-keep-maps=0` | (2026-12-12, edit 11) the encoder maps the frame's whole surface into the kernel and unmaps it again for every picture, as upstream; default 1: the surface's kernel mapping is kept for the session (at most 16 surfaces), as the decoder's are. "The encoder's surface mappings kept" below |
+| `oneios-codec-keep-coded=0` | (2026-12-12, edit 12) a coded picture's two buffers (its NAL units, its sample buffer) taken from `IOMalloc` and given back for every picture, as upstream; default 1: kept in the session and grown in 256 KiB steps. "The coded picture's buffers kept" below |
+| `oneios-codec-props=0` | (2026-12-12, edit 13) `esup` lists `UsingHardwareAcceleratedVideoEncoder` alone and every `eset`/`emul` is answered 0 and dropped, as upstream; default 1: the encoder lists, keeps and applies its properties. "The encoder's properties" below |
 
 - At start, always: `ONEIOS CODEC: N virtio-media device(s), M up; VideoToolbox paravirtualization registered (stage
   2)` with a device and `droidvm-vt-paravirt=1`; `... not published (stage 1)` without the boot argument or without a
@@ -175,9 +211,12 @@ line).
 - With a device, 3 s later: `ONEIOS CODEC: device 0: oneios-encoder caps 0x4004000 out: NV12 cap: HEVC H264` (the
   transport's own start-up check: a session opened, each queue's formats listed, the session closed).
 - Every 30 s while a figure moves (nothing while nobody uses the codec): `ONEIOS CODEC: counters: service opened N
-  closed N, messages N (refused N, unknown N, the last 'TYPE'), to the guest N (dropped N), replies N; sessions N,
-  frames in N out N, errors N (last: step S value V); virtio-media commands N (timeouts N), events N errors N buffers
-  N other`, then `ONEIOS CODEC: session: ...` for each line `DroidVMVTHost.cpp` wrote into its trace ring since (a
+  closed N, messages N (refused N, unknown N, the last 'TYPE'), to the guest N (dropped N; waited for room N, at
+  most N ms), replies N; sessions N, frames in N out N, errors N (last: step S value V); virtio-media commands N
+  (timeouts N), events: errors N, buffers N, other N` (2026-12-10: `waited for room` and `at most` are edit 9's sends
+  that found the guest's queue full and waited for its read, and the longest wait; the virtio-media events were
+  printed `events N errors N buffers N other` until then, which read as N errors where N was the dequeued buffers),
+  then `ONEIOS CODEC: session: ...` for each line `DroidVMVTHost.cpp` wrote into its trace ring since (a
   session's size, `tiles` for a tile session, the size the device codes, its samples (`NV12`, `P010`, or `NV12 (10-bit
   pictures, the device takes no P010)`), the codec; `tile session WxH: the device opens at the first tile`; the
   IOSurface lookups). Then, once a picture was copied (2026-11-23), `ONEIOS CODEC: pictures: 8-bit N, 10-bit as P010
@@ -188,8 +227,8 @@ line).
   start (90 OPEN, 91/92 S_FMT, 93/94 REQBUFS, 95/96 STREAMON), 10-12 a buffer's QUERYBUF, MMAP and mapping, 40-42 and
   97 the IOSurface lookup, 84 the frame's copy, 85 its QBUF, 80/81 the format description, 86 a coded frame nobody
   waits for, 20 a message that does not fit; staged: 100 a tile's parameters (`etil` without `,til`/`,tio`/`,tia`/
-  `,uui`, or larger than the tile size), 101 a tile's surface none of 420v, 420f, x420, xf20 (until 2026-11-23: not
-  420v/420f), 102 an SPS whose conformance window
+  `,uui`, or larger than the tile size), 101 a tile's surface none of 420v, 420f, x420, xf20, L008 (until 2026-11-23:
+  not 420v/420f; L008 since 2026-12-11), 102 an SPS whose conformance window
   could not be written (a small HEVC session: no description, so no tile is handed over).
 - With each counters line (2026-11-25, edit 7): `ONEIOS CODEC: transport: interrupt (SPI N), S s: interrupts N; event
   worker woken by the interrupt N, by the timer N (with events N); commands N (waited N)`, or `transport: polled (WHY),
@@ -296,6 +335,207 @@ connected; CLAUDE.md 2026-11-24: no qemu boots).
   --check` and `cargo clippy --workspace --all-targets -D warnings` pass, `tests/interrupt.rs` and xh-core's virtio
   tests (15) pass again.
 
+## The encoder's surface mappings kept (edit 11, 2026-12-12; S25 Ultra camera, built, not booted)
+
+What it fixes: the camera preview stalls while a video records and around a photograph's HEIC. Upstream's `feedFrame`
+wired the frame's whole surface (`IOMemoryDescriptor::withAddressRange` + `prepare`), mapped it into the kernel
+(`createMappingInTask(kernel_task)`), copied the picture and unmapped and unwired it, for every picture: about 1000
+kernel page maps a recording's 1080p frame, and the whole 12 MP surface (about 4600 pages) for each 512x512 tile of a
+HEIC. The worker is a kernel thread, so the cost is kernel_task's. In the S25 Ultra's boots zm121, zm125 and zm127,
+every 30 s window with a 1080p HEVC recording had xnuhost's `perf: kernel maps` at 1.1-2.2 GiB (and as much unmapped;
+3-200 MiB in windows without one), the longest map 15-84 ms under the guest's TLB lock, `oneios-cpu-sys` kernel_task
+at 50-130 % of a vCPU, the host's CPUs at 670-715 % of 800 (`thermal: 30 s: host CPU`) with every vCPU waiting for a
+host CPU 25-35 % of its time (`perf: cpuN ... waited for a host CPU`), and cameracaptured's displayed preview frames
+(`FigCaptureFrameRateMonitor ... Displayed Frames`) 160-690 ms apart, 18-25 fps against the HAL's steady 30. The same
+preview held 29.9-30 fps with gaps under 60 ms in the photo mode of zm127 before the recording, except at the two
+photographs (626 and 336 ms, the HEIC tile sessions' maps: `kernel maps 465 MiB` in zm121's photo window).
+
+The change (`staged/codec.rs` edit 11): `encoderSurface` keeps the surface's kernel mapping for the session in the
+Session's `mappedSurfaces` (the decoder's, edit 6: at most 16, released by `teardown` after the worker stopped), keyed by
+the surface's ID and its address in the client. The pages are wired only while the mapping is made (`complete()` at
+once), so a process that frees its surface never waits for the session. A 17th surface, or every surface with
+`oneios-codec-keep-maps=0`, is mapped for its picture alone as before. The recorder's pool hands the same few surfaces
+out again and again, and a HEIC's tiles come from one surface, so the maps become one per surface per session.
+
+The lasting line: `ONEIOS CODEC: pictures: ... ; surface maps kept K, pictures through a kept map R, mapped alone A
+(keep-maps 1)` (OneiOSCodec.c, every 30 s in which the codec moved).
+
+Tested on the host: `cargo test -p oneios-kernel --test golden` (21 pass; the synthetic codec golden regenerated, and
+the edit checked on the pinned `DroidVMVTHost.cpp` of UniXNU-droidvm: the helper after the Session and before
+`feedFrame`, one `withAddressRange(view.base, view.size` left, in it). Proof on the phone (a recording of 30 s or
+more, then a photograph): the pictures line with `R` near the pictures and `A` 0, `K` at most 16 a session; xnuhost's
+`perf: kernel maps` under 300 MiB a 30 s while recording (was 1.1-2.2 GiB), kernel_task under 30 % in
+`oneios-cpu-sys`, `waited for a host CPU` under 20 %; cameracaptured's `Displayed Frames ... max` under 100 ms while
+recording. Rollback: `boot-args-add=oneios-codec-keep-maps=0`, or the kernel it replaces (kernel-ocd4, `kernel.kc`
+sha256 `d340b2662bb160e1...`).
+
+Built on the Mac 2026-12-12 (`~/OneiOS-gpu9`: this commit's kernel sources, that is kernel-ocd4's plus edit 11;
+`oneios-tool build kernel --profile 24B156 --out gpu9`, audit 2709 paired, 0 failures) as `out/kernel-gpu9-stage`:
+`kernel.kc` sha256 `0617fecf07d032971400b82530ce05dbde28b31c4306ea0a04a529efb32e5dd0`, `kernel.kc.hashes`
+`76f8fc4e3efc40a3812352f3a8d0b30413a4994e35dc3826516dfdecb51eb48b`. The same tree without edit 11 built as
+`c3e8818642d47660...` (not d340b266: the tree's path is in the image), so the build is checked by its sources, not its
+bytes. Not booted.
+
+zm130 (2026-12-12, S25 Ultra, kernel-gpu9meta: edit 11 with the camera's metadata change) booted it: `ONEIOS CODEC:
+pictures: 8-bit 1194 ... surface maps kept 27, pictures through a kept map 1167, mapped alone 0 (keep-maps 1)`. The
+recording's windows fell to `perf: kernel maps` 852 and 603 MiB (from 1.1-2.2 GiB); the next cause is edit 12's.
+
+## The coded picture's buffers kept (edit 12, 2026-12-12; S25 Ultra camera, built, not booted)
+
+What it fixes: the rest of a recording's kernel maps. zm130's 1080p recording (encoder session 7, 46 s) was coded at
+116 Mbit/s (`encoder: session 7: 10 s: frames in 278, coded 277 (keyframes 6), 145302 KiB`: about 520 KiB a picture;
+why the rate is so high is the encoder bridge's, not this archive's). For every coded picture the worker took two
+buffers of that size from `IOMalloc` (handleCoded's length-prefixed NAL units, `bytesused + 64`, and emitEncoded's
+sample buffer atoms, `size + 4096`) and gave them back after it. Past a page or two each is kernel memory of its own,
+every page mapped by the host and unmapped again: the recording's 30 s window had `oneios-perf: pmap: ... kernel maps
+211726, unmaps 3232` (about 270 page maps a picture for 785 pictures, 1.04 MiB: the two buffers), xnuhost's `perf:
+kernel maps 218208 (852 MiB) ... unmaps 3086 (836 MiB) ... longest 506512.2 us`, kernel_task 51-77 % of a vCPU
+(`oneios-cpu-sys`), and cameracaptured's displayed frames 230-850 ms apart four times.
+
+The change (`staged/codec.rs` edit 12): `codedBuffer` keeps both buffers in the Session (`codedScratch[2]`, grown in
+256 KiB steps, freed by `teardown` after the worker stopped; only the worker uses them: handleCoded and the coded
+picture's emitEncoded). A dropped frame's sample buffer (no data, 4 KiB, answered from any thread) still comes from
+`IOMalloc`. `oneios-codec-keep-coded=0` takes every buffer for its picture alone, as before.
+
+The lasting line: `ONEIOS CODEC: coded buffers: kept made or grown G, taken for a picture alone A (keep-coded 1)`
+(OneiOSCodec.c, after the pictures line).
+
+Tested on the host: `cargo test -p oneios-kernel --test golden` (21 pass; the synthetic codec golden has edit 12's
+anchors and was regenerated; the edit checked on the pinned `DroidVMVTHost.cpp`: no `IOMalloc(bytesused + 64)` left,
+the helper after the Session's fields and before both users, teardown frees them). Proof on the phone (a 1080p
+recording of 30 s or more): the coded buffers line with `G` a few a session and `A` 0; `oneios-perf: pmap: ... kernel
+maps` under 20000 a 30 s while recording (zm130: 211726); xnuhost's `perf: kernel maps` under 100 MiB; kernel_task under
+30 %. Rollback: `boot-args-add=oneios-codec-keep-coded=0`, or kernel-gpu9meta (`kernel.kc` sha256 `0be91952a583...`).
+
+Built on the Mac 2026-12-12 (`~/OneiOS-gpu9`, the tree of kernel-gpu9meta plus edit 12; `oneios-tool build kernel --profile
+24B156 --out gpu12`, audit 2709 paired, 0 failures; the archive defines `_oneios_codec_coded` and `_oneios_codec_keep_coded`)
+as `out/kernel-gpu12-stage`: `kernel.kc` sha256 `ed2591f1eb44538339a1a35920a5579cbb9cc6df3664b328d353560b078a878d`,
+`kernel.kc.hashes` `a65e50444621e66b97ec3bcc568c9170e62c2f52e262fa6d34986a72d20406f2`. Not booted.
+
+## The encoder's properties (edit 13, 2026-12-12; zm187; booted zm188)
+
+**The fault [F, zm187, `out/session-logs/zm187/ioslog.txt`]:** Instagram's Story camera ended about 1.5 s after its
+preview began, twice (19:02:10 and 19:11:59 UTC): `Instagram[432] *** Terminating app due to uncaught exception
+'NSInvalidArgumentException', reason: '*** -[AVAssetWriterInput initWithMediaType:outputSettings:sourceFormatHint:]
+Compression property AverageBitRate is not supported for video codec type hvc1'`. Before it, in the same second:
+Instagram's `VTCompressionSessionCreateWithOptions: ... new compression session: codec hvc1`, videocodecd's and
+mediaplaybackd's `ParavirtualizedVideoEncoder_CreateInstanceWithSpecification: ... codecType hvc1 ...
+hostInfo [VTHostBuildVersion = DroidVM virtio-media]` and `ParavirtualizedVideoEncoder_Finalize` 45-90 ms later: the
+encoder asked for its supported properties is ours, not a software one.
+
+**The cause [F, read in 24B156's AVFCore and VideoToolbox, `out/ios27-cache-24B156`]:** `+[AVAVVideoSettingsVideoOutputSettings
+_validateVideoCompressionProperties:againstSupportedPropertyDictionary:forCodecType:exceptionReason:]` takes every key
+of the output settings' `AVVideoCompressionPropertiesKey` and looks it up in the encoder's supported property
+dictionary: a key that is not there is that exception; a key that is there is checked against its `SupportedValueList`,
+its minimum and maximum, and a read-only one against its one value. The dictionary is what
+`ParavirtualizedVideoEncoder_CopySupportedPropertyDictionary` gets from the host for `esup` (`,sup`), and upstream's
+`supportedProperties` names `UsingHardwareAcceleratedVideoEncoder` alone ("only that the codec runs on hardware ... is
+listed"). So no app could set a bit rate, a frame rate, a key frame interval or a profile through AVAssetWriter, and
+VideoToolbox itself answered `VTSessionSetProperty` of any of them with `kVTPropertyNotSupportedErr` without a message
+to the host. What did arrive as `eset` or `emul` was answered 0 and dropped: a session's bit rate was always the
+device's own (`runtime/bridges/encoder` `resolve_codec_params`).
+
+**The messages [F, 24B156's guest and its own host]:**
+
+| Message | Parameters | Answer |
+|---|---|---|
+| `esup` (CopySupportedPropertyDictionary) | none | `,err`, `,sup` a dictionary: name -> `{PropertyType, ReadWriteStatus, ...}` |
+| `eset` (SetProperty) | `,key` the name, `,val` the value (both property lists) | `,err` |
+| `emul` (SetProperties) | `,pro` a dictionary of names and values | `,err` |
+| `ecop` (CopyProperty) | `,key` | `,err`, `,val` (Apple's host leaves `,val` out for a null value) |
+
+**The fix (staged `DroidVMVTHost.cpp`, edit 13; `OneiOSCodecProps.h`):**
+- `esup` of an encoder session lists, beside `UsingHardwareAcceleratedVideoEncoder` (read only): `AverageBitRate`,
+  `ConstantBitRate`, `DataRateLimits`, `ExpectedFrameRate`, `MaxKeyFrameInterval`, `MaxKeyFrameIntervalDuration`,
+  `AllowFrameReordering`, `AllowTemporalCompression`, `ProfileLevel`, `RealTime`, `MaximizePowerEfficiency`,
+  `PrioritizeEncodingSpeedOverQuality`, and for H.264 `H264EntropyMode`; each `{PropertyType: Number, Boolean or
+  Enumeration, ReadWriteStatus: ReadWrite}` with no value list and no range, so AVFoundation takes any value. A
+  decoder's `dsup` is unchanged.
+- `eset` and `emul` keep the listed ones in the session (`oneios_codec_prop_set`; the lists are read by
+  `oneios_plist_*`: booleans, integers, reals without floating point, strings, arrays, dictionaries). A name that is not
+  listed, or a value of another kind, is answered 0 and not kept, as before.
+- What they ask goes to the device (`giveProperties`, `oneios_codec_props_asked`), only what changed, at once when the
+  device is open and again at every open (after S_FMT, before STREAMON: `esta`, and a 10-bit first picture's second
+  open):
+
+  | Property | To the device | What xnuhost's encoder does with it |
+  |---|---|---|
+  | `AverageBitRate` | `VIDIOC_S_CTRL` `V4L2_CID_MPEG_VIDEO_BITRATE` | MediaCodec's `bitrate` at its open; `video-bitrate` on a running one |
+  | `ConstantBitRate` | the same, and `V4L2_CID_MPEG_VIDEO_BITRATE_MODE` CBR | `bitrate-mode` CBR (VBR again if the codec refuses it) |
+  | `DataRateLimits` | its tightest bytes/seconds pair caps the bit rate; alone it is the bit rate | as `AverageBitRate` |
+  | `ExpectedFrameRate` | `VIDIOC_S_PARM` (1/fps, rounded, at most 240) | `frame-rate`, and the rate its default bit rate and time stamps use |
+  | `MaxKeyFrameInterval` (frames; 0: the encoder's own), `MaxKeyFrameIntervalDuration` (seconds), the smaller | `V4L2_CID_MPEG_VIDEO_GOP_SIZE` | `i-frame-interval` in whole seconds (at least 1; a GOP of 1 is key frames only) |
+  | `AllowTemporalCompression` false | GOP 1 | key frames only |
+  | `AllowFrameReordering`, `ProfileLevel`, `RealTime`, `MaximizePowerEfficiency`, `PrioritizeEncodingSpeedOverQuality`, `H264EntropyMode` | nothing | taken and given back. The phone's encoder is opened without B frames whatever was set (`ecop` of `AllowFrameReordering` is always false), picks its own profile and level (Main, Main10 for P010; the hvcC or avcC says which), and always codes in real time |
+
+- A tile session (HEIC) keeps its properties and gives the device none: its pictures stay constant quality.
+- `ecop` answers a listed property with what was set, or the encoder's own (0 for a number not set).
+- The device's half (`runtime/bridges/encoder`, same commit): MediaCodec is opened at the session's first picture, not
+  at STREAMON. VideoToolbox starts a session (`esta`) and sets its properties afterwards, so at STREAMON the frame
+  rate and the key frame interval were not known yet, and only the bit rate can be changed on a running MediaCodec.
+  A session that never codes a picture (the property probes above: videocodecd's and mediaplaybackd's for one Instagram launch) opens none.
+- Log lines: `ONEIOS CODEC: session: encoder session N asks the device: B bit/s[ constant], F fps, key frames every G
+  (0, -1: its own)` each time a session's asks went to the device; with the counters, once a property was set, `ONEIOS
+  CODEC: properties: kept N, not listed N, given to the device N times (props 1)`; in `xnuhost.log` the session's line
+  gets `[bitrate=B bps, gop=Some(G), fps=F, mode=...]` (it had that already for a device given controls; nothing gave it
+  any).
+
+**What changes for sessions that worked [I]:** VideoToolbox now sends the Camera app's recorder's properties too
+(`BWVideoCompressorNode` sets `ExpectedFrameRate`, `MaxKeyFrameInterval`, and `AverageBitRate` when the supported
+dictionary lists them: `docs/camera-pipeline.md` 6.2), so a movie's bit rate, frame rate and key frame interval are
+CMCapture's, not `camera_hevc_bitrate` and 2 s. Which values CMCapture sets was not read; the session lines say them.
+Rollback: `boot-args-add=oneios-codec-props=0` (the lists and the sets as before; the device still opens at the first
+picture).
+
+**Host tests:** `kernel/tests/host.sh` "codec encoder properties" (`tests/test_props.c`, 114 checks with the
+sanitizers: the table, the property list reader on well-formed, cut and bit-flipped lists, `eset` values and an `emul`
+dictionary, the asks: bit rate, CBR, `DataRateLimits`' cap, 29.97 and 59.94 fps, the interval from frames, seconds and
+`AllowTemporalCompression`, clamping); `oneios-kernel`'s golden test (the edit on the made-up source and on the pin
+f9121cd); `runtime/bridges/encoder/tests/encoder.rs` `streaming_controls_and_force_key_flow_end_to_end` (nothing opened
+at STREAMON; a control set after STREAMON is in the configuration the backend is opened with at the first picture).
+
+Built on the Mac 2026-12-12 (`~/OneiOS-return-sync`, the tree of kernel-dpclass-create (hosted 0138, 0139) plus edit 13;
+`oneios-tool build kernel --profile 24B156 --out return-sync`, stubs 666 good 0 bad, audit 2709 paired, 0 failures) as
+`out/kernel-igprops`: `kernel.kc` sha256 `6921258e4facf0d5f7227cc82152c8627ceb8d63c7b65c566be36b7f154130d9`. Not booted.
+Proof on the phone: Instagram's Story camera stays open (no `Compression property ... is not supported` in iOS's log);
+`ONEIOS CODEC: session: encoder session N asks the device: ...` and `ONEIOS CODEC: properties: kept N` in iOS's log;
+`encoder: session N: HEVC 720x1280 on mediacodec-helper: ... [bitrate=... bps, gop=..., fps=..., mode=...]` in
+`xnuhost.log` once Instagram records, and its `encoder: session N closed` with frames in and out.
+
+## The decoder's CAPTURE buffers (edit 14, 2026-12-13; S25 Ultra, built, not booted)
+
+**The fault [F, spam3, the lead's reading of its lines].** Instagram's HEVC 720x1280: decode avg 137-171 ms a picture,
+of it 67-89 ms waiting for a CAPTURE buffer (xnuhost's rt-spam3 split), the copy under 1 ms; videocodecd held 468
+imported IOSurfaces of 1-2 MiB (661 MiB wired, the `oneios-wired` IOSurface owner 31 -> 663 MiB) for about 90 s.
+
+**The cause [F, the staged `DroidVMVTHost.cpp`].** The session had 4 CAPTURE buffers (`DroidVMVTHost: capture 720x1280
+stride 768, 4 buffers`: the device's `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE` 2 plus two), and `workerMain` gave each back
+(`requeueCapture`) only after `emitFrame`'s Dbuf round trip to VideoToolbox, the copy into the surface and the Demt
+round trip, one picture at a time. Each Dbuf's surface is looked up through the session's own IOSurfaceRootUserClient,
+which holds every surface it looked up until the session closes (`known[48]` keeps the first 48 by ID). Whether those
+lookups are the 468 surfaces, or VideoToolbox's pool is, is not known yet [I]: the new line says it.
+
+**The change (`staged/codec_decode.rs` edit 14; `OneiOSCodec.c`).**
+- `oneios-dec-early-requeue=1` (default 0: as before): `emitFrame` gives the buffer back right after `copyFrame`, before
+  the Demt round trip (never a drain's LAST buffer, whose `endDrain` comes first as before); `workerMain` requeues only
+  a buffer `emitFrame` did not.
+- Counters: `oneios_decode_requeues[2]` (early, after the Demt); `oneios_decode_surfaces[4]` (held now by the decoder
+  sessions' clients, the most at once since the last line, lookups since boot, lookups beyond a session's table), the
+  session's `decodeLookups` given back at teardown when its client closes.
+- The line, every 30 s with the decoded line: `ONEIOS CODEC: decoder buffers: CAPTURE given back as the picture was
+  copied E, after the Demt D (dec-early-requeue X); surfaces the decoder sessions hold S (most M), looked up L since
+  boot, B beyond a session's table`.
+- The CAPTURE count itself is the host's: xnuhost's `decoder-capture-buffers=N` (docs/switches.md) makes the device
+  answer N less two, so this code asks N (`setUpCapture`, unchanged).
+
+**Tested on the host.** `cargo test -p oneios-kernel` (golden: the synthetic codec source has edit 14's anchors and the
+frozen output only edit 14's text more; on the real pinned source the early requeue sits between the copy and the
+Demt, one `decodeLookups++`, one teardown subtraction); `kernel/tests/host.sh` 52/52; check-invariants ok.
+
+Built on the Mac 2026-12-13 (`~/OneiOS-dec`, a clone of the kernel-fault8 tree, hosted series through 0148, plus edit 14;
+`oneios-tool build kernel --profile 24B156 --out dec3`): `kernel.kc` `55770d37...`, `kernel.kc.hashes` `b87315d5...`;
+audit 0 failures, stubs 666 good. With xnuhost rt-dec3 (`decoder-capture-buffers`). Not booted.
+
 ## Limits [F from the code]
 
 - A session's buffers come from the 48 MiB media pool, first fit (`media_device.rs` `Alloc`; until 2026-11-24 each of
@@ -350,6 +590,40 @@ plays (the 2026-12-04 boot: `Web[808] 120%`, `MobileSafari[803] 97%` software-de
 process pid …, com.apple.WebKit` anywhere in the boot; no `native-sandbox-grant: … not in
 AppleVideoToolboxParavirtualizationDriver's grant` line for a WebKit or videocodecd process either (that line means
 a legitimate caller the grant misses: widen the list in `staged/codec_paravirt.rs`).
+
+## A coded frame's pieces and the guest's queue (2026-12-10, zm63)
+
+What zm63 showed (a 16 s video recording at 19:46:31, encoder session 4 1920x1080): `to the guest 318 (dropped
+49), replies 367; ... frames in 37 out 28, errors 8 (last: step 83 value 137)`, and cameracaptured's
+`ParavirtualizedVideoEncoder_HandleEncoderSessionEmitEncodedFrameMessage: ... VTEncoderSessionEmitEncodedFrame
+failed with error -12894, frame 28: sbuf PTS 0.000, 0 bytes, status 0` for frames 28, 31, 32, 33, 35 and 36, two
+seconds apart; the clip in the gallery was blank. zm48 and zm49 show the same pattern (`dropped 58` and `dropped
+48`, step 83 both times); zm49's first sessions, with small frames, dropped nothing.
+
+The cause [F from the code]: `emitEncoded` sends a coded frame to the guest as `Eemt` pieces of at most 16 KiB
+(`MaxGuestMessage`), back to back, the last one a host request it waits 2 s for (step 83 is that wait running out;
+the value is the request ID). The pieces went into the user client's `IOSharedDataQueue` of 256 KiB, and
+`sendToGuest` dropped a piece that did not fit. A 1080p HEVC frame of the camera's was about 160 KiB (318 messages
+for 28 frames, about ten pieces each), so one or two frames filled the queue before the guest's dequeue loop ran: a
+frame that lost its first pieces reached the framework as an empty sample buffer (-12894, `0 bytes`), one that lost
+its last got no answer and stopped the session's worker for 2 s. With six such stalls in 16 s the encoder took about
+two frames a second, and the movie had none it could play.
+
+The fix (edit 9): the queue holds 4 MiB (a 4K I-frame fits), and a send that still does not fit waits for the
+guest's read: the framework calls selector 4 after each dequeue loop, which now wakes the waiting sender (20 ms
+slices, at most 2 s; then the message is dropped as before and counted). Selector 4 is handled before the user
+client's lock, because selector 3 holds that lock while the host answers on the guest's thread; a send made on the
+thread inside selector 3 (a reply to the guest's own message) never waits, so the guest's dequeue cannot be held up
+behind a lock its own thread holds; a client being closed wakes the waiters and nothing waits after. The counters
+line says `waited for room N, at most N ms`.
+
+Built on the Mac (2026-12-10): `out/kernel/24B156-vq1/kernel.kc` sha256 `1d790357081189d6...` (`kernel.kc.hashes`
+`acd28a5c...`; stubs 666 good, audit 0 failures); `cargo test -p oneios-kernel` (the edit on the pinned source).
+On the phone [not booted yet]: a 10 s recording at 1080p30 shows `dropped 0`, `errors 0` (no step 83), `frames in`
+and `frames out` equal and near 300 (as many as the camera hands the movie: the preview's own rate bounds it), no
+`VTEncoderSessionEmitEncodedFrame failed with error -12894` in iOS's log, and a clip that plays.
+`waited for room` above 0 with `at most` in the tens of ms is the wait doing its job; near 2000 ms, the guest did
+not read its queue.
 
 ## The sandbox grant (fix-120fps-latency, 2026-12-04)
 

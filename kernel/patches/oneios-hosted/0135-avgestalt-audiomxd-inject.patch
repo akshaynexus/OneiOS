@@ -1,0 +1,102 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -402,6 +402,7 @@
+ static int exec_extract_strings(struct image_params *imgp);
+ #if XNU_HOSTED
+ static int oneios_sapd_inject_target(struct image_params *imgp);
++static int oneios_avgestalt_inject_target(struct image_params *imgp);
+ #endif
+ static int exec_add_apple_strings(struct image_params *imgp, const load_result_t *load_result, task_t task);
+ static int exec_handle_sugid(struct image_params *imgp);
+@@ -2221,6 +2222,14 @@
+ 		imgp->ip_csflags |= CS_GET_TASK_ALLOW;
+ 		imgp->ip_csflags &= ~CS_RESTRICT;
+ 	}
++	/*
++	 * OneiOS hosted (0135): the same for audiomxd alone when it gets liboneios-avgestalt.dylib (AVGestalt's webcam
++	 * key NO for VirtualAudio). The boot-arg gate is checked inside the helper before any image field is read.
++	 */
++	if (oneios_avgestalt_inject_target(imgp)) {
++		imgp->ip_csflags |= CS_GET_TASK_ALLOW;
++		imgp->ip_csflags &= ~CS_RESTRICT;
++	}
+ #endif /* XNU_HOSTED */
+ 
+ #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
+@@ -7089,6 +7098,51 @@
+ }
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0135): audiomxd's AVGestalt shim (docs/hardware.md 7, "The webcam key in audiomxd"). With a
++ * /product unique-model in AVFCapture's AVGestalt table (xnuhost's camera-model=V54AP) every camera client sees that
++ * model's rear cameras, and every row answers the webcam key AVGQ3J3FEVOOCNOKKTK3XQPUQ47DYY true: in audiomxd
++ * VirtualAudio.plugin then builds a webcam subport with no DSP list and never starts (no sound, volume or haptics).
++ * liboneios-avgestalt.dylib interposes AVGestaltGetBoolAnswer (VirtualAudio, outside the shared cache, binds it
++ * through its own GOT) and answers that one key false. Shown at /System/Library/Extensions by 0031 from the boot
++ * addon's addons/ (Sandbox and System Policy allow it there, as for 0124's dylibs). Off unless
++ * oneios-avgestalt-audio=1, which xnuhost adds only with a camera-model= other than OneiOSAP, a kernel with this patch
++ * and an addon with the dylib; then only for an exec whose leaf is audiomxd and only while the dylib is there.
++ */
++#define ONEIOS_AVGESTALT_DYLIB_PATH "/System/Library/Extensions/liboneios-avgestalt.dylib"
++#define ONEIOS_AVGESTALT_INJECT_ENV "DYLD_INSERT_LIBRARIES=" ONEIOS_AVGESTALT_DYLIB_PATH
++
++/* oneios-avgestalt-audio=1 turns the insert on; default 0 (inert). */
++static TUNABLE(int, oneios_avgestalt_audio, "oneios-avgestalt-audio", 0);
++
++/* oneios_avgestalt_classify_begin */
++static int
++oneios_avgestalt_classify(const char *leaf, int enabled)
++{
++	return enabled && leaf != NULL && strcmp(leaf, "audiomxd") == 0;
++}
++/* oneios_avgestalt_classify_end */
++
++/*
++ * 1 when this exec gets liboneios-avgestalt.dylib. The boot-arg gate first, before any image field is read; then the
++ * leaf; then a one-time lookup of the dylib, cached only when present (an exec before 0031's mount cannot latch it
++ * off for the boot).
++ */
++static int
++oneios_avgestalt_inject_target(struct image_params *imgp)
++{
++	static int shim_present = 0;
++	if (oneios_avgestalt_audio == 0) {
++		return 0;
++	}
++	if (!oneios_avgestalt_classify(oneios_exec_leaf(imgp), 1)) {
++		return 0;
++	}
++	return oneios_path_present(ONEIOS_AVGESTALT_DYLIB_PATH, &shim_present);
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * exec_extract_strings
+  *
+@@ -7336,6 +7390,23 @@
+ 		printf("OneiOS sapd-inject: %s gets %s%s\n", oneios_exec_leaf(imgp), env,
+ 		    add_store_download ? " " ONEIOS_STORE_DOWNLOAD_ENV : "");
+ 	}
++	/*
++	 * OneiOS hosted (0135): audiomxd's AVGestalt shim, the same way (no 0124 target is audiomxd, so the two never add
++	 * a variable to one exec). The gate is evaluated inside the helper first; the printf is the lasting proof.
++	 */
++	if (env == NULL && oneios_avgestalt_inject_target(imgp)) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ONEIOS_AVGESTALT_INJECT_ENV), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++		printf("OneiOS avgestalt-inject: %s gets %s\n", oneios_exec_leaf(imgp), ONEIOS_AVGESTALT_INJECT_ENV);
++	}
+ #endif /* XNU_HOSTED */
+ 
+ 	/* Save space for envv[] NULL terminator */

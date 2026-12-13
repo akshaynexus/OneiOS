@@ -1,0 +1,275 @@
+diff --git a/osfmk/arm64/hosted/hosted.h b/osfmk/arm64/hosted/hosted.h
+--- a/osfmk/arm64/hosted/hosted.h
++++ b/osfmk/arm64/hosted/hosted.h
+@@ -184,6 +184,9 @@
+ extern const void *hosted_text_original(unsigned int page, const void *object, uint64_t offset, const void *kaddr);
+ extern void hosted_text_original_done(void);
+ 
++/* hosted_user.c, OneiOS 0143: the kind of a task's resolved vm_fault, for oneios-top's per-process split */
++extern void hosted_top_note_fault_kind(unsigned kind);   /* 0 zero fill, 1 copy, 2 page-in, 3 decompressed, 4 resident */
++
+ /* hosted_user.c: user mode (hosted_thread_exception_return is in hosted_asm.s) */
+ struct thread;
+ struct arm_saved_state;
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -160,6 +160,7 @@
+ 	uint32_t call[HOSTED_TOP_CALLS];        /* kind << 16 | number, + 1; 0: free */
+ 	uint64_t call_n[HOSTED_TOP_CALLS], call_t[HOSTED_TOP_CALLS];
+ 	uint64_t sr_pc, sr_lr, sr_prot;         /* the last shared-region vm_protect: where the call came from */
++	uint64_t kinds[5];                      /* 0143: resolved vm_faults: zero fill, copy, page-in, decompressed, resident */
+ };
+ static struct hosted_top_slot hosted_top[HOSTED_TOP_SLOTS];
+ static uint32_t hosted_top_lines = 6;
+@@ -215,6 +216,18 @@
+ 	}
+ }
+ 
++/* 0143, vm_fault.c: the kind of a resolved vm_fault of the current task (hosted.h) */
++void
++hosted_top_note_fault_kind(unsigned kind)
++{
++	if (kind < 5 && current_task() != kernel_task) {
++		struct hosted_top_slot *s = hosted_top_slot();
++		if (s != NULL) {
++			os_atomic_inc(&s->kinds[kind], relaxed);
++		}
++	}
++}
++
+ /* hosted_pmap.h: a host unmap order for pmap's task (own: the pmap is the current thread's) */
+ void hosted_top_note_unmap(pmap_t pmap);
+ void
+@@ -1069,6 +1082,7 @@
+ 
+ extern void hosted_pmap_perf(uint64_t out[18]);
+ extern void hosted_fault_around_shared_perf(uint64_t out[3]);     /* 0136 */
++extern void hosted_vm_fault_around_perf(uint64_t out[4]);         /* 0143, vm_fault.c */
+ struct hosted_copyio_stats {                    /* hosted_copyio.c's, the same layout */
+ 	uint64_t copies, faults, unresolved;
+ };
+@@ -1300,13 +1314,15 @@
+ 		if (best == NULL) {
+ 			break;
+ 		}
+-		char line[512];
++		char line[640];                 /* 0143: 512 + the resolved split */
+ 		unsigned used = 0;
+ 		int cpu = hosted_top_cpu(best->pid, wall_us);
+ 		used += (unsigned)snprintf(line + used, sizeof(line) - used,
+-		    "%s[%d] cpu %d%%, %llu traps %llu us: vm_fault %llu (%llu us), fills %llu, own unmaps %llu; calls",
++		    "%s[%d] cpu %d%%, %llu traps %llu us: vm_fault %llu (%llu us), fills %llu, own unmaps %llu; resolved: "
++		    "zero fill %llu, copy %llu, page-in %llu, decompressed %llu, resident %llu; calls",
+ 		    best->name, best->pid, cpu, best->traps, hosted_perf_us(best->ticks), best->vm_faults,
+-		    hosted_perf_us(best->vm_fault_ticks), best->fills, best->unmaps);
++		    hosted_perf_us(best->vm_fault_ticks), best->fills, best->unmaps, best->kinds[0], best->kinds[1],
++		    best->kinds[2], best->kinds[3], best->kinds[4]);
+ 		for (unsigned k = 0; k < 6 && used < sizeof(line) - 48; k++) {
+ 			unsigned top = HOSTED_TOP_CALLS;
+ 			for (unsigned i = 0; i < HOSTED_TOP_CALLS; i++) {
+@@ -1383,6 +1399,17 @@
+ 			fa_last[0] = fa[0];
+ 			fa_last[1] = fa[1];
+ 		}
++		{
++			/* 0143: oneios-vm-fault-around, the read faults' windows, the neighbours tried and mapped (vm_fault.c) */
++			static uint64_t va_last[3];
++			uint64_t va[4];
++			hosted_vm_fault_around_perf(va);
++			printf("oneios-perf:   0143: vm fault-around windows %llu, neighbours tried %llu, mapped %llu "
++			    "(oneios-vm-fault-around=%llu)\n", va[0] - va_last[0], va[1] - va_last[1], va[2] - va_last[2], va[3]);
++			for (unsigned i = 0; i < 3; i++) {
++				va_last[i] = va[i];
++			}
++		}
+ 		/* 0075: the fills' time is their own (a fill whose thread was switched out is counted here, not timed); the kernel's
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -63,6 +63,11 @@
+ #include <vm/vm_page.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_fault.h>
++#if XNU_HOSTED
++/* OneiOS hosted 0143 (vm_fault.c): oneios-vm-fault-around, the window of a read fault's resident neighbours */
++extern uint32_t hosted_vm_fault_around_pages;
++extern void hosted_vm_fault_around(vm_map_t map, vm_map_offset_t vaddr);
++#endif /* XNU_HOSTED */
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map_xnu.h>
+ 
+@@ -1973,6 +1978,13 @@
+ 				result = vm_fault(map, vm_fault_addr, fault_type,
+ 				    /* change_wiring */ FALSE, VM_KERN_MEMORY_NONE, THREAD_ABORTSAFE,
+ 				    /* caller_pmap */ NULL, /* caller_pmap_addr */ 0);
++#if XNU_HOSTED
++				/* 0143: the gate first; then a read fault's resident neighbours, mapped as the fast path would map them */
++				if (__improbable(hosted_vm_fault_around_pages != 0) && result == KERN_SUCCESS &&
++				    !(fault_type & VM_PROT_WRITE)) {
++					hosted_vm_fault_around(map, vm_fault_addr);
++				}
++#endif /* XNU_HOSTED */
+ 			}
+ 		}
+ 		if (thread->t_rr_state.trr_fault_state != TRR_FAULT_NONE) {
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4321,6 +4321,65 @@
+ 	           NULL, &fault_info, NULL);
+ }
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted 0143: oneios-vm-fault-around=N (0, the default: off; else 2-64 pages, rounded down to a power of 2).
++ * After a task's read fault that vm_fault resolved, the other pages of its aligned N-page window that the task has not
++ * mapped yet are each read-faulted with fi_hosted_resident_only, which maps one only where vm_fault_internal's fast
++ * path would map it as it is (a plain resident page of a file's object, see the check there) and gives up at once on
++ * anything else: no zero fill, no copy, no pager, no sleep. A launch faults the pages of the shared cache that an
++ * unnest left behind one by one (perf2: 10,287 vm_faults of Preferences at 77 us; Instagram 106-126k in 30 s); a
++ * neighbour mapped here costs a lookup and a pmap_enter in the trap the task is already in. The counts go to the
++ * 30 s oneios-perf report (hosted_vm_fault_around_perf).
++ */
++TUNABLE(uint32_t, hosted_vm_fault_around_pages, "oneios-vm-fault-around", 0);
++static uint64_t hosted_vmfa_windows, hosted_vmfa_tried, hosted_vmfa_mapped;
++
++void hosted_vm_fault_around(vm_map_t map, vm_map_offset_t vaddr);
++void
++hosted_vm_fault_around(vm_map_t map, vm_map_offset_t vaddr)
++{
++	uint32_t n = hosted_vm_fault_around_pages;
++	if (n < 2 || map == VM_MAP_NULL || map == kernel_map || VM_MAP_PAGE_SIZE(map) != PAGE_SIZE) {
++		return;
++	}
++	n = n > 64 ? 64 : 1u << (31 - __builtin_clz(n));
++	pmap_t pmap = vm_map_pmap(map);
++	vm_map_offset_t self = vm_map_trunc_page(vaddr, PAGE_MASK);
++	vm_map_offset_t start = self & ~((vm_map_offset_t)n * PAGE_SIZE - 1);
++	uint64_t tried = 0, mapped = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		vm_map_offset_t va = start + (vm_map_offset_t)i * PAGE_SIZE;
++		if (va == self || va < vm_map_min(map) || va >= vm_map_max(map) || pmap_find_phys(pmap, va) != 0) {
++			continue;
++		}
++		struct vm_object_fault_info fi = {
++			.interruptible = THREAD_UNINT,
++			.fi_no_sleep = TRUE,
++			.fi_hosted_resident_only = TRUE,
++		};
++		tried++;
++		if (vm_fault_internal(map, va, VM_PROT_READ, VM_KERN_MEMORY_NONE, NULL, 0, NULL, &fi, NULL) == KERN_SUCCESS) {
++			mapped++;
++		}
++	}
++	os_atomic_inc(&hosted_vmfa_windows, relaxed);
++	os_atomic_add(&hosted_vmfa_tried, tried, relaxed);
++	os_atomic_add(&hosted_vmfa_mapped, mapped, relaxed);
++}
++
++/* hosted_user.c's oneios-perf report: windows, neighbours tried, neighbours mapped, the boot word */
++void hosted_vm_fault_around_perf(uint64_t out[4]);
++void
++hosted_vm_fault_around_perf(uint64_t out[4])
++{
++	out[0] = os_atomic_load(&hosted_vmfa_windows, relaxed);
++	out[1] = os_atomic_load(&hosted_vmfa_tried, relaxed);
++	out[2] = os_atomic_load(&hosted_vmfa_mapped, relaxed);
++	out[3] = hosted_vm_fault_around_pages;
++}
++#endif /* XNU_HOSTED */
++
+ static boolean_t
+ current_proc_is_privileged(void)
+ {
+@@ -5231,6 +5290,37 @@
+ 
+ 	fault_phys_offset = (vm_map_offset_t)offset - vm_map_trunc_page((vm_map_offset_t)offset, PAGE_MASK);
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted 0143 (oneios-vm-fault-around): a neighbour of a resolved read fault is mapped here only when the
++	 * fast path below would map it as it is: a read of a whole, plain page resident in the entry's own object, a
++	 * file's (no zero fill, no copy, no pager, no anonymous memory), not wired, not TPRO, and, in a code-signed
++	 * object, already validated and neither tainted nor nx. Anything else is left to the task's own fault.
++	 */
++	if (fault_info->fi_hosted_resident_only) {
++		vm_page_t hm = VM_PAGE_NULL;
++		bool plain = !wired && !need_copy && fault_type == VM_PROT_READ &&
++		    !fault_info->fi_used_for_tpro && !fault_info->fi_change_wiring && fault_page_size == PAGE_SIZE &&
++		    fault_phys_offset == 0 && !object->internal && !object->phys_contiguous && !object->blocked_access &&
++		    object->shadow == VM_OBJECT_NULL &&
++		    !((object->copy_strategy == MEMORY_OBJECT_COPY_DELAY || object->copy_strategy == MEMORY_OBJECT_COPY_DELAY_FORK) &&
++		    object->vo_copy != VM_OBJECT_NULL);
++		if (plain) {
++			hm = vm_page_lookup(object, vm_object_trunc_page(offset));
++		}
++		if (hm == VM_PAGE_NULL || hm->vmp_busy || hm->vmp_unusual || hm->vmp_laundry || hm->vmp_cleaning ||
++		    vm_page_is_guard(hm) || vm_page_is_private(hm) || hm->vmp_q_state == VM_PAGE_ON_PAGEOUT_Q ||
++		    hm->vmp_cs_tainted != VMP_CS_ALL_FALSE || hm->vmp_cs_nx != VMP_CS_ALL_FALSE ||
++		    (object->code_signed && hm->vmp_cs_validated != VMP_CS_ALL_TRUE) ||
++		    ((prot & VM_PROT_EXECUTE) && hm->vmp_cs_validated != VMP_CS_ALL_TRUE)) {
++			vm_object_unlock(object);
++			vm_fault_unlock_ctx(ctx, vml_ctx_for_vaddr);
++			kr = KERN_FAILURE;
++			goto done;
++		}
++	}
++#endif /* XNU_HOSTED */
++
+ 	/*
+ 	 * If this page is to be inserted in a copy delay object
+ 	 * for writing, and if the object has a copy, then the
+@@ -7206,6 +7296,34 @@
+ 
+ done:
+ 	thread_interrupt_level(interruptible_state);
++#if XNU_HOSTED
++	/* 0143: the kind of each resolved fault of a task, for oneios-top's per-process split (a neighbour's map is not one) */
++	if (kr == KERN_SUCCESS && original_map != kernel_map && !fault_info->fi_hosted_resident_only) {
++		unsigned hosted_kind;
++		switch (type_of_fault) {
++		case DBG_ZERO_FILL_FAULT:
++			hosted_kind = 0;
++			break;
++		case DBG_COW_FAULT:
++		case DBG_COR_FAULT:
++			hosted_kind = 1;
++			break;
++		case DBG_PAGEIN_FAULT:
++		case DBG_PAGEIND_FAULT:
++		case DBG_PAGEINV_FAULT:
++			hosted_kind = 2;
++			break;
++		case DBG_COMPRESSOR_FAULT:
++		case DBG_COMPRESSOR_SWAPIN_FAULT:
++			hosted_kind = 3;
++			break;
++		default:                        /* the page was there: cache hit, NZF, guard */
++			hosted_kind = 4;
++			break;
++		}
++		hosted_top_note_fault_kind(hosted_kind);
++	}
++#endif /* XNU_HOSTED */
+ 
+ 	/*
+ 	 * Priority boost must have ended by this point.
+diff --git a/osfmk/vm/vm_object_xnu.h b/osfmk/vm/vm_object_xnu.h
+--- a/osfmk/vm/vm_object_xnu.h
++++ b/osfmk/vm/vm_object_xnu.h
+@@ -123,7 +123,12 @@
+ 	/* boolean_t */ fi_used_for_tpro:1,
+ 	/* boolean_t */ fi_change_wiring:1,
+ 	/* boolean_t */ fi_no_sleep:1,
++#if XNU_HOSTED
++	/* boolean_t */ fi_hosted_resident_only:1,       /* OneiOS hosted 0143: map only a plain resident page, else fail */
++	    __vm_object_fault_info_unused_bits:18;
++#else
+ 	    __vm_object_fault_info_unused_bits:19;
++#endif /* XNU_HOSTED */
+ 	int             pmap_options;
+ };
+ 

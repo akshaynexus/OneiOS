@@ -1,0 +1,302 @@
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1086,6 +1086,7 @@
+ extern void hosted_unnest_perf(uint64_t out[3]);                  /* 0144, hosted_pmap.h */
+ extern void hosted_unnest_refill_perf(uint64_t out[4]);           /* 0144, vm_fault.c */
+ extern void hosted_vm_fault_around_refusals(uint64_t out[7]);     /* 0146, vm_fault.c */
++extern void hosted_zero_fill_around_perf(uint64_t out[17]);        /* 0147, vm_fault.c */
+ struct hosted_copyio_stats {                    /* hosted_copyio.c's, the same layout */
+ 	uint64_t copies, faults, unresolved;
+ };
+@@ -1414,6 +1415,31 @@
+ 			}
+ 		}
+ 		{
++			/* 0147b: oneios-zero-fill-around, the windows of private anonymous entries, their pages tried and zero filled,
++			 * the windows with nothing to fill (the next page there already, or compressed), the faults skipped for free
++			 * memory, and the refusals by reason */
++			static uint64_t zf_last[15];
++			uint64_t zf[17];
++			static uint64_t zf_down_last;
++			hosted_zero_fill_around_perf(zf);
++			if (zf[15] != 0) {
++				uint64_t d[15];
++				for (unsigned i = 0; i < 15; i++) {
++					d[i] = zf[i] - zf_last[i];
++				}
++				printf("oneios-perf:   0147: zero fill-around (oneios-zero-fill-around=%llu): windows %llu (down %llu), pages tried %llu, "
++				    "filled %llu; windows with the next page there %llu, compressed %llu; faults skipped for free memory %llu; "
++				    "refused: lock %llu, map %llu, entry %llu, object %llu, shadowed %llu, copy %llu, true share %llu, "
++				    "purgeable %llu, footprint limit %llu\n", zf[15], d[0], zf[16] - zf_down_last, d[1], d[2], d[4], d[5], d[3], d[6],
++				    d[7], d[8], d[9],
++				    d[10], d[11], d[12], d[13], d[14]);
++			}
++			for (unsigned i = 0; i < 15; i++) {
++				zf_last[i] = zf[i];
++			}
++			zf_down_last = zf[16];
++		}
++		{
+ 			/* 0146: why the fault-around's neighbours (and 0144's refills) were refused, and the windows not tried (anonymous) */
+ 			static uint64_t rf_last[7];
+ 			uint64_t rf[7];
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -70,6 +70,9 @@
+ /* OneiOS hosted 0144 (vm_fault.c): oneios-unnest-refill, the pages a task had in a block an unnest took out */
+ extern uint32_t hosted_unnest_refill_pages;
+ extern void hosted_unnest_refill(vm_map_t map, vm_map_offset_t vaddr);
++/* OneiOS hosted 0147 (vm_fault.c): oneios-zero-fill-around, the next pages of a private anonymous entry zero filled */
++extern uint32_t hosted_zero_fill_around_pages;
++extern void hosted_zero_fill_around(vm_map_t map, vm_map_offset_t vaddr, vm_prot_t fault_type);
+ #endif /* XNU_HOSTED */
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map_xnu.h>
+@@ -1991,6 +1994,10 @@
+ 				if (__improbable(hosted_unnest_refill_pages != 0) && result == KERN_SUCCESS) {
+ 					hosted_unnest_refill(map, vm_fault_addr);
+ 				}
++				/* 0147: the gate first; then the next pages of a private anonymous entry, zero filled in this trap */
++				if (__improbable(hosted_zero_fill_around_pages != 0) && result == KERN_SUCCESS) {
++					hosted_zero_fill_around(map, vm_fault_addr, fault_type);
++				}
+ #endif /* XNU_HOSTED */
+ 			}
+ 		}
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4507,6 +4507,195 @@
+ 	out[2] = os_atomic_load(&hosted_unnest_mapped, relaxed);
+ 	out[3] = hosted_unnest_refill_pages;
+ }
++
++/*
++ * OneiOS hosted 0147 (2026-12-13): oneios-zero-fill-around=K (default 0, off; at most 16). Instagram's story start
++ * stalls its main thread on page faults, most of them zero fills (story 3: 62k faults, 42k zero fill), each a trap
++ * hand-off and a vm_fault for one 16 KiB page of a malloc region or a stack that grows a page at a time. After a
++ * resolved fault in a private anonymous entry, the next K pages of the same entry (the previous K in a stack, which
++ * grows down) that are neither mapped nor in the object are faulted here in the same trap, through vm_fault_internal
++ * itself, so each is zero filled, charged to the task's ledgers and footprint, and mapped exactly as the task's own
++ * fault would. The entry must be private, unwired, not shared, not needing a copy, not JIT or TPRO, and its
++ * object anonymous, unshadowed, without a copy, not purgeable and not shared: anything else is left to the task's own
++ * faults. No neighbour ever waits (fi_no_sleep). Counted in the 30 s 0147 line.
++ *
++ * 0147b (2026-12-13, the trap2 boot: windows 0 of ~22k faults per 30 s, every one "not private anonymous", and 1.04M
++ * skipped for free memory over the boot):
++ *  - an object with a compressor pager is no longer refused: iOS compresses some page of nearly every long-lived
++ *    malloc object, which creates its pager. A neighbour is filled only when the pager does not hold it either
++ *    (vm_object_compressor_pager_state_get ABSENT): a zero fill for certain, never a decompression;
++ *  - the free memory bound is vm_page_free_min, not vm_page_free_target: iOS runs at about its free target (the
++ *    pageout daemon and the compressor keep it there), so that bound refused most of the faults it was asked about;
++ *  - every refusal is counted by its reason (hosted_zero_fill_around_perf, the 30 s line), the range lock's failure
++ *    included (not counted before).
++ *
++ * 0147d (2026-12-13, the spam1 boot: 836k windows, 1.43M pages filled, and lsd 16 MB, amsengagementd 20 MB,
++ * icloudmailagent 8 MB, financed 15 MB and oneios-ipa 192 MB over their memory limits, EXC_RESOURCE corpses that
++ * dec1 did not have): a filled page the task never touches still counts in its footprint, so a daemon with a small
++ * limit crossed it. A task is filled only when its footprint limit (the ledger's, which memorystatus sets) is at
++ * least HZF_LIMIT_MIN and its footprint stays under three quarters of it with the window added (HZF_LIMIT).
++ */
++TUNABLE(uint32_t, hosted_zero_fill_around_pages, "oneios-zero-fill-around", 0);
++enum {
++	HZF_LOCK,       /* the range lock or the entry lock not taken (never waited for) */
++	HZF_MAP,        /* no entry of this map here (a submap's, a hole) */
++	HZF_ENTRY,      /* the entry: needs a copy, shared, wired, JIT, TPRO, a superpage, IOKit's, or the protection */
++	HZF_OBJECT,     /* no object, not anonymous, not alive, physically contiguous */
++	HZF_SHADOW,     /* shadowed (a copy-on-write copy: a neighbour may be the shadow's page) */
++	HZF_COPY,       /* has a copy object */
++	HZF_TRUE_SHARE, /* shared (a memory entry, true_share) */
++	HZF_PURGEABLE,  /* purgeable */
++	HZF_LIMIT,      /* 0147d: the task's footprint limit is small, or the window would bring it near its limit */
++	HZF_NR
++};
++static uint64_t hosted_zfa_windows, hosted_zfa_tried, hosted_zfa_filled, hosted_zfa_short, hosted_zfa_present,
++    hosted_zfa_paged, hosted_zfa_down;
++static uint64_t hosted_zfa_refused[HZF_NR];
++#define HZF_LIMIT_MIN (256ull << 20)  /* 0147d: daemons' limits are 6-200 MB, apps' are GBs */
++
++void hosted_zero_fill_around(vm_map_t map, vm_map_offset_t vaddr, vm_prot_t fault_type);
++void
++hosted_zero_fill_around(vm_map_t map, vm_map_offset_t vaddr, vm_prot_t fault_type)
++{
++	uint32_t k = hosted_zero_fill_around_pages > 16 ? 16 : hosted_zero_fill_around_pages;
++	if (k == 0 || map == kernel_map) {
++		return;
++	}
++	if (vm_page_free_count < vm_page_free_min + k) {
++		os_atomic_inc(&hosted_zfa_short, relaxed);
++		return;
++	}
++	/* 0147d: never a task whose limit is small or whose footprint would come near it (an unlimited ledger is INFINITY) */
++	task_t task = current_task();
++	if (task->map != map) {
++		os_atomic_inc(&hosted_zfa_refused[HZF_MAP], relaxed);
++		return;
++	}
++	uint64_t limit = get_task_phys_footprint_limit(task);
++	if (limit < HZF_LIMIT_MIN || get_task_phys_footprint(task) + (uint64_t)k * PAGE_SIZE > limit - limit / 4) {
++		os_atomic_inc(&hosted_zfa_refused[HZF_LIMIT], relaxed);
++		return;
++	}
++	VM_MAP_LOCK_CTX_DECLARE(ctx);
++	vm_map_t lmap = map;
++	pmap_t pmap = vm_map_pmap(map);
++	vm_map_offset_t self = vm_map_trunc_page(vaddr, PAGE_MASK);
++	vm_map_offset_t va[16];
++	uint32_t n = 0;
++	kern_return_t kr = KERN_SUCCESS;
++	int why = -1;           /* the refusal; -1: a window */
++	bool paged = false;     /* the window stopped at a page the compressor holds */
++
++	/* the entry and its object, under a never-waiting shared range lock on the faulted page (no submap descended);
++	 * 0147c: a successful lock writes BAD_MAP_VALUE into lmap, so the map the entry is in is the context's */
++	if (vm_map_range_sh_lock(ctx, &lmap, self, self + PAGE_SIZE,
++	    VMRL_SH_STREAM | VMRL_SH_TRY_LOCK_ENTRY | VMRL_SH_NO_DESCEND_TRANSPARENT) != KERN_SUCCESS) {
++		os_atomic_inc(&hosted_zfa_refused[HZF_LOCK], relaxed);
++		return;
++	}
++	vm_map_entry_t e = vm_map_range_stream_next_with_error(ctx, &kr);
++	vm_object_t o = VM_OBJECT_NULL;
++	if (kr != KERN_SUCCESS) {
++		why = HZF_LOCK;
++	} else if (e == VM_MAP_ENTRY_NULL || vm_map_lock_ctx_get_map(ctx) != map || e->is_sub_map || e->vme_start > self ||
++	    self >= e->vme_end) {
++		why = HZF_MAP;
++	} else if (e->needs_copy || e->is_shared || e->wired_count != 0 || e->user_wired_count != 0 || e->used_for_jit ||
++	    e->used_for_tpro || e->superpage_size || e->iokit_acct || !(e->protection & VM_PROT_READ) ||
++	    ((fault_type & VM_PROT_WRITE) && !(e->protection & VM_PROT_WRITE))) {
++		why = HZF_ENTRY;
++	} else if ((o = VME_OBJECT(e)) == VM_OBJECT_NULL || !o->internal || !o->alive || o->terminating ||
++	    o->phys_contiguous) {
++		why = HZF_OBJECT;
++	} else if (o->shadow != VM_OBJECT_NULL) {
++		why = HZF_SHADOW;
++	} else if (o->vo_copy != VM_OBJECT_NULL) {
++		why = HZF_COPY;
++	} else if (o->true_share) {
++		why = HZF_TRUE_SHARE;
++	} else if (o->purgable != VM_PURGABLE_DENY) {
++		why = HZF_PURGEABLE;
++	} else {
++		bool down = VME_ALIAS(e) == VM_MEMORY_STACK;
++		vm_object_lock_shared(o);
++		const bool pager = o->pager_created;
++		/* 0147e: a window grows down where the page above is there and the one below is not (spam3: Telegram's
++		 * bitmaps drawn bottom-up, 29.9k of 37.6k windows a 30 s found the next page up there and filled nothing) */
++		if (!down && self >= e->vme_start + PAGE_SIZE && self + PAGE_SIZE < e->vme_end) {
++			vm_map_offset_t up = self + PAGE_SIZE, below = self - PAGE_SIZE;
++			vm_object_offset_t uoff = vm_object_trunc_page(VME_OFFSET(e) + (up - e->vme_start));
++			vm_object_offset_t boff = vm_object_trunc_page(VME_OFFSET(e) + (below - e->vme_start));
++			if ((pmap_find_phys(pmap, up) != 0 || vm_page_lookup(o, uoff) != VM_PAGE_NULL) &&
++			    pmap_find_phys(pmap, below) == 0 && vm_page_lookup(o, boff) == VM_PAGE_NULL) {
++				down = true;
++				os_atomic_inc(&hosted_zfa_down, relaxed);
++			}
++		}
++		for (uint32_t i = 1; i <= k; i++) {
++			vm_map_offset_t v = down ? self - (vm_map_offset_t)i * PAGE_SIZE : self + (vm_map_offset_t)i * PAGE_SIZE;
++			if ((down && self < (vm_map_offset_t)i * PAGE_SIZE) || v < e->vme_start || v >= e->vme_end) {
++				break;          /* the entry's end: never another entry's page */
++			}
++			vm_object_offset_t off = vm_object_trunc_page(VME_OFFSET(e) + (v - e->vme_start));
++			if (pmap_find_phys(pmap, v) != 0 || vm_page_lookup(o, off) != VM_PAGE_NULL) {
++				break;          /* already there: the growth stops at the first present page */
++			}
++			if (pager && vm_object_compressor_pager_state_get(o, off) != VM_EXTERNAL_STATE_ABSENT) {
++				paged = true;   /* compressed (or not known): the task's own fault decompresses it, if it wants it */
++				break;
++			}
++			va[n++] = v;
++		}
++		vm_object_unlock(o);
++	}
++	vm_map_range_sh_unlock(ctx, &lmap);
++	if (why >= 0) {
++		os_atomic_inc(&hosted_zfa_refused[why], relaxed);
++		return;
++	}
++	os_atomic_inc(&hosted_zfa_windows, relaxed);
++	if (n == 0) {
++		os_atomic_inc(paged ? &hosted_zfa_paged : &hosted_zfa_present, relaxed);
++		return;
++	}
++
++	/* each through the task's own fault path (ledgers, footprint, codesigning, pmap), never waiting */
++	uint64_t filled = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		struct vm_object_fault_info fi = {
++			.interruptible = THREAD_UNINT,
++			.fi_no_sleep = TRUE,
++			.fi_hosted_prefill = TRUE,
++		};
++		if (vm_fault_internal(map, va[i], fault_type & (VM_PROT_READ | VM_PROT_WRITE), VM_KERN_MEMORY_NONE, NULL, 0,
++		    NULL, &fi, NULL) != KERN_SUCCESS) {
++			break;
++		}
++		filled++;
++	}
++	os_atomic_add(&hosted_zfa_tried, n, relaxed);
++	os_atomic_add(&hosted_zfa_filled, filled, relaxed);
++}
++
++/* hosted_user.c's oneios-perf report: [0] windows, [1] pages tried, [2] filled, [3] skipped for free memory, [4] windows
++ * whose first neighbour was there already, [5] windows whose first neighbour the compressor holds, [6..14] refusals by
++ * reason (HZF_*, 0147d: nine), [15] the word, [16] the windows grown down (0147e) */
++void hosted_zero_fill_around_perf(uint64_t out[17]);
++void
++hosted_zero_fill_around_perf(uint64_t out[17])
++{
++	out[0] = os_atomic_load(&hosted_zfa_windows, relaxed);
++	out[1] = os_atomic_load(&hosted_zfa_tried, relaxed);
++	out[2] = os_atomic_load(&hosted_zfa_filled, relaxed);
++	out[3] = os_atomic_load(&hosted_zfa_short, relaxed);
++	out[4] = os_atomic_load(&hosted_zfa_present, relaxed);
++	out[5] = os_atomic_load(&hosted_zfa_paged, relaxed);
++	for (unsigned i = 0; i < HZF_NR; i++) {
++		out[6 + i] = os_atomic_load(&hosted_zfa_refused[i], relaxed);
++	}
++	out[15] = hosted_zero_fill_around_pages;
++	out[16] = os_atomic_load(&hosted_zfa_down, relaxed);
++}
+ #endif /* XNU_HOSTED */
+ 
+ static boolean_t
+@@ -6890,6 +7079,12 @@
+ 			/* These aren't possible but needed to make the switch exhaustive */
+ 			break;
+ 		case VM_FAULT_MEMORY_SHORTAGE:
++#if XNU_HOSTED
++			if (fault_info->fi_hosted_prefill) {
++				kr = KERN_ABORTED;      /* 0147: a zero fill-around page never waits for free memory */
++				goto done;
++			}
++#endif /* XNU_HOSTED */
+ 			if (vm_page_wait((fault_info->fi_change_wiring) ?
+ 			    THREAD_UNINT :
+ 			    THREAD_ABORTSAFE)) {
+@@ -7438,7 +7633,8 @@
+ 	thread_interrupt_level(interruptible_state);
+ #if XNU_HOSTED
+ 	/* 0143: the kind of each resolved fault of a task, for oneios-top's per-process split (a neighbour's map is not one) */
+-	if (kr == KERN_SUCCESS && original_map != kernel_map && !fault_info->fi_hosted_resident_only) {
++	if (kr == KERN_SUCCESS && original_map != kernel_map && !fault_info->fi_hosted_resident_only &&
++	    !fault_info->fi_hosted_prefill) {
+ 		unsigned hosted_kind;
+ 		switch (type_of_fault) {
+ 		case DBG_ZERO_FILL_FAULT:
+diff --git a/osfmk/vm/vm_object_xnu.h b/osfmk/vm/vm_object_xnu.h
+--- a/osfmk/vm/vm_object_xnu.h
++++ b/osfmk/vm/vm_object_xnu.h
+@@ -125,7 +125,8 @@
+ 	/* boolean_t */ fi_no_sleep:1,
+ #if XNU_HOSTED
+ 	/* boolean_t */ fi_hosted_resident_only:1,       /* OneiOS hosted 0143: map only a plain resident page, else fail */
+-	    __vm_object_fault_info_unused_bits:18;
++	/* boolean_t */ fi_hosted_prefill:1,             /* OneiOS hosted 0147: a zero fill-around page: never wait for memory */
++	    __vm_object_fault_info_unused_bits:17;
+ #else
+ 	    __vm_object_fault_info_unused_bits:19;
+ #endif /* XNU_HOSTED */

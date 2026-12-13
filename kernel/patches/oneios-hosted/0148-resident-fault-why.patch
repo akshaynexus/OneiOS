@@ -1,0 +1,624 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -3180,6 +3180,7 @@ pmap_create_options_internal(
+ 	bzero(p->hosted_around, sizeof(p->hosted_around));            /* 0050 */
+ 	p->hosted_nested_pages = NULL;                                  /* 0101 */
+ 	p->hosted_unnest_pending = NULL;                                /* 0144 */
++	bzero(p->hosted_drops, sizeof(p->hosted_drops));                /* 0148 */
+ #endif
+ 	p->type = PMAP_TYPE_USER;
+ 
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -513,6 +513,9 @@ struct pmap {
+ 	/* 0144: the 0101 page bitmaps of nested blocks this task unnested and has not touched since (hosted_pmap.h,
+ 	 * hosted_unnest_keep): HOSTED_UNNEST_SLOTS slots of { block address, bitmap }. NULL: none. */
+ 	void *hosted_unnest_pending;
++	/* 0148: the pages this pmap's last flushes dropped, a word each (osfmk/arm64/hosted/hosted_miss.h: the page, why the
++	 * pmap flushed, whether a kernel thread flushed); 32 slots by the page number. Under hosted_tlb_word. */
++	uint64_t hosted_drops[32];
+ #endif /* XNU_HOSTED */
+ };
+ 
+diff --git a/osfmk/arm64/hosted/hosted.h b/osfmk/arm64/hosted/hosted.h
+--- a/osfmk/arm64/hosted/hosted.h
++++ b/osfmk/arm64/hosted/hosted.h
+@@ -168,6 +168,9 @@ extern bool hosted_user_fill(struct pmap *pmap, uint64_t va, uint32_t access);
+ #define HOSTED_WHY_COUNT 8
+ /* 0101: the trap path's fill, which also takes a reference or modified fault (*fast: filled that way) */
+ extern bool hosted_user_fill_trap(struct pmap *pmap, uint64_t va, uint32_t access, bool *fast);
++/* 0148: why a failed fill goes to vm_fault (HOSTED_MISS_*, hosted_miss.h); oneios-protect-rearm-write's pmap half */
++extern unsigned hosted_user_miss(struct pmap *pmap, uint64_t va, uint32_t access);
++extern bool hosted_pmap_rearm_write(struct pmap *pmap, uint64_t va, unsigned int pn);
+ extern void hosted_pmap_destroy(struct pmap *pmap);
+ extern uint64_t hosted_pmap_task(struct pmap *pmap);
+ extern int hosted_copy_user(struct pmap *pmap, uint64_t uaddr, void *kaddr, uint64_t size, bool to_user);
+@@ -186,6 +189,9 @@ extern void hosted_text_original_done(void);
+ 
+ /* hosted_user.c, OneiOS 0143: the kind of a task's resolved vm_fault, for oneios-top's per-process split */
+ extern void hosted_top_note_fault_kind(unsigned kind);   /* 0 zero fill, 1 copy, 2 page-in, 3 decompressed, 4 resident */
++/* 0148: a resident one with its entry's VM tag (the miss is read from the thread); vm_map.c's rearm counts */
++extern void hosted_top_note_resident(unsigned tag);
++extern void hosted_note_rearm(unsigned what, uint64_t n);
+ 
+ /* hosted_user.c: user mode (hosted_thread_exception_return is in hosted_asm.s) */
+ struct thread;
+diff --git a/osfmk/arm64/hosted/hosted_miss.h b/osfmk/arm64/hosted/hosted_miss.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/hosted/hosted_miss.h
+@@ -0,0 +1,117 @@
++/*
++ * OneiOS hosted 0148: why a user fault's page was in memory but not in the task's tables (a "resident" vm_fault).
++ * Plain C, no kernel types: kernel/tests/miss-class.c builds it on the host.
++ *
++ * Each user pmap keeps HOSTED_DROP_SLOTS words of the pages its flushes dropped last (hosted_pmap.h,
++ * hosted_drop_note): the page's address and, in its low bits, why the pmap flushed (0101's HOSTED_WHY_*) and whether
++ * a kernel thread (the pageout, the compressor) or a task's thread flushed. When a trap's fill fails, the page's
++ * word is taken and, with the entry the fill saw, names the miss (HOSTED_MISS_*). The miss rides to vm_fault in
++ * bits 3..6 of the thread's hosted_refill (the page | XH_PROT_* word; 16 KiB pages leave bits 3..13 free) and is
++ * counted when vm_fault resolves the fault as resident.
++ */
++#ifndef HOSTED_MISS_H
++#define HOSTED_MISS_H
++
++#ifndef KERNEL                          /* the host test; the kernel has both from its own headers */
++#include <stdbool.h>
++#include <stdint.h>
++#endif
++
++#define HOSTED_DROP_SLOTS      32u
++#define HOSTED_DROP_PAGE_SHIFT 14u              /* 16 KiB pages */
++#define HOSTED_DROP_VALID      0x1ull
++#define HOSTED_DROP_KERNEL     0x2ull
++#define HOSTED_DROP_WHY_SHIFT  2u               /* 4 bits of 0101's HOSTED_WHY_* */
++#define HOSTED_DROP_MAX_PAGES  16u              /* a flush of more pages notes its first 16 */
++
++/* 0101's causes as pmap.c numbers them (HOSTED_WHY_OTHER first); a test checks the two agree. */
++enum {
++	HOSTED_MISS_WHY_OTHER, HOSTED_MISS_WHY_REMOVE, HOSTED_MISS_WHY_PROTECT, HOSTED_MISS_WHY_PAGE_PROTECT,
++	HOSTED_MISS_WHY_REFMOD, HOSTED_MISS_WHY_UPGRADE, HOSTED_MISS_WHY_ENTER, HOSTED_MISS_WHY_TABLE,
++};
++
++/* The miss classes. 0 is "no user trap" (a kernel copy's fault on user memory, or no miss noted). */
++enum {
++	HOSTED_MISS_NONE,
++	HOSTED_MISS_KERNEL_DROP,        /* no entry: dropped by a kernel thread's page op (the pageout disconnects) */
++	HOSTED_MISS_TASK_DROP,          /* no entry: dropped by a task's page op (copy push, purgeable, wire) */
++	HOSTED_MISS_REMOVED,            /* no entry: pmap_remove (munmap, vm_deallocate, MADV_FREE) */
++	HOSTED_MISS_OTHER_DROP,         /* no entry: another flush (tables, enter, protect to none) */
++	HOSTED_MISS_UNSEEN,             /* no entry and no drop noted: never mapped here, or dropped long ago */
++	HOSTED_MISS_RO_PROTECT,         /* a write to a read-only entry that vm_protect made read-only */
++	HOSTED_MISS_RO_PAGE,            /* a write to a read-only entry a page op made read-only (copy setup) */
++	HOSTED_MISS_RO_UNSEEN,          /* a write to a read-only entry, no drop noted */
++	HOSTED_MISS_OTHER,              /* execute, outside the RAM window, another map's fault */
++	HOSTED_MISS_N
++};
++
++static inline uint64_t
++hosted_drop_word(uint64_t va, unsigned why, bool kernel)
++{
++	return (va & ~((1ull << HOSTED_DROP_PAGE_SHIFT) - 1)) | ((uint64_t)(why & 0xf) << HOSTED_DROP_WHY_SHIFT) |
++	       (kernel ? HOSTED_DROP_KERNEL : 0) | HOSTED_DROP_VALID;
++}
++
++static inline unsigned
++hosted_drop_slot(uint64_t va)
++{
++	return (unsigned)((va >> HOSTED_DROP_PAGE_SHIFT) & (HOSTED_DROP_SLOTS - 1));
++}
++
++/* Whether the slot's word is a drop of the page at va. */
++static inline bool
++hosted_drop_is(uint64_t word, uint64_t va)
++{
++	return (word & HOSTED_DROP_VALID) != 0 &&
++	       (word & ~((1ull << HOSTED_DROP_PAGE_SHIFT) - 1)) == (va & ~((1ull << HOSTED_DROP_PAGE_SHIFT) - 1));
++}
++
++/*
++ * The miss of a failed fill: valid is whether the entry was valid, ro_write whether the access was a write to a
++ * read-only entry (any other failure of a valid entry is OTHER), word the page's drop word or 0.
++ */
++static inline unsigned
++hosted_miss_class(bool valid, bool ro_write, uint64_t word)
++{
++	unsigned why = (unsigned)((word >> HOSTED_DROP_WHY_SHIFT) & 0xf);
++	bool seen = (word & HOSTED_DROP_VALID) != 0, kernel = (word & HOSTED_DROP_KERNEL) != 0;
++
++	if (!valid) {
++		if (!seen) {
++			return HOSTED_MISS_UNSEEN;
++		}
++		if (why == HOSTED_MISS_WHY_REMOVE) {
++			return HOSTED_MISS_REMOVED;
++		}
++		if (why == HOSTED_MISS_WHY_PAGE_PROTECT || why == HOSTED_MISS_WHY_REFMOD) {
++			return kernel ? HOSTED_MISS_KERNEL_DROP : HOSTED_MISS_TASK_DROP;
++		}
++		return HOSTED_MISS_OTHER_DROP;
++	}
++	if (!ro_write) {
++		return HOSTED_MISS_OTHER;
++	}
++	if (seen && why == HOSTED_MISS_WHY_PROTECT) {
++		return HOSTED_MISS_RO_PROTECT;
++	}
++	if (seen && why == HOSTED_MISS_WHY_PAGE_PROTECT) {
++		return HOSTED_MISS_RO_PAGE;
++	}
++	return HOSTED_MISS_RO_UNSEEN;
++}
++
++/* The miss in a thread's hosted_refill word (bits 3..6), and back. */
++static inline uint64_t
++hosted_miss_put(uint64_t refill, unsigned miss)
++{
++	return (refill & ~(0xfull << 3)) | ((uint64_t)(miss < HOSTED_MISS_N ? miss : HOSTED_MISS_OTHER) << 3);
++}
++
++static inline unsigned
++hosted_miss_get(uint64_t refill)
++{
++	unsigned miss = (unsigned)((refill >> 3) & 0xf);
++	return miss < HOSTED_MISS_N ? miss : HOSTED_MISS_NONE;
++}
++
++#endif /* HOSTED_MISS_H */
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -23,6 +23,7 @@
+ #if XNU_HOSTED
+ 
+ #include <arm64/hosted/hosted.h>
++#include <arm64/hosted/hosted_miss.h>      /* 0148 */
+ 
+ #define HPC(name, a1, a2, a3, a4, a5) \
+ 	hosted_hc(HOSTED_FN(name), hosted_cpu(), (uint64_t)(a1), (uint64_t)(a2), (uint64_t)(a3), (uint64_t)(a4), (uint64_t)(a5))
+@@ -1439,6 +1440,81 @@ hosted_user_fill_trap(pmap_t pmap, uint64_t va, uint32_t access, bool *fast)
+ 	return false;
+ }
+ 
++/*
++ * 0148: why the fill of a user fault failed, as a HOSTED_MISS_* (hosted_miss.h), when the fault goes on to vm_fault;
++ * the page's drop note (hosted_drop_note) is taken. Thread context, no locks held; the same locks as the fill.
++ */
++unsigned
++hosted_user_miss(pmap_t pmap, uint64_t va, uint32_t access)
++{
++	if (pmap == NULL || pmap == kernel_pmap || pmap->type != PMAP_TYPE_USER || pmap->hosted_task == 0) {
++		return HOSTED_MISS_OTHER;
++	}
++	va &= ~(uint64_t)ARM_PGMASK;
++	pmap_lock(pmap, PMAP_LOCK_SHARED);
++	uint32_t old = hosted_utlb_lock(pmap);
++	pt_entry_t pte = hosted_walk(pmap, va);
++	uint64_t *slot = &pmap->hosted_drops[hosted_drop_slot(va)];
++	uint64_t word = hosted_drop_is(*slot, va) ? *slot : 0;
++	if (word != 0) {
++		*slot = 0;
++	}
++	hosted_utlb_unlock(pmap, old);
++	pmap_unlock(pmap, PMAP_LOCK_SHARED);
++
++	bool valid = (pte & ARM_PTE_TYPE_MASK) == ARM_PTE_TYPE_VALID;
++	unsigned ap = (unsigned)((pte & ARM_PTE_APMASK) >> 6);
++	bool ro_write = valid && (access & XH_PROT_WRITE) && !(access & XH_PROT_EXEC) && ap == AP_RORO &&
++	    (hosted_pa_in_window(pte_to_pa(pte)) || hosted_pa_in_gpu_pool(pte_to_pa(pte)));
++	return hosted_miss_class(valid, ro_write, word);
++}
++
++/*
++ * 0148, oneios-protect-rearm-write=1 (default 0): a vm_protect that gives write back (read-only, then read-write
++ * again) leaves the pages it had made read-only waiting for vm_fault: vm_map_protect never asks the pmap for write,
++ * so the first write to each page is a protection fault that vm_fault resolves as "resident" (the page is there, in
++ * the entry's own object). Here that is a trap to vm_fault and back, about 28 us a page against 3 us for a fill.
++ * vm_map.c (hosted_protect_rearm_entry) picks the pages vm_fault would give write to at once and asks this for each:
++ * a valid, read-only user entry of that page gets the pmap's "writable, not yet modified" mark (the same state
++ * pmap_enter gives a clean page mapped for write), so the first write is the modified fault, which arm_fast_fault
++ * takes on the fill path (hosted_user_fill_trap) and which records the page as modified. Nothing gains access here:
++ * the entry stays read-only until that fault, and the host mapping is not touched. The pmap's lock shared, the
++ * page's PV lock, as arm_fast_fault takes them.
++ */
++bool
++hosted_pmap_rearm_write(pmap_t pmap, uint64_t va, unsigned int pn)
++{
++	bool done = false;
++
++	if (pmap == NULL || pmap == kernel_pmap || pmap->type != PMAP_TYPE_USER) {
++		return false;
++	}
++	const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
++	pmap_paddr_t pa = ptoa(pn);
++	if (!pa_valid(pa)) {
++		return false;
++	}
++	pmap_lock(pmap, PMAP_LOCK_SHARED);
++	pt_entry_t *ptep = pmap_pte(pmap, va);
++	if (ptep != PT_ENTRY_NULL) {
++		unsigned int pai = pa_index(pa);
++		pvh_lock(pai);
++		pt_entry_t spte = *((volatile pt_entry_t *)ptep);
++		if (spte != ARM_PTE_EMPTY && !ARM_PTE_IS_COMPRESSED(spte, ptep) &&
++		    (spte & ARM_PTE_TYPE_MASK) == ARM_PTE_TYPE_VALID && pte_to_pa(spte) == pa &&
++		    (spte & ARM_PTE_APMASK) == pt_attr_leaf_ro(pt_attr) && !pte_was_writeable(spte)) {
++			pt_entry_t tmplate = spte;
++			pte_set_was_writeable(tmplate, true);
++			write_pte_fast(ptep, tmplate);
++			FLUSH_PTE();
++			done = true;
++		}
++		pvh_unlock(pai);
++	}
++	pmap_unlock(pmap, PMAP_LOCK_SHARED);
++	return done;
++}
++
+ void hosted_pmap_fast_stats(uint64_t out[2]);
+ void
+ hosted_pmap_fast_stats(uint64_t out[2])
+@@ -1473,6 +1549,43 @@ hosted_task_unmap_locked(pmap_t pmap, uint64_t va, uint64_t size)
+ 	}
+ }
+ 
++/*
++ * 0148: the pages a flush of a user pmap dropped, noted with why (0101's cause) and whether a kernel thread flushed
++ * (the pageout and the compressor run in kernel_map; a task's own call runs in its map). The pmap's TLB word held, as
++ * by hosted_user_miss, which takes the note. A flush of more than HOSTED_DROP_MAX_PAGES pages notes its first ones:
++ * a report, the flush itself is not changed.
++ */
++static uint64_t hosted_drop_notes, hosted_drop_wide;
++_Static_assert(sizeof(((struct pmap *)0)->hosted_drops) == HOSTED_DROP_SLOTS * sizeof(uint64_t), "pmap.h's hosted_drops");
++_Static_assert(HOSTED_WHY_REMOVE == HOSTED_MISS_WHY_REMOVE && HOSTED_WHY_PROTECT == HOSTED_MISS_WHY_PROTECT &&
++    HOSTED_WHY_PAGE_PROTECT == HOSTED_MISS_WHY_PAGE_PROTECT && HOSTED_WHY_REFMOD == HOSTED_MISS_WHY_REFMOD &&
++    HOSTED_WHY_TABLE == HOSTED_MISS_WHY_TABLE, "hosted_miss.h's causes are pmap.c's HOSTED_WHY_*");
++
++static void
++hosted_drop_note(pmap_t pmap, uint64_t va, uint64_t end, unsigned why)
++{
++	if (end - va >= hosted_info.user_va_limit / 2) {
++		return;                 /* the whole address space (a task's end, an ASID flush) */
++	}
++	const bool kernel = current_map() == kernel_map;
++	unsigned pages = 0;
++	for (uint64_t at = va; at < end && pages < HOSTED_DROP_MAX_PAGES; at += ARM_PGBYTES, pages++) {
++		pmap->hosted_drops[hosted_drop_slot(at)] = hosted_drop_word(at, why, kernel);
++	}
++	os_atomic_add(&hosted_drop_notes, pages, relaxed);
++	if (end > va + (uint64_t)HOSTED_DROP_MAX_PAGES * ARM_PGBYTES) {
++		os_atomic_inc(&hosted_drop_wide, relaxed);
++	}
++}
++
++void hosted_pmap_drop_stats(uint64_t out[2]);
++void
++hosted_pmap_drop_stats(uint64_t out[2])
++{
++	out[0] = os_atomic_load(&hosted_drop_notes, relaxed);
++	out[1] = os_atomic_load(&hosted_drop_wide, relaxed);
++}
++
+ /* The pmap changed entries in [va, va + size) and invalidates them. */
+ void
+ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+@@ -1516,6 +1629,7 @@ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+ 		hosted_why_here.flushes[why]++;         /* 0101: masked, so this vCPU's */
+ 		hosted_why_here.unmaps[why] += pmap->hosted_task != 0;
+ 		hosted_task_unmap_locked(pmap, va, end - va);
++		hosted_drop_note(pmap, va, end, why);              /* 0148 */
+ 		os_atomic_inc(&hosted_unmap_stats.own, relaxed);
+ 		hosted_utlb_unlock(pmap, old);
+ 		return;
+@@ -1536,6 +1650,7 @@ hosted_tlb_flush_region(pmap_t pmap, uint64_t va, uint64_t size)
+ 			uint32_t old = hosted_utlb_lock(user);
+ 			if (pmap->type != PMAP_TYPE_NESTED || hosted_nested_seen(user, pmap, va, end)) {
+ 				hosted_task_unmap_locked(user, va, end - va);     /* 0101: and forgets the range's pages */
++				hosted_drop_note(user, va, end, why);      /* 0148 */
+ 				fanned++;
+ 			} else {
+ 				skipped++;
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -52,6 +52,7 @@
+ 
+ #include <arm64/hosted/hosted.h>
+ #include <mach/shared_region.h>         /* 0080 */
++#include <arm64/hosted/hosted_miss.h>    /* 0148 */
+ 
+ extern void sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, bool did_initiate_panic_lockdown);
+ extern void psignal(void *, int);
+@@ -161,6 +162,7 @@ struct hosted_top_slot {
+ 	uint64_t call_n[HOSTED_TOP_CALLS], call_t[HOSTED_TOP_CALLS];
+ 	uint64_t sr_pc, sr_lr, sr_prot;         /* the last shared-region vm_protect: where the call came from */
+ 	uint64_t kinds[5];                      /* 0143: resolved vm_faults: zero fill, copy, page-in, decompressed, resident */
++	uint64_t resident_why[3];               /* 0148: of the resident: dropped by the kernel, read-only after vm_protect, not seen */
+ };
+ static struct hosted_top_slot hosted_top[HOSTED_TOP_SLOTS];
+ static uint32_t hosted_top_lines = 6;
+@@ -228,6 +230,44 @@ hosted_top_note_fault_kind(unsigned kind)
+ 	}
+ }
+ 
++/*
++ * 0148: the resident vm_faults of tasks (vm_fault.c, after hosted_top_note_fault_kind(4)): why the page's fill failed
++ * at the trap (HOSTED_MISS_*, from the thread's hosted_refill, set by the trap path before vm_fault) and the VM tag of
++ * the entry (VME_ALIAS: VM_MEMORY_MALLOC_*, IOSurface, CoreAnimation, ...; 0 for most file mappings). The oneios-perf
++ * 0148 lines print them each period; oneios-top splits each process's resident count.
++ */
++static uint64_t hosted_resident_miss[HOSTED_MISS_N];
++static uint64_t hosted_resident_tag[256];
++static uint64_t hosted_rearm[6];                /* calls, pages; refused: entry, object, page, entry not read-only */
++
++void
++hosted_top_note_resident(unsigned tag)
++{
++	thread_t thread = current_thread();
++	unsigned miss = hosted_miss_get(thread->machine.hosted_refill);
++	os_atomic_inc(&hosted_resident_miss[miss], relaxed);
++	os_atomic_inc(&hosted_resident_tag[tag & 0xff], relaxed);
++	struct hosted_top_slot *s = hosted_top_slot();
++	if (s == NULL) {
++		return;
++	}
++	if (miss == HOSTED_MISS_KERNEL_DROP) {
++		os_atomic_inc(&s->resident_why[0], relaxed);
++	} else if (miss == HOSTED_MISS_RO_PROTECT) {
++		os_atomic_inc(&s->resident_why[1], relaxed);
++	} else if (miss == HOSTED_MISS_UNSEEN) {
++		os_atomic_inc(&s->resident_why[2], relaxed);
++	}
++}
++
++void
++hosted_note_rearm(unsigned what, uint64_t n)
++{
++	if (what < sizeof(hosted_rearm) / sizeof(hosted_rearm[0])) {
++		os_atomic_add(&hosted_rearm[what], n, relaxed);
++	}
++}
++
+ /* hosted_pmap.h: a host unmap order for pmap's task (own: the pmap is the current thread's) */
+ void hosted_top_note_unmap(pmap_t pmap);
+ void
+@@ -1047,7 +1087,9 @@ hosted_user_loop(void)
+ 				}
+ 				continue;
+ 			}
+-			thread->machine.hosted_refill = (far & ~(uint64_t)ARM_PGMASK) | access;
++			/* 0148: and why the fill failed, for vm_fault's count of resident faults (hosted_miss.h) */
++			thread->machine.hosted_refill = hosted_miss_put((far & ~(uint64_t)ARM_PGMASK) | access,
++			    hosted_user_miss(thread->machine.hosted_pmap, far, access));
+ 			(void)ml_set_interrupts_enabled(FALSE);
+ 			hosted_perf_trap(HOSTED_PERF_K_VM_FAULT, 0);
+ 			break;
+@@ -1318,15 +1360,16 @@ hosted_top_report(uint64_t wall_us)
+ 		if (best == NULL) {
+ 			break;
+ 		}
+-		char line[640];                 /* 0143: 512 + the resolved split */
++		char line[720];                 /* 0143: 512 + the resolved split; 0148: + the resident split */
+ 		unsigned used = 0;
+ 		int cpu = hosted_top_cpu(best->pid, wall_us);
+ 		used += (unsigned)snprintf(line + used, sizeof(line) - used,
+ 		    "%s[%d] cpu %d%%, %llu traps %llu us: vm_fault %llu (%llu us), fills %llu, own unmaps %llu; resolved: "
+-		    "zero fill %llu, copy %llu, page-in %llu, decompressed %llu, resident %llu; calls",
++		    "zero fill %llu, copy %llu, page-in %llu, decompressed %llu, resident %llu (dropped by the kernel %llu, read-only "
++		    "after vm_protect %llu, not dropped lately %llu); calls",
+ 		    best->name, best->pid, cpu, best->traps, hosted_perf_us(best->ticks), best->vm_faults,
+ 		    hosted_perf_us(best->vm_fault_ticks), best->fills, best->unmaps, best->kinds[0], best->kinds[1],
+-		    best->kinds[2], best->kinds[3], best->kinds[4]);
++		    best->kinds[2], best->kinds[3], best->kinds[4], best->resident_why[0], best->resident_why[1], best->resident_why[2]);
+ 		for (unsigned k = 0; k < 6 && used < sizeof(line) - 48; k++) {
+ 			unsigned top = HOSTED_TOP_CALLS;
+ 			for (unsigned i = 0; i < HOSTED_TOP_CALLS; i++) {
+@@ -1465,6 +1508,62 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
+ 			un_last[3] = un[4];
+ 			un_last[4] = un[5];
+ 		}
++		{
++			/*
++			 * 0148: the tasks' resident vm_faults (a page in memory that only needed mapping) by why the trap's fill
++			 * failed, the six VM tags most of them were in, and oneios-protect-rearm-write's work. Two lines.
++			 */
++			extern void hosted_pmap_drop_stats(uint64_t out[2]);
++			static uint64_t miss_last[HOSTED_MISS_N], tag_last[256], rearm_last[6], drop_last[2];
++			uint64_t miss[HOSTED_MISS_N], drop[2], all = 0;
++			for (unsigned i = 0; i < HOSTED_MISS_N; i++) {
++				uint64_t now = os_atomic_load(&hosted_resident_miss[i], relaxed);
++				miss[i] = now - miss_last[i];
++				miss_last[i] = now;
++				all += miss[i];
++			}
++			hosted_pmap_drop_stats(drop);
++			printf("oneios-perf:   0148: resident vm_faults %llu: no entry: dropped by the kernel (pageout) %llu, by a task's "
++			    "page op %llu, removed %llu, other flush %llu, not dropped lately %llu; read-only on write: after vm_protect "
++			    "%llu, after a page op %llu, other %llu; other %llu; not from a user trap %llu; drops noted %llu (wide %llu)\n",
++			    all, miss[HOSTED_MISS_KERNEL_DROP], miss[HOSTED_MISS_TASK_DROP], miss[HOSTED_MISS_REMOVED],
++			    miss[HOSTED_MISS_OTHER_DROP], miss[HOSTED_MISS_UNSEEN], miss[HOSTED_MISS_RO_PROTECT], miss[HOSTED_MISS_RO_PAGE],
++			    miss[HOSTED_MISS_RO_UNSEEN], miss[HOSTED_MISS_OTHER], miss[HOSTED_MISS_NONE], drop[0] - drop_last[0],
++			    drop[1] - drop_last[1]);
++			drop_last[0] = drop[0];
++			drop_last[1] = drop[1];
++			uint64_t tags[256];
++			for (unsigned i = 0; i < 256; i++) {
++				uint64_t now = os_atomic_load(&hosted_resident_tag[i], relaxed);
++				tags[i] = now - tag_last[i];
++				tag_last[i] = now;
++			}
++			char line[256];
++			unsigned used = (unsigned)snprintf(line, sizeof(line), "oneios-perf:   0148: resident by VM tag:");
++			for (unsigned k = 0; k < 6 && used < sizeof(line) - 32; k++) {
++				unsigned top = 256;
++				for (unsigned i = 0; i < 256; i++) {
++					if (tags[i] != 0 && (top == 256 || tags[i] > tags[top])) {
++						top = i;
++					}
++				}
++				if (top == 256) {
++					break;
++				}
++				used += (unsigned)snprintf(line + used, sizeof(line) - used, " %u:%llu", top, tags[top]);
++				tags[top] = 0;
++			}
++			uint64_t ra[6];
++			for (unsigned i = 0; i < 6; i++) {
++				uint64_t now = os_atomic_load(&hosted_rearm[i], relaxed);
++				ra[i] = now - rearm_last[i];
++				rearm_last[i] = now;
++			}
++			extern uint32_t hosted_protect_rearm_write;     /* vm_map.c */
++			printf("%s; vm_protect write rearm (oneios-protect-rearm-write=%u): entries %llu, pages %llu; refused: entry "
++			    "%llu, object %llu, page %llu, entry not read-only %llu\n", line, hosted_protect_rearm_write, ra[0], ra[1],
++			    ra[2], ra[3], ra[4], ra[5]);
++		}
+ 		/* 0075: the fills' time is their own (a fill whose thread was switched out is counted here, not timed); the kernel's
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -7645,6 +7645,9 @@ done:
+ 			break;
+ 		}
+ 		hosted_top_note_fault_kind(hosted_kind);
++		if (hosted_kind == 4) {
++			hosted_top_note_resident(fault_info->user_tag);  /* 0148: why the page was not in the tables, its tag */
++		}
+ 	}
+ #endif /* XNU_HOSTED */
+ 
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -5826,6 +5826,113 @@ vm_map_protect_hosted_noop(vm_map_t map, vm_map_offset_t start, vm_map_offset_t
+ 	vm_map_range_sh_unlock(ctx, &map);
+ 	return nested && same;
+ }
++
++/*
++ * OneiOS hosted 0148, oneios-protect-rearm-write=1 (default 0): a vm_protect that gives an entry write back. Stock XNU
++ * asks the pmap for the new protection minus write ("it would cause copy-on-write to fail"), so after
++ * read-only -> read-write every page the entry had mapped stays read-only and its first write is a protection fault
++ * that vm_fault resolves as resident. On the phone that fault is a trap to vm_fault and back (about 28 us) and it
++ * follows nearly every vm_protect: backboardd 6.0-6.6 resident faults per vm_protect over 40 periods of two boots
++ * (spam1, dec1: 12,528 for 1,907 calls, 31,886 for 4,963), sapd-ios 9.7.
++ *
++ * vm_fault would give such a write at once, without a copy, when the page is in the entry's own object and nothing
++ * else needs to see the write first. Exactly those pages are re-armed here: the pmap marks their read-only entries
++ * "writable, not yet modified" (hosted_pmap_rearm_write), so the first write is the modified fault arm_fast_fault
++ * takes on the fill path, which sets the page modified as vm_fault's write would have made it dirty. Entries: not a
++ * submap, no copy needed, not JIT or TPRO, no user debug, no superpage, write in the current and maximum protection,
++ * no pmap protection policy. Objects: anonymous, alive, not private or physically contiguous, not code signed, no copy
++ * object (a copy-delay copy must get the page before it changes), not volatile or empty purgeable, not the
++ * compressor's. Pages: resident and plain (not busy, absent, in error, unusual, being cleaned or laundered,
++ * overwritten, precious or freed when done), mapped for write before (vmp_wpmapped: this only gives back what the
++ * read-only protect took), no code-signing state. The map's range lock is held exclusive (vm_map_protect), the object
++ * lock shared; the pmap takes its lock and the page's PV lock as arm_fast_fault does (object -> pmap, as vm_fault_enter).
++ * Counted on the oneios-perf 0148 line (entries, pages, refusals).
++ */
++TUNABLE(uint32_t, hosted_protect_rearm_write, "oneios-protect-rearm-write", 0);
++extern bool hosted_pmap_rearm_write(pmap_t pmap, uint64_t va, unsigned int pn);
++extern void hosted_note_rearm(unsigned what, uint64_t n);
++#define HOSTED_REARM_ENTRIES 0
++#define HOSTED_REARM_PAGES   1
++#define HOSTED_REARM_ENTRY   2
++#define HOSTED_REARM_OBJECT  3
++#define HOSTED_REARM_PAGE    4
++#define HOSTED_REARM_PTE     5
++
++static bool
++hosted_rearm_page_ok(vm_page_t m)
++{
++	return m != VM_PAGE_NULL && !m->vmp_busy && !m->vmp_absent && !m->vmp_error && !m->vmp_unusual &&
++	       !m->vmp_cleaning && !m->vmp_laundry && !m->vmp_overwriting && !m->vmp_restart && !m->vmp_precious &&
++	       !m->vmp_free_when_done && !vm_page_is_fictitious(m) && m->vmp_pmapped && m->vmp_wpmapped &&
++	       m->vmp_cs_validated == 0 && m->vmp_cs_tainted == 0
++#if CONFIG_TRACK_UNMODIFIED_ANON_PAGES
++	       && !m->vmp_unmodified_ro           /* vm_fault clears it (and the compressor's copy) on the write */
++#endif /* CONFIG_TRACK_UNMODIFIED_ANON_PAGES */
++	       ;
++}
++
++static void
++hosted_protect_rearm_entry(vm_map_t map, vm_map_entry_t entry)
++{
++	if (entry->is_sub_map || entry->needs_copy || entry->used_for_jit || entry->used_for_tpro ||
++	    entry->vme_xnu_user_debug || entry->superpage_size || !(entry->protection & VM_PROT_WRITE) ||
++	    !(entry->max_protection & VM_PROT_WRITE) || map == kernel_map || map->pmap == kernel_pmap ||
++	    VM_MAP_PAGE_SHIFT(map) != PAGE_SHIFT ||
++	    pmap_has_prot_policy(map->pmap, entry->translated_allow_execute, entry->protection)) {
++		hosted_note_rearm(HOSTED_REARM_ENTRY, 1);
++		return;
++	}
++	vm_object_t object = VME_OBJECT(entry);
++	if (object == VM_OBJECT_NULL || object == compressor_object) {
++		hosted_note_rearm(HOSTED_REARM_OBJECT, 1);
++		return;
++	}
++	vm_object_lock_shared(object);
++	if (!object->internal || !object->alive || object->terminating || object->private || object->phys_contiguous ||
++	    object->code_signed || object->vo_copy != VM_OBJECT_NULL ||
++	    (object->purgable != VM_PURGABLE_DENY && object->purgable != VM_PURGABLE_NONVOLATILE)) {
++		vm_object_unlock(object);
++		hosted_note_rearm(HOSTED_REARM_OBJECT, 1);
++		return;
++	}
++	uint64_t pages = 0, refused = 0, not_ro = 0;
++	const vm_map_offset_t start = entry->vme_start, end = entry->vme_end;
++	const vm_object_offset_t base = VME_OFFSET(entry);
++	if (((end - start) >> PAGE_SHIFT) <= 1024) {
++		for (vm_map_offset_t va = start; va < end; va += PAGE_SIZE) {
++			vm_page_t m = vm_page_lookup(object, base + (va - start));
++			if (m == VM_PAGE_NULL) {
++				continue;
++			}
++			if (!hosted_rearm_page_ok(m)) {
++				refused++;
++			} else if (hosted_pmap_rearm_write(map->pmap, va, VM_PAGE_GET_PHYS_PAGE(m))) {
++				pages++;
++			} else {
++				not_ro++;
++			}
++		}
++	} else {
++		vm_page_t m;
++		vm_page_queue_iterate(&object->memq, m, vmp_listq) {
++			if (m->vmp_offset < base || m->vmp_offset >= base + (end - start)) {
++				continue;
++			}
++			if (!hosted_rearm_page_ok(m)) {
++				refused++;
++			} else if (hosted_pmap_rearm_write(map->pmap, start + (m->vmp_offset - base), VM_PAGE_GET_PHYS_PAGE(m))) {
++				pages++;
++			} else {
++				not_ro++;
++			}
++		}
++	}
++	vm_object_unlock(object);
++	hosted_note_rearm(HOSTED_REARM_ENTRIES, 1);
++	hosted_note_rearm(HOSTED_REARM_PAGES, pages);
++	hosted_note_rearm(HOSTED_REARM_PAGE, refused);
++	hosted_note_rearm(HOSTED_REARM_PTE, not_ro);
++}
+ #endif /* XNU_HOSTED */
+ 
+ /*
+@@ -6172,6 +6279,13 @@ vm_map_protect(
+ 				    prot,
+ 				    pmap_options,
+ 				    NULL);
++#if XNU_HOSTED
++				/* 0148: write given back: the pages vm_fault would make writable at once are re-armed */
++				if (hosted_protect_rearm_write != 0 && !(old_prot & VM_PROT_WRITE) &&
++				    (entry->protection & VM_PROT_WRITE) && prot != VM_PROT_NONE) {
++					hosted_protect_rearm_entry(cur_map, entry);
++				}
++#endif /* XNU_HOSTED */
+ 			}
+ 		}
+ 	}

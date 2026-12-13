@@ -1,0 +1,228 @@
+diff --git a/osfmk/arm64/hosted/hosted_machine.c b/osfmk/arm64/hosted/hosted_machine.c
+--- a/osfmk/arm64/hosted/hosted_machine.c
++++ b/osfmk/arm64/hosted/hosted_machine.c
+@@ -817,6 +817,216 @@
+ 	}
+ }
+ 
++
++/*
++ * OneiOS hosted (0141), a lasting tool: where an app's main thread is when it stops answering. ig2 and chk1
++ * (2026-12-12) have Instagram's main thread held 1.1 s at a story recording's start, and no log said on what. Boot
++ * arguments:
++ *   oneios-hang-proc=NAME   the process (as proc_best_name gives it, e.g. Instagram). Off without it: no thread is
++ *                           started and nothing of any task is read.
++ *   oneios-hang-ms=N        how long a stall is before it is said (default 300; sampled every 100 ms)
++ * Every 100 ms the process's first thread (its main thread) is looked at: a thread that has stayed blocked on the same
++ * wait, with no context switch in between, for N ms is said once (`oneios-hang: NAME[pid] main thread blocked N ms:
++ * hint H (block_hint.h), event E, svc x16 T | fault far F, pc lr and the return addresses up its frame pointers`),
++ * and again when it moves on (`... main thread on after N ms`). A thread found running or runnable in every sample for
++ * N ms is said as busy. The same stall again (the same hint, trap and frames) is a short line with a count. Frames are
++ * read from the task's map (vm_map_read_user) only once a stall crosses N ms; `oneios-tool sym` names them.
++ */
++#define HOSTED_HANG_FRAMES 16
++#define HOSTED_HANG_KINDS  64
++static char hosted_hang_name[64];
++static uint32_t hosted_hang_ms = 300;
++static struct { uint32_t signature, seen; } hosted_hang_kinds[HOSTED_HANG_KINDS];
++
++static uint64_t
++hosted_hang_elapsed_ms(uint64_t since, uint64_t now)
++{
++	uint64_t nano = 0;
++	absolutetime_to_nanoseconds(now - since, &nano);
++	return nano / NSEC_PER_MSEC;
++}
++
++/* The first process named so, with a reference (none: TASK_NULL). */
++static task_t
++hosted_hang_task(int *pid)
++{
++	task_t found = TASK_NULL, task;
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&tasks, task, task_t, tasks) {
++		void *bsd = task != kernel_task ? get_bsdtask_info(task) : NULL;
++		if (bsd != NULL && strcmp(proc_best_name((struct proc *)bsd), hosted_hang_name) == 0) {
++			task_reference(task);
++			*pid = proc_pid((struct proc *)bsd);
++			found = task;
++			break;
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	return found;
++}
++
++/* The task's first thread (its main thread), with a reference, read under the task's lock. */
++static thread_t
++hosted_hang_main(task_t task)
++{
++	thread_t thread = THREAD_NULL;
++	task_lock(task);
++	if (task->active && !queue_empty(&task->threads)) {
++		thread = (thread_t)queue_first(&task->threads);
++		thread_reference(thread);
++	}
++	task_unlock(task);
++	return thread;
++}
++
++static void
++hosted_hang_say_blocked(task_t task, thread_t thread, int pid, uint64_t ms)
++{
++	arm_saved_state_t *state = get_user_regs(thread);
++	uint64_t pc = 0, lr = 0, fp = 0, trap = 0, far = 0, frames[HOSTED_HANG_FRAMES];
++	uint32_t esr = 0, depth = 0, hint = (uint32_t)thread->block_hint, signature = 2166136261u, seen = 0;
++	if (state != NULL) {
++		pc = get_saved_state_pc(state);
++		lr = get_saved_state_lr(state);
++		fp = get_saved_state_fp(state);
++		trap = get_saved_state_reg(state, 16);
++		far = get_saved_state_far(state);
++		esr = (uint32_t)get_saved_state_esr(state);
++	}
++	const bool svc = (esr >> 26) == 0x15;
++	vm_map_t map = get_task_map_reference(task);
++	while (map != VM_MAP_NULL && depth < HOSTED_HANG_FRAMES && fp != 0 && (fp & 7) == 0) {
++		uint64_t pair[2];
++		if (vm_map_read_user(map, (vm_map_address_t)fp, pair, sizeof(pair)) != KERN_SUCCESS) {
++			break;
++		}
++		frames[depth++] = pair[1] & 0x7fffffffffffULL;
++		if (pair[0] <= fp) {
++			break;
++		}
++		fp = pair[0];
++	}
++	if (map != VM_MAP_NULL) {
++		vm_map_deallocate(map);
++	}
++	/* the stall's kind: its wait, its trap and the code that made it (FNV-1a over the words) */
++	uint64_t words[3 + HOSTED_HANG_FRAMES] = { hint, svc ? trap : (uint64_t)(esr >> 26) << 32, pc & 0x7fffffffffffULL };
++	for (uint32_t i = 0; i < depth; i++) {
++		words[3 + i] = frames[i];
++	}
++	for (uint32_t i = 0; i < 3 + depth; i++) {
++		for (int b = 0; b < 64; b += 8) {
++			signature = (signature ^ (uint32_t)((words[i] >> b) & 0xff)) * 16777619u;
++		}
++	}
++	for (uint32_t i = 0; i < HOSTED_HANG_KINDS; i++) {
++		if (hosted_hang_kinds[i].seen == 0 || hosted_hang_kinds[i].signature == signature) {
++			hosted_hang_kinds[i].signature = signature;
++			seen = ++hosted_hang_kinds[i].seen;
++			break;
++		}
++	}
++	if (seen > 1) {
++		printf("oneios-hang: %s[%d] main thread blocked %llu ms again as kind 0x%08x (%u times; hint 0x%x)\n",
++		    hosted_hang_name, pid, (unsigned long long)ms, signature, seen, hint);
++		return;
++	}
++	char line[HOSTED_HANG_FRAMES * 16 + 1];
++	size_t used = 0;
++	line[0] = 0;
++	for (uint32_t i = 0; i < depth; i++) {
++		used += (size_t)snprintf(line + used, sizeof(line) - used, " 0x%llx", (unsigned long long)frames[i]);
++	}
++	if (svc) {
++		printf("oneios-hang: %s[%d] main thread 0x%llx blocked %llu ms: hint 0x%x event 0x%llx state 0x%x, svc x16 %lld; "
++		    "kind 0x%08x: 0x%llx 0x%llx%s\n", hosted_hang_name, pid, (unsigned long long)thread_tid(thread),
++		    (unsigned long long)ms, hint, (unsigned long long)VM_KERNEL_UNSLIDE_OR_PERM(thread->wait_event), thread->state,
++		    (long long)trap, signature, (unsigned long long)(pc & 0x7fffffffffffULL), (unsigned long long)(lr & 0x7fffffffffffULL), line);
++	} else {
++		printf("oneios-hang: %s[%d] main thread 0x%llx blocked %llu ms: hint 0x%x event 0x%llx state 0x%x, fault esr 0x%x far 0x%llx; "
++		    "kind 0x%08x: 0x%llx 0x%llx%s\n", hosted_hang_name, pid, (unsigned long long)thread_tid(thread),
++		    (unsigned long long)ms, hint, (unsigned long long)VM_KERNEL_UNSLIDE_OR_PERM(thread->wait_event), thread->state,
++		    esr, (unsigned long long)far, signature, (unsigned long long)(pc & 0x7fffffffffffULL),
++		    (unsigned long long)(lr & 0x7fffffffffffULL), line);
++	}
++}
++
++static void
++hosted_hang_thread(__unused void *arg, __unused wait_result_t result)
++{
++	int last_pid = -1;
++	uint64_t last_tid = 0, since = 0;
++	event64_t last_event = 0;
++	uint32_t last_switches = 0;
++	bool last_waiting = false, said = false;
++	printf("oneios-hang: watching %s's main thread (stalls of %u ms; oneios-hang-proc)\n", hosted_hang_name, hosted_hang_ms);
++	for (;;) {
++		assert_wait_timeout((event_t)&hosted_hang_ms, THREAD_UNINT, 100, NSEC_PER_MSEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++		int pid = 0;
++		task_t task = hosted_hang_task(&pid);
++		thread_t thread = task != TASK_NULL ? hosted_hang_main(task) : THREAD_NULL;
++		const uint64_t now = mach_absolute_time();
++		if (thread == THREAD_NULL) {
++			if (task != TASK_NULL) {
++				task_deallocate(task);
++			}
++			last_pid = -1;
++			said = false;
++			continue;
++		}
++		const uint32_t state = thread->state, switches = thread->c_switch;
++		const event64_t event = thread->wait_event;
++		const bool waiting = (state & TH_WAIT) != 0;
++		const bool same = pid == last_pid && thread_tid(thread) == last_tid && waiting == last_waiting &&
++		    (waiting ? switches == last_switches && event == last_event : true);
++		const uint64_t ms = hosted_hang_elapsed_ms(since, now);
++		if (!same) {
++			if (said) {
++				printf("oneios-hang: %s[%d] main thread on after %llu ms %s\n", hosted_hang_name, last_pid,
++				    (unsigned long long)ms, last_waiting ? "blocked" : "busy");
++			}
++			since = now;
++			said = false;
++		} else if (!said && ms >= hosted_hang_ms) {
++			said = true;
++			if (waiting) {
++				hosted_hang_say_blocked(task, thread, pid, ms);
++			} else {
++				printf("oneios-hang: %s[%d] main thread 0x%llx busy %llu ms: running or runnable in each sample (state 0x%x, "
++				    "%u switches)\n", hosted_hang_name, pid, (unsigned long long)thread_tid(thread), (unsigned long long)ms,
++				    state, switches - last_switches);
++			}
++		}
++		last_pid = pid;
++		last_tid = thread_tid(thread);
++		last_waiting = waiting;
++		if (!same || waiting) {
++			last_switches = switches;
++		}
++		last_event = event;
++		thread_deallocate(thread);
++		task_deallocate(task);
++	}
++}
++
++static void
++hosted_hang_start(void)
++{
++	thread_t thread = THREAD_NULL;
++	/* the gate first: without the boot argument no thread starts and no task or thread is looked at */
++	if (!PE_parse_boot_argn("oneios-hang-proc", hosted_hang_name, sizeof(hosted_hang_name)) || hosted_hang_name[0] == 0) {
++		return;
++	}
++	(void)PE_parse_boot_argn("oneios-hang-ms", &hosted_hang_ms, sizeof(hosted_hang_ms));
++	if (hosted_hang_ms < 100) {
++		hosted_hang_ms = 100;
++	}
++	if (kernel_thread_start(hosted_hang_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ void hosted_user_backtrace_start(void);
+ void
+ hosted_user_backtrace_start(void)
+@@ -830,6 +1040,7 @@
+ 	hosted_perf_report_start();                     /* 0041 */
+ 	extern void oneios_iokit_busy_start(void);
+ 	oneios_iokit_busy_start();                      /* 0042 */
++	hosted_hang_start();                            /* 0141: oneios-hang-proc=NAME, off without it */
+ 	if (!PE_parse_boot_argn("oneios-ubt", hosted_ubt_names, sizeof(hosted_ubt_names)) || hosted_ubt_names[0] == 0) {
+ 		return;
+ 	}

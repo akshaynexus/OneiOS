@@ -350,6 +350,21 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: codec transport's wait policy (no ${CC:-cc})"
 fi
+# The encoder's properties (kernel/patches/oneios-hosted/codec/OneiOSCodecProps.h, which the staged DroidVMVTHost.cpp
+# includes, edit 13, 2026-12-12): the properties esup lists (AVAssetWriter's AverageBitRate for hvc1, zm187), the
+# reader of eset's and emul's property lists, and what a session's properties ask of the device; built as the picture
+# test is.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  props_test=(-std=c11 -O1 -g -Wall -Wextra $werror kernel/patches/oneios-hosted/codec/tests/test_props.c -o "$t/test_props")
+  "${CC:-cc}" -fsanitize=address,undefined "${props_test[@]}" 2> /dev/null || "${CC:-cc}" "${props_test[@]}" || fail "codec props: build"
+  "$t/test_props" || fail "codec props"
+  rm -rf "$t"
+  ok "codec encoder properties: the supported list, eset and emul, what the device is asked"
+else
+  echo "skipped: codec encoder properties (no ${CC:-cc})"
+fi
 # Hosted 0080's runs (osfmk/arm64/hosted/hosted_protect_ranges.h, the patch's new file as it adds it): every changed
 # page flushed, the runs exact while they fit, the span after a ninth run or out of order; 20,000 random cases
 # (kernel/tests/protect-ranges.c), built as the picture test is.
@@ -367,6 +382,29 @@ if command -v "${CC:-cc}" > /dev/null; then
   ok "0080: oneios-protect-runs' runs cover every changed page (20,000 random cases)"
 else
   echo "skipped: 0080's runs (no ${CC:-cc})"
+fi
+# Hosted 0148's resident-fault classes (osfmk/arm64/hosted/hosted_miss.h, the patch's new file as it adds it): the drop
+# words name their page, a failed fill's class follows from the entry and the word, and the class rides in hosted_refill
+# without changing its page or access bits (kernel/tests/miss-class.c, 20,000 random refill words).
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/^\+\+\+ b\/osfmk\/arm64\/hosted\/hosted_miss\.h$/ { on = 1; next } on && /^diff --git / { exit }
+       on && /^\+/ { print substr($0, 2) }' kernel/patches/oneios-hosted/0148-resident-fault-why.patch > "$t/hosted_miss.h"
+  grep -q '^hosted_miss_class(bool valid, bool ro_write, uint64_t word)$' "$t/hosted_miss.h" ||
+    fail "0148: hosted_miss.h not found in the patch"
+  # the vm_protect rearm stays opt-in (default 0) and only gives back write to pages mapped for write before
+  grep -q '^+TUNABLE(uint32_t, hosted_protect_rearm_write, "oneios-protect-rearm-write", 0);$' \
+    kernel/patches/oneios-hosted/0148-resident-fault-why.patch || fail "0148: oneios-protect-rearm-write is not default 0"
+  grep -q 'm->vmp_pmapped && m->vmp_wpmapped' kernel/patches/oneios-hosted/0148-resident-fault-why.patch ||
+    fail "0148: the rearm no longer requires a page mapped for write before"
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  miss=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/tests/miss-class.c -o "$t/test_miss")
+  "${CC:-cc}" -fsanitize=address,undefined "${miss[@]}" 2> /dev/null || "${CC:-cc}" "${miss[@]}" || fail "0148 classes: build"
+  "$t/test_miss" || fail "0148 classes"
+  rm -rf "$t"
+  ok "0148: resident-fault miss classes and the refill word (20,000 random cases)"
+else
+  echo "skipped: 0148's classes (no ${CC:-cc})"
 fi
 # Hosted 0098's rename of launchd's DisableAllowed marks: the function as the patch adds it (its + lines from
 # "static int" to the closing brace), built with a made-up plist test (kernel/patches/oneios-hosted/tests).
@@ -556,6 +594,11 @@ awk '
 ' "$p0124" || fail "0124: CS_GET_TASK_ALLOW must be set only inside the gated oneios_sapd_inject_target() check"
 grep -qF 'TUNABLE(int, oneios_appleid_compat, "oneios-appleid-compat", 1)' "$p0124" ||
   fail "0124 must enable oneios-appleid-compat by default (with =0 opt-out)"
+grep -qF 'static TUNABLE(int, oneios_store_download, "oneios-store-download", 0);' "$p0124" ||
+  fail "0124 must default oneios-store-download to 0 (opt-in)"
+grep -qF 'ONEIOS_STORE_DOWNLOAD=1' "$p0124" &&
+  grep -qF 'oneios_store_download != 0 && (sapd_mask & ONEIOS_INJECT_APPLEID) != 0' "$p0124" ||
+  fail "0124 must gate ONEIOS_STORE_DOWNLOAD=1 on oneios_store_download != 0 and ONEIOS_INJECT_APPLEID"
 grep -qF 'DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib' "$p0124" ||
   fail "0124 must colon-join Mescal and AppleID compat dylibs when both are active"
 if command -v "${CC:-cc}" > /dev/null; then
@@ -630,6 +673,77 @@ EOF
 fi
 ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, scopes get-task-allow, and supports opt-in Apple ID/activation/location compat shims"
 
+# 0135: audiomxd's AVGestalt shim (docs/hardware.md 7, "The webcam key in audiomxd"). Off by default
+# (oneios-avgestalt-audio=1 from xnuhost), the gate before any image read, get-task-allow only inside the gated check,
+# audiomxd alone, the dylib oneios-tool packs (metal.rs AVGESTALT_SHIM) and the token xnuhost looks for in the kernel.
+p0135=kernel/patches/oneios-hosted/0135-avgestalt-audiomxd-inject.patch
+grep -qFx '0135-avgestalt-audiomxd-inject.patch' kernel/patches/oneios-hosted/series || fail "0135 must stand in the series"
+grep -qF 'static TUNABLE(int, oneios_avgestalt_audio, "oneios-avgestalt-audio", 0);' "$p0135" ||
+  fail "0135: oneios-avgestalt-audio must default to 0"
+grep -qF '#define ONEIOS_AVGESTALT_DYLIB_PATH "/System/Library/Extensions/liboneios-avgestalt.dylib"' "$p0135" &&
+  grep -q '^pub const AVGESTALT_SHIM: &str = "liboneios-avgestalt.dylib";$' tools/oneios-tool/crates/oneios-ios/src/metal.rs ||
+  fail "0135: the kernel's and oneios-tool's shim name must agree"
+grep -qF 'pub const AVGESTALT_AUDIO_BOOT_ARG: &[u8] = b"oneios-avgestalt-audio";' runtime/xnuhost/src/addon.rs ||
+  fail "0135: xnuhost must look for the oneios-avgestalt-audio token"
+awk '
+  /^\+oneios_avgestalt_inject_target\(struct image_params \*imgp\)$/ { infn = 1 }
+  infn && /^\+.*if \(oneios_avgestalt_audio == 0\)/ { gate = NR }
+  infn && /imgp/ && !/^\+oneios_avgestalt_inject_target/ && !gate { print "0135: imgp read before the boot-arg gate"; bad = 1 }
+  infn && /^\+}$/ { infn = 0 }
+  END { if (!gate) { print "0135: no oneios-avgestalt-audio gate inside the target helper"; bad = 1 } exit bad }
+' "$p0135" || fail "0135: the inject hook must check its boot-arg gate before reading the image"
+awk '
+  /^\+.*if \(oneios_avgestalt_inject_target\(imgp\)\) \{$/ { guarded = NR }
+  /^\+.*imgp->ip_csflags \|= CS_GET_TASK_ALLOW;/ { if (!guarded || NR - guarded > 3) { bad = 1 } }
+  END { exit bad || !guarded }
+' "$p0135" || fail "0135: CS_GET_TASK_ALLOW must be set only inside the gated oneios_avgestalt_inject_target() check"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/oneios_avgestalt_classify_begin/ { on = 1; next }
+       /oneios_avgestalt_classify_end/ { on = 0 }
+       on && /^\+/ { print substr($0, 2) }' "$p0135" > "$t/classify.h"
+  grep -qF 'oneios_avgestalt_classify(const char *leaf, int enabled)' "$t/classify.h" ||
+    fail "0135: oneios_avgestalt_classify not found"
+  cat > "$t/test_0135.c" << 'EOF'
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+#include "classify.h"
+
+int main(void) {
+    assert(oneios_avgestalt_classify("audiomxd", 1) == 1);
+    assert(oneios_avgestalt_classify("audiomxd", 0) == 0);
+    const char *others[] = {"", "audiomx", "audiomxdd", "Audiomxd", "mediaserverd", "cameracaptured", "Camera",
+                            "SpringBoard", "audioanalyticsd"};
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); ++i) {
+        assert(oneios_avgestalt_classify(others[i], 1) == 0);
+    }
+    assert(oneios_avgestalt_classify(NULL, 1) == 0);
+    return 0;
+}
+EOF
+  "${CC:-cc}" -std=c11 -Wall -Wextra -I "$t" "$t/test_0135.c" -o "$t/test_0135" || fail "0135: build"
+  "$t/test_0135" || fail "0135: classify"
+  rm -rf "$t"
+fi
+ok "0135: liboneios-avgestalt.dylib into audiomxd alone, behind oneios-avgestalt-audio=1 (default 0), gate before any image read"
+
+# 0136: fault-around off the shared region (README.md, "0136"). Default 1 (as before), in the series, the region's test
+# before 0050's window slot (a left window is not marked done), the counter line in the perf report, and the S25 Ultra
+# row's word in runtime/bridges/hw/host_device.rs.
+p0136=kernel/patches/oneios-hosted/0136-fault-around-shared.patch
+grep -qFx '0136-fault-around-shared.patch' kernel/patches/oneios-hosted/series || fail "0136 must stand in the series"
+grep -qF '+static TUNABLE(uint32_t, hosted_fault_around_shared, "oneios-fault-around-shared", 1);' "$p0136" ||
+  fail "0136: oneios-fault-around-shared must default to 1"
+awk '
+  /^\+.*if \(shared && hosted_fault_around_shared == 0\)/ { gate = NR }
+  /hosted_around\[/ { slot = NR }
+  END { exit !(gate && (!slot || gate < slot)) }
+' "$p0136" || fail "0136: the shared-region test must come before the 0050 window slot"
+grep -qF 'oneios-perf:   0136: fault-around maps in the shared region' "$p0136" || fail "0136: no perf line"
+grep -qF 'oneios-fault-around-shared=0' runtime/bridges/hw/host_device.rs || fail "0136: the S25 Ultra row's word is gone"
+ok "0136: fault-around off the shared region, default 1, its test before the window slot, its perf line, the S25 Ultra row's word"
+
 # 0121 + OB_CH_OSLOG: the service boot addon accepts both oneios/bin/oneios-init and oneios/bin/oneios-oslog
 # (mode 0755, non-empty) and tracks the installed bin leaf for the mount probe; drivers/bridge defines OB_CH_OSLOG=8
 # and registers root-only /dev/oneios-oslog (0600, EPERM for non-root, ENXIO when host omits channel, drop on full).
@@ -690,6 +804,75 @@ grep -qF 'oneios_bridge_send(OB_CH_OSLOG, OB_OSLOG_DATA' "$bridge_c" ||
 grep -qF 'ONEIOS BRIDGE: /dev/oneios-oslog ready' "$bridge_c" ||
   fail "OneiOSBridge.c: /dev/oneios-oslog must log ready on registration"
 ok "0121 + OB_CH_OSLOG: wire constants, root-only /dev/oneios-oslog, and bin/oneios-oslog boot addon validation"
+
+# 0134: daemons.toml's jetsam floors in the kernel. The boot addon's jetsam/floors (outside 0121's oneios/ namespace)
+# goes to oneios_jetsam_floors_load at install, before launchd; memstat_set_memlimits_locked raises a matching
+# process's limits after the defaults are resolved; oneios-jetsam-floors=0 is the opt-out (on by default). The kernel's
+# parser takes the same cases as oneios-tool's parse_jetsam_floors (addon.rs, the_jetsam_floors_are_...).
+p0134=kernel/patches/oneios-hosted/0134-jetsam-floors.patch
+grep -qFx '0134-jetsam-floors.patch' kernel/patches/oneios-hosted/series || fail "0134 must stand in the series"
+grep -qF 'uint32_t enabled = 1;' "$p0134" && grep -qF 'PE_parse_boot_argn("oneios-jetsam-floors", &enabled' "$p0134" ||
+  fail "0134: oneios-jetsam-floors must default to 1"
+grep -qF '!strcmp(name, "jetsam/floors")) {' "$p0134" && grep -qF 'oneios_jetsam_floors_load((const char *)data, size);' "$p0134" ||
+  fail "0134: native_gpu_addon_install must hand jetsam/floors to oneios_jetsam_floors_load"
+grep -q '^pub const JETSAM_FLOORS: &str = "jetsam/floors";$' tools/oneios-tool/crates/oneios-ios/src/addon.rs &&
+  grep -q '^pub const JETSAM_FLOORS_MAX: u64 = 4096;$' tools/oneios-tool/crates/oneios-ios/src/addon.rs &&
+  grep -q '^pub const JETSAM_FLOORS_COUNT: usize = 32;$' tools/oneios-tool/crates/oneios-ios/src/addon.rs &&
+  grep -qF '+#define ONEIOS_JETSAM_FLOORS_MAX 32' "$p0134" && grep -qF '+#define ONEIOS_JETSAM_FLOORS_BYTES 4096' "$p0134" ||
+  fail "0134: the kernel's and oneios-tool's jetsam/floors name and limits must agree"
+# The floor goes after the defaults and DEVELOPMENT's p_memlimit_increase, before the limits are stored.
+awk '/^@@ .* @@ memstat_set_memlimits_locked\(proc_t p, int32_t active_limit,$/ { hunk = NR }
+     hunk && /^ #endif \/\* DEVELOPMENT \|\| DEBUG \*\/$/ { increase = NR }
+     increase && /^\+\toneios_jetsam_floor_apply\(p, &active_limit, &inactive_limit\);/ { apply = NR }
+     END { exit !(hunk && increase && apply && hunk < increase && increase < apply) }' "$p0134" ||
+  fail "0134: oneios_jetsam_floor_apply must run in memstat_set_memlimits_locked after the defaults"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/^\+#define ONEIOS_JETSAM_FLOORS_MAX / { copy = 1 }
+       /^\+\/\* Called once by native_gpu_addon_install/ { exit }
+       copy && /^\+/ { print substr($0, 2) }' "$p0134" > "$t/jetsam_floors.c"
+  grep -qF 'oneios_jetsam_floors_parse(const char *text' "$t/jetsam_floors.c" || fail "0134: oneios_jetsam_floors_parse not found"
+  cat > "$t/test_jetsam.c" << 'EOF'
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "jetsam_floors.c"
+
+static unsigned int parse(const char *text) {
+    return oneios_jetsam_floors_parse(text, strlen(text), oneios_jetsam_floors, ONEIOS_JETSAM_FLOORS_MAX);
+}
+
+int main(void) {
+    assert(parse("# c\n\na 1 2\nb.c-d_e 1048576 7") == 2);
+    assert(!strcmp(oneios_jetsam_floors[0].name, "a") && oneios_jetsam_floors[0].active == 1 && oneios_jetsam_floors[0].inactive == 2);
+    assert(!strcmp(oneios_jetsam_floors[1].name, "b.c-d_e") && oneios_jetsam_floors[1].active == 1 << 20 && oneios_jetsam_floors[1].inactive == 7);
+    assert(parse("com.apple.MapKit.SnapshotService 128 128\ncameracaptured 768 768\n") == 2);
+    char many[2048] = "";
+    for (int i = 0; i < ONEIOS_JETSAM_FLOORS_MAX; ++i) {
+        snprintf(many + strlen(many), sizeof(many) - strlen(many), "p%d 1 1\n", i);
+    }
+    assert(parse(many) == ONEIOS_JETSAM_FLOORS_MAX);
+    strcat(many, "q 1 1\n");
+    assert(parse(many) == 0);
+    const char *bad[] = {"", "# only a comment\n", "a 1", "a 1 2 3", "a  1 2", "a 1 2 ", " a 1 2", "a 0 2", "a 1 1048577",
+        "a 01 2", "a -1 2", "a 1 x", "a/b 1 2", "a 1 2\na 3 4", "abcdefghijklmnopqrstuvwxyz0123456 1 2", "a\t1 2", "a 1 2\r"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        if (parse(bad[i])) {
+            fprintf(stderr, "accepted \"%s\"\n", bad[i]);
+            return 1;
+        }
+    }
+    oneios_jetsam_floor_count = 0;
+    return 0;
+}
+EOF
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$t" "$t/test_jetsam.c" -o "$t/test_jetsam" || fail "0134: build"
+  "$t/test_jetsam" || fail "0134: oneios_jetsam_floors_parse"
+  rm -rf "$t"
+fi
+ok "0134: jetsam/floors loaded at install before launchd, applied after the default limits, oneios-tool's grammar, on by default"
 
 # Hosted 0125's oneios-disable-jobs-add: oneios_jobs_list_add as the patch adds it, with kernel/patches/oneios-hosted/tests.
 grep -q '^0125-disable-jobs-add\.patch$' kernel/patches/oneios-hosted/series ||
@@ -827,4 +1010,270 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: 0129 test (no ${CC:-cc})"
 fi
+
+p0137=kernel/patches/oneios-hosted/0137-dynamic-trust-cache-and-adhoc-install.patch
+grep -qFx '0137-dynamic-trust-cache-and-adhoc-install.patch' kernel/patches/oneios-hosted/series ||
+  fail "0137: missing from series"
+grep -qF '+static TUNABLE(int, oneios_dynamic_trust, "oneios-dynamic-trust", 1);' "$p0137" ||
+  fail "0137: oneios-dynamic-trust must default to 1 (opt-out =0)"
+grep -qF '+		allow_legacy_caches = true;' "$p0137" ||
+  fail "0137: trust_cache_runtime_init must enable allow_legacy_caches under XNU_HOSTED"
+grep -qF 'SYSCTL_PROC(_kern, OID_AUTO, oneios_trust_load,' "$p0137" &&
+  grep -qF 'CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,' "$p0137" ||
+  fail "0137: kern.oneios_trust_load must be CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED"
+! grep -qE '^\+[^#*]*CTLFLAG_ANYBODY' "$p0137" ||
+  fail "0137: dynamic trust and AMFI override sysctls must stay root-only (no CTLFLAG_ANYBODY)"
+grep -qF 'kauth_cred_getuid(kauth_cred_get()) != 0' "$p0137" ||
+  fail "0137: sysctl_oneios_trust_load must enforce uid == 0"
+grep -qF 'kTCQueryTypeLoadable' "$p0137" ||
+  fail "0137: xnu_query_trust_cache must fall back to kTCQueryTypeLoadable when dynamic modules are loaded"
+grep -qF '+static TUNABLE_WRITEABLE(uint32_t, oneios_amfi_bootarg_state, "oneios-amfi-bootarg-state", 0);' "$p0137" ||
+  fail "0137: oneios-amfi-bootarg-state must use TUNABLE_WRITEABLE and default to 0"
+grep -qF 'SYSCTL_UINT(_kern, OID_AUTO, oneios_amfi_bootarg_state,' "$p0137" &&
+  grep -qF 'CTLFLAG_RW | CTLFLAG_LOCKED, &oneios_amfi_bootarg_state' "$p0137" ||
+  fail "0137: kern.oneios_amfi_bootarg_state must be root-only CTLFLAG_RW | CTLFLAG_LOCKED"
+awk '
+  /^\+.*uint32_t amfi_bits = os_atomic_load\(&oneios_amfi_bootarg_state/ { gate = NR }
+  /^\+.*strcmp\(target, "AMFI"\)/ { cmp = NR }
+  /^\+.*copyin\(uap->arg/ { cin = NR }
+  END { exit !(gate && cmp > gate && cin > cmp) }
+' "$p0137" || fail "0137: __mac_syscall AMFI override must check oneios_amfi_bootarg_state != 0 before strcmp/copyin"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/oneios_trust_module_valid_begin/ { on = 1; next }
+       /oneios_trust_module_valid_end/ { on = 0 }
+       on && /^\+/ { print substr($0, 2) }' "$p0137" > "$t/trust_valid.h"
+  grep -qF 'oneios_trust_module_valid(' "$t/trust_valid.h" ||
+    fail "0137: oneios_trust_module_valid not found in patch"
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  c0137=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/patches/oneios-hosted/tests/test_dynamic_trust.c -o "$t/test_0137")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0137[@]}" 2> /dev/null || "${CC:-cc}" "${c0137[@]}" || fail "0137: build"
+  "$t/test_0137" || fail "0137: TrustCache v2 module validator"
+  rm -rf "$t"
+  ok "0137: dynamic TrustCache v2 loader + root-only opt-in AMFI bootarg-state override"
+else
+  echo "skipped: 0137 test (no ${CC:-cc})"
+fi
+# 0138: the return saves the Data store (README.md, "0138"). In the series after 0106 (whose code it extends), the gate
+# read before the thread, and the patch's own code run on the host with stubs (kernel/tests/return-sync.sh).
+grep -qFx '0138-return-data-sync.patch' kernel/patches/oneios-hosted/series || fail "0138: missing from series"
+awk '/^0106-return-logd-flush\.patch$/ { a = NR } /^0138-return-data-sync\.patch$/ { b = NR } END { exit !(a && b > a) }' \
+  kernel/patches/oneios-hosted/series || fail "0138 must come after 0106 in the series"
+awk '/^\+.*if \(!oneios_return_sync_enabled\(\)\)/ { gate = NR } /^\+.*kernel_thread_start\(oneios_power_sync_thread/ { start = NR }
+     END { exit !(gate && start > gate) }' kernel/patches/oneios-hosted/0138-return-data-sync.patch ||
+  fail "0138: oneios-return-sync must be checked before the sync thread starts"
+if command -v "${CC:-cc}" > /dev/null; then
+  sh kernel/tests/return-sync.sh > /dev/null || fail "0138: kernel/tests/return-sync.sh"
+  ok "0138: the return's logd wait (bounded), MNT_WAIT sync of every writable mount, XH_HALT_OFF halt, opt-out"
+else
+  echo "skipped: 0138 test (no ${CC:-cc})"
+fi
+# 0139: a class asked at creation on the unencrypted Data volume (README.md, "0139"). In the series after 0127 (whose
+# oneios_data_volume_unencrypted() it uses) and 0129, the gate read before anything else, and the patch's own code run
+# on the host with stubs (kernel/tests/dpclass-create.sh).
+grep -qFx '0139-dpclass-create-attribute.patch' kernel/patches/oneios-hosted/series || fail "0139: missing from series"
+awk '/^0129-container-map-and-dataprotect\.patch$/ { a = NR } /^0139-dpclass-create-attribute\.patch$/ { b = NR } END { exit !(a && b > a) }' \
+  kernel/patches/oneios-hosted/series || fail "0139 must come after 0127 and 0129 in the series"
+awk '/^\+oneios_dpclass_take\(/ { f = 1 } f && /^\+.*!oneios_dpclass_create_enabled\(\)/ { gate = NR }
+     f && /^\+.*vap->va_dataprotect_class;/ { deref = NR } END { exit !(gate && deref > gate) }' \
+  kernel/patches/oneios-hosted/0139-dpclass-create-attribute.patch ||
+  fail "0139: oneios-dpclass-create must be checked before the class is read"
+if command -v "${CC:-cc}" > /dev/null; then
+  sh kernel/tests/dpclass-create.sh > /dev/null || fail "0139: kernel/tests/dpclass-create.sh"
+  ok "0139: a class asked at creation on the unencrypted Data volume kept as 0022's attribute, not sent to APFS; opt-out"
+else
+  echo "skipped: 0139 test (no ${CC:-cc})"
+fi
+# 0140: compressor thrashing kills only while memory is short (README.md, "0140"). In the series, the stock rule a
+# boot-arg away (default 0), the gate on the idle threshold, and the detector restarted when the thrashing is ignored.
+p0140=kernel/patches/oneios-hosted/0140-thrash-jetsam-available.patch
+grep -qFx '0140-thrash-jetsam-available.patch' kernel/patches/oneios-hosted/series || fail "0140: missing from series"
+grep -qF 'static TUNABLE(uint32_t, oneios_thrash_jetsam, "oneios-thrash-jetsam", 0);' "$p0140" ||
+  fail "0140: oneios-thrash-jetsam must default to 0"
+grep -qF '!oneios_thrash_jetsam && !status->msh_available_pages_below_idle' "$p0140" ||
+  fail "0140: the thrashing must be ignored only above the idle threshold"
+grep -qF 'vm_thrashing_jetsam_done();' "$p0140" || fail "0140: the detector must restart when the thrashing is ignored"
+ok "0140: compressor thrashing kills only under the idle threshold; oneios-thrash-jetsam=1 the stock rule"
+
+# 0141: the main-thread hang sampler (README.md, "0141"). In the series, off without its boot argument (the gate is
+# the first statement), and the user frames read from the task's map only within bounds.
+p0141=kernel/patches/oneios-hosted/0141-hang-sampler.patch
+grep -qFx '0141-hang-sampler.patch' kernel/patches/oneios-hosted/series || fail "0141: missing from series"
+grep -A3 '^+hosted_hang_start(void)' "$p0141" | grep -qF 'thread_t thread = THREAD_NULL;' || fail "0141: hosted_hang_start changed shape"
+grep -A6 '^+hosted_hang_start(void)' "$p0141" | grep -qF 'if (!PE_parse_boot_argn("oneios-hang-proc", hosted_hang_name, sizeof(hosted_hang_name)) || hosted_hang_name[0] == 0) {' ||
+  fail "0141: the oneios-hang-proc gate must come before anything else"
+grep -qF 'depth < HOSTED_HANG_FRAMES && fp != 0 && (fp & 7) == 0' "$p0141" || fail "0141: the frame walk must stay bounded and aligned"
+grep -qF 'if (pair[0] <= fp) {' "$p0141" || fail "0141: the frame walk must only go up the stack"
+ok "0141: the hang sampler is off without oneios-hang-proc; its frame walk is bounded"
+
+# 0142: the busy samples (README.md, "0142"), behind 0141's gate: sampled only in a busy streak, said at its end.
+p0142=kernel/patches/oneios-hosted/0142-hang-busy-samples.patch
+grep -qFx '0142-hang-busy-samples.patch' kernel/patches/oneios-hosted/series || fail "0142: missing from series"
+grep -qF '+		} else if (!waiting) {' "$p0142" && grep -qF '+			hosted_hang_sample_busy(task, thread);  /* 0142 */' "$p0142" ||
+  fail "0142: a busy stall must be sampled only while the thread is not waiting"
+grep -qF 'depth < 2 && fp != 0 && (fp & 7) == 0' "$p0142" || fail "0142: the busy frame walk must stay bounded and aligned"
+ok "0142: busy main-thread samples under 0141's gate; bounded frame walk"
+# 0143: the vm fault-around (README.md, "0143"): off by default, the gate before the call, read faults only, a
+# neighbour mapped only as a plain resident page (no copy, no zero fill, cs validated and never tainted or nx).
+p0143=kernel/patches/oneios-hosted/0143-vm-fault-around.patch
+grep -qFx '0143-vm-fault-around.patch' kernel/patches/oneios-hosted/series || fail "0143: missing from series"
+grep -qF '+TUNABLE(uint32_t, hosted_vm_fault_around_pages, "oneios-vm-fault-around", 0);' "$p0143" ||
+  fail "0143: oneios-vm-fault-around must default to off"
+grep -qF '+				if (__improbable(hosted_vm_fault_around_pages != 0) && result == KERN_SUCCESS &&' "$p0143" &&
+  grep -qF '+				    !(fault_type & VM_PROT_WRITE)) {' "$p0143" ||
+  fail "0143: the fault-around must check its gate first and follow resolved read faults only"
+grep -qF '+		bool plain = !wired && !need_copy && fault_type == VM_PROT_READ &&' "$p0143" &&
+  grep -qF '+		    hm->vmp_cs_tainted != VMP_CS_ALL_FALSE || hm->vmp_cs_nx != VMP_CS_ALL_FALSE ||' "$p0143" &&
+  grep -qF '&& !object->internal && ' "$p0143" ||
+  fail "0143: a neighbour must be a plain resident file page, cs-validated, never tainted or nx"
+grep -qF '+			.fi_no_sleep = TRUE,' "$p0143" || fail "0143: a neighbour fault must never sleep"
+ok "0143: vm fault-around off by default, gated first, read faults only, plain resident neighbours"
+# 0144: the unnest refill (README.md, "0144"): off by default, both hooks gated first, the bitmap kept before the
+# unnest's flush, refill faults resident-only and never sleeping, slots freed with the task.
+p0144=kernel/patches/oneios-hosted/0144-unnest-refill.patch
+grep -qFx '0144-unnest-refill.patch' kernel/patches/oneios-hosted/series || fail "0144: missing from series"
+grep -qF '+TUNABLE(uint32_t, hosted_unnest_refill_pages, "oneios-unnest-refill", 0);' "$p0144" ||
+  fail "0144: oneios-unnest-refill must default to off"
+grep -qF '+	if (__improbable(hosted_unnest_refill_pages != 0) && !vmrl_is_kernel_pmap(flags)) {' "$p0144" &&
+  grep -qF '+				if (__improbable(hosted_unnest_refill_pages != 0) && result == KERN_SUCCESS) {' "$p0144" ||
+  fail "0144: both hooks must check the gate first"
+awk '/hosted_unnest_keep\(map->pmap/ {k = NR} /^ 	pmap_unnest\(map->pmap/ {u = NR} END {exit !(k && u && k < u)}' "$p0144" ||
+  fail "0144: the bitmap must be kept before pmap_unnest flushes it"
+grep -qF '+				.fi_hosted_resident_only = TRUE,' "$p0144" && grep -qF '+				.fi_no_sleep = TRUE,' "$p0144" ||
+  fail "0144: a refill fault must be resident-only and never sleep"
+grep -qF '+	hosted_unnest_free(pmap);               /* 0144 */' "$p0144" || fail "0144: the kept bitmaps must be freed with the task"
+ok "0144: unnest refill off by default, gated first, kept before the flush, resident-only, freed with the task"
+# 0145: nano's madvise policy (README.md, "0145"): only for 0117's named processes, only a known policy (absent or
+# immediate adds nothing), and every madvise counted by its advice without touching the caller's pointers.
+p0145=kernel/patches/oneios-hosted/0145-nano-madvise-policy.patch
+grep -qFx '0145-nano-madvise-policy.patch' kernel/patches/oneios-hosted/series || fail "0145: missing from series"
+awk '/oneios_malloc_reclaim_wants\(list, path\)/ {w = NR} /PE_parse_boot_argn\("oneios-nano-madvise"/ && !n {n = NR}
+  END {exit !(w && n && w < n)}' "$p0145" || fail "0145: the policy must be added only after 0117's name check"
+grep -qF '+		"MallocNanoMadvisePolicy=warning",' "$p0145" && grep -qF '+		"MallocNanoMadvisePolicy=critical"' "$p0145" &&
+  ! grep -qF 'MallocNanoMadvisePolicy=immediate' "$p0145" || fail "0145: only warning or critical add a variable"
+grep -qF '+	const char *env[4];' "$p0145" || fail "0145: room for 0117's three variables and the policy"
+grep -qF '+	os_atomic_inc(&hosted_madvise_calls[uap->behav == MADV_FREE_REUSABLE ? 0 :' "$p0145" ||
+  fail "0145: the madvise count must read only the advice"
+ok "0145: nano madvise policy only for 0117's processes, warning or critical only, madvise counted by advice"
+# 0146: 0143's check made useful (README.md, "0146"): anonymous windows not tried, a copy-delay copy no longer refused
+# (read faults only), every refusal counted.
+p0146=kernel/patches/oneios-hosted/0146-fault-around-file-only.patch
+grep -qFx '0146-fault-around-file-only.patch' kernel/patches/oneios-hosted/series || fail "0146: missing from series"
+grep -qF '+	if (!hosted_vm_fault_around_file(map, self)) {' "$p0146" ||
+  fail "0146: a window must be skipped unless its entry maps a file or the shared region"
+grep -qF -- '-		    object->vo_copy != VM_OBJECT_NULL);' "$p0146" &&
+  grep -qF '+		if (wired || need_copy || fault_type != VM_PROT_READ || fault_info->fi_used_for_tpro ||' "$p0146" ||
+  fail "0146: the copy-delay refusal goes only for read faults that copy nothing"
+grep -qF '+		} else if (object->shadow != VM_OBJECT_NULL) {' "$p0146" &&
+  grep -qF '+		} else if (object->internal) {' "$p0146" ||
+  fail "0146: anonymous and shadowed objects stay refused"
+grep -qF '+			os_atomic_inc(&hosted_vmfa_refused[why], relaxed);' "$p0146" || fail "0146: each refusal must be counted"
+grep -qF '+	if (vm_map_range_sh_lock(ctx, &lmap, va, end, VMRL_SH_STREAM | VMRL_SH_TRY_LOCK_ENTRY) != KERN_SUCCESS) {' "$p0146" &&
+  ! grep -qE '^\+.*vm_map_(lock_read|lookup_entry)\(' "$p0146" ||
+  fail "0146: the entry lookup takes a never-waiting shared range lock (iOS 27 has no vm_map_lock_read)"
+ok "0146: fault-around on file mappings only, copy-delay copies allowed for reads, refusals counted"
+
+# 0147: zero fill-around (README.md, "0147"): off by default, the gate before the call, private anonymous entries
+# only, through vm_fault_internal (ledgers), bounded, never waiting for memory, counted.
+p0147=kernel/patches/oneios-hosted/0147-zero-fill-around.patch
+grep -qFx '0147-zero-fill-around.patch' kernel/patches/oneios-hosted/series || fail "0147: missing from series"
+grep -qF '+TUNABLE(uint32_t, hosted_zero_fill_around_pages, "oneios-zero-fill-around", 0);' "$p0147" ||
+  fail "0147: oneios-zero-fill-around must default to off"
+grep -qF '+				if (__improbable(hosted_zero_fill_around_pages != 0) && result == KERN_SUCCESS) {' "$p0147" ||
+  fail "0147: the sleh hook checks its word before the call"
+grep -qF '+	uint32_t k = hosted_zero_fill_around_pages > 16 ? 16 : hosted_zero_fill_around_pages;' "$p0147" ||
+  fail "0147: the window is bounded to 16 pages"
+grep -qF '} else if (e->needs_copy || e->is_shared || e->wired_count != 0 || e->user_wired_count != 0 || e->used_for_jit ||' "$p0147" &&
+  grep -qF '+	} else if (o->shadow != VM_OBJECT_NULL) {' "$p0147" &&
+  grep -qF '+	} else if (o->vo_copy != VM_OBJECT_NULL) {' "$p0147" &&
+  grep -qF '+			if (pager && vm_object_compressor_pager_state_get(o, off) != VM_EXTERNAL_STATE_ABSENT) {' "$p0147" ||
+  fail "0147: only private, unwired, unshadowed anonymous memory is filled, and only pages the compressor does not hold"
+grep -qF '+		if (vm_fault_internal(map, va[i], fault_type & (VM_PROT_READ | VM_PROT_WRITE)' "$p0147" ||
+  fail "0147: each page goes through vm_fault_internal (ledgers, footprint, pmap) with no execute"
+grep -qF '+			if (fault_info->fi_hosted_prefill) {' "$p0147" &&
+  grep -qF '+	if (vm_page_free_count < vm_page_free_min + k) {' "$p0147" ||
+  fail "0147: a fill never waits for memory and none runs under the free minimum (0147b)"
+grep -qF '+	    VMRL_SH_STREAM | VMRL_SH_TRY_LOCK_ENTRY | VMRL_SH_NO_DESCEND_TRANSPARENT) != KERN_SUCCESS) {' "$p0147" ||
+  fail "0147: the entry is read under a never-waiting shared range lock"
+grep -qF '"refused: lock %llu, map %llu, entry %llu, object %llu, shadowed %llu, copy %llu, true share %llu, "' "$p0147" ||
+  fail "0147b: each refusal reason is counted on its own"
+grep -qF 'oneios-perf:   0147: zero fill-around (oneios-zero-fill-around=%llu)' "$p0147" || fail "0147: the 30 s line"
+grep -qF '+	} else if (e == VM_MAP_ENTRY_NULL || vm_map_lock_ctx_get_map(ctx) != map || e->is_sub_map || e->vme_start > self ||' "$p0147" &&
+  ! grep -qE '^\+.*lmap (!=|==) map' "$p0147" ||
+  fail "0147c: the entry's map is the lock context's (a successful lock writes BAD_MAP_VALUE into lmap)"
+grep -qF '+	if (limit < HZF_LIMIT_MIN || get_task_phys_footprint(task) + (uint64_t)k * PAGE_SIZE > limit - limit / 4) {' "$p0147" &&
+  grep -qF '+#define HZF_LIMIT_MIN (256ull << 20)' "$p0147" && grep -qF 'purgeable %llu, footprint limit %llu' "$p0147" ||
+  fail "0147d: no fill for a task with a small footprint limit or near it (the spam1 EXC_RESOURCE corpses), counted"
+grep -qF '+			    pmap_find_phys(pmap, below) == 0 && vm_page_lookup(o, boff) == VM_PAGE_NULL) {' "$p0147" &&
+  grep -qF '+		if (!down && self >= e->vme_start + PAGE_SIZE && self + PAGE_SIZE < e->vme_end) {' "$p0147" &&
+  grep -qF 'windows %llu (down %llu)' "$p0147" ||
+  fail "0147e: a window grows down only inside its entry, the page above there and the one below absent, counted"
+ok "0147: zero fill-around off by default, private anonymous only, via vm_fault_internal, bounded, never waiting"
+
+# 0149: a read-only vm_protect keeps the host mappings (oneios-protect-keep-read): off by default, gated before anything
+# else, user pmaps only, only entries that kept their page and lost write alone, every page of the span, failure = flush.
+p0149=kernel/patches/oneios-hosted/0149-protect-keep-read.patch
+grep -qF '+static TUNABLE(uint32_t, hosted_protect_keep_read, "oneios-protect-keep-read", 0);' "$p0149" ||
+  fail "0149: oneios-protect-keep-read is default 0 (the S24 Ultra's flush unchanged)"
+grep -qF '+	if (hosted_protect_keep_read == 0 || hosted_protect_flush_all != 0 || pmap == kernel_pmap ||' "$p0149" &&
+  grep -qF '+	    pmap->type != PMAP_TYPE_USER || pte_to_pa(before) != pte_to_pa(after)) {' "$p0149" &&
+  grep -qF '+	if (a == 0 || !(b & XH_PROT_WRITE) || a != (b & ~(uint32_t)XH_PROT_WRITE) || (*prot != 0 && *prot != a)) {' "$p0149" ||
+  fail "0149: the gate first; a user pmap's entry that kept its page and only lost write, one protection"
+grep -qF '+		    hosted_keep_bytes == hosted_changed.hi - hosted_changed.lo &&' "$p0149" &&
+  grep -qF '+		if (hosted_changed.n != 0 && !hosted_kept) {' "$p0149" ||
+  fail "0149: only a span whose every page changed; anything else is flushed as before"
+grep -qF '+		hosted_task_unmap_locked(pmap, va, end - va);' "$p0149" &&
+  grep -qF '+		os_atomic_inc(&hosted_keep_failed, relaxed);' "$p0149" ||
+  fail "0149: a failed task_protect is the flush, counted"
+grep -qF 'oneios-perf:   0149: protect keeps read (oneios-protect-keep-read=%llu)' "$p0149" || fail "0149: the 30 s line"
+grep -qF 'r if r < 0 => sys!(NR_MUNMAP, va, size),' runtime/xnuhost/stub/src/main.rs ||
+  fail "0149: the stub unmaps a range its mprotect could not protect (a hole)"
+grep -qF 'unsigned int keep = XH_OP(cmd) == XH_ZAP && (XH_PROT(cmd) & 3) == 1 ? XH_PROT(cmd) : 0;' runtime/xhmap/xhmap.c ||
+  fail "0149: oneios_xhmap keeps entries only for a read-only protect"
+ok "0149: protect keeps read off by default, gated first, user pmaps, write-loss only, whole span, failure flushes"
+
+# 0150: the IOKit method cost count: the gate before any timing or dereference, no lock on the hot path, the lines.
+p0150=kernel/patches/oneios-hosted/0150-iokit-method-cost.patch
+grep -qF '+			const uint64_t hosted_cost_t0 = hosted_iouc_cost != 0 ? mach_absolute_time() : 0;   /* 0150: the gate first */' "$p0150" &&
+  grep -qF '+			if (hosted_cost_t0 != 0) {' "$p0150" ||
+  fail "0150: oneios-iouc-cost is tested before the clock is read or the client is looked at"
+! awk '/^\+hosted_iouc_cost_note\(/,/^\+}/' "$p0150" | grep -qE 'IOLock|lck_|simple_lock|IOMalloc|kalloc' ||
+  fail "0150: the hot path takes no lock and allocates nothing"
+grep -qF '+			if (!os_atomic_cmpxchg(&s->key, 0ULL, key, relaxed)) {' "$p0150" ||
+  fail "0150: a slot is claimed with one compare-and-swap"
+grep -qF 'oneios-perf:   0150: IOKit methods (oneios-iouc-cost=%u)' "$p0150" &&
+  grep -qF '+			hosted_iouc_cost_report();' "$p0150" || fail "0150: the 30 s lines"
+ok "0150: IOKit method cost count gated first, lock-free, reported each 30 s"
+
+# 0151: resident fault-around for internal/IOSurface objects (oneios-resident-fault-around=N, default 0):
+# gated before the call, non-blocking range lock with ctx map check, never triggers COW on write, bounded to 32,
+# and its shared helper header hosted_resident_around.h passes host C tests under sanitizers.
+p0151=kernel/patches/oneios-hosted/0151-resident-fault-around.patch
+grep -qFx '0151-resident-fault-around.patch' kernel/patches/oneios-hosted/series || fail "0151: missing from series"
+grep -qF '+TUNABLE(uint32_t, hosted_resident_fault_around_pages, "oneios-resident-fault-around", 0);' "$p0151" ||
+  fail "0151: oneios-resident-fault-around must default to 0"
+grep -qF '+				if (__improbable(hosted_resident_fault_around_pages != 0) && result == KERN_SUCCESS) {' "$p0151" ||
+  fail "0151: the sleh hook must check its gate before the call"
+grep -qF '+	    VMRL_SH_STREAM | VMRL_SH_TRY_LOCK_ENTRY | VMRL_SH_NO_DESCEND_TRANSPARENT) != KERN_SUCCESS) {' "$p0151" &&
+  grep -qF '+	} else if (e == VM_MAP_ENTRY_NULL || vm_map_lock_ctx_get_map(ctx) != map || e->is_sub_map ||' "$p0151" &&
+  ! grep -qE '^\+.*lmap (!=|==) map' "$p0151" ||
+  fail "0151: must use never-waiting shared range lock and inspect map via vm_map_lock_ctx_get_map(ctx)"
+grep -qF 'oneios-perf:   0151: resident fault-around (oneios-resident-fault-around=%llu)' "$p0151" ||
+  fail "0151: missing 30 s perf report line"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/^\+\+\+ b\/osfmk\/arm64\/hosted\/hosted_resident_around\.h$/ { on = 1; next } on && /^diff --git / { exit }
+       on && /^\+/ { print substr($0, 2) }' "$p0151" > "$t/hosted_resident_around.h"
+  grep -q '^hosted_resident_around_step_va(' "$t/hosted_resident_around.h" ||
+    fail "0151: hosted_resident_around.h not found in the patch"
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  rfa=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/tests/resident-fault-around.c -o "$t/test_rfa")
+  "${CC:-cc}" -fsanitize=address,undefined "${rfa[@]}" 2> /dev/null || "${CC:-cc}" "${rfa[@]}" || fail "0151 helper: build"
+  "$t/test_rfa" || fail "0151 helper"
+  rm -rf "$t"
+  ok "0151: resident fault-around off by default, gated first, bounded, non-COW, helper tested (10,000 random cases)"
+else
+  ok "0151: resident fault-around off by default, gated first, bounded, non-COW (no ${CC:-cc} for helper test)"
+fi
+
 echo "all $pass tests passed"

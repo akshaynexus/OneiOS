@@ -43,14 +43,37 @@ extern volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_frames_in, droi
 extern volatile uint32_t droidvm_vthost_error_stage, droidvm_vthost_replies, droidvm_vthost_unknown, droidvm_vthost_last_unknown;
 extern volatile int32_t droidvm_vthost_error_value;
 extern volatile uint32_t droidvm_vtpv_sent, droidvm_vtpv_dropped;
+// The staged DroidVMVTParavirt.cpp (edit 9, 2026-12-10): the sends to the guest that waited for it to read its queue, and the
+// longest wait in ms (until zm63 a full queue dropped the message: a coded frame lost a piece).
+extern volatile uint32_t droidvm_vtpv_waited, droidvm_vtpv_wait_max_ms;
 extern char droidvm_vthost_trace[16][112];
 extern volatile uint32_t droidvm_vthost_trace_count;
 extern volatile uint32_t oneios_codec_pictures[3];   // the staged DroidVMVTHost.cpp: 8-bit, 10-bit as P010, 10-bit as 8-bit
+// The staged DroidVMVTHost.cpp (edit 11, 2026-12-12): the encoder's surface mappings kept for the session, the pictures that
+// used a kept one, the one-picture mappings; oneios_codec_keep_maps 0 (oneios-codec-keep-maps=0) maps every picture alone.
+extern volatile uint32_t oneios_codec_maps[3];
+extern uint32_t oneios_codec_keep_maps;
+// Edit 12 (2026-12-12): the encoder's buffers for coded pictures: kept ones made or grown (a session's first pictures,
+// in 256 KiB steps), ones taken for a picture alone; oneios_codec_keep_coded 0 (oneios-codec-keep-coded=0) takes every one
+// alone, as before.
+extern volatile uint32_t oneios_codec_coded[2];
+extern uint32_t oneios_codec_keep_coded;
+// The staged DroidVMVTHost.cpp (edit 13, 2026-12-12): the encoder's properties (eset, emul): kept, not listed or of
+// another kind, and the times a session's asks (bit rate, frame rate, key frame interval) went to the device;
+// oneios_codec_props_on 0 (oneios-codec-props=0) lists UsingHardwareAcceleratedVideoEncoder alone and drops every set.
+extern volatile uint32_t oneios_codec_props_counts[3];
+extern uint32_t oneios_codec_props_on;
 // The staged DroidVMVTHost.cpp (edit 6, 2026-11-24): the decoder's frames by codec (avc1, hvc1, vp09, av01), handed over
 // decoded and dropped, and the time from a frame's dfrm to its Demt (sum, count, the largest since the last line).
 extern volatile uint32_t oneios_decode_frames[4], oneios_decode_dropped[4];
 extern volatile uint64_t oneios_decode_us_sum;
 extern volatile uint32_t oneios_decode_us_count, oneios_decode_us_max;
+// Edit 14 (2026-12-13): oneios_decode_early_requeue 1 (oneios-dec-early-requeue=1; 0, the default: as before) gives a
+// decoded picture's CAPTURE buffer back as soon as the picture is copied into its surface, before the Demt round trip;
+// the buffers given back early and after the Demt; the surfaces the decoder sessions hold through their IOSurface clients
+// now, the most at once since the last line, the lookups, and those beyond a session's table of 48.
+extern uint32_t oneios_decode_early_requeue;
+extern volatile uint32_t oneios_decode_requeues[2], oneios_decode_surfaces[4];
 // DroidVMVTParavirt.cpp's record of a message from a process (its struct droidvm_vtpv_record at the pin f9121cd, 136
 // bytes; the ring keeps the newest 32, indexed by seq).
 struct oneios_codec_record {
@@ -76,7 +99,7 @@ static void oneios_codec_report(void *arg, wait_result_t result) {
     uint32_t periods = 0;
     uint64_t last = 0;
     uint32_t traced = 0, shown = 0;
-    uint32_t decoded_last[8] = {0};
+    uint32_t decoded_last[8] = {0}, requeue_last[2] = {0};
     uint64_t us_last = 0;
     uint32_t count_last = 0;
     for (;;) {
@@ -105,6 +128,16 @@ static void oneios_codec_report(void *arg, wait_result_t result) {
             printf("ONEIOS CODEC: decoded: avc1 %u, hvc1 %u, vp09 %u, av01 %u; dropped %u, %u, %u, %u; dfrm to Demt avg %llu us, "
                    "max %u us (%u frames)\n", decoded[0], decoded[1], decoded[2], decoded[3], decoded[4], decoded[5], decoded[6],
                    decoded[7], timed ? us / timed : 0, max, timed);
+            // Edit 14: where the CAPTURE buffers went back, and the surfaces the decoder sessions hold (videocodecd's).
+            const uint32_t requeues[2] = {oneios_decode_requeues[0] - requeue_last[0], oneios_decode_requeues[1] - requeue_last[1]};
+            requeue_last[0] += requeues[0];
+            requeue_last[1] += requeues[1];
+            const uint32_t held = oneios_decode_surfaces[0];
+            const uint32_t most = __atomic_exchange_n(&oneios_decode_surfaces[1], held, __ATOMIC_RELAXED);
+            printf("ONEIOS CODEC: decoder buffers: CAPTURE given back as the picture was copied %u, after the Demt %u "
+                   "(dec-early-requeue %u); surfaces the decoder sessions hold %u (most %u), looked up %u since boot, %u "
+                   "beyond a session's table\n", requeues[0], requeues[1], oneios_decode_early_requeue, held, most,
+                   oneios_decode_surfaces[2], oneios_decode_surfaces[3]);
         }
         // The last type the host has no case for, as its four characters ("none" before the first): a new type of a new
         // iOS (iOS 27's 'ests', 2026-11-22) shows at once on this line.
@@ -117,10 +150,11 @@ static void oneios_codec_report(void *arg, wait_result_t result) {
             }
         }
         printf("ONEIOS CODEC: counters: service opened %u closed %u, messages %u (refused %u, unknown %u, the last '%s'), "
-               "to the guest %u (dropped %u), replies %u; sessions %u, frames in %u out %u, errors %u (last: step %u value %d); "
-               "virtio-media commands %llu (timeouts %llu), events %llu errors %llu buffers %llu other\n",
+               "to the guest %u (dropped %u; waited for room %u, at most %u ms), replies %u; sessions %u, frames in %u out %u, "
+               "errors %u (last: step %u value %d); "
+               "virtio-media commands %llu (timeouts %llu), events: errors %llu, buffers %llu, other %llu\n",
                droidvm_vtpv_opens, droidvm_vtpv_closes, droidvm_vtpv_messages, droidvm_vtpv_refused, droidvm_vthost_unknown, unknown_type,
-               droidvm_vtpv_sent, droidvm_vtpv_dropped, droidvm_vthost_replies,
+               droidvm_vtpv_sent, droidvm_vtpv_dropped, droidvm_vtpv_waited, droidvm_vtpv_wait_max_ms, droidvm_vthost_replies,
                droidvm_vthost_sessions, droidvm_vthost_frames_in, droidvm_vthost_frames_out,
                droidvm_vthost_errors, droidvm_vthost_error_stage, droidvm_vthost_error_value,
                droidvm_media_commands, droidvm_media_timeouts, droidvm_media_events[0], droidvm_media_events[1], droidvm_media_events[2]);
@@ -139,9 +173,21 @@ static void oneios_codec_report(void *arg, wait_result_t result) {
         periods = 0;
         // The pictures copied for the device by their samples (2026-11-23; a line of its own: the counters line is long
         // enough that the console cuts its end), once one was.
+        // Since edit 11 (2026-12-12) it names the encoder's surface mappings too: kept for a session, the pictures that
+        // used a kept one, and the pictures mapped alone (each a whole surface wired, mapped into the kernel, unmapped).
         if (oneios_codec_pictures[0] || oneios_codec_pictures[1] || oneios_codec_pictures[2])
-            printf("ONEIOS CODEC: pictures: 8-bit %u, 10-bit as P010 %u, 10-bit as 8-bit %u (the device takes no P010)\n",
-                   oneios_codec_pictures[0], oneios_codec_pictures[1], oneios_codec_pictures[2]);
+            printf("ONEIOS CODEC: pictures: 8-bit %u, 10-bit as P010 %u, 10-bit as 8-bit %u (the device takes no P010); "
+                   "surface maps kept %u, pictures through a kept map %u, mapped alone %u (keep-maps %u)\n",
+                   oneios_codec_pictures[0], oneios_codec_pictures[1], oneios_codec_pictures[2], oneios_codec_maps[0],
+                   oneios_codec_maps[1], oneios_codec_maps[2], oneios_codec_keep_maps);
+        // Edit 12 (2026-12-12): the coded pictures' buffers, a line of its own (the pictures line is long already).
+        if (oneios_codec_coded[0] || oneios_codec_coded[1])
+            printf("ONEIOS CODEC: coded buffers: kept made or grown %u, taken for a picture alone %u (keep-coded %u)\n",
+                   oneios_codec_coded[0], oneios_codec_coded[1], oneios_codec_keep_coded);
+        // Edit 13 (2026-12-12): the encoder's properties, once one was set (each ask also writes a session line).
+        if (oneios_codec_props_counts[0] || oneios_codec_props_counts[1])
+            printf("ONEIOS CODEC: properties: kept %u, not listed %u, given to the device %u times (props %u)\n",
+                   oneios_codec_props_counts[0], oneios_codec_props_counts[1], oneios_codec_props_counts[2], oneios_codec_props_on);
         // The messages since the last report, the newest 32 at most: who sent what (encs: the encoder list; +enc, esta,
         // efrm, ecfr, einv, -enc: an encoder session; decs: the decoder list).
         const uint32_t messages = droidvm_vtpv_messages;
@@ -172,6 +218,14 @@ void oneios_codec_start(void) {
     printf("ONEIOS CODEC: %u virtio-media device(s), %u up; VideoToolbox paravirtualization %s (stage %u)\n",
            droidvm_media_found, droidvm_media_up,
            paravirt == 0 && droidvm_vtpv_stage == 2 ? "registered" : "not published", droidvm_vtpv_stage);
+    // Edit 11 (2026-12-12): oneios-codec-keep-maps=0 maps the encoder's surface for every picture, as before.
+    PE_parse_boot_argn("oneios-codec-keep-maps", &oneios_codec_keep_maps, sizeof oneios_codec_keep_maps);
+    // Edit 12 (2026-12-12): oneios-codec-keep-coded=0 takes a coded picture's buffers for it alone, as before.
+    PE_parse_boot_argn("oneios-codec-keep-coded", &oneios_codec_keep_coded, sizeof oneios_codec_keep_coded);
+    // Edit 13 (2026-12-12): oneios-codec-props=0 lists no encoder property and drops every set, as before.
+    PE_parse_boot_argn("oneios-codec-props", &oneios_codec_props_on, sizeof oneios_codec_props_on);
+    // Edit 14 (2026-12-13): oneios-dec-early-requeue=1 gives a decoded picture's CAPTURE buffer back once it is copied.
+    PE_parse_boot_argn("oneios-dec-early-requeue", &oneios_decode_early_requeue, sizeof oneios_decode_early_requeue);
     PE_parse_boot_argn("oneios-codec-report", &report, sizeof report);
     thread_t thread;
     if (report && droidvm_media_up && kernel_thread_start(oneios_codec_report, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);

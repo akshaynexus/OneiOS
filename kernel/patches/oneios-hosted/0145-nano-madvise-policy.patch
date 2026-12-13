@@ -1,0 +1,141 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 4fed3e2..3118850 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6856,11 +6856,26 @@ oneios_malloc_reclaim_wants(const char *list, const char *path)
+ static int
+ oneios_malloc_reclaim_env_add(struct image_params *imgp, int ptr_size)
+ {
+-	static const char *const env[] = {
++	static const char *const env_all[] = {
+ 		"MallocNanoZone=1",
+ 		"MallocAllowInternalSecurity=1",
+ 		"MallocDeferredReclaim=1"
+ 	};
++	/*
++	 * 0145: MallocNanoZone=1 engages nano, whose default madvise policy is "immediate": each 16 KiB block whose
++	 * last slot is freed is madvise(MADV_FREE_REUSABLE)d at once (perf4: backboardd 15-30k madvise traps in 30 s,
++	 * about 12 us of hand-off each, with 0116 already skipping their kernel work). oneios-nano-madvise=warning or
++	 * critical adds MallocNanoMadvisePolicy (read by libmalloc's nanov2_init from the environment in every build):
++	 * nano then gives those blocks back on a memory pressure notice instead (nanov2_pressure_relief).
++	 * Absent (the default) or immediate: no variable, stock policy.
++	 */
++	static const char *const nano_policy[] = {
++		"MallocNanoMadvisePolicy=warning",
++		"MallocNanoMadvisePolicy=critical"
++	};
++	const char *env[4];
++	unsigned count = 0;
++	char nano[16];
+ 	char list[256];
+ 	const char *path;
+ 	int error, added = 0;
+@@ -6873,7 +6888,21 @@ oneios_malloc_reclaim_env_add(struct image_params *imgp, int ptr_size)
+ 	if (!oneios_malloc_reclaim_wants(list, path)) {
+ 		return 0;
+ 	}
+-	for (unsigned i = 0; i < sizeof(env) / sizeof(env[0]); i++) {
++	for (unsigned i = 0; i < sizeof(env_all) / sizeof(env_all[0]); i++) {
++		env[count++] = env_all[i];
++	}
++	nano[0] = '\0';
++	if (PE_parse_boot_argn("oneios-nano-madvise", nano, sizeof(nano))) {
++		if (strcmp(nano, "warning") == 0) {
++			env[count++] = nano_policy[0];
++		} else if (strcmp(nano, "critical") == 0) {
++			env[count++] = nano_policy[1];
++		} else if (strcmp(nano, "immediate") != 0) {
++			printf("oneios-malloc: oneios-nano-madvise=%s is not immediate, warning or critical: ignored\n", nano);
++			nano[0] = '\0';
++		}
++	}
++	for (unsigned i = 0; i < count; i++) {
+ 		size_t key = 0;
+ 		int named = 0;
+ 		while (env[i][key] != '=') {
+@@ -6900,8 +6929,8 @@ oneios_malloc_reclaim_env_add(struct image_params *imgp, int ptr_size)
+ 		imgp->ip_envc++;
+ 		added++;
+ 	}
+-	printf("oneios-malloc: %s gets libmalloc's deferred reclaim (%d of 3 variables added; oneios-malloc-reclaim)\n",
+-	    path, added);
++	printf("oneios-malloc: %s gets libmalloc's deferred reclaim (%d of %u variables added; nano madvise %s; "
++	    "oneios-malloc-reclaim, oneios-nano-madvise)\n", path, added, count, nano[0] != '\0' ? nano : "immediate");
+ 	return 0;
+ }
+ #endif /* XNU_HOSTED */
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index d3d9993..555e776 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -1383,6 +1383,26 @@ madvise_sanitize(
+ 	           user_map, VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH, start, end, size);
+ }
+ 
++#if XNU_HOSTED
++/*
++ * 0145: every madvise call by its advice, for oneios-perf's 0145 line (hosted_user.c): with oneios-top's per-process
++ * call 75, it says which advice a process's madvise traps are (libmalloc's nano and xzone free with
++ * MADV_FREE_REUSABLE and take back with MADV_FREE_REUSE). Each trap costs about 12 us of hand-off here.
++ */
++#include <machine/atomic.h>
++
++static uint64_t hosted_madvise_calls[5];        /* reusable, reuse, free, dontneed, other */
++
++void hosted_madvise_stats(uint64_t out[5]);
++void
++hosted_madvise_stats(uint64_t out[5])
++{
++	for (unsigned i = 0; i < 5; i++) {
++		out[i] = os_atomic_load(&hosted_madvise_calls[i], relaxed);
++	}
++}
++#endif /* XNU_HOSTED */
++
+ int
+ madvise(__unused proc_t p, struct madvise_args *uap, __unused int32_t *retval)
+ {
+@@ -1394,6 +1414,11 @@ madvise(__unused proc_t p, struct madvise_args *uap, __unused int32_t *retval)
+ 
+ 	user_map = current_map();
+ 
++#if XNU_HOSTED
++	os_atomic_inc(&hosted_madvise_calls[uap->behav == MADV_FREE_REUSABLE ? 0 : uap->behav == MADV_FREE_REUSE ? 1 :
++	    uap->behav == MADV_FREE ? 2 : uap->behav == MADV_DONTNEED ? 3 : 4], relaxed);       /* 0145 */
++#endif /* XNU_HOSTED */
++
+ 	result = madvise_sanitize(user_map, uap->addr, uap->len, &start, &end, &size);
+ 	if (__improbable(result != KERN_SUCCESS)) {
+ 		assert(vm_sanitize_get_kr(result) == KERN_INVALID_ARGUMENT);
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+index 69ff88b..345831f 100644
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1472,6 +1472,27 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
+ 			madv_last[0] = madv_cur[0];
+ 			madv_last[1] = madv_cur[1];
+ 		}
++		{
++			/* 0145 (kern_mman.c): every madvise call by its advice; kern_exec.c: oneios-nano-madvise */
++			extern void hosted_madvise_stats(uint64_t out[5]);
++			static uint64_t calls_last[5];
++			static char nano[16];
++			static bool nano_read;
++			uint64_t calls[5];
++			if (!nano_read) {
++				nano_read = true;
++				if (!PE_parse_boot_argn("oneios-nano-madvise", nano, sizeof(nano))) {
++					strlcpy(nano, "immediate", sizeof(nano));
++				}
++			}
++			hosted_madvise_stats(calls);
++			printf("oneios-perf:   0145: madvise calls reusable %llu reuse %llu free %llu dontneed %llu other %llu "
++			    "(oneios-nano-madvise=%s)\n", calls[0] - calls_last[0], calls[1] - calls_last[1],
++			    calls[2] - calls_last[2], calls[3] - calls_last[3], calls[4] - calls_last[4], nano);
++			for (unsigned i = 0; i < 5; i++) {
++				calls_last[i] = calls[i];
++			}
++		}
+ 		{
+ 			extern uint32_t hosted_reusable_keep;
+ 			extern uint64_t hosted_pmap_reusable_kept(void);

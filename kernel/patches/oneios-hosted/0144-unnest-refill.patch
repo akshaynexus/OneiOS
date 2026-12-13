@@ -1,0 +1,344 @@
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -510,6 +510,9 @@
+ 	/* 0101: the pages of the nested region this task has host-mapped: per 32 MiB block a bitmap of 8192 bits (1 KiB),
+ 	 * made at the first fill in the block (hosted_pmap.h, hosted_nested_prepare). NULL: none yet (the 0045 bit then). */
+ 	uint64_t **hosted_nested_pages;
++	/* 0144: the 0101 page bitmaps of nested blocks this task unnested and has not touched since (hosted_pmap.h,
++	 * hosted_unnest_keep): HOSTED_UNNEST_SLOTS slots of { block address, bitmap }. NULL: none. */
++	void *hosted_unnest_pending;
+ #endif /* XNU_HOSTED */
+ };
+ 
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -3179,6 +3179,7 @@
+ 	bzero(p->hosted_nested_seen, sizeof(p->hosted_nested_seen));
+ 	bzero(p->hosted_around, sizeof(p->hosted_around));            /* 0050 */
+ 	p->hosted_nested_pages = NULL;                                  /* 0101 */
++	p->hosted_unnest_pending = NULL;                                /* 0144 */
+ #endif
+ 	p->type = PMAP_TYPE_USER;
+ 
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -314,6 +314,150 @@
+ 	os_atomic_dec(&hosted_nested_tables, relaxed);
+ }
+ 
++/*
++ * 0144, oneios-unnest-refill=N (vm_fault.c; 0, the default: off). An unnest (a protect of a small part of the shared
++ * region, dyld's VM_PROT_COPY ones: 22-32 a launch) takes the task's 32 MiB block out of the shared tables: the flush
++ * drops every host mapping the task had there (hosted_task_unmap_locked) and the task's own tables have none, so each
++ * page it uses again is a vm_fault (perf2: Preferences 10,287 at 77 us). Before the unnest's flush, the block's 0101
++ * bitmap (the pages the task had host-mapped there) is kept here, in one of HOSTED_UNNEST_SLOTS slots; the task's next
++ * resolved fault in the block takes it, and those pages are read-faulted resident-only (vm_fault.c,
++ * hosted_unnest_refill): mapped in the task's tables as vm_fault's fast path would, so they come back as fills. A
++ * block whose task never touches it again costs nothing but its kept bitmap (1 KiB, freed with the task). The slots
++ * and the bitmaps are read and written under the pmap's TLB word; a slot is free (va 0), kept (va), or being refilled
++ * (taken out: the bitmap is the taker's).
++ */
++#define HOSTED_UNNEST_SLOTS 8
++struct hosted_unnest_slot {
++	uint64_t va;            /* the block's address; 0: free */
++	uint64_t *bits;         /* HOSTED_NESTED_LEAF_WORDS words */
++};
++static uint64_t hosted_unnest_kept, hosted_unnest_dropped, hosted_unnest_taken;
++
++void hosted_unnest_keep(pmap_t pmap, uint64_t start, uint64_t end);
++void
++hosted_unnest_keep(pmap_t pmap, uint64_t start, uint64_t end)
++{
++	pmap_t nested;
++	if (pmap == NULL || pmap == kernel_pmap || pmap->type != PMAP_TYPE_USER || pmap->hosted_task == 0 ||
++	    (nested = pmap->nested_pmap) == NULL || os_atomic_load(&pmap->hosted_nested_pages, acquire) == NULL) {
++		return;
++	}
++	if (os_atomic_load(&pmap->hosted_unnest_pending, acquire) == NULL) {
++		void *slots = kalloc_data(HOSTED_UNNEST_SLOTS * sizeof(struct hosted_unnest_slot), Z_NOWAIT | Z_ZERO);
++		if (slots == NULL) {
++			return;
++		}
++		if (!os_atomic_cmpxchg(&pmap->hosted_unnest_pending, NULL, slots, release)) {
++			kfree_data(slots, HOSTED_UNNEST_SLOTS * sizeof(struct hosted_unnest_slot));
++		}
++	}
++	for (uint64_t at = start; at < end; at += 1ULL << HOSTED_NESTED_BLOCK_SHIFT) {
++		int64_t block = hosted_nested_block(nested, at);
++		if (block < 0 || block >= HOSTED_NESTED_TABLE) {
++			continue;
++		}
++		uint64_t va = nested->nested_region_addr + ((uint64_t)block << HOSTED_NESTED_BLOCK_SHIFT);
++		uint64_t *copy = kalloc_data(HOSTED_NESTED_LEAF_WORDS * sizeof(uint64_t), Z_NOWAIT);
++		if (copy == NULL) {
++			os_atomic_inc(&hosted_unnest_dropped, relaxed);
++			continue;
++		}
++		bool kept = false;
++		uint32_t old = hosted_utlb_lock(pmap);
++		struct hosted_unnest_slot *slot = pmap->hosted_unnest_pending;
++		uint64_t *leaf = hosted_nested_leaf(pmap, block);
++		if (slot != NULL && leaf != NULL && hosted_nested_leaf_any(leaf, 0, HOSTED_NESTED_PAGES - 1, false)) {
++			for (unsigned i = 0; i < HOSTED_UNNEST_SLOTS; i++) {
++				if (slot[i].va == 0) {
++					memcpy(copy, leaf, HOSTED_NESTED_LEAF_WORDS * sizeof(uint64_t));
++					slot[i].bits = copy;
++					slot[i].va = va;
++					kept = true;
++					break;
++				}
++			}
++		}
++		hosted_utlb_unlock(pmap, old);
++		if (!kept) {
++			kfree_data(copy, HOSTED_NESTED_LEAF_WORDS * sizeof(uint64_t));
++			if (leaf != NULL) {
++				os_atomic_inc(&hosted_unnest_dropped, relaxed);         /* all slots kept: the block is left to vm_fault */
++			}
++		} else {
++			os_atomic_inc(&hosted_unnest_kept, relaxed);
++		}
++	}
++}
++
++/* 0144: the kept bitmap of va's block, taken out of its slot (the caller frees it), the block's address and
++ * the shift of a bit's page (ARM_PGSHIFT); or NULL. */
++uint64_t *hosted_unnest_take(pmap_t pmap, uint64_t va, uint64_t *block_va, unsigned *shift);
++uint64_t *
++hosted_unnest_take(pmap_t pmap, uint64_t va, uint64_t *block_va, unsigned *shift)
++{
++	if (pmap == NULL || os_atomic_load(&pmap->hosted_unnest_pending, acquire) == NULL) {
++		return NULL;
++	}
++	int64_t block = hosted_nested_block(pmap->nested_pmap, va);
++	if (block < 0 || block >= HOSTED_NESTED_TABLE) {
++		return NULL;
++	}
++	uint64_t want = pmap->nested_pmap->nested_region_addr + ((uint64_t)block << HOSTED_NESTED_BLOCK_SHIFT);
++	uint64_t *bits = NULL;
++	uint32_t old = hosted_utlb_lock(pmap);
++	struct hosted_unnest_slot *slot = pmap->hosted_unnest_pending;
++	for (unsigned i = 0; slot != NULL && i < HOSTED_UNNEST_SLOTS; i++) {
++		if (slot[i].va == want) {
++			bits = slot[i].bits;
++			slot[i].bits = NULL;
++			slot[i].va = 0;
++			break;
++		}
++	}
++	hosted_utlb_unlock(pmap, old);
++	if (bits != NULL) {
++		*block_va = want;
++		*shift = ARM_PGSHIFT;
++		os_atomic_inc(&hosted_unnest_taken, relaxed);
++	}
++	return bits;
++}
++
++void hosted_unnest_free_bits(uint64_t *bits);
++void
++hosted_unnest_free_bits(uint64_t *bits)
++{
++	kfree_data(bits, HOSTED_NESTED_LEAF_WORDS * sizeof(uint64_t));
++}
++
++/* 0144: the task is gone; its kept bitmaps go. No lock held; after the pmap left the pmap list. */
++static void
++hosted_unnest_free(pmap_t pmap)
++{
++	uint32_t old = hosted_utlb_lock(pmap);
++	struct hosted_unnest_slot *slot = pmap->hosted_unnest_pending;
++	pmap->hosted_unnest_pending = NULL;
++	hosted_utlb_unlock(pmap, old);
++	if (slot == NULL) {
++		return;
++	}
++	for (unsigned i = 0; i < HOSTED_UNNEST_SLOTS; i++) {
++		if (slot[i].bits != NULL) {
++			kfree_data(slot[i].bits, HOSTED_NESTED_LEAF_WORDS * sizeof(uint64_t));
++		}
++	}
++	kfree_data(slot, HOSTED_UNNEST_SLOTS * sizeof(struct hosted_unnest_slot));
++}
++
++void hosted_unnest_perf(uint64_t out[3]);
++void
++hosted_unnest_perf(uint64_t out[3])
++{
++	out[0] = os_atomic_load(&hosted_unnest_kept, relaxed);
++	out[1] = os_atomic_load(&hosted_unnest_dropped, relaxed);
++	out[2] = os_atomic_load(&hosted_unnest_taken, relaxed);
++}
++
+ void hosted_top_note_unmap(pmap_t pmap);       /* 0080, hosted_user.c */
+ 
+ /* 0045: where the user unmaps come from: a flush of the task's own pmap, a flush of the shared region or commpage
+@@ -1104,6 +1248,7 @@
+ {
+ 	hosted_check_destroy(pmap);
+ 	hosted_nested_free(pmap);               /* 0101 */
++	hosted_unnest_free(pmap);               /* 0144 */
+ 	uint32_t old = hosted_utlb_lock(pmap);
+ 	uint64_t task = pmap->hosted_task;
+ 	pmap->hosted_task = 0;
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1083,6 +1083,8 @@
+ extern void hosted_pmap_perf(uint64_t out[18]);
+ extern void hosted_fault_around_shared_perf(uint64_t out[3]);     /* 0136 */
+ extern void hosted_vm_fault_around_perf(uint64_t out[4]);         /* 0143, vm_fault.c */
++extern void hosted_unnest_perf(uint64_t out[3]);                  /* 0144, hosted_pmap.h */
++extern void hosted_unnest_refill_perf(uint64_t out[4]);           /* 0144, vm_fault.c */
+ struct hosted_copyio_stats {                    /* hosted_copyio.c's, the same layout */
+ 	uint64_t copies, faults, unresolved;
+ };
+@@ -1410,6 +1412,22 @@
+ 				va_last[i] = va[i];
+ 			}
+ 		}
++		{
++			/* 0144: oneios-unnest-refill, the blocks kept at an unnest (dropped: no slot or memory), refilled at the task's
++			 * next fault there, and their pages tried and mapped */
++			static uint64_t un_last[5];
++			uint64_t un[7];
++			hosted_unnest_perf(un);
++			hosted_unnest_refill_perf(un + 3);
++			printf("oneios-perf:   0144: unnest refill: blocks kept %llu (dropped %llu), refilled %llu, pages tried %llu, "
++			    "mapped %llu (oneios-unnest-refill=%llu)\n", un[0] - un_last[0], un[1] - un_last[1], un[3] - un_last[2],
++			    un[4] - un_last[3], un[5] - un_last[4], un[6]);
++			un_last[0] = un[0];
++			un_last[1] = un[1];
++			un_last[2] = un[3];
++			un_last[3] = un[4];
++			un_last[4] = un[5];
++		}
+ 		/* 0075: the fills' time is their own (a fill whose thread was switched out is counted here, not timed); the kernel's
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -67,6 +67,9 @@
+ /* OneiOS hosted 0143 (vm_fault.c): oneios-vm-fault-around, the window of a read fault's resident neighbours */
+ extern uint32_t hosted_vm_fault_around_pages;
+ extern void hosted_vm_fault_around(vm_map_t map, vm_map_offset_t vaddr);
++/* OneiOS hosted 0144 (vm_fault.c): oneios-unnest-refill, the pages a task had in a block an unnest took out */
++extern uint32_t hosted_unnest_refill_pages;
++extern void hosted_unnest_refill(vm_map_t map, vm_map_offset_t vaddr);
+ #endif /* XNU_HOSTED */
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map_xnu.h>
+@@ -1984,6 +1987,10 @@
+ 				    !(fault_type & VM_PROT_WRITE)) {
+ 					hosted_vm_fault_around(map, vm_fault_addr);
+ 				}
++				/* 0144: the gate first; then, at the first resolved fault in a block an unnest took out, its kept pages */
++				if (__improbable(hosted_unnest_refill_pages != 0) && result == KERN_SUCCESS) {
++					hosted_unnest_refill(map, vm_fault_addr);
++				}
+ #endif /* XNU_HOSTED */
+ 			}
+ 		}
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4378,6 +4378,76 @@
+ 	out[2] = os_atomic_load(&hosted_vmfa_mapped, relaxed);
+ 	out[3] = hosted_vm_fault_around_pages;
+ }
++
++/*
++ * OneiOS hosted 0144: oneios-unnest-refill=N (0, the default: off; else at most N pages a block, up to 8192). The pages
++ * a task had host-mapped in a 32 MiB block of the shared region when an unnest took the block out of the shared tables
++ * (hosted_pmap.h, hosted_unnest_keep) are read-faulted resident-only at the task's next resolved fault in that block,
++ * as 0143 does for a window: each maps only where vm_fault_internal's fast path would map it as it is, nothing else.
++ * The task's later use of them is then a fill (about 2 us) instead of a vm_fault (5-77 us). Only blocks the task
++ * touches again are refilled; the pages the task never had are left to their own faults.
++ */
++TUNABLE(uint32_t, hosted_unnest_refill_pages, "oneios-unnest-refill", 0);
++static uint64_t hosted_unnest_refills, hosted_unnest_tried, hosted_unnest_mapped;
++extern uint64_t *hosted_unnest_take(pmap_t pmap, uint64_t va, uint64_t *block_va, unsigned *shift);   /* hosted_pmap.h */
++extern void hosted_unnest_free_bits(uint64_t *bits);
++
++void hosted_unnest_refill(vm_map_t map, vm_map_offset_t vaddr);
++void
++hosted_unnest_refill(vm_map_t map, vm_map_offset_t vaddr)
++{
++	if (map == VM_MAP_NULL || map == kernel_map || VM_MAP_PAGE_SIZE(map) != PAGE_SIZE) {
++		return;
++	}
++	pmap_t pmap = vm_map_pmap(map);
++	uint64_t block_va = 0;
++	unsigned shift = 0;
++	uint64_t *bits = hosted_unnest_take(pmap, vaddr, &block_va, &shift);
++	if (bits == NULL) {
++		return;
++	}
++	uint32_t cap = hosted_unnest_refill_pages > 8192 ? 8192 : hosted_unnest_refill_pages;
++	vm_map_offset_t self = vm_map_trunc_page(vaddr, PAGE_MASK), last = 0;
++	uint64_t tried = 0, mapped = 0;
++	const uint32_t words = (1u << (25 - shift)) / 64;           /* a 32 MiB block's bitmap (hosted_pmap.h) */
++	for (uint32_t w = 0; w < words && tried < cap; w++) {
++		for (uint64_t word = bits[w]; word != 0 && tried < cap; word &= word - 1) {
++			/* a bit is a page of the host's mapping (ARM_PGSHIFT); the fault is of the VM page holding it, once */
++			vm_map_offset_t va = vm_map_trunc_page(block_va + (((vm_map_offset_t)w * 64 + (unsigned)__builtin_ctzll(word)) << shift),
++			    PAGE_MASK);
++			if (va == last) {
++				continue;
++			}
++			last = va;
++			if (va == self || va < vm_map_min(map) || va >= vm_map_max(map) || pmap_find_phys(pmap, va) != 0) {
++				continue;
++			}
++			struct vm_object_fault_info fi = {
++				.interruptible = THREAD_UNINT,
++				.fi_no_sleep = TRUE,
++				.fi_hosted_resident_only = TRUE,
++			};
++			tried++;
++			if (vm_fault_internal(map, va, VM_PROT_READ, VM_KERN_MEMORY_NONE, NULL, 0, NULL, &fi, NULL) == KERN_SUCCESS) {
++				mapped++;
++			}
++		}
++	}
++	hosted_unnest_free_bits(bits);
++	os_atomic_inc(&hosted_unnest_refills, relaxed);
++	os_atomic_add(&hosted_unnest_tried, tried, relaxed);
++	os_atomic_add(&hosted_unnest_mapped, mapped, relaxed);
++}
++
++void hosted_unnest_refill_perf(uint64_t out[4]);
++void
++hosted_unnest_refill_perf(uint64_t out[4])
++{
++	out[0] = os_atomic_load(&hosted_unnest_refills, relaxed);
++	out[1] = os_atomic_load(&hosted_unnest_tried, relaxed);
++	out[2] = os_atomic_load(&hosted_unnest_mapped, relaxed);
++	out[3] = hosted_unnest_refill_pages;
++}
+ #endif /* XNU_HOSTED */
+ 
+ static boolean_t
+diff --git a/osfmk/vm/vm_map_lock.c b/osfmk/vm/vm_map_lock.c
+--- a/osfmk/vm/vm_map_lock.c
++++ b/osfmk/vm/vm_map_lock.c
+@@ -994,6 +994,15 @@
+ 		extern void hosted_top_note_unnest(vm_map_t);
+ 		hosted_top_note_unnest(map);
+ 	}
++	/*
++	 * 0144 (oneios-unnest-refill, vm_fault.c): the gate first, then the pages the task had host-mapped in the blocks
++	 * about to leave the shared tables, kept for its next fault there (hosted_pmap.h, hosted_unnest_keep).
++	 */
++	extern uint32_t hosted_unnest_refill_pages;
++	extern void hosted_unnest_keep(pmap_t, uint64_t, uint64_t);
++	if (__improbable(hosted_unnest_refill_pages != 0) && !vmrl_is_kernel_pmap(flags)) {
++		hosted_unnest_keep(map->pmap, unnest_start, unnest_end);
++	}
+ #endif /* XNU_HOSTED */
+ 
+ 	pmap_unnest(map->pmap, unnest_start, unnest_end - unnest_start);

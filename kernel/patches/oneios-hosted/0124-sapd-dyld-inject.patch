@@ -36,7 +36,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
  	if ((imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E &&
  	    imgp->ip_origcputype == CPU_TYPE_ARM64 &&
-@@ -6876,6 +6897,195 @@ oneios_malloc_reclaim_env_add(struct image_params *imgp, int ptr_size)
+@@ -6876,6 +6897,198 @@ oneios_malloc_reclaim_env_add(struct image_params *imgp, int ptr_size)
  }
  #endif /* XNU_HOSTED */
  
@@ -80,6 +80,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-activation.dylib"
 +#define ONEIOS_LOCATION_INJECT_ENV \
 +	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-location.dylib"
++#define ONEIOS_STORE_DOWNLOAD_ENV "ONEIOS_STORE_DOWNLOAD=1"
 +#define ONEIOS_SAPD_ENABLED_MARKER "/private/var/oneios/enabled/sapd"
 +#define ONEIOS_APPLEID_DYLIB_PATH "/System/Library/Extensions/liboneios-appleid.dylib"
 +#define ONEIOS_ACTIVATION_DYLIB_PATH "/System/Library/Extensions/liboneios-activation.dylib"
@@ -89,6 +90,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static TUNABLE(int, oneios_sapd_inject, "oneios-sapd-inject", 1);
 +/* Kill-switch: oneios-appleid-compat=0 turns liboneios-{appleid,activation,location}.dylib injection off; default on, gated by each dylib's presence under /System/Library/Extensions/. */
 +static TUNABLE(int, oneios_appleid_compat, "oneios-appleid-compat", 1);
++/* Opt-in: oneios-store-download=1 also appends ONEIOS_STORE_DOWNLOAD=1 for AppleID-injected store targets; default 0 (inert). */
++static TUNABLE(int, oneios_store_download, "oneios-store-download", 0);
 +
 +/* The exec's executable leaf name, read from the saved executable_path. NULL-safe. */
 +static const char *
@@ -232,7 +235,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  /*
   * exec_extract_strings
   *
-@@ -7086,6 +7296,31 @@ exec_extract_strings(struct image_params *imgp)
+@@ -7086,6 +7299,45 @@ exec_extract_strings(struct image_params *imgp)
  	}
  #endif
  
@@ -247,6 +250,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	int sapd_mask = oneios_sapd_inject_target(imgp);
 +	const char *env = sapd_mask ? oneios_sapd_inject_env(sapd_mask) : NULL;
 +	if (env != NULL) {
++		int add_store_download = (oneios_store_download != 0 && (sapd_mask & ONEIOS_INJECT_APPLEID) != 0);
 +		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env), UIO_SYSSPACE, TRUE);
 +		if (error) {
 +			goto bad;
@@ -257,7 +261,20 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		}
 +		imgp->ip_argspace -= new_ptr_size;
 +		imgp->ip_envc++;
-+		printf("OneiOS sapd-inject: %s gets %s\n", oneios_exec_leaf(imgp), env);
++		if (add_store_download) {
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ONEIOS_STORE_DOWNLOAD_ENV), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++		printf("OneiOS sapd-inject: %s gets %s%s\n", oneios_exec_leaf(imgp), env,
++		    add_store_download ? " " ONEIOS_STORE_DOWNLOAD_ENV : "");
 +	}
 +#endif /* XNU_HOSTED */
 +

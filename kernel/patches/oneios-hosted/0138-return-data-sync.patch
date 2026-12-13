@@ -1,0 +1,159 @@
+# The return saves the Data store (2026-12-12): on xnuhost's OB_CTL_SHUTDOWN (return-graceful-ms > 0), after 0106's
+# SIGTERM to logd, a kernel thread waits (at most 2 s) for those logd processes to end, syncs every writable mount with
+# MNT_WAIT, says so, and halts the guest (XH_HALT_OFF), so xnuhost's graceful wait ends at once with iOS's last writes
+# on data.img. oneios-return-sync=0 (checked first) is the rollback to 0106 alone. README.md, "0138".
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index 5d9e4b9..f116b7b 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -3702,29 +3702,143 @@ sig_try_locked(proc_t p)
+  * logd's buffers still in memory: iOS's unified log on the Data store held only what logd had written by then (the
+  * fork's A56: the first ~40 s of each boot). This is the first, small part of the guest half (docs/booter.md "The
+  * return"): logd gets SIGTERM, which is what launchd sends it at a power-off, so it writes what it holds; launchd starts
+- * a new logd. Not a power-off: iOS keeps running until xnuhost's deadline. It runs only when xnuhost asks, which it
+- * does only with return-graceful-ms > 0 (default 0; the galaxy-a56 host row sets 4000): the S24 Ultra's returns are
+- * as before. A clean power-off can replace this definition later. One line:
++ * a new logd. It runs only when xnuhost asks, which it does only with return-graceful-ms > 0 (the galaxy-a56 and
++ * galaxy-s25-ultra host rows; the S24 Ultra's default stays 0). One line:
+  *   oneios-power: return asked: SIGTERM to logd (N process(es))
++ *
++ * 0138 (2026-12-12): the return saves the Data store. Before it, xnuhost stopped the vCPUs with APFS's dirty buffers,
++ * its open transaction and the files' pages still in guest memory, so what iOS wrote in its last seconds (a movie
++ * finished just before the return, the Photos library's rows for it) never reached data.img. Now a kernel thread
++ * waits (at most 2 s) for the logd processes it signalled to end, so their last writes are in, then syncs every
++ * writable mount with MNT_WAIT (APFS commits its transaction and waits for the writes; the host's virtio-blk writes
++ * them to the Data store's file, which xnuhost's stop syncs), says so, and halts the guest (XH_HALT_OFF): xnuhost's
++ * wait ends at once ("return: iOS shut down in N ms") instead of at its deadline. The bound is xnuhost's deadline,
++ * never this thread: a sync that does not come back is killed with the rest. oneios-return-sync=0 (checked first) is
++ * the rollback to 0106 alone (logd only, iOS runs to the deadline). Lines:
++ *   oneios-power: return: logd ended in N ms (M of K), or: logd still running after N ms (M of K)
++ *   oneios-power: return: the Data store synced: N writable mounts in M ms; halting the guest
+  */
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern void hosted_halt(uint32_t reason, uint32_t code) __attribute__((noreturn));
++extern void delay(int);
++
++#define ONEIOS_POWER_LOGD_MAX           8
++#define ONEIOS_POWER_LOGD_WAIT_MS       2000
++#define ONEIOS_POWER_STEP_MS            20
++#define ONEIOS_POWER_HALT_OFF           0u      /* XH_HALT_OFF: the guest shut down */
++
++struct oneios_power_logd_set {
++	int     sent;
++	pid_t   pid[ONEIOS_POWER_LOGD_MAX];
++};
++
+ static thread_call_t oneios_power_call;
+ 
++static int
++oneios_return_sync_enabled(void)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		uint32_t value = 1;
++		(void)PE_parse_boot_argn("oneios-return-sync", &value, sizeof(value));
++		enabled = value != 0;
++	}
++	return enabled;
++}
++
++static uint32_t
++oneios_power_ms_since(uint64_t start)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
+ static int
+ oneios_power_logd(proc_t p, void *arg)
+ {
++	struct oneios_power_logd_set *set = arg;
+ 	if (!strncmp(p->p_comm, "logd", sizeof(p->p_comm))) {
+ 		psignal(p, SIGTERM);
+-		(*(int *)arg)++;
++		if (set->sent < ONEIOS_POWER_LOGD_MAX) {
++			set->pid[set->sent] = proc_pid(p);
++		}
++		set->sent++;
+ 	}
+ 	return PROC_RETURNED;
+ }
+ 
++/* The signalled logd processes still there (launchd's new logd has another pid and is not counted). */
++static int
++oneios_power_logd_left(const struct oneios_power_logd_set *set)
++{
++	int left = 0;
++	int n = set->sent < ONEIOS_POWER_LOGD_MAX ? set->sent : ONEIOS_POWER_LOGD_MAX;
++	for (int i = 0; i < n; i++) {
++		proc_t p = proc_find(set->pid[i]);
++		if (p != PROC_NULL) {
++			left++;
++			proc_rele(p);
++		}
++	}
++	return left;
++}
++
++static int
++oneios_power_sync_mount(mount_t mp, void *arg)
++{
++	if (!vfs_isrdonly(mp)) {
++		(void)VFS_SYNC(mp, MNT_WAIT, vfs_context_kernel());
++		(*(int *)arg)++;
++	}
++	return VFS_RETURNED;
++}
++
++/* 0138's thread: the waits and the sync block, so not on the thread call's pool. Never returns: it halts the guest. */
++static void
++oneios_power_sync_thread(void *arg, __unused wait_result_t wr)
++{
++	struct oneios_power_logd_set *set = arg;
++	uint64_t start = mach_absolute_time();
++	int left = oneios_power_logd_left(set);
++	while (left > 0 && oneios_power_ms_since(start) < ONEIOS_POWER_LOGD_WAIT_MS) {
++		delay(ONEIOS_POWER_STEP_MS * 1000);
++		left = oneios_power_logd_left(set);
++	}
++	int n = set->sent < ONEIOS_POWER_LOGD_MAX ? set->sent : ONEIOS_POWER_LOGD_MAX;
++	printf("oneios-power: return: logd %s %u ms (%d of %d)\n", left ? "still running after" : "ended in",
++	    oneios_power_ms_since(start), n - left, n);
++	int mounts = 0;
++	uint64_t sync_start = mach_absolute_time();
++	vfs_iterate(0, oneios_power_sync_mount, &mounts);
++	printf("oneios-power: return: the Data store synced: %d writable mounts in %u ms; halting the guest\n", mounts,
++	    oneios_power_ms_since(sync_start));
++	hosted_halt(ONEIOS_POWER_HALT_OFF, 0);
++}
++
+ static void
+ oneios_power_work(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+-	int sent = 0;
+-	proc_iterate(PROC_ALLPROCLIST, oneios_power_logd, &sent, NULL, NULL);
+-	printf("oneios-power: return asked: SIGTERM to logd (%d process(es))\n", sent);
++	static struct oneios_power_logd_set set;
++	static int started;
++	if (started) {
++		return; /* a second ask: the first one's thread is syncing */
++	}
++	bzero(&set, sizeof(set));
++	proc_iterate(PROC_ALLPROCLIST, oneios_power_logd, &set, NULL, NULL);
++	printf("oneios-power: return asked: SIGTERM to logd (%d process(es))\n", set.sent);
++	if (!oneios_return_sync_enabled()) {
++		return;
++	}
++	thread_t thread = THREAD_NULL;
++	if (kernel_thread_start(oneios_power_sync_thread, &set, &thread) != KERN_SUCCESS) {
++		printf("oneios-power: return: no thread for the Data store's sync; iOS runs to xnuhost's deadline\n");
++		return;
++	}
++	started = 1;
++	thread_deallocate(thread);
+ }
+ 
+ /* Overrides the bridge's weak default (drivers/bridge/OneiOSBridge.c); called on the bridge's receive path, so the

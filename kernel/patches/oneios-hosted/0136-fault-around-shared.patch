@@ -1,0 +1,83 @@
+diff --git a/osfmk/arm64/hosted/hosted_pmap.h b/osfmk/arm64/hosted/hosted_pmap.h
+--- a/osfmk/arm64/hosted/hosted_pmap.h
++++ b/osfmk/arm64/hosted/hosted_pmap.h
+@@ -1128,6 +1128,28 @@
+  */
+ static TUNABLE(uint32_t, hosted_fault_around, "oneios-fault-around", 0);
+ 
++/*
++ * 0136, oneios-fault-around-shared=0|1 (1, the default: as before): 0 leaves the windows of the shared region (the
++ * pmap's nested region: the dyld shared cache) to demand fills. Every entry of a resident shared-cache page already
++ * allows access, so each fill there maps its whole window, and each fault-around map is one VMA and one host page-table
++ * share in the task for the task's life (one Linux process per task, docs/booter.md 2.6): on the S25 Ultra the
++ * fault-around maps were two thirds of all user maps (zm94, without fault-around: the slab's peak 383 MiB lower,
++ * but the camera's photograph buffers, outside the region, touched in 14.4 s against 3.7 s). Outside the region
++ * (IOSurfaces, the camera's and the GPU's buffers, a task's own memory) nothing changes.
++ * The perf report says how many maps fault-around made in the region and how many windows it left there.
++ */
++static TUNABLE(uint32_t, hosted_fault_around_shared, "oneios-fault-around-shared", 1);
++static uint64_t hosted_fault_around_shared_maps;   /* 0136: fault-around maps in the shared region */
++static uint64_t hosted_fault_around_shared_left;   /* 0136: windows left there by oneios-fault-around-shared=0 */
++void hosted_fault_around_shared_perf(uint64_t out[3]);
++void
++hosted_fault_around_shared_perf(uint64_t out[3])
++{
++	out[0] = os_atomic_load(&hosted_fault_around_shared_maps, relaxed);
++	out[1] = os_atomic_load(&hosted_fault_around_shared_left, relaxed);
++	out[2] = hosted_fault_around_shared;
++}
++
+ /* The neighbours of a filled page. The pmap's lock (shared) and its TLB word held. */
+ static void
+ hosted_fill_around_locked(pmap_t pmap, uint64_t va)
+@@ -1137,6 +1159,12 @@
+ 		return;
+ 	}
+ 	uint64_t span = (uint64_t)window * ARM_PGBYTES, base = va & ~(span - 1);
++	/* 0136: the shared region's windows, left to demand fills with oneios-fault-around-shared=0 */
++	bool shared = hosted_nested_block(pmap->nested_pmap, va) >= 0;
++	if (shared && hosted_fault_around_shared == 0) {
++		os_atomic_inc(&hosted_fault_around_shared_left, relaxed);
++		return;
++	}
+ 	/*
+ 	 * 0050: once per window until the task's next flush of it. On the phone (oneios-fault-around=8) fault-around made
+ 	 * three maps per fault, 500,000-930,000 per 30 s, mostly again for windows it had done: every fault that goes to
+@@ -1163,6 +1191,9 @@
+ 		hosted_nested_mark(pmap, at);
+ 		if (HPC(task_map, pmap->hosted_task, at, ARM_PGBYTES, prot, pte_to_pa(pte)) == 0) {
+ 			os_atomic_inc(&hosted_fault_around_maps, relaxed);
++			if (shared) {
++				os_atomic_inc(&hosted_fault_around_shared_maps, relaxed);      /* 0136 */
++			}
+ 			hosted_check_filled(pmap, at, pte_to_pa(pte), prot);
+ 		}
+ 	}
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1068,6 +1068,7 @@
+ /* ---- 0041: the oneios-perf report --------------------------------------------------------------- */
+ 
+ extern void hosted_pmap_perf(uint64_t out[18]);
++extern void hosted_fault_around_shared_perf(uint64_t out[3]);     /* 0136 */
+ struct hosted_copyio_stats {                    /* hosted_copyio.c's, the same layout */
+ 	uint64_t copies, faults, unresolved;
+ };
+@@ -1372,6 +1373,16 @@
+ 		    "fault-around maps %llu, windows done already %llu\n", pm[8] - pmap_last[8], pm[9] - pmap_last[9],
+ 		    hosted_perf_us(pm[10] - pmap_last[10]), pm[11] - pmap_last[11], pm[12] - pmap_last[12], pm[13] - pmap_last[13],
+ 		    pm[14] - pmap_last[14], pm[15] - pmap_last[15], pm[16] - pmap_last[16]);
++		{
++			/* 0136: of the fault-around maps, those in the shared region; the windows left there */
++			static uint64_t fa_last[2];
++			uint64_t fa[3];
++			hosted_fault_around_shared_perf(fa);
++			printf("oneios-perf:   0136: fault-around maps in the shared region %llu, windows left there %llu "
++			    "(oneios-fault-around-shared=%llu)\n", fa[0] - fa_last[0], fa[1] - fa_last[1], fa[2]);
++			fa_last[0] = fa[0];
++			fa_last[1] = fa[1];
++		}
+ 		/* 0075: the fills' time is their own (a fill whose thread was switched out is counted here, not timed); the kernel's
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "

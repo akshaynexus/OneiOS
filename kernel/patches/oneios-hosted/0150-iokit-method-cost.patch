@@ -1,0 +1,170 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -5975,6 +5975,139 @@
+ 
+ #if XNU_HOSTED
+ /*
++ * OneiOS hosted (0150), a lasting count: the time each (process, user client class, selector) spends in
++ * is_io_connect_method's callExternalMethod, so a busy main thread's IOConnectCallMethod calls (blob0: 23 of Instagram's
++ * busy samples) name the method and what it costs. oneios-iouc-cost=0 turns it off (default 1). The hot path takes no
++ * lock: a slot is claimed with one compare-and-swap of its key (pid, class, selector), its counts are atomic adds and a
++ * maximum. Each 30 s oneios-perf block prints the period's top 8 by time and empties the slots that saw no call (a call
++ * that races the emptying may count in the next owner of the slot: a report, not an account):
++ *   oneios-perf:   0150: IOKit methods (oneios-iouc-cost=1): calls N, T us; slots used U, calls not counted (full) F
++ *   oneios-perf:   0150:   NAME[pid] CLASS selector S: calls C, T us, mean M us, max X us
++ */
++#include <machine/atomic.h>
++extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
++static TUNABLE(uint32_t, hosted_iouc_cost, "oneios-iouc-cost", 1);
++#define HOSTED_IOUC_COST_SLOTS 512u
++#define HOSTED_IOUC_COST_PROBES 8u
++struct hosted_iouc_cost_slot {
++	uint64_t key;                           /* 0: free */
++	uintptr_t meta;                         /* the OSMetaClass, written after the key; 0: being claimed */
++	uint32_t selector;
++	int32_t pid;
++	char name[20];
++	uint64_t calls, abs, max;
++};
++static struct hosted_iouc_cost_slot hosted_iouc_cost_slots[HOSTED_IOUC_COST_SLOTS];
++static uint64_t hosted_iouc_cost_full;
++
++static void
++hosted_iouc_cost_note(IOUserClient *client, uint32_t selector, uint64_t t0)
++{
++	const uint64_t took = mach_absolute_time() - t0;
++	const OSMetaClass *meta = client->getMetaClass();
++	const int32_t pid = proc_selfpid();
++	const uint64_t key = ((uint64_t)(uintptr_t)meta ^ ((uint64_t)selector << 40) ^ ((uint64_t)(uint32_t)pid << 16)) | 1;
++	const uint32_t at = (uint32_t)((key * 0x9e3779b97f4a7c15ULL) >> 55) & (HOSTED_IOUC_COST_SLOTS - 1);
++	for (uint32_t i = 0; i < HOSTED_IOUC_COST_PROBES; i++) {
++		struct hosted_iouc_cost_slot *s = &hosted_iouc_cost_slots[(at + i) & (HOSTED_IOUC_COST_SLOTS - 1)];
++		uint64_t k = os_atomic_load(&s->key, relaxed);
++		if (k == 0) {
++			if (!os_atomic_cmpxchg(&s->key, 0ULL, key, relaxed)) {
++				k = os_atomic_load(&s->key, relaxed);
++			} else {
++				s->selector = selector;
++				s->pid = pid;
++				proc_selfname(s->name, (int)sizeof(s->name));
++				os_atomic_store(&s->meta, (uintptr_t)meta, release);
++				k = key;
++			}
++		}
++		if (k != key) {
++			continue;
++		}
++		os_atomic_inc(&s->calls, relaxed);
++		os_atomic_add(&s->abs, took, relaxed);
++		for (uint64_t m = os_atomic_load(&s->max, relaxed); took > m; m = os_atomic_load(&s->max, relaxed)) {
++			if (os_atomic_cmpxchg(&s->max, m, took, relaxed)) {
++				break;
++			}
++		}
++		return;
++	}
++	os_atomic_inc(&hosted_iouc_cost_full, relaxed);
++}
++
++static uint64_t
++hosted_iouc_cost_us(uint64_t abs)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns / 1000;
++}
++
++extern "C" void hosted_iouc_cost_report(void);
++void
++hosted_iouc_cost_report(void)
++{
++	struct top { uint64_t calls, abs, max; const OSMetaClass *meta; uint32_t selector; int32_t pid; char name[20]; };
++	struct top best[8];
++	unsigned nbest = 0, used = 0;
++	uint64_t calls = 0, abs = 0;
++	static uint64_t full_last;
++	bzero(best, sizeof(best));
++	for (uint32_t i = 0; i < HOSTED_IOUC_COST_SLOTS; i++) {
++		struct hosted_iouc_cost_slot *s = &hosted_iouc_cost_slots[i];
++		const OSMetaClass *meta = (const OSMetaClass *)os_atomic_load(&s->meta, acquire);
++		if (os_atomic_load(&s->key, relaxed) == 0 || meta == NULL) {
++			continue;
++		}
++		struct top t;
++		t.calls = os_atomic_xchg(&s->calls, 0ULL, relaxed);
++		t.abs = os_atomic_xchg(&s->abs, 0ULL, relaxed);
++		t.max = os_atomic_xchg(&s->max, 0ULL, relaxed);
++		if (t.calls == 0) {
++			/* idle for a period: the slot is free again (the meta first, so a reader skips it) */
++			os_atomic_store(&s->meta, (uintptr_t)0, relaxed);
++			os_atomic_store(&s->key, 0ULL, release);
++			continue;
++		}
++		used++;
++		calls += t.calls;
++		abs += t.abs;
++		t.meta = meta;
++		t.selector = s->selector;
++		t.pid = s->pid;
++		memcpy(t.name, s->name, sizeof(t.name));
++		t.name[sizeof(t.name) - 1] = 0;
++		unsigned j;
++		if (nbest < 8) {
++			j = nbest++;
++		} else if (t.abs > best[7].abs) {
++			j = 7;
++		} else {
++			continue;
++		}
++		best[j] = t;
++		while (j > 0 && best[j].abs > best[j - 1].abs) {
++			struct top x = best[j];
++			best[j] = best[j - 1];
++			best[j - 1] = x;
++			j--;
++		}
++	}
++	uint64_t full = os_atomic_load(&hosted_iouc_cost_full, relaxed);
++	printf("oneios-perf:   0150: IOKit methods (oneios-iouc-cost=%u): calls %llu, %llu us; slots used %u, calls not counted "
++	    "(full) %llu\n", hosted_iouc_cost, calls, hosted_iouc_cost_us(abs), used, full - full_last);
++	full_last = full;
++	for (unsigned j = 0; j < nbest; j++) {
++		const uint64_t t = hosted_iouc_cost_us(best[j].abs);
++		printf("oneios-perf:   0150:   %s[%d] %s selector %u: calls %llu, %llu us, mean %llu us, max %llu us\n",
++		    best[j].name, best[j].pid, best[j].meta->getClassName(), best[j].selector, best[j].calls, t,
++		    t / best[j].calls, hosted_iouc_cost_us(best[j].max));
++	}
++}
++
++/*
+  * OneiOS hosted (0029), a debugging aid: which IOKit user client methods a named process calls and what they
+  * return. Boot argument oneios-iouc=NAME[,NAME...] (the process's short name; off without it). One line for the
+  * first call of each (class, selector) and for each change of its status, at most 600 lines:
+@@ -6527,7 +6660,11 @@
+ 		}
+ 		if (!relbuf_handled) {
+ 			hosted_display_trim_layers(client, selector, inputMD == NULL ? inband_input : NULL, inband_inputCnt);
++			const uint64_t hosted_cost_t0 = hosted_iouc_cost != 0 ? mach_absolute_time() : 0;   /* 0150: the gate first */
+ 			ret = client->callExternalMethod( selector, &args );
++			if (hosted_cost_t0 != 0) {
++				hosted_iouc_cost_note(client, selector, hosted_cost_t0);
++			}
+ 		}
+ #else
+ 		ret = client->callExternalMethod( selector, &args );
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1580,6 +1580,11 @@
+ 			keep_last[1] = keep[1];
+ 			keep_last[2] = keep[2];
+ 		}
++		{
++			/* 0150: the period's IOKit external methods by time (IOUserClient.cpp) */
++			extern void hosted_iouc_cost_report(void);
++			hosted_iouc_cost_report();
++		}
+ 		/* 0075: the fills' time is their own (a fill whose thread was switched out is counted here, not timed); the kernel's
+ 		 * own entries made again unchanged (no host map); the hints given to the host for its clocks */
+ 		printf("oneios-perf:   0075: fills switched out %llu (not in the fill time); kernel entries made again unchanged %llu "

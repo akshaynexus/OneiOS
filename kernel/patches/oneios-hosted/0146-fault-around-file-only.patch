@@ -1,0 +1,152 @@
+diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
+--- a/osfmk/arm64/hosted/hosted_user.c
++++ b/osfmk/arm64/hosted/hosted_user.c
+@@ -1085,6 +1085,7 @@
+ extern void hosted_vm_fault_around_perf(uint64_t out[4]);         /* 0143, vm_fault.c */
+ extern void hosted_unnest_perf(uint64_t out[3]);                  /* 0144, hosted_pmap.h */
+ extern void hosted_unnest_refill_perf(uint64_t out[4]);           /* 0144, vm_fault.c */
++extern void hosted_vm_fault_around_refusals(uint64_t out[7]);     /* 0146, vm_fault.c */
+ struct hosted_copyio_stats {                    /* hosted_copyio.c's, the same layout */
+ 	uint64_t copies, faults, unresolved;
+ };
+@@ -1413,6 +1414,19 @@
+ 			}
+ 		}
+ 		{
++			/* 0146: why the fault-around's neighbours (and 0144's refills) were refused, and the windows not tried (anonymous) */
++			static uint64_t rf_last[7];
++			uint64_t rf[7];
++			hosted_vm_fault_around_refusals(rf);
++			printf("oneios-perf:   0146: vm fault-around refused: shape %llu, anonymous %llu, shadowed %llu, not resident %llu, "
++			    "busy %llu, code signing %llu; windows of anonymous memory not tried %llu\n", rf[0] - rf_last[0],
++			    rf[1] - rf_last[1], rf[2] - rf_last[2], rf[3] - rf_last[3], rf[4] - rf_last[4], rf[5] - rf_last[5],
++			    rf[6] - rf_last[6]);
++			for (unsigned i = 0; i < 7; i++) {
++				rf_last[i] = rf[i];
++			}
++		}
++		{
+ 			/* 0144: oneios-unnest-refill, the blocks kept at an unnest (dropped: no slot or memory), refilled at the task's
+ 			 * next fault there, and their pages tried and mapped */
+ 			static uint64_t un_last[5];
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4335,6 +4335,61 @@
+ TUNABLE(uint32_t, hosted_vm_fault_around_pages, "oneios-vm-fault-around", 0);
+ static uint64_t hosted_vmfa_windows, hosted_vmfa_tried, hosted_vmfa_mapped;
+ 
++/*
++ * OneiOS hosted 0146 (2026-12-13, all1: 2.7 million windows, 27.3 million neighbours tried, 100,035 mapped, 0.4%):
++ * - a window is tried only when the fault's entry is a file's mapping or the shared region (a submap); anonymous
++ *   memory, the most of a launch's read faults (zero fill: Instagram 361k of 557k), has no resident file page for a
++ *   neighbour, and each try was a map lookup and an object lookup for nothing;
++ * - the check in vm_fault_internal no longer refuses an object that has a copy-delay copy: dyld's VM_PROT_COPY protects
++ *   give the shared cache's objects one in every process, so every shared-cache neighbour was refused. A read fault on
++ *   such an object is mapped without write by the path after the check (the fast path's "read fault anywhere: must
++ *   disallow write"), as the task's own read fault would be;
++ * - why each neighbour was refused, counted (hosted_vm_fault_around_refusals, the 30 s 0146 line).
++ */
++enum { HVR_SHAPE, HVR_ANON, HVR_SHADOW, HVR_ABSENT, HVR_BUSY, HVR_CS, HVR_NR };
++static uint64_t hosted_vmfa_refused[HVR_NR], hosted_vmfa_skipped;
++
++/* 0146: whether va's entry maps a file (or the shared region's submap): only then can a neighbour be mapped. */
++static bool
++hosted_vm_fault_around_file(vm_map_t map, vm_map_offset_t va)
++{
++	VM_MAP_LOCK_CTX_DECLARE(ctx);
++	vm_map_t lmap = map;
++	vm_map_address_t end = va + VM_MAP_PAGE_SIZE(map);
++	kern_return_t kr = KERN_SUCCESS;
++	bool file = false;
++
++	/*
++	 * A shared range lock on va's page only, never waiting (an entry locked exclusive, being changed, is not tried),
++	 * as vm_fault's own lookup takes it. It descends into the shared region's submap, so the entry found there names
++	 * the cache's file object.
++	 */
++	if (vm_map_range_sh_lock(ctx, &lmap, va, end, VMRL_SH_STREAM | VMRL_SH_TRY_LOCK_ENTRY) != KERN_SUCCESS) {
++		return false;
++	}
++	vm_map_entry_t entry = vm_map_range_stream_next_with_error(ctx, &kr);
++	if (kr == KERN_SUCCESS && entry != VM_MAP_ENTRY_NULL) {
++		if (entry->is_sub_map) {
++			file = true;    /* a submap not descended into: the shared region */
++		} else {
++			vm_object_t o = VME_OBJECT(entry);
++			file = o != VM_OBJECT_NULL && !o->internal;
++		}
++	}
++	vm_map_range_sh_unlock(ctx, &lmap);
++	return file;
++}
++
++void hosted_vm_fault_around_refusals(uint64_t out[HVR_NR + 1]);
++void
++hosted_vm_fault_around_refusals(uint64_t out[HVR_NR + 1])
++{
++	for (unsigned i = 0; i < HVR_NR; i++) {
++		out[i] = os_atomic_load(&hosted_vmfa_refused[i], relaxed);
++	}
++	out[HVR_NR] = os_atomic_load(&hosted_vmfa_skipped, relaxed);
++}
++
+ void hosted_vm_fault_around(vm_map_t map, vm_map_offset_t vaddr);
+ void
+ hosted_vm_fault_around(vm_map_t map, vm_map_offset_t vaddr)
+@@ -4346,6 +4401,10 @@
+ 	n = n > 64 ? 64 : 1u << (31 - __builtin_clz(n));
+ 	pmap_t pmap = vm_map_pmap(map);
+ 	vm_map_offset_t self = vm_map_trunc_page(vaddr, PAGE_MASK);
++	if (!hosted_vm_fault_around_file(map, self)) {       /* 0146: anonymous memory has no neighbour to map */
++		os_atomic_inc(&hosted_vmfa_skipped, relaxed);
++		return;
++	}
+ 	vm_map_offset_t start = self & ~((vm_map_offset_t)n * PAGE_SIZE - 1);
+ 	uint64_t tried = 0, mapped = 0;
+ 	for (uint32_t i = 0; i < n; i++) {
+@@ -5368,21 +5427,32 @@
+ 	 * object, already validated and neither tainted nor nx. Anything else is left to the task's own fault.
+ 	 */
+ 	if (fault_info->fi_hosted_resident_only) {
++		/*
++		 * 0146: the first reason a neighbour is refused, counted; an object with a copy-delay copy is no longer one (a
++		 * read fault: mapped without write below, as the task's own read fault would be).
++		 */
+ 		vm_page_t hm = VM_PAGE_NULL;
+-		bool plain = !wired && !need_copy && fault_type == VM_PROT_READ &&
+-		    !fault_info->fi_used_for_tpro && !fault_info->fi_change_wiring && fault_page_size == PAGE_SIZE &&
+-		    fault_phys_offset == 0 && !object->internal && !object->phys_contiguous && !object->blocked_access &&
+-		    object->shadow == VM_OBJECT_NULL &&
+-		    !((object->copy_strategy == MEMORY_OBJECT_COPY_DELAY || object->copy_strategy == MEMORY_OBJECT_COPY_DELAY_FORK) &&
+-		    object->vo_copy != VM_OBJECT_NULL);
+-		if (plain) {
+-			hm = vm_page_lookup(object, vm_object_trunc_page(offset));
+-		}
+-		if (hm == VM_PAGE_NULL || hm->vmp_busy || hm->vmp_unusual || hm->vmp_laundry || hm->vmp_cleaning ||
+-		    vm_page_is_guard(hm) || vm_page_is_private(hm) || hm->vmp_q_state == VM_PAGE_ON_PAGEOUT_Q ||
+-		    hm->vmp_cs_tainted != VMP_CS_ALL_FALSE || hm->vmp_cs_nx != VMP_CS_ALL_FALSE ||
++		unsigned why = HVR_NR;
++		if (wired || need_copy || fault_type != VM_PROT_READ || fault_info->fi_used_for_tpro ||
++		    fault_info->fi_change_wiring || fault_page_size != PAGE_SIZE || fault_phys_offset != 0 ||
++		    object->phys_contiguous || object->blocked_access) {
++			why = HVR_SHAPE;
++		} else if (object->internal) {
++			why = HVR_ANON;
++		} else if (object->shadow != VM_OBJECT_NULL) {
++			why = HVR_SHADOW;
++		} else if ((hm = vm_page_lookup(object, vm_object_trunc_page(offset))) == VM_PAGE_NULL) {
++			why = HVR_ABSENT;
++		} else if (hm->vmp_busy || hm->vmp_unusual || hm->vmp_laundry || hm->vmp_cleaning || vm_page_is_guard(hm) ||
++		    vm_page_is_private(hm) || hm->vmp_q_state == VM_PAGE_ON_PAGEOUT_Q) {
++			why = HVR_BUSY;
++		} else if (hm->vmp_cs_tainted != VMP_CS_ALL_FALSE || hm->vmp_cs_nx != VMP_CS_ALL_FALSE ||
+ 		    (object->code_signed && hm->vmp_cs_validated != VMP_CS_ALL_TRUE) ||
+ 		    ((prot & VM_PROT_EXECUTE) && hm->vmp_cs_validated != VMP_CS_ALL_TRUE)) {
++			why = HVR_CS;
++		}
++		if (why != HVR_NR) {
++			os_atomic_inc(&hosted_vmfa_refused[why], relaxed);
+ 			vm_object_unlock(object);
+ 			vm_fault_unlock_ctx(ctx, vml_ctx_for_vaddr);
+ 			kr = KERN_FAILURE;
