@@ -1,0 +1,6 @@
+id=udmabuf-s23
+name=udmabuf autoload (S23)
+version=1
+versionCode=1
+author=julfy
+description=insmod udmabuf.ko at boot for drm2kgsl
