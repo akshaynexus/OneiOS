@@ -657,11 +657,11 @@ as before since the bring-up only fires when the link is down. A link left
 up by a killed session is inert (no addresses, no routes) and One UI's data
 stack re-evaluates links at return.
 
-Not phone-booted yet: on the next Wi-Fi-off boot with the provisioned SIM,
-Safari should load over cellular (guest PDP activation → WDS StartNetwork →
-`rmnet_data7` brought up → `pdp tx`/`rx` nonzero). If the page still spins
-with no `pdp` traffic, the PDP request itself never leaves CommCenter, and
-the next step is the WDS verdict below, not the bridge.
+This section described the raw guest PDP path before the host-driven PDN
+worker existed. With `pdn.c` setting `rmnet_data7` up, addressed and routed,
+`celldata`'s on-demand link bring-up is not what carries app traffic (ikernel
+app sockets go through the host Linux stack); the raw path stays for the
+modem-facing `OB_BB_PACKET` API only.
 
 ### WDS StartNetwork verdict (qmux proxy)
 
@@ -765,9 +765,26 @@ carried those values. That first boot exposed two bugs, both fixed in
   client now has one owner and stays open while the bearer is up, and
   teardown stops the bearer through that same client.
 
-Still to prove on the next wifi-off boot: `guest PDP unit 0 tx/rx` and
-working Safari, then a clean return that stops the bearer, removes the
-route and restores the two files.
+Phone-booted 2026-12-16 on the S25 Ultra (MTS SIM, `wifi=off`) with the
+no-grace build: the attach snoop was followed in the same second by
+`WDS StartNetwork internet.mts.ru ok (packet handle 3817299488)` and
+`PDN up: ... ip 11.214.22.38 ...`, with no route/rule warning and no abort.
+Live checks: `ip addr show rmnet_data7` UP with `11.214.22.38/30`,
+`ip route` default via rmnet_data7, `ip rule` `30500: from all lookup main`,
+`ip route get 213.87.142.95` via rmnet_data7 src 11.214.22.38; busybox
+`nslookup example.com 213.87.142.95` and `wget http://example.com`
+succeeded; `rmnet_data7` counters moved from RX 127 / TX 130 packets to RX
+1823 / TX 1350 packets (5.2 MB / 159 KB, 0 errors, 0 drops) during the test
+with WebKit active in Safari, and the user confirmed Safari works. The
+scratch `uplink.state` and `resolv.conf` held the PDN values.
+
+`guest PDP unit 0 tx/rx` lines stay absent: app sockets on this runtime are
+served by ikernel's Linux sockets through the host stack, not the raw
+pdp_ip0 `OB_BB_PACKET` path, so the host address/route/rule/DNS is the
+active data path (and why the policy rule was essential). A clean return
+after this build has not been phone-tested yet: teardown removes the rule,
+route and address, takes rmnet_data7 down and restores the two files; a
+return cycle is needed to verify that on the phone.
 
 ### Guest-set pdp_ip0 address is honored (ikernel bsd_if)
 
@@ -786,8 +803,7 @@ primary-interface election all follow from the recorded address. Nothing is
 stored for unparseable requests (ack-only, as before), and with no override
 set every read behaves exactly as before.
 
-Host-checked only (`cargo check --locked --target aarch64-linux-android
---tests` green for `bsd_if`; the crate's full test suite runs on Linux).
-Needs a Wi-Fi-off phone boot: after the WDS verdict shows `result=0`, the
-guest's configured address must appear in `SIOCGIFADDR` and `pdp tx/rx`
-must go nonzero.
+The guest's `SIOCAIFADDR` override path remains host-tested only; in
+practice the host link address set by `pdn.c` is what `getifaddrs` /
+`SIOCGIFADDR` report, and app sockets use ikernel's Linux sockets (see the
+PDN section above), so `pdp tx/rx` counters do not reflect app traffic.
