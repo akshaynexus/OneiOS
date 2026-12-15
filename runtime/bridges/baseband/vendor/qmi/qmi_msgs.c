@@ -356,6 +356,59 @@ int qmi_bind_subscription(qmi_client *c, int subscription, uint16_t *qmi_err)
   }
 }
 
+// WDS Bind Mux Data Port (0xa2): TLV 0x10 is the 8-byte endpoint id (u32 type, u32
+// interface, both little-endian), TLV 0x11 the one-byte mux id. Mirrors the proxy's
+// wds_bind_for_modem, which the modem answers with success.
+int qmi_wds_bind_mux_data_port(qmi_client *c, uint32_t ep_type, uint32_t iface, int mux_id, uint16_t *qmi_err)
+{
+  qmi_buf req, rb;
+  qmi_msg m;
+  uint8_t ep[8];
+  ep[0] = (uint8_t)ep_type; ep[1] = (uint8_t)(ep_type >> 8); ep[2] = (uint8_t)(ep_type >> 16); ep[3] = (uint8_t)(ep_type >> 24);
+  ep[4] = (uint8_t)iface; ep[5] = (uint8_t)(iface >> 8); ep[6] = (uint8_t)(iface >> 16); ep[7] = (uint8_t)(iface >> 24);
+  qmi_msg_begin(&req, QMI_REQUEST, 0, 0xa2);
+  qmi_tlv(&req, 0x10, ep, sizeof ep);
+  qmi_tlv_u8(&req, 0x11, (uint8_t)mux_id);
+  qmi_msg_end(&req);
+  if (req.overflow) return -EMSGSIZE;
+  return qmi_call_ok(c, &req, &rb, &m, 5000, qmi_err);
+}
+
+// WDS StartNetworkInterface (0x20): profile_index > 0 selects that 3GPP profile
+// (TLV 0x01); otherwise the APN goes in TLV 0x14 as a length-prefixed string (the
+// wire form the modem itself uses in its attach-params indication).
+int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, int ip_family, qmi_wds_started *out, uint16_t *qmi_err)
+{
+  (void)ip_family;                            // v1 brings the modem default: no IP family preference sent
+  qmi_buf req, rb;
+  qmi_msg m;
+  memset(out, 0, sizeof *out);
+  qmi_msg_begin(&req, QMI_REQUEST, 0, 0x20);
+  if (profile_index > 0) qmi_tlv_u8(&req, 0x01, (uint8_t)profile_index);
+  else if (apn && apn[0]) qmi_tlv(&req, 0x14, apn, strlen(apn));
+  qmi_msg_end(&req);
+  if (req.overflow) return -EMSGSIZE;
+  int rc = qmi_call_ok(c, &req, &rb, &m, 15000, qmi_err);
+  if (rc) return rc;
+  TLV(r, &m, 0x01);
+  out->handle = qmi_rd_u32(&r);
+  if (r.bad) return -EPROTO;
+  out->have_reason = false;
+  return 0;
+}
+
+// WDS StopNetworkInterface (0x21): TLV 0x01 carries the packet-data handle from StartNetwork.
+int qmi_wds_stop_network(qmi_client *c, uint32_t handle, uint16_t *qmi_err)
+{
+  qmi_buf req, rb;
+  qmi_msg m;
+  qmi_msg_begin(&req, QMI_REQUEST, 0, 0x21);
+  qmi_tlv_u32(&req, 0x01, handle);
+  qmi_msg_end(&req);
+  if (req.overflow) return -EMSGSIZE;
+  return qmi_call_ok(c, &req, &rb, &m, 5000, qmi_err);
+}
+
 int qmi_uim_ready_subscription(const qmi_uim_status *s)
 {
   int card[2] = { s->gw_primary_card, s->gw_secondary_card }, app[2] = { s->gw_primary_app, s->gw_secondary_app };

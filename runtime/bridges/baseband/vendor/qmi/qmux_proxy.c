@@ -2,6 +2,7 @@
 // QMUX proxy: iOS's CommCenter on one side (QMUX frames), the real modem on the other (QMI over QRTR). See qmux_proxy.h.
 #define _GNU_SOURCE
 #include "qmux_proxy.h"
+#include "../baseband/pdn.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -1026,8 +1027,14 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
         wds_ind_muted = true;
       }
     }
-  }
-  uint8_t ind[QMI_BUF];
+    // The attach-params bearer is the only APN the modem itself names: hand it to the
+    // host-driven PDN worker (it starts the bearer only if the guest stays silent).
+    if (m.msg == 0xa5) {
+      size_t alen = 0;
+      const uint8_t *apn = qmi_find(&m, 0x10, &alen);
+      if (apn && alen) br_pdn_note_attach(apn, alen);
+    }
+  }  uint8_t ind[QMI_BUF];
   if (c->service == SVC_UIM) {
     if (sdu > sizeof ind) return;
     memcpy(ind, d, sdu);
@@ -1479,6 +1486,7 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
   if (service == QMI_SVC_WDS && m.msg == WDS_START_NETWORK_INTERFACE) {
     fprintf(stderr, "qmux: WDS StartNetworkInterface request (cid %u txn 0x%04x)\n", cid, m.txn);
     fflush(stderr);
+    br_pdn_note_guest_start();   // the guest drives its own bearer: the host worker stands down
   } else if (service == QMI_SVC_WDS) {
     fprintf(stderr, "qmux: WDS request msg=0x%04x (cid %u txn 0x%04x)\n", m.msg, cid, m.txn);
     fflush(stderr);
@@ -1698,6 +1706,7 @@ void qmux_proxy_destroy(qmux_proxy *p)
   pthread_mutex_unlock(&p->mu);
   wake(p);
   if (p->started) pthread_join(p->thr, NULL);
+  br_pdn_destroy();     // host-driven PDN (if any): stop the worker, tear down bearer + link, restore files
   uim_close_all_channels(p);
   while (p->clients) { client *c = p->clients; p->clients = c->next; if (c->t) c->t->close(c->t); free(c); }
   p->ctrl->close(p->ctrl);

@@ -710,6 +710,40 @@ hex (bounded: guest WDS requests are sparse, so responses are too);
 the runtime-settings payload tells whether the modem's bearer has a
 real IP, which error lines alone cannot show.
 
+### Host-driven PDN bring-up (baseband pdn.c)
+
+Verified on the wire: CommCenter never sends WDS StartNetwork (or Create
+Profile) on any boot, with or without a data-toggle cycle, while the modem
+reports home LTE registration, PS attach, and an attach APN — but no bearer
+(`OUT_OF_CALL`, rmnet DOWN, no IP anywhere in the attach indication).
+Android's telephony stack is stopped in Takeover, so nobody else will ever
+establish the packet data network.
+
+The host therefore brings it up itself (`runtime/bridges/baseband/vendor/
+baseband/pdn.c`, new; wired into `qmux_proxy.c`, built by `build.rs`):
+
+- The proxy hands every WDS attach-params indication's APN TLV to
+  `br_pdn_note_attach` (snooped from the modem, e.g. `internet.mts.ru`;
+  no configured APN anywhere).
+- After a grace delay (lets a guest-driven bearer win), a worker thread
+  checks the guest stayed silent, then on its own QRTR QMI client: binds
+  subscription 0 and mux 8 (the `rmnet_data7` link), StartNetwork with the
+  snooped APN (IPv4), and GetCurrentSettings until an IP appears.
+- On success it configures `rmnet_data7` (address/netmask/MTU/UP), installs
+  a host default route through it, and rewrites `uplink.state` (`cell_*`,
+  `primary`) plus `resolv.conf` (PDN DNS) under the session scratch dir —
+  the exact files `net_uplink` writes at boot, so the guest stack discovers
+  everything through its existing paths. Every step logs a `pdn:` verdict.
+- Teardown on bridge destroy stops the worker, stops the modem PDN, removes
+  the route, clears the address, takes the link down, and restores both
+  files. Up to 3 attempts, then it gives up loudly and stays out of the way.
+- A guest StartNetwork at any time sets a flag the worker honors on its
+  next check: the guest's own bearer takes precedence, the host stands down.
+
+Not phone-booted yet: needs a wifi-off boot, then `guest PDP unit 0 tx/rx`
+and working Safari. If the bearer never comes up, the verdict lines name
+the failing QMI call and its error code.
+
 ### Guest-set pdp_ip0 address is honored (ikernel bsd_if)
 
 `SIOCAIFADDR`/`SIOCDIFADDR` on `pdp_ip0` used to ack without effect while
