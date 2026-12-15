@@ -995,6 +995,25 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
     return;                                    // nobody asked (a client released meanwhile)
   } else if (m.type != QMI_INDICATION) return;
   if (c->service == QMI_SVC_VOICE && m.msg == QMUX_VOICE_ALL_CALL_STATUS && p->cfg.calls) report_calls(p, c, &m);
+  if (c->service == QMI_SVC_WDS) {
+    // Lasting verdict: WDS indications (attach params, bearer, dormancy) are otherwise invisible, and the
+    // guest learns the attach bearer here. Bounded: the first few only, then one suppression line.
+    static unsigned wds_ind_logged = 0;
+    static bool wds_ind_muted = false;
+    if (!wds_ind_muted) {
+      if (wds_ind_logged < 40) {
+        fprintf(stderr, "qmux: WDS indication msg=0x%04x len=%u:", m.msg, (unsigned)sdu);
+        for (size_t i = 0; i < sdu && i < 64; i++) fprintf(stderr, " %02x", d[i]);
+        fputc('\n', stderr);
+        fflush(stderr);
+        wds_ind_logged++;
+      } else {
+        fprintf(stderr, "qmux: further WDS indications suppressed\n");
+        fflush(stderr);
+        wds_ind_muted = true;
+      }
+    }
+  }
   uint8_t ind[QMI_BUF];
   if (c->service == SVC_UIM) {
     if (sdu > sizeof ind) return;
