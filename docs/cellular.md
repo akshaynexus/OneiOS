@@ -660,5 +660,26 @@ stack re-evaluates links at return.
 Not phone-booted yet: on the next Wi-Fi-off boot with the provisioned SIM,
 Safari should load over cellular (guest PDP activation → WDS StartNetwork →
 `rmnet_data7` brought up → `pdp tx`/`rx` nonzero). If the page still spins
-with no `pdp` traffic, the PDP request itself never leaves CommCenter and
-the next step is guest-side APN/PDP logging, not the bridge.
+with no `pdp` traffic, the PDP request itself never leaves CommCenter, and
+the next step is the WDS verdict below, not the bridge.
+
+### WDS StartNetwork verdict (qmux proxy)
+
+Per-message QMI tracing stays off in production, so whether CommCenter ever
+attempts the data call was invisible: QMUX byte counters move both ways
+while `pdp tx=rx=0`. The proxy now logs one lasting line per
+`WDS StartNetworkInterface (0x20)` request and one per response to
+stderr (into `xnuhost.log`):
+
+- `qmux: WDS StartNetworkInterface request (cid N txn 0xXXXX)` — CommCenter
+  attempted the data call. Absent across a session with the provisioned SIM
+  and saved APN, the block is inside CommCenter's PDP decision (attach APN
+  pickup, data-enabled state), not the bridge.
+- `qmux: WDS StartNetworkInterface response: result=%u error=0x%04x (name)
+  [note]` — the modem's answer. `result=0` is a brought-up PDN (then `pdp
+  tx`/`rx` and `rmnet_data7` UP must follow); `error=0x000e` with the IMS
+  note means the host `imsd` still holds the IMS PDN.
+
+Host-checked only (C syntax check; the proxy path runs on the phone).
+Needs a Wi-Fi-off boot: expect request + `result=0`, then guest PDP
+traffic. No request after a full boot + airplane cycle proves (a).

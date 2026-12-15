@@ -971,6 +971,15 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
         const char *vonr = vonr_ims_note(c->service, out, sdu);
         if (vonr) note = vonr;
       }
+      // Lasting verdict for the data-call attempt: success carries the modem's packet handle, failure its
+      // QMI error (0x000e with the note above means the host imsd still holds the IMS PDN).
+      if (c->service == QMI_SVC_WDS && m.msg == WDS_START_NETWORK_INTERFACE) {
+        uint16_t res = 1, err = 0;
+        if (!qmi_result(&m, &res, &err)) fprintf(stderr, "qmux: WDS StartNetworkInterface response: result unreadable\n");
+        else if (note) fprintf(stderr, "qmux: WDS StartNetworkInterface response: result=%u error=0x%04x (%s) [%s]\n", res, err, qmi_error_name(err), note);
+        else fprintf(stderr, "qmux: WDS StartNetworkInterface response: result=%u error=0x%04x (%s)\n", res, err, qmi_error_name(err));
+        fflush(stderr);
+      }
       emit(p, to->service, to->cid, out, sdu, note);
       return;
     }
@@ -1419,6 +1428,12 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
   client *o = c->via ? c->via : c;
   if (!o->up) { reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "modem endpoint down"); return; }
   if (o->nmap == sizeof o->map / sizeof *o->map) { reply_svc(p, service, cid, m.txn, m.msg, 1, 2, NULL, 0, "too many requests in flight"); return; }
+  // Lasting verdict, not a one-boot probe: whether CommCenter ever attempts the data call, and what the
+  // modem answers, is otherwise invisible (per-message tracing stays off in production).
+  if (service == QMI_SVC_WDS && m.msg == WDS_START_NETWORK_INTERFACE) {
+    fprintf(stderr, "qmux: WDS StartNetworkInterface request (cid %u txn 0x%04x)\n", cid, m.txn);
+    fflush(stderr);
+  }
   uint8_t out[QMI_BUF];
   if (sn > sizeof out) return;
   memcpy(out, sdu, sn);
