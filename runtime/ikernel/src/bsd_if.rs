@@ -46,6 +46,12 @@ static ND6_FLAGS_WIFI: AtomicU32 = AtomicU32::new(ND6_IFF_PERFORMNUD);
 static ND6_FLAGS_CELL: AtomicU32 = AtomicU32::new(ND6_IFF_PERFORMNUD);
 static ND6_FLAGS_AWDL: AtomicU32 = AtomicU32::new(0);
 
+/// Guest-set cellular address override (`pdp_ip0`): the modem-provided IPv4 address/mask from the guest's own
+/// `SIOCAIFADDR`, honored because the host link (`rmnet_data*`, DOWN while Android's data stack is stopped in
+/// Takeover) can never supply it. 0 = none: the address comes from the host link only, as before.
+static CELL_ADDR_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+static CELL_MASK_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+
 const fn iow(group: u8, num: u32, len: usize) -> u32 {
     0x8000_0000 | (((len as u32) & 0x1fff) << 16) | ((group as u32) << 8) | num
 }
@@ -575,6 +581,51 @@ fn net_interfaces() -> NetInterfaces {
     interface_snapshot(false)
 }
 
+/// Records the guest's modem-provided cellular address (`SIOCAIFADDR` on `pdp_ip0`). Returns whether it was stored.
+fn cell_override_set(addr: u32, mask: u32) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    CELL_ADDR_OVERRIDE.store(addr, Ordering::Relaxed);
+    CELL_MASK_OVERRIDE.store(mask, Ordering::Relaxed);
+    true
+}
+
+fn cell_override_clear() {
+    CELL_ADDR_OVERRIDE.store(0, Ordering::Relaxed);
+    CELL_MASK_OVERRIDE.store(0, Ordering::Relaxed);
+}
+
+/// Parses a 64-byte Darwin `struct in_aliasreq` (`ifra_name[16]`, three 16-byte `sockaddr_in`) into the
+/// guest-set address/mask. AF_INET only; anything else is not an address we can use.
+fn parse_in_aliasreq(req: &[u8; 64]) -> Option<(u32, u32)> {
+    let inet = |sa: &[u8]| -> Option<u32> {
+        (sa.len() >= 8 && sa[1] == 2).then(|| u32::from_ne_bytes(sa[4..8].try_into().unwrap()))
+    };
+    match (inet(&req[16..32]), inet(&req[48..64])) {
+        (Some(addr), Some(mask)) if addr != 0 => Some((addr, mask)),
+        _ => None,
+    }
+}
+
+/// Prefers the guest-set cellular address over the host link state (see `CELL_ADDR_OVERRIDE`). The host link is
+/// DOWN with no address whenever Android's data stack is stopped, even with the modem's PDN up.
+fn apply_cell_override(out: &mut NetInterfaces, cell_found: &mut bool) {
+    let addr = CELL_ADDR_OVERRIDE.load(Ordering::Relaxed);
+    if addr == 0 {
+        return;
+    }
+    out.cell.addr = addr;
+    let mask = CELL_MASK_OVERRIDE.load(Ordering::Relaxed);
+    if mask != 0 {
+        out.cell.mask = mask;
+    }
+    if out.cell.linux_name[0] == 0 {
+        copy_linux_name(&mut out.cell.linux_name, b"rmnet_data7");
+    }
+    *cell_found = true;
+}
+
 // Only interface enumeration and address-specific ioctls need all aliases.
 // Normal route and data lookups keep their allocation-free address selection.
 fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
@@ -709,6 +760,8 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
             libc::freeifaddrs(list);
         }
     }
+
+    apply_cell_override(&mut out, &mut cell_found);
 
     if let Some(awdl) = &mut out.awdl {
         awdl.ipv6_ll = awdl_ipv6_ll;
@@ -1983,6 +2036,29 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             };
             true
         }
+        // The guest's modem-provided cellular address is honored (see CELL_ADDR_OVERRIDE): without it the
+        // guest stack could never see its own address while the host link is DOWN. Anything unparseable still
+        // acks, preserving the old behavior; teardown clears the override.
+        SIOCAIFADDR if cell => {
+            let len = ((cmd >> 16) & 0x1fff) as usize;
+            let mut request = [0u8; 64];
+            *out = if len <= request.len() && copy_in(request.as_mut_ptr().cast(), arg, len) {
+                if len >= 64 {
+                    if let Some((addr, mask)) = parse_in_aliasreq(&request) {
+                        cell_override_set(addr, mask);
+                    }
+                }
+                Sys::ok(0)
+            } else {
+                Sys::fail(d::EFAULT_)
+            };
+            true
+        }
+        SIOCDIFADDR if cell => {
+            cell_override_clear();
+            *out = Sys::ok(0);
+            true
+        }
         // The host already owns protocol attachment, address assignment, ND6 flushes, and autoconfiguration.
         // Acknowledge configd / IPConfiguration setup & teardown requests only for our known interfaces.
         SIOCSIFFLAGS
@@ -2403,6 +2479,45 @@ mod tests {
         assert_eq!(cell.cell_flags(), 0x8051);
         assert_eq!(NetIfInfo::default().cell_flags(), 0x8010);
         assert_eq!(IFM_IEEE80211_AUTO, 0x80);
+    }
+
+    #[test]
+    fn cellular_guest_address_override_beats_a_down_host_link() {
+        cell_override_clear();
+        let mut ifaces = NetInterfaces::default();
+        let mut found = false;
+        apply_cell_override(&mut ifaces, &mut found);
+        assert!(!found);
+        assert_eq!(ifaces.cell.addr, 0);
+
+        // A 64-byte in_aliasreq: name, AF_INET addr 10.42.0.5, dstaddr, mask 255.255.255.252.
+        let mut req = [0u8; 64];
+        req[..6].copy_from_slice(b"pdp_ip");
+        let mut sin = |off: usize, ip: [u8; 4]| {
+            req[off] = 16;
+            req[off + 1] = 2;
+            req[off + 4..off + 8].copy_from_slice(&ip);
+        };
+        sin(16, [10, 42, 0, 5]);
+        sin(48, [255, 255, 255, 252]);
+        let (addr, mask) = parse_in_aliasreq(&req).unwrap();
+        assert!(cell_override_set(addr, mask));
+        assert!(!cell_override_set(0, 0));
+
+        let mut ifaces = NetInterfaces::default();
+        let mut found = false;
+        apply_cell_override(&mut ifaces, &mut found);
+        assert!(found);
+        assert_eq!(ifaces.cell.addr, u32::from_ne_bytes([10, 42, 0, 5]));
+        assert_eq!(ifaces.cell.mask, u32::from_ne_bytes([255, 255, 255, 252]));
+        assert_eq!(ifaces.cell.cell_flags(), 0x8051);
+        assert_eq!(crate::global::cbuf(&ifaces.cell.linux_name).to_bytes(), b"rmnet_data7");
+
+        // A non-IPv4 family is not an address we can use; teardown clears the override.
+        req[17] = 30;
+        assert!(parse_in_aliasreq(&req).is_none());
+        cell_override_clear();
+        assert_eq!(CELL_ADDR_OVERRIDE.load(Ordering::Relaxed), 0);
     }
 
     #[test]

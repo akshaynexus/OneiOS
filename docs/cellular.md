@@ -683,3 +683,26 @@ stderr (into `xnuhost.log`):
 Host-checked only (C syntax check; the proxy path runs on the phone).
 Needs a Wi-Fi-off boot: expect request + `result=0`, then guest PDP
 traffic. No request after a full boot + airplane cycle proves (a).
+
+### Guest-set pdp_ip0 address is honored (ikernel bsd_if)
+
+`SIOCAIFADDR`/`SIOCDIFADDR` on `pdp_ip0` used to ack without effect while
+`SIOCGIFADDR` read the address from the host link only. Since the host
+`rmnet_data*` link is DOWN with no address whenever Android's data stack is
+stopped, the guest stack could never see its own modem-provided address
+(`EADDRNOTAVAIL`), so no cellular route could come up even with the modem's
+PDN established.
+
+`SIOCAIFADDR` on `pdp_ip0` now records the guest-set IPv4 address/mask
+(AF_INET only) and the interface snapshot prefers it over the host link
+state (default `rmnet_data7` name when the host link is absent);
+`SIOCDIFADDR` clears it. `SIOCGIFADDR`, link quality, flags, routes and the
+primary-interface election all follow from the recorded address. Nothing is
+stored for unparseable requests (ack-only, as before), and with no override
+set every read behaves exactly as before.
+
+Host-checked only (`cargo check --locked --target aarch64-linux-android
+--tests` green for `bsd_if`; the crate's full test suite runs on Linux).
+Needs a Wi-Fi-off phone boot: after the WDS verdict shows `result=0`, the
+guest's configured address must appear in `SIOCGIFADDR` and `pdp tx/rx`
+must go nonzero.
