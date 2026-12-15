@@ -57,6 +57,7 @@ static uint32_t g_handle;
 static bool g_have_handle;
 static bool g_route_added;
 static bool g_addr_set;
+static qmi_client *g_qc;    // WDS client kept open while the bearer is up (closes its own transport)
 
 // Uplink-file backups (session-scoped files; restored on teardown).
 static char g_uplink_back[65536];
@@ -261,7 +262,9 @@ static void netdev_clear(void) {
 #define PDN_RTN_UNICAST 1u
 
 struct pdn_nlmsg {
-    uint32_t len, type, flags, seq, pid;
+    uint32_t len;
+    uint16_t type, flags;
+    uint32_t seq, pid;
 };
 
 struct pdn_rtmsg {
@@ -277,11 +280,13 @@ struct pdn_nladdr {
     uint16_t family, pad;
     uint32_t pid, groups;
 };
+_Static_assert(sizeof(struct pdn_nlmsg) == 16, "nlmsghdr ABI");
+_Static_assert(sizeof(struct pdn_rtmsg) == 12, "rtmsg ABI");
 
 static int netlink_route(bool add, unsigned ifindex) {
     int fd = cloexec_socket(PDN_AF_NETLINK, SOCK_RAW, PDN_NETLINK_ROUTE);
     if (fd < 0) return -1;
-    struct pdn_nladdr local = { PDN_AF_NETLINK, 0, (uint32_t)getpid(), 0 };
+    struct pdn_nladdr local = { PDN_AF_NETLINK, 0, 0, 0 };   // 0: kernel assigns a unique port id
     if (bind(fd, (struct sockaddr *)&local, sizeof local)) { close(fd); return -1; }
     uint8_t req[64];
     memset(req, 0, sizeof req);
@@ -290,7 +295,7 @@ static int netlink_route(bool add, unsigned ifindex) {
     h->type = add ? PDN_RTM_NEWROUTE : PDN_RTM_DELROUTE;
     h->flags = PDN_NLM_F_REQUEST | PDN_NLM_F_ACK | (add ? PDN_NLM_F_CREATE | PDN_NLM_F_EXCL : 0);
     h->seq = add ? 0x70646e31u : 0x70646e32u;
-    h->pid = (uint32_t)getpid();
+    h->pid = 0;
     struct pdn_rtmsg *r = (struct pdn_rtmsg *)(req + PDN_NLMSG_HDRLEN);
     r->family = AF_INET;
     r->table = PDN_RT_TABLE_MAIN;
@@ -346,9 +351,7 @@ static void *pdn_thread(void *arg) {
         qc = qmi_client_open(t, QMI_SVC_WDS, PDN_QMI_WAIT_MS, &err);
         if (!qc) {
             note("WDS client open failed (%d), attempt %d", err, attempt + 1);
-            qmi_transport *tt = t;
-            t = NULL;
-            tt->close(tt);
+            t = NULL;          // qmi_client_open took ownership and closed the transport
             continue;
         }
         uint16_t qerr = 0;
@@ -385,8 +388,9 @@ static void *pdn_thread(void *arg) {
         if (!ip[0]) { note("bearer has no IPv4 address, attempt %d", attempt + 1); goto next_attempt; }
         break;
     next_attempt:
-        if (qc) { qmi_client_close(qc); qc = NULL; }
-        if (t) { t->close(t); t = NULL; }
+        // qmi_client_close closes and frees the transport it owns; never close t twice.
+        if (qc) { qmi_client_close(qc); qc = NULL; t = NULL; }
+        else if (t) { t->close(t); t = NULL; }
         pthread_mutex_lock(&g_mu);
         g_have_handle = false;
         pthread_mutex_unlock(&g_mu);
@@ -439,13 +443,16 @@ static void *pdn_thread(void *arg) {
     }
     pthread_mutex_lock(&g_mu);
     g_addr_set = true;
+    g_qc = qc;
+    qc = NULL;
+    t = NULL;                    // the transport is owned by g_qc
     pthread_mutex_unlock(&g_mu);
     note("PDN up: APN %s ip %s mask %s gw %s dns %s%s%s mtu %s (%s)", apn, ip, mask[0] ? mask : "-",
          gw[0] ? gw : "-", dns1[0] ? dns1 : "-", dns2[0] ? "," : "", dns2[0] ? dns2 : "", mtu[0] ? mtu : "-", PDN_NETDEV);
 
 out:
-    if (qc) qmi_client_close(qc);
-    if (t) t->close(t);
+    if (qc) qmi_client_close(qc);       // also closes and frees the owned transport
+    else if (t) t->close(t);
     return NULL;
 }
 
@@ -494,24 +501,30 @@ void br_pdn_destroy(void) {
     pthread_join(g_thr, NULL);
     // Best-effort teardown: release the modem PDN, remove the route, clear the
     // address, take the link back down and restore the uplink files.
-    qmi_transport *t = qmi_qrtr_open();
-    if (t) {
-        int err = 0;
-        qmi_client *qc = qmi_client_open(t, QMI_SVC_WDS, 3000, &err);
-        if (qc) {
-            uint32_t handle = 0;
-            bool have = false;
-            pthread_mutex_lock(&g_mu);
-            have = g_have_handle;
-            handle = g_handle;
-            pthread_mutex_unlock(&g_mu);
-            if (have) {
-                uint16_t qerr = 0;
-                if (qmi_wds_stop_network(qc, handle, &qerr)) note("StopNetwork failed (0x%04x)", qerr);
-            }
-            qmi_client_close(qc);
+    uint32_t handle = 0;
+    bool have = false;
+    qmi_client *live = NULL;
+    pthread_mutex_lock(&g_mu);
+    live = g_qc;
+    g_qc = NULL;
+    have = g_have_handle;
+    handle = g_handle;
+    pthread_mutex_unlock(&g_mu);
+    if (!live && have) {
+        // The worker was interrupted after StartNetwork and closed its client:
+        // open a fresh one just to stop the bearer by its packet handle.
+        qmi_transport *t = qmi_qrtr_open();
+        if (t) {
+            int err = 0;
+            live = qmi_client_open(t, QMI_SVC_WDS, 3000, &err);   // consumes t on failure too
         }
-        t->close(t);
+    }
+    if (live) {
+        if (have) {
+            uint16_t qerr = 0;
+            if (qmi_wds_stop_network(live, handle, &qerr)) note("StopNetwork failed (0x%04x)", qerr);
+        }
+        qmi_client_close(live);
     }
     int idx = netdev_ifindex();
     if (idx > 0) {

@@ -740,9 +740,29 @@ baseband/pdn.c`, new; wired into `qmux_proxy.c`, built by `build.rs`):
 - A guest StartNetwork at any time sets a flag the worker honors on its
   next check: the guest's own bearer takes precedence, the host stands down.
 
-Not phone-booted yet: needs a wifi-off boot, then `guest PDP unit 0 tx/rx`
-and working Safari. If the bearer never comes up, the verdict lines name
-the failing QMI call and its error code.
+Phone-booted 2026-12-15 on the S25 Ultra (MTS SIM, wifi-off): the proxy
+snooped `internet.mts.ru` at attach; ~120 s later (after the grace window)
+the worker logged `WDS StartNetwork internet.mts.ru ok (packet handle
+3817142032)` and `PDN up: APN internet.mts.ru ip 11.214.22.38 mask
+255.255.255.252 gw 11.214.22.37 dns 213.87.142.95,213.87.142.94 mtu 1500
+(rmnet_data7)`, and `uplink.state` / `resolv.conf` in the session scratch
+carried those values. That first boot exposed two bugs, both fixed in
+`pdn.c`:
+
+- the hand-rolled `nlmsghdr` was typed as five `u32`s (20 bytes) instead
+  of `u32 len, u16 type, u16 flags, u32 seq, u32 pid` (16 bytes), so the
+  default-route request was malformed and timed out (`default route via
+  rmnet_data7 failed (0)`); the header now matches the kernel ABI (with
+  static asserts) and the kernel assigns the netlink port id;
+- the worker closed its QMI transport twice (`qmi_client_close` already
+  closes the transport it owns, and `qmi_client_open` closes it on
+  failure), which aborted xnuhost with SIGABRT right after `PDN up`; the
+  client now has one owner and stays open while the bearer is up, and
+  teardown stops the bearer through that same client.
+
+Still to prove on the next wifi-off boot: `guest PDP unit 0 tx/rx` and
+working Safari, then a clean return that stops the bearer, removes the
+route and restores the two files.
 
 ### Guest-set pdp_ip0 address is honored (ikernel bsd_if)
 
