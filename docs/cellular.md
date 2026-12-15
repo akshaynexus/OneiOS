@@ -698,7 +698,10 @@ request and every failed WDS response (requests are sparse guest control
 traffic). Policy interventions were previously silent: every policy
 deny and fake is now a stderr line too
 (`qmux: policy deny|fake svc=0x.. msg=0x.... (...)`), so a PDC or DMS
-refusal blocking profile setup shows up directly. WDS indications
+refusal blocking profile setup shows up directly, as does every failed
+response on every other service: CommCenter's data-toggle error
+(`SetCellularDataStatusInfo failed` for both subscriptions) may not be
+a WDS message at all. WDS indications
 (attach params, bearer, dormancy) are logged the same way, bounded to
 the first few with one suppression line: the guest learns the attach
 bearer through them, and their raw bytes tell whether the modem's

@@ -992,6 +992,15 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
         for (size_t i = 0; i < sdu; i++) fprintf(stderr, " %02x", out[i]);
         fputc('\n', stderr);
         fflush(stderr);
+      } else {
+        // Any failed response on another service (NAS, DMS, UIM, PDC, ...): the guest's
+        // SetCellularDataStatusInfo failure may live here rather than on WDS.
+        uint16_t res = 0, err = 0;
+        if (qmi_result(&m, &res, &err) && res != 0) {
+          if (note) fprintf(stderr, "qmux: svc %u response msg=0x%04x: result=%u error=0x%04x (%s) [%s]\n", c->service, m.msg, res, err, qmi_error_name(err), note);
+          else fprintf(stderr, "qmux: svc %u response msg=0x%04x: result=%u error=0x%04x (%s)\n", c->service, m.msg, res, err, qmi_error_name(err));
+          fflush(stderr);
+        }
       }
       emit(p, to->service, to->cid, out, sdu, note);
       return;
