@@ -682,7 +682,20 @@ stderr (into `xnuhost.log`):
 
 Host-checked only (C syntax check; the proxy path runs on the phone).
 Needs a Wi-Fi-off boot: expect request + `result=0`, then guest PDP
-traffic. No request after a full boot + airplane cycle proves (a).
+traffic.
+
+Phone-booted 2026-12-15 on the S25 Ultra (MTS SIM, wifi-off): no
+`WDS StartNetworkInterface request` line in 30+ minutes of live session,
+before and after a Cellular-Data off/on toggle. The toggle does reach
+CommCenter — the decoded guest log shows `SetCellularDataStatusInfo
+false` at toggle-off and `SetCellularDataStatusInfo true` at toggle-on,
+each failing for both subscriptions — but no PDP attempt follows either
+way. The modem itself answers CommCenter's QMI control traffic (NAS
+serving=1, PS attach true, attach APN with IP/mask/gateway known,
+IndicationRegister/SetEventReport/ReadMIPProfile answered). Since the
+guilty QMI message is unidentified, the verdict also logs every WDS
+request and every failed WDS response (requests are sparse guest control
+traffic; modem indications are not logged).
 
 ### Guest-set pdp_ip0 address is honored (ikernel bsd_if)
 

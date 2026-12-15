@@ -979,6 +979,15 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
         else if (note) fprintf(stderr, "qmux: WDS StartNetworkInterface response: result=%u error=0x%04x (%s) [%s]\n", res, err, qmi_error_name(err), note);
         else fprintf(stderr, "qmux: WDS StartNetworkInterface response: result=%u error=0x%04x (%s)\n", res, err, qmi_error_name(err));
         fflush(stderr);
+      } else if (c->service == QMI_SVC_WDS) {
+        // Any other failed WDS exchange (e.g. the SetCellularDataStatusInfo behind CommCenter's data-toggle
+        // errors): the request line above names the message, this names the modem's answer.
+        uint16_t res = 0, err = 0;
+        if (qmi_result(&m, &res, &err) && res != 0) {
+          if (note) fprintf(stderr, "qmux: WDS response msg=0x%04x: result=%u error=0x%04x (%s) [%s]\n", m.msg, res, err, qmi_error_name(err), note);
+          else fprintf(stderr, "qmux: WDS response msg=0x%04x: result=%u error=0x%04x (%s)\n", m.msg, res, err, qmi_error_name(err));
+          fflush(stderr);
+        }
       }
       emit(p, to->service, to->cid, out, sdu, note);
       return;
@@ -1428,10 +1437,14 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
   client *o = c->via ? c->via : c;
   if (!o->up) { reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "modem endpoint down"); return; }
   if (o->nmap == sizeof o->map / sizeof *o->map) { reply_svc(p, service, cid, m.txn, m.msg, 1, 2, NULL, 0, "too many requests in flight"); return; }
-  // Lasting verdict, not a one-boot probe: whether CommCenter ever attempts the data call, and what the
-  // modem answers, is otherwise invisible (per-message tracing stays off in production).
+  // Lasting verdicts, not a one-boot probe: the data-call attempt and every failed WDS exchange are
+  // otherwise invisible (per-message tracing stays off in production). WDS guest requests are sparse control
+  // traffic; only error responses are logged.
   if (service == QMI_SVC_WDS && m.msg == WDS_START_NETWORK_INTERFACE) {
     fprintf(stderr, "qmux: WDS StartNetworkInterface request (cid %u txn 0x%04x)\n", cid, m.txn);
+    fflush(stderr);
+  } else if (service == QMI_SVC_WDS) {
+    fprintf(stderr, "qmux: WDS request msg=0x%04x (cid %u txn 0x%04x)\n", m.msg, cid, m.txn);
     fflush(stderr);
   }
   uint8_t out[QMI_BUF];
