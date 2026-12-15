@@ -634,10 +634,31 @@ more when CommCenter registers for BSP activation if identities are still
 missing. No card present means no delay; a slow SIM costs seconds on
 session setup, not a silent no-SIM session.
 
-Not phone-booted yet: on the next S25 Ultra boot with a SIM, check that
-the BSP indication carries slot state 3 with ICCID/IMSI (CommCenter shows
-the line provisioned instead of "no SIM"), then `pdp tx`/`rx` nonzero and
-`cell=[up]` when iOS brings up data with Wi-Fi off. If the SIM still shows
-absent, capture per-message QMI traffic (the proxy's `log`/`trace_path`
-are currently unwired) to see the card-status contents and whether CommCenter
-sends UIM requests at all.
+Phone-booted on the S25 Ultra with an MTS SIM: the proxy log shows
+`SIM identity after 1 read(s): slot1 ICCID+IMSI` and
+`BSP activation: slot1 provisioned`, and iOS Settings → Cellular lists the
+plan, carrier and number with LTE in the status bar. The SIM path is
+established; what remains is the PDP bearer (below).
+
+### Native rmnet link state in Takeover
+
+Takeover stops Android's data stack, so its `rmnet_data*` links stay down
+(all of them in the live session) and no data call of One UI ever brings
+them up. The packet path (`celldata`, `open_netdev`) used to refuse a down
+link outright (`IFF_UP` check), so even a successful modem-side PDP would
+have had nowhere to send packets: guest frames would be dropped at
+`dropped_to_modem` with no error surfaced.
+
+It now brings the unit's link up itself on first use (`SIOCSIFFLAGS`),
+changing only the flag: addresses, MTU and offloads stay as they were (the
+guest configures its own `pdp_ip` from the modem's WDS settings), an
+already-up link is never touched, and an active Android bearer keeps working
+as before since the bring-up only fires when the link is down. A link left
+up by a killed session is inert (no addresses, no routes) and One UI's data
+stack re-evaluates links at return.
+
+Not phone-booted yet: on the next Wi-Fi-off boot with the provisioned SIM,
+Safari should load over cellular (guest PDP activation → WDS StartNetwork →
+`rmnet_data7` brought up → `pdp tx`/`rx` nonzero). If the page still spins
+with no `pdp` traffic, the PDP request itself never leaves CommCenter and
+the next step is guest-side APN/PDP logging, not the bridge.

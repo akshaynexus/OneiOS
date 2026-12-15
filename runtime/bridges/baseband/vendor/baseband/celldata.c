@@ -46,7 +46,8 @@ struct br_celldata {
 
 #define LOG(c, ...) do { if ((c)->cfg.log) { fprintf((c)->cfg.log, "celldata: " __VA_ARGS__); fputc('\n', (c)->cfg.log); fflush((c)->cfg.log); } } while (0)
 
-// The existing Android rmnet link is used without changing its addresses, flags or offloads.
+// The existing Android rmnet link is used without changing its addresses, MTU or offloads; a link left
+// down by the stopped data stack is brought up, as nothing else in a session would (an up link is untouched).
 // SOCK_RAW: rmnet has no link header, so the
 // packets are the same as SOCK_DGRAM's, and only SOCK_RAW takes PACKET_VNET_HDR, which gives the size of the packets a
 // coalesced one was made of (gso_size).
@@ -70,7 +71,16 @@ static int open_netdev(br_celldata *c, unsigned unit, int *ifindex, bool *vnet)
   struct ifreq ifr;
   memset(&ifr, 0, sizeof ifr);
   snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", name);
-  if (ioctl(fd, SIOCGIFFLAGS, &ifr) || !(ifr.ifr_flags & IFF_UP)) { close(fd); return -1; }
+  if (ioctl(fd, SIOCGIFFLAGS, &ifr)) { close(fd); return -1; }
+  if (!(ifr.ifr_flags & IFF_UP)) {
+    // Takeover stops Android's data stack, so its rmnet links stay down and no data call of One UI ever
+    // brings this one up. Bring it up: the packets below need the link, and nothing else will do it while
+    // the session runs. Only the flag changes; addresses, MTU and offloads are left as they were (the guest
+    // configures its own pdp_ip from the modem), and an already-up link is never touched.
+    ifr.ifr_flags |= (short)IFF_UP;
+    if (ioctl(fd, SIOCSIFFLAGS, &ifr)) { LOG(c, "pdp_ip%u: cannot bring %s up (errno %d)", unit, name, errno); close(fd); return -1; }
+    LOG(c, "pdp_ip%u: %s was down: brought up for the session", unit, name);
+  }
   LOG(c, "pdp_ip%u: %s (ifindex %d) uses the existing Android link%s", unit, name, idx, quiet ? "" : ", own packets filtered here");
   *ifindex = idx;
   return fd;
