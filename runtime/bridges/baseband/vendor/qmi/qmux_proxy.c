@@ -1187,12 +1187,24 @@ static void bsp_digits(uint8_t *out, const uint8_t *ef, size_t n, unsigned skip)
   }
 }
 
+static bool have_card_identities(const qmux_proxy *p);
+static void refresh_card_identities(qmux_proxy *p);
+
 static bool bsp_handle(qmux_proxy *p, client *c, const qmi_msg *m)
 {
   qmi_buf b;
   switch (m->msg) {
   case BSP_ACTIVATION_REGISTER:
     reply_svc(p, c->service, c->cid, m->txn, m->msg, 0, 0, NULL, 0, "bsp");
+    // A SIM that became ready after the session opened leaves no identities: refresh once here, exactly when
+    // CommCenter asks, instead of reporting an empty slot (which it reads as "no SIM" and never retries).
+    if (!have_card_identities(p)) refresh_card_identities(p);
+    // Diagnostic, rare (once per CommCenter registration): what the guest is told about its slots.
+    fprintf(stderr, "qmux: BSP activation: slot1 %s slot2 %s (ICCID %s%s)\n",
+            p->cards[0].have_iccid ? "provisioned" : "unavailable",
+            p->cards[1].have_iccid ? "provisioned" : "unavailable",
+            p->cards[0].have_iccid || p->cards[1].have_iccid ? "present" : "absent",
+            p->cards[0].have_imsi || p->cards[1].have_imsi ? "+IMSI" : "");
     qmi_msg_begin(&b, QMI_INDICATION, 0, BSP_ACTIVATION_REGISTER);
     qmi_tlv_u8(&b, 0x01, 0);
     qmi_tlv_u8(&b, 0x52, 0);
@@ -1484,6 +1496,50 @@ static qmi_transport *open_t(qmux_proxy *p) { return p->cfg.open_transport ? p->
 
 // The card status: the subscription whose GW application is ready (-1: none, or no answer), and the ICCID and IMSI of each
 // subscription's card for the BSP indication (read through that subscription's provisioning session: nothing is bound).
+//
+// read_cards runs once per proxy right when the modem session opens — often before the SIM application is ready (the
+// guest powers the radio on after the session starts). Without identities the BSP indication reports the slot as
+// unavailable, which CommCenter reads as "BB activated, but there is no SIM": no SubscriberSim, no serving network,
+// no data attach, ever. So: retry while a card is present but no subscription is usable yet (bounded; a missing card
+// or an unreachable modem returns at once), and refresh once more when CommCenter registers for BSP activation.
+enum { CARD_IDENTITY_TRIES = 6, CARD_IDENTITY_WAIT_MS = 1000 };
+
+static bool card_present_now(const qmi_uim_status *st)
+{
+  for (int i = 0; i < st->ncards && i < MAX_CARDS; i++)
+    if (st->cards[i].card_state == 1) return true;      // 0 absent, 1 present, 2 error
+  return false;
+}
+
+static bool have_card_identities(const qmux_proxy *p)
+{
+  return p->cards[0].have_iccid || p->cards[0].have_imsi || p->cards[1].have_iccid || p->cards[1].have_imsi;
+}
+
+// Card-off flags and the ICCID/IMSI reads for one card status. Idempotent: only sets flags and fills identities.
+static int read_identities(qmux_proxy *p, qmi_client *c, const qmi_uim_status *st)
+{
+  for (int i = 0; i < st->ncards && i < MAX_CARDS; i++) {       // as card_status_map says it: a slot status can come ahead of the guest's first card status
+    const qmi_uim_card *k = &st->cards[i];
+    bool live = false;
+    for (int a = 0; a < k->napps; a++) if (k->apps[a].state > 1) live = true;
+    p->card_off[i] = k->card_state == 1 && k->napps && !live && i != st->gw_primary_card && i != st->gw_secondary_card;
+  }
+  static const uint8_t mf[] = { 0x00, 0x3f }, adf[] = { 0x00, 0x3f, 0xff, 0x7f };      // little-endian words, as qmictl sends them
+  uint16_t qe = 0;
+  for (int sub = 0; sub < 2; sub++) {
+    int card = sub ? st->gw_secondary_card : st->gw_primary_card, session = sub ? 2 : 0, sw = 0;
+    if (card < 0 || card > 1) continue;
+    bsp_card *k = &p->cards[card];
+    uint8_t ef[32];
+    size_t n = 0;
+    if (!qmi_uim_read_transparent(c, session, 0x2fe2, mf, sizeof mf, ef, sizeof ef, &n, &sw, &qe) && n >= sizeof k->iccid) { memcpy(k->iccid, ef, sizeof k->iccid); k->have_iccid = true; }
+    n = 0;
+    if (!qmi_uim_read_transparent(c, session, 0x6f07, adf, sizeof adf, ef, sizeof ef, &n, &sw, &qe) && n >= 1 + sizeof k->imsi) { memcpy(k->imsi, ef + 1, sizeof k->imsi); k->have_imsi = true; }
+  }
+  return qmi_uim_ready_subscription(st);
+}
+
 static int read_cards(qmux_proxy *p)
 {
   qmi_transport *t = open_t(p);
@@ -1491,30 +1547,41 @@ static int read_cards(qmux_proxy *p)
   int err = 0;
   qmi_client *c = qmi_client_open(t, QMI_SVC_UIM, 1000, &err);
   if (!c) return -1;
-  qmi_uim_status st;
-  uint16_t qe = 0;
-  int rc = qmi_uim_get_card_status(c, &st, &qe);
-  if (!rc) {
-    for (int i = 0; i < st.ncards && i < MAX_CARDS; i++) {       // as card_status_map says it: a slot status can come ahead of the guest's first card status
-      const qmi_uim_card *k = &st.cards[i];
-      bool live = false;
-      for (int a = 0; a < k->napps; a++) if (k->apps[a].state > 1) live = true;
-      p->card_off[i] = k->card_state == 1 && k->napps && !live && i != st.gw_primary_card && i != st.gw_secondary_card;
-    }
-    static const uint8_t mf[] = { 0x00, 0x3f }, adf[] = { 0x00, 0x3f, 0xff, 0x7f };      // little-endian words, as qmictl sends them
-    for (int sub = 0; sub < 2; sub++) {
-      int card = sub ? st.gw_secondary_card : st.gw_primary_card, session = sub ? 2 : 0, sw = 0;
-      if (card < 0 || card > 1) continue;
-      bsp_card *k = &p->cards[card];
-      uint8_t ef[32];
-      size_t n = 0;
-      if (!qmi_uim_read_transparent(c, session, 0x2fe2, mf, sizeof mf, ef, sizeof ef, &n, &sw, &qe) && n >= sizeof k->iccid) { memcpy(k->iccid, ef, sizeof k->iccid); k->have_iccid = true; }
-      n = 0;
-      if (!qmi_uim_read_transparent(c, session, 0x6f07, adf, sizeof adf, ef, sizeof ef, &n, &sw, &qe) && n >= 1 + sizeof k->imsi) { memcpy(k->imsi, ef + 1, sizeof k->imsi); k->have_imsi = true; }
-    }
+  int ready = -1;
+  int attempts = 0;
+  for (attempts = 0; ; attempts++) {
+    qmi_uim_status st;
+    uint16_t qe = 0;
+    if (qmi_uim_get_card_status(c, &st, &qe)) break;     // modem unreachable: nothing to wait for
+    ready = read_identities(p, c, &st);
+    if ((ready >= 0 && have_card_identities(p)) || !card_present_now(&st)) break;
+    if (attempts + 1 >= CARD_IDENTITY_TRIES) break;      // present but never usable: stop waiting
+    usleep((useconds_t)CARD_IDENTITY_WAIT_MS * 1000);
   }
   qmi_client_close(c);
-  return rc ? -1 : qmi_uim_ready_subscription(&st);
+  // Diagnostic, rare (once per modem session): the BSP verdict hinges on these.
+  fprintf(stderr, "qmux: SIM identity after %d read(s): slot1 %s%s slot2 %s%s (ready=%d)\n",
+          attempts + 1,
+          p->cards[0].have_iccid ? "ICCID" : "none", p->cards[0].have_imsi ? "+IMSI" : "",
+          p->cards[1].have_iccid ? "ICCID" : "none", p->cards[1].have_imsi ? "+IMSI" : "",
+          ready);
+  return ready;
+}
+
+// One fresh card-status + identity pass, no waiting: for a BSP registration that arrives after the SIM became ready
+// (late SIM init, radio power cycle). Runs on the guest thread with the proxy lock held; opens its own transport, so
+// no lock ordering issue — it just briefly blocks that thread's request handling.
+static void refresh_card_identities(qmux_proxy *p)
+{
+  qmi_transport *t = open_t(p);
+  if (!t) return;
+  int err = 0;
+  qmi_client *c = qmi_client_open(t, QMI_SVC_UIM, 1000, &err);
+  if (!c) return;
+  qmi_uim_status st;
+  uint16_t qe = 0;
+  if (!qmi_uim_get_card_status(c, &st, &qe)) read_identities(p, c, &st);
+  qmi_client_close(c);
 }
 
 qmux_proxy *qmux_proxy_create(const qmux_proxy_config *cfg, void (*to_guest)(void *ctx, const uint8_t *frame, size_t len), void *ctx)

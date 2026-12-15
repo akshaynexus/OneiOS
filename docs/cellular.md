@@ -607,3 +607,37 @@ transport separately from host inventory and iOS profile management. The
 Boot 38 live check returned `guest_qmux=bidirectional` and `add_esim=blocked`.
 This run did not test carrier registration, calls, data or satellite messages.
 No profile was changed.
+
+### SIM identity acquisition: retry while the SIM application starts
+
+On a phone with a physical SIM, the S25 Ultra (SM-S938B, MTS 5G) showed the
+next failure mode: NAS registration succeeded (LTE in the status bar, `NAS
+serving registration=1`, QMUX traffic both ways), but CommCenter reported
+no SIM (`Could not get SubscriberSimController`, both subscriptions
+`SIM:(absent)`, `kSimNotInserted`, `fisDataAttached: false`, `No serving
+network info`), so no PDP context was ever established (`pdp tx=0 rx=0`,
+`cell=[down]`) and the modem was repeatedly powered down.
+
+The BSP activation path reports a slot as provisioned only with the ICCID
+(and IMSI) the host reads itself at proxy creation (`EF_ICCID` 0x2FE2,
+`EF_IMSI` 0x6F07 through the subscription's provisioning session). That
+single read ran before the SIM application was ready — the guest powers the
+radio on after the session opens — so it found no usable subscription and
+the slot stayed unavailable for the whole session. Guest APDUs remain
+denied (the read path above is host-side; CommCenter's own UIM requests
+are unchanged).
+
+The proxy now retries the identity read while a card is present but no
+subscription is usable yet (bounded: 6 tries, 1 s apart; immediate return
+when no card is present or the modem is unreachable), and refreshes once
+more when CommCenter registers for BSP activation if identities are still
+missing. No card present means no delay; a slow SIM costs seconds on
+session setup, not a silent no-SIM session.
+
+Not phone-booted yet: on the next S25 Ultra boot with a SIM, check that
+the BSP indication carries slot state 3 with ICCID/IMSI (CommCenter shows
+the line provisioned instead of "no SIM"), then `pdp tx`/`rx` nonzero and
+`cell=[up]` when iOS brings up data with Wi-Fi off. If the SIM still shows
+absent, capture per-message QMI traffic (the proxy's `log`/`trace_path`
+are currently unwired) to see the card-status contents and whether CommCenter
+sends UIM requests at all.
