@@ -725,26 +725,31 @@ baseband/pdn.c`, new; wired into `qmux_proxy.c`, built by `build.rs`):
 - The proxy hands every WDS attach-params indication's APN TLV to
   `br_pdn_note_attach` (snooped from the modem, e.g. `internet.mts.ru`;
   no configured APN anywhere).
-- After a grace delay (lets a guest-driven bearer win), a worker thread
-  checks the guest stayed silent, then on its own QRTR QMI client: binds
-  subscription 0 and mux 8 (the `rmnet_data7` link), StartNetwork with the
-  snooped APN (IPv4), and GetCurrentSettings until an IP appears.
+- When the proxy sees the modem's attach APN, a worker thread starts at once
+  (no grace delay: CommCenter never starts the call) and on its own QRTR QMI
+  client binds subscription 0 and mux 8 (the `rmnet_data7` link),
+  StartNetwork with the snooped APN (IPv4), and GetCurrentSettings until an
+  IP appears.
 - On success it configures `rmnet_data7` (address/netmask/MTU/UP), installs
-  a host default route through it, and rewrites `uplink.state` (`cell_*`,
-  `primary`) plus `resolv.conf` (PDN DNS) under the session scratch dir —
-  the exact files `net_uplink` writes at boot, so the guest stack discovers
-  everything through its existing paths. Every step logs a `pdn:` verdict.
+  a host default route through it plus an IPv4 policy rule (`pref 30500
+  lookup main`, before Android's `32000 unreachable`; without it unmarked
+  sockets never reach the main table and DNS answers were unreachable), and
+  rewrites `uplink.state` (`cell_*`, `primary`) plus `resolv.conf` (PDN DNS)
+  under the session scratch dir — the exact files `net_uplink` writes at
+  boot, so the guest stack discovers everything through its existing paths.
+  Every step logs a `pdn:` verdict.
 - Teardown on bridge destroy stops the worker, stops the modem PDN, removes
-  the route, clears the address, takes the link down, and restores both
-  files. Up to 3 attempts, then it gives up loudly and stays out of the way.
+  the rule and route, clears the address, takes the link down, and restores
+  both files. Up to 3 attempts, then it gives up loudly and stays out of the
+  way.
 - A guest StartNetwork at any time sets a flag the worker honors on its
   next check: the guest's own bearer takes precedence, the host stands down.
 
 Phone-booted 2026-12-15 on the S25 Ultra (MTS SIM, wifi-off): the proxy
-snooped `internet.mts.ru` at attach; ~120 s later (after the grace window)
-the worker logged `WDS StartNetwork internet.mts.ru ok (packet handle
-3817142032)` and `PDN up: APN internet.mts.ru ip 11.214.22.38 mask
-255.255.255.252 gw 11.214.22.37 dns 213.87.142.95,213.87.142.94 mtu 1500
+snooped `internet.mts.ru` at attach; that build still waited out the 120 s
+grace delay, then the worker logged `WDS StartNetwork internet.mts.ru ok
+(packet handle 3817142032)` and `PDN up: APN internet.mts.ru ip 11.214.22.38
+mask 255.255.255.252 gw 11.214.22.37 dns 213.87.142.95,213.87.142.94 mtu 1500
 (rmnet_data7)`, and `uplink.state` / `resolv.conf` in the session scratch
 carried those values. That first boot exposed two bugs, both fixed in
 `pdn.c`:

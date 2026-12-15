@@ -7,11 +7,12 @@
 // its existing paths (getifaddrs, uplink hint, DNS). If CommCenter ever starts its
 // own data call, the host stands down; dual bearers cannot collide (different mux).
 //
-// One worker thread, started once on the first snooped attach APN, with a grace delay
-// so a guest-driven bearer would win. Bounded work only (3 attempts, 60 s apart),
-// every step a lasting verdict line. Teardown stops the worker, releases the modem
-// PDN, removes the route, clears the address, takes the link back down and restores
-// the uplink files, so the way back to One UI is untouched.
+// One worker thread, started once on the first snooped attach APN, brings the PDN up
+// at once (CommCenter never starts the call; a guest StartNetwork that arrives first
+// still wins). Bounded work only (3 attempts, 60 s apart), every step a lasting verdict
+// line. Teardown stops the worker, releases the modem PDN, removes the route, clears the
+// address, takes the link back down and restores the uplink files, so the way back to
+// One UI is untouched.
 #include "pdn.h"
 
 #include "../qmi/qmi.h"
@@ -39,7 +40,6 @@
 #define PDN_MUX_ID 8
 #define PDN_EP_TYPE 4u
 #define PDN_EP_IFACE 1u
-#define PDN_GRACE_S 120
 #define PDN_RETRY_S 60
 #define PDN_ATTEMPTS 3
 #define PDN_QMI_WAIT_MS 8000
@@ -56,6 +56,7 @@ static char g_apn[64];
 static uint32_t g_handle;
 static bool g_have_handle;
 static bool g_route_added;
+static bool g_rule_added;
 static bool g_addr_set;
 static qmi_client *g_qc;    // WDS client kept open while the bearer is up (closes its own transport)
 
@@ -251,15 +252,20 @@ static void netdev_clear(void) {
 #define PDN_NLMSG_HDRLEN 16u
 #define PDN_RTM_NEWROUTE 24u
 #define PDN_RTM_DELROUTE 25u
+#define PDN_RTM_NEWRULE 32u
+#define PDN_RTM_DELRULE 33u
 #define PDN_NLM_F_REQUEST 1u
 #define PDN_NLM_F_ACK 4u
 #define PDN_NLM_F_CREATE 0x400u
 #define PDN_NLM_F_EXCL 0x200u
 #define PDN_NLMSG_ERROR 2u
 #define PDN_RTA_OIF 4u
+#define PDN_FRA_PRIORITY 6u
 #define PDN_RTPROT_BOOT 3u
 #define PDN_RT_SCOPE_UNIVERSE 0u
 #define PDN_RTN_UNICAST 1u
+#define PDN_FR_ACT_TO_TBL 1u
+#define PDN_RULE_PREF 30500u        // before Android's 32000 unreachable, after its marked rules
 
 struct pdn_nlmsg {
     uint32_t len;
@@ -269,6 +275,11 @@ struct pdn_nlmsg {
 
 struct pdn_rtmsg {
     uint8_t family, dst_len, src_len, tos, table, protocol, scope, type;
+    uint32_t flags;
+};
+
+struct pdn_fib_rule {
+    uint8_t family, dst_len, src_len, tos, table, res1, res2, action;
     uint32_t flags;
 };
 
@@ -282,6 +293,7 @@ struct pdn_nladdr {
 };
 _Static_assert(sizeof(struct pdn_nlmsg) == 16, "nlmsghdr ABI");
 _Static_assert(sizeof(struct pdn_rtmsg) == 12, "rtmsg ABI");
+_Static_assert(sizeof(struct pdn_fib_rule) == 12, "fib_rule_hdr ABI");
 
 static int netlink_route(bool add, unsigned ifindex) {
     int fd = cloexec_socket(PDN_AF_NETLINK, SOCK_RAW, PDN_NETLINK_ROUTE);
@@ -322,12 +334,50 @@ static int netlink_route(bool add, unsigned ifindex) {
     return -1;
 }
 
+// Android's policy rules end in "32000: from all unreachable" and have no main-table
+// rule, so an unmarked socket (host DNS, ikernel's resolver) never reaches the main
+// default route. Add one rule before 32000 that looks up main; removed on teardown.
+static int netlink_rule(bool add) {
+    int fd = cloexec_socket(PDN_AF_NETLINK, SOCK_RAW, PDN_NETLINK_ROUTE);
+    if (fd < 0) return -1;
+    struct pdn_nladdr local = { PDN_AF_NETLINK, 0, 0, 0 };
+    if (bind(fd, (struct sockaddr *)&local, sizeof local)) { close(fd); return -1; }
+    uint8_t req[64];
+    memset(req, 0, sizeof req);
+    struct pdn_nlmsg *h = (struct pdn_nlmsg *)req;
+    h->len = PDN_NLMSG_HDRLEN + 12 + 8;
+    h->type = add ? PDN_RTM_NEWRULE : PDN_RTM_DELRULE;
+    h->flags = PDN_NLM_F_REQUEST | PDN_NLM_F_ACK | (add ? PDN_NLM_F_CREATE | PDN_NLM_F_EXCL : 0);
+    h->seq = add ? 0x70646e41u : 0x70646e42u;
+    struct pdn_fib_rule *r = (struct pdn_fib_rule *)(req + PDN_NLMSG_HDRLEN);
+    r->family = AF_INET;
+    r->table = PDN_RT_TABLE_MAIN;
+    r->action = PDN_FR_ACT_TO_TBL;
+    struct pdn_rtattr *a = (struct pdn_rtattr *)(req + PDN_NLMSG_HDRLEN + 12);
+    uint32_t pref = PDN_RULE_PREF;
+    a->len = 8;
+    a->type = PDN_FRA_PRIORITY;
+    memcpy(req + PDN_NLMSG_HDRLEN + 12 + 4, &pref, 4);
+    struct pdn_nladdr kern = { PDN_AF_NETLINK, 0, 0, 0 };
+    if (sendto(fd, req, h->len, 0, (struct sockaddr *)&kern, sizeof kern) < 0) { close(fd); return -1; }
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    if (poll(&pfd, 1, 3000) <= 0) { close(fd); return -1; }
+    uint8_t ans[128];
+    ssize_t n = recv(fd, ans, sizeof ans, 0);
+    close(fd);
+    if (n < (ssize_t)(PDN_NLMSG_HDRLEN + 4)) return -1;
+    struct pdn_nlmsg *ah = (struct pdn_nlmsg *)ans;
+    if (ah->type != PDN_NLMSG_ERROR) return -1;
+    int err = *(int *)(ans + PDN_NLMSG_HDRLEN);
+    if (err == 0 || (add && err == -EEXIST) || (!add && (err == -ENOENT || err == -ESRCH))) return 0;
+    errno = -err;
+    return -1;
+}
+
 // ---- the worker ----
 
 static void *pdn_thread(void *arg) {
     (void)arg;
-    note("attach APN snooped, waiting out the guest grace period");
-    if (sleep_interruptible(PDN_GRACE_S)) return NULL;
     bool guest = false;
     pthread_mutex_lock(&g_mu);
     guest = g_guest_started;
@@ -405,6 +455,13 @@ static void *pdn_thread(void *arg) {
     else if (ifindex > 0) {
         pthread_mutex_lock(&g_mu);
         g_route_added = true;
+        pthread_mutex_unlock(&g_mu);
+    }
+    if (netlink_rule(true)) {
+        note("policy rule pref %u lookup main failed (%d), host DNS unreachable", PDN_RULE_PREF, errno);
+    } else {
+        pthread_mutex_lock(&g_mu);
+        g_rule_added = true;
         pthread_mutex_unlock(&g_mu);
     }
     {
@@ -529,8 +586,9 @@ void br_pdn_destroy(void) {
     int idx = netdev_ifindex();
     if (idx > 0) {
         pthread_mutex_lock(&g_mu);
-        bool route = g_route_added, addr = g_addr_set;
+        bool route = g_route_added, addr = g_addr_set, rule = g_rule_added;
         pthread_mutex_unlock(&g_mu);
+        if (rule && netlink_rule(false)) note("policy rule removal failed");
         if (route && netlink_route(false, (unsigned)idx)) note("route removal failed");
         if (addr) netdev_clear();
     }
@@ -547,6 +605,7 @@ void br_pdn_destroy(void) {
     g_guest_started = false;
     g_have_handle = false;
     g_route_added = false;
+    g_rule_added = false;
     g_addr_set = false;
     g_have_uplink_back = false;
     g_have_resolv_back = false;
