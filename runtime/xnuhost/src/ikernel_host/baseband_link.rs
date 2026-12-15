@@ -1409,6 +1409,9 @@ fn serve_loop(
                     }
                     BackendEvent::IpPacket { unit, bytes } => {
                         stats.pdp_rx += 1;
+                        if stats.pdp_rx.is_power_of_two() {
+                            logi!("ikernel: baseband: guest PDP unit {unit} rx {}", stats.pdp_rx);
+                        }
                         let mut body = ObBbPacket { unit }.to_bytes();
                         body.extend_from_slice(&bytes);
                         if let Some(frame) = encode_wire_frame(WIRE_BB_PACKET, &body) {
@@ -1613,6 +1616,9 @@ fn handle_client_frame(
                 let unit = ObBbPacket::read_from(hdr).unit;
                 if unit < OB_BB_DATA_UNITS && !ip.is_empty() {
                     stats.pdp_tx += 1;
+                    if stats.pdp_tx.is_power_of_two() {
+                        logi!("ikernel: baseband: guest PDP unit {unit} tx {}", stats.pdp_tx);
+                    }
                     let _ = backend.push(OB_BB_PACKET, payload);
                 }
             }
