@@ -702,7 +702,10 @@ refusal blocking profile setup shows up directly. WDS indications
 (attach params, bearer, dormancy) are logged the same way, bounded to
 the first few with one suppression line: the guest learns the attach
 bearer through them, and their raw bytes tell whether the modem's
-attach carries a real IP.
+attach carries a real IP. Every WDS response is now logged in full
+hex (bounded: guest WDS requests are sparse, so responses are too);
+the runtime-settings payload tells whether the modem's bearer has a
+real IP, which error lines alone cannot show.
 
 ### Guest-set pdp_ip0 address is honored (ikernel bsd_if)
 

@@ -980,14 +980,18 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
         else fprintf(stderr, "qmux: WDS StartNetworkInterface response: result=%u error=0x%04x (%s)\n", res, err, qmi_error_name(err));
         fflush(stderr);
       } else if (c->service == QMI_SVC_WDS) {
-        // Any other failed WDS exchange (e.g. the SetCellularDataStatusInfo behind CommCenter's data-toggle
-        // errors): the request line above names the message, this names the modem's answer.
+        // Any other WDS exchange: log the full response (bounded: guest WDS requests are sparse). The
+        // runtime-settings payload tells whether the modem's bearer has a real IP; error lines alone
+        // cannot show it. The SetCellularDataStatusInfo behind CommCenter's data-toggle errors surfaces
+        // here if it is a QMI message at all.
         uint16_t res = 0, err = 0;
-        if (qmi_result(&m, &res, &err) && res != 0) {
-          if (note) fprintf(stderr, "qmux: WDS response msg=0x%04x: result=%u error=0x%04x (%s) [%s]\n", m.msg, res, err, qmi_error_name(err), note);
-          else fprintf(stderr, "qmux: WDS response msg=0x%04x: result=%u error=0x%04x (%s)\n", m.msg, res, err, qmi_error_name(err));
-          fflush(stderr);
-        }
+        bool ok = qmi_result(&m, &res, &err);
+        fprintf(stderr, "qmux: WDS response msg=0x%04x txn=0x%04x result=%s%u error=0x%04x (%s)%s%s%s len=%u:",
+                m.msg, m.txn, ok ? "" : "none ", ok ? res : 0, err, qmi_error_name(err),
+                note ? " [" : "", note ? note : "", note ? "]" : "", (unsigned)sdu);
+        for (size_t i = 0; i < sdu; i++) fprintf(stderr, " %02x", out[i]);
+        fputc('\n', stderr);
+        fflush(stderr);
       }
       emit(p, to->service, to->cid, out, sdu, note);
       return;
@@ -1003,7 +1007,7 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
     if (!wds_ind_muted) {
       if (wds_ind_logged < 40) {
         fprintf(stderr, "qmux: WDS indication msg=0x%04x len=%u:", m.msg, (unsigned)sdu);
-        for (size_t i = 0; i < sdu && i < 64; i++) fprintf(stderr, " %02x", d[i]);
+        for (size_t i = 0; i < sdu; i++) fprintf(stderr, " %02x", d[i]);
         fputc('\n', stderr);
         fflush(stderr);
         wds_ind_logged++;
