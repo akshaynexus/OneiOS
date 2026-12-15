@@ -1391,11 +1391,15 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
         note_line(p, service, cid, "eUICC read-only ES10 APDU", m.msg, NULL);
       } else {
         note_line(p, service, cid, "policy deny", m.msg, r->why);
+        fprintf(stderr, "qmux: policy deny svc=0x%02x msg=0x%04x (%s)\n", service, m.msg, r->why ? r->why : "policy");
+        fflush(stderr);
         reply_svc(p, service, cid, m.txn, m.msg, 1, r->error ? r->error : QMUX_ERR_NOT_SUPPORTED, NULL, 0, "policy deny");
         return;
       }
     } else if (r->action == QMUX_FAKE) {
       note_line(p, service, cid, "policy fake", m.msg, r->why);
+      fprintf(stderr, "qmux: policy fake svc=0x%02x msg=0x%04x (%s)\n", service, m.msg, r->why ? r->why : "policy");
+      fflush(stderr);
       reply_svc(p, service, cid, m.txn, m.msg, 0, 0, r->tlvs, r->tlvs_len, "policy fake");
       if (service == SVC_PDC && m.msg == PDC_ACTIVATE_CONFIG) pdc_activated(p, c, &m);
       return;

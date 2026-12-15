@@ -695,7 +695,10 @@ serving=1, PS attach true, attach APN with IP/mask/gateway known,
 IndicationRegister/SetEventReport/ReadMIPProfile answered). Since the
 guilty QMI message is unidentified, the verdict also logs every WDS
 request and every failed WDS response (requests are sparse guest control
-traffic; modem indications are not logged).
+traffic; modem indications are not logged). Policy interventions were
+previously silent: every policy deny and fake is now a stderr line too
+(`qmux: policy deny|fake svc=0x.. msg=0x.... (...)`), so a PDC or DMS
+refusal blocking profile setup shows up directly.
 
 ### Guest-set pdp_ip0 address is honored (ikernel bsd_if)
 
