@@ -608,202 +608,84 @@ Boot 38 live check returned `guest_qmux=bidirectional` and `add_esim=blocked`.
 This run did not test carrier registration, calls, data or satellite messages.
 No profile was changed.
 
-### SIM identity acquisition: retry while the SIM application starts
+### S25 Ultra native packet data
 
-On a phone with a physical SIM, the S25 Ultra (SM-S938B, MTS 5G) showed the
-next failure mode: NAS registration succeeded (LTE in the status bar, `NAS
-serving registration=1`, QMUX traffic both ways), but CommCenter reported
-no SIM (`Could not get SubscriberSimController`, both subscriptions
-`SIM:(absent)`, `kSimNotInserted`, `fisDataAttached: false`, `No serving
-network info`), so no PDP context was ever established (`pdp tx=0 rx=0`,
-`cell=[down]`) and the modem was repeatedly powered down.
+[PR #334](https://github.com/akshaynexus/OneiOS/pull/334) adds a host fallback
+for the case where the modem reports an attach APN but CommCenter never asks
+WDS to start a data call. An attach indication alone does not establish a
+bearer. The contributor saw this with an MTS SIM, including after toggling
+cellular data in Settings.
 
-The BSP activation path reports a slot as provisioned only with the ICCID
-(and IMSI) the host reads itself at proxy creation (`EF_ICCID` 0x2FE2,
-`EF_IMSI` 0x6F07 through the subscription's provisioning session). That
-single read ran before the SIM application was ready — the guest powers the
-radio on after the session opens — so it found no usable subscription and
-the slot stayed unavailable for the whole session. Guest APDUs remain
-denied (the read path above is host-side; CommCenter's own UIM requests
-are unchanged).
+The fallback requires the native modem bridge in Android Takeover, the
+`galaxy-s25-ultra` profile and live SM-S938, pa3q and SM8750 hardware.
+Simulation, hosted XNU, `wifi=cell`, other profiles and `native-cellular=0`
+leave it off. Set `ONEIOS_S25_PDN=0` before launching xnuhost to keep the
+native modem bridge without this fallback. An environment override cannot
+opt another phone in.
 
-The proxy now retries the identity read while a card is present but no
-subscription is usable yet (bounded: 6 tries, 1 s apart; immediate return
-when no card is present or the modem is unreachable), and refreshes once
-more when CommCenter registers for BSP activation if identities are still
-missing. No card present means no delay; a slow SIM costs seconds on
-session setup, not a silent no-SIM session.
+**Subscription and ownership**
 
-Phone-booted on the S25 Ultra with an MTS SIM: the proxy log shows
-`SIM identity after 1 read(s): slot1 ICCID+IMSI` and
-`BSP activation: slot1 provisioned`, and iOS Settings → Cellular lists the
-plan, carrier and number with LTE in the status bar. The SIM path is
-established; what remains is the PDP bearer (below).
+- The backend worker owns one PDN per session generation. Both guest QMUX
+  interfaces borrow that owner. Closing a guest channel or restarting the
+  separate NAS watcher leaves the bearer intact. Reset and last disconnect
+  release the owner after the reader threads have joined.
+- A guest proxy retries the UIM read at most six times while a present SIM
+  starts. It can refresh missing identities at BSP activation. Only a ready
+  provisioning application maps a physical slot to a GW subscription.
+- `ONEIOS_CELL_SLOT=1` or `2` supplies the initial physical slot. A guest
+  data request can select a different slot. Zero retains the current
+  selection. Without a selection, automatic startup requires one unambiguous
+  card. The attach APN comes from TLV 0x10 of the bound WDS 0xa5 indication.
+  Single names such as `internet` and dotted names are valid. The proxy
+  keeps each APN with its slot and confirmed subscription.
+- The [WDS bind](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-wds.json#L2310-L2320)
+  uses the [subscription ID](https://github.com/linux-mobile-broadband/libqmi/blob/main/src/libqmi-glib/qmi-enums.h#L229-L245)
+  for primary or secondary. A failed bind aborts that attempt. No default-SIM
+  retry is permitted. The host uses its own client for StartNetwork, settings
+  and StopNetwork, including on partial failure.
+- The worker cancels a pending or live call on data-off, radio-off or a
+  selection change. A competing guest StartNetwork takes priority. The
+  proxy waits for the host to release mux 8 before forwarding the request
+  and refuses a handoff if StopNetwork failed. Once the guest claims the
+  bearer the host stays out for the rest of the generation.
+- Normal logs contain results and error codes. Full WDS frames require the
+  proxy's explicit private `trace_path` diagnostic. The shipping shim leaves
+  it unset.
 
-### Native rmnet link state in Takeover
+**Network changes and return**
 
-Takeover stops Android's data stack, so its `rmnet_data*` links stay down
-(all of them in the live session) and no data call of One UI ever brings
-them up. The packet path (`celldata`, `open_netdev`) used to refuse a down
-link outright (`IFF_UP` check), so even a successful modem-side PDP would
-have had nowhere to send packets: guest frames would be dropped at
-`dropped_to_modem` with no error surfaced.
+The packet reader no longer raises links on demand. A successful guest call
+on mux 8 may raise an addressless `rmnet_data7`. For a host call the worker
+records the interface index, UP bit, address, netmask and MTU. It leaves an
+existing matching address in place and refuses to overwrite a different or
+dormant Android address. The worker adds the bearer address, main-table
+default route and IPv4 rule at priority 30500 with exclusive netlink requests.
+Only acknowledged creations are removed. A matching pre-existing rule or
+route stays in place. Cleanup checks the link identity and preserves later
+address or MTU changes.
 
-It now brings the unit's link up itself on first use (`SIOCSIFFLAGS`),
-changing only the flag: addresses, MTU and offloads stay as they were (the
-guest configures its own `pdp_ip` from the modem's WDS settings), an
-already-up link is never touched, and an active Android bearer keeps working
-as before since the bring-up only fires when the link is down. A link left
-up by a killed session is inert (no addresses, no routes) and One UI's data
-stack re-evaluates links at return.
+The session scratch directory supplies `uplink.state` and `resolv.conf`.
+The worker preserves a Wi-Fi primary and restores only files it published
+and that another writer has not replaced. The guest shares a single
+`pdp_ip0` address and mask across processes, uses `rmnet_data7` for that
+mapping and ignores a late deletion of the preceding address. Data-off,
+radio-off and line changes retire stale guest state.
 
-This section described the raw guest PDP path before the host-driven PDN
-worker existed. With `pdn.c` setting `rmnet_data7` up, addressed and routed,
-`celldata`'s on-demand link bring-up is not what carries app traffic (ikernel
-app sockets go through the host Linux stack); the raw path stays for the
-modem-facing `OB_BB_PACKET` API only.
+**Validation**
 
-### WDS StartNetwork verdict (qmux proxy)
+The contributor [reported Safari and DNS traffic on the earlier S25 Ultra build](https://github.com/akshaynexus/OneiOS/pull/334)
+with Wi-Fi off. Those results predate these ownership changes. The revised
+code is host-tested only, **not booted**. Run `sh runtime/tests/pdn.sh`
+for the isolated network, SIM selection, QMUX and handoff fixtures.
+`runtime/host-tests.sh` also runs them. The iKernel workspace has separate
+tests for replacement addresses and data control acknowledgements.
 
-Per-message QMI tracing stays off in production, so whether CommCenter ever
-attempts the data call was invisible: QMUX byte counters move both ways
-while `pdp tx=rx=0`. The proxy now logs one lasting line per
-`WDS StartNetworkInterface (0x20)` request and one per response to
-stderr (into `xnuhost.log`):
-
-- `qmux: WDS StartNetworkInterface request (cid N txn 0xXXXX)` — CommCenter
-  attempted the data call. Absent across a session with the provisioned SIM
-  and saved APN, the block is inside CommCenter's PDP decision (attach APN
-  pickup, data-enabled state), not the bridge.
-- `qmux: WDS StartNetworkInterface response: result=%u error=0x%04x (name)
-  [note]` — the modem's answer. `result=0` is a brought-up PDN (then `pdp
-  tx`/`rx` and `rmnet_data7` UP must follow); `error=0x000e` with the IMS
-  note means the host `imsd` still holds the IMS PDN.
-
-Host-checked only (C syntax check; the proxy path runs on the phone).
-Needs a Wi-Fi-off boot: expect request + `result=0`, then guest PDP
-traffic.
-
-Phone-booted 2026-12-15 on the S25 Ultra (MTS SIM, wifi-off): no
-`WDS StartNetworkInterface request` line in 30+ minutes of live session,
-before and after a Cellular-Data off/on toggle. The toggle does reach
-CommCenter — the decoded guest log shows `SetCellularDataStatusInfo
-false` at toggle-off and `SetCellularDataStatusInfo true` at toggle-on,
-each failing for both subscriptions — but no PDP attempt follows either
-way. The modem itself answers CommCenter's QMI control traffic (NAS
-serving=1, PS attach true, attach APN with IP/mask/gateway known,
-IndicationRegister/SetEventReport/ReadMIPProfile answered). Since the
-guilty QMI message is unidentified, the verdict also logs every WDS
-request and every failed WDS response (requests are sparse guest control
-traffic). Policy interventions were previously silent: every policy
-deny and fake is now a stderr line too
-(`qmux: policy deny|fake svc=0x.. msg=0x.... (...)`), so a PDC or DMS
-refusal blocking profile setup shows up directly, as does every failed
-response on every other service: CommCenter's data-toggle error
-(`SetCellularDataStatusInfo failed` for both subscriptions) may not be
-a WDS message at all. WDS indications
-(attach params, bearer, dormancy) are logged the same way, bounded to
-the first few with one suppression line: the guest learns the attach
-bearer through them, and their raw bytes tell whether the modem's
-attach carries a real IP. Every WDS response is now logged in full
-hex (bounded: guest WDS requests are sparse, so responses are too);
-the runtime-settings payload tells whether the modem's bearer has a
-real IP, which error lines alone cannot show.
-
-### Host-driven PDN bring-up (baseband pdn.c)
-
-Verified on the wire: CommCenter never sends WDS StartNetwork (or Create
-Profile) on any boot, with or without a data-toggle cycle, while the modem
-reports home LTE registration, PS attach, and an attach APN — but no bearer
-(`OUT_OF_CALL`, rmnet DOWN, no IP anywhere in the attach indication).
-Android's telephony stack is stopped in Takeover, so nobody else will ever
-establish the packet data network.
-
-The host therefore brings it up itself (`runtime/bridges/baseband/vendor/
-baseband/pdn.c`, new; wired into `qmux_proxy.c`, built by `build.rs`):
-
-- The proxy hands every WDS attach-params indication's APN TLV to
-  `br_pdn_note_attach` (snooped from the modem, e.g. `internet.mts.ru`;
-  no configured APN anywhere).
-- When the proxy sees the modem's attach APN, a worker thread starts at once
-  (no grace delay: CommCenter never starts the call) and on its own QRTR QMI
-  client binds subscription 0 and mux 8 (the `rmnet_data7` link),
-  StartNetwork with the snooped APN (IPv4), and GetCurrentSettings until an
-  IP appears.
-- On success it configures `rmnet_data7` (address/netmask/MTU/UP), installs
-  a host default route through it plus an IPv4 policy rule (`pref 30500
-  lookup main`, before Android's `32000 unreachable`; without it unmarked
-  sockets never reach the main table and DNS answers were unreachable), and
-  rewrites `uplink.state` (`cell_*`, `primary`) plus `resolv.conf` (PDN DNS)
-  under the session scratch dir — the exact files `net_uplink` writes at
-  boot, so the guest stack discovers everything through its existing paths.
-  Every step logs a `pdn:` verdict.
-- Teardown on bridge destroy stops the worker, stops the modem PDN, removes
-  the rule and route, clears the address, takes the link down, and restores
-  both files. Up to 3 attempts, then it gives up loudly and stays out of the
-  way.
-- A guest StartNetwork at any time sets a flag the worker honors on its
-  next check: the guest's own bearer takes precedence, the host stands down.
-
-Phone-booted 2026-12-15 on the S25 Ultra (MTS SIM, wifi-off): the proxy
-snooped `internet.mts.ru` at attach; that build still waited out the 120 s
-grace delay, then the worker logged `WDS StartNetwork internet.mts.ru ok
-(packet handle 3817142032)` and `PDN up: APN internet.mts.ru ip 11.214.22.38
-mask 255.255.255.252 gw 11.214.22.37 dns 213.87.142.95,213.87.142.94 mtu 1500
-(rmnet_data7)`, and `uplink.state` / `resolv.conf` in the session scratch
-carried those values. That first boot exposed two bugs, both fixed in
-`pdn.c`:
-
-- the hand-rolled `nlmsghdr` was typed as five `u32`s (20 bytes) instead
-  of `u32 len, u16 type, u16 flags, u32 seq, u32 pid` (16 bytes), so the
-  default-route request was malformed and timed out (`default route via
-  rmnet_data7 failed (0)`); the header now matches the kernel ABI (with
-  static asserts) and the kernel assigns the netlink port id;
-- the worker closed its QMI transport twice (`qmi_client_close` already
-  closes the transport it owns, and `qmi_client_open` closes it on
-  failure), which aborted xnuhost with SIGABRT right after `PDN up`; the
-  client now has one owner and stays open while the bearer is up, and
-  teardown stops the bearer through that same client.
-
-Phone-booted 2026-12-16 on the S25 Ultra (MTS SIM, `wifi=off`) with the
-no-grace build: the attach snoop was followed in the same second by
-`WDS StartNetwork internet.mts.ru ok (packet handle 3817299488)` and
-`PDN up: ... ip 11.214.22.38 ...`, with no route/rule warning and no abort.
-Live checks: `ip addr show rmnet_data7` UP with `11.214.22.38/30`,
-`ip route` default via rmnet_data7, `ip rule` `30500: from all lookup main`,
-`ip route get 213.87.142.95` via rmnet_data7 src 11.214.22.38; busybox
-`nslookup example.com 213.87.142.95` and `wget http://example.com`
-succeeded; `rmnet_data7` counters moved from RX 127 / TX 130 packets to RX
-1823 / TX 1350 packets (5.2 MB / 159 KB, 0 errors, 0 drops) during the test
-with WebKit active in Safari, and the user confirmed Safari works. The
-scratch `uplink.state` and `resolv.conf` held the PDN values.
-
-`guest PDP unit 0 tx/rx` lines stay absent: app sockets on this runtime are
-served by ikernel's Linux sockets through the host stack, not the raw
-pdp_ip0 `OB_BB_PACKET` path, so the host address/route/rule/DNS is the
-active data path (and why the policy rule was essential). A clean return
-after this build has not been phone-tested yet: teardown removes the rule,
-route and address, takes rmnet_data7 down and restores the two files; a
-return cycle is needed to verify that on the phone.
-
-### Guest-set pdp_ip0 address is honored (ikernel bsd_if)
-
-`SIOCAIFADDR`/`SIOCDIFADDR` on `pdp_ip0` used to ack without effect while
-`SIOCGIFADDR` read the address from the host link only. Since the host
-`rmnet_data*` link is DOWN with no address whenever Android's data stack is
-stopped, the guest stack could never see its own modem-provided address
-(`EADDRNOTAVAIL`), so no cellular route could come up even with the modem's
-PDN established.
-
-`SIOCAIFADDR` on `pdp_ip0` now records the guest-set IPv4 address/mask
-(AF_INET only) and the interface snapshot prefers it over the host link
-state (default `rmnet_data7` name when the host link is absent);
-`SIOCDIFADDR` clears it. `SIOCGIFADDR`, link quality, flags, routes and the
-primary-interface election all follow from the recorded address. Nothing is
-stored for unparseable requests (ack-only, as before), and with no override
-set every read behaves exactly as before.
-
-The guest's `SIOCAIFADDR` override path remains host-tested only; in
-practice the host link address set by `pdn.c` is what `getifaddrs` /
-`SIOCGIFADDR` report, and app sockets use ikernel's Linux sockets (see the
-PDN section above), so `pdp tx/rx` counters do not reflect app traffic.
+Before merging, stage the rebuilt `bin/xnuhost` and `bin/ikernel` together on
+an S25 Ultra. Record Android mobile data working with Wi-Fi off, the selected
+SIM, the interface flags, addresses, MTU, routes and policy rules before
+switching. Check `pdn: PDN up`, DNS and a fresh Safari load. Exercise data
+off and on, then run `oneios-tool phone return`. Check for
+`pdn: host bearer released` and the native session closure. Compare Android
+link and routing state with the baseline, verify One UI has reattached on the
+same SIM and load a fresh page over Android mobile data with Wi-Fi still off.
+Session exit alone does not demonstrate working data.

@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: MIT
-// Host-driven cellular data: when the guest never starts the modem's packet data
-// (no guest WDS StartNetwork ever arrives), bring the PDN up from the host with the
-// attach APN the modem itself reports, and configure rmnet_data7 plus the uplink
-// files so the guest stack discovers it through its existing paths (getifaddrs,
-// uplink.state, resolv.conf). One worker thread; idempotent init/destroy; bounded
-// retries. If CommCenter ever starts its own data call, the host stands down.
 #ifndef ASOFT_BRIDGES_PDN_H
 #define ASOFT_BRIDGES_PDN_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-// Snoop the attach APN out of a WDS attach-params indication body (the modem's own
-// attach configuration). Returns 1 when a new APN was accepted and the worker
-// started, 0 when there was nothing usable or it is already running. Never blocks.
-int br_pdn_note_attach(const uint8_t *sdu, size_t len);
-// The guest sent WDS StartNetwork itself: stand the host worker down (the guest's
-// own bearer takes precedence; the host must not fight it).
-void br_pdn_note_guest_start(void);
-// Stop the worker (joins it), tear the host PDN down, undo the link config and
-// restore the uplink files. Idempotent: safe to call once per bridge teardown.
-void br_pdn_destroy(void);
+// The native backend owns one PDN per session. Guest proxies borrow it and
+// must have joined their readers before destroy. Discovery never owns a PDN.
+typedef struct br_pdn br_pdn;
+br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned slot);
+void br_pdn_destroy(br_pdn *p);
+void br_pdn_configure(br_pdn *p, bool radio, bool enabled, unsigned slot);
+// Slots are physical (1 or 2), subscriptions are QMI GW primary/secondary
+// (0 or 1). An automatic selection is safe only for a single usable SIM.
+bool br_pdn_note_attach(br_pdn *p, int sub, unsigned slot, bool sole, const uint8_t *v, size_t n);
+// Do not forward a guest StartNetwork until the host has relinquished the mux.
+bool br_pdn_guest_start(br_pdn *p);
+void br_pdn_guest_link(br_pdn *p, bool up);
 
 #endif

@@ -27,6 +27,7 @@ fn main() {
             "baseband/sim.c",
             "baseband/celldata.c",
             "baseband/pdn.c",
+            "baseband/pdn_net.c",
             "shim.c",
         ] {
             c.file(vendor.join(file));
