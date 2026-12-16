@@ -337,7 +337,8 @@ int qmi_wds_get_profile_list(qmi_client *c, qmi_wds_profiles *out, uint16_t *qmi
 int qmi_wds_bind_subscription(qmi_client *c, int subscription, uint16_t *qmi_err)
 {
   qmi_buf rb; qmi_msg m;
-  return get(c, 0xaf, 0x01, 4, (uint32_t)subscription, &rb, &m, qmi_err);
+  int id = qmi_wds_subscription_id(subscription);
+  return id < 0 ? -EINVAL : get(c, 0xaf, 0x01, 4, (uint32_t)id, &rb, &m, qmi_err);
 }
 
 // Bind Subscription: ids found on the modem (NAS 0x45, Voice 0x44, WMS 0x4c, PBM 0x1a, DMS 0x59: TLV 0x01 one byte),
@@ -346,7 +347,7 @@ int qmi_bind_subscription(qmi_client *c, int subscription, uint16_t *qmi_err)
 {
   qmi_buf rb; qmi_msg m;
   switch (qmi_client_service(c)) {
-  case QMI_SVC_WDS: return get(c, 0xaf, 0x01, 4, (uint32_t)subscription, &rb, &m, qmi_err);
+  case QMI_SVC_WDS: return qmi_wds_bind_subscription(c, subscription, qmi_err);
   case QMI_SVC_NAS: return get(c, 0x45, 0x01, 1, (uint32_t)subscription, &rb, &m, qmi_err);
   case QMI_SVC_VOICE: return get(c, 0x44, 0x01, 1, (uint32_t)subscription, &rb, &m, qmi_err);
   case QMI_SVC_WMS: return get(c, 0x4c, 0x01, 1, (uint32_t)subscription, &rb, &m, qmi_err);
@@ -374,17 +375,17 @@ int qmi_wds_bind_mux_data_port(qmi_client *c, uint32_t ep_type, uint32_t iface, 
   return qmi_call_ok(c, &req, &rb, &m, 5000, qmi_err);
 }
 
-// WDS StartNetworkInterface (0x20): profile_index > 0 selects that 3GPP profile
-// (TLV 0x01); otherwise the APN goes in TLV 0x14 as a length-prefixed string (the
-// wire form the modem itself uses in its attach-params indication).
+// WDS StartNetworkInterface (0x20). The APN value has no extra length byte.
 int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, int ip_family, qmi_wds_started *out, uint16_t *qmi_err)
 {
-  (void)ip_family;                            // v1 brings the modem default: no IP family preference sent
+  if (profile_index < 0 || profile_index > 255 ||
+      (ip_family && ip_family != 4 && ip_family != 6 && ip_family != 8)) return -EINVAL;
   qmi_buf req, rb;
   qmi_msg m;
   memset(out, 0, sizeof *out);
   qmi_msg_begin(&req, QMI_REQUEST, 0, 0x20);
-  if (profile_index > 0) qmi_tlv_u8(&req, 0x01, (uint8_t)profile_index);
+  if (ip_family) qmi_tlv_u8(&req, 0x19, (uint8_t)ip_family);
+  if (profile_index > 0) qmi_tlv_u8(&req, 0x31, (uint8_t)profile_index);
   else if (apn && apn[0]) qmi_tlv(&req, 0x14, apn, strlen(apn));
   qmi_msg_end(&req);
   if (req.overflow) return -EMSGSIZE;
