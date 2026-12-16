@@ -25,6 +25,8 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use oneios_common::job;
+
 /// Relative cache directory under the OneiOS repository root.
 pub const CACHE_REL_DIR: &str = "out/ikernel-cache/jailbreak";
 /// Default upstream Procursus rootless bootstrap archive (ABI 1900, `iphoneos-arm64`).
@@ -415,21 +417,18 @@ pub fn sanitize_tar_entry_path(raw: &str) -> Result<Option<String>, TarError> {
     }
 }
 
-/// Validates a tar symlink target so it cannot escape `dest_root` via relative `..` hops or
-/// arbitrary absolute paths outside `/var/jb` / `/private/var/jb`.
+/// Validates a tar symlink target. Relative `..` hops are rejected because they can escape
+/// `dest_root`. Absolute symlinks are allowed: in a rootless bootstrap (Procursus) they point to
+/// host iOS system paths outside `/var/jb` by design, and they cannot be used to write outside
+/// the jail because `ensure_no_symlink_ancestors` blocks any extraction path whose ancestor is
+/// a symlink, and `remove_existing_leaf` replaces rather than follows an existing symlink leaf.
 pub fn validate_symlink_target(entry_rel: &str, target: &str) -> Result<(), TarError> {
     if target.is_empty() || target.as_bytes().contains(&0) || target.contains('\\') {
         return Err(TarError::SymlinkEscape { entry: entry_rel.to_owned(), target: target.to_owned() });
     }
     if target.starts_with('/') {
+        // Absolute symlink: only guard against `..` traversal inside it.
         if target.split('/').any(|seg| seg == "..") {
-            return Err(TarError::SymlinkEscape { entry: entry_rel.to_owned(), target: target.to_owned() });
-        }
-        let ok_prefix = target == "/var/jb"
-            || target.starts_with("/var/jb/")
-            || target == "/private/var/jb"
-            || target.starts_with("/private/var/jb/");
-        if !ok_prefix {
             return Err(TarError::SymlinkEscape { entry: entry_rel.to_owned(), target: target.to_owned() });
         }
         return Ok(());
@@ -504,6 +503,7 @@ pub fn extract_tar_reader<R: Read>(
     reader: &mut R,
     dest_root: &Path,
     preserve_user_dpkg: bool,
+    progress: Option<&job::Progress>,
 ) -> Result<ExtractReport, TarError> {
     fs::create_dir_all(dest_root)?;
     let root_canon = fs::canonicalize(dest_root)?;
@@ -652,6 +652,9 @@ pub fn extract_tar_reader<R: Read>(
                 skip_tar_payload(reader, size)?;
                 report.skipped += 1;
             }
+        }
+        if let Some(p) = progress {
+            p.item();
         }
     }
 
@@ -978,7 +981,10 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     fs::create_dir_all(&stage_dir).map_err(|e| format!("mkdir {}: {e}", stage_dir.display()))?;
 
     // 1. Decompress Procursus bootstrap via `zstd -dc` piped into our pure-Rust safe tar extractor.
-    extract_compressed_tar(&bootstrap_path, "zstd", &["-dc"], &stage_dir, false)?;
+    let bootstrap_progress = job::Progress::new("extract bootstrap", "files", 0);
+    let _bootstrap_report =
+        extract_compressed_tar(&bootstrap_path, "zstd", &["-dc"], &stage_dir, false, Some(&bootstrap_progress))?;
+    bootstrap_progress.finish();
 
     // 2. Unpack Sileo `.deb` via `ar x`, then pipe `data.tar.*` and `control.tar.*` into safe tar extractor.
     let deb_tmp = stage_dir.join(".sileo-deb");
@@ -996,8 +1002,12 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     }
     let data_tar = find_deb_member(&deb_tmp, "data.tar.")?;
     let ctrl_tar = find_deb_member(&deb_tmp, "control.tar.")?;
-    extract_auto_tar(&data_tar, &stage_dir, false)?;
-    extract_auto_tar(&ctrl_tar, &ctrl_dir, false)?;
+    let data_progress = job::Progress::new("extract Sileo data.tar", "files", 0);
+    let _data_report = extract_auto_tar(&data_tar, &stage_dir, false, Some(&data_progress))?;
+    data_progress.finish();
+    let ctrl_progress = job::Progress::new("extract Sileo control.tar", "files", 0);
+    let _ctrl_report = extract_auto_tar(&ctrl_tar, &ctrl_dir, false, Some(&ctrl_progress))?;
+    ctrl_progress.finish();
 
     // Normalize prefix: accept either stage/var/jb or stage/private/var/jb.
     let priv_jb = stage_dir.join("private/var/jb");
@@ -1020,11 +1030,13 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     let _ = fs::remove_dir_all(&deb_tmp);
 
     // 4. Pack var/jb into jb.tar.gz using POSIX ustar tar + deterministic gzip (-n).
+    let pack_progress = job::Progress::new("pack jb.tar.gz", "files", 1);
     let archive_name = "jb.tar.gz".to_owned();
     let archive_final = cache_dir.join(&archive_name);
     let archive_part = cache_dir.join("jb.tar.gz.part");
     pack_tar_gz(&jb, &archive_part)?;
     fs::rename(&archive_part, &archive_final).map_err(|e| format!("rename {}: {e}", archive_final.display()))?;
+    pack_progress.finish();
     let _ = fs::remove_dir_all(&stage_dir);
 
     let archive_sha256 = sha256_file_hex(&archive_final)?;
@@ -1094,7 +1106,7 @@ pub fn unpack_local_archive(
     preserve_user_state: bool,
     ios_version: &str,
 ) -> Result<ExtractReport, String> {
-    let report = extract_auto_tar(archive, dest, preserve_user_state)?;
+    let report = extract_auto_tar(archive, dest, preserve_user_state, None)?;
     ensure_sileo_runtime_layout(dest, ios_version)?;
     Ok(report)
 }
@@ -1125,20 +1137,25 @@ fn find_deb_member(dir: &Path, prefix: &str) -> Result<PathBuf, String> {
     Err(format!("missing {prefix}* member in {}", dir.display()))
 }
 
-fn extract_auto_tar(archive: &Path, dest: &Path, preserve_user_dpkg: bool) -> Result<ExtractReport, String> {
+fn extract_auto_tar(
+    archive: &Path,
+    dest: &Path,
+    preserve_user_dpkg: bool,
+    progress: Option<&job::Progress>,
+) -> Result<ExtractReport, String> {
     let name = archive.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name.ends_with(".zst") {
-        extract_compressed_tar(archive, "zstd", &["-dc"], dest, preserve_user_dpkg)
+        extract_compressed_tar(archive, "zstd", &["-dc"], dest, preserve_user_dpkg, progress)
     } else if name.ends_with(".gz") || name.ends_with(".tgz") {
-        extract_compressed_tar(archive, "gzip", &["-dc"], dest, preserve_user_dpkg)
+        extract_compressed_tar(archive, "gzip", &["-dc"], dest, preserve_user_dpkg, progress)
     } else if name.ends_with(".xz") {
-        extract_compressed_tar(archive, "xz", &["-dc"], dest, preserve_user_dpkg)
+        extract_compressed_tar(archive, "xz", &["-dc"], dest, preserve_user_dpkg, progress)
     } else if name.ends_with(".lzma") {
-        extract_compressed_tar(archive, "lzma", &["-dc"], dest, preserve_user_dpkg)
+        extract_compressed_tar(archive, "lzma", &["-dc"], dest, preserve_user_dpkg, progress)
     } else {
         let f = File::open(archive).map_err(|e| format!("open {}: {e}", archive.display()))?;
         let mut br = BufReader::new(f);
-        extract_tar_reader(&mut br, dest, preserve_user_dpkg).map_err(|e| e.to_string())
+        extract_tar_reader(&mut br, dest, preserve_user_dpkg, progress).map_err(|e| e.to_string())
     }
 }
 
@@ -1148,20 +1165,28 @@ fn extract_compressed_tar(
     args: &[&str],
     dest: &Path,
     preserve_user_dpkg: bool,
+    progress: Option<&job::Progress>,
 ) -> Result<ExtractReport, String> {
-    let mut child = Command::new(decompressor)
+    // Decompress to a temp file first (avoids broken-pipe on the decompressor's stdout
+    // when the tar reader returns early); then extract from the file.
+    let tmp = tmp_sibling(archive);
+    let out = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    let status = Command::new(decompressor)
         .args(args)
         .arg(archive)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(out))
         .spawn()
-        .map_err(|e| format!("failed to spawn {decompressor}: {e}"))?;
-    let mut stdout = child.stdout.take().ok_or_else(|| format!("{decompressor} missing stdout"))?;
-    let res = extract_tar_reader(&mut stdout, dest, preserve_user_dpkg);
-    let status = child.wait().map_err(|e| format!("wait {decompressor}: {e}"))?;
-    let report = res.map_err(|e| e.to_string())?;
+        .map_err(|e| format!("failed to spawn {decompressor}: {e}"))?
+        .wait()
+        .map_err(|e| format!("wait {decompressor}: {e}"))?;
     if !status.success() {
+        let _ = fs::remove_file(&tmp);
         return Err(format!("{decompressor} failed on {} with {status}", archive.display()));
     }
+    let f = File::open(&tmp).map_err(|e| format!("open {}: {e}", tmp.display()))?;
+    let mut br = BufReader::new(f);
+    let report = extract_tar_reader(&mut br, dest, preserve_user_dpkg, progress).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&tmp);
     Ok(report)
 }
 
@@ -1436,24 +1461,25 @@ mod tests {
         // 1. Direct `..` path traversal rejected.
         let mut evil1 = Vec::new();
         push_tar_entry(&mut evil1, "../escape.txt", b'0', 0o644, "", b"pwn");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil1)), &dir.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil1)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::PathTraversal(_)));
 
         // 2. Nested `..` traversal rejected.
         let mut evil2 = Vec::new();
         push_tar_entry(&mut evil2, "usr/bin/../../../etc/passwd", b'0', 0o644, "", b"pwn");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil2)), &dir.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil2)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::PathTraversal(_)));
 
-        // 3. Symlink targeting outside root rejected (relative escape and arbitrary absolute target).
+        // 3. Symlink targeting outside root rejected (relative `..` escape and `..` in absolute target).
         let mut evil3 = Vec::new();
         push_tar_entry(&mut evil3, "usr/bin/link", b'2', 0o777, "../../../etc/passwd", b"");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil3)), &dir.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil3)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::SymlinkEscape { .. }));
 
+        // Absolute symlinks are allowed (rootless bootstrap convention), but `..` in them is rejected.
         let mut evil4 = Vec::new();
-        push_tar_entry(&mut evil4, "usr/bin/abslink", b'2', 0o777, "/etc/passwd", b"");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil4)), &dir.0, false).unwrap_err();
+        push_tar_entry(&mut evil4, "usr/bin/abslink", b'2', 0o777, "/etc/../passwd", b"");
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil4)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::SymlinkEscape { .. }));
 
         // 4. Writing through an existing symlink directory inside dest_root rejected.
@@ -1462,13 +1488,13 @@ mod tests {
         push_tar_entry(&mut evil5, "usr/real", b'5', 0o755, "", b"");
         push_tar_entry(&mut evil5, "usr/alias", b'2', 0o777, "real", b"");
         push_tar_entry(&mut evil5, "usr/alias/sneaky.txt", b'0', 0o644, "", b"data");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil5)), &dir_sym.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil5)), &dir_sym.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::SymlinkEscape { .. }));
 
         // 5. Out-of-root hardlink rejected.
         let mut evil6 = Vec::new();
         push_tar_entry(&mut evil6, "usr/bin/hl", b'1', 0o755, "../../etc/hosts", b"");
-        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil6)), &dir.0, false).unwrap_err();
+        let err = extract_tar_reader(&mut Cursor::new(finish_tar(evil6)), &dir.0, false, None).unwrap_err();
         assert!(matches!(err, TarError::PathTraversal(_)));
     }
 
@@ -1494,7 +1520,7 @@ mod tests {
         let long_path = format!("usr/share/{}/readme.txt", "a".repeat(110));
         push_tar_entry(&mut tar, &long_path, b'0', 0o644, "", b"hello-long");
 
-        let report = extract_tar_reader(&mut Cursor::new(finish_tar(tar)), &dir.0, true).unwrap();
+        let report = extract_tar_reader(&mut Cursor::new(finish_tar(tar)), &dir.0, true, None).unwrap();
         assert_eq!(report.preserved, 2);
         assert_eq!(report.files, 2);
         assert_eq!(report.symlinks, 1);
