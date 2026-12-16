@@ -11,6 +11,7 @@ use core::mem::{size_of, zeroed};
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::baseband::PdpAddress;
 use crate::bsd_sysctl::read_blob;
 use crate::commpage;
 use crate::darwin as d;
@@ -45,12 +46,6 @@ static ND6_FLAGS_LO: AtomicU32 = AtomicU32::new(ND6_IFF_PERFORMNUD);
 static ND6_FLAGS_WIFI: AtomicU32 = AtomicU32::new(ND6_IFF_PERFORMNUD);
 static ND6_FLAGS_CELL: AtomicU32 = AtomicU32::new(ND6_IFF_PERFORMNUD);
 static ND6_FLAGS_AWDL: AtomicU32 = AtomicU32::new(0);
-
-/// Guest-set cellular address override (`pdp_ip0`): the modem-provided IPv4 address/mask from the guest's own
-/// `SIOCAIFADDR`, honored because the host link (`rmnet_data*`, DOWN while Android's data stack is stopped in
-/// Takeover) can never supply it. 0 = none: the address comes from the host link only, as before.
-static CELL_ADDR_OVERRIDE: AtomicU32 = AtomicU32::new(0);
-static CELL_MASK_OVERRIDE: AtomicU32 = AtomicU32::new(0);
 
 const fn iow(group: u8, num: u32, len: usize) -> u32 {
     0x8000_0000 | (((len as u32) & 0x1fff) << 16) | ((group as u32) << 8) | num
@@ -581,49 +576,38 @@ fn net_interfaces() -> NetInterfaces {
     interface_snapshot(false)
 }
 
-/// Records the guest's modem-provided cellular address (`SIOCAIFADDR` on `pdp_ip0`). Returns whether it was stored.
-fn cell_override_set(addr: u32, mask: u32) -> bool {
-    if addr == 0 {
-        return false;
-    }
-    CELL_ADDR_OVERRIDE.store(addr, Ordering::Relaxed);
-    CELL_MASK_OVERRIDE.store(mask, Ordering::Relaxed);
-    true
-}
-
-fn cell_override_clear() {
-    CELL_ADDR_OVERRIDE.store(0, Ordering::Relaxed);
-    CELL_MASK_OVERRIDE.store(0, Ordering::Relaxed);
-}
-
-/// Parses a 64-byte Darwin `struct in_aliasreq` (`ifra_name[16]`, three 16-byte `sockaddr_in`) into the
-/// guest-set address/mask. AF_INET only; anything else is not an address we can use.
-fn parse_in_aliasreq(req: &[u8; 64]) -> Option<(u32, u32)> {
-    let inet = |sa: &[u8]| -> Option<u32> {
-        (sa.len() >= 8 && sa[1] == 2).then(|| u32::from_ne_bytes(sa[4..8].try_into().unwrap()))
+// Darwin puts the IPv4 sockaddr at offset 16 in both ifreq (delete) and in_aliasreq (add).
+// The latter carries the netmask after the destination address. Ignore other address families.
+fn pdp_update(cmd: u32, request: &[u8]) -> Option<(u32, Option<u32>)> {
+    let inet = |offset: usize| {
+        let sa = request.get(offset..offset + 16)?;
+        (sa[..2] == [16, 2]).then(|| u32::from_ne_bytes(sa[4..8].try_into().unwrap()))
     };
-    match (inet(&req[16..32]), inet(&req[48..64])) {
-        (Some(addr), Some(mask)) if addr != 0 => Some((addr, mask)),
+    let addr = inet(16)?;
+    if addr == 0 {
+        return None;
+    }
+    match cmd {
+        SIOCAIFADDR => Some((addr, Some(inet(48)?))),
+        SIOCDIFADDR => Some((addr, None)),
         _ => None,
     }
 }
 
-/// Prefers the guest-set cellular address over the host link state (see `CELL_ADDR_OVERRIDE`). The host link is
-/// DOWN with no address whenever Android's data stack is stopped, even with the modem's PDN up.
-fn apply_cell_override(out: &mut NetInterfaces, cell_found: &mut bool) {
-    let addr = CELL_ADDR_OVERRIDE.load(Ordering::Relaxed);
-    if addr == 0 {
-        return;
-    }
-    out.cell.addr = addr;
-    let mask = CELL_MASK_OVERRIDE.load(Ordering::Relaxed);
-    if mask != 0 {
-        out.cell.mask = mask;
-    }
-    if out.cell.linux_name[0] == 0 {
-        copy_linux_name(&mut out.cell.linux_name, b"rmnet_data7");
-    }
-    *cell_found = true;
+// Unit 0 is bound to mux 8. A host-selected rmnet or CLAT link can belong to a different SIM.
+// Construct the entire interface afresh to avoid inheriting that link's mask, MTU or gateway.
+const PDP_DEVICE: &[u8] = b"rmnet_data7";
+fn guest_pdp(addr: u32, mask: u32, primary_ip: u32, mtu: Option<u32>) -> NetIfInfo {
+    let mut info = NetIfInfo {
+        addr,
+        mask,
+        mtu: mtu.unwrap_or(1500),
+        mac: [0; 6],
+        has_default: primary_ip == addr,
+        ..NetIfInfo::default()
+    };
+    copy_linux_name(&mut info.linux_name, PDP_DEVICE);
+    info
 }
 
 // Only interface enumeration and address-specific ioctls need all aliases.
@@ -633,6 +617,7 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
     let dest = htonl(0xc0000201);
     let primary_ip = ipv4_source(dest);
     let hint = read_uplink_hint();
+    let pdp = crate::baseband::pdp_address();
 
     let mut primary_non_cell: Option<NetIfInfo> = None;
     let mut wifi_ipv6_ll: Option<([u8; 16], [u8; 16])> = None; // (linux_name, fe80:: addr)
@@ -729,6 +714,8 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
                         out.wifi = info;
                         wifi_found = true;
                     }
+                } else if pdp != PdpAddress::Host && is_cell_linux_name(name) {
+                    continue;
                 } else if is_cell_linux_name(name) && up {
                     let clat = name.starts_with(b"v4-");
                     let better = !cell_found || addr == primary_ip || (clat && !cell_is_clat);
@@ -760,8 +747,6 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
             libc::freeifaddrs(list);
         }
     }
-
-    apply_cell_override(&mut out, &mut cell_found);
 
     if let Some(awdl) = &mut out.awdl {
         awdl.ipv6_ll = awdl_ipv6_ll;
@@ -815,8 +800,11 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
         out.wifi_meta = hint.wifi_meta;
     }
 
-    // Fill gateway & default-route status for Cellular (pdp_ip0).
-    if cell_found {
+    // network-v4 and uplink.state describe host-owned addresses only.
+    if let PdpAddress::Guest { addr, mask } = pdp {
+        out.cell = guest_pdp(addr, mask, primary_ip, read_sysfs_mtu(PDP_DEVICE));
+        cell_found = true;
+    } else if cell_found {
         if let Some((mask, gw, has_def)) = read_network_v4_entry(out.cell.addr) {
             if mask != 0 {
                 out.cell.mask = mask;
@@ -2036,31 +2024,8 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             };
             true
         }
-        // The guest's modem-provided cellular address is honored (see CELL_ADDR_OVERRIDE): without it the
-        // guest stack could never see its own address while the host link is DOWN. Anything unparseable still
-        // acks, preserving the old behavior; teardown clears the override.
-        SIOCAIFADDR if cell => {
-            let len = ((cmd >> 16) & 0x1fff) as usize;
-            let mut request = [0u8; 64];
-            *out = if len <= request.len() && copy_in(request.as_mut_ptr().cast(), arg, len) {
-                if len >= 64 {
-                    if let Some((addr, mask)) = parse_in_aliasreq(&request) {
-                        cell_override_set(addr, mask);
-                    }
-                }
-                Sys::ok(0)
-            } else {
-                Sys::fail(d::EFAULT_)
-            };
-            true
-        }
-        SIOCDIFADDR if cell => {
-            cell_override_clear();
-            *out = Sys::ok(0);
-            true
-        }
-        // The host already owns protocol attachment, address assignment, ND6 flushes, and autoconfiguration.
-        // Acknowledge configd / IPConfiguration setup & teardown requests only for our known interfaces.
+        // Acknowledge host-owned setup and teardown. For the native S25 Ultra session only,
+        // retain the guest's own pdp_ip0 address even when the host link has no IPv4 address.
         SIOCSIFFLAGS
         | SIOCDIFADDR
         | SIOCAIFADDR
@@ -2084,6 +2049,11 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             let len = ((cmd >> 16) & 0x1fff) as usize;
             let mut request = [0u8; 288];
             *out = if len <= request.len() && copy_in(request.as_mut_ptr().cast(), arg, len) {
+                if cell && matches!(cmd, SIOCAIFADDR | SIOCDIFADDR) {
+                    if let Some((addr, mask)) = pdp_update(cmd, &request[..len]) {
+                        crate::baseband::update_pdp_address(addr, mask);
+                    }
+                }
                 Sys::ok(0)
             } else {
                 Sys::fail(d::EFAULT_)
@@ -2482,42 +2452,36 @@ mod tests {
     }
 
     #[test]
-    fn cellular_guest_address_override_beats_a_down_host_link() {
-        cell_override_clear();
-        let mut ifaces = NetInterfaces::default();
-        let mut found = false;
-        apply_cell_override(&mut ifaces, &mut found);
-        assert!(!found);
-        assert_eq!(ifaces.cell.addr, 0);
-
-        // A 64-byte in_aliasreq: name, AF_INET addr 10.42.0.5, dstaddr, mask 255.255.255.252.
+    fn cellular_guest_add_and_delete_use_the_requested_ipv4_address() {
+        let addr = htonl(0x0a2a0005);
+        let mask = htonl(0xfffffffc);
         let mut req = [0u8; 64];
-        req[..6].copy_from_slice(b"pdp_ip");
-        let mut sin = |off: usize, ip: [u8; 4]| {
-            req[off] = 16;
-            req[off + 1] = 2;
-            req[off + 4..off + 8].copy_from_slice(&ip);
-        };
-        sin(16, [10, 42, 0, 5]);
-        sin(48, [255, 255, 255, 252]);
-        let (addr, mask) = parse_in_aliasreq(&req).unwrap();
-        assert!(cell_override_set(addr, mask));
-        assert!(!cell_override_set(0, 0));
-
-        let mut ifaces = NetInterfaces::default();
-        let mut found = false;
-        apply_cell_override(&mut ifaces, &mut found);
-        assert!(found);
-        assert_eq!(ifaces.cell.addr, u32::from_ne_bytes([10, 42, 0, 5]));
-        assert_eq!(ifaces.cell.mask, u32::from_ne_bytes([255, 255, 255, 252]));
-        assert_eq!(ifaces.cell.cell_flags(), 0x8051);
-        assert_eq!(crate::global::cbuf(&ifaces.cell.linux_name).to_bytes(), b"rmnet_data7");
-
-        // A non-IPv4 family is not an address we can use; teardown clears the override.
+        req[..7].copy_from_slice(b"pdp_ip0");
+        put_sin(&mut req[16..], addr);
+        put_sin(&mut req[48..], mask);
+        assert_eq!(pdp_update(SIOCAIFADDR, &req), Some((addr, Some(mask))));
+        assert_eq!(pdp_update(SIOCAIFADDR, &req[..32]), None);
+        assert_eq!(pdp_update(SIOCDIFADDR, &req[..32]), Some((addr, None)));
         req[17] = 30;
-        assert!(parse_in_aliasreq(&req).is_none());
-        cell_override_clear();
-        assert_eq!(CELL_ADDR_OVERRIDE.load(Ordering::Relaxed), 0);
+        assert_eq!(pdp_update(SIOCDIFADDR, &req[..32]), None);
+        assert_eq!(pdp_update(SIOCAIFADDR, &req), None);
+        put_sin(&mut req[16..], 0);
+        assert_eq!(pdp_update(SIOCDIFADDR, &req[..32]), None);
+        assert_eq!(pdp_update(SIOCAIFADDR, &req), None);
+    }
+
+    #[test]
+    fn guest_pdp_unit_zero_has_its_own_link_and_no_foreign_route() {
+        let addr = htonl(0x0a2a0005);
+        let mask = htonl(0xfffffffc);
+        let info = guest_pdp(addr, mask, htonl(0x0a000001), None);
+        assert_eq!(crate::global::cbuf(&info.linux_name).to_bytes(), b"rmnet_data7");
+        assert_eq!((info.addr, info.mask, info.gateway, info.mtu), (addr, mask, 0, 1500));
+        assert_eq!(info.cell_flags(), 0x8051);
+        assert!(!info.has_default);
+        let primary = guest_pdp(addr, mask, addr, Some(1420));
+        assert!(primary.has_default);
+        assert_eq!(primary.mtu, 1420);
     }
 
     #[test]
