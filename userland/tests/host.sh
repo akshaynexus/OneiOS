@@ -50,6 +50,11 @@ for name in oneios-init oneios-bootstat oneios-seed oneios-thermal; do
   # shellcheck disable=SC2086
   $CC $FLAGS "$HELPERS/$name.c" -o "$B/$name" || { echo "FAIL   cc $name.c"; exit 1; }
 done
+# oneios-init with a jetsam overlay header, as `oneios-tool build helpers` makes it from daemons.toml
+printf 'static const char oneios_jetsam_overlay[] = "<plist>floors</plist>\\n";\n' > "$B/overlay.h"
+# shellcheck disable=SC2086
+$CC $FLAGS -DONEIOS_JETSAM_OVERLAY=1 -include "$B/overlay.h" "$HELPERS/oneios-init.c" -o "$B/oneios-init-jetsam" \
+  || { echo "FAIL   cc oneios-init.c (jetsam overlay)"; exit 1; }
 
 # wait_for SECONDS COMMAND...: until COMMAND succeeds (every 0.05 s)
 wait_for() {
@@ -279,6 +284,34 @@ bootstat() {
   stages=$(printf '%s\n' "$out" | awk '{ split($2, a, "="); s = a[2]; for (i = 4; i <= NF; i++) s = s " " $i; printf "%s%s", (NR > 1 ? "," : ""), s }')
   echo "$stages|$(awk '{ print $1; exit }' "$R/state/boot")"
 }
+test_jetsam_overlay() {
+  fresh
+  J=$R/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties/com.apple.jetsamproperties.cryptex.plist
+  init_from "$B/oneios-init-jetsam"
+  wrote() { [ -f "$J" ]; }
+  wait_for 5 wrote && ok "init: the jetsam overlay is written" || bad "init: the jetsam overlay is written" "$(logof oneios-init)"
+  stop "$IP"
+  eq "init: the overlay holds the generated floors" "$(cat "$J")" "<plist>floors</plist>"
+  has "init: it says the overlay was written" "$(logof oneios-init)" "jetsam overlay: written"
+  init_from "$B/oneios-init-jetsam"
+  said() { logof oneios-init | grep -q "jetsam overlay: current"; }
+  wait_for 5 said && ok "init: an unchanged overlay is not written again" || bad "init: an unchanged overlay" "$(logof oneios-init)"
+  stop "$IP"
+  printf old > "$J"
+  init_from "$B/oneios-init-jetsam"
+  fixed() { [ "$(cat "$J")" = "<plist>floors</plist>" ]; }
+  wait_for 5 fixed && ok "init: a stale overlay is replaced" || bad "init: a stale overlay is replaced" "$(cat "$J")"
+  stop "$IP"
+  fresh
+  mkdir -p "$T/elsewhere" "$R/preboot/Cryptexes/Supplemental/System"
+  ln -s "$T/elsewhere" "$R/preboot/Cryptexes/Supplemental/System/Library"
+  init_from "$B/oneios-init-jetsam"
+  refused() { logof oneios-init | grep -q "a symlink is refused"; }
+  wait_for 5 refused && ok "init: a symlinked overlay directory is refused" || bad "init: a symlinked directory" "$(logof oneios-init)"
+  stop "$IP"
+  eq "init: nothing is written through the symlink" "$(ls -A "$T/elsewhere")" ""
+}
+
 test_bootstat() {
   fresh
   eq "bootstat: nothing up" "$(bootstat)" "bootstat-up|bootstat-up"
@@ -453,7 +486,7 @@ test_seed_damaged() {
   eq "seed: an archive of zeros is refused" "$UC" 1
 }
 
-for t in test_run_once_or_kept_alive test_long_running_stopped_and_hup test_bootstrap_port test_ignored_service_files \
+for t in test_run_once_or_kept_alive test_jetsam_overlay test_long_running_stopped_and_hup test_bootstrap_port test_ignored_service_files \
          test_missing_program test_service_addon_layout test_service_addon_bootstraps_missing_manager \
          test_service_addon_preserves_existing_manager_and_binaries test_bootstat test_thermal test_seed_unpacks \
          test_seed_xattrs test_seed_refuses test_seed_damaged; do

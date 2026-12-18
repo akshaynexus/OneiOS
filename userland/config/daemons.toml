@@ -242,3 +242,10 @@ kinds = ["Daemon", "XPCService"]
 active_soft_mb = 128
 inactive_hard_mb = 128
 source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): com.apple.MapKit.SnapshotService was killed by memorystatus per-process-limit at 15959-16799 KB (type:daemon, JETSAM_REASON_MEMORY_PERPROCESSLIMIT) under Metal/RenderBox snapshot load"
+
+[[jetsam]]
+label = "com.apple.cameracaptured"
+kinds = ["Daemon"]
+active_soft_mb = 2048
+inactive_hard_mb = 400
+source = "phone 24A446 ioslog (2026-12-12, S24 Ultra): cameracaptured's ShaderPreloader compiles its Metal shaders through NativeAdrenoMetal + Turnip and reached 183306 KB, over its stock InactiveHard 150 MB (memorystatus per-process-limit, JETSAM_REASON_MEMORY_PERPROCESSLIMIT); launchd relaunched it at once ('inefficient') and every instance was killed again 22-27 s later, at 110-130% of a guest CPU each, for minutes. active_soft_mb 2048 is meant to stay above the stock active limit (not read from this root)"

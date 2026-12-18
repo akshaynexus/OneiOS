@@ -46,6 +46,7 @@ fn scenario(name: &str, body: fn()) {
         name,
         "classes"
             | "shown_surfaces"
+            | "shown_surfaces_while_fences_retire_inline"
             | "teardown_destroys_drawctxts_before_unbind"
             | "submit_fence_error_rolls_back_pending"
             | "lowest_clears_vcpu_boost_and_queue_reuse"
@@ -599,6 +600,63 @@ fn shown_surfaces() {
             r.gpu.unref(res);
         }
         for i in 1..=4 {
+            r.gpu.ctx_destroy(i);
+        }
+    });
+}
+
+/// note_pages never holds `ST` across a renderer call: a fence on ring 0 retires inside `submit_fence`, under the
+/// renderer's lock, and its retire takes `ST`. One thread retires the render server's fences that way while this one
+/// makes blobs of a widget and of the render server over the same guest pages (each a note_pages that checks the
+/// widget's blob in the renderer). With `ST` held across that check the two threads waited for each other for ever.
+#[test]
+fn shown_surfaces_while_fences_retire_inline() {
+    scenario("shown_surfaces_while_fences_retire_inline", || {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        let r = renderer(kgsl::A750);
+        let render = r.context_named(1, 1, "xnu:backboardd").unwrap();
+        let widget = r.context_named(2, 2, "xnu:WidgetRenderer_Default").unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        // A stuck child is a failed scenario, not a hung test run.
+        std::thread::spawn(move || {
+            if done_rx.recv_timeout(std::time::Duration::from_secs(60)).is_err() {
+                println!("shown_surfaces_while_fences_retire_inline: no progress in 60 s (a lock-order deadlock)");
+                // SAFETY: the end of this child process.
+                unsafe { libc::_exit(102) }
+            }
+        });
+        let stop = AtomicBool::new(false);
+        let gpu: &dyn Gpu3d = &*r.gpu;
+        let surface = pages(4 << 20, 0x8000);
+        let retired = std::thread::scope(|scope| {
+            let fences = scope.spawn(|| {
+                let mut fence = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    fence += 1;
+                    gpu.submit_fence(1, 0, fence).unwrap();
+                }
+                fence
+            });
+            let mut blob = 1u32;
+            for i in 0..400u32 {
+                let (wres, rres) = (100 + 2 * i, 101 + 2 * i);
+                assert_eq!(r.guest_buffer(&widget, wres, blob, widget.slice + (16 << 20), 0x8000, &surface), Ok(()));
+                assert_eq!(
+                    r.guest_buffer(&render, rres, blob + 1, render.slice + (16 << 20), 0x8000, &surface),
+                    Ok(())
+                );
+                blob += 2;
+                r.gpu.unref(rres);
+                r.gpu.unref(wres);
+            }
+            stop.store(true, Ordering::Relaxed);
+            fences.join().unwrap()
+        });
+        let _ = done_tx.send(());
+        assert!(retired > 0);
+        assert!(last_context().contains("the render server reads its surfaces"), "{}", last_context());
+        for i in 1..=2 {
             r.gpu.ctx_destroy(i);
         }
     });

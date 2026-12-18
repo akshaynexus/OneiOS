@@ -14,8 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How long a frame waits for the send buffer before it is dropped (the receive side's ring wait for a data frame:
-/// devices::virtio_net::DATA_WAIT_MS).
+/// How long a frame waits for the send buffer before it is dropped.
 pub const WAIT_MS: u64 = 20;
 /// The frames that wait at most; one more is dropped at once (`dropped with 256 waiting`).
 pub const HELD_MAX: usize = 256;

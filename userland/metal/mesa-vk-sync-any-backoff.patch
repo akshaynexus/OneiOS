@@ -1,0 +1,46 @@
+OneiOS (perf/s24-session-headroom, 2026-12-12): Mesa's generic ANY wait sleeps between polls instead of spinning.
+
+metal2vulkan-rt's completion thread (complete::run) waits for ANY of two or more timeline semaphores (the GPU progress
+timeline, watched shared events, and its own CPU-signalled wake) with a 100 ms timeout while GPU work is in flight.
+Turnip's timelines are Mesa's emulated vk_sync_timeline, which has no wait_many, so __vk_sync_wait_many takes its
+"nothing better we can do than spin" branch: every semaphore is checked with a zero timeout in a loop with no sleep.
+On the Darwin KMD each check of a pending point is an IOKit WaitFence call (a mach_msg2 trap into the hosted kernel,
+about 11 us), so every Metal process (backboardd, SpringBoard, WebKit) held a vCPU at 100% for as long as any of its
+GPU work was in flight. On the S24 Ultra (2026-12-12) backboardd made 253,500 mach_msg2 calls per 30 s and the vCPUs
+waited 21-41% of their time for a host CPU.
+
+After a full pass finds nothing ready, the loop now sleeps 50 us, doubling up to 500 us, until a semaphore is ready or
+the deadline passes. Completion is seen at most 0.5 ms late (the 120 Hz frame is 8.3 ms); the deadline is never
+overshot by more than one sleep. Turnip's own vk_darwin_sync_wait_many already polls with usleep(200).
+
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -411,8 +411,11 @@
+                                             wait_flags, abs_timeout_ns);
+    } else if (wait_flags & VK_SYNC_WAIT_ANY) {
+       /* If we have multiple syncs and they don't support wait_any or they're
+-       * not all the same type, there's nothing better we can do than spin.
++       * not all the same type, there's nothing better we can do than poll.
++       * OneiOS: sleep between passes (50 us doubling to 500 us) instead of
++       * spinning: on a hosted kernel each zero-timeout check is a trap.
+        */
++      int64_t backoff_us = 50;
+       do {
+          for (uint32_t i = 0; i < wait_count; i++) {
+             VkResult result = __vk_sync_wait(device, waits[i].sync,
+@@ -422,6 +425,14 @@
+             if (result != VK_TIMEOUT)
+                return result;
+          }
++         if (abs_timeout_ns == 0)
++            break;
++         uint64_t now = os_time_get_nano();
++         if (now >= abs_timeout_ns)
++            break;
++         int64_t left_us = (int64_t)((abs_timeout_ns - now) / 1000);
++         os_time_sleep(MIN2(backoff_us, MAX2(left_us, 1)));
++         backoff_us = MIN2(backoff_us * 2, 500);
+       } while (os_time_get_nano() < abs_timeout_ns);
+ 
+       return VK_TIMEOUT;

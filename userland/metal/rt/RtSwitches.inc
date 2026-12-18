@@ -226,6 +226,18 @@ __attribute__((constructor)) static void rtSwitches() {
         setenv("METAL2VULKAN_IDLE_MAX_MIB", "4", 0);
         setenv("TU_DARWIN_BO_CACHE_MB", "4", 0);
         setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "2", 0);
+    } else if (name && !strcmp(name, "cameracaptured")) {
+        // cameracaptured's ShaderPreloader compiles its pipelines at launch under a stock InactiveHard 150 MB limit:
+        // on 2026-12-12 (S24 Ultra 24A446) it reached 183 MB with 35-47 MiB of GPU blobs, was jetsam-killed every
+        // 22-27 s and relaunched at once by launchd (110-130% of a guest CPU each, for minutes). Same budget as
+        // iconservicesagent: 2 MiB blocks, fast reserve/surplus eviction, a 4 MiB idle cap and a 4+2 MiB Turnip BO
+        // cache (the default 16+8 MiB cache alone held up to 24 MiB of freed BOs).
+        if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "2", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "300", 0);
+        setenv("METAL2VULKAN_IDLE_MS", "100", 0);
+        setenv("METAL2VULKAN_IDLE_MAX_MIB", "4", 0);
+        setenv("TU_DARWIN_BO_CACHE_MB", "4", 0);
+        setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "2", 0);
     } else if (name && !strncmp(name, "WidgetRenderer", 14)) {
         // WidgetRenderer extensions re-render live widgets across Home Screen swipes: 4 MiB blocks, 5 s
         // reserve/surplus idle age, and a 16 MiB idle cap avoid 250 ms udmabuf churn during animations without

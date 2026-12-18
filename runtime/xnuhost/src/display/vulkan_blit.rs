@@ -71,18 +71,26 @@ impl Blit {
                 .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
                 .map_err(|e| format!("Vulkan instance: {e}"))?;
             let parts = (|| {
+                // Why each device was passed over: the startup error names the failed requirement per device.
+                let mut skipped: Vec<String> = Vec::new();
                 for phys in instance.enumerate_physical_devices().map_err(|e| format!("Vulkan devices: {e}"))? {
-                    if instance.get_physical_device_properties(phys).vendor_id != 0x5143 {
+                    let props = instance.get_physical_device_properties(phys);
+                    let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+                    if props.vendor_id != 0x5143 {
+                        skipped.push(format!("{name}: vendor {:#x} is not Qualcomm", props.vendor_id));
                         continue;
                     }
                     let exts = instance
                         .enumerate_device_extension_properties(phys)
                         .map_err(|e| format!("Vulkan extensions: {e}"))?;
                     let names = [ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME];
-                    if !names
+                    let missing: Vec<_> = names
                         .iter()
-                        .all(|name| exts.iter().any(|ext| CStr::from_ptr(ext.extension_name.as_ptr()) == *name))
-                    {
+                        .filter(|name| !exts.iter().any(|ext| CStr::from_ptr(ext.extension_name.as_ptr()) == **name))
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .collect();
+                    if !missing.is_empty() {
+                        skipped.push(format!("{name}: missing {}", missing.join(", ")));
                         continue;
                     }
                     // Use a graphics-capable transfer queue: implementations may restrict external transfers on dedicated queues.
@@ -91,6 +99,7 @@ impl Blit {
                         .iter()
                         .position(|q| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
                     else {
+                        skipped.push(format!("{name}: no graphics queue family"));
                         continue;
                     };
                     let request = vk::PhysicalDeviceExternalBufferInfo::default()
@@ -103,6 +112,10 @@ impl Blit {
                         .external_memory_features
                         .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
                     {
+                        skipped.push(format!(
+                            "{name}: DMA-BUF transfer buffers not importable (features {:?})",
+                            caps.external_memory_properties.external_memory_features
+                        ));
                         continue;
                     }
                     let family = family as u32;
@@ -151,7 +164,10 @@ impl Blit {
                     let queue = dev.get_device_queue(family, 0);
                     return Ok((phys, dev, queue, family, pool, cmd, done));
                 }
-                Err("no Qualcomm Vulkan device supports DMA-BUF transfer buffers".to_owned())
+                Err(format!(
+                    "no Qualcomm Vulkan device supports DMA-BUF transfer buffers ({})",
+                    if skipped.is_empty() { "no Vulkan devices".to_owned() } else { skipped.join("; ") }
+                ))
             })();
             let (phys, dev, queue, family, pool, cmd, done) = match parts {
                 Ok(parts) => parts,

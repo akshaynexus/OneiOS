@@ -115,6 +115,9 @@ pub const MESA_PATCHES: &[&str] = &[
     // (gpu-rings=2) the graphics family has one more queue, a second submit queue one priority above the first (its
     // own fence ring); off by default, nothing asks for it yet (zm162: the Camera's preview behind a photograph).
     "turnip-darwin-fast-queue.patch",
+    // userland/metal/mesa-vk-sync-any-backoff.patch: Mesa's generic ANY wait over several timelines sleeps (50 us
+    // doubling to 500 us) between passes instead of spinning zero-timeout IOKit fence checks.
+    "mesa-vk-sync-any-backoff.patch",
 ];
 
 /// `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]`: what build.sh's `stage` changes in the staged copy ROOT. With `rt`, the
