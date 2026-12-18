@@ -1,0 +1,142 @@
+diff --git a/graphics/arcturus/include/arcturus-engine/render.hpp b/graphics/arcturus/include/arcturus-engine/render.hpp
+index 91782fb..e6b658b 100644
+--- a/graphics/arcturus/include/arcturus-engine/render.hpp
++++ b/graphics/arcturus/include/arcturus-engine/render.hpp
+@@ -583,6 +583,9 @@ uint32_t gmemNeeds(const Program& program, const RenderPass& pass);
+ // (gmemPlan picks the width; a fetch's descriptor holds it), as tall as every attachment's room holds. A pass whose draws touch a corner of the screen is drawn in the
+ // tiles over that corner, and loads and stores no more. False when no bin fits (the plan unchanged).
+ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]);
++// Geometry only: selecting FD750 here does not enable A7xx register emission.
++enum class TileProfile { kA635, kA750 };
++bool gmemTiles(GmemPlan* plan, const uint32_t area[4], TileProfile profile);
+ // PLAN's GMEM given to the attachments in TOUCHED alone (a mask: the draws write or read them, or the tiles clear them):
+ // each takes the shares of the untouched ones after it up to the next touched one's base, and an untouched one has no
+ // bin (bpp 0), so gmemTiles fits taller bins. The bases stay where the draws were encoded with them. False when it
+diff --git a/graphics/arcturus/src/render.cpp b/graphics/arcturus/src/render.cpp
+index b4d2383..4a94363 100644
+--- a/graphics/arcturus/src/render.cpp
++++ b/graphics/arcturus/src/render.cpp
+@@ -2444,59 +2444,68 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
+ }
+ 
+ // the rows a bin BINW wide holds in every attachment's room, a multiple of kTileAlignH (below it: none fits)
+-static uint32_t binRows(const GmemPlan& p, uint32_t binW) {
+-    uint32_t fit = kTileMaxH;
++static uint32_t binRows(const GmemPlan& p, uint32_t binW, uint32_t alignH, uint32_t maxH) {
++    uint32_t fit = maxH / alignH * alignH;
+     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+-        if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) fit = std::min(fit, p.room[i] / (binW * p.bpp[i]) / kTileAlignH * kTileAlignH);
++        if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) fit = std::min(fit, p.room[i] / (binW * p.bpp[i]) / alignH * alignH);
+     }
+-    if (p.depthBpp != 0) fit = std::min(fit, p.depthRoom / (binW * p.depthBpp) / kTileAlignH * kTileAlignH);
+-    if (p.stencilBpp != 0) fit = std::min(fit, p.stencilRoom / (binW * p.stencilBpp) / kTileAlignH * kTileAlignH);
++    if (p.depthBpp != 0) fit = std::min(fit, p.depthRoom / (binW * p.depthBpp) / alignH * alignH);
++    if (p.stencilBpp != 0) fit = std::min(fit, p.stencilRoom / (binW * p.stencilBpp) / alignH * alignH);
+     return fit;
+ }
+ 
+ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
++    return gmemTiles(plan, area, TileProfile::kA635);
++}
++
++bool gmemTiles(GmemPlan* plan, const uint32_t area[4], TileProfile profile) {
++    // Mesa freedreno_devices.py, FD750 (0x43051400/01): width is not a power of two.
++    const bool a750 = profile == TileProfile::kA750;
++    const uint32_t alignW = a750 ? 96 : kTileAlignW, alignH = a750 ? 32 : kTileAlignH;
++    const uint32_t maxW = a750 ? 2016 : kTileMaxW, maxH = a750 ? 2032 : kTileMaxH;
+     GmemPlan p = *plan;
+-    p.x0 = area[0] & ~(kTileAlignW - 1);
+-    p.y0 = area[1] & ~(kTileAlignH - 1);
++    p.x0 = area[0] / alignW * alignW;
++    p.y0 = area[1] / alignH * alignH;
+     const uint32_t w = area[2] + 1 - p.x0, h = area[3] + 1 - p.y0;
+     // The bin width is fixed once a plan has one: a framebuffer fetch's descriptor holds it as its pitch (encodeInPass,
+     // written before the area was known), and a tile laid out narrower read through it as sheared rows (the screen in
+     // stripes over two tile columns). Only the grid's corner, the columns, the rows and the bin height follow the area.
+     if (p.binW == 0) {
+-        p.cols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
+-        p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
+-        const uint32_t stripRows = binRows(p, p.binW);
+-        // (square: of the bins GMEM holds -- each height a multiple of kTileAlignH with the widest bin that fits it, a
+-        // multiple of kTileAlignW -- the one closest to as tall as wide, as long as they stay within a quarter more than
++        p.cols = divUp(alignUp(w, alignW), maxW);
++        p.binW = alignUp(divUp(w, p.cols), alignW);
++        const uint32_t stripRows = binRows(p, p.binW, alignH, maxH);
++        // (square: of the bins GMEM holds -- each height a multiple of alignH with the widest bin that fits it, a
++        // multiple of alignW -- the one closest to as tall as wide, as long as they stay within a quarter more than
+         // the strips', then the columns balanced. Adding columns to the strips instead lost a bin's area to the rows'
+         // alignment: Maps' 832 x 16 went to 416 x 32 and stopped there)
+-        const uint32_t most = stripRows >= kTileAlignH ? p.cols * divUp(h, stripRows) * 5 / 4 : 0;
++        const uint32_t most = stripRows >= alignH ? p.cols * divUp(h, stripRows) * 5 / 4 : 0;
+         uint32_t bestW = 0;
+         double bestSkew = 0;
+-        for (uint32_t bh = kTileAlignH; p.square && most != 0 && bh <= std::min(kTileMaxH, alignUp(h, kTileAlignH)); bh += kTileAlignH) {
+-            uint32_t bw = std::min(kTileMaxW, alignUp(w, kTileAlignW));
++        for (uint32_t bh = alignH; p.square && most != 0 && bh <= std::min(maxH, alignUp(h, alignH)); bh += alignH) {
++            uint32_t bw = std::min(maxW, alignUp(w, alignW));
+             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                 if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) bw = std::min(bw, p.room[i] / (bh * p.bpp[i]));
+             }
+             if (p.depthBpp != 0) bw = std::min(bw, p.depthRoom / (bh * p.depthBpp));
+             if (p.stencilBpp != 0) bw = std::min(bw, p.stencilRoom / (bh * p.stencilBpp));
+-            bw = bw / kTileAlignW * kTileAlignW;
+-            if (bw < kTileAlignW) break;
++            bw = bw / alignW * alignW;
++            if (bw < alignW) break;
+             if (divUp(w, bw) * divUp(h, bh) > most) continue;
+             const double skew = std::fabs(std::log(double(bw) / double(bh)));
+             if (bestW == 0 || skew < bestSkew) bestW = bw, bestSkew = skew;
+         }
+         if (bestW != 0) {
+             p.cols = divUp(w, bestW);
+-            p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
++            p.binW = alignUp(divUp(w, p.cols), alignW);
+         }
+     } else {
++        if (a750 && (p.binW > maxW || p.binW % alignW != 0)) return false;
+         p.cols = divUp(w, p.binW);
+     }
+-    const uint32_t fit = binRows(p, p.binW);
+-    if (fit < kTileAlignH) return false;
++    const uint32_t fit = binRows(p, p.binW, alignH, maxH);
++    if (fit < alignH) return false;
+     p.rows = divUp(h, fit);
+-    p.binH = alignUp(divUp(h, p.rows), kTileAlignH);
++    p.binH = alignUp(divUp(h, p.rows), alignH);
+     for (uint32_t k = 0; k < 4; k++) p.area[k] = area[k];
+     *plan = p;
+     return true;
+diff --git a/graphics/arcturus/validation/render_test.cpp b/graphics/arcturus/validation/render_test.cpp
+index 8e80c3f..27c4c04 100644
+--- a/graphics/arcturus/validation/render_test.cpp
++++ b/graphics/arcturus/validation/render_test.cpp
+@@ -7264,3 +7264,29 @@ TEST(a_load_of_what_a_pass_in_tiles_left_undefined_loads_nothing) {
+         CHECK_EQ(r.fake->stats().faults, 0u);
+     }
+ }
++
++// FD750 bins are constrained by a 96-pixel grid, not a power-of-two bit mask.
++TEST(gmem_fd750_grid_covers_a_non_aligned_damage_rectangle) {
++    render::GmemPlan p;
++    p.bpp[0] = 4;
++    p.room[0] = 512 * 1024;
++    const uint32_t area[] = {158, 53, 1439, 3119};
++    CHECK(render::gmemTiles(&p, area, render::TileProfile::kA750));
++    CHECK_EQ(p.x0, 96u);
++    CHECK_EQ(p.y0, 32u);
++    CHECK_EQ(p.binW % 96, 0u);
++    CHECK_EQ(p.binH % 32, 0u);
++    CHECK(p.x0 + p.cols * p.binW > area[2] && p.y0 + p.rows * p.binH > area[3]);
++    CHECK(p.binW * p.binH * p.bpp[0] <= p.room[0]);
++}
++
++TEST(gmem_fd750_aligned_height_never_exceeds_its_tile_limit) {
++    render::GmemPlan p;
++    p.bpp[0] = 4;
++    p.room[0] = 4 * 1024 * 1024;
++    const uint32_t area[] = {0, 0, 95, 2031};
++    CHECK(render::gmemTiles(&p, area, render::TileProfile::kA750));
++    CHECK_EQ(p.rows, 2u);
++    CHECK(p.binH <= 2032u);
++    CHECK(p.rows * p.binH > area[3]);
++}
