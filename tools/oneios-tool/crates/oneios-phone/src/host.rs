@@ -345,8 +345,8 @@ pub const TABLE: &[HostDevice] = &[
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=640",
+            "thermal-cap-dwell-ms=30000",
             "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
@@ -527,6 +527,23 @@ pub const TABLE: &[HostDevice] = &[
             "ram-session-reserve=2048M",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
+    // Google Pixel 6 Pro (raven, Tensor gs101, Mali-G78). [F] read on the phone 2026-12-17. The OneOS app matches a row by model and SoC.
+    // Other Tensor phones may report ro.soc.model=Tensor too. Hosted 2D until a boot proves more.
+    HostDevice {
+        name: "pixel-6-pro",
+        label: "Pixel 6 Pro (raven, gs101)",
+        models: &["Pixel 6 Pro"],
+        devices: &["raven"],
+        socs: &["Tensor"],
+        platforms: &[],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=1440x3120@120",
+        ],
+        env: &[],
         takeover: false,
     },
 ];
