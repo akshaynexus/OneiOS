@@ -55,6 +55,9 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 * `FSEVENTS_GET_CURRENT_ID` [#3010](https://github.com/tiann/iDroid/commit/79847e1) and `mach_port_peek` [#3616](https://github.com/tiann/iDroid/commit/0b5933a).
 * Exception ports are kept, swapped and inherited [#3314](https://github.com/tiann/iDroid/commit/4678265). Exceptions still become signals.
 * The initial stack's strings are in XNU's order [#3657](https://github.com/tiann/iDroid/commit/e663a26).
+* `mach_vm_remap_new` with the protections the caller asks for
+  [#3374](https://github.com/tiann/iDroid/commit/1f53050). Its allocator half, the search inside one range, is already
+  in the Rust port.
 
 ### Performance and races
 

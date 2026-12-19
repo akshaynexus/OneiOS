@@ -3143,7 +3143,7 @@ fn share_range(start: u64, len: u64, dst: u64, first_mi: Option<&MapInfo>) -> bo
 }
 
 /// The same pages as [start, start + len), one mapping `mi`, at a host address.
-fn share_staged(start: u64, len: u64, mi: &MapInfo) -> vm::Prepared {
+fn share_staged(start: u64, len: u64, mi: &MapInfo, prot: c_int) -> vm::Prepared {
     // SAFETY: a reservation that share_range maps over, unmapped again where it fails.
     unsafe {
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
@@ -3155,13 +3155,54 @@ fn share_staged(start: u64, len: u64, mi: &MapInfo) -> vm::Prepared {
             libc::munmap(p, len as usize);
             return Err(kKernInvalidAddress);
         }
+        if mprotect(p as u64, len, prot) != 0 {
+            libc::munmap(p, len as usize);
+            return Err(kKernProtectionFailure);
+        }
         Ok(p)
+    }
+}
+
+/// What mach_vm_remap_new asks of its source: it is all there, and may be read for a copy, or used as the new mapping
+/// will be. The protections are the caller's, now and at most.
+fn check_remap(start: u64, len: u64, copy: bool, (cur, max): (c_int, c_int)) -> c_int {
+    if (cur | max) & !7 != 0 || cur & !max != 0 {
+        return 4;
+    }
+    if max & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC {
+        return kKernProtectionFailure;
+    }
+    let (end, mut at, mut kr) = (start + len, start, 0);
+    visit_maps(start, |lo, hi, _, host_prot, _, _| {
+        if lo > at {
+            return false;
+        }
+        let to = hi.min(end);
+        while at < to && kr == 0 {
+            // Free guest memory is mapped without access by the host's reservation.
+            if host_prot == PROT_NONE && vm::is_free(at, vm::kPage) {
+                kr = kKernInvalidAddress;
+                break;
+            }
+            let has = logical_prot(at, host_prot);
+            if if copy { has & PROT_READ == 0 } else { has & cur != cur } {
+                kr = kKernProtectionFailure;
+            }
+            // With no write-protected snapshot here the host's protection is the whole mapping's.
+            at = if host_prot != PROT_NONE && g_cow_count.load(Ordering::Relaxed) == 0 { to } else { at + vm::kPage };
+        }
+        kr == 0 && at < end
+    });
+    if kr == 0 && at < end {
+        kKernInvalidAddress
+    } else {
+        kr
     }
 }
 
 /// mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
 /// ranges map the same file; others are copied). A copy does not follow later writes, and a fixed destination may
-/// overlap the source. Returns a kern_return_t.
+/// overlap the source. `want` is mach_vm_remap_new's protections, now and at most. Returns a kern_return_t.
 #[allow(clippy::too_many_arguments)]
 pub fn remap(
     addr_io: &mut u64,
@@ -3170,14 +3211,24 @@ pub fn remap(
     flags: u32,
     src: u64,
     copy: bool,
+    want: Option<(c_int, c_int)>,
     cur: &mut c_int,
     max: &mut c_int,
 ) -> c_int {
     let off_in_page = src & (vm::kPage - 1);
     let start = vm::round_down(src);
-    let len = vm::round_up(size + off_in_page);
+    if size == 0 {
+        return 4;
+    }
+    let Some(len) = size.checked_add(off_in_page + vm::kPage - 1).map(vm::round_down) else { return 1 };
     if !vm::range_in_guest(start, len) {
         return 1;
+    }
+    if let Some(want) = want {
+        let kr = check_remap(start, len, copy, want);
+        if kr != 0 {
+            return kr;
+        }
     }
     // Unprotect CoW src before shared remap so share_range sees the real private/shared state,
     // and preserve logical guest protection for both copy and shared paths.
@@ -3189,6 +3240,8 @@ pub fn remap(
         return 1;
     }
     mi.prot = logical_prot(start, mi.prot);
+    let dst_prot = want.map_or(mi.prot, |(cur, _)| cur);
+    let dst_max = want.map_or(7, |(_, max)| max);
     let mut addr = *addr_io;
     let flags = flags & !vm::VM_FLAGS_PURGABLE;
     let whole = start + len <= mi.hi;
@@ -3201,24 +3254,24 @@ pub fn remap(
         // The source is read or given its second address before an overwrite can unmap any of it.
         let mut source = || {
             if copy {
-                return stage(len, mi.prot, |to| stage_source(to, start, len));
+                return stage(len, dst_prot, |to| stage_source(to, start, len));
             }
             // mremap moves one mapping at a time.
             if !whole {
                 return Err(kKernInvalidAddress);
             }
-            share_staged(start, len, &mi)
+            share_staged(start, len, &mi, dst_prot)
         };
-        let kr = vm::map_prepared(&mut addr, len, mask, flags, mi.prot, &mut source);
+        let kr = vm::map_prepared(&mut addr, len, mask, flags, dst_prot, &mut source);
         if kr != 0 {
             return kr;
         }
-        if mi.prot & PROT_EXEC != 0 {
+        if dst_prot & PROT_EXEC != 0 {
             vm::clear_cache(addr, addr + len);
         }
         *addr_io = addr + off_in_page;
-        *cur = mi.prot;
-        *max = 7;
+        *cur = dst_prot;
+        *max = dst_max;
         return 0;
     }
     let kr = vm::map_anon(&mut addr, len, mask, flags, PROT_NONE);
@@ -3228,6 +3281,10 @@ pub fn remap(
     let mut done = false;
     let shared = !copy && share_range(start, len, addr, Some(&mi));
     if shared {
+        if want.is_some() && mprotect(addr, len, dst_prot) != 0 {
+            vm::release(addr, len);
+            return kKernProtectionFailure;
+        }
         done = true;
     } else if whole && mi.path[0] == b'/' {
         // File-backed (shared cache, a memory entry): map the same file pages, shared for a
@@ -3236,7 +3293,7 @@ pub fn remap(
         unsafe {
             let fd = libc::open(
                 cstr(&mi.path),
-                if (mi.prot & PROT_WRITE) != 0 && mi.shared {
+                if (dst_prot & PROT_WRITE) != 0 && mi.shared {
                     libc::O_RDWR | libc::O_CLOEXEC
                 } else {
                     libc::O_RDONLY | libc::O_CLOEXEC
@@ -3244,10 +3301,9 @@ pub fn remap(
             );
             if fd >= 0 {
                 let mf = (if mi.shared && !copy { libc::MAP_SHARED } else { libc::MAP_PRIVATE }) | libc::MAP_FIXED;
-                let mut prot = mi.prot;
-                if !mi.shared {
-                    prot |= mi.prot & PROT_WRITE;
-                }
+                // Private writable data may differ from the file: copy the current bytes.
+                let rewrite = !mi.shared && (mi.prot & PROT_WRITE) != 0;
+                let prot = dst_prot | if rewrite { PROT_WRITE } else { 0 };
                 let r = libc::mmap(
                     addr as *mut c_void,
                     len as usize,
@@ -3258,9 +3314,9 @@ pub fn remap(
                 );
                 libc::close(fd);
                 done = r != libc::MAP_FAILED;
-                // Private writable data may differ from the file: copy the current bytes.
-                if done && !mi.shared && (mi.prot & PROT_WRITE) != 0 {
+                if done && rewrite {
                     safe_copy_from_guest(addr as *mut c_void, start, len, -1);
+                    done = prot == dst_prot || mprotect(addr, len, dst_prot) == 0;
                 }
             }
         }
@@ -3271,22 +3327,26 @@ pub fn remap(
             ilog!(kMissing, "mach_vm_remap %#llx: shared remap of anonymous memory done as a copy", src as c_ulonglong);
         }
         // SAFETY: anonymous memory over the range just reserved.
-        unsafe {
-            libc::mmap(
-                addr as *mut c_void,
-                len as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                -1,
-                0,
-            );
+        let r = unsafe {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+            libc::mmap(addr as *mut c_void, len as usize, PROT_READ | PROT_WRITE, flags, -1, 0)
+        };
+        if r == libc::MAP_FAILED {
+            vm::release(addr, len);
+            return 3; // KERN_NO_SPACE
         }
         safe_copy_from_guest(addr as *mut c_void, start, len, -1);
-        mprotect(addr, len, mi.prot);
+        if mprotect(addr, len, dst_prot) != 0 {
+            vm::release(addr, len);
+            return kKernProtectionFailure;
+        }
+    }
+    if dst_prot & PROT_EXEC != 0 {
+        vm::clear_cache(addr, addr + len);
     }
     *addr_io = addr + off_in_page;
-    *cur = mi.prot;
-    *max = 7;
+    *cur = dst_prot;
+    *max = dst_max;
     ilog!(
         kVm,
         "remap %#llx+%#llx -> %#llx (%s)",
@@ -3481,14 +3541,24 @@ pub fn remap_remote(
     flags: u32,
     src: u64,
     copy: bool,
+    want: Option<(c_int, c_int)>,
     cur: &mut c_int,
     max: &mut c_int,
 ) -> c_int {
     let off_in_page = src & (vm::kPage - 1);
     let start = vm::round_down(src);
-    let len = vm::round_up(size + off_in_page);
+    if size == 0 {
+        return 4;
+    }
+    let Some(len) = size.checked_add(off_in_page + vm::kPage - 1).map(vm::round_down) else { return 1 };
     if !vm::range_in_guest(start, len) {
         return 1;
+    }
+    if let Some(want) = want {
+        let kr = check_remap(start, len, copy, want);
+        if kr != 0 {
+            return kr;
+        }
     }
     if !copy {
         prepare_write(start, len);
@@ -3517,15 +3587,16 @@ pub fn remap_remote(
         return 4;
     }
     let mut addr = *addr_io;
-    let kr = map_entry_remote(target_task, idx, &mut addr, len, mask, flags, 0, copy, prot);
+    let dst_prot = want.map_or(prot, |(cur, _)| cur | kExactProt);
+    let kr = map_entry_remote(target_task, idx, &mut addr, len, mask, flags, 0, copy, dst_prot);
     // Release our temporary port (map_entry_remote retained idx for the pending slot).
     ipc::port_deallocate(mport);
     if kr != 0 {
         return kr;
     }
     *addr_io = addr + off_in_page;
-    *cur = prot;
-    *max = 7;
+    *cur = dst_prot & 7;
+    *max = want.map_or(7, |(_, max)| max);
     0
 }
 
@@ -3821,7 +3892,7 @@ mod tests {
         let taken = snapshot_entry(entry as c_int, page, page).unwrap() as u64;
         // The same from the mapping, which is shared memory of a file.
         let (mut again, mut cur, mut max) = (0, 0, 0);
-        assert_eq!(remap(&mut again, size, 0, 1, shared, true, &mut cur, &mut max), 0);
+        assert_eq!(remap(&mut again, size, 0, 1, shared, true, None, &mut cur, &mut max), 0);
         at(shared + page).store(2, Ordering::Relaxed);
         let mut remote = 0;
         assert_eq!(map_entry(taken, &mut remote, page, 0, 1, 0, false, 1), 0);
@@ -3831,13 +3902,13 @@ mod tests {
         let mut over = copied;
         let gone = guest(1, 1, 0);
         assert_eq!(vm::deallocate(gone, page), 0);
-        assert_ne!(remap(&mut over, page, 0, 0x4000, gone, true, &mut cur, &mut max), 0);
+        assert_ne!(remap(&mut over, page, 0, 0x4000, gone, true, None, &mut cur, &mut max), 0);
         assert_eq!(at(copied).load(Ordering::Relaxed), 5);
         // Over itself, one page further.
         (0..2).for_each(|i| at(copied + i * page).store(20 + i as u32, Ordering::Relaxed));
         let mut next = copied + page;
         guest(1, 0x4000, copied + 2 * page);
-        assert_eq!(remap(&mut next, 2 * page, 0, 0x4000, copied, true, &mut cur, &mut max), 0);
+        assert_eq!(remap(&mut next, 2 * page, 0, 0x4000, copied, true, None, &mut cur, &mut max), 0);
         assert_eq!([0, 1, 2].map(|i| at(copied + i * page).load(Ordering::Relaxed)), [20, 20, 21]);
         scratch_gone();
     }
@@ -3851,7 +3922,7 @@ mod tests {
         let addr = guest(2, 1, 0);
         at(addr + page).store(7, Ordering::Relaxed);
         let (mut twin, mut cur, mut max) = (0, 0, 0);
-        assert_eq!(remap(&mut twin, 2 * page, 0, 1, addr, false, &mut cur, &mut max), 0);
+        assert_eq!(remap(&mut twin, 2 * page, 0, 1, addr, false, None, &mut cur, &mut max), 0);
         // Another task's view of the second page of either is the page both write.
         for from in [addr, twin] {
             let (mut size, mut name, mut there) = (page, 0, 0);
@@ -3862,6 +3933,41 @@ mod tests {
             assert_eq!(vm::deallocate(there, page), 0);
         }
         assert_eq!((at(addr + page).load(Ordering::Relaxed), at(twin + page).load(Ordering::Relaxed)), (9, 9));
+        scratch_gone();
+    }
+
+    #[test]
+    fn a_new_remap_has_the_protections_it_asked_for() {
+        if !alone("a_new_remap_has_the_protections_it_asked_for") {
+            return;
+        }
+        let page = vm::kPage;
+        let addr = guest(2, 1, 0);
+        at(addr).store(3, Ordering::Relaxed);
+        let again = |len, copy, want| {
+            let (mut to, mut cur, mut max) = (0, -1, -1);
+            let kr = remap(&mut to, len, 0, 1, addr, copy, Some(want), &mut cur, &mut max);
+            let mut mi = MapInfo::new();
+            let host = if kr == 0 && map_info(to, &mut mi) { mi.prot } else { -1 };
+            (kr, to, (cur, max), host)
+        };
+        let (kr, to, given, host) = again(2 * page, false, (1, 3));
+        assert_eq!((kr, given, host), (0, (1, 3), 1));
+        at(addr).store(4, Ordering::Relaxed);
+        assert_eq!(at(to).load(Ordering::Relaxed), 4);
+        let (kr, to, given, host) = again(2 * page, true, (1, 1));
+        assert_eq!((kr, given, host, at(to).load(Ordering::Relaxed)), (0, (1, 1), 1, 4));
+        // More now than at most, writable and executable at most, and a length of nothing.
+        assert_eq!(again(page, false, (3, 1)).0, 4);
+        assert_eq!(again(page, false, (1, 7)).0, kKernProtectionFailure);
+        assert_eq!(again(0, false, (1, 1)).0, 4);
+        // More than the source gives now; a page that is not there.
+        on_protect(addr + page, page, PROT_READ);
+        assert_eq!(mprotect(addr + page, page, PROT_READ), 0);
+        assert_eq!(again(2 * page, false, (3, 3)).0, kKernProtectionFailure);
+        assert_eq!(again(2 * page, true, (3, 3)).0, 0);
+        assert_eq!(vm::deallocate(addr + page, page), 0);
+        assert_eq!(again(2 * page, false, (1, 1)).0, kKernInvalidAddress);
         scratch_gone();
     }
 

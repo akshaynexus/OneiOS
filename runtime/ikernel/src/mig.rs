@@ -895,32 +895,18 @@ pub fn serve(
             *n = mach_vm_map(&mut r, rq);
             return 0;
         }
-        MIG_mach_vm_remap => {
-            // [src_task port] target_address, size, mask, flags, src_address, copy, inheritance
-            // -> target_address, cur_protection, max_protection
-            let mut addr: u64 = arg(rq, 0);
-            let size: u64 = arg(rq, 8);
-            let mask: u64 = arg(rq, 16);
-            let flags: u32 = arg(rq, 24);
-            let src: u64 = arg(rq, 28);
-            let copy = arg::<i32>(rq, 36) != 0;
-            let mut cur: c_int = 0;
-            let mut max: c_int = 0;
-            let target_task = rq.kobj_data as c_int;
-            let kr = if target_task != ipc::current_task() {
-                memobj::remap_remote(target_task, &mut addr, size, mask, flags, src, copy, &mut cur, &mut max)
-            } else {
-                memobj::remap(&mut addr, size, mask, flags, src, copy, &mut cur, &mut max)
+        MIG_vm_remap | MIG_mach_vm_remap | MIG_vm_remap_new | MIG_mach_vm_remap_new => {
+            let is_new = matches!(rq.id, MIG_vm_remap_new | MIG_mach_vm_remap_new);
+            *n = match vm_remap(kind, rq, is_new) {
+                Ok((addr, cur, max)) => {
+                    let mut out8 = [0u8; 16];
+                    out8[..8].copy_from_slice(&addr.to_ne_bytes());
+                    out8[8..12].copy_from_slice(&cur.to_ne_bytes());
+                    out8[12..16].copy_from_slice(&max.to_ne_bytes());
+                    r.simple(KERN_SUCCESS, &out8)
+                }
+                Err(kr) => r.simple(kr, &[]),
             };
-            if kr != 0 {
-                *n = r.simple(kr, &[]);
-            } else {
-                let mut out8 = [0u8; 16];
-                out8[..8].copy_from_slice(&addr.to_ne_bytes());
-                out8[8..12].copy_from_slice(&cur.to_ne_bytes());
-                out8[12..16].copy_from_slice(&max.to_ne_bytes());
-                *n = r.simple(KERN_SUCCESS, &out8);
-            }
             return 0;
         }
         MIG_mach_vm_region => {
@@ -1336,6 +1322,48 @@ fn entry_map_prot(cur: i32, max: i32, given: c_int) -> Option<c_int> {
         want &= given;
     }
     ((want | want_max) & !given == 0).then_some(want | memobj::kExactProt)
+}
+
+/// mach_vm_remap and mach_vm_remap_new (osfmk/mach/mach_vm.defs): [src_task port] target_address, size, mask, flags,
+/// src_address, copy, [cur_protection, max_protection,] inheritance. Answers the address and both protections, which
+/// the new call is given.
+fn vm_remap(kind: Kobj, rq: &Request, is_new: bool) -> Result<(u64, c_int, c_int), i32> {
+    let (mut addr, size, mask): (u64, u64, u64) = (arg(rq, 0), arg(rq, 8), arg(rq, 16));
+    let (flags, src, copy): (u32, u64, bool) = (arg(rq, 24), arg(rq, 28), arg::<i32>(rq, 36) != 0);
+    let target_task = rq.kobj_data as c_int;
+    let here = ipc::current_task();
+    let want = if is_new {
+        if rq.bits & MACH_MSGH_BITS_COMPLEX == 0 || rq.size != 100 || rq.nports != 1 || rq.data_size != 52 {
+            return Err(-304); // MIG_BAD_ARGUMENTS
+        }
+        if kind != Kobj::kTask || ipc::pid_of_task(target_task) <= 0 {
+            return Err(16); // KERN_INVALID_TASK
+        }
+        // VM_FLAGS_USER_REMAP: ANYWHERE, RANDOM_ADDR, RESILIENT_CODESIGN, RESILIENT_MEDIA, OVERWRITE, RETURN_DATA_ADDR
+        let (cur, max, inherit): (c_int, c_int, u32) = (arg(rq, 40), arg(rq, 44), arg(rq, 48));
+        if flags & !0x0010_4069 != 0 || inherit > 2 {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        // Only this task's own memory can be mapped again.
+        let mut data = 0u64;
+        if ipc::kobject_of(rq.ports[0], Some(&mut data)) != Kobj::kTask || data as c_int != here {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        Some((cur, max))
+    } else {
+        None
+    };
+    let (mut cur, mut max) = (0, 0);
+    let kr = if target_task != here {
+        memobj::remap_remote(target_task, &mut addr, size, mask, flags, src, copy, want, &mut cur, &mut max)
+    } else {
+        memobj::remap(&mut addr, size, mask, flags, src, copy, want, &mut cur, &mut max)
+    };
+    if kr == 0 {
+        Ok((addr, cur, max))
+    } else {
+        Err(kr)
+    }
 }
 
 /// The MIG_mach_vm_map case of serve().
@@ -1765,6 +1793,28 @@ mod tests {
         memobj::set_entry_ledger_for_test(1, false, memobj::Ledger::kNone);
         memobj::set_entry_ledger_for_test(2, false, memobj::Ledger::kNone);
         memobj::set_entry_ledger_for_test(3, false, memobj::Ledger::kNone);
+    }
+
+    #[test]
+    fn a_new_remap_is_checked_before_it_maps() {
+        let mut data = [0u8; 52];
+        let ask = |kind, size, data: &[u8; 52]| {
+            let rq = Request {
+                id: MIG_mach_vm_remap_new,
+                bits: MACH_MSGH_BITS_COMPLEX,
+                size,
+                data: data.as_ptr(),
+                data_size: 52,
+                nports: 1,
+                ..Default::default()
+            };
+            vm_remap(kind, &rq, true).unwrap_err()
+        };
+        assert_eq!(ask(Kobj::kTask, 92, &data), -304);
+        assert_eq!(ask(Kobj::kHost, 100, &data), 16);
+        // (the old call has no such flags to refuse, and the same layout up to the protections)
+        data[24..28].copy_from_slice(&2u32.to_ne_bytes());
+        assert!(matches!(ask(Kobj::kTask, 100, &data), 16 | KERN_INVALID_ARGUMENT));
     }
 
     #[test]
