@@ -31,6 +31,10 @@ which turns them off.
 * A full port table or name space is an error for the caller, not the end of the process [#3249](https://github.com/tiann/iDroid/commit/257a7a5).
 * Message descriptors are checked against the bytes sent, from one copy [#3248](https://github.com/tiann/iDroid/commit/72d455f).
 * A memory entry keeps and enforces its own protection [#3325](https://github.com/tiann/iDroid/commit/bb13aac).
+* A memory entry made of a part of another, or of memory an entry already shares, is a view that keeps its offset and
+  length [#1292](https://github.com/tiann/iDroid/commit/88b4b97). Such a part was mapped from the start of the object
+  before, and an entry over several mappings gave them all one protection. The view is in the port's own data, where
+  upstream takes a second table entry. This change is older than the range; #2977 needs it.
 
 ### Calls that were missing or answered nothing
 

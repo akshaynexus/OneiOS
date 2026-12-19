@@ -686,7 +686,7 @@ pub fn deallocate(a: u64, size: u64) -> c_int {
 /// __builtin___clear_cache on arm64: cleans the data cache to the point of unification and invalidates the
 /// instruction cache over [beg, end), as compiler-rt's __clear_cache does.
 #[cfg(target_arch = "aarch64")]
-fn clear_cache(beg: u64, end: u64) {
+pub fn clear_cache(beg: u64, end: u64) {
     let ctr: u64;
     // SAFETY: CTR_EL0 is readable at EL0 on Linux; dc cvau / ic ivau on mapped user addresses.
     unsafe {
@@ -715,7 +715,7 @@ fn clear_cache(beg: u64, end: u64) {
     }
 }
 #[cfg(not(target_arch = "aarch64"))]
-fn clear_cache(_beg: u64, _end: u64) {}
+pub fn clear_cache(_beg: u64, _end: u64) {}
 
 /// Writes n bytes over executable guest code and leaves the pages readable and executable.
 /// In place where the host lets a mapping be writable and executable at once; else the

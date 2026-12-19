@@ -77,18 +77,38 @@ const kCollectClaimNs: i64 = 10_000_000_000;
 // complete object separate from that of a full memory-entry port.
 pub const VM_PROT_IS_MASK: u32 = 0x40;
 const PARTIAL_ENTRY: u64 = 1 << 63;
-// A memory entry port's kobject data is the entry's index, PARTIAL_ENTRY, and from this bit the protections the port
-// does not give, as XNU's named entry keeps a protection of its own: an entry made read only of a writable object is
-// the same object here. Nothing set there gives all three.
+// A memory entry port's kobject data is the entry's index and, from the bits below: the page a view starts at, the
+// protections the port does not give, and the pages of a view. A view has PARTIAL_ENTRY too. The protections are the
+// port's as XNU's named entry keeps a protection of its own: an entry made read only of a writable object is the same
+// object here. Nothing set there gives all three.
+const VIEW_BASE: u32 = 12;
 const REFUSED_PROT: u32 = 32;
+const VIEW_PAGES: u32 = 35;
+const _: () = assert!(kEntries == 1 << VIEW_BASE);
 
 fn entry_index(data: u64) -> u64 {
-    data & 0xffff_ffff
+    data & (kEntries as u64 - 1)
 }
 
 /// The entry a port names, whole or partial, without its protection.
 fn entry_range(data: u64) -> u64 {
-    data & (PARTIAL_ENTRY | 0xffff_ffff)
+    data & !(7 << REFUSED_PROT)
+}
+
+/// Where a port's entry starts in the object, and its length if it is a view of a part.
+fn entry_view(data: u64) -> (u64, Option<u64>) {
+    if data & PARTIAL_ENTRY == 0 {
+        return (0, None);
+    }
+    let field = |from: u32, to: u32| (data >> from & ((1 << (to - from)) - 1)) * vm::kPage;
+    (field(VIEW_BASE, REFUSED_PROT), Some(field(VIEW_PAGES, 63)))
+}
+
+/// The name of the pages [base, base + len) of entry id, None where they are too many for it.
+fn view_of(id: u64, base: u64, len: u64) -> Option<u64> {
+    let (base, pages) = (base / vm::kPage, len / vm::kPage);
+    (base >> (REFUSED_PROT - VIEW_BASE) == 0 && pages >> (63 - VIEW_PAGES) == 0)
+        .then_some(id | base << VIEW_BASE | pages << VIEW_PAGES | PARTIAL_ENTRY)
 }
 
 /// The protections a memory entry port gives.
@@ -930,8 +950,7 @@ fn collect(token: u64) {
     );
 }
 
-// Validate a view and take its reference under one lock. Return the source
-// object's size so its complete extent can be checked without locking twice.
+// Takes a reference to an object. None: it is gone, or not of the kind asked for.
 fn retain_object(i: c_int, require_immutable: Option<bool>) -> Option<(bool, u64)> {
     let _h = shm::Hold::new(table_lock());
     let tb = g_ptr();
@@ -940,23 +959,34 @@ fn retain_object(i: c_int, require_immutable: Option<bool>) -> Option<(bool, u64
         return None;
     }
     // SAFETY: g->lock held and index checked above.
-    let immutable = unsafe { (*tb).entries[i as usize].immutable };
+    let (immutable, size) = unsafe { ((*tb).entries[i as usize].immutable, (*tb).entries[i as usize].size) };
     if require_immutable.is_some_and(|required| required != immutable) {
         return None;
     }
     add_ref_locked(i as usize);
-    Some((immutable, unsafe { (*tb).entries[i as usize].size }))
+    Some((immutable, size))
 }
 
 fn port_for(entry: u64, prot: c_int) -> u32 {
     ipc::kobject_port(Kobj::kMemEntry, entry | ((!prot & 7) as u64) << REFUSED_PROT)
 }
 
-fn port_for_range(index: u64, offset: u64, len: u64, require_immutable: Option<bool>, prot: c_int) -> Option<u32> {
-    let id = entry_index(index);
-    let (_, size) = retain_object(c_int::try_from(id).ok()?, require_immutable)?;
-    let full = index == id && offset == 0 && size == len;
-    Some(port_for(if full { id } else { id | PARTIAL_ENTRY }, prot))
+/// A port for the pages [offset, offset + len) of the object or view `data` names. None where they are not all in it.
+fn port_for_range(data: u64, offset: u64, len: u64, require_immutable: Option<bool>, prot: c_int) -> Option<u32> {
+    let id = entry_index(data);
+    let (base, view_len) = entry_view(data);
+    let inside = |size: u64, at: u64| at.checked_add(len).is_some_and(|end| end <= size);
+    if len == 0 || view_len.is_some_and(|size| !inside(size, offset)) {
+        return None;
+    }
+    let at = base.checked_add(offset)?;
+    let (_, size) = retain_object(id as c_int, require_immutable)?;
+    let entry = if at == 0 && size == len { Some(id) } else { view_of(id, at, len) };
+    let Some(entry) = entry.filter(|_| inside(size, at)) else {
+        drop_ref(id as usize);
+        return None;
+    };
+    Some(port_for(entry, prot))
 }
 
 fn reclaim_dead_remote() {
@@ -1867,18 +1897,87 @@ fn abort_cow_guard(addr: u64, len: u64) {
     }
 }
 
-// Fallback /proc/self/maps check for a shared mem-* mapping (only needed if LocalMap
-// missed, e.g. after eviction on an unusually huge process).
-fn entry_backing_maps(addr: u64) -> c_int {
-    let mut mi = MapInfo::new();
-    if !map_info(addr, &mut mi) {
-        return -1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShareSlice {
+    lo: u64,
+    hi: u64,
+    prot: c_int,
+}
+
+/// What lies in a range an entry is to share.
+#[derive(Default)]
+struct ShareSource {
+    entry: Option<(c_int, u64)>, // one entry's file backs all of it, in order, from this offset
+    covered: bool,               // no hole in it
+    slices: Vec<ShareSlice>,     // its parts, with the protection each gets when it is mapped again
+}
+
+fn share_source(addr: u64, len: u64) -> ShareSource {
+    let end = addr + len;
+    let mut out = ShareSource::default();
+    let (mut cursor, mut same) = (addr, true);
+    visit_maps(addr, |lo, hi, off, host_prot, shared, path| {
+        if lo > cursor {
+            return false;
+        }
+        if hi <= cursor {
+            return true;
+        }
+        let to = hi.min(end);
+        let id = find(path, kMemTag).filter(|&m| shared && find(&path[m..], b"(deleted)").is_none());
+        let id = id.map_or(0, |m| atoi(&path[m + kMemTag.len()..]) as c_int);
+        let at = off + (cursor - lo);
+        same &= id > 0 && out.entry.is_none_or(|(first, base)| id == first && at == base + (cursor - addr));
+        out.entry = out.entry.or((id > 0).then_some((id, at)));
+        // Free guest memory is mapped without access by the host's reservation.
+        if host_prot == PROT_NONE && (cursor..to).step_by(vm::kPage as usize).any(|p| vm::is_free(p, vm::kPage)) {
+            return false;
+        }
+        let prot = logical_prot(cursor, host_prot);
+        let prot = if prot & PROT_EXEC != 0 { prot | PROT_READ } else { PROT_READ | PROT_WRITE };
+        match out.slices.last_mut() {
+            Some(last) if last.prot == prot => last.hi = to,
+            _ => out.slices.push(ShareSlice { lo: cursor, hi: to, prot }),
+        }
+        cursor = to;
+        cursor < end
+    });
+    out.covered = cursor >= end;
+    if !same || !out.covered {
+        out.entry = None;
     }
-    let p = &mi.path[..crate::global::cstrlen(&mi.path)];
-    match find(p, kMemTag) {
-        Some(m) if find(&p[m..], b"(deleted)").is_none() => atoi(&p[m + kMemTag.len()..]) as c_int,
-        _ => -1,
+    out
+}
+
+/// SELinux may refuse to map a file executable with EACCES, a noexec mount with EPERM.
+fn exec_denied(err: c_int) -> bool {
+    err == libc::EACCES || err == libc::EPERM
+}
+
+/// Whether the entry file may be mapped with the protections the executable parts need, asked before any of them is
+/// replaced. Parts that may not be both writable and executable stay executable.
+fn allow_shared_exec(fd: c_int, slices: &mut [ShareSlice]) -> Result<(), c_int> {
+    if slices.iter().all(|s| s.prot & PROT_EXEC == 0) {
+        return Ok(());
     }
+    let probe = |prot: c_int| {
+        // SAFETY: a page of our fd at an address the host picks.
+        unsafe {
+            let p = libc::mmap(ptr::null_mut(), vm::kPage as usize, prot, libc::MAP_SHARED, fd, 0);
+            p != libc::MAP_FAILED && libc::munmap(p, vm::kPage as usize) == 0
+        }
+    };
+    let wanted = slices.iter().any(|s| s.prot & (PROT_EXEC | PROT_WRITE) == PROT_EXEC | PROT_WRITE);
+    if wanted && probe(PROT_READ | PROT_WRITE | PROT_EXEC) {
+        return Ok(());
+    }
+    if !probe(PROT_READ | PROT_EXEC) {
+        return Err(if exec_denied(errno()) { kKernProtectionFailure } else { kKernInvalidAddress });
+    }
+    for s in slices.iter_mut().filter(|s| s.prot & PROT_EXEC != 0) {
+        s.prot &= !PROT_WRITE;
+    }
+    Ok(())
 }
 
 /// Creates the shared table (first process, before any fork).
@@ -2352,8 +2451,9 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
         if prot & !entry_prot(pidx) != 0 {
             return kKernProtectionFailure;
         }
-        // A sub-range of an existing entry: share its object (offsets are applied at map).
-        let Some(port) = port_for_range(entry_range(pidx), offset, len, None, prot) else { return 4 };
+        // A sub-range of an existing entry: a view of its object.
+        let Some(port) = port_for_range(pidx, vm::round_down(offset), len, None, prot) else { return 4 };
+        *size = len;
         *name = port;
         return 0;
     }
@@ -2362,6 +2462,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
     let want_copy = (permission & 0x200000/*VM_COPY*/) != 0;
     let mut addr = 0u64;
     let mut purgeable = None;
+    let mut slices = Vec::new();
 
     if !named_create {
         addr = vm::round_down(offset);
@@ -2380,40 +2481,49 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
                 }
                 purgeable = Some(l);
             }
-        } else if local && l.lo == addr && l.file_off == 0 {
-            if want_copy && l.cow_ro && l.immutable {
-                if let Some(port) = port_for_range(l.entry_id as u64, offset - addr, len, Some(true), prot) {
+        } else if local && (if want_copy { l.cow_ro && l.immutable } else { l.shared && !l.immutable }) {
+            let at = l.file_off + (addr - l.lo);
+            if let Some(port) = port_for_range(l.entry_id as u64, at, len, Some(want_copy), prot) {
+                *size = len;
+                *name = port;
+                ilog!(
+                    kVm,
+                    "memory entry from %#llx: shares entry %d (+%#llx)",
+                    offset as c_ulonglong,
+                    l.entry_id,
+                    at as c_ulonglong
+                );
+                return 0;
+            }
+        }
+
+        // One look at the mappings for an entry that shares the memory: whether one entry's file already backs all of
+        // it, and the parts to map again where none does.
+        if !want_copy {
+            if purgeable.is_none() {
+                prepare_write(addr, len);
+            }
+            let source = share_source(addr, len);
+            if let Some((id, at)) = source.entry {
+                if let Some(port) = port_for_range(id as u64, at, len, Some(false), prot) {
                     *size = len;
                     *name = port;
                     ilog!(
                         kVm,
-                        "memory entry from %#llx: zero-copy shares immutable entry %d",
+                        "memory entry from %#llx: shares mapped entry %d (+%#llx)",
                         offset as c_ulonglong,
-                        l.entry_id
+                        id,
+                        at as c_ulonglong
                     );
                     return 0;
                 }
-            } else if !want_copy && l.shared && !l.immutable {
-                if let Some(port) = port_for_range(l.entry_id as u64, offset - addr, len, Some(false), prot) {
-                    *size = len;
-                    *name = port;
-                    ilog!(kVm, "memory entry from %#llx: shares entry %d", offset as c_ulonglong, l.entry_id);
-                    return 0;
-                }
             }
-        }
-
-        // Fallback check only when creating a shared entry from an existing shared entry not in LocalMap.
-        if !want_copy && g_local_count.load(Ordering::Relaxed) as usize >= kLocalMaps {
-            let shared_id = entry_backing_maps(addr);
-            if shared_id > 0 {
-                // No complete local record is available for this view.
-                if let Some(port) = port_for_range(shared_id as u64 | PARTIAL_ENTRY, 0, len, Some(false), prot) {
-                    *size = len;
-                    *name = port;
-                    ilog!(kVm, "memory entry from %#llx: shares entry %d", offset as c_ulonglong, shared_id);
-                    return 0;
-                }
+            if !source.covered {
+                return kKernInvalidAddress;
+            }
+            slices = source.slices;
+            if let Some(source) = purgeable {
+                slices = vec![ShareSlice { lo: addr, hi: addr + len, prot: source.orig_prot }];
             }
         }
     }
@@ -2436,6 +2546,12 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
     }
 
     if !named_create {
+        if let Err(kr) = allow_shared_exec(fd, &mut slices) {
+            // SAFETY: our fd.
+            unsafe { libc::close(fd) };
+            discard_new_entry(idx);
+            return kr;
+        }
         // If making a large VM_COPY snapshot from a private mapping, also CoW-guard src so any
         // repeat VM_COPY on the same unmodified buffer hits zero-copy too.
         let mut guarded = false;
@@ -2486,39 +2602,51 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
                 commit_cow_guard(addr, len, idx, fd, orig_prot);
             }
         } else {
-            // Shared extract (VM_SHARE or plain named entry): replace owner's mapping with MAP_SHARED
-            // so both sides see the same pages, and record it in LocalMap.
-            let prot = purgeable.map_or(PROT_READ | PROT_WRITE, |source| source.orig_prot);
+            // Shared extract (VM_SHARE or plain named entry): replace each part of the owner's range with the same
+            // pages of the file, so both sides see them, and record it in LocalMap.
             vm::note_ro_cache_write(addr, len);
-            {
-                let mut lg = LocalGuard::new();
-                // No lock was held across the guest copy. A concurrent unmap,
-                // overwrite or protection change invalidates this extraction.
-                if let Some(source) = purgeable {
-                    if !lg.maps().iter().any(|m| {
-                        m.entry_id == ANON_PURGEABLE && m.file_off == source.file_off && m.orig_prot == source.orig_prot
-                    }) {
-                        drop(lg);
-                        // SAFETY: this call owns the unpublished file.
-                        unsafe { libc::close(fd) };
-                        discard_new_entry(idx);
-                        return kKernInvalidAddress;
-                    }
-                }
-                lg.remove_overlap_locked(addr, addr + len);
-            }
-            // SAFETY: maps the entry file over the guest range it was copied from.
-            let r = unsafe {
-                libc::mmap(addr as *mut c_void, len as usize, prot, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0)
-            };
-            if r == libc::MAP_FAILED {
-                // SAFETY: our fd.
+            let mut lg = LocalGuard::new();
+            // No lock was held across the guest copy. A concurrent unmap,
+            // overwrite or protection change invalidates this extraction.
+            if purgeable.is_some_and(|source| {
+                !lg.maps().iter().any(|m| {
+                    m.entry_id == ANON_PURGEABLE && m.file_off == source.file_off && m.orig_prot == source.orig_prot
+                })
+            }) {
+                drop(lg);
+                // SAFETY: this call owns the unpublished file.
                 unsafe { libc::close(fd) };
                 discard_new_entry(idx);
-                return 1;
+                return kKernInvalidAddress;
             }
-            let mut lg = LocalGuard::new();
-            lg.insert_slot_locked(lm(addr, addr + len, idx, 0, prot, false, true, false));
+            lg.remove_overlap_locked(addr, addr + len);
+            for (i, s) in slices.iter().enumerate() {
+                let n = (s.hi - s.lo) as usize;
+                // SAFETY: maps the entry file over the part of the guest range it was copied from.
+                let failed = unsafe {
+                    let flags = libc::MAP_SHARED | libc::MAP_FIXED;
+                    let at = (s.lo - addr) as libc::off_t;
+                    libc::mmap(s.lo as *mut c_void, n, s.prot, flags, fd, at) == libc::MAP_FAILED
+                };
+                if failed {
+                    let kr = if exec_denied(errno()) { kKernProtectionFailure } else { kKernInvalidAddress };
+                    drop(lg);
+                    // SAFETY: our fd.
+                    unsafe { libc::close(fd) };
+                    if i == 0 {
+                        discard_new_entry(idx);
+                    } else {
+                        port_gone(idx as u64);
+                    }
+                    return kr;
+                }
+                if s.prot & PROT_EXEC != 0 {
+                    vm::clear_cache(s.lo, s.hi);
+                }
+            }
+            for s in &slices {
+                lg.insert_slot_locked(lm(s.lo, s.hi, idx, s.lo - addr, s.prot, false, true, false));
+            }
         }
     }
 
@@ -2636,6 +2764,17 @@ impl Drop for Pin {
     }
 }
 
+/// The pages of the entry's file that [offset, offset + size) of a port's object is: where they start, their length
+/// and their end. A view is not mapped past its end; a whole object is, and grows.
+fn file_range(base: u64, view_len: Option<u64>, offset: u64, size: u64) -> Option<(u64, u64, u64)> {
+    let len = size.checked_add(vm::kPage - 1)? & !(vm::kPage - 1);
+    let end = offset.checked_add(len)?;
+    if len == 0 || view_len.is_some_and(|view| end > view) {
+        return None;
+    }
+    Some((base.checked_add(offset)?, len, base.checked_add(end)?))
+}
+
 /// mach_vm_map of a memory entry (by its index, the kobject data). Returns a kern_return_t.
 #[allow(clippy::too_many_arguments)]
 pub fn map_entry(
@@ -2648,9 +2787,10 @@ pub fn map_entry(
     copy: bool,
     cur_prot: c_int,
 ) -> c_int {
+    let (base, view_len) = entry_view(index);
     let index = entry_index(index);
     ensure_table();
-    if index == 0 || index >= kEntries as u64 {
+    if index == 0 {
         return 4;
     }
     let (e, _pin) = {
@@ -2664,15 +2804,11 @@ pub fn map_entry(
         (e, Pin(index as usize))
     };
     if size == 0 {
-        size = if e.size > offset { e.size - offset } else { 0 };
+        size = view_len.unwrap_or(e.size).saturating_sub(offset);
     }
-    let len = vm::round_up(size);
-    if len == 0 {
-        return 4;
-    }
+    let Some((offset, len, end)) = file_range(base, view_len, offset, size) else { return 4 };
 
     let use_private = copy || e.immutable;
-    let Some(end) = offset.checked_add(len) else { return 4 };
     let need_grow = end > e.file_size;
     let fd = fd_for(index as c_int, use_private && !need_grow);
     if fd < 0 {
@@ -2929,12 +3065,13 @@ pub fn map_entry_remote(
     copy: bool,
     cur_prot: c_int,
 ) -> c_int {
+    let (base, view_len) = entry_view(index);
     let index = entry_index(index);
     ensure_table();
     if ipc::pid_of_task(target_task) < 0 {
         return 4;
     }
-    if index == 0 || index >= kEntries as u64 {
+    if index == 0 {
         return 4;
     }
     let Some((imm, _)) = retain_object(index as c_int, None) else { return 4 };
@@ -2944,14 +3081,9 @@ pub fn map_entry_remote(
         unsafe { (*g_ptr()).entries[index as usize] }
     };
     if size == 0 {
-        size = if e.size > offset { e.size - offset } else { 0 };
+        size = view_len.unwrap_or(e.size).saturating_sub(offset);
     }
-    let len = vm::round_up(size);
-    if len == 0 {
-        port_gone(index);
-        return 4;
-    }
-    let Some(end) = offset.checked_add(len) else {
+    let Some((offset, len, end)) = file_range(base, view_len, offset, size) else {
         port_gone(index);
         return 4;
     };
@@ -3295,6 +3427,69 @@ mod tests {
         let fd = new_backing(len, &mut i, false, Ledger::kNone);
         assert!(fd >= 0 && i > 0);
         (i, fd)
+    }
+
+    fn object(name: u32) -> u64 {
+        let mut data = 0;
+        assert_eq!(ipc::kobject_of(name, Some(&mut data)), Kobj::kMemEntry);
+        entry_range(data)
+    }
+
+    fn guest(pages: u64, flags: u32, at: u64) -> u64 {
+        let mut addr = at;
+        assert_eq!(vm::map_anon(&mut addr, pages * vm::kPage, 0, flags, 3), 0);
+        addr
+    }
+
+    fn at(addr: u64) -> &'static AtomicU32 {
+        // SAFETY: the tests pass guest memory they have mapped readable.
+        unsafe { &*(addr as *const AtomicU32) }
+    }
+
+    #[test]
+    fn a_view_keeps_its_place_in_the_object() {
+        if !alone("a_view_keeps_its_place_in_the_object") {
+            return;
+        }
+        let page = vm::kPage;
+        assert_eq!(view_of(7, 1 << 34, page), None);
+        assert_eq!(entry_view(view_of(7, 3 * page, 5 * page).unwrap()), (3 * page, Some(5 * page)));
+        // Two mappings side by side, one of them not writable: one object, its parts mapped from one file.
+        let addr = guest(2, 1, 0);
+        guest(2, 0x4000, addr + 2 * page);
+        (0..4).for_each(|i| at(addr + i * page).store(10 + i as u32, Ordering::Relaxed));
+        let (mut size, mut name) = (4 * page, 0);
+        assert_eq!(make_entry(&mut size, addr, 0x400003, 0, &mut name), 0);
+        let whole = object(name);
+        assert_eq!(whole, entry_index(whole));
+        // Its last two pages again: the same object, whether the cache knows it or only the host's maps.
+        for cached in [true, false] {
+            if !cached {
+                reset_local();
+            }
+            let (mut part, mut view) = (2 * page, 0);
+            assert_eq!(make_entry(&mut part, addr + 2 * page, 0x400003, 0, &mut view), 0);
+            assert_eq!(object(view), view_of(whole, 2 * page, 2 * page).unwrap());
+            // A view of that view, by its place in it.
+            let (mut one, mut last) = (page, 0);
+            assert_eq!(make_entry(&mut one, page, 3, view, &mut last), 0);
+            assert_eq!(object(last), view_of(whole, 3 * page, page).unwrap());
+            assert_eq!(make_entry(&mut one, 2 * page, 3, view, &mut last), 4);
+            let mut there = 0;
+            assert_eq!(map_entry(object(last), &mut there, 0, 0, 1, 0, false, 3), 0);
+            assert_eq!(at(there).load(Ordering::Relaxed), 13);
+            at(there).store(99, Ordering::Relaxed);
+            assert_eq!(at(addr + 3 * page).swap(13, Ordering::Relaxed), 99);
+            assert_eq!(map_entry(object(last), &mut there, 2 * page, 0, 1, 0, false, 3), 4);
+            assert_eq!(vm::deallocate(there, page), 0);
+            assert_eq!((ipc::port_deallocate(last), ipc::port_deallocate(view)), (0, 0));
+        }
+        assert_eq!(ports(whole as usize), 1);
+        // A hole is no object.
+        assert_eq!(vm::deallocate(addr + page, page), 0);
+        let (mut holed, mut none) = (3 * page, 0);
+        assert_eq!(make_entry(&mut holed, addr, 0x400003, 0, &mut none), kKernInvalidAddress);
+        scratch_gone();
     }
 
     #[test]
