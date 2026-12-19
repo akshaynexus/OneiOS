@@ -286,8 +286,9 @@ fn render_lane(lane: &Lane, columns: usize) -> String {
         let percent = format!("{:.0}%", pct.floor());
         suffix = format!("{percent} {suffix}");
         if columns >= 38 {
-            let filled = (pct * 8.0 / 100.0) as usize;
-            suffix = format!("[{}{}] {suffix}", "=".repeat(filled), "-".repeat(8 - filled));
+            let width = if columns >= 48 { 8 } else { 4 };
+            let filled = (pct * width as f64 / 100.0) as usize;
+            suffix = format!("[{}{}] {suffix}", "=".repeat(filled), "-".repeat(width - filled));
         }
     }
     let prefix = format!("{name:<8} ");
