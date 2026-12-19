@@ -42,6 +42,33 @@ grep -q 'scripts/linux/xcrun is missing' "$t/err" || fail "unixnu-layout.sh: no 
 rm -rf "$t"
 ok "clean checkout: UniXNU fetched before its shims are laid out, the old layout kept when an input is missing"
 
+# Build the layout from a complete fake toolchain, with no host shims installed.
+if [ "$(uname -s)" = Linux ]; then
+  t=$(mktemp -d)
+  mkdir -p "$t/tc/cctools/bin" "$t/tc/cctools/include" "$t/tc/bin" "$t/u/scripts/linux" "$t/bin"
+  for lib in macho stuff; do
+    libdir="$t/tc/src/cctools-port/cctools/lib$lib/.libs"
+    mkdir -p "$libdir"
+    touch "$libdir/lib$lib.a"
+  done
+  for f in "$t"/tc/bin/{csh,iig,lzfse,mig,migcom,tcsh,unifdef} "$t/tc/cctools/bin/ld" \
+    "$t"/u/scripts/linux/{cc,codesign,gm4,install,plutil,xcrun,setup-toolchain.py} \
+    "$t"/bin/{clang,clang++,dsymutil,oneios-tool}; do
+    printf '#!/bin/sh\nexit 0\n' > "$f"
+    chmod +x "$f"
+  done
+  PATH="$t/bin:$PATH" ONEIOS_TOOL="$t/bin/oneios-tool" XNU_LINUX_PREFIX="$t/tc" \
+    UNIXNU_LAYOUT_SRC="$t/u" XNU_LINUX_CLANG="$t/bin/clang" kernel/linux/unixnu-layout.sh
+  layout="$t/tc/unixnu"
+  clt="$layout/CommandLineTools/usr/bin"
+  for pair in "$layout/bin/xcrun" "$clt/plutil" "$clt/codesign" "$clt/csh"; do
+    [ -x "$pair" ] || fail "unixnu-layout.sh did not stage $pair"
+  done
+  [ ! -e "$layout/usrbin" ] || fail "unixnu-layout.sh still stages a fake /usr/bin"
+  rm -rf "$t"
+  ok "kernel host shims use the local UniXNU layout"
+fi
+
 # The portable helpers (kernel/lib/host.sh) with this host's tools: GNU on Linux, BSD on macOS.
 . kernel/lib/host.sh
 t=$(mktemp -d)
