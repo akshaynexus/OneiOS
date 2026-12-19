@@ -12,7 +12,7 @@
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::{c_char, c_int, c_ulonglong, c_void, CStr};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use crate::global::{find, Global};
 use crate::ipc;
@@ -51,8 +51,12 @@ struct Entry {
     used: bool,
     immutable: bool, // true => CoW snapshot (VM_COPY / vm_copy); clients always map MAP_PRIVATE
     owner: i32,      // host pid of the process that made it
-    ports: i32,      // kernel-object ports naming it (and 1 while it is being made)
-    size: u64,
+    gen: u32,        // moves with each new reference, reuse and free: what a scan saw is still so if this has not
+    // Low 32 bits: the ports naming it (and 1 while it is being made, or pinned for a mapping). High 32 bits: a
+    // sequence that moves with file_size, so dropping the last reference never counts a stale size.
+    refs: u64,
+    size: u64,      // logical size of the object
+    file_size: u64, // length of its file, which a mapping past the object's end grows
     ledger: Ledger, // what mach_memory_entry_ownership may give away (memobj.h)
     // One charge per object, independent of how many ports or mappings refer to
     // it. The guest pid is stable across reuse of an IPC task slot.
@@ -62,6 +66,13 @@ struct Entry {
 }
 
 const kEntries: usize = 4096;
+const kCollectMin: i32 = 1024;
+// Entries no port names, and the bytes of their files, that start a scan before kCollectMin entries are in use.
+const kDeadCollectStep: i32 = 64;
+const kDeadBytesCollectStep: i64 = 32 << 20;
+const kSizeSeqStep: u64 = 1 << 32;
+// A collector that has held its claim longer than this has died or is stuck: another may scan.
+const kCollectClaimNs: i64 = 10_000_000_000;
 // A subentry still maps the same backing file. Keep its right to charge the
 // complete object separate from that of a full memory-entry port.
 pub const VM_PROT_IS_MASK: u32 = 0x40;
@@ -120,8 +131,15 @@ struct RemoteMap {
 #[repr(C)]
 struct Table {
     lock: shm::Lock,
-    used: i32,       // entries in use
-    collect_at: i32, // collect when `used` reaches this
+    used: AtomicI32,                  // entries in use
+    collect_at: AtomicI32,            // collect when `used` reaches this
+    dead_entries: AtomicI32,          // used entries no port names
+    dead_collect_at: AtomicI32,       // collect when `dead_entries` reaches this
+    dead_bytes: AtomicI64,            // bytes of the files of those
+    dead_bytes_collect_at: AtomicI64, // collect when `dead_bytes` reaches this
+    collect_owner_pid: i32,           // the process scanning now, 0 none
+    collect_token: u64,
+    collect_started_ns: i64,
     remote_cursor: u64,
     remote_hint: i32,
     entries: [Entry; kEntries],
@@ -143,11 +161,73 @@ fn table_lock() -> &'static shm::Lock {
     unsafe { &(*g_ptr()).lock }
 }
 
-/// __atomic_* on entries[i].ports.
+/// The shared counters, which are read and moved without the lock.
 #[inline]
-fn ports(i: usize) -> &'static AtomicI32 {
-    // SAFETY: an aligned i32 in the shared table, accessed atomically as the C++ does.
-    unsafe { AtomicI32::from_ptr(ptr::addr_of_mut!((*g_ptr()).entries[i].ports)) }
+fn counters() -> &'static Table {
+    // SAFETY: callers check g (or ensure_table ran). Only the atomic fields are used through this.
+    unsafe { &*g_ptr() }
+}
+
+/// __atomic_* on entries[i].refs.
+#[inline]
+fn refs(i: usize) -> &'static AtomicU64 {
+    // SAFETY: an aligned u64 in the shared table, accessed atomically as the C++ does.
+    unsafe { AtomicU64::from_ptr(ptr::addr_of_mut!((*g_ptr()).entries[i].refs)) }
+}
+
+#[inline]
+fn file_size(i: usize) -> &'static AtomicU64 {
+    // SAFETY: as refs().
+    unsafe { AtomicU64::from_ptr(ptr::addr_of_mut!((*g_ptr()).entries[i].file_size)) }
+}
+
+/// The ports naming entry i.
+fn ports(i: usize) -> u32 {
+    refs(i).load(Ordering::Acquire) as u32
+}
+
+/// One more reference to entry i. Lock held; the caller checked that the entry is in use.
+fn add_ref_locked(i: usize) {
+    if refs(i).fetch_add(1, Ordering::AcqRel) as u32 == 0 {
+        counters().dead_bytes.fetch_sub(file_size(i).load(Ordering::Relaxed) as i64, Ordering::AcqRel);
+        counters().dead_entries.fetch_sub(1, Ordering::AcqRel);
+    }
+    // SAFETY: g->lock held.
+    unsafe { (*g_ptr()).entries[i].gen = (*g_ptr()).entries[i].gen.wrapping_add(1) };
+}
+
+/// One reference less. Takes no lock and is async-signal-safe: port_gone runs under the IPC lock, on_remote_fault in a
+/// SIGSEGV handler.
+fn drop_ref(i: usize) {
+    if g_ptr().is_null() || i == 0 || i >= kEntries {
+        return;
+    }
+    let (refs, table) = (refs(i), counters());
+    let mut state = refs.load(Ordering::Acquire);
+    loop {
+        match state as u32 {
+            0 => return,
+            1 => {}
+            _ => match refs.compare_exchange_weak(state, state - 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(now) => {
+                    state = now;
+                    continue;
+                }
+            },
+        }
+        // Counted before the reference goes, so that whoever takes the entry up again or frees it never subtracts
+        // first. The file growing meanwhile moves the sequence, and the exchange fails.
+        let bytes = file_size(i).load(Ordering::Acquire) as i64;
+        table.dead_entries.fetch_add(1, Ordering::AcqRel);
+        table.dead_bytes.fetch_add(bytes, Ordering::AcqRel);
+        match refs.compare_exchange(state, state - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(now) => state = now,
+        }
+        table.dead_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        table.dead_entries.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Raw pointer to remote slot `i` in the shared table (avoids aliasing `&mut Table` with concurrent atomics/lock).
@@ -535,6 +615,10 @@ fn ensure_table() {
     if g_ptr().is_null() {
         // SAFETY: first process, before any fork.
         unsafe { *g.get() = shm::make::<Table>(1) };
+        let t = counters();
+        t.collect_at.store(kCollectMin, Ordering::Relaxed);
+        t.dead_collect_at.store(kDeadCollectStep, Ordering::Relaxed);
+        t.dead_bytes_collect_at.store(kDeadBytesCollectStep, Ordering::Relaxed);
     }
 }
 
@@ -583,13 +667,34 @@ fn fd_for(i: c_int, rdonly: bool) -> c_int {
 fn free_entry(i: usize) {
     let mut p: PathBuf = [0; path::kMax + 64];
     file_of(i as c_int, &mut p);
+    let table = counters();
+    if ports(i) == 0 {
+        table.dead_bytes.fetch_sub(file_size(i).load(Ordering::Relaxed) as i64, Ordering::AcqRel);
+        table.dead_entries.fetch_sub(1, Ordering::AcqRel);
+    }
     // SAFETY: g->lock held; p is NUL-terminated.
     unsafe {
         libc::unlink(cstr(&p));
-        let tb = g_ptr();
-        (*tb).entries[i].used = false;
-        (*tb).used -= 1;
+        let e = ptr::addr_of_mut!((*g_ptr()).entries[i]);
+        (*e).used = false;
+        (*e).gen = (*e).gen.wrapping_add(1);
     }
+    file_size(i).store(0, Ordering::Relaxed);
+    refs(i).store(0, Ordering::Relaxed);
+    table.used.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Takes back an entry that no port was made for and nothing has mapped.
+fn discard_new_entry(i: c_int) {
+    let _h = shm::Hold::new(table_lock());
+    free_entry(i as usize);
+}
+
+fn collect_due() -> bool {
+    let t = counters();
+    t.used.load(Ordering::Relaxed) >= t.collect_at.load(Ordering::Relaxed)
+        || t.dead_entries.load(Ordering::Relaxed) >= t.dead_collect_at.load(Ordering::Relaxed)
+        || t.dead_bytes.load(Ordering::Relaxed) >= t.dead_bytes_collect_at.load(Ordering::Relaxed)
 }
 
 const kMemTag: &[u8] = b"/.ikernel-shm/mem-";
@@ -617,102 +722,210 @@ fn atoi(s: &[u8]) -> i64 {
     }
 }
 
-static collect_mapped: Global<[bool; kEntries]> = Global::new([false; kEntries]);
-
-thread_local! {
-    static collect_chunk: UnsafeCell<[u8; 64 << 10]> = const { UnsafeCell::new([0; 64 << 10]) };
-    static collect_line: UnsafeCell<[u8; 1024]> = const { UnsafeCell::new([0; 1024]) };
+/// What one collection works with. Too large for a guest thread's stack, so it is mapped for the collection.
+struct Scan {
+    cand: [bool; kEntries],     // entries no port names, until a mapping of one is seen
+    examined: [bool; kEntries], // the same, as they were at the start
+    gen: [u32; kEntries],
+    remaining: usize,
+    pids: [i32; 1024],
+    chunk: [u8; 64 << 10],
+    line: [u8; 1024],
 }
 
-fn note_mapped_line(line: &[u8], mapped: &mut [bool; kEntries]) {
-    if let Some(m) = find(line, kMemTag) {
-        let id = atoi(&line[m + kMemTag.len()..]);
-        if id > 0 && id < kEntries as i64 {
-            mapped[id as usize] = true;
+impl Scan {
+    fn note_mapped_line(&mut self, len: usize) {
+        if let Some(m) = find(&self.line[..len], kMemTag) {
+            let id = atoi(&self.line[m + kMemTag.len()..len]);
+            if id > 0 && id < kEntries as i64 && self.cand[id as usize] {
+                self.cand[id as usize] = false;
+                self.remaining -= 1;
+            }
         }
+    }
+
+    /// Takes the candidates some process has mapped off the list. False: a process could not be read.
+    fn drop_mapped(&mut self) -> bool {
+        let n = proc::host_pids(&mut self.pids) as usize;
+        if n == self.pids.len() {
+            return false;
+        }
+        for k in 0..n {
+            // Once every candidate has a mapping, no other process can change what may go.
+            if self.remaining == 0 {
+                break;
+            }
+            let mut p = [0u8; 64];
+            // SAFETY: snprintf/open/read/close on buffers of the stated sizes.
+            unsafe {
+                libc::snprintf(p.as_mut_ptr().cast(), p.len(), c"/proc/%d/maps".as_ptr(), self.pids[k]);
+                let fd = libc::open(cstr(&p), libc::O_RDONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    // Gone is fine; a process that cannot be looked at may map anything.
+                    let e = errno();
+                    if e != libc::ENOENT && e != libc::ESRCH {
+                        return false;
+                    }
+                    continue;
+                }
+                let mut ll = 0usize;
+                loop {
+                    let got = libc::read(fd, self.chunk.as_mut_ptr().cast(), self.chunk.len());
+                    if got < 0 {
+                        let e = errno();
+                        if e == libc::EINTR {
+                            continue;
+                        }
+                        if e != libc::ESRCH {
+                            libc::close(fd);
+                            return false;
+                        }
+                    }
+                    if got <= 0 {
+                        break;
+                    }
+                    for i in 0..got as usize {
+                        let ch = self.chunk[i];
+                        if ch != b'\n' {
+                            if ll < self.line.len() - 1 {
+                                self.line[ll] = ch;
+                                ll += 1;
+                            }
+                            continue;
+                        }
+                        self.note_mapped_line(ll);
+                        ll = 0;
+                    }
+                }
+                if ll > 0 {
+                    self.note_mapped_line(ll);
+                }
+                libc::close(fd);
+            }
+        }
+        true
     }
 }
 
-// Frees the entries that no port names and no process maps. Lock held.
-fn collect() {
-    // SAFETY: g->lock held (the C++ function-static array).
-    let mapped = unsafe { &mut *collect_mapped.get() };
-    mapped.fill(false);
-    let mut pids = [0i32; 1024];
-    let n = proc::host_pids(&mut pids);
-    let mut complete = true;
-    collect_chunk.with(|chunk| {
-        collect_line.with(|line| {
-            // SAFETY: this thread's buffers, used by this call only.
-            let (chunk, line) = unsafe { (&mut *chunk.get(), &mut *line.get()) };
-            let mut k = 0;
-            while k < n && complete {
-                let mut p = [0u8; 64];
-                // SAFETY: snprintf/open/read/close on local buffers.
-                unsafe {
-                    libc::snprintf(p.as_mut_ptr().cast(), p.len(), c"/proc/%d/maps".as_ptr(), pids[k as usize]);
-                    let fd = libc::open(cstr(&p), libc::O_RDONLY | libc::O_CLOEXEC);
-                    k += 1;
-                    if fd < 0 {
-                        // Gone is fine; a process that cannot be looked at may map anything.
-                        let e = errno();
-                        if e != libc::ENOENT && e != libc::ESRCH {
-                            complete = false;
-                        }
-                        continue;
-                    }
-                    let mut ll = 0usize;
-                    loop {
-                        let got = libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len());
-                        if got <= 0 {
-                            break;
-                        }
-                        for &ch in &chunk[..got as usize] {
-                            if ch != b'\n' {
-                                if ll < line.len() - 1 {
-                                    line[ll] = ch;
-                                    ll += 1;
-                                }
-                                continue;
-                            }
-                            note_mapped_line(&line[..ll], mapped);
-                            ll = 0;
-                        }
-                    }
-                    if ll > 0 {
-                        note_mapped_line(&line[..ll], mapped);
-                    }
-                    libc::close(fd);
-                }
-            }
-        })
-    });
-    let mut freed = 0;
-    let tb = g_ptr();
-    if complete {
+fn monotonic_ns() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a local timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+}
+
+/// The token of the one collection a threshold starts, or 0 where none is due or another process is at it.
+fn claim_collect() -> u64 {
+    let now = monotonic_ns();
+    let _h = shm::Hold::new(table_lock());
+    if !collect_due() {
+        return 0;
+    }
+    // SAFETY: g->lock held; kill with signal 0 only asks whether the process is there.
+    unsafe {
+        let t = g_ptr();
+        let owner = (*t).collect_owner_pid;
+        if owner != 0
+            && (libc::kill(owner, 0) == 0 || errno() == libc::EPERM)
+            && now - (*t).collect_started_ns < kCollectClaimNs
+        {
+            return 0;
+        }
+        (*t).collect_owner_pid = libc::getpid();
+        (*t).collect_started_ns = now;
+        (*t).collect_token = (*t).collect_token.wrapping_add(1).max(1);
+        (*t).collect_token
+    }
+}
+
+/// Sets when the next collection is due, and ends the claim. Lock held.
+fn finish_collect_locked(token: u64, complete: bool, scan: Option<&Scan>) -> i32 {
+    let t = counters();
+    let (mut dead, mut bytes) = (0, 0);
+    // After a complete scan, wait for more than the candidates it found mapped: entries that lost their last port
+    // meanwhile were not looked for, and still count toward the next one.
+    if !complete || scan.is_some() {
         for i in 1..kEntries {
-            // SAFETY: g->lock held; ports is accessed atomically.
-            let used = unsafe { (*tb).entries[i].used };
-            if used && ports(i).load(Ordering::Acquire) <= 0 && !mapped[i] {
+            // SAFETY: g->lock held.
+            let (used, gen) = unsafe { ((*g_ptr()).entries[i].used, (*g_ptr()).entries[i].gen) };
+            if !used || ports(i) != 0 || (complete && scan.is_some_and(|s| !s.examined[i] || s.gen[i] != gen)) {
+                continue;
+            }
+            dead += 1;
+            bytes += file_size(i).load(Ordering::Relaxed) as i64;
+        }
+    }
+    let used = t.used.load(Ordering::Relaxed);
+    // Or when as many again have been made (a scan reads every process's maps).
+    t.collect_at.store((used * 2).clamp(kCollectMin, kEntries as i32 - 64), Ordering::Relaxed);
+    t.dead_collect_at.store(dead + kDeadCollectStep, Ordering::Relaxed);
+    t.dead_bytes_collect_at.store(bytes + kDeadBytesCollectStep, Ordering::Relaxed);
+    // SAFETY: g->lock held.
+    unsafe {
+        if token != 0 && (*g_ptr()).collect_token == token {
+            (*g_ptr()).collect_owner_pid = 0;
+        }
+    }
+    used
+}
+
+// Frees the entries that no port names and no process maps. The processes' maps are read without the table lock: an
+// entry taken up again meanwhile has another generation and stays. `token` is claim_collect()'s, 0 for a collection
+// that did not wait for a threshold.
+fn collect(token: u64) {
+    // SAFETY: a zeroed mapping is a valid Scan (bools, integers and bytes); unmapped at the end.
+    let map = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            size_of::<Scan>(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        let _h = shm::Hold::new(table_lock());
+        finish_collect_locked(token, false, None);
+        return;
+    }
+    // SAFETY: as above, and this call's alone.
+    let scan = unsafe { &mut *map.cast::<Scan>() };
+    {
+        let _h = shm::Hold::new(table_lock());
+        for i in 1..kEntries {
+            // SAFETY: g->lock held.
+            let (used, gen) = unsafe { ((*g_ptr()).entries[i].used, (*g_ptr()).entries[i].gen) };
+            if used && ports(i) == 0 {
+                scan.cand[i] = true;
+                scan.examined[i] = true;
+                scan.gen[i] = gen;
+                scan.remaining += 1;
+            }
+        }
+    }
+    let complete = scan.drop_mapped();
+    let mut freed = 0;
+    let used;
+    {
+        let _h = shm::Hold::new(table_lock());
+        for i in 1..kEntries {
+            // SAFETY: g->lock held.
+            let (live, gen) = unsafe { ((*g_ptr()).entries[i].used, (*g_ptr()).entries[i].gen) };
+            if complete && scan.cand[i] && live && gen == scan.gen[i] && ports(i) == 0 {
                 free_entry(i);
                 freed += 1;
             }
         }
+        used = finish_collect_locked(token, complete, Some(scan));
     }
-    // Next time when as many again have been made (a scan reads every process's maps).
-    // SAFETY: g->lock held.
-    let used_now = unsafe {
-        (*tb).collect_at = if (*tb).used * 2 < 1024 { 1024 } else { (*tb).used * 2 };
-        if (*tb).collect_at > kEntries as i32 - 64 {
-            (*tb).collect_at = kEntries as i32 - 64;
-        }
-        (*tb).used
-    };
+    // SAFETY: the mapping made above.
+    unsafe { libc::munmap(map, size_of::<Scan>()) };
     ilog!(
         kVm,
         "memory entries: %d freed, %d in use%s",
         freed as c_int,
-        used_now,
+        used,
         if complete { c"".as_ptr() } else { c" (a process could not be read)".as_ptr() }
     );
 }
@@ -731,7 +944,7 @@ fn retain_object(i: c_int, require_immutable: Option<bool>) -> Option<(bool, u64
     if require_immutable.is_some_and(|required| required != immutable) {
         return None;
     }
-    ports(i as usize).fetch_add(1, Ordering::AcqRel);
+    add_ref_locked(i as usize);
     Some((immutable, unsafe { (*tb).entries[i as usize].size }))
 }
 
@@ -767,7 +980,7 @@ fn reclaim_dead_remote() {
                     let eid = (*rm).entry_id;
                     (*rm).state.store(0, Ordering::Release);
                     if eid > 0 && (eid as usize) < kEntries {
-                        ports(eid as usize).fetch_sub(1, Ordering::AcqRel);
+                        drop_ref(eid as usize);
                     }
                 } else {
                     (*rm).state.store(1, Ordering::Release);
@@ -871,7 +1084,7 @@ fn publish_split_remote(
             // SAFETY: g->lock held; slot state == 0.
             unsafe {
                 (*tb).remote_hint = ((cand + 1) % kRemoteMaps) as i32;
-                ports(eid as usize).fetch_add(1, Ordering::AcqRel);
+                add_ref_locked(eid as usize);
                 fill_remote(rm, target_task, eid, prot, addr, len, offset, copy, imm);
             }
             return true;
@@ -884,56 +1097,41 @@ fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> 
     // Resolve the creator before taking the memory-object lock. IPC can call
     // port_gone while holding its own lock.
     let charged_pid = if ledger == Ledger::kNone { 0 } else { ipc::pid_of_task(ipc::current_task()) };
-    let tb = g_ptr();
-    // SAFETY: unlocked hint check matching C++ `g->collect_at && g->used >= g->collect_at` (re-checked under lock).
-    let maybe_collect = unsafe {
-        let ca = ptr::addr_of!((*tb).collect_at).read();
-        let u = ptr::addr_of!((*tb).used).read();
-        ca != 0 && u >= ca
-    };
-    if maybe_collect {
+    if collect_due() {
         reclaim_dead_remote();
+        let token = claim_collect();
+        if token != 0 {
+            collect(token);
+        }
     }
     let mut idx: c_int = -1;
-    {
-        let _h = shm::Hold::new(table_lock());
-        // SAFETY: g->lock held.
-        unsafe {
-            if (*tb).collect_at == 0 {
-                (*tb).collect_at = 1024;
-            }
-            if (*tb).used >= (*tb).collect_at {
-                collect();
-            }
-            let mut pass = 0;
-            while pass < 2 && idx < 0 {
-                for i in 1..kEntries {
-                    if !(*tb).entries[i].used {
-                        let owner = libc::getpid();
-                        (*tb).entries[i] = Entry {
-                            used: true,
-                            immutable,
-                            owner,
-                            ports: 1,
-                            size: len,
-                            ledger,
-                            charged_pid,
-                            ledger_tag: i32::from(ledger == Ledger::kTagged),
-                            ledger_flags: 0,
-                        };
-                        idx = i as c_int;
-                        break;
-                    }
-                }
-                if idx < 0 && pass == 0 {
-                    collect();
-                }
-                pass += 1;
-            }
-            if idx >= 0 {
-                (*tb).used += 1;
-            }
+    for pass in 0..2 {
+        if pass == 1 {
+            collect(0);
         }
+        let _h = shm::Hold::new(table_lock());
+        // SAFETY: g->lock held; a free slot has no reader of its references.
+        unsafe {
+            let tb = g_ptr();
+            let Some(i) = (1..kEntries).find(|&i| !(*tb).entries[i].used) else { continue };
+            let gen = (*tb).entries[i].gen.wrapping_add(1);
+            (*tb).entries[i] = Entry {
+                used: true,
+                immutable,
+                owner: libc::getpid(),
+                gen,
+                refs: 1,
+                size: len,
+                file_size: len,
+                ledger,
+                charged_pid,
+                ledger_tag: i32::from(ledger == Ledger::kTagged),
+                ledger_flags: 0,
+            };
+            counters().used.fetch_add(1, Ordering::Relaxed);
+            idx = i as c_int;
+        }
+        break;
     }
     if idx < 0 {
         logf!("ikernel: out of memory entries");
@@ -951,8 +1149,7 @@ fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> 
             // SAFETY: our fd.
             unsafe { libc::close(fd) };
         }
-        let _h = shm::Hold::new(table_lock());
-        free_entry(idx as usize);
+        discard_new_entry(idx);
         return -1;
     }
     *index = idx;
@@ -1638,11 +1835,11 @@ fn begin_cow_guard(addr: u64, len: u64, orig_prot: c_int) -> bool {
 }
 
 // Finalizes a cow_guard into a real MAP_PRIVATE | PROT_READ mapping on mem-<idx> if no
-// concurrent write invalidated the guard during the snapshot copy.
-fn commit_cow_guard(addr: u64, len: u64, idx: c_int, fd: c_int, orig_prot: c_int) {
+// concurrent write invalidated the guard during the snapshot copy. True: the source maps it now.
+fn commit_cow_guard(addr: u64, len: u64, idx: c_int, fd: c_int, orig_prot: c_int) -> bool {
     let mut lg = LocalGuard::new();
     let Some(slot) = lg.find_guard_slot(addr, len) else {
-        return; // Concurrent writer already dirtied and unprotected the range.
+        return false; // Concurrent writer already dirtied and unprotected the range.
     };
     let ro_prot = orig_prot & !PROT_WRITE;
     // SAFETY: maps the entry file over the guarded guest range.
@@ -1652,12 +1849,13 @@ fn commit_cow_guard(addr: u64, len: u64, idx: c_int, fd: c_int, orig_prot: c_int
         if !lg.restore_writes(slot, false) {
             lg.erase_slot_locked(slot);
         }
-        return;
+        return false;
     }
     let entry = lg.get_mut(slot);
     entry.entry_id = idx;
     entry.file_off = 0;
     entry.immutable = true;
+    true
 }
 
 fn abort_cow_guard(addr: u64, len: u64) {
@@ -1696,7 +1894,7 @@ pub fn port_gone(index: u64) {
     if g_ptr().is_null() || index == 0 || index >= kEntries as u64 {
         return;
     }
-    ports(index as usize).fetch_sub(1, Ordering::AcqRel);
+    drop_ref(index as usize);
 }
 
 /// Keep anonymous pages private until they are actually shared. The local map
@@ -2097,14 +2295,16 @@ pub fn vm_copy(src: u64, size: u64, dst: u64) -> c_int {
                 // SAFETY: the mapping made above.
                 unsafe { libc::munmap(tmp, size as usize) };
 
-                if guarded {
-                    commit_cow_guard(src, size, idx, fd, mi.prot);
-                }
+                let src_mapped = guarded && commit_cow_guard(src, size, idx, fd, mi.prot);
 
                 let dst_ok = map_snapshot_at(dst, size, idx, 0, dst_prot, snap_prot, fd);
                 // SAFETY: our fd.
                 unsafe { libc::close(fd) };
-                port_gone(idx as u64);
+                if src_mapped || dst_ok {
+                    port_gone(idx as u64);
+                } else {
+                    discard_new_entry(idx);
+                }
                 if dst_ok {
                     ilog!(
                         kVm,
@@ -2122,7 +2322,7 @@ pub fn vm_copy(src: u64, size: u64, dst: u64) -> c_int {
                 }
                 // SAFETY: our fd.
                 unsafe { libc::close(fd) };
-                port_gone(idx as u64);
+                discard_new_entry(idx);
             }
         }
     }
@@ -2263,7 +2463,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
             }
             // SAFETY: our fd.
             unsafe { libc::close(fd) };
-            port_gone(idx as u64);
+            discard_new_entry(idx);
             return 6;
         }
         let copy_error = if purgeable.is_some() {
@@ -2277,7 +2477,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
         if copy_error != 0 {
             // SAFETY: the backing has not been published.
             unsafe { libc::close(fd) };
-            port_gone(idx as u64);
+            discard_new_entry(idx);
             return copy_error;
         }
 
@@ -2301,7 +2501,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
                         drop(lg);
                         // SAFETY: this call owns the unpublished file.
                         unsafe { libc::close(fd) };
-                        port_gone(idx as u64);
+                        discard_new_entry(idx);
                         return kKernInvalidAddress;
                     }
                 }
@@ -2314,7 +2514,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
             if r == libc::MAP_FAILED {
                 // SAFETY: our fd.
                 unsafe { libc::close(fd) };
-                port_gone(idx as u64);
+                discard_new_entry(idx);
                 return 1;
             }
             let mut lg = LocalGuard::new();
@@ -2346,7 +2546,7 @@ pub fn assign_ownership(index: u64, target_pid: Option<i32>, tag: i32, flags: i3
     }
     ensure_table();
     let _h = shm::Hold::new(table_lock());
-    if ports(index as usize).load(Ordering::Acquire) <= 0 {
+    if ports(index as usize) == 0 {
         return false;
     }
     // SAFETY: index checked, object metadata protected by the shared lock.
@@ -2400,18 +2600,39 @@ pub(crate) fn set_entry_ledger_for_test(index: usize, used: bool, ledger: Ledger
     // SAFETY: g->lock held; caller passes index in 1..kEntries.
     unsafe {
         let tb = g_ptr();
-        (*tb).entries[index] = Entry { used, ports: i32::from(used), ledger, ..Default::default() };
+        (*tb).entries[index] = Entry { used, refs: u64::from(used), ledger, ..Default::default() };
     }
 }
 
-/// Grows an entry's file so a mapping that reaches past the object's end reads zeros there instead of raising SIGBUS.
-fn grow_file(fd: c_int, want: u64) {
-    // SAFETY: fstat/ftruncate on our fd.
-    unsafe {
-        let mut st: libc::stat = core::mem::zeroed();
-        if libc::fstat(fd, &mut st) == 0 && (st.st_size as u64) < want {
-            let _ = libc::ftruncate(fd, want as libc::off_t);
+/// Grows entry i's file so a mapping that reaches past the object's end reads zeros there instead of raising SIGBUS.
+/// Under the lock, so that of two growing it at once the shorter does not cut the longer. The caller holds a
+/// reference. False: the file is still too short.
+fn grow_file(fd: c_int, i: usize, want: u64) -> bool {
+    if want > i64::MAX as u64 {
+        return false;
+    }
+    let _h = shm::Hold::new(table_lock());
+    if want <= file_size(i).load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: ftruncate on our fd. Only this function changes the length of a live entry's file.
+    while unsafe { libc::ftruncate(fd, want as libc::off_t) } != 0 {
+        if errno() != libc::EINTR {
+            return false;
         }
+    }
+    file_size(i).store(want, Ordering::Release);
+    refs(i).fetch_add(kSizeSeqStep, Ordering::AcqRel);
+    true
+}
+
+/// A reference held while an entry is mapped, so that a collection neither unlinks its file before it is opened nor
+/// misses the mapping it has not made yet.
+struct Pin(usize);
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        drop_ref(self.0);
     }
 }
 
@@ -2429,17 +2650,19 @@ pub fn map_entry(
 ) -> c_int {
     let index = entry_index(index);
     ensure_table();
-    let e = {
-        let _h = shm::Hold::new(table_lock());
-        if index == 0 || index >= kEntries as u64 {
-            return 4;
-        }
-        // SAFETY: g->lock held; index in 1..kEntries.
-        unsafe { (*g_ptr()).entries[index as usize] }
-    };
-    if !e.used {
+    if index == 0 || index >= kEntries as u64 {
         return 4;
     }
+    let (e, _pin) = {
+        let _h = shm::Hold::new(table_lock());
+        // SAFETY: g->lock held; index in 1..kEntries.
+        let e = unsafe { (*g_ptr()).entries[index as usize] };
+        if !e.used {
+            return 4;
+        }
+        add_ref_locked(index as usize);
+        (e, Pin(index as usize))
+    };
     if size == 0 {
         size = if e.size > offset { e.size - offset } else { 0 };
     }
@@ -2449,15 +2672,18 @@ pub fn map_entry(
     }
 
     let use_private = copy || e.immutable;
-    let need_grow = offset + len > e.size;
+    let Some(end) = offset.checked_add(len) else { return 4 };
+    let need_grow = end > e.file_size;
     let fd = fd_for(index as c_int, use_private && !need_grow);
     if fd < 0 {
         return 4;
     }
     // The mapping may reach past the object's end (rounded sizes, offsets into it): grow
     // the file so those pages read as zeros instead of raising SIGBUS.
-    if need_grow {
-        grow_file(fd, offset + len);
+    if need_grow && !grow_file(fd, index as usize, end) {
+        // SAFETY: our fd.
+        unsafe { libc::close(fd) };
+        return kKernResourceShortage;
     }
     let mut addr = *addr_io;
     // Reserve the range like an anonymous allocation, then put the object there.
@@ -2725,12 +2951,20 @@ pub fn map_entry_remote(
         port_gone(index);
         return 4;
     }
-    if offset + len > e.size {
+    let Some(end) = offset.checked_add(len) else {
+        port_gone(index);
+        return 4;
+    };
+    if end > e.file_size {
         let fd = fd_for(index as c_int, false);
+        let grown = fd >= 0 && grow_file(fd, index as usize, end);
         if fd >= 0 {
-            grow_file(fd, offset + len);
             // SAFETY: our fd.
             unsafe { libc::close(fd) };
+        }
+        if !grown {
+            port_gone(index);
+            return kKernResourceShortage;
         }
     }
     let mut align = vm::kPage;
@@ -3006,11 +3240,170 @@ mod tests {
         assert_eq!((lo, hi, off), (0x7f0000000, 0x7f0004000, 0x2000));
         assert_eq!(&perms[..4], b"rw-s");
         assert_eq!(trim_spaces(rest), b"/data/x/.ikernel-shm/mem-42");
-        let mut mapped = [false; kEntries];
-        note_mapped_line(l, &mut mapped);
-        assert!(mapped[42]);
+        // SAFETY: a zeroed Scan is valid (bools, integers and bytes).
+        let mut scan: Box<Scan> = unsafe { Box::new_zeroed().assume_init() };
+        (scan.cand[42], scan.cand[43], scan.remaining) = (true, true, 2);
+        scan.line[..l.len()].copy_from_slice(l);
+        scan.note_mapped_line(l.len());
+        scan.note_mapped_line(l.len());
+        assert_eq!((scan.cand[42], scan.cand[43], scan.remaining), (false, true, 1));
         let (_, _, _, _, rest) = parse_maps_line(b"1000-2000 r--p 00000000 00:00 0").unwrap();
         assert!(rest.is_empty());
+    }
+
+    /// Runs the calling test alone in a process of its own, as the table, the process list and the directory of the
+    /// entries' files are the whole process's. True: this is that process.
+    fn alone(test: &str) -> bool {
+        const CHILD: &str = "IKERNEL_TEST_MEMOBJ";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            let scratch = std::env::temp_dir().join(format!("ikernel-memobj-{}", std::process::id()));
+            std::fs::create_dir(&scratch).unwrap();
+            crate::path::set_shm_parent(&std::ffi::CString::new(scratch.as_os_str().as_encoded_bytes()).unwrap());
+            shm::init();
+            ipc::init(1);
+            proc::init_first(1);
+            init();
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("memobj::tests::{test}")])
+            .env(CHILD, test)
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        let text = String::from_utf8_lossy(&text);
+        assert!(output.status.success() && text.contains("1 passed"), "{text}");
+        false
+    }
+
+    fn scratch_gone() {
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("ikernel-memobj-{}", std::process::id())));
+    }
+
+    fn dead() -> (i32, i64) {
+        (counters().dead_entries.load(Ordering::Acquire), counters().dead_bytes.load(Ordering::Acquire))
+    }
+
+    fn live(i: c_int) -> bool {
+        let _h = shm::Hold::new(table_lock());
+        // SAFETY: g->lock held.
+        unsafe { (*g_ptr()).entries[i as usize].used }
+    }
+
+    fn backing(len: u64) -> (c_int, c_int) {
+        let mut i = 0;
+        let fd = new_backing(len, &mut i, false, Ledger::kNone);
+        assert!(fd >= 0 && i > 0);
+        (i, fd)
+    }
+
+    #[test]
+    fn unmapped_files_are_taken_back_by_their_size_and_number() {
+        if !alone("unmapped_files_are_taken_back_by_their_size_and_number") {
+            return;
+        }
+        let close = |fd| {
+            // SAFETY: the test's fd.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        };
+        // One that stays mapped here, one that only takes space.
+        let (kept, fd) = backing(vm::kPage);
+        // SAFETY: a shared mapping of the test's file.
+        let map = unsafe { libc::mmap(ptr::null_mut(), vm::kPage as usize, PROT_READ, libc::MAP_SHARED, fd, 0) };
+        assert_ne!(map, libc::MAP_FAILED);
+        close(fd);
+        port_gone(kept as u64);
+        assert_eq!(dead(), (1, vm::kPage as i64));
+        // A file grown for a mapping counts with the length it has then, and is not cut by a shorter wish.
+        let (big, fd) = backing(vm::kPage);
+        let grown = kDeadBytesCollectStep as u64;
+        assert!(grow_file(fd, big as usize, grown));
+        assert!(grow_file(fd, big as usize, 2 * vm::kPage));
+        // SAFETY: fstat on the test's fd.
+        unsafe {
+            let mut st: libc::stat = core::mem::zeroed();
+            assert_eq!(libc::fstat(fd, &mut st), 0);
+            assert_eq!(st.st_size as u64, grown);
+        }
+        close(fd);
+        // Taken up again and let go: counted once.
+        port_gone(big as u64);
+        assert_eq!(dead(), (2, vm::kPage as i64 + grown as i64));
+        assert!(retain_object(big, None).is_some());
+        assert_eq!(dead(), (1, vm::kPage as i64));
+        port_gone(big as u64);
+        // 32 MiB that nothing maps: the next entry takes them back, long before 1024 entries are in use.
+        assert!(collect_due());
+        let (next, fd) = backing(vm::kPage);
+        close(fd);
+        assert_eq!(next, big); // its number is free for the next one
+        assert!(live(kept));
+        assert_eq!(counters().used.load(Ordering::Relaxed), 2);
+        assert_eq!(dead(), (1, vm::kPage as i64));
+        assert!(!collect_due());
+        // The same after 64 small ones, above the one known to be mapped.
+        let mut small = Vec::new();
+        for _ in 0..kDeadCollectStep {
+            let (i, fd) = backing(vm::kPage);
+            close(fd);
+            small.push(i);
+        }
+        small.iter().for_each(|&i| port_gone(i as u64));
+        assert!(collect_due());
+        discard_new_entry(next);
+        let (last, fd) = backing(vm::kPage);
+        close(fd);
+        assert!(live(kept) && small.iter().all(|&i| i == last || !live(i)));
+        assert_eq!(dead(), (1, vm::kPage as i64));
+        assert_eq!(counters().used.load(Ordering::Relaxed), 2);
+        // Unmapped, the first goes too. A collection another live process runs is not run twice.
+        // SAFETY: the mapping made above; g->lock held for the claim.
+        unsafe {
+            libc::munmap(map, vm::kPage as usize);
+            let _h = shm::Hold::new(table_lock());
+            counters().dead_collect_at.store(1, Ordering::Relaxed);
+            (*g_ptr()).collect_owner_pid = libc::getppid();
+            (*g_ptr()).collect_started_ns = monotonic_ns();
+        }
+        assert_eq!(claim_collect(), 0);
+        // SAFETY: as above.
+        unsafe {
+            let _h = shm::Hold::new(table_lock());
+            (*g_ptr()).collect_started_ns -= kCollectClaimNs;
+        }
+        let token = claim_collect();
+        assert_ne!(token, 0);
+        collect(token);
+        assert!(!live(kept));
+        assert_eq!(dead(), (0, 0));
+        scratch_gone();
+    }
+
+    #[test]
+    fn references_dropped_at_once_leave_the_counters_right() {
+        if !alone("references_dropped_at_once_leave_the_counters_right") {
+            return;
+        }
+        let (i, fd) = backing(vm::kPage);
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                s.spawn(move || {
+                    for k in 0..2000 {
+                        assert!(retain_object(i, None).is_some());
+                        if t == 0 && k % 50 == 0 {
+                            assert!(grow_file(fd, i as usize, (k / 50 + 2) * vm::kPage));
+                        }
+                        port_gone(i as u64);
+                    }
+                });
+            }
+            port_gone(i as u64);
+        });
+        assert_eq!(ports(i as usize), 0);
+        assert_eq!(dead(), (1, 41 * vm::kPage as i64));
+        discard_new_entry(i);
+        assert_eq!(dead(), (0, 0));
+        scratch_gone();
     }
 
     #[test]
@@ -3225,9 +3618,9 @@ mod tests {
             // SAFETY: g->lock held; entries[1..=3] are in bounds.
             unsafe {
                 let tb = g_ptr();
-                (*tb).entries[1] = Entry { used: true, ledger: Ledger::kNone, ..Default::default() };
-                (*tb).entries[2] = Entry { used: true, ledger: Ledger::kTagged, ..Default::default() };
-                (*tb).entries[3] = Entry { used: true, ledger: Ledger::kPurgeable, ..Default::default() };
+                (*tb).entries[1] = Entry { used: true, refs: 1, ledger: Ledger::kNone, ..Default::default() };
+                (*tb).entries[2] = Entry { used: true, refs: 1, ledger: Ledger::kTagged, ..Default::default() };
+                (*tb).entries[3] = Entry { used: true, refs: 1, ledger: Ledger::kPurgeable, ..Default::default() };
             }
         }
         assert_eq!(ledger_of(1), Ledger::kNone);

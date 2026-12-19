@@ -53,6 +53,10 @@ which turns them off.
   straight into the MIG reply; ours keeps one buffer.
 * A fixed range is claimed under one hold of the allocator's lock [#3450](https://github.com/tiann/iDroid/commit/6b2ccb1), and large untagged
   mappings go to the heap range last [#3326](https://github.com/tiann/iDroid/commit/ef97290).
+* A shared memory file that nothing names or maps is taken back once 64 of them or 32 MiB have gathered, not only when
+  1024 objects are in use, and the processes' maps are read without the table lock
+  [#2960](https://github.com/tiann/iDroid/commit/00624fe). Growing a file for a mapping is serialised, and a mapping
+  that cannot grow it is refused.
 
 ## Already in ours
 
@@ -77,7 +81,6 @@ which turns them off.
 
 Worth a later pass, and compared with our code unless it says otherwise:
 
-* [#2960](https://github.com/tiann/iDroid/commit/00624fe) earlier reclaim of unmapped shared files. A large change to the memory objects.
 * [#3635](https://github.com/tiann/iDroid/commit/17b09ff) System V semaphore sets.
 * [#3659](https://github.com/tiann/iDroid/commit/c0887a2) `TASK_SUPPRESSION_POLICY`.
 * [#3177](https://github.com/tiann/iDroid/commit/c2b948e) QoS to Linux nice. It overlaps our scheduler tiers and needs a switch and a phone A/B run.
