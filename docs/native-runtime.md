@@ -13,13 +13,14 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/c554e1d05e7e70794c91dd455c6fee82175e46c1).
-The GPL-3.0-or-later submodule, C++ reference and guest builder use `c554e1d0`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/ab9709aa20dbaf95ee869b212f636d0078855cc0).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `ab9709aa`.
 The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
-The [December 16 reference update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1)
-brings in the newer guest utilities and GPU patches. The Rust kernel
-remains separately maintained. The reference update alone does not port
-the C++ syscall changes.
+The [December 18 reference update](https://github.com/tiann/iDroid/compare/c554e1d05e7e70794c91dd455c6fee82175e46c1...ab9709aa20dbaf95ee869b212f636d0078855cc0)
+follows the [December 16 update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1).
+It also ports eight upstream C++ syscall fixes to the Rust kernel. The
+[port notes](port-handoff/idroid-ab9709aa.md) list them and the fixes not ported.
+The Rust kernel remains separately maintained.
 The upstream C++ runtime provides a comparison target. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.
@@ -476,6 +477,13 @@ must reuse the root without extracting the image again.
   shared mixer reported 37 underruns, 2,848 frames dropped and `slips +14794/-815`. Host tests verified
   opposite-channel ramps byte for byte through the generated driver code and, separately, through real sockets
   on connect and reconnect. Playback quality remains unverified on the phone.
+  **Microphone (2026-12-18, host-tested, not booted):** the driver's `DigitalMic` input opens
+  `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand` at its start and is published only when both open. iKernel
+  (`bsd.rs` `open_microphone`) maps them, for `audiomxd` only, onto `mic-pcm.fifo` and `mic-demand.fifo` beside the
+  root. `xnuhost`'s mic link (`ikernel_host/mic_link.rs`) makes the FIFOs before ikernel starts and records through
+  its own `bin/oneios-audio` only while iOS asks: 5 ms periods, stereo S16LE, at most two of iOS's input cycles
+  queued (older frames are dropped first). Before this no iKernel boot had a microphone. `ONEIOS_IKERNEL_MIC=0`
+  turns it off; [docs/hardware.md](hardware.md) section 6, "iKernel: no microphone at all".
   Rebuild with `oneios-tool build ikernel rust guest --guest-parts audio`. While iOS is stopped, stage the
   rebuilt iKernel and install the driver with
   `oneios-tool phone ikernel sync-v54 --audio-driver out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver`.
@@ -609,6 +617,21 @@ On wake, check for `AOTEnable -> display power ON` and the normal 120 Hz request
 Compare the panel driver's refresh and accepted flips when validating its physical rate.
 With AOD disabled, check for panel off. Confirm lock and wake preserve both processes.
 
+An off request (`RequestPowerChange(0)`) while AOD shows no longer turns the panel off.
+Users reported that a lock entered AOD and then powered the whole panel off. With
+`AOTEnable` (or parameter 20) armed and the panel in AOD, iKernel now keeps the panel in
+AOD at 1 Hz until the next wake request. iOS lowers its brightness to the floor before
+that off request, so the hold sends the level from AOD entry again, and the host caps it
+to the OLED dim level. While the hold is active, iOS's brightness changes stay in iKernel,
+and an `AOTEnable` clear cannot wake the panel to 120 Hz. A wake request ends the hold.
+With AOD off in Settings, iOS sets no `AOTEnable`, so the same off request still turns the
+panel off. The host test `display_off_during_aod_holds_the_panel_in_aod_until_wake` covers
+the frames in order. Not yet booted. On a phone, check for
+`display off asked during AOD -> panel stays in AOD` after the lock, then the panel at
+1 Hz until a power-key wake. Also check whether the lock-screen clock continues to update
+during the hold. iOS believes the display is off then and can stop drawing AOD frames.
+The hold also ignores iOS's own reasons to turn AOD off, for example a face-down phone.
+
 ### Zero-copy DMA-BUF KMS scanout (`scanout_link.rs`, `display.rs`)
 
 After Reims acknowledges a context close and drops its surface holds, the GPU host makes the
@@ -721,6 +744,9 @@ The [second pass](port-handoff/idroid-next.md) covers kqueue teardown, socket
 readiness, VM and memory accounting, Mach semaphore and process exit ordering,
 workgroup sizes, one-time initialization, IOSurface values and GPU transport.
 Run `oneios-tool phone ikernel backportcheck` with the takeover root stopped.
+
+The [December 18 update](port-handoff/idroid-ab9709aa.md) moves the reference to `ab9709aa`.
+It ports eight kernel fixes and rebases the GPU patches. None of it ran on a phone yet.
 
 The [December 15 review](port-handoff/idroid-c5efe1f5.md) covers the update to
 `c5efe1f5`, the named-semaphore and Mach handle fixes verified on the S24 Ultra,

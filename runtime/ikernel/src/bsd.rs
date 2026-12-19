@@ -287,6 +287,47 @@ fn open_haptic(flags: c_int) -> Sys {
     }
 }
 
+/// The microphone FIFOs beside the root (kernel/bsd.cpp open_microphone): `mic-pcm.fifo` carries 48 kHz stereo S16LE
+/// from xnuhost's mic link (ikernel_host/mic_link.rs) and `mic-demand.fifo` the driver's one-byte requests, one per
+/// input cycle. xnuhost makes both (0600, its own uid) before ikernel starts; iDroidAudio.driver opens them once, at
+/// its Initialize, and publishes the `DigitalMic` input device only when both opened. Guest processes share the host
+/// uid, so only the audio server (audiomxd) of an iPhone gets them, read-only PCM and read-write demand, non-blocking.
+fn open_microphone(flags: c_int, demand: bool) -> Sys {
+    let mode = if demand { O_RDWR } else { O_RDONLY };
+    unsafe {
+        if !crate::identity::phone()
+            || cbuf(&*crate::g_exe_path.get()) != c"/usr/libexec/audiomxd"
+            || flags & O_ACCMODE != mode
+            || flags & O_NONBLOCK == 0
+        {
+            return Sys::fail(d::EACCES_);
+        }
+        let mut fifo = [0 as c_char; path::kMax];
+        let name = if demand { c"mic-demand.fifo" } else { c"mic-pcm.fifo" };
+        if snprintf(fifo.as_mut_ptr(), fifo.len(), c"%s/../%s".as_ptr(), path::root().as_ptr(), name.as_ptr())
+            >= fifo.len() as c_int
+        {
+            return Sys::fail(d::ENAMETOOLONG_);
+        }
+        let fd = open(fifo.as_ptr(), mode | O_NONBLOCK | O_NOFOLLOW | (flags & O_CLOEXEC));
+        if fd < 0 {
+            // No FIFO: xnuhost's mic link is off (ONEIOS_IKERNEL_MIC=0) or failed. The driver then publishes no input.
+            return host(fd);
+        }
+        let mut st = zeroed::<libc::stat>();
+        if fstat(fd, &mut st) != 0
+            || st.st_mode & S_IFMT != S_IFIFO
+            || st.st_uid != getuid()
+            || st.st_mode & 0o7777 != 0o600
+            || st.st_nlink != 1
+        {
+            close(fd);
+            return Sys::fail(d::EACCES_);
+        }
+        host(fd)
+    }
+}
+
 unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
     let mut host_path = [0; path::kMax];
     let follow = dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_) == 0;
@@ -349,6 +390,8 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/idroid-camera-stream" => return open_camera(lflags, 5),
             b"/dev/idroid-camera-front-stream" => return open_camera(lflags, 7),
             b"/dev/idroid-haptic" => return open_haptic(lflags),
+            b"/dev/idroid-mic-pcm" => return open_microphone(lflags, false),
+            b"/dev/idroid-mic-demand" => return open_microphone(lflags, true),
             b"/dev/btwake" if crate::bt::is_available() => return crate::bt::open_wake(lflags),
             b"/dev/cu.bluetooth" | b"/dev/uart.bluetooth" | b"/dev/bt-hci" if crate::bt::is_available() => {
                 return crate::bt::open_device(lflags)
@@ -545,6 +588,24 @@ fn rlimit_resource(r: u64) -> Option<RlimitResource> {
     })
 }
 
+/// No limit is RLIM_INFINITY on both sides, which Darwin spells INT64_MAX and Linux ~0. A
+/// guest must read Darwin's value: V8 checks that RLIMIT_DATA's is not -1 (iDroid #3328).
+const DARWIN_RLIM_INFINITY: u64 = i64::MAX as u64;
+
+/// A Darwin limit as the host's: Darwin's infinity, and anything above it, is unlimited.
+fn rlimit_to_host(v: u64) -> u64 {
+    if v >= DARWIN_RLIM_INFINITY {
+        libc::RLIM_INFINITY
+    } else {
+        v
+    }
+}
+
+/// A host limit as Darwin's: the host's infinity is Darwin's INT64_MAX.
+fn rlimit_to_darwin(v: u64) -> u64 {
+    v.min(DARWIN_RLIM_INFINITY)
+}
+
 unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
     static NOFILE_CUR: AtomicU64 = AtomicU64::new(u64::MAX);
     static NOFILE_MAX: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -553,15 +614,18 @@ unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
     };
     unsafe {
         if n == B_setrlimit {
-            let rl = ptr::read_unaligned(gp::<rlimit>(a[1]));
+            let mut rl = ptr::read_unaligned(gp::<rlimit>(a[1]));
             // Keep the host's RLIMIT_NOFILE intact: ikernel places internal descriptors (log,
             // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
             // the hard limit in an unprivileged process would permanently break them.
             if r == RLIMIT_NOFILE {
+                // Kept as the guest gave them, so they read back unchanged.
                 NOFILE_CUR.store(rl.rlim_cur, Ordering::Relaxed);
                 NOFILE_MAX.store(rl.rlim_max, Ordering::Relaxed);
             } else {
-                setrlimit(r, &rl);
+                rl.rlim_cur = rlimit_to_host(rl.rlim_cur);
+                rl.rlim_max = rlimit_to_host(rl.rlim_max);
+                setrlimit(r, &rl); // best effort
             }
             return Sys::ok(0);
         }
@@ -572,6 +636,9 @@ unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
             rl.rlim_max = NOFILE_MAX.load(Ordering::Relaxed);
         } else if getrlimit(r, &mut rl) != 0 {
             return Sys::fail(d::err(errno()));
+        } else {
+            rl.rlim_cur = rlimit_to_darwin(rl.rlim_cur);
+            rl.rlim_max = rlimit_to_darwin(rl.rlim_max);
         }
         ptr::write_unaligned(gp(a[1]), rl);
     }
@@ -2214,7 +2281,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_access | B_faccessat => unsafe {
             let mut hp = [0u8; path::kMax];
             let e = if num == B_access {
-                path::resolve(gstr(a[0]), true, &mut hp, None, None)
+                // A NULL guest path faults, as XNU answers it (iDroid #3291).
+                if a[0] == 0 {
+                    d::EFAULT_
+                } else {
+                    path::resolve(gstr(a[0]), true, &mut hp, None, None)
+                }
             } else {
                 at_path(a[0] as i64, a[1], true, &mut hp)
             };
@@ -2294,7 +2366,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_readlink | B_readlinkat => unsafe {
             let mut hp = [0u8; path::kMax];
             let e = if num == B_readlink {
-                path::resolve(gstr(a[0]), false, &mut hp, None, None)
+                // A NULL guest path faults, as XNU answers it (iDroid #3291).
+                if a[0] == 0 {
+                    d::EFAULT_
+                } else {
+                    path::resolve(gstr(a[0]), false, &mut hp, None, None)
+                }
             } else {
                 at_path(a[0] as i64, a[1], false, &mut hp)
             };
@@ -2321,11 +2398,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             Sys::ok(0)
         }
         B_mprotect => {
-            let addr = vm::round_down(a[0]);
-            let len = vm::round_up(a[0].wrapping_add(a[1]).wrapping_sub(addr));
-            if !vm::range_in_guest(addr, len) {
+            let addr = a[0];
+            let Some(len) = vm::mprotect_range(addr, a[1]) else {
                 return Sys::fail(d::EINVAL_);
-            }
+            };
             let prot = linux_prot(a[2]);
             if prot & PROT_WRITE != 0 {
                 vm::note_ro_cache_write(addr, len);
@@ -2941,6 +3017,15 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rlimit_infinity_converts_between_darwin_and_the_host() {
+        assert_eq!(rlimit_to_host(DARWIN_RLIM_INFINITY), libc::RLIM_INFINITY);
+        assert_eq!(rlimit_to_host(u64::MAX), libc::RLIM_INFINITY);
+        assert_eq!(rlimit_to_host(4096), 4096);
+        assert_eq!(rlimit_to_darwin(libc::RLIM_INFINITY), DARWIN_RLIM_INFINITY);
+        assert_eq!(rlimit_to_darwin(4096), 4096);
+    }
 
     #[test]
     fn audio_workgroups_and_qos_agree_with_the_advertised_cpu_count() {
