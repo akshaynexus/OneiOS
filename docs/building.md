@@ -561,7 +561,7 @@ prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikerne
 oneios-tool build ikernel                                        # default: rust + gpuhost -> out/ikernel/bin/{ikernel,ikernel-gpuhost}
 oneios-tool build ikernel all --skip gpu                         # standard targets except GPU
 oneios-tool build ikernel fwprep                                 # Rust oneios-fwprep -> bin/fwprep (Android) + host/fwprep
-oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
+oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,camera-zoom,oneios-app
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
 oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle]
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
@@ -572,7 +572,7 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 | `rust` | Rust `runtime/ikernel` (`aarch64-linux-android`, static) | `bin/ikernel` |
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
-| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench` with `--guest-parts`. Omitting the option selects all ten. Linux uses the xtool SDK and embeds source for four Metal tests. | Signed guest files under `guest/` in root layout, benchmark pair under `bench/` |
+| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench` with `--guest-parts`. Omitting the option selects all eleven. Linux uses the xtool SDK and embeds source for four Metal tests. | Signed guest files under `guest/` in root layout, benchmark pair under `bench/` |
 | `gpu` | Reims `35ae0d81`, Metal2Vulkan `13d88d6e`, libadrenotools and Mesa Turnip from iDroid’s `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
@@ -631,7 +631,7 @@ compatibility declarations only for types or properties that its headers lack. T
 Mach-O. On macOS, run `codesign --verify` on a copy of `reims-graphics` outside the bundle so the verifier
 checks the embedded signature without expecting a bundle resource seal.
 
-For a split build, run `oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app`
+For a split build, run `oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app`
 on the guest build host. Transfer the resulting `out/ikernel/guest/` files to the same relative paths on Linux,
 including the empty `wire-version-3` file. Use the same checkout revision on both hosts. Install the Android
 target for Reims with `rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android`
@@ -1347,7 +1347,7 @@ Omit unneeded guest parts and their matching file options. Running just `$T phon
 refreshes the existing root's policy, registry, identity and preferences.
 
 ```sh
-$T build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
+$T build ikernel guest --guest-parts dns,camera,ultra-island,camera-zoom,oneios-app
 G=out/ikernel/guest
 $T phone ikernel sync-v54 \
   --dns "$G/usr/libexec/idroid-dns" \

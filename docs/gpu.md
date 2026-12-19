@@ -34,6 +34,9 @@ On 2026-12-15 the S24 Ultra with this library on 24B156 queued its first direct
 Vulkan frame at 1440×3120 and passed 1,700 swaps. The log did not establish that
 WidgetRenderer used format 542. The separate camera compute pipeline
 `postDemosaicProcStage_dotFix` still requested a storage format for texture slot 3.
+The native Metal overlay now selects signed or unsigned storage-image variants
+from the texture bound at dispatch. A lavapipe regression covers switching and
+reusing the variants; the camera shader and S26 Ultra still need phone validation.
 The S25 Ultra has not been booted with this fix. Check WidgetRenderer for the
 format 542 refusal and verify that widgets draw after lock and wake. The report
 does not establish that this pipeline caused the separate backboardd abort.

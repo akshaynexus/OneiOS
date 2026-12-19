@@ -606,6 +606,13 @@ clocks_top_pick() { # <xnuhost to ask>
 clock_top() { # <list of numbers>: the largest
     awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/ && $i + 0 > m) m = $i + 0 } END { if (m) print m }'
 }
+cpu_freq_pick() { # <available-frequencies file> <want kHz>: highest OPP <= want, else lowest
+    awk -v want="$2" '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) {
+        v = $i + 0
+        if (v <= want && (pick == 0 || v > pick)) pick = v
+        if (lo == 0 || v < lo) lo = v
+    } } END { if (pick) print pick; else if (lo) print lo }' "$1" 2>/dev/null
+}
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
@@ -638,13 +645,12 @@ clocks_save() {
         # docs/hardware.md 7d, would otherwise hold the whole session there).
         [ "$CLOCKS_TOP" != oneui ] || [ "$mx" -ge "$hi" ] || top=$mx
         [ "$top" -ge $((hi / 100 * 60)) ] || top=$((hi / 100 * 60))
-        if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
-            case "${pol##*/}" in
-                policy0) boot_top=2112000 ;;
-                policy6) boot_top=2438400 ;;
-                *) boot_top=$top ;;
-            esac
-            [ "$top" -le "$boot_top" ] || top=$boot_top
+        # Snap the ceiling to a real CPU OPP: writing a raw percentage can fall between OPPs and silently cost
+        # another step. The S26 Ultra keeps One UI's ceiling here, not an extra hard-coded baseline cap.
+        opp="$pol/scaling_available_frequencies"
+        if [ -r "$opp" ]; then
+            pick=$(cpu_freq_pick "$opp" "$top")
+            [ -z "$pick" ] || top=$pick
         fi
         echo "${pol#"$T"}/scaling_max_freq $mx $top" >> "$out"
     done
@@ -1213,7 +1219,9 @@ soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
     for node in /sys/kernel/gpu/gpu_max_clock /sys/class/kgsl/kgsl-3d0/max_gpuclk; do
         top=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
         case "$top" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:unsaved"; continue ;; esac
-        want=$(gpu_freq_pick "$node" "$((top * SOC_PCT / 100))")
+        # Android's /system/bin/sh (mksh) arithmetic is 32-bit: multiplying a Hz clock by 100 overflows
+        # (1.3 GHz * 100 wraps to 11.5 MHz), and gpu_freq_pick then falls back to the lowest OPP (160 MHz).
+        want=$(gpu_freq_pick "$node" "$((top / 100 * SOC_PCT))")
         case "$want" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:no-opp"; continue ;; esac
         if [ "$want" -le 0 ] || [ "$want" -gt "$top" ]; then
             gpu_ok=0; out="$out $node:invalid-opp"; continue
@@ -1238,15 +1246,12 @@ soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
 soc_verify_boot_clocks() {
     for p in 0 6; do
         node="/sys/devices/system/cpu/cpufreq/policy$p/scaling_max_freq"
-        case "$p" in
-            0) limit=2112000 ;;
-            6) limit=2438400 ;;
-        esac
         want=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
+        hi=$(cat "$T${node%/scaling_max_freq}/cpuinfo_max_freq" 2>/dev/null)
         read -r got < "$T$node" 2>/dev/null || return 1
-        case "$want:$got" in *[!0-9:]*|:*|*:) return 1 ;; esac
-        [ "$want" -gt 0 ] && [ "$got" -gt 0 ] || return 1
-        [ "$want" -le "$limit" ] && [ "$got" -le "$want" ] || return 1
+        case "$want:$got:$hi" in *[!0-9:]*|:*|*::*|*:) return 1 ;; esac
+        [ "$want" -gt 0 ] && [ "$got" -gt 0 ] && [ "$hi" -gt 0 ] || return 1
+        [ "$want" -le "$hi" ] && [ "$got" -le "$want" ] || return 1
     done
 }
 

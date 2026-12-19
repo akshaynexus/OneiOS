@@ -48,6 +48,9 @@ pub const FLAG_SHOWING: u32 = 1 << 0;
 /// `RELEASED` flag bit 0: one release sync_file fd is attached.
 pub const FLAG_RELEASE_FENCE: u32 = 1 << 0;
 
+/// Bound on waiting for the restore/blank KMS fence at wake before committing the waiting frame anyway.
+const BLANK_FENCE_WAIT_MS: i32 = 100;
+
 /// One 64-byte wire packet (all fields little-endian).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Packet {
@@ -1501,6 +1504,11 @@ fn receiver_main(
                     blank_fence_slot = Some(nfds);
                     fds[nfds] = libc::pollfd { fd: bf.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                     nfds += 1;
+                    // A blank/restore commit issued while the panel was off can leave its fence unsignaled on
+                    // SM8850; do not wait forever on the first post-wake frame.
+                    if !(0..=BLANK_FENCE_WAIT_MS).contains(&timeout_ms) {
+                        timeout_ms = BLANK_FENCE_WAIT_MS;
+                    }
                 }
             }
         }
@@ -1604,6 +1612,37 @@ fn receiver_main(
                 if show && c.pending.is_some() && !c.waiting_busy {
                     if let Err(e) = c.try_commit_pending(&mut *backend, show, &mut ready) {
                         drop_conn = Some(format!("commit after blank failed: {e}"));
+                    }
+                }
+            }
+            if let Some(why) = drop_conn {
+                logi!("ikernel: scanout: connection ended ({})", why);
+                if let Some(old) = conn.take() {
+                    old.teardown(&mut *backend, false);
+                }
+                continue;
+            }
+        }
+
+        // A blank/restore fence that never signals must not hold the first post-wake frame forever.
+        if r == 0 && blank_fence_slot.is_some() {
+            let mut drop_conn = None;
+            if let Some(c) = conn.as_mut() {
+                if c.pending.is_some()
+                    && !c.waiting_busy
+                    && c.blank_fence.as_ref().is_some_and(|f| !backend.fence_completed(f.as_raw_fd()))
+                {
+                    logi!(
+                        "ikernel: scanout: blank boundary fence still unsignaled after {} ms; retrying with the waiting frame",
+                        BLANK_FENCE_WAIT_MS
+                    );
+                    c.blank_fence = None;
+                    c.reap_retiring(&mut *backend);
+                    let show = showing_flag.load(Ordering::Acquire) && backend.showing();
+                    if show {
+                        if let Err(e) = c.try_commit_pending(&mut *backend, show, &mut ready) {
+                            drop_conn = Some(format!("commit after blank timeout failed: {e}"));
+                        }
                     }
                 }
             }
@@ -2932,6 +2971,81 @@ mod tests {
         }
         assert!(owner.load(Ordering::Acquire));
 
+        rx.stop();
+    }
+
+    #[test]
+    fn blank_fence_timeout_unsticks_the_first_post_wake_frame() {
+        let sock = format!("@oneios-scanout-test-blank-timeout-{}", std::process::id());
+        let (backend, state) = FakeBackend::with_self_release(120_000, true);
+        let owner = Arc::new(AtomicBool::new(false));
+        let restore_fence = unsignaled_fd();
+        state.0.lock().unwrap().restore_fences_to_signal.push(restore_fence);
+
+        let mut rx = ScanoutReceiver::start_with_backend_owner(&sock, backend, owner.clone()).unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((ready.magic, ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        let dmabuf = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 5,
+                width: 1440,
+                height: 3120,
+                stride: 5888,
+                fourcc: 0x3432_4241,
+                ..Default::default()
+            },
+            Some(dmabuf.as_raw_fd()),
+        )
+        .unwrap();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 5, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        {
+            let s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.is_empty()).unwrap();
+            assert_eq!(guard.flipped.len(), 1);
+        }
+
+        rx.set_showing(false);
+        let (rel1, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel1.magic, rel1.buffer, rel1.seq), (MAGIC_RELEASED, 5, 1));
+        let (off_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((off_ready.magic, off_ready.flags), (MAGIC_READY, 0));
+        assert!(!owner.load(Ordering::Acquire));
+
+        rx.set_showing(true);
+        let (on_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((on_ready.magic, on_ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 5, seq: 2, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        // Without ever signaling the stale blank fence, the waiting frame must still flip after the bounded wait.
+        {
+            let s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.len() < 2).unwrap();
+            assert_eq!(guard.flipped.len(), 2, "blank fence timeout must unstick the first post-wake flip");
+        }
+        assert!(owner.load(Ordering::Acquire));
         rx.stop();
     }
 }

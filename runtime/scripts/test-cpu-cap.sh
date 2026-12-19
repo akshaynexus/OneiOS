@@ -564,28 +564,28 @@ ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=hardware S26_SOC_POLICY=0 "$T
 ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=hardware S26_SOC_POLICY=1 "$TEST_SH" "$SWITCH" --clocks-save \
     > "$FIXTURE/clocks-save-s26.log" 2>&1 || fail 'S26 clocks_save (S26) failed'
 equals_file "$stage/control/base/s26-soc-policy" 1
-[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 3)" = 2112000 ] ||
-    fail 'S26 clocks_save did not cap policy0 at 2112000'
-[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 3)" = 2438400 ] ||
-    fail 'S26 clocks_save did not cap policy6 at 2438400'
+[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 3)" = 3000000 ] ||
+    fail 'S26 clocks_save (hardware) changed policy0 top'
+[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 3)" = 3200000 ] ||
+    fail 'S26 clocks_save (hardware) changed policy6 top'
 [ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 3)" = 2600000 ] ||
     fail 'S26 clocks_save changed an unrelated policy'
 [ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2)" = 3000000 ] ||
     fail 'S26 clocks_save did not preserve policy0 One UI value'
 ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --clocks-tops > "$FIXTURE/clocks-tops.log" 2>&1 ||
     fail 'S26 clocks_tops failed'
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 2112000
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq" 2438400
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq" 3200000
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 2600000
 [ -e "$stage/control/clocks.set" ] || fail 'clocks_tops did not mark clocks.set'
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1) ||
     fail 'S26 boot ceiling readback verification failed'
 contains 'S26_SOC_BOOT_CLOCKS=VERIFIED'
-echo 2500000 > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+echo 3300000 > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
 if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1); then
     fail 'S26 boot ceiling readback accepted an over-limit policy6 clock'
 fi
-echo 2438400 > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+echo 3200000 > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1) ||
     fail 'return clocks restore failed'
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
@@ -595,4 +595,28 @@ equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 2
 grep -F 'policy0/scaling_max_freq' "$FIXTURE/data/local/tmp/oneios/return.log" >/dev/null ||
     fail 'return clocks restore did not log the restored policy0'
 cleanup
-echo 'S26 thermal test: pass (boot ceilings verify and the return restores One UI values)'
+echo 'S26 thermal test: pass (boot clocks verify and the return restores One UI values)'
+
+# One UI's low warm ceiling is lifted to at least 60 % of hardware, snapped to a real OPP, with no hidden
+# baseline cap on the S26 Ultra.
+new_fixture 350 300
+mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+for spec in '0 384000 3628800 1785600' '6 768000 4742400 1747200'; do
+    set -- $spec
+    d="$FIXTURE/sys/devices/system/cpu/cpufreq/policy$1"
+    mkdir -p "$d"
+    echo "$2" > "$d/cpuinfo_min_freq"
+    echo "$3" > "$d/cpuinfo_max_freq"
+    echo "$2" > "$d/scaling_min_freq"
+    echo "$4" > "$d/scaling_max_freq"
+done
+printf '384000 1500000 2112000 2745600 3628800\n' > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies"
+printf '768000 1500000 2438400 2668800 2880000 4396800\n' > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_available_frequencies"
+ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=oneui S26_SOC_POLICY=1 "$TEST_SH" "$SWITCH" --clocks-save \
+    > "$FIXTURE/clocks-save-oneui.log" 2>&1 || fail 'S26 clocks_save (oneui) failed'
+[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 3)" = 2112000 ] ||
+    fail 'S26 clocks_save did not lift policy0 to the 60% OPP'
+[ "$(clocks_field /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 3)" = 2668800 ] ||
+    fail 'S26 clocks_save did not lift policy6 to the 60% OPP'
+cleanup
+echo 'S26 thermal test: pass (low One UI ceilings lift to snapped 60% OPPs)'

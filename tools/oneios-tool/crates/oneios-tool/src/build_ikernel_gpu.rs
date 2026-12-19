@@ -1579,6 +1579,7 @@ int main() {}
                 "0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch",
                 "0004-OneiOS-protect-active-pass-attachments-from-mid-pass.patch",
                 "0005-OneiOS-allow-swizzled-unknown-usage-textures-and-1D-.patch",
+                "0006-compute-storage-texture-format-variants.patch",
             ]
         );
         for (patch, marker) in m2v.iter().zip([
@@ -1587,6 +1588,7 @@ int main() {}
             "clear_owed",
             "before_skipping",
             "view_type_check",
+            "storage_sint",
         ]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
