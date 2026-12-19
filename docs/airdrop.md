@@ -82,6 +82,16 @@ frames that are not AWDL. If `frames` equals `own`, the radio delivered
 nothing. If `other` rises without AWDL frames, the radio receives but no
 AWDL peer was heard on the channels visited.
 
+Native sessions opened Wonder on the station's channel (5220 MHz in Boot 44)
+and heard nothing. Hosted XNU opened it on 5745 MHz and received. Google's
+channel schedule handler reports success without the provider's result, so
+a retune does not prove that the radio left its start channel. Native Wonder
+now starts on the primary social channel the radio allows (149, then 44,
+then 6), as hosted XNU does. Apple devices and Quick Share's AWDL engine use
+these channels. The scheduler still visits the station's channel, and the
+existing fallback to the station channel remains when a same-band start is
+refused.
+
 ## AirPlay discovery
 
 Boot 35 recorded Wi-Fi scans and the `wifip2pd` query. Boot 36 on 2026-12-14
