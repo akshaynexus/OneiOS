@@ -308,11 +308,11 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
     git_ok(root, &["diff", "--quiet", "HEAD", "--", ".", ":!app"])
         .map_err(|_| "uncommitted changes to tracked OneiOS files; commit or stash first".to_owned())?;
     let sha = checked_output(&mut git(root, &["rev-parse", "HEAD"]))?;
-    git_ok(root, &["fetch", "-q", "origin", "main"])?;
-    git_ok(root, &["merge-base", "--is-ancestor", &sha, "refs/remotes/origin/main"])
-        .map_err(|_| format!("HEAD {sha} is not on origin/main"))?;
     let tag = format!("v{}", args.version);
     if !args.build_only {
+        git_ok(root, &["fetch", "-q", "origin", "main"])?;
+        git_ok(root, &["merge-base", "--is-ancestor", &sha, "refs/remotes/origin/main"])
+            .map_err(|_| format!("HEAD {sha} is not on origin/main"))?;
         let login = checked_output(Command::new("gh").args(["api", "user", "--jq", ".login"]))?;
         if login != "akshaynexus" {
             return Err("publishing requires gh authenticated as akshaynexus".into());
@@ -481,6 +481,39 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         release: Args,
+    }
+
+    #[test]
+    fn clean_local_commit_is_allowed_for_build_only_but_not_publication() {
+        let dir = env::temp_dir().join(format!("oneios-release-preflight-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        git_ok(&dir, &["init", "-q"]).unwrap();
+        git_ok(
+            &dir,
+            &[
+                "-c",
+                "user.name=Release Test",
+                "-c",
+                "user.email=release-test@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "test release",
+            ],
+        )
+        .unwrap();
+        let output = |flags: &[&str]| {
+            let args =
+                Cli::try_parse_from(["release", "0.1.97", "--apk-only"].into_iter().chain(flags.iter().copied()))
+                    .unwrap()
+                    .release;
+            preflight(&dir, &args)
+        };
+        assert!(output(&["--build-only"]).is_ok());
+        assert!(output(&[]).is_err(), "publication with no upstream must fail before gh runs");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

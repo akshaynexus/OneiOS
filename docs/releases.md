@@ -1485,7 +1485,8 @@ Options:
 
 The CLI refuses:
 - uncommitted changes to tracked files, in OneiOS or in `app/`;
-- a HEAD that is not on `origin/main`, or an `app/` commit that is not on the fork's `origin/oneios`;
+- publishing a HEAD that is not on `origin/main`; `--build-only` can test a clean, committed PR branch;
+- an `app/` commit that is not on the fork's `origin/oneios`;
 - a tag or release that already exists;
 - publishing a legacy `624bab3` Metal plug-in (via `--metal-legacy` or a `--metal-dir` whose `NativeAdrenoMetal.runtime`
   is `624bab3`) unless `ONEIOS_ALLOW_LEGACY_METAL=1` is explicitly set (prevents silent downgrades from
@@ -1496,7 +1497,7 @@ The CLI refuses:
 
 Notes on the build:
 - Unlike CI, the APK is built from the commit checked out in `app/`, not from the head of `oneios`. `git -C app
-  pull` first if you want the branch head.
+  pull` first if you want the branch head. The APK lane records the exact OneOS commit in its log.
 - Run in the foreground for live bars and Ctrl+C. Gradle stays in `--no-daemon` mode. Use
   `--progress text` or `--progress json` for captured output.
 - Tested on the Linux PC (20 cores) on 2026-11-22 with `scripts/release/release.sh 0.1.14 --build-only` at `e1b55be`,

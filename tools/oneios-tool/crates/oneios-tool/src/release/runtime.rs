@@ -273,7 +273,7 @@ fn plugin_key(lane: &mut Lane, inputs: &[&str]) -> String {
     format!("{:x}", Sha256::digest(data.as_bytes()))[..16].to_owned()
 }
 
-fn raw(cmd: &mut Command) -> String {
+fn raw(mut cmd: Command) -> String {
     cmd.output()
         .ok()
         .filter(|o| o.status.success())

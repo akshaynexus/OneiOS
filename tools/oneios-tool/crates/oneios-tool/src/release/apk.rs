@@ -98,6 +98,8 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     lane.run(&mut upstream)
         .map_err(|_| format!("app/ at {app_head} is not on the fork's origin/{branch}: push it first"))?;
 
+    lane.line(false, &format!("OneOS app commit: {app_head}"))?;
+
     let mut keytool =
         lane.exec("keytool", &["-list", "-v", "-storepass", "android", "-alias", "androiddebugkey", "-keystore"]);
     keytool.arg(&keystore).env("LC_ALL", "C");
