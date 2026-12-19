@@ -9,7 +9,9 @@ has 136 commits. 99 of them touch `kernel/`, `gpu/`, `guest/` or `tools/fwprep`.
 
 Each item follows the upstream behavior and has a host test where one is practical. Changes that
 alter how running programs behave have a name in [`ikernel-features`](../booter.md#idroid-features),
-which turns them off.
+which turns them off. They are on by default on every phone, the Galaxy S24 Ultra included. The owner decided that for
+this update; it takes the place of the rule in `CLAUDE.md` that an S24 Ultra default waits for an A/B boot. The battery
+and thermal limits, the realtime bounds and the way back to One UI are unchanged.
 
 ### Siri and app launch
 

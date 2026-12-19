@@ -233,17 +233,12 @@ fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings, s24_ultra: bool) 
     }
 }
 
-/// What ikernel took over from iDroid and a phone keeps off until it was compared on it (`ikernel-features`).
-const S24_ULTRA_FEATURES_OFF: &str = "";
-
-/// The phone's own defaults, then what the user gave: the last word on a feature counts.
-fn features_env(env: &mut Vec<String>, settings: &Settings, s24_ultra: bool) {
-    let off = if s24_ultra { S24_ULTRA_FEATURES_OFF } else { "" };
-    let list = [off, &settings.features].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join(",");
-    if list.is_empty() {
+/// What ikernel took over from iDroid is on, on every phone; `ikernel-features=-NAME` is the way to switch one off.
+fn features_env(env: &mut Vec<String>, settings: &Settings) {
+    if settings.features.is_empty() {
         env.retain(|e| !e.starts_with("IKERNEL_FEATURES="));
     } else {
-        set_env_var(env, "IKERNEL_FEATURES", &list);
+        set_env_var(env, "IKERNEL_FEATURES", &settings.features);
     }
 }
 
@@ -649,7 +644,7 @@ fn run_children(
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());
-    features_env(&mut ik_env, s, bridge.is_s24_ultra());
+    features_env(&mut ik_env, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
@@ -896,17 +891,15 @@ mod tests {
     }
 
     #[test]
-    fn the_users_features_come_after_the_phones() {
+    fn only_the_user_switches_a_feature_off() {
         let mut s = Settings::default();
         let mut env = vec!["IKERNEL_FEATURES=stale".to_owned()];
-        features_env(&mut env, &s, false);
+        features_env(&mut env, &s);
         assert!(env.is_empty());
         assert!(s.set("ikernel-features", "Bad Name").is_err());
         s.set("ikernel-features", "-port-limit").unwrap();
-        features_env(&mut env, &s, false);
+        features_env(&mut env, &s);
         assert_eq!(env, ["IKERNEL_FEATURES=-port-limit"]);
-        features_env(&mut env, &s, true);
-        assert!(env[0].starts_with("IKERNEL_FEATURES=") && env[0].ends_with("-port-limit"));
     }
 
     #[test]
