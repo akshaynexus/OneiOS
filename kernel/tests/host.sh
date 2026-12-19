@@ -69,6 +69,28 @@ if [ "$(uname -s)" = Linux ]; then
   ok "kernel host shims use the local UniXNU layout"
 fi
 
+
+# The Linux guest compiler must accept the camera provider flag, not just the target triple.
+(
+  . scripts/ios/clang-linux.sh
+  t=$(mktemp -d)
+  trap 'rm -rf "$t"' EXIT
+  printf '#!/bin/sh\nexit 1\n' > "$t/incompatible"
+  cat > "$t/compatible" <<'SH'
+#!/bin/sh
+[ "$*" = '-target arm64e-apple-ios27.0 -Werror -fno-objc-msgsend-selector-stubs -x objective-c -c /dev/null -o /dev/null' ]
+SH
+  chmod +x "$t"/{compatible,incompatible}
+  [ "$(ios_default_linux_clang "$t/compatible" "$t/incompatible")" = "$t/compatible" ] ||
+    fail "compatible system clang not preferred"
+  [ "$(ios_default_linux_clang "$t/incompatible" "$t/compatible")" = "$t/compatible" ] ||
+    fail "compatible fallback clang not selected"
+  if ios_default_linux_clang "$t/incompatible" "$t/missing" 2>"$t/err"; then
+    fail "incompatible guest clang accepted"
+  fi
+  grep -q -- '-fno-objc-msgsend-selector-stubs' "$t/err" || fail "missing required compiler flag in diagnostic"
+)
+ok "Linux guest clang selection rejects unsupported compilers"
 # The portable helpers (kernel/lib/host.sh) with this host's tools: GNU on Linux, BSD on macOS.
 . kernel/lib/host.sh
 t=$(mktemp -d)
