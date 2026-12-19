@@ -3343,13 +3343,16 @@ environment override, `ikernel-swap-pacing=0` disables both changes.
 ### iDroid features
 
 `ikernel-features=LIST` (xnuhost.conf) turns changes taken over from iDroid off (`-name`) or on (`name`), separated by
-commas. All are on unless the table says otherwise. xnuhost passes the list to ikernel in `IKERNEL_FEATURES`, after
-the phone's own defaults; the last word on a name counts. None of them was booted on a phone yet.
+commas; the last word on a name counts. All are on, on every phone, unless the table says otherwise. For the changes
+of the December 19 iDroid update that is the owner's decision, in place of the rule that a Galaxy S24 Ultra default
+waits for an A/B boot: none of them was booted on a phone yet. xnuhost passes the list to ikernel in
+`IKERNEL_FEATURES`.
 
 | Name | What it does | iDroid |
 |---|---|---|
 | `port-limit` | A Mach send to a port with 1024 queued messages waits, or times out, instead of growing the queue | #3310 |
 | `fault-handlers` | A program's own signal handler gets its faults; without it a fault always ends the process | #3662 |
+| `export-remap` | Memory that `mach_vm_remap` gives a second address moves into a file that a memory entry can name later. Without it such memory stays in a memory file of the process, and an entry made of it separates the two addresses | #2977 |
 
 During continuous contact with a confirmed interactive GPU floor, the
 native KGSL watchdog skips redundant `touch_wake` writes when both input

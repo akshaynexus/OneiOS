@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use crate::global::Global;
 use crate::memobj;
 use crate::shm;
-use crate::sys::errno;
+use crate::sys::{errno, set_errno};
 
 pub const kPage: u64 = 0x4000;
 pub const VM_FLAGS_PURGABLE: u32 = 0x2;
@@ -286,6 +286,11 @@ fn map_none_fixed(addr: u64, len: u64) {
 fn mremap_fixed(old: *mut c_void, old_len: usize, new_len: usize, flags: c_int, new_addr: *mut c_void) -> *mut c_void {
     // SAFETY: mremap(2) with MREMAP_FIXED, as the C++ calls it.
     unsafe { libc::syscall(libc::SYS_mremap, old, old_len, new_len, flags, new_addr) as *mut c_void }
+}
+
+/// Moves a whole mapping of this call's caller over what is at `to`.
+pub fn move_mapping(from: *mut c_void, len: u64, to: u64) -> bool {
+    mremap_fixed(from, len as usize, len as usize, MREMAP_MAYMOVE | MREMAP_FIXED, to as *mut c_void) != libc::MAP_FAILED
 }
 
 /// Reserves the whole range PROT_NONE. Called once, before anything else maps.
@@ -581,6 +586,34 @@ pub fn is_heap_tag(tag: u32) -> bool {
 /// mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
 /// (ANYWHERE 0x1, PURGABLE 0x2, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int) -> c_int {
+    map_region(addr_io, size, mask, flags, prot, None)
+}
+
+/// A whole host mapping that is to be moved to its guest address, or a kern_return_t.
+pub type Prepared = Result<*mut c_void, c_int>;
+
+/// As map_anon, with the mapping of `size` bytes that `prepare` returns in place of zeroed memory. It is asked for once
+/// the destination is known to be good and free, and what an overwrite replaces is untouched until it has answered: it
+/// may be the source. The mapping has its final protection and is this call's to unmap.
+pub fn map_prepared(
+    addr_io: &mut u64,
+    size: u64,
+    mask: u64,
+    flags: u32,
+    prot: c_int,
+    prepare: &mut dyn FnMut() -> Prepared,
+) -> c_int {
+    map_region(addr_io, size, mask, flags, prot, Some(prepare))
+}
+
+fn map_region(
+    addr_io: &mut u64,
+    size: u64,
+    mask: u64,
+    flags: u32,
+    prot: c_int,
+    prepare: Option<&mut dyn FnMut() -> Prepared>,
+) -> c_int {
     if size == 0 || size > u64::MAX - (kPage - 1) {
         return 4;
     } // KERN_INVALID_ARGUMENT
@@ -620,22 +653,34 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
     }
     // Only an overwrite is of pages that are not yet this call's own.
     let claimed = flags & (1 | 0x4000) != 0x4000;
+    let staged = match prepare.map(|f| f()) {
+        Some(Err(kr)) => {
+            if claimed {
+                mark(addr, len, false);
+            }
+            return kr;
+        }
+        Some(Ok(p)) => Some(p),
+        None => None,
+    };
     if (flags & 1) == 0 {
         note_ro_cache_write(addr, len);
     }
     memobj::on_unmap(addr, len);
-    // SAFETY: maps anonymous memory over guest range pages the allocator gave or the caller named.
-    let m = unsafe {
-        libc::mmap(
-            addr as *mut c_void,
-            len as usize,
-            prot,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-            -1,
-            0,
-        )
+    let at = addr as *mut c_void;
+    let m = match staged {
+        Some(p) => mremap_fixed(p, len as usize, len as usize, MREMAP_MAYMOVE | MREMAP_FIXED, at),
+        // SAFETY: maps anonymous memory over guest range pages the allocator gave or the caller named.
+        None => unsafe {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+            libc::mmap(at, len as usize, prot, flags, -1, 0)
+        },
     };
     if m == libc::MAP_FAILED {
+        if let Some(p) = staged {
+            // SAFETY: the mapping prepared above, which did not move.
+            unsafe { libc::munmap(p, len as usize) };
+        }
         if claimed {
             mark(addr, len, false);
         }
@@ -779,45 +824,180 @@ fn monotonic_ns() -> i64 {
 /// time (share_at): its bytes go into a memory file, which takes their place at the same
 /// addresses with protection `prot`. Threads that write there meanwhile wait (their write
 /// faults are held: write_held), so no write is lost. False if the host refuses.
-pub fn make_shareable(addr: u64, len: u64, prot: c_int) -> bool {
+///
+/// `backing` is a fresh, empty file of length `len` to use in place of a memory file, so that a memory entry can name
+/// the pages later. Its blocks are reserved first: a store into a hole would raise SIGBUS on a full disk. errno says
+/// why it failed.
+pub fn make_shareable(addr: u64, len: u64, prot: c_int, backing: Option<c_int>) -> bool {
     memobj::prepare_write(addr, len);
     note_ro_cache_write(addr, len);
-    // SAFETY: memfd/ftruncate/pwrite/mmap/mprotect/close on a fresh fd and the caller's guest range.
+    let _hold = g_share_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let anonymous = match share_kind(addr, len) {
+        ShareKind::Shared => return true, // by another thread's remap, meanwhile
+        ShareKind::Anonymous => true,
+        ShareKind::Other => false,
+    };
+    // SAFETY: fallocate on the caller's fd; memfd/ftruncate/close on a fresh one; mmap/mprotect of the caller's range.
     unsafe {
-        let fd = libc::syscall(libc::SYS_memfd_create, c"ikernel-twice".as_ptr(), 1 /*MFD_CLOEXEC*/) as c_int;
-        if fd < 0 {
-            return false;
-        }
-        if libc::ftruncate(fd, len as libc::off_t) != 0 {
-            libc::close(fd);
-            return false;
-        }
+        let fd = match backing {
+            Some(fd) => {
+                if libc::fallocate(fd, 0, 0, len as libc::off_t) != 0 {
+                    return false;
+                }
+                fd
+            }
+            None => {
+                let fd = libc::syscall(libc::SYS_memfd_create, c"ikernel-twice".as_ptr(), 1 /*MFD_CLOEXEC*/) as c_int;
+                if fd < 0 {
+                    return false;
+                }
+                if libc::ftruncate(fd, len as libc::off_t) != 0 {
+                    libc::close(fd);
+                    return false;
+                }
+                fd
+            }
+        };
         let at = addr as *mut c_void;
-        let _hold = g_share_lock.lock().unwrap_or_else(|e| e.into_inner());
         g_held_lo.store(addr, Ordering::SeqCst);
         g_held_hi.store(addr + len, Ordering::SeqCst);
         g_holding.store(1, Ordering::SeqCst);
         // Read-only while its bytes move, so they are the same in the file as in the memory it
         // replaces.
-        libc::mprotect(at, len as usize, libc::PROT_READ);
-        if libc::pwrite(fd, at, len as usize, 0) != len as isize {
-            // Some of it cannot be read: page by page, and such a page stays zero.
-            let mut o = 0u64;
-            while o < len {
-                let _ = libc::pwrite(fd, (addr + o) as *const c_void, kPage as usize, o as libc::off_t);
-                o += kPage;
-            }
-        }
-        let ok = libc::mmap(at, len as usize, prot, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0) != libc::MAP_FAILED;
+        let ok = libc::mprotect(at, len as usize, libc::PROT_READ) == 0
+            && copy_to_file(fd, addr, len, anonymous)
+            && libc::mmap(at, len as usize, prot, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0) != libc::MAP_FAILED;
+        let err = errno();
         if !ok {
             libc::mprotect(at, len as usize, prot);
         }
-        libc::close(fd);
+        if backing.is_none() {
+            libc::close(fd);
+        }
         g_released_ns.store(monotonic_ns(), Ordering::SeqCst);
         g_holding.store(0, Ordering::SeqCst);
         shm::futex_wake_all(&g_holding);
+        set_errno(err);
         ok
     }
+}
+
+enum ShareKind {
+    Shared,
+    Anonymous, // private, readable and anonymous: a page that is not there is zero
+    Other,
+}
+
+/// What backs [addr, addr + len) now, under g_share_lock.
+fn share_kind(addr: u64, len: u64) -> ShareKind {
+    let (mut covered, mut kind) = (addr, ShareKind::Other);
+    memobj::visit_maps(addr, |lo, hi, _, prot, shared, path| {
+        if hi <= covered {
+            return true;
+        }
+        if lo <= addr && hi >= addr + len && shared && prot & libc::PROT_READ != 0 {
+            kind = ShareKind::Shared;
+            return false;
+        }
+        let path = memobj::trim_spaces(path);
+        let anonymous = path.is_empty() || path[0] == b'[';
+        if lo > covered || shared || prot & libc::PROT_READ == 0 || !anonymous {
+            return false;
+        }
+        covered = hi;
+        if covered >= addr + len {
+            kind = ShareKind::Anonymous;
+            return false;
+        }
+        true
+    });
+    kind
+}
+
+/// Calls `run` with each run of pages of private anonymous memory that are in RAM or swap, as offset and length; the
+/// others are zero. None: the host does not tell. Some(false): `run` did not want to go on.
+pub fn populated_runs(addr: u64, len: u64, mut run: impl FnMut(u64, u64) -> bool) -> Option<bool> {
+    const POPULATED: u64 = 1 << 63 | 1 << 62;
+    // SAFETY: sysconf takes no pointers; open/pread/close on a local buffer.
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as u64;
+        if (addr | len) & (page - 1) != 0 {
+            return None;
+        }
+        let fd = libc::open(c"/proc/self/pagemap".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return None;
+        }
+        let mut pages = [0u64; 512];
+        let (total, mut base) = (len / page, 0);
+        let mut open: Option<u64> = None; // the first page of the run being read
+        let mut result = Some(true);
+        while base < total {
+            let want = (total - base).min(pages.len() as u64);
+            let at = (addr / page + base) * 8;
+            let got = libc::pread(fd, pages.as_mut_ptr().cast(), want as usize * 8, at as libc::off_t);
+            if got < 0 && errno() == libc::EINTR {
+                continue;
+            }
+            if got < 8 {
+                result = None;
+                break;
+            }
+            for (i, entry) in pages[..got as usize / 8].iter().enumerate() {
+                let here = base + i as u64;
+                match (entry & POPULATED != 0, open) {
+                    (true, None) => open = Some(here),
+                    (false, Some(first)) => {
+                        open = None;
+                        if !run(first * page, (here - first) * page) {
+                            result = Some(false);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            base += got as u64 / 8;
+            if result != Some(true) {
+                break;
+            }
+        }
+        let err = errno();
+        libc::close(fd);
+        set_errno(err);
+        if let (Some(true), Some(first)) = (result, open) {
+            result = Some(run(first * page, (total - first) * page));
+        }
+        result
+    }
+}
+
+/// The bytes of [addr, addr + len) into the file. Pages of anonymous memory that were never written stay holes.
+fn copy_to_file(fd: c_int, addr: u64, len: u64, anonymous: bool) -> bool {
+    let copy = |off: u64, n: u64| {
+        let mut done = 0;
+        while done < n {
+            // SAFETY: pwrite reads the caller's range and answers EFAULT where it cannot.
+            let wrote = unsafe {
+                let from = (addr + off + done) as *const c_void;
+                libc::pwrite(fd, from, (n - done) as usize, (off + done) as libc::off_t)
+            };
+            if wrote < 0 && errno() == libc::EINTR {
+                continue;
+            }
+            if wrote <= 0 {
+                return false;
+            }
+            done += wrote as u64;
+        }
+        true
+    };
+    if anonymous && len >= 4 * kPage {
+        if let Some(done) = populated_runs(addr, len, copy) {
+            return done;
+        }
+    }
+    copy(0, len)
 }
 
 /// Maps the shared memory at [src, src + len) (one host mapping) again at dst, over what is

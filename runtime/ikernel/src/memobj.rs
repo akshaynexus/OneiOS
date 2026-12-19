@@ -49,6 +49,7 @@ pub enum Ledger {
 #[derive(Clone, Copy, Default)]
 struct Entry {
     used: bool,
+    reserved: bool,  // a growing file gets its blocks at once: two addresses of a process share it
     immutable: bool, // true => CoW snapshot (VM_COPY / vm_copy); clients always map MAP_PRIVATE
     owner: i32,      // host pid of the process that made it
     gen: u32,        // moves with each new reference, reuse and free: what a scan saw is still so if this has not
@@ -144,7 +145,6 @@ struct RemoteMap {
     addr: AtomicU64,
     end: AtomicU64, // exclusive upper bound (addr + len); trim updates only one endpoint
     offset: u64,
-    copy: bool,
     immutable: bool,
 }
 
@@ -1043,13 +1043,125 @@ fn realize_remote_map(eid: i32, addr: u64, len: u64, offset: u64, prot: c_int, u
             fd,
             offset as libc::off_t,
         );
+        let refused = r == libc::MAP_FAILED && use_private && prot & PROT_EXEC != 0 && exec_denied(errno());
+        let ok = r != libc::MAP_FAILED || (refused && map_private_from_fd(fd, addr, len, offset, prot));
         libc::close(fd);
-        if r == libc::MAP_FAILED {
+        if !ok {
             return false;
         }
     }
+    if prot & PROT_EXEC != 0 {
+        vm::clear_cache(addr, addr + len);
+    }
     vm::mark(addr, len, true);
     true
+}
+
+/// The bytes [offset, offset + len) of an entry file as private anonymous memory with protection `prot`.
+fn stage_private_from_fd(fd: c_int, len: u64, offset: u64, prot: c_int) -> vm::Prepared {
+    stage(len, prot, |to| {
+        let mut done = 0u64;
+        while done < len {
+            // SAFETY: reads into the staging memory of `len` bytes.
+            let got = unsafe {
+                libc::pread(fd, to.byte_add(done as usize), (len - done) as usize, (offset + done) as libc::off_t)
+            };
+            if got <= 0 {
+                if got < 0 && errno() == libc::EINTR {
+                    continue;
+                }
+                return kKernResourceShortage;
+            }
+            done += got as u64;
+        }
+        0
+    })
+}
+
+/// Private anonymous memory that `fill` writes, then with protection `prot`.
+fn stage(len: u64, prot: c_int, fill: impl FnOnce(*mut c_void) -> c_int) -> vm::Prepared {
+    // SAFETY: mmap of fresh memory, which is unmapped again where it is not handed on.
+    unsafe {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let p = libc::mmap(ptr::null_mut(), len as usize, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if p == libc::MAP_FAILED {
+            return Err(kKernResourceShortage);
+        }
+        let mut kr = fill(p);
+        if kr == 0 && prot & PROT_EXEC != 0 {
+            vm::clear_cache(p as u64, p as u64 + len);
+        }
+        if kr == 0 && mprotect(p as u64, len, prot) != 0 {
+            kr = kKernProtectionFailure;
+        }
+        if kr != 0 {
+            libc::munmap(p, len as usize);
+            return Err(kr);
+        }
+        Ok(p)
+    }
+}
+
+/// Puts a copy of the file's bytes over a range that is already this mapping's: in place of a private mapping of the
+/// file where SELinux does not let it be executable.
+fn map_private_from_fd(fd: c_int, addr: u64, len: u64, offset: u64, prot: c_int) -> bool {
+    let Ok(p) = stage_private_from_fd(fd, len, offset, prot) else { return false };
+    if !vm::move_mapping(p, len, addr) {
+        // SAFETY: the staged mapping, which did not move.
+        unsafe { libc::munmap(p, len as usize) };
+        return false;
+    }
+    LocalGuard::new().remove_overlap_locked(addr, addr + len);
+    true
+}
+
+/// Whether the mount and SELinux let this file be mapped with `prot`, asked before a mapping is replaced or promised
+/// to another task.
+fn probe_exec(fd: c_int, prot: c_int, use_private: bool) -> c_int {
+    // SAFETY: a page of our fd at an address the host picks.
+    unsafe {
+        let flags = if use_private { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
+        let p = libc::mmap(ptr::null_mut(), vm::kPage as usize, prot, flags, fd, 0);
+        if p == libc::MAP_FAILED {
+            return if exec_denied(errno()) { kKernProtectionFailure } else { 3 };
+        }
+        libc::munmap(p, vm::kPage as usize);
+    }
+    0
+}
+
+/// A new immutable entry with the bytes [offset, offset + len) of entry `file`. Another task maps its copy on its
+/// first access, which may be long after the original has changed.
+fn snapshot_entry(file: c_int, offset: u64, len: u64) -> Option<c_int> {
+    let src = fd_for(file, true);
+    if src < 0 {
+        return None;
+    }
+    let mut i = 0;
+    let dst = new_backing(len, &mut i, true, Ledger::kNone);
+    let mut left = len;
+    // SAFETY: sendfile/close on our fds and a local offset.
+    unsafe {
+        if dst >= 0 {
+            let mut at = offset as libc::off_t;
+            while left > 0 {
+                let n = libc::sendfile(dst, src, &mut at, left as usize);
+                if n < 0 && errno() == libc::EINTR {
+                    continue;
+                }
+                if n <= 0 {
+                    break;
+                }
+                left -= n as u64;
+            }
+            libc::close(dst);
+            if left > 0 {
+                discard_new_entry(i);
+            }
+        }
+        libc::close(src);
+    }
+    (dst >= 0 && left == 0).then_some(i)
 }
 
 /// Fills a free remote slot (g->lock held): state 3 while its fields are written, then 1.
@@ -1062,7 +1174,6 @@ unsafe fn fill_remote(
     addr: u64,
     len: u64,
     offset: u64,
-    copy: bool,
     imm: bool,
 ) {
     // SAFETY: caller holds g->lock and verified state == 0; state 3 keeps readers away until release to 1.
@@ -1074,7 +1185,6 @@ unsafe fn fill_remote(
         (*rm).addr.store(addr, Ordering::Relaxed);
         (*rm).end.store(addr + len, Ordering::Relaxed);
         (*rm).offset = offset;
-        (*rm).copy = copy;
         (*rm).immutable = imm;
         (*rm).state.store(1, Ordering::Release);
     }
@@ -1083,16 +1193,7 @@ unsafe fn fill_remote(
 // Publishes a new pending slot for the right surviving half of a split remote mapping, retaining
 // +1 reference on eid under g->lock (caller holds state == 2 on the original slot so eid is live).
 #[allow(clippy::too_many_arguments)]
-fn publish_split_remote(
-    target_task: c_int,
-    eid: i32,
-    prot: i32,
-    addr: u64,
-    len: u64,
-    offset: u64,
-    copy: bool,
-    imm: bool,
-) -> bool {
+fn publish_split_remote(target_task: c_int, eid: i32, prot: i32, addr: u64, len: u64, offset: u64, imm: bool) -> bool {
     let tb = g_ptr();
     for pass in 0..2 {
         if pass == 1 {
@@ -1115,7 +1216,7 @@ fn publish_split_remote(
             unsafe {
                 (*tb).remote_hint = ((cand + 1) % kRemoteMaps) as i32;
                 add_ref_locked(eid as usize);
-                fill_remote(rm, target_task, eid, prot, addr, len, offset, copy, imm);
+                fill_remote(rm, target_task, eid, prot, addr, len, offset, imm);
             }
             return true;
         }
@@ -1124,6 +1225,11 @@ fn publish_split_remote(
 }
 
 fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> c_int {
+    new_file(len, index, immutable, false, ledger)
+}
+
+/// A new entry and an fd of its file, -1 with errno where there is none.
+fn new_file(len: u64, index: &mut c_int, immutable: bool, reserved: bool, ledger: Ledger) -> c_int {
     // Resolve the creator before taking the memory-object lock. IPC can call
     // port_gone while holding its own lock.
     let charged_pid = if ledger == Ledger::kNone { 0 } else { ipc::pid_of_task(ipc::current_task()) };
@@ -1147,6 +1253,7 @@ fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> 
             let gen = (*tb).entries[i].gen.wrapping_add(1);
             (*tb).entries[i] = Entry {
                 used: true,
+                reserved,
                 immutable,
                 owner: libc::getpid(),
                 gen,
@@ -1165,6 +1272,7 @@ fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> 
     }
     if idx < 0 {
         logf!("ikernel: out of memory entries");
+        set_errno(libc::ENOMEM);
         return -1;
     }
     let mut p: PathBuf = [0; path::kMax + 64];
@@ -1174,12 +1282,14 @@ fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> 
     // SAFETY: open/ftruncate on NUL-terminated path.
     let fd = unsafe { libc::open(cstr(&p), libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC, 0o600) };
     if fd < 0 || unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
+        let err = errno();
         logf!("ikernel: memory entry %d of %llu bytes: %s", idx, len as c_ulonglong, strerror());
         if fd >= 0 {
             // SAFETY: our fd.
             unsafe { libc::close(fd) };
         }
         discard_new_entry(idx);
+        set_errno(err);
         return -1;
     }
     *index = idx;
@@ -1888,6 +1998,35 @@ fn commit_cow_guard(addr: u64, len: u64, idx: c_int, fd: c_int, orig_prot: c_int
     true
 }
 
+/// Copies a guarded private range, leaving holes for the pages that were never written. False: all of it is to be copied,
+/// as the mapping is not anonymous, changed meanwhile or was written to.
+fn copy_sparse(to: *mut c_void, src: u64, len: u64, idx: c_int, mi: &MapInfo) -> bool {
+    let anonymous = |m: &MapInfo| !m.shared && (m.path[0] == 0 || m.path.starts_with(b"[anon:"));
+    if !anonymous(mi) {
+        return false;
+    }
+    let mut copied = 0;
+    let whole = vm::populated_runs(src, len, |off, n| {
+        // SAFETY: inside the caller's mapping of `len` bytes.
+        safe_copy_from_guest(unsafe { to.byte_add(off as usize) }, src + off, n, idx);
+        copied += n;
+        true
+    });
+    if whole != Some(true) {
+        return false;
+    }
+    if copied == len {
+        return true;
+    }
+    let mut now = MapInfo::new();
+    map_info(src, &mut now)
+        && now.lo <= src
+        && src + len <= now.hi
+        && anonymous(&now)
+        && now.prot & PROT_WRITE == 0
+        && LocalGuard::new().find_guard_slot(src, len).is_some()
+}
+
 fn abort_cow_guard(addr: u64, len: u64) {
     let mut lg = LocalGuard::new();
     if let Some(i) = lg.find_guard_slot(addr, len) {
@@ -2096,7 +2235,6 @@ pub fn on_unmap(addr: u64, len: u64) {
                 let eid = (*rm).entry_id;
                 let offset = (*rm).offset;
                 let prot = (*rm).prot;
-                let copy = (*rm).copy;
                 let imm = (*rm).immutable;
                 if u0 <= m0 && u1 >= m1 {
                     // Unmap covers the entire pending range.
@@ -2115,11 +2253,11 @@ pub fn on_unmap(addr: u64, len: u64) {
                     // Interior hole: split into [m0, u0) and [u1, m1) preserving both backing offsets.
                     // If the pending table is full, realize [m0, m1) now so the caller's subsequent
                     // PROT_NONE/MAP_FIXED overwrite leaves both surviving halves mapped at exact offsets.
-                    if publish_split_remote(self_task, eid, prot, u1, m1 - u1, offset + (u1 - m0), copy, imm) {
+                    if publish_split_remote(self_task, eid, prot, u1, m1 - u1, offset + (u1 - m0), imm) {
                         (*rm).end.store(u0, Ordering::Relaxed);
                         (*rm).state.store(1, Ordering::Release);
                     } else {
-                        if realize_remote_map(eid, m0, m1 - m0, offset, prot, copy || imm) {
+                        if realize_remote_map(eid, m0, m1 - m0, offset, prot, imm) {
                             record_completed_remote(m0, m1);
                         }
                         (*rm).state.store(0, Ordering::Release);
@@ -2390,7 +2528,9 @@ pub fn vm_copy(src: u64, size: u64, dst: u64) -> c_int {
                 libc::mmap(ptr::null_mut(), size as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
             };
             if tmp != libc::MAP_FAILED {
-                safe_copy_from_guest(tmp, src, size, idx);
+                if !guarded || !copy_sparse(tmp, src, size, idx, &mi) {
+                    safe_copy_from_guest(tmp, src, size, idx);
+                }
                 // SAFETY: the mapping made above.
                 unsafe { libc::munmap(tmp, size as usize) };
 
@@ -2555,9 +2695,9 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
         // If making a large VM_COPY snapshot from a private mapping, also CoW-guard src so any
         // repeat VM_COPY on the same unmodified buffer hits zero-copy too.
         let mut guarded = false;
+        let mut mi = MapInfo::new();
         let mut orig_prot = PROT_READ | PROT_WRITE;
         if want_copy && len >= kCowMinSize {
-            let mut mi = MapInfo::new();
             if map_info(addr, &mut mi)
                 && mi.lo <= addr
                 && addr + len <= mi.hi
@@ -2584,6 +2724,12 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
         }
         let copy_error = if purgeable.is_some() {
             read_guest_bytes(tmp, addr, len, |_, _| kKernProtectionFailure)
+        } else if want_copy {
+            if guarded && copy_sparse(tmp, addr, len, idx, &mi) {
+                0
+            } else {
+                stage_source(tmp, addr, len)
+            }
         } else {
             safe_copy_from_guest(tmp, addr, len, idx);
             0
@@ -2591,6 +2737,9 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(tmp, len as usize) };
         if copy_error != 0 {
+            if guarded {
+                abort_cow_guard(addr, len);
+            }
             // SAFETY: the backing has not been published.
             unsafe { libc::close(fd) };
             discard_new_entry(idx);
@@ -2743,8 +2892,17 @@ fn grow_file(fd: c_int, i: usize, want: u64) -> bool {
     if want <= file_size(i).load(Ordering::Relaxed) {
         return true;
     }
-    // SAFETY: ftruncate on our fd. Only this function changes the length of a live entry's file.
-    while unsafe { libc::ftruncate(fd, want as libc::off_t) } != 0 {
+    let had = file_size(i).load(Ordering::Relaxed);
+    // SAFETY: the entry's fields under the lock; ftruncate and fallocate on our fd. Only this function changes the
+    // length of a live entry's file.
+    while unsafe {
+        if (*g_ptr()).entries[i].reserved {
+            libc::fallocate(fd, 0, had as libc::off_t, (want - had) as libc::off_t)
+        } else {
+            libc::ftruncate(fd, want as libc::off_t)
+        }
+    } != 0
+    {
         if errno() != libc::EINTR {
             return false;
         }
@@ -2821,15 +2979,38 @@ pub fn map_entry(
         unsafe { libc::close(fd) };
         return kKernResourceShortage;
     }
+    let prot = wanted_prot(cur_prot, PROT_READ);
+    // A private mapping shows what is written through a shared one until it is written itself, so a copy of an object
+    // that can change is a copy of its bytes.
+    let mut snapshot = copy && !e.immutable;
+    if !snapshot && prot & PROT_EXEC != 0 && flags & 0x4000 != 0 {
+        let kr = probe_exec(fd, prot, use_private);
+        if kr != 0 && !(use_private && kr == kKernProtectionFailure) {
+            // SAFETY: our fd.
+            unsafe { libc::close(fd) };
+            return kr;
+        }
+        snapshot = kr != 0;
+    }
+    let flags = flags & !vm::VM_FLAGS_PURGABLE;
+    if snapshot {
+        let mut bytes = || stage_private_from_fd(fd, len, offset, prot);
+        let kr = vm::map_prepared(addr_io, len, mask, flags, prot, &mut bytes);
+        // SAFETY: our fd.
+        unsafe { libc::close(fd) };
+        if kr == 0 && prot & PROT_EXEC != 0 {
+            vm::clear_cache(*addr_io, *addr_io + len);
+        }
+        return kr;
+    }
     let mut addr = *addr_io;
     // Reserve the range like an anonymous allocation, then put the object there.
-    let kr = vm::map_anon(&mut addr, len, mask, flags & !vm::VM_FLAGS_PURGABLE, PROT_NONE);
+    let kr = vm::map_anon(&mut addr, len, mask, flags, PROT_NONE);
     if kr != 0 {
         // SAFETY: our fd.
         unsafe { libc::close(fd) };
         return kr;
     }
-    let prot = wanted_prot(cur_prot, PROT_READ);
     // For immutable CoW snapshots >= kCowMinSize, map write-protected initially and track in
     // LocalMap so immediate client `mach_vm_copy` (e.g. CSStore moving into a tagged heap
     // range) stays zero-copy; any guest write transparently unprotects via on_write_fault().
@@ -2845,7 +3026,7 @@ pub fn map_entry(
         }
     }
     // SAFETY: maps the entry file over the range just reserved.
-    let r = unsafe {
+    let (r, err) = unsafe {
         let r = libc::mmap(
             addr as *mut c_void,
             len as usize,
@@ -2854,15 +3035,27 @@ pub fn map_entry(
             fd,
             offset as libc::off_t,
         );
-        libc::close(fd);
-        r
+        (r, errno())
     };
     if r == libc::MAP_FAILED {
         if tracked {
             on_unmap(addr, len);
         }
+        let refused = prot & PROT_EXEC != 0 && exec_denied(err);
+        let copied = refused && use_private && map_private_from_fd(fd, addr, len, offset, prot);
+        // SAFETY: our fd.
+        unsafe { libc::close(fd) };
+        if copied {
+            *addr_io = addr;
+            return 0;
+        }
         vm::release(addr, len);
-        return 3;
+        return if refused { kKernProtectionFailure } else { 3 };
+    }
+    // SAFETY: our fd.
+    unsafe { libc::close(fd) };
+    if prot & PROT_EXEC != 0 {
+        vm::clear_cache(addr, addr + len);
     }
     if !tracked {
         let mut lg = LocalGuard::new();
@@ -2876,6 +3069,39 @@ pub fn map_entry(
     *addr_io = addr;
     ilog!(kVm, "map memory entry %llu at %#llx+%#llx", index as c_ulonglong, addr as c_ulonglong, len as c_ulonglong);
     0
+}
+
+/// Moves private anonymous memory into an entry's file before it gets a second address. An entry made of it later
+/// (mach_make_memory_entry_64) names that file: were only the exported address moved to a new one, a writer at the other
+/// would no longer be seen (launchservicesd's shared seeds, read by WindowServer).
+fn make_exportable(addr: u64, len: u64, prot: c_int) -> bool {
+    if !crate::features::on(crate::features::Feature::ExportRemap) {
+        return false;
+    }
+    ensure_table();
+    for last in [false, true] {
+        let mut i = 0;
+        let fd = new_file(len, &mut i, false, true, Ledger::kNone);
+        let ok = fd >= 0 && vm::make_shareable(addr, len, prot, Some(fd));
+        let err = errno();
+        if fd >= 0 {
+            // SAFETY: our fd.
+            unsafe { libc::close(fd) };
+        }
+        if ok {
+            port_gone(i as u64); // the mapping keeps the file now
+            return true;
+        }
+        if fd >= 0 {
+            discard_new_entry(i);
+        }
+        if last || (err != libc::ENOSPC && err != libc::EDQUOT) {
+            break;
+        }
+        reclaim_dead_remote();
+        collect(0);
+    }
+    false
 }
 
 // mach_vm_remap without copy: the pages at [start, start + len) at dst too, so that a
@@ -2900,7 +3126,11 @@ fn share_range(start: u64, len: u64, dst: u64, first_mi: Option<&MapInfo>) -> bo
         let n = (if mi.hi < start + len { mi.hi } else { start + len }) - p;
         if !mi.shared {
             let anonymous = mi.path[0] == 0 || mi.path[0] == b'[';
-            if !anonymous || (mi.prot & PROT_EXEC) != 0 || !vm::make_shareable(p, n, mi.prot) {
+            if !anonymous || (mi.prot & PROT_EXEC) != 0 {
+                return false;
+            }
+            // Without room on the disk the pages are shared within this process, by a memory file.
+            if !make_exportable(p, n, mi.prot) && !vm::make_shareable(p, n, mi.prot, None) {
                 return false;
             }
         }
@@ -2912,8 +3142,26 @@ fn share_range(start: u64, len: u64, dst: u64, first_mi: Option<&MapInfo>) -> bo
     true
 }
 
+/// The same pages as [start, start + len), one mapping `mi`, at a host address.
+fn share_staged(start: u64, len: u64, mi: &MapInfo) -> vm::Prepared {
+    // SAFETY: a reservation that share_range maps over, unmapped again where it fails.
+    unsafe {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let p = libc::mmap(ptr::null_mut(), len as usize, PROT_NONE, flags, -1, 0);
+        if p == libc::MAP_FAILED {
+            return Err(kKernResourceShortage);
+        }
+        if !share_range(start, len, p as u64, Some(mi)) {
+            libc::munmap(p, len as usize);
+            return Err(kKernInvalidAddress);
+        }
+        Ok(p)
+    }
+}
+
 /// mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
-/// ranges map the same file; others are copied). Returns a kern_return_t.
+/// ranges map the same file; others are copied). A copy does not follow later writes, and a fixed destination may
+/// overlap the source. Returns a kern_return_t.
 #[allow(clippy::too_many_arguments)]
 pub fn remap(
     addr_io: &mut u64,
@@ -2942,11 +3190,41 @@ pub fn remap(
     }
     mi.prot = logical_prot(start, mi.prot);
     let mut addr = *addr_io;
-    let kr = vm::map_anon(&mut addr, len, mask, flags & !vm::VM_FLAGS_PURGABLE, PROT_NONE);
+    let flags = flags & !vm::VM_FLAGS_PURGABLE;
+    let whole = start + len <= mi.hi;
+    let overlap =
+        flags & (1 | 0x4000) == 0x4000 && vm::range_in_guest(addr, len) && addr < start + len && start < addr + len;
+    // Clean pages of a private mapping follow what is written through a shared one, so only the copy of a private
+    // mapping nothing writes maps the file again (the shared cache's code).
+    let reuse_file = whole && !mi.shared && mi.path[0] == b'/' && mi.prot & (PROT_READ | PROT_WRITE) == PROT_READ;
+    if overlap || (copy && !reuse_file) {
+        // The source is read or given its second address before an overwrite can unmap any of it.
+        let mut source = || {
+            if copy {
+                return stage(len, mi.prot, |to| stage_source(to, start, len));
+            }
+            // mremap moves one mapping at a time.
+            if !whole {
+                return Err(kKernInvalidAddress);
+            }
+            share_staged(start, len, &mi)
+        };
+        let kr = vm::map_prepared(&mut addr, len, mask, flags, mi.prot, &mut source);
+        if kr != 0 {
+            return kr;
+        }
+        if mi.prot & PROT_EXEC != 0 {
+            vm::clear_cache(addr, addr + len);
+        }
+        *addr_io = addr + off_in_page;
+        *cur = mi.prot;
+        *max = 7;
+        return 0;
+    }
+    let kr = vm::map_anon(&mut addr, len, mask, flags, PROT_NONE);
     if kr != 0 {
         return kr;
     }
-    let whole = start + len <= mi.hi;
     let mut done = false;
     let shared = !copy && share_range(start, len, addr, Some(&mi));
     if shared {
@@ -3099,6 +3377,32 @@ pub fn map_entry_remote(
             return kKernResourceShortage;
         }
     }
+    if len > kRemoteHi - kRemoteLo {
+        port_gone(index);
+        return 3; // KERN_NO_SPACE
+    }
+    let prot = wanted_prot(cur_prot, PROT_READ | PROT_WRITE);
+    if !copy && !imm && prot & PROT_EXEC != 0 {
+        // The other task cannot be told later that the host refuses.
+        let fd = fd_for(index as c_int, prot & PROT_WRITE == 0);
+        let kr = if fd < 0 { 4 } else { probe_exec(fd, prot, false) };
+        if fd >= 0 {
+            // SAFETY: our fd.
+            unsafe { libc::close(fd) };
+        }
+        if kr != 0 {
+            port_gone(index);
+            return kr;
+        }
+    }
+    let (index, offset, imm) = if copy && !imm {
+        let taken = snapshot_entry(index as c_int, offset, len);
+        port_gone(index);
+        let Some(taken) = taken else { return kKernResourceShortage };
+        (taken as u64, 0, true)
+    } else {
+        (index, offset, imm)
+    };
     let mut align = vm::kPage;
     let next_mask = mask.wrapping_add(1);
     if mask != 0 && (mask & next_mask) == 0 && next_mask > align {
@@ -3140,8 +3444,7 @@ pub fn map_entry_remote(
             }
             addr = cur;
             (*tb).remote_cursor = cur + len;
-            let prot = wanted_prot(cur_prot, PROT_READ | PROT_WRITE);
-            fill_remote(remote_slot(slot as usize), target_task, index as i32, prot, addr, len, offset, copy, imm);
+            fill_remote(remote_slot(slot as usize), target_task, index as i32, prot, addr, len, offset, imm);
         }
     }
     if slot < 0 {
@@ -3281,7 +3584,7 @@ pub fn on_remote_fault(fault_addr: u64) -> bool {
                 let len = m1 - m0;
                 let offset = (*rm).offset;
                 let prot = (*rm).prot;
-                let use_private = (*rm).copy || (*rm).immutable;
+                let use_private = (*rm).immutable;
                 let ok = realize_remote_map(eid, m0, len, offset, prot, use_private);
                 if ok {
                     record_completed_remote(m0, m1);
@@ -3489,6 +3792,95 @@ mod tests {
         assert_eq!(vm::deallocate(addr + page, page), 0);
         let (mut holed, mut none) = (3 * page, 0);
         assert_eq!(make_entry(&mut holed, addr, 0x400003, 0, &mut none), kKernInvalidAddress);
+        scratch_gone();
+    }
+
+    fn blocks_of(i: u64) -> i64 {
+        let fd = fd_for(i as c_int, true);
+        // SAFETY: fstat and close on the test's fd.
+        unsafe {
+            let mut st: libc::stat = core::mem::zeroed();
+            assert_eq!((libc::fstat(fd, &mut st), libc::close(fd)), (0, 0));
+            st.st_blocks * 512
+        }
+    }
+
+    #[test]
+    fn a_copy_does_not_follow_later_writes() {
+        if !alone("a_copy_does_not_follow_later_writes") {
+            return;
+        }
+        let page = vm::kPage;
+        let (mut size, mut name) = (2 * page, 0);
+        assert_eq!(make_entry(&mut size, 0, 0x020003, 0, &mut name), 0);
+        let entry = object(name);
+        let (mut shared, mut copied) = (0, 0);
+        assert_eq!(map_entry(entry, &mut shared, size, 0, 1, 0, false, 3), 0);
+        at(shared + page).store(1, Ordering::Relaxed);
+        assert_eq!(map_entry(entry, &mut copied, size, 0, 1, 0, true, 3), 0);
+        let taken = snapshot_entry(entry as c_int, page, page).unwrap() as u64;
+        // The same from the mapping, which is shared memory of a file.
+        let (mut again, mut cur, mut max) = (0, 0, 0);
+        assert_eq!(remap(&mut again, size, 0, 1, shared, true, &mut cur, &mut max), 0);
+        at(shared + page).store(2, Ordering::Relaxed);
+        let mut remote = 0;
+        assert_eq!(map_entry(taken, &mut remote, page, 0, 1, 0, false, 1), 0);
+        assert_eq!([copied + page, again + page, remote].map(|a| at(a).load(Ordering::Relaxed)), [1, 1, 1]);
+        // A copy of nothing readable is refused, and the destination of an overwrite is as it was.
+        at(copied).store(5, Ordering::Relaxed);
+        let mut over = copied;
+        let gone = guest(1, 1, 0);
+        assert_eq!(vm::deallocate(gone, page), 0);
+        assert_ne!(remap(&mut over, page, 0, 0x4000, gone, true, &mut cur, &mut max), 0);
+        assert_eq!(at(copied).load(Ordering::Relaxed), 5);
+        // Over itself, one page further.
+        (0..2).for_each(|i| at(copied + i * page).store(20 + i as u32, Ordering::Relaxed));
+        let mut next = copied + page;
+        guest(1, 0x4000, copied + 2 * page);
+        assert_eq!(remap(&mut next, 2 * page, 0, 0x4000, copied, true, &mut cur, &mut max), 0);
+        assert_eq!([0, 1, 2].map(|i| at(copied + i * page).load(Ordering::Relaxed)), [20, 20, 21]);
+        scratch_gone();
+    }
+
+    #[test]
+    fn an_entry_of_remapped_memory_reaches_both_addresses() {
+        if !alone("an_entry_of_remapped_memory_reaches_both_addresses") {
+            return;
+        }
+        let page = vm::kPage;
+        let addr = guest(2, 1, 0);
+        at(addr + page).store(7, Ordering::Relaxed);
+        let (mut twin, mut cur, mut max) = (0, 0, 0);
+        assert_eq!(remap(&mut twin, 2 * page, 0, 1, addr, false, &mut cur, &mut max), 0);
+        // Another task's view of the second page of either is the page both write.
+        for from in [addr, twin] {
+            let (mut size, mut name, mut there) = (page, 0, 0);
+            assert_eq!(make_entry(&mut size, from + page, 0x400003, 0, &mut name), 0);
+            assert_eq!(map_entry(object(name), &mut there, 0, 0, 1, 0, false, 3), 0);
+            at(there).fetch_add(1, Ordering::Relaxed);
+            assert_eq!(ipc::port_deallocate(name), 0);
+            assert_eq!(vm::deallocate(there, page), 0);
+        }
+        assert_eq!((at(addr + page).load(Ordering::Relaxed), at(twin + page).load(Ordering::Relaxed)), (9, 9));
+        scratch_gone();
+    }
+
+    #[test]
+    fn pages_never_written_take_no_room_in_a_snapshot() {
+        if !alone("pages_never_written_take_no_room_in_a_snapshot") {
+            return;
+        }
+        let page = vm::kPage;
+        let addr = guest(16, 1, 0);
+        for i in [2, 3, 15] {
+            at(addr + i * page).store(i as u32, Ordering::Relaxed);
+        }
+        let (mut size, mut name, mut there) = (16 * page, 0, 0);
+        assert_eq!(make_entry(&mut size, addr, 0x200003, 0, &mut name), 0);
+        assert!(blocks_of(object(name)) <= 3 * page as i64, "{}", blocks_of(object(name)));
+        assert_eq!(map_entry(object(name), &mut there, 0, 0, 1, 0, false, 3), 0);
+        let seen: Vec<u32> = (0..16).map(|i| at(there + i * page).load(Ordering::Relaxed)).collect();
+        assert_eq!(seen, [0, 0, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15]);
         scratch_gone();
     }
 

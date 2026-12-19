@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The switches of changes taken over from iDroid that alter how iOS runs (xnuhost.conf `ikernel-features=LIST`,
-//! passed on in `IKERNEL_FEATURES`). Each is on unless the list says `-name`; xnuhost puts what a phone's own default
-//! turns off before what the user gave, and the last word counts.
+//! passed on in `IKERNEL_FEATURES`). Each is on unless the list says `-name`;
+//! the last word on a name counts.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -13,9 +13,16 @@ pub enum Feature {
     PortLimit = 0,
     /// A program's own handler gets its faults (SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE) (iDroid #3662).
     FaultHandlers = 1,
+    /// Memory that mach_vm_remap gives a second address goes into a file an entry can name, not a memory file
+    /// (iDroid #2977).
+    ExportRemap = 2,
 }
 
-const NAMES: &[(Feature, &str)] = &[(Feature::PortLimit, "port-limit"), (Feature::FaultHandlers, "fault-handlers")];
+const NAMES: &[(Feature, &str)] = &[
+    (Feature::PortLimit, "port-limit"),
+    (Feature::FaultHandlers, "fault-handlers"),
+    (Feature::ExportRemap, "export-remap"),
+];
 
 const READ: u32 = 1 << 31;
 static STATE: AtomicU32 = AtomicU32::new(0);

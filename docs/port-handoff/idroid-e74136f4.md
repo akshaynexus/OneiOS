@@ -37,6 +37,12 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
   length [#1292](https://github.com/tiann/iDroid/commit/88b4b97). Such a part was mapped from the start of the object
   before, and an entry over several mappings gave them all one protection. The view is in the port's own data, where
   upstream takes a second table entry. This change is older than the range; #2977 needs it.
+* A copy of memory that can still change holds its own bytes, in this task and in another, and `mach_vm_remap` may
+  overwrite its own source [#2977](https://github.com/tiann/iDroid/commit/b684292). A private mapping of the same file
+  showed later writes before. Memory that gets a second address moves into a file that an entry can name, so
+  WindowServer and launchservicesd keep one set of pages. Switch: `export-remap`. Pages never written stay holes in
+  shared files and snapshots, from the older [#1637](https://github.com/tiann/iDroid/commit/7a047cd) and
+  [#3181](https://github.com/tiann/iDroid/commit/78e1504).
 
 ### Calls that were missing or answered nothing
 
