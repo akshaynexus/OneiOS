@@ -433,6 +433,7 @@ mod main_cpp {
             crate::baseband::init();
             crate::brightness::init();
             iokit::init();
+            hostlink::init(); // before the first fork: any process sets a sensor's rate, one has the panel link
             if !battery_socket.is_null() && hostlink::serve_battery(cstr(battery_socket)) && !battery::wait_for_report()
             {
                 logf!("ikernel: battery link: no initial reading");

@@ -22,6 +22,8 @@ pub enum Feature {
     /// A thread's nice follows the QoS it sets on itself, the override its work carries and the Mach policies set on
     /// it: background, realtime, fixed priority (iDroid #3177).
     QosPolicy = 4,
+    /// The compass's device motion services, which an installed root's registry does not have (iDroid #3721).
+    CompassMotion = 5,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -30,6 +32,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::ExportRemap, "export-remap"),
     (Feature::QueuedPresent, "queued-present"),
     (Feature::QosPolicy, "qos-policy"),
+    (Feature::CompassMotion, "compass-motion"),
 ];
 
 const READ: u32 = 1 << 31;

@@ -6,11 +6,13 @@
 //!
 //! | Link | Transport | Server -> client | Client -> server |
 //! |---|---|---|---|
-//! | panel | TCP 127.0.0.1:port | 16-byte 'IDFB' (+ RGBA), 'IDPW', 'IDSR' | 20-byte 'IDTC', 'IDTM', 'IDKY', 'IDCR', 'IDSN', 'IDNP'; 48-byte 'IDDM' |
+//! | panel | TCP 127.0.0.1:port | 16-byte 'IDFB' (+ RGBA), 'IDPW', 'IDSR' | 20-byte 'IDTC', 'IDTM', 'IDKY', 'IDCR', 'IDSN', 'IDNP'; 48-byte 'IDDM'; 80-byte 'IDCM' |
 //! | audio | TCP port + 1 | 16-byte 'IDAU', then interleaved PCM | nothing |
 //! | battery | Unix stream (--battery-socket) | nothing | 40-byte 'IDBT' |
 //! | torch | Unix stream (--torch-socket) | 12-byte 'IDTR' | 16-byte 'IDTS' |
 //! | volume | Unix stream (`volume.sock` beside the root) | 8-byte 'IDVL' | nothing |
+
+use onebridges::sensors::compass::CompassSample;
 
 /// A tag's word: the four ASCII bytes read as a little-endian u32 ('IDFB' is 0x42464449).
 pub const fn tag(t: &[u8; 4]) -> u32 {
@@ -26,6 +28,7 @@ pub const IDKY: u32 = tag(b"IDKY");
 pub const IDCR: u32 = tag(b"IDCR");
 pub const IDSN: u32 = tag(b"IDSN");
 pub const IDDM: u32 = tag(b"IDDM");
+pub const IDCM: u32 = tag(b"IDCM");
 pub const IDNP: u32 = tag(b"IDNP");
 pub const IDAU: u32 = tag(b"IDAU");
 pub const IDBT: u32 = tag(b"IDBT");
@@ -55,11 +58,21 @@ pub enum Sensor {
     Magnetometer = 3,
     DeviceMotion = 4,
     Orientation = 5,
+    /// The compass's device motion. 6 is upstream's ambient light, which has its own link here.
+    CompassMotion = 7,
 }
 
 impl Sensor {
-    pub const ALL: [Sensor; 5] =
-        [Sensor::Accelerometer, Sensor::Gyro, Sensor::Magnetometer, Sensor::DeviceMotion, Sensor::Orientation];
+    pub const ALL: [Sensor; 6] = [
+        Sensor::Accelerometer,
+        Sensor::Gyro,
+        Sensor::Magnetometer,
+        Sensor::DeviceMotion,
+        Sensor::Orientation,
+        Sensor::CompassMotion,
+    ];
+    /// The length of a table by [`Sensor::index`].
+    pub const COUNT: usize = Sensor::CompassMotion as usize;
 
     pub fn from_u32(n: u32) -> Option<Sensor> {
         Self::ALL.into_iter().find(|s| *s as u32 == n)
@@ -230,6 +243,21 @@ pub fn device_motion(m: &DeviceMotion) -> [u8; 48] {
     o
 }
 
+/// 'IDCM': 80 bytes, the compass's motion: attitude (x magnetic north, y west, z up), rotation rate, user acceleration,
+/// the field and the phone's part of it, the heading and its accuracy, then the calibration level with 0x100 when the
+/// rotation rate is the gyroscope's.
+pub fn compass_motion(m: &CompassSample) -> [u8; 80] {
+    let mut o = [0u8; 80];
+    put(&mut o, 0, IDCM);
+    let vectors = m.attitude.iter().chain(&m.rotation_rate).chain(&m.user_acceleration).chain(&m.mag_raw);
+    let all = vectors.chain(&m.mag_bias).chain([&m.heading_deg, &m.heading_accuracy_deg]);
+    for (i, v) in all.enumerate() {
+        put(&mut o, i + 1, v.to_bits());
+    }
+    put(&mut o, 19, m.level | if m.gyro { 0x100 } else { 0 });
+    o
+}
+
 /// What a panel server reads from a client (the tests' and the fake server's decoder).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClientMsg {
@@ -239,6 +267,7 @@ pub enum ClientMsg {
     Wheel(f32),
     Sensor { sensor: u32, xyz: [f32; 3] },
     DeviceMotion(DeviceMotion),
+    CompassMotion(CompassSample),
     NoPictures(bool),
 }
 
@@ -267,6 +296,23 @@ impl ClientMsg {
                     user_acceleration: [f(8), f(9), f(10)],
                 };
                 return Ok(Some((ClientMsg::DeviceMotion(m), 48)));
+            }
+            IDCM => {
+                if b.len() < 80 {
+                    return Ok(None);
+                }
+                let m = CompassSample {
+                    attitude: [f(1), f(2), f(3), f(4)],
+                    rotation_rate: [f(5), f(6), f(7)],
+                    user_acceleration: [f(8), f(9), f(10)],
+                    mag_raw: [f(11), f(12), f(13)],
+                    mag_bias: [f(14), f(15), f(16)],
+                    heading_deg: f(17),
+                    heading_accuracy_deg: f(18),
+                    level: w(19) & 0xff,
+                    gyro: w(19) & 0x100 != 0,
+                };
+                return Ok(Some((ClientMsg::CompassMotion(m), 80)));
             }
             other => return Err(WireError::UnknownTag(other)),
         };
@@ -534,6 +580,26 @@ mod tests {
         assert_eq!(ClientMsg::decode(&dm[..20]), Ok(None));
         assert_eq!(ClientMsg::decode(&dm), Ok(Some((ClientMsg::DeviceMotion(m), 48))));
         assert_eq!(ClientMsg::decode(&t[..19]), Ok(None));
+        let c = CompassSample {
+            attitude: [0.0, 0.0, -0.5, 0.5],
+            rotation_rate: [0.1, 0.2, 0.3],
+            user_acceleration: [0.01, 0.02, 0.03],
+            mag_raw: [20.0, 1.0, -40.0],
+            mag_bias: [3.0, 4.0, 5.0],
+            heading_deg: 271.5,
+            heading_accuracy_deg: 10.0,
+            level: 5,
+            gyro: true,
+        };
+        let cm = compass_motion(&c);
+        assert_eq!(&cm[..4], b"IDCM");
+        assert_eq!(&cm[68..72], &271.5f32.to_le_bytes());
+        assert_eq!(&cm[76..], &0x105u32.to_le_bytes());
+        assert_eq!(ClientMsg::decode(&cm[..79]), Ok(None));
+        assert_eq!(ClientMsg::decode(&cm), Ok(Some((ClientMsg::CompassMotion(c), 80))));
+        assert_eq!(Sensor::from_u32(7), Some(Sensor::CompassMotion));
+        assert_eq!(Sensor::from_u32(6), None);
+        assert!(Sensor::ALL.iter().all(|s| s.index() < Sensor::COUNT));
     }
 
     #[test]

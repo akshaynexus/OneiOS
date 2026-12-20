@@ -72,6 +72,13 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 * An event that `kevent` adds again or enables looks at its descriptor again, and keeps how it is delivered
   [#3847](https://github.com/tiann/iDroid/commit/f85644b). A socket that was already writable told its watcher
   nothing. With [#2717](https://github.com/tiann/iDroid/commit/11229c2), which was missing here.
+* The compass's device motion: attitude to magnetic north, heading, accuracy and the field, on the two services
+  `locationd` reads [#3721](https://github.com/tiann/iDroid/commit/28f0e57). Upstream takes it from Android's rotation
+  vector. Ours fuses the hub's accelerometer, gyroscope and magnetometer with the calibration the hub keeps
+  (`runtime/bridges/sensors/compass.rs`), and sends nothing while the hub has none. iKernel adds the services at load;
+  upstream makes the registry again. With it, a sensor's rate reaches the panel link from any process, a service reads
+  back the interval that was set, a child process forgets its parent's HID clients, and a GNSS bearing counts as a
+  course from 1 m/s up. Switch: `compass-motion`.
 
 ### Performance and races
 

@@ -320,6 +320,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
         coalesce_motion: config.coalesce_motion(),
+        mag_cal: true,
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
         ..onebridges::sensors::Options::default()

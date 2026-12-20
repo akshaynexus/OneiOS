@@ -15,10 +15,10 @@
 //!     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //!     is what the client's screen should refresh at: 0 from a server that does not say);
 //!   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//!     4 device motion, 5 orientation), u32 microseconds between the samples iOS wants of it,
-//!     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
+//!     4 device motion, 5 orientation, 7 compass motion), u32 microseconds between the samples
+//!     iOS wants of it, 0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
 //!     a client that connects.
-//! Client to server, 20 bytes each but 'IDDM':
+//! Client to server, 20 bytes each but 'IDDM', 'IDCM' and 'IDPN':
 //!   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //!     f32 y (0..1 across the panel, origin top left);
 //!   when the touch changes and sensor samples that follow happened: u32 'IDTM', u64
@@ -39,6 +39,11 @@
 //!     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //!     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
 //!     gravity, as the accelerometer's), u32 0;
+//!   a compass motion sample, 80 bytes: u32 'IDCM', then f32s: attitude x, y, z, w (as 'IDDM',
+//!     with x to magnetic north and y to the west), rotation rate, user acceleration, the
+//!     magnetic field as measured and the phone's own part of it (microtesla), the heading
+//!     (degrees, 0 to 360) and its accuracy; u32: the calibration's level (0 to 5) in the low
+//!     byte, 0x100 if the rotation rate is a gyroscope's;
 //!   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //!     itself (the display link, kernel/display_link.h), which the app that shows those has
 //!     no use for. With u32 0, every picture again.
@@ -76,7 +81,7 @@
 use core::ffi::{c_char, c_int, c_long, c_short, c_void, CStr};
 use core::mem::{size_of, size_of_val, MaybeUninit};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::global::Global;
 use crate::lock::{Hold, Lock};
@@ -97,7 +102,8 @@ pub const kGyro: Sensor = 2;
 pub const kMagnetometer: Sensor = 3;
 pub const kDeviceMotion: Sensor = 4;
 pub const kOrientation: Sensor = 5;
-pub const kSensors: c_int = 5;
+pub const kCompassMotion: Sensor = 7; // (6, upstream's ambient light, has its own link here)
+pub const kSensors: c_int = 7;
 
 /// Input::Kind (an unscoped enum of struct Input's): `input::kTouch` is C++'s `Input::kTouch`.
 pub mod input {
@@ -109,6 +115,7 @@ pub mod input {
     pub const kSensor: Kind = 4;
     pub const kDeviceMotion: Kind = 5;
     pub const kPen: Kind = 6;
+    pub const kCompassMotion: Kind = 7;
 }
 
 #[repr(C)]
@@ -117,12 +124,14 @@ pub struct Input {
     pub kind: input::Kind,
     pub source: c_int, // panel connection that owns the contact until lift or disconnect
     pub a: u32,        // touch: finger; key: usage page << 16 | usage; sensor: Sensor
-    pub b: u32,        // touch: phase; key: down
+    pub b: u32,        // touch: phase; key: down; compass motion: level | 0x100 gyro
     pub x: f32,        // touch: x, y; wheel: y, how far; sensor: x, y, z
     pub y: f32,
     pub z: f32,
-    pub motion: [f32; 10], // device motion: attitude x, y, z, w, rotation rate, user acceleration
-    pub time_ns: u64,      // touch, sensor, device motion: when, on the host's monotonic clock (0: now)
+    // device motion: attitude x, y, z, w, rotation rate, user acceleration; compass motion: these, the field, the
+    // phone's part of it, heading, accuracy
+    pub motion: [f32; 18],
+    pub time_ns: u64, // touch, sensor, device motion: when, on the host's monotonic clock (0: now)
 }
 pub type InputSink = fn(&Input);
 
@@ -165,6 +174,7 @@ const kNoPicturesMagic: u32 = 0x504e4449; // 'IDNP'
 const kSensorRateMagic: u32 = 0x52534449; // 'IDSR'
 const kSensorMagic: u32 = 0x4e534449; // 'IDSN'
 const kDeviceMotionMagic: u32 = 0x4d444449; // 'IDDM'
+const kCompassMotionMagic: u32 = 0x4d434449; // 'IDCM'
 const kPenMagic: u32 = 0x4e504449; // 'IDPN' (40 bytes: magic, flags, x, y, pressure, distance, tilt_x, tilt_y, 0, 0)
 const kBatteryMagic: u32 = 0x54424449; // 'IDBT'
 const kAudioMagic: u32 = 0x55414449; // 'IDAU'
@@ -172,16 +182,50 @@ const kAudioMagic: u32 = 0x55414449; // 'IDAU'
 static g_audio_owner: AtomicI32 = AtomicI32::new(0); // the process that opened the speaker (audiomxd)
 
 struct PanelState {
-    changes: u32,                            // changed() calls (under g_lock)
-    host_changes: u32,                       // those of pictures the GPU's host shows itself (under g_lock)
-    power: u8,                               // 0=off, 1=on, 2=aod (under g_lock)
-    sensor_us: [u32; kSensors as usize + 1], // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
+    changes: u32,      // changed() calls (under g_lock)
+    host_changes: u32, // those of pictures the GPU's host shows itself (under g_lock)
+    power: u8,         // 0=off, 1=on, 2=aod (under g_lock)
+}
+
+/// How often iOS wants each sensor's samples, in memory every guest process shares: locationd opens the motion
+/// services itself, backboardd has the panel link. Each is 0 until it is set, then the interval with kRateSet.
+struct SensorRates {
+    changed: AtomicU32,
+    us: [AtomicU64; kSensors as usize + 1],
+}
+const kRateSet: u64 = 1 << 32;
+static g_own_rates: SensorRates =
+    SensorRates { changed: AtomicU32::new(0), us: [const { AtomicU64::new(0) }; kSensors as usize + 1] };
+static g_shared_rates: AtomicPtr<SensorRates> = AtomicPtr::new(ptr::null_mut());
+
+fn sensor_rates() -> &'static SensorRates {
+    // SAFETY: null, or init()'s shared memory, which is never freed.
+    unsafe { g_shared_rates.load(Ordering::Acquire).as_ref() }.unwrap_or(&g_own_rates)
+}
+
+/// Before the first fork: the sensors' rates.
+pub fn init() {
+    g_shared_rates.store(shm::make::<SensorRates>(1), Ordering::Release);
+}
+
+/// Tells the panel's clients of a rate another process set.
+extern "C" fn sensor_rate_main(_: *mut c_void) -> *mut c_void {
+    let rates = sensor_rates();
+    loop {
+        let seen = rates.changed.load(Ordering::Acquire);
+        // SAFETY: the panel link's own lock and condition. Told before each wait: a change before this one began counts.
+        unsafe {
+            libc::pthread_mutex_lock(g_lock.get());
+            libc::pthread_cond_broadcast(g_cond.get());
+            libc::pthread_mutex_unlock(g_lock.get());
+        }
+        shm::wait(&rates.changed, seen, -1, None);
+    }
 }
 
 static g_lock: Global<libc::pthread_mutex_t> = Global::new(libc::PTHREAD_MUTEX_INITIALIZER);
 static g_cond: Global<libc::pthread_cond_t> = Global::new(libc::PTHREAD_COND_INITIALIZER);
-static g_panel: Global<PanelState> =
-    Global::new(PanelState { changes: 0, host_changes: 0, power: 1, sensor_us: [0; kSensors as usize + 1] });
+static g_panel: Global<PanelState> = Global::new(PanelState { changes: 0, host_changes: 0, power: 1 });
 static g_scanout_lock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_scanout_unlock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_sink: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
@@ -312,6 +356,16 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 for i in 0..6 {
                     input.motion[4 + i] = f32::from_ne_bytes(rest[i * 4..i * 4 + 4].try_into().unwrap());
                 }
+                input.time_ns = at;
+            } else if magic == kCompassMotionMagic {
+                let mut rest = [0u8; 60];
+                if !read_all(fd, rest.as_mut_ptr(), rest.len()) {
+                    break;
+                }
+                input.kind = input::kCompassMotion;
+                let word = |i: usize| u32::from_ne_bytes(rest[i * 4..i * 4 + 4].try_into().unwrap());
+                input.motion = core::array::from_fn(|i| f32::from_bits(if i < 4 { w[i] } else { word(i - 4) }));
+                input.b = word(14);
                 input.time_ns = at;
             } else if magic == kPenMagic {
                 let mut rest = [0u8; 20];
@@ -499,13 +553,10 @@ fn scan(out: &mut Vec<u8>, width: &mut u32, height: &mut u32) -> u64 {
     }
 }
 
-fn find_sensor_changed(sent: &[u32; kSensors as usize + 1], cur: &[u32; kSensors as usize + 1]) -> usize {
-    for s in 1..=(kSensors as usize) {
-        if sent[s] != cur[s] {
-            return s;
-        }
-    }
-    0
+/// A sensor whose rate is not the one sent last, and its rate.
+fn find_sensor_changed(sent: &[u32; kSensors as usize + 1]) -> Option<(usize, u32)> {
+    let us = |s: usize| sensor_rates().us[s].load(Ordering::Acquire) as u32;
+    (1..=kSensors as usize).map(|s| (s, us(s))).find(|&(s, us)| sent[s] != us)
 }
 
 /// One client, on a thread of its own: it gets the picture as it is now, then every change of
@@ -540,25 +591,20 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             while !client.gone
                 && (*g_panel.get()).changes == seen
                 && sent_power == c_int::from((*g_panel.get()).power)
-                && find_sensor_changed(&sent_sensor_us, &(*g_panel.get()).sensor_us) == 0
+                && find_sensor_changed(&sent_sensor_us).is_none()
             {
                 libc::pthread_cond_wait(g_cond.get(), g_lock.get());
             }
             let gone = client.gone;
             let cur_power = (*g_panel.get()).power;
             let power_changed = !gone && sent_power != c_int::from(cur_power);
-            let sensor = if gone || power_changed {
-                0
-            } else {
-                find_sensor_changed(&sent_sensor_us, &(*g_panel.get()).sensor_us)
-            };
+            let sensor = if gone || power_changed { None } else { find_sensor_changed(&sent_sensor_us) };
             if power_changed {
                 sent_power = c_int::from(cur_power);
                 hdr[0] = kPowerMagic;
                 hdr[1] = u32::from(cur_power != 0);
                 hdr[2] = if cur_power == 2 { 1 } else { g_refresh_hz.load(Ordering::Relaxed) as u32 };
-            } else if sensor != 0 {
-                let us = (*g_panel.get()).sensor_us[sensor];
+            } else if let Some((sensor, us)) = sensor {
                 sent_sensor_us[sensor] = us;
                 hdr[0] = kSensorRateMagic;
                 hdr[1] = sensor as u32;
@@ -568,7 +614,7 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             if gone {
                 break;
             }
-            if power_changed || sensor != 0 {
+            if power_changed || sensor.is_some() {
                 if !write_all(fd, hdr.as_ptr().cast(), size_of_val(&hdr)) {
                     break;
                 }
@@ -669,6 +715,7 @@ extern "C" fn listen_main(_: *mut c_void) -> *mut c_void {
     }
     logf!("ikernel: panel link on %s:%d", bind_label, port);
     unsafe {
+        start_detached(sensor_rate_main, ptr::null_mut());
         loop {
             let fd = libc::accept4(ls, ptr::null_mut(), ptr::null_mut(), libc::SOCK_CLOEXEC);
             if fd < 0 {
@@ -1890,14 +1937,23 @@ pub fn power(on: bool) {
 
 /// How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 pub fn sensor_interval(sensor: Sensor, us: u32) {
-    unsafe {
-        libc::pthread_mutex_lock(g_lock.get());
-        if (0..=kSensors).contains(&sensor) {
-            (*g_panel.get()).sensor_us[sensor as usize] = us;
-        }
-        libc::pthread_cond_broadcast(g_cond.get());
-        libc::pthread_mutex_unlock(g_lock.get());
+    if !(1..=kSensors).contains(&sensor) {
+        return;
     }
+    let rates = sensor_rates();
+    let old = rates.us[sensor as usize].swap(kRateSet | u64::from(us), Ordering::AcqRel);
+    if old as u32 != us {
+        shm::wake_all(&rates.changed);
+    }
+}
+
+/// What iOS last asked of a sensor, if it has.
+pub fn sensor_interval_of(sensor: Sensor) -> Option<u32> {
+    if !(1..=kSensors).contains(&sensor) {
+        return None;
+    }
+    let us = sensor_rates().us[sensor as usize].load(Ordering::Acquire);
+    (us & kRateSet != 0).then_some(us as u32)
 }
 
 pub fn set_scanout(lock: fn(&mut Picture) -> bool, unlock: fn()) {
@@ -1926,6 +1982,63 @@ pub fn changed(shown_by_host: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compass_sample_and_a_rate_from_another_process() {
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        static SEEN: std::sync::Mutex<Vec<Input>> = std::sync::Mutex::new(Vec::new());
+
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let old = g_shared_rates.load(Ordering::Relaxed);
+        init();
+        assert_eq!(sensor_interval_of(kCompassMotion), None);
+        let mut sent = [0u32; kSensors as usize + 1];
+        assert_eq!(find_sensor_changed(&sent), None);
+        let seen = sensor_rates().changed.load(Ordering::Relaxed);
+        // SAFETY: the child only sets a rate, with atomics and a futex, and leaves.
+        unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                sensor_interval(kCompassMotion, 16_667);
+                libc::_exit(0);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        assert_ne!(sensor_rates().changed.load(Ordering::Relaxed), seen, "the panel link is told");
+        assert_eq!(find_sensor_changed(&sent), Some((kCompassMotion as usize, 16_667)));
+        sent[kCompassMotion as usize] = 16_667;
+        assert_eq!(find_sensor_changed(&sent), None);
+        sensor_interval(kCompassMotion, 0);
+        assert_eq!(sensor_interval_of(kCompassMotion), Some(0));
+        g_shared_rates.store(old, Ordering::Relaxed);
+
+        let (mut phone, guest) = UnixStream::pair().unwrap();
+        let old_sink =
+            g_sink.swap((|i: &Input| SEEN.lock().unwrap().push(*i)) as InputSink as *mut (), Ordering::SeqCst);
+        let mut record = b"IDCM".to_vec();
+        for i in 0..18 {
+            record.extend_from_slice(&(i as f32).to_le_bytes());
+        }
+        record.extend_from_slice(&0x105u32.to_le_bytes());
+        phone.write_all(&record).unwrap();
+        phone.write_all(&record).unwrap(); // the stream is still in step
+        drop(phone);
+        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true };
+        touch_main(ptr::from_mut(&mut client).cast());
+        g_sink.store(old_sink, Ordering::SeqCst);
+        // SAFETY: the test's own descriptor.
+        unsafe { libc::close(client.fd) };
+        let got: Vec<Input> =
+            SEEN.lock().unwrap().iter().filter(|i| i.kind == input::kCompassMotion).copied().collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].motion, core::array::from_fn(|i| i as f32));
+        assert_eq!(got[1].b, 0x105);
+    }
 
     #[test]
     fn speaker_forwards_first_and_subsequent_stereo_cycles_bit_exactly() {
