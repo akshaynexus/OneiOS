@@ -47,8 +47,6 @@ Nothing.
 
 ### Left
 
-- [ ] [#3113](https://github.com/tiann/iDroid/commit/52d3126) a Mach watch of kevent is bound to the receiver, not the
-  name. Ours: `ipc.rs`, `kevent.rs`.
 - [ ] [#3605](https://github.com/tiann/iDroid/commit/352a571) the TPIDRRO_EL0 reads of the shared cache are tracked as
   they were. Ours: `loader.rs`, `bsd_proc.rs`, and `cache.rs` in `oneios-fwprep`.
 - [ ] [#3638](https://github.com/tiann/iDroid/commit/afb60f0) descriptor counts and TCP endpoints in `proc_info`.
@@ -157,6 +155,7 @@ ours had the first and third, the pin and the GPU patches brought the others.
 - [x] `a812fea9` faster cores for SpringBoard from a touch to the next frame (iDroid #3668)
 - [x] `29589198` System V semaphore sets (iDroid #3635)
 - [x] `4f3738e6` zeroes after the end of a mapped file, to the end of its page (iDroid #3224)
+- [x] `bb9ff7bd` a Mach watch stays with its port, not with the name (iDroid #3113)
 
 ## After 0.1.100: open work (2026-12-19)
 
