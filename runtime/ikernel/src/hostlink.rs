@@ -15,9 +15,11 @@
 //!     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //!     is what the client's screen should refresh at: 0 from a server that does not say);
 //!   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//!     4 device motion, 5 orientation, 7 compass motion), u32 microseconds between the samples
-//!     iOS wants of it, 0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
-//!     a client that connects.
+//!     4 device motion, 5 orientation, 6 ambient light, 7 compass motion), u32 microseconds between
+//!     the samples iOS wants of it, 0: none (sensor off), u32 0. Sent when it changes and, for the
+//!     sensors that are on, to a client that connects;
+//!   a display colour matrix: u32 'IDCX', u32 sequence, two zero words, then nine row-major f32
+//!     coefficients acting on linear RGB. Sent to clients that opt in via 'IDCO'.
 //! Client to server, 20 bytes each but 'IDDM', 'IDCM' and 'IDPN':
 //!   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //!     f32 y (0..1 across the panel, origin top left);
@@ -29,12 +31,13 @@
 //!   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
 //!   a wheel's turn: u32 'IDCR', f32 how far (a watch's Digital Crown: positive scrolls
 //!     down, in the units of a scroll event, about a point each), then zeros;
-//!   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
+//!   a sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //!     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //!     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
 //!     about the axis seen from its end), microtesla. Orientation: x is which way up the phone
 //!     is held, as UIDeviceOrientation numbers it (1 portrait, 2 upside down, 3 landscape with
-//!     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes;
+//!     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes.
+//!     Ambient light (sensor 6): CIE X, Y, Z with Y in lux;
 //!   a device motion sample, 48 bytes: u32 'IDDM', f32 attitude (a quaternion x, y, z, w, from
 //!     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //!     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
@@ -46,7 +49,8 @@
 //!     byte, 0x100 if the rotation rate is a gyroscope's;
 //!   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //!     itself (the display link, kernel/display_link.h), which the app that shows those has
-//!     no use for. With u32 0, every picture again.
+//!     no use for. With u32 0, every picture again;
+//!   display colour opt-in: u32 'IDCO', u32 enable (1: send 'IDCX', 0: omit), then zeros.
 //! All little-endian. The process whose framebuffer or digitizer client comes first
 //! (backboardd) serves the socket.
 //!
@@ -95,14 +99,16 @@ pub static g_port: AtomicI32 = AtomicI32::new(kDefaultPort);
 /// --refresh: the panel's refresh rate.
 pub static g_refresh_hz: AtomicI32 = AtomicI32::new(60);
 
-/// The motion sensors, by their number in 'IDSR' and 'IDSN' (enum Sensor : int).
+/// The host's sensors, by their number in 'IDSR' and 'IDSN' (enum Sensor : int).
+/// Ambient light (6) carries CIE XYZ with Y in lux.
 pub type Sensor = c_int;
 pub const kAccelerometer: Sensor = 1;
 pub const kGyro: Sensor = 2;
 pub const kMagnetometer: Sensor = 3;
 pub const kDeviceMotion: Sensor = 4;
 pub const kOrientation: Sensor = 5;
-pub const kCompassMotion: Sensor = 7; // (6, upstream's ambient light, has its own link here)
+pub const kAmbientLight: Sensor = 6;
+pub const kCompassMotion: Sensor = 7;
 pub const kSensors: c_int = 7;
 
 /// Input::Kind (an unscoped enum of struct Input's): `input::kTouch` is C++'s `Input::kTouch`.
@@ -171,6 +177,8 @@ const kKeyMagic: u32 = 0x594b4449; // 'IDKY'
 const kWheelMagic: u32 = 0x52434449; // 'IDCR'
 const kTimeMagic: u32 = 0x4d544449; // 'IDTM'
 const kNoPicturesMagic: u32 = 0x504e4449; // 'IDNP'
+const kColorMatrixMagic: u32 = 0x58434449; // 'IDCX': then 9 floats, row-major, linear light
+const kColorOptInMagic: u32 = 0x4f434449; // 'IDCO'
 const kSensorRateMagic: u32 = 0x52534449; // 'IDSR'
 const kSensorMagic: u32 = 0x4e534449; // 'IDSN'
 const kDeviceMotionMagic: u32 = 0x4d444449; // 'IDDM'
@@ -182,9 +190,11 @@ const kAudioMagic: u32 = 0x55414449; // 'IDAU'
 static g_audio_owner: AtomicI32 = AtomicI32::new(0); // the process that opened the speaker (audiomxd)
 
 struct PanelState {
-    changes: u32,      // changed() calls (under g_lock)
-    host_changes: u32, // those of pictures the GPU's host shows itself (under g_lock)
-    power: u8,         // 0=off, 1=on, 2=aod (under g_lock)
+    changes: u32,           // changed() calls (under g_lock)
+    host_changes: u32,      // those of pictures the GPU's host shows itself (under g_lock)
+    power: u8,              // 0=off, 1=on, 2=aod (under g_lock)
+    color_seq: u32,         // 0 until the display is given a colour matrix (under g_lock)
+    color_matrix: [f32; 9], // row-major 3x3 linear RGB matrix (under g_lock)
 }
 
 /// How often iOS wants each sensor's samples, in memory every guest process shares: locationd opens the motion
@@ -225,7 +235,8 @@ extern "C" fn sensor_rate_main(_: *mut c_void) -> *mut c_void {
 
 static g_lock: Global<libc::pthread_mutex_t> = Global::new(libc::PTHREAD_MUTEX_INITIALIZER);
 static g_cond: Global<libc::pthread_cond_t> = Global::new(libc::PTHREAD_COND_INITIALIZER);
-static g_panel: Global<PanelState> = Global::new(PanelState { changes: 0, host_changes: 0, power: 1 });
+static g_panel: Global<PanelState> =
+    Global::new(PanelState { changes: 0, host_changes: 0, power: 1, color_seq: 0, color_matrix: [0.0; 9] });
 static g_scanout_lock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_scanout_unlock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_sink: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
@@ -234,8 +245,9 @@ static g_started: AtomicBool = AtomicBool::new(false);
 /// A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
     fd: c_int,
-    gone: bool,       // its connection ended (under g_lock)
-    host_shown: bool, // it takes the pictures the GPU's host shows itself too (under g_lock)
+    gone: bool,        // its connection ended (under g_lock)
+    host_shown: bool,  // it takes the pictures the GPU's host shows itself too (under g_lock)
+    wants_color: bool, // opted into 'IDCX' via 'IDCO' (under g_lock)
 }
 
 unsafe fn start_detached(main: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void) -> c_int {
@@ -391,6 +403,12 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
             } else if magic == kNoPicturesMagic {
                 libc::pthread_mutex_lock(g_lock.get());
                 (*client).host_shown = w[0] == 0;
+                libc::pthread_mutex_unlock(g_lock.get());
+                continue;
+            } else if magic == kColorOptInMagic {
+                libc::pthread_mutex_lock(g_lock.get());
+                (*client).wants_color = w[0] != 0;
+                libc::pthread_cond_broadcast(g_cond.get());
                 libc::pthread_mutex_unlock(g_lock.get());
                 continue;
             } else {
@@ -563,7 +581,7 @@ fn find_sensor_changed(sent: &[u32; kSensors as usize + 1]) -> Option<(usize, u3
 /// it. Each client's input goes to the one sink.
 extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
     unsafe {
-        let mut client = PanelClient { fd: arg as isize as c_int, gone: false, host_shown: true };
+        let mut client = PanelClient { fd: arg as isize as c_int, gone: false, host_shown: true, wants_color: false };
         let fd = client.fd;
         let one: c_int = 1;
         libc::setsockopt(
@@ -585,13 +603,16 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
         let mut scanned_at = 0u64;
         let mut sent_power: c_int = -1;
         let mut sent_sensor_us = [0u32; kSensors as usize + 1]; // a new client samples nothing
+        let mut sent_color = 0u32;
         loop {
             let mut hdr = [0u32; 4];
+            let mut color_bytes = [0u8; 36];
             libc::pthread_mutex_lock(g_lock.get());
             while !client.gone
                 && (*g_panel.get()).changes == seen
                 && sent_power == c_int::from((*g_panel.get()).power)
                 && find_sensor_changed(&sent_sensor_us).is_none()
+                && !(client.wants_color && sent_color != (*g_panel.get()).color_seq)
             {
                 libc::pthread_cond_wait(g_cond.get(), g_lock.get());
             }
@@ -599,6 +620,11 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             let cur_power = (*g_panel.get()).power;
             let power_changed = !gone && sent_power != c_int::from(cur_power);
             let sensor = if gone || power_changed { None } else { find_sensor_changed(&sent_sensor_us) };
+            let color_changed = !gone
+                && !power_changed
+                && sensor.is_none()
+                && client.wants_color
+                && sent_color != (*g_panel.get()).color_seq;
             if power_changed {
                 sent_power = c_int::from(cur_power);
                 hdr[0] = kPowerMagic;
@@ -609,13 +635,23 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
                 hdr[0] = kSensorRateMagic;
                 hdr[1] = sensor as u32;
                 hdr[2] = us;
+            } else if color_changed {
+                sent_color = (*g_panel.get()).color_seq;
+                hdr[0] = kColorMatrixMagic;
+                hdr[1] = sent_color;
+                for (dst, &coeff) in color_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&(*g_panel.get()).color_matrix) {
+                    *dst = coeff.to_le_bytes();
+                }
             }
             libc::pthread_mutex_unlock(g_lock.get());
             if gone {
                 break;
             }
-            if power_changed || sensor.is_some() {
+            if power_changed || sensor.is_some() || color_changed {
                 if !write_all(fd, hdr.as_ptr().cast(), size_of_val(&hdr)) {
+                    break;
+                }
+                if color_changed && !write_all(fd, color_bytes.as_ptr(), color_bytes.len()) {
                     break;
                 }
                 continue;
@@ -1961,6 +1997,59 @@ pub fn set_scanout(lock: fn(&mut Picture) -> bool, unlock: fn()) {
     g_scanout_unlock.store(unlock as *mut (), Ordering::SeqCst);
 }
 
+fn update_color_matrix(m: &[f32; 9]) -> bool {
+    // SAFETY: g_lock guards g_panel and g_cond.
+    unsafe {
+        libc::pthread_mutex_lock(g_lock.get());
+        let p = &mut *g_panel.get();
+        let changed = p.color_seq == 0 || p.color_matrix.map(f32::to_bits) != m.map(f32::to_bits);
+        if changed {
+            p.color_matrix = *m;
+            p.color_seq = p.color_seq.wrapping_add(1);
+            if p.color_seq == 0 {
+                p.color_seq = 1;
+            }
+            libc::pthread_cond_broadcast(g_cond.get());
+        }
+        libc::pthread_mutex_unlock(g_lock.get());
+        changed
+    }
+}
+
+/// The display's colour matrix (`IOMobileFramebufferSetMatrix`: Night Shift, True Tone), row-major,
+/// `out = m * in` on linear RGB. Clients that opt in (`IDCO`) receive the latest matrix and updates.
+pub fn color_matrix(m: &[f32; 9]) {
+    if g_port.load(Ordering::Relaxed) <= 0 {
+        return;
+    }
+    start();
+    update_color_matrix(m);
+}
+
+#[cfg(test)]
+pub(crate) fn last_color_matrix_for_test() -> (u32, [f32; 9]) {
+    // SAFETY: g_lock guards g_panel.
+    unsafe {
+        libc::pthread_mutex_lock(g_lock.get());
+        let p = &*g_panel.get();
+        let res = (p.color_seq, p.color_matrix);
+        libc::pthread_mutex_unlock(g_lock.get());
+        res
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_color_matrix_for_test() {
+    // SAFETY: g_lock guards g_panel.
+    unsafe {
+        libc::pthread_mutex_lock(g_lock.get());
+        let p = &mut *g_panel.get();
+        p.color_seq = 0;
+        p.color_matrix = [0.0; 9];
+        libc::pthread_mutex_unlock(g_lock.get());
+    }
+}
+
 /// The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 /// that takes those too reads it. (C++ default false.)
 pub fn changed(shown_by_host: bool) {
@@ -2028,7 +2117,7 @@ mod tests {
         phone.write_all(&record).unwrap();
         phone.write_all(&record).unwrap(); // the stream is still in step
         drop(phone);
-        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true };
+        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true, wants_color: false };
         touch_main(ptr::from_mut(&mut client).cast());
         g_sink.store(old_sink, Ordering::SeqCst);
         // SAFETY: the test's own descriptor.
@@ -2038,6 +2127,120 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[1].motion, core::array::from_fn(|i| i as f32));
         assert_eq!(got[1].b, 0x105);
+    }
+
+    #[test]
+    fn color_matrix_opt_in_delivery_and_deduplication() {
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let old_rates = g_shared_rates.load(Ordering::Relaxed);
+        init();
+        // Clear any picture source installed by another test so serve_client emits only IDPW/IDCX.
+        let saved_scanout = g_scanout_lock.swap(ptr::null_mut(), Ordering::SeqCst);
+        reset_color_matrix_for_test();
+        let warm = [1.0f32, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.65];
+        assert!(update_color_matrix(&warm));
+        assert!(!update_color_matrix(&warm), "identical matrix must not re-bump seq");
+        let (seq1, got1) = last_color_matrix_for_test();
+        assert_eq!(seq1, 1);
+        assert_eq!(got1, warm);
+
+        // Start serve_client on a UnixStream pair: client receives initial IDPW, no IDCX until IDCO(1).
+        let (mut phone, guest) = UnixStream::pair().unwrap();
+        phone.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let guest_fd = guest.into_raw_fd();
+        let server = std::thread::spawn(move || {
+            serve_client(guest_fd as isize as *mut c_void);
+        });
+
+        let mut hdr = [0u8; 16];
+        phone.read_exact(&mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), kPowerMagic);
+
+        // Opt into display colour matrices via 'IDCO'(1): server sends latest 'IDCX' immediately.
+        let mut opt_in = [0u8; 20];
+        opt_in[0..4].copy_from_slice(&kColorOptInMagic.to_le_bytes());
+        opt_in[4..8].copy_from_slice(&1u32.to_le_bytes());
+        phone.write_all(&opt_in).unwrap();
+
+        phone.read_exact(&mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), kColorMatrixMagic);
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 1);
+        let mut body = [0u8; 36];
+        phone.read_exact(&mut body).unwrap();
+        let recv1: [f32; 9] = core::array::from_fn(|i| f32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap()));
+        assert_eq!(recv1, warm);
+
+        // Pushing a second matrix delivers seq 2; pushing a duplicate does not.
+        let neutral = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert!(update_color_matrix(&neutral));
+        assert!(!update_color_matrix(&neutral));
+        phone.read_exact(&mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), kColorMatrixMagic);
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 2);
+        phone.read_exact(&mut body).unwrap();
+        let recv2: [f32; 9] = core::array::from_fn(|i| f32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap()));
+        assert_eq!(recv2, neutral);
+
+        drop(phone);
+        server.join().unwrap();
+        reset_color_matrix_for_test();
+        g_scanout_lock.store(saved_scanout, Ordering::SeqCst);
+        g_shared_rates.store(old_rates, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn ambient_light_sensor_rate_and_xyz_sample() {
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        static SEEN: std::sync::Mutex<Vec<Input>> = std::sync::Mutex::new(Vec::new());
+
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let old = g_shared_rates.load(Ordering::Relaxed);
+        init();
+        assert_eq!(sensor_interval_of(kAmbientLight), None);
+        sensor_interval(kAmbientLight, 100_000);
+        assert_eq!(sensor_interval_of(kAmbientLight), Some(100_000));
+        let mut sent = [0u32; kSensors as usize + 1];
+        assert_eq!(find_sensor_changed(&sent), Some((kAmbientLight as usize, 100_000)));
+        sent[kAmbientLight as usize] = 100_000;
+        assert_eq!(find_sensor_changed(&sent), None);
+        sensor_interval(kAmbientLight, 0);
+        assert_eq!(sensor_interval_of(kAmbientLight), Some(0));
+        g_shared_rates.store(old, Ordering::Relaxed);
+
+        let (mut phone, guest) = UnixStream::pair().unwrap();
+        let old_sink =
+            g_sink.swap((|i: &Input| SEEN.lock().unwrap().push(*i)) as InputSink as *mut (), Ordering::SeqCst);
+        let mut record = [0u8; 20];
+        record[0..4].copy_from_slice(&kSensorMagic.to_le_bytes());
+        record[4..8].copy_from_slice(&(kAmbientLight as u32).to_le_bytes());
+        record[8..12].copy_from_slice(&95.047f32.to_le_bytes());
+        record[12..16].copy_from_slice(&100.0f32.to_le_bytes());
+        record[16..20].copy_from_slice(&108.883f32.to_le_bytes());
+        phone.write_all(&record).unwrap();
+        drop(phone);
+        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        touch_main(ptr::from_mut(&mut client).cast());
+        g_sink.store(old_sink, Ordering::SeqCst);
+        // SAFETY: the test's own descriptor.
+        unsafe { libc::close(client.fd) };
+        let got: Vec<Input> = SEEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|i| i.kind == input::kSensor && i.a == kAmbientLight as u32)
+            .copied()
+            .collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].x, got[0].y, got[0].z), (95.047, 100.0, 108.883));
     }
 
     #[test]

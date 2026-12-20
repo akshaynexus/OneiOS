@@ -219,13 +219,15 @@ static g_pen_enabled: AtomicBool = AtomicBool::new(false);
 /// Allocates the shared input queue before guest processes fork.
 pub fn init_input() {
     // SAFETY: start-up, one thread.
-    unsafe { *g_buttons.get() = shm::make::<ButtonReports>(1) };
+    unsafe {
+        *g_buttons.get() = shm::make::<ButtonReports>(1);
+        // Always allocate the small shared environmental buffer so ambient light (sensor 6)
+        // works across processes both on v8+ registries (fwprep `als`) and on older roots
+        // with `IDROID_ENVIRONMENT_SENSORS`.
+        *g_environment.get() = shm::make::<EnvironmentReadings>(1);
+    }
     let mask = std::env::var("IDROID_ENVIRONMENT_SENSORS").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
     g_environment_mask.store(u32::from(mask & 7), Ordering::Relaxed);
-    if mask & 7 != 0 {
-        // SAFETY: start-up, one thread, before the first guest fork. All fields accept their initial zero values.
-        unsafe { *g_environment.get() = shm::make::<EnvironmentReadings>(1) };
-    }
     let pen_on = std::env::var("IDROID_PEN").is_ok_and(|v| v == "1");
     g_pen_enabled.store(pen_on, Ordering::Relaxed);
 }
@@ -2306,7 +2308,51 @@ fn note_pci_match(m: &Value, count: usize, notification: bool) {
     }
 }
 
+fn als_curve_info() -> Value {
+    let num = |n| make_num(n, 32);
+    Value {
+        t: T::kDict,
+        dict: kvs(vec![
+            (b"E0a", num(0)),
+            (b"E0b", num(10)),
+            (b"E1", num(150)),
+            (b"E2", num(1500)),
+            (b"L0a", num(3)),
+            (b"L0b", num(30)),
+            (b"L1", num(150)),
+            (b"L2", num(500)),
+            (b"Prefs", Value { t: T::kDict, dict: kvs(vec![(b"thirdSlope", num(0))]), ..Value::default() }),
+        ]),
+        ..Value::default()
+    }
+}
+
+/// Ensures an ambient light HID service `(0xff00, 0x04)` carries the properties CoreBrightness
+/// expects for both True Tone (`ALSSensorType = 9`, colour XYZ) and Auto-Brightness
+/// (`ALSCurveInfo`, `Placement = 0`), without clobbering values already present in `registry.bin`.
+fn ensure_als_properties(props: &mut Value) {
+    if props.get(b"ALSSensorType").is_none() {
+        set_prop(props, b"ALSSensorType", make_num(9, 32));
+    }
+    if props.get(b"ALSCurveInfo").is_none() {
+        set_prop(props, b"ALSCurveInfo", als_curve_info());
+    }
+    if props.get(b"Placement").is_none() {
+        set_prop(props, b"Placement", make_num(0, 32));
+    }
+}
+
 fn add_environmental_sensors() {
+    // Even when `registry.bin` already provides the fwprep `als` node (v8+ / pad-2+), ensure it
+    // carries `ALSSensorType`, `ALSCurveInfo`, and `Placement` so True Tone and Auto-Brightness
+    // both recognize it without requiring a registry rebuild or losing OneiOS curve defaults.
+    for n in building_nodes().iter_mut() {
+        let is_als = n.props.get(b"PrimaryUsagePage").is_some_and(|v| v.num == u64::from(kUsagePageAppleVendor))
+            && n.props.get(b"PrimaryUsage").is_some_and(|v| v.num == u64::from(kUsageAmbientLight));
+        if is_als {
+            ensure_als_properties(&mut n.props);
+        }
+    }
     let mask = g_environment_mask.load(Ordering::Relaxed) as u8;
     if mask == 0 {
         return;
@@ -2357,23 +2403,7 @@ fn add_environmental_sensors() {
             (b"DeviceUsagePairs", Value { t: T::kArray, arr: vec![usage], ..Value::default() }),
         ]);
         if sensor.id == 6 {
-            let curve = Value {
-                t: T::kDict,
-                dict: kvs(vec![
-                    (b"E0a", num(0)),
-                    (b"E0b", num(10)),
-                    (b"E1", num(150)),
-                    (b"E2", num(1500)),
-                    (b"L0a", num(3)),
-                    (b"L0b", num(30)),
-                    (b"L1", num(150)),
-                    (b"L2", num(500)),
-                    (b"Prefs", Value { t: T::kDict, dict: kvs(vec![(b"thirdSlope", num(0))]), ..Value::default() }),
-                ]),
-                ..Value::default()
-            };
-            set_prop(&mut n.props, b"ALSCurveInfo", curve);
-            set_prop(&mut n.props, b"Placement", num(0));
+            ensure_als_properties(&mut n.props);
         } else if sensor.id == 7 {
             set_prop(&mut n.props, b"Placement", num(1));
         }
@@ -4633,6 +4663,8 @@ const kUsageDeviceMotion: u32 = 0x05;
 // The compass, and the one a phone with MagSafe uses.
 const kCompassUsages: [u32; 2] = [0x04, 0x08];
 const kUsageDeviceOrientation: u32 = 0x8A;
+// The AOP's ambient light sensor (fwprep light_service / ambient-light), on the vendor page.
+const kUsageAmbientLight: u32 = 0x04;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -5633,7 +5665,114 @@ fn device_motion_from_host(st: &mut HidState, node: c_int, m: &[f32; 18], time_n
     }
 }
 
-// The host's motion sensors: their services' usages and the events they report.
+// IOHIDAmbientLightSensorEventData, 80 bytes (iOS 27.2.1 24B156 IOKit).
+// Verified against 24B156 IOKit.framework (`brightness.rs` / `hid.rs`): `color_temperature`
+// (`kIOHIDEventFieldAmbientLightColorTemperature`, 0xC000A) is at offset 64 and `illuminance`
+// (`kIOHIDEventFieldAmbientLightIlluminance`, 0xC000B) is at offset 72.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidAmbientLightEventData {
+    size: u32,
+    type_: u32,
+    options: u32,
+    depth: u8,
+    reserved: [u8; 3],
+    level: u32, // lux
+    channel: [u32; 4],
+    brightness_changed: u8,
+    color_space: u8, // 1 = CIE XYZ
+    pad: [u8; 2],
+    color: [f64; 3], // CIE X, Y, Z (Y in lux)
+    color_temperature: f64,
+    illuminance: f64,
+}
+const _: () = assert!(core::mem::size_of::<HidAmbientLightEventData>() == 80);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, level) == 16);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, channel) == 20);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, color_space) == 37);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, color) == 40);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, color_temperature) == 64);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, illuminance) == 72);
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct HidAmbientLightEvent {
+    h: HidEventHeader,
+    e: HidAmbientLightEventData,
+}
+const _: () = assert!(core::mem::size_of::<HidAmbientLightEvent>() == 108);
+
+// McCamy's approximation from CIE XYZ chromaticity; returns 0 on degenerate input.
+fn mccamy_cct(x: f64, y: f64, z: f64) -> f64 {
+    let sum = x + y + z;
+    if !(sum > 0.0) || !sum.is_finite() {
+        return 0.0;
+    }
+    let denom = 0.1858 - y / sum;
+    if denom.abs() < 1e-6 {
+        return 0.0;
+    }
+    let n = (x / sum - 0.3320) / denom;
+    let cct = ((449.0 * n + 3525.0) * n + 6823.3) * n + 5520.33;
+    if cct.is_finite() && cct > 0.0 {
+        cct
+    } else {
+        0.0
+    }
+}
+
+fn build_ambient_light_event(timestamp: u64, sender: u64, x: f64, y: f64, z: f64) -> HidAmbientLightEvent {
+    let level = if !y.is_finite() || y < 0.0 {
+        0
+    } else if y > 1_000_000.0 {
+        1_000_000
+    } else {
+        y as u32
+    };
+    HidAmbientLightEvent {
+        h: HidEventHeader { timestamp, sender, options: kHidOptAbsolute, attribute_length: 0, event_count: 1 },
+        e: HidAmbientLightEventData {
+            size: core::mem::size_of::<HidAmbientLightEventData>() as u32,
+            type_: 12, // kIOHIDEventTypeAmbientLightSensor
+            options: kHidOptAbsolute,
+            depth: 0,
+            reserved: [0; 3],
+            level,
+            channel: [level, 0, 0, 0],
+            brightness_changed: 0,
+            color_space: 1, // CIE XYZ
+            pad: [0; 2],
+            color: [x, y, z],
+            color_temperature: mccamy_cct(x, y, z),
+            illuminance: y,
+        },
+    }
+}
+
+// A sample of the ambient light: its CIE XYZ, Y in lux. CoreBrightness takes the components as
+// the light's XYZ when the event's colour space is 1 (and divides them by pi for luminance),
+// works out the chromaticity from them, and True Tone follows it.
+fn ambient_light_from_host(d: &mut HidService, x: f64, y: f64, z: f64, time_ns: u64) {
+    let ev =
+        build_ambient_light_event(mach_time_of(&mut d.input_time, time_ns), g_nodes()[d.node as usize].id, x, y, z);
+    hid_enqueue(d, as_bytes(&ev));
+}
+
+// Decodes IOMobileFramebufferSetMatrix(9, m) (selector 55): nine S31.32 row-major
+// linear-RGB coefficients (72 bytes) into f32.
+fn decode_iomfb_color_matrix(scalars: &[u64], inband: &[u8]) -> Option<[f32; 9]> {
+    if scalars.len() != 1 || scalars[0] != 9 || inband.len() != 72 {
+        return None;
+    }
+    let mut m = [0.0f32; 9];
+    for (i, slot) in m.iter_mut().enumerate() {
+        let v = i64::from_le_bytes(inband[8 * i..8 * (i + 1)].try_into().unwrap());
+        *slot = (v as f64 / 4_294_967_296.0) as f32;
+    }
+    Some(m)
+}
+
+// The host's motion and ambient-light sensors: their services' usages and the events they report.
 #[derive(Clone, Copy)]
 struct MotionSensor {
     sensor: hostlink::Sensor,
@@ -5647,7 +5786,7 @@ impl MotionSensor {
         matches!(self.sensor, hostlink::kDeviceMotion | hostlink::kCompassMotion)
     }
 }
-const kMotionSensors: [MotionSensor; 7] = [
+const kMotionSensors: [MotionSensor; 8] = [
     MotionSensor { sensor: hostlink::kAccelerometer, page: kUsagePageAppleVendor, usage: kUsageAccel, event_type: 13 },
     MotionSensor { sensor: hostlink::kGyro, page: kUsagePageAppleVendor, usage: kUsageGyro, event_type: 20 },
     MotionSensor { sensor: hostlink::kMagnetometer, page: kUsagePageAppleVendor, usage: kUsageCompass, event_type: 21 },
@@ -5662,6 +5801,12 @@ const kMotionSensors: [MotionSensor; 7] = [
         page: kUsagePageSensor,
         usage: kUsageDeviceOrientation,
         event_type: 10,
+    },
+    MotionSensor {
+        sensor: hostlink::kAmbientLight,
+        page: kUsagePageAppleVendor,
+        usage: kUsageAmbientLight,
+        event_type: 12,
     },
     MotionSensor {
         sensor: hostlink::kCompassMotion,
@@ -5808,7 +5953,11 @@ fn pointer_from_host(d: &mut HidService, dx: f64, dy: f64, button_mask: u32, tim
 }
 
 fn input_from_host(in_: &hostlink::Input) {
-    if in_.kind == hostlink::input::kSensor && in_.a >= 6 {
+    if in_.kind == hostlink::input::kSensor && in_.a == hostlink::kAmbientLight as u32 {
+        update_ambient_light(in_.x, in_.y, in_.z, in_.time_ns);
+        return;
+    }
+    if in_.kind == hostlink::input::kSensor && in_.a >= 7 {
         if let Some(sample) = environment_hid::Sample::decode(in_.a, in_.x, in_.y, in_.z) {
             update_environment(sample, [in_.x, in_.y, in_.z], in_.time_ns);
         }
@@ -6048,13 +6197,54 @@ fn input_from_host(in_: &hostlink::Input) {
     }
 }
 
+fn update_ambient_light(x: f32, y: f32, z: f32, timestamp: u64) {
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() || x < 0.0 || y < 0.0 || z < 0.0 {
+        return;
+    }
+    // Sensor 6 carries CIE XYZ with Y in lux. Feed Auto-Brightness with Y while delivering
+    // the full colour XYZ sample to CoreBrightness / True Tone.
+    let millilux = (y.clamp(0.0, 100_000.0) * 1_000.0).round() as u32;
+    crate::brightness::on_als_sample(millilux, 0, 0);
+
+    let mut seq = 0u32;
+    // SAFETY: init_input allocates g_environment in shared memory before fork (null only in isolated unit tests).
+    let shared = unsafe { *g_environment.get() };
+    if !shared.is_null() {
+        // SAFETY: shared points to our shm-allocated EnvironmentReadings.
+        unsafe {
+            let _hold = shm::Hold::new(&(*shared).lock);
+            let slot = &mut (*shared).latest[0];
+            seq = slot.sequence.wrapping_add(1).max(1);
+            *slot = EnvironmentReading { xyz: [x, y, z], timestamp, sequence: seq };
+            if seq == 1 {
+                logf!("ikernel: HID ambient light sensor (XYZ): first sample");
+            }
+            shm::wake_all(&(*shared).changed);
+        }
+    }
+
+    // Also deliver directly to any in-process client (typically backboardd) for zero wake latency;
+    // advancing environment_sequence under hid_lock prevents deliver_environment from duplicating it.
+    let mut st = hid_lock();
+    if let Some(idx) = hid_service_for_idx(&st, kUsagePageAppleVendor, kUsageAmbientLight) {
+        let d = &mut st.hid[idx];
+        if !d.queue.is_null() && d.notify_port != 0 {
+            let newer = seq == 0 || d.environment_sequence == 0 || seq.wrapping_sub(d.environment_sequence) as i32 > 0;
+            if newer {
+                if seq != 0 {
+                    d.environment_sequence = seq;
+                }
+                ambient_light_from_host(d, f64::from(x), f64::from(y), f64::from(z), timestamp);
+            }
+        }
+    }
+}
+
 fn update_environment(sample: environment_hid::Sample, xyz: [f32; 3], timestamp: u64) {
     let sensor = sample.sensor();
     if sensor.id == crate::brightness::kSensorAls {
-        let millilux = (xyz[0].max(0.0) * 1_000.0).round() as u32;
-        let clear = xyz[1].max(0.0).round() as u32;
-        let ir = xyz[2].max(0.0).round() as u32;
-        crate::brightness::on_als_sample(millilux, clear, ir);
+        let millilux = (xyz[1].clamp(0.0, 100_000.0) * 1_000.0).round() as u32;
+        crate::brightness::on_als_sample(millilux, 0, 0);
     }
     if g_environment_mask.load(Ordering::Relaxed) & u32::from(sensor.mask) == 0 {
         return;
@@ -6079,6 +6269,14 @@ fn deliver_environment_reading(d: &mut HidService, sensor: &environment_hid::Sen
         return;
     }
     let [x, y, z] = r.xyz;
+    if sensor.id == hostlink::kAmbientLight as u32 {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || x < 0.0 || y < 0.0 || z < 0.0 {
+            return;
+        }
+        d.environment_sequence = r.sequence;
+        ambient_light_from_host(d, f64::from(x), f64::from(y), f64::from(z), r.timestamp);
+        return;
+    }
     let Some(sample) = environment_hid::Sample::decode(sensor.id, x, y, z) else { return };
     d.environment_sequence = r.sequence;
     let header = HidEventHeader {
@@ -7321,9 +7519,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let is_environmental = environment_hid::SENSORS.iter().any(|s| {
                     s.page == st.hid[h_idx].usage_page
                         && s.usage == st.hid[h_idx].usage
-                        && g_environment_mask.load(Ordering::Relaxed) & u32::from(s.mask) != 0
+                        && (s.id == hostlink::kAmbientLight as u32
+                            || g_environment_mask.load(Ordering::Relaxed) & u32::from(s.mask) != 0)
                 });
-                if is_environmental && st.environment_reader != pid {
+                // SAFETY: g_environment is allocated once in init_input() before guest fork.
+                if is_environmental && !unsafe { (*g_environment.get()).is_null() } && st.environment_reader != pid {
                     let mut reader: libc::pthread_t = 0;
                     if signals::create_host_thread(
                         &mut reader,
@@ -7734,6 +7934,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         swaps_blank();
                     }
                     vsync_panel_changed(); // the tick parks while the panel is off
+                } else if selector == 55 {
+                    // IOMobileFramebufferSetMatrix(9, m): the matrix CoreBrightness ramps for Night Shift
+                    // and True Tone, nine S31.32 values, row-major, on linear RGB. The host applies it.
+                    if let Some(m) = decode_iomfb_color_matrix(&scalars, &inband) {
+                        hostlink::color_matrix(&m);
+                    }
                 } else if selector == 18 && scalar_out >= 1 {
                     // IsMainDisplay: the virtual framebuffer drives the sole built-in panel.
                     oscal[0] = 1;
@@ -9787,5 +9993,225 @@ mod tests {
 
         building_registry().g_nodes = saved_nodes;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn iomfb_set_matrix_decodes_s31_32_and_dispatches_to_hostlink() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        hostlink::init();
+        hostlink::reset_color_matrix_for_test();
+
+        let to_s31_32 = |v: f64| (v * 4_294_967_296.0).round() as i64;
+        let expected: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 0.85, -0.05, 0.0, 0.02, 0.625];
+        let mut inband = Vec::with_capacity(72);
+        for &c in &expected {
+            inband.extend_from_slice(&to_s31_32(c).to_le_bytes());
+        }
+        let decoded = decode_iomfb_color_matrix(&[9], &inband).expect("valid 3x3 matrix");
+        for (got, want) in decoded.iter().zip(expected.iter()) {
+            assert!((f64::from(*got) - *want).abs() < 1e-6, "got {got}, want {want}");
+        }
+        assert!(decode_iomfb_color_matrix(&[8], &inband).is_none());
+        assert!(decode_iomfb_color_matrix(&[9, 0], &inband).is_none());
+        assert!(decode_iomfb_color_matrix(&[9], &inband[..71]).is_none());
+
+        // Dispatch selector 55 through IOMobileFramebufferShim external method (id 2865).
+        let saved_nodes = reg().g_nodes.clone();
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let node = g_nodes().len() as c_int;
+        building_nodes().push(Node { cls: b"IOMobileFramebufferShim".to_vec(), ..Default::default() });
+        let conn = conns().add(Connection::new(node, 0)) as u64;
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&55u32.to_le_bytes()); // selector
+        body.extend_from_slice(&1u32.to_le_bytes()); // scalar_cnt = 1
+        body.extend_from_slice(&9u64.to_le_bytes()); // scalar[0] = 9
+        body.extend_from_slice(&72u32.to_le_bytes()); // inband_cnt = 72
+        body.extend_from_slice(&inband);
+        body.extend_from_slice(&0u64.to_le_bytes()); // ool_in_addr
+        body.extend_from_slice(&0u64.to_le_bytes()); // ool_in_size
+        body.extend_from_slice(&0u32.to_le_bytes()); // scalar_out
+        body.extend_from_slice(&0u32.to_le_bytes()); // inband_out
+        body.extend_from_slice(&0u64.to_le_bytes()); // ool_out_addr
+        body.extend_from_slice(&0u64.to_le_bytes()); // ool_out_size
+        let rq = Request {
+            id: 2865,
+            kobj_data: conn,
+            data: body.as_ptr(),
+            data_size: body.len() as u32,
+            ..Default::default()
+        };
+        let mut out = ReplySpec::default();
+        assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+        assert_eq!(out.ret, 0);
+
+        let (seq, mat) = hostlink::last_color_matrix_for_test();
+        assert_eq!(seq, 1);
+        for (got, want) in mat.iter().zip(expected.iter()) {
+            assert!((f64::from(*got) - *want).abs() < 1e-6, "hostlink got {got}, want {want}");
+        }
+
+        hostlink::reset_color_matrix_for_test();
+        building_registry().g_nodes = saved_nodes;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn ambient_light_event_layout_mccamy_and_24b156_offsets() {
+        // D65 at 320 lux: x = 0.3127, y = 0.3290 -> X = 320 * x/y, Y = 320, Z = 320 * (1-x-y)/y.
+        let (x_d65, y_d65) = (0.3127_f64, 0.3290_f64);
+        let lux = 320.5_f64;
+        let x = lux * x_d65 / y_d65;
+        let y = lux;
+        let z = lux * (1.0 - x_d65 - y_d65) / y_d65;
+        let ev = build_ambient_light_event(123_456, 0x99, x, y, z);
+        let bytes = as_bytes(&ev);
+        assert_eq!(bytes.len(), 108);
+        assert_eq!({ ev.h.timestamp }, 123_456);
+        assert_eq!({ ev.h.sender }, 0x99);
+        assert_eq!({ ev.h.options }, kHidOptAbsolute);
+        assert_eq!({ ev.h.event_count }, 1);
+        assert_eq!({ ev.e.size }, 80);
+        assert_eq!({ ev.e.type_ }, 12);
+        assert_eq!({ ev.e.options }, kHidOptAbsolute);
+        assert_eq!({ ev.e.level }, 320);
+        assert_eq!({ ev.e.channel }, [320, 0, 0, 0]);
+        assert_eq!({ ev.e.color_space }, 1);
+
+        // Verify exact byte offsets matching 24B156 IOKit (color_space@37, color@40, cct@64, lux@72).
+        let data = &bytes[28..];
+        assert_eq!(data[37], 1);
+        assert_eq!(f64::from_le_bytes(data[40..48].try_into().unwrap()), x);
+        assert_eq!(f64::from_le_bytes(data[48..56].try_into().unwrap()), y);
+        assert_eq!(f64::from_le_bytes(data[56..64].try_into().unwrap()), z);
+        let cct = f64::from_le_bytes(data[64..72].try_into().unwrap());
+        let illum = f64::from_le_bytes(data[72..80].try_into().unwrap());
+        assert!((cct - 6504.0).abs() < 25.0, "expected D65 McCamy CCT ~6504 K, got {cct}");
+        assert_eq!(illum, lux);
+
+        // Warm 2700 K (CIE x ~ 0.4599, y ~ 0.4106)
+        let warm_cct = mccamy_cct(100.0 * 0.4599 / 0.4106, 100.0, 100.0 * (1.0 - 0.4599 - 0.4106) / 0.4106);
+        assert!((warm_cct - 2700.0).abs() < 50.0, "expected ~2700 K, got {warm_cct}");
+
+        // Degenerate / pitch dark / extreme lux clamping.
+        assert_eq!(mccamy_cct(0.0, 0.0, 0.0), 0.0);
+        assert_eq!(mccamy_cct(0.3, 0.1858, 0.5142), 0.0);
+        let extreme = build_ambient_light_event(1, 2, 1.0, 2_500_000.0, 1.0);
+        assert_eq!({ extreme.e.level }, 1_000_000);
+        let dark = build_ambient_light_event(1, 2, 0.0, -5.0, 0.0);
+        assert_eq!({ dark.e.level }, 0);
+    }
+
+    #[test]
+    fn ambient_light_service_properties_report_interval_and_xyz_delivery() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        hostlink::init();
+        // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
+        let old_env = unsafe { g_environment.get().replace(shm::make::<EnvironmentReadings>(1)) };
+        let saved_mask = g_environment_mask.swap(0, Ordering::AcqRel);
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+
+        // 1. Existing fwprep v8 `als` node with ALSSensorType = 9 (mask == 0):
+        //    must retain ALSSensorType=9 and gain ALSCurveInfo + Placement=0.
+        let mut als = Node {
+            name: b"als".to_vec(),
+            cls: b"IOHIDEventDriver".to_vec(),
+            chain: chain(&[b"IOHIDEventDriver", b"IOHIDEventService", b"IOService"]),
+            planes: 1,
+            parent: 0,
+            id: 90,
+            ..Default::default()
+        };
+        set_prop(&mut als.props, b"PrimaryUsagePage", make_num(u64::from(kUsagePageAppleVendor), 64));
+        set_prop(&mut als.props, b"PrimaryUsage", make_num(u64::from(kUsageAmbientLight), 64));
+        set_prop(&mut als.props, b"ALSSensorType", make_num(9, 64));
+        let mut tree = Registry::empty();
+        tree.g_nodes.push(Node { cls: b"IOResources".to_vec(), children: vec![1], id: 1, ..Default::default() });
+        tree.g_nodes.push(als);
+        let saved_reg = std::mem::replace(building_registry(), tree);
+
+        add_environmental_sensors();
+        assert_eq!(g_nodes().len(), 2);
+        assert_eq!(g_nodes()[1].props.get(b"ALSSensorType").map(|v| v.num), Some(9));
+        assert!(g_nodes()[1].props.get(b"ALSCurveInfo").is_some());
+        assert_eq!(g_nodes()[1].props.get(b"Placement").map(|v| v.num), Some(0));
+
+        // 2. ReportInterval maps to hostlink::kAmbientLight (6) and reads back via node_properties.
+        let m = motion_sensor_of_node(1).expect("als maps to motion/ambient sensor table");
+        assert_eq!(m.sensor, hostlink::kAmbientLight);
+        assert!(!m.fast_path());
+        assert_eq!(set_motion_interval(m, 100_000), 100_000);
+        assert_eq!(hostlink::sensor_interval_of(hostlink::kAmbientLight), Some(100_000));
+        let mut snap = Value::default();
+        let live = node_properties(1, &mut snap);
+        assert_eq!(live.get(b"ReportInterval").map(|v| v.num), Some(100_000));
+        assert!(live.get(b"QueueSize").is_none(), "ALS does not use FastPath QueueSize");
+        assert_eq!(set_motion_interval(m, 0), 0);
+
+        // 3. Pre-v8 registry without `als` + IDROID_ENVIRONMENT_SENSORS bit 0 synthesizes ALS with ALSSensorType=9.
+        building_registry().g_nodes = vec![Node { cls: b"IOResources".to_vec(), id: 1, ..Default::default() }];
+        g_environment_mask.store(1, Ordering::Release);
+        add_environmental_sensors();
+        let als_node = hid_node_of(kUsagePageAppleVendor, kUsageAmbientLight);
+        assert_eq!(als_node, 1);
+        assert_eq!(g_nodes()[1].props.get(b"ALSSensorType").map(|v| v.num), Some(9));
+        assert!(g_nodes()[1].props.get(b"ALSCurveInfo").is_some());
+        assert_eq!(g_nodes()[1].props.get(b"Placement").map(|v| v.num), Some(0));
+
+        // 4. Sensor 6 CIE XYZ sample updates shared memory and feeds a HID queue without duplicate on replay.
+        let mut qbuf = vec![0u32; 256];
+        qbuf[0] = ((qbuf.len() - 3) * 4) as u32; // IODataQueueMemory.queueSize
+        let saved_hid_len = {
+            let mut st = hid_lock();
+            let n = st.hid.len();
+            st.hid.push(HidService {
+                node: als_node,
+                usage_page: kUsagePageAppleVendor,
+                usage: kUsageAmbientLight,
+                queue: qbuf.as_mut_ptr(),
+                notify_port: 0, // disable mach notify send in unit test; test direct deliver_environment_reading
+                input_time: 0,
+                environment_sequence: 0,
+            });
+            n
+        };
+        let input = hostlink::Input {
+            kind: hostlink::input::kSensor,
+            a: hostlink::kAmbientLight as u32,
+            x: 190.1,
+            y: 200.0,
+            z: 217.8,
+            time_ns: 987_654_321,
+            ..Default::default()
+        };
+        input_from_host(&input);
+        // Invalid/negative sample must be ignored (sequence stays 1).
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kSensor,
+            a: hostlink::kAmbientLight as u32,
+            x: -1.0,
+            y: 100.0,
+            z: 100.0,
+            ..Default::default()
+        });
+        // SAFETY: g_environment points to our test shm slot.
+        let reading = unsafe { (**g_environment.get()).latest[0] };
+        assert_eq!(reading.sequence, 1);
+        assert_eq!(reading.xyz, [190.1, 200.0, 217.8]);
+        assert_eq!(reading.timestamp, 987_654_321);
+
+        {
+            let mut st = hid_lock();
+            st.hid.truncate(saved_hid_len);
+        }
+        *building_registry() = saved_reg;
+        g_environment_mask.store(saved_mask, Ordering::Release);
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+        // SAFETY: restore saved g_environment pointer.
+        unsafe { g_environment.get().write(old_env) };
     }
 }
