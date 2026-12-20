@@ -9,7 +9,7 @@ use core::ffi::{c_int, c_void, CStr};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 
 use crate::bsd_if::net_mib;
-use crate::bsd_net::resolve4;
+use crate::bsd_net::{dns4, resolve4};
 use crate::commpage;
 use crate::darwin as d;
 use crate::global::Global;
@@ -379,6 +379,8 @@ const kIfCountName: &[u8] = b"net.link.generic.system.ifcount";
 const kIfCountOid: [c_int; 5] = [4, 18, 0, 1, 1]; // Darwin net/if_mib.h
 const kResolve4Oid: c_int = 0x1fff; // net.idroid.resolve4 (bypassing g_dyn)
 const kResolve4Name: &[u8] = b"net.idroid.resolve4";
+const kDns4Oid: c_int = 0x1ffa; // net.idroid.dns4 (bypassing g_dyn)
+const kDns4Name: &[u8] = b"net.idroid.dns4";
 static g_dyn: Global<[Dyn; 64]> = Global::new([Dyn { name: [0; 96], val: [0; 256], len: 0, set: false }; 64]);
 static g_ndyn: Global<c_int> = Global::new(0);
 
@@ -605,6 +607,9 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         if nm == kResolve4Name {
             return reply(&[kResolve4Oid]);
         }
+        if nm == kDns4Name {
+            return reply(&[kDns4Oid]);
+        }
         let e = by_name(nm);
         ilog!(kTrap, "  name2oid %.*s", nl as c_int, nmp);
         if e.is_none() && nl < 96 {
@@ -624,6 +629,9 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
     if n == 1 && name(0) == kResolve4Oid {
         return resolve4(a);
+    }
+    if n == 1 && name(0) == kDns4Oid {
+        return dns4(a);
     }
     if n == 1 && name(0) >= kDynBase && name(0) < kDynBase + *ndyn() {
         let dv = &mut dyns()[(name(0) - kDynBase) as usize];
@@ -682,6 +690,9 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
     if nm == kResolve4Name {
         return resolve4(a);
+    }
+    if nm == kDns4Name {
+        return dns4(a);
     }
     let Some(e) = by_name(nm) else {
         let mut dv = dyn_find(nm);

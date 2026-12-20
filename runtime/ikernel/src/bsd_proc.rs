@@ -6,13 +6,14 @@
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicI64, Ordering};
 
+use crate::bsd_net::tcp_endpoints;
 use crate::darwin as d;
 use crate::global::cbuf;
 use crate::loader;
 use crate::path;
 use crate::proc;
 use crate::trap::{Ctx, Sys};
-use crate::{bsd_fs, memobj, vm};
+use crate::{bsd_fs, bsd_net, memobj, vm};
 
 fn exe_name(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|&b| b == b'/') {
@@ -91,6 +92,138 @@ pub fn proc_info_extended_id(c: &mut Ctx, a: &[u64]) -> Sys {
 /// Whether the caller may look into another process: itself, or root.
 fn can_inspect(pid: i32) -> bool {
     pid == proc::self_pid() || proc::cred_copy().euid == 0
+}
+
+const PRIVATE_FD_BASE: c_int = 2000; // matches bsd_misc::FILEPORT_MIN_FD and gpu::PLAIN_PRIVATE_FD
+
+fn fd_type_of(st: &libc::stat) -> u32 {
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFSOCK => 2,                                                // PROX_FDTYPE_SOCKET
+        libc::S_IFIFO => 6,                                                 // PROX_FDTYPE_PIPE
+        libc::S_IFREG | libc::S_IFDIR | libc::S_IFCHR | libc::S_IFBLK => 1, // PROX_FDTYPE_VNODE
+        _ => 5,                                                             // PROX_FDTYPE_KQUEUE / anon
+    }
+}
+
+fn is_hidden_fd(target: i32, caller: i32, fd: c_int, self_dir_fd: c_int) -> bool {
+    if fd < 0 || fd == self_dir_fd || fd == crate::log::kLogFd || fd >= PRIVATE_FD_BASE {
+        return true;
+    }
+    if target == caller {
+        return bsd_net::is_internal_fd(fd);
+    }
+    false
+}
+
+fn visible_fd_count_for_host_pid(target: i32, caller: i32, hp: c_int) -> u32 {
+    if hp <= 0 {
+        return 0;
+    }
+    let Ok(dirpath) = std::ffi::CString::new(format!("/proc/{hp}/fd")) else {
+        return 0;
+    };
+    // SAFETY: opendir/readdir/closedir on /proc/<hp>/fd.
+    unsafe {
+        let dir = libc::opendir(dirpath.as_ptr());
+        if dir.is_null() {
+            return 0;
+        }
+        let mut count = 0u32;
+        let skip = if target == caller { libc::dirfd(dir) } else { -1 };
+        loop {
+            let ent = libc::readdir(dir);
+            if ent.is_null() {
+                break;
+            }
+            let first = (*ent).d_name[0] as u8;
+            if !first.is_ascii_digit() {
+                continue;
+            }
+            let fd = libc::atoi((*ent).d_name.as_ptr());
+            if !is_hidden_fd(target, caller, fd, skip) {
+                count = count.saturating_add(1);
+            }
+        }
+        libc::closedir(dir);
+        count
+    }
+}
+
+/// proc_pidinfo clients size their PROC_PIDLISTFDS buffer from pbi_nfiles.
+/// Count only slots visible through that same query.
+fn visible_fd_count(target: i32, caller: i32) -> u32 {
+    if !can_inspect(target) {
+        return 0;
+    }
+    visible_fd_count_for_host_pid(target, caller, proc::host_pid_of(target))
+}
+
+fn fill_socket_fd_info(b: &mut [u8; 24 + 768], st: &libc::stat, fd: c_int, same_process: bool) {
+    let ftype: u32 = 2;
+    b[16..20].copy_from_slice(&ftype.to_ne_bytes());
+    put_vinfo_stat(&mut b[24..24 + 136], st);
+    let handle = st.st_ino as u64;
+    b[24 + 136..24 + 144].copy_from_slice(&handle.to_ne_bytes()); // soi_so
+    let mut family: i32 = 0; // AF_UNSPEC when remote metadata is unavailable
+    let mut stype: i32 = 0;
+    let mut proto: i32 = 0;
+    let mut kind: i32 = 0; // SOCKINFO_GENERIC
+    if same_process {
+        // SAFETY: getsockopt into local c_int buffers.
+        unsafe {
+            let mut hdom: c_int = 0;
+            let mut slen = core::mem::size_of::<c_int>() as libc::socklen_t;
+            if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_DOMAIN, (&raw mut hdom).cast(), &mut slen) == 0 {
+                if hdom == libc::AF_UNIX {
+                    family = 1;
+                    kind = 3; // SOCKINFO_UN
+                } else if hdom == libc::AF_INET {
+                    family = 2;
+                    kind = 1; // SOCKINFO_IN
+                } else if hdom == libc::AF_INET6 {
+                    family = 30;
+                    kind = 1; // SOCKINFO_IN
+                }
+            }
+            slen = core::mem::size_of::<c_int>() as libc::socklen_t;
+            if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&raw mut stype).cast(), &mut slen) != 0 {
+                stype = 0;
+            }
+            slen = core::mem::size_of::<c_int>() as libc::socklen_t;
+            if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PROTOCOL, (&raw mut proto).cast(), &mut slen) != 0 {
+                proto = 0;
+            }
+            if kind == 1 && stype == libc::SOCK_STREAM {
+                kind = 2; // SOCKINFO_TCP
+            }
+            if proto == libc::IPPROTO_TCP {
+                tcp_endpoints::connected(fd);
+            }
+        }
+    }
+    if let Some(tcp) = tcp_endpoints::lookup(st) {
+        // bsd/sys/proc_info.h: socket_info.soi_proto.pri_tcp, with
+        // network-order ports and IPv4 in the last four bytes of in4in6_addr.
+        family = if tcp.family == libc::AF_INET { 2 } else { 30 };
+        stype = libc::SOCK_STREAM;
+        proto = libc::IPPROTO_TCP;
+        kind = 2;
+        let ip = &mut b[24 + 240..];
+        let foreign = i32::from(tcp.remote_port);
+        let local = i32::from(tcp.local_port);
+        ip[0..4].copy_from_slice(&foreign.to_ne_bytes());
+        ip[4..8].copy_from_slice(&local.to_ne_bytes());
+        ip[24] = if tcp.family == libc::AF_INET { 1 } else { 2 };
+        ip[32..48].copy_from_slice(&tcp.remote);
+        ip[48..64].copy_from_slice(&tcp.local);
+        ip[80] = tcp.state; // tcpsi_state
+        b[24 + 144..24 + 152].copy_from_slice(&handle.to_ne_bytes()); // soi_pcb
+        b[24 + 168] = if tcp.state == 4 { 2 } else { 0 }; // SOI_S_ISCONNECTED
+    }
+    b[24 + 152..24 + 156].copy_from_slice(&stype.to_ne_bytes()); // soi_type
+    b[24 + 156..24 + 160].copy_from_slice(&proto.to_ne_bytes()); // soi_protocol
+    b[24 + 160..24 + 164].copy_from_slice(&family.to_ne_bytes()); // soi_family
+    b[24 + 232..24 + 236].copy_from_slice(&kind.to_ne_bytes()); // soi_kind
 }
 
 /// A host path as the guest names it, into a field of MAXPATHLEN bytes; "/" for one outside its root.
@@ -205,7 +338,8 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         2 => {
             // PIDINFO
-            let pid = if pid == 0 { proc::self_pid() } else { pid };
+            let caller = proc::self_pid();
+            let pid = if pid == 0 { caller } else { pid };
             let mut target_path = [0u8; 512];
             let Some(info) = proc::info_with_path(pid, &mut target_path) else {
                 return Sys::fail(d::ESRCH_);
@@ -213,6 +347,71 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
             let tpath = cbuf(&target_path).to_bytes();
             let cr = info.cred;
             match flavor {
+                1 => {
+                    // PROC_PIDLISTFDS: array of { int32_t proc_fd; uint32_t proc_fdtype; }
+                    let hp = proc::host_pid_of(pid);
+                    if hp <= 0 {
+                        return Sys::fail(d::ESRCH_);
+                    }
+                    if !can_inspect(pid) {
+                        return Sys::fail(d::EPERM_);
+                    }
+                    let bufsize = cap as i32;
+                    if buf != 0 && bufsize < 0 {
+                        return Sys::fail(d::ENOMEM_);
+                    }
+                    let Ok(dirpath) = std::ffi::CString::new(format!("/proc/{hp}/fd")) else {
+                        return Sys::ok(0);
+                    };
+                    #[repr(C)]
+                    #[derive(Clone, Copy)]
+                    struct FdEnt {
+                        fd: i32,
+                        ftype: u32,
+                    }
+                    let mut fds = Vec::<FdEnt>::new();
+                    // SAFETY: directory scan of /proc/<hp>/fd and stat of each numeric entry.
+                    unsafe {
+                        let dir = libc::opendir(dirpath.as_ptr());
+                        if dir.is_null() {
+                            return Sys::ok(0);
+                        }
+                        let skip = if pid == caller { libc::dirfd(dir) } else { -1 };
+                        loop {
+                            let ent = libc::readdir(dir);
+                            if ent.is_null() {
+                                break;
+                            }
+                            let first = (*ent).d_name[0] as u8;
+                            if !first.is_ascii_digit() {
+                                continue;
+                            }
+                            let fd = libc::atoi((*ent).d_name.as_ptr());
+                            if is_hidden_fd(pid, caller, fd, skip) {
+                                continue;
+                            }
+                            let Ok(fpath) = std::ffi::CString::new(format!("/proc/{hp}/fd/{fd}")) else {
+                                continue;
+                            };
+                            let mut st: libc::stat = core::mem::zeroed();
+                            if libc::stat(fpath.as_ptr(), &mut st) != 0 {
+                                continue;
+                            }
+                            fds.push(FdEnt { fd, ftype: fd_type_of(&st) });
+                        }
+                        libc::closedir(dir);
+                    }
+                    let total = fds.len() * core::mem::size_of::<FdEnt>();
+                    if buf == 0 {
+                        return Sys::ok(total as u64);
+                    }
+                    let fit =
+                        ((bufsize as usize / core::mem::size_of::<FdEnt>()) * core::mem::size_of::<FdEnt>()).min(total);
+                    if fit != 0 && !crate::trap::copy_out(buf, fds.as_ptr().cast(), fit) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    Sys::ok(fit as u64)
+                }
                 3 | 18 => {
                     // PROC_PIDTBSDINFO or PROC_PIDT_BSDINFOWITHUNIQID
                     let mut b = [0u8; 136 + 56];
@@ -233,6 +432,8 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     put_u32s(&mut b[..48], &v);
                     strncpy(&mut b[48..64], exe_name(tpath));
                     strncpy(&mut b[64..96], exe_name(tpath));
+                    let nfiles = visible_fd_count(pid, caller);
+                    b[96..100].copy_from_slice(&nfiles.to_ne_bytes());
                     let pgid = pid as u32;
                     b[100..104].copy_from_slice(&pgid.to_ne_bytes());
                     let start = g_start.load(Ordering::Relaxed) as u64;
@@ -323,6 +524,85 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                 }
             }
         }
+        3 => {
+            // PROC_INFO_CALL_PIDFDINFO(pid, flavor, fd, buffer, buffersize)
+            let caller = proc::self_pid();
+            let target = if pid != 0 { pid } else { caller };
+            let hp = proc::host_pid_of(target);
+            if hp <= 0 {
+                return Sys::fail(d::ESRCH_);
+            }
+            if !can_inspect(target) {
+                return Sys::fail(d::EPERM_);
+            }
+            let fd = a[3] as c_int;
+            if is_hidden_fd(target, caller, fd, -1) {
+                return Sys::fail(d::EBADF_);
+            }
+            let Ok(fpath) = std::ffi::CString::new(format!("/proc/{hp}/fd/{fd}")) else {
+                return Sys::fail(d::EBADF_);
+            };
+            // SAFETY: zeroed stat filled by libc::stat.
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe { libc::stat(fpath.as_ptr(), &mut st) } != 0 {
+                return Sys::fail(d::EBADF_);
+            }
+            let actual_type = fd_type_of(&st);
+            match flavor {
+                1 | 2 => {
+                    // PROC_PIDFDVNODEINFO / PROC_PIDFDVNODEPATHINFO
+                    if actual_type != 1 {
+                        return Sys::fail(d::EBADF_);
+                    }
+                    let mut b = [0u8; 24 + 152 + 1024];
+                    b[16..20].copy_from_slice(&actual_type.to_ne_bytes());
+                    put_vinfo_stat(&mut b[24..24 + 136], &st);
+                    b[24 + 136..24 + 140].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
+                    if flavor == 2 {
+                        let mut link = [0u8; path::kMax];
+                        // SAFETY: readlink writes at most link.len() bytes.
+                        let n = unsafe { libc::readlink(fpath.as_ptr(), link.as_mut_ptr().cast(), link.len()) };
+                        if n > 0 {
+                            guest_path_field(&link[..n as usize], &mut b[24 + 152..]);
+                        }
+                    }
+                    let sz = if flavor == 1 { 24 + 152 } else { 24 + 152 + 1024 };
+                    copy_out(buf, cap, &b[..sz])
+                }
+                3 => {
+                    // PROC_PIDFDSOCKETINFO: proc_fileinfo (24) + socket_info (768) = 792
+                    if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+                        return Sys::fail(d::ENOTSOCK_);
+                    }
+                    let mut b = [0u8; 24 + 768];
+                    fill_socket_fd_info(&mut b, &st, fd, target == caller);
+                    copy_out(buf, cap, &b)
+                }
+                6 => {
+                    // PROC_PIDFDPIPEINFO: proc_fileinfo (24) + pipe_info (160)
+                    if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+                        return Sys::fail(d::EBADF_);
+                    }
+                    let mut b = [0u8; 24 + 160];
+                    b[16..20].copy_from_slice(&6u32.to_ne_bytes());
+                    put_vinfo_stat(&mut b[24..24 + 136], &st);
+                    let handle = st.st_ino as u64;
+                    b[24 + 136..24 + 144].copy_from_slice(&handle.to_ne_bytes());
+                    copy_out(buf, cap, &b)
+                }
+                7 => {
+                    // PROC_PIDFDKQUEUEINFO: proc_fileinfo (24) + kqueue_info (144)
+                    if actual_type != 5 {
+                        return Sys::fail(d::EBADF_);
+                    }
+                    let mut b = [0u8; 24 + 144];
+                    b[16..20].copy_from_slice(&5u32.to_ne_bytes());
+                    put_vinfo_stat(&mut b[24..24 + 136], &st);
+                    copy_out(buf, cap, &b)
+                }
+                _ => Sys::fail(d::ENOTSUP_),
+            }
+        }
         9 => {
             // PIDRUSAGE (proc_pid_rusage): rusage_info_v0..v6, all zero
             const kSizes: [u32; 7] = [96, 144, 160, 248, 296, 304, 464];
@@ -342,5 +622,96 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
             ilog!(kMissing, "proc_info call %d flavor %d", call, flavor);
             Sys::fail(d::ENOTSUP_)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_fd_count_tracks_open_descriptors_and_hides_private_fds() {
+        assert!(is_hidden_fd(1, 1, -1, -1));
+        assert!(is_hidden_fd(1, 1, crate::log::kLogFd, -1));
+        assert!(is_hidden_fd(1, 1, PRIVATE_FD_BASE, -1));
+        assert!(is_hidden_fd(1, 1, 7, 7));
+        assert!(!is_hidden_fd(1, 2, 7, -1));
+
+        // SAFETY: self pid and temporary pipe closed before return.
+        unsafe {
+            let hp = libc::getpid();
+            let before = visible_fd_count_for_host_pid(1, 1, hp);
+            let mut fds = [-1 as c_int; 2];
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let after = visible_fd_count_for_host_pid(1, 1, hp);
+            assert!(after >= before + 2, "expected visible fd count to increase (before={before}, after={after})");
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    fn socket_fd_info_reports_recorded_tcp_endpoint_across_processes() {
+        tcp_endpoints::with_test_buckets(|| unsafe {
+            let listener = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(listener >= 0);
+            let mut sin: libc::sockaddr_in = core::mem::zeroed();
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_addr.s_addr = 0x7f00_0001u32.to_be();
+            assert_eq!(
+                libc::bind(
+                    listener,
+                    (&raw const sin).cast(),
+                    core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+                ),
+                0
+            );
+            let mut slen = core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            assert_eq!(libc::getsockname(listener, (&raw mut sin).cast(), &mut slen), 0);
+            assert_eq!(libc::listen(listener, 1), 0);
+
+            let client = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(client >= 0);
+            assert_eq!(
+                libc::connect(
+                    client,
+                    (&raw const sin).cast(),
+                    core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+                ),
+                0
+            );
+            let server = libc::accept(listener, core::ptr::null_mut(), core::ptr::null_mut());
+            assert!(server >= 0);
+
+            let mut local: libc::sockaddr_in = core::mem::zeroed();
+            let mut llen = core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            assert_eq!(libc::getsockname(client, (&raw mut local).cast(), &mut llen), 0);
+
+            tcp_endpoints::connected(client);
+            let mut st: libc::stat = core::mem::zeroed();
+            assert_eq!(libc::fstat(client, &mut st), 0);
+
+            // Simulate a cross-process PROC_PIDFDSOCKETINFO lookup (same_process = false).
+            let mut buf = [0u8; 24 + 768];
+            fill_socket_fd_info(&mut buf, &st, client, false);
+
+            assert_eq!(u32::from_ne_bytes(buf[16..20].try_into().unwrap()), 2); // PROX_FDTYPE_SOCKET
+            assert_eq!(i32::from_ne_bytes(buf[24 + 152..24 + 156].try_into().unwrap()), libc::SOCK_STREAM);
+            assert_eq!(i32::from_ne_bytes(buf[24 + 156..24 + 160].try_into().unwrap()), libc::IPPROTO_TCP);
+            assert_eq!(i32::from_ne_bytes(buf[24 + 160..24 + 164].try_into().unwrap()), 2); // Darwin AF_INET
+            assert_eq!(buf[24 + 168], 2); // SOI_S_ISCONNECTED
+            assert_eq!(i32::from_ne_bytes(buf[24 + 232..24 + 236].try_into().unwrap()), 2); // SOCKINFO_TCP
+            let ip = &buf[24 + 240..];
+            assert_eq!(i32::from_ne_bytes(ip[0..4].try_into().unwrap()), i32::from(sin.sin_port));
+            assert_eq!(i32::from_ne_bytes(ip[4..8].try_into().unwrap()), i32::from(local.sin_port));
+            assert_eq!(ip[24], 1); // INI_IPV4
+            assert_eq!(&ip[44..48], &[127, 0, 0, 1]);
+            assert_eq!(&ip[60..64], &[127, 0, 0, 1]);
+            assert_eq!(ip[80], 4); // TSI_S_ESTABLISHED
+
+            libc::close(server);
+            libc::close(client);
+            libc::close(listener);
+        });
     }
 }
