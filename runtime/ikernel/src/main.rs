@@ -63,6 +63,7 @@ mod qos;
 mod shm;
 mod signals;
 mod sys;
+mod sysv_sem;
 mod threads;
 mod torch;
 mod trap;
@@ -452,6 +453,7 @@ mod main_cpp {
             }
             ipc::init(first_pid);
             proc::init_first(first_pid);
+            crate::sysv_sem::init();
             memobj::init();
             iosurface::init();
             iokit::init_input();

@@ -173,6 +173,11 @@ pub fn stay_if_ending() {
     }
 }
 
+/// A thread of this process is ending it. For code that holds a shared lock, where stay_if_ending must not park.
+pub fn ending() -> bool {
+    EXIT_OWNER.load(Ordering::Acquire) != 0
+}
+
 pub fn owns_exit(tid: u32) -> bool {
     EXIT_OWNER.load(Ordering::Acquire) == tid
 }
@@ -382,6 +387,7 @@ unsafe fn reset_watch_slot(t: *mut Table, slot: usize) {
 unsafe fn take_task(p: *mut Proc) -> c_int {
     // SAFETY: caller holds g->lock and p is a valid Proc slot.
     unsafe {
+        crate::sysv_sem::release((*p).pid); // SEM_UNDO of a process that was killed
         if (*p).task_gone {
             return -1;
         }
@@ -1549,6 +1555,8 @@ fn release_task(status: c_int) {
         let s = self_ptr();
         ((*s).pid, (*s).task, (*s).path.as_ptr())
     };
+    // Before the parent sees the exit. Siblings asleep in semop find the process ending and take nothing.
+    crate::sysv_sem::release(pid);
     if pid == 1 || log_on(Log::kLoad) {
         logf!("ikernel: pid %d (%s) exits, status %#x", pid, path_ptr, status);
     }

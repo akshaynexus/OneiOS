@@ -84,6 +84,9 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
   upstream makes the registry again. With it, a sensor's rate reaches the panel link from any process, a service reads
   back the interval that was set, a child process forgets its parent's HID clients, and a GNSS bearing counts as a
   course from 1 m/s up. Switch: `compass-motion`.
+* `semget`, `semctl` and `semop` [#3635](https://github.com/tiann/iDroid/commit/17b09ff), with whole batches, waits
+  that a signal ends, and `SEM_UNDO` when a process exits or is killed. The sets live in iKernel's shared memory,
+  not in the phone's kernel.
 
 ### Performance and races
 
@@ -137,7 +140,6 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 
 Worth a later pass, and compared with our code unless it says otherwise:
 
-* [#3635](https://github.com/tiann/iDroid/commit/17b09ff) System V semaphore sets.
 * [#3380](https://github.com/tiann/iDroid/commit/3134c5b) Night Shift and True Tone. They need display work in the host and the app.
 * [#3224](https://github.com/tiann/iDroid/commit/e462df8) the 16 KiB tail zero-fill, from the earlier list.
 * Not compared yet: [#3374](https://github.com/tiann/iDroid/commit/1f53050) (`mach_vm_remap_new`), [#2977](https://github.com/tiann/iDroid/commit/b684292) (shared pages on remap), [#3113](https://github.com/tiann/iDroid/commit/52d3126) (kevent
