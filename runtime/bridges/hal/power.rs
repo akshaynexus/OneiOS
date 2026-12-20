@@ -30,6 +30,8 @@ pub const SET_THREADS: u32 = 7; // setThreads(int[]): version 4
 
 /// The most threads a session is ever given.
 pub const MAX_THREADS: usize = 32;
+/// The most frames one report carries.
+pub const MAX_REPORTS: usize = 32;
 
 /// The line of /proc/PID/cgroup that names the cgroup v2 path: the session's processes share one.
 fn cgroup(pid: &str) -> Option<String> {
@@ -144,20 +146,23 @@ impl PowerHal {
         self.oneway(s, UPDATE_TARGET, &p)
     }
 
-    /// One frame's time, ending at `at_ns` (CLOCK_MONOTONIC). Like Android's own call for a time without parts, it
-    /// counts as the CPU's.
-    pub fn report(&self, s: &HintSession, at_ns: i64, actual_ns: i64) -> Result<(), i32> {
+    /// Frames' times, oldest first: when each ended (CLOCK_MONOTONIC) and how long it took. Like Android's own call for
+    /// a time without parts, it counts as the CPU's. More than [`MAX_REPORTS`]: the newest.
+    pub fn report(&self, s: &HintSession, frames: &[(i64, i64)]) -> Result<(), i32> {
+        let frames = &frames[frames.len().saturating_sub(MAX_REPORTS)..];
         let mut p = parcel(HINT_SESSION);
-        p.put_i32(1);
-        p.put_parcelable(|p| {
-            p.put_i64(at_ns);
-            p.put_i64(actual_ns);
-            if self.version() >= 5 {
-                p.put_i64(0); // workPeriodStartTimestampNanos: not known
-                p.put_i64(actual_ns); // cpuDurationNanos
-                p.put_i64(0); // gpuDurationNanos
-            }
-        });
+        p.put_i32(frames.len() as i32);
+        for &(at_ns, actual_ns) in frames {
+            p.put_parcelable(|p| {
+                p.put_i64(at_ns);
+                p.put_i64(actual_ns);
+                if self.version() >= 5 {
+                    p.put_i64(0); // workPeriodStartTimestampNanos: not known
+                    p.put_i64(actual_ns); // cpuDurationNanos
+                    p.put_i64(0); // gpuDurationNanos
+                }
+            });
+        }
         self.oneway(s, REPORT_ACTUAL, &p)
     }
 

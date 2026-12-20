@@ -382,7 +382,7 @@ fn test_power(v: &Values) {
     let Ok(hal) = hal else { return };
     check!(hal.version() == 5 && hal.has_set_threads() && hal.preferred_rate_ns() == 16_000_000);
     let s = hal.create_session(&[me], 6_250_000).unwrap();
-    check!(hal.update_target(&s, 12_500_000).is_ok() && hal.report(&s, 1000, 2000).is_ok());
+    check!(hal.update_target(&s, 12_500_000).is_ok() && hal.report(&s, &[(1000, 2000)]).is_ok());
     check!(hal.set_threads(&s, &[me]).is_ok());
     // What must never reach a HAL: too many, none, one twice, one that is not there.
     let many: Vec<i32> = (1..=MAX_THREADS as i32 + 1).collect();
@@ -430,7 +430,7 @@ fn test_power(v: &Values) {
         }
         ms(20);
     }
-    check!(hal.is_dead() && hal.report(&s, 1, 2) == Err(-libc::EPIPE));
+    check!(hal.is_dead() && hal.report(&s, &[(1, 2)]) == Err(-libc::EPIPE));
     drop(hal);
     power_log(v, 1);
     // Version 3: no setThreads, and a report of two fields.
@@ -438,8 +438,8 @@ fn test_power(v: &Values) {
     let fake = Fake::start(&v.0);
     if let Ok(hal) = PowerHal::open(None) {
         let s = hal.create_session(&[me], 1).unwrap();
-        check!(hal.set_threads(&s, &[me]) == Err(-libc::ENOSYS) && hal.report(&s, 5, 6).is_ok());
-        check!(power_log(v, 2) == [format!("0 create {me} [{me}] 1"), "0 report [5, 6]".into()]);
+        check!(hal.set_threads(&s, &[me]) == Err(-libc::ENOSYS) && hal.report(&s, &[(5, 6), (7, 8)]).is_ok());
+        check!(power_log(v, 2) == [format!("0 create {me} [{me}] 1"), "0 report [5, 6] [7, 8]".into()]);
         hal.close(s);
     } else {
         check!(false);

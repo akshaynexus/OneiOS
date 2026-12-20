@@ -14,7 +14,7 @@
 //!                 every call appended to DIR/vibrator.log ("on 30", "off", "amplitude 0.50")
 //!   DIR/power     android.hardware.power.IPower/default: key=value lines (version, rate: the preferred one, most: the
 //!                 threads a session takes). What its sessions are asked goes to DIR/power.log, a session by its number:
-//!                 "0 create TGID [TID, ...] NS", "0 threads [TID, ...]", "0 target NS", "0 report [FIELD, ...]",
+//!                 "0 create TGID [TID, ...] NS", "0 threads [TID, ...]", "0 target NS", "0 report [FIELD, ...] ...",
 //!                 "0 close", and "0 released" when nobody holds it any more
 //! C: tests/fake_hal.c.
 
@@ -116,13 +116,20 @@ impl Fake {
         let what = match code {
             power::UPDATE_TARGET => format!("target {}", r.i64()),
             power::REPORT_ACTUAL => {
-                let (count, end) = (r.i32(), r.parcelable().ok_or(aidl::BAD_TYPE)?);
-                let fields: Vec<i64> = (0..(end - r.position()) / 8).map(|_| r.i64()).collect();
-                let want = if version >= 5 { 5 } else { 2 };
-                if count != 1 || fields.len() != want || r.position() != end {
+                let (count, want) = (r.i32(), if version >= 5 { 5 } else { 2 });
+                let mut frames = Vec::new();
+                for _ in 0..count.clamp(0, power::MAX_REPORTS as i32) {
+                    let end = r.parcelable().ok_or(aidl::BAD_TYPE)?;
+                    let fields: Vec<i64> = (0..(end - r.position()) / 8).map(|_| r.i64()).collect();
+                    if fields.len() != want || r.position() != end {
+                        r.mark_bad();
+                    }
+                    frames.push(format!("{fields:?}"));
+                }
+                if frames.is_empty() || frames.len() != count as usize {
                     r.mark_bad();
                 }
-                format!("report {fields:?}")
+                format!("report {}", frames.join(" "))
             }
             power::CLOSE => "close".to_owned(),
             power::SET_THREADS if version >= 4 => {
