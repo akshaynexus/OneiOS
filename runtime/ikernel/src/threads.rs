@@ -285,8 +285,12 @@ pub fn nice_for_state(tier: ProcessSchedTier, state: u32, base: c_int) -> c_int 
 }
 
 fn change_state(th: &ThreadHost, change: qos::Change) {
-    let update = |s| Some(qos::apply(s, change));
-    let _ = th.sched_state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, update);
+    let mut was = th.sched_state.load(Ordering::SeqCst);
+    while let Err(now) =
+        th.sched_state.compare_exchange(was, qos::apply(was, change), Ordering::SeqCst, Ordering::SeqCst)
+    {
+        was = now;
+    }
     loop {
         // Again if another change came meanwhile: the last nice set is the last state's.
         let state = th.sched_state.load(Ordering::SeqCst);

@@ -239,6 +239,7 @@ struct Proc {
     child_exited: AtomicU32,      // nonzero when a child exited (for lock-free SIGCHLD autoreap)
     container: [u8; 512],         // sandbox data container path, if containerized
     pending_container: [u8; 512], // issued to this pid, not inherited on fork or spawn
+    task_role: i32,               // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
     children_ru: libc::rusage,
@@ -3908,6 +3909,64 @@ pub fn getppid() -> Sys {
     Sys::ok(unsafe { (*self_ptr()).ppid } as u64)
 }
 
+/// The task role of each PRIO_DARWIN_ROLE_* value, as XNU maps them: UNSPECIFIED, FOREGROUND, DEFAULT, NONUI,
+/// BACKGROUND, THROTTLE, DARWINBG, USER_INIT.
+const kRoleOfDarwinRole: [i32; 8] = [0, 1, 7, 6, 2, 5, 8, 9];
+
+/// Runs `f` on the live process `pid` (0: the caller), which the caller's credential may look at.
+fn with_role<R>(pid: i32, f: impl FnOnce(&mut i32) -> R) -> Result<R, c_int> {
+    let t = table_ptr();
+    // SAFETY: the lock guards procs and the credentials.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = if pid != 0 { by_pid(t, pid) } else { self_ptr() };
+        if p.is_null() || (*p).exited {
+            return Err(d::ESRCH_);
+        }
+        let (c, target) = (*cred(), (*p).cred.euid);
+        if c.euid != 0 && c.ruid != 0 && c.euid != target && c.ruid != target {
+            return Err(d::EPERM_);
+        }
+        Ok(f(&mut (*p).task_role))
+    }
+}
+
+/// setpriority(PRIO_DARWIN_ROLE): RunningBoard gives every app its role with it.
+pub fn set_darwin_role(pid: i32, darwin_role: i32) -> Sys {
+    let Some(&role) = usize::try_from(darwin_role).ok().and_then(|r| kRoleOfDarwinRole.get(r)) else {
+        return Sys::fail(d::EINVAL_);
+    };
+    match with_role(pid, |r| *r = role) {
+        Ok(()) => Sys::ok(0),
+        Err(e) => Sys::fail(e),
+    }
+}
+
+/// getpriority(PRIO_DARWIN_ROLE).
+pub fn get_darwin_role(pid: i32) -> Sys {
+    match with_role(pid, |r| kRoleOfDarwinRole.iter().position(|x| x == r).unwrap_or(0)) {
+        Ok(darwin_role) => Sys::ok(darwin_role as u64),
+        Err(e) => Sys::fail(e),
+    }
+}
+
+/// The role task_policy_get and task_policy_set name, of a live process. The task port is the authority there.
+pub fn task_role(pid: i32, set: Option<i32>) -> Option<i32> {
+    let t = table_ptr();
+    // SAFETY: the lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if pid <= 0 || p.is_null() || (*p).exited {
+            return None;
+        }
+        if let Some(role) = set {
+            (*p).task_role = role;
+        }
+        Some((*p).task_role)
+    }
+}
+
 pub fn suspend_resume(pid: i32, suspend: bool) -> Sys {
     let t = table_ptr();
     // SAFETY: lock guards procs.
@@ -4788,6 +4847,17 @@ mod tests {
         assert!(!shared_slot(c"fileports", 64 * 1024).is_null());
         assert!(!shared_slot(c"audit", 16 * 1024).is_null());
         assert!(shared_slot(c"unknown", 64).is_null());
+
+        // PRIO_DARWIN_ROLE, and the task role a task port reads and sets
+        assert_eq!(get_darwin_role(0), Sys::ok(0));
+        assert_eq!(set_darwin_role(1, 2), Sys::ok(0));
+        assert_eq!((get_darwin_role(1), task_role(1, None)), (Sys::ok(2), Some(7)), "DEFAULT");
+        assert_eq!(task_role(1, Some(1)), Some(1));
+        assert_eq!(get_darwin_role(0), Sys::ok(1), "FOREGROUND");
+        assert_eq!(set_darwin_role(1, 8), Sys::fail(d::EINVAL_));
+        assert_eq!(set_darwin_role(999, 1), Sys::fail(d::ESRCH_));
+        assert_eq!((task_role(999, None), task_role(-1, Some(1))), (None, None));
+        assert_eq!(set_darwin_role(0, 0), Sys::ok(0));
 
         // asid, sandboxed, container, persona
         assert_eq!(asid(), 100000);

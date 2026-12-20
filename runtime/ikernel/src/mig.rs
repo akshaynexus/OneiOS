@@ -1149,6 +1149,53 @@ pub fn serve(
             *n = r.simple(KERN_SUCCESS, &bytes_of(&reply)[..(4 * (cnt + 2)) as usize]);
             return 0;
         }
+        MIG_task_policy_get => {
+            // (flavor, count, get_default) -> policy_info[count], get_default
+            if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size != 12 {
+                *n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/, &[]);
+                return 0;
+            }
+            let (flavor, want, get_default): (u32, u32, u32) = (arg(rq, 0), arg(rq, 4), arg(rq, 8));
+            let role =
+                (kind == Kobj::kTask).then(|| proc::task_role(ipc::pid_of_task(rq.kobj_data as c_int), None)).flatten();
+            let answer = role.and_then(|role| task_policy(flavor, want, get_default != 0, role));
+            *n = match answer {
+                None => r.simple(KERN_INVALID_ARGUMENT, &[]),
+                Some((cnt, info)) => {
+                    let mut reply = [0u32; 18];
+                    reply[0] = cnt as u32;
+                    reply[1..=cnt].copy_from_slice(&info[..cnt]);
+                    reply[1 + cnt] = get_default;
+                    r.simple(KERN_SUCCESS, &bytes_of(&reply)[..4 * (cnt + 2)])
+                }
+            };
+            return 0;
+        }
+        MIG_task_policy_set => {
+            // (flavor, count, policy_info[count]): the role is kept
+            let cnt: u32 = if rq.data_size >= 8 { arg(rq, 4) } else { 0 };
+            if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size < 8 || cnt > 16 || rq.data_size != 8 + 4 * cnt {
+                *n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/, &[]);
+                return 0;
+            }
+            let flavor: u32 = arg(rq, 0);
+            let mut kr = KERN_SUCCESS;
+            if flavor == 1 && cnt >= 1 && kind == Kobj::kTask {
+                // TASK_CATEGORY_POLICY: no task sets its own outside macOS
+                let role: i32 = arg(rq, 8);
+                let pid = ipc::pid_of_task(rq.kobj_data as c_int);
+                if pid == proc::self_pid() || !(1..=7).contains(&role) {
+                    kr = KERN_INVALID_ARGUMENT;
+                } else if matches!(role, 1 | 2 | 7) {
+                    // FOREGROUND, BACKGROUND, DEFAULT: the roles any task may be given
+                    proc::task_role(pid, Some(role));
+                }
+            } else if flavor == 3 {
+                kr = KERN_INVALID_ARGUMENT; // TASK_SUPPRESSION_POLICY: XNU takes it on macOS only
+            }
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
         MIG_thread_policy_set if features::on(Feature::QosPolicy) => {
             // (flavor, policy_infoCnt, policy_info[policy_infoCnt])
             let mut words = [0i32; 16]; // THREAD_POLICY_STATE_COUNT at most
@@ -1249,11 +1296,7 @@ pub fn serve(
             return 0;
         }
         // launchd checks its service ports' attributes
-        MIG_mach_port_assert_attributes
-        | MIG_task_policy_set
-        | MIG_thread_policy_set
-        | MIG_thread_policy
-        | MIG_thread_set_policy => {
+        MIG_mach_port_assert_attributes | MIG_thread_policy_set | MIG_thread_policy | MIG_thread_set_policy => {
             *n = r.simple(KERN_SUCCESS, &[]);
             return 0;
         }
@@ -1507,9 +1550,37 @@ fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
     r.spec(&sp)
 }
 
+/// task_policy_get's answer for a task of `role`: the words and how many, None for a flavor that cannot be read or a
+/// caller with less room. Only the role is ever set here: the QoS tiers and the suppression policy (which iOS lets
+/// nobody set) read as unset.
+fn task_policy(flavor: u32, want: u32, get_default: bool, role: i32) -> Option<(usize, [u32; 16])> {
+    let mut info = [0u32; 16];
+    let cnt = match flavor {
+        1 => {
+            // TASK_CATEGORY_POLICY
+            info[0] = if get_default { 0 } else { role as u32 };
+            1
+        }
+        3 => 16,    // TASK_SUPPRESSION_POLICY
+        8 | 9 => 2, // TASK_BASE_QOS_POLICY, TASK_OVERRIDE_QOS_POLICY
+        _ => return None,
+    };
+    (want as usize >= cnt).then_some((cnt, info))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_policy_reads_the_role_and_unset_tiers() {
+        assert_eq!(task_policy(1, 1, false, 7), Some((1, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        assert_eq!(task_policy(1, 4, true, 7), Some((1, [0; 16])), "the default is no role");
+        assert_eq!(task_policy(3, 16, false, 1), Some((16, [0; 16])));
+        assert_eq!(task_policy(3, 15, false, 1), None);
+        assert_eq!(task_policy(8, 2, false, 1), Some((2, [0; 16])));
+        assert_eq!(task_policy(10, 16, false, 1), None, "setter only");
+    }
 
     #[test]
     fn region_lookup_skips_reservations_and_observes_protection_changes() {

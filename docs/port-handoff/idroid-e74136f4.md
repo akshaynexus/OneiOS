@@ -23,6 +23,11 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 * Port queue limits, `MACH_SEND_TIMEOUT` and send-possible notifications [#3310](https://github.com/tiann/iDroid/commit/062f82c). Switch: `port-limit`.
 * A program's own handler gets its faults [#3662](https://github.com/tiann/iDroid/commit/f8a2699). Switch: `fault-handlers`. A stack that ran into its
   guard page gets no frame, where upstream would fault again in the kernel. Only apps get the JVM option.
+* A process keeps the role RunningBoard gives it (`setpriority(PRIO_DARWIN_ROLE)`, `TASK_CATEGORY_POLICY`), and
+  `task_policy_get` answers [#3191](https://github.com/tiann/iDroid/commit/af44278) and
+  [#3659](https://github.com/tiann/iDroid/commit/c0887a2). Before, the call failed, and an app that asks whether it
+  starts in front (Instagram) could stay black. #3191 is older than the previous pin and was missed then. iOS refuses
+  to set `TASK_SUPPRESSION_POLICY`, so it reads as unset.
 
 ### Refusals and limits
 
@@ -105,7 +110,6 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 Worth a later pass, and compared with our code unless it says otherwise:
 
 * [#3635](https://github.com/tiann/iDroid/commit/17b09ff) System V semaphore sets.
-* [#3659](https://github.com/tiann/iDroid/commit/c0887a2) `TASK_SUPPRESSION_POLICY`.
 * [#3373](https://github.com/tiann/iDroid/commit/758238b) exec target checks in advance. It adds a helper process to each spawn.
 * [#3380](https://github.com/tiann/iDroid/commit/3134c5b) Night Shift and True Tone. They need display work in the host and the app.
 * [#3224](https://github.com/tiann/iDroid/commit/e462df8) the 16 KiB tail zero-fill, from the earlier list.

@@ -1040,7 +1040,9 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
             Sys::ok(0)
         }
+        B_getpriority if a[0] == 6 /*PRIO_DARWIN_ROLE*/ => proc::get_darwin_role(a[1] as i32),
         B_getpriority => Sys::ok(0),
+        B_setpriority if a[0] == 6 => proc::set_darwin_role(a[1] as i32, a[2] as i32),
         B_setpriority => {
             // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state.
             if a[0] == 3 && a[1] == 0 && features::on(Feature::QosPolicy) {
