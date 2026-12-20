@@ -588,6 +588,15 @@ fn gpu_running(pid: libc::pid_t, failed: bool) -> bool {
     false
 }
 
+/// Wires `Panel`'s Night Shift / True Tone colour-matrix callback onto the DRM/KMS CRTC `"CTM"` path.
+fn wire_panel_color(panel: &super::panel::Panel) {
+    wire_panel_color_with(panel, display::set_color_matrix);
+}
+
+fn wire_panel_color_with(panel: &super::panel::Panel, apply: impl Fn(Option<[f32; 9]>) + Send + Sync + 'static) {
+    panel.set_on_color(Some(Box::new(apply)));
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
@@ -602,6 +611,7 @@ fn run_children(
     let s = &config.ikernel;
     let env = env();
     bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
+    wire_panel_color(&bridge.panel);
     // 4. the GPU host first: ikernel connects to it at its first Vulkan call
     bridge.panel.set_scanout_active(false);
     let mut gpu_pid: Option<libc::pid_t> = None;
@@ -1035,5 +1045,71 @@ mod tests {
             cur.backend(onebridges::hw::Bridge::Haptics, onebridges::hw::Backend::Unset),
             onebridges::hw::Backend::Treble
         );
+    }
+
+    #[test]
+    fn wire_panel_color_handles_idcx_updates_and_disconnect_without_drm() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let panel = super::super::panel::Panel::new(1, Box::new(|_, _| {}), Box::new(|_, _| {}));
+        wire_panel_color_with(&panel, move |m| {
+            display::set_color_matrix(m);
+            let _ = tx.send(m);
+        });
+        panel.connect(addr);
+        let (mut server, _) = listener.accept().unwrap();
+
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(
+            super::super::wire::ClientMsg::decode(&opt_in),
+            Ok(Some((super::super::wire::ClientMsg::ColorOptIn(true), 20)))
+        );
+
+        let warm = [1.0f32, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.55];
+        server.write_all(&super::super::wire::PanelMsg::ColorMatrix { seq: 1 }.encode()).unwrap();
+        server.write_all(&super::super::wire::encode_color_matrix(&warm)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(warm));
+
+        // Neutral calibration matrix resets colour matrix to None.
+        let cal = [0.998f32, 0.0, 0.0, 0.0, 0.999, 0.0, 0.0, 0.0, 0.997];
+        server.write_all(&super::super::wire::PanelMsg::ColorMatrix { seq: 2 }.encode()).unwrap();
+        server.write_all(&super::super::wire::encode_color_matrix(&cal)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+
+        // Re-enable warm matrix then close link -> disconnect resets colour matrix back to None cleanly.
+        server.write_all(&super::super::wire::PanelMsg::ColorMatrix { seq: 3 }.encode()).unwrap();
+        server.write_all(&super::super::wire::encode_color_matrix(&warm)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(warm));
+        drop(server);
+
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+        assert_eq!(panel.color_matrix(), None);
+
+        // Direct production wiring also accepts updates cleanly without DRM.
+        let (ptx, prx) = mpsc::channel();
+        let panel2 = super::super::panel::Panel::new(
+            1,
+            Box::new(|_, _| {}),
+            Box::new(move |on, hz| {
+                let _ = ptx.send((on, hz));
+            }),
+        );
+        wire_panel_color(&panel2);
+        panel2.connect(addr);
+        let (mut server2, _) = listener.accept().unwrap();
+        server2.read_exact(&mut opt_in).unwrap();
+        server2.write_all(&super::super::wire::PanelMsg::ColorMatrix { seq: 1 }.encode()).unwrap();
+        server2.write_all(&super::super::wire::encode_color_matrix(&warm)).unwrap();
+        server2.write_all(&super::super::wire::PanelMsg::Power { on: true, refresh_hz: 120 }.encode()).unwrap();
+        assert_eq!(prx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, 120));
+        assert_eq!(panel2.color_matrix(), Some(warm));
+        drop(server2);
     }
 }

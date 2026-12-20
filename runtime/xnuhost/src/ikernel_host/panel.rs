@@ -397,7 +397,8 @@ impl Panel {
         let Some(frame) = display::get() else { return false };
         let full = (0, 0, frame.width, frame.height);
         let strips = &self.strips;
-        let color = self.color_matrix();
+        // Avoid double-tinting when hardware CRTC CTM is already applying the colour matrix.
+        let color = if display::color_matrix_supported() { None } else { self.color_matrix() };
         let mut write = |view: &display::Frame, rect: (u32, u32, u32, u32)| -> bool {
             if view.format != pixels::BGRX8 {
                 return false;
