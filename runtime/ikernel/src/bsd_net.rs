@@ -5271,17 +5271,19 @@ mod tests {
 
     #[test]
     fn so_error_reads_the_length_first_and_is_consumed_once() {
-        use std::net::TcpListener;
-        // A refused loopback connect leaves ECONNREFUSED pending (iDroid #2571).
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         // SAFETY: the value and socklen_t occupy separate words of this mapped guest page.
         with_guest_page(|page| unsafe {
+            // A refused loopback connect leaves ECONNREFUSED pending (iDroid #2571). The port is held by a socket that
+            // does not listen, so no other test gets it meanwhile.
+            let closed = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
             let fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-            assert!(fd >= 0);
+            assert!(closed >= 0 && fd >= 0);
             let mut addr: sockaddr_in = zeroed();
             addr.sin_family = AF_INET as _;
-            addr.sin_port = port.to_be();
             addr.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+            let mut size = size_of::<sockaddr_in>() as socklen_t;
+            assert_eq!(bind(closed, ptr::from_ref(&addr).cast(), size), 0);
+            assert_eq!(getsockname(closed, ptr::from_mut(&mut addr).cast(), &mut size), 0);
             connect(fd, ptr::from_ref(&addr).cast(), size_of::<sockaddr_in>() as socklen_t);
             let mut pfd = pollfd { fd, events: POLLOUT, revents: 0 };
             assert_eq!(poll(&mut pfd, 1, 5000), 1);
@@ -5308,6 +5310,7 @@ mod tests {
             assert_eq!(get(), Sys::ok(0));
             assert_eq!((len.read(), value.read()), (0, -1));
             close(fd);
+            close(closed);
         });
     }
 

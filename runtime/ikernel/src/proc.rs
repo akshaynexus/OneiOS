@@ -4469,9 +4469,10 @@ mod tests {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         init_first(42);
-        // A stand-in for the hung app: it says that it was asked, and stays alive.
+        // A stand-in for the hung app: it says that it was asked, and stays alive. It spins, as a shell that blocks in
+        // read just after it looked for signals would answer only once the read is over.
         let mut child = Command::new("sh")
-            .args(["-c", "trap 'echo asked' PWR; echo up; while :; do read x; done"])
+            .args(["-c", "trap 'echo asked' PWR; echo up; while :; do :; done"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
