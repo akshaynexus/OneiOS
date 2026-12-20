@@ -1546,9 +1546,36 @@ mod tests {
         let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         let cmode = std::ffi::CString::new("user.idroid.mode").unwrap();
         let cowner = std::ffi::CString::new("user.idroid.owner").unwrap();
-        // SAFETY: valid C strings and buffers.
-        let rc =
-            unsafe { libc::setxattr(cpath.as_ptr(), cmode.as_ptr(), want_mode.as_ptr().cast(), want_mode.len(), 0) };
+        let set_xattr = |name: &std::ffi::CStr, val: &[u8]| -> libc::c_int {
+            // SAFETY: valid C strings and buffers.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                libc::setxattr(cpath.as_ptr(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0)
+            }
+            #[cfg(not(target_os = "macos"))]
+            unsafe {
+                libc::setxattr(cpath.as_ptr(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0)
+            }
+        };
+        let get_xattr = |name: &std::ffi::CStr, buf: &mut [u8]| -> libc::ssize_t {
+            // SAFETY: valid C strings and buffers.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                libc::getxattr(
+                    cpath.as_ptr(),
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            unsafe {
+                libc::lgetxattr(cpath.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+            }
+        };
+        let rc = set_xattr(&cmode, &want_mode);
         if rc < 0 {
             let err = std::io::Error::last_os_error().raw_os_error();
             if matches!(err, Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP || code == libc::ENOSYS) {
@@ -1556,23 +1583,15 @@ mod tests {
             }
             panic!("setxattr user.idroid.mode failed: {err:?}");
         }
-        // SAFETY: valid C strings and buffers.
-        let rc =
-            unsafe { libc::setxattr(cpath.as_ptr(), cowner.as_ptr(), want_owner.as_ptr().cast(), want_owner.len(), 0) };
+        let rc = set_xattr(&cowner, &want_owner);
         assert_eq!(rc, 0);
 
         for fill in [true, false] {
             sync_springboard_island_fill(root.path(), fill).unwrap();
             let mut got_mode = [0u8; 2];
             let mut got_owner = [0u8; 8];
-            // SAFETY: valid C strings and buffers.
-            let n1 = unsafe {
-                libc::lgetxattr(cpath.as_ptr(), cmode.as_ptr(), got_mode.as_mut_ptr().cast(), got_mode.len())
-            };
-            // SAFETY: valid C strings and buffers.
-            let n2 = unsafe {
-                libc::lgetxattr(cpath.as_ptr(), cowner.as_ptr(), got_owner.as_mut_ptr().cast(), got_owner.len())
-            };
+            let n1 = get_xattr(&cmode, &mut got_mode);
+            let n2 = get_xattr(&cowner, &mut got_owner);
             assert_eq!(n1, 2);
             assert_eq!(got_mode, want_mode);
             assert_eq!(n2, 8);
