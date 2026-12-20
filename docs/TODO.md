@@ -4,6 +4,149 @@ Work that is known and wanted but not on the critical path to a first phone boot
 blockers live in the board, [agents.md](agents.md), and the status in [../README.md](../README.md). Keep this list
 short: an item here has a one-line what and why, and points at the file or doc that describes it.
 
+## iDroid sync (PR #422)
+
+[PR #422](https://github.com/akshaynexus/OneiOS/pull/422), branch `ikernel/idroid-sync`. It ports
+  [iDroid](https://github.com/tiann/iDroid) up to `225b97ce92c0cef265729273909509a414094b5b` into the Rust iKernel,
+  the host bridges and our tools. What each port does is in [idroid-225b97ce.md](port-handoff/idroid-225b97ce.md).
+  Nothing in it ran on a phone.
+
+Rules for whoever goes on with it:
+
+- Port every change that applies, for real: no stubs, no fakes, no log-only substitutes. Leave one out only for a
+  concrete technical reason, written in the handoff.
+- Each is on by default on every phone, the S24 Ultra included (the owner's decision for this PR). A risky one gets a
+  name in `runtime/ikernel/src/features.rs`, so `ikernel-features=-NAME` turns it off, and a row in the table of
+  [booter.md](booter.md#idroid-features).
+- The 55 C battery return with its 60% cap, the thermal limits, the realtime bounds and the way back to One UI stay as
+  they are. No working capability is turned off.
+- Keep our own iPhone Storage, S Pen and Dynamic Island code. No edits in `app/`; write down what the app needs
+  instead.
+- One change per commit, with its tests and docs. Rebase on `origin/main`, test, push, then start the next. Do not
+  merge the PR.
+- `origin/main` retries the iDroid fetch (`fetch_revision` in `build_ikernel.rs`) and turns CommCenter off again
+  without a modem (`sync_cellular_jobs` in `baseband.rs`). Keep both when you rebase.
+
+Before each push:
+
+```sh
+cargo fmt --all --manifest-path runtime/ikernel/Cargo.toml
+cargo test --locked --manifest-path runtime/ikernel/Cargo.toml
+(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android)
+(cd runtime && cargo fmt --all --check && cargo test --release -p xnuhost --lib)
+# for the parts a change touches:
+cargo test --manifest-path runtime/ikernel-gpuhost/Cargo.toml
+cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-fwprep
+(cd runtime && cargo test)
+.github/scripts/check-invariants.sh
+```
+
+### In progress
+
+System V semaphores, [#3635](https://github.com/tiann/iDroid/commit/17b09ff): the design is settled, no code yet.
+`sysv_sem.rs` keeps the sets in the shared arena. `release(pid)` undoes `SEM_UNDO` before a parent can see the exit, so it
+goes to the start of `release_task` and beside each `take_task` in `proc.rs`. A signal that lands between the pending check
+and the futex sleep must wake the thread: the host signal handler in `signals.rs` bumps the word the thread waits on.
+
+### Left
+
+- [ ] [#3635](https://github.com/tiann/iDroid/commit/17b09ff) System V semaphore sets. Ours: new `sysv_sem.rs`,
+  `bsd.rs` (calls 254 to 256), `proc.rs`, `signals.rs`.
+- [ ] [#3081](https://github.com/tiann/iDroid/commit/f4af617) FrameHint ranks the GPU workers that are active.
+- [ ] [#3623](https://github.com/tiann/iDroid/commit/48a73ff) FrameHint keeps a SpringBoard thread in its capped
+  session. Ours for both: `runtime/ikernel-gpuhost/src/frame_hint.rs`. xnuhost starts the host with `--no-frame-hint`
+  today; it has to work beside our scheduler tiers.
+- [ ] [#3224](https://github.com/tiann/iDroid/commit/e462df8) the last 16 KiB page of a private file mapping is zero
+  past the end of the file on 4 KiB hosts. Ours: `bsd.rs`, `memobj.rs`, `mig.rs`, `vm.rs`.
+- [ ] [#3113](https://github.com/tiann/iDroid/commit/52d3126) a Mach watch of kevent is bound to the receiver, not the
+  name. Ours: `ipc.rs`, `kevent.rs`.
+- [ ] [#3605](https://github.com/tiann/iDroid/commit/352a571) the TPIDRRO_EL0 reads of the shared cache are tracked as
+  they were. Ours: `loader.rs`, `bsd_proc.rs`, and `cache.rs` in `oneios-fwprep`.
+- [ ] [#3638](https://github.com/tiann/iDroid/commit/afb60f0) descriptor counts and TCP endpoints in `proc_info`.
+  Ours: `bsd_net.rs`, `bsd_proc.rs`.
+- [ ] [#3380](https://github.com/tiann/iDroid/commit/3134c5b) Night Shift and True Tone: the iKernel and host parts
+  here, and an exact list of what the app needs. Ours: `hostlink.rs`, `iokit.rs`, the registry in `oneios-fwprep`.
+  Upstream sends ambient light as sensor 6; 7 is our compass motion, 6 is free for it.
+- [ ] [#2808](https://github.com/tiann/iDroid/commit/e2aa236) the Home Screen clock ticks each second. Ours: the GPU
+  bundle in `build_ikernel_gpu`.
+- [ ] [#3549](https://github.com/tiann/iDroid/commit/2ab66ea) `healthd` starts on demand. Ours: `launchd.rs` in
+  `oneios-fwprep`.
+- [ ] [#3553](https://github.com/tiann/iDroid/commit/2a689aa) `deviceaccessd` starts on demand. Same file.
+- [ ] [#3550](https://github.com/tiann/iDroid/commit/c5dd7fe) the guest's Wi-Fi switch. Compare with `wifi.rs` in
+  depth; it has another design.
+- [ ] [#3501](https://github.com/tiann/iDroid/commit/1782018) Dynamic Island: do not port the island (the owner).
+  Check only whether a phone without our island tweak needs `SBAlwaysRenderSystemApertureFillOnGPU`, and whether the
+  MobileGestalt cache is dropped when the panel's shape changes. Nothing may change on the Ultras.
+- [ ] [#3627](https://github.com/tiann/iDroid/commit/4dd8a9a) SpringBoard's managed preferences are kept. Ours:
+  `data.rs` in `oneios-fwprep`, if we write any.
+- [ ] [#3591](https://github.com/tiann/iDroid/commit/fb1db8d) the PanVK acquire fence is polled without the display
+  lock. Ours: `display_out.rs` in the GPU host; matters for Mali phones.
+- [ ] [#3658](https://github.com/tiann/iDroid/commit/64fb039) GPU vendor and device IDs on the parent device. Ours:
+  `gpu.rs`, `iokit.rs`.
+- [ ] [#3622](https://github.com/tiann/iDroid/commit/d3e4e6f) log the element size of a refused surface. Ours:
+  `iosurface.rs`.
+- [ ] [#3624](https://github.com/tiann/iDroid/commit/b4b3ea2) log the instruction of a SIGILL. Ours: `signals.rs`.
+- [ ] The other changes to upstream's `tools/fwprep` since `ab9709aa`, against
+  `tools/oneios-tool/crates/oneios-fwprep`: #3631, #3508, #3462, #3460, #3538, #3614, #3700, #3698, #3696, #3438,
+  #2426. Look again at #3320 (macOS home).
+- [ ] [#2746](https://github.com/tiann/iDroid/commit/889bb6c) the camera encoder device, left out at the last pin
+  ([idroid-ab9709aa.md](port-handoff/idroid-ab9709aa.md)): check whether our camera path needs it.
+- [ ] Guest `tests` part: `tests/guest/kqclear.c` calls `dup3`, which the iOS SDK does not declare. Make it build.
+- [ ] Last: `git ls-remote https://github.com/tiann/iDroid HEAD` (take a few more commits if it moved), the handoff's
+  open lists and test counts, "30 upstream changes" in [native-runtime.md](native-runtime.md) and
+  [releases.md](releases.md), the PR body, the PR checks.
+
+### Done
+
+The hashes change with a rebase; the subjects do not. #3705, #3842, #3874 and #3818 needed no commit of their own:
+  ours had the first and third, the pin and the GPU patches brought the others.
+
+- [x] `eac2f0e6` refuse the descriptors and flags XNU refuses (iDroid #3515 to #3524)
+- [x] `06e141c1` answer FSEVENTS_GET_CURRENT_ID (iDroid #3010)
+- [x] `09fea6af` mkdir_extended, mkfifo_extended and umask_extended (iDroid #3607)
+- [x] `92dfe6f8` expect fsync of a pipe to be refused in the poll test
+- [x] `84e5ad60` supplementary groups and issetugid (iDroid #3661, #3617)
+- [x] `aff3f13e` no heap in poll and select, and checked select timeouts (iDroid #3303)
+- [x] `dd51c0b6` waitid, and the usage getrusage and wait4 report (iDroid #3636, #3330)
+- [x] `5dff7fc9` the extended getattrlist attributes (iDroid #3351)
+- [x] `d9e583c5` proc_info names the file mapped at an address (iDroid #3412)
+- [x] `f71eb54c` setrlimit checks the limits XNU checks (iDroid #462)
+- [x] `c9002d33` claim fixed ranges at once, and keep the heap range for the heap (iDroid #3450, #3326)
+- [x] `332c44ee` sysctl KERN_PROC lists the processes (iDroid #3329)
+- [x] `c6d46fdf` mach_port_peek (iDroid #3616)
+- [x] `93350aac` a memory entry keeps its own protection (iDroid #3325)
+- [x] `d5f4f716` exception ports are kept and can be swapped (iDroid #3314)
+- [x] `ad9c5ba5` a process event wakes only the watchers it concerns (iDroid #3421)
+- [x] `eae21d69` report full port and name tables instead of ending the process (iDroid #3249)
+- [x] `1de97ac2` the initial stack's strings are in XNU's order (iDroid #3657)
+- [x] `f1e4ad57` drop an unneeded mut in the process scan
+- [x] `69c87dc8` one allocation for a method's reply (iDroid #3174)
+- [x] `9b48d3ba` pin iDroid e74136f4 and refresh the GPU and guest patches
+- [x] `28032f1a` AF_MULTIPATH streams over one TCP connection (iDroid #3466)
+- [x] `411e6a98` exec ends the other threads of the old image (iDroid #3634)
+- [x] `c72e823e` message descriptors are checked against the bytes sent (iDroid #3248)
+- [x] `56648e18` iKernel tests: each guest page has its own address
+- [x] `a848ba02` Mach queue limits and MACH_SEND_TIMEOUT (iDroid #3310)
+- [x] `16e07cb6` a program's own handler gets its faults (iDroid #3662)
+- [x] `44b19206` Docs: the iDroid handoff lists the Siri and app-launch ports
+- [x] `86410a8c` unmapped shared files are reclaimed earlier (iDroid #2960)
+- [x] `3ab4d564` a view of a memory entry keeps its offset and length (iDroid #1292)
+- [x] `700fc0cb` xnuhost: ikernel-features only switches a feature off
+- [x] `aa24e41f` copies of shared memory do not follow later writes (iDroid #2977)
+- [x] `c62c63c8` mach_vm_remap_new (iDroid #3374)
+- [x] `6b1493ea` iKernel tests: one location test sends its fix at a time
+- [x] `819e9abd` a Bluetooth frame that finds the channel full wakes its reader
+- [x] `b3f157be` iKernel tests: a closed port stays closed, and a spinning stand-in hears its signal
+- [x] `992dd98c` GPU: a swap's present is queued behind its render (iDroid #3422)
+- [x] `d9f59b8a` a thread's nice follows its Mach policies (iDroid #3177)
+- [x] `69853269` task roles and task_policy_get (iDroid #3191, #3659)
+- [x] `9c315b4a` exec checks its program first, and runs scripts (iDroid #3373, #2207)
+- [x] `deffdbb3` iKernel reference: move to iDroid 225b97ce
+- [x] `0afe17c1` kevent looks again at a descriptor that is added again (iDroid #3847, #2717)
+- [x] `68d8b9be` the compass's device motion, with a heading (iDroid #3721)
+- [x] `5c620b49` PACGA in software where the cores disagree (iDroid #3441, #3768)
+- [x] `a812fea9` faster cores for SpringBoard from a touch to the next frame (iDroid #3668)
+
 ## After 0.1.100: open work (2026-12-19)
 
 The owner ran 0.1.99 on the S24 Ultra on 2026-12-19: the microphone, share sheet and AirDrop still fail. 0.1.100 has a second
