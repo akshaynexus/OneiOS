@@ -1081,6 +1081,9 @@ impl FrameHint {
 
     /// A thread of iOS's that carries the frame: it joins the guest's session at the next frame reported.
     pub fn add_guest(&self, tid: i32, compositor: bool) {
+        if self.shared.closing.load(Ordering::Acquire) {
+            return;
+        }
         let mut guests = self.shared.guests.lock().unwrap_or_else(PoisonError::into_inner);
         // Frames stopped long ago, or never came.
         if guests.len() >= 2 * K_MAX_GUESTS {
@@ -1088,6 +1091,16 @@ impl FrameHint {
             guests.remove(app);
         }
         guests.push((tid, compositor));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_guests(&self) -> Vec<(i32, bool)> {
+        self.shared.guests.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closing(&self) -> bool {
+        self.shared.closing.load(Ordering::Acquire)
     }
 
     fn start(&self) -> Option<Worker> {

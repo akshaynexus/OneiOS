@@ -80,19 +80,22 @@ pub fn claim_all_cpus() -> Vec<usize> {
 
 /// The GPU host's command line: Vulkan for iOS on `GPU_SOCKET`, its frames to xnuhost's scanout link at the panel's
 /// mode (runtime/ikernel-gpuhost/PROTOCOL.md), plus `--driver DIR` when a custom Vulkan driver (Mesa Turnip) is
-/// staged or configured.
+/// staged or configured. Frame hints are on by default on every phone; `ikernel-features=-frame-hint` passes
+/// `--no-frame-hint`.
 ///
 /// `panel` is the guest's display. With `turn` (90 or 270 degrees clockwise) the GPU host draws it turned into a window
 /// of the panel's own KMS mode, whose sides are the other way round.
-pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>) -> Vec<String> {
+pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>, frame_hint: bool) -> Vec<String> {
     let mut argv = vec![
         path.to_owned(),
         "--scanout".into(),
         SCANOUT_SOCKET.into(),
         "--mode".into(),
         format!("{}x{}", panel.width, panel.height),
-        "--no-frame-hint".into(),
     ];
+    if !frame_hint {
+        argv.push("--no-frame-hint".into());
+    }
     if turn != 0 {
         argv.push("--scanout-turn".into());
         argv.push(turn.to_string());
@@ -604,7 +607,7 @@ fn run_children(
     let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
-        let argv = gpu_host_argv(path, panel, turn, gpu_driver);
+        let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"));
         let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
@@ -812,23 +815,35 @@ mod tests {
             assert_eq!(size(guest_panel(s24, *rotate)), (1440, 3120, 120, 0));
         }
         let (panel, turn) = guest_panel(fold, PanelRotate::R270);
-        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None).join(" ");
-        assert!(argv.contains("--mode 1812x2176 --no-frame-hint --scanout-turn 270 "), "{argv}");
+        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true).join(" ");
+        assert!(argv.contains("--mode 1812x2176 --scanout-turn 270 "), "{argv}");
     }
 
     #[test]
     fn gpu_host_command_line() {
         let panel = Panel { width: 1440, height: 3120, hz: 120 };
-        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None);
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true);
         assert_eq!(
             a.join(" "),
-            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint @oneios-ikernel-gpu"
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
         );
-        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"));
+        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true);
         assert_eq!(
             with_driver.join(" "),
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
+        );
+        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false);
+        assert_eq!(
+            no_hint.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"
         );
+        // Feature switch wiring: frame-hint is on by default and disabled by -frame-hint.
+        let mut s = Settings::default();
+        assert!(s.feature_on("frame-hint"));
+        s.set("ikernel-features", "-frame-hint").unwrap();
+        assert!(!s.feature_on("frame-hint"));
+        s.set("ikernel-features", "-frame-hint,frame-hint").unwrap();
+        assert!(s.feature_on("frame-hint"));
     }
 
     #[test]

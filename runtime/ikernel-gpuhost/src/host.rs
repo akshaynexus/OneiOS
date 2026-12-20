@@ -2027,6 +2027,11 @@ impl Host {
                 gpulink::SURFACE_GONE => {
                     rp.result = self.surface_gone(fd, rq.input[0] as u32);
                 }
+                gpulink::FRAME_THREAD => {
+                    let tid = if rq.scalars_in > 0 { i32::try_from(rq.input[0]).unwrap_or(0) } else { 0 };
+                    let compositor = rq.scalars_in > 1 && rq.input[1] == 1;
+                    rp.result = self.frame_thread(fd, tid, compositor);
+                }
                 gpulink::EVENT_EXPORT | gpulink::EVENT_IMPORT | gpulink::METHOD => {
                     if let Some(ref c) = client {
                         if rq.op == gpulink::METHOD && !struct_in.is_empty() && comm_of(&c.name) == "AegirPoster" {
@@ -2091,6 +2096,31 @@ impl Host {
             };
             n == (gpulink::REPLY_SIZE + struct_out.len()) as isize
         }
+    }
+
+    /// Closes any active frame hint sessions (called on SIGHUP when return to One UI begins and on SIGTERM).
+    pub fn close_frame_hint(&self) {
+        self.frame_hint.close();
+    }
+
+    /// A thread of iOS's that carries the frame (`gpulink::FRAME_THREAD`), the caller's own, `compositor` where it
+    /// gives the compositor's swaps: it joins the frame hint (`frame_hint.rs`).
+    fn frame_thread(&self, fd: RawFd, tid: i32, compositor: bool) -> i32 {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut c_void, &mut len) == 0
+        };
+        if tid <= 0 || !ok || cred.pid <= 0 {
+            return K_IO_RETURN_BAD_ARGUMENT;
+        }
+        if !std::path::Path::new(&format!("/proc/{}/task/{tid}", cred.pid)).exists() {
+            return K_IO_RETURN_BAD_ARGUMENT;
+        }
+        if self.config.frame_hint {
+            self.frame_hint.add_guest(tid, compositor);
+        }
+        K_IO_RETURN_SUCCESS
     }
 
     // ---- Clients ------------------------------------------------------------------------------------------------
@@ -6985,5 +7015,76 @@ mod tests {
 
         assert!(h.host.prepare_surface_texture(1, &msg));
         assert_eq!(get32(bytes(&msg, RgfxTextureFromIOSurface_desc), RgfxTextureDescriptor_swizzle), K_RGBA);
+    }
+
+    #[test]
+    fn frame_thread_validates_peer_tid_and_gates_on_config() {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        assert!(tid > 0);
+        // Enabled: accepts calling process's live thread, rejects missing/invalid/foreign tids.
+        let h = TestHarness::new(0, false);
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let client = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let host = Arc::clone(&h.host);
+        let server = std::thread::spawn(move || host.serve(sv[1]));
+
+        let bad_missing = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, ..Default::default() };
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_missing, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut bad_zero =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        bad_zero.input[0] = 0;
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_zero, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut bad_overflow =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        bad_overflow.input[0] = (1u64 << 32) | (tid as u64);
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_overflow, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut bad_foreign =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        bad_foreign.input[0] = i32::MAX as u64;
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_foreign, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+        assert!(h.host.frame_hint.pending_guests().is_empty());
+
+        let mut app =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        app.input[0] = tid as u64;
+        assert_eq!(h.rpc(client.as_raw_fd(), &app, &[]).0.result, K_IO_RETURN_SUCCESS);
+
+        let mut comp =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 2, ..Default::default() };
+        comp.input[0] = tid as u64;
+        comp.input[1] = 1;
+        assert_eq!(h.rpc(client.as_raw_fd(), &comp, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.frame_hint.pending_guests(), vec![(tid, false), (tid, true)]);
+
+        // Closing frame hints blocks further additions and marks closing.
+        h.host.close_frame_hint();
+        assert!(h.host.frame_hint.is_closing());
+        assert_eq!(h.rpc(client.as_raw_fd(), &app, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.frame_hint.pending_guests().len(), 2);
+
+        drop(client);
+        server.join().unwrap();
+
+        // Disabled (--no-frame-hint): still validates and returns success without queuing guests.
+        let disabled = Host::new(HostConfig { frame_hint: false, ..HostConfig::default() }, |_| {});
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(disabled.frame_thread(sv[1], tid, true), K_IO_RETURN_SUCCESS);
+        assert!(disabled.frame_hint.pending_guests().is_empty());
+        assert_eq!(disabled.frame_thread(sv[1], i32::MAX, true), K_IO_RETURN_BAD_ARGUMENT);
+        unsafe {
+            libc::close(sv[0]);
+            libc::close(sv[1]);
+        }
     }
 }

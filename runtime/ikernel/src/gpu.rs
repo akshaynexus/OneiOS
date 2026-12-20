@@ -96,6 +96,13 @@ pub mod gpulink {
     /// The surface in[0] is gone from every process: returns once no block names its pages, so
     /// they may be another surface's. kIOReturnTimeout where one still does. Of no client.
     pub const kSurfaceGone: Op = 14;
+    /// The calling process's thread in[0] (a host thread id) carries iOS's frames: the
+    /// compositor's render/swap thread, or the main thread of an app. in[1] is 1 for the
+    /// compositor, and 0 or absent for an app. The host puts it under the frame's performance
+    /// hint with its own frame threads, the compositor's before the apps' where capped
+    /// (`runtime/ikernel-gpuhost/src/frame_hint.rs`). kIOReturnBadArgument where the thread is
+    /// not the caller's. Of no client.
+    pub const kFrameThread: Op = 17;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug)]
@@ -486,6 +493,70 @@ static g_blocks: Global<BTreeMap<u64, u64>> = Global::new(BTreeMap::new());
 // checked lock-free on the hot method/event entry paths.
 static g_opens: AtomicI32 = AtomicI32::new(0);
 static g_poster: AtomicBool = AtomicBool::new(false);
+static g_compositor: AtomicBool = AtomicBool::new(false);
+/// Bumped on `reset()` and `reset_after_fork()` (never 0) so per-thread frame-hint registration
+/// runs once per thread in each process image with zero per-frame syscalls.
+static g_frame_gen: AtomicU32 = AtomicU32::new(1);
+
+thread_local! {
+    static SWAP_THREAD_GEN: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    static RENDER_THREAD_GEN: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+fn bump_frame_gen() {
+    let prev = g_frame_gen.fetch_add(1, Ordering::Relaxed);
+    if prev == u32::MAX {
+        let _ = g_frame_gen.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+fn current_frame_gen() -> u32 {
+    let g = g_frame_gen.load(Ordering::Relaxed);
+    if g == 0 {
+        1
+    } else {
+        g
+    }
+}
+
+fn gettid() -> i32 {
+    // SAFETY: SYS_gettid has no precondition.
+    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn exe_basename(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) => &path[slash + 1..],
+        None => path,
+    }
+}
+
+/// Whether `path` is the display compositor (`backboardd` / `WindowServer`) whose render and swap
+/// threads carry `compositor = true` in `gpulink::kFrameThread`.
+fn is_compositor_process(path: &[u8]) -> bool {
+    matches!(exe_basename(path), b"backboardd" | b"WindowServer")
+}
+
+/// Whether `path` is SpringBoard or an app bundle whose main thread drives UI frames and should
+/// join the GPU host's guest frame hint session (`gpulink::kFrameThread`, `compositor = false`).
+/// Excludes embedded `.appex/` extensions, `.xpc/` services, and `PosterBoard`.
+fn is_frame_app_process(path: &[u8]) -> bool {
+    let base = exe_basename(path);
+    if base == b"SpringBoard" {
+        return true;
+    }
+    if base == b"PosterBoard" || contains_bytes(path, b".appex/") || contains_bytes(path, b".xpc/") {
+        return false;
+    }
+    path.starts_with(b"/Applications/")
+        || path.starts_with(b"/System/Applications/")
+        || path.starts_with(b"/var/containers/Bundle/Application/")
+        || path.starts_with(b"/private/var/containers/Bundle/Application/")
+}
 
 fn is_wallpaper_producer(path: &[u8]) -> bool {
     let Some((name, bundle)) = path.rsplit(|&b| b == b'/').next().zip(path.rsplit(|&b| b == b'/').nth(1)) else {
@@ -1097,8 +1168,17 @@ fn host_method(
     }
     // The host has accepted the work and the connection is back in the pool.
     // Pace only the producer, never events, completion reads or control batches.
-    if op == gpulink::kMethod && g_poster.load(Ordering::Relaxed) && published_queue(selector, in_, out) {
-        crate::brightness::pace_idle_poster();
+    if op == gpulink::kMethod && published_queue(selector, in_, out) {
+        if g_compositor.load(Ordering::Relaxed) && crate::features::on(crate::features::Feature::FrameHint) {
+            let gen = current_frame_gen();
+            if RENDER_THREAD_GEN.get() != gen {
+                RENDER_THREAD_GEN.set(gen);
+                frame_thread(true);
+            }
+        }
+        if g_poster.load(Ordering::Relaxed) {
+            crate::brightness::pace_idle_poster();
+        }
     }
     if selector != kRgfxSelOpenContext && rp.map_size == 0 {
         return 0;
@@ -1417,19 +1497,32 @@ pub fn close(type_: u32) {
 
 /// Forgets this process's context (exec: the address space is gone).
 pub fn reset() {
-    g_poster.store(is_wallpaper_producer(cbuf(&g!(g_exe_path)[..]).to_bytes()), Ordering::Relaxed);
-    let _hold = g_mem_lock.hold();
-    g_opens.store(0, Ordering::Release);
-    *g!(g_window) = 0; // vm::reset dropped it
-    if !host_empty() {
-        end_client();
-        return;
+    let path = cbuf(&g!(g_exe_path)[..]).to_bytes();
+    let app = is_frame_app_process(path);
+    g_poster.store(is_wallpaper_producer(path), Ordering::Relaxed);
+    g_compositor.store(is_compositor_process(path), Ordering::Relaxed);
+    bump_frame_gen();
+    {
+        let _hold = g_mem_lock.hold();
+        g_opens.store(0, Ordering::Release);
+        *g!(g_window) = 0; // vm::reset dropped it
+        if !host_empty() {
+            end_client();
+        } else {
+            give_back();
+        }
     }
-    give_back();
+    // `reset()` runs on the main thread of every exec'd image after `PR_SET_NAME` has updated comm.
+    // Register SpringBoard and app main threads once for the GPU host's guest frame hint session.
+    if app {
+        frame_thread(false);
+    }
 }
 
 /// In a fork's child: the parent's client and context are not its own.
 pub fn reset_after_fork() {
+    g_compositor.store(false, Ordering::Relaxed);
+    bump_frame_gen();
     // The parent's client is the parent's: its connections are only closed here, which ends
     // nothing while the parent holds them, and its window's range is free again.
     g_mem_lock.renew();
@@ -1815,6 +1908,30 @@ pub enum Present {
     NotRendered,
 }
 
+fn send_frame_thread_on(fd: c_int, tid: i32, compositor: bool) -> i32 {
+    plain_call(fd, gpulink::kFrameThread, &[tid as u64, u64::from(compositor)], None)
+}
+
+/// Names the calling thread to the GPU host as a frame thread (`gpulink::kFrameThread`): `compositor`
+/// for the compositor's render/swap thread, `false` for an app's main thread. No-op without a host or
+/// when `ikernel-features=-frame-hint` disables frame hints.
+pub fn frame_thread(compositor: bool) {
+    if host_empty() || !crate::features::on(crate::features::Feature::FrameHint) {
+        return;
+    }
+    let tid = gettid();
+    if tid <= 0 {
+        return;
+    }
+    // A connection of its own: the display's is the swap thread's alone, and this is asked once a thread.
+    let fd = dial(false);
+    if fd < 0 {
+        return;
+    }
+    let _ = send_frame_thread_on(fd, tid, compositor);
+    close_fd(fd);
+}
+
 /// present_rgb of a surface whose picture comes with an event: its name, value and how many ms to wait. The host gives
 /// them to the device with the present, which the GPU then runs behind the render, instead of waiting for the event
 /// first.
@@ -1826,6 +1943,18 @@ pub fn present_frame(
     transfer: u32,
     render: Option<(u64, u64, u32)>,
 ) -> Present {
+    if surface != 0 && crate::features::on(crate::features::Feature::FrameHint) {
+        let gen = current_frame_gen();
+        if SWAP_THREAD_GEN.get() != gen {
+            let tid = gettid();
+            if tid > 0 {
+                let rc = display_call(gpulink::kFrameThread, &[tid as u64, 1], None);
+                if rc != kIOReturnNotReady {
+                    SWAP_THREAD_GEN.set(gen);
+                }
+            }
+        }
+    }
     let mut out = 0u64;
     let (name, value, timeout_ms) = render.unwrap_or_default();
     let args = [surface as u64, since_ns, period_ns, u64::from(transfer), name, value, u64::from(timeout_ms)];
@@ -2003,6 +2132,74 @@ pub fn surface_gone(id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_thread_classification_and_wire_packet() {
+        // Compositor processes
+        assert!(is_compositor_process(b"/usr/libexec/backboardd"));
+        assert!(is_compositor_process(b"/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer"));
+        assert!(!is_compositor_process(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
+        assert!(!is_compositor_process(b"/Applications/Preferences.app/Preferences"));
+
+        // App main threads (SpringBoard and foreground apps, excluding extensions/XPC/PosterBoard/daemons)
+        assert!(is_frame_app_process(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
+        assert!(is_frame_app_process(b"/Applications/Preferences.app/Preferences"));
+        assert!(is_frame_app_process(b"/System/Applications/Photos.app/Photos"));
+        assert!(is_frame_app_process(b"/var/containers/Bundle/Application/UUID/Game.app/Game"));
+        assert!(is_frame_app_process(b"/private/var/containers/Bundle/Application/UUID/App.app/App"));
+        assert!(!is_frame_app_process(b"/Applications/PosterBoard.app/PosterBoard"));
+        assert!(!is_frame_app_process(b"/Applications/WeatherPosterApp.app/PlugIns/WeatherPoster.appex/WeatherPoster"));
+        assert!(!is_frame_app_process(
+            b"/Applications/MobileSafari.app/XPCServices/com.apple.WebKit.WebContent.xpc/WebContent"
+        ));
+        assert!(!is_frame_app_process(b"/usr/libexec/backboardd"));
+        assert!(!is_frame_app_process(b"/usr/libexec/xpcproxy"));
+        assert!(!is_frame_app_process(b"/sbin/launchd"));
+
+        // Wire packet round-trip for gpulink::kFrameThread
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut pair = [-1; 2];
+        let (a, b) = unsafe {
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()),
+                0
+            );
+            (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1]))
+        };
+        let server = std::thread::spawn(move || {
+            let mut rq = gpulink::Request::default();
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let n = unsafe {
+                    libc::recv(
+                        b.as_raw_fd(),
+                        (&mut rq as *mut gpulink::Request).cast(),
+                        size_of::<gpulink::Request>(),
+                        0,
+                    )
+                };
+                assert_eq!(n, size_of::<gpulink::Request>() as isize);
+                got.push((rq.magic, rq.op, rq.scalars_in, rq.in_[0], rq.in_[1]));
+                let rp = gpulink::Reply { result: 0, ..Default::default() };
+                let sent = unsafe {
+                    libc::send(b.as_raw_fd(), (&rp as *const gpulink::Reply).cast(), size_of::<gpulink::Reply>(), 0)
+                };
+                assert_eq!(sent, size_of::<gpulink::Reply>() as isize);
+            }
+            got
+        });
+        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 1234, false), 0);
+        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 5678, true), 0);
+        let got = server.join().unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (gpulink::kMagic, gpulink::kFrameThread, 2, 1234, 0),
+                (gpulink::kMagic, gpulink::kFrameThread, 2, 5678, 1),
+            ]
+        );
+        assert_eq!(gpulink::kFrameThread, 17);
+    }
 
     #[test]
     fn only_system_wallpaper_extensions_and_accepted_queue_publishes_are_paced() {

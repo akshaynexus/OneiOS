@@ -50,6 +50,11 @@ pub const SURFACE_RAM: u32 = 12;
 pub const SURFACE_LOCK: u32 = 13;
 /// The surface in[0] is gone from every process: returns once no block names its pages. Of no client.
 pub const SURFACE_GONE: u32 = 14;
+/// The calling process's thread in[0] (a host thread id) carries iOS's frames: the compositor's render/swap thread,
+/// or the main thread of an app. in[1] is 1 for the compositor, and 0 or absent for an app. The host puts it under
+/// the frame's performance hint with its own frame threads, the compositor's before the apps' where capped
+/// (`frame_hint.rs`). `K_IO_RETURN_BAD_ARGUMENT` where the thread is not the caller's. Of no client.
+pub const FRAME_THREAD: u32 = 17;
 
 /// `struct Request`: 48 bytes of header, then 16 scalars.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -208,6 +213,15 @@ mod tests {
         assert_eq!(&b[0..4], b"IGLK");
         assert_eq!(Request::decode(&b), Some(r));
         assert_eq!(Request::decode(&b[..100]), None);
+    }
+
+    #[test]
+    fn frame_thread_op_matches_upstream_wire() {
+        assert_eq!(FRAME_THREAD, 17);
+        let mut r = Request { magic: MAGIC, op: FRAME_THREAD, scalars_in: 2, ..Default::default() };
+        r.input[0] = 4321;
+        r.input[1] = 1;
+        assert_eq!(Request::decode(&r.encode()), Some(r));
     }
 
     #[test]

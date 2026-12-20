@@ -31,6 +31,9 @@ pub enum Feature {
     HomeCores = 7,
     /// The shared cache's reads of the thread pointer do not take it from x18, which some callers use (iDroid #3605).
     TsdReads = 8,
+    /// Performance hint sessions for the GPU host's and iOS's frame threads against the refresh period (iDroid #3081,
+    /// #3623). Without it xnuhost passes `--no-frame-hint` to `ikernel-gpuhost` and iKernel sends no `FRAME_THREAD`.
+    FrameHint = 9,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -43,6 +46,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::SoftPacga, "soft-pacga"),
     (Feature::HomeCores, "home-cores"),
     (Feature::TsdReads, "tsd-reads"),
+    (Feature::FrameHint, "frame-hint"),
 ];
 
 const READ: u32 = 1 << 31;
@@ -83,6 +87,10 @@ mod tests {
         assert_eq!(parse("") & bit, bit);
         assert_eq!(parse("-port-limit") & bit, 0);
         assert_eq!(parse("-port-limit, port-limit,nothing") & bit, bit);
+        let hint_bit = 1 << Feature::FrameHint as u32;
+        assert_eq!(parse("") & hint_bit, hint_bit);
+        assert_eq!(parse("-frame-hint") & hint_bit, 0);
+        assert_eq!(parse("-frame-hint,frame-hint") & hint_bit, hint_bit);
         for (i, (f, _)) in NAMES.iter().enumerate() {
             assert_eq!(*f as usize, i);
         }
