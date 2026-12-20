@@ -19,6 +19,9 @@ pub enum Feature {
     /// A swap's present goes to the GPU's queue with its render's event instead of waiting for it (iDroid #3422). The
     /// host's half is IKERNEL_QUEUE_DISPLAY, which xnuhost sets from the same switch.
     QueuedPresent = 3,
+    /// A thread's nice follows the QoS it sets on itself, the override its work carries and the Mach policies set on
+    /// it: background, realtime, fixed priority (iDroid #3177).
+    QosPolicy = 4,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -26,6 +29,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::FaultHandlers, "fault-handlers"),
     (Feature::ExportRemap, "export-remap"),
     (Feature::QueuedPresent, "queued-present"),
+    (Feature::QosPolicy, "qos-policy"),
 ];
 
 const READ: u32 = 1 << 31;

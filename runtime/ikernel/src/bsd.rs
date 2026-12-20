@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use libc::*;
 
 use crate::darwin as d;
+use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::{cbuf, Global};
 use crate::log::{log_on, Log};
@@ -18,7 +19,7 @@ use crate::sys::{self, errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{bsd_name, Ctx, Sys};
 use crate::{
     bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, fsevents, hostlink, iokit,
-    ipc, kevent, loader, log, memobj, path, proc, signals, threads, torch, vm,
+    ipc, kevent, loader, log, memobj, path, proc, qos, signals, threads, torch, vm,
 };
 
 fn gp<T>(addr: u64) -> *mut T {
@@ -2963,7 +2964,16 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_bsdthread_ctl => {
             // BSDTHREAD_CTL_SET_SELF (0x100) / BSDTHREAD_CTL_SET_QOS (0x10): sync Linux nice tier to Darwin QoS.
             let cmd = a[0];
-            if cmd == 0x100 {
+            if features::on(Feature::QosPolicy) {
+                // SET_SELF (priority, voucher, flags); the override commands and the retired ones do nothing.
+                if cmd == 0x100 {
+                    match qos::decode_set_self(a[1], a[3]) {
+                        Ok(Some(change)) => threads::change_own_state(change),
+                        Ok(None) => {}
+                        Err(()) => return Sys::fail(d::EINVAL_),
+                    }
+                }
+            } else if cmd == 0x100 {
                 threads::apply_qos_nice_for_priority(a[1]);
             } else if cmd == 0x10 {
                 threads::apply_qos_nice_for_priority(a[2]);

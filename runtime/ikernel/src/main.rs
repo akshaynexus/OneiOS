@@ -56,6 +56,7 @@ mod memobj;
 mod mig;
 mod path;
 mod proc;
+mod qos;
 mod shm;
 mod signals;
 mod sys;

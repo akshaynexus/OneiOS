@@ -8,13 +8,16 @@ use core::ptr::{null, null_mut, read_unaligned, write_unaligned};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use crate::darwin as d;
+use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::{cbuf, copy_cstr};
 use crate::log::is_log_file;
 use crate::path;
 use crate::proc;
+use crate::qos;
 use crate::shm;
 use crate::sys::errno;
+use crate::threads;
 use crate::trap::{bsd_name, copy_in, copy_out, Ctx, Sys};
 
 pub(crate) mod attribution;
@@ -1037,7 +1040,14 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
             Sys::ok(0)
         }
-        B_getpriority | B_setpriority => Sys::ok(0),
+        B_getpriority => Sys::ok(0),
+        B_setpriority => {
+            // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state.
+            if a[0] == 3 && a[1] == 0 && features::on(Feature::QosPolicy) {
+                threads::change_own_state(qos::Change::Background(a[2] & 0x1000 != 0));
+            }
+            Sys::ok(0)
+        }
         B_mount | B_unmount | B_fmount | B_funmount => {
             if n == B_mount || n == B_unmount {
                 let p = if n == B_mount { a[1] } else { a[0] };

@@ -76,6 +76,10 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
   [#3422](https://github.com/tiann/iDroid/commit/ab9709a). iKernel and the GPU host waited for the render before they
   presented. Every phone queues the window's copy now; only the S24 Ultra did. Switch: `queued-present`. Where a swap
   has several events, all but the last are still waited for first.
+* A thread's nice follows `thread_policy_set`, `PRIO_DARWIN_BG` and QoS overrides of work items, not only the QoS it
+  sets on itself; a worker's next request starts from its own QoS again
+  [#3177](https://github.com/tiann/iDroid/commit/c2b948e). Fitted into our program tiers: the compositor stays at
+  `nice -8`, realtime is `-6` elsewhere, a poster extension stays behind the screen. Switch: `qos-policy`.
 
 ## Already in ours
 
@@ -102,7 +106,6 @@ Worth a later pass, and compared with our code unless it says otherwise:
 
 * [#3635](https://github.com/tiann/iDroid/commit/17b09ff) System V semaphore sets.
 * [#3659](https://github.com/tiann/iDroid/commit/c0887a2) `TASK_SUPPRESSION_POLICY`.
-* [#3177](https://github.com/tiann/iDroid/commit/c2b948e) QoS to Linux nice. It overlaps our scheduler tiers and needs a switch and a phone A/B run.
 * [#3373](https://github.com/tiann/iDroid/commit/758238b) exec target checks in advance. It adds a helper process to each spawn.
 * [#3380](https://github.com/tiann/iDroid/commit/3134c5b) Night Shift and True Tone. They need display work in the host and the app.
 * [#3224](https://github.com/tiann/iDroid/commit/e462df8) the 16 KiB tail zero-fill, from the earlier list.

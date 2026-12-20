@@ -8,11 +8,12 @@ use core::ffi::{c_int, c_void, CStr};
 use core::ptr;
 
 use crate::bsd_sysctl::{memsize, ncpu};
+use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::cbuf;
 use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port, thread_terminate_port};
 use crate::trap::Ctx;
-use crate::{ipc, memobj, proc, trap, vm};
+use crate::{ipc, memobj, proc, qos, threads, trap, vm};
 
 mod memory;
 pub(crate) use memory::{default_task_limit_mb, self_limit_bytes_remaining};
@@ -1146,6 +1147,29 @@ pub fn serve(
             reply[1..1 + cnt as usize].copy_from_slice(&info[..cnt as usize]);
             reply[1 + cnt as usize] = get_default;
             *n = r.simple(KERN_SUCCESS, &bytes_of(&reply)[..(4 * (cnt + 2)) as usize]);
+            return 0;
+        }
+        MIG_thread_policy_set if features::on(Feature::QosPolicy) => {
+            // (flavor, policy_infoCnt, policy_info[policy_infoCnt])
+            let mut words = [0i32; 16]; // THREAD_POLICY_STATE_COUNT at most
+            let count = if rq.data_size >= 8 { arg::<u32>(rq, 4) as usize } else { usize::MAX };
+            let well_formed = kind == Kobj::kThread
+                && rq.bits & MACH_MSGH_BITS_COMPLEX == 0
+                && count <= words.len()
+                && rq.data_size as usize >= 8 + 4 * count;
+            let mut kr = KERN_INVALID_ARGUMENT;
+            if well_formed {
+                for (i, w) in words[..count].iter_mut().enumerate() {
+                    *w = arg(rq, 8 + 4 * i as u32);
+                }
+                if let Ok(change) = qos::decode_policy(arg(rq, 0), &words[..count]) {
+                    kr = KERN_SUCCESS;
+                    if let Some(change) = change {
+                        threads::change_thread_state(rq.remote, change);
+                    }
+                }
+            }
+            *n = r.simple(kr, &[]);
             return 0;
         }
         MIG_mach_memory_entry_ownership_from_user => {

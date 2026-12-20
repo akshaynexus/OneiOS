@@ -72,6 +72,9 @@ pub struct ThreadHost {
     pthread_made: AtomicBool,
     /// The futex word of wait_interruptibly: a signal changes it, so one that comes just before the wait is not lost.
     wait_word: AtomicPtr<AtomicU32>,
+    /// What the thread asked the scheduler for (qos.rs), and the nice it has without that (threads.rs).
+    pub(crate) sched_state: AtomicU32,
+    pub(crate) base_nice: AtomicI32,
 }
 
 impl ThreadHost {
@@ -353,6 +356,19 @@ fn live_find(port: u32) -> *mut ThreadHost {
         }
     }
     null_mut()
+}
+
+/// Calls `f` on the live thread of this process that `port` names. Its block and its host thread stay while `f` runs:
+/// a thread retires under the same lock before it exits.
+pub(crate) fn with_thread(port: u32, f: impl FnOnce(&ThreadHost)) -> bool {
+    let _h = RetiredHold::new();
+    let th = live_find(port);
+    if th.is_null() {
+        return false;
+    }
+    // SAFETY: a listed block, under the lock its owner takes to leave the list.
+    f(unsafe { &*th });
+    true
 }
 
 fn futex(w: &AtomicI32, op: c_int, val: i32, ts: *const libc::timespec) -> libc::c_long {
@@ -1461,6 +1477,8 @@ pub fn thread_prepare() -> *mut ThreadHost {
         (*th).terminating.store(0, Ordering::Relaxed);
         (*th).pthread_made.store(false, Ordering::Relaxed);
         (*th).wait_word.store(null_mut(), Ordering::Relaxed);
+        (*th).sched_state.store(0, Ordering::Relaxed);
+        (*th).base_nice.store(0, Ordering::Relaxed);
     }
     g_tls_th.with(|t| t.set(th));
     live_add(th);

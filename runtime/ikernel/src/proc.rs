@@ -1487,6 +1487,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         (*th).suspend_count = 0;
         (*th).stopped = 0;
     }
+    threads::reset_own_state();
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;
     let sp = loader::build_stack(&exe, path_cstr, argc, argv.cast(), envp.cast(), &mut lo, &mut hi, thread_port.name);
@@ -2636,6 +2637,7 @@ pub fn fork() -> Sys {
             (*th).set_thread_port(thread_port);
             (*th).reply_port = 0;
         }
+        threads::reset_own_state();
     }
     trap::necp_reset(trap::NecpReset::Fork);
     Sys::ok2(pid as u64, 1)
