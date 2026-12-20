@@ -564,12 +564,28 @@ fn do_mmap(a: &[u64]) -> Sys {
             }
             return Sys::fail(d::err(e));
         }
-        if code {
+        // The file's bytes from `off` on, for a private mapping of a regular file.
+        let mut in_file = 0;
+        if !anon && !shared && off >= 0 {
             let mut st = zeroed::<libc::stat>();
-            if fstat(fd, &mut st) == 0 && st.st_size > off {
-                loader::rewrite_tpidrro(addr, ((st.st_size - off) as u64).min(len) & !3);
+            if fstat(fd, &mut st) == 0 && st.st_mode & S_IFMT == S_IFREG && st.st_size > off {
+                in_file = (st.st_size - off) as u64;
+            }
+        }
+        if code {
+            if in_file != 0 {
+                loader::rewrite_tpidrro(addr, in_file.min(len) & !3);
             }
             mprotect(r, len as usize, prot);
+        }
+        // searchd reads its index files to the end of the page they end in.
+        if let Some((lo, hi)) = vm::private_file_tail(in_file, len, vm::host_page()) {
+            let zero = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+            if mmap(gp(addr + lo), (hi - lo) as usize, prot, zero, -1, 0) == MAP_FAILED {
+                let e = errno();
+                vm::release(addr, len);
+                return Sys::fail(d::err(e));
+            }
         }
     }
     if fixed {

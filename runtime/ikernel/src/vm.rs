@@ -40,6 +40,31 @@ pub fn round_up(v: u64) -> u64 {
 pub fn round_down(v: u64) -> u64 {
     v & !(kPage - 1)
 }
+/// The part of a private file mapping's last guest page that the host does not back, as offsets: past the end of the
+/// file XNU zeroes a page to its 16 KiB, a host with 4 KiB pages only to its own, and the rest is SIGBUS. The guest
+/// pages after it are SIGBUS on both.
+pub fn private_file_tail(in_file: u64, len: u64, host_page: u64) -> Option<(u64, u64)> {
+    if in_file == 0 || in_file >= len || !host_page.is_power_of_two() || host_page >= kPage {
+        return None;
+    }
+    let host_end = (in_file + host_page - 1) & !(host_page - 1);
+    let guest_end = round_up(in_file).min(len);
+    (host_end < guest_end).then_some((host_end, guest_end))
+}
+
+pub fn host_page() -> u64 {
+    static PAGE: AtomicU64 = AtomicU64::new(0);
+    match PAGE.load(Ordering::Relaxed) {
+        0 => {
+            // SAFETY: sysconf takes no pointers.
+            let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+            PAGE.store(page, Ordering::Relaxed);
+            page
+        }
+        page => page,
+    }
+}
+
 #[inline]
 pub fn in_guest(a: u64) -> bool {
     (kGuestLo..kGuestHi).contains(&a)
@@ -1046,6 +1071,20 @@ pub fn test_guest_page() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_page_a_file_ends_in_is_filled_up() {
+        let tail = |in_file, pages| private_file_tail(in_file, pages * kPage, 4096);
+        assert_eq!(tail(0, 1), None, "nothing of the file is there");
+        assert_eq!(tail(1, 1), Some((0x1000, 0x4000)));
+        assert_eq!(tail(4096, 1), Some((0x1000, 0x4000)));
+        assert_eq!(tail(4097, 1), Some((0x2000, 0x4000)));
+        assert_eq!(tail(12289, 1), None, "the host fills the last one");
+        assert_eq!(tail(kPage, 2), None);
+        assert_eq!(tail(kPage + 8192, 4), Some((0x6000, 0x8000)));
+        assert_eq!(tail(2 * kPage, 2), None);
+        assert_eq!(private_file_tail(8192, kPage, kPage), None, "a host with 16 KiB pages");
+    }
 
     #[test]
     fn allocation_alignment_rollback_and_empty_ranges() {

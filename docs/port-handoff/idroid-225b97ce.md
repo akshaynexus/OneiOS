@@ -59,6 +59,10 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
   [#3441](https://github.com/tiann/iDroid/commit/7165fcb). Upstream's `fwprep` asks the cores and rewrites the cache's
   files. Ours does both in iKernel when it maps the cache, so an installed image needs nothing. The stubs'
   instructions are compared with upstream's emitter and run in a test interpreter. Switch: `soft-pacga`.
+* The last 16 KiB page of a private file mapping reads as zeroes past the end of the file
+  [#3224](https://github.com/tiann/iDroid/commit/e462df8), where a phone with 4 KiB pages raised SIGBUS in it
+  (`searchd` and its index files). `mach_vm_region` and `proc_info` still see one mapping. Its pieces are joined from
+  the maps file, since our region queries never used `PROCMAP_QUERY`.
 
 ### Calls that were missing or answered nothing
 
@@ -146,7 +150,6 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 Worth a later pass, and compared with our code unless it says otherwise:
 
 * [#3380](https://github.com/tiann/iDroid/commit/3134c5b) Night Shift and True Tone. They need display work in the host and the app.
-* [#3224](https://github.com/tiann/iDroid/commit/e462df8) the 16 KiB tail zero-fill, from the earlier list.
 * Not compared yet: [#3374](https://github.com/tiann/iDroid/commit/1f53050) (`mach_vm_remap_new`), [#2977](https://github.com/tiann/iDroid/commit/b684292) (shared pages on remap), [#3113](https://github.com/tiann/iDroid/commit/52d3126) (kevent
   Mach identity), [#3605](https://github.com/tiann/iDroid/commit/352a571) (TPIDRRO reads) and [#3638](https://github.com/tiann/iDroid/commit/afb60f0) (descriptor counts).
 

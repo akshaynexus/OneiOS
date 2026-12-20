@@ -119,51 +119,43 @@ fn region_path(pid: i32, flavor: c_int, arg: u64, buf: u64, cap: u64) -> Sys {
     let maps = std::ffi::CString::new(format!("/proc/{host}/maps")).unwrap();
     let start = if flavor == 23 { vm::kGuestLo } else { arg.max(vm::kGuestLo) };
     let mut b = [0u8; 96 + 1176];
-    let mut found = false;
-    let opened = memobj::visit_maps_in(&maps, start, |lo, hi, off, prot, shared, name| {
-        if lo >= vm::kGuestHi {
+    let region = memobj::guest_region(&maps, start, |r| {
+        if r.prot == 0 || r.lo < vm::kGuestHi && r.path.is_empty() && flavor != 8 {
             return false;
         }
-        let name = memobj::trim_spaces(name);
-        let file = if name.starts_with(b"/") { name } else { b"" };
-        if prot == 0 || (file.is_empty() && flavor != 8) {
-            return true;
-        }
-        let Ok(host_path) = std::ffi::CString::new(file) else { return true };
-        if flavor == 23 && bsd_fs::volume_dev(&host_path) as u32 as u64 != arg {
-            return true;
-        }
-        found = true;
-        let size = hi - lo;
-        if flavor == 31 {
-            b[..8].copy_from_slice(&lo.to_ne_bytes());
-            b[8..16].copy_from_slice(&size.to_ne_bytes());
-            guest_path_field(file, &mut b[16..16 + 1024]);
-            return false;
-        }
-        // Protection, maximum protection, inheritance (copy), flags (PROC_REGION_SHARED) and offset.
-        put_u32s(&mut b[..16], &[prot as u32, 7, 1, u32::from(shared)]);
-        b[16..24].copy_from_slice(&off.to_ne_bytes());
-        let share_mode: u32 = if shared { 4 } else { 2 }; // SM_TRUESHARED, SM_PRIVATE
-        b[60..64].copy_from_slice(&share_mode.to_ne_bytes());
-        b[80..88].copy_from_slice(&lo.to_ne_bytes());
-        b[88..96].copy_from_slice(&size.to_ne_bytes());
-        if !file.is_empty() {
-            // SAFETY: zero is a valid stat, which stat(2) fills.
-            let mut st: libc::stat = unsafe { core::mem::zeroed() };
-            if unsafe { libc::stat(host_path.as_ptr(), &mut st) } == 0 {
-                put_vinfo_stat(&mut b[96..96 + 136], &st);
-                b[232..236].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
-            }
-            guest_path_field(file, &mut b[248..]);
-        }
-        false
+        flavor != 23
+            || r.lo >= vm::kGuestHi
+            || std::ffi::CString::new(&*r.path).is_ok_and(|p| bsd_fs::volume_dev(&p) as u32 as u64 == arg)
     });
-    match (opened, found) {
-        (false, _) => Sys::fail(d::ESRCH_),
-        (_, false) => Sys::fail(d::EINVAL_),
-        _ => copy_out(buf, cap, if flavor == 31 { &b[..16 + 1024] } else { &b }),
+    let Some(region) = region else { return Sys::fail(d::ESRCH_) };
+    let Some(region) = region.filter(|r| r.lo < vm::kGuestHi) else { return Sys::fail(d::EINVAL_) };
+    let memobj::Region { lo, hi, offset: off, prot, shared, path } = &region;
+    let (lo, off, prot, shared, file) = (*lo, *off, *prot, *shared, &path[..]);
+    let Ok(host_path) = std::ffi::CString::new(file) else { return Sys::fail(d::EINVAL_) };
+    let size = hi - lo;
+    if flavor == 31 {
+        b[..8].copy_from_slice(&lo.to_ne_bytes());
+        b[8..16].copy_from_slice(&size.to_ne_bytes());
+        guest_path_field(file, &mut b[16..16 + 1024]);
+        return copy_out(buf, cap, &b[..16 + 1024]);
     }
+    // Protection, maximum protection, inheritance (copy), flags (PROC_REGION_SHARED) and offset.
+    put_u32s(&mut b[..16], &[prot as u32, 7, 1, u32::from(shared)]);
+    b[16..24].copy_from_slice(&off.to_ne_bytes());
+    let share_mode: u32 = if shared { 4 } else { 2 }; // SM_TRUESHARED, SM_PRIVATE
+    b[60..64].copy_from_slice(&share_mode.to_ne_bytes());
+    b[80..88].copy_from_slice(&lo.to_ne_bytes());
+    b[88..96].copy_from_slice(&size.to_ne_bytes());
+    if !file.is_empty() {
+        // SAFETY: zero is a valid stat, which stat(2) fills.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        if unsafe { libc::stat(host_path.as_ptr(), &mut st) } == 0 {
+            put_vinfo_stat(&mut b[96..96 + 136], &st);
+            b[232..236].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
+        }
+        guest_path_field(file, &mut b[248..]);
+    }
+    copy_out(buf, cap, &b)
 }
 
 /// struct vinfo_stat, the first 136 bytes of a vnode_info.

@@ -1494,20 +1494,11 @@ fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
 // Visit only the first accessible VMA at or above the requested address.
 // The host also maps the unused part of the guest reservation as PROT_NONE.
 fn next_region(want: u64, start: u64, end: u64) -> Option<(u64, u64, u64, c_int, bool)> {
-    let mut region = None;
-    if want < end {
-        memobj::visit_maps(want.max(start), |lo, hi, offset, prot, shared, _| {
-            if lo >= end {
-                return false;
-            }
-            if prot == libc::PROT_NONE {
-                return true;
-            }
-            region = Some((lo.max(start), hi, offset, prot, shared));
-            false
-        });
+    if want >= end {
+        return None;
     }
-    region
+    let region = memobj::guest_region(c"/proc/self/maps", want.max(start), |r| r.prot != libc::PROT_NONE)??;
+    (region.lo < end).then_some((region.lo.max(start), region.hi, region.offset, region.prot, region.shared))
 }
 
 /// The MIG_mach_vm_region case of serve().

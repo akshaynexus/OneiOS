@@ -1535,6 +1535,116 @@ where
     true
 }
 
+/// A mapping as the guest made it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Region {
+    pub lo: u64,
+    pub hi: u64,
+    pub offset: u64,
+    pub prot: c_int,
+    pub shared: bool,
+    /// The host's path, empty for anonymous memory.
+    pub path: Vec<u8>,
+}
+
+/// Where a mapping of a file that ends inside a 16 KiB page goes on: do_mmap puts zeroes after the host's last page of
+/// the file, so the host has up to three mappings for it.
+#[derive(PartialEq)]
+enum Grows {
+    Zeroes,
+    Rest,
+    No,
+}
+
+/// The first region that ends above `want` among the host mappings from `from` on.
+fn region_from(
+    maps: &CStr,
+    from: u64,
+    want: u64,
+    accept: &mut impl FnMut(&Region) -> bool,
+) -> Option<Option<(Region, bool)>> {
+    let mut current: Option<(Region, Grows, bool)> = None;
+    let mut found = None;
+    let mut first = true;
+    let opened = visit_maps_in(maps, from, |lo, hi, offset, prot, shared, path| {
+        let path = trim_spaces(path);
+        let path = if path.starts_with(b"/") { path } else { b"" };
+        let mut next = Region { lo, hi, offset, prot, shared, path: path.to_vec() };
+        let is_first = core::mem::take(&mut first);
+        if let Some((mut r, grows, r_first)) = current.take() {
+            let joins = !next.shared && next.lo == r.hi && next.prot == r.prot;
+            let end = vm::round_up(r.hi);
+            match grows {
+                Grows::Zeroes if joins && next.path.is_empty() && next.hi >= end => {
+                    r.hi = end;
+                    if next.hi == end {
+                        current = Some((r, Grows::Rest, r_first));
+                        return true;
+                    }
+                    next.lo = end; // the host joined the zeroes with the anonymous mapping after them
+                }
+                Grows::Rest
+                    if joins
+                        && next.path == r.path
+                        && next.hi & (vm::kPage - 1) == 0
+                        && next.offset == r.offset + (next.lo - r.lo) =>
+                {
+                    r.hi = next.hi;
+                    if r.hi > want {
+                        found = Some((r, r_first));
+                        return false;
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+            if r.hi > want {
+                found = Some((r, r_first));
+                return false;
+            }
+        }
+        if accept(&next) {
+            let split = !next.shared && !next.path.is_empty() && next.hi & (vm::kPage - 1) != 0;
+            if !split && next.hi > want {
+                found = Some((next, is_first));
+                return false;
+            }
+            current = Some((next, if split { Grows::Zeroes } else { Grows::No }, is_first));
+        }
+        true
+    });
+    if found.is_none() {
+        found = current.filter(|(r, ..)| r.hi > want).map(|(r, _, f)| (r, f));
+    }
+    opened.then_some(found)
+}
+
+/// The first mapping that ends above `want` and that `accept` takes, whole, as the guest made it. None: the maps file
+/// cannot be opened. `accept` sees the host's mappings.
+pub(crate) fn guest_region(maps: &CStr, want: u64, mut accept: impl FnMut(&Region) -> bool) -> Option<Option<Region>> {
+    let (region, first) = match region_from(maps, vm::round_down(want), want, &mut accept)? {
+        Some(found) => found,
+        None => return Some(None),
+    };
+    // What was seen first may be the zeroes after a file's end, or the rest of the file after those.
+    let past_end = region.path.is_empty() && region.lo & (vm::kPage - 1) != 0;
+    let rest = region.offset >= vm::kPage && !region.path.is_empty() && !is_shared_cache(&region.path);
+    if first && !region.shared && region.lo != 0 && (past_end || rest) {
+        let from = vm::round_down(region.lo - 1);
+        if let Some(Some((whole, _))) = region_from(maps, from, want, &mut accept) {
+            if whole.lo != region.lo && whole.hi >= region.hi || whole.lo > region.lo {
+                return Some(Some(whole));
+            }
+        }
+    }
+    Some(Some(region))
+}
+
+/// The shared cache's files are mapped in whole pages, and there are hundreds of their mappings to ask about.
+fn is_shared_cache(path: &[u8]) -> bool {
+    path.windows(b"/dyld_shared_cache".len()).any(|w| w == b"/dyld_shared_cache")
+}
+
 pub(crate) fn trim_spaces(mut p: &[u8]) -> &[u8] {
     while let [b' ', rest @ ..] = p {
         p = rest;
@@ -3712,6 +3822,57 @@ mod tests {
             overlap(COPY_STAGE_SIZE, 6);
         });
         assert!(!COPY_BUSY.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_file_mapping_with_zeroes_after_its_end_is_one_region() {
+        const K: u64 = vm::kPage;
+        // SAFETY: the test maps an address range of its own, whose ends are guest page boundaries.
+        unsafe {
+            let anon = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            let raw = libc::mmap(ptr::null_mut(), 8 * K as usize, 0, anon, -1, 0);
+            assert_ne!(raw, libc::MAP_FAILED);
+            let base = vm::round_up(raw as u64) + K;
+            let fd = libc::memfd_create(c"/tail".as_ptr(), 0);
+            let bytes = [0x5au8; 8192];
+            assert_eq!(libc::write(fd, bytes.as_ptr().cast(), bytes.len()), 8192);
+            let map = |at: u64, len: u64, prot: c_int, flags: c_int, fd: c_int, off: u64| {
+                let p = libc::mmap(at as *mut c_void, len as usize, prot, flags | libc::MAP_FIXED, fd, off as i64);
+                assert_eq!(p as u64, at);
+            };
+            if vm::host_page() >= K {
+                return;
+            }
+            // Three pages of an 8 KiB file, as do_mmap lays them out.
+            map(base, 3 * K, PROT_READ, libc::MAP_PRIVATE, fd, 0);
+            let (lo, hi) = vm::private_file_tail(8192, 3 * K, vm::host_page()).unwrap();
+            assert_eq!((lo, hi), (0x2000, K));
+            map(base + lo, hi - lo, PROT_READ, anon, -1, 0);
+            assert_eq!(*((base + 8191) as *const u8), 0x5a);
+            assert_eq!(*((base + 8192) as *const u8), 0);
+            assert_eq!(*((base + K - 1) as *const u8), 0);
+            let at = |want: u64| {
+                let r = guest_region(c"/proc/self/maps", want, |r| r.prot != 0).unwrap().unwrap();
+                (r.lo - base, r.hi - base, r.offset, r.path.is_empty())
+            };
+            // Wherever one asks: before it, in the file, in the zeroes, in the pages after the file's end.
+            for want in [base - 1, base, base + 8192, base + K, base + 2 * K + 5] {
+                assert_eq!(at(want), (0, 3 * K, 0, false), "{:#x}", want - base);
+            }
+            // An anonymous mapping right after the zeroes, which the host joins with them, stays apart.
+            map(base + K, K, PROT_READ, anon, -1, 0);
+            map(base + 2 * K, K, 0, anon, -1, 0);
+            for want in [base, base + 8192] {
+                assert_eq!(at(want), (0, K, 0, false));
+            }
+            for want in [base + K, base + K + 9] {
+                assert_eq!(at(want).0, K);
+                assert_eq!(at(want).1, 2 * K);
+                assert!(at(want).3);
+            }
+            libc::close(fd);
+            libc::munmap(raw, 8 * K as usize);
+        }
     }
 
     #[test]
