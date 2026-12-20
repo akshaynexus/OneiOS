@@ -34,6 +34,7 @@ mod codec;
 mod codesign;
 mod commpage;
 mod darwin;
+mod exec_target;
 mod features;
 mod fsevents;
 mod gen;

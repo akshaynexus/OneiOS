@@ -9,6 +9,7 @@ use core::ptr::{self, addr_of, addr_of_mut, null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
 use crate::darwin as d;
+use crate::exec_target::{self, Target};
 use crate::global::{cbuf, copy_cstr, find, Global};
 use crate::log::{kLogFd, log_on, log_program, Log};
 use crate::signals::{
@@ -18,6 +19,9 @@ use crate::signals::{
 };
 use crate::sys::{errno, set_errno};
 use crate::trap::{Ctx, Sys};
+use std::ffi::CString;
+use std::sync::OnceLock;
+
 use crate::{
     battery, commpage, gpu, hostlink, identity, iokit, iosurface, ipc, kevent, loader, mig, path, shm, threads, torch,
     trap, vm,
@@ -2010,18 +2014,80 @@ pub fn poll_children() -> bool {
 }
 
 // Return the same executable path that was checked, for process metadata and the loader.
-fn checked_exec_path(requested: &CStr) -> Result<&CStr, c_int> {
-    let mut hpath = [0u8; path::kMax];
+/// `base`: the directory a relative path starts from, where it is not this process's.
+fn exec_target(requested: &CStr, base: Option<&CStr>) -> Result<Target, c_int> {
     let effective_gpath = crate::gnss::gpsd_exec_override(requested).unwrap_or(requested);
-    let e = path::resolve(effective_gpath, true, &mut hpath, None, None);
-    if e != 0 {
-        return Err(e);
+    exec_target::find(effective_gpath, base, script_fallbacks())
+}
+
+/// Whether a script's `/bin/sh` may be the jailbreak's: read once, from the first process's root.
+fn script_fallbacks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::path::Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
+        crate::jailbreak::JailbreakGates::resolve_current(root).jailbreak_enabled
+    })
+}
+
+/// The directory posix_spawn's CHDIR actions lead to, in the guest's terms: the child looks for a relative program
+/// there. None without one, or an action's errno.
+///
+/// # Safety
+/// `fa` is null or the guest's _posix_spawn_file_actions.
+unsafe fn spawn_cwd(fa: u64) -> Result<Option<CString>, c_int> {
+    let mut cwd: Option<CString> = None;
+    if fa == 0 {
+        return Ok(cwd);
     }
-    // SAFETY: hpath is NUL-terminated by path::resolve.
-    if unsafe { libc::access(hpath.as_ptr().cast(), libc::X_OK) } != 0 {
-        return Err(d::err(errno()));
+    // SAFETY: the caller's: a count at +4, then actions of 1040 bytes each from +8.
+    let count = unsafe { ptr::read_unaligned((fa + 4) as *const c_int) }.clamp(0, 256) as usize;
+    for i in 0..count {
+        // SAFETY: as above; a CHDIR action (5) has its path at +8.
+        let dir = unsafe {
+            let act = (fa as *const u8).add(8 + i * 1040);
+            if ptr::read_unaligned(act.cast::<c_int>()) != 5 {
+                continue;
+            }
+            CStr::from_ptr(act.add(8).cast())
+        };
+        let (mut host, mut guest) = ([0u8; path::kMax], [0u8; path::kMax]);
+        let e = path::resolve(dir, true, &mut host, Some(&mut guest), cwd.as_deref());
+        if e != 0 {
+            return Err(e);
+        }
+        // SAFETY: path::resolve terminated the host path; access reads it.
+        if unsafe { libc::access(host.as_ptr().cast(), libc::X_OK) } != 0 {
+            return Err(d::err(errno()));
+        }
+        cwd = Some(cbuf(&guest).to_owned());
     }
-    Ok(effective_gpath)
+    Ok(cwd)
+}
+
+/// A script's arguments: the interpreter's line and the script's path, then the caller's after its first.
+///
+/// # Safety
+/// `argv` is copy_strings's, and is the result's from here on.
+unsafe fn script_argv(argv: *mut *mut c_char, target: &Target) -> *mut *mut c_char {
+    if target.script_args.is_empty() {
+        return argv;
+    }
+    // SAFETY: the caller's array of strings, which ends with a null.
+    unsafe {
+        let n = (0..).take_while(|&i| !(*argv.add(i)).is_null()).count();
+        let first = target.script_args.len();
+        let out = libc::calloc(first + n + 1, core::mem::size_of::<*mut c_char>()).cast::<*mut c_char>();
+        for (i, word) in target.script_args.iter().enumerate() {
+            *out.add(i) = libc::strdup(word.as_ptr());
+        }
+        if n > 0 {
+            libc::free((*argv).cast());
+            ptr::copy_nonoverlapping(argv.add(1), out.add(first), n - 1);
+        }
+        libc::free(argv.cast());
+        out
+    }
 }
 
 /// posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
@@ -2029,10 +2095,16 @@ fn checked_exec_path(requested: &CStr) -> Result<&CStr, c_int> {
 pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     // SAFETY: guest passed a NUL-terminated path string in a[1].
     let requested = unsafe { CStr::from_ptr(a[1] as *const c_char) };
-    let effective_gpath = match checked_exec_path(requested) {
-        Ok(path) => path,
+    // SAFETY: a[2] is null or the guest's _posix_spawn_args_desc, with its file actions at +24.
+    let cwd = match unsafe { spawn_cwd(if a[2] != 0 { *(a[2] as *const u64).add(3) } else { 0 }) } {
+        Ok(cwd) => cwd,
         Err(e) => return Sys::fail(e),
     };
+    let target = match exec_target(requested, cwd.as_deref()) {
+        Ok(target) => target,
+        Err(e) => return Sys::fail(e),
+    };
+    let effective_gpath = target.path.as_c_str();
     let gpath = effective_gpath.as_ptr();
     let mut flags: i16 = 0;
     let mut fa: u64 = 0;
@@ -2166,7 +2238,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
 
     // SAFETY: a[3] and a[4] are guest argv/envp arrays.
-    let argv = unsafe { copy_strings(a[3], &[]) };
+    let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let insert = service_dylib(effective_gpath);
@@ -2648,14 +2720,15 @@ pub fn fork() -> Sys {
 pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     // SAFETY: guest passed a NUL-terminated path string in a[0].
     let requested = unsafe { CStr::from_ptr(a[0] as *const c_char) };
-    let effective_gpath = match checked_exec_path(requested) {
-        Ok(path) => path,
+    let target = match exec_target(requested, None) {
+        Ok(target) => target,
         Err(e) => return Sys::fail(e),
     };
+    let effective_gpath = target.path.as_c_str();
     let mut path_copy = [0u8; 1024];
     copy_cstr(&mut path_copy, effective_gpath.to_bytes());
     // SAFETY: a[1] and a[2] are guest argv/envp arrays.
-    let argv = unsafe { copy_strings(a[1], &[]) };
+    let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let insert = service_dylib(effective_gpath);
@@ -4012,7 +4085,7 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4209,7 +4282,7 @@ mod tests {
 
     // set_root changes process-wide state. Keep each fixture that replaces it
     // in a fresh process so it cannot invalidate the path tests' shared root.
-    fn isolated_guest_root(name: &str) -> bool {
+    pub(crate) fn isolated_guest_root(name: &str) -> bool {
         const CHILD: &str = "IKERNEL_TEST_GUEST_ROOT";
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return true;
@@ -4222,6 +4295,52 @@ mod tests {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         false
+    }
+
+    #[test]
+    fn a_script_goes_between_its_interpreter_and_the_callers_arguments() {
+        let words = |argv: &[&CStr], script: &[&CStr]| {
+            let target =
+                Target { path: c"/bin/sh".to_owned(), script_args: script.iter().map(|&w| w.to_owned()).collect() };
+            let mut guest: Vec<u64> = argv.iter().map(|w| w.as_ptr() as u64).collect();
+            guest.push(0);
+            // SAFETY: an array of live strings, ended by a null; what comes back is freed once.
+            unsafe {
+                let out = script_argv(copy_strings(guest.as_ptr() as u64, &[]), &target);
+                let all = (0..).map(|i| *out.add(i)).take_while(|s| !s.is_null());
+                let all: Vec<String> = all.map(|s| CStr::from_ptr(s).to_str().unwrap().to_owned()).collect();
+                free_strings(out);
+                all.join(" ")
+            }
+        };
+        assert_eq!(words(&[c"run", c"1"], &[]), "run 1");
+        assert_eq!(words(&[c"run", c"1", c"2"], &[c"/bin/sh", c"-e", c"/w/run"]), "/bin/sh -e /w/run 1 2");
+        assert_eq!(words(&[], &[c"/bin/sh", c"/w/run"]), "/bin/sh /w/run");
+    }
+
+    #[test]
+    fn a_relative_program_is_looked_for_where_the_actions_lead() {
+        if !isolated_guest_root("proc::tests::a_relative_program_is_looked_for_where_the_actions_lead") {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ikernel-spawn-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        path::set_root(&CString::new(root.to_str().unwrap()).unwrap());
+        let actions = |dirs: &[(c_int, &[u8])]| {
+            let mut fa = vec![0u8; 8 + dirs.len() * 1040];
+            fa[4..8].copy_from_slice(&(dirs.len() as c_int).to_ne_bytes());
+            for (i, (ty, dir)) in dirs.iter().enumerate() {
+                let act = &mut fa[8 + i * 1040..];
+                act[..4].copy_from_slice(&ty.to_ne_bytes());
+                act[8..8 + dir.len()].copy_from_slice(dir);
+            }
+            // SAFETY: the array has the layout spawn_cwd reads.
+            unsafe { spawn_cwd(fa.as_ptr() as u64) }
+        };
+        assert_eq!(actions(&[(1, b"/gone")]), Ok(None), "no CHDIR");
+        assert_eq!(actions(&[(5, b"/a"), (2, b""), (5, b"b")]), Ok(Some(c"/a/b".to_owned())));
+        assert_eq!(actions(&[(5, b"/a"), (5, b"gone")]), Err(d::ENOENT_));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4250,11 +4369,12 @@ mod tests {
             fs::write(executable, []).unwrap();
             fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath));
+        let checked_exec_path = |path: &CStr| exec_target(path, None).map(|t| t.path);
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
         let _listener = UnixListener::bind(&sock).unwrap();
-        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath));
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
         fs::remove_file(stock).unwrap();
-        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath));
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
         fs::set_permissions(bridge, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(checked_exec_path(kGpsdPath), Err(d::ENOENT_));
         fs::remove_dir_all(base).unwrap();
