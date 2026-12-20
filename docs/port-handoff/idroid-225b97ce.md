@@ -34,6 +34,14 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
   all (the older [#2207](https://github.com/tiann/iDroid/commit/2c58fbd)), and `posix_spawn` looks for a relative
   program in the directory its CHDIR actions lead to. The file is read in place; only a process that has taken a
   record lock reads it on a thread with its own file table, so upstream's helper process per spawn is not needed.
+* [#3605](https://github.com/tiann/iDroid/commit/352a571), with the stubs of its earlier
+  [#3393](https://github.com/tiann/iDroid/commit/31332a6), which were missing here: the shared cache's reads of the
+  thread pointer no longer depend on x18 (`loader/tsd.rs`). `oneios-fwprep` writes an index of them beside the cache
+  (`idroid-tsd-ADDRESS`); without one (a root installed before) libSystem and the Objective-C runtime are searched.
+  Patched pages are private mappings of a memory file, so a fork copies few page tables, and `proc_info` still names
+  the cache's file. Differences: pages up to 128 KiB apart share a mapping, not 384 KiB (on the first subcache of iOS
+  27.3: 8.6 MB of copies instead of 16), and a group with no free range in a branch's reach is split instead of left
+  out. Switch: `tsd-reads`.
 
 ### Refusals and limits
 

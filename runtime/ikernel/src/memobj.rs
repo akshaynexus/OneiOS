@@ -1642,7 +1642,7 @@ pub(crate) fn guest_region(maps: &CStr, want: u64, mut accept: impl FnMut(&Regio
 
 /// The shared cache's files are mapped in whole pages, and there are hundreds of their mappings to ask about.
 fn is_shared_cache(path: &[u8]) -> bool {
-    path.windows(b"/dyld_shared_cache".len()).any(|w| w == b"/dyld_shared_cache")
+    path.windows(b"/dyld_shared_cache".len()).any(|w| w == b"/dyld_shared_cache") || crate::loader::tsd::is_run(path)
 }
 
 pub(crate) fn trim_spaces(mut p: &[u8]) -> &[u8] {
@@ -1946,7 +1946,7 @@ fn zero_refusal(addr: u64, prot: c_int, shared: bool, path: &[u8]) -> c_int {
     // What is a file on the host only: shared anonymous memory, memory mapped twice, surfaces,
     // shared memory objects and memory entries (a copy too, once it is written to).
     if path.starts_with(b"/dev/")
-        || path.starts_with(b"/memfd:")
+        || (path.starts_with(b"/memfd:") && !crate::loader::tsd::is_run(path))
         || path.starts_with(b"/dmabuf")
         || find(path, b"/.ikernel-shm/").is_some()
     {

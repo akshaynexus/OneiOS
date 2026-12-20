@@ -15,6 +15,7 @@ use crate::{darwin, gpu, identity, macho, pacga, path, trap, vm};
 
 pub(crate) mod preflight;
 pub(crate) mod radio;
+pub(crate) mod tsd;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -111,7 +112,7 @@ impl CacheMapping {
 // 27) are remapped fresh per process.
 const kMaxWrFiles: usize = 64;
 const kMaxWrMaps: usize = 256;
-const kMaxRoRanges: usize = 256;
+const kMaxRoRanges: usize = 512;
 
 #[derive(Clone, Copy)]
 struct WrMap {
@@ -304,6 +305,15 @@ fn map_cache_file(host_path: &CStr, first: bool) {
             fatal!("map %s @%#llx: %s", host_path.as_ptr(), cm.addr as c_ulonglong, errstr());
         }
         vm::mark(cm.addr, cm.size, true);
+        if (cm.init_prot & 6) == 4 {
+            tsd::add_map(tsd::ExecMap {
+                lo: cm.addr,
+                hi: cm.addr + cm.size,
+                file_off: cm.file_off,
+                uuid: hdr[0x58..0x68].try_into().unwrap(),
+                path: host_path.to_owned(),
+            });
+        }
         // SAFETY: single-threaded cache setup updates process-wide cache globals.
         unsafe {
             let cache = &mut *g_cache.get();
@@ -1082,6 +1092,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         *g_cache_overflow.get() = false;
         copy_cstr(&mut *g_cache_dir.get(), guest_dir.to_bytes());
     }
+    tsd::forget_maps();
     let Some(dir) = CacheDir::resolve(guest_dir) else {
         fatal!("cache dir %s", guest_dir.as_ptr());
     };
@@ -1137,6 +1148,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     let images = cache_images();
     patch_shared_cache_fast_svc(&images);
     patch_shared_cache_pacga(&images);
+    tsd::patch_shared_cache(&images);
     make_dynamic_region(guest_dir);
     // SAFETY: single-threaded cache finalization sorts and merges RO ranges.
     let (cache, nro, nwr_maps, nwr_files) = unsafe {

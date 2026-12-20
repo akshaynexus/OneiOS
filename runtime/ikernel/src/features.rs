@@ -29,6 +29,8 @@ pub enum Feature {
     SoftPacga = 6,
     /// The faster cores for SpringBoard's main thread from a touch to the compositor's next frame (iDroid #3668).
     HomeCores = 7,
+    /// The shared cache's reads of the thread pointer do not take it from x18, which some callers use (iDroid #3605).
+    TsdReads = 8,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -40,6 +42,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::CompassMotion, "compass-motion"),
     (Feature::SoftPacga, "soft-pacga"),
     (Feature::HomeCores, "home-cores"),
+    (Feature::TsdReads, "tsd-reads"),
 ];
 
 const READ: u32 = 1 << 31;

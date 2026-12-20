@@ -130,7 +130,10 @@ fn region_path(pid: i32, flavor: c_int, arg: u64, buf: u64, cap: u64) -> Sys {
     let Some(region) = region else { return Sys::fail(d::ESRCH_) };
     let Some(region) = region.filter(|r| r.lo < vm::kGuestHi) else { return Sys::fail(d::EINVAL_) };
     let memobj::Region { lo, hi, offset: off, prot, shared, path } = &region;
-    let (lo, off, prot, shared, file) = (*lo, *off, *prot, *shared, &path[..]);
+    // Pages of the cache with a patched read of the thread pointer are from a memory file: named as the cache's.
+    let (file, off) =
+        crate::loader::tsd::region_source(path, *lo, *hi).map_or((&path[..], *off), |(p, o)| (p.to_bytes(), o));
+    let (lo, prot, shared) = (*lo, *prot, *shared);
     let Ok(host_path) = std::ffi::CString::new(file) else { return Sys::fail(d::EINVAL_) };
     let size = hi - lo;
     if flavor == 31 {

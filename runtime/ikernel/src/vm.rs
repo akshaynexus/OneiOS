@@ -109,7 +109,7 @@ static g_lock: AtomicBool = AtomicBool::new(false);
 static g_alloc_cur: AtomicU64 = AtomicU64::new(0); // next-fit page cursor for kAllocHint
 static g_heap_cur: AtomicU64 = AtomicU64::new(0); // next-fit page cursor for kHeapRangeLo
 
-const kMaxRoRanges: usize = 256;
+const kMaxRoRanges: usize = 512;
 static g_ro_ranges: Global<[Range; kMaxRoRanges]> = Global::new([Range { lo: 0, hi: 0 }; kMaxRoRanges]);
 static g_nro_ranges: Global<usize> = Global::new(0);
 static g_ro_lo: AtomicU64 = AtomicU64::new(0);
