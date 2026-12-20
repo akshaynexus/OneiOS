@@ -150,12 +150,6 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 * Log lines only: [#3622](https://github.com/tiann/iDroid/commit/d3e4e6f) and [#3624](https://github.com/tiann/iDroid/commit/b4b3ea2).
 * Faster cores before the first swap [#3668](https://github.com/tiann/iDroid/commit/def9b77): an upstream experiment, off by default.
 * Wi-Fi switch [#3550](https://github.com/tiann/iDroid/commit/c5dd7fe): our `wifi.rs` has another design. The two were not compared in depth.
-* [#3081](https://github.com/tiann/iDroid/commit/f4af617), [#3623](https://github.com/tiann/iDroid/commit/48a73ff):
-  both choose which 32 threads get a place in Android's performance hint session. That service is part of
-  system_server, which the switch stops for every iOS session, so no session can be made (`frame_hint.rs` finds the
-  service missing, and `--no-frame-hint` skips the question). Our placement (`boost_tid` in the GPU host, the
-  interface tiers of `proc.rs`) raises each window, submission, completion, ring, `-ui` queue and lane thread and
-  SpringBoard by itself, without a limit to rank for, and leaves the `-bg` queues and lanes alone.
 
 ## Not ported
 

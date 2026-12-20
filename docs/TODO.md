@@ -43,12 +43,16 @@ cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-fwprep
 
 ### In progress
 
-Nothing.
+The frame hint over the vendor's power HAL (#3081, #3623).
 
 ### Left
 
-- [ ] [#3605](https://github.com/tiann/iDroid/commit/352a571) the TPIDRRO_EL0 reads of the shared cache are tracked as
-  they were. Ours: `loader.rs`, `bsd_proc.rs`, and `cache.rs` in `oneios-fwprep`.
+- [ ] [#3081](https://github.com/tiann/iDroid/commit/f4af617) and
+  [#3623](https://github.com/tiann/iDroid/commit/48a73ff) the frame hint and its ranking of the threads (the owner:
+  port both). `system_server`, which has Android's hint service, is stopped in a session, so talk to the vendor's
+  power HAL itself (`android.hardware.power.IPower/default`, version 2 and later) with `runtime/bridges/hal`. Ours:
+  `frame_hint.rs` in the GPU host, `run.rs` in xnuhost. At most 32 live threads of ours, no `setMode` or `setBoost`,
+  the session closed on the way back, the caps as they are.
 - [ ] [#3638](https://github.com/tiann/iDroid/commit/afb60f0) descriptor counts and TCP endpoints in `proc_info`.
   Ours: `bsd_net.rs`, `bsd_proc.rs`.
 - [ ] [#3380](https://github.com/tiann/iDroid/commit/3134c5b) Night Shift and True Tone: the iKernel and host parts
@@ -96,12 +100,7 @@ Nothing.
 
 ### Left out, with the reason
 
-- [#3081](https://github.com/tiann/iDroid/commit/f4af617), [#3623](https://github.com/tiann/iDroid/commit/48a73ff):
-  both choose which 32 threads get a place in Android's performance hint session. That service is part of
-  system_server, which the switch stops for every iOS session, so no session can be made (`frame_hint.rs` finds the
-  service missing, and `--no-frame-hint` skips the question). Our placement (`boost_tid` in the GPU host, the
-  interface tiers of `proc.rs`) raises each window, submission, completion, ring, `-ui` queue and lane thread and
-  SpringBoard by itself, without a limit to rank for, and leaves the `-bg` queues and lanes alone.
+Nothing yet.
 
 ### Done
 
@@ -156,6 +155,7 @@ ours had the first and third, the pin and the GPU patches brought the others.
 - [x] `29589198` System V semaphore sets (iDroid #3635)
 - [x] `4f3738e6` zeroes after the end of a mapped file, to the end of its page (iDroid #3224)
 - [x] `bb9ff7bd` a Mach watch stays with its port, not with the name (iDroid #3113)
+- [x] `bca54ac0` the shared cache's thread pointer reads do not go through x18 (iDroid #3605, #3393)
 
 ## After 0.1.100: open work (2026-12-19)
 
