@@ -237,7 +237,9 @@ pub fn create_host_thread(
             }
         }
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+        let placement = crate::home_cores::before_clone();
         let r = libc::pthread_create(t, attr, main, arg);
+        drop(placement);
         libc::pthread_sigmask(libc::SIG_SETMASK, &old, null_mut());
         r
     }

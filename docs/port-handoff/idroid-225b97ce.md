@@ -106,6 +106,10 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
   sets on itself; a worker's next request starts from its own QoS again
   [#3177](https://github.com/tiann/iDroid/commit/c2b948e). Fitted into our program tiers: the compositor stays at
   `nice -8`, realtime is `-6` elsewhere, a poster extension stays behind the screen. Switch: `qos-policy`.
+* SpringBoard's main thread runs on the faster clusters from a touch to the compositor's next frame, 80 ms at most
+  [#3668](https://github.com/tiann/iDroid/commit/def9b77). Upstream keeps it off behind `--home-cores`, measured on
+  one tablet. Ours is on, and the thread gets its first affinity back, so a cpuset that the thermal code narrows
+  during a touch does not stay with it. Switch: `home-cores`.
 
 ## Already in ours
 

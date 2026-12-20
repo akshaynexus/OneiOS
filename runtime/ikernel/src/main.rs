@@ -41,6 +41,7 @@ mod gen;
 mod global;
 mod gnss;
 mod gpu;
+mod home_cores;
 mod hostlink;
 mod identity;
 mod iokit;
@@ -429,6 +430,7 @@ mod main_cpp {
             crate::commpage::init_session();
             crate::features::init();
             shm::init();
+            crate::home_cores::init();
             iokit::init_panel_power();
             battery::init(); // before the first fork: every guest process reads the same report
             crate::baseband::init();

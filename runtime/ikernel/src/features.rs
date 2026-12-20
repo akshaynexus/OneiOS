@@ -27,6 +27,8 @@ pub enum Feature {
     /// Where the phone's cores lack PACGA or disagree on it, the shared cache's is computed by stubs (iDroid #3441,
     /// #3768). Nothing changes on other phones.
     SoftPacga = 6,
+    /// The faster cores for SpringBoard's main thread from a touch to the compositor's next frame (iDroid #3668).
+    HomeCores = 7,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -37,6 +39,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::QosPolicy, "qos-policy"),
     (Feature::CompassMotion, "compass-motion"),
     (Feature::SoftPacga, "soft-pacga"),
+    (Feature::HomeCores, "home-cores"),
 ];
 
 const READ: u32 = 1 << 31;

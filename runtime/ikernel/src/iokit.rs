@@ -5015,6 +5015,11 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
     if (phase == 0) == f.down {
         return; // a second down, or a move or up with no contact
     }
+    match (finger, phase) {
+        (0, 0) => crate::home_cores::begin(),
+        (0, 2..) => crate::home_cores::end(),
+        _ => {}
+    }
     f.x = x.clamp(0.0, 1.0);
     f.y = y.clamp(0.0, 1.0);
     f.down = phase < 2;
@@ -7738,6 +7743,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     oscal[0] = u64::from(unsafe { &**g_panel_on.get() }.load(Ordering::Acquire));
                 } else if selector == 4 && scalar_out >= 1 {
                     // SwapBegin -> swap id
+                    crate::home_cores::end();
                     pace_swap_begin(swaps_lock(), swap_taken(), hostlink::g_refresh_hz.load(Ordering::Relaxed));
                     oscal[0] = g_swap_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
                 } else if selector == 5 && inband.len() >= 0xac {

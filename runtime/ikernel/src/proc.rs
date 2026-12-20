@@ -190,7 +190,9 @@ fn fork_guest() -> libc::pid_t {
     hostlink::torch_before_fork();
     trap::necp_before_fork();
     let gpu_pool = gpu::before_fork();
+    let placement = crate::home_cores::before_clone();
     let (child, saved_errno) = aio.fork();
+    drop(placement);
     gpu::after_fork(gpu_pool, child == 0);
     if child == 0 {
         // A sibling may have started exit between fork preparation and the
@@ -1501,6 +1503,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     if de != 0 {
         fatal!("cannot load dyld: errno %d", de);
     }
+    crate::home_cores::on_exec(path_cstr.to_bytes());
 
     // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
     loop {
