@@ -637,16 +637,67 @@ mod tests {
         assert!(is_hidden_fd(1, 1, 7, 7));
         assert!(!is_hidden_fd(1, 2, 7, -1));
 
-        // SAFETY: self pid and temporary pipe closed before return.
+        // Fork a quiet child so concurrent test threads opening/closing fds in this
+        // process cannot race with the before/after /proc/<pid>/fd snapshot.
+        // SAFETY: pipes + fork/waitpid with immediate _exit(0) in the child.
         unsafe {
-            let hp = libc::getpid();
-            let before = visible_fd_count_for_host_pid(1, 1, hp);
-            let mut fds = [-1 as c_int; 2];
-            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
-            let after = visible_fd_count_for_host_pid(1, 1, hp);
-            assert!(after >= before + 2, "expected visible fd count to increase (before={before}, after={after})");
-            libc::close(fds[0]);
-            libc::close(fds[1]);
+            let mut ready = [-1 as c_int; 2];
+            let mut go = [-1 as c_int; 2];
+            let mut opened = [-1 as c_int; 2];
+            let mut done = [-1 as c_int; 2];
+            assert_eq!(libc::pipe(ready.as_mut_ptr()), 0);
+            assert_eq!(libc::pipe(go.as_mut_ptr()), 0);
+            assert_eq!(libc::pipe(opened.as_mut_ptr()), 0);
+            assert_eq!(libc::pipe(done.as_mut_ptr()), 0);
+
+            let child = libc::fork();
+            assert!(child >= 0, "fork failed");
+            if child == 0 {
+                libc::close(ready[0]);
+                libc::close(go[1]);
+                libc::close(opened[0]);
+                libc::close(done[1]);
+                let mut b = 1u8;
+                let _ = libc::write(ready[1], (&raw const b).cast(), 1);
+                let _ = libc::read(go[0], (&raw mut b).cast(), 1);
+                let mut extra = [-1 as c_int; 2];
+                let ok = libc::pipe(extra.as_mut_ptr()) == 0;
+                let msg = u8::from(ok);
+                let _ = libc::write(opened[1], (&raw const msg).cast(), 1);
+                let _ = libc::read(done[0], (&raw mut b).cast(), 1);
+                if ok {
+                    libc::close(extra[0]);
+                    libc::close(extra[1]);
+                }
+                libc::_exit(0);
+            }
+
+            libc::close(ready[1]);
+            libc::close(go[0]);
+            libc::close(opened[1]);
+            libc::close(done[0]);
+
+            let mut b = 0u8;
+            assert_eq!(libc::read(ready[0], (&raw mut b).cast(), 1), 1);
+            let before = visible_fd_count_for_host_pid(2, 1, child);
+            assert_eq!(libc::write(go[1], (&raw const b).cast(), 1), 1);
+            assert_eq!(libc::read(opened[0], (&raw mut b).cast(), 1), 1);
+            assert_eq!(b, 1, "child pipe failed");
+            let after = visible_fd_count_for_host_pid(2, 1, child);
+            let _ = libc::write(done[1], (&raw const b).cast(), 1);
+
+            let mut status = 0 as c_int;
+            assert_eq!(libc::waitpid(child, &mut status, 0), child);
+            libc::close(ready[0]);
+            libc::close(go[1]);
+            libc::close(opened[0]);
+            libc::close(done[1]);
+
+            assert_eq!(
+                after,
+                before + 2,
+                "expected child visible fd count to increase by 2 (before={before}, after={after})"
+            );
         }
     }
 
