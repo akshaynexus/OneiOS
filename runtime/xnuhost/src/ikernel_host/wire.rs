@@ -6,7 +6,7 @@
 //!
 //! | Link | Transport | Server -> client | Client -> server |
 //! |---|---|---|---|
-//! | panel | TCP 127.0.0.1:port | 16-byte 'IDFB' (+ RGBA), 'IDPW', 'IDSR' | 20-byte 'IDTC', 'IDTM', 'IDKY', 'IDCR', 'IDSN', 'IDNP'; 48-byte 'IDDM'; 80-byte 'IDCM' |
+//! | panel | TCP 127.0.0.1:port | 16-byte 'IDFB' (+ RGBA), 'IDPW', 'IDSR', 'IDCX' (+ 36 B f32x9) | 20-byte 'IDTC', 'IDTM', 'IDKY', 'IDCR', 'IDSN', 'IDNP', 'IDCO'; 48-byte 'IDDM'; 80-byte 'IDCM' |
 //! | audio | TCP port + 1 | 16-byte 'IDAU', then interleaved PCM | nothing |
 //! | battery | Unix stream (--battery-socket) | nothing | 40-byte 'IDBT' |
 //! | torch | Unix stream (--torch-socket) | 12-byte 'IDTR' | 16-byte 'IDTS' |
@@ -22,6 +22,7 @@ pub const fn tag(t: &[u8; 4]) -> u32 {
 pub const IDFB: u32 = tag(b"IDFB");
 pub const IDPW: u32 = tag(b"IDPW");
 pub const IDSR: u32 = tag(b"IDSR");
+pub const IDCX: u32 = tag(b"IDCX");
 pub const IDTC: u32 = tag(b"IDTC");
 pub const IDTM: u32 = tag(b"IDTM");
 pub const IDKY: u32 = tag(b"IDKY");
@@ -30,6 +31,7 @@ pub const IDSN: u32 = tag(b"IDSN");
 pub const IDDM: u32 = tag(b"IDDM");
 pub const IDCM: u32 = tag(b"IDCM");
 pub const IDNP: u32 = tag(b"IDNP");
+pub const IDCO: u32 = tag(b"IDCO");
 pub const IDAU: u32 = tag(b"IDAU");
 pub const IDBT: u32 = tag(b"IDBT");
 pub const IDTS: u32 = tag(b"IDTS");
@@ -49,7 +51,7 @@ pub enum Phase {
     Cancel = 3,
 }
 
-/// The motion sensors' numbers in 'IDSR' and 'IDSN'.
+/// The motion and ambient-light sensors' numbers in 'IDSR' and 'IDSN'.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Sensor {
@@ -58,17 +60,20 @@ pub enum Sensor {
     Magnetometer = 3,
     DeviceMotion = 4,
     Orientation = 5,
-    /// The compass's device motion. 6 is upstream's ambient light, which has its own link here.
+    /// Ambient light sensor (CIE XYZ with Y in lux).
+    AmbientLight = 6,
+    /// The compass's device motion.
     CompassMotion = 7,
 }
 
 impl Sensor {
-    pub const ALL: [Sensor; 6] = [
+    pub const ALL: [Sensor; 7] = [
         Sensor::Accelerometer,
         Sensor::Gyro,
         Sensor::Magnetometer,
         Sensor::DeviceMotion,
         Sensor::Orientation,
+        Sensor::AmbientLight,
         Sensor::CompassMotion,
     ];
     /// The length of a table by [`Sensor::index`].
@@ -139,6 +144,8 @@ pub enum PanelMsg {
     Power { on: bool, refresh_hz: u32 },
     /// How often iOS wants a sensor's samples: microseconds between them, 0 off.
     SensorRate { sensor: Sensor, interval_us: u32 },
+    /// Display 3x3 linear-RGB colour matrix (Night Shift / True Tone): 36 bytes (9 little-endian f32) follow.
+    ColorMatrix { seq: u32 },
 }
 
 impl PanelMsg {
@@ -156,14 +163,16 @@ impl PanelMsg {
                 Some(sensor) => Ok(PanelMsg::SensorRate { sensor, interval_us: b }),
                 None => Err(WireError::BadValue),
             },
+            IDCX => Ok(PanelMsg::ColorMatrix { seq: a }),
             other => Err(WireError::UnknownTag(other)),
         }
     }
 
-    /// The bytes of pixels that follow this header.
+    /// The bytes of payload that follow this header.
     pub fn payload_len(&self) -> usize {
         match *self {
             PanelMsg::Frame { width, height, .. } => width as usize * height as usize * 4,
+            PanelMsg::ColorMatrix { .. } => 36,
             _ => 0,
         }
     }
@@ -174,6 +183,7 @@ impl PanelMsg {
             PanelMsg::Frame { width, height, seq } => (IDFB, width, height, seq),
             PanelMsg::Power { on, refresh_hz } => (IDPW, u32::from(on), refresh_hz, 0),
             PanelMsg::SensorRate { sensor, interval_us } => (IDSR, sensor as u32, interval_us, 0),
+            PanelMsg::ColorMatrix { seq } => (IDCX, seq, 0, 0),
         };
         put(&mut o, 0, t);
         put(&mut o, 1, a);
@@ -181,6 +191,24 @@ impl PanelMsg {
         put(&mut o, 3, c);
         o
     }
+}
+
+/// Decodes the 36-byte payload of [`PanelMsg::ColorMatrix`] into nine row-major linear-RGB f32 coefficients.
+pub fn decode_color_matrix(payload: &[u8; 36]) -> [f32; 9] {
+    let mut m = [0.0f32; 9];
+    for (i, slot) in m.iter_mut().enumerate() {
+        *slot = f32::from_bits(word(payload, i));
+    }
+    m
+}
+
+/// Encodes nine row-major linear-RGB f32 coefficients into the 36-byte payload of [`PanelMsg::ColorMatrix`].
+pub fn encode_color_matrix(m: &[f32; 9]) -> [u8; 36] {
+    let mut o = [0u8; 36];
+    for (i, v) in m.iter().enumerate() {
+        put(&mut o, i, v.to_bits());
+    }
+    o
 }
 
 // ---- the panel link: client to server ---------------------------------------------------------------------------
@@ -222,6 +250,11 @@ pub fn sensor(s: Sensor, xyz: [f32; 3]) -> [u8; 20] {
 /// 'IDNP': 1 the client takes no picture the GPU host shows itself, 0 every picture again.
 pub fn no_pictures(none: bool) -> [u8; 20] {
     record(IDNP, [u32::from(none), 0, 0, 0])
+}
+
+/// 'IDCO': 1 opt in to receiving 'IDCX' display colour matrices, 0 opt out.
+pub fn color_opt_in(enable: bool) -> [u8; 20] {
+    record(IDCO, [u32::from(enable), 0, 0, 0])
 }
 
 /// A device motion sample: attitude quaternion (x, y, z, w), rotation rate (rad/s), user acceleration (g).
@@ -269,6 +302,7 @@ pub enum ClientMsg {
     DeviceMotion(DeviceMotion),
     CompassMotion(CompassSample),
     NoPictures(bool),
+    ColorOptIn(bool),
 }
 
 impl ClientMsg {
@@ -286,6 +320,7 @@ impl ClientMsg {
             IDCR => ClientMsg::Wheel(f(1)),
             IDSN => ClientMsg::Sensor { sensor: w(1), xyz: [f(2), f(3), f(4)] },
             IDNP => ClientMsg::NoPictures(w(1) != 0),
+            IDCO => ClientMsg::ColorOptIn(w(1) != 0),
             IDDM => {
                 if b.len() < 48 {
                     return Ok(None);
@@ -518,6 +553,8 @@ mod tests {
         assert_eq!(IDCR, 0x5243_4449);
         assert_eq!(IDTM, 0x4d54_4449);
         assert_eq!(IDNP, 0x504e_4449);
+        assert_eq!(IDCO, 0x4f43_4449);
+        assert_eq!(IDCX, 0x5843_4449);
         assert_eq!(IDSR, 0x5253_4449);
         assert_eq!(IDSN, 0x4e53_4449);
         assert_eq!(IDDM, 0x4d44_4449);
@@ -534,9 +571,14 @@ mod tests {
             PanelMsg::Power { on: true, refresh_hz: 120 },
             PanelMsg::Power { on: false, refresh_hz: 0 },
             PanelMsg::SensorRate { sensor: Sensor::Gyro, interval_us: 10_000 },
+            PanelMsg::SensorRate { sensor: Sensor::AmbientLight, interval_us: 100_000 },
+            PanelMsg::ColorMatrix { seq: 42 },
         ] {
             assert_eq!(PanelMsg::decode(&m.encode()), Ok(m));
         }
+        assert_eq!(PanelMsg::ColorMatrix { seq: 1 }.payload_len(), 36);
+        let mat = [1.0f32, 0.0, 0.0, 0.0, 0.9, -0.02, 0.0, 0.01, 0.7];
+        assert_eq!(decode_color_matrix(&encode_color_matrix(&mat)), mat);
         let f = PanelMsg::Frame { width: 1440, height: 3120, seq: 1 };
         assert_eq!(f.payload_len(), 1440 * 3120 * 4);
         let mut bad = f.encode();
@@ -568,6 +610,8 @@ mod tests {
         let s = sensor(Sensor::Accelerometer, [0.0, 0.0, -1.0]);
         assert_eq!(ClientMsg::decode(&s), Ok(Some((ClientMsg::Sensor { sensor: 1, xyz: [0.0, 0.0, -1.0] }, 20))));
         assert_eq!(ClientMsg::decode(&no_pictures(true)), Ok(Some((ClientMsg::NoPictures(true), 20))));
+        assert_eq!(ClientMsg::decode(&color_opt_in(true)), Ok(Some((ClientMsg::ColorOptIn(true), 20))));
+        assert_eq!(ClientMsg::decode(&color_opt_in(false)), Ok(Some((ClientMsg::ColorOptIn(false), 20))));
         assert_eq!(ClientMsg::decode(&wheel(1.5)), Ok(Some((ClientMsg::Wheel(1.5), 20))));
         let m = DeviceMotion {
             attitude: [0.0, 0.0, 0.0, 1.0],
@@ -598,7 +642,8 @@ mod tests {
         assert_eq!(ClientMsg::decode(&cm[..79]), Ok(None));
         assert_eq!(ClientMsg::decode(&cm), Ok(Some((ClientMsg::CompassMotion(c), 80))));
         assert_eq!(Sensor::from_u32(7), Some(Sensor::CompassMotion));
-        assert_eq!(Sensor::from_u32(6), None);
+        assert_eq!(Sensor::from_u32(6), Some(Sensor::AmbientLight));
+        assert_eq!(Sensor::from_u32(8), None);
         assert!(Sensor::ALL.iter().all(|s| s.index() < Sensor::COUNT));
     }
 

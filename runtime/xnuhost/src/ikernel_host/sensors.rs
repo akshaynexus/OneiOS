@@ -420,7 +420,7 @@ impl Sensors {
                 if let Some(bright) = &bright {
                     bright.als_feed(millilux);
                 } else {
-                    out.publish(EnvironmentalSample::Light { millilux, clear: 0, ir: 0 });
+                    out.publish(EnvironmentalSample::light_daylight(millilux));
                 }
             }));
         }
@@ -448,6 +448,9 @@ impl Sensors {
 
     /// A rate from the panel link.
     pub fn on_rate(rates: &Rates, s: Sensor, interval_us: u32) {
+        if s == Sensor::AmbientLight {
+            return;
+        }
         rates.set(s, interval_us);
         logi!(
             "ikernel: sensors: iOS asks {:?} every {} us{}",
@@ -653,6 +656,9 @@ mod tests {
 
         panel.connect(addr);
         let (mut server, _) = l.accept().unwrap();
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
 
         // First sample after connect immediately delivers IDTM + IDSN(Orientation=1).
         assert!(proc.handle(&portrait, &rates, 2_000_000, &panel));
