@@ -47,8 +47,6 @@ Nothing.
 
 ### Left
 
-- [ ] [#3224](https://github.com/tiann/iDroid/commit/e462df8) the last 16 KiB page of a private file mapping is zero
-  past the end of the file on 4 KiB hosts. Ours: `bsd.rs`, `memobj.rs`, `mig.rs`, `vm.rs`.
 - [ ] [#3113](https://github.com/tiann/iDroid/commit/52d3126) a Mach watch of kevent is bound to the receiver, not the
   name. Ours: `ipc.rs`, `kevent.rs`.
 - [ ] [#3605](https://github.com/tiann/iDroid/commit/352a571) the TPIDRRO_EL0 reads of the shared cache are tracked as
@@ -82,6 +80,17 @@ Nothing.
   #2426. Look again at #3320 (macOS home).
 - [ ] [#2746](https://github.com/tiann/iDroid/commit/889bb6c) the camera encoder device, left out at the last pin
   ([idroid-ab9709aa.md](port-handoff/idroid-ab9709aa.md)): check whether our camera path needs it.
+- [ ] [#2317](https://github.com/tiann/iDroid/commit/2efbaf1) CNAMEs from dnsproxyd, no wait for unreachable IPv6, the
+  phone's DNS servers for iOS. Ours: `bsd_net.rs`, `bsd_sysctl.rs`, the guest DNS bridge with our
+  `userland/ikernel-dns/lease.inc`. Port it, or write where ours has it.
+- [ ] [#2565](https://github.com/tiann/iDroid/commit/b611f72) the DNS bridge tries its UDP bind again. The old handoff
+  says ours has it: confirm.
+- [ ] [#2842](https://github.com/tiann/iDroid/commit/218c9cd) camera frames to every enabled output, and the VGA
+  preset. The provider part is in; compare `camera.go` with `camera.rs` in `oneios-fwprep`.
+- [ ] [#3358](https://github.com/tiann/iDroid/commit/a4f6873) the phone's proxy settings for iOS. Ours: `lease.inc`
+  and the Wi-Fi part of `oneios-fwprep`.
+- [ ] Metal2Vulkan: `sampled_view_tests::swizzled_render_target...` fails with our overlays. Find the cause and fix it
+  there if it is ours. Do not weaken the test.
 - [ ] Guest `tests` part: `tests/guest/kqclear.c` calls `dup3`, which the iOS SDK does not declare. Make it build.
 - [ ] Last: `git ls-remote https://github.com/tiann/iDroid HEAD` (take a few more commits if it moved), the handoff's
   open lists and test counts, "30 upstream changes" in [native-runtime.md](native-runtime.md) and
@@ -147,6 +156,7 @@ ours had the first and third, the pin and the GPU patches brought the others.
 - [x] `5c620b49` PACGA in software where the cores disagree (iDroid #3441, #3768)
 - [x] `a812fea9` faster cores for SpringBoard from a touch to the next frame (iDroid #3668)
 - [x] `29589198` System V semaphore sets (iDroid #3635)
+- [x] `4f3738e6` zeroes after the end of a mapped file, to the end of its page (iDroid #3224)
 
 ## After 0.1.100: open work (2026-12-19)
 
