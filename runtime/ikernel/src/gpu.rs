@@ -1803,13 +1803,42 @@ pub fn present_surface(surface: u32, copied: Option<&mut bool>, since_ns: u64, p
 
 /// Optional fourth scalar is the final surface's BT.2020 transfer (2 PQ, 4 HLG).
 pub fn present_rgb(surface: u32, copied: Option<&mut bool>, since_ns: u64, period_ns: u64, transfer: u32) -> bool {
+    present_frame(surface, copied, since_ns, period_ns, transfer, None) == Present::Shown
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Present {
+    Shown,
+    /// The host does not show it; the picture is in the surface's pages.
+    Declined,
+    /// The event did not come in its time.
+    NotRendered,
+}
+
+/// present_rgb of a surface whose picture comes with an event: its name, value and how many ms to wait. The host gives
+/// them to the device with the present, which the GPU then runs behind the render, instead of waiting for the event
+/// first.
+pub fn present_frame(
+    surface: u32,
+    copied: Option<&mut bool>,
+    since_ns: u64,
+    period_ns: u64,
+    transfer: u32,
+    render: Option<(u64, u64, u32)>,
+) -> Present {
     let mut out = 0u64;
-    let args = [surface as u64, since_ns, period_ns, u64::from(transfer)];
-    let shown = display_call(gpulink::kPresent, &args[..if transfer == 0 { 3 } else { 4 }], Some(&mut out)) == 0;
+    let (name, value, timeout_ms) = render.unwrap_or_default();
+    let args = [surface as u64, since_ns, period_ns, u64::from(transfer), name, value, u64::from(timeout_ms)];
+    let n = if render.is_some() { 7 } else { 3 + usize::from(transfer != 0) };
+    let r = display_call(gpulink::kPresent, &args[..n], Some(&mut out));
     if let Some(c) = copied {
-        *c = shown && out == 1;
+        *c = r == 0 && out == 1;
     }
-    shown
+    match r {
+        0 => Present::Shown,
+        _ if render.is_some() && r != kIOReturnUnsupported => Present::NotRendered,
+        _ => Present::Declined,
+    }
 }
 
 fn close_plain() {

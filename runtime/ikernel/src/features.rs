@@ -16,12 +16,16 @@ pub enum Feature {
     /// Memory that mach_vm_remap gives a second address goes into a file an entry can name, not a memory file
     /// (iDroid #2977).
     ExportRemap = 2,
+    /// A swap's present goes to the GPU's queue with its render's event instead of waiting for it (iDroid #3422). The
+    /// host's half is IKERNEL_QUEUE_DISPLAY, which xnuhost sets from the same switch.
+    QueuedPresent = 3,
 }
 
 const NAMES: &[(Feature, &str)] = &[
     (Feature::PortLimit, "port-limit"),
     (Feature::FaultHandlers, "fault-handlers"),
     (Feature::ExportRemap, "export-remap"),
+    (Feature::QueuedPresent, "queued-present"),
 ];
 
 const READ: u32 = 1 << 31;

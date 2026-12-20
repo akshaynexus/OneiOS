@@ -72,6 +72,10 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
   1024 objects are in use, and the processes' maps are read without the table lock
   [#2960](https://github.com/tiann/iDroid/commit/00624fe). Growing a file for a mapping is serialised, and a mapping
   that cannot grow it is refused.
+* A swap's present goes to the GPU's queue with its render's event, and runs behind the render there
+  [#3422](https://github.com/tiann/iDroid/commit/ab9709a). iKernel and the GPU host waited for the render before they
+  presented. Every phone queues the window's copy now; only the S24 Ultra did. Switch: `queued-present`. Where a swap
+  has several events, all but the last are still waited for first.
 
 ## Already in ours
 
@@ -102,7 +106,6 @@ Worth a later pass, and compared with our code unless it says otherwise:
 * [#3373](https://github.com/tiann/iDroid/commit/758238b) exec target checks in advance. It adds a helper process to each spawn.
 * [#3380](https://github.com/tiann/iDroid/commit/3134c5b) Night Shift and True Tone. They need display work in the host and the app.
 * [#3224](https://github.com/tiann/iDroid/commit/e462df8) the 16 KiB tail zero-fill, from the earlier list.
-* [#3422](https://github.com/tiann/iDroid/commit/ab9709a)'s host and kernel swap changes. See the [ab9709aa notes](idroid-ab9709aa.md#gpu-patches).
 * Not compared yet: [#3374](https://github.com/tiann/iDroid/commit/1f53050) (`mach_vm_remap_new`), [#2977](https://github.com/tiann/iDroid/commit/b684292) (shared pages on remap), [#3113](https://github.com/tiann/iDroid/commit/52d3126) (kevent
   Mach identity), [#3605](https://github.com/tiann/iDroid/commit/352a571) (TPIDRRO reads) and [#3638](https://github.com/tiann/iDroid/commit/afb60f0) (descriptor counts).
 

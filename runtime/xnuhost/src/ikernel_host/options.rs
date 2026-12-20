@@ -322,6 +322,12 @@ impl Settings {
         }
     }
 
+    /// Whether `ikernel-features` leaves a feature on: the last word on it counts, and no word is on.
+    pub fn feature_on(&self, name: &str) -> bool {
+        let mut words = self.features.rsplit(',').map(str::trim);
+        words.find(|w| w.strip_prefix('-').unwrap_or(w) == name).is_none_or(|w| w == name)
+    }
+
     pub fn gpu_host(&self) -> Option<&str> {
         (self.gpu_host != "off" && !self.gpu_host.is_empty() && self.gpu_host != "auto")
             .then_some(self.gpu_host.as_str())

@@ -37,7 +37,11 @@ pub const EVENT_WAIT: u32 = 9;
 pub const EVENT_SIGNAL: u32 = 10;
 /// Shows the surface in[0] names on the display, from the GPU's own picture of it, with no copy. out[0] is 1 where
 /// the picture is in the display's own buffer as the call returns. in[1], where nonzero, is the compositor's SwapEnd
-/// (CLOCK_MONOTONIC ns) and in[2] the panel's refresh period in ns.
+/// (CLOCK_MONOTONIC ns) and in[2] the panel's refresh period in ns. in[3] is the surface's BT.2020 transfer (2 PQ,
+/// 4 HLG; 0 none). in[4..6], where given, as EVENT_WAIT: the event the surface's render signals. The device shows the
+/// present once the command buffers that write the surface and signal the event are submitted to the GPU, as its one
+/// queue runs the window's copy after them. Where the device declines the present, the call returns once the event is
+/// there, so the surface's pages hold the frame, or kIOReturnTimeout where it does not come.
 pub const PRESENT: u32 = 11;
 /// The surface RAM: out[0] its size in bytes, the file as SCM_RIGHTS. kIOReturnUnsupported where the device uses no
 /// surface in place. Of no client.

@@ -313,7 +313,7 @@ and [PanVK host memory imports](https://github.com/tiann/iDroid/commit/a0ccdf0f4
 The [queue policy overlay](../runtime/ikernel-gpuhost/patches/reims-vgpu/0024-apply-queue-policy-after-decoder-hints.patch)
 applies the OneiOS priorities after the upstream hint. The December 18 manifests add
 [presents at their writers' submission](https://github.com/tiann/iDroid/pull/3422), which
-OneiOS keeps behind `IKERNEL_QUEUE_DISPLAY=1` on Android, and 68 other GPU patches. The
+OneiOS keeps behind `IKERNEL_QUEUE_DISPLAY=1` on Android (set on every phone), and 68 other GPU patches. The
 [port notes](port-handoff/idroid-ab9709aa.md) list the OneiOS patches this changed. The December 19
 manifests add 23 more; see the [e74136f4 port notes](port-handoff/idroid-e74136f4.md). The hosted XNU bridges retain
 their own pins. See [Native iOS runtime](native-runtime.md) for licensing and driver boundaries.

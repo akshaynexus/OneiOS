@@ -233,6 +233,15 @@ fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings, s24_ultra: bool) 
     }
 }
 
+/// The GPU host's half of `queued-present`: the window's copy runs behind its writers on the GPU's queue instead of
+/// waiting for them to finish. An inherited value stays.
+fn queue_display_env(env: &mut Vec<String>, settings: &Settings) {
+    if !env.iter().any(|e| e.starts_with("IKERNEL_QUEUE_DISPLAY=")) {
+        let on = settings.feature_on("queued-present");
+        env.push(format!("IKERNEL_QUEUE_DISPLAY={}", u8::from(on)));
+    }
+}
+
 /// What ikernel took over from iDroid is on, on every phone; `ikernel-features=-NAME` is the way to switch one off.
 fn features_env(env: &mut Vec<String>, settings: &Settings) {
     if settings.features.is_empty() {
@@ -600,10 +609,8 @@ fn run_children(
         });
         if bridge.is_s24_ultra() && gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
-            if s.swap_pacing && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_QUEUE_DISPLAY=")) {
-                gpu_env.push("IKERNEL_QUEUE_DISPLAY=1".into());
-            }
         }
+        queue_display_env(&mut gpu_env, s);
         if bridge.is_s24_ultra()
             && gpu_driver.is_some()
             && s.scanout_ubwc
@@ -900,6 +907,21 @@ mod tests {
         s.set("ikernel-features", "-port-limit").unwrap();
         features_env(&mut env, &s);
         assert_eq!(env, ["IKERNEL_FEATURES=-port-limit"]);
+    }
+
+    #[test]
+    fn the_gpu_host_queues_presents_unless_the_feature_is_off() {
+        let mut s = Settings::default();
+        let ask = |s: &Settings, env: &[&str]| {
+            let mut env: Vec<String> = env.iter().map(|e| (*e).to_owned()).collect();
+            queue_display_env(&mut env, s);
+            env
+        };
+        assert_eq!(ask(&s, &[]), ["IKERNEL_QUEUE_DISPLAY=1"]);
+        assert_eq!(ask(&s, &["IKERNEL_QUEUE_DISPLAY=0"]), ["IKERNEL_QUEUE_DISPLAY=0"]);
+        s.set("ikernel-features", "queued-present,-queued-present,-port-limit").unwrap();
+        assert_eq!(ask(&s, &[]), ["IKERNEL_QUEUE_DISPLAY=0"]);
+        assert!(!s.feature_on("port-limit") && s.feature_on("export-remap"));
     }
 
     #[test]

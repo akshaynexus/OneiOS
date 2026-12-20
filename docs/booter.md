@@ -3334,11 +3334,12 @@ submission. An explicit setting takes precedence over the inherited
 `IKERNEL_SWAP_PACING` value. The [native runtime](native-runtime.md)
 describes the timeout and counters.
 
-With pacing enabled on that path, xnuhost also sets
-`IKERNEL_QUEUE_DISPLAY=1` in the GPU host unless inherited. Set
-`IKERNEL_QUEUE_DISPLAY=0` in the supervisor environment to keep pacing
-and wait for GPU completion before every window read. Without an
-environment override, `ikernel-swap-pacing=0` disables both changes.
+On every phone xnuhost sets `IKERNEL_QUEUE_DISPLAY=1` in the GPU host
+unless inherited, so the window's copy is queued behind the frame's
+submitted writers. `ikernel-features=-queued-present` sets it to `0`:
+the window read then waits for the GPU to finish, and iKernel waits
+for the render's event before it presents. Before the December 19
+iDroid update only the S24 Ultra with pacing had this.
 
 ### iDroid features
 
@@ -3352,6 +3353,7 @@ waits for an A/B boot: none of them was booted on a phone yet. xnuhost passes th
 |---|---|---|
 | `port-limit` | A Mach send to a port with 1024 queued messages waits, or times out, instead of growing the queue | #3310 |
 | `fault-handlers` | A program's own signal handler gets its faults; without it a fault always ends the process | #3662 |
+| `queued-present` | A swap goes to the GPU with its render's event, and the window's copy runs behind the render on the GPU's queue. Without it iKernel waits for the event, then the GPU host for the writers to finish | #3422 |
 | `export-remap` | Memory that `mach_vm_remap` gives a second address moves into a file that a memory entry can name later. Without it such memory stays in a memory file of the process, and an entry made of it separates the two addresses | #2977 |
 
 During continuous contact with a confirmed interactive GPU floor, the

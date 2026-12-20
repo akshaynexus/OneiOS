@@ -3225,6 +3225,7 @@ struct SwapResult {
     on_host: bool,
     copied: bool,
     has_cpu_front: bool,
+    not_rendered: bool, // the frame's event did not come: nothing of it was shown
 }
 
 fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
@@ -3237,9 +3238,15 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
         let period_ns = refresh_period_ns(hz);
         let start = frames_now_ns();
-        result.on_host =
-            gpu::present_rgb(surface.id, Some(&mut result.copied), swap.queued_ns, period_ns, surface.transfer);
+        let copied = Some(&mut result.copied);
+        let render = swap.render.take().map(|e| (e.name, e.value, kSwapWaitMs));
+        let shown = gpu::present_frame(surface.id, copied, swap.queued_ns, period_ns, surface.transfer, render);
+        result.on_host = shown == gpu::Present::Shown;
+        result.not_rendered = shown == gpu::Present::NotRendered;
         result.present_ns = frames_now_ns().saturating_sub(start);
+        if result.not_rendered {
+            return result;
+        }
     }
     if result.on_host && !result.copied {
         // Reims showed this surface without a copy notice. Keep the swap's hold instead
@@ -3292,6 +3299,7 @@ struct Swap {
     id: u32,
     surface: Option<SwapSurface>,
     waits: Vec<SwapEvent>,
+    render: Option<SwapEvent>, // the wait the host does with the present
     signals: Vec<SwapEvent>,
     unresolved_waits: u32,
     unresolved_signals: u32,
@@ -3338,6 +3346,14 @@ impl Swap {
         }
         swap.not_ports = not_ports;
         (swap, layers)
+    }
+
+    /// How many of the waits are to be done before the present. The last one goes with it where the host shows the
+    /// surface and `queued` says so.
+    fn waits_here(&mut self, queued: bool) -> usize {
+        let shown = self.surface.as_ref().is_some_and(|s| s.layout.offset == 0);
+        self.render = if queued && shown { self.waits.last().copied() } else { None };
+        self.waits.len() - usize::from(self.render.is_some())
     }
 
     fn ready_to_wait(&self) -> bool {
@@ -3739,8 +3755,11 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
         for old in &mut superseded {
             old.surface = None;
         }
-        let ready = swap.waits.iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
-        let result = show_swap(&mut swap, gpu::present(), ready);
+        let by_host = gpu::present();
+        let here = swap.waits_here(by_host && crate::features::on(crate::features::Feature::QueuedPresent));
+        let ready = swap.waits[..here].iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
+        let result = show_swap(&mut swap, by_host, ready);
+        let ready = ready && !result.not_rendered;
         // Superseded swaps were submitted before `swap`; once `swap` has completed (or timed out),
         // release their retire events so the compositor can reuse their surfaces immediately.
         for old in superseded.drain(..) {
@@ -8799,6 +8818,27 @@ mod tests {
         });
         let s = state.lock().unwrap();
         assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 0, 0));
+    }
+
+    /// iDroid #3422: the host gives the last event to the GPU with the present; any before it are waited for here.
+    #[test]
+    fn a_swaps_last_wait_goes_with_its_present() {
+        let mut swap = Swap {
+            waits: vec![SwapEvent { name: 10, value: 1 }, SwapEvent { name: 11, value: 2 }],
+            surface: Some(SwapSurface { id: 0, layout: iosurface::Props::default(), transfer: 0, base: 0 }),
+            ..Default::default()
+        };
+        assert_eq!(swap.waits_here(false), 2);
+        assert!(swap.render.is_none());
+        assert_eq!(swap.waits_here(true), 1);
+        assert_eq!(swap.render.map(|e| (e.name, e.value)), Some((11, 2)));
+        // A surface the host is not shown, and a swap with none, wait here for all.
+        swap.surface.as_mut().unwrap().layout.offset = 16;
+        assert_eq!(swap.waits_here(true), 2);
+        swap.surface = None;
+        assert_eq!(swap.waits_here(true), 2);
+        swap.waits.clear();
+        assert_eq!(swap.waits_here(true), 0);
     }
 
     #[test]

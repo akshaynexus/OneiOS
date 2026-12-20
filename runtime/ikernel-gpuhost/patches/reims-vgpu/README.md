@@ -53,10 +53,10 @@ exchange their sides. Without a turn every path is as before.
 Patch 0003 of the [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu) keeps one
 OneiOS choice on top of [iDroid #3422](https://github.com/tiann/iDroid/pull/3422). Upstream shows a
 present once its writers are submitted to the GPU on every device. On Android, OneiOS does so
-only where xnuhost sets `IKERNEL_QUEUE_DISPLAY=1`, which it does for the S24 Ultra with swap
-pacing. The upstream change replaces the earlier OneiOS 0003, which queued window reads behind
-accepted GPU writers. The Rust GPU host sends no frame signal (`RgfxPresentSurfaceWait`), so
-the new signal wait stays unused. Patches 0013, 0016 and 0018 were rebased onto the 19 new
+only where xnuhost sets `IKERNEL_QUEUE_DISPLAY=1`. Since the December 19 update it does on every
+phone, unless `ikernel-features` has `-queued-present`. The upstream change replaces the earlier
+OneiOS 0003, which queued window reads behind accepted GPU writers. The Rust GPU host now sends the
+frame signal (`RgfxPresentSurfaceWait`), which the patch's own comment still calls unused. Patches 0013, 0016 and 0018 were rebased onto the 19 new
 manifest entries, and 0017 merges one import line. The others needed fresh context only.
 
 Source preparation from the iDroid ab9709aa pin produced tree `360128a9dc36742aa85f364e3ad8c3daf0426d2a`
