@@ -7,105 +7,37 @@ short: an item here has a one-line what and why, and points at the file or doc t
 ## iDroid sync (PR #422)
 
 [PR #422](https://github.com/akshaynexus/OneiOS/pull/422), branch `ikernel/idroid-sync`. It ports
-[iDroid](https://github.com/tiann/iDroid) up to `225b97ce92c0cef265729273909509a414094b5b` into the Rust iKernel,
-the host bridges and our tools. What each port does is in [idroid-225b97ce.md](port-handoff/idroid-225b97ce.md).
-Nothing in it ran on a phone.
+[iDroid](https://github.com/tiann/iDroid) from `ab9709aa` up to `60710777dd401b5d7846961d7ba6aebc6b7b0851` into the
+Rust iKernel, the GPU host, `xnuhost`, the host bridges, `userland/ikernel-dns`, and `oneios-fwprep`/`oneios-tool`.
+What each port does is in [idroid-225b97ce.md](port-handoff/idroid-225b97ce.md). Nothing in it ran on a phone yet.
 
-Rules for whoever goes on with it:
+### Status
 
-- Port every change that applies, for real: no stubs, no fakes, no log-only substitutes. Leave one out only for a
-  concrete technical reason, written in the handoff.
-- Each is on by default on every phone, the S24 Ultra included (the owner's decision for this PR). A risky one gets a
-  name in `runtime/ikernel/src/features.rs`, so `ikernel-features=-NAME` turns it off, and a row in the table of
-  [booter.md](booter.md#idroid-features).
-- The 55 C battery return with its 60% cap, the thermal limits, the realtime bounds and the way back to One UI stay as
-  they are. No working capability is turned off.
-- Keep our own iPhone Storage, S Pen and Dynamic Island code. No edits in `app/`; write down what the app needs
-  instead.
-- One change per commit, with its tests and docs. Rebase on `origin/main`, test, push, then start the next. Do not
-  merge the PR.
-- `origin/main` retries the iDroid fetch (`fetch_revision` in `build_ikernel.rs`) and turns CommCenter off again
-  without a modem (`sync_cellular_jobs` in `baseband.rs`). Keep both when you rebase.
-
-Before each push:
-
-```sh
-cargo fmt --all --manifest-path runtime/ikernel/Cargo.toml
-cargo test --locked --manifest-path runtime/ikernel/Cargo.toml
-(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android)
-(cd runtime && cargo fmt --all --check && cargo test --release -p xnuhost --lib)
-# for the parts a change touches:
-cargo test --manifest-path runtime/ikernel-gpuhost/Cargo.toml
-cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-fwprep
-(cd runtime && cargo test)
-.github/scripts/check-invariants.sh
-```
-
-### In progress
-
-The frame hint over the vendor's power HAL (#3081, #3623).
-
-### Left
-
-- [ ] [#3081](https://github.com/tiann/iDroid/commit/f4af617) and
-  [#3623](https://github.com/tiann/iDroid/commit/48a73ff) the frame hint and its ranking of the threads (the owner:
-  port both). `system_server`, which has Android's hint service, is stopped in a session, so talk to the vendor's
-  power HAL itself (`android.hardware.power.IPower/default`, version 2 and later) with `runtime/bridges/hal`. Ours:
-  `frame_hint.rs` in the GPU host, `run.rs` in xnuhost. At most 32 live threads of ours, no `setMode` or `setBoost`,
-  the session closed on the way back, the caps as they are.
-- [ ] [#3638](https://github.com/tiann/iDroid/commit/afb60f0) descriptor counts and TCP endpoints in `proc_info`.
-  Ours: `bsd_net.rs`, `bsd_proc.rs`.
-- [ ] [#3380](https://github.com/tiann/iDroid/commit/3134c5b) Night Shift and True Tone: the iKernel and host parts
-  here, and an exact list of what the app needs. Ours: `hostlink.rs`, `iokit.rs`, the registry in `oneios-fwprep`.
-  Upstream sends ambient light as sensor 6; 7 is our compass motion, 6 is free for it.
-- [ ] [#2808](https://github.com/tiann/iDroid/commit/e2aa236) the Home Screen clock ticks each second. Ours: the GPU
-  bundle in `build_ikernel_gpu`.
-- [ ] [#3549](https://github.com/tiann/iDroid/commit/2ab66ea) `healthd` starts on demand. Ours: `launchd.rs` in
-  `oneios-fwprep`.
-- [ ] [#3553](https://github.com/tiann/iDroid/commit/2a689aa) `deviceaccessd` starts on demand. Same file.
-- [ ] [#3550](https://github.com/tiann/iDroid/commit/c5dd7fe) the guest's Wi-Fi switch. Compare with `wifi.rs` in
-  depth; it has another design.
-- [ ] [#3501](https://github.com/tiann/iDroid/commit/1782018) Dynamic Island: do not port the island (the owner).
-  Check only whether a phone without our island tweak needs `SBAlwaysRenderSystemApertureFillOnGPU`, and whether the
-  MobileGestalt cache is dropped when the panel's shape changes. Nothing may change on the Ultras.
-- [ ] [#3627](https://github.com/tiann/iDroid/commit/4dd8a9a) SpringBoard's managed preferences are kept. Ours:
-  `data.rs` in `oneios-fwprep`, if we write any.
-- [ ] [#3591](https://github.com/tiann/iDroid/commit/fb1db8d) the PanVK acquire fence is polled without the display
-  lock. Ours: `display_out.rs` in the GPU host; matters for Mali phones.
-- [ ] [#3658](https://github.com/tiann/iDroid/commit/64fb039) GPU vendor and device IDs on the parent device. Ours:
-  `gpu.rs`, `iokit.rs`.
-- [ ] [#3622](https://github.com/tiann/iDroid/commit/d3e4e6f) log the element size of a refused surface. Ours:
-  `iosurface.rs`.
-- [ ] [#3624](https://github.com/tiann/iDroid/commit/b4b3ea2) log the instruction of a SIGILL. Ours: `signals.rs`.
-- [ ] The other changes to upstream's `tools/fwprep` since `ab9709aa`, against
-  `tools/oneios-tool/crates/oneios-fwprep`: #3631, #3508, #3462, #3460, #3538, #3614, #3700, #3698, #3696, #3438,
-  #2426. Look again at #3320 (macOS home).
-- [ ] [#2746](https://github.com/tiann/iDroid/commit/889bb6c) the camera encoder device, left out at the last pin
-  ([idroid-ab9709aa.md](port-handoff/idroid-ab9709aa.md)): check whether our camera path needs it.
-- [ ] [#2317](https://github.com/tiann/iDroid/commit/2efbaf1) CNAMEs from dnsproxyd, no wait for unreachable IPv6, the
-  phone's DNS servers for iOS. Ours: `bsd_net.rs`, `bsd_sysctl.rs`, the guest DNS bridge with our
-  `userland/ikernel-dns/lease.inc`. Port it, or write where ours has it.
-- [ ] [#2565](https://github.com/tiann/iDroid/commit/b611f72) the DNS bridge tries its UDP bind again. The old handoff
-  says ours has it: confirm.
-- [ ] [#2842](https://github.com/tiann/iDroid/commit/218c9cd) camera frames to every enabled output, and the VGA
-  preset. The provider part is in; compare `camera.go` with `camera.rs` in `oneios-fwprep`.
-- [ ] [#3358](https://github.com/tiann/iDroid/commit/a4f6873) the phone's proxy settings for iOS. Ours: `lease.inc`
-  and the Wi-Fi part of `oneios-fwprep`.
-- [ ] Metal2Vulkan: `sampled_view_tests::swizzled_render_target...` fails with our overlays. Find the cause and fix it
-  there if it is ours. Do not weaken the test.
-- [ ] Guest `tests` part: `tests/guest/kqclear.c` calls `dup3`, which the iOS SDK does not declare. Make it build.
-- [ ] Last: `git ls-remote https://github.com/tiann/iDroid HEAD` (take a few more commits if it moved), the handoff's
-  open lists and test counts, "30 upstream changes" in [native-runtime.md](native-runtime.md) and
-  [releases.md](releases.md), the PR body, the PR checks.
+All applicable items from `ab9709aa..60710777` (plus the listed older items, Metal2Vulkan overlay `0005`, and guest
+`kqclear.c`) are ported, host-tested, and pushed to `ikernel/idroid-sync`. Waiting for CI checks and owner review
+before merge and the 0.1.101 release.
 
 ### Left out, with the reason
 
-Nothing yet.
+- **#2746 (`889bb6c`) camera hardware AVC encoder device:** superseded. OneiOS iKernel already provides system-wide
+  hardware AVC (`avc1`) and HEVC (`hvc1`) encoding to VideoToolbox (including `cameracaptured`) via
+  `AppleVideoToolboxParavirtualizationDriver` (`runtime/ikernel/src/iokit.rs`, `codec.rs` with multi-threaded
+  `StripPool` copies) and `CodecServer` (`codec_link.rs`, `bin/oneios-encoder` `AMediaCodec`).
+- **#3501 (`1782018`) Dynamic Island itself:** not ported by owner decision (OneiOS keeps its own `UltraIslandTweak.m`
+  for S24/S25/S26 Ultra). The narrow MobileGestalt display-mode cache drop on panel shape change was ported (`45cdac86`),
+  and SpringBoard idle-fill preservation lives in `oneios-fwprep` (`#3627`, `a73d2836`).
+- **#3700 (`268ecca`), #3696 (`32b070b`), #3320 (`43c2882`):** macOS-only (`macnet.go`, `sparse.go`, macOS home owner);
+  `oneios-fwprep` has no `macnet`/`sparse`/`dmg` modules, and `#3320` explicitly leaves iOS unchanged.
+- **#3889 (`fcd40a5`):** upstream Android app (`VideoDecoderLink.java` / `app/jni/video.c`) only; OneiOS uses its own
+  `codec.rs` + `oneios-encoder` bridge.
+- **#3899 (`d793f86`):** upstream `guest/location/idroid-location.m` only; OneiOS builds `userland/ikernel-gpsd`
+  instead of `idroid-location.m`.
 
 ### Done
 
-The hashes change with a rebase; the subjects do not. #3705, #3842, #3874 and #3818 needed no commit of their own:
-ours had the first and third, the pin and the GPU patches brought the others.
+The hashes change with a rebase; the subjects do not. #3705, #3842, #3874, #3818, #3553, #3508 and #2565 needed no
+commit of their own: ours already had #3705, #3874, #3553, #3508 and #2565, and the pin/GPU patches brought #3842 and
+#3818.
 
 - [x] `eac2f0e6` refuse the descriptors and flags XNU refuses (iDroid #3515 to #3524)
 - [x] `06e141c1` answer FSEVENTS_GET_CURRENT_ID (iDroid #3010)
@@ -156,6 +88,21 @@ ours had the first and third, the pin and the GPU patches brought the others.
 - [x] `4f3738e6` zeroes after the end of a mapped file, to the end of its page (iDroid #3224)
 - [x] `bb9ff7bd` a Mach watch stays with its port, not with the name (iDroid #3113)
 - [x] `bca54ac0` the shared cache's thread pointer reads do not go through x18 (iDroid #3605, #3393)
+- [x] `9842a6e3`, `b641678e`, `afdbe579`, `5bf6a553` frame hints over vendor `IPower/default`, `gpulink::FRAME_THREAD`, `SIGHUP`/`SIGTERM` teardown, and default-on `frame-hint` switch (iDroid #3081, #3623)
+- [x] `c8b4ea2a` unlock `DisplayOut` while polling PanVK acquire fence (iDroid #3591)
+- [x] `21207e10` harden guest Wi-Fi power switch and `IOC_POWER` payload checks (iDroid #3550)
+- [x] `2fb1ab1e` log element size and offset on refused IOSurface creates (iDroid #3622)
+- [x] `bc5bba8f` log faulting opcode on guest SIGILL crash reports (iDroid #3624)
+- [x] `65c948c2`, `d0f033b2` `proc_info` fd counts & TCP endpoints, dnsproxyd CNAME draining, unreachable IPv6 fast-fail, and `net.idroid.dns4` (iDroid #3638, #2317)
+- [x] `4a267a2f` guest DNS bridge host DNS4 forwarding and Wi-Fi proxy mirroring (iDroid #2317, #3358)
+- [x] `392e449d`, `2187c96e`, `4095a177`, `d6b5e03e`, `a73d2836`, `adce4afa`, `5512ae1e` `oneios-fwprep` sync (True Tone ALS service, ANE omission, VGA/1080p/4K camera presets, App cryptex install & jobs, macOS `biometrickitd`, Wi-Fi proxy sync & corrupt quarantine, locale auto dark, managed prefs, `healthd` on demand: iDroid #3380, #3631, #2842, #3462, #3538, #3438, #3358, #2426, #3698, #3460, #3627, #3549, #3614)
+- [x] `900f058b` build `clock_icon_ticks.m` into `reims-graphics.bundle` (iDroid #2808)
+- [x] `e6323466` Metal2Vulkan overlay `0005`: align swizzled unknown-usage checks and `sampled_view` test
+- [x] `af859e90` declare Darwin 27 `dup3` for guest test `kqclear.c` on SDK 26.5
+- [x] `dbe8065e`, `75bed752`, `7c1f1732` Night Shift & True Tone (IOMFB colour matrix, `IDCO`/`IDCX`, CIE XYZ ambient light sensor 6, parallel CPU LUT transform, and DRM CRTC `CTM` with reset-on-close: iDroid #3380)
+- [x] `45cdac86` drop MobileGestalt cache when phone panel shape changes (narrow #3501; Ultras untouched)
+- [x] `336090ea` expose GPU `vendor-id` and `device-id` on parent `AppleARMIODevice` (iDroid #3658)
+- [x] `36d2a086` iKernel reference: move to iDroid `60710777` (#3903 Reims attachment test patch, #3897 `kqrearm` ABI test)
 
 ## After 0.1.100: open work (2026-12-19)
 
