@@ -302,7 +302,7 @@ impl Mutex {
 }
 
 // Set before the first fork, and so the same in every process.
-static g_present: Global<bool> = Global::new(false);
+static g_present: AtomicBool = AtomicBool::new(false);
 // The programs that find no accelerator (--gpu-not), set before the first fork.
 const kMaxKept: usize = 16;
 static g_kept: Global<[[u8; 64]; kMaxKept]> = Global::new([[0; 64]; kMaxKept]);
@@ -328,9 +328,58 @@ const kSurfaceRowsMost: u32 = 4096;
 // `linear_row_alignment` word at 0x454, which the host writes where it offers the surfaces'
 // pages to every guest, else 0.
 const kDeviceInfoVersion: u32 = 3;
+const kDeviceInfoArchNameLenAt: usize = 8;
 const kDeviceInfoRowAlignmentAt: usize = 0x454;
+const kDeviceInfoArchNameAt: usize = 0x458 + 256; // after name[RGFX_DEVICE_NAME_LEN]
+const kDeviceInfoArchNameMax: usize = 64;
 // From the device info, at adopt (before the first fork).
 static g_surface_rows: AtomicU32 = AtomicU32::new(kSurfaceRowsLeast);
+static g_vendor_id: AtomicU32 = AtomicU32::new(0);
+static g_device_id: AtomicU32 = AtomicU32::new(0);
+
+fn parse_hex_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 8 {
+        return None;
+    }
+    let mut v = 0u32;
+    for &c in s {
+        let d = match c {
+            b'0'..=b'9' => u32::from(c - b'0'),
+            b'a'..=b'f' => u32::from(c - b'a' + 10),
+            b'A'..=b'F' => u32::from(c - b'A' + 10),
+            _ => return None,
+        };
+        v = (v << 4) | d;
+    }
+    Some(v)
+}
+
+/// Parses `"vulkan_<vendor>_<device>[_...]"` from `RgfxDeviceInfo::architecture_name`.
+fn parse_pci_ids(info: &[u8], info_size: u32) -> Option<(u32, u32)> {
+    let info_size = info_size as usize;
+    if info_size < kDeviceInfoArchNameAt + kDeviceInfoArchNameMax || info.len() < info_size {
+        return None;
+    }
+    let version = u32::from_ne_bytes(info[0..4].try_into().unwrap());
+    let len = u32::from_ne_bytes(info[kDeviceInfoArchNameLenAt..kDeviceInfoArchNameLenAt + 4].try_into().unwrap());
+    if version != kDeviceInfoVersion || len <= 7 || len as usize > kDeviceInfoArchNameMax {
+        return None;
+    }
+    let arch = &info[kDeviceInfoArchNameAt..kDeviceInfoArchNameAt + len as usize];
+    let rest = arch.strip_prefix(b"vulkan_")?;
+    let sep = rest.iter().position(|&b| b == b'_')?;
+    let vendor = parse_hex_u32(&rest[..sep])?;
+    if vendor == 0 {
+        return None;
+    }
+    let after_vendor = &rest[sep + 1..];
+    let device_part = match after_vendor.iter().position(|&b| b == b'_') {
+        Some(end) => &after_vendor[..end],
+        None => after_vendor,
+    };
+    let device = parse_hex_u32(device_part)?;
+    Some((vendor, device))
+}
 
 // The alignment the device info asks IOSurface for, as the guest kext reads it.
 fn row_alignment_of(info: &[u8], info_size: u32) -> u32 {
@@ -428,9 +477,12 @@ fn adopt(from: &CStr, bytes: &[u8]) -> bool {
     }
     *g!(g_record) = r;
     *g!(g_info) = bytes[size_of::<Record>()..].to_vec();
-    *g!(g_present) = true;
     let rows = row_alignment_of(g!(g_info), r.device_info_size);
     g_surface_rows.store(rows, Ordering::Relaxed);
+    let (vendor_id, device_id) = parse_pci_ids(g!(g_info), r.device_info_size).unwrap_or((0, 0));
+    g_vendor_id.store(vendor_id, Ordering::Relaxed);
+    g_device_id.store(device_id, Ordering::Relaxed);
+    g_present.store(true, Ordering::Release);
     if rows > kSurfaceRowsLeast {
         logf!(
             "ikernel: IOSurface aligns the bytes per row and plane offsets it works out to %u, as the GPU's host takes linear images in place",
@@ -1304,7 +1356,19 @@ pub fn use_host(socket_path: &CStr) -> bool {
 
 /// Whether there is a device: the registry has the accelerator only then.
 pub fn present() -> bool {
-    *g!(g_present)
+    g_present.load(Ordering::Acquire)
+}
+
+/// The Vulkan vendor and device IDs parsed from the device info's architecture name, if present.
+pub fn pci_ids() -> Option<(u32, u32)> {
+    if !present() {
+        return None;
+    }
+    let vendor = g_vendor_id.load(Ordering::Relaxed);
+    if vendor == 0 {
+        return None;
+    }
+    Some((vendor, g_device_id.load(Ordering::Relaxed)))
 }
 
 /// The bytes IOSurface aligns the bytes per row and the plane offsets it works out to, so that the
@@ -1413,6 +1477,19 @@ pub(crate) fn set_surface_row_alignment_for_test(rows: u32) {
     g_surface_rows.store(rows, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+pub(crate) fn set_present_and_pci_ids_for_test(present: bool, ids: Option<(u32, u32)>) -> (bool, Option<(u32, u32)>) {
+    let prev_present = g_present.load(Ordering::Acquire);
+    let prev_vendor = g_vendor_id.load(Ordering::Relaxed);
+    let prev_device = g_device_id.load(Ordering::Relaxed);
+    let prev_ids = if prev_vendor != 0 { Some((prev_vendor, prev_device)) } else { None };
+    let (vendor, device) = ids.unwrap_or((0, 0));
+    g_vendor_id.store(vendor, Ordering::Relaxed);
+    g_device_id.store(device, Ordering::Relaxed);
+    g_present.store(present, Ordering::Release);
+    (prev_present, prev_ids)
+}
+
 /// --gpu-not NAME: a program (its file's name) that finds no accelerator, so Metal gives it no
 /// device, as in a boot without a GPU. For one whose use of it the host's driver cannot take.
 pub fn keep_from(program: &CStr) {
@@ -1442,7 +1519,7 @@ pub fn kept_from_here() -> bool {
 
 /// IOServiceOpen on the accelerator with this connect type. Returns an IOReturn.
 pub fn open(type_: u32) -> i32 {
-    if !*g!(g_present) {
+    if !present() {
         return kIOReturnUnsupported;
     }
     if type_ == kRgfxClient {
@@ -1600,7 +1677,7 @@ pub fn method(
     struct_out: &mut Vec<u8>,
 ) -> i32 {
     struct_out.clear();
-    if !*g!(g_present) {
+    if !present() {
         return kIOReturnUnsupported;
     }
 
@@ -2385,6 +2462,136 @@ mod tests {
         assert_eq!(row_alignment_of(&make(2, 256, sz), sz as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), (sz - 1) as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), sz as u32), 64);
+    }
+
+    #[test]
+    fn device_info_pci_ids_parser() {
+        let make = |version: u32, arch: &[u8], arch_len: u32, size: usize| {
+            let mut buf = vec![0u8; size];
+            if size >= 4 {
+                buf[0..4].copy_from_slice(&version.to_ne_bytes());
+            }
+            if size >= kDeviceInfoArchNameLenAt + 4 {
+                buf[kDeviceInfoArchNameLenAt..kDeviceInfoArchNameLenAt + 4].copy_from_slice(&arch_len.to_ne_bytes());
+            }
+            if size >= kDeviceInfoArchNameAt + arch.len() {
+                buf[kDeviceInfoArchNameAt..kDeviceInfoArchNameAt + arch.len()].copy_from_slice(arch);
+            }
+            buf
+        };
+        let sz = kDeviceInfoArchNameAt + kDeviceInfoArchNameMax;
+        assert_eq!(sz, 0x598);
+
+        // Valid Vulkan architecture names (with and without trailing suffix, mixed case, zero device).
+        let arch = b"vulkan_5143_44050a31_deadbeef";
+        assert_eq!(parse_pci_ids(&make(3, arch, arch.len() as u32, sz), sz as u32), Some((0x5143, 0x44050a31)));
+        let no_suffix = b"vulkan_10de_2684";
+        assert_eq!(parse_pci_ids(&make(3, no_suffix, no_suffix.len() as u32, sz), sz as u32), Some((0x10de, 0x2684)));
+        let upper = b"vulkan_10DE_ABCD1234_rev1";
+        assert_eq!(parse_pci_ids(&make(3, upper, upper.len() as u32, sz), sz as u32), Some((0x10de, 0xabcd1234)));
+        let zero_dev = b"vulkan_5143_0";
+        assert_eq!(parse_pci_ids(&make(3, zero_dev, zero_dev.len() as u32, sz), sz as u32), Some((0x5143, 0)));
+        let mut max_arch = b"vulkan_5143_44050a31_".to_vec();
+        max_arch.resize(kDeviceInfoArchNameMax, b'a');
+        assert_eq!(
+            parse_pci_ids(&make(3, &max_arch, max_arch.len() as u32, sz), sz as u32),
+            Some((0x5143, 0x44050a31))
+        );
+
+        // Malformed / rejected architecture names and headers.
+        for bad in [
+            &b"metal_apple"[..],
+            b"vulkan_0_1234",
+            b"vulkan_0000_1234",
+            b"vulkan_",
+            b"vulkan_5143",
+            b"vulkan_5143_",
+            b"vulkan__1234",
+            b"vulkan_514g_1234",
+            b"vulkan_5143_123z",
+            b"vulkan_123456789_1234",
+            b"vulkan_5143_123456789",
+        ] {
+            assert_eq!(
+                parse_pci_ids(&make(3, bad, bad.len() as u32, sz), sz as u32),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
+        assert_eq!(parse_pci_ids(&make(2, arch, arch.len() as u32, sz), sz as u32), None);
+        assert_eq!(parse_pci_ids(&make(3, arch, 7, sz), sz as u32), None);
+        assert_eq!(parse_pci_ids(&make(3, arch, (kDeviceInfoArchNameMax + 1) as u32, sz), sz as u32), None);
+        assert_eq!(parse_pci_ids(&make(3, arch, arch.len() as u32, sz - 1), (sz - 1) as u32), None);
+        assert_eq!(parse_pci_ids(&make(3, arch, arch.len() as u32, sz - 1), sz as u32), None);
+    }
+
+    #[test]
+    fn use_record_parses_pci_ids_and_tolerates_malformed_architecture_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+
+        let saved_present = g_present.load(Ordering::Acquire);
+        let saved_record = *g!(g_record);
+        let saved_info = g!(g_info).clone();
+        let saved_table = *g!(g_table);
+        let saved_rows = g_surface_rows.load(Ordering::Relaxed);
+        let saved_vendor = g_vendor_id.load(Ordering::Relaxed);
+        let saved_device = g_device_id.load(Ordering::Relaxed);
+
+        let build_record = |arch: &[u8]| {
+            let r = Record {
+                magic: kRecordMagic,
+                wire_version: kRgfxWireVersion,
+                region_size: 4u64 << 20,
+                device_info_size: 0x598,
+                ..Default::default()
+            };
+            let mut rec = vec![0u8; size_of::<Record>() + r.device_info_size as usize];
+            // SAFETY: Record is repr(C) plain data and fits in rec[..size_of::<Record>()].
+            unsafe { rec.as_mut_ptr().cast::<Record>().write_unaligned(r) };
+            let info = &mut rec[size_of::<Record>()..];
+            info[0..4].copy_from_slice(&kDeviceInfoVersion.to_ne_bytes());
+            info[kDeviceInfoArchNameLenAt..kDeviceInfoArchNameLenAt + 4]
+                .copy_from_slice(&(arch.len() as u32).to_ne_bytes());
+            info[kDeviceInfoRowAlignmentAt..kDeviceInfoRowAlignmentAt + 4].copy_from_slice(&64u32.to_ne_bytes());
+            info[kDeviceInfoArchNameAt..kDeviceInfoArchNameAt + arch.len()].copy_from_slice(arch);
+            rec
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "ikernel-gpu-pci-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+
+        // Valid Vulkan architecture name populates pci_ids().
+        std::fs::write(&path, build_record(b"vulkan_5143_44050a31_deadbeef")).unwrap();
+        assert!(use_record(&cpath));
+        assert!(present());
+        assert_eq!(pci_ids(), Some((0x5143, 0x44050a31)));
+
+        // When not present, pci_ids() returns None even if vendor/device atoms are nonzero.
+        g_present.store(false, Ordering::Release);
+        assert_eq!(pci_ids(), None);
+
+        // Malformed architecture names still succeed in use_record() and leave pci_ids() None.
+        for bad in [&b"metal_apple"[..], b"vulkan_0_1234"] {
+            std::fs::write(&path, build_record(bad)).unwrap();
+            assert!(use_record(&cpath));
+            assert!(present());
+            assert_eq!(pci_ids(), None);
+        }
+        let _ = std::fs::remove_file(&path);
+
+        *g!(g_record) = saved_record;
+        *g!(g_info) = saved_info;
+        *g!(g_table) = saved_table;
+        g_surface_rows.store(saved_rows, Ordering::Relaxed);
+        g_vendor_id.store(saved_vendor, Ordering::Relaxed);
+        g_device_id.store(saved_device, Ordering::Relaxed);
+        g_present.store(saved_present, Ordering::Release);
     }
 
     #[test]

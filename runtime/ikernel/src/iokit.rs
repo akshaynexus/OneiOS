@@ -1133,27 +1133,44 @@ fn add_virtual_services() {
     if platform < 0 {
         return;
     }
-    let mut publish = |mut n: Node| {
+    let mut publish = |mut n: Node, parent: c_int| -> c_int {
         top += 1;
         n.id = top;
         n.planes = 1;
         n.props.t = T::kDict;
-        n.parent = platform;
+        n.parent = parent;
         let at = g_nodes().len() as c_int;
-        building_nodes()[platform as usize].children.push(at);
+        building_nodes()[parent as usize].children.push(at);
         building_nodes().push(n);
+        at
     };
 
     let mut hid = Node::default();
     hid.name = b"IOHIDResource".to_vec();
     hid.cls = hid.name.clone();
     hid.chain = chain(&[b"IOHIDResource", b"IOService", b"IORegistryEntry", b"OSObject"]);
-    publish(hid);
+    publish(hid, platform);
 
     // Metal looks up the guest driver bundle on an IOAcceleratorES service.
     if !gpu::present() {
         return;
     }
+    let gpu_parent = if let Some((vendor_id, device_id)) = gpu::pci_ids() {
+        // Dawn (macOS Metal backend) walks up from the accelerator to its parent for vendor-id /
+        // device-id (4-byte little-endian CFData) before falling back to device name matching.
+        let mut dev = Node::default();
+        dev.name = b"gpu".to_vec();
+        dev.cls = b"AppleARMIODevice".to_vec();
+        dev.chain = chain(&[b"AppleARMIODevice", b"IOPlatformDevice", b"IOService", b"IORegistryEntry", b"OSObject"]);
+        dev.props.dict = kvs(vec![
+            (b"IOClass", vstr(b"AppleARMIODevice")),
+            (b"vendor-id", vbytes(&vendor_id.to_le_bytes())),
+            (b"device-id", vbytes(&device_id.to_le_bytes())),
+        ]);
+        publish(dev, platform)
+    } else {
+        platform
+    };
     let svc = gpu::kServiceClass.to_bytes();
     let mut n = Node::default();
     n.name = b"RgfxAccelerator".to_vec();
@@ -1175,7 +1192,7 @@ fn add_virtual_services() {
         (b"MetalPluginName", vstr(b"reims-graphics")),
         (b"MetalPluginClassName", vstr(b"RgfxMetalDevice")),
     ]);
-    publish(n);
+    publish(n, gpu_parent);
 }
 
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
@@ -10213,5 +10230,162 @@ mod tests {
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
         // SAFETY: restore saved g_environment pointer.
         unsafe { g_environment.get().write(old_env) };
+    }
+
+    #[test]
+    fn gpu_parent_exposes_pci_ids_without_leaking_to_siblings() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
+        let old_iters = unsafe { g_iters.get().replace(ObjectList::new()) };
+        let (saved_present, saved_ids) = gpu::set_present_and_pci_ids_for_test(true, Some((0x5143, 0x44050a31)));
+
+        let mut root = Node {
+            name: b"Root".to_vec(),
+            cls: b"IORegistryEntry".to_vec(),
+            id: 1,
+            planes: 1,
+            parent: -1,
+            children: vec![1],
+            ..Default::default()
+        };
+        root.chain = chain(&[b"IORegistryEntry", b"OSObject"]);
+        let platform = Node {
+            name: b"AppleARMPE".to_vec(),
+            cls: b"AppleARMPE".to_vec(),
+            chain: chain(&[b"AppleARMPE", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: 2,
+            planes: 1,
+            parent: 0,
+            ..Default::default()
+        };
+        building_registry().g_nodes = vec![root.clone(), platform.clone()];
+        add_virtual_services();
+
+        let call = |kind, index, id, data: &[u8]| {
+            let req = Request {
+                id,
+                kobj_data: index,
+                data: data.as_ptr(),
+                data_size: data.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(kind, &req, &mut out));
+            out
+        };
+        let index = |reply: ReplySpec, kind| {
+            assert_eq!(reply.ret, 0);
+            let mut data = 0;
+            assert_eq!(ipc::kobject_of(reply.ports[0], Some(&mut data)), kind);
+            assert_eq!(ipc::port_deallocate(reply.ports[0]), 0);
+            data
+        };
+        let cstr = |s: &[u8]| {
+            let mut body = ReplySpec::default();
+            reply_cstr(&mut body, s);
+            body.payload
+        };
+
+        // Match IOAcceleratorES and walk up to its parent in IOService.
+        let iter = index(
+            call(
+                Kobj::kIoMain,
+                0,
+                2804,
+                &cstr(b"<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>"),
+            ),
+            Kobj::kIoIterator,
+        );
+        let accel = index(call(Kobj::kIoIterator, iter, 2802, &[]), Kobj::kIoObject);
+        let piter = index(call(Kobj::kIoObject, accel, 2814, &cstr(b"IOService")), Kobj::kIoIterator);
+        let parent = index(call(Kobj::kIoIterator, piter, 2802, &[]), Kobj::kIoObject);
+
+        let cls_reply = call(Kobj::kIoObject, parent, 2800, &[]);
+        assert_eq!(cls_reply.ret, 0);
+        assert_eq!(cls_reply.payload, cstr(b"AppleARMIODevice"));
+
+        let ask_prop_bytes = |key: &[u8]| {
+            let mut body = ReplySpec::default();
+            reply_cstr(&mut body, key);
+            body.u32(16);
+            body.payload
+        };
+        let vendor_reply = call(Kobj::kIoObject, parent, 2812, &ask_prop_bytes(b"vendor-id"));
+        assert_eq!(vendor_reply.ret, 0);
+        assert!(vendor_reply.payload.len() >= 8);
+        assert_eq!(u32::from_le_bytes(vendor_reply.payload[0..4].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(vendor_reply.payload[4..8].try_into().unwrap()), 0x5143);
+
+        let device_reply = call(Kobj::kIoObject, parent, 2812, &ask_prop_bytes(b"device-id"));
+        assert_eq!(device_reply.ret, 0);
+        assert!(device_reply.payload.len() >= 8);
+        assert_eq!(u32::from_le_bytes(device_reply.payload[0..4].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(device_reply.payload[4..8].try_into().unwrap()), 0x44050a31);
+
+        // Upward recursive property lookup from RgfxAccelerator finds vendor-id and device-id on its parent.
+        for (key, expected) in [(b"vendor-id".as_slice(), 0x5143u32), (b"device-id".as_slice(), 0x44050a31u32)] {
+            let mut req = ReplySpec::default();
+            reply_cstr(&mut req, b"IOService");
+            reply_cstr(&mut req, key);
+            req.u32(3); // kIORegistryIterateRecursively | kIORegistryIterateParents
+            let mut buf = [0u8; 64];
+            req.u64(buf.as_mut_ptr() as u64);
+            req.u64(buf.len() as u64);
+            let reply = call(Kobj::kIoObject, accel, 2889, &req.payload);
+            assert_eq!(reply.ret, 0);
+            let mut val = Value::default();
+            assert!(BinParser::new(&buf).parse(&mut val));
+            assert_eq!(val.t, T::kData);
+            assert_eq!(val.s, expected.to_le_bytes());
+        }
+
+        // Sibling IOHIDResource does not expose vendor-id directly or via upward parent search.
+        let hiter = index(
+            call(
+                Kobj::kIoMain,
+                0,
+                2804,
+                &cstr(b"<dict><key>IOProviderClass</key><string>IOHIDResource</string></dict>"),
+            ),
+            Kobj::kIoIterator,
+        );
+        let hid = index(call(Kobj::kIoIterator, hiter, 2802, &[]), Kobj::kIoObject);
+        assert_eq!(call(Kobj::kIoObject, hid, 2812, &ask_prop_bytes(b"vendor-id")).ret, kIOReturnNoResources);
+        let mut search_vendor = ReplySpec::default();
+        reply_cstr(&mut search_vendor, b"IOService");
+        reply_cstr(&mut search_vendor, b"vendor-id");
+        search_vendor.u32(3); // kIORegistryIterateRecursively | kIORegistryIterateParents
+        assert_eq!(call(Kobj::kIoObject, hid, 2879, &search_vendor.payload).ret, kIOReturnNotFound);
+
+        // Without PCI IDs, RgfxAccelerator attaches directly under AppleARMPE with no synthetic gpu parent.
+        gpu::set_present_and_pci_ids_for_test(true, None);
+        building_registry().g_nodes = vec![root, platform];
+        add_virtual_services();
+        let iter2 = index(
+            call(
+                Kobj::kIoMain,
+                0,
+                2804,
+                &cstr(b"<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>"),
+            ),
+            Kobj::kIoIterator,
+        );
+        let accel2 = index(call(Kobj::kIoIterator, iter2, 2802, &[]), Kobj::kIoObject);
+        let piter2 = index(call(Kobj::kIoObject, accel2, 2814, &cstr(b"IOService")), Kobj::kIoIterator);
+        let parent2 = index(call(Kobj::kIoIterator, piter2, 2802, &[]), Kobj::kIoObject);
+        assert_eq!(call(Kobj::kIoObject, parent2, 2800, &[]).payload, cstr(b"AppleARMPE"));
+        assert_eq!(call(Kobj::kIoObject, accel2, 2879, &search_vendor.payload).ret, kIOReturnNotFound);
+
+        gpu::set_present_and_pci_ids_for_test(saved_present, saved_ids);
+        // SAFETY: no borrowed fixture objects remain.
+        unsafe { *g_iters.get() = old_iters };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }
 }
