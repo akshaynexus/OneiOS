@@ -12,7 +12,7 @@ Port OneiOS's texture descriptor and view-cast fixes onto metal2vulkan a8ff25327
    TextureSwizzleWithWrites.
 2. view_type_check() (rt 0035): allow Metal's 1D <-> 1DArray and 2DMultisample <->
    2DMultisampleArray view casts and 2DMultisampleArray slice subranges.
-Rebased onto iDroid e74136f4: view_type_check holds the 1D array rule upstream added inline, and
+Rebased onto iDroid 225b97ce: view_type_check holds the 1D array rule upstream added inline, and
 swizzle_check refuses shader writes alone.
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/cube_views.rs b/crates/metal2vulkan-runtime/src/tests/cube_views.rs

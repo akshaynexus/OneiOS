@@ -2,24 +2,26 @@
 
 ## GPU compatibility at the December 19 iDroid update
 
-`oneios-tool build ikernel gpu` reads the [iDroid e74136f4 source lock](https://github.com/tiann/iDroid/blob/e74136f4065b5eaa88d6437d71b150d7ffc94325/gpu/sources.lock).
-The upstream bases are the same as at `ab9709aa`. The [port notes](idroid-e74136f4.md) cover the rest
+`oneios-tool build ikernel gpu` reads the [iDroid 225b97ce source lock](https://github.com/tiann/iDroid/blob/225b97ce92c0cef265729273909509a414094b5b/gpu/sources.lock).
+The upstream bases are the same as at `ab9709aa`. The [port notes](idroid-225b97ce.md) cover the rest
 of the update.
 
 | Component | Upstream base | iDroid | Runtime | Userland | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
 | [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 62 | 22 | 3 | 87 |
-| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 113 | 26 | 5 | 144 |
+| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 114 | 26 | 5 | 145 |
 | [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | `fe24cbae` | 1 | 11 | 0 | 12 |
 
 The new upstream entries include a [cache of permanent pipeline failures](https://github.com/tiann/iDroid/pull/3663),
 [fewer cold-boot pipeline cache rewrites](https://github.com/tiann/iDroid/pull/3005) and
-[cached clean chunks for slow Shared reads](https://github.com/tiann/iDroid/pull/3006).
-The [Metal2Vulkan mapping](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md) lists the five rebased overlays.
+[cached clean chunks for slow Shared reads](https://github.com/tiann/iDroid/pull/3006). On PanVK, colour
+images no longer use AFBC ([#3818](https://github.com/tiann/iDroid/pull/3818)), which put 16x16 tile noise on
+icons; only Mali phones that run PanVK take that path.
+The [Metal2Vulkan mapping](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md) lists the six rebased overlays.
 
 ### Verification
 
-A clean replay applied every patch. The final trees are Reims `9682cce0`, Metal2Vulkan `46c0925f`,
+A clean replay applied every patch. The final trees are Reims `9682cce0`, Metal2Vulkan `c7048bb6`,
 Mesa `10c68ecf` and libadrenotools `be9ea825`. The Android library, compiler, GPU host, driver
 set and signed graphics bundle were built from them. No phone ran this revision.
 

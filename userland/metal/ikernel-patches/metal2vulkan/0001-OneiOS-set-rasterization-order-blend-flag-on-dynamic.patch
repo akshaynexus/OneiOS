@@ -7,7 +7,7 @@ Subject: [PATCH] OneiOS: set rasterization-order blend flag on dynamic
 Keep the upstream own-input subpass contract. Also enable raster order on
 devices with dynamic feedback and apply it to dynamic color fetch pipelines.
 
-Rebased onto iDroid e74136f4: on Mali every pipeline of an ordered subpass takes the flag.
+Rebased onto iDroid 225b97ce: on Mali every pipeline of an ordered subpass takes the flag.
 
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
 index e501d3f0378770616b21f83f4cd7071627e2c996..93a95699c32be26f22a6d0e7c6e68152d3d55195 100644

@@ -184,12 +184,12 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 
 ## Unreleased native runtime
 
-- **iDroid e74136f4.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
-  move to [iDroid e74136f4](https://github.com/tiann/iDroid/commit/e74136f4065b5eaa88d6437d71b150d7ffc94325).
+- **iDroid 225b97ce.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
+  move to [iDroid 225b97ce](https://github.com/tiann/iDroid/commit/225b97ce92c0cef265729273909509a414094b5b).
   The Rust kernel takes 30 upstream changes: `waitid`, real `rusage` values, process lists, exception ports,
   memory entry protection, stricter descriptor and flag checks, and process events that wake only the
-  watchers they concern. 23 more GPU patches come with the pin. The speaker stays at 16-bit PCM.
-  [Port notes](port-handoff/idroid-e74136f4.md). Host-tested only.
+  watchers they concern. 24 more GPU patches come with the pin. The speaker stays at 16-bit PCM.
+  [Port notes](port-handoff/idroid-225b97ce.md). Host-tested only.
 
 - **iDroid ab9709aa.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
   move to [iDroid ab9709aa](https://github.com/tiann/iDroid/commit/ab9709aa20dbaf95ee869b212f636d0078855cc0).

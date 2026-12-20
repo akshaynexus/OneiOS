@@ -53,7 +53,7 @@ The [patch inventory](gpu-patches.md#gpu-compatibility-at-the-december-18-idroid
 counts and trees. [iDroid #3422](https://github.com/tiann/iDroid/pull/3422) shows a present once
 its writers are submitted. On Android, OneiOS kept that behind `IKERNEL_QUEUE_DISPLAY=1`, set for the
 S24 Ultra only, and did not send the frame's event. Both came with the
-[e74136f4 update](idroid-e74136f4.md): every phone has it, and the swap's event goes with the present.
+[225b97ce update](idroid-225b97ce.md): every phone has it, and the swap's event goes with the present.
 
 ## Guest sources
 

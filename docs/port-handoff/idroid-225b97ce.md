@@ -1,8 +1,8 @@
-# Native iKernel update to iDroid e74136f4
+# Native iKernel update to iDroid 225b97ce
 
-The [reference range](https://github.com/tiann/iDroid/compare/ab9709aa20dbaf95ee869b212f636d0078855cc0...e74136f4065b5eaa88d6437d71b150d7ffc94325)
-has 136 commits. 99 of them touch `kernel/`, `gpu/`, `guest/` or `tools/fwprep`. The submodule
-`external/ikernel-oneios` and `IDROID_COMMIT` both move to `e74136f4` (2026-12-19). It follows the
+The [reference range](https://github.com/tiann/iDroid/compare/ab9709aa20dbaf95ee869b212f636d0078855cc0...225b97ce92c0cef265729273909509a414094b5b)
+has 143 commits. 105 of them touch `kernel/`, `gpu/`, `guest/`, `tests/guest/` or `tools/fwprep`. The submodule
+`external/ikernel-oneios` and `IDROID_COMMIT` both move to `225b97ce` (2026-12-20). It follows the
 [ab9709aa update](idroid-ab9709aa.md). Nothing in this update ran on a phone.
 
 ## Backported to Rust
@@ -96,6 +96,10 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 
 * The sender of a `SIGKILL` is logged [#3535](https://github.com/tiann/iDroid/commit/8bf1cc5).
 * The type of a datagram socket is cached [#3296](https://github.com/tiann/iDroid/commit/a59bfeb).
+* A pen tablet taken for a mouse [#3874](https://github.com/tiann/iDroid/commit/c143fb7): no host input path of ours reads a mouse. The pen is
+  found by `BTN_TOOL_PEN` and has its own record ('IDPN').
+* iPhone Storage [#3705](https://github.com/tiann/iDroid/commit/225b97c): ours was there first and is kept. `kIORegistryIterateParents`, the
+  one part to check, is in `iokit.rs`.
 * An invalid parent on task creation [#3473](https://github.com/tiann/iDroid/commit/f5b8bdf): our callers always pass their own live task.
 
 ## Not applicable
@@ -129,18 +133,22 @@ demand, are the first to look at. The Home Screen clock library [#2808](https://
 ## GPU patches
 
 The [patch inventory](gpu-patches.md#gpu-compatibility-at-the-december-19-idroid-update) has the
-counts and trees. The upstream bases did not change. Five Metal2Vulkan overlays were rebased; the
-Reims and Mesa overlays apply as they are.
+counts and trees. The upstream bases did not change. Six Metal2Vulkan overlays were rebased; the
+Reims and Mesa overlays apply as they are. With the pin come, for Mali phones on PanVK, colour images without
+AFBC [#3818](https://github.com/tiann/iDroid/commit/7f70cb6) (by `VK_EXT_image_compression_control`, or the old
+`STORAGE` probe where the driver lacks it). No other driver takes that path.
 
 ## Guest sources
 
-Two upstream guest files changed.
+Three upstream guest files changed.
 
 * Speaker [#3446](https://github.com/tiann/iDroid/commit/ff03ee2): upstream's iPhone speaker stream is now Float32. Our host plays 16-bit PCM only and
   drops anything else, so moving the pin alone would have silenced the speaker. The guest patch keeps the stream
   and its header 16-bit, as before.
 * Camera [#3170](https://github.com/tiann/iDroid/commit/7b1d5dc): upstream reads a frame's time once, before its outputs. The OneiOS pump already did,
   so only the text our patch looks for moved.
+* Compute selector test [#3842](https://github.com/tiann/iDroid/commit/9aed50d): upstream's `metaltri.m` now dispatches through it. The selector
+  itself came with the Reims patches ([#3579](https://github.com/tiann/iDroid/pull/3579)).
 
 ## Verification
 

@@ -13,11 +13,11 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/e74136f4065b5eaa88d6437d71b150d7ffc94325).
-The GPL-3.0-or-later submodule, C++ reference and guest builder use `e74136f4`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/225b97ce92c0cef265729273909509a414094b5b).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `225b97ce`.
 The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
-The [December 19 reference update](https://github.com/tiann/iDroid/compare/ab9709aa20dbaf95ee869b212f636d0078855cc0...e74136f4065b5eaa88d6437d71b150d7ffc94325)
-ports 30 upstream kernel changes to the Rust kernel. Its [port notes](port-handoff/idroid-e74136f4.md)
+The [December 19 reference update](https://github.com/tiann/iDroid/compare/ab9709aa20dbaf95ee869b212f636d0078855cc0...225b97ce92c0cef265729273909509a414094b5b)
+ports 30 upstream kernel changes to the Rust kernel. Its [port notes](port-handoff/idroid-225b97ce.md)
 list them and what was not taken.
 The [December 18 reference update](https://github.com/tiann/iDroid/compare/c554e1d05e7e70794c91dd455c6fee82175e46c1...ab9709aa20dbaf95ee869b212f636d0078855cc0)
 follows the [December 16 update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1).
@@ -774,7 +774,7 @@ readiness, VM and memory accounting, Mach semaphore and process exit ordering,
 workgroup sizes, one-time initialization, IOSurface values and GPU transport.
 Run `oneios-tool phone ikernel backportcheck` with the takeover root stopped.
 
-The [December 19 update](port-handoff/idroid-e74136f4.md) moves the reference to `e74136f4`.
+The [December 19 update](port-handoff/idroid-225b97ce.md) moves the reference to `225b97ce`.
 It ports 30 kernel changes, rebases the GPU patches and keeps the speaker at 16-bit PCM.
 The [December 18 update](port-handoff/idroid-ab9709aa.md) moved it to `ab9709aa`, with eight
 kernel fixes. Neither ran on a phone yet.

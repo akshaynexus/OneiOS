@@ -5074,7 +5074,7 @@ instead of overwriting it. See [camera deployment](../../docs/building.md#updati
 ### Native iDroid and Metal source selection
 
 `oneios-tool build ikernel ref`, `fwprep --fwprep-ref` and the upstream guest helpers
-use [iDroid e74136f4](https://github.com/tiann/iDroid/commit/e74136f4065b5eaa88d6437d71b150d7ffc94325).
+use [iDroid 225b97ce](https://github.com/tiann/iDroid/commit/225b97ce92c0cef265729273909509a414094b5b).
 For `build ikernel guest --guest-parts tests` the Linux xtool SDK builds
 `metaltri`, `metalsurf`, `metalblur` and `metalfetch` with embedded MSL for runtime
 compilation by guest Metal. `IOS_METALLIB=FILE` supplies a prebuilt library instead.

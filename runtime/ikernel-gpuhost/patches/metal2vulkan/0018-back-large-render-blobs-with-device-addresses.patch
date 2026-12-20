@@ -11,7 +11,7 @@ Carry table bytes through function and stage artifacts, count them
 in pipeline footprint and content digests, and invalidate prior keys
 and cache encodings. Device addresses never enter the cache.
 
-Rebased onto iDroid e74136f4: upstream took format 637 for bfloat, so this one is format 638.
+Rebased onto iDroid 225b97ce: upstream took format 637 for bfloat, so this one is format 638.
 
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
 index 06097473e99816ce7206e9ec6dcd1096c616e27d..9987d68d03245ee3646c9fa9d6d02b702cbec16e 100644
