@@ -7,9 +7,9 @@ short: an item here has a one-line what and why, and points at the file or doc t
 ## iDroid sync (PR #422)
 
 [PR #422](https://github.com/akshaynexus/OneiOS/pull/422), branch `ikernel/idroid-sync`. It ports
-  [iDroid](https://github.com/tiann/iDroid) up to `225b97ce92c0cef265729273909509a414094b5b` into the Rust iKernel,
-  the host bridges and our tools. What each port does is in [idroid-225b97ce.md](port-handoff/idroid-225b97ce.md).
-  Nothing in it ran on a phone.
+[iDroid](https://github.com/tiann/iDroid) up to `225b97ce92c0cef265729273909509a414094b5b` into the Rust iKernel,
+the host bridges and our tools. What each port does is in [idroid-225b97ce.md](port-handoff/idroid-225b97ce.md).
+Nothing in it ran on a phone.
 
 Rules for whoever goes on with it:
 
@@ -43,15 +43,10 @@ cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-fwprep
 
 ### In progress
 
-System V semaphores, [#3635](https://github.com/tiann/iDroid/commit/17b09ff): the design is settled, no code yet.
-`sysv_sem.rs` keeps the sets in the shared arena. `release(pid)` undoes `SEM_UNDO` before a parent can see the exit, so it
-goes to the start of `release_task` and beside each `take_task` in `proc.rs`. A signal that lands between the pending check
-and the futex sleep must wake the thread: the host signal handler in `signals.rs` bumps the word the thread waits on.
+Nothing.
 
 ### Left
 
-- [ ] [#3635](https://github.com/tiann/iDroid/commit/17b09ff) System V semaphore sets. Ours: new `sysv_sem.rs`,
-  `bsd.rs` (calls 254 to 256), `proc.rs`, `signals.rs`.
 - [ ] [#3081](https://github.com/tiann/iDroid/commit/f4af617) FrameHint ranks the GPU workers that are active.
 - [ ] [#3623](https://github.com/tiann/iDroid/commit/48a73ff) FrameHint keeps a SpringBoard thread in its capped
   session. Ours for both: `runtime/ikernel-gpuhost/src/frame_hint.rs`. xnuhost starts the host with `--no-frame-hint`
@@ -99,7 +94,7 @@ and the futex sleep must wake the thread: the host signal handler in `signals.rs
 ### Done
 
 The hashes change with a rebase; the subjects do not. #3705, #3842, #3874 and #3818 needed no commit of their own:
-  ours had the first and third, the pin and the GPU patches brought the others.
+ours had the first and third, the pin and the GPU patches brought the others.
 
 - [x] `eac2f0e6` refuse the descriptors and flags XNU refuses (iDroid #3515 to #3524)
 - [x] `06e141c1` answer FSEVENTS_GET_CURRENT_ID (iDroid #3010)
@@ -146,6 +141,7 @@ The hashes change with a rebase; the subjects do not. #3705, #3842, #3874 and #3
 - [x] `68d8b9be` the compass's device motion, with a heading (iDroid #3721)
 - [x] `5c620b49` PACGA in software where the cores disagree (iDroid #3441, #3768)
 - [x] `a812fea9` faster cores for SpringBoard from a touch to the next frame (iDroid #3668)
+- [x] `29589198` System V semaphore sets (iDroid #3635)
 
 ## After 0.1.100: open work (2026-12-19)
 
