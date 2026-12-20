@@ -106,6 +106,7 @@ struct Knote {
     interval: u64, // timers, in absolute ticks (0: one-shot)
     in_epoll: bool,
     edge_fd: c_int,
+    port_key: u64,    // EVFILT_MACHPORT: the port or set it watches, whatever the name stands for later
     watch_token: u64, // identifies an epoll edge or Mach watch across slot reuse
     sock_state: u32,  // EVFILT_SOCK: observed levels, including a peer half-close
     wl_woken: bool,   // workloop sync waiter: SYNC_WAKE arrived
@@ -137,6 +138,7 @@ impl Knote {
         interval: 0,
         in_epoll: false,
         edge_fd: -1,
+        port_key: 0,
         watch_token: 0,
         sock_state: 0,
         wl_woken: false,
@@ -1517,6 +1519,51 @@ fn record(what: u8, kq: c_int, k: &Kev, err: c_int) {
 }
 
 /// Applies one change; returns 0 or a Darwin errno.
+/// An add of a Mach watch that is there already. Its name can stand for another port by now: then the old watch goes,
+/// so that the add makes a new one and sees what is queued there (iDroid #3113). Returns the knote the add changes, -1:
+/// it makes one.
+fn retire_moved_watch(kq: c_int, c: &Kev, mut i: c_int) -> Result<c_int, c_int> {
+    let udata_specific = c.flags & EV_UDATA_SPECIFIC != 0;
+    // The last knote can go while the lock is dropped, and with it a workloop.
+    kqp(kq).active_refs += 1;
+    while i >= 0 {
+        let cookie = kn(i).watch_token;
+        temp_unlock();
+        let current = ipc::ready_hook_key(c.ident as u32);
+        g_lock.lock();
+        if kqp(kq).fd == CLOSED_KQ {
+            break;
+        }
+        if mach_watch_is_live(i, cookie) && (!udata_specific || kn(i).kev.udata == c.udata) {
+            if current == 0 || current == kn(i).port_key {
+                break;
+            }
+            if kn(i).busy {
+                st().busy_waiters += 1;
+                let seq = g_busy_seq.load(Ordering::Acquire);
+                temp_unlock();
+                futex_call(g_busy_seq.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, ptr::null());
+                g_lock.lock();
+                st().busy_waiters -= 1;
+            } else {
+                drop_knote(i);
+            }
+            if kqp(kq).fd == CLOSED_KQ {
+                break;
+            }
+        }
+        // Another add can have won in either case.
+        i = find(kq, c.ident, c.filter, c.udata, udata_specific);
+    }
+    let closed = kqp(kq).fd == CLOSED_KQ;
+    put_queue(kq);
+    if closed {
+        Err(d::EBADF_)
+    } else {
+        Ok(i)
+    }
+}
+
 fn apply(kq: c_int, c: &Kev) -> c_int {
     ilog!(
         kTrap,
@@ -1580,6 +1627,12 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         drop_knote(i);
         return 0;
     }
+    if c.filter == EVFILT_MACHPORT && c.flags & EV_ADD != 0 && i >= 0 {
+        match retire_moved_watch(kq, c, i) {
+            Ok(now) => i = now,
+            Err(err) => return err,
+        }
+    }
     // Check a replacement before mutating an existing timer or allocating a new one.
     let timer = if c.filter == EVFILT_TIMER && c.flags & EV_ADD != 0 {
         match timer_params(c) {
@@ -1608,11 +1661,19 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                 kn(i).watch_token = cookie;
                 kn(i).busy = true;
                 temp_unlock();
-                ipc::set_ready_hook(c.ident as u32, port_ready, cookie);
+                let key = ipc::set_ready_hook(c.ident as u32, port_ready, cookie);
                 g_lock.lock();
+                kn(i).port_key = key; // busy: the slot is still this knote's
                 finish_busy(i);
                 if kqp(kq).fd == CLOSED_KQ {
                     return d::EBADF_;
+                }
+                if key == 0 {
+                    // The name has no receive right, or lost it just now. XNU refuses the watch.
+                    if mach_watch_is_live(i, cookie) {
+                        detach_knote(i);
+                    }
+                    return d::ENOENT_;
                 }
                 if mach_watch_is_live(i, cookie) && kn(i).enabled && kn(i).active {
                     activate(i);
@@ -1772,9 +1833,9 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         if k.kev.filter == EVFILT_MACHPORT {
             let mut sz = 0u32;
             let name = k.kev.ident as u32;
-            let cookie = k.watch_token;
+            let (cookie, key) = (k.watch_token, k.port_key);
             temp_unlock();
-            let ready = ipc::peek(name, &mut sz, None);
+            let ready = ipc::peek_watched(name, key, &mut sz, None);
             g_lock.lock();
             if !mach_watch_is_live(i, cookie) {
                 return 0;
@@ -1933,9 +1994,10 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
             // the knote (port_ready), and what is found here must not undo that: the knote
             // stays active unless nothing arrived since.
             let seen = k.activations;
+            let key = k.port_key;
             let (fflags, ext0, ext1) = (k.kev.fflags, k.kev.ext[0], k.kev.ext[1]);
             temp_unlock();
-            let ready = ipc::peek(name, &mut size, Some(&mut member));
+            let ready = ipc::peek_watched(name, key, &mut size, Some(&mut member));
             ilog!(
                 kTrap,
                 "  produce machport knote %d name %#x ready %d size %u fflags %#x ext %#llx/%#llx",
@@ -1966,9 +2028,10 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                     }
                 }
                 let mut got = 0u32;
-                let r = ipc::receive_into(name, opts, buf, cap, &mut got);
-                if r == 0x10004003 {
-                    // MACH_RCV_TIMED_OUT: another receiver took it; no event
+                let r = ipc::receive_watched(name, key, opts, buf, cap, &mut got);
+                if matches!(r, 0x10004002 | 0x10004003 | 0x10004009) {
+                    // MACH_RCV_TIMED_OUT: another receiver took it. INVALID_NAME, PORT_DIED: the port it watched
+                    // is gone. No event.
                     g_lock.lock();
                     let k = kn(i);
                     k.active = k.activations != seen;
@@ -2010,7 +2073,7 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                 out.fflags = 0;
             }
             let mut s2 = 0u32;
-            let more = ipc::peek(name, &mut s2, None);
+            let more = ipc::peek_watched(name, key, &mut s2, None);
             g_lock.lock();
             let k = kn(i);
             k.active = more || k.activations != seen;
@@ -2300,7 +2363,7 @@ fn reclaim_workloops() -> c_int {
         if !q.used || q.workq || q.fd != -1 || i == wq {
             continue; // not a workloop
         }
-        if q.held || q.servicing || q.requested || q.owner != 0 || q.knote_head != 0 {
+        if q.held || q.servicing || q.requested || q.owner != 0 || q.knote_head != 0 || q.active_refs != 0 {
             continue;
         }
         q.used = false;
@@ -4014,6 +4077,64 @@ pub(crate) mod tests {
         assert_eq!(buf[5], 100);
         assert_eq!(fd_closed(other), 0);
         unsafe { libc::close(other) };
+    }
+
+    #[test]
+    fn a_mach_watch_follows_its_port_and_not_the_name() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        test_ensure_epoll();
+        let fd = kqueue_create().v0 as c_int;
+        let mut buf = [0u32; 32];
+        let mut ev = [Kev::ZERO];
+        let port = ipc::port_allocate(1);
+        let watch = Kev {
+            filter: EVFILT_MACHPORT,
+            ident: port as u64,
+            flags: EV_ADD | EV_DISPATCH,
+            fflags: MACH_RCV_MSG,
+            ext: [buf.as_mut_ptr() as u64, size_of_val(&buf) as u64, 0, 0],
+            ..Kev::ZERO
+        };
+        let mut message = [0u8; 24];
+        let mut send = |v: u32| {
+            message[20..].copy_from_slice(&v.to_ne_bytes());
+            assert_eq!(ipc::kernel_send(port, 20, &message, 0), 0);
+        };
+        assert_eq!(kevent_call(fd, &[watch], &mut ev, 0), Sys::ok(0));
+        let find_it = || (0..st().knote_end).find(|&j| kn(j).used && kn(j).kev.ident == port as u64);
+        {
+            // As if the name had been given to this port after the watch was made for another.
+            kev_hold!();
+            let i = find_it().unwrap();
+            assert_ne!(kn(i).port_key, 0);
+            kn(i).port_key ^= 1 << 32;
+        }
+        send(7);
+        let enable = Kev { flags: EV_ENABLE | EV_DISPATCH, ..watch };
+        assert_eq!(kevent_call(fd, &[enable], &mut ev, 0), Sys::ok(0), "another port's message");
+        assert!(ipc::peek(port, &mut 0, None));
+        // An add names the port that is there now, with what it has queued.
+        assert_eq!(kevent_call(fd, &[watch], &mut ev, 500), Sys::ok(1));
+        assert_eq!(buf[5], 7);
+        {
+            kev_hold!();
+            assert_eq!(kn(find_it().unwrap()).port_key, ipc::ready_hook_key(port));
+        }
+        // Without a receive right there is nothing to watch, and no knote is left.
+        let gone = Kev { ident: 0x7777, ..watch };
+        assert_eq!(kevent_call(fd, &[gone], &mut ev, 0), Sys::ok(1));
+        assert_eq!((ev[0].flags & EV_ERROR, ev[0].data), (EV_ERROR, i64::from(d::ENOENT_)));
+        {
+            kev_hold!();
+            assert!(!(0..st().knote_end).any(|j| kn(j).used && kn(j).kev.ident == 0x7777));
+        }
+        assert_eq!(fd_closed(fd), 0);
+        unsafe { libc::close(fd) };
     }
 
     #[test]

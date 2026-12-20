@@ -117,6 +117,10 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
   [#3668](https://github.com/tiann/iDroid/commit/def9b77). Upstream keeps it off behind `--home-cores`, measured on
   one tablet. Ours is on, and the thread gets its first affinity back, so a cpuset that the thermal code narrows
   during a touch does not stay with it. Switch: `home-cores`.
+* kevent's Mach watches stay with the port they were made for [#3113](https://github.com/tiann/iDroid/commit/52d3126).
+  A name that iOS gives to a new port no longer wakes the old watch or hands it the new port's messages; adding the
+  watch again takes the new port. A watch on a name without a receive right is refused with ENOENT, as in XNU, where
+  ours kept a knote that could never fire.
 
 ## Already in ours
 

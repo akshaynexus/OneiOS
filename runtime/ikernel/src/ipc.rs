@@ -2722,10 +2722,13 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
     free_msg_storage(m);
 }
 
-fn ready_port(name: u32, bad: &mut bool) -> u32 {
+/// The port a receive on `name` takes its message from, 0: none has one. A `key` other than 0 is the port or set the
+/// name must still stand for (iDroid #3113).
+fn ready_port(name: u32, key: u64, bad: &mut bool) -> u32 {
     *bad = false;
     let e = entry(name);
-    if e.is_null() {
+    // SAFETY: caller holds g->lock.
+    if e.is_null() || key != 0 && port_key(unsafe { (*e).port }) != key {
         *bad = true;
         return 0;
     }
@@ -2774,6 +2777,10 @@ fn dequeue(id: u32) -> *mut Msg {
 }
 
 pub(crate) fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
+    receive_of(name, 0, options, buf, cap, timeout_ms, out_size)
+}
+
+fn receive_of(name: u32, key: u64, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
     let mut waited_on: Option<(*mut Port, u32, u32)> = None;
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if timeout_ms > 0 {
@@ -2806,7 +2813,7 @@ pub(crate) fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_m
                 }
             }
             let mut bad = false;
-            let id = ready_port(name, &mut bad);
+            let id = ready_port(name, key, &mut bad);
             if bad {
                 return MACH_RCV_INVALID_NAME as u64;
             }
@@ -5624,9 +5631,14 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
 
 /// Receive readiness for kevent: does the port or port set have a message, and its size.
 pub fn peek(name: u32, size: &mut u32, member_name: Option<&mut u32>) -> bool {
+    peek_watched(name, 0, size, member_name)
+}
+
+/// peek for a knote: false once the name stands for another port than the one it watches (`key`, of set_ready_hook).
+pub fn peek_watched(name: u32, key: u64, size: &mut u32, member_name: Option<&mut u32>) -> bool {
     let _h = IpcHold::new();
     let mut bad = false;
-    let id = ready_port(name, &mut bad);
+    let id = ready_port(name, key, &mut bad);
     if id == 0 {
         return false;
     }
@@ -5641,7 +5653,12 @@ pub fn peek(name: u32, size: &mut u32, member_name: Option<&mut u32>) -> bool {
     true
 }
 
-/// Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
+/// Receives into buf for a knote that watches `key` (MACH_RCV_MSG); returns a mach_msg return code.
+pub fn receive_watched(name: u32, key: u64, options: u64, buf: u64, size: u32, out_size: &mut u32) -> u64 {
+    receive_of(name, key, options, buf as *mut u8, size, 0, out_size)
+}
+
+#[cfg(test)]
 pub fn receive_into(name: u32, options: u64, buf: u64, size: u32, out_size: &mut u32) -> u64 {
     receive(name, options, buf as *mut u8, size, 0, out_size)
 }
@@ -5687,10 +5704,18 @@ unsafe fn copy_other_hooks(p: *const Port, out: &mut Vec<u64>) {
     }
 }
 
-pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) {
-    let ready = {
+/// The port or set this task can watch under `name` now, 0: none.
+pub fn ready_hook_key(name: u32) -> u64 {
+    let _h = IpcHold::new();
+    // SAFETY: watchable_port checked the entry, under the lock.
+    watchable_port(name).map_or(0, |_| port_key(unsafe { (*entry(name)).port }))
+}
+
+/// Returns the key of the port or set that is watched now, 0: the name has no receive right here.
+pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) -> u64 {
+    let (ready, key) = {
         let _h = IpcHold::new();
-        let Some(p) = watchable_port(name) else { return };
+        let Some(p) = watchable_port(name) else { return 0 };
         // SAFETY: hold g->lock.
         unsafe {
             g_hook.store(hook as usize, Ordering::Relaxed);
@@ -5709,13 +5734,14 @@ pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) {
                     r |= !(*port_ptr(*(*p).members.add(i))).head.is_null();
                 }
             }
-            r
+            (r, port_key((*entry(name)).port))
         }
     };
     start_watch();
     if ready {
         hook(cookie);
     }
+    key
 }
 
 pub fn clear_ready_hook(name: u32, cookie: u64) {
