@@ -47,10 +47,6 @@ Nothing.
 
 ### Left
 
-- [ ] [#3081](https://github.com/tiann/iDroid/commit/f4af617) FrameHint ranks the GPU workers that are active.
-- [ ] [#3623](https://github.com/tiann/iDroid/commit/48a73ff) FrameHint keeps a SpringBoard thread in its capped
-  session. Ours for both: `runtime/ikernel-gpuhost/src/frame_hint.rs`. xnuhost starts the host with `--no-frame-hint`
-  today; it has to work beside our scheduler tiers.
 - [ ] [#3224](https://github.com/tiann/iDroid/commit/e462df8) the last 16 KiB page of a private file mapping is zero
   past the end of the file on 4 KiB hosts. Ours: `bsd.rs`, `memobj.rs`, `mig.rs`, `vm.rs`.
 - [ ] [#3113](https://github.com/tiann/iDroid/commit/52d3126) a Mach watch of kevent is bound to the receiver, not the
@@ -90,6 +86,15 @@ Nothing.
 - [ ] Last: `git ls-remote https://github.com/tiann/iDroid HEAD` (take a few more commits if it moved), the handoff's
   open lists and test counts, "30 upstream changes" in [native-runtime.md](native-runtime.md) and
   [releases.md](releases.md), the PR body, the PR checks.
+
+### Left out, with the reason
+
+- [#3081](https://github.com/tiann/iDroid/commit/f4af617), [#3623](https://github.com/tiann/iDroid/commit/48a73ff):
+  both choose which 32 threads get a place in Android's performance hint session. That service is part of
+  system_server, which the switch stops for every iOS session, so no session can be made (`frame_hint.rs` finds the
+  service missing, and `--no-frame-hint` skips the question). Our placement (`boost_tid` in the GPU host, the
+  interface tiers of `proc.rs`) raises each window, submission, completion, ring, `-ui` queue and lane thread and
+  SpringBoard by itself, without a limit to rank for, and leaves the `-bg` queues and lanes alone.
 
 ### Done
 
