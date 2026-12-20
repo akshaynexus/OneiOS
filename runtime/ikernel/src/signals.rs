@@ -1800,6 +1800,18 @@ fn probe_hit(uc: *mut ucontext_t) -> bool {
     false
 }
 
+fn sigill_faulting_insn(sig: c_int, si_code: c_int, pc: u64) -> Option<u32> {
+    if sig != libc::SIGILL || si_code != ILL_ILLOPC || (pc & 3) != 0 || !vm::range_in_guest(pc, 4) {
+        return None;
+    }
+    let mut insn: u32 = 0;
+    if read_guest(pc, (&raw mut insn).cast(), size_of::<u32>()) {
+        Some(insn)
+    } else {
+        None
+    }
+}
+
 fn crash_report(sig: c_int, si: *mut libc::siginfo_t, uc: *mut ucontext_t, why: &CStr) {
     // SAFETY: si and uc are the live signal's.
     let (m, si_code, si_addr) = unsafe { (&(*uc).uc_mcontext, (*si).si_code, (*si).si_addr() as u64) };
@@ -1818,6 +1830,9 @@ fn crash_report(sig: c_int, si: *mut libc::siginfo_t, uc: *mut ucontext_t, why: 
         m.sp,
         si_addr
     );
+    if let Some(insn) = sigill_faulting_insn(sig, si_code, m.pc) {
+        logf!("  insn %#010x", insn as core::ffi::c_uint);
+    }
     let mut i = 0usize;
     while i < 30 {
         logf!(
@@ -3018,5 +3033,30 @@ mod tests {
         assert_eq!(th.pending_sigs, 0);
         guest_signals_on_exec(&raw mut th);
         assert_eq!(th.altstack_flags, kDarwinSsDisable);
+    }
+
+    #[test]
+    fn sigill_faulting_insn_reads_aligned_guest_opcode_only() {
+        assert_eq!(sigill_faulting_insn(libc::SIGSEGV, ILL_ILLOPC, vm::kGuestLo), None);
+        assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC + 1, vm::kGuestLo), None);
+        assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC, vm::kGuestLo + 2), None);
+        assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC, 0x1000), None);
+        // Map one page inside the guest range to exercise the process_vm_readv path.
+        let hint = (vm::kGuestLo + 0x2000_0000) as *mut c_void;
+        // SAFETY: anonymous RW page owned by this test and unmapped before return.
+        let page = unsafe {
+            libc::mmap(hint, 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        let addr = page as u64;
+        if vm::range_in_guest(addr, 4) {
+            let opcode: u32 = 0xd53b_0000;
+            // SAFETY: page is 4096 bytes of writable memory.
+            unsafe { page.cast::<u32>().write(opcode) };
+            assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC, addr), Some(opcode));
+            assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC, addr + 2), None);
+        }
+        // SAFETY: matches the mmap above.
+        unsafe { libc::munmap(page, 4096) };
     }
 }
