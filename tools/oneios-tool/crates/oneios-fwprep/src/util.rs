@@ -211,6 +211,9 @@ pub fn read_guest_meta_xattrs(fd: std::os::fd::RawFd) -> Vec<(String, Vec<u8>)> 
     for name in GUEST_META_XATTRS {
         let cname = std::ffi::CString::new(name).unwrap();
         // SAFETY: `fd` is an open descriptor, `cname` is NUL-terminated, and `buf` is valid for writes.
+        #[cfg(target_os = "macos")]
+        let n = unsafe { libc::fgetxattr(fd, cname.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
+        #[cfg(not(target_os = "macos"))]
         let n = unsafe { libc::fgetxattr(fd, cname.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
         if n > 0 {
             saved.push((name.to_string(), buf[..n as usize].to_vec()));
@@ -265,6 +268,9 @@ pub fn write_file_atomic_with_xattrs(
             continue;
         };
         // SAFETY: `tmp` is an open descriptor, `cname` is NUL-terminated, and `val` is valid for reads.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::fsetxattr(tmp.as_raw_fd(), cname.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) };
+        #[cfg(not(target_os = "macos"))]
         let rc = unsafe { libc::fsetxattr(tmp.as_raw_fd(), cname.as_ptr(), val.as_ptr().cast(), val.len(), 0) };
         if rc < 0 {
             let err = io::Error::last_os_error();
