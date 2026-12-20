@@ -751,15 +751,23 @@ fn register_edge(i: c_int, fd: c_int) -> c_int {
         k.watch_token = 0;
         return 0;
     }
+    let err = arm_edge(i, fd, libc::EPOLL_CTL_ADD);
+    if err == 0 {
+        kn(i).edge_fd = fd;
+    }
+    err
+}
+
+/// Watches the private duplicate `fd` under a new token: epoll reports it once if it is ready now (CTL_ADD and
+/// CTL_MOD both look), and an event still on its way under the old token is dropped.
+fn arm_edge(i: c_int, fd: c_int, op: c_int) -> c_int {
     let token = next_watch_token(i);
     let mut ev = libc::epoll_event { events: epoll_events(kn(i)) | (libc::EPOLLET as u32), u64: token };
     // SAFETY: plain epoll_ctl on this process's epoll.
-    if unsafe { libc::epoll_ctl(st().epoll, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
+    if unsafe { libc::epoll_ctl(st().epoll, op, fd, &mut ev) } < 0 {
         return d::err(errno());
     }
-    let k = kn(i);
-    k.edge_fd = fd;
-    k.watch_token = token;
+    kn(i).watch_token = token;
     0
 }
 
@@ -1673,26 +1681,25 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
     }
     // Modify an existing knote.
     let k = kn(i);
-    if c.flags & EV_ADD != 0 {
-        if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE)
-            && persistent_edge(c.flags) != persistent_edge(k.kev.flags)
-        {
-            if persistent_edge(c.flags) {
-                let err = watch_edge(i);
-                if err != 0 {
-                    return err;
-                }
-                kn(i).in_epoll = false;
-                update_epoll(c.ident as c_int);
-            } else {
-                unwatch_edge(i);
-                epoll_arm(i);
-            }
+    // XNU looks at a descriptor again when it is enabled or added again, also after EV_CLEAR took its last edge
+    // (iDroid #2717).
+    let again = c.flags & EV_ENABLE != 0 || (k.enabled && c.flags & EV_ADD != 0);
+    if again && c.flags & EV_DISABLE == 0 && k.edge_fd >= 0 && k.watch_token != 0 && !k.active {
+        let err = arm_edge(i, k.edge_fd, libc::EPOLL_CTL_MOD);
+        if err != 0 {
+            return err;
         }
+    }
+    if c.flags & EV_ADD != 0 {
         let k = kn(i);
         k.kev.udata = c.udata;
-        // EVFILT_USER is edge or level triggered for the lifetime of the registration.
-        let keep = if c.filter == EVFILT_USER { EV_CLEAR } else { 0 };
+        // How events are delivered is settled for the lifetime of the registration (a descriptor's: iDroid #3847), and
+        // with it the private duplicate of an EV_CLEAR watch.
+        let keep = match c.filter {
+            EVFILT_USER => EV_CLEAR,
+            EVFILT_READ | EVFILT_WRITE => EV_CLEAR | EV_ONESHOT | EV_DISPATCH,
+            _ => 0,
+        };
         k.kev.flags = (k.kev.flags & (EV_EOF | keep)) | (c.flags & !keep);
         if c.filter == EVFILT_MEMORYSTATUS && k.kev.fflags != c.fflags {
             let added = c.fflags & !k.kev.fflags;
@@ -3919,6 +3926,57 @@ pub(crate) mod tests {
                 assert_eq!(fd_closed(fd), 0);
                 unsafe { libc::close(fd) };
             }
+        }
+    }
+
+    /// tests/abi/kqrearm.c of iDroid, with the answers XNU gave.
+    #[test]
+    fn a_descriptor_added_again_keeps_how_its_events_are_delivered() {
+        test_ensure_epoll();
+        let pair = || {
+            let mut s = [-1 as c_int; 2];
+            assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, s.as_mut_ptr()) }, 0);
+            (kqueue_create().v0 as c_int, s)
+        };
+        let end = |kq: c_int, s: [c_int; 2]| unsafe {
+            fd_closed(kq);
+            libc::close(kq);
+            for fd in s {
+                fd_closed(fd);
+                libc::close(fd);
+            }
+        };
+        let say = |fd: c_int| assert_eq!(unsafe { libc::write(fd, b"abc".as_ptr().cast(), 3) }, 3);
+        let mut ev = [Kev::ZERO];
+        for filter in [EVFILT_READ, EVFILT_WRITE] {
+            let (kq, s) = pair();
+            say(s[1]);
+            let change = |flags| Kev { ident: s[0] as u64, filter, flags, ..Kev::ZERO };
+            for flags in [EV_ADD | EV_CLEAR, EV_ADD | EV_CLEAR, EV_ADD, EV_ENABLE, EV_DISABLE, EV_ENABLE] {
+                assert_eq!(kevent_call(kq, &[change(flags)], &mut [], 0), Sys::ok(0));
+                if flags != EV_DISABLE {
+                    assert_eq!(kevent_call(kq, &[], &mut ev, 1000), Sys::ok(1), "{filter} {flags:#x}");
+                }
+            }
+            assert_eq!(kevent_call(kq, &[], &mut ev, 20), Sys::ok(0), "nothing is left of {filter}");
+            end(kq, s);
+        }
+        for (filter, first, then, repeats) in [
+            (EVFILT_READ, EV_CLEAR, 0, 0),
+            (EVFILT_WRITE, 0, EV_CLEAR, 1),
+            (EVFILT_READ, EV_ONESHOT, EV_CLEAR, 0),
+            (EVFILT_WRITE, EV_DISPATCH, 0, 0),
+        ] {
+            let (kq, s) = pair();
+            let add = Kev { ident: s[0] as u64, filter, flags: EV_ADD | first, ..Kev::ZERO };
+            assert_eq!(kevent_call(kq, &[add], &mut [], 0), Sys::ok(0));
+            let again = Kev { flags: EV_ADD | then, udata: 7, ..add };
+            assert_eq!(kevent_call(kq, &[again], &mut [], 0), Sys::ok(0));
+            say(s[1]);
+            assert_eq!(kevent_call(kq, &[], &mut ev, 1000), Sys::ok(1));
+            assert_eq!((ev[0].flags & (EV_CLEAR | EV_ONESHOT | EV_DISPATCH), ev[0].udata), (first, 7));
+            assert_eq!(kevent_call(kq, &[], &mut ev, 50), Sys::ok(repeats), "{filter} {first:#x}");
+            end(kq, s);
         }
     }
 

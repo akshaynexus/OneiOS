@@ -69,6 +69,9 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 * `mach_vm_remap_new` with the protections the caller asks for
   [#3374](https://github.com/tiann/iDroid/commit/1f53050). Its allocator half, the search inside one range, is already
   in the Rust port.
+* An event that `kevent` adds again or enables looks at its descriptor again, and keeps how it is delivered
+  [#3847](https://github.com/tiann/iDroid/commit/f85644b). A socket that was already writable told its watcher
+  nothing. With [#2717](https://github.com/tiann/iDroid/commit/11229c2), which was missing here.
 
 ### Performance and races
 
