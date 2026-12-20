@@ -24,6 +24,9 @@ pub enum Feature {
     QosPolicy = 4,
     /// The compass's device motion services, which an installed root's registry does not have (iDroid #3721).
     CompassMotion = 5,
+    /// Where the phone's cores lack PACGA or disagree on it, the shared cache's is computed by stubs (iDroid #3441,
+    /// #3768). Nothing changes on other phones.
+    SoftPacga = 6,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -33,6 +36,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::QueuedPresent, "queued-present"),
     (Feature::QosPolicy, "qos-policy"),
     (Feature::CompassMotion, "compass-motion"),
+    (Feature::SoftPacga, "soft-pacga"),
 ];
 
 const READ: u32 = 1 << 31;

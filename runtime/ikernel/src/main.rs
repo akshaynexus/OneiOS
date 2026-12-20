@@ -55,6 +55,7 @@ mod mach;
 mod macho;
 mod memobj;
 mod mig;
+mod pacga;
 mod path;
 mod proc;
 mod qos;

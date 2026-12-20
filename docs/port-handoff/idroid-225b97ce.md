@@ -54,6 +54,11 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
   WindowServer and launchservicesd keep one set of pages. Switch: `export-remap`. Pages never written stay holes in
   shared files and snapshots, from the older [#1637](https://github.com/tiann/iDroid/commit/7a047cd) and
   [#3181](https://github.com/tiann/iDroid/commit/78e1504).
+* PACGA on phones whose cores disagree on it, or whose kernel gives each thread a key of its own
+  [#3768](https://github.com/tiann/iDroid/commit/1974ab8), and stubs instead of a trap per PACGA
+  [#3441](https://github.com/tiann/iDroid/commit/7165fcb). Upstream's `fwprep` asks the cores and rewrites the cache's
+  files. Ours does both in iKernel when it maps the cache, so an installed image needs nothing. The stubs'
+  instructions are compared with upstream's emitter and run in a test interpreter. Switch: `soft-pacga`.
 
 ### Calls that were missing or answered nothing
 
@@ -116,7 +121,6 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 
 * macOS guests only: home ownership [#3320](https://github.com/tiann/iDroid/commit/43c2882) and the parent device IDs [#3658](https://github.com/tiann/iDroid/commit/64fb039)
   for Dawn's macOS backend.
-* Soft PACGA stubs [#3441](https://github.com/tiann/iDroid/commit/7165fcb): the Rust port has no soft PACGA.
 * PanVK acquire fence [#3591](https://github.com/tiann/iDroid/commit/fb1db8d): our GPU host has no such branch.
 * FrameHint ranking and session [#3081](https://github.com/tiann/iDroid/commit/f4af617) [#3623](https://github.com/tiann/iDroid/commit/48a73ff): our host runs with `--no-frame-hint`.
 * Dynamic Island in place of the cutout [#3501](https://github.com/tiann/iDroid/commit/1782018): OneiOS has its own island library.
