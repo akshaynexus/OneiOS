@@ -2653,8 +2653,13 @@ head -c {} <&3"#,
 }
 
 fn validate_island_target(model: &str, uuid: &str) -> Result<()> {
-    if !["SM-S928", "SM-S938", "SM-S948"].iter().any(|prefix| model.starts_with(prefix)) {
-        bail!("--ultra-island requires SM-S928, SM-S938 or SM-S948, got {model:?}");
+    if !["SM-S928", "SM-S938", "SM-S948", "SM-S942", "SM-S941", "SC-51G", "SCG36"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
+    {
+        bail!(
+            "--ultra-island requires SM-S928, SM-S938, SM-S948, SM-S942, SM-S941, SC-51G or SCG36, got {model:?}"
+        );
     }
     if uuid != UUID_24B156 {
         bail!("--ultra-island requires a readable 24B156 dyld cache, got UUID {uuid:?}");
@@ -3856,6 +3861,15 @@ mod tests {
         for env in [s("bad"), dict([("DYLD_INSERT_LIBRARIES", dict([]))])] {
             assert!(apply(dict([label.clone(), ("EnvironmentVariables", env)])).is_err());
         }
+    }
+
+    #[test]
+    fn island_target_accepts_galaxy_s26_and_ultra_models() {
+        for model in ["SM-S928B", "SM-S938U", "SM-S948B", "SM-S942U1", "SM-S941B", "SC-51G", "SCG36"] {
+            validate_island_target(model, UUID_24B156).unwrap();
+        }
+        assert!(validate_island_target("SM-S911B", UUID_24B156).is_err());
+        assert!(validate_island_target("SM-S942U1", "00000000000000000000000000000000").is_err());
     }
     use super::*;
 

@@ -54,6 +54,14 @@ struct IslandSettingsTest {
             precondition(layout.topPt + layout.heightPt >= 29.69999)
         }
 
+        let proDefault = DynamicIslandPreferences.iphone18ProDefault()
+        let proIdle = proDefault.computedGeometry(expanded: false)
+        precondition(proDefault.mode == .iphone18Pro && proDefault.mode.isCompactMode)
+        precondition(proIdle.widthPt < 126.0 && proIdle.widthPt >= proIdle.heightPt * 2.0)
+        precondition(proIdle.heightPt >= 26.0 && proIdle.topPt + proIdle.heightPt >= 29.69999)
+        let proActive = proDefault.computedGeometry(expanded: true)
+        precondition(proActive.expanded && proActive.widthPt == 248.0 && proActive.heightPt == 52.0)
+
         prefs.topOffsetPt = 8 // legacy offset remains stored until edited
         prefs.compactScale = 0.575
         for mode in DynamicIslandMode.allCases {

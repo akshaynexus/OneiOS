@@ -3397,45 +3397,89 @@ pub fn workq_pending(manager: bool) -> bool {
     false
 }
 
-/// Every kqueue of this process with its workloop state and its knotes (crash reports).
+/// Maximum kqueues, knotes per kqueue, and recent ring entries emitted per crash dump.
+/// Bounds synchronous log I/O when a daemon (such as PosterBoard) crash-loops repeatedly,
+/// while preserving active/servicing workloops and the latest events for debugging.
+const kDumpMaxKqs: usize = 16;
+const kDumpMaxKnotesPerKq: usize = 24;
+const kDumpMaxRecs: usize = 48;
+
+/// Computes the `(start, end, omitted)` index range into the recent-events ring for `dump_recent()`.
+fn dump_recent_window(end: u32, ring_cap: usize, max_recs: usize) -> (u32, u32, u32) {
+    let available = (end as usize).min(ring_cap);
+    let shown = available.min(max_recs);
+    let omitted = (available - shown) as u32;
+    let start = end.wrapping_sub(shown as u32);
+    (start, end, omitted)
+}
+
+/// Every kqueue of this process with its workloop state and its knotes (crash reports),
+/// bounded to prevent multi-megabyte log floods during crash loops.
 fn dump_state() {
     let s = st();
-    for q in 0..s.kq_end {
-        let k = &s.kqs[q as usize];
-        if !k.used {
-            continue;
-        }
-        logf!(
-            "  kq %d%s wl %#llx servicing %d servicer %#x requested %d owner %#x qos %d",
-            q,
-            if k.workq { c" (workq)" } else { c"" }.as_ptr(),
-            k.wl_id,
-            k.servicing as c_int,
-            k.servicer,
-            k.requested as c_int,
-            k.owner,
-            k.wl_qos
-        );
-        for i in 0..s.knote_end as usize {
-            let n = &s.knotes[i];
-            if !n.used || n.kq != q {
+    let mut shown_kqs: usize = 0;
+    let mut omitted_kqs: usize = 0;
+    // Emit active/servicing/owned workloops first so they are never truncated away.
+    for priority_pass in [true, false] {
+        for q in 0..s.kq_end {
+            let k = &s.kqs[q as usize];
+            if !k.used {
                 continue;
             }
+            let is_priority = k.servicing || k.requested || k.owner != 0;
+            if is_priority != priority_pass {
+                continue;
+            }
+            if shown_kqs >= kDumpMaxKqs {
+                omitted_kqs += 1;
+                continue;
+            }
+            shown_kqs += 1;
             logf!(
-                "    knote ident %#llx filter %d flags %#x fflags %#x udata %#llx enabled %d active %d busy %d dying %d deferred %d delivered %u",
-                n.kev.ident,
-                n.kev.filter as c_int,
-                n.kev.flags as c_uint,
-                n.kev.fflags,
-                n.kev.udata,
-                n.enabled as c_int,
-                n.active as c_int,
-                n.busy as c_int,
-                n.dying as c_int,
-                n.defer_delete as c_int,
-                n.delivered
+                "  kq %d%s wl %#llx servicing %d servicer %#x requested %d owner %#x qos %d",
+                q,
+                if k.workq { c" (workq)" } else { c"" }.as_ptr(),
+                k.wl_id,
+                k.servicing as c_int,
+                k.servicer,
+                k.requested as c_int,
+                k.owner,
+                k.wl_qos
             );
+            let mut shown_knotes: usize = 0;
+            let mut omitted_knotes: usize = 0;
+            for i in 0..s.knote_end as usize {
+                let n = &s.knotes[i];
+                if !n.used || n.kq != q {
+                    continue;
+                }
+                if shown_knotes >= kDumpMaxKnotesPerKq {
+                    omitted_knotes += 1;
+                    continue;
+                }
+                shown_knotes += 1;
+                logf!(
+                    "    knote ident %#llx filter %d flags %#x fflags %#x udata %#llx enabled %d active %d busy %d dying %d deferred %d delivered %u",
+                    n.kev.ident,
+                    n.kev.filter as c_int,
+                    n.kev.flags as c_uint,
+                    n.kev.fflags,
+                    n.kev.udata,
+                    n.enabled as c_int,
+                    n.active as c_int,
+                    n.busy as c_int,
+                    n.dying as c_int,
+                    n.defer_delete as c_int,
+                    n.delivered
+                );
+            }
+            if omitted_knotes > 0 {
+                logf!("    ... (%zu more knotes omitted on kq %d)", omitted_knotes, q);
+            }
         }
+    }
+    if omitted_kqs > 0 {
+        logf!("  ... (%zu more kqueues omitted)", omitted_kqs);
     }
 }
 
@@ -3443,8 +3487,12 @@ fn dump_state() {
 pub fn dump_recent() {
     dump_state();
     let end = g_rec_next.load(Ordering::SeqCst);
-    let start = if end as usize > kRecs { end - kRecs as u32 } else { 0 };
-    for j in start..end {
+    let (start, end, omitted) = dump_recent_window(end, kRecs, kDumpMaxRecs);
+    if omitted > 0 {
+        logf!("  ... (%u older kev records omitted)", omitted);
+    }
+    let mut j = start;
+    while j != end {
         // SAFETY: a diagnostic read of the ring, as in the C++.
         let r = unsafe { (*g_recs.get())[j as usize % kRecs] };
         logf!(
@@ -3459,6 +3507,7 @@ pub fn dump_recent() {
             r.err,
             if r.what == b'd' { c" (no such knote)" } else { c"" }.as_ptr()
         );
+        j = j.wrapping_add(1);
     }
 }
 
@@ -4697,5 +4746,15 @@ pub(crate) mod tests {
         assert_eq!(fd_closed(fd), 0);
         assert_eq!(fd_closed(kq), 0);
         unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn dump_recent_window_bounds_crash_log_output() {
+        assert_eq!(dump_recent_window(0, kRecs, kDumpMaxRecs), (0, 0, 0));
+        assert_eq!(dump_recent_window(10, kRecs, kDumpMaxRecs), (0, 10, 0));
+        assert_eq!(dump_recent_window(kDumpMaxRecs as u32, kRecs, kDumpMaxRecs), (0, 48, 0));
+        assert_eq!(dump_recent_window(100, kRecs, kDumpMaxRecs), (52, 100, 52));
+        assert_eq!(dump_recent_window(160, kRecs, kDumpMaxRecs), (112, 160, 112));
+        assert_eq!(dump_recent_window(5000, kRecs, kDumpMaxRecs), (4952, 5000, 112));
     }
 }

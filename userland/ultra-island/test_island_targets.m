@@ -273,6 +273,7 @@ int main(void)
     assert(!islandCoverOwnsIdleShape(IslandUnknown, NO, YES));
     checkLayout(IslandIdle, NO, NO, ULTRA_ISLAND_OFF, 0, 11);
     checkLayout(IslandIdle, NO, NO, ULTRA_ISLAND_PUNCH_DOT, 0.7, 11.0 - 10.9);
+    checkLayout(IslandIdle, NO, NO, ULTRA_ISLAND_IPHONE18_PRO, 0.7, 11.0 - 10.9);
     checkLayout(IslandIdle, YES, NO, ULTRA_ISLAND_OFF, 0, 11); // dismissed controller still alive
     checkLayout(IslandIdle, YES, NO, ULTRA_ISLAND_STANDARD, 0.7, 11);
     checkLayout(IslandUnknown, YES, YES, ULTRA_ISLAND_OFF, 0.7, 11);
@@ -287,10 +288,12 @@ int main(void)
     checkLayout(IslandActivity, YES, NO, ULTRA_ISLAND_OFF, 0.7, 11);
     checkLayout(IslandActivity, YES, YES, ULTRA_ISLAND_OFF, 0, 11);
     checkLayout(IslandActivity, YES, NO, ULTRA_ISLAND_PUNCH_DOT, 0.7, 11);
+    checkLayout(IslandActivity, YES, NO, ULTRA_ISLAND_IPHONE18_PRO, 0.7, 11);
     prefs->indicator = high;
     assert(islandContent(targets, prefs) == IslandIndicator);
     checkLayout(IslandIndicator, YES, YES, ULTRA_ISLAND_OFF, 0.7, 11);
     checkLayout(IslandIndicator, NO, YES, ULTRA_ISLAND_PUNCH_DOT, 0.7, 11);
+    checkLayout(IslandIndicator, NO, YES, ULTRA_ISLAND_IPHONE18_PRO, 0.7, 11);
     prefs->elements->entry = nil;
     assert(islandContent(targets, prefs) == IslandIndicator);
     prefs->indicator = nil;

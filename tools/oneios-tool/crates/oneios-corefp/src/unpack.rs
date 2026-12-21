@@ -11,6 +11,8 @@ use anyhow::{bail, Context, Result};
 use apk_info_zip::ZipEntry;
 
 pub const CORE_FP: &str = "lib/arm64-v8a/libCoreFP.so";
+pub const CORE_ADI: &str = "lib/arm64-v8a/libCoreADI.so";
+pub const STORE_SERVICES_CORE: &str = "lib/arm64-v8a/libstoreservicescore.so";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     oneios_common::sha256_hex(bytes)
@@ -67,6 +69,8 @@ pub fn main_impl(apk: &Path, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(&libdir).with_context(|| format!("create {}", libdir.display()))?;
     let mut files: Vec<String> = Vec::new();
     let mut fp_bytes: Option<Vec<u8>> = None;
+    let mut adi_bytes: Option<Vec<u8>> = None;
+    let mut ssc_bytes: Option<Vec<u8>> = None;
     for name in zip.namelist() {
         if !name.starts_with("lib/arm64-v8a/") || name.ends_with('/') {
             continue; /* only the files; a zip may list its directories */
@@ -75,6 +79,10 @@ pub fn main_impl(apk: &Path, dir: &Path) -> Result<()> {
             zip.read(name).map_err(|e| anyhow::Error::new(e)).with_context(|| format!("read {}", name))?;
         if name == CORE_FP {
             fp_bytes = Some(bytes.clone());
+        } else if name == CORE_ADI {
+            adi_bytes = Some(bytes.clone());
+        } else if name == STORE_SERVICES_CORE {
+            ssc_bytes = Some(bytes.clone());
         }
         let file_name = name.rsplit('/').next().unwrap_or(name);
         std::fs::write(libdir.join(file_name), bytes)
@@ -106,6 +114,12 @@ pub fn main_impl(apk: &Path, dir: &Path) -> Result<()> {
         }
     }
     rec.set("libCoreFP", oneios_common::json::Value::str(sha256_hex(&fp_bytes.unwrap())));
+    if let Some(b) = adi_bytes {
+        rec.set("libCoreADI", oneios_common::json::Value::str(sha256_hex(&b)));
+    }
+    if let Some(b) = ssc_bytes {
+        rec.set("libstoreservicescore", oneios_common::json::Value::str(sha256_hex(&b)));
+    }
     let mut list = oneios_common::json::Value::list();
     for f in &files {
         list.push(oneios_common::json::Value::str(f.clone()));

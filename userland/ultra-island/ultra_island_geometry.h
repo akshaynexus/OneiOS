@@ -6,12 +6,20 @@
 
 #define ULTRA_ISLAND_DEFAULT_OFFSET (-5.5)
 #define ULTRA_ISLAND_DEFAULT_SCALE 0.50
+#define ULTRA_ISLAND_IPHONE18_PRO_OFFSET (-4.8)
+#define ULTRA_ISLAND_IPHONE18_PRO_SCALE 0.65
 
 typedef enum {
     ULTRA_ISLAND_STANDARD,
     ULTRA_ISLAND_PUNCH_DOT,
     ULTRA_ISLAND_OFF,
+    ULTRA_ISLAND_IPHONE18_PRO,
 } ultra_island_mode;
+
+static inline bool ultra_island_is_compact_mode(ultra_island_mode mode)
+{
+    return mode == ULTRA_ISLAND_PUNCH_DOT || mode == ULTRA_ISLAND_IPHONE18_PRO;
+}
 
 typedef struct { double x, y, width, height; } ultra_island_rect;
 

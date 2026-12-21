@@ -249,25 +249,49 @@ public struct LogEntry: Codable, Sendable, Identifiable, Equatable {
 public struct DeviceIdentity: Codable, Sendable, Equatable {
     public let model: String
     public let marketingName: String
+    public let guestMarketingName: String
     public let soc: String
     public let iosVersion: String
     public let iosBuild: String
     public let runtimeEngine: String
 
+    enum CodingKeys: String, CodingKey {
+        case model
+        case marketingName
+        case guestMarketingName
+        case soc
+        case iosVersion
+        case iosBuild
+        case runtimeEngine
+    }
+
     public init(
         model: String = "SM-S928B",
         marketingName: String = "Galaxy S24 Ultra",
+        guestMarketingName: String = "iPhone 18 Pro Max",
         soc: String = "Snapdragon 8 Gen 3 (SM8650)",
-        iosVersion: String = "27.0.1",
-        iosBuild: String = "24A446",
+        iosVersion: String = "27.2.1",
+        iosBuild: String = "24B156",
         runtimeEngine: String = "ikernel"
     ) {
         self.model = model
         self.marketingName = marketingName
+        self.guestMarketingName = guestMarketingName
         self.soc = soc
         self.iosVersion = iosVersion
         self.iosBuild = iosBuild
         self.runtimeEngine = runtimeEngine
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? "SM-S928B"
+        self.marketingName = try container.decodeIfPresent(String.self, forKey: .marketingName) ?? "Galaxy S24 Ultra"
+        self.guestMarketingName = try container.decodeIfPresent(String.self, forKey: .guestMarketingName) ?? "iPhone 18 Pro Max"
+        self.soc = try container.decodeIfPresent(String.self, forKey: .soc) ?? "Snapdragon 8 Gen 3 (SM8650)"
+        self.iosVersion = try container.decodeIfPresent(String.self, forKey: .iosVersion) ?? "27.2.1"
+        self.iosBuild = try container.decodeIfPresent(String.self, forKey: .iosBuild) ?? "24B156"
+        self.runtimeEngine = try container.decodeIfPresent(String.self, forKey: .runtimeEngine) ?? "ikernel"
     }
 }
 

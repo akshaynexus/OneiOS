@@ -333,10 +333,10 @@ static NSUInteger syncAperture(UIViewController *controller)
         ++count;
         if (pendingStamp) {
             if (preferences.mode == ULTRA_ISLAND_OFF ||
-                (preferences.mode == ULTRA_ISLAND_PUNCH_DOT &&
+                (ultra_island_is_compact_mode(preferences.mode) &&
                     islandCoverOwnsIdleShape(aperture.content, state.curtain, aperture.compactCover)))
                 applied &= state.offMask && view.maskView == state.offMask;
-            else if (preferences.mode == ULTRA_ISLAND_PUNCH_DOT)
+            else if (ultra_island_is_compact_mode(preferences.mode))
                 applied &= state.compactFrame && !CGRectEqualToRect(view.frame, state.stockFrame);
             else
                 applied &= !state.compactFrame && !state.offMask;
@@ -414,13 +414,22 @@ static void reloadPreferences(NSString *source)
     NSError *readErr = nil;
     NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:url error:&readErr];
     preferences = (ultra_island_preferences){
-        ULTRA_ISLAND_PUNCH_DOT, ULTRA_ISLAND_DEFAULT_OFFSET, ULTRA_ISLAND_DEFAULT_SCALE, false,
+        ULTRA_ISLAND_IPHONE18_PRO, ULTRA_ISLAND_IPHONE18_PRO_OFFSET, ULTRA_ISLAND_IPHONE18_PRO_SCALE, false,
     };
     id mode = plist[@"mode"];
-    if ([mode isEqual:@"off"])
+    if ([mode isEqual:@"off"]) {
         preferences.mode = ULTRA_ISLAND_OFF;
-    else if ([mode isEqual:@"standard"])
+    } else if ([mode isEqual:@"standard"]) {
         preferences.mode = ULTRA_ISLAND_STANDARD;
+    } else if ([mode isEqual:@"punch_dot"]) {
+        preferences.mode = ULTRA_ISLAND_PUNCH_DOT;
+        preferences.top_offset_pt = ULTRA_ISLAND_DEFAULT_OFFSET;
+        preferences.compact_scale = ULTRA_ISLAND_DEFAULT_SCALE;
+    } else if ([mode isEqual:@"iphone18_pro"]) {
+        preferences.mode = ULTRA_ISLAND_IPHONE18_PRO;
+        preferences.top_offset_pt = ULTRA_ISLAND_IPHONE18_PRO_OFFSET;
+        preferences.compact_scale = ULTRA_ISLAND_IPHONE18_PRO_SCALE;
+    }
     NSNumber *offset = plist[@"topOffsetPt"];
     NSNumber *scale = plist[@"compactScale"];
     NSNumber *hideActive = plist[@"hideActive"];
@@ -442,10 +451,16 @@ static void reloadPreferences(NSString *source)
     for (UIViewController *controller in controllers.allObjects)
         views += syncAperture(controller);
 
+    NSString *modeLabel = @"iphone18_pro";
+    if (preferences.mode == ULTRA_ISLAND_STANDARD)
+        modeLabel = @"standard";
+    else if (preferences.mode == ULTRA_ISLAND_OFF)
+        modeLabel = @"off";
+    else if (preferences.mode == ULTRA_ISLAND_PUNCH_DOT)
+        modeLabel = @"punch_dot";
     NSLog(@"oneios-island: preferences reloaded (%@) mode=%@ offset=%.2f scale=%.2f hideActive=%d views=%lu plist=%@",
         source ?: @"unknown",
-        preferences.mode == ULTRA_ISLAND_STANDARD ? @"standard" :
-            (preferences.mode == ULTRA_ISLAND_OFF ? @"off" : @"punch_dot"),
+        modeLabel,
         preferences.top_offset_pt, preferences.compact_scale, preferences.hide_active,
         (unsigned long)views,
         plist ? @"ok" : (readErr ? readErr.localizedDescription : @"defaults"));

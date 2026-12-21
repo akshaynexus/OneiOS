@@ -36,7 +36,11 @@ static void test_models(void)
     assert(ultra_island_supported_model("SM-S928B"));
     assert(ultra_island_supported_model("SM-S938U"));
     assert(ultra_island_supported_model("SM-S948B"));
-    assert(!ultra_island_supported_model("SM-S942U1"));
+    assert(ultra_island_supported_model("SM-S942U1"));
+    assert(ultra_island_supported_model("SM-S941B"));
+    assert(ultra_island_supported_model("SC-51G"));
+    assert(ultra_island_supported_model("SCG36"));
+    assert(!ultra_island_supported_model("SM-S911B"));
     assert(!ultra_island_supported_model("iPhone18,2"));
     assert(!ultra_island_supported_model(NULL));
 }
@@ -94,8 +98,8 @@ static void test_default_layout(void)
 
 static void test_tiers_and_clamps(void)
 {
-    const double widths[] = {480, 440, 440, 360};
-    const double heights[] = {1040, 2860.0 / 3.0, 956, 780};
+    const double widths[] = {480, 440, 440, 430, 393, 360};
+    const double heights[] = {1040, 2860.0 / 3.0, 956, 932, 852, 780};
     for (unsigned i = 0; i < sizeof widths / sizeof widths[0]; ++i) {
         double width = widths[i];
         double height = heights[i];
@@ -111,6 +115,43 @@ static void test_tiers_and_clamps(void)
         covers(big, lens, width);
         assert(small.y < big.y);
     }
+}
+
+static void test_iphone18_pro_island(void)
+{
+    const double widths[] = {480, 440, 430, 393, 360};
+    const double heights[] = {1040, 956, 932, 852, 780};
+    const ultra_island_preferences pro = {
+        ULTRA_ISLAND_IPHONE18_PRO, ULTRA_ISLAND_IPHONE18_PRO_OFFSET, ULTRA_ISLAND_IPHONE18_PRO_SCALE, false,
+    };
+    assert(ultra_island_is_compact_mode(ULTRA_ISLAND_IPHONE18_PRO));
+    assert(ultra_island_is_compact_mode(ULTRA_ISLAND_PUNCH_DOT));
+    assert(!ultra_island_is_compact_mode(ULTRA_ISLAND_STANDARD));
+    assert(!ultra_island_is_compact_mode(ULTRA_ISLAND_OFF));
+
+    for (unsigned i = 0; i < sizeof widths / sizeof widths[0]; ++i) {
+        double width = widths[i];
+        double height = heights[i];
+        ultra_island_rect stock = {(width - 126.0) / 2.0, 11.0, 126.0, 37.0};
+        ultra_island_rect lens = ultra_island_cutout(width, height);
+        ultra_island_layout idle = ultra_island_compute(width, height, stock, 0.9, false, pro);
+        /* Smaller than stock (126x37 pt) yet retains a sleek >= 2:1 capsule pill silhouette. */
+        assert(idle.frame.width < stock.width && idle.frame.width >= idle.frame.height * 2.0);
+        assert(idle.frame.height >= 26.0 && idle.frame.height < stock.height);
+        same(idle.frame.width, 126.0 * ULTRA_ISLAND_IPHONE18_PRO_SCALE);
+        covers(idle.frame, lens, width);
+        same(idle.alpha, 0.9);
+
+        /* Active Live Activities & notifications expand smoothly to stock SpringBoard geometry. */
+        ultra_island_rect active = {(width - 248.0) / 2.0, 11.0, 248.0, 52.0};
+        stock_frame(ultra_island_compute(width, height, active, 1.0, true, pro), active, 1.0);
+    }
+
+    /* Non-finite preferences fall back safely to iPhone 18 Pro defaults. */
+    ultra_island_rect stock = {(393.0 - 126.0) / 2.0, 11.0, 126.0, 37.0};
+    ultra_island_preferences invalid = {ULTRA_ISLAND_IPHONE18_PRO, NAN, INFINITY, false};
+    ultra_island_layout expected = ultra_island_compute(393, 852, stock, 1.0, false, pro);
+    stock_frame(ultra_island_compute(393, 852, stock, 1.0, false, invalid), expected.frame, 1.0);
 }
 
 static void test_modes_and_activity(void)
@@ -131,7 +172,7 @@ static void test_modes_and_activity(void)
     off.hide_active = true;
     stock_frame(ultra_island_compute(480, 1040, stock, 0.8, true, off), stock, 0);
     stock_frame(ultra_island_compute(1040, 480, stock, 0.8, false, off), stock, 0.8);
-    stock_frame(ultra_island_compute(393, 852, stock, 0.8, false, off), stock, 0.8);
+    stock_frame(ultra_island_compute(320, 568, stock, 0.8, false, off), stock, 0.8);
 }
 
 static void test_nonfinite_preferences(void)
@@ -172,9 +213,10 @@ int main(void)
     test_home_grid();
     test_default_layout();
     test_tiers_and_clamps();
+    test_iphone18_pro_island();
     test_modes_and_activity();
     test_nonfinite_preferences();
     test_slider_travel_and_curtains();
-    puts("ultra-island geometry: 7 tests passed");
+    puts("ultra-island geometry: 8 tests passed");
     return 0;
 }

@@ -68,8 +68,9 @@ struct ContentView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("OneiOS")
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                        Text("OneiOS · \(store.snapshot.device.guestMarketingName)")
+                            .font(.system(size: 16.5, weight: .bold, design: .rounded))
+                            .lineLimit(1)
                         Text("\(store.snapshot.device.marketingName)  |  iOS \(store.snapshot.device.iosVersion)")
                             .font(.system(size: 11.5, weight: .medium, design: .rounded))
                             .foregroundStyle(.secondary)

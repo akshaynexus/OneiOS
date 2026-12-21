@@ -13,16 +13,23 @@ private func oneiosNotifyPost(_ name: UnsafePointer<CChar>) -> UInt32
 import Glibc
 #endif
 
-/// Dynamic Island presentation mode for Samsung Ultra punch-hole displays.
+/// Dynamic Island presentation mode for Samsung Galaxy S24/S25/S26 and Ultra punch-hole displays.
 public enum DynamicIslandMode: String, Codable, Sendable, CaseIterable, Identifiable, Equatable {
+    case iphone18Pro = "iphone18_pro"
     case punchDot = "punch_dot"
     case off = "off"
     case standard = "standard"
 
     public var id: String { rawValue }
 
+    /// Whether the mode uses user-tunable compact offset/scale sliders when idle.
+    public var isCompactMode: Bool {
+        self == .iphone18Pro || self == .punchDot
+    }
+
     public var title: String {
         switch self {
+        case .iphone18Pro: return "iPhone 18 Pro"
         case .punchDot: return "Punch Dot"
         case .off: return "Off"
         case .standard: return "Standard"
@@ -31,14 +38,16 @@ public enum DynamicIslandMode: String, Codable, Sendable, CaseIterable, Identifi
 
     public var subtitle: String {
         switch self {
-        case .punchDot: return "Half Size (Recommended for S24/S25/S26 Ultra)"
+        case .iphone18Pro: return "Redesigned smaller Dynamic Island pill (~35% narrower)"
+        case .punchDot: return "Compact cutout dot (Galaxy S24/S25/S26 & Ultra)"
         case .off: return "Hidden when idle (expands for Live Activities)"
-        case .standard: return "Stock iPhone 18,2 geometry"
+        case .standard: return "Stock iPhone 18 Pro Max geometry"
         }
     }
 
     public var symbolName: String {
         switch self {
+        case .iphone18Pro: return "capsule.inset.filled"
         case .punchDot: return "smallcircle.filled.circle.fill"
         case .off: return "eye.slash.fill"
         case .standard: return "capsule.fill"
@@ -79,7 +88,21 @@ public struct DynamicIslandPreferences: Codable, Sendable, Equatable {
         self.updatedAtMs = updatedAtMs
     }
 
-    /// Recommended Samsung Galaxy S24/S25/S26 Ultra preset matching `userland/ultra-island/ultra_island_geometry.h`
+    /// Redesigned smaller iPhone 18 Pro Dynamic Island preset matching
+    /// `userland/ultra-island/ultra_island_geometry.h`
+    /// (`ULTRA_ISLAND_IPHONE18_PRO_OFFSET = -4.8`, `ULTRA_ISLAND_IPHONE18_PRO_SCALE = 0.65`).
+    public static func iphone18ProDefault() -> DynamicIslandPreferences {
+        DynamicIslandPreferences(
+            mode: .iphone18Pro,
+            topOffsetPt: -4.8,
+            compactScale: 0.65,
+            expandOnLiveActivity: true,
+            deviceProfile: "iphone18_pro_max"
+        )
+    }
+
+    /// Recommended Samsung Galaxy S24/S25/S26 & Ultra punch-dot preset matching
+    /// `userland/ultra-island/ultra_island_geometry.h`
     /// (`ULTRA_ISLAND_DEFAULT_OFFSET = -5.5`, `ULTRA_ISLAND_DEFAULT_SCALE = 0.50`).
     public static func samsungUltraDefault() -> DynamicIslandPreferences {
         DynamicIslandPreferences(
@@ -91,14 +114,14 @@ public struct DynamicIslandPreferences: Codable, Sendable, Equatable {
         )
     }
 
-    /// Stock iPhone 18,2 reference preset.
+    /// Stock iPhone 18 Pro Max reference preset.
     public static func stockiPhoneDefault() -> DynamicIslandPreferences {
         DynamicIslandPreferences(
             mode: .standard,
             topOffsetPt: 0.0,
             compactScale: 1.0,
             expandOnLiveActivity: true,
-            deviceProfile: "iphone18_2"
+            deviceProfile: "iphone18_pro_max"
         )
     }
 
@@ -118,7 +141,16 @@ public struct DynamicIslandPreferences: Codable, Sendable, Equatable {
         var width = expanded ? 248.0 : 126.0
         var height = expanded ? 52.0 : 37.0
         var top = 11.0
-        if mode == .punchDot && !showsExpanded {
+        if mode == .iphone18Pro && !showsExpanded {
+            let scale = Self.clamp(compactScale.isFinite ? compactScale : 0.65, to: Self.compactScaleRange)
+            let offset = topOffsetPt.isFinite ? topOffsetPt : -4.8
+            top = Self.clamp(top + offset, to: 0.0 ... 6.7)
+            let minHeight = max(26.0, 6.7 + 23.0 - top)
+            let heightRatio = Self.clamp(0.70 + 0.25 * scale, to: 0.72 ... 0.95)
+            height = Self.clamp(height * heightRatio, to: minHeight ... 1040.0)
+            let minWidth = min(480.0, height * 2.0)
+            width = Self.clamp(width * scale, to: minWidth ... 480.0)
+        } else if mode == .punchDot && !showsExpanded {
             let scale = Self.clamp(compactScale.isFinite ? compactScale : 0.50, to: Self.compactScaleRange)
             let offset = topOffsetPt.isFinite ? topOffsetPt : -5.5
             top = Self.clamp(top + offset, to: 0.0 ... 6.7)
@@ -235,7 +267,7 @@ public struct IslandPreferencesStore: Sendable {
             )
         }
 
-        return .samsungUltraDefault()
+        return .iphone18ProDefault()
     }
 
     @discardableResult

@@ -12,7 +12,9 @@ static double clamp(double value, double lo, double hi)
 bool ultra_island_supported_model(const char *model)
 {
     return model && (strncmp(model, "SM-S928", 7) == 0 ||
-        strncmp(model, "SM-S938", 7) == 0 || strncmp(model, "SM-S948", 7) == 0);
+        strncmp(model, "SM-S938", 7) == 0 || strncmp(model, "SM-S948", 7) == 0 ||
+        strncmp(model, "SM-S942", 7) == 0 || strncmp(model, "SM-S941", 7) == 0 ||
+        strncmp(model, "SC-51G", 6) == 0 || strncmp(model, "SCG36", 5) == 0);
 }
 
 bool ultra_home_grid_enabled(const char *model, const char *enabled)
@@ -43,13 +45,19 @@ double ultra_home_grid_expansion(double width, double height, unsigned long colu
 ultra_island_rect ultra_island_cutout(double width, double height)
 {
     /* SM-S938U survey in s25u-ui, with the same QHD+ geometry on SM-S928.
-     * Smaller tiers scale the physical lens. SM-S948 uses this family profile. */
+     * Smaller tiers scale the physical lens. SM-S948 (S26 Ultra) and SM-S942
+     * (Galaxy S26: 1080x2340@3x = 360x780 pt, 1179x2556@3x = 393x852 pt,
+     * 1290x2796@3x = 430x932 pt, 1320x2868@3x = 440x956 pt) share this profile. */
     double ratio;
     if (fabs(width - 480.0) <= 2.0 && fabs(height - 1040.0) <= 2.0)
         ratio = 1.0;
     else if (fabs(width - 440.0) <= 2.0 &&
         (fabs(height - 2860.0 / 3.0) <= 2.5 || fabs(height - 956.0) <= 2.0))
         ratio = 440.0 / 480.0;
+    else if (fabs(width - 430.0) <= 2.0 && fabs(height - 932.0) <= 2.0)
+        ratio = 430.0 / 480.0;
+    else if (fabs(width - 393.0) <= 2.0 && fabs(height - 852.0) <= 2.0)
+        ratio = 393.0 / 480.0;
     else if (fabs(width - 360.0) <= 2.0 && fabs(height - 780.0) <= 2.0)
         ratio = 0.75;
     else
@@ -73,10 +81,29 @@ ultra_island_layout ultra_island_compute(double width, double height, ultra_isla
         return result;
     }
 
-    if (preferences.mode != ULTRA_ISLAND_PUNCH_DOT || (active && !preferences.hide_active) ||
+    if (!ultra_island_is_compact_mode(preferences.mode) || (active && !preferences.hide_active) ||
         !isfinite(stock.y) || !isfinite(stock.width) || !isfinite(stock.height) ||
         stock.width <= 0.0 || stock.height <= 0.0)
         return result;
+
+    if (preferences.mode == ULTRA_ISLAND_IPHONE18_PRO) {
+        /* Redesigned smaller iPhone 18 Pro Dynamic Island pill (~35% narrower than
+         * stock 126x37 pt) that keeps a true capsule aspect ratio (>= 2:1) while
+         * guaranteeing full coverage of the physical Galaxy S26 / Ultra punch-hole. */
+        double scale = isfinite(preferences.compact_scale)
+            ? preferences.compact_scale : ULTRA_ISLAND_IPHONE18_PRO_SCALE;
+        double offset = isfinite(preferences.top_offset_pt)
+            ? preferences.top_offset_pt : ULTRA_ISLAND_IPHONE18_PRO_OFFSET;
+        scale = clamp(scale, 0.30, 1.0);
+        double top = clamp(11.0 + offset, 0.0, lens.y);
+        double min_height = fmax(26.0, lens.y + lens.height - top);
+        double height_ratio = clamp(0.70 + 0.25 * scale, 0.72, 0.95);
+        double pill_height = clamp(stock.height * height_ratio, min_height, height);
+        double min_width = fmin(width, pill_height * 2.0);
+        double pill_width = clamp(stock.width * scale, min_width, width);
+        result.frame = (ultra_island_rect){(width - pill_width) * 0.5, top, pill_width, pill_height};
+        return result;
+    }
 
     double scale = isfinite(preferences.compact_scale) ? preferences.compact_scale : ULTRA_ISLAND_DEFAULT_SCALE;
     double offset = isfinite(preferences.top_offset_pt) ? preferences.top_offset_pt : ULTRA_ISLAND_DEFAULT_OFFSET;

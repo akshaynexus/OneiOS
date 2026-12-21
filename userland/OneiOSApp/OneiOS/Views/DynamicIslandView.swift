@@ -38,7 +38,7 @@ struct DynamicIslandView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Ultra Punch-Hole Alignment", systemImage: "iphone.gen3")
+                Label("Camera Cutout & Island Alignment", systemImage: "iphone.gen3")
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
                 Spacer()
                 Button {
@@ -147,7 +147,7 @@ struct DynamicIslandView: View {
             .frame(height: 112)
 
             HStack {
-                Text("Cyan ring: physical Ultra camera cutout")
+                Text("Cyan ring: physical Galaxy S26 / Ultra camera cutout")
                     .font(.system(size: 11, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -189,8 +189,8 @@ struct DynamicIslandView: View {
                             HStack(spacing: 6) {
                                 Text(mode.title)
                                     .font(.system(size: 14.5, weight: .semibold, design: .rounded))
-                                if mode == .punchDot {
-                                    Text("Recommended")
+                                if mode == .iphone18Pro {
+                                    Text("iPhone 18 Pro")
                                         .font(.system(size: 10, weight: .bold, design: .rounded))
                                         .foregroundStyle(.cyan)
                                         .padding(.horizontal, 6)
@@ -238,16 +238,30 @@ struct DynamicIslandView: View {
                 Button {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
                         previewExpanded = false
-                        store.resetIslandToUltraDefaults()
+                        store.applyiPhone18ProIslandDefaults()
                     }
                 } label: {
-                    Label("Ultra Defaults", systemImage: "arrow.counterclockwise")
+                    Label("18 Pro", systemImage: "capsule.inset.filled")
                         .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                 }
                 .buttonStyle(.plain)
                 .oneiosGlassCapsule(tint: .cyan, interactive: true)
+
+                Button {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        previewExpanded = false
+                        store.resetIslandToUltraDefaults()
+                    }
+                } label: {
+                    Label("Dot Reset", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                .oneiosGlassCapsule(tint: nil, interactive: true)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -268,7 +282,7 @@ struct DynamicIslandView: View {
                 } onEditingChanged: { editing in
                     finishGeometryEdit(editing)
                 }
-                .disabled(prefs.mode != .punchDot)
+                .disabled(!prefs.mode.isCompactMode)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -289,7 +303,7 @@ struct DynamicIslandView: View {
                 } onEditingChanged: { editing in
                     finishGeometryEdit(editing)
                 }
-                .disabled(prefs.mode != .punchDot)
+                .disabled(!prefs.mode.isCompactMode)
             }
 
             Toggle(isOn: Binding(

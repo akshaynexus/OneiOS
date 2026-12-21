@@ -7,6 +7,7 @@
 //! command line; 3 the bootstrap stub's own failure (an unbound symbol or a
 //! missing init export), a failing qemu run, or no way to build the stub.
 
+pub mod adi;
 pub mod boot;
 pub mod deps;
 pub mod elf;
@@ -51,6 +52,15 @@ pub enum Command {
         /// the text of a boot's log (`phone log --save FILE`, a pulled ioslog.txt)
         log: PathBuf,
     },
+    /// Audit Apple Music Android's ADI libraries (libCoreADI.so, libstoreservicescore.so)
+    /// for ARM64 ELF, Bionic, relocation, and JNI initialization compatibility
+    Adi {
+        /// unpacked CoreFP directory (DIR or DIR/lib/arm64-v8a)
+        dir: PathBuf,
+        /// emit structured JSON report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -73,6 +83,7 @@ pub fn main(command: Command) -> i32 {
         Command::Deps { so, check } => deps::main(&so, check),
         Command::Run { so, opts } => run::main(&so, &opts),
         Command::Boot { log } => boot::main(&log),
+        Command::Adi { dir, json } => adi::main(&dir, json),
     }
 }
 

@@ -1,9 +1,10 @@
 # Ultra Dynamic Island for iKernel
 
-The SpringBoard dylib aligns the idle Island with the Samsung Ultra front camera. The constructor requires
-the SpringBoard bundle identifier and a supported `ONEIOS_ULTRA_MODEL` (`SM-S928*`, `SM-S938*` or
-`SM-S948*`). The 480 × 1040 pt portrait profile models a 23 pt lens at y=6.7 pt. The 440 pt and
-360 pt tiers scale the lens. S26 Ultra uses the same family profile pending a phone measurement.
+The SpringBoard dylib aligns the idle Island with the Samsung Galaxy S24/S25/S26 and Ultra front camera.
+The constructor requires the SpringBoard bundle identifier and a supported `ONEIOS_ULTRA_MODEL`
+(`SM-S928*`, `SM-S938*`, `SM-S948*`, `SM-S942*`, `SM-S941*`, `SC-51G*`, or `SCG36*`). The 480 × 1040 pt
+portrait profile models a 23 pt lens at y=6.7 pt. The 440 × 956 pt (iPhone 18 Pro Max), 430 × 932 pt,
+393 × 852 pt (Galaxy S26 default), and 360 × 780 pt (Galaxy S26 physical 1080×2340 @3x) tiers scale the lens.
 
 ## SpringBoard layout
 
@@ -71,10 +72,10 @@ preserves the user's compact settings. Reset to S24 Ultra Default restores the c
 
 | Key | Default | Effect |
 |---|---|---|
-| `mode` | `punch_dot` | Compact when idle. `off` hides the idle pill. `standard` restores stock geometry and opacity. |
-| `topOffsetPt` | `-5.5` | Offset from the 11 pt reference top. The slider spans −11.0 to −4.3 pt, giving 0 to 6.7 pt of travel on the 480 pt tier. |
-| `compactScale` | `0.50` | Scale stock dimensions by 0.30–1.0. Height is at least 24 pt and grows as needed to cover the lens. |
-| `hideActive` | `false` | Inverse of Expand for Live Activities. When set, `punch_dot` keeps activities compact and `off` hides them. Privacy indicators keep stock layout. |
+| `mode` | `iphone18_pro` | Redesigned smaller iPhone 18 Pro Dynamic Island pill (~35% narrower capsule when idle). `punch_dot` shrinks to a camera-cutout dot. `off` hides the idle pill. `standard` restores stock iPhone 18 Pro Max geometry and opacity. |
+| `topOffsetPt` | `-4.8` (`-5.5` in `punch_dot`) | Offset from the 11 pt reference top. The slider spans −11.0 to −4.3 pt, giving 0 to 6.7 pt of travel on the 480 pt tier and scaling to the active lens height on Galaxy S26 tiers. |
+| `compactScale` | `0.65` (`0.50` in `punch_dot`) | Scale stock dimensions by 0.30–1.0. `iphone18_pro` keeps a slim capsule (>= 26 pt tall, >= 2:1 aspect); `punch_dot` keeps height >= 24 pt; both grow as needed to cover the lens. |
+| `hideActive` | `false` | Inverse of Expand for Live Activities. When set, compact modes keep activities compact and `off` hides them. Privacy indicators always keep stock layout. |
 
 ## Host checks
 

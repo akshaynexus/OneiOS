@@ -57,6 +57,8 @@ static NSString *const kOneiOSTelemetryUpdatedNotification = @"org.oneios.Teleme
 
 static const double kUltraDefaultTopOffset = -5.5;
 static const double kUltraDefaultCompactScale = 0.50;
+static const double kIPhone18ProTopOffset = -4.8;
+static const double kIPhone18ProCompactScale = 0.65;
 static const NSUInteger kSparklineMaxSamples = 120;
 
 /* -------------------------------------------------------------------------- */
@@ -818,13 +820,14 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         return;
     }
 
-    NSString *device = as_string(snap[@"device"]) ?: @"Galaxy Ultra";
+    NSString *device = as_string(snap[@"device"]) ?: @"Android Host";
+    NSString *guest = as_string(snap[@"guest_model"]) ?: @"iPhone 18 Pro Max";
     NSString *engine = as_string(snap[@"engine"]) ?: @"ikernel";
     double uptime = 0.0;
     get_double(snap, @"uptime_s", &uptime);
     unsigned long up = (unsigned long)llround(uptime);
-    _heroDeviceLabel.text = device;
-    _heroSubtitleLabel.text = [NSString stringWithFormat:@"%@  ·  up %lum %02lus", engine, up / 60, up % 60];
+    _heroDeviceLabel.text = guest;
+    _heroSubtitleLabel.text = [NSString stringWithFormat:@"%@ · %@ · up %lum %02lus", device, engine, up / 60, up % 60];
 
     NSDictionary *th = as_dict(snap[@"thermal"]);
     NSString *thState = as_string(th[@"state"]) ?: @"unknown";
@@ -1996,9 +1999,18 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
             visible,
         };
     }
-    /* punch_dot */
+    /* iphone18_pro & punch_dot */
     if (previewActive && !hideActive) {
         return (OneiOSIslandPreviewMetrics){ activeW, activeH, stockY, YES };
+    }
+    if ([mode isEqualToString:@"iphone18_pro"]) {
+        double scale = fmin(fmax(compactScale, 0.30), 1.0);
+        double top = fmin(fmax(stockY + topOffsetPt, 0.0), lensY);
+        double minH = fmax(26.0, lensY + lensD - top);
+        double heightRatio = fmin(fmax(0.70 + 0.25 * scale, 0.72), 0.95);
+        double h = fmax((previewActive ? activeH : stockH) * heightRatio, minH);
+        double w = fmin(fmax((previewActive ? activeW : stockW) * scale, fmin(480.0, h * 2.0)), 480.0);
+        return (OneiOSIslandPreviewMetrics){ w, h, top, YES };
     }
     double scale = fmin(fmax(compactScale, 0.30), 1.0);
     double top = fmin(fmax(stockY + topOffsetPt, 0.0), lensY);
@@ -2023,9 +2035,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         self.opaque = NO;
         self.backgroundColor = UIColor.clearColor;
         self.contentMode = UIViewContentModeRedraw;
-        _mode = @"punch_dot";
-        _topOffsetPt = kUltraDefaultTopOffset;
-        _compactScale = kUltraDefaultCompactScale;
+        _mode = @"iphone18_pro";
+        _topOffsetPt = kIPhone18ProTopOffset;
+        _compactScale = kIPhone18ProCompactScale;
         _hideActive = NO;
         _previewActive = NO;
     }
@@ -2295,7 +2307,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     self.tableView.tableHeaderView = _previewHeaderWrapper;
 
     /* Controls instantiated once and hosted cleanly in InsetGrouped cells */
-    _modeControl = [[UISegmentedControl alloc] initWithItems:@[ @"Punch Dot", @"Off", @"Standard" ]];
+    _modeControl = [[UISegmentedControl alloc] initWithItems:@[ @"18 Pro", @"Punch Dot", @"Off", @"Standard" ]];
     _modeControl.translatesAutoresizingMaskIntoConstraints = NO;
     _modeControl.selectedSegmentIndex = 0;
     [_modeControl addTarget:self action:@selector(onModeChanged) forControlEvents:UIControlEventValueChanged];
@@ -2362,9 +2374,10 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
 - (NSString *)selectedModeString {
     switch (_modeControl.selectedSegmentIndex) {
-        case 1: return @"off";
-        case 2: return @"standard";
-        default: return @"punch_dot";
+        case 1: return @"punch_dot";
+        case 2: return @"off";
+        case 3: return @"standard";
+        default: return @"iphone18_pro";
     }
 }
 
@@ -2380,7 +2393,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _offsetCell.valueLabel.text = [NSString stringWithFormat:@"%+.1f pt", offset];
     _scaleCell.valueLabel.text = [NSString stringWithFormat:@"%.2fx · %.0f×%.0f pt", scale, m.width, m.height];
 
-    BOOL compactEditable = [mode isEqualToString:@"punch_dot"];
+    BOOL compactEditable = [mode isEqualToString:@"iphone18_pro"] || [mode isEqualToString:@"punch_dot"];
     _expandSwitch.enabled = ![mode isEqualToString:@"standard"];
     _offsetCell.slider.enabled = compactEditable;
     _scaleCell.slider.enabled = compactEditable;
@@ -2402,7 +2415,10 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         _geometryReadoutLabel.text = [NSString stringWithFormat:@"Active Preview · %.0f × %.0f pt · y %.1f pt",
                                                                 m.width, m.height, m.top];
     } else if ([mode isEqualToString:@"standard"]) {
-        _geometryReadoutLabel.text = [NSString stringWithFormat:@"Standard · %.0f × %.0f pt · y %.1f pt",
+        _geometryReadoutLabel.text = [NSString stringWithFormat:@"iPhone 18 Pro Max Stock · %.0f × %.0f pt · y %.1f pt",
+                                                                m.width, m.height, m.top];
+    } else if ([mode isEqualToString:@"iphone18_pro"]) {
+        _geometryReadoutLabel.text = [NSString stringWithFormat:@"iPhone 18 Pro · %.0f × %.0f pt · y %.1f pt",
                                                                 m.width, m.height, m.top];
     } else {
         _geometryReadoutLabel.text = [NSString stringWithFormat:@"Punch Dot · %.0f × %.0f pt · y %.1f pt",
@@ -2413,16 +2429,18 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 - (void)loadPreferences {
     NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:kOneiOSIslandPlistPath];
     _loadedPreferences = plist ?: @{};
-    NSString *mode = as_string(plist[@"mode"]) ?: @"punch_dot";
-    if ([mode isEqualToString:@"off"]) {
+    NSString *mode = as_string(plist[@"mode"]) ?: @"iphone18_pro";
+    if ([mode isEqualToString:@"punch_dot"]) {
         _modeControl.selectedSegmentIndex = 1;
-    } else if ([mode isEqualToString:@"standard"]) {
+    } else if ([mode isEqualToString:@"off"]) {
         _modeControl.selectedSegmentIndex = 2;
+    } else if ([mode isEqualToString:@"standard"]) {
+        _modeControl.selectedSegmentIndex = 3;
     } else {
         _modeControl.selectedSegmentIndex = 0;
     }
-    double offset = kUltraDefaultTopOffset;
-    double scale = kUltraDefaultCompactScale;
+    double offset = [mode isEqualToString:@"punch_dot"] ? kUltraDefaultTopOffset : kIPhone18ProTopOffset;
+    double scale = [mode isEqualToString:@"punch_dot"] ? kUltraDefaultCompactScale : kIPhone18ProCompactScale;
     BOOL hideActive = NO;
     get_double(plist, @"topOffsetPt", &offset);
     get_double(plist, @"compactScale", &scale);
@@ -2440,7 +2458,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
     _statusText = plist
         ? @"Loaded your saved Island settings."
-        : @"Using Galaxy S24 Ultra defaults (plist created on first change).";
+        : @"Using iPhone 18 Pro smaller Dynamic Island defaults (plist created on first change).";
 }
 
 - (void)onPreviewToggleChanged {
@@ -2492,8 +2510,19 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     [self savePreferencesForPreview:NO];
 }
 
-- (void)resetS24UltraPreset {
+- (void)applyIPhone18ProPreset {
     _modeControl.selectedSegmentIndex = 0;
+    _topOffset = kIPhone18ProTopOffset;
+    _offsetCell.slider.value = (float)kIPhone18ProTopOffset;
+    _compactScale = kIPhone18ProCompactScale;
+    _scaleCell.slider.value = (float)kIPhone18ProCompactScale;
+    _expandSwitch.on = YES;
+    _previewActiveSwitch.on = NO;
+    [self onPrefsChangedImmediate];
+}
+
+- (void)resetS24UltraPreset {
+    _modeControl.selectedSegmentIndex = 1;
     _topOffset = kUltraDefaultTopOffset;
     _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
     _compactScale = kUltraDefaultCompactScale;
@@ -2504,7 +2533,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 }
 
 - (void)applyStockPreset {
-    _modeControl.selectedSegmentIndex = 2;
+    _modeControl.selectedSegmentIndex = 3;
     [self onModeChanged];
 }
 
@@ -2524,7 +2553,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         @"compactScale" : @(scale),
         @"hideActive" : @(!expand),
         @"expandOnLiveActivity" : @(expand),
-        @"deviceProfile" : [mode isEqualToString:@"standard"] ? @"iphone18_2" : @"samsung_ultra",
+        @"deviceProfile" : ([mode isEqualToString:@"standard"] || [mode isEqualToString:@"iphone18_pro"])
+            ? @"iphone18_pro_max" : @"samsung_ultra",
         @"updatedAtMs" : @(_lastSaveStamp),
     }];
 
@@ -2590,7 +2620,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     switch (section) {
         case 0: return 3; /* Mode segmented control, Show Active switch, Preview Active switch */
         case 1: return 2; /* Top Offset slider, Compact Scale slider */
-        case 2: return 2; /* Reset S24 Ultra, Stock iPhone */
+        case 2: return 3; /* iPhone 18 Pro, Reset S26/Ultra Dot, Stock iPhone 18 Pro Max */
         default: return 0;
     }
 }
@@ -2608,7 +2638,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
     if (section == 1) {
-        return @"Vertical offset stays bounded so the compact pill always covers the S24 Ultra front camera lens.";
+        return @"Vertical offset stays bounded so the compact pill always covers the Galaxy S26 / Ultra front camera lens.";
     }
     if (section == 2) {
         return _statusText;
@@ -2668,12 +2698,17 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
     }
     if (indexPath.row == 0) {
-        cell.textLabel.text = @"Reset to S24 Ultra Default";
+        cell.textLabel.text = @"iPhone 18 Pro Compact Island";
         cell.textLabel.textColor = UIColor.systemBlueColor;
-        cell.imageView.image = oneios_symbol(@"arrow.counterclockwise", UIImageSymbolScaleMedium);
+        cell.imageView.image = oneios_symbol(@"capsule.inset.filled", UIImageSymbolScaleMedium);
         cell.imageView.tintColor = UIColor.systemBlueColor;
+    } else if (indexPath.row == 1) {
+        cell.textLabel.text = @"Reset to S26 / Ultra Punch Dot";
+        cell.textLabel.textColor = UIColor.labelColor;
+        cell.imageView.image = oneios_symbol(@"arrow.counterclockwise", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.secondaryLabelColor;
     } else {
-        cell.textLabel.text = @"Stock iPhone Layout";
+        cell.textLabel.text = @"Stock iPhone 18 Pro Max Layout";
         cell.textLabel.textColor = UIColor.labelColor;
         cell.imageView.image = oneios_symbol(@"iphone.gen3", UIImageSymbolScaleMedium);
         cell.imageView.tintColor = UIColor.secondaryLabelColor;
@@ -2687,8 +2722,10 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section != 2) return;
     if (indexPath.row == 0) {
-        [self resetS24UltraPreset];
+        [self applyIPhone18ProPreset];
     } else if (indexPath.row == 1) {
+        [self resetS24UltraPreset];
+    } else if (indexPath.row == 2) {
         [self applyStockPreset];
     }
 }

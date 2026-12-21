@@ -1899,16 +1899,38 @@ fn sanitize_camera_orientation() {
     }
 }
 
-/// Ensures non-identifying iPhone DeviceTree format descriptors needed by MobileGestalt and `adid`
-/// (such as `/product/udid-version = 2`) exist even on older staged `registry.bin` files.
-/// Never overwrites existing properties and never fabricates serials, ECIDs, or device identities.
+/// Ensures non-identifying iPhone DeviceTree format and UI presentation descriptors needed by
+/// MobileGestalt, Settings/About, SpringBoard Dynamic Island, and `adid` exist even on older
+/// staged `registry.bin` files. Never overwrites existing properties and never fabricates
+/// serials, ECIDs, or hardware attestation identities.
 fn ensure_device_identity_props() {
     if !identity::phone() {
         return;
     }
+    let is_v54 = identity::get().machine().to_bytes() == b"iPhone18,2";
+    ensure_device_identity_props_for(is_v54);
+}
+
+fn ensure_device_identity_props_for(is_v54: bool) {
     for n in building_nodes().iter_mut() {
-        if n.name == b"product" && n.planes & 2 != 0 && n.props.get(b"udid-version").is_none() {
-            set_prop(&mut n.props, b"udid-version", vbytes(&2u32.to_le_bytes()));
+        if n.name == b"product" && n.planes & 2 != 0 {
+            if n.props.get(b"udid-version").is_none() {
+                set_prop(&mut n.props, b"udid-version", vbytes(&2u32.to_le_bytes()));
+            }
+            if is_v54 {
+                if n.props.get(b"product-name").is_none() {
+                    set_prop(&mut n.props, b"product-name", vbytes(b"iPhone 18 Pro Max\0"));
+                }
+                if n.props.get(b"product-description").is_none() {
+                    set_prop(&mut n.props, b"product-description", vbytes(b"iPhone 18 Pro Max\0"));
+                }
+                if n.props.get(b"artwork-device-subtype").is_none() {
+                    set_prop(&mut n.props, b"artwork-device-subtype", vbytes(&2868u32.to_le_bytes()));
+                }
+                if n.props.get(b"island-notch-location").is_none() {
+                    set_prop(&mut n.props, b"island-notch-location", vbytes(&144u32.to_le_bytes()));
+                }
+            }
         }
     }
 }
@@ -10775,6 +10797,35 @@ mod tests {
         assert_eq!(
             g_nodes()[0].props.get(b"udid-version").map(|v| v.s.as_slice()),
             Some(&1u32.to_le_bytes()[..])
+        );
+
+        // V54AP (iPhone18,2) populates UI-facing iPhone 18 Pro Max presentation descriptors
+        // when missing, without fabricating serial/ECID or overwriting existing entries.
+        ensure_device_identity_props_for(true);
+        assert_eq!(
+            g_nodes()[0].props.get(b"product-name").map(|v| v.s.as_slice()),
+            Some(b"iPhone 18 Pro Max\0".as_slice())
+        );
+        assert_eq!(
+            g_nodes()[0].props.get(b"product-description").map(|v| v.s.as_slice()),
+            Some(b"iPhone 18 Pro Max\0".as_slice())
+        );
+        assert_eq!(
+            g_nodes()[0].props.get(b"artwork-device-subtype").map(|v| v.s.as_slice()),
+            Some(&2868u32.to_le_bytes()[..])
+        );
+        assert_eq!(
+            g_nodes()[0].props.get(b"island-notch-location").map(|v| v.s.as_slice()),
+            Some(&144u32.to_le_bytes()[..])
+        );
+        assert!(g_nodes()[0].props.get(b"serial-number").is_none());
+        assert!(g_nodes()[0].props.get(b"unique-chip-id").is_none());
+
+        set_prop(&mut building_nodes()[0].props, b"product-name", vbytes(b"Custom\0"));
+        ensure_device_identity_props_for(true);
+        assert_eq!(
+            g_nodes()[0].props.get(b"product-name").map(|v| v.s.as_slice()),
+            Some(b"Custom\0".as_slice())
         );
 
         *building_registry() = saved_reg;

@@ -564,8 +564,11 @@ fn phone_chosen_added() -> Vec<Kv> {
 fn device_added(kind: DeviceKind, name: &str) -> Vec<Kv> {
     if name == "product" && kind == DeviceKind::PhoneV54 {
         // Hosted OneiOS machine.rs + device-iphone18,2.toml parity: our scanout surface is 8-bit sRGB
-        // (matching OneiOSDisplay.cpp) and CoreUI/MobileGestalt need the Pro Max @3x phone artwork traits.
+        // (matching OneiOSDisplay.cpp), CoreUI/MobileGestalt need the Pro Max @3x phone artwork traits,
+        // and UI-facing product strings present as iPhone 18 Pro Max without altering hardware attestation.
         return vec![
+            kv("product-name", Value::Data(b"iPhone 18 Pro Max\0".to_vec())),
+            kv("product-description", Value::Data(b"iPhone 18 Pro Max\0".to_vec())),
             kv("artwork-device-idiom", Value::Data(b"phone\0".to_vec())),
             kv("artwork-scale-factor", Value::Data(u32(3))),
             kv("artwork-device-subtype", Value::Data(u32(2868))),
@@ -1967,6 +1970,8 @@ mod tests {
         let product = dt_root.children.iter().find(|c| c.name == "product").unwrap();
         assert!(product.props.get("exclaves-enabled").is_none());
         assert!(product.props.get("has-exclaves").is_none());
+        assert_eq!(product.props.get("product-name"), Some(&Value::Data(b"iPhone 18 Pro Max\0".to_vec())));
+        assert_eq!(product.props.get("product-description"), Some(&Value::Data(b"iPhone 18 Pro Max\0".to_vec())));
         assert_eq!(product.props.get("artwork-display-gamut"), Some(&Value::Data(b"sRGB\0".to_vec())));
         assert_eq!(product.props.get("artwork-device-subtype"), Some(&Value::Data(u32(2868))));
         assert_eq!(product.props.get("artwork-scale-factor"), Some(&Value::Data(u32(3))));

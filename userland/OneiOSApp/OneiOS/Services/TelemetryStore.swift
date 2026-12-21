@@ -109,7 +109,16 @@ public final class TelemetryStore {
 
     public func updateIslandMode(_ mode: DynamicIslandMode) {
         islandPreferences.mode = mode
-        islandPreferences.deviceProfile = mode == .standard ? "iphone18_2" : "samsung_ultra"
+        switch mode {
+        case .iphone18Pro:
+            islandPreferences.topOffsetPt = -4.8
+            islandPreferences.compactScale = 0.65
+            islandPreferences.deviceProfile = "iphone18_pro_max"
+        case .standard:
+            islandPreferences.deviceProfile = "iphone18_pro_max"
+        case .punchDot, .off:
+            islandPreferences.deviceProfile = "samsung_ultra"
+        }
         persistIslandPreferences()
     }
 
@@ -129,6 +138,11 @@ public final class TelemetryStore {
         }
         pendingIslandPreview = update
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(125), execute: update)
+    }
+
+    public func applyiPhone18ProIslandDefaults() {
+        islandPreferences = .iphone18ProDefault()
+        persistIslandPreferences()
     }
 
     public func resetIslandToUltraDefaults() {
