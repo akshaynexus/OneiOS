@@ -2265,12 +2265,13 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         );
     }
     if spawn_container[0] == 0 && !envp.is_null() {
-        // Fallback when launchd/runningboardd passes the app's Data container via
-        // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
+        // Fallback when launchd/runningboardd passes the app's or system daemon's Data container
+        // via CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
         let is_container_home = |v: &[u8]| {
             v.starts_with(b"/private/var/mobile/Containers/Data/")
                 || v.starts_with(b"/var/mobile/Containers/Data/")
                 || v.starts_with(b"/private/var/containers/Data/")
+                || v.starts_with(b"/var/containers/Data/")
         };
         let mut found: Option<&[u8]> = None;
         // SAFETY: envp is a null-terminated array of strdup'd C strings.

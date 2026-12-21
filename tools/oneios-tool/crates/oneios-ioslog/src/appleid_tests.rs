@@ -122,3 +122,22 @@ fn plain_and_ioslog_text_files_are_read_together() {
     assert_eq!(json["kernel"].as_array().unwrap().len(), 2);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn ikernel_fairplay_and_acm_selector_refusals_are_classified() {
+    let mut scan = Scan::new();
+    let lines = [
+        "[ 10.100] ikernel: appleid: adid[228] fairplay: opened FairPlayIOKit diagnostic stub (type 0)",
+        "[ 10.101] ikernel: appleid: adid[228] fairplay: selector 100 (in=144 out=144) -> 0xe00002c7 (unsupported: hardware FairPlay/SEP required)",
+        "[ 10.200] ikernel: appleid: ctkd[90] acm: opened AppleCredentialManager diagnostic stub (type 0)",
+        "[ 10.201] ikernel: appleid: ctkd[90] acm: selector 0 (in=16 out=64) -> 0xe00002c7 (unsupported: Apple SEP required)",
+    ];
+    for line in lines {
+        scan.add(None, "kernel", line, line);
+    }
+    let json = scan.json(&["test".to_string()]);
+    assert_eq!(json["stopped"]["step"], "fairplay");
+    assert_eq!(step(&json, "fairplay")["state"], "failed");
+    assert_eq!(step(&json, "keychain")["state"], "failed");
+    assert_eq!(json["kernel"].as_array().unwrap().len(), 4);
+}

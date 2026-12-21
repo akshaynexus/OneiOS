@@ -213,7 +213,10 @@ fn steps() -> Vec<Step> {
             whose: Whose::Ours,
             next: "native iKernel has no FairPlayIOKit driver: adid's provisioning has no device side (hosted XNU has the 0118 software bridge)",
             ok: vec![re(r"FairPlayIOKit started in software"), re(r"oneios-fairplay: selector 100 .*: 0x0\b")],
-            fail: vec![re(r"ikernel: appleid: \S+\[\d+\] IOKit lookup failed: no service: .*FairPlay")],
+            fail: vec![
+                re(r"ikernel: appleid: \S+\[\d+\] IOKit lookup failed: no service: .*FairPlay"),
+                re(r"ikernel: appleid: \S+\[\d+\] fairplay: selector \d+ .* -> 0xe00002c7\b"),
+            ],
             fail_from: &[],
         },
         Step {
@@ -253,7 +256,11 @@ fn steps() -> Vec<Step> {
             whose: Whose::Ours,
             next: "ctkd's ACM context needs the Secure Enclave; the hosted Apple ID shim downgrades akd's passcode-bound writes",
             ok: vec![],
-            fail: vec![re(r"ACMContextCreate failed"), re(r"NSOSStatusErrorDomain Code=-26276\b")],
+            fail: vec![
+                re(r"ACMContextCreate failed"),
+                re(r"NSOSStatusErrorDomain Code=-26276\b"),
+                re(r"ikernel: appleid: \S+\[\d+\] acm: selector \d+ .* -> 0xe00002c7\b"),
+            ],
             fail_from: &[],
         },
         Step {

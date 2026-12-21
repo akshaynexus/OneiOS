@@ -321,6 +321,10 @@ pub fn dev_from_linux(dev: u64) -> i32 {
 const kModeAttr: &CStr = c"user.idroid.mode";
 const kOwnerAttr: &CStr = c"user.idroid.owner";
 const kFlagsAttr: &CStr = c"user.idroid.flags";
+const kDpClassAttr: &CStr = c"user.idroid.dpclass";
+
+/// Default Darwin Data Protection class (`PROTECTION_CLASS_D`, No Protection).
+pub const kDefaultProtectionClass: u32 = 4;
 
 /// The C++ `const char* host_path` (null when the call names a descriptor).
 #[inline]
@@ -581,6 +585,88 @@ pub fn get_guest_flags(host_path: Option<&CStr>, fd: c_int, follow: bool) -> u32
     }
 }
 
+/// Persists Darwin Data Protection class metadata (`PROTECTION_CLASS_A..CX`, 1..=7, or
+/// `PROTECTION_CLASS_DIR_NONE = 0` on a directory) in `user.idroid.dpclass`.
+///
+/// This tracks file-class metadata for daemons such as `adid`, `akd`, `securityd`, and
+/// `containermanagerd` without claiming Secure Enclave hardware encryption.
+pub fn set_protection_class(host_path: Option<&CStr>, fd: c_int, cls: u32, follow: bool) -> c_int {
+    if sealed(host_path, fd) {
+        return EROFS_;
+    }
+    // SAFETY: zeroed stat is a valid out buffer.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    let r = stat_of(host_path, fd, follow, &mut st);
+    if r != 0 {
+        return err(errno());
+    }
+    if !s_isreg(st.st_mode) && !s_isdir(st.st_mode) {
+        return ENOTSUP_;
+    }
+    if cls == 0 {
+        if !s_isdir(st.st_mode) {
+            return EINVAL_;
+        }
+        removex(host_path, fd, follow, kDpClassAttr);
+        return 0;
+    }
+    if !(1..=7).contains(&cls) {
+        return EINVAL_;
+    }
+    if cls == kDefaultProtectionClass {
+        removex(host_path, fd, follow, kDpClassAttr);
+        return 0;
+    }
+    let r = setx(host_path, fd, follow, kDpClassAttr, (&cls as *const u32).cast(), 4);
+    if r != 0 {
+        let e = errno();
+        if e != libc::ENOTSUP && e != libc::EOPNOTSUPP {
+            return err(e);
+        }
+    }
+    0
+}
+
+/// Reads the persisted Darwin Data Protection class (defaulting to `PROTECTION_CLASS_D` = 4).
+pub fn get_protection_class(host_path: Option<&CStr>, fd: c_int, follow: bool) -> u32 {
+    if host_path.is_some() && is_immutable_system_path(host_path) {
+        return kDefaultProtectionClass;
+    }
+    let mut cls: u32 = 0;
+    let n = getx(host_path, fd, follow, kDpClassAttr, (&mut cls as *mut u32).cast(), 4);
+    if n == 4 && (1..=7).contains(&cls) {
+        cls
+    } else {
+        kDefaultProtectionClass
+    }
+}
+
+/// Applies the parent directory's persisted Data Protection class (when non-default) to a newly
+/// created child file or directory, matching APFS inheritance semantics.
+pub fn inherit_protection_class(host_path: &CStr, fd: c_int) {
+    if is_immutable_system_path(Some(host_path)) {
+        return;
+    }
+    let bytes = host_path.to_bytes();
+    let trimmed = bytes.strip_suffix(b"/").unwrap_or(bytes);
+    let Some(slash) = trimmed.iter().rposition(|&b| b == b'/') else {
+        return;
+    };
+    if slash == 0 || slash >= path::kMax {
+        return;
+    }
+    let mut parent = [0u8; path::kMax];
+    parent[..slash].copy_from_slice(&trimmed[..slash]);
+    parent[slash] = 0;
+    let Ok(parent_c) = CStr::from_bytes_until_nul(&parent) else {
+        return;
+    };
+    let parent_cls = get_protection_class(Some(parent_c), -1, true);
+    if parent_cls != kDefaultProtectionClass && (1..=7).contains(&parent_cls) {
+        let _ = set_protection_class(Some(host_path), fd, parent_cls, true);
+    }
+}
+
 /// darwin.cpp's external helper (not in darwin.h): the owner a file without the owner xattr has.
 /// Without a recorded owner: the mobile user's home is mobile's (501), the rest root's.
 pub fn default_owner(host_path: Option<&CStr>, fd: c_int) -> u32 {
@@ -771,6 +857,55 @@ mod tests {
             assert_eq!(libc::fstat(lfd, &mut lst), 0);
             assert!(s_islnk(lst.st_mode));
             libc::close(lfd);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_protection_class_persists_and_validates() {
+        let dir = std::env::temp_dir().join(format!("ikernel-dpclass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("adi.pb");
+        std::fs::write(&file, b"state").unwrap();
+
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        let file_c = CString::new(file.to_str().unwrap()).unwrap();
+
+        // Default class before any explicit set is PROTECTION_CLASS_D (4).
+        assert_eq!(get_protection_class(Some(&file_c), -1, true), kDefaultProtectionClass);
+
+        // Out-of-range classes and class 0 on a regular file are rejected with EINVAL.
+        assert_eq!(set_protection_class(Some(&file_c), -1, 0, true), EINVAL_);
+        assert_eq!(set_protection_class(Some(&file_c), -1, 8, true), EINVAL_);
+        assert_eq!(set_protection_class(Some(&file_c), -1, 99, true), EINVAL_);
+
+        // Valid class C (3) persists when host filesystem supports user.* xattrs.
+        assert_eq!(set_protection_class(Some(&file_c), -1, 3, true), 0);
+        let probe = unsafe {
+            libc::getxattr(file_c.as_ptr(), kDpClassAttr.as_ptr(), core::ptr::null_mut(), 0)
+        };
+        if probe == 4 {
+            assert_eq!(get_protection_class(Some(&file_c), -1, true), 3);
+            // Resetting to default class D (4) clears the xattr and reads back as 4.
+            assert_eq!(set_protection_class(Some(&file_c), -1, 4, true), 0);
+            assert_eq!(get_protection_class(Some(&file_c), -1, true), 4);
+        }
+
+        // Class 0 (PROTECTION_CLASS_DIR_NONE) is accepted on directories.
+        assert_eq!(set_protection_class(Some(&dir_c), -1, 3, true), 0);
+        assert_eq!(set_protection_class(Some(&dir_c), -1, 0, true), 0);
+        assert_eq!(get_protection_class(Some(&dir_c), -1, true), kDefaultProtectionClass);
+
+        // Parent directory class C (3) is inherited by newly created children.
+        assert_eq!(set_protection_class(Some(&dir_c), -1, 3, true), 0);
+        let child = dir.join("inherited.pb");
+        std::fs::write(&child, b"child").unwrap();
+        let child_c = CString::new(child.to_str().unwrap()).unwrap();
+        inherit_protection_class(&child_c, -1);
+        if probe == 4 {
+            assert_eq!(get_protection_class(Some(&child_c), -1, true), 3);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

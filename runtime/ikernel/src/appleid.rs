@@ -12,6 +12,10 @@
 //!
 //! Lines, all `ikernel: appleid: `:
 //! - `NAME[PID] IOKit lookup failed: no service: MATCHING` once per process and matching dictionary;
+//! - `NAME[PID] fairplay: opened FairPlayIOKit diagnostic stub (type N)` once per process and client type;
+//! - `NAME[PID] fairplay: selector N (in=X out=Y) -> 0x... (...)` once per process, selector, and status;
+//! - `NAME[PID] acm: opened AppleCredentialManager diagnostic stub (type N)` once per process and client type;
+//! - `NAME[PID] acm: selector N (in=X out=Y) -> 0x... (...)` once per process, selector, and status;
 //! - `NAME[PID] exit(STATUS)` at every exit of an account daemon.
 
 use core::ffi::{c_char, c_int};
@@ -111,6 +115,104 @@ pub fn note_iokit_miss(describe: impl FnOnce() -> Vec<u8>) {
     );
 }
 
+fn fairplay_open_key(client_type: u32) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..4].copy_from_slice(b"fp:o");
+    buf[4..8].copy_from_slice(&client_type.to_le_bytes());
+    fnv1a(&buf)
+}
+
+fn fairplay_selector_key(selector: u32, ret: i32) -> u64 {
+    let mut buf = [0u8; 12];
+    buf[..4].copy_from_slice(b"fp:s");
+    buf[4..8].copy_from_slice(&selector.to_le_bytes());
+    buf[8..12].copy_from_slice(&ret.to_le_bytes());
+    fnv1a(&buf)
+}
+
+/// Logs once per process and client type when a guest opens the FairPlayIOKit diagnostic stub.
+pub fn note_fairplay_open(client_type: u32) {
+    if !first_time(fairplay_open_key(client_type)) {
+        return;
+    }
+    let comm = proc::self_comm();
+    logf!(
+        "ikernel: appleid: %s[%d] fairplay: opened FairPlayIOKit diagnostic stub (type %u)",
+        cbuf(&comm).as_ptr(),
+        proc::self_pid(),
+        client_type
+    );
+}
+
+/// Logs once per process, selector, and return status when a guest calls a FairPlayIOKit method.
+pub fn note_fairplay_selector(selector: u32, in_len: usize, out_cap: u32, ret: i32) {
+    if !first_time(fairplay_selector_key(selector, ret)) {
+        return;
+    }
+    let comm = proc::self_comm();
+    let reason = if ret == 0 {
+        c"diagnostic handshake"
+    } else {
+        c"unsupported: hardware FairPlay/SEP required"
+    };
+    logf!(
+        "ikernel: appleid: %s[%d] fairplay: selector %u (in=%zu out=%u) -> %#x (%s)",
+        cbuf(&comm).as_ptr(),
+        proc::self_pid(),
+        selector,
+        in_len,
+        out_cap,
+        ret as u32,
+        reason.as_ptr()
+    );
+}
+
+fn acm_open_key(client_type: u32) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..4].copy_from_slice(b"ac:o");
+    buf[4..8].copy_from_slice(&client_type.to_le_bytes());
+    fnv1a(&buf)
+}
+
+fn acm_selector_key(selector: u32, ret: i32) -> u64 {
+    let mut buf = [0u8; 12];
+    buf[..4].copy_from_slice(b"ac:s");
+    buf[4..8].copy_from_slice(&selector.to_le_bytes());
+    buf[8..12].copy_from_slice(&ret.to_le_bytes());
+    fnv1a(&buf)
+}
+
+/// Logs once per process and client type when a guest opens the AppleCredentialManager diagnostic stub.
+pub fn note_acm_open(client_type: u32) {
+    if !first_time(acm_open_key(client_type)) {
+        return;
+    }
+    let comm = proc::self_comm();
+    logf!(
+        "ikernel: appleid: %s[%d] acm: opened AppleCredentialManager diagnostic stub (type %u)",
+        cbuf(&comm).as_ptr(),
+        proc::self_pid(),
+        client_type
+    );
+}
+
+/// Logs once per process, selector, and return status when a guest calls an AppleCredentialManager method.
+pub fn note_acm_selector(selector: u32, in_len: usize, out_cap: u32, ret: i32) {
+    if !first_time(acm_selector_key(selector, ret)) {
+        return;
+    }
+    let comm = proc::self_comm();
+    logf!(
+        "ikernel: appleid: %s[%d] acm: selector %u (in=%zu out=%u) -> %#x (unsupported: Apple SEP required)",
+        cbuf(&comm).as_ptr(),
+        proc::self_pid(),
+        selector,
+        in_len,
+        out_cap,
+        ret as u32
+    );
+}
+
 /// The guest's exit(2) of an account daemon.
 pub fn note_exit(status: c_int) {
     let Some(comm) = self_account_comm() else {
@@ -145,5 +247,49 @@ mod tests {
         assert!(!first_time(a));
         assert!(first_time(b));
         assert!(!first_time(b));
+    }
+
+    #[test]
+    fn fairplay_diagnostic_events_are_distinct_and_deduped() {
+        let open0 = fairplay_open_key(0);
+        let open1 = fairplay_open_key(1);
+        let sel0_ok = fairplay_selector_key(0, 0);
+        let sel21_unsup = fairplay_selector_key(21, -0x1ffffd39); // kIOReturnUnsupported
+        let sel100_unsup = fairplay_selector_key(100, -0x1ffffd39);
+        let keys = [open0, open1, sel0_ok, sel21_unsup, sel100_unsup];
+        for (i, &k) in keys.iter().enumerate() {
+            assert_ne!(k, 0);
+            for &other in &keys[i + 1..] {
+                assert_ne!(k, other);
+            }
+        }
+        assert!(first_time(open0));
+        assert!(!first_time(open0));
+        assert!(first_time(sel21_unsup));
+        assert!(!first_time(sel21_unsup));
+        assert!(first_time(sel100_unsup));
+        assert!(!first_time(sel100_unsup));
+    }
+
+    #[test]
+    fn acm_diagnostic_events_are_distinct_and_deduped() {
+        let open0 = acm_open_key(0);
+        let fp_open0 = fairplay_open_key(0);
+        let sel0_unsup = acm_selector_key(0, -0x1ffffd39);
+        let sel1_unsup = acm_selector_key(1, -0x1ffffd39);
+        let fp_sel0_unsup = fairplay_selector_key(0, -0x1ffffd39);
+        let keys = [open0, fp_open0, sel0_unsup, sel1_unsup, fp_sel0_unsup];
+        for (i, &k) in keys.iter().enumerate() {
+            assert_ne!(k, 0);
+            for &other in &keys[i + 1..] {
+                assert_ne!(k, other);
+            }
+        }
+        assert!(first_time(open0));
+        assert!(!first_time(open0));
+        assert!(first_time(sel0_unsup));
+        assert!(!first_time(sel0_unsup));
+        assert!(first_time(sel1_unsup));
+        assert!(!first_time(sel1_unsup));
     }
 }
