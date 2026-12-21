@@ -342,6 +342,10 @@ fn open_microphone_fifo(flags: c_int, demand: bool) -> Sys {
 }
 
 unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
+    unsafe { do_open_dprotected(dirfd, p, dflags, None, mode) }
+}
+
+unsafe fn do_open_dprotected(dirfd: i64, p: u64, dflags: c_int, dpclass: Option<u32>, mode: c_int) -> Sys {
     let mut host_path = [0; path::kMax];
     let follow = dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_) == 0;
     let e = unsafe { at_path(dirfd, p, follow, &mut host_path) };
@@ -405,8 +409,6 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/idroid-camera-stream" => return open_camera(lflags, 5),
             b"/dev/idroid-camera-front-stream" => return open_camera(lflags, 7),
             b"/dev/idroid-haptic" => return open_haptic(lflags),
-            b"/dev/idroid-mic-pcm" => return open_microphone(lflags, false),
-            b"/dev/idroid-mic-demand" => return open_microphone(lflags, true),
             b"/dev/btwake" if crate::bt::is_available() => return crate::bt::open_wake(lflags),
             b"/dev/cu.bluetooth" | b"/dev/uart.bluetooth" | b"/dev/bt-hci" if crate::bt::is_available() => {
                 return crate::bt::open_device(lflags)
@@ -446,6 +448,14 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
         if fd >= 0 && creating {
             let cred = &*proc::cred();
             d::set_owner(Some(host_path), fd, cred.euid, cred.egid, true, true);
+            match dpclass {
+                Some(cls) if (1..=7).contains(&cls) => {
+                    let _ = d::set_protection_class(Some(host_path), fd, cls, true);
+                }
+                _ => {
+                    d::inherit_protection_class(host_path, fd);
+                }
+            }
         }
         ilog!(kPath, "open %s -> %d", host_path.as_ptr(), fd);
         host(fd)
@@ -813,7 +823,17 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                     Sys::ok(0)
                 }
             }
-            95 | 96 | 64 | 53 | 54 => Sys::ok(0),
+            95 | 96 | 53 | 54 => Sys::ok(0),
+            64 => {
+                // F_SETPROTECTIONCLASS: persist Darwin Data Protection class in user.idroid.dpclass.
+                let mut st = zeroed::<libc::stat>();
+                if fstat(fd, &mut st) != 0 || is_pipe_or_socket(fd, &st) {
+                    Sys::fail(d::EBADF_)
+                } else {
+                    let e = d::set_protection_class(None, fd, arg as u32, true);
+                    if e == 0 { Sys::ok(0) } else { Sys::fail(e) }
+                }
+            }
             59 | 61 | 97 | 98 | 83 | 104 => {
                 if cmd == 97 && arg != 0 {
                     let mut st = zeroed::<libc::stat>();
@@ -824,7 +844,24 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 Sys::ok(0)
             }
             7..=10 | 90..=93 => bsd_lock::do_fcntl_lock(fd, cmd, arg),
-            63 => Sys::ok(4),
+            63 => {
+                // F_GETPROTECTIONCLASS: return persisted Darwin Data Protection class (default 4).
+                let mut st = zeroed::<libc::stat>();
+                if fstat(fd, &mut st) != 0 || is_pipe_or_socket(fd, &st) {
+                    Sys::fail(d::EBADF_)
+                } else {
+                    Sys::ok(u64::from(d::get_protection_class(None, fd, true)))
+                }
+            }
+            77 => {
+                // F_GETPROTECTIONLEVEL: APFS Data Protection format version (4 = CP_EFFECTIVE_VERSION_V4).
+                let mut st = zeroed::<libc::stat>();
+                if fstat(fd, &mut st) != 0 || is_pipe_or_socket(fd, &st) {
+                    Sys::fail(d::EBADF_)
+                } else {
+                    Sys::ok(4)
+                }
+            }
             _ => {
                 ilog!(kMissing, "fcntl cmd %d", cmd);
                 Sys::fail(d::EINVAL_)
@@ -2336,10 +2373,16 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             Sys::ok(0)
         },
         B_guarded_open_np => unsafe { do_open(d::AT_FDCWD_.into(), a[0], a[3] as c_int, a[4] as c_int) },
-        B_guarded_open_dprotected_np => unsafe { do_open(d::AT_FDCWD_.into(), a[0], a[3] as c_int, a[6] as c_int) },
+        B_guarded_open_dprotected_np => {
+            unsafe { do_open_dprotected(d::AT_FDCWD_.into(), a[0], a[3] as c_int, Some(a[4] as u32), a[6] as c_int) }
+        }
         B_open | B_open_nocancel => unsafe { do_open(d::AT_FDCWD_.into(), a[0], a[1] as c_int, a[2] as c_int) },
-        B_open_dprotected_np => unsafe { do_open(d::AT_FDCWD_.into(), a[0], a[1] as c_int, a[4] as c_int) },
-        B_openat_dprotected_np => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[5] as c_int) },
+        B_open_dprotected_np => {
+            unsafe { do_open_dprotected(d::AT_FDCWD_.into(), a[0], a[1] as c_int, Some(a[2] as u32), a[4] as c_int) }
+        }
+        B_openat_dprotected_np => {
+            unsafe { do_open_dprotected(a[0] as i64, a[1], a[2] as c_int, Some(a[3] as u32), a[5] as c_int) }
+        }
         B_openat | B_openat_nocancel => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[3] as c_int) },
         B_dup => unsafe { duplicated(a[0] as c_int, dup(a[0] as c_int), false) },
         B_dup2 => unsafe {
@@ -3374,5 +3417,47 @@ mod tests {
         other.extend_from_slice(SANDBOX_TOKEN_SUFFIX);
         other.extend_from_slice(b"/Users/mobile/file\0");
         assert_eq!(parse_container_extension_token(&other), None);
+    }
+
+    #[test]
+    fn fcntl_protection_class_roundtrip_and_fd_validation() {
+        let dir = std::env::temp_dir().join(format!("ikernel-fcntl-dp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("adid.state");
+        std::fs::write(&file, b"ok").unwrap();
+        let file_c = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+
+        unsafe {
+            // Invalid fd fails with EBADF for F_GETPROTECTIONCLASS (63), F_SETPROTECTIONCLASS (64),
+            // and F_GETPROTECTIONLEVEL (77).
+            assert_eq!(do_fcntl(&[999999, 63, 0]).err, d::EBADF_);
+            assert_eq!(do_fcntl(&[999999, 64, 3]).err, d::EBADF_);
+            assert_eq!(do_fcntl(&[999999, 77, 0]).err, d::EBADF_);
+
+            let fd = open(file_c.as_ptr(), O_RDWR);
+            assert!(fd >= 0);
+
+            // Default class is 4 (PROTECTION_CLASS_D); protection level is APFS v4 (4).
+            let r0 = do_fcntl(&[fd as u64, 63, 0]);
+            assert_eq!(r0.err, 0);
+            assert_eq!(r0.v0, 4);
+            let lvl = do_fcntl(&[fd as u64, 77, 0]);
+            assert_eq!(lvl.err, 0);
+            assert_eq!(lvl.v0, 4);
+
+            // Invalid class fails with EINVAL.
+            assert_eq!(do_fcntl(&[fd as u64, 64, 99]).err, d::EINVAL_);
+
+            // Setting class C (3) succeeds and reads back when host supports user.* xattrs.
+            assert_eq!(do_fcntl(&[fd as u64, 64, 3]).err, 0);
+            let r1 = do_fcntl(&[fd as u64, 63, 0]);
+            assert_eq!(r1.err, 0);
+            let has_xattr = fgetxattr(fd, c"user.idroid.dpclass".as_ptr(), ptr::null_mut(), 0) == 4;
+            assert_eq!(r1.v0, if has_xattr { 3 } else { 4 });
+
+            close(fd);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

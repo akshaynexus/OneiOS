@@ -1899,6 +1899,20 @@ fn sanitize_camera_orientation() {
     }
 }
 
+/// Ensures non-identifying iPhone DeviceTree format descriptors needed by MobileGestalt and `adid`
+/// (such as `/product/udid-version = 2`) exist even on older staged `registry.bin` files.
+/// Never overwrites existing properties and never fabricates serials, ECIDs, or device identities.
+fn ensure_device_identity_props() {
+    if !identity::phone() {
+        return;
+    }
+    for n in building_nodes().iter_mut() {
+        if n.name == b"product" && n.planes & 2 != 0 && n.props.get(b"udid-version").is_none() {
+            set_prop(&mut n.props, b"udid-version", vbytes(&2u32.to_le_bytes()));
+        }
+    }
+}
+
 fn load() {
     load_registry_once(build_registry);
 }
@@ -1962,6 +1976,7 @@ fn build_registry() {
     }
     sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
+    ensure_device_identity_props();
     sync_display_timing();
     prune_unbacked_display_subsystems();
     size_disk();
@@ -1988,6 +2003,8 @@ fn build_registry() {
     add_backlight();
     add_gnss();
     add_baseband();
+    add_fairplay_diag();
+    add_acm_diag();
     add_codec();
     if crate::usb_mux::available() {
         add_usb_mux();
@@ -2077,6 +2094,89 @@ fn add_gnss() {
 
 fn add_baseband() {
     publish_baseband(crate::baseband::register_services());
+}
+
+/// Registers a diagnostic-only `FairPlayIOKit` service node so Apple ID / FairPlay daemons
+/// (`adid`, `fairplayd.H2`, `fairplaydeviceidentityd`) can open a user client and have their
+/// selector calls logged cleanly instead of failing at IOKit service lookup.
+///
+/// Safe lifecycle handshakes (`selector <= 5`) return `0` with zero fabricated payload; all
+/// protected DRM, signing, provisioning, keyseed, and hardware attestation selectors return
+/// `kIOReturnUnsupported`. No Apple keys, certificates, or device identities are forged.
+fn add_fairplay_diag() {
+    if g_nodes().iter().any(|n| n.cls == b"FairPlayIOKit") {
+        return;
+    }
+    let Some(parent) = g_nodes()
+        .iter()
+        .position(|n| n.cls == b"IOResources")
+        .or_else(|| g_nodes().iter().position(|n| n.cls == b"AppleARMPE"))
+    else {
+        return;
+    };
+    let top = g_nodes().iter().map(|n| n.id).max().unwrap_or(0) + 1;
+    let mut n = Node::default();
+    n.name = b"FairPlayIOKit".to_vec();
+    n.cls = b"FairPlayIOKit".to_vec();
+    n.chain = chain(&[
+        b"FairPlayIOKit",
+        b"com_apple_driver_FairPlayIOKit",
+        b"AvpFairPlayDriver",
+        b"IOService",
+        b"IORegistryEntry",
+        b"OSObject",
+    ]);
+    n.id = top;
+    n.planes = 1;
+    n.parent = parent as c_int;
+    n.props.t = T::kDict;
+    n.props.dict = kvs(vec![
+        (b"CFBundleIdentifier", vstr(b"com.apple.driver.FairPlayIOKit")),
+        (b"IOClass", vstr(b"FairPlayIOKit")),
+        (b"IOProviderClass", vstr(b"IOResources")),
+        (b"OneiOSDiagnosticStub", make_num(1, 32)),
+    ]);
+    let at = g_nodes().len() as c_int;
+    building_nodes()[parent].children.push(at);
+    building_nodes().push(n);
+}
+
+/// Registers a diagnostic-only `AppleCredentialManager` service node so CryptoTokenKit (`ctkd`)
+/// and LocalAuthentication (`coreauthd`) can open a user client and have their selector calls
+/// logged cleanly instead of failing at IOKit service lookup.
+///
+/// All method selectors return `kIOReturnUnsupported` because ACM contexts and credential
+/// operations require a genuine Apple Secure Enclave (SEP). No contexts or credentials are forged.
+fn add_acm_diag() {
+    if g_nodes().iter().any(|n| n.cls == b"AppleCredentialManager") {
+        return;
+    }
+    let Some(parent) = g_nodes()
+        .iter()
+        .position(|n| n.cls == b"IOResources")
+        .or_else(|| g_nodes().iter().position(|n| n.cls == b"AppleARMPE"))
+    else {
+        return;
+    };
+    let top = g_nodes().iter().map(|n| n.id).max().unwrap_or(0) + 1;
+    let mut n = Node::default();
+    n.name = b"AppleCredentialManager".to_vec();
+    n.cls = b"AppleCredentialManager".to_vec();
+    n.chain = chain(&[b"AppleCredentialManager", b"IOService", b"IORegistryEntry", b"OSObject"]);
+    n.id = top;
+    n.planes = 1;
+    n.parent = parent as c_int;
+    n.props.t = T::kDict;
+    n.props.dict = kvs(vec![
+        (b"CFBundleIdentifier", vstr(b"com.apple.driver.AppleCredentialManager")),
+        (b"IOClass", vstr(b"AppleCredentialManager")),
+        (b"IOProviderClass", vstr(b"IOResources")),
+        (b"IOUserClientClass", vstr(b"AppleCredentialManagerUserClient")),
+        (b"OneiOSDiagnosticStub", make_num(1, 32)),
+    ]);
+    let at = g_nodes().len() as c_int;
+    building_nodes()[parent].children.push(at);
+    building_nodes().push(n);
 }
 
 fn publish_native_boot_hash(chosen: &mut Value, hash: &[u8; 48]) {
@@ -7504,6 +7604,20 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 }
             }
+            if g_nodes()[node as usize].cls == b"FairPlayIOKit" {
+                crate::appleid::note_fairplay_open(type_);
+                let c = Connection::new(node, type_);
+                out.ports.push(connection_port(c));
+                out.u32(0);
+                return true;
+            }
+            if g_nodes()[node as usize].cls == b"AppleCredentialManager" {
+                crate::appleid::note_acm_open(type_);
+                let c = Connection::new(node, type_);
+                out.ports.push(connection_port(c));
+                out.u32(0);
+                return true;
+            }
             if g_nodes()[node as usize].cls == crate::codec::SERVICE_NAME {
                 match crate::codec::open_user_client(type_) {
                     Ok(handle) => {
@@ -8270,6 +8384,39 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         return true;
                     }
                 }
+            } else if cls == b"FairPlayIOKit" {
+                let out_cap = if ool_addr != 0 && ool_out != 0 {
+                    ool_out.min(u32::MAX as u64) as u32
+                } else {
+                    inband_out
+                };
+                if selector <= 5 {
+                    // Safe informational/lifecycle handshake only: return 0 with zero fabricated payload.
+                    inband_out = 0;
+                    scalar_out = 0;
+                    crate::appleid::note_fairplay_selector(selector, inband.len(), out_cap, 0);
+                } else {
+                    // Protected DRM, signing, provisioning, keyseed, and hardware attestation operations
+                    // require genuine Apple FairPlay/SEP hardware. Refuse cleanly and log once.
+                    crate::appleid::note_fairplay_selector(
+                        selector,
+                        inband.len(),
+                        out_cap,
+                        kIOReturnUnsupported,
+                    );
+                    out.ret = kIOReturnUnsupported;
+                    return true;
+                }
+            } else if cls == b"AppleCredentialManager" {
+                let out_cap = if ool_addr != 0 && ool_out != 0 {
+                    ool_out.min(u32::MAX as u64) as u32
+                } else {
+                    inband_out
+                };
+                // All ACM context and credential operations require genuine Apple SEP hardware.
+                crate::appleid::note_acm_selector(selector, inband.len(), out_cap, kIOReturnUnsupported);
+                out.ret = kIOReturnUnsupported;
+                return true;
             } else if !accepting(cls) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -10385,6 +10532,251 @@ mod tests {
         gpu::set_present_and_pci_ids_for_test(saved_present, saved_ids);
         // SAFETY: no borrowed fixture objects remain.
         unsafe { *g_iters.get() = old_iters };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn fairplay_diagnostic_stub_handshake_and_refusal() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let mut tree = Registry::empty();
+        tree.g_nodes.push(Node {
+            name: b"IOResources".to_vec(),
+            cls: b"IOResources".to_vec(),
+            chain: chain(&[b"IOResources", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            planes: 1,
+            id: 1,
+            parent: -1,
+            ..Default::default()
+        });
+        let saved_reg = std::mem::replace(building_registry(), tree);
+        // SAFETY: REGISTRY_TEST_LOCK and shm::TEST_LOCK serialize test access to g_iters.
+        let old_iters = unsafe { core::mem::replace(&mut *g_iters.get(), ObjectList::new()) };
+
+        add_fairplay_diag();
+        // Calling twice must be idempotent.
+        add_fairplay_diag();
+        assert_eq!(g_nodes().iter().filter(|n| n.cls == b"FairPlayIOKit").count(), 1);
+
+        let cstr = |s: &[u8]| {
+            let mut body = ReplySpec::default();
+            reply_cstr(&mut body, s);
+            body.payload
+        };
+        let call = |kind: Kobj, kobj: u64, id: u32, body: &[u8]| {
+            let rq = Request {
+                id,
+                kobj_data: kobj,
+                data: body.as_ptr(),
+                data_size: body.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(kind, &rq, &mut out), "routine {id} on {kind:?}");
+            out
+        };
+        let index = |reply: ReplySpec, kind| {
+            assert_eq!(reply.ret, 0);
+            assert_eq!(reply.ports.len(), 1);
+            let mut data = 0;
+            assert_eq!(ipc::kobject_of(reply.ports[0], Some(&mut data)), kind);
+            assert_eq!(ipc::port_deallocate(reply.ports[0]), 0);
+            data
+        };
+
+        // Lookup succeeds for FairPlayIOKit and its Apple driver aliases.
+        let mut fp_node: Option<u64> = None;
+        for name in [b"FairPlayIOKit".as_slice(), b"com_apple_driver_FairPlayIOKit", b"AvpFairPlayDriver"] {
+            let mut match_xml = b"<dict><key>IOProviderClass</key><string>".to_vec();
+            match_xml.extend_from_slice(name);
+            match_xml.extend_from_slice(b"</string></dict>");
+            let iter = index(call(Kobj::kIoMain, 0, 2804, &cstr(&match_xml)), Kobj::kIoIterator);
+            fp_node = Some(index(call(Kobj::kIoIterator, iter, 2802, &[]), Kobj::kIoObject));
+        }
+        let fp_node = fp_node.expect("FairPlayIOKit node found");
+
+        // Open user client via io_service_open_extended (2862).
+        let mut open_body = Vec::new();
+        open_body.extend_from_slice(&0u32.to_le_bytes()); // type = 0
+        open_body.extend_from_slice(&0u32.to_le_bytes()); // ndr / unused
+        open_body.extend_from_slice(&0u32.to_le_bytes()); // ool_len = 0
+        let conn = index(call(Kobj::kIoObject, fp_node, 2862, &open_body), Kobj::kIoConnect);
+
+        let build_method_req = |selector: u32, inband: &[u8], inband_out: u32, scalar_out: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&selector.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 input scalars
+            b.extend_from_slice(&(inband.len() as u32).to_le_bytes());
+            b.extend_from_slice(inband);
+            while b.len() & 3 != 0 {
+                b.push(0);
+            }
+            b.extend_from_slice(&0u64.to_le_bytes()); // ool_in
+            b.extend_from_slice(&0u64.to_le_bytes()); // ool_in_size
+            b.extend_from_slice(&inband_out.to_le_bytes());
+            b.extend_from_slice(&scalar_out.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes()); // ool_addr
+            b.extend_from_slice(&0u64.to_le_bytes()); // ool_out
+            b
+        };
+
+        // Safe lifecycle/informational selectors 0..=5 succeed with zero fabricated output.
+        for sel in 0..=5u32 {
+            let req = build_method_req(sel, &[], 64, 2);
+            let reply = call(Kobj::kIoConnect, conn, 2865, &req);
+            assert_eq!(reply.ret, 0, "selector {sel} should succeed");
+            let out_len = u32::from_ne_bytes(reply.payload[0..4].try_into().unwrap());
+            assert_eq!(out_len, 0, "selector {sel} must not fabricate inband bytes");
+            let scalar_cnt = u32::from_ne_bytes(reply.payload[4..8].try_into().unwrap());
+            assert_eq!(scalar_cnt, 0, "selector {sel} must not fabricate scalars");
+        }
+
+        // Protected DRM, signing, provisioning, and attestation selectors must return kIOReturnUnsupported.
+        for sel in [6u32, 21, 22, 23, 26, 40, 100, 999] {
+            let req = build_method_req(sel, b"probe", 64, 1);
+            let reply = call(Kobj::kIoConnect, conn, 2865, &req);
+            assert_eq!(
+                reply.ret, kIOReturnUnsupported,
+                "protected selector {sel} must return kIOReturnUnsupported"
+            );
+        }
+
+        // SAFETY: no borrowed fixture objects remain.
+        unsafe { *g_iters.get() = old_iters };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn acm_diagnostic_stub_opens_and_refuses_sep_operations() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let mut tree = Registry::empty();
+        tree.g_nodes.push(Node {
+            name: b"IOResources".to_vec(),
+            cls: b"IOResources".to_vec(),
+            chain: chain(&[b"IOResources", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            planes: 1,
+            id: 1,
+            parent: -1,
+            ..Default::default()
+        });
+        let saved_reg = std::mem::replace(building_registry(), tree);
+        // SAFETY: REGISTRY_TEST_LOCK and shm::TEST_LOCK serialize test access to g_iters.
+        let old_iters = unsafe { core::mem::replace(&mut *g_iters.get(), ObjectList::new()) };
+
+        add_acm_diag();
+        add_acm_diag();
+        assert_eq!(g_nodes().iter().filter(|n| n.cls == b"AppleCredentialManager").count(), 1);
+
+        let cstr = |s: &[u8]| {
+            let mut body = ReplySpec::default();
+            reply_cstr(&mut body, s);
+            body.payload
+        };
+        let call = |kind: Kobj, kobj: u64, id: u32, body: &[u8]| {
+            let rq = Request {
+                id,
+                kobj_data: kobj,
+                data: body.as_ptr(),
+                data_size: body.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(kind, &rq, &mut out), "routine {id} on {kind:?}");
+            out
+        };
+        let index = |reply: ReplySpec, kind| {
+            assert_eq!(reply.ret, 0);
+            assert_eq!(reply.ports.len(), 1);
+            let mut data = 0;
+            assert_eq!(ipc::kobject_of(reply.ports[0], Some(&mut data)), kind);
+            assert_eq!(ipc::port_deallocate(reply.ports[0]), 0);
+            data
+        };
+
+        let match_xml = b"<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>";
+        let iter = index(call(Kobj::kIoMain, 0, 2804, &cstr(match_xml)), Kobj::kIoIterator);
+        let acm_node = index(call(Kobj::kIoIterator, iter, 2802, &[]), Kobj::kIoObject);
+
+        let mut open_body = Vec::new();
+        open_body.extend_from_slice(&0u32.to_le_bytes()); // type = 0
+        open_body.extend_from_slice(&0u32.to_le_bytes()); // ndr / unused
+        open_body.extend_from_slice(&0u32.to_le_bytes()); // ool_len = 0
+        let conn = index(call(Kobj::kIoObject, acm_node, 2862, &open_body), Kobj::kIoConnect);
+
+        let build_method_req = |selector: u32, inband: &[u8], inband_out: u32, scalar_out: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&selector.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 input scalars
+            b.extend_from_slice(&(inband.len() as u32).to_le_bytes());
+            b.extend_from_slice(inband);
+            while b.len() & 3 != 0 {
+                b.push(0);
+            }
+            b.extend_from_slice(&0u64.to_le_bytes()); // ool_in
+            b.extend_from_slice(&0u64.to_le_bytes()); // ool_in_size
+            b.extend_from_slice(&inband_out.to_le_bytes());
+            b.extend_from_slice(&scalar_out.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes()); // ool_addr
+            b.extend_from_slice(&0u64.to_le_bytes()); // ool_out
+            b
+        };
+
+        // Every ACM selector must return kIOReturnUnsupported (no forged SEP context/attestation).
+        for sel in [0u32, 1, 2, 5, 10, 42] {
+            let req = build_method_req(sel, b"acm", 64, 1);
+            let reply = call(Kobj::kIoConnect, conn, 2865, &req);
+            assert_eq!(
+                reply.ret, kIOReturnUnsupported,
+                "ACM selector {sel} must return kIOReturnUnsupported"
+            );
+        }
+
+        // SAFETY: no borrowed fixture objects remain.
+        unsafe { *g_iters.get() = old_iters };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn ensure_device_identity_props_populates_missing_udid_version_only() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let mut tree = Registry::empty();
+        tree.g_nodes.push(Node {
+            name: b"product".to_vec(),
+            cls: b"IOService".to_vec(),
+            planes: 2, // IODeviceTree
+            id: 1,
+            parent: -1,
+            ..Default::default()
+        });
+        let saved_reg = std::mem::replace(building_registry(), tree);
+
+        ensure_device_identity_props();
+        assert_eq!(
+            g_nodes()[0].props.get(b"udid-version").map(|v| v.s.as_slice()),
+            Some(&2u32.to_le_bytes()[..])
+        );
+
+        // Must never overwrite an existing udid-version value.
+        set_prop(&mut building_nodes()[0].props, b"udid-version", vbytes(&1u32.to_le_bytes()));
+        ensure_device_identity_props();
+        assert_eq!(
+            g_nodes()[0].props.get(b"udid-version").map(|v| v.s.as_slice()),
+            Some(&1u32.to_le_bytes()[..])
+        );
+
         *building_registry() = saved_reg;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }

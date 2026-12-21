@@ -45,7 +45,9 @@ const DATA: Mount = Mount {
     on: c"/private/var",
     kind: c"apfs",
     from: c"/dev/disk0s1s2",
-    flags: 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000,
+    // Include MNT_CPROTECT (0x80) so daemons (adid, akd, securityd, containermanagerd) see
+    // Data Protection class support on the Data volume.
+    flags: 0x8 | 0x10 | 0x80 | 0x1000 | 0x8000 | 0x800000,
     fsid: 0x1000002,
 };
 const PREBOOT: Mount = Mount { on: c"/private/preboot", from: c"/dev/disk0s1s3", fsid: 0x1000003, ..DATA };
@@ -397,6 +399,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                     }
                     let cr = *proc::cred();
                     d::set_owner(Some(cbuf(&hp)), -1, cr.euid, cr.egid, true, true);
+                    d::inherit_protection_class(cbuf(&hp), -1);
                     Sys::ok(0)
                 }
             }
@@ -1222,6 +1225,25 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(buf[36..40].try_into().unwrap()), 4); // class D
         assert_eq!(u64::from_ne_bytes(buf[40..48].try_into().unwrap()), 11);
 
+        // Verify DATA mount advertises MNT_CPROTECT (0x80) and getattrlist reflects persisted DATA_PROTECT_FLAGS.
+        assert_ne!(DATA.flags & 0x80, 0);
+        let fd = unsafe { libc::open(file_c.as_ptr(), libc::O_RDWR) };
+        assert!(fd >= 0);
+        assert_eq!(d::set_protection_class(None, fd, 3, true), 0); // PROTECTION_CLASS_C
+        let mut buf2 = [0u8; 256];
+        let r2 = unsafe {
+            do_getattrlist(&file_c, c"/private/var/hello.txt", &alist, buf2.as_mut_ptr() as u64, buf2.len() as u64, 0, fd)
+        };
+        assert_eq!(r2.err, 0);
+        let got_cls = u32::from_ne_bytes(buf2[36..40].try_into().unwrap());
+        let has_xattr = unsafe { libc::fgetxattr(fd, c"user.idroid.dpclass".as_ptr(), null_mut(), 0) == 4 };
+        if has_xattr {
+            assert_eq!(got_cls, 3);
+        } else {
+            assert_eq!(got_cls, 4);
+        }
+        unsafe { libc::close(fd) };
+
         let src_c = std::ffi::CString::new(src_dir.to_str().unwrap()).unwrap();
         let dst_c = std::ffi::CString::new(dst_dir.to_str().unwrap()).unwrap();
         let err = unsafe { clone_tree(&src_c, &dst_c, false, 0) };
@@ -1610,7 +1632,7 @@ unsafe fn do_getattrlist(
             0x800000 | 0x1000000 => o.put(&[0; 16]),
             0x8000000 => o.reference(bytes),
             0x20000000 => (), // Already placed after the returned set.
-            0x40000000 => o.put32(4),
+            0x40000000 => o.put32(d::get_protection_class((fd < 0).then_some(host_path), fd, follow)),
             _ => unreachable!(),
         }
     }
@@ -2125,6 +2147,7 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
     let mut has_gid = false;
     let mut has_mode = false;
     let mut has_flags = false;
+    let mut has_dpclass = false;
     let mut mode_given = false;
     let mut owner_given = false;
     let mut ts = [
@@ -2135,6 +2158,7 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
     let mut new_gid = 0u32;
     let mut new_mode = 0u32;
     let mut new_flags = 0u32;
+    let mut new_dpclass = 0u32;
     let mut dropped = 0u32;
 
     for b in 0..31u32 {
@@ -2186,6 +2210,11 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
             0x40000 => {
                 new_flags = u32::from_ne_bytes(p[0..4].try_into().unwrap());
                 has_flags = true;
+            }
+            0x40000000 => {
+                // ATTR_CMN_DATA_PROTECT_FLAGS
+                new_dpclass = u32::from_ne_bytes(p[0..4].try_into().unwrap());
+                has_dpclass = true;
             }
             0x400000 => {
                 // ATTR_CMN_EXTENDED_SECURITY (kauth_filesec)
@@ -2302,6 +2331,12 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
     }
     if has_flags {
         let e = revision::set_flags(Some(host_path), held, new_flags);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+    }
+    if has_dpclass && !is_link {
+        let e = d::set_protection_class(Some(host_path), FD, new_dpclass, FOLLOW);
         if e != 0 {
             return Sys::fail(e);
         }
