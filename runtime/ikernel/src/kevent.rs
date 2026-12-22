@@ -3000,9 +3000,8 @@ pub fn fd_closed(fd: c_int) -> c_int {
 
 /// In a new process: no knotes, kqueues or helper threads.
 pub fn reset_after_fork() {
-    // SAFETY: `new (&g_lock) Lock()`: the fork's only thread re-initializes the lock word (an atomic, so interior
-    // mutability makes the write sound).
-    unsafe { ptr::write(&g_lock as *const Lock as *mut Lock, Lock::new()) };
+    // `new (&g_lock) Lock()`: the fork's only thread unlocks it again.
+    g_lock.reset();
     g_kev_wakes.with(|c| c.set(ptr::null_mut()));
     reset_queues();
     let s = st();
