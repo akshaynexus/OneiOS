@@ -176,7 +176,11 @@ pub fn prepare_macos_script_for_stage(
           for cand in \"$I/bin/fwprep\" \"$S/runtime/bin/fwprep\"; do\n\
             if [ -x \"$cand\" ]; then FWPREP=\"$cand\"; break; fi\n\
           done\n\
-          [ -n \"$FWPREP\" ] || { echo '@@REFUSED no staged bin/fwprep found (run `oneios-tool build ikernel fwprep` and `phone ikernel stage`)'; exit 3; }\n";
+          if [ -z \"$FWPREP\" ]; then\n\
+            [ -x \"$T\" ] || { echo '@@REFUSED no staged bin/fwprep and no runtime oneios-tool (run `oneios-tool build ikernel fwprep` and `phone ikernel stage`)'; exit 3; }\n\
+            if \"$T\" fwprep 2>&1 | grep -q 'unrecognized subcommand'; then echo '@@REFUSED the runtime oneios-tool has no fwprep: update the runtime'; exit 3; fi\n\
+          fi\n\
+          fwprep() { if [ -n \"$FWPREP\" ]; then \"$FWPREP\" \"$@\"; else \"$T\" fwprep \"$@\"; fi; }\n";
     s += "IK=\n\
           for cand in \"$S/runtime/bin/ikernel\" \"$I/bin/ikernel\"; do\n\
             if [ -x \"$cand\" ]; then IK=\"$cand\"; break; fi\n\
@@ -209,14 +213,14 @@ pub fn prepare_macos_script_for_stage(
             );
             s += &format!(
                 "  echo '@@STEP fwprep install ({MAC_DEVICE})'\n\
-                   \"$FWPREP\" install -firmware \"$FW\" -root \"$ROOT\" -ikernel \"$IK\" -device {MAC_DEVICE}\n"
+                   fwprep install -firmware \"$FW\" -root \"$ROOT\" -ikernel \"$IK\" -device {MAC_DEVICE}\n"
             );
         }
         MacIpsw::OnPhone(path) => {
             s += &format!("  [ -f '{path}' ] || {{ echo '@@REFUSED macOS IPSW not found at {path}'; exit 3; }}\n");
             s += &format!(
                 "  echo '@@STEP fwprep install ({MAC_DEVICE} from {path})'\n\
-                   \"$FWPREP\" install -local-ipsw -firmware \"$FW\" -root \"$ROOT\" -ikernel \"$IK\" -device {MAC_DEVICE} < '{path}'\n"
+                   fwprep install -local-ipsw -firmware \"$FW\" -root \"$ROOT\" -ikernel \"$IK\" -device {MAC_DEVICE} < '{path}'\n"
             );
         }
     }
@@ -274,9 +278,9 @@ pub fn prepare_macos_script_for_stage(
     }
 
     s += "echo '@@STEP fwprep job'\n\
-          \"$FWPREP\" job -root \"$ROOT\"\n\
+          fwprep job -root \"$ROOT\"\n\
           echo '@@STEP fwprep registry'\n\
-          \"$FWPREP\" registry -root \"$ROOT\"\n\
+          fwprep registry -root \"$ROOT\"\n\
           echo '@@STEP ikernel --check-root'\n\
           \"$IK\" --root \"$ROOT\" --check-root\n\
           echo '@@DONE macOS root ready'\n";
@@ -335,16 +339,32 @@ pub fn run_local(
             &format!("for cand in '{dir}' \"$S/runtime/lib/guest-mac\" \"$I/guest-mac\"; do"),
         );
     }
-    let out = std::process::Command::new("sh").args(["-eu", "-c", &script]).output().context("running sh")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        bail!(
-            "prepare-macos --local failed (status {:?}):\n{}\n{}",
-            out.status.code(),
-            last_lines(&stdout, 30),
-            last_lines(&stderr, 30)
-        );
+    // Each line of the script (@@STEP, @@REFUSED, the download's progress) goes to this process's output as it comes,
+    // so the OneOS app shows each step while the long download and fwprep run. A refusal is also the error's text.
+    let mut child = std::process::Command::new("sh")
+        .args(["-eu", "-c", &script])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("running sh")?;
+    let mut refused = None;
+    if let Some(stdout) = child.stdout.take() {
+        use std::io::{BufRead, Write};
+        let mut out = std::io::stdout();
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.context("reading the script's output")?;
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+            if let Some(why) = line.strip_prefix("@@REFUSED ") {
+                refused = Some(why.to_string());
+            }
+        }
+    }
+    let status = child.wait().context("waiting for sh")?;
+    if !status.success() {
+        match refused {
+            Some(why) => bail!("prepare-macos --local: {why}"),
+            None => bail!("prepare-macos --local failed (status {:?}): see the lines above", status.code()),
+        }
     }
     print!("{}", switch_instructions(&root, &scratch));
     Ok(())
@@ -473,8 +493,8 @@ mod tests {
         assert!(script.contains("remotezip get 'https://updates.cdn-apple.com/"));
         assert!(script.contains("'141-12228-174.dmg.aea'"));
         assert!(script.contains("-device MacBookAir10,1"));
-        assert!(script.contains("\"$FWPREP\" job -root \"$ROOT\""));
-        assert!(script.contains("\"$FWPREP\" registry -root \"$ROOT\""));
+        assert!(script.contains("fwprep job -root \"$ROOT\""));
+        assert!(script.contains("fwprep registry -root \"$ROOT\""));
         assert!(script.contains("\"$IK\" --root \"$ROOT\" --check-root"));
         assert!(script.contains("$S/runtime/lib/guest-mac"));
         assert!(!script.contains("ikernel-root"), "must never touch iOS ikernel-root");
@@ -497,6 +517,59 @@ mod tests {
         assert!(local_script.contains("< '/sdcard/mac.ipsw'"));
         assert!(local_script.contains("rm -rf \"$ROOT\""));
         assert!(local_script.contains("@@OVERLAY usr/libexec/idroid-dns"));
+    }
+
+    /// A phone runtime has `bin/oneios-tool` and `bin/ikernel` but no `bin/fwprep`: the script runs fwprep through the
+    /// runtime's oneios-tool (`oneios-tool fwprep ...`), so the OneOS app can set macOS up on the phone.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_macos_script_uses_the_runtime_tool_when_there_is_no_fwprep() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oneios-prepare-macos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let stage = dir.join("stage");
+        let bin = stage.join("runtime/bin");
+        let root = dir.join("mac-root");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(root.join("sbin")).unwrap();
+        fs::write(root.join("sbin/launchd"), b"").unwrap();
+        let calls = dir.join("calls");
+        for name in ["oneios-tool", "ikernel"] {
+            let path = bin.join(name);
+            fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n", calls.display())).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let root_s = root.to_str().unwrap();
+        let script = prepare_macos_script_for_stage(
+            stage.to_str().unwrap(),
+            &MacIpsw::Url(MAC_IPSW_URL.into()),
+            root_s,
+            dir.join("mac-scratch").to_str().unwrap(),
+            None,
+            &[],
+            false,
+        );
+        let out = std::process::Command::new("sh").args(["-eu", "-c", &script]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("@@DONE macOS root ready"), "{stdout}");
+        let calls = fs::read_to_string(&calls).unwrap();
+        assert!(calls.contains(&format!("oneios-tool fwprep job -root {root_s}")), "{calls}");
+        assert!(calls.contains(&format!("oneios-tool fwprep registry -root {root_s}")), "{calls}");
+        assert!(calls.contains(&format!("ikernel --root {root_s} --check-root")), "{calls}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--local` with an empty stage: the script's refusal is the error the app shows, not a bare exit status.
+    #[cfg(unix)]
+    #[test]
+    fn run_local_returns_the_scripts_refusal() {
+        let stage = std::env::temp_dir().join(format!("oneios-prepare-macos-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(&stage).unwrap();
+        let error = run_local(&stage, None, None, None, None, false).unwrap_err().to_string();
+        assert!(error.contains("no staged bin/fwprep and no runtime oneios-tool"), "{error}");
+        let _ = fs::remove_dir_all(&stage);
     }
 
     #[test]

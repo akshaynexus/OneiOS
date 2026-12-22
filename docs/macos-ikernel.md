@@ -110,6 +110,20 @@ When booting macOS, `xnuhost` spawns an event-driven `inotify` + `poll` HID forw
    ```
    (Unset `ikernel-os`, `ikernel-panel`, or `ikernel-input` too if you customized them.)
 
+### 4.1 Setting up on the phone (OneOS app, OneMacOS)
+
+The OneOS app's OneMacOS page sets macOS up on the phone with no computer. Its root verb `prepare-macos` runs
+`oneios-tool phone ikernel prepare-macos --local "$STAGE"` with the staged runtime's `bin/oneios-tool`. That
+downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, and builds
+`$STAGE/ikernel-macos-root`. The iOS `ikernel-root` and `image/` stay as they are.
+
+- A release runtime has no `bin/fwprep`. When neither `$STAGE/runtime/bin/fwprep` nor
+  `/data/local/tmp/oneios/ikernel/bin/fwprep` exists, the script runs the Rust fwprep inside the runtime's tool
+  (`oneios-tool fwprep install|job|registry ...`, a hidden subcommand). A runtime tool without that subcommand is
+  refused with "update the runtime".
+- `--local` passes the script's `@@STEP` lines straight to its output, so the app shows each step while the
+  download and fwprep run.
+
 ## 5. Safety and Validation Notes
 
 - **55 C battery safeguard:** unchanged in `oneios_switch.sh --cpu-cap`; battery >= 55 C latches the 60% CPU cap and
