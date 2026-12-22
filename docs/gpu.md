@@ -84,6 +84,37 @@ uploads their bytes once per compiled pipeline. Small tables, writable
 thread-local memory and compute keep their existing paths. This change
 has host coverage only.
 
+**Native iKernel present replies.** In [#463, item 1](https://github.com/akshaynexus/OneiOS/issues/463),
+Report #60 recorded 13 frames in 1.02 seconds at 17017.073. The longest
+gap between guest SwapEnd calls was 282.843 ms. The longest present took
+2.454 ms. At 17043.889 those numbers were 1,225.153 ms and 35.693 ms.
+Both windows had zero scanout release waits. Much of the delay occurred
+before frames reached the display worker.
+
+MediaRemoteUI used ordinary queue priority. Its 49 ms median was an upper
+bound across 35 completions in 100.6 seconds. It includes any waits between
+parts of a split command buffer. The host's 50 ms present warning runs on
+the display caller. The interrupt thread waits for device notifications
+without a timer. The heap purge logged at 17044.813 ran on the separate
+reclaim worker. These observations cannot identify the cause of the
+MediaRemoteUI delay or the SpringBoard restart.
+
+The fake device reproduced a separate stall. A full control submit ring
+could leave a presenter holding the lock needed to deliver earlier replies.
+The GPU host now serializes submissions separately, registers replies
+before publishing the record and rechecks the surface before blanking.
+Host tests cover delivery while the ring remains full and rejection of a
+frame during blanking. Report #60 does not establish ring occupancy.
+
+Host-tested only, not booted. Stage the matching `xnuhost` and
+`ikernel-gpuhost` binaries. Play Safari video with audio, swipe Home and
+repeatedly expand Now Playing. Compare `SwapEnd`, `present`, `gpu-host: delivery`,
+`the scanout:` and `thermal: bg backoff` over the same interval. On the
+default S25 Ultra profile, a SoC-only heavy reading needs confirmation
+after one second to trigger the background clamp. Trapping still acts
+immediately. Five seconds below heavy release the SoC clamp. Check that
+SpringBoard stays responsive and the return to One UI works.
+
 **Native iKernel memory reclaim.** The S25 Ultra running 0.1.91 in
 [#324](https://github.com/akshaynexus/OneiOS/issues/324) reported failed
 graphics pipeline creation, `mmap` and `mprotect` errors and failed allocations
@@ -2770,10 +2801,18 @@ clamp elevated and triggered recurring thread scans.
 The ikernel hold accepts unattended bursts with flip gaps of at most 25 ms, and gaps of at most 250 ms within
 500 ms of touch or panel wake. A slower unattended flip can still start a boost at 10 percent GPU busy.
 Boot 31 showed continuous 120 Hz redraws holding 1 GHz at 14 percent busy before a drag. After two seconds
-of fast uninterrupted flips without recent input, the watchdog now requires 20 percent busy to extend a hold
+of fast flips without recent input, the watchdog requires 20 percent busy to extend a hold
 and 70 percent to raise a released floor. This hysteresis accounts for rising utilization at lower clocks.
 Touch and panel wake still boost immediately. KGSL remains free to use peak clocks, and the thermal limits
 are unchanged. Active thread scans are spaced at least five seconds apart.
+
+In [S24 Ultra report 467](https://github.com/akshaynexus/OneiOS/issues/467), an otherwise continuous
+120 Hz stream had individual gaps of 29–40 ms about four seconds apart. Each gap restarted the two-second
+burst and the configured 1200 ms hold. The host now remembers the last fast flip for up to 250 ms. A late
+flip within that interval retains the steady thresholds. Sustained slow ticks cannot extend that interval.
+GPU-only renewals and steady re-entry release the UI CPU minima. An unavailable busy counter grants no
+extension. These paths are host-tested with the reported gaps, including touch during a GPU-only hold.
+The change has not been phone-booted. See the [comparison procedure](port-handoff/ikernel-power.md#validation).
 
 The host regression replays the 50 ms idle flips and checks GPU and CPU boost release, then restores the boost with a
 fast flip. On S24 Ultra Boot 33 the boost released at idle, with KGSL reaching 231 MHz
@@ -3502,3 +3541,84 @@ Host-tested only (unit tests for the size, command line and corner coordinates
 pass; the runtime and the Reims patch are built by the release): not yet
 phone-booted on the Fold5, so the Fold5 default is pending a boot A/B of
 `frame:`, touch and `thermal:` lines.
+
+### iKernel Maps rendering (#464 and #468)
+
+The [route fixes](https://github.com/tiann/iDroid/commit/479a4068) pull scaled vertex attributes where
+fixed-function input lacks the format and use feedback for multisample reads on affected PowerVR builds
+(0030, 0031). [XR10 feedback](https://github.com/tiann/iDroid/commit/484c6744) needs both Metal 0032
+and Reims 0026. The later swizzle overlay retains the surface exception. Metal 0033 keeps an input-capable
+optimal image for a sampled 2D buffer target when linear placement would remove input attachments from
+the whole pass. Required in-place aliases stay strict. The PowerVR patch keeps its enum and test additions
+separate from the Mali ordering change in sibling patch 0029. Reims 0027 and 0028 cover the swapchain
+diagnostic and copied host views.
+
+Metal 0034 advances shader cache semantics to 2493. OneiOS 0018 had already used the upstream
+scaled-vertex fix’s 2492, so existing devices could otherwise retain cached pipeline refusals.
+0036 checks mixed native and shader-converted attributes and validates the emitted SPIR-V.
+
+0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.
+The indexed regression forces that refusal with a sampled buffer-backed target beside two render-only
+targets. It now checks the pitched output byte for byte after two draws, covering reads of both the
+clear and the first draw.
+
+On drivers supporting both ordered inputs and attachment feedback, including the bundled Turnip,
+userland Metal 0003 now selects each feedback layout **before** creating the Vulkan render pass.
+Previously the pass could specify `GENERAL` while the barriers and descriptors used the feedback
+layout. Metal 0037 matches the in-pass barrier to the subpass's feedback flags and shader read mask.
+0038 resolves two-plane RGB8 fetches through the target's descriptor. The internal RGBA16Float image
+has no index of its own.
+
+Metal 0039 handles an explicit buffer read that overlaps a render target backed by a separate image.
+The GPU copies the live image back between renderings and restores its current layout. This lets
+vertex data see the clear or preceding draw while keeping the final store and userland 0004's
+protection against uploads over live pixels. In the [host regression](../runtime/ikernel-gpuhost/patches/metal2vulkan/README.md#maps-rendering-xr10-alpha-and-buffer-backed-framebuffer-fetch)
+the stale vertex colours produced black instead of white. A disjoint buffer in the same allocation
+requires no interruption.
+
+Metal 0040 tests the exact ordering and copy counts for each attachment path. A clear before a
+same-pixel read still needs a barrier when the layout is ready at pass start. A subsequent read
+of another pixel still requires global ordering. Both the 35 focused tests and the overlapping
+57-test suite passed on hardware Vulkan and Mesa lavapipe with no Vulkan validation errors.
+
+Host-tested only. The SM-S948B v0.1.110 log shows Maps GPU deliveries with zero rejected placements.
+The first minute, including Maps, recorded 26,097 in-pass barriers and 41,039 in-place reads across
+all apps. The `Draw-FetchedAttachment` for `primitive_gradient_fragment` falls outside the Maps windows,
+so the log cannot identify that draw as the Colosseum glitch. With the updated iKernel GPU runtime on
+24C69, revisit the Colosseum in 3D, pan and rotate, and check the geometry and shading. Check
+`gpu-host: delivery` for Maps, `GPU presents` failures and any new `Draw-FetchedAttachment` lines.
+Check XR10 translucency after surface reuse.
+
+The ADPF worker creates both sessions with three quarters of the panel period and caps each roster at
+31 threads. Only the guest report can grow to reflect measured CPU time on an active app main thread.
+The compositor and SpringBoard are excluded from this measurement. The worker rotates through candidates
+and keeps one schedstat descriptor open. Placement intersects CPU policies with the union of task masks.
+Host-tested only. Compare frame hint session sizes, frame intervals, Maps delivery times and thermal
+lines during identical pans. The report alone does not establish a frame rate improvement.
+
+### GPU role and utilization
+
+iKernel answers the IOGPU device client's background-role query (trap 13).
+RgfxAccelerator exposes the KGSL busy percentage in PerformanceStatistics
+for both single and aggregate property reads. The shared sample is cached
+for 200 ms so two readers do not separately reset the hardware interval.
+
+In-place GPU blocks up to 4 MiB can be returned asynchronously when the
+allocator has headroom. At most eight returns are outstanding. Free stays
+in submission order and a worker reclaims only device-confirmed releases.
+Pressure or a missing worker keeps the synchronous path.
+
+### IOSurface release
+
+The iKernel guest keeps a last-released in-place surface out of the free
+list while its GPU block is busy. Releases and allocations retry up to 16
+ranges with a single host query. The guest thread can return to the
+deallocator that still owes the host a block release. Registration pins
+the mapping until the reply. A lost reply also requires the original
+client to drain before reuse. The host and guest still support legacy
+synchronous SurfaceGone. Host tests cover mixed busy/free batches and
+claim rotation. Device timing has not been validated.
+
+A successful direct present also reports work to ADPF, including when the
+device answers without a copy notice. Only an explicit copy notice contributes
+to the swap-to-picture statistics. Refused or blank presents supply no hint.

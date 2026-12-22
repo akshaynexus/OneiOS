@@ -237,6 +237,7 @@ pub fn init_input() {
 pub fn init() {
     // SAFETY: start-up, one thread.
     unsafe {
+        *GPU_BUSY.get() = shm::make::<GpuBusy>(1);
         *g_latest_motion.get() = shm::make::<LatestMotion>(1);
         *g_latest_compass.get() = shm::make::<LatestCompassMotion>(1);
     }
@@ -1191,6 +1192,7 @@ fn add_virtual_services() {
         (b"IOMatchCategory", vstr(svc)),
         (b"MetalPluginName", vstr(b"reims-graphics")),
         (b"MetalPluginClassName", vstr(b"RgfxMetalDevice")),
+        (b"model", vstr(b"GPU")),
     ]);
     publish(n, gpu_parent);
 }
@@ -2759,7 +2761,17 @@ fn read_battery(props: &mut Value) {
 }
 
 fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
+    properties_for(node, snapshot, true)
+}
+fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a Value {
     let props = &g_nodes()[node as usize].props;
+    if g_nodes()[node as usize].cls == b"RgfxAccelerator" {
+        *snapshot = props.clone();
+        let mut stats = Value::default();
+        set_prop(&mut stats, b"Device Utilization %", make_num(gpu_utilization(sample), 64));
+        set_prop(snapshot, b"PerformanceStatistics", stats);
+        return snapshot;
+    }
     if g_nodes()[node as usize].cls == b"AppleUSBDeviceMux" {
         *snapshot = props.clone();
         set_prop(snapshot, b"IsActive", vflag(crate::usb_mux::active()));
@@ -3001,7 +3013,7 @@ fn matches(i: c_int, m: &Value) -> bool {
         }
     }
     let mut snapshot = Value::default();
-    let props = node_properties(i, &mut snapshot);
+    let props = properties_for(i, &mut snapshot, false);
     if let Some(v) = m.get(b"IOPropertyMatch") {
         if v.t == T::kDict && !prop_match(props, v) {
             return false;
@@ -5861,6 +5873,15 @@ fn mccamy_cct(x: f64, y: f64, z: f64) -> f64 {
 }
 
 fn build_ambient_light_event(timestamp: u64, sender: u64, x: f64, y: f64, z: f64) -> HidAmbientLightEvent {
+    // #467: a dark front sensor sends (0,0,0). Normalizing that as CIE XYZ loses
+    // the white point and yields a 0 K HID event. Supply D65 at the smallest
+    // positive bridge step for the colour fields alone. Keep actual lux below.
+    let color = if [x, y, z] == [0.0; 3] {
+        const STEP: f64 = 0.001;
+        [STEP * 0.3127 / 0.3290, STEP, STEP * 0.3583 / 0.3290]
+    } else {
+        [x, y, z]
+    };
     let level = if !y.is_finite() || y < 0.0 {
         0
     } else if y > 1_000_000.0 {
@@ -5881,8 +5902,8 @@ fn build_ambient_light_event(timestamp: u64, sender: u64, x: f64, y: f64, z: f64
             brightness_changed: 0,
             color_space: 1, // CIE XYZ
             pad: [0; 2],
-            color: [x, y, z],
-            color_temperature: mccamy_cct(x, y, z),
+            color,
+            color_temperature: mccamy_cct(color[0], color[1], color[2]),
             illuminance: y,
         },
     }
@@ -6744,6 +6765,9 @@ pub fn user_client_trap(a: &[u64]) -> u64 {
         return kIOReturnBadArgument as u32 as u64;
     };
     let cls = &g_nodes()[c.node as usize].cls;
+    if cls == b"RgfxAccelerator" && gpu::permits_background(c.type_, a[1]) {
+        return 0;
+    }
     if cls == b"IOSurfaceRoot" {
         return iosurface::trap(a[1] as u32, &a[2..]);
     }
@@ -7064,7 +7088,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let nm = rd.cstr();
             let cap = rd.u32();
             let mut snapshot = Value::default();
-            let Some(v) = node_properties(node, &mut snapshot).get(&nm) else {
+            let Some(v) = properties_for(node, &mut snapshot, nm == b"PerformanceStatistics").get(&nm) else {
                 out.ret = kIOReturnNoResources;
                 return true;
             };
@@ -7099,7 +7123,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             let lookup_on = |c: c_int| -> Option<Value> {
                 let mut snapshot = Value::default();
-                let props = node_properties(c, &mut snapshot);
+                let props = properties_for(c, &mut snapshot, nm == b"PerformanceStatistics");
                 if nm == b"IORegistryEntryPropertyKeys" {
                     let keys = props
                         .dict
@@ -7193,7 +7217,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if !need_node(out) {
                 return true;
             }
-            let mut all = g_nodes()[node as usize].props.clone();
+            let mut all = if g_nodes()[node as usize].cls == b"RgfxAccelerator" {
+                let mut snapshot = Value::default();
+                node_properties(node, &mut snapshot);
+                snapshot
+            } else {
+                g_nodes()[node as usize].props.clone()
+            };
             if node == reg().g_battery {
                 read_battery(&mut all);
             } else if node == reg().g_backlight {
@@ -10291,6 +10321,29 @@ mod tests {
     }
 
     #[test]
+    fn ambient_light_in_darkness_retains_daylight_chromaticity_and_zero_lux() {
+        let ev = build_ambient_light_event(10, 20, 0.0, 0.0, 0.0);
+        assert_eq!({ ev.e.level }, 0);
+        assert_eq!({ ev.e.channel }, [0; 4]);
+        assert_eq!({ ev.e.illuminance }, 0.0);
+        assert_eq!({ ev.e.color_space }, 1);
+        let [x, y, z] = ev.e.color;
+        let total = x + y + z;
+        assert!(y > 0.0 && y <= 0.001);
+        assert!((x / total - 0.3127).abs() < 0.0001);
+        assert!((y / total - 0.3290).abs() < 0.0001);
+        assert!((ev.e.color_temperature - 6504.0).abs() < 25.0);
+
+        // Real sub-lux colour still wins even when the integer level is zero.
+        let warm = [0.00056, 0.0005, 0.000158];
+        let ev = build_ambient_light_event(11, 20, warm[0], warm[1], warm[2]);
+        assert_eq!({ ev.e.level }, 0);
+        assert_eq!({ ev.e.illuminance }, warm[1]);
+        assert_eq!({ ev.e.color }, warm);
+        assert!((ev.e.color_temperature - 2700.0).abs() < 50.0);
+    }
+
+    #[test]
     fn ambient_light_service_properties_report_interval_and_xyz_delivery() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -10390,6 +10443,18 @@ mod tests {
         assert_eq!(reading.xyz, [190.1, 200.0, 217.8]);
         assert_eq!(reading.timestamp, 987_654_321);
 
+        // Keep the raw reading for auto-brightness and subscribers that attach in darkness.
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kSensor,
+            a: hostlink::kAmbientLight as u32,
+            time_ns: 987_654_322,
+            ..Default::default()
+        });
+        // SAFETY: the same isolated shared slot as above.
+        let dark = unsafe { (**g_environment.get()).latest[0] };
+        assert_eq!(dark.sequence, 2);
+        assert_eq!(dark.xyz, [0.0; 3]);
+
         {
             let mut st = hid_lock();
             st.hid.truncate(saved_hid_len);
@@ -10413,6 +10478,9 @@ mod tests {
         // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
         let old_iters = unsafe { g_iters.get().replace(ObjectList::new()) };
         let (saved_present, saved_ids) = gpu::set_present_and_pci_ids_for_test(true, Some((0x5143, 0x44050a31)));
+        assert!(gpu::permits_background(1, 13));
+        assert!(!gpu::permits_background(5, 13));
+        assert!(!gpu::permits_background(1, 12));
 
         let mut root = Node {
             name: b"Root".to_vec(),
@@ -10831,4 +10899,43 @@ mod tests {
         *building_registry() = saved_reg;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }
+}
+
+// gpubusy is a read-and-reset sample. Share it across the guest processes.
+#[repr(C)]
+struct GpuBusy {
+    lock: shm::Lock,
+    at: AtomicU64,
+    percent: AtomicU64,
+}
+static GPU_BUSY: Global<*mut GpuBusy> = Global::new(core::ptr::null_mut());
+fn busy_percent(s: &str) -> Option<u64> {
+    let mut values = s.split_ascii_whitespace();
+    let busy = values.next()?.parse::<u64>().ok()? as u128;
+    let total = values.next()?.parse::<u64>().ok()? as u128;
+    (total > 0).then(|| ((100 * busy + total / 2) / total).min(100) as u64)
+}
+fn gpu_utilization(sample: bool) -> u64 {
+    // SAFETY: created once in the shared arena before forking.
+    let Some(cache) = (unsafe { (*GPU_BUSY.get()).as_ref() }) else { return 0 };
+    if sample {
+        let _hold = shm::Hold::new(&cache.lock);
+        let now = now_ns();
+        let at = cache.at.load(Ordering::Relaxed);
+        if at == 0 || now.saturating_sub(at) >= 200_000_000 {
+            if let Some(pct) =
+                std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpubusy").ok().and_then(|s| busy_percent(&s))
+            {
+                cache.percent.store(pct, Ordering::Relaxed);
+            }
+            cache.at.store(now, Ordering::Relaxed);
+        }
+    }
+    cache.percent.load(Ordering::Relaxed)
+}
+#[test]
+fn kgsl_samples_round_and_reject_empty_intervals() {
+    assert_eq!(busy_percent("2 3\n"), Some(67));
+    assert_eq!(busy_percent("4 3"), Some(100));
+    assert_eq!(busy_percent("1 0"), None);
 }

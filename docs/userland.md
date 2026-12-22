@@ -1,5 +1,20 @@
 # iOS 27 userland for OneiOS
 
+For native [service staging](sapd.md), an overlay prepared with `--disable-sapd`
+keeps the service off even if OneOS has a separately downloaded kit beside the image.
+An explicit launchd opt-out also continues to take precedence.
+
+Native V54 camera preparation and sync keep the microphone presets and stereo
+support for iDroidAudio's 48 kHz input. Its two channels contain the same mono
+samples. The profile therefore omits cinematic array processing for this input.
+The next runtime preparation refreshes the saved profile on 24B156 and 24C69.
+`ONEIOS_IKERNEL_MIC=0` still omits the input. See the [recording checks](hardware.md#6-audio).
+
+For SM-S948 rear wide capture, the V54 camera profile marks fixed-rate video
+as a separate transport from the 4:3 Photo preview. The native ISP applies a live
+format change after draining the previous stream and honors Stop during the handoff.
+See [camera checks](hardware.md#7-camera-fable-camera-2026-11-11-camera-2026-11-12).
+
 Native iKernel firmware preparation retains the Astronomy, Weather, Emoji,
 Gradient, Kaleidoscope, Pride and Unity apps in `/Applications` for the
 Settings wallpaper gallery.
@@ -1541,3 +1556,18 @@ stock and prepared 24B156 launchd caches retain BackBoard's
 `com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
 is in ikernel. It leaves CallKit listeners and cellular policy intact and
 requires no further launchd migration on an already synced root.
+
+### DeviceConfiguration services
+
+The V54 iPhone launchd migration restores com.apple.deviceconfigurationd
+and com.apple.DeviceConfigurationAgent on demand, including roots where
+the previous policy suppressed them. The watch policy and UsageTrackingAgent
+remain unchanged. Host migration tests cover previously disabled jobs.
+
+### V54 camera profile
+
+Rebuild from the original firmware profile so the Microphone device and
+its audio presets survive when the installed driver has the input FIFO.
+The wide camera gains supported 4:3 MultiCam formats. The profile clears
+unsupported vision data delivery in device and common settings.
+[Camera setup](building.md#6-on-the-phone) covers updating existing roots.

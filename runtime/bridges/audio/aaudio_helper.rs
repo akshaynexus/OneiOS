@@ -40,12 +40,17 @@
 //!
 //! Input: a reader thread opens and starts the microphone's stream (off the main loop: an open took 5 s in a session,
 //! fix-mic-open-thread), then reads it in periods of 240 frames (blocking AAudioStream_read) and sends each one to
-//! xnuhost. A STOP during the open closes the stream when the open returns.
+//! xnuhost. iKernel tries an exclusive low-latency input on demand, then the shared AudioRecord path used by hosted
+//! virtio-snd. A STOP during an open closes the stream when the open returns and cancels any remaining attempts.
 //!
-//! Native stereo keeps One UI's media volume unless the iKernel takeover speaker handoff verifies a live policy step.
-//! See speaker_handoff. On the fallback path xnuhost or the helper applies the iOS volume to PCM.
-//! Hosted virtio-snd: iOS's volume is applied in the guest (the Speaker's hardware volume control); the helper sets
-//! One UI's media index on the speaker to its maximum for its run and back at its end (host_volume_full below).
+//! Host speaker volume (fix-audio-volume, 2026-11-22; native iKernel takeover, 2026-12-21): both hosted virtio-snd
+//! (Speaker hardware volume control in guest) and native iKernel stereo PCM (IDVL gain applied once in xnuhost or on
+//! AU_NATIVE_LEVEL_PCM) scale audio by iOS's volume before AAudio. During Android takeover (`!system_server_up()`,
+//! unless `ONEIOS_AUDIO_HOST_VOLUME=keep`), the helper sets One UI's live media index on the speaker to its maximum at
+//! speaker open (including `initStreamVolume` recovery if `audioserver` restarted without `system_server`) and puts
+//! One UI's original index back at its end (host_volume_full / host_volume_restore below). This avoids double
+//! attenuation (or complete silence when One UI was muted at 0/15) across Android 14-17 without modifying One UI's
+//! saved volume settings.
 //! The way back (fix-audio-volume-restore, 2026-12-12): the index is put back on normal and handled-signal exits (the
 //! handler sets a flag; the receive loop leaves through the tail that restores it), and a pin the audio policy did not
 //! answer when the speaker opened is asked for again at the next open rather than given up for the run.
@@ -101,9 +106,9 @@
 //! are seen, target changes, a report every 10 s while a stream runs, and one at its stop: frames, underruns,
 //! overflows, slips, silence cut, the ring's fill, the level against its need, the latency.
 
+#[cfg(test)]
 #[path = "speaker_handoff.rs"]
 mod speaker_handoff;
-use speaker_handoff::Speaker;
 
 use super::proto::{
     AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_NATIVE_LEVEL_PCM, AU_PCM, AU_PROBE, AU_START,
@@ -236,6 +241,13 @@ enum Start {
     ResumePassthrough,
 }
 
+/// An input retry belongs to the same recording. A fresh START may try the exclusive route again.
+#[derive(Clone, Copy)]
+struct MicOpen {
+    generation: u64,
+    try_exclusive: bool,
+}
+
 pub const fn frames_ms(f: u32) -> u32 {
     (f as u64 * 1000 / RATE as u64) as u32
 }
@@ -360,6 +372,8 @@ pub struct Settings {
     pub perf_mode: i32,
     /// ONEIOS_AUDIO_MMAP=exclusive|shared|off
     pub mmap_want: MmapWant,
+    /// The native microphone runs in its own helper. Hosted virtio-snd shares a helper with the speaker.
+    pub native_mic: bool,
     /// ONEIOS_AUDIO_PROBE_PREFILL=1: the AU_PROBE speaker stream is filled with silence (non-blocking writes, its
     /// whole buffer) before requestStart. Off by default (the S24 Ultra's probe is unchanged); the S26 Ultra's row of
     /// the host table sets it: there a stream started underfilled took 480 of 576 frames and never moved FramesRead
@@ -393,6 +407,7 @@ impl Settings {
                 "shared" => MmapWant::Shared,
                 _ => MmapWant::Off,
             },
+            native_mic: std::env::var("ONEIOS_MODE").as_deref() == Ok("ikernel"),
             probe_prefill: env_ms("ONEIOS_AUDIO_PROBE_PREFILL", 0, 0, 1) == 1,
         }
     }
@@ -800,9 +815,6 @@ pub struct Helper {
     /// the output latency iOS was told (AU_TOLD; 0: not known)
     told_frames: AtomicU32,
     host_volume: Mutex<HostVolume>,
-    native_speaker: Option<Mutex<Speaker>>,
-    /// At most one read-only speaker policy query, including across route changes.
-    volume_report: Mutex<Option<JoinHandle<()>>>,
     idle_since: Mutex<f64>,
     in_sent: AtomicU64,
     in_lost: AtomicU64,
@@ -1109,8 +1121,6 @@ impl Helper {
             reconnects_since_read: AtomicU32::new(0),
             told_frames: AtomicU32::new(0),
             host_volume: Mutex::new(HostVolume::default()),
-            native_speaker: Speaker::load().map(Mutex::new),
-            volume_report: Mutex::new(None),
             idle_since: Mutex::new(0.0),
             in_sent: AtomicU64::new(0),
             in_lost: AtomicU64::new(0),
@@ -1163,49 +1173,19 @@ impl Helper {
         let _ = self.send(&header.to_bytes());
     }
 
-    /// IDAU carries already gain-adjusted PCM. The report never changes the speaker ceiling or mute,
-    /// even on a route reopen. A read failure must never turn into a write or a guessed level on return.
-    fn native_host_volume(aaudio: &dyn AAudio) {
-        let calls = aaudio.volume_calls();
-        if calls.get && calls.max {
-            if let ((0, index), (0, max)) = (aaudio.volume_index(), aaudio.volume_max()) {
-                if max > 0 && (0..=max).contains(&index) {
-                    if index == 0 {
-                        eprintln!(
-                            "oneios-audio: host volume: speaker is muted (0 of {max}, native PCM); \
-                             raise One UI Media volume before switching to iOS"
-                        );
-                    } else {
-                        eprintln!("oneios-audio: host volume: kept speaker index {index} of {max} (native PCM)");
-                    }
-                    return;
-                }
-            }
-        }
-        eprintln!("oneios-audio: host volume: kept (native PCM, speaker index unavailable)");
-    }
-
-    /// AudioSystem's speaker index and maximum can block in Binder. Never gate START, PCM
-    /// receipt or shutdown on that report. The worker holds no stream, helper or socket.
-    fn report_native_volume(&self) {
-        let mut worker = locked(&self.volume_report);
-        if worker.as_ref().is_some_and(|t| !t.is_finished()) {
-            return;
-        }
-        let aaudio = Arc::clone(&self.aaudio);
-        *worker = xh_core::thread::spawn("audio-volume", move || Self::native_host_volume(&*aaudio)).ok();
-    }
-
-    // ---- Hosted virtio-snd only (fix-audio-volume, 2026-11-22) ----------------------------------------------------
+    // ---- Takeover host speaker volume (fix-audio-volume, 2026-11-22; native iKernel, 2026-12-21) -----------------
     // The speaker stream is usage MEDIA, so AudioFlinger plays it at One UI's media volume of the speaker: the index the
-    // audio policy had when system_server stopped (nothing changes it in a session). That was the "low volume" of the
-    // 2026-11-22 report, and iOS's own volume could not change anything. iOS's volume is now applied in the guest, so
-    // the host plays at full scale: at the speaker's first open the helper sets the audio policy's index of USAGE_MEDIA
-    // on the speaker to its maximum, through libaudioclient's AudioSystem (only the policy's live index changes, One
-    // UI's saved volume is in system_server's settings and is not touched), and sets the index it found back when it
-    // ends. [I] When the return kills the namespace instead, system_server's AudioService sets every saved index again
-    // as it starts. The functions are looked up by their mangled names, which carry the parameter types, so a build
-    // whose signature differs is not called. ONEIOS_AUDIO_HOST_VOLUME=keep: not touched (the path before 2026-11-22).
+    // audio policy had when system_server stopped (nothing changes it in a session). Leaving that index at e.g. 4 of 15
+    // (or 0 of 15 muted) while iOS's volume is also applied in the guest (hosted virtio-snd) or via IDVL (native iKernel
+    // stereo PCM) double-attenuates every sound (or silences iOS completely when One UI was muted). At speaker open in
+    // Android takeover (!system_server_up(), unless ONEIOS_AUDIO_HOST_VOLUME=keep) the helper sets the audio policy's
+    // live index of USAGE_MEDIA on DEVICE_OUT_SPEAKER to its maximum through libaudioclient/libaudiobase AudioSystem
+    // (handling both the Android 16/17 muted-arg form and the older 3-arg form; One UI's saved volume in system_server
+    // settings is not touched), and restores the exact original index when the helper ends (normal exit or handled
+    // SIGTERM/SIGINT/SIGHUP). [I] When the return kills the namespace instead, oneios_return.sh restarts audioserver
+    // before system_server's AudioService sets every saved index again as it starts. The functions are looked up by
+    // their mangled names, which carry the parameter types, so a build whose signature differs is not called.
+    // ONEIOS_AUDIO_HOST_VOLUME=keep: not touched.
 
     /// At the speaker's opens until it settles: One UI's media index on the speaker to its maximum. A pin the audio
     /// policy did not answer (system_server's audioserver still coming up, a refused set) is asked for again at the next
@@ -1374,10 +1354,31 @@ impl Helper {
         }
     }
 
-    /// Opens the microphone stream (performance mode NONE, shared, MMAP off so audioserver never stalls waiting for
-    /// system_server's scheduling_policy). Tries VOICE_RECOGNITION first, then GENERIC, UNPROCESSED, CAMCORDER; if
-    /// mono fails on Samsung's Android 17 primary-in HAL, retries with stereo (downmixed to mono in `reader()`).
-    fn open_mic(&self, rate: u32, channels: u32) -> (Option<Arc<dyn AStream>>, String) {
+    /// The S24 and S26 Ultra (#467, #468) spent five seconds opening AudioRecord, longer than the entire recording.
+    /// AAudio considers MMAP only with LOW_LATENCY. Request it only on iKernel's first input demand, never at boot.
+    fn open_mic(&self, rate: u32, channels: u32, mic: MicOpen) -> (Option<Arc<dyn AStream>>, i32, String) {
+        let current = || self.in_gen.load(Ordering::Acquire) == mic.generation;
+        let s = &self.settings;
+        if s.native_mic
+            && rate == RATE
+            && channels == 1
+            && s.perf_mode == PERF_LOW_LATENCY
+            && s.mmap_want == MmapWant::Exclusive
+            && mic.try_exclusive
+            && current()
+        {
+            let preset = INPUT_PRESET_VOICE_RECOGNITION;
+            if let Some(st) = self.open_with(false, rate, channels, PERF_LOW_LATENCY, SHARING_EXCLUSIVE, preset) {
+                // AAudio can fall back to AudioRecord itself. Keep it and avoid another slow open. Never start a
+                // shared (or unidentifiable) MMAP endpoint, which requires system_server's scheduling_policy.
+                if st.sharing_mode() == SHARING_EXCLUSIVE || st.mmap_used() == 0 {
+                    return (Some(st), PERF_LOW_LATENCY, format!("preset {}", preset_name(preset)));
+                }
+                st.close();
+                eprintln!("oneios-audio: microphone: exclusive MMAP unavailable, closed shared stream before start");
+            }
+        }
+        // NONE excludes MMAP. Keep the hosted preset fallbacks and the stereo downmix for mono-rejecting HALs.
         let presets =
             [INPUT_PRESET_VOICE_RECOGNITION, INPUT_PRESET_GENERIC, INPUT_PRESET_UNPROCESSED, INPUT_PRESET_CAMCORDER];
         let mut attempts: Vec<(u32, i32)> = presets.iter().map(|&p| (channels, p)).collect();
@@ -1387,16 +1388,19 @@ impl Helper {
             attempts.push((2, INPUT_PRESET_UNPROCESSED));
         }
         for (idx, (ch, preset)) in attempts.into_iter().enumerate() {
+            if !current() {
+                break;
+            }
             if let Some(st) = self.open_with(false, rate, ch, PERF_NONE, SHARING_SHARED, preset) {
                 let why = if idx == 0 {
                     format!("preset {}", preset_name(preset))
                 } else {
                     format!("preset {} {} ch (fallback #{idx})", preset_name(preset), ch)
                 };
-                return (Some(st), why);
+                return (Some(st), PERF_NONE, why);
             }
         }
-        (None, String::new())
+        (None, PERF_NONE, String::new())
     }
 
     /// The speaker's stream on the first path given (the header's 1, 2, 3); sets the ring's out_path. Also what was
@@ -1466,13 +1470,11 @@ impl Helper {
         (stream, asked, why)
     }
 
-    fn open_stream(&self, output: bool, rate: u32, channels: u32, prefill: bool) -> Option<Arc<dyn AStream>> {
-        // The speaker on its path; the microphone performance mode NONE, shared (with preset & channel fallback).
-        let (stream, asked, why) = if output {
-            self.open_speaker(rate, channels)
-        } else {
-            let (st, why) = self.open_mic(rate, channels);
-            (st, PERF_NONE, why)
+    fn open_stream(&self, rate: u32, channels: u32, prefill: bool, mic: Option<MicOpen>) -> Option<Arc<dyn AStream>> {
+        let output = mic.is_none();
+        let (stream, asked, why) = match mic {
+            Some(mic) => self.open_mic(rate, channels, mic),
+            None => self.open_speaker(rate, channels),
         };
         let stream = stream?;
         let burst = stream.frames_per_burst();
@@ -1546,10 +1548,10 @@ impl Helper {
             stream.close();
             return None;
         }
-        if output && self.ring().passthrough {
-            if let Some(speaker) = &self.native_speaker {
-                locked(speaker).open(stream.device_id());
-            }
+        if mic.is_some_and(|m| self.in_gen.load(Ordering::Acquire) != m.generation) {
+            stream.close();
+            eprintln!("oneios-audio: microphone: opened after the guest's STOP: closed before requestStart");
+            return None;
         }
         let rc = stream.request_start();
         if rc != AAUDIO_OK {
@@ -1567,7 +1569,10 @@ impl Helper {
                     path_name(out_path)
                 );
                 self.mmap_dead.store(true, Ordering::Relaxed);
-                return self.open_stream(output, rate, channels, false);
+                return self.open_stream(rate, channels, false, None);
+            }
+            if let Some(mic) = mic.filter(|_| asked == PERF_LOW_LATENCY) {
+                return self.open_stream(rate, channels, false, Some(MicOpen { try_exclusive: false, ..mic }));
             }
             return None;
         }
@@ -2174,13 +2179,16 @@ impl Helper {
             if !d.run.load(Ordering::Acquire) {
                 break;
             }
-            if n < 0 {
-                eprintln!("oneios-audio: microphone read: {}", self.aaudio.result_text(n));
+            if n <= 0 {
+                if n < 0 {
+                    eprintln!("oneios-audio: microphone read: {}", self.aaudio.result_text(n));
+                }
                 read_errors += 1;
+                // Three empty blocking reads (up to 600 ms) also catch an MMAP route that never starts delivering.
                 if n == AAUDIO_ERROR_DISCONNECTED || read_errors >= 3 {
                     if self.in_reconnects_since_read.load(Ordering::Relaxed) < 3 {
                         eprintln!(
-                            "oneios-audio: microphone disconnected/errored ({n}): reopening the microphone stream"
+                            "oneios-audio: microphone disconnected or stalled ({n}): reopening the microphone stream"
                         );
                         self.in_reopen.store(true, Ordering::Release);
                     } else {
@@ -2188,14 +2196,13 @@ impl Helper {
                     }
                     break;
                 }
-                self.report(false, libc::EIO);
-                std::thread::sleep(Duration::from_millis(20));
+                // An error report ends capture in xnuhost. Only send it once the reconnect budget is exhausted.
+                if n < 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 continue;
             }
             read_errors = 0;
-            if n == 0 {
-                continue;
-            }
             self.in_reconnects_since_read.store(0, Ordering::Relaxed);
             let got = (n as usize).min(IN_PERIOD - have);
             if got < want as usize {
@@ -2253,16 +2260,7 @@ impl Helper {
         }
     }
 
-    fn release_speaker(&self) {
-        if let Some(speaker) = &self.native_speaker {
-            locked(speaker).close(&*self.aaudio);
-        }
-    }
-
     fn stop_dir(&self, output: bool) {
-        if output {
-            self.release_speaker();
-        }
         let d = if output {
             self.dir(true)
         } else {
@@ -2286,6 +2284,7 @@ impl Helper {
             d
         };
         let Some(d) = d else { return };
+        d.run.store(false, Ordering::Release);
         if output {
             self.ring().guest_on = false;
         } else {
@@ -2294,7 +2293,6 @@ impl Helper {
             // instead of stalling the helper's main loop (and Speaker PCM) for up to 200 ms.
             d.stream.request_stop();
         }
-        d.run.store(false, Ordering::Release);
         self.ring_more.notify_all();
         if let Some(t) = locked(if output { &self.out_thread } else { &self.in_thread }).take() {
             let _ = t.join();
@@ -2321,7 +2319,6 @@ impl Helper {
 
     /// The guest's STOP of the speaker: the stream plays silence and stays open for linger_s.
     fn pause_output(&self) {
-        self.release_speaker();
         if self.dir(true).is_none() || !self.ring().guest_on {
             return;
         }
@@ -2340,6 +2337,7 @@ impl Helper {
                     && self.ring().passthrough == passthrough
                 {
                     // the lingering stream: on at once (a tail still in the ring plays first)
+                    self.host_volume_full();
                     self.ring().restart();
                     *locked(&d.started) = time::monotonic_s();
                     return 0;
@@ -2373,16 +2371,11 @@ impl Helper {
             self.in_want_channels.store(channels, Ordering::Relaxed);
             return self.start_mic(rate, channels);
         }
-        let Some(stream) = self.open_stream(output, rate, channels, start == Start::PrefillProbe) else {
+        let Some(stream) = self.open_stream(rate, channels, start == Start::PrefillProbe, None) else {
             return libc::EIO;
         };
         if output {
-            if !passthrough
-                && !(std::env::var("ONEIOS_MODE").as_deref() == Ok("ikernel")
-                    && std::env::var("ONEIOS_AUDIO_HOST_VOLUME").as_deref() == Ok("ios"))
-            {
-                self.host_volume_full();
-            }
+            self.host_volume_full();
             // On hosted MMAP a new stream starts 5 ms above its floor until the writer sees on-time periods.
             let mut r = self.ring();
             let up = if r.continuous && !passthrough && self.settings.target_env_ms == 0 { 5 } else { 0 };
@@ -2415,9 +2408,6 @@ impl Helper {
                 return libc::EAGAIN;
             }
         }
-        if output && passthrough {
-            self.report_native_volume();
-        }
         demote_realtime();
         0
     }
@@ -2444,7 +2434,9 @@ impl Helper {
     /// read it (reader). Always says how long the open and start took.
     fn mic_thread(self: Arc<Helper>, mine: u64, rate: u32, channels: u32) {
         let t0 = time::monotonic_s();
-        let stream = self.open_stream(false, rate, channels, false);
+        let mic =
+            MicOpen { generation: mine, try_exclusive: self.in_reconnects_since_read.load(Ordering::Relaxed) == 0 };
+        let stream = self.open_stream(rate, channels, false, Some(mic));
         let took_ms = ((time::monotonic_s() - t0) * 1000.0) as u64;
         let Some(stream) = stream else {
             eprintln!("oneios-audio: microphone: no stream after {took_ms} ms");
@@ -2816,9 +2808,10 @@ impl Helper {
                                 {
                                     continue;
                                 }
-                                self.native_speaker.as_ref().map_or(level, |speaker| {
-                                    locked(speaker).packet(&*self.aaudio, || dir.stream.device_id(), level)
-                                })
+                                // Android's live speaker index is pinned to max by host_volume_full() during takeover
+                                // (and restored on exit/signal), so apply iOS's IDVL gain once here with no double
+                                // attenuation or per-step Binder conflicts on Android 16/17.
+                                level
                             } else {
                                 1.0
                             };

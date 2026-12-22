@@ -2904,6 +2904,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   [native KGSL policy](gpu.md#native-ikernel-kgsl-idle-boost).
 - Native interactive power (`kgsl_boost.rs`) follows guest display mode, scanout and
   thread QoS. Device-wide GPU busy can only extend a hold once per fresh guest demand.
+  Such extensions release the UI CPU minima. A late frame within 250 ms of the last
+  fast flip preserves the steady stream's busy thresholds. Input still boosts immediately.
   Isolated AOD ticks leave idle clocks alone. Critical case or battery heat releases
   the interactive CPU and GPU minima together. See [power controls and validation](port-handoff/ikernel-power.md).
 - Native network (`net_uplink.rs`): Wi-Fi association and DHCP use separate deadlines. If the
@@ -2920,6 +2922,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   the primary network. Offline it contains only a comment.
   On a legal 5 GHz AWDL home channel the [native idle scheduler](port-handoff/boot39-awdl.md)
   splits duplicate wildcard visits across passes. On the S24 Ultra,
+  [Wonder's station slots](airdrop.md#listening-on-the-station-channel) alternate with
+  the search pass, so the radio can listen across all 16 phases. The
   [passive surveys](port-handoff/boot43-awdl.md) release the shared radio
   after a full sweep or earlier when a download starts. Explicit discovery, peer traffic and
   service registrations use the full schedule. The [socket path](port-handoff/boot39-throughput.md)
@@ -2937,7 +2941,7 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   with no line. xnuhost watches the folder with inotify from before ikernel starts; when a socket appears it takes a
   shared `flock` on `PATH.lock` (the listener holds it exclusive from its bind to its `listen()`), then connects: no
   retry, no timer. Battery: onebridges::battery (nodes or health HAL; it wakes on change) as `IDBT`, the first report
-  at once (ikernel waits up to 2 s for it before launchd). On SM-S928 and SM-S931, `IDTR` prefers the camera
+  at once (ikernel waits up to 2 s for it before launchd). On SM-S928, SM-S931, SM-F946 and SM-S948, `IDTR` prefers the camera
   server's shared `bin/oneios-camera` helper and `IDTS` reports the rear flash strength steps. Other models try
   direct sysfs first. The flashlight choice is independent of the S24 Ultra's network and thermal policies.
   Disconnect releases the flashlight. See [backend selection and verification](../runtime/bridges/camera/README.md).
@@ -2961,6 +2965,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   capture (5 ms mono periods), written as stereo S16LE with at most two iOS input cycles queued; 200 ms without a
   request stops it. `ONEIOS_IKERNEL_MIC=0` makes no FIFOs (iOS then has no input);
   `ONEIOS_IKERNEL_MIC_HEADROOM_DB` (default 18) sets the headroom. The FIFOs are removed at the end of the session.
+  For native 48 kHz mono demand the helper first requests exclusive, low-latency input.
+  Shared MMAP is rejected before start. AAudio's standard AudioRecord fallback is usable
+  directly. Failed starts, disconnects or three empty reads retry with standard capture,
+  and STOP cancels pending retries. See [microphone checks](../drivers/audio/README.md).
 - Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
   With `ikernel-hdr=1`, [native HDR presentation](hdr.md) negotiates AB30 and tests a disposable
@@ -3059,8 +3067,13 @@ The Rust runtime (2026-11-23, branch `rust-runtime`; every C test was ported wit
 | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | PC; clippy also for `aarch64-linux-android` | clean |
 | the phone | - | **not run yet** with the Rust runtime |
 
-`runtime/host-tests.sh` runs all of these with the rest of the runtime ([building.md](building.md) section 4). The C
-runtime's record, kept for its numbers:
+`runtime/host-tests.sh` runs these checks with the rest of the runtime ([building.md](building.md) section 4).
+The Android Clippy pass keeps the explicit `const` initializers for image reads, refault tracking,
+encoder warm-up and network batching. Rust 1.100 expands them into functions on Android and reports
+`missing_const_for_thread_local` on the macro itself. Only those five declarations on Android
+allow this lint. The host still checks them.
+
+The C runtime's record, kept for its numbers:
 
 | Test | Where it runs | Result (2026-11-10, the C runtime) |
 | --- | --- | --- |
@@ -3295,8 +3308,15 @@ samples. Backoff covered 2,134 background threads at that point and 2,442 at
 105.4 °C five seconds later. The SoC then fell to 89.2 °C. A separate rise to
 104.6 °C preceded the GPU host's out-of-memory errors and abort.
 
-The background ceiling now reaches 192 at SoC heavy pressure and refreshes
-while hot. On all native profiles, cooldown or a foreground promotion
+The background ceiling reaches 192 at SoC heavy pressure and refreshes while
+hot, with a 1 s sustained heavy dwell before clamping and a 5 s cooldown
+before releasing so brief video/UI spikes do not oscillate `/proc` scans;
+trapping pressure remains immediate and descendant scans run on a dedicated
+worker thread off the thermal loop. Foreground media, Now Playing, Live
+Activity/widget, camera and audio processes (`MediaRemoteUI`, `mediaremoted`,
+`WidgetRenderer_`, `chronod`, `MobileSafari`, `com.apple.WebKi`,
+`cameracaptured`, `Camera`, `coreaudiod`, `avconferenced`) stay excluded from
+background clamps. On all native profiles, cooldown or a foreground promotion
 restores each thread's prior ceiling. If another scheduler changed the
 ceiling during backoff, its value becomes the new baseline. Host tests cover
 these changes, the reported temperature sequence, new thread coverage and GPU
@@ -3393,3 +3413,8 @@ expects EGL to supply a cache. Explicit environment settings win, including
 the older `MESA_GLSL_CACHE_DIR`. Set `MESA_SHADER_CACHE_DISABLE=true` in
 the supervisor environment to opt out. The guest and other children keep
 their original environments.
+
+For SM-S948 iKernel capture, xnuhost preserves a fixed-rate wide camera
+request for 1920x1080 during start, restart and lens switch. Telephoto
+and variable-rate preview keep the 4:3 HAL workaround. The capture
+wire protocol is unchanged. See [rear video](hardware.md#ikernel-rear-video-and-43-capture).
