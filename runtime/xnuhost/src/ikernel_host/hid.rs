@@ -457,10 +457,10 @@ fn hid_main(stop: RawFd, inotify: Option<OwnedFd>, panel: Arc<Panel>) {
         }
         if let Some(ifd) = inotify_raw {
             let inotify_idx = dev_count;
-            if fds.get(inotify_idx).is_some_and(|p| p.revents & libc::POLLIN != 0) {
-                if drain_inotify(ifd, &mut devices, &mut open_nums) {
-                    dirty = true;
-                }
+            if fds.get(inotify_idx).is_some_and(|p| p.revents & libc::POLLIN != 0)
+                && drain_inotify(ifd, &mut devices, &mut open_nums)
+            {
+                dirty = true;
             }
         }
         if dirty {
