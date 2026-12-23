@@ -10,7 +10,9 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-const BUILD: &str = "24C69";
+pub(super) const BUILD: &str = "24C69";
+/// The builds this update replaces: what `old-v54` may delete afterwards.
+pub(super) const SOURCES: [&str; 1] = ["24B156"];
 const PROFILE: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../profiles/ios-27.3-iPhone18,2.toml"));
 
@@ -71,14 +73,24 @@ pub(in crate::ikernel) fn update(stage: &Path, check: bool) -> Result<()> {
     let build = source_build(stage, &root)?;
     regular(&root.join(".system-volume"))?;
     regular(&root.join("private/var/.data-volume"))?;
-    ensure!(build == "24B156" || build == BUILD, "unsupported native iOS build {build}");
+    ensure!(SOURCES.contains(&build.as_str()) || build == BUILD, "unsupported native iOS build {build}");
     if check {
         println!("iKernel: installed {build}");
         return Ok(());
     }
     if build != BUILD {
+        // Selection must exchange both directories on the stage filesystem.
+        // Fail before fetching firmware, while the original data is untouched.
+        let device = lock.0.metadata()?.dev();
+        let disks = directory(&stage.join("disks"))
+            .context("original iKernel disks unavailable; restore the native installation before upgrading")?;
+        ensure!(
+            directory(&root)?.dev() == device && disks.dev() == device,
+            "original iKernel system and disks must be on the OneiOS stage filesystem"
+        );
         verify_root(&stage.join("runtime/bin/ikernel"), &root)?;
-        let payload = guest::Payload::load(stage, &config)?;
+        let model = guest::android_model()?;
+        let payload = guest::Payload::load(stage, &config, &model, BUILD)?;
         payload.require_companion(stage)?;
         let inputs = download_dir(stage)?;
         let manifest = inputs.join("profile.toml");
@@ -148,5 +160,51 @@ mod tests {
         fs::write(stage.join("config/xnuhost.conf"), "ikernel-root=/data/custom\n").unwrap();
         assert!(update(&stage, false).unwrap_err().to_string().contains("default native root"));
         assert!(!stage.join(".v54-24C69").exists());
+    }
+
+    #[test]
+    fn app_update_requires_rollback_disks_before_preparing_download() {
+        let (stage, _guard) = fixture();
+        let root = stage.join("ikernel-root");
+        fs::create_dir_all(root.join("System/Library/CoreServices")).unwrap();
+        fs::create_dir_all(root.join("private/var")).unwrap();
+        fs::write(root.join(".system-volume"), b"system").unwrap();
+        fs::write(root.join("private/var/.data-volume"), b"data").unwrap();
+        fs::write(
+            root.join("System/Library/CoreServices/SystemVersion.plist"),
+            r#"<?xml version="1.0"?><plist version="1.0"><dict><key>ProductBuildVersion</key><string>24B156</string></dict></plist>"#,
+        )
+        .unwrap();
+        let tree = root.join(guest::TREE);
+        fs::create_dir_all(tree.parent().unwrap()).unwrap();
+        fs::write(&tree, b"device tree fixture").unwrap();
+        let (size, hash) = oneios_common::sha256_file(&tree).unwrap();
+        let pinned = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../profiles/ios-27.3-iPhone18,2.toml");
+        let target = profile::load(&pinned.canonicalize().unwrap()).unwrap();
+        let source = String::from_utf8(PROFILE.to_vec())
+            .unwrap()
+            .replace(BUILD, "24B156")
+            .replace(&format!("size = {}", target.members[0].size), &format!("size = {size}"))
+            .replace(&target.members[0].sha, &hash);
+        let profiles = stage.join("runtime/lib/profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::write(profiles.join("fixture.toml"), source).unwrap();
+        update(&stage, true).unwrap();
+
+        let disks = stage.join("disks");
+        for linked in [false, true] {
+            if linked {
+                symlink(&root, &disks).unwrap();
+            }
+            let error = update(&stage, false).unwrap_err().to_string();
+            assert!(error.contains("original iKernel disks unavailable"), "{error}");
+            assert!(!stage.join(".v54-24C69").exists());
+            assert_eq!(fs::read(root.join("private/var/.data-volume")).unwrap(), b"data");
+        }
+        fs::remove_file(&disks).unwrap();
+        fs::create_dir(&disks).unwrap();
+        // An empty direct directory was always exchangeable. This gate
+        // should pass and let the existing iKernel root check run next.
+        assert!(update(&stage, false).unwrap_err().to_string().contains("incomplete iKernel root"));
     }
 }

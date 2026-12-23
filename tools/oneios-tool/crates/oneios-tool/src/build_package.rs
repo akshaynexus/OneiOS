@@ -65,7 +65,11 @@ fn jobs() -> usize {
     if job::jobs_given() {
         job::jobs()
     } else {
-        std::thread::available_parallelism().map_or(1, usize::from)
+        std::env::var("JOBS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
     }
 }
 
@@ -234,6 +238,19 @@ fn copy_tree_contents(source: &Path, dest: &Path) -> Result<()> {
 
 fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, with_ikernel: bool, workers: usize) -> Result<bool> {
     job::step("Android runtime");
+    if let Some(source) = path_setting("ONEIOS_HOSTED_RUNTIME_STAGE") {
+        if !executable(&source.join("bin/xnuhost")) {
+            return fail("ONEIOS_HOSTED_RUNTIME_STAGE needs executable bin/xnuhost");
+        }
+        println!("package: use prebuilt Hosted XNU stage");
+        copy_tree_contents(&source, stage)?;
+        if with_ikernel {
+            let ikernel = path_setting("IKERNEL_DIR")
+                .ok_or_else(|| Failure::new("prebuilt Hosted XNU with --with-ikernel also requires IKERNEL_DIR"))?;
+            crate::build_ikernel::stage_runtime_from_dir(root, &ikernel, stage).map_err(Failure::new)?;
+        }
+        return Ok(false);
+    }
     let tool = tool()?;
     if root.join("runtime/build.sh").is_file() || root.join("runtime/Cargo.toml").is_file() {
         println!("package: build runtime");
@@ -659,19 +676,40 @@ fn append_license_files(out: &mut String, base: &Path, relative: &str, label_bas
     Ok(())
 }
 
+const NATIVEMETAL_SOURCES: &[&str] = &["UniXNU-NativeMetal", "mesa-unixnu"];
+const NATIVEMETAL_LICENSES: &[&str] =
+    &["UniXNU-NativeMetal/LICENSE", "mesa-unixnu/docs/license.rst", "mesa-unixnu/licenses"];
+
+fn metal_record_is_nativemetal(record: &Path) -> bool {
+    let Ok(root) = oneios_json::read(&record.to_string_lossy()) else {
+        return false;
+    };
+    let has_unixnu =
+        oneios_json::select(&root, "sources.UniXNU-NativeMetal").ok().is_some_and(|items| !items.is_empty());
+    let has_m2v = oneios_json::select(&root, "sources.metal2vulkan").ok().is_some_and(|items| !items.is_empty());
+    has_unixnu && !has_m2v
+}
+
 fn metal_notice(root: &Path, guest: &Path, metal: &Path) -> Result<()> {
     let licenses = path_setting("METAL_LICENSES_DIR").unwrap_or_else(|| root.join("external"));
     let record = metal.join("NativeAdrenoMetal.build.json");
+    let is_nativemetal = metal_record_is_nativemetal(&record);
     let mut out = String::from(
         "lib/guest/: OneiOS's iOS plug-ins, run by the guest (iOS), never on Android. NativeAdrenoMetal.bundle is built\nfrom these sources (NativeAdrenoMetal.build.json \"sources\"; this repository's userland/metal/ has the patches\napplied to them, at the commit runtime.json names), linked against stubs of the SDK, with no Apple code in it:\n\n",
     );
-    for name in METAL_SOURCES {
+    let sources = if is_nativemetal { NATIVEMETAL_SOURCES } else { METAL_SOURCES };
+    let license_files = if is_nativemetal { NATIVEMETAL_LICENSES } else { METAL_LICENSES };
+    for name in sources {
         let (url, fallback) = reference(root, name, true);
         let pin = source_pin(&record, name, &fallback)?;
         out.push_str(&format!("  {name} {url} {pin}\n"));
     }
-    out.push_str("\nmetal2vulkan is GPL-2.0-or-later or LGPL-3.0-or-later; Mesa (Turnip) MIT and the licences of its LICENSING.md;\nNativeMetal, NativeAdreno and AdrenoPM4 MIT; Droid-VM-UniXNU and NativeMobileDisplay BSD-2-Clause-Patent.\nThe corresponding source is at the URLs and commits above. Their licence texts follow.\n");
-    for relative in METAL_LICENSES {
+    if is_nativemetal {
+        out.push_str("\nUniXNU/NativeMetal is BSD-2-Clause-Patent; Mesa (NIR and freedreno IR3 static compiler libraries)\nis MIT and the licences of its LICENSING.md (no Vulkan or Turnip runtime is linked).\nThe corresponding source is at the URLs and commits above. Their licence texts follow.\n");
+    } else {
+        out.push_str("\nmetal2vulkan is GPL-2.0-or-later or LGPL-3.0-or-later; Mesa (Turnip) MIT and the licences of its LICENSING.md;\nNativeMetal, NativeAdreno and AdrenoPM4 MIT; Droid-VM-UniXNU and NativeMobileDisplay BSD-2-Clause-Patent.\nThe corresponding source is at the URLs and commits above. Their licence texts follow.\n");
+    }
+    for relative in license_files {
         append_license_files(&mut out, &licenses, relative, &licenses)?;
     }
     fs::write(guest.join("NOTICE"), out)?;
@@ -741,7 +779,16 @@ fn guests(root: &Path, stage: &Path, have_kernel: bool) -> Result<bool> {
             return fail(format!("METAL_MORE_DIRS: a second bundle for build {build} ({})", dir.display()));
         }
         let default_record = metal.as_ref().unwrap().join("NativeAdrenoMetal.build.json");
-        for name in METAL_SOURCES {
+        let default_is_nativemetal = metal_record_is_nativemetal(&default_record);
+        if metal_record_is_nativemetal(&record) != default_is_nativemetal {
+            return fail(format!(
+                "{} uses a different Metal runtime than {} (do not mix UniXNU/NativeMetal and metal2vulkan-rt in one package)",
+                dir.display(),
+                metal.as_ref().unwrap().display()
+            ));
+        }
+        let sources = if default_is_nativemetal { NATIVEMETAL_SOURCES } else { METAL_SOURCES };
+        for name in sources {
             if source_pin(&record, name, "none")? != source_pin(&default_record, name, "none")? {
                 return fail(format!("{} is built from another {name} than {} (lib/guest/NOTICE lists the default's sources): build both from one checkout", dir.display(), metal.as_ref().unwrap().display()));
             }
@@ -961,11 +1008,135 @@ fn validate_binaries(stage: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The Galaxy S25 Gunyah session's host files, in lib/gunyah (docs/gunyah.md): crosvm, the UEFI image and the three
+/// host modules from `oneios-tool build gunyah` (GUNYAH_HOST_DIR, default out/gunyah/host), the KernelSU boot module
+/// from runtime/gunyah/ksu and the Apache-2.0 licence of Cris's code. The session script is runtime/scripts/oneios_gunyah.sh,
+/// which `scripts` packs with the others. The EFI disk (kernel collection, ADT, trust caches) holds Apple-derived files,
+/// so it is staged on the phone with the image set and never enters this package.
+pub(crate) const GUNYAH_HOST_FILES: [&str; 12] = [
+    "crosvm",
+    "edk2-gunyah.fd",
+    "mods/gunyah-host-share-gki-6.6.ko",
+    "mods/gh-unmovable-gki-6.6.ko",
+    "mods/udmabuf-gki-6.6.ko",
+    "mods/gunyah-host-share-gki-6.1.ko",
+    "mods/gunyah-kvcalloc-gki-6.1.ko",
+    "mods/gh-unmovable-gki-6.1.ko",
+    "mods/udmabuf-gki-6.1.ko",
+    "mods/gunyah-host-share-gki-6.12.ko",
+    "mods/gh-unmovable-gki-6.12.ko",
+    "mods/udmabuf-gki-6.12.ko",
+];
+
+/// GUNYAH_LOADERS_DIR is an explicit, separately built EFI bundle. Never
+/// recurse into it or accept disk payloads named by an input manifest.
+fn gunyah_loaders(root: &Path, source: &Path, dest: &Path) -> Result<()> {
+    use crate::build_gunyah::firmware::{loader_manifest, LOADER_FILES};
+
+    let record = source.join("manifest.json");
+    let meta = record.symlink_metadata().map_err(|e| Failure::new(format!("{}: {e}", record.display())))?;
+    if !meta.is_file() || meta.len() > 65536 {
+        return Err(Failure::refused("invalid Gunyah loader manifest"));
+    }
+    let manifest = read_json(&record)?;
+    if manifest != loader_manifest(root, source).map_err(Failure::refused)? {
+        return Err(Failure::refused("Gunyah loader sources or hashes changed: run oneios-tool build gunyah loaders"));
+    }
+    for name in LOADER_FILES {
+        copy_file(&source.join(name), &dest.join(name))?;
+        mode(&dest.join(name), 0o644)?;
+    }
+    if manifest != loader_manifest(root, dest).map_err(Failure::refused)? {
+        return Err(Failure::refused("Gunyah loader bundle changed during staging"));
+    }
+    fs::write(dest.join("manifest.json"), format!("{manifest:#}\n"))?;
+    mode(&dest.join("manifest.json"), 0o644)
+}
+
+fn gunyah_lib(root: &Path, stage: &Path, with_gunyah: bool) -> Result<()> {
+    if !with_gunyah {
+        if setting("GUNYAH_LOADERS_DIR").is_some() || setting("GUNYAH_KERNEL_SEED_DIR").is_some() {
+            return fail("Gunyah guest kit inputs require --with-gunyah");
+        }
+        return Ok(());
+    }
+    job::step("Gunyah host files");
+    let host = path_setting("GUNYAH_HOST_DIR").unwrap_or_else(|| root.join("out/gunyah/host"));
+    let lib = stage.join("lib/gunyah");
+    for name in GUNYAH_HOST_FILES {
+        let source = host.join(name);
+        if !source.is_file() {
+            return fail(format!(
+                "--with-gunyah requires {} (oneios-tool build gunyah host, or GUNYAH_HOST_DIR)",
+                source.display()
+            ));
+        }
+        copy_file(&source, &lib.join(name))?;
+        mode(&lib.join(name), if name == "crosvm" { 0o755 } else { 0o644 })?;
+    }
+    let ksu = root.join("runtime/gunyah/ksu/oneios-gunyah-boot");
+    copy_tree(&ksu, &lib.join("ksu/oneios-gunyah-boot"))?;
+    // Cris's gh-hugepage-reserve KernelSU module (`build gunyah hugepage`): optional, the session runs without it
+    // with less unfragmented RAM. `oneios_gunyah.sh --install-ksu-module` installs it.
+    let hugepage = host.join("ksu/gh-hugepage-reserve");
+    if hugepage.is_dir() {
+        copy_tree(&hugepage, &lib.join("ksu/gh-hugepage-reserve"))?;
+    }
+    copy_file(&root.join("runtime/gunyah/LICENSE.Apache-2.0"), &lib.join("LICENSE.Apache-2.0"))?;
+    if let Some(source) = path_setting("GUNYAH_LOADERS_DIR") {
+        job::step("Gunyah EFI loaders and configuration");
+        gunyah_loaders(root, &source, &lib.join("loaders"))?;
+    }
+    if let Some(source) = path_setting("GUNYAH_KERNEL_SEED_DIR") {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use crate::build_gunyah::seed;
+            if !lib.join("loaders/manifest.json").is_file() {
+                return fail("GUNYAH_KERNEL_SEED_DIR also requires GUNYAH_LOADERS_DIR");
+            }
+            job::step("Gunyah native kernel seed");
+            let destination = lib.join("kernel-seed");
+            let files = seed::verify_kit(&source).map_err(Failure::refused)?;
+            for name in files {
+                copy_file(&source.join(&name), &destination.join(&name))?;
+                mode(&destination.join(&name), 0o644)?;
+            }
+            seed::verify_kit(&destination).map_err(Failure::refused)?;
+            // The GPU boot add-ons of the iOS builds this package has no session kernel for.
+            if let Some(addons) = path_setting("GUNYAH_ADDON_DIR") {
+                for (ios, _) in seed::seeds(&destination).map_err(Failure::refused)? {
+                    let from = addons.join(ios.id);
+                    if from.is_dir() {
+                        for name in ["gpuaddon", "gpuaddon.cdhashes"] {
+                            let to = lib.join("addon").join(ios.id).join(name);
+                            copy_file(&from.join(name), &to)?;
+                            mode(&to, 0o644)?;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = source;
+            return fail("packaging a Gunyah kernel seed requires Linux");
+        }
+    }
+    Ok(())
+}
+
 fn validate_gunyah(stage: &Path, with_gunyah: bool) -> Result<()> {
     if with_gunyah && !executable(&stage.join("bin/oneios-gunyah")) {
         return fail(
             "--with-gunyah requires bin/oneios-gunyah to be staged (missing runtime/gunyah/Cargo.toml or GUNYAH_BIN)",
         );
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if with_gunyah && stage.join("lib/gunyah/kernel-seed/manifest.json").is_file() {
+        let kit = stage.join("lib/gunyah/kernel-seed");
+        for (ios, _) in crate::build_gunyah::seed::seeds(&kit).map_err(Failure::refused)? {
+            crate::build_gunyah::firmware::guest_addon(stage, ios).map_err(Failure::refused)?;
+        }
     }
     Ok(())
 }
@@ -1028,6 +1199,24 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     if !valid_version(version) {
         return Err(Failure { message: format!("usage: expected N.N.N or N.N.N-suffix; got '{version}'"), code: 2 });
     }
+    // Test fixtures are produced by this checkout's runtime builder and shared only within
+    // one invocation of runtime/package/test.sh. They must never be used for release packaging.
+    let test_stage = path_setting("ONEIOS_PACKAGE_TEST_STAGE");
+    if test_stage.is_some() && path_setting("ONEIOS_HOSTED_RUNTIME_STAGE").is_some() {
+        return fail("cannot combine the package test fixture and a prebuilt Hosted XNU stage");
+    }
+    if test_stage.is_some() && (version != "0.0.0-test" || with_gunyah || with_ikernel) {
+        return fail("ONEIOS_PACKAGE_TEST_STAGE is only for the default 0.0.0-test host fixture");
+    }
+    // Narrow synthetic-test speedup; real artifacts always use the normal encoder profile.
+    let compression = if enabled("ONEIOS_PACKAGE_TEST_FAST_ZSTD") {
+        if version != "0.0.0-test" {
+            return fail("ONEIOS_PACKAGE_TEST_FAST_ZSTD is only for 0.0.0-test");
+        }
+        "-1"
+    } else {
+        "-19"
+    };
     require_program("zstd")?;
     require_program("git")?;
     let ndk = ndk()?;
@@ -1044,7 +1233,15 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     let epoch = source_epoch(&root)?;
 
     let workers = jobs();
-    let placeholder = if workers > 1 && setting("ONEIOS_TOOL_ANDROID").is_none() {
+    let placeholder = if let Some(source) = test_stage {
+        if !executable(&source.join("bin/xnuhost")) {
+            return fail("package test fixture needs executable bin/xnuhost");
+        }
+        println!("package: copy host-test runtime fixture");
+        copy_tree_contents(&source, &stage)?;
+        phone_tool(&root, &stage, version, &ndk, workers)?;
+        false
+    } else if workers > 1 && setting("ONEIOS_TOOL_ANDROID").is_none() {
         let runtime_workers = workers - workers / 2;
         let tool_workers = workers / 2;
         std::thread::scope(|scope| {
@@ -1069,6 +1266,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     validate_binaries(&stage)?;
     catalogs(&root, &stage)?;
     scripts(&root, &stage)?;
+    gunyah_lib(&root, &stage, with_gunyah)?;
     let have_kernel = kernel(&root, &stage)?;
     let have_metal = guests(&root, &stage, have_kernel)?;
     notices(&root, &stage, version, have_metal, have_kernel, with_ikernel)?;
@@ -1109,7 +1307,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     pack::archive(&stage, &list, &epoch, &tar).map_err(pack_error)?;
     let archive = out.join(format!("{name}.tar.zst"));
     checked(
-        Command::new("zstd").args(["-q", "-19", &format!("-T{workers}"), "-f", "-o"]).arg(&archive).arg(&tar),
+        Command::new("zstd").args(["-q", compression, &format!("-T{workers}"), "-f", "-o"]).arg(&archive).arg(&tar),
         "zstd runtime package",
     )?;
     let archive_hash = write_sum(&out, &format!("{name}.tar.zst"))?;
