@@ -390,6 +390,7 @@ pub fn main(config: &Config) -> i32 {
         loge!("ikernel: no ikernel at {} (ikernel-bin=)", s.bin);
         return EXIT_SETUP;
     }
+    let _package_apps = super::package_apps::start(config);
     let sapd = super::sapd::start(config);
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
