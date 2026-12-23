@@ -1304,13 +1304,19 @@ static void handle_http_client(int cfd) {
     free(buf);
 }
 
-static int cmd_watch(uint16_t port) {
+static int cmd_watch(const char *bind_ip, uint16_t port) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_stop_signal;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+
+    struct in_addr bind_addr;
+    if (!bind_ip || inet_pton(AF_INET, bind_ip, &bind_addr) != 1) {
+        log_msg("oneios-ipa: invalid IPv4 bind address: %s", bind_ip ? bind_ip : "(null)");
+        return 2;
+    }
 
     // Immediately reload persisted trust hashes at boot so installed apps launch right away.
     size_t loaded = 0;
@@ -1328,7 +1334,7 @@ static int cmd_watch(uint16_t port) {
         log_msg("oneios-ipa: failed to start kqueue watcher thread: %s", strerror(errno));
     }
 
-    // Bind TCP HTTP server on 0.0.0.0:port.
+    // Bind TCP HTTP server on bind_ip:port (127.0.0.1 by default).
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
         log_msg("oneios-ipa: socket() failed: %s", strerror(errno));
@@ -1344,11 +1350,11 @@ static int cmd_watch(uint16_t port) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr = bind_addr;
     addr.sin_port = htons(port);
 
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        log_msg("oneios-ipa: bind(0.0.0.0:%u) failed: %s", (unsigned)port, strerror(errno));
+        log_msg("oneios-ipa: bind(%s:%u) failed: %s", bind_ip, (unsigned)port, strerror(errno));
         close(sfd);
         g_stop = 1;
         if (have_thread) {
@@ -1366,7 +1372,7 @@ static int cmd_watch(uint16_t port) {
         return 1;
     }
 
-    log_msg("oneios-ipa: watching %s and listening on 0.0.0.0:%u", BUNDLE_APPS_DIR, (unsigned)port);
+    log_msg("oneios-ipa: watching %s and listening on %s:%u", BUNDLE_APPS_DIR, bind_ip, (unsigned)port);
 
     while (!g_stop) {
         struct sockaddr_in peer;
@@ -1405,7 +1411,7 @@ static void usage(void) {
             "  oneios-ipa sign-bundle <path/to/App.app> [--strip-encrypted-plugins]\n"
             "  oneios-ipa uninstall <bundleId>\n"
             "  oneios-ipa list\n"
-            "  oneios-ipa watch [--port 8098]\n");
+            "  oneios-ipa watch [--bind 127.0.0.1] [--port 8098]\n");
 }
 
 int main(int argc, char **argv) {
@@ -1503,9 +1509,12 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(cmd, "watch") == 0) {
+        const char *bind_ip = "127.0.0.1";
         uint16_t port = 8098U;
         for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+                bind_ip = argv[++i];
+            } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
                 long p = strtol(argv[++i], NULL, 10);
                 if (p <= 0 || p > 65535) {
                     fprintf(stderr, "oneios-ipa: invalid port: %s\n", argv[i]);
@@ -1517,7 +1526,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
-        return cmd_watch(port);
+        return cmd_watch(bind_ip, port);
     }
 
     usage();

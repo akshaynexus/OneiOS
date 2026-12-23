@@ -50,6 +50,13 @@ static void test_keychain_downgrade_actions(void)
     assert(oneios_appleid_keychain_action_c(0, 1) == kOneiOSKeychainReplaceAkpuWithCku);
     assert(oneios_appleid_keychain_action_c(1, 0) == kOneiOSKeychainStripAccessControlSetCku);
     assert(oneios_appleid_keychain_action_c(1, 1) == kOneiOSKeychainStripAccessControlSetCku);
+
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, "1", 1) == 1);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, "0", 1) == 0);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, NULL, 1) == 0);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, "", 1) == 0);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(0, "1", 1) == 0);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, "1", 0) == 0);
 }
 
 static void test_activation_mg_filter(void)

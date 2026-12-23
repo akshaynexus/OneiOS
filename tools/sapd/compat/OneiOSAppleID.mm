@@ -90,6 +90,7 @@ static unsigned oneios_active_roles;
 #endif
 
 static constexpr NSUInteger kOneiOSAMSBagValueTypeArray = 0;
+static constexpr NSUInteger kOneiOSAMSBagValueTypeDouble = 2;
 
 static NSError *oneios_appleid_error(NSString *reason)
 {
@@ -119,14 +120,40 @@ CFDictionaryRef oneios_appleid_downgrade_keychain_attributes(CFDictionaryRef att
                      ? 1
                      : 0;
     int action = oneios_appleid_keychain_action_c(hasAcl, isAkpu);
-    if (action == kOneiOSKeychainKeep)
+
+    CFDictionaryRef fixedPriv = NULL;
+    CFTypeRef privAttrs = CFDictionaryGetValue(attributes, kSecPrivateKeyAttrs);
+    if (privAttrs != NULL && CFGetTypeID(privAttrs) == CFDictionaryGetTypeID())
+        fixedPriv = oneios_appleid_downgrade_keychain_attributes(static_cast<CFDictionaryRef>(privAttrs));
+
+    CFDictionaryRef fixedPub = NULL;
+    CFTypeRef pubAttrs = CFDictionaryGetValue(attributes, kSecPublicKeyAttrs);
+    if (pubAttrs != NULL && CFGetTypeID(pubAttrs) == CFDictionaryGetTypeID())
+        fixedPub = oneios_appleid_downgrade_keychain_attributes(static_cast<CFDictionaryRef>(pubAttrs));
+
+    if (action == kOneiOSKeychainKeep && !fixedPriv && !fixedPub)
         return NULL;
     CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, attributes);
-    if (!copy)
+    if (!copy) {
+        if (fixedPriv)
+            CFRelease(fixedPriv);
+        if (fixedPub)
+            CFRelease(fixedPub);
         return NULL;
-    if (action == kOneiOSKeychainStripAccessControlSetCku)
-        CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
-    CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+    }
+    if (action != kOneiOSKeychainKeep) {
+        if (action == kOneiOSKeychainStripAccessControlSetCku)
+            CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
+        CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+    }
+    if (fixedPriv) {
+        CFDictionarySetValue(copy, kSecPrivateKeyAttrs, fixedPriv);
+        CFRelease(fixedPriv);
+    }
+    if (fixedPub) {
+        CFDictionarySetValue(copy, kSecPublicKeyAttrs, fixedPub);
+        CFRelease(fixedPub);
+    }
     return copy;
 }
 
@@ -1614,6 +1641,41 @@ static double oneios_reverse_push_sampling_percentage(id self, SEL selector, id 
     return 0.0;
 }
 
+/* On iOS 27 (24A446/24B156), +[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]
+ * has encoding @24@0:8@16 (returns an object wrapper — AMSBagValue or AMSPromise — instead of a
+ * raw double). Dispatch on the original return object's runtime class so callers always receive
+ * the exact wrapper type they expect with value 0.0. */
+static id oneios_reverse_push_sampling_percentage_obj(id self, SEL selector, id task)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL, id)>(oneios_original_reverse_push_sampling_percentage);
+    id origObj = original ? original(self, selector, task) : nil;
+    Class promiseCls = objc_getClass("AMSPromise");
+    if (promiseCls && (!origObj || [origObj isKindOfClass:promiseCls])) {
+        SEL promiseSel = sel_registerName("promiseWithResult:");
+        Method m = class_getClassMethod(promiseCls, promiseSel);
+        if (m) {
+            auto fn = reinterpret_cast<id (*)(id, SEL, id)>(method_getImplementation(m));
+            id zeroPromise = fn(promiseCls, promiseSel, @(0.0));
+            if (zeroPromise)
+                return zeroPromise;
+        }
+    }
+    Class bagValCls = objc_getClass("AMSBagValue");
+    if (bagValCls && origObj && [origObj isKindOfClass:bagValCls]) {
+        SEL frozenSel = sel_registerName("frozenBagValueWithKey:value:valueType:");
+        Method m = class_getClassMethod(bagValCls, frozenSel);
+        if (m) {
+            auto fn = reinterpret_cast<id (*)(id, SEL, id, id, NSUInteger)>(method_getImplementation(m));
+            id zeroBag = fn(bagValCls, frozenSel, @"aps-sampling-percentage", @(0.0), kOneiOSAMSBagValueTypeDouble);
+            if (zeroBag)
+                return zeroBag;
+        }
+    }
+    if ([origObj isKindOfClass:NSNumber.class])
+        return @(0.0);
+    return origObj;
+}
+
 static void oneios_set_reverse_push_type(id self, SEL selector, long long type)
 {
     (void)type;
@@ -1930,10 +1992,15 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
     BOOL ok = YES;
     NSError *first = nil;
     if (purchaseProtocolHandler) {
-        oneios_try_hook(&ok, &first, object_getClass(purchaseProtocolHandler),
-                        "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
+        Class meta = object_getClass(purchaseProtocolHandler);
+        Method samplingMethod = class_getInstanceMethod(meta, sel_registerName("reversePushSamplingPercentageForTask:"));
+        char *retType = samplingMethod ? method_copyReturnType(samplingMethod) : NULL;
+        BOOL objectReturn = (retType != NULL && oneios_type_matches_c("@", retType)) ? YES : NO;
+        free(retType);
+        oneios_try_hook(&ok, &first, meta, "reversePushSamplingPercentageForTask:", objectReturn ? "@" : "d", kTaskArgs,
                         sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
-                        reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
+                        objectReturn ? reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage_obj)
+                                     : reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
                         &oneios_original_reverse_push_sampling_percentage,
                         &oneios_reverse_push_sampling_percentage_hooked,
                         @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
@@ -2085,12 +2152,47 @@ static OSStatus oneios_sec_item_update(CFDictionaryRef query, CFDictionaryRef at
     return SecItemUpdate(query, attributesToUpdate);
 }
 
+static SecKeyRef oneios_sec_key_create_random_key(CFDictionaryRef parameters, CFErrorRef *error)
+{
+    if (parameters && (oneios_active_roles & kOneiOSAppleIDRoleKeychain)) {
+        CFTypeRef tokenId = CFDictionaryGetValue(parameters, kSecAttrTokenID);
+        int isSep = (tokenId != NULL && CFGetTypeID(tokenId) == CFStringGetTypeID() &&
+                     CFEqual(tokenId, kSecAttrTokenIDSecureEnclave))
+                        ? 1
+                        : 0;
+        if (oneios_appleid_should_downgrade_sep_random_key_c(1, getenv("ONEIOS_APPLEID_SOFT_SEP_KEY"), isSep)) {
+            CFDictionaryRef downgraded = oneios_appleid_downgrade_keychain_attributes(parameters);
+            CFMutableDictionaryRef soft = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0,
+                                                                        downgraded ? downgraded : parameters);
+            if (downgraded)
+                CFRelease(downgraded);
+            if (soft) {
+                CFDictionaryRemoveValue(soft, kSecAttrTokenID);
+                CFDictionaryRemoveValue(soft, kSecAttrAccessControl);
+                SecKeyRef key = SecKeyCreateRandomKey(soft, error);
+                CFRelease(soft);
+                return key;
+            }
+        } else if (!isSep) {
+            CFDictionaryRef fixed = oneios_appleid_downgrade_keychain_attributes(parameters);
+            if (fixed) {
+                SecKeyRef key = SecKeyCreateRandomKey(fixed, error);
+                CFRelease(fixed);
+                return key;
+            }
+        }
+    }
+    return SecKeyCreateRandomKey(parameters, error);
+}
+
 __attribute__((used)) static const struct {
     const void *replacement;
     const void *original;
 } oneios_sec_interpose[] __attribute__((section("__DATA,__interpose"))) = {
     {reinterpret_cast<const void *>(oneios_sec_item_add), reinterpret_cast<const void *>(SecItemAdd)},
     {reinterpret_cast<const void *>(oneios_sec_item_update), reinterpret_cast<const void *>(SecItemUpdate)},
+    {reinterpret_cast<const void *>(oneios_sec_key_create_random_key),
+     reinterpret_cast<const void *>(SecKeyCreateRandomKey)},
 };
 
 static void oneios_appleid_apply(void)

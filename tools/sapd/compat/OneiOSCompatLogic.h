@@ -221,6 +221,17 @@ static inline int oneios_store_should_auto_download_stdq_c(int is_iap, int statu
     return pricing_parameters == NULL || pricing_parameters[0] == '\0' || strcmp(pricing_parameters, "STDQ") == 0;
 }
 
+/* Opt-in software fallback for SecKeyCreateRandomKey when a passcode-free guest has no SEP
+ * reference-key backend: enabled strictly when ONEIOS_APPLEID_SOFT_SEP_KEY=1 is set in a
+ * process carrying kOneiOSAppleIDRoleKeychain (akd / adid / accountsd). */
+static inline int oneios_appleid_should_downgrade_sep_random_key_c(int has_keychain_role, const char *env_val,
+                                                                   int is_sep_token)
+{
+    if (!has_keychain_role || !is_sep_token || env_val == NULL)
+        return 0;
+    return strcmp(env_val, "1") == 0;
+}
+
 /* --- Objective-C method type encodings: "is this the ABI the hook was written for?" --- */
 
 /* BOOL: `B` (the modern bool) or `c` (char, what older frameworks declare). */
