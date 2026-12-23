@@ -14,7 +14,7 @@
 
 Run **iOS 27** alongside One UI on a rooted **Samsung Galaxy S24 Ultra** (`SM-S928B`), OneiOS's primary test device. Other phones have different levels of support; check the [device list](#devices) for your exact model and iOS version. Nothing is flashed: the iOS image lives in a folder and Android's Linux kernel keeps running.
 The Galaxy A55 port is experimental; see the [A55 boot notes](docs/a55.md).
-The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone Duo, `iPhone19,4` / `24B91034`), Z Flip5 and Flip7, S23+ and S23 Ultra. These new profiles have not been booted.
+The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone Duo, `iPhone19,4` / `24B91034`), Z Flip5 and Flip7, S23+ and S23 Ultra. Of these, only the S23 Ultra has been booted here (SM-S918B, iKernel, 24C69).
 
 ![Device](https://img.shields.io/badge/Primary-Galaxy%20S24%20Ultra%20%7C%20SM8650-555555?style=flat-square)
 ![iOS](https://img.shields.io/badge/iOS-27.2.1%20%2F%2027.0.1-007AFF?style=flat-square&logo=apple&logoColor=white)
@@ -107,7 +107,8 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
 | [Galaxy S25 FE](profiles/host-galaxy-s25-fe-s5e9945.toml) (`SM-S731B` / `r13s`, Exynos 2400) | 27.2.1 target | Experimental hosted-only 2D profile (`720x1560` at 2x / 60 Hz, `1080x2340@120` fallback; [port notes](docs/port-handoff/s25-fe.md)). Awaiting first phone boot; takeover and 3D acceleration are not supported. |
 | [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only (`SM-S911`, SM8550 / Adreno 740). No hardware boot confirmed; Metal acceleration via Turnip/KGSL targeted. |
-| Galaxy S23+ / S23 Ultra (`SM-S916*`, `SM-S918*`, SM8550) | 27 target | Experimental profile only (Adreno 740, `hw-backend-haptics=treble`). No hardware boot confirmed. |
+| Galaxy S23+ (`SM-S916*`, SM8550) | 27 target | Experimental profile only (Adreno 740, `hw-backend-haptics=treble`). No hardware boot confirmed. |
+| Galaxy S23 Ultra (`SM-S918*`, SM8550) | 27.3 (`24C69`) | Experimental. iKernel takeover booted on an SM-S918B (2026-12-22): display at 120 Hz with hardware Metal, touch, camera lenses and the return to One UI. Calls, SMS and mobile data untested; the flashlight LED was not confirmed. [Settings for an iPhone-sized picture](docs/booter.md) (`ikernel-canvas-*`) |
 | [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
 | Galaxy Z Flip5 / Flip7 (`SM-F731*`, `SM-F766*`) | 27 target | Experimental profile only (main screen targeted; cover-screen / foldable iPhone Duo IPSW support planned). |
