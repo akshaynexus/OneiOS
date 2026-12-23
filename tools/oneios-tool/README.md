@@ -2741,7 +2741,11 @@ An older prebuilt with none of them requires the guest build tools. Manual
 `oneios-tool phone --serial SERIAL ikernel prepare-v54 --check` checks the takeover
 root or the inputs for its first install. Omit `--check` to prepare a missing or empty
 default root from the staged iPhone18,2 `24C69` (iOS 27.3) or `24B156` (iOS 27.2.1)
-volumes while iOS is stopped. OneOS runs this on the first iKernel switch. The
+volumes while iOS is stopped. OneOS runs this on the first iKernel switch. When the
+runtime also carries a verified [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)
+bundle matching the target OS build (`lib/guest/<build>/NativeAdrenoMetal.bundle` or
+`lib/guest/NativeAdrenoMetal.bundle`), `prepare-v54` stages it alongside `reims-graphics.bundle`
+for opt-in `ikernel-gpu-engine=nativemetal`. The
 internal `--local STAGE` form runs on the phone without adb. It never replaces a
 nonempty root or prepares a custom path. Allow 24 GiB free and internet access if the
 signed device tree is absent from the image build cache. See [first switch](../../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
