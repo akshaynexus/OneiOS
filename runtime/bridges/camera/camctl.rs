@@ -19,6 +19,8 @@
 //!   --out FILE.png                default /data/local/tmp/oneios-camera-<camera>.png
 //!   --nv12 FILE                   also the same frame's raw NV12
 //!   --zoom RATIO                  ndk only: a zoom ratio in the request (3 or 5 on the logical rear camera picks a telephoto)
+//!   --sweep A,B,...               hal only: each zoom ratio in turn for --frames frames of one session, with the longest
+//!                                 gap and one PNG each (does the HAL change lenses by itself?)
 //!   -v                            the steps, the session's and device's callbacks, the first captures and every 30th
 //!   -vv                           every capture callback and every picture (the diagnostic run)
 //! ```
@@ -301,6 +303,7 @@ struct Options {
     fps: i32,
     frames: i32,
     zoom: f64,
+    sweep: Vec<f32>,
     explicit_size: bool,
     explicit_fps: bool,
 }
@@ -343,6 +346,7 @@ fn options(args: &[String]) -> Option<Options> {
         fps: 30,
         frames: 60,
         zoom: 0.0,
+        sweep: Vec::new(),
         explicit_size: false,
         explicit_fps: false,
     };
@@ -353,6 +357,13 @@ fn options(args: &[String]) -> Option<Options> {
         match (a, v) {
             ("-v", _) => set_verbose(if verbose() < 1 { 1 } else { 2 }),
             ("-vv", _) => set_verbose(2),
+            ("--sweep", Some(v)) => {
+                o.sweep = v
+                    .split(',')
+                    .map(|r| r.parse().ok().filter(|r| (0.1..=100.0).contains(r)))
+                    .collect::<Option<_>>()?;
+                i += 1;
+            }
             ("--zoom", Some(v)) => {
                 o.zoom = atof(v);
                 i += 1;
@@ -701,6 +712,24 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
         return 1;
     }
     let (s, kept, first) = collect(o, &notes, started, picture, |f, p| reader.read(&mut last, f, p).is_ok());
+    for (n, &ratio) in o.sweep.iter().enumerate() {
+        if let Err(err) = core.set_control(crate::msg::CameraControl::ZoomRatio(ratio)) {
+            println!("sweep {ratio}: {}", strerror(err));
+            break;
+        }
+        let asked = now();
+        let (mut gap, mut before) = (0.0f64, asked);
+        let (s, kept, _) = collect(o, &notes, asked, picture, |f, p| {
+            let ok = reader.read(&mut last, f, p).is_ok();
+            if ok {
+                gap = gap.max(now() - before);
+                before = now();
+            }
+            ok
+        });
+        println!("sweep {ratio}: {} frames in {:.2} s, longest gap {:.0} ms", s.frames, now() - asked, gap * 1000.0);
+        report(&s, &kept, picture, &format!("{}-{n}-{ratio}.png", out.trim_end_matches(".png")), None, 0.0);
+    }
     if notes.ended() != 0 {
         println!("{}: the stream ended: {}", core.backend_name(), strerror(notes.ended()));
     }

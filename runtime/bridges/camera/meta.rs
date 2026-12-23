@@ -49,6 +49,7 @@ pub const CAM_TAG_PIXEL_ARRAY_SIZE: u32 = 0xf0006;
 pub const CAM_TAG_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION: u32 = 0xf000c;
 pub const CAM_TAG_BUFFER_MANAGEMENT: u32 = 0x150002;
 pub const CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS: u32 = 0x1a0000;
+pub const CAM_TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID: u32 = 0x1a0002;
 
 /// High-resolution dedicated still lane limits (kept separate from `OC_MAX_WIDTH` / `OC_MAX_HEIGHT` so the
 /// VirtIO preview transport and C header ABI stay unchanged while still photos capture up to 12 MP 4096x3072 NV12).

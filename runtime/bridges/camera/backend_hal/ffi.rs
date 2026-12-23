@@ -367,6 +367,8 @@ struct Stream {
     /// Queue shared by logical and physical results for this session only.
     result_queue: Option<fmq::ResultQueue>,
     physical_id: String,
+    /// The lens the last result came from (`ACTIVE_PHYSICAL_ID`), "" before the first or on a plain camera.
+    active_lens: String,
     /// Continuously tracked control metadata from CaptureResults.
     ae: ResultAe,
     /// one-shot bitmask for inline/FMQ result metadata logging (bit 0 = FMQ, bit 1 = inline)
@@ -479,6 +481,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     stills: StillPlan::new(),
     result_queue: None,
     physical_id: String::new(),
+    active_lens: String::new(),
     ae: ResultAe::new(),
     results_said: 0,
     flushed: 0,
@@ -793,6 +796,14 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
         }
     }
     st.ae.update_from_metadata(frame, meta);
+    // A logical camera names the lens behind each picture: its zoom ratio picks it.
+    if let Ok(e) = crate::meta::find(meta, crate::meta::CAM_TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) {
+        let lens = String::from_utf8_lossy(e.data).trim_end_matches('\0').to_owned();
+        if e.ty == crate::meta::CAM_META_BYTE && lens != st.active_lens {
+            cam_log!("hal: frame {frame}: lens '{}' -> '{lens}' at zoom {:.2}x", st.active_lens, st.ae.zoom_ratio);
+            st.active_lens = lens;
+        }
+    }
     if let Some(sensor) = st.raw_sensor.as_mut() {
         sensor.update(frame, meta);
     }
@@ -1530,6 +1541,7 @@ impl HalBackend {
         let mut st = stream();
         st.result_queue = None;
         st.physical_id.clear();
+        st.active_lens.clear();
         while st.copying > 0 {
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
@@ -1937,6 +1949,7 @@ impl HalBackend {
                 if configured.is_ok() {
                     let mut st = stream();
                     st.physical_id.clear();
+                    st.active_lens.clear();
                     if let Some(parent_caps) =
                         self.parent_caps.iter().find(|(id, ..)| id == open_id).map(|(_, c, _)| c.clone())
                     {

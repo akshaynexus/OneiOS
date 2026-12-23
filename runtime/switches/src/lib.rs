@@ -1070,6 +1070,7 @@ pub const KEYS: &[Key] = &[
     int("ikernel-canvas-top", 0, 400),
     flag("ikernel-gpu-live-debug"),
     flag("ikernel-coarse-shading"),
+    flag("ikernel-camera-seamless"),
     flag("ikernel-vsync"),
     flag("ikernel-swap-release"),
     flag("ikernel-swap-pacing"),

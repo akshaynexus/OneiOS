@@ -1425,6 +1425,29 @@ fn close_helper(helper: &mut Option<HelperSession>, source: &SharedCamera) {
 /// HAL does not return from the rear camera's start with a RAW16 stream (#416).
 const YUV_STILL_MODELS: [&str; 2] = ["SM-S948", "SM-F946"];
 
+/// `ikernel-camera-seamless` on a phone whose rear logical camera reaches every lens by its zoom ratio.
+static SEAMLESS_LENSES: AtomicBool = AtomicBool::new(false);
+
+/// Lens buttons change the zoom of one running camera instead of closing it and opening another. RAW16 of a logical
+/// camera is expected to be the main sensor's at any zoom, so stills are YUV with it, and asking for RAW16 turns it off.
+pub fn set_seamless_lenses(on: bool) {
+    SEAMLESS_LENSES.store(on, Ordering::Release);
+}
+
+fn seamless_lenses(raw_setting: Option<&std::ffi::OsStr>) -> bool {
+    SEAMLESS_LENSES.load(Ordering::Acquire) && raw_setting.is_none_or(|v| v == std::ffi::OsStr::new("0"))
+}
+
+/// The cameras to pick from: with one camera for every rear lens, the wide one stands for all of them and
+/// [`zoom_scale`] turns each lens into its zoom ratio.
+fn selectable(mut cameras: Vec<OcCamera>, seamless: bool) -> Vec<OcCamera> {
+    let back = OC_FACING_BACK as u32;
+    if seamless && cameras.iter().any(|c| c.role == OC_ROLE_WIDE && c.facing == back) {
+        cameras.retain(|c| c.facing != back || c.role == OC_ROLE_WIDE);
+    }
+    cameras
+}
+
 fn yuv_still_model(model: &str) -> bool {
     YUV_STILL_MODELS.iter().any(|m| model.starts_with(m))
 }
@@ -1652,7 +1675,11 @@ fn camera_session<'a>(helper: &'a mut Option<HelperSession>, source: &SharedCame
             source.recycle(&camera);
             return None;
         }
-        *helper = Some(HelperSession { camera, cameras });
+        let seamless = seamless_lenses(std::env::var_os("ONEIOS_CAMERA_RAW").as_deref());
+        if seamless {
+            logi!("ikernel: camera: lenses by zoom in one session (ikernel-camera-seamless=0 opens each lens)");
+        }
+        *helper = Some(HelperSession { camera, cameras: selectable(cameras, seamless) });
     }
     helper.as_ref()
 }
@@ -1704,7 +1731,7 @@ fn stream_peer(
     // physical model when no override is supplied; other devices keep RAW by default.
     let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
     let model = onebridges::hw::host_read("", "").ok().map(|facts| facts.model);
-    let yuv_default = model.as_deref().is_some_and(yuv_still_model);
+    let yuv_default = model.as_deref().is_some_and(yuv_still_model) || seamless_lenses(raw_setting.as_deref());
     let mut raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default || incoming.raw_hung);
     let is_s26 = model.as_deref().is_some_and(|model| model.starts_with("SM-S948"));
 
@@ -2525,6 +2552,37 @@ mod tests {
         assert_eq!(select_camera(MODE_FRONT, &front_zero), Some((OC_ROLE_FRONT, 1920, 1080, 270)));
 
         assert_eq!(select_camera(99, &uw_only), None);
+    }
+
+    #[test]
+    fn one_logical_camera_stands_for_every_rear_lens() {
+        let cam = |role, facing: i32, mm| OcCamera {
+            role,
+            facing: facing as u32,
+            equiv35_mm: mm,
+            max_width: 1920,
+            max_height: 1080,
+            ..Default::default()
+        };
+        // The Galaxy S23 Ultra's cameras.
+        let all = vec![
+            cam(OC_ROLE_WIDE, OC_FACING_BACK, 22),
+            cam(OC_ROLE_FRONT, OC_FACING_FRONT, 25),
+            cam(OC_ROLE_ULTRAWIDE, OC_FACING_BACK, 14),
+            cam(OC_ROLE_TELE3, OC_FACING_BACK, 67),
+            cam(OC_ROLE_TELE5, OC_FACING_BACK, 230),
+        ];
+        assert_eq!(selectable(all.clone(), false).len(), 5);
+        let one = selectable(all, true);
+        assert_eq!(one.len(), 2);
+        for (role, zoom) in [(OC_ROLE_ULTRAWIDE, 0.5), (OC_ROLE_WIDE, 1.0), (OC_ROLE_TELE3, 3.0), (OC_ROLE_TELE5, 5.0)]
+        {
+            assert_eq!(select_camera_for_role(role, &one).unwrap().0, OC_ROLE_WIDE);
+            assert_eq!(zoom_scale(role, OC_ROLE_WIDE, &one), zoom);
+        }
+        assert_eq!(select_camera(MODE_FRONT, &one).unwrap().0, OC_ROLE_FRONT);
+        // No wide camera to stand for the others: leave the list alone.
+        assert_eq!(selectable(vec![cam(OC_ROLE_ULTRAWIDE, OC_FACING_BACK, 14)], true).len(), 1);
     }
 
     #[test]

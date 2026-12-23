@@ -245,6 +245,17 @@ physical YUV stream alone; if `createCaptureSession` refuses it (`ERROR_STREAM_C
 the logical camera with a zoom ratio: `camctl --camera wide --zoom 3` (or `5`) puts `ACAMERA_CONTROL_ZOOM_RATIO`
 into the request and cameraserver picks the lens. `--zoom` is in `camctl` only, not in the helper.
 
+`camctl --backend hal --camera wide --sweep 3,10,1,0.6 capture` sets each ratio in turn in one session, prints the longest
+gap between two frames and logs the lens the HAL names (`ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`). On an
+SM-S918B (2026-12-22) it changed between the 0.6x, 1x and 10x lenses that way with no gap over 50 ms. Opening a lens by
+itself took 350 to 470 ms. In the dark it kept the main lens at 3x.
+
+`ikernel-camera-seamless` (on, Galaxy S23 Ultra only) uses this for Camera's lens buttons: iOS's 0.5x, 1x, 3x and 5x lenses
+are zoom ratios of the logical camera, and no button restarts it. Stills are then YUV (4080x3060): RAW16 of the
+logical camera is expected to come from the main sensor at any zoom, which was not tried. iOS crops 5x further for anything longer, so the 10x lens is not used yet.
+Booted on an SM-S918B with 24C69: 0.5x, 1x, 3x and 5x changed with no restart, and a still at 5x arrived. The room was
+dark, so picture quality was not judged.
+
 **If frames still do not arrive with binder threads:** the `stopped at:` line and the callbacks say where. Then the
 HAL back end is the route with One UI running too (`--backend hal`, the Experimental rows of the fork's screen); it
 has never run, so its first run decides.

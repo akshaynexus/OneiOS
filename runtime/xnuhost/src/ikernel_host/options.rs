@@ -169,6 +169,9 @@ pub struct Settings {
     /// once for each 2x2 block of pixels, and Turnip orders overlapping draws (`TU_DEBUG=rast_order`). No effect on
     /// any other phone.
     pub coarse_shading: bool,
+    /// ikernel-camera-seamless=0|1 (1): on the Galaxy S23 Ultra, Camera's lens buttons change the zoom of one running
+    /// camera. 0 opens each lens by itself, with RAW16 stills. No effect on any other phone.
+    pub camera_seamless: bool,
     /// ikernel-realtime=0|1 (1): the realtime band for the threads iOS marks realtime (realtime.rs)
     pub realtime: bool,
     /// ikernel-log=MASK: ikernel's own --log mask ("" none: it logs only its links and its faults)
@@ -222,6 +225,7 @@ const KEYS: &[&str] = &[
     "ikernel-canvas-top",
     "ikernel-gpu-live-debug",
     "ikernel-coarse-shading",
+    "ikernel-camera-seamless",
     "ikernel-realtime",
     "ikernel-log",
     "ikernel-vsync",
@@ -260,6 +264,7 @@ impl Default for Settings {
             canvas_top: 0,
             gpu_live_debug: false,
             coarse_shading: true,
+            camera_seamless: true,
             realtime: true,
             log: String::new(),
             vsync: true,
@@ -359,6 +364,7 @@ impl Settings {
             "ikernel-canvas-height" => self.canvas_height = parse_pixels(value, 4096)?,
             "ikernel-gpu-live-debug" => self.gpu_live_debug = parse_bool(value)?,
             "ikernel-coarse-shading" => self.coarse_shading = parse_bool(value)?,
+            "ikernel-camera-seamless" => self.camera_seamless = parse_bool(value)?,
             "ikernel-realtime" => self.realtime = parse_bool(value)?,
             "ikernel-log" => {
                 if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b',') || value.len() > 128 {
@@ -445,6 +451,7 @@ impl Settings {
                 "ikernel-canvas-top" => self.canvas_top = lower.canvas_top,
                 "ikernel-gpu-live-debug" => self.gpu_live_debug = lower.gpu_live_debug,
                 "ikernel-coarse-shading" => self.coarse_shading = lower.coarse_shading,
+                "ikernel-camera-seamless" => self.camera_seamless = lower.camera_seamless,
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
                 "ikernel-vsync" => self.vsync = lower.vsync,

@@ -656,6 +656,7 @@ pub fn main(config: &Config) -> i32 {
     };
     super::touch::set_wire_mode(touch_wire_mode);
     let bridge = Bridge::new_with_control(cpus.len(), paths, control.as_ref().map(ControlLink::reporter));
+    super::camera_link::set_seamless_lenses(bridge.is_s23_ultra() && s.camera_seamless);
     bridge.start_devices();
     let mut hid = is_macos.then(|| super::hid::spawn(bridge.panel.clone())).flatten();
     let usb_mux = if is_macos { None } else { super::usb_mux::start(config) };
