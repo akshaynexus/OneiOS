@@ -226,6 +226,7 @@ impl Bridge {
     pub(super) fn is_s24_ultra(&self) -> bool {
         self.paths.s24_ultra
     }
+
     pub fn new(cpus: usize, paths: Paths) -> Arc<Bridge> {
         Self::new_with_control(cpus, paths, None)
     }
@@ -960,7 +961,8 @@ impl TorchMode {
         // The first writable Qualcomm switch can leave the rear LED dark (#308, #416).
         // On SM-S948 the rear_flash node accepts every ON but only lights briefly (#468).
         // Let the camera HAL own continuous torch mode and its brightness steps.
-        let prefer_helper = ["SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
+        let prefer_helper =
+            ["SM-S918", "SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
         if backend.eq_ignore_ascii_case("helper") {
             Self::HelperOnly
         } else if prefer_helper && !backend.eq_ignore_ascii_case("sysfs") {
@@ -1474,7 +1476,7 @@ mod tests {
 
     #[test]
     fn torch_camera_preference_is_model_scoped_and_overridable() {
-        for model in ["SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
+        for model in ["SM-S918B", "SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::HelperFirst, "{model}");
             assert_eq!(TorchMode::select(model, "sysfs"), TorchMode::SysfsFirst);
             assert_eq!(TorchMode::select(model, "helper"), TorchMode::HelperOnly);
