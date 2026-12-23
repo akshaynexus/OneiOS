@@ -566,6 +566,9 @@ pub fn extract_tar_reader<R: Read>(
 
         let Some(rel) = sanitize_tar_entry_path(&name)? else {
             skip_tar_payload(reader, size)?;
+            if let Some(p) = progress {
+                p.add(1);
+            }
             continue;
         };
 
@@ -575,6 +578,9 @@ pub fn extract_tar_reader<R: Read>(
         if should_preserve_existing(&rel, auto_preserve) && dst.exists() && !dst.is_dir() {
             skip_tar_payload(reader, size)?;
             report.preserved += 1;
+            if let Some(p) = progress {
+                p.add(1);
+            }
             continue;
         }
 
@@ -653,7 +659,7 @@ pub fn extract_tar_reader<R: Read>(
             }
         }
         if let Some(p) = progress {
-            p.item();
+            p.add(1);
         }
     }
 
@@ -1045,7 +1051,7 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     fs::create_dir_all(&stage_dir).map_err(|e| format!("mkdir {}: {e}", stage_dir.display()))?;
 
     // 1. Decompress Procursus bootstrap via `zstd -dc` piped into our pure-Rust safe tar extractor.
-    let bootstrap_progress = job::Progress::new("extract bootstrap", "files", 0);
+    let bootstrap_progress = job::Progress::new("extract bootstrap", "entries", 0);
     let _bootstrap_report =
         extract_compressed_tar(&bootstrap_path, "zstd", &["-dc"], &stage_dir, false, Some(&bootstrap_progress))?;
     bootstrap_progress.finish();
@@ -1069,10 +1075,10 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     }
     let data_tar = find_deb_member(deb_tmp, "data.tar.")?;
     let ctrl_tar = find_deb_member(deb_tmp, "control.tar.")?;
-    let data_progress = job::Progress::new("extract Sileo data.tar", "files", 0);
+    let data_progress = job::Progress::new("extract Sileo data.tar", "entries", 0);
     let _data_report = extract_auto_tar(&data_tar, &stage_dir, false, Some(&data_progress))?;
     data_progress.finish();
-    let ctrl_progress = job::Progress::new("extract Sileo control.tar", "files", 0);
+    let ctrl_progress = job::Progress::new("extract Sileo control.tar", "entries", 0);
     let _ctrl_report = extract_auto_tar(&ctrl_tar, &ctrl_dir, false, Some(&ctrl_progress))?;
     ctrl_progress.finish();
 
@@ -1101,11 +1107,12 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     drop(deb_workspace);
 
     // 4. Pack var/jb into jb.tar.gz using POSIX ustar tar + deterministic gzip (-n).
-    let pack_progress = job::Progress::new("pack jb.tar.gz", "files", 1);
+    let pack_progress = job::Progress::new("pack jb.tar.gz", "archives", 1);
     let archive_name = "jb.tar.gz".to_owned();
     let archive_final = cache_dir.join(&archive_name);
     let archive_part = cache_dir.join("jb.tar.gz.part");
     pack_tar_gz(&jb, &archive_part)?;
+    pack_progress.add(1);
     fs::rename(&archive_part, &archive_final).map_err(|e| format!("rename {}: {e}", archive_final.display()))?;
     pack_progress.finish();
     let _ = fs::remove_dir_all(&stage_dir);
@@ -1668,8 +1675,10 @@ mod tests {
         fs::write(&source, archive).unwrap();
         // cat stands in for the streaming decompressor, with more padding than a pipe can hold.
         let dest = dir.0.join("unpacked");
-        let report = extract_compressed_tar(&source, "cat", &[], &dest, false, None).unwrap();
+        let progress = job::Progress::new("test extraction", "entries", 0);
+        let report = extract_compressed_tar(&source, "cat", &[], &dest, false, Some(&progress)).unwrap();
         assert_eq!(report.files, 1);
+        assert_eq!(progress.done(), 1);
         assert_eq!(fs::read(dest.join("file")).unwrap(), b"data");
     }
 
