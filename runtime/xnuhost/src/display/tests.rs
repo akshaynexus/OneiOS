@@ -404,6 +404,13 @@ fn kms_mode_is_the_largest_then_fastest() {
     let tie = [m(1440, 3120, 120, false), m(1440, 3120, 120, true)];
     assert_eq!(kms::pick_mode(&tie).unwrap().kind, kms::MODE_TYPE_PREFERRED);
     assert!(kms::pick_mode(&[kms::ModeInfo::default(); 32]).is_none());
+    // ikernel-panel-width: the fastest mode of that width; 0 or an unlisted width keeps the largest
+    let s23u =
+        [m(1440, 3088, 120, true), m(1080, 2316, 60, false), m(1080, 2316, 120, false), m(720, 1544, 120, false)];
+    let size = |w| kms::pick_mode_of_width(&s23u, w).map(|p| (p.hdisplay, p.vdisplay, p.vrefresh)).unwrap();
+    assert_eq!(size(1080), (1080, 2316, 120));
+    assert_eq!(size(0), (1440, 3088, 120));
+    assert_eq!(size(1000), (1440, 3088, 120));
     // vrefresh takes precedence; when 0, mode_hz computes from clock / (htotal * vtotal)
     assert_eq!(kms::mode_hz(&m(1440, 3120, 60, false)), 60);
     let derived = kms::ModeInfo { clock: 576_000, htotal: 1500, vtotal: 3200, ..Default::default() };
@@ -1297,7 +1304,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
         right: None,
         split_zpos: None,
     };
-    let arr = build_modeset_arrays(68, 201, &props, 555, 77, 1440, 3120, (1440, 3120));
+    let arr = build_modeset_arrays(68, 201, &props, 555, 77, 1440, 3120, (0, 0, 1440, 3120));
     assert_eq!(arr.objs, vec![68, 201, 93]);
     assert_eq!(arr.count_props, vec![1, 2, 10]);
     assert_eq!(arr.count_props.iter().sum::<u32>() as usize, arr.props.len());
@@ -1306,7 +1313,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
 
     // With Qualcomm `frame_trigger_mode = default (0)` normalized on connector 68 (e.g. from stale posted_start 2):
     props.conn_frame_trigger = Some((74, 2, 0));
-    let arr_ft = build_modeset_arrays(68, 201, &props, 555, 77, 1440, 3120, (1440, 3120));
+    let arr_ft = build_modeset_arrays(68, 201, &props, 555, 77, 1440, 3120, (0, 0, 1440, 3120));
     assert_eq!(arr_ft.objs, vec![68, 201, 93]);
     assert_eq!(arr_ft.count_props, vec![2, 2, 10]);
     assert_eq!(arr_ft.props[..4], [20, 74, 22, 23]);
@@ -1327,7 +1334,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
     split_props.right = Some(plane_94);
     split_props.split_zpos = Some((0, 0));
     split_props.target.split_plane = Some((94, 117));
-    let arr_split = build_modeset_arrays(68, 201, &split_props, 555, 77, 1440, 3120, (1440, 3120));
+    let arr_split = build_modeset_arrays(68, 201, &split_props, 555, 77, 1440, 3120, (0, 0, 1440, 3120));
     assert_eq!(arr_split.objs, vec![68, 201, 93, 94]);
     assert_eq!(arr_split.count_props, vec![2, 2, 15, 15]);
     assert_eq!(arr_split.count_props.iter().sum::<u32>() as usize, arr_split.props.len());
@@ -1341,7 +1348,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
         &arr_split.values[19..34],
         &[77, 201, 720u64 << 16, 0, 720u64 << 16, 3120u64 << 16, 720, 0, 720, 3120, 0, 255, 1, 0, 1]
     );
-    let scaled_split = build_modeset_arrays(68, 201, &split_props, 555, 77, 1080, 2340, (720, 1560));
+    let scaled_split = build_modeset_arrays(68, 201, &split_props, 555, 77, 1080, 2340, (180, 390, 720, 1560));
     assert_eq!(&scaled_split.values[6..14], &[180 << 16, 390 << 16, 360 << 16, 1560 << 16, 0, 0, 540, 2340]);
     assert_eq!(&scaled_split.values[21..29], &[540 << 16, 390 << 16, 360 << 16, 1560 << 16, 540, 0, 540, 2340]);
     // Dual-SSPP per-frame flip atomically updates BOTH planes' FB_ID + connector RETIRE_FENCE:
@@ -1826,6 +1833,7 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
         atomic: None,
         w: PANEL_W,
         h: PANEL_H,
+        canvas: (PANEL_W, PANEL_H),
         stride: PANEL_STRIDE,
         panel_vrr: None,
         closed: false,
@@ -1864,6 +1872,17 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
 #[test]
 fn drm_src_leaves_default_and_mismatched_geometry_alone() {
     let panel = (1080, 2340);
+    assert_eq!(canvas_size((1320, 2868), (1440, 3088)), Some((1320, 2868)));
+    assert_eq!(canvas_size((0, 0), panel), None);
+    // 34 of 2868 rows above the panel: exact from the status bar down, and the top edge stays an edge.
+    let above = 34.0 / 2868.0;
+    assert_eq!(canvas_y_below(0.3, 0.0), 0.3);
+    assert_eq!(canvas_y_below(0.0, above), 0.0);
+    assert!((canvas_y_below(1.0, above) - 1.0).abs() < 1e-6);
+    assert!((canvas_y_below(0.5, above) * 2868.0 - (34.0 + 1417.0)).abs() < 0.01);
+    assert!((canvas_y_below(0.0399, above) - canvas_y_below(0.0401, above)).abs() < 0.001);
+    assert_eq!(canvas_size((1320, 2868), (1080, 2316)), None, "the hardware only stretches");
+    assert_eq!(canvas_size((1321, 2868), (1440, 3088)), None, "each half needs whole pixels");
     assert_eq!(drm_src(false, (720, 1560), panel), panel);
     assert_eq!(drm_src(true, (720, 1560), panel), (720, 1560));
     assert_eq!(drm_src(true, panel, panel), panel);

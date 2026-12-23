@@ -309,7 +309,7 @@ impl Touch {
                 continue;
             };
             let (x, y) = if phase == Phase::Up { s.sent } else { (s.x, s.y) };
-            let mut y = if phase == Phase::Up { s.sent_y } else { self.ay.unit(y) };
+            let mut y = if phase == Phase::Up { s.sent_y } else { crate::display::canvas_y(self.ay.unit(y)) };
             if phase == Phase::Down {
                 if let Some(rim) = self.rim {
                     y = rim.snap_y(y);
@@ -781,7 +781,7 @@ pub fn stylus_wire_record(sample: &crate::pen::Sample, fallback_xy: (f32, f32)) 
         flags |= PEN_FLAG_ERASER;
     }
     let x = (sample.x as f32 / crate::pen::XY_MAX as f32).clamp(0.0, 1.0);
-    let y = (sample.y as f32 / crate::pen::XY_MAX as f32).clamp(0.0, 1.0);
+    let y = crate::display::canvas_y((sample.y as f32 / crate::pen::XY_MAX as f32).clamp(0.0, 1.0));
     let pressure =
         if sample.touch { (sample.pressure as f32 / crate::pen::PRESSURE_MAX as f32).clamp(0.0, 1.0) } else { 0.0 };
     let distance = if sample.touch {

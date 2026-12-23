@@ -222,7 +222,7 @@ impl PenWireRecord {
         Self {
             flags,
             x: (s.x as f32 / XY_MAX as f32).clamp(0.0, 1.0),
-            y: (s.y as f32 / XY_MAX as f32).clamp(0.0, 1.0),
+            y: crate::display::canvas_y((s.y as f32 / XY_MAX as f32).clamp(0.0, 1.0)),
             pressure: if s.touch { (s.pressure as f32 / PRESSURE_MAX as f32).clamp(0.0, 1.0) } else { 0.0 },
             distance: if s.in_range && !s.touch {
                 (s.distance as f32 / DISTANCE_MAX as f32).clamp(0.0, 1.0)

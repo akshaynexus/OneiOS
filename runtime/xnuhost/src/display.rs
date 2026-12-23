@@ -675,6 +675,8 @@ struct Drm {
     ctm: Option<kms::ctm::CtmState>,
     w: u32,
     h: u32,
+    /// What iOS draws: the panel's size unless a canvas is stretched over it.
+    canvas: (u32, u32),
     stride: u32,
     /// Samsung LTPO panel VRR / LFD state (read-only on unknown panels, restored on close if touched).
     panel_vrr: Option<panel_vrr::PanelVrr>,
@@ -720,7 +722,7 @@ impl Drm {
         if width == 0 || height == 0 || u64::from(width) * 4 > u64::from(self.stride) {
             return None;
         }
-        let (ox, oy) = drm_center_offset(self.w, self.h, width, height);
+        let (ox, oy) = drm_center_offset(self.canvas.0, self.canvas.1, width, height);
         let off = oy as usize * self.stride as usize + ox as usize * 4;
         let span = (height as usize - 1).checked_mul(self.stride as usize)?.checked_add(width as usize * 4)?;
         if off.checked_add(span)? > usize::try_from(buf.len).ok()? {
@@ -1429,6 +1431,12 @@ mod kms {
             .copied()
     }
 
+    /// [`pick_mode`] among the modes `width` pixels wide. 0, or a width the panel does not list: among all of them.
+    pub fn pick_mode_of_width(modes: &[ModeInfo], width: u32) -> Option<ModeInfo> {
+        let of_width: Vec<ModeInfo> = modes.iter().filter(|m| m.hdisplay as u32 == width).copied().collect();
+        pick_mode(&of_width).or_else(|| pick_mode(modes))
+    }
+
     /// Picks a same-resolution (`hdisplay x vdisplay`) mode with a different refresh rate than `target` for a 2-step
     /// atomic modeset bounce (`bounce -> target`) when a panel DDIC stayed at a lower VRR rate while DRM's cached CRTC
     /// mode already matched `target`. Prefers a rate that also differs from `avoid_hz` (the stuck VRR rate) and is as
@@ -1937,7 +1945,7 @@ mod kms {
         fb: u32,
         w: u32,
         h: u32,
-        src: (u32, u32),
+        src: (u32, u32, u32, u32),
     ) -> ModesetArrays {
         let mut objs = Vec::with_capacity(4);
         let mut count_props = Vec::with_capacity(4);
@@ -1960,10 +1968,10 @@ mod kms {
         values.extend_from_slice(&[1, mode_blob_id as u64]);
         count_props.push(2);
 
-        let (sx, sy) = ((w - src.0) / 2, (h - src.1) / 2);
+        let (sx, sy, sw, sh) = src;
         if let Some(right) = p.right.as_ref() {
             let half = w / 2;
-            let shalf = src.0 / 2;
+            let shalf = sw / 2;
             let (lz, rz) = p.split_zpos.unwrap_or((0, 0));
             objs.push(p.left.plane);
             let lc = push_plane_modeset_props(
@@ -1972,7 +1980,7 @@ mod kms {
                 &p.left,
                 crtc,
                 fb,
-                (sx, sy, shalf, src.1),
+                (sx, sy, shalf, sh),
                 (0, half, h),
                 Some(lz),
             );
@@ -1984,23 +1992,15 @@ mod kms {
                 right,
                 crtc,
                 fb,
-                (sx + shalf, sy, src.0 - shalf, src.1),
+                (sx + shalf, sy, sw - shalf, sh),
                 (half, w - half, h),
                 Some(rz),
             );
             count_props.push(rc);
         } else {
             objs.push(p.left.plane);
-            let lc = push_plane_modeset_props(
-                &mut props,
-                &mut values,
-                &p.left,
-                crtc,
-                fb,
-                (sx, sy, src.0, src.1),
-                (0, w, h),
-                None,
-            );
+            let lc =
+                push_plane_modeset_props(&mut props, &mut values, &p.left, crtc, fb, (sx, sy, sw, sh), (0, w, h), None);
             count_props.push(lc);
         }
 
@@ -2714,7 +2714,7 @@ mod kms {
         p: &AtomicModesetProps,
         mode: &ModeInfo,
         fb: u32,
-        src: (u32, u32),
+        src: (u32, u32, u32, u32),
     ) -> Result<(), (String, Option<i32>)> {
         let mut arrays =
             build_modeset_arrays(connector, crtc, p, 0, fb, mode.hdisplay as u32, mode.vdisplay as u32, src);
@@ -2769,7 +2769,7 @@ mod kms {
         crtc_idx: usize,
         mode: &ModeInfo,
         initial_fb: u32,
-        src: (u32, u32),
+        src: (u32, u32, u32, u32),
     ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
         probe_atomic_modeset_path(raw, connector, (crtc, crtc_idx), mode, initial_fb, src, false)
     }
@@ -2780,7 +2780,7 @@ mod kms {
         (crtc, crtc_idx): (u32, usize),
         mode: &ModeInfo,
         initial_fb: u32,
-        src: (u32, u32),
+        src: (u32, u32, u32, u32),
         planes_only: bool,
     ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
         enable_atomic_caps(raw)?;
@@ -2902,7 +2902,7 @@ mod kms {
         p: &AtomicModesetProps,
         mode: &ModeInfo,
         fb: u32,
-        src: (u32, u32),
+        src: (u32, u32, u32, u32),
     ) -> Result<(), String> {
         atomic_modeset_with_errno(raw, connector, crtc, p, mode, fb, src).map_err(|(message, _)| message)
     }
@@ -2914,7 +2914,7 @@ mod kms {
         p: &AtomicModesetProps,
         mode: &ModeInfo,
         fb: u32,
-        src: (u32, u32),
+        src: (u32, u32, u32, u32),
     ) -> Result<(), (String, Option<i32>)> {
         let mut blob = CreateBlob {
             data: mode as *const ModeInfo as u64,
@@ -3869,6 +3869,34 @@ fn drm_src(wanted: bool, (fw, fh): (u32, u32), (w, h): (u32, u32)) -> (u32, u32)
     }
 }
 
+/// The rows of the canvas above the panel, in millionths of its height (0: none).
+static CANVAS_TOP_PPM: AtomicU32 = AtomicU32::new(0);
+
+/// A height on the panel (0..=1) as a height on iOS's canvas, whose first rows can lie above the panel.
+pub fn canvas_y(y: f32) -> f32 {
+    canvas_y_below(y, CANVAS_TOP_PPM.load(Ordering::Relaxed) as f32 / 1e6)
+}
+
+/// The panel's top edge stays the canvas's top edge, because iOS takes a swipe for Control Center or Notification
+/// Center from there only. The first 4 percent make up for it, without a jump.
+fn canvas_y_below(y: f32, top: f32) -> f32 {
+    const EDGE: f32 = 0.04;
+    let exact = |y: f32| top + y * (1.0 - top);
+    if top <= 0.0 {
+        y
+    } else if y < EDGE {
+        exact(EDGE) * y / EDGE
+    } else {
+        exact(y)
+    }
+}
+
+/// `ikernel-canvas-width`/`-height`: the size iOS draws, when it is set and the display can stretch it over the panel.
+fn canvas_size((cw, ch): (u32, u32), (w, h): (u32, u32)) -> Option<(u32, u32)> {
+    let even = cw % 2 == 0 && ch % 2 == 0;
+    (cw >= 640 && ch >= 1136 && even && cw <= w && ch <= h && (cw, ch) != (w, h)).then_some((cw, ch))
+}
+
 fn drm_init(c: &Config) -> Result<Drm, ()> {
     let treble = c.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
         == onebridges::hw::Backend::Treble;
@@ -3922,7 +3950,11 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         {
             continue;
         }
-        let Some(mode) = kms::pick_mode(&modes[..conn.count_modes as usize]) else { continue };
+        let wanted = c.ikernel.panel_width;
+        let Some(mode) = kms::pick_mode_of_width(&modes[..conn.count_modes as usize], wanted) else { continue };
+        if wanted != 0 && mode.hdisplay as u32 != wanted {
+            logi!("display: ikernel-panel-width={wanted}: the panel has no such mode, using its largest");
+        }
         let mut enc = kms::Encoder {
             encoder_id: if conn.encoder_id != 0 { conn.encoder_id } else { conn_encoders[0] },
             ..Default::default()
@@ -4008,8 +4040,22 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             (guest.width, guest.height),
             (w, h),
         );
+        let mut canvas = canvas_size((c.ikernel.canvas_width, c.ikernel.canvas_height), (w, h))
+            .filter(|_| c.engine == config::Engine::Ikernel);
+        let top = canvas.map_or(0, |size| c.ikernel.canvas_top.min(size.1 / 8));
+        if let Some(size) = canvas {
+            src = (size.0, size.1 - top);
+            logi!(
+                "display: iOS draws {}x{}, stretched over the {w}x{h} panel from row {top} (ikernel-canvas-*)",
+                size.0,
+                size.1
+            );
+        }
         let requested_src = src;
-        if src != (w, h) {
+        // A canvas fills a buffer of its own size. The older crop sits in the middle of a panel-sized one.
+        let at = if canvas.is_some() { (0, top) } else { ((w - src.0) / 2, (h - src.1) / 2) };
+        let rect = |size: (u32, u32)| if size == (w, h) { (0, 0, w, h) } else { (at.0, at.1, size.0, size.1) };
+        if canvas.is_none() && src != (w, h) {
             logi!(
                 "display: trying to scale the guest's {}x{} frame to the {}x{} panel (ONEIOS_DISPLAY_SCALE=1)",
                 src.0,
@@ -4027,13 +4073,13 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         // `SETCRTC` can leave the DDIC stuck at idle One UI's 30 Hz/60 Hz VRR rate instead of switching to 120 Hz.
         // On Qualcomm 2-LM panels (`has_src_split=1`), `probe_atomic_modeset` also pairs two independent physical
         // SSPP planes (`0..w/2` + `w/2..w`) so single-SSPP 514 MHz fetch does not exceed the 8.32 ms 120 Hz TE.
-        match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, src) {
+        match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, rect(src)) {
             Ok((mut ms_props, primary_plane, split_note)) => {
                 if let Some(ref note) = split_note {
                     logi!("display: KMS dual-SSPP split skipped ({note}); using single plane {}", primary_plane.plane);
                 }
                 let mut modeset_res =
-                    kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                    kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, rect(src));
                 if let Err((ref why, _)) = modeset_res {
                     if ms_props.right.is_some() {
                         logi!(
@@ -4041,8 +4087,15 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                             primary_plane.plane
                         );
                         ms_props = ms_props.without_split(primary_plane);
-                        modeset_res =
-                            kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                        modeset_res = kms::atomic_modeset_with_errno(
+                            raw,
+                            *connector,
+                            crtc,
+                            &ms_props,
+                            &mode,
+                            bufs[0].fb,
+                            rect(src),
+                        );
                     }
                 }
                 // The SDE may refuse to scale a smaller frame up (or a driver without the scaler): the panel keeps its
@@ -4057,8 +4110,9 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                         mode.vdisplay
                     );
                     src = (w, h);
+                    canvas = None;
                     modeset_res =
-                        kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                        kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, rect(src));
                 }
 
                 // SM8850 may validate planes against a zero-sized adjusted
@@ -4092,13 +4146,13 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                             (crtc, crtc_idx),
                             &mode,
                             bufs[0].fb,
-                            src,
+                            rect(src),
                             true,
                         )?;
                         if let Some(note) = note {
                             logi!("display: post-reset split probe: {note}");
                         }
-                        kms::atomic_plane_attach(raw, *connector, crtc, &props, &mode, bufs[0].fb, src)
+                        kms::atomic_plane_attach(raw, *connector, crtc, &props, &mode, bufs[0].fb, rect(src))
                             .map_err(|(why, _)| why)?;
                         Ok(props)
                     }) {
@@ -4173,13 +4227,18 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                         if panel_vrr::needs_modeset_bounce(vrr_after, target_hz) {
                             let before_hz = vrr_after.unwrap_or(0);
                             if let Some(bounce) = kms::pick_bounce_mode(avail_modes, &mode, vrr_after) {
-                                let bounce_res =
-                                    kms::atomic_modeset(raw, *connector, crtc, &ms_props, &bounce, bufs[0].fb, src)
-                                        .and_then(|()| {
-                                            kms::atomic_modeset(
-                                                raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src,
-                                            )
-                                        });
+                                let bounce_res = kms::atomic_modeset(
+                                    raw,
+                                    *connector,
+                                    crtc,
+                                    &ms_props,
+                                    &bounce,
+                                    bufs[0].fb,
+                                    rect(src),
+                                )
+                                .and_then(|()| {
+                                    kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, rect(src))
+                                });
                                 match bounce_res {
                                     Ok(()) => {
                                         let after_hz = panel_vrr::read_vrr_hz().unwrap_or(0);
@@ -4223,6 +4282,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         }
 
         if !used_atomic_modeset {
+            canvas = None; // SETCRTC has no scaler
             if requested_src != (w, h) {
                 logi!("display: atomic modeset unavailable; using a centered guest frame");
             }
@@ -4351,6 +4411,8 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         } else {
             None
         };
+        let above = canvas.map_or(0, |size| (u64::from(top) * 1_000_000 / u64::from(size.1)) as u32);
+        CANVAS_TOP_PPM.store(above, Ordering::Relaxed);
         return Ok(Drm {
             hdr,
             ctm,
@@ -4364,6 +4426,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             atomic,
             w,
             h,
+            canvas: canvas.unwrap_or((w, h)),
             stride: pitch,
             panel_vrr,
             closed: false,
@@ -6226,7 +6289,7 @@ fn drm_copy_main() {
 /// DIRTYFB of the rectangle of buffer `target` (the frame's coordinates, centred as Drm::view places them).
 fn drm_dirty(d: &Display, drm: &Drm, target: usize, (x, y, w, h): (u32, u32, u32, u32)) {
     let (width, height) = drm.view_size(&d.frame);
-    let mut clip = drm_dirty_clip(drm.w, drm.h, width, height, (x, y, w, h));
+    let mut clip = drm_dirty_clip(drm.canvas.0, drm.canvas.1, width, height, (x, y, w, h));
     let mut dirty = kms::FbDirty {
         fb_id: drm.bufs[target].fb,
         clips_ptr: &mut clip as *mut _ as u64,
@@ -6271,7 +6334,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
     let mut first_client = None;
     let mut first_flags = 0;
     let (panel, reported, known) = if let Some(d) = drm.as_ref() {
-        (Some(PanelMode { width: d.w, height: d.h, hz: kms::mode_hz(&d.mode) }), false, true)
+        (Some(PanelMode { width: d.canvas.0, height: d.canvas.1, hz: kms::mode_hz(&d.mode) }), false, true)
     } else if session && pinned && backend == DisplayBackend::Shm {
         // The configured mode needs no panel, but the session still waits for the helper (bounded, as below): that wait
         // is the time Android takes to free what the switch stopped, and session.rs refreshes ram=auto right after

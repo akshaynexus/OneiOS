@@ -151,6 +151,16 @@ pub struct Settings {
     pub panel_port: u16,
     /// ikernel-ppi=N: the panel density iOS is told
     pub ppi: u32,
+    /// ikernel-panel-width=N (0): run the panel in its fastest mode of this width instead of its largest mode
+    /// (0, or a width the panel does not list: the largest)
+    pub panel_width: u32,
+    /// ikernel-canvas-width=N, ikernel-canvas-height=N (0, 0): iOS draws a picture of this size and the display
+    /// hardware stretches it over the panel. The size of a real iPhone gives its own status bar, Island and grid.
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    /// ikernel-canvas-top=N (0): the first N rows of that picture lie above the panel. It moves the status bar and the
+    /// Dynamic Island up, onto a camera hole higher than an iPhone's.
+    pub canvas_top: u32,
     /// ikernel-realtime=0|1 (1): the realtime band for the threads iOS marks realtime (realtime.rs)
     pub realtime: bool,
     /// ikernel-log=MASK: ikernel's own --log mask ("" none: it logs only its links and its faults)
@@ -198,6 +208,10 @@ const KEYS: &[&str] = &[
     "ikernel-gpu-driver",
     "ikernel-panel-port",
     "ikernel-ppi",
+    "ikernel-panel-width",
+    "ikernel-canvas-width",
+    "ikernel-canvas-height",
+    "ikernel-canvas-top",
     "ikernel-realtime",
     "ikernel-log",
     "ikernel-vsync",
@@ -230,6 +244,10 @@ impl Default for Settings {
             gpu_driver: "auto".to_owned(),
             panel_port: DEFAULT_PANEL_PORT,
             ppi: DEFAULT_PPI,
+            panel_width: 0,
+            canvas_width: 0,
+            canvas_height: 0,
+            canvas_top: 0,
             realtime: true,
             log: String::new(),
             vsync: true,
@@ -263,6 +281,12 @@ fn parse_panel_size(value: &str) -> Result<Option<(u32, u32)>, KeyError> {
     } else {
         Err(KeyError::Bad)
     }
+}
+
+/// A whole number of pixels up to `max`, read as the switch catalog reads it.
+fn parse_pixels(value: &str, max: u32) -> Result<u32, KeyError> {
+    let n = oneios_switches::strtol_whole(value).ok_or(KeyError::Bad)?;
+    u32::try_from(n).ok().filter(|n| *n <= max).ok_or(KeyError::Bad)
 }
 
 fn parse_bool(value: &str) -> Result<bool, KeyError> {
@@ -317,6 +341,10 @@ impl Settings {
                 self.panel_port = value.parse().ok().filter(|p| (1024..65535).contains(p)).ok_or(KeyError::Bad)?;
             }
             "ikernel-ppi" => self.ppi = value.parse().ok().filter(|p| (120..=1000).contains(p)).ok_or(KeyError::Bad)?,
+            "ikernel-panel-width" => self.panel_width = parse_pixels(value, 4096)?,
+            "ikernel-canvas-width" => self.canvas_width = parse_pixels(value, 4096)?,
+            "ikernel-canvas-top" => self.canvas_top = parse_pixels(value, 400)?,
+            "ikernel-canvas-height" => self.canvas_height = parse_pixels(value, 4096)?,
             "ikernel-realtime" => self.realtime = parse_bool(value)?,
             "ikernel-log" => {
                 if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b',') || value.len() > 128 {
@@ -397,6 +425,10 @@ impl Settings {
                 "ikernel-gpu-driver" => self.gpu_driver.clone_from(&lower.gpu_driver),
                 "ikernel-panel-port" => self.panel_port = lower.panel_port,
                 "ikernel-ppi" => self.ppi = lower.ppi,
+                "ikernel-panel-width" => self.panel_width = lower.panel_width,
+                "ikernel-canvas-width" => self.canvas_width = lower.canvas_width,
+                "ikernel-canvas-height" => self.canvas_height = lower.canvas_height,
+                "ikernel-canvas-top" => self.canvas_top = lower.canvas_top,
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
                 "ikernel-vsync" => self.vsync = lower.vsync,
@@ -839,6 +871,18 @@ mod tests {
         assert_eq!(s.set("ikernel-home-grid", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-refresh-source", "vrr"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-gpu-deadline-submit", ""), Err(KeyError::Bad));
+        assert_eq!(s.panel_width, 0);
+        assert_eq!((s.canvas_width, s.canvas_height), (0, 0));
+        let mut canvas = Settings::default();
+        assert_eq!(canvas.set("ikernel-canvas-width", "1320"), Ok(()));
+        assert_eq!(canvas.set("ikernel-canvas-height", "2868"), Ok(()));
+        assert_eq!((canvas.canvas_width, canvas.canvas_height), (1320, 2868));
+        assert_eq!(canvas.set("ikernel-canvas-top", "34"), Ok(()));
+        assert_eq!(canvas.canvas_top, 34);
+        assert_eq!(canvas.set("ikernel-canvas-top", "401"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-canvas-height", "tall"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-panel-width", "wide"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-panel-width", "4097"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-scanout-ubwc", "auto"), Err(KeyError::Bad));
         assert_eq!(s, Settings::default());
 

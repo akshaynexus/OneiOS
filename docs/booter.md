@@ -2837,6 +2837,9 @@ given; `display=shm` is refused).
 | `decoder`, `decoder-codecs` | `auto`, `h264,hevc,vp9,av1` | VideoToolbox decoder formats advertised by the native codec socket. `decoder=off` leaves encoding available. |
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
+| `ikernel-panel-width` | `0` | run the panel in its fastest mode of this width; `0`, or a width the panel does not list, takes its largest mode. Set `ikernel-ppi` to match. SM-S918B: `1080` with `ikernel-ppi=379` ran at 1080x2316@120 (2026-12-22) |
+| `ikernel-canvas-width`, `ikernel-canvas-height` | `0` | iOS draws a picture of this size and the display hardware stretches it over the panel. The exact size of a real iPhone gives iOS that phone's status bar, Dynamic Island and Home Screen (`1320` x `2868` with `ikernel-ppi=460` is the iPhone 18 Pro Max). Both must be even and no larger than the panel mode; a display that refuses the scaler gets the panel's own size |
+| `ikernel-canvas-top` | `0` | the first rows of that picture lie above the panel, which moves the status bar and the Dynamic Island up onto a camera hole that is higher than an iPhone's. Touch and pen follow. SM-S918B with 1320x2868: `34` centers both on the hole |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
 | `ikernel-log` | empty | ikernel's own `--log` mask |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
