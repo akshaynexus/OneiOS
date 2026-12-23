@@ -737,3 +737,19 @@ off and on, then run `oneios-tool phone return`. Check for
 link and routing state with the baseline, verify One UI has reattached on the
 same SIM and load a fresh page over Android mobile data with Wi-Fi still off.
 Session exit alone does not demonstrate working data.
+
+### Galaxy S23 Ultra, no usable SIM
+
+SM-S918B with 24C69 and the iKernel engine, 2026-12-22, both SIM slots `ABSENT` in One UI. The iKernel engine has no
+model list: `native-cellular=1` turns the link on. A root prepared without it also needs `sync-v54` once, with iOS
+stopped, because the `callservicesd` job was pruned:
+
+```sh
+oneios-tool phone --serial SERIAL conf set native-cellular=1
+ONEIOS_IKERNEL_MODELS=SM-S918 oneios-tool phone --serial SERIAL ikernel sync-v54
+```
+
+The log showed `native QMUX1 startup NAS serving registration=2`, `CommCenter using Android-managed firmware (live
+QMI)`, both QMUX interfaces open, and more than 250 guest frames each way on interface 4. The Phone app also needed the
+[reference key fix](native-runtime.md#phone-app-that-opens-blank-or-ignores-taps). Registration, calls, SMS and mobile
+data were not tested.

@@ -468,6 +468,7 @@ const kIOReturnNoDevice: i32 = 0xe00002c0_u32 as i32;
 const kIOReturnNotPrivileged: i32 = 0xe00002c1_u32 as i32;
 const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
+const kAksRefKeyOperation: u32 = 43; // AppleKeyStore: an operation on a SEP reference key
 const kWrappedKeyMagic: u32 = 0x574b4449; // 'IDKW': AppleKeyStore wrapped keys
 
 // The software guest has no passcode facility. Both read-only views must
@@ -8573,6 +8574,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 }
                 inband_out = (inband.len() - 8) as u32;
                 obytes = inband[8..].to_vec();
+            } else if cls == b"AppleKeyStore" && selector == kAksRefKeyOperation && identity::phone() {
+                // Every reference key operation (create, sign, key agreement): the key lives in the
+                // SEP, and there is none here. A success with an empty reply gave ctkd a key of type 0,
+                // which aborts it ("Unexpected aks_key_type 0"). Its clients then wait for ever:
+                // identityservicesd, CommCenter, callservicesd and with them the Phone app.
+                out.ret = kIOReturnUnsupported;
+                return true;
             } else if cls == b"IOPMrootDomain" && selector == 17 && scalar_out >= 1 {
                 // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
                 // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
@@ -9781,6 +9789,19 @@ mod tests {
             indirect[end - 8..].copy_from_slice(&8192_u64.to_le_bytes());
             assert_eq!(aks_query(&indirect).ret, kIOReturnBadArgument);
         }
+
+        // A reference key operation (43) must fail: there is no SEP to hold the key.
+        let ref_key_body = build_method_req(kAksRefKeyOperation, &[], &[0x31, 0], 64, 0);
+        let ref_key_rq = Request {
+            id: 2865,
+            kobj_data: aks_conn,
+            data: ref_key_body.as_ptr(),
+            data_size: ref_key_body.len() as u32,
+            ..Default::default()
+        };
+        let mut ref_key_out = ReplySpec::default();
+        assert!(serve(Kobj::kIoConnect, &ref_key_rq, &mut ref_key_out));
+        assert_eq!(ref_key_out.ret, kIOReturnUnsupported);
 
         // AppleKeyStore wrap (10) & unwrap (11)
         let key = b"0123456789abcdef";
