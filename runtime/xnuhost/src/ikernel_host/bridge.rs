@@ -62,6 +62,8 @@ pub struct Paths {
     /// The flashlight route is independent of the SM-S928 network and thermal policies.
     pub torch_mode: TorchMode,
     pub s24_ultra: bool,
+    /// SM-S918: takes the persistent GPU caches, and UBWC scanout when asked
+    pub s23_ultra: bool,
     pub s25_ultra: bool,
     pub touch_wake: WakePolicy,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
@@ -134,6 +136,7 @@ impl Default for Paths {
             torch_socket: String::new(),
             torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
+            s23_ultra: false,
             s25_ultra: false,
             touch_wake: WakePolicy::Disabled,
             haptic_socket: String::new(),
@@ -225,6 +228,10 @@ impl Bridge {
 
     pub(super) fn is_s24_ultra(&self) -> bool {
         self.paths.s24_ultra
+    }
+
+    pub(super) fn is_s23_ultra(&self) -> bool {
+        self.paths.s23_ultra
     }
 
     pub fn new(cpus: usize, paths: Paths) -> Arc<Bridge> {

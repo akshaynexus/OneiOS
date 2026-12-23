@@ -161,6 +161,14 @@ pub struct Settings {
     /// ikernel-canvas-top=N (0): the first N rows of that picture lie above the panel. It moves the status bar and the
     /// Dynamic Island up, onto a camera hole higher than an iPhone's.
     pub canvas_top: u32,
+    /// ikernel-gpu-live-debug=0|1 (0): Turnip follows `<data>/turnip.debug` (its TU_DEBUG words, such as gmem or
+    /// sysmem) while the session runs, to compare rendering modes on one boot, and `m2v-passes` lines time each pass
+    /// of a sample of command buffers
+    pub gpu_live_debug: bool,
+    /// ikernel-coarse-shading=0|1 (1): on the Galaxy S23 Ultra, Liquid Glass and the wide blends behind it are shaded
+    /// once for each 2x2 block of pixels, and Turnip orders overlapping draws (`TU_DEBUG=rast_order`). No effect on
+    /// any other phone.
+    pub coarse_shading: bool,
     /// ikernel-realtime=0|1 (1): the realtime band for the threads iOS marks realtime (realtime.rs)
     pub realtime: bool,
     /// ikernel-log=MASK: ikernel's own --log mask ("" none: it logs only its links and its faults)
@@ -212,6 +220,8 @@ const KEYS: &[&str] = &[
     "ikernel-canvas-width",
     "ikernel-canvas-height",
     "ikernel-canvas-top",
+    "ikernel-gpu-live-debug",
+    "ikernel-coarse-shading",
     "ikernel-realtime",
     "ikernel-log",
     "ikernel-vsync",
@@ -248,6 +258,8 @@ impl Default for Settings {
             canvas_width: 0,
             canvas_height: 0,
             canvas_top: 0,
+            gpu_live_debug: false,
+            coarse_shading: true,
             realtime: true,
             log: String::new(),
             vsync: true,
@@ -345,6 +357,8 @@ impl Settings {
             "ikernel-canvas-width" => self.canvas_width = parse_pixels(value, 4096)?,
             "ikernel-canvas-top" => self.canvas_top = parse_pixels(value, 400)?,
             "ikernel-canvas-height" => self.canvas_height = parse_pixels(value, 4096)?,
+            "ikernel-gpu-live-debug" => self.gpu_live_debug = parse_bool(value)?,
+            "ikernel-coarse-shading" => self.coarse_shading = parse_bool(value)?,
             "ikernel-realtime" => self.realtime = parse_bool(value)?,
             "ikernel-log" => {
                 if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b',') || value.len() > 128 {
@@ -429,6 +443,8 @@ impl Settings {
                 "ikernel-canvas-width" => self.canvas_width = lower.canvas_width,
                 "ikernel-canvas-height" => self.canvas_height = lower.canvas_height,
                 "ikernel-canvas-top" => self.canvas_top = lower.canvas_top,
+                "ikernel-gpu-live-debug" => self.gpu_live_debug = lower.gpu_live_debug,
+                "ikernel-coarse-shading" => self.coarse_shading = lower.coarse_shading,
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
                 "ikernel-vsync" => self.vsync = lower.vsync,

@@ -168,3 +168,19 @@ After the update, the [combined tree](../../../../docs/port-handoff/gpu-patches.
 passed 91 Vulkan tests on lavapipe and 91 in the desktop GPU run. The build
 tool also checks the order and contents of all eight userland patches that
 follow this series.
+
+## Shading by pixel blocks on the Galaxy S23 Ultra
+
+[0043](0043-Shade-chosen-fragment-functions-once-per-pixel-block.patch) lets a fragment function run once for each
+1x2, 2x1 or 2x2 block of pixels (`VK_KHR_fragment_shading_rate`, pipeline rate as dynamic state). A device without
+the extension, or a run with no rules, draws as before. Rules are `name=2x2`, or `#digest=2x2` for the first eight
+digits of the function's content digest, separated by commas or spaces. The first match wins. `M2V_COARSE_SHADING`
+holds fixed rules. `M2V_COARSE_SHADING_FILE` names a file read again as it changes, for trying rules in a running
+session. With `M2V_TRACE_PASSES` on, passes over 1 ms also print the functions they drew (`m2v-draws`).
+
+xnuhost sets the rules on the S23 Ultra only (`ikernel-coarse-shading`, [the booter guide](../../../../docs/booter.md)).
+On an SM-S918B with 24C69 (2026-12-22), rules for `attachment_clear_frag_lph` and `edr_scale_lph` drew a dotted dark
+diagonal across the glass, so they are not in the set.
+
+Host-tested with `cargo test -p metal2vulkan-runtime --lib -- shading_rate pass_trace` (3 passed on macOS, which has
+no Vulkan driver here, so the drawing itself was only checked on the phone).

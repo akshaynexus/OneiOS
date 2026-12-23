@@ -2840,6 +2840,8 @@ given; `display=shm` is refused).
 | `ikernel-panel-width` | `0` | run the panel in its fastest mode of this width; `0`, or a width the panel does not list, takes its largest mode. Set `ikernel-ppi` to match. SM-S918B: `1080` with `ikernel-ppi=379` ran at 1080x2316@120 (2026-12-22) |
 | `ikernel-canvas-width`, `ikernel-canvas-height` | `0` | iOS draws a picture of this size and the display hardware stretches it over the panel. The exact size of a real iPhone gives iOS that phone's status bar, Dynamic Island and Home Screen (`1320` x `2868` with `ikernel-ppi=460` is the iPhone 18 Pro Max). Both must be even and no larger than the panel mode; a display that refuses the scaler gets the panel's own size |
 | `ikernel-canvas-top` | `0` | the first rows of that picture lie above the panel, which moves the status bar and the Dynamic Island up onto a camera hole that is higher than an iPhone's. Touch and pen follow. SM-S918B with 1320x2868: `34` centers both on the hole |
+| `ikernel-coarse-shading` | `1` | Galaxy S23 Ultra only: Liquid Glass and the wide blends behind it are shaded once for each 2x2 block of pixels (`M2V_COARSE_SHADING`, [patch 0043](../runtime/ikernel-gpuhost/patches/metal2vulkan/0043-Shade-chosen-fragment-functions-once-per-pixel-block.patch)), and Turnip runs with `TU_DEBUG=nocb,rast_order`. Text and icons keep every pixel. On an SM-S918B with 24C69 (2026-12-22, two runs each at 1080x2316@120) Control Center page swipes went from 27 to 35 percent late frames to 5 to 11 percent. Glass edge highlights are slightly dimmer. The blends are named by content digest, so another iOS build shades them in full. `0` turns both off; other phones ignore it |
+| `ikernel-gpu-live-debug` | `0` | `1`: Turnip follows `<session data>/turnip.debug` while the session runs (its `TU_DEBUG` words, such as `gmem` or `sysmem`; empty for its own choice), to compare rendering modes on one boot, and `m2v-passes` lines in `xnuhost.log` time each pass of one command buffer in 11 |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
 | `ikernel-log` | empty | ikernel's own `--log` mask |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
@@ -3497,7 +3499,7 @@ coordinates are omitted. The thermal worker reports existing case and
 SoC readings at most once every five seconds with a monotonic millisecond
 timestamp. Sampling, cap decisions and recovery remain unchanged.
 
-On the S24 Ultra with a staged GPU driver, the GPU child uses the private
+On the S24 Ultra and S23 Ultra with a staged GPU driver, the GPU child uses the private
 session data directory as its home when the inherited Android home is
 missing, is the filesystem root or disappeared behind the stage bind.
 Reims can then reuse `$HOME/.cache/reims-vgpu-rt`. Turnip also gets

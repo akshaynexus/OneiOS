@@ -1,0 +1,418 @@
+From 8ad35250592d5021fe5b64a3cf70da52f1861e5b Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 13:32:44 +0400
+Subject: [PATCH] Shade chosen fragment functions once per pixel block
+
+Add opt-in VK_KHR_fragment_shading_rate pipeline rates, chosen by fragment function name or content digest, and log what each costly traced pass draws.
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  33 ++++
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ crates/metal2vulkan-runtime/src/pass_trace.rs |  37 ++++
+ crates/metal2vulkan-runtime/src/render.rs     |  19 ++-
+ .../src/render_encoder.rs                     |  12 ++
+ .../metal2vulkan-runtime/src/shading_rate.rs  | 158 ++++++++++++++++++
+ 6 files changed, 258 insertions(+), 2 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/shading_rate.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index e66ac4c..5cd9d53 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -320,6 +320,10 @@ pub(crate) struct Core {
+     /// attachment feedback loop ([`feedback_loop`](Self::feedback_loop)): each draw sets the loop's
+     /// enable through it where it changes (`crate::command::Building::loop_needed`).
+     pub(crate) loop_enable: Option<ash::ext::attachment_feedback_loop_dynamic_state::Device>,
++    /// The pipeline fragment shading rate and its rules, where the environment asks for them and
++    /// the device reports the feature (`crate::shading_rate`): every render pipeline then takes
++    /// the rate as dynamic state, set as each is bound.
++    pub(crate) shading_rates: Option<crate::shading_rate::ShadingRates>,
+     /// Device creation enabled the tile image's colour read (`floor::Capabilities::
+     /// tile_image_color_read`): eligible render content is lowered under
+     /// `VariantKey::tile_image_attachments`, and a draw reads a colour attachment its fragment
+@@ -1086,8 +1090,34 @@ impl Device {
+         if avoid_optimal_color_afbc_via_ext {
+             features = features.push_next(&mut image_compression_control);
+         }
++        let mut shading_rate = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
++        let mut coarse_shading = false;
++        if crate::shading_rate::asked()
++            && listed.iter().any(|ext| {
++                ext.extension_name_as_c_str().ok() == Some(ash::khr::fragment_shading_rate::NAME)
++            })
++        {
++            let mut queried = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
++            let mut queried_features =
++                vk::PhysicalDeviceFeatures2::default().push_next(&mut queried);
++            // SAFETY: `raw` is a Vulkan 1.3 physical device that listed
++            // `VK_KHR_fragment_shading_rate`; `queried` lives through the call.
++            unsafe { vk_instance.get_physical_device_features2(raw, &mut queried_features) };
++            coarse_shading = queried.pipeline_fragment_shading_rate == vk::TRUE;
++        }
++        if coarse_shading {
++            shading_rate.pipeline_fragment_shading_rate = vk::TRUE;
++            features = features.push_next(&mut shading_rate);
++        }
+         let mut pointers: Vec<*const c_char> =
+             extensions.iter().map(|name| name.as_ptr()).collect();
++        if coarse_shading
++            && !extensions
++                .iter()
++                .any(|name| name.as_c_str() == ash::khr::fragment_shading_rate::NAME)
++        {
++            pointers.push(ash::khr::fragment_shading_rate::NAME.as_ptr());
++        }
+         if avoid_optimal_color_afbc_via_ext
+             && !extensions
+                 .iter()
+@@ -1239,6 +1269,8 @@ impl Device {
+         let mesh = (capabilities.extensions)
+             .contains(&ash::ext::mesh_shader::NAME)
+             .then(|| ash::ext::mesh_shader::Device::new(vk_instance, &device));
++        let shading_rates =
++            coarse_shading.then(|| crate::shading_rate::ShadingRates::new(vk_instance, &device));
+         let loop_enable = (capabilities.feedback_loop).then(|| {
+             ash::ext::attachment_feedback_loop_dynamic_state::Device::new(vk_instance, &device)
+         });
+@@ -1394,6 +1426,7 @@ impl Device {
+             feedback_loop: capabilities.feedback_loop,
+             render_pass_inputs: capabilities.render_pass_inputs(),
+             loop_enable,
++            shading_rates,
+             tile_image_color_read: capabilities.tile_image_color_read,
+             avoid_multisample_tile_read: capabilities
+                 .driver_bugs
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index ab9703e..ab5bff5 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -69,6 +69,7 @@ mod render_encoder;
+ mod render_pass;
+ mod ring;
+ mod sampler;
++mod shading_rate;
+ mod shadow;
+ mod stage;
+ mod staging;
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 62b4193..994135c 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -12,11 +12,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::OnceLock;
+ 
+ const MAX_SPANS: u32 = 256;
++/// A pass at least this long has its draws logged.
++const COSTLY_NS: u64 = 1_000_000;
+ 
+ #[derive(Default)]
+ struct Span {
+     label: String,
+     interrupts: u32,
++    /// Each fragment function drawn and its draws, in the order they first came.
++    draws: Vec<(String, u32)>,
+ }
+ 
+ /// A private, bounded query pool. Dropped command buffers never lend out unwritten queries.
+@@ -150,6 +154,20 @@ impl Trace {
+         }
+     }
+ 
++    /// Counts a draw under its fragment function's name and its content's digest.
++    pub(crate) fn draw(&mut self, name: Option<&str>, digest: &[u8]) {
++        if !self.open {
++            return;
++        }
++        let digest = crate::shading_rate::hex(&digest[..digest.len().min(4)]);
++        let label = format!("{}#{digest}", name.unwrap_or("?"));
++        let draws = &mut self.spans.last_mut().unwrap().draws;
++        match draws.iter_mut().find(|(drawn, _)| *drawn == label) {
++            Some((_, count)) => *count += 1,
++            None => draws.push((label, 1)),
++        }
++    }
++
+     pub(crate) fn interrupt(&mut self) {
+         if self.open {
+             self.spans.last_mut().unwrap().interrupts += 1;
+@@ -214,6 +232,22 @@ impl Trace {
+         }) {
+             let _ = writeln!(std::io::stderr().lock(), "{line}");
+         }
++        // The costly passes again, each on lines of its own with what it draws.
++        for (i, span) in (self.spans.iter().enumerate()).filter(|_| scheduled.is_some()) {
++            // SAFETY: as above.
++            let pair = unsafe { readback::timestamps(&core.device, self.pool, i as u32 * 2) };
++            let ns = pair.map_or(0, |(a, b)| core.ticks.span(a, b));
++            if ns < COSTLY_NS || span.draws.is_empty() {
++                continue;
++            }
++            for draws in span.draws.chunks(8) {
++                let mut line = format!("m2v-draws recording={} pass={i} ns={ns}", self.recording);
++                for (label, count) in draws {
++                    let _ = write!(line, " {label}*{count}");
++                }
++                let _ = writeln!(std::io::stderr().lock(), "{line}");
++            }
++        }
+         // SAFETY: only this recording used the pool. It has retired, or was never submitted.
+         unsafe { core.device.destroy_query_pool(self.pool, None) };
+     }
+@@ -229,10 +263,12 @@ fn completed_passes_do_not_need_calibration() {
+             Span {
+                 label: "R".into(),
+                 interrupts: 1,
++                ..Span::default()
+             },
+             Span {
+                 label: "C".into(),
+                 interrupts: 0,
++                ..Span::default()
+             },
+         ],
+         open: false,
+@@ -314,6 +350,7 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+             spans: vec![Span {
+                 label: "R".into(),
+                 interrupts: 0,
++                ..Span::default()
+             }],
+             open: true,
+             truncated: false,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 8ea6e7d..d1a2899 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -192,6 +192,17 @@ impl RenderPipelineState {
+     }
+ }
+ 
++impl RenderInner {
++    /// The fragment function's name, where the state keeps its descriptor and has one of a
++    /// library.
++    pub(crate) fn fragment_name(&self) -> Option<&str> {
++        match self.descriptor.as_ref()?.fragment.as_ref()? {
++            StageSource::Function(function) => Some(function.function.info().name),
++            StageSource::Compiled(_) => None,
++        }
++    }
++}
++
+ pub(crate) struct RenderInner {
+     /// What the state's content compiles to, shared with every state of that content.
+     pub(crate) compiled: Arc<RenderCompiled>,
+@@ -668,7 +679,7 @@ pub(crate) struct RenderCompiled {
+     notes: Vec<PrecisionNote>,
+     large_compile: bool,
+     /// The translator's content digest of the pipeline (`RenderPipeline::content_digest`).
+-    digest: Hash256,
++    pub(crate) digest: Hash256,
+     /// Metal's `allocatedSize` of the content: the bytes of its stages' translated SPIR-V,
+     /// summed, taken from the translation (no module is kept for it).
+     allocated_size: u64,
+@@ -684,7 +695,7 @@ pub(crate) struct RenderCompiled {
+     /// measured place in Metal's record.
+     imageblock_sample: Option<u32>,
+     /// The descriptor's `rasterSampleCount`.
+-    samples: u32,
++    pub(crate) samples: u32,
+     /// The descriptor's `supportIndirectCommandBuffers`.
+     indirect: bool,
+     /// A mesh render pipeline state's threadgroups; `None` for a vertex function's content.
+@@ -3907,6 +3918,10 @@ impl RenderCompiled {
+                 core.feedback_loop
+                     .then_some(vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT),
+             )
++            .chain(
++                (core.shading_rates.is_some())
++                    .then_some(vk::DynamicState::FRAGMENT_SHADING_RATE_KHR),
++            )
+             .chain(
+                 raster
+                     .positions
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 39cacf8..365b5eb 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5644,6 +5644,18 @@ impl RenderCommandEncoder {
+                 if discards {
+                     core.device.cmd_set_rasterizer_discard_enable(command, true);
+                 }
++                if let (Some(rates), Some(state)) = (&core.shading_rates, &self.pipeline) {
++                    let compiled = &state.inner.compiled;
++                    let name = state.inner.fragment_name();
++                    rates.set(command, rates.rate(name, &compiled.digest, compiled.samples));
++                }
++            }
++            if let (Some(trace), Some(state)) = (
++                (self.building.as_deref_mut()).and_then(|building| building.pass_trace()),
++                &self.pipeline,
++            ) {
++                let name = state.inner.fragment_name();
++                trace.draw(name, &state.inner.compiled.digest);
+             }
+             // The attachment feedback loop's enable, where the device has the loop: the colour
+             // aspect for a draw that reads an attachment through it, none for any other, recorded
+diff --git a/crates/metal2vulkan-runtime/src/shading_rate.rs b/crates/metal2vulkan-runtime/src/shading_rate.rs
+new file mode 100644
+index 0000000..0d19499
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/shading_rate.rs
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Coarse shading of chosen fragment functions (`VK_KHR_fragment_shading_rate`, its pipeline rate).
++//! A fragment function named here runs once for each block of pixels, and its result fills the
++//! block; coverage stays per pixel, so the edges of what it draws keep their full resolution.
++//! Metal has no counterpart for a pipeline, so nothing is coarse unless the consumer names it.
++//!
++//! `M2V_COARSE_SHADING` holds the rules: `name=WxH` or `#digest=WxH`, separated by commas or white
++//! space, a name being the fragment function's and a digest the first hexadecimal digits of the
++//! content's. `M2V_COARSE_SHADING_FILE` names a file of the same rules, read again as it changes,
++//! to compare rates in a running process. With neither set the extension is not enabled.
++use ash::vk;
++use std::sync::Mutex;
++use std::time::{Duration, Instant, SystemTime};
++
++/// How often the rules' file is looked at.
++const LOOK: Duration = Duration::from_millis(500);
++
++/// The sample counts every rate below holds for (`vkGetPhysicalDeviceFragmentShadingRatesKHR`).
++const MOST_SAMPLES: u32 = 4;
++
++/// A block's width and height in pixels.
++pub(crate) type Rate = (u32, u32);
++
++const FULL: Rate = (1, 1);
++
++#[derive(Clone, Debug, PartialEq)]
++struct Rule {
++    key: String,
++    rate: Rate,
++}
++
++/// The rules of `text`; one that is not a rule is left out.
++fn rules(text: &str) -> Vec<Rule> {
++    text.split(|c: char| c == ',' || c.is_whitespace())
++        .filter_map(|rule| {
++            let (key, rate) = rule.rsplit_once('=')?;
++            let rate = match rate {
++                "1x1" => (1, 1),
++                "1x2" => (1, 2),
++                "2x1" => (2, 1),
++                "2x2" => (2, 2),
++                _ => return None,
++            };
++            (!key.is_empty()).then(|| Rule {
++                key: key.into(),
++                rate,
++            })
++        })
++        .collect()
++}
++
++fn rate_of(rules: &[Rule], name: Option<&str>, digest: &[u8]) -> Rate {
++    let named = |rule: &&Rule| match rule.key.strip_prefix('#') {
++        Some(prefix) => prefix.len() >= 6 && hex(digest).starts_with(prefix),
++        None => Some(rule.key.as_str()) == name,
++    };
++    rules.iter().find(named).map_or(FULL, |rule| rule.rate)
++}
++
++pub(crate) fn hex(digest: &[u8]) -> String {
++    digest.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++struct Live {
++    path: std::path::PathBuf,
++    looked: Instant,
++    changed: Option<SystemTime>,
++    rules: Vec<Rule>,
++}
++
++impl Live {
++    fn look(&mut self) {
++        if self.looked.elapsed() < LOOK {
++            return;
++        }
++        self.looked = Instant::now();
++        let changed = (std::fs::metadata(&self.path).and_then(|m| m.modified())).ok();
++        if changed != self.changed {
++            self.changed = changed;
++            self.rules = rules(&std::fs::read_to_string(&self.path).unwrap_or_default());
++            eprintln!("metal2vulkan: coarse shading: {:?}", self.rules);
++        }
++    }
++}
++
++/// Whether the environment asks for coarse shading.
++pub(crate) fn asked() -> bool {
++    ["M2V_COARSE_SHADING", "M2V_COARSE_SHADING_FILE"]
++        .iter()
++        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
++}
++
++/// The device's rate command and its rules.
++pub(crate) struct ShadingRates {
++    commands: ash::khr::fragment_shading_rate::Device,
++    fixed: Vec<Rule>,
++    live: Option<Mutex<Live>>,
++}
++
++impl ShadingRates {
++    /// For a device made with the extension and its pipeline rate feature.
++    pub(crate) fn new(instance: &ash::Instance, device: &ash::Device) -> Self {
++        let live = std::env::var_os("M2V_COARSE_SHADING_FILE")
++            .filter(|path| !path.is_empty())
++            .map(|path| {
++                Mutex::new(Live {
++                    path: path.into(),
++                    looked: Instant::now()
++                        .checked_sub(LOOK)
++                        .unwrap_or_else(Instant::now),
++                    changed: None,
++                    rules: Vec::new(),
++                })
++            });
++        ShadingRates {
++            commands: ash::khr::fragment_shading_rate::Device::new(instance, device),
++            fixed: rules(&std::env::var("M2V_COARSE_SHADING").unwrap_or_default()),
++            live,
++        }
++    }
++
++    /// The rate of a content's draws: the file's rule for it before the environment's.
++    pub(crate) fn rate(&self, name: Option<&str>, digest: &[u8], samples: u32) -> Rate {
++        if samples > MOST_SAMPLES {
++            return FULL;
++        }
++        if let Some(live) = &self.live {
++            let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
++            live.look();
++            let rate = rate_of(&live.rules, name, digest);
++            if rate != FULL {
++                return rate;
++            }
++        }
++        rate_of(&self.fixed, name, digest)
++    }
++
++    /// Records `rate` for the draws after it.
++    ///
++    /// # Safety
++    /// `command` is recording, of the device `self` was made with.
++    pub(crate) unsafe fn set(&self, command: vk::CommandBuffer, (width, height): Rate) {
++        let size = vk::Extent2D { width, height };
++        let keep = [vk::FragmentShadingRateCombinerOpKHR::KEEP; 2];
++        // SAFETY: the caller's; the extension and the pipeline rate are enabled.
++        unsafe { (self.commands.fp().cmd_set_fragment_shading_rate_khr)(command, &size, &keep) };
++    }
++}
++
++#[test]
++fn rules_take_names_and_digests() {
++    let made = rules("glass=2x2, #a1b2c3=2x1\nbad=8x8 =2x2 nothing");
++    assert_eq!(made.len(), 2);
++    assert_eq!(rate_of(&made, Some("glass"), &[0; 32]), (2, 2));
++    assert_eq!(rate_of(&made, Some("text"), &[0xa1, 0xb2, 0xc3, 0]), (2, 1));
++    assert_eq!(rate_of(&made, Some("text"), &[0; 32]), FULL);
++    assert_eq!(rate_of(&made, None, &[0; 32]), FULL);
++}

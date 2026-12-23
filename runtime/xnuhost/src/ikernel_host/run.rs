@@ -219,6 +219,48 @@ fn gpu_cache_env(env: &mut Vec<String>, data: &str, usable: impl Fn(&str) -> boo
     }
 }
 
+/// The fragment functions the S23 Ultra shades by 2x2 blocks: iOS's two Liquid Glass backgrounds, and the wide blends
+/// and blurs behind them by the digest of their content (QuartzCore draws those through one shared function). Text and
+/// icons keep every pixel. `attachment_clear_frag_lph` and `edr_scale_lph` stay out: with them a seam showed across
+/// the glass (iOS 27.3 24C69, SM-S918B, 2026-12-22). Another iOS build has other digests and shades those in full.
+const S23_ULTRA_COARSE_SHADING: &str = "glass_background_sdf_cr_lph=2x2,glass_background_cr_lph=2x2,#c732eedd=2x2,\
+#de533b93=2x2,#25ad93f8=2x2,#856b84db=2x2,#ebe12448=2x2,#4c445288=2x2,#b847672c=2x2,#f9525109=2x2";
+
+/// `ikernel-coarse-shading` on the S23 Ultra. `base` is the environment before the defaults: what it names wins.
+fn coarse_shading_env(env: &mut Vec<String>, base: &[String]) {
+    let given = |key: &str| base.iter().any(|e| e.starts_with(key));
+    if !given("TU_DEBUG=") {
+        set_env_var(env, "TU_DEBUG", &format!("{DEFAULT_TURNIP_TU_DEBUG},rast_order"));
+    }
+    if !given("M2V_COARSE_SHADING=") {
+        set_env_var(env, "M2V_COARSE_SHADING", S23_ULTRA_COARSE_SHADING);
+    }
+    logi!("ikernel: gpu: glass shaded by 2x2 blocks (ikernel-coarse-shading=0 turns it off)");
+}
+
+/// One command buffer in this many has its passes timed (`m2v-passes` lines).
+const LIVE_DEBUG_TRACE_STEP: &str = "11";
+
+/// `ikernel-gpu-live-debug`: Turnip watches this file and takes its TU_DEBUG words between submissions. Each session
+/// starts with it empty.
+fn gpu_live_debug_env(env: &mut Vec<String>, data: &str) {
+    let path = format!("{}/turnip.debug", data.trim_end_matches('/'));
+    match std::fs::write(&path, "") {
+        Ok(()) => {
+            logi!("ikernel: gpu live debug: Turnip follows {path}");
+            set_env_var(env, "TU_DEBUG_FILE", &path);
+            set_env_var(env, "M2V_TRACE_PASSES", LIVE_DEBUG_TRACE_STEP);
+        }
+        Err(e) => loge!("ikernel: gpu live debug: cannot make {path}: {e}"),
+    }
+    // Fragment functions to shade by blocks of pixels, one `name=2x2` a line, read again as the file changes.
+    let rates = format!("{}/coarse-shading.txt", data.trim_end_matches('/'));
+    match std::fs::write(&rates, "") {
+        Ok(()) => set_env_var(env, "M2V_COARSE_SHADING_FILE", &rates),
+        Err(e) => loge!("ikernel: gpu live debug: cannot make {rates}: {e}"),
+    }
+}
+
 /// Child environment for `ikernel-gpuhost`:
 /// - prepends `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present) to `LD_LIBRARY_PATH` so
 ///   `libreims_vgpu.so` resolves to the staged patched library before any system path;
@@ -561,6 +603,7 @@ pub fn main(config: &Config) -> i32 {
         torch_socket: if is_macos { String::new() } else { s.torch_socket() },
         torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
+        s23_ultra: model.starts_with("SM-S918"),
         s25_ultra,
         touch_wake: super::touch::WakePolicy::for_host(
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
@@ -736,11 +779,18 @@ fn run_children(
         if config.require_metal {
             set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
         }
-        if bridge.is_s24_ultra() && gpu_driver.is_some() {
+        if (bridge.is_s24_ultra() || bridge.is_s23_ultra()) && gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
         }
+        if bridge.is_s23_ultra() && s.coarse_shading && gpu_driver.is_some() {
+            coarse_shading_env(&mut gpu_env, &env);
+        }
+        if s.gpu_live_debug && gpu_driver.is_some() {
+            gpu_live_debug_env(&mut gpu_env, &config.data);
+        }
         queue_display_env(&mut gpu_env, s);
-        if bridge.is_s24_ultra()
+        // The S23 Ultra takes UBWC scanout only when asked: no session has shown it there yet.
+        if (bridge.is_s24_ultra() || (bridge.is_s23_ultra() && s.was_set("ikernel-scanout-ubwc")))
             && gpu_driver.is_some()
             && s.scanout_ubwc
             && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC="))
@@ -851,6 +901,20 @@ mod tests {
         facts.soc_model = "SM8650".into();
         assert!(!s25_pdn_allowed(profile, &facts, true, false));
         assert!(!s25_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+    }
+
+    #[test]
+    fn coarse_shading_keeps_what_the_environment_names() {
+        let mut env = vec!["TU_DEBUG=nocb".to_owned()];
+        coarse_shading_env(&mut env, &[]);
+        assert!(env.contains(&"TU_DEBUG=nocb,rast_order".to_owned()));
+        assert!(env.contains(&format!("M2V_COARSE_SHADING={S23_ULTRA_COARSE_SHADING}")));
+        assert!(!S23_ULTRA_COARSE_SHADING.contains(char::is_whitespace));
+
+        let base = vec!["TU_DEBUG=sysmem".to_owned(), "M2V_COARSE_SHADING=".to_owned()];
+        let mut env = base.clone();
+        coarse_shading_env(&mut env, &base);
+        assert_eq!(env, base);
     }
 
     #[test]
