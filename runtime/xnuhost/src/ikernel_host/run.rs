@@ -715,12 +715,9 @@ fn wire_panel_color_with(panel: &super::panel::Panel, apply: impl Fn(Option<[f32
 fn ikernel_compat_flags(config: &Config, sapd: bool, has_activation_shim: bool) -> (bool, bool, bool, bool, bool) {
     let compat_on = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-appleid-compat");
     let fairplay_on = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-fairplay");
-    let store_dl_on = config
-        .boot_args
-        .split_whitespace()
-        .filter_map(|tok| tok.strip_prefix("oneios-store-download="))
-        .next_back()
-        == Some("1");
+    let store_dl_on =
+        config.boot_args.split_whitespace().filter_map(|tok| tok.strip_prefix("oneios-store-download=")).next_back()
+            == Some("1");
     let activation_ready = sapd && compat_on && has_activation_shim;
     let (prod_fuses, warn_missing_activation) = match config.identity_production_fuses {
         crate::config::ProductionFusesMode::Off => (false, false),

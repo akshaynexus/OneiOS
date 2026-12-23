@@ -202,16 +202,8 @@ fn build_device_state(platform_id: Option<&PlatformIdentity>, model: &[u8]) -> D
     let mut st = DeviceState::default();
     if let Some(id) = platform_id.filter(|i| !i.serial.is_empty() && !i.uuid.is_empty()) {
         let ecid_le = id.ecid.to_le_bytes();
-        st.root = sha256_bytes(&[
-            b"OneiOSFairPlayDeviceRoot",
-            &id.serial,
-            &[0],
-            &id.uuid,
-            &[0],
-            &id.mlb,
-            &[0],
-            &ecid_le,
-        ]);
+        st.root =
+            sha256_bytes(&[b"OneiOSFairPlayDeviceRoot", &id.serial, &[0], &id.uuid, &[0], &id.mlb, &[0], &ecid_le]);
         st.store_keyed = true;
     }
     st.identity_key = derive_key(&st.root, 0, b"device").expect("static label fits");
@@ -308,7 +300,13 @@ fn fill_hwinfo_kind(dev: &DeviceState, kind: u32) -> ([u8; HWINFO_SIZE], u64) {
         5 => IDENTITY_SIZE as u64,
         6 => SCOPED_SIZE as u64,
         7 => (1 << 0) | (1 << 1),
-        8 => if dev.self_tested { 3 } else { 0 },
+        8 => {
+            if dev.self_tested {
+                3
+            } else {
+                0
+            }
+        }
         9 => u64::from(st.opens.load(Ordering::Relaxed)),
         10 => u64::from(st.calls.load(Ordering::Relaxed)),
         11 => u64::from(st.identity.load(Ordering::Relaxed)),
@@ -393,7 +391,10 @@ fn self_test(dev: &DeviceState) -> bool {
         let magic = u32::from_le_bytes(hw[0..4].try_into().unwrap());
         let echoed = u32::from_le_bytes(hw[4..8].try_into().unwrap());
         let reserved = u32::from_le_bytes(hw[20..24].try_into().unwrap());
-        if magic != HWINFO_MAGIC || echoed != kind || reserved != 0 || (kind == 1 && val != u64::from(ONEIOS_DEVICE_TYPE))
+        if magic != HWINFO_MAGIC
+            || echoed != kind
+            || reserved != 0
+            || (kind == 1 && val != u64::from(ONEIOS_DEVICE_TYPE))
         {
             return false;
         }
@@ -456,11 +457,7 @@ pub(super) fn publish(nodes: &mut Vec<Node>, platform_id: Option<&PlatformIdenti
 
     let root_kind = if store_keyed { c"device-identity root" } else { c"constant fallback root" };
     let model_ptr = if model_c[0] != 0 { model_c.as_ptr().cast::<c_char>() } else { c"unknown".as_ptr() };
-    logf!(
-        "ikernel: oneios-fairplay: FairPlayIOKit started in software (%s, model=%s)",
-        root_kind.as_ptr(),
-        model_ptr
-    );
+    logf!("ikernel: oneios-fairplay: FairPlayIOKit started in software (%s, model=%s)", root_kind.as_ptr(), model_ptr);
 }
 
 pub(super) fn open(type_: u32) -> Result<(), i32> {
@@ -496,11 +493,8 @@ fn log_call(selector: u32, in_len: usize, out_cap: usize, result: i32) {
     st.calls.fetch_add(1, Ordering::Relaxed);
     let name = selector_name(selector);
     let who = program_name();
-    let suffix = if result == kIOReturnUnsupported {
-        c" (not answered by this service)".as_ptr()
-    } else {
-        c"".as_ptr()
-    };
+    let suffix =
+        if result == kIOReturnUnsupported { c" (not answered by this service)".as_ptr() } else { c"".as_ptr() };
     if (selector as usize) >= MAX_LOW_SELECTOR {
         let n = st.high_logged.fetch_add(1, Ordering::Relaxed);
         if n < MAX_HIGH_LOGS {
@@ -874,7 +868,10 @@ mod tests {
         let mut drm_frame = vec![0xffu8; 552];
         drm_frame[0] = 9; // non-OneiOS multiplexed opcode
         let mut drm_out = ReplySpec::default();
-        assert_eq!(respond(&build_method_req(SEL_SCOPED_SIGN, &drm_frame, 552), &mut drm_out), Err(kIOReturnUnsupported));
+        assert_eq!(
+            respond(&build_method_req(SEL_SCOPED_SIGN, &drm_frame, 552), &mut drm_out),
+            Err(kIOReturnUnsupported)
+        );
 
         // Selector 23 (OHW1) and Selector 26 (device type + model prefix).
         let mut hw_out = ReplySpec::default();

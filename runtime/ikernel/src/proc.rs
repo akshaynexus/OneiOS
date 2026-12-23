@@ -873,10 +873,7 @@ fn wants_store_download_env(path: &[u8], sapd_on: bool, compat_on: bool, downloa
     if !sapd_on || !compat_on || !download_on || !is_system_guest_binary(path) {
         return false;
     }
-    matches!(
-        program_base(path),
-        b"accountsd" | b"appstored" | b"itunesstored" | b"amsaccountsd" | b"AppStore"
-    )
+    matches!(program_base(path), b"accountsd" | b"appstored" | b"itunesstored" | b"amsaccountsd" | b"AppStore")
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1202,10 +1199,8 @@ pub fn init_first(pid: i32) {
         pid == 1 && std::env::var("ONEIOS_IKERNEL_APPLEID_COMPAT").map(|v| v != "0").unwrap_or(true),
         Ordering::Relaxed,
     );
-    STORE_DOWNLOAD.store(
-        pid == 1 && std::env::var("ONEIOS_IKERNEL_STORE_DOWNLOAD").as_deref() == Ok("1"),
-        Ordering::Relaxed,
-    );
+    STORE_DOWNLOAD
+        .store(pid == 1 && std::env::var("ONEIOS_IKERNEL_STORE_DOWNLOAD").as_deref() == Ok("1"), Ordering::Relaxed);
     crate::bsd_fs::revision::init();
     let t = shm::make::<Table>(1);
     g.store(t, Ordering::Relaxed);
@@ -6270,10 +6265,7 @@ pub(crate) mod tests {
         }
 
         // AuthKit and CoreADI get only liboneios-appleid.dylib and never ONEIOS_STORE_DOWNLOAD=1.
-        for path in [
-            b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(),
-            b"/usr/libexec/adid",
-        ] {
+        for path in [b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(), b"/usr/libexec/adid"] {
             assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 1);
             assert_eq!(slots[0], kAppleIdDylibPath.to_bytes());
             assert!(!wants_store_download_env(path, true, true, true));
@@ -6288,10 +6280,7 @@ pub(crate) mod tests {
         assert_eq!(slots[0], kFairPlayDylibPath.to_bytes());
 
         // compat_on=false keeps catalog-only Mescal and drops Apple ID / activation / location shims.
-        assert_eq!(
-            classify_service_dylibs(b"/Applications/AppStore.app/AppStore", true, false, all, &mut slots),
-            1
-        );
+        assert_eq!(classify_service_dylibs(b"/Applications/AppStore.app/AppStore", true, false, all, &mut slots), 1);
         assert_eq!(slots[0], kMescalDylibPath.to_bytes());
         assert_eq!(classify_service_dylibs(b"/usr/libexec/mobileactivationd", true, false, all, &mut slots), 0);
 

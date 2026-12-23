@@ -270,8 +270,7 @@ fn prepare_with_compat(
         }
     }
     for (rel, data) in payload {
-        let mode =
-            if rel == SAPD_DAEMON || rel == ONEIOS_IPA_BIN || rel.starts_with("lib/") { 0o755 } else { 0o644 };
+        let mode = if rel == SAPD_DAEMON || rel == ONEIOS_IPA_BIN || rel.starts_with("lib/") { 0o755 } else { 0o644 };
         install(out, &format!("payload/{rel}"), &data, mode)?;
     }
     install(out, "launchd.plist", &cache, 0o644)?;
@@ -536,7 +535,10 @@ mod tests {
         fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), &files[4].2).unwrap();
 
         let out = dir.join("out");
-        assert_eq!(prepare_with_compat(&dir, &dir, &out, Some(&kit_dir), &[ASSET], true).unwrap(), "ready (staged kit)");
+        assert_eq!(
+            prepare_with_compat(&dir, &dir, &out, Some(&kit_dir), &[ASSET], true).unwrap(),
+            "ready (staged kit)"
+        );
         assert!(out.join("payload/lib/liboneios-appleid.dylib").is_file());
         assert!(out.join("payload/lib/liboneios-activation.dylib").is_file());
         assert!(out.join("payload/lib/liboneios-location.dylib").is_file());
