@@ -62,9 +62,10 @@ pub(super) struct Payload {
     nativemetal: bool,
 }
 
-/// Discover an optional verified UniXNU/NativeMetal bundle in the staged runtime matching `os_build`
-/// (rejecting legacy `metal2vulkan` bundles so Reims and NativeMetal are never conflated).
-fn discover_nativemetal_bundle(runtime: &Path, os_build: &str) -> Result<Option<PathBuf>> {
+/// Locate the mandatory verified UniXNU/NativeMetal bundle in the staged runtime matching `os_build`
+/// (rejecting missing bundles or legacy `metal2vulkan` bundles so Reims and NativeMetal are both
+/// always staged and never conflated).
+fn require_nativemetal_bundle(runtime: &Path, os_build: &str) -> Result<PathBuf> {
     let guest_root = runtime.join("lib/guest");
     let candidates = [
         (
@@ -100,10 +101,12 @@ fn discover_nativemetal_bundle(runtime: &Path, os_build: &str) -> Result<Option<
         let is_unixnu =
             sources.is_some_and(|m| m.contains_key("UniXNU-NativeMetal") && !m.contains_key("metal2vulkan"));
         if is_unixnu {
-            return Ok(Some(bundle));
+            return Ok(bundle);
         }
     }
-    Ok(None)
+    anyhow::bail!(
+        "UniXNU/NativeMetal bundle for {os_build} is missing or invalid in runtime. Update the OneiOS runtime"
+    )
 }
 
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
@@ -142,20 +145,18 @@ impl Payload {
             let mode = if name == "reims-graphics" { 0o755 } else { 0o644 };
             files.push((bundle.join(name), format!("System/Library/Extensions/reims-graphics.bundle/{name}"), mode));
         }
-        let nm_bundle = discover_nativemetal_bundle(&runtime, os_build)?;
-        let nativemetal = nm_bundle.is_some();
-        if let Some(nm) = nm_bundle {
-            files.push((
-                nm.join("Info.plist"),
-                "System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist".to_owned(),
-                0o644,
-            ));
-            files.push((
-                nm.join("NativeAdrenoMetal"),
-                "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal".to_owned(),
-                0o755,
-            ));
-        }
+        let nm = require_nativemetal_bundle(&runtime, os_build)?;
+        let nativemetal = true;
+        files.push((
+            nm.join("Info.plist"),
+            "System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist".to_owned(),
+            0o644,
+        ));
+        files.push((
+            nm.join("NativeAdrenoMetal"),
+            "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal".to_owned(),
+            0o755,
+        ));
         let sums = stage.join("runtime.sha256");
         regular(&sums)?;
         let mut stamp = oneios_common::sha256_file(sums)?.1;
@@ -680,6 +681,20 @@ mod tests {
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
             member(stage, &format!("runtime/lib/guest/reims-graphics.bundle/{name}"), b"guest");
         }
+        for (dir, build) in [("runtime/lib/guest", "24B156"), ("runtime/lib/guest/24C69", "24C69")] {
+            member(stage, &format!("{dir}/NativeAdrenoMetal.bundle/Info.plist"), b"plist");
+            member(stage, &format!("{dir}/NativeAdrenoMetal.bundle/NativeAdrenoMetal"), b"macho");
+            member(
+                stage,
+                &format!("{dir}/NativeAdrenoMetal.bundle/oneios-target"),
+                format!("iPhone18,2 {build}\n").as_bytes(),
+            );
+            member(
+                stage,
+                &format!("{dir}/NativeAdrenoMetal.build.json"),
+                br#"{"sources":{"UniXNU-NativeMetal":"24d15979","mesa-unixnu":"85fda3b3"}}"#,
+            );
+        }
         fs::write(stage.join("runtime.sha256"), b"test").unwrap();
         guest
     }
@@ -716,6 +731,14 @@ mod tests {
         for build in ["24B156", "24C69"] {
             let payload = Payload::load(&stage, "", "SM-S928B", build).unwrap();
             assert!(payload.stamp.contains(":cam3"));
+            assert!(payload.nativemetal && payload.stamp.contains(":nm"));
+            member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+            fs::set_permissions(
+                root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+                Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            member(&root, NATIVEMETAL_PUBLISH, b"1\n");
             member(&root, STAMP, payload.stamp.replace(":cam3", ":cam2").as_bytes());
             assert!(!payload.current(&root).unwrap());
             member(&root, STAMP, payload.stamp.as_bytes());
@@ -761,6 +784,13 @@ mod tests {
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
         member(&root, STAMP, supported.stamp.as_bytes());
+        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+        fs::set_permissions(
+            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+            Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
         assert!(!supported.current(&root).unwrap());
         member(&root, camera_zoom_rel, b"camera zoom shim");
         fs::set_permissions(root.join(camera_zoom_rel), Permissions::from_mode(0o755)).unwrap();
@@ -773,33 +803,11 @@ mod tests {
     }
 
     #[test]
-    fn nativemetal_bundle_is_staged_only_when_verified_unixnu_and_matching_build() {
+    fn nativemetal_bundle_is_mandatory_and_must_be_verified_unixnu_matching_build() {
         let (stage, _guard) = super::super::tests::fixture();
         legacy_kit(&stage);
 
-        // Without NativeAdrenoMetal.bundle, Payload still loads cleanly for default Reims.
-        let reims_only = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
-        assert!(!reims_only.nativemetal);
-        assert!(!reims_only.stamp.contains(":nm"));
-
-        // Legacy metal2vulkan NativeAdrenoMetal.bundle is ignored (never installed as NativeMetal).
-        member(&stage, "runtime/lib/guest/NativeAdrenoMetal.bundle/Info.plist", b"plist");
-        member(&stage, "runtime/lib/guest/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
-        member(&stage, "runtime/lib/guest/NativeAdrenoMetal.bundle/oneios-target", b"iPhone18,2 24B156\n");
-        member(
-            &stage,
-            "runtime/lib/guest/NativeAdrenoMetal.build.json",
-            br#"{"sources":{"metal2vulkan":"abc","NativeMetal":"def"}}"#,
-        );
-        let legacy_m2v = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
-        assert!(!legacy_m2v.nativemetal);
-
-        // Verified UniXNU-NativeMetal bundle for 24B156 is picked up for 24B156 and skipped for 24C69.
-        member(
-            &stage,
-            "runtime/lib/guest/NativeAdrenoMetal.build.json",
-            br#"{"sources":{"UniXNU-NativeMetal":"24d15979","mesa-unixnu":"85fda3b3"}}"#,
-        );
+        // Verified UniXNU-NativeMetal bundle for 24B156 is staged alongside reims-graphics.bundle.
         let matched = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         assert!(matched.nativemetal);
         assert!(matched.stamp.contains(":nm"));
@@ -808,8 +816,21 @@ mod tests {
             .iter()
             .any(|(_, rel, mode)| rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
                 && *mode == 0o755));
-        let wrong_build = Payload::load(&stage, "", "SM-S928B", "24C69").unwrap();
-        assert!(!wrong_build.nativemetal);
+
+        // Missing build target is refused.
+        assert!(Payload::load(&stage, "", "SM-S928B", "24A446").is_err());
+
+        // Legacy metal2vulkan NativeAdrenoMetal.bundle is refused (never installed as NativeMetal).
+        member(
+            &stage,
+            "runtime/lib/guest/NativeAdrenoMetal.build.json",
+            br#"{"sources":{"metal2vulkan":"abc","NativeMetal":"def"}}"#,
+        );
+        assert!(Payload::load(&stage, "", "SM-S928B", "24B156").is_err());
+
+        // Missing NativeAdrenoMetal.bundle altogether is refused.
+        fs::remove_dir_all(stage.join("runtime/lib/guest/NativeAdrenoMetal.bundle")).unwrap();
+        assert!(Payload::load(&stage, "", "SM-S928B", "24B156").is_err());
     }
 
     #[test]
@@ -878,6 +899,13 @@ mod tests {
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
         member(&root, STAMP, payload.stamp.as_bytes());
+        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+        fs::set_permissions(
+            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+            Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
         assert!(legacy.current(&root).unwrap());
         assert!(!payload.current(&root).unwrap());
         for (rel, mode) in pack::IKERNEL_APP_FILES {

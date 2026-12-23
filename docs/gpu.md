@@ -38,16 +38,18 @@ release with this default).
 
 **Native iKernel opt-in `UniXNU/NativeMetal` (`ikernel-gpu-engine=nativemetal`).**
 Native iKernel keeps Metal2Vulkan + Reims (`reims-graphics.bundle` + `ikernel-gpuhost`) as the main
-default (`ikernel-gpu-engine=reims`). On supported Adreno 740/750 GPUs (SM8550/SM8650), setting
-`ikernel-gpu-engine=nativemetal` (exposed in OneOS -> Switches -> iKernel) opts into
-[UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) directly inside `ikernel`: `xnuhost` probes
+default (`ikernel-gpu-engine=reims`), while every `--with-ikernel` build, runtime package, release, and
+`prepare-v54` run mandatorily includes a verified [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)
+bundle alongside `reims-graphics.bundle` so users can switch freely between engines without rebuilding.
+On supported Adreno 740/750 GPUs (SM8550/SM8650), setting `ikernel-gpu-engine=nativemetal` (exposed in
+OneOS -> Switches -> iKernel GPU engine) opts into `UniXNU/NativeMetal` directly inside `ikernel`: `xnuhost` probes
 `/dev/kgsl-3d0` `KGSL_PROP_DEVICE_INFO` and verifies that the guest bundle is staged in `ikernel-root`,
 then starts `ikernel --gpu-engine nativemetal` without `ikernel-gpuhost`. `ikernel` publishes
 `AGXAccelerator` (`MetalPluginName = NativeAdrenoMetal`, `MetalPluginClassName = NativeAdrenoMetalDevice`)
 and serves `NativeAdrenoABI` v2 (open type `0x4147`, tunnel magic `0x4E544E4C`) directly over
 `/dev/kgsl-3d0` with 32 GiB VBO headroom probing and zero-copy `/dev/udmabuf` IOSurface imports
-(parallel CPU shadow sync fallback for non-IOSurface buffers). Unsupported GPUs/models or missing
-bundles fall back automatically to `reims`. Proof lines on a phone boot:
+(parallel CPU shadow sync fallback for non-IOSurface buffers). Unsupported GPUs/models fall back
+automatically to `reims`. Proof lines on a phone boot:
 `ikernel: gpu engine: nativemetal (Adreno 740|750, chip_id=0x...)` and
 `ikernel: gpu engine nativemetal ready (...)`, or
 `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims`.
