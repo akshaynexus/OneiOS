@@ -769,6 +769,24 @@ and that another writer has not replaced. The guest shares a single
 mapping and ignores a late deletion of the preceding address. Data-off,
 radio-off and line changes retire stale guest state.
 
+**A call that the network ends**
+
+The worker used to wait on a live call until iOS or the user changed something. It
+never saw the network end the call (lost coverage, a move between cells, an operator
+timeout), so mobile data stayed dead with a stale address. Turning data off and on
+then made it worse. The modem refuses to stop a call that is already gone, and the
+worker took that refusal as a mux still in use for the rest of the session.
+
+The worker now reads the WDS packet service indications (`0x22`) on its own client
+every 5 s, a local socket read, and asks the modem once a minute in case one was
+missed. The modem's answer decides, not the indication. A dropped call is released
+without StopNetwork. A changed address on a live call stops the call and sets the link
+up again. A refused StopNetwork blocks the mux only while the modem still reports a call.
+
+A call that lasted a minute is replaced after 2 s. Other failures retry after 60 s
+twice, then after 120, 240, 480 and at most 600 s. The former limit of three attempts left a
+session that started without coverage offline until data was toggled.
+
 **Validation**
 
 The contributor [reported Safari and DNS traffic on the earlier S25 Ultra build](https://github.com/akshaynexus/OneiOS/pull/334)

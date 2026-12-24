@@ -14,7 +14,17 @@
 #include <string.h>
 #include <time.h>
 
-enum { PDN_MUX_ID = QMUX_DATA_MUX_BASE + 1, APN_SIZE = 101, ATTEMPTS = 3 };
+enum { PDN_MUX_ID = QMUX_DATA_MUX_BASE + 1, APN_SIZE = 101 };
+
+// Seconds. The tests shorten these.
+#ifndef PDN_CHECK_SECONDS
+#define PDN_CHECK_SECONDS 5      // read queued indications from the local socket: no modem traffic
+#define PDN_QUERY_CHECKS 12      // ask the modem on every Nth check, in case an indication was missed
+#define PDN_RECONNECT_SECONDS 2  // after the network dropped a call that had lasted
+#define PDN_STABLE_SECONDS 60    // a call that lasted this long starts the retries over
+#define PDN_RETRY_SECONDS 60
+#define PDN_RETRY_MAX_SECONDS 600
+#endif
 struct attach {
     int sub;
     bool sole;
@@ -97,9 +107,54 @@ static bool usable_ip(const qmi_wds_settings *s) {
     return s->have_ipv4 && inet_pton(AF_INET, s->ipv4, &ip) == 1 && ip.s_addr && ip.s_addr != INADDR_NONE;
 }
 
+// Two retries at the first interval, then doubling. Never give up for the rest
+// of the session: a call can fail only because there is no coverage right now.
+static int retry_delay(unsigned attempt) {
+    int delay = PDN_RETRY_SECONDS;
+    for (unsigned i = 3; i < attempt && delay < PDN_RETRY_MAX_SECONDS; ++i) delay *= 2;
+    return delay < PDN_RETRY_MAX_SECONDS ? delay : PDN_RETRY_MAX_SECONDS;
+}
+
+static int64_t seconds_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec;
+}
+
+static void on_status(void *ctx, unsigned service, const qmi_msg *m) {
+    qmi_wds_status_ind s;
+    (void)service;
+    // Only a hint. The modem's own answer decides below.
+    if (!qmi_wds_decode_status_ind(m, &s) && (s.status == 1 || s.reconfiguration)) *(bool *)ctx = true;
+}
+
+enum call_end { CALL_CANCELLED, CALL_DROPPED, CALL_MOVED };
+
+// Wait on a live call. The network can end it (lost coverage, a move between
+// cells, an operator timeout) or give it another address, and nobody else tells
+// this worker. CALL_DROPPED: the modem says there is no call left to stop.
+static enum call_end watch_call(br_pdn *p, uint64_t epoch, qmi_client *c, bool *hint, const char *ip) {
+    for (unsigned check = 1;; ++check) {
+        if (cancelled(p, epoch, PDN_CHECK_SECONDS)) return CALL_CANCELLED;
+        while (qmi_client_pump(c, 0) > 0) {}
+        if (!*hint && check % PDN_QUERY_CHECKS) continue;
+        uint16_t err = 0;
+        int status = 0;
+        // No answer proves nothing. Keep the call and the hint, and ask again.
+        if (qmi_wds_get_packet_status(c, &status, &err)) continue;
+        if (status == 1) return CALL_DROPPED;
+        qmi_wds_settings now = {0};
+        if (*hint && !qmi_wds_get_current_settings(c, &now, &err) && usable_ip(&now) && strcmp(now.ipv4, ip))
+            return CALL_MOVED;
+        *hint = false;
+    }
+}
+
 static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
-    for (unsigned attempt = 1; attempt <= ATTEMPTS; ++attempt) {
-        if (cancelled(p, epoch, attempt == 1 ? 0 : 60)) return;
+    int delay = 0;
+    for (unsigned attempt = 1;; ++attempt) {
+        if (cancelled(p, epoch, delay)) return;
+        delay = retry_delay(attempt + 1);
         uint16_t err = 0;
         int rc = 0;
         qmi_transport *t = qmi_qrtr_open();
@@ -109,8 +164,11 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
             fprintf(stderr, "pdn: WDS unavailable (%d), attempt %u\n", t ? rc : -errno, attempt);
             continue;
         }
+        bool hint = false;
+        qmi_client_on_indication(c, on_status, &hint);
         struct br_pdn_net net = {0};
         qmi_wds_started handle = {0};
+        enum call_end end = CALL_CANCELLED;
         bool started = false, up = false, setup_failed = false;
         const char *step = "bind subscription";
         if (cancelled(p, epoch, 0) || qmi_bind_subscription(c, a->sub, &err)) goto release;
@@ -132,7 +190,16 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
             }
             up = true;
             fprintf(stderr, "pdn: PDN up on %s, subscription %d\n", PDN_NETDEV, a->sub);
-            cancelled(p, epoch, -1);
+            int64_t since = seconds_now();
+            end = watch_call(p, epoch, c, &hint, settings.ipv4);
+            if (end != CALL_CANCELLED) {
+                fprintf(stderr, "pdn: %s, reconnecting\n",
+                        end == CALL_DROPPED ? "the network ended the call" : "the network changed the address");
+                if (seconds_now() - since >= PDN_STABLE_SECONDS) {
+                    attempt = 0;
+                    delay = PDN_RECONNECT_SECONDS;
+                }
+            }
             break;
         }
     release:
@@ -141,7 +208,14 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
         br_pdn_net_restore(&net);
         // Even cancellation between StartNetwork and GetCurrentSettings,
         // or a failed setup, must stop the exact handle on its owning client.
-        bool failed = started && qmi_wds_stop_network(c, handle.handle, &err);
+        bool failed = started && end != CALL_DROPPED && qmi_wds_stop_network(c, handle.handle, &err);
+        if (failed) {
+            // The modem also refuses to stop a call that the network has already
+            // ended. The mux is free then, so only a live call blocks it.
+            int status = 0;
+            uint16_t ignored = 0;
+            if (!qmi_wds_get_packet_status(c, &status, &ignored) && status == 1) failed = false;
+        }
         qmi_client_close(c);
         if (failed) {
             fprintf(stderr, "pdn: StopNetwork failed (QMI 0x%04x), mux unavailable\n", err);
@@ -151,7 +225,6 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
             return;
         }
         if (started) fprintf(stderr, "pdn: host bearer released\n");
-        if (up) return;
     }
 }
 

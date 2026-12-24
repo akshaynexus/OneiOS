@@ -13,6 +13,11 @@ static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
 static unsigned starts, stops, applies, restores, closes, binds;
 static int subscription;
 static bool pause_start, fail_bind, fail_stop, fail_apply;
+static int packet_status = 2;
+static bool send_drop;
+static const char *address_now = "192.0.2.3";
+static qmi_ind_fn indication;
+static void *indication_ctx;
 static qmi_transport transport;
 static qmi_client *const client_token = (qmi_client *)&transport;
 
@@ -53,6 +58,7 @@ static int fake_start(qmi_client *c, int profile, const char *apn, int family, q
     assert(!strcmp(apn, subscription ? "internet" : "broadband"));
     pthread_mutex_lock(&lock);
     out->handle = ++starts;
+    packet_status = 2;
     pthread_cond_broadcast(&event);
     while (pause_start) pthread_cond_wait(&event, &lock);
     pthread_mutex_unlock(&lock);
@@ -60,7 +66,39 @@ static int fake_start(qmi_client *c, int profile, const char *apn, int family, q
 }
 static int fake_settings(qmi_client *c, qmi_wds_settings *s, uint16_t *err) {
     assert(c == client_token && err);
-    *s = (qmi_wds_settings){ .have_ipv4 = true, .ipv4 = "192.0.2.3" };
+    *s = (qmi_wds_settings){ .have_ipv4 = true };
+    pthread_mutex_lock(&lock);
+    snprintf(s->ipv4, sizeof s->ipv4, "%s", address_now);
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
+static void fake_on_indication(qmi_client *c, qmi_ind_fn fn, void *ctx) {
+    assert(c == client_token && fn && ctx);
+    indication = fn;
+    indication_ctx = ctx;
+}
+// One queued packet at most, as the modem sends it.
+static int fake_pump(qmi_client *c, int ms) {
+    assert(c == client_token && !ms);
+    pthread_mutex_lock(&lock);
+    bool drop = send_drop;
+    send_drop = false;
+    pthread_mutex_unlock(&lock);
+    if (!drop) return 0;
+    qmi_buf b;
+    qmi_msg m;
+    qmi_msg_begin(&b, QMI_INDICATION, 0, 0x22);
+    qmi_tlv(&b, 0x01, (const uint8_t[]){ 1, 0 }, 2);
+    qmi_msg_end(&b);
+    assert(qmi_parse(b.data, b.size, &m));
+    indication(indication_ctx, QMI_SVC_WDS, &m);
+    return 1;
+}
+static int fake_status(qmi_client *c, int *status, uint16_t *err) {
+    assert(c == client_token && err);
+    pthread_mutex_lock(&lock);
+    *status = packet_status;
+    pthread_mutex_unlock(&lock);
     return 0;
 }
 static int fake_stop(qmi_client *c, uint32_t handle, uint16_t *err) {
@@ -94,6 +132,15 @@ void br_pdn_net_restore(struct br_pdn_net *net) {
 #define qmi_wds_start_network fake_start
 #define qmi_wds_get_current_settings fake_settings
 #define qmi_wds_stop_network fake_stop
+#define qmi_client_on_indication fake_on_indication
+#define qmi_client_pump fake_pump
+#define qmi_wds_get_packet_status fake_status
+#define PDN_CHECK_SECONDS 1
+#define PDN_QUERY_CHECKS 2
+#define PDN_RECONNECT_SECONDS 0
+#define PDN_STABLE_SECONDS 0
+#define PDN_RETRY_SECONDS 60
+#define PDN_RETRY_MAX_SECONDS 600
 #include "../baseband/pdn.c"
 
 static void discard(void *ctx, const uint8_t *f, size_t n) { (void)ctx; (void)f; (void)n; }
@@ -222,8 +269,61 @@ static void test_preemption(void) {
     assert(starts == 8 && stops == 8 && closes == 9);
 }
 
+// The network ends a call by itself, or gives it another address.
+static void test_drop(void) {
+    static const unsigned delays[] = { 0, 0, 60, 60, 120, 240, 480, 600, 600 };
+    for (unsigned i = 2; i < sizeof delays / sizeof *delays; i++) assert(retry_delay(i) == (int)delays[i]);
+    assert(retry_delay(1000) == 600);
+    qmi_wds_status_ind ind;
+    assert(qmi_wds_decode_status_ind(&(qmi_msg){ .type = QMI_RESPONSE, .msg = 0x22 }, &ind));
+    assert(qmi_wds_decode_status_ind(&(qmi_msg){ .type = QMI_INDICATION, .msg = 0x22 }, &ind));
+
+    unsigned start = starts, stop = stops, applied = applies, closed = closes, restored = restores;
+    br_pdn *p = connecting();
+    wait_for(&applies, applied + 1);
+    // An indication that the modem does not confirm changes nothing.
+    pthread_mutex_lock(&lock);
+    send_drop = true;
+    pthread_mutex_unlock(&lock);
+    sleep(2);
+    assert(applies == applied + 1 && closes == closed);
+    // A real drop: a new call, and no StopNetwork for the old one.
+    pthread_mutex_lock(&lock);
+    packet_status = 1;
+    send_drop = true;
+    pthread_mutex_unlock(&lock);
+    wait_for(&applies, applied + 2);
+    assert(starts == start + 2 && stops == stop && closes == closed + 1 && restores == restored + 1);
+    // The indication never came: the periodic question finds it.
+    pthread_mutex_lock(&lock);
+    packet_status = 1;
+    pthread_mutex_unlock(&lock);
+    wait_for(&applies, applied + 3);
+    assert(stops == stop);
+    // Another address on a live call: stop it and set the link up again.
+    pthread_mutex_lock(&lock);
+    address_now = "192.0.2.4";
+    send_drop = true;
+    pthread_mutex_unlock(&lock);
+    wait_for(&applies, applied + 4);
+    assert(stops == stop + 1);
+    // Data off just after the network ended the call. The modem refuses the
+    // stop, but the mux is free, so data can come back on.
+    pthread_mutex_lock(&lock);
+    fail_stop = true;
+    packet_status = 1;
+    pthread_mutex_unlock(&lock);
+    br_pdn_configure(p, true, false, 1);
+    wait_for(&closes, closed + 4);
+    fail_stop = false;
+    br_pdn_configure(p, true, true, 1);
+    wait_for(&applies, applied + 5);
+    br_pdn_destroy(p);
+    address_now = "192.0.2.3";
+}
+
 int main(void) {
-    alarm(15);
+    alarm(30);
     assert(qmi_wds_subscription_id(0) == 1 && qmi_wds_subscription_id(1) == 2);
     assert(qmi_wds_subscription_id(-1) < 0 && qmi_wds_subscription_id(2) < 0);
     char apn[APN_SIZE];
@@ -238,5 +338,6 @@ int main(void) {
     test_interfaces();
     test_selection();
     test_preemption();
+    test_drop();
     puts("PDN session tests passed");
 }
