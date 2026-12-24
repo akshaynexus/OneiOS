@@ -54,6 +54,20 @@ the same eligible processes and uses the same budget. Within each tier,
 lower bands go first, with the task role as a fallback until the first
 update. See [lock-screen reclaim under pressure](port-handoff/wallpaper-guest.md#lock-screen-reclaim-under-pressure).
 
+The same update sets the process's `oom_score_adj` on the host. The pressure sample runs once
+a second and does not select apps, so a large allocation can reach the kernel's OOM killer first.
+The switch starts the whole session at 500, and with equal values the kernel ends the
+largest process. That can be the GPU host, whose end returns the phone to One UI. With the session
+at 500, an idle process now has 1000, one in bands 1 to 99 has 900 and the foreground app has 800. Higher
+bands, launchd, the GPU host and processes with no update keep 500. The value never goes below the
+one the switch gave.
+
+An SM-S931B on 0.1.114 (24B156, 2026-12-24) ended this way after 18 minutes: a 4K H.264 decoder opened,
+the session stalled for 1.26 s and the GPU host ended with signal 9. The log does not name the sender.
+`return.log` does if it was the kernel: look for `watcher: after xnuhost's end: kernel: ... Killed process`.
+The change is host-tested only, **not booted**. On a phone, a memory shortage should close a background app and leave
+the session running, with no `gpu-host ... ended (signal 9)`.
+
 On 24B156, BackBoard asks IOSurfaceRoot for each surface's transaction
 list while preparing frames. Selector 58 now returns an empty list for
 valid local mappings because iKernel has no transaction producers. Invalid
