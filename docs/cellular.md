@@ -737,6 +737,20 @@ A call that lasted a minute is replaced after 2 s. Other failures retry after 60
 twice, then after 120, 240, 480 and at most 600 s. The former limit of three attempts left a
 session that started without coverage offline until data was toggled.
 
+**When Wi-Fi leaves**
+
+`net_uplink.rs` writes `uplink.state` and `resolv.conf` again when Wi-Fi joins or
+leaves. It read the cellular resolvers from Android properties, which do not know the
+worker's call, so leaving Wi-Fi could publish an empty resolver list over a working
+bearer. It could also select a lower-numbered rmnet interface that Android left up. The
+worker now writes its interface, address and resolvers to `cell-pdn.state` in the
+scratch directory and removes the file with the bearer. The uplink uses it only while
+that interface still has that address.
+
+Host-tested only, **not booted**. Check for `pdn: the network ended the call,
+reconnecting` followed by `pdn: PDN up` after a loss of coverage, and for a DNS address
+in the `net uplink:` line after Wi-Fi is turned off with the bearer up.
+
 **Validation**
 
 The contributor [reported Safari and DNS traffic on the earlier S25 Ultra build](https://github.com/akshaynexus/OneiOS/pull/334)

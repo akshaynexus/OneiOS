@@ -250,6 +250,21 @@ static void restore_files(void) {
     assert(!unlink("uplink.state") && !unlink("resolv.conf"));
 }
 
+// Wi-Fi can leave after the bearer is up. net_uplink.rs then needs its resolvers,
+// which uplink.state does not name while Wi-Fi is primary.
+static void link_file(void) {
+    reset();
+    struct br_pdn_net net = {0};
+    replace("uplink.state", "primary=wlan0\n");
+    replace(PDN_LINK_FILE, "ip=198.51.100.9\n");
+    assert(!br_pdn_net_apply(&net, &cell, "."));
+    contains(PDN_LINK_FILE, "ifname=" PDN_NETDEV "\nip=192.0.2.2\ndns=192.0.2.53\n");
+    replace("uplink.state", "primary=rmnet_data7\n");
+    br_pdn_net_restore(&net);
+    assert(access(PDN_LINK_FILE, F_OK));
+    assert(!unlink("uplink.state"));
+}
+
 static void wifi_primary_rule(void) {
     struct br_pdn_net net = {0};
     const char *states[] = {"primary=wlan0\n", "keep=1\nprimary=rmnet_data0\n", "keep=1\n"};
@@ -317,6 +332,7 @@ int main(void) {
     existing_network();
     rollback();
     restore_files();
+    link_file();
     wifi_primary_rule();
     replace_link();
     guest_link();
