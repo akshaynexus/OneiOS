@@ -3399,7 +3399,7 @@ releases its clients without repeating the NAS startup request on reopen. Power-
 releases the watcher. A rejected power request returns `-EAGAIN` without changing
 the power preference. See the [Boot 37 QMUX lifetime analysis](port-handoff/qmux-lifetime.md).
 
-For [S25 Ultra packet data](cellular.md#s25-ultra-native-packet-data), xnuhost
+For [S25 and S25 Ultra packet data](cellular.md#s25-ultra-native-packet-data), xnuhost
 checks the live board and the selected host profile before passing
 `ONEIOS_S25_PDN=1` to iKernel. All other launches receive zero. The two
 guest proxies share the backend session's bearer. Data and radio requests

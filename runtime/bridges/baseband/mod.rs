@@ -12,7 +12,7 @@ pub mod euicc;
 
 use crate::proto::*;
 
-/// Only the exclusive native S25 Ultra backend provides this policy.
+/// Only the exclusive native S25 and S25 Ultra backend provides this policy.
 /// Slot 0 means automatic selection when exactly one SIM is available.
 pub struct PdnConfig {
     pub scratch: std::ffi::CString,

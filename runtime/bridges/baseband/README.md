@@ -44,6 +44,11 @@ are restored. Run `sh runtime/tests/pdn.sh` from the repository root to exercise
 the transactions and concurrent handoff without a modem. The revised S25
 Ultra code has not been phone-booted.
 
+The worker watches its live call and replaces one that the network ended. It publishes
+the bearer's interface, address and resolvers in `cell-pdn.state` for
+`xnuhost/src/ikernel_host/net_uplink.rs`. The matched base S25 uses the same worker
+[on request](../../../docs/cellular.md#base-galaxy-s25-on-request).
+
 ## Boot 37 and validation
 
 On the S24 Ultra, `boot37/before-return.log` lines 310–324 show a reset request,
