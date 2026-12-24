@@ -745,7 +745,7 @@ fn respond(mut data: &[u8], out: &mut ReplySpec) -> Result<(), i32> {
     let result = dispatch_selector(&dev, selector, input, out_cap);
     let rc = match &result {
         Ok(_) => 0,
-        Err(&e) => e,
+        Err(e) => *e,
     };
     log_call(selector, input.len(), out_cap, rc);
     let reply = result?;

@@ -859,6 +859,7 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace"
         | b"/Applications/Music.app/Music"
         | b"/System/Library/Frameworks/Accounts.framework/Support/accountsd"
+        | b"/System/Library/Frameworks/Accounts.framework/accountsd"
         | b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored"
         | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
         | b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored"
@@ -5277,10 +5278,10 @@ pub(crate) mod tests {
         ] {
             assert!(!mescal_client(other, true));
         }
-        let entry = merge_dyld_insert_entry(b"/a.dylib", MESCAL);
+        let entry = merge_dyld_insert_entry(b"/a.dylib", kMescalDylibPath.to_bytes());
         let value = &entry[kDyldInsertPrefix.len()..entry.len() - 1];
         assert!(value.starts_with(b"/a.dylib:"));
-        assert_eq!(merge_dyld_insert_entry(value, MESCAL), entry);
+        assert_eq!(merge_dyld_insert_entry(value, kMescalDylibPath.to_bytes()), entry);
     }
 
     // set_root changes process-wide state. Keep each fixture that replaces it
@@ -5429,7 +5430,7 @@ pub(crate) mod tests {
         let guest_plain = [c"ONEIOS_ULTRA_MODEL=SM-S928B".as_ptr() as u64, 0];
         let extra = [c"CA_HEARTBEAT_RATE=120".as_ptr(), kCaDisableAptEnv.as_ptr()];
         unsafe {
-            let envp = copy_env_strings(guest_plain.as_ptr() as u64, &extra, Some(kUltraIslandDylibPath.to_bytes()));
+            let envp = copy_env_strings(guest_plain.as_ptr() as u64, &extra, &[kUltraIslandDylibPath.to_bytes()]);
             let mut entries = Vec::new();
             let mut p = envp;
             while !(*p).is_null() {
@@ -5457,7 +5458,7 @@ pub(crate) mod tests {
         let guest_existing =
             [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfoo.dylib".as_ptr() as u64, c"CA_DISABLE_APT=0".as_ptr() as u64, 0];
         unsafe {
-            let envp = copy_env_strings(guest_existing.as_ptr() as u64, &extra, Some(kUltraIslandDylibPath.to_bytes()));
+            let envp = copy_env_strings(guest_existing.as_ptr() as u64, &extra, &[kUltraIslandDylibPath.to_bytes()]);
             let mut entries = Vec::new();
             let mut p = envp;
             while !(*p).is_null() {

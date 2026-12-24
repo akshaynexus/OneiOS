@@ -125,6 +125,7 @@ fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<
 }
 
 // Only fixed names reach disk. Do not expand Metal, camera, auth or other service records.
+#[cfg(test)]
 fn prepare(
     image: &Path,
     root: &Path,

@@ -1524,7 +1524,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         logf!(
             "ikernel: loader: %s is FairPlay-encrypted (cryptid=%u); cannot execute without decryption",
             guest_path.as_ptr(),
-            cryptid as c_uint
+            cryptid as libc::c_uint
         );
         unsafe { libc::close(fd) };
         return 8;

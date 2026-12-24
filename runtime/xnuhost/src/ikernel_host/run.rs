@@ -15,6 +15,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+static GUEST_RESTART_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
 
@@ -504,7 +506,16 @@ pub fn main(config: &Config) -> i32 {
     let on_return = (!config.session.is_empty()).then(|| {
         Box::new(move || control_link::request_session_return(&session)) as Box<dyn Fn() -> std::io::Result<()> + Send>
     });
-    let mut control = match ControlLink::start(
+    GUEST_RESTART_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let on_restart = Some(Box::new(move || {
+        GUEST_RESTART_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: sends SIGTERM to our own PID so supervisor::wait cleanly stops ikernel/gpu-host before exec.
+        if unsafe { libc::kill(libc::getpid(), libc::SIGTERM) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }) as Box<dyn Fn() -> std::io::Result<()> + Send>);
+    let mut control = match ControlLink::start_with_restart(
         Path::new(&s.root),
         Path::new(host_root),
         device,
@@ -521,6 +532,7 @@ pub fn main(config: &Config) -> i32 {
             ..ControlReports::default()
         },
         on_return,
+        on_restart,
     ) {
         Ok(link) => Some(link),
         Err(err) => {
@@ -866,6 +878,14 @@ fn run_children(
     let n = supervisor::kill_all();
     let code = supervisor::exit_code(end);
     logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
+    if GUEST_RESTART_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+        // Release host bridges cleanly before exec'ing /proc/self/exe in place (O_CLOEXEC releases control flock).
+        bridge.stop();
+        logi!("ikernel: restarting xnuhost in place (guest requested restart)");
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let err = std::os::unix::process::CommandExt::exec(std::process::Command::new("/proc/self/exe").args(&args));
+        loge!("ikernel: restart exec /proc/self/exe failed: {}", err);
+    }
     code
 }
 

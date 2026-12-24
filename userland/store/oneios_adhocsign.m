@@ -59,9 +59,9 @@ static int load_trustcache_sysctl(const uint8_t (*hashes)[ONEIOS_CDHASH_LEN],
             static int s_logged_no_trust_sysctl = 0;
             if (!s_logged_no_trust_sysctl) {
                 s_logged_no_trust_sysctl = 1;
-                log_msg("oneios-ipa: %s absent (%s); native iKernel runs ad-hoc signed Mach-Os without a TrustCache",
-                        ONEIOS_TRUST_LOAD_SYSCTL,
-                        strerror(saved));
+                log_line("oneios-ipa: %s absent (%s); native iKernel runs ad-hoc signed Mach-Os without a TrustCache",
+                         ONEIOS_TRUST_LOAD_SYSCTL,
+                         strerror(saved));
             }
             return 0;
         }
