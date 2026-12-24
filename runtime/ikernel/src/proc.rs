@@ -2138,7 +2138,7 @@ pub(crate) fn set_jetsam_priority(pid: i32, priority: i32) -> Sys {
     let t = table_ptr();
     // SAFETY: the process lock protects credentials, the executable's entitlement
     // and the target slot. New children get fresh zeroed slots.
-    unsafe {
+    let (launchd, host) = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let caller = self_ptr();
         if (*caller).cred.euid != 0 && !(*caller).memorystatus_entitled {
@@ -2153,8 +2153,82 @@ pub(crate) fn set_jetsam_priority(pid: i32, priority: i32) -> Sys {
         }
         (*p).jetsam_band = band;
         (*p).jetsam_assigned = true;
+        let first = by_pid(t, 1);
+        (if first.is_null() { 0 } else { (*first).host_pid }, (*p).host_pid)
+    };
+    if let Some(adj) = oom_adj(launchd).and_then(|base| oom_adj_for_band(base, band)) {
+        set_oom_adj(host, adj);
     }
     Sys::ok(0)
+}
+
+/// The host kernel's own order when memory runs out faster than shed_under_pressure looks (once a second, and never
+/// at an app). guest-oom-first puts every iOS process ahead of the GPU host with one value for all, so the kernel
+/// takes the largest, which can be the app on the screen. An idle app now goes before it, and any app before
+/// launchd and the system's daemons.
+///
+/// `base` is launchd's value, which the whole session started with. This only raises a value or takes back what it
+/// raised, so nothing gets more protection than it started with. 100 is iOS's foreground band.
+fn oom_adj_for_band(base: c_int, band: i16) -> Option<c_int> {
+    if !(0..=1000).contains(&base) {
+        return None;
+    }
+    let tenths = match band {
+        ..=0 => 10,
+        1..=99 => 8,
+        100 => 6,
+        _ => 0,
+    };
+    Some(base + (1000 - base) * tenths / 10)
+}
+
+fn oom_adj_path(host: c_int) -> [u8; 48] {
+    let mut path = [0u8; 48];
+    // SAFETY: a bounded write into the local buffer.
+    unsafe { libc::snprintf(path.as_mut_ptr().cast(), path.len(), c"/proc/%d/oom_score_adj".as_ptr(), host) };
+    path
+}
+
+fn oom_adj(host: c_int) -> Option<c_int> {
+    if host <= 0 {
+        return None;
+    }
+    let mut text = [0u8; 16];
+    // SAFETY: open/read/close with local buffers. The last byte stays NUL.
+    unsafe {
+        let fd = libc::open(oom_adj_path(host).as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return None;
+        }
+        let n = libc::read(fd, text.as_mut_ptr().cast(), text.len() - 1);
+        libc::close(fd);
+        if n <= 0 {
+            return None;
+        }
+    }
+    cbuf(&text).to_str().ok()?.trim().parse().ok()
+}
+
+/// Best effort: a process that has just ended, or a host that refuses the write, keeps today's order.
+fn set_oom_adj(host: c_int, adj: c_int) {
+    if host <= 0 || oom_adj(host).is_none_or(|now| now == adj) {
+        return;
+    }
+    let mut text = [0u8; 16];
+    // SAFETY: a bounded write into the local buffer, then open/write/close.
+    unsafe {
+        let n = libc::snprintf(text.as_mut_ptr().cast(), text.len(), c"%d".as_ptr(), adj);
+        let fd = libc::open(oom_adj_path(host).as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return;
+        }
+        let wrote = libc::write(fd, text.as_ptr().cast(), n as usize);
+        libc::close(fd);
+        static REFUSED: AtomicBool = AtomicBool::new(false);
+        if wrote < 0 && !REFUSED.swap(true, Ordering::Relaxed) {
+            logf!("ikernel: jetsam: the host refused oom_score_adj %d for host %d (errno %d)", adj, host, errno());
+        }
+    }
 }
 
 fn reclaim_band(p: &Proc) -> i16 {
@@ -4788,6 +4862,65 @@ pub(crate) mod tests {
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
         order_victims(&mut victims);
         assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 1]);
+    }
+
+    #[test]
+    fn the_host_ends_apps_before_the_session_when_memory_runs_out() {
+        // Without guest-oom-first the session, the GPU host included, starts at 500; with it iOS starts at 800.
+        let adj = |band| oom_adj_for_band(500, band).unwrap();
+        assert_eq!([-2, 0, 30, 90, 100, 120, 180, 210].map(adj), [1000, 1000, 900, 900, 800, 500, 500, 500]);
+        assert_eq!([0, 30, 100, 180].map(|band| oom_adj_for_band(800, band).unwrap()), [1000, 960, 920, 800]);
+        for base in [0, 500, 1000] {
+            for band in -2..=210 {
+                let value = oom_adj_for_band(base, band).unwrap();
+                assert!((base..=1000).contains(&value));
+            }
+        }
+        // Never move a process that was exempted from the OOM killer.
+        assert_eq!(oom_adj_for_band(-1000, 0), None);
+
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let host = child.id() as c_int;
+        let start = oom_adj(host).unwrap();
+        set_oom_adj(host, 1000);
+        let raised = oom_adj(host);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(start <= 1000);
+        assert_eq!(raised, Some(1000));
+        assert_eq!(oom_adj(host), None);
+        set_oom_adj(host, 1000);
+        assert_eq!(oom_adj(0), None);
+    }
+
+    #[test]
+    fn a_priority_update_reaches_the_host_and_is_taken_back() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(1);
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let host = child.id() as c_int;
+        let base = oom_adj(std::process::id() as c_int).unwrap();
+        // SAFETY: the test owns the table and this free slot.
+        unsafe {
+            (*self_ptr()).host_pid = std::process::id() as c_int;
+            let p = addr_of_mut!((*table_ptr()).procs[1]);
+            ptr::write_bytes(p, 0, 1);
+            (*p).used = true;
+            (*p).pid = 133;
+            (*p).ppid = 1;
+            (*p).host_pid = host;
+        }
+        let mut seen = Vec::new();
+        for priority in [0, 100, -1] {
+            assert_eq!(set_jetsam_priority(133, priority), Sys::ok(0));
+            seen.push(oom_adj(host).unwrap());
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // SAFETY: release the slot for the next test.
+        unsafe { ptr::write_bytes(addr_of_mut!((*table_ptr()).procs[1]), 0, 1) };
+        assert_eq!(seen, [0i16, 100, 180].map(|band| oom_adj_for_band(base, band).unwrap()));
     }
 
     #[test]

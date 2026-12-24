@@ -54,6 +54,16 @@ the same eligible processes and uses the same budget. Within each tier,
 lower bands go first, with the task role as a fallback until the first
 update. See [lock-screen reclaim under pressure](port-handoff/wallpaper-guest.md#lock-screen-reclaim-under-pressure).
 
+The same update refines the process's `oom_score_adj` on the host. [`guest-oom-first`](booter.md) starts
+ikernel and every iOS process at 800, so the kernel's OOM killer takes one of them before the GPU host.
+With one value for all of them it takes the largest, which can be the app on the screen. With launchd at 800, an
+idle process now has 1000, one in bands 1 to 99 has 960 and the foreground app has 920. Higher
+bands and processes with no update keep 800. The value never goes below launchd's own.
+
+An SM-S931B on 0.1.114 (24B156, 2026-12-24), before `guest-oom-first`, lost its GPU host to signal 9 after
+18 minutes: a 4K H.264 decoder opened and the session stalled for 1.26 s. The log does not name the sender.
+This order is host-tested only, **not booted**.
+
 On 24B156, BackBoard asks IOSurfaceRoot for each surface's transaction
 list while preparing frames. Selector 58 now returns an empty list for
 valid local mappings because iKernel has no transaction producers. Invalid
