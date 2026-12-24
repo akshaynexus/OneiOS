@@ -296,7 +296,7 @@ impl NetUplink {
         }
 
         // 3. Discover any active Cellular data interface (`rmnet_data*` / `v4-rmnet_data*`).
-        let cell_link = discover_cellular_link();
+        let cell_link = discover_cellular_link(&PdnLink::default());
 
         // 4. Collect Cellular DNS props (if active) and build the route/DNS plan (Wi-Fi starts idle for iOS).
         let extra_dns = if cell_link.is_some() {
@@ -1471,7 +1471,50 @@ fn flush_iface_ipv4(ifname: &str) {
     }
 }
 
-fn discover_cellular_link() -> Option<InterfaceLink> {
+/// The packet data worker's live bearer, from `<scratch>/cell-pdn.state` (`PDN_LINK_FILE` in
+/// `bridges/baseband/vendor/baseband/pdn_net.c`). Android's properties do not know its resolvers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PdnLink {
+    ifname: String,
+    ip: Option<Ipv4Addr>,
+    dns: Vec<Ipv4Addr>,
+}
+
+impl PdnLink {
+    fn parse(text: &str) -> Self {
+        let mut link = Self::default();
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            match key {
+                "ifname" => link.ifname = value.to_owned(),
+                "ip" => link.ip = value.parse().ok(),
+                "dns" => link.dns.extend(value.parse::<Ipv4Addr>().ok().filter(|&ip| is_usable_dns(ip))),
+                _ => {}
+            }
+        }
+        link
+    }
+
+    fn read(uplink_state: &str) -> Self {
+        let path = std::path::Path::new(uplink_state).with_file_name("cell-pdn.state");
+        std::fs::read_to_string(path).map(|text| Self::parse(&text)).unwrap_or_default()
+    }
+
+    /// The file can outlive a killed session, so the interface must still have the bearer's address.
+    fn owns(&self, ifname: &str, ip: Ipv4Addr) -> bool {
+        self.ifname == ifname && self.ip == Some(ip)
+    }
+}
+
+/// The bearer that iOS's own data session holds, before one that Android left behind. Then a CLAT `v4-rmnet*` (it
+/// provides IPv4 on IPv6-only carriers), then the lowest-numbered rmnet.
+fn sort_cellular(candidates: &mut [(String, Ipv4Addr, Ipv4Addr, u8)], pdn: &PdnLink) {
+    candidates.sort_by(|a, b| {
+        let rank = |c: &(String, Ipv4Addr, Ipv4Addr, u8)| (!pdn.owns(&c.0, c.1), !c.0.starts_with("v4-"));
+        rank(a).cmp(&rank(b)).then_with(|| a.0.cmp(&b.0))
+    });
+}
+
+fn discover_cellular_link(pdn: &PdnLink) -> Option<InterfaceLink> {
     let data_prefix = getprop("ril.data.intfprefix");
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `getifaddrs` initializes `list`; freed before returning.
@@ -1513,20 +1556,19 @@ fn discover_cellular_link() -> Option<InterfaceLink> {
     // SAFETY: matches the successful `getifaddrs` call above.
     unsafe { libc::freeifaddrs(list) };
 
-    // Prefer CLAT `v4-rmnet*` if present (provides IPv4 on IPv6-only carriers), otherwise lowest-numbered rmnet.
-    candidates.sort_by(|a, b| {
-        let a_clat = a.0.starts_with("v4-");
-        let b_clat = b.0.starts_with("v4-");
-        b_clat.cmp(&a_clat).then_with(|| a.0.cmp(&b.0))
-    });
+    sort_cellular(&mut candidates, pdn);
     let (ifname, ip, netmask, prefix) = candidates.into_iter().next()?;
     let gateway = query_iface_gateway(&ifname);
-    let dns = collect_android_dns_props(&[
-        &format!("net.{ifname}.dns1"),
-        &format!("net.{ifname}.dns2"),
-        "vendor.ril.data.dns1",
-        "vendor.ril.data.dns2",
-    ]);
+    let dns = if pdn.owns(&ifname, ip) && !pdn.dns.is_empty() {
+        pdn.dns.clone()
+    } else {
+        collect_android_dns_props(&[
+            &format!("net.{ifname}.dns1"),
+            &format!("net.{ifname}.dns2"),
+            "vendor.ril.data.dns1",
+            "vendor.ril.data.dns2",
+        ])
+    };
     Some(InterfaceLink {
         mtu: read_mtu(&ifname).unwrap_or(1500),
         ifname,
@@ -4131,7 +4173,7 @@ impl RealRadio {
 
     /// Rebuilds the route plan with `wifi` (and the cellular link as it is now) and writes table 208 and the files.
     fn replan(&mut self, wifi: Option<InterfaceLink>) {
-        let cell = discover_cellular_link();
+        let cell = discover_cellular_link(&PdnLink::read(&self.restore.uplink_state));
         let plan = build_route_plan(wifi, cell, &self.extra_dns);
         if plan.wifi.is_some() || plan.cell.is_some() {
             if apply_route_plan(&plan) {
@@ -4440,6 +4482,30 @@ mod tests {
             prior = Some(retry);
         }
         assert_eq!(AcquireRetry::failed(None, now).at - now, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_data_session_keeps_its_interface_and_resolvers_when_wifi_leaves() {
+        let dir = std::env::temp_dir().join(format!("oneios-pdn-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("uplink.state").display().to_string();
+        assert_eq!(PdnLink::read(&state), PdnLink::default());
+        let text = "ifname=rmnet_data7\nip=10.42.0.5\ndns=203.0.113.53\ndns=0.0.0.0\ndns=203.0.113.54\n";
+        std::fs::write(dir.join("cell-pdn.state"), text).unwrap();
+        let pdn = PdnLink::read(&state);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ip = Ipv4Addr::new(10, 42, 0, 5);
+        assert_eq!(pdn.dns, [Ipv4Addr::new(203, 0, 113, 53), Ipv4Addr::new(203, 0, 113, 54)]);
+        assert!(pdn.owns("rmnet_data7", ip));
+        // A file that a killed session left behind describes no address of this one.
+        assert!(!pdn.owns("rmnet_data7", Ipv4Addr::new(10, 42, 0, 6)) && !pdn.owns("rmnet_data0", ip));
+
+        let link = |name: &str, last| (name.to_owned(), Ipv4Addr::new(10, 42, 0, last), Ipv4Addr::BROADCAST, 32);
+        let mut found = [link("rmnet_data0", 9), link("rmnet_data7", 5), link("v4-rmnet_data1", 4)];
+        sort_cellular(&mut found, &pdn);
+        assert_eq!(found[0].0, "rmnet_data7");
+        sort_cellular(&mut found, &PdnLink::default());
+        assert_eq!(found.each_ref().map(|c| c.0.as_str()), ["v4-rmnet_data1", "rmnet_data0", "rmnet_data7"]);
     }
 
     #[test]

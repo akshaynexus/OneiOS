@@ -21,6 +21,9 @@
 
 #define PDN_RULE_PREF 30500u   // after Android's marked rules, before unreachable
 #define PDN_FILE_LIMIT 65536
+// This worker's bearer and its resolvers, for net_uplink.rs. That side writes
+// uplink.state again each time Wi-Fi joins or leaves, and cannot ask the modem.
+#define PDN_LINK_FILE "cell-pdn.state"
 
 struct pdn_file {
     char *before;
@@ -46,7 +49,7 @@ struct br_pdn_state {
     // traffic bound to the PDN interface. Delete with the same selector.
     bool rule_oif;
     char *scratch;
-    struct pdn_file uplink, resolv;
+    struct pdn_file uplink, resolv, link;
 };
 
 static void failure(const char *what) {
@@ -304,6 +307,18 @@ static bool valid_ip(const char *ip) {
     return inet_pton(AF_INET, ip, &addr) == 1 && addr.s_addr && addr.s_addr != INADDR_BROADCAST;
 }
 
+static int publish_link(struct br_pdn_state *p, const qmi_wds_settings *s) {
+    char path[PATH_MAX], text[256];
+    snprintf(path, sizeof path, "%s/" PDN_LINK_FILE, p->scratch);
+    // Only this worker writes the file. One left by a killed session is stale.
+    if (unlink(path) && errno != ENOENT) return -1;
+    int n = snprintf(text, sizeof text, "ifname=%s\nip=%s\n", PDN_NETDEV, s->ipv4);
+    const char *dns[] = { s->dns1, s->dns2 };
+    for (unsigned i = 0; i < 2; i++)
+        if (valid_ip(dns[i])) n += snprintf(text + n, sizeof text - n, "dns=%s\n", dns[i]);
+    return publish(path, text, &p->link);
+}
+
 static int publish_uplink(struct br_pdn_state *p, const qmi_wds_settings *s, const char *mask) {
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/uplink.state", p->scratch);
@@ -376,6 +391,8 @@ void br_pdn_net_restore(struct br_pdn_net *net) {
         restore_file(path, &p->resolv);
         snprintf(path, sizeof path, "%s/uplink.state", p->scratch);
         restore_file(path, &p->uplink);
+        snprintf(path, sizeof path, "%s/" PDN_LINK_FILE, p->scratch);
+        restore_file(path, &p->link);
         free(p->scratch);
     }
     // The policy rule outlives a removed rmnet interface, so undo it even
@@ -418,7 +435,8 @@ static int apply(struct br_pdn_net *net, const qmi_wds_settings *s, const char *
     if (s) {
         p->rule_oif = wifi_primary(scratch);
         if (p->rule_oif) fprintf(stderr, "pdn: Wi-Fi is primary, policy rule limited to %s\n", PDN_NETDEV);
-        if (route(p, true) || rule(p, true) || publish_uplink(p, s, mask)) goto failed;
+        if (route(p, true) || rule(p, true) || publish_link(p, s) || publish_uplink(p, s, mask))
+            goto failed;
     }
     return 0;
 failed:
