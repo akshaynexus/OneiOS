@@ -422,13 +422,19 @@ fn parse_exit(t: &str) -> Option<i32> {
     digits.parse().ok()
 }
 
+/// The iKernel supervisor distinguishes loss of the running GPU host from
+/// startup errors. This is the child's wait status, not a signal to xnuhost.
+fn gpu_host_end(t: &str) -> Option<&str> {
+    let (_, status) = t.strip_prefix("ikernel: gpu-host (pid ")?.split_once(") ended (")?;
+    status.strip_suffix("): returning to One UI")
+}
+
 fn parse_fault(t: &str) -> Option<(&'static str, Option<i32>)> {
     let (kind, rest) = if let Some(r) = t.strip_prefix("fault inside a host call: signal, address 0x") {
         ("fault inside a host call", r)
-    } else if let Some(r) = t.strip_prefix("fault on a host thread: signal, address 0x") {
-        ("fault on a host thread", r)
     } else {
-        return None;
+        let r = t.strip_prefix("fault on a host thread: signal, address 0x")?;
+        ("fault on a host thread", r)
     };
     if rest.len() < 16 || !rest.as_bytes()[..16].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
@@ -492,6 +498,11 @@ struct Boot {
     stopping_why: Option<String>,
     stopping_reason: i32,
     exit: Option<i32>,
+    ikernel_exit: Option<i32>,
+    launchd_exit: Option<i32>,
+    guest_reboot: bool,
+    gpu_host_end: Option<String>,
+    gpu_host_oom: bool,
     fault: Option<&'static str>,
     fault_signal: Option<i32>,
     last_words: Option<i32>,
@@ -595,6 +606,19 @@ where
                 boot.stages.insert(BootStage::KernelEntered);
             } else if t.starts_with("guest ready: first frame") {
                 boot.stages.insert(BootStage::Ready);
+            } else if t.starts_with("ikernel: end: ") {
+                boot.ikernel_exit = t.rsplit_once(", ").and_then(|(_, tail)| parse_exit(tail));
+            } else if let Some(status) = t.strip_prefix("ikernel: launchd ended (").and_then(|s| s.strip_suffix(')')) {
+                boot.launchd_exit = parse_exit(status);
+            } else if t.starts_with("ikernel: guest reboot requested by pid 1, flags ") {
+                boot.guest_reboot = true;
+            } else if let Some((kind, name, pid)) = crate::summary::native_event(t) {
+                if let Some(signal) = kind.exit_signal() {
+                    remember_proc(name);
+                    by_pid.entry(name.to_string()).or_default().insert(format!("{boots}/{pid}"), Some(signal));
+                }
+            } else if crate::summary::gpu_host_oom(t) {
+                boot.gpu_host_oom = true;
             } else if t.starts_with("the guest asked for a restart: starting again") {
                 restarts += 1;
             } else if t.starts_with("stopping: ") {
@@ -611,6 +635,9 @@ where
             errors += 1;
             if t.starts_with("the guest restarted ") && t.contains("without getting ready") {
                 boot.gave_up = true;
+            }
+            if let Some(status) = gpu_host_end(t) {
+                boot.gpu_host_end = Some(take_chars(status, 40).into());
             }
             boot.last_error = Some(t.to_string());
         } else if let Some(t) = b.strip_prefix("xnuhost !! ") {
@@ -749,6 +776,25 @@ fn compute_end(b: &Boot) -> End {
         kind = EndKind::KernelFault;
         text = "A kernel fault the kernel did not take".into();
         short = "kernel fault".into();
+    } else if let Some(status) = &b.gpu_host_end {
+        kind = EndKind::HostFault;
+        short = format!("GPU host ended ({status})");
+        text = short.clone();
+        if b.gpu_host_oom {
+            text.push_str(" after reporting an out-of-memory error");
+        }
+    } else if b.guest_reboot && b.launchd_exit == Some(0) && b.ikernel_exit == Some(0) {
+        kind = EndKind::GuestOff;
+        short = "the guest shut down".into();
+        text = "Guest launchd requested shutdown and exited cleanly".into();
+    } else if let Some(status) = b.launchd_exit.filter(|&s| s != 0 && b.ikernel_exit == Some(4)) {
+        kind = EndKind::HostStop;
+        short = format!("guest launchd ended (exit {status})");
+        text = short.clone();
+    } else if b.ikernel_exit.is_some() {
+        kind = EndKind::HostStop;
+        short = "iKernel session ended".into();
+        text = short.clone();
     } else if b.stages.contains(&BootStage::Host)
         && !b.stages.contains(&BootStage::KernelEntered)
         && b.last_error.is_some()
@@ -769,9 +815,15 @@ fn compute_end(b: &Boot) -> End {
         }
     }
 
-    let exit_code = b.exit.or(b.inner_exit);
+    let exit_code = b.exit.or(b.ikernel_exit).or(b.inner_exit);
     if let Some(code) = exit_code {
-        text.push_str(&format!("; xnuhost exit {code} ({})", exit_meaning(code)));
+        // iKernel also uses EXIT_PANIC for a lost GPU host or a failed launchd.
+        let meaning = match code {
+            4 if b.gpu_host_end.is_some() => "GPU host exited",
+            4 if b.ikernel_exit.is_some() => "iKernel session failed",
+            _ => exit_meaning(code),
+        };
+        text.push_str(&format!("; xnuhost exit {code} ({meaning})"));
         short = format!("exit {code} · {short}");
     } else if why.is_some() && b.fault.is_none() {
         text.push_str("; no exit line after it (ended before it finished stopping)");
@@ -855,6 +907,46 @@ mod tests {
         assert_eq!(fatal.end.signal, Some(7));
         assert!(fatal.end.text.contains("SIGBUS"));
         assert!(fatal.end.text.contains("vcpu0"));
+    }
+
+    #[test]
+    fn ikernel_guest_shutdown_requires_a_request_and_two_clean_exits() {
+        let request = "[1.000] xnuhost I ikernel: guest reboot requested by pid 1, flags 0: ending guest session";
+        let launchd = "[2.000] xnuhost I ikernel: launchd ended (exit 0)";
+        let end = "[3.000] xnuhost I ikernel: end: 3 process(es) killed, exit 0";
+        assert_eq!(summarize([request, launchd, end], true).end.kind, EndKind::GuestOff);
+        assert_eq!(summarize([launchd, end], true).end.kind, EndKind::HostStop);
+        assert_eq!(summarize([request, end], true).end.kind, EndKind::HostStop);
+        assert_eq!(
+            summarize([request, launchd, "[3.000] xnuhost I ikernel: end: 3 process(es) killed, exit 4"], true)
+                .end
+                .kind,
+            EndKind::HostStop
+        );
+        let next = "[1.500] xnuhost I xnuhost: session ABI 1, mode ikernel";
+        assert_eq!(summarize([request, next, launchd, end], true).end.kind, EndKind::HostStop);
+    }
+
+    #[test]
+    fn ikernel_end_preserves_child_status_and_resets_memory_evidence_per_boot() {
+        let end = summarize(
+            [
+                "[1.000] xnuhost I xnuhost: session ABI 1",
+                "[2.000] xnuhost I gpu-host: memory allocation of 2048 bytes failed",
+                "[3.000] xnuhost I xnuhost: session ABI 1",
+                "[4.000] xnuhost E ikernel: gpu-host (pid 45) ended (exit 0): returning to One UI",
+                "[5.000] xnuhost I ikernel: end: 120 process(es) killed, exit 4",
+            ],
+            true,
+        )
+        .end;
+        assert_eq!(end.kind, EndKind::HostFault);
+        assert_eq!(end.short, "exit 4 · GPU host ended (exit 0)");
+        assert!(!end.text.contains("out-of-memory"));
+
+        let stopped = summarize(["[6.000] xnuhost I ikernel: end: 120 process(es) killed, exit 0"], true);
+        assert_eq!(stopped.end.kind, EndKind::HostStop);
+        assert_eq!(stopped.end.exit_code, Some(0));
     }
 
     #[test]

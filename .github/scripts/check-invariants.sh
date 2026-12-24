@@ -1,6 +1,6 @@
 #!/bin/bash
 # Fast static regression checks for key OneiOS runtime, kernel, Metal, and release invariants (no toolchain, no network).
-# Run by CI (.github/workflows/release.yml) and scripts/release/release.sh.
+# Run by CI (.github/workflows/release.yml) and oneios-tool release.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$ROOT"
@@ -72,11 +72,10 @@ for sym in 'fn next_flip_seq(' 'fn accept_flip_event(' 'const BUSY_RETRY_MS:' 'f
     || fail "runtime/xnuhost/src/display.rs is missing DRM invariant: $sym"
 done
 
-# H-4: Release script defaults to metal2vulkan-rt and gates publishing legacy 624bab3 behind ONEIOS_ALLOW_LEGACY_METAL=1.
-grep -qE 'METAL_RT=rt([[:space:]]|$)' scripts/release/release.sh \
-  || fail "scripts/release/release.sh must default METAL_RT=rt"
-grep -qF 'ONEIOS_ALLOW_LEGACY_METAL' scripts/release/release.sh \
-  || fail "scripts/release/release.sh must gate legacy 624bab3 publishing behind ONEIOS_ALLOW_LEGACY_METAL=1"
+# H-4: The Rust release policy is tested by the tools CI lane (release::runtime::tests).
+release_policy=tools/oneios-tool/crates/oneios-tool/src/release/runtime.rs
+grep -qF ONEIOS_ALLOW_LEGACY_METAL "$release_policy" \
+  || fail "oneios-tool release must gate legacy 624bab3 publishing behind ONEIOS_ALLOW_LEGACY_METAL=1"
 
 # M-1: Fixed, locked RAM default (ram-giveback=0, ram-ondemand=0) and Python refusal intact.
 grep -qE '^[[:space:]]*ram_giveback:[[:space:]]*false,' runtime/xnuhost/src/config.rs \
@@ -91,6 +90,15 @@ grep -qF 'oneios_phone::kb::stage_to(' tools/oneios-tool/crates/oneios-tool/src/
   || fail "tools/oneios-tool/crates/oneios-tool/src/build_package.rs must stage lib/kb/<build>/ into the runtime package"
 if [ -d app/app-android/app/src/full/assets/kb ] || ls -d app/app-android/app/src/full/assets/kb-* >/dev/null 2>&1; then
   fail "app/app-android/app/src/full/assets/kb* must not be bundled in the OneOS APK (prelink kb lives in runtime lib/kb/)"
+fi
+
+# M-3: The Metal stage edits and the code under userland/metal run in every Metal process, backboardd among them, whose
+# sandbox ends the process at a syscall it denies (zm64: `deny(1) syscall-unix 482`, the thread clock, crash-looped
+# backboardd and iOS never came up). None of them reads a CPU clock or usage by syscall.
+if grep -nE 'CLOCK_(THREAD|PROCESS)_CPUTIME_ID|thread_self(usage|counts)|proc_pid_rusage|getrusage\(' \
+  tools/oneios-tool/crates/oneios-ios/src/metal.rs $(find userland/metal -path userland/metal/rt/patches -prune -o \
+  -type f \( -name '*.inc' -o -name '*.mm' -o -name '*.m' -o -name '*.c' -o -name '*.cpp' -o -name '*.h' \) -print); then
+  fail "the Metal stage edits and userland/metal must not read a CPU clock by syscall (backboardd's sandbox denies it)"
 fi
 
 if [ "$bad" = 0 ]; then

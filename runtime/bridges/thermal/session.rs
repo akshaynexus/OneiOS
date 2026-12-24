@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! The thermal bridge's session (thermal.c's second half): the worker that reads the sensors from the start (the cap
-//! is the host's own protection and does not wait for the guest), its two listeners, the load line.
+//! is the host's own protection and does not wait for the guest), its listeners, the load line.
 
+use super::procs::{self, Procs};
 use super::{
     deci_text, decide, dwell_cap, from_hal, level_name, parse_limits, Clocks, HostLoad, Limits, Raw, Sensors, State,
     TrebleZones,
@@ -45,6 +46,15 @@ pub struct Options {
     /// 0: none (today). `thermal-cap-dwell-ms`: once the step stands, a lower one applies only after this long (a
     /// raise applies at once); see [`super::dwell_cap`] and the S24 Ultra's threshold ride it stops.
     pub cap_dwell_ms: u32,
+}
+
+/// The S25 Ultra profile for load accounting and native thermal backoff.
+pub fn is_s25_ultra(facts: &crate::hw::HostFacts) -> bool {
+    // SM8750 alone also matches the base S25. Require the Ultra's model or board.
+    crate::hw::host_find("galaxy-s25-ultra").is_some_and(|device| {
+        device.models.iter().any(|prefix| facts.model.starts_with(prefix))
+            || device.devices.iter().any(|name| facts.device.eq_ignore_ascii_case(name))
+    })
 }
 
 impl Options {
@@ -120,6 +130,7 @@ struct Run {
     quit: bool,
     cap_fn: Option<Listener>,
     report_fn: Option<Listener>,
+    sample_fn: Option<Listener>,
     now: State,
     sent: State,
     sent_ms: u64,
@@ -132,6 +143,8 @@ struct Run {
     battery_units: Units,
     /// The last clocks sample (the "thermal: N s clocks:" line, with the load line).
     clocks: Clocks,
+    procs: Option<Procs>,
+    watch: Vec<i32>,
     hal_failed: bool,
     /// Where the case came from in the treble backend: "SKIN" from the HAL, or "lrp"/"ap thermistor"/"unknown" when
     /// the HAL left SKIN out and the files answered (the open line says which).
@@ -261,8 +274,38 @@ impl Shared {
         let (now, stat_text) = HostLoad::read_with_stat(&self.sensors.root, &mut run.battery_units);
         let page = xh_core::sys::page_size();
         br_info!("thermal: {}", HostLoad::line(&run.load, &now, Some(&run.now.raw), page));
+        if let Some(previous) = &run.procs {
+            // Which processes the host CPU went to (procs.rs): iOS's task processes are not in xnuhost's share. The
+            // threads of the processes that were busy in the last interval are read with it (the busy threads line).
+            let root = &self.sensors.root;
+            let mut procs = Procs::read(root, &run.watch);
+            let named: std::collections::HashMap<i32, String> = procs::busiest_host(previous, &procs, 12)
+                .into_iter()
+                .filter_map(|pid| Some((pid, procs::read_program(root, pid)?)))
+                .collect();
+            let dt = now.total().saturating_sub(run.load.total());
+            let ncpu = u64::from(now.ncpu.max(1));
+            let seconds = (now.ms.saturating_sub(run.load.ms) + 500) / 1000;
+            if let Some(line) = procs::line(previous, &procs, dt, ncpu, seconds, &|pid| named.get(&pid).cloned()) {
+                br_info!("thermal: {line}");
+            }
+            let name = |pid: i32| {
+                named.get(&pid).cloned().or_else(|| procs.procs.get(&pid).map(|p| p.comm.clone())).unwrap_or_default()
+            };
+            let doing = |pid: i32, tid: i32| procs::read_doing(root, pid, tid);
+            if let Some(line) = procs::threads_line(previous, &procs, dt, ncpu, seconds, &name, &doing) {
+                br_info!("thermal: {line}");
+            }
+            // The busy ones now: their threads are read at once (and again at the next reading), so the next line has
+            // both ends.
+            let hot = procs::hot(previous, &procs, dt, ncpu);
+            let new: Vec<i32> = hot.iter().copied().filter(|p| !run.watch.contains(p)).collect();
+            procs.read_threads(root, &new);
+            run.watch = hot;
+            run.procs = Some(procs);
+        }
         run.load = now;
-        let clocks = Clocks::read_with_stat(&self.sensors.root, stat_text.as_deref(), Some(&run.clocks));
+        let clocks = Clocks::sample(&self.sensors.root, stat_text.as_deref(), Some(&run.clocks), run.procs.is_some());
         if let Some(line) = Clocks::line(&run.clocks, &clocks) {
             br_info!("thermal: {line}");
         }
@@ -271,12 +314,21 @@ impl Shared {
 
     fn worker(&self) {
         let mut run = lock(&self.run);
+        let mut last_sample = 0;
         while !run.quit {
             run = self.wake.wait_timeout(run, self.poll).unwrap_or_else(PoisonError::into_inner).0;
             if run.quit {
                 break;
             }
             self.step(&mut run);
+            // Preserve the existing readings between 30 s host summaries for
+            // short motion tests. No extra sensor reads, even on listener wakes.
+            let sample_ms = monotonic_ms();
+            if sample_ms.saturating_sub(last_sample) >= u64::from(POLL_MS) {
+                last_sample = sample_ms;
+                let raw = &run.now.raw;
+                br_info!("thermal: sample-ms {} case {} soc {}", sample_ms, deci_text(raw.skin), deci_text(raw.soc));
+            }
             self.load_tick(&mut run);
             let now = monotonic_ms();
             // The dwell (`cap_dwell_ms`): the cap the session runs under. A raise, and every cap when the dwell is
@@ -302,7 +354,8 @@ impl Shared {
                 run.sent = state.clone();
                 run.sent_ms = now;
             }
-            if cap_fn.is_none() && report_fn.is_none() {
+            let sample_fn = run.sample_fn.clone();
+            if cap_fn.is_none() && report_fn.is_none() && sample_fn.is_none() {
                 continue;
             }
             drop(run);
@@ -311,6 +364,9 @@ impl Shared {
             }
             if let Some(f) = report_fn {
                 f(&state); // takes the bridge's lock
+            }
+            if let Some(f) = sample_fn {
+                f(&state);
             }
             run = lock(&self.run);
         }
@@ -328,9 +384,10 @@ impl Thermal {
     pub fn open(o: &Options) -> Option<Thermal> {
         let root = o.root.clone().unwrap_or_default();
         let mut found = None;
+        let mut hal_why = String::new();
         let want_treble = hw::select(Bridge::Thermal, o.backend) == Backend::Treble;
         if want_treble {
-            let why = match hal::Hal::open(o.binder.as_deref(), hal::THERMAL_INSTANCE, hal::THERMAL) {
+            hal_why = match hal::Hal::open(o.binder.as_deref(), hal::THERMAL_INSTANCE, hal::THERMAL) {
                 Err(why) => why,
                 Ok(h) => match hal_read(&h) {
                     Ok((_, n)) if n > 0 => {
@@ -341,9 +398,6 @@ impl Thermal {
                     Err(rc) => format!("{}: getTemperatures: {}", hal::THERMAL_INSTANCE, hal::error_text(rc)),
                 },
             };
-            if found.is_none() && !hw::missing(Bridge::Thermal, &why) {
-                return None;
-            }
         }
         let (sensors, treble_supplement, source, hal_temps) = match found {
             Some((h, n)) => {
@@ -352,6 +406,13 @@ impl Thermal {
                     tz.as_ref().map_or((UNKNOWN, UNKNOWN, 0), |t| (t.trip_first, t.trip_hot, t.trip_zones));
                 let sensors = Sensors { root, zones: Vec::new(), trip_first, trip_hot, trip_zones };
                 (sensors, tz, Source::Hal(h), n)
+            }
+            None if !want_treble => {
+                let Some(sensors) = Sensors::find(&root) else {
+                    br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
+                    return None;
+                };
+                (sensors, None, Source::Files, 0)
             }
             None => {
                 let samsung = Sensors::find(&root);
@@ -362,13 +423,23 @@ impl Thermal {
                     let r = s.read();
                     r.lrp != UNKNOWN || r.ap != UNKNOWN
                 });
-                if !want_treble || samsung_specific {
+                // On Samsung hosts with explicit hw-backend-fallback=1, prefer Samsung's Sensors path (preserving
+                // existing S24/S25 fallback behavior). Otherwise allow vendor-neutral TrebleZones (classified
+                // `/sys/class/thermal` zones or discovered battery supply) even when hw-backend-fallback=0, and
+                // reserve hw::missing() strictly for gating fallback to Samsung-only paths (`lrp`/`ap`).
+                let treble_zones =
+                    TrebleZones::find(&root).filter(|tz| !tz.zones.is_empty() || tz.battery_supply.is_some());
+                if samsung_specific && hw::fallback_allowed() {
+                    if !hw::missing(Bridge::Thermal, &hal_why) {
+                        return None;
+                    }
                     let Some(sensors) = samsung else {
                         br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
                         return None;
                     };
                     (sensors, None, Source::Files, 0)
-                } else if let Some(tz) = TrebleZones::find(&root) {
+                } else if let Some(tz) = treble_zones {
+                    br_info!("hw: thermal: treble: {hal_why}; using vendor-neutral Treble sysfs thermal zones");
                     let sensors = Sensors {
                         root,
                         zones: Vec::new(),
@@ -377,11 +448,15 @@ impl Thermal {
                         trip_zones: tz.trip_zones,
                     };
                     (sensors, None, Source::TrebleFiles(tz), 0)
-                } else if let Some(sensors) = samsung {
-                    (sensors, None, Source::Files, 0)
                 } else {
-                    br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
-                    return None;
+                    if !hw::missing(Bridge::Thermal, &hal_why) {
+                        return None;
+                    }
+                    let Some(sensors) = samsung else {
+                        br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
+                        return None;
+                    };
+                    (sensors, None, Source::Files, 0)
                 }
             }
         };
@@ -413,7 +488,10 @@ impl Thermal {
         let load_ms = if o.load_ms != 0 { o.load_ms } else { LOAD_MS };
         let mut battery_units = Units::for_current(if o.environment { Units::current_override() } else { None });
         let (load, stat_text) = HostLoad::read_with_stat(&sensors.root, &mut battery_units);
-        let clocks = Clocks::read_with_stat(&sensors.root, stat_text.as_deref(), None);
+        // Restrict additional /proc and cpufreq reads to the measured SM-S938 profile.
+        let detailed = o.environment && crate::hw::host_read("", &sensors.root).is_ok_and(|facts| is_s25_ultra(&facts));
+        let procs = detailed.then(|| Procs::read(&sensors.root, &[]));
+        let clocks = Clocks::sample(&sensors.root, stat_text.as_deref(), None, detailed);
         let shared = Shared {
             sensors,
             treble_supplement,
@@ -423,7 +501,7 @@ impl Thermal {
             cap_off,
             cap_dwell_ms,
             load_ms,
-            run: Mutex::new(Run { load, battery_units, clocks, ..empty_run() }),
+            run: Mutex::new(Run { load, battery_units, clocks, procs, ..empty_run() }),
             wake: Condvar::new(),
         };
         let raw = {
@@ -528,8 +606,31 @@ impl Thermal {
         run.sent_ms = monotonic_ms();
     }
 
+    /// Optional host-side consumer of each sensor pass. Unlike guest reports this
+    /// can refresh protection for newly launched threads at a steady level.
+    pub fn on_sample(&self, listener: Option<Listener>) {
+        lock(&self.shared.run).sample_fn = listener;
+    }
+
     /// Stops the worker (the same as dropping it).
     pub fn close(self) {}
+}
+
+// Native S25 scheduling filters the background clamp downstream. The bridge
+// must still publish each transition, including a battery trip during a burst.
+#[test]
+fn report_60_soc_spike_and_battery_trip_reach_the_session_immediately() {
+    use super::{CAP_CRITICAL, HEAVY, NOMINAL, TRAPPING};
+    let read =
+        |soc, battery, prev| decide(&Limits::default(), &Raw { skin: 345, soc, battery, ..Raw::default() }, prev);
+    let cool = read(749, 280, None);
+    let spike = read(969, 280, Some(&cool));
+    let recovered = read(691, 280, Some(&spike));
+    assert_eq!((cool.level, spike.level, recovered.level), (NOMINAL, HEAVY, NOMINAL));
+    assert!(cool.changed(&spike, 1000) && spike.changed(&recovered, 1000));
+    let trip = read(969, 550, Some(&spike));
+    assert_eq!((trip.battery_level, trip.cap), (TRAPPING, CAP_CRITICAL));
+    assert!(spike.changed(&trip, 1));
 }
 
 fn empty_run() -> Run {
@@ -537,6 +638,7 @@ fn empty_run() -> Run {
         quit: false,
         cap_fn: None,
         report_fn: None,
+        sample_fn: None,
         now: State::default(),
         sent: State::default(),
         sent_ms: 0,
@@ -546,6 +648,8 @@ fn empty_run() -> Run {
         load: HostLoad::default(),
         battery_units: Units::default(),
         clocks: Clocks::default(),
+        procs: None,
+        watch: Vec::new(),
         hal_failed: false,
         case_from: "unknown",
     }

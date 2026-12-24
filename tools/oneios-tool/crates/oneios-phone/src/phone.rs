@@ -475,10 +475,19 @@ fn image_replace_script(dir: &str) -> Result<String> {
     if !fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false) {
         bail!("no folder {dir}");
     }
+    let adds_seed = fs::read_to_string(format!("{dir}/manifest.json"))
+        .ok()
+        .and_then(|text| json::parse(&text).ok())
+        .and_then(|manifest| manifest_entries(&manifest).ok())
+        .is_some_and(|files| files.iter().any(|(path, _, _)| path == "data.seed"));
     let mut script = format!("set -e; cd {STAGE}\n");
     for p in local_files(dir)? {
         plain(&p, "the file name")?;
-        if SIDECARS.contains(&p.as_str()) || is_session_config(&p) || is_overlay_maybe_new(&p) {
+        if SIDECARS.contains(&p.as_str())
+            || is_session_config(&p)
+            || is_overlay_maybe_new(&p)
+            || (p == "data.seed" && adds_seed)
+        {
             // a sidecar, session config, or a new overlay file may be new: make its folder, and add its lines to
             // the lists when missing (the fairplay/sapd patches add overlay/userland/corefp and friends that no
             // earlier staging has; xnuhost verifies only what it reads, so an unlisted overlay file is not a boot
@@ -1067,7 +1076,7 @@ pub fn validate_user_conf(text: &str, force: bool) -> Result<Vec<String>> {
     let warnings: Vec<String> = parsed.warnings.iter().map(|w| format!("line {}: {}", w.line, w.message)).collect();
     if !parsed.errors.is_empty() && !force {
         let errs: Vec<String> = parsed.errors.iter().map(|e| format!("  line {}: {}", e.line, e.message)).collect();
-        bail!("xnuhost.conf has {} error(s) (pass --force to push anyway):\n{}", parsed.errors.len(), errs.join("\n"));
+        bail!("xnuhost.conf was not pushed. Correct these settings and try again.\n{}", errs.join("\n"));
     }
     Ok(warnings)
 }
@@ -1414,6 +1423,8 @@ mod addon_tests {
         assert!(validate_user_conf("pen=auto\nencoder=auto\n", false).is_ok());
         assert!(validate_user_conf("gpu-down=top\n", false).is_err());
         assert!(validate_user_conf("gpu-down=top\n", true).is_ok());
+        let message = validate_user_conf("native-cellular\n", false).unwrap_err().to_string();
+        assert!(message.contains("line 1") && message.contains("native-cellular=0") && !message.contains("--force"));
 
         // apply_manifest_updates repairs a v0.1.54 manifest missing overlay/userland/xnuhost.conf in sorted order,
         // updates it when already present, and never inserts root xnuhost.conf.

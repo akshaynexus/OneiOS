@@ -173,6 +173,11 @@ fn up8(n: usize) -> Result<usize> {
 /// Read and fully validate an NGPUADD2 sidecar. Unlike a staging-only magic check, this rejects truncated metadata,
 /// interior NULs, bad paths and modes, trailing bytes, over-size output and a zlib stream that does not consume its record.
 pub fn read(blob: &[u8]) -> Result<Vec<AddonFile>> {
+    read_selected(blob, |_, _| Ok(true))
+}
+
+/// Validate archive structure but inflate only selected files. Callers can bound their size before decoding.
+pub fn read_selected(blob: &[u8], select: impl Fn(&str, u64) -> Result<bool>) -> Result<Vec<AddonFile>> {
     if blob.len() < 24 || blob.get(..8) != Some(b"NGPUADD2".as_slice()) {
         bail!("not NGPUADD2");
     }
@@ -225,6 +230,10 @@ pub fn read(blob: &[u8]) -> Result<Vec<AddonFile>> {
         let compressed = blob
             .get(at..at.checked_add(packed_len).ok_or_else(|| anyhow!("addon offset overflow"))?)
             .ok_or_else(|| anyhow!("{name}: cut zlib stream"))?;
+        if !select(&name, size)? {
+            at = at.checked_add(packed_padded).ok_or_else(|| anyhow!("addon offset overflow"))?;
+            continue;
+        }
         let mut decoder = flate2::read::ZlibDecoder::new(compressed);
         let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(16 << 20));
         decoder
@@ -292,9 +301,9 @@ fn check_patch(ledger: &serde_json::Value, path: &str, digest: &str) -> Result<(
     Ok(())
 }
 
-/// Both required release kernels, allowing either build at `kernel/` and the other at `kernel/<build>/`.
-/// Read the default's provenance, but never infer the required set from the directories that happen to exist:
-/// that would let an incomplete release omit a kernel and its authentication checks altogether.
+/// All required release kernels (`24A446`, `24B156`, and `24C69` when packaged at `kernel/24C69/`), allowing any
+/// supported build at `kernel/` and the others at `kernel/<build>/`. Read the default's provenance, and never infer the
+/// required base set (`24A446`, `24B156`) from directories that happen to exist.
 fn kernel_dirs(stage: &Path) -> Result<Vec<(String, PathBuf)>> {
     use std::fs;
     let kernel = stage.join("kernel");
@@ -308,21 +317,30 @@ fn kernel_dirs(stage: &Path) -> Result<Vec<(String, PathBuf)>> {
             .map(str::to_string)
             .with_context(|| format!("{}: missing kernel profile", path.display()))
     };
-    let profiles = [("24A446", "ios-27.0.1-24A446"), ("24B156", "ios-27.2.1-24B156")];
+    let required = [("24A446", "ios-27.0.1-24A446"), ("24B156", "ios-27.2.1-24B156")];
+    let optional = [("24C69", "ios-27.3-24C69")];
     let default_profile = read_profile(&kernel)?;
-    if !profiles.iter().any(|(_, profile)| *profile == default_profile) {
+    if !required.iter().chain(optional.iter()).any(|(_, profile)| *profile == default_profile) {
         bail!("unsupported default kernel profile {default_profile:?}");
     }
-    profiles
-        .into_iter()
-        .map(|(build, profile)| {
-            let dir = if profile == default_profile { kernel.clone() } else { kernel.join(build) };
+    let mut dirs = Vec::new();
+    for (build, profile) in required {
+        let dir = if profile == default_profile { kernel.clone() } else { kernel.join(build) };
+        if read_profile(&dir)? != profile {
+            bail!("{}: expected kernel profile {profile}", dir.display());
+        }
+        dirs.push((build.to_string(), dir));
+    }
+    for (build, profile) in optional {
+        let dir = if profile == default_profile { kernel.clone() } else { kernel.join(build) };
+        if profile == default_profile || dir.is_dir() {
             if read_profile(&dir)? != profile {
                 bail!("{}: expected kernel profile {profile}", dir.display());
             }
-            Ok((build.to_string(), dir))
-        })
-        .collect()
+            dirs.push((build.to_string(), dir));
+        }
+    }
+    Ok(dirs)
 }
 
 /// Read-only release validation; this neither installs add-ons nor changes guest policy.
@@ -400,15 +418,28 @@ pub fn merge(existing: &[AddonFile], added: &[AddonFile]) -> Result<Vec<AddonFil
     Ok(files)
 }
 
-/// `ios addon --merge ADDON --replace`: drop from `existing` every file whose path one of `added` brings, and with
-/// `whole_camera` every `camera/` file (hosted 0090's folder holds only the capture plug-in, so a rebuilt plug-in
-/// replaces all of it, stale names included). The names dropped, in order. Used to rebuild one component of a staged
-/// addon (Boot 15, 2026-12-06: a camera fix over the Metal + camera + sapd sidecar) without assembling it again.
+/// Extract the `addons/<Name>.bundle/` prefix if `path` is inside a guest plug-in bundle.
+fn addon_bundle_prefix(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("addons/")?;
+    let (dir, _) = rest.split_once('/')?;
+    if dir.ends_with(".bundle") && dir.len() > ".bundle".len() {
+        Some(&path[.."addons/".len() + dir.len() + 1])
+    } else {
+        None
+    }
+}
+
+/// `ios addon --merge ADDON --replace`: drop from `existing` every file whose path one of `added` brings, every stale
+/// member of any `addons/<Name>.bundle/` that `added` replaces (e.g. removing `libvulkan_freedreno.dylib` when
+/// switching from `metal2vulkan-rt` to `UniXNU/NativeMetal`), and with `whole_camera` every `camera/` file (hosted
+/// 0090's folder holds only the capture plug-in, so a rebuilt plug-in replaces all of it, stale names included).
 pub fn replace(existing: &mut Vec<AddonFile>, added: &[AddonFile], whole_camera: bool) -> Vec<String> {
     let new: BTreeSet<&str> = added.iter().map(|(name, _, _)| name.as_str()).collect();
+    let replaced_bundles: BTreeSet<&str> = added.iter().filter_map(|(name, _, _)| addon_bundle_prefix(name)).collect();
     let mut dropped = Vec::new();
     existing.retain(|(name, _, _)| {
-        let out = new.contains(name.as_str()) || (whole_camera && name.starts_with("camera/"));
+        let in_replaced_bundle = addon_bundle_prefix(name).is_some_and(|prefix| replaced_bundles.contains(prefix));
+        let out = new.contains(name.as_str()) || in_replaced_bundle || (whole_camera && name.starts_with("camera/"));
         if out {
             dropped.push(name.clone());
         }
@@ -717,6 +748,27 @@ mod tests {
         let new_gpu = file("addons/NativeAdrenoMetal.publish", b"2\n");
         assert_eq!(replace(&mut files, &[new_gpu], false), ["addons/NativeAdrenoMetal.publish"]);
         assert!(files.contains(&inject) && files.len() == 2);
+        // replacing a Metal bundle drops stale bundle members (e.g. libvulkan_freedreno.dylib when upgrading to UniXNU/NativeMetal)
+        let mut files = vec![
+            file("addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"old-m2v"),
+            file("addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib", b"stale-turnip"),
+            file("addons/NativeAdrenoMetal.bundle/Info.plist", b"old-plist"),
+            inject.clone(),
+        ];
+        let replacement = vec![
+            file("addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"new-nativemetal"),
+            file("addons/NativeAdrenoMetal.bundle/Info.plist", b"new-plist"),
+        ];
+        let dropped = replace(&mut files, &replacement, false);
+        assert_eq!(
+            dropped,
+            [
+                "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+                "addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib",
+                "addons/NativeAdrenoMetal.bundle/Info.plist",
+            ]
+        );
+        assert_eq!(files, [inject]);
     }
 
     #[test]

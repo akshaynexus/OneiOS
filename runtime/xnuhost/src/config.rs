@@ -15,6 +15,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+pub use crate::ikernel_host::options::{detect_guest_os, GuestOs, GuestOsSetting, InputModeSetting};
 /// xh_parse_size, xh_meminfo_value, xh_proc_values: xh-core's (the same rules; a size that overflows is refused).
 pub use xh_core::fs::{meminfo_value, proc_values};
 use xh_core::log::Level;
@@ -189,6 +190,13 @@ named!(
     Mode { Takeover = "takeover", Bench = "bench" }
 );
 named!(
+    /// engine=: what runs iOS. xnu (the default: Apple's XNU hosted in this process, vCPUs and virtio) or ikernel
+    /// (`--mode ikernel`: the ikernel executable runs iOS's processes as Linux processes and xnuhost is its driver bridge
+    /// and supervisor, ikernel_host/; docs/booter.md "ikernel mode"). `runtime=` is the runtime folder, so the switch is
+    /// named `engine=`; `mode=ikernel` sets it too.
+    Engine { Xnu = "xnu", Ikernel = "ikernel" }
+);
+named!(
     /// session-mode=: hosted (built-in default for unknown/other phones: iOS runs beside One UI) or takeover (Android
     /// takeover, docs/booter.md 2.9d: default on S23/S24/S25/S26 Snapdragon Galaxy flagships when mode=takeover and
     /// input=1; turns the native touchscreen's grab on unless touch-exclusive= was given; explicit session-mode=hosted
@@ -265,6 +273,11 @@ named!(
     PenRotate { Auto = "auto", R0 = "0", R90 = "90", R180 = "180", R270 = "270" }
 );
 named!(
+    /// panel-rotate=: iKernel's picture turned clockwise on a panel whose KMS mode is wider than tall (issue 396: the
+    /// Galaxy Z Fold5's inner panel scans 2176x1812 and stands upright at 1812x2176); auto: the host phone's, else 0.
+    PanelRotate { Auto = "auto", R0 = "0", R90 = "90", R270 = "270" }
+);
+named!(
     /// encoder=: off (the default until a phone session proves it) | auto: the video encoder bridge
     /// (runtime/bridges/encoder), /arm-io/virtio-media-0 with a media-host-pool: the phone's MediaCodec through the
     /// oneios-encoder helper in a session (the bridges on), the stand-in encoder inside xnuhost with the bridges off (a
@@ -333,7 +346,7 @@ pub struct ProductionFusesDecision {
 }
 
 /// Whether the last whitespace-delimited `<key>=<value>` token in `boot_args` sets `<key>` to `0`.
-fn boot_arg_is_zero(boot_args: &str, key: &str) -> bool {
+pub(crate) fn boot_arg_is_zero(boot_args: &str, key: &str) -> bool {
     boot_args
         .split_whitespace()
         .filter_map(|tok| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
@@ -405,6 +418,18 @@ impl DisplayFormat {
         match self {
             DisplayFormat::Bgrx8 => 1,
             DisplayFormat::Rgba16f => 2,
+        }
+    }
+}
+
+impl PanelRotate {
+    /// The turn in degrees for a panel of `width` x `height`. A portrait mode (a foldable's cover screen, every slab
+    /// phone) is already upright and is never turned.
+    pub fn turn(self, width: u32, height: u32) -> u32 {
+        match self {
+            PanelRotate::R90 if width > height => 90,
+            PanelRotate::R270 if width > height => 270,
+            _ => 0,
         }
     }
 }
@@ -606,6 +631,7 @@ macro_rules! take {
 
 /// The keys whose being given decides a merge or a default ([`Config::given`]).
 const GIVEN_KEYS: &[&str] = &[
+    "engine",
     "gpu",
     "gpu-level",
     "gpu-priority",
@@ -635,6 +661,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display",
     "display-format",
     "panel-fallback",
+    "ipsw-profile",
     "scale",
     "scale-fixup",
     "corner-radius",
@@ -644,6 +671,8 @@ const GIVEN_KEYS: &[&str] = &[
     "display-direct",
     "touch-exclusive",
     "touch-wake-gesture",
+    "touch-rotate",
+    "touch-rim-mm",
     "session-mode",
     "takeover-stops",
     "s25-case-cpu-cap",
@@ -651,6 +680,7 @@ const GIVEN_KEYS: &[&str] = &[
     "takeover-swappiness",
     "pen",
     "pen-rotate",
+    "panel-rotate",
     "pen-mirror",
     "sensors",
     "sensors-hz",
@@ -746,6 +776,10 @@ pub struct Config {
 
     pub session_abi: i32,
     pub mode: Mode,
+    /// engine= (xnu): what runs iOS; ikernel_host/ for `ikernel`
+    pub engine: Engine,
+    /// ikernel-* keys (ikernel_host::options): read in every mode, used with engine=ikernel only
+    pub ikernel: crate::ikernel_host::options::Settings,
     pub runtime: String,
     pub image: String,
     pub data: String,
@@ -857,6 +891,8 @@ pub struct Config {
     /// bench run) instead of PANEL_*, for a phone whose panel is not the S24 Ultra's (the Galaxy S25 and A56:
     /// 1080x2340@120). None: unset; hz 0: not given.
     pub panel_fallback: Option<PanelMode>,
+    /// Advisory IPSW build identifier only. Never changes the staged image.
+    pub ipsw_profile: Option<String>,
     /// UI scale, pixels per point: 3 (480x1040 points, the default) or 2 (720x1560)
     pub scale: u32,
     /// the QuartzCore text fixups a scale of 3 needs (scale_fixups): on by default
@@ -883,6 +919,12 @@ pub struct Config {
     pub touch_exclusive: bool,
     /// Forward a supported native touchscreen wake event in Takeover (default on).
     pub touch_wake_gesture: bool,
+    /// touch-rotate=0|90|180|270 (default 0): clockwise degrees applied to iKernel touchscreen coordinates.
+    pub touch_rotate: u32,
+    /// touch-rim-mm=N (0..20, default 0): snap the DOWN sample of a contact starting within N millimetres
+    /// of the top or bottom panel edge to 0.0 or 1.0 so iOS recognizes status bar, Control Center and
+    /// Home swipes (iDroid's PanelView RIM_MM). MOVE/UP stay at the digitizer's coordinates.
+    pub touch_rim_mm: u32,
     /// session-mode=hosted (default: the session as before, byte for byte) or takeover (the opt-in Android takeover,
     /// docs/booter.md 2.9d: the host table must allow it, mode=takeover); given("session-mode"): the command line wins
     /// over the image set's
@@ -908,6 +950,7 @@ pub struct Config {
     pub input_script: String,
     pub pen: Pen,
     pub pen_rotate: PenRotate,
+    pub panel_rotate: PanelRotate,
     /// pen-mirror=1: then mirrored left to right
     pub pen_mirror: bool,
     pub sensors: Sensors,
@@ -1120,6 +1163,9 @@ pub struct Config {
     pub host_root: String,
     pub host: Option<Host>,
     pub host_line: String,
+    /// Automatic profiles require iKernel's hardware Metal path. Also latched
+    /// by the switch preflight across the transition to the session namespace.
+    pub require_metal: bool,
     // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
     confirmed_s24_ultra_b: bool,
     native_touch_wake_host: bool,
@@ -1146,6 +1192,30 @@ fn text(value: &str, size: usize) -> Result<String, BadSetting> {
     }
 }
 
+/// Only include names from the switch catalog. A malformed line can contain private text.
+fn missing_value_hint(key: &str) -> String {
+    if let Some(s) = oneios_switches::switch(key) {
+        let hint = s.rule().value_error(key, true);
+        return if s.place == oneios_switches::Place::BootArg {
+            format!("Put {key} in boot-args-add. {hint}")
+        } else {
+            hint
+        };
+    }
+    if let Some(k) = oneios_switches::key_named(key) {
+        return k.rule().value_error(key, true);
+    }
+    "Use KEY=VALUE for a setting or start a comment with #.".to_owned()
+}
+
+fn file_setting_error(path: &str, number: usize, key: &str, empty: bool) -> ConfigError {
+    let prefix = format!("{path}:{number}: bad setting {key}");
+    if empty && (oneios_switches::switch(key).is_some() || oneios_switches::key_named(key).is_some()) {
+        return ConfigError::new(format!("{prefix}. {}", missing_value_hint(key)));
+    }
+    ConfigError::new(bad_setting_message(&prefix, key))
+}
+
 /// Extra validation detail for keys that report expected values on error (preserves existing error text for other keys).
 fn bad_setting_message(prefix: &str, key: &str) -> String {
     match key {
@@ -1154,6 +1224,9 @@ fn bad_setting_message(prefix: &str, key: &str) -> String {
         "gunyah-vcpus" => format!("{prefix} (expected a whole number in 0..={MAX_CPUS})"),
         "gunyah-crosvm" => format!("{prefix} (expected a path shorter than 512 bytes)"),
         "gunyah-force" => format!("{prefix} (expected 0, 1, no, yes, false, or true)"),
+        "ikernel-os" => format!("{prefix} (expected one of: auto, ios, macos)"),
+        "ikernel-panel" => format!("{prefix} (expected auto or WxH in 320..=7680 x 240..=4320)"),
+        "ikernel-input" => format!("{prefix} (expected one of: auto, trackpad, touch-mouse)"),
         _ => prefix.to_owned(),
     }
 }
@@ -1344,6 +1417,8 @@ impl Config {
             unsupported_display: None,
             session_abi: 1,
             mode: Mode::Takeover,
+            engine: Engine::Xnu,
+            ikernel: crate::ikernel_host::options::Settings::default(),
             runtime: String::new(),
             image: String::new(),
             data: String::new(),
@@ -1397,6 +1472,7 @@ impl Config {
             height: 0,
             hz: 0,
             panel_fallback: None,
+            ipsw_profile: None,
             scale: 3,
             scale_fixup: true,
             corner_radius: 0,
@@ -1408,6 +1484,8 @@ impl Config {
             display_direct: true,
             touch_exclusive: false, // the touchscreen grab: a bench preview, or session-mode=takeover (which turns it on)
             touch_wake_gesture: true,
+            touch_rotate: 0,
+            touch_rim_mm: 0,
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
             s25_case_cpu_cap: false,
@@ -1418,6 +1496,7 @@ impl Config {
             input_script: String::new(),
             pen: Pen::Off,
             pen_rotate: PenRotate::Auto,
+            panel_rotate: PanelRotate::Auto,
             pen_mirror: false,
             sensors: Sensors::Auto, // on by default since 2026-11-25 (the owner: every new fix on); off: no socket opened
             sensors_hz: 50,
@@ -1509,6 +1588,7 @@ impl Config {
             host_root: String::new(),
             host: None,
             host_line: String::new(),
+            require_metal: false,
             confirmed_s24_ultra_b: false,
             native_touch_wake_host: false,
             s24_motion_coalesce_host: false,
@@ -1545,6 +1625,17 @@ impl Config {
         let fmt_ok = |ok: bool| if ok { Ok(()) } else { Err(SetError::BadValue) };
         match key {
             "session-abi" => self.session_abi = parse::atoi(value),
+            // `--mode ikernel`: the session is still the OneOS one (mode=takeover); what runs iOS changes.
+            "mode" if value == "ikernel" => {
+                self.engine = Engine::Ikernel;
+                self.given.insert("engine");
+            }
+            "engine" => self.engine = named(Engine::parse(value))?,
+            _ if key.starts_with("ikernel-") => match self.ikernel.set(key, value) {
+                Ok(()) => {}
+                Err(crate::ikernel_host::options::KeyError::Unknown) => return Err(SetError::UnknownKey),
+                Err(crate::ikernel_host::options::KeyError::Bad) => return Err(SetError::BadValue),
+            },
             "mode" => {
                 text(value, 16)?;
                 match Mode::parse(value) {
@@ -1637,6 +1728,7 @@ impl Config {
             }
             // WxH or WxH@HZ: the mode a session assumes when the panel cannot be read (panel_fallback)
             "panel-fallback" => self.panel_fallback = Some(panel_fallback(value).ok_or(BadSetting)?),
+            "ipsw-profile" => self.ipsw_profile = Some(text(value, 32)?),
             "scale" => {
                 let scale = parse::atoi(value) as u32;
                 fmt_ok(scale == 2 || scale == 3)?;
@@ -1668,6 +1760,16 @@ impl Config {
             "display-direct" => self.display_direct = flag(value)?,
             "touch-exclusive" => self.touch_exclusive = flag(value)?,
             "touch-wake-gesture" => self.touch_wake_gesture = flag(value)?,
+            "touch-rotate" => {
+                self.touch_rotate = match value {
+                    "0" => 0,
+                    "90" => 90,
+                    "180" => 180,
+                    "270" => 270,
+                    _ => return Err(SetError::BadValue),
+                };
+            }
+            "touch-rim-mm" => self.touch_rim_mm = number(value, 0, 20)?,
             // hosted (the default) or takeover (docs/booter.md 2.9d): the finish checks the host table and the mode
             "session-mode" => self.session_mode = named(SessionMode::parse(value))?,
             // the switch's stop list in session-mode=takeover: checked here, done by the switch
@@ -1683,6 +1785,9 @@ impl Config {
             "touch-sleep" => self.touch_sleep = flag(value)?,
             "pen" => self.pen = named(Pen::parse(value))?,
             "pen-rotate" => self.pen_rotate = named(PenRotate::parse(value))?,
+            "panel-rotate" => {
+                self.panel_rotate = if value == "off" { PanelRotate::R0 } else { named(PanelRotate::parse(value))? };
+            }
             "pen-mirror" => self.pen_mirror = flag(value)?,
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
@@ -1878,12 +1983,11 @@ impl Config {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (key, value) = line.split_once('=').ok_or_else(ConfigError::silent)?;
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| ConfigError::new(format!("{path}:{}: {}", index + 1, missing_value_hint(line))))?;
             if self.set(key, value).is_err() {
-                return Err(ConfigError::new(bad_setting_message(
-                    &format!("{path}:{}: bad setting {key}", index + 1),
-                    key,
-                )));
+                return Err(file_setting_error(path, index + 1, key, value.is_empty()));
             }
         }
         Ok(())
@@ -1906,8 +2010,11 @@ impl Config {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                self.conf_warnings
-                    .push(format!("{path}:{}: ignoring malformed line (expected KEY=VALUE): {line}", index + 1));
+                self.conf_warnings.push(format!(
+                    "{path}:{}: ignoring malformed line. {}",
+                    index + 1,
+                    missing_value_hint(line)
+                ));
                 continue;
             };
             if key.is_empty() || key.bytes().any(is_c_space) {
@@ -1920,10 +2027,7 @@ impl Config {
                     self.conf_warnings.push(format!("{path}:{}: ignoring unknown key {key}", index + 1));
                 }
                 Err(SetError::BadValue) => {
-                    return Err(ConfigError::new(bad_setting_message(
-                        &format!("{path}:{}: bad setting {key}", index + 1),
-                        key,
-                    )));
+                    return Err(file_setting_error(path, index + 1, key, value.is_empty()));
                 }
             }
         }
@@ -1937,6 +2041,7 @@ impl Config {
 
     /// [`Config::args`] with the environment read through `env` (the tests).
     pub fn args_with_env(&mut self, argv: &[String], env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
+        self.require_metal |= env("ONEIOS_REQUIRE_METAL").as_deref() == Some("1");
         const ENVS: &[(&str, &str)] = &[
             ("ONEIOS_SESSION_ABI", "session-abi"),
             ("ONEIOS_MODE", "mode"),
@@ -2011,18 +2116,27 @@ impl Config {
         // <stage>/config/xnuhost.conf < ONEIOS_CONFIG / CLI (--config, --set, flags). Not read for a selftest.
         let mut image = Config::new();
         if !self.selftest {
+            let standalone_ikernel = self.engine == Engine::Ikernel
+                && (self.ikernel.was_set("ikernel-root") || !self.ikernel.root.is_empty());
             if self.image.is_empty() {
-                return Err(ConfigError::new("--image DIR is required"));
+                if !standalone_ikernel {
+                    return Err(ConfigError::new("--image DIR is required"));
+                }
+                if let Some(user_conf) = separate_config_path(&self.ikernel.root, &self.data) {
+                    image.file_lenient(&user_conf)?;
+                    self.conf_warnings.append(&mut image.conf_warnings);
+                }
+            } else {
+                image.file_lenient(&format!("{}/xnuhost.conf", self.image))?;
+                // The userland hook's defaults of this image (legacy fallback and image-specific defaults such as scale= or 20F66 fixups).
+                image.file_lenient(&format!("{}/overlay/userland/xnuhost.conf", self.image))?;
+                // Separate mutable user/session config outside `image/` (on the phone: `/data/config/xnuhost.conf`,
+                // host `/data/local/tmp/oneios/config/xnuhost.conf`), overriding image-bundled defaults.
+                if let Some(user_conf) = separate_config_path(&self.image, &self.data) {
+                    image.file_lenient(&user_conf)?;
+                }
+                self.conf_warnings.append(&mut image.conf_warnings);
             }
-            image.file_lenient(&format!("{}/xnuhost.conf", self.image))?;
-            // The userland hook's defaults of this image (legacy fallback and image-specific defaults such as scale= or 20F66 fixups).
-            image.file_lenient(&format!("{}/overlay/userland/xnuhost.conf", self.image))?;
-            // Separate mutable user/session config outside `image/` (on the phone: `/data/config/xnuhost.conf`,
-            // host `/data/local/tmp/oneios/config/xnuhost.conf`), overriding image-bundled defaults.
-            if let Some(user_conf) = separate_config_path(&self.image, &self.data) {
-                image.file_lenient(&user_conf)?;
-            }
-            self.conf_warnings.append(&mut image.conf_warnings);
         }
         // The host bridges change the phone's state (a tap, routing rules, the motor): on in a session. bridges=,
         // wifi=, bluetooth= and haptics= of the image set apply when the command line has none (until 2026-11-21 they
@@ -2072,6 +2186,7 @@ impl Config {
         take!(self, image, "s25-case-cpu-cap", s25_case_cpu_cap);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
         take!(self, image, "takeover-swappiness", takeover_swappiness);
+        take!(self, image, "engine", engine);
         // display= of the image set (image/xnuhost.conf or overlay/userland/xnuhost.conf): until 2026-11-27 it was
         // parsed into `image` and dropped, so display=drm in takeover left xnuhost on shm while the switch stopped
         // surfaceflinger and skipped oneios-display (black panel). The command line still wins.
@@ -2083,6 +2198,8 @@ impl Config {
         }
         take!(self, image, "touch-exclusive", touch_exclusive);
         take!(self, image, "touch-wake-gesture", touch_wake_gesture);
+        take!(self, image, "touch-rotate", touch_rotate);
+        take!(self, image, "touch-rim-mm", touch_rim_mm);
         // session-mode= of the image set / session config when the command line has none.
         take!(self, image, "session-mode", session_mode);
         if self.selftest {
@@ -2098,6 +2215,21 @@ impl Config {
         }
         // The host phone's defaults (onebridges::hw), under both: the command line > the image set > the table > built in.
         let (device, auto_backend) = self.host_device_layer(&image)?;
+        if self.require_metal {
+            if self.mode != Mode::Takeover
+                || (self.given("engine") || image.given("engine")) && self.engine != Engine::Ikernel
+            {
+                return Err(ConfigError::new("automatic profiles require engine=ikernel with hardware Metal"));
+            }
+            self.engine = Engine::Ikernel;
+            if self.given("session-mode") || image.given("session-mode") {
+                if self.session_mode != SessionMode::Takeover {
+                    return Err(ConfigError::new("automatic profiles require session-mode=takeover"));
+                }
+            } else {
+                self.session_mode = SessionMode::Takeover;
+            }
+        }
         // session-mode= of the host device table (under CLI and image/user xnuhost.conf): a device default of
         // takeover applies only in a OneOS session with input enabled (mode=takeover, input=1) so bench and
         // --no-input runs stay hosted unless session-mode=takeover was explicitly requested.
@@ -2119,22 +2251,13 @@ impl Config {
                 "touch-exclusive=1 requires session-mode=takeover, or mode=bench, display=shm, input=1, bridges=0",
             ));
         }
-        // session-mode=takeover (docs/booter.md 2.9d): only in the OneOS session, only where the host table allows it (the
-        // switch asked --host-info before it stopped One UI; this is the same rule, for a command line that did not), and
-        // with input: it turns the native touchscreen's grab on unless touch-exclusive= was given.
+        // session-mode=takeover (docs/booter.md 2.9d): only in the OneOS session and with input: it turns the native
+        // touchscreen's grab on unless touch-exclusive= was given. Every phone may run it. The host table says only where
+        // it was tested (takeover: true); on any other phone (or one with no row) the session logs a warning
+        // (takeover_untested_warning) and goes on.
         if takeover_mode {
             if self.mode != Mode::Takeover {
                 return Err(ConfigError::new("session-mode=takeover needs mode=takeover (the OneOS session)"));
-            }
-            match self.host {
-                Some(h) if h.0.takeover => {}
-                _ => {
-                    return Err(ConfigError::new(format!(
-                        "session-mode=takeover is not supported on this phone ({}): the host table \
-                         (runtime/bridges/hw/host_device.rs) does not allow it; session-mode=hosted is the session as before",
-                        self.host.map_or("no row of the host table", |h| h.0.name)
-                    )))
-                }
             }
             if !self.input {
                 return Err(ConfigError::new("session-mode=takeover needs input=1 (its touchscreen grab)"));
@@ -2145,6 +2268,9 @@ impl Config {
         }
         if !self.given("gpu") {
             self.gpu = if image.given("gpu") { image.gpu } else { device.gpu };
+        }
+        if self.require_metal && self.gpu == Gpu::TwoD {
+            return Err(ConfigError::new("automatic profiles require hardware Metal, remove gpu=2d"));
         }
         if self.host.is_some_and(|host| host.0.name == "galaxy-a35") {
             if self.gpu == Gpu::ThreeD {
@@ -2185,6 +2311,12 @@ impl Config {
         take!(self, image, "display-drm-gpu-blit", display_drm_gpu_blit);
         if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
             self.display_ack_send = device.display_ack_send;
+        }
+        if !self.given("touch-rim-mm") && !image.given("touch-rim-mm") && device.given("touch-rim-mm") {
+            self.touch_rim_mm = device.touch_rim_mm;
+        }
+        if !self.given("touch-rotate") && !image.given("touch-rotate") && device.given("touch-rotate") {
+            self.touch_rotate = device.touch_rotate;
         }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
@@ -2275,6 +2407,9 @@ impl Config {
         }
         take!(self, image, "cpu-fast-first", cpu_fast_first);
         take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
+        if !self.given("cpu-pin-core-ctl") && !image.given("cpu-pin-core-ctl") && device.given("cpu-pin-core-ctl") {
+            self.cpu_pin_core_ctl = device.cpu_pin_core_ctl;
+        }
         take!(self, image, "wifi-cell-if-no-wifi", wifi_cell_if_no_wifi);
         if !self.given("wifi-cell-if-no-wifi")
             && !image.given("wifi-cell-if-no-wifi")
@@ -2323,6 +2458,12 @@ impl Config {
         }
         // panel-fallback: the command line's, else the image set's, else the host phone's
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
+        // panel-rotate: the same order. auto leaves the host phone's.
+        take!(self, image, "panel-rotate", panel_rotate);
+        if self.panel_rotate == PanelRotate::Auto {
+            self.panel_rotate = device.panel_rotate;
+        }
+        self.ipsw_profile = self.ipsw_profile.take().or(image.ipsw_profile.clone()).or(device.ipsw_profile.clone());
         take!(self, image, "display-direct", display_direct);
         take!(self, image, "display-format", display_format);
         // The KMS back end scans out 32-bit pixels: half floats only go to a display helper (shm) or nowhere.
@@ -2488,6 +2629,10 @@ impl Config {
         if self.disks.is_empty() {
             self.disks = image.disks.clone();
         }
+        // engine=ikernel: no kernel, no disks, no guest RAM (finish_ikernel).
+        if self.engine == Engine::Ikernel {
+            return self.finish_ikernel(&image, &device);
+        }
         if self.kernel.is_empty() {
             match exists(&self.image, "kernel.kc").or_else(|| exists(&self.image, "kernel.macho")) {
                 Some(path) => self.kernel = path,
@@ -2501,6 +2646,56 @@ impl Config {
             self.image_disks()?;
         }
         self.finish_ram(&image, &device, can_lock)
+    }
+
+    /// engine=ikernel's finish (ikernel_host/): the ikernel-* keys of the image set and the session config under the
+    /// command line's, the paths filled, the panel driven by DRM takeover at its own mode. Nothing of the hosted
+    /// machine: no kernel, no disks and no guest RAM block (finish_ram does not run: ram=, ram-percent=, the fit, the
+    /// lock and the prefault size a block this mode does not have; iOS's processes allocate like any Linux process).
+    fn finish_ikernel(&mut self, image: &Config, device: &Config) -> Result<(), ConfigError> {
+        self.ikernel.merge_under(&image.ikernel);
+        take!(self, image, "ram-session-reserve", ram_session_reserve);
+        if !self.given("ram-session-reserve")
+            && !image.given("ram-session-reserve")
+            && device.given("ram-session-reserve")
+        {
+            self.ram_session_reserve = device.ram_session_reserve;
+        }
+        if self.require_metal && self.ikernel.gpu_host != "auto" {
+            return Err(ConfigError::new("automatic profiles require ikernel-gpu-host=auto"));
+        }
+        let (runtime, image_dir, data, host_root) =
+            (self.runtime.clone(), self.image.clone(), self.data.clone(), self.host_root.clone());
+        self.ikernel.resolve(&runtime, &image_dir, &data, &|p| {
+            if p.starts_with("/dev/") {
+                if host_root.is_empty() {
+                    Path::new(p).exists()
+                } else {
+                    Path::new(&format!("{host_root}{p}")).exists()
+                }
+            } else {
+                Path::new(p).is_file()
+            }
+        });
+        if self.require_metal && self.ikernel.gpu_host().is_none() {
+            return Err(ConfigError::new(
+                "automatic profiles need the bundled bin/ikernel-gpuhost and ikernel-gpu-host=auto",
+            ));
+        }
+        if !self.given("display") && !image.given("display") {
+            self.display = DisplayBackend::Drm;
+        }
+        if self.display != DisplayBackend::Drm {
+            return Err(ConfigError::new("engine=ikernel shows iOS by DRM takeover: it needs display=drm"));
+        }
+        // iOS draws at the panel's own size: the frame is the panel's mode (display::init reads it from KMS).
+        self.width = 0;
+        self.height = 0;
+        self.ram_bytes = 0;
+        self.ram_lock_expected = false;
+        self.ram_lock_fit = 0;
+        self.ram_fit = 0;
+        Ok(())
     }
 
     /// The image set's volumes (oneios-tool build image): read-only APFS containers, in this order; the Data store; the
@@ -2772,17 +2967,58 @@ impl Config {
             self.host_line = if self.host_device.eq_ignore_ascii_case("none") {
                 "host: detection off (host-device=none): today's defaults".to_owned()
             } else {
-                // Unknown Android phones lack verified native Samsung evdev FF support: default haptics to the
-                // Treble IVibrator HAL (with evdev fallback) unless CLI/image already configured hw-backend(-haptics).
-                let haptics_default =
-                    facts.props && over.all == Backend::Unset && over.one[Bridge::Haptics as usize] == Backend::Unset;
-                if haptics_default {
+                // Unknown non-Samsung Android phones (Pixel, OnePlus, MediaTek, Treble GSIs) default all hardware
+                // bridges to Project Treble with fallback enabled unless CLI/image already configured hw-backend.
+                // Unlisted Samsung devices (SM-*, SC-*, SCG*, ro.soc.manufacturer=Samsung) keep their existing
+                // Samsung defaults (with haptics=treble when unconfigured); absent props stay unchanged.
+                let treble_all = facts.props && auto_backend == Backend::Treble && over.all == Backend::Unset;
+                let haptics_default = !treble_all
+                    && facts.props
+                    && over.all == Backend::Unset
+                    && over.one[Bridge::Haptics as usize] == Backend::Unset;
+                if treble_all {
+                    device.hw.all = Backend::Treble;
+                    if over.fallback.is_none() {
+                        device.hw.fallback = Some(true);
+                    }
+                } else if haptics_default {
                     device.hw.one[Bridge::Haptics as usize] = Backend::Treble;
                     if over.fallback.is_none() {
                         device.hw.fallback = Some(true);
                     }
                 }
-                let defaults = if haptics_default {
+                if let Some(profile) = facts.automatic_profile(&self.host_root) {
+                    self.require_metal = true;
+                    let mut taken = Vec::new();
+                    for pair in profile.safe_config_defaults() {
+                        let Some((key, value)) = pair.split_once('=').filter(|(k, _)| k.len() < 64) else {
+                            continue;
+                        };
+                        if !device_key(key) || device.set(key, value).is_err() {
+                            continue;
+                        }
+                        if self.given_above(image, &over, key, value) {
+                            taken.push(format!("{pair} not taken (the command line or the image set gives it)"));
+                        } else {
+                            taken.push(pair);
+                        }
+                    }
+                    let defaults = if taken.is_empty() { "none (today's)".to_owned() } else { taken.join(", ") };
+                    self.host_line = format!(
+                        "host: automatic (untested), engine=ikernel metal=required {}; defaults: {}; read: {}",
+                        profile.summary(),
+                        defaults,
+                        bhw::host_describe(&facts)
+                    );
+                    return Ok((device, auto_backend));
+                }
+                let defaults = if treble_all {
+                    if over.fallback.is_none() {
+                        "today's defaults, hw-backend=treble, hw-backend-fallback=1"
+                    } else {
+                        "today's defaults, hw-backend=treble"
+                    }
+                } else if haptics_default {
                     "today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1"
                 } else {
                     "today's defaults"
@@ -2863,7 +3099,9 @@ impl Config {
 
     /// --host-info (session::main): the host table's row for this phone, the one line (without its line break) for the
     /// OneOS switch's preflight (oneos/interface.md 4a): "host-info: device=galaxy-s24-ultra takeover=yes (matched by
-    /// ro.product.model=SM-S928B)", or "host-info: device=none takeover=no (unknown phone; read: ...)". It reads what
+    /// ro.product.model=SM-S928B)", or "host-info: device=none takeover=untested (unknown phone; read: ...)". takeover=yes:
+    /// the takeover was tested on this phone; takeover=untested: it may run, not tested (the switch warns). Runtimes
+    /// up to 0.1.94 printed takeover=no there and refused it. It reads what
     /// the finish's host layer reads (the properties, three sysfs and proc files; host-device=, host-props=, host-root=
     /// from the command line or a --config file) and needs no image. Err: a property file that cannot be read (a
     /// host-device= that names no row is refused when it is set).
@@ -2881,6 +3119,15 @@ impl Config {
                 // Older switch scripts ignore this token and keep their old
                 // backend. Only the matching new wrapper can opt into DRM here:
                 // it must arrange SurfaceFlinger/composer handoff before launch.
+                let profile = self
+                    .ipsw_profile
+                    .as_deref()
+                    .or_else(|| e.config.iter().find_map(|pair| pair.strip_prefix("ipsw-profile=")))
+                    .filter(|id| {
+                        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b','))
+                    })
+                    .map(|id| format!(" ipsw-profile={id}"))
+                    .unwrap_or_default();
                 let takeover_display = if s24_ultra_performance_host(e, &facts)
                     && !self.given("display")
                     && self.display_format != DisplayFormat::Rgba16f
@@ -2890,13 +3137,21 @@ impl Config {
                     ""
                 };
                 format!(
-                    "host-info: device={} takeover={}{}{takeover_display} ({why})",
+                    "host-info: device={} takeover={}{}{takeover_display}{profile} ({why})",
                     e.name,
-                    if e.takeover { "yes" } else { "no" },
+                    if e.takeover { "yes" } else { "untested" },
                     if oneui { " clocks-top=oneui" } else { "" }
                 )
             }
-            None => format!("host-info: device=none takeover=no ({why}; read: {})", bhw::host_describe(&facts)),
+            None => match facts.automatic_profile(&self.host_root) {
+                Some(profile) => format!(
+                    "host-info: device=automatic takeover=untested engine=ikernel metal=required {}",
+                    profile.summary()
+                ),
+                None => {
+                    format!("host-info: device=none takeover=untested ({why}; read: {})", bhw::host_describe(&facts))
+                }
+            },
         })
     }
 
@@ -2945,6 +3200,19 @@ impl Config {
 
     /// The session's line in the opt-in mode only (None in session-mode=hosted: its log has no such line;
     /// docs/booter.md 2.9d).
+    /// session-mode=takeover on a phone whose row of the host table was not tested in it (takeover: false), or a phone
+    /// with no row: the warning line xnuhost logs at its start. None in hosted, and on a tested phone.
+    pub fn takeover_untested_warning(&self) -> Option<String> {
+        if self.session_mode != SessionMode::Takeover || self.host.is_some_and(|h| h.0.takeover) {
+            return None;
+        }
+        Some(format!(
+            "warning: session-mode=takeover is not tested on this phone ({}): it runs, but the touchscreen grab, the \
+             switch's stops and the way back may not work as on the tested phones (runtime/bridges/hw/host_device.rs)",
+            self.host.map_or("no row of the host table", |h| h.0.name)
+        ))
+    }
+
     pub fn takeover_line(&self) -> Option<String> {
         (self.session_mode == SessionMode::Takeover).then(|| {
             // The switch's memory steps, named only when they are not the default (takeover-reclaim=1, keep).
@@ -2956,8 +3224,12 @@ impl Config {
                 memory.push_str(&format!("; takeover-swappiness={n} (vm.swappiness for the session, put back by the return)"));
             }
             format!(
-                "session: Android takeover (session-mode=takeover; {} allows it): the native touchscreen is grabbed for iOS{}; the side keys are read, never grabbed; Android's services stopped by the switch: takeover-stops={}{}; the switch's CPU cap, its stops and the way back are the OneOS fork's",
-                self.host.map_or("?", |h| h.0.name),
+                "session: Android takeover (session-mode=takeover; {}): the native touchscreen is grabbed for iOS{}; the side keys are read, never grabbed; Android's services stopped by the switch: takeover-stops={}{}; the switch's CPU cap, its stops and the way back are the OneOS fork's",
+                match self.host {
+                    Some(h) if h.0.takeover => format!("{} allows it", h.0.name),
+                    Some(h) => format!("{} runs it untested", h.0.name),
+                    None => "no row of the host table: untested".to_owned(),
+                },
                 if self.touch_exclusive { "" } else { " (not: touch-exclusive=0 was given)" },
                 if self.takeover_stops.is_empty() { "default" } else { &self.takeover_stops },
                 memory
@@ -2970,6 +3242,11 @@ impl Config {
         match key {
             "gpu" => self.given("gpu") || image.given("gpu"),
             "panel-fallback" => self.panel_fallback.is_some() || image.panel_fallback.is_some(),
+            "panel-rotate" => {
+                let set = if self.given(key) { self.panel_rotate } else { image.panel_rotate };
+                set != PanelRotate::Auto
+            }
+            "ipsw-profile" => self.ipsw_profile.is_some() || image.ipsw_profile.is_some(),
             "hz" => {
                 self.hz != 0
                     || image.hz != 0
@@ -3006,6 +3283,8 @@ impl Config {
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
+            | "touch-rotate"
+            | "touch-rim-mm"
             | "pen"
             | "encoder"
             | "session-mode"
@@ -3145,6 +3424,9 @@ fn device_key(key: &str) -> bool {
         key,
         "gpu"
             | "panel-fallback"
+            | "panel-rotate"
+            | "cpu-pin-core-ctl"
+            | "ipsw-profile"
             | "corner-radius"
             | "artwork-subtype"
             | "boot-args-add"
@@ -3185,6 +3467,8 @@ fn device_key(key: &str) -> bool {
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
             | "s26-cellular"
+            | "touch-rotate"
+            | "touch-rim-mm"
     ) || key.starts_with("hw-backend")
 }
 
@@ -3555,6 +3839,8 @@ pub fn view_boot_args(args: &mut String, size: usize, view: u64, window: u64) ->
 /// - 24A446: the function at 0x40b1758 (0x1844b1758), entry 11 of QuartzCore's -[CADisplayMode] method list.
 /// - 24B156 (27.2.1): at 0x3f9d6f4 (0x18439d6f4), entry 11 of the same list (its 31 selectors are 24A446's), found by
 ///   the function's own bytes (one match in .01) and checked by its selector name; the original bytes are the same.
+/// - 24C69 (27.3): at 0x3fd8e44 (0x1843d8e44), verified in out/ios273-cache/dyld_shared_cache_arm64e.01; identical
+///   original instructions at 0x3fd8e94 and 0x3fd8ea8.
 pub const SCALE_FIXUPS_3X: &[(&str, &[&str])] = &[
     (
         "24A446",
@@ -3568,6 +3854,13 @@ pub const SCALE_FIXUPS_3X: &[(&str, &[&str])] = &[
         &[
             "dyld_shared_cache_arm64e.01,3f9d744,49008052,69008052", // mov w9, #2 -> mov w9, #3
             "dyld_shared_cache_arm64e.01,3f9d758,280080520895889a,680080521f2003d5", // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
+        ],
+    ),
+    (
+        "24C69",
+        &[
+            "dyld_shared_cache_arm64e.01,3fd8e94,49008052,69008052", // mov w9, #2 -> mov w9, #3
+            "dyld_shared_cache_arm64e.01,3fd8ea8,280080520895889a,680080521f2003d5", // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
         ],
     ),
 ];
@@ -3840,6 +4133,7 @@ impl Config {
         Some(match name {
             "session-mode" => self.session_mode.as_str().to_string(),
             "touch-wake-gesture" => on(self.touch_wake_gesture),
+            "touch-rotate" => self.touch_rotate.to_string(),
             "takeover-stops" if self.takeover_stops.is_empty() => "default".to_string(),
             "takeover-stops" => self.takeover_stops.clone(),
             "s25-case-cpu-cap" => on(self.s25_case_cpu_cap),
@@ -3895,6 +4189,15 @@ impl Config {
             "gunyah-vcpus" => self.gunyah_vcpus.to_string(),
             "gunyah-crosvm" => self.gunyah_crosvm.clone(),
             "gunyah-force" => on(self.gunyah_force),
+            "ikernel-features" => self.ikernel.features.clone(),
+            "ikernel-realtime" => on(self.ikernel.realtime),
+            "ikernel-hdr" => on(self.ikernel.hdr),
+            "native-cellular" => on(self.native_cellular.unwrap_or(false)),
+            "s26-cellular" => on(self.s26_cellular),
+            "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),
+            "ikernel-os" => self.ikernel.os.as_str().to_string(),
+            "ikernel-panel" => self.ikernel.panel.map_or_else(|| "auto".to_string(), |(w, h)| format!("{w}x{h}")),
+            "ikernel-input" => self.ikernel.input.as_str().to_string(),
             "identity-production-fuses" => self.identity_production_fuses.as_str().to_string(),
             _ => return None,
         })
@@ -4209,6 +4512,29 @@ pub fn fit_old_kernel(args: &mut String, size: usize) -> Result<Vec<String>, NoR
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn tests_fold_ipsw_profile() {
+    let dir = tests::testdir("fold-ipsw-profile");
+    let exynos_props = tests::s24_exynos_props(&dir);
+    for row in bhw::host_table() {
+        let mut config = Config::new();
+        config.set("host-device", row.name).unwrap();
+        if row.name == "galaxy-s24-exynos" {
+            config.set("host-props", &exynos_props).unwrap();
+        }
+        let fold = matches!(row.name, "galaxy-fold5" | "galaxy-fold6" | "galaxy-fold7");
+        assert_eq!(config.host_info_line().unwrap().contains(" ipsw-profile=24B91034"), fold);
+        if fold {
+            assert!(!row.takeover);
+            config.set("ipsw-profile", "24B156").unwrap();
+            assert!(config.host_info_line().unwrap().contains(" ipsw-profile=24B156"));
+            config.set("ipsw-profile", "bad value").unwrap();
+            assert!(!config.host_info_line().unwrap().contains(" ipsw-profile="));
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
 
 #[cfg(test)]
 mod tests_xiaomi_mi_a3 {

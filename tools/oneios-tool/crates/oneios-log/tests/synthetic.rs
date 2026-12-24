@@ -434,7 +434,7 @@ fn reports_log() -> String {
     t += "[   341.000] xnuhost I perf:   kernel: syscall    n    11001  mean  384.52  p50   40.96  p90  196.61  p99 10485.76  max  242913.6 us\n";
     t += "[   341.000] xnuhost I perf: cpu3: 19% of a core; of its wall time 28% kernel, 6% an iOS thread's turn, 66% idle; 754 traps/s; last on host CPU 3; waited for a host CPU 12% (runnable, not running)\n";
     t += "[   341.000] xnuhost I perf: qos: the iOS threads' turns, % of each vCPU's wall time (realtime/UI/default/background): cpu0 E 0/2/10/40, cpu7 P 3/30/5/0\n";
-    t += "[   342.000] xnuhost I thermal: 30 s clocks: policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%; policy7 (cpu7) busy 12%, no time counted\n";
+    t += "[   342.000] xnuhost I thermal: 30 s clocks: policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%, ceiling now 1804 MHz; policy7 (cpu7) busy 12%, no time counted\n";
     t += "[   400.000] xnuhost I thermal: on: 29 zones; case 30.6 C (lrp), SoC 52.9 C (cpu-2-1-1), battery 29.5 C; nominal; read every 5000 ms\n";
     t += "[   410.000] xnuhost I thermal: heavy (was nominal; by SoC): case 38.4 C, SoC 95.3 C (cpu-2-1-1), battery 33.8 C\n";
     t += "[   420.000] xnuhost I thermal: 30 s: host CPU 742% of 800 (sys 340%, user 347%, irq 55%), swap in 11 out 0 KiB/s, xnuhost 297%; battery 37.7 C, Full -920 mA; case 47.3 C, SoC 95.0 C (cpu-1-0-1)\n";
@@ -559,11 +559,12 @@ fn report_tables() {
             Cell::Int(1478),
             Cell::Int(2265),
             Cell::Int(33),
-            Cell::Int(33)
+            Cell::Int(33),
+            Cell::Int(1804)
         ]
     );
     // -2: the text "cpu7"; -1: no number
-    assert_eq!(ints(&tables[3].rows[1]), [342_000, 50, 7, -2, 12, -1, -1, -1, -1]);
+    assert_eq!(ints(&tables[3].rows[1]), [342_000, 50, 7, -2, 12, -1, -1, -1, -1, -1]);
     assert_eq!(
         tables[1].rows[2],
         [
@@ -776,6 +777,85 @@ fn summary_log() -> String {
     t += "[   520.000] xnuhost I input: touch: 7 frames in 50 ms, 1 contact, a frame every 7.9..8.5 ms; read 32/54/85 us after the scan (min/avg/max); the guest's next frame 9.1 ms after the touch-down\n";
     t += "[   530.000] xnuhost I memory: host MemAvailable 1500 MiB of 11084 MiB; given back 0 MiB of free pages in 0 calls (0 failed, 0 ms)\n";
     t
+}
+
+#[test]
+fn summary_separates_native_watchdog_breakpoints_and_launchd_abort() {
+    let f = Fixture::new("summary-native-exits");
+    let mut text = String::from(
+        "[1.000] xnuhost I xnuhost: session ABI 1, mode ikernel\n\
+         [2.000] xnuhost I ikernel: guest breakpoint (brk) (/system/chronod pid 57): signal 5 code 1 pc 0x10\n\
+         [3.000] xnuhost I ikernel: pid 375 (/apps/Preferences) hangs, iOS's watchdog ends it: reason\n\
+         [3.010] xnuhost I ikernel: WatchdogEvent: process-exit\n\
+         [3.020] xnuhost I ikernel: pid 375 (/apps/Preferences, host 4434) SIGKILL requested by guest pid 26 (runningboardd) namespace 10 code 0x8badf00d\n",
+    );
+    // Exercise the parallel tally, including the first event across chunks.
+    text.push_str(&"[4.000] xnuhost I unrelated\n".repeat(8200));
+    text.push_str(
+        "[5.000] xnuhost I ikernel: guest breakpoint (brk) (/apps/InputUI pid 517): signal 5 code 1 pc 0x20\n\
+         [6.000] xnuhost I ikernel: pid 517 (/apps/InputUI, host 14283) SIGKILL requested by guest pid 26 (runningboardd) namespace 15 code 0xb111b111\n\
+         [7.000] xnuhost I ikernel: abort_with_payload (pid 1 /sbin/launchd) namespace 7 code 0x1: private payload\n\
+         [8.000] xnuhost I ikernel: launchd ended (exit 134)\n\
+         [9.000] xnuhost I ikernel: end: 219 process(es) killed, exit 4\n",
+    );
+    let path = f.log("native-exits.log", &text);
+    let out = f.run(&["summary", &path]);
+    assert!(out.contains("watchdog kill(s) 1, first Preferences (pid 375) at +2.0 s (line 5)"), "{out}");
+    assert!(out.contains("breakpoint report(s) 2, first chronod (pid 57)"), "{out}");
+    assert!(out.contains("abort(s) with payload 1, first launchd (pid 1)"), "{out}");
+    assert!(!out.contains("private payload"));
+    let tail = f.run(&["summary", &path, "--since", "+4"]);
+    assert!(!tail.contains("watchdog kill(s)"));
+    assert!(tail.contains("breakpoint report(s) 1, first InputUI (pid 517)"), "{tail}");
+    let json: serde_json::Value = serde_json::from_str(&f.run(&["summary", &path, "--json"])).unwrap();
+    assert_eq!(json["end"]["short"], "exit 4 · guest launchd ended (exit 134)");
+    let deaths = json["deaths"].as_array().unwrap();
+    assert_eq!(deaths.len(), 2);
+    assert!(deaths.iter().any(|d| d["name"] == "Preferences" && d["signals"]["9"] == 1));
+    assert!(deaths.iter().any(|d| d["name"] == "launchd" && d["signals"]["6"] == 1));
+    assert!(!json.to_string().contains("private payload"));
+}
+
+#[test]
+fn summary_of_ikernel_gpu_abort_under_pressure() {
+    let f = Fixture::new("summary-native");
+    let text = "\
+[1.000] xnuhost I xnuhost: session ABI 1, mode ikernel
+[2.000] xnuhost I guest ready: first frame (it has content)
+[3.000] xnuhost I gpu-host: reims-vgpu: newRenderPipelineStateWithDescriptor:error:: made it with a precision note
+[4.000] xnuhost I ikernel: jetsam: pid 12 (Example, host 34) shed at memory level 6 (available 60 of 1000 kB)
+[5.000] xnuhost I ikernel: pid 13 (Other, host 35) SIGKILL requested by guest pid 26
+[6.000] xnuhost I gpu-host: metal2vulkan: the driver ended vkCreateGraphicsPipelines with signal 6: the pipeline is not made
+[7.000] xnuhost I gpu-host: mprotect failed on atexit array: Out of memory
+[8.000] xnuhost I gpu-host: memory allocation of 4096 bytes failed
+[9.000] xnuhost I gpu-host: fatal runtime error: Rust cannot catch foreign exceptions, aborting
+[10.000] xnuhost E ikernel: gpu-host (pid 90) ended (signal 6): returning to One UI
+[11.000] xnuhost I ikernel: end: 50 process(es) killed, exit 4
+";
+    let path = f.log("ikernel.log", text);
+    let out = f.run(&["summary", &path]);
+    assert!(out.contains("1 jetsam kill(s)"), "{out}");
+    assert!(out.contains("first: ikernel: jetsam: pid 12 shed at memory level 6 (available 60 of 1000 kB)"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("  gpu ") && l.contains("    6  5 (1 E)")), "{out}");
+    assert!(out.contains("first: gpu-host: metal2vulkan: the driver ended"), "{out}");
+    assert!(out.contains("GPU host out of memory at +6.0 s (line 7): gpu-host: mprotect failed"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("  the end ") && l.contains("ikernel: end:")), "{out}");
+    let alloc = f.run(&["summary", &path, "--since", "+7"]);
+    assert!(alloc.contains("GPU host out of memory at +7.0 s (line 8)"), "{alloc}");
+    let tail = f.run(&["summary", &path, "--since", "+8"]);
+    assert!(tail.contains("0 jetsam kill(s)") && !tail.contains("GPU host out of memory"), "{tail}");
+
+    let telem = oneios_log::telemetry::extract(text);
+    assert_eq!(telem.jetsam, 1);
+    assert!(telem.failed.iter().any(|(part, reason)| part == "gpu" && reason.contains("the driver ended")));
+    let json: serde_json::Value = serde_json::from_str(&f.run(&["summary", &path, "--json"])).unwrap();
+    let end = &json["end"];
+    assert_eq!(end["kind"], "HOST_FAULT");
+    assert_eq!(end["exit_code"], 4);
+    assert!(end["signal"].is_null());
+    assert_eq!(end["short"], "exit 4 · GPU host ended (signal 6)");
+    assert!(end["text"].as_str().unwrap().contains("out-of-memory"));
+    assert!(!end["text"].as_str().unwrap().contains("kernel panic"));
 }
 
 #[test]

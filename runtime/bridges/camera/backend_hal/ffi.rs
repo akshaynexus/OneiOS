@@ -11,15 +11,22 @@ use crate::cam_log;
 use crate::convert::Yuv;
 use crate::core::{Backend, FrameSink};
 use crate::meta::{
-    set_i32, set_u8, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_FLASH_MODE,
-    FLASH_MODE_OFF, FLASH_MODE_TORCH,
+    find as meta_find, set_i32, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_META_BYTE,
+    CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT,
 };
+use crate::msg::{CameraControl, ControlState};
 use crate::util::verbose;
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::io::Write;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+fn flush_stderr() {
+    let _ = std::io::stderr().flush();
+}
 
 macro_rules! opaque {
     ($($name:ident),*) => { $( #[repr(C)] pub struct $name { _p: [u8; 0] } )* };
@@ -97,6 +104,7 @@ extern "C" {
     fn AStatus_getExceptionCode(status: *const AStatus) -> i32;
     fn AStatus_getServiceSpecificError(status: *const AStatus) -> i32;
     fn AStatus_newOk() -> *mut AStatus;
+    fn AStatus_fromServiceSpecificError(error: i32) -> *mut AStatus;
     fn AStatus_delete(status: *mut AStatus);
     fn AParcel_getDataPosition(parcel: *const AParcel) -> i32;
     fn AParcel_setDataPosition(parcel: *const AParcel, position: i32) -> i32;
@@ -123,6 +131,14 @@ extern "C" {
     fn AParcel_readStrongBinder(parcel: *const AParcel, binder: *mut *mut AIBinder) -> i32;
     fn AHardwareBuffer_allocate(desc: *const HardwareBufferDesc, out: *mut *mut AHardwareBuffer) -> c_int;
     fn AHardwareBuffer_release(buffer: *mut AHardwareBuffer);
+    fn AHardwareBuffer_describe(buffer: *const AHardwareBuffer, out: *mut HardwareBufferDesc);
+    fn AHardwareBuffer_lock(
+        buffer: *mut AHardwareBuffer,
+        usage: u64,
+        fence: i32,
+        rect: *const c_void,
+        out: *mut *mut c_void,
+    ) -> c_int;
     fn AHardwareBuffer_lockPlanes(
         buffer: *mut AHardwareBuffer,
         usage: u64,
@@ -293,18 +309,20 @@ fn call_with_status(
     }
     if rc != STATUS_OK {
         cam_log!("hal: {what}: binder status {rc}");
+        flush_stderr();
         if !input.is_null() {
             // SAFETY: a parcel transact did not take.
             unsafe { AParcel_delete(input) };
         }
-        return Err(CallFailure::Transport);
+        return Err(CallFailure::Transaction(rc));
     }
     let reply = Reply(AParcelRef(output));
     let mut status = null_mut();
     // SAFETY: the reply parcel; the status is deleted below.
     if unsafe { AParcel_readStatusHeader(output, &mut status) } != STATUS_OK || status.is_null() {
         cam_log!("hal: {what}: no status in the reply");
-        return Err(CallFailure::Transport);
+        flush_stderr();
+        return Err(CallFailure::Transaction(0));
     }
     // SAFETY: the status read above, deleted once.
     unsafe {
@@ -316,6 +334,7 @@ fn call_with_status(
         let code = AStatus_getServiceSpecificError(status);
         AStatus_delete(status);
         cam_log!("hal: {what}: exception {exception}, camera status {code}");
+        flush_stderr();
         Err(CallFailure::Service { exception, status: code })
     }
 }
@@ -331,23 +350,53 @@ struct Stream {
     running: bool,
     submitting: bool,
     hal_buffers: bool,
+    still_hal_buffers: bool,
     width: usize,
     height: usize,
+    /// negotiated still output stream dimensions (`None` when preview-only)
+    still: Option<(usize, usize)>,
     max_inflight: usize,
+    /// The buffers each request in flight carries (frame, stream, index): a provider that gives a buffer back with
+    /// another id than ours (the Galaxy S24 Exynos gives 0) still returns it to its request and stream.
+    frame_slots: Vec<(u32, i32, usize)>,
     inflight: usize,
-    /// binder callback threads currently copying out of a locked AHardwareBuffer (outside STREAM lock)
+    /// binder callback / still worker threads currently copying out of a locked AHardwareBuffer (outside STREAM lock)
     copying: usize,
     /// one-shot flag so AHardwareBuffer_lockPlanes / plane stride failures are logged once per stream
     lock_err_logged: bool,
     buffers: Vec<Buffer>,
-    /// the preview template with our frame rate, sent with frame 0 (and updated on torch changes)
+    /// queued and in-flight still capture requests on `STILL_STREAM`
+    stills: StillPlan,
+    /// Queue shared by logical and physical results for this session only.
+    result_queue: Option<fmq::ResultQueue>,
+    physical_id: String,
+    /// Continuously tracked control metadata from CaptureResults.
+    ae: ResultAe,
+    /// one-shot bitmask for inline/FMQ result metadata logging (bit 0 = FMQ, bit 1 = inline)
+    results_said: u8,
+    /// count of benign flush errors (`code != 1`) received after `running` became false
+    flushed: u32,
+    /// the preview template with our frame rate, sent with frame 0 (and updated on torch/control changes)
     settings: Vec<u8>,
-    /// original preview template kept so torch toggles can patch CAM_TAG_FLASH_MODE cleanly
+    /// original preview template kept so control/torch/still-bias patches stay clean
     base_settings: Vec<u8>,
+    /// The current lens's HAL photo defaults. Empty when the provider has only a preview template.
+    still_settings: Vec<u8>,
+    raw_sensor: Option<raw::Sensor>,
     /// active camera id while streaming (so set_torch knows whether to patch request settings vs device AIDL)
     active_id: String,
+    /// active camera's control capabilities (active array, EV step/range, AF modes, focus/zoom ranges)
+    caps: ControlCaps,
     /// torch level in 0..=1000 applied to the active capture stream
     torch_level: u32,
+    /// live camera control overrides (AF, AE, bias, ISO, exposure duration, zoom, flash)
+    controls: ControlState,
+    /// Values at the transition to AF/AE OFF. Preserve them across unrelated request changes.
+    locked: ResultAe,
+    /// set after a one-shot AF_TRIGGER (START/CANCEL) is queued so the next request resets AF_TRIGGER to IDLE
+    pending_af_idle_reset: bool,
+    /// First frame that could have received the updated controls. Older frames are still in flight.
+    ctrl_feedback_from: Option<u32>,
     next_frame: u32,
     /// the shutter's time of each frame (frame % 64)
     stamps: [(u32, u64); 64],
@@ -358,22 +407,109 @@ struct Stream {
 // they are reached only with STREAM's lock held.
 unsafe impl Send for Stream {}
 
+impl Stream {
+    fn effective_controls(&self) -> ControlState {
+        self.caps.exposure_settings(self.locked.manual_defaults(self.controls))
+    }
+
+    /// Decide only on the preview submission path. No callback, control
+    /// handler or buffer waits for a sensor reading.
+    fn take_still(&mut self, frame: u32) -> Option<(i32, u32)> {
+        if self.stills.asks.is_empty() || !still_buffer_free(self) {
+            return None;
+        }
+        let controls = self.effective_controls();
+        let af = if self.controls.af_mode == Some(0) {
+            // A pending manual lock may still be using the automatic
+            // template. Never initiate a scan on the user's behalf here.
+            0
+        } else {
+            self.caps.focus_settings(&controls).0.unwrap_or_else(|| {
+                let template = meta_find(&self.base_settings, TAG_CONTROL_AF_MODE)
+                    .ok()
+                    .filter(|e| e.ty == CAM_META_BYTE && e.count > 0)
+                    .map_or(4, |e| e.data[0]);
+                self.caps.resolve_af_mode(template)
+            })
+        };
+        let action = self.stills.shutter(std::time::Instant::now(), &self.ae, af, controls.ae_mode != Some(0));
+        match action {
+            Shutter::Preview => None,
+            Shutter::Refocus => {
+                let retry = ControlState { af_trigger: 1, ..controls };
+                if let Some(settings) =
+                    build_control_settings_with_caps(&self.base_settings, &retry, self.torch_level, &self.caps, false)
+                {
+                    self.settings = settings;
+                    self.pending_af_idle_reset = true;
+                    self.stills.metering_from = frame;
+                    self.ctrl_feedback_from = Some(frame);
+                    cam_log!("hal: still refocus frame {frame} after af_state={}", self.ae.af_state);
+                }
+                None
+            }
+            Shutter::Ready | Shutter::FailedLock | Shutter::Deadline => {
+                let (_, tag) = self.stills.arm(true)?;
+                cam_log!(
+                    "hal: still {tag} {action:?} frame {frame} from {} af={}@{:?} ae={}@{:?} moving={:?}",
+                    self.stills.metering_from,
+                    self.ae.af_state,
+                    self.ae.af_state_frame,
+                    self.ae.ae_state,
+                    self.ae.ae_state_frame,
+                    self.ae.lens_motion.map(|(_, moving)| moving)
+                );
+                self.stills.attach(frame)
+            }
+        }
+    }
+}
+
 static STREAM: Mutex<Stream> = Mutex::new(Stream {
     session: null_mut(),
     running: false,
     submitting: false,
     hal_buffers: false,
+    still_hal_buffers: false,
     width: 0,
     height: 0,
+    still: None,
     max_inflight: 0,
+    frame_slots: Vec::new(),
     inflight: 0,
     copying: 0,
     lock_err_logged: false,
     buffers: Vec::new(),
+    stills: StillPlan::new(),
+    result_queue: None,
+    physical_id: String::new(),
+    ae: ResultAe::new(),
+    results_said: 0,
+    flushed: 0,
     settings: Vec::new(),
     base_settings: Vec::new(),
+    still_settings: Vec::new(),
+    raw_sensor: None,
     active_id: String::new(),
+    caps: ControlCaps::empty(),
     torch_level: 0,
+    controls: ControlState {
+        af_mode: None,
+        af_trigger: 0,
+        af_region: None,
+        manual_focus: None,
+        ae_mode: None,
+        ae_lock: None,
+        ae_bias_milli_ev: None,
+        ae_region: None,
+        iso: None,
+        exposure_duration_ns: None,
+        zoom_ratio: None,
+        flash_mode: None,
+    },
+    pending_af_idle_reset: false,
+    locked: ResultAe::new(),
+    ctrl_feedback_from: None,
     next_frame: 0,
     stamps: [(u32::MAX, u64::MAX); 64],
     sink: None,
@@ -404,32 +540,75 @@ fn handle_of(buffer: *mut AHardwareBuffer) -> Option<NativeHandle> {
     }
 }
 
-/// A buffer came back: in a result (the request it belonged to is done) or unused (`buffer_done`).
-/// Releases the STREAM lock while locking/converting/unlocking the AHardwareBuffer so binder callbacks
-/// (shutter timestamps, buffer requests) are not blocked during frame conversion.
-fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
-    if r.result && st.inflight > 0 {
-        st.inflight -= 1;
-    }
-    let Some(index) = usize::try_from(r.id).ok().filter(|&i| i >= 1 && i <= st.buffers.len()).map(|i| i - 1) else {
-        WAKE.notify_all();
-        return;
-    };
-    let b = &st.buffers[index];
-    if r.picture && st.running && b.state.held {
-        let stamp = st.stamps[(r.frame % 64) as usize];
-        let time = if stamp.0 == r.frame && stamp.1 != 0 { stamp.1 } else { crate::util::monotonic_ns() };
-        let buffer = b.buffer;
-        let (width, height) = (st.width, st.height);
-        let sink = st.sink.clone();
-        // Keep `held = true` and bump `copying` so neither submit()/CALLBACK_REQUEST_BUFFERS nor teardown()
-        // reuses or releases this AHardwareBuffer until the copy finishes.
-        st.copying += 1;
-        drop(st);
+struct CopyJob {
+    raw: Option<[u8; crate::proto::OC_RAW_HEADER_BYTES]>,
+    feedback: u32,
+    buffer: usize,
+    index: usize,
+    width: usize,
+    height: usize,
+    sink: Option<Arc<dyn FrameSink>>,
+    time: u64,
+    still: Option<(i32, u32)>,
+}
 
+fn still_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONEIOS_CAMERA_STILL_THREAD").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Copies a still buffer on a dedicated worker thread (PR #291 `still_thread`) so a large still conversion
+/// never stalls the HAL's binder result callback for subsequent preview frames. Falls back inline if disabled
+/// (`ONEIOS_CAMERA_STILL_THREAD=0`) or if spawning fails.
+fn dispatch_still_copy(job: CopyJob) {
+    static WORKER: Mutex<Option<std::sync::mpsc::Sender<CopyJob>>> = Mutex::new(None);
+    if !still_thread_on() {
+        copy_out(job);
+        return;
+    }
+    let mut worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
+    if worker.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel::<CopyJob>();
+        match std::thread::Builder::new().name("oneios-cam-still".into()).spawn(move || {
+            for job in rx {
+                copy_out(job);
+            }
+        }) {
+            Ok(_) => *worker = Some(tx),
+            Err(e) => cam_log!("hal: still worker thread failed ({e}); copying stills inline"),
+        }
+    }
+    let job = match worker.as_ref() {
+        Some(tx) => match tx.send(job) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::SendError(job)) => job,
+        },
+        None => job,
+    };
+    *worker = None;
+    drop(worker);
+    copy_out(job);
+}
+
+/// Locks `job.buffer`, converts and delivers it to the ring (preview or still lane), unlocks, and releases
+/// buffer ownership (`held = false`, `copying -= 1`) back to the request thread.
+fn copy_out(job: CopyJob) {
+    let CopyJob { buffer, index, width, height, sink, time, still, feedback, raw } = job;
+    let buffer = buffer as *mut AHardwareBuffer;
+    let lock_err = if let Some(header) = raw {
+        let result = with_raw_buffer(buffer, width, height, |ptr, len, stride| {
+            if let (Some(sink), Some((bias, tag))) = (&sink, still) {
+                // SAFETY: validated RAW16 extent of the returned picture, held
+                // through sink delivery and unlocked by with_raw_buffer.
+                let samples = unsafe { std::slice::from_raw_parts(ptr, len) };
+                sink.raw_still(samples, stride, width, height, &header, time, bias, tag);
+            }
+        });
+        result.err().map(|e| format!("RAW16 lock failed ({e})"))
+    } else {
         // SAFETY: an all-zero planes record to fill.
         let mut planes: HardwareBufferPlanes = unsafe { std::mem::zeroed() };
-        // SAFETY: our buffer, locked for reading and unlocked below.
+        // SAFETY: our buffer, held and counted in `copying` until unlock completes.
         let lock_rc = unsafe {
             AHardwareBuffer_lockPlanes(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, std::ptr::null(), &mut planes)
         };
@@ -451,7 +630,10 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
                     Yuv::from_raw(p[0].data, p[1].data, p[2].data, y_stride, uv_stride, uv_step, width, height)
                 };
                 if let Some(sink) = &sink {
-                    sink.frame(&picture, time);
+                    match still {
+                        Some((bias_milli, tag)) => sink.still(&picture, time, bias_milli, tag),
+                        None => sink.frame_with_feedback(&picture, time, feedback),
+                    }
                 }
             } else {
                 lock_err = Some(format!(
@@ -464,22 +646,226 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
         } else {
             lock_err = Some(format!("AHardwareBuffer_lockPlanes returned {lock_rc}"));
         }
-        let mut st = stream();
-        if let Some(err) = lock_err {
-            if !st.lock_err_logged {
-                st.lock_err_logged = true;
-                cam_log!("hal: frame drop: {err}");
-            }
+        lock_err
+    };
+    let mut st = stream();
+    if let Some(err) = lock_err {
+        if !st.lock_err_logged {
+            st.lock_err_logged = true;
+            cam_log!("hal: frame drop: {err}");
+            flush_stderr();
         }
-        st.copying -= 1;
-        if index < st.buffers.len() && st.buffers[index].buffer == buffer {
-            st.buffers[index].state.held = false;
+    }
+    st.copying -= 1;
+    if index < st.buffers.len() && st.buffers[index].buffer == buffer {
+        st.buffers[index].state.held = false;
+    }
+    WAKE.notify_all();
+}
+
+/// Check RAW_SENSOR allocation and CPU accessibility before accepting a stream.
+/// RAW16 has one plane and AHardwareBuffer_Desc.stride counts pixels.
+fn with_raw_buffer(
+    buffer: *mut AHardwareBuffer,
+    width: usize,
+    height: usize,
+    use_data: impl FnOnce(*const u8, usize, usize),
+) -> Result<(), i32> {
+    // SAFETY: the owner keeps this AHardwareBuffer live for this call.
+    let desc = unsafe {
+        let mut desc = std::mem::MaybeUninit::uninit();
+        AHardwareBuffer_describe(buffer, desc.as_mut_ptr());
+        desc.assume_init()
+    };
+    if desc.format != raw::RAW16 as u32
+        || desc.width as usize != width
+        || desc.height as usize != height
+        || desc.layers != 1
+        || !(width..=width + 4096).contains(&(desc.stride as usize))
+        || height == 0
+    {
+        return Err(libc::EINVAL);
+    }
+    let stride = desc.stride as usize * 2;
+    let len = stride.checked_mul(height - 1).and_then(|n| n.checked_add(width * 2)).ok_or(libc::EOVERFLOW)?;
+    let mut ptr = null_mut();
+    // SAFETY: buffer is held exclusively until unlock. The release fence
+    // has already been consumed for a returned still.
+    let rc =
+        unsafe { AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, std::ptr::null(), &mut ptr) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    if !ptr.is_null() {
+        use_data(ptr.cast(), len, stride);
+    }
+    // SAFETY: successful lock above, one synchronous unlock.
+    unsafe { AHardwareBuffer_unlock(buffer, null_mut()) };
+    if ptr.is_null() {
+        Err(libc::EIO)
+    } else {
+        Ok(())
+    }
+}
+
+/// A buffer came back: in a result (the request it belonged to is done) or unused (`buffer_done`).
+/// Releases the STREAM lock while locking/converting/unlocking the AHardwareBuffer so binder callbacks
+/// (shutter timestamps, buffer requests) are not blocked during frame conversion.
+fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
+    let ours = usize::try_from(r.id).ok().filter(|&i| i >= 1 && i <= st.buffers.len()).map(|i| i - 1);
+    // A buffer with an id that is not ours, or not the one its request carried: the request's own, on its stream.
+    let by_slot = st.frame_slots.iter().position(|&(f, s, _)| f == r.frame && s == r.stream);
+    let index = match (ours, by_slot) {
+        (Some(i), Some(slot)) if st.frame_slots[slot].2 == i => Some(i),
+        (_, Some(slot)) if r.result => {
+            let i = st.frame_slots[slot].2;
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                cam_log!(
+                    "hal: frame {} came back with buffer id {} on stream {} (ours: {}): taken as its request's buffer",
+                    r.frame,
+                    r.id,
+                    r.stream,
+                    i + 1
+                );
+                flush_stderr();
+            }
+            Some(i)
+        }
+        (ours, _) => ours,
+    };
+    if let (Some(i), Some(slot)) = (index, by_slot) {
+        if st.frame_slots[slot].2 == i {
+            st.frame_slots.swap_remove(slot);
+        }
+    }
+    let Some(index) = index else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            cam_log!("hal: a buffer came back with id {} for frame {} that matches none of ours", r.id, r.frame);
+            flush_stderr();
+        }
+        if r.result && st.inflight > 0 {
+            st.inflight -= 1;
         }
         WAKE.notify_all();
+        return;
+    };
+    let is_still = st.buffers[index].state.stream == STILL_STREAM;
+    // Preview requests (and dual preview+still requests) bump `inflight` once per request; decrement once when the
+    // preview output returns so a dual-output result never under-counts `inflight`.
+    if r.result && !is_still && st.inflight > 0 {
+        st.inflight -= 1;
+    }
+    let still_req = if is_still { st.stills.done(r.frame) } else { None };
+    if is_still && still_req.is_none() {
+        st.buffers[index].state.held = false;
+        WAKE.notify_all();
+        return;
+    }
+    if let (Some((_, tag)), false) = (still_req, r.picture) {
+        cam_log!("hal: still {tag} lost: frame {}'s still buffer came back without a picture", r.frame);
+        flush_stderr();
+    }
+    let b = &st.buffers[index];
+    if r.picture && st.running && b.state.held {
+        let stamp = st.stamps[(r.frame % 64) as usize];
+        let time = if stamp.0 == r.frame && stamp.1 != 0 { stamp.1 } else { crate::util::monotonic_ns() };
+        let buffer = b.buffer as usize;
+        let (width, height) = match (still_req, st.still) {
+            (Some(_), Some(size)) => size,
+            _ => (st.width, st.height),
+        };
+        let sink = st.sink.clone();
+        let feedback = st.ae.preview_feedback(&st.caps);
+        let raw = still_req.and_then(|_| {
+            st.raw_sensor.as_ref().map(|sensor| sensor.header(r.frame, st.controls.zoom_ratio.unwrap_or(1.0)))
+        });
+        // Keep `held = true` and bump `copying` so neither submit()/CALLBACK_REQUEST_BUFFERS nor teardown()
+        // reuses or releases this AHardwareBuffer until the copy + unlock finishes.
+        st.copying += 1;
+        drop(st);
+        let job = CopyJob { buffer, index, width, height, sink, time, still: still_req, feedback, raw };
+        if still_req.is_some() {
+            dispatch_still_copy(job);
+        } else {
+            copy_out(job);
+        }
         return;
     }
     st.buffers[index].state.held = false;
     WAKE.notify_all();
+}
+
+/// The provider sends the earliest focus results through the metadata
+/// queue. A failed read invalidates its cursor for the rest of this session.
+fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
+    let mut st = stream();
+    let mut queued = None;
+    if fmq != 0 {
+        if let Some(queue) = st.result_queue.as_mut() {
+            queued = usize::try_from(fmq).ok().and_then(|size| queue.read(size));
+            if queued.is_none() {
+                st.result_queue = None;
+                cam_log!("hal: invalid result queue record at frame {frame} ({fmq} bytes), using inline results");
+            } else if st.results_said & 1 == 0 {
+                st.results_said |= 1;
+                cam_log!("hal: consumed result FMQ frame {frame} ({fmq} bytes)");
+            }
+        }
+    }
+    // Drain every physical record above. Only meter the selected lens.
+    if physical.is_some_and(|id| id.is_empty() || id != st.physical_id) {
+        return;
+    }
+    let meta = queued.as_deref().unwrap_or(inline);
+    if meta.is_empty() {
+        return;
+    }
+    if fmq == 0 && st.results_said & 2 == 0 {
+        st.results_said |= 2;
+        if verbose() != 0 {
+            cam_log!("hal: result metadata inline from frame {frame} ({} bytes)", meta.len());
+        }
+    }
+    st.ae.update_from_metadata(frame, meta);
+    if let Some(sensor) = st.raw_sensor.as_mut() {
+        sensor.update(frame, meta);
+    }
+    if st.stills.inflight.iter().any(|&(f, _)| frame == f) {
+        let modes = quality::reported(meta);
+        if modes.iter().any(Option::is_some) {
+            cam_log!("hal: still result frame {frame} processing {modes:?}");
+        }
+    }
+    let live = st.ae;
+    let controls = st.controls;
+    if st.running && st.locked.complete_locks(&live, controls) {
+        if let Some(settings) = build_control_settings_with_caps(
+            &st.base_settings,
+            &st.effective_controls(),
+            st.torch_level,
+            &st.caps,
+            false,
+        ) {
+            st.settings = settings;
+            st.ctrl_feedback_from = Some(st.next_frame);
+            st.stills.metering_from = st.next_frame;
+        }
+    }
+    if st.ctrl_feedback_from.is_some_and(|first| frame >= first) {
+        st.ctrl_feedback_from = None;
+        cam_log!(
+            "hal: ctrl feedback frame {frame}: af_state={} ae_state={} ae_comp={} fd={:.2} iso={} exp={}us zoom={:.2}x",
+            st.ae.af_state,
+            st.ae.ae_state,
+            st.ae.ae_comp,
+            st.ae.focus_distance.unwrap_or(f32::NAN),
+            st.ae.iso,
+            st.ae.exposure_ns / 1000,
+            st.ae.zoom_ratio
+        );
+    }
 }
 
 use crate::backend_ndk::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
@@ -511,6 +897,12 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                 match m {
                     Notify::Shutter { frame, time } => stream().stamps[(frame % 64) as usize] = (frame, time),
                     Notify::Error { frame, code } => {
+                        let mut st = stream();
+                        if code != 1 && !st.running {
+                            st.flushed = st.flushed.saturating_add(1);
+                            continue;
+                        }
+                        drop(st);
                         cam_log!("hal: error {code} for frame {frame} (1 device, 2 request, 3 result, 4 buffer)");
                         if code == 1 {
                             stream_error(stream(), libc::EIO);
@@ -521,9 +913,7 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             reply_ok(out);
         }
         CALLBACK_RESULT => {
-            read_results(&mut p, &mut |r| {
-                buffer_done(stream(), r);
-            });
+            read_results_with_physical(&mut p, true, &mut result_meta, &mut |r| buffer_done(stream(), r));
             reply_ok(out);
         }
         CALLBACK_REQUEST_BUFFERS => {
@@ -554,6 +944,31 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             reply_ok(out);
             AParcelRef(out).write_string(DEVICE_V3_HASH);
         }
+        other => {
+            static UNKNOWN_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !UNKNOWN_LOGGED.swap(true, Ordering::Relaxed) {
+                cam_log!("hal: callback: unknown transaction code {code} (method {other})");
+                flush_stderr();
+            }
+            return STATUS_UNKNOWN_TRANSACTION;
+        }
+    }
+    STATUS_OK
+}
+
+/// Minimal `ICameraProviderCallback` registered in takeover mode (when `cameraserver` is stopped) so vendor
+/// HALs that notify provider callbacks on camera open/torch changes see a live v3 callback instead of DEAD_OBJECT.
+extern "C" fn provider_callback_transact(_: *mut AIBinder, code: u32, _: *const AParcel, out: *mut AParcel) -> i32 {
+    match code.wrapping_sub(FIRST_CALL_TRANSACTION) {
+        0..=2 => reply_ok(out), // cameraDeviceStatusChange, torchModeStatusChange, physicalCameraDeviceStatusChange
+        METHOD_INTERFACE_VERSION => {
+            reply_ok(out);
+            AParcelRef(out).write_i32(3);
+        }
+        METHOD_INTERFACE_HASH => {
+            reply_ok(out);
+            AParcelRef(out).write_string(PROVIDER_V3_HASH);
+        }
         _ => return STATUS_UNKNOWN_TRANSACTION,
     }
     STATUS_OK
@@ -567,12 +982,25 @@ extern "C" fn no_transact(_: *mut AIBinder, _: u32, _: *const AParcel, _: *mut A
     STATUS_UNKNOWN_TRANSACTION
 }
 
+/// Whether the next still request has a free still buffer (or room under HAL buffer management).
+fn still_buffer_free(st: &Stream) -> bool {
+    if st.still.is_none() {
+        return false;
+    }
+    let ours = st.buffers.iter().filter(|b| b.state.stream == STILL_STREAM);
+    if st.still_hal_buffers {
+        return st.stills.inflight() < ours.count().max(1);
+    }
+    ours.clone().any(|b| !b.state.held)
+}
+
 /// The request thread: a request per free buffer (or, with the HAL's own buffer management, up to its count in
 /// flight), until the stop (`submit`).
 fn submit() {
     let mut st = stream();
     while st.submitting {
-        let buffer = if st.hal_buffers { None } else { st.buffers.iter().position(|b| !b.state.held) };
+        let buffer =
+            if st.hal_buffers { None } else { st.buffers.iter().position(|b| !b.state.held && b.state.stream == 0) };
         if st.inflight >= st.max_inflight || (!st.hal_buffers && buffer.is_none()) {
             let (guard, timeout) =
                 WAKE.wait_timeout(st, Duration::from_secs(1)).unwrap_or_else(PoisonError::into_inner);
@@ -587,32 +1015,102 @@ fn submit() {
         let frame = st.next_frame;
         st.next_frame += 1;
         st.inflight += 1;
-        // The settings go with the first request and whenever torch state changes (empty = as the request before);
-        // a buffer's handle only on its first trip.
-        let settings = std::mem::take(&mut st.settings);
+        let still_req = st.take_still(frame);
+        // The settings go with the first request and whenever controls/torch change (empty = as the request before);
+        // a buffer's handle only on its first trip. One-shot AF_TRIGGER (START/CANCEL) queues an IDLE reset for the
+        // very next request so autofocus does not re-trigger on every frame.
+        let mut settings = std::mem::take(&mut st.settings);
+        if let Some((bias_milli, _)) = still_req {
+            if let Some((photo, restore)) = still_and_restore(
+                &st.base_settings,
+                &st.still_settings,
+                st.effective_controls(),
+                st.torch_level,
+                &st.caps,
+                bias_milli,
+            ) {
+                settings = photo;
+                cam_log!("hal: still request frame {frame} processing {:?}", quality::reported(&settings));
+                st.settings = restore;
+            }
+        }
+        if st.pending_af_idle_reset && !settings.is_empty() {
+            st.pending_af_idle_reset = false;
+            st.controls.af_trigger = 0;
+            if let Some(idle_settings) = build_control_settings_with_caps(
+                &st.base_settings,
+                &st.effective_controls(),
+                st.torch_level,
+                &st.caps,
+                true,
+            ) {
+                st.settings = idle_settings;
+            }
+        }
+        if let Some(b) = buffer {
+            // Before the call: its result can come back before processCaptureRequest returns.
+            st.frame_slots.retain(|&(_, _, i)| i != b);
+            st.frame_slots.push((frame, 0, b));
+        }
         let handle = buffer.and_then(|b| {
             st.buffers[b].state.held = true;
             (!st.buffers[b].state.sent).then(|| handle_of(st.buffers[b].buffer)).flatten()
         });
+        let still_buffer = still_req.and_then(|_| {
+            if st.still_hal_buffers {
+                return None;
+            }
+            let i = st.buffers.iter().position(|b| !b.state.held && b.state.stream == STILL_STREAM)?;
+            st.buffers[i].state.held = true;
+            st.frame_slots.retain(|&(_, _, b)| b != i);
+            st.frame_slots.push((frame, STILL_STREAM, i));
+            Some(i)
+        });
+        let still_handle =
+            still_buffer.and_then(|i| (!st.buffers[i].state.sent).then(|| handle_of(st.buffers[i].buffer)).flatten());
         let session = st.session;
         drop(st);
         let request = match buffer {
             Some(b) => RequestBuffer::Ours { id: b as i64 + 1, handle: handle.as_ref() },
             None => RequestBuffer::HalAsks,
         };
-        let reply = call(session, SESSION_PROCESS_REQUEST, "processCaptureRequest", |p| {
-            write_request(p, frame, &settings, request)
-        });
+        let reply = if let Some((_, tag)) = still_req {
+            let still_buf = match still_buffer {
+                Some(i) => RequestBuffer::Ours { id: i as i64 + 1, handle: still_handle.as_ref() },
+                None => RequestBuffer::HalAsks,
+            };
+            if verbose() != 0 {
+                cam_log!("hal: still {tag} with request {frame}");
+            }
+            call(session, SESSION_PROCESS_REQUEST, "processCaptureRequest", |p| {
+                write_still_request(p, frame, &settings, request, still_buf)
+            })
+        } else {
+            call(session, SESSION_PROCESS_REQUEST, "processCaptureRequest", |p| {
+                write_request(p, frame, &settings, request)
+            })
+        };
         st = stream();
         if let Some(b) = buffer {
             st.buffers[b].state.sent = true;
         }
+        if let Some(i) = still_buffer {
+            st.buffers[i].state.sent = true;
+            if reply.is_none() {
+                st.buffers[i].state.held = false;
+                st.frame_slots.retain(|&(_, _, b)| b != i);
+            }
+        }
         if reply.is_none() {
+            if still_req.is_some() {
+                st.stills.unsent(frame);
+            }
             if st.inflight > 0 {
                 st.inflight -= 1;
             }
             if let Some(b) = buffer {
                 st.buffers[b].state.held = false;
+                st.frame_slots.retain(|&(_, _, i)| i != b);
             }
             st.submitting = false;
             stream_error(st, libc::EIO);
@@ -624,16 +1122,685 @@ fn submit() {
 // ---- the back end ------------------------------------------------------------------------------------------------
 type CheckService = extern "C" fn(*const c_char) -> *mut AIBinder;
 type MarkVintf = extern "C" fn(*mut AIBinder);
+type AddService = extern "C" fn(*mut AIBinder, *const c_char) -> i32;
+type IsDeclared = extern "C" fn(*const c_char) -> bool;
+type WaitForService = extern "C" fn(*const c_char) -> *mut AIBinder;
+
+/// How long to wait at init for a VINTF-declared `internal/0` camera provider that is mid-restart.
+const PROVIDER_WAIT: Duration = Duration::from_secs(15);
+
+fn property(name: &CStr) -> String {
+    let mut buf = [0 as c_char; 92];
+    // SAFETY: two valid pointers; __system_property_get NUL-terminates `buf`.
+    let n = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
+    if n <= 0 {
+        return String::new();
+    }
+    // SAFETY: NUL-terminated buffer written by __system_property_get.
+    unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+/// If a VINTF-declared `ICameraProvider/internal/0` is mid-restart at helper startup, wait up to `limit`
+/// on a helper thread instead of immediately falling through to `external/0` (0 cameras).
+fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
+    let declared = crate::android::platform_symbol(c"AServiceManager_isDeclared");
+    let wait = crate::android::platform_symbol(c"AServiceManager_waitForService");
+    let (Some(declared), Some(wait)) = (declared, wait) else { return None };
+    // SAFETY: platform libbinder_ndk API 31+ functions by their C signatures.
+    let (declared, wait): (IsDeclared, WaitForService) = unsafe {
+        (
+            std::mem::transmute::<*mut c_void, IsDeclared>(declared),
+            std::mem::transmute::<*mut c_void, WaitForService>(wait),
+        )
+    };
+    let svc = name.to_string_lossy().into_owned();
+    if !declared(name.as_ptr()) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel::<usize>();
+    let owned = name.to_owned();
+    let spawned = std::thread::Builder::new().name("cam-provider-wait".into()).spawn(move || {
+        let found = wait(owned.as_ptr());
+        if !found.is_null() && tx.send(found as usize).is_err() {
+            // SAFETY: nobody consumes this late binder reference.
+            unsafe { AIBinder_decStrong(found) };
+        }
+    });
+    if spawned.is_err() {
+        return None;
+    }
+    match rx.recv_timeout(limit) {
+        Ok(found) => {
+            cam_log!(
+                "hal: {svc} was not registered at startup (restarting?): ready after {} ms",
+                started.elapsed().as_millis()
+            );
+            flush_stderr();
+            Some(found as *mut AIBinder)
+        }
+        Err(_) => {
+            cam_log!("hal: {svc} is declared but not registered in {} s: trying next provider", limit.as_secs());
+            flush_stderr();
+            None
+        }
+    }
+}
+
+/// The framework's sensor service, which Samsung's vendor camera provider (`sec-camera-provider`) blocks waiting
+/// for inside `configureStreams` (PR #291, 2026-12-09 / Boot #20 root cause: `system_server` is stopped in a
+/// takeover session so nothing serves `ISensorManager/default`, hanging `configureStreams` forever).
+/// The parcels of its gyroscope (Exynos `libIRTA.so` HALs) are `aidl_sensor`'s.
+const SENSOR_MANAGER: &str = aidl_sensor::SENSOR_MANAGER;
+static SENSOR_STAND_IN: AtomicUsize = AtomicUsize::new(0);
+static CAMERASERVER_STOPPED: AtomicBool = AtomicBool::new(false);
+
+fn stop_cameraserver_for_session() {
+    if CAMERASERVER_STOPPED.load(Ordering::Relaxed) || property(c"init.svc.cameraserver") != "running" {
+        return;
+    }
+    // SAFETY: two NUL-terminated C strings; init stops cameraserver cleanly.
+    let rc = unsafe { libc::__system_property_set(c"ctl.stop".as_ptr(), c"cameraserver".as_ptr()) };
+    if rc == 0 {
+        CAMERASERVER_STOPPED.store(true, Ordering::Relaxed);
+    }
+    cam_log!(
+        "hal: cameraserver runs without system_server (takeover session): {} for the session (status {rc})",
+        if rc == 0 { "stopped" } else { "could not be stopped" }
+    );
+    flush_stderr();
+}
+
+/// Restarts Android's `cameraserver` on helper exit if this helper stopped it for a takeover session.
+pub fn restore_cameraserver() {
+    if CAMERASERVER_STOPPED.swap(false, Ordering::Relaxed) {
+        // SAFETY: two NUL-terminated C strings; init starts cameraserver again.
+        let rc = unsafe { libc::__system_property_set(c"ctl.start".as_ptr(), c"cameraserver".as_ptr()) };
+        cam_log!("hal: cameraserver started again (status {rc})");
+        flush_stderr();
+    }
+}
+
+/// Whether the stand-in offers its gyroscope: the vendor has `libIRTA.so`, whose AWB task aborts the provider
+/// without one (Galaxy S24 Exynos). Elsewhere the stand-in has no sensors, as before.
+fn stand_in_has_gyroscope() -> bool {
+    static GYRO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GYRO.get_or_init(|| std::path::Path::new(aidl_sensor::IRTA_LIBRARY).exists())
+}
+
+/// `AIBinder_markVintfStability`, kept by [`stand_in_sensor_manager`] for the event queues it hands out.
+static SENSOR_VINTF: AtomicUsize = AtomicUsize::new(0);
+
+fn reply_service_error(out: *mut AParcel, code: i32) -> i32 {
+    // SAFETY: reply parcel supplied by libbinder_ndk; the status is deleted right after writing.
+    unsafe {
+        let status = AStatus_fromServiceSpecificError(code);
+        let rc = AParcel_writeStatusHeader(out, status);
+        AStatus_delete(status);
+        rc
+    }
+}
+
+/// One `IEventQueue` handed out: its binder and the client's `IEventQueueCallback` (our references), whether the
+/// gyroscope is on in it, and the asked sampling period.
+struct GyroQueue {
+    queue: usize,
+    callback: usize,
+    events: bool,
+    on: Arc<AtomicBool>,
+    period_us: Arc<std::sync::atomic::AtomicI32>,
+    sender: bool,
+}
+
+static GYRO_QUEUES: Mutex<Vec<GyroQueue>> = Mutex::new(Vec::new());
+
+fn gyro_queues() -> MutexGuard<'static, Vec<GyroQueue>> {
+    GYRO_QUEUES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The `IEventQueue` and `IEventQueueCallback` classes, defined once.
+fn sensor_classes() -> Option<(usize, usize)> {
+    static CLASSES: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *CLASSES.get_or_init(|| {
+        let queue = CString::new(aidl_sensor::EVENT_QUEUE).unwrap();
+        let callback = CString::new(aidl_sensor::EVENT_QUEUE_CALLBACK).unwrap();
+        // SAFETY: NUL-terminated descriptors and valid callbacks; classes live for the process's lifetime.
+        let (queue, callback) = unsafe {
+            (
+                AIBinder_Class_define(queue.as_ptr(), class_create, class_destroy, event_queue_transact),
+                AIBinder_Class_define(callback.as_ptr(), class_create, class_destroy, no_transact),
+            )
+        };
+        (!queue.is_null() && !callback.is_null()).then_some((queue as usize, callback as usize))
+    })
+}
+
+/// `createEventQueue(in IEventQueueCallback callback)`: a new `IEventQueue` (VINTF, as the client is a vendor
+/// process), or None.
+fn create_gyro_queue(p: &mut AParcelRef) -> Option<*mut AIBinder> {
+    let callback = p.read_binder()?;
+    let Some((queue_class, callback_class)) = sensor_classes() else {
+        // SAFETY: the reference read above.
+        unsafe { AIBinder_decStrong(callback) };
+        return None;
+    };
+    // SAFETY: a class defined above; the binder lives in GYRO_QUEUES for the helper's life.
+    let queue = unsafe { AIBinder_new(queue_class as *const AIBinderClass, null_mut()) };
+    if queue.is_null() {
+        // SAFETY: the reference read above.
+        unsafe { AIBinder_decStrong(callback) };
+        return None;
+    }
+    let vintf = SENSOR_VINTF.load(Ordering::Relaxed);
+    if vintf != 0 {
+        // SAFETY: AIBinder_markVintfStability stored by stand_in_sensor_manager.
+        let vintf: MarkVintf = unsafe { std::mem::transmute::<usize, MarkVintf>(vintf) };
+        vintf(queue);
+    }
+    // SAFETY: a live remote binder and a class of ours; false when it is not an IEventQueueCallback.
+    let events = unsafe { AIBinder_associateClass(callback, callback_class as *const AIBinderClass) };
+    let mut queues = gyro_queues();
+    queues.push(GyroQueue {
+        queue: queue as usize,
+        callback: callback as usize,
+        events,
+        on: Arc::new(AtomicBool::new(false)),
+        period_us: Arc::new(std::sync::atomic::AtomicI32::new(aidl_sensor::GYRO_MAX_DELAY_US)),
+        sender: false,
+    });
+    cam_log!(
+        "hal: sensor stand-in: event queue {} for the gyroscope ({})",
+        queues.len(),
+        if events { "readings at rest are sent" } else { "the callback is not an IEventQueueCallback: no readings" }
+    );
+    flush_stderr();
+    Some(queue)
+}
+
+fn boottime_ns() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+}
+
+/// `oneway onEvent(in Event event)` with one reading at rest; the binder status.
+fn send_gyro_event(callback: *mut AIBinder) -> i32 {
+    const FLAG_ONEWAY: u32 = 1;
+    let (mut input, mut output) = (null_mut(), null_mut());
+    // SAFETY: a live binder associated with the callback class; transact takes `input`, `output` is ours.
+    unsafe {
+        let mut rc = AIBinder_prepareTransaction(callback, &mut input);
+        if rc == STATUS_OK {
+            aidl_sensor::put_gyro_event(&mut AParcelRef(input), boottime_ns());
+            rc = AIBinder_transact(
+                callback,
+                FIRST_CALL_TRANSACTION + aidl_sensor::CB_ON_EVENT,
+                &mut input,
+                &mut output,
+                FLAG_ONEWAY,
+            );
+        }
+        if !input.is_null() {
+            AParcel_delete(input);
+        }
+        if !output.is_null() {
+            AParcel_delete(output);
+        }
+        rc
+    }
+}
+
+/// The thread that sends readings at rest to one queue's callback while the gyroscope is on in it; it ends, and
+/// drops the queue, when the client is gone.
+fn start_gyro_sender(queue: usize, callback: usize, on: Arc<AtomicBool>, period_us: Arc<std::sync::atomic::AtomicI32>) {
+    // Readings refused in a row before the thread gives up on them (the queue itself stays and still answers).
+    const REFUSED_LIMIT: u32 = 100;
+    let spawned = std::thread::Builder::new().name("cam-gyro".into()).spawn(move || {
+        let mut refused = 0u32;
+        loop {
+            if !on.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            let rc = send_gyro_event(callback as *mut AIBinder);
+            if rc == STATUS_DEAD_OBJECT {
+                let mut queues = gyro_queues();
+                queues.retain(|q| q.queue != queue);
+                drop(queues);
+                // SAFETY: our two references, taken in create_gyro_queue; the queue is no longer listed.
+                unsafe {
+                    AIBinder_decStrong(callback as *mut AIBinder);
+                    AIBinder_decStrong(queue as *mut AIBinder);
+                }
+                cam_log!("hal: sensor stand-in: the gyroscope's client is gone (its queue is dropped)");
+                flush_stderr();
+                return;
+            }
+            if rc == STATUS_OK {
+                refused = 0;
+            } else {
+                refused += 1;
+                if refused == 1 || refused == REFUSED_LIMIT {
+                    cam_log!(
+                        "hal: sensor stand-in: a gyroscope reading was refused (binder status {rc}){}",
+                        if refused == REFUSED_LIMIT { ": no more readings are sent" } else { "" }
+                    );
+                    flush_stderr();
+                }
+                if refused == REFUSED_LIMIT {
+                    return;
+                }
+            }
+            std::thread::sleep(aidl_sensor::event_period(period_us.load(Ordering::Relaxed)));
+        }
+    });
+    if spawned.is_err() {
+        cam_log!("hal: sensor stand-in: no thread for the gyroscope's readings");
+        flush_stderr();
+    }
+}
+
+/// `IEventQueue`: `enableSensor` / `disableSensor` of the gyroscope answer OK (and turn its readings on and off).
+extern "C" fn event_queue_transact(binder: *mut AIBinder, code: u32, input: *const AParcel, out: *mut AParcel) -> i32 {
+    let mut p = AParcelRef(input.cast_mut());
+    match code.wrapping_sub(FIRST_CALL_TRANSACTION) {
+        aidl_sensor::EQ_ENABLE_SENSOR => {
+            let Some((handle, sampling_us, _batch)) = aidl_sensor::read_enable(&mut p) else {
+                return reply_service_error(out, aidl_sensor::RESULT_BAD_VALUE);
+            };
+            if handle != aidl_sensor::GYRO_HANDLE {
+                return reply_service_error(out, aidl_sensor::RESULT_BAD_VALUE);
+            }
+            let mut start = None;
+            let mut queues = gyro_queues();
+            if let Some(q) = queues.iter_mut().find(|q| q.queue == binder as usize) {
+                q.period_us.store(sampling_us, Ordering::Relaxed);
+                q.on.store(true, Ordering::Relaxed);
+                if q.events && !q.sender {
+                    q.sender = true;
+                    start = Some((q.queue, q.callback, q.on.clone(), q.period_us.clone()));
+                }
+            }
+            drop(queues);
+            cam_log!("hal: sensor stand-in: gyroscope on (sampling {sampling_us} us)");
+            flush_stderr();
+            if let Some((queue, callback, on, period_us)) = start {
+                start_gyro_sender(queue, callback, on, period_us);
+            }
+            reply_ok(out);
+        }
+        aidl_sensor::EQ_DISABLE_SENSOR => {
+            let handle = p.read_i32();
+            if handle != Some(aidl_sensor::GYRO_HANDLE) {
+                return reply_service_error(out, aidl_sensor::RESULT_BAD_VALUE);
+            }
+            if let Some(q) = gyro_queues().iter().find(|q| q.queue == binder as usize) {
+                q.on.store(false, Ordering::Relaxed);
+            }
+            cam_log!("hal: sensor stand-in: gyroscope off");
+            flush_stderr();
+            reply_ok(out);
+        }
+        METHOD_INTERFACE_VERSION => {
+            reply_ok(out);
+            AParcelRef(out).write_i32(1);
+        }
+        METHOD_INTERFACE_HASH => {
+            reply_ok(out);
+            AParcelRef(out).write_string("notfrozen");
+        }
+        _ => return STATUS_UNKNOWN_TRANSACTION,
+    }
+    STATUS_OK
+}
+
+/// `ISensorManager/default`: no sensors (RESULT_NOT_EXIST, so the HAL streams at once), or, where the vendor has
+/// `libIRTA.so`, the gyroscope (`aidl_sensor`).
+extern "C" fn sensor_manager_transact(_: *mut AIBinder, code: u32, input: *const AParcel, out: *mut AParcel) -> i32 {
+    let method = code.wrapping_sub(FIRST_CALL_TRANSACTION);
+    match method {
+        METHOD_INTERFACE_VERSION => {
+            reply_ok(out);
+            AParcelRef(out).write_i32(1);
+            return STATUS_OK;
+        }
+        METHOD_INTERFACE_HASH => {
+            reply_ok(out);
+            AParcelRef(out).write_string("notfrozen");
+            return STATUS_OK;
+        }
+        aidl_sensor::SM_CREATE_ASHMEM_DIRECT_CHANNEL
+        | aidl_sensor::SM_CREATE_EVENT_QUEUE
+        | aidl_sensor::SM_CREATE_GRALLOC_DIRECT_CHANNEL
+        | aidl_sensor::SM_GET_DEFAULT_SENSOR
+        | aidl_sensor::SM_GET_SENSOR_LIST => {}
+        _ => return STATUS_UNKNOWN_TRANSACTION,
+    }
+    if !stand_in_has_gyroscope() {
+        return reply_service_error(out, aidl_sensor::RESULT_NOT_EXIST);
+    }
+    let mut p = AParcelRef(input.cast_mut());
+    match method {
+        aidl_sensor::SM_GET_SENSOR_LIST => {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                cam_log!("hal: sensor stand-in: the sensor list (a gyroscope) was asked");
+                flush_stderr();
+            }
+            reply_ok(out);
+            aidl_sensor::put_sensor_list(&mut AParcelRef(out));
+        }
+        aidl_sensor::SM_GET_DEFAULT_SENSOR => {
+            let kind = p.read_i32();
+            if kind != Some(aidl_sensor::SENSOR_TYPE_GYROSCOPE) {
+                return reply_service_error(out, aidl_sensor::RESULT_NOT_EXIST);
+            }
+            reply_ok(out);
+            aidl_sensor::put_gyroscope(&mut AParcelRef(out));
+        }
+        aidl_sensor::SM_CREATE_EVENT_QUEUE => match create_gyro_queue(&mut p) {
+            Some(queue) => {
+                reply_ok(out);
+                AParcelRef(out).write_binder(queue);
+            }
+            None => return reply_service_error(out, aidl_sensor::RESULT_NO_MEMORY),
+        },
+        // Direct channels (ashmem, gralloc): none.
+        _ => return reply_service_error(out, aidl_sensor::RESULT_NOT_EXIST),
+    }
+    STATUS_OK
+}
+
+/// Returns `true` when `binder` refers to a live remote (or local) object. Checks both `AIBinder_isAlive` and
+/// `AIBinder_ping` so a freshly looked-up proxy to a dead process (e.g. a previously recycled helper or crashed
+/// `ICameraProvider`) is immediately recognized as dead.
+fn binder_is_alive(binder: *mut AIBinder) -> bool {
+    if binder.is_null() {
+        return false;
+    }
+    if let Some(f) = crate::android::platform_symbol(c"AIBinder_isAlive") {
+        // SAFETY: NDK libbinder_ndk API 29+ function by its C signature.
+        let is_alive: extern "C" fn(*const AIBinder) -> bool = unsafe { std::mem::transmute(f) };
+        if !is_alive(binder) {
+            return false;
+        }
+    }
+    if let Some(f) = crate::android::platform_symbol(c"AIBinder_ping") {
+        // SAFETY: NDK libbinder_ndk API 29+ function by its C signature.
+        let ping: extern "C" fn(*mut AIBinder) -> i32 = unsafe { std::mem::transmute(f) };
+        return ping(binder) == STATUS_OK;
+    }
+    true
+}
+
+/// Process-lifetime `AIBinderClass` pointers (cached once so reconnecting never leaks classes).
+#[derive(Clone, Copy)]
+struct BinderClasses {
+    provider: usize,
+    provider_cb: usize,
+    device: usize,
+    session: usize,
+    callback: usize,
+}
+
+static BINDER_CLASSES: std::sync::OnceLock<BinderClasses> = std::sync::OnceLock::new();
+
+fn binder_classes() -> Result<BinderClasses, i32> {
+    if let Some(&classes) = BINDER_CLASSES.get() {
+        return Ok(classes);
+    }
+    let define = |name: &str, transact: OnTransact| {
+        let name = CString::new(name).unwrap();
+        // SAFETY: NUL-terminated descriptor and valid callbacks; classes live for the process's lifetime.
+        unsafe { AIBinder_Class_define(name.as_ptr(), class_create, class_destroy, transact) }
+    };
+    let provider = define(PROVIDER, no_transact);
+    let provider_cb = define(PROVIDER_CALLBACK, provider_callback_transact);
+    let device = define(DEVICE, no_transact);
+    let session = define(SESSION, no_transact);
+    let callback = define(CALLBACK, callback_transact);
+    if provider.is_null() || provider_cb.is_null() || device.is_null() || session.is_null() || callback.is_null() {
+        return Err(libc::ENOMEM);
+    }
+    let classes = BinderClasses {
+        provider: provider as usize,
+        provider_cb: provider_cb as usize,
+        device: device as usize,
+        session: session as usize,
+        callback: callback as usize,
+    };
+    Ok(*BINDER_CLASSES.get_or_init(|| classes))
+}
+
+/// Registers this process's `ISensorManager/default` stand-in (VINTF); the servicemanager's status, or -ENOMEM /
+/// -ENOSYS when no binder could be made or this Android lacks `AServiceManager_addService`.
+fn register_sensor_stand_in(vintf: MarkVintf) -> i32 {
+    SENSOR_VINTF.store(vintf as usize, Ordering::Relaxed);
+    let Some(add) = crate::android::platform_symbol(c"AServiceManager_addService") else {
+        return -libc::ENOSYS;
+    };
+    let name = CString::new(format!("{SENSOR_MANAGER}/default")).unwrap();
+    // SAFETY: platform function by its C signature; the class and binder live for the process's life.
+    unsafe {
+        let add: AddService = std::mem::transmute(add);
+        let descriptor = CString::new(SENSOR_MANAGER).unwrap();
+        let class = AIBinder_Class_define(descriptor.as_ptr(), class_create, class_destroy, sensor_manager_transact);
+        let binder = if class.is_null() { null_mut() } else { AIBinder_new(class, null_mut()) };
+        if binder.is_null() {
+            return -libc::ENOMEM;
+        }
+        vintf(binder); // vendor camera provider requires VINTF stability
+        let status = add(binder, name.as_ptr());
+        if status == STATUS_OK {
+            SENSOR_STAND_IN.store(binder as usize, Ordering::Relaxed);
+        } else {
+            AIBinder_decStrong(binder);
+        }
+        status
+    }
+}
+
+/// `/proc/PID/stat`'s start time (field 22), to tell a process from a later one with its pid.
+fn process_start_time(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name (field 2) is in parentheses and may hold spaces: count from the last ')'.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Starts the gyroscope's stand-in in a process of its own (`oneios-camera --sensor-stand-in XNUHOST_PID`) that lives
+/// for the whole session, and waits for it to register. The provider's `libsensorndkbridge` links to the service's
+/// death and drops every event queue with it, and `libIRTA` then destroys its gyroscope on a freed queue
+/// (`FORTIFY: pthread_mutex_lock called on a destroyed mutex`, 2026-12-21 17:07): so the service must not end with a
+/// recycled helper. false when it could not be started: the helper then serves it itself.
+fn sensor_process_started(check: CheckService) -> bool {
+    let Ok(exe) = std::fs::read_link("/proc/self/exe") else { return false };
+    let Ok(exe) = CString::new(exe.into_os_string().into_encoded_bytes()) else { return false };
+    // SAFETY: getppid(2) cannot fail; the helper's parent is xnuhost.
+    let watch = unsafe { libc::getppid() };
+    let Ok(watch_arg) = CString::new(watch.to_string()) else { return false };
+    let flag = c"--sensor-stand-in";
+    let argv = [exe.as_ptr(), flag.as_ptr(), watch_arg.as_ptr(), std::ptr::null()];
+    // SAFETY: fork(2), then only async-signal-safe calls in the children (setsid, fork, close, execv, _exit) on data
+    // prepared before the fork; the middle child is reaped here so the stand-in's parent becomes init.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        // SAFETY: as above.
+        unsafe {
+            libc::setsid();
+            if libc::fork() != 0 {
+                libc::_exit(0);
+            }
+            // Nothing of the helper's but stdin/stdout/stderr: above all not its socket to xnuhost, whose end is
+            // how xnuhost sees the helper go.
+            for fd in 3..1024 {
+                libc::close(fd);
+            }
+            libc::execv(exe.as_ptr(), argv.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    let mut status = 0;
+    // SAFETY: the middle child forked above.
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    let name = CString::new(format!("{SENSOR_MANAGER}/default")).unwrap();
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(50));
+        let found = check(name.as_ptr());
+        if found.is_null() {
+            continue;
+        }
+        let alive = binder_is_alive(found);
+        // SAFETY: reference returned by AServiceManager_checkService.
+        unsafe { AIBinder_decStrong(found) };
+        if alive {
+            cam_log!(
+                "hal: {SENSOR_MANAGER}/default is not running (system_server is stopped): a stand-in with a gyroscope at rest (libIRTA) runs in its own process for the session"
+            );
+            flush_stderr();
+            return true;
+        }
+    }
+    cam_log!("hal: the sensor stand-in's process did not register in 3 s: this helper serves it");
+    flush_stderr();
+    false
+}
+
+/// `oneios-camera --sensor-stand-in XNUHOST_PID`: serves `ISensorManager/default` (the gyroscope) until that xnuhost
+/// ends; the exit code.
+pub fn sensor_stand_in_main(watch: i32) -> i32 {
+    // SAFETY: plain signal(2) calls: a closed stderr or a hang-up must not end the session's sensor service.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+    let Some(started) = process_start_time(watch) else {
+        cam_log!("sensor stand-in: no process {watch} to serve");
+        return 1;
+    };
+    let vintf = crate::android::platform_symbol(c"AIBinder_markVintfStability");
+    let (Some(vintf), Ok(())) = (vintf, crate::android::binder_threads()) else {
+        cam_log!("sensor stand-in: this Android's libbinder_ndk lacks a platform symbol");
+        return 1;
+    };
+    // SAFETY: the platform function by its C signature.
+    let vintf: MarkVintf = unsafe { std::mem::transmute(vintf) };
+    let status = register_sensor_stand_in(vintf);
+    cam_log!(
+        "hal: sensor stand-in (pid {}): {SENSOR_MANAGER}/default with a gyroscope at rest (libIRTA) {} (status {status}) until xnuhost {watch} ends",
+        std::process::id(),
+        if status == STATUS_OK { "is registered" } else { "was refused" }
+    );
+    flush_stderr();
+    if status != STATUS_OK {
+        return 1;
+    }
+    while process_start_time(watch) == Some(started) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    cam_log!("hal: sensor stand-in: xnuhost {watch} ended; the stand-in ends");
+    flush_stderr();
+    0
+}
+
+/// Registers a minimal VINTF-stability stand-in for `ISensorManager/default` (both AIDL on `/dev/binder` and HIDL
+/// `android.frameworks.sensorservice@1.0::ISensorManager/default` on `/dev/hwbinder`) when `system_server` is stopped
+/// (takeover session), and stops any lingering `cameraserver` whose stalled callback hangs rear camera opens.
+/// Never replaces a live `ISensorManager/default` (One UI / `system_server` running), but replaces stale dead
+/// binders left behind by a previously recycled helper.
+fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+    if SENSOR_STAND_IN.load(Ordering::Relaxed) == 0 {
+        let name = CString::new(format!("{SENSOR_MANAGER}/default")).unwrap();
+        let found = check(name.as_ptr());
+        let alive = !found.is_null() && binder_is_alive(found);
+        if !found.is_null() {
+            // SAFETY: reference returned by AServiceManager_checkService.
+            unsafe { AIBinder_decStrong(found) };
+        }
+        if alive {
+            // One UI's sensor service is alive, or, with zygote stopped, the stand-in process an earlier helper of
+            // this session started (`sensor_process_started`): cameraserver still goes for the session then.
+            if property(c"init.svc.zygote") != "running" {
+                stop_cameraserver_for_session();
+            }
+            // Check HIDL independently (it will also see a live service and skip).
+            super::hidl_sensor::stand_in_if_missing();
+            return;
+        }
+        if !found.is_null() {
+            cam_log!("hal: {SENSOR_MANAGER}/default is registered but dead; replacing with a live stand-in");
+            flush_stderr();
+        }
+        stop_cameraserver_for_session();
+        if stand_in_has_gyroscope() && sensor_process_started(check) {
+            super::hidl_sensor::stand_in_if_missing();
+            return;
+        }
+        if crate::android::platform_symbol(c"AServiceManager_addService").is_some() {
+            let status = register_sensor_stand_in(vintf);
+            cam_log!(
+                "hal: {SENSOR_MANAGER}/default is not running (system_server is stopped): a stand-in with {} {} (status {status})",
+                if stand_in_has_gyroscope() { "a gyroscope at rest (libIRTA)" } else { "no sensors" },
+                if status == STATUS_OK { "is registered" } else { "was refused" }
+            );
+            flush_stderr();
+        } else {
+            cam_log!("hal: no {SENSOR_MANAGER}/default and no AServiceManager_addService: the HAL may wait for it");
+            flush_stderr();
+        }
+    }
+    super::hidl_sensor::stand_in_if_missing();
+}
+
+type ConfiguredStreams = (HalStream, Option<HalStream>, ConfigureAttempt);
+type ConfigureErr = (Option<CallFailure>, &'static str);
+
+#[derive(Clone, Copy)]
+struct OpenErr {
+    step: &'static str,
+    dead: bool,
+}
+
+impl OpenErr {
+    fn step(step: &'static str) -> Self {
+        Self { step, dead: false }
+    }
+
+    fn dead(step: &'static str) -> Self {
+        Self { step, dead: true }
+    }
+}
 
 /// The provider-HAL back end: its binder objects (the set-up of `hal_init`) and the request thread.
 #[derive(Default)]
 pub struct HalBackend {
     ready: bool,
+    inventory_only: bool,
     device_class: usize,
     session_class: usize,
     provider: usize,
+    provider_callback: usize,
     callback: usize,
     devices: Vec<(String, usize)>,
+    /// Cameras advertising `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_SESSION_CONFIGURABLE` (AIDL v2/v3).
+    session_configurable: Vec<String>,
+    /// Control capabilities of logical parent cameras (used if a physical stream falls back to its logical parent).
+    parent_caps: Vec<(String, ControlCaps, u32)>,
+    /// Retained FMQ reply parcels so the HAL's request/result metadata queue FDs stay alive until `SESSION_CLOSE`.
+    req_queue: Option<Reply>,
+    res_queue: Option<Reply>,
+    streams_configured: bool,
+    stream_config_counter: i32,
+    /// Optional second YUV still output stream target `(w, h)` requested for the next `start`.
+    still_wanted: Option<(i32, i32)>,
+    raw_wanted: bool,
+    raw_profiles: Vec<(CamInfo, raw::Calibration)>,
+    /// Bounded exponential backoff on consecutive non-`EOPNOTSUPP` start failures.
+    backoff: StartBackoff,
     submitter: Option<JoinHandle<()>>,
     /// Camera id currently holding an AIDL torch lock (so Drop always turns it OFF cleanly).
     torch_device_id: Option<String>,
@@ -642,6 +1809,11 @@ pub struct HalBackend {
 }
 
 impl HalBackend {
+    pub(crate) fn for_inventory(mut self) -> Self {
+        self.inventory_only = true;
+        self
+    }
+
     fn init(&mut self) -> Result<(), i32> {
         if self.ready {
             return Ok(());
@@ -660,22 +1832,14 @@ impl HalBackend {
             return Err(libc::ENOSYS);
         };
         let _ = BUFFER_HANDLE.set(handle as usize);
-        // SAFETY: the platform functions by their C signatures; the classes live for the process's life.
+        let classes = binder_classes()?;
+        // SAFETY: the platform functions by their C signatures; the cached classes live for the process's life.
         unsafe {
             let check: CheckService = std::mem::transmute(check);
             let vintf: MarkVintf = std::mem::transmute(vintf);
-            let define = |name: &str, transact: OnTransact| {
-                let name = CString::new(name).unwrap();
-                AIBinder_Class_define(name.as_ptr(), class_create, class_destroy, transact)
-            };
-            let provider_class = define(PROVIDER, no_transact);
-            let device_class = define(DEVICE, no_transact);
-            let session_class = define(SESSION, no_transact);
-            let callback_class = define(CALLBACK, callback_transact);
-            if provider_class.is_null() || device_class.is_null() || session_class.is_null() || callback_class.is_null()
-            {
-                return Err(libc::ENOMEM);
-            }
+            let provider_class = classes.provider as *const AIBinderClass;
+            let provider_cb_class = classes.provider_cb as *const AIBinderClass;
+            let callback_class = classes.callback as *const AIBinderClass;
             // binder_threads() above: the HAL's calls into the callback arrive on those threads.
             // Discover AIDL ICameraProvider instances (ONEIOS_CAMERA_PROVIDER override, VINTF manifests, then
             // standard Treble fallbacks starting with internal/0 so Samsung/Qualcomm takes the exact same first hit).
@@ -684,7 +1848,20 @@ impl HalBackend {
             let mut chosen: Option<(*mut AIBinder, String)> = None;
             for svc in &candidates {
                 let Ok(name) = CString::new(svc.as_str()) else { continue };
-                let candidate = check(name.as_ptr());
+                let mut candidate = check(name.as_ptr());
+                if !candidate.is_null() && !binder_is_alive(candidate) {
+                    cam_log!("hal: {svc} is dead (restarting?); waiting for a live instance");
+                    flush_stderr();
+                    AIBinder_decStrong(candidate);
+                    candidate = null_mut();
+                }
+                if candidate.is_null() && svc.ends_with("/internal/0") {
+                    candidate = wait_declared(&name, PROVIDER_WAIT).unwrap_or(null_mut());
+                    if !candidate.is_null() && !binder_is_alive(candidate) {
+                        AIBinder_decStrong(candidate);
+                        candidate = null_mut();
+                    }
+                }
                 if candidate.is_null() {
                     continue;
                 }
@@ -705,25 +1882,90 @@ impl HalBackend {
             }
             let callback = AIBinder_new(callback_class, null_mut());
             if callback.is_null() {
+                AIBinder_decStrong(provider);
                 return Err(libc::ENOMEM);
             }
             vintf(callback); // a vendor process may call it only with this
-            (self.device_class, self.session_class) = (device_class as usize, session_class as usize);
-            (self.provider, self.callback) = (provider as usize, callback as usize);
+                             // A captured session needs the sensor service before the provider opens a stream.
+                             // A metadata-only command must leave service and callback ownership alone.
+            if !self.inventory_only {
+                stand_in_sensor_manager(check, vintf);
+            }
+            let mut provider_callback: *mut AIBinder = null_mut();
+            // In takeover mode cameraserver is stopped (so its old provider callback is dead); register a live
+            // no-op ICameraProviderCallback so vendor HAL status/torch callbacks never hit DEAD_OBJECT.
+            if !self.inventory_only
+                && (!crate::core::cameraserver_running() || CAMERASERVER_STOPPED.load(Ordering::Relaxed))
+            {
+                let pcb = AIBinder_new(provider_cb_class, null_mut());
+                if !pcb.is_null() {
+                    vintf(pcb);
+                    if call(provider, PROVIDER_SET_CALLBACK, "setCallback", |p| p.write_binder(pcb)).is_some() {
+                        provider_callback = pcb;
+                    } else {
+                        AIBinder_decStrong(pcb);
+                    }
+                }
+            }
+            (self.device_class, self.session_class) = (classes.device, classes.session);
+            (self.provider, self.provider_callback, self.callback) =
+                (provider as usize, provider_callback as usize, callback as usize);
         }
         self.ready = true;
         Ok(())
     }
 
+    /// Releases every binder reference held for the current `ICameraProvider` connection and marks the backend
+    /// uninitialized. Safe to call on dead providers and during `Drop`.
+    fn reset_provider(&mut self) {
+        for (_, d) in self.devices.drain(..) {
+            // SAFETY: our reference to a camera device binder, released once.
+            unsafe { AIBinder_decStrong(d as *mut AIBinder) };
+        }
+        for slot in [&mut self.provider_callback, &mut self.provider, &mut self.callback] {
+            let ptr = std::mem::replace(slot, 0) as *mut AIBinder;
+            if !ptr.is_null() {
+                // SAFETY: our reference to a provider/callback binder, released once.
+                unsafe { AIBinder_decStrong(ptr) };
+            }
+        }
+        self.torch_device_id = None;
+        self.ready = false;
+    }
+
+    /// Drops stale handles after `STATUS_DEAD_OBJECT` (`-32`), re-attaches to the restarted `ICameraProvider`,
+    /// and re-populates `self.devices` via `getCameraDeviceInterface`.
+    fn reconnect_provider(&mut self) -> Result<(), i32> {
+        cam_log!("hal: provider died (STATUS_DEAD_OBJECT); reconnecting to {PROVIDER}");
+        flush_stderr();
+        self.reset_provider();
+        self.list(CAM_MAX_LIST)?;
+        if self.devices.is_empty() {
+            cam_log!("hal: reconnected to {PROVIDER} with 0 devices");
+            flush_stderr();
+            return Err(libc::ENODEV);
+        }
+        cam_log!("hal: reconnected to {PROVIDER} ({} devices)", self.devices.len());
+        flush_stderr();
+        Ok(())
+    }
+
     fn teardown(&mut self) {
         let session = std::mem::replace(&mut stream().session, null_mut());
+        let configured = std::mem::replace(&mut self.streams_configured, false);
         if !session.is_null() {
-            drop(call(session, SESSION_FLUSH, "flush", |_| {}));
+            if configured {
+                drop(call(session, SESSION_FLUSH, "flush", |_| {}));
+            }
             drop(call(session, SESSION_CLOSE, "close", |_| {})); // returns when the HAL holds nothing of ours
                                                                  // SAFETY: our reference to the session, given back once.
             unsafe { AIBinder_decStrong(session) };
         }
+        self.req_queue = None;
+        self.res_queue = None;
         let mut st = stream();
+        st.result_queue = None;
+        st.physical_id.clear();
         while st.copying > 0 {
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
@@ -732,78 +1974,33 @@ impl HalBackend {
             unsafe { AHardwareBuffer_release(b.buffer) };
         }
         st.inflight = 0;
+        st.frame_slots.clear();
+        st.still = None;
+        st.still_hal_buffers = false;
+        st.stills = StillPlan::new();
+        st.ae = ResultAe::default();
+        st.results_said = 0;
         st.settings = Vec::new();
         st.base_settings = Vec::new();
+        st.still_settings = Vec::new();
+        st.raw_sensor = None;
         st.active_id.clear();
+        st.caps = ControlCaps::empty();
         st.torch_level = 0;
+        st.controls = ControlState::default();
+        st.pending_af_idle_reset = false;
+        st.locked = ResultAe::default();
+        st.ctrl_feedback_from = None;
     }
 
-    /// The steps of a start up to the request thread (`hal_start` before its `failed:` label): the failed step.
-    fn open(&mut self, camera: &CamInfo, device: *mut AIBinder, fps: [i32; 2]) -> Result<(), &'static str> {
-        let callback = self.callback as *mut AIBinder;
-        let reply = call(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).ok_or("")?;
-        let session = AParcelRef(reply.0 .0).read_binder().ok_or("open")?;
-        stream().session = session;
-        drop(reply);
-        // SAFETY: a live binder and our class.
-        if !unsafe { AIBinder_associateClass(session, self.session_class as *const AIBinderClass) } {
-            return Err("open");
-        }
-        // cameraserver takes both metadata queues before anything else; a HAL may expect them made. They are not
-        // used: settings go in the request, and a result's metadata is not needed.
-        drop(call(session, SESSION_REQUEST_QUEUE, "getCaptureRequestMetadataQueue", |_| {}));
-        drop(call(session, SESSION_RESULT_QUEUE, "getCaptureResultMetadataQueue", |_| {}));
-
-        let step = "constructDefaultRequestSettings";
-        let reply = call(session, SESSION_DEFAULT_SETTINGS, step, |p| p.write_i32(1)).ok_or(step)?; // PREVIEW
-        let mut settings = get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48).ok_or(step)?;
-        drop(reply);
-        if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
-            cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
-        }
-        {
-            let mut st = stream();
-            st.base_settings = settings.clone();
-            if st.torch_level > 0 {
-                let _ = set_u8(&mut settings, CAM_TAG_FLASH_MODE, &[FLASH_MODE_TORCH]);
-            }
-            st.settings = settings;
-        }
-
-        let step = "configureStreams";
-        let (width, height) = {
-            let st = stream();
-            (st.width as i32, st.height as i32)
-        };
-        let physical_id = if !camera.parent.is_empty() { camera.id.as_str() } else { "" };
-        let reply = call_with_status(session, SESSION_CONFIGURE_STREAMS, step, |p| {
-            write_configuration_for(p, width, height, physical_id)
-        })
-        .map_err(|failure| {
-            if preview_configuration_refused(failure) {
-                "unsupported stream configuration"
-            } else {
-                step
-            }
-        })?;
-        let Some(hal) = read_hal_stream(&mut AParcelRef(reply.0 .0)) else {
-            cam_log!("hal: configureStreams: the answer could not be read");
-            return Err(step);
-        };
-        drop(reply);
-        let mut st = stream();
-        st.hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
-        st.max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
-        let count = st.max_inflight + 1;
-        if verbose() != 0 {
-            let format = if hal.format == 0 { "0".into() } else { format!("{:#x}", hal.format) };
-            let producer = if hal.producer == 0 { "0".into() } else { format!("{:#x}", hal.producer) };
-            cam_log!(
-                "hal: stream format {format}, producer usage {producer}, at most {} buffers, HAL buffer management {}",
-                hal.max_buffers,
-                i32::from(st.hal_buffers)
-            );
-        }
+    fn allocate_stream_buffers(
+        stream_id: i32,
+        width: i32,
+        height: i32,
+        hal: HalStream,
+        count: usize,
+        out: &mut Vec<Buffer>,
+    ) -> Result<(u32, u64), &'static str> {
         let mut desc = HardwareBufferDesc {
             width: width as u32,
             height: height as u32,
@@ -814,15 +2011,20 @@ impl HalBackend {
             rfu0: 0,
             rfu1: 0,
         };
+        let start_len = out.len();
         for i in 0..count {
             let mut buffer = null_mut();
-            // SAFETY: a buffer description; the buffer is released at the teardown.
+            // SAFETY: a buffer description; the buffer is released at teardown (or on error below).
             let mut rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
             // Some vendor HALs (e.g. QTI/Samsung) report a private overrideFormat or vendor usage bit that
             // AHardwareBuffer_allocate refuses; fall back cleanly to standard YCbCr_420_888 / CAMERA_OUTPUT.
-            if (rc != 0 || buffer.is_null()) && i == 0 && desc.format != FORMAT_YCBCR_420_888 as u32 {
+            if (rc != 0 || buffer.is_null())
+                && i == 0
+                && desc.format != FORMAT_YCBCR_420_888 as u32
+                && desc.format != raw::RAW16 as u32
+            {
                 cam_log!(
-                    "hal: AHardwareBuffer_allocate({width}x{height} fmt={:#x} usage={:#x}) returned {rc}; retrying with YCbCr_420_888",
+                    "hal: AHardwareBuffer_allocate(stream {stream_id} {width}x{height} fmt={:#x} usage={:#x}) returned {rc}; retrying with YCbCr_420_888",
                     desc.format,
                     desc.usage
                 );
@@ -835,7 +2037,7 @@ impl HalBackend {
                 let fallback_usage = USAGE_CAMERA_OUTPUT | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
                 if desc.usage != fallback_usage {
                     cam_log!(
-                        "hal: AHardwareBuffer_allocate({width}x{height} fmt={:#x} usage={:#x}) returned {rc}; retrying with usage={:#x}",
+                        "hal: AHardwareBuffer_allocate(stream {stream_id} {width}x{height} fmt={:#x} usage={:#x}) returned {rc}; retrying with usage={:#x}",
                         desc.format,
                         desc.usage,
                         fallback_usage
@@ -848,17 +2050,464 @@ impl HalBackend {
             }
             if rc != 0 || buffer.is_null() {
                 cam_log!(
-                    "hal: AHardwareBuffer_allocate({width}x{height} fmt={:#x} usage={:#x}) failed: {rc}",
+                    "hal: AHardwareBuffer_allocate(stream {stream_id} {width}x{height} fmt={:#x} usage={:#x}) failed: {rc}",
                     desc.format,
                     desc.usage
                 );
+                flush_stderr();
+                for b in out.drain(start_len..) {
+                    // SAFETY: releasing buffers allocated earlier in this failed attempt.
+                    unsafe { AHardwareBuffer_release(b.buffer) };
+                }
                 return Err("AHardwareBuffer_allocate");
             }
-            st.buffers.push(Buffer { buffer, state: BufferState::default() });
+            out.push(Buffer { buffer, state: BufferState { held: false, sent: false, stream: stream_id } });
             if handle_of(buffer).is_none() {
+                cam_log!("hal: AHardwareBuffer_getNativeHandle returned null for stream {stream_id} buffer {i}");
+                flush_stderr();
+                for b in out.drain(start_len..) {
+                    // SAFETY: releasing buffers allocated earlier in this failed attempt.
+                    unsafe { AHardwareBuffer_release(b.buffer) };
+                }
                 return Err("AHardwareBuffer_allocate");
             }
         }
+        Ok((desc.format, desc.usage))
+    }
+
+    fn try_configure_streams(
+        &mut self,
+        session: *mut AIBinder,
+        size: (i32, i32),
+        physical_id: &str,
+        still: Option<(i32, i32, i32)>,
+        session_params: &[u8],
+        plan: &[ConfigureAttempt],
+    ) -> Result<ConfiguredStreams, ConfigureErr> {
+        let (width, height) = size;
+        let step = "configureStreams";
+        let mut last_failure: Option<CallFailure> = None;
+        let mut skip_v2 = false;
+        for &attempt in plan {
+            if attempt.use_v2 && skip_v2 {
+                continue;
+            }
+            let counter = if !attempt.use_v2 && !attempt.use_session_params && self.stream_config_counter == 0 {
+                0
+            } else {
+                self.stream_config_counter = self.stream_config_counter.wrapping_add(1).max(1);
+                self.stream_config_counter
+            };
+            let params_slice = if attempt.use_session_params { session_params } else { &[] };
+            let spec = StreamConfigSpec {
+                width,
+                height,
+                physical_camera_id: physical_id,
+                dataspace: attempt.dataspace,
+                session_params: params_slice,
+                stream_config_counter: counter,
+                still: still.map(|(w, h, _)| (w, h)),
+            };
+            let (method, name) = if attempt.use_v2 {
+                (SESSION_CONFIGURE_STREAMS_V2, "configureStreamsV2")
+            } else {
+                (SESSION_CONFIGURE_STREAMS, step)
+            };
+            let format = still.map_or(FORMAT_YCBCR_420_888, |(_, _, fmt)| fmt);
+            match call_with_status(session, method, name, |p| write_configuration_with_still_format(p, &spec, format)) {
+                Ok(reply) => {
+                    let parsed = if attempt.use_v2 {
+                        read_configure_streams_ret_streams(&mut AParcelRef(reply.0 .0))
+                    } else {
+                        read_hal_streams(&mut AParcelRef(reply.0 .0))
+                    };
+                    drop(reply);
+                    let Some(streams) = parsed else {
+                        cam_log!("hal: {name}: the answer could not be read");
+                        flush_stderr();
+                        return Err((None, step));
+                    };
+                    let Some(preview) = streams.iter().find(|(id, _)| *id == 0).map(|(_, s)| *s) else {
+                        cam_log!("hal: {name}: answer missing preview stream 0");
+                        flush_stderr();
+                        return Err((None, step));
+                    };
+                    let still_hal = if still.is_some() {
+                        streams.iter().find(|(id, _)| *id == STILL_STREAM).map(|(_, s)| *s)
+                    } else {
+                        None
+                    };
+                    return Ok((preview, still_hal, attempt));
+                }
+                Err(failure) => {
+                    last_failure = Some(failure);
+                    if attempt.use_v2
+                        && matches!(
+                            failure,
+                            CallFailure::Transaction(_) | CallFailure::Service { exception: -8, status: 4 }
+                        )
+                    {
+                        skip_v2 = true;
+                    }
+                    if !configure_attempt_retryable(failure, attempt.use_v2) {
+                        break;
+                    }
+                }
+            }
+        }
+        Err((last_failure, step))
+    }
+
+    /// The steps of a start up to the request thread (`hal_start` before its `failed:` label): the failed step.
+    fn open(&mut self, camera: &CamInfo, device: *mut AIBinder, fps: [i32; 2]) -> Result<(), OpenErr> {
+        let (width, height) = {
+            let st = stream();
+            (st.width as i32, st.height as i32)
+        };
+        let physical_id = if !camera.parent.is_empty() { camera.id.as_str() } else { "" };
+        cam_log!(
+            "hal: opening cam {} (parent='{}', phys='{}') {width}x{height}@{}-{}",
+            camera.id,
+            camera.parent,
+            physical_id,
+            fps[0],
+            fps[1]
+        );
+        flush_stderr();
+
+        let callback = self.callback as *mut AIBinder;
+        let reply = call_with_status(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).map_err(|f| {
+            if f.is_dead_object() {
+                OpenErr::dead("")
+            } else {
+                OpenErr::step("")
+            }
+        })?;
+        let session = AParcelRef(reply.0 .0).read_binder().ok_or_else(|| OpenErr::step("open"))?;
+        stream().session = session;
+        drop(reply);
+        // SAFETY: a live binder and our class.
+        if !unsafe { AIBinder_associateClass(session, self.session_class as *const AIBinderClass) } {
+            return Err(OpenErr::step("open"));
+        }
+        let session_version = call(session, METHOD_INTERFACE_VERSION, "getInterfaceVersion", |_| {})
+            .and_then(|r| AParcelRef(r.0 .0).read_i32())
+            .unwrap_or(1);
+        // Keep both FMQ reply parcels alive for the entire session lifetime (matching AOSP AidlCamera3Device) so
+        // the underlying ashmem/memfd descriptors stay valid until SESSION_CLOSE.
+        self.req_queue = call(session, SESSION_REQUEST_QUEUE, "getCaptureRequestMetadataQueue", |_| {});
+        self.res_queue = call(session, SESSION_RESULT_QUEUE, "getCaptureResultMetadataQueue", |_| {});
+        if std::env::var("ONEIOS_CAMERA_RESULT_FMQ").as_deref() != Ok("0") {
+            let result_queue = self.res_queue.as_mut().and_then(|reply| fmq::ResultQueue::from_parcel(&mut reply.0));
+            if result_queue.is_none() {
+                cam_log!("hal: no usable result queue, using inline results");
+            }
+            stream().result_queue = result_queue;
+        }
+
+        let step = "constructDefaultRequestSettings";
+        let reply = call_with_status(session, SESSION_DEFAULT_SETTINGS, step, |p| {
+            p.write_i32(crate::backend_ndk::TEMPLATE_PREVIEW)
+        })
+        .map_err(|f| if f.is_dead_object() { OpenErr::dead(step) } else { OpenErr::step(step) })?;
+        let mut settings =
+            get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48).ok_or_else(|| OpenErr::step(step))?;
+        drop(reply);
+        if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
+            cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
+        }
+        let session_params = settings.clone();
+        {
+            let mut st = stream();
+            st.physical_id = physical_id.to_owned();
+            st.caps = ControlCaps::from_cam_info(camera, width, height);
+            // Physical streams on a logical device submit a shared request to the parent.
+            if !camera.parent.is_empty() {
+                let parent = self.parent_caps.iter().find(|(id, ..)| id == &camera.parent);
+                st.caps
+                    .still_quality_keys
+                    .retain(|key| parent.is_some_and(|(_, p, _)| p.still_quality_keys.contains(key)));
+            }
+            st.base_settings = settings.clone();
+            let armed = st.controls.af_trigger != 0;
+            st.pending_af_idle_reset = armed;
+            st.settings =
+                build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, false)
+                    .unwrap_or(settings);
+        }
+        let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
+        let session_configurable = self.session_configurable.iter().any(|id| id == open_id || id == &camera.id);
+        cam_log!(
+            "hal: opened cam {} (session v{session_version}, session_cfg={}, template={}B)",
+            camera.id,
+            i32::from(session_configurable),
+            session_params.len()
+        );
+        flush_stderr();
+
+        let step = "configureStreams";
+        let plan = configure_stream_plan(session_version, session_configurable, !session_params.is_empty());
+        let still_req = self.still_wanted;
+        let try_with_still_ladder = |this: &mut Self, phys: &str| {
+            if let Some((sw, sh)) = still_req {
+                let mut candidates = vec![(sw, sh)];
+                candidates.extend(camera.fallback_still_sizes(sw, sh, width, height));
+                for &(cw, ch) in &candidates {
+                    match this.try_configure_streams(
+                        session,
+                        (width, height),
+                        phys,
+                        Some((cw, ch, FORMAT_YCBCR_420_888)),
+                        &session_params,
+                        &plan,
+                    ) {
+                        Ok((preview, still_hal, used_attempt)) => {
+                            if still_hal.is_none() {
+                                cam_log!(
+                                    "hal: camera {}: configureStreams omitted still stream {cw}x{ch}: preview alone",
+                                    camera.id
+                                );
+                            } else if (cw, ch) != (sw, sh) {
+                                cam_log!(
+                                    "hal: camera {}: still stream stepped down {sw}x{sh} -> {cw}x{ch} beside {width}x{height}",
+                                    camera.id
+                                );
+                            }
+                            return Ok((preview, still_hal.map(|h| (h, cw, ch)), used_attempt));
+                        }
+                        Err((Some(f), _)) if !preview_configuration_refused(f) => {
+                            return Err((Some(f), step));
+                        }
+                        Err(_) => {
+                            cam_log!(
+                                "hal: camera {}: configureStreams refused still stream {cw}x{ch} beside {width}x{height}",
+                                camera.id
+                            );
+                            flush_stderr();
+                        }
+                    }
+                }
+                cam_log!(
+                    "hal: camera {}: configureStreams refused all still sizes beside {width}x{height}; retrying preview alone",
+                    camera.id
+                );
+                flush_stderr();
+            }
+            this.try_configure_streams(session, (width, height), phys, None, &session_params, &plan)
+                .map(|(preview, _, used_attempt)| (preview, None, used_attempt))
+        };
+
+        let mut raw_buffers = Vec::new();
+        let mut raw_sensor = None;
+        let mut raw_config = None;
+        if let Some((sw, sh)) = still_req.filter(|_| self.raw_wanted) {
+            // A hidden physical lens needs its own calibration. Never
+            // apply it to a logical-parent zoom fallback.
+            let profile = self
+                .raw_profiles
+                .iter()
+                .find(|(c, _)| c.id == camera.id && c.parent == camera.parent)
+                .map(|(_, profile)| *profile);
+            if let Some(calibration) = profile.filter(|_| raw::eligible(camera, (sw, sh))) {
+                let attempt = self.try_configure_streams(
+                    session,
+                    (width, height),
+                    physical_id,
+                    Some((sw, sh, raw::RAW16)),
+                    &session_params,
+                    &plan,
+                );
+                match attempt {
+                    Ok((preview, Some(photo), used)) if photo.format == raw::RAW16 => {
+                        let count = (photo.max_buffers.max(1) as usize).min(STILL_BUFFERS);
+                        let allocated =
+                            Self::allocate_stream_buffers(STILL_STREAM, sw, sh, photo, count, &mut raw_buffers);
+                        if allocated.is_ok()
+                            && raw_buffers
+                                .iter()
+                                .all(|b| with_raw_buffer(b.buffer, sw as usize, sh as usize, |_, _, _| {}).is_ok())
+                        {
+                            raw_config = Some((preview, Some((photo, sw, sh)), used));
+                            raw_sensor = Some(raw::Sensor::new(calibration));
+                            cam_log!("hal: camera {} RAW16 still {sw}x{sh} phys='{physical_id}' beside {width}x{height} preview",camera.id);
+                        } else {
+                            for b in raw_buffers.drain(..) {
+                                // SAFETY: preflight has unlocked all buffers. None went to the HAL.
+                                unsafe { AHardwareBuffer_release(b.buffer) };
+                            }
+                            cam_log!(
+                                "hal: camera {} RAW16 allocation or CPU lock unavailable, using YUV still",
+                                camera.id
+                            );
+                        }
+                    }
+                    Err((Some(f), _)) if !preview_configuration_refused(f) => {
+                        return Err(if f.is_dead_object() { OpenErr::dead(step) } else { OpenErr::step(step) });
+                    }
+                    Err((None, _)) => return Err(OpenErr::step(step)),
+                    _ => cam_log!("hal: camera {} RAW16 configuration refused, using YUV still", camera.id),
+                }
+            } else {
+                cam_log!("hal: camera {} lacks calibrated RAW16 at {sw}x{sh}, using YUV still", camera.id);
+            }
+        }
+        let mut configured = raw_config.map_or_else(|| try_with_still_ladder(self, physical_id), Ok);
+        // If Samsung's AIDL HAL refuses a standalone physical-camera stream (e.g. tele3 id=52 or tele5 id=58 behind
+        // logical parent cam 0), fall back cleanly to the already-open logical parent stream with the lens's optical
+        // baseline zoom ratio so 3x / 5x / 0.6x still stream smoothly.
+        if let Err((Some(f), _)) = configured {
+            if !physical_id.is_empty() && preview_configuration_refused(f) {
+                let role_zoom = match camera.role {
+                    crate::proto::Role::Ultrawide => 0.6f32,
+                    crate::proto::Role::Tele3 | crate::proto::Role::Tele5 => {
+                        let wide = self.parent_caps.iter().find(|(id, ..)| id == open_id).map_or(0, |p| p.2);
+                        camera.role.tele_base_zoom(wide, camera.to_wire().equiv35_mm)
+                    }
+                    _ => 1.0f32,
+                };
+                cam_log!(
+                    "hal: camera {} refused physical stream (phys='{physical_id}'); retrying logical parent '{open_id}' at {role_zoom:.1}x zoom",
+                    camera.id
+                );
+                flush_stderr();
+                configured = try_with_still_ladder(self, "");
+                if configured.is_ok() {
+                    let mut st = stream();
+                    st.physical_id.clear();
+                    if let Some(parent_caps) =
+                        self.parent_caps.iter().find(|(id, ..)| id == open_id).map(|(_, c, _)| c.clone())
+                    {
+                        st.caps = parent_caps;
+                        st.caps.preview_size = [width, height];
+                    }
+                    st.caps.base_zoom_ratio = role_zoom;
+                    if let Some(patched) = build_control_settings_with_caps(
+                        &st.base_settings,
+                        &st.controls,
+                        st.torch_level,
+                        &st.caps,
+                        false,
+                    ) {
+                        st.settings = patched;
+                    }
+                }
+            }
+        }
+        let (hal, still_cfg, used_attempt) = match configured {
+            Ok(v) => v,
+            Err((last_failure, _)) => {
+                flush_stderr();
+                return Err(match last_failure {
+                    Some(f) if f.is_dead_object() => OpenErr::dead(step),
+                    Some(f) if preview_configuration_refused(f) => OpenErr::step("unsupported stream configuration"),
+                    _ => OpenErr::step(step),
+                });
+            }
+        };
+        self.streams_configured = true;
+        let hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
+        let max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
+        let count = max_inflight + 1;
+        cam_log!(
+            "hal: configured cam {} {width}x{height} fmt={:#x} usage={:#x}/{:#x} max_buf={} hal_buf={} still={} (v2={}, ds={:#x}, params={}B)",
+            camera.id,
+            hal.format,
+            hal.producer as u64,
+            hal.consumer as u64,
+            hal.max_buffers,
+            i32::from(hal_buffers),
+            still_cfg.map_or_else(|| "none".to_owned(), |(_, sw, sh)| format!("{sw}x{sh}")),
+            i32::from(used_attempt.use_v2),
+            used_attempt.dataspace as u32,
+            if used_attempt.use_session_params { session_params.len() } else { 0 }
+        );
+        flush_stderr();
+        // Allocate AHardwareBuffers outside the STREAM mutex so gralloc binder calls never block HAL callbacks.
+        let mut allocated: Vec<Buffer> = Vec::with_capacity(count + STILL_BUFFERS);
+        let (prev_fmt, prev_usage) = Self::allocate_stream_buffers(0, width, height, hal, count, &mut allocated)
+            .inspect_err(|_| {
+                for b in raw_buffers.drain(..) {
+                    // SAFETY: no capture request has referenced these buffers yet.
+                    unsafe { AHardwareBuffer_release(b.buffer) };
+                }
+            })
+            .map_err(OpenErr::step)?;
+        let (negotiated_still, still_hal_buffers) = if let Some((shal, sw, sh)) = still_cfg {
+            let s_count = (shal.max_buffers.max(1) as usize).min(STILL_BUFFERS);
+            if raw_sensor.is_some() {
+                allocated.append(&mut raw_buffers);
+                (Some((sw as usize, sh as usize)), resolve_hal_buffers(shal.hal_buffers, camera.hal_buffers))
+            } else {
+                match Self::allocate_stream_buffers(STILL_STREAM, sw, sh, shal, s_count, &mut allocated) {
+                    Ok(_) => {
+                        (Some((sw as usize, sh as usize)), resolve_hal_buffers(shal.hal_buffers, camera.hal_buffers))
+                    }
+                    Err(_) => {
+                        cam_log!("hal: still buffer allocation ({sw}x{sh}) failed; continuing preview-only");
+                        flush_stderr();
+                        (None, false)
+                    }
+                }
+            }
+        } else {
+            (None, false)
+        };
+        cam_log!(
+            "hal: allocated {} buffers for cam {} ({width}x{height} fmt={:#x} usage={:#x}{})",
+            allocated.len(),
+            camera.id,
+            prev_fmt,
+            prev_usage,
+            negotiated_still.map_or_else(String::new, |(sw, sh)| format!(" + still {sw}x{sh}"))
+        );
+        flush_stderr();
+        // Request the provider's per-lens photo defaults once, before starting the submit thread.
+        // Keep the binder call outside STREAM, just like the preview template above.
+        let still_settings = negotiated_still.and_then(|_| {
+            let reply =
+                call(session, SESSION_DEFAULT_SETTINGS, "constructDefaultRequestSettings(STILL_CAPTURE)", |p| {
+                    p.write_i32(crate::backend_ndk::TEMPLATE_STILL_CAPTURE)
+                })?;
+            get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48)
+        });
+        let mut still_settings = still_settings.unwrap_or_default();
+        if raw_sensor.is_some() {
+            let base = if still_settings.is_empty() { &session_params } else { &still_settings };
+            let parent = self.raw_profiles.iter().find(|(c, _)| c.id == camera.parent).map(|(c, _)| c);
+            if let Some(unprocessed) = raw::unprocessed(base, camera, parent) {
+                still_settings = unprocessed;
+            }
+        } else if negotiated_still.is_some() && std::env::var("ONEIOS_CAMERA_STILL_QUALITY").as_deref() != Ok("0") {
+            let keys = stream().caps.still_quality_keys.clone();
+            let base = if still_settings.is_empty() { &session_params } else { &still_settings };
+            if let Some(upgraded) = quality::upgrade(base, &keys) {
+                still_settings = upgraded;
+            }
+        }
+        // A supported lower AE range can permit longer still exposures without
+        // changing preview FPS. Actual AE convergence remains HAL-dependent.
+        let still_fps = if raw_sensor.is_none() && negotiated_still.is_some() && !still_settings.is_empty() {
+            still_fps_range(&camera.fps)
+        } else {
+            None
+        };
+        if let Some((lo, hi)) = still_fps {
+            let fps = [lo, hi];
+            if let Some(patched) =
+                patch_camera_metadata(&still_settings, &[MetaOverride::i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &fps)])
+            {
+                still_settings = patched;
+                cam_log!("hal: still request frame rate range {lo}-{hi}");
+            }
+        }
+        let mut st = stream();
+        st.still_settings = still_settings;
+        st.raw_sensor = raw_sensor;
+        st.hal_buffers = hal_buffers;
+        st.still_hal_buffers = still_hal_buffers;
+        st.still = negotiated_still;
+        st.max_inflight = max_inflight;
+        st.buffers = allocated;
         Ok(())
     }
 }
@@ -870,8 +2519,18 @@ impl Backend for HalBackend {
 
     fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
         self.init()?;
-        let reply =
-            call(self.provider as *mut AIBinder, PROVIDER_GET_ID_LIST, "getCameraIdList", |_| {}).ok_or(libc::EIO)?;
+        let reply = retry_once_on_dead_object(
+            self,
+            |this| call_with_status(this.provider as *mut AIBinder, PROVIDER_GET_ID_LIST, "getCameraIdList", |_| {}),
+            |f| f.is_dead_object(),
+            |this| {
+                cam_log!("hal: getCameraIdList hit STATUS_DEAD_OBJECT; reconnecting to {PROVIDER}");
+                flush_stderr();
+                this.reset_provider();
+                this.init()
+            },
+        )
+        .map_err(|_| libc::EIO)?;
         let mut names = Names::default();
         // SAFETY: the reply parcel; the allocators fill `names`.
         let status = unsafe {
@@ -886,6 +2545,14 @@ impl Backend for HalBackend {
             // SAFETY: our references to the devices of the last list.
             unsafe { AIBinder_decStrong(d as *mut AIBinder) };
         }
+        self.session_configurable.clear();
+        self.raw_profiles.clear();
+        self.parent_caps.clear();
+        let is_session_configurable = |meta: &[u8]| {
+            meta_find(meta, CAM_TAG_BUFFER_MANAGEMENT).ok().is_some_and(|e| {
+                e.ty == CAM_META_BYTE && e.count >= 1 && e.data[0] == BUFFER_MANAGEMENT_SESSION_CONFIGURABLE
+            })
+        };
         let mut out = Vec::new();
         let mut logical_parents: Vec<(String, *mut AIBinder, Vec<String>)> = Vec::new();
         let limit = max.min(CAM_MAX_LIST);
@@ -920,9 +2587,16 @@ impl Backend for HalBackend {
             };
             let mut c = CamInfo::named(&id, "");
             c.read(&meta[..]);
+            if let Some(calibration) = raw::Calibration::parse(&meta) {
+                self.raw_profiles.push((c.clone(), calibration));
+            }
+            if is_session_configurable(&meta[..]) {
+                self.session_configurable.push(c.id.clone());
+            }
             if c.logical {
                 let phys = CamInfo::physical_ids(&meta[..]);
                 if !phys.is_empty() {
+                    self.parent_caps.push((c.id.clone(), ControlCaps::from_cam_info(&c, 0, 0), c.to_wire().equiv35_mm));
                     logical_parents.push((c.id.clone(), device, phys));
                 }
             }
@@ -949,6 +2623,12 @@ impl Backend for HalBackend {
                 let Some(meta) = meta else { continue };
                 let mut c = CamInfo::named(&phys_id, &parent);
                 c.read(&meta[..]);
+                if let Some(calibration) = raw::Calibration::parse(&meta) {
+                    self.raw_profiles.push((c.clone(), calibration));
+                }
+                if is_session_configurable(&meta[..]) {
+                    self.session_configurable.push(c.id.clone());
+                }
                 out.push(c);
             }
         }
@@ -964,24 +2644,61 @@ impl Backend for HalBackend {
         fps_hi: i32,
         sink: Arc<dyn FrameSink>,
     ) -> Result<(), i32> {
+        if let Some(wait) = self.backoff.check(std::time::Instant::now()) {
+            cam_log!(
+                "hal: camera {}: start throttled for {} ms after consecutive HAL failures",
+                camera.id,
+                wait.as_millis()
+            );
+            flush_stderr();
+            return Err(libc::EAGAIN);
+        }
         self.init()?;
         let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
-        let device =
-            self.devices.iter().find(|(id, _)| id == open_id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
-        {
-            let mut st = stream();
-            (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
-            st.active_id = open_id.to_owned();
-            st.lock_err_logged = false;
-            st.sink = Some(sink);
-            st.stamps = [(u32::MAX, u64::MAX); 64];
+        enum StartOpenErr {
+            NoDevice,
+            Open(OpenErr),
         }
-        let failed = match self.open(camera, device, [fps_lo, fps_hi]) {
-            Err("") => {
+        let result = retry_once_on_dead_object(
+            self,
+            |this| {
+                let device = match this.devices.iter().find(|(id, _)| id == open_id).map(|d| d.1 as *mut AIBinder) {
+                    Some(dev) if binder_is_alive(dev) => dev,
+                    Some(_) => return Err(StartOpenErr::Open(OpenErr::dead(""))),
+                    None if this.devices.is_empty() => return Err(StartOpenErr::Open(OpenErr::dead(""))),
+                    None => return Err(StartOpenErr::NoDevice),
+                };
+                {
+                    let mut st = stream();
+                    (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
+                    st.active_id = open_id.to_owned();
+                    st.lock_err_logged = false;
+                    st.flushed = 0;
+                    st.results_said = 0;
+                    st.ae = ResultAe::default();
+                    st.stills = StillPlan::new();
+                    st.sink = Some(Arc::clone(&sink));
+                    st.stamps = [(u32::MAX, u64::MAX); 64];
+                }
+                this.open(camera, device, [fps_lo, fps_hi]).map_err(StartOpenErr::Open)
+            },
+            |e| matches!(e, StartOpenErr::Open(o) if o.dead),
+            |this| {
                 stream().sink = None;
+                this.teardown();
+                this.reconnect_provider()
+            },
+        );
+        let failed = match result {
+            Err(StartOpenErr::NoDevice) => return Err(libc::ENODEV),
+            Err(StartOpenErr::Open(OpenErr { step: "", .. })) => {
+                stream().sink = None;
+                let (n, wait) = self.backoff.fail(std::time::Instant::now());
+                cam_log!("hal: camera {}: open refused ({n} in a row, backoff {} ms)", camera.id, wait.as_millis());
+                flush_stderr();
                 return Err(libc::EBUSY); // open refused: in use, or the HAL said no
             }
-            Err(step) => step,
+            Err(StartOpenErr::Open(OpenErr { step, .. })) => step,
             Ok(()) => {
                 {
                     let mut st = stream();
@@ -989,6 +2706,7 @@ impl Backend for HalBackend {
                 }
                 match std::thread::Builder::new().name("camera-hal".into()).spawn(submit) {
                     Ok(t) => {
+                        self.backoff.reset();
                         self.submitter = Some(t);
                         return Ok(());
                     }
@@ -1001,9 +2719,20 @@ impl Backend for HalBackend {
             }
         };
         cam_log!("hal: camera {}: {failed} failed", camera.id);
+        flush_stderr();
         stream().sink = None;
         self.teardown();
-        Err(if failed == "unsupported stream configuration" { libc::EOPNOTSUPP } else { libc::EIO })
+        let err = if failed == "unsupported stream configuration" { libc::EOPNOTSUPP } else { libc::EIO };
+        if err != libc::EOPNOTSUPP {
+            let (n, wait) = self.backoff.fail(std::time::Instant::now());
+            cam_log!(
+                "hal: camera {}: start failed ({n} in a row; next retry allowed after {} ms)",
+                camera.id,
+                wait.as_millis()
+            );
+            flush_stderr();
+        }
+        Err(err)
     }
 
     fn stop(&mut self) {
@@ -1022,6 +2751,33 @@ impl Backend for HalBackend {
         }
         stream().sink = None;
         self.teardown();
+        let flushed = std::mem::take(&mut stream().flushed);
+        if flushed != 0 {
+            cam_log!("hal: {flushed} flush notifications for in-flight requests at stop (normal)");
+        }
+    }
+
+    fn set_still(&mut self, size: Option<(i32, i32)>) {
+        self.still_wanted = size;
+    }
+
+    fn set_raw_still(&mut self, enabled: bool) {
+        self.raw_wanted = enabled;
+    }
+
+    fn still_size(&self) -> Option<(i32, i32)> {
+        let st = stream();
+        st.running.then(|| st.still.map(|(w, h)| (w as i32, h as i32))).flatten()
+    }
+
+    fn request_still(&mut self, bias_milli: i32, tag: u32) -> Result<(), i32> {
+        let mut st = stream();
+        if !st.running || st.still.is_none() {
+            return Err(libc::ENOSYS);
+        }
+        st.stills.ask(bias_milli, tag);
+        WAKE.notify_all();
+        Ok(())
     }
 
     fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
@@ -1042,10 +2798,15 @@ impl Backend for HalBackend {
             if st.running && st.active_id == torch_id {
                 st.torch_level = level;
                 if !st.base_settings.is_empty() {
-                    let mut patched = st.base_settings.clone();
-                    let mode = if level > 0 { FLASH_MODE_TORCH } else { FLASH_MODE_OFF };
-                    if set_u8(&mut patched, CAM_TAG_FLASH_MODE, &[mode]).is_ok() {
+                    if let Some(patched) = build_control_settings_with_caps(
+                        &st.base_settings,
+                        &st.effective_controls(),
+                        level,
+                        &st.caps,
+                        false,
+                    ) {
                         st.settings = patched;
+                        st.stills.metering_from = st.next_frame;
                         WAKE.notify_all();
                         cam_log!("hal: camera {torch_id} torch {level}/1000 via capture request");
                         return tracked_off;
@@ -1053,38 +2814,78 @@ impl Backend for HalBackend {
                 }
             }
         }
-        let device = self.devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder);
         if level == 0 {
-            let aidl_ok = device.is_some_and(|dev| {
-                call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)).is_some()
-            });
-            if aidl_ok {
-                self.torch_device_id = None;
-            }
-            // If HAL OFF failed, keep its device ID for another direct attempt at teardown.
+            let aidl_off = |this: &mut Self| -> Option<Result<(), CallFailure>> {
+                let dev = this.devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder)?;
+                if !binder_is_alive(dev) {
+                    return Some(Err(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+                }
+                Some(
+                    call_with_status(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false))
+                        .map(|_| ()),
+                )
+            };
+            let aidl_result = match aidl_off(self) {
+                Some(Err(f)) if f.is_dead_object() => {
+                    if self.reconnect_provider().is_ok() {
+                        aidl_off(self)
+                    } else {
+                        Some(Err(f))
+                    }
+                }
+                other => other,
+            };
+            let aidl_ok = matches!(aidl_result, Some(Ok(())));
             let sysfs_ok = (!aidl_ok || had_sysfs) && force_sysfs_torch_off(None);
-            tracked_off?;
-            if aidl_ok || (had_sysfs && self.torch_device_id.is_none()) || sysfs_ok {
-                cam_log!(
-                    "hal: camera {torch_id} torch off{}",
-                    if !aidl_ok && sysfs_ok { " (sysfs failsafe)" } else { "" }
-                );
-                return Ok(());
-            }
-            return Err(libc::EIO);
+            let via_sysfs =
+                resolve_torch_off(aidl_result, had_sysfs, tracked_off, sysfs_ok, &mut self.torch_device_id)?;
+            cam_log!("hal: camera {torch_id} torch off{}", if via_sysfs { " (sysfs failsafe)" } else { "" });
+            return Ok(());
         }
-        let device = device.ok_or(libc::ENODEV)?;
+        // No opened device for this camera (its open failed this boot): reconnect once if the provider died, else use
+        // the sysfs fallback below rather than returning ENODEV before trying sysfs (issue #248).
         let strength = torch_strength_level(level, camera.flash_max_level);
-        let aidl_ok = if camera.flash_max_level > 1 {
-            call(device, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
-                write_torch_strength(p, strength)
-            })
-            .is_some()
-                || call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
-        } else {
-            call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+        let aidl_on = |this: &mut Self| -> Option<Result<(), CallFailure>> {
+            let dev = this.devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder)?;
+            if !binder_is_alive(dev) {
+                return Some(Err(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+            }
+            if camera.flash_max_level > 1 {
+                match call_with_status(dev, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
+                    write_torch_strength(p, strength)
+                }) {
+                    Ok(_) => Some(Ok(())),
+                    Err(f) if f.is_dead_object() => Some(Err(f)),
+                    Err(_) => Some(
+                        call_with_status(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true))
+                            .map(|_| ()),
+                    ),
+                }
+            } else {
+                Some(
+                    call_with_status(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true))
+                        .map(|_| ()),
+                )
+            }
         };
-        if aidl_ok {
+        let aidl_result = match aidl_on(self) {
+            Some(Err(f)) if f.is_dead_object() => {
+                if self.reconnect_provider().is_ok() {
+                    aidl_on(self)
+                } else {
+                    Some(Err(f))
+                }
+            }
+            None if self.devices.is_empty() => {
+                if self.reconnect_provider().is_ok() {
+                    aidl_on(self)
+                } else {
+                    None
+                }
+            }
+            other => other,
+        };
+        if matches!(aidl_result, Some(Ok(()))) {
             self.torch_device_id = Some(torch_id.to_owned());
             cam_log!(
                 "hal: camera {torch_id} torch {level}/1000 (strength {strength}/{})",
@@ -1099,10 +2900,62 @@ impl Backend for HalBackend {
         }
         Err(libc::EIO)
     }
+
+    fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+        let mut st = stream();
+        let mut updated = st.controls;
+        st.caps.apply_control(&mut updated, control);
+        if updated == st.controls && !matches!(control, CameraControl::AfTrigger(_) | CameraControl::Reset) {
+            return Ok(());
+        }
+        let force_idle = matches!(control, CameraControl::AfTrigger(0) | CameraControl::Reset);
+        if st.running && !st.base_settings.is_empty() {
+            let mut locked = st.locked;
+            locked.capture_locks(&st.ae, &st.controls, &updated);
+            let effective = st.caps.exposure_settings(locked.manual_defaults(updated));
+            if let Some(patched) =
+                build_control_settings_with_caps(&st.base_settings, &effective, st.torch_level, &st.caps, force_idle)
+            {
+                st.controls = updated;
+                st.locked = locked;
+                st.pending_af_idle_reset = updated.af_trigger != 0;
+                let ev_steps = st.controls.ae_compensation_steps_for(
+                    st.caps.ae_comp_step.0,
+                    st.caps.ae_comp_step.1,
+                    st.caps.ae_comp_range[0],
+                    st.caps.ae_comp_range[1],
+                );
+                let (af_mode, focus_distance) = st.caps.focus_settings(&effective);
+                cam_log!(
+                    "hal: ctrl cam {} {:?} -> af={:?}/trig={} ae={:?}/lock={:?}/bias={:?}mEV(step={:?}) fd={:?} zoom={:?}(base={:.1}x)",
+                    st.active_id,
+                    control,
+                    af_mode,
+                    st.controls.af_trigger,
+                    effective.ae_mode,
+                    st.controls.ae_lock,
+                    st.controls.ae_bias_milli_ev,
+                    ev_steps,
+                    focus_distance,
+                    st.controls.zoom_ratio,
+                    st.caps.base_zoom_ratio
+                );
+                st.settings = patched;
+                st.ctrl_feedback_from = Some(st.next_frame);
+                st.stills.metering_from = st.next_frame;
+                WAKE.notify_all();
+                return Ok(());
+            }
+            return Err(libc::EINVAL);
+        }
+        st.controls = updated;
+        Ok(())
+    }
 }
 
 impl Drop for HalBackend {
     fn drop(&mut self) {
+        self.stop();
         let mut aidl_ok = true;
         if let Some(id) = self.torch_device_id.take() {
             aidl_ok =
@@ -1115,6 +2968,7 @@ impl Drop for HalBackend {
         if !aidl_ok || prev_sysfs.is_some() {
             let _ = force_sysfs_torch_off(prev_sysfs.as_deref());
         }
+        self.reset_provider();
     }
 }
 

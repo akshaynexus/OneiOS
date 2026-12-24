@@ -20,7 +20,8 @@ static void calls(void *opaque, const qmux_calls *status)
     if (q->calls) q->calls(q->ctx, status->subscription, status->n, status->call);
 }
 
-void *oneios_qmux_new(unsigned interface, bool simulated, oneios_raw_fn out, oneios_calls_fn voice, void *ctx)
+void *oneios_qmux_new(unsigned interface, bool simulated, bool block_euicc_management,
+                      struct br_pdn *pdn, oneios_raw_fn out, oneios_calls_fn voice, void (*nas_available)(void *, bool), void *ctx)
 {
     if (!out || (interface != 4 && interface != 5)) return NULL;
     struct oneios_qmux *q = calloc(1, sizeof *q);
@@ -31,8 +32,11 @@ void *oneios_qmux_new(unsigned interface, bool simulated, oneios_raw_fn out, one
     qmux_proxy_config_default(&cfg);
     cfg.open_transport = simulated ? br_bb_sim_open : NULL;
     cfg.bind_subscription = interface == 4 ? QMUX_BIND_AUTO : QMUX_BIND_OTHER;
+    cfg.pdn = simulated ? NULL : pdn;
     cfg.calls = calls;
     cfg.calls_ctx = q;
+    cfg.nas_available = nas_available;
+    cfg.block_euicc_management = block_euicc_management;
     // No diagnostic traffic dump, no guest-supplied policy, and no disabling the default policy.
     cfg.max_clients_per_service = 64;
     q->proxy = qmux_proxy_create(&cfg, out, ctx);

@@ -20,14 +20,15 @@
 //! file's SHA-256, says no kernelcache kexts were added and lists no source whose licence forbids redistribution.
 //! A kernel collection (MH_FILESET) is refused with or without a record: it holds Apple's kexts and belongs to the
 //! image set.
-//! The other exception is the guest's own code under lib/guest/ (runtime/package.sh's METAL_DIR and CAMERA_DIR): our
-//! iOS plug-ins, built from source against the SDK's stubs. Each Mach-O there must be a thin arm64 library or bundle,
+//! The other exception is the guest's own code under lib/guest/, built from source against the SDK's stubs.
+//! Each hosted plug-in (METAL_DIR and CAMERA_DIR) must be a thin arm64 library or bundle,
 //! signed ad hoc for iOS with an identifier that is not com.apple.* (Apple's own code is never ad hoc signed), and a
 //! file of NAME.bundle must have the CDHash that NAME.build.json beside the bundle lists for it. The Metal bundle
 //! (lib/guest/NativeAdrenoMetal.bundle) goes whole, with its oneios-target and a record of the same target; the
 //! capture plug-in (lib/guest/camera/H9ISP.mediacapture) only with it. Another iOS build of the device (24A446 beside the
 //! default 24B156) has the same three in lib/guest/<build>/ (runtime/package.sh's METAL_MORE_DIRS), the folder named after
-//! its bundle's build, and only beside the default's.
+//! its bundle's build, and only beside the default's. The native 24B156 helpers have a separate, closed list of
+//! paths, Mach-O types and signing identities. Only the OneiOS GPS bridge uses an Apple service identifier.
 //!
 //! Every rule of the script is here in the script's order, with its message (`package: refused: ...`, status 3).
 //! Where the script ended with a traceback instead (a Mach-O magic with no header behind it, a record that is no
@@ -63,10 +64,11 @@ const APPLE_NAMES: [&str; 19] = [
     "*.kext",
     "*.dext",
 ];
-/// Linux kernel modules (e.g. GPL out-of-tree Gunyah host modules) never belong in the MIT runtime package.
-const KERNEL_MODULE_NAMES: [&str; 4] = ["*.ko", "*.ko.gz", "*.ko.xz", "*.ko.zst"];
 /// Optional opt-in Gunyah/crosvm runner binary (emitted as "gunyah_runner" in runtime.json only when staged).
 pub const GUNYAH_RUNNER: &str = "bin/oneios-gunyah";
+/// The guest kit's native kernel templates (`build gunyah kernel-seed`), one folder per iOS build, beside the session
+/// kernels.
+const GUNYAH_SEEDS: &str = "lib/gunyah/kernel-seed/";
 /// Thin (both widths, both byte orders) and fat (both widths, both byte orders).
 const MACHO_MAGICS: [[u8; 4]; 8] = [
     [0xcf, 0xfa, 0xed, 0xfe],
@@ -254,11 +256,337 @@ fn own_kernel(path: &Path, relative: &str) -> Result<Value> {
     Ok(record)
 }
 
+/// Optional macOS guest bundles staged beside `lib/guest/` without touching iOS guest slots.
+pub const MAC_GUEST: &str = "lib/guest-mac";
+const MAC_GUEST_PREFIX: &str = "lib/guest-mac/";
+pub const MAC_GPU_BUNDLE: &str = "System/Library/Extensions/reims-graphics.bundle";
+pub const MAC_GPU_BIN: &str = "System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics";
+pub const MAC_GPU_PLIST: &str = "System/Library/Extensions/reims-graphics.bundle/Contents/Info.plist";
+pub const MAC_GPU_WIRE: &str = "System/Library/Extensions/reims-graphics.bundle/Contents/Resources/wire-version-3";
+pub const MAC_GPU_SIGNATURE: &str =
+    "System/Library/Extensions/reims-graphics.bundle/Contents/_CodeSignature/CodeResources";
+pub const MAC_AUDIO_BUNDLE: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver";
+pub const MAC_AUDIO_BIN: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio";
+pub const MAC_AUDIO_PLIST: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/Info.plist";
+pub const MAC_DNS_BIN: &str = "usr/libexec/idroid-dns";
+pub const MAC_INPUT_BIN: &str = "usr/libexec/idroid-mac-input";
+
+const MAC_GUEST_ALLOWED: [&str; 8] = [
+    MAC_GPU_BIN,
+    MAC_GPU_PLIST,
+    MAC_GPU_WIRE,
+    MAC_GPU_SIGNATURE,
+    MAC_AUDIO_BIN,
+    MAC_AUDIO_PLIST,
+    MAC_DNS_BIN,
+    MAC_INPUT_BIN,
+];
+
+/// Returns all present macOS guest files under `dir` (an optional `guest-mac/` or `lib/guest-mac/` tree).
+/// Each bundle component is included whole if its directory exists so partial bundles fail validation.
+pub fn mac_guest_files_in(dir: &Path) -> Vec<(&'static str, u32)> {
+    let exists =
+        |name: &str| !dir.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let mut files = Vec::new();
+    if exists(MAC_GPU_BUNDLE) {
+        files.extend([(MAC_GPU_BIN, 0o755), (MAC_GPU_PLIST, 0o644), (MAC_GPU_WIRE, 0o644), (MAC_GPU_SIGNATURE, 0o644)]);
+    }
+    if exists(MAC_AUDIO_BUNDLE) {
+        files.extend([(MAC_AUDIO_BIN, 0o755), (MAC_AUDIO_PLIST, 0o644)]);
+    }
+    if exists(MAC_DNS_BIN) {
+        files.push((MAC_DNS_BIN, 0o755));
+    }
+    if exists(MAC_INPUT_BIN) {
+        files.push((MAC_INPUT_BIN, 0o755));
+    }
+    files
+}
+
+fn macho_slice_filetype(data: &[u8]) -> Result<Vec<u32>> {
+    if data.len() < 32 {
+        return refused("Mach-O header is truncated".into());
+    }
+    let be32 = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+    let le32 = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let magic_be = be32(0);
+    if magic_be == 0xcafe_babe || magic_be == 0xcafe_babf {
+        let count = be32(4) as usize;
+        if count == 0 || count > 16 {
+            return refused(format!("invalid fat Mach-O slice count {count}"));
+        }
+        let mut types = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = if magic_be == 0xcafe_babe {
+                let at = 8 + 20 * i;
+                if at + 20 > data.len() {
+                    return refused("fat Mach-O table out of range".into());
+                }
+                be32(at + 8) as usize
+            } else {
+                let at = 8 + 32 * i;
+                if at + 32 > data.len() {
+                    return refused("fat64 Mach-O table out of range".into());
+                }
+                u64::from_be_bytes(data[at + 8..at + 16].try_into().unwrap()) as usize
+            };
+            if off + 32 > data.len() || data.get(off..off + 4) != Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
+                return refused("fat Mach-O slice is not a 64-bit little-endian image".into());
+            }
+            types.push(le32(off + 12));
+        }
+        return Ok(types);
+    }
+    if data.get(..4) != Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        return refused("not a 64-bit little-endian or universal Mach-O".into());
+    }
+    Ok(vec![le32(12)])
+}
+
+fn own_mac_guest_code(dir: &Path, relative: &str, kind: u32, expected_id: Option<&str>) -> Result<()> {
+    let path = dir.join(relative);
+    let data = io(std::fs::read(&path), &path)?;
+    let filetypes = macho_slice_filetype(&data).map_err(|e| match e {
+        Stop::Refused(m) => Stop::Refused(format!("{relative}: {m}")),
+        Stop::Failed(m) => Stop::Failed(m),
+    })?;
+    for ft in filetypes {
+        if ft == MH_FILESET {
+            return refused(format!("{relative}: a kernel collection (MH_FILESET) is refused"));
+        }
+        if ft != kind {
+            return refused(format!("{relative}: expected macOS Mach-O filetype {kind}, got {ft}"));
+        }
+    }
+    let slices = match oneios_tweaks::macho::describe(&data) {
+        Ok(slices) if !slices.is_empty() => slices,
+        Ok(_) => return refused(format!("{relative}: macOS guest Mach-O has no slices")),
+        Err(error) => return refused(format!("{relative}: macOS guest Mach-O without a readable signature ({error})")),
+    };
+    for slice in &slices {
+        if !slice.adhoc {
+            return refused(format!(
+                "{relative}: not signed ad hoc ({}): our builds sign ad hoc, Apple's code never is",
+                slice.identifier
+            ));
+        }
+        if !matches!(slice.arch.as_str(), "arm64" | "arm64e") {
+            return refused(format!("{relative}: unexpected macOS guest arch {}", slice.arch));
+        }
+        if slice.platform.as_deref() != Some("macos") {
+            return refused(format!(
+                "{relative}: built for {}, not macOS",
+                slice.platform.as_deref().unwrap_or("no platform")
+            ));
+        }
+        if let Some(id) = expected_id {
+            if slice.identifier != id {
+                return refused(format!(
+                    "{relative}: expected macOS helper signed as '{id}', got '{}'",
+                    slice.identifier
+                ));
+            }
+        } else if slice.identifier.is_empty() || slice.identifier.starts_with("com.apple.") {
+            return refused(format!("{relative}: signed as {}, not as our own code", repr_str(&slice.identifier)));
+        }
+    }
+    Ok(())
+}
+
+/// Validate all present macOS guest bundles in `dir` (`out/ikernel/guest-mac` or `lib/guest-mac`).
+/// Rejects unknown files, partial bundles, wrong platforms, and non-ad-hoc or Apple-signed binaries.
+pub fn check_mac_guest(dir: &Path) -> Result<()> {
+    for rel in files_of(dir)? {
+        if !MAC_GUEST_ALLOWED.contains(&rel.as_str()) {
+            return refused(format!("{rel}: unexpected macOS guest file"));
+        }
+    }
+    for (relative, _) in mac_guest_files_in(dir) {
+        let path = dir.join(relative);
+        let expect_nonempty = relative != MAC_GPU_WIRE;
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file() && (!expect_nonempty || m.len() > 0)) {
+            return refused(format!("{}: missing or invalid macOS guest file", path.display()));
+        }
+        match relative {
+            MAC_GPU_BIN => own_mac_guest_code(dir, relative, MH_BUNDLE, None)?,
+            MAC_GPU_PLIST => {
+                if let Some(kind) = content_kind(&path)? {
+                    return refused(format!("{}: {kind}", path.display()));
+                }
+                let plist = oneios_tweaks::plist::loads(&io(std::fs::read(&path), &path)?)
+                    .map_err(|e| Stop::Refused(format!("{}: invalid macOS GPU plist ({e})", path.display())))?;
+                if plist.get("CFBundleExecutable").and_then(oneios_tweaks::plist::P::as_str) != Some("reims-graphics") {
+                    return refused(format!("{}: wrong macOS GPU bundle executable", path.display()));
+                }
+            }
+            MAC_GPU_WIRE => {}
+            MAC_GPU_SIGNATURE => {}
+            MAC_AUDIO_BIN => own_mac_guest_code(dir, relative, MH_BUNDLE, Some("dev.idroid.audio"))?,
+            MAC_AUDIO_PLIST => {
+                if let Some(kind) = content_kind(&path)? {
+                    return refused(format!("{}: {kind}", path.display()));
+                }
+                let plist = oneios_tweaks::plist::loads(&io(std::fs::read(&path), &path)?).map_err(|e| {
+                    Stop::Refused(format!("{}: invalid macOS audio driver plist ({e})", path.display()))
+                })?;
+                let field = |key| plist.get(key).and_then(oneios_tweaks::plist::P::as_str);
+                if field("CFBundleIdentifier") != Some("dev.idroid.audio")
+                    || field("CFBundleExecutable") != Some("iDroidAudio")
+                {
+                    return refused(format!("{}: wrong macOS audio driver identity", path.display()));
+                }
+            }
+            MAC_DNS_BIN => own_mac_guest_code(dir, relative, MH_EXECUTE, Some("idroid-dns"))?,
+            MAC_INPUT_BIN => own_mac_guest_code(dir, relative, MH_EXECUTE, Some("idroid-mac-input"))?,
+            _ => return refused(format!("{relative}: unexpected macOS guest file")),
+        }
+    }
+    Ok(())
+}
+
 /// The guest's own code: our iOS plug-ins (runtime/package.sh's METAL_DIR and CAMERA_DIR), built from source against
 /// the SDK's stubs and signed ad hoc by our builds (userland/metal/build.sh, userland/camera/build.sh).
 const GUEST: &str = "lib/guest/";
 const MH_DYLIB: u32 = 6;
 const MH_BUNDLE: u32 = 8;
+/// The V54 takeover guest is separate from the hosted Metal/camera slots.
+pub const IKERNEL_GUEST: &str = "lib/guest/ikernel/24B156";
+/// New native builds include the Ultra layout helper. Earlier kits can omit it.
+pub const IKERNEL_ISLAND: &str = "usr/local/lib/liboneios-ultra-island.dylib";
+/// Camera.app zoom stops shim, automatically prepared only for verified SM-S948 models.
+pub const IKERNEL_CAMERA_ZOOM: &str = "usr/local/lib/liboneios-camera-zoom.dylib";
+/// The runtime importers accept '-' but not '@'. Only the two UIKit icon names
+/// change between the installed bundle and the transport paths below.
+pub const IKERNEL_APP: &str = "Applications/OneiOS.app";
+const APP_CODE: &str = "Applications/OneiOS.app/OneiOS";
+const APP_INFO: &str = "Applications/OneiOS.app/Info.plist";
+const ICON_2X: &str = "Applications/OneiOS.app/AppIcon60x60-2x.png";
+const ICON_3X: &str = "Applications/OneiOS.app/AppIcon60x60-3x.png";
+pub const IKERNEL_APP_FILES: [(&str, u32); 4] =
+    [(APP_CODE, 0o755), (APP_INFO, 0o644), (ICON_2X, 0o644), (ICON_3X, 0o644)];
+
+pub fn ikernel_guest_destination(relative: &str) -> &str {
+    match relative {
+        ICON_2X => "Applications/OneiOS.app/AppIcon60x60@2x.png",
+        ICON_3X => "Applications/OneiOS.app/AppIcon60x60@3x.png",
+        _ => relative,
+    }
+}
+
+const IKERNEL_AUDIO_PLIST: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist";
+const IKERNEL_CODE: [(&str, u32, &str); 4] = [
+    ("Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio", MH_BUNDLE, "dev.idroid.audio"),
+    ("System/Library/MediaCapture/ISP.mediacapture", MH_DYLIB, "ISP.mediacapture"),
+    ("usr/libexec/idroid-dns", MH_EXECUTE, "idroid-dns"),
+    ("usr/libexec/ikernel-gpsd", MH_EXECUTE, "com.apple.gpsd"),
+];
+
+pub fn ikernel_guest_files() -> impl Iterator<Item = (&'static str, u32)> {
+    IKERNEL_CODE.into_iter().map(|(path, _, _)| (path, 0o755)).chain([(IKERNEL_AUDIO_PLIST, 0o644)])
+}
+
+/// Include optional code unless it is absent. Broken links and unreadable entries must fail validation.
+pub fn ikernel_guest_files_in(dir: &Path) -> impl Iterator<Item = (&'static str, u32)> {
+    let present = |name| !dir.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    ikernel_guest_files()
+        .chain(present(IKERNEL_ISLAND).then_some((IKERNEL_ISLAND, 0o755)))
+        .chain(present(IKERNEL_CAMERA_ZOOM).then_some((IKERNEL_CAMERA_ZOOM, 0o755)))
+        .chain(present(IKERNEL_APP).then_some(IKERNEL_APP_FILES).into_iter().flatten())
+}
+
+/// Check the whole set before copying a prebuilt guest and again before writing the manifest.
+pub fn check_ikernel_guest(dir: &Path) -> Result<()> {
+    check_guest_layout(dir, std::convert::identity)
+}
+
+/// Source builds and the install transaction use the final iOS icon names.
+pub fn check_ikernel_guest_destination(dir: &Path) -> Result<()> {
+    check_guest_layout(dir, ikernel_guest_destination)
+}
+
+fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Result<()> {
+    for (member, _) in ikernel_guest_files_in(dir) {
+        let relative = name(member);
+        let path = dir.join(relative);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return refused(format!("{}: missing or invalid iKernel guest file", path.display()));
+        }
+        if relative == IKERNEL_ISLAND {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.UltraIsland")))?;
+        } else if relative == IKERNEL_CAMERA_ZOOM {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.CameraZoom")))?;
+        } else if relative == APP_CODE {
+            for parent in ["Applications", IKERNEL_APP] {
+                if !dir.join(parent).symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    return refused(format!("{parent}: expected a real directory"));
+                }
+            }
+            own_guest_code(dir, relative, Some((MH_EXECUTE, "org.oneios.ControlCenter")))?;
+        } else if relative == APP_INFO {
+            check_app_info(&path)?;
+        } else if matches!(member, ICON_2X | ICON_3X) {
+            check_app_icon(&path, if member == ICON_2X { 120 } else { 180 })?;
+        }
+    }
+    for (relative, kind, id) in IKERNEL_CODE {
+        own_guest_code(dir, relative, Some((kind, id)))?;
+    }
+    let path = dir.join(IKERNEL_AUDIO_PLIST);
+    if let Some(kind) = content_kind(&path)? {
+        return refused(format!("{}: {kind}", path.display()));
+    }
+    let plist = oneios_tweaks::plist::loads(&io(std::fs::read(&path), &path)?)
+        .map_err(|e| Stop::Refused(format!("{}: invalid audio driver plist ({e})", path.display())))?;
+    let field = |key| plist.get(key).and_then(oneios_tweaks::plist::P::as_str);
+    if field("CFBundleIdentifier") != Some("dev.idroid.audio") || field("CFBundleExecutable") != Some("iDroidAudio") {
+        return refused(format!("{}: wrong audio driver identity", path.display()));
+    }
+    Ok(())
+}
+
+fn check_app_info(path: &Path) -> Result<()> {
+    use oneios_tweaks::plist::{loads, P};
+    if let Some(kind) = content_kind(path)? {
+        return refused(format!("{}: {kind}", path.display()));
+    }
+    let plist = loads(&io(std::fs::read(path), path)?)
+        .map_err(|e| Stop::Refused(format!("{}: invalid OneiOS plist ({e})", path.display())))?;
+    let field = |key| plist.get(key).and_then(P::as_str);
+    let icons = matches!(plist.get("CFBundleIconFiles"), Some(P::Array(names)) if names.len() == 2
+        && ["AppIcon60x60@2x.png", "AppIcon60x60@3x.png"].iter().all(|icon| names.iter().any(|n| n.as_str() == Some(*icon))));
+    if field("CFBundleIdentifier") != Some("org.oneios.ControlCenter")
+        || field("CFBundleExecutable") != Some("OneiOS")
+        || field("CFBundlePackageType") != Some("APPL")
+        || !icons
+    {
+        return refused(format!("{}: wrong OneiOS app identity or icons", path.display()));
+    }
+    Ok(())
+}
+
+fn check_app_icon(path: &Path, size: u32) -> Result<()> {
+    if let Some(kind) = content_kind(path)? {
+        return refused(format!("{}: {kind}", path.display()));
+    }
+    // render_oneios_icon_png emits a single RGB IDAT chunk. Its payload starts
+    // at byte 41 and is followed by a 4-byte CRC and a 12-byte IEND.
+    let mut png = Vec::new();
+    io(io(File::open(path), path)?.take(128 * 1024 + 1).read_to_end(&mut png), path)?;
+    if png.len() > 128 * 1024
+        || png.len() <= 57
+        || !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+        || png.get(16..20) != Some(&size.to_be_bytes())
+        || png.get(20..24) != Some(&size.to_be_bytes())
+        || png[24..29] != [8, 2, 0, 0, 0]
+        || png[33..37] != ((png.len() - 57) as u32).to_be_bytes()
+        || png.get(37..41) != Some(b"IDAT")
+        || !png.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
+    {
+        return refused(format!("{}: expected a {size}x{size} OneiOS PNG", path.display()));
+    }
+    Ok(())
+}
+
 /// What runtime/package.sh places there, and what the phone's `serve make-image` takes (runtime.json "metal", "camera").
 pub const METAL_BUNDLE: &str = "lib/guest/NativeAdrenoMetal.bundle";
 pub const METAL_RECORD: &str = "lib/guest/NativeAdrenoMetal.build.json";
@@ -292,10 +620,9 @@ fn load_record(stage: &Path, relative: &str, of: &str) -> Result<Value> {
     }
 }
 
-/// A Mach-O under lib/guest/ is taken only as our own iOS plug-in: a thin 64-bit arm64 library or bundle (never an
-/// executable, a kext or a kernel collection), signed ad hoc for iOS with an identifier that is not Apple's (Apple's
-/// own code is never ad hoc signed), and, inside a bundle, with the CDHash its build record lists for it.
-fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::Slice> {
+/// Hosted plug-ins must be libraries or bundles. Native paths must match the exact arm64e binary
+/// registered for each path. Both require a thin build signed ad hoc for iOS.
+fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> Result<oneios_tweaks::macho::Slice> {
     let path = stage.join(relative);
     let data = io(std::fs::read(&path), &path)?;
     if data.get(..4) != Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
@@ -311,7 +638,11 @@ fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::
             "{relative}: a kernel collection (MH_FILESET) holds Apple's kexts; it belongs to the image set"
         ));
     }
-    if cputype != 0x0100_000c || !(filetype == MH_DYLIB || filetype == MH_BUNDLE) {
+    if let Some((kind, _)) = native {
+        if filetype != kind {
+            return refused(format!("{relative}: expected iKernel Mach-O filetype {kind}, got {filetype}"));
+        }
+    } else if cputype != 0x0100_000c || !(filetype == MH_DYLIB || filetype == MH_BUNDLE) {
         return refused(format!(
             "{relative}: a Mach-O under {GUEST} that is not an arm64 library or bundle (filetype {filetype})"
         ));
@@ -329,7 +660,21 @@ fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::
             slice.identifier
         ));
     }
-    if slice.identifier.starts_with("com.apple.") || slice.identifier.is_empty() {
+    if let Some((_, id)) = native {
+        if slice.arch != "arm64e" || slice.identifier != id {
+            return refused(format!("{relative}: expected an arm64e iKernel helper signed as '{id}'"));
+        }
+        // The GPS bridge serves the stock Mach service. Distinguish our implementation from the
+        // stock daemon, and reject the old DNS listener that conflicts with mDNSResponder.
+        let marker = match id {
+            "com.apple.gpsd" => Some("com.apple.gpsd.ikernel"),
+            "idroid-dns" => Some("dev.idroid.dns.udp.oneios.v1"),
+            _ => None,
+        };
+        if marker.is_some_and(|s| !data.windows(s.len()).any(|w| w == s.as_bytes())) {
+            return refused(format!("{relative}: missing OneiOS service marker"));
+        }
+    } else if slice.identifier.starts_with("com.apple.") || slice.identifier.is_empty() {
         return refused(format!("{relative}: signed as {}, not as our own code", repr_str(&slice.identifier)));
     }
     if slice.platform.as_deref() != Some("ios") {
@@ -459,7 +804,7 @@ fn a56_entry(stage: &Path, guest: &[(String, oneios_tweaks::macho::Slice)]) -> R
 }
 
 /// The folders of lib/guest/ that hold another target's plug-ins (`lib/guest/<build>/`, runtime/package.sh's
-/// METAL_MORE_DIRS), sorted: every folder of lib/guest/ but camera/ and the default's bundle.
+/// METAL_MORE_DIRS), sorted. Native helpers occupy their own reserved folder.
 fn more_guest_folders(stage: &Path) -> Result<Vec<String>> {
     let dir = stage.join(GUEST);
     let mut out = Vec::new();
@@ -467,7 +812,10 @@ fn more_guest_folders(stage: &Path) -> Result<Vec<String>> {
         for entry in entries {
             let entry = io(entry, &dir)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if io(entry.file_type(), &entry.path())?.is_dir() && name != "camera" && !name.ends_with(".bundle") {
+            if io(entry.file_type(), &entry.path())?.is_dir()
+                && !matches!(name.as_str(), "camera" | "ikernel")
+                && !name.ends_with(".bundle")
+            {
                 out.push(name);
             }
         }
@@ -622,6 +970,22 @@ fn kb_entries(stage: &Path) -> Result<Value> {
     Ok(out)
 }
 
+/// A native kernel template of the Gunyah guest kit, in the folder of its iOS build. The phone prelinks it into its own guest, and no session boots it
+/// from the package, so it is never runtime.json's "kernel". `own_kernel` has already checked its provenance.
+fn gunyah_seed(relative: &str, build: &str, record: &Value) -> Result<()> {
+    let profile = record.get("profile").and_then(Value::as_str).unwrap_or_default();
+    if profile.rsplit('-').next() != Some(build) {
+        return refused(format!(
+            "{relative}: its record's profile is {}, its folder names build {build}",
+            repr_str(profile)
+        ));
+    }
+    match record.get("config") {
+        Some(config @ Value::Dict(_)) if config.get("XNU_HOSTED").and_then(Value::as_str) != Some("y") => Ok(()),
+        _ => refused(format!("{relative}: the Gunyah seed must be a native kernel, not a hosted one")),
+    }
+}
+
 /// What the check found: the kernel's build record (with "path" set to the kernel's), and runtime.json's "metal"
 /// and "camera" (lib/guest/; null without them).
 struct Checked {
@@ -642,18 +1006,45 @@ fn checked(stage: &Path) -> Result<Checked> {
     let mut kernel: Option<Value> = None;
     let mut kernels: Vec<Value> = Vec::new();
     let mut guest = Vec::new();
+    let mut native = false;
+    let mut mac_guest = false;
     for relative in files_of(stage)? {
         let path = stage.join(&relative);
+        if relative.starts_with(MAC_GUEST_PREFIX) {
+            let sub = &relative[MAC_GUEST_PREFIX.len()..];
+            if !MAC_GUEST_ALLOWED.contains(&sub) {
+                return refused(format!("{relative}: unexpected macOS guest file"));
+            }
+            mac_guest = true;
+            continue;
+        }
+        if relative.starts_with("lib/guest/ikernel/") {
+            if !ikernel_guest_files_in(&stage.join(IKERNEL_GUEST))
+                .any(|(name, _)| relative == format!("{IKERNEL_GUEST}/{name}"))
+            {
+                return refused(format!("{relative}: unexpected iKernel guest file"));
+            }
+            native = true;
+            continue;
+        }
         let name = relative.rsplit('/').next().unwrap_or(&relative).to_lowercase();
         match content_kind(&path)? {
             Some("Mach-O") if relative.starts_with(GUEST) => {
-                let slice = own_guest_code(stage, &relative)?;
+                let slice = own_guest_code(stage, &relative, None)?;
                 guest.push((relative, slice));
                 continue;
             }
             Some("Mach-O") => {
                 let mut record = own_kernel(&path, &relative)?;
                 record.set("path", relative.as_str());
+                if let Some(build) = relative
+                    .strip_prefix(GUNYAH_SEEDS)
+                    .and_then(|r| r.strip_suffix("/xnu.macho"))
+                    .filter(|b| !b.contains('/'))
+                {
+                    gunyah_seed(&relative, build, &record)?;
+                    continue;
+                }
                 // kernel/<build>/xnu.macho: another iOS build's kernel, the build its record's profile names
                 if let Some(build) = relative
                     .strip_prefix("kernel/")
@@ -688,11 +1079,12 @@ fn checked(stage: &Path) -> Result<Checked> {
         if let Some(pattern) = APPLE_NAMES.iter().find(|pattern| name_matches(&name, pattern)) {
             return refused(format!("{relative}: the name matches {pattern} (Apple firmware)"));
         }
-        if let Some(pattern) = KERNEL_MODULE_NAMES.iter().find(|pattern| name_matches(&name, pattern)) {
-            return refused(format!(
-                "{relative}: the name matches {pattern} (Linux kernel module; not permitted in runtime package)"
-            ));
-        }
+    }
+    if native {
+        check_ikernel_guest(&stage.join(IKERNEL_GUEST))?;
+    }
+    if mac_guest {
+        check_mac_guest(&stage.join(MAC_GUEST))?;
     }
     let (metal, camera, metals, cameras) = guest_entries(stage, &guest)?;
     let metal_a56 = a56_entry(stage, &guest)?;
@@ -860,3 +1252,71 @@ impl<R: Read> Read for Counted<R> {
 #[cfg(test)]
 #[path = "pack_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod mac_guest_tests {
+    use super::*;
+    use std::fs;
+
+    fn signed_macos_macho(id: &str, filetype: u32, adhoc: bool) -> Vec<u8> {
+        let (mut bytes, _) = oneios_testkit::fixture::signed_macho(id, filetype, adhoc, b"macos-test");
+        // Rewrite LC_BUILD_VERSION platform from 2 (iOS) to 1 (macOS).
+        let ncmds = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let mut at = 32usize;
+        for _ in 0..ncmds {
+            let cmd = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            if cmd == 0x32 {
+                bytes[at + 8..at + 12].copy_from_slice(&1u32.to_le_bytes());
+                break;
+            }
+            at += size;
+        }
+        bytes
+    }
+
+    #[test]
+    fn check_accepts_valid_lib_guest_mac_and_rejects_ios_or_unexpected_files() {
+        let dir = std::env::temp_dir().join(format!("oneios-pack-mac-guest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let stage = dir.join("stage");
+        let mac = stage.join(MAC_GUEST);
+        fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/Resources")).unwrap();
+        fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/_CodeSignature")).unwrap();
+        fs::create_dir_all(mac.join(MAC_AUDIO_BUNDLE).join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(mac.join("usr/libexec")).unwrap();
+
+        fs::write(mac.join(MAC_GPU_BIN), signed_macos_macho("org.reims.graphics", MH_BUNDLE, true)).unwrap();
+        fs::write(
+            mac.join(MAC_GPU_PLIST),
+            "<plist><dict><key>CFBundleExecutable</key><string>reims-graphics</string></dict></plist>",
+        )
+        .unwrap();
+        fs::write(mac.join(MAC_GPU_WIRE), b"").unwrap();
+        fs::write(mac.join(MAC_GPU_SIGNATURE), b"signed resource envelope").unwrap();
+        fs::write(mac.join(MAC_AUDIO_BIN), signed_macos_macho("dev.idroid.audio", MH_BUNDLE, true)).unwrap();
+        fs::write(
+            mac.join(MAC_AUDIO_PLIST),
+            "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string>\
+             <key>CFBundleExecutable</key><string>iDroidAudio</string></dict></plist>",
+        )
+        .unwrap();
+        fs::write(mac.join(MAC_DNS_BIN), signed_macos_macho("idroid-dns", MH_EXECUTE, true)).unwrap();
+        fs::write(mac.join(MAC_INPUT_BIN), signed_macos_macho("idroid-mac-input", MH_EXECUTE, true)).unwrap();
+
+        check(&stage).unwrap();
+
+        // An iOS binary placed under lib/guest-mac must be refused.
+        let (ios_dns, _) = oneios_testkit::fixture::signed_macho("idroid-dns", MH_EXECUTE, true, b"ios");
+        fs::write(mac.join(MAC_DNS_BIN), ios_dns).unwrap();
+        assert!(matches!(check(&stage), Err(Stop::Refused(m)) if m.contains("not macOS")));
+
+        // Restore valid macOS DNS, then add an unexpected file -> refused.
+        fs::write(mac.join(MAC_DNS_BIN), signed_macos_macho("idroid-dns", MH_EXECUTE, true)).unwrap();
+        fs::write(mac.join("usr/libexec/stray"), b"nope").unwrap();
+        assert!(matches!(check(&stage), Err(Stop::Refused(m)) if m.contains("unexpected macOS guest file")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

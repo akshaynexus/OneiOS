@@ -2,6 +2,7 @@
 // QMUX proxy: iOS's CommCenter on one side (QMUX frames), the real modem on the other (QMI over QRTR). See qmux_proxy.h.
 #define _GNU_SOURCE
 #include "qmux_proxy.h"
+#include "../baseband/pdn.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -34,9 +35,21 @@ enum { SVC_PDC = 0x24, PDC_ACTIVATE_CONFIG = 0x27 };
 #define WDS_ERR_CALL_FAILED 0x000e   // IMS PDN already held by host imsd
 #define VOICE_DIAL_CALL 0x20
 #define VOICE_ERR_CS_UNSUPPORTED 0x005a // CS voice dial refused on VoNR/IMS-only carriers (ril.cs_svc=0)
-// UIM's card and slot status, which the guest gets without the cards Android has turned off (uim_for_guest).
-enum { SVC_UIM = 11, UIM_GET_CARD_STATUS = 0x2f, UIM_STATUS_CHANGE = 0x32, UIM_GET_SLOT_STATUS = 0x47, UIM_SLOT_STATUS_CHANGE = 0x48 };
+// UIM's card and slot status, which the guest gets without the cards Android has turned off (uim_for_guest),
+// plus logical channel tracking for safe read-only eUICC ES10a/b/c discovery and clean One UI teardown.
+enum {
+  SVC_UIM = 11,
+  UIM_GET_CARD_STATUS = 0x2f,
+  UIM_STATUS_CHANGE = 0x32,
+  UIM_SEND_APDU = 0x3b,
+  UIM_LOGICAL_CHANNEL = 0x3f,
+  UIM_OPEN_LOGICAL_CHANNEL = 0x42,
+  UIM_GET_SLOT_STATUS = 0x47,
+  UIM_SLOT_STATUS_CHANGE = 0x48,
+};
 #define MAX_CARDS 4
+#define MAX_UIM_CHANNELS 32
+enum { UIM_TRACK_OPEN = 1u, UIM_TRACK_ISDR = 2u, UIM_TRACK_CLOSE = 4u };
 // The data path's settings (wda_handle, wds_bind_for_modem).
 #define SVC_WDA 0x1a
 enum { WDA_SET_DATA_FORMAT = 0x20, WDA_SET_QMAP_SETTINGS = 0x2b, WDS_BIND_MUX_DATA_PORT = 0xa2 };
@@ -61,7 +74,9 @@ typedef struct client {
   // to the owner and to all that share it. Clients are grouped by the subscription they are bound to (bindval, -1: not set).
   struct client *via;
   int bindval;
-  struct { uint16_t up, guest; struct client *c; } map[4 * MAX_PENDING];
+  int wds_sub;                     // only an acknowledged bind can supply an attach APN
+  uint8_t wds_mux;
+  struct { uint16_t up, guest; struct client *c; uint8_t uim_slot, uim_ch, uim_flags, mux; int8_t sub; } map[4 * MAX_PENDING];
   unsigned nmap;
   uint16_t next_txn;
   struct client *next;
@@ -82,6 +97,8 @@ struct qmux_proxy {
   unsigned nservers;
   client *clients;
   unsigned nclients;
+  unsigned slot_for_sub[2];       // physical slot, zero when unknown or not ready
+  bool single_card;
   int bind;                       // resolved: -1 none, 0, 1
   uint8_t rx[2 * MAX_FRAME];
   size_t rxn;
@@ -97,6 +114,7 @@ struct qmux_proxy {
   size_t outn, outcap;
   bsp_card cards[2];              // by the card index of UIM's card status: CommCenter's SIM slot 1 and 2
   bool card_off[MAX_CARDS];       // by the same index: a card Android has turned off, an empty slot to the guest
+  struct { bool active, is_isdr; uint8_t slot, channel, cid; } uim_channels[MAX_UIM_CHANNELS];
 };
 
 // ---- the default policy ----
@@ -354,7 +372,11 @@ static void send_bind(qmux_proxy *p, client *c)
   if (p->bind < 0 || msg < 0 || c->fake || !c->up || c->via) return;
   qmi_buf b;
   qmi_msg_begin(&b, QMI_REQUEST, QMUX_BIND_TXN, (uint16_t)msg);
-  if (c->service == QMI_SVC_WDS) qmi_tlv_u32(&b, 0x01, (uint32_t)p->bind); else qmi_tlv_u8(&b, 0x01, (uint8_t)p->bind);
+  if (c->service == QMI_SVC_WDS) {
+    int id = p->cfg.pdn ? qmi_wds_subscription_id(p->bind) : p->bind;
+    if (id < 0) return;
+    qmi_tlv_u32(&b, 0x01, (uint32_t)id);
+  } else qmi_tlv_u8(&b, 0x01, (uint8_t)p->bind);
   qmi_msg_end(&b);
   c->t->send(c->t, c->srv.node, c->srv.port, b.data, b.size);
   uint8_t f[QMI_BUF + 16];
@@ -438,7 +460,13 @@ static void ctrl_packet(qmux_proxy *p, const uint8_t *d, size_t n)
   if (cmd != 4 && cmd != 5) return;          // NEW_SERVER, DEL_SERVER
   qrtr_server s = { le32(d + 4), le32(d + 8) & 0xff, le32(d + 8) >> 8, le32(d + 12), le32(d + 16) };
   if (!s.service && !s.node && !s.port) return;
+  bool watch = p->cfg.nas_available && s.service == QMI_SVC_NAS;
+  bool had_nas = watch && find_server(p, QMI_SVC_NAS);
   if (cmd == 4) server_add(p, &s); else server_del(p, &s);
+  if (watch) {
+    bool has_nas = find_server(p, QMI_SVC_NAS) != NULL;
+    if (had_nas != has_nas) p->cfg.nas_available(p->ctx, has_nas);
+  }
 }
 
 // ---- a card Android has turned off ----
@@ -511,7 +539,8 @@ static bool per_card_write(qmi_buf *b, uint8_t id, const uint8_t *v, size_t n, c
 
 // Per card or slot: counted bytes (the ICCID), counted bytes (the answer to reset) and a flag, with `lead` fixed bytes ahead
 // (none for the card status' TLV 0x17; the slot information's u32 card protocol and its application count).
-static bool card_ids_write(qmi_buf *b, uint8_t id, const uint8_t *v, size_t n, const bool *off, unsigned lead, unsigned counted)
+static bool card_ids_write(qmi_buf *b, uint8_t id, const uint8_t *v, size_t n, const bool *off, unsigned lead, unsigned counted,
+                           bool hide_euicc)
 {
   qmi_rd r;
   qmi_rd_init(&r, v, n);
@@ -528,6 +557,7 @@ static bool card_ids_write(qmi_buf *b, uint8_t id, const uint8_t *v, size_t n, c
     if (r.bad) return false;
     if (off[c]) { memset(o + k, 0, lead + counted); k += lead + counted; o[k++] = (uint8_t)flag; }
     else { size_t len = (size_t)(r.p - at); memcpy(o + k, at, len); k += len; }
+    if (hide_euicc) o[k - 1] = 0;
   }
   if (r.n) return false;
   qmi_tlv(b, id, o, k);
@@ -563,15 +593,44 @@ static bool slot_status_map(const uint8_t *v, size_t n, const bool *hide, bool o
   return true;
 }
 
+// Both Get Slot Status and the unsolicited Slot Status can advertise the shared
+// eUICC even if every card is off. Only copy a validated physical slot list,
+// its optional protocol/ATR data and the result. Never copy Slot EID (0x12).
+static size_t native_slots(const qmux_proxy *p, uint8_t *d, size_t n, const qmi_msg *m)
+{
+  qmi_buf b;
+  qmi_msg_begin(&b, m->type, m->txn, m->msg);
+  size_t len;
+  const uint8_t *v;
+  bool off[MAX_CARDS] = { false };
+  if (m->type == QMI_RESPONSE) {
+    v = qmi_find(m, 0x02, &len);
+    if (!v || len != 4) return 0;
+    qmi_tlv(&b, 0x02, v, len);
+  }
+  v = qmi_find(m, 0x10, &len);
+  if (v && slot_status_map(v, len, p->card_off, off, &b)) {
+    v = qmi_find(m, 0x11, &len);
+    if (v) (void)card_ids_write(&b, 0x11, v, len, off, 5, 1, true);
+  } else if (m->type == QMI_INDICATION) return 0;
+  qmi_msg_end(&b);
+  if (b.overflow || b.size > n) return 0;
+  memcpy(d, b.data, b.size);
+  return b.size;
+}
+
 // A UIM message of the modem's for the guest, written again in place when it shows a card that is turned off (it only gets
 // shorter); the new size. Each card status seen says which cards those are.
 static size_t uim_for_guest(qmux_proxy *p, uint8_t *d, size_t n)
 {
   qmi_msg m;
   if (!qmi_parse(d, n, &m)) return n;
+  // Modems can publish vendor profile events without a corresponding guest request.
+  if (p->cfg.block_euicc_management && m.type == QMI_INDICATION && m.msg > UIM_SLOT_STATUS_CHANGE) return 0;
   bool cards = (m.type == QMI_RESPONSE && m.msg == UIM_GET_CARD_STATUS) || (m.type == QMI_INDICATION && m.msg == UIM_STATUS_CHANGE);
   bool slots = (m.type == QMI_RESPONSE && m.msg == UIM_GET_SLOT_STATUS) || (m.type == QMI_INDICATION && m.msg == UIM_SLOT_STATUS_CHANGE);
   if (!cards && !slots) return n;
+  if (slots && p->cfg.block_euicc_management) return native_slots(p, d, n, &m);
   uint8_t ext_id = m.msg == UIM_GET_CARD_STATUS ? 0x13 : 0x12;
   card_map legacy = { 0 }, ext = { 0 };
   bool have_legacy = false, have_ext = false, off[MAX_CARDS] = { false };
@@ -606,15 +665,220 @@ static size_t uim_for_guest(qmux_proxy *p, uint8_t *d, size_t n)
         card_status_write(&b, id, v, &ext);
         done = true;
       } else if (m.msg == UIM_GET_CARD_STATUS && (id == 0x11 || id == 0x14)) done = per_card_write(&b, id, v, len, off, 3);
-      else if (m.msg == UIM_GET_CARD_STATUS && id == 0x17) done = card_ids_write(&b, id, v, len, off, 0, 2);
+      else if (m.msg == UIM_GET_CARD_STATUS && id == 0x17) done = card_ids_write(&b, id, v, len, off, 0, 2, false);
     } else if (id == 0x10) done = slot_status_map(v, len, p->card_off, off, &b);
-    else if (id == 0x11) done = card_ids_write(&b, id, v, len, off, 5, 1);
+    else if (id == 0x11) done = card_ids_write(&b, id, v, len, off, 5, 1, false);
     if (!done) qmi_tlv(&b, id, v, len);
   }
   qmi_msg_end(&b);
   if (b.overflow || b.size > n) return n;
   memcpy(d, b.data, b.size);
   return b.size;
+}
+
+// ---- eUICC logical channels: read-only GSMA SGP.22 ES10a/b/c allowlist & clean teardown ----
+// GSMA SGP.22 ISD-R AID (16 bytes).
+static const uint8_t ISDR_AID[16] = {
+  0xa0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xff,
+  0xff, 0xff, 0xff, 0x89, 0x00, 0x00, 0x01, 0x00
+};
+
+static bool uim_is_isdr_aid(const uint8_t *v, size_t n)
+{
+  return v && n == 1u + sizeof ISDR_AID && v[0] == sizeof ISDR_AID && memcmp(v + 1, ISDR_AID, sizeof ISDR_AID) == 0;
+}
+
+// Native guests can select an explicitly named ordinary UIM app or close their own channel.
+// Do not let implicit selection, a partial ISD-R AID or ambiguous TLVs reach the shared eUICC.
+static bool uim_native_request_allowed(const qmux_proxy *p, uint8_t cid, const qmi_msg *m)
+{
+  if (m->msg == UIM_SEND_APDU) return false;
+  // The native bridge has no owner for vendor UIM extensions such as profile
+  // management. Preserve the locally answered provisioning map (never sent).
+  if (m->msg > UIM_SLOT_STATUS_CHANGE && m->msg != 0x6e) return false;
+  if (m->msg != UIM_OPEN_LOGICAL_CHANNEL && m->msg != UIM_LOGICAL_CHANNEL) return true;
+  uint8_t slot = 0, channel = 0;
+  const uint8_t *aid = NULL;
+  size_t aid_len = 0;
+  for (size_t at = 0; at < m->length; ) {
+    if (m->length - at < 3) return false;
+    uint8_t id = m->tlvs[at];
+    size_t len = (size_t)(m->tlvs[at + 1] | m->tlvs[at + 2] << 8);
+    at += 3;
+    if (len > m->length - at) return false;
+    const uint8_t *v = m->tlvs + at;
+    at += len;
+    switch (id) {
+    case 0x01:
+      if (slot || len != 1 || v[0] < 1 || v[0] > 2) return false;
+      slot = v[0];
+      break;
+    case 0x10:
+      if (aid || len < 6 || len > 17 || v[0] != len - 1) return false;
+      aid = v + 1;
+      aid_len = len - 1;
+      break;
+    case 0x11:
+      if (m->msg != UIM_LOGICAL_CHANNEL) break;
+      if (channel || len != 1 || v[0] < 1 || v[0] > 19) return false;
+      channel = v[0];
+      break;
+    }
+  }
+  if (!slot) return false;
+  if (aid) return !channel && memcmp(aid, ISDR_AID, aid_len) != 0;
+  if (m->msg != UIM_LOGICAL_CHANNEL || !channel) return false;
+  for (unsigned i = 0; i < MAX_UIM_CHANNELS; i++) {
+    if (p->uim_channels[i].active && !p->uim_channels[i].is_isdr && p->uim_channels[i].cid == cid &&
+        p->uim_channels[i].slot == slot && p->uim_channels[i].channel == channel) return true;
+  }
+  return false;
+}
+
+static void uim_channel_record(qmux_proxy *p, uint8_t cid, uint8_t slot, uint8_t ch, bool is_isdr)
+{
+  if (!slot || !ch || ch > 19) return;
+  int free_idx = -1;
+  for (unsigned i = 0; i < MAX_UIM_CHANNELS; i++) {
+    if (p->uim_channels[i].active && p->uim_channels[i].slot == slot && p->uim_channels[i].channel == ch) {
+      p->uim_channels[i].is_isdr = is_isdr;
+      p->uim_channels[i].cid = cid;
+      return;
+    }
+    if (!p->uim_channels[i].active && free_idx < 0) free_idx = (int)i;
+  }
+  if (free_idx >= 0) {
+    p->uim_channels[free_idx].active = true;
+    p->uim_channels[free_idx].is_isdr = is_isdr;
+    p->uim_channels[free_idx].slot = slot;
+    p->uim_channels[free_idx].channel = ch;
+    p->uim_channels[free_idx].cid = cid;
+  }
+}
+
+static void uim_channel_remove(qmux_proxy *p, uint8_t slot, uint8_t ch)
+{
+  for (unsigned i = 0; i < MAX_UIM_CHANNELS; i++) {
+    if (p->uim_channels[i].active && p->uim_channels[i].slot == slot && p->uim_channels[i].channel == ch) {
+      p->uim_channels[i].active = false;
+    }
+  }
+}
+
+static bool uim_channel_is_isdr(const qmux_proxy *p, uint8_t slot, uint8_t ch)
+{
+  for (unsigned i = 0; i < MAX_UIM_CHANNELS; i++) {
+    if (p->uim_channels[i].active && p->uim_channels[i].is_isdr &&
+        p->uim_channels[i].slot == slot && p->uim_channels[i].channel == ch) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Allow ONLY strictly read-only GSMA SGP.22 ES10a/b/c STORE DATA queries and GET RESPONSE on a
+// guest-opened ISD-R logical channel. Every other UIM SEND_APDU (PIN ops, profile install/enable/
+// disable/delete/reset, EF writes, non-ISD-R channels) stays strictly denied by default_rules.
+static bool uim_is_readonly_es10_apdu(const qmux_proxy *p, const qmi_msg *m)
+{
+  size_t slen = 0, alen = 0, clen = 0;
+  const uint8_t *sv = qmi_find(m, 0x01, &slen);
+  const uint8_t *av = qmi_find(m, 0x02, &alen);
+  if (!sv || slen != 1 || !sv[0] || !av || alen < 2) return false;
+  uint8_t slot = sv[0];
+  size_t apdu_len = (size_t)(av[0] | (av[1] << 8));
+  if (apdu_len < 5 || 2u + apdu_len != alen) return false;
+  const uint8_t *apdu = av + 2;
+  uint8_t cla = apdu[0], ins = apdu[1], p1 = apdu[2], p2 = apdu[3], lc = apdu[4];
+  uint8_t ch = 0;
+  if ((cla & 0xf0u) == 0x80u || (cla & 0xf0u) == 0x00u) {
+    if ((cla & 0x0cu) != 0) return false;       // disallow secure messaging / command chaining
+    ch = cla & 0x03u;
+  } else if ((cla & 0xf0u) == 0xc0u || (cla & 0xf0u) == 0x40u) {
+    ch = (uint8_t)((cla & 0x0fu) + 4u);
+  } else {
+    return false;
+  }
+  if (ch < 1 || ch > 19) return false;
+  const uint8_t *cv = qmi_find(m, 0x10, &clen);
+  if (cv && (clen != 1 || cv[0] != ch)) return false;
+  if (!uim_channel_is_isdr(p, slot, ch)) return false;
+  // GET RESPONSE (response chaining after 61 XX / 6C XX).
+  if (ins == 0xc0 && p1 == 0x00 && p2 == 0x00 && apdu_len == 5) return true;
+  // Final-block STORE DATA containing a single read-only ES10a/b/c ASN.1 command.
+  if (ins != 0xe2 || p1 != 0x91 || p2 != 0x00) return false;
+  if (lc < 3 || (apdu_len != 5u + lc && apdu_len != 6u + lc)) return false;
+  if (apdu[5] != 0xbf) return false;
+  switch (apdu[6]) {
+  case 0x20: // GetEuiccInfo1 (ES10b)
+  case 0x22: // GetEuiccInfo2 (ES10b)
+  case 0x28: // ListNotification (ES10b)
+  case 0x2d: // GetProfilesInfo (ES10c)
+  case 0x2e: // GetEuiccConfiguredAddresses (ES10a)
+  case 0x3e: // GetEuiccData / GetEID (ES10c)
+  case 0x43: // GetRAT (ES10b)
+    break;
+  default:
+    return false;
+  }
+  // Ensure the STORE DATA body holds exactly one TLV so no write command can be concatenated.
+  size_t hdr_len = 0, val_len = 0;
+  if ((apdu[7] & 0x80u) == 0) {
+    hdr_len = 3;
+    val_len = apdu[7];
+  } else if (apdu[7] == 0x81u && lc >= 4) {
+    hdr_len = 4;
+    val_len = apdu[8];
+  } else {
+    return false;
+  }
+  return hdr_len + val_len == lc;
+}
+
+static void uim_send_close(client *c, uint8_t slot, uint8_t ch, bool wait_reply)
+{
+  if (!c || c->fake || !c->up || !c->t) return;
+  uint16_t up = ++c->next_txn;
+  if (up == 0 || up >= 0xfff0) up = c->next_txn = 1;
+  qmi_buf b;
+  qmi_msg_begin(&b, QMI_REQUEST, up, UIM_LOGICAL_CHANNEL);
+  qmi_tlv_u8(&b, 0x01, slot);
+  qmi_tlv_u8(&b, 0x11, ch);
+  qmi_msg_end(&b);
+  if (b.overflow) return;
+  if (c->t->send(c->t, c->srv.node, c->srv.port, b.data, b.size) < 0) return;
+  if (wait_reply) {
+    uint8_t tmp[QMI_BUF];
+    uint32_t rn = 0, rp = 0;
+    (void)c->t->recv(c->t, tmp, sizeof tmp, &rn, &rp, 100);
+  }
+}
+
+static void uim_close_client_channels(qmux_proxy *p, client *c, bool wait_reply)
+{
+  if (!c || c->service != SVC_UIM) return;
+  for (unsigned i = 0; i < MAX_UIM_CHANNELS; i++) {
+    if (p->uim_channels[i].active && p->uim_channels[i].cid == c->cid) {
+      uim_send_close(c, p->uim_channels[i].slot, p->uim_channels[i].channel, wait_reply);
+      p->uim_channels[i].active = false;
+    }
+  }
+}
+
+static void uim_close_all_channels(qmux_proxy *p)
+{
+  for (unsigned i = 0; i < MAX_UIM_CHANNELS; i++) {
+    if (!p->uim_channels[i].active) continue;
+    client *owner = NULL, *any = NULL;
+    for (client *c = p->clients; c; c = c->next) {
+      if (c->service != SVC_UIM || c->fake || !c->up || !c->t) continue;
+      if (!any) any = c;
+      if (c->cid == p->uim_channels[i].cid) { owner = c; break; }
+    }
+    client *use = owner ? owner : any;
+    if (use) uim_send_close(use, p->uim_channels[i].slot, p->uim_channels[i].channel, true);
+    p->uim_channels[i].active = false;
+  }
 }
 
 // ---- the modem's side ----
@@ -680,6 +944,10 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
       size_t len = 5 + sdu;
       f[0] = 1; f[1] = (uint8_t)len; f[2] = (uint8_t)(len >> 8); f[3] = 0x80; f[4] = c->service; f[5] = c->cid;
       memcpy(f + 6, d, sdu);
+      if (p->cfg.pdn && c->service == QMI_SVC_WDS) {
+        uint16_t res, err;
+        c->wds_sub = qmi_result(&m, &res, &err) && !res ? p->bind : -1;
+      }
       trace_frame(p, '<', f, sdu + 6, "proxy bind, not forwarded");
       return;
     }
@@ -687,18 +955,48 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
       if (c->map[i].up != m.txn) continue;
       client *to = c->map[i].c;
       uint16_t guest = c->map[i].guest;
+      int sub = c->map[i].sub;
+      uint8_t mux = c->map[i].mux;
+      uint8_t uim_slot = c->map[i].uim_slot;
+      uint8_t uim_ch = c->map[i].uim_ch;
+      uint8_t uim_flags = c->map[i].uim_flags;
       c->map[i] = c->map[--c->nmap];
       uint8_t out[QMI_BUF];
       if (sdu > sizeof out) return;
       memcpy(out, d, sdu);
       out[1] = (uint8_t)guest; out[2] = (uint8_t)(guest >> 8);
       pend_del(to, guest, m.msg);
+      if (c->service == SVC_UIM && uim_flags) {
+        if (uim_flags & UIM_TRACK_OPEN) {
+          uint16_t res = 1, err = 0;
+          size_t clen = 0;
+          const uint8_t *cv = qmi_find(&m, 0x10, &clen);
+          if (qmi_result(&m, &res, &err) && res == 0 && err == 0 && cv && clen == 1 && cv[0] >= 1 && cv[0] <= 19) {
+            uim_channel_record(p, to->cid, uim_slot, cv[0], (uim_flags & UIM_TRACK_ISDR) != 0);
+          }
+        } else if (uim_flags & UIM_TRACK_CLOSE) {
+          uim_channel_remove(p, uim_slot, uim_ch);
+        }
+      }
       const char *note = to == c ? NULL : "shared endpoint";
       if (c->service == SVC_UIM) sdu = uim_for_guest(p, out, sdu);
+      if (!sdu) return;
       if (ack_already_sent(c->service, out, sdu)) note = "already acknowledged by the phone's radio daemon: answered as success";
       else {
         const char *vonr = vonr_ims_note(c->service, out, sdu);
         if (vonr) note = vonr;
+      }
+      if (p->cfg.pdn && c->service == QMI_SVC_WDS) {
+        uint16_t res = 1, err = 0;
+        bool ok = qmi_result(&m, &res, &err) && !res;
+        if ((int)m.msg == bind_msg(p, QMI_SVC_WDS)) to->wds_sub = ok ? sub : -1;
+        if (m.msg == WDS_BIND_MUX_DATA_PORT && ok) to->wds_mux = mux;
+        if (ok && to->wds_mux == DATA_MUX_BASE + 1 &&
+            (m.msg == WDS_START_NETWORK_INTERFACE || m.msg == 0x21))
+          br_pdn_guest_link(p->cfg.pdn, m.msg == WDS_START_NETWORK_INTERFACE);
+        // Raw frames are available only through the explicit, private trace_path.
+        if (!ok || m.msg == WDS_START_NETWORK_INTERFACE || m.msg == 0x21)
+          fprintf(stderr, "qmux: WDS msg=0x%04x result=%u error=0x%04x\n", m.msg, res, err);
       }
       emit(p, to->service, to->cid, out, sdu, note);
       return;
@@ -706,10 +1004,18 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
     return;                                    // nobody asked (a client released meanwhile)
   } else if (m.type != QMI_INDICATION) return;
   if (c->service == QMI_SVC_VOICE && m.msg == QMUX_VOICE_ALL_CALL_STATUS && p->cfg.calls) report_calls(p, c, &m);
+  if (p->cfg.pdn && c->service == QMI_SVC_WDS && m.msg == 0xa5 &&
+      c->wds_sub >= 0 && c->wds_sub < 2) {
+    size_t len = 0;
+    const uint8_t *apn = qmi_find(&m, 0x10, &len);
+    br_pdn_note_attach(p->cfg.pdn, c->wds_sub, p->slot_for_sub[c->wds_sub], p->single_card, apn, len);
+  }
   uint8_t ind[QMI_BUF];
-  if (c->service == SVC_UIM && sdu <= sizeof ind) {
+  if (c->service == SVC_UIM) {
+    if (sdu > sizeof ind) return;
     memcpy(ind, d, sdu);
     sdu = uim_for_guest(p, ind, sdu);
+    if (!sdu) return;
     d = ind;
   }
   emit(p, c->service, c->cid, d, sdu, NULL);
@@ -799,6 +1105,7 @@ static void ctl_handle(qmux_proxy *p, const uint8_t *sdu, size_t n)
     if (!c) { ctl_reply(p, txn, msg, 2, NULL, 0); break; }
     c->service = (uint8_t)svc; c->cid = (uint8_t)cid; c->fake = fake;
     c->bindval = p->bind;
+    c->wds_sub = -1;
     if (!fake && svc == QMI_SVC_NAS) {
       unsigned owners = 0;
       client *o = NULL;
@@ -832,6 +1139,7 @@ static void ctl_handle(qmux_proxy *p, const uint8_t *sdu, size_t n)
     client *c = *pp;
     *pp = c->next;
     p->nclients--;
+    if (c->service == SVC_UIM && !c->fake && c->up && c->t) uim_close_client_channels(p, c, false);
     if (c->via) map_forget(c->via, c);
     else if (c->t && hand_over(p, c)) {}
     if (c->t) c->t->close(c->t);
@@ -913,12 +1221,18 @@ static void bsp_digits(uint8_t *out, const uint8_t *ef, size_t n, unsigned skip)
   }
 }
 
+static bool have_card_identities(const qmux_proxy *p);
+static void refresh_card_identities(qmux_proxy *p);
+
 static bool bsp_handle(qmux_proxy *p, client *c, const qmi_msg *m)
 {
   qmi_buf b;
   switch (m->msg) {
   case BSP_ACTIVATION_REGISTER:
     reply_svc(p, c->service, c->cid, m->txn, m->msg, 0, 0, NULL, 0, "bsp");
+    // A SIM that became ready after the session opened leaves no identities: refresh once here, exactly when
+    // CommCenter asks, instead of reporting an empty slot (which it reads as "no SIM" and never retries).
+    if (p->cfg.pdn && !have_card_identities(p)) refresh_card_identities(p);
     qmi_msg_begin(&b, QMI_INDICATION, 0, BSP_ACTIVATION_REGISTER);
     qmi_tlv_u8(&b, 0x01, 0);
     qmi_tlv_u8(&b, 0x52, 0);
@@ -1073,20 +1387,31 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
     reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_NOT_SUPPORTED, NULL, 0, "fake service");
     return;
   }
+  if (service == SVC_UIM && p->cfg.block_euicc_management && !uim_native_request_allowed(p, (uint8_t)cid, &m)) {
+    reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_NOT_SUPPORTED, NULL, 0, "eUICC management unavailable");
+    return;
+  }
   const qmux_rule *r = find_rule(p, service, m.msg, &m);
   if (r) {
     if (r->action == QMUX_DENY) {
-      note_line(p, service, cid, "policy deny", m.msg, r->why);
-      reply_svc(p, service, cid, m.txn, m.msg, 1, r->error ? r->error : QMUX_ERR_NOT_SUPPORTED, NULL, 0, "policy deny");
-      return;
-    }
-    if (r->action == QMUX_FAKE) {
+      bool allow_es10 = service == SVC_UIM && m.msg == UIM_SEND_APDU &&
+                        !match_in(p->cfg.policy, p->cfg.policy ? p->cfg.npolicy : 0, service, m.msg, &m) &&
+                        uim_is_readonly_es10_apdu(p, &m);
+      if (allow_es10) {
+        note_line(p, service, cid, "eUICC read-only ES10 APDU", m.msg, NULL);
+      } else {
+        note_line(p, service, cid, "policy deny", m.msg, r->why);
+        reply_svc(p, service, cid, m.txn, m.msg, 1, r->error ? r->error : QMUX_ERR_NOT_SUPPORTED, NULL, 0, "policy deny");
+        return;
+      }
+    } else if (r->action == QMUX_FAKE) {
       note_line(p, service, cid, "policy fake", m.msg, r->why);
       reply_svc(p, service, cid, m.txn, m.msg, 0, 0, r->tlvs, r->tlvs_len, "policy fake");
       if (service == SVC_PDC && m.msg == PDC_ACTIVATE_CONFIG) pdc_activated(p, c, &m);
       return;
+    } else if (r->action == QMUX_LOG) {
+      note_line(p, service, cid, "policy log", m.msg, r->why);
     }
-    if (r->action == QMUX_LOG) note_line(p, service, cid, "policy log", m.msg, r->why);
   }
   if (service == SVC_WDA && wda_handle(p, c, &m)) return;
   if (service == QMI_SVC_VOICE && (int)m.msg == bind_msg(p, service)) {
@@ -1122,6 +1447,13 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
   client *o = c->via ? c->via : c;
   if (!o->up) { reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "modem endpoint down"); return; }
   if (o->nmap == sizeof o->map / sizeof *o->map) { reply_svc(p, service, cid, m.txn, m.msg, 1, 2, NULL, 0, "too many requests in flight"); return; }
+  // The PDN worker never takes a proxy lock. It restores the host link and
+  // stops its call on its own client before we forward the guest request.
+  if (p->cfg.pdn && service == QMI_SVC_WDS && m.msg == WDS_START_NETWORK_INTERFACE &&
+      (!c->wds_mux || c->wds_mux == DATA_MUX_BASE + 1) && !br_pdn_guest_start(p->cfg.pdn)) {
+    reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "data disabled or host bearer busy");
+    return;
+  }
   uint8_t out[QMI_BUF];
   if (sn > sizeof out) return;
   memcpy(out, sdu, sn);
@@ -1135,7 +1467,42 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
     reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "send to the modem failed");
     return;
   }
-  o->map[o->nmap].up = up; o->map[o->nmap].guest = m.txn; o->map[o->nmap].c = c; o->nmap++;
+  o->map[o->nmap].up = up; o->map[o->nmap].guest = m.txn; o->map[o->nmap].c = c;
+  o->map[o->nmap].sub = -1;
+  o->map[o->nmap].mux = 0;
+  if (p->cfg.pdn && service == QMI_SVC_WDS) {
+    size_t len = 0;
+    if ((int)m.msg == bind_msg(p, service)) {
+      const uint8_t *v = qmi_find(&m, 0x01, &len);
+      if (v && len == 4 && !v[1] && !v[2] && !v[3]) {
+        if (v[0] == 1 || v[0] == 2) o->map[o->nmap].sub = (int8_t)(v[0] - 1);
+        else if (!v[0] && p->single_card && p->bind >= 0 && p->bind < 2 && p->slot_for_sub[p->bind])
+          o->map[o->nmap].sub = (int8_t)p->bind;
+      }
+      c->wds_sub = -1;
+    } else if (m.msg == WDS_BIND_MUX_DATA_PORT) {
+      qmi_msg mapped;
+      const uint8_t *v = qmi_parse(out, sn, &mapped) ? qmi_find(&mapped, 0x11, &len) : NULL;
+      if (v && len == 1) o->map[o->nmap].mux = v[0];
+    }
+  }
+  o->map[o->nmap].uim_slot = 0; o->map[o->nmap].uim_ch = 0; o->map[o->nmap].uim_flags = 0;
+  if (service == SVC_UIM && (m.msg == UIM_OPEN_LOGICAL_CHANNEL || m.msg == UIM_LOGICAL_CHANNEL)) {
+    size_t sl = 0, al = 0, cl = 0;
+    const uint8_t *sv = qmi_find(&m, 0x01, &sl);
+    const uint8_t *av = qmi_find(&m, 0x10, &al);
+    const uint8_t *cv = qmi_find(&m, 0x11, &cl);
+    if (sv && sl == 1 && sv[0]) {
+      o->map[o->nmap].uim_slot = sv[0];
+      if (m.msg == UIM_OPEN_LOGICAL_CHANNEL || av != NULL) {
+        o->map[o->nmap].uim_flags = (uint8_t)(UIM_TRACK_OPEN | (uim_is_isdr_aid(av, al) ? UIM_TRACK_ISDR : 0u));
+      } else if (m.msg == UIM_LOGICAL_CHANNEL && cv && cl == 1 && cv[0]) {
+        o->map[o->nmap].uim_ch = cv[0];
+        o->map[o->nmap].uim_flags = UIM_TRACK_CLOSE;
+      }
+    }
+  }
+  o->nmap++;
   pend_add(c, m.txn, m.msg);
 }
 
@@ -1182,6 +1549,57 @@ static qmi_transport *open_t(qmux_proxy *p) { return p->cfg.open_transport ? p->
 
 // The card status: the subscription whose GW application is ready (-1: none, or no answer), and the ICCID and IMSI of each
 // subscription's card for the BSP indication (read through that subscription's provisioning session: nothing is bound).
+//
+// read_cards runs once per proxy right when the modem session opens — often before the SIM application is ready (the
+// guest powers the radio on after the session starts). Without identities the BSP indication reports the slot as
+// unavailable, which CommCenter reads as "BB activated, but there is no SIM": no SubscriberSim, no serving network,
+// no data attach, ever. So: retry while a card is present but no subscription is usable yet (bounded; a missing card
+// or an unreachable modem returns at once), and refresh once more when CommCenter registers for BSP activation.
+enum { CARD_IDENTITY_TRIES = 6, CARD_IDENTITY_WAIT_MS = 1000 };
+
+static bool card_present_now(const qmi_uim_status *st)
+{
+  for (int i = 0; i < st->ncards && i < MAX_CARDS; i++)
+    if (st->cards[i].card_state == 1) return true;      // 0 absent, 1 present, 2 error
+  return false;
+}
+
+static bool have_card_identities(const qmux_proxy *p)
+{
+  return p->cards[0].have_iccid || p->cards[0].have_imsi || p->cards[1].have_iccid || p->cards[1].have_imsi;
+}
+
+// Card-off flags and the ICCID/IMSI reads for one card status. Idempotent: only sets flags and fills identities.
+static int read_identities(qmux_proxy *p, qmi_client *c, const qmi_uim_status *st)
+{
+  unsigned present = 0;
+  for (int i = 0; i < st->ncards && i < MAX_CARDS; i++) {       // as card_status_map says it: a slot status can come ahead of the guest's first card status
+    const qmi_uim_card *k = &st->cards[i];
+    if (k->card_state == 1) present++;
+    bool live = false;
+    for (int a = 0; a < k->napps; a++) if (k->apps[a].state > 1) live = true;
+    p->card_off[i] = k->card_state == 1 && k->napps && !live && i != st->gw_primary_card && i != st->gw_secondary_card;
+  }
+  p->single_card = present == 1 && (st->gw_primary_card == 0xff || st->gw_secondary_card == 0xff);
+  static const uint8_t mf[] = { 0x00, 0x3f }, adf[] = { 0x00, 0x3f, 0xff, 0x7f };      // little-endian words, as qmictl sends them
+  uint16_t qe = 0;
+  for (int sub = 0; sub < 2; sub++) {
+    int card = sub ? st->gw_secondary_card : st->gw_primary_card, session = sub ? 2 : 0, sw = 0;
+    p->slot_for_sub[sub] = 0;
+    if (card < 0 || card > 1 || card >= st->ncards) continue;
+    int app = sub ? st->gw_secondary_app : st->gw_primary_app;
+    if (st->cards[card].card_state == 1 && app >= 0 && app < st->cards[card].napps &&
+        st->cards[card].apps[app].state == 7) p->slot_for_sub[sub] = (unsigned)card + 1;
+    bsp_card *k = &p->cards[card];
+    uint8_t ef[32];
+    size_t n = 0;
+    if (!qmi_uim_read_transparent(c, session, 0x2fe2, mf, sizeof mf, ef, sizeof ef, &n, &sw, &qe) && n >= sizeof k->iccid) { memcpy(k->iccid, ef, sizeof k->iccid); k->have_iccid = true; }
+    n = 0;
+    if (!qmi_uim_read_transparent(c, session, 0x6f07, adf, sizeof adf, ef, sizeof ef, &n, &sw, &qe) && n >= 1 + sizeof k->imsi) { memcpy(k->imsi, ef + 1, sizeof k->imsi); k->have_imsi = true; }
+  }
+  return qmi_uim_ready_subscription(st);
+}
+
 static int read_cards(qmux_proxy *p)
 {
   qmi_transport *t = open_t(p);
@@ -1189,30 +1607,39 @@ static int read_cards(qmux_proxy *p)
   int err = 0;
   qmi_client *c = qmi_client_open(t, QMI_SVC_UIM, 1000, &err);
   if (!c) return -1;
-  qmi_uim_status st;
-  uint16_t qe = 0;
-  int rc = qmi_uim_get_card_status(c, &st, &qe);
-  if (!rc) {
-    for (int i = 0; i < st.ncards && i < MAX_CARDS; i++) {       // as card_status_map says it: a slot status can come ahead of the guest's first card status
-      const qmi_uim_card *k = &st.cards[i];
-      bool live = false;
-      for (int a = 0; a < k->napps; a++) if (k->apps[a].state > 1) live = true;
-      p->card_off[i] = k->card_state == 1 && k->napps && !live && i != st.gw_primary_card && i != st.gw_secondary_card;
-    }
-    static const uint8_t mf[] = { 0x00, 0x3f }, adf[] = { 0x00, 0x3f, 0xff, 0x7f };      // little-endian words, as qmictl sends them
-    for (int sub = 0; sub < 2; sub++) {
-      int card = sub ? st.gw_secondary_card : st.gw_primary_card, session = sub ? 2 : 0, sw = 0;
-      if (card < 0 || card > 1) continue;
-      bsp_card *k = &p->cards[card];
-      uint8_t ef[32];
-      size_t n = 0;
-      if (!qmi_uim_read_transparent(c, session, 0x2fe2, mf, sizeof mf, ef, sizeof ef, &n, &sw, &qe) && n >= sizeof k->iccid) { memcpy(k->iccid, ef, sizeof k->iccid); k->have_iccid = true; }
-      n = 0;
-      if (!qmi_uim_read_transparent(c, session, 0x6f07, adf, sizeof adf, ef, sizeof ef, &n, &sw, &qe) && n >= 1 + sizeof k->imsi) { memcpy(k->imsi, ef + 1, sizeof k->imsi); k->have_imsi = true; }
-    }
+  int ready = -1;
+  int attempts = 0;
+  for (attempts = 0; ; attempts++) {
+    qmi_uim_status st;
+    uint16_t qe = 0;
+    if (qmi_uim_get_card_status(c, &st, &qe)) break;     // modem unreachable: nothing to wait for
+    ready = read_identities(p, c, &st);
+    if (!p->cfg.pdn || (ready >= 0 && have_card_identities(p)) || !card_present_now(&st)) break;
+    if (attempts + 1 >= CARD_IDENTITY_TRIES) break;      // present but never usable: stop waiting
+    usleep((useconds_t)CARD_IDENTITY_WAIT_MS * 1000);
   }
   qmi_client_close(c);
-  return rc ? -1 : qmi_uim_ready_subscription(&st);
+  if (p->cfg.pdn) fprintf(stderr, "qmux: SIM identity reads=%d ready=%d\n", attempts + 1, ready);
+  return ready;
+}
+
+// One fresh card-status + identity pass, no waiting: for a BSP registration that arrives after the SIM became ready
+// (late SIM init, radio power cycle). Runs on the guest thread with the proxy lock held; opens its own transport, so
+// no lock ordering issue — it just briefly blocks that thread's request handling.
+static void refresh_card_identities(qmux_proxy *p)
+{
+  qmi_transport *t = open_t(p);
+  if (!t) return;
+  int err = 0;
+  qmi_client *c = qmi_client_open(t, QMI_SVC_UIM, 1000, &err);
+  if (!c) return;
+  qmi_uim_status st;
+  uint16_t qe = 0;
+  if (!qmi_uim_get_card_status(c, &st, &qe)) {
+    int ready = read_identities(p, c, &st);
+    if (p->bind < 0 && ready >= 0) p->bind = p->cfg.bind_subscription == QMUX_BIND_OTHER ? 1 - ready : ready;
+  }
+  qmi_client_close(c);
 }
 
 qmux_proxy *qmux_proxy_create(const qmux_proxy_config *cfg, void (*to_guest)(void *ctx, const uint8_t *frame, size_t len), void *ctx)
@@ -1243,6 +1670,7 @@ qmux_proxy *qmux_proxy_create(const qmux_proxy_config *cfg, void (*to_guest)(voi
   if (cfg->log) fprintf(cfg->log, "%s * up: %u name service entries, subscription binding %d, cards for BSP: slot 1 %s%s%s, slot 2 %s%s%s\n", p->name, p->nservers, p->bind,
                         p->cards[0].have_iccid ? "ICCID" : "none", p->cards[0].have_imsi ? " IMSI" : "", p->card_off[0] ? " (turned off in Android: an empty slot to the guest)" : "",
                         p->cards[1].have_iccid ? "ICCID" : "none", p->cards[1].have_imsi ? " IMSI" : "", p->card_off[1] ? " (turned off in Android: an empty slot to the guest)" : "");
+  if (cfg->nas_available) cfg->nas_available(ctx, find_server(p, QMI_SVC_NAS) != NULL);
   if (pthread_create(&p->thr, NULL, reader, p)) goto fail;
   p->started = true;
   return p;
@@ -1264,6 +1692,7 @@ void qmux_proxy_destroy(qmux_proxy *p)
   pthread_mutex_unlock(&p->mu);
   wake(p);
   if (p->started) pthread_join(p->thr, NULL);
+  uim_close_all_channels(p);
   while (p->clients) { client *c = p->clients; p->clients = c->next; if (c->t) c->t->close(c->t); free(c); }
   p->ctrl->close(p->ctrl);
   close(p->wake[0]); close(p->wake[1]);

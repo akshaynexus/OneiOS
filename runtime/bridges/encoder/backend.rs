@@ -11,7 +11,11 @@
 //! 10-bit pictures (2026-11-23): the guest sends iOS's 10-bit surfaces (x420, xf20) as P010. A backend codes them as
 //! HEVC Main10 when its encoder offers Main10 at that size, and else as 8-bit (each sample's high byte, NV12): the
 //! session says which ([`Coding`]).
-use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+
+/// OCDC and helper OPEN reserve this for the AVConference video-range
+/// screen stream. VideoToolbox and V4L2 numeric GOPs fit a signed int.
+pub const AIRPLAY_SCREEN_GOP: u32 = u32::MAX - 1;
 
 /// Rate control mode for an encoder session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,7 +51,7 @@ pub struct EncoderConfig {
     pub bitrate_bps: u32,
     /// Keyframe interval in frames (`V4L2_CID_MPEG_VIDEO_GOP_SIZE` / `V4L2_CID_MPEG_VIDEO_H264_I_PERIOD`).
     /// `None` = backend default; `Some(0)` or `Some(1)` = all-intra (`i-frame-interval = 0`); `Some(n)` = GOP of `n`
-    /// frames.
+    /// frames. [`AIRPLAY_SCREEN_GOP`] leaves keyframe timing to the sender.
     pub gop_frames: Option<u32>,
     /// Frames per second (`VIDIOC_S_PARM` `timeperframe`), 0 = backend default (30).
     pub fps: u32,
@@ -76,6 +80,23 @@ impl EncoderConfig {
             || self.fps > 0
             || codec == MEDIA_PIXFMT_H264
     }
+
+    /// [`EncoderConfig::is_streaming`] for a session of `width` x `height`: also an HEVC session that set nothing (the
+    /// guest's VideoToolbox host sends no control) whose picture is a camera recording's (1280x720, 1920x1080,
+    /// 3840x2160, and a Live Photo's 1440x1080 and 1920x1440, either way up). CMPhoto's HEIC stills come as 512x512 tiles
+    /// and keep the still-image settings. A recording with those settings has every frame an IDR at quality 90: far
+    /// above a recording's rate at 4K (a guess from the settings, not measured on the phone).
+    pub fn is_streaming_at(&self, codec: u32, width: u32, height: u32) -> bool {
+        self.is_streaming(codec)
+            || (codec == MEDIA_PIXFMT_HEVC && *self == EncoderConfig::default() && video_size(width, height))
+    }
+}
+
+/// A camera recording's picture size (either way up): 1280x720, 1920x1080, 3840x2160, and a Live Photo's 1440x1080 and
+/// 1920x1440.
+pub fn video_size(width: u32, height: u32) -> bool {
+    let (long, short) = (width.max(height), width.min(height));
+    matches!((long, short), (1280, 720) | (1920, 1080) | (3840, 2160) | (1440, 1080) | (1920, 1440))
 }
 
 /// What a poll gave: `bytes` of one coded access unit (0: none ready yet), whether it is a keyframe, its pts, and
@@ -130,6 +151,11 @@ pub trait Session: Send {
     fn drain(&mut self) -> Result<(), i32>;
     /// One coded access unit, Annex-B (start codes), into `buf`, or an errno.
     fn poll(&mut self, buf: &mut [u8]) -> Result<Polled, i32>;
+    /// The helper also needs to know if this is a standalone codec configuration.
+    /// It forwards those bytes, but the submitted picture is still outstanding.
+    fn poll_with_config(&mut self, buf: &mut [u8]) -> Result<(Polled, bool), i32> {
+        self.poll(buf).map(|unit| (unit, false))
+    }
     /// How this session codes its pictures.
     fn coding(&self) -> Coding {
         Coding::Eight

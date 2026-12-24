@@ -36,7 +36,51 @@ public final class OneiOSDisplay {
     /** As many reconnections as xnuhost restarts the guest in place (XNUHOST_RESTARTS, session.rs guest_restart). */
     static final int RECONNECTS = 8;
 
+    // Only while One UI is still up. AudioManager knows both route and mute; the native
+    // AudioSystem speaker index alone cannot distinguish mute on Android 16+.
+    static String speakerSnapshot(Object audio, Object attrs) throws ReflectiveOperationException {
+        Class<?> m = audio.getClass();
+        final int music = 3; // AudioManager.STREAM_MUSIC
+        Method mute = m.getMethod("isStreamMute", int.class);
+        Method volume = m.getMethod("getStreamVolume", int.class);
+        Method max = m.getMethod("getStreamMaxVolume", int.class);
+        Method devices = m.getMethod("getAudioDevicesForAttributes", attrs.getClass());
+        if ((boolean) mute.invoke(audio, music)) return null;
+        int index = (int) volume.invoke(audio, music);
+        int top = (int) max.invoke(audio, music);
+        if (index <= 0 || index > top) return null;
+        java.util.List<?> outputs = (java.util.List<?>) devices.invoke(audio, attrs);
+        if (outputs.size() != 1) return null;
+        Object sink = outputs.get(0);
+        Class<?> d = sink.getClass();
+        if ((int) d.getMethod("getType").invoke(sink) != 2) return null; // TYPE_BUILTIN_SPEAKER
+        int port = (int) d.getMethod("getId").invoke(sink);
+        if (port <= 0 || (boolean) mute.invoke(audio, music) || index != (int) volume.invoke(audio, music)) return null;
+        return "speaker:unmuted:" + port + ":" + index + ":" + top;
+    }
+
+    private static int speakerSnapshot() {
+        try {
+            Object audio = Class.forName("android.media.AudioManager").getConstructor().newInstance();
+            Class<?> builder = Class.forName("android.media.AudioAttributes$Builder");
+            Object b = builder.getConstructor().newInstance();
+            builder.getMethod("setUsage", int.class).invoke(b, 1); // USAGE_MEDIA
+            Object attrs = builder.getMethod("build").invoke(b);
+            String first = speakerSnapshot(audio, attrs);
+            if (first != null && first.equals(speakerSnapshot(audio, attrs))) {
+                System.out.println(first);
+                return 0;
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            // An unsupported framework or missing service is not permission to write.
+        }
+        return 1;
+    }
+
     public static void main(String[] args) {
+        if (args.length == 3 && "--lib".equals(args[0]) && "--speaker-snapshot".equals(args[2])) {
+            System.exit(speakerSnapshot());
+        }
         int code;
         try {
             // A guest restart in place (iOS restarting itself, or its kernel starting the Data store over for a new
@@ -44,8 +88,14 @@ public final class OneiOSDisplay {
             // The helper connects again instead of leaving: before 2026-11-25 it left, xnuhost found "no helper
             // connected within 10 s", and iOS ran on with nothing showing it (phone, v0.1.30, a new 27.2.1 image).
             // The return to One UI kills this process (oneios_return.sh); without that, nOpen's wait ends it.
+            // Only a session (--session DIR) has an xnuhost that restarts in place. With --socket PATH (displayctl test,
+            // the app's display check) the socket closing is the end: before 2026-12-13 the helper connected again
+            // and waited, displayctl ended it after 3 s and reported FAILED on a display that had shown every frame
+            // (issue #289, Galaxy S26: 496 frames in 5 s, then "did not leave within 3 s").
+            boolean session = false;
+            for (String a : args) if (a.equals("--session")) session = true;
             code = run(args);
-            for (int again = 1; code == CLOSED && again <= RECONNECTS; again++) {
+            for (int again = 1; session && code == CLOSED && again <= RECONNECTS; again++) {
                 log("xnuhost closed the socket without a stop: connecting again (" + again + " of " + RECONNECTS + "; a guest restart in place)");
                 code = run(args);
             }

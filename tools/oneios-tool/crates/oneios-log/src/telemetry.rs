@@ -1,13 +1,14 @@
 //! Structured session telemetry extracted from a redacted `xnuhost-session.log` for app reports:
-//! FPS history (`display: N s: flushes M`), temperature and battery discharge history
-//! (`thermal: N s: host CPU ...; battery T C, Discharging -X mA, case C C, SoC S C`), thermal
+//! FPS history (native scanout flips or hosted display flushes), temperature and battery discharge history
+//! (`thermal: sample-ms <ms> case <c> C soc <s> C`,
+//! `thermal: N s: host CPU ...; battery T C, Discharging -X mA, case C C, SoC S C`), thermal
 //! level transitions (`thermal: <level> (was ...)`), and kernel/host fault counts via
 //! [`crate::app_summary::summarize_text`]. Output is compact, capped (at most 300 samples per
 //! series), and contains no personal or hardware identifiers.
 
 use crate::app_summary;
 use crate::parse::{self, boots, Src};
-use crate::summary::{part_of, PARTS};
+use crate::summary::{ikernel_jetsam, part_of, problem, PARTS};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -36,6 +37,7 @@ pub struct BatteryPoint {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Telemetry {
+    pub runtime_engine: Option<RuntimeEngine>,
     pub duration_s: u64,
     pub fps_samples: Vec<FpsPoint>,
     pub temp_samples: Vec<TempPoint>,
@@ -61,6 +63,79 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+fn merge_opt_max(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn push_temp_sample(samples: &mut Vec<TempPoint>, t: u64, soc_c: Option<f64>, case_c: Option<f64>, bat_c: Option<f64>) {
+    let soc_c = soc_c.map(round1);
+    let case_c = case_c.map(round1);
+    let bat_c = bat_c.map(round1);
+    if soc_c.is_none() && case_c.is_none() && bat_c.is_none() {
+        return;
+    }
+    if let Some(last) = samples.last_mut().filter(|p| p.t == t) {
+        last.soc_c = merge_opt_max(last.soc_c, soc_c);
+        last.case_c = merge_opt_max(last.case_c, case_c);
+        last.bat_c = merge_opt_max(last.bat_c, bat_c);
+        return;
+    }
+    samples.push(TempPoint { t, soc_c, case_c, bat_c });
+}
+
+/// Time-weighted (trapezoidal) mean of SoC temperature samples so rapid thermal-level transition
+/// flaps and same-second duplicate transition records do not over-weight `soc_avg_c`.
+fn time_weighted_soc_avg(samples: &[TempPoint]) -> Option<f64> {
+    let mut pts: Vec<(u64, f64)> = samples.iter().filter_map(|p| Some((p.t, p.soc_c?))).collect();
+    if pts.is_empty() {
+        return None;
+    }
+    pts.sort_by_key(|&(t, _)| t);
+    let mut collapsed: Vec<(u64, f64)> = Vec::with_capacity(pts.len());
+    let mut i = 0;
+    while i < pts.len() {
+        let t = pts[i].0;
+        let mut sum = pts[i].1;
+        let mut count = 1usize;
+        i += 1;
+        while i < pts.len() && pts[i].0 == t {
+            sum += pts[i].1;
+            count += 1;
+            i += 1;
+        }
+        collapsed.push((t, sum / count as f64));
+    }
+    if collapsed.len() == 1 {
+        return Some(round1(collapsed[0].1));
+    }
+    let mut area = 0.0;
+    let mut total_dt = 0u64;
+    for w in collapsed.windows(2) {
+        let dt = w[1].0.saturating_sub(w[0].0);
+        if dt > 0 {
+            area += 0.5 * (w[0].1 + w[1].1) * dt as f64;
+            total_dt += dt;
+        }
+    }
+    if total_dt == 0 {
+        let mean = collapsed.iter().map(|&(_, v)| v).sum::<f64>() / collapsed.len() as f64;
+        return Some(round1(mean));
+    }
+    Some(round1(area / total_dt as f64))
+}
+
+fn native_scanout(line: &str) -> Option<f64> {
+    let (frames, tail) = line.strip_prefix("ikernel: scanout: ")?.split_once(" frames flipped (")?;
+    let (_, window) = tail.rsplit_once(") in ")?;
+    let frames = frames.parse::<u64>().ok()?;
+    let secs = window.strip_suffix(" s")?.parse::<f64>().ok()?;
+    (secs.is_finite() && secs > 0.0).then(|| round1(frames as f64 / secs))
+}
+
 fn downsample<T: Clone>(items: &[T], max: usize) -> Vec<T> {
     if items.len() <= max || max == 0 {
         return items.to_vec();
@@ -82,7 +157,7 @@ fn parse_number_after(text: &str, needle: &str) -> Option<f64> {
 fn thermal_rank(level: &str) -> u8 {
     match level {
         "nominal" => 0,
-        "fair" => 1,
+        "fair" | "moderate" => 1,
         "serious" | "heavy" => 2,
         "critical" | "trapping" | "sleeping" => 3,
         _ => 0,
@@ -106,6 +181,9 @@ const TRACKED_SUBSYSTEMS: &[&str] = &[
 ];
 
 fn looks_like_problem(line: &str) -> bool {
+    if line.starts_with("gpu-host:") {
+        return problem(line);
+    }
     let low = line.to_ascii_lowercase();
     if low.contains("0 failed") || low.contains("0 errors") || low.contains("refused 0") {
         return false;
@@ -189,6 +267,7 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
     let duration_s = (end_t - start_t).max(0.0).round() as u64;
 
     let mut fps_samples = Vec::new();
+    let mut scanout_fps = Vec::new();
     let mut temp_samples = Vec::new();
     let mut battery_samples = Vec::new();
     let mut peak_level: Option<String> = None;
@@ -222,7 +301,11 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
         }
         match r.src {
             Src::Host(_) => {
-                if let Some(rest) = line.strip_prefix("display: ") {
+                if ikernel_jetsam(line) {
+                    jetsam += 1;
+                } else if let Some(fps) = native_scanout(line) {
+                    scanout_fps.push(FpsPoint { t: rel_t, fps });
+                } else if let Some(rest) = line.strip_prefix("display: ") {
                     if let (Some(secs), Some(flushes)) = (
                         rest.split(" s:").next().and_then(|s| s.trim().parse::<f64>().ok()),
                         parse_number_after(rest, ": flushes "),
@@ -231,37 +314,32 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
                             fps_samples.push(FpsPoint { t: rel_t, fps: round1(flushes / secs) });
                         }
                     }
-                } else if let Some(rest) = line.strip_prefix("thermal: ") {
-                    if let Some(end) = rest.find(" (was ") {
-                        let lvl = rest[..end].trim();
-                        if !lvl.contains(' ') {
-                            if peak_level.as_deref().map_or(true, |cur| thermal_rank(lvl) > thermal_rank(cur)) {
-                                peak_level = Some(lvl.to_string());
-                            }
+                } else if let Some(rest) =
+                    line.strip_prefix("ikernel: thermal: ").or_else(|| line.strip_prefix("thermal: "))
+                {
+                    let level = rest.split_once(" (was ").map(|(level, _)| level).or_else(|| {
+                        let (_, transition) = rest.strip_prefix("pressure ")?.split_once(" -> ")?;
+                        transition.split_once(" (").map(|(level, _)| level)
+                    });
+                    if let Some(level) = level {
+                        if !level.contains(' ')
+                            && peak_level.as_deref().is_none_or(|cur| thermal_rank(level) > thermal_rank(cur))
+                        {
+                            peak_level = Some(level.to_string());
                         }
                         let soc_c = parse_number_after(rest, "SoC ");
                         let case_c = parse_number_after(rest, "case ");
                         let bat_c = parse_number_after(rest, "battery ");
-                        if soc_c.is_some() || case_c.is_some() || bat_c.is_some() {
-                            temp_samples.push(TempPoint {
-                                t: rel_t,
-                                soc_c: soc_c.map(round1),
-                                case_c: case_c.map(round1),
-                                bat_c: bat_c.map(round1),
-                            });
-                        }
+                        push_temp_sample(&mut temp_samples, rel_t, soc_c, case_c, bat_c);
+                    } else if rest.starts_with("sample-ms ") {
+                        let case_c = parse_number_after(rest, " case ");
+                        let soc_c = parse_number_after(rest, " soc ").or_else(|| parse_number_after(rest, " SoC "));
+                        push_temp_sample(&mut temp_samples, rel_t, soc_c, case_c, None);
                     } else if rest.contains(": host CPU ") {
                         let bat_c = parse_number_after(rest, "; battery ");
                         let case_c = parse_number_after(rest, " case ");
                         let soc_c = parse_number_after(rest, ", SoC ");
-                        if soc_c.is_some() || case_c.is_some() || bat_c.is_some() {
-                            temp_samples.push(TempPoint {
-                                t: rel_t,
-                                soc_c: soc_c.map(round1),
-                                case_c: case_c.map(round1),
-                                bat_c: bat_c.map(round1),
-                            });
-                        }
+                        push_temp_sample(&mut temp_samples, rel_t, soc_c, case_c, bat_c);
                         if let Some((_, reading)) = rest.split_once("; battery ") {
                             let reading = reading.split(';').next().unwrap_or(reading);
                             if let Some((_, status)) = reading.split_once(", ") {
@@ -310,8 +388,9 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
     }
 
     Telemetry {
+        runtime_engine: runtime_engine(records),
         duration_s,
-        fps_samples,
+        fps_samples: if scanout_fps.is_empty() { fps_samples } else { scanout_fps },
         temp_samples,
         battery_samples,
         peak_level,
@@ -329,32 +408,100 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeEngine {
+    Xnu,
+    Gunyah,
+    Ikernel,
+}
+
+impl RuntimeEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xnu => "xnu",
+            Self::Gunyah => "gunyah",
+            Self::Ikernel => "ikernel",
+        }
+    }
+}
+
+/// Only runtime-owned boot records identify an engine. Mode and platform-switch settings
+/// can select a different value from the engine that really ran this boot.
+fn runtime_engine(records: &[parse::Rec]) -> Option<RuntimeEngine> {
+    let mut engine = None;
+    for r in records.iter().filter(|r| r.src == Src::Host('I')) {
+        let line = r.text.as_str();
+        let observed = if let Some((_, engine)) =
+            line.strip_prefix("versions: runtime ").and_then(|s| s.rsplit_once(", engine "))
+        {
+            match engine {
+                "xnu" => Some(RuntimeEngine::Xnu),
+                "gunyah" => Some(RuntimeEngine::Gunyah),
+                "ikernel" => Some(RuntimeEngine::Ikernel),
+                _ => return None,
+            }
+        } else if line
+            .strip_prefix("cpu0: entering the kernel at 0x")
+            .is_some_and(|s| u64::from_str_radix(s, 16).is_ok())
+        {
+            Some(RuntimeEngine::Xnu)
+        } else if line
+            .strip_prefix("ikernel: cpus=")
+            .and_then(|s| s.split_once(" ram="))
+            .is_some_and(|(cpus, _)| cpus.parse::<u32>().is_ok())
+            || line.strip_prefix("ikernel: started, pid ").is_some_and(|pid| pid.parse::<u32>().is_ok())
+            || native_scanout(line).is_some()
+        {
+            Some(RuntimeEngine::Ikernel)
+        } else {
+            None
+        };
+        if let Some(observed) = observed {
+            if engine.is_some_and(|engine| engine != observed) {
+                return None;
+            }
+            engine = Some(observed);
+        }
+    }
+    engine
+}
+
 /// Match only the runtime version from the host's versions record, never the rest of the line.
-/// Versions are short numeric triples with an optional `v` prefix or `-dev` suffix.
-fn runtime_version(log: &parse::Log) -> Option<&str> {
-    let boot = boots(log).pop()?;
-    let record = log.recs[boot.first..boot.end]
+/// Versions are short numeric triples with an optional `v` prefix and one bounded alphanumeric suffix.
+fn runtime_version(records: &[parse::Rec]) -> Option<&str> {
+    let record = records
         .iter()
         .rev()
         .find_map(|r| matches!(r.src, Src::Host(_)).then(|| r.text.strip_prefix("versions: runtime ")).flatten())?;
     let version = record.split_whitespace().next()?;
     let numeric = version.strip_prefix('v').unwrap_or(version);
-    let numeric = numeric.strip_suffix("-dev").unwrap_or(numeric);
+    let numeric = if let Some((numeric, tag)) = numeric.split_once('-') {
+        if tag.is_empty() || tag.len() > 24 || !tag.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        numeric
+    } else {
+        numeric
+    };
     let fields: Vec<_> = numeric.split('.').collect();
     (fields.len() == 3 && fields.iter().all(|s| !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit())))
         .then_some(version)
 }
 
-/// Read the version from a bounded snapshot for the session picker.
-pub fn session_version(text: &str) -> Option<String> {
-    runtime_version(&parse::parse("xnuhost-session.log", text.as_bytes())).map(str::to_owned)
+/// Read the version and engine seen in the last boot of a bounded snapshot for the picker.
+pub fn session_metadata(text: &str) -> (Option<String>, Option<RuntimeEngine>) {
+    let log = parse::parse("xnuhost-session.log", text.as_bytes());
+    let Some(boot) = boots(&log).pop() else { return (None, None) };
+    let records = &log.recs[boot.first..boot.end];
+    (runtime_version(records).map(str::to_owned), runtime_engine(records))
 }
 
-/// Serialize only explicit numeric fields and the version from the same boot. No free text,
+/// Serialize only explicit numeric fields, the version and the engine from the same boot. No free text,
 /// configuration, failure detail, or hardware identifiers are allowed in performance submissions.
 pub fn performance_only(text: &str) -> Option<Value> {
     let log = parse::parse("xnuhost-session.log", text.as_bytes());
-    let version = runtime_version(&log)?;
+    let boot = boots(&log).pop()?;
+    let version = runtime_version(&log.recs[boot.first..boot.end])?;
     let mut t = extract_log(text, &log);
     t.fps_samples.retain(|p| (0.0..=1000.0).contains(&p.fps));
     let valid_temp = |val: Option<f64>| val.filter(|v| (-50.0..=180.0).contains(v));
@@ -388,8 +535,7 @@ impl Telemetry {
         let soc_vals: Vec<f64> = self.temp_samples.iter().filter_map(|p| p.soc_c).collect();
         let case_vals: Vec<f64> = self.temp_samples.iter().filter_map(|p| p.case_c).collect();
         let bat_vals: Vec<f64> = self.temp_samples.iter().filter_map(|p| p.bat_c).collect();
-        let soc_avg =
-            if soc_vals.is_empty() { None } else { Some(round1(soc_vals.iter().sum::<f64>() / soc_vals.len() as f64)) };
+        let soc_avg = time_weighted_soc_avg(&self.temp_samples);
         let soc_max = soc_vals.iter().copied().reduce(f64::max).map(round1);
         let case_max = case_vals.iter().copied().reduce(f64::max).map(round1);
         let bat_max = bat_vals.iter().copied().reduce(f64::max).map(round1);
@@ -471,6 +617,9 @@ impl Telemetry {
                 "crashes": self.crashes,
             },
         });
+        if let Some(engine) = self.runtime_engine {
+            metrics["runtime_engine"] = json!(engine.as_str());
+        }
         if let Some(version) = performance_version {
             metrics["runtime_version"] = json!(version);
         } else {
@@ -510,6 +659,50 @@ impl Telemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_report_uses_panel_flips_and_keeps_thermal_pressure_peaks() {
+        let log = "\
+[0.000] xnuhost I versions: runtime 0.1.83
+[10.000] xnuhost I ikernel: scanout: 1102 frames flipped (0 skipped, 0 dropped, 0 ebusy) in 10 s
+[10.000] xnuhost I display: 10 s: flushes 1200
+[11.000] xnuhost I ikernel: thermal: pressure nominal -> heavy (case 39.5 C, SoC 95.3 C)
+[30.000] xnuhost I thermal: 30 s: host CPU 516% of 800 (sys 233%, user 239%, irq 45%), swap in 2 out 0 KiB/s, xnuhost 6%; battery 36.2 C, Full -592 mA; case 45.4 C, SoC 86.5 C (cpu-2-1-1)
+[31.000] xnuhost I ikernel: thermal: pressure heavy -> moderate (case 45.1 C, SoC 84.0 C)
+";
+        let report = performance_only(log).unwrap();
+        assert_eq!(report["runtime_engine"], "ikernel");
+        assert_eq!(report["fps"]["avg"], 110.2);
+        assert_eq!(report["fps"]["samples"].as_array().unwrap().len(), 1);
+        assert!(report["temp"].get("peak_level").is_none());
+        assert_eq!(extract(log).to_json()["temp"]["peak_level"], "heavy");
+        assert_eq!(report["temp"]["soc_max_c"], 95.3);
+        assert_eq!(report["temp"]["samples"].as_array().unwrap().len(), 3);
+        assert_eq!(report["battery"]["samples"][0]["ma"], -592);
+    }
+
+    #[test]
+    fn engine_is_taken_from_runtime_evidence_of_the_last_boot() {
+        let earlier = "[0] xnuhost I xnuhost: session ABI 1, mode takeover, pid 1\n\
+                       [1] xnuhost I cpu0: entering the kernel at 0xfffffe0007004000\n";
+        assert_eq!(session_metadata(earlier).1, Some(RuntimeEngine::Xnu));
+        let later = "[2] xnuhost I oneios-gunyah: session ABI 1, mode gunyah, pid 2\n\
+                     [3] xnuhost I versions: runtime 1.2.4 (git unknown), engine gunyah\n\
+                     [4] xnuhost I display: 1 s: flushes 60\n";
+        let log = format!("{earlier}{later}");
+        assert_eq!(session_metadata(&log), (Some("1.2.4".into()), Some(RuntimeEngine::Gunyah)));
+        assert_eq!(performance_only(&log).unwrap()["runtime_engine"], "gunyah");
+        for unknown in [
+            later.replace(", engine gunyah", ""),
+            later.replace("engine gunyah", "engine kvm"),
+            later.replace("[3] xnuhost I", "[3] guest"),
+            format!("{later}[5] xnuhost I ikernel: started, pid 37\n"),
+        ] {
+            assert_eq!(session_metadata(&format!("{earlier}{unknown}")).1, None);
+        }
+        let fake = "engine=ikernel\n[0] guest ikernel: started, pid 42\n[1] xnuhost I gpu-host: ikernel is active\n";
+        assert_eq!(session_metadata(fake).1, None);
+    }
 
     #[test]
     fn extracts_fps_temp_battery_and_faults() {
@@ -594,5 +787,143 @@ xnuhost !! fault on a host thread: signal, address 0x0
             assert!(!metrics.to_string().contains(forbidden), "{metrics}");
         }
         assert!(performance_only(&log.replace("1.2.4-dev", "unknown")).is_none());
+    }
+
+    #[test]
+    fn performance_versions_allow_one_bounded_build_suffix() {
+        let log = |version| {
+            format!("[0] xnuhost I versions: runtime {version} (git unknown)\n[1] xnuhost I display: 1 s: flushes 60\n")
+        };
+        for v in ["0.1.83", "0.1.83-dev", "0.1.83-boot24fixes", "v0.1.83-RC1"] {
+            assert_eq!(performance_only(&log(v)).unwrap()["runtime_version"], v);
+        }
+        for v in [
+            "unknown",
+            "0.1.83-",
+            "0.1.83-boot24-fixes",
+            "0.1.83-user@example",
+            "0.1.83-abcdefghijklmnopqrstuvwxyz",
+            "0.1.83/boot24",
+            "0.1.83123",
+        ] {
+            assert!(performance_only(&log(v)).is_none(), "{v}");
+        }
+    }
+
+    #[test]
+    fn parses_sample_ms_lines_with_missing_sensors_and_preserves_schema() {
+        let log = "\
+[  0.000] xnuhost I versions: runtime 0.1.95
+[  5.000] xnuhost I thermal: sample-ms 5000 case 38.4 C soc 70.2 C
+[ 10.000] xnuhost I thermal: sample-ms 10000 case - soc 74.6 C
+[ 15.000] xnuhost I thermal: sample-ms 15000 case 39.8 C soc -
+[ 20.000] xnuhost I thermal: sample-ms 20000 case - soc -
+[ 25.000] xnuhost I thermal: sample-ms 25000 case 40.0 C soc 72.0 C
+";
+        let t = extract(log);
+        assert_eq!(t.temp_samples.len(), 4);
+        assert_eq!(t.temp_samples[0], TempPoint { t: 5, soc_c: Some(70.2), case_c: Some(38.4), bat_c: None });
+        assert_eq!(t.temp_samples[1], TempPoint { t: 10, soc_c: Some(74.6), case_c: None, bat_c: None });
+        assert_eq!(t.temp_samples[2], TempPoint { t: 15, soc_c: None, case_c: Some(39.8), bat_c: None });
+        assert_eq!(t.temp_samples[3], TempPoint { t: 25, soc_c: Some(72.0), case_c: Some(40.0), bat_c: None });
+
+        let j = performance_only(log).unwrap();
+        // Time-weighted SoC over [5..10] (70.2 -> 74.6, avg 72.4, dt 5) and [10..25] (74.6 -> 72.0, avg 73.3, dt 15):
+        // (5 * 72.4 + 15 * 73.3) / 20 = 1461.5 / 20 = 73.075 -> 73.1 C.
+        assert_eq!(j["temp"]["soc_avg_c"], 73.1);
+        assert_eq!(j["temp"]["soc_max_c"], 74.6);
+        assert_eq!(j["temp"]["case_max_c"], 40.0);
+        assert!(j["temp"]["battery_max_c"].is_null());
+        let samples = j["temp"]["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 4);
+        assert_eq!(samples[0], json!({"t": 5, "soc": 70.2, "case": 38.4}));
+        assert_eq!(samples[1], json!({"t": 10, "soc": 74.6}));
+        assert_eq!(samples[2], json!({"t": 15, "case": 39.8}));
+        assert_eq!(samples[3], json!({"t": 25, "soc": 72.0, "case": 40.0}));
+    }
+
+    #[test]
+    fn soc_avg_is_time_weighted_and_resists_transition_flap_inflation() {
+        use std::fmt::Write as _;
+
+        // 180 s session mostly at 70.0 C, with a brief 4 s thermal flap (t=61..64) that emits
+        // duplicate `thermal: <level> (was ...)` + `ikernel: thermal: pressure ... -> ...` pairs
+        // peaking at 94.0 C.
+        let mut log = String::from("[0.000] xnuhost I versions: runtime 0.1.95\n");
+        let push_steady = |log: &mut String, t: u64| {
+            writeln!(log, "[{t}.000] xnuhost I thermal: sample-ms {} case 39.0 C soc 70.0 C", t * 1000).unwrap();
+            if t > 0 && t % 30 == 0 {
+                writeln!(
+                    log,
+                    "[{t}.000] xnuhost I thermal: 30 s: host CPU 120% of 800%; battery 37.5 C, Discharging -900 mA; case 39.0 C, SoC 70.0 C (cpu-0)"
+                )
+                .unwrap();
+            }
+        };
+        for t in (0..=60).step_by(5) {
+            push_steady(&mut log, t);
+        }
+        // Inject 4 seconds of duplicate transition flaps between t=61 and t=64.
+        for (t, level_a, level_b, soc, case_c, bat_c) in [
+            (61, "heavy", "nominal", 94.0, 43.2, 41.0),
+            (62, "nominal", "heavy", 82.0, 42.5, 40.8),
+            (63, "heavy", "nominal", 92.0, 43.0, 41.2),
+            (64, "nominal", "heavy", 70.0, 39.5, 38.0),
+        ] {
+            writeln!(
+                log,
+                "[{t}.100] xnuhost I thermal: {level_a} (was {level_b}; by SoC): case {case_c:.1} C, SoC {soc:.1} C (cpu-0), battery {bat_c:.1} C"
+            )
+            .unwrap();
+            writeln!(
+                log,
+                "[{t}.200] xnuhost I ikernel: thermal: pressure {level_b} -> {level_a} (case {case_c:.1} C, SoC {soc:.1} C)"
+            )
+            .unwrap();
+        }
+        for t in (65..=180).step_by(5) {
+            push_steady(&mut log, t);
+        }
+
+        let j = performance_only(&log).unwrap();
+        let soc_avg = j["temp"]["soc_avg_c"].as_f64().unwrap();
+        // Exact maxima across all samples (including transition peaks) must be preserved.
+        assert_eq!(j["temp"]["soc_max_c"], 94.0);
+        assert_eq!(j["temp"]["case_max_c"], 43.2);
+        assert_eq!(j["temp"]["battery_max_c"], 41.2);
+        // Time-weighted average reflects the brief 4 s excursion (~70.4 C), nowhere near the
+        // unweighted transition-inflated mean (~78-80 C).
+        assert!(soc_avg >= 70.0 && soc_avg <= 71.0, "expected ~70.4 C, got {soc_avg}");
+
+        // Duplicate same-second emissions (sample-ms + host CPU + transitions) must collapse to one point per second.
+        let t = extract(&log);
+        let at_61: Vec<_> = t.temp_samples.iter().filter(|p| p.t == 61).collect();
+        assert_eq!(at_61.len(), 1);
+        assert_eq!(at_61[0].soc_c, Some(94.0));
+        assert_eq!(at_61[0].bat_c, Some(41.0));
+        let at_30: Vec<_> = t.temp_samples.iter().filter(|p| p.t == 30).collect();
+        assert_eq!(at_30.len(), 1);
+        assert_eq!(at_30[0].bat_c, Some(37.5));
+    }
+
+    #[test]
+    fn soc_avg_handles_duplicate_timestamps_and_single_point() {
+        let single = vec![TempPoint { t: 42, soc_c: Some(68.4), case_c: None, bat_c: None }];
+        assert_eq!(time_weighted_soc_avg(&single), Some(68.4));
+
+        // Even if duplicate timestamps are passed directly (bypassing extract_log), same-second
+        // transition duplicates cannot inflate the average.
+        let with_dups = vec![
+            TempPoint { t: 0, soc_c: Some(70.0), case_c: None, bat_c: None },
+            TempPoint { t: 30, soc_c: Some(70.0), case_c: None, bat_c: None },
+            TempPoint { t: 31, soc_c: Some(90.0), case_c: None, bat_c: None },
+            TempPoint { t: 31, soc_c: Some(90.0), case_c: None, bat_c: None },
+            TempPoint { t: 31, soc_c: Some(90.0), case_c: None, bat_c: None },
+            TempPoint { t: 32, soc_c: Some(70.0), case_c: None, bat_c: None },
+            TempPoint { t: 32, soc_c: Some(70.0), case_c: None, bat_c: None },
+            TempPoint { t: 60, soc_c: Some(70.0), case_c: None, bat_c: None },
+        ];
+        // Area = 30*70 + 1*80 + 1*80 + 28*70 = 4220 over 60 s = 70.333... -> 70.3 C.
+        assert_eq!(time_weighted_soc_avg(&with_dups), Some(70.3));
     }
 }

@@ -121,7 +121,18 @@ sync_bounded() {
     sb=$!; sn=0
     while [ $sn -lt 25 ] && [ -d "$P/$sb" ]; do sleep 0.2; sn=$((sn + 1)); done
 }
+# Unlinks any copied host Wi-Fi credential files staged for ikernel's net_uplink so saved
+# credentials never persist on disk across returns, early exits, or failsafe reboots.
+scrub_ikernel_wifi_creds() {
+    rm -f "$S/data/ikernel-scratch/WifiConfigStore.xml" \
+          "$S/data/ikernel-scratch/WifiConfigStore-legacy.xml" \
+          "$S/data/ikernel-scratch/wpa_supplicant.conf" \
+          "$S/data/ikernel-scratch/host-wifi-snapshot" 2>/dev/null
+    return 0
+}
 do_reboot() { # <reason word>
+    # Never leave copied Wi-Fi credentials on disk across a reboot.
+    scrub_ikernel_wifi_creds
     # Nothing of the session's on the screen while the phone restarts.
     bootui_end
     sync_bounded
@@ -146,6 +157,78 @@ failsafe() {
     echo "failsafe $(date +%s) $*" > "$S/return.outcome"
     do_reboot oneios-inplace-failsafe
 }
+# One UI's clock caps and floors from the switch's baseline (oneios_switch.sh,
+# clocks_save), once the switch wrote the session's (it marks that): in the
+# reverse order of the writes, before One UI's zygote starts, on every path
+# that stopped One UI, a killed xnuhost's too. Only those nodes, only numbers; a
+# node that cannot be written is logged and never stops the return, except in an
+# Android takeover whose CPU cap was in force (level 1 or more): a policy's
+# scaling_max_freq left at the cap would slow One UI until a restart, so that is
+# the restart.
+clocks_restore() {
+    rm -f "$CTL/clocks.unwritten" "$CTL/clocks.pending"
+    if [ -e "$CTL/clocks.set" ]; then
+        if [ -f "$CTL/base/clocks" ]; then
+            # Restore Samsung's global cpufreq_limit nodes first so lifting any takeover global cap unblocks
+            # per-policy scaling_max_freq writes and effective readbacks (#449).
+            while read -r node old new; do
+                case "$node" in /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit|/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit) ;; *) continue ;; esac
+                case "$node" in *..*) continue ;; esac
+                case "${old#-}" in ''|*[!0-9]*) continue ;; esac
+                was=$(cat "$T$node" 2>/dev/null)
+                if echo "$old" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $old (One UI's)"
+                else
+                    say "clocks: $node could not be written back to $old (logged only)"
+                fi
+            done 2>/dev/null < "$CTL/base/clocks"
+            awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$CTL/base/clocks" 2>/dev/null | while read -r node old new; do
+                case "$node" in /sys/devices/system/cpu/cpufreq/policy*/scaling_m??_freq|/sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;; *) continue ;; esac
+                case "$node" in *..*) continue ;; esac
+                case "${old#-}" in ''|*[!0-9]*) continue ;; esac
+                was=$(cat "$T$node" 2>/dev/null)
+                if echo "$old" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $old (One UI's)"
+                else
+                    case "$node" in
+                        */scaling_max_freq) echo "$node $old" >> "$CTL/clocks.pending" ;;
+                        *) say "clocks: $node could not be written back to $old (logged only)" ;;
+                    esac
+                fi
+            done
+        fi
+        if [ -s "$CTL/clocks.pending" ]; then
+            while read -r node old; do
+                was=$(cat "$T$node" 2>/dev/null)
+                if echo "$old" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $old (One UI's; retry)"
+                    continue
+                fi
+                now_val=$(cat "$T$node" 2>/dev/null)
+                verified=0
+                case "$now_val" in
+                    ''|*[!0-9]*) verified=0 ;;
+                    *)
+                        if [ "$now_val" -gt 0 ] && [ "$now_val" -ge "$old" ]; then
+                            verified=1
+                        fi ;;
+                esac
+                if [ "$verified" = 1 ]; then
+                    say "clocks: $node could not be written back to $old, but reads $now_val (>= One UI's $old; no takeover cap remains)"
+                elif [ "$TAKEOVER" = 1 ] && [ "$CAP_LEVEL" != 0 ]; then
+                    say "clocks: $node could not be written back to $old (it reads ${now_val:-unreadable}; the Android takeover's CPU cap was at level $CAP_LEVEL)"
+                    echo "$node" >> "$CTL/clocks.unwritten"
+                else
+                    say "clocks: $node could not be written back to $old (logged only)"
+                fi
+            done < "$CTL/clocks.pending"
+        fi
+        rm -f "$CTL/clocks.pending" "$CTL/clocks.set"
+    fi
+    if [ "$TAKEOVER" = 1 ] && grep -q '/scaling_max_freq$' "$CTL/clocks.unwritten" 2>/dev/null; then
+        failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be written back to One UI's value"
+    fi
+}
 # The shmem THP mode back to the bare mode the switch saved ($BASE/shmem_enabled;
 # the switch writes advise for xnuhost's 2 MiB host pages, under its stop lock).
 # The node lists every mode with the active one in brackets: compare and write
@@ -168,7 +251,11 @@ shmem_restore() {
     [ -f "$SHMEM_EN" ] || { rm -f "$BASE/shmem_enabled"; return 0; }
     shmem_now=$(shmem_mode)
     if [ "$shmem_now" != "$shmem_old" ]; then
-        if ! printf '%s\n' "$shmem_old" 2>/dev/null > "$SHMEM_EN" || [ "$(shmem_mode)" != "$shmem_old" ]; then
+        # Use the shell builtin echo (single write() syscall) instead of /system/bin/printf (Toybox issues two
+        # writes, "%s" then "\n", and Linux sysfs returns EINVAL on the trailing newline after the mode already
+        # changed; issue #503). Trust the readback to confirm whether the write took effect.
+        echo "$shmem_old" 2>/dev/null > "$SHMEM_EN" || true
+        if [ "$(shmem_mode)" != "$shmem_old" ]; then
             "$1" "shmem_enabled is $(shmem_mode), was $shmem_old at the switch, and the write back failed"
             return 0
         fi
@@ -259,9 +346,45 @@ usb_cable_online() {
     case "$_a" in ''|0|*[!0-9]*) ;; *) echo 1; return 0 ;; esac
     echo 0
 }
+# Crash recovery. The private FunctionFS mount dies with xnuhost's namespace,
+# but its configfs link and IDs belong to the global composite gadget.
+usb_mux_restore() {
+    _g="$T/config/usb_gadget/g1"
+    _link="$_g/configs/b.1/oneios_mux"
+    _fn="$_g/functions/ffs.oneios"
+    [ -d "$_fn" ] || [ -f "$S/session/usb-mux/changed" ] || return 0
+    _vid=$(sed -n 's/^mux_vid=//p' "$U" | head -n 1)
+    _pid=$(sed -n 's/^mux_pid=//p' "$U" | head -n 1)
+    case "$_vid$_pid" in
+        0x[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]0x[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]) ;;
+        *) return 0 ;;
+    esac
+    if [ -L "$_link" ]; then
+        case "$(readlink "$_link")" in */functions/ffs.oneios) ;; *) return 0 ;; esac
+    fi
+    if [ -L "$_link" ] || [ -f "$S/session/usb-mux/changed" ]; then
+        _bound=$(usb_read "$UDC_FILE")
+        _ctrl=$(usb_name "$(sed -n 's/^controller=//p' "$U" | head -n 1)")
+        case "$_bound" in
+            ''|none) ;;
+            "$_ctrl") echo "" > "$UDC_FILE" || { say "usb-mux: unbind failed"; return 0; } ;;
+            *) say "usb-mux: controller changed, left alone"; return 0 ;;
+        esac
+        if rm -f "$_link" && echo "$_vid" > "$_g/idVendor" && echo "$_pid" > "$_g/idProduct"; then
+            say "usb-mux: Android gadget IDs and links restored"
+        else
+            say "usb-mux: gadget restore incomplete"
+        fi
+        if [ -n "$_ctrl" ] && [ "$_bound" = "$_ctrl" ] && [ "$(getprop sys.usb.ffs.ready)" = 1 ]; then
+            echo "$_ctrl" > "$UDC_FILE" || say "usb-mux: rebind deferred to USB restore"
+        fi
+    fi
+    [ ! -d "$_fn" ] || rmdir "$_fn" || say "usb-mux: function still busy"
+}
 usb_restore() {
     U="$BASE/usb"
     [ -f "$U" ] || { say "usb: no record of the switch ($U): left as it is ($(usb_now))"; return 0; }
+    usb_mux_restore
     if [ "$(sed -n 's/^adb=//p' "$U" | head -n 1)" != 1 ]; then
         say "usb: USB debugging was not enabled at the switch: nothing put back"
         return 0
@@ -532,6 +655,16 @@ if [ "$WHO" = --usb-rearm ]; then
     usb_rearm
     exit 0
 fi
+# The tests' way in (against a fake phone): the clocks write-back alone.
+if [ "$WHO" = --clocks-restore ]; then
+    [ -n "$T" ] || { echo "oneios_return.sh --clocks-restore: for the tests only"; exit 2; }
+    TAKEOVER=0
+    [ "$(cat "$BASE/mode" 2>/dev/null)" = takeover ] && TAKEOVER=1
+    CAP_LEVEL=$(cat "$CTL/cpu-cap.level" 2>/dev/null)
+    case "$CAP_LEVEL" in ''|*[!0-9]*) CAP_LEVEL=0 ;; esac
+    clocks_restore
+    exit 0
+fi
 
 true >> "$LOG"
 say "=== Return to One UI ($WHO), session state '$(cat "$CTL/state" 2>/dev/null)', boot $(cat "$P/sys/kernel/random/boot_id" 2>/dev/null) ==="
@@ -735,6 +868,13 @@ if [ -n "$left" ]; then
         pass=$((pass + 1))
     done
 fi
+# Always delete any copied host Wi-Fi credentials (even if xnuhost exited early or was SIGKILL'd)
+# and clean up any leftover ikernel policy-routing rule/table (table 208, pref 16015).
+scrub_ikernel_wifi_creds
+if [ -z "$T" ] && [ "$(cat "$BASE/engine" 2>/dev/null)" = ikernel ] && command -v ip >/dev/null 2>&1; then
+    ip -4 rule del from all lookup 208 pref 16015 2>/dev/null || true
+    ip -4 route flush table 208 2>/dev/null || true
+fi
 
 # The display helper (OneiOS's runtime/display; oneios_switch.sh starts it on
 # One UI's side and puts it in the session's cgroup, so it is usually gone by
@@ -824,33 +964,7 @@ if [ "$TAKEOVER" = 1 ]; then
     [ $calive = 0 ] || failsafe "the Android takeover's CPU cap ($(cat "$CTL/cpu-cap.pid" 2>/dev/null)) could not be ended: it could cap One UI's clocks after the return"
     say "Android takeover: its CPU cap ended at level $CAP_LEVEL ($(tail -n 1 "$CTL/cpu-cap.log" 2>/dev/null | cut -c1-200))"
 fi
-# One UI's clock caps and floors from the switch's baseline (oneios_switch.sh,
-# clocks_save), once the switch wrote the session's (it marks that): in the
-# reverse order of the writes, before One UI's zygote starts, on every path
-# that stopped One UI, a killed xnuhost's too. Only those nodes, only numbers; a
-# node that cannot be written is logged and never stops the return, except in an
-# Android takeover whose CPU cap was in force (level 1 or more): a policy's
-# scaling_max_freq left at the cap would slow One UI until a restart, so that is
-# the restart (below).
-rm -f "$CTL/clocks.unwritten"
-if [ -e "$CTL/clocks.set" ]; then
-    awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$CTL/base/clocks" 2>/dev/null | while read -r node old new; do
-        case "$node" in /sys/devices/system/cpu/cpufreq/policy*/scaling_m??_freq|/sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;;
-            /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit|/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit) ;; *) continue ;; esac
-        case "$node" in *..*) continue ;; esac
-        case "${old#-}" in ''|*[!0-9]*) continue ;; esac
-        was=$(cat "$T$node" 2>/dev/null)
-        if echo "$old" > "$T$node" 2>/dev/null; then say "clocks: $node $was -> $old (One UI's)"
-        elif [ "$TAKEOVER" = 1 ] && [ "$CAP_LEVEL" != 0 ]; then
-            say "clocks: $node could not be written back to $old (it reads $was; the Android takeover's CPU cap was at level $CAP_LEVEL)"
-            echo "$node" >> "$CTL/clocks.unwritten"
-        else say "clocks: $node could not be written back to $old (logged only)"; fi
-    done
-    rm -f "$CTL/clocks.set"
-fi
-if [ "$TAKEOVER" = 1 ] && grep -q '/scaling_max_freq$' "$CTL/clocks.unwritten" 2>/dev/null; then
-    failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be written back to One UI's value"
-fi
+clocks_restore
 
 # The switch ended before it stopped One UI's zygote (it marks the stop):
 # One UI never went away, so there is nothing to check or start. Its helpers
@@ -984,18 +1098,85 @@ fi
 # the old display state is trusted: the composer is restarted, surfaceflinger
 # with it, and the boot animation covers One UI's start. Each must come back,
 # or the phone reboots.
-COMPOSER_SVC=""
-for c in vendor.qti.hardware.display.composer vendor.hwcomposer-3; do
-    [ -n "$(getprop init.svc.$c)" ] && { COMPOSER_SVC=$c; break; }
-done
-[ -n "$COMPOSER_SVC" ] || COMPOSER_SVC=$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer')
+composer_from_props() {
+    awk -F'\\]: \\[' '
+        $1 ~ /^\[init\.svc\./ {
+            name = $1; sub(/^\[init\.svc\./, "", name)
+            state = $2; sub(/\][[:space:]]*$/, "", state)
+            if (name ~ /(hwcomposer|display\.composer|graphics\.composer|composer-hal|composer-3|composer3)/) {
+                if (state == "running") { found = 1; print name; exit }
+                if (fallback == "" && (state == "stopped" || state == "restarting")) fallback = name
+            }
+        }
+        END { if (!found && fallback != "") print fallback }
+    ' 2>/dev/null
+}
+composer_rc_find() {
+    set --
+    for _rf in "$T"/vendor/etc/init/*.rc "$T"/odm/etc/init/*.rc; do
+        [ -f "$_rf" ] && set -- "$@" "$_rf"
+    done
+    [ $# -gt 0 ] || return 0
+    awk '
+        FNR == 1 { svc = "" }
+        $1 ~ /^#/ { next }
+        $1 == "service" {
+            svc = $2
+            if ($0 ~ /android\.hardware\.graphics\.composer/ && svc ~ /^[A-Za-z0-9._:-]+$/ && !seen[svc]++) print svc
+            next
+        }
+        $1 == "on" || $1 == "import" { svc = ""; next }
+        svc != "" && $0 ~ /android\.hardware\.graphics\.composer/ && svc ~ /^[A-Za-z0-9._:-]+$/ && !seen[svc]++ { print svc }
+    ' "$@" 2>/dev/null
+}
+composer_svc_find() {
+    if [ -f "$BASE/composer" ]; then
+        _c=$(head -n 1 "$BASE/composer" 2>/dev/null | tr -d ' \t\r\n')
+        case "$_c" in
+            ''|*[!A-Za-z0-9._:-]*) ;;
+            *) echo "$_c"; return 0 ;;
+        esac
+    fi
+    for _c in vendor.qti.hardware.display.composer \
+              vendor.qti.hardware.display.composer-service \
+              vendor.hwcomposer-3 \
+              vendor.hwcomposer-3-0 \
+              vendor.composer-hal-3-0 \
+              vendor.composer-3-0; do
+        [ -n "$(getprop "init.svc.$_c")" ] && { echo "$_c"; return 0; }
+    done
+    if [ -f "$BASE/props" ]; then
+        _c=$(composer_from_props < "$BASE/props")
+        [ -n "$_c" ] && { echo "$_c"; return 0; }
+    fi
+    _c=$(getprop | composer_from_props)
+    [ -n "$_c" ] && { echo "$_c"; return 0; }
+    _first=""
+    for _c in $(composer_rc_find); do
+        [ -n "$_first" ] || _first=$_c
+        if [ -n "$(getprop "init.svc.$_c")" ] || base_has "init.svc.$_c"; then
+            echo "$_c"
+            return 0
+        fi
+    done
+    [ -n "$_first" ] && echo "$_first"
+}
+COMPOSER_SVC=$(composer_svc_find)
 [ -n "$COMPOSER_SVC" ] || failsafe "no display composer service found"
-C_OLD=$(getprop "init.svc_debug_pid.$COMPOSER_SVC")
+C_STATE=$(getprop "init.svc.$COMPOSER_SVC")
+C_OLD=""
+if [ "$C_STATE" = running ]; then
+    C_OLD=$(getprop "init.svc_debug_pid.$COMPOSER_SVC")
+fi
 SF_OLD=$(pidof surfaceflinger 2>/dev/null)
-setprop ctl.restart "$COMPOSER_SVC"
-# The new composer, not the old one on its way out: init's pid for the
-# service has changed (a second's wait where init publishes none).
-[ -n "$C_OLD" ] || sleep 1
+if [ "$C_STATE" = running ]; then
+    setprop ctl.restart "$COMPOSER_SVC"
+    # The new composer, not the old one on its way out: init's pid for the
+    # service has changed (a second's wait where init publishes none).
+    [ -n "$C_OLD" ] || sleep 1
+else
+    setprop ctl.start "$COMPOSER_SVC"
+fi
 n=0
 while [ $n -lt 20 ]; do
     if [ "$(getprop "init.svc.$COMPOSER_SVC")" = running ]; then
@@ -1035,16 +1216,50 @@ done
 wait_found SurfaceFlinger 10 || failsafe "One UI's surfaceflinger did not register"
 setprop service.bootanim.exit 0
 setprop ctl.start bootanim
-say "display: composer $COMPOSER_SVC restarted (was $C_OLD), surfaceflinger $sf (was ${SF_OLD:-not running}; ${SF_BASE:-?} at the switch), boot animation started"
+say "display: composer $COMPOSER_SVC restarted (was ${C_OLD:-$C_STATE}), surfaceflinger $sf (was ${SF_OLD:-not running}; ${SF_BASE:-?} at the switch), boot animation started"
 
 # Audio and the rest of zygote's onrestart list, which a start after a stop
 # skips. They served One UI's old framework all session (and the guest's
 # bridges, where one of them plays through audioserver): Android restarts them
 # with every framework restart. AudioService waits for the policy service
-# with no timeout.
-setprop ctl.stop audioserver
-setprop ctl.start audioserver
-wait_found media.audio_policy 20 || failsafe "One UI's audioserver did not register"
+# with no timeout. On non-Samsung Android 16/17 ROMs, audioserver waits for
+# system_server's activity service before registering media.audio_policy /
+# media.audio_flinger (#534, #510, #524): cleanly restart audioserver via
+# ctl.restart (preserving HAL onrestart hooks) and verify a fresh running PID
+# before zygote; if media.audio_policy is not registered within 10 s while
+# audioserver is running, defer the binder registration check until Gate C.
+AUD_WAS=$(getprop init.svc.audioserver)
+AUD_OLD=""
+if [ "$AUD_WAS" = running ]; then
+    AUD_OLD=$(getprop init.svc_debug_pid.audioserver)
+    [ -n "$AUD_OLD" ] || AUD_OLD=$(pidof audioserver 2>/dev/null)
+    setprop ctl.restart audioserver
+    [ -n "$AUD_OLD" ] || sleep 1
+else
+    setprop ctl.start audioserver
+fi
+n=0; AUD_NOW=""
+while [ $n -lt 20 ]; do
+    if [ "$(getprop init.svc.audioserver)" = running ]; then
+        AUD_NOW=$(getprop init.svc_debug_pid.audioserver)
+        [ -n "$AUD_NOW" ] || AUD_NOW=$(pidof audioserver 2>/dev/null)
+        if [ -z "$AUD_OLD" ] || { [ -n "$AUD_NOW" ] && [ "$AUD_NOW" != "$AUD_OLD" ]; }; then
+            break
+        fi
+    fi
+    sleep 0.5; n=$((n + 1))
+done
+[ $n -lt 20 ] && [ "$(getprop init.svc.audioserver)" = running ] ||
+    failsafe "One UI's audioserver did not restart (pid '${AUD_NOW}', was '${AUD_OLD}', state '$(getprop init.svc.audioserver)')"
+AUDIO_DEFERRED=0
+if ! wait_found media.audio_policy 10; then
+    if [ "$(getprop init.svc.audioserver)" = running ]; then
+        AUDIO_DEFERRED=1
+        say "audio: media.audio_policy not yet registered after 10 s with audioserver running (pid ${AUD_NOW:-?}); deferring audio binder check until system_server starts"
+    else
+        failsafe "One UI's audioserver did not register (init.svc.audioserver '$(getprop init.svc.audioserver)')"
+    fi
+fi
 setprop ctl.restart cameraserver
 for svc in media mediaextractor mediametrics; do setprop ctl.start $svc; done
 setprop ctl.restart wificond
@@ -1052,15 +1267,25 @@ setprop ctl.restart wificond
 for svc in perfmond media.tuner; do
     [ "$(base_prop init.svc.$svc)" = running ] && setprop ctl.restart $svc
 done
-say "audioserver, cameraserver, media and wificond restarted"
+say "audioserver (pid ${AUD_NOW:-?}, was ${AUD_OLD:-$AUD_WAS}), cameraserver, media and wificond restarted"
 
 # Everything One UI's framework waits for, with nothing of the session left.
 left=$(session_left)
 [ -z "$left" ] || failsafe "processes of the session appeared again: $left"
-for name in vold SurfaceFlinger media.audio_policy media.audio_flinger installd; do
+if [ "$AUDIO_DEFERRED" = 1 ]; then
+    [ "$(getprop init.svc.audioserver)" = running ] || failsafe "One UI's audioserver stopped before zygote started ($(getprop init.svc.audioserver))"
+    gate_b_svcs="vold SurfaceFlinger installd"
+else
+    gate_b_svcs="vold SurfaceFlinger media.audio_policy media.audio_flinger installd"
+fi
+for name in $gate_b_svcs; do
     wait_found "$name" 5 || failsafe "$name is not registered"
 done
-say "Gate B: display, audio and One UI's services up, SELinux $(getenforce 2>/dev/null)"
+if [ "$AUDIO_DEFERRED" = 1 ]; then
+    say "Gate B: display and One UI's services up (audio binder check deferred to Gate C), SELinux $(getenforce 2>/dev/null)"
+else
+    say "Gate B: display, audio and One UI's services up, SELinux $(getenforce 2>/dev/null)"
+fi
 
 step "[4/5] Starting One UI in place" 45
 # The USB gadget and adbd as One UI left them, before its UsbDeviceManager starts.
@@ -1108,7 +1333,9 @@ while [ $n -lt 20 ] && [ "$(getprop init.svc.zygote)" != running ]; do sleep 0.5
 [ "$(getprop init.svc.zygote)" = running ] || failsafe "One UI's zygote did not start ($(getprop init.svc.zygote))"
 say "One UI's zygote started"
 
-step "[5/5] Gate C: One UI's system_server" 290
+gate_c_lim=290
+[ "$AUDIO_DEFERRED" = 1 ] && gate_c_lim=330
+step "[5/5] Gate C: One UI's system_server" "$gate_c_lim"
 # By the clock, not by counting rounds: one round's "am" alone takes a second.
 t0=$(now); t=0; ss=""
 while [ $t -lt 60 ]; do
@@ -1121,6 +1348,11 @@ done
 say "One UI's system_server $ss"
 # system_server feeds Samsung's software watchdog again from here.
 true > "$CTL/feeder.off"
+if [ "$AUDIO_DEFERRED" = 1 ]; then
+    wait_found media.audio_policy 30 || failsafe "One UI's media.audio_policy did not register after system_server started"
+    wait_found media.audio_flinger 10 || failsafe "One UI's media.audio_flinger did not register after system_server started"
+    say "Gate C: deferred audio services registered (media.audio_policy, media.audio_flinger)"
+fi
 t0=$(now); up=0
 while :; do
     sleep 2; t=$(($(now) - t0))

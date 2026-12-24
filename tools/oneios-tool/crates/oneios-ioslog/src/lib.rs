@@ -7,12 +7,15 @@
 //! Hand-written here: the choice of the files in the image (`source.rs`), the filters, the text output, the
 //! checks and the health counts (`health.rs`). Everything that decodes a log file is the library's.
 
+pub mod appleid;
 mod checks;
+mod dyld;
 pub mod haptics;
 pub mod health;
 pub mod keyboard;
 #[cfg(test)]
 mod lib_tests;
+mod personas;
 mod source;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -81,6 +84,10 @@ pub enum Command {
     /// mode, the app's Core Haptics engine, audiomxd's haptic server, the Actuator's DSP chain and level, the guest's
     /// Actuator device, system sounds with vibration. The first step with a 0 is where the haptic stops
     Haptics(Box<haptics::Args>),
+    /// Where an Apple ID sign-in or verification stopped: the steps in order (adid, containers, FairPlay, network,
+    /// Anisette start and end, keychain, sign-in, store account), every error with its code chain and meaning, and the
+    /// kernel's `ikernel: appleid:` lines; reads iOS's log and xnuhost.log together; --json for tools
+    Appleid(Box<appleid::Args>),
 }
 
 #[derive(Args)]
@@ -138,6 +145,9 @@ pub enum Format {
 pub struct Show {
     #[command(flatten)]
     from: From,
+    /// Fill a missing uuidtext/dsc from a matching local dyld_shared_cache_arm64e and its siblings
+    #[arg(long, value_name = "MAIN")]
+    dyld_cache: Option<PathBuf>,
     /// The file to write (default: standard output). An existing file is replaced.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -201,6 +211,7 @@ pub fn main(command: Command) -> i32 {
         Command::Health(args) => health::run(*args),
         Command::Keyboard(args) => keyboard::run(*args),
         Command::Haptics(args) => haptics::run(*args),
+        Command::Appleid(args) => appleid::run(*args),
     };
     match result {
         Ok(()) => 0,
@@ -703,7 +714,10 @@ impl<'a> Sink<'a> {
 }
 
 fn cmd_show(show: Show) -> Result<()> {
-    let source = open(&show.from)?;
+    let mut source = open(&show.from)?;
+    if let Some(path) = &show.dyld_cache {
+        source.attach_dyld(path)?;
+    }
     let filter = Filter {
         boot: match &show.boot {
             Some(what) => pick_boot(&source, what)?,
