@@ -706,7 +706,13 @@ pub fn main(config: &Config) -> i32 {
             resolved_gpu.chip_id.unwrap_or(0)
         );
     }
-    let code = run_children(config, &policy, &signals, guest_os, plan, resolved_gpu.engine, &bridge, sapd.is_some());
+    let code = run_children(
+        config,
+        &policy,
+        &signals,
+        ChildrenPlan { guest_os, display: plan, gpu_engine: resolved_gpu.engine, sapd: sapd.is_some() },
+        &bridge,
+    );
     drop(usb_mux);
     if let Some(h) = hid.as_mut() {
         h.stop();
@@ -793,16 +799,21 @@ fn wire_panel_color_with(panel: &super::panel::Panel, apply: impl Fn(Option<[f32
     panel.set_on_color(Some(Box::new(apply)));
 }
 
+struct ChildrenPlan {
+    guest_os: GuestOs,
+    display: GuestDisplayPlan,
+    gpu_engine: GpuEngine,
+    sapd: bool,
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
     signals: &std::os::fd::OwnedFd,
-    guest_os: GuestOs,
-    plan: GuestDisplayPlan,
-    gpu_engine: GpuEngine,
+    children: ChildrenPlan,
     bridge: &Arc<Bridge>,
-    sapd: bool,
 ) -> i32 {
+    let ChildrenPlan { guest_os, display: plan, gpu_engine, sapd } = children;
     let panel = plan.panel;
     let turn = plan.scanout_turn;
     let b = Arc::clone(bridge);
