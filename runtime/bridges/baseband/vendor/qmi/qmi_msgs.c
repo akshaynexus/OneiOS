@@ -292,6 +292,21 @@ int qmi_wds_get_packet_status(qmi_client *c, int *status, uint16_t *qmi_err)
   return ok(&r);
 }
 
+// Packet Service Status indication (0x22): TLV 0x01 is the status and the reconfiguration flag, 0x10 the call end reason,
+// 0x12 the IP family. The modem sends it to the client that started the call.
+int qmi_wds_decode_status_ind(const qmi_msg *m, qmi_wds_status_ind *s)
+{
+  memset(s, 0, sizeof *s);
+  if (m->type != QMI_INDICATION || m->msg != 0x22) return -EINVAL;
+  TLV(r, m, 0x01);
+  s->status = qmi_rd_u8(&r);
+  if (r.n) s->reconfiguration = qmi_rd_u8(&r) != 0;
+  if (r.bad) return -EPROTO;
+  if (has(m, 0x10)) { TLV(e, m, 0x10); s->end_reason = qmi_rd_u16(&e); }
+  if (has(m, 0x12)) { TLV(f, m, 0x12); s->ip_family = qmi_rd_u8(&f); }
+  return 0;
+}
+
 // The u32 of an IPv4 address in a QMI TLV is the address in host order: 10.117.84.243 is 0x0a7554f3.
 static void ip4(uint32_t v, char *out, size_t size) { snprintf(out, size, "%u.%u.%u.%u", v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255); }
 
