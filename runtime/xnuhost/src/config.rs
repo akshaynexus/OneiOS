@@ -3264,6 +3264,10 @@ impl Config {
     }
 
     pub(crate) fn native_cellular_request(&self) -> Option<bool> {
+        // The base S25 shares the Ultra's modem and bridge, but no phone boot has confirmed it: only on request.
+        if self.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s25") {
+            return Some(self.native_cellular == Some(true));
+        }
         native_cellular_request(self.s26_ultra_cellular_profile(), self.s26_cellular, self.native_cellular)
     }
 

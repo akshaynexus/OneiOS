@@ -308,7 +308,10 @@ fn baseband_enabled(config: &Config, env_requested: bool) -> bool {
 }
 
 fn s25_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
-    enabled && !simulated && profile == "galaxy-s25-ultra" && crate::session::native_cellular_host(profile, facts)
+    enabled
+        && !simulated
+        && matches!(profile, "galaxy-s25" | "galaxy-s25-ultra")
+        && crate::session::native_cellular_host(profile, facts)
 }
 
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
@@ -735,7 +738,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_pdn_is_exclusive_to_a_matched_native_s25_ultra() {
+    fn host_pdn_is_exclusive_to_a_matched_native_s25() {
         let mut facts = onebridges::hw::HostFacts {
             model: "SM-S938B".into(),
             device: "pa3q".into(),
@@ -747,6 +750,13 @@ mod tests {
         assert!(!s25_pdn_allowed(profile, &facts, false, false));
         assert!(!s25_pdn_allowed(profile, &facts, true, true));
         assert!(!s25_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+        assert!(!s25_pdn_allowed("galaxy-s25", &facts, true, false));
+        facts.model = "SM-S931B".into();
+        facts.device = "pa1q".into();
+        assert!(s25_pdn_allowed("galaxy-s25", &facts, true, false));
+        assert!(!s25_pdn_allowed("galaxy-s25", &facts, false, false));
+        assert!(!s25_pdn_allowed(profile, &facts, true, false));
+        assert!(!s25_pdn_allowed("galaxy-s25-plus", &facts, true, false));
         facts.model = "SM-S928B".into();
         facts.device = "e3q".into();
         facts.soc_model = "SM8650".into();

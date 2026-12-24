@@ -818,6 +818,11 @@ pub(crate) fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
                 && facts.device == "e3q"
                 && facts.soc_model.eq_ignore_ascii_case("SM8650")
         }
+        "galaxy-s25" => {
+            facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S931"))
+                && facts.device == "pa1q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8750")
+        }
         "galaxy-s25-ultra" => {
             facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
                 && facts.device == "pa3q"
@@ -849,7 +854,7 @@ pub(super) fn native_cellular_host_status(config: &Config) -> Result<(), &'stati
         .as_ref()
         .is_some_and(|host| hw::host_read("", "").is_ok_and(|facts| native_cellular_host(host.0.name, &facts)));
     if !supported_host {
-        return Err("requires a matched SM-S928B, S25 Ultra, S26 (SM-S942), or S26 Ultra (SM-S948B)");
+        return Err("requires a matched SM-S928B, S25 (SM-S931), S25 Ultra, S26 (SM-S942), or S26 Ultra (SM-S948B)");
     }
     let android_17 = std::process::Command::new("getprop")
         .arg("ro.build.version.release")
@@ -1585,6 +1590,14 @@ mod tests {
         assert!(native_cellular_host("galaxy-s25-ultra", &facts));
         assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
         assert!(!native_cellular_host("galaxy-s26", &facts));
+        assert!(!native_cellular_host("galaxy-s25", &facts));
+        facts.model = "SM-S931B".into();
+        assert!(!native_cellular_host("galaxy-s25", &facts));
+        facts.device = "pa1q".into();
+        assert!(native_cellular_host("galaxy-s25", &facts));
+        assert!(!native_cellular_host("galaxy-s25-ultra", &facts));
+        facts.soc_model = "SM8650".into();
+        assert!(!native_cellular_host("galaxy-s25", &facts));
         facts.model = "SM-S942U1".into();
         facts.device = "m1q".into();
         facts.soc_model = "SM8850".into();

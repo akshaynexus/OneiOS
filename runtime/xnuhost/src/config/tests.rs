@@ -4216,6 +4216,21 @@ fn ikernel_engine_has_no_ram_block_and_no_caps() {
 }
 
 #[test]
+fn base_s25_native_cellular_is_only_on_request() {
+    let mut config = Config { host: onebridges::hw::host_find("galaxy-s25").map(Host), ..Config::default() };
+    assert!(config.host.is_some());
+    assert_eq!(config.native_cellular_request(), Some(false));
+    config.native_cellular = Some(true);
+    assert_eq!(config.native_cellular_request(), Some(true));
+    config.native_cellular = Some(false);
+    assert_eq!(config.native_cellular_request(), Some(false));
+    // The Ultra stays automatic.
+    config.native_cellular = None;
+    config.host = onebridges::hw::host_find("galaxy-s25-ultra").map(Host);
+    assert_eq!(config.native_cellular_request(), None);
+}
+
+#[test]
 fn s26_cellular_is_explicit_and_master_off_wins() {
     let mut config = Config::new();
     assert!(!config.s26_cellular);
