@@ -1,0 +1,60 @@
+# Builds only the two programs that the S25 branch changes, xnuhost and ikernel, on a standard Linux runner.
+# The full package needs the xcode-27 runner. This makes no release and publishes nothing outside this run's artifact.
+name: s25 test build
+on:
+  push:
+    branches: ['s25-*']
+permissions:
+  contents: read
+concurrency:
+  group: s25-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up the NDK and Rust targets
+        env:
+          SKIP_TOOL_BUILD: '1'
+        run: .github/scripts/setup-build.sh
+      - name: Build oneios-tool
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          echo "ONEIOS_TOOL=$PWD/tools/oneios-tool/target/release/oneios-tool" >> "$GITHUB_ENV"
+      - name: Packet data tests
+        run: sh runtime/tests/pdn.sh
+      - name: Pinned references
+        run: scripts/setup/get-references.sh virglrenderer XnuPrelink
+      - name: Build ikernel
+        run: '"$ONEIOS_TOOL" build ikernel rust'
+      - name: Build xnuhost and its tools
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          mkdir -p "$RUNNER_TEMP/stage"
+          "$ONEIOS_TOOL" build --progress off runtime "$RUNNER_TEMP/stage"
+      - name: Collect
+        run: |
+          set -euo pipefail
+          dst="$RUNNER_TEMP/s25"
+          mkdir -p "$dst"
+          find "$RUNNER_TEMP/stage" -type f -name xnuhost -exec cp {} "$dst/xnuhost" \;
+          find out -type f -name ikernel -path '*android*' -exec cp {} "$dst/ikernel" \;
+          [ -s "$dst/ikernel" ] || find out -type f -name ikernel -size +500k -exec cp {} "$dst/ikernel" \;
+          test -s "$dst/xnuhost" && test -s "$dst/ikernel"
+          file "$dst/xnuhost" "$dst/ikernel"
+          git rev-parse HEAD > "$dst/commit"
+          (cd "$dst" && sha256sum xnuhost ikernel > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s25-programs
+          path: ${{ runner.temp }}/s25/
+          if-no-files-found: error
+          retention-days: 14
