@@ -444,7 +444,8 @@ runtime/build.sh gunyah [OUT]     # build only static bin/oneios-gunyah into OUT
 oneios-tool build gunyah setup     # check/install the tools and fetch the pinned sources the Gunyah build needs
 oneios-tool build gunyah full      # the whole Gunyah build for one iOS build in one command: host pieces, firmware,
                                   #    image set, native kernel/prelink, verified root, ADT, disk and runtime package
-                                  #    (`full stage` also pushes the images and disk; docs/gunyah.md section 9)
+                                  #    (with the guest setup kit when a GPU add-on is available; `full stage` also
+                                  #    pushes the images and disk; docs/gunyah.md section 9)
 oneios-tool build gunyah all       # the Galaxy S25 Gunyah runtime's host side, firmware, verified root and boot disk
                                   #    in out/gunyah; `build gunyah stage` pushes the images and the disk (docs/gunyah.md section 9)
 oneios-tool build package 0.1.0-dev      # -> out/release/oneios-runtime-0.1.0-dev-arm64.tar.zst + .sha256 + runtime.json,
@@ -2546,9 +2547,10 @@ logs](gunyah.md#the-build-in-order) if a checkout is slow or interrupted.
 
 The release runtime supplies the Gunyah host files. `oneios-tool build all --profile BUILD --with-gunyah-guest-kit`
 also builds that build's native template and the EFI loaders for [on-phone guest setup](gunyah.md#on-phone-setup-with-the-guest-kit).
-Without the guest kit, use `oneios-tool build gunyah full --build BUILD` (or the [manual Gunyah staging
-instructions](gunyah.md#the-build-in-order)). The `full`/setup phone path is host-tested only and has not been run on a
-phone.
+`oneios-tool build gunyah full --build BUILD` builds the guest kit too when the GPU boot add-on is available (without
+it full warns and leaves the kit out); the package then carries what the app's automatic on-phone setup needs, and
+with no add-on use `full --build BUILD` (or the [manual Gunyah staging instructions](gunyah.md#the-build-in-order)).
+The `full`/setup phone path is host-tested only and has not been run on a phone.
 
 `oneios-tool build package VERSION` builds the phone's `bin/oneios-tool` with `ONEIOS_VERSION=VERSION`: its `serve` hello's
 `tool` is the release's version (up to v0.1.16 every release said the crate's `0.1.0`; issue 75).

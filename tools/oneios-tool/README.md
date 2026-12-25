@@ -315,9 +315,12 @@ hard links and no download. It fetches iOS 27.3 only when no image is installed.
 manager it finds (Arch/pacman, Debian/Ubuntu/apt or Termux/pkg), fetches the pinned kernel sources and references and
 reports the iOS user-space toolchain. `oneios-tool build gunyah full` (alias `everything`) runs the whole build for
 one iOS build in one command: setup, the GPU boot add-on (when the iOS toolchain is complete; `--no-guest` skips it),
-the image set, kernel inputs, policies, the native-EL1 kernel with its native prelink, loaders, host pieces, ADT,
-disk and the runtime package (`--no-package` skips it; `--no-fairplay`/`--no-sapd` omit those image pieces;
-`--package-version V` names it). Add `stage` in the same command to push the images and disk to the phone afterwards.
+the image set, kernel inputs, policies, the native-EL1 kernel with its native prelink, loaders, that build's kernel
+seed for the guest kit when the add-on is there, host pieces, ADT, disk and the runtime package (`--no-package` skips
+it; `--no-fairplay`/`--no-sapd` omit those image pieces; `--package-version V` names it). The package carries the
+guest setup kit (`lib/gunyah/loaders`, `lib/gunyah/kernel-seed`, `lib/gunyah/addon` and the seed kernel) when the
+add-on was built, so the OneOS app's automatic on-phone setup works; without an add-on full says the guest kit was
+skipped. Add `stage` in the same command to push the images and disk to the phone afterwards.
 `--reuse-kernel` keeps an existing native `kernel.kc` and its build record instead of rebuilding; a complete
 `GUNYAH_HOST_DIR` reuses prebuilt host files; `--local-stage` writes `/data/local/tmp/oneos-ios` directly from an
 arm64 Linux userland on the phone.
@@ -340,7 +343,7 @@ and has not been run on a phone; the runtime package there needs the Android NDK
 | `disk` | `out/gunyah/droidvm-disk.img` | the prelinked kernel (the FAT image is written in Rust) |
 | `stage` | the images and the disk in `/data/local/tmp/oneos-ios` on the phone | adb, root |
 | `setup` | tools checked/installed, pinned sources fetched | the system package manager, network |
-| `full` | all of the above outputs for one build | setup's tools, network, optionally the iOS SDK for the GPU add-on |
+| `full` | all of the above outputs for one build; the runtime package also carries the guest setup kit when a GPU boot add-on is available | setup's tools, network, optionally the iOS SDK for the GPU add-on |
 
 `host` is `crosvm edk2 host-mods hugepage`. `all` is `host loaders policies adt disk`. `full` includes setup, the guest
 add-on, image, kernel inputs, policies, native kernel and prelink, loaders, host, ADT, disk and package. `stage` runs

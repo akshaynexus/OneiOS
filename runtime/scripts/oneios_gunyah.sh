@@ -430,7 +430,7 @@ check_stage() {
     done
     for name in droidvm-disk.img os.img systemos.img app.img data.seed; do
         [ -f "$STAGE/$name" ] && [ -s "$STAGE/$name" ] ||
-            { echo "Gunyah guest files are not staged: missing or empty $STAGE/$name. After building the guest, run oneios-tool build gunyah stage. Select Hosted XNU or iKernel to use an existing installation for that engine." >&2; return 1; }
+            { echo "Gunyah guest files are not staged: missing or empty $STAGE/$name. Run oneios-tool build gunyah stage, or use the guest setup kit: OneOS prepares the guest automatically (oneios-tool build gunyah prepare)." >&2; return 1; }
     done
     if [ -L "$STAGE/data.img" ] ||
         { [ -e "$STAGE/data.img" ] && { [ ! -f "$STAGE/data.img" ] || [ ! -s "$STAGE/data.img" ]; }; }; then

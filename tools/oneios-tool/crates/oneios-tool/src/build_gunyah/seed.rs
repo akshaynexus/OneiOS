@@ -112,12 +112,20 @@ pub(crate) fn native_pairs(text: &str) -> String {
 }
 
 pub(super) fn build(ctx: &Ctx) -> Result<()> {
-    for ios in &ctx.seeds {
+    build_seeds(ctx, &ctx.seeds)
+}
+
+/// Build and verify the seeds named here, then write the kit index with exactly those builds.
+pub(super) fn build_seeds(ctx: &Ctx, seeds: &[&'static IosBuild]) -> Result<()> {
+    if seeds.is_empty() {
+        return Err("no Gunyah kernel seed build selected".into());
+    }
+    for ios in seeds {
         build_one(ctx, ios)?;
     }
     // The index names the seeds of this run only: the packager wants a GPU boot add-on for each.
     let output = ctx.out.join("kernel-seed");
-    let there: Vec<_> = ctx.seeds.iter().map(|b| b.id).collect();
+    let there: Vec<_> = seeds.iter().map(|b| b.id).collect();
     let doc = json!({"format": 2, "builds": there});
     fs::write(output.join("manifest.json"), format!("{doc:#}\n")).map_err(|e| e.to_string())?;
     verify_kit(&output)?;

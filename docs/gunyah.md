@@ -415,7 +415,8 @@ source-built native kernel seed per iOS build: 27.3 (24C69), 27.2.1 (24B156) and
 and file hashes. It also wants a GPU boot add-on for each seed: the one beside that build's session kernel, or the kit's own
 in `lib/gunyah/addon/<BUILD>` (27.3, which has no session kernel; `GUNYAH_ADDON_DIR`). The kit carries no finished boot disk or files extracted from Apple firmware.
 
-With a matching OneOS app and staged runtime, choose **Prepare Gunyah guest**. This runs
+With a matching OneOS app and staged runtime that carries the kit, and an installed iOS image, picking Gunyah starts
+**Prepare Gunyah guest** automatically, and a switch prepares the guest first when it is not ready yet. The app runs
 `oneios-tool build gunyah prepare --runtime /data/local/tmp/oneios/runtime` on the phone. The setup
 uses **the iOS image that is already installed** (`--images DIR`, default `image/` beside the runtime): the guest's
 `os.img`, `systemos.img`, `app.img` and `data.seed` are hard links to its files, so they take no more room and nothing
@@ -443,14 +444,16 @@ and host-tested, not booted on a phone. Use the manual flow below for runtime pa
 
 `oneios-tool build gunyah full --build 24A446` runs the whole of the build below (setup, guest add-on, kernel inputs and
 image set, verified root, native kernel and its native prelink into `out/kernel-native-vm/24A446/kernel.kc`, loaders,
-host pieces, ADT/trust cache, disk and runtime package) in one command. `oneios-tool build gunyah setup` checks the
+for the target build the guest-kit kernel seed when a GPU boot add-on is available, host pieces, ADT/trust cache, disk
+and the runtime package, which then carries `lib/gunyah/loaders`, `lib/gunyah/kernel-seed`, the add-on and the seed
+kernel under `kernel/` so the app's automatic on-phone setup works) in one command. `oneios-tool build gunyah setup` checks the
 build tools, offers to install the missing distribution packages (Arch, Debian/Ubuntu or Termux; Termux has fewer
 packages, so use a proot Ubuntu userland for the full build), fetches the pinned kernel sources and references and
 reports the iOS user-space toolchain. Both are safe to run again; the verified
 image set and fetched sources are reused. `--no-guest` skips the GPU boot add-on and Metal plug-in, `--no-package`
 skips the Android runtime package, `--no-fairplay` and `--no-sapd` omit those optional image pieces and
 `--package-version V` names the package. If the iOS SDK/ld64/stubs are not complete, `full` says so and builds the
-rest without the GPU add-on; `--no-guest` silences that. `--reuse-kernel` keeps an existing native `kernel.kc` (and
+rest without the GPU add-on and without the guest kit; `--no-guest` silences the add-on notice. `--reuse-kernel` keeps an existing native `kernel.kc` (and
 its build record) instead of rebuilding the kernel and prelink; a complete `GUNYAH_HOST_DIR` skips the host build.
 `stage` in the same command (`build gunyah full stage --build 24A446`) pushes the images and disk to the phone after
 building. Nothing is booted or tested on a phone by these commands.

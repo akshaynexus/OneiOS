@@ -4,9 +4,11 @@
 //! That is docs/gunyah.md section 9's manual order, with no step left to remember:
 //!   setup (tools and pinned sources), guest GPU add-on (when the iOS toolchain is complete), kernel inputs and the
 //!   image set (`build image --vm-backend gunyah --no-kernel`), the verified root (policies), the native-EL1 kernel
-//!   with Cris's overlay and its native prelink (kernel.kc), the EFI loaders, the host pieces (crosvm, edk2, host
-//!   modules, hugepage module from the pinned DDK archives without Docker), the ADT/trust cache, the boot disk and
-//!   the Android runtime package. `stage` in the same command pushes the images and disk to the phone after it.
+//!   with Cris's overlay and its native prelink (kernel.kc), the EFI loaders, the native kernel seed for the phone's
+//!   own guest preparation when a GPU boot add-on is available, the host pieces (crosvm, edk2, host modules, hugepage
+//!   module from the pinned DDK archives without Docker), the ADT/trust cache, the boot disk and the Android runtime
+//!   package (with the Gunyah guest setup kit when it was built). `stage` in the same command pushes the images and
+//!   disk to the phone after it.
 //!
 //! Every step keeps its own cache and checks its own inputs; rerunning full reuses the verified image set and the
 //! downloaded sources. Settings: `--no-guest`, `--no-package`, `--no-fairplay`, `--no-sapd`, `--package-version`.
@@ -31,6 +33,7 @@ pub(crate) const STAGES: &[&str] = &[
     "native-kernel",
     "prelink",
     "loaders",
+    "kernel-seed",
     "host",
     "adt",
     "disk",
@@ -468,7 +471,45 @@ fn reusable_kernel(ctx: &Ctx, ios: &IosBuild) -> Result<Option<PathBuf>> {
     Ok(Some(ctx.kernel_kc.clone()))
 }
 
-fn build_package(ctx: &Ctx) -> Result<()> {
+/// Copies the GPU boot add-on and its CDHash list into `out/gunyah/addon/<build>/`, the layout
+/// `build package --with-gunyah` takes as `GUNYAH_ADDON_DIR`. Returns the directory when the pair is there; None
+/// when there is no add-on (the caller then leaves the guest setup kit out of the runtime package).
+fn stage_guest_addon(ctx: &Ctx, ios: &IosBuild) -> Result<Option<PathBuf>> {
+    if !ctx.addon.is_file() {
+        return Ok(None);
+    }
+    let name = ctx.addon.file_name().unwrap_or_default().to_string_lossy();
+    let hashes = ctx.addon.with_file_name(format!("{name}.cdhashes"));
+    if !hashes.is_file() {
+        return Err(format!("the GPU boot add-on needs its CDHash list beside it: {} is missing", hashes.display()));
+    }
+    let dir = ctx.out.join("addon").join(ios.id);
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    super::copy(&ctx.addon, &dir.join("gpuaddon"))?;
+    super::copy(&hashes, &dir.join("gpuaddon.cdhashes"))?;
+    Ok(Some(ctx.out.join("addon")))
+}
+
+/// Builds the native kernel seed the OneOS app uses to prepare the guest on the phone (`build gunyah prepare`).
+/// Needs the loaders already built and a GPU boot add-on for this iOS build; without the add-on the runtime package
+/// stays without the guest kit (the phone cannot make a boot disk without its Metal/compat plug-ins).
+fn build_guest_kit(ctx: &Ctx, ios: &'static IosBuild) -> Result<bool> {
+    if !ctx.out.join("loaders/manifest.json").is_file() {
+        return Err("Gunyah guest kit needs the EFI loaders built first".into());
+    }
+    if stage_guest_addon(ctx, ios)?.is_none() {
+        println!(
+            "full: Gunyah guest kit skipped: no GPU boot add-on at {} (build one with `build guest` or pass --addon)",
+            ctx.addon.display()
+        );
+        return Ok(false);
+    }
+    job::step(&format!("Gunyah guest kit for iOS {} ({})", ios.version, ios.id));
+    seed::build_seeds(ctx, &[ios])?;
+    Ok(true)
+}
+
+fn build_package(ctx: &Ctx, guest_kit: bool) -> Result<()> {
     let exe = std::env::current_exe().map_err(|e| format!("locate oneios-tool: {e}"))?;
     job::step("runtime package");
     let host = std::env::var_os("GUNYAH_HOST_DIR")
@@ -482,6 +523,17 @@ fn build_package(ctx: &Ctx) -> Result<()> {
         .env("PATH", tool_path())
         .env("GUNYAH_HOST_DIR", host)
         .env("JOBS", ctx.jobs.to_string());
+    if guest_kit {
+        // The app's root script checks the kit manifests beside a boot add-on and the release kernel pair it
+        // validates the runtime with before running `prepare`. The native seed kernel is the recorded, distributable
+        // template for this build; its build record and the add-on pair satisfy that check without a hosted kernel.
+        command
+            .env("KERNEL_DIR", ctx.out.join("kernel-seed").join(&ctx.build))
+            .env("ONEIOS_GPUADDON", &ctx.addon)
+            .env("GUNYAH_LOADERS_DIR", ctx.out.join("loaders"))
+            .env("GUNYAH_KERNEL_SEED_DIR", ctx.out.join("kernel-seed"))
+            .env("GUNYAH_ADDON_DIR", ctx.out.join("addon"));
+    }
     let status = command.status().map_err(|e| format!("build package: {e}"))?;
     if !status.success() {
         return Err(format!("build package --with-gunyah failed ({status})"));
@@ -501,7 +553,7 @@ pub(crate) fn run(ctx: &Ctx) -> Result<()> {
     if guest_ready {
         setup::prepare_guest_refs(ctx)?;
     }
-    let (guest_built, _addon_ready) = build_guest(ctx, guest_ready)?;
+    let (guest_built, addon_ready) = build_guest(ctx, guest_ready)?;
     build_image(ctx, ios, guest_built)?;
     kernel_inputs(ctx, ios)?;
     policies::build(ctx)?;
@@ -510,11 +562,22 @@ pub(crate) fn run(ctx: &Ctx) -> Result<()> {
         prelink_native(ctx, ios, &xnu)?;
     }
     firmware::loaders(ctx)?;
+    let guest_kit = if ctx.full.no_package {
+        false
+    } else if addon_ready {
+        build_guest_kit(ctx, ios)?
+    } else {
+        println!(
+            "full: Gunyah guest kit skipped: no GPU boot add-on at {} (build one with `build guest` or pass --addon)",
+            ctx.addon.display()
+        );
+        false
+    };
     build_host(ctx)?;
     execute(ctx, Component::Adt)?;
     firmware::disk(ctx)?;
     if !ctx.full.no_package {
-        build_package(ctx)?;
+        build_package(ctx, guest_kit)?;
     } else {
         println!("full: runtime package skipped (--no-package)");
     }
@@ -535,8 +598,44 @@ mod tests {
         assert!(pos("native-kernel") < pos("prelink"));
         assert!(pos("prelink") < pos("disk"));
         assert!(pos("adt") < pos("disk"));
+        assert!(pos("loaders") < pos("kernel-seed"));
+        assert!(pos("kernel-seed") < pos("package"));
         assert!(pos("host") < pos("package"));
         assert_eq!(*STAGES.last().unwrap(), "package");
+    }
+
+    #[test]
+    fn the_guest_kit_addon_is_copied_under_its_build_or_skipped_without_a_pair() {
+        let root = std::env::temp_dir().join(format!("oneios-full-kit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ios = ios_build("24A446").unwrap();
+        let mut ctx = Ctx {
+            root: root.clone(),
+            out: root.join("out/gunyah"),
+            build: "24A446".into(),
+            seeds: vec![ios],
+            images: root.join("images"),
+            kernel_kc: root.join("kernel.kc"),
+            addon: root.join("kernel.kc.gpuaddon"),
+            serial: None,
+            data_gb: 16,
+            force: false,
+            jobs: 1,
+            local_stage: false,
+            full: super::super::FullOptions::default(),
+        };
+        assert_eq!(stage_guest_addon(&ctx, ios).unwrap(), None);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&ctx.addon, b"NGPUADD2").unwrap();
+        assert!(stage_guest_addon(&ctx, ios).unwrap_err().contains("CDHash list"));
+        fs::write(ctx.addon.with_file_name("kernel.kc.gpuaddon.cdhashes"), "a".repeat(40)).unwrap();
+        let dir = stage_guest_addon(&ctx, ios).unwrap().unwrap();
+        assert_eq!(dir, ctx.out.join("addon"));
+        assert!(dir.join("24A446/gpuaddon").is_file());
+        assert!(dir.join("24A446/gpuaddon.cdhashes").is_file());
+        ctx.addon = root.join("missing");
+        assert_eq!(stage_guest_addon(&ctx, ios).unwrap(), None);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
