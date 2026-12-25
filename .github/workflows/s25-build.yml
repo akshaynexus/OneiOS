@@ -126,19 +126,41 @@ jobs:
       IOS_MIN: '26.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Xcode 26.6, Theos and libraries
+      - name: Xcode and ldid
         run: |
           set -euo pipefail
           sudo xcode-select -s /Applications/Xcode_26.6.app
           xcrun --sdk iphoneos --show-sdk-version
-          brew install --quiet ldid-procursus libarchive openssl@3 pkgconf dpkg make xz coreutils || true
-          command -v ldid && command -v dpkg-deb && command -v pkg-config
-          git clone --quiet --recursive --depth 1 --shallow-submodules https://github.com/theos/theos.git "$THEOS"
-          git -C "$THEOS" log -1 --format='::notice::theos %H'
-          git clone --quiet --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/ldid" \
+            "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_$(uname -m)"
+          chmod +x "$RUNNER_TEMP/bin/ldid"
+          shasum -a 256 "$RUNNER_TEMP/bin/ldid"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Theos
+        timeout-minutes: 10
+        run: git clone --quiet --recursive --depth 1 --shallow-submodules https://github.com/theos/theos.git "$THEOS"
+      - name: The iOS 16.5 SDK with private frameworks
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          git -C "$RUNNER_TEMP/sdks" sparse-checkout set iPhoneOS16.5.sdk
           rm -rf "$THEOS/sdks/iPhoneOS16.5.sdk"
           mkdir -p "$THEOS/sdks"
-          cp -R "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+          mv "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+      - name: Headers
+        run: |
+          set -euo pipefail
+          # The makefiles look for libarchive's headers where Homebrew puts them. iOS has the library itself.
+          inc="$(brew --prefix)/opt/libarchive/include"
+          if [ ! -f "$inc/archive.h" ]; then
+            git clone --quiet --depth 1 --branch v3.7.7 https://github.com/libarchive/libarchive.git "$RUNNER_TEMP/libarchive"
+            sudo mkdir -p "$inc"
+            sudo cp "$RUNNER_TEMP/libarchive/libarchive/archive.h" "$RUNNER_TEMP/libarchive/libarchive/archive_entry.h" "$inc/"
+          fi
+          ls "$(brew --prefix)/opt" | grep -E 'openssl|pkg' || true
+          command -v pkg-config
       - name: Build oneios-ipa
         run: |
           set -euo pipefail
@@ -153,7 +175,7 @@ jobs:
         run: |
           set -euo pipefail
           export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
-          export PATH="$(brew --prefix make)/libexec/gnubin:$PATH"
+          if command -v gmake; then make() { gmake "$@"; }; fi
           src="$RUNNER_TEMP/OneInstaller"
           git init --quiet "$src"
           git -C "$src" fetch --quiet --depth 1 https://github.com/denis0001-dev/OneInstaller.git "$ONEINSTALLER"
@@ -162,10 +184,9 @@ jobs:
           # The rootless half of its own Makefile.
           make -C RootHelper TARGET=iphone:clang:26.5:14.0 DEBUG=0 TROLLSTORE_LITE=1 THEOS_PACKAGE_SCHEME=rootless
           cp RootHelper/.theos/obj/trollstorehelper_lite TrollStoreLite/Resources/trollstorehelper
-          make -C TrollStoreLite package TARGET=iphone:clang:26.5:26.0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
-          ls -la TrollStoreLite/packages
-          dpkg-deb -x TrollStoreLite/packages/*.deb "$RUNNER_TEMP/deb"
-          app=$(find "$RUNNER_TEMP/deb" -type d -name TrollStoreLite.app | head -n 1)
+          make -C TrollStoreLite stage TARGET=iphone:clang:26.5:26.0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          app=$(find TrollStoreLite/.theos/_ -type d -name TrollStoreLite.app | head -n 1)
+          test -n "$app"
           cp -R "$app" "$RUNNER_TEMP/ios/OneInstaller.app"
           for f in TrollStoreLite trollstorehelper; do
             file "$RUNNER_TEMP/ios/OneInstaller.app/$f"
