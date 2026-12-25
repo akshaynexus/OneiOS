@@ -588,6 +588,33 @@ pub const TABLE: &[HostDevice] = &[
         env: &[],
         takeover: false,
     },
+    // Samsung Galaxy A07 4G (SM-A075F/B/M, a07, MediaTek Helio G99 / MT6789, Mali-G57 MC2): docs/a07-4g.md,
+    // profiles/host-galaxy-a07-mt6789.toml. Hosted 2D only (no KGSL, no amdgpu render node, no Metal for Mali in this
+    // tree); the guest frame 360x800 @2x at 60 Hz is the panel's own 720x1600. Mirrors runtime/bridges/hw/host_device.rs.
+    HostDevice {
+        name: "galaxy-a07",
+        label: "Galaxy A07 4G (SM-A075, MT6789)",
+        models: &["SM-A075"],
+        devices: &["a07"],
+        socs: &["MT6789", "MT6789V/CD"],
+        platforms: &["mt6789"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=720x1600@90",
+            "width=360",
+            "height=800",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "ios16-serial=ONEIOS16A07",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &[],
+        takeover: false,
+    },
 ];
 
 /// What was read (an empty string: not there).
@@ -662,6 +689,15 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
+    // A07 4G defaults are confined to the SM-A075 model prefix (the A07 5G is SM-A076) plus the a07 codename, the
+    // MT6789 SoC or the mt6789 platform, as runtime/bridges/hw/host_device.rs.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-a07"
+            && e.models.iter().any(|m| f.model.len() >= m.len() && f.model[..m.len()].eq_ignore_ascii_case(m))
+            && (any_case(e.devices, &f.device) || any_case(e.socs, &f.soc_model) || any_case(e.platforms, &f.platform))
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
     // Do not apply this unverified port to other SM8450 phones or the Exynos S22+.
     if let Some(e) = TABLE.iter().find(|e| {
         e.name == "galaxy-s22-plus"
@@ -690,9 +726,9 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
     let candidates = || {
-        TABLE
-            .iter()
-            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
+        TABLE.iter().filter(|e| {
+            !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos" | "galaxy-a07")
+        })
     };
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));

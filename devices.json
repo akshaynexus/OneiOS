@@ -568,6 +568,29 @@
       ],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "a07"
+      ],
+      "images": [
+        "20F66"
+      ],
+      "label": "Galaxy A07 4G (SM-A075, MT6789)",
+      "models": [
+        "SM-A075"
+      ],
+      "name": "galaxy-a07",
+      "note": "Experimental hosted-only Galaxy A07 4G (SM-A075 / a07, MediaTek Helio G99): iOS 16.5 (20F66), software 2D display only - the Mali-G57 MC2 has no 3D backend in this tree. Nothing has run on an A07: no phone boot, no touch, no return to One UI. A07 5G (SM-A076) is not covered, and the port also needs an unlockable bootloader and root, which the A07's firmware has been reported to remove.",
+      "platforms": [
+        "mt6789"
+      ],
+      "socs": [
+        "MT6789",
+        "MT6789V/CD"
+      ],
+      "takeover": false,
+      "tested": false
     }
   ],
   "images": [

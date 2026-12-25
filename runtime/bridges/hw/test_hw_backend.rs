@@ -188,7 +188,7 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe, galaxy-s24-exynos, pixel-6-pro"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe, galaxy-s24-exynos, pixel-6-pro, galaxy-a07"
     );
     for (model, dev, soc, want) in [
         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
@@ -251,6 +251,13 @@ fn host_device() {
         ("a35-other", "SM-A356E", "a35x", "s5e8835", "s5e8835", "Samsung", "unknown"),
         ("a35-a54", "SM-A546B", "a54x", "s5e8835", "s5e8835", "Samsung", "unknown"),
         ("a35-model-only", "SM-A356B", "", "", "", "Samsung", "unknown"),
+        // The A07 4G (docs/a07-4g.md): SM-A075F + a07 + MT6789V/CD, MediaTek's SoC naming.
+        ("a07", "SM-A075F", "a07", "mt6789", "MT6789V/CD", "MediaTek", "galaxy-a07"),
+        ("a07-m", "SM-A075M", "a07", "mt6789", "MT6789", "MediaTek", "galaxy-a07"),
+        // The A07 5G is another phone on another chip (SM-A076, Dimensity 6300): its model never lands this row, and a
+        // renamed A07 4G with the 5G codename must not either.
+        ("a07-5g", "SM-A076B", "a07x", "mt6835", "MT6835", "MediaTek", "unknown"),
+        ("a07-5g-codename", "SM-A075F", "a07x", "mt6835", "MT6835", "MediaTek", "unknown"),
         ("s22-plus", "SM-S906U1", "g0q", "taro", "SM8450", "QTI", "galaxy-s22-plus"),
         ("s22-plus-exynos", "SM-S906B", "g0s", "s5e9925", "s5e9925", "Samsung", "unknown"),
         ("s22-other-device", "SM-S908U", "b0q", "taro", "SM8450", "QTI", "unknown"),
@@ -280,6 +287,29 @@ fn host_device() {
     assert!(a55.config.contains(&"ram-heap=1"), "its sgpu cannot import a udmabuf");
     assert!(!host_find("galaxy-a56").unwrap().config.iter().any(|c| c.starts_with("ios16-serial")));
     assert!(!a55.config.iter().any(|c| c.starts_with("hw-backend")) && a55.env.is_empty() && !a55.takeover);
+    // The Galaxy A07 4G: the tree's only MediaTek row. Hosted 2D (no KGSL and no amdgpu render node, so no shipped 3D
+    // backend can open a device), the guest frame 360x800 @2x at 60 Hz being the panel's own 720x1600, and no takeover.
+    let a07 = host_find("galaxy-a07").unwrap();
+    assert!(a07.config.contains(&"gpu=2d") && a07.config.contains(&"session-mode=hosted"));
+    assert!(a07.config.contains(&"panel-fallback=720x1600@90"));
+    assert!(a07.config.contains(&"width=360") && a07.config.contains(&"height=800"));
+    assert!(a07.config.contains(&"scale=2") && a07.config.contains(&"hz=60"));
+    assert!(a07.config.contains(&"astc=0") && a07.config.contains(&"return-graceful-ms=4000"));
+    // Its own iOS 16.5 serial, not the A56's default ONEIOS16A56.
+    assert!(a07.config.contains(&"ios16-serial=ONEIOS16A07"));
+    // Vibration is the AIDL HAL on the A07's siblings, with the evdev path kept as the fallback.
+    assert!(a07.config.contains(&"hw-backend-haptics=treble") && a07.config.contains(&"hw-backend-fallback=1"));
+    // Nothing measured on this SoC is claimed: no ram-*, cpu, thermal or clock default borrowed from another phone.
+    assert!(!a07.config.iter().any(|c| c.starts_with("ram-")
+        || c.starts_with("thermal-")
+        || c.starts_with("cpu-")
+        || c.starts_with("clocks-")
+        || c.starts_with("gpu-level")
+        || c.starts_with("gpu-anim-")));
+    assert!(a07.env.is_empty() && !a07.takeover);
+    // The A07 5G and the rest of the Helio G99 family do not inherit it.
+    let p = phone(&tmp, "a07-5g-only", "SM-A076B", "", "", "MT6835", "MediaTek");
+    assert_eq!(detect(&p, &empty).0, "unknown");
     // Xiaomi Mi A3 (laurel_sprout) on 4.14 / LineageOS where ro.soc.model is often empty: matched by model, codename, or platform.
     let p = phone(&tmp, "mia3-nosoc", "", "laurel_sprout", "trinket", "", "");
     assert_eq!(detect(&p, &empty), ("xiaomi-mi-a3", "matched by ro.product.device=laurel_sprout".to_owned()));

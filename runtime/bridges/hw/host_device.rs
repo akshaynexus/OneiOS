@@ -458,7 +458,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // A SoC or platform is a fallback only when the Android phone identity is incomplete.
-static TABLE: [HostDevice; 24] = [
+static TABLE: [HostDevice; 25] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -1293,6 +1293,55 @@ static TABLE: [HostDevice; 24] = [
         env: NONE,
         takeover: false,
     },
+    // Samsung Galaxy A07 4G (SM-A075F/B/M, a07, MediaTek Helio G99 / MT6789, Mali-G57 MC2), docs/a07-4g.md,
+    // profiles/host-galaxy-a07-mt6789.toml. [F] the phone's own firmware identity, read in a device-information dump and a
+    // bootloader-mode readout of two SM-A075F units (see docs/a07-4g.md for both sources): ro.product.model SM-A075F,
+    // ro.product.name a07xx, ro.product.device a07, ro.board.platform mt6789, CPU MT6789V/CD, GPU Mali-G57 MC2 (Valhall,
+    // ARM's kbase driver, no DRM render node), LPDDR4X, 720x1600 PLS LCD at 60/90 Hz, kernel 6.12.x GKI (4 KiB pages).
+    // The first MediaTek phone in this table; everything below is the smallest set of existing options, no tuning borrowed
+    // from another phone.
+    // gpu=2d, not auto: Mali-G57 has no KGSL and no amdgpu/sgpu render node, so neither shipped 3D backend
+    // (Turnip/KGSL for Adreno, radeonsi/amdgpu for Xclipse) has a device to open. There is no Metal backend for Mali in
+    // this tree and this row does not pretend there is one: the session is the software 2D path, and an explicit gpu=3d
+    // is refused by the config layer rather than attempted. [U] until a phone boot.
+    // The guest frame 360x800 @2x at 60 Hz is exactly the panel's 720x1600 pixels, so the display helper scans out 1:1
+    // and the guest's CPU compositor never scales: the only sensible frame for a 2x-tier guest on this panel. 60 Hz
+    // although the panel also runs at 90 Hz: iOS 16.5's vsync tier is 60, as on the A35/A55/A56.
+    // panel-fallback=720x1600@90 is the panel's highest mode as the phones report it [I]: read it back on the phone and
+    // correct it if the DRM connector lists another.
+    // astc=0 and return-graceful-ms=4000 are the same hosted-16.5 choices as the A35/A55/A56 rows (the 0106 logd window).
+    // ios16-serial=ONEIOS16A07: iOS 16.5's About shows this phone's own made-up serial, never the A56's default.
+    // hw-backend-haptics=treble + hw-backend-fallback=1 [I]: the A07's vibration motor is behind the AIDL vibrator HAL on
+    // every Samsung this tree has seen with no sec_vibrator_inputff evdev device (A56/A35); with fallback on, a phone that
+    // does expose the evdev device keeps the evdev path. [U] until a boot.
+    // Not set, deliberately: session-mode is hosted (takeover: false, never tested here), no ram-* default (4 GB is the
+    // smallest host in this tree and the built-in live fit bounds the guest: docs/a07-4g.md records what a session must
+    // show), no cpu/thermal/clock policy (nothing was measured on this SoC), no touch or battery node names (the bridges'
+    // Samsung/Treble probes own those, [U]).
+    HostDevice {
+        name: "galaxy-a07",
+        label: "Galaxy A07 4G (SM-A075, MT6789)",
+        models: &["SM-A075"],
+        devices: &["a07"],
+        socs: &["MT6789", "MT6789V/CD"],
+        platforms: &["mt6789"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=720x1600@90",
+            "width=360",
+            "height=800",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "ios16-serial=ONEIOS16A07",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: NONE,
+        takeover: false,
+    },
 ];
 
 /// The table, in match order (the home device first).
@@ -1438,6 +1487,19 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
+    // A07 4G defaults are confined to the SM-A075 model prefix (exclusive to the A07 4G: the A07 5G is SM-A076, a
+    // different MediaTek chip) and need the a07 codename, the MT6789 SoC or the mt6789 platform to agree, so a ROM that
+    // keeps an empty or renamed identity never lands this row's MediaTek defaults on a phone this tree has not seen.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-a07"
+            && e.models.iter().any(|m| f.model.len() >= m.len() && f.model[..m.len()].eq_ignore_ascii_case(m))
+            && (any_case(e.devices, &f.device)
+                || any_case(e.socs, &f.soc_model)
+                || any_case(e.platforms, &f.platform)
+                || (!f.compatible.is_empty() && e.platforms.iter().any(|n| compatible_has(&f.compatible, n))))
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
     // Do not apply this unverified port to other SM8450 phones or the Exynos S22+.
     if let Some(e) = TABLE.iter().find(|e| {
         e.name == "galaxy-s22-plus"
@@ -1468,9 +1530,9 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
     let candidates = || {
-        TABLE
-            .iter()
-            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
+        TABLE.iter().filter(|e| {
+            !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos" | "galaxy-a07")
+        })
     };
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));

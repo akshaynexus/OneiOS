@@ -1,0 +1,108 @@
+# Host profile for OneiOS on the Samsung Galaxy A07 4G (SM-A075, MediaTek Helio G99 / MT6789, Mali-G57 MC2).
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
+# comes from its row in runtime/bridges/hw/host_device.rs (galaxy-a07, the source of truth: docs/hardware.md 7h).
+#
+# One file for the SM-A075 family: SM-A075F, SM-A075F/DS, SM-A075B, SM-A075B/DS, SM-A075M, SM-A075M/DS. They all match
+# the same row by ro.product.model's prefix "SM-A075" plus the a07 codename or the MT6789 SoC (host-tested:
+# tools/oneios-tool/crates/oneios-phone/src/host.rs, runtime/bridges/hw/test_hw_backend.rs, scripts/port/
+# verify-host.sh and its stand-in tests). The A07 5G (SM-A076, MediaTek Dimensity 6300 / MT6835) is a different phone
+# on a different chip and is NOT covered by this file or by that row.
+#
+# Marks as in docs/s25.md and docs/a07-4g.md: [F] read in a source or on a phone, [I] inferred, [U] unknown until one
+# runs. Nothing here was read on a phone in this session: an A07 4G was not attached, and no session has ever run on
+# this SoC in this tree. The firmware facts are [F] from two independent public reads of retail SM-A075F units (their
+# sources are listed in docs/a07-4g.md); every runtime behaviour is [U].
+
+[host]
+name = "galaxy-a07"
+label = "Galaxy A07 4G (SM-A075, MT6789)"
+models = ["SM-A075"]                 # [F] SM-A075F/B/M and their /DS dual-SIM forms
+devices = ["a07"]                    # [F] the fingerprint samsung/a07xx/a07 and a bootloader-mode readout
+socs = ["MT6789", "MT6789V/CD"]      # [F] MediaTek MT6789V/CD (Helio G99); both spellings of ro.soc.model
+platforms = ["mt6789"]               # [F] ro.board.platform
+takeover = false                     # hosted sessions only: nothing about display ownership was tested
+form = "bar"
+android_os = "Android 15 / One UI 7 at launch; units now report Android 16 (One UI 8.5) and later"  # [F]
+kernel = "6.12.x GKI, 4 KiB pages (abA075FXXU1AYG5, abA075FXXS4BZB6)"  # [F] /proc/version on retail units
+root = "[U] none known. The port needs an unlocked bootloader + KernelSU/Magisk; see 'Root and bootloader' in docs/a07-4g.md"
+
+[cpu]
+# [F] the SoC's CPU identification: 2 x Cortex-A76 (ARMv8.2-A, r4p0) up to 2.2 GHz and 6 x Cortex-A55 (r2p0) up to
+# 2.0 GHz, all Arm implementer 0x41. A normal big.LITTLE, so the bridges' topology rule makes the A76s P and the A55s E
+# without a per-device class mask. MediaTek puts all eight cores on one DSU; Linux still exposes two cpufreq policies.
+# [F] no hardware Pointer Authentication: A76/A55 are ARMv8.2-A cores and implement no ARMv8.3 PAC, so the guest must be
+# the arm64 (not arm64e) build - iOS 16.5 (20F66) - which is why the manifest offers only that image here. The exact
+# /proc/cpuinfo Features line on a retail unit is [U]; on an ARMv8.2 core without PAC the bridges' non-pac-emu=auto
+# turns the software emulation on by itself.
+topology = "a76-2 + a55-6"
+nvcpu_default = 8
+isa = "armv8.2"
+pac = false                          # [F] architecture; [U] the unit's cpuinfo line
+lse = true                           # [I] ARMv8.1 atomics are present in A76/A55
+rcpc = false                         # [I] ARMv8.3 feature, absent on this class of core
+
+[memory]
+# [F] 4 GB LPDDR4X-2133 in the base unit (the configuration the device databases read); retail listings also sell
+#      6 GB / 128 GB and 8 GB / 256 GB. MemTotal on a retail 4 GB unit is [U] (expect about 3.5-3.7 GiB).
+#      This is the smallest host RAM in the tree. iOS's RAM is never swapped (docs/booter.md) and the built-in live fit
+#      (ram-fit, on by default) bounds the guest to what fits; no ram-* default is set for this phone because none was
+#      measured. A first session must log its fit line before anyone adds one.
+mem_total_gb = 4
+usable_gb = 3.5                      # [I]
+swap_gb = 0                          # [U] no zram/swap default is claimed
+storage = "UFS 2.2, 64/128/256 GB, dedicated microSDXC"  # [F]
+
+[gpu]
+# [F] ARM Mali-G57 MC2 (Valhall, 2 cores, up to 1.0-1.1 GHz) behind ARM's proprietary kbase kernel driver, userspace
+#      blob version "3.2 v1.r54p1-09bet0.ffb9e377f5d7c95fe2471f3c463d2515".
+# [I] the node is /dev/mali0 and there is no KGSL (/dev/kgsl-3d0), no DRM render node carrying a Vulkan driver, and no
+#      amdgpu/sgpu: confirm the exact nodes on the phone before trusting either. Neither 3D backend this tree ships can
+#      run on Mali - the Adreno/Turnip path needs KGSL and the Xclipse path needs the amdgpu UAPI - and there is no
+#      Metal implementation for Mali. The guest therefore uses the software 2D frame path, gpu=2d, and this profile does
+#      not claim acceleration. Panfrost/panthor (Mesa's open Mali drivers) do exist upstream for Valhall, but neither is
+#      in this tree and neither is a Metal backend; docs/a07-4g.md "The blocker: graphics" records what a future
+#      contributor would have to build.
+chip_name = "Mali-G57 MC2 (Valhall)"
+kgsl_device = "none"
+dri_device = "[U] none expected (ARM kbase, /dev/mali0)"
+udmabuf = "[U] (kernel/GKI CONFIG_UDMABUF; not needed by the 2D path)"
+backend = "2d"
+
+[panel]
+# [F] 6.7 in PLS LCD, 720x1600, 20:9, 60/90 Hz adaptive, ~450 nits rated, no HDR. The panel's DRM modes and its exact
+#      driver name are [U]; panel-fallback=720x1600@90 is the highest mode the phone is advertised with.
+# The guest frame is 360x800 points at @2x = 720x1600 pixels, the panel's own resolution, so the display helper scans
+# out 1:1 with no scaling ([I] - the session must show the panel driven at its native mode).
+native_resolution = "720x1600"
+refresh_hz = 90
+fallback = "720x1600@90"
+modes_hz = "90/60"
+guest_frame = "360x800 @2x, 60 Hz"
+backlight = "[U] (MediaTek lcd-backlight; path and max not read)"
+
+[input]
+# [F] touchscreen controller chipone-tddi (ChipOne TDDI), the name this device's firmware reports.
+# [U] the evdev node name, the axes, the side keys' device names and whether a force-feedback device exists.
+touch = "chipone-tddi"
+side_keys = "[U] (never grab)"
+vibrator = "[U] (the row defaults to the AIDL vibrator HAL with the evdev search as fallback)"
+
+[sensors]
+# [F] accelerometer mc34x9_acc (Memsic MC34x9), ambient light + proximity stk6a7x_als / stk6a7x_ps (Sensortek),
+#     fingerprint silead_fp_spi (side-mounted). [F] no gyroscope, magnetometer or barometer is listed for this phone,
+#     so iOS gets rotation and step-free motion only: no compass, no barometer, no gyro-based features.
+accelerometer = "mc34x9_acc"
+light_proximity = "stk6a7x_als / stk6a7x_ps"
+missing = "no gyroscope, magnetometer or barometer"
+
+[peripherals]
+# [F] the codec/amp and the connectivity combo this firmware names; every bridge behaviour is [U] until a session.
+audio = "[F] codec mt6789mt6366, speaker amp aw87xxx_pa; [U] route"
+wifi_bt = "[F] MediaTek CONSYSM_MT6789 combo, Wi-Fi 5 + BT 5.3; [U] HAL and bridge"
+charger = "[F] PMIC charger, 25 W wired, 5000 mAh; [U] reporting"
+camera = "[F] 50 MP main (ISOCELL S5KJN1) + 2 MP depth, 8 MP front; [U] whether the Treble camera bridge works"
+cellular = "[F] LTE only (no 5G); [U] modem path, not offered by this profile"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1
