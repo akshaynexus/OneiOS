@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Put rebuilt xnuhost and ikernel into the official runtime package. Every other file stays byte for byte.
+"""Put rebuilt xnuhost, ikernel and oneios-tool into the official runtime package. Every other file stays byte for byte.
 
   s25-package.py OFFICIAL.tar.zst NEW_DIR VERSION COMMIT OUT.tar.zst
 """
 import hashlib, io, json, re, subprocess, sys, tarfile
 
 OFFICIAL = "d5797992c9aa7a29d539399d9c077cb360b8f2e81b4ff7c1af5313caa30431b6"  # v0.1.114
-SWAP = ("bin/xnuhost", "bin/ikernel")
+SWAP = ("bin/xnuhost", "bin/ikernel", "bin/oneios-tool")
 
 
 def unpack(path):
