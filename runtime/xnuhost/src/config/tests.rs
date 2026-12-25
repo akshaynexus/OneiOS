@@ -1601,6 +1601,48 @@ fn a35_host_profile_allows_only_hosted_2d() {
     fs::remove_dir_all(dir).ok();
 }
 
+/// The Galaxy A07 4G (docs/a07-4g.md): the first MediaTek row. Its own identity selects it, its session is hosted 2D
+/// at the panel's own 720x1600, iOS 16.5 shows this phone's serial, and gpu=3d is refused rather than attempted
+/// (Mali-G57 has no KGSL and no amdgpu render node to open).
+#[test]
+fn a07_host_profile_is_hosted_2d_on_its_own_panel() {
+    let dir = testdir("a07-hosted");
+    let image = image_set(&dir, "image");
+    let meminfo = dir.join("meminfo");
+    // A 4 GB unit: the smallest host in the table.
+    write(&meminfo, "MemTotal: 3760000 kB\nMemAvailable: 2400000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.display().to_string(), root: dir.display().to_string() };
+    let props = dir.join("a07.props");
+    write(
+        &props,
+        "[ro.product.model]: [SM-A075F]\n[ro.product.device]: [a07]\n[ro.board.platform]: [mt6789]\n\
+         [ro.soc.model]: [MT6789V/CD]\n[ro.soc.manufacturer]: [MediaTek]\n",
+    );
+    let props = props.to_str().unwrap().to_owned();
+    let c = rig.finish(Some(&props), None, None).unwrap();
+    assert_eq!(c.host, Some(Host(onebridges::hw::host_find("galaxy-a07").unwrap())));
+    assert_eq!(c.session_mode, SessionMode::Hosted);
+    assert_eq!(c.gpu, Gpu::TwoD);
+    assert!(c.width == 360 && c.height == 800 && c.scale == 2 && c.hz == 60);
+    assert_eq!(c.panel_fallback.map(|p| (p.width, p.height, p.hz)), Some((720, 1600, 90)));
+    assert_eq!(c.ios16_serial, "ONEIOS16A07");
+    assert!(c.return_graceful_ms == 4000 && !c.astc);
+    // The row's GPU has nothing to open, so 3D is refused by name instead of failing at the start, and gpu=auto - which
+    // is what any image set or switch default would say - stays on the 2D path the row documents.
+    assert!(rig.finish(Some(&props), None, Some("gpu=3d")).is_err());
+    assert_eq!(rig.finish(Some(&props), None, Some("gpu=auto")).unwrap().gpu, Gpu::TwoD);
+    // The A07 5G (SM-A076B, Dimensity 6300) is a different phone on a different chip: it never lands this row.
+    let fiveg = dir.join("a076.props");
+    write(
+        &fiveg,
+        "[ro.product.model]: [SM-A076B]\n[ro.product.device]: [a07x]\n[ro.board.platform]: [mt6835]\n\
+         [ro.soc.model]: [MT6835]\n[ro.soc.manufacturer]: [MediaTek]\n",
+    );
+    let fiveg = fiveg.to_str().unwrap().to_owned();
+    assert!(rig.finish(Some(&fiveg), None, None).map(|c| c.host).unwrap_or(None) != c.host);
+    fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn a55_serial_follows_host_image_and_cli_precedence() {
     let dir = testdir("a55-serial");

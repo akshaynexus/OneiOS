@@ -2272,9 +2272,20 @@ impl Config {
         if self.require_metal && self.gpu == Gpu::TwoD {
             return Err(ConfigError::new("automatic profiles require hardware Metal, remove gpu=2d"));
         }
+        // The two rows whose GPU has no backend in this tree at all: the A35's Mali-G68 and the A07 4G's Mali-G57 sit
+        // behind ARM's own kernel driver, with no KGSL and no amdgpu render node, so gpu=3d has no device to open. Say
+        // so at the start instead of failing later, and keep the session on the 2D path the rows document.
         if self.host.is_some_and(|host| host.0.name == "galaxy-a35") {
             if self.gpu == Gpu::ThreeD {
                 return Err(ConfigError::new("the experimental Galaxy A35 profile supports only 2D graphics"));
+            }
+            self.gpu = Gpu::TwoD;
+        }
+        if self.host.is_some_and(|host| host.0.name == "galaxy-a07") {
+            if self.gpu == Gpu::ThreeD {
+                return Err(ConfigError::new(
+                    "the experimental Galaxy A07 4G profile supports only 2D graphics (Mali-G57 has no 3D backend)",
+                ));
             }
             self.gpu = Gpu::TwoD;
         }
