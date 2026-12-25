@@ -116,18 +116,20 @@ jobs:
           retention-days: 1
 
   ios-parts:
-    runs-on: xcode-27
+    # GitHub gave this fork no xcode-27 machine. Everything here targets iOS 26, so the iOS 26.5 SDK will do.
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       # The commit that upstream's userland/OneInstaller names (2.1.3).
       ONEINSTALLER: 1bf2ea14a98905c7c20e1d1fe9bb5f2ed19a8303
       THEOS: ${{ github.workspace }}/../theos
+      IOS_MIN: '26.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Xcode 27.2, Theos and libraries
+      - name: Xcode 26.6, Theos and libraries
         run: |
           set -euo pipefail
-          sudo xcode-select -s /Applications/Xcode_27.2.app
+          sudo xcode-select -s /Applications/Xcode_26.6.app
           xcrun --sdk iphoneos --show-sdk-version
           brew install --quiet ldid-procursus libarchive openssl@3 pkgconf dpkg make xz coreutils || true
           command -v ldid && command -v dpkg-deb && command -v pkg-config
@@ -158,9 +160,9 @@ jobs:
           git -C "$src" checkout --quiet FETCH_HEAD
           cd "$src"
           # The rootless half of its own Makefile.
-          make -C RootHelper DEBUG=0 TROLLSTORE_LITE=1 THEOS_PACKAGE_SCHEME=rootless
+          make -C RootHelper TARGET=iphone:clang:26.5:14.0 DEBUG=0 TROLLSTORE_LITE=1 THEOS_PACKAGE_SCHEME=rootless
           cp RootHelper/.theos/obj/trollstorehelper_lite TrollStoreLite/Resources/trollstorehelper
-          make -C TrollStoreLite package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          make -C TrollStoreLite package TARGET=iphone:clang:26.5:26.0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           ls -la TrollStoreLite/packages
           dpkg-deb -x TrollStoreLite/packages/*.deb "$RUNNER_TEMP/deb"
           app=$(find "$RUNNER_TEMP/deb" -type d -name TrollStoreLite.app | head -n 1)
