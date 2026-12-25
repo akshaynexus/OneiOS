@@ -1443,14 +1443,10 @@ fn extract_compressed_tar(
     preserve_user_dpkg: bool,
     progress: Option<&job::Progress>,
 ) -> Result<ExtractReport, String> {
-    // Decompress to a temp file first (avoids broken-pipe on the decompressor's stdout
-    // when the tar reader returns early); then extract from the file.
-    let tmp = tmp_sibling(archive);
-    let out = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
     let mut child = Command::new(decompressor)
         .args(args)
         .arg(archive)
-        .stdout(Stdio::from(out))
+        .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to spawn {decompressor}: {e}"))?;
     let mut stdout = child.stdout.take().ok_or_else(|| format!("{decompressor} missing stdout"))?;
@@ -1468,15 +1464,10 @@ fn extract_compressed_tar(
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| format!("wait {decompressor}: {e}"))?;
-    result?;
+    let report = result?;
     if !status.success() {
-        let _ = fs::remove_file(&tmp);
         return Err(format!("{decompressor} failed on {} with {status}", archive.display()));
     }
-    let f = File::open(&tmp).map_err(|e| format!("open {}: {e}", tmp.display()))?;
-    let mut br = BufReader::new(f);
-    let report = extract_tar_reader(&mut br, dest, preserve_user_dpkg, progress).map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(&tmp);
     Ok(report)
 }
 
@@ -1740,6 +1731,23 @@ mod tests {
     fn finish_tar(mut out: Vec<u8>) -> Vec<u8> {
         out.resize(out.len() + 1024, 0);
         out
+    }
+
+    #[test]
+    fn a_compressed_archive_is_read_through_a_pipe() {
+        let work = std::env::temp_dir().join(format!("oneios-jb-pipe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(work.join("src/usr")).unwrap();
+        fs::write(work.join("src/usr/file"), vec![7u8; 300_000]).unwrap();
+        let archive = work.join("a.tar.gz");
+        pack_tar_gz(&work.join("src"), &archive).unwrap();
+        let dest = work.join("dest");
+        fs::create_dir(&dest).unwrap();
+        extract_compressed_tar(&archive, "gzip", &["-dc"], &dest, false, None).unwrap();
+        assert_eq!(fs::read(dest.join("usr/file")).unwrap(), vec![7u8; 300_000]);
+        fs::write(&archive, b"not an archive").unwrap();
+        assert!(extract_compressed_tar(&archive, "gzip", &["-dc"], &dest, false, None).is_err());
+        fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]
