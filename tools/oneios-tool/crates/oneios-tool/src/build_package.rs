@@ -151,7 +151,7 @@ struct Ndk {
     bin: PathBuf,
 }
 
-fn ndk() -> Result<Ndk> {
+fn ndk(repo_root: &Path) -> Result<Ndk> {
     let home = path_setting("HOME");
     let sdk_default = home
         .as_ref()
@@ -172,6 +172,13 @@ fn ndk() -> Result<Ndk> {
             root.display(),
             found.as_deref().unwrap_or("none")
         ));
+    }
+    if !(cfg!(target_arch = "x86_64") && (cfg!(target_os = "linux") || cfg!(target_os = "macos"))) {
+        // An arm64 host (a phone Linux userland included) has the NDK only as an x86-64 toolchain: use the host's
+        // Clang and LLVM tools with the NDK sysroot through the same shim directory layout.
+        let (shim_root, shim_bin) =
+            crate::build_runtime::arm64_ndk_shim(repo_root, &root).map_err(|error| Failure::new(error.to_string()))?;
+        return Ok(Ndk { root: shim_root, bin: shim_bin });
     }
     let prebuilt = root.join("toolchains/llvm/prebuilt");
     let mut bins: Vec<PathBuf> = fs::read_dir(&prebuilt)
@@ -277,7 +284,7 @@ fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, with_ikernel: boo
             return fail("--with-ikernel requires the runtime builder");
         }
         println!("package: no runtime builder yet: placeholder xnuhost");
-        let ndk = ndk()?;
+        let ndk = ndk(root)?;
         fs::create_dir_all(stage.join("bin"))?;
         let api = setting("ANDROID_API").unwrap_or_else(|| OsString::from("35"));
         let clang = ndk.bin.join(format!("aarch64-linux-android{}-clang", api.to_string_lossy()));
@@ -1220,7 +1227,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     };
     require_program("zstd")?;
     require_program("git")?;
-    let ndk = ndk()?;
+    let ndk = ndk(root)?;
     let root = std::path::absolute(root)?;
     let out = path_setting("OUT_DIR").unwrap_or_else(|| root.join("out/release"));
     fs::create_dir_all(&out)?;
@@ -1330,7 +1337,7 @@ fn standalone_phone_tool(root: &Path, version: &str, stage: &Path) -> Result<()>
     if !valid_version(version) {
         return Err(Failure { message: format!("invalid version '{version}'"), code: 2 });
     }
-    let ndk = ndk()?;
+    let ndk = ndk(root)?;
     fs::create_dir_all(stage.join("bin"))?;
     phone_tool(root, stage, version, &ndk, jobs())?;
     if !binary_kind(&stage.join("bin/oneios-tool"))? {

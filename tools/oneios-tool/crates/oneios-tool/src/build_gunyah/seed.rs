@@ -107,7 +107,7 @@ pub(crate) fn verify(dir: &Path, ios: &IosBuild) -> Result<Vec<String>> {
 
 /// The pairing list for a native kernel: it has no OneiOSHostedDisk (xnuhost's disk driver), whose method stood in for
 /// two leaves that return kIOReturnUnsupported. OSObject::Dispatch has the same body (Cris's 0003, for 24A446).
-fn native_pairs(text: &str) -> String {
+pub(crate) fn native_pairs(text: &str) -> String {
     text.replace("\"__ZN16OneiOSHostedDisk12doEjectMediaEv\"", "\"__ZN8OSObject8DispatchE5IORPC\"")
 }
 
@@ -136,10 +136,12 @@ fn build_one(ctx: &Ctx, ios: &IosBuild) -> Result<()> {
     fs::write(&anchor, policies::anchor_c(&policies::template_anchor())).map_err(|e| e.to_string())?;
     let target = work.join("native");
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bash = super::worker_tool("bash").unwrap_or_else(|| std::path::PathBuf::from("bash"));
     crate::build_ikernel::logged(
-        Command::new("bash")
+        Command::new(&bash)
             .arg(ctx.root.join("kernel/build-native-vm.sh"))
             .current_dir(&ctx.root)
+            .env("PATH", super::tool_path())
             .env("KERNEL_OUT", &target)
             .env("KERNEL_DEFCONFIG", "oneios_defconfig")
             .env("ONEIOS_OS_PROFILE", ios.os_profile)

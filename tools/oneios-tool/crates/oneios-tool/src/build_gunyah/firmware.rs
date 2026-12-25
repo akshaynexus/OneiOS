@@ -5,7 +5,9 @@
 //! Apache-2.0). edk2's own `build` and UniXNU's package/build.sh do the work; this module puts their sources at the
 //! pins, applies runtime/gunyah/patches/{edk2,darwinboot} and checks the outputs.
 
-use super::{checked, copy, fetch, git, git_head, need, patch_files, pin, Ctx, IosBuild, Result, EDK2_SUBMODULE};
+use super::{
+    checked, copy, fetch, git, git_head, need, patch_files, pin, worker_tool, Ctx, IosBuild, Result, EDK2_SUBMODULE,
+};
 use oneios_common::job;
 use serde_json::{json, Value};
 use std::fs;
@@ -98,17 +100,27 @@ pub(crate) fn edk2(ctx: &Ctx) -> Result<()> {
     }
     job::step("edk2 GunyahKernel (RELEASE)");
     let workspace = src.join("build");
+    // x86_64 needs the aarch64 cross compiler; an arm64 Linux host (a phone userland included) has a native gcc.
+    let prefix = if worker_tool("aarch64-linux-gnu-gcc").is_some() {
+        "aarch64-linux-gnu-"
+    } else if cfg!(target_arch = "aarch64") && worker_tool("gcc").is_some() {
+        ""
+    } else {
+        return Err("edk2 needs aarch64-linux-gnu-gcc, or gcc on an arm64 host".into());
+    };
+    let bash = worker_tool("bash").unwrap_or_else(|| PathBuf::from("bash"));
     crate::build_ikernel::logged(
-        Command::new("bash")
+        Command::new(&bash)
             .arg("-ec")
             .arg(EDK2_BUILD)
             .current_dir(&src)
+            .env("PATH", super::tool_path())
             .env("EDK2_DIR", &edk2)
             .env("EDK2_TARGET", "RELEASE")
             .env("EDK_TOOLS_PATH", edk2.join("BaseTools"))
             .env("PACKAGES_PATH", format!("{}:{}", edk2.display(), src.display()))
             .env("WORKSPACE", &workspace)
-            .env("GCC_AARCH64_PREFIX", "aarch64-linux-gnu-")
+            .env("GCC_AARCH64_PREFIX", prefix)
             .env("JOBS", ctx.jobs.to_string()),
         &ctx.log("edk2"),
         "edk2 build",

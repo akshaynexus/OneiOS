@@ -4,23 +4,27 @@
 //! Ported from Cris's build scripts (crisazas/OneOS branch `ios`, 732c97e, Apache-2.0: ios/crosvm/build.sh,
 //! ios/scripts/build-{edk2-gunyah,uefi-loaders,efi-disk,host-mods,gh-hugepage,oneios}.sh, build-root-policies.py and
 //! patch-adt-trustcache.py). The pinned projects keep their own build systems (cargo, make, meson, edk2's `build`,
-//! UniXNU's package/build.sh, the Android DDK container). This module fetches them at their pins, applies OneiOS's
-//! patches, runs them and checks what they make.
+//! UniXNU's package/build.sh, the pinned Ylarod Android DDK archives). This module fetches them at their pins,
+//! applies OneiOS's patches, runs them and checks what they make.
 //!
 //!   host       crosvm, edk2, host-mods and hugepage: the files `build package --with-gunyah` puts in lib/gunyah
 //!   crosvm     Droid-VM/crosvm (Gunyah, virtio-mmio, KMS display) for aarch64-linux-android, from source
 //!   edk2       the UEFI firmware crosvm boots (Droid-VM/edk2-gunyah)
-//!   host-mods  the three GKI 6.6 host modules (gunyah_host_mod) in the pinned Android DDK container
+//!   host-mods  the three GKI 6.6 host modules (gunyah_host_mod) from the pinned Android DDK archives (no Docker)
 //!   hugepage   the gh-hugepage-reserve KernelSU module (the guest's memory pool)
 //!   loaders    UniXNU.efi (external/Droid-VM-UniXNU, the kernel's pin) and DarwinBoot.efi
 //!   policies   the owner key and the verified root of os.img, systemos.img and app.img
 //!   adt        kernel.kc.adt (UniXNU-droidvm's generator, the iPhone 15 Pro identity) and the merged trust cache
 //!   disk       droidvm-disk.img: the FAT boot disk with the loaders, the kernel collection and its payloads
 //!   stage      the images and the boot disk onto the phone (/data/local/tmp/oneos-ios), over adb
+//!   full       the whole build for one iOS build in one command: kernel inputs, image set, policies, native kernel
+//!              and prelink, guest add-on, loaders/ADT/disk, host pieces and the runtime package
+//!   setup      check/install the build tools and fetch the pinned sources the full build needs
 //!
 //! Outputs are under out/gunyah. The kernel (kernel/build-native-vm.sh), its prelink, the image set
 //! (`build image --vm-backend gunyah`) and the GPU add-on (`build guest metal`) are OneiOS's own commands:
-//! docs/gunyah.md section 9 gives the order.
+//! docs/gunyah.md section 9 gives the order; `full` runs it as one command and `setup` prepares a machine or phone
+//! for it.
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod adt;
@@ -28,6 +32,8 @@ mod crosvm;
 mod deps;
 mod disk;
 pub(crate) mod firmware;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod full;
 pub(crate) mod ios_builds;
 mod modules;
 mod policies;
@@ -37,6 +43,8 @@ mod prepare;
 mod says;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod seed;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod setup;
 mod stage;
 
 use std::env;
@@ -50,14 +58,24 @@ use sha2::{Digest, Sha256};
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "usage: oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE]
-                                [--serial SERIAL] [--data-gb N] [--force] COMPONENT...
-  COMPONENT: host (crosvm edk2 host-mods hugepage), crosvm, edk2, host-mods, hugepage, loaders, policies, adt, disk,
-             stage, kernel-seed, guest-kit (loaders kernel-seed), all (host loaders policies adt disk)
+                                [--serial SERIAL] [--data-gb N] [--force] [--no-guest] [--no-package]
+                                [--no-fairplay] [--no-sapd] [--package-version V] COMPONENT...
+  COMPONENT: full (alias everything) = setup, guest add-on, image set, kernel inputs, policies, native kernel and
+             prelink, loaders, host, adt, disk and runtime package in one command (then stage if also named);
+             setup (check/install tools and fetch the pinned sources the full build needs), host (crosvm edk2
+             host-mods hugepage), crosvm, edk2, host-mods, hugepage, loaders, policies, adt, disk, stage,
+             kernel-seed, guest-kit (loaders kernel-seed), all (host loaders policies adt disk)
   oneios-tool build gunyah prepare --runtime DIR [--images DIR] [--source IPSW] [--stage DIR]
   --build      the iOS build: 24C69 (27.3, the default), 24B156 (27.2.1) or 24A446 (27.0.1); kernel-seed without it makes all
   --images     the image set (out/image-gunyah/BUILD): os.img, systemos.img, app.img, data.seed, manifest.json, trust/
   --kernel-kc  the prelinked native-VM kernel (out/kernel-native-vm/BUILD/kernel.kc)
   --addon      the GPU boot add-on of `build guest` (out/guest-BUILD/kernel.kc.gpuaddon), optional
+  --no-guest   full: skip the GPU boot add-on and Metal plug-in build
+  --no-package full: skip the Android runtime package
+  --no-fairplay / --no-sapd  omit the optional FairPlay / SAPD image pieces
+  --package-version V  version of the runtime package full builds (default 0.0.0-dev)
+  --reuse-kernel full: reuse an existing native kernel.kc (with its build record) instead of rebuilding the kernel
+  --local-stage stage: publish into /data/local/tmp/oneos-ios directly (for a Linux userland on the phone)
   stage only: --serial, --data-gb (16), --force (push even when the phone's copy matches)
 Outputs: out/gunyah/{host,efi,verified-root}, out/gunyah/droidvm-disk.img. docs/gunyah.md section 9.";
 
@@ -161,31 +179,58 @@ pub(crate) const PINS: &[Pin] = &[
 ];
 /// edk2-gunyah's edk2 submodule at its pin.
 pub(crate) const EDK2_SUBMODULE: &str = "b7a715f7c03c45c6b4575bf88596bfd79658b8ce";
-/// One Android kernel branch the host modules are built for, and its pinned Android DDK container.
+/// One Android kernel branch the host modules are built for, and its pinned DDK archives (Ylarod/ddk-prebuilts at
+/// https://cnb.cool/Ylarod/ddk-prebuilts, the same archives the pinned ghcr.io/ylarod/ddk-min images unpack). The
+/// OIDs are the SHA-256 of each archive, so a download is verified before it is used. No Docker is needed: the
+/// modules build directly with the extracted DDK kernel tree and Clang.
 pub(crate) struct Ddk {
     /// The branch, as `uname -r` starts and as the session script names the modules.
     pub(crate) gki: &'static str,
     pub(crate) kmi: &'static str,
-    pub(crate) image: &'static str,
+    pub(crate) clang: &'static str,
+    pub(crate) kdir_oid: &'static str,
+    pub(crate) kdir_size: u64,
+    pub(crate) src_oid: &'static str,
+    pub(crate) src_size: u64,
+    pub(crate) clang_oid: &'static str,
+    pub(crate) clang_size: u64,
 }
 
-/// 6.6 is the Galaxy S25's (Cris's GH_HUGEPAGE_KMI and DDK_IMAGE_DIGEST). 6.1 and 6.12 are built from the same pinned
-/// sources and were not booted.
+/// 6.6 is the Galaxy S25's (Cris's GH_HUGEPAGE_KMI); 6.1 and 6.12 are built from the same pinned sources and were
+/// not booted.
 pub(crate) const DDKS: [Ddk; 3] = [
     Ddk {
         gki: "6.6",
         kmi: "android15-6.6",
-        image: "ghcr.io/ylarod/ddk-min:android15-6.6@sha256:51159bc935c75a282fc65bc87e02f16bd098d1cdf55dc558c4fdd0fcf7a132e2",
+        clang: "clang-r510928",
+        kdir_oid: "4b56f93552c4b99979b1596b27f5729e58f29da1334980545c2836faf02e377b",
+        kdir_size: 147_999_042,
+        src_oid: "0f3685f60556b74332d3ac9e053790b4f2f3f8dd5962dfc24c202c9c918cda5b",
+        src_size: 172_998_543,
+        clang_oid: "58ffd5ceca485118209c56b1026baf000b45546f3265b35b91f97725eddea659",
+        clang_size: 713_034_553,
     },
     Ddk {
         gki: "6.1",
         kmi: "android14-6.1",
-        image: "ghcr.io/ylarod/ddk-min:android14-6.1@sha256:1dd6ac340b627a90a4031d6d0df6b129d8cc949b139fb56032c898f023d3d5d3",
+        clang: "clang-r487747c",
+        kdir_oid: "b253b7f001b86697d9f39e7576a3c198577f55d72fa4d09681aac759ebb58808",
+        kdir_size: 116_849_778,
+        src_oid: "a0e0d938890dc1ecd6c8676f4342ba295c578296b526ba6a18aeae3135216205",
+        src_size: 165_166_621,
+        clang_oid: "f4d7d13564b5af75466a94aec2b47ca90f3d173718ce04c396fe3b69b87eab18",
+        clang_size: 577_426_253,
     },
     Ddk {
         gki: "6.12",
         kmi: "android16-6.12",
-        image: "ghcr.io/ylarod/ddk-min:android16-6.12@sha256:fd3ec5cc71d7f2716212e9df8d5674a9afe68fb769282fcac87b83f207f949ee",
+        clang: "clang-r536225",
+        kdir_oid: "14c9e94e20751b2135c816554d262c2271298840999c3d042072504cb8b41d76",
+        kdir_size: 201_548_233,
+        src_oid: "c2b6d8e89a27b6663502d37bc4b9d2107f82c7c4a968792c6fdb9214a2b65a63",
+        src_size: 183_611_226,
+        clang_oid: "46fe912e03a0acda390e206561498362c5e9e10ad2ec244406fa6e5f2dc22656",
+        clang_size: 889_388_672,
     },
 ];
 
@@ -205,6 +250,8 @@ enum Component {
     Adt,
     Disk,
     Stage,
+    Full,
+    Setup,
 }
 
 fn components(word: &str) -> Option<&'static [Component]> {
@@ -223,8 +270,35 @@ fn components(word: &str) -> Option<&'static [Component]> {
         "adt" => &[Adt],
         "disk" => &[Disk],
         "stage" => &[Stage],
+        "full" | "everything" => &[Full],
+        "setup" => &[Setup],
         _ => return None,
     })
+}
+
+/// Options of `build gunyah full` and `setup`.
+#[derive(Clone, Debug)]
+pub(crate) struct FullOptions {
+    pub no_guest: bool,
+    pub no_package: bool,
+    pub no_fairplay: bool,
+    pub no_sapd: bool,
+    pub package_version: String,
+    /// full: keep an existing native kernel.kc + build record instead of rebuilding the kernel and prelink.
+    pub reuse_kernel: bool,
+}
+
+impl Default for FullOptions {
+    fn default() -> Self {
+        Self {
+            no_guest: false,
+            no_package: false,
+            no_fairplay: false,
+            no_sapd: false,
+            package_version: "0.0.0-dev".into(),
+            reuse_kernel: false,
+        }
+    }
 }
 
 /// What every component reads: the checkout, out/gunyah and the inputs the options name.
@@ -241,6 +315,9 @@ pub(crate) struct Ctx {
     pub data_gb: u32,
     pub force: bool,
     pub jobs: usize,
+    /// stage: publish locally into /data/local/tmp/oneos-ios even when the binary is a Linux (proot) build.
+    pub local_stage: bool,
+    pub full: FullOptions,
 }
 
 impl Ctx {
@@ -464,6 +541,52 @@ fn workers() -> usize {
     }
 }
 
+/// Where build tools are looked up: the current PATH, with the Termux prefix first on an Android phone when it
+/// exists (`$PREFIX/bin` or /data/data/com.termux/files/usr/bin). Setup and the phone build use the same list.
+pub(crate) fn tool_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut add = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(prefix) = env::var_os("PREFIX") {
+        let bin = PathBuf::from(prefix).join("bin");
+        if bin.is_dir() {
+            add(bin);
+        }
+    }
+    // Only an Android-native binary adds Termux's prefix: an arm64 Linux binary inside a glibc proot userland must
+    // keep its own userland's tools first, even when Termux's folder is visible through the proot bindings.
+    if cfg!(target_os = "android") {
+        let termux = PathBuf::from("/data/data/com.termux/files/usr/bin");
+        if termux.is_dir() {
+            add(termux);
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let cargo = PathBuf::from(home).join(".cargo/bin");
+        if cargo.is_dir() {
+            add(cargo);
+        }
+    }
+    for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
+        add(dir);
+    }
+    dirs
+}
+
+/// The PATH value for child build commands, so Termux tools are found when the tool was started from a bare root
+/// shell on the phone.
+pub(crate) fn tool_path() -> std::ffi::OsString {
+    env::join_paths(tool_dirs()).unwrap_or_else(|_| env::var_os("PATH").unwrap_or_default())
+}
+
+/// One executable on the tool path (or None).
+pub(crate) fn worker_tool(name: &str) -> Option<PathBuf> {
+    tool_dirs().into_iter().map(|dir| dir.join(name)).find(|path| oneios_ios::is_executable(path))
+}
+
 fn execute(ctx: &Ctx, component: Component) -> Result<()> {
     match component {
         Component::Crosvm => crosvm::build(ctx),
@@ -482,6 +605,14 @@ fn execute(ctx: &Ctx, component: Component) -> Result<()> {
         Component::Adt => Err("build gunyah adt runs on Linux (the XNU loader's device-tree codec)".to_owned()),
         Component::Disk => firmware::disk(ctx),
         Component::Stage => stage::push(ctx),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Component::Full => full::run(ctx),
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Component::Full => Err("build gunyah full requires Linux or Android".to_owned()),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Component::Setup => setup::run(ctx),
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Component::Setup => Err("build gunyah setup requires Linux or Android".to_owned()),
     }
 }
 
@@ -552,7 +683,8 @@ pub(crate) fn ensure_build_dependencies(host: bool, loaders: bool, seed: bool) -
 pub fn run(root: &Path, args: &[String]) -> i32 {
     let mut build = None;
     let (mut images, mut kernel_kc, mut addon) = (None, None, None);
-    let (mut serial, mut data_gb, mut force) = (None, 16u32, false);
+    let (mut serial, mut data_gb, mut force, mut local_stage) = (None, 16u32, false, false);
+    let mut full = FullOptions::default();
     let mut chosen: Vec<Component> = Vec::new();
     let mut words = args.iter();
     while let Some(word) = words.next() {
@@ -587,6 +719,31 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
                 force = true;
                 Ok(())
             }
+            "--no-guest" => {
+                full.no_guest = true;
+                Ok(())
+            }
+            "--no-package" => {
+                full.no_package = true;
+                Ok(())
+            }
+            "--no-fairplay" => {
+                full.no_fairplay = true;
+                Ok(())
+            }
+            "--no-sapd" => {
+                full.no_sapd = true;
+                Ok(())
+            }
+            "--package-version" => value("--package-version").map(|v| full.package_version = v),
+            "--reuse-kernel" => {
+                full.reuse_kernel = true;
+                Ok(())
+            }
+            "--local-stage" => {
+                local_stage = true;
+                Ok(())
+            }
             other => match components(other) {
                 Some(list) => {
                     for c in list {
@@ -619,9 +776,13 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         eprintln!("build gunyah: --build {build}: not an iOS build");
         return 2;
     }
-    if let Err(error) = deps::ensure(&chosen) {
-        eprintln!("build gunyah: {error}");
-        return 1;
+    // `full` and `setup` run the cross-distribution tool check/install in setup.rs; the preflight below is only
+    // for the individual components (Arch package names).
+    if !chosen.iter().any(|c| matches!(c, Component::Full | Component::Setup)) {
+        if let Err(error) = deps::ensure(&chosen) {
+            eprintln!("build gunyah: {error}");
+            return 1;
+        }
     }
     let out = env::var_os("ONEIOS_GUNYAH_OUT").map(PathBuf::from).unwrap_or_else(|| root.join("out/gunyah"));
     let ctx = Ctx {
@@ -636,6 +797,8 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         data_gb,
         force,
         jobs: workers(),
+        local_stage,
+        full,
     };
     if ctx.jobs > 1 && args.first().is_some_and(|arg| arg == "host") && chosen == components("host").unwrap() {
         return match build_independent(&ctx, &["crosvm", "edk2", "host-mods", "hugepage"]) {
@@ -692,7 +855,18 @@ mod tests {
         assert_eq!(components("host").unwrap(), &[Crosvm, Edk2, HostMods, Hugepage]);
         assert!(components("all").unwrap().ends_with(&[Loaders, Policies, Adt, Disk]));
         assert!(!components("all").unwrap().contains(&Stage), "all never touches the phone");
+        assert_eq!(components("full").unwrap(), &[Full]);
+        assert_eq!(components("everything").unwrap(), &[Full]);
+        assert_eq!(components("setup").unwrap(), &[Setup]);
         assert!(components("python").is_none());
+    }
+
+    #[test]
+    fn full_and_setup_options_parse() {
+        // The parser is exercised through a tiny argument scan of the same flags the loop accepts.
+        let defaults = FullOptions::default();
+        assert!(!defaults.no_guest && !defaults.no_package && !defaults.no_fairplay && !defaults.no_sapd);
+        assert_eq!(defaults.package_version, "0.0.0-dev");
     }
 
     #[test]

@@ -68,7 +68,11 @@ pub(super) fn place(ctx: &Ctx, destination: &Path) -> Result<()> {
             return Err(format!("{} is empty or not a real file", source.display()));
         }
         let file = temp.path().join(name);
-        fs::hard_link(&source, &file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if fs::hard_link(&source, &file).is_err() {
+            // A stage and the build output may be on different mounts (an Android /data stage versus a checkout
+            // in /sdcard or an external folder): copy in that case, and keep the guest files self-contained.
+            fs::copy(&source, &file).map_err(|e| format!("{}: {e}", file.display()))?;
+        }
         fs::File::open(&file).and_then(|f| f.sync_all()).map_err(|e| format!("{}: {e}", file.display()))?;
     }
     for name in ["logs", "mods"] {
@@ -107,6 +111,24 @@ pub(crate) fn push(ctx: &Ctx) -> Result<()> {
     let list = files(ctx);
     for (path, _) in &list {
         need(path, "build the image set with `oneios-tool build image --vm-backend gunyah` and the disk with `build gunyah disk`")?;
+    }
+    if cfg!(target_os = "android") || ctx.local_stage {
+        // On the phone itself (or an arm64 Linux userland on the phone with --local-stage) there is no adb hop:
+        // publish the same files locally into the Gunyah stage, keeping an existing data.img and anything else.
+        job::step("stage on the phone");
+        let destination = PathBuf::from(STAGE);
+        place(ctx, &destination)?;
+        let data = destination.join("data.img");
+        if !data.exists() {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&data)
+                .map_err(|e| format!("{}: {e}", data.display()))?;
+            file.set_len(u64::from(ctx.data_gb) << 30).map_err(|e| format!("{}: {e}", data.display()))?;
+        }
+        eprintln!("stage: {} files in {STAGE} (start with runtime/scripts/oneios_gunyah.sh)", list.len());
+        return Ok(());
     }
     let adb = Adb::connect(ctx.serial.as_deref()).map_err(|e| e.to_string())?;
     adb.root_ok(&format!("mkdir -p {STAGE}/logs {STAGE}/mods"), "making the session's folder")
@@ -181,6 +203,8 @@ mod tests {
             data_gb: 16,
             force: false,
             jobs: 1,
+            local_stage: false,
+            full: super::super::FullOptions::default(),
         };
         for (path, name) in files(&ctx) {
             fs::write(path, format!("new {name}")).unwrap();

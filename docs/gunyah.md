@@ -383,6 +383,7 @@ haptics, sensors and the hardware video codecs with no Android HAL, about 7.1 to
 | the KernelSU boot module | `runtime/gunyah/ksu/oneios-gunyah-boot` | packed by `build package --with-gunyah` |
 | crosvm, edk2, host modules, hugepage module | patches in `runtime/gunyah/patches/`, shims in `runtime/gunyah/shim/` | `oneios-tool build gunyah host` |
 | UniXNU.efi, DarwinBoot.efi, verified root, ADT, trust cache, boot disk | `out/gunyah/` | `oneios-tool build gunyah loaders policies adt disk` |
+| all of the above plus the image set, native kernel and runtime package | `out/image-gunyah/`, `out/kernel-native-vm/`, `out/gunyah/`, `out/release/` | `oneios-tool build gunyah full` |
 
 Firmware submodule fetches use the build job budget (`--jobs` or `JOBS`), and retries check out missing nested submodules
 instead of assuming the existing EDK2 directory is complete. The dashboard shows clone and checkout stages; Git output
@@ -390,10 +391,18 @@ is recorded as `out/gunyah/logs/edk2-gunyah-submodules.log` or `out/gunyah/logs/
 EDK2 BaseTools and the firmware compile also use that build job budget.
 
 `oneios-tool build gunyah` fetches each pinned project into `out/gunyah/src` at its commit and applies the patches. The
-pins are Rust constants in `tools/oneios-tool/crates/oneios-tool/src/build_gunyah/mod.rs`. The host modules build in the
-pinned Android DDK containers (`android14-6.1`, `android15-6.6` and `android16-6.12`), so the host needs Docker for `host-mods` and `hugepage`. crosvm needs the Android NDK
-(`ANDROID_NDK_HOME`), Rust 1.85.1 (`rustup toolchain install 1.85.1`), meson and libclang. The firmware needs edk2's
-usual tools (gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev) and Clang. The disk needs dosfstools and mtools.
+pins are Rust constants in `tools/oneios-tool/crates/oneios-tool/src/build_gunyah/mod.rs`. The host modules build
+directly from the pinned Ylarod Android DDK archives (`android14-6.1`, `android15-6.6` and `android16-6.12`; the
+LFS OIDs are SHA-256 content hashes in `modules.rs`), extracted into `out/gunyah/ddk`: no Docker daemon or root is
+needed (Linux Kbuild cannot use paths with whitespace, so keep the checkout or `ONEIOS_GUNYAH_OUT` path free of
+spaces; `oneios-tool` refuses such a path before building). On x86-64 the extracted DDK Clang drives Kbuild; on an
+arm64 host (a phone Linux userland or Termux) the host's native Clang builds the same GKI trees. The extracted trees
+and Clang stay under `out/gunyah/ddk`
+(measured for one branch: 205 MiB kernel build tree, 1.5 GiB source tree and 3.0 GiB Clang; about 14 GiB for the
+three branches), and are reused on later runs. crosvm needs the Android NDK (`ANDROID_NDK_HOME`; an arm64 host uses
+the NDK's aarch64 sysroot through its own Clang), Rust 1.85.1 (`rustup toolchain install 1.85.1`), meson and
+libclang. The firmware needs edk2's usual tools (gcc-aarch64-linux-gnu on x86-64, native gcc on arm64, nasm, iasl,
+uuid-dev) and Clang. The disk is written in Rust; no dosfstools or mtools are needed.
 
 ### On-phone setup with the guest kit
 
@@ -428,7 +437,41 @@ another's system; delete `/data/local/tmp/oneos-ios` to move the guest to a newe
 The on-phone setup flow is experimental. The reuse of the installed image and the 27.2.1 and 27.3 kernels are built
 and host-tested, not booted on a phone. Use the manual flow below for runtime packages without the kit.
 
+### The build, in one command
+
+`oneios-tool build gunyah full --build 24A446` runs the whole of the build below (setup, guest add-on, kernel inputs and
+image set, verified root, native kernel and its native prelink into `out/kernel-native-vm/24A446/kernel.kc`, loaders,
+host pieces, ADT/trust cache, disk and runtime package) in one command. `oneios-tool build gunyah setup` checks the
+build tools, offers to install the missing distribution packages (Arch, Debian/Ubuntu or Termux; Termux has fewer
+packages, so use a proot Ubuntu userland for the full build), fetches the pinned kernel sources and references and
+reports the iOS user-space toolchain. Both are safe to run again; the verified
+image set and fetched sources are reused. `--no-guest` skips the GPU boot add-on and Metal plug-in, `--no-package`
+skips the Android runtime package, `--no-fairplay` and `--no-sapd` omit those optional image pieces and
+`--package-version V` names the package. If the iOS SDK/ld64/stubs are not complete, `full` says so and builds the
+rest without the GPU add-on; `--no-guest` silences that. `--reuse-kernel` keeps an existing native `kernel.kc` (and
+its build record) instead of rebuilding the kernel and prelink; a complete `GUNYAH_HOST_DIR` skips the host build.
+`stage` in the same command (`build gunyah full stage --build 24A446`) pushes the images and disk to the phone after
+building. Nothing is booted or tested on a phone by these commands.
+
+On the phone, run the same `setup` and `full` inside an arm64 Linux userland, for example Termux's
+`proot-distro` Ubuntu (`pkg install proot-distro; proot-distro install ubuntu`), with the checkout available inside
+it. Bare Termux does not package all the tools the full build needs (`meson`, `gcc`, `acpica`, `rustup`); `setup`
+says so and points to the userland, while the lighter guest-kit `prepare` path works directly in the phone's own
+Termux. Inside the userland, `setup` detects `apt`/`pacman`/`pkg`, proposes the missing packages, and fetches the
+sources; `full --no-package` builds the pin-fetched sources, the host modules with native Clang, the firmware with
+native gcc, the kernel, image, policies, prelink, ADT and boot disk on the device. The guest add-on still needs the
+iOS user-space SDK/ld64/stubs; without them it is skipped and the build continues. Use `--local-stage` on `stage` to
+write `/data/local/tmp/oneos-ios` directly from the Linux userland, `--reuse-kernel` to keep a native `kernel.kc`
+prelinked on a PC (checked against its `kernel.kc.build.json`), and `GUNYAH_HOST_DIR=DIR` to reuse a complete host
+directory (crosvm, firmware, modules) built elsewhere; both let a phone without the full toolchain skip those builds.
+The runtime package on the phone needs the Android NDK and Rust targets; omit it with `--no-package` or build it on a
+PC. The OneOS app's **Prepare Gunyah guest** (`oneios-tool build gunyah prepare`) remains the no-PC route to a guest
+from a release runtime that carries the guest kit. The on-phone `full` path is host-tested only and has not been run
+on a phone.
+
 ### The build, in order
+
+The manual sequence `full` automates:
 
 ```sh
 B=24A446
@@ -442,7 +485,7 @@ oneios-tool build image "$P" --repo . --vm-backend gunyah --no-kernel --out out/
 oneios-tool build gunyah policies --build $B
 
 # 3. The native-EL1 kernel with Cris's patches (reads RootAnchor.c), then its prelink into
-#    out/kernel-native-vm/$B/kernel.kc (section 5, step 1)
+#    out/kernel-native-vm/$B/kernel.kc (section 5, step 1; prelink build --native)
 ONEIOS_OS_PROFILE=ios-27.0.1-$B kernel/build-native-vm.sh
 
 # 4. The Adreno 830 Metal add-on
@@ -479,7 +522,7 @@ from the KernelSU module's action button.
 
 Every runtime package of CI and of `oneios-tool release` carries the Gunyah runtime by default. The
 `gunyah-host` job of `.github/workflows/release.yml` runs step 6's `oneios-tool build gunyah host` (the NDK, Rust 1.85.1,
-edk2's tools and the DDK container). A main build caches its output by the inputs (`runtime/gunyah`,
+edk2's tools and the pinned DDK archives). A main build caches its output by the inputs (`runtime/gunyah`,
 `src/build_gunyah`). The `runtime-package` job then runs `build package --with-ikernel --with-gunyah`, and
 `.github/scripts/check-release-runtime.sh` refuses a package without `bin/oneios-gunyah` and `lib/gunyah`. The release
 script does the same and keeps the host files in `out/release-cache` (`--gunyah-host-dir DIR` takes a folder built

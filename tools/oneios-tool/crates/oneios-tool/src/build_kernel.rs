@@ -49,7 +49,13 @@ fn text(path: &Path) -> Result<&str, String> {
     path.to_str().ok_or_else(|| format!("path is not UTF-8: {}", path.display()))
 }
 
-fn prepare_inputs(root: &Path, build: &str, profile: &str, pin: &str, jobs: usize) -> Result<PathBuf, String> {
+pub(crate) fn prepare_inputs(
+    root: &Path,
+    build: &str,
+    profile: &str,
+    pin: &str,
+    jobs: usize,
+) -> Result<PathBuf, String> {
     let out = root.join("out/kernel-inputs").join(build);
     let cache = out.join("kernelcache.macho");
     let tree = out.join("devicetree.bin");

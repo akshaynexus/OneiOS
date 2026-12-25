@@ -1275,7 +1275,7 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   GitHub is busy, pools are balanced proportionally across GitHub-hosted (`ONEIOS_GH_CAPACITY`, default `20`) and the
   self-hosted ARC scale set (`vars.ONEIOS_LINUX_IOS_RUNNER`, `ONEIOS_ARC_CAPACITY`, default `8`) so neither pool sits
   idle while the other builds a backlog (owner `reims` uses ARC for instant 30s `xcode-27` -> Linux `clang-23`/`ld64`
-  fallback; `ONEIOS_PREFER_ARC=true` routes all owner pools except Docker-requiring `gunyah-host` to ARC; external/fork
+  fallback; `ONEIOS_PREFER_ARC=true` routes all owner pools to ARC; external/fork
   PRs always stay 100% on `ubuntu-24.04`). For a pull
   request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools

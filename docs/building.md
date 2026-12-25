@@ -441,6 +441,10 @@ runtime/build.sh STAGE            # -> STAGE/bin/xnuhost (static, the task stub 
 runtime/build.sh --with-gunyah STAGE  # same as above, requiring static bin/oneios-gunyah (also built automatically when
                                   #    runtime/gunyah/Cargo.toml is present, or WITH_GUNYAH=1; docs/gunyah.md)
 runtime/build.sh gunyah [OUT]     # build only static bin/oneios-gunyah into OUT/bin/oneios-gunyah (default out/gunyah)
+oneios-tool build gunyah setup     # check/install the tools and fetch the pinned sources the Gunyah build needs
+oneios-tool build gunyah full      # the whole Gunyah build for one iOS build in one command: host pieces, firmware,
+                                  #    image set, native kernel/prelink, verified root, ADT, disk and runtime package
+                                  #    (`full stage` also pushes the images and disk; docs/gunyah.md section 9)
 oneios-tool build gunyah all       # the Galaxy S25 Gunyah runtime's host side, firmware, verified root and boot disk
                                   #    in out/gunyah; `build gunyah stage` pushes the images and the disk (docs/gunyah.md section 9)
 oneios-tool build package 0.1.0-dev      # -> out/release/oneios-runtime-0.1.0-dev-arm64.tar.zst + .sha256 + runtime.json,
@@ -2530,15 +2534,21 @@ For a local firmware, host-module, or guest-kit build it lists the missing packa
 `sudo pacman -S --needed`. CI and non-interactive shells get the manual command instead; the CLI never installs
 packages without confirmation. A cached or prebuilt Gunyah host skips the host dependencies, but not checks for
 explicitly requested EFI loaders or a native kernel seed. A custom `CLANG_BIN` must already contain the full
-CLANGPDB toolchain. When building host modules, Docker must also be running and accessible to the current user.
-The CLI checks this but does not start the service or grant Docker permissions.
+CLANGPDB toolchain. Host modules and the hugepage module need no Docker: `oneios-tool` downloads the pinned Ylarod
+DDK archives from their content-addressed LFS endpoint into `out/gunyah/ddk` (SHA-256 checked) and builds with the
+DDK kernel tree and Clang on x86-64, or the host's native Clang on an arm64 Linux userland/Termux phone. On Debian,
+Ubuntu, Arch and Termux `oneios-tool build gunyah setup` checks the tools, offers to install the missing packages,
+and fetches the pinned kernel sources and references; `oneios-tool build gunyah full --build BUILD` then runs the
+whole build in one command (and on the phone `full --no-package` builds the rest without the Android runtime package).
 
 The firmware build parallelizes submodule fetches and BaseTools within its job budget. See [Gunyah build
 logs](gunyah.md#the-build-in-order) if a checkout is slow or interrupted.
 
 The release runtime supplies the Gunyah host files. `oneios-tool build all --profile BUILD --with-gunyah-guest-kit`
 also builds that build's native template and the EFI loaders for [on-phone guest setup](gunyah.md#on-phone-setup-with-the-guest-kit).
-Without the guest kit, use the [manual Gunyah staging instructions](gunyah.md#the-build-in-order).
+Without the guest kit, use `oneios-tool build gunyah full --build BUILD` (or the [manual Gunyah staging
+instructions](gunyah.md#the-build-in-order)). The `full`/setup phone path is host-tested only and has not been run on a
+phone.
 
 `oneios-tool build package VERSION` builds the phone's `bin/oneios-tool` with `ONEIOS_VERSION=VERSION`: its `serve` hello's
 `tool` is the release's version (up to v0.1.16 every release said the crate's `0.1.0`; issue 75).

@@ -180,19 +180,64 @@ struct Ndk {
 }
 
 impl Ndk {
-    fn find() -> Result<Ndk> {
-        let (_ndk, cc) = crate::build_ikernel::ndk_clang(ANDROID_API, false)?;
-        let bin = cc.parent().ok_or("the NDK clang has no folder")?.to_path_buf();
-        let ndk = Ndk {
-            ar: bin.join("llvm-ar"),
-            ranlib: bin.join("llvm-ranlib"),
-            strip: bin.join("llvm-strip"),
-            objcopy: bin.join("llvm-objcopy"),
-            sysroot: bin.parent().ok_or("the NDK bin has no folder")?.join("sysroot"),
-            cc,
+    fn find(ctx: &Ctx) -> Result<Ndk> {
+        if cfg!(target_arch = "x86_64") && !cfg!(target_os = "android") {
+            let (_ndk, cc) = crate::build_ikernel::ndk_clang(ANDROID_API, false)?;
+            let bin = cc.parent().ok_or("the NDK clang has no folder")?.to_path_buf();
+            let ndk = Ndk {
+                ar: bin.join("llvm-ar"),
+                ranlib: bin.join("llvm-ranlib"),
+                strip: bin.join("llvm-strip"),
+                objcopy: bin.join("llvm-objcopy"),
+                sysroot: bin.parent().ok_or("the NDK bin has no folder")?.join("sysroot"),
+                cc,
+            };
+            need(&ndk.sysroot, "the NDK's sysroot")?;
+            return Ok(ndk);
+        }
+        // An arm64 host (a Linux userland or Termux on the phone): the Android NDK only publishes x86_64 host
+        // Clang binaries, but its per-architecture sysroot and runtime are plain aarch64 files. The host's own
+        // Clang drives them through a small wrapper with the NDK's target and resource directory.
+        let clang =
+            super::worker_tool("clang").ok_or("crosvm on an arm64 host needs clang (on Termux: pkg install clang)")?;
+        let tool = |name: &str| {
+            super::worker_tool(name).ok_or_else(|| format!("crosvm on an arm64 host needs {name} from LLVM"))
         };
-        need(&ndk.sysroot, "the NDK's sysroot")?;
-        Ok(ndk)
+        let (ar, ranlib, strip, objcopy) =
+            (tool("llvm-ar")?, tool("llvm-ranlib")?, tool("llvm-strip")?, tool("llvm-objcopy")?);
+        let ndk_root = ndk_root()?;
+        let prebuilt = fs::read_dir(ndk_root.join("toolchains/llvm/prebuilt"))
+            .map_err(|e| format!("{}: {e}", ndk_root.display()))?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.join("sysroot/usr/include").is_dir() && path.join("lib/clang").is_dir())
+            .ok_or_else(|| {
+                format!("{} has no LLVM prebuilt sysroot (an unpacked Android NDK is needed)", ndk_root.display())
+            })?;
+        let sysroot = prebuilt.join("sysroot");
+        let resource = fs::read_dir(prebuilt.join("lib/clang"))
+            .map_err(|e| format!("{}: {e}", prebuilt.join("lib/clang").display()))?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.join("include/stdarg.h").is_file())
+            .ok_or("the Android NDK has no Clang resource directory")?;
+        let work = ctx.work("crosvm-deps");
+        mkdir(&work)?;
+        let wrapper = work.join("ndk-cc");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = -print-resource-dir ]; then printf '%s\\n' '{}'; exit 0; fi\nexec '{}' \"$@\" --target=aarch64-linux-android{} --sysroot='{}' -resource-dir='{}'\n",
+            resource.display(),
+            clang.display(),
+            ANDROID_API,
+            sysroot.display(),
+            resource.display()
+        );
+        fs::write(&wrapper, script).map_err(|e| format!("{}: {e}", wrapper.display()))?;
+        let mut perms = fs::metadata(&wrapper).map_err(|e| format!("{}: {e}", wrapper.display()))?.permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).map_err(|e| format!("{}: {e}", wrapper.display()))?;
+        Ok(Ndk { cc: wrapper, ar, ranlib, strip, objcopy, sysroot })
     }
 
     /// Compiles each (source, object) pair with the same flags, in parallel.
@@ -495,8 +540,30 @@ fn virglrenderer(ndk: &Ndk, root: &Path, src: &Path, deps: &Path) -> Result<()> 
     Ok(())
 }
 
+const NDK_REVISION: &str = "28.2.13676358";
+
+/// The Android NDK root: $ANDROID_NDK_HOME, $ANDROID_NDK_ROOT, $NDK, else the SDK's pinned NDK.
+fn ndk_root() -> Result<PathBuf> {
+    for name in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK"] {
+        if let Some(dir) = std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_dir()) {
+            return Ok(dir);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    for candidate in
+        [home.join("Android/Sdk/ndk").join(NDK_REVISION), home.join("Library/Android/sdk/ndk").join(NDK_REVISION)]
+    {
+        if candidate.is_dir() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "no Android NDK found (set ANDROID_NDK_HOME; expected ~/Android/Sdk/ndk/{NDK_REVISION} or an unpacked NDK)"
+    ))
+}
+
 pub(crate) fn build(ctx: &Ctx) -> Result<()> {
-    let ndk = Ndk::find()?;
+    let ndk = Ndk::find(ctx)?;
     let crosvm = ctx.source("crosvm", &["crosvm"])?;
     let virgl = ctx.source("virglrenderer", &["virglrenderer"])?;
     ctx.source("virtio-media", &[])?;
@@ -607,12 +674,30 @@ pub(crate) fn build(ctx: &Ctx) -> Result<()> {
 
 /// The folder of the host's libclang (Cris's `find /usr/lib -name 'libclang-*.so*'`), or LIBCLANG_PATH.
 fn libclang_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("LIBCLANG_PATH") {
-        return Some(dir.into());
+    if let Some(dir) = std::env::var_os("LIBCLANG_PATH").filter(|value| !value.is_empty()) {
+        let dir = PathBuf::from(dir);
+        if dir.is_dir() {
+            return Some(dir);
+        }
     }
-    let mut stack = vec![PathBuf::from("/usr/lib")];
+    let mut roots = vec![PathBuf::from("/usr/lib"), PathBuf::from("/usr/local/lib")];
+    // On Termux (and an arm64 Linux prefix) LLVM keeps libclang.so under $PREFIX/lib beside clang.
+    if let Some(clang) = super::worker_tool("clang") {
+        if let Some(prefix) = clang.parent().and_then(Path::parent) {
+            for dir in [prefix.join("lib"), prefix.join("lib64"), prefix.join("lib/aarch64-linux-gnu")] {
+                if dir.is_dir() && !roots.contains(&dir) {
+                    roots.push(dir);
+                }
+            }
+        }
+    }
+    let mut stack = roots;
     while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).ok()?.flatten() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() && !path.is_symlink() {

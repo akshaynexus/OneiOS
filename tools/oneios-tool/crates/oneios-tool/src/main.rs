@@ -228,6 +228,15 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
 }
 
 fn main() {
+    // On the phone Termux's tools (clang, make, python, meson, ...) live outside Android's default PATH. One list
+    // serves the Gunyah builders and the other build commands, while leaving a desktop's PATH order unchanged.
+    #[cfg(target_os = "android")]
+    {
+        let path = crate::build_gunyah::tool_path();
+        if std::env::var_os("PATH").as_deref() != Some(path.as_os_str()) {
+            std::env::set_var("PATH", path);
+        }
+    }
     let mut args: Vec<String> = std::env::args().collect();
     if let Err(text) = own_options(&mut args) {
         eprintln!("oneios-tool: {text}");

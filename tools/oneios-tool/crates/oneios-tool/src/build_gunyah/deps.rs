@@ -1,9 +1,8 @@
 //! Host dependency preflight for Arch and its derivatives. No package-manager
 //! invocation from build workers, CI, or unattended invocations.
-use super::{firmware, modules, Component, Result};
+use super::{firmware, Component, Result};
 use oneios_ios::is_executable;
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +10,9 @@ use std::process::Command;
 
 type Tool = (&'static str, &'static str);
 const FIRMWARE: &[Tool] = &[("aarch64-linux-gnu-gcc", "aarch64-linux-gnu-gcc"), ("iasl", "acpica"), ("nasm", "nasm")];
+/// The host modules build straight from the pinned DDK archives (no Docker): make drives Kbuild, awk generates the
+/// hugepage ABI header, xz and unzip unpack the pinned arm64 development packages and the fallback kapi_check.
+const MODULES: &[Tool] = &[("awk", "gawk"), ("make", "make"), ("unzip", "unzip"), ("xz", "xz")];
 const CROSVM: &[Tool] = &[("meson", "meson"), ("ninja", "ninja"), ("pkg-config", "pkgconf")];
 const PDB: &[Tool] = &[("clang", "clang"), ("llvm-lib", "llvm"), ("lld-link", "lld"), ("llvm-rc", "llvm")];
 const SEED: &[Tool] = &[
@@ -41,23 +43,8 @@ fn on_path(path: &[PathBuf], name: &str) -> bool {
     path.iter().any(|dir| is_executable(&dir.join(name)))
 }
 
-fn needs_docker(components: &[Component]) -> bool {
+fn needs_modules(components: &[Component]) -> bool {
     components.iter().any(|c| matches!(c, Component::HostMods | Component::Hugepage))
-}
-
-fn check_docker() -> Result<()> {
-    let output = modules::docker()
-        .args(["info", "--format", "{{.ServerVersion}}"])
-        .output()
-        .map_err(|e| format!("Gunyah host modules: cannot start Docker: {e}; check DOCKER and PATH"))?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "Gunyah host modules need Docker access as your current user: {}. Start/configure your Docker daemon and verify with docker info. For the default system service: sudo systemctl start docker. If it fails to start: sudo journalctl -u docker.service -u containerd.service -b -n 60 --no-pager",
-            error.trim()
-        ));
-    }
-    Ok(())
 }
 
 fn missing_tools(
@@ -68,8 +55,8 @@ fn missing_tools(
     system_has: impl Fn(&str) -> bool,
 ) -> Result<Vec<Tool>> {
     let mut missing = Vec::new();
-    if needs_docker(components) && !has("docker") {
-        missing.push(("docker", "docker"));
+    if needs_modules(components) {
+        missing.extend(MODULES.iter().copied().filter(|(tool, _)| !has(tool)));
     }
     if components.contains(&Component::Crosvm) {
         missing.extend(CROSVM.iter().copied().filter(|(tool, _)| !has(tool)));
@@ -106,7 +93,7 @@ fn approved(answer: &str) -> bool {
 // still cannot fix a customized PATH, a broken executable, or CLANG_BIN.
 pub(super) fn ensure(components: &[Component]) -> Result<()> {
     if !cfg!(target_os = "linux")
-        || !(needs_docker(components)
+        || !(needs_modules(components)
             || components
                 .iter()
                 .any(|c| matches!(c, Component::Crosvm | Component::Edk2 | Component::Loaders | Component::KernelSeed)))
@@ -117,12 +104,11 @@ pub(super) fn ensure(components: &[Component]) -> Result<()> {
         return Ok(());
     }
     let path: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
-    let docker_override = env::var_os("DOCKER").filter(|value| value != OsStr::new("docker"));
-    let ready = || if needs_docker(components) { check_docker() } else { Ok(()) };
+    let ready = || Ok(());
     let missing_now = || {
         missing_tools(
             components,
-            |name| (name == "docker" && docker_override.is_some()) || on_path(&path, name),
+            |name| on_path(&path, name),
             !components.contains(&Component::Loaders) || firmware::clang_dir().is_ok(),
             env::var_os("CLANG_BIN").is_some(),
             |name| is_executable(&Path::new("/usr/bin").join(name)),
@@ -179,7 +165,10 @@ mod tests {
         let missing = missing_tools(&[Component::Edk2], |tool| tool == "nasm", false, false, |_| false).unwrap();
         assert_eq!(packages(&missing), ["aarch64-linux-gnu-gcc", "acpica"]);
         let modules = [Component::HostMods, Component::Hugepage];
-        assert_eq!(packages(&missing_tools(&modules, |_| false, false, false, |_| false).unwrap()), ["docker"]);
+        assert_eq!(
+            packages(&missing_tools(&modules, |_| false, false, false, |_| false).unwrap()),
+            ["gawk", "make", "unzip", "xz"]
+        );
         assert_eq!(
             packages(&missing_tools(&[Component::Crosvm], |_| false, false, false, |_| false).unwrap()),
             ["meson", "ninja", "pkgconf"]

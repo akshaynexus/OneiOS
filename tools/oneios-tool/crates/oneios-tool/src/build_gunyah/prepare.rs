@@ -200,6 +200,8 @@ fn prepare(runtime: &Path, images: &Path, destination: &Path, source: Option<&st
         data_gb: 16,
         force: false,
         jobs: workers(),
+        local_stage: false,
+        full: super::FullOptions::default(),
     };
     let indir = work.join("ipsw");
     let inputs = checked_path(&indir)?;

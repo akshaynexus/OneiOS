@@ -306,25 +306,47 @@ assembles and stages a guest over the installed iOS image (`--images DIR`, defau
 hard links and no download. It fetches iOS 27.3 only when no image is installed. [Gunyah setup](../../docs/gunyah.md#on-phone-setup-with-the-guest-kit)
 
 `oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE] [--serial SERIAL]
-[--data-gb N] [--force] COMPONENT...` builds what the Gunyah runtime needs beside the runtime package. It is Cris's
+[--data-gb N] [--force] [--no-guest] [--no-package] [--no-fairplay] [--no-sapd] [--package-version V]
+[--reuse-kernel] [--local-stage] COMPONENT...` builds what the Gunyah runtime needs beside the runtime package. It is Cris's
 (crisazas) build scripts, ported to Rust (Apache-2.0, `src/build_gunyah/`). Each pinned project is fetched into
 `out/gunyah/src` at its commit, with the patches of `runtime/gunyah/patches/` applied, and built with its own tools.
+
+`oneios-tool build gunyah setup` checks the build tools, offers to install the missing packages of the package
+manager it finds (Arch/pacman, Debian/Ubuntu/apt or Termux/pkg), fetches the pinned kernel sources and references and
+reports the iOS user-space toolchain. `oneios-tool build gunyah full` (alias `everything`) runs the whole build for
+one iOS build in one command: setup, the GPU boot add-on (when the iOS toolchain is complete; `--no-guest` skips it),
+the image set, kernel inputs, policies, the native-EL1 kernel with its native prelink, loaders, host pieces, ADT,
+disk and the runtime package (`--no-package` skips it; `--no-fairplay`/`--no-sapd` omit those image pieces;
+`--package-version V` names it). Add `stage` in the same command to push the images and disk to the phone afterwards.
+`--reuse-kernel` keeps an existing native `kernel.kc` and its build record instead of rebuilding; a complete
+`GUNYAH_HOST_DIR` reuses prebuilt host files; `--local-stage` writes `/data/local/tmp/oneos-ios` directly from an
+arm64 Linux userland on the phone.
+The same setup/full commands run on an arm64 phone inside an arm64 Linux userland such as Termux's `proot-distro`
+Ubuntu (bare Termux lacks meson, gcc, acpica and rustup; `setup` says so): the module builds use the host's native
+Clang and the module archives come straight from the pinned Ylarod DDK LFS archives, unpacked into `out/gunyah/ddk`
+and verified by SHA-256. Linux Kbuild does not accept whitespace in its source or object paths, so the checkout (or
+`ONEIOS_GUNYAH_OUT`) must be a path without spaces for `host-mods`/`hugepage`. The on-phone path is host-tested only
+and has not been run on a phone; the runtime package there needs the Android NDK as well.
 
 | Component | Output | Needs |
 |---|---|---|
 | `crosvm` | `out/gunyah/host/crosvm` | the NDK, Rust 1.85.1, meson, libclang |
-| `edk2` | `out/gunyah/host/edk2-gunyah.fd` | gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev |
-| `host-mods` | `out/gunyah/host/mods/*.ko` | Docker (the pinned 6.1, 6.6 and 6.12 DDK images) |
-| `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | Docker |
+| `edk2` | `out/gunyah/host/edk2-gunyah.fd` | gcc-aarch64-linux-gnu (native gcc on arm64), nasm, iasl, uuid-dev |
+| `host-mods` | `out/gunyah/host/mods/*.ko` | make, awk, xz, unzip; the DDK archives are fetched by `oneios-tool` (no Docker) |
+| `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | make, awk, xz, unzip; aarch64-linux-gnu-gcc or the pinned upstream `kapi_check` fallback (no Docker) |
 | `loaders` | `out/gunyah/efi/UniXNU.efi`, `DarwinBoot.efi` | Clang, `external/Droid-VM-UniXNU` |
 | `policies` | `out/gunyah/verified-root/` (owner key, `RootAnchor.c`, `root-policies.bin`) | openssl, the image set |
 | `adt` | `out/gunyah/efi/kernel.kc.adt`, `kernel.kc.trustcache` | `external/UniXNU-droidvm`, the kernel inputs |
-| `disk` | `out/gunyah/droidvm-disk.img` | dosfstools, mtools, the prelinked kernel |
+| `disk` | `out/gunyah/droidvm-disk.img` | the prelinked kernel (the FAT image is written in Rust) |
 | `stage` | the images and the disk in `/data/local/tmp/oneos-ios` on the phone | adb, root |
+| `setup` | tools checked/installed, pinned sources fetched | the system package manager, network |
+| `full` | all of the above outputs for one build | setup's tools, network, optionally the iOS SDK for the GPU add-on |
 
-`host` is `crosvm edk2 host-mods hugepage`. `all` is `host loaders policies adt disk`. `stage` runs only when named.
-`build package --with-gunyah` puts `out/gunyah/host` in the package's `lib/gunyah`. docs/gunyah.md section 9 gives the
-order of the whole build. Exit status: 0; 1 for a failed component (`build gunyah: WHY`); 2 for a wrong command line.
+`host` is `crosvm edk2 host-mods hugepage`. `all` is `host loaders policies adt disk`. `full` includes setup, the guest
+add-on, image, kernel inputs, policies, native kernel and prelink, loaders, host, ADT, disk and package. `stage` runs
+only when named. `build package --with-gunyah` puts `out/gunyah/host` in the package's `lib/gunyah`. docs/gunyah.md
+section 9 gives the order of the whole build. Exit status: 0; 1 for a failed component (`build gunyah: WHY`); 2 for a
+wrong command line.
 
 ## build kit: the SAPD kit release archive (2026-12-10)
 

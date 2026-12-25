@@ -198,8 +198,8 @@ fn executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// The pinned Android toolchain directory and its host tools.
-pub(crate) fn android_ndk() -> io::Result<(PathBuf, PathBuf)> {
+/// The pinned Android NDK root ($NDK, $ANDROID_NDK_ROOT, $ANDROID_NDK_HOME, else the SDK's NDK 28.2).
+pub(crate) fn ndk_root_setting() -> io::Result<PathBuf> {
     let home = setting("HOME").map(PathBuf::from);
     let darwin = cfg!(target_os = "macos");
     let ndk = ["NDK", "ANDROID_NDK_ROOT", "ANDROID_NDK_HOME"]
@@ -212,14 +212,113 @@ pub(crate) fn android_ndk() -> io::Result<(PathBuf, PathBuf)> {
             })
         })
         .ok_or_else(|| io::Error::other("set NDK to an Android NDK directory"))?;
-    let ndk = std::path::absolute(ndk)?;
+    Ok(std::path::absolute(ndk)?)
+}
+
+/// A host-architecture shim NDK: the NDK's sysroot and Clang resource directory (plain aarch64 files) driven by
+/// the host's own Clang and LLVM tools, in the `toolchains/llvm/prebuilt/linux-x86_64` layout every build script
+/// expects. The NDK only ships x86-64 host Clang binaries, so an arm64 Linux or Android host uses this shim.
+pub(crate) fn arm64_ndk_shim(repo_root: &Path, real: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let prebuilt = fs::read_dir(real.join("toolchains/llvm/prebuilt"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.join("sysroot/usr/include").is_dir() && path.join("lib/clang").is_dir())
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "{} has no LLVM prebuilt sysroot (an unpacked Android NDK is needed)",
+                real.display()
+            ))
+        })?;
+    let sysroot = prebuilt.join("sysroot");
+    let resource = fs::read_dir(prebuilt.join("lib/clang"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.join("include/stdarg.h").is_file())
+        .ok_or_else(|| io::Error::other(format!("{} has no Clang resource directory", prebuilt.display())))?;
+    let find_tool = |name: &str| -> io::Result<PathBuf> {
+        crate::build_gunyah::worker_tool(name)
+            .ok_or_else(|| io::Error::other(format!("an arm64 host needs {name} from LLVM (install clang/llvm)")))
+    };
+    let clang = find_tool("clang")?;
+    let clangxx = crate::build_gunyah::worker_tool("clang++")
+        .or_else(|| clang.parent().map(|dir| dir.join("clang++")).filter(|path| executable(path)));
+    let shim = repo_root.join("out/gunyah/ndk-shim");
+    let host = shim.join("toolchains/llvm/prebuilt/linux-x86_64");
+    let bin = host.join("bin");
+    let stamp = shim.join(".shim");
+    let want = format!("{}\n{}\n{}\n", real.display(), clang.display(), resource.display());
+    if fs::read_to_string(&stamp).ok().as_deref() != Some(want.as_str()) || !bin.is_dir() {
+        let _ = fs::remove_dir_all(&shim);
+        fs::create_dir_all(&bin)?;
+        std::os::unix::fs::symlink(&sysroot, host.join("sysroot"))?;
+        for tool in ["llvm-ar", "llvm-ranlib", "llvm-strip", "llvm-objcopy", "llvm-readelf", "llvm-nm", "llvm-objdump"]
+        {
+            let source = find_tool(tool)?;
+            std::os::unix::fs::symlink(source, bin.join(tool))?;
+        }
+        let real_bin = prebuilt.join("bin");
+        let mut apis: Vec<String> = fs::read_dir(&real_bin)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter_map(|name| {
+                name.strip_prefix("aarch64-linux-android")
+                    .and_then(|rest| rest.strip_suffix("-clang"))
+                    .filter(|api| !api.is_empty() && api.bytes().all(|b| b.is_ascii_digit()))
+                    .map(str::to_owned)
+            })
+            .collect();
+        apis.sort_unstable();
+        apis.dedup();
+        if apis.is_empty() {
+            return Err(io::Error::other(format!("no aarch64-linux-android*-clang in {}", real_bin.display())));
+        }
+        for api in apis {
+            let target = format!("aarch64-linux-android{api}");
+            for (name, compiler) in [
+                (format!("{target}-clang"), clang.clone()),
+                (format!("{target}-clang++"), clangxx.clone().unwrap_or_else(|| clang.clone())),
+            ] {
+                let path = bin.join(&name);
+                let script = format!(
+                    "#!/bin/sh\nexec '{}' \"$@\" --target={target} --sysroot='{}' -resource-dir='{}'\n",
+                    compiler.display(),
+                    sysroot.display(),
+                    resource.display()
+                );
+                fs::write(&path, script)?;
+                mode(&path, 0o755)?;
+            }
+        }
+        fs::write(&stamp, &want)?;
+    }
+    Ok((shim, bin))
+}
+
+/// The pinned Android toolchain directory and its host tools (a shim on an arm64 host).
+pub(crate) fn android_ndk() -> io::Result<(PathBuf, PathBuf)> {
+    let root = oneios_phone::cycle::repo_root()
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    android_ndk_for(&root)
+}
+
+pub(crate) fn android_ndk_for(repo_root: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let ndk = ndk_root_setting()?;
+    let darwin = cfg!(target_os = "macos");
     let host = if darwin { "darwin-x86_64" } else { "linux-x86_64" };
     let tools = ndk.join("toolchains/llvm/prebuilt").join(host).join("bin");
     let clang = tools.join("aarch64-linux-android30-clang");
-    if !executable(&clang) {
-        return Err(io::Error::other(format!("no NDK compiler at {}", clang.display())));
+    if cfg!(target_arch = "x86_64") {
+        if cfg!(target_os = "linux") || darwin {
+            if !executable(&clang) {
+                return Err(io::Error::other(format!("no NDK compiler at {}", clang.display())));
+            }
+            return Ok((ndk, tools));
+        }
     }
-    Ok((ndk, tools))
+    arm64_ndk_shim(repo_root, &ndk)
 }
 
 fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikernel: bool) -> io::Result<()> {
@@ -227,7 +326,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikerne
     let root = std::path::absolute(oneios_phone::cycle::repo_root().map_err(io::Error::other)?)?;
     let stage = std::path::absolute(stage)?;
     let runtime = root.join("runtime");
-    let (ndk, tools) = android_ndk()?;
+    let (ndk, tools) = android_ndk_for(&root)?;
     let home = setting("HOME").map(PathBuf::from);
     let cargo_bin = home.map(|h| h.join(".cargo/bin")).filter(|p| p.is_dir());
     let path = setting("PATH").unwrap_or_default();

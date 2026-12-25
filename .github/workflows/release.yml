@@ -1368,13 +1368,12 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           # meson: libepoxy; libclang-dev: crosvm's bindgen; gcc-aarch64-linux-gnu, nasm, acpica-tools (iasl),
-          # uuid-dev: edk2; qemu-user-static: the Debian arm64 container of gh-hugepage-reserve's kapi_check.
+          # uuid-dev: edk2; gawk, xz-utils, unzip: the pinned DDK archives and hugepage ABI helper (no Docker).
           sudo apt-get install -y -qq --no-install-recommends meson ninja-build pkg-config clang libclang-dev \
-            gcc-aarch64-linux-gnu nasm acpica-tools uuid-dev qemu-user-static
+            gcc-aarch64-linux-gnu nasm acpica-tools uuid-dev gawk xz-utils unzip
           # crosvm's pin builds with Cris's Rust release (build_gunyah::CROSVM_RUST).
           rustup toolchain install 1.85.1 --profile minimal \
             --target aarch64-linux-android,aarch64-unknown-none-softfloat --no-self-update
-          docker version --format 'docker {{.Server.Version}}'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.gunyah-cache.outputs.cache-hit != 'true'
         with:
