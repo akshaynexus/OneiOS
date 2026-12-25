@@ -52,6 +52,28 @@ jobs:
           file "$dst/xnuhost" "$dst/ikernel"
           git rev-parse HEAD > "$dst/commit"
           (cd "$dst" && sha256sum xnuhost ikernel > SHA256SUMS && cat SHA256SUMS)
+      - name: Check that Android can load them
+        run: sh runtime/package/elf-check.sh "$RUNNER_TEMP/s25/xnuhost" "$RUNNER_TEMP/s25/ikernel"
+      - name: Put them into the official 0.1.114 package
+        env:
+          VERSION: 0.1.114-s25.1
+        run: |
+          set -euo pipefail
+          name=oneios-runtime-0.1.114-arm64.tar.zst
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name" \
+            "https://github.com/akshaynexus/OneiOS/releases/download/v0.1.114/$name"
+          mkdir -p "$RUNNER_TEMP/package"
+          out="oneios-runtime-$VERSION-arm64.tar.zst"
+          python3 .github/scripts/s25-package.py "$RUNNER_TEMP/$name" "$RUNNER_TEMP/s25" "$VERSION" "$GITHUB_SHA" \
+            "$RUNNER_TEMP/package/$out"
+          (cd "$RUNNER_TEMP/package" && sha256sum "$out" > "$out.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oneios-runtime-s25
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: s25-programs
