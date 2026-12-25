@@ -46,7 +46,8 @@ def main():
         assert 0.9 < len(body) / len(before) < 1.1, f"{path}: {len(before)} -> {len(body)} bytes"
         print(f"::notice::{path} {len(before)} -> {len(body)} bytes {hashlib.sha256(body).hexdigest()}")
         # What the official program names and this one does not. Paths of the compiler and crates differ by build.
-        gone = sorted(w.decode() for w in words(before) - words(body) if not re.search(rb"rust|cargo|/src/|\.rs", w))
+        # Mangled Rust symbols (Nt, INt) differ by crate hash.
+        gone = sorted(w.decode() for w in words(before) if w not in body and not re.search(rb"rust|cargo|/src/|\.rs|Nt|_ZN|Cs[a-z0-9]", w))
         print(f"::notice::{path}: {len(words(before))} words, {len(gone)} not in the new one: {' '.join(gone)[:3000]}")
         fresh[path] = body
     for f in manifest["files"]:

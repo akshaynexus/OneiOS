@@ -23,6 +23,12 @@ jobs:
         env:
           SKIP_TOOL_BUILD: '1'
         run: .github/scripts/setup-build.sh
+      - name: Use the compiler of the official 0.1.114
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,aarch64-unknown-none --no-self-update
+          rustc +1.100.1 -vV | grep -q 'commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf'
+          echo RUSTUP_TOOLCHAIN=1.100.1 >> "$GITHUB_ENV"
       - name: Build oneios-tool
         run: |
           set -euo pipefail
@@ -54,7 +60,12 @@ jobs:
           (cd "$dst" && sha256sum xnuhost ikernel > SHA256SUMS && cat SHA256SUMS)
       - name: Name the compiler
         run: |
-          echo "::notice::$(rustc -V), $(grep -aoE 'rustc/[0-9a-f]{40}' "$RUNNER_TEMP/s25/xnuhost" | sort -u | tr '\n' ' ')"
+          set -euo pipefail
+          for f in xnuhost ikernel; do
+            found=$(grep -aoE 'rustc/[0-9a-f]{40}' "$RUNNER_TEMP/s25/$f" | sort -u | tr '\n' ' ')
+            echo "::notice::$f: $found"
+            [ "$found" = 'rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf ' ]
+          done
       - name: Check that Android can load them
         run: sh runtime/package/elf-check.sh "$RUNNER_TEMP/s25/xnuhost" "$RUNNER_TEMP/s25/ikernel"
       - name: Put them into the official 0.1.114 package
