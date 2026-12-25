@@ -119,7 +119,7 @@ fn device_note(name: &str) -> Option<&'static str> {
         "galaxy-s26" | "galaxy-s26-exynos" => Some("On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI."),
         "galaxy-s24-exynos" => Some("On the Exynos Galaxy S24 (SM-S921B) this app makes iOS 27.3 (24C69) or 27.2.1 (24B156) and starts it with engine=ikernel (iKernel takeover): a contributor's SM-S921B ran sessions of up to 30 minutes at 120 Hz with touch and the camera, reclaiming into zram during the session, and returned to One UI in place each time. Hosted XNU stays 2D. A return that fails restarts the phone into One UI."),
         "galaxy-a35" => Some("Experimental hosted-only Galaxy A35 5G (SM-A356B, Exynos 1380): iOS 16.5 (20F66), 2D display. A contributor reached the lock screen; touch and return to One UI still need verification."),
-        "galaxy-a07" => Some("Experimental hosted-only Galaxy A07 4G (SM-A075 / a07, MediaTek Helio G99): iOS 16.5 (20F66), software 2D display only - the Mali-G57 MC2 has no 3D backend in this tree. Nothing has run on an A07: no phone boot, no touch, no return to One UI. A07 5G (SM-A076) is not covered, and the port also needs an unlockable bootloader and root, which the A07's firmware has been reported to remove."),
+        "galaxy-a07" => Some("Experimental hosted-only Galaxy A07 4G (SM-A075 / a07, MediaTek Helio G99): iOS 16.5 (20F66), software 2D display only - the Mali-G57 MC2 has no 3D backend in this tree. Nothing has run on an A07: no phone boot, no touch, no return to One UI. A07 5G (SM-A076) is not covered. It needs root, and temporary root is enough: no bootloader unlock and no flashing, though the OEM-unlocking toggle has been reported removed on this model from One UI 8/8.5."),
         "galaxy-a56" => Some("On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27. iOS 16.5 reached the lock screen there only in another fork (Musicalista/OneiOS-A56), and touch did not work there; this app's A56 path has not run on an A56 yet. A return that fails restarts the phone into One UI."),
         "galaxy-s25-fe" => Some("Experimental Galaxy S25 FE (SM-S731* / r13s, Exynos 2400 / s5e9945): offers iOS 27.3 (24C69) and 27.2.1 (24B156) with iKernel settings aligned to the Exynos Galaxy S24 (1080x2340@120 fallback, treble display/haptics, pitch scanout, proactive zram reclaim); hosted XNU stays 2D. Boot, touch, hardware bridges, and in-place return to One UI are not yet verified on an S25 FE. A return that fails restarts the phone into One UI."),
         _ => None,
@@ -194,6 +194,8 @@ mod tests {
         assert_eq!(row["tested"], false);
         let note = row["note"].as_str().expect("galaxy-a07 warning note");
         assert!(note.contains("A07 4G") && note.contains("Mali-G57") && note.contains("SM-A076"));
+        // The root requirement the app tells the owner: temporary root is enough, no unlock and no flashing.
+        assert!(note.contains("temporary root is enough") && note.contains("no bootloader unlock"));
     }
 
     #[test]

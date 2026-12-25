@@ -9,7 +9,8 @@
 # on a different chip and is NOT covered by this file or by that row.
 #
 # Marks as in docs/s25.md and docs/a07-4g.md: [F] read in a source or on a phone, [I] inferred, [U] unknown until one
-# runs. Nothing here was read on a phone in this session: an A07 4G was not attached, and no session has ever run on
+# runs. Root: temporary root is enough (docs/a07-4g.md section 6) - this port needs no bootloader unlock and flashes
+# nothing. Nothing here was read on a phone in this session: an A07 4G was not attached, and no session has ever run on
 # this SoC in this tree. The firmware facts are [F] from two independent public reads of retail SM-A075F units (their
 # sources are listed in docs/a07-4g.md); every runtime behaviour is [U].
 
@@ -24,7 +25,7 @@ takeover = false                     # hosted sessions only: nothing about displ
 form = "bar"
 android_os = "Android 15 / One UI 7 at launch; units now report Android 16 (One UI 8.5) and later"  # [F]
 kernel = "6.12.x GKI, 4 KiB pages (abA075FXXU1AYG5, abA075FXXS4BZB6)"  # [F] /proc/version on retail units
-root = "[U] none known. The port needs an unlocked bootloader + KernelSU/Magisk; see 'Root and bootloader' in docs/a07-4g.md"
+root = "[F] root is required; temporary (RAM) root is enough - no bootloader unlock, no flashing (docs/a07-4g.md section 6). [U] whether a temporary root on this platform survives the switch"
 
 [cpu]
 # [F] the SoC's CPU identification: 2 x Cortex-A76 (ARMv8.2-A, r4p0) up to 2.2 GHz and 6 x Cortex-A55 (r2p0) up to
