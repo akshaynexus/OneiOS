@@ -785,7 +785,7 @@ Host-tested only, **not booted**. No registration, data, SMS or call has been
 observed on this model. Do not use it for emergency or otherwise critical calls.
 
 1. In One UI, use an ordinary active SIM and confirm that mobile data works with Wi-Fi off.
-2. Set `native-cellular=1`. With iOS stopped, run `oneios-tool phone ikernel sync-v54`, which
+2. Set `native-cellular=1`. With iOS stopped, run `oneios-tool phone ikernel sync-v54` or the app's iKernel repair, which
    restores CommCenter and the call services and records the modem firmware version.
 3. With two active SIMs, set `ONEIOS_CELL_SLOT` or choose the data line in iOS. The worker
    does not guess.
