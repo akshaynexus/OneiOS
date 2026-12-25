@@ -52,6 +52,9 @@ jobs:
           file "$dst/xnuhost" "$dst/ikernel"
           git rev-parse HEAD > "$dst/commit"
           (cd "$dst" && sha256sum xnuhost ikernel > SHA256SUMS && cat SHA256SUMS)
+      - name: Name the compiler
+        run: |
+          echo "::notice::$(rustc -V), $(grep -aoE 'rustc/[0-9a-f]{40}' "$RUNNER_TEMP/s25/xnuhost" | sort -u | tr '\n' ' ')"
       - name: Check that Android can load them
         run: sh runtime/package/elf-check.sh "$RUNNER_TEMP/s25/xnuhost" "$RUNNER_TEMP/s25/ikernel"
       - name: Put them into the official 0.1.114 package

@@ -3,7 +3,7 @@
 
   s25-package.py OFFICIAL.tar.zst NEW_DIR VERSION COMMIT OUT.tar.zst
 """
-import hashlib, io, json, subprocess, sys, tarfile
+import hashlib, io, json, re, subprocess, sys, tarfile
 
 OFFICIAL = "d5797992c9aa7a29d539399d9c077cb360b8f2e81b4ff7c1af5313caa30431b6"  # v0.1.114
 SWAP = ("bin/xnuhost", "bin/ikernel")
@@ -27,6 +27,10 @@ def check(members):
     return manifest, files
 
 
+def words(body):
+    return set(re.findall(rb"[A-Za-z_][A-Za-z0-9_./-]{9,60}", body))
+
+
 def main():
     source, new_dir, version, commit, out = sys.argv[1:]
     with open(source, "rb") as f:
@@ -41,6 +45,9 @@ def main():
         assert body[:20] == before[:20], f"{path}: another ELF kind"
         assert 0.9 < len(body) / len(before) < 1.1, f"{path}: {len(before)} -> {len(body)} bytes"
         print(f"::notice::{path} {len(before)} -> {len(body)} bytes {hashlib.sha256(body).hexdigest()}")
+        # What the official program names and this one does not. Paths of the compiler and crates differ by build.
+        gone = sorted(w.decode() for w in words(before) - words(body) if not re.search(rb"rust|cargo|/src/|\.rs", w))
+        print(f"::notice::{path}: {len(words(before))} words, {len(gone)} not in the new one: {' '.join(gone)[:3000]}")
         fresh[path] = body
     for f in manifest["files"]:
         if f["path"] in fresh:
