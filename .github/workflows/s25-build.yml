@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,aarch64-unknown-none --no-self-update
-          rustc +1.100.1 -vV | grep -q 'commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf'
+          rustc +1.100.1 -vV | grep 'commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf' > /dev/null
           echo RUSTUP_TOOLCHAIN=1.100.1 >> "$GITHUB_ENV"
       - name: Build oneios-tool
         run: |
@@ -190,7 +190,7 @@ jobs:
           cp -R "$app" "$RUNNER_TEMP/ios/OneInstaller.app"
           for f in TrollStoreLite trollstorehelper; do
             file "$RUNNER_TEMP/ios/OneInstaller.app/$f"
-            ldid -e "$RUNNER_TEMP/ios/OneInstaller.app/$f" | grep -q platform-application
+            ldid -e "$RUNNER_TEMP/ios/OneInstaller.app/$f" | grep platform-application > /dev/null
           done
           tar -czf "$RUNNER_TEMP/ios-parts.tar.gz" -C "$RUNNER_TEMP/ios" .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
