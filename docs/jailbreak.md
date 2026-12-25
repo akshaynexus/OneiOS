@@ -67,6 +67,11 @@ The pure-Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak
   SELinux denies hard links
 - Stripping of setuid (`04000`) and setgid (`02000`) mode bits on extraction
 
+On a phone without `/var/jb/usr/bin/dpkg`, `install-jailbreak` copies the whole bootstrap, owned by root. An
+existing `dpkg` keeps its packages, and only Sileo, `oneios-ipa` and `uicache` are replaced. The boot-time
+`com.oneios.uicache` job is added when the root is prepared next: the app's repair, `prepare-v54` or `sync-v54`.
+A Linux host without the iPhoneOS SDK can pass a helper built on a Mac in `ONEIOS_IPA`.
+
 The bootstrap includes `oneios-ipa` and the OneiOS `uicache` shim; the installer app itself is not part of it —
 see OneInstaller below. `uicache` is a drop-in replacement for Procursus uikittools-ng's `uicache` (same options
 `-a -f -p -s -u -r -l -i -v -h`, same order of operations): `-p` mounts a `/var/jb/Applications` bundle

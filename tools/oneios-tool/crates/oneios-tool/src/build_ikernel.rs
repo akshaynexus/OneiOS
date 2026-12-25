@@ -1125,9 +1125,50 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     }
 }
 
+fn build_ipa_tool(root: &Path) -> Result<PathBuf> {
+    let store_dir = root.join("out/userland/store");
+    fs::create_dir_all(&store_dir).map_err(|e| format!("mkdir {}: {e}", store_dir.display()))?;
+    let ipa_tool = store_dir.join("oneios-ipa");
+    let store = root.join("userland/store");
+    let clang = root.join("scripts/ios/ios-clang");
+    let mut compile = Command::new(&clang);
+    compile
+        .current_dir(&root)
+        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-Iuserland/store"])
+        .arg(store.join("oneios_codesign_core.c"))
+        .arg(store.join("oneios_adhocsign.m"))
+        .arg(store.join("oneios_ipainstall.m"))
+        .arg(store.join("oneios_ipa.m"))
+        .args(["-framework", "Foundation", "-lz", "-o"])
+        .arg(&ipa_tool);
+    let status = compile.status().map_err(|e| format!("run {}: {e}", clang.display()))?;
+    if !status.success() {
+        return Err(format!("oneios-ipa compile failed: {status}"));
+    }
+    let entitlements = store.join("oneios-ipa.entitlements");
+    let status = Command::new("ldid")
+        .arg(format!("-S{}", entitlements.display()))
+        .arg("-Icom.oneios.ipa")
+        .arg(&ipa_tool)
+        .status()
+        .map_err(|e| format!("run ldid: {e}"))?;
+    if !status.success() {
+        return Err(format!("ldid failed to sign oneios-ipa: {status}"));
+    }
+    Ok(ipa_tool)
+}
+
 fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     job::step("assemble opt-in rootless jailbreak bootstrap (Procursus + Sileo)");
-    let opts = crate::jailbreak::BuildOptions::default();
+    // A Linux host without the iPhoneOS SDK can use the helper that a Mac built and signed.
+    let ipa_tool = match std::env::var_os("ONEIOS_IPA") {
+        Some(path) => PathBuf::from(path),
+        None => build_ipa_tool(&ctx.root)?,
+    };
+    if !ipa_tool.is_file() {
+        return Err(format!("no oneios-ipa at {}", ipa_tool.display()));
+    }
+    let opts = crate::jailbreak::BuildOptions { oneios_ipa: Some(ipa_tool), ..Default::default() };
     let manifest = crate::jailbreak::build_jailbreak_bundle(&ctx.root, &opts)?;
     let dir = ctx.root.join(crate::jailbreak::CACHE_REL_DIR);
     Ok(vec![dir.join(&manifest.archive_name), dir.join("manifest.json"), dir.join("manifest.txt")])
