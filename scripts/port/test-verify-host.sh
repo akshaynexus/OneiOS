@@ -30,6 +30,7 @@ phone() {
       mkdir -p "$T/root/dev/dri" "$T/root/sys/class/drm/renderD128/device"
       : > "$T/root/dev/dri/renderD128"
       echo DRIVER=sgpu > "$T/root/sys/class/drm/renderD128/device/uevent" ;;
+    mali) mkdir -p "$T/root/dev"; : > "$T/root/dev/mali0" ;;
   esac
   FAKE_MODEL=$1 FAKE_DEVICE=$2 FAKE_SOC=$3 FAKE_BOARD=$4
   export FAKE_MODEL FAKE_DEVICE FAKE_SOC FAKE_BOARD
@@ -114,5 +115,19 @@ phone SM-S931B pa1q SM8750 sun none;       expect 0 "kgsl chipid: none" "a KGSL-
 phone SM-S928U pa3q SM8750 sun kgsl;       expect 2 "soc=SM8750 (expected SM8650)" "an S24 model on an SM8750 is refused"
 phone SM-S931B pa3q SM8750 sun kgsl;       expect 2 "device=pa3q (expected pa1q)" "a base S25 model with the Ultra's codename is refused"
 phone SM-A566E a56x SM8650 x kgsl;         expect 2 "expected s5e8855" "an A56 model on another SoC is refused"
+# The Galaxy A07 4G (docs/a07-4g.md): SM-A075*, a07, MT6789 (or MT6789V/CD) on board mt6789; Mali behind /dev/mali0.
+phone SM-A075F a07 MT6789V/CD mt6789 mali; expect 0 "profile ok (a07)" "the SM-A075F A07 4G passes"
+grep -qF "mali node: /dev/mali0" "$T/out" || fail "the A07's Mali node line"
+for m in SM-A075B SM-A075M SM-A075F/DS; do
+  phone "$m" a07 MT6789 mt6789 mali;      expect 0 "profile ok (a07)" "the A07 4G $m passes"
+done
+phone SM-A075F a07 MT6789 mt6789 none;   expect 0 "mali node: none at /dev/mali0" "an A07 without /dev/mali0 says 2D"
+phone SM-A075F a07 "" mt6789 mali;       expect 0 "profile ok (a07)" "an A07 with empty ro.soc.model and board=mt6789 passes"
+phone SM-A075F a07 MT6789 "" mali;       expect 0 "profile ok (a07)" "an A07 with empty ro.board.platform and ro.soc.model=MT6789 passes"
+phone SM-A075F a07 "" "" mali;           expect 2 "no soc and no board" "an A07 with neither SoC nor board is refused"
+phone SM-A075F a07 MT6835 mt6835 mali;  expect 2 "expected MT6789 or MT6789V/CD" "an A07 model on the A07 5G's SoC is refused"
+phone SM-A075F a07 MT6789 mt6835 mali;  expect 2 "expected mt6789" "an A07 model on the A07 5G's board is refused"
+phone SM-A076B a07x MT6835 mt6835 none; expect 2 "unsupported model" "the A07 5G is a different phone and is refused"
+phone SM-A075F a07x MT6789 mt6789 mali; expect 2 "device=a07x (expected a07)" "an A07 model with another codename is refused"
 phone SM-G991B o1s s5e9840 exynos2100 none; expect 2 "unsupported model" "another phone is refused"
 echo "verify-host tests: $pass passed"
