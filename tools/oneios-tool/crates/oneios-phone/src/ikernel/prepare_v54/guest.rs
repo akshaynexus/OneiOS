@@ -223,7 +223,7 @@ impl Payload {
     pub(super) fn load(stage: &Path, config: &str, model: &str, os_build: &str) -> Result<Self> {
         let runtime = stage.join("runtime");
         let bundle = check_bundle(stage)?;
-        let camera_zoom = model.starts_with("SM-S948") && os_build == "24B156";
+        let camera_zoom = model.starts_with("SM-S948") && matches!(os_build, "24B156" | "24C69");
         let mut files = Vec::new();
         let mut camera_zoom_found = false;
         for (rel, mode) in pack::ikernel_guest_files_in(&runtime.join(pack::IKERNEL_GUEST)) {
@@ -238,7 +238,7 @@ impl Payload {
         }
         ensure!(
             !camera_zoom || camera_zoom_found,
-            "SM-S948/24B156 camera zoom shim missing. Update the OneiOS runtime"
+            "SM-S948/24B156 or 24C69 camera zoom shim missing. Update the OneiOS runtime"
         );
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
             let mode = if name == "reims-graphics" { 0o755 } else { 0o644 };
@@ -901,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn camera_zoom_shim_is_prepared_only_for_s948_24b156() {
+    fn camera_zoom_shim_is_prepared_for_s948_24b156_and_24c69_only() {
         let (stage, _guard) = super::super::tests::fixture();
         let guest = legacy_kit(&stage);
         let camera_zoom_rel = pack::IKERNEL_CAMERA_ZOOM;
@@ -914,10 +914,16 @@ mod tests {
         let unsupported = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         assert!(!unsupported.camera_zoom);
         assert!(!unsupported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
+        let other_host_24c69 = Payload::load(&stage, "", "SM-S928B", "24C69").unwrap();
+        assert!(!other_host_24c69.camera_zoom);
+        assert!(!other_host_24c69.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
         let newer_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
-        assert!(!newer_build.camera_zoom);
+        assert!(newer_build.camera_zoom);
         assert!(newer_build.stamp.contains(":cam3"));
-        assert!(!newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
+        assert!(newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
+        let unknown_build = Payload::load(&stage, "", "SM-S948B", "24C70").unwrap();
+        assert!(!unknown_build.camera_zoom);
+        assert!(!unknown_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
 
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
@@ -937,6 +943,7 @@ mod tests {
 
         fs::remove_file(guest.join(camera_zoom_rel)).unwrap();
         assert!(Payload::load(&stage, "", "SM-S948B", "24B156").is_err());
+        assert!(Payload::load(&stage, "", "SM-S948B", "24C69").is_err());
         assert!(!Payload::load(&stage, "", "SM-S928B", "24B156").unwrap().camera_zoom);
     }
 

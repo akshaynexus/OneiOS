@@ -27,3 +27,16 @@ bool oneios_camera_zoom_map_rear_photo(const double *factors, size_t factor_coun
     }
     return true;
 }
+int64_t oneios_camera_zoom_map_video_device(int64_t mode, int64_t device)
+{
+    enum {
+        capture_mode_video = 1,
+        capture_device_front_auto = 1,
+        capture_device_back_wide = 2,
+        capture_device_back_triple = 7,
+    };
+
+    if (mode != capture_mode_video || device < 0 || device > capture_device_back_triple ||
+        device == capture_device_front_auto) return device;
+    return capture_device_back_wide;
+}
