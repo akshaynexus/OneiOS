@@ -9,6 +9,8 @@ ROOT=$D/ikernel-root
 TOOL=$D/runtime/bin/oneios-tool
 JB=$ROOT/private/var/jb
 OK=0
+# Folders made here must be readable for iOS apps, whatever the root shell uses.
+umask 022
 
 say() { echo "$*"; }
 die() { echo "STOPPED: $*"; exit 1; }
@@ -73,7 +75,7 @@ jailbreak_on() {
     say "Unpacking..."
     rm -rf "$new"
     mkdir "$new" || die "cannot write to the iOS files"
-    $b tar -xzf "$1" -C "$new" || { rm -rf "$new"; die "the archive is damaged or the phone is full"; }
+    $b tar -xpzf "$1" -C "$new" || { rm -rf "$new"; die "the archive is damaged or the phone is full"; }
     for f in usr/bin/dpkg usr/bin/apt-get usr/bin/ldid usr/bin/uicache usr/bin/oneios-ipa \
         Applications/Sileo.app/Sileo Applications/OneInstaller.app/TrollStoreLite; do
         [ -x "$new/$f" ] || { rm -rf "$new"; die "the archive has no $f"; }
