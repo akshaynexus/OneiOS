@@ -332,8 +332,8 @@ and has not been run on a phone; the runtime package there needs the Android NDK
 |---|---|---|
 | `crosvm` | `out/gunyah/host/crosvm` | the NDK, Rust 1.85.1, meson, libclang |
 | `edk2` | `out/gunyah/host/edk2-gunyah.fd` | gcc-aarch64-linux-gnu (native gcc on arm64), nasm, iasl, uuid-dev |
-| `host-mods` | `out/gunyah/host/mods/*.ko` | make, awk, xz, unzip; the DDK archives are fetched by `oneios-tool` (no Docker) |
-| `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | make, awk, xz, unzip; aarch64-linux-gnu-gcc or the pinned upstream `kapi_check` fallback (no Docker) |
+| `host-mods` | `out/gunyah/host/mods/*.ko` | make, awk, xz, unzip; `pahole`/`dwarves` optional for module BTF; the DDK archives are fetched by `oneios-tool` (no Docker) |
+| `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | make, awk, xz, unzip; `pahole`/`dwarves` optional for module BTF; aarch64-linux-gnu-gcc or the pinned upstream `kapi_check` fallback (no Docker) |
 | `loaders` | `out/gunyah/efi/UniXNU.efi`, `DarwinBoot.efi` | Clang, `external/Droid-VM-UniXNU` |
 | `policies` | `out/gunyah/verified-root/` (owner key, `RootAnchor.c`, `root-policies.bin`) | openssl, the image set |
 | `adt` | `out/gunyah/efi/kernel.kc.adt`, `kernel.kc.trustcache` | `external/UniXNU-droidvm`, the kernel inputs |

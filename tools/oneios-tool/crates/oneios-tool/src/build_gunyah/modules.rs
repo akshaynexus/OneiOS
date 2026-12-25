@@ -473,6 +473,15 @@ fn tool_in(clang_bin: Option<&Path>, name: &str) -> Option<PathBuf> {
     worker_tool(name)
 }
 
+/// Extra Kbuild arguments: without pahole, disable module BTF so Kbuild skips the pahole step.
+fn btf_make_args(pahole: bool) -> &'static [&'static str] {
+    if pahole {
+        &[]
+    } else {
+        &["CONFIG_DEBUG_INFO_BTF_MODULES="]
+    }
+}
+
 /// Runs `make -C KDIR M=BUILD ARCH=arm64 LLVM=1 LLVM_IAS=1 modules`, then strips the .ko with the same LLVM.
 fn build_module(
     ctx: &Ctx,
@@ -500,20 +509,20 @@ fn build_module(
     if m_dir.to_string_lossy().chars().any(char::is_whitespace) {
         return Err(format!("module build folder {} contains whitespace", m_dir.display()));
     }
+    // The pinned DDK .config enables CONFIG_DEBUG_INFO_BTF_MODULES, whose modfinal step runs `pahole`; the old
+    // Docker images shipped it, ordinary hosts may not (GitHub's ubuntu-24.04 runner does not). Without pahole
+    // Kbuild can still link the module, just without module BTF; pass the config override so it skips that step.
+    let btf = worker_tool("pahole").is_some();
+    let mut command = Command::new(&make);
+    command
+        .arg("-C")
+        .arg(&tree.kdir)
+        .arg(format!("M={}", m_dir.display()))
+        .args(["ARCH=arm64", "LLVM=1", "LLVM_IAS=1", "modules"])
+        .args(btf_make_args(btf));
+    let command = command.arg(format!("-j{}", ctx.jobs)).env("PATH", &path).env("JOBS", ctx.jobs.to_string());
     job::step(label);
-    crate::build_ikernel::logged(
-        Command::new(&make)
-            .arg("-C")
-            .arg(&tree.kdir)
-            .arg(format!("M={}", m_dir.display()))
-            .args(["ARCH=arm64", "LLVM=1", "LLVM_IAS=1", "modules"])
-            .arg(format!("-j{}", ctx.jobs))
-            .env("PATH", &path)
-            .env("JOBS", ctx.jobs.to_string()),
-        &ctx.log(log_name),
-        label,
-        |_| {},
-    )?;
+    crate::build_ikernel::logged(command, &ctx.log(log_name), label, |_| {})?;
     let ko = m_dir.join(format!("{module}.ko"));
     need(&ko, "the DDK build")?;
     let strip =
@@ -995,5 +1004,11 @@ mod tests {
         assert!(!source.contains("Command::new(\"docker\")"));
         assert!(!source.contains("std::env::var_os(\"DOCKER\")"));
         assert!(source.contains("ruzstd"));
+    }
+
+    #[test]
+    fn module_btf_is_skipped_when_pahole_is_missing() {
+        assert_eq!(btf_make_args(true), &[] as &[&str]);
+        assert_eq!(btf_make_args(false), &["CONFIG_DEBUG_INFO_BTF_MODULES="]);
     }
 }

@@ -444,6 +444,9 @@ fn extra_packages(pm: Pm) -> Vec<&'static str> {
             if native {
                 list.extend(["libbpf-dev", "libelf-dev", "zlib1g-dev", "libzstd-dev"]);
             }
+            if worker_tool("pahole").is_none() {
+                list.push("dwarves");
+            }
         }
         Pm::Pacman => {
             if !has_dispatch() {
@@ -460,6 +463,9 @@ fn extra_packages(pm: Pm) -> Vec<&'static str> {
             }
             if native {
                 list.extend(["libbpf", "libelf", "zlib", "zstd"]);
+            }
+            if worker_tool("pahole").is_none() {
+                list.push("dwarves");
             }
         }
         Pm::Termux => {

@@ -402,7 +402,9 @@ and Clang stay under `out/gunyah/ddk`
 three branches), and are reused on later runs. crosvm needs the Android NDK (`ANDROID_NDK_HOME`; an arm64 host uses
 the NDK's aarch64 sysroot through its own Clang), Rust 1.85.1 (`rustup toolchain install 1.85.1`), meson and
 libclang. The firmware needs edk2's usual tools (gcc-aarch64-linux-gnu on x86-64, native gcc on arm64, nasm, iasl,
-uuid-dev) and Clang. The disk is written in Rust; no dosfstools or mtools are needed.
+uuid-dev) and Clang. Module BTF is generated when `pahole` (package `dwarves`) is on PATH; otherwise Kbuild is told
+`CONFIG_DEBUG_INFO_BTF_MODULES=` and links the same modules without module BTF. The disk is written in Rust; no
+dosfstools or mtools are needed.
 
 ### On-phone setup with the guest kit
 

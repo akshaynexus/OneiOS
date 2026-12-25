@@ -1323,9 +1323,9 @@ jobs:
   gunyah-host:
     # The Galaxy S25 Gunyah runtime's host files (docs/gunyah.md section 9), built by default for every runtime package:
     # crosvm (NDK, Rust 1.85.1), the edk2 firmware (gcc-aarch64-linux-gnu, nasm, iasl), the three GKI 6.6 host modules
-    # and the gh-hugepage-reserve KernelSU module (the pinned Android DDK container). runtime-package puts them in
-    # lib/gunyah with `build package --with-gunyah`. A main build keeps them in the cache, keyed by their inputs.
-    # Stay on GitHub-hosted ubuntu-24.04 so Docker is available whenever the host-files cache misses.
+    # and the gh-hugepage-reserve KernelSU module (built directly from the pinned Android DDK archives, no Docker).
+    # runtime-package puts them in lib/gunyah with `build package --with-gunyah`. A main build keeps them in the cache,
+    # keyed by their inputs.
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
@@ -1368,9 +1368,10 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           # meson: libepoxy; libclang-dev: crosvm's bindgen; gcc-aarch64-linux-gnu, nasm, acpica-tools (iasl),
-          # uuid-dev: edk2; gawk, xz-utils, unzip: the pinned DDK archives and hugepage ABI helper (no Docker).
+          # uuid-dev: edk2; gawk, xz-utils, unzip: the pinned DDK archives and hugepage ABI helper (no Docker);
+          # dwarves (pahole): module BTF generation in the DDK kernel tree.
           sudo apt-get install -y -qq --no-install-recommends meson ninja-build pkg-config clang libclang-dev \
-            gcc-aarch64-linux-gnu nasm acpica-tools uuid-dev gawk xz-utils unzip
+            gcc-aarch64-linux-gnu nasm acpica-tools uuid-dev gawk xz-utils unzip dwarves
           # crosvm's pin builds with Cris's Rust release (build_gunyah::CROSVM_RUST).
           rustup toolchain install 1.85.1 --profile minimal \
             --target aarch64-linux-android,aarch64-unknown-none-softfloat --no-self-update
