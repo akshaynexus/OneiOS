@@ -116,8 +116,8 @@ jobs:
           retention-days: 1
 
   ios-parts:
-    # GitHub gave this fork no xcode-27 machine. Everything here targets iOS 26, so the iOS 26.5 SDK will do.
-    runs-on: macos-26
+    # GitHub had no free arm64 Mac. Everything here targets iOS 26, so the iOS 26.5 SDK will do.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     env:
       # The commit that upstream's userland/OneInstaller names (2.1.3).
