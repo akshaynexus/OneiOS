@@ -3398,6 +3398,24 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.
 
+### Native iKernel extended attributes
+
+The native filesystem stores guest extended attributes in Linux's `user.*` namespace.
+`listxattr` and `flistxattr` return the guest names without that prefix and omit
+iKernel's private ownership, mode and document metadata. The path form honors
+`XATTR_NOFOLLOW`. A zero-sized buffer requests the required length, and a short
+buffer returns `ERANGE`.
+
+Happ stores subscription attributes on its subscription directory. Returning an
+empty attribute list prevented the app from reading them after a successful
+download. The regression test `path::tests::extended_attribute_lists_expose_only_guest_names`
+checks path and descriptor queries, buffer errors and private attribute filtering.
+
+On the Galaxy S25 Ultra (SM-S938B), the test passed on Android and the rebuilt
+iKernel exposed `Subscription.Attributes` in the guest. Happ displayed the
+subscription and its refresh logged HTTP 200, 12 servers and `UPDATED subscription`.
+The VPN tunnel itself was not tested.
+
 ### Native iKernel modem bridge
 
 In Takeover, a guest power-on request starts QMUX1 discovery on the modem worker. The link comes
