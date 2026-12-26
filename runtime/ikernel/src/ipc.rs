@@ -2255,7 +2255,7 @@ fn copyin(name: u32, disposition: u32, id_out: &mut u32, right_out: &mut u8) -> 
     true
 }
 
-fn trailer_size(options: u64) -> u32 {
+pub(crate) fn trailer_size(options: u64) -> u32 {
     const kSizes: [u32; 8] = [8, 12, 20, 52, 60, 68, 68, 68];
     kSizes[((options >> 24) & 7) as usize]
 }
@@ -2904,7 +2904,7 @@ fn dequeue(id: u32) -> *mut Msg {
 }
 
 pub(crate) fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
-    receive_of(name, 0, options, (buf, 0), cap, timeout_ms, out_size, None, None)
+    receive_of(name, 0, options, (buf, 0), cap, timeout_ms, out_size, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2918,6 +2918,7 @@ fn receive_of(
     out_size: &mut u32,
     mut out_member: Option<&mut u32>,
     mut out_more: Option<&mut bool>,
+    stack_top: Option<&mut u64>,
 ) -> u64 {
     if let Some(m) = out_more.as_deref_mut() {
         *m = false;
@@ -3034,9 +3035,21 @@ fn receive_of(
             }
         }
         if !got.is_null() {
-            if finish_copyout_msg(got, &meta, buf, options, aux).is_err() {
+            // The receive already checked message plus trailer against cap. Copy
+            // straight to the final stack slot so a fault rolls back acquired rights
+            // and mappings without staging a second copy in guest memory.
+            let destination = if let Some(top) = stack_top.as_deref() {
+                let full = u64::from(meta.size) + u64::from(trailer_size(options));
+                ((*top - full) & !7).max(buf as u64) as *mut u8
+            } else {
+                buf
+            };
+            if finish_copyout_msg(got, &meta, destination, options, aux).is_err() {
                 *out_size = 0;
                 return MACH_RCV_INVALID_DATA as u64;
+            }
+            if let Some(top) = stack_top {
+                *top = destination as u64;
             }
             if meta.io_interest != 0 {
                 let _h = IpcHold::new();
@@ -5915,6 +5928,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
             &mut out_size,
             None,
             None,
+            None,
         );
     }
     MACH_MSG_SUCCESS as u64
@@ -5955,8 +5969,10 @@ pub fn receive_watched(
     out_size: &mut u32,
     out_member: Option<&mut u32>,
     out_more: Option<&mut bool>,
+    stack_top: Option<&mut u64>,
 ) -> u64 {
-    receive_of(name, key, options, (buf as *mut u8, 0), size, 0, out_size, out_member, out_more)
+    let size = stack_top.as_deref().map_or(size, |top| u64::from(size).min(top.saturating_sub(buf)) as u32);
+    receive_of(name, key, options, (buf as *mut u8, 0), size, 0, out_size, out_member, out_more, stack_top)
 }
 
 #[cfg(test)]
@@ -7864,7 +7880,8 @@ mod tests {
                 128,
                 &mut rsize,
                 Some(&mut member),
-                Some(&mut more)
+                Some(&mut more),
+                None
             ),
             0
         );
@@ -7879,7 +7896,8 @@ mod tests {
                 128,
                 &mut rsize,
                 Some(&mut member),
-                Some(&mut more)
+                Some(&mut more),
+                None
             ),
             0
         );

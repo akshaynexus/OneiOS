@@ -2068,24 +2068,6 @@ fn send_space(fd: c_int) -> c_int {
     (buf / 2).saturating_sub(queued).max(1)
 }
 
-// Move upwards in bounded chunks, from the end in case the guest ranges overlap.
-fn move_message(src: u64, dst: u64, mut count: u64) -> bool {
-    if src == dst {
-        return true;
-    }
-    let mut chunk = [0u8; 1024];
-    while count != 0 {
-        let len = count.min(chunk.len() as u64);
-        count -= len;
-        if !copy_in(chunk.as_mut_ptr().cast(), src + count, len as usize)
-            || !copy_out(dst + count, chunk.as_ptr().cast(), len as usize)
-        {
-            return false;
-        }
-    }
-    true
-}
-
 /// Produce an event while the knote is active. May drop g_lock to receive a message.
 fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
     let ok = produce_inner(i, out, data_top, data_bottom, stack_data);
@@ -2175,22 +2157,29 @@ fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_botto
             let key = k.port_key;
             let (fflags, ext0, ext1) = (k.kev.fflags, k.kev.ext[0], k.kev.ext[1]);
             if fflags & MACH_RCV_MSG != 0 {
-                let mut buf = ext0;
-                let mut cap = ext1 as u32;
                 let opts = fflags as u64 | 0x4 /*LARGE*/;
-                let top = data_top.map(|t| t as *mut u64);
-                if cap == 0 {
-                    if let Some(t) = top {
-                        // SAFETY: t is the caller's data_top.
-                        cap = unsafe { *t - data_bottom } as u32;
-                        buf = data_bottom; // filled from the bottom, then moved to the top
-                    }
-                }
+                let use_data = ext1 == 0 && data_top.is_some();
+                let (mut buf, room) = if let Some(&top) = data_top.as_deref().filter(|_| use_data) {
+                    (data_bottom, top.saturating_sub(data_bottom))
+                } else {
+                    (ext0, ext1)
+                };
+                let cap = u32::try_from(room).unwrap_or(u32::MAX);
+                let mut stack = data_top.filter(|_| use_data && stack_data);
                 temp_unlock();
                 let mut got = 0u32;
                 let mut more = false;
-                let mut r =
-                    ipc::receive_watched(name, key, opts, buf, cap, &mut got, Some(&mut member), Some(&mut more));
+                let r = ipc::receive_watched(
+                    name,
+                    key,
+                    opts,
+                    buf,
+                    cap,
+                    &mut got,
+                    Some(&mut member),
+                    Some(&mut more),
+                    stack.as_deref_mut(),
+                );
                 if matches!(r, 0x10004002 | 0x10004003 | 0x10004009) {
                     // MACH_RCV_TIMED_OUT: another receiver took it. INVALID_NAME, PORT_DIED: the port it watched
                     // is gone. No event.
@@ -2199,18 +2188,8 @@ fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_botto
                     k.active = (r == 0x10004003) && k.activations != seen;
                     return false;
                 }
-                if r == 0 && stack_data && ext1 == 0 {
-                    if let Some(t) = top {
-                        let full = u64::from(got) + 68;
-                        // SAFETY: t is the caller's local cursor, not guest memory.
-                        let dst = unsafe { (*t).saturating_sub(full) } & !7u64;
-                        if dst < buf || !move_message(buf, dst, full) {
-                            r = ipc::MACH_RCV_INVALID_DATA as u64;
-                        } else {
-                            buf = dst;
-                            unsafe { *t = dst };
-                        }
-                    }
+                if let Some(top) = stack {
+                    buf = *top;
                 }
                 if r != 0 {
                     ilog!(
@@ -2883,7 +2862,10 @@ pub fn workloop_collect(
     }
     // A thread request fires once per poke (EV_ADD|EV_ENABLE); one still registered at
     // return does not ask for another round by itself.
-    let mut top = data_buf + data_size;
+    let Some(mut top) = data_buf.checked_add(data_size) else {
+        *data_left = data_size;
+        return 0;
+    };
     let write_out =
         |events: &[Kev]| list >= 8 && write_events(list, events) && copy_out(list - 8, (&raw const id).cast(), 8);
     // A change may have dropped g_lock. Check the current servicer.
@@ -3502,28 +3484,21 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         put_queue(kq);
         Sys::fail(err)
     };
-    let mut timeout_ns: i64 = -1;
-    if flags & KEVENT_FLAG_IMMEDIATE != 0 {
-        timeout_ns = 0;
-    }
-    if timeout_ptr != 0 {
+    let timeout_ns = if flags & KEVENT_FLAG_IMMEDIATE != 0 {
+        0
+    } else if timeout_ptr != 0 {
         let mut ts = [0i64; 2];
         if !copy_in(ts.as_mut_ptr().cast(), timeout_ptr, 16) {
             return fail_wait(d::EFAULT_);
         }
-        timeout_ns = ts[0].wrapping_mul(1000000000).wrapping_add(ts[1]);
-    }
-    let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if timeout_ns > 0 {
-        // SAFETY: only timed waits need a monotonic deadline.
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut deadline) };
-        deadline.tv_sec += (timeout_ns / 1000000000) as libc::time_t;
-        deadline.tv_nsec += (timeout_ns % 1000000000) as c_long;
-        if deadline.tv_nsec >= 1000000000 {
-            deadline.tv_sec += 1;
-            deadline.tv_nsec -= 1000000000;
+        if ts[0] < 0 || !(0..1_000_000_000).contains(&ts[1]) {
+            return fail_wait(d::EINVAL_);
         }
-    }
+        ts[0].saturating_mul(1_000_000_000).saturating_add(ts[1])
+    } else {
+        -1
+    };
+    let deadline = if timeout_ns > 0 { monotonic_ns().saturating_add(timeout_ns as u64) } else { 0 };
     let mut data_top: u64 = 0;
     let mut data_bottom: u64 = 0;
     if which == 374 && a[5] != 0 && a[6] != 0 {
@@ -3585,11 +3560,8 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         let rel;
         let mut tp: *const libc::timespec = ptr::null();
         if timeout_ns > 0 {
-            let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            // SAFETY: plain system call.
-            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-            let left = (deadline.tv_sec - now.tv_sec) as i64 * 1000000000 + (deadline.tv_nsec - now.tv_nsec) as i64;
-            if left <= 0 {
+            let left = deadline.saturating_sub(monotonic_ns());
+            if left == 0 {
                 kev_hold!();
                 kqp(kq).waiters -= 1;
                 let closed = kqp(kq).fd == CLOSED_KQ;
@@ -3647,7 +3619,10 @@ pub fn workq_collect(
         evs[0] = change_fault();
         1
     };
-    let mut top = data_buf + data_size;
+    let Some(mut top) = data_buf.checked_add(data_size) else {
+        *data_left = data_size;
+        return 0;
+    };
     let n = nerr
         + collect(
             kq,
@@ -3926,6 +3901,60 @@ pub(crate) mod tests {
         assert_eq!(workloop_collect(request.ident, 0, 0, list, 0, 0, &mut left, true, 0x7403), 0);
         // SAFETY: this isolated test does not use the queue or page again.
         assert_eq!(unsafe { libc::munmap(page, 16384) }, 0);
+    }
+
+    #[test]
+    fn kevent_validates_timeout_and_stack_data_before_waiting() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        test_ensure_epoll();
+        let fd = kqueue_create().v0;
+        let page = crate::vm::test_guest_page();
+        let call = |which, a: &[u64]| kevent(&mut Ctx { uc: ptr::null_mut(), th: ptr::null_mut() }, which, a);
+        for ts in [[-1i64, 0], [0, -1], [0, 1_000_000_000]] {
+            assert!(copy_out(page, ts.as_ptr().cast(), 16));
+            assert_eq!(call(369, &[fd, 0, 0, page, 1, 0, page]), Sys::fail(d::EINVAL_));
+        }
+        assert_eq!(call(369, &[fd, 0, 0, page, 1, 1, 1]), Sys::ok(0));
+        assert!(copy_out(page, [i64::MAX, 0].as_ptr().cast(), 16));
+        let add = Kev { ident: 2, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR, fflags: NOTE_TRIGGER, ..Kev::ZERO };
+        assert!(store(page + 16, 0, 369, &add));
+        assert_eq!(call(369, &[fd, page + 16, 1, page + 80, 1, 0, page]), Sys::ok(1));
+        assert_eq!(call(374, &[fd, 0, 0, page, 1, u64::MAX, page, 1]), Sys::fail(d::EFAULT_));
+        kev_hold!();
+        assert_eq!(kqp(kq_from_fd(fd as c_int)).active_refs, 0);
+    }
+
+    #[test]
+    fn mach_stack_receive_respects_unaligned_bounds_and_selected_trailer() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        test_ensure_epoll();
+        let page = crate::vm::test_guest_page();
+        let data = page + 257;
+        let fd = kqueue_create().v0;
+        let port = ipc::port_allocate(1);
+        for (fflags, room) in [(MACH_RCV_MSG, 32u64), (MACH_RCV_MSG | 0x3000000, 100)] {
+            let watch =
+                Kev { ident: port as u64, filter: EVFILT_MACHPORT, flags: EV_ADD | EV_ONESHOT, fflags, ..Kev::ZERO };
+            assert!(store(page, 0, 374, &watch));
+            assert!(copy_out(page + 80, (&raw const room).cast(), 8));
+            assert!(copy_out(data - 1, [0x55u8; 110].as_ptr().cast(), 110));
+            assert_eq!(ipc::kernel_send(port, 20, &[0; 24], 0), 0);
+            let flags = KEVENT_FLAG_STACK_DATA | KEVENT_FLAG_IMMEDIATE;
+            let args = [fd, page, 1, page + 128, 1, data, page + 80, flags as u64];
+            assert_eq!(kevent(&mut Ctx { uc: ptr::null_mut(), th: ptr::null_mut() }, 374, &args), Sys::ok(1));
+            let ev = load(page + 128, 0, 374).unwrap();
+            let top = ((data + room - 24 - u64::from(ipc::trailer_size(fflags as u64))) & !7).max(data);
+            assert_eq!((ev.fflags, ev.ext[0], ev.ext[1]), (0, top, 24));
+            assert_eq!(read_u64(page + 80), Some(top - data));
+            // SAFETY: both sentinels are inside this test's guest page.
+            assert_eq!(unsafe { (*((data - 1) as *const u8), *((data + room) as *const u8)) }, (0x55, 0x55));
+        }
     }
 
     #[test]
