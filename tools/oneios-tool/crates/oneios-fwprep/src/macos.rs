@@ -829,7 +829,7 @@ const MAC_CORE_DAEMONS: &[&str] = &[
 
 // Jobs cut from boot. airportd is kept in MAC_CORE_DAEMONS so the Android Wi-Fi host
 // bridge publishes CoreWLAN state. softwareupdated and biometrickitd stay on demand.
-const MAC_DISABLED_DAEMONS: &[&str] = &[
+pub(crate) const MAC_DISABLED_DAEMONS: &[&str] = &[
     "com.apple.DumpPanic",
     "com.apple.DumpPanicRecoveryOS",
     "com.apple.watchdogd",

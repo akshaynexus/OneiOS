@@ -539,8 +539,68 @@ struct Replaced {
     words: HashMap<u64, u32>,
 }
 
+const MAC_BLUETOOTH_AUDIO: &str =
+    "/System/Library/PrivateFrameworks/BluetoothAudio.framework/Versions/A/BluetoothAudio";
+const HFP_DIAGNOSTIC: &[u8] = b"Error getting controller info to determine HFP support\0";
+const HFP_SECOND: &[u32] = &[0x5280_0001 | ((1_000_000_000 & 0xffff) << 5), 0x72a0_0001 | ((1_000_000_000 >> 16) << 5)];
+// Round down to 65536 ns so the longer interval fits the same two instructions.
+const HFP_MINUTE: &[u32] = &[
+    0xd2a0_0001 | (((60_000_000_000u64 >> 16) as u32 & 0xffff) << 5),
+    0xf2c0_0001 | (((60_000_000_000u64 >> 32) as u32) << 5),
+];
+
+const fn adrp_add(pc: u64, register: u32, address: u64) -> (u32, u32) {
+    let delta = (address >> 12).wrapping_sub(pc >> 12) as u32;
+    (
+        0x9000_0000 | ((delta & 3) << 29) | (((delta >> 2) & 0x7ffff) << 5) | register,
+        0x9100_0000 | (((address as u32) & 4095) << 10) | (register << 5) | register,
+    )
+}
+
+// Change only BluetoothAudio's controller lookup failure path. Match the
+// diagnostic, its logger, the call and the retry edge in the same executable
+// mapping. A missing or ambiguous match leaves the framework untouched.
+fn mac_hfp_delay(text: &[u8], base: u64, bluetoothd_disabled: bool) -> Option<CodePatch> {
+    base.checked_add(text.len() as u64)?;
+    let mut diagnostics = text.windows(HFP_DIAGNOSTIC.len()).enumerate().filter(|(_, s)| *s == HFP_DIAGNOSTIC);
+    let (at, _) = diagnostics.next()?;
+    if diagnostics.next().is_some() {
+        return None;
+    }
+    let (expect, words) = if bluetoothd_disabled { (HFP_SECOND, HFP_MINUTE) } else { (HFP_MINUTE, HFP_SECOND) };
+    let mut result = None;
+    for i in (0..=at.checked_sub(16)?).step_by(4) {
+        if u32_le(text, i) != 0xd280_0000 || u32_le(text, i + 12) >> 26 != 0x25 {
+            continue;
+        }
+        let delay = [u32_le(text, i + 4), u32_le(text, i + 8)];
+        if delay != expect && delay != words {
+            continue;
+        }
+        for j in (i + 16..=at.min(i + 1024) - 8).step_by(4) {
+            let call = u32_le(text, j);
+            if call >> 26 != 0x25 || u32_le(text, j + 4) != branch((j + 4) as u64, i as u64) {
+                continue;
+            }
+            let Some(logger) = j.checked_add_signed(((call << 6) as i32 >> 4) as isize) else { continue };
+            if logger + 28 > at {
+                continue;
+            }
+            let (page, add) = adrp_add(base + logger as u64 + 20, 3, base + at as u64);
+            if u32_le(text, logger + 20) == page && u32_le(text, logger + 24) == add {
+                if result.is_some() {
+                    return None;
+                }
+                result = Some(CodePatch { addr: base + i as u64 + 4, expect, words, sum: "" });
+            }
+        }
+    }
+    result
+}
+
 struct PatchContext {
     patches: &'static [CodePatch],
+    mac_bluetooth_audio: Option<u64>,
     replaced: Mutex<Replaced>,
 }
 
@@ -549,6 +609,7 @@ impl PatchContext {
         // An unrecognized cache still gets normal slide and host instruction
         // preparation. It must never inherit another cache's fixed addresses.
         let mut patches: &[CodePatch] = &[];
+        let mut mac_bluetooth_audio = None;
         let mut uuid = String::new();
         if let Ok(f) =
             OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(dir.join("dyld_shared_cache_arm64e"))
@@ -558,20 +619,39 @@ impl PatchContext {
                 let id = hex(&header[0x58..]);
                 if let Some(p) = patches_by_cache(&id) {
                     patches = p;
+                    if id == MAC_CACHE_UUID {
+                        // SAFETY: read-only mapping of the stopped guest's cache, dropped before any writes.
+                        if let Ok(main) = unsafe { Mmap::map(&f) } {
+                            if let Ok([addr]) = cache_image_addresses::<1>(&main, |_, name| name == MAC_BLUETOOTH_AUDIO)
+                            {
+                                mac_bluetooth_audio = addr.filter(|&address| address != 0);
+                            }
+                        }
+                    }
                     if restore_for_gpu_by_cache(&id) {
                         uuid = id;
                     }
                 }
             }
         }
-        Self { patches, replaced: Mutex::new(Replaced { uuid, words: HashMap::new() }) }
+        Self { patches, mac_bluetooth_audio, replaced: Mutex::new(Replaced { uuid, words: HashMap::new() }) }
     }
 
     fn apply_code_patches(&self, b: &mut [u8]) -> Result<usize> {
         let maps = plain_mappings(b)?;
         let mut todo: Vec<(&CodePatch, usize)> = Vec::new();
         let mut done = 0usize;
-        for p in self.patches {
+        let hfp = self.mac_bluetooth_audio.and_then(|addr| {
+            let mut mapping = maps.iter().filter(|m| addr >= m.addr && addr - m.addr < m.size);
+            let map = mapping.next()?;
+            if map.initp & 4 == 0 || mapping.next().is_some() {
+                return None;
+            }
+            let start = (map.foff + (addr - map.addr)) as usize;
+            let end = ((map.foff + map.size) as usize).min(start.saturating_add(65536));
+            mac_hfp_delay(&b[start..end], addr, crate::macos::MAC_DISABLED_DAEMONS.contains(&"com.apple.bluetoothd"))
+        });
+        for p in self.patches.iter().chain(hfp.iter()) {
             for m in &maps {
                 let Some(delta) = p.addr.checked_sub(m.addr).filter(|offset| *offset < m.size) else {
                     continue;
@@ -1157,7 +1237,10 @@ fn native_dual_sim_cache_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(dirs)
 }
-fn native_dual_sim_image_addresses(main: &[u8]) -> Result<[Option<u64>; 2]> {
+fn cache_image_addresses<const N: usize>(
+    main: &[u8],
+    matches: impl Fn(usize, &str) -> bool,
+) -> Result<[Option<u64>; N]> {
     if main.len() < 0x20 {
         return Err(errorf!("short dyld cache header"));
     }
@@ -1171,8 +1254,8 @@ fn native_dual_sim_image_addresses(main: &[u8]) -> Result<[Option<u64>; 2]> {
         .and_then(|size| offset.checked_add(size))
         .filter(|end| *end <= main.len())
         .ok_or_else(|| errorf!("dyld cache image table is out of range"))?;
-    let mut found = [None; 2];
-    let mut ambiguous = [false; 2];
+    let mut found = [None; N];
+    let mut ambiguous = [false; N];
     for entry in (offset..end).step_by(32) {
         let address = u64_le(main, entry);
         let path_offset = u32_le(main, entry + 24) as usize;
@@ -1186,9 +1269,8 @@ fn native_dual_sim_image_addresses(main: &[u8]) -> Result<[Option<u64>; 2]> {
             .ok_or_else(|| errorf!("unterminated dyld cache image path"))?;
         let name =
             std::str::from_utf8(&main[path_offset..path_end]).map_err(|_| errorf!("invalid dyld cache image path"))?;
-        for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
-            let index = patch.index();
-            if patch.image_name_matches(name) {
+        for index in 0..N {
+            if matches(index, name) {
                 if found[index].replace(address).is_some() {
                     ambiguous[index] = true;
                 }
@@ -1293,7 +1375,7 @@ fn native_dual_sim_sites(root: &Path) -> Result<[Option<NativeDualSimSite>; 2]> 
             return Err(errorf!("{} is not a dyld shared cache", main.display()));
         }
         let uuid = hex(&main_map[0x58..0x68]);
-        let image_addrs = native_dual_sim_image_addresses(&main_map)?;
+        let image_addrs = cache_image_addresses::<2>(&main_map, |index, name| patches[index].image_name_matches(name))?;
         if image_addrs.iter().all(Option::is_none) {
             continue;
         }
@@ -1708,7 +1790,8 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
 // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
 // mac-3: display/cursor prefs; mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
 // mac-6: opacity of vibrant text in inactive windows.
-pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-6\n";
+// mac-7: reduce BluetoothAudio controller retries while bluetoothd is pruned.
+pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-7\n";
 
 const MAC_ICON_RETRY: &str = "System/Library/Caches/idroid/mac-icon-index-retry.json";
 
@@ -1847,14 +1930,14 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
     patch_cache_with(&dir, ctx)?;
     // mac-4 already has the data repairs. Later code-only upgrades need not
     // rewrite preferences or rebuild the launchd directories a second time.
-    if !matches!(previous.as_slice(), b"mac-4\n" | b"mac-5\n") {
+    if !matches!(previous.as_slice(), b"mac-4\n" | b"mac-5\n" | b"mac-6\n") {
         crate::macos::repair_macos_data(root)?;
     }
     if matches!(previous.as_slice(), b"" | b"mac-1\n" | b"mac-2\n" | b"mac-3\n" | b"mac-4\n") && has_glyph_fix {
         if let Err(err) = clear_mac_icon_indexes(root) {
             eprintln!("fwprep: cannot refresh macOS icon indexes: {err}");
         }
-    } else if previous == b"mac-5\n" {
+    } else if matches!(previous.as_slice(), b"mac-5\n" | b"mac-6\n") {
         if let Err(err) = refresh_mac_icon_indexes(root, false) {
             eprintln!("fwprep: cannot retry macOS icon indexes: {err}");
         }
@@ -2449,6 +2532,7 @@ mod tests {
             },
         ];
         let ctx_with = |uuid: &str| PatchContext {
+            mac_bluetooth_audio: None,
             patches: TEST_PATCHES,
             replaced: Mutex::new(Replaced { uuid: uuid.to_string(), words: HashMap::new() }),
         };
@@ -2580,6 +2664,7 @@ mod tests {
 
     fn ctx_of(uuid: &str, words: &[(u64, u32)]) -> PatchContext {
         PatchContext {
+            mac_bluetooth_audio: None,
             patches: &[],
             replaced: Mutex::new(Replaced { uuid: uuid.to_string(), words: words.iter().copied().collect() }),
         }
@@ -2760,6 +2845,73 @@ mod tests {
         refresh_mac_icon_indexes(root, false).unwrap();
         assert!(!index.exists());
         assert!(!state.exists());
+    }
+
+    #[test]
+    fn mac_hfp_retry_matches_only_controller_errors_in_the_expected_framework() {
+        const BASE: u64 = 0x10f40;
+        let mut text = [0u8; 512];
+        put_u32_le(&mut text, 0, 0xd280_0000);
+        put_u32_le(&mut text, 4, HFP_SECOND[0]);
+        put_u32_le(&mut text, 8, HFP_SECOND[1]);
+        put_u32_le(&mut text, 12, 0x9400_0000);
+        put_u32_le(&mut text, 64, branch(64, 128) | 0x8000_0000);
+        put_u32_le(&mut text, 68, branch(68, 0));
+        let (page, add) = adrp_add(BASE + 148, 3, BASE + 256);
+        put_u32_le(&mut text, 148, page);
+        put_u32_le(&mut text, 152, add);
+        text[256..256 + HFP_DIAGNOSTIC.len()].copy_from_slice(HFP_DIAGNOSTIC);
+        let patch = mac_hfp_delay(&text, BASE, true).unwrap();
+        assert_eq!(patch.addr, BASE + 4);
+        let ns = |index: usize| u64::from((patch.words[index] >> 5) & 0xffff);
+        assert_eq!((ns(0) << 16) | (ns(1) << 32), 60_000_000_000u64 & !65535);
+        for offset in [0, 4, 8, 68, 148, 152, 256] {
+            text[offset] ^= 1;
+            assert!(mac_hfp_delay(&text, BASE, true).is_none());
+            text[offset] ^= 1;
+        }
+        let mut ambiguous = text;
+        ambiguous[384..384 + HFP_DIAGNOSTIC.len()].copy_from_slice(HFP_DIAGNOSTIC);
+        assert!(mac_hfp_delay(&ambiguous, BASE, true).is_none());
+        let mut ambiguous = text;
+        put_u32_le(&mut ambiguous, 80, branch(80, 128) | 0x8000_0000);
+        put_u32_le(&mut ambiguous, 84, branch(84, 0));
+        assert!(mac_hfp_delay(&ambiguous, BASE, true).is_none());
+
+        let dir = TempDir::new();
+        let path = dir.join("dyld_shared_cache_arm64e");
+        let mut cache = vec![0u8; 4096];
+        cache[..15].copy_from_slice(b"dyld_v1  arm64e");
+        cache[0x58..0x68].copy_from_slice(&decode_hex(MAC_CACHE_UUID));
+        put_u32_le(&mut cache, 0x10, 0x200);
+        put_u32_le(&mut cache, 0x14, 1);
+        put_u64_le(&mut cache, 0x200, BASE);
+        put_u64_le(&mut cache, 0x208, text.len() as u64);
+        put_u64_le(&mut cache, 0x210, 4096);
+        put_u32_le(&mut cache, 0x21c, 5);
+        put_u32_le(&mut cache, 0x1c0, 0x300);
+        put_u32_le(&mut cache, 0x1c4, 1);
+        put_u64_le(&mut cache, 0x300, BASE);
+        put_u32_le(&mut cache, 0x318, 0x400);
+        cache[0x400..0x400 + MAC_BLUETOOTH_AUDIO.len()].copy_from_slice(MAC_BLUETOOTH_AUDIO.as_bytes());
+        cache.extend_from_slice(&text);
+        for offset in [0x58, 0x400, 0x21c] {
+            let mut decoy = cache.clone();
+            decoy[offset] ^= 4;
+            fs::write(&path, &decoy).unwrap();
+            patch_cache(dir.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), decoy);
+        }
+        fs::write(&path, &cache).unwrap();
+        put_u32_le(&mut cache, 4100, patch.words[0]);
+        put_u32_le(&mut cache, 4104, patch.words[1]);
+        for _ in 0..2 {
+            patch_cache(dir.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), cache);
+        }
+        let reverse = mac_hfp_delay(&cache[4096..], BASE, false).unwrap();
+        assert_eq!(reverse.expect, HFP_MINUTE);
+        assert_eq!(reverse.words, HFP_SECOND);
     }
 
     #[test]
