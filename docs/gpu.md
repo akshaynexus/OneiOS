@@ -55,11 +55,23 @@ then starts `ikernel --gpu-engine nativemetal` without `ikernel-gpuhost`. `ikern
 and serves `NativeAdrenoABI` v2 (open type `0x4147`, tunnel magic `0x4E544E4C`) directly over
 `/dev/kgsl-3d0` with 32 GiB VBO headroom probing and zero-copy `/dev/udmabuf` IOSurface imports
 (parallel CPU shadow sync fallback for non-IOSurface buffers). Unsupported GPUs/models fall back
-automatically to `reims`. Proof lines on a phone boot:
+automatically to `reims`. Check the engine selection with
 `ikernel: gpu engine: nativemetal (Adreno 740|750, chip_id=0x...)` and
 `ikernel: gpu engine nativemetal ready (...)`, or
 `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims`.
-Host-tested only (not yet phone-booted).
+
+**NativeMetal display startup.** Both [Galaxy S24 Ultra #597](https://github.com/akshaynexus/OneiOS/issues/597)
+(Adreno 750, reported image 24B156) and [Galaxy S23 Ultra #598](https://github.com/akshaynexus/OneiOS/issues/598)
+(Adreno 740, reported image 24C69) reached engine readiness on v0.1.120. The crash stack runs through
+`oneiosInitBLControl` in the loaded Metal bundle and CoreBrightness's legacy `handleCADisplay:`
+path before the `context.display` assertion. iKernel now lets CoreBrightness select its own
+[window-server brightness path](../drivers/brightness/README.md#native-ikernel-display-discovery).
+The default remains `reims`.
+
+Host-tested only, not booted with the fix. Stage the updated `bin/ikernel` with the existing bundle.
+With `ikernel-gpu-engine=nativemetal`, check for `guest ready: first frame` with visible content
+and advancing `ikernel: panel frames` counts without a `backboardd` restart. Check the brightness
+slider, touch and return to One UI on both devices.
 
 For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving

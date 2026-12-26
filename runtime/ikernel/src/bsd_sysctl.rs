@@ -206,7 +206,20 @@ static kEntries: &[Entry] = &[
     e!("kern.exclaves_relaxed_requirements", [0], || i32(1)),
     e!("kern.initproc_spawned", [0], || i32(1)),
     e!("kern.minimalboot", [0], || i32(0)),
-    e!("kern.bootargs", [0], || str(c"")),
+    e!("kern.bootargs", [0], || {
+        // The shared NativeMetal bundle's BacklightMode.inc forces legacy brightness
+        // transactions for hosted XNU. On iKernel that skips handleCAWindowServerDisplay:
+        // and CoreBrightness asserts on context.display (#597, #598). Use the bundle's
+        // existing opt-out so BLControl makes the same display choice as with Reims.
+        if crate::gpu::is_nativemetal() && !loader::is_macos() {
+            // SAFETY: the guest executable path is fixed before its threads start.
+            let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+            if matches!(exe.to_bytes(), b"/usr/libexec/backboardd" | b"backboardd") {
+                return str(c"oneios-bl-sync=1");
+            }
+        }
+        str(c"")
+    }),
     e!("kern.osbuildconfig", [0], || str(c"user")),
     e!("kern.dyld_flags", [0], || i64(0)),
     e!("hw.osenvironment", [0], || str(c"")),
@@ -804,6 +817,48 @@ mod tests {
         assert_eq!(boot.sec as u64 * 1_000_000 + boot.usec as u64, crate::commpage::boot_wall_us());
         let Value::Str(uuid) = read("kern.bootsessionuuid") else { panic!("missing boot uuid") };
         assert_eq!(uuid, crate::commpage::boot_session_uuid());
+    }
+
+    #[test]
+    fn native_metal_preserves_corebrightness_display_selection_only_in_backboardd() {
+        // The executable name and GPU engine are process-wide. Exercise the actual sysctlbyname
+        // call made by the installed bundle without changing other tests' view of the registry.
+        if !proc::tests::isolated_guest_root(std::thread::current().name().unwrap()) {
+            return;
+        }
+        let check = |exe: &CStr, expected: &CStr| {
+            // SAFETY: this isolated process has no other guest threads.
+            unsafe { crate::global::copy_cstr(&mut *crate::g_exe_path.get(), exe.to_bytes()) };
+            let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+            let name = c"kern.bootargs";
+            let mut args = [0xffu8; 1024];
+            let mut size = args.len() - 1;
+            let query = [
+                name.as_ptr() as u64,
+                name.to_bytes().len() as u64,
+                args.as_mut_ptr() as u64,
+                (&raw mut size) as u64,
+                0,
+                0,
+            ];
+            assert_eq!(sysctlbyname(&mut ctx, &query), Sys::ok(0));
+            assert_eq!(&args[..size], expected.to_bytes_with_nul(), "{exe:?}");
+        };
+
+        check(c"/usr/libexec/backboardd", c"");
+        for chip in [crate::nativemetal::ADRENO740_CHIP_ID, crate::nativemetal::ADRENO750_CHIP_ID] {
+            crate::nativemetal::set_active_for_test(true, chip);
+            check(c"/usr/libexec/backboardd", c"oneios-bl-sync=1");
+            check(c"backboardd", c"oneios-bl-sync=1");
+            check(c"/System/Library/CoreServices/SpringBoard.app/SpringBoard", c"");
+            check(c"/usr/libexec/backboardd-helper", c"");
+            check(c"/Applications/Other.app/backboardd", c"");
+        }
+        loader::g_platform.store(1, Ordering::Relaxed);
+        check(c"/usr/libexec/backboardd", c"");
+        loader::g_platform.store(2, Ordering::Relaxed);
+        crate::nativemetal::set_active_for_test(false, 0);
+        check(c"/usr/libexec/backboardd", c"");
     }
 
     #[test]
