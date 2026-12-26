@@ -3337,15 +3337,15 @@ still accept `IOS_METALLIB`. The S24 Ultra boot exercised the installed renderer
 The new guest tests are host-built only. `metalrecord` uses CoreVideo to check both
 planes of a padded recording surface after a Metal store.
 
-### Native Android GPU port, 21 December 2026
+### Native Android GPU port, 26 December 2026
 
-The native GPU stack now follows the [iDroid 40914818 lock](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock).
-[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
-and [Metal2Vulkan e57bd01c](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2)
+The native GPU stack now follows the [iDroid 1a7bdada lock](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/sources.lock).
+[Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a)
+and [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a)
 build together. The [patch inventory](port-handoff/gpu-patches.md) records which Android
 changes moved upstream and which still apply after each manifest. The Vulkan shim now
 links the [adapter](https://github.com/tiann/iDroid/pull/1550), and the Turnip build
-takes iDroid's Gralloc fix before the eleven OneiOS Mesa patches.
+takes iDroid's Gralloc and autotune submission fixes before the eleven OneiOS Mesa patches.
 
 Check the Rust host against the exact Reims headers used by the guest and host library.
 
@@ -3685,7 +3685,7 @@ separate from the Mali ordering change in sibling patch 0029. Reims 0027 and 002
 diagnostic and copied host views.
 
 The December 21 rebase supersedes Metal 0034 (shader cache semantics 2493).
-OneiOS 0018 uses 2510 on top of iDroid b39c8ec7's 2509, invalidating stale pipeline refusals.
+OneiOS 0018 uses semantics 2533 and artifact format 649 after iDroid's 2532 and 648, invalidating stale pipeline refusals.
 Entry 88 includes the scaled-attribute regression previously carried as 0036.
 
 0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.
@@ -3824,7 +3824,7 @@ capture has no gesture markers to identify the shade precisely.
 Turnip advertises rasterization-order colour attachment access. The
 `unordered-fetch-within-draw` precision note also covers a shader's
 sampled fallback. An input read in an ordered subpass can still use the
-hardware ordering. [Metal 0041](../runtime/ikernel-gpuhost/patches/metal2vulkan/0041-track-ordered-input-writes-by-colour.patch)
+hardware ordering. [Upstream Metal2Vulkan](port-handoff/gpu-patches.md) now includes the behavior from local patch 0041. It
 uses the pipeline's colour write masks to avoid a barrier when foreground
 draws leave a backdrop untouched. A later read of the foreground still
 orders those writes. Loading a target, restarting rendering and sampling

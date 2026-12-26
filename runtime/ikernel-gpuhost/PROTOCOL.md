@@ -43,7 +43,7 @@ Sessions without the requirement keep the ordinary listening handshake.
 
 ### Reims and guest connections
 
-[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
+[Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a)
 has an optional `scanout_written` callback for framebuffer dirty tracking. OneiOS leaves it unset.
 The KMS link still uses the presented surfaces and fences described below.
 
@@ -51,7 +51,7 @@ Reims batches 48-byte `RGFX_CMD_BUFFER_CREATE` records with other lifecycle comm
 The host checks each record's type, size and context before posting any part of the batch.
 A rejected batch blocks the next synchronous pipeline creation while the guest flushes
 pending work. The [wire test](tests/wire.rs) compares each lifecycle command's accepted
-batch size with the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1/guest/kext/src/RgfxSubmitGate.hpp),
+batch size with the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/3b899cbdf39314775630789ea9969b660c89e82a/guest/kext/src/RgfxSubmitGate.hpp),
 including the zero size for commands that must be sent separately.
 
 A guest GPU socket has its own lifetime. The [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)

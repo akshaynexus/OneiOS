@@ -601,7 +601,7 @@ See [Jailbreak support](jailbreak.md).
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
 | `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench` with `--guest-parts`, plus macOS guest helpers `audio-mac,dns-mac,mac-input` (native Xcode on macOS, or Linux cross-compile against `MACOS_SDK` / `out/macos-sdk/`). Omitting the option selects the thirteen default iOS parts and automatically adds the three macOS guest helpers whenever a full `MacOSX*.sdk` is present. Linux uses the xtool SDK and embeds source for six Metal tests. `oneinstaller` builds the `userland/OneInstaller` submodule with Theos into `guest/Applications/OneInstaller.app` and needs the jailbreak bootstrap (`build ikernel jailbreak`) first. | Signed guest files under `guest/` (iOS) and `guest-mac/` (macOS) in root layout, benchmark pair under `bench/` |
-| `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` plus mandatory `UniXNU/NativeMetal` (`native-metal`, built via `build guest metal --build 24B156`, sharing `out/nativemetal`; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on macOS or via Linux cross-compile against `MACOS_SDK` / `out/macos-sdk/`, automatically included in default `gpu` runs when a full `MacOSX*.sdk` is present) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, `guest/System/Library/Extensions/NativeAdrenoMetal.bundle`, `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
+| `gpu` | Reims `3b899cbd`, Metal2Vulkan `2d78d33a`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` plus mandatory `UniXNU/NativeMetal` (`native-metal`, built via `build guest metal --build 24B156`, sharing `out/nativemetal`; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on macOS or via Linux cross-compile against `MACOS_SDK` / `out/macos-sdk/`, automatically included in default `gpu` runs when a full `MacOSX*.sdk` is present) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, `guest/System/Library/Extensions/NativeAdrenoMetal.bundle`, `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
 On macOS hosts, Android GPU builds use the NDK's `llvm-ar` and `llvm-ranlib` for Cargo and jemalloc's Autoconf
@@ -632,7 +632,7 @@ An unfiltered guest build without an NDK skips the Android peer with a notice.
 in the build output for `phone ikernel netbench` and is excluded from the runtime package.
 
 The [iDroid submodule and source pins](references.md#native-runtime-reference-pin) select
-`b39c8ec716758af8b3411661f9b7532823b4cc27` for `ref`, `fwprep --fwprep-ref`, upstream guest
+`1a7bdada05131e92e64c99215f5cbeb6381c6528` for `ref`, `fwprep --fwprep-ref`, upstream guest
 sources and the native GPU stack. A combined build extracts the exact revision once
 with `git archive`, ignoring working edits. The builder tries `IDROID_REF`,
 `external/ikernel-oneios`, `out/ref/idroid` and finally `out/ikernel-cache/idroid.git`, fetching missing
@@ -2985,11 +2985,14 @@ IPSW sections, APFS extents and the bounds of each cache slide table and mapping
 repairs missing or corrupt registries from the retained DeviceTree. A successful refresh
 invalidates stale MobileGestalt files. An up-to-date root keeps its regenerated caches.
 
-The [iDroid source update](https://github.com/tiann/iDroid/compare/60710777...40914818)
+The [iDroid source update](https://github.com/tiann/iDroid/compare/b39c8ec7...1a7bdada)
 supplies the C++ reference and the [native graphics stack](port-handoff/gpu-patches.md).
 From `tools/oneios-tool`, run
 `cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`
 to check the order, names and source markers of the eight userland Metal2Vulkan patches.
+The library and compiler use the prepared Reims Cargo lock, NDK binutils and 16 KiB jemalloc pages.
+The iOS and macOS bundles compile `RgfxMpsCaller.cpp`. The camera, microphone and DNS guest
+helpers share this source revision. See the [native port ledger](port-handoff/idroid-1a7bdada.md).
 `oneios-tool build ikernel guest --guest-parts tests` also builds `metalrecord`,
 `necpclaim`, `abi-necpclaim`, `abi-sendcontrol`, `abi-sockopt` and `abi-exec_pipe`.
 The build provides the Darwin 27 declarations missing from SDK 26.5. Run the signed

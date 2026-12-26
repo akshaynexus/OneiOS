@@ -85,7 +85,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`8e97d713`](https://github.com/tiann/iDroid/commit/8e97d71355d32e50de04f9ea176901c079e1ba39) | short-circuit redundant lstat walks after intermediate ENOENT | Already in `path.rs` with the ENOTDIR and traversal exceptions. |
 | [`3ff985c3`](https://github.com/tiann/iDroid/commit/3ff985c395daa6bf6a81db1823fd42ed415fd537) | use copy_in/copy_out and return EFAULT for bad guest pointers | Open in Rust. `wifi.cpp` |
 | [`0368fe07`](https://github.com/tiann/iDroid/commit/0368fe0701cb7ffa15a957e3cf103f8f4f798dc0) | show faults outside guest code separately from guest crashes | Separate upstream tooling, documentation or test harness. |
-| [`eac3a7c0`](https://github.com/tiann/iDroid/commit/eac3a7c04d94b8a0c434b1882f39c995c5f04269) | check the Metal background role on guest startup | Review local counterpart. |
+| [`eac3a7c0`](https://github.com/tiann/iDroid/commit/eac3a7c04d94b8a0c434b1882f39c995c5f04269) | check the Metal background role on guest startup | Pinned guest metaldev built. Its startup role check needs a live guest. |
 | [`96b4cd9f`](https://github.com/tiann/iDroid/commit/96b4cd9f36c99963bb1f4d41178ba9765eb4d4d8) | translate navigation and screen pinning settings to Vietnamese | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`254fde1d`](https://github.com/tiann/iDroid/commit/254fde1d0b03baec8c1dd824c2f33e9b9c8053fc) | recognize a raw ikernel log at the start of the Logs field or reporter reply | Separate upstream tooling, documentation or test harness. |
 | [`221bd5c3`](https://github.com/tiann/iDroid/commit/221bd5c3b34d02223e7b49eb592429603d3949c9) | keep runtime logs in the triage snapshot when uploads exceed the cap | Separate upstream tooling, documentation or test harness. |
@@ -130,8 +130,8 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`ac9fbbbc`](https://github.com/tiann/iDroid/commit/ac9fbbbc3b8ee3424662a992961755c4fc3b6f2d) | fix zero stylus pressure by reporting the maximum to UIKit | Open in Rust fwprep. |
 | [`c0c224d0`](https://github.com/tiann/iDroid/commit/c0c224d027ee2bc8d3e222ae5f6097ccf7bebd23) | let apps fill a phone screen of a size no iPhone has | Open in Rust fwprep. |
 | [`924da7b7`](https://github.com/tiann/iDroid/commit/924da7b7c2d7f1f5710da16d96b4d24e7058e188) | redraw a resized panel surface until its buffer has the new size | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
-| [`4820972e`](https://github.com/tiann/iDroid/commit/4820972e5c5ff09a06fae4a238deb4053de536fa) | record passes inline in dynamic rendering on PowerVR 6967606 | Verify GPU replay at the new lock. |
-| [`69cd944f`](https://github.com/tiann/iDroid/commit/69cd944fd1f589cf6ba82047732005a09b909e38) | answer canGenerateMipmapLevels on RgfxTexture | Verify GPU replay at the new lock. |
+| [`4820972e`](https://github.com/tiann/iDroid/commit/4820972e5c5ff09a06fae4a238deb4053de536fa) | record passes inline in dynamic rendering on PowerVR 6967606 | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
+| [`69cd944f`](https://github.com/tiann/iDroid/commit/69cd944fd1f589cf6ba82047732005a09b909e38) | answer canGenerateMipmapLevels on RgfxTexture | Included by the new base in [4c043594](https://github.com/tiann/iDroid/commit/4c043594). Old patch dropped upstream. |
 | [`55afdb66`](https://github.com/tiann/iDroid/commit/55afdb6649fb6ed8ceca7689b21bd9554ba2498c) | handle fdatasync and msync_nocancel, check msync as XNU does | Open in Rust. `bsd.cpp`, `bsd_fs.cpp`, `memobj.cpp`, `memobj.h` |
 | [`e1db8de7`](https://github.com/tiann/iDroid/commit/e1db8de78221ece460872b096d9258ac4ef048b4) | fill all-zero non-placeholder DeviceTree identity properties | Open in Rust fwprep. |
 | [`943a307c`](https://github.com/tiann/iDroid/commit/943a307cdb751d2fd459d399ff434dcc43fe80e3) | APFS containers on their own synthesized disks, as on a Mac | Open in Rust. `bsd_fs.cpp`, `iokit.cpp` |
@@ -142,15 +142,15 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`c1e87539`](https://github.com/tiann/iDroid/commit/c1e875398874fb16815a34588de2a02dfab3619f) | use copy_in/copy_out and return EFAULT for bad guest pointers | Open in Rust. `bsd.cpp` |
 | [`fe06c176`](https://github.com/tiann/iDroid/commit/fe06c1764c1b51ae1df01605e3c23f171f667c8f) | restore the split status bar on 2× notched phones | Open in Rust. `iokit.cpp`, `iokit.h`, `proc.cpp` |
 | [`5dee2c6d`](https://github.com/tiann/iDroid/commit/5dee2c6dfa839fa0e12e396896b0c293e335c960) | preserve rear zoom across video format changes | Open in Rust. `proc.cpp` |
-| [`47c46f76`](https://github.com/tiann/iDroid/commit/47c46f76af1ad5c2ef038ce64d3ee4ce319c1616) | resolve drawless Load + MultisampleResolve passes via vkCmdResolveImage | Verify GPU replay at the new lock. |
-| [`23ac908e`](https://github.com/tiann/iDroid/commit/23ac908e8c574917b84596b6611f06133108b8c8) | support sampled depth attachments without feedback loop layouts | Verify GPU replay at the new lock. |
-| [`56dd0972`](https://github.com/tiann/iDroid/commit/56dd0972ad53b7d4caf076ef4d231922524a022f) | enable RGB10_420_2P (543) sampling over x420/xf20 surfaces | Verify GPU replay at the new lock. |
-| [`b72d3714`](https://github.com/tiann/iDroid/commit/b72d3714cbb3382a8d73516a59c8ea8c81784664) | respect fixed 2D views when reading layered render targets | Verify GPU replay at the new lock. |
-| [`f24c02b3`](https://github.com/tiann/iDroid/commit/f24c02b3428d7e879ec829582ad6ef2db3da6e7f) | use BT.601 for unknown IOSurface video matrix names | Verify GPU replay at the new lock. |
+| [`47c46f76`](https://github.com/tiann/iDroid/commit/47c46f76af1ad5c2ef038ce64d3ee4ce319c1616) | resolve drawless Load + MultisampleResolve passes via vkCmdResolveImage | Included by the new base in [4c043594](https://github.com/tiann/iDroid/commit/4c043594). Old patch dropped upstream. |
+| [`23ac908e`](https://github.com/tiann/iDroid/commit/23ac908e8c574917b84596b6611f06133108b8c8) | support sampled depth attachments without feedback loop layouts | Included by the new base in [4c043594](https://github.com/tiann/iDroid/commit/4c043594). Old patch dropped upstream. |
+| [`56dd0972`](https://github.com/tiann/iDroid/commit/56dd0972ad53b7d4caf076ef4d231922524a022f) | enable RGB10_420_2P (543) sampling over x420/xf20 surfaces | Included by the new base in [4c043594](https://github.com/tiann/iDroid/commit/4c043594). Old patch dropped upstream. |
+| [`b72d3714`](https://github.com/tiann/iDroid/commit/b72d3714cbb3382a8d73516a59c8ea8c81784664) | respect fixed 2D views when reading layered render targets | Included by the new base in [4c043594](https://github.com/tiann/iDroid/commit/4c043594). Old patch dropped upstream. |
+| [`f24c02b3`](https://github.com/tiann/iDroid/commit/f24c02b3428d7e879ec829582ad6ef2db3da6e7f) | use BT.601 for unknown IOSurface video matrix names | Included by the new base in [4c043594](https://github.com/tiann/iDroid/commit/4c043594). Old patch dropped upstream. |
 | [`c966312e`](https://github.com/tiann/iDroid/commit/c966312e2f69bf08c2ca7141091f815d7ee98d42) | run threshold collection on a background thread | Already in `5de5092d` with background collection off the allocator thread. |
 | [`9960640c`](https://github.com/tiann/iDroid/commit/9960640c657e29607eee2e5944cfde5ef39e906c) | give airplayd the display encoder without --carplay | Open in Rust. `bsd.cpp` |
 | [`e3afddd1`](https://github.com/tiann/iDroid/commit/e3afddd1615bf7583a05341bf4ecd436eec33ad8) | check permission in kill() as XNU does | Open in Rust. `bsd_proc.cpp`, `proc.cpp`, `proc.h` |
-| [`268c9912`](https://github.com/tiann/iDroid/commit/268c9912b1a686ba7407b0fe57ec211b7388f048) | place Shared heap textures whose images exclude the Shared type | Verify GPU replay at the new lock. |
+| [`268c9912`](https://github.com/tiann/iDroid/commit/268c9912b1a686ba7407b0fe57ec211b7388f048) | place Shared heap textures whose images exclude the Shared type | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`7f5b4e4d`](https://github.com/tiann/iDroid/commit/7f5b4e4de6c754272df86115b6611cef9b539aad) | fix accent contrast, large-font field growth, and search query retention | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`8655d611`](https://github.com/tiann/iDroid/commit/8655d611d8ee1d4858088f896b5abf571efa4537) | Include all shipped languages in settings search | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`c43d7de1`](https://github.com/tiann/iDroid/commit/c43d7de13299fa96a1492d6dfc80795923ced7ab) | Add an Immersive option for phones taller than 21:9 | Open in Rust. `identity.cpp` |
@@ -169,8 +169,8 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`4ea48d7c`](https://github.com/tiann/iDroid/commit/4ea48d7cc0556aebcbf31cf91ceef47d54b73533) | start imagent on demand | Open in Rust fwprep. |
 | [`357cbff5`](https://github.com/tiann/iDroid/commit/357cbff50dc55ef98b570237f43819cf009bf9ed) | app, fwprep: optional iOS Lock Screen on leaving and returning | No Android Activity leave or return transition during takeover. |
 | [`648bf35b`](https://github.com/tiann/iDroid/commit/648bf35baa699f8a814e8c61c16670a692cc7757) | app, kernel: show the phone's SIM cards in iOS's status bar | Separate Android SIM publisher. OneiOS owns cellular state through QMI and IRadio. |
-| [`4c043594`](https://github.com/tiann/iDroid/commit/4c043594dd846a7546a54e34560c4561295b79e2) | rebase metal2vulkan and reims-vgpu on the upstreamed fixes | Verify GPU replay at the new lock. |
-| [`9e0267c5`](https://github.com/tiann/iDroid/commit/9e0267c591cf458f404354251d23d42c6b68e84f) | keep Turnip autotune batches available for submit retries | Verify GPU replay at the new lock. |
+| [`4c043594`](https://github.com/tiann/iDroid/commit/4c043594dd846a7546a54e34560c4561295b79e2) | rebase metal2vulkan and reims-vgpu on the upstreamed fixes | Ported the rebase, MPS unit, locked builds and [overlay changes](gpu-patches.md). All 233 patches replayed twice on Linux with identical trees. |
+| [`9e0267c5`](https://github.com/tiann/iDroid/commit/9e0267c591cf458f404354251d23d42c6b68e84f) | keep Turnip autotune batches available for submit retries | Applied in the pinned mesa series. See [two clean replays](gpu-patches.md). |
 | [`a8480438`](https://github.com/tiann/iDroid/commit/a8480438b65c29a7d5e3b800d4ad8c9461546163) | clear only a port descriptor's own 12 bytes in msgtest | Separate upstream tooling, documentation or test harness. |
 | [`b96d816e`](https://github.com/tiann/iDroid/commit/b96d816e07d7cfd0b0dfbabd751352526c2edc4e) | reject release cache paths inside --out | Separate upstream tooling, documentation or test harness. |
 | [`75c0f99a`](https://github.com/tiann/iDroid/commit/75c0f99a2e7e7a90f54648feba566524780f62b9) | harden remaining guest pointer accesses with copy_in/copy_out | Open in Rust. `bsd.cpp` |
@@ -197,7 +197,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`5aa2945a`](https://github.com/tiann/iDroid/commit/5aa2945a5b08838d2dc482d79c0fabcf887f92f2) | validate SCM_RIGHTS cmsg length, MSG_CTRUNC, and extra fds | Open in Rust. `gpu.cpp` |
 | [`06aa55bd`](https://github.com/tiann/iDroid/commit/06aa55bd25e89e2a10a9ef61dd5bdad4f117de74) | bound IM4P DER field parsing to enclosing sequence | Open in Rust fwprep. |
 | [`1c8632da`](https://github.com/tiann/iDroid/commit/1c8632da4537be7a292268e3dee6f28a15c1f15e) | pass Locale.ROOT to String.format in BootDiagnostics and SileoDownload | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
-| [`f942bc68`](https://github.com/tiann/iDroid/commit/f942bc68213649294ca67b2f126bc87fb54e7f8a) | use in-place XR blending above the dual-source attachment limit | Verify GPU replay at the new lock. |
+| [`f942bc68`](https://github.com/tiann/iDroid/commit/f942bc68213649294ca67b2f126bc87fb54e7f8a) | use in-place XR blending above the dual-source attachment limit | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`335a9ea2`](https://github.com/tiann/iDroid/commit/335a9ea2675c769195aa6c7341343c6882268af3) | stop suspended apps, and leave sensors off until asked for | Open in Rust. `bsd.cpp`, `entry.S`, `iokit.cpp`, `proc.cpp`, `proc.h`, `signals.cpp`, `signals.h`, `threads.cpp` |
 | [`6bb998e1`](https://github.com/tiann/iDroid/commit/6bb998e1cab7691c7011a0a2d848e024bf12f6ea) | route remaining bsd_fs guest accesses through copy_in/copy_out | Open in Rust. `bsd_fs.cpp` |
 | [`a8c89589`](https://github.com/tiann/iDroid/commit/a8c8958906893cc89b748ceaa7aeb9b1ff1be28a) | validate guest buffers and copy iovecs in read/write syscalls | Open in Rust. `bsd.cpp` |
@@ -215,7 +215,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`ec254a82`](https://github.com/tiann/iDroid/commit/ec254a82477d94c6c19b953700a65348d02b600f) | validate guest source bounds in mach_vm_read and mach_vm_read_overwrite | Open in Rust. `mig.cpp` |
 | [`15f5e077`](https://github.com/tiann/iDroid/commit/15f5e0779f6c03cfef971c621df39fcacb4ed552) | fix HFS+ leaf cycle bound and OTA worker goroutine leak | Open in Rust fwprep. |
 | [`b6cabbe1`](https://github.com/tiann/iDroid/commit/b6cabbe12b39be1fbffd62d78ca8da9ad2be0f66) | forward rear Camera.app zoom to Camera2 CONTROL_ZOOM_RATIO | Open in Rust. `bsd.cpp` |
-| [`162d4106`](https://github.com/tiann/iDroid/commit/162d4106b6c62f317144589829512039d3b9c8db) | apply the in-place read workaround to every Qualcomm driver | Verify GPU replay at the new lock. |
+| [`162d4106`](https://github.com/tiann/iDroid/commit/162d4106b6c62f317144589829512039d3b9c8db) | apply the in-place read workaround to every Qualcomm driver | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`4e668e4f`](https://github.com/tiann/iDroid/commit/4e668e4f77e5ed50d7552ee4b616d897af561016) | tell a lock's dead owner from a thread given its id | Open in Rust. `bsd_fs.cpp`, `shm.cpp`, `shm.h` |
 | [`cf4dd98a`](https://github.com/tiann/iDroid/commit/cf4dd98a41f11814a3d6c219f8763d8ee2c1a4b1) | use the firmware scoreboard mask on Mali kbase | PanVK only. The OneiOS GPU builder does not apply this separate kbase series. |
 | [`ab5650ff`](https://github.com/tiann/iDroid/commit/ab5650ff9c8ca9789f08dba1dfea6ed751f8e015) | preserve permissions and guest metadata when merging preferences | Open in Rust fwprep. |
@@ -230,12 +230,12 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`062a7d59`](https://github.com/tiann/iDroid/commit/062a7d59c40b00019a65046c4c6248bd1dcb80c7) | preserve run.sh argument boundaries across device shells | Separate upstream tooling, documentation or test harness. |
 | [`b19d6452`](https://github.com/tiann/iDroid/commit/b19d64522105c367d62b1999d221f7ba9da04852) | remember completed locale updates when a later preference write fails | Open in Rust fwprep. |
 | [`f7a7fb3a`](https://github.com/tiann/iDroid/commit/f7a7fb3a528ebf6ac42cbc7ef68300c4d84ed8fc) | keep unpublished shared installs retryable after a status write fails | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
-| [`ccd79e43`](https://github.com/tiann/iDroid/commit/ccd79e434c43a9056b8d097ca1eae6444a806856) | remove stale Wi-Fi service references from every network set | Open in Rust fwprep. |
+| [`ccd79e43`](https://github.com/tiann/iDroid/commit/ccd79e434c43a9056b8d097ca1eae6444a806856) | remove stale Wi-Fi service references from every network set | Ported by [e282ef6b](https://github.com/akshaynexus/OneiOS/commit/e282ef6b). Eight Wi-Fi firmware tests passed. |
 | [`bdde700a`](https://github.com/tiann/iDroid/commit/bdde700ae18e15c4896f1c6018c6228629307b30) | fail ABI runs when fresh records cannot be written | Separate upstream tooling, documentation or test harness. |
 | [`e9d4a5bc`](https://github.com/tiann/iDroid/commit/e9d4a5bc706e8d8a9a7898111ecc6a2f83f33ebe) | keep CPU samples distinct across PID reuse and report failed captures | Separate upstream tooling, documentation or test harness. |
 | [`da57e937`](https://github.com/tiann/iDroid/commit/da57e9372d7b2a7fe7e837121475828640bc9616) | fail drag captures when the frame log cannot be read | Separate upstream tooling, documentation or test harness. |
 | [`941ea1d4`](https://github.com/tiann/iDroid/commit/941ea1d4c49580e6adbac595aa1f4024939dc6e5) | include self-termination reasons and secondary crash messages | Separate upstream tooling, documentation or test harness. |
-| [`6e72b03a`](https://github.com/tiann/iDroid/commit/6e72b03ac9772cc225ad05ea156bbb59d97615f8) | reflect VFX buffer bindings and resolve host GPU addresses | Verify GPU replay at the new lock. |
+| [`6e72b03a`](https://github.com/tiann/iDroid/commit/6e72b03ac9772cc225ad05ea156bbb59d97615f8) | reflect VFX buffer bindings and resolve host GPU addresses | Applied in the pinned reims-vgpu series. See [two clean replays](gpu-patches.md). |
 | [`085a0938`](https://github.com/tiann/iDroid/commit/085a0938049e3a3efcb53ac90430c0fada3c63d7) | answer localhost names locally over DNS-SD and UDP | The UDP helper answers IPv4 and IPv6 loopback locally, preserves `.local` refusal and returns SERVFAIL for failed lookups. `dns_bridge` also checks the legacy layout. |
 | [`f7785a69`](https://github.com/tiann/iDroid/commit/f7785a69217b78c077bb2c25fa3784d723bd0b5a) | safely read/write guest frames and end with SIGILL on bad sigstack | Open in Rust. `signals.cpp`, `trap.cpp` |
 | [`19fd2cd3`](https://github.com/tiann/iDroid/commit/19fd2cd3297e8403764dc54ae81a840f7a57593c) | honor ANDROID_HOME when locating the host test NDK | Separate upstream tooling, documentation or test harness. |
@@ -255,8 +255,8 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`7d1f2a83`](https://github.com/tiann/iDroid/commit/7d1f2a83db9284ab8b7c02cbca1450f3fceb32a1) | add sysvsemtest covering System V semaphores | Separate upstream tooling, documentation or test harness. |
 | [`f7d67e7b`](https://github.com/tiann/iDroid/commit/f7d67e7b2ae11493f4b2aeeddc616897327011a0) | add objectlisttest covering ObjectList growth and concurrency | Separate upstream tooling, documentation or test harness. |
 | [`11c13157`](https://github.com/tiann/iDroid/commit/11c13157a63f279d70c122c8a20c57f168d7fdf6) | quarantine zero-filled MobileContainerManager SQLite databases | Open in Rust fwprep. |
-| [`f9e0bf30`](https://github.com/tiann/iDroid/commit/f9e0bf302ccb0c2130ea55d5aa0aff1ae321f02c) | count an asynchronous copy's loops in 32 bits | Verify GPU replay at the new lock. |
-| [`8a355b7d`](https://github.com/tiann/iDroid/commit/8a355b7d48ae4b650a07cea20546854c9d7a25d4) | refresh the async copy patch's index line after #4713 | Verify GPU replay at the new lock. |
+| [`f9e0bf30`](https://github.com/tiann/iDroid/commit/f9e0bf302ccb0c2130ea55d5aa0aff1ae321f02c) | count an asynchronous copy's loops in 32 bits | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
+| [`8a355b7d`](https://github.com/tiann/iDroid/commit/8a355b7d48ae4b650a07cea20546854c9d7a25d4) | refresh the async copy patch's index line after #4713 | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`1aa1b977`](https://github.com/tiann/iDroid/commit/1aa1b977323215c6bdf7b37bf7c724c0ecf86398) | use copy_in/copy_out and return EFAULT for bad guest pointers | Open in Rust. `signals.cpp` |
 | [`a004b2b5`](https://github.com/tiann/iDroid/commit/a004b2b59a6ea90100e75a72e41c67cd8b301a43) | keep the native helpers off the Exynos 990 M5 cores | Device-specific exclusion conflicts with all-core takeover. No Exynos 990 profile change. |
 | [`beaa7d3e`](https://github.com/tiann/iDroid/commit/beaa7d3ecbb01fb7502a8f53af45ba1b828c7cfa) | a helper thread does not keep its creator's niceness | Open in Rust. `signals.cpp`, `signals.h`, `threads.cpp`, `threads.h` |
@@ -341,20 +341,20 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`04d1c10b`](https://github.com/tiann/iDroid/commit/04d1c10bb2d46ef0ff34839b018020b3a4416584) | add hold command for press-and-hold gestures | Review local counterpart. |
 | [`0ade1af1`](https://github.com/tiann/iDroid/commit/0ade1af1a5551e1d83e6aace667f52660b2bd816) | harden BundleAssets against in-root symlinks and NUL paths | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`884c9807`](https://github.com/tiann/iDroid/commit/884c9807c1d6f8177e0ecd9797b5651c1ac6b59b) | let a CarPlay TCP port bind where apps may not filter TCP sockets | Open in Rust. `bsd_net.cpp` |
-| [`4143da2a`](https://github.com/tiann/iDroid/commit/4143da2a9ecdacf2788094f7714209f6856de0df) | the precompile replay quarantines a library that ends the host twice | Verify GPU replay at the new lock. |
-| [`bf6628de`](https://github.com/tiann/iDroid/commit/bf6628de2fd4ce77d699e765ef9c202396d14fab) | give multi-output XR blending its own matrix key | Verify GPU replay at the new lock. |
-| [`816eba7b`](https://github.com/tiann/iDroid/commit/816eba7bf9f6ebe3a65f38009ba837a07c0b7335) | avoid black strips on one Mali r56p0 build | Verify GPU replay at the new lock. |
+| [`4143da2a`](https://github.com/tiann/iDroid/commit/4143da2a9ecdacf2788094f7714209f6856de0df) | the precompile replay quarantines a library that ends the host twice | Applied in the pinned reims-vgpu series. See [two clean replays](gpu-patches.md). |
+| [`bf6628de`](https://github.com/tiann/iDroid/commit/bf6628de2fd4ce77d699e765ef9c202396d14fab) | give multi-output XR blending its own matrix key | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
+| [`816eba7b`](https://github.com/tiann/iDroid/commit/816eba7bf9f6ebe3a65f38009ba837a07c0b7335) | avoid black strips on one Mali r56p0 build | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`c1d26048`](https://github.com/tiann/iDroid/commit/c1d2604841ed805160ca39ae4d6b3b6982058707) | support OEM touch descriptors, dials, buttons, and joysticks | Open in Rust. `carplay_touch.h`, `iokit.cpp` |
 | [`a576161a`](https://github.com/tiann/iDroid/commit/a576161a8c1024bd212e6c9b6f68b80eec85440c) | keep a fork beside a waiting thread from hanging the child | Open in Rust. `shm.cpp` |
-| [`65902ebf`](https://github.com/tiann/iDroid/commit/65902ebf4b9421b00c04246c1cd7d53df00adcdf) | allow unordered in-place shader blends on BGRA10_XR | Verify GPU replay at the new lock. |
-| [`b95d14c9`](https://github.com/tiann/iDroid/commit/b95d14c973d661dfc6bf3076c6ad3db10cd683d0) | disable bufferDeviceAddressCaptureReplay on Qualcomm proprietary drivers | Verify GPU replay at the new lock. |
+| [`65902ebf`](https://github.com/tiann/iDroid/commit/65902ebf4b9421b00c04246c1cd7d53df00adcdf) | allow unordered in-place shader blends on BGRA10_XR | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
+| [`b95d14c9`](https://github.com/tiann/iDroid/commit/b95d14c973d661dfc6bf3076c6ad3db10cd683d0) | disable bufferDeviceAddressCaptureReplay on Qualcomm proprietary drivers | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`d8343ec6`](https://github.com/tiann/iDroid/commit/d8343ec6fb9d895cb60a84573a20d0b7e6e055e0) | accept 5-byte RFCOMM MSC and tolerate in-flight teardown frames | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`0406b499`](https://github.com/tiann/iDroid/commit/0406b49952009c191b4cd9af55554838721453c5) | add dedicated low-latency AVC encoder mode (mode 11) | Open in Rust. `bsd.cpp` |
 | [`c1500a5d`](https://github.com/tiann/iDroid/commit/c1500a5db1aa9045dded7ffceb42a2a51d0c57a6) | filter out-of-order/coarse jumps and add GPS+Fused during CarPlay | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
-| [`f7ba04c8`](https://github.com/tiann/iDroid/commit/f7ba04c80c2a2c9314c68cd92bcaf17182c869ea) | reclaim idle command queue buffers when the guest region fills | Verify GPU replay at the new lock. |
+| [`f7ba04c8`](https://github.com/tiann/iDroid/commit/f7ba04c80c2a2c9314c68cd92bcaf17182c869ea) | reclaim idle command queue buffers when the guest region fills | Applied in the pinned reims-vgpu series. See [two clean replays](gpu-patches.md). |
 | [`e3883508`](https://github.com/tiann/iDroid/commit/e3883508a281800c3d757fbaecf636a86fbf6e2c) | fail the Host tests step when a host test fails | Separate upstream tooling, documentation or test harness. |
-| [`66694129`](https://github.com/tiann/iDroid/commit/66694129ba2a332aa2b3de0091161d4cb88ea24d) | record a render pass's begins and ends one at a time | Verify GPU replay at the new lock. |
-| [`3ad8eff2`](https://github.com/tiann/iDroid/commit/3ad8eff2e0ff5c815c147371443ce578f5bc3abc) | skip command buffer finalization after reported device loss | Verify GPU replay at the new lock. |
+| [`66694129`](https://github.com/tiann/iDroid/commit/66694129ba2a332aa2b3de0091161d4cb88ea24d) | record a render pass's begins and ends one at a time | Applied by pinned Metal2Vulkan series and the matching Vulkan adapter compiled directly by the Rust builder. |
+| [`3ad8eff2`](https://github.com/tiann/iDroid/commit/3ad8eff2e0ff5c815c147371443ce578f5bc3abc) | skip command buffer finalization after reported device loss | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`14e1a168`](https://github.com/tiann/iDroid/commit/14e1a1682b4bcf733836978d9edf2d8abc6424d5) | validate sendfile header and trailer iovecs against guest memory | Open in Rust. `bsd.cpp` |
 | [`1d95dece`](https://github.com/tiann/iDroid/commit/1d95deceddbd70075b54ef9e5949c9633a6db750) | mach_port_mod_refs checks the right and the count | Open in Rust. `ipc.cpp` |
 | [`e6d80b9b`](https://github.com/tiann/iDroid/commit/e6d80b9b7101f268c88ffa6c103f6dfc9d8d472f) | return an empty IOSurface transaction list for idle surfaces | Open in Rust. `iokit.cpp`, `iosurface.cpp` |
@@ -383,7 +383,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`74a6a6e8`](https://github.com/tiann/iDroid/commit/74a6a6e894199a97af0b734190eef19118afd55c) | no circle of receive rights, and no deep recursion | Open in Rust. `ipc.cpp` |
 | [`6a826278`](https://github.com/tiann/iDroid/commit/6a826278e12806c8cbfd9b38d6e527367f62fcfd) | answer kern.clockrate | `kern_clockrate` covers the 20-byte structure, short reads and read-only `S,clockinfo` metadata. |
 | [`b9cc1dd0`](https://github.com/tiann/iDroid/commit/b9cc1dd06c1dc93712674e63d9483a65805619f7) | reject duplicate keys before replacing an ABI baseline | Separate upstream tooling, documentation or test harness. |
-| [`a77bc002`](https://github.com/tiann/iDroid/commit/a77bc002531ff370e3f50e0f7ddaa96553c82cea) | allow coherent VK_EXT_shader_tile_image without feedback_loop | Verify GPU replay at the new lock. |
+| [`a77bc002`](https://github.com/tiann/iDroid/commit/a77bc002531ff370e3f50e0f7ddaa96553c82cea) | allow coherent VK_EXT_shader_tile_image without feedback_loop | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`66d43c1e`](https://github.com/tiann/iDroid/commit/66d43c1e0777a88330acb233dc75669070c54b92) | advance linear data_out buffer, pin workloop slots, and saturate timer math | Open in Rust. `kevent.cpp` |
 | [`02df8300`](https://github.com/tiann/iDroid/commit/02df8300fbd7ef499c14a286061b0ec51086bb86) | support 60 fps video capture and preview on capable Camera2 devices | Adapted Camera2 frame-rate updates to the OneiOS SET_FPS control, cap by the selected sensor mode and coalesce repeats. The original profile-driven format list and its higher rates remain intact. Provider tests reject the incompatible three-byte packet. |
 | [`523b6bf5`](https://github.com/tiann/iDroid/commit/523b6bf5e625e8d46bfd74808704f8a902b503ac) | model file-test-existence sandbox probes by policy | Open in Rust. `bsd.cpp`, `sandbox.cpp`, `sandbox.h` |
@@ -406,12 +406,12 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`fa63d1cc`](https://github.com/tiann/iDroid/commit/fa63d1cce071a5ad08e6424f6fb34c32559cfdd0) | disable AMX-dependent EnhanceDialogue BNNS graph to prevent startup audio popping | Outside the iPhone and macOS targets. |
 | [`7bc3e7b9`](https://github.com/tiann/iDroid/commit/7bc3e7b9bc1fd8ce9b28c484f8f2e1823fe31314) | implement System V shared memory (shmget, shmat, shmdt, shmctl) | Open in Rust. `bsd.cpp`, `main.cpp`, `open_guard.h`, `proc.cpp`, `sysv_shm.cpp`, `sysv_shm.h` |
 | [`89122823`](https://github.com/tiann/iDroid/commit/891228230592932592e4aedbd9966e317119ed58) | isolate location provider failures and support coarse-only fallback | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
-| [`b543c778`](https://github.com/tiann/iDroid/commit/b543c778ca495c98626025657f58ae24c5a7eb6e) | keep renderable two-plane XR10 surface targets optimal on Adreno | Verify GPU replay at the new lock. |
+| [`b543c778`](https://github.com/tiann/iDroid/commit/b543c778ca495c98626025657f58ae24c5a7eb6e) | keep renderable two-plane XR10 surface targets optimal on Adreno | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`ac0a4b53`](https://github.com/tiann/iDroid/commit/ac0a4b53e7e87e31138e13472dfcd2178ec55a61) | validate guest cv pointer with copy_in in psynch_cvwait and psynch_cvwake | Open in Rust. `bsd.cpp` |
-| [`d3091359`](https://github.com/tiann/iDroid/commit/d3091359bdeaeab02600286b9f53d99b63ea5677) | query linear depth and stencil copies by aspect | Verify GPU replay at the new lock. |
+| [`d3091359`](https://github.com/tiann/iDroid/commit/d3091359bdeaeab02600286b9f53d99b63ea5677) | query linear depth and stencil copies by aspect | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`3b16fdf4`](https://github.com/tiann/iDroid/commit/3b16fdf461757a06dde5b42b8eaf9de90f466d6d) | tell fseventsd of directory changes on macOS | Open in Rust. `bsd.cpp`, `bsd_fs.cpp`, `bsd_misc.cpp`, `bsd_net.cpp`, `fileport.cpp`, `fileport.h`, `fsevents.cpp`, `fsevents.h`, `main.cpp`, `proc.cpp`, `trap.h` |
 | [`8a25a7e8`](https://github.com/tiann/iDroid/commit/8a25a7e824ad87212aa1317ad91826bb9ee85423) | do not tell bootstrap tools an app spawned to expect its container | Open in Rust. `proc.cpp`, `proc.h` |
-| [`37eca4f8`](https://github.com/tiann/iDroid/commit/37eca4f80ce274cdca179e8d1ddcdd1e1569de7f) | disable coherent tile-image reads on Mali r49p1 | Verify GPU replay at the new lock. |
+| [`37eca4f8`](https://github.com/tiann/iDroid/commit/37eca4f80ce274cdca179e8d1ddcdd1e1569de7f) | disable coherent tile-image reads on Mali r49p1 | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`fea328ba`](https://github.com/tiann/iDroid/commit/fea328ba1e0ce29c31a3c06978c3b2102b18681a) | write MACH_RCV_LARGE header outside IpcHold via fault-safe writes | Open in Rust. `ipc.cpp` |
 | [`3a6e355d`](https://github.com/tiann/iDroid/commit/3a6e355df5cfe5cadaccdbd0f004f1e6045b8799) | make newly created threads suspendable before entering guest code | Open in Rust. `signals.cpp`, `signals.h`, `threads.cpp` |
 | [`473c76eb`](https://github.com/tiann/iDroid/commit/473c76eb3caaa2c4e246e417fdc6b570bb2e9b62) | mach_port_deallocate ends a port set | Open in Rust. `ipc.cpp` |
@@ -453,12 +453,12 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`c6ad1462`](https://github.com/tiann/iDroid/commit/c6ad1462ad44fab0687663646994bc46813ef591) | boost iOS cold app launch via immediate ADPF hints and P-core placement | Review ADPF independently. Preserve all-core scheduling and bounded realtime. |
 | [`c6a93c47`](https://github.com/tiann/iDroid/commit/c6a93c4718570c0aec3778fa9a977a001a4f68a5) | skip private memfds in fallback and match exact [uprobes] | Only affects the excluded swap walker. |
 | [`863527e6`](https://github.com/tiann/iDroid/commit/863527e6ff12104d27fb525cf5440aa1531e49c5) | prevent Back/Home gestures after single-finger drag | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
-| [`3c04cea3`](https://github.com/tiann/iDroid/commit/3c04cea366bd12ece5a48be656f401aab8443711) | release a full command pool's memory on Arm's driver | Verify GPU replay at the new lock. |
+| [`3c04cea3`](https://github.com/tiann/iDroid/commit/3c04cea366bd12ece5a48be656f401aab8443711) | release a full command pool's memory on Arm's driver | Applied in the pinned metal2vulkan series. See [two clean replays](gpu-patches.md). |
 | [`7a8085ed`](https://github.com/tiann/iDroid/commit/7a8085edf07774b6998623d8d799a5ce1d14d26b) | add cold-launch readahead and honor Darwin madvise/fcntl read hints | Open in Rust. `bsd.cpp`, `loader.cpp`, `loader.h`, `proc.cpp`, `readahead.h` |
 | [`c0d2b8c5`](https://github.com/tiann/iDroid/commit/c0d2b8c5ffaa5227538a4f3304ac612989d20ffe) | persist guest file ACLs for bird FPFS domains | Open in Rust. `bsd_fs.cpp`, `darwin.cpp`, `darwin.h` |
 | [`35c6edf2`](https://github.com/tiann/iDroid/commit/35c6edf2a7863354376e4e96c50a5ea71833a752) | handle CPU hotplug in cold-launch boost placement | Applies only to the excluded P-core restriction. Keep all allowed CPUs. |
 | [`4b306df1`](https://github.com/tiann/iDroid/commit/4b306df1f389b486ae537d3e2cd61a94e3281e6d) | report pendingSocket key size when both sockets are bonded | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
-| [`a4f1e704`](https://github.com/tiann/iDroid/commit/a4f1e704f5fca21aa5943f4e955d20bd2b2ab424) | emit deferred SCAN_DONE after draining an active scan table | Open in Rust. `wifi.cpp` |
+| [`a4f1e704`](https://github.com/tiann/iDroid/commit/a4f1e704f5fca21aa5943f4e955d20bd2b2ab424) | emit deferred SCAN_DONE after draining an active scan table | Per-reader scan lists and xnuhost subscriber fanout already deliver results independently. [c19f8d89](https://github.com/akshaynexus/OneiOS/commit/c19f8d89) ends empty batches without consuming a live scan. |
 | [`bf347b1c`](https://github.com/tiann/iDroid/commit/bf347b1c10640699a079c9271f5e986c1cf37142) | gate scan calls on location access and back off after SecurityException | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`b351f748`](https://github.com/tiann/iDroid/commit/b351f74842d428e433d31cd9a53c8081c4be894d) | join wifi and torch command watchers before closing wake eventfd | Torch listener owns the join handle, including listener failure. `torch_session` covers shutdown. Wi-Fi uses a separate control socket with no eventfd watcher. |
 | [`d9030f39`](https://github.com/tiann/iDroid/commit/d9030f39cad757a21d834e7eb4db9091bbc542d6) | map iOS desired accuracy to Android LocationRequest quality | Open in Rust. `bsd_sysctl.cpp`, `hostlink.h` |
@@ -469,3 +469,22 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 ## Host checks
 
 Use `runtime/ikernel/test-host.sh` with the indicated filter for the Rust guest kernel.
+
+## Pin and companion checks
+
+The source lock, guest sources, C++ reference and optional Go comparison tool use the gitlink
+`1a7bdada05131e92e64c99215f5cbeb6381c6528`. The shipping kernel and firmware tool remain Rust.
+[GPU replay](gpu-patches.md) records ordered manifests, local patch replacements and final trees.
+`oneios-tool build ikernel gpu --gpu-parts lib,bundle` built the Android arm64 library and
+compiler plus the signed 80-object wire-v3 guest bundle. Rebuilding with
+`--gpu-parts sources,host,record,bundle` from the unmodified git archive also built
+`gpu-host` and `record-device`. The 50 filtered build-tool tests,
+143 native GPU host tests and the ignored wire test with `REIMS_VGPU_SRC` set to the
+prepared Reims tree passed. `oneios-tool build ikernel ref` and the guest build
+completed locally, including 217 guest outputs. Guest programs were cross-compiled only.
+
+The earlier scan bridge from [d0164e72](https://github.com/tiann/iDroid/commit/d0164e72)
+is outside this range. [c19f8d89](https://github.com/akshaynexus/OneiOS/commit/c19f8d89)
+and [bd9907b7](https://github.com/akshaynexus/OneiOS/commit/bd9907b7) cover empty
+batches, lazy scans and the native Wi-Fi element transport. The AT_FDONLY test correction
+is [add40369](https://github.com/akshaynexus/OneiOS/commit/add40369).

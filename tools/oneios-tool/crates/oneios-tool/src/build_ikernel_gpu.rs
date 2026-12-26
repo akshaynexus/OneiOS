@@ -36,7 +36,7 @@ const LINUX_CFG: &str = r#"target_os = "linux""#;
 const LINUX_AND_ANDROID_CFG: &str = r#"any(target_os = "linux", target_os = "android")"#;
 const REIMS_PREPARE_CRATES: [&str; 5] =
     ["reims-vgpu", "reims-vgpu-c", "reims-vgpu-graphics", "reims-vgpu-video", "reims-vgpu-vulkan"];
-const BUNDLE_CORE_CPP: [&str; 27] = [
+const BUNDLE_CORE_CPP: [&str; 28] = [
     "RgfxObjectModel",
     "RgfxCaps",
     "RgfxRingWriter",
@@ -64,6 +64,7 @@ const BUNDLE_CORE_CPP: [&str; 27] = [
     "RgfxVideoDriver",
     "RgfxVideoH264",
     "RgfxVideoH265",
+    "RgfxMpsCaller",
 ];
 const ADRENOTOOLS_HOOKS: [&str; 4] = ["main_hook", "hook_impl", "file_redirect_hook", "gsl_alloc_hook"];
 const DEFAULT_PARTS: [GpuPart; 6] =
@@ -485,6 +486,8 @@ fn android_gpu_cargo_env(cmd: &mut Command, tools: &Path) {
         .env("AR_aarch64_linux_android", &ar)
         .env("RANLIB_aarch64_linux_android", &ranlib)
         .env("RANLIB", &ranlib)
+        .env("NM", tools.join("llvm-nm"))
+        .env("JEMALLOC_SYS_WITH_LG_PAGE", "14")
         // jemalloc's Autoconf configure only uses the host ranlib. Seed its cache variable because
         // NDK's llvm-ranlib is not named <target>-ranlib and Apple's ranlib rejects Android ELF.
         .env("ac_cv_prog_RANLIB", &ranlib)
@@ -520,8 +523,7 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
         "--crate-type",
         "cdylib",
         "--no-default-features",
-        "--features",
-        "vulkan",
+        "--locked",
         "--jobs",
         &ctx.jobs.to_string(),
         "--",
@@ -548,8 +550,7 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
         "-p",
         "reims-vgpu-vulkan",
         "--no-default-features",
-        "--features",
-        "reims-vgpu-c/vulkan",
+        "--locked",
         "--bin",
         "reims-vgpu-compile",
         "--jobs",
@@ -1959,10 +1960,6 @@ int main() {}
                 "0006-keep-general-layout-until-a-feedback-read.patch",
                 "let looped = feedback && !in_place && color.looped()",
             ),
-            (
-                "0007-check-xr10-alpha-with-feedback-and-input-attachments.patch",
-                "fn every_device_fetches_a_surface_s_two_plane_alpha_through_inputs_or_feedback",
-            ),
             ("0008-reset-recorded-submissions-on-device-reuse.patch", "fresh.submitted.remove(&handle)"),
             (
                 "0009-exchange-bgra10-xr-in-place-reads-once.patch",
@@ -2065,6 +2062,9 @@ int main() {}
 
         let units = bundle_units(&repo_root, &idroid_src, &bundle_src, &obj_dir).unwrap();
         assert_eq!(units.len(), BUNDLE_CORE_CPP.len() + 2 + 1 + 1);
+        let mps = bundle_src.join("src/RgfxMpsCaller.cpp");
+        assert!(units.iter().any(|u| u.source == mps));
+        assert!(mac_bundle_units(&bundle_src).unwrap().iter().any(|u| u.source == mps));
         assert!(units[..BUNDLE_CORE_CPP.len()].iter().all(|u| u.kind == BundleUnitKind::Cpp));
 
         let clock_unit = units.iter().find(|u| u.source == clock_src).expect("clock_icon_ticks.m included");
