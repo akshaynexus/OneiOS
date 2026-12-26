@@ -3107,7 +3107,15 @@ fn patch_audio_mic(source: &str) -> Result<String> {
 fn patch_dns_bridge(src: &str) -> Result<String> {
     let (headers, body) = src.split_once("#include <xpc/xpc.h>").ok_or("missing DNS XPC header")?;
     let (listener, udp) = body.split_once("enum { kDnsHeader").ok_or("missing DNS UDP implementation")?;
-    if !listener.contains("\"com.apple.dnssd.service\"") || !udp.contains("\"net.idroid.resolve4\"") {
+    // Since iDroid #4594, the loopback resolver is shared by the XPC and UDP listeners.
+    // Preserve only the transport-independent helpers and keep mDNSResponder on XPC.
+    let resolver = match listener.find("enum { kTypeA =") {
+        Some(start) => listener[start..].split_once("static void answer(").ok_or("missing end of DNS helpers")?.0,
+        None => "",
+    };
+    if !listener.contains("\"com.apple.dnssd.service\"")
+        || !(if resolver.is_empty() { udp } else { resolver }).contains("\"net.idroid.resolve4\"")
+    {
         return Err("unexpected iDroid DNS transports".into());
     }
     let (udp, publisher) = udp.split_once("// Sets en0's service (lease)").ok_or("missing DNS service publisher")?;
@@ -3127,6 +3135,7 @@ fn patch_dns_bridge(src: &str) -> Result<String> {
     let mut out = format!(
         r#"{headers}#include <strings.h>
 
+{resolver}
 static int serve_queries(void);
 static void publish_service(void);
 {recheck}
@@ -3150,28 +3159,44 @@ int main(void) {{
 enum {{ kDnsHeader{udp}"#
     );
     out = replace_once(&out, "dev.idroid.dns.udp", oneios_phone::ikernel::DNS_UDP_MARKER, "UDP-only bridge marker")?;
-    // reply() has validated label boundaries and appended the root dot. Refuse
-    // accidental unicast .local questions, preserving the question and transaction ID.
+    // reply() validates label boundaries and appends the root dot.
+    let guard = if resolver.is_empty() {
+        "if (!rcode && type == 1 && qclass == 1 && name_len) {"
+    } else {
+        "if (!rcode && qclass == kClassIN && name_len) {"
+    };
     out = replace_once(
         &out,
-        "if (!rcode && type == 1 && qclass == 1 && name_len) {",
-        r#"if (!rcode && name_len >= 6 && (name_len == 6 || name[name_len - 7] == '.') &&
-      !strncasecmp(name + name_len - 6, "local.", 6)) {
+        guard,
+        &format!(
+            r#"if (!rcode && name_len >= 6 && (name_len == 6 || name[name_len - 7] == '.') &&
+      !strncasecmp(name + name_len - 6, "local.", 6)) {{
     out[3] |= 5;  // REFUSED
-  } else if (!rcode && type == 1 && qclass == 1 && name_len) {"#,
+  }} else {guard}"#
+        ),
         "local DNS boundary",
     )?;
-    // A successful empty address list is NODATA. A failed sysctl (including
-    // upstream exhaustion) must not turn into a negative answer for that name.
-    out = replace_once(
-        &out,
-        r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;"#,
-        r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) {
+    // A lookup error is SERVFAIL. Zero addresses on success is NODATA.
+    if resolver.is_empty() {
+        out = replace_once(
+            &out,
+            r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;"#,
+            r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) {
       out[3] |= 2;  // SERVFAIL
       size = 0;
     }"#,
-        "DNS lookup failure",
-    )?;
+            "DNS lookup failure",
+        )?;
+    } else {
+        out = replace_once(
+            &out,
+            "bytes > capacity)\n    return 0;",
+            "bytes > capacity)\n    return (size_t)-1;",
+            "DNS resolver failure",
+        )?;
+        out = replace_once(&out, "size_t found = resolve_ipv4(name, name_len, local, addresses);",
+            "size_t found = resolve_ipv4(name, name_len, local, addresses);\n      if (found == (size_t)-1) { out[3] |= 2; found = 0; }", "DNS lookup failure")?;
+    }
     // Keep cellular fallback and the pinned PF_ROUTE lookup. The bridge below
     // binds Wi-Fi to configd's configured en0 service whenever available.
     out = replace_once(
@@ -4707,6 +4732,30 @@ static void choose(struct Lease *lease, struct ifaddrs *list) {
 // Sets en0's service (lease)
 static void publish_service(void) { still_published(store); }
 "#;
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_bridge_retains_upstream_udp_loopback_without_xpc() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/ikernel-oneios/guest/dns/idroid-dns.c");
+        if !path.is_file() {
+            return;
+        }
+        let source = fs::read_to_string(path).unwrap();
+        let patched = patch_dns_bridge(&source).unwrap();
+        if source.contains("static bool localhost_name(") {
+            for token in [
+                "static bool localhost_name(",
+                "htonl(INADDR_LOOPBACK)",
+                "type == kTypeAAAA && local",
+                "found == (size_t)-1",
+            ] {
+                assert!(patched.contains(token), "{token}");
+            }
+        }
+        assert!(!patched.contains("xpc_connection_t"));
+        assert!(patched.contains("REFUSED"));
+    }
 
     #[cfg(unix)]
     #[test]
