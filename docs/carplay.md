@@ -32,9 +32,22 @@ The [native IOKit path](../runtime/ikernel/src/iokit/car_touch.rs) ports
 [iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663). With CarPlay
 enabled on an iPhone guest, `airplayd` can publish an AirPlay touchscreen through
 `IOHIDResource`. The device must carry a nonzero display UUID and the supported
-two-contact absolute descriptor. An explicit `ikernel-carplay-display-uuid`
+absolute descriptor. An explicit `ikernel-carplay-display-uuid`
 restricts the accepted UUID. Approval is propagated only when the receiver
 supplies it. The built-in panel keeps its own contacts, sender ID and edge gestures.
+
+The [OEM receiver port](https://github.com/tiann/iDroid/commit/c1d26048) keeps the
+strict 109-byte two-finger layout. The native IOKit path also accepts packed
+absolute coordinates, Contact IDs, Tip Switch, In Range and split Contact Count
+reports with up to five contacts. A replacement ID lifts its predecessor first.
+The separate LAN compatibility decoder still takes two contacts.
+
+A second external service, `CarPlayControls`, handles relative dials and wheels,
+consumer buttons, key arrays, hats and joystick axes. Multiple connections can
+hold the same key. Its release follows the last holder. A control without a UUID
+requires a validated binding owned by the same `airplayd` process. The service
+keeps its own sender, registration, queue and termination notifications. A
+disconnect releases held keys on the old mapping.
 
 Each connection owns its generation. Reports arriving before the HID queue
 opens are kept in a bounded queue. A stalled queue reserves room for lifts
@@ -92,7 +105,7 @@ oneios-tool phone conf unset ikernel-carplay
 
 - **Experimental — host-tested only, not booted with a CarPlay receiver yet.** Phone-side end-to-end validation against WinPlay or a physical automotive head unit has not been run yet.
 - **Audio and microphone**: CarPlay audio output, voice/microphone capture, and navigation prompt ducking are not wired into the CarPlay session bridge yet (phone-local audio uses the existing `oneios-audio` bridge).
-- **Multi-touch and sustained 60 fps**: The HID digitizer parser and report queue support up to 2 contacts, but sustained 60 fps throughput, end-to-end latency, multi-finger gestures, and reconnection stability remain unverified on hardware.
+- **Multi-touch and sustained 60 fps**: The native HID service handles up to five contacts. Sustained 60 fps throughput, end-to-end latency, multi-finger gestures, and reconnection stability remain unverified on hardware.
 - **24B156 shared-cache screen encoder hook**: Enabling the guest `0x7f10` hardware AVC path in `backboardd`/`airplayd` requires the matching `vt_bridge` entry hook (otherwise `ikernel` returns nonzero and iOS falls back to software VideoToolbox).
 - **Upgraded guest data volumes**: As documented in `tiann/iDroid#1370`, stale root-owned SQLite `-shm` files under Keychain or Bluetooth databases can cause `EACCES` and iAP2 timeouts until cleaned offline while the guest is stopped.
 - **Physical head-unit AP handover**: Dual-STA local-only CarPlay hotspot handover (when the head unit hosts its own no-Internet AP while cellular stays default) is not implemented in `net_uplink.rs` yet; initial bring-up targets an existing shared LAN.

@@ -1232,6 +1232,7 @@ struct Node {
     parent: c_int,
     children: Vec<c_int>,
     car_touch: bool,
+    car_controls: bool,
 }
 
 /// The C++'s per-process registry globals (made at the first load, read after it).
@@ -1242,11 +1243,20 @@ struct Registry {
     g_battery: c_int, // the power source (kernel/battery.h)
     g_backlight: c_int,
     g_car_touch: c_int,
+    g_car_controls: c_int,
 }
 
 impl Registry {
     const fn empty() -> Self {
-        Self { g_nodes: Vec::new(), boot_uuid: None, g_dt_root: -1, g_battery: -1, g_backlight: -1, g_car_touch: -1 }
+        Self {
+            g_nodes: Vec::new(),
+            boot_uuid: None,
+            g_dt_root: -1,
+            g_battery: -1,
+            g_backlight: -1,
+            g_car_touch: -1,
+            g_car_controls: -1,
+        }
     }
 }
 
@@ -1976,6 +1986,7 @@ fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
             children: vec![disk as c_int],
             props: Value::default(),
             car_touch: false,
+            car_controls: false,
         });
         nodes[parent as usize].children[slot] = index;
         nodes[disk].parent = index;
@@ -3045,6 +3056,7 @@ fn hid_fixed(v: &Value) -> Option<i64> {
 
 fn built_in_trackpad(n: &Node) -> bool {
     !n.car_touch
+        && !n.car_controls
         && conforms(n, b"IOHIDEventService")
         && num_of(&n.props, b"PrimaryUsagePage") == u64::from(kUsagePageGenericDesktop)
         && num_of(&n.props, b"PrimaryUsage") == u64::from(kUsagePointer)
@@ -3129,7 +3141,7 @@ fn single_property<'a>(node: c_int, key: &[u8], snapshot: &'a mut Value, sample:
     if (key == b"HIDParameters" || HID_ACCEL_KEYS.contains(&key)) && hid_parameters(n, snapshot) {
         return snapshot.get(key);
     }
-    if node == reg().g_car_touch || node == reg().g_backlight || node == reg().g_battery {
+    if car_touch::external(node) || node == reg().g_backlight || node == reg().g_battery {
         return properties_for(node, snapshot, sample).get(key);
     }
     if n.cls == b"RgfxAccelerator" {
@@ -3190,9 +3202,9 @@ fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a
     if hid_parameters(&g_nodes()[node as usize], snapshot) {
         return snapshot;
     }
-    if node == reg().g_car_touch {
+    if car_touch::external(node) {
         *snapshot = props.clone();
-        car_touch::published().properties(snapshot);
+        car_touch::published(node).properties(snapshot);
         return snapshot;
     }
     if g_nodes()[node as usize].cls == b"RgfxAccelerator" {
@@ -3647,14 +3659,14 @@ impl<T> ObjectList<T> {
 struct Iterator_ {
     items: Vec<c_int>,
     pos: AtomicUsize,
-    car_data: Option<u64>,
+    car_data: [Option<u64>; 2],
     live: bool,
 }
 
 impl Iterator_ {
     fn new(items: Vec<c_int>, live: bool) -> Self {
-        let car = reg().g_car_touch;
-        let car_data = (car >= 0 && items.contains(&car)).then(|| car_touch::object_data(car));
+        let car_data = [reg().g_car_touch, reg().g_car_controls]
+            .map(|car| (car >= 0 && items.contains(&car)).then(|| car_touch::object_data(car)));
         Self { items, pos: AtomicUsize::new(0), car_data, live }
     }
 
@@ -3664,7 +3676,7 @@ impl Iterator_ {
 
     fn next_data(&self) -> Option<u64> {
         let i = self.next()?;
-        Some(self.car_data.filter(|&data| data as c_int == i).unwrap_or(i as u64))
+        Some(self.car_data.into_iter().flatten().find(|&data| data as c_int == i).unwrap_or(i as u64))
     }
 }
 
@@ -5512,6 +5524,7 @@ struct HidState {
     ringer_on: bool,      // the switch's position: at ring until the host says otherwise
     fingers: [FingerState; 5],
     car: car_touch::ReaderState,
+    controls: car_touch::ControlReader,
     stylus: StylusState,
     trackpad: TrackpadState,
     buttons: pointer::Buttons,
@@ -5535,6 +5548,7 @@ impl HidState {
             ringer_on: true,
             fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 5],
             car: car_touch::ReaderState::new(),
+            controls: car_touch::ControlReader::new(),
             buttons: pointer::Buttons::new(),
             stylus: StylusState {
                 in_range: false,
@@ -5601,7 +5615,7 @@ fn hid_service_idx(st: &mut HidState, node: c_int) -> usize {
 }
 
 fn hid_service_for_idx(st: &HidState, page: u32, usage: u32) -> Option<usize> {
-    st.hid.iter().position(|h| h.usage_page == page && h.usage == usage && h.node != reg().g_car_touch)
+    st.hid.iter().position(|h| h.usage_page == page && h.usage == usage && !car_touch::external(h.node))
 }
 
 fn now_ns() -> u64 {
@@ -6114,14 +6128,14 @@ fn stylus_from_host(
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
 // volume), down or up.
 fn enqueue_key(d: &mut HidService, usage_page: u32, usage: u32, down: bool, timestamp: u64) {
-    if usage_page == kUsagePageConsumer && usage == 0x40 && !down {
+    if usage_page == kUsagePageConsumer && usage == 0x40 && !down && d.node != reg().g_car_controls {
         crate::home_cores::begin();
     }
     let ts = if timestamp != 0 { timestamp } else { mach_time_of(&mut d.input_time, 0) };
     let q = HidKeyboardEvent {
         h: HidEventHeader {
             timestamp: ts,
-            sender: g_nodes()[d.node as usize].id,
+            sender: car_touch::registry_id(car_touch::object_data(d.node)),
             options: kHidOptAbsolute,
             attribute_length: 0,
             event_count: 1,
@@ -6162,6 +6176,11 @@ fn wheel_from_host(d: &mut HidService, dx: f32, dy: f32, time_ns: u64) {
     if !(dx > -4096.0 && dx < 4096.0 && dy > -4096.0 && dy < 4096.0) {
         return;
     }
+    let ts = mach_time_of(&mut d.input_time, time_ns);
+    scroll_event(d, dx, dy, 0.0, ts);
+}
+
+fn scroll_event(d: &mut HidService, dx: f32, dy: f32, dz: f32, timestamp: u64) {
     #[repr(C, packed)]
     struct ScrollEntry {
         h: HidEventHeader,
@@ -6169,8 +6188,8 @@ fn wheel_from_host(d: &mut HidService, dx: f32, dy: f32, time_ns: u64) {
     }
     let q = ScrollEntry {
         h: HidEventHeader {
-            timestamp: mach_time_of(&mut d.input_time, time_ns),
-            sender: g_nodes()[d.node as usize].id,
+            timestamp,
+            sender: car_touch::registry_id(car_touch::object_data(d.node)),
             options: 0,
             attribute_length: 0,
             event_count: 1,
@@ -6180,6 +6199,7 @@ fn wheel_from_host(d: &mut HidService, dx: f32, dy: f32, time_ns: u64) {
             type_: 6, // scroll
             x: (dx * 65536.0) as i32,
             y: (dy * 65536.0) as i32,
+            z: (dz * 65536.0) as i32,
             ..Default::default()
         },
     };
@@ -6642,6 +6662,7 @@ fn hid_node_of(page: u32, usage: u32) -> c_int {
         if matches!((p, u), (Some(p), Some(u)) if p.num == page as u64 && u.num == usage as u64)
             && conforms(nd, b"IOHIDEventService")
             && !nd.car_touch
+            && !nd.car_controls
         {
             return n as c_int;
         }
@@ -7154,6 +7175,7 @@ fn submit_button(report: ButtonReport) -> i32 {
 extern "C" fn deliver_buttons(_: *mut c_void) -> *mut c_void {
     let display_owner = car_touch::reader();
     let mut source = 0;
+    let mut controls = 0;
     loop {
         let mut action = None;
         let mut report = ButtonReport::default();
@@ -7171,7 +7193,7 @@ extern "C" fn deliver_buttons(_: *mut c_void) -> *mut c_void {
                     (*b).head = ((*b).head + 1) % (*b).pending.len() as u32;
                     (*b).count -= 1;
                 } else if display_owner {
-                    action = (*b).car.next(&mut source);
+                    action = (*b).car.next_input(&mut source, &mut controls);
                 }
             }
             if !have && action.is_none() {
@@ -7207,8 +7229,8 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
             if cn.car.source != 0 {
                 return car_touch::EXCLUSIVE;
             }
-            if d.s.as_slice() != DESCRIPTOR {
-                if cn.home_button || scalars.len() != 1 {
+            if d.s.as_slice() != DESCRIPTOR || props.get(b"isCarPlayDevice").is_some_and(|v| v.t == T::kBool && v.b) {
+                if cn.home_button || scalars.len() > 1 {
                     return kIOReturnUnsupported;
                 }
                 return car_touch::create(cn, &props, &d.s);
@@ -7223,7 +7245,7 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
         2 => {
             // HandleReport
             if cn.car.source != 0 {
-                return car_touch::report(&cn.car, scalars, input);
+                return car_touch::report(&mut cn.car, scalars, input);
             }
             if !cn.home_button {
                 return kIOReturnNoDevice;
@@ -7588,7 +7610,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
     }
     let cidx = rq.kobj_data as usize;
     let conn = if kind == Kobj::kIoConnect { conns().get(cidx) } else { None };
-    if node >= 0 && node == reg().g_car_touch && rq.id != 2871 && !car_touch::current(rq.kobj_data) {
+    if car_touch::external(node) && rq.id != 2871 && !car_touch::current(rq.kobj_data) {
         out.ret = kIOReturnNoDevice;
         return true;
     }
@@ -7767,7 +7789,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             if node >= 0 && type_ == b"IOGeneralInterest" {
-                if node == reg().g_car_touch {
+                if car_touch::external(node) {
                     car_touch::interest(rq, refs, out);
                     return true;
                 }
@@ -8222,7 +8244,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             // The event queue.
             let mut st = hid_lock();
-            if c_node == reg().g_car_touch && st.car.owner != Some(cidx) {
+            if car_touch::external(c_node)
+                && (if c_node == reg().g_car_controls { st.controls.owner } else { st.car.owner }) != Some(cidx)
+            {
                 out.ret = kIOReturnNoDevice;
                 return true;
             }
@@ -8245,7 +8269,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 unsafe { *q = kHidQueueSize };
                 st.hid[h_idx].queue = q;
                 replay_environment_reading(&mut st.hid[h_idx]);
-                if c_node == reg().g_car_touch {
+                if car_touch::external(c_node) {
                     state.report_queue = addr;
                     car_touch::open_reader(&mut st, h_idx);
                 }
@@ -8330,7 +8354,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 } else if conforms(&g_nodes()[c_node as usize], b"IOHIDEventService") {
                     let mut st = hid_lock();
-                    if c_node == reg().g_car_touch && st.car.owner != Some(cidx) {
+                    if car_touch::external(c_node)
+                        && (if c_node == reg().g_car_controls { st.controls.owner } else { st.car.owner }) != Some(cidx)
+                    {
                         out.ret = kIOReturnNoDevice;
                         return true;
                     }
@@ -8357,8 +8383,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     state.frame_info = None;
                     vsync_close(cidx);
                 }
-                if g_nodes()[c_node as usize].cls == b"IOHIDResource" || c_node == reg().g_car_touch {
-                    if c_node == reg().g_car_touch {
+                if g_nodes()[c_node as usize].cls == b"IOHIDResource" || car_touch::external(c_node) {
+                    if car_touch::external(c_node) {
                         car_touch::close_reader(&mut hid_lock(), cidx);
                     }
                     let cn = &mut *state;
@@ -8523,17 +8549,20 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 }
             }
-            if node == reg().g_car_touch {
+            if car_touch::external(node) {
                 if !car_touch::reader() || type_ != kHidEventServiceClientType {
                     out.ret = kIOReturnUnsupported;
                     return true;
                 }
                 let mut st = hid_lock();
-                if st.car.source != (rq.kobj_data >> 32) as u32 {
+                let controls = node == reg().g_car_controls;
+                let (source, owner) =
+                    if controls { (st.controls.source, st.controls.owner) } else { (st.car.source, st.car.owner) };
+                if source != (rq.kobj_data >> 32) as u32 {
                     out.ret = kIOReturnNoDevice;
                     return true;
                 }
-                if st.car.owner.is_some() {
+                if owner.is_some() {
                     out.ret = car_touch::EXCLUSIVE;
                     return true;
                 }
@@ -8543,7 +8572,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = kIOReturnNoResources;
                     return true;
                 }
-                st.car.owner = Some(index);
+                if controls {
+                    st.controls.owner = Some(index);
+                } else {
+                    st.car.owner = Some(index);
+                }
                 out.ports.push(port);
                 out.u32(0);
                 return true;
@@ -10126,6 +10159,7 @@ mod tests {
                 g_battery: -1,
                 g_backlight: -1,
                 g_car_touch: -1,
+                g_car_controls: -1,
             },
         );
         // SAFETY: this test has the exclusive registry fixture.

@@ -397,8 +397,11 @@ Android linked. No receiver or phone was used.
 
 [iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663) runs in
 [IOHIDResource](src/iokit/car_touch.rs) behind the existing iPhone CarPlay
-gate. Only `/usr/libexec/airplayd` can supply the 109-byte two-finger layout.
-The pre-fork queue carries complete 12-byte snapshots with monotonic timestamps.
+gate. Only `/usr/libexec/airplayd` can publish a validated receiver. Keep the strict
+109-byte two-finger layout and its 12-byte reports. [OEM HID](https://github.com/tiann/iDroid/commit/c1d26048)
+adds packed and split touch reports with up to five contacts and a separate
+controls service for keys, dials, hats and joystick directions. Parse descriptors
+in the producer. Only bounded snapshots with monotonic timestamps cross the fork.
 The consumer service's shared futex wakes backboardd for hotplug and input.
 The reader owns the HID mapping, registry generation and contact state.
 Ordinary phone touches never select this service.

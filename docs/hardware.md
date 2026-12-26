@@ -401,7 +401,8 @@ the Android arm64 compile check cover this behavior. The change still needs a ph
 ### AirPlay on native iKernel
 
 An opted-in [CarPlay receiver](carplay.md#receiver-touch) now has a separate
-display-bound touchscreen. The ordinary phone retains its own digitizer and
+display-bound touchscreen for up to five contacts. Its independent controls
+service handles dials, buttons, hats and joystick directions. The ordinary phone retains its own digitizer and
 edge gestures throughout receiver connection and removal. Host tests cover
 the guest IOKit route. A physical receiver has not been tested.
 
