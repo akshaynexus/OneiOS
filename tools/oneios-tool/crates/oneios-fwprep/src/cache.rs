@@ -56,6 +56,7 @@ const WATCH_CODE_PATCHES: &[CodePatch] = &[
 // 2. CoreUI metric-centred symbol glyphs: use the native-size rasterizer for small glyphs too
 //    (mov w26, #0) so IconServices does not cache transparent downsampled glyphs on the guest Metal path.
 pub(crate) const MAC_NATIVE_GLYPH_ADDR: u64 = 0x18f2_f57ec;
+const MAC_VIBRANT_TEXT_ADDR: u64 = 0x1_8deb_6e6c;
 pub(crate) const MAC_CODE_PATCHES: &[CodePatch] = &[
     CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], sum: "", words: &[0x5280_0008] },
     CodePatch {
@@ -63,6 +64,14 @@ pub(crate) const MAC_CODE_PATCHES: &[CodePatch] = &[
         expect: &[],
         sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0",
         words: &[0x5280_001a],
+    },
+    // QuartzCore restores the layer's opacity from the graphics state after
+    // copying the backdrop. Otherwise unfocused sidebar labels stay bright.
+    CodePatch {
+        addr: MAC_VIBRANT_TEXT_ADDR,
+        expect: &[],
+        sum: "8827bb009e0a8b6285424166efa0775023ce98505b067fdfddf8131cb9ad65ca",
+        words: &[0xf941_6e68, 0xfd40_1101],
     },
 ];
 
@@ -564,12 +573,12 @@ impl PatchContext {
         let mut done = 0usize;
         for p in self.patches {
             for m in &maps {
-                if p.addr < m.addr || p.addr >= m.addr + m.size {
+                let Some(delta) = p.addr.checked_sub(m.addr).filter(|offset| *offset < m.size) else {
                     continue;
-                }
-                let off = (m.foff + p.addr - m.addr) as usize;
+                };
+                let off = (m.foff + delta) as usize;
                 let need = p.words.len().max(p.expect.len()) * 4;
-                if b.len() - off < need {
+                if m.size - delta < need as u64 {
                     return Err(errorf!("patch at {:#x} is out of range", p.addr));
                 }
                 let same = p.words.iter().enumerate().all(|(i, &w)| u32_le(b, off + i * 4) == w);
@@ -1698,7 +1707,8 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
 
 // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
 // mac-3: display/cursor prefs; mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
-pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-5\n";
+// mac-6: opacity of vibrant text in inactive windows.
+pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-6\n";
 
 const MAC_ICON_RETRY: &str = "System/Library/Caches/idroid/mac-icon-index-retry.json";
 
@@ -1835,14 +1845,18 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
     let ctx = PatchContext::select_code_patches(&dir);
     let has_glyph_fix = ctx.patches.iter().any(|p| p.addr == MAC_NATIVE_GLYPH_ADDR);
     patch_cache_with(&dir, ctx)?;
-    // mac-4 already has the data repairs. The icon-only upgrade need not
+    // mac-4 already has the data repairs. Later code-only upgrades need not
     // rewrite preferences or rebuild the launchd directories a second time.
-    if previous != b"mac-4\n" {
+    if !matches!(previous.as_slice(), b"mac-4\n" | b"mac-5\n") {
         crate::macos::repair_macos_data(root)?;
     }
     if matches!(previous.as_slice(), b"" | b"mac-1\n" | b"mac-2\n" | b"mac-3\n" | b"mac-4\n") && has_glyph_fix {
         if let Err(err) = clear_mac_icon_indexes(root) {
             eprintln!("fwprep: cannot refresh macOS icon indexes: {err}");
+        }
+    } else if previous == b"mac-5\n" {
+        if let Err(err) = refresh_mac_icon_indexes(root, false) {
+            eprintln!("fwprep: cannot retry macOS icon indexes: {err}");
         }
     }
     if let Some(parent) = stamp.parent() {
@@ -2749,6 +2763,25 @@ mod tests {
     }
 
     #[test]
+    fn mac_sidebar_patch_requires_known_cache_and_complete_mapping() {
+        let dir = TempDir::new();
+        write_main_cache(dir.path(), MAC_CACHE_UUID);
+        let ctx = PatchContext::select_code_patches(dir.path());
+        let mut bytes = patch_cache_file(0x48);
+        put_u64_le(&mut bytes, 0x40, MAC_VIBRANT_TEXT_ADDR - 0x40);
+        let original = bytes.clone();
+        assert!(ctx.apply_code_patches(&mut bytes).is_err());
+        assert_eq!(bytes, original);
+        put_u32_le(&mut bytes, 0x1040, 0xf941_6e68);
+        put_u32_le(&mut bytes, 0x1044, 0xfd40_1101);
+        assert_eq!(ctx.apply_code_patches(&mut bytes).unwrap(), 1);
+        put_u64_le(&mut bytes, 0x48, 0x44);
+        assert!(ctx.apply_code_patches(&mut bytes).is_err());
+        write_main_cache(dir.path(), IPHONE18_2_24B156_CACHE_UUID);
+        assert_eq!(PatchContext::select_code_patches(dir.path()).apply_code_patches(&mut bytes).unwrap(), 0);
+    }
+
+    #[test]
     fn test_mac5_coreui_glyph_patch_and_clear_icon_indexes() {
         let _umask_lock = crate::util::testutil::lock_umask();
         let tmp = TempDir::new();
@@ -2817,9 +2850,11 @@ mod tests {
         assert_eq!(u32_le(&after, 0x100c), 0x5280_0008);
         assert_eq!(u32_le(&after, glyph_off), 0x5280_001a);
 
-        // Recreating store.index and re-running refresh is a no-op once stamped mac-5.
+        // Newer code-only upgrades must preserve a rebuilt index from mac-5.
         write_file(&store_index, b"rebuilt", 0o644).unwrap();
+        write_file(&stamp_path, b"mac-5\n", 0o644).unwrap();
         refresh_mac_cache_patches(root).unwrap();
+        assert_eq!(read_file(&stamp_path).unwrap(), MAC_CACHE_PATCH_VERSION.as_bytes());
         assert_eq!(read_file(&store_index).unwrap(), b"rebuilt");
         fs::remove_dir(root.join(MAC_ICON_RETRY)).unwrap();
         let pending = mac_icon_indexes(root).unwrap().pop().unwrap().1;
