@@ -4672,6 +4672,21 @@ pub fn terminate_with_payload(pid: i32, namespace: u32, code: u64, flags: u64, r
 }
 
 /// kill(pid, signum, posix)
+/// Called under the process table lock. Group delivery uses the process identity,
+/// while a single-target send honors the calling thread's assumed credential.
+fn may_signal(me: &Proc, from: &Cred, target: &Proc, sig: c_int) -> bool {
+    if me.pid == target.pid {
+        return true;
+    }
+    if target.pid == 1 {
+        return false;
+    }
+    let session = |p: &Proc| if p.sid == 0 { kProcessGroup } else { p.sid };
+    from.euid == 0
+        || (sig == libc::SIGCONT && session(me) == session(target))
+        || [from.ruid, from.euid].iter().any(|uid| *uid == target.cred.ruid || *uid == target.cred.svuid)
+}
+
 pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
     let t = table_ptr();
     let gpid = a[0] as i32;
@@ -4695,13 +4710,18 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
         let target_gpgid = if gpid == 0 { unsafe { (*self_ptr()).pgid } } else { gpid.wrapping_neg() };
         let mut targets = [(0i32, 0 as libc::pid_t); kMaxProcs];
         let mut ntargets = 0usize;
+        let mut exists = false;
         // SAFETY: lock guards procs.
         unsafe {
             let _h = shm::Hold::new(&(*t).lock);
             let my_pid = (*self_ptr()).pid;
             for k in 0..kMaxProcs {
                 let p = addr_of_mut!((*t).procs[k]);
-                if !(*p).used || (*p).exited || (*p).pgid != target_gpgid || (*p).host_pid <= 0 {
+                if !(*p).used || (*p).pgid != target_gpgid || (!(*p).exited && (*p).host_pid <= 0) {
+                    continue;
+                }
+                exists = true;
+                if (*p).exited || (*p).pid == 1 || !may_signal(&*self_ptr(), &(*self_ptr()).cred, &*p, sig) {
                     continue;
                 }
                 if sig == libc::SIGCONT && (*p).suspend_count.load(Ordering::Acquire) > 0 {
@@ -4722,7 +4742,7 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
         }
         if ntargets == 0 {
-            return Sys::fail(d::ESRCH_);
+            return Sys::fail(if exists && a.get(2).copied().unwrap_or(0) as u32 != 0 { d::EPERM_ } else { d::ESRCH_ });
         }
         if sig == 0 {
             return Sys::ok(0);
@@ -4746,33 +4766,35 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         return Sys::ok(0);
     }
-    if sig == libc::SIGKILL {
-        return send_kill(gpid, None, KillRequest::signal()).map_or_else(Sys::fail, |_| Sys::ok(0));
-    }
     let hpid: libc::pid_t = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, gpid);
-        if p.is_null() || (*p).host_pid <= 0 {
+        if p.is_null() {
             return Sys::fail(d::ESRCH_);
+        }
+        if (*p).exited {
+            return Sys::ok(0);
+        }
+        if (*p).host_pid <= 0 {
+            return Sys::fail(d::ESRCH_);
+        }
+        if !may_signal(&*self_ptr(), &*cred(), &*p, sig) {
+            return Sys::fail(d::EPERM_);
+        }
+        if sig == libc::SIGCONT && (*p).suspend_count.load(Ordering::Acquire) > 0 {
+            (*p).suspend_count.store(0, Ordering::Release);
+            shm::wake_all(&(*p).suspend_seq);
         }
         (*p).host_pid
     };
+    if sig == libc::SIGKILL {
+        return send_kill_if(gpid, Some(hpid), KillRequest::signal(), |p| unsafe {
+            may_signal(&*self_ptr(), &*cred(), p, sig)
+        })
+        .map_or_else(|e| Sys::fail(if e == d::EAGAIN_ { d::EPERM_ } else { e }), |_| Sys::ok(0));
+    }
     if sig == 0 {
         return Sys::ok(0);
-    }
-    if sig == libc::SIGCONT {
-        // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
-        // SAFETY: lock guards lookup; suspend_count/suspend_seq are atomic in shared memory.
-        unsafe {
-            let p = {
-                let _h = shm::Hold::new(&(*t).lock);
-                by_pid(t, gpid)
-            };
-            if !p.is_null() && (*p).suspend_count.load(Ordering::Acquire) > 0 {
-                (*p).suspend_count.store(0, Ordering::Release);
-                shm::wake_all(&(*p).suspend_seq);
-            }
-        }
     }
     if gpid == self_pid() && sig != libc::SIGSTOP && sig != libc::SIGCONT && !guest_signal_is_caught(a[1] as c_int) {
         ilog!(kMissing, "kill(self, %d): guest signal has no handler", a[1] as c_int);
@@ -5005,6 +5027,41 @@ pub(crate) mod tests {
 
     pub(crate) fn fork_guest_for_test() -> libc::pid_t {
         fork_guest(0)
+    }
+
+    #[test]
+    fn kill_checks_guest_permissions_before_posting() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_first(73);
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        let mut probe = |pid: i32| kill(&mut ctx, &[pid as u64, 0, 1]);
+        // SAFETY: the isolated process owns its synthetic table. Signal zero never sends a host signal.
+        unsafe {
+            let me = self_ptr();
+            let other = addr_of_mut!((*table_ptr()).procs[1]);
+            (*other).used = true;
+            (*other).host_pid = libc::getpid();
+            (*other).pgid = 99;
+            (*other).pid = 1;
+            assert_eq!(probe(1), Sys::fail(d::EPERM_));
+            (*other).pid = 99;
+            assert_eq!(probe(99), Sys::ok(0));
+            (*me).cred.ruid = 501;
+            (*me).cred.euid = 501;
+            assert_eq!(probe(99), Sys::fail(d::EPERM_));
+            assert_eq!(probe(-99), Sys::fail(d::EPERM_));
+            assert_eq!(probe(-100), Sys::fail(d::ESRCH_));
+            (*other).sid = (*me).sid;
+            assert!(may_signal(&*me, &(*me).cred, &*other, libc::SIGCONT));
+            (*other).cred.svuid = 501;
+            assert_eq!(probe(-99), Sys::ok(0));
+            (*other).cred.svuid = 0;
+            (*other).exited = true;
+            assert_eq!(probe(99), Sys::ok(0));
+        }
     }
 
     #[test]
