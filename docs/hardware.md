@@ -6785,6 +6785,8 @@ for optics, focus limits and still dimensions. On SM-S928B the wide and 5×
 sensors offer up to 4080×3060 and the other three offer up to 4000×3000.
 [Same-lens restarts](https://github.com/tiann/iDroid/commit/5dee2c6d)
 restore calibrated rear zoom before autofocus, including when changing frame rate.
+[Zoom ramps](https://github.com/tiann/iDroid/commit/b6cabbe1) send the latest
+pending value before each shutter or lens change.
 The HAL maps tap regions to the preview crop,
 clears stale AF triggers and seeds manual controls from live state. See
 [the camera bridge](../runtime/bridges/camera/README.md#native-ikernel-focus-exposure-and-flash).

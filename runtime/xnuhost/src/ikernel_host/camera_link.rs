@@ -188,7 +188,16 @@ impl ControlStreamParser {
                 (Some(op), Some(len)) => {
                     self.buf.push(b);
                     if self.buf.len() >= len {
-                        out.push(decode_extended_command(op, &self.buf[..len]).ok_or(())?);
+                        let command = decode_extended_command(op, &self.buf[..len]).ok_or(())?;
+                        // A zoom ramp can outpace the helper. Only the latest
+                        // adjacent step in this batch can affect a frame.
+                        // A shutter, lens change or any other command separates steps.
+                        if op == OP_ZOOM
+                            && matches!(out.last(), Some(GuestCommand::Control(CameraControl::ZoomRatio(_))))
+                        {
+                            out.pop();
+                        }
+                        out.push(command);
                         self.opcode = None;
                         self.expected_len = None;
                         self.buf.clear();
@@ -656,11 +665,9 @@ fn zoom_scale(requested: u32, actual: u32, cameras: &[OcCamera]) -> f32 {
 
 fn routed_control(ctrl: CameraControl, ratio: f32) -> CameraControl {
     let CameraControl::ZoomRatio(z) = ctrl else { return ctrl };
-    if ratio != 1.0 {
-        // Logical cameras may support ratios under unity. The backend applies its own limits.
-        return CameraControl::ZoomRatio((z * ratio).clamp(0.5, 100.0));
-    }
-    ctrl
+    // Match ControlState's range before deduplicating, including on the
+    // native wide lens. The backend additionally applies its own limits.
+    CameraControl::ZoomRatio((z * ratio).clamp(0.5, 100.0))
 }
 
 /// Selects the target still capture dimensions `(width, height)` for `role`, targeting the full high-resolution
@@ -3582,6 +3589,36 @@ mod tests {
             p2.feed(&[b], &mut out2).unwrap();
         }
         assert_eq!(out2, expected);
+    }
+
+    #[test]
+    fn pending_zoom_ramps_keep_the_last_ratio_on_each_side_of_a_shutter_or_lens_change() {
+        use CameraControl::ZoomRatio;
+        let mut wire = Vec::new();
+        push_ext(&mut wire, OP_ZOOM, &1250u32.to_le_bytes());
+        push_ext(&mut wire, OP_ZOOM, &1500u32.to_le_bytes());
+        wire.push(CMD_STILL);
+        push_ext(&mut wire, OP_ZOOM, &2000u32.to_le_bytes());
+        push_ext(&mut wire, OP_SELECT_ROLE, &[OC_ROLE_TELE3 as u8]);
+        push_ext(&mut wire, OP_ZOOM, &1100u32.to_le_bytes());
+        push_ext(&mut wire, OP_ZOOM, &1200u32.to_le_bytes());
+        let mut parser = ControlStreamParser::default();
+        let mut commands = Vec::new();
+        for bytes in wire.chunks(5) {
+            parser.feed(bytes, &mut commands).unwrap();
+        }
+        assert_eq!(
+            commands,
+            [
+                GuestCommand::Control(ZoomRatio(1.5)),
+                GuestCommand::Still,
+                GuestCommand::Control(ZoomRatio(2.0)),
+                GuestCommand::SelectRole(OC_ROLE_TELE3),
+                GuestCommand::Control(ZoomRatio(1.2)),
+            ]
+        );
+        assert_eq!(routed_control(ZoomRatio(120.0), 1.0), ZoomRatio(100.0));
+        assert_eq!(routed_control(ZoomRatio(0.1), 1.0), ZoomRatio(0.5));
     }
 
     #[test]

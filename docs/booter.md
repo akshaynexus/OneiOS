@@ -3519,6 +3519,8 @@ wide and 5× starts on wide. Switching back resets the crop even if both
 requests use the same physical camera. The backend limits zoom to its
 supported range. Digital zoom cannot add a missing ultrawide field of view.
 Restarting the same lens replays its calibrated zoom before autofocus.
+Consecutive zoom commands share one pending ratio. Shutters, lens switches
+and other commands first flush that ratio.
 
 The helper groups telephotos into two roles by 35 mm equivalent focal
 length. The native link compares each telephoto's equivalent focal length
