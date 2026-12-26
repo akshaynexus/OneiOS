@@ -267,6 +267,11 @@ then confirm `phone ikernel status` shows an address, gateway and DNS servers.
 
 ### Native Wi-Fi join results
 
+On the [S26 Ultra running 24C69](port-handoff/wifi-autojoin.md#s26-ultra-on-24c69),
+iOS requests a background scan batch before its first live scan. Native iKernel
+returns the end of an empty batch without consuming any live results. Both the
+BSD and IO80211 paths passed host tests. On-device association remains unverified.
+
 The Wi-Fi control socket and the Apple80211 event socket deliver messages independently.
 In a host replay a fresh `ASSOC_DONE` could leave Settings reading 0 (still running)
 from a 250 ms state cache. The native guest now reads the current `ASSOCIATE_RESULT`

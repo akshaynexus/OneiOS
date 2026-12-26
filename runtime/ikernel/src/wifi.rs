@@ -109,6 +109,7 @@ pub const IOC_CHANNELS_INFO: i32 = 207;
 pub const IOC_AWDL_OPER_MODE: i32 = 217;
 pub const IOC_HW_SUPPORTED_CHANNELS: i32 = 254;
 const IOC_USERSPACE_P2P_OPTIONS: i32 = 389;
+pub const IOC_BATCH_SCAN_RESULT: i32 = 390;
 pub const IOC_VIRTUAL_IF_STATE: i32 = 503;
 
 /// The 24A446 scan record (2280 bytes): the 1164-byte `apple80211_scan_result`, a longer element area, the tail with
@@ -1338,16 +1339,19 @@ pub(crate) fn link_state(fallback: impl FnOnce() -> WifiState) -> WifiState {
     state_inner(true, fallback)
 }
 
-fn state_for_get(ty: i32, fallback: impl FnOnce() -> WifiState) -> WifiState {
+fn request_get(ty: i32, fallback: impl FnOnce() -> WifiState) -> Answer {
+    // wifid drains the independent background batch before a foreground scan.
+    // We do no offloaded scans. End its empty cursor without querying the radio
+    // or consuming/restarting the foreground reader (iDroid d0164e72).
+    if ty == IOC_BATCH_SCAN_RESULT {
+        return Answer::Err(d::EIO_);
+    }
     // Control Center and Settings can hold separate command and event sockets.
     // Refresh association identity before consulting scan records. A visible AP
     // can remain in the scan after DISASSOCIATE. Other gets share the snapshot.
     let fresh = matches!(ty, IOC_POWER | IOC_ASSOCIATE_RESULT | IOC_STATE | IOC_SSID | IOC_BSSID | IOC_CURRENT_NETWORK);
-    if fresh {
-        link_state(fallback)
-    } else {
-        state(fallback)
-    }
+    let st = if fresh { link_state(fallback) } else { state(fallback) };
+    get(ty, &st)
 }
 
 fn invalidate_state() {
@@ -1695,8 +1699,7 @@ pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> S
             Err(e) => Sys::fail(e),
         };
     }
-    let st = state_for_get(rq.req_type, fallback);
-    let rc = match get(rq.req_type, &st) {
+    let rc = match request_get(rq.req_type, fallback) {
         Answer::Err(e) => Err(e),
         Answer::Value(v) => {
             if rq.req_len == 0 || rq.req_data == 0 {
@@ -1804,8 +1807,7 @@ pub fn userclient_request(
         set_with_val(rq.req_type, &in_payload[..len], req_len, has_payload, rq.req_val)?;
         return Ok(Vec::new());
     }
-    let st = state_for_get(rq.req_type, fallback);
-    let mut bytes = match get(rq.req_type, &st) {
+    let mut bytes = match request_get(rq.req_type, fallback) {
         Answer::Err(e) => return Err(e),
         Answer::Value(v) => {
             if out_cap >= 8 {
@@ -2840,6 +2842,42 @@ mod tests {
                 unsafe { libc::send(c, r.as_ptr().cast(), r.len(), 0) };
             }
         })
+    }
+
+    #[test]
+    fn batch_scan_end_is_independent_of_the_live_scan() {
+        // iOS 27.3 reads BATCH_SCAN_RESULT before submitting its first foreground scan.
+        // It must get the end of an empty batch, including when en0 is still idle.
+        let _guard = CONTROL_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("oneios-ik-wifi-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned();
+        let host = Arc::new(Mutex::new(encode_test_state(true, b"")));
+        let server = stateful_control(&path, host, Arc::default());
+        set_sock_path_for_test(Some(path));
+        clear_scan_view();
+        let read = |req_type| {
+            let rq = Apple80211Req { req_type, req_len: SCAN_RECORD27 as u32, ..Default::default() };
+            userclient_request(false, &rq, &[], SCAN_RECORD27, || panic!("control unavailable"))
+        };
+        assert_eq!(read(IOC_BATCH_SCAN_RESULT), Err(d::EIO_));
+        assert_eq!(set(IOC_SCAN_REQ, &[], 0), Ok(()));
+        let network = read(IOC_SCAN_RESULT).unwrap();
+        assert_eq!(&network[0x60..0x65], b"\x04Home");
+        assert_eq!(read(IOC_BATCH_SCAN_RESULT), Err(d::EIO_));
+        assert_eq!(read(IOC_SCAN_RESULT), Err(d::EIO_), "the foreground cursor must not restart");
+        assert_eq!(&read(IOC_SCAN_RESULT).unwrap()[0x60..0x65], b"\x04Home");
+
+        let mut join = vec![0; ASSOC_REQUEST27_LEN as usize];
+        join[..4].copy_from_slice(&1u32.to_ne_bytes());
+        join[0x10..0x14].copy_from_slice(&4u32.to_ne_bytes());
+        join[0x14..0x18].copy_from_slice(&network[0x61..0x65]);
+        assert_eq!(set(IOC_ASSOCIATE, &join, ASSOC_REQUEST27_LEN), Ok(()));
+        assert_eq!(read(IOC_SSID), Ok(b"Home".to_vec()));
+        clear_scan_view();
+        set_sock_path_for_test(None);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

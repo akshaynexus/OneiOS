@@ -1966,6 +1966,16 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
         return true;
     }
     let name = crate::global::cbuf(&name).to_bytes();
+    // en0 is always present. Avoid a route lookup and getifaddrs for each
+    // scan record. Only the fallback without a live control needs them.
+    if let Some(is_set) = apple80211_ioctl_is_set(cmd) {
+        *out = if name == b"en0" || (name == b"awdl0" && net_interfaces().awdl.is_some()) {
+            wifi::ioctl(is_set, arg, fallback_wifi_state_now)
+        } else {
+            Sys::fail(d::ENXIO_)
+        };
+        return true;
+    }
     let mut ifaces = interface_snapshot(name == b"en0" && matches!(cmd, SIOCGIFADDR_IN6 | SIOCGIFNETMASK_IN6));
     let (lo, cell, awdl) = match name {
         b"lo0" => (true, false, None),
@@ -2224,15 +2234,6 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             } else {
                 Sys::fail(d::EFAULT_)
             };
-            true
-        }
-        SIOCGA80211 | SIOCGA80211_44 | SIOCSA80211 | SIOCSA80211_44 => {
-            if lo || cell {
-                *out = Sys::fail(d::ENXIO_);
-                return true;
-            }
-            let is_set = apple80211_ioctl_is_set(cmd).unwrap_or(false);
-            *out = wifi::ioctl(is_set, arg, || fallback_wifi_state(&ifaces));
             true
         }
         0xc0206921 /* SIOCGIFADDR */ | 0xc0206923 /* SIOCGIFBRDADDR */ | 0xc0206925 /* SIOCGIFNETMASK */ => {
@@ -2561,6 +2562,43 @@ mod tests {
         assert_eq!(listing(&ifaces, 36), before[..36]);
         ifaces.awdl = None;
         assert_eq!(listing(&ifaces, usize::MAX), before);
+    }
+
+    #[test]
+    fn batch_scan_ioctl_ends_an_empty_list_only_on_wifi() {
+        use crate::vm;
+        use std::os::fd::AsRawFd;
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // SAFETY: the request and output buffer fit in our private page, freed below.
+        unsafe {
+            let page = libc::mmap(
+                (vm::kGuestLo + 0xa60000) as *mut _,
+                vm::kPage as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            let arg = page as u64;
+            assert!(vm::range_in_guest(arg, vm::kPage));
+            for (name, error) in [(b"en0", d::EIO_), (b"lo0", d::ENXIO_)] {
+                let mut rq = wifi::Apple80211Req {
+                    req_type: wifi::IOC_BATCH_SCAN_RESULT,
+                    req_len: wifi::SCAN_RECORD27 as u32,
+                    req_data: arg + 64,
+                    ..Default::default()
+                };
+                rq.req_if_name[..3].copy_from_slice(name);
+                page.cast::<wifi::Apple80211Req>().write(rq);
+                for cmd in [SIOCGA80211, SIOCGA80211_44] {
+                    let mut out = Sys::default();
+                    assert!(net_ioctl(socket.as_raw_fd(), cmd, arg, &mut out));
+                    assert_eq!(out, Sys::fail(error));
+                }
+            }
+            libc::munmap(page, vm::kPage as usize);
+        }
     }
 
     #[test]
