@@ -1036,14 +1036,38 @@ pub fn remove_legacy_mac_desktop_backdrop(root: &Path) -> Result<()> {
 fn apply_mac_launchd_pruning(root: &Path) -> Result<()> {
     let _umask = UmaskGuard::set(0);
 
+    let xpc = root.join("System/Library/xpc");
+    let stamp_path = xpc.join(".launchd.pruned");
+    let dir = fs::File::open(&xpc).map_err(path_err("open", &xpc))?;
+    // A failed repair can remove all evidence of the damaged job before
+    // repopulating its siblings. Invalidate the stamp before any such change.
+    match fs::remove_file(&stamp_path) {
+        Ok(()) => dir.sync_all().map_err(path_err("fsync", &xpc))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(path_err("unlink", &stamp_path)(e)),
+    }
     enable_mac_menu_bar_host(root)?;
     prune_mac_launchd(root)?;
     disable_mac_bluetooth_audio_plugin(root)?;
     consolidate_mac_xpc_info_plists(root)?;
     remove_legacy_mac_desktop_backdrop(root)?;
-    let stamp_path = root.join("System/Library/xpc/.launchd.pruned");
-    write_file_atomic(&stamp_path, MAC_LAUNCHD_PRUNE_VERSION.as_bytes())?;
-    chmod(&stamp_path, 0o444)
+    // Flush the batch of plain job writes before the new stamp can survive
+    // a restart. On Android and Linux this only needs the guest filesystem.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the directory descriptor is open for this entire call.
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(path_err("syncfs", &xpc)(io::Error::last_os_error()));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    // SAFETY: sync has no arguments or memory preconditions.
+    unsafe {
+        libc::sync()
+    };
+    write_file_atomic_mode(&stamp_path, MAC_LAUNCHD_PRUNE_VERSION.as_bytes(), 0o444)?;
+    dir.sync_all().map_err(path_err("fsync", &xpc))
 }
 
 /// "Click wallpaper to reveal desktop": turn off by default on a touchscreen unless the user
@@ -1063,6 +1087,39 @@ fn mac_agent_on_demand(job: &mut Dictionary) {
     }
 }
 
+/// Older preparers could leave an empty or zero-filled job under a current
+/// stamp after a restart. Never read a guest symlink, FIFO or unrelated file.
+fn mac_launch_job_lost(root: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    for rel in [
+        "System/Library/LaunchDaemons",
+        "System/Library/LaunchAgents",
+        "Library/Apple/System/Library/LaunchDaemons",
+        "Library/Apple/System/Library/LaunchAgents",
+    ] {
+        let Some(dir) = crate::identity::real_dir(root, rel) else { continue };
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            if !entry.file_name().as_encoded_bytes().ends_with(b".plist")
+                || !entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                continue;
+            }
+            let Ok(mut file) =
+                fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(entry.path())
+            else {
+                continue;
+            };
+            let mut head = [0; 8];
+            if file.read(&mut head).is_ok_and(|n| head[..n].iter().all(|&b| b == 0)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Re-run macOS launchd pruning on an existing root when the offline pruning rules change,
 /// without re-scanning the dyld shared cache.
 pub fn refresh_mac_launchd(root: &Path) -> Result<()> {
@@ -1076,7 +1133,9 @@ pub fn refresh_mac_launchd(root: &Path) -> Result<()> {
         Err(err) => return Err(err),
     }
     let stamp_path = root.join("System/Library/xpc/.launchd.pruned");
-    if read_file(&stamp_path).as_deref().ok() == Some(MAC_LAUNCHD_PRUNE_VERSION.as_bytes()) {
+    if read_file(&stamp_path).as_deref().ok() == Some(MAC_LAUNCHD_PRUNE_VERSION.as_bytes())
+        && !mac_launch_job_lost(root)
+    {
         return Ok(());
     }
     apply_mac_launchd_pruning(root)
@@ -1275,7 +1334,7 @@ pub fn prune_mac_launchd(root: &Path) -> Result<()> {
     let cache_path = root.join("System/Library/xpc/launchd.plist");
     let orig_path = cache_path.with_extension("plist.orig");
     if stat(&orig_path).is_err_and(|err| err.is_not_exist()) {
-        write_file(&orig_path, &read_file(&cache_path)?, 0o644)?;
+        write_file_atomic(&orig_path, &read_file(&cache_path)?)?;
     }
     let mut doc = unmarshal(&read_file(&orig_path)?)?;
     let doc_dict = doc.as_dictionary_mut().ok_or_else(|| errorf!("plist: expected dictionary"))?;
@@ -1416,15 +1475,16 @@ fn prune_mac_launch_dir(root: &Path, rel_dir: &str, core: &[&str], reabsorb_disa
     };
     remove_all(&dir)?;
     mkdir_all(&dir, 0o755)?;
-    for e in orig_entries.flatten() {
-        if e.file_type().is_ok_and(|t| t.is_dir()) {
+    for entry in orig_entries {
+        let e = entry.map_err(path_err("readdir", &orig))?;
+        if !e.file_type().map_err(path_err("lstat", e.path()))?.is_file() {
             continue;
         }
         let name_os = e.file_name();
         let Some(name) = name_os.to_str() else { continue };
         let Some(base_label) = name.strip_suffix(".plist") else { continue };
         let src_path = orig.join(name);
-        let Ok(raw_agent) = read_file(&src_path) else { continue };
+        let raw_agent = read_file(&src_path)?;
         if MAC_DISABLED_DAEMONS.contains(&base_label) || MAC_DISABLED_AGENTS.contains(&base_label) {
             continue;
         }
@@ -2668,6 +2728,42 @@ mod tests {
         let dk = pbkdf2_sha512(b"darwin", &salt, 2, 128);
         assert_eq!(dk.len(), 128);
         assert_eq!(crate::util::hex(&dk[..16]), "f8d942767b61c8eaa899483e1423a85f");
+    }
+
+    #[test]
+    fn mac_launchd_retries_interrupted_rebuild_after_zeroed_job() {
+        let _lock = crate::util::testutil::lock_umask();
+        let root = TempDir::new();
+        let xpc = root.join("System/Library/xpc");
+        let daemons = root.join("System/Library/LaunchDaemons");
+        let agents = root.join("System/Library/LaunchAgents");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&daemons).unwrap();
+        fs::create_dir(&agents).unwrap();
+        let job = dict([("Label", s("example"))]);
+        let cache = dict([("LaunchDaemons", dict([("/System/Library/LaunchDaemons/example.plist", job.clone())]))]);
+        write_plist(xpc.join("launchd.plist"), &cache).unwrap();
+        let stamp = xpc.join(".launchd.pruned");
+        fs::write(&stamp, MAC_LAUNCHD_PRUNE_VERSION).unwrap();
+        let file = daemons.join("example.plist");
+        fs::write(daemons.join("zeros.bin"), [0; 8]).unwrap();
+        symlink("zeros.bin", daemons.join("skip.plist")).unwrap();
+        fs::create_dir(daemons.join("dir.plist")).unwrap();
+        assert!(!mac_launch_job_lost(root.path()));
+        fs::write(&file, []).unwrap();
+        assert!(mac_launch_job_lost(root.path()));
+        fs::write(&file, [0; 530]).unwrap();
+        fs::write(agents.with_extension("orig"), b"blocked").unwrap();
+        assert!(refresh_mac_launchd(root.path()).is_err());
+        assert_eq!(unmarshal(&fs::read(&file).unwrap()).unwrap(), job);
+        assert!(!stamp.exists());
+        fs::remove_file(agents.with_extension("orig")).unwrap();
+        fs::create_dir(agents.with_extension("orig")).unwrap();
+        write_plist(agents.with_extension("orig").join("example.plist"), &job).unwrap();
+        refresh_mac_launchd(root.path()).unwrap();
+        assert_eq!(fs::read(&stamp).unwrap(), MAC_LAUNCHD_PRUNE_VERSION.as_bytes());
+        assert_eq!(unmarshal(&fs::read(agents.join("example.plist")).unwrap()).unwrap(), job);
+        assert!(!mac_launch_job_lost(root.path()));
     }
 
     #[test]
