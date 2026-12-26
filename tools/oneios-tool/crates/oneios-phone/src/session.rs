@@ -537,7 +537,8 @@ pub enum Gesture {
         steps: u32,
         ms: u32,
     },
-    /// One finger put down at the first point and held there `hold_ms` milliseconds, then moved through the others
+    /// One finger held at the first point for `hold_ms` milliseconds. With one point it lifts there, with no moves.
+    /// With more points it moves through the others
     /// in turn, each leg in `steps` moves over `ms` milliseconds, then lifted: a long press that becomes a drag
     /// (Instagram's and Telegram's hold-to-record, where the held finger slid up zooms in and back down zooms out).
     Drag {
@@ -590,6 +591,16 @@ fn moves(steps: u32, ms: u32, min: u32) -> u32 {
     steps.max((u64::from(ms) * 3).div_ceil(25) as u32).clamp(min, 200)
 }
 
+fn check_drag(points: usize, hold_ms: u32, ms: u32) -> Result<()> {
+    ensure!((1..=50).contains(&points), "a drag needs 1 to 50 points");
+    if points == 1 {
+        ensure!((1..=60_000).contains(&hold_ms), "a stationary press needs 1 to 60000 ms");
+    } else {
+        ensure!(ms > 0, "drag movement needs a positive duration");
+    }
+    Ok(())
+}
+
 /// The pace of the injected frames, defined once at the top of a script (2026-12-13): `a` takes the time, `w C P`
 /// sleeps until C microseconds after it. A pause was a forked toybox `usleep` of its nominal length, and the fork
 /// added up behind every frame: ig5's and perf2's home.seq swipes of 6 moves in 80-120 ms took 170-291 ms, a frame
@@ -631,9 +642,7 @@ fn gesture_lines(g: &Gesture, dev: &str, max_x: i32, max_y: i32) -> Result<(Stri
             (pts, vec![u64::from(ms) * 1000 / n as u64; k])
         }
         Gesture::Drag { points, hold_ms, steps, ms } => {
-            if points.is_empty() || points.len() > 50 {
-                bail!("a drag needs 1 to 50 points");
-            }
+            check_drag(points.len(), *hold_ms, *ms)?;
             let p = points.iter().map(|&(x, y)| Ok((axis(x, max_x)?, axis(y, max_y)?))).collect::<Result<Vec<_>>>()?;
             let ms = (*ms).clamp(20, 60_000);
             let n = moves(*steps, ms, 1) as i32;
@@ -665,12 +674,41 @@ fn gesture_lines(g: &Gesture, dev: &str, max_x: i32, max_y: i32) -> Result<(Stri
         }
     };
     let fingers = frames[0].len();
-    // one finger: BTN_TOOL_FINGER, slot 0 named once; two: BTN_TOOL_DOUBLETAP, each finger's slot in every frame
+    // A long press can outlive the ADB connection. Install the release on the phone before sending the down.
+    let drag = matches!(g, Gesture::Drag { .. });
     let tool = if fingers == 1 { 325 } else { 333 };
+    let mut lift = String::new();
+    for j in 0..fingers {
+        if fingers > 1 || drag {
+            event(&mut lift, 3, 47, j as i32); // reselect the held slot in case another contact changed it
+        }
+        event(&mut lift, 3, 57, -1);
+    }
+    event(&mut lift, 1, 330, 0);
+    event(&mut lift, 1, tool, 0);
+    event(&mut lift, 0, 0, 0);
     let id = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1)
         % 60_000) as i32;
     // `a` before the first frame: each pause ends `at` microseconds after it ([`PACE`])
-    let mut s = format!("exec 3>{dev} || exit 2\na\n");
+    let mut s = format!("exec 3>{dev} || exit 2\n");
+    if drag {
+        // EXIT covers a truncated input script as well as a failed write or timer. Disarm the trap
+        // inside the release so that the success path and an interrupted hold cannot both lift.
+        s.push_str(&format!(
+            r#"release_drag() {{
+    trap '' HUP INT TERM
+    trap - EXIT
+    print -nu3 "{lift}" || exit 2
+    exec 3>&-
+    trap - HUP INT TERM
+}}
+trap 'release_drag; exit 2' EXIT
+trap 'exit 2' HUP INT TERM
+"#
+        ));
+    }
+    s.push_str("a\n");
+    let check = if drag { " || exit 2" } else { "" };
     let mut at = 0u64;
     for (i, frame) in frames.iter().enumerate() {
         let mut f = String::new();
@@ -693,19 +731,13 @@ fn gesture_lines(g: &Gesture, dev: &str, max_x: i32, max_y: i32) -> Result<(Stri
         }
         event(&mut f, 0, 0, 0); // SYN_REPORT
         at += pauses[i];
-        s.push_str(&format!("print -nu3 \"{f}\"\nw {at} {}\n", pauses[i]));
+        s.push_str(&format!("print -nu3 \"{f}\"{check}\nw {at} {}{check}\n", pauses[i]));
     }
-    let mut lift = String::new();
-    for j in 0..fingers {
-        if fingers > 1 {
-            event(&mut lift, 3, 47, j as i32);
-        }
-        event(&mut lift, 3, 57, -1);
+    if drag {
+        s.push_str("release_drag\n");
+    } else {
+        s.push_str(&format!("print -nu3 \"{lift}\"\nexec 3>&-\n"));
     }
-    event(&mut lift, 1, 330, 0);
-    event(&mut lift, 1, tool, 0);
-    event(&mut lift, 0, 0, 0);
-    s.push_str(&format!("print -nu3 \"{lift}\"\nexec 3>&-\n"));
     Ok((s, frames.len() + 1))
 }
 
@@ -802,9 +834,9 @@ pub fn parse_steps(lines: &[String]) -> Result<Vec<Step>> {
                 }
             }
             "drag" => {
-                ensure!((4..=53).contains(&w.len()), "{line:?}: drag HOLD_MS MS X,Y ... needs 1 to 50 points");
+                ensure!(w.len() >= 4, "{line:?}: drag HOLD_MS MS X,Y [X,Y ...]");
                 let (hold_ms, ms) = (integer(w[1])?, integer(w[2])?);
-                ensure!(w.len() == 4 || ms > 0, "{line:?}: drag movement needs a positive duration");
+                check_drag(w.len() - 3, hold_ms, ms).with_context(|| format!("invalid drag in {line:?}"))?;
                 let points = w[3..]
                     .iter()
                     .map(|p| {
@@ -1171,14 +1203,88 @@ mod inject_tests {
     }
 
     #[test]
+    fn one_point_drag_holds_until_the_deadline_and_releases_once_even_on_interruption() {
+        for invalid in ["0", "-1", "1.2.3", "NaN", "inf", "60001"] {
+            assert!(parse_steps(&[format!("drag {invalid} 0 50,25")]).is_err(), "{invalid}");
+            assert!(parse_steps(&[format!("drag {invalid} 200 50,25")]).is_err(), "{invalid}");
+        }
+        for (hold_ms, leg_ms) in [(600, 0), (600, 200), (1200, 0)] {
+            let steps = parse_steps(&[format!("drag {hold_ms} {leg_ms} 50,25; tap 1 2")]).unwrap();
+            let Step::Gesture(g) = &steps[0] else { panic!("missing press") };
+            let (body, count) = gesture_lines(g, "/dev/input/event7", 4095, 4095).unwrap();
+            assert_eq!(count, 2);
+            // Exercise the generated shell with a fake timer and event sink. No waiting or device access.
+            let body = body.replace("exec 3>/dev/input/event7", "exec 3>&1");
+            assert!(!body.contains("/dev/input/"));
+            for timer in [":", "return 1", "kill -TERM $$", "kill -HUP $$", "kill -INT $$"] {
+                let script = format!(
+                    r#"a() {{ :; }}
+print() {{ printf 'print -nu3 "%s"\n' "$2" >&3; }}
+w() {{ printf 'w %s %s\n' "$1" "$2"; {timer}; }}
+{body}echo next
+"#
+                );
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", &script]);
+                // Non-interactive harnesses may ignore SIGHUP/SIGINT; POSIX sh cannot trap
+                // signals inherited as SIG_IGN, so restore default dispositions before exec.
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    cmd.pre_exec(|| {
+                        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                            libc::signal(sig, libc::SIG_DFL);
+                        }
+                        Ok(())
+                    });
+                }
+                let output = cmd.output().unwrap();
+                let text = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(output.status.success(), timer == ":", "{timer}: {text}");
+                assert_eq!(text.ends_with("next\n"), timer == ":", "{timer}: {text}");
+                assert_eq!(text.lines().nth(1).unwrap(), format!("w {hold_ms}000 {hold_ms}000"));
+                let f = frames(&text);
+                assert_eq!(f.len(), 2, "{timer}: {text}");
+                let down = events(&f[0]);
+                assert_eq!(down[0], (3, 47, 0));
+                assert_eq!((down[1].0, down[1].1), (3, 57));
+                assert!(down[1].2 >= 0);
+                assert_eq!(
+                    &down[2..],
+                    &[(3, 53, 2048), (3, 54, 1024), (3, 48, 8), (1, 330, 1), (1, 325, 1), (0, 0, 0)]
+                );
+                assert_eq!(events(&f[1]), [(3, 47, 0), (3, 57, -1), (1, 330, 0), (1, 325, 0), (0, 0, 0)]);
+            }
+        }
+        // A failed write mid-drag also releases the held slot exactly once and stops the sequence.
+        let drag = Gesture::Drag { points: vec![(50.0, 25.0), (50.0, 75.0)], hold_ms: 600, steps: 2, ms: 20 };
+        let (body, _) = gesture_lines(&drag, "/dev/input/event7", 4095, 4095).unwrap();
+        let body = body.replace("exec 3>/dev/input/event7", "exec 3>&1");
+        let script = format!(
+            r#"n=0
+a() {{ :; }}
+print() {{ n=$((n + 1)); if [ "$n" -eq 2 ]; then return 1; fi; printf 'print -nu3 "%s"\n' "$2" >&3; }}
+w() {{ :; }}
+{body}echo next
+"#
+        );
+        let output = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success(), "{text}");
+        assert!(!text.ends_with("next\n"), "{text}");
+        let f = frames(&text);
+        assert_eq!(f.len(), 2, "{text}");
+        assert_eq!(events(&f[1]), [(3, 47, 0), (3, 57, -1), (1, 330, 0), (1, 325, 0), (0, 0, 0)]);
+    }
+
+    #[test]
     fn a_drag_holds_then_moves_through_its_points() {
         let g =
             Gesture::Drag { points: vec![(50.0, 80.0), (50.0, 50.0), (50.0, 80.0)], hold_ms: 1500, steps: 3, ms: 24 };
         let s = inject_script(&g, "/dev/input/event3", 4095, 4095).unwrap();
         // the press held 1.5 s, then 2 legs of 3 moves each 8 ms apart, then the lift
-        assert!(s.contains("\nw 1500000 1500000\n"));
-        assert_eq!(s.matches(" 8000\n").count(), 6);
-        assert!(s.contains("\nw 1548000 8000\n"));
+        assert!(s.contains("\nw 1500000 1500000 || exit 2\n"));
+        assert_eq!(s.matches(" 8000 || exit 2\n").count(), 6);
+        assert!(s.contains("\nw 1548000 8000 || exit 2\n"));
         assert!(s.contains("injected 8 frames"));
         assert!(inject_script(
             &Gesture::Drag { points: vec![], hold_ms: 0, steps: 1, ms: 20 },

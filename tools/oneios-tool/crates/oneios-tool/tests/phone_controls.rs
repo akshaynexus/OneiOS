@@ -39,6 +39,9 @@ fn phone_controls_validate_all_inputs_before_adb_discovery() {
         &["inject", "seq", "--file", "good.seq", "wait -1"],
         &["inject", "seq", "tap 1 2; drag 100 20 50,25 0,inf"],
         &["inject", "seq", "tap 1 2; swipe 0 1 2 3 1.2.3"],
+        &["inject", "seq", "tap 1 2; drag 0 0 50,25"],
+        &["inject", "seq", "drag 0 200 50,25"],
+        &["inject", "seq", "drag 60001 0 50,25"],
         &["screenshot", "--out", "shot.jpg"],
         &["screenshot", "--out", "occupied.png"],
         &["screenshot", "--out", "dangling.png"],
@@ -56,7 +59,7 @@ fn phone_controls_validate_all_inputs_before_adb_discovery() {
     }
     // Positive controls: valid commands reach the stand-in adb exactly once each.
     for args in [
-        &["inject", "seq", "--file", "good.seq", "swipe 50 99 50 25"][..],
+        &["inject", "seq", "--file", "good.seq", "drag 600 200 50,25", "drag 600 0 50,25", "swipe 50 99 50 25"][..],
         &["screenshot", "--out", "fresh.png"],
         &["camera-photo", "fresh", "--tap", "50", "80"],
     ] {

@@ -3803,7 +3803,10 @@ that node; xnuhost holds it with EVIOCGRAB, so the frames reach iOS. Each frame 
 ms, a flick). One forked `sendevent` per event made a slow, uneven drag, and the Cover Sheet's camera page snapped back
 from it (Boot 15f). Points are percents (x across, y down). `phone inject tap|swipe|seq`, `phone screenshot --out`, and
 `phone camera-photo` validate all coordinates, timings, sequence files/steps, and local output paths before connecting
-to ADB (preserving atomic no-clobber file creation on write; host-tested only).
+to ADB (preserving atomic no-clobber file creation on write; host-tested only). In `phone inject seq`, a one-point
+`drag HOLD_MS MS X,Y` (e.g. `oneios-tool phone inject seq "drag 600 0 50,25"`, `HOLD_MS` in `1..=60000`) performs a
+stationary press-and-hold in place and installs `EXIT`/`HUP`/`INT`/`TERM` traps so slot 0 lifts once even on timer,
+write, or interruption errors.
 
 **`phone backlight status`, `phone backlight set N`.** `status` prints
 `/sys/class/backlight/panel0-backlight/brightness`, `max_brightness` beside it, and One UI's own value as the

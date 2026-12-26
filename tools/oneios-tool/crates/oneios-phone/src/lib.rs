@@ -627,7 +627,8 @@ pub enum InjectCommand {
         #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..))]
         ms: u32,
     },
-    /// Check all taps, swipes, pinches, drags, waits and repeats before running one on-device script
+    /// Check all taps, swipes, pinches, drags, waits and repeats before running one on-device script.
+    /// A one-point drag holds for HOLD_MS and lifts in place, e.g. "drag 600 0 50,25" (percent).
     Seq {
         /// Optional path to a `.seq` workload script (e.g. bench/extreme-home.seq)
         #[arg(long, value_name = "FILE")]
