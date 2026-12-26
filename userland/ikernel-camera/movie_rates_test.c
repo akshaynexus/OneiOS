@@ -10,6 +10,13 @@ int main(void) {
   assert(!oneios_has_movie_contract(true,true,false)); // dedicated still session
   assert(!oneios_has_movie_contract(false,true,true)); // unknown capabilities
   const unsigned fhd = 7u; // normal wide 1920x1080: 24/30/60, NOT 120
+  assert(oneios_movie_capture_rate(1920,1080,25,true) == 24);
+  assert(oneios_movie_capture_rate(1920,1080,25,false) == 25);
+  assert(oneios_movie_capture_rate(1280,720,25,true) == 25);
+  assert(oneios_movie_capture_rate(3840,2160,25,true) == 25);
+  assert(oneios_movie_capture_rate(1920,1080,24,true) == 24);
+  assert(oneios_movie_capture_rate(3840,2160,30,true) == 30);
+  assert(oneios_movie_capture_rate(1920,1080,60,true) == 60);
   for (unsigned from = 0; from < 3; ++from) for (unsigned to = 0; to < 3; ++to)
     for (int minimumFirst = 0; minimumFirst <= 1; ++minimumFirst) {
       int current = oneios_movie_rates[from], target = oneios_movie_rates[to];
@@ -23,6 +30,25 @@ int main(void) {
       assert((intermediate != current) + (actual != intermediate) == (target != current));
       assert(oneios_plan_movie_rate(&b, fhd, actual, a, target) == actual);
     }
+
+  // PAL is a separate nominal index at the Fig layer; actual 24 and the
+  // alias both resolve to one physical FHD24 mode. Exercise the complete
+  // paired min/max transition matrix including the alias in either order.
+  const unsigned pal = fhd | (1u << 4);
+  const int nominalRates[] = {24, 25, 30, 60};
+  for (unsigned from = 0; from < 4; ++from) for (unsigned to = 0; to < 4; ++to)
+    for (int minimumFirst = 0; minimumFirst <= 1; ++minimumFirst) {
+      int current = nominalRates[from], target = nominalRates[to];
+      struct OneIOSRateBounds p = {.min = current, .max = current};
+      enum OneIOSRateSide a = minimumFirst ? OneIOSMinimum : OneIOSMaximum;
+      enum OneIOSRateSide z = minimumFirst ? OneIOSMaximum : OneIOSMinimum;
+      int intermediate = oneios_plan_movie_rate(&p, pal, current, a, target);
+      assert(intermediate && oneios_plan_movie_rate(&p, pal, intermediate, z, target) == target);
+      assert(p.min == target && p.max == target && p.side == OneIOSNoBound);
+    }
+  struct OneIOSRateBounds noPal = {.min = 30, .max = 30};
+  assert(oneios_plan_movie_rate(&noPal, fhd, 30, OneIOSMaximum, 25) == 30);
+  assert(!oneios_plan_movie_rate(&noPal, fhd, 30, OneIOSMinimum, 25));
 
   // A high upper ceiling is not a 120-fps request; an actual fixed 120 is
   // rejected in either order without moving the effective live rate.

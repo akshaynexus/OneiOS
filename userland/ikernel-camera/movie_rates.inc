@@ -11,7 +11,17 @@ static bool oneios_has_movie_contract(bool hasModeTable, bool separateVideo, boo
   return hasModeTable && separateVideo && namedVideo;
 }
 
-static const int oneios_movie_rates[] = {24, 30, 60, 120};
+// 25 is an optional FHD PAL UI alias backed by physical 24; its bit is
+// appended so existing actual-rate masks remain unchanged.
+static const int oneios_movie_rates[] = {24, 30, 60, 120, 25};
+#define ONEIOS_MOVIE_RATE_COUNT (sizeof(oneios_movie_rates)/sizeof(*oneios_movie_rates))
+
+// Convert only a declared full-HD alias. Physical mode masks and the camera
+// wire protocol never acquire a 25fps bit, and input timestamps stay real.
+static int oneios_movie_capture_rate(int width, int height, int nominal, bool fhd25Alias) {
+  // Unmarked legacy/shared transports retain their prior rate handling.
+  return nominal == 25 && fhd25Alias && width == 1920 && height == 1080 ? 24 : nominal;
+}
 enum OneIOSRateSide { OneIOSNoBound, OneIOSMinimum, OneIOSMaximum };
 struct OneIOSRateBounds {
   double min, max, deferred; // zero releases that bound; not a request for 0 fps
@@ -29,7 +39,7 @@ static void oneios_scope_movie_bounds(struct OneIOSRateBounds *bounds, unsigned 
 
 static int oneios_choose_movie_rate(unsigned available, int current, double min, double max) {
   int best = 0;
-  for (unsigned i = 0; i < sizeof(oneios_movie_rates)/sizeof(*oneios_movie_rates); ++i) {
+  for (unsigned i = 0; i < ONEIOS_MOVIE_RATE_COUNT; ++i) {
     int fps = oneios_movie_rates[i];
     if (!(available & (1u << i)) || fps < min || (max > 0 && fps > max)) continue;
     if (!best || abs(fps - current) < abs(best - current)) best = fps;

@@ -12,14 +12,21 @@ static int oneios_set_movie_rate_locked(struct StreamState *state, CFTypeRef val
   if (value && CFGetTypeID(value) != CFNumberGetTypeID()) return -12780;
   double v = value ? [(NSNumber *)value doubleValue] : 0;
   if (!oneios_role_bit(state->role) || !oneios_profiled_movie_locked(state)) return -12784;
-  int indices[4] = {-1, -1, -1, -1};
+  int indices[ONEIOS_MOVIE_RATE_COUNT];
   unsigned available = 0;
-  for (unsigned r = 0; r < 4; ++r) {
-    uint16_t tuple = oneios_video_tuple(state->videoWidth, state->videoHeight, oneios_movie_rates[r]);
+  for (unsigned r = 0; r < ONEIOS_MOVIE_RATE_COUNT; ++r) {
+    indices[r] = -1;
+    int nominal = oneios_movie_rates[r];
+    int actual = oneios_movie_capture_rate(state->videoWidth, state->videoHeight, nominal, state->fhd25Alias);
+    if (!actual) continue;
+    uint16_t tuple = oneios_video_tuple(state->videoWidth, state->videoHeight, actual);
     if (!oneios_can_configure_movie_tuple(&state->zoomInventory, state->role, state->physicalRole,
         tuple, state->standbyVideoModes, state->separateVideoTransport, oneios_stream_busy_for_standby(state))) continue;
     for (NSUInteger i = 0; i < state->supportedFormats.count; ++i) {
-      if (oneios_named_tuple(state->supportedFormats, state->videoFormatNames, (int)i) == tuple) {
+      // Nominal24 and PAL25 share the transport but remain distinct selections
+      // at the Fig API; never return the wrong named mode for a bound.
+      if ([state->supportedFormats[i][@"VideoMaxFrameRate"] intValue] == nominal &&
+          oneios_named_tuple(state->supportedFormats, state->videoFormatNames, (int)i, state->fhd25Alias) == tuple) {
         indices[r] = (int)i;
         available |= 1u << r;
         break;
@@ -37,10 +44,10 @@ static int oneios_set_movie_rate_locked(struct StreamState *state, CFTypeRef val
   }
   if (fps != state->videoFPS) {
     int index = -1;
-    for (unsigned r = 0; r < 4; ++r)
+    for (unsigned r = 0; r < ONEIOS_MOVIE_RATE_COUNT; ++r)
       if (oneios_movie_rates[r] == fps) index = indices[r];
     if (index < 0 || !oneios_select_format_locked(state, index, retired)) return -12784;
-    state->zoomVideoMode = oneios_named_tuple(state->supportedFormats, state->videoFormatNames, index);
+    state->zoomVideoMode = oneios_named_tuple(state->supportedFormats, state->videoFormatNames, index, state->fhd25Alias);
   }
   state->movieRateBounds = next;
   return 0;

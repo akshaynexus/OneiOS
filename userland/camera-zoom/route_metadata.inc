@@ -31,10 +31,17 @@ static void oneios_add_physical_route(struct OneIOSZoomInventory *inv, uint8_t r
   }
 }
 
-static uint16_t oneios_named_tuple(NSArray *formats, NSSet *videoNames, int index) {
+// Only the validated nominal alias can resolve to the real 24fps route bit.
+static int oneios_format_capture_rate(NSDictionary *format, bool fhd25Alias) {
+  int nominal = [format[@"VideoMaxFrameRate"] intValue];
+  return oneios_movie_capture_rate([format[@"SensorWidth"] intValue], [format[@"SensorHeight"] intValue],
+      nominal, fhd25Alias && [format[@"FormatName"] isEqual:@"1080p25"]);
+}
+
+static uint16_t oneios_named_tuple(NSArray *formats, NSSet *videoNames, int index, bool fhd25Alias) {
   if (index < 0 || (NSUInteger)index >= formats.count) return 0;
   NSDictionary *f = formats[(NSUInteger)index];
   if (![videoNames containsObject:f[@"FormatName"]]) return 0;  // ordinary photo/preview
   return oneios_video_tuple([f[@"SensorWidth"] intValue], [f[@"SensorHeight"] intValue],
-                            [f[@"VideoMaxFrameRate"] intValue]);
+                            oneios_format_capture_rate(f, fhd25Alias));
 }
