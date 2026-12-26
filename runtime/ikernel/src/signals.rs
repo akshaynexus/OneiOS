@@ -589,6 +589,9 @@ struct GuestSigAction {
 }
 
 const kNoGuestSigAction: GuestSigAction = GuestSigAction { handler: 0, tramp: 0, mask: 0, flags: 0 };
+mod sigwait;
+pub(crate) use sigwait::wait as guest_sigwait;
+
 static g_guest_actions: Global<[GuestSigAction; 32]> = Global::new([kNoGuestSigAction; 32]);
 static g_sigact_lock: crate::lock::Lock = crate::lock::Lock::new();
 static g_pending_guest_sigs: AtomicU32 = AtomicU32::new(0);
@@ -2292,6 +2295,16 @@ pub fn guest_sigaction(dsig: c_int, nsa_addr: u64, osa_addr: u64) -> c_int {
                     if lsig > 0 {
                         let mut sa: libc::sigaction = core::mem::zeroed();
                         libc::sigemptyset(&mut sa.sa_mask);
+                        if sigwait::ignored(dsig, old_act.handler, false)
+                            && !sigwait::ignored(dsig, new_act.handler, false)
+                        {
+                            // A blocked Linux signal can survive an ignored guest disposition.
+                            // Drop it before installing a handler. Never auto-reap Linux children.
+                            sa.sa_sigaction = if dsig == 20 { libc::SIG_DFL } else { libc::SIG_IGN };
+                            libc::sigaction(lsig, &sa, null_mut());
+                            sa = core::mem::zeroed();
+                            libc::sigemptyset(&mut sa.sa_mask);
+                        }
                         if dsig == 20 {
                             // SIGCHLD
                             let autoreap = new_act.handler == 1 || (new_act.flags & kDarwinSaNocldwait) != 0;
@@ -3484,6 +3497,11 @@ mod tests {
             assert_eq!(libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1), 0);
             assert_eq!(guest_sigpending(&mut th), Ok(bit));
             assert_eq!(guest_sigpending(null_mut()).unwrap() & bit, bit);
+            let page = vm::test_guest_page();
+            (page as *mut u32).write(bit);
+            assert_eq!(guest_sigwait(&mut th, page, page + 4), trap::Sys::ok(0));
+            assert_eq!(((page + 4) as *const i32).read(), 30);
+            assert_eq!(guest_sigpending(&mut th), Ok(0));
             th.guest_sigmask = 0;
             assert_eq!(guest_sigpending(&mut th), Ok(0));
             assert_eq!(read_host_sigmask_darwin(), before | bit);

@@ -3226,7 +3226,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 Sys::ok(0)
             }
         }
-        B___sigwait => Sys::ok(0),
+        B___sigwait | B___sigwait_nocancel => signals::guest_sigwait(c.th, a[0], a[1]),
         B_kill => proc::kill(c, a),
         B___pthread_kill => {
             // A joinable pthread record may survive the kernel thread.
