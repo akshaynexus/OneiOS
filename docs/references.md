@@ -200,6 +200,14 @@ the same day on fix/audio-volume-rt, section 2 "Audio" above).
 | UniXNU/ShengHidInput 24f1f3f `NativeHidInput.cpp` (row 7): the event driver's vtable copy with its 220 checked discriminators | BSD-2-Clause-Patent | `kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp` wraps the light sensor's event driver the same way (the table exported from the staged copy) |
 | jesvi-eulah/Jesvi-iOS a13e406 `userland/src/inject_sensors.c` (pinned in `scripts/setup/get-references.sh`) | MIT (`userland/`) | what CoreBrightness checks on an ALS service (Built-In, VendorID 0x5ac, `ALSCurveInfo`, field 0xC000B): `drivers/brightness/OneiOSALSDevice.cpp` |
 
+### Apple sign-in updates (2026-12-26)
+
+- [AppleAuthStore #10](https://github.com/UniXNU/AppleAuthStore/pull/10)
+  ([`6721554`](https://github.com/UniXNU/AppleAuthStore/commit/6721554e9f47249c95f2895f1f7b8e636168aee5),
+  MIT file). The OneiOS adaptation in `OneiOSAppleID.mm` preserves the two-argument AuthKit callback and
+  uses the existing provider's paired iCloud web sign-in fields. The source reference is available with
+  `scripts/setup/get-references.sh AppleAuthStore`. Host-tested only.
+
 ### The ios-sweet fork network
 
 492 forks listed on 2026-11-10 (the API's counter says 900). Filtered by description and by forks/stars:

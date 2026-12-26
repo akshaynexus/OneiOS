@@ -119,6 +119,33 @@ static void test_location_target(void)
     assert(oneios_location_is_target_process_c(NULL) == 0);
 }
 
+static void test_icloud_signing(void)
+{
+    assert(oneios_icloud_signing_target_c("https", "icloud.com", 443, 0));
+    assert(oneios_icloud_signing_target_c("https", "setup.icloud.com.cn", 443, 0));
+    assert(oneios_icloud_signing_target_c("https", "p01-web.app.icloud.com", 443, 0));
+    const char *bad[] = {NULL, "", ".icloud.com", "-id.icloud.com", "a-.icloud.com", "a..icloud.com",
+                         "xicloud.com", "icloud.com.evil.test", "icloud.com.cn.evil.test", "icloud.com.",
+                         "a%2e.icloud.com", "x@a.icloud.com", "foo/icloud.com", "x:443.icloud.com",
+                         "0123456789012345678901234567890123456789012345678901234567890123.icloud.com"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i)
+        assert(!oneios_icloud_signing_target_c("https", bad[i], 443, 0));
+    assert(!oneios_icloud_signing_target_c("http", "icloud.com", 443, 0));
+    assert(!oneios_icloud_signing_target_c(NULL, "icloud.com", 443, 0));
+    assert(!oneios_icloud_signing_target_c("https", "icloud.com", 8443, 0));
+    assert(!oneios_icloud_signing_target_c("https", "icloud.com", 443, 1));
+    assert(oneios_icloud_field_c("<Client 1>", 10));
+    assert(!oneios_icloud_field_c(NULL, 0));
+    assert(!oneios_icloud_field_c("", 0));
+    assert(!oneios_icloud_field_c("a\0b", 3));
+    assert(!oneios_icloud_field_c("a\r\nb", 4));
+    assert(!oneios_icloud_field_c(" a", 2));
+    assert(!oneios_icloud_field_c("a ", 2));
+    assert(!oneios_icloud_field_c("a", 1025));
+    assert(oneios_type_matches_c("@?", "@?"));
+    assert(!oneios_type_matches_c("@?", "@"));
+}
+
 static void test_store_host_and_headers(void)
 {
     // Strict *.itunes.apple.com suffix, as in redfin's libmescal.
@@ -312,6 +339,7 @@ int main(void)
     test_type_matching();
     test_activation_mg_filter();
     test_location_target();
+    test_icloud_signing();
     test_store_host_and_headers();
     test_storefront_normalization();
     test_os_version_helpers();

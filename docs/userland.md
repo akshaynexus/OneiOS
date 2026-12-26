@@ -655,6 +655,15 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   refused once with its encoding logged, never force-patched. Config: `ONEIOS_ANISETTE_URL` (default
   `http://127.0.0.1:6969`); Type-2 store AMD (`X-Apple-AMD`/`-M`, injected into `+[AMSAnisette
   _headersForRequest:account:type:]` for `type == 2`) from `ONEIOS_AMD_URL` (default `<base>/store`).
+- **iCloud web sign-in.** The [AppleAuthStore callback fix](https://github.com/UniXNU/AppleAuthStore/pull/10)
+  applies to `AKAppleIDServerResourceLoadDelegate signRequest:withCompletionHandler:`. The delegate receives
+  a block taking `BOOL` and `NSError *`. The shim forwards both values on the original queue and leaves a
+  missing completion alone. After a successful signature it can apply the device ID and client information
+  from a valid provider response for up to 30 seconds. Only HTTPS requests to `icloud.com`, `icloud.com.cn`
+  and their subdomains on port 443 qualify. A failed lookup clears the pair. The callback does no network
+  I/O, saves no one-time tokens and never sends the private provider key names. The sign-in rollback
+  `ONEIOS_APPLEID_SIGNIN_COMPAT=0` disables this hook. Host tests cover URL scope, header values and the
+  block argument encoding. The arm64e library was built and checked against iOS 27 stubs, not phone-booted.
 - **Loopback-only by default.** A configured Anisette/AMD URL that is not `http://127.0.0.1:<port>` or
   `http://localhost:<port>` is refused (the shim logs it and does nothing) unless `ONEIOS_ANISETTE_ALLOW_REMOTE=1` is
   set; even then a remote request never runs on the main thread.
