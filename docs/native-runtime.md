@@ -452,6 +452,9 @@ Other applications' DNS remains subject to the guest routes. Loopback proxy conn
 and the provider's own transport sockets select the physical uplink before
 guest tunnel policies are evaluated. The proxy removes its rules when the control socket closes,
 and the supervisor removes matching orphan rules after a session stops.
+The packet bridge keeps one pending packet per direction when a write would
+block, and waits for write readiness before retrying. This bounds buffering
+while applying backpressure to the sender.
 See [userland.md](userland.md#vpn-consent-on-the-software-guest) for consent
 handling and [building.md](building.md) for staging commands.
 

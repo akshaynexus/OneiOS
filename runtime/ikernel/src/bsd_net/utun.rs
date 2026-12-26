@@ -988,13 +988,19 @@ pub(crate) fn connect(fd: c_int, sa: &[u8]) -> Sys {
 
 fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
     let header = if flags & 4 != 0 { 20 } else { 4 };
-    let mut packet = vec![0u8; 65535 + header];
-    let mut logged = [false; 2];
+    let mut outbound = vec![0u8; 65535 + header];
+    let mut inbound = vec![0u8; 65535 + header];
+    let mut out_len = 0;
+    let mut in_len = 0;
     let mut pollfds = [pollfd { fd: tun, events: POLLIN, revents: 0 }, pollfd { fd: peer, events: POLLIN, revents: 0 }];
     unsafe {
         // A nonblocking peer prevents a stalled provider from blocking the pump.
         libc::fcntl(peer, libc::F_SETFL, libc::O_NONBLOCK);
         loop {
+            // Keep at most one packet in each direction. Stop reading that
+            // direction until its destination can accept the entire packet.
+            pollfds[0].events = if out_len == 0 { POLLIN } else { 0 } | if in_len != 0 { libc::POLLOUT } else { 0 };
+            pollfds[1].events = if in_len == 0 { POLLIN } else { 0 } | if out_len != 0 { libc::POLLOUT } else { 0 };
             if poll(pollfds.as_mut_ptr(), 2, -1) < 0 {
                 if errno() == libc::EINTR {
                     continue;
@@ -1006,47 +1012,54 @@ fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
             {
                 break;
             }
-            if pollfds[0].revents & POLLIN != 0 {
-                let n = libc::read(tun, packet[header..].as_mut_ptr().cast(), packet.len() - header);
-                if n > 0 && !logged[0] {
-                    logged[0] = true;
-                    logf!("ikernel: utun pump first tun packet %d bytes", n);
-                }
+            if out_len == 0 && pollfds[0].revents & POLLIN != 0 {
+                let n = libc::read(tun, outbound[header..].as_mut_ptr().cast(), outbound.len() - header);
                 if n > 0 && flags & 1 == 0 {
-                    let family = match packet[header] >> 4 {
+                    let family = match outbound[header] >> 4 {
                         4 => 2u32,
                         6 => 30u32,
                         _ => 0,
                     };
                     if family != 0 {
-                        packet[..4].copy_from_slice(&family.to_be_bytes());
+                        outbound[..4].copy_from_slice(&family.to_be_bytes());
                         // Linux TUN does not carry an Apple application UUID.
-                        packet[4..header].fill(0);
-                        let sent = libc::send(
-                            peer,
-                            packet.as_ptr().cast(),
-                            n as usize + header,
-                            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                        );
-                        count_packet(slot, false, n as u64, sent < 0);
+                        outbound[4..header].fill(0);
+                        out_len = n as usize + header;
                     }
                 }
             }
-            if pollfds[1].revents & POLLIN != 0 {
-                let n = libc::recv(peer, packet.as_mut_ptr().cast(), packet.len(), libc::MSG_DONTWAIT);
+            if out_len != 0 && pollfds[1].revents & libc::POLLOUT != 0 {
+                let sent = libc::send(peer, outbound.as_ptr().cast(), out_len, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL);
+                if sent == out_len as isize {
+                    count_packet(slot, false, (out_len - header) as u64, false);
+                    out_len = 0;
+                } else if sent >= 0 || !matches!(errno(), libc::EAGAIN | libc::EINTR) {
+                    count_packet(slot, false, 0, true);
+                    logf!("ikernel: utun peer send failed result %d errno %d", sent, errno());
+                    break;
+                }
+            }
+            if in_len == 0 && pollfds[1].revents & POLLIN != 0 {
+                let n = libc::recv(peer, inbound.as_mut_ptr().cast(), inbound.len(), libc::MSG_DONTWAIT);
                 if n == 0 {
                     break;
                 }
-                if n > 0 && !logged[1] {
-                    logged[1] = true;
-                    logf!("ikernel: utun pump first peer packet %d bytes", n);
-                }
                 if n > header as isize && flags & 2 == 0 {
-                    let family = u32::from_be_bytes(packet[..4].try_into().unwrap());
-                    if matches!((family, packet[header] >> 4), (2, 4) | (30, 6)) {
-                        let written = libc::write(tun, packet[header..n as usize].as_ptr().cast(), n as usize - header);
-                        count_packet(slot, true, (n as usize - header) as u64, written != n - header as isize);
+                    let family = u32::from_be_bytes(inbound[..4].try_into().unwrap());
+                    if matches!((family, inbound[header] >> 4), (2, 4) | (30, 6)) {
+                        in_len = n as usize - header;
                     }
+                }
+            }
+            if in_len != 0 && pollfds[0].revents & libc::POLLOUT != 0 {
+                let written = libc::write(tun, inbound[header..].as_ptr().cast(), in_len);
+                if written == in_len as isize {
+                    count_packet(slot, true, in_len as u64, false);
+                    in_len = 0;
+                } else if written >= 0 || !matches!(errno(), libc::EAGAIN | libc::EINTR) {
+                    count_packet(slot, true, 0, true);
+                    logf!("ikernel: utun write failed result %d errno %d", written, errno());
+                    break;
                 }
             }
         }
