@@ -63,7 +63,7 @@ done
 if [ -n "$FORK" ]; then
   check "status" 0 "@@RESULT stage present" phone status
   out=$(phone status 2>&1)
-  for want in "phone: FAKE0001" "root: yes" "app: com.fahadali.oneos 0.4.86 \(versionCode 115\)" "session: none" "@@RESULT runtime 0.1.6 1 bin/xnuhost 1 0" "@@OK status"; do
+  for want in "phone: FAKE0001" "root: yes" "app: com.akshaynexus.oneios 0.4.86 \(versionCode 115\)" "session: none" "@@RESULT runtime 0.1.6 1 bin/xnuhost 1 0" "@@OK status"; do
     printf '%s\n' "$out" | grep -Eq "^$want" && ok "status: $want" || bad "status: $want" "$(printf '%s' "$out" | tr '\n' '|')"
   done
 else echo "skipped status (no fork root script)"; fi
@@ -74,13 +74,13 @@ check "status: host S24 Ultra (the default stand-in)" 0 "^host: galaxy-s24-ultra
 printf '[ro.product.model]: [SM-S928W]\n[ro.product.vendor.model]: [SM-S928U]\n[ro.bootloader]: [S928USQU6EZIF]\n[ro.product.device]: [e3q]\n[ro.board.platform]: [pineapple]\n[ro.soc.model]: [SM8650]\n' > "$P/.fake/props"
 check "status: host S24 Ultra SM-S928W (Canada, the US vendor model)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928W; defaults: pen=auto, encoder=auto, session-mode=takeover, display-ack=send, gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=640, thermal-cap-dwell-ms=30000, boot-args-add=.*ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1$" hs
 printf '[ro.product.model]: [SM-S948B]\n[ro.soc.model]: [SM8850]\n' > "$P/.fake/props"
-check "status: host S26 Ultra" 0 "^host: galaxy-s26-ultra .*matched by ro.product.model=SM-S948B; defaults: encoder=auto, session-mode=takeover, display-ack=send, gpu-level=deadline, s26-gpu-refresh-budget=1, s26-gpu-blob-prep=1, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui, boot-args-add=.*ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1$" hs
+check "status: host S26 Ultra" 0 "^host: galaxy-s26-ultra .*matched by ro.product.model=SM-S948B; defaults: encoder=auto, session-mode=takeover, display-ack=send, gpu-level=deadline, s26-gpu-refresh-budget=1, s26-gpu-blob-prep=1, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui, boot-args-add=.*ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1$" hs
 printf '[ro.product.model]: [SM-A566E]\n[ro.product.device]: [a56x]\n[ro.soc.model]: [s5e8855]\n' > "$P/.fake/props"
 check "status: host A56" 0 "^host: galaxy-a56 .*matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1$" hs
 printf '[ro.product.model]: [SM-A556B]\n[ro.product.device]: [a55x]\n[ro.soc.model]: [s5e8845]\n' > "$P/.fake/props"
 check "status: host A55" 0 "^host: galaxy-a55 .*matched by ro.product.model=SM-A556B; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, ios16-serial=ONEIOS16A55, ram-heap=1$" hs
 printf '[ro.product.model]: [SM-S938B]\n' > "$P/.fake/props"
-check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: panel-fallback=1440x3120@120, width=1179, height=2556, scale=3, artwork-subtype=2556, corner-radius=19, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard.*pen=auto, encoder=auto, session-mode=takeover, display-ack=send, gpu-level=deadline, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1$" hs
+check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: panel-fallback=1440x3120@120, width=1179, height=2556, scale=3, artwork-subtype=2556, corner-radius=19, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard.*pen=auto, encoder=auto, session-mode=takeover, native-cellular=1, display-ack=send, gpu-level=deadline, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1$" hs
 printf '[ro.product.model]: [Pixel 11 Pro]\n[ro.soc.model]: [Tensor G5]\n' > "$P/.fake/props"
 check "status: host unknown" 0 "^host: unknown phone \(ro.product.model=Pixel 11 Pro ro.product.device=\(none\) .*ro.soc.model=Tensor G5 .*\): xnuhost keeps today's defaults" hs
 : > "$P/.fake/props"; mkdir -p "$P/sys/devices/soc0"; echo SM8750 > "$P/sys/devices/soc0/machine"
@@ -89,12 +89,20 @@ rm -rf "$P/.fake/props" "$P/sys/devices/soc0"
 mv "$P/.fake/package.txt" "$P/.fake/package.off"
 check "status without the app" 0 "is not installed" sh -c "'$TOOL' phone status 2>&1; true"
 check "switch without the app: refused, no session" 1 "not installed" phone switch
+sed 's/com.akshaynexus.oneios/com.fahadali.oneos/; s/versionCode=115/versionCode=109/' "$P/.fake/package.off" > "$P/.fake/legacy-package.txt"
+check "status: legacy manager only" 0 "^app: com\.fahadali\.oneos 0\.4\.86 \(versionCode 109\)" hs
+echo "legacy preflight" > "$P/.fake/preflight-refuses"
+check "switch: legacy manager reaches preflight" 1 "did not start: @@REFUSED legacy preflight" phone switch
+grep -Fq 'oneios_root.sh switch 109 1' "$W/adb.log" && ok "switch: legacy versionCode" || bad "switch: legacy versionCode"
+rm "$P/.fake/preflight-refuses"
 mv "$P/.fake/package.off" "$P/.fake/package.txt"
+check "status: OneiOS takes precedence over legacy" 0 "^app: com\.akshaynexus\.oneios 0\.4\.86 \(versionCode 115\)" hs
+rm "$P/.fake/legacy-package.txt"
 
 # ---- stage and sums against scripts/phone/stage.sh on an equal phone
 P2=$W/phone-sh
 cp -a "$P" "$P2"
-stage_sh() { (export FAKE_PHONE=$P2 PATH="$W/bin:$PATH"; sh "$ROOT/scripts/phone/stage.sh" "$@"); }
+stage_sh() { (export ONEIOS_TOOL="$TOOL" FAKE_PHONE=$P2 PATH="$W/bin:$PATH"; sh "$ROOT/scripts/phone/stage.sh" "$@"); }
 same() { # NAME: the two outputs and the two stages
   local name=$1
   sed -i 's/^staged=[0-9]*/staged=TIME/' "$W/rs.out" "$W/sh.out"   # runtime.conf's time of staging

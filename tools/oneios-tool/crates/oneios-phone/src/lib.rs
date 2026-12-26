@@ -1041,16 +1041,16 @@ pub enum AppCommand {
     },
     /// The build's prerequisites: JDK 21, an Android SDK with platform 37, the GitHub Packages login
     Doctor,
-    /// adb install -r of the built APK, of APK, or of the CI prerelease oneios-VERSION; refuses another certificate
+    /// Install the manager with adb install -r. OneiOS installs alongside legacy OneOS
     Install {
         /// An APK file (default: the checkout's build output)
         apk: Option<String>,
-        /// The CI prerelease oneios-VERSION, downloaded with gh
-        #[arg(long)]
+        /// OneiOS release tag (v0.1.121) or legacy OneOS app version (0.4.86). Requires gh and a matching .sha256
+        #[arg(long, value_name = "TAG_OR_VERSION")]
         release: Option<String>,
-        /// The GitHub repository of --release
-        #[arg(long, default_value = "akshaynexus/OneOS")]
-        repo: String,
+        /// Override akshaynexus/OneiOS for v-tags or akshaynexus/OneOS for legacy versions
+        #[arg(long)]
+        repo: Option<String>,
         /// Where --release puts the download
         #[arg(long, default_value = "out/app")]
         dir: String,
@@ -1091,7 +1091,14 @@ pub fn app_main(cli: AppCli) -> i32 {
             // the checkout is needed only for its build output
             let f = if apk.is_none() && release.is_none() { fork().map(Some) } else { Ok(None) };
             f.and_then(|f| {
-                app::install(f.as_ref(), serial, apk.as_deref(), release.as_deref(), &repo, std::path::Path::new(&dir))
+                app::install(
+                    f.as_ref(),
+                    serial,
+                    apk.as_deref(),
+                    release.as_deref(),
+                    repo.as_deref(),
+                    std::path::Path::new(&dir),
+                )
             })
         }
         AppCommand::StageScripts => fork().and_then(|f| app::stage_scripts(&f, serial)),

@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 /// Where `adb push` puts the files before root's script takes them (stage.sh's TMP).
 const TMP: &str = "/data/local/tmp/oneios-stage-tmp";
-pub const APP_ID: &str = "com.fahadali.oneos";
+pub const APP_ID: &str = "com.akshaynexus.oneios";
+pub(crate) const LEGACY_APP_ID: &str = "com.fahadali.oneos";
 const ROOT_SH: &str = "/data/local/tmp/oneios/bin/oneios_root.sh";
 
 /// The phone's clock, in seconds.
@@ -25,15 +26,35 @@ pub fn phone_epoch(adb: &Adb) -> Result<u64> {
 pub fn installed_app(adb: &Adb, id: &str) -> Result<Option<(u64, String)>> {
     plain(id, "the application id")?;
     let r = adb.shell(&format!("dumpsys package {id}"))?;
-    let field = |key: &str| -> Option<String> {
-        r.out
-            .lines()
-            .find_map(|line| line.split_whitespace().find_map(|word| word.strip_prefix(key).map(str::to_string)))
-    };
-    Ok(match (field("versionCode=").and_then(|v| v.parse().ok()), field("versionName=")) {
-        (Some(code), name) => Some((code, name.unwrap_or_default())),
-        _ => None,
-    })
+    Ok(package_version(&r.out, id))
+}
+
+// A probe or guest package can share the full manager's prefix. Read both fields
+// from the exact package's block, even when dumpsys lists several packages.
+fn package_version(dump: &str, id: &str) -> Option<(u64, String)> {
+    let header = format!("Package [{id}]");
+    let mut lines = dump.lines().map(str::trim);
+    lines.find(|line| line.starts_with(&header))?;
+    let mut code = None;
+    let mut name = "";
+    for line in lines.take_while(|line| !line.starts_with("Package [")) {
+        if let Some(value) = line.strip_prefix("versionCode=") {
+            code = value.split_whitespace().next()?.parse().ok();
+        } else if let Some(value) = line.strip_prefix("versionName=") {
+            name = value;
+        }
+    }
+    Some((code?, name.to_owned()))
+}
+
+/// Prefer the manager on the new package even when the old installation is retained for migration.
+pub(crate) fn installed_manager(adb: &Adb) -> Result<Option<(&'static str, u64, String)>> {
+    for id in [APP_ID, LEGACY_APP_ID] {
+        if let Some((code, name)) = installed_app(adb, id)? {
+            return Ok(Some((id, code, name)));
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------- status
@@ -50,9 +71,9 @@ pub fn status(adb: &Adb) -> Result<()> {
     println!("root: yes");
     // the phone xnuhost will find at its start (runtime/bridges/hw/host_device.rs's table): getprop and two sysfs files
     println!("{}", crate::host::line(&crate::host::read(adb)?));
-    match installed_app(adb, APP_ID)? {
-        Some((code, name)) => println!("app: {APP_ID} {name} (versionCode {code})"),
-        None => println!("app: {APP_ID} is not installed"),
+    match installed_manager(adb)? {
+        Some((id, code, name)) => println!("app: {id} {name} (versionCode {code})"),
+        None => println!("app: {APP_ID} is not installed (also checked {LEGACY_APP_ID})"),
     }
     // The session pid file survives a successful return; do not fall back to it for a live-process report.
     let probe = adb.root(&format!(
@@ -249,9 +270,9 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
     }
     let code = match version_code {
         Some(code) => code,
-        None => installed_app(adb, APP_ID)?
-            .ok_or_else(|| anyhow!("{APP_ID} is not installed, so there is no versionCode to give the switch (install it: oneios-tool app install; or --version-code N)"))?
-            .0,
+        None => installed_manager(adb)?
+            .ok_or_else(|| anyhow!("manager is not installed ({APP_ID} or {LEGACY_APP_ID}). Run oneios-tool app install or supply --version-code N"))?
+            .1,
     };
     let before = phone_epoch(adb)?;
     let r = adb.shell(&adb.root_cmd(&format!("{BUSYBOX} setsid sh {ROOT_SH} switch {code} 1")))?;
@@ -284,8 +305,21 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
 
 #[cfg(test)]
 mod switch_tests {
-    use super::{native_switch_build, SWITCH_STAGE};
+    use super::{native_switch_build, package_version, APP_ID, LEGACY_APP_ID, SWITCH_STAGE};
     use std::{fs, os::unix::fs::symlink, process::Command};
+
+    #[test]
+    fn version_fields_belong_to_the_exact_manager_package() {
+        let other =
+            format!("Package [{APP_ID}.probe]\n  versionCode=1\nPackage [{LEGACY_APP_ID}.guest]\n  versionCode=2");
+        assert_eq!(package_version(&other, APP_ID), None);
+        assert_eq!(package_version(&other, LEGACY_APP_ID), None);
+        let dump = format!(
+            "{other}\n  Package [{APP_ID}] (abc):\n    versionCode=42 minSdk=31\n    versionName=0.5.99\n{other}"
+        );
+        assert_eq!(package_version(&dump, APP_ID), Some((42, "0.5.99".into())));
+        assert_eq!(package_version(&format!("Package [{APP_ID}]\n{other}"), APP_ID), None);
+    }
 
     #[test]
     fn native_preflight_requires_a_capable_switch_and_no_image_records() {

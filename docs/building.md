@@ -1994,6 +1994,10 @@ The app's checkout is the submodule `app/` (section 7): clone with `git clone --
 `git submodule update --remote app` brings it to the head of the fork's branch `oneios` before an `app` or `cycle`
 build.
 
+`phone status`, `phone switch`, `app version` and `cycle` prefer the full OneiOS manager
+(`com.akshaynexus.oneios`). They fall back to `com.fahadali.oneos` on a legacy installation.
+The switch uses the selected manager's versionCode unless you pass `--version-code N`.
+
 ```sh
 T=tools/oneios-tool/target/release/oneios-tool        # cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
 $T phone status                    # root, the host phone (host: NAME ... defaults: ...), the installed app, Treble standalone mode/slot/live xnuhost pid, the session, the boot screen, and oneios_root.sh status (or Treble log summary when oneios_root.sh is not staged); a retained PID file alone is not live
@@ -2374,6 +2378,29 @@ URLs are also in `logs/serve-urls.txt`; each tunnel's log is `logs/serve-tN.log`
 
 ## 7. The OneOS fork app
 
+### Install the OneiOS Android manager
+
+The first move from OneOS to OneiOS is a **manual, side-by-side install**. Android treats
+`com.akshaynexus.oneios` as a separate app. Keep `com.fahadali.oneos` installed during migration.
+Stop iOS and close OneOS before opening OneiOS. Grant the new package root access separately.
+Both apps share the existing stage. The [settings import](https://github.com/akshaynexus/OneOS/blob/oneios/docs/ios-migration.md)
+requires the same Android user and matching signers. Android component names still use the
+`com.fahadali.oneos` namespace, for example `com.akshaynexus.oneios/com.fahadali.oneos.ui.MainActivity`.
+
+With One UI running and the guest stopped, install the APK from a OneiOS release by its **full tag**.
+This command needs `gh` and `adb` and works without the app checkout.
+
+```sh
+oneios-tool app install --release v0.1.121
+```
+
+The CLI downloads exactly one `OneiOS-<app-version>-debug.apk` and checks its matching `.sha256`
+before contacting the phone. The Android app version can differ from the release tag.
+Use `--repo OWNER/REPO` to override `akshaynexus/OneiOS` and `--dir DIR` to change the download folder
+from `out/app`. A bare app version such as `--release 0.4.86` requests the historical
+`oneios-0.4.86` prerelease from `akshaynexus/OneOS` and targets the legacy package.
+An update must match the signing certificate of the package being updated. The CLI never uninstalls either app.
+
 ### The checkout: the submodule `app/`
 
 The fork (`https://github.com/akshaynexus/OneOS`, branch `oneios`) is the submodule `app/` of this repository
@@ -2401,9 +2428,7 @@ the pairing files without Python, kb format 2, 2026-11-22; the shared debug key;
 `git ls-files` (the CI checks, the host-test loop, `check-tracked-files.sh`) lists it as one entry, the runtime
 package takes `runtime/`, `kernel/` and `LICENSE` only, and the runtime job never checks it out.
 
-With `oneios-tool` (first choice; **not used for a real install yet**: no phone was attached; since 2026-11-21 the Linux PC has JDK 21 and
-`/opt/android-sdk` and built and tested the fork itself with `scripts/build-guest-manager.sh --debug` and `./gradlew
---max-workers=3 test assembleFullDebug`, 679 tests, 0 failures):
+Use these commands to inspect or build the manager from the fork.
 
 ```sh
 T=tools/oneios-tool/target/release/oneios-tool
@@ -2411,7 +2436,7 @@ $T app version           # applicationId, versionName, versionCode, the commit; 
 $T app doctor            # JDK 21, an Android SDK with platform 37, the GitHub Packages login (a token is never printed)
 $T app build             # cd app-android && ./gradlew test assembleFullDebug (--no-test); then the APK's path, size, sha256, version
 $T app install           # adb install -r of that APK; refuses another signing certificate (never uninstall: that wipes the app's data)
-$T app install --release 0.4.86      # the CI prerelease oneios-0.4.86 instead, through gh
+$T app install --release v0.1.121    # OneiOS manager from this release, through gh
 $T app stage-scripts     # the fork's oneios_switch.sh, oneios_return.sh, oneios_root.sh into the stage, sha256 before and after
 $T app kb 24B156         # iOS 27.2.1's pairing files into the fork's assets/kb-24B156/ from this checkout (--check: compare only)
 ```
@@ -2420,8 +2445,8 @@ The checkout is the first of: `--oneos DIR`; `ONEOS_DIR`; the current folder whe
 OneiOS checkout (the submodule: the default); `app/` of the OneiOS main checkout when the command runs in a worktree;
 `OneOS` beside the OneiOS main checkout (the clone from before the submodule). A checkout named by hand comes before
 `app/`, and a named folder that is no checkout is an error, not a reason to take `app/`. A checkout is a folder with
-`app-android/app/build.gradle.kts` and `switcher/assets/oneios_switch.sh`, whatever its name. An empty `app/` (the
-submodule is not initialised) is not one: the tool says so with the command, `git submodule update --init --remote app`,
+`app-android/app/build.gradle.kts` and `app-android/app/src/full/assets/root/oneios_root.sh`, whatever its name.
+For an empty `app/` the tool prints `git submodule update --init --remote app`
 and looks further; with nothing found it ends with status 1 and lists the places. Each command's first line says
 which checkout and how it was found; `$T app dir` prints the path alone. `cycle` (section 6) uses the same lookup.
 By hand, and what the tool runs:
@@ -2429,10 +2454,9 @@ By hand, and what the tool runs:
 Repo `akshaynexus/OneOS`, branch `oneios`. OneiOS APK jobs build the head of that branch
 (`./gradlew test assembleFullDebug`, and `./gradlew test` on macOS, see [releases.md](releases.md)).
 For CI's Maven Central fallback locally, pass `--init-script /absolute/path/to/OneiOS/.github/scripts/gradle-central.gradle`
-to Gradle for both `:guest:assembleDebug` and the host build. A push to `oneios` itself runs the fork's own
-`.github/workflows/oneios-apk.yml`: it builds the full debug APK (the workflow's own `GITHUB_TOKEN` reads the SESL
-packages), runs the unit tests and publishes the prerelease `oneios-<version>` on the fork (0.4.75 is the first
-with the Hardware checks screen). Locally: a `read:packages` token in `~/.config/twidget/github.properties`
+to Gradle for both `:guest:assembleDebug` and the host build. The fork historically published
+`oneios-<version>` prereleases. Current APKs ship with [OneiOS releases](https://github.com/akshaynexus/OneiOS/releases).
+For a local build, use a `read:packages` token in `~/.config/twidget/github.properties`
 (`ghUsername`, `ghAccessToken`), then `cd app-android && ./gradlew test assembleFullDebug`.
 
 **oneios-tool in the app (fork branch `app-oneios-tool`, PR akshaynexus/OneOS#10; not run on the phone yet).** The app
@@ -2443,16 +2467,16 @@ fork's `docs/oneios.md` "oneios-tool in the app"): **Make iOS image** (Set up iO
 session**, **iOS's own log: boots** and **last boot**. The screen shows the tool's steps, progress, time left, space,
 pauses and refusals as the tool sends them (`tools/oneios-tool/README.md`, "serve"), with **Pause**/**Resume** when the
 tool takes them, "No network" while Android has none (the app then pauses the request and resumes it when the
-network is back), and "Resume: <flow>" after OneOS was ended in the middle of a flow. On a PC the tests run the app's
+network is back), and "Resume: <flow>" after OneiOS was ended in the middle of a flow. On a PC the tests run the app's
 side against a stand-in `serve` and the real one (`OneiosToolSessionTest`, `OneiosToolScriptTest`,
 `OneiosToolRealTest`).
 
-**The phone test plan (for the Mac, which has the phone; nothing of it has run yet).** One UI up, KernelSU granting
-root to OneOS, no iOS session. Save each step's screen (`adb exec-out screencap -p > step.png`) and what it says.
+**Phone test plan.** Start with One UI running and no iOS session. Grant OneiOS root in KernelSU after installing it.
+Save each step's screen (`adb exec-out screencap -p > step.png`) and what it says.
 
-1. *The APK and the runtime.* The APK of the fork's branch, from CI (the `oneos-apk` artifact of the draft that points
-   `app/` at it) or built here: `oneios-tool app build && oneios-tool app install` (same signing key, or the tool
-   refuses; never uninstall). The runtime of this branch with `bin/oneios-tool` and `lib/profiles/`:
+1. *The APK and the runtime.* [Install the manager from a release](#install-the-oneios-android-manager) or run
+   `oneios-tool app build && oneios-tool app install` for a local build. The runtime of this branch with
+   `bin/oneios-tool` and `lib/profiles/`:
    `oneios-tool build package 0.1.10-dev`, then in the app iOS 27 → Set up iOS 27 → Get the runtime → I have the file
    (the `.tar.zst` pushed with `adb push out/release/oneios-runtime-0.1.10-dev-arm64.tar.zst /sdcard/Download/`).
    Expect: the runtime step done, "every file checked". `oneios-tool phone sums` lists `bin/oneios-tool`.
@@ -2474,9 +2498,9 @@ root to OneOS, no iOS session. Save each step's screen (`adb exec-out screencap 
    - *Airplane mode* on in the middle: the line says No network (and the tool's `net` words with its next try);
      airplane mode off: it goes on by itself, without Resume. Airplane on, Pause, airplane off: it stays paused until
      Resume.
-   - *OneOS ended in the middle*: `adb shell am force-stop com.fahadali.oneos` while it downloads. Expect: within
+   - *OneiOS ended in the middle*: `adb shell am force-stop com.akshaynexus.oneios` while it downloads. Expect: within
      10 s no `oneios-tool` process (`ps` as above; the tool ends at the end of its input, or root's `untool` ends
-     it), the `.part` files kept under `make/inputs`. Open OneOS → iOS 27 → Tools → Make iOS image: the screen offers
+     it), the `.part` files kept under `make/inputs`. Open OneiOS → iOS 27 → Tools → Make iOS image: the screen offers
      "Resume: Make iOS image"; tapped, `fetch` says the members already done are "already complete" and the rest go
      on from their parts.
    - At the end of `fetch`: "Not done, as the tool says" with `make-image: unknown: ...` and `tweaks: not-ported:
@@ -2877,6 +2901,11 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+`oneios-tool app install --release v0.1.121` selects a OneiOS release by tag and verifies
+the manager APK's SHA-256. See [section 7](#install-the-oneios-android-manager) for the manual
+install alongside OneOS, repository overrides and historical app versions. The manager lookup
+and download checks are host-tested with fake `adb` and `gh`. No phone boot was performed for this change.
 
 Compressed local tar input is extracted in one pass. The reader drains trailing
 padding before checking the decompressor's exit status and leaves no expanded
@@ -3378,7 +3407,7 @@ workspace, kept out of `tools/oneios-tool/Cargo.toml`, and carries Rune's requir
 
 It has five pages (`mod+1`..`mod+5`, `mod` = Ctrl on Linux and Windows, Cmd on macOS): **Home** (the connected phone's
 mode, classified as Treble Boot (iOS), Samsung / OneOS, Treble / Android One or Fastboot, one sentence on what to do
-next and that action as the prominent button), **Samsung / OneOS** (switch, return, status, staging, the OneOS app,
+next and that action as the prominent button), **Samsung / OneOS** (switch, return, status, staging, the OneiOS manager,
 the `xnuhost.conf` switch table), **Treble / Android One** (live card, `phone gsi probe`, iOS 27.3 `24C69` iKernel
 staging, standalone `build gsi image`, Fastboot/Fastbootd flashing and slot `_b` management behind an arm switch, live
 iKernel standalone launcher, and optional legacy non-PAC `a64-patch-table.bin`), **Build** (the targets including

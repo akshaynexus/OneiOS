@@ -3376,8 +3376,9 @@ What each does:
   other key kept) and a manifest for both, through `manifest --stage`. Refused: a file that is not NGPUADD2, one over
   64 MiB, a set whose manifest lists no owner-trust.json. `--remove` deletes the sidecar and its lines. Tested on the
   stand-in phone (`tests/phone/run.sh`, "phone addon"); not run on the phone yet.
-- `switch` reads the versionCode from `dumpsys package com.fahadali.oneos` (not a fixed 115; `--version-code`
-  for a phone without the app). A refusal of the preflight (`@@REFUSED ...`) is printed and is exit status 1. If
+- `switch` reads the versionCode from `dumpsys package com.akshaynexus.oneios`, with `com.fahadali.oneos`
+  as the legacy fallback. `status`, `app version` and `cycle` use the same order. Use `--version-code N`
+  to override it. A refusal of the preflight (`@@REFUSED ...`) is printed and is exit status 1. If
   `setsid` lets adb go before the script answers, the new `epoch` line of `switch.log` is the proof it started.
 - `return` does nothing when no session is open. Otherwise it notes `return.log`'s length, writes the request,
   and reads only what the log gained, every 2 s, until `One UI restored` is there; then it prints
@@ -4129,10 +4130,11 @@ by themselves).
 
 ## app
 
-`oneios-tool app [--oneos DIR] [--serial S] CMD`: the OneOS fork's app (`akshaynexus/OneOS`, branch `oneios`).
-**The app was not built and not installed with this tool yet**: the owner's decision is that the Linux box builds no
-app and gets no JDK 21 or Android SDK for it, so the tool is written for a host that has them (the Mac) and tested
-with stand-ins. `app version` was run on the real clone.
+`oneios-tool app [--oneos DIR] [--serial S] CMD` manages the Android app built from
+`akshaynexus/OneOS` branch `oneios`. The new manager (`com.akshaynexus.oneios`) requires a
+[manual install alongside legacy OneOS](../../docs/building.md#install-the-oneios-android-manager)
+(`com.fahadali.oneos`). Keep the old app and grant root to OneiOS separately. The Android classes
+remain in the `com.fahadali.oneos` namespace. Host-tested with fake `adb` and `gh` only.
 
 ```sh
 oneios-tool app version [--no-phone]     # applicationId, versionName, versionCode, the commit; the installed app's version and certificate
@@ -4143,7 +4145,8 @@ oneios-tool app version [--no-phone]     # applicationId, versionName, versionCo
 oneios-tool app doctor                   # JDK 21, an Android SDK with platform 37, the GitHub Packages login
 oneios-tool app build [--no-test]        # cd app-android && ./gradlew test assembleFullDebug; then the APK's path, size, sha256, version
 oneios-tool app install [APK]            # adb install -r of the build output (or APK)
-oneios-tool app install --release 0.4.86 [--repo akshaynexus/OneOS] [--dir out/app]   # the CI prerelease oneios-<version>, through gh
+oneios-tool app install --release v0.1.121 [--repo akshaynexus/OneiOS] [--dir out/app]
+oneios-tool app install --release 0.4.86 [--repo akshaynexus/OneOS]   # historical OneOS prerelease
 oneios-tool app stage-scripts            # the fork's oneios_switch.sh, oneios_return.sh and oneios_root.sh into the stage
 oneios-tool app dir                      # the checkout's path alone (for scripts; the suites' fork_dir)
 oneios-tool app kb 24B156 [--check] [--repo .]   # one build's pairing files (assets/kb/ for 24A446, assets/kb-24B156/) from this checkout's records
@@ -4166,8 +4169,7 @@ oneios-tool app kb 24B156 [--check] [--repo .]   # one build's pairing files (as
   is no checkout is an error and the lookup does not go on to `app/`; and when `ONEOS_DIR` (easy to forget in a
   shell) takes the place of an `app/` that is a checkout, a `note:` line on stderr says so.
   - **A checkout is told by what it holds**, not by its name: `app-android/app/build.gradle.kts` (the version is
-    read from it) and `switcher/assets/oneios_switch.sh` (the fork's own; upstream OneOS and a checkout on another
-    branch have none).
+    read from it) and `app-android/app/src/full/assets/root/oneios_root.sh`.
   - **An `app/` that is an empty folder is not a checkout**: the submodule is not initialised (a clone without
     `--recurse-submodules`, a new worktree). It is passed over, with
     `note: DIR/app is empty: the app submodule is not initialised (in DIR: git submodule update --init --remote app)`
@@ -4180,8 +4182,8 @@ oneios-tool app kb 24B156 [--check] [--repo .]   # one build's pairing files (as
 - `version` reads `app-android/app/build.gradle.kts` (`applicationId`, `versionName`, `versionCode`; the `full`
   flavour's `-<oneos.series>` suffix when `gradle.properties` sets one; the `probe` flavour's `.probe` and
   `-probe`), the commit, the branch and whether the tree is dirty. With a phone on adb it adds the installed
-  app's version (`dumpsys package com.fahadali.oneos`) and the SHA-256 of its signing certificate; with none it
-  says why it did not ask. On the real clone (2026-11-12): `com.fahadali.oneos`, `0.4.86`, `115`, `f964d6e`
+  manager's application ID, version and certificate SHA-256. It prefers OneiOS and falls back to legacy OneOS.
+  With no phone it says why it did not ask. On the real clone (2026-11-12): `com.fahadali.oneos`, `0.4.86`, `115`, `f964d6e`
   (branch `oneios`), clean.
 - **The certificate** of an APK is read with the `apk-info-zip` crate (the APK Signing Block, schemes v3.x, v3,
   v2, else the v1 JAR signature). For the installed app the APK is the one file `pm path` names, copied with
@@ -4194,11 +4196,16 @@ oneios-tool app kb 24B156 [--check] [--repo .]   # one build's pairing files (as
   `GH_PACKAGES_TOKEN`); `adb`; `gh`. **A token is never printed**, nor the user name: only where it was found,
   its kind by its prefix (`ghp_`: classic; `github_pat_`: fine-grained, which cannot read GitHub Packages and is
   reported as missing) and its length. Not checked: that the token really has `read:packages`.
-- `install` prints the APK's size, SHA-256 and certificate, then asks the phone: root first, no session open,
-  and **the installed app's certificate must be the APK's**. If it is not, the install is refused with the reason:
-  the tool never uninstalls (that wipes the app's data). `--release VERSION` downloads
-  `OneOS-oneios-VERSION-debug.apk` and its `.sha256` from the prerelease `oneios-VERSION` with
-  `gh release download` (`GH` names the program) and checks the one against the other first.
+- `install` prints the APK's size, SHA-256, target package and certificate. It requires root and a closed session.
+  It checks for a matching signing certificate **only on the target package** and never uninstalls either manager.
+  A local build uses the checkout's application ID. An explicit APK path targets OneiOS.
+- `install --release v0.1.121` uses the exact tag in `akshaynexus/OneiOS`. It requires one
+  `OneiOS-<app-version>-debug.apk` because the Android app version and the OneiOS tag are independent.
+  Bare `--release 0.4.86` instead targets legacy OneOS and downloads `OneOS-oneios-0.4.86-debug.apk`
+  from `akshaynexus/OneOS` tag `oneios-0.4.86`. Both forms accept `--repo OWNER/REPO` and use
+  `gh release download` (`GH` overrides the executable). Each download needs a fresh matching `.sha256`.
+  The verified pair goes in `out/app` or `--dir DIR`. Missing or ambiguous APKs and checksum failures stop
+  the command before adb runs.
 - `kb BUILD` (2026-11-25, ios272) writes one iOS build's pairing files into the fork (`assets/kb/` for 24A446,
   `assets/kb-<BUILD>/` for another: 24B156) from this checkout: the OS profile `ios-*-BUILD/profile.toml`,
   `reviewed-BUILD-v54.json`, the lead's and user's reviewed files, `pairs-BUILD.json`, `stubs-BUILD.json`,
