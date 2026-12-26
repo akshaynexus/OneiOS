@@ -29,7 +29,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`3c256c52`](https://github.com/tiann/iDroid/commit/3c256c522a05ba0964ab9d169e4221fc65073aa5) | identify the APK source revision in shared reports | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`91c57908`](https://github.com/tiann/iDroid/commit/91c57908681a5d8a303bba949eb407abe33e6f06) | distinguish GPU preference and cached driver in diagnostic exports | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`24a1b5a5`](https://github.com/tiann/iDroid/commit/24a1b5a59e0db5b6c3b99bdb7d476086631e316c) | convert padded 10-bit photo planes in compute argument buffers | The old GPU manifest included the conversion. The guest test now links Metal and IOSurface with the shader payload. Linux builds use the source variant. |
-| [`b39c8ec7`](https://github.com/tiann/iDroid/commit/b39c8ec716758af8b3411661f9b7532823b4cc27) | render Weather’s moon with single-level BGR10 XR sRGB images | Already in the old GPU manifest. |
+| [`b39c8ec7`](https://github.com/tiann/iDroid/commit/b39c8ec716758af8b3411661f9b7532823b4cc27) | render Weather’s moon with single-level BGR10 XR sRGB images | The old GPU manifest included the XR sampling change. Build `metalmoon` with the matching embedded shader source or library. Flag regression covers all shader tests. |
 
 ## Changes after the old pin
 
