@@ -52,7 +52,14 @@ files=(
   lib/gunyah/mods/gunyah-host-share-gki-6.12.ko lib/gunyah/mods/gh-unmovable-gki-6.12.ko lib/gunyah/mods/udmabuf-gki-6.12.ko
   lib/gunyah/mods/gunyah-kvcalloc-gki-6.1.ko lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve-gki-6.1.ko
   lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve-gki-6.12.ko
-  lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve.ko lib/gunyah/LICENSE.Apache-2.0)
+  lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve.ko lib/gunyah/LICENSE.Apache-2.0
+  lib/gunyah/loaders/UniXNU.efi lib/gunyah/loaders/DarwinBoot.efi lib/gunyah/loaders/unixnu.toml
+  lib/gunyah/loaders/LICENSES.txt lib/gunyah/loaders/manifest.json lib/gunyah/kernel-seed/manifest.json)
+for guest_build in 24C69 24B156 24A446; do
+  files+=(
+    "lib/gunyah/kernel-seed/$guest_build/manifest.json" "lib/gunyah/kernel-seed/$guest_build/xnu.macho"
+    "lib/gunyah/kernel-seed/$guest_build/xnu.macho.build.json" "lib/gunyah/kernel-seed/$guest_build/base.adt")
+done
 addon_extract=(kernel/xnu.macho.build.json kernel/gpuaddon kernel/gpuaddon.cdhashes)
 for other_build in "${other_builds[@]}"; do
   files+=(

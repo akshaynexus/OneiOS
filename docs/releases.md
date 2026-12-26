@@ -1952,7 +1952,7 @@ git submodule update --init --recursive
 cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
 tools/oneios-tool/target/release/oneios-tool release VERSION --skip-tests --build-only
 # To publish after the separate host tests pass, omit --build-only.
-# Add --gunyah-guest-kit if the optional Gunyah guest kernel seed is needed.
+# Add --gunyah-guest-kit to include the Gunyah guest setup kit in a local release (CI's release workflow includes it).
 ```
 
 The CLI exports `ANDROID_HOME` as the SDK it found, `~/Android/Sdk` included. Gradle reads the SDK from that

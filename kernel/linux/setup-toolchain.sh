@@ -31,7 +31,7 @@ ROWS
 # index: then the library beside the headers (akshaynexus/OneiOS#68).
 dispatch_library=
 if ! [ -e /usr/include/dispatch/dispatch.h ]; then
-  for d in /usr/lib/swift /usr/lib/swift/usr/lib/swift /usr/libexec/swift/lib/swift; do
+  for d in /usr/lib/swift /usr/lib/swift/usr/lib/swift /usr/libexec/swift/lib/swift /usr/share/swift/usr/lib/swift; do
     if [ -e "$d/dispatch/dispatch.h" ]; then
       # awk reads ldconfig's whole list (no early exit): a SIGPIPE would fail the line under pipefail
       dispatch_library=$({ ldconfig -p 2>/dev/null || true; } | awk '/libdispatch\.so / && !seen {print $NF; seen = 1}')

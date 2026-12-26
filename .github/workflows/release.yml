@@ -1431,9 +1431,124 @@ jobs:
           path: out/gunyah/logs
           if-no-files-found: ignore
 
+  gunyah-guest-kit:
+    # The on-phone Gunyah guest setup kit (docs/gunyah.md "On-phone setup with the guest kit"): the EFI loaders and the
+    # native kernel seeds for iOS 27.3 (24C69), 27.2.1 (24B156) and 27.0.1 (24A446). runtime-package puts them in
+    # lib/gunyah/loaders and lib/gunyah/kernel-seed with `build package --with-gunyah`, so every release runtime can
+    # prepare the guest on the phone. A main build keeps them in the cache, keyed by their inputs.
+    needs: [plan, linux-tool]
+    if: needs.plan.outputs.runtime == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fingerprint the Gunyah guest kit inputs
+        id: kit-key
+        run: |
+          set -euo pipefail
+          inputs=$(
+            git ls-tree -r HEAD -- kernel runtime/gunyah tools/oneios-tool/crates/oneios-tool/src/build_gunyah \
+              tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs profiles | sha256sum | cut -c1-16
+          )
+          printf 'key=ci-gunyah-guest-kit-v1-%s-%s-%s\n' "${ImageOS:-ubuntu24}" "${ImageVersion:-unknown}" "$inputs" >> "$GITHUB_OUTPUT"
+      - name: Restore the Gunyah guest kit of the same inputs
+        id: kit-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/gunyah/loaders
+            out/gunyah/kernel-seed
+          key: ${{ steps.kit-key.outputs.key }}
+      - name: Cache the pinned NDK
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Set up the pinned NDK and Rust
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        env:
+          SKIP_TOOL_BUILD: '1'
+        run: .github/scripts/setup-build.sh
+      - name: Install the Gunyah guest kit build tools
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          # clang/llvm/lld: the EFI loaders and the kernel; libblocksruntime-dev and the runner's Swift libdispatch:
+          # the kernel's cctools; flex/bison/m4/autoconf/automake/libtool/libncurses-dev: the kernel toolchain.
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang llvm lld libclang-dev libblocksruntime-dev libncurses-dev uuid-dev libssl-dev \
+            flex bison m4 autoconf automake libtool pkg-config python3 cmake ninja-build \
+            make git patch gawk xz-utils unzip
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify and enable this run's Linux builder
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          test "$(cat oneios-tool.sha256)" = "$(sha256sum oneios-tool)"
+          chmod 0755 oneios-tool
+          echo "ONEIOS_TOOL=$PWD/oneios-tool" >> "$GITHUB_ENV"
+      - name: Fetch the kernel sources and the prelink references
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          kernel/fetch.sh
+          scripts/setup/get-references.sh XnuPrelink XnuPrelink-kb-fixtures
+      - name: Build the Gunyah guest kit
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        run: '"$ONEIOS_TOOL" build --progress off gunyah guest-kit'
+      - name: The guest kit is complete
+        run: |
+          set -euo pipefail
+          test -s out/gunyah/loaders/manifest.json
+          test -s out/gunyah/kernel-seed/manifest.json
+          for b in 24C69 24B156 24A446; do
+            test -s "out/gunyah/kernel-seed/$b/manifest.json"
+          done
+      - name: Save the Gunyah guest kit from a fresh main build
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kit-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            out/gunyah/loaders
+            out/gunyah/kernel-seed
+          key: ${{ steps.kit-cache.outputs.cache-primary-key }}
+      - name: Bundle the guest kit with its modes
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/ci-gunyah-guest-kit"
+          mkdir -p "$bundle"
+          tar -C out/gunyah -cf "$bundle/kit.tar" loaders kernel-seed
+          git rev-parse HEAD > "$bundle/commit"
+          (cd "$bundle" && sha256sum kit.tar > kit.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-gunyah-guest-kit
+          path: ${{ runner.temp }}/ci-gunyah-guest-kit/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: gunyah-guest-kit-logs
+          path: out/gunyah/logs
+          if-no-files-found: ignore
+
   runtime-package:
-    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    needs: [plan, linux-tool, hosted-runtime, gunyah-host, gunyah-guest-kit, android-phone-tool, ikernel-android, reims-cache, reims]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.gunyah-guest-kit.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
@@ -1519,6 +1634,27 @@ jobs:
           tar -xf host.tar -C "$host"
           test -x "$host/crosvm"
           echo "GUNYAH_HOST_DIR=$host" >> "$GITHUB_ENV"
+      - name: Download this run's Gunyah guest kit
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-gunyah-guest-kit
+          path: ${{ runner.temp }}/ci-gunyah-guest-kit
+      - name: Verify and select this run's Gunyah guest kit
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-gunyah-guest-kit"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          test "$(cat kit.sha256)" = "$(sha256sum kit.tar)"
+          kit="$RUNNER_TEMP/ci-gunyah-guest-kit-files"
+          mkdir -p "$kit"
+          tar -xf kit.tar -C "$kit"
+          test -s "$kit/loaders/manifest.json"
+          test -s "$kit/kernel-seed/manifest.json"
+          for b in 24C69 24B156 24A446; do
+            test -s "$kit/kernel-seed/$b/manifest.json"
+          done
+          echo "GUNYAH_LOADERS_DIR=$kit/loaders" >> "$GITHUB_ENV"
+          echo "GUNYAH_KERNEL_SEED_DIR=$kit/kernel-seed" >> "$GITHUB_ENV"
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
         # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
         run: |
@@ -1583,6 +1719,15 @@ jobs:
         env:
           IKERNEL_DIR: ${{ github.workspace }}/out/ikernel
         run: '"$ONEIOS_TOOL" build package --with-ikernel --with-gunyah "$VERSION"'
+      - name: The package carries the Gunyah guest setup kit
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d); zstd -dc out/release/oneios-runtime-$VERSION-arm64.tar.zst | tar -x -C "$d"
+          test -s "$d/lib/gunyah/loaders/manifest.json"
+          test -s "$d/lib/gunyah/kernel-seed/manifest.json"
+          for b in 24C69 24B156 24A446; do
+            test -s "$d/lib/gunyah/kernel-seed/$b/manifest.json"
+          done
       - name: The package's xnuhost and gpuctl have drm2kgsl and include ikernel
         run: |
           set -euo pipefail

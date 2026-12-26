@@ -410,10 +410,11 @@ dosfstools or mtools are needed.
 
 On Linux, `oneios-tool build gunyah guest-kit` builds the EFI loaders, a virtual hardware template and one
 source-built native kernel seed per iOS build: 27.3 (24C69), 27.2.1 (24B156) and 27.0.1 (24A446). Each is in
-`kernel-seed/<BUILD>/`, and `kernel-seed/manifest.json` names them (`--build BUILD` makes one only). A release build includes the kit with
+`kernel-seed/<BUILD>/`, and `kernel-seed/manifest.json` names them (`--build BUILD` makes one only). The release workflow's
+`gunyah-guest-kit` job builds the kit and `runtime-package` puts it in every CI runtime; a local release includes it with
 `oneios-tool release VERSION --skip-tests --gunyah-guest-kit`. The package checks the seed build record
 and file hashes. It also wants a GPU boot add-on for each seed: the one beside that build's session kernel, or the kit's own
-in `lib/gunyah/addon/<BUILD>` (27.3, which has no session kernel; `GUNYAH_ADDON_DIR`). The kit carries no finished boot disk or files extracted from Apple firmware.
+in `lib/gunyah/addon/<BUILD>` (`GUNYAH_ADDON_DIR`). The kit carries no finished boot disk or files extracted from Apple firmware.
 
 With a matching OneOS app and staged runtime that carries the kit, and an installed iOS image, picking Gunyah starts
 **Prepare Gunyah guest** automatically, and a switch prepares the guest first when it is not ready yet. The app runs
@@ -421,7 +422,7 @@ With a matching OneOS app and staged runtime that carries the kit, and an instal
 uses **the iOS image that is already installed** (`--images DIR`, default `image/` beside the runtime): the guest's
 `os.img`, `systemos.img`, `app.img` and `data.seed` are hard links to its files, so they take no more room and nothing
 is downloaded. The guest then runs that image's iOS version. Only without an installed image, or for a build the kit
-has no kernel for, the tool fetches the newest iOS of the kit (27.3) from Apple and builds an image. It signs the
+has no kernel for, the tool fetches the newest iOS the kit has a kernel for from Apple and builds an image. It signs the
 verified-root policies of the three volumes with a local owner key, prelinks the native kernel, and assembles the EFI disk. It publishes the complete
 stage at `/data/local/tmp/oneos-ios` only after assembly succeeds. The private sibling
 directory `.oneos-ios.prepare` holds resumable downloads while it works; a finished setup leaves only the owner key
@@ -528,8 +529,12 @@ from the KernelSU module's action button.
 Every runtime package of CI and of `oneios-tool release` carries the Gunyah runtime by default. The
 `gunyah-host` job of `.github/workflows/release.yml` runs step 6's `oneios-tool build gunyah host` (the NDK, Rust 1.85.1,
 edk2's tools and the pinned DDK archives). A main build caches its output by the inputs (`runtime/gunyah`,
-`src/build_gunyah`). The `runtime-package` job then runs `build package --with-ikernel --with-gunyah`, and
-`.github/scripts/check-release-runtime.sh` refuses a package without `bin/oneios-gunyah` and `lib/gunyah`. The release
+`src/build_gunyah`). The `gunyah-guest-kit` job builds the EFI loaders and the native kernel seeds for all three iOS
+builds (`oneios-tool build gunyah guest-kit`) and caches them by their inputs; `runtime-package` passes them to
+`build package --with-ikernel --with-gunyah` as `GUNYAH_LOADERS_DIR` and `GUNYAH_KERNEL_SEED_DIR`. The
+`runtime-package` job then runs `build package --with-ikernel --with-gunyah`, and
+`.github/scripts/check-release-runtime.sh` refuses a package without `bin/oneios-gunyah`, `lib/gunyah` and the guest
+setup kit (`lib/gunyah/loaders`, `lib/gunyah/kernel-seed` for 24C69, 24B156 and 24A446). The release
 script does the same and keeps the host files in `out/release-cache` (`--gunyah-host-dir DIR` takes a folder built
 before, `--no-gunyah` leaves the Gunyah runtime out). `.github/workflows/gunyah.yml` still tests the Rust parts, the
 switch preflight and the kernel overlay on each Gunyah change. Runtime packages without the guest kit
