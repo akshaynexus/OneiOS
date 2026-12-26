@@ -91,6 +91,33 @@ pub(crate) const IPHONE18_2_24B156_CODE_PATCHES: &[CodePatch] = &[
     CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], sum: "", words: &[0x5280_0068, INSN_NOP] },
 ];
 
+// The D27 24B156 SpringBoard layout differs from the V54 and iPad builds.
+const D27_CACHE_UUID: &str = "2031cc2ca338374fac86d04d7e4b2b5c";
+const D27_CACHE_PATCH_VERSION: &str = "d27-1\n";
+const FULL_SCREEN_PC: u64 = 0x2_26a1_9290;
+const CLASSIC_MODE: u64 = 0x2_26a1_92e8;
+const D27_CODE_PATCHES: &[CodePatch] = &[
+    // Fall through to the screen's own size only for a launch storyboard,
+    // a panel SpringBoard does not recognize and an app supporting safe areas.
+    CodePatch {
+        addr: FULL_SCREEN_PC,
+        expect: &[],
+        sum: "7dd1a1ecdefa542f95b57739ec0c4ff80484e6ac6420cb9f3661f1f22c81fe0f",
+        words: &[
+            0xf940_5800,                                             // application info
+            branch(FULL_SCREEN_PC + 4, 0x2_2811_92d0) | 0x8000_0000, // uses SplashBoard
+            cbz64(FULL_SCREEN_PC + 8, 0, CLASSIC_MODE) & 0x7fff_ffff,
+            0xaa13_03e0,
+            branch(FULL_SCREEN_PC + 16, 0x2_280c_7630) | 0x8000_0000, // type of this screen
+            cbz64(FULL_SCREEN_PC + 20, 0, CLASSIC_MODE) | 0x0100_0000,
+            0xaa13_03e0,
+            0x5280_0802,                                              // all-screen iPhone type 0x40
+            branch(FULL_SCREEN_PC + 32, 0x2_280c_7640) | 0x8000_0000, // supports application type
+            cbz64(FULL_SCREEN_PC + 36, 0, CLASSIC_MODE) & 0x7fff_ffff,
+        ],
+    },
+];
+
 const WATCH_CACHE_UUID: &str = "5d2c3c24243038ad87c8de1e45cab89c";
 pub(crate) const MAC_CACHE_UUID: &str = "c208f2eb29b03d9eba5645fd90e37b16";
 
@@ -600,6 +627,8 @@ fn mac_hfp_delay(text: &[u8], base: u64, bluetoothd_disabled: bool) -> Option<Co
 
 struct PatchContext {
     patches: &'static [CodePatch],
+    // Keep these separate from the installer's model/build-checked compositor list.
+    d27_patches: &'static [CodePatch],
     mac_bluetooth_audio: Option<u64>,
     replaced: Mutex<Replaced>,
 }
@@ -609,6 +638,7 @@ impl PatchContext {
         // An unrecognized cache still gets normal slide and host instruction
         // preparation. It must never inherit another cache's fixed addresses.
         let mut patches: &[CodePatch] = &[];
+        let mut d27_patches: &[CodePatch] = &[];
         let mut mac_bluetooth_audio = None;
         let mut uuid = String::new();
         if let Ok(f) =
@@ -617,6 +647,9 @@ impl PatchContext {
             let mut header = [0u8; 0x68];
             if f.read_exact_at(&mut header, 0).is_ok() && header.starts_with(b"dyld_v1") {
                 let id = hex(&header[0x58..]);
+                if id == D27_CACHE_UUID {
+                    d27_patches = D27_CODE_PATCHES;
+                }
                 if let Some(p) = patches_by_cache(&id) {
                     patches = p;
                     if id == MAC_CACHE_UUID {
@@ -634,7 +667,12 @@ impl PatchContext {
                 }
             }
         }
-        Self { patches, mac_bluetooth_audio, replaced: Mutex::new(Replaced { uuid, words: HashMap::new() }) }
+        Self {
+            patches,
+            d27_patches,
+            mac_bluetooth_audio,
+            replaced: Mutex::new(Replaced { uuid, words: HashMap::new() }),
+        }
     }
 
     fn apply_code_patches(&self, b: &mut [u8]) -> Result<usize> {
@@ -651,7 +689,7 @@ impl PatchContext {
             let end = ((map.foff + map.size) as usize).min(start.saturating_add(65536));
             mac_hfp_delay(&b[start..end], addr, crate::macos::MAC_DISABLED_DAEMONS.contains(&"com.apple.bluetoothd"))
         });
-        for p in self.patches.iter().chain(hfp.iter()) {
+        for p in self.patches.iter().chain(self.d27_patches).chain(hfp.iter()) {
             for m in &maps {
                 let Some(delta) = p.addr.checked_sub(m.addr).filter(|offset| *offset < m.size) else {
                     continue;
@@ -1747,6 +1785,7 @@ pub fn v54_native_cellular_dual_sim_patch_is_current(root: &Path, enabled: bool)
 
 fn patch_cache_with(dir: &Path, ctx: PatchContext) -> Result<()> {
     let all = glob_cache_files(dir)?;
+    let mut applied = 0;
     for p in all {
         let base = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if !is_cache_file_name(&base) {
@@ -1756,12 +1795,40 @@ fn patch_cache_with(dir: &Path, ctx: PatchContext) -> Result<()> {
             if !b.starts_with(b"dyld_v1") {
                 return Ok(());
             }
-            ctx.apply_code_patches(b)?;
+            applied += ctx.apply_code_patches(b)?;
             Ok(())
         })
         .map_err(|err| err.wrap(base))?;
     }
+    if !ctx.d27_patches.is_empty() && applied != ctx.patches.len() + ctx.d27_patches.len() {
+        return Err(errorf!("incomplete D27 shared cache patch set"));
+    }
     ctx.save_restore_files(dir)
+}
+
+/// Refresh the stopped D27 guest only when its exact cache is installed.
+pub(crate) fn refresh_d27_cache_patches(root: &Path) -> Result<()> {
+    let state = root.join("System/Library/Caches/idroid");
+    let stamp = state.join("cache-patches.version");
+    for rel in ["private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld", crate::install::IOS_CACHE_DIR] {
+        let Some(dir) = crate::identity::real_dir(root, rel) else { continue };
+        if !dir.join("dyld_shared_cache_arm64e").symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let ctx = PatchContext::select_code_patches(&dir);
+        if ctx.d27_patches.is_empty() {
+            return Ok(());
+        }
+        crate::install::mkdir_in_root(root, &state)?;
+        if stamp.symlink_metadata().is_ok_and(|m| m.is_file())
+            && read_file(&stamp)? == D27_CACHE_PATCH_VERSION.as_bytes()
+        {
+            return Ok(());
+        }
+        patch_cache_with(&dir, ctx)?;
+        return write_file_atomic(stamp, D27_CACHE_PATCH_VERSION.as_bytes());
+    }
+    Ok(())
 }
 
 const WATCH_CACHE_PATCH_VERSION: &str = "2\n"; // 1: the empty face gallery; 2: appsRestoreFile
@@ -2532,6 +2599,7 @@ mod tests {
             },
         ];
         let ctx_with = |uuid: &str| PatchContext {
+            d27_patches: &[],
             mac_bluetooth_audio: None,
             patches: TEST_PATCHES,
             replaced: Mutex::new(Replaced { uuid: uuid.to_string(), words: HashMap::new() }),
@@ -2664,6 +2732,7 @@ mod tests {
 
     fn ctx_of(uuid: &str, words: &[(u64, u32)]) -> PatchContext {
         PatchContext {
+            d27_patches: &[],
             mac_bluetooth_audio: None,
             patches: &[],
             replaced: Mutex::new(Replaced { uuid: uuid.to_string(), words: words.iter().copied().collect() }),
@@ -2743,6 +2812,103 @@ mod tests {
             }
         }
         sub
+    }
+
+    #[test]
+    fn d27_cache_refresh_needs_exact_uuid_and_all_complete_patches() {
+        for prefix in ["", "private/preboot/Cryptexes/OS"] {
+            let root = TempDir::new();
+            let dir = root.join(prefix).join(crate::install::IOS_CACHE_DIR);
+            fs::create_dir_all(&dir).unwrap();
+            let stamp = root.join("System/Library/Caches/idroid/cache-patches.version");
+            let path = dir.join("dyld_shared_cache_arm64e.01");
+            let mut sub = vec![0u8; (D27_CODE_PATCHES.len() + 1) * 0x1000];
+            sub[..15].copy_from_slice(b"dyld_v1  arm64e");
+            put_u32_le(&mut sub, 0x10, 0x200);
+            put_u32_le(&mut sub, 0x14, D27_CODE_PATCHES.len() as u32);
+            for (i, patch) in D27_CODE_PATCHES.iter().enumerate() {
+                let table = 0x200 + i * 32;
+                let data = (i + 1) * 0x1000;
+                put_u64_le(&mut sub, table, patch.addr);
+                put_u64_le(&mut sub, table + 8, (patch.words.len() * 4) as u64);
+                put_u64_le(&mut sub, table + 16, data as u64);
+                for (j, word) in patch.words.iter().enumerate() {
+                    put_u32_le(&mut sub, data + j * 4, *word);
+                }
+            }
+            fs::write(&path, &sub).unwrap();
+            for uuid in [IPHONE18_2_24B156_CACHE_UUID, "a9b5c49dec3a39079f126fb734da05a1", WATCH_CACHE_UUID] {
+                write_main_cache(&dir, uuid);
+                refresh_d27_cache_patches(root.path()).unwrap();
+                assert!(!stamp.exists());
+                assert!(PatchContext::select_code_patches(&dir).d27_patches.is_empty());
+            }
+            write_main_cache(&dir, D27_CACHE_UUID);
+            let mut invalid = sub.clone();
+            put_u32_le(&mut invalid, 0x14, D27_CODE_PATCHES.len() as u32 - 1);
+            fs::write(&path, invalid).unwrap();
+            assert!(refresh_d27_cache_patches(root.path()).is_err());
+            assert!(!stamp.exists());
+            for i in 1..=D27_CODE_PATCHES.len() {
+                let mut bad = sub.clone();
+                bad[i * 0x1000] ^= 1;
+                fs::write(&path, &bad).unwrap();
+                assert!(refresh_d27_cache_patches(root.path()).is_err());
+                assert_eq!(fs::read(&path).unwrap(), bad);
+                assert!(!stamp.exists());
+            }
+            fs::write(&path, &sub).unwrap();
+            refresh_d27_cache_patches(root.path()).unwrap();
+            assert_eq!(fs::read(&stamp).unwrap(), D27_CACHE_PATCH_VERSION.as_bytes());
+            assert_eq!(fs::read(&path).unwrap(), sub);
+        }
+    }
+
+    #[test]
+    fn d27_full_screen_only_for_modern_apps_on_unknown_screens() {
+        let instructions = D27_CODE_PATCHES.iter().find(|p| p.addr == FULL_SCREEN_PC).unwrap().words;
+        assert_eq!(FULL_SCREEN_PC + 4 * instructions.len() as u64, 0x2_26a1_92b8);
+        let fills = |storyboard: bool, screen: u64, app_types: u64| {
+            let mut receiver = 1;
+            let mut arg = 0;
+            for (i, &word) in instructions.iter().enumerate() {
+                let pc = FULL_SCREEN_PC + 4 * i as u64;
+                match word {
+                    0xf940_5800 => {
+                        assert_eq!(receiver, 1);
+                        receiver = 2;
+                    }
+                    0xaa13_03e0 => receiver = 1,
+                    0x5280_0802 => arg = 0x40,
+                    w if w >> 26 == 0x25 => {
+                        let target = pc.wrapping_add_signed(((w << 6) as i32 >> 4) as i64);
+                        receiver = match (target, receiver) {
+                            (0x2_2811_92d0, 2) => u64::from(storyboard),
+                            (0x2_280c_7630, 1) => screen,
+                            (0x2_280c_7640, 1) => u64::from(app_types & arg != 0),
+                            _ => panic!("unexpected SpringBoard call"),
+                        };
+                        arg = 0;
+                    }
+                    w if w & 0x7e00_001f == 0x3400_0000 => {
+                        let value = if w >> 31 == 0 { receiver & 0xffff_ffff } else { receiver };
+                        if (value != 0) == (w & 0x0100_0000 != 0) {
+                            assert_eq!(pc + u64::from((w >> 5) & 0x7ffff) * 4, CLASSIC_MODE);
+                            return false;
+                        }
+                    }
+                    _ => panic!("unexpected SpringBoard instruction"),
+                }
+            }
+            true
+        };
+        assert!(fills(true, 0, 0x5d));
+        assert!(fills(true, 0, 0x7ffd | 1 << 32));
+        assert!(!fills(true, 0, 0x1d));
+        assert!(!fills(false, 0, 0x7ffd));
+        assert!(!fills(true, 0, 1 << 32 | 2));
+        assert!(!fills(true, 0x20, 0x7ffd));
+        assert!(!fills(true, 1 << 32, 0x7ffd));
     }
 
     #[test]

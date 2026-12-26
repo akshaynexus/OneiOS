@@ -716,7 +716,7 @@ pub fn root_build(root: &Path) -> Result<String> {
 
 /// The system volume can supply a link such as private/preboot. Check each
 /// existing component before creating the next one on this stopped root.
-fn mkdir_in_root(root: &Path, dir: &Path) -> Result<()> {
+pub(crate) fn mkdir_in_root(root: &Path, dir: &Path) -> Result<()> {
     use std::path::Component;
     let rel = dir.strip_prefix(root).map_err(|_| errorf!("{} is outside the root", dir.display()))?;
     let base = root.canonicalize().map_err(path_err("resolve", root))?;

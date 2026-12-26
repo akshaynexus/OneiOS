@@ -1042,8 +1042,10 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
     }
     crate::data::disable_daemons(&root.join("private/var/db/com.apple.xpc.launchd"), watch)?;
     prune_launchd_cache(root)?;
-    crate::cache::refresh_watch_cache_patches(root)?;
-    if !watch {
+    if watch {
+        crate::cache::refresh_watch_cache_patches(root)?;
+    } else {
+        crate::cache::refresh_d27_cache_patches(root)?;
         crate::data::seed_screen_recording(root);
         if let Err(err) = crate::data::seed_managed_global_prefs(root, false) {
             eprintln!("fwprep: cannot set managed global preferences: {err}");
