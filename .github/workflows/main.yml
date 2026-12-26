@@ -1,0 +1,40 @@
+name: OneiOS Metal RT macOS Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout S23 Ultra branch
+        uses: actions/checkout@v4
+        with:
+          ref: s23ultra-metal-rt
+
+      - name: Install build dependencies
+        run: |
+          brew update
+          brew install meson ninja pkg-config shaderc
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: aarch64-apple-darwin,aarch64-apple-ios
+
+      - name: Build OneiOS CLI
+        run: |
+          cargo build --release \
+            --manifest-path tools/oneios-tool/Cargo.toml \
+            --bin oneios-tool
+
+      - name: Build Metal RT pipeline
+        env:
+          MACOS_SDK: /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+        run: |
+          ./tools/oneios-tool/target/release/oneios-tool build guest metal --metal-rt
