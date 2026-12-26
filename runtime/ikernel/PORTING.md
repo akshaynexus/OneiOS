@@ -437,8 +437,13 @@ incompatible with root takeover. Host `bsd_if::tests::` (18/18), `bsd_net::tests
 full Apple80211 guest buffer spans (`vm::range_in_guest`) in
 [wifi.rs](src/wifi.rs) before reading fields, truncating outputs, or advancing
 scan cursors, and rejects null `req_data` with non-zero `req_len` on scan and
-associate ioctls with `EFAULT`. Host `wifi::tests::` and Android ARM64 checks
-passed; phone not booted.
+associate ioctls with `EFAULT`.
+[iDroid `ffb5af58`](https://github.com/tiann/iDroid/commit/ffb5af58) keeps
+fixed-size `supported_channels()` replies with 4 KiB checked zero-tail
+streaming (`out_channels()`) and serializes `kev_ioctl`, `open_event_socket`,
+and `fd_closed` under `KEV_FILTERS` with `Acquire`/`Release` fd tracking and
+nonblocking `CTL_OP_FILTER` sends. Host `wifi::tests::`, `net_uplink::tests::`,
+and Android ARM64 checks passed; phone not booted.
 
 ## AirPlay display encoder (`ftvc`)
 
