@@ -2853,6 +2853,18 @@ mod tests {
             && m.from_cstr() == c"/dev/disk0s2s3"
             && m.fsid == 0x1000005));
 
+        // ATTR_CMN_FILEID and ATTR_CMN_PARENTID for the two joined roots
+        // and for an independent APFS volume.
+        let ids =
+            AttrList { bitmap_count: 5, reserved: 0, common: 0x06000000, volume: 0, directory: 0, file: 0, fork: 0 };
+        for (guest, parent) in [(c"/", 2), (MAC_DATA_ON, 2), (MAC_PREBOOT_ON, 1)] {
+            let mut record = [0u8; 20];
+            let result = unsafe { do_getattrlist(&root_c, guest, &ids, &mut record, 0, -1, None) };
+            assert_eq!(result, Sys::ok(0));
+            assert_eq!(u64::from_ne_bytes(record[4..12].try_into().unwrap()), 2);
+            assert_eq!(u64::from_ne_bytes(record[12..20].try_into().unwrap()), parent, "{guest:?}");
+        }
+
         // Firmlinked path: CMNEXT_NOFIRMLINKPATH prepends /System/Volumes/Data, DEVID is ROOT while REALDEVID is DATA.
         let doc_c = std::ffi::CString::new(doc.to_str().unwrap()).unwrap();
         let alist = AttrList {
@@ -3215,7 +3227,12 @@ unsafe fn do_getattrlist(
         record_inode_path(devid, ino, guest);
     }
     let parent = if vol_root {
-        1
+        // The joined System and Data roots on macOS are their own parents.
+        if macos && (mnt.fsid == ROOT.fsid || mnt.fsid == DATA.fsid) {
+            ino
+        } else {
+            1
+        }
     } else if rc & (0x80 | 0x4000000) != 0 {
         sealed_parent
             .filter(|&(fsid, _)| fsid == devid)
