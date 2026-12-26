@@ -4420,8 +4420,10 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         if !jb.is_file() {
             return Err("the oneinstaller guest part needs the jailbreak bootstrap: run `oneios-tool build ikernel jailbreak` first".to_owned());
         }
-        let src = ctx.root.join("userland/OneInstaller/TrollStoreLite");
-        if !src.join("Makefile").is_file() {
+        let project = ctx.root.join("userland/OneInstaller");
+        let src = project.join("TrollStoreLite");
+        let helper_src = project.join("RootHelper");
+        if !src.join("Makefile").is_file() || !helper_src.join("Makefile").is_file() {
             return Err("userland/OneInstaller is not checked out: git submodule update --init userland/OneInstaller"
                 .to_owned());
         }
@@ -4432,6 +4434,20 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                 Path::new(&home).join(".theos")
             }
         };
+        job::step("build OneInstaller root helper (Theos)");
+        let status = Command::new("make")
+            .current_dir(&helper_src)
+            .env("THEOS", &theos)
+            .args(["DEBUG=0", "TROLLSTORE_LITE=1"])
+            .status()
+            .map_err(|e| format!("run make in {}: {e}", helper_src.display()))?;
+        if !status.success() {
+            return Err("Theos build of OneInstaller root helper failed".to_owned());
+        }
+        let helper = helper_src.join(".theos/obj/trollstorehelper_lite");
+        if !helper.is_file() {
+            return Err(format!("missing OneInstaller root helper at {}", helper.display()));
+        }
         job::step("build OneInstaller (Theos)");
         let status = Command::new("make")
             .current_dir(&src)
@@ -4450,13 +4466,19 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         let dest = ctx.out.join("guest/Applications/OneInstaller.app");
         let _ = fs::remove_dir_all(&dest);
         fs::create_dir_all(dest.parent().expect("Applications dir")).map_err(|e| e.to_string())?;
-        Command::new("/bin/cp")
+        let status = Command::new("/bin/cp")
             .arg("-R")
             .arg(&app)
             .arg(&dest)
             .status()
             .map_err(|e| format!("cp {}: {e}", app.display()))?;
+        if !status.success() {
+            return Err(format!("failed to copy {}", app.display()));
+        }
+        fs::copy(&helper, dest.join("trollstorehelper"))
+            .map_err(|e| format!("stage OneInstaller root helper {}: {e}", helper.display()))?;
         outputs.push(dest.join("TrollStoreLite"));
+        outputs.push(dest.join("trollstorehelper"));
     }
 
     if !ios_parts.is_empty() {
