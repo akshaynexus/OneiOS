@@ -3740,6 +3740,11 @@ pub fn consume_container(path_in: &CStr) -> bool {
         }
         (*p).pending_container[0] = 0;
         if (*p).container[0] == 0 {
+            if (*p).sandbox_bypass.load(Ordering::Acquire)
+                || !crate::bsd::sandbox::data_container_path(path_in.to_bytes())
+            {
+                return false;
+            }
             copy_cstr(&mut (*p).container, path_in.to_bytes());
         }
         if same_container(cbuf(&(*p).container), path_in) {
@@ -6440,6 +6445,30 @@ pub(crate) mod tests {
         assert!(container_expected());
         set_container(1, c"");
         assert!(!container_of_pid(1, &mut cbuf_out));
+
+        for lookup in [
+            c"/var/containers/Bundle/Application/APP",
+            c"/var/mobile/Containers/Shared/AppGroup/GROUP",
+            c"/var/containers/Data/Application",
+            c"/var/mobile/Containers/Data/Application/../X",
+            c"/Users/test/Library/Containers/App/Data/tmp",
+        ] {
+            issue_container(1, lookup);
+            assert!(!consume_container(lookup));
+            assert!(!container_expected());
+        }
+        let data = c"/var/containers/Data/PluginKitPlugin/APP";
+        set_sandbox_bypass(true);
+        issue_container(1, data);
+        assert!(!consume_container(data));
+        assert!(!container_expected());
+        set_sandbox_bypass(false);
+        assert!(!consume_container(data));
+        assert!(!container_expected());
+        issue_container(1, data);
+        assert!(!consume_container(data));
+        assert!(container_expected());
+        set_container(1, c"");
 
         // issue_container + consume_container: only matching path promotes pending_container -> container
         issue_container(1, c"relative/path"); // ignored (must start with '/')

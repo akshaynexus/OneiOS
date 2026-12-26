@@ -388,6 +388,17 @@ fn normalize_resolve_dotdot(path: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub(crate) fn data_container_path(path: &[u8]) -> bool {
+    let Some(path) = normalized(path) else { return false };
+    if path.starts_with(b"/Users/") {
+        return container_root(&path).is_some_and(|root| path.len() == root.len() || &path[root.len()..] == b"/Data");
+    }
+    let suffix = path
+        .strip_prefix(b"/private/var/mobile/Containers/Data/")
+        .or_else(|| path.strip_prefix(b"/private/var/containers/Data/"));
+    suffix.is_some_and(|s| s.split(|&b| b == b'/').count() == 2)
+}
+
 fn container_root(name: &[u8]) -> Option<&[u8]> {
     let suffix = if let Some(user) = name.strip_prefix(b"/Users/") {
         let boundary = user.iter().position(|&b| b == b'/')?;
