@@ -1038,23 +1038,75 @@ fn chdir_fd(fd: c_int, thread: bool) -> c_int {
     path::chdir_fd(guest, canonical, &st, thread)
 }
 
-fn at_path(dirfd: c_int, guest: &CStr, follow: bool, host: &mut PathBuf, resolved: Option<&mut PathBuf>) -> c_int {
+fn at_path(
+    dirfd: c_int,
+    guest: &CStr,
+    follow: bool,
+    host: &mut PathBuf,
+    resolved: Option<&mut PathBuf>,
+    no_links: bool,
+) -> c_int {
     if guest.to_bytes().first() == Some(&b'/') || dirfd == d::AT_FDCWD_ {
-        return path::resolve(guest, follow, host, resolved, None);
+        return path::resolve_at(guest, follow, host, resolved, None, no_links);
     }
     let mut base = [0; path::kMax];
     let error = fd_guest_path(dirfd, &mut base);
     if error != 0 {
         return error;
     }
-    path::resolve(guest, follow, host, resolved, Some(cbuf(&base)))
+    path::resolve_at(guest, follow, host, resolved, Some(cbuf(&base)), no_links)
+}
+
+fn entry_at(
+    dirfd: c_int,
+    addr: u64,
+    follow: bool,
+    host: &mut PathBuf,
+    resolved: Option<&mut PathBuf>,
+    no_links: bool,
+) -> c_int {
+    let mut name = [0; path::kMax];
+    let error = copy_in_path(addr, &mut name);
+    if error != 0 {
+        return error;
+    }
+    at_path(dirfd, cbuf(&name), follow, host, resolved, no_links)
 }
 
 unsafe fn at(dirfd: c_int, addr: u64, follow: bool, host: &mut PathBuf, resolved: Option<&mut PathBuf>) -> c_int {
     if addr == 0 {
         return d::EFAULT_;
     }
-    at_path(dirfd, CStr::from_ptr(addr as *const c_char), follow, host, resolved)
+    at_path(dirfd, CStr::from_ptr(addr as *const c_char), follow, host, resolved, false)
+}
+
+/// A terminal slash asks about a directory even under AT_SYMLINK_NOFOLLOW.
+/// Use the same guest name snapshot for this decision and the walk.
+pub(crate) fn metadata_at(dirfd: c_int, addr: u64, flags: u32, host: &mut PathBuf) -> Result<bool, c_int> {
+    let mut name = [0; path::kMax];
+    let error = copy_in_path(addr, &mut name);
+    if error != 0 {
+        return Err(error);
+    }
+    let name = cbuf(&name);
+    let directory = matches!(name.to_bytes(), [_, .., b'/']);
+    let no_links = flags & path::AT_SYMLINK_NOFOLLOW_ANY != 0;
+    let follow = directory || (!no_links && flags & d::AT_SYMLINK_NOFOLLOW_ as u32 == 0);
+    let error = at_path(dirfd, name, follow, host, None, no_links);
+    if error != 0 {
+        return Err(error);
+    }
+    if directory {
+        // SAFETY: at_path wrote a terminated host path, st is a local.
+        let mut st = unsafe { zeroed::<libc::stat>() };
+        if unsafe { libc::lstat(host.as_ptr().cast(), &mut st) } != 0 {
+            return Err(d::err(errno()));
+        }
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(d::ENOTDIR_);
+        }
+    }
+    Ok(follow)
 }
 
 const INO_CACHE_SIZE: usize = 512;
@@ -1595,7 +1647,8 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         }
         B_unlink | B_unlinkat => {
             let isat = n == B_unlinkat;
-            let e = at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], false, &mut hp, None);
+            let no_links = isat && a[2] as u32 & path::AT_SYMLINK_NOFOLLOW_ANY != 0;
+            let e = entry_at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], false, &mut hp, None, no_links);
             if e != 0 {
                 Sys::fail(e)
             } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
@@ -1698,13 +1751,19 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         }
         B_link | B_linkat => {
             let isat = n == B_linkat;
-            let e =
-                at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[if isat { 1 } else { 0 }], true, &mut hp, None);
+            const AT_SYMLINK_FOLLOW: u32 = 0x40;
+            let flags = if isat { a[4] as u32 } else { 0 };
+            let follow = !isat || flags & AT_SYMLINK_FOLLOW != 0;
+            let no_links = flags & path::AT_SYMLINK_NOFOLLOW_ANY != 0;
+            let e = entry_at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], follow, &mut hp, None, no_links);
             let e = if e != 0 {
                 e
             } else {
-                at(if isat { a[2] as c_int } else { d::AT_FDCWD_ }, a[if isat { 3 } else { 1 }], false, &mut hp2, None)
+                entry_at(if isat { a[2] as c_int } else { d::AT_FDCWD_ }, a[if isat { 3 } else { 1 }], false, &mut hp2, None, no_links)
             };
+            if e == 0 && !follow && path::blob_alias(cbuf(&hp), &mut guest) {
+                hp = guest;
+            }
             if e != 0 {
                 Sys::fail(e)
             } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), false)
@@ -1746,16 +1805,13 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         B_fchownat if a[4] as u32 & !d::AT_ATTR_FLAGS_ != 0 => Sys::fail(d::EINVAL_),
         B_chmod | B_fchmodat => {
             let isat = n == B_fchmodat;
-            let e =
-                at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[if isat { 1 } else { 0 }], true, &mut hp, None);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = d::set_guest_mode(Some(cbuf(&hp)), -1, a[if isat { 2 } else { 1 }] as u32, true);
-                if r != 0 {
-                    Sys::fail(r)
-                } else {
-                    Sys::ok(0)
+            let flags = if isat { a[3] as u32 } else { 0 };
+            match metadata_at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], flags, &mut hp) {
+                Err(e) => Sys::fail(e),
+                Ok(_) if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) => Sys::fail(d::EPERM_),
+                Ok(follow) => {
+                    let r = d::set_guest_mode(Some(cbuf(&hp)), -1, a[if isat { 2 } else { 1 }] as u32, follow);
+                    if r != 0 { Sys::fail(r) } else { Sys::ok(0) }
                 }
             }
         }
@@ -1769,19 +1825,22 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         }
         B_chown | B_lchown | B_fchown | B_fchownat => {
             // (path|fd, uid, gid) / fchownat(dirfd, path, uid, gid, flag); -1 keeps a value
-            let follow = n != B_lchown && !(n == B_fchownat && (a[4] & 0x20) != 0);
             let fd = if n == B_fchown { a[0] as c_int } else { -1 };
-            let e = if fd < 0 {
-                if n == B_fchownat {
-                    at(a[0] as c_int, a[1], follow, &mut hp, None)
-                } else {
-                    at(d::AT_FDCWD_, a[0], follow, &mut hp, None)
-                }
-            } else {
-                0
+            let resolved = match n {
+                B_fchown => if fd < 0 { Err(d::EBADF_) } else { Ok(true) },
+                B_fchownat => metadata_at(a[0] as c_int, a[1], a[4] as u32, &mut hp),
+                B_lchown => metadata_at(d::AT_FDCWD_, a[0], d::AT_SYMLINK_NOFOLLOW_ as u32, &mut hp),
+                _ => metadata_at(d::AT_FDCWD_, a[0], 0, &mut hp),
             };
-            if e != 0 {
-                Sys::fail(e)
+            let follow = match resolved {
+                Ok(follow) => follow,
+                Err(e) => {
+                    *out = Sys::fail(e);
+                    return true;
+                }
+            };
+            if fd < 0 && crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+                Sys::fail(d::EPERM_)
             } else {
                 let mut st = zeroed::<libc::stat>();
                 let r = if fd >= 0 {
@@ -3891,7 +3950,7 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
             return Sys::fail(d::ENOTDIR_);
         }
     }
-    let e = at_path(dirfd as c_int, name_c, follow, hp, None);
+    let e = at_path(dirfd as c_int, name_c, follow, hp, None, false);
     if e != 0 {
         return Sys::fail(e);
     }

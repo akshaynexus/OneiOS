@@ -2885,6 +2885,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return if fd == d::AT_FDCWD_ { Sys::fail(d::EBADF_) } else { do_fstat(fd, a[2]) };
             }
             let mut hp = [0; path::kMax];
+            let flags = a[3] as u32;
+            if flags & path::AT_SYMLINK_NOFOLLOW_ANY != 0 {
+                return match crate::bsd_fs::metadata_at(a[0] as c_int, a[1], flags, &mut hp) {
+                    Ok(follow) => do_stat(cbuf(&hp), follow, a[2], None),
+                    Err(e) => Sys::fail(e),
+                };
+            }
             let mut st = None;
             let follow = a[3] as c_int & d::AT_SYMLINK_NOFOLLOW_ == 0;
             let e = metadata_path_stat(a[0] as i64, a[1], follow, &mut hp, &mut st);
@@ -2907,24 +2914,31 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if name == 0 {
                 return Sys::fail(d::EFAULT_);
             }
-            // A name that ends in a slash asks for the directory it names, whatever the flags
-            // say. The resolver drops the slash.
-            let as_dir = matches!(gstr(name).to_bytes(), [_, .., b'/']);
-            let link_itself = flags & d::AT_SYMLINK_NOFOLLOW_ as u32 != 0 && !as_dir;
             let mut hp = [0u8; path::kMax];
-            let e = if num == B_access {
-                path::resolve(gstr(name), true, &mut hp, None, None)
-            } else {
-                at_path(a[0] as i64, name, !link_itself, &mut hp)
-            };
-            if e != 0 {
-                return Sys::fail(e);
-            }
-            let hp = cbuf(&hp);
             let mut st = zeroed::<libc::stat>();
-            if as_dir && stat(hp.as_ptr(), &mut st) == 0 && st.st_mode & S_IFMT != S_IFDIR {
-                return Sys::fail(d::ENOTDIR_);
-            }
+            let link_itself = if flags & path::AT_SYMLINK_NOFOLLOW_ANY != 0 {
+                match crate::bsd_fs::metadata_at(a[0] as c_int, name, flags, &mut hp) {
+                    Ok(follow) => !follow,
+                    Err(e) => return Sys::fail(e),
+                }
+            } else {
+                // A terminal slash always asks for a directory.
+                let as_dir = matches!(gstr(name).to_bytes(), [_, .., b'/']);
+                let link_itself = flags & d::AT_SYMLINK_NOFOLLOW_ as u32 != 0 && !as_dir;
+                let e = if num == B_access {
+                    path::resolve(gstr(name), true, &mut hp, None, None)
+                } else {
+                    at_path(a[0] as i64, name, !link_itself, &mut hp)
+                };
+                if e != 0 {
+                    return Sys::fail(e);
+                }
+                if as_dir && stat(cbuf(&hp).as_ptr(), &mut st) == 0 && st.st_mode & S_IFMT != S_IFDIR {
+                    return Sys::fail(d::ENOTDIR_);
+                }
+                link_itself
+            };
+            let hp = cbuf(&hp);
             if disk_node(hp, &mut false, &mut 0, None) {
                 return Sys::ok(0);
             }
@@ -4200,6 +4214,58 @@ mod tests {
             assert_eq!(bsd(&mut ctx, B_terminate_with_payload, &[pid as u64, 0, 0, 0, 0, 1, 0]), Sys::fail(d::EINVAL_));
         }
     }
+    #[test]
+    fn nofollow_any_metadata_dispatch_checks_the_whole_guest_name() {
+        const CHILD: &str = "IKERNEL_NOFOLLOW_ANY_DISPATCH";
+        if std::env::var_os(CHILD).is_none() {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ikernel-at-meta-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/file"), b"data").unwrap();
+        std::os::unix::fs::symlink("target", root.join("via")).unwrap();
+        path::set_root(&std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).unwrap());
+        let page = vm::test_guest_page();
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        for num in [B_fstatat64, B_faccessat] {
+            let mut call = |name| {
+                bsd(
+                    &mut ctx,
+                    num,
+                    &[
+                        d::AT_FDCWD_ as u64,
+                        name,
+                        if num == B_fstatat64 { page + 1024 } else { 0 },
+                        path::AT_SYMLINK_NOFOLLOW_ANY as u64,
+                    ],
+                )
+            };
+            assert_eq!(call(u64::MAX), Sys::fail(d::EFAULT_));
+            for (name, err) in [
+                (c"/via/file", d::ELOOP_),
+                (c"/via/", d::ELOOP_),
+                (c"/target/file/", d::ENOTDIR_),
+                (c"/via", 0),
+                (c"/target/file", 0),
+            ] {
+                // SAFETY: the isolated guest mapping covers the whole test string.
+                unsafe { ptr::copy_nonoverlapping(name.as_ptr(), page as *mut c_char, name.to_bytes_with_nul().len()) }
+                assert_eq!(call(page).err, err, "{num} {name:?}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn fstatat_fdonly_ignores_path_and_rejects_cwd() {
         use std::os::fd::AsRawFd;

@@ -14,6 +14,7 @@ use crate::global::{cbuf, cstrlen, find, Global};
 use crate::sys::{errno, set_errno};
 
 pub const kMax: usize = 4096;
+pub(crate) const AT_SYMLINK_NOFOLLOW_ANY: u32 = 0x800;
 
 // Bounded lock-free-on-contention cache of immutable system-prefix directory and symlink
 // resolutions (/System outside writable Volumes/Caches, /usr outside /usr/local, /bin, /sbin).
@@ -371,7 +372,7 @@ fn change_dir(guest: &CStr, target: Directory) -> c_int {
     let mut host = [0u8; kMax];
     let mut resolved = [0u8; kMax];
     let mut direct = None;
-    let e = resolve_impl(guest, true, &mut host, Some(&mut resolved), None, Some(&mut direct));
+    let e = resolve_impl(guest, true, &mut host, Some(&mut resolved), None, false, Some(&mut direct));
     if e != 0 {
         return e;
     }
@@ -465,7 +466,20 @@ pub fn resolve(
     guest_out: Option<&mut [u8; kMax]>,
     base: Option<&CStr>,
 ) -> c_int {
-    resolve_impl(guest, follow_last, host_out, guest_out, base, None)
+    resolve_impl(guest, follow_last, host_out, guest_out, base, false, None)
+}
+
+/// AT_SYMLINK_NOFOLLOW_ANY rejects links the walker would need to traverse.
+/// A caller addressing the final entry itself can still name a symlink.
+pub(crate) fn resolve_at(
+    guest: &CStr,
+    follow_last: bool,
+    host_out: &mut [u8; kMax],
+    guest_out: Option<&mut [u8; kMax]>,
+    base: Option<&CStr>,
+    no_links: bool,
+) -> c_int {
+    resolve_impl(guest, follow_last, host_out, guest_out, base, no_links, None)
 }
 
 /// Like `resolve`, and also returns the final component's `lstat` metadata in `st_out` when the
@@ -479,7 +493,7 @@ pub fn resolve_stat(
     st_out: &mut Option<libc::stat>,
 ) -> c_int {
     *st_out = None;
-    resolve_impl(guest, follow_last, host_out, guest_out, base, Some(st_out))
+    resolve_impl(guest, follow_last, host_out, guest_out, base, false, Some(st_out))
 }
 
 fn resolve_impl(
@@ -488,6 +502,7 @@ fn resolve_impl(
     host_out: &mut [u8; kMax],
     guest_out: Option<&mut [u8; kMax]>,
     base: Option<&CStr>,
+    no_links: bool,
     mut stat: Option<&mut Option<libc::stat>>,
 ) -> c_int {
     // pending: the rest of the path still to walk; out: the resolved guest prefix.
@@ -550,8 +565,9 @@ fn resolve_impl(
     // Darwin's /.nofollow/ prefix (XNU vfs_lookup.c) forbids traversing symlinks.
     // A rename can still address a final symlink itself, as follow_last is false.
     const PREFIX: &[u8] = b"/.nofollow/";
-    let nofollow = g.starts_with(PREFIX);
-    let mut pos = if nofollow { PREFIX.len() } else { 0 };
+    let prefix = g.starts_with(PREFIX);
+    let nofollow = no_links || prefix;
+    let mut pos = if prefix { PREFIX.len() } else { 0 };
     loop {
         while pending[pos] == b'/' {
             pos += 1;
@@ -779,6 +795,50 @@ fn same_cache_blob_alias(name: &[u8], body: &[u8]) -> bool {
     tail.starts_with(b"/Records/") && tail.ends_with(b"-blob")
 }
 
+/// A synthetic WebKit alias represents a regular file even for linkat without
+/// AT_SYMLINK_FOLLOW. Only accept the two direct targets publish_blob creates.
+pub(crate) fn blob_alias(name: &CStr, body: &mut [u8; kMax]) -> bool {
+    let Some(guest) = name.to_bytes().strip_prefix(root_bytes()) else { return false };
+    if !guest.starts_with(b"/") || webkit_cache_dir(guest).is_none() {
+        return false;
+    }
+    let mut target = [0u8; kMax];
+    // SAFETY: name is terminated and readlink gets the full destination size.
+    let n = unsafe { libc::readlink(name.as_ptr(), target.as_mut_ptr().cast(), target.len()) };
+    if n <= 0 || n as usize >= target.len() {
+        return false;
+    }
+    let target = &target[..n as usize];
+    let backing = if target.starts_with(b".idroid/") {
+        let Some(slash) = guest.iter().rposition(|&b| b == b'/') else { return false };
+        if !guest[..slash].ends_with(b"/Blobs") {
+            return false;
+        }
+        c(&[&guest[..=slash], target].concat())
+    } else if target.starts_with(b"/") {
+        c(target)
+    } else {
+        return false;
+    };
+    let bytes = backing.to_bytes();
+    if !same_cache_blob_alias(guest, bytes) {
+        return false;
+    }
+    const BACKING: &[u8] = b"/Blobs/.idroid/";
+    let Some(start) = find(bytes, BACKING) else { return false };
+    let inode = &bytes[start + BACKING.len()..];
+    if inode.is_empty()
+        || !inode.iter().all(u8::is_ascii_digit)
+        || resolve_at(&backing, false, body, None, None, true) != 0
+        || lstat_mode(body) != Some(libc::S_IFREG)
+    {
+        return false;
+    }
+    let mut count = 0u32;
+    // SAFETY: the walk produced a terminated host path and count is four bytes.
+    unsafe { libc::lgetxattr(body.as_ptr().cast(), darwin::kBlobLinks.as_ptr(), (&raw mut count).cast(), 4) == 4 }
+}
+
 fn c(s: &[u8]) -> CString {
     // The bytes come from C strings (no NUL inside).
     CString::new(s).unwrap_or_default()
@@ -956,6 +1016,12 @@ mod tests {
         page
     }
 
+    fn guest_name(name: &CStr) -> u64 {
+        let page = crate::vm::test_guest_page();
+        assert!(crate::trap::copy_out(page, name.as_ptr().cast(), name.to_bytes_with_nul().len()));
+        page
+    }
+
     fn guest_stat_at(addr: u64) -> darwin::stat64_ {
         let mut st = darwin::stat64_::default();
         assert!(crate::bsd_sysctl::copy_in(std::ptr::from_mut(&mut st).cast(), addr, std::mem::size_of_val(&st)));
@@ -1064,6 +1130,87 @@ mod tests {
         // The last component is a link that is not followed.
         assert_eq!(host("/var/mobile/up", false).1, "/private/var/mobile/up");
         assert_eq!(host("/var", false).1, "/var");
+    }
+
+    #[test]
+    fn nofollow_any_rejects_traversal_and_preserves_link_entries() {
+        use crate::gen::{B_fchmodat, B_fchownat, B_link, B_linkat, B_unlinkat};
+        use std::os::unix::fs::MetadataExt;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        let dir = root.join("private/var/mobile/nofollow-any");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("target"), b"x").unwrap();
+        symlink("target", dir.join("link")).unwrap();
+        symlink(".", dir.join("sub")).unwrap();
+        let file = std::fs::File::open(&dir).unwrap();
+        let fd = file.as_raw_fd() as u64;
+        let any = AT_SYMLINK_NOFOLLOW_ANY as u64;
+        let link = guest_name(c"link");
+        let target = guest_name(c"target");
+        let subtarget = guest_name(c"sub/target");
+        let dst = guest_name(c"dst");
+        let unchanged = std::fs::metadata(dir.join("target")).unwrap().mode();
+        for flags in [any, darwin::AT_SYMLINK_NOFOLLOW_ as u64] {
+            assert_eq!(syscall(B_fchmodat, &[fd, link, 0o700, flags]), Sys::ok(0));
+            assert_eq!(std::fs::metadata(dir.join("target")).unwrap().mode(), unchanged);
+        }
+        assert_eq!(syscall(B_fchmodat, &[fd, subtarget, 0o700, any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_fchownat, &[fd, subtarget, u64::MAX, u64::MAX, any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_unlinkat, &[fd, subtarget, any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_linkat, &[fd, subtarget, fd, dst, any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_linkat, &[fd, target, fd, guest_name(c"sub/dst"), any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_linkat, &[fd, link, fd, dst, any | 0x40]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_linkat, &[fd, link, fd, dst, any]), Sys::ok(0));
+        assert!(dir.join("dst").is_symlink());
+        assert_eq!(syscall(B_unlinkat, &[fd, dst, any]), Sys::ok(0));
+        assert_eq!(syscall(B_linkat, &[fd, link, fd, dst, 0x40]), Sys::ok(0));
+        let ino = std::fs::metadata(dir.join("target")).unwrap().ino();
+        assert_eq!(std::fs::symlink_metadata(dir.join("dst")).unwrap().ino(), ino);
+        let absolute_link = guest_name(c"/private/var/mobile/nofollow-any/link");
+        let absolute_copy = guest_name(c"/private/var/mobile/nofollow-any/copy");
+        assert_eq!(syscall(B_link, &[absolute_link, absolute_copy]), Sys::ok(0));
+        assert_eq!(std::fs::symlink_metadata(dir.join("copy")).unwrap().ino(), ino);
+
+        let mut hp = [0; kMax];
+        let mut lookup = |fd, name| crate::bsd_fs::metadata_at(fd, name, AT_SYMLINK_NOFOLLOW_ANY, &mut hp);
+        assert_eq!(lookup(fd as c_int, link), Ok(false));
+        assert_eq!(lookup(-1, absolute_link), Ok(false));
+        assert_eq!(lookup(-1, link), Err(darwin::EBADF_));
+        assert_eq!(lookup(-1, 1), Err(darwin::EFAULT_));
+        assert_eq!(lookup(fd as c_int, guest_name(c"sub///")), Err(darwin::ELOOP_));
+        assert_eq!(lookup(fd as c_int, guest_name(c"target/")), Err(darwin::ENOTDIR_));
+        assert_eq!(lookup(fd as c_int, guest_name(c"missing/")), Err(darwin::ENOENT_));
+        assert_eq!(lookup(fd as c_int, guest_name(c"./")), Ok(true));
+        assert_eq!(host("/System/os-usr/lib", true).0, 0);
+        assert_eq!(lookup(-1, guest_name(c"/System/os-usr/lib")), Err(darwin::ELOOP_));
+    }
+
+    #[test]
+    fn linkat_recognizes_only_direct_webkit_aliases() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = test_root();
+        let dir = root.join("private/var/mobile/WebKitCache/v");
+        std::fs::create_dir_all(dir.join("Blobs")).unwrap();
+        std::fs::create_dir_all(dir.join("Records")).unwrap();
+        let name = |part: &str| c(dir.join(part).as_os_str().as_bytes());
+        let hash = name("Blobs/hash");
+        let record = name("Records/item-blob");
+        std::fs::write(dir.join("Blobs/hash"), b"body").unwrap();
+        assert_eq!(link_fallback(&hash, &record, libc::EPERM), 0);
+        let mut body = [0; kMax];
+        assert!(blob_alias(&hash, &mut body));
+        let first = cbuf(&body).to_owned();
+        assert!(blob_alias(&record, &mut body));
+        assert_eq!(cbuf(&body), first.as_c_str());
+        symlink("hash", dir.join("Blobs/indirect")).unwrap();
+        assert!(!blob_alias(&name("Blobs/indirect"), &mut body));
+        assert_eq!(unlink_file(&hash), 0);
+        assert!(blob_alias(&record, &mut body));
+        assert_eq!(unlink_file(&record), 0);
+        assert!(lstat_mode(&body).is_none());
     }
 
     #[test]
@@ -1761,7 +1908,7 @@ mod tests {
         std::fs::write(dir.join("file"), b"x").unwrap();
         symlink("nowhere", dir.join("dangling")).unwrap();
         let cwd = AT_FDCWD_ as u64;
-        let name = |n: &'static CStr| n.as_ptr() as u64;
+        let name = guest_name;
         let file = name(c"/private/var/mobile/flags/file");
         let folder = name(c"/private/var/mobile/flags");
         let link = name(c"/private/var/mobile/flags/dangling");
