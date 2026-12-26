@@ -1,11 +1,11 @@
 # Releases
 
-## Unreleased Android app
+## v0.1.122
 
-- [OneMacOS stays visible beside OneiOS](https://github.com/akshaynexus/OneOS/commit/2a08d6cdf099ff74c489bc63975ef8afda8154a9)
-  wherever iOS is offered. The Galaxy S24 Ultra can open macOS setup. Other phones show the device requirement.
-- [Classic and New look have platform tabs](https://github.com/akshaynexus/OneOS/commit/1b09f2bbd7d532b468c92238ee465836c39984bf)
-  for choosing either card without swiping. Android ROMs remain off by default.
+[OneiOS 0.1.122](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.122) · [Android app 0.5.261](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.122/OneiOS-0.5.261-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.122)
+
+See the [main changelog](changelogs/v0.1.122.md) for the OneMacOS platform tabs and separate setup page, Apple ID, audio, Wi-Fi, camera, location, macOS and native iKernel updates through `1a7bdada`.
+The [SAPD kit changelog](changelogs/sapd-kit-0.1.122.md) covers native App Store sign-in fixes.
 
 ## v0.1.121
 
