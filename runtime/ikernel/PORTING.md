@@ -5,6 +5,12 @@ The [reference checkout](../../docs/references.md#native-runtime-reference-pin) 
 `external/ikernel-oneios/kernel`. See the [backport review](../../docs/port-handoff/idroid-c5efe1f5.md)
 for changes already integrated and remaining differences.
 
+## Explicit phone layouts
+
+The native `--phone-display WxH@SCALE` parser accepts a requested height of up
+to 22.5:9 rounded to even points, including `720x1800@2` and `1080x2700@3`.
+The normal device profiles and the separate Ultra canvas stay unchanged.
+
 ## Registry-backed boot UUID
 
 [`kern.bootuuid`](https://github.com/tiann/iDroid/commit/6e739b2a) names the

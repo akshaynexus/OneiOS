@@ -166,7 +166,7 @@ pub fn display_scale() -> u32 {
 }
 
 // iDroid PhoneDisplay and kernel/identity.cpp: canonical even-point heights
-// from the stock iPhone aspect ratio to 21:9, including exact panel fits.
+// from the stock iPhone aspect ratio through the optional 22.5:9 immersive layout.
 fn phone_mode(spec: &CStr) -> Option<(u32, u32, u32)> {
     let text = spec.to_str().ok()?;
     let (size, scale) = text.split_once('@')?;
@@ -189,7 +189,7 @@ fn phone_mode(spec: &CStr) -> Option<(u32, u32, u32)> {
         return None;
     }
     let min = 2 * ((points * 422 + 195) / 390) * scale;
-    let max = 2 * ((points * 7 + 3) / 6) * scale;
+    let max = 2 * ((points * 5 + 2) / 4) * scale;
     ((min..=max).contains(&h) && h % (2 * scale) == 0).then_some((w, h, scale))
 }
 
@@ -200,8 +200,12 @@ fn idroid_phone_layouts_use_even_points_and_native_fit() {
     assert_eq!(phone_mode(c"812x1760@2"), Some((812, 1760, 2)));
     assert_eq!(phone_mode(c"1170x2532@3"), Some((1170, 2532, 3)));
     assert!(phone_mode(c"720x1680@2").is_some());
+    assert!(phone_mode(c"720x1684@2").is_some());
+    assert!(phone_mode(c"720x1800@2").is_some());
+    assert!(phone_mode(c"1080x2700@3").is_some());
+    assert!(phone_mode(c"1080x2706@3").is_none());
     for bad in
-        [c"720x1560@3", c"720x1562@2", c"720x1684@2", c"720x1552@2", c"0720x1560@2", c"720x1560@2x", c"720x1560@0"]
+        [c"720x1560@3", c"720x1562@2", c"720x1804@2", c"720x1552@2", c"0720x1560@2", c"720x1560@2x", c"720x1560@0"]
     {
         assert_eq!(phone_mode(bad), None);
     }
