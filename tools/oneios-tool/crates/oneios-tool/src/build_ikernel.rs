@@ -77,7 +77,6 @@ pub enum GuestPart {
     StatusBar,
     CameraZoom,
     OneiosApp,
-    Oneinstaller,
     Installer,
     Tests,
     Netbench,
@@ -115,7 +114,7 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate

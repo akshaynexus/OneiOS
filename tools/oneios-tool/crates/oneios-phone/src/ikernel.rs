@@ -282,7 +282,7 @@ pub enum Command {
     /// Copy a built guest app bundle into the staged root's /var/jb/Applications (no image rebuild; the
     /// boot-time uicache job registers it on the next guest start).
     InstallGuestApp {
-        /// Local .app bundle, e.g. out/ikernel/guest/Applications/OneInstaller.app
+        /// Local .app bundle, e.g. out/ikernel/guest/Applications/OneiOS.app
         app: PathBuf,
     },
     /// Prepare the native takeover root from an installed iPhone18,2 image or directly from a 24C69 firmware directory
@@ -780,7 +780,7 @@ fn install_guest_app(adb: &Adb, app: &Path) -> Result<()> {
     let remote = "/data/local/tmp/oneios-guest-app.tgz";
     adb.push(tarball.to_str().context("tarball path is not UTF-8")?, remote)?;
     let script = format!(
-        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\n[ '{name}' = 'OneInstaller.app' ] && rm -rf TrollStoreLite.app\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
+        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
     );
     print!("{}", adb.root_ok(&script, "installing guest app")?);
     Ok(())
@@ -809,7 +809,7 @@ fn install_jailbreak(adb: &Adb, archive: &Path) -> Result<()> {
          [ -x \"$tmp/usr/bin/oneios-ipa\" ] && [ -x \"$tmp/usr/bin/uicache\" ] || {{ echo 'bootstrap registration tools missing'; exit 1; }}\n\
          mkdir -p \"$jb/Applications\" \"$jb/usr/bin\"; for app in Sileo; do rm -rf \"$jb/Applications/$app.app\"; $busybox cp -a \"$tmp/Applications/$app.app\" \"$jb/Applications/$app.app\"; done; for tool in oneios-ipa uicache; do cp -f \"$tmp/usr/bin/$tool\" \"$jb/usr/bin/$tool\"; chmod 0755 \"$jb/usr/bin/$tool\"; done; printf '1\\n' > \"$jb/.oneios_jb_enabled\"\n\
          rm -rf \"$tmp\" \"$archive\"\n\
-         echo 'installed Sileo under /var/jb/Applications (OneInstaller goes in with phone ikernel install-guest-app)'\n",
+         echo 'installed Sileo under /var/jb/Applications'\n",
         busybox = crate::adb::BUSYBOX,
     );
     print!("{}", adb.root_ok(&script, "installing rootless bootstrap and apps")?);

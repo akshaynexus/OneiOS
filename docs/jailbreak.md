@@ -67,8 +67,8 @@ The pure-Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak
   SELinux denies hard links
 - Stripping of setuid (`04000`) and setgid (`02000`) mode bits on extraction
 
-The bootstrap includes `oneios-ipa` and the OneiOS `uicache` shim; the installer app itself is not part of it —
-see OneInstaller below. `uicache` is a drop-in replacement for Procursus uikittools-ng's `uicache` (same options
+The bootstrap includes `oneios-ipa` and the OneiOS `uicache` shim; it has no app for installing
+IPAs: that is the OneiOS app's Apps tab ([apps.md](apps.md)). `uicache` is a drop-in replacement for Procursus uikittools-ng's `uicache` (same options
 `-a -f -p -s -u -r -l -i -v -h`, same order of operations): `-p` mounts a `/var/jb/Applications` bundle
 read-only at `/Applications` through the root-only `/dev/oneios-appmount` endpoint when xnuhost asks for
 it, then every requested bundle is registered by forcing a LaunchServices rescan and verifying it is
@@ -90,48 +90,21 @@ Phone-proven on the S25 Ultra (SM-S938B, iOS 27.2.1 24B156) on 2026-12-23: the b
 mounted the installer and Sileo read-only at `/Applications` at boot, and an IPA installed from
 inside the installer completed (no error 181).
 
-Two source changes on top of upstream 2.1.1, both carried by the OneInstaller fork (next section):
-
-- `RootHelper/uicache.m`, `registerPath()`: replace the retired `registerApplicationDictionary:` call with
-  creating the app's MCM data container, forcing a LaunchServices rescan
-  (`_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:` — the mechanism `oneios-ipa register`
-  uses successfully on this build), and verifying the app is listed at its bundle path before reporting success.
-  This is what removes error 181 from TrollStore Lite's own IPA installs.
-- `RootHelper/devmode.m`: the iOS SDK stubs hide `xpc_connection_create_mach_service` (Apple marks it
-  macOS-only); resolve it with `dlsym(RTLD_DEFAULT, ...)` at runtime instead of linking it.
-
-Build the fork with Theos as described in the OneInstaller section below; its `trollstorehelper` carries
-the patched registration path.
+TrollStore Lite itself is not patched: its own IPA installs still end in error 181 on this build. Install apps from the
+Apps tab instead.
 
 - Upgrade-safe preservation of user `Library/dpkg/status`, `Library/dpkg/info/*`, `etc/apt/sources.list*`,
   `etc/apt/sileo.list.d/*`, `etc/apt/trusted.gpg.d/*`, and `var/lib/apt/{lists,sileolists}/*`
 
-## OneInstaller (the TrollStore Lite fork, as a guest part)
+## Adding a guest app without an image rebuild
 
-[OneInstaller](https://github.com/denis0001-dev/OneInstaller) is a fork of TrollStore Lite kept as a submodule at
-`userland/OneInstaller` and built like the OneiOS guest app. It carries the registration fix below plus the
-SwiftUI UI work (HIG sheets, glass install progress, simulated installs) and ships as the same bundle id
-`com.opa334.TrollStoreLite`, so installing it replaces the bootstrap's TrollStore Lite on the phone.
-
-Build (opt-in guest part, not in the default list; needs the jailbreak bootstrap first):
+`phone ikernel install-guest-app` copies an `.app` bundle, or the app inside an `.ipa`, into the staged root's
+`/var/jb/Applications`. It is refused while a session is open.
 
 ```sh
-oneios-tool build ikernel jailbreak                                  # once, produces out/ikernel-cache/jailbreak/jb.tar.gz
-git submodule update --init userland/OneInstaller
-oneios-tool build ikernel guest --guest-parts oneinstaller           # -> out/ikernel/guest/Applications/OneInstaller.app
-```
-
-Install onto the phone without an image rebuild (refused while a session is open; accepts an `.app` bundle or
-an `.ipa`, whose `Payload/*.app` is unpacked):
-
-```sh
-oneios-tool phone ikernel install-guest-app out/ikernel/guest/Applications/OneInstaller.app
+oneios-tool phone ikernel install-guest-app Example.app
 oneios-tool phone switch                  # the boot-time com.oneios.uicache job registers it
 ```
-
-The command copies the bundle into the staged root's `/var/jb/Applications` (replacing any existing
-`TrollStoreLite.app` when installing `OneInstaller.app`); registration happens at the next guest start, not
-at copy time. The bootstrap's patched `uicache` (see above) is what the app's own installs rely on.
 
 ## ElleKit Tweak Injection and Automatic SpringBoard Safe Mode
 
