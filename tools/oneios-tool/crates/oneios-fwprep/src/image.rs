@@ -844,21 +844,39 @@ fn decmpfs_in_resource_fork(kind: u32) -> bool {
     matches!(kind, 4 | 8 | 10 | 12 | 14)
 }
 
-fn decmpfs_chunk_place(kind: u32, fork: &[u8], k: usize) -> Option<(usize, usize)> {
-    if kind == 4 {
-        let base = u32_be(fork, 0)? + 4;
-        let count = u32_le(fork, base).ok()? as usize;
-        if k >= count {
+// Validate every range before streaming the first chunk. The classic resource
+// fork's map and any padding are outside the declared zlib data section.
+fn decmpfs_chunks(kind: u32, fork: &[u8], count: usize) -> Option<Vec<&[u8]>> {
+    let (data, table_len) = if kind == 4 {
+        let at = u32_be(fork, 0)?;
+        let len = u32_be(fork, 8)?;
+        if at < 16 {
             return None;
         }
-        let off = u32_le(fork, base + 4 + 8 * k).ok()? as usize;
-        let len = u32_le(fork, base + 8 + 8 * k).ok()? as usize;
-        Some((base + off, len))
+        let data = fork.get(at..at.checked_add(len)?)?.get(4..)?;
+        if u32_le(data, 0).ok()? as usize != count {
+            return None;
+        }
+        (data, 4usize.checked_add(count.checked_mul(8)?)?)
     } else {
-        let start = u32_le(fork, 4 * k).ok()? as usize;
-        let end = u32_le(fork, 4 * k + 4).ok()? as usize;
-        Some((start, end.checked_sub(start)?))
+        (fork, count.checked_add(1)?.checked_mul(4)?)
+    };
+    let table = data.get(..table_len)?;
+    let mut chunks = Vec::with_capacity(count);
+    for i in 0..count {
+        let (start, len) = if kind == 4 {
+            (u32_le(table, 4 + 8 * i).ok()? as usize, u32_le(table, 8 + 8 * i).ok()? as usize)
+        } else {
+            let start = u32_le(table, 4 * i).ok()? as usize;
+            let end = u32_le(table, 4 * i + 4).ok()? as usize;
+            (start, end.checked_sub(start)?)
+        };
+        if start < table_len || !(1..=2 * DECMPFS_CHUNK).contains(&len) {
+            return None;
+        }
+        chunks.push(data.get(start..start.checked_add(len)?)?);
     }
+    Some(chunks)
 }
 
 fn inflate_zlib_exact(zlib: &mut Option<flate2::Decompress>, src: &[u8], want: usize, out: &mut Vec<u8>) -> Result<()> {
@@ -925,6 +943,9 @@ fn decmpfs_piece(
 
 fn decmpfs_stream(attr: &[u8], fork: Option<&[u8]>, out: &mut impl Write, counter: &AtomicI64) -> Result<()> {
     let (kind, size) = decmpfs_header(attr).ok_or_else(|| errorf!("decmpfs: missing fpmc header"))?;
+    if size > 1 << 40 || (!decmpfs_in_resource_fork(kind) && size > 64 << 20) {
+        return Err(errorf!("decmpfs: excessive plain size {size}"));
+    }
     let size = usize::try_from(size).map_err(|_| errorf!("decmpfs: plain size overflow"))?;
     if size == 0 {
         return Ok(());
@@ -939,12 +960,10 @@ fn decmpfs_stream(attr: &[u8], fork: Option<&[u8]>, out: &mut impl Write, counte
         return Ok(());
     }
     let fork = fork.ok_or_else(|| errorf!("decmpfs: kind {kind} missing resource fork"))?;
-    let chunks = size.div_ceil(DECMPFS_CHUNK);
-    for k in 0..chunks {
+    let chunks = decmpfs_chunks(kind, fork, size.div_ceil(DECMPFS_CHUNK))
+        .ok_or_else(|| errorf!("decmpfs: invalid resource fork chunk table"))?;
+    for (k, src) in chunks.into_iter().enumerate() {
         let want = (size - k * DECMPFS_CHUNK).min(DECMPFS_CHUNK);
-        let (start, len) =
-            decmpfs_chunk_place(kind, fork, k).ok_or_else(|| errorf!("decmpfs: missing chunk {k} of {chunks}"))?;
-        let src = fork.get(start..start + len).ok_or_else(|| errorf!("decmpfs: chunk {k} out of range"))?;
         scratch.clear();
         decmpfs_piece(kind, src, want, &mut scratch, &mut zlib, &mut dec)?;
         out.write_all(&scratch).map_err(|e| Error::msg(errno_text(&e)))?;
@@ -2353,6 +2372,30 @@ mod tests {
     }
 
     #[test]
+    fn decmpfs_rejects_short_tables_invalid_offsets_and_excess_output() {
+        let mut fork = vec![0; 10];
+        fork[..4].copy_from_slice(&8u32.to_le_bytes());
+        fork[4..8].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(decmpfs_chunks(8, &fork, 1).unwrap(), [&fork[8..]]);
+        for short in 0..fork.len() {
+            assert!(decmpfs_chunks(8, &fork[..short], 1).is_none());
+        }
+        for start in [7u32, 10, 11, u32::MAX] {
+            fork[..4].copy_from_slice(&start.to_le_bytes());
+            assert!(decmpfs_chunks(8, &fork, 1).is_none());
+        }
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"payload").unwrap();
+        let bytes = encoder.finish().unwrap();
+        assert!(inflate_zlib_exact(&mut None, &bytes, 6, &mut Vec::new()).is_err());
+        let mut attr = b"fpmc".to_vec();
+        attr.extend_from_slice(&3u32.to_le_bytes());
+        attr.extend_from_slice(&u64::MAX.to_le_bytes());
+        attr.extend_from_slice(&bytes);
+        assert!(decmpfs_stream(&attr, None, &mut Vec::new(), &AtomicI64::new(0)).is_err());
+    }
+
+    #[test]
     fn test_decmpfs_resource_fork_zlib_and_checksum() {
         // Build a resource-fork kind=4 decmpfs stream with:
         // chunk 0: zlib-compressed 64 KiB
@@ -2391,6 +2434,8 @@ mod tests {
             cursor += blk.len();
         }
 
+        let data_len = (fork.len() - data_offset) as u32;
+        fork[8..12].copy_from_slice(&data_len.to_be_bytes());
         let total_plain = chunk0_plain.len() + chunk1_plain.len() + chunk2_plain.len();
         let mut attr = b"fpmc".to_vec();
         attr.extend_from_slice(&4u32.to_le_bytes());
@@ -2406,6 +2451,20 @@ mod tests {
         decmpfs_stream(&attr, Some(&fork), &mut out, &counter).unwrap();
         assert_eq!(out, want);
         assert_eq!(counter.load(Ordering::Relaxed), total_plain as i64);
+
+        for (offset, value) in [
+            (0, u32::MAX.to_be_bytes()),
+            (8, (data_len - 1).to_be_bytes()),
+            (base, 2u32.to_le_bytes()),
+            (base + 4, 0u32.to_le_bytes()),
+            (base + 8, 0u32.to_le_bytes()),
+        ] {
+            let mut bad = fork.clone();
+            bad[offset..offset + 4].copy_from_slice(&value);
+            let mut out = Vec::new();
+            assert!(decmpfs_stream(&attr, Some(&bad), &mut out, &AtomicI64::new(0)).is_err());
+            assert!(out.is_empty());
+        }
 
         // Corrupt the Adler-32 trailer of chunk 0 and verify decompression fails.
         let mut bad_fork = fork.clone();
