@@ -7,6 +7,9 @@ use core::ffi::{c_char, c_int, c_ulonglong, c_void, CStr};
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::fs::File;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::FileExt;
 
 use crate::global::{cbuf, copy_cstr, Global};
 use crate::signals::ThreadHost;
@@ -107,6 +110,22 @@ impl CacheMapping {
             init_prot: rd_u32(&m[28..]),
         }
     }
+
+    // The preflight and the actual mmap must accept the same file ranges.
+    // Mapping past EOF can succeed but fault later when dyld touches the page.
+    fn valid(&self, len: u64) -> bool {
+        self.size != 0
+            && vm::range_in_guest(self.addr, self.size)
+            && (self.addr | self.file_off).is_multiple_of(vm::host_page())
+            && self.file_off <= len
+            && self.size <= len - self.file_off
+    }
+}
+
+fn cache_mapping_table(header: &[u8; kCacheHeaderSize], len: u64) -> Option<(u64, u64)> {
+    let offset = u64::from(rd_u32(&header[0x10..]));
+    let count = u64::from(rd_u32(&header[0x14..]));
+    (offset >= 0x18 && count != 0 && count <= len.checked_sub(offset)? / 32).then_some((offset, count))
 }
 
 // Pre-parsed shared cache layout captured during the first full map_shared_cache() and
@@ -290,17 +309,23 @@ fn map_cache_file(host_path: &CStr, first: bool) {
     if fd < 0 {
         fatal!("open %s: %s", host_path.as_ptr(), errstr());
     }
+    // SAFETY: open returned a fresh descriptor, now owned only by file.
+    let file = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: fstat initializes the plain stat buffer on success.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_size < 0 {
+        fatal!("cannot stat cache %s", host_path.as_ptr());
+    }
+    let len = st.st_size as u64;
     let mut hdr = [0u8; kCacheHeaderSize];
-    // SAFETY: reads 0x200 bytes from open fd into hdr.
-    let n = unsafe { libc::pread(fd, hdr.as_mut_ptr().cast(), hdr.len(), 0) };
-    if n != hdr.len() as isize || &hdr[..7] != b"dyld_v1" {
-        // SAFETY: closes fd owned by this function.
-        unsafe { libc::close(fd) };
+    // FileExt::read_exact_at completes short reads and retries EINTR.
+    if len < hdr.len() as u64 || file.read_exact_at(&mut hdr, 0).is_err() || &hdr[..7] != b"dyld_v1" {
         return;
     }
     let mut wr_file_idx: isize = -1;
-    let moff = rd_u32(&hdr[0x10..]);
-    let mcount = rd_u32(&hdr[0x14..]);
+    let Some((moff, mcount)) = cache_mapping_table(&hdr, len) else {
+        fatal!("invalid cache mapping table in %s", host_path.as_ptr());
+    };
     let bytes = host_path.to_bytes_with_nul();
     let base_name = match bytes.iter().rposition(|&b| b == b'/') {
         Some(i) => bytes[i + 1..].as_ptr().cast::<c_char>(),
@@ -308,15 +333,12 @@ fn map_cache_file(host_path: &CStr, first: bool) {
     };
     for i in 0..mcount {
         let mut m = [0u8; 32];
-        // SAFETY: reads 32-byte mapping record from open fd.
-        let rn =
-            unsafe { libc::pread(fd, m.as_mut_ptr().cast(), m.len(), (moff as u64 + i as u64 * 32) as libc::off_t) };
-        if rn != m.len() as isize {
+        if file.read_exact_at(&mut m, moff + i * 32).is_err() {
             fatal!("short read %s", host_path.as_ptr());
         }
         let cm = CacheMapping::parse(&m);
-        if !vm::range_in_guest(cm.addr, cm.size) {
-            fatal!("cache mapping %#llx outside the guest", cm.addr as c_ulonglong);
+        if !cm.valid(len) {
+            fatal!("invalid cache mapping %#llx in %s", cm.addr as c_ulonglong, host_path.as_ptr());
         }
         // __TPRO_CONST and __DATA_CONST start read-only; dyld makes them writable with
         // mprotect when it must. TPRO hardware is not there: dyld is told so (no
@@ -416,15 +438,11 @@ fn map_cache_file(host_path: &CStr, first: bool) {
             cache.size = rd_u64(&hdr[0xE8..]); // sharedRegionSize
             cache.dynamic_offset = rd_u64(&hdr[0x1F0..]);
             cache.dynamic_size = rd_u64(&hdr[0x1F8..]);
-            let mut st: libc::stat = core::mem::zeroed();
-            libc::fstat(fd, &mut st);
             // As the guest's stat reports it: dyld compares the two.
             cache.dev = u64::from(trap::volume_dev(host_path) as u32);
             cache.ino = st.st_ino as u64;
         }
     }
-    // SAFETY: closes fd owned by this function.
-    unsafe { libc::close(fd) };
 }
 
 // The cache's dynamic region: on iOS launchd's dyld builds it and the kernel copies it
@@ -1853,61 +1871,44 @@ fn rewrite_reads(text: &mut [u32]) {
 }
 
 // Read the same thin or universal Mach-O slice for preflight and exec, without mapping it.
-fn macho_header(fd: c_int, guest_path: &CStr, filetype: u32, file_size: u64) -> Option<(u64, u64, macho::Header)> {
-    let mut base: u64 = 0;
+fn macho_header(file: &File, guest_path: &CStr, filetype: u32, file_size: u64) -> Option<(u64, u64, macho::Header)> {
+    let mut base = 0;
     let mut limit = file_size;
-    let mut fat = [0u8; 8];
-    // SAFETY: reads up to 8 bytes from open fd.
-    if unsafe { libc::pread(fd, fat.as_mut_ptr().cast(), 8, 0) } == 8 {
-        let magic = be32(&fat);
-        if magic == 0xCAFEBABE || magic == 0xCAFEBABF {
-            let wide = magic == 0xCAFEBABF;
-            let n = be32(&fat[4..]);
-            let entsize: usize = if wide { 32 } else { 20 };
-            let mut arch = [0u8; 32];
-            let mut found = false;
-            // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
-            // usable arm64 slice as a fallback while looking for the native arm64e one.
-            for i in 0..n {
-                // SAFETY: reads fat_arch/fat_arch_64 entry into arch (entsize <= 32).
-                let rn = unsafe {
-                    libc::pread(fd, arch.as_mut_ptr().cast(), entsize, 8 + (i as i64 * entsize as i64) as libc::off_t)
-                };
-                if rn != entsize as isize {
+    let mut hdr = [0u8; macho::kHeaderSize as usize];
+    if file_size < hdr.len() as u64 {
+        return None;
+    }
+    file.read_exact_at(&mut hdr, 0).ok()?;
+    let magic = be32(&hdr);
+    if magic == 0xCAFEBABE || magic == 0xCAFEBABF {
+        let wide = magic == 0xCAFEBABF;
+        let stride = if wide { 32 } else { 20 };
+        let count = u64::from(be32(&hdr[4..])).min((file_size - 8) / stride);
+        let mut arch = [0u8; 32];
+        let mut found = false;
+        // Keep the first usable arm64 slice while looking for arm64e on Mac.
+        for i in 0..count {
+            file.read_exact_at(&mut arch[..stride as usize], 8 + i * stride).ok()?;
+            if be32(&arch) != macho::kCpuTypeArm64 {
+                continue;
+            }
+            let off = if wide { be64(&arch[8..]) } else { u64::from(be32(&arch[8..])) };
+            let size = if wide { be64(&arch[16..]) } else { u64::from(be32(&arch[12..])) };
+            let arm64e = (be32(&arch[4..]) & 0x00ffffff) == 2;
+            if (!found || arm64e) && size >= hdr.len() as u64 && off <= file_size && size <= file_size - off {
+                base = off;
+                limit = size;
+                found = true;
+                if arm64e || !identity::mac() {
                     break;
                 }
-                if be32(&arch[0..]) != 0x0100000C {
-                    continue;
-                }
-                let off = if wide { be64(&arch[8..]) } else { u64::from(be32(&arch[8..])) };
-                let size = if wide { be64(&arch[16..]) } else { u64::from(be32(&arch[12..])) };
-                let arm64e = (be32(&arch[4..]) & 0x00ffffff) == 2;
-                if (!found || arm64e) && off <= file_size && size <= file_size - off {
-                    base = off;
-                    limit = size;
-                    found = true;
-                    if arm64e || !identity::mac() {
-                        break;
-                    }
-                }
             }
-            if !found {
-                return None;
-            }
-            ilog!(
-                kLoad,
-                "fat %s: slice at %#llx+%#llx",
-                guest_path.as_ptr(),
-                base as c_ulonglong,
-                limit as c_ulonglong
-            );
         }
-    }
-    let mut hdr = [0u8; macho::kHeaderSize as usize];
-    if limit < u64::from(macho::kHeaderSize)
-        || unsafe { libc::pread(fd, hdr.as_mut_ptr().cast(), hdr.len(), base as libc::off_t) } != hdr.len() as isize
-    {
-        return None;
+        if !found {
+            return None;
+        }
+        ilog!(kLoad, "fat %s: slice at %#llx+%#llx", guest_path.as_ptr(), base as c_ulonglong, limit as c_ulonglong);
+        file.read_exact_at(&mut hdr, base).ok()?;
     }
     let header = macho::parse_header(&hdr);
     if header.magic != macho::kMagic64 || header.cputype != macho::kCpuTypeArm64 || header.filetype != filetype {
@@ -1960,18 +1961,17 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     if fd < 0 {
         return darwin::err(errno());
     }
+    // SAFETY: open returned a fresh descriptor. Keep it alive through all mappings.
+    let file = unsafe { File::from_raw_fd(fd) };
     // SAFETY: plain fstat on open fd.
     let st = unsafe {
         let mut st: libc::stat = core::mem::zeroed();
         if libc::fstat(fd, &mut st) != 0 {
-            let err = darwin::err(errno());
-            libc::close(fd);
-            return err;
+            return darwin::err(errno());
         }
         st
     };
-    let Some((base, limit, header)) = macho_header(fd, guest_path, filetype, st.st_size.max(0) as u64) else {
-        unsafe { libc::close(fd) };
+    let Some((base, limit, header)) = macho_header(&file, guest_path, filetype, st.st_size.max(0) as u64) else {
         return 8; // ENOEXEC
     };
     // The header states the command table's size; it has to be in the slice, and the
@@ -1979,17 +1979,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let ncmds = header.ncmds;
     let sizeofcmds = header.sizeofcmds;
     let mut cmds = vec![0u8; sizeofcmds as usize];
-    // SAFETY: reads sizeofcmds bytes into cmds.
-    let rn = unsafe {
-        libc::pread(
-            fd,
-            cmds.as_mut_ptr().cast(),
-            sizeofcmds as usize,
-            (base + u64::from(macho::kHeaderSize)) as libc::off_t,
-        )
-    };
-    if rn != sizeofcmds as isize {
-        unsafe { libc::close(fd) };
+    if file.read_exact_at(&mut cmds, base + u64::from(macho::kHeaderSize)).is_err() {
         return 8;
     }
     if let Some(cryptid) = find_fairplay_cryptid(&cmds, ncmds, sizeofcmds) {
@@ -1998,7 +1988,6 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             guest_path.as_ptr(),
             cryptid as libc::c_uint
         );
-        unsafe { libc::close(fd) };
         return 8; // ENOEXEC
     }
     let mut mh: u64 = 0;
@@ -2016,14 +2005,12 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             let mut cmd = 0u32;
             let size = macho::command_at(&cmds, sizeofcmds, off, &mut cmd);
             if size == 0 {
-                unsafe { libc::close(fd) };
                 return 8;
             }
             if cmd == 0x19 {
                 // LC_SEGMENT_64
                 if size < 72 {
                     // sizeof(segment_command_64)
-                    unsafe { libc::close(fd) };
                     return 8;
                 }
                 let c = &cmds[off as usize..];
@@ -2037,7 +2024,6 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         let aligned_total = vm::round_up(total);
         slide = vm::allocate(aligned_total + vm::kPage, 0x104000000, vm::kPage);
         if slide == 0 {
-            unsafe { libc::close(fd) };
             return 12;
         }
         dyld_tramp = slide + aligned_total;
@@ -2048,7 +2034,6 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         let mut cmd = 0u32;
         let size = macho::command_at(&cmds, sizeofcmds, off, &mut cmd);
         if size == 0 {
-            unsafe { libc::close(fd) };
             return 8;
         }
         let c = &cmds[off as usize..(off + size) as usize];
@@ -2072,7 +2057,6 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             // LC_SEGMENT_64
             if size < 72 {
                 // sizeof(segment_command_64)
-                unsafe { libc::close(fd) };
                 return 8;
             }
             let mut name = [0u8; 17];
@@ -2084,13 +2068,11 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             let initprot = rd_u32(&c[60..]);
             if vmsize != 0 && vmaddr >= vm::kGuestLo {
                 if !vm::range_in_guest(vmaddr, vmsize) {
-                    unsafe { libc::close(fd) };
                     return 8;
                 }
                 let mut mapped: u64 = 0;
                 if filesize != 0 {
                     if fileoff > limit || filesize > limit - fileoff || filesize > vmsize {
-                        unsafe { libc::close(fd) };
                         return 8;
                     }
                     mapped = (filesize.wrapping_add(host_page - 1)) & !(host_page - 1);
@@ -2107,9 +2089,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         )
                     };
                     if r == libc::MAP_FAILED {
-                        let err = darwin::err(errno());
-                        unsafe { libc::close(fd) };
-                        return err;
+                        return darwin::err(errno());
                     }
                     if mapped > filesize {
                         // SAFETY: tail of the final host page mapped writable above.
@@ -2198,9 +2178,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         )
                     };
                     if r == libc::MAP_FAILED {
-                        let err = darwin::err(errno());
-                        unsafe { libc::close(fd) };
-                        return err;
+                        return darwin::err(errno());
                     }
                 }
                 vm::mark(vmaddr, vmsize, true);
@@ -2216,8 +2194,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         }
         off += size;
     }
-    // SAFETY: closes fd owned by this function.
-    unsafe { libc::close(fd) };
+    drop(file);
     if !exec_ranges.is_empty() {
         let min_bytes = pacga::STUB_BYTES.max(crate::lse_stub::MAX_STUB_BYTES);
         let _guard = PacgaLockGuard::lock();
@@ -2454,6 +2431,61 @@ pub fn build_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_tables_and_mappings_must_fit_the_file() {
+        let mut hdr = [0; kCacheHeaderSize];
+        hdr[0x10..0x14].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+        hdr[0x14..0x18].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(cache_mapping_table(&hdr, 0x1_0000_0030), Some((0xffff_fff0, 2)));
+        assert_eq!(cache_mapping_table(&hdr, 0x1_0000_002f), None);
+        assert_eq!(cache_mapping_table(&hdr, 64), None);
+        hdr[0x14..0x18].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(cache_mapping_table(&hdr, 0x1_0000_0030), None);
+        let mut m = CacheMapping {
+            addr: vm::kSharedRegionBase,
+            size: vm::kPage,
+            file_off: vm::kPage,
+            max_prot: 5,
+            init_prot: 5,
+        };
+        assert!(m.valid(2 * vm::kPage));
+        assert!(!m.valid(2 * vm::kPage - 1));
+        m.file_off = u64::MAX - vm::kPage + 1;
+        assert!(!m.valid(u64::MAX));
+    }
+
+    #[test]
+    fn fat64_bounds_each_record_and_rejects_short_reads() {
+        // SAFETY: a private, initially empty file for this fixture.
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"fat64".as_ptr(), 1) as c_int };
+        assert!(fd >= 0);
+        // SAFETY: this is the sole owner of fd.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mut fat = [0u8; 104];
+        fat[..4].copy_from_slice(&0xcafebabfu32.to_be_bytes());
+        fat[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        fat[8..12].copy_from_slice(&macho::kCpuTypeArm64.to_be_bytes());
+        fat[16..24].copy_from_slice(&(u64::MAX - 7).to_be_bytes());
+        fat[24..32].copy_from_slice(&32u64.to_be_bytes());
+        fat[40..44].copy_from_slice(&macho::kCpuTypeArm64.to_be_bytes());
+        fat[44..48].copy_from_slice(&2u32.to_be_bytes());
+        fat[48..56].copy_from_slice(&72u64.to_be_bytes());
+        fat[56..64].copy_from_slice(&32u64.to_be_bytes());
+        fat[72..76].copy_from_slice(&macho::kMagic64.to_le_bytes());
+        fat[76..80].copy_from_slice(&macho::kCpuTypeArm64.to_le_bytes());
+        fat[84..88].copy_from_slice(&2u32.to_le_bytes());
+        file.write_all_at(&fat, 0).unwrap();
+        let header = |len| macho_header(&file, c"/app", 2, len);
+        assert_eq!(header(104).map(|(base, limit, _)| (base, limit)), Some((72, 32)));
+        assert!(header(103).is_none());
+        file.set_len(103).unwrap();
+        assert!(header(104).is_none(), "short selected slice");
+        file.set_len(50).unwrap();
+        assert!(header(104).is_none(), "short second record");
+        file.set_len(8).unwrap();
+        assert!(header(104).is_none(), "short file header");
+    }
 
     #[test]
     fn detects_fairplay_encrypted_macho_load_commands() {
