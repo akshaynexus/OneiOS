@@ -1372,6 +1372,18 @@ pub fn thread_get_state_port(port: u32, flavor: u32, out: *mut u32, count: &mut 
     if th.is_null() {
         return 4;
     }
+    if flavor == 15 {
+        // ARM_DEBUG_STATE64. There are four arrays of 16 u64 registers and MDSCR_EL1.
+        // Guest breakpoints, watchpoints and single-step have never been enabled.
+        const WORDS: u32 = 130;
+        if *count < WORDS {
+            return 4;
+        }
+        // SAFETY: the caller supplies *count writable words.
+        unsafe { core::ptr::write_bytes(out, 0, WORDS as usize) };
+        *count = WORDS;
+        return 0;
+    }
     const kWords: u32 = 68; // ARM_THREAD_STATE64_COUNT
     let head: u32 = if flavor == 1 { 2 } else { 0 };
     if (flavor != 6 && flavor != 1) || *count < head + kWords {
@@ -3260,6 +3272,38 @@ mod tests {
             )
         };
         assert_eq!(probe(port.name), trap::Sys::ok(0));
+        for count in [129u32, 130, 512] {
+            let args = [15, count];
+            let rq = crate::mig::Request {
+                id: crate::gen::MIG_thread_get_state_to_user,
+                remote: port.name,
+                data: args.as_ptr().cast(),
+                data_size: 8,
+                ..Default::default()
+            };
+            let mut reply = [u32::MAX; 141];
+            let mut n = 0;
+            let mut ctx = trap::Ctx { th: raw, uc: null_mut() };
+            assert_eq!(
+                crate::mig::serve(
+                    &mut ctx,
+                    crate::mig::Kobj::kThread,
+                    &rq,
+                    reply.as_mut_ptr().cast(),
+                    core::mem::size_of_val(&reply) as u32,
+                    &mut n,
+                    &mut 0
+                ),
+                0
+            );
+            if count < 130 {
+                assert_eq!((n, reply[8]), (36, 4));
+            } else {
+                assert_eq!((n, reply[8], reply[9]), (560, 0, 130));
+                assert_eq!(reply[10..140], [0; 130]);
+            }
+            assert_eq!(reply[140], u32::MAX);
+        }
         assert_eq!(probe(crate::ipc::port_allocate(1)), trap::Sys::fail(d::ESRCH_));
         assert_eq!(thread_suspend_port(port.name), 0);
         assert_eq!(thread_suspend_port(port.name), 0);

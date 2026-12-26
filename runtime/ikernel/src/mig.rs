@@ -1128,10 +1128,9 @@ pub fn serve(
             // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
             let flavor: u32 = arg(rq, 0);
             let mut count: u32 = arg(rq, 4);
-            let mut reply = [0u32; 1 + 70];
-            if count > 70 {
-                count = 70;
-            }
+            const STATE_WORDS: usize = 130; // ARM_DEBUG_STATE64_COUNT
+            let mut reply = [0u32; 1 + STATE_WORDS];
+            count = count.min(STATE_WORDS as u32);
             let kr = thread_get_state_port(rq.remote, flavor, reply[1..].as_mut_ptr(), &mut count);
             reply[0] = count;
             *n = if kr != 0 {
