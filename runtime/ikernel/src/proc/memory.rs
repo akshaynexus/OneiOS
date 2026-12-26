@@ -296,6 +296,179 @@ pub(crate) fn control(cmd: u32, pid: i32, flags: u32, addr: u64, len: u64) -> Sy
     Sys::ok(0)
 }
 
+static SESSION_START: AtomicI64 = AtomicI64::new(0);
+
+pub(super) fn begin_session() {
+    SESSION_START.store(steady_now_ns(), Ordering::Release);
+}
+
+#[derive(Clone, Copy)]
+struct Reap {
+    key: u64,
+    at: i64,
+    pinned: bool,
+}
+
+#[derive(Default)]
+struct IdleHistory(Vec<Reap>);
+
+impl IdleHistory {
+    fn allow(&mut self, key: u64, since: i64) -> bool {
+        let Some(record) = self.0.iter_mut().find(|r| r.key == key) else { return true };
+        // A sibling that went idle before delivery is not a restart.
+        if since > record.at && since - record.at < 300 * SECOND {
+            record.pinned = true
+        }
+        !record.pinned
+    }
+    fn record(&mut self, key: u64, now: i64) {
+        let record = Reap { key, at: now, pinned: false };
+        if let Some(old) = self.0.iter_mut().find(|r| r.key == key) {
+            *old = record
+        } else if self.0.len() < kMaxProcs {
+            self.0.push(record)
+        } else if let Some(old) = self.0.iter_mut().min_by_key(|r| (r.pinned, r.at)) {
+            *old = record
+        }
+    }
+}
+
+fn idle_since(path: &[u8], dirty: Dirty, s: Status, now: i64) -> Option<i64> {
+    if s.effective != 0
+        || s.assertion > 0
+        || s.elevated
+        || s.relaunch > 1
+        || dirty.flags & LAUNCHING != 0
+        || dirty.dirty()
+    {
+        return None;
+    }
+    if !dirty.clean_idle() || dirty.clean_at <= 0 {
+        return None;
+    }
+    let since = dirty.clean_at.max(s.idle_since);
+    let age = if dirty.flags & (DEFER | DEFER_ALWAYS) != 0 { 240 } else { 120 };
+    if now.saturating_sub(since) < age * SECOND || protected_daemon(path) {
+        return None;
+    }
+    let allowed = if find(path, b".appex/").is_some() {
+        // The restrictive tier admits restartable widgets, posters and complications only.
+        pressure_tier_for(path, false, false, true) == Some(0)
+    } else {
+        find(path, b".app/").is_none() && (path.starts_with(b"/usr/libexec/") || path.starts_with(b"/System/Library/"))
+    };
+    allowed.then_some(since)
+}
+
+#[derive(PartialEq, Eq)]
+struct Candidate {
+    pid: i32,
+    host: libc::pid_t,
+    key: u64,
+    since: i64,
+}
+
+impl Candidate {
+    fn idle(p: &Proc, now: i64) -> Option<Self> {
+        if p.pid <= 1 || p.kill_request.sender != 0 {
+            return None;
+        }
+        let path = cbuf(&p.path).to_bytes();
+        let since = idle_since(path, p.dirty, p.memstat, now)?;
+        Some(Self { pid: p.pid, host: p.host_pid, key: ShedHistory::key(path), since })
+    }
+}
+
+// Only launchd calls this, from the existing once-per-second memory pass.
+pub(super) fn reap_idle(now: i64) {
+    static HISTORY: std::sync::Mutex<IdleHistory> = std::sync::Mutex::new(IdleHistory(Vec::new()));
+    if now.saturating_sub(SESSION_START.load(Ordering::Acquire)) < 90 * SECOND {
+        return;
+    }
+    let mut candidates = Vec::with_capacity(kMaxProcs);
+    let t = table_ptr();
+    let mut live = 0;
+    // SAFETY: copy only scalar identities under the table lock.
+    unsafe {
+        let _hold = shm::Hold::new(&(*t).lock);
+        for p in &(*t).procs {
+            if !p.used || p.exited || p.host_pid <= 0 {
+                continue;
+            }
+            live += 1;
+            if let Some(c) = Candidate::idle(p, now) {
+                candidates.push(c)
+            }
+        }
+    }
+    if live <= 80 || candidates.is_empty() {
+        return;
+    }
+    candidates.sort_unstable_by_key(|c| (c.since, c.pid));
+    let mut history = HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut count = 0;
+    for c in candidates {
+        if !history.allow(c.key, c.since) {
+            continue;
+        }
+        if send_kill_if(c.pid, Some(c.host), KillRequest::jetsam(), |p| Candidate::idle(p, now).as_ref() == Some(&c))
+            .is_ok()
+        {
+            history.record(c.key, now);
+            count += 1;
+            if count == 2 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    #[test]
+    fn idle_exit_limits_age_path_assertion_and_relaunch() {
+        let mut dirty = Dirty { flags: TRACKED | IDLE_EXIT, clean_at: SECOND, ..Dirty::default() };
+        let mut s = Status::default();
+        let bin = b"/usr/libexec/example";
+        let now = 121 * SECOND;
+        assert_eq!(idle_since(bin, dirty, s, now), Some(SECOND));
+        assert_eq!(idle_since(bin, dirty, s, now - 1), None);
+        for path in [
+            b"/usr/libexec/runningboardd".as_slice(),
+            b"/System/Library/Foo.app/Foo",
+            b"/A/Share.appex/Share",
+            b"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider",
+        ] {
+            assert_eq!(idle_since(path, dirty, s, now), None);
+        }
+        assert_eq!(idle_since(b"/A/ClockWidget.appex/ClockWidget", dirty, s, now), Some(SECOND));
+        dirty.flags |= DEFER;
+        assert_eq!(idle_since(bin, dirty, s, now), None);
+        assert_eq!(idle_since(bin, dirty, s, 241 * SECOND), Some(SECOND));
+        dirty.flags &= !DEFER;
+        dirty.other = true;
+        assert_eq!(idle_since(bin, dirty, s, now), None);
+        dirty.other = false;
+        for status in [Status { assertion: 30, ..s }, Status { elevated: true, ..s }, Status { relaunch: 2, ..s }] {
+            assert_eq!(idle_since(bin, dirty, status, now), None)
+        }
+        s.idle_since = SECOND + 1;
+        assert_eq!(idle_since(bin, dirty, s, now), None)
+    }
+    #[test]
+    fn idle_exit_pins_respawns_but_allows_older_siblings() {
+        let mut h = IdleHistory::default();
+        h.record(1, 20 * SECOND);
+        assert!(h.allow(1, 10 * SECOND));
+        assert!(!h.allow(1, 21 * SECOND));
+        assert!(!h.allow(1, 400 * SECOND));
+        assert!(h.allow(2, 21 * SECOND));
+        h.record(2, 30 * SECOND);
+        assert!(h.allow(2, 330 * SECOND));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

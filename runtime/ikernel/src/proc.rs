@@ -1310,6 +1310,7 @@ pub fn shared_slot(name: &CStr, size: usize) -> *mut c_void {
 
 /// Sets up the process table with the first process (pid 1, task 0).
 pub fn init_first(pid: i32) {
+    memory::begin_session();
     let sapd = pid == 1 && std::env::var("ONEIOS_NATIVE_SAPD").as_deref() == Ok("1");
     NATIVE_SAPD.store(sapd, Ordering::Relaxed);
     APPLEID_COMPAT.store(
@@ -2542,6 +2543,9 @@ fn shed_under_pressure() {
             };
         }
     }
+    if identity::ios() {
+        memory::reap_idle(now)
+    }
     if pct >= 12 {
         return;
     }
@@ -2556,7 +2560,7 @@ fn shed_under_pressure() {
             let _h = shm::Hold::new(&(*t).lock);
             for k in 0..kMaxProcs {
                 let p = addr_of!((*t).procs[k]);
-                if !(*p).used || (*p).exited || (*p).host_pid <= 0 || (*p).pid == 1 {
+                if !(*p).used || (*p).exited || (*p).host_pid <= 0 || (*p).pid == 1 || (*p).kill_request.sender != 0 {
                     continue;
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
