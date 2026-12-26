@@ -110,7 +110,9 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let has_nac = out.join("payload/sapd-home/fp-engines/AOSKit_x86_64").is_file()
         || out.join("payload/sapd-home/fp-engines/AOSKit_x86_64.zlib").is_file()
         || out.join("payload/sapd-home/fp-engines/AppleAccount_26A434").is_file();
-    if has_sapd && has_anisette {
+    if !has_sapd && !has_anisette {
+        logi!("ikernel: sapd: {}: the app installer mounted read-only (no account service)", reply.trim());
+    } else if has_sapd && has_anisette {
         logi!(
             "ikernel: sapd: {}: org.oneios.sapd ({}), com.oneios.anisetted (127.0.0.1:6969) and compat shims mounted read-only",
             reply.trim(),

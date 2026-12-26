@@ -2,8 +2,8 @@
 //! The image set, the live launchd cache and its original backup are inputs only.
 use super::{
     kit, nac_fetch, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256, AOSKIT_ZLIB_REL,
-    APPLEID_ADDON_PATH, APPLEID_DYLIB, APPLE_ACCOUNT_REL, FAIRPLAY_ADDON_PATH, FAIRPLAY_DYLIB, LOCATION_ADDON_PATH,
-    LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON,
+    APPLEID_ADDON_PATH, APPLEID_DYLIB, APPLE_ACCOUNT_REL, FAIRPLAY_ADDON_PATH, FAIRPLAY_DYLIB, IPA_ADDON_PATH,
+    LOCATION_ADDON_PATH, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON,
 };
 use anyhow::{ensure, Context, Result};
 use oneios_common::{json, sha256_hex};
@@ -26,6 +26,15 @@ const OVERLAY: &str = "overlay/userland/sapd";
 const CACHE: &str = "System/Library/xpc/launchd.plist";
 const TRUST: &str = "overlay/userland/owner-trust.json";
 const BIN_LIMIT: u64 = 16 << 20;
+
+// The app installer (userland/store/appwatch.conf) is a service of its own in the image add-on: marker, configuration
+// and binary. It needs none of the account services, so it also starts when those are off.
+const INSTALLER_LABEL: &str = "org.oneios.ipa";
+const INSTALLER_JOB: &str = "/System/Library/LaunchDaemons/org.oneios.ipa.plist";
+const INSTALLER_MARKER: &str = "oneios/enabled/appwatch";
+const INSTALLER_CONF: &str = "oneios/services.d/appwatch.conf";
+const INSTALLER_REL: &str = "oneios-ipa";
+const INSTALLER_GUEST: &str = "/private/var/oneios/native-sapd/oneios-ipa";
 
 // The on-device Anisette/ADI provider (Stream A), staged beside sapd-ios and started on 127.0.0.1:6969.
 const ANISETTE_DAEMON: &str = kit::ANISETTE_DAEMON;
@@ -155,6 +164,98 @@ fn session_cache(root: &Path, include_sapd: bool, include_anisette: bool) -> Res
     Ok(Some(plist::dumps_binary(&cache).map_err(anyhow::Error::msg)?))
 }
 
+struct Installer {
+    args: Vec<String>,
+    data: Vec<u8>,
+}
+
+impl Installer {
+    /// Take the installer's members out of the add-on's, so that they never count as an account service.
+    fn take(files: &mut BTreeMap<String, Vec<u8>>) -> Result<Option<Installer>> {
+        let (marker, conf, data) =
+            (files.remove(INSTALLER_MARKER), files.remove(INSTALLER_CONF), files.remove(IPA_ADDON_PATH));
+        let (Some(_), Some(data)) = (marker, data) else { return Ok(None) };
+        let conf = conf.context("missing appwatch.conf")?;
+        let text = std::str::from_utf8(&conf).context("appwatch.conf is not text")?;
+        let mut args: Vec<String> =
+            text.lines().filter_map(|line| line.trim().strip_prefix("arg=")).map(str::to_owned).collect();
+        ensure!(args.first().is_some_and(|p| p.ends_with("/oneios-ipa")) && args.len() <= 16, "unusable appwatch.conf");
+        args[0] = INSTALLER_GUEST.into();
+        Ok(Some(Installer { args, data }))
+    }
+
+    /// Check the binary against the image's own list, like every other member of the add-on.
+    fn verify(&self, image: &Path) -> Result<()> {
+        let trust = read(&image.join(TRUST), 8 << 20)?;
+        listed(&json::load(image.join("manifest.json"))?, TRUST, &trust)?;
+        let trust = json::parse(std::str::from_utf8(&trust)?).map_err(anyhow::Error::msg)?;
+        verify_binary(INSTALLER_REL, &self.data, Some(&trust))
+    }
+
+    /// The launchd cache with the installer's job added, or None when the owner disabled the job or it is there already.
+    fn add_job(&self, root: &Path, cache: &[u8]) -> Result<Option<Vec<u8>>> {
+        let disabled = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
+        if disabled.try_exists()? && document(&disabled)?.get(INSTALLER_LABEL).is_some_and(P::truthy) {
+            return Ok(None);
+        }
+        let mut cache = plist::loads(cache).map_err(anyhow::Error::msg)?;
+        let jobs = cache.get_mut("LaunchDaemons").filter(|p| p.is_dict()).context("missing LaunchDaemons")?;
+        if jobs.contains(INSTALLER_JOB)
+            || jobs.items().iter().any(|(_, job)| job.get("Label").and_then(P::as_str) == Some(INSTALLER_LABEL))
+        {
+            return Ok(None);
+        }
+        // Root: it talks to installd and writes under /private/var/oneios.
+        let mut job = P::dict();
+        job.set("Label", P::Str(INSTALLER_LABEL.into()));
+        job.set("ProgramArguments", P::Array(self.args.iter().map(|a| P::Str(a.clone())).collect()));
+        job.set("ProcessType", P::Str("Background".into()));
+        job.set("RunAtLoad", P::Bool(true));
+        job.set("KeepAlive", P::Bool(true));
+        job.set("ThrottleInterval", P::Int(5));
+        // launchd's umask here is 077, which hides what the installer extracts from the non-root installd ("Could not
+        // find icon resources"). 18 is 022: property lists have no octal.
+        job.set("Umask", P::Int(18));
+        job.set("StandardErrorPath", P::Str("/private/var/tmp/oneios-ipa.log".into()));
+        jobs.set(INSTALLER_JOB, job);
+        Ok(Some(plist::dumps_binary(&cache).map_err(anyhow::Error::msg)?))
+    }
+}
+
+/// No account service is enabled: start the installer alone, or nothing.
+fn prepare_installer_only(
+    image: &Path,
+    root: &Path,
+    out: &Path,
+    installer: Option<&Installer>,
+) -> Result<&'static str> {
+    let Some(installer) = installer else { return Ok("off (no enabled service)") };
+    let version = document(&root.join("System/Library/CoreServices/SystemVersion.plist"))?;
+    if version.get("ProductName").and_then(P::as_str) != Some("iPhone OS") {
+        return Ok("off (unsupported root or existing job policy)");
+    }
+    installer.verify(image)?;
+    let Some(cache) = installer.add_job(root, &read(&root.join(CACHE), 32 << 20)?)? else {
+        return Ok("off (unsupported root or existing job policy)");
+    };
+    // A session with the account services may have left its members in the scratch payload.
+    let members = [SAPD_DAEMON, MESCAL_DYLIB].into_iter().chain(OPTIONAL_COMPAT.map(|(rel, _)| rel));
+    for rel in members.chain(OPTIONAL_NAC_ASSETS) {
+        remove_stale(out, rel)?;
+    }
+    install(out, &format!("payload/{INSTALLER_REL}"), &installer.data, 0o755)?;
+    install(out, "launchd.plist", &cache, 0o644)?;
+    Ok("ready (installer only)")
+}
+
+fn remove_stale(out: &Path, rel: &str) -> Result<()> {
+    let stale = out.join(format!("payload/{rel}"));
+    if stale.try_exists()? {
+        fs::remove_file(stale)?;
+    }
+    Ok(())
+}
+
 fn listed(manifest: &json::Value, path: &str, data: &[u8]) -> Result<()> {
     let entry = manifest
         .get("files")
@@ -186,7 +287,7 @@ fn read_under(base: &Path, rel: &str, limit: u64) -> Result<Vec<u8>> {
 }
 
 fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<()> {
-    let kind: u32 = if rel == SAPD_DAEMON || rel == ANISETTE_DAEMON { 2 } else { 6 };
+    let kind: u32 = if matches!(rel, SAPD_DAEMON | ANISETTE_DAEMON | INSTALLER_REL) { 2 } else { 6 };
     let slices = macho::describe(data).map_err(anyhow::Error::msg)?;
     ensure!(data.get(12..16) == Some(&kind.to_le_bytes()) && slices.len() == 1, "wrong Mach-O type for {rel}");
     let slice = &slices[0];
@@ -325,7 +426,8 @@ fn prepare_with_runtime(
         let blob = read(&addon_path, addon::ADDON_MAX as u64)?;
         for (name, _, data) in addon::read_selected(&blob, |name, size| {
             let limit = match name {
-                CONF | MARKER => 4096,
+                CONF | MARKER | INSTALLER_CONF | INSTALLER_MARKER => 4096,
+                IPA_ADDON_PATH => BIN_LIMIT,
                 _ if optional_compat_rel(name).is_some() => BIN_LIMIT,
                 _ if is_optional_nac_addon_entry(name) => BIN_LIMIT,
                 _ => match name.strip_prefix("oneios/sapd/").and_then(|key| wanted.get(key)) {
@@ -339,6 +441,7 @@ fn prepare_with_runtime(
             files.insert(name, data);
         }
     }
+    let installer = Installer::take(&mut files)?;
     // Runtime GPU add-ons also carry addons/ compatibility libraries and the daemon.
     // Only the SAPD service tree or its policy files give the image precedence over native sources.
     let sidecar = files.keys().any(|name| matches!(name.as_str(), CONF | MARKER) || name.starts_with("oneios/sapd/"));
@@ -349,7 +452,7 @@ fn prepare_with_runtime(
     let sidecar_disabled = sidecar && !files.contains_key(MARKER);
     let overlay_disabled = !sidecar && !overlay_enabled && overlay.join(CONF).try_exists()?;
     if sidecar_disabled || overlay_disabled {
-        return Ok("off (no enabled service)");
+        return prepare_installer_only(image, root, out, installer.as_ref());
     }
     let kit_ready = kit_dir.is_some_and(|dir| dir.join(SAPD_DAEMON).is_file());
     let sidecar_has_anisette = sidecar
@@ -474,11 +577,21 @@ fn prepare_with_runtime(
     let has_sapd = payload.contains_key(SAPD_DAEMON);
     let has_anisette = payload.contains_key(ANISETTE_DAEMON);
     if !has_sapd && !has_anisette {
-        return Ok("off (no enabled service)");
+        return prepare_installer_only(image, root, out, installer.as_ref());
     }
-    let Some(cache) = session_cache(root, has_sapd, has_anisette)? else {
+    let Some(mut cache) = session_cache(root, has_sapd, has_anisette)? else {
         return Ok("off (unsupported root or existing job policy)");
     };
+    match &installer {
+        Some(installer) => {
+            installer.verify(image)?;
+            if let Some(with_job) = installer.add_job(root, &cache)? {
+                cache = with_job;
+                payload.insert(INSTALLER_REL.to_owned(), installer.data.clone());
+            }
+        }
+        None => remove_stale(out, INSTALLER_REL)?,
+    }
     // The caller mounts only after a successful ready response. Never activate a previous session on error. Remove any
     // optional shim or stale daemon left from a previous session that no longer stages it.
     if !has_sapd {
@@ -506,8 +619,12 @@ fn prepare_with_runtime(
         }
     }
     for (rel, data) in payload {
-        let mode =
-            if rel == SAPD_DAEMON || rel == MESCAL_DYLIB || optional_is_executable(&rel) { 0o755 } else { 0o644 };
+        let mode = if rel == SAPD_DAEMON || rel == MESCAL_DYLIB || rel == INSTALLER_REL || optional_is_executable(&rel)
+        {
+            0o755
+        } else {
+            0o644
+        };
         install(out, &format!("payload/{rel}"), &data, mode)?;
     }
     install(out, "launchd.plist", &cache, 0o644)?;
@@ -835,6 +952,33 @@ mod tests {
         fs::write(dir.join(TRUST), b"{}").unwrap();
         assert!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap_err().to_string().contains("digest mismatch"));
         assert!(!out.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_installer_starts_alone_when_the_account_services_are_off() {
+        let (dir, mut files) = fixture("installer-only");
+        let ipa = files.iter().find(|(n, ..)| n.ends_with(SAPD_DAEMON)).unwrap().2.clone();
+        files.retain(|(n, ..)| n != MARKER);
+        files.push((INSTALLER_MARKER.into(), 0o644, Vec::new()));
+        files.push((INSTALLER_CONF.into(), 0o644, crate::APPWATCH_SERVICE_CONF.to_vec()));
+        files.push((IPA_ADDON_PATH.into(), 0o755, ipa.clone()));
+        fs::write(dir.join("kernel.kc.gpuaddon"), addon::pack(&files).unwrap()).unwrap();
+        let out = dir.join("out");
+        // What a session with the account services left behind must not be mounted.
+        fs::create_dir_all(out.join("payload")).unwrap();
+        fs::write(out.join("payload").join(SAPD_DAEMON), b"old").unwrap();
+        assert_eq!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap(), "ready (installer only)");
+        assert_eq!(fs::read(out.join("payload/oneios-ipa")).unwrap(), ipa);
+        assert!(!out.join("payload").join(SAPD_DAEMON).exists());
+        let cache = document(&out.join("launchd.plist")).unwrap();
+        let jobs = cache.get("LaunchDaemons").unwrap();
+        assert!(jobs.contains("stock") && !jobs.contains(JOB) && !jobs.contains(ANISETTE_JOB));
+        let job = jobs.get(INSTALLER_JOB).unwrap();
+        assert!(matches!(job.get("Umask"), Some(P::Int(18))));
+        // A binary the image does not list never starts.
+        fs::write(dir.join(TRUST), r#"{"cdhashes":[]}"#).unwrap();
+        assert!(prepare(&dir, &dir, &out, None, &[ASSET]).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
