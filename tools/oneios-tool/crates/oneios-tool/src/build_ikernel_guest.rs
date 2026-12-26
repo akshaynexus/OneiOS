@@ -70,7 +70,8 @@ fn is_mac_guest_part(part: GuestPart) -> bool {
     matches!(part, GuestPart::AudioMac | GuestPart::DnsMac | GuestPart::MacInput)
 }
 
-const SHADER_TESTS: [&str; 6] = ["metaltri", "metalsurf", "metalblur", "metalfetch", "metalroute", "metalxr"];
+const SHADER_TESTS: [&str; 7] =
+    ["metaltri", "metalsurf", "metalblur", "metalfetch", "metalroute", "metalxr", "metalphoto"];
 
 const INSTALLER_HEADERS: [&str; 7] = [
     "guest/installer/adhoc_sign.h",
@@ -167,9 +168,9 @@ fn frameworks(names: impl IntoIterator<Item = &'static str>) -> Vec<String> {
 fn runtime_shader_test(src: &Path, cache: &Path, name: &str) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let size = if name == "metalblur" { "lib_size" } else { "size" };
-    let bytes = if name == "metalroute" { "bytes" } else { "lib" };
+    let bytes = if matches!(name, "metalroute" | "metalphoto") { "bytes" } else { "lib" };
     let data = format!("dispatch_data_create({bytes}, {size}, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT)");
-    let (input, argument) = if matches!(name, "metaltri" | "metalroute" | "metalxr") {
+    let (input, argument) = if matches!(name, "metaltri" | "metalroute" | "metalxr" | "metalphoto") {
         (replace_once(&raw, &format!("dispatch_data_t data = {data};"), "", name)?, "data")
     } else {
         (raw, data.as_str())
@@ -5439,7 +5440,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             ["-framework", "CoreGraphics", "-framework", "ImageIO", "-framework", "IOSurface"]
         );
         assert_eq!(test_extra_flags("metalrecord", None).unwrap(), frameworks(["Metal", "IOSurface", "CoreVideo"]));
-        for test in ["metaltri", "metalroute", "metalxr"] {
+        for test in SHADER_TESTS {
             assert!(test_extra_flags(test, None).is_none());
         }
         let with_lib = test_extra_flags("metaltri", Some(Path::new("/cache/metaltri.metallib"))).unwrap();

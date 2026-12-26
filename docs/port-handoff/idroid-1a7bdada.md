@@ -28,7 +28,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`e38174f2`](https://github.com/tiann/iDroid/commit/e38174f2f9987723624b4d14a5144af4dc8edbd3) | skip restricted proc route lookups for Android app UIDs | Already in `bsd_net.rs` for restricted Android UIDs. Rooted routing remains available. |
 | [`3c256c52`](https://github.com/tiann/iDroid/commit/3c256c522a05ba0964ab9d169e4221fc65073aa5) | identify the APK source revision in shared reports | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`91c57908`](https://github.com/tiann/iDroid/commit/91c57908681a5d8a303bba949eb407abe33e6f06) | distinguish GPU preference and cached driver in diagnostic exports | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
-| [`24a1b5a5`](https://github.com/tiann/iDroid/commit/24a1b5a59e0db5b6c3b99bdb7d476086631e316c) | convert padded 10-bit photo planes in compute argument buffers | Already in the old GPU manifest. |
+| [`24a1b5a5`](https://github.com/tiann/iDroid/commit/24a1b5a59e0db5b6c3b99bdb7d476086631e316c) | convert padded 10-bit photo planes in compute argument buffers | The old GPU manifest included the conversion. The guest test now links Metal and IOSurface with the shader payload. Linux builds use the source variant. |
 | [`b39c8ec7`](https://github.com/tiann/iDroid/commit/b39c8ec716758af8b3411661f9b7532823b4cc27) | render Weather’s moon with single-level BGR10 XR sRGB images | Already in the old GPU manifest. |
 
 ## Changes after the old pin
