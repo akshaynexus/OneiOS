@@ -8,14 +8,17 @@
 //! Text uses the phone library's native keyboard link without passing it in process arguments.
 
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_OUTPUT: u64 = 1024 * 1024;
 const MAX_TEXT: usize = 128;
 
 /// The server's state: the tool binary override (tests, `ONEIOS_TOOL`) and the pinned adb serial.
@@ -362,39 +365,107 @@ fn fmt(v: f64) -> String {
     v.to_string()
 }
 
-/// Run a child to completion within the call timeout, collecting its output.
-fn run_child(cmd: &mut Command) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("spawning: {e}"))?;
-    let pid = child.id() as libc::pid_t;
-    let mut out = child.stdout.take().expect("piped stdout");
-    let mut err = child.stderr.take().expect("piped stderr");
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let stdout = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            out.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let stderr = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            err.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let status = child.wait();
-        let o = stdout.join().unwrap_or_else(|_| Err(std::io::Error::other("stdout reader failed")));
-        let e = stderr.join().unwrap_or_else(|_| Err(std::io::Error::other("stderr reader failed")));
-        let _ = tx.send((status, o, e));
-    });
-    match rx.recv_timeout(CALL_TIMEOUT) {
-        Ok((status, o, e)) => Ok((
-            status.map_err(|e| format!("wait: {e}"))?,
-            o.map_err(|e| format!("reading stdout: {e}"))?,
-            e.map_err(|e| format!("reading stderr: {e}"))?,
-        )),
-        Err(_) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            Err("the phone command timed out (120 s) and was killed".to_string())
+// Observe the exit without reaping. The caller owns the only Child and reserves
+// the process group leader's PID until the timeout can no longer fire.
+fn wait_for_exit(pid: libc::pid_t) -> io::Result<()> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    loop {
+        // SAFETY: waitid writes to a valid siginfo_t. Only its return code is used.
+        let rc =
+            unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
         }
     }
+}
+
+// A writer can outlive the command, even outside its process group. Block in
+// the kernel for each read with the remaining budget, never probe periodically.
+struct TimedPipe<R> {
+    pipe: R,
+    deadline: Instant,
+}
+
+impl<R: Read + AsRawFd> Read for TimedPipe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let millis = (remaining.as_millis() + 1).min(i32::MAX as u128) as i32;
+        let mut fd = libc::pollfd { fd: self.pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: fd borrows the pipe for this call. We own its only read end,
+        // so no other reader can consume the data before the following read.
+        match unsafe { libc::poll(&mut fd, 1, millis) } {
+            -1 => Err(io::Error::last_os_error()),
+            0 => Err(io::ErrorKind::TimedOut.into()),
+            _ => self.pipe.read(buf),
+        }
+    }
+}
+
+fn capture(pipe: impl Read + AsRawFd, deadline: Instant, name: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    TimedPipe { pipe, deadline }
+        .take(MAX_OUTPUT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading {name}: {e}"))?;
+    if bytes.len() as u64 > MAX_OUTPUT {
+        return Err(format!("phone command exceeded the {name} limit of {MAX_OUTPUT} bytes"));
+    }
+    Ok(bytes)
+}
+
+fn run_child(cmd: &mut Command) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    run_child_with_timeout(cmd, Stdio::null(), CALL_TIMEOUT)
+}
+
+fn run_child_with_timeout(
+    cmd: &mut Command,
+    stdin: Stdio,
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    cmd.process_group(0).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawning: {e}"))?;
+    cmd.stdin(Stdio::null());
+    let deadline = Instant::now() + timeout;
+    let pid = child.id() as libc::pid_t;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let output = std::thread::scope(|scope| {
+        let out = scope.spawn(move || capture(stdout, deadline, "stdout"));
+        let err = scope.spawn(move || capture(stderr, deadline, "stderr"));
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(wait_for_exit(pid));
+        });
+        let collect = || -> Result<_, String> {
+            let out = out.join().map_err(|_| "stdout reader failed")??;
+            let err = err.join().map_err(|_| "stderr reader failed")??;
+            Ok((out, err))
+        };
+        let result = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(())) => collect(),
+            // If another reaper owns the status, this PID is no longer ours to signal.
+            Ok(Err(error)) if error.raw_os_error() == Some(libc::ECHILD) => return Err(format!("wait: {error}")),
+            Ok(Err(error)) => Err(format!("waiting for exit: {error}")),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("the phone command timed out ({timeout:?})")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("phone command waiter failed".to_string()),
+        };
+        if result.is_err() {
+            // SAFETY: process_group(0) created this group. Its leader remains
+            // unreaped until after this scope, including while waiting for EOF.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+        result
+    });
+    let status = child.wait().map_err(|e| format!("wait: {e}"))?;
+    let (out, err) = output?;
+    Ok((status, out, err))
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -512,6 +583,65 @@ fn merge(a: Value, b: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_notification_preserves_the_child_for_its_owner() {
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 7"]).spawn().unwrap();
+        wait_for_exit(child.id() as libc::pid_t).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn timeout_stops_descendants_holding_output_after_the_leader_exits() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let (control, input) = UnixStream::pair().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        // The background reader keeps both output streams and fd 3 open.
+        cmd.args(["-c", "exec 3<&0; printf ready >&3; (read -r line <&3) & exit 0"]);
+        let err =
+            run_child_with_timeout(&mut cmd, OwnedFd::from(input).into(), Duration::from_millis(500)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        // EOF requires the grandchild to be gone.
+        let reply = capture(control, Instant::now() + Duration::from_secs(2), "control").unwrap();
+        assert_eq!(reply, b"ready");
+    }
+
+    #[test]
+    fn reader_deadline_does_not_depend_on_killing_the_writer() {
+        let (reader, _keep_open) = io::pipe().unwrap();
+        let err = capture(reader, Instant::now() + Duration::from_millis(100), "held pipe").unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn capture_rejects_excess_output() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || writer.write_all(&vec![b'x'; MAX_OUTPUT as usize + 1]).unwrap());
+            let err = capture(reader, Instant::now() + Duration::from_secs(5), "stdout").unwrap_err();
+            assert!(err.contains("stdout limit"), "{err}");
+        });
+    }
+
+    #[test]
+    fn closing_both_outputs_does_not_bypass_the_timeout() {
+        let (input, _keep_open) = io::pipe().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec 1>&- 2>&-; read -r line"]);
+        let err = run_child_with_timeout(&mut cmd, input.into(), Duration::from_millis(250)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn commands_get_eof_and_keep_output_and_exit_status_separate() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "if read -r line; then exit 1; fi; printf out; printf err >&2; exit 7"]);
+        let (status, out, err) = run_child(&mut cmd).unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(out, b"out");
+        assert_eq!(err, b"err");
+    }
 
     fn fake_tool(dir: &std::path::Path) -> PathBuf {
         let path = dir.join("oneios-tool");

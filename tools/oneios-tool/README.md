@@ -90,7 +90,8 @@ native keyboard link as `phone inject text`. Set `ONEIOS_TOOL` to override the e
 | `set_serial(serial)` | - | pins the adb serial (`--serial`) for every later call; `null` returns to the default selection |
 
 Every action tool takes `screenshot: true` to capture the screen right after the action and return the image
-with the result: one call is action plus visual confirmation. Spawned phone commands have a 120 s timeout.
+with the result. Each phone command has a 120 s deadline, including output collection. On timeout the
+server stops the command's process group. Each output stream has a 1 MiB limit. The PNG travels separately.
 Tests are synthetic (a stand-in `oneios-tool` script): `cargo test -p oneios-mcp`.
 
 Configure an MCP client to run `oneios-tool` with the argument `mcp`. Use the absolute executable path when

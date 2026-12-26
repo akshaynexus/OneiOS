@@ -3332,8 +3332,10 @@ with one thread and 0.59 s with four (the same tree); the stage's SHA-256 check 
 the Linux PC").
 
 `oneios-tool mcp` serves phone controls over stdio. It uses the phone library's native keyboard link for
-typing and the `oneios-tool phone` commands for other actions. Run `cargo test -p oneios-mcp` from
-`tools/oneios-tool` for the synthetic tests. See [the CLI README](../tools/oneios-tool/README.md) for setup.
+typing and the `oneios-tool phone` commands for other actions. Each phone command has a 120 s deadline
+for execution and output collection, with a 1 MiB limit each for stdout and stderr. On timeout the
+server stops the command's process group. Run `cargo test -p oneios-mcp` from `tools/oneios-tool`
+for the synthetic tests. See [the CLI README](../tools/oneios-tool/README.md) for setup.
 
 ## 11. Desktop GUI (`tools/oneios-gui`)
 
