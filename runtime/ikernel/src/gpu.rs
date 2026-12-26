@@ -18,6 +18,8 @@ use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::OnceLock;
 
 use crate::global::{cbuf, copy_cstr, Global};
 use crate::lock::{Hold, Lock};
@@ -526,6 +528,73 @@ static g_plain: Global<Vec<c_int>> = Global::new(Vec::new());
 // Includes connections being established and requests awaiting their reply.
 static g_plain_all: Global<Vec<c_int>> = Global::new(Vec::new());
 const PLAIN_PRIVATE_FD: c_int = 2000; // above spawn's CLOEXEC_DEFAULT sweep, like fileports
+
+// The registry survives a cameracaptured restart. Track the process that answered
+// kHello, even if its socket name has since been rebound by another process.
+static GPU_HOST_PEER: OnceLock<GpuHostPeer> = OnceLock::new();
+
+struct GpuHostPeer {
+    pid: libc::pid_t,
+    pidfd: Option<OwnedFd>,
+}
+
+impl GpuHostPeer {
+    fn from_socket(fd: c_int) -> Option<Self> {
+        let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the handshake socket is still open and the length describes peer.
+        let rc = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, core::ptr::from_mut(&mut peer).cast(), &mut len)
+        };
+        if rc != 0 || len as usize != size_of::<libc::ucred>() || peer.pid <= 0 {
+            return None;
+        }
+        Some(Self { pid: peer.pid, pidfd: Self::private_pidfd(peer.pid) })
+    }
+
+    fn private_pidfd(pid: libc::pid_t) -> Option<OwnedFd> {
+        // SAFETY: pidfd_open takes two scalars and returns a new CLOEXEC fd.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as c_int;
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: this is the sole owner of the successful pidfd_open result.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        if raw >= PLAIN_PRIVATE_FD {
+            return Some(fd);
+        }
+        // Guest spawn closes unnamed low descriptors. If the limit is too low
+        // for a private slot, drop the original and use the handshake PID.
+        // SAFETY: fd is live and F_DUPFD_CLOEXEC returns a distinct descriptor.
+        let high = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, PLAIN_PRIVATE_FD) };
+        (high >= 0).then(|| unsafe { OwnedFd::from_raw_fd(high) })
+    }
+
+    fn alive(&self) -> bool {
+        let Some(fd) = &self.pidfd else {
+            // SAFETY: signal zero only queries existence. EPERM still identifies a live peer.
+            return unsafe { libc::kill(self.pid, 0) } == 0 || errno() == libc::EPERM;
+        };
+        let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        loop {
+            // SAFETY: one live pidfd, no wait. Exit or an invalid fd makes the bridge unavailable.
+            let ready = unsafe { libc::poll(&mut p, 1, 0) };
+            if ready >= 0 || errno() != libc::EINTR {
+                return ready == 0;
+            }
+        }
+    }
+}
+
+/// Only the Reims socket backend depends on a separate process for Metal preview.
+pub(crate) fn camera_preview_available() -> bool {
+    host_empty() || GPU_HOST_PEER.get().is_some_and(GpuHostPeer::alive)
+}
+
+pub(crate) fn is_host_pidfd(fd: c_int) -> bool {
+    fd >= PLAIN_PRIVATE_FD
+        && GPU_HOST_PEER.get().and_then(|peer| peer.pidfd.as_ref()).is_some_and(|p| p.as_raw_fd() == fd)
+}
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host explicitly answered
 // kIOReturnUnsupported, >= 0 once opened. Atomic fast path avoids locking g_ram_lock per surface.
@@ -1444,6 +1513,12 @@ pub fn use_host(socket_path: &CStr) -> bool {
     let mut bytes = Vec::new();
     let ok =
         exchange(fd, &rq, core::ptr::null(), &mut rp, &mut bytes, None) && rp.result == 0 && adopt(socket_path, &bytes);
+    if ok {
+        if let Some(peer) = GpuHostPeer::from_socket(fd) {
+            // use_host runs once at startup, before the first guest fork.
+            let _ = GPU_HOST_PEER.set(peer);
+        }
+    }
     close_fd(fd);
     if ok {
         copy_cstr(&mut g!(g_host)[..], path);
@@ -2423,6 +2498,64 @@ pub fn surface_gone(id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_preview_tracks_the_handshake_peer_after_socket_close() {
+        use std::os::unix::net::UnixStream;
+
+        let (socket, server) = UnixStream::pair().unwrap();
+        let peer = GpuHostPeer::from_socket(socket.as_raw_fd()).unwrap();
+        assert_eq!(peer.pid, getpid());
+        drop((socket, server));
+        assert!(peer.alive());
+        assert!(GpuHostPeer::from_socket(-1).is_none());
+    }
+
+    #[test]
+    fn camera_preview_stops_matching_after_gpu_host_exit() {
+        use std::process::{Command, Stdio};
+
+        // The boot peer is immutable for the lifetime of the process.
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        assert!(camera_preview_available()); // Direct backends have no Reims socket.
+        crate::iokit::assert_camera_discovery(true);
+        copy_cstr(&mut g!(g_host)[..], b"@test-preview");
+        assert!(!camera_preview_available()); // No identifiable peer yet.
+        crate::iokit::assert_camera_discovery(false);
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let fallback = GpuHostPeer { pid, pidfd: None };
+        let peer = GpuHostPeer { pid, pidfd: GpuHostPeer::private_pidfd(pid) };
+        let private = peer.pidfd.as_ref().map(AsRawFd::as_raw_fd);
+        assert!(GPU_HOST_PEER.set(peer).is_ok());
+        if let Some(fd) = private {
+            assert!(fd >= PLAIN_PRIVATE_FD);
+            assert!(is_host_pidfd(fd));
+            use crate::gen::{B_close, B_dup, B_dup2, B_fcntl};
+            let mut ctx = crate::trap::Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+            for (sys, args) in [
+                (B_close, [fd as u64, 0, 0]),
+                (B_dup, [fd as u64, 0, 0]),
+                (B_dup2, [0, fd as u64, 0]),
+                (B_fcntl, [fd as u64, 0, 0]),
+            ] {
+                assert_eq!(crate::bsd::bsd(&mut ctx, sys, &args), crate::trap::Sys::fail(crate::darwin::EBADF_));
+            }
+            // SAFETY: the cached pidfd is still owned by GPU_HOST_PEER.
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+        }
+        assert!(!is_host_pidfd(-1));
+        assert!(camera_preview_available());
+        assert!(fallback.alive());
+        crate::iokit::assert_camera_discovery(true);
+        // wait closes the stdin pipe, releasing the child without a timing race.
+        assert!(child.wait().unwrap().success());
+        assert!(!camera_preview_available());
+        assert!(!fallback.alive());
+        crate::iokit::assert_camera_discovery(false);
+    }
 
     #[test]
     fn frame_thread_classification_and_wire_packet() {

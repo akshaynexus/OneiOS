@@ -3133,6 +3133,39 @@ fn plane_bit(plane: &[u8]) -> c_int {
     }
 }
 
+// The registry outlives the GPU handshake. Recheck the peer at every
+// discovery route, including power-plane paths and recursive iterators.
+fn registry_present(n: &Node) -> bool {
+    car_touch::present(n) && (n.cls != b"AppleCamera" || n.name != b"iDroidCamera" || gpu::camera_preview_available())
+}
+
+#[cfg(test)]
+pub(crate) fn assert_camera_discovery(available: bool) {
+    // Called only in the isolated GPU peer-lifetime test.
+    let saved = std::mem::take(building_nodes());
+    *building_nodes() = vec![
+        Node { planes: 1, parent: -1, children: vec![1, 2], ..Node::default() },
+        Node {
+            name: b"iDroidCamera".to_vec(),
+            cls: b"AppleCamera".to_vec(),
+            planes: 1,
+            parent: 0,
+            children: vec![3],
+            ..Node::default()
+        },
+        Node { name: b"OtherCamera".to_vec(), cls: b"AppleCamera".to_vec(), planes: 1, parent: 0, ..Node::default() },
+        Node { planes: 1, parent: 1, ..Node::default() },
+    ];
+    assert_eq!(matches(1, &Value::default()), available);
+    assert!(matches(2, &Value::default()));
+    assert_eq!(from_path(b"IOService:/iDroidCamera"), if available { 1 } else { -1 });
+    assert_eq!(from_path(b"IOPower:/iDroidCamera"), if available { 1 } else { -1 });
+    assert_eq!(from_path(b"IOService:/OtherCamera"), 2);
+    assert_eq!(registry_walk(g_nodes(), 0, 1, 1).contains(&3), available);
+    assert_eq!(registry_walk(g_nodes(), 3, 1, 2).contains(&1), available);
+    *building_nodes() = saved;
+}
+
 fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
     g_nodes()[i as usize]
         .children
@@ -3140,7 +3173,7 @@ fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
         .copied()
         .filter(|&c| {
             let n = &g_nodes()[c as usize];
-            n.planes & bit != 0 && car_touch::present(n)
+            n.planes & bit != 0 && registry_present(n)
         })
         .collect()
 }
@@ -3158,7 +3191,7 @@ fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<
             let parent = node.parent;
             if parent == start
                 || entries.contains(&parent)
-                || !nodes.get(parent as usize).is_some_and(|p| p.planes & bit != 0)
+                || !nodes.get(parent as usize).is_some_and(|p| p.planes & bit != 0 && registry_present(p))
             {
                 break;
             }
@@ -3174,7 +3207,7 @@ fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<
     while let Some(current) = queue.pop_front() {
         let Some(node) = nodes.get(current as usize) else { continue };
         for &index in &node.children {
-            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0 && car_touch::present(entry)) {
+            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0 && registry_present(entry)) {
                 entries.push(index);
                 if recursive {
                     queue.push_back(index);
@@ -3234,7 +3267,7 @@ fn from_path(path: &[u8]) -> c_int {
             None => &rest[..],
         };
         for (k, n) in g_nodes().iter().enumerate() {
-            if n.planes & 1 != 0 && (n.name == last || n.cls == last) && car_touch::present(n) {
+            if n.planes & 1 != 0 && (n.name == last || n.cls == last) && registry_present(n) {
                 return k as c_int;
             }
         }
@@ -3304,7 +3337,7 @@ fn prop_match(props: &Value, want: &Value) -> bool {
 
 fn matches(i: c_int, m: &Value) -> bool {
     let n = &g_nodes()[i as usize];
-    if !car_touch::present(n) {
+    if !registry_present(n) {
         return false;
     }
     // A program kept from the GPU finds no accelerator, and Metal gives it no device.

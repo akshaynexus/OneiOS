@@ -992,7 +992,7 @@ fn file_advice(fd: c_int, cmd: c_int, arg: u64) -> Sys {
 }
 
 fn is_internal_fd(fd: c_int) -> bool {
-    fsevents::is_internal_fd(fd)
+    fsevents::is_internal_fd(fd) || crate::gpu::is_host_pidfd(fd)
 }
 
 unsafe fn do_fcntl(a: &[u64]) -> Sys {

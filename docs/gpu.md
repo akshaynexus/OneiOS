@@ -14,6 +14,14 @@ discrete hardware device and rejects CPU, virtual and known software drivers. Th
 live DRM link and the [hardware readiness message](../runtime/ikernel-gpuhost/PROTOCOL.md) before
 launching iKernel. Failure ends setup and the normal return path restores Android.
 
+The [Camera2 preview service](https://github.com/tiann/iDroid/commit/826e0b9e)
+uses the identity of the process that answered the Reims handshake. Closing
+the handshake socket leaves the preview available. If that process exits,
+IOKit stops advertising `AppleCamera/iDroidCamera` while the supervisor
+returns to Android. NativeMetal and sessions without a GPU host keep
+their existing discovery behavior. Host tests covered peer exit and registry
+lookup. The effect on a live camera session is unverified.
+
 **GPU not supported** means the current GPU and driver cannot supply the hardware Metal features
 the automatic profile requires. On the [Galaxy A34](https://github.com/akshaynexus/OneiOS/issues/614),
 the Mali-G68 MC4 driver lacked `shaderOutputLayer` and allowed 512 compute workgroup invocations
