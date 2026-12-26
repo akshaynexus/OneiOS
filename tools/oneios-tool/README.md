@@ -139,6 +139,9 @@ oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbrea
 oneios-tool build ikernel guest --guest-parts netbench
 ```
 
+Compressed tar extraction reads a pipe once, drains padding, and checks the child
+exit status. It needs no temporary copy of the full uncompressed archive.
+
 The jailbreak bundle's `uicache -p` shim uses the native iKernel runtime to mount package apps during a
 session before requesting a LaunchServices rescan. See [Jailbreak support](../../docs/jailbreak.md).
 

@@ -1443,14 +1443,10 @@ fn extract_compressed_tar(
     preserve_user_dpkg: bool,
     progress: Option<&job::Progress>,
 ) -> Result<ExtractReport, String> {
-    // Decompress to a temp file first (avoids broken-pipe on the decompressor's stdout
-    // when the tar reader returns early); then extract from the file.
-    let tmp = tmp_sibling(archive);
-    let out = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
     let mut child = Command::new(decompressor)
         .args(args)
         .arg(archive)
-        .stdout(Stdio::from(out))
+        .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to spawn {decompressor}: {e}"))?;
     let mut stdout = child.stdout.take().ok_or_else(|| format!("{decompressor} missing stdout"))?;
@@ -1468,15 +1464,10 @@ fn extract_compressed_tar(
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| format!("wait {decompressor}: {e}"))?;
-    result?;
+    let report = result?;
     if !status.success() {
-        let _ = fs::remove_file(&tmp);
         return Err(format!("{decompressor} failed on {} with {status}", archive.display()));
     }
-    let f = File::open(&tmp).map_err(|e| format!("open {}: {e}", tmp.display()))?;
-    let mut br = BufReader::new(f);
-    let report = extract_tar_reader(&mut br, dest, preserve_user_dpkg, progress).map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(&tmp);
     Ok(report)
 }
 
@@ -1857,6 +1848,7 @@ mod tests {
         let progress = job::Progress::new("test extraction", "entries", 0);
         let report = extract_compressed_tar(&source, "cat", &[], &dest, false, Some(&progress)).unwrap();
         assert_eq!(report.files, 1);
+        assert!(!tmp_sibling(&source).exists());
         assert_eq!(progress.done(), 1);
         assert_eq!(fs::read(dest.join("file")).unwrap(), b"data");
     }

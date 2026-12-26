@@ -2870,6 +2870,10 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+Compressed local tar input is extracted in one pass. The reader drains trailing
+padding before checking the decompressor's exit status and leaves no expanded
+archive alongside the source.
+
 `fwprep data`, `fwprep job`, `phone ikernel prepare-v54` and `phone ikernel sync-v54`
 share the [screen recording preference](userland.md#screen-recording). No image rebuild
 is required for an existing default root. The same stopped-root refresh restores
