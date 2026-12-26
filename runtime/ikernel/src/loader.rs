@@ -1839,6 +1839,13 @@ struct LinkerIndex {
 }
 
 impl LinkerIndex {
+    fn eligible(filetype: u32, resolved_host: &CStr) -> bool {
+        // iOS loads the system linker directly. On macOS, a symlink into a writable
+        // volume must still take the full scan even when requested as /usr/lib/dyld.
+        filetype == 7
+            && (!darwin::g_macos_ssv.load(Ordering::Relaxed) || darwin::is_macos_sealed_host_path(resolved_host))
+    }
+
     fn candidates<'a>(cache: &'a std::sync::OnceLock<Self>, key: LinkerSegment, text: &[u32]) -> Option<&'a [u32]> {
         const LIMIT: usize = 16384;
         if key.len > u32::MAX as u64 || key.len / 4 != text.len() as u64 {
@@ -2133,7 +2140,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         // SAFETY: mmap just returned a writable, page-aligned private
                         // mapping of this slice. Ignore any trailing partial instruction.
                         let text = unsafe { core::slice::from_raw_parts_mut(r.cast::<u32>(), (filesize / 4) as usize) };
-                        let candidates = if filetype == 7 && darwin::is_macos_sealed_host_path(cbuf(&host)) {
+                        let candidates = if LinkerIndex::eligible(filetype, cbuf(&host)) {
                             LinkerIndex::candidates(&DYLD, LinkerSegment::new(&st, base + fileoff, filesize), text)
                         } else {
                             None
@@ -2693,6 +2700,29 @@ mod tests {
         assert!(is_safe_svc_next(0x54000043));
         assert!(is_safe_svc_next(0x54000042));
         assert!(!is_safe_svc_next(0xD503201F));
+    }
+
+    #[test]
+    fn linker_index_accepts_ios_and_only_the_resolved_sealed_tree_on_mac() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        path::set_root(c"/ikernel-test-root");
+        let system = c"/ikernel-test-root/usr/lib/dyld";
+        darwin::g_macos_ssv.store(false, Ordering::Relaxed);
+        assert!(LinkerIndex::eligible(7, system));
+        assert!(!LinkerIndex::eligible(2, system));
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        assert!(LinkerIndex::eligible(7, system));
+        assert!(LinkerIndex::eligible(7, c"/ikernel-test-root/System/Library/dyld"));
+        for path in [
+            c"/ikernel-test-root/usr/local/dyld",
+            c"/ikernel-test-root/System/Volumes/Data/dyld",
+            c"/ikernel-test-root/System/Volumes/Hardware/dyld",
+            c"/ikernel-test-root2/usr/lib/dyld",
+        ] {
+            assert!(!LinkerIndex::eligible(7, path));
+        }
     }
 
     #[test]
