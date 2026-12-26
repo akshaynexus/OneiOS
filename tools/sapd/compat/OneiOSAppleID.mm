@@ -3140,6 +3140,17 @@ NSData *oneios_signin_nac_signature(NSData *body)
     return status == 200 ? signature : nil;
 }
 
+NSDictionary<NSString *, NSString *> *oneios_signin_machine(void)
+{
+    long status = 0;
+    NSData *json = oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/identity",
+                                                @"GET", nil, nil, 100, 250, 1024u, &status, NULL);
+    if (status != 200 || json.length == 0)
+        return nil;
+    id machine = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+    return [machine isKindOfClass:[NSDictionary class]] ? machine : nil;
+}
+
 id oneios_signin_build_baa(NSDictionary *hdrs)
 {
     return oneios_build_ak_baa_attestation_data(hdrs);

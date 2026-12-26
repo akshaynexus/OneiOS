@@ -313,17 +313,38 @@ impl NacIdentity {
 /// when the provider has not provisioned yet, so the engine keeps its default
 /// identity rather than failing.
 pub fn load_identity(state_dir: Option<&Path>) -> Option<NacIdentity> {
+    identity_from_state(&read_provider_state(state_dir)?)
+}
+
+fn read_provider_state(state_dir: Option<&Path>) -> Option<Vec<u8>> {
     let dir = state_dir
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("ONEIOS_ADI_DIR").map(std::path::PathBuf::from))
         .unwrap_or_else(|| std::path::PathBuf::from(ADI_STATE_DIR));
-    let data = std::fs::read(dir.join("state.json")).ok()?;
-    let device_id = json_string_field(&data, "device_id").ok()?;
-    let hw_hex = json_string_field(&data, "hw_hex").ok()?;
+    std::fs::read(dir.join("state.json")).ok()
+}
+
+fn identity_from_state(state: &[u8]) -> Option<NacIdentity> {
+    let device_id = json_string_field(state, "device_id").ok()?;
+    let hw_hex = json_string_field(state, "hw_hex").ok()?;
     if device_id.len() != 36 || hw_hex.is_empty() {
         return None;
     }
     Some(NacIdentity::derive(&device_id, &hw_hex))
+}
+
+/// What the sign-in shims must say about the provisioned machine so that a request agrees with its NAC signature:
+/// the serial the engine signs with, and the store GUID (a Mac's: 12 hex digits) when the provider has one. `None`
+/// before provisioning.
+pub fn machine_json(state_dir: Option<&Path>) -> Option<String> {
+    let state = read_provider_state(state_dir)?;
+    let serial = identity_from_state(&state)?.serial_number;
+    let guid = json_string_field(&state, "store_guid")
+        .ok()
+        .filter(|g| g.len() == 12 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|g| format!(",\"store_guid\":\"{}\"", g.to_ascii_uppercase()))
+        .unwrap_or_default();
+    Some(format!("{{\"serial\":\"{serial}\"{guid}}}\n"))
 }
 
 /// A live NAC engine (opaque C/C++ handle): either the ARM64 `AppleAccount_26A434`
@@ -514,6 +535,7 @@ impl Drop for NacEngine {
 /// The NAC signer: a loaded engine plus the live iCloud session it signs with.
 pub struct NacSigner {
     engine: NacEngine,
+    identity: Option<NacIdentity>,
     ctx: u64,
     established: Option<Instant>,
     cached_cert: Vec<u8>,
@@ -537,11 +559,17 @@ impl NacSigner {
         if let Some(bytes) = crate::ipsw::find_staged_appleaccount(home_override, None) {
             let engine = NacEngine::new_arm64(&bytes, identity.as_ref())?;
             crate::service::log("NAC engine ready (arm64 AppleAccount 26A434)");
-            return Ok(NacSigner { engine, ctx: 0, established: None, cached_cert: Vec::new() });
+            return Ok(NacSigner { engine, identity, ctx: 0, established: None, cached_cert: Vec::new() });
         }
         let aoskit = engines::load_aoskit(home_override)?;
         let engine = NacEngine::new_with_identity(&aoskit, identity.as_ref())?;
-        Ok(NacSigner { engine, ctx: 0, established: None, cached_cert: Vec::new() })
+        Ok(NacSigner { engine, identity, ctx: 0, established: None, cached_cert: Vec::new() })
+    }
+
+    /// Whether the provider has provisioned another machine since this engine was built: sapd starts before the
+    /// first provisioning, and a signature that names the old machine contradicts the request it signs.
+    pub fn is_outdated(&self) -> bool {
+        load_identity(None).is_some_and(|now| self.identity.as_ref() != Some(&now))
     }
 
     fn session_fresh(&self) -> bool {
@@ -857,9 +885,15 @@ mod tests {
         let id = load_identity(Some(&dir)).expect("identity from state.json");
         assert_eq!(id.platform_uuid, "A1B2C3D4-E5F6-4789-ABCD-EF0123456789");
         assert_eq!(id, NacIdentity::derive("A1B2C3D4-E5F6-4789-ABCD-EF0123456789", "0011223344556677"));
+        // The shims are told the serial the engine signs with, and the store GUID as a Mac writes it.
+        assert_eq!(
+            machine_json(Some(&dir)).unwrap(),
+            format!("{{\"serial\":\"{}\",\"store_guid\":\"AABBCCDDEEFF\"}}\n", id.serial_number)
+        );
         // A missing/short device_id yields None (engine keeps its default identity).
         std::fs::write(dir.join("state.json"), br#"{"hw_hex":"00","device_id":"short"}"#).unwrap();
         assert!(load_identity(Some(&dir)).is_none());
+        assert!(machine_json(Some(&dir)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

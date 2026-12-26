@@ -12,7 +12,8 @@ extern "C" {
  * Anisette provider provisioned. Class-gated and ABI-checked like the other sign-in hooks; safe to call again. */
 BOOL oneios_gsa_identity_activate(NSError **error);
 
-/* The provider's machine as header name -> value, all from one response, or nil when the provider names none. */
+/* The provider's machine as header name -> value, all from one response, or nil when the provider names none. The
+ * serial (X-Apple-I-SRL-NO) is the one sapd's NAC engine signs with, and is missing when sapd has none. */
 NSDictionary<NSString *, NSString *> *oneios_gsa_identity_headers(void);
 
 /* `fields` with every identity key it already has replaced, and the `required` ones added. Names match in any case;

@@ -720,9 +720,16 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   Settings. sapd had signed with the OS X 10.9 AOSKit engine, the only one `sapd kit-fetch` installed; `tiann/iauth`
   gets HTTP 200 for this request with the arm64 AppleAccount engine, so `kit-fetch` now installs that one too
   (docs/sapd.md). The next boot signed with it (`NAC 676 bytes -> sapd 1077 bytes`) and still got the 409: sapd's
-  handshake for that engine named the other engine's machine. It no longer does; sign-in with that change is not
-  phone-booted yet. `OneiOSICloudSignIn: token exchange HTTP <n> reason=<code>` records Apple's answer, which iOS
-  itself logs as `<private>`.
+  handshake for that engine named the other engine's machine. It no longer does, and the answer on the next boot was
+  the same 409. `OneiOSICloudSignIn: token exchange HTTP <n> reason=<code>` records Apple's answer, which iOS itself
+  logs as `<private>`.
+- **The machine's serial number.** Each of those requests still named two machines: iOS 27.3's
+  `-[AAURLSessionContext _additionalHeadersForRequest:withFlowID:completion:]` adds `X-Apple-I-SRL-NO` with this
+  phone's own serial (12 characters, `/private/var/db/idroid/device-identity`), while the NAC signature is made with
+  the serial derived for the provisioned machine (10 characters). sapd now serves the serial its engine signs with
+  (`GET /identity`), `oneios_gsa_identity_headers` carries it, and the hooks above replace the phone's: always on the
+  iCloud requests, and on AuthKit's (`-[NSMutableURLRequest ak_addDeviceSerialNumberHeader]`, the SRP headers and
+  `cpd`) where iOS sends one. Whether that is what the 409 was about is [U]: host-tested only, not phone-booted.
 - **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
   `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
   `rw_proc_needs_kc_compat` roster.

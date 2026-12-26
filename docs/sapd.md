@@ -298,7 +298,10 @@ handshake names its machine in `X-MMe-Client-Info` (`NAC_CLIENT_INFO`, a MacBook
 no such header, as in `tiann/iauth`, because its session request already carries a Mac14,2.
 
 HTTP surface added for it (loopback only): `POST /nac/sign` (aliases `/absinthe-sign`, `/absinthe`),
-`GET /nac/healthz`, `GET /nac/readyz`, and the unified `GET /health`.
+`GET /nac/healthz`, `GET /nac/readyz`, and the unified `GET /health`. `GET /identity` answers
+`{"serial":...,"store_guid":...}`: the serial of the provisioned machine the engine signs for and the provider's store
+GUID (404 before provisioning), so that the sign-in shims describe the same machine (docs/userland.md 4e). The engine is
+rebuilt before a signature when the provider has provisioned another machine since.
 
 **Engine flavors.** Two flavors of the Apple FairPlay/SAP engine are supported, selected by what is staged
 in the `fp-engines` directory:

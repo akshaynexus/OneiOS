@@ -24,6 +24,7 @@ namespace {
 NSString *const kClientInfo = @"X-MMe-Client-Info";
 NSString *const kDeviceID = @"X-Mme-Device-Id";
 NSString *const kLocalUser = @"X-Apple-I-MD-LU";
+NSString *const kSerial = @"X-Apple-I-SRL-NO";
 
 bool is_gsa_url(id url) {
   if (![url isKindOfClass:[NSURL class]]) return false;
@@ -61,7 +62,8 @@ id hook_aias_request(id self, SEL _cmd, id url, id data, id clientInfo, id proxi
 // --- -[NSMutableURLRequest(AuthKit) ak_add...]: the sign-in web pages ---------------------------------------------
 
 const char *const kAdders[] = {"ak_addAnisetteHeaders", "ak_addAttestationDataHeaders", "ak_addClientInfoHeader",
-                               "ak_addDeviceUDIDHeader", "ak_addProvisioningUDIDHeader"};
+                               "ak_addDeviceUDIDHeader", "ak_addProvisioningUDIDHeader",
+                               "ak_addDeviceSerialNumberHeader"};
 constexpr size_t kAdderCount = sizeof(kAdders) / sizeof(kAdders[0]);
 IMP g_orig_adder[kAdderCount];
 BOOL g_h_adder[kAdderCount];
@@ -84,7 +86,7 @@ void hook_adder(id self, SEL _cmd) {
 }
 const IMP kAdderHooks[kAdderCount] = {
     reinterpret_cast<IMP>(hook_adder<0>), reinterpret_cast<IMP>(hook_adder<1>), reinterpret_cast<IMP>(hook_adder<2>),
-    reinterpret_cast<IMP>(hook_adder<3>), reinterpret_cast<IMP>(hook_adder<4>)};
+    reinterpret_cast<IMP>(hook_adder<3>), reinterpret_cast<IMP>(hook_adder<4>), reinterpret_cast<IMP>(hook_adder<5>)};
 
 }  // namespace
 
@@ -106,6 +108,8 @@ NSDictionary<NSString *, NSString *> *oneios_gsa_identity_headers(void) {
   for (NSString *key in @[ @"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", kLocalUser ]) {
     if (NSString *value = text(key)) identity[key] = value;
   }
+  // iOS sends this phone's own serial; the NAC signature is made with the provisioned machine's.
+  if (NSString *serial = oneios_signin_machine()[@"serial"]) identity[kSerial] = serial;
   return identity;
 }
 

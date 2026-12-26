@@ -178,6 +178,10 @@ impl Service {
     /// rebuilding. The iCloud handshake and its retry live inside the signer.
     fn nac_sign(&self, body: &[u8]) -> Result<Vec<u8>, SignError> {
         let mut guard = self.nac.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("NAC lock poisoned")))?;
+        if guard.signer.as_ref().is_some_and(NacSigner::is_outdated) {
+            log("sapd[nac]: the provider provisioned another machine, rebuilding the engine");
+            guard.signer = None;
+        }
         if guard.signer.is_none() {
             if let Some(reason) = &guard.degraded {
                 return Err(SignError::Unavailable(anyhow::anyhow!("{reason}")));
@@ -409,6 +413,10 @@ impl Service {
                     log(&format!("nac-sign({} bytes) failed: {e:#}", body.len()));
                     self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                 }
+            },
+            ("GET", "/identity") => match crate::nac::machine_json(None) {
+                Some(json) => self.respond_bytes(&mut stream, 200, "application/json", json.as_bytes()),
+                None => self.respond(&mut stream, 404, b"not provisioned\n"),
             },
             ("GET", "/healthz") => self.respond(&mut stream, 200, b"ok\n"),
             ("GET", "/nac/healthz" | "/absinthe-healthz") => self.respond(&mut stream, 200, b"ok\n"),

@@ -49,7 +49,8 @@ NSDictionary<NSString *, NSString *> *icloud_identity() {
 
 NSArray *required_keys(BOOL login) {
   NSArray *keys = @[
-    @"X-MMe-Client-Info", @"X-Mme-Device-Id", @"Device-UDID", @"X-Apple-I-Provisioning-Device-Id", @"X-Apple-I-MD-LU"
+    @"X-MMe-Client-Info", @"X-Mme-Device-Id", @"Device-UDID", @"X-Apple-I-Provisioning-Device-Id", @"X-Apple-I-MD-LU",
+    @"X-Apple-I-SRL-NO"
   ];
   // The token exchange also proves the machine with the one-time password.
   return login ? [keys arrayByAddingObjectsFromArray:@[ @"X-Apple-MD", @"X-Apple-MD-M" ]] : keys;
