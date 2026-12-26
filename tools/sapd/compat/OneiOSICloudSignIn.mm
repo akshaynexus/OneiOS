@@ -112,6 +112,35 @@ void hook_session_headers(id self, SEL _cmd, id session, NSURLSessionTask *task,
   });
 }
 
+// --- -[AKAppleIDSession URLSession:task:getAppleID...ForResponse:completionHandler:] -------------------------------
+// The web pages AppleAccount shows during the sign-in (iCloud's terms) use AuthKit's session context instead. It
+// describes this phone, so the page got HTTP 401 with the token of the provider's machine, twice, and stayed empty.
+
+typedef void (^headers_or_request_block)(BOOL, NSDictionary *, NSURLRequest *);
+IMP g_orig_page_headers = nullptr;
+BOOL g_h_page_headers = NO;
+
+void hook_page_headers(id self, SEL _cmd, id session, NSURLSessionTask *task, id response,
+                       headers_or_request_block done) {
+  auto orig = reinterpret_cast<void (*)(id, SEL, id, id, id, headers_or_request_block)>(g_orig_page_headers);
+  NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
+  if (!done || !is_setup_url(url)) {
+    orig(self, _cmd, session, task, response, done);
+    return;
+  }
+  const long status = [response isKindOfClass:[NSHTTPURLResponse class]] ? static_cast<long>([response statusCode]) : 0;
+  orig(self, _cmd, session, task, response, ^(BOOL proceed, NSDictionary *headers, NSURLRequest *other) {
+    // With another request in its place (a changed host) the headers come in a later call.
+    NSDictionary *identity = proceed && !other ? icloud_identity() : nil;
+    oneios_signin_note([NSString stringWithFormat:@"iCloud page: %@ %ld, headers %d, provider's machine %d",
+                                                  status ? @"answered" : @"first request", status, proceed,
+                                                  identity != nil]);
+    NSArray *required = [required_keys(NO)
+        arrayByAddingObjectsFromArray:@[ @"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO" ]];
+    done(proceed, identity ? oneios_identity_aligned_fields(headers, identity, required) : headers, other);
+  });
+}
+
 // --- -[AAResponse initWithHTTPResponse:data:mediaType:]: what Apple answered to the token exchange -----------------
 // iOS logs the answer as <private>; its codes tell a refused machine from a refused signature.
 
@@ -182,6 +211,12 @@ BOOL oneios_icloud_signin_activate(NSError **error) {
                                        kNacHeaderArgs, 5, reinterpret_cast<IMP>(hook_nac_headers), &g_orig_nac_headers,
                                        &g_h_nac_headers, @"-[AAURLSessionContext _additionalAbsintheHeadersForData:...]",
                                        error);
+  }
+  if (Class context = objc_getClass("AKAppleIDSession")) {
+    ok &= oneios_signin_replace_method(
+        context, "URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:", "v", kSessionArgs, 6,
+        reinterpret_cast<IMP>(hook_page_headers), &g_orig_page_headers, &g_h_page_headers,
+        @"-[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:...]", error);
   }
   if (Class response = objc_getClass("AAResponse")) {
     ok &= oneios_signin_replace_method(response, "initWithHTTPResponse:data:mediaType:", "@", kNacHeaderArgs, 5,

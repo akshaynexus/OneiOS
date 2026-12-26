@@ -727,6 +727,14 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   iCloud requests, and on AuthKit's (`-[NSMutableURLRequest ak_addDeviceSerialNumberHeader]`, the SRP headers and
   `cpd`) where iOS sends one. Whether that is what the 409 was about is [U]: the shims are built, not phone-booted. Proof
   line: `iCloud token exchange: iOS's own serial 1, replaced 1`.
+- **iCloud's terms page.** An account with new terms gets HTTP 409 `MOBILEME_TERMS_OF_SERVICE_UPDATE` for the token
+  exchange, and Settings opens Apple's page for them. On the SM-S928B (iOS 27.3 `24C69`, 2026-12-26) that page got HTTP
+  401 twice and stayed on its spinner. AppleAccountUI loads it in a session whose context is AuthKit's
+  `AKAppleIDSession`, not `AAURLSessionContext`, so its headers still described the phone. `-[AKAppleIDSession
+  URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]` is hooked too now, for iCloud's setup hosts
+  only. Accepting the terms stays with the user. Proof line: `iCloud page: first request 0, headers 1, provider's machine
+  1` with no `iCloud page: answered 401` after it. Built, not phone-booted. To reproduce the fault: sign in from Settings
+  with an account that has never opened iCloud, enter the password and the code, and wait on the terms page.
 - **Apple's answers (`OneiOSSignInAnswer.mm`).** iOS logs them as `<private>`, and the last seconds of its log are lost
   when the session is stopped right after a failed sign-in. Both sign-ins now leave their steps and the answer in
   sapd's log too, which stays readable from One UI (`/private/var/tmp/oneios-sapd.log`, lines `note: iCloud token
