@@ -52,6 +52,7 @@ pub const MACH_SEND_TIMED_OUT: u32 = 0x10000004;
 pub const MACH_SEND_INTERRUPTED: u32 = 0x10000007;
 pub const MACH_SEND_MSG_TOO_SMALL: u32 = 0x10000008;
 pub const MACH_SEND_INVALID_RIGHT: u32 = 0x1000000a;
+pub const MACH_SEND_INVALID_MEMORY: u32 = 0x1000000c;
 pub const MACH_SEND_TOO_LARGE: u32 = 0x1000000e;
 pub const MACH_SEND_INVALID_TYPE: u32 = 0x1000000f;
 pub const MACH_SEND_INVALID_HEADER: u32 = 0x10000010;
@@ -2509,6 +2510,10 @@ fn copyin_msg(
                     (*d).copy = *p.add(9);
                     (*d).size = sz as u64;
                     if sz != 0 {
+                        if matches!(sender, Sender::Task(_)) && !vm::range_in_guest(addr, sz as u64) {
+                            destroy_msg(m);
+                            return MACH_SEND_INVALID_MEMORY as u64;
+                        }
                         (*d).data = shm::alloc_raw(sz as usize).cast::<u8>();
                         ptr::copy_nonoverlapping(addr as *const u8, (*d).data, sz as usize);
                         if (*d).dealloc != 0 {
@@ -2525,6 +2530,10 @@ fn copyin_msg(
                     let disp = *p.add(10) as u32;
                     (*d).dealloc = *p.add(8);
                     (*d).count = cnt;
+                    if matches!(sender, Sender::Task(_)) && cnt != 0 && !vm::range_in_guest(addr, u64::from(cnt) * 4) {
+                        destroy_msg(m);
+                        return MACH_SEND_INVALID_MEMORY as u64;
+                    }
                     (*d).ports = shm::make::<u32>(if cnt != 0 { cnt as usize } else { 1 });
                     (*d).rights = shm::make::<u8>(if cnt != 0 { cnt as usize } else { 1 });
                     let nm = addr as *const u32;
@@ -4728,10 +4737,16 @@ pub fn port_construct(options_ptr: u64, context: u64) -> Result<u32, c_int> {
     let mut flags = 0u32;
     let mut qlimit = kDefaultQlimit;
     if options_ptr != 0 {
+        if !vm::range_in_guest(options_ptr, 4) {
+            return Err(1);
+        }
         // SAFETY: guest options pointer passed by caller: flags, then mpl_qlimit.
         unsafe {
             flags = ptr::read_unaligned(options_ptr as *const u32);
             if flags & 0x02 /*MPO_QLIMIT*/ != 0 {
+                if !vm::range_in_guest(options_ptr, 8) {
+                    return Err(1);
+                }
                 qlimit = ptr::read_unaligned((options_ptr + 4) as *const u32);
             }
         }
@@ -5301,6 +5316,9 @@ pub fn port_request_notification(
 }
 
 pub fn port_get_attributes(name: u32, flavor: i32, info: u64, count_ptr: u64) -> c_int {
+    if !vm::range_in_guest(count_ptr, 4) {
+        return 1;
+    }
     let _h = IpcHold::new();
     let e = entry(name);
     if e.is_null() {
@@ -5331,7 +5349,12 @@ pub fn port_get_attributes(name: u32, flavor: i32, info: u64, count_ptr: u64) ->
         if n > cnt {
             n = cnt;
         }
-        ptr::copy_nonoverlapping(out.as_ptr().cast::<u8>(), info as *mut u8, (n as usize) * 4);
+        if n != 0 {
+            if !vm::range_in_guest(info, u64::from(n) * 4) {
+                return 1;
+            }
+            ptr::copy_nonoverlapping(out.as_ptr().cast::<u8>(), info as *mut u8, (n as usize) * 4);
+        }
         ptr::write_unaligned(count_ptr as *mut u32, n);
     }
     0
@@ -6265,20 +6288,57 @@ mod tests {
         assert_eq!(srights(), before + 6); // (and the one it is sent with)
     }
 
+    fn send_ool(port: u32, addr: u64, kind: u32, count: u32) -> u64 {
+        let mut req = [0u32; 11];
+        req[6..].copy_from_slice(&[1, addr as u32, (addr >> 32) as u32, kind << 24 | 17 << 16, count]);
+        let args = MsgArgs {
+            options: 1,
+            bits: 0x80000000 | 20,
+            remote: port,
+            send_size: 44,
+            buf: req.as_ptr() as u64,
+            ..Default::default()
+        };
+        mach_msg(&mut Ctx { uc: ptr::null_mut(), th: ptr::null_mut() }, &args)
+    }
+
+    #[test]
+    fn task_ool_and_port_calls_check_the_full_guest_range() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let port = port_allocate(1);
+        let page = vm::test_guest_page();
+        assert!(trap::copy_out(page, 1u32.to_ne_bytes().as_ptr().cast(), 4));
+        for bad in [1, vm::kGuestHiMax - 2, u64::MAX] {
+            assert_eq!(port_construct(bad, 0), Err(1));
+            assert_eq!(port_get_attributes(port, 1, page, bad), 1);
+            assert_eq!(port_get_attributes(port, 1, bad, page), 1);
+            for kind in 1..=3 {
+                assert_eq!(send_ool(port, bad, kind, 4), MACH_SEND_INVALID_MEMORY as u64);
+            }
+        }
+        assert!(!peek(port, &mut 0, None));
+        assert_eq!(send_ool(port, 0, 1, 0), 0);
+        assert_eq!(send_ool(port, 0, 2, 0), 0);
+    }
+
     #[test]
     fn default_queue_allows_a_relative_fig_rpc_reservation() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         init(1);
         proc::init_first(1);
+        let page = vm::test_guest_page();
         let limit = |port| {
-            let (mut value, mut count) = (0i32, 1u32);
-            assert_eq!(
-                port_get_attributes(port, 1, ptr::from_mut(&mut value) as u64, ptr::from_mut(&mut count) as u64),
-                0
-            );
-            assert_eq!(count, 1);
-            value
+            assert!(trap::copy_out(page, 1u32.to_ne_bytes().as_ptr().cast(), 4));
+            assert_eq!(port_get_attributes(port, 1, page + 8, page), 0);
+            // SAFETY: both words are aligned and inside this test's guest page.
+            unsafe {
+                assert_eq!(*(page as *const u32), 1);
+                *((page + 8) as *const i32)
+            }
         };
         for port in [port_allocate(1), port_construct(0, 0).unwrap()] {
             let cur = limit(port);
@@ -6302,7 +6362,8 @@ mod tests {
             assert_eq!(mach_msg(&mut ctx, &args), 0);
         }
         let options = [0x02u32, 1024];
-        assert_eq!(limit(port_construct(options.as_ptr() as u64, 0).unwrap()), 1024);
+        assert!(trap::copy_out(page, options.as_ptr().cast(), 8));
+        assert_eq!(limit(port_construct(page, 0).unwrap()), 1024);
     }
 
     #[test]
@@ -6317,9 +6378,11 @@ mod tests {
         assert_eq!(port_set_attributes(port, 1, &[]), 4);
         assert_eq!(port_set_attributes(0x1234_5603, 1, &[1]), 15);
         assert_eq!(port_set_attributes(port, 1, &[2]), 0);
-        let mut status = ([0i32; 10], 10u32);
-        assert_eq!(port_get_attributes(port, 2, status.0.as_mut_ptr() as u64, ptr::from_mut(&mut status.1) as u64), 0);
-        assert_eq!(status.0[3], 2);
+        let page = vm::test_guest_page();
+        assert!(trap::copy_out(page, 10u32.to_ne_bytes().as_ptr().cast(), 4));
+        assert_eq!(port_get_attributes(port, 2, page + 4, page), 0);
+        // SAFETY: the fourth status word is aligned and inside the guest page.
+        assert_eq!(unsafe { *((page + 16) as *const i32) }, 2);
         // (name, disposition, options beside MACH_SEND_MSG, timeout)
         let send = move |disposition: u32, options: u64, timeout_ms: u64| {
             let body = [0u8; 24];
@@ -6756,7 +6819,8 @@ mod tests {
         // One inline reference, two out of line, plus a memory descriptor.
         // Fail only at the final vector header, after both mappings exist.
         let array = [q, q];
-        let a = array.as_ptr() as u64;
+        let a = vm::test_guest_page();
+        assert!(trap::copy_out(a, array.as_ptr().cast(), 8));
         let mut req = [0u32; 18];
         req[6] = 3;
         req[7] = q;
@@ -6838,8 +6902,8 @@ mod tests {
         let service = port_allocate(1);
         assert_eq!(port_insert_right(service, service, 20), 0);
         let port = ThreadPort::create();
-        let names = [port.name];
-        let names_addr = names.as_ptr() as u64;
+        let names_addr = vm::test_guest_page();
+        assert!(trap::copy_out(names_addr, port.name.to_ne_bytes().as_ptr().cast(), 4));
         let mut buf = [0u32; 32];
         buf[6] = 1;
         buf[7] = names_addr as u32;
