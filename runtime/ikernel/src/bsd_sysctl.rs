@@ -722,6 +722,9 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         return Sys::fail(d::EFAULT_);
     }
     let name = |i: usize| mib[i];
+    if n >= 3 && name(0) == 3 {
+        return crate::bsd_fs::vfs_mib(&mib[..n as usize], a[2], a[3], a[4]);
+    }
     if n == 4 && mib[..4] == [0, 4, 1, 12] {
         // CTL_SYSCTL, OIDFMT, CTL_KERN, KERN_CLOCKRATE
         let mut info = [0u8; 16];
@@ -904,6 +907,35 @@ mod tests {
             assert_eq!(CStr::from_ptr(values.add(1).cast()), c"S,clockinfo");
             libc::munmap(page as *mut _, vm::kPage as usize);
         }
+    }
+
+    #[test]
+    fn vfs_queries_report_mounted_types_and_darwin_layout() {
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        let page = vm::test_guest_page();
+        let len = page + 64;
+        let dst = page + 128;
+        let mut query = |oid: &[i32], new| {
+            assert!(copy_out(page, oid.as_ptr().cast(), core::mem::size_of_val(oid)));
+            assert!(copy_out_val(len, &40u64));
+            sysctl(&mut ctx, &[page, oid.len() as u64, dst, len, new, 0])
+        };
+        assert_eq!(query(&[3, 0, 1], 0), Sys::ok(0));
+        // SAFETY: len and dst point to aligned records in this test's fresh guest page.
+        unsafe {
+            assert_eq!(*(dst as *const i32), 27);
+            assert_eq!(*(len as *const u64), 4);
+            for (ty, name, flags) in [(26, c"apfs", 0x1000), (19, c"devfs", 0x4000000)] {
+                assert_eq!(query(&[3, 0, 2, ty], 0), Sys::ok(0));
+                assert_eq!(*(len as *const u64), 40);
+                assert_eq!(CStr::from_ptr((dst + 4) as *const _), name);
+                assert_eq!(*((dst + 20) as *const i32), ty);
+                assert!(*((dst + 24) as *const i32) > 0);
+                assert_eq!(*((dst + 28) as *const i32), flags);
+            }
+        }
+        assert_eq!(query(&[3, 0, 2, 0], 0), Sys::fail(d::ENOTSUP_));
+        assert_eq!(query(&[3, 0, 1], page), Sys::fail(d::EPERM_));
     }
 
     #[test]

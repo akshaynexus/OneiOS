@@ -900,6 +900,43 @@ struct Statfs64 {
     reserved: [u32; 8],
 }
 
+fn mount_type(kind: &CStr) -> i32 {
+    if kind == c"apfs" {
+        0x1a
+    } else {
+        0x13
+    }
+}
+
+pub(crate) fn vfs_mib(mib: &[i32], old: u64, len: u64, new: u64) -> Sys {
+    if mib.get(1) != Some(&0) {
+        return Sys::fail(d::ENOENT_);
+    }
+    if new != 0 {
+        return Sys::fail(d::EPERM_);
+    }
+    let reply = |bytes: &[u8]| crate::bsd_sysctl::read_blob(bytes.as_ptr().cast(), bytes.len() as u64, old, len);
+    match mib {
+        [3, 0, 1] => reply(&(mount_type(c"apfs") + 1).to_ne_bytes()),
+        [3, 0, 2, kind] => {
+            let (name, flags) = match *kind {
+                0x1a => (c"apfs", 0x1000i32),
+                0x13 => (c"devfs", 0x04000000i32),
+                _ => return Sys::fail(d::ENOTSUP_),
+            };
+            let count = active_mounts_vec().iter().filter(|m| mount_type(m.kind) == *kind).count() as i32;
+            // Darwin arm64 struct vfsconf has reserved words surrounding the public fields.
+            let mut conf = [0u8; 40];
+            conf[4..4 + name.to_bytes().len()].copy_from_slice(name.to_bytes());
+            conf[20..24].copy_from_slice(&kind.to_ne_bytes());
+            conf[24..28].copy_from_slice(&count.to_ne_bytes());
+            conf[28..32].copy_from_slice(&flags.to_ne_bytes());
+            reply(&conf)
+        }
+        _ => Sys::fail(d::ENOENT_),
+    }
+}
+
 fn statfs64_full(mount: &ResolvedMount, hs: &libc::statfs) -> Statfs64 {
     let mut out: Statfs64 = unsafe { zeroed() };
     out.bsize = 4096;
@@ -914,7 +951,7 @@ fn statfs64_full(mount: &ResolvedMount, hs: &libc::statfs) -> Statfs64 {
     out.bavail = available / u64::from(out.bsize);
     out.files = hs.f_files as u64;
     out.ffree = hs.f_ffree as u64;
-    out.kind = if mount.kind == c"apfs" { 0x1a } else { 0x13 };
+    out.kind = mount_type(mount.kind) as _;
     out.fsid = [mount.fsid, out.kind as i32];
     out.flags = mount.flags;
     copy_cstr(&mut out.fstypename, mount.kind.to_bytes());
