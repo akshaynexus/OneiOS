@@ -216,12 +216,14 @@ fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
+    let fsevents = crate::fsevents::before_fork();
     crate::bsd_net::utun::before_fork();
     // Snapshot branch sites, RX permissions and their shared-cache pools together.
     let patches = crate::loader::PacgaLockGuard::lock();
     let (child, saved_errno) = aio.fork();
     drop(patches);
     crate::bsd_net::utun::after_fork(child == 0);
+    fsevents.after_fork(child == 0);
     gnss.after_fork(child == 0);
     drop(grants);
     drop(placement);
@@ -1281,7 +1283,7 @@ const kSlotNames: [Option<&CStr>; 8] = [
     Some(c"necp-offers"),
     Some(c"netagent"),
     Some(c"necp-policies"),
-    None,
+    Some(c"fsevents"),
     None,
 ];
 
@@ -1979,6 +1981,7 @@ pub fn exec_replace(path_in: &CStr, argv_in: *const *const c_char) -> ! {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(cbuf(&path_copy), argv_in, envp.as_ptr(), true);
@@ -3307,6 +3310,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     if setexec {
         kevent::reset_after_exec();
     }
+    crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     drop(args);
@@ -3478,6 +3482,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(cbuf(&path_copy), argv.cast(), envp.cast(), true);

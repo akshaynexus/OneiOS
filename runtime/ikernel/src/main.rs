@@ -750,6 +750,7 @@ mod main_cpp {
             }
             ipc::init(first_pid);
             proc::init_first(first_pid);
+            crate::fsevents::init();
             crate::bsd_net::netagent::init();
             crate::bsd_net::policy_session::init();
             crate::sysv_sem::init();

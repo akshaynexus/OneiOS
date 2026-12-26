@@ -474,7 +474,7 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
         }
         let want = mode as u32 & 0o7777;
         let narrow = lflags & O_CREAT != 0 && want & 0o600 != 0o600;
-        let creating = lflags & O_CREAT != 0 && access(host_path.as_ptr(), F_OK) != 0;
+        let mut creating = lflags & O_CREAT != 0 && access(host_path.as_ptr(), F_OK) != 0;
         let mut image = [0; path::kMax];
         if disk_node(host_path, &mut false, &mut 0, Some(&mut image)) {
             let image = cbuf(&image);
@@ -522,7 +522,23 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/baseband" | b"/dev/qmux1" | b"/dev/qmux2" if crate::baseband::is_available() => {
                 return crate::baseband::handle_device_open(host_path, lflags)
             }
-            b"/dev/fsevents" => return host(open(c"/dev/null".as_ptr(), O_RDONLY | (lflags & O_CLOEXEC))),
+            b"/dev/fsevents" => {
+                let mac = d::g_macos_ssv.load(Ordering::Relaxed);
+                if mac && proc::cred_copy().euid != 0 {
+                    return Sys::fail(d::EACCES_);
+                }
+                let fd = open(c"/dev/null".as_ptr(), O_RDONLY | (lflags & O_CLOEXEC));
+                if fd >= 0 && mac {
+                    if !fsevents::note(fd) {
+                        close(fd);
+                        return Sys::fail(d::EMFILE_);
+                    }
+                    if lflags & O_CLOEXEC != 0 {
+                        exec_pipes::lock().note(fd);
+                    }
+                }
+                return host(fd);
+            }
             _ => {}
         }
         if host_path == hostlink::kAudioDevice {
@@ -548,7 +564,14 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
         let checked =
             d::g_macos_ssv.load(Ordering::Relaxed) && lflags & O_PATH == 0 && (lflags & (O_TRUNC | O_ACCMODE)) != 0;
         let open_flags = if checked { lflags & !O_TRUNC } else { lflags };
-        let fd = open(host_path.as_ptr(), open_flags, if narrow { want | 0o600 } else { want });
+        let create_mode = if narrow { want | 0o600 } else { want };
+        let watch_create = creating && fsevents::wanted(fsevents::kCreateFile);
+        let mut fd = open(host_path.as_ptr(), open_flags | if watch_create { O_EXCL } else { 0 }, create_mode);
+        if watch_create && fd < 0 && errno() == EEXIST && open_flags & O_EXCL == 0 {
+            // A concurrent creator won. Never announce or chmod its file.
+            creating = false;
+            fd = open(host_path.as_ptr(), open_flags, create_mode);
+        }
         if fd >= 0 && lflags & O_DIRECTORY != 0 && macos::profile_vault_denied(fd) {
             close(fd);
             return Sys::fail(d::EPERM_);
@@ -568,6 +591,12 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
         if fd >= 0 && creating {
             let cred = &*proc::cred();
             d::set_owner(Some(host_path), fd, cred.euid, cred.egid, true, true);
+            if watch_create {
+                let mut st = zeroed::<libc::stat>();
+                if fstat(fd, &mut st) == 0 && st.st_mode & S_IFMT == S_IFREG {
+                    bsd_fs::event_created(host_path);
+                }
+            }
         }
         if fd >= 0 && matches!(host_path.to_bytes(), b"/dev/ptmx" | b"/dev/pts/ptmx") {
             let mut ptn = 0u32;
@@ -962,8 +991,15 @@ fn file_advice(fd: c_int, cmd: c_int, arg: u64) -> Sys {
     }
 }
 
+fn is_internal_fd(fd: c_int) -> bool {
+    fsevents::is_internal_fd(fd)
+}
+
 unsafe fn do_fcntl(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
+    if is_internal_fd(fd) {
+        return Sys::fail(d::EBADF_);
+    }
     let cmd = a[1] as c_int;
     let arg = a[2];
     unsafe {
@@ -1419,34 +1455,11 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 }
                 return Sys::ok(0);
             }
-            0x80187301 => {
-                if arg == 0 {
-                    return Sys::fail(d::EFAULT_);
-                }
-                let out_fd = ptr::read_unaligned(gp::<u64>(arg + 16));
-                if out_fd == 0 {
-                    return Sys::fail(d::EINVAL_);
-                }
-                let mut pfd = [0; 2];
-                if pipe2(pfd.as_mut_ptr(), O_CLOEXEC) != 0 {
-                    return Sys::fail(d::err(errno()));
-                }
-                // Keep the write endpoint open so guest readers block idle.
-                use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
-                static FSEVENTS_WR: [AtomicI32; 8] = [const { AtomicI32::new(-1) }; 8];
-                for writer in &FSEVENTS_WR {
-                    if writer.compare_exchange(-1, pfd[1], Relaxed, Relaxed).is_ok() {
-                        break;
-                    }
-                }
-                ptr::write_unaligned(gp(out_fd), pfd[0]);
-                fsevents::note(pfd[0]);
-                return Sys::ok(0);
-            }
-            fsevents::kGetCurrentId => {
-                let e = fsevents::current_id(fd, arg);
-                return if e != 0 { Sys::fail(e) } else { Sys::ok(0) };
-            }
+            fsevents::kClone
+            | fsevents::kDeviceFilter
+            | fsevents::kWantCompact
+            | fsevents::kWantExtended
+            | fsevents::kGetCurrentId => return fsevents::ioctl(fd, req, arg),
             0x8004667e => {
                 let on = ptr::read_unaligned(gp::<i32>(arg));
                 let fl = fcntl(fd, F_GETFL);
@@ -2636,6 +2649,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(d::EFAULT_);
             }
             let fd = a[0] as c_int;
+            let watcher = fsevents::watcher(fd);
+            if watcher != 0 {
+                return fsevents::read_events(watcher, fd, a[1], a[2] as usize);
+            }
             let mut r = read(fd, gp(a[1]), a[2] as usize);
             if r < 0 && errno() == EFAULT && memobj::prepare_write(a[1], a[2]) {
                 r = read(fd, gp(a[1]), a[2] as usize);
@@ -2732,6 +2749,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 Ok(v) => v,
                 Err(e) => return Sys::fail(e),
             };
+            if matches!(num, B_readv | B_readv_nocancel) {
+                let watcher = fsevents::watcher(fd);
+                if watcher != 0 {
+                    return fsevents::readv_events(watcher, fd, &vectors);
+                }
+            }
             let recv = || {
                 if matches!(num, B_preadv | B_preadv_nocancel) {
                     preadv(fd, vectors.as_ptr(), vectors.len() as c_int, a[3] as off_t)
@@ -2796,7 +2819,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_sendfile => sendfile::call(c, a),
         B_guarded_close_np | B_close | B_close_nocancel => unsafe {
             let fd = a[0] as c_int;
-            if fd == log::kLogFd {
+            if fd == log::kLogFd || is_internal_fd(fd) {
                 return Sys::fail(d::EBADF_);
             }
             if num == B_guarded_close_np && fd >= 0 {
@@ -2861,11 +2884,17 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_open_dprotected_np => unsafe { do_open(d::AT_FDCWD_.into(), a[0], a[1] as c_int, a[4] as c_int) },
         B_openat_dprotected_np => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[5] as c_int) },
         B_openat | B_openat_nocancel => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[3] as c_int) },
-        B_dup => unsafe { duplicated(a[0] as c_int, dup(a[0] as c_int), false) },
+        B_dup => unsafe {
+            let fd = a[0] as c_int;
+            if is_internal_fd(fd) {
+                return Sys::fail(d::EBADF_);
+            }
+            duplicated(fd, dup(fd), false)
+        },
         B_dup2 => unsafe {
             let (from, to) = (a[0] as c_int, a[1] as c_int);
             let mut lo = -1;
-            if to == log::kLogFd {
+            if to == log::kLogFd || is_internal_fd(from) || is_internal_fd(to) {
                 return Sys::fail(d::EBADF_);
             }
             let replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
@@ -2894,7 +2923,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if from == to {
                 return Sys::fail(d::EINVAL_);
             }
-            if to == log::kLogFd {
+            if to == log::kLogFd || is_internal_fd(from) || is_internal_fd(to) {
                 return Sys::fail(d::EBADF_);
             }
             let replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;

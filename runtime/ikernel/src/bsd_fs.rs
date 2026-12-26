@@ -9,6 +9,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Orde
 
 use crate::darwin as d;
 use crate::features::{self, Feature};
+use crate::fsevents;
 use crate::gen::*;
 use crate::global::{cbuf, copy_cstr};
 use crate::log::is_log_file;
@@ -868,6 +869,65 @@ fn mount_of(guest: &[u8]) -> Mount {
     mount_in(guest, active_mounts())
 }
 
+// Capture the name and metadata before deletion or replacement. A rename's
+// destination has a name even when no inode occupied it. Avoid all lookups
+// when no macOS watcher requested this operation.
+fn event_file(kind: i32, host: &CStr) -> Option<fsevents::File> {
+    if !fsevents::wanted(kind) && !(kind == fsevents::kCreateFile && fsevents::wanted(fsevents::kCreateDir)) {
+        return None;
+    }
+    let root = path::root().to_bytes();
+    let guest = if root == b"/" { host.to_bytes() } else { host.to_bytes().strip_prefix(root)? };
+    if !guest.starts_with(b"/") || guest == b"/dev" || guest.starts_with(b"/dev/") {
+        return None;
+    }
+    let mount = firmlink_mount(guest).map_or(&[][..], CStr::to_bytes);
+    let mut path = Vec::with_capacity(mount.len() + guest.len() + 1);
+    path.extend_from_slice(mount);
+    path.extend_from_slice(guest);
+    let cut = path.len() >= fsevents::kPathMax;
+    if cut {
+        let parent = path[..fsevents::kPathMax].iter().rposition(|&b| b == b'/')?;
+        path.truncate(parent.max(1));
+    }
+    path.push(0);
+    let mut file = fsevents::File { path, cut, info: None };
+    // SAFETY: lstat fills a local record, deliberately keeping the symlink itself.
+    let mut st: libc::stat = unsafe { zeroed() };
+    if unsafe { libc::lstat(host.as_ptr(), &mut st) } == 0 {
+        d::apply_guest_mode(&mut st, Some(host), -1, false, true, true);
+        let mut mode = st.st_mode as u32;
+        let hard_link = st.st_nlink > 1 && st.st_mode & libc::S_IFMT != libc::S_IFDIR;
+        if hard_link {
+            mode |= fsevents::kModeHardLink;
+        }
+        let mut document = 0;
+        if kind != fsevents::kCreateFile || hard_link {
+            d::read_guest_flags(Some(host), -1, false, &mut 0, Some(&mut document));
+        }
+        file.info = Some(fsevents::Info { ino: st.st_ino, dev: mount_of(guest).fsid, mode, uid: st.st_uid, document });
+    }
+    Some(file)
+}
+
+fn post_change(kind: i32, from: Option<&fsevents::File>, to: Option<&fsevents::File>) {
+    if let Some(file) = from.filter(|f| f.info.is_some()) {
+        if kind != fsevents::kRename || to.is_some() {
+            fsevents::post(kind, proc::self_pid(), crate::commpage::absolute_time(), file, to);
+        }
+    }
+}
+
+pub(crate) fn event_created(host: &CStr) {
+    let Some(file) = event_file(fsevents::kCreateFile, host) else { return };
+    let kind = if file.info.is_some_and(|info| info.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32) {
+        fsevents::kCreateDir
+    } else {
+        fsevents::kCreateFile
+    };
+    post_change(kind, Some(&file), None);
+}
+
 fn mount_in(guest: &[u8], mounts: &[Mount]) -> Mount {
     let mut best = mounts[0];
     for &mount in &mounts[1..] {
@@ -1620,6 +1680,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                             return true;
                         }
                     }
+                    event_created(cbuf(&hp));
                     Sys::ok(0)
                 }
             }
@@ -1661,6 +1722,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                     if e != 0 {
                         Sys::fail(e)
                     } else {
+                        event_created(cbuf(&hp2));
                         Sys::ok(0)
                     }
                 }
@@ -1679,9 +1741,11 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             } else {
                 let _places = VolumePlaces::for_path(cbuf(&hp));
                 ilog!(kLoad, "rmdir %s by pid %d", hp.as_ptr(), proc::self_pid());
+                let gone = event_file(fsevents::kDelete, cbuf(&hp));
                 let r = host(libc::rmdir(hp.as_ptr().cast()));
                 if r.err == 0 {
                     path::invalidate_sys_cache_host(cbuf(&hp));
+                    post_change(fsevents::kDelete, gone.as_ref(), None);
                 }
                 r
             }
@@ -1704,9 +1768,11 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 if rmd {
                     ilog!(kLoad, "rmdir %s by pid %d", hp.as_ptr(), proc::self_pid());
                 }
+                let gone = event_file(fsevents::kDelete, cbuf(&hp));
                 let r = host(if rmd { libc::rmdir(hp.as_ptr().cast()) } else { path::unlink_file(cbuf(&hp)) });
                 if r.err == 0 {
                     path::invalidate_sys_cache_host(cbuf(&hp));
+                    post_change(fsevents::kDelete, gone.as_ref(), None);
                 }
                 // XNU says EPERM for unlink of a directory where Linux says EISDIR.
                 if !rmd && r.err == d::EISDIR_ {
@@ -1746,6 +1812,8 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 if fl & !0x6 != 0 {
                     ilog!(kMissing, "renameatx_np flags %#x", fl);
                 }
+                let from = event_file(fsevents::kRename, cbuf(&hp));
+                let to = event_file(fsevents::kRename, cbuf(&hp2));
                 let r = if lf != 0 {
                     host(libc::syscall(
                         libc::SYS_renameat2,
@@ -1764,6 +1832,10 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 if r.err == 0 {
                     path::invalidate_sys_cache_host(cbuf(&hp));
                     path::invalidate_sys_cache_host(cbuf(&hp2));
+                    post_change(fsevents::kRename, from.as_ref(), to.as_ref());
+                    if lf & 2 != 0 {
+                        post_change(fsevents::kRename, to.as_ref(), from.as_ref());
+                    }
                 }
                 r
             }
@@ -1789,6 +1861,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 let r = host(libc::symlink(guest.as_ptr().cast(), hp.as_ptr().cast()));
                 if r.err == 0 {
                     path::invalidate_sys_cache_host(cbuf(&hp));
+                    event_created(cbuf(&hp));
                 }
                 r
             }
@@ -1828,6 +1901,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                     Sys::fail(d::err(e))
                 } else {
                     path::invalidate_sys_cache_host(cbuf(&hp2));
+                    event_created(cbuf(&hp2));
                     Sys::ok(0)
                 }
             }
@@ -2096,7 +2170,11 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 Sys::fail(d::EROFS_)
             } else {
                 let _places = VolumePlaces::for_path(cbuf(&hp));
-                host(libc::mkfifo(hp.as_ptr().cast(), mode as libc::mode_t))
+                let r = host(libc::mkfifo(hp.as_ptr().cast(), mode as libc::mode_t));
+                if r.err == 0 {
+                    event_created(cbuf(&hp));
+                }
+                r
             }
         }
         B_pathconf | B_fpathconf if a[1] == 11 && d::g_macos_ssv.load(Relaxed) => {

@@ -541,6 +541,7 @@ fn fileport_makefd(name: u32) -> Sys {
     };
     kevent::socket_from_fileport(key, fd.as_raw_fd());
     bsd_net::necp_from_fileport(key, fd.as_raw_fd());
+    crate::fsevents::fd_received(fd.as_raw_fd());
     Sys::ok(fd.into_raw_fd() as u64)
 }
 

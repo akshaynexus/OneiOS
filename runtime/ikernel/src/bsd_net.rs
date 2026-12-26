@@ -3267,6 +3267,7 @@ fn socket_message_inner(fd: c_int, addr: u64, flags: c_int, receive: bool, h: &m
             set_inert_ctl(received_fd, netagent::is_fd(received_fd));
             clear_fd_type_cache(received_fd);
             clear_fd_net_opts(received_fd);
+            crate::fsevents::fd_received(received_fd);
         }
         Sys::ok(r as u64)
     }
