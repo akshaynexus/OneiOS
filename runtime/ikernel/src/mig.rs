@@ -1011,12 +1011,31 @@ pub fn serve(
             *n = r.ports(&[name], &[disp], 1, &[]);
             return 0;
         }
-        MIG_mach_vm_read => {
-            // (address, size) -> data (out-of-line copy), dataCnt; the target task's memory
+        MIG_mach_vm_read | MIG_mach_vm_read_overwrite | MIG_vm_read_overwrite => {
+            let overwrite = rq.id != MIG_mach_vm_read;
+            if kind != Kobj::kTask || rq.data_size < if overwrite { 24 } else { 16 } {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
             let addr: u64 = arg(rq, 0);
             let size: u64 = arg(rq, 8);
+            let dst: u64 = if overwrite { arg(rq, 16) } else { 0 };
             let hp = proc::host_pid_of(ipc::pid_of_task(rq.kobj_data as c_int));
-            if hp < 0 || size == 0 || size > (64u64 << 20) {
+            if !overwrite && (hp <= 0 || size == 0 || size > (64u64 << 20)) {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            if hp <= 0
+                || (size != 0 && (!vm::range_in_guest(addr, size) || (overwrite && !vm::range_in_guest(dst, size))))
+            {
+                *n = r.simple(1, &[]); // KERN_INVALID_ADDRESS
+                return 0;
+            }
+            if size == 0 {
+                *n = r.simple(KERN_SUCCESS, &size.to_ne_bytes());
+                return 0;
+            }
+            if size > (64u64 << 20) {
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
                 return 0;
             }
@@ -1036,6 +1055,19 @@ pub fn serve(
                     *buf = Vec::new();
                 }
                 *n = r.simple(1, &[]); // KERN_INVALID_ADDRESS
+                return 0;
+            }
+            if overwrite {
+                // Stage the entire source first. Overlap is allowed and a short
+                // read must leave the caller's destination unchanged.
+                *n = if crate::bsd_sysctl::copy_out(dst, buf.as_ptr().cast(), buf.len()) {
+                    r.simple(KERN_SUCCESS, &size.to_ne_bytes())
+                } else {
+                    r.simple(1, &[])
+                };
+                if buf.capacity() > kMaxRetainedReplyBuf {
+                    *buf = Vec::new();
+                }
                 return 0;
             }
             let mut sp =
@@ -2051,6 +2083,51 @@ mod tests {
         assert_eq!(serve(&mut c, kind, &rq, out.as_mut_ptr(), out.len() as u32, &mut size, &mut 0), 0);
         assert!(size >= 36);
         std::array::from_fn(|i| u32::from_ne_bytes(out[4 * i..4 * i + 4].try_into().unwrap()))
+    }
+
+    #[test]
+    fn vm_read_checks_task_and_full_guest_ranges_before_copying() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let task = ipc::current_task() as u64;
+        let page = vm::test_guest_page();
+        let input = |src: u64, size: u64, dst: u64| {
+            [src as u32, (src >> 32) as u32, size as u32, (size >> 32) as u32, dst as u32, (dst >> 32) as u32]
+        };
+        let args = input(page, 8, page + 1);
+        for id in [MIG_mach_vm_read, MIG_mach_vm_read_overwrite, MIG_vm_read_overwrite] {
+            assert_eq!(wire_reply(id, Kobj::kHost, task, &args)[8], KERN_INVALID_ARGUMENT as u32);
+            assert_eq!(wire_reply(id, Kobj::kTask, task, &args[..3])[8], KERN_INVALID_ARGUMENT as u32);
+            for src in [vm::kGuestLo - 1, vm::kGuestHiMax - 4, u64::MAX] {
+                assert_eq!(wire_reply(id, Kobj::kTask, task, &input(src, 8, page))[8], 1);
+            }
+            assert_eq!(
+                wire_reply(id, Kobj::kTask, task, &input(page, (64 << 20) + 1, page))[8],
+                KERN_INVALID_ARGUMENT as u32
+            );
+        }
+        let bytes = *b"abcdefgh";
+        assert!(crate::bsd_sysctl::copy_out(page, bytes.as_ptr().cast(), bytes.len()));
+        let ool = wire_reply(MIG_mach_vm_read, Kobj::kTask, task, &args[..4]);
+        assert_eq!((ool[6], ool[10], ool[13]), (1, 8, 8));
+        for id in [MIG_mach_vm_read_overwrite, MIG_vm_read_overwrite] {
+            assert_eq!(wire_reply(id, Kobj::kTask, task, &args[..4])[8], KERN_INVALID_ARGUMENT as u32);
+            assert_eq!(wire_reply(id, Kobj::kTask, task, &input(page, 8, u64::MAX))[8], 1);
+            assert_eq!(&wire_reply(id, Kobj::kTask, task, &input(0, 0, 0))[8..], &[0, 0, 0]);
+            assert!(crate::bsd_sysctl::copy_out(page, bytes.as_ptr().cast(), bytes.len()));
+            assert_eq!(&wire_reply(id, Kobj::kTask, task, &args)[8..], &[0, 8, 0]);
+            let mut after = [0u8; 8];
+            assert!(crate::bsd_sysctl::copy_in(after.as_mut_ptr().cast(), page + 1, 8));
+            assert_eq!(after, bytes);
+        }
+        // SAFETY: the protected half of this private page is unused by other tests.
+        assert_eq!(unsafe { libc::mprotect((page + 8192) as *mut _, 8192, libc::PROT_NONE) }, 0);
+        assert_eq!(wire_reply(MIG_mach_vm_read_overwrite, Kobj::kTask, task, &input(page + 8190, 8, page + 1))[8], 1);
+        let mut after = [0u8; 8];
+        assert!(crate::bsd_sysctl::copy_in(after.as_mut_ptr().cast(), page + 1, 8));
+        assert_eq!(after, bytes);
     }
 
     #[test]
