@@ -301,7 +301,7 @@ pub fn install(args: &[String]) -> Result<()> {
     let device = flags.get_str("device");
     let build = flags.get_str("build");
 
-    if firmware.is_empty() || root_str.is_empty() || ikernel.is_empty() {
+    if firmware.is_empty() || root_str.is_empty() || ikernel.is_empty() || flags.narg() != 0 {
         return Err(Error::Usage);
     }
     let Some(fw) = firmware_for_build(&device, &build) else {
@@ -958,6 +958,29 @@ mod tests {
         assert_eq!(mac.app_cryptex_image, "141-12233-179.dmg");
         assert_eq!(mac.app_cryptex_size, 54_525_952);
         assert!(firmware_for("Unknown1,1").is_none());
+    }
+
+    #[test]
+    fn unexpected_install_operands_leave_the_existing_root_intact() {
+        let stage = crate::util::testutil::TempDir::new();
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        let sentinel = root.join("sentinel");
+        fs::write(&sentinel, b"intact").unwrap();
+        for extra in [["unexpected", "-keep"], ["--", "unexpected"]] {
+            let mut args = vec![
+                "install".into(),
+                "-firmware".into(),
+                stage.path().display().to_string(),
+                "-root".into(),
+                root.display().to_string(),
+                "-ikernel".into(),
+                "ikernel".into(),
+            ];
+            args.extend(extra.map(String::from));
+            assert_eq!(crate::run(&args), 2);
+            assert_eq!(fs::read(&sentinel).unwrap(), b"intact");
+        }
     }
 
     #[test]
