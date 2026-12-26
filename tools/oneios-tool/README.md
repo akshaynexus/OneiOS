@@ -2980,6 +2980,10 @@ Local preparation of a stopped default V54 root also removes the contents of
 [retired boot directories](../../docs/port-handoff/fwprep.md#retired-boot-directories).
 Check-only runs leave the files untouched.
 
+On a stopped iOS root, `fwprep wifi -root DIR` registers the native Wi-Fi service in
+the current location. Adding `-remove` [removes the service from all locations](../../docs/port-handoff/fwprep.md#wi-fi-service-removal)
+and preserves other services and their proxy settings.
+
 The separate `fwprep locale` command handles the
 [legacy iPhone 14 GB sales region](../../docs/port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile)
 without altering V54 or custom identities. Mac registry refresh updates

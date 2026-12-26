@@ -1,5 +1,17 @@
 # Firmware preparation port
 
+## Wi-Fi service removal
+
+Following [iDroid #4702](https://github.com/tiann/iDroid/commit/ccd79e434c43a9056b8d097ca1eae6444a806856),
+`fwprep wifi -root DIR -remove` clears the global `dev.idroid.en0` entry, its links
+and all its IPv4 service order entries, including duplicates in inactive network
+locations. This also repairs dangling links after a previous removal. Registration
+still targets only the current location. An invalid current location leaves the
+file untouched. The command does not edit the guest's known networks.
+
+Run `cargo test --locked -p oneios-fwprep --lib -- wifi::tests` in `tools/oneios-tool`
+to check removal, repeated runs, malformed locations and preservation of VPN and proxy settings.
+
 ## Image read boundaries
 
 [iDroid #3717](https://github.com/tiann/iDroid/commit/980edf9b) and
