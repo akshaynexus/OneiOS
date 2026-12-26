@@ -198,16 +198,50 @@ fn upgrade_mac_media(old: &mut RegValue, template: &RegNode) -> Result<()> {
         }
     }
     for entry in &template.props.0 {
+        // The installed System volume may have a locally chosen UUID.
+        // Fill absent group IDs from the migrated siblings below.
+        if entry.k == b"VolGroupUUID" {
+            continue;
+        }
         if entry.k.starts_with(b"BSD ") || props.get(&entry.k).is_none() {
             props.set(&entry.k, entry.v.clone());
         }
     }
     let children = storage_children(old)?;
+    if template.class == "AppleAPFSVolume" && template.name == "Macintosh HD" {
+        // Older generated registries describe an unmounted System snapshot.
+        children.retain(|c| {
+            !matches!(c, RegValue::Dict(d)
+            if d.get("class") == Some(&v_str("AppleAPFSSnapshot"))
+                && d.get("name") == Some(&v_str("com.apple.os.update-0000000000000000")))
+        });
+    }
     if children.len() != template.children.len() {
         return Err(errorf!("unexpected children of macOS {}", template.class));
     }
     for (child, generated) in children.iter_mut().zip(&template.children) {
         upgrade_mac_media(child, generated)?;
+    }
+    if template.class == "AppleAPFSContainer" && template.children.first().is_some_and(|v| v.name == "Macintosh HD") {
+        let mut volumes = children.iter_mut().take(2).filter_map(|c| {
+            let RegValue::Dict(d) = c else { return None };
+            let RegValue::Dict(p) = d.get_mut("props")? else { return None };
+            Some(p)
+        });
+        let (Some(system), Some(data)) = (volumes.next(), volumes.next()) else {
+            return Err(errorf!("missing macOS System or Data volume"));
+        };
+        let group = system
+            .get("VolGroupUUID")
+            .or_else(|| data.get("VolGroupUUID"))
+            .or_else(|| system.get("UUID"))
+            .cloned()
+            .ok_or_else(|| errorf!("missing macOS System UUID"))?;
+        for props in [system, data] {
+            if props.get("VolGroupUUID").is_none() {
+                props.set("VolGroupUUID", group.clone());
+            }
+        }
     }
     Ok(())
 }
@@ -270,62 +304,47 @@ fn mac_storage(id: &mut Ids) -> RegNode {
         }
     };
     let mut next_minor = 4;
-    let mut volume =
-        |id: &mut Ids, unit: u64, slice: u64, role: &str, name: &str, writable: bool, sealed: bool, snapshot: &str| {
-            let bsd = format!("disk{unit}s{slice}");
-            let minor = next_minor;
-            next_minor += 1;
-            let sealed_str = if sealed { "Yes" } else { "No" };
-            let props = VDict(vec![
-                kv("BSD Name", v_str(&bsd)),
-                kv("RoleValue", Num(role_value(role))),
-                kv("BSD Major", Num(1)),
-                kv("BSD Minor", Num(minor)),
-                kv("BSD Unit", Num(unit)),
-                kv("Role", reg_strs(&[role])),
-                kv("FullName", v_str(name)),
-                kv("UUID", v_str(mac_volume_uuid(&legacy_volume_key(&bsd)))),
-                kv("Content", v_str(APFS_CONTENT)),
-                kv("Content Hint", v_str(APFS_CONTENT)),
-                kv("Writable", Bool(writable)),
-                kv("Sealed", v_str(sealed_str)),
-                kv("Whole", Bool(false)),
-                kv("Leaf", Bool(true)),
-                kv("Removable", Bool(false)),
-                kv("Ejectable", Bool(false)),
-                kv("Encrypted", Bool(false)),
-                kv("Size", Num(64u64 << 30)),
-                kv("Preferred Block Size", Num(4096)),
-                kv("Open", Bool(true)),
-                kv("Status", v_str("Online")),
-            ]);
-            let mut kids = Vec::new();
-            if !snapshot.is_empty() {
-                kids.push(RegNode {
-                    name: snapshot.into(),
-                    class: "AppleAPFSSnapshot".into(),
-                    chain: cat(MEDIA, &["AppleAPFSSnapshot"]),
-                    planes: 1,
-                    id: id.take(),
-                    props: VDict(vec![
-                        kv("BSD Name", v_str(format!("{bsd}s1"))),
-                        kv("Role", reg_strs(&[role])),
-                        kv("Content", v_str(APFS_CONTENT)),
-                        kv("Writable", Bool(false)),
-                    ]),
-                    children: Vec::new(),
-                });
-            }
-            RegNode {
-                name: name.into(),
-                class: "AppleAPFSVolume".into(),
-                chain: cat(MEDIA, &["AppleAPFSVolume"]),
-                planes: 1,
-                id: id.take(),
-                props,
-                children: kids,
-            }
-        };
+    let mut volume = |id: &mut Ids, unit: u64, slice: u64, role: &str, name: &str, writable: bool, sealed: bool| {
+        let bsd = format!("disk{unit}s{slice}");
+        let minor = next_minor;
+        next_minor += 1;
+        let sealed_str = if sealed { "Yes" } else { "No" };
+        let mut props = VDict(vec![
+            kv("BSD Name", v_str(&bsd)),
+            kv("RoleValue", Num(role_value(role))),
+            kv("BSD Major", Num(1)),
+            kv("BSD Minor", Num(minor)),
+            kv("BSD Unit", Num(unit)),
+            kv("Role", reg_strs(&[role])),
+            kv("FullName", v_str(name)),
+            kv("UUID", v_str(mac_volume_uuid(&legacy_volume_key(&bsd)))),
+            kv("Content", v_str(APFS_CONTENT)),
+            kv("Content Hint", v_str(APFS_CONTENT)),
+            kv("Writable", Bool(writable)),
+            kv("Sealed", v_str(sealed_str)),
+            kv("Whole", Bool(false)),
+            kv("Leaf", Bool(true)),
+            kv("Removable", Bool(false)),
+            kv("Ejectable", Bool(false)),
+            kv("Encrypted", Bool(false)),
+            kv("Size", Num(64u64 << 30)),
+            kv("Preferred Block Size", Num(4096)),
+            kv("Open", Bool(true)),
+            kv("Status", v_str("Online")),
+        ]);
+        if matches!(role, "System" | "Data") {
+            props.set("VolGroupUUID", v_str(mac_volume_uuid("disk0s1s1")));
+        }
+        RegNode {
+            name: name.into(),
+            class: "AppleAPFSVolume".into(),
+            chain: cat(MEDIA, &["AppleAPFSVolume"]),
+            planes: 1,
+            id: id.take(),
+            props,
+            children: Vec::new(),
+        }
+    };
 
     let container_chain: Vec<String> = ["AppleAPFSContainer", "IOStorage", "IOService", "IORegistryEntry", "OSObject"]
         .into_iter()
@@ -343,12 +362,12 @@ fn mac_storage(id: &mut Ids) -> RegNode {
             kv("UUID", v_str("DAC00000-0000-4000-8000-0000000000C0")),
         ]),
         children: vec![
-            volume(id, 1, 1, "System", "Macintosh HD", false, true, "com.apple.os.update-0000000000000000"),
-            volume(id, 1, 2, "Data", "Data", true, false, ""),
-            volume(id, 1, 3, "Preboot", "Preboot", true, false, ""),
-            volume(id, 1, 4, "VM", "VM", true, false, ""),
-            volume(id, 1, 5, "Recovery", "Recovery", true, false, ""),
-            volume(id, 1, 6, "Update", "Update", true, false, ""),
+            volume(id, 1, 1, "System", "Macintosh HD", false, true),
+            volume(id, 1, 2, "Data", "Data", true, false),
+            volume(id, 1, 3, "Preboot", "Preboot", true, false),
+            volume(id, 1, 4, "VM", "VM", true, false),
+            volume(id, 1, 5, "Recovery", "Recovery", true, false),
+            volume(id, 1, 6, "Update", "Update", true, false),
         ],
     };
 
@@ -365,9 +384,9 @@ fn mac_storage(id: &mut Ids) -> RegNode {
             kv("UUID", v_str("DAC00000-0000-4000-8000-0000000000C1")),
         ]),
         children: vec![
-            volume(id, 2, 1, "Preboot", "iSCPreboot", true, false, ""),
-            volume(id, 2, 2, "xART", "xART", true, false, ""),
-            volume(id, 2, 3, "Hardware", "Hardware", true, false, ""),
+            volume(id, 2, 1, "Preboot", "iSCPreboot", true, false),
+            volume(id, 2, 2, "xART", "xART", true, false),
+            volume(id, 2, 3, "Hardware", "Hardware", true, false),
         ],
     };
 
@@ -2827,9 +2846,12 @@ mod tests {
                 assert_eq!(volume.props.get("BSD Name"), Some(&v_str(format!("disk{unit}s{slice}"))));
                 assert_eq!(volume.props.get("BSD Unit"), Some(&Num(unit)));
                 assert_eq!(volume.props.get("UUID"), Some(&v_str(mac_volume_uuid(&format!("disk0s{unit}s{slice}")))));
+                let group = (unit == 1 && slice <= 2).then(|| v_str(mac_volume_uuid("disk0s1s1")));
+                assert_eq!(volume.props.get("VolGroupUUID"), group.as_ref());
             }
         }
-        for name in ["disk1s1", "disk1s1s1", "disk1s2", "disk1s3", "disk2s3"] {
+        assert!(!names.contains(b"disk1s1s1".as_slice()));
+        for name in ["disk1s1", "disk1s2", "disk1s3", "disk2s3"] {
             assert!(names.contains(name.as_bytes()), "{name}");
         }
     }
@@ -2846,9 +2868,18 @@ mod tests {
                 volume.props.set("BSD Minor", RegValue::Num(j as u64 + 4));
                 volume.props.del("BSD Unit");
                 volume.props.del("Content Hint");
+                volume.props.del("VolGroupUUID");
                 if volume.name == "Macintosh HD" {
                     volume.props.set("UUID", v_str("DAC03225DA74-0000-4000-8000-000000000001"));
-                    volume.children[0].props.set("BSD Name", v_str("disk0s1s1s1"));
+                    volume.children.push(RegNode {
+                        name: "com.apple.os.update-0000000000000000".into(),
+                        class: "AppleAPFSSnapshot".into(),
+                        chain: vec!["AppleAPFSSnapshot".into()],
+                        planes: 1,
+                        id: 99,
+                        props: VDict(vec![kv("BSD Name", v_str("disk0s1s1s1"))]),
+                        children: vec![],
+                    });
                 } else if volume.name == "Data" {
                     volume.props.set("UUID", v_str("local-uuid"));
                 }
@@ -2862,7 +2893,7 @@ mod tests {
     fn mac_registry_refresh_upgrades_storage_without_device_tree() {
         use crate::registry::{refresh_registry, MAC_REGISTRY_VERSION, REGISTRY_DIR, REGISTRY_FILE, REGISTRY_STAMP};
         use crate::registry_migrate::{read_registry, registry_nodes};
-        for old_stamp in ["mac-2\n", "mac-3\n", "mac-4\n"] {
+        for old_stamp in ["mac-2\n", "mac-3\n", "mac-4\n", "mac-5\n", "mac-6\n"] {
             let tmp = TempDir::new();
             let dir = tmp.join(REGISTRY_DIR);
             fs::create_dir_all(&dir).unwrap();
@@ -2889,6 +2920,7 @@ mod tests {
                     match name.as_slice() {
                         b"disk1s1" => assert_eq!(props.get("UUID"), Some(&v_str(mac_volume_uuid("disk0s1s1")))),
                         b"disk1s2" => {
+                            assert_eq!(props.get("VolGroupUUID"), Some(&v_str(mac_volume_uuid("disk0s1s1"))));
                             assert_eq!(*id, data_id);
                             assert_eq!(props.get("UUID"), Some(&v_str("local-uuid")));
                         }
@@ -2897,11 +2929,10 @@ mod tests {
                     }
                 }
             }
-            for name in
-                ["disk0s1", "disk0s2", "disk1", "disk2", "disk1s1", "disk1s1s1", "disk1s2", "disk1s3", "disk2s3"]
-            {
+            for name in ["disk0s1", "disk0s2", "disk1", "disk2", "disk1s1", "disk1s2", "disk1s3", "disk2s3"] {
                 assert!(names.contains(name.as_bytes()), "{name}");
             }
+            assert!(!names.contains(b"disk1s1s1".as_slice()));
             // Simulate interruption after registry.bin was replaced but before publishing the stamp.
             fs::write(&stamp, old_stamp).unwrap();
             assert!(refresh_registry(tmp.path(), Path::new("")).unwrap());

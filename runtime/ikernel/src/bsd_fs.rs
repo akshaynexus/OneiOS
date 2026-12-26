@@ -978,6 +978,17 @@ fn fd_host_path(fd: c_int, out: &mut PathBuf) -> bool {
     read_fd_path(fd, out).is_ok()
 }
 
+// macOS checks a descriptor against the current name of the file it
+// references. Leave invalid descriptors and non-files to the syscall so
+// they keep their normal EBADF or EINVAL result.
+pub(crate) fn fd_write_denied(fd: c_int) -> bool {
+    if fd < 0 || !d::g_macos_ssv.load(Relaxed) {
+        return false;
+    }
+    let mut host = [0u8; path::kMax];
+    fd_host_path(fd, &mut host) && host[0] == b'/' && crate::bsd::sandbox::host_path_denied(cbuf(&host), true)
+}
+
 fn read_fd_path(fd: c_int, out: &mut PathBuf) -> Result<(), c_int> {
     let mut proc = [0u8; 64];
     unsafe {
@@ -1826,6 +1837,8 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+                Sys::fail(d::EPERM_)
             } else if d::is_read_only_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -1851,6 +1864,9 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 }
             }
         }
+        B_fchmod | B_fchmod_extended | B_fchown | B_fchflags | B_futimes | B_ftruncate
+            if fd_write_denied(a[0] as c_int) => Sys::fail(d::EPERM_),
+        B_fchmod_extended => fchmod_extended(a[0] as c_int, a[1] as u32, a[2] as u32, a[3] as i32),
         B_fchmod => {
             let r = d::set_guest_mode(None, a[0] as c_int, a[1] as u32, true);
             if r != 0 {
@@ -1929,6 +1945,8 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+                Sys::fail(d::EPERM_)
             } else {
                 let r = revision::set_flags(Some(cbuf(&hp)), -1, a[1] as u32);
                 if r != 0 {
@@ -2887,6 +2905,50 @@ mod tests {
         assert_eq!(out.err, 0);
         assert!(copy_in(login.as_mut_ptr().cast(), page, login.len()));
         assert_eq!(cbuf(&login), c"root");
+    }
+
+    #[test]
+    fn macos_descriptor_writes_follow_the_files_current_container() {
+        use std::os::fd::AsRawFd;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        proc::init_first(1);
+        let base = std::env::temp_dir().join(format!("ikernel-fd-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let containers = base.join("Users/test/Library/Containers");
+        let src = containers.join("own/data");
+        let dst = containers.join("other/data");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        path::set_root(&std::ffi::CString::new(base.as_os_str().as_encoded_bytes()).unwrap());
+        d::g_macos_ssv.store(true, Relaxed);
+        let file = std::fs::File::create(&src).unwrap();
+        std::fs::write(&src, b"keep").unwrap();
+        let fd = file.as_raw_fd() as u64;
+        assert_eq!(call(B_fchmod_extended, &[fd, 501, 20, 0o640, 0]), Sys::ok(0));
+        assert!(proc::set_container(0, c"/Users/test/Library/Containers/own"));
+        unsafe { (*proc::cred()).euid = 501 };
+        let keep = u64::MAX;
+        assert_eq!(call(B_fchmod_extended, &[fd, keep, keep, keep, 0]), Sys::ok(0));
+        assert_eq!(call(B_fchmod_extended, &[fd, 502, keep, keep, 0]), Sys::fail(d::EPERM_));
+        assert_eq!(call(B_fchmod_extended, &[keep, keep, keep, keep, 0]), Sys::fail(d::EBADF_));
+        assert_eq!(call(B_fchmod, &[fd, 0o600]), Sys::ok(0));
+        std::fs::rename(&src, &dst).unwrap();
+        let attr = guest_value(*b"com.example.test\0");
+        let denied = Sys::fail(d::EPERM_);
+        for call_id in [B_fchmod, B_fchmod_extended, B_fchown, B_fchflags, B_futimes, B_ftruncate, B_fsetattrlist] {
+            assert_eq!(call(call_id, &[fd, 0, 0, 0, 0]), denied, "call {call_id}");
+        }
+        assert_eq!(call(B_fsetxattr, &[fd, attr, attr, 1, 0, 0]), denied);
+        assert_eq!(call(B_fremovexattr, &[fd, attr, 0]), denied);
+        assert_eq!(quarantine_file(83, guest_value([fd, 4, guest_value(*b"q/x\0")])), denied);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"keep");
+        std::fs::rename(&dst, &src).unwrap();
+        assert_eq!(call(B_ftruncate, &[fd, 2]), Sys::ok(0));
+        assert_eq!(std::fs::read(&src).unwrap(), b"ke");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -4109,6 +4171,33 @@ fn clone_acl(src: &CStr, dst: &CStr) -> c_int {
     }
 }
 
+fn fchmod_extended(fd: c_int, uid: u32, gid: u32, mode: i32) -> Sys {
+    let mut st = unsafe { zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Sys::fail(d::err(errno()));
+    }
+    if uid != u32::MAX || gid != u32::MAX {
+        d::apply_guest_mode(&mut st, None, fd, true, true, false);
+        let cr = proc::cred_copy();
+        let uid = if uid == u32::MAX { st.st_uid } else { uid };
+        let gid = if gid == u32::MAX { st.st_gid } else { gid };
+        if cr.euid != 0 && (uid != st.st_uid || (gid != st.st_gid && (cr.euid != st.st_uid || cr.egid != gid))) {
+            return Sys::fail(d::EPERM_);
+        }
+        let e = d::set_owner(None, fd, uid, gid, true, false);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+    }
+    if mode != -1 {
+        let e = d::set_guest_mode(None, fd, mode as u32, true);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+    }
+    Sys::ok(0)
+}
+
 fn guest_may_write(st: &libc::stat, cr: &proc::Cred) -> bool {
     if cr.euid == 0 {
         return true;
@@ -4382,9 +4471,8 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
     Sys::ok(0)
 }
 
-unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
-    if n == B_fsetattrlist {
-        let fd = a[0] as c_int;
+pub(crate) fn fsetattrlist_fd(fd: c_int, alist: u64, buf: u64, size: u64, options: u64) -> Sys {
+    unsafe {
         let held = if fd < 0 { -1 } else { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         if held < 0 {
             return Sys::fail(d::EBADF_);
@@ -4396,13 +4484,21 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
             && target[0] != b'/'
         {
             Sys::fail(d::EINVAL_)
+        } else if fd_write_denied(held) {
+            Sys::fail(d::EPERM_)
         } else if d::is_read_only_fd(held) {
             Sys::fail(d::EROFS_)
         } else {
-            do_setattrlist(held, a[1], a[2], a[3], a[4])
+            do_setattrlist(held, alist, buf, size, options)
         };
         libc::close(held);
-        return res;
+        res
+    }
+}
+
+unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+    if n == B_fsetattrlist {
+        return fsetattrlist_fd(a[0] as c_int, a[1], a[2], a[3], a[4]);
     }
     let isat = n == B_setattrlistat;
     let dirfd = if isat { a[0] as i64 } else { i64::from(d::AT_FDCWD_) };
@@ -4605,6 +4701,9 @@ unsafe fn change_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     let nofollow = options & 1 != 0;
     let fd = a[0] as c_int;
     let sealed = if by_fd {
+        if fd_write_denied(fd) {
+            return Sys::fail(d::EPERM_);
+        }
         d::is_read_only_fd(fd)
     } else {
         let e = at(d::AT_FDCWD_, a[0], !nofollow, hp, None);
@@ -4812,6 +4911,9 @@ unsafe fn quarantine_attr(held: c_int, write: bool, size: u64, data: u64) -> Sys
     buf[0] = b'q';
     buf[1] = b'/';
     if write {
+        if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+            return Sys::fail(d::EPERM_);
+        }
         if d::is_read_only_host_path(cbuf(&hp)) {
             return Sys::fail(d::EROFS_);
         }

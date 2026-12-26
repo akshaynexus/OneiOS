@@ -551,7 +551,20 @@ fn target_requires_extension(self_container: &[u8], guest_path: &[u8]) -> Option
     protected_store(&target_norm).then_some(target_norm)
 }
 
+// XProtect and Apple-managed packages live on writable Data. Their
+// protections precede both the root and the container exceptions.
+fn mac_data_protected(guest: &[u8]) -> bool {
+    let Some(clean) = normalize_resolve_dotdot(guest) else { return false };
+    let path = clean.strip_prefix(b"/System/Volumes/Data").filter(|s| s.starts_with(b"/")).unwrap_or(&clean);
+    within(path, b"/Library/Apple")
+        || within(path, b"/private/var/protected/xprotect")
+        || within(path, b"/var/protected/xprotect")
+}
+
 fn evaluate_guest_path_denied(guest_path: &[u8], need_write: bool) -> bool {
+    if need_write && d::g_macos_ssv.load(Ordering::Relaxed) && mac_data_protected(guest_path) {
+        return true;
+    }
     let euid = proc::cred_copy().euid;
     if euid == 0 || !is_potentially_protected_path(guest_path) {
         return false;
@@ -727,6 +740,12 @@ fn check_path(pid: i32, guest: &CStr, write: bool) -> Result<bool, c_int> {
         return Err(d::ESRCH_);
     };
     let mut owner = [0; bsd_fs::K_DARWIN_PATH_MAX];
+    if write
+        && d::g_macos_ssv.load(Ordering::Relaxed)
+        && (mac_data_protected(guest.to_bytes()) || d::is_macos_sealed_guest_path(guest))
+    {
+        return Ok(true);
+    }
     if uid == 0 || !proc::container_of_pid(pid, &mut owner) {
         return Ok(false);
     }
@@ -793,6 +812,29 @@ mod tests {
     use super::*;
     use crate::{bsd, gen, trap::Ctx};
     use std::ptr::null_mut;
+
+    #[test]
+    fn mac_data_protection_covers_aliases_and_component_boundaries() {
+        for path in [
+            c"/Library/Apple",
+            c"/Library/Other/../Apple/System",
+            c"/var/protected/xprotect/db",
+            c"/System/Volumes/Data/private/var/protected/xprotect",
+            c"/System/Volumes/Data/var/protected/xprotect",
+            c"/System/Volumes/Data/Library/Apple/",
+        ] {
+            assert!(mac_data_protected(path.to_bytes()), "{path:?}");
+        }
+        for path in [
+            c"/Library/Appleton",
+            c"/Library/Apple/../Fonts",
+            c"/var/protected/xprotect2",
+            c"/System/Volumes/DataTest/Library/Apple",
+            c"/usr/local/bin",
+        ] {
+            assert!(!mac_data_protected(path.to_bytes()), "{path:?}");
+        }
+    }
 
     #[test]
     fn temporary_exceptions_do_not_reach_credentials_or_siblings() {

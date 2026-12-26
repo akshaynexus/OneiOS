@@ -2300,6 +2300,9 @@ fn build_registry() {
     sanitize_camera_orientation();
     sync_display_timing();
     prune_unbacked_display_subsystems();
+    if identity::mac() {
+        prepare_mac_volume_group(building_nodes());
+    }
     size_disk();
     add_virtual_services();
     // SAFETY: build_registry runs under REGISTRY_LOCK.
@@ -7108,6 +7111,74 @@ fn hash_bytes(s: &[u8]) -> u64 {
     h
 }
 
+// Also handle a retained tree before its first firmware refresh. Only
+// discard the generated, unmounted snapshot, keeping node indices stable.
+fn prepare_mac_volume_group(nodes: &mut [Node]) {
+    let Some(system) = nodes.iter().position(|n| n.cls == b"AppleAPFSVolume" && n.name == b"Macintosh HD") else {
+        return;
+    };
+    let parent = nodes[system].parent;
+    let Some(group) = nodes[system]
+        .props
+        .get(b"VolGroupUUID")
+        .or_else(|| nodes[system].props.get(b"UUID"))
+        .filter(|v| v.t == T::kString && !v.s.is_empty())
+        .cloned()
+    else {
+        return;
+    };
+    let snapshots = nodes[system].children.clone();
+    for index in snapshots {
+        if nodes
+            .get(index as usize)
+            .is_some_and(|v| v.cls == b"AppleAPFSSnapshot" && v.name == b"com.apple.os.update-0000000000000000")
+        {
+            nodes[index as usize] = Node::default();
+            nodes[system].children.retain(|&i| i != index);
+        }
+    }
+    for n in nodes {
+        if n.parent == parent
+            && n.cls == b"AppleAPFSVolume"
+            && matches!(n.name.as_slice(), b"Macintosh HD" | b"Data")
+            && n.props.get(b"VolGroupUUID").is_none()
+        {
+            set_prop(&mut n.props, b"VolGroupUUID", group.clone());
+        }
+    }
+}
+
+fn apfs_members<'a>(nodes: &'a [Node], container: &'a Node) -> impl Iterator<Item = &'a Node> {
+    container.children.iter().filter_map(|&idx| nodes.get(idx as usize)).filter(|n| n.cls == b"AppleAPFSVolume")
+}
+
+// Selector 44 returns indices into the same list as selector 9. Only
+// actual volumes count, even when a container has other child services.
+fn apfs_group(nodes: &[Node], container: &Node, input: &[u8], output: &mut [u8]) -> Result<u32, i32> {
+    if input.len() < 17 || output.len() < 108 {
+        return Err(kIOReturnBadArgument);
+    }
+    output[..108].fill(0);
+    let limit = input[16].min(100);
+    let mut found = false;
+    for (index, volume) in apfs_members(nodes, container).enumerate() {
+        let Some(uuid) = volume.props.get(b"VolGroupUUID").filter(|v| v.t == T::kString) else { continue };
+        let mut bytes = [0; 16];
+        if crate::device_id::parse_uuid(&uuid.s, &mut bytes, &mut [0; 37]) && bytes == input[..16] {
+            found = true;
+            if output[0] < limit && index <= u8::MAX as usize {
+                output[8 + output[0] as usize] = index as u8;
+                output[0] += 1;
+            }
+        }
+    }
+    if found {
+        Ok(108)
+    } else {
+        Err(kIOReturnNotFound)
+    }
+}
+
 /// Only the synthetic volumes present in the boot registry can answer
 /// DiskArbitration's metadata probes. External images use their own tools.
 pub(crate) fn apfs_volume(bsd: &str) -> Option<(String, String)> {
@@ -8460,11 +8531,29 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
                 let idx = u32::from_le_bytes(inband[0..4].try_into().unwrap());
                 const kRoles: [u16; 7] = [0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140];
-                if idx >= 7 {
+                let container = &g_nodes()[cn.node as usize];
+                let role = if identity::mac() {
+                    apfs_members(g_nodes(), container)
+                        .nth(idx as usize)
+                        .and_then(|v| v.props.get(b"RoleValue"))
+                        .and_then(|v| u16::try_from(v.integer()).ok())
+                } else {
+                    kRoles.get(idx as usize).copied()
+                };
+                let Some(role) = role else {
                     out.ret = kIOReturnNotFound;
                     return true;
+                };
+                obytes[..2].copy_from_slice(&role.to_le_bytes());
+                inband_out = 2;
+            } else if cls == b"AppleAPFSContainer" && selector == 44 {
+                match apfs_group(g_nodes(), &g_nodes()[cn.node as usize], &inband, &mut obytes) {
+                    Ok(length) => inband_out = length,
+                    Err(code) => {
+                        out.ret = code;
+                        return true;
+                    }
                 }
-                obytes[0..2].copy_from_slice(&kRoles[idx as usize].to_le_bytes());
             } else if cn.type_ == kHidFastPathClientType {
                 // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
                 // event), none when the host's sensor is not on (the last one too old).
@@ -9156,6 +9245,45 @@ mod tests {
         assert_eq!(sizes(&update), [PLACEHOLDER]);
         apply_disk_size(&mut update, Some(HOST_SIZE), DiskProfile::Phone { update: true });
         assert_eq!(sizes(&update), [HOST_SIZE]);
+    }
+
+    #[test]
+    fn mac_volume_group_preserves_ids_and_filters_non_volumes() {
+        let mut nodes = vec![
+            Node { children: vec![1, 2, 3, 4], ..Node::default() },
+            Node {
+                cls: b"AppleAPFSVolume".to_vec(),
+                name: b"Macintosh HD".to_vec(),
+                parent: 0,
+                children: vec![5],
+                ..Node::default()
+            },
+            Node::default(),
+            Node { cls: b"AppleAPFSVolume".to_vec(), name: b"Data".to_vec(), parent: 0, ..Node::default() },
+            Node { cls: b"AppleAPFSVolume".to_vec(), name: b"VM".to_vec(), parent: 0, ..Node::default() },
+            Node {
+                cls: b"AppleAPFSSnapshot".to_vec(),
+                name: b"com.apple.os.update-0000000000000000".to_vec(),
+                parent: 1,
+                ..Node::default()
+            },
+        ];
+        set_prop(&mut nodes[1].props, b"UUID", vstr(b"aBaBaBaB-abab-abab-abab-abababababab"));
+        set_prop(&mut nodes[3].props, b"UUID", vstr(b"custom-data"));
+        prepare_mac_volume_group(&mut nodes);
+        assert!(nodes[1].children.is_empty());
+        assert_eq!(nodes[3].props.get(b"UUID").unwrap().s, b"custom-data");
+        let mut output = [255; 108];
+        let mut input = [0xab; 17];
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output), Ok(108));
+        assert_eq!(&output[..11], &[2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        input[16] = 1;
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output), Ok(108));
+        assert_eq!((output[0], output[9]), (1, 0));
+        input[0] = 0;
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output), Err(kIOReturnNotFound));
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input[..16], &mut output), Err(kIOReturnBadArgument));
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output[..107]), Err(kIOReturnBadArgument));
     }
 
     #[test]

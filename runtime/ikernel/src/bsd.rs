@@ -3955,6 +3955,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 let res = unsafe {
                     if d::is_read_only_fd(held) {
                         Sys::fail(d::EROFS_)
+                    } else if bsd_fs::fd_write_denied(held) {
+                        Sys::fail(d::EPERM_)
                     } else {
                         let mut st = zeroed::<libc::stat>();
                         if fstat(held, &mut st) != 0 {

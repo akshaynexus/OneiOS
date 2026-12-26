@@ -1052,7 +1052,7 @@ fn copy_staged_file(
 // Some hosts reject hard links even when both sibling files are writable.
 // Publish a complete, independent copy only for known staged names. Keep
 // the directory open so cleanup and the no-replace rename use the same parent.
-fn publish_staged(src: &CStr, dst: &CStr, denied: c_int) -> Result<(), c_int> {
+fn publish_staged(src: &CStr, dst: &CStr, denied: c_int, allow_symlink: bool) -> Result<(), c_int> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1073,14 +1073,18 @@ fn publish_staged(src: &CStr, dst: &CStr, denied: c_int) -> Result<(), c_int> {
         if libc::fstatat(dir, source.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) != 0 {
             return Err(errno());
         }
+        let symlink = st.st_mode & libc::S_IFMT == libc::S_IFLNK && allow_symlink;
         let valid = |st: &libc::stat| -> Result<(), c_int> {
             match st.st_mode & libc::S_IFMT {
                 libc::S_IFREG if st.st_nlink == 1 => Ok(()),
+                libc::S_IFREG => Err(denied),
                 libc::S_IFDIR => Err(libc::EPERM),
-                _ => Err(denied),
+                _ => Err(if allow_symlink { libc::EPERM } else { denied }),
             }
         };
-        valid(&st)?;
+        if !symlink {
+            valid(&st)?;
+        }
         let mut existing: libc::stat = core::mem::zeroed();
         if libc::fstatat(dir, target.as_ptr(), &mut existing, libc::AT_SYMLINK_NOFOLLOW) == 0 {
             return Err(libc::EEXIST);
@@ -1088,27 +1092,52 @@ fn publish_staged(src: &CStr, dst: &CStr, denied: c_int) -> Result<(), c_int> {
         if errno() != libc::ENOENT {
             return Err(errno());
         }
-        let fd =
-            libc::openat(dir, source.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW);
-        if fd < 0 {
-            return Err(if errno() == libc::ELOOP { denied } else { errno() });
-        }
-        let mut input = std::fs::File::from_raw_fd(fd);
-        if libc::fstat(fd, &mut st) != 0 {
-            return Err(errno());
-        }
-        valid(&st)?;
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let tmp = c(format!(".idroid-link-{}-{seq}", libc::getpid()).as_bytes());
         if tmp == target {
             return Err(denied);
         }
-        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
-        let out = libc::openat(dir, tmp.as_ptr(), flags, 0o600 as libc::c_uint);
-        if out < 0 {
-            return Err(errno());
-        }
-        let result = copy_staged_file(src, dst, &mut input, std::fs::File::from_raw_fd(out), st);
+        let result = if symlink {
+            // BOMCopier stages framework links as links. Preserve the stored
+            // target verbatim, including relative and dangling targets.
+            let mut text = [0u8; kMax];
+            let n = libc::readlinkat(dir, source.as_ptr(), text.as_mut_ptr().cast(), text.len());
+            if n < 0 {
+                return Err(errno());
+            }
+            if n as usize == text.len() {
+                return Err(libc::ENAMETOOLONG);
+            }
+            if libc::symlinkat(text.as_ptr().cast(), dir, tmp.as_ptr()) != 0 {
+                return Err(errno());
+            }
+            let times = [
+                libc::timespec { tv_sec: st.st_atime, tv_nsec: st.st_atime_nsec },
+                libc::timespec { tv_sec: st.st_mtime, tv_nsec: st.st_mtime_nsec },
+            ];
+            libc::utimensat(dir, tmp.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW);
+            Ok(())
+        } else {
+            let fd = libc::openat(
+                dir,
+                source.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+            );
+            if fd < 0 {
+                return Err(if errno() == libc::ELOOP { denied } else { errno() });
+            }
+            let mut input = std::fs::File::from_raw_fd(fd);
+            if libc::fstat(fd, &mut st) != 0 {
+                return Err(errno());
+            }
+            valid(&st)?;
+            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+            let out = libc::openat(dir, tmp.as_ptr(), flags, 0o600 as libc::c_uint);
+            if out < 0 {
+                return Err(errno());
+            }
+            copy_staged_file(src, dst, &mut input, std::fs::File::from_raw_fd(out), st)
+        };
         let result = result.and_then(|()| {
             if libc::syscall(
                 libc::SYS_renameat2,
@@ -1145,11 +1174,15 @@ pub fn link_fallback(src: &CStr, dst: &CStr, error: c_int) -> c_int {
     if !network_cache_link(src_guest, dst_guest) {
         let Some(slash) = src_guest.iter().rposition(|&b| b == b'/') else { return error };
         let Some(target) = dst_guest.strip_prefix(&src_guest[..=slash]) else { return error };
-        if !target.contains(&b'/')
-            && webkit_cache_dir(src_guest).is_none()
-            && staged_name(&src_guest[slash + 1..], target)
-        {
-            return publish_staged(src, dst, error).err().unwrap_or(0);
+        if target.contains(&b'/') || webkit_cache_dir(src_guest).is_some() || webkit_cache_dir(dst_guest).is_some() {
+            return error;
+        }
+        let source = &src_guest[slash + 1..];
+        if staged_name(source, target) {
+            return publish_staged(src, dst, error, false).err().unwrap_or(0);
+        }
+        if darwin::g_macos_ssv.load(Ordering::Relaxed) && source.starts_with(b".BC.") {
+            return publish_staged(src, dst, error, true).err().unwrap_or(0);
         }
         return error;
     }
@@ -2690,6 +2723,30 @@ mod tests {
         assert_eq!(time, birth);
         assert_eq!(std::fs::read(dst).unwrap(), bytes);
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bomcopier_publishes_framework_links_and_files_only_on_macos() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let dir = test_root().join("private/var/bom");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let name = |s: &str| c(dir.join(s).as_os_str().as_encoded_bytes());
+        let link = |src: &str, dst: &str| link_fallback(&name(src), &name(dst), libc::EACCES);
+        symlink("Versions/Current/Example", dir.join(".BC.D_12")).unwrap();
+        std::fs::write(dir.join(".BC.T_13"), b"payload").unwrap();
+        assert_eq!(link(".BC.D_12", "Example"), libc::EACCES);
+        assert_eq!(link(".BC.T_13", "data"), libc::EACCES);
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        assert_eq!(link(".BC.D_12", "sub/Example"), libc::EACCES);
+        assert_eq!(link(".BC.D_12", "Example"), 0);
+        assert_eq!(link(".BC.D_12", "Example"), libc::EEXIST);
+        std::fs::remove_file(dir.join(".BC.D_12")).unwrap();
+        assert_eq!(std::fs::read_link(dir.join("Example")).unwrap(), std::path::Path::new("Versions/Current/Example"));
+        assert_eq!(link(".BC.T_13", "data"), 0);
+        std::fs::remove_file(dir.join(".BC.T_13")).unwrap();
+        assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"payload");
     }
 
     #[test]

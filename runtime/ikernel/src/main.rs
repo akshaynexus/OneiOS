@@ -726,6 +726,8 @@ mod main_cpp {
             bsd_fs::init_volumes();
             if identity::mac() && scratch.is_null() && eq(program, c"/sbin/launchd") {
                 diskimage::boot();
+                // Installer helpers inherit launchd's guest mask, not the host launcher's.
+                libc::umask(0o022);
             }
             crate::home_cores::init(core_programs);
             battery::init(); // before the first fork: every guest process reads the same report
