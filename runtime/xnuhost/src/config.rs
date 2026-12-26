@@ -1847,15 +1847,7 @@ impl Config {
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
             "native-cellular" => self.native_cellular = Some(flag(value)?),
             "native-cellular-apn" => {
-                // Match pdn.c's apn_bytes_valid before opening the radio session.
-                if value.len() > 100
-                    || !value.split('.').all(|label| {
-                        (1..=63).contains(&label.len())
-                            && !label.starts_with('-')
-                            && !label.ends_with('-')
-                            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    })
-                {
+                if !oneios_switches::valid_apn(value) {
                     return Err(BadSetting.into());
                 }
                 self.native_cellular_apn = Some(value.to_owned());
