@@ -232,6 +232,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         source.get(start..stop).ok_or_else(|| format!("camera provider: reversed {begin:?}..{end:?}"))
     }
     let bgra = source.contains("#include \"nv12.h\"");
+    let metering = source.contains("static void start_controls(");
     // #722 added a third stream device. The OneiOS host selects all rear
     // lenses on its existing back stream with ONEIOS_OP_SELECT_ROLE. Keep
     // the two-device --src layout as well as the current port-aware one.
@@ -1140,6 +1141,17 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "set() controls and TorchLevel",
     )?;
+    if metering {
+        // The OneiOS AF/AE regions are separate, full-resolution rectangles.
+        // Compact iDroid metering bytes collide with our camera control tags.
+        out = replace_once(&out, "  send_metering(state, k, (id)v);\n", "", "camera metering wire")?;
+        out = replace_once(
+            &out,
+            section(&out, "static void start_controls(", "static int set(CFTypeRef o,")?,
+            "",
+            "camera metering replay",
+        )?;
+    }
     let start_guard = "static int start_stream(CFTypeRef stream) {\n  struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n  pthread_mutex_lock(&state->lock);\n";
     out = replace_once(
         &out,
@@ -1614,7 +1626,11 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     )?;
     out = replace_once(
         &out,
-        "  state->control = control + 1;\n  state->pumping = true;",
+        if metering {
+            "  start_controls(state, control);\n  state->pumping = true;"
+        } else {
+            "  state->control = control + 1;\n  state->pumping = true;"
+        },
         concat!(
             "  // Commit the latest requested mode after open() and both session checks.\n",
             "  int wire[3] = {0};\n",
@@ -6136,6 +6152,8 @@ int main(void) {
             assert!(patched.contains("#define ONEIOS_CAMERA_BGRA 1"));
             assert!(!patched.contains("[video release];"));
         }
+        assert!(!patched.contains("send_metering(state,"));
+        assert!(!patched.contains("start_controls(state, control)"));
         assert!(patched.contains("state->videoFormatNames.count > 0 && state->videoFPS > 0"));
         assert!(patched.contains("ONEIOS_OP_SET_FPS, (uint32_t)state->videoFPS"));
         assert!(!patched.contains("/dev/idroid-camera-ultrawide-stream"));
