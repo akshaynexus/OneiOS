@@ -1,6 +1,6 @@
 # OneiOS
 
-> [!WARNING]
+> [!EXPERIMENTAL NOTICE]
 > **In progress (host-tested only, not yet phone-booted): Apple ID sign-in, App Store, and FairPlay.**
 > The on-device Anisette/ADI provider (`oneios-anisetted` with `fpdec`), mandatory SAP/Absinthe/NAC signer (`sapd`), iOS 27 sign-in/sign-out compat hooks, hosted XNU FairPlay pager (`0136`–`0139`), and native iKernel FairPlayIOKit bridge are integrated in source and host-tested, but not yet validated on a phone boot. Signed-in Apple ID, App Store downloads, and FairPlay-protected apps are not yet proven on hardware.
 > **Please don't open issues for unbooted Apple ID or FairPlay flows yet.** Report unrelated bugs separately.
@@ -12,7 +12,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/akshaynexus/OneiOS?label=Stars&style=flat-square&color=D97706)](https://github.com/akshaynexus/OneiOS/stargazers)
 [![Contributors](https://img.shields.io/github/contributors/akshaynexus/OneiOS?label=Contributors&style=flat-square&color=7957D5)](https://github.com/akshaynexus/OneiOS/graphs/contributors)
 
-Run **iOS 27** alongside One UI on a rooted **Samsung Galaxy S24 Ultra** (`SM-S928B`), OneiOS's primary test device. Other phones have different levels of support; check the [device list](#devices) for your exact model and iOS version. Nothing is flashed: the iOS image lives in a folder and Android's Linux kernel keeps running.
+Run ****macOS 27.2.1 (EXPERIMENTAL)**** alongside One UI on a rooted **Samsung Galaxy S23 Ultra** (`SM-S928B`), OneMacOS's primary test device. Other phones have different levels of support; check the [device list](#devices) for your exact model and macOS/iOS version. Nothing is flashed: the macOS guest files live in a folder and Android's Linux kernel keeps running.
 The Galaxy A55 port is experimental; see the [A55 boot notes](docs/a55.md).
 The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone Duo, `iPhone19,4` / `24B91034`), Z Flip5 and Flip7, S23+ and S23 Ultra. These new profiles have not been booted.
 
@@ -35,7 +35,7 @@ Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS u
 
 Both engines share:
 
-- **Zero flashing:** The iOS image set stays in a directory alongside One UI; One UI's kernel and partitions remain untouched.
+- **Zero flashing:** The macOS image set stays in a directory alongside One UI; One UI's kernel and partitions remain untouched.
 - **Hardware bridges (`onebridges` + Project Treble):** Shared host drivers for `/dev/kgsl-3d0` (Turnip + Metal acceleration), DRM/KMS 120 Hz VRR takeover, evdev touch & S Pen, AAudio, Wi-Fi, Bluetooth, Camera (`ICameraProvider` AIDL + NDK), GNSS (`IGnss` AIDL), Baseband (QRTR/QMUX), brightness/ALS, haptics, and HEVC hardware codecs.
 - **Safe return to One UI:** Hold **Volume Up + Volume Down** (with a `SIGKILL` backstop) to return in place to One UI. `xnuhost` never grabs side keys exclusively, never runs realtime threads, and never writes `/sys/power`.
 
