@@ -368,6 +368,15 @@ fn stage_module(source: &Path, name: &str, build: &Path) -> Result<()> {
     fs::write(build.join("Makefile"), makefile).map_err(|e| format!("{}: {e}", build.display()))
 }
 
+// These DDKs enable module BTF, but a native host may lack Kbuild's final metadata tool.
+fn btf_make_args(has_pahole: bool) -> &'static [&'static str] {
+    if has_pahole {
+        &[]
+    } else {
+        &["CONFIG_DEBUG_INFO_BTF_MODULES="]
+    }
+}
+
 /// Compile one external module and publish it at the caller's chosen .ko path only after stripping succeeds.
 pub(super) fn build_module(ctx: &Ctx, ddk: &super::Ddk, source: &Path, name: &str, output: &Path) -> Result<()> {
     if !cfg!(any(target_os = "linux", target_os = "android"))
@@ -389,6 +398,7 @@ pub(super) fn build_module(ctx: &Ctx, ddk: &super::Ddk, source: &Path, name: &st
     let original = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(tree.clang_bin.iter().cloned().chain(env::split_paths(&original)))
         .map_err(|e| format!("DDK PATH: {e}"))?;
+    let has_pahole = env::split_paths(&path).any(|dir| is_executable(&dir.join("pahole")));
     let label = format!("{name}.ko ({} DDK)", ddk.kmi);
     let log = if name == "gh_hugepage_reserve" {
         ctx.log(&format!("gh-hugepage-reserve-{}", ddk.gki))
@@ -402,6 +412,7 @@ pub(super) fn build_module(ctx: &Ctx, ddk: &super::Ddk, source: &Path, name: &st
             .arg(&tree.kdir)
             .arg(format!("M={}", build.path().display()))
             .args(["ARCH=arm64", "LLVM=1", "LLVM_IAS=1", "modules"])
+            .args(btf_make_args(has_pahole))
             .arg(format!("-j{}", ctx.jobs))
             .env("PATH", &path)
             .env("JOBS", ctx.jobs.to_string()),
@@ -423,6 +434,12 @@ pub(super) fn build_module(ctx: &Ctx, ddk: &super::Ddk, source: &Path, name: &st
 mod tests {
     use super::super::DDKS;
     use super::*;
+
+    #[test]
+    fn module_btf_only_needs_overriding_without_pahole() {
+        assert!(btf_make_args(true).is_empty());
+        assert_eq!(btf_make_args(false), &["CONFIG_DEBUG_INFO_BTF_MODULES="]);
+    }
 
     #[test]
     fn every_kmi_has_an_archive_size_and_digest_for_each_part() {

@@ -376,6 +376,7 @@ Use `oneios-tool build gunyah host --no-docker` to compile host modules directly
 `oneios-tool build all --profile 24C69 --with-gunyah-guest-kit --no-docker` and
 `oneios-tool release VERSION --skip-tests --no-docker` use the same [native build](../../docs/gunyah.md#the-build-in-order).
 The flag preserves the selected components. It never enables Gunyah on its own.
+Install `pahole` to retain module BTF in native builds. The tool skips that metadata step when it is absent.
 `build package --with-gunyah` puts `out/gunyah/host` in the package's `lib/gunyah`. docs/gunyah.md section 9 gives the
 order of the whole build. Exit status: 0; 1 for a failed component (`build gunyah: WHY`); 2 for a wrong command line.
 

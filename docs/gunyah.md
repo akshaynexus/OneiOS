@@ -408,6 +408,9 @@ Install make and awk. To compile the static arm64 `kapi_check` helper, use `aarc
 a private sysroot. Without an arm64 compiler, it can use unzip to extract the pinned v12 helper only
 if the source and ABI inputs match that release. Both the archive and the executable are verified.
 
+With `pahole` on the compiler's PATH, Kbuild retains its module BTF settings. On hosts without
+it, the native builder skips module BTF generation using [the change from #561](https://github.com/akshaynexus/OneiOS/commit/130c5f39).
+
 ### On-phone setup with the guest kit
 
 On Linux, `oneios-tool build gunyah guest-kit` builds the EFI loaders, a virtual hardware template and one

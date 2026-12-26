@@ -2911,6 +2911,7 @@ For a Gunyah build without Docker, use `oneios-tool build gunyah host --no-docke
 `oneios-tool build all --profile 24C69 --with-gunyah-guest-kit --no-docker` or
 `oneios-tool release VERSION --skip-tests --no-docker`. The flag only changes the module compiler.
 It keeps all requested host files. Builds without Gunyah modules never require a running daemon.
+The native compiler skips module BTF generation if the host lacks `pahole`.
 
 `oneios-tool app install --release v0.1.121` selects a OneiOS release by tag and verifies
 the manager APK's SHA-256. See [section 7](#install-the-oneios-android-manager) for the manual
