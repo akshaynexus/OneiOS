@@ -951,6 +951,9 @@ fn notices(
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file() {
             notice.push_str("The OneiOS Ultra layout helper is built from userland/ultra-island (MIT, LICENSE).\n");
         }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_BOOT_GUARD).is_file() {
+            notice.push_str("The SpringBoard startup guard is built from userland/boot-guard (GPL-3.0-or-later, LICENSE.ikernel).\n");
+        }
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).is_dir() {
             notice.push_str("The OneiOS companion app is built from userland/OneiOSApp/LinuxUIKit (MIT, LICENSE).\n");
         }

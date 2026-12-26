@@ -392,6 +392,7 @@ struct Table {
     backboard_input: AtomicU32,     // 1 once backboardd opened a HID service
     backboard_swaps: AtomicU32,     // 1 once backboardd's swap worker published readiness
     backboard_restarted: AtomicU32, // 1 once startup hang recovery has claimed its single restart
+    springboard_guard: AtomicU32,   // one claim per native session, shared by launchd and all its children
     stack_logs: AtomicU32,          // bumped when a thread asked for its stack has logged it
     events: AtomicU32,              // bumped on every process event; slot 0's process watcher sleeps on it
     slots: [*mut c_void; 8],        // shared kernel objects other modules keep (by name below)
@@ -825,6 +826,7 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 // dylib is present in the guest root (ikernel's AMFI policy already allows library insertion).
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
 const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
+const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
@@ -1053,7 +1055,25 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
     if sapd_on && n != 0 && out[0] != kCameraZoomDylibPath.to_bytes() && out[0] != kUltraIslandDylibPath.to_bytes() {
         logf!("ikernel: sapd-compat: injecting %zu shim(s) into %s", n, program.as_ptr());
     }
+    if path == crate::home_cores::kSpringBoard && n < out.len() {
+        // SAFETY: the shared process table lives until the end of the native session.
+        if let Some(t) = unsafe { table_ptr().as_ref() } {
+            if t.springboard_guard.load(Ordering::Relaxed) != 0
+                && claim_springboard_guard(&t.springboard_guard, path, identity::get().os_build())
+            {
+                out[n] = kBootGuardPath.to_bytes();
+                n += 1;
+                logf!("ikernel: S25 FE: arming SpringBoard startup guard once (24C69)");
+            }
+        }
+    }
     n
+}
+
+fn claim_springboard_guard(ticket: &AtomicU32, program: &[u8], build: &CStr) -> bool {
+    program == crate::home_cores::kSpringBoard
+        && build == c"24C69"
+        && ticket.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
 }
 
 fn wants_vpn_auth_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
@@ -1312,11 +1332,15 @@ pub fn init_first(pid: i32) {
         HAVE_FAIRPLAY.store(guest_regular_file_exists(kFairPlayDylibPath), Ordering::Relaxed);
     }
     crate::bsd_fs::revision::init();
+    let guard = pid == 1
+        && std::env::var("ONEIOS_S25_FE_BOOT_GUARD").as_deref() == Ok("1")
+        && guest_regular_file_exists(kBootGuardPath);
     let t = shm::make::<Table>(1);
     g.store(t, Ordering::Relaxed);
     // SAFETY: t is freshly allocated from shm, single-threaded start-up.
     unsafe {
         (*t).next_pid = pid + 1;
+        (*t).springboard_guard.store(u32::from(guard), Ordering::Relaxed);
         (*t).pressure_note.store(PRESSURE_NORMAL, Ordering::SeqCst);
         (*t).mem_level.store(80, Ordering::SeqCst); // until the first pressure look, as this level always answered
         shared_slot(c"personas", 32 * 1024);
@@ -5630,6 +5654,21 @@ pub(crate) mod tests {
         assert_eq!(wants_camera_zoom(b"/Applications/Camera.app/PlugIns/CameraWidget.appex/CameraWidget", true), None);
         assert_eq!(wants_camera_zoom(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true), None);
     }
+    #[test]
+    fn post_logo_recovery_is_only_for_the_initial_24c69_springboard() {
+        let program = crate::home_cores::kSpringBoard;
+        let ticket = AtomicU32::new(1);
+        for path in [b"/tmp/SpringBoard".as_slice(), b"/usr/libexec/backboardd"] {
+            assert!(!claim_springboard_guard(&ticket, path, c"24C69"));
+        }
+        for build in [c"", c"24A446", c"24B156"] {
+            assert!(!claim_springboard_guard(&ticket, program, build));
+        }
+        assert!(claim_springboard_guard(&ticket, program, c"24C69"));
+        assert!(!claim_springboard_guard(&ticket, program, c"24C69"));
+        assert!(!claim_springboard_guard(&AtomicU32::new(0), program, c"24C69"));
+    }
+
     #[test]
     fn vpn_auth_is_selected_only_for_nehelper() {
         assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", true), Some(kVpnAuthDylibPath.to_bytes()));

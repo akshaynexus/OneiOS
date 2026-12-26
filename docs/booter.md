@@ -2801,6 +2801,11 @@ One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+For a Galaxy S25 FE iOS session the host requests the [SpringBoard startup guard](native-runtime.md#s25-fe-springboard-startup).
+iKernel limits it to the initial SpringBoard on 24C69 and claims it only when the helper is present.
+Adding `oneios-s25-fe-boot-guard=0` to the guest boot arguments disables it. Existing BackBoard recovery,
+the return guard and the 55 °C battery limit are unchanged.
+
 With the rootless bootstrap enabled, xnuhost maintains the package app mounts for the current takeover.
 A guest root process can send a single bundle basename through `/dev/oneios-appmount`. xnuhost opens
 the bundle under the pinned package directory and mounts it read-only at the corresponding

@@ -423,12 +423,13 @@ impl Payload {
         if fs::read_to_string(stamp)? != self.stamp {
             return Ok(false);
         }
-        // A restored System tree can retain the stamp without the companion.
-        // Legacy kits have no app members, so leave their manual installs alone.
+        // A restored System tree can retain the stamp without the matching helpers.
+        // Only check files supplied by this kit so older kits still work.
         for (src, rel, mode) in &self.files {
             if Path::new(rel).starts_with(pack::IKERNEL_APP)
                 || rel == pack::IKERNEL_CAMERA_ZOOM
                 || rel == pack::IKERNEL_VPN_AUTH
+                || rel == pack::IKERNEL_BOOT_GUARD
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
@@ -1028,31 +1029,43 @@ mod tests {
         assert!(merge_video_probe_record(inventory, probe, "tele3").is_err());
     }
 
-    #[test]
-    fn restored_root_with_current_stamp_still_needs_the_matching_vpn_helper() {
+    fn check_restored_helper(name: &str, model: &str) {
         for build in ["24B156", "24C69"] {
             let (stage, _guard) = super::super::tests::fixture();
             let guest = legacy_kit(&stage);
-            member(&guest, pack::IKERNEL_VPN_AUTH, b"current");
-            let payload = Payload::load(&stage, "", "SM-S928B", build).unwrap();
+            let legacy = Payload::load(&stage, "", model, build).unwrap();
+            member(&guest, name, b"current");
+            let payload = Payload::load(&stage, "", model, build).unwrap();
             let root = stage.join("restored");
             fs::create_dir(&root).unwrap();
             member(&root, STAMP, payload.stamp.as_bytes());
             member(&root, NATIVEMETAL_PUBLISH, b"1\n");
-            for (src, rel, mode) in &payload.files {
-                if rel != pack::IKERNEL_VPN_AUTH {
-                    member(&root, rel, &fs::read(src).unwrap());
-                    fs::set_permissions(root.join(rel), Permissions::from_mode(*mode)).unwrap();
-                }
+            for (src, rel, mode) in &legacy.files {
+                member(&root, rel, &fs::read(src).unwrap());
+                fs::set_permissions(root.join(rel), Permissions::from_mode(*mode)).unwrap();
             }
+            assert!(legacy.current(&root).unwrap());
             assert!(!payload.current(&root).unwrap());
-            member(&root, pack::IKERNEL_VPN_AUTH, b"oldcode");
-            let helper = root.join(pack::IKERNEL_VPN_AUTH);
+            member(&root, name, b"oldcode");
+            let helper = root.join(name);
             fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
             assert!(!payload.current(&root).unwrap());
             fs::write(&helper, b"current").unwrap();
+            fs::set_permissions(&helper, Permissions::from_mode(0o644)).unwrap();
+            assert!(!payload.current(&root).unwrap());
+            fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
             assert!(payload.current(&root).unwrap());
         }
+    }
+
+    #[test]
+    fn restored_root_with_current_stamp_still_needs_the_matching_vpn_helper() {
+        check_restored_helper(pack::IKERNEL_VPN_AUTH, "SM-S928B");
+    }
+
+    #[test]
+    fn restored_root_with_current_stamp_still_needs_the_matching_boot_guard() {
+        check_restored_helper(pack::IKERNEL_BOOT_GUARD, "SM-S731B");
     }
 
     #[test]

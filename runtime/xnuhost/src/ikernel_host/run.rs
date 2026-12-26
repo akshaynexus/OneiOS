@@ -585,6 +585,12 @@ fn turnip_render_path(
     }
 }
 
+fn springboard_startup_guard(profile: &str, guest: GuestOs, boot_args: &str) -> bool {
+    profile == "galaxy-s25-fe"
+        && guest == GuestOs::Ios
+        && !crate::config::boot_arg_is_zero(boot_args, "oneios-s25-fe-boot-guard")
+}
+
 fn phone_ui_env(env: &mut Vec<String>, profile: &str, settings: &Settings) {
     let mi_a3 = profile == "xiaomi-mi-a3";
     if mi_a3 || settings.was_set("ikernel-dynamic-island") {
@@ -1274,6 +1280,8 @@ fn run_children(
     }
     features_env(&mut ik_env, s);
     phone_ui_env(&mut ik_env, profile, s);
+    let boot_guard = springboard_startup_guard(profile, guest_os, &config.boot_args);
+    set_env_var(&mut ik_env, "ONEIOS_S25_FE_BOOT_GUARD", if boot_guard { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     // AppleAuthStore compat switches reach the ikernel child (proc.rs shim injection, iokit/fairplay.rs) as env:
@@ -2069,6 +2077,16 @@ mod tests {
         let mut s24_stock_env = Vec::new();
         apply_scanout_ubwc_env(&mut s24_stock_env, &s, true, false, true, true);
         assert!(s24_stock_env.is_empty());
+    }
+
+    #[test]
+    fn only_the_s25_fe_ios_profile_requests_springboard_startup_recovery() {
+        assert!(springboard_startup_guard("galaxy-s25-fe", GuestOs::Ios, ""));
+        assert!(!springboard_startup_guard("galaxy-s25-fe", GuestOs::Ios, "oneios-s25-fe-boot-guard=0"));
+        assert!(!springboard_startup_guard("galaxy-s25-fe", GuestOs::MacOs, ""));
+        for profile in ["", "auto", "galaxy-s24-exynos", "galaxy-s24-ultra", "galaxy-s25-ultra"] {
+            assert!(!springboard_startup_guard(profile, GuestOs::Ios, "oneios-s25-fe-boot-guard=1"));
+        }
     }
 
     #[test]

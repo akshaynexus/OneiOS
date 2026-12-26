@@ -153,8 +153,11 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   reference pair, pass `--fwprep-ref` to both `fwprep` and `guest` builds, or run
   `oneios-tool build ikernel fwprep guest --guest-parts dns --fwprep-ref --out out/ikernel-ref`.
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
-- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app,installer,tests,netbench`
-  or omit `--guest-parts` for the twelve iOS parts. On a macOS host with the macOS SDK, opt-in
+- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench`
+  or omit `--guest-parts` for the thirteen default iOS parts (all except `oneinstaller`).
+  `oneios-tool build ikernel guest --guest-parts boot-guard` builds the signed
+  [S25 FE startup guard](../../docs/native-runtime.md#s25-fe-springboard-startup) alone.
+  On a macOS host with the macOS SDK, opt-in
   `--gpu-parts bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` and
   `--guest-parts audio-mac,dns-mac,mac-input` builds the macOS audio HAL driver, DNS daemon and
   input helper under `out/ikernel/guest-mac/` (optionally staged into `lib/guest-mac/` in the
@@ -2852,9 +2855,9 @@ both kernel rollback files and verify them against the staged manifest.
 ### Native V54 update and rollback files
 
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
-includes the signed DNS, audio, camera, GPS, Ultra layout, VPN status, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
+includes the signed DNS, audio, camera, GPS, Ultra layout, VPN status, SpringBoard startup guard, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
 For prebuilt inputs, supply the guest files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app`.
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app`.
 The Camera zoom shim is prepared automatically only on verified `SM-S948*` devices; unsupported models do not receive it. Older kits can omit the Ultra helper or the companion. New releases require both.
 On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.
@@ -3016,7 +3019,7 @@ Use `--profile FILE` to supply the trusted profile explicitly. V54 hardware
 identity, the target build and each member's size and SHA-256 must match.
 This host recovery command is independent of the Settings OTA service.
 
-The private backup covers up to 34 installed files, including the phone's
+The private backup covers up to 44 installed files, including both copies of the startup guard and the phone's
 `runtime/bin/oneios-tool` that prepares the V54 guest, the launchd cache and its overrides.
 The GPU files include the installed compiler, Vulkan shim, loader hooks, Turnip driver,
 notices, bundle plist, build record, both Reims binaries, library and Rust GPU host.

@@ -10,6 +10,7 @@
 //! - `clipboard`: foreground UIKit helper (`arm64`, iOS 15.0) -> `guest/usr/local/share/idroid/clip/Payload/Clip.app/`
 //! - `dns`: UDP/configd bridge (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-dns`.
 //!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
+//! - `boot-guard`: SpringBoard startup guard (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `installer`: app installer daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-installd`
 //! - `tests`: `tests/guest/*.{c,m}`, `aiocheck`, `backportcheck`, `ipccheck` and `clockcheck` -> `guest/usr/local/bin/<name>`,
@@ -29,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 12] = [
+const DEFAULT_PARTS: [GuestPart; 13] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -37,6 +38,7 @@ const DEFAULT_PARTS: [GuestPart; 12] = [
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
+    GuestPart::BootGuard,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Installer,
@@ -44,7 +46,7 @@ const DEFAULT_PARTS: [GuestPart; 12] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 16] = [
+const ALL_PARTS: [GuestPart; 17] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -52,6 +54,7 @@ const ALL_PARTS: [GuestPart; 16] = [
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
+    GuestPart::BootGuard,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Oneinstaller,
@@ -96,7 +99,7 @@ pub(crate) struct GuestUnit {
 }
 
 /// Resolve the guest sub-steps to build in canonical order, deduplicated.
-/// Omitting `--guest-parts` selects the 12 iOS parts so Linux builds never require a macOS SDK;
+/// Omitting `--guest-parts` selects the default iOS parts so Linux builds never require a macOS SDK;
 /// macOS parts (`audio-mac`, `dns-mac`, `mac-input`) run when explicitly requested.
 pub(crate) fn resolve_parts(requested: &[GuestPart]) -> Vec<GuestPart> {
     if requested.is_empty() {
@@ -3523,6 +3526,27 @@ pub(crate) fn plan_units(
                     sign_id: "org.oneios.VPNAuth".into(),
                 });
             }
+            GuestPart::BootGuard => {
+                let source = repo_root.join("userland/boot-guard/oneios_boot_guard.c");
+                let path = oneios_package::pack::IKERNEL_BOOT_GUARD;
+                units.push(GuestUnit {
+                    cache_key: "boot-guard".into(),
+                    label: "SpringBoard startup guard".into(),
+                    sources: vec![require_file(&source)?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: Path::new("guest").join(path),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: ["-O2", "-Wall", "-Wextra", "-Werror", "-dynamiclib", "-install_name", &format!("/{path}")]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    sign_id: "org.oneios.BootGuard".into(),
+                });
+            }
             GuestPart::UltraIsland => {
                 let dir = repo_root.join("userland/ultra-island");
                 units.push(GuestUnit {
@@ -4407,6 +4431,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                 p,
                 GuestPart::Gpsd
                     | GuestPart::UltraIsland
+                    | GuestPart::BootGuard
                     | GuestPart::CameraZoom
                     | GuestPart::OneiosApp
                     | GuestPart::Netbench
@@ -5040,6 +5065,7 @@ int main(void) {
             ("userland/ultra-island/ultra_island_geometry.c", ""),
             ("userland/ultra-island/UltraIslandTweak.m", ""),
             ("userland/vpn-auth/OneiOSVPNAuth.m", ""),
+            ("userland/boot-guard/oneios_boot_guard.c", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
             ("userland/ultra-island/ultra_island_targets.h", ""),
             ("userland/camera-zoom/CameraZoom.m", ""),
@@ -5104,6 +5130,12 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
     fn ultra_island_is_default_and_selectable() {
         assert!(resolve_parts(&[]).contains(&GuestPart::UltraIsland));
         assert_eq!(resolve_parts(&[GuestPart::UltraIsland]), [GuestPart::UltraIsland]);
+    }
+
+    #[test]
+    fn boot_guard_is_in_the_runtime_and_selectable_on_its_own() {
+        assert!(crate::build_ikernel::runtime_guest_parts().contains(&GuestPart::BootGuard));
+        assert_eq!(resolve_parts(&[GuestPart::BootGuard]), [GuestPart::BootGuard]);
     }
 
     #[test]
@@ -5226,6 +5258,25 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(bench.dest_rel, Path::new("bench/netbench-ios"));
         assert_eq!(bench.sign_id, "org.oneios.netbench");
         assert_eq!(bench.sources, [dir.join("runtime/ikernel/tests/netbench.c")]);
+        let guard = by_key("boot-guard");
+        assert_eq!(guard.sources, [dir.join("userland/boot-guard/oneios_boot_guard.c")]);
+        assert_eq!(guard.expected_arch, "arm64e");
+        assert_eq!(guard.target, "arm64e-apple-ios27.0");
+        assert_eq!(guard.sign_id, "org.oneios.BootGuard");
+        assert_eq!(guard.dest_rel, Path::new("guest/usr/local/lib/liboneios-boot-guard.dylib"));
+        assert!(guard.entitlements.is_none());
+        assert_eq!(
+            guard.flags,
+            [
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-dynamiclib",
+                "-install_name",
+                "/usr/local/lib/liboneios-boot-guard.dylib"
+            ]
+        );
         let island = by_key("ultra-island");
         assert_eq!(island.expected_arch, "arm64e");
         assert_eq!(island.sign_id, "org.oneios.UltraIsland");

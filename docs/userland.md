@@ -965,6 +965,14 @@ Whether 3 is "more correct" than another value: 3 is the only scale an iPhone id
 480x1040 is the closest a whole-number scale gets to the Pro Max's 440x956 at this panel's size; a fractional
 scale (3.27 would give 440 points) is not something UIKit has. So 3 stays the default.
 
+## S25 FE startup recovery
+
+Build the signed SpringBoard guard with `oneios-tool build ikernel guest --guest-parts boot-guard`.
+An updated runtime stages `/usr/local/lib/liboneios-boot-guard.dylib` during native preparation.
+Only the first SpringBoard on the Galaxy S25 FE profile with iOS 27.3 loads it. The
+[startup check](native-runtime.md#s25-fe-springboard-startup) uses Darwin notifications and a main-queue
+callback. It never triggers solely because the display is static.
+
 ## VPN consent on the software guest
 
 The signed `vpn-auth` guest helper is inserted into `nehelper` when present.

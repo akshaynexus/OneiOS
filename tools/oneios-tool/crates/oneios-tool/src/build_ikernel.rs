@@ -73,6 +73,7 @@ pub enum GuestPart {
     Gpsd,
     UltraIsland,
     VpnAuth,
+    BootGuard,
     CameraZoom,
     OneiosApp,
     Oneinstaller,
@@ -84,13 +85,14 @@ pub enum GuestPart {
     MacInput,
 }
 
-const V54_PARTS: [GuestPart; 8] = [
+const V54_PARTS: [GuestPart; 9] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
+    GuestPart::BootGuard,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
 ];
@@ -111,7 +113,7 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -1088,7 +1090,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         let ctx =
             Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
         crate::build_ikernel_guest::build(&ctx).map_err(|e| {
-            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app` outputs)", dir.display())
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app` outputs)", dir.display())
         })?;
         source = ctx.out.join("guest");
         raw = true;
@@ -1127,7 +1129,8 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             fs::remove_dir(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
         }
     }
-    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_VPN_AUTH, pack::IKERNEL_CAMERA_ZOOM] {
+    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_VPN_AUTH, pack::IKERNEL_BOOT_GUARD, pack::IKERNEL_CAMERA_ZOOM]
+    {
         if source.join(optional).is_file() {
             continue;
         }
@@ -1530,6 +1533,7 @@ pub(crate) fn write_test_guest(guest: &Path, raw: bool) {
         ("usr/libexec/ikernel-gpsd", "com.apple.gpsd", 2, "com.apple.gpsd.ikernel"),
         (pack::IKERNEL_ISLAND, "org.oneios.UltraIsland", 6, "layout"),
         (pack::IKERNEL_VPN_AUTH, "org.oneios.VPNAuth", 6, "VPN authentication status"),
+        (pack::IKERNEL_BOOT_GUARD, "org.oneios.BootGuard", 6, "SpringBoard startup guard"),
         (pack::IKERNEL_CAMERA_ZOOM, "org.oneios.CameraZoom", 6, "camera zoom"),
         ("Applications/OneiOS.app/OneiOS", "org.oneios.ControlCenter", 2, "app"),
     ] {
@@ -1605,7 +1609,7 @@ mod tests {
             "--skip",
             "gpu",
             "--guest-parts",
-            "audio,dns,camera-zoom,oneios-app",
+            "audio,dns,boot-guard,camera-zoom,oneios-app",
             "--fwprep-ref",
             "--out",
             "o",
@@ -1614,7 +1618,10 @@ mod tests {
         .unwrap();
         assert_eq!(t.a.targets, [Target::Ref, Target::Rust]);
         assert_eq!(t.a.skip, [Target::Gpu]);
-        assert_eq!(t.a.guest_parts, [GuestPart::Audio, GuestPart::Dns, GuestPart::CameraZoom, GuestPart::OneiosApp]);
+        assert_eq!(
+            t.a.guest_parts,
+            [GuestPart::Audio, GuestPart::Dns, GuestPart::BootGuard, GuestPart::CameraZoom, GuestPart::OneiosApp]
+        );
         assert!(t.a.fwprep_ref);
         assert_eq!(t.a.out.as_deref(), Some(Path::new("o")));
         assert!(t.a.rust_optional);
@@ -1851,6 +1858,7 @@ mod tests {
             ("lib/guest/ikernel/24B156/usr/libexec/idroid-dns", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-vpn-auth.dylib", 0o755),
+            ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-boot-guard.dylib", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib", 0o755),
             ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
             ("lib/LICENSES.ikernel-gpu.txt", 0o644),
@@ -1861,7 +1869,7 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 12);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 13);
         for (name, mode) in pack::IKERNEL_APP_FILES {
             let staged = kit.join(name);
             assert_eq!(
@@ -1877,15 +1885,18 @@ mod tests {
         pack::check_ikernel_guest(&repacked.join(pack::IKERNEL_GUEST)).unwrap();
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_VPN_AUTH).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_BOOT_GUARD).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).join("OneiOS").is_file());
         fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_VPN_AUTH)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_BOOT_GUARD)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_CAMERA_ZOOM)).unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
         assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
         assert!(!kit.join(pack::IKERNEL_VPN_AUTH).exists());
+        assert!(!kit.join(pack::IKERNEL_BOOT_GUARD).exists());
         assert!(!kit.join(pack::IKERNEL_APP).exists());
         let dns = src.join("guest/usr/libexec/idroid-dns");
         fs::remove_file(&dns).unwrap();

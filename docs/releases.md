@@ -76,6 +76,11 @@ for a separate kit install. Start a fresh session after updating.
 
 ### Display, Messages and input
 
+- [Galaxy S25 FE startup](https://github.com/akshaynexus/OneiOS/issues/621) on iOS 27.3 now allows
+  one SpringBoard relaunch if startup remains incomplete, the screen is awake and the main queue
+  stops responding. This targets a stall after the boot animation begins. The report does not
+  identify the blocked thread. Confirm a usable Lock Screen and return to One UI on the affected model.
+  Set `oneios-s25-fe-boot-guard=0` in the boot arguments to disable the retry.
 - [NativeMetal display discovery](https://github.com/akshaynexus/OneiOS/commit/2e09bd13)
   ([#615](https://github.com/akshaynexus/OneiOS/pull/615)) lets CoreBrightness select its window-server
   path on startup. The native graphics default remains Reims.
@@ -1504,10 +1509,10 @@ oneios-tool build package 0.1.7-dev                  # -> out/release/oneios-run
 
 ## CI and releases
 
-The iKernel release inventory requires the signed `vpn-auth` and `camera-zoom`
-libraries. The local release and CI guest builders include both, and the
+The iKernel release inventory requires the signed `vpn-auth`, `boot-guard` and `camera-zoom`
+libraries. The local release and CI guest builders include all three, and the
 runtime archive check refuses a partial kit. Preparation compares the installed
-VPN helper with its runtime copy on iOS 27.2.1 and 27.3 even on a restored
+VPN and startup helpers with their runtime copies on iOS 27.2.1 and 27.3 even on a restored
 root whose install stamp still matches. Camera zoom keeps its existing device
 and build restrictions. Host tests cover the archive and restored-root paths.
 The VPN consent flow still needs a phone test.

@@ -1699,6 +1699,8 @@ pub fn collect_update_items(
         use oneios_package::pack;
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
             path == Path::new(pack::IKERNEL_ISLAND)
+                || path == Path::new(pack::IKERNEL_BOOT_GUARD)
+                || path == Path::new(pack::IKERNEL_VPN_AUTH)
                 || path == Path::new(pack::IKERNEL_CAMERA_ZOOM)
                 || pack::ikernel_guest_files()
                     .chain(pack::IKERNEL_APP_FILES)
@@ -4772,6 +4774,8 @@ mod tests {
                 ),
                 format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/OneiOS={}", gh.display()),
                 format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-3x.png={}", reg.display()),
+                format!("lib/guest/ikernel/24B156/usr/local/lib/liboneios-boot-guard.dylib={}", gh.display()),
+                format!("lib/guest/ikernel/24B156/usr/local/lib/liboneios-vpn-auth.dylib={}", gh.display()),
             ],
             None,
             None,
@@ -4788,6 +4792,8 @@ mod tests {
         assert_eq!(bundle[6].mode, "0644");
         assert_eq!(bundle[7].mode, "0755");
         assert_eq!(bundle[8].mode, "0644");
+        assert_eq!(bundle[9].mode, "0755");
+        assert_eq!(bundle[10].mode, "0755");
         assert!(dns_payload(&gh).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
