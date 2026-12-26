@@ -2536,8 +2536,15 @@ static NSDictionary *oneios_fetch_store_amd_headers(void)
     return @{@"X-Apple-AMD": otp, @"X-Apple-AMD-M": mid};
 }
 
-typedef id (*oneios_msg_id_t)(id, SEL);
-typedef id (*oneios_msg_id1_t)(id, SEL, id);
+/*
+ * ARC-safe objc_msgSend wrappers for dynamically looked-up AuthKit classes (+alloc / -init /
+ * -initWithDictionary:). Plain `id (*)(id, SEL)` casts lie to ARC: alloc/init return a +1 retained
+ * object and init consumes its receiver, so omitting NS_RETURNS_RETAINED / ns_consumed leaks or
+ * over-releases under -fobjc-arc.
+ */
+typedef NS_RETURNS_RETAINED id (*oneios_msg_alloc_t)(id, SEL);
+typedef NS_RETURNS_RETAINED id (*oneios_msg_init_t)(__attribute__((ns_consumed)) id, SEL);
+typedef NS_RETURNS_RETAINED id (*oneios_msg_init1_t)(__attribute__((ns_consumed)) id, SEL, id);
 
 static id oneios_build_ak_anisette_data(NSDictionary *hdrs)
 {
@@ -2546,8 +2553,8 @@ static id oneios_build_ak_anisette_data(NSDictionary *hdrs)
     Class cls = objc_getClass("AKAnisetteData");
     if (cls == Nil)
         return nil;
-    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
-    id data = allocObj != nil ? ((oneios_msg_id_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+    id allocObj = ((oneios_msg_alloc_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id data = allocObj != nil ? ((oneios_msg_init_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
     if (data == nil)
         return nil;
     NSString *mid = hdrs[@"X-Apple-I-MD-M"];
@@ -2577,9 +2584,9 @@ static id oneios_build_ak_attestation_data(NSDictionary *hdrs)
     }
     if (attDict[@"X-Apple-I-MD"] == nil || attDict[@"X-Apple-I-MD-M"] == nil)
         return nil;
-    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id allocObj = ((oneios_msg_alloc_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
     return allocObj != nil
-               ? ((oneios_msg_id1_t)objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
+               ? ((oneios_msg_init1_t)objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
                : nil;
 }
 
@@ -2591,8 +2598,8 @@ static id oneios_build_ak_baa_attestation_data(NSDictionary *hdrs)
     Class cls = objc_getClass("AKBAAAttestationData");
     if (cls == Nil)
         return nil;
-    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
-    id baa = allocObj != nil ? ((oneios_msg_id_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+    id allocObj = ((oneios_msg_alloc_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id baa = allocObj != nil ? ((oneios_msg_init_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
     if (baa == nil)
         return nil;
     SEL updSel = sel_registerName("updateFromAnisetteData:");
@@ -3099,8 +3106,16 @@ extern "C" xpc_connection_t oneios_orig_xpc_create_mach(const char *name, dispat
                                                         uint64_t flags) XPC_RETURNS_RETAINED
     __asm__("_xpc_connection_create_mach_service");
 
-static xpc_connection_t oneios_xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq,
-                                                                  uint64_t flags)
+/*
+ * Must carry XPC_RETURNS_RETAINED (ns_returns_retained) under -fobjc-arc + OS_OBJECT_USE_OBJC=1:
+ * xpc_connection_create_mach_service returns a +1 owned object to every caller in iOS. Without
+ * XPC_RETURNS_RETAINED here, Clang tail-calls objc_autoreleaseReturnValue, scheduling an extra
+ * release on pool drain and crashing AppStore, akd, and Preferences with SIGSEGV or libdispatch
+ * "API MISUSE: Over-release of an object" (#550, #608).
+ */
+static XPC_RETURNS_RETAINED xpc_connection_t oneios_xpc_connection_create_mach_service(const char *name,
+                                                                                       dispatch_queue_t targetq,
+                                                                                       uint64_t flags)
 {
     if (name != NULL && strncmp(name, "com.apple.fairplayd", 19) == 0 &&
         (flags & XPC_CONNECTION_MACH_SERVICE_LISTENER) == 0 && oneios_fp_guard_is_armed()) {

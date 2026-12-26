@@ -723,9 +723,12 @@ on-host iOS SDK (`-fobjc-arc -Wall -Wextra -Werror`) via `oneios-tool build comp
 covered by `test_compat_logic.c` (`oneios_appleid_wants_signin_compat_c`). `oneios_appleid_activate_signin_compat`
 captures any first ABI-refusal `NSError` in a `__strong` local outside its `@autoreleasepool` and assigns `*error`
 after the pool drains (preventing the ARC dangling-pointer `SIGSEGV` in `objc_retain` when an ABI mismatch occurs in
-`Preferences`, `cdpd`, or `akd`), and `oneios_appleid_activate_anisette` shares `oneios_appleid_lock` and
-`oneios_try_hook` so all remaining AuthKit Anisette hooks still install after any single ABI refusal. The actual hook
-effect needs a phone boot.
+`Preferences`, `cdpd`, or `akd`), and `oneios_appleid_activate_anisette` shares `oneios_appleid_lock` and `oneios_try_hook` so all remaining AuthKit
+Anisette hooks still install after any single ABI refusal, `oneios_xpc_connection_create_mach_service` carries
+`XPC_RETURNS_RETAINED` under `-fobjc-arc` (preventing `objc_autoreleaseReturnValue` over-releases of every XPC
+connection in `AppStore`, `akd`, and `Preferences`, #550/#608), and `oneios_build_ak_*` uses
+`NS_RETURNS_RETAINED`/`ns_consumed` `objc_msgSend` casts for dynamic `alloc`/`init`. The actual hook effect needs a
+phone boot.
 
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
