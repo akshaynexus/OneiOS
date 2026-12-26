@@ -1700,54 +1700,113 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
 // mac-3: display/cursor prefs; mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
 pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-5\n";
 
-/// Drops only the generated IconServices `store.index` files under `private/var/folders/??/*/C/com.apple.iconservices/`
-/// after upgrading CoreUI's native-size glyph fix. Leaves symlinks and unrelated icon caches untouched.
-pub fn clear_mac_icon_indexes(root: &Path) -> Result<()> {
+const MAC_ICON_RETRY: &str = "System/Library/Caches/idroid/mac-icon-index-retry.json";
+
+fn icon_index_identity(relative: &str, info: &fs::Metadata) -> serde_json::Value {
+    serde_json::json!({
+        "path": relative, "dev": info.dev(), "ino": info.ino(), "size": info.len(),
+        "mtime": info.mtime().saturating_mul(1_000_000_000).saturating_add(info.mtime_nsec()),
+    })
+}
+
+/// Discover only regular IconServices indexes in the guest. Paths from retry
+/// state are never used for filesystem access, even if the state is corrupt.
+fn mac_icon_indexes(root: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
+    let mut indexes = Vec::new();
     let Some(folders) = crate::identity::real_dir(root, "private/var/folders") else {
-        return Ok(());
+        return Ok(indexes);
     };
-    let mut first_err: Option<Error> = None;
-    let Ok(buckets) = fs::read_dir(&folders) else {
-        return Ok(());
-    };
-    for bucket in buckets.flatten() {
-        let bname = bucket.file_name();
-        let Some(bstr) = bname.to_str() else { continue };
-        if bstr.chars().count() != 2 {
+    for bucket in fs::read_dir(&folders).map_err(path_err("open", &folders))? {
+        let bucket = bucket.map_err(path_err("readdir", &folders))?;
+        if !bucket.file_name().to_str().is_some_and(|s| s.chars().count() == 2)
+            || !bucket.file_type().is_ok_and(|ty| ty.is_dir())
+        {
             continue;
         }
-        let bpath = bucket.path();
-        if !bpath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            continue;
-        }
-        let Ok(subs) = fs::read_dir(&bpath) else { continue };
-        for sub in subs.flatten() {
-            let spath = sub.path();
-            if !spath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            let cdir = spath.join("C");
-            if !cdir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            let icondir = cdir.join("com.apple.iconservices");
-            if !icondir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            let index = icondir.join("store.index");
-            if index.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                if let Err(err) = remove(&index) {
-                    if !err.is_not_exist() && first_err.is_none() {
-                        first_err = Some(err);
-                    }
+        let path = bucket.path();
+        for sub in fs::read_dir(&path).map_err(path_err("open", &path))? {
+            let sub = sub.map_err(path_err("readdir", &path))?;
+            let Some(dir) = crate::identity::real_dir(&sub.path(), "C/com.apple.iconservices") else { continue };
+            let index = dir.join("store.index");
+            let Some(rel) = index.strip_prefix(root).ok().and_then(Path::to_str) else { continue };
+            match index.symlink_metadata() {
+                Ok(info) if info.is_file() => {
+                    let identity = icon_index_identity(rel, &info);
+                    indexes.push((index, identity));
                 }
+                Ok(_) => (),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => return Err(path_err("lstat", &index)(err)),
             }
         }
     }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
+    Ok(indexes)
+}
+
+fn write_icon_retries(state: &Path, pending: &[serde_json::Value]) -> Result<()> {
+    if pending.is_empty() {
+        return match fs::remove_file(state) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(path_err("unlink", state)(err)),
+        };
     }
+    mkdir_all(state.parent().unwrap(), 0o755)?;
+    let bytes = serde_json::to_vec(pending).map_err(|e| errorf!("icon index retry state: {e}"))?;
+    write_file_atomic(state, &bytes)
+}
+
+/// After the glyph upgrade, retry only an index that still has the same
+/// path, device, inode, size and modification time as the failed removal.
+fn refresh_mac_icon_indexes(root: &Path, discover: bool) -> Result<()> {
+    let state = root.join(MAC_ICON_RETRY);
+    let saved = match state.symlink_metadata() {
+        Ok(info) if info.is_file() => read_file(&state).and_then(|raw| {
+            serde_json::from_slice::<Vec<serde_json::Value>>(&raw).map_err(|e| errorf!("icon index retry state: {e}"))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !discover => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(path_err("lstat", &state)(err)),
+        Ok(_) => Err(errorf!("{}: not an icon retry file", state.display())),
+    };
+    let mut failure = None;
+    let saved = match saved {
+        Ok(items) => items,
+        Err(err) if !discover => return Err(err),
+        Err(err) => {
+            failure = Some(err);
+            Vec::new()
+        }
+    };
+    let mut indexes = mac_icon_indexes(root)?;
+    indexes.retain(|(_, id)| match saved.iter().find(|old| old["path"] == id["path"]) {
+        Some(old) => old == id,
+        None => discover,
+    });
+    // Snapshot before unlink. If persisting the state fails, still invalidate
+    // stale indexes this time and let the cache stamp advance.
+    if discover {
+        let pending: Vec<_> = indexes.iter().map(|(_, id)| id.clone()).collect();
+        if let Err(err) = write_icon_retries(&state, &pending) {
+            failure.get_or_insert(err);
+        }
+    }
+    let mut pending = Vec::new();
+    for (path, id) in indexes {
+        if let Err(err) = fs::remove_file(&path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                failure.get_or_insert_with(|| path_err("unlink", &path)(err));
+                pending.push(id);
+            }
+        }
+    }
+    write_icon_retries(&state, &pending)?;
+    failure.map_or(Ok(()), Err)
+}
+
+/// Drop only generated IconServices indexes after the native-size glyph fix.
+pub fn clear_mac_icon_indexes(root: &Path) -> Result<()> {
+    refresh_mac_icon_indexes(root, true)
 }
 
 pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
@@ -1768,6 +1827,9 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
     let stamp = root.join("System/Library/Caches/idroid/cache-patches.version");
     let previous = read_file(&stamp).unwrap_or_default();
     if previous == MAC_CACHE_PATCH_VERSION.as_bytes() {
+        if let Err(err) = refresh_mac_icon_indexes(root, false) {
+            eprintln!("fwprep: cannot retry macOS icon indexes: {err}");
+        }
         return Ok(());
     }
     let ctx = PatchContext::select_code_patches(&dir);
@@ -2662,6 +2724,31 @@ mod tests {
     }
 
     #[test]
+    fn icon_retries_only_clear_the_original_index() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let state = root.join(MAC_ICON_RETRY);
+        let index = root.join("private/var/folders/ab/user/C/com.apple.iconservices/store.index");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, b"stale").unwrap();
+        let other = root.join("unrelated");
+        fs::write(&other, b"keep").unwrap();
+        let saved = mac_icon_indexes(root).unwrap().pop().unwrap().1;
+        write_icon_retries(&state, &[saved, icon_index_identity("unrelated", &other.metadata().unwrap())]).unwrap();
+        fs::rename(&index, index.with_extension("old")).unwrap();
+        fs::write(&index, b"fresh").unwrap();
+        refresh_mac_icon_indexes(root, false).unwrap();
+        assert_eq!(fs::read(&index).unwrap(), b"fresh");
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert!(!state.exists());
+        let saved = mac_icon_indexes(root).unwrap().pop().unwrap().1;
+        write_icon_retries(&state, &[saved]).unwrap();
+        refresh_mac_icon_indexes(root, false).unwrap();
+        assert!(!index.exists());
+        assert!(!state.exists());
+    }
+
+    #[test]
     fn test_mac5_coreui_glyph_patch_and_clear_icon_indexes() {
         let _umask_lock = crate::util::testutil::lock_umask();
         let tmp = TempDir::new();
@@ -2719,6 +2806,7 @@ mod tests {
         let stamp_path = root.join("System/Library/Caches/idroid/cache-patches.version");
         mkdir_all(stamp_path.parent().unwrap(), 0o755).unwrap();
         write_file(&stamp_path, b"mac-4\n", 0o644).unwrap();
+        fs::create_dir(root.join(MAC_ICON_RETRY)).unwrap(); // cannot atomically write retry state
 
         refresh_mac_cache_patches(root).unwrap();
 
@@ -2733,6 +2821,11 @@ mod tests {
         write_file(&store_index, b"rebuilt", 0o644).unwrap();
         refresh_mac_cache_patches(root).unwrap();
         assert_eq!(read_file(&store_index).unwrap(), b"rebuilt");
+        fs::remove_dir(root.join(MAC_ICON_RETRY)).unwrap();
+        let pending = mac_icon_indexes(root).unwrap().pop().unwrap().1;
+        write_icon_retries(&root.join(MAC_ICON_RETRY), &[pending]).unwrap();
+        refresh_mac_cache_patches(root).unwrap();
+        assert!(!store_index.exists());
     }
 
     fn write_method_image(bytes: &mut [u8], vmaddr: u64, image_name: &str, signature: &[u32], code_offset: usize) {
