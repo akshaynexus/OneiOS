@@ -154,7 +154,9 @@ fn rewrite_page(pc: u64) -> bool {
                 continue;
             }
             let count = ((hi - lo) / 4) as usize;
-            core::ptr::copy_nonoverlapping(lo as *const u32, words.as_mut_ptr(), count);
+            if !crate::trap::copy_in(words.as_mut_ptr().cast(), lo, count * 4) {
+                continue;
+            }
             let mut changed = false;
             for w in &mut words[..count] {
                 let p = plain_forms::plain_form(*w, l);
@@ -184,10 +186,12 @@ fn rewritten_meanwhile(pc: u64) -> bool {
         return false;
     }
     let _g = RangesGuard::lock();
-    // SAFETY: guarded by `RANGES_LOCK`; `pc` is the mapped trapping instruction word.
+    let mut insn = 0u32;
+    // SAFETY: ranges are guarded by RANGES_LOCK. The mapping can disappear.
     unsafe {
         ((*G_RANGES.0.get()).contains(pc) || crate::loader::in_shared_exec(pc))
-            && plain_forms::is_plain((pc as *const u32).read_unaligned())
+            && crate::trap::copy_in((&raw mut insn).cast(), pc, 4)
+            && plain_forms::is_plain(insn)
     }
 }
 
@@ -2069,8 +2073,10 @@ fn emulate_simd(m: &mut mcontext_t, insn: u32) -> bool {
 pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     // SAFETY: the caller's.
     let m = unsafe { &mut (*uc).uc_mcontext };
-    // SAFETY: the faulting instruction is mapped (it was fetched).
-    let insn = unsafe { (m.pc as *const u32).read_unaligned() };
+    let mut insn = 0u32;
+    if !crate::trap::copy_in((&raw mut insn).cast(), m.pc, 4) {
+        return false;
+    }
     // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
     let op = insn & 0xffffffe0;
     if op == 0xd53be020 {

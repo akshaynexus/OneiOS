@@ -88,7 +88,10 @@ fn log_frames(tid: c_int, uc: *const ucontext_t) {
         let mut fp = m.regs[29];
         let mut i = 0;
         while header && i < 24 && (fp & 7) == 0 && vm::range_in_guest(fp, 16) {
-            let f = core::ptr::read_unaligned(fp as *const [u64; 2]);
+            let mut f = [0u64; 2];
+            if !copy_in(f.as_mut_ptr().cast(), fp, 16) {
+                break;
+            }
             if f[1] == 0 {
                 break;
             }

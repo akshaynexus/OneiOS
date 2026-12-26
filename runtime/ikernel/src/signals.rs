@@ -2003,10 +2003,13 @@ fn crash_report(sig: c_int, si: *mut libc::siginfo_t, uc: *mut ucontext_t, why: 
 /// Apple implementation-defined system registers some cache code touches; emulated
 /// here because the host CPU has none of them.
 fn emulate_sysreg(uc: *mut ucontext_t) -> bool {
-    // SAFETY: uc is the live signal frame; pc is guest code (mapped, it just faulted on an instruction there).
+    // SAFETY: uc is the live signal frame. Fetch the instruction separately.
     unsafe {
         let m = &mut (*uc).uc_mcontext;
-        let insn = core::ptr::read_unaligned(m.pc as *const u32);
+        let mut insn = 0u32;
+        if !trap::copy_in((&raw mut insn).cast(), m.pc, 4) {
+            return false;
+        }
         if (insn & 0xFFD00000) != 0xD5100000 {
             return false; // MSR/MRS (op0=2/3)
         }
@@ -3183,23 +3186,22 @@ mod tests {
         // SAFETY: ucontext_t is POD.
         let mut uc: ucontext_t = unsafe { core::mem::zeroed() };
         uc.uc_mcontext.regs[3] = 0xdeadbeef;
-        uc.uc_mcontext.pc = &raw const mrs_sprr as u64;
-        assert!(emulate_sysreg(&raw mut uc));
-        assert_eq!(uc.uc_mcontext.regs[3], 0);
-        assert_eq!(uc.uc_mcontext.pc, (&raw const mrs_sprr as u64) + 4);
-
-        uc.uc_mcontext.regs[5] = 0x1234;
-        uc.uc_mcontext.pc = &raw const msr_tpidr2 as u64;
-        assert!(emulate_sysreg(&raw mut uc));
-        assert_eq!(uc.uc_mcontext.regs[5], 0x1234);
-        assert_eq!(uc.uc_mcontext.pc, (&raw const msr_tpidr2 as u64) + 4);
-
-        uc.uc_mcontext.pc = &raw const mrs_unknown as u64;
+        let page = vm::test_guest_page();
+        for (i, insn) in [mrs_sprr, msr_tpidr2, mrs_unknown, nop].into_iter().enumerate() {
+            // SAFETY: this test owns the guest instruction page.
+            unsafe { (page as *mut u32).write(insn) };
+            uc.uc_mcontext.pc = page;
+            uc.uc_mcontext.regs[5] = 0x1234;
+            assert_eq!(emulate_sysreg(&raw mut uc), i < 2);
+            assert_eq!(uc.uc_mcontext.pc, if i < 2 { page + 4 } else { page });
+            assert_eq!(uc.uc_mcontext.regs[3], 0);
+            assert_eq!(uc.uc_mcontext.regs[5], 0x1234);
+        }
+        // SAFETY: release our guest page before retrying the instruction fetch.
+        unsafe { libc::munmap(page as *mut c_void, vm::kPage as usize) };
         assert!(!emulate_sysreg(&raw mut uc));
-        assert_eq!(uc.uc_mcontext.pc, &raw const mrs_unknown as u64);
-
-        uc.uc_mcontext.pc = &raw const nop as u64;
-        assert!(!emulate_sysreg(&raw mut uc));
+        // SAFETY: uc is the test's private frame. Its guest PC is no longer mapped.
+        assert!(!unsafe { crate::isa_compat::emulate(&mut uc) });
     }
 
     #[test]
