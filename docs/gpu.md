@@ -14,6 +14,17 @@ discrete hardware device and rejects CPU, virtual and known software drivers. Th
 live DRM link and the [hardware readiness message](../runtime/ikernel-gpuhost/PROTOCOL.md) before
 launching iKernel. Failure ends setup and the normal return path restores Android.
 
+**GPU not supported** means the current GPU and driver cannot supply the hardware Metal features
+the automatic profile requires. On the [Galaxy A34](https://github.com/akshaynexus/OneiOS/issues/614),
+the Mali-G68 MC4 driver lacked `shaderOutputLayer` and allowed 512 compute workgroup invocations
+where Metal2Vulkan requires 1024. The [Galaxy Tab A9](https://github.com/akshaynexus/OneiOS/issues/613)
+reported Vulkan 1.3 and still failed the check. A Vulkan version alone cannot establish support.
+
+OneOS checks known models and codenames before setup. Unlisted devices still get a hardware
+check. The runtime flags confirmed incompatibilities with `ONEIOS_GPU_UNSUPPORTED` while Android
+is still running. Follow [Mali support in #549](https://github.com/akshaynexus/OneiOS/issues/549)
+for these refusals. If a helper is missing or the check times out, investigate that error separately.
+
 Check for `reims-vgpu: hardware Metal via Vulkan on`, `gpu-host: hardware Metal ready on @oneios-ikernel-gpu`
 and `ikernel: scanout: first flip committed`. A GPU node or a standalone self-test cannot prove a working
 guest display. On the Galaxy S25 Ultra (`SM-S938B`), a macOS iKernel boot reached the visible desktop; WindowServer

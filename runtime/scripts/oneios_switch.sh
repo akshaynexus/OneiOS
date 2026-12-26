@@ -12,6 +12,7 @@
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
 # --check only validates an installed root or the inputs for that preparation.
 # Automatic phone profiles require iKernel, DRM takeover and hardware Metal.
+# ONEIOS_GPU_UNSUPPORTED identifies a known device or a confirmed Metal requirement failure before takeover.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
 #   oneios_switch.sh --watch    (internal) the watcher that returns to One UI
 #   oneios_switch.sh --keys D TOK        (internal) Volume Up + Volume Down, from device D's events
@@ -879,6 +880,7 @@ engine_pick() {
                 *) refuse "automatic profiles require ikernel-gpu-host=auto" ;;
             esac
             [ "$(takeover_conf gpu)" != 2d ] || refuse "automatic profiles require hardware Metal. Remove gpu=2d"
+            check_known_mali
         fi
     fi
     [ "$ENGINE" != gunyah ] || gunyah_pick
@@ -1316,6 +1318,95 @@ inner_cgroup_setup() {
         echo "oneios inner: cpuctl / (uclamp.max $(cat "$T/dev/cpuctl/cpu.uclamp.max" 2>/dev/null || echo -))"
     fi
 }
+# OneOS takes just the first 400 characters of a refusal. Keep the marker first and
+# the Mali tracking advice in that line even with older versions of the app.
+unsupported_metal() {
+    _m_note=""
+    case "$1 $HOST_INFO " in
+        *[Mm][Aa][Ll][Ii][-:[:space:]]*) _m_note=" See OneiOS #549 for Mali support. No new report needed." ;;
+    esac
+    refuse "ONEIOS_GPU_UNSUPPORTED: This GPU does not meet iKernel's hardware Metal requirements. ${1%.}.$_m_note"
+}
+
+# Only automatic profiles require this path. Match the reported model families
+# or exact codenames, never a shared SoC, a driver name or Vulkan 1.3 alone.
+check_known_mali() {
+    # Match OneOS model codes (SM-A346E, A346E/DS, etc.) without matching a
+    # firmware version that happens to start with the same characters.
+    _m_model=${P_MODEL-$(getprop ro.product.model 2>/dev/null)}
+    _m_device=${P_DEVICE-$(getprop ro.product.device 2>/dev/null)}
+    [ -n "$_m_model" ] || _m_model=$(getprop ro.product.vendor.model 2>/dev/null)
+    [ -n "$_m_device" ] || _m_device=$(getprop ro.product.vendor.device 2>/dev/null)
+    _m_id=$(printf '%s\n%s\n' "$_m_model" "$_m_device" | awk '
+        { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+        NR == 1 {
+            model = toupper($0)
+            sub(/^(SAMSUNG )?(SM[-_ ]?)?/, "", model)
+            if (model ~ /^[AX][0-9][0-9][0-9]([A-Z]1?|0)?(\/DSN?)?$/) code = substr(model, 1, 4)
+        }
+        NR == 2 { print code ":" tolower($0) }')
+    case "$_m_id" in
+        A346:*|*:a34x)
+            unsupported_metal "Galaxy A34 (Mali-G68 MC4) lacks shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
+        A266:*|*:a26x|X510:*|*:gts9fewifi)
+            unsupported_metal "Mali-G68 lacks shaderInt64 and shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
+        X115:*|*:gta9|A165:*|*:a16|A175:*|*:a17)
+            unsupported_metal "This Mali-G57 MC2 driver lacks a required Vulkan feature or compute limit." ;;
+        A336:*|*:a33x)
+            unsupported_metal "Galaxy A33 (Mali-G68) reports Vulkan 1.1. Hardware Metal needs Vulkan 1.3." ;;
+        A155:*|*:a15|*:lagos)
+            unsupported_metal "The Mali driver on this model exposes no compatible hardware Metal device." ;;
+    esac
+}
+
+metal_preflight_failure() {
+    case "$_m_rc" in
+        124) refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal timed out" ;;
+        137|143) refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal was terminated (exit $_m_rc)" ;;
+    esac
+    # Reims logs all rejected candidates at info level, even if a later one
+    # works. Only a failed probe (exit 1) and a concrete requirement count.
+    # Read the entire output before bounding the reason, including on noisy ICDs.
+    _m_reason=$(printf '%s\n' "$_m_out" | awk -v rc="$_m_rc" '
+        {
+            gsub(/[[:cntrl:]\\]/, " ")
+            if (sub(/^.*MTLCreateSystemDefaultDevice: /, "") || /metal2vulkan-runtime refused it \(/) {
+                sub(/^.*metal2vulkan-runtime refused it \(/, "")
+                sub(/\)(; refused .*)?$/, "")
+                sub(/; BelowFloor.*/, "")
+                device = $0
+            }
+        }
+        /^WARNING: linker: / || /^gpu-host: --driver .* not used:/ { next }
+        /not a candidate for the rt platform/ { next }
+        /Could not open module param file/ || /Successfully parsed .*environment variable/ { next }
+        {
+            if (rc == 1 && (/below the runtime\047s floor/ ||
+                    /Vulkan 1\.[012](\.[0-9]+)?(,| is)? below (Vulkan )?1\.3/ ||
+                    /(^|: |; )(it lacks|lacks|missing) (required )?(VkPhysicalDevice[[:alnum:]]*Features\.|shaderInt64|shaderOutputLayer)/ ||
+                    /missing required (Vulkan )?extension VK_/ ||
+                    /maxComputeWorkGroup(Invocations|Size\[[012]\]) [0-9]+, below [0-9]+/)) {
+                sub(/the device is below the runtime\047s floor: it lacks Vulkan /, "Vulkan ")
+                sub(/the device is below the runtime\047s floor: it lacks /, "missing ")
+                gsub(/VkPhysicalDevice[[:alnum:]]*Features\./, "")
+                unsupported = $0
+                exit
+            }
+        }
+        /^gpu-host: hardware Metal unavailable/ { host = $0 }
+        /VK_ERROR_/ && !device { device = $0 }
+        NF && length(reason) < 360 { reason = reason (reason == "" ? "" : " | ") $0 }
+        END {
+            if (unsupported) print "unsupported " substr(unsupported, 1, 220)
+            else print "error " substr(device ? device : (host ? host : reason), 1, 360)
+        }')
+    case "$_m_reason" in
+        "unsupported "*) unsupported_metal "${_m_reason#unsupported }" ;;
+    esac
+    _m_reason=${_m_reason#error }
+    refuse "hardware Metal preflight failed: ${_m_reason:-ikernel-gpuhost --check-metal exited $_m_rc}"
+}
+
 metal_preflight_check() {
     [ "$AUTOMATIC" = 1 ] || [ "${ONEIOS_REQUIRE_METAL:-0}" = 1 ] || return 0
     _gh="$STAGE/runtime/bin/ikernel-gpuhost"
@@ -1351,15 +1442,10 @@ metal_preflight_check() {
         _m_out=$(ONEIOS_REQUIRE_METAL=1 LD_LIBRARY_PATH="$_ld" $_m_tmo "$_gh" --check-metal </dev/null 2>&1)
         _m_rc=$?
     fi
-    if [ "$_m_rc" != 0 ]; then
-        _m_reason=$(printf '%s\n' "$_m_out" | awk '
-            /^WARNING: linker: / { next }
-            /^gpu-host: --driver .* not used:/ { next }
-            { gsub(/[[:cntrl:]]/, " ") }
-            NF && length(reason) < 360 { reason = reason (reason == "" ? "" : " | ") $0 }
-            END { print substr(reason, 1, 360) }')
-        refuse "hardware Metal preflight failed: ${_m_reason:-ikernel-gpuhost --check-metal exited $_m_rc (GPU does not meet Vulkan 1.3 / metal2vulkan requirements)}"
-    fi
+    [ "$_m_rc" = 0 ] || metal_preflight_failure
+    # A terminated probe can exit 0 through the GPU host SIGTERM handler.
+    printf '%s\n' "$_m_out" | grep -Fxq 'gpu-host: hardware Metal ready' ||
+        refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal did not confirm readiness"
     _m_gpu=$(printf '%s\n' "$_m_out" | grep -m1 '^reims-vgpu: hardware Metal via Vulkan on ' || true)
     if [ -n "$_m_gpu" ]; then
         echo "Hardware Metal preflight: ok (${_m_gpu#reims-vgpu: })"
@@ -2831,7 +2917,7 @@ command -v sha256sum >/dev/null 2>&1 || refuse "no sha256sum"
 
 # Mainly tested on: the Galaxy S24 Ultra (docs/oneios.md, "Scope"): e3q on an
 # SM8650, the SM-S928 models. The owner (2026-11-16): another phone may try it,
-# told what to expect; nothing here refuses one any more. The Galaxy A56
+# subject to the automatic profile's hardware Metal checks. The Galaxy A56
 # (SM-A566 models, a56x on an s5e8855; docs/oneios.md, "Galaxy A56") has a path
 # of its own: iOS 16.5 (20F66), OneiOS's galaxy-a56 host row. Untested on an A56.
 P_MODEL=$(getprop ro.product.model)

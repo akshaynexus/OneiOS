@@ -630,6 +630,13 @@ and prints `Automatic profile: iKernel with hardware Metal required` when the ta
 OneOS requires that exact line as well as successful preflight. The detached switch checks again,
 records `control/base/require-metal` and passes the requirement to the inner xnuhost.
 
+For a known unsupported device or a confirmed GPU capability failure, the switch emits
+`PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED: <reason>`. Root passes the first 400 characters of
+the reason including the marker to OneOS in `@@RESULT ready 0` or the switch refusal. Keep the marker
+first so truncation cannot turn this into a generic setup failure. OneOS can show **GPU not supported**
+and keep the logs local. A timeout, a missing helper or an unexplained driver failure keeps the regular
+error and reporting path. This uses session ABI 1.
+
 The GPU host must confirm a hardware Metal device before iKernel can start. A missing helper,
 old library, software renderer or missing scanout fails setup. The normal return and battery
 guards remain active. For the log messages, see [automatic profile graphics](../docs/gpu.md#automatic-profile-graphics).
