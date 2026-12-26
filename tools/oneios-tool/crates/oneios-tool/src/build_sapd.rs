@@ -722,7 +722,9 @@ exports:
 /// 4. Fix `new_fp_initType` / `old_fp_initType` (`-[AMSMescalFairPlay initWithMescalType:logKey:error:]`):
 ///    `mescalType` is an `NSInteger` (typically 1), not `id`, and `-init...` under `-fobjc-arc`
 ///    requires `ns_consumed` + `ns_returns_retained`.
-/// 5. Hook `AppleMediaServices` from `pat_image_added` too if a process loads AMS after the constructor.
+/// 5. Hook `AppleMediaServices` from `pat_image_added` too if a process loads AMS after the constructor (accountsd
+///    does, with its first sign-in). dyld may announce an image before the Objective-C runtime has its classes, so a
+///    miss there is tried again once the load is over: `dlopen(RTLD_NOLOAD)` waits for it.
 fn stage_mescal_source(path: &Path) -> Result<()> {
     let mut text = fs::read_to_string(path)?;
     let include_target = "#include <unistd.h>";
@@ -731,7 +733,7 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
     }
     text = text.replacen(
         include_target,
-        "#include <errno.h>\n#include <os/log.h>\n#include <pthread.h>\n#include <sys/time.h>\n#include <unistd.h>",
+        "#include <dlfcn.h>\n#include <errno.h>\n#include <os/log.h>\n#include <pthread.h>\n#include <sys/time.h>\n#include <unistd.h>",
         1,
     );
     let say_old = concat!(
@@ -1106,7 +1108,7 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
     }
     text = text.replacen(
         pat_check,
-        "\tif (!pat_hooked && base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}\n\tif (!ours && base != NULL && strcmp(base + 1, \"AppleMediaServices\") == 0) {\n\t\thakios_mescal_init();\n\t}",
+        "\tif (!pat_hooked && base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}\n\tif (!ours && base != NULL && strcmp(base + 1, \"AppleMediaServices\") == 0) {\n\t\thakios_mescal_init();\n\t\tif (!ours) {\n\t\t\tdispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{\n\t\t\t\tdlopen(\"/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices\", RTLD_LAZY | RTLD_NOLOAD);\n\t\t\t\thakios_mescal_init();\n\t\t\t});\n\t\t}\n\t}",
         1,
     );
     let end_register = "\t_dyld_register_func_for_add_image(pat_image_added);";
