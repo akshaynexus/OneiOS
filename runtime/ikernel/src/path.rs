@@ -1754,7 +1754,7 @@ mod tests {
         let path = c"/private/var/list-attributes".as_ptr() as u64;
         let value = b"value";
         assert_eq!(
-            syscall(B_setxattr, &[path, c"Subscription.Attributes".as_ptr() as u64, value.as_ptr() as u64, 5, 0, 0]),
+            syscall(B_setxattr, &[path, c"Subscription.Attributes".as_ptr() as u64, in_guest(value), 5, 0, 0]),
             Sys::ok(0)
         );
         let host = CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
@@ -1795,7 +1795,7 @@ mod tests {
         let fd = syscall(B_open, &[path, 2, 0]);
         assert_eq!(fd.err, 0);
         for (call, target) in [(B_setxattr, path), (B_fsetxattr, fd.v0)] {
-            assert_eq!(syscall(call, &[target, name, b"fpmc".as_ptr() as u64, 4, 0, 2]), Sys::fail(darwin::ENOTSUP_));
+            assert_eq!(syscall(call, &[target, name, in_guest(b"fpmc"), 4, 0, 2]), Sys::fail(darwin::ENOTSUP_));
         }
         assert_eq!(syscall(B_getxattr, &[path, name, 0, 0, 0, 0]), Sys::fail(darwin::ENOATTR_));
         assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
@@ -1821,14 +1821,14 @@ mod tests {
         let missing = c"/private/var/folders/ShipIt/dangling".as_ptr() as u64;
         let target = c"/private/var/folders/ShipIt/target".as_ptr() as u64;
         let attr = c"com.apple.quarantine".as_ptr() as u64;
-        let value = b"test";
-        let set = |p, options| syscall(B_setxattr, &[p, attr, value.as_ptr() as u64, 4, 0, options]);
+        let value = in_guest(b"test");
+        let set = |p, options| syscall(B_setxattr, &[p, attr, value, 4, 0, options]);
         assert_eq!(set(target, 4), Sys::fail(darwin::ENOATTR_));
         assert_eq!(set(target, 6), Sys::fail(darwin::EINVAL_));
         assert_eq!(set(target, 2), Sys::ok(0));
         assert_eq!(set(target, 2), Sys::fail(darwin::EEXIST_));
         assert_eq!(set(target, 4), Sys::ok(0));
-        let _ = syscall(B_setxattr, &[link, attr, value.as_ptr() as u64, 2, 0, 1]);
+        let _ = syscall(B_setxattr, &[link, attr, value, 2, 0, 1]);
         assert_eq!(syscall(B_getxattr, &[target, attr, 0, 0, 0, 0]), Sys::ok(4));
         let opened = syscall(B_open, &[link, darwin::O_SYMLINK_ as u64, 0]);
         assert_eq!(opened.err, 0);
@@ -2126,7 +2126,7 @@ mod tests {
         let ret =
             unsafe { libc::fsetxattr(fd, private.as_ptr(), value.as_ptr().cast(), value.len(), libc::XATTR_CREATE) };
         assert_eq!(ret, 0);
-        let args = [fd as u64, c"idroid.oneios.document.v1".as_ptr() as u64, b"no".as_ptr() as u64, 2, 0, 0];
+        let args = [fd as u64, c"idroid.oneios.document.v1".as_ptr() as u64, in_guest(b"no"), 2, 0, 0];
         assert_eq!(syscall(B_fsetxattr, &args), Sys::fail(darwin::EACCES_));
         assert_eq!(syscall(B_fchflags, &[fd as u64, 0x40]), Sys::fail(darwin::EIO_));
         assert_eq!(darwin::get_guest_flags(None, fd, true) & 0x40, 0);

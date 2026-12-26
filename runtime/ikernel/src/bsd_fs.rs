@@ -1538,9 +1538,15 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             let mounts = active_mounts_vec();
             if a[0] == 0 {
                 Sys::ok(mounts.len() as u64)
+            } else if (a[1] as i64) < 0 {
+                Sys::fail(d::EINVAL_)
             } else {
-                let count = ((a[1] / size_of::<Statfs64>() as u64) as i32).clamp(0, mounts.len() as i32);
-                for (i, mount) in mounts[..count as usize].iter().enumerate() {
+                let count = (a[1] / size_of::<Statfs64>() as u64).min(mounts.len() as u64) as usize;
+                if count != 0 && !crate::vm::range_in_guest(a[0], (count * size_of::<Statfs64>()) as u64) {
+                    *out = Sys::fail(d::EFAULT_);
+                    return true;
+                }
+                for (i, mount) in mounts[..count].iter().enumerate() {
                     path::resolve(mount.on_cstr(), true, &mut hp, None, None);
                     fill_statfs_full(mount, cbuf(&hp), a[0] + (i * size_of::<Statfs64>()) as u64);
                 }
@@ -2129,6 +2135,8 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         B_sem_close => host(libc::close(a[0] as c_int)),
         B_sem_wait | B_sem_wait_nocancel | B_sem_trywait | B_sem_post => do_sem_op(n, a),
         B_getattrlistbulk => do_getattrlistbulk(a),
+        B_getxattr | B_fgetxattr | B_setxattr | B_fsetxattr
+            if a[3] != 0 && !crate::vm::range_in_guest(a[2], a[3]) => Sys::fail(d::EFAULT_),
         B_getxattr | B_fgetxattr => {
             // (path|fd, name, value, size, position, options)
             let mut nm = [0u8; 256];
@@ -2227,10 +2235,11 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             }
         }
         B_getlogin => {
-            if a[0] != 0 && a[1] >= 5 {
-                core::ptr::copy_nonoverlapping(b"root\0".as_ptr(), a[0] as *mut u8, 5);
+            if a[0] != 0 && a[1] >= 5 && !copy_out(a[0], c"root".as_ptr().cast(), 5) {
+                Sys::fail(d::EFAULT_)
+            } else {
+                Sys::ok(0)
             }
-            Sys::ok(0)
         }
         B_getpriority if a[0] == 6 /*PRIO_DARWIN_ROLE*/ => proc::get_darwin_role(a[1] as i32),
         B_getpriority => Sys::ok(0),
@@ -2266,6 +2275,38 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
 mod tests {
     use super::*;
     use core::mem::offset_of;
+
+    fn call(n: c_int, args: &[u64]) -> Sys {
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        let mut out = Sys::default();
+        assert!(fs_call(&mut ctx, n, args, &mut out));
+        out
+    }
+
+    fn guest_value<T: Copy>(value: T) -> u64 {
+        let page = crate::vm::test_guest_page();
+        assert!(size_of::<T>() <= crate::vm::kPage as usize);
+        // SAFETY: the fresh page is writable, aligned and large enough.
+        unsafe { (page as *mut T).write(value) };
+        page
+    }
+
+    #[test]
+    fn filesystem_buffers_check_lengths_and_guest_access() {
+        let fault = Sys::fail(d::EFAULT_);
+        let stat_size = size_of::<Statfs64>() as u64;
+        assert_eq!(call(B_getfsstat64, &[1, u64::MAX]), Sys::fail(d::EINVAL_));
+        assert_eq!(call(B_getfsstat64, &[1, stat_size - 1]), Sys::ok(0));
+        assert_eq!(call(B_getfsstat64, &[1, stat_size << 32]), fault);
+        assert_eq!(call(B_getlogin, &[1, 5]), fault);
+        assert_eq!(call(B_futimes, &[u64::MAX, 1]), fault);
+        for n in [B_select, B_pselect] {
+            assert_eq!(call(n, &[0, 0, 0, 0, u64::MAX, 0]), fault);
+        }
+        for n in [B_getxattr, B_fgetxattr, B_setxattr, B_fsetxattr] {
+            assert_eq!(call(n, &[0, 0, crate::vm::guest_hi() - 1, 2, 0, 0]), fault);
+        }
+    }
 
     #[test]
     fn named_semaphores_validate_names_and_both_path_boundaries_before_io() {
@@ -2556,9 +2597,9 @@ mod tests {
             th.guest_sigmask = GUEST_USR1;
             let mut ctx = Ctx { uc: null_mut(), th: &raw mut th };
             let mut out = Sys::default();
-            let zero = [0u64; 2];
-            let limit = [1u64, 0];
-            let mut args = [0, 0, 0, 0, zero.as_ptr() as u64, 1];
+            let zero = guest_value([0u64; 2]);
+            let limit = guest_value([1u64, 0]);
+            let mut args = [0, 0, 0, 0, zero, 1];
             assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
             assert_eq!(out, Sys::fail(d::EFAULT_));
             args[5] = mask_addr;
@@ -2569,7 +2610,7 @@ mod tests {
             let fd = reader.as_raw_fd() as usize;
             let mut set = vec![0u32; fd / 32 + 1];
             set[fd / 32] = 1 << (fd % 32);
-            let ready = [fd as u64 + 1, set.as_mut_ptr() as u64, 0, 0, limit.as_ptr() as u64, mask_addr];
+            let ready = [fd as u64 + 1, set.as_mut_ptr() as u64, 0, 0, limit, mask_addr];
             assert!(fs_call(&mut ctx, B_pselect_nocancel, &ready, &mut out));
             assert_eq!(out, Sys::ok(1));
             assert_eq!(set[fd / 32], 1 << (fd % 32));
@@ -2598,7 +2639,7 @@ mod tests {
             assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
             assert_eq!(out, Sys::ok(0));
             assert!(!CAUGHT.load(Relaxed));
-            args[4] = limit.as_ptr() as u64;
+            args[4] = limit;
             args[5] = mask_addr;
             assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
             assert_eq!(out, Sys::fail(d::EINTR_));
@@ -2650,13 +2691,8 @@ mod tests {
 
         let mut rfds = [0u8; 128];
         rfds[(rfd / 8) as usize] |= 1u8 << (rfd % 8);
-        let tv: [u32; 4] = [0, 0, 0, 0];
-        assert!(fs_call(
-            &mut ctx,
-            B_select,
-            &[(rfd + 1) as u64, rfds.as_mut_ptr() as u64, 0, 0, tv.as_ptr() as u64],
-            &mut out,
-        ));
+        let tv = guest_value([0u32; 4]);
+        assert!(fs_call(&mut ctx, B_select, &[(rfd + 1) as u64, rfds.as_mut_ptr() as u64, 0, 0, tv], &mut out,));
         assert_eq!(out.err, 0);
         assert_eq!(out.v0, 1);
         assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
@@ -2665,9 +2701,9 @@ mod tests {
         for (sec, usec, ready) in
             [(-1i64, 0i64, None), (0, -1, None), (0, 1_000_000, None), (i64::MAX, 999_999, Some(1))]
         {
-            let tv = [sec, usec];
+            let tv = guest_value([sec, usec]);
             rfds[(rfd / 8) as usize] |= 1u8 << (rfd % 8);
-            let args = [(rfd + 1) as u64, rfds.as_mut_ptr() as u64, 0, 0, tv.as_ptr() as u64];
+            let args = [(rfd + 1) as u64, rfds.as_mut_ptr() as u64, 0, 0, tv];
             assert!(fs_call(&mut ctx, B_select, &args, &mut out));
             assert_eq!(out, ready.map_or(Sys::fail(d::EINVAL_), Sys::ok), "{sec} s {usec} us");
             assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
@@ -2703,8 +2739,10 @@ mod tests {
         assert_eq!((out.err, out.v0), (0, 0));
 
         let mut login = [0u8; 16];
-        assert!(fs_call(&mut ctx, B_getlogin, &[login.as_mut_ptr() as u64, login.len() as u64], &mut out));
+        let page = crate::vm::test_guest_page();
+        assert!(fs_call(&mut ctx, B_getlogin, &[page, login.len() as u64], &mut out));
         assert_eq!(out.err, 0);
+        assert!(copy_in(login.as_mut_ptr().cast(), page, login.len()));
         assert_eq!(cbuf(&login), c"root");
     }
 
@@ -4160,7 +4198,10 @@ unsafe fn do_utimes(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     let mut ts = [zeroed::<libc::timespec>(); 2];
     let has_times = a[1] != 0;
     if has_times {
-        let raw = read_unaligned(a[1] as *const [u8; 32]);
+        let mut raw = [0u8; 32];
+        if !copy_in(raw.as_mut_ptr().cast(), a[1], raw.len()) {
+            return Sys::fail(d::EFAULT_);
+        }
         let Ok([(sec0, usec0), (sec1, usec1)]) = crate::jailbreak::decode_darwin_timeval_pair(&raw) else {
             return Sys::fail(d::EINVAL_);
         };
@@ -4410,12 +4451,13 @@ unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
     ];
     let mut timeout = -1 as c_int;
     if a[4] != 0 {
-        let sec = read_unaligned(a[4] as *const i64);
-        let sub = if ps {
-            read_unaligned((a[4] + 8) as *const i64)
-        } else {
-            i64::from(read_unaligned((a[4] + 8) as *const i32)) * 1000
-        };
+        // Darwin's timeval ends with a 32-bit microsecond count and padding.
+        let mut time = [0i64; 2];
+        if !copy_in(time.as_mut_ptr().cast(), a[4], if ps { 16 } else { 12 }) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let sec = time[0];
+        let sub = if ps { time[1] } else { i64::from(time[1] as i32) * 1000 };
         if sec < 0 || !(0..1_000_000_000).contains(&sub) {
             return Sys::fail(d::EINVAL_);
         }
