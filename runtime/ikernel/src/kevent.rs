@@ -1230,7 +1230,7 @@ fn expire_timers(now: u64, timers: impl Iterator<Item = c_int>) -> u64 {
                 k.fired = k.fired.saturating_add(i64::try_from(missed).unwrap_or(i64::MAX));
                 k.deadline = k.deadline.saturating_add(missed.saturating_mul(k.interval));
             } else {
-                k.fired += 1;
+                k.fired = k.fired.saturating_add(1);
                 k.deadline = 0;
                 disarm_timer(i);
             }
@@ -1548,7 +1548,7 @@ fn timer_params(c: &Kev) -> Result<(u64, u64), c_int> {
         return Ok((1, 0));
     }
     let value = c.data as u64;
-    let ns = value.checked_mul(unit).ok_or(d::ERANGE_)?;
+    let ns = value.saturating_mul(unit);
     if absolute {
         if unit == 0 {
             return Ok((value.max(1), 0));
@@ -1562,7 +1562,7 @@ fn timer_params(c: &Kev) -> Result<(u64, u64), c_int> {
         return Ok((ticks.saturating_add(ns_to_abs(ns.saturating_sub(wall_ns))).max(1), 0));
     }
     let delta = if unit == 0 { value } else { ns_to_abs(ns) };
-    let due = commpage::absolute_time().checked_add(delta).ok_or(d::ERANGE_)?;
+    let due = commpage::absolute_time().saturating_add(delta);
     Ok((due.max(1), if c.flags & EV_ONESHOT == 0 { delta } else { 0 }))
 }
 
@@ -2069,13 +2069,13 @@ fn send_space(fd: c_int) -> c_int {
 }
 
 /// Produce an event while the knote is active. May drop g_lock to receive a message.
-fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
+fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: &mut u64, stack_data: bool) -> bool {
     let ok = produce_inner(i, out, data_top, data_bottom, stack_data);
     sync_active(i);
     ok
 }
 
-fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
+fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: &mut u64, stack_data: bool) -> bool {
     let k = kn(i);
     *out = k.kev;
     out.flags = k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC);
@@ -2160,7 +2160,7 @@ fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_botto
                 let opts = fflags as u64 | 0x4 /*LARGE*/;
                 let use_data = ext1 == 0 && data_top.is_some();
                 let (mut buf, room) = if let Some(&top) = data_top.as_deref().filter(|_| use_data) {
-                    (data_bottom, top.saturating_sub(data_bottom))
+                    (*data_bottom, top.saturating_sub(*data_bottom))
                 } else {
                     (ext0, ext1)
                 };
@@ -2190,6 +2190,12 @@ fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_botto
                 }
                 if let Some(top) = stack {
                     buf = *top;
+                } else if use_data && r == 0 {
+                    // Reserve the trailer and up to seven bytes of alignment. Don't
+                    // charge the caller for padding beyond the end of data_out.
+                    let full = u64::from(got) + u64::from(ipc::trailer_size(opts));
+                    let end = buf + full;
+                    *data_bottom = end.checked_add(7).map_or(end, |n| n & !7).min(buf + room);
                 }
                 if r != 0 {
                     ilog!(
@@ -2306,7 +2312,7 @@ fn collect(
     out: &mut [Kev],
     max: c_int,
     mut data_top: Option<&mut u64>,
-    data_bottom: u64,
+    data_bottom: &mut u64,
     stack_data: bool,
     manager: c_int,
     skip_wl: bool,
@@ -2388,6 +2394,23 @@ pub fn is_kqueue(fd: c_int) -> bool {
 // Workqueues and workloops use -1. A closed queue can be reused only after every
 // waiter and any registration/delivery that temporarily dropped g_lock are gone.
 const CLOSED_KQ: c_int = -2;
+
+// Dynamic queues can lose their last knote while applying a change or
+// collecting an event drops g_lock. Pin the slot until the call returns.
+struct WorkloopPin(c_int);
+
+impl WorkloopPin {
+    fn new(kq: c_int) -> Self {
+        kqp(kq).active_refs += 1;
+        Self(kq)
+    }
+}
+
+impl Drop for WorkloopPin {
+    fn drop(&mut self) {
+        put_queue(self.0);
+    }
+}
 
 fn put_queue(kq: c_int) {
     let q = kqp(kq);
@@ -2832,6 +2855,11 @@ pub fn workloop_collect(
 ) -> c_int {
     kev_hold!();
     let kq = find_workloop(id, true);
+    if kq < 0 {
+        *data_left = data_size;
+        return 0;
+    }
+    let _pin = WorkloopPin::new(kq);
     // One servicer at a time: another thread finds nothing to do. Its request is spent
     // (the servicer rescans for work when it finishes), or later activations would see
     // a request outstanding forever and never ask for a thread. Its changes still apply:
@@ -2862,6 +2890,7 @@ pub fn workloop_collect(
     }
     // A thread request fires once per poke (EV_ADD|EV_ENABLE); one still registered at
     // return does not ask for another round by itself.
+    let mut bottom = data_buf;
     let Some(mut top) = data_buf.checked_add(data_size) else {
         *data_left = data_size;
         return 0;
@@ -2881,8 +2910,8 @@ pub fn workloop_collect(
     // servicer then); other events still go to this thread.
     let skip_wl = kqp(kq).owner != 0 && kqp(kq).owner != thread;
     st().collecting_thread = thread;
-    let n =
-        nerr as c_int + collect(kq, &mut evs[nerr..], 16 - nerr as c_int, Some(&mut top), data_buf, true, -1, skip_wl);
+    let n = nerr as c_int
+        + collect(kq, &mut evs[nerr..], 16 - nerr as c_int, Some(&mut top), &mut bottom, true, -1, skip_wl);
     st().collecting_thread = 0;
     *data_left = top - data_buf;
     let n = if write_out(&evs[..n as usize]) { n } else { 0 };
@@ -3407,6 +3436,7 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         if wkq < 0 {
             return Sys::fail(d::ENOMEM_);
         }
+        let _pin = WorkloopPin::new(wkq);
         for i in 0..nchanges {
             let Some(ch) = load(a[1], i, 374) else { return Sys::fail(d::EFAULT_) };
             let err = if ch.filter == EVFILT_WORKLOOP { apply_workloop(wkq, &ch) } else { apply(wkq, &ch) };
@@ -3522,7 +3552,7 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
             }
             let max = if nevents < 64 { nevents } else { 64 };
             let top = if data_top != 0 { Some(&mut data_top) } else { None };
-            n = collect(kq, &mut evs, max, top, data_bottom, flags & KEVENT_FLAG_STACK_DATA != 0, -1, false);
+            n = collect(kq, &mut evs, max, top, &mut data_bottom, flags & KEVENT_FLAG_STACK_DATA != 0, -1, false);
             // collect can drop g_lock to receive a Mach message.
             if n == 0 && kqp(kq).fd == CLOSED_KQ {
                 put_queue(kq);
@@ -3549,7 +3579,7 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(d::EFAULT_);
             }
             if which == 374 && a[6] != 0 {
-                let left = data_top.wrapping_sub(data_bottom);
+                let left = data_top - data_bottom;
                 if !copy_out(a[6], (&raw const left).cast(), 8) {
                     return Sys::fail(d::EFAULT_);
                 }
@@ -3612,6 +3642,10 @@ pub fn workq_collect(
 ) -> c_int {
     kev_hold!();
     let kq = workq_kq();
+    if kq < 0 {
+        *data_left = data_size;
+        return 0;
+    }
     let mut evs = [Kev::ZERO; 16];
     let nerr = if apply_workq_changes(kq, changes, nchanges) {
         0
@@ -3619,6 +3653,7 @@ pub fn workq_collect(
         evs[0] = change_fault();
         1
     };
+    let mut bottom = data_buf;
     let Some(mut top) = data_buf.checked_add(data_size) else {
         *data_left = data_size;
         return 0;
@@ -3629,7 +3664,7 @@ pub fn workq_collect(
             &mut evs[nerr as usize..],
             16 - nerr,
             Some(&mut top),
-            data_buf,
+            &mut bottom,
             true,
             if manager { 1 } else { 0 },
             false,
@@ -3656,7 +3691,9 @@ pub fn workq_collect(
 pub fn workq_apply(changes: u64, nchanges: c_int) {
     kev_hold!();
     let kq = workq_kq();
-    apply_workq_changes(kq, changes, nchanges);
+    if kq >= 0 {
+        apply_workq_changes(kq, changes, nchanges);
+    }
 }
 
 /// Whether the workqueue kqueue has deliverable events (a worker should be requested).
@@ -3788,13 +3825,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn timer_deadlines_use_the_requested_clock_and_reject_overflow() {
+    fn timer_deadlines_use_the_requested_clock_and_saturate_overflow() {
         let params =
             |fflags, data| timer_params(&Kev { fflags, data, filter: EVFILT_TIMER, flags: EV_ADD, ..Kev::ZERO });
         assert_eq!(params(0, -1), Ok((1, 0)));
         assert_eq!(params(3, 1), Err(d::EINVAL_));
-        assert_eq!(params(1, i64::MAX), Err(d::ERANGE_));
-        assert_eq!(params(1 | NOTE_ABSOLUTE, i64::MAX), Err(d::ERANGE_));
+        for unit in [0, 1, 2] {
+            assert_eq!(params(unit, i64::MAX).unwrap().1, ns_to_abs(u64::MAX));
+            let (due, interval) = params(unit | NOTE_ABSOLUTE, i64::MAX).unwrap();
+            assert!(due > commpage::absolute_time());
+            assert_eq!(interval, 0);
+        }
         assert_eq!(params(NOTE_MACHTIME | NOTE_ABSOLUTE | 0x80, 12_345_678), Ok((12_345_678, 0)));
         assert_eq!(params(4, i64::MAX).unwrap().1, (i64::MAX as u128 * 3 / 125) as u64);
         assert_eq!(params(2, 1_000_000).unwrap().1, 24_000_000);
@@ -3924,6 +3965,65 @@ pub(crate) mod tests {
         assert_eq!(call(374, &[fd, 0, 0, page, 1, u64::MAX, page, 1]), Sys::fail(d::EFAULT_));
         kev_hold!();
         assert_eq!(kqp(kq_from_fd(fd as c_int)).active_refs, 0);
+    }
+
+    #[test]
+    fn linear_mach_buffer_advances_past_each_trailer_and_alignment_gap() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        test_ensure_epoll();
+        let page = crate::vm::test_guest_page();
+        let data = page + 512;
+        let fd = kqueue_create().v0;
+        for i in 0..2 {
+            let port = ipc::port_allocate(1);
+            let watch = Kev {
+                ident: port as u64,
+                filter: EVFILT_MACHPORT,
+                flags: EV_ADD | EV_ONESHOT,
+                fflags: MACH_RCV_MSG | 0x01000000,
+                ..Kev::ZERO
+            };
+            assert!(store(page, i, 374, &watch));
+            let mut msg = [0; 24];
+            msg[20..].copy_from_slice(&port.to_ne_bytes());
+            assert_eq!(ipc::kernel_send(port, 20, &msg, 0), 0);
+        }
+        assert!(copy_out(page + 160, 76u64.to_ne_bytes().as_ptr().cast(), 8));
+        let args = [fd, page, 2, page + 192, 2, data, page + 160, KEVENT_FLAG_IMMEDIATE as u64];
+        assert_eq!(kevent(&mut Ctx { uc: ptr::null_mut(), th: ptr::null_mut() }, 374, &args), Sys::ok(2));
+        assert_eq!(read_u64(page + 160), Some(0));
+        for i in 0..2 {
+            let event = load(page + 192, i, 374).unwrap();
+            assert_eq!((event.fflags, event.ext[0], event.ext[1]), (0, data + i as u64 * 40, 24));
+            assert_eq!(read_u64(event.ext[0] + 20).unwrap() as u32, event.ident as u32);
+        }
+    }
+
+    #[test]
+    fn workloop_slots_are_pinned_across_changes_and_exhaustion_is_reported() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        {
+            kev_hold!();
+            let slot = find_workloop(99, true);
+            let pin = WorkloopPin::new(slot);
+            assert_eq!(reclaim_workloops(), 0);
+            assert_eq!(find_workloop(99, false), slot);
+            drop(pin);
+            assert_eq!(reclaim_workloops(), 1);
+            for q in &mut st().kqs {
+                q.used = true;
+                q.held = true;
+            }
+        }
+        let mut left = 0;
+        assert_eq!(workloop_collect(100, 0, 0, 0, 0, 128, &mut left, false, 3), 0);
+        assert_eq!(left, 128);
     }
 
     #[test]
@@ -4738,7 +4838,7 @@ pub(crate) mod tests {
             assert!(i >= 0);
             kn(i).active = true;
             kn(i).in_epoll = false;
-            produce(i, &mut ev[0], None, 0, false)
+            produce(i, &mut ev[0], None, &mut 0, false)
         };
         // SAFETY: peer is owned by this test and the event is a complete header.
         assert_eq!(unsafe { libc::write(peer, [0u8; 24].as_ptr().cast(), 24) }, 24);
