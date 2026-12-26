@@ -355,22 +355,22 @@ fn sync_sales_region(root: &Path, uk: bool, next: &LocaleSettings) -> Result<boo
 /// Sets `keys` in the dictionary plist at `path`, keeping its other keys.
 /// A file that cannot be read as a dictionary is left untouched and reported.
 pub(crate) fn merge_plist(path: &Path, keys: &Dictionary) -> Result<()> {
-    let mut doc = match read_file(path) {
-        Ok(raw) => {
-            let val = unmarshal(&raw).map_err(|err| errorf!("{}: {err}", path.display()))?;
-            val.into_dictionary().ok_or_else(|| errorf!("{}: not a dictionary", path.display()))?
-        }
-        Err(err) if err.is_not_exist() => Dictionary::new(),
-        Err(err) => return Err(err),
-    };
-    for (k, val) in keys {
-        doc.insert(k.clone(), val.clone());
-    }
     if let Some(parent) = path.parent() {
         mkdir_all(parent, 0o755)?;
     }
-    let data = marshal_binary(&Value::Dictionary(doc))?;
-    write_file_atomic(path, &data)
+    crate::data::update_preference(path.into(), None, |old| {
+        let mut doc = match old {
+            Some(raw) => unmarshal(raw)
+                .map_err(|err| errorf!("{}: {err}", path.display()))?
+                .into_dictionary()
+                .ok_or_else(|| errorf!("{}: not a dictionary", path.display()))?,
+            None => Dictionary::new(),
+        };
+        for (k, val) in keys {
+            doc.insert(k.clone(), val.clone());
+        }
+        marshal_binary(&Value::Dictionary(doc)).map(Some)
+    })
 }
 
 fn stamp_after(last: &LocaleSettings, want: &LocaleSettings) -> LocaleSettings {
@@ -598,6 +598,48 @@ mod tests {
             .unwrap();
         apply_locale(root.path(), &LocaleSettings { dark: "auto".into(), ..Default::default() }).unwrap();
         assert_eq!(mode(&style), 101);
+    }
+
+    #[test]
+    fn merged_preferences_keep_permissions_and_guest_metadata() {
+        use crate::util::{read_guest_meta_xattrs, write_file_atomic_with_xattrs};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new();
+        let path = root.join("prefs.plist");
+        let attrs = vec![
+            ("user.idroid.mode".into(), 0o640u16.to_le_bytes().to_vec()),
+            ("user.idroid.owner".into(), 501u64.to_le_bytes().to_vec()),
+        ];
+        let read_attrs = || read_guest_meta_xattrs(fs::File::open(&path).unwrap().as_raw_fd());
+        let raw = marshal_binary(&dict([("Clock", b(false)), ("Other", s("keep"))])).unwrap();
+        for mode in [0o600, 0o640] {
+            write_file_atomic_with_xattrs(&path, &raw, mode, &attrs).unwrap();
+            let before = read_attrs();
+            let mut keys = Dictionary::new();
+            keys.insert("Clock".into(), b(true));
+            merge_plist(&path, &keys).unwrap();
+            assert_eq!(read_dict(&path)["Clock"], b(true));
+            assert_eq!(read_dict(&path)["Other"], s("keep"));
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+            assert_eq!(read_attrs(), before);
+        }
+    }
+
+    #[test]
+    fn new_preferences_honor_umask_and_refuse_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _lock = crate::util::testutil::lock_umask();
+        let root = TempDir::new();
+        let path = root.join("nested/prefs.plist");
+        let _mask = crate::util::UmaskGuard::set(0o077);
+        merge_plist(&path, &Dictionary::new()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let link = root.join("link");
+        symlink(&path, &link).unwrap();
+        assert!(merge_plist(&link, &Dictionary::new()).is_err());
+        assert!(link.is_symlink());
     }
 
     #[test]

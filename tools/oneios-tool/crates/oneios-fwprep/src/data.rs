@@ -315,9 +315,10 @@ fn seed_recording_codec(root: &Path) -> Result<()> {
 
 /// The caller verifies each parent directory on a stopped guest. Keep unrelated
 /// settings, permissions and guest ownership when adding a missing preference.
+/// Pass None for a new plist that should respect the host umask.
 pub(crate) fn update_preference(
     path: std::path::PathBuf,
-    create_mode: u32,
+    create_mode: impl Into<Option<u32>>,
     update: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>>,
 ) -> Result<()> {
     let (old, mode, metadata) = match fs::symlink_metadata(&path) {
@@ -329,10 +330,11 @@ pub(crate) fn update_preference(
                 .map_err(path_err("open", &path))?;
             let mut raw = Vec::new();
             src.read_to_end(&mut raw).map_err(path_err("read", &path))?;
-            (Some(raw), info.permissions().mode() & 0o777, read_guest_meta_xattrs(src.as_raw_fd()))
+            let mode = src.metadata().map_err(path_err("stat", &path))?.permissions().mode() & 0o777;
+            (Some(raw), Some(mode), read_guest_meta_xattrs(src.as_raw_fd()))
         }
         Ok(_) => return Err(errorf!("{}: not a regular file", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, create_mode, Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, create_mode.into(), Vec::new()),
         Err(err) => return Err(path_err("lstat", &path)(err)),
     };
     if let Some(bytes) = update(old.as_deref())? {
