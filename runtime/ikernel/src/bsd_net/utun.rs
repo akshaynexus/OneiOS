@@ -14,7 +14,6 @@ const SLOTS: usize = 16;
 const TABLE_BASE: u32 = 43000;
 const RULE_PRIORITY: u32 = 9990;
 const PROTOCOL: u8 = 99;
-const TUNSETIFF: c_int = 0x400454ca;
 const IFF_TUN: i16 = 1;
 const IFF_NO_PI: i16 = 0x1000;
 const IFF_TUN_EXCL: i16 = 0x8000u16 as i16;
@@ -378,7 +377,7 @@ fn open_tun(name: [u8; 16]) -> Result<c_int, c_int> {
         }
         let mut req = IfReq { name, data: [0; 24] };
         req.data[..2].copy_from_slice(&(IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL).to_ne_bytes());
-        if libc::ioctl(fd, TUNSETIFF, &mut req) != 0 {
+        if libc::ioctl(fd, libc::TUNSETIFF, &mut req) != 0 {
             let e = d::err(errno());
             close(fd);
             return Err(e);

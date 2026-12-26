@@ -415,7 +415,8 @@ creation; a later descriptor transfer or effective socket delegation is not yet
 reflected in these results. Unknown host PIDs are rejected, not exposed to iOS.
 
 The guest utun control socket is backed by a nonpersistent Linux TUN and a
-packet-framing proxy. Connecting the control socket preserves nonblocking mode
+packet-framing proxy. The tunnel uses libc's target-specific `TUNSETIFF` request
+type on both the Linux test host and Android. Connecting the control socket preserves nonblocking mode
 and directs existing kqueue read and write filters to the connected packet socket.
 Policy-selected sockets bind to that interface. Separate
 IPv4 and IPv6 routing tables and output-interface rules keep Android's default
