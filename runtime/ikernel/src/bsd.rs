@@ -902,6 +902,63 @@ pub(crate) fn is_pipe_or_socket(fd: c_int, st: &libc::stat) -> bool {
     }
 }
 
+fn file_advice(fd: c_int, cmd: c_int, arg: u64) -> Sys {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // Hold the original file through validation and reservation even if a peer closes the guest fd.
+    // SAFETY: F_DUPFD_CLOEXEC creates a new descriptor, owned only by this call.
+    let held = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 0) };
+    if held < 0 {
+        return Sys::fail(d::err(errno()));
+    }
+    let held = unsafe { OwnedFd::from_raw_fd(held) };
+    let file = held.as_raw_fd();
+    let mut st = unsafe { zeroed::<libc::stat>() };
+    if unsafe { fstat(file, &mut st) } != 0
+        || !matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR | S_IFBLK | S_IFCHR | S_IFIFO)
+        || is_pipe_or_socket(file, &st)
+    {
+        return Sys::fail(d::EBADF_);
+    }
+    if cmd == 76 {
+        return Sys::ok(0);
+    } // F_SINGLE_WRITER
+    let access = unsafe { fcntl(file, F_GETFL) };
+    if access < 0 || access & O_ACCMODE == O_RDONLY {
+        return Sys::fail(d::EBADF_);
+    }
+    // Darwin fstore_t packs flags and position mode ahead of three off_t values.
+    let mut store = [0i64; 4];
+    if !bsd_sysctl::copy_in(store.as_mut_ptr().cast(), arg, size_of_val(&store)) {
+        return Sys::fail(d::EFAULT_);
+    }
+    match (store[0] >> 32, store[1]) {
+        (3, 0) | (4, 1..) => {}
+        _ => return Sys::fail(d::EINVAL_),
+    }
+    let mut guest = [0; path::kMax];
+    let result = if st.st_mode & S_IFMT != S_IFREG || fd_is_disk(file, &mut st, None) {
+        Err(d::ENOTSUP_)
+    } else if store[2] < 0 {
+        Err(d::EINVAL_)
+    } else if log::is_log_file(file, None)
+        || torch::is_inherited_writable(fd)
+        || (fd_guest_path(file, &mut guest) && sandbox::guest_path_denied(cbuf(&guest), true))
+    {
+        Err(d::EPERM_)
+    } else if d::is_read_only_fd(file) {
+        Err(d::EROFS_)
+    } else {
+        crate::bsd_fd::reserve(file, st.st_size, store[2])
+    };
+    store[3] = result.unwrap_or(0);
+    let copied = bsd_sysctl::copy_out(arg, store.as_ptr().cast(), size_of_val(&store));
+    match result {
+        Err(e) => Sys::fail(e),
+        Ok(_) if !copied => Sys::fail(d::EFAULT_),
+        Ok(_) => Sys::ok(0),
+    }
+}
+
 unsafe fn do_fcntl(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
     let cmd = a[1] as c_int;
@@ -953,6 +1010,7 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 }
                 host(fcntl(fd, F_SETFL, next))
             }
+            42 | 76 => file_advice(fd, cmd, arg),
             50 | 102 => {
                 let mut guest = [0; path::kMax];
                 if !fd_guest_path(fd, &mut guest) {
@@ -3975,6 +4033,45 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn file_preallocation_counts_blocks_and_preserves_length() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        proc::init_first(1);
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        // memfd's anonymous mount reports no available blocks. Exercise a disk-backed file.
+        let name = std::env::temp_dir().join(format!("ikernel-reserve-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&name).unwrap();
+        std::fs::remove_file(&name).unwrap();
+        let fd = file.as_raw_fd();
+        file.write_all(b"abc").unwrap();
+        let page = vm::test_guest_page();
+        let ask = |mode: i64, off: i64, len: i64| {
+            let mut args = [mode << 32, off, len, 77];
+            assert!(bsd_sysctl::copy_out(page, args.as_ptr().cast(), 32));
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let result = bsd(&mut ctx, B_fcntl, &[fd as u64, 42, page]);
+            assert!(bsd_sysctl::copy_in(args.as_mut_ptr().cast(), page, 32));
+            (result.err, args[3])
+        };
+        assert_eq!(ask(3, 1, 10), (d::EINVAL_, 77));
+        assert_eq!(ask(4, 0, 10), (d::EINVAL_, 77));
+        assert_eq!(ask(3, 0, -1), (d::EINVAL_, 0));
+        assert_eq!(ask(3, 0, i64::MAX), (d::ENOSPC_, 0));
+        let (err, reserved) = ask(3, 0, 4097);
+        assert_eq!(err, 0);
+        assert!(reserved >= 4097);
+        assert_eq!(file.metadata().unwrap().len(), 3);
+        assert_eq!(file_advice(fd, 76, 1), Sys::ok(0));
+        let (sock, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        for op in [42, 76] {
+            assert_eq!(file_advice(sock.as_raw_fd(), op, 0), Sys::fail(d::EBADF_));
+        }
+    }
 
     #[test]
     fn condvar_wait_and_signal_validate_guest_layout() {

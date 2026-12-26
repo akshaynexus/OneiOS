@@ -12,6 +12,38 @@ use core::ffi::c_int;
 use crate::darwin as d;
 use crate::sys::errno;
 
+/// Reserve whole blocks following the last partial block, leaving the file length alone.
+pub(crate) fn reserve(fd: c_int, size: i64, length: i64) -> Result<i64, c_int> {
+    if length < 0 {
+        return Err(d::EINVAL_);
+    }
+    if length == 0 {
+        return Ok(0);
+    }
+    // SAFETY: fstatfs fills a local record. fallocate takes a checked nonnegative range.
+    unsafe {
+        let mut fs = core::mem::zeroed::<libc::statfs>();
+        if libc::fstatfs(fd, &mut fs) != 0 {
+            return Err(d::err(errno()));
+        }
+        let block = if fs.f_bsize > 0 { fs.f_bsize as i64 } else { 4096 };
+        let round = |n: i64| n.checked_add(block - 1).map(|v| v / block * block).ok_or(d::ENOSPC_);
+        let room = round(length)?;
+        let end = round(size)?.checked_add(room).ok_or(d::ENOSPC_)?;
+        if (room / block) as u64 > fs.f_bavail as u64 {
+            return Err(d::ENOSPC_);
+        }
+        loop {
+            if libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, size, end - size) == 0 {
+                return Ok(room);
+            }
+            if errno() != libc::EINTR {
+                return Err(d::err(errno()));
+            }
+        }
+    }
+}
+
 /// struct linux_dirent64's fixed head: d_ino, d_off, d_reclen, d_type, then d_name.
 const kDirentNameOff: usize = 19;
 
