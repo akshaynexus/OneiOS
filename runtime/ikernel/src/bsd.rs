@@ -764,6 +764,8 @@ fn do_mmap(a: &[u64]) -> Sys {
                 }
             }
             mprotect(r, len as usize, prot);
+        } else if in_file != 0 && prot == PROT_READ {
+            loader::readahead::prefetch_file(addr, in_file.min(len));
         }
         // searchd reads its index files to the end of the page they end in.
         if let Some((lo, hi)) = vm::private_file_tail(in_file, len, vm::host_page()) {
@@ -1061,8 +1063,8 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 Sys::ok(0)
             }
             // F_NOCACHE, F_RDADVISE, F_RDAHEAD, F_FULLFSYNC, F_BARRIERFSYNC and
-            // F_SPECULATIVE_READ: hints about a file's own reading and writing, accepted and not
-            // acted on. XNU answers EBADF for a descriptor that is closed, a pipe or a socket,
+            // F_SPECULATIVE_READ. Forward read hints only on regular files.
+            // XNU answers EBADF for a descriptor that is closed, a pipe or a socket,
             // and EINVAL for the two read-ahead ranges of a directory.
             48 | 44 | 45 | 51 | 85 | 101 => {
                 let mut st = zeroed::<libc::stat>();
@@ -1071,6 +1073,9 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 } else if matches!(cmd, 44 | 101) && st.st_mode & S_IFMT == S_IFDIR {
                     Sys::fail(d::EINVAL_)
                 } else {
+                    if matches!(cmd, 44 | 45 | 101) && st.st_mode & S_IFMT == S_IFREG {
+                        loader::readahead::fcntl_hint(fd, cmd, arg);
+                    }
                     Sys::ok(0)
                 }
             }
@@ -3195,6 +3200,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             Sys::ok(0)
         }
         B_madvise => {
+            if a[2] <= 3 {
+                loader::readahead::guest_madvise(a[0], a[1], a[2]);
+                return Sys::ok(0);
+            }
             // MADV_ZERO (11): every guest page the range touches reads as zeroes afterwards, or the
             // call fails and malloc and WebKit clear the memory themselves. WebKit asks whether the
             // kernel knows this advice by giving it for a page it mapped PROT_NONE.
@@ -4395,6 +4404,35 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn launch_read_hints_keep_offsets_and_directory_errors() {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open("/proc/self/stat").unwrap();
+        let dir = std::fs::File::open(".").unwrap();
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let page = vm::test_guest_page();
+        // SAFETY: guest scratch mapping for the read-advice record.
+        unsafe {
+            ((page + 8) as *mut u64).write(4096);
+        }
+        for cmd in [44, 45, 101] {
+            let arg = if cmd == 45 { 1 } else { page };
+            assert_eq!(bsd(&mut ctx, B_fcntl, &[file.as_raw_fd() as u64, cmd, arg]), Sys::ok(0));
+            assert_eq!(
+                bsd(&mut ctx, B_fcntl, &[dir.as_raw_fd() as u64, cmd, arg]),
+                if cmd == 45 { Sys::ok(0) } else { Sys::fail(d::EINVAL_) }
+            );
+        }
+        for advice in 0..=3 {
+            assert_eq!(bsd(&mut ctx, B_madvise, &[page + 1, 1024, advice]), Sys::ok(0));
+        }
+        unsafe {
+            assert_eq!(lseek(file.as_raw_fd(), 0, SEEK_CUR), 0);
+            assert_eq!(((page + 8) as *const u64).read(), 4096);
+            munmap(gp(page), vm::kPage as usize);
+        }
     }
 
     #[test]

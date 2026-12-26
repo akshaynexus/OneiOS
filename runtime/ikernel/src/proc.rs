@@ -194,6 +194,7 @@ fn fork_guest(child_pid: i32) -> libc::pid_t {
 }
 
 fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
+    crate::loader::readahead::before_fork();
     // Spawn replaces the inherited VM immediately. Only fork duplicates
     // the caller's System V attachments in the guest table.
     let Some(_segments) = crate::sysv_shm::before_fork(inherit_segments.then_some(child_pid)) else {
@@ -233,6 +234,7 @@ fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
         // host fork. Reset before any helper can take a shared lock.
         EXIT_OWNER.store(0, Ordering::Relaxed);
         shm::reset_after_fork();
+        crate::loader::readahead::after_fork_child();
     }
     trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
@@ -2174,6 +2176,8 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
     wait_pid_hold();
+    // Suspension and backboard startup must not consume the launch budget.
+    crate::loader::readahead::begin_launch(path_cstr, crate::threads::current_process_is_app());
     enter_guest(&r);
 }
 
