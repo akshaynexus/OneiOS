@@ -940,6 +940,12 @@ mod tests {
         page
     }
 
+    fn guest_stat_at(addr: u64) -> darwin::stat64_ {
+        let mut st = darwin::stat64_::default();
+        assert!(crate::bsd_sysctl::copy_in(std::ptr::from_mut(&mut st).cast(), addr, std::mem::size_of_val(&st)));
+        st
+    }
+
     /// One root for every test of this module (the root is process-wide, set once as at start-up).
     fn test_root() -> &'static std::path::Path {
         static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -1053,14 +1059,13 @@ mod tests {
         let root = test_root();
         let base = std::fs::File::open(root.join("System")).unwrap();
         let fd = base.as_raw_fd() as u64;
-        let mut stat = darwin::stat64_::default();
-        let out = std::ptr::addr_of_mut!(stat) as u64;
+        let out = crate::vm::test_guest_page();
         let nofollow = darwin::AT_SYMLINK_NOFOLLOW_ as u64;
         assert_eq!(syscall(B_lstat64, &[c"/var".as_ptr() as u64, out]), Sys::ok(0));
-        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFLNK);
+        assert_eq!(guest_stat_at(out).mode as u32 & libc::S_IFMT, libc::S_IFLNK);
         for call in [B_lstat64, B_lstat64_extended, B_stat64] {
             assert_eq!(syscall(call, &[c"/var/".as_ptr() as u64, out, 0, 0]), Sys::ok(0));
-            assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFDIR);
+            assert_eq!(guest_stat_at(out).mode as u32 & libc::S_IFMT, libc::S_IFDIR);
             for (name, err) in [
                 (c"/private/var/file/", darwin::ENOTDIR_),
                 (c"/var/mobile/up//", darwin::ENOTDIR_),
@@ -1074,7 +1079,7 @@ mod tests {
         // Absolute link targets remain inside the guest even from a relative dirfd lookup.
         let link = c"os-usr///".as_ptr() as u64;
         assert_eq!(syscall(B_fstatat64, &[fd, link, out, nofollow]), Sys::ok(0));
-        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFDIR);
+        assert_eq!(guest_stat_at(out).mode as u32 & libc::S_IFMT, libc::S_IFDIR);
         let attrs = [5u32, 8, 0, 0, 0, 0]; // ATTR_CMN_OBJTYPE
         let mut info = [0u32; 2];
         let a = in_guest(&attrs);
@@ -1456,8 +1461,9 @@ mod tests {
             let fd = syscall(B_open, &[name, 0, 0]);
             assert_eq!(fd.err, 0);
             for (call, obj) in [(B_stat64, name), (B_fstat64, fd.v0)] {
-                let mut st = darwin::stat64_::default();
-                assert_eq!(syscall(call, &[obj, &raw mut st as u64]), Sys::ok(0));
+                let out = crate::vm::test_guest_page();
+                assert_eq!(syscall(call, &[obj, out]), Sys::ok(0));
+                let st = guest_stat_at(out);
                 assert_eq!((st.mtime.sec, st.mtime.nsec), (1_700_000_000, expected));
                 if sealed {
                     assert_eq!((st.atime.nsec, st.ctime.nsec, st.birthtime.nsec), (0, 0, 0));
@@ -1509,8 +1515,9 @@ mod tests {
         std::fs::write(&existing, b"staged").unwrap();
         let item = CString::new(existing.as_os_str().as_encoded_bytes()).unwrap();
         let stat = |call, what| {
-            let mut st = darwin::stat64_::default();
-            assert_eq!(syscall(call, &[what, &raw mut st as u64]), Sys::ok(0));
+            let out = crate::vm::test_guest_page();
+            assert_eq!(syscall(call, &[what, out]), Sys::ok(0));
+            let st = guest_stat_at(out);
             (st.uid, st.gid)
         };
         assert_eq!(stat(B_stat64, dir), (0, 80));
@@ -1662,10 +1669,11 @@ mod tests {
         assert_eq!(syscall(B_getxattr, &[target, attr, 0, 0, 0, 0]), Sys::ok(4));
         let opened = syscall(B_open, &[link, darwin::O_SYMLINK_ as u64, 0]);
         assert_eq!(opened.err, 0);
-        let mut named = darwin::stat64_::default();
-        let mut by_fd = darwin::stat64_::default();
-        assert_eq!(syscall(B_lstat64, &[link, &raw mut named as u64]), Sys::ok(0));
-        assert_eq!(syscall(B_fstat64, &[opened.v0, &raw mut by_fd as u64]), Sys::ok(0));
+        let out = crate::vm::test_guest_page();
+        assert_eq!(syscall(B_lstat64, &[link, out]), Sys::ok(0));
+        let named = guest_stat_at(out);
+        assert_eq!(syscall(B_fstat64, &[opened.v0, out]), Sys::ok(0));
+        let by_fd = guest_stat_at(out);
         assert_eq!((named.uid, named.gid), (501, 20));
         assert_eq!((by_fd.uid, by_fd.gid, by_fd.dev, by_fd.ino), (501, 20, named.dev, named.ino));
         for name in [link, missing] {
@@ -1705,10 +1713,12 @@ mod tests {
             assert_eq!(syscall(B_ioctl, &[master, 0x40807453, name.as_mut_ptr() as u64]), Sys::ok(0));
             let slave = open(cbuf(&name));
             (*crate::proc::cred()).ruid = 502;
-            let mut st: darwin::stat64_ = core::mem::zeroed();
-            assert_eq!(syscall(B_fstat64, &[slave, &raw mut st as u64]), Sys::ok(0));
+            let out = crate::vm::test_guest_page();
+            assert_eq!(syscall(B_fstat64, &[slave, out]), Sys::ok(0));
+            let st = guest_stat_at(out);
             assert_eq!((st.uid, st.gid), (501, 4));
-            assert_eq!(syscall(B_stat64, &[name.as_ptr() as u64, &raw mut st as u64]), Sys::ok(0));
+            assert_eq!(syscall(B_stat64, &[name.as_ptr() as u64, out]), Sys::ok(0));
+            let st = guest_stat_at(out);
             assert_eq!((st.uid, st.gid), (501, 4));
             assert_eq!(crate::proc::pty_owner(u32::MAX), 502);
             assert_eq!(syscall(B_close, &[slave]), Sys::ok(0));
@@ -1810,16 +1820,15 @@ mod tests {
         let slashed = name(c"/private/var/mobile/flags/file/");
         assert_eq!(syscall(B_faccessat, &[cwd, slashed, 0, 0x20]), Sys::fail(ENOTDIR_));
         assert_eq!(syscall(B_access, &[name(c"/private/var/mobile/flags/"), 0]), Sys::ok(0));
-        let mut stat = stat64_::default();
-        let st = (&raw mut stat) as u64;
+        let st = crate::vm::test_guest_page();
         assert_eq!(syscall(B_fstatat64, &[cwd, file, st, 0x80]), Sys::fail(EINVAL_));
         // REALDEV | SYMLINK_NOFOLLOW looks up the link. Adding AT_FDONLY
         // ignores that same name and requires an actual file descriptor.
         assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x220]), Sys::ok(0));
-        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFLNK);
+        assert_eq!(guest_stat_at(st).mode as u32 & libc::S_IFMT, libc::S_IFLNK);
         assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x620]), Sys::fail(EBADF_));
         assert_eq!(syscall(B_fstatat64, &[fd, link, st, 0x620]), Sys::ok(0));
-        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFREG);
+        assert_eq!(guest_stat_at(st).mode as u32 & libc::S_IFMT, libc::S_IFREG);
         assert_eq!(syscall(B_fchmodat, &[cwd, file, 0o644, 0x200]), Sys::fail(EINVAL_));
         assert_eq!(syscall(B_fchownat, &[cwd, file, u64::MAX, u64::MAX, 0x40]), Sys::fail(EINVAL_));
 

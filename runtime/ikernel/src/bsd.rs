@@ -581,6 +581,9 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
 }
 
 unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64, pre_st: Option<&libc::stat>) -> Sys {
+    if !vm::range_in_guest(out, size_of::<d::stat64_>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
     unsafe {
         let mut st = zeroed::<libc::stat>();
         let r = if let Some(pre) = pre_st {
@@ -984,6 +987,9 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
 }
 
 unsafe fn do_getdirentries64(a: &[u64]) -> Sys {
+    if (a[2] != 0 && !vm::range_in_guest(a[1], a[2])) || (a[3] != 0 && !vm::range_in_guest(a[3], 8)) {
+        return Sys::fail(d::EFAULT_);
+    }
     if macos::profile_vault_denied(a[0] as c_int) {
         return Sys::fail(d::EPERM_);
     }
@@ -1003,6 +1009,9 @@ unsafe fn do_getdirentries64(a: &[u64]) -> Sys {
 }
 
 unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
+    if !vm::range_in_guest(out, size_of::<d::stat64_>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
     unsafe {
         let mut st = zeroed::<libc::stat>();
         if fstat(fd, &mut st) != 0 {
@@ -3959,6 +3968,18 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn stat_and_direntry_reject_outputs_outside_the_guest() {
+        use std::os::fd::AsRawFd;
+        let dir = std::fs::File::open(".").unwrap();
+        let fd = dir.as_raw_fd() as u64;
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let end = vm::kGuestHi - 1;
+        assert_eq!(bsd(&mut ctx, B_fstat64, &[fd, end]), Sys::fail(d::EFAULT_));
+        assert_eq!(bsd(&mut ctx, B_getdirentries64, &[fd, end, 32, 0]), Sys::fail(d::EFAULT_));
+        assert_eq!(bsd(&mut ctx, B_getdirentries64, &[fd, 0, 0, end]), Sys::fail(d::EFAULT_));
+    }
 
     #[test]
     fn guest_io_snapshots_vectors_and_validates_every_buffer() {
