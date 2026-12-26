@@ -91,11 +91,13 @@ pub(crate) const IPHONE18_2_24B156_CODE_PATCHES: &[CodePatch] = &[
     CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], sum: "", words: &[0x5280_0068, INSN_NOP] },
 ];
 
-// The D27 24B156 SpringBoard layout differs from the V54 and iPad builds.
+// The D27 24B156 SpringBoard and PosterBoard layouts differ from the V54 and iPad builds.
 const D27_CACHE_UUID: &str = "2031cc2ca338374fac86d04d7e4b2b5c";
-const D27_CACHE_PATCH_VERSION: &str = "d27-1\n";
+const D27_CACHE_PATCH_VERSION: &str = "d27-2\n";
 const FULL_SCREEN_PC: u64 = 0x2_26a1_9290;
 const CLASSIC_MODE: u64 = 0x2_26a1_92e8;
+const POSTER_URL: u64 = 0x2_22ce_8d74;
+const POSTER_CLASS: u64 = 0x2_6812_7068;
 const D27_CODE_PATCHES: &[CodePatch] = &[
     // Fall through to the screen's own size only for a launch storyboard,
     // a panel SpringBoard does not recognize and an app supporting safe areas.
@@ -114,6 +116,34 @@ const D27_CODE_PATCHES: &[CodePatch] = &[
             0x5280_0802,                                              // all-screen iPhone type 0x40
             branch(FULL_SCREEN_PC + 32, 0x2_280c_7640) | 0x8000_0000, // supports application type
             cbz64(FULL_SCREEN_PC + 36, 0, CLASSIC_MODE) & 0x7fff_ffff,
+        ],
+    },
+    // PosterBoard's temporary directory may have no contents URL. Initialize
+    // both cleanup slots and keep identity.version across the URL getter, so
+    // a nil result can take the existing directory creation error path (-3328).
+    CodePatch {
+        addr: 0x2_22ce_8d14,
+        expect: &[],
+        sum: "ba7ef13376bccb3cffc875ad6f3ca93a1961eb9d58191c47644edea30b60e4fd",
+        words: &[0xa904_03ff],
+    },
+    CodePatch {
+        addr: 0x2_22ce_8d5c,
+        expect: &[],
+        sum: "6cb1199c087fd67b398df7d1a01dc09e044374d3fac276f288a05f135982fc0e",
+        words: &[0xa903_03ff, branch(0x2_22ce_8d60, 0x2_2801_7650) | 0x8000_0000, 0xaa00_03f4],
+    },
+    CodePatch {
+        addr: POSTER_URL,
+        expect: &[],
+        sum: "4016c19e20f56c5571faea667b17d63589fd470b059861d2f56b9a815c1b288f",
+        words: &[
+            cbz64(POSTER_URL, 0, 0x2_22ce_903c),
+            0xaa00_03f3, // retained URL for cleanup
+            0xaa00_03e2, // contentsURL
+            0xaa14_03e3, // version
+            adrp_add(POSTER_URL + 16, 8, POSTER_CLASS).0,
+            0xf940_0100 | (((POSTER_CLASS as u32 & 4095) / 8) << 10),
         ],
     },
 ];
@@ -689,6 +719,7 @@ impl PatchContext {
             let end = ((map.foff + map.size) as usize).min(start.saturating_add(65536));
             mac_hfp_delay(&b[start..end], addr, crate::macos::MAC_DISABLED_DAEMONS.contains(&"com.apple.bluetoothd"))
         });
+        let mut poster_sites = 0;
         for p in self.patches.iter().chain(self.d27_patches).chain(hfp.iter()) {
             for m in &maps {
                 let Some(delta) = p.addr.checked_sub(m.addr).filter(|offset| *offset < m.size) else {
@@ -715,9 +746,15 @@ impl PatchContext {
                     }
                     todo.push((p, off));
                 }
+                if matches!(p.addr, 0x2_22ce_8d14 | 0x2_22ce_8d5c | POSTER_URL) {
+                    poster_sites += 1;
+                }
                 done += 1;
                 break;
             }
+        }
+        if !matches!(poster_sites, 0 | 3) {
+            return Err(errorf!("incomplete PosterBoard staging method"));
         }
         let mut replaced = self.replaced.lock().unwrap();
         for (p, off) in todo {
@@ -2862,6 +2899,27 @@ mod tests {
             assert_eq!(fs::read(&stamp).unwrap(), D27_CACHE_PATCH_VERSION.as_bytes());
             assert_eq!(fs::read(&path).unwrap(), sub);
         }
+    }
+
+    #[test]
+    fn d27_poster_staging_uses_the_existing_failure_path() {
+        let patch = D27_CODE_PATCHES.iter().find(|p| p.addr == POSTER_URL).unwrap();
+        let code = patch.words;
+        assert_eq!(code[0] & 0xff00_001f, 0xb400_0000); // cbz x0
+        assert_eq!(POSTER_URL + u64::from((code[0] >> 5) & 0x7ffff) * 4, 0x2_22ce_903c);
+        assert_eq!(&code[1..4], &[0xaa00_03f3, 0xaa00_03e2, 0xaa14_03e3]);
+        let pages = ((code[4] >> 29) & 3) | (((code[4] >> 5) & 0x7ffff) << 2);
+        let offset = u64::from((code[5] >> 10) & 4095) * 8;
+        assert_eq!(((POSTER_URL + 16) & !4095) + (u64::from(pages) << 12) + offset, POSTER_CLASS);
+        let dir = TempDir::new();
+        write_main_cache(dir.path(), D27_CACHE_UUID);
+        let ctx = PatchContext::select_code_patches(dir.path());
+        let mut partial = patch_cache_file(0x48);
+        put_u64_le(&mut partial, 0x40, POSTER_URL);
+        for (i, &word) in code.iter().enumerate() {
+            put_u32_le(&mut partial, 0x1000 + 4 * i, word);
+        }
+        assert!(ctx.apply_code_patches(&mut partial).is_err());
     }
 
     #[test]
