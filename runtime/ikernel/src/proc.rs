@@ -27,6 +27,9 @@ use crate::{
     trap, vm,
 };
 
+mod memory;
+pub(crate) use memory::dirty_control;
+
 const kMaxProcs: usize = 512;
 
 /// --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
@@ -361,6 +364,7 @@ struct Proc {
     udp_tx_bytes: AtomicU64,
     udp_rx_packets: AtomicU64,
     udp_tx_packets: AtomicU64,
+    dirty: memory::Dirty,
     jetsam_band: i16,
     jetsam_assigned: bool,
     memorystatus_entitled: bool,
@@ -2352,6 +2356,7 @@ struct Victim {
     pid: i32,
     host: i32,
     tier: c_int,
+    busy: bool,
     band: i16,
     slot: usize,
     path: [u8; 512],
@@ -2409,7 +2414,7 @@ fn reclaim_band(p: &Proc) -> i16 {
 fn order_victims(victims: &mut [Victim]) {
     // The pressure path must not allocate a sort buffer. Preserve the old
     // table order on ties and keep WebKit and daemon eligibility unchanged.
-    victims.sort_unstable_by_key(|v| (v.tier, v.band, v.slot));
+    victims.sort_unstable_by_key(|v| (v.tier, v.busy, v.band, v.slot));
 }
 
 #[derive(Clone, Copy)]
@@ -2600,6 +2605,7 @@ fn shed_under_pressure() {
                     pid: (*p).pid,
                     host: (*p).host_pid,
                     tier,
+                    busy: (*p).dirty.busy(now),
                     band: reclaim_band(&*p),
                     slot: k,
                     path: [0; 512],
@@ -2635,7 +2641,8 @@ fn shed_under_pressure() {
                 // The task can have gained foreground priority or exec'd a new
                 // program since the snapshot. Recheck under the delivery lock.
                 if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
-                    reclaim_band(p) <= v.band
+                    (v.busy || !p.dirty.busy(now))
+                        && reclaim_band(p) <= v.band
                         && cbuf(&p.path) == cbuf(&v.path)
                         && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.tier)
                 })
@@ -5080,11 +5087,13 @@ pub(crate) mod tests {
         // The S23 reports showed batches of eight in slot order, including
         // a live lock-screen poster. An active extension remains eligible
         // if there is nothing cheaper to shed. WebKit stays in the last tier.
-        let victim = |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, band, slot, path: [0; 512] };
+        let victim =
+            |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, busy: false, band, slot, path: [0; 512] };
         let mut victims = vec![victim(0, 0, 100), victim(1, 1, 0), victim(2, 0, 80)];
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
+        victims.push(Victim { busy: true, ..victim(11, 0, 0) });
         order_victims(&mut victims);
-        assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 1]);
+        assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 11, 1]);
     }
 
     #[test]
