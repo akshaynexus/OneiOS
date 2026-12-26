@@ -581,6 +581,7 @@ const kUcSetAltStack: u32 = 0x40000000;
 const kUcResetAltStack: u32 = 0x80000000;
 
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 struct GuestSigAction {
     handler: u64, // 0 = SIG_DFL, 1 = SIG_IGN, else user handler
     tramp: u64,   // _sigtramp address from libsystem_platform
@@ -2255,40 +2256,47 @@ pub fn guest_sigaction(dsig: c_int, nsa_addr: u64, osa_addr: u64) -> c_int {
     if nsa_addr != 0 && (dsig == 9 || dsig == 17) {
         return d::EINVAL_;
     }
-    if osa_addr != 0 && !vm::range_in_guest(osa_addr, 16) {
-        return d::EFAULT_;
-    }
-    if nsa_addr != 0 && !vm::range_in_guest(nsa_addr, 24) {
-        return d::EFAULT_;
-    }
-
-    let mut old_act: GuestSigAction;
     let mut new_act = GuestSigAction::default();
     if nsa_addr != 0 {
-        // SAFETY: nsa_addr..nsa_addr+24 was verified in_guest above.
-        unsafe {
-            let src = nsa_addr as *const u8;
-            new_act.handler = ptr::read_unaligned(src.cast::<u64>());
-            new_act.tramp = ptr::read_unaligned(src.add(8).cast::<u64>());
-            new_act.mask = ptr::read_unaligned(src.add(16).cast::<u32>()) & !kUncatchableDarwinMask;
-            new_act.flags = ptr::read_unaligned(src.add(20).cast::<i32>());
+        if !trap::copy_in((&raw mut new_act).cast(), nsa_addr, size_of::<GuestSigAction>()) {
+            return d::EFAULT_;
+        }
+        new_act.mask &= !kUncatchableDarwinMask;
+    }
+    let old = |mut act: GuestSigAction| {
+        if act.handler == 0 && is_deliverable_darwin_sig(dsig) {
+            let lsig = proc::darwin_signal_to_linux(dsig);
+            // SAFETY: query the host disposition into a local record.
+            unsafe {
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                if lsig > 0 && libc::sigaction(lsig, null(), &mut cur) == 0 && cur.sa_sigaction == libc::SIG_IGN {
+                    act.handler = 1
+                }
+            }
+        }
+        act
+    };
+    if osa_addr != 0 {
+        let act = {
+            let _guard = SigActHold::new();
+            // SAFETY: action index is validated, and the table is locked.
+            old(unsafe { (*g_guest_actions.get())[dsig as usize] })
+        };
+        let mut dst = [0; 16];
+        dst[..8].copy_from_slice(&act.handler.to_ne_bytes());
+        dst[8..12].copy_from_slice(&act.mask.to_ne_bytes());
+        dst[12..].copy_from_slice(&act.flags.to_ne_bytes());
+        if !trap::copy_out(osa_addr, dst.as_ptr().cast(), dst.len()) {
+            return d::EFAULT_;
         }
     }
-
     {
         let _h = SigActHold::new();
         // SAFETY: guarded by g_sigact_lock.
         unsafe {
             let actions = &mut *g_guest_actions.get();
-            old_act = actions[dsig as usize];
-            if old_act.handler == 0 && is_deliverable_darwin_sig(dsig) {
-                let lsig = proc::darwin_signal_to_linux(dsig);
-                let mut cur: libc::sigaction = core::mem::zeroed();
-                if lsig > 0 && libc::sigaction(lsig, null(), &mut cur) == 0 && cur.sa_sigaction == libc::SIG_IGN {
-                    old_act.handler = 1;
-                }
-            }
             if nsa_addr != 0 {
+                let old_act = old(actions[dsig as usize]);
                 actions[dsig as usize] = new_act;
                 if is_deliverable_darwin_sig(dsig) {
                     let lsig = proc::darwin_signal_to_linux(dsig);
@@ -2358,37 +2366,25 @@ pub fn guest_sigaction(dsig: c_int, nsa_addr: u64, osa_addr: u64) -> c_int {
         }
     }
 
-    if osa_addr != 0 {
-        // SAFETY: osa_addr..osa_addr+16 was verified in_guest above.
-        unsafe {
-            let dst = osa_addr as *mut u8;
-            ptr::write_bytes(dst, 0, 16);
-            ptr::write_unaligned(dst.cast::<u64>(), old_act.handler);
-            ptr::write_unaligned(dst.add(8).cast::<u32>(), old_act.mask);
-            ptr::write_unaligned(dst.add(12).cast::<i32>(), old_act.flags);
-        }
-    }
     0
 }
 
 pub fn guest_sigprocmask(th: *mut ThreadHost, how: c_int, set_addr: u64, oset_addr: u64) -> c_int {
-    if oset_addr != 0 && !vm::range_in_guest(oset_addr, 4) {
+    let mut mask = 0u32;
+    if set_addr != 0 && !trap::copy_in((&raw mut mask).cast(), set_addr, 4) {
         return d::EFAULT_;
     }
-    if set_addr != 0 && !vm::range_in_guest(set_addr, 4) {
-        return d::EFAULT_;
-    }
-    if set_addr != 0 && how != 1 && how != 2 && how != 3 {
+    if set_addr != 0 && !matches!(how, 1..=3) {
         return d::EINVAL_;
     }
-    // SAFETY: th is null or this thread's live ThreadHost block; addresses verified in_guest above.
+    // SAFETY: th is null or the live current thread.
     unsafe {
         let old = if !th.is_null() { (*th).guest_sigmask } else { read_host_sigmask_darwin() };
-        if oset_addr != 0 {
-            ptr::write_unaligned(oset_addr as *mut u32, old);
+        if oset_addr != 0 && !trap::copy_out(oset_addr, (&raw const old).cast(), 4) {
+            return d::EFAULT_;
         }
         if set_addr != 0 {
-            let dmask = ptr::read_unaligned(set_addr as *const u32) & !kUncatchableDarwinMask;
+            let dmask = mask & !kUncatchableDarwinMask;
             let next = if how == 1 {
                 // SIG_BLOCK
                 old | dmask
@@ -2483,14 +2479,12 @@ fn masked_wait(th: *mut ThreadHost, mut dmask: u32, poll: Option<(&mut [libc::po
 }
 
 pub fn guest_sigaltstack(th: *mut ThreadHost, nss_addr: u64, oss_addr: u64) -> c_int {
-    let sz = size_of::<DarwinSigAltStack>() as u64;
-    if oss_addr != 0 && !vm::range_in_guest(oss_addr, sz) {
+    let sz = size_of::<DarwinSigAltStack>();
+    let mut nss = DarwinSigAltStack::default();
+    if nss_addr != 0 && !trap::copy_in((&raw mut nss).cast(), nss_addr, sz) {
         return d::EFAULT_;
     }
-    if nss_addr != 0 && !vm::range_in_guest(nss_addr, sz) {
-        return d::EFAULT_;
-    }
-    // SAFETY: th is null or this thread's live block; addresses verified in_guest above.
+    // SAFETY: th is null or the live current thread.
     unsafe {
         if oss_addr != 0 {
             let mut oss = DarwinSigAltStack::default();
@@ -2501,13 +2495,14 @@ pub fn guest_sigaltstack(th: *mut ThreadHost, nss_addr: u64, oss_addr: u64) -> c
             } else {
                 oss.ss_flags = kDarwinSsDisable;
             }
-            ptr::write_unaligned(oss_addr as *mut DarwinSigAltStack, oss);
+            if !trap::copy_out(oss_addr, (&raw const oss).cast(), sz) {
+                return d::EFAULT_;
+            }
         }
         if nss_addr != 0 && !th.is_null() {
             if (*th).on_altstack != 0 {
                 return d::EPERM_;
             }
-            let nss = ptr::read_unaligned(nss_addr as *const DarwinSigAltStack);
             if (nss.ss_flags & !kDarwinSsDisable) != 0 {
                 return d::EINVAL_;
             }
@@ -2550,18 +2545,14 @@ pub fn guest_sigreturn(
         }
         return false;
     }
-    if !vm::range_in_guest(uctx_addr, size_of::<DarwinUContext64>() as u64) {
+    let mut duc = DarwinUContext64::default();
+    let mut dmc = DarwinMContext64::default();
+    if !trap::copy_in((&raw mut duc).cast(), uctx_addr, size_of::<DarwinUContext64>())
+        || !trap::copy_in((&raw mut dmc).cast(), duc.uc_mcontext, size_of::<DarwinMContext64>())
+    {
         *err_out = d::EFAULT_;
         return false;
     }
-    // SAFETY: uctx_addr verified in_guest above.
-    let duc = unsafe { ptr::read_unaligned(uctx_addr as *const DarwinUContext64) };
-    if !vm::range_in_guest(duc.uc_mcontext, size_of::<DarwinMContext64>() as u64) {
-        *err_out = d::EFAULT_;
-        return false;
-    }
-    // SAFETY: duc.uc_mcontext verified in_guest above.
-    let dmc = unsafe { ptr::read_unaligned(duc.uc_mcontext as *const DarwinMContext64) };
     if !vm::in_guest(dmc.ss.pc) {
         *err_out = d::EINVAL_;
         return false;
@@ -3441,6 +3432,29 @@ mod tests {
         assert_eq!(th.pending_sigs, 0);
         guest_signals_on_exec(&raw mut th);
         assert_eq!(th.altstack_flags, kDarwinSsDisable);
+    }
+
+    #[test]
+    fn signal_requests_reject_inaccessible_frames_and_preserve_state() {
+        let page = vm::test_guest_page();
+        // SAFETY: test owns this guest page and private thread record.
+        unsafe {
+            let mut th: ThreadHost = core::mem::zeroed();
+            let mut uc: ucontext_t = core::mem::zeroed();
+            assert_eq!(libc::mprotect(page as *mut c_void, vm::kPage as usize, libc::PROT_NONE), 0);
+            assert_eq!(guest_sigaction(30, page, 0), d::EFAULT_);
+            assert_eq!(guest_sigaction(30, 0, page), d::EFAULT_);
+            assert_eq!(guest_sigaltstack(&mut th, page, 0), d::EFAULT_);
+            assert_eq!(guest_sigaltstack(&mut th, 0, page), d::EFAULT_);
+            assert_eq!(guest_sigprocmask(&mut th, 3, page, 0), d::EFAULT_);
+            assert_eq!(guest_sigprocmask(&mut th, 3, 0, page), d::EFAULT_);
+            let mut err = 0;
+            assert!(!guest_sigreturn(&mut th, &mut uc, page, 1, &mut err));
+            assert_eq!(err, d::EFAULT_);
+            assert_eq!(th.guest_sigmask, 0);
+            assert_eq!(th.altstack_sp, 0);
+            assert_eq!(libc::munmap(page as *mut c_void, vm::kPage as usize), 0);
+        }
     }
 
     #[test]
