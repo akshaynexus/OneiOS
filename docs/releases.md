@@ -1527,6 +1527,12 @@ oneios-tool build package 0.1.7-dev                  # -> out/release/oneios-run
 
 ## CI and releases
 
+The hosted guest seed is [v0.1.121](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.121)
+from [fc3f26a2](https://github.com/akshaynexus/OneiOS/commit/fc3f26a20d88c3f7481663d21a1017a787a15bad).
+The public runtime digest matches the local archive and its manifest records a clean build.
+Host-side staging from that archive reproduced the published kit's Apple ID, activation and
+location libraries and Anisette daemon on 24A446, 24B156 and 24C69. This release was not phone-booted.
+
 The iKernel release inventory requires the signed `vpn-auth`, `boot-guard` and `camera-zoom`
 libraries. The local release and CI guest builders include all three, and the
 runtime archive check refuses a partial kit. Preparation compares the installed
