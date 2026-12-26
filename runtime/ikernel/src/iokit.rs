@@ -6976,6 +6976,7 @@ fn accepting(cls: &[u8]) -> bool {
             | b"IOPMrootDomain"
             | b"IOMobileFramebufferShim"
             | b"IOHIDSystem"
+            | b"com_apple_filesystems_lifs"
             | b"AppleARMBacklight"
             | b"AppleSPUHapticsAudioDriver"
             | b"IONetworkStack"
@@ -7105,6 +7106,18 @@ fn hash_bytes(s: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+/// Only the synthetic volumes present in the boot registry can answer
+/// DiskArbitration's metadata probes. External images use their own tools.
+pub(crate) fn apfs_volume(bsd: &str) -> Option<(String, String)> {
+    load();
+    let n = g_nodes().iter().find(|n| {
+        n.cls == b"AppleAPFSVolume"
+            && n.props.get(b"BSD Name").is_some_and(|v| v.t == T::kString && v.s == bsd.as_bytes())
+    })?;
+    let uuid = n.props.get(b"UUID").filter(|v| v.t == T::kString).map_or(&[][..], |v| v.s.as_slice());
+    Some((String::from_utf8_lossy(&n.name).into_owned(), String::from_utf8_lossy(uuid).into_owned()))
 }
 
 /// The sealed Mac System volume, independent of the session identifier.
@@ -9187,7 +9200,22 @@ mod tests {
         assert_eq!(read(&mut value, &mut size), Sys::fail(crate::darwin::ENOENT_));
         REGISTRY_READY.store(false, Ordering::Release);
         let uuid = c"DAC03225-0000-4000-8000-00000000DA74";
-        load_registry_once(|| building_nodes().push(media(b"AppleAPFSVolume", b"Macintosh HD", vstr(uuid.to_bytes()))));
+        load_registry_once(|| {
+            let mut n = media(b"AppleAPFSVolume", b"Macintosh HD", vstr(uuid.to_bytes()));
+            set_prop(&mut n.props, b"BSD Name", vstr(b"disk1s1"));
+            building_nodes().push(n);
+        });
+        assert!(accepting(b"com_apple_filesystems_lifs"));
+        assert_eq!(apfs_volume("disk1s1"), Some(("Macintosh HD".into(), uuid.to_str().unwrap().into())));
+        assert_eq!(apfs_volume("disk1s1s1"), None);
+        let old = crate::darwin::g_macos_ssv.swap(true, Ordering::Relaxed);
+        let args = [c"apfs.util".as_ptr(), c"-p".as_ptr(), c"/dev/rdisk1s1".as_ptr(), core::ptr::null()];
+        let probe =
+            crate::diskimage::plan_exec(c"/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util", &args)
+                .unwrap();
+        assert_eq!(probe.target.as_deref(), Some("disk1s1"));
+        assert!(crate::diskimage::plan_exec(c"/sbin/fsck_apfs", &args).is_none());
+        crate::darwin::g_macos_ssv.store(old, Ordering::Relaxed);
         assert_eq!(read(&mut value, &mut size), Sys::ok(0));
         assert_eq!(size, 37);
         assert_eq!(&value[..size], uuid.to_bytes_with_nul());

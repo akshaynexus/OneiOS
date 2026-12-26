@@ -628,7 +628,7 @@ pub fn is_macos_sealed_guest_path(guest_path: &CStr) -> bool {
         g.starts_with(s) && (g.len() == len || g[len] == b'/')
     };
     (pfx(b"/System") && !pfx(b"/System/Volumes/Data") && !pfx(b"/System/Volumes/Hardware"))
-        || pfx(b"/usr")
+        || (pfx(b"/usr") && !pfx(b"/usr/local"))
         || pfx(b"/bin")
         || pfx(b"/sbin")
 }
@@ -1073,6 +1073,10 @@ mod tests {
         }
         let prev = g_macos_ssv.swap(true, Ordering::Relaxed);
         assert!(is_macos_sealed_guest_path(c"/System/Library/CoreServices"));
+        assert!(!is_macos_sealed_guest_path(c"/usr/local"));
+        assert!(!is_macos_sealed_guest_path(c"/usr/local/bin/tool"));
+        assert!(is_macos_sealed_guest_path(c"/usr/locality"));
+        assert!(is_macos_sealed_guest_path(c"/usr/bin"));
         assert!(!is_macos_sealed_guest_path(c"/System/Volumes/Data/foo"));
         assert!(!is_macos_sealed_guest_path(c"/System/Volumes/Hardware"));
         assert!(!is_macos_sealed_guest_path(c"/System/Volumes/Hardware/xart"));

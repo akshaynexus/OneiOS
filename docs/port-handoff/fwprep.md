@@ -151,7 +151,8 @@ in a DeviceTree, including placeholder properties.
 After a successful [registry refresh](https://github.com/tiann/iDroid/commit/0800a4db),
 `fwprep registry -root DIR` removes stale MobileGestalt files from the mobile account
 and SystemGroup containers. It skips linked directories, linked files and non-files.
-The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-5. On mobile
+The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-6.
+Mac refresh adds the FSKit LiveFS service and internal disk icon for DiskArbitration. On mobile
 platforms the previous generation keeps a valid customised registry byte for byte.
 Only its cache and stamp change. On Mac the refresh also migrates generated volume
 identifiers while retaining custom values.

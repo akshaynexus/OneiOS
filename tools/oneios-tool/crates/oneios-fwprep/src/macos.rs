@@ -230,8 +230,22 @@ pub(crate) fn migrate_mac_storage(tree: &mut RegValue) -> Result<()> {
     }
     let disk = physical_disk(tree).ok_or_else(|| errorf!("macOS registry missing physical disk0"))?;
     repair_volume_uuids(disk);
-    upgrade_mac_media(disk, &template)
+    upgrade_mac_media(disk, &template)?;
+    // Older installations may have only their registry, with no DeviceTree.
+    // Add LiveFS beside the physical disk without replacing any existing service.
+    for node in storage_children(tree)? {
+        if !matches!(node, RegValue::Dict(d) if d.get("class") == Some(&v_str("AppleARMPE"))) {
+            continue;
+        }
+        let services = storage_children(node)?;
+        if !services.iter().any(|s| matches!(s, RegValue::Dict(d) if d.get("class") == Some(&v_str(LIFS)))) {
+            services.push(crate::registry::node_value(&service(LIFS, LIFS, BASE, VDict::default(), &mut ids)));
+        }
+    }
+    Ok(())
 }
+
+const LIFS: &str = "com_apple_filesystems_lifs";
 
 fn mac_storage(id: &mut Ids) -> RegNode {
     use RegValue::{Bool, Num};
@@ -419,6 +433,13 @@ fn mac_storage(id: &mut Ids) -> RegNode {
             kv("BSD Minor", Num(0)),
             kv("Preferred Block Size", Num(4096)),
             kv("Content", v_str("GUID_partition_scheme")),
+            kv(
+                "IOMediaIcon",
+                RegValue::Dict(VDict(vec![
+                    kv("CFBundleIdentifier", v_str("com.apple.iokit.IOStorageFamily")),
+                    kv("IOBundleResourceFile", v_str("Internal.icns")),
+                ])),
+            ),
         ]),
         children: vec![
             RegNode {
@@ -549,6 +570,7 @@ pub fn build_mac_registry(dt: &DtNode) -> RegNode {
             &mut id,
         ),
         service("IOSurfaceRoot", "IOSurfaceRoot", BASE, VDict::default(), &mut id),
+        service(LIFS, LIFS, BASE, VDict::default(), &mut id),
         service("AppleSEPManager", "AppleSEPManager", BASE, VDict::default(), &mut id),
         service("IOKitDiagnostics", "IOKitDiagnostics", BASE, VDict::default(), &mut id),
         service("IOUserServer", "IOUserServer", BASE, VDict::default(), &mut id),
@@ -2933,6 +2955,7 @@ mod tests {
         };
 
         let root = build_mac_registry(&dt);
+        assert!(root.children[1].children.iter().any(|n| n.class == LIFS));
         assert_eq!(root.name, "Root");
         assert_eq!(root.id, 0x1000000ff);
         assert_eq!(root.children.len(), 3);

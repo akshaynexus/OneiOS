@@ -2248,6 +2248,11 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                         *out = res;
                         return true;
                     }
+                } else if d::g_macos_ssv.load(Relaxed) && guest.starts_with(b"/Volumes/") {
+                    // Disk Arbitration would otherwise expose a successful
+                    // automount of an empty internal volume in Finder.
+                    *out = Sys::fail(d::EPERM_);
+                    return true;
                 }
                 ilog!(kMissing, "%s %s: pretended", bsd_name(n).as_ptr(), guest.as_ptr());
             } else {
@@ -2865,6 +2870,22 @@ mod tests {
         assert_eq!(out.err, 0);
         assert!(copy_in(login.as_mut_ptr().cast(), page, login.len()));
         assert_eq!(cbuf(&login), c"root");
+    }
+
+    #[test]
+    fn macos_declines_empty_automounts_only_under_volumes() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let kind = guest_value(*b"apfs\0");
+        let volume = guest_value(*b"/Volumes/Recovery\0");
+        d::g_macos_ssv.store(false, Relaxed);
+        assert_eq!(call(B_mount, &[kind, volume]), Sys::ok(0));
+        d::g_macos_ssv.store(true, Relaxed);
+        assert_eq!(call(B_mount, &[kind, volume]), Sys::fail(d::EPERM_));
+        assert_eq!(call(B_mount, &[kind, guest_value(*b"/Volumes2/Recovery\0")]), Sys::ok(0));
+        assert_eq!(call(B_mount, &[kind, guest_value(*b"/Volumes\0")]), Sys::ok(0));
+        assert_eq!(call(B_mount, &[kind, u64::MAX]), Sys::fail(d::EFAULT_));
     }
 
     #[test]
