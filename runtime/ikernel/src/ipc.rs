@@ -304,6 +304,7 @@ struct Port {
     interest_queued: bool, // a callback waits unread at the wake port: it says it all
     recv_task: i32,        // task holding the receive right (-1: none, in transit or kernel)
     receiver_epoch: u32,   // changes even if the right returns to the same task and name
+    in_queue_of: u32,      // the port whose queue holds this receive right, or 0 while held by a task
     head: *mut Msg,
     tail: *mut Msg,
     count: u32,
@@ -654,6 +655,8 @@ thread_local! {
     static G_GONE_SURFACES: UnsafeCell<GoneSurfaces> = const { UnsafeCell::new(GoneSurfaces::new()) };
     static G_GONE_FILEPORTS: UnsafeCell<Vec<u64>> = const { UnsafeCell::new(Vec::new()) };
     static G_IN_HOLD: Cell<bool> = const { Cell::new(false) };
+    // Some(head, tail) while the outermost destroy_queue drains detached messages.
+    static G_DOOMED: Cell<Option<(*mut Msg, *mut Msg)>> = const { Cell::new(None) };
 }
 
 fn wake_enqueue(w: *const AtomicU32, all: bool) {
@@ -1720,6 +1723,8 @@ fn release_right(id: u32, right: u8) {
     if right == R_SEND {
         drop_send(id);
     } else if right == R_RECEIVE {
+        // SAFETY: the caller holds the IPC lock and has resolved the carried right.
+        unsafe { (*port_ptr(id)).in_queue_of = 0 };
         kill_port(id, true);
     } else if right == R_SEND_ONCE {
         notify_send_once(id);
@@ -1759,12 +1764,105 @@ fn destroy_msg(m: *mut Msg) {
     }
 }
 
+// Destroying a queued receive right can end another port with its own queue.
+// Append those messages to the outer drain so task teardown uses bounded stack
+// space even when thousands of rights are nested. No allocation is needed.
+fn destroy_queue(msgs: *mut Msg) {
+    if msgs.is_null() {
+        return;
+    }
+    G_DOOMED.with(|pending| {
+        // SAFETY: the caller detached this chain under the IPC lock. Follow
+        // next because a dying process could have left the old port tail stale.
+        unsafe {
+            let mut last = msgs;
+            while !(*last).next.is_null() {
+                last = (*last).next;
+            }
+            if let Some((head, tail)) = pending.get() {
+                if head.is_null() {
+                    pending.set(Some((msgs, last)));
+                } else {
+                    (*tail).next = msgs;
+                    pending.set(Some((head, last)));
+                }
+                return;
+            }
+            pending.set(Some((msgs, last)));
+            while let Some((head, tail)) = pending.get() {
+                if head.is_null() {
+                    break;
+                }
+                let next = (*head).next;
+                pending.set(Some((next, if next.is_null() { ptr::null_mut() } else { tail })));
+                destroy_msg(head);
+            }
+            pending.set(None);
+        }
+    });
+}
+
+fn each_receive_right(m: &Msg, mut visit: impl FnMut(u32)) {
+    // SAFETY: the caller holds the IPC lock and owns the message before copyout.
+    unsafe {
+        for i in 0..m.ndesc as usize {
+            let d = &*m.descs.add(i);
+            if matches!(d.type_, 0 | 4) && d.right == R_RECEIVE && port_alive(d.port, d.port_gen) {
+                visit(d.port);
+            } else if d.type_ == 2 && d.count != 0 && *d.rights == R_RECEIVE {
+                // All entries share a disposition, including a leading null name.
+                for k in 0..d.count as usize {
+                    let id = d.ool_port(k);
+                    if id != 0 && id != kDead {
+                        visit(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn queue_would_loop(id: u32, m: &Msg) -> bool {
+    let mut direct = false;
+    let mut nested = false;
+    // SAFETY: the lock protects the queues and the receive rights they carry.
+    unsafe {
+        each_receive_right(m, |port| {
+            direct |= port == id;
+            nested |= !(*port_ptr(port)).head.is_null();
+        });
+        if direct || !nested || (*port_ptr(id)).in_queue_of == 0 {
+            return direct;
+        }
+        // Only the outermost queue can be one of the rights just moved out
+        // of a task. Bound the walk while holding the shared IPC lock.
+        let mut outer = id;
+        for _ in 0..256 {
+            outer = (*port_ptr(outer)).in_queue_of;
+            if (*port_ptr(outer)).in_queue_of == 0 {
+                let mut circular = false;
+                each_receive_right(m, |port| circular |= port == outer);
+                return circular;
+            }
+        }
+        true
+    }
+}
+
 fn enqueue(id: u32, m: *mut Msg) {
     let p = port_ptr(id);
-    // SAFETY: caller holds g->lock.
-    if unsafe { !(*p).alive } {
-        destroy_msg(m);
-        return;
+    // SAFETY: caller holds the IPC lock and owns the populated message.
+    unsafe {
+        if !(*p).alive || queue_would_loop(id, &*m) {
+            // A circular send succeeds but its message and rights are discarded.
+            // Nothing will dequeue it to release the destination send right.
+            if (*p).alive && (*m).owns_dest_send {
+                drop_send(id);
+            }
+            destroy_msg(m);
+            return;
+        }
+        each_receive_right(&*m, |port| (*port_ptr(port)).in_queue_of = id);
     }
     let (m_id, p_recv_task, p_hook_task, p_nsets, p_count, m_body, m_body_len, m_ndesc, m_descs, m_sender_pid, p_kind) = unsafe {
         (
@@ -1996,14 +2094,11 @@ fn kill_port(id: u32, wake_self: bool) {
     let p_gen = unsafe {
         (*p).alive = false;
         (*p).recv_task = -1;
-        while !(*p).head.is_null() {
-            let m = (*p).head;
-            (*p).head = (*m).next;
-            destroy_msg(m);
-        }
+        let msgs = core::mem::replace(&mut (*p).head, ptr::null_mut());
         (*p).tail = ptr::null_mut();
         (*p).count = 0;
         port_clear_ready(p);
+        destroy_queue(msgs);
         (*p).sp_armed = 0;
         wake_senders(id);
         let exc = core::mem::replace(&mut (*p).exc_ports, ptr::null_mut());
@@ -2173,6 +2268,7 @@ fn insert_in(t: c_int, id: u32, right: u8) -> u32 {
         // SAFETY: caller holds g->lock.
         let (t_pid, p_count) = unsafe {
             (*e).recv = true;
+            (*p).in_queue_of = 0;
             (*p).recv_task = t;
             if (*p).kind == Kind::kTimer && t == cur_task() {
                 let nt = *g_ntimers.get() as usize;
@@ -5924,6 +6020,11 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
         }
         let buf = a.buf as *mut u8;
         let remote_disp = a.bits & 0x1F;
+        // Header ports carry send rights only. A moved receive right here
+        // would have no owner, even when the destination is a kernel object.
+        if remote_disp == 16 || (a.bits >> 8) & 0x1F == 16 {
+            return MACH_SEND_INVALID_HEADER as u64;
+        }
         let mut kind = Kobj::kNone;
         let mut kdata = 0u64;
         let mut send_err = MACH_MSG_SUCCESS as u64;
@@ -5989,7 +6090,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                     if send_err == 0 {
                         // SAFETY: hold g->lock; m is valid.
                         unsafe {
-                            (*m).dest_right = if right == R_RECEIVE { R_SEND } else { right };
+                            (*m).dest_right = right;
                             (*m).owns_dest_send = right == R_SEND;
                         }
                         enqueue(dest_id, m);
@@ -7042,6 +7143,110 @@ mod tests {
         assert_eq!(kernel_send(port, 20, &[0; 28], 0), 0);
         assert_eq!(receive_into(port, 0, mapping + size - 36, 36, &mut 0), 0);
         assert_eq!(vm::deallocate(mapping, size * 2), 0);
+    }
+
+    fn move_receiver(dest: u32, disposition: u32, receiver: u32) -> u64 {
+        let mut msg = [0u8; 40];
+        msg[..4].copy_from_slice(&0x8000_0000u32.to_ne_bytes());
+        msg[24..28].copy_from_slice(&1u32.to_ne_bytes());
+        msg[28..32].copy_from_slice(&receiver.to_ne_bytes());
+        msg[38] = R_RECEIVE;
+        kernel_send(dest, disposition, &msg, 0)
+    }
+
+    #[test]
+    fn moved_receivers_cannot_form_queue_cycles_or_escape_through_headers() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let a = port_allocate(1);
+        let b = port_allocate(1);
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let msg = [0u8; 24];
+        for bits in [16, 20 | (16 << 8)] {
+            let request = MsgArgs {
+                options: 1,
+                bits,
+                remote: a,
+                local: b,
+                buf: msg.as_ptr() as u64,
+                send_size: 24,
+                ..Default::default()
+            };
+            assert_eq!(mach_msg(&mut ctx, &request), MACH_SEND_INVALID_HEADER as u64);
+            assert!(port_is_receive(a) && port_is_receive(b));
+        }
+        let first = object_key(a);
+        assert_eq!(move_receiver(a, 20, a), 0);
+        {
+            let _h = IpcHold::new();
+            assert_eq!(port_for_key(first), 0);
+        }
+        let c = port_allocate(1);
+        let d = port_allocate(1);
+        let keys = [object_key(b), object_key(c), object_key(d)];
+        assert_eq!(port_insert_right(b, b, 20), 0);
+        assert_eq!(move_receiver(c, 20, b), 0);
+        assert_eq!(move_receiver(d, 20, c), 0);
+        // The final link carries a receive right after a null OOL entry.
+        let names = [0, d];
+        let mut ool = [0u8; 44];
+        ool[..4].copy_from_slice(&0x8000_0000u32.to_ne_bytes());
+        ool[24..28].copy_from_slice(&1u32.to_ne_bytes());
+        ool[28..36].copy_from_slice(&(names.as_ptr() as u64).to_ne_bytes());
+        ool[38] = R_RECEIVE;
+        ool[39] = 2;
+        ool[40..].copy_from_slice(&2u32.to_ne_bytes());
+        assert_eq!(kernel_send(b, 19, &ool, 0), 0);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(cur_task(), b, 4, &mut refs), 0);
+        assert_eq!(refs, 1);
+        let _h = IpcHold::new();
+        assert!(keys.into_iter().all(|key| port_for_key(key) == 0));
+    }
+
+    #[test]
+    fn receive_copyout_detaches_the_queue_link_before_the_next_transfer() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let a = port_allocate(1);
+        let b = port_allocate(1);
+        let mut buf = [0u32; 16];
+        assert_eq!(move_receiver(a, 20, b), 0);
+        assert_eq!(receive_into(a, 0, buf.as_mut_ptr() as u64, 64, &mut 0), 0);
+        let returned = buf[7];
+        assert!(port_is_receive(returned));
+        // The old parent now has a queued message, so stale ancestry would
+        // make this ordinary reverse transfer look circular.
+        assert_eq!(kernel_send(a, 20, &[0; 24], 0), 0);
+        assert_eq!(move_receiver(returned, 20, a), 0);
+        assert_eq!(receive_into(returned, 0, buf.as_mut_ptr() as u64, 64, &mut 0), 0);
+        assert!(peek(buf[7], &mut 0, None));
+    }
+
+    #[test]
+    fn destroying_a_deep_queue_drains_every_carried_receiver() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let mut root = port_allocate(1);
+        let mut keys = vec![object_key(root)];
+        for _ in 0..2048 {
+            let parent = port_allocate(1);
+            keys.push(object_key(parent));
+            assert_eq!(move_receiver(parent, 20, root), 0);
+            root = parent;
+        }
+        // A sibling remains pending while the first nested queue is detached.
+        let sibling = port_allocate(1);
+        keys.push(object_key(sibling));
+        assert_eq!(move_receiver(root, 20, sibling), 0);
+        assert_eq!(port_mod_refs(root, 1, -1), 0);
+        let _h = IpcHold::new();
+        assert!(keys.into_iter().all(|key| port_for_key(key) == 0));
+        assert!(G_DOOMED.with(Cell::get).is_none());
     }
 
     #[test]
