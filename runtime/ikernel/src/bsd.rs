@@ -2401,6 +2401,33 @@ fn qos_max_parallelism(qos: u64, flags: u64, reserved: u64) -> Sys {
     Sys::ok(bsd_sysctl::ncpu() as u64)
 }
 
+fn guest_msync(addr: u64, bytes: u64, flags: u64) -> Sys {
+    const ASYNC: u64 = 1;
+    const KILLPAGES: u64 = 4;
+    const DEACTIVATE: u64 = 8;
+    const SYNC: u64 = 16;
+    let len = vm::round_up(bytes);
+    if bytes == 0
+        || addr != vm::round_down(addr)
+        || len < bytes
+        || addr.checked_add(len).is_none()
+        || flags & (SYNC | ASYNC) == SYNC | ASYNC
+    {
+        return Sys::fail(d::EINVAL_);
+    }
+    // The Linux reservation includes holes. Check each guest page before asking the host to flush.
+    if !vm::range_in_guest(addr, len)
+        || (addr..addr + len)
+            .step_by(vm::kPage as usize)
+            .any(|page| !vm::page_allocated(page) && !memobj::remote_pending(page))
+    {
+        return Sys::fail(d::ENOMEM_);
+    }
+    let how = if flags & (ASYNC | KILLPAGES | DEACTIVATE) != 0 { MS_ASYNC } else { MS_SYNC };
+    // SAFETY: msync validates the mapping again in the host kernel.
+    unsafe { host(msync(gp(addr), len as usize, how)) }
+}
+
 pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
     match num {
         crate::carplay::VT_BRIDGE_SYSCALL => {
@@ -2959,7 +2986,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             Sys::ok(0)
         }
         B_minherit | B_mlock | B_munlock => Sys::ok(0),
-        B_msync => unsafe { host(msync(gp(a[0]), a[1] as usize, MS_SYNC)) },
+        B_msync | B_msync_nocancel => guest_msync(a[0], a[1], a[2]),
 
         B_semget => crate::sysv_sem::get(a[0] as i32, a[1] as i32, a[2] as i32),
         B_semctl => crate::sysv_sem::control(a[0] as i32, a[1] as i32, a[2] as i32, a[3]),
@@ -3870,6 +3897,36 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn msync_checks_guest_pages_flags_and_wrapped_lengths() {
+        // Isolate the guest allocator, including the deliberate hole.
+        const CHILD: &str = "IKERNEL_MSYNC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let page = vm::test_guest_page();
+        assert_eq!(guest_msync(page, 1, 0), Sys::fail(d::ENOMEM_));
+        vm::mark(page, vm::kPage, true);
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        for op in [B_msync, B_msync_nocancel] {
+            for flags in [0, 1, 4, 8, 16] {
+                assert_eq!(bsd(&mut ctx, op, &[page, 1, flags]), Sys::ok(0));
+            }
+            assert_eq!(bsd(&mut ctx, op, &[page, vm::kPage + 1, 0]), Sys::fail(d::ENOMEM_));
+        }
+        for (addr, len, flags) in
+            [(page, 0, 0), (page + 1, 1, 0), (page, u64::MAX, 0), (vm::round_down(u64::MAX), 1, 0), (page, 1, 17)]
+        {
+            assert_eq!(guest_msync(addr, len, flags), Sys::fail(d::EINVAL_));
+        }
+    }
 
     #[test]
     fn terminate_payload_requires_a_positive_pid_before_copying_the_reason() {

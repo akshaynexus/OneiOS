@@ -1854,7 +1854,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
         // installs from stalling on host block-device flushes during boot.
         // A pipe or a socket has nothing to write out: EINVAL.
-        B_fsync | B_fsync_nocancel => {
+        B_fsync | B_fsync_nocancel | B_fdatasync => {
             let mut st = zeroed::<libc::stat>();
             if libc::fstat(a[0] as c_int, &mut st) != 0 {
                 Sys::fail(d::EBADF_)
@@ -2587,8 +2587,10 @@ mod tests {
         assert_eq!(ready, [0, 64, 99]);
 
         // XNU syncs no pipe (iDroid #3515).
-        assert!(fs_call(&mut ctx, B_fsync, &[rfd as u64], &mut out));
-        assert_eq!(out.err, d::EINVAL_);
+        for op in [B_fsync, B_fsync_nocancel, B_fdatasync] {
+            assert!(fs_call(&mut ctx, op, &[rfd as u64], &mut out));
+            assert_eq!(out.err, d::EINVAL_);
+        }
         unsafe {
             libc::close(rfd);
             libc::close(wfd);

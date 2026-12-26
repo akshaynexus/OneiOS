@@ -4170,6 +4170,24 @@ pub fn remap_remote(
     0
 }
 
+/// An untouched mapping already belongs to the guest before the first access puts it in the VM bitmap.
+pub fn remote_pending(addr: u64) -> bool {
+    if g_ptr().is_null() || !(kRemoteLo..kRemoteHi).contains(&addr) {
+        return false;
+    }
+    let task = ipc::current_task();
+    (0..kRemoteMaps).any(|i| {
+        let rm = remote_slot(i);
+        // SAFETY: the shared slots persist, and only atomic fields are read without the slot lock.
+        unsafe {
+            matches!((*rm).state.load(Ordering::Acquire), 1 | 2)
+                && (*rm).target_task.load(Ordering::Relaxed) == task
+                && addr >= (*rm).addr.load(Ordering::Relaxed)
+                && addr < (*rm).end.load(Ordering::Relaxed)
+        }
+    })
+}
+
 /// Async-signal-safe SIGSEGV hook for lazily realizing cross-task mappings.
 pub fn on_remote_fault(fault_addr: u64) -> bool {
     if g_ptr().is_null() || !(kRemoteLo..kRemoteHi).contains(&fault_addr) {

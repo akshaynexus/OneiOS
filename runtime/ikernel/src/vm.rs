@@ -482,7 +482,12 @@ pub fn is_free(addr: u64, len: u64) -> bool {
 /// cannot tell. For a signal handler: without the lock, whose holder it may have interrupted; a page being mapped or
 /// released meanwhile reads either way.
 pub fn fault_is_protection(si_code: c_int, addr: u64) -> bool {
-    if si_code <= 0 || !in_guest(addr) {
+    si_code > 0 && page_allocated(addr)
+}
+
+/// Lock-free bitmap snapshot. A reserved host mapping alone does not make a guest page live.
+pub fn page_allocated(addr: u64) -> bool {
+    if !in_guest(addr) {
         return false;
     }
     let p = (addr - kGuestLo) / kPage;
