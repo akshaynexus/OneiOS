@@ -325,7 +325,9 @@ in `runtime/` to exercise the policy and both output paths.
 On [MMAP fallback](../../docs/hardware.md#recovering-a-disconnected-native-speaker) the writer
 bounds unread accepted frames by the endpoint capacity, even when the read counter is stale.
 Retryable open failures keep the requested stream and use the same backoff whether they
-arrive before or after the initial wait.
+arrive before or after the initial wait. If the speaker socket breaks, `NativeSpeaker`
+starts a new helper on PCM demand and resends START and the rejected packet once.
+Backpressure alone never replaces a helper. Returning to One UI closes the speaker slot.
 
 From `runtime/`, run
 `cargo test --locked -p onebridges --lib native_passthrough` for fake MMAP and mixer reads,

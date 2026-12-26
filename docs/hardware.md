@@ -3173,9 +3173,16 @@ The trace does not establish why the helper disconnected.
 On fallback the writer now requeues at most one MMAP buffer of accepted audio (6,144 frames
 on this phone) plus any unwritten suffix and the PCM still in the ring. A retryable mixer
 open failure inside the initial wait now preserves the request and queued playback.
-Host-tested only, not booted. After staging `bin/oneios-audio`, play short sounds across a pause
-and check that played frames advance after fallback. Check the iOS slider and mute, then verify
-One UI returns to its saved Media volume.
+If the socket breaks, xnuhost starts a replacement on demand and retries just the rejected
+packet with its original gain. Audio already handed to the lost process cannot be recovered.
+Repeated failures back off from 0.5 to 30 seconds. Return to One UI retires the speaker
+before stopping other links. The [volume restore rules](#ikernel-takeover-speaker-handoff) still apply.
+
+Host-tested only, not booted. Stage `bin/xnuhost` and `bin/oneios-audio` together.
+On the SM-S948B with `s26-cellular=1`, play short sounds across a pause and listen to YouTube.
+Check that played frames advance after fallback. If the helper disconnects, look for
+`replacement speaker helper accepted` and no sustained growth in rejected frames.
+Check the iOS slider and mute, then verify One UI returns to its saved Media volume.
 
 #### Quiet gaps between native sounds
 

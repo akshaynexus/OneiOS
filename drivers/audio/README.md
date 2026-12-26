@@ -179,8 +179,11 @@ NO_SERVICE, periods rejected", has the lines and the tests.
 ## Native speaker recovery after a pause
 
 The [SM-S948B playback failure](../../docs/hardware.md#recovering-a-disconnected-native-speaker)
-showed a stale MMAP read position after a pause. The helper now limits replay to what the
-endpoint could still hold and retries a prompt mixer disconnect. This needs no guest image change.
+left the guest connected to xnuhost after the speaker helper disconnected. The runtime now
+limits MMAP replay to what the endpoint could still hold, retries a prompt mixer disconnect
+and replaces a broken speaker socket without a guest restart. Stage `bin/xnuhost` and
+`bin/oneios-audio` together. This fix needs no guest image change.
 
 Host-tested only, not booted. From `runtime/` run
-`cargo test --locked -p onebridges --lib -- native_mmap_stale_read native_stalled_mmap`.
+`cargo test --locked -p onebridges --lib -- native_mmap_stale_read native_stalled_mmap native_speaker_replaces the_killed_helper_path`
+and `cargo test --locked -p xnuhost --lib stop_retires_the_speaker`.
