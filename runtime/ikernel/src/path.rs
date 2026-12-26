@@ -1810,10 +1810,16 @@ mod tests {
         let slashed = name(c"/private/var/mobile/flags/file/");
         assert_eq!(syscall(B_faccessat, &[cwd, slashed, 0, 0x20]), Sys::fail(ENOTDIR_));
         assert_eq!(syscall(B_access, &[name(c"/private/var/mobile/flags/"), 0]), Sys::ok(0));
-        let mut st = [0u8; 256];
-        let st = st.as_mut_ptr() as u64;
+        let mut stat = stat64_::default();
+        let st = (&raw mut stat) as u64;
         assert_eq!(syscall(B_fstatat64, &[cwd, file, st, 0x80]), Sys::fail(EINVAL_));
-        assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x620]), Sys::ok(0));
+        // REALDEV | SYMLINK_NOFOLLOW looks up the link. Adding AT_FDONLY
+        // ignores that same name and requires an actual file descriptor.
+        assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x220]), Sys::ok(0));
+        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFLNK);
+        assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x620]), Sys::fail(EBADF_));
+        assert_eq!(syscall(B_fstatat64, &[fd, link, st, 0x620]), Sys::ok(0));
+        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFREG);
         assert_eq!(syscall(B_fchmodat, &[cwd, file, 0o644, 0x200]), Sys::fail(EINVAL_));
         assert_eq!(syscall(B_fchownat, &[cwd, file, u64::MAX, u64::MAX, 0x40]), Sys::fail(EINVAL_));
 
