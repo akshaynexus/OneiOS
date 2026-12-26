@@ -102,8 +102,9 @@ the client does not inherit your shell's PATH.
 ### Local releases
 
 Run the host tests separately before releasing. `oneios-tool release VERSION --skip-tests --build-only`
-builds and verifies the runtime, OneOS APK and SAPD kit and writes linked release notes to
-`out/release-local/VERSION/`. It compares all four shared compatibility libraries and `oneios-anisetted`
+builds and verifies the runtime, OneiOS APK and SAPD kit and writes linked release notes to
+`out/release-local/VERSION/`. The APK lane checks the full application ID `com.akshaynexus.oneios` and publishes
+`OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The runtime lane compares all four shared compatibility libraries and `oneios-anisetted`
 in every runtime add-on against the archive-verified kit. A mismatch stops publication even if both
 copies pass their individual signature checks. The runtime includes Hosted
 XNU, iKernel, Gunyah host files, the pinned kernels and guest plug-ins by default. Add `--gunyah-guest-kit`

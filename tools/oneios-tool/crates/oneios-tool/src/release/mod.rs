@@ -26,7 +26,7 @@ pub struct Args {
     /// Build and verify assets and notes without publishing
     #[arg(long)]
     build_only: bool,
-    /// Exclude the OneOS APK
+    /// Exclude the OneiOS APK
     #[arg(long, conflicts_with = "apk_only")]
     runtime_only: bool,
     /// Exclude the OneiOS runtime

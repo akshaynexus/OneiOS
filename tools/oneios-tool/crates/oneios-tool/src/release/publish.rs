@@ -161,7 +161,7 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
         let [file, name, code] = lines.as_slice() else {
             return Err("apk.txt: expected filename, versionName and versionCode".into());
         };
-        if *file != format!("OneOS-oneios-{name}-debug.apk") || code.parse::<u32>().map_or(true, |n| n <= 143) {
+        if *file != format!("OneiOS-{name}-debug.apk") || code.parse::<u32>().map_or(true, |n| n <= 143) {
             return Err("apk.txt: invalid APK metadata".into());
         }
         checked_pair(&files, file, &mut assets)?;
@@ -215,7 +215,7 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
         notes.push_str(&format!("- **No SAPD kit** for this version (built with `--no-kit`): the phone cannot fetch the SAPD kit of {version}.\n"));
     }
     if let Some((name, code)) = &apk {
-        notes.push_str(&format!("\nOneOS APK: versionName **{name}**, versionCode **{code}**.\n"));
+        notes.push_str(&format!("\nOneiOS APK: versionName **{name}**, versionCode **{code}**.\n"));
     }
     let notes_path = out.join("notes.md");
     write_notes(&notes_path, &notes)?;
@@ -252,7 +252,7 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
         format!("OneiOS runtime {version}")
     };
     if let Some((name, _)) = apk {
-        title.push_str(&format!(", OneOS {name}"));
+        title.push_str(&format!(", OneiOS {name}"));
     }
     lane.phase("Uploading and checking release drafts");
     draft(lane, &tag, &title, &notes_path, &assets, &flags)?;

@@ -2559,7 +2559,9 @@ not skip the package checks. The stricter local SAPD preflight rejects incomplet
 [the SAPD build notes](sapd.md) for which files are checked.
 
 `oneios-tool release VERSION --skip-tests [--build-only]` builds the release on the build machine and runs
-package and signing checks. The APK, runtime preparation, SAPD kit, and Gunyah build lanes run concurrently
+package and signing checks. It accepts only the full `com.akshaynexus.oneios` package and writes
+`OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The old manager and probe IDs fail validation.
+The APK, runtime preparation, SAPD kit, and Gunyah build lanes run concurrently
 and reuse the host CLI. Packaging waits for Gunyah where required and does not run if its build fails.
 Release defaults to the available CPU count; use `--jobs N` to limit build workers. Concurrent lanes split
 the budget, and newly-started commands reuse the capacity of finished lanes. A running command keeps the

@@ -1027,8 +1027,8 @@ oneios-runtime-<version>-arm64.tar.zst             the runtime package (this rep
 oneios-runtime-<version>-arm64.tar.zst.sha256      one sha256sum line: "<64 hex>  <file name>"
 oneios-tool-<version>-android-arm64                the package's bin/oneios-tool by itself, with the runtime (from
 oneios-tool-<version>-android-arm64.sha256         the release after v0.1.9; for a developer's adb push)
-OneOS-oneios-<versionName>-debug.apk               the OneOS app from the app/ submodule
-OneOS-oneios-<versionName>-debug.apk.sha256        one sha256sum line
+OneiOS-<versionName>-debug.apk                     the OneiOS Android manager from app/
+OneiOS-<versionName>-debug.apk.sha256              one sha256sum line
 ```
 
 A tag push releases both. A dispatch can release the runtime only or the APK only; a release without the runtime is
@@ -1602,7 +1602,9 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   `./gradlew test assembleFullDebug` in `app/app-android` with one worker per CPU, plain per-test start/end logs
   and a 35-minute process-group timeout (the step is capped at 40 minutes); the
   APK's versionName and versionCode from `aapt2 dump badging` (the versionCode must be `app/build.gradle.kts`'s);
-  `check-apk.sh` (above). Artifact `oneos-apk`: `OneOS-oneios-<versionName>-debug.apk` and its `.sha256`.
+  `check-apk.sh` (above). Artifact `oneos-apk`: `OneiOS-<versionName>-debug.apk` and its `.sha256`.
+  Both the local release command and CI require the exact full application ID `com.akshaynexus.oneios`
+  from `aapt2 dump badging`. This excludes the old manager and the probe. Install the first new APK manually.
   [OneOS `34c5c271`](https://github.com/akshaynexus/OneOS/commit/34c5c271dec8ccef18cbb06a3cdc0de9f7f53fa6)
   tests missing and mismatched native executables with both paths from the root script. Linux host validation
   for [PR #275](https://github.com/akshaynexus/OneiOS/pull/275) passed `:guest:assembleDebug`,
@@ -2263,7 +2265,7 @@ in the selected logs. The Android model tests exercise these cases without submi
 
 ### The debug key
 
-Every OneOS APK in a release is signed with one debug key, `secrets/oneios-debug.keystore`. It was made on the Linux
+The OneiOS manager uses the previous Android release signing key, `secrets/oneios-debug.keystore`. It was made on the Linux
 build machine on 2026-11-22 and copied to the Mac's checkout (the build host now) on 2026-11-23, certificate checked
 with `keytool -list -v`. CI: until fork `2ef79b6` (2026-11-23) the fork's runs did not sign with it (0.5.51 and 0.5.52
 had keys of their own), the fork's `docs/oneios.md` "CI".
