@@ -3142,6 +3142,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_minherit | B_mlock | B_munlock => Sys::ok(0),
         B_msync | B_msync_nocancel => guest_msync(a[0], a[1], a[2]),
 
+        B_shmget => crate::sysv_shm::get(a[0] as i32, a[1], a[2] as i32),
+        B_shmat => crate::sysv_shm::attach(a[0] as i32, a[1], a[2] as i32),
+        B_shmdt => crate::sysv_shm::detach(a[0]),
+        B_shmctl => crate::sysv_shm::control(a[0] as i32, a[1] as i32, a[2]),
         B_semget => crate::sysv_sem::get(a[0] as i32, a[1] as i32, a[2] as i32),
         B_semctl => crate::sysv_sem::control(a[0] as i32, a[1] as i32, a[2] as i32, a[3]),
         B_semop => crate::sysv_sem::operate(a[0] as i32, a[1], u64::from(a[2] as u32)),

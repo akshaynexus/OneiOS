@@ -13,6 +13,19 @@ A guest lacking this volume gets `ENOENT`. The per-boot `kern.bootsessionuuid`
 remains independent. From `runtime/ikernel`, `cargo test --locked -- iokit::tests::bootuuid bsd_sysctl::tests`
 covers both results, the terminating NUL and the output boundary.
 
+## System V shared memory
+
+[Darwin shared memory](https://github.com/tiann/iDroid/commit/7bc3e7b9) uses
+`.ikernel-shm` backing files private to each boot. The native dispatcher handles
+`shmget`, `shmat`, `shmdt` and `shmctl`. Each boot has 128 segment slots and
+2,048 attachments, with at most 256 MiB per segment. An IPC_RMID unlinks the
+backing immediately. Existing mappings live until detach, exec or exit. Only
+fork inherits attachments. Allocation goes through the guest VM allocator.
+
+Run `runtime/ikernel/test-host.sh -- sysv_shm:: sysv_sem::` from the repository
+root. Host checks cover permissions, generation reuse, Darwin record layout,
+read-only aliases, failed fixed-address reservations and fork counts. Not booted.
+
 ## Mach port limits
 
 [New receive rights](https://github.com/tiann/iDroid/commit/14f86cca) start at

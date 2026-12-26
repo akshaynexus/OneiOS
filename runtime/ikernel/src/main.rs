@@ -70,6 +70,7 @@ mod shm;
 mod signals;
 mod sys;
 mod sysv_sem;
+mod sysv_shm;
 mod threads;
 mod torch;
 mod trap;
@@ -749,6 +750,7 @@ mod main_cpp {
             crate::bsd_net::netagent::init();
             crate::bsd_net::policy_session::init();
             crate::sysv_sem::init();
+            crate::sysv_shm::init();
             memobj::init();
             iosurface::init();
             iokit::init_input();

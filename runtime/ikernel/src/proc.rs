@@ -190,6 +190,16 @@ pub fn owns_exit(tid: u32) -> bool {
 }
 
 fn fork_guest(child_pid: i32) -> libc::pid_t {
+    fork_guest_inner(child_pid, false)
+}
+
+fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
+    // Spawn replaces the inherited VM immediately. Only fork duplicates
+    // the caller's System V attachments in the guest table.
+    let Some(_segments) = crate::sysv_shm::before_fork(inherit_segments.then_some(child_pid)) else {
+        set_errno(libc::ENOMEM);
+        return -1;
+    };
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
     let aio = crate::bsd_aio::before_fork();
@@ -231,6 +241,9 @@ fn fork_guest(child_pid: i32) -> libc::pid_t {
     crate::baseband::after_fork(child == 0);
     battery::after_fork(child == 0);
     crate::bsd::exec_pipes::after_fork(pipes, child == 0);
+    if child < 0 && inherit_segments {
+        crate::sysv_shm::release(child_pid);
+    }
     set_errno(saved_errno);
     child
 }
@@ -572,6 +585,7 @@ unsafe fn take_task(p: *mut Proc) -> c_int {
     // SAFETY: caller holds g->lock and p is a valid Proc slot.
     unsafe {
         crate::sysv_sem::release((*p).pid); // SEM_UNDO of a process that was killed
+        crate::sysv_shm::release((*p).pid);
         if (*p).task_gone {
             return -1;
         }
@@ -2047,6 +2061,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
     let fd0_open = unsafe { libc::fcntl(0, libc::F_GETFD) >= 0 };
     ilog!(kLoad, "exec %s: fd0 %s", path_cstr.as_ptr(), if fd0_open { c"open".as_ptr() } else { c"closed".as_ptr() });
+    crate::sysv_shm::release(self_pid());
     iosurface::reset();
     gpu::reset();
     loader::reset_and_map_shared_cache(loader::shared_cache_dir());
@@ -2184,6 +2199,7 @@ fn release_task(status: c_int) {
     };
     // Before the parent sees the exit. Siblings asleep in semop find the process ending and take nothing.
     crate::sysv_sem::release(pid);
+    crate::sysv_shm::release(pid);
     if pid == 1 || log_on(Log::kLoad) {
         logf!("ikernel: pid %d (%s) exits, status %#x", pid, path_ptr, status);
     }
@@ -3370,7 +3386,7 @@ pub fn fork() -> Sys {
     };
     drop(wakes);
     let surfaces = iosurface::inherit_for_fork(slot);
-    let host = fork_guest(pid);
+    let host = fork_guest_inner(pid, true);
     drop(surfaces);
     if host < 0 {
         let e = errno();
