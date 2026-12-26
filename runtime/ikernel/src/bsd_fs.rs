@@ -4,7 +4,7 @@
 
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::{size_of, size_of_val, zeroed};
-use core::ptr::{null, null_mut, read_unaligned, write_unaligned};
+use core::ptr::{null, null_mut, read_unaligned};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use crate::darwin as d;
@@ -1066,7 +1066,7 @@ fn entry_at(
     resolved: Option<&mut PathBuf>,
     no_links: bool,
 ) -> c_int {
-    let mut name = [0; path::kMax];
+    let mut name = [0; K_DARWIN_PATH_MAX];
     let error = copy_in_path(addr, &mut name);
     if error != 0 {
         return error;
@@ -1074,17 +1074,24 @@ fn entry_at(
     at_path(dirfd, cbuf(&name), follow, host, resolved, no_links)
 }
 
-unsafe fn at(dirfd: c_int, addr: u64, follow: bool, host: &mut PathBuf, resolved: Option<&mut PathBuf>) -> c_int {
-    if addr == 0 {
-        return d::EFAULT_;
-    }
-    at_path(dirfd, CStr::from_ptr(addr as *const c_char), follow, host, resolved, false)
+fn at(dirfd: c_int, addr: u64, follow: bool, host: &mut PathBuf, resolved: Option<&mut PathBuf>) -> c_int {
+    entry_at(dirfd, addr, follow, host, resolved, false)
 }
 
 /// A terminal slash asks about a directory even under AT_SYMLINK_NOFOLLOW.
 /// Use the same guest name snapshot for this decision and the walk.
 pub(crate) fn metadata_at(dirfd: c_int, addr: u64, flags: u32, host: &mut PathBuf) -> Result<bool, c_int> {
-    let mut name = [0; path::kMax];
+    metadata_name(dirfd, addr, flags, host, None)
+}
+
+fn metadata_name(
+    dirfd: c_int,
+    addr: u64,
+    flags: u32,
+    host: &mut PathBuf,
+    resolved: Option<&mut PathBuf>,
+) -> Result<bool, c_int> {
+    let mut name = [0; K_DARWIN_PATH_MAX];
     let error = copy_in_path(addr, &mut name);
     if error != 0 {
         return Err(error);
@@ -1093,7 +1100,7 @@ pub(crate) fn metadata_at(dirfd: c_int, addr: u64, flags: u32, host: &mut PathBu
     let directory = matches!(name.to_bytes(), [_, .., b'/']);
     let no_links = flags & path::AT_SYMLINK_NOFOLLOW_ANY != 0;
     let follow = directory || (!no_links && flags & d::AT_SYMLINK_NOFOLLOW_ as u32 == 0);
-    let error = at_path(dirfd, name, follow, host, None, no_links);
+    let error = at_path(dirfd, name, follow, host, resolved, no_links);
     if error != 0 {
         return Err(error);
     }
@@ -1514,7 +1521,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
     *out = match n {
         B_statfs64 | B_fstatfs64 => {
             let e = if n == B_statfs64 {
-                entry_at(d::AT_FDCWD_, a[0], true, &mut hp, Some(&mut guest), false)
+                at(d::AT_FDCWD_, a[0], true, &mut hp, Some(&mut guest))
             } else {
                 let e = fd_guest_path(a[0] as c_int, &mut guest);
                 if e == 0 {
@@ -1747,11 +1754,14 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 Sys::fail(d::EPERM_)
             } else if d::is_read_only_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
-            } else if target == 0 {
-                Sys::fail(d::EFAULT_)
             } else {
+                let error = copy_in_path(target, &mut guest[..K_DARWIN_PATH_MAX]);
+                if error != 0 {
+                    *out = Sys::fail(error);
+                    return true;
+                }
                 let _places = VolumePlaces::for_path(cbuf(&hp));
-                let r = host(libc::symlink(target as *const c_char, hp.as_ptr().cast()));
+                let r = host(libc::symlink(guest.as_ptr().cast(), hp.as_ptr().cast()));
                 if r.err == 0 {
                     path::invalidate_sys_cache_host(cbuf(&hp));
                 }
@@ -1970,34 +1980,24 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             }
         }
         B_sync => Sys::ok(0),
-        B___pthread_chdir | B___pthread_fchdir => {
+        B_chdir | B___pthread_chdir | B___pthread_fchdir => {
             let error = if n == B___pthread_fchdir {
                 chdir_fd(a[0] as c_int, true)
             } else {
                 let mut name = [0; K_DARWIN_PATH_MAX];
                 let error = copy_in_path(a[0], &mut name);
-                if error == 0 {
-                    path::thread_chdir(cbuf(&name), None)
-                } else {
+                if error != 0 {
                     error
+                } else if n == B_chdir {
+                    path::chdir(cbuf(&name))
+                } else {
+                    path::thread_chdir(cbuf(&name), None)
                 }
             };
             if error == 0 {
                 Sys::ok(0)
             } else {
                 Sys::fail(error)
-            }
-        }
-        B_chdir => {
-            if a[0] == 0 {
-                Sys::fail(d::EFAULT_)
-            } else {
-                let e = path::chdir(CStr::from_ptr(a[0] as *const c_char));
-                if e != 0 {
-                    Sys::fail(e)
-                } else {
-                    Sys::ok(0)
-                }
             }
         }
         B_fchdir => {
@@ -2096,22 +2096,20 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                     Sys::fail(e)
                 } else {
                     path::resolve(cbuf(&guest), true, &mut hp, None, None);
-                    match AttrList::copy_in(a[1]) {
-                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[2], a[3], a[4], fd, None),
-                        None => Sys::fail(d::EFAULT_),
-                    }
+                    guest_getattrlist(cbuf(&hp), cbuf(&guest), a[1], a[2], a[3], a[4], fd)
                 }
             } else {
                 let i = usize::from(n == B_getattrlistat);
                 let fd = if i == 0 { d::AT_FDCWD_ } else { a[0] as c_int };
                 let options = a[i + 4];
-                let e = crate::bsd::metadata_path(fd as i64, a[i], options & 1 == 0, &mut hp, Some(&mut guest));
-                if e != 0 {
-                    Sys::fail(e)
-                } else {
-                    match AttrList::copy_in(a[i + 1]) {
-                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[i + 2], a[i + 3], options, -1, None),
-                        None => Sys::fail(d::EFAULT_),
+                let flags = (options & K_FSOPT_NO_FOLLOW_ANY) as u32
+                    | if options & K_FSOPT_NO_FOLLOW != 0 { d::AT_SYMLINK_NOFOLLOW_ as u32 } else { 0 };
+                match metadata_name(fd, a[i], flags, &mut hp, Some(&mut guest)) {
+                    Err(e) => Sys::fail(e),
+                    Ok(_) if crate::bsd::sandbox::host_path_denied(cbuf(&hp), false) => Sys::fail(d::EPERM_),
+                    Ok(follow) => {
+                        let opts = if follow { options & !K_FSOPT_NO_FOLLOW } else { options | K_FSOPT_NO_FOLLOW };
+                        guest_getattrlist(cbuf(&hp), cbuf(&guest), a[i + 1], a[i + 2], a[i + 3], opts, -1)
                     }
                 }
             }
@@ -2120,10 +2118,19 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         B_shm_open | B_shm_unlink => {
             // POSIX shared memory objects: files shared by every process through the host file system.
             let mut safe = [0u8; 256];
-            sanitize_ipc_name(a[0], &mut safe);
+            let error = sanitize_ipc_name(a[0], &mut safe);
+            if error != 0 {
+                *out = Sys::fail(error);
+                return true;
+            }
             let hdir = path::shm_dir();
+            let written =
+                libc::snprintf(hp.as_mut_ptr().cast(), hp.len(), c"%s/shm-%s".as_ptr(), hdir.as_ptr(), safe.as_ptr());
+            if cbuf(&safe).to_bytes().len() + 4 >= safe.len() || written < 0 || written as usize >= hp.len() {
+                *out = Sys::fail(d::ENAMETOOLONG_);
+                return true;
+            }
             libc::mkdir(hdir.as_ptr(), 0o777);
-            libc::snprintf(hp.as_mut_ptr().cast(), hp.len(), c"%s/%s".as_ptr(), hdir.as_ptr(), safe.as_ptr());
             if n == B_shm_unlink {
                 host(libc::unlink(hp.as_ptr().cast()))
             } else {
@@ -2140,35 +2147,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         B_getattrlistbulk => do_getattrlistbulk(a),
         B_getxattr | B_fgetxattr | B_setxattr | B_fsetxattr
             if a[3] != 0 && !crate::vm::range_in_guest(a[2], a[3]) => Sys::fail(d::EFAULT_),
-        B_getxattr | B_fgetxattr => {
-            // (path|fd, name, value, size, position, options)
-            let mut nm = [0u8; 256];
-            let e = xattr_name(CStr::from_ptr(a[1] as *const c_char), &mut nm);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = if n == B_fgetxattr {
-                    libc::fgetxattr(a[0] as c_int, nm.as_ptr().cast(), a[2] as *mut c_void, a[3] as usize)
-                } else {
-                    let e = at(d::AT_FDCWD_, a[0], (a[5] & 1) == 0, &mut hp, None);
-                    if e != 0 {
-                        *out = Sys::fail(e);
-                        return true;
-                    }
-                    if (a[5] & 1) != 0 {
-                        libc::lgetxattr(hp.as_ptr().cast(), nm.as_ptr().cast(), a[2] as *mut c_void, a[3] as usize)
-                    } else {
-                        libc::getxattr(hp.as_ptr().cast(), nm.as_ptr().cast(), a[2] as *mut c_void, a[3] as usize)
-                    }
-                };
-                let e = errno();
-                if r < 0 && (e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
-                    Sys::fail(d::ENOATTR_)
-                } else {
-                    host(r as i64)
-                }
-            }
-        }
+        B_getxattr | B_fgetxattr => get_xattr(n, a, &mut hp),
         B_setxattr | B_fsetxattr | B_removexattr | B_fremovexattr => change_xattr(n, a, &mut hp),
         B_listxattr | B_flistxattr => list_xattrs(n, a, &mut hp),
         B_setsid => proc::setsid(),
@@ -2255,15 +2234,21 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             Sys::ok(0)
         }
         B_mount | B_unmount | B_fmount | B_funmount => {
-            if n == B_unmount && a[0] != 0 {
-                if let Some(res) = unmount_attached(CStr::from_ptr(a[0] as *const c_char), a[1]) {
-                    *out = res;
-                    return true;
-                }
-            }
             if n == B_mount || n == B_unmount {
                 let p = if n == B_mount { a[1] } else { a[0] };
-                ilog!(kMissing, "%s %s: pretended", bsd_name(n).as_ptr(), p as *const c_char);
+                let error = if n == B_mount { copy_in_path(a[0], &mut hp[..64]) } else { 0 };
+                let error = if error == 0 { copy_in_path(p, &mut guest[..K_DARWIN_PATH_MAX]) } else { error };
+                if error != 0 {
+                    *out = Sys::fail(error);
+                    return true;
+                }
+                if n == B_unmount {
+                    if let Some(res) = unmount_attached(cbuf(&guest), a[1]) {
+                        *out = res;
+                        return true;
+                    }
+                }
+                ilog!(kMissing, "%s %s: pretended", bsd_name(n).as_ptr(), guest.as_ptr());
             } else {
                 ilog!(kMissing, "%s fd %lld: pretended", bsd_name(n).as_ptr(), a[usize::from(n == B_fmount)] as i64);
             }
@@ -2339,6 +2324,43 @@ mod tests {
             }
             assert_eq!(libc::munmap(page as *mut _, crate::vm::kPage as usize), 0);
             assert_eq!(libc::munmap(set as *mut _, crate::vm::kPage as usize), 0);
+        }
+    }
+
+    #[test]
+    fn guest_names_and_packed_attributes_are_bounded() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let too_long = guest_value([b'x'; K_DARWIN_PATH_MAX]);
+        let fault = Sys::fail(d::EFAULT_);
+        for n in [B_chdir, B_rmdir, B_shm_unlink, B_unmount, B_statfs64, B_mkdir, B_mount] {
+            assert_eq!(call(n, &[1, 0, 0, 0]), fault);
+            assert_eq!(call(n, &[too_long, 0, 0, 0]), Sys::fail(d::ENAMETOOLONG_));
+        }
+        for n in [B_getxattr, B_fgetxattr, B_setxattr, B_fsetxattr, B_removexattr, B_fremovexattr] {
+            assert_eq!(call(n, &[0, 1, 0, 0, 0, 0]), fault);
+            assert_eq!(call(n, &[0, too_long, 0, 0, 0, 0]), Sys::fail(d::ENAMETOOLONG_));
+        }
+        let page = crate::vm::test_guest_page();
+        let end = page + crate::vm::kPage - 2;
+        assert!(copy_out(end, c"/".as_ptr().cast(), 2));
+        let mut name = [0u8; 64];
+        assert_eq!(copy_in_path(end, &mut name), 0);
+        assert_eq!(cbuf(&name), c"/");
+        let list = guest_value([5u32, 1, 0, 0, 0, 0]);
+        // A four-byte output reports either the copied size or the full length.
+        let get = |addr, size, opts| unsafe { guest_getattrlist(c"/", c"/", list, addr, size, opts, -1) };
+        assert_eq!(get(1, 4, 0), fault);
+        assert_eq!(get(page, u64::MAX, 0), fault);
+        for (opts, length) in [(0, 4u32), (4, 16)] {
+            assert_eq!(get(page, 4, opts), Sys::ok(0));
+            assert_eq!(unsafe { (page as *const u32).read() }, length);
+        }
+        unsafe {
+            assert_eq!(libc::mprotect(page as *mut _, crate::vm::kPage as usize, libc::PROT_READ), 0);
+            assert_eq!(get(page, 32, 0), fault);
+            assert_eq!(libc::munmap(page as *mut _, crate::vm::kPage as usize), 0);
         }
     }
 
@@ -2543,7 +2565,7 @@ mod tests {
         assert_eq!(xattr_name(c"toolong", &mut small), d::ENAMETOOLONG_);
 
         let mut ipc = [0u8; 256];
-        unsafe { sanitize_ipc_name(c"/foo/bar".as_ptr() as u64, &mut ipc) };
+        assert_eq!(sanitize_ipc_name(guest_value(*b"/foo/bar\0"), &mut ipc), 0);
         assert_eq!(cbuf(&ipc), c"_foo_bar");
     }
 
@@ -2569,18 +2591,7 @@ mod tests {
             fork: 0,
         };
         let mut buf = [0u8; 256];
-        let r = unsafe {
-            do_getattrlist(
-                &file_c,
-                c"/private/var/hello.txt",
-                &alist,
-                buf.as_mut_ptr() as u64,
-                buf.len() as u64,
-                0,
-                -1,
-                None,
-            )
-        };
+        let r = unsafe { do_getattrlist(&file_c, c"/private/var/hello.txt", &alist, &mut buf, 0, -1, None) };
         assert_eq!(r.err, 0);
         let total = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
         assert!(total > 24 && total <= buf.len());
@@ -2830,16 +2841,7 @@ mod tests {
         };
         let mut buf = [0u8; 512];
         let r = unsafe {
-            do_getattrlist(
-                &doc_c,
-                c"/Users/darwin/notes.txt",
-                &alist,
-                buf.as_mut_ptr() as u64,
-                buf.len() as u64,
-                revision::EXTENDED,
-                -1,
-                None,
-            )
+            do_getattrlist(&doc_c, c"/Users/darwin/notes.txt", &alist, &mut buf, revision::EXTENDED, -1, None)
         };
         assert_eq!(r.err, 0);
         // Layout: 4 (len) + 4 (DEVID) + 32 (VOL_CAPABILITIES) + 8 (RELPATH) + 8 (NOFIRMLINKPATH) + 4 (REALDEVID)
@@ -2866,18 +2868,7 @@ mod tests {
         let pb_list =
             AttrList { bitmap_count: 5, reserved: 0, common: 0, volume: 0x20000, directory: 0, file: 0, fork: 0 };
         let mut pb_buf = [0u8; 128];
-        let r = unsafe {
-            do_getattrlist(
-                &preboot_c,
-                c"/System/Volumes/Preboot",
-                &pb_list,
-                pb_buf.as_mut_ptr() as u64,
-                pb_buf.len() as u64,
-                0,
-                -1,
-                None,
-            )
-        };
+        let r = unsafe { do_getattrlist(&preboot_c, c"/System/Volumes/Preboot", &pb_list, &mut pb_buf, 0, -1, None) };
         assert_eq!(r.err, 0);
         let pb_fmt = u32::from_ne_bytes(pb_buf[4..8].try_into().unwrap());
         assert_ne!(pb_fmt & 0x4000, 0, "Preboot must advertise VOL_CAP_FMT_PATH_FROM_ID");
@@ -2929,23 +2920,26 @@ struct AttrReference {
     length: u32,
 }
 
-struct AttrOut {
-    buf: *mut u8,
-    cap: u32,
+struct AttrOut<'a> {
+    buf: &'a mut [u8],
     fixed: u32,
     var: u32,
     overflow: bool,
 }
 
-impl AttrOut {
-    unsafe fn put(&mut self, bytes: &[u8]) {
-        let n = bytes.len() as u32;
-        if self.fixed + n <= self.cap {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buf.add(self.fixed as usize), bytes.len());
+impl AttrOut<'_> {
+    fn write_at(&mut self, offset: u32, bytes: &[u8]) {
+        let start = offset as usize;
+        if let Some(dst) = self.buf.get_mut(start..start + bytes.len()) {
+            dst.copy_from_slice(bytes);
         } else {
             self.overflow = true;
         }
-        self.fixed += align4(n);
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        self.write_at(self.fixed, bytes);
+        self.fixed += align4(bytes.len() as u32);
     }
 
     unsafe fn put32(&mut self, v: u32) {
@@ -2966,13 +2960,7 @@ impl AttrOut {
         let n = bytes.len() as u32;
         let reference = AttrReference { offset: self.var.wrapping_sub(self.fixed) as i32, length: n };
         self.words(&[reference.offset as u32, reference.length]);
-        if self.var + n <= self.cap {
-            if n != 0 {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buf.add(self.var as usize), bytes.len());
-            }
-        } else {
-            self.overflow = true;
-        }
+        self.write_at(self.var, bytes);
         self.var += align4(n);
     }
 }
@@ -3051,16 +3039,50 @@ const CMNEXT_KNOWN: u32 = CMNEXT_RELPATH | CMNEXT_LINKID | CMNEXT_NOFIRMLINKPATH
 const CMNEXT_VALID: u32 = 0x1ffc;
 const FORK_VALID: u32 = 0x3;
 
+/// The bulk caller already has a local record. Individual queries stage only
+/// the bounded packed result, including zeroed alignment padding.
+unsafe fn guest_getattrlist(
+    host: &CStr,
+    guest: &CStr,
+    alist: u64,
+    addr: u64,
+    size: u64,
+    options: u64,
+    fd: c_int,
+) -> Sys {
+    if size != 0 && !crate::vm::range_in_guest(addr, size) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let Some(list) = AttrList::copy_in(alist) else { return Sys::fail(d::EFAULT_) };
+    let cap = size.min(32768) as usize;
+    let mut small = [0u8; 1024];
+    let mut heap;
+    let buf = if cap <= small.len() {
+        &mut small[..cap]
+    } else {
+        heap = vec![0u8; cap];
+        &mut heap[..]
+    };
+    let r = do_getattrlist(host, guest, &list, buf, options, fd, None);
+    if r.err == 0 && cap >= 4 {
+        let used = u32::from_ne_bytes(buf[..4].try_into().unwrap()) as usize;
+        if !copy_out(addr, buf.as_ptr().cast(), used.min(cap)) {
+            return Sys::fail(d::EFAULT_);
+        }
+    }
+    r
+}
+
 unsafe fn do_getattrlist(
     host_path: &CStr,
     guest: &CStr,
     list: &AttrList,
-    buf: u64,
-    size: u64,
+    buf: &mut [u8],
     options: u64,
     fd: c_int,
     sealed_parent: Option<(i32, u64)>,
 ) -> Sys {
+    let size = buf.len() as u64;
     let AttrList { common, volume: vol, directory: dir, file, fork, .. } = *list;
     // FSOPT_ATTR_CMN_EXTENDED makes the fork bitmap the ATTR_CMNEXT_* one; XNU refuses the bits of the other.
     let extended = options & revision::EXTENDED != 0;
@@ -3130,7 +3152,7 @@ unsafe fn do_getattrlist(
         + attr_bits(rd).map(|b| DIR[b as usize]).sum::<u32>()
         + attr_bits(rf).map(|b| FILE[b as usize]).sum::<u32>()
         + attr_bits(ext).map(|b| if 1 << b == CMNEXT_REALDEVID { 4 } else { 8 }).sum::<u32>();
-    let mut o = AttrOut { buf: buf as *mut u8, cap: size as u32, fixed: 4, var: fixed, overflow: false };
+    let mut o = AttrOut { buf, fixed: 4, var: fixed, overflow: false };
     let error_packed = rc & 0x20000000 != 0 && (!returned || options & 8 != 0);
     if returned {
         let cmn = if error_packed { rc } else { rc & !0x20000000 };
@@ -3351,7 +3373,7 @@ unsafe fn do_getattrlist(
     }
     if size >= 4 {
         let total = if o.overflow && options & 4 == 0 { size as u32 } else { o.var };
-        write_unaligned(buf as *mut u32, total);
+        o.buf[..4].copy_from_slice(&total.to_ne_bytes());
     }
     Sys::ok(0)
 }
@@ -3445,8 +3467,7 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
                 cbuf(&ch),
                 cbuf(&cg),
                 &list,
-                rec.as_mut_ptr() as u64,
-                8184,
+                &mut rec[..8184],
                 1 | (a[4] & (8 | revision::EXTENDED)),
                 -1,
                 sealed_parent,
@@ -3487,9 +3508,9 @@ pub(crate) const K_DARWIN_PATH_MAX: usize = 1024;
 pub(crate) fn copy_in_path(p: u64, out: &mut [u8]) -> c_int {
     let mut len = 0usize;
     while len < out.len() {
-        let addr = p.wrapping_add(len as u64);
+        let Some(addr) = p.checked_add(len as u64) else { return d::EFAULT_ };
         let n = (out.len() - len).min((4096 - (addr & 4095)) as usize);
-        if !copy_in(unsafe { out.as_mut_ptr().add(len).cast() }, addr, n) {
+        if !copy_in(out[len..].as_mut_ptr().cast(), addr, n) {
             return d::EFAULT_;
         }
         if out[len..len + n].contains(&0) {
@@ -3704,7 +3725,6 @@ const K_FSOPT_NO_FOLLOW: u64 = 0x1;
 const K_FSOPT_UTIMES_NULL: u64 = 0x400;
 const K_FSOPT_NO_FOLLOW_ANY: u64 = 0x800;
 const K_FSOPT_RESOLVE_BENEATH: u64 = 0x1000;
-const K_FSOPT_RESTRICTED_LOOKUP: u64 = K_FSOPT_NO_FOLLOW_ANY | K_FSOPT_RESOLVE_BENEATH;
 
 /// The xsecurity of a `*_extended` call: a kauth_filesec in the guest's memory (d::filesec_size), or none at 0.
 /// XNU's kauth_copyinfilesec reads it whole before the call does anything else: EFAULT where it cannot be read,
@@ -4011,13 +4031,8 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     let isat = n == B_setattrlistat;
     let dirfd = if isat { a[0] as i64 } else { i64::from(d::AT_FDCWD_) };
     let opts = if isat { a[5] } else { a[4] };
-    if opts & K_FSOPT_RESTRICTED_LOOKUP != 0 {
-        ilog!(
-            kMissing,
-            "%s: lookup options %#llx are not kept",
-            bsd_name(n).as_ptr(),
-            opts & K_FSOPT_RESTRICTED_LOOKUP
-        );
+    if opts & K_FSOPT_RESOLVE_BENEATH != 0 {
+        ilog!(kMissing, "%s: lookup options %#llx are not kept", bsd_name(n).as_ptr(), opts & K_FSOPT_RESOLVE_BENEATH);
         return Sys::fail(d::ENOTSUP_);
     }
     let mut name = [0u8; K_DARWIN_PATH_MAX];
@@ -4028,7 +4043,8 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     let name_c = cbuf(&name);
     let len = name_c.to_bytes().len();
     let dir_only = len > 0 && name_c.to_bytes()[len - 1] == b'/';
-    let follow = dir_only || (opts & K_FSOPT_NO_FOLLOW) == 0;
+    let no_links = opts & K_FSOPT_NO_FOLLOW_ANY != 0;
+    let follow = dir_only || (!no_links && opts & K_FSOPT_NO_FOLLOW == 0);
     if name_c.to_bytes().first() != Some(&b'/') && (dirfd as i32) != d::AT_FDCWD_ {
         let mut ds = zeroed::<libc::stat>();
         if libc::fstat(dirfd as c_int, &mut ds) != 0 {
@@ -4038,7 +4054,7 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
             return Sys::fail(d::ENOTDIR_);
         }
     }
-    let e = at_path(dirfd as c_int, name_c, follow, hp, None, false);
+    let e = at_path(dirfd as c_int, name_c, follow, hp, None, no_links);
     if e != 0 {
         return Sys::fail(e);
     }
@@ -4143,11 +4159,60 @@ unsafe fn list_xattrs(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     Sys::ok(end as u64)
 }
 
+unsafe fn get_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+    let mut raw = [0u8; 256];
+    let error = copy_in_path(a[1], &mut raw);
+    if error != 0 {
+        return Sys::fail(error);
+    }
+    let mut nm = [0u8; 256];
+    let error = xattr_name(cbuf(&raw), &mut nm);
+    if error != 0 {
+        return Sys::fail(error);
+    }
+    let nofollow = a[5] & 1 != 0;
+    if n == B_getxattr {
+        let error = at(d::AT_FDCWD_, a[0], !nofollow, hp, None);
+        if error != 0 {
+            return Sys::fail(error);
+        }
+        if crate::bsd::sandbox::host_path_denied(cbuf(hp), false) {
+            return Sys::fail(d::EPERM_);
+        }
+    }
+    let attr = nm.as_ptr().cast();
+    let value = a[2] as *mut c_void;
+    let size = a[3] as usize;
+    let fetch = || {
+        if n == B_fgetxattr {
+            libc::fgetxattr(a[0] as c_int, attr, value, size)
+        } else if nofollow {
+            libc::lgetxattr(hp.as_ptr().cast(), attr, value, size)
+        } else {
+            libc::getxattr(hp.as_ptr().cast(), attr, value, size)
+        }
+    };
+    let mut r = fetch();
+    if r < 0 && errno() == libc::EFAULT && size != 0 && crate::memobj::prepare_write(a[2], a[3]) {
+        r = fetch();
+    }
+    if r < 0 && matches!(errno(), libc::ENODATA | libc::EOPNOTSUPP) {
+        Sys::fail(d::ENOATTR_)
+    } else {
+        host(r as i64)
+    }
+}
+
 // Preserve XATTR_NOFOLLOW throughout path resolution and the host call.
 // Linux rejects user.* on a link. Squirrel expects ENOATTR when it removes
 // quarantine from a link, including one opened with O_SYMLINK.
 unsafe fn change_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
-    let name = CStr::from_ptr(a[1] as *const c_char);
+    let mut raw = [0u8; 256];
+    let error = copy_in_path(a[1], &mut raw);
+    if error != 0 {
+        return Sys::fail(error);
+    }
+    let name = cbuf(&raw);
     let mut nm = [0u8; 256];
     let e = xattr_name(name, &mut nm);
     if e != 0 {
@@ -4232,15 +4297,6 @@ fn xattr_name(darwin_name: &CStr, out: &mut [u8]) -> c_int {
     } else {
         d::ENAMETOOLONG_
     }
-}
-
-unsafe fn sanitize_ipc_name(src: u64, out: &mut [u8; 256]) {
-    let bytes = CStr::from_ptr(src as *const c_char).to_bytes();
-    let n = bytes.len().min(out.len() - 1);
-    for (dst, &b) in out[..n].iter_mut().zip(&bytes[..n]) {
-        *dst = if b == b'/' { b'_' } else { b };
-    }
-    out[n] = 0;
 }
 
 unsafe fn do_utimes(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
@@ -4581,13 +4637,12 @@ unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
     Sys::ok(ready)
 }
 
-fn sem_host_path(src: u64, dir: &CStr, hp: &mut [u8]) -> c_int {
-    let mut safe = [0u8; 256];
-    let err = copy_in_path(src, &mut safe);
+fn sanitize_ipc_name(src: u64, safe: &mut [u8; 256]) -> c_int {
+    let err = copy_in_path(src, safe);
     if err != 0 {
         return err;
     }
-    let len = cbuf(&safe).to_bytes().len();
+    let len = cbuf(safe).to_bytes().len();
     if len == 0 {
         return d::EINVAL_;
     }
@@ -4595,6 +4650,15 @@ fn sem_host_path(src: u64, dir: &CStr, hp: &mut [u8]) -> c_int {
         if *b == b'/' {
             *b = b'_';
         }
+    }
+    0
+}
+
+fn sem_host_path(src: u64, dir: &CStr, hp: &mut [u8]) -> c_int {
+    let mut safe = [0u8; 256];
+    let err = sanitize_ipc_name(src, &mut safe);
+    if err != 0 {
+        return err;
     }
     // SAFETY: both inputs are terminated and snprintf is bounded by the destination.
     let written =

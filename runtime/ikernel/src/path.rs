@@ -1022,6 +1022,10 @@ mod tests {
         page
     }
 
+    fn guest_result<T: Copy>(addr: u64, value: &mut T) {
+        assert!(crate::trap::copy_in((&raw mut *value).cast(), addr, std::mem::size_of::<T>()));
+    }
+
     fn guest_stat_at(addr: u64) -> darwin::stat64_ {
         let mut st = darwin::stat64_::default();
         assert!(crate::bsd_sysctl::copy_in(std::ptr::from_mut(&mut st).cast(), addr, std::mem::size_of_val(&st)));
@@ -1240,17 +1244,23 @@ mod tests {
             }
         }
         // Absolute link targets remain inside the guest even from a relative dirfd lookup.
-        let link = c"os-usr///".as_ptr() as u64;
+        let link = guest_name(c"os-usr///");
         assert_eq!(syscall(B_fstatat64, &[fd, link, out, nofollow]), Sys::ok(0));
         assert_eq!(guest_stat_at(out).mode as u32 & libc::S_IFMT, libc::S_IFDIR);
         let attrs = [5u32, 8, 0, 0, 0, 0]; // ATTR_CMN_OBJTYPE
         let mut info = [0u32; 2];
         let a = in_guest(&attrs);
-        let b = info.as_mut_ptr() as u64;
-        assert_eq!(syscall(B_getattrlist, &[c"/var".as_ptr() as u64, a, b, 8, 1]), Sys::ok(0));
+        let b = in_guest(&info);
+        assert_eq!(syscall(B_getattrlist, &[guest_name(c"/var"), a, b, 8, 1]), Sys::ok(0));
+        guest_result(b, &mut info);
         assert_eq!(info, [8, 5]); // VLNK
         assert_eq!(syscall(B_getattrlistat, &[fd, link, a, b, 8, 1]), Sys::ok(0));
+        guest_result(b, &mut info);
         assert_eq!(info, [8, 2]); // VDIR
+        assert_eq!(syscall(B_getattrlistat, &[fd, link, a, b, 8, 0x800]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_getattrlist, &[guest_name(c"/var"), a, b, 8, 0x800]), Sys::ok(0));
+        guest_result(b, &mut info);
+        assert_eq!(info, [8, 5]);
     }
 
     /// iDroid #3351: the ATTR_CMNEXT_* attributes, which share the fork bitmap.
@@ -1267,7 +1277,9 @@ mod tests {
         let get = |name: &CStr, common: u32, fork: u32, options: u64| {
             let mut out = [0u32; 64];
             let list = in_guest(&[5u32, common, 0, 0, 0, fork]);
-            let r = syscall(B_getattrlist, &[name.as_ptr() as u64, list, out.as_mut_ptr() as u64, 256, options]);
+            let addr = in_guest(&out);
+            let r = syscall(B_getattrlist, &[guest_name(name), list, addr, 256, options]);
+            guest_result(addr, &mut out);
             (r, out)
         };
         for (common, fork, options) in [(2, 0x10, 0), (2, 1, 0x20), (2, 2, 0x20), (2, 0x100, 0x20)] {
@@ -1353,8 +1365,9 @@ mod tests {
         // The 24B156 fstatfs_ext fast path reads f_flags at byte offset 44.
         let attrs = [5u32, 0x80000004, 0x8078d001, 0, 0, 0];
         let mut info = [0u32; 535];
-        let args = [dir.as_raw_fd() as u64, in_guest(&attrs), info.as_mut_ptr() as u64, 2140, 0x200];
+        let args = [dir.as_raw_fd() as u64, in_guest(&attrs), in_guest(&info), 2140, 0x200];
         assert_eq!(syscall(B_fgetattrlist, &args), Sys::ok(0));
+        guest_result(args[2], &mut info);
         assert_eq!(info[11] & 0x1001, 0x1000, "local writable mount");
         let base = 36 + info[9] as usize;
         let bytes = unsafe { std::slice::from_raw_parts(info.as_ptr().cast::<u8>(), 2140) };
@@ -1363,8 +1376,9 @@ mod tests {
         let attrs = [5u32, 2, 0x80020000, 0, 0, 0];
         let caps = |path: &CStr| {
             let mut caps = [0u32; 10];
-            let args = [path.as_ptr() as u64, in_guest(&attrs), caps.as_mut_ptr() as u64, 40, 0x21];
+            let args = [guest_name(path), in_guest(&attrs), in_guest(&caps), 40, 0x21];
             assert_eq!(syscall(B_getattrlist, &args), Sys::ok(0));
+            guest_result(args[2], &mut caps);
             assert_eq!(caps[0], 40);
             caps
         };
@@ -1382,7 +1396,7 @@ mod tests {
         crate::shm::init();
         crate::proc::init_first(1);
         let root = test_root();
-        let name = c"/private/var/mobile/revision-writes".as_ptr() as u64;
+        let name = guest_name(c"/private/var/mobile/revision-writes");
         let flags = darwin::O_CREAT_ | darwin::O_RDWR_ | darwin::O_EXCL_;
         let opened = syscall(B_open, &[name, flags as u64, 0o600]);
         assert_eq!(opened.err, 0);
@@ -1390,8 +1404,9 @@ mod tests {
         let attrs = [5u32, 0x00180000, 0, 0, 0, 0];
         let revision = |call, arg, options| {
             let mut rec = [0u32; 3];
-            let args = [arg, in_guest(&attrs), rec.as_mut_ptr() as u64, 12, options];
+            let args = [arg, in_guest(&attrs), in_guest(&rec), 12, options];
             assert_eq!(syscall(call, &args), Sys::ok(0));
+            guest_result(args[2], &mut rec);
             assert_eq!(rec[0], 12);
             (rec[1], rec[2])
         };
@@ -1437,14 +1452,16 @@ mod tests {
         let sensitive = u64::from(!ok || flags & 0x40000000 == 0);
         let attrs = in_guest(&[5u32, 2, 0x80020000, 0, 0, 0]);
         for name in [c"/private/var", c"/private/var/file"] {
-            let path = name.as_ptr() as u64;
+            let path = guest_name(name);
             let fd = syscall(B_open, &[path, 0, 0]);
             assert_eq!(fd.err, 0);
             assert_eq!(syscall(B_pathconf, &[path, 11]), Sys::ok(sensitive));
             assert_eq!(syscall(B_fpathconf, &[fd.v0, 11]), Sys::ok(sensitive));
             for (call, target) in [(B_getattrlist, path), (B_fgetattrlist, fd.v0)] {
                 let mut caps = [0u32; 10];
-                assert_eq!(syscall(call, &[target, attrs, caps.as_mut_ptr() as u64, 40, 0x21]), Sys::ok(0));
+                let addr = in_guest(&caps);
+                assert_eq!(syscall(call, &[target, attrs, addr, 40, 0x21]), Sys::ok(0));
+                guest_result(addr, &mut caps);
                 assert_eq!(caps[2] & 0x300, 0x200 | ((sensitive as u32) << 8));
             }
             assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
@@ -1624,7 +1641,7 @@ mod tests {
             if sealed {
                 source = host;
             }
-            let name = path.as_ptr() as u64;
+            let name = guest_name(path);
             let expected = if sealed { 0 } else { 777777 };
             let fd = syscall(B_open, &[name, 0, 0]);
             assert_eq!(fd.err, 0);
@@ -1639,7 +1656,9 @@ mod tests {
             }
             let list = in_guest(&[5u32, 0x400, 0, 0, 0, 0]);
             let mut bytes = [0u8; 32];
-            assert_eq!(syscall(B_getattrlist, &[name, list, bytes.as_mut_ptr() as u64, 32, 0]), Sys::ok(0));
+            let addr = in_guest(&bytes);
+            assert_eq!(syscall(B_getattrlist, &[name, list, addr, 32, 0]), Sys::ok(0));
+            guest_result(addr, &mut bytes);
             assert_eq!(i64::from_ne_bytes(bytes[12..20].try_into().unwrap()), expected);
             let info = crate::vm::test_guest_page();
             for flavor in [1, 2] {
@@ -1651,10 +1670,7 @@ mod tests {
         }
         let cwd = darwin::AT_FDCWD_ as u64;
         assert_eq!(
-            syscall(
-                B_clonefileat,
-                &[cwd, c"/System/whole".as_ptr() as u64, cwd, c"/private/var/copy".as_ptr() as u64, 0]
-            ),
+            syscall(B_clonefileat, &[cwd, guest_name(c"/System/whole"), cwd, guest_name(c"/private/var/copy"), 0]),
             Sys::ok(0)
         );
         let copy = root.join("private/var/copy");
@@ -1678,7 +1694,7 @@ mod tests {
         let hp = CString::new(apps.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(darwin::set_guest_mode(Some(&hp), -1, 0o775, true), 0);
         let dir = c"/Applications".as_ptr() as u64;
-        let file = c"/Applications/staged".as_ptr() as u64;
+        let file = guest_name(c"/Applications/staged");
         let existing = apps.join("staged");
         std::fs::write(&existing, b"staged").unwrap();
         let item = CString::new(existing.as_os_str().as_encoded_bytes()).unwrap();
@@ -1756,10 +1772,10 @@ mod tests {
         crate::proc::init_first(1);
         let file = test_root().join("private/var/list-attributes");
         std::fs::write(&file, b"x").unwrap();
-        let path = c"/private/var/list-attributes".as_ptr() as u64;
+        let path = guest_name(c"/private/var/list-attributes");
         let value = b"value";
         assert_eq!(
-            syscall(B_setxattr, &[path, c"Subscription.Attributes".as_ptr() as u64, in_guest(value), 5, 0, 0]),
+            syscall(B_setxattr, &[path, guest_name(c"Subscription.Attributes"), in_guest(value), 5, 0, 0]),
             Sys::ok(0)
         );
         let host = CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
@@ -1782,7 +1798,7 @@ mod tests {
         assert_eq!(syscall(B_flistxattr, &[fd.v0, page, size, 0]), Sys::ok(size));
         assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
         assert_eq!(syscall(B_flistxattr, &[999_999, 0, 0, 0]), Sys::fail(darwin::EBADF_));
-        assert_eq!(syscall(B_listxattr, &[c"/missing-attributes".as_ptr() as u64, 0, 0, 0]).err, 2);
+        assert_eq!(syscall(B_listxattr, &[guest_name(c"/missing-attributes"), 0, 0, 0]).err, 2);
     }
 
     #[test]
@@ -1795,8 +1811,8 @@ mod tests {
         crate::proc::init_first(1);
         let file = test_root().join("private/var/bom");
         std::fs::write(&file, b"original BOM").unwrap();
-        let path = c"/private/var/bom".as_ptr() as u64;
-        let name = c"com.apple.decmpfs".as_ptr() as u64;
+        let path = guest_name(c"/private/var/bom");
+        let name = guest_name(c"com.apple.decmpfs");
         let fd = syscall(B_open, &[path, 2, 0]);
         assert_eq!(fd.err, 0);
         for (call, target) in [(B_setxattr, path), (B_fsetxattr, fd.v0)] {
@@ -1822,10 +1838,10 @@ mod tests {
         std::fs::write(directory.join("target"), b"original").unwrap();
         symlink("target", directory.join("link")).unwrap();
         symlink("missing", directory.join("dangling")).unwrap();
-        let link = c"/private/var/folders/ShipIt/link".as_ptr() as u64;
-        let missing = c"/private/var/folders/ShipIt/dangling".as_ptr() as u64;
-        let target = c"/private/var/folders/ShipIt/target".as_ptr() as u64;
-        let attr = c"com.apple.quarantine".as_ptr() as u64;
+        let link = guest_name(c"/private/var/folders/ShipIt/link");
+        let missing = guest_name(c"/private/var/folders/ShipIt/dangling");
+        let target = guest_name(c"/private/var/folders/ShipIt/target");
+        let attr = guest_name(c"com.apple.quarantine");
         let value = in_guest(b"test");
         let set = |p, options| syscall(B_setxattr, &[p, attr, value, 4, 0, options]);
         assert_eq!(set(target, 4), Sys::fail(darwin::ENOATTR_));
@@ -2017,16 +2033,17 @@ mod tests {
         let existing = root.join("private/var/mobile/revision-doc");
         std::fs::write(&existing, b"old").unwrap();
         std::fs::write(root.join("private/var/mobile/revision-temp"), b"new").unwrap();
-        let file = c"/private/var/mobile/revision-doc".as_ptr() as u64;
-        let temp = c"/private/var/mobile/revision-temp".as_ptr() as u64;
-        let saved = c"/private/var/mobile/revision-saved".as_ptr() as u64;
-        let copy = c"/private/var/mobile/revision-copy".as_ptr() as u64;
+        let file = guest_name(c"/private/var/mobile/revision-doc");
+        let temp = guest_name(c"/private/var/mobile/revision-temp");
+        let saved = guest_name(c"/private/var/mobile/revision-saved");
+        let copy = guest_name(c"/private/var/mobile/revision-copy");
         let cwd = darwin::AT_FDCWD_ as u64;
         let id = |name: u64| {
             let attrs = [5u32, 0x00100000, 0, 0, 0, 0];
             let mut rec = [0u32; 2];
-            let args = [name, in_guest(&attrs), rec.as_mut_ptr() as u64, 8, 0x20];
+            let args = [name, in_guest(&attrs), in_guest(&rec), 8, 0x20];
             assert_eq!(syscall(B_getattrlist, &args), Sys::ok(0));
+            guest_result(args[2], &mut rec);
             assert_eq!(rec[0], 8);
             rec[1]
         };
@@ -2132,7 +2149,7 @@ mod tests {
         let ret =
             unsafe { libc::fsetxattr(fd, private.as_ptr(), value.as_ptr().cast(), value.len(), libc::XATTR_CREATE) };
         assert_eq!(ret, 0);
-        let args = [fd as u64, c"idroid.oneios.document.v1".as_ptr() as u64, in_guest(b"no"), 2, 0, 0];
+        let args = [fd as u64, guest_name(c"idroid.oneios.document.v1"), in_guest(b"no"), 2, 0, 0];
         assert_eq!(syscall(B_fsetxattr, &args), Sys::fail(darwin::EACCES_));
         assert_eq!(syscall(B_fchflags, &[fd as u64, 0x40]), Sys::fail(darwin::EIO_));
         assert_eq!(darwin::get_guest_flags(None, fd, true) & 0x40, 0);
@@ -2286,7 +2303,7 @@ mod tests {
                 ((page + 36) as *mut u32).write(count);
             }
         };
-        let name = |n: &'static CStr| n.as_ptr() as u64;
+        let name = guest_name;
         let made = name(c"/private/var/mobile/extended/made");
         for (magic, count, err) in [(1, 0, EINVAL_), (kFilesecMagic, 129, EINVAL_)] {
             filesec(magic, count);
