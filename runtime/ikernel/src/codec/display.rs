@@ -1,16 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! iDroid 9960640c: airplayd also asks for ftvc when mirroring without
-//! CarPlay. Only the codec belongs on the always-present VideoToolbox link.
+//! iDroid 9960640c + 0406b499: airplayd also asks for ftvc when mirroring without
+//! CarPlay, using a dedicated low-latency H.264 display profile (mode 11). Only
+//! the codec belongs on the always-present VideoToolbox link.
 
-use super::{cc, strip_pool, SurfaceLayout, STRIP_POOL_LOCK};
+use super::{cc, strip_pool, EncoderControls, SurfaceLayout, STRIP_POOL_LOCK};
 use core::ffi::CStr;
 use std::sync::PoisonError;
 
 pub(super) const FTVC: u32 = cc(b"ftvc");
 pub(super) const FPS: u32 = 30;
+// Matches `oneencoder::backend::AIRPLAY_DISPLAY_AVC_GOP` over OCDC v1.
+pub(super) const GOP_HINT: u32 = u32::MAX - 2;
 
 pub(super) fn allowed(sender: &CStr, phone: bool, encoders: u32) -> bool {
     phone && sender == c"/usr/libexec/airplayd" && encoders & 1 != 0
+}
+
+// iDroid 0406b499 AvcProtocol.carPlayBitrate: w * h * 4 clamped to [2.5, 5.5] Mbps.
+pub(super) fn bitrate(width: u32, height: u32) -> u32 {
+    (u64::from(width) * u64::from(height) * 4).clamp(2_500_000, 5_500_000) as u32
+}
+
+// iDroid 0406b499 mode 11: BT.709, CBR with VBR fallback, 2.5-5.5 Mbps,
+// 30 fps operating rate, and 5 s fallback IDR via the private GOP hint.
+pub(super) fn controls(width: u32, height: u32) -> EncoderControls {
+    EncoderControls { bitrate: bitrate(width, height), fps: FPS, gop: GOP_HINT, mode: 2 }
+}
+
+// iDroid 0406b499 AvcProtocol.nextCarPlayPtsUs: monotonic real-time microsecond
+// cadence clamped to [1 ms, 250 ms] so idle pauses do not inflate rate control.
+pub(super) fn next_pts_us(last_pts_us: i64, elapsed_us: i64) -> Option<i64> {
+    last_pts_us.checked_add(elapsed_us.clamp(1_000, 250_000))
 }
 
 struct Planes<'a> {
@@ -144,5 +164,23 @@ mod tests {
         assert!(!pack(&mut bytes, 4, 32, (&y, 6), (&uv[..78], 5), true));
         assert!(!pack(&mut bytes, 4, 32, (&y, 6), (&uv, 3), true));
         assert!(!pack(&mut bytes[..191], 4, 32, (&y, 6), (&uv, 5), true));
+    }
+
+    #[test]
+    fn mode11_bitrate_pts_and_controls_match_upstream_bounds() {
+        assert_eq!(bitrate(800, 480), 2_500_000);
+        assert_eq!(bitrate(1280, 720), 3_686_400);
+        assert_eq!(bitrate(1440, 540), 3_110_400);
+        assert_eq!(bitrate(1920, 720), 5_500_000);
+        assert_eq!(bitrate(2560, 1440), 5_500_000);
+        assert_eq!(next_pts_us(0, 0), Some(1_000));
+        assert_eq!(next_pts_us(1_000, -5_000), Some(2_000));
+        assert_eq!(next_pts_us(2_000, 33_333), Some(35_333));
+        assert_eq!(next_pts_us(35_333, 2_000_000), Some(285_333));
+        assert_eq!(next_pts_us(i64::MAX, 33_333), None);
+        let c = controls(1280, 720);
+        assert_eq!(c, EncoderControls { bitrate: 3_686_400, fps: 30, gop: GOP_HINT, mode: 2 });
+        assert_ne!(c.gop, super::super::AIRPLAY_SCREEN_GOP);
+        assert_ne!(c.gop, u32::MAX);
     }
 }

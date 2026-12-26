@@ -1195,7 +1195,9 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
                 options.restore |= list.collection(value, 13, 2 * list.ref_size).is_some();
             }
             "AverageBitRate"
-                if !is_hevc(codec) && properties.numbers.get("ConstantBitRate").copied().unwrap_or(0.0) < 1.0 =>
+                if !is_hevc(codec)
+                    && codec != FTVC
+                    && properties.numbers.get("ConstantBitRate").copied().unwrap_or(0.0) < 1.0 =>
             {
                 let requested = list.number(value).unwrap_or_default().round() as u32;
                 if requested > 0 {
@@ -3270,6 +3272,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
         OcdcHeader { kind: MSG_ENC_FEED, flags: 0, session: arg.host_session, len: (12 + raw_size) as u32 }.encode();
     let mut packet = Arc::new(vec![0; OCDC_HEADER_LEN + 12 + raw_size]);
     let mut last_pts_us = None;
+    let mut last_frame_at: Option<Instant> = None;
     let mut bitrate = arg.controls.bitrate;
     let mut request_sync = true;
     let mut since_sync = 0u32;
@@ -3330,14 +3333,29 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
 
         match ev {
             SessionEvent::EncodeFrame(mut item) => {
-                if !arg.tiles {
-                    let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
+                let frame_now = if arg.codec == FTVC {
+                    let now = Instant::now();
+                    let elapsed_us = last_frame_at.map_or(1_000_000 / i64::from(display::FPS), |prev| {
+                        i64::try_from(now.saturating_duration_since(prev).as_micros()).unwrap_or(i64::MAX)
+                    });
+                    let Some(pts) = display::next_pts_us(last_pts_us.unwrap_or(0), elapsed_us) else {
                         failed += 1;
                         emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR));
                         continue;
                     };
                     item.host_pts_us = pts;
-                }
+                    Some(now)
+                } else {
+                    if !arg.tiles {
+                        let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
+                            failed += 1;
+                            emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR));
+                            continue;
+                        };
+                        item.host_pts_us = pts;
+                    }
+                    None
+                };
                 // Reuse the previous packet once the nonblocking writer has finished.
                 // If it is still in flight, allocate a fresh one without cloning its pixels.
                 if Arc::get_mut(&mut packet).is_none() {
@@ -3401,6 +3419,9 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         restores += 1;
                     }
                     last_pts_us = Some(item.host_pts_us);
+                    if let Some(now) = frame_now {
+                        last_frame_at = Some(now);
+                    }
                     request_sync = false;
                     // This worker consumes the reply event only after recording the frame.
                     lock.lock().unwrap_or_else(PoisonError::into_inner).enc_frames.push_back(item);
@@ -4372,7 +4393,7 @@ impl Client {
         Self::teardown_session(&self.io, s);
         let mut controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
         if codec == FTVC {
-            controls.fps = display::FPS;
+            controls = display::controls(w, h);
         }
         // The screen helper describes video-range BT.709. Leave full-range,
         // 10-bit, and SD BGRA (converted with BT.601) on their original path.
@@ -5943,13 +5964,22 @@ mod tests {
             let (h, open) = recv_ocdc(fd).unwrap();
             assert_eq!(h.kind, MSG_ENC_OPEN);
             let fields: Vec<_> = open.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
-            assert_eq!(fields, [0, MEDIA_PIXFMT_NV12, 128, 128, 0, u32::MAX, 30, 1, 2]);
+            assert_eq!(fields, [0, MEDIA_PIXFMT_NV12, 128, 128, 2_500_000, display::GOP_HINT, 30, 2, 2]);
             let mut reply = [0u8; 12];
             reply[..4].copy_from_slice(&h.session.to_le_bytes());
             assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_OPENED, 37, &reply)));
+            let mut prev_pts = 0i64;
             for id in 1..=3 {
                 let (h, frame) = recv_ocdc(fd).unwrap();
                 assert_eq!((h.kind, h.session), (MSG_ENC_FEED, 37));
+                let host_pts = i64::from_le_bytes(frame[..8].try_into().unwrap());
+                if id == 1 {
+                    assert_eq!(host_pts, 33_333);
+                } else {
+                    let delta = host_pts - prev_pts;
+                    assert!((1_000..=250_000).contains(&delta), "delta={delta}");
+                }
+                prev_pts = host_pts;
                 assert_eq!(&frame[8..12], &u32::from(id != 2).to_le_bytes());
                 let (y, uv) = frame[12..].split_at(128 * 128);
                 let (luma, chroma) = if id == 1 { (82, [90, 240]) } else { (86, [95, 227]) };
@@ -6005,7 +6035,9 @@ mod tests {
                 let mut p = Plist::default();
                 let key = p.string("UserFrameType");
                 let value = p.integer(3);
-                let hints = p.dict(&[(key, value)]);
+                let rate_key = p.string("AverageBitRate");
+                let rate_val = p.integer(12_000_000);
+                let hints = p.dict(&[(key, value), (rate_key, rate_val)]);
                 assert!(frame.plist(cc(b",fpr"), &p, hints));
             }
             send_guest_msg(handle, send, &frame.into_bytes(), &[surface]);

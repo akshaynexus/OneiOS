@@ -426,7 +426,14 @@ networking. Frame packing converts `420f` full-range and `420v` video-range NV12
 surfaces across `StripPool::parallel_rows`, `display_sps` injects nominal
 variable-rate VUI timing when absent, eager hardware open preserves clean
 software fallback on refusal, and coded samples report `avc1` format
-descriptions. Host `codec::` tests and Android ARM64 checks passed; phone not booted.
+descriptions. [Mode 11 low-latency AVC](https://github.com/tiann/iDroid/commit/0406b499)
+reserves `AIRPLAY_DISPLAY_AVC_GOP` (`u32::MAX - 2`) on the existing `OCDC` v1
+and encoder helper open messages, configures BT.709 limited-range SDR CBR
+(2.5–5.5 Mbps, VBR fallback), 30 fps `operating-rate`, 5 s fallback IDR, and
+zero B-frames, feeds clamped `[1 ms, 250 ms]` real-time microsecond PTS to
+MediaCodec while preserving guest `CMTime`, and logs close summaries (`avgFps`,
+`avgKbps`, `idr`). Host `codec::`, `oneencoder`, `codec_link`, clippy, and
+Android ARM64 checks passed; phone not booted.
 
 ## Mac panel motion
 
