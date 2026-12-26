@@ -103,6 +103,9 @@ pub(super) struct Args {
     pub files: Vec<u8>,
     pub ports: Vec<u8>,
     pub attr: [u8; 16],
+    pub proc_type: u32,
+    pub jetsam_flags: u16,
+    pub priority: i32,
     pub persona: Option<[u32; 4]>,
     pub coal: [u64; 2],
     pub sandbox: bool,
@@ -123,7 +126,17 @@ impl Args {
             if desc[0] < 16 {
                 return Err(d::EINVAL_);
             }
-            bytes(desc[1], &mut args.attr)?;
+            let wanted = match desc[0] {
+                16..=39 => 16,
+                40..=71 => 40,
+                _ => 72,
+            };
+            let mut buf = [0; 72];
+            bytes(desc[1], &mut buf[..wanted])?;
+            args.attr.copy_from_slice(&buf[..16]);
+            args.proc_type = u32::from_ne_bytes(buf[36..40].try_into().unwrap()) & 0xf00;
+            args.jetsam_flags = u16::from_ne_bytes(buf[64..66].try_into().unwrap());
+            args.priority = i32::from_ne_bytes(buf[68..].try_into().unwrap());
         }
         args.files = actions(desc[3], desc[2], true)?;
         args.ports = actions(desc[5], desc[4], false)?;
@@ -200,6 +213,12 @@ mod tests {
             assert!(matches!(Args::read(page), Err(d::EINVAL_)));
             *p = 16;
             assert!(matches!(Args::read(page), Err(d::EFAULT_)));
+            *p.add(1) = page + 128;
+            *((page + 192) as *mut u16) = 0x8001;
+            assert_eq!(Args::read(page).unwrap().jetsam_flags, 0);
+            *p = 72;
+            assert_eq!(Args::read(page).unwrap().jetsam_flags, 0x8001);
+            *p.add(1) = 0;
             *p = page + 4095;
             *((page + 4095) as *mut u8) = b'x';
             assert_eq!(strings(page).unwrap(), [c"x".to_owned()]);

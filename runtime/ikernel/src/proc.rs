@@ -29,7 +29,7 @@ use crate::{
 
 mod memory;
 mod spawn;
-pub(crate) use memory::dirty_control;
+pub(crate) use memory::{control as memorystatus_control, dirty_control};
 
 const kMaxProcs: usize = 512;
 
@@ -368,8 +368,7 @@ struct Proc {
     udp_rx_packets: AtomicU64,
     udp_tx_packets: AtomicU64,
     dirty: memory::Dirty,
-    jetsam_band: i16,
-    jetsam_assigned: bool,
+    memstat: memory::Status,
     memorystatus_entitled: bool,
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
@@ -2358,44 +2357,9 @@ struct Victim {
     path: [u8; 512],
 }
 
-/// RunningBoard sends both ordinary and assertion-driven priority changes.
-/// Keep its latest band for the lifetime of this guest pid. It only orders
-/// eligible victims, never grants protection from host memory pressure.
-pub(crate) fn set_jetsam_priority(pid: i32, priority: i32) -> Sys {
-    // XNU kern_memorystatus.h: idle-head precedes idle, -1 is the default.
-    // The aging bands up to 20 are reserved and map to idle for normal callers.
-    let band = match priority {
-        -2 => -2,
-        -1 => 180,
-        0..=20 => 0,
-        21..=210 => priority as i16,
-        _ => return Sys::fail(d::EINVAL_),
-    };
-    let t = table_ptr();
-    // SAFETY: the process lock protects credentials, the executable's entitlement
-    // and the target slot. New children get fresh zeroed slots.
-    unsafe {
-        let _h = shm::Hold::new(&(*t).lock);
-        let caller = self_ptr();
-        if (*caller).cred.euid != 0 && !(*caller).memorystatus_entitled {
-            return Sys::fail(d::EPERM_);
-        }
-        let p = by_pid(t, pid);
-        if p.is_null() || (*p).exited {
-            return Sys::fail(d::ESRCH_);
-        }
-        if pid == 1 {
-            return Sys::fail(d::EPERM_);
-        }
-        (*p).jetsam_band = band;
-        (*p).jetsam_assigned = true;
-    }
-    Sys::ok(0)
-}
-
 fn reclaim_band(p: &Proc) -> i16 {
-    if p.jetsam_assigned {
-        return p.jetsam_band;
+    if let Some(band) = p.memstat.band() {
+        return band;
     }
     // Until the first priority update, use the task role already recorded
     // by setpriority(PRIO_DARWIN_ROLE) or task_policy_set.
@@ -2985,6 +2949,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             pid = (*s).pid;
             slot = (*s).task;
             pslot = g_self.load(Ordering::Relaxed) as usize;
+            {
+                let _hold = shm::Hold::new(&(*t).lock);
+                (*s).memstat.apply_spawn(&args, (*s).dirty, steady_now_ns());
+            }
             if have_persona {
                 let _h = shm::Hold::new(&(*t).lock);
                 adopt_persona(s, &persona);
@@ -3037,6 +3005,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             ptr::write_bytes(p, 0, 1);
             (*p).used = true;
             (*p).pid = new_pid;
+            (*p).memstat.apply_spawn(&args, (*p).dirty, steady_now_ns());
             (*p).started_us = start_time_us();
             (*p).ppid = (*s).pid;
             (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
@@ -5093,7 +5062,13 @@ pub(crate) mod tests {
             (*p).task_role = 1;
             assert_eq!(reclaim_band(&*p), 100);
             let addr = page + 1; // guest buffer need not be aligned
-            for (priority, flags, band) in [(0i32, 1, 0), (90, 1, 90), (20, 0, 0), (-1, 0, 180), (-2, 0, -2)] {
+            assert_eq!(request(27, 1, addr, 16), Sys::fail(d::EPERM_));
+            assert_eq!(memorystatus_control(17, 27, 0, 0, 0), Sys::ok(0));
+            assert_eq!(memorystatus_control(16, 27, 1, 0, 0), Sys::ok(0));
+            assert_eq!(memorystatus_control(17, 27, 0, 0, 0), Sys::ok(1));
+            for (priority, flags, band) in
+                [(0i32, 1, 0), (90, 1, 90), (30, 0, 90), (0, 1, 0), (20, 0, 0), (-1, 0, 180), (-2, 0, -2)]
+            {
                 (addr as *mut i32).write_unaligned(priority);
                 assert_eq!(request(27, flags, addr, 16), Sys::ok(0));
                 assert_eq!(reclaim_band(&*p), band);
@@ -5903,7 +5878,9 @@ pub(crate) mod tests {
             }
             assert_eq!(child_exit_reason(133), Err(d::ENOENT_));
             assert_eq!(send_kill(133, Some(host + 1), KillRequest::jetsam()), Err(d::ESRCH_));
-            assert_eq!(set_jetsam_priority(133, 100), Sys::ok(0));
+            // SAFETY: guest buffer is mapped and belongs to this test.
+            unsafe { buf.cast::<i32>().write(100) };
+            assert_eq!(memorystatus_control(2, 133, 0, buf as u64, 16), Sys::ok(0));
             assert_eq!(
                 send_kill_if(133, Some(host), KillRequest::jetsam(), |p| reclaim_band(p) <= 30),
                 Err(d::EAGAIN_)
