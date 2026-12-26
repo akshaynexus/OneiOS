@@ -71,14 +71,37 @@ To verify the exact revision, compare the SHA-256 of
 from the selected runtime add-on. Mount and injection logs alone cannot identify the library revision
 or establish successful sign-in.
 
-### Account sign-in after a Store request
+### Native App Store sign-in
 
 The [S26 Ultra report](https://github.com/akshaynexus/OneiOS/issues/623) on SM-S948B,
 OneOS 0.5.243, runtime 0.1.121 and native iOS 27.3 (24C69) describes a working catalog
 and a failed sign-in. The session shows the staged kit mounted and injection requested for
 `akd` and `accountsd`. It contains no sign-in error chain. The cause on that phone is unconfirmed.
 
-Host tests reproduced two transport problems in that runtime. A Store lookup returning HTTP 503
+In 0.1.121 the older Apple Media Services task handlers applied the download User-Agent to native
+sign-in. The two asynchronous task creation methods on 24C69 could skip those handlers entirely.
+The Apple ID shim now handles both forms, with and without a signpost ID. In `accountsd` it uses
+[AppleAuthStore's account route](https://github.com/UniXNU/AppleAuthStore/blob/6721554e9f47249c95f2895f1f7b8e636168aee5/compat/AppleAuthStoreCompat.mm#L6037-L6088)
+for an exact HTTPS POST to `auth.itunes.apple.com/auth/v1/native` on port 443 when the Anisette
+provider is configured. It changes only the path on a copy to `/auth/v1/native/fast`. The original
+query, headers, cookies, body or stream, activity and both completion handlers stay with AMS.
+Apple handles the sign-in challenge and result. A nested task creation cannot append `/fast` again.
+
+`ONEIOS_APPLEID_SIGNIN_COMPAT=0` leaves the original path in use. The download User-Agent and
+purchase body parser never apply to the authentication host, even with this override.
+The first routed request in each process logs `OneiOSAppleID: accountsd routed native Store sign-in`
+without account data. That line confirms dispatch only. Confirm success with the Store account
+state after any two-factor challenge.
+
+Host checks matched the two method signatures in 24C69 and exercised the task handlers with
+mock requests and callbacks, including failure delivery. A local replay using the 0.1.121
+image add-on selected the rebuilt library from the updated runtime with and without a staged
+kit. The Darwin fixture in `tools/sapd/compat/tests/test_store_auth.mm` was syntax-checked
+against the iOS SDK. No live account or device was used.
+
+### Account lookups after a Store request
+
+Host tests reproduced two transport problems in 0.1.121. A Store lookup returning HTTP 503
 could block an account lookup in the same process. The shim now tracks the 2–16 second cooldown
 separately for the account and Store endpoints. A read timeout could also replay an already
 sent request. Only a transient connection failure before sending can trigger a second attempt.

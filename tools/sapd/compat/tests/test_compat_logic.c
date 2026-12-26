@@ -2,10 +2,38 @@
 // Host unit tests for OneiOSCompatLogic.h and AbsintheBag.h (no Darwin SDK required).
 #include "../AbsintheBag.h"
 #include "../OneiOSCompatLogic.h"
+#include "../../../../userland/anisette/auth_native.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+
+static void test_native_store_signin(void)
+{
+    const char *host = "auth.itunes.apple.com";
+    const char *path = "/auth/v1/native";
+    const char *target = oneios_auth_native_path(true, true, "POST", "https", host, 443, path, false);
+    assert(target && !strcmp(target, "/auth/v1/native/fast"));
+    // The short AMS entry point can delegate to the signpost variant. Never route twice.
+    assert(!oneios_auth_native_path(true, true, "POST", "https", host, 443, target, false));
+    assert(oneios_auth_native_path(true, true, "POST", "HTTPS", "AUTH.ITUNES.APPLE.COM", 443, path, false));
+    assert(!oneios_auth_native_path(false, true, "POST", "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, false, "POST", "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, "GET", "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, "post", "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, NULL, "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, "POST", "http", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, "POST", "https", host, 8443, path, false));
+    assert(!oneios_auth_native_path(true, true, "POST", "https", host, 443, path, true));
+    const char *otherHosts[] = {NULL, "auth.itunes.apple.com.example", "buy.itunes.apple.com",
+                                "auth%2Eitunes.apple.com", "idmsa.apple.com"};
+    for (size_t i = 0; i < sizeof(otherHosts) / sizeof(*otherHosts); ++i)
+        assert(!oneios_auth_native_path(true, true, "POST", "https", otherHosts[i], 443, path, false));
+    const char *otherPaths[] = {NULL, "/auth/v1/native/", "/auth/v1/nativeExtra", "/auth/v1%2Fnative",
+                                "/auth/v1/%6eative", "/auth/v1/native/challenge", "/buyProduct"};
+    for (size_t i = 0; i < sizeof(otherPaths) / sizeof(*otherPaths); ++i)
+        assert(!oneios_auth_native_path(true, true, "POST", "https", host, 443, otherPaths[i], false));
+}
 
 static void test_appleid_roles(void)
 {
@@ -306,6 +334,8 @@ static void test_type_matching(void)
     /* An object argument: `@`, or a block `@?` (a completion handler, which the hooks pass through). */
     assert(oneios_type_matches_c("@", "@") == 1);
     assert(oneios_type_matches_c("@", "@?") == 1);
+    assert(oneios_type_matches_c("@?", "@?") == 1);
+    assert(oneios_type_matches_c("@?", "@") == 0);
     assert(oneios_type_matches_c("@", "^@") == 0);
     assert(oneios_type_matches_c("@", "v") == 0);
     assert(oneios_type_matches_c("@", NULL) == 0);
@@ -334,6 +364,7 @@ int main(void)
     test_appleid_roles();
     test_anisette_provider_procs();
     test_signin_compat_procs();
+    test_native_store_signin();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();

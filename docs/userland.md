@@ -655,6 +655,10 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   refused once with its encoding logged, never force-patched. Config: `ONEIOS_ANISETTE_URL` (default
   `http://127.0.0.1:6969`); Type-2 store AMD (`X-Apple-AMD`/`-M`, injected into `+[AMSAnisette
   _headersForRequest:account:type:]` for `type == 2`) from `ONEIOS_AMD_URL` (default `<base>/store`).
+- **Native App Store sign-in.** In `accountsd`, the [Store account route](sapd.md#native-app-store-sign-in)
+  covers both asynchronous `AMSURLSession` task creators on iOS 27.3 and older data task calls.
+  Account requests keep Apple's headers and completion handlers. Only the exact native sign-in POST
+  can change path. `ONEIOS_APPLEID_SIGNIN_COMPAT=0` disables that change.
 - **iCloud web sign-in.** The [AppleAuthStore callback fix](https://github.com/UniXNU/AppleAuthStore/pull/10)
   applies to `AKAppleIDServerResourceLoadDelegate signRequest:withCompletionHandler:`. The delegate receives
   a block taking `BOOL` and `NSError *`. The shim forwards both values on the original queue and leaves a

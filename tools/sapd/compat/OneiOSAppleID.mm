@@ -11,10 +11,11 @@
 //     explicitly requested via ONEIOS_APPLEID_BYPASS_FAIRPLAY=1).
 //   - store role (appstored/itunesstored/AppStore/amsaccountsd/accountsd, from ios-redfin):
 //     SSV FairPlay SAP signing to OneiOS's loopback sapd (http://127.0.0.1:8099/sign, env
-//     ONEIOS_SAPD_URL), one consistent store User-Agent (env ONEIOS_STORE_UA), storefront
+//     ONEIOS_SAPD_URL), a download User-Agent (env ONEIOS_STORE_UA), storefront
 //     suffix normalization (,32 -> ,29) on ACAccount and *.itunes.apple.com response headers,
-//     and the APSR reverse-push disable; the STDRDL/STDQ purchase-download path lands behind
-//     ONEIOS_STORE_DOWNLOAD=0 disables the STDQ/STDRDL store download path (default on).
+//     and the APSR reverse-push disable. ONEIOS_STORE_DOWNLOAD=0 disables STDQ/STDRDL.
+//   - accountsd: preserve the Apple Media Services request and both callbacks on the native
+//     Store sign-in route (UniXNU/AppleAuthStore@6721554, compat/AppleAuthStoreCompat.mm, MIT).
 // Apple-side contracts identified by oosexgang/hakios-xnu-kernel.
 // AuthKit Anisette-v3 provider relay, the hardened no-poll loopback HTTP client, the FairPlay
 // dead-XPC guard, and the IOKit tri-state / disabled.plist classifier are ported on top of this
@@ -25,6 +26,9 @@
 #import "AbsintheBag.h"
 #if !ONEIOS_APPLEID_TEST
 #import "OneiOSSignInCompat.h"
+#else
+// No on-device provider in the Foundation request fixture.
+static BOOL oneios_signin_anisette_available(void) { return YES; }
 #endif
 
 #import <Security/Security.h>
@@ -52,6 +56,7 @@
 
 #include "compat_policy.h"
 #include "oneios_anisette_http.h"
+#include "../../../userland/anisette/auth_native.h"
 #if !ONEIOS_APPLEID_TEST
 #include <xpc/xpc.h>
 #include "fp_dead_xpc.h"
@@ -81,6 +86,8 @@ static IMP oneios_original_ssv_sign_data_completion;
 static IMP oneios_original_ams_data_task_signpost;
 static IMP oneios_original_ams_data_task_completion;
 static IMP oneios_original_ams_data_task;
+static IMP oneios_original_ams_create_task;
+static IMP oneios_original_ams_create_task_signpost;
 static IMP oneios_original_ac_set_storefront;
 static IMP oneios_original_ac_set_storefront_media_type;
 static IMP oneios_original_http_value_for_header_field;
@@ -94,6 +101,9 @@ static BOOL oneios_ssv_sign_data_completion_hooked;
 static BOOL oneios_ams_data_task_signpost_hooked;
 static BOOL oneios_ams_data_task_completion_hooked;
 static BOOL oneios_ams_data_task_hooked;
+static BOOL oneios_ams_create_task_hooked;
+static BOOL oneios_ams_create_task_signpost_hooked;
+static BOOL oneios_accountsd_signin;
 static BOOL oneios_ac_set_storefront_hooked;
 static BOOL oneios_ac_set_storefront_media_type_hooked;
 static BOOL oneios_http_value_for_header_field_hooked;
@@ -1456,21 +1466,59 @@ static void oneios_ssv_sign_data_completion(id self, SEL selector, id data,
     });
 }
 
-/* --- One consistent store User-Agent, with the opt-in STDRDL download rewrite --- */
+/* AppleAuthStore's native Store sign-in route. Only accountsd selects this path. Keep the
+ * AMS-encoded request intact, including streamed bodies, cookies, headers and the query. */
+static id oneios_store_account_request(id request)
+{
+    if (!oneios_accountsd_signin || ![request isKindOfClass:NSURLRequest.class])
+        return request;
+    NSURLRequest *original = static_cast<NSURLRequest *>(request);
+    NSURL *url = original.URL;
+    if (url.baseURL || ![url.host.lowercaseString isEqualToString:@"auth.itunes.apple.com"])
+        return request;
+    NSURLComponents *parts = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    if (!parts)
+        return request;
+    const char *path = oneios_auth_native_path(oneios_accountsd_signin, oneios_signin_anisette_available(),
+                                               original.HTTPMethod.UTF8String,
+                                               parts.scheme.UTF8String, parts.percentEncodedHost.UTF8String,
+                                               parts.port ? parts.port.longLongValue : 443,
+                                               parts.percentEncodedPath.UTF8String,
+                                               parts.user || parts.password || parts.fragment);
+    if (!path)
+        return request;
+    parts.percentEncodedPath = [NSString stringWithUTF8String:path];
+    NSURL *target = parts.URL;
+    if (!target)
+        return request;
+    NSMutableURLRequest *routed = [original mutableCopy];
+    if (routed == original || ![routed isKindOfClass:NSMutableURLRequest.class])
+        return request;
+    routed.URL = target;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: accountsd routed native Store sign-in");
+    });
+    return routed;
+}
+
+/* --- Store download User-Agent and STDRDL rewrite --- */
 static id oneios_maybe_rewrite_store_request(id request)
 {
     if (![request isKindOfClass:NSURLRequest.class])
         return request;
     NSURLRequest *originalRequest = static_cast<NSURLRequest *>(request);
     NSString *host = originalRequest.URL.host;
+    // Even with compatibility disabled, never apply download headers or parse an account body.
+    if ([host.lowercaseString isEqualToString:@"auth.itunes.apple.com"])
+        return oneios_store_account_request(request);
     NSString *path = originalRequest.URL.path;
 
     BOOL isBuy = [host isEqualToString:@"buy.itunes.apple.com"] || [host hasSuffix:@"-buy.itunes.apple.com"] ||
                  [path containsString:@"buyProduct"] || [path containsString:@"volumeStoreDownloadProduct"];
     BOOL wantsUserAgent = isBuy ||
                           [host isEqualToString:@"pd.itunes.apple.com"] ||
-                          [host isEqualToString:@"entitlements.itunes.apple.com"] ||
-                          ([host isEqualToString:@"auth.itunes.apple.com"] && [path hasPrefix:@"/auth/v1/native"]);
+                          [host isEqualToString:@"entitlements.itunes.apple.com"];
     if (!wantsUserAgent)
         return request;
     NSString *userAgent = oneios_store_user_agent();
@@ -1582,6 +1630,24 @@ static id oneios_ams_data_task(id self, SEL selector, id request)
     id task = original(self, selector, rewritten);
     oneios_store_attach_context(task, rewritten);
     return task;
+}
+
+/* iOS 27 AMS can enter either asynchronous task creator directly. Forward both completion
+ * blocks to AMS untouched, even when the shorter form delegates to the signpost variant. */
+static void oneios_ams_create_task(id self, SEL selector, id request, id activity, id created, id completed)
+{
+    using Create = void (*)(id, SEL, id, id, id, id);
+    auto original = reinterpret_cast<Create>(__atomic_load_n(&oneios_original_ams_create_task, __ATOMIC_ACQUIRE));
+    original(self, selector, oneios_store_account_request(request), activity, created, completed);
+}
+
+static void oneios_ams_create_task_signpost(id self, SEL selector, id request, unsigned long long signpostID,
+                                            id activity, id created, id completed)
+{
+    using Create = void (*)(id, SEL, id, unsigned long long, id, id, id);
+    auto original = reinterpret_cast<Create>(
+        __atomic_load_n(&oneios_original_ams_create_task_signpost, __ATOMIC_ACQUIRE));
+    original(self, selector, oneios_store_account_request(request), signpostID, activity, created, completed);
 }
 
 /* --- Storefront suffix normalization (,32 -> ,29) --- */
@@ -1877,6 +1943,22 @@ BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **err
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     NSError *first = nil;
+    if (oneios_accountsd_signin) {
+        static const char *const createArgs[] = {"@", ":", "@", "@", "@?", "@?"};
+        static const char *const createSignpostArgs[] = {"@", ":", "@", "INT", "@", "@?", "@?"};
+        oneios_try_hook(&ok, &first, amsURLSession,
+                        "createDataTaskWithRequest:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:",
+                        "v", createArgs, sizeof(createArgs) / sizeof(createArgs[0]),
+                        reinterpret_cast<IMP>(oneios_ams_create_task), &oneios_original_ams_create_task,
+                        &oneios_ams_create_task_hooked, @"-[AMSURLSession createDataTaskWithRequest:activity:...]");
+        oneios_try_hook(&ok, &first, amsURLSession,
+                        "createDataTaskWithRequest:signpostID:activity:"
+                        "dataTaskCreationCompletionHandler:requestCompletionHandler:",
+                        "v", createSignpostArgs, sizeof(createSignpostArgs) / sizeof(createSignpostArgs[0]),
+                        reinterpret_cast<IMP>(oneios_ams_create_task_signpost), &oneios_original_ams_create_task_signpost,
+                        &oneios_ams_create_task_signpost_hooked,
+                        @"-[AMSURLSession createDataTaskWithRequest:signpostID:activity:...]");
+    }
     oneios_try_hook(&ok, &first, amsURLSession, "dataTaskWithRequest:signpostID:completionHandler:", "@",
                     kDataTaskSignpostArgs, sizeof(kDataTaskSignpostArgs) / sizeof(kDataTaskSignpostArgs[0]),
                     reinterpret_cast<IMP>(oneios_ams_data_task_signpost), &oneios_original_ams_data_task_signpost,
@@ -2024,6 +2106,8 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_ams_data_task_signpost = NULL;
     oneios_original_ams_data_task_completion = NULL;
     oneios_original_ams_data_task = NULL;
+    oneios_original_ams_create_task = NULL;
+    oneios_original_ams_create_task_signpost = NULL;
     oneios_original_ac_set_storefront = NULL;
     oneios_original_ac_set_storefront_media_type = NULL;
     oneios_original_http_value_for_header_field = NULL;
@@ -2037,6 +2121,9 @@ void oneios_appleid_reset_for_test(void)
     oneios_ams_data_task_signpost_hooked = NO;
     oneios_ams_data_task_completion_hooked = NO;
     oneios_ams_data_task_hooked = NO;
+    oneios_ams_create_task_hooked = NO;
+    oneios_ams_create_task_signpost_hooked = NO;
+    oneios_accountsd_signin = NO;
     oneios_ac_set_storefront_hooked = NO;
     oneios_ac_set_storefront_media_type_hooked = NO;
     oneios_http_value_for_header_field_hooked = NO;
@@ -3245,8 +3332,7 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_appleid_activate_store_signing(objc_getClass("SSVFairPlaySAPSession"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
-            /* 2. One consistent store User-Agent across MZAuth, pd.itunes, entitlements.itunes
-             *    and buyProduct (X-Token/UA binding). */
+            /* 2. Keep native sign-in separate from the purchase and download User-Agent. */
             error = nil;
             if (!oneios_appleid_activate_store_user_agent(objc_getClass("AMSURLSession"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
@@ -3289,6 +3375,8 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
         const char *sc = getenv("ONEIOS_APPLEID_SIGNIN_COMPAT");
         oneios_active_signin_compat = (sc && !strcmp(sc, "0")) ? NO : YES;
     }
+    oneios_accountsd_signin = oneios_active_signin_compat && oneios_active_anisette && name &&
+                              !strcmp(name, "accountsd");
     if (roles == kOneiOSAppleIDRoleNone && !oneios_active_anisette && !oneios_active_signin_compat)
         return;
     if (roles & kOneiOSAppleIDRoleFairPlay) {
