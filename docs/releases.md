@@ -2,9 +2,58 @@
 
 ## v0.1.121
 
-Return to One UI, then install **OneOS 0.5.246 (375)** and **OneiOS runtime 0.1.121**.
+Install **OneiOS runtime 0.1.121** with the Android app below. Keep the installed iKernel root and Data.
 Use the matching [SAPD kit 0.1.121](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.121)
-for a separate kit install. Keep your existing iKernel image and Data. Start a new session after updating.
+for a separate kit install. Start a fresh session after updating.
+
+### OneiOS for Android
+
+- **First install.** Return to One UI, close OneOS and install [OneiOS 0.5.259](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.121/OneiOS-0.5.259-debug.apk)
+  (versionCode **388**, [source](https://github.com/akshaynexus/OneOS/commit/9aabb28277a2064b5f3e81c95833001f9b749281)).
+  The [new package](https://github.com/akshaynexus/OneOS/commit/7bb14d99) is `com.akshaynexus.oneios`.
+  Android installs it alongside OneOS. Keep the old app installed for the first launch. Grant OneiOS root
+  in the same Android user. The [welcome screens](https://github.com/akshaynexus/OneOS/commit/9aabb282) explain recovery.
+  [Subsequent updates](https://github.com/akshaynexus/OneOS/commit/61c099a2)
+  check the new package and signer.
+  [CLI](https://github.com/akshaynexus/OneiOS/commit/6c1c526a) and [Studio](https://github.com/akshaynexus/OneiOS/commit/d9c3c83a)
+  prefer the new app. [Release builds](https://github.com/akshaynexus/OneiOS/commit/878d1df2) reject a legacy or probe APK.
+- **[Copy or move](https://github.com/akshaynexus/OneOS/commit/082a4c2d).** The default copies
+  supported preferences, privacy opt-outs and staged device information from a
+  [matching OneOS installation](https://github.com/akshaynexus/OneOS/commit/4d30d7b0).
+  The installed iOS and macOS systems stay in place. Move verifies the copy before offering Android's
+  uninstall confirmation. Private downloads, credentials, logs, grants and unfinished jobs do not transfer.
+  Save anything you need from OneOS before removing it. Skip leaves the old app alone.
+- **[Platforms](https://github.com/akshaynexus/OneOS/commit/aa70d025601a456c5fe918f2f2c36b475fad0611).** Both launcher layouts
+  show iOS and macOS where supported. Android ROMs start disabled, even after import.
+  Use **Settings → Platforms → Enable Android ROMs** to show them again. Existing guests are preserved.
+
+### iOS updates and storage
+
+- [Follow the selected engine](https://github.com/akshaynexus/OneOS/commit/226675a5).
+  Native iOS 27.3 no longer asks for a Hosted XNU image or kernel update. Choosing Hosted XNU
+  restores its checks. App and runtime updates still appear.
+- [Standalone iKernel launch](https://github.com/akshaynexus/OneiOS/commit/759ad64e) preserves the staged
+  executable, GPU host and arguments. Startup and stop check the actual processes in the group.
+- [Android Manage space](https://github.com/akshaynexus/OneOS/commit/6bafa96f) and
+  [iOS storage](https://github.com/akshaynexus/OneOS/commit/df5480df) show space in use.
+  Choose inactive builds or caches, review the size and confirm. Deleting an old native copy
+  also deletes that copy's user data. Check the new installation first.
+- With a verified [standalone iKernel installation](https://github.com/akshaynexus/OneiOS/commit/71d64b99)
+  on 27.2.1 or 27.3, update the runtime first. Select **Hosted XNU image** alone to keep
+  the native root, scratch files, hosted data and kit. Recreate the image before using Hosted XNU
+  again. [Phone tools](https://github.com/akshaynexus/OneiOS/commit/e68d20a5) check native readiness too.
+
+### Networking and phone controls
+
+- [#618](https://github.com/akshaynexus/OneiOS/pull/618) ([merge](https://github.com/akshaynexus/OneiOS/commit/f2bbcd87))
+  includes guest VPN consent and routing, [tunnel cleanup](https://github.com/akshaynexus/OneiOS/commit/4a75d32f)
+  and the [signed VPN helper](https://github.com/akshaynexus/OneiOS/commit/f311b344).
+- [S25 Ultra cellular setup](https://github.com/akshaynexus/OneiOS/commit/42417ea2) preserves user
+  overrides and [validates APNs](https://github.com/akshaynexus/OneiOS/commit/0f3a2a35).
+  [Display scaling](https://github.com/akshaynexus/OneiOS/commit/0d7a4d71) follows the selected profile.
+- [SSH](https://github.com/akshaynexus/OneiOS/commit/b95f504a) preserves terminal paths and
+  forwards native connections. [Phone control and typing](https://github.com/akshaynexus/OneiOS/commit/c61697a9)
+  now [respect command deadlines](https://github.com/akshaynexus/OneiOS/commit/c7981883).
 
 ### Apple ID and App Store
 
@@ -41,7 +90,7 @@ for a separate kit install. Keep your existing iKernel image and Data. Start a n
   stops automatic profiles before Android takeover on known unsupported devices or a confirmed
   hardware Metal limitation. The reason starts with `ONEIOS_GPU_UNSUPPORTED` even when the driver
   printed warnings first. A timeout or missing library keeps its own error.
-- [OneOS #51](https://github.com/akshaynexus/OneOS/pull/51) ([0.5.246, versionCode 375](https://github.com/akshaynexus/OneOS/commit/8205523ad578d647b7a95db8f74bb8d9ec47a105),
+- [OneOS #51](https://github.com/akshaynexus/OneOS/pull/51) ([GPU checks in 0.5.246](https://github.com/akshaynexus/OneOS/commit/8205523ad578d647b7a95db8f74bb8d9ec47a105),
   [app pin #617](https://github.com/akshaynexus/OneiOS/pull/617))
   adds the Galaxy A34, A26, Tab A9 and Tab S9 FE Wi-Fi to the existing checks. The app explains the
   refusal, keeps logs available and skips duplicate reports and retries. Use **Check again** after
@@ -59,10 +108,17 @@ and the thermal and return safeguards. On a supported phone, look for `ikernel: 
 and `ikernel: sapd-compat: injecting` for `akd` and Preferences. Compare the session library's SHA-256
 with the kit and try Settings and App Store sign-in. Injection logs alone cannot confirm sign-in.
 
-For the GPU and reporting changes, the runtime host and package suites, 16 GPU host
-tests, and OneOS JVM suites passed (902 passed, 7 skipped). The OneOS 0.5.246 debug APK passed
-the archive checks for all 3,372 entries. The tracker build, typecheck and
-124 local Worker tests passed. The production API description and docs were verified by GET.
+The Android host suite passed 934 tests and skipped eight. The CLI suites passed 540 tests
+and skipped five. All 452 simulated phone checks passed, including the [S26 profile](https://github.com/akshaynexus/OneiOS/commit/e8685a1c)
+and [USB recovery](https://github.com/akshaynexus/OneiOS/commit/ddb36ec1). The build also passed
+39 kernel checks, 787 iKernel tests and 16 GPU host tests. Both Android editions built and the full APK
+reported the expected ID, launcher, storage activity and signing certificate. Native
+iKernel switch simulations covered both supported builds with the hosted image absent.
+After staging the new app and runtime, look for `format ikernel-ios`, `guest ready: first frame`
+and `One UI restored in place` when testing the return path.
+
+The tracker build, typecheck and 124 local Worker tests passed.
+The production API description and docs were verified by GET.
 No production report was filed. To verify on a phone, stage this app and runtime with the existing
 image. Expect **GPU not supported** on the [Galaxy A34](https://github.com/akshaynexus/OneiOS/issues/614).
 On a compatible automatic profile, check for `Hardware Metal preflight: ok`, the first committed flip
