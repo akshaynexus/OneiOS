@@ -15,6 +15,27 @@ use crate::proc;
 use crate::trap::{Ctx, Sys};
 use crate::{bsd_fs, bsd_net, memobj, vm};
 
+pub(crate) fn proc_number(name: &[u8]) -> Option<c_int> {
+    if name.is_empty() {
+        return None;
+    }
+    name.iter().try_fold(0i32, |v, &b| {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v.checked_mul(10)?.checked_add(i32::from(b - b'0'))
+    })
+}
+
+#[test]
+fn proc_number_accepts_only_complete_nonnegative_decimal_ids() {
+    for name in [b"".as_slice(), b"+1", b"-1", b"1a", b" 2", b"2147483648", b"99999999999999999"] {
+        assert_eq!(proc_number(name), None);
+    }
+    assert_eq!(proc_number(b"0"), Some(0));
+    assert_eq!(proc_number(b"2147483647"), Some(i32::MAX));
+}
+
 fn exe_name(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|&b| b == b'/') {
         Some(s) => &path[s + 1..],
@@ -123,11 +144,8 @@ fn visible_fd_count_for_host_pid(target: i32, caller: i32, hp: c_int) -> u32 {
             if ent.is_null() {
                 break;
             }
-            let first = (*ent).d_name[0] as u8;
-            if !first.is_ascii_digit() {
-                continue;
-            }
-            let fd = libc::atoi((*ent).d_name.as_ptr());
+            let name = core::ffi::CStr::from_ptr((*ent).d_name.as_ptr());
+            let Some(fd) = proc_number(name.to_bytes()) else { continue };
             if !is_hidden_fd(target, caller, fd, skip) {
                 count = count.saturating_add(1);
             }
@@ -371,11 +389,8 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                             if ent.is_null() {
                                 break;
                             }
-                            let first = (*ent).d_name[0] as u8;
-                            if !first.is_ascii_digit() {
-                                continue;
-                            }
-                            let fd = libc::atoi((*ent).d_name.as_ptr());
+                            let name = core::ffi::CStr::from_ptr((*ent).d_name.as_ptr());
+                            let Some(fd) = proc_number(name.to_bytes()) else { continue };
                             if is_hidden_fd(pid, caller, fd, skip) {
                                 continue;
                             }
