@@ -741,8 +741,13 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   `AKAppleIDSession`, not `AAURLSessionContext`, so its headers still described the phone. `-[AKAppleIDSession
   URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]` is hooked too now, for iCloud's setup hosts
   only. Accepting the terms stays with the user. Proof line: `iCloud page: first request 0, headers 1, provider's machine
-  1` with no `iCloud page: answered 401` after it. Built, not phone-booted. To reproduce the fault: sign in from Settings
-  with an account that has never opened iCloud, enter the password and the code, and wait on the terms page.
+  1` with no `iCloud page: answered 401` after it. On the phone the page opened and the terms were accepted (SM-S928B,
+  iOS 27.3 `24C69`, 2026-12-26). To reproduce the fault: sign in from Settings with an account that has never opened
+  iCloud, enter the password and the code, and wait on the terms page.
+- **Still refused: an account without iCloud.** With the terms accepted, the same account's next token request got HTTP
+  409 `ICLOUD_UNSUPPORTED_DEVICE`. It had only been used on iCloud.com, and others report this code as "Cannot create
+  another iCloud account with this device", so Apple may only refuse to create the iCloud account from here (a guess). An
+  account that already has iCloud from an Apple device is not tested yet.
 - **Apple's answers (`OneiOSSignInAnswer.mm`).** iOS logs them as `<private>`, and the last seconds of its log are lost
   when the session is stopped right after a failed sign-in. Both sign-ins now leave their steps and the answer in
   sapd's log too, which stays readable from One UI (`/private/var/tmp/oneios-sapd.log`, lines `note: iCloud token
