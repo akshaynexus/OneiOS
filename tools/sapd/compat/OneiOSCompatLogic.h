@@ -398,13 +398,32 @@ static inline int oneios_store_failure_type_is_transient_c(const char *failure_t
     return failure_type != NULL && strcmp(failure_type, "5002") == 0;
 }
 
+/* Where iOS 27.3 first sends every purchase, and all of a download of an app that is already owned:
+ * buylite.itunes.apple.com/buy/v1/confirmBuy. */
+static inline int oneios_store_is_confirm_buy_c(const char *path)
+{
+    return path && !strcmp(path, "/buy/v1/confirmBuy");
+}
+
+/* The number of the account's store server ("itspod=55" in its cookies), or 0. */
+static inline int oneios_store_pod_c(const char *cookies)
+{
+    for (const char *at = cookies ? strstr(cookies, "itspod=") : NULL; at; at = strstr(at + 1, "itspod=")) {
+        if (at != cookies && at[-1] != ' ' && at[-1] != ';')
+            continue;
+        const long pod = strtol(at + 7, NULL, 10);
+        return pod > 0 && pod < 10000 ? (int)pod : 0;
+    }
+    return 0;
+}
+
 /* STDRDL buyProduct -> MZFinance.woa/wa/volumeStoreDownloadProduct: redfin rewrites only when
  * the purchase body carries both salableAdamId and guid (and no unprovisioned fairplayd.H2
  * kbsync is asked for). */
 static inline int oneios_store_should_rewrite_stdrdl_c(const char *path, const char *pricing_parameters,
                                                        const char *adam_id, const char *guid)
 {
-    if (!path || !strstr(path, "buyProduct"))
+    if (!path || (!strstr(path, "buyProduct") && !oneios_store_is_confirm_buy_c(path)))
         return 0;
     if (!pricing_parameters || strcmp(pricing_parameters, "STDRDL") != 0)
         return 0;

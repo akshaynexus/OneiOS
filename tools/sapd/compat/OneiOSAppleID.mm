@@ -742,7 +742,8 @@ static NSDictionary<NSString *, NSString *> *oneios_store_normalized_headers(NSD
     return fixed ? [fixed copy] : headers;
 }
 
-/* The plist a store request carries. AppleMediaServices may have compressed it already (Content-Encoding: gzip). */
+/* What a store request carries: a plist, or JSON at confirmBuy when iOS's bag says so. AppleMediaServices may have
+ * compressed it already (Content-Encoding: gzip). */
 static NSDictionary *oneios_store_request_body(NSURLRequest *request)
 {
     static const SEL decompress = NSSelectorFromString(@"ams_decompressedData");
@@ -755,8 +756,30 @@ static NSDictionary *oneios_store_request_body(NSURLRequest *request)
     }
     if (data.length == 0)
         return nil;
-    id parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
+    id parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil]
+                    ?: [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     return [parsed isKindOfClass:NSDictionary.class] ? static_cast<NSDictionary *>(parsed) : nil;
+}
+
+/* The server that has the account's apps: the one the request goes to already, or the one its cookies name. */
+static NSString *oneios_store_buy_host(NSURLRequest *request)
+{
+    NSString *host = request.URL.host;
+    if ([host hasSuffix:@"-buy.itunes.apple.com"])
+        return host;
+    const int pod = oneios_store_pod_c([request valueForHTTPHeaderField:@"Cookie"].UTF8String);
+    return pod ? [NSString stringWithFormat:@"p%d-buy.itunes.apple.com", pod] : @"buy.itunes.apple.com";
+}
+
+/* The store GUID AppleMediaServices names in this process (OneiOSStoreGuid.mm). */
+static NSString *oneios_store_device_guid(void)
+{
+    static const SEL selector = NSSelectorFromString(@"deviceGUID");
+    Class device = objc_getClass("AMSDevice");
+    if (![device respondsToSelector:selector])
+        return nil;
+    id guid = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(device, selector);
+    return [guid isKindOfClass:NSString.class] ? static_cast<NSString *>(guid) : nil;
 }
 
 static NSDictionary *oneios_store_context_for_request(NSURLRequest *request, NSDictionary *body, NSString *userAgent)
@@ -1489,21 +1512,25 @@ static void oneios_ssv_sign_data_completion(id self, SEL selector, id data,
     });
 }
 
-/* An app's purchase goes to the address Configurator uses (ipatool), and what it carries is written down: only
- * whether each part is there, never its value. */
+/* What a purchase or a download carries is written down: only whether each part is there, never its value. */
+static void oneios_store_note_sent(NSString *what, NSURLRequest *request, NSString *guid)
+{
+    oneios_signin_note([NSString
+        stringWithFormat:@"%@: sent to %@ (token %d, account %d, cookies %d, store machine %d, GUID %d)", what,
+                         request.URL.path, [request valueForHTTPHeaderField:@"X-Token"].length > 0,
+                         [request valueForHTTPHeaderField:@"X-Dsid"].length > 0,
+                         [request valueForHTTPHeaderField:@"Cookie"].length > 0,
+                         [request valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0, guid.length > 0]);
+}
+
+/* An app's purchase goes to the address Configurator uses (ipatool). */
 static void oneios_store_prepare_purchase(NSMutableURLRequest *request, NSDictionary *body)
 {
     NSString *address = request.URL.absoluteString;
     if (body && !body[@"offerName"] && [address containsString:@"/MZBuy.woa/wa/buyProduct"])
         request.URL = [NSURL URLWithString:[address stringByReplacingOccurrencesOfString:@"/MZBuy.woa/"
                                                                               withString:@"/MZFinance.woa/"]];
-    oneios_signin_note([NSString
-        stringWithFormat:@"store purchase: sent to %@ (token %d, account %d, cookies %d, store machine %d, GUID %d)",
-                         request.URL.path, [request valueForHTTPHeaderField:@"X-Token"].length > 0,
-                         [request valueForHTTPHeaderField:@"X-Dsid"].length > 0,
-                         [request valueForHTTPHeaderField:@"Cookie"].length > 0,
-                         [request valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
-                         [[body[@"guid"] description] length] > 0]);
+    oneios_store_note_sent(@"store purchase", request, [body[@"guid"] description]);
 }
 
 /* --- One consistent store User-Agent, with the opt-in STDRDL download rewrite --- */
@@ -1522,14 +1549,20 @@ static id oneios_maybe_rewrite_store_request(id request)
                           [host isEqualToString:@"entitlements.itunes.apple.com"] ||
                           [host isEqualToString:@"ts.itunes.apple.com"] ||
                           ([host isEqualToString:@"auth.itunes.apple.com"] && [path hasPrefix:@"/auth/v1/native"]);
-    if (!wantsUserAgent || oneios_store_is_account_wizard_c(path.UTF8String))
+    BOOL isConfirmBuy = [host isEqualToString:@"buylite.itunes.apple.com"] &&
+                        oneios_store_is_confirm_buy_c(path.UTF8String);
+    if ((!wantsUserAgent && !isConfirmBuy) || oneios_store_is_account_wizard_c(path.UTF8String))
         return request;
     NSString *userAgent = oneios_store_user_agent();
 
     NSDictionary *body = oneios_store_request_body(originalRequest);
     NSString *adamId = body ? [body[@"salableAdamId"] description] : nil;
-    NSString *guid = body ? [body[@"guid"] description] : nil;
+    NSString *guid = body ? [body[@"guid"] description] ?: oneios_store_device_guid() : nil;
     NSString *pricingParameters = body ? [body[@"pricingParameters"] description] : nil;
+    if (isConfirmBuy && !body)
+        oneios_signin_note([NSString stringWithFormat:@"store purchase: confirmBuy not understood (%@, %lu bytes)",
+                                                      [originalRequest valueForHTTPHeaderField:@"Content-Type"],
+                                                      static_cast<unsigned long>(originalRequest.HTTPBody.length)]);
 
     /* Opt-in (ONEIOS_STORE_DOWNLOAD=1): STDRDL buyProduct -> volumeStoreDownloadProduct without
      * the unprovisioned fairplayd.H2 kbsync, appExtVrsId forwarded as externalVersionId. */
@@ -1539,10 +1572,10 @@ static id oneios_maybe_rewrite_store_request(id request)
         NSString *externalVersionId = oneios_store_clean_external_version(body[@"appExtVrsId"]);
         NSString *query = originalRequest.URL.query.length
                               ? [NSString stringWithFormat:@"?%@", originalRequest.URL.query]
-                              : @"";
+                              : [NSString stringWithFormat:@"?guid=%@", guid];
         NSString *urlString = [NSString
             stringWithFormat:@"https://%@/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct%@",
-                             host ?: @"p11-buy.itunes.apple.com", query];
+                             oneios_store_buy_host(originalRequest), query];
         NSMutableDictionary *newBody = [NSMutableDictionary
             dictionaryWithDictionary:@{ @"salableAdamId" : adamId, @"guid" : guid, @"creditDisplay" : @"" }];
         if (externalVersionId.length > 0)
@@ -1559,19 +1592,24 @@ static id oneios_maybe_rewrite_store_request(id request)
             rewritten.HTTPBody = newBodyData;
             [rewritten setValue:nil forHTTPHeaderField:@"X-Apple-ActionSignature"];
             [rewritten setValue:nil forHTTPHeaderField:@"Content-Encoding"];
+            [rewritten setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
             [rewritten setValue:[NSString stringWithFormat:@"%lu", static_cast<unsigned long>(newBodyData.length)]
                   forHTTPHeaderField:@"Content-Length"];
             [rewritten setValue:userAgent forHTTPHeaderField:@"User-Agent"];
-            objc_setAssociatedObject(rewritten, &oneios_store_context_key,
-                                     oneios_store_context_for_request(rewritten, body, userAgent),
+            NSMutableDictionary *context = [oneios_store_context_for_request(rewritten, body, userAgent) mutableCopy];
+            context[@"guid"] = guid;
+            objc_setAssociatedObject(rewritten, &oneios_store_context_key, [context copy],
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             os_log(OS_LOG_DEFAULT,
                    "OneiOSAppleID: rewrote STDRDL buyProduct -> volumeStoreDownloadProduct adamId=%{public}@ "
                    "extVrsId=%{public}@",
                    adamId, externalVersionId ?: @"(auto)");
+            oneios_store_note_sent(@"store download", rewritten, guid);
             return rewritten;
         }
     }
+    if (isConfirmBuy)
+        return request;
 
     NSMutableURLRequest *rewritten = [request isKindOfClass:NSMutableURLRequest.class]
                                        ? static_cast<NSMutableURLRequest *>(request)

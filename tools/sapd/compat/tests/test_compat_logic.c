@@ -371,6 +371,16 @@ static void test_store_download_decisions(void)
                                                 "517661419", "0F1B5EA4-6D9A") == 0);
     assert(oneios_store_should_rewrite_stdrdl_c(NULL, "STDRDL", "517661419", "0F1B5EA4-6D9A") == 0);
 
+    // iOS 27.3 asks for an owned app at confirmBuy, not at buyProduct.
+    assert(oneios_store_should_rewrite_stdrdl_c("/buy/v1/confirmBuy", "STDRDL", "517661419", "0F1B5EA4-6D9A") == 1);
+    assert(oneios_store_should_rewrite_stdrdl_c("/buy/v1/confirmBuy", "STDQ", "517661419", "0F1B5EA4-6D9A") == 0);
+
+    assert(oneios_store_pod_c("a=1; itspod=55; b=2") == 55);
+    assert(oneios_store_pod_c("itspod=7") == 7);
+    assert(oneios_store_pod_c("xitspod=9; b=2") == 0);
+    assert(oneios_store_pod_c("itspod=evil.example") == 0);
+    assert(oneios_store_pod_c(NULL) == 0);
+
     // One-tap STDQ auto-download: purchase answered status=0, no dialog, no failure, empty
     // songList, and the pricing parameters name the free app (empty or STDQ).
     assert(oneios_store_should_auto_download_stdq_c(0, 1, 0, 0, 0, "STDQ") == 1);

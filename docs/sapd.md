@@ -589,6 +589,13 @@ the remaining hooks of the same activator from being installed, and the activato
     account 1, cookies 1, store machine 1, GUID 1)`, then `store purchase: HTTP 200` with
     `status=0` and `store download: HTTP 200` with `songList` among the names. To reproduce the fault: sign in to the App Store, tap Get on a free
     app and give the password; the button keeps turning.
+  - An app the account already has (the cloud button) is asked for at `buylite.itunes.apple.com/buy/v1/confirmBuy` on 27.3,
+    as iOS's own client. The store answered each time with `MZCommerce.ASN.Redownload.BadPasswordToken`, and iOS showed
+    "Sign-In Required" over and over (same phone and day). That request now becomes the same
+    `volumeStoreDownloadProduct` as after a purchase, on the account's server (`itspod` in its cookies). Phone-booted
+    (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): TestFlight was downloaded and installed. iOS cannot open it: the app is
+    encrypted by Apple and the iKernel loader refuses it (`cryptid=1`). Proof lines in sapd's log: `store download: sent to`, then `store download: HTTP 200` with `songList`.
+    To reproduce the fault: tap Get on a free app, give the password, then tap the cloud.
   - The answer with HTTP 200 was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
     `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
     page (`finance-app.itunes.apple.com/account/convert`, which iOS's bag leaves out of `commerce-ui-urls`) and the Mac's
