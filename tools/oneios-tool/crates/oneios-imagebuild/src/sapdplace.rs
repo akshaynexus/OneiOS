@@ -109,8 +109,11 @@ pub fn for_set(set: &Path, runtime: &Path, kit: &Path) -> Result<Result<addonmer
     let base = side.as_deref().or(from_runtime.as_deref());
     // The existing code builds the service tree, the enabled marker and the `addons/` dylibs, and keeps every member
     // of that base add-on that is not sapd's own (Metal, camera, unrelated OneiOS services).
+    // `KIT/disable-sapd` (an empty marker) places the payload without `enabled/sapd`; the installer's own `ipa`
+    // service, when the kit holds `oneios-ipa`, is enabled either way.
+    let sapd_on = !kit.join("disable-sapd").exists();
     let mut files =
-        oneios_sapd::service_addon_files(kit, Some(&manager), None, true, base).map_err(|e| format!("{e:#}"))?;
+        oneios_sapd::service_addon_files(kit, Some(&manager), None, sapd_on, base).map_err(|e| format!("{e:#}"))?;
     // The store library under addons/ as well, replacing one an older add-on carried.
     let store = kit.join(oneios_sapd::STORE_DYLIB);
     let data = std::fs::read(&store).map_err(|e| format!("{}: {e}", store.display()))?;

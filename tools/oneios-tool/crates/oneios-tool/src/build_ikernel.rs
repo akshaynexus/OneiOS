@@ -1423,6 +1423,9 @@ fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         .arg(store.join("oneios_codesign_core.c"))
         .arg(store.join("oneios_adhocsign.m"))
         .arg(store.join("oneios_ipainstall.m"))
+        .arg(store.join("oneios_directinstall.m"))
+        .arg(store.join("oneios_uicache.m"))
+        .arg(store.join("oneios_inbox.c"))
         .arg(store.join("oneios_ipa.m"))
         .args(["-framework", "Foundation", "-lz", "-o"])
         .arg(&ipa_tool);

@@ -99,6 +99,37 @@ keepalive=1\n\
 throttle=5\n\
 bootstrap=1\n";
 
+/// The IPA install watcher (userland/store/oneios_ipa.m): loopback only, plus the Android companion's inbox.
+/// Kept byte-for-byte equal to userland/store/appwatch.conf (a test checks that).
+pub const APPWATCH_SERVICE_CONF: &[u8] =
+    b"# appwatch: reloads /private/var/oneios/user-trust.bin at boot, watches user app\n\
+# bundles via kqueue, serves local IPA installs on 127.0.0.1:8098 (loopback only) and installs\n\
+# every IPA the Android companion left in /private/var/oneios/ipa-inbox.\n\
+arg=/private/var/oneios/sapd/bin/oneios-ipa\n\
+arg=watch\n\
+arg=--port\n\
+arg=8098\n\
+arg=--bind\n\
+arg=127.0.0.1\n\
+arg=--inbox\n\
+arg=/private/var/oneios/ipa-inbox\n\
+keepalive=1\n\
+throttle=5\n\
+bootstrap=1\n";
+/// Where the addon/seed carries the watcher binary (the path appwatch.conf starts).
+pub const IPA_ADDON_PATH: &str = "oneios/sapd/bin/oneios-ipa";
+
+/// The signed arm64e `oneios-ipa` build: `<sapd-dir>/bin/oneios-ipa`, `<sapd-dir>/oneios-ipa` (a kit), else `<sapd-dir>/../userland/store/oneios-ipa`
+/// (where userland/store/build.sh writes it). None when neither exists: the watcher is then simply not staged.
+pub fn ipa_binary(sapd_dir: &Path) -> Option<PathBuf> {
+    // `oneios-ipa` at the top of the dir is where a downloaded kit puts it (kit.rs IPA_WATCHER).
+    let mut candidates = vec![sapd_dir.join("bin/oneios-ipa"), sapd_dir.join("oneios-ipa")];
+    if let Some(parent) = sapd_dir.parent() {
+        candidates.push(parent.join("userland/store/oneios-ipa"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 struct Opts {
     set: PathBuf,
     sapd_dir: PathBuf,
@@ -322,6 +353,12 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
             }
         }
     }
+    // the IPA install watcher (optional: only when oneios-ipa was built)
+    if let Some(ipa) = ipa_binary(sapd_dir) {
+        copy_file(&ipa, &tree.join(IPA_ADDON_PATH))?;
+        write_bytes(&tree.join("oneios/services.d/appwatch.conf"), APPWATCH_SERVICE_CONF)?;
+        write_bytes(&tree.join("oneios/enabled/appwatch"), b"")?;
+    }
     // the store library's switches (hakios STORE_CONF)
     if let Some(conf) = store_conf {
         let mut text = String::new();
@@ -426,6 +463,12 @@ fn service_files(
             files.push(("oneios/enabled/anisetted".into(), 0o644, Vec::new()));
         }
     }
+    if let Some(ipa) = ipa_binary(sapd_dir) {
+        push(&mut files, &ipa, IPA_ADDON_PATH.into(), 0o755)
+            .with_context(|| format!("oneios-ipa {}", ipa.display()))?;
+        files.push(("oneios/services.d/appwatch.conf".into(), 0o644, APPWATCH_SERVICE_CONF.to_vec()));
+        files.push(("oneios/enabled/appwatch".into(), 0o644, Vec::new()));
+    }
     if let Some(conf) = store_conf {
         let mut text = String::new();
         for kv in conf.split(';') {
@@ -473,6 +516,8 @@ pub fn service_addon_files(
             .filter(|(name, _, _)| {
                 !is_sapd_entry(name)
                     && !(replace_manager && name == boot_addon::SERVICE_MANAGER)
+                    // the watcher's binary lives under oneios/sapd/, so its conf and marker always go with it
+                    && !matches!(name.as_str(), "oneios/services.d/appwatch.conf" | "oneios/enabled/appwatch")
                     && !(replace_oslog
                         && matches!(
                             name.as_str(),

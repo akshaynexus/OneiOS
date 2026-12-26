@@ -10,6 +10,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import "OneiOSAppsTab.h"
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/message.h>
@@ -3165,8 +3166,13 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
                                              symbol:@"doc.text.magnifyingglass"
                                                 tag:3];
 
+    UINavigationController *appsNav = [self wrapTab:[[OneiOSAppsViewController alloc] init]
+                                              title:@"Apps"
+                                             symbol:@"square.grid.2x2"
+                                                tag:4];
+
     UITabBarController *tabs = [[UITabBarController alloc] init];
-    tabs.viewControllers = @[ overviewNav, thermalsNav, islandNav, logsNav ];
+    tabs.viewControllers = @[ overviewNav, appsNav, thermalsNav, islandNav, logsNav ];
 
     self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
     self.window.tintColor = UIColor.systemBlueColor;

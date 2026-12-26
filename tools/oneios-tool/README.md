@@ -3234,7 +3234,9 @@ oneios-tool phone ioslog [--tail N] [--follow] [--grep REGEX] [--save PATH | --s
 oneios-tool phone log --list                  # the logs by name (including `ioslog` and Treble `logs/`), with sizes
 oneios-tool phone sums                        # sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf, the runtime
 oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), xnuhost.conf skipped (read only)
-oneios-tool phone refresh-addons --sapd-kit DIR  # from One UI after staging the matching runtime, with SAPD already installed
+oneios-tool phone ipa-queue FILE.ipa | --list  # leave an unencrypted IPA for the installer in iOS, or read its results (docs/apps.md)
+oneios-tool phone install-addons --kit DIR [--ipa oneios-ipa] [--disable-sapd]  # first placing of the kit and the installer, iOS stopped
+oneios-tool phone refresh-addons --sapd-kit DIR [--ipa oneios-ipa]  # from One UI after staging the matching runtime, with SAPD already installed
                                               #   DIR is a trusted unpacked public kit (release-local/VERSION/kit/stage).
                                               #   Verify the transfer, run OneOS addon-merge replace then sapd-place, check the image.
                                               #   Only public kit files are replaced. The phone's sapd-home stays in place.

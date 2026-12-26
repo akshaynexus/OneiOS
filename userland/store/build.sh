@@ -29,6 +29,9 @@ mkdir -p "$OUT_DIR"
     "$SCRIPT_DIR/oneios_codesign_core.c" \
     "$SCRIPT_DIR/oneios_adhocsign.m" \
     "$SCRIPT_DIR/oneios_ipainstall.m" \
+    "$SCRIPT_DIR/oneios_directinstall.m" \
+    "$SCRIPT_DIR/oneios_uicache.m" \
+    "$SCRIPT_DIR/oneios_inbox.c" \
     "$SCRIPT_DIR/oneios_ipa.m" \
     -framework Foundation \
     -lz \

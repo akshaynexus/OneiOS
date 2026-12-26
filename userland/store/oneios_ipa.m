@@ -7,7 +7,10 @@
 
 #include "oneios_adhocsign.h"
 #include "oneios_codesign_core.h"
+#include "oneios_inbox.h"
 #include "oneios_ipainstall.h"
+#include "oneios_directinstall.h"
+#include "oneios_uicache.h"
 
 #include <dlfcn.h>
 #include <arpa/inet.h>
@@ -31,6 +34,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -861,13 +865,21 @@ static int strip_device_restrictions(const char *app_path, char *err_buf, size_t
     }
 }
 
+/* install_mode: ONEIOS_INSTALL_SYSTEM (default) or ONEIOS_INSTALL_USER. note_buf (may be NULL) gets a user-facing note
+ * on a successful install that is not fully done (User install that lsd would not register). */
 static int install_ipa_pipeline(const char *ipa_path,
                                 int strip_encrypted_plugins,
+                                int install_mode,
+                                char *note_buf,
+                                size_t note_cap,
                                 size_t *signed_out,
                                 char *err_buf,
                                 size_t err_cap) {
     if (signed_out) {
         *signed_out = 0;
+    }
+    if (note_buf && note_cap) {
+        note_buf[0] = '\0';
     }
     mkdir_p("/private/var/tmp", 01777);
     char stage_tmpl[] = "/private/var/tmp/oneios-ipa-stage-XXXXXX";
@@ -906,9 +918,30 @@ static int install_ipa_pipeline(const char *ipa_path,
     if (access(meta_path, R_OK) == 0) {
         meta_arg = meta_path;
     }
-    if (oneios_ipainstall_app(app_path, meta_arg, err_buf, err_cap) != 0) {
-        log_msg("oneios-ipa: install of %s refused: %s", app_path, err_buf);
-        goto cleanup;
+    /* This guest has no AMFI: installd's signature check (ad-hoc apps fail it with 0xe8008014) has nothing to guard,
+     * so the app is installed straight into its containers and registered. ONEIOS_IPA_INSTALLD=1 goes through
+     * installd first instead. Either way the other route is tried when the first refuses. */
+    int via_installd_first = getenv("ONEIOS_IPA_INSTALLD") != NULL;
+    char first_err[512] = {0};
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int use_installd = (attempt == 0) == via_installd_first;
+        int r = use_installd ? oneios_ipainstall_app(app_path, meta_arg, err_buf, err_cap)
+                             : oneios_direct_install_app_ex(app_path, meta_arg, install_mode, note_buf, note_cap, err_buf, err_cap);
+        if (r == 0) {
+            log_msg("oneios-ipa: %s route installed %s", use_installd ? "installd" : "direct", app_path);
+            break;
+        }
+        log_msg("oneios-ipa: %s install of %s refused: %s", use_installd ? "installd" : "direct", app_path, err_buf);
+        if (attempt == 1 || access(app_path, F_OK) != 0) {
+            /* Both refused, or the direct route already moved the bundle: nothing left to try. */
+            if (attempt == 1 && first_err[0]) {
+                char both[1024];
+                snprintf(both, sizeof(both), "%s; then: %s", first_err, err_buf);
+                snprintf(err_buf, err_cap, "%s", both);
+            }
+            goto cleanup;
+        }
+        snprintf(first_err, sizeof(first_err), "%s", err_buf);
     }
 
     if (signed_out) {
@@ -929,6 +962,12 @@ cleanup:
 #define BUNDLE_APPS_DIR "/private/var/containers/Bundle/Application"
 
 static volatile sig_atomic_t g_stop = 0;
+
+// One install at a time: the HTTP server and the inbox thread both run install_ipa_pipeline.
+static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
+// The drop folder the Android companion fills (NAME.ipa, renamed from NAME.ipa.part when complete).
+#define DEFAULT_INBOX_DIR "/private/var/oneios/ipa-inbox"
+static const char *g_inbox_dir = NULL;
 
 static void on_stop_signal(int sig) {
     (void)sig;
@@ -1101,6 +1140,51 @@ static int query_has_strip_plugins(const char *query) {
     return (p[0] == '1' || strncasecmp(p, "true", 4) == 0);
 }
 
+/* The value of `key` in a query string ("a=1&id=x"), percent-decoded into out. 0, or -1 when absent/too long. */
+static int query_value(const char *query, const char *key, char *out, size_t cap) {
+    if (!query || !out || cap == 0) {
+        return -1;
+    }
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (p && *p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            size_t o = 0;
+            while (*v && *v != '&') {
+                char c = *v++;
+                if (c == '%' && isxdigit((unsigned char)v[0]) && isxdigit((unsigned char)v[1])) {
+                    char hex[3] = {v[0], v[1], 0};
+                    c = (char)strtol(hex, NULL, 16);
+                    v += 2;
+                } else if (c == '+') {
+                    c = ' ';
+                }
+                if (o + 1 >= cap) {
+                    return -1;
+                }
+                out[o++] = c;
+            }
+            out[o] = 0;
+            return o > 0 ? 0 : -1;
+        }
+        p = strchr(p, '&');
+        if (p) {
+            p++;
+        }
+    }
+    return -1;
+}
+
+/* "mode=user" -> ONEIOS_INSTALL_USER; absent, "system" or anything else -> ONEIOS_INSTALL_SYSTEM. */
+static int query_install_mode(const char *query) {
+    char v[16] = {0};
+    if (query_value(query, "mode", v, sizeof(v)) == 0 && strcasecmp(v, "user") == 0) {
+        return ONEIOS_INSTALL_USER;
+    }
+    return ONEIOS_INSTALL_SYSTEM;
+}
+
 static int parse_content_length(const char *headers, uint64_t *len_out) {
     const char *line = headers;
     while (line && *line) {
@@ -1208,6 +1292,52 @@ static void handle_http_client(int cfd) {
         return;
     }
 
+    /* POST /uninstall?id=BUNDLE_ID[&keep_data=1]  (the OneiOS Store front end's uninstall) */
+    if (strcmp(method, "POST") == 0 && strcmp(target, "/uninstall") == 0) {
+        char bid[256] = {0};
+        char err[512] = {0};
+        if (query_value(query, "id", bid, sizeof(bid)) != 0) {
+            send_http_error(cfd, 400, "Bad Request", "id=BUNDLE_ID required");
+            free(buf);
+            return;
+        }
+        char keep[8] = {0};
+        int keep_data = query_value(query, "keep_data", keep, sizeof(keep)) == 0 && keep[0] == '1';
+        pthread_mutex_lock(&g_install_lock);
+        int rc = oneios_direct_uninstall_app(bid, keep_data, err, sizeof(err));
+        if (rc != 0) {
+            rc = oneios_ipauninstall_app(bid, err, sizeof(err));
+        }
+        pthread_mutex_unlock(&g_install_lock);
+        if (rc != 0) {
+            send_http_error(cfd, 500, "Internal Server Error", err);
+        } else {
+            const char *ok = "{\"ok\":true}\n";
+            send_http_response(cfd, 200, "OK", "application/json", ok, strlen(ok));
+        }
+        free(buf);
+        return;
+    }
+
+    /* POST /uicache[?path=/var/jb/Applications/X.app]  (the front end's "Refresh App Registrations") */
+    if (strcmp(method, "POST") == 0 && strcmp(target, "/uicache") == 0) {
+        char path[PATH_MAX] = {0};
+        char err[512] = {0};
+        char body[160];
+        int blen;
+        if (query_value(query, "path", path, sizeof(path)) == 0) {
+            int rc = oneios_uicache_register(path, err, sizeof(err));
+            blen = snprintf(body, sizeof(body), "{\"ok\":%s}\n", rc == 0 ? "true" : "false");
+        } else {
+            size_t failed = 0;
+            int n = oneios_uicache_register_all(NULL, &failed);
+            blen = snprintf(body, sizeof(body), "{\"ok\":%s,\"registered\":%d,\"refused\":%zu}\n", n >= 0 ? "true" : "false", n, failed);
+        }
+        send_http_response(cfd, 200, "OK", "application/json", body, (size_t)blen);
+        free(buf);
+        return;
+    }
+
     if (strcmp(method, "POST") == 0 && strcmp(target, "/install") == 0) {
         uint64_t content_len = 0;
         if (parse_content_length((const char *)buf, &content_len) != 0 || content_len == 0) {
@@ -1222,6 +1352,7 @@ static void handle_http_client(int cfd) {
         }
 
         int strip_plugins = query_has_strip_plugins(query);
+        int install_mode = query_install_mode(query);
         mkdir_p("/private/var/tmp", 01777);
         char upload_path[] = "/private/var/tmp/oneios-ipa-upload-XXXXXX.ipa";
         int ufd = mkstemps(upload_path, 4);
@@ -1283,18 +1414,37 @@ static void handle_http_client(int cfd) {
         }
 
         char err[512];
+        char note[600];
         size_t signed_count = 0;
-        int irc = install_ipa_pipeline(upload_path, strip_plugins, &signed_count, err, sizeof(err));
+        pthread_mutex_lock(&g_install_lock);
+        int irc = install_ipa_pipeline(upload_path, strip_plugins, install_mode, note, sizeof(note), &signed_count, err, sizeof(err));
+        pthread_mutex_unlock(&g_install_lock);
         unlink(upload_path);
 
         if (irc != 0) {
             log_msg("oneios-ipa: POST /install failed: %s", err);
             send_http_error(cfd, 500, "Internal Server Error", err);
         } else {
-            char body[160];
+            /* {"ok":true,"mode":"user|system","registered":bool,"note":"..."}: a User install lsd would not register
+             * is still ok (files in place) but carries the note the front end shows. */
+            char note_json[1300] = {0};
+            size_t no = 0;
+            for (const char *p = note; *p && no + 8 < sizeof(note_json); p++) {
+                unsigned char c = (unsigned char)*p;
+                if (c == '"' || c == '\\') {
+                    note_json[no++] = '\\';
+                    note_json[no++] = (char)c;
+                } else if (c >= 0x20) {
+                    note_json[no++] = (char)c;
+                }
+            }
+            char body[1700];
             int blen = snprintf(body,
                                 sizeof(body),
-                                "{\"ok\":true,\"signed\":%zu,\"trust_hashes\":%zu}\n",
+                                "{\"ok\":true,\"mode\":\"%s\",\"registered\":%s,\"note\":\"%s\",\"signed\":%zu,\"trust_hashes\":%zu}\n",
+                                install_mode == ONEIOS_INSTALL_USER ? "user" : "system",
+                                note[0] ? "false" : "true",
+                                note_json,
                                 signed_count,
                                 oneios_trust_file_count(ONEIOS_USER_TRUST_FILE));
             send_http_response(cfd, 200, "OK", "application/json", body, (size_t)blen);
@@ -1306,7 +1456,76 @@ static void handle_http_client(int cfd) {
     free(buf);
 }
 
-static int cmd_watch(uint16_t port) {
+static int inbox_install(const char *path, unsigned flags, void *ctx, char *err, size_t errlen) {
+    (void)ctx;
+    size_t signed_count = 0;
+    pthread_mutex_lock(&g_install_lock);
+    int mode = (flags & ONEIOS_INBOX_MODE_USER) ? ONEIOS_INSTALL_USER : ONEIOS_INSTALL_SYSTEM;
+    char note[512] = {0};
+    int rc = install_ipa_pipeline(path, (flags & ONEIOS_INBOX_STRIP_PLUGINS) != 0, mode, note, sizeof(note), &signed_count, err, errlen);
+    pthread_mutex_unlock(&g_install_lock);
+    if (rc == 0) {
+        /* On success err carries the note for the result JSON ("note"); empty when fully installed. */
+        snprintf(err, errlen, "%s", note);
+    }
+    if (rc == 0) {
+        log_msg("oneios-ipa: inbox: installed %s (%zu signed)", path, signed_count);
+    } else {
+        log_msg("oneios-ipa: inbox: %s failed: %s", path, err);
+    }
+    return rc;
+}
+
+// Waits a little after boot (the system's app services need to be up), then scans the inbox every 5 s.
+static void *inbox_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 10 && !g_stop; i++) {
+        sleep(1);
+    }
+    while (!g_stop) {
+        if (access(BUNDLE_APPS_DIR, F_OK) == 0) {
+            int n = oneios_inbox_scan(g_inbox_dir, time(NULL), 3, inbox_install, NULL);
+            if (n < 0) {
+                log_msg("oneios-ipa: inbox: cannot open %s: %s", g_inbox_dir, strerror(errno));
+            }
+        }
+        for (int i = 0; i < 5 && !g_stop; i++) {
+            sleep(1);
+        }
+    }
+    return NULL;
+}
+
+// Registers the rootless jailbreak's apps (Sileo and what it installed) once per session. Nothing else does: the
+// bootstrap's `uicache` shim only pokes a FIFO no daemon reads, and LaunchServices keeps no record of /var/jb bundles
+// on its own. /var/jb/Applications is visible only while the jailbreak is on, so its absence means "nothing to do".
+// lsd may not answer yet this early in boot: a session retries a few times, 15 s apart, until a pass registers one.
+static void *jb_uicache_thread(void *arg) {
+    (void)arg;
+    for (int attempt = 1; attempt <= 8 && !g_stop; attempt++) {
+        sleep(attempt == 1 ? 20 : 15);
+        if (g_stop) {
+            break;
+        }
+        if (access(ONEIOS_JB_APPLICATIONS, R_OK | X_OK) != 0) {
+            if (attempt == 1) {
+                log_msg("oneios-ipa: jailbreak uicache: %s not present (jailbreak off or not bootstrapped)", ONEIOS_JB_APPLICATIONS);
+            }
+            return NULL;
+        }
+        size_t failed = 0;
+        pthread_mutex_lock(&g_install_lock);
+        int n = oneios_uicache_register_all(NULL, &failed);
+        pthread_mutex_unlock(&g_install_lock);
+        log_msg("oneios-ipa: jailbreak uicache pass %d: %d registered, %zu refused", attempt, n, failed);
+        if (n > 0 || (n == 0 && failed == 0)) {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static int cmd_watch(uint16_t port, in_addr_t bind_addr, const char *inbox_dir) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_stop_signal;
@@ -1330,7 +1549,12 @@ static int cmd_watch(uint16_t port) {
         log_msg("oneios-ipa: failed to start kqueue watcher thread: %s", strerror(errno));
     }
 
-    // Bind TCP HTTP server on 0.0.0.0:port.
+    pthread_t jb_tid;
+    if (pthread_create(&jb_tid, NULL, jb_uicache_thread, NULL) == 0) {
+        pthread_detach(jb_tid);
+    }
+
+    // Bind TCP HTTP server on bind_addr:port (127.0.0.1 unless --bind says otherwise).
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
         log_msg("oneios-ipa: socket() failed: %s", strerror(errno));
@@ -1346,11 +1570,11 @@ static int cmd_watch(uint16_t port) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = bind_addr;
     addr.sin_port = htons(port);
 
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        log_msg("oneios-ipa: bind(0.0.0.0:%u) failed: %s", (unsigned)port, strerror(errno));
+        log_msg("oneios-ipa: bind(%s:%u) failed: %s", inet_ntoa(addr.sin_addr), (unsigned)port, strerror(errno));
         close(sfd);
         g_stop = 1;
         if (have_thread) {
@@ -1368,7 +1592,22 @@ static int cmd_watch(uint16_t port) {
         return 1;
     }
 
-    log_msg("oneios-ipa: watching %s and listening on 0.0.0.0:%u", BUNDLE_APPS_DIR, (unsigned)port);
+    // The inbox: IPAs the Android companion left for the next boot. Started only after listen() succeeded,
+    // so the error paths above never have a second thread to join.
+    pthread_t inbox_tid;
+    int have_inbox = 0;
+    if (inbox_dir && inbox_dir[0]) {
+        g_inbox_dir = inbox_dir;
+        (void)mkdir_p("/private/var/oneios", 0755);
+        (void)mkdir_p(inbox_dir, 0700);
+        have_inbox = (pthread_create(&inbox_tid, NULL, inbox_thread, NULL) == 0);
+        if (!have_inbox) {
+            log_msg("oneios-ipa: failed to start the inbox thread: %s", strerror(errno));
+        }
+    }
+
+    log_msg("oneios-ipa: watching %s, inbox %s, listening on %s:%u", BUNDLE_APPS_DIR, have_inbox ? inbox_dir : "off",
+            inet_ntoa(addr.sin_addr), (unsigned)port);
 
     while (!g_stop) {
         struct sockaddr_in peer;
@@ -1388,6 +1627,9 @@ static int cmd_watch(uint16_t port) {
     }
 
     close(sfd);
+    if (have_inbox) {
+        pthread_join(inbox_tid, NULL);
+    }
     if (have_thread) {
         pthread_join(watch_tid, NULL);
     }
@@ -1483,7 +1725,7 @@ static void usage(void) {
     fprintf(stderr,
             "usage:\n"
             "  oneios-ipa trust-reload\n"
-            "  oneios-ipa install <path.ipa> [--strip-encrypted-plugins]\n"
+            "  oneios-ipa install <path.ipa> [--strip-encrypted-plugins] [--user|--system]\n"
             "  oneios-ipa sign-bundle <path/to/App.app> [--strip-encrypted-plugins]\n"
             "  oneios-ipa register <path/to/App.app> [...]\n"
             "  oneios-ipa unregister <path/to/App.app | bundleId>\n"
@@ -1525,18 +1767,27 @@ int main(int argc, char **argv) {
         }
         const char *ipa_path = argv[2];
         int strip_plugins = 0;
+        int install_mode = ONEIOS_INSTALL_SYSTEM;
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "--strip-encrypted-plugins") == 0) {
                 strip_plugins = 1;
+            } else if (strcmp(argv[i], "--user") == 0) {
+                install_mode = ONEIOS_INSTALL_USER;
+            } else if (strcmp(argv[i], "--system") == 0) {
+                install_mode = ONEIOS_INSTALL_SYSTEM;
             } else {
                 fprintf(stderr, "oneios-ipa: unknown option: %s\n", argv[i]);
                 return 2;
             }
         }
         size_t signed_count = 0;
-        if (install_ipa_pipeline(ipa_path, strip_plugins, &signed_count, err, sizeof(err)) != 0) {
+        char note[512] = {0};
+        if (install_ipa_pipeline(ipa_path, strip_plugins, install_mode, note, sizeof(note), &signed_count, err, sizeof(err)) != 0) {
             fprintf(stderr, "oneios-ipa: install failed: %s\n", err);
             return 1;
+        }
+        if (note[0]) {
+            fprintf(stderr, "oneios-ipa: %s\n", note);
         }
         printf("installed %s (%zu Mach-O(s) signed)\n", ipa_path, signed_count);
         return 0;
@@ -1586,7 +1837,9 @@ int main(int argc, char **argv) {
             usage();
             return 2;
         }
-        if (oneios_ipauninstall_app(argv[2], err, sizeof(err)) != 0) {
+        /* Apps the direct route installed have no installd record: remove their containers ourselves first. */
+        if (oneios_direct_uninstall_app(argv[2], 0, err, sizeof(err)) != 0 &&
+            oneios_ipauninstall_app(argv[2], err, sizeof(err)) != 0) {
             fprintf(stderr, "oneios-ipa: uninstall failed: %s\n", err);
             return 1;
         }
@@ -1650,6 +1903,8 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "watch") == 0) {
         uint16_t port = 8098U;
+        in_addr_t bind_addr = htonl(INADDR_LOOPBACK);
+        const char *inbox = DEFAULT_INBOX_DIR;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
                 long p = strtol(argv[++i], NULL, 10);
@@ -1658,12 +1913,26 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 port = (uint16_t)p;
+            } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+                const char *a = argv[++i];
+                struct in_addr ia;
+                if (strcmp(a, "any") == 0) {
+                    bind_addr = htonl(INADDR_ANY);
+                } else if (inet_pton(AF_INET, a, &ia) == 1) {
+                    bind_addr = ia.s_addr;
+                } else {
+                    fprintf(stderr, "oneios-ipa: invalid --bind address: %s\n", a);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--inbox") == 0 && i + 1 < argc) {
+                inbox = strcmp(argv[i + 1], "off") == 0 ? NULL : argv[i + 1];
+                i++;
             } else {
                 fprintf(stderr, "oneios-ipa: unknown option: %s\n", argv[i]);
                 return 2;
             }
         }
-        return cmd_watch(port);
+        return cmd_watch(port, bind_addr, inbox);
     }
 
     usage();

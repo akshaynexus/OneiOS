@@ -3845,6 +3845,9 @@ pub(crate) fn plan_units(
             GuestPart::OneiosApp => {
                 let dir = repo_root.join("userland/OneiOSApp/LinuxUIKit");
                 let src = require_file(&dir.join("main.m"))?;
+                // The Apps tab (TrollStore's front end over oneios-ipa); its header and license notice go with it.
+                let apps_tab = require_file(&dir.join("OneiOSAppsTab.m"))?;
+                let apps_tab_h = require_file(&dir.join("OneiOSAppsTab.h"))?;
                 let plist = require_file(&dir.join("Info.plist"))?;
                 let ent = require_file(&repo_root.join("userland/OneiOSApp/OneiOS/entitlements.plist"))?;
                 let plist_text = fs::read_to_string(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
@@ -3852,8 +3855,8 @@ pub(crate) fn plan_units(
                 units.push(GuestUnit {
                     cache_key: "oneios-app".into(),
                     label: "OneiOS.app".into(),
-                    sources: vec![src],
-                    extra_inputs: vec![plist.clone()],
+                    sources: vec![src, apps_tab],
+                    extra_inputs: vec![plist.clone(), apps_tab_h],
                     entitlements: Some(ent),
                     plist_copy: Some((plist, PathBuf::from("guest/Applications/OneiOS.app/Info.plist"))),
                     dest_rel: PathBuf::from("guest/Applications/OneiOS.app/OneiOS"),
@@ -3876,9 +3879,13 @@ pub(crate) fn plan_units(
                         "CoreGraphics",
                         "-framework",
                         "QuartzCore",
+                        "-framework",
+                        "UniformTypeIdentifiers",
+                        "-I",
                     ]
                     .into_iter()
                     .map(str::to_owned)
+                    .chain(std::iter::once(dir.display().to_string()))
                     .collect(),
                     sign_id,
                 });
@@ -5321,6 +5328,8 @@ int main(void) {
             ("runtime/ikernel/tests/backportcheck.c", ""),
             ("runtime/ikernel/tests/ipccheck.c", ""),
             ("userland/OneiOSApp/LinuxUIKit/main.m", "int main(void) { return 0; }\n"),
+            ("userland/OneiOSApp/LinuxUIKit/OneiOSAppsTab.m", "\n"),
+            ("userland/OneiOSApp/LinuxUIKit/OneiOSAppsTab.h", "\n"),
             (
                 "userland/OneiOSApp/LinuxUIKit/Info.plist",
                 "<plist><dict><key>CFBundleIdentifier</key><string>org.oneios.ControlCenter</string></dict></plist>",

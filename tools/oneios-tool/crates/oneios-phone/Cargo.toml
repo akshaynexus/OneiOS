@@ -33,4 +33,9 @@ oneios-image.workspace = true
 oneios-package.workspace = true
 oneios-tweaks.workspace = true
 regex = "1"
+# `phone ipa-queue`: seals the files an IPA's CodeResources leaves out (ipa_seal.rs). A pure Rust zip with deflate
+# only (no bzip2/zstd/aes C libraries), the plist crate for CodeResources and sha1 for its v1 `files` hashes.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+plist = { version = "1", default-features = false }
+sha1 = "0.11"
 tar = { version = "0.4", default-features = false }

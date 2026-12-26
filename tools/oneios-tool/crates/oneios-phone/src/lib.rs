@@ -18,6 +18,8 @@ pub mod hw;
 pub mod identity;
 pub mod ikernel;
 mod install_ipa;
+mod ipa_queue;
+mod ipa_seal;
 pub mod kb;
 pub mod local;
 pub mod log;
@@ -272,6 +274,30 @@ pub enum Command {
         /// Trusted unpacked SAPD kit for the staged release. Private assets stay on the phone.
         #[arg(long)]
         sapd_kit: String,
+        /// A signed arm64e `oneios-ipa` that replaces the kit's installer (checked by digest on the phone)
+        #[arg(long)]
+        ipa: Option<String>,
+    },
+    /// First placing of the SAPD kit and the on-device IPA installer from a kit fetched on the PC, with iOS stopped.
+    InstallAddons {
+        /// Unpacked kit folder from `oneios-tool sapd kit-fetch` (files, lib/, and the four Apple assets)
+        #[arg(long)]
+        kit: String,
+        /// The signed arm64e `oneios-ipa` (userland/store/build.sh): packed with its own service on port 8098
+        #[arg(long)]
+        ipa: Option<String>,
+        /// Place the kit but do not enable the storefront-signing (sapd) service
+        #[arg(long)]
+        disable_sapd: bool,
+    },
+    /// Leave an unencrypted IPA in the guest's inbox for the on-device installer (stage only; the installer files it)
+    IpaQueue {
+        /// Path to a local .ipa archive (not with --list)
+        #[arg(required_unless_present = "list", conflicts_with = "list")]
+        ipa: Option<std::path::PathBuf>,
+        /// List the inbox, and the installer's done/ and failed/ results (read only)
+        #[arg(long)]
+        list: bool,
     },
     /// Preview obsolete OneOS stage files. Removing kernel.prev discards Restore kernel's fallback.
     Prune {
@@ -943,9 +969,16 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level))
         }
         Command::Stage { kind, dir } => Adb::connect(serial).and_then(|adb| phone::stage(&adb, &kind, &dir)),
-        Command::RefreshAddons { sapd_kit } => {
-            Adb::connect(serial).and_then(|adb| refresh_addons::refresh(&adb, &sapd_kit))
+        Command::RefreshAddons { sapd_kit, ipa } => {
+            Adb::connect(serial).and_then(|adb| refresh_addons::refresh(&adb, &sapd_kit, ipa.as_deref()))
         }
+        Command::InstallAddons { kit, ipa, disable_sapd } => {
+            Adb::connect(serial).and_then(|adb| refresh_addons::install(&adb, &kit, ipa.as_deref(), disable_sapd))
+        }
+        Command::IpaQueue { ipa, list } => Adb::connect(serial).and_then(|adb| match ipa {
+            Some(file) if !list => ipa_queue::run(&adb, &file),
+            _ => ipa_queue::list(&adb),
+        }),
         Command::Prune { names, apply } => Adb::connect(serial).and_then(|adb| prune::run(&adb, &names, apply)),
         Command::Sums => Adb::connect(serial).and_then(|adb| phone::sums_text(&adb).map(|text| print!("{text}"))),
         Command::PullKernel { dir } => Adb::connect(serial).and_then(|adb| phone::pull_kernel(&adb, &dir)),
