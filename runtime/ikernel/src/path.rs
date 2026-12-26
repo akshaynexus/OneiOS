@@ -921,7 +921,21 @@ fn publish_blob(fd: c_int, src: &CStr, dst: &CStr) -> c_int {
 }
 
 fn staged_name(src: &[u8], dst: &[u8]) -> bool {
-    if matches!(dst, b"" | b"." | b"..") || dst.ends_with(b".tmp") {
+    if matches!(dst, b"" | b"." | b"..") {
+        return false;
+    }
+    // Some clients use <target>.<uuid> with no .tmp suffix.
+    if let Some(uuid) = src.strip_prefix(dst).and_then(|tail| tail.strip_prefix(b".")) {
+        if uuid.len() == 36
+            && uuid.iter().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => *b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+        {
+            return true;
+        }
+    }
+    if dst.ends_with(b".tmp") {
         return false;
     }
     let Some(stem) = src.strip_suffix(b".tmp") else { return false };
@@ -2763,6 +2777,28 @@ mod tests {
         assert_eq!(link_fallback(&name("app.tmp"), &name("app"), libc::EACCES), libc::EROFS);
         assert_eq!(std::fs::read(dir.join("app.tmp")).unwrap(), b"source");
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn staged_link_accepts_only_exact_uuid_suffixes() {
+        let dir = test_root().join("private/var/stage-uuid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = |s: &str| c(dir.join(s).as_os_str().as_encoded_bytes());
+        let staged = "output.log.b56C39d1-9c1e-49E0-A1a5-123456789aBC";
+        std::fs::write(dir.join(staged), b"complete").unwrap();
+        assert_eq!(link_fallback(&name(staged), &name("output.log"), libc::EPERM), 0);
+        std::fs::remove_file(dir.join(staged)).unwrap();
+        assert_eq!(std::fs::read(dir.join("output.log")).unwrap(), b"complete");
+        for src in [
+            "other.b56C39d1-9c1e-49E0-A1a5-123456789aBC",
+            ".output.log.b56C39d1-9c1e-49E0-A1a5-123456789aBC",
+            "output.log.b56C39d1-9c1e-49E0-A1a5-123456789aBG",
+            "output.log.b56C39d1_9c1e-49E0-A1a5-123456789aBC",
+            "output.log.b56C39d1-9c1e-49E0-A1a5-123456789aB",
+            "output.log.b56C39d1-9c1e-49E0-A1a5-123456789aBC0",
+        ] {
+            assert_eq!(link_fallback(&name(src), &name("output.log"), libc::EACCES), libc::EACCES, "{src}");
+        }
     }
 
     #[test]
