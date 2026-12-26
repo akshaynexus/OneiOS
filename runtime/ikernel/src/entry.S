@@ -351,7 +351,7 @@ idroid_guest_cas32_recover:
     mov w0, #-1
     ret
 
-// Mach receive: copy into a guest buffer without a syscall per descriptor.
+// Copy into or out of a guest buffer. Both loads and stores are recoverable.
 // The signal handler gives CoW its usual chance to finish before recovery.
     .globl idroid_guest_write
     .globl idroid_guest_write_fault_lo

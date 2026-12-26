@@ -2945,7 +2945,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
     if sig == libc::SIGSEGV && si_code == SEGV_ACCERR && pc != addr && memobj::on_write_fault(addr) {
         return;
     }
-    // Guest copyout is fallible even after the CoW and remote-mapping paths.
+    // Guest copies remain fallible after the CoW and remote-mapping paths.
     #[cfg(all(target_arch = "aarch64", target_os = "android"))]
     if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
         && pc >= (&raw const idroid_guest_write_fault_lo) as u64

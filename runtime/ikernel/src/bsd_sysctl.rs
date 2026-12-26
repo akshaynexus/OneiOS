@@ -522,6 +522,12 @@ pub fn copy_in(dst: *mut c_void, src: u64, n: usize) -> bool {
     if !vm::range_in_guest(src, n as u64) {
         return false;
     }
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    if !crate::signals::current_thread().is_null() {
+        // SAFETY: dst is the caller's output. The guest access is within
+        // the recoverable range in entry.S on a registered signal stack.
+        return unsafe { crate::signals::idroid_guest_write(dst.cast(), src as *const u8, n) == 0 };
+    }
     let local = libc::iovec { iov_base: dst, iov_len: n };
     let remote = libc::iovec { iov_base: src as usize as *mut c_void, iov_len: n };
     // SAFETY: process_vm_readv on this process: a fault is an error return, not a signal.
@@ -531,6 +537,12 @@ pub fn copy_in(dst: *mut c_void, src: u64, n: usize) -> bool {
 pub fn copy_out(dst: u64, src: *const c_void, n: usize) -> bool {
     if !vm::range_in_guest(dst, n as u64) {
         return false;
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    if !crate::signals::current_thread().is_null() {
+        // SAFETY: as for copy_in. The fault handler first prepares lazy or
+        // copy-on-write memory, then recovers an unsupported access.
+        return unsafe { crate::signals::idroid_guest_write(dst as *mut u8, src.cast(), n) == 0 };
     }
     let local = libc::iovec { iov_base: src as *mut c_void, iov_len: n };
     let remote = libc::iovec { iov_base: dst as usize as *mut c_void, iov_len: n };
@@ -938,6 +950,22 @@ mod tests {
         assert_eq!(query(&[3, 0, 1], page), Sys::fail(d::EPERM_));
     }
 
+    #[test]
+    fn checked_guest_copy_rejects_inaccessible_boundaries() {
+        let page = crate::vm::test_guest_page();
+        let mut word = 0xdeadbeef_u32;
+        assert!(copy_out(page + 1, (&raw const word).cast(), 4));
+        word = 0;
+        assert!(copy_in((&raw mut word).cast(), page + 1, 4));
+        assert_eq!(word, 0xdeadbeef);
+        // SAFETY: test_guest_page provided this private mapping.
+        unsafe {
+            assert_eq!(libc::mprotect(page as *mut c_void, vm::kPage as usize, libc::PROT_NONE), 0);
+            assert!(!copy_in((&raw mut word).cast(), page, 4));
+            assert!(!copy_out(page, (&raw const word).cast(), 4));
+            assert_eq!(libc::munmap(page as *mut c_void, vm::kPage as usize), 0);
+        }
+    }
     #[test]
     fn sysctl_faults_do_not_publish_partial_values() {
         let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
