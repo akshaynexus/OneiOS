@@ -326,16 +326,6 @@ fn by_oid(oid: &[c_int]) -> Option<usize> {
     kEntries.iter().position(|e| e.oid[0] == oid[0] && e.oid[1] == oid[1])
 }
 
-/// A plain guest store (the C++ memcpys to guest pointers without copy_out here).
-unsafe fn put_raw<T: Copy>(addr: u64, v: T) {
-    // SAFETY: the caller's: as the C++, addr is the guest's pointer.
-    unsafe { (addr as usize as *mut T).write_unaligned(v) }
-}
-unsafe fn get_raw<T: Copy>(addr: u64) -> T {
-    // SAFETY: the caller's.
-    unsafe { (addr as usize as *const T).read_unaligned() }
-}
-
 fn table_request(e: &Entry, a: &[u64]) -> Sys {
     if a[4] != 0 {
         // XNU hvg_sysctl.c registers this integer without CTLFLAG_WR. Boot policy is read-only.
@@ -375,27 +365,29 @@ fn table_request(e: &Entry, a: &[u64]) -> Sys {
     if oldlenp == 0 {
         return Sys::ok(0);
     }
-    // SAFETY: as the C++: oldlenp, oldp are the guest's pointers; src is len readable bytes.
-    unsafe {
-        let cap: u64 = if oldp == 0 { 0 } else { get_raw(oldlenp) };
-        // XNU's sysctl_io_number: a 64-bit number read into an int when it fits in one
-        // (getpagesize reads hw.pagesize that way).
-        if matches!(v, Value::I64(_)) && oldp != 0 && cap == 4 && iv == i32v as i64 {
-            src = i32b.as_ptr();
-            len = 4;
+    let mut cap = 0u64;
+    if oldp != 0 && !copy_in(core::ptr::from_mut(&mut cap).cast(), oldlenp, 8) {
+        return Sys::fail(d::EFAULT_);
+    }
+    // Darwin permits a 64-bit number to be read as an int if the value fits.
+    if matches!(v, Value::I64(_)) && cap == 4 && iv == i32v as i64 {
+        src = i32b.as_ptr();
+        len = 4;
+    }
+    if oldp != 0 {
+        if cap < len as u64 && !is_str {
+            return Sys::fail(d::ENOMEM_);
         }
-        if oldp != 0 {
-            if cap < len as u64 && !is_str {
-                return Sys::fail(d::ENOMEM_);
-            }
-            let n = if cap < len as u64 { cap as usize } else { len };
-            core::ptr::copy_nonoverlapping(src, oldp as usize as *mut u8, n);
-            if cap < len as u64 {
-                put_raw::<u64>(oldlenp, n as u64);
-                return Sys::fail(d::ENOMEM_);
-            }
+        let n = len.min(cap as usize);
+        if n != 0 && !copy_out(oldp, src.cast(), n) {
+            return Sys::fail(d::EFAULT_);
         }
-        put_raw::<u64>(oldlenp, len as u64);
+        if n < len {
+            return Sys::fail(if copy_out_val(oldlenp, &(n as u64)) { d::ENOMEM_ } else { d::EFAULT_ });
+        }
+    }
+    if !copy_out_val(oldlenp, &(len as u64)) {
+        return Sys::fail(d::EFAULT_);
     }
     Sys::ok(0)
 }
@@ -439,18 +431,26 @@ fn dyn_read(dv: &Dyn, oldp: u64, oldlenp: u64) -> Sys {
     if oldlenp == 0 {
         return Sys::ok(0);
     }
-    // SAFETY: as the C++: the guest's pointers.
-    unsafe {
-        let cap: u64 = get_raw(oldlenp);
-        if oldp != 0 {
-            if cap < dv.len as u64 {
-                return Sys::fail(d::ENOMEM_);
-            }
-            core::ptr::copy_nonoverlapping(dv.val.as_ptr(), oldp as usize as *mut u8, dv.len as usize);
-        }
-        put_raw::<u64>(oldlenp, dv.len as u64);
+    read_blob(dv.val.as_ptr().cast(), dv.len as u64, oldp, oldlenp)
+}
+
+fn dyn_input(a: &[u64]) -> Result<([u8; 256], u32), Sys> {
+    let mut buf = [0u8; 256];
+    let n = buf.len().min(a[5] as usize);
+    if n != 0 && !copy_in(buf.as_mut_ptr().cast(), a[4], n) {
+        return Err(Sys::fail(d::EFAULT_));
     }
-    Sys::ok(0)
+    Ok((buf, n as u32))
+}
+
+fn copy_name(buf: &mut [u8; 256], addr: u64, len: u64, too_long: c_int) -> Result<&[u8], Sys> {
+    if len > buf.len() as u64 {
+        return Err(Sys::fail(too_long));
+    }
+    if len != 0 && !copy_in(buf.as_mut_ptr().cast(), addr, len as usize) {
+        return Err(Sys::fail(d::EFAULT_));
+    }
+    Ok(trim_trailing_nul(&buf[..len as usize]))
 }
 
 /// Adds a dynamic entry named n (n.len() < sizeof name), or None if the table is full.
@@ -666,16 +666,23 @@ fn kern_procargs2(pid: i32, oldp: u64, oldlenp: u64, newp: u64) -> Sys {
 
 /// sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
-    let namep = a[0] as usize as *const c_int;
+    let mut mib = [0i32; 12];
     let n = a[1] as u32;
-    // SAFETY: as the C++: name is the guest's array of n ints.
-    let name = |i: usize| -> c_int { unsafe { namep.add(i).read_unaligned() } };
+    if n as usize > mib.len() {
+        return Sys::fail(d::EINVAL_);
+    }
+    if n != 0 && !copy_in(mib.as_mut_ptr().cast(), a[0], n as usize * 4) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let name = |i: usize| mib[i];
     if n >= 2 && name(0) == 0 && name(1) == 3 {
         // sysctl.name2oid: newp = name, oldp = int[]
-        let nmp = a[4] as usize as *const u8;
-        let nl = a[5] as usize;
-        // SAFETY: as the C++: the guest's name of newlen bytes.
-        let nm = trim_trailing_nul(if nl == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, nl) } });
+        let mut buf = [0u8; 256];
+        let nm = match copy_name(&mut buf, a[4], a[5], d::EINVAL_) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let nmp = nm.as_ptr();
         let nl = nm.len();
         let reply = |oid: &[c_int]| read_blob(oid.as_ptr().cast(), core::mem::size_of_val(oid) as u64, a[2], a[3]);
         if nm == kIfCountName {
@@ -713,9 +720,12 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
     if n == 1 && name(0) >= kDynBase && name(0) < kDynBase + *ndyn() {
         let dv = &mut dyns()[(name(0) - kDynBase) as usize];
         if a[4] != 0 {
-            dv.len = (if a[5] < dv.val.len() as u64 { a[5] } else { dv.val.len() as u64 }) as u32;
-            // SAFETY: as the C++: the guest's new value.
-            unsafe { core::ptr::copy_nonoverlapping(a[4] as usize as *const u8, dv.val.as_mut_ptr(), dv.len as usize) };
+            let (bytes, len) = match dyn_input(a) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            dv.val = bytes;
+            dv.len = len;
             dv.set = true;
             return Sys::ok(0);
         }
@@ -724,15 +734,11 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         return dyn_read(dv, a[2], a[3]);
     }
-    // SAFETY: as the C++: the guest's array of n ints (by_oid only reads it for n <= 2).
-    let oid_slice: &[c_int] =
-        if n == 0 || n > 2 { &[] } else { unsafe { core::slice::from_raw_parts(namep, n as usize) } };
+    let oid_slice = &mib[..n as usize];
     let e = if n > 2 { None } else { by_oid(oid_slice) };
     let Some(e) = e else {
         if n >= 2 && name(0) == 4 && (name(1) == 17 || name(1) == 18) {
-            // SAFETY: as above, n ints.
-            let full = unsafe { core::slice::from_raw_parts(namep, n as usize) };
-            return net_mib(full, a[2], a[3]);
+            return net_mib(oid_slice, a[2], a[3]);
         }
         if n == 3 && name(0) == 1 && name(1) == 49 {
             return kern_procargs2(name(2), a[2], a[3], a[4]);
@@ -747,9 +753,8 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         if n >= 2 && name(0) == 1 && name(1) == 14 {
             // KERN_PROC with no selection
             ilog!(kMissing, "sysctl kern.proc %d", -1);
-            if a[3] != 0 {
-                // SAFETY: as the C++.
-                unsafe { put_raw::<u64>(a[3], 0) };
+            if a[3] != 0 && !copy_out_val(a[3], &0u64) {
+                return Sys::fail(d::EFAULT_);
             }
             return Sys::ok(0);
         }
@@ -761,10 +766,12 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
 
 /// sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
-    let nmp = a[0] as usize as *const u8;
-    // SAFETY: as the C++: the guest's name of namelen bytes.
-    let nm_all: &[u8] = if a[1] == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, a[1] as usize) } };
-    let nm = trim_trailing_nul(nm_all);
+    let mut buf = [0u8; 256];
+    let nm = match copy_name(&mut buf, a[0], a[1], d::ENAMETOOLONG_) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let nmp = nm.as_ptr();
     if nm == kIfCountName {
         return net_mib(&kIfCountOid, a[2], a[3]);
     }
@@ -777,17 +784,17 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
     let Some(e) = by_name(nm) else {
         let mut dv = dyn_find(nm);
         if a[4] != 0 && a[1] < 96 {
-            // a write: remember it
+            let (bytes, len) = match dyn_input(a) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
             if dv.is_none() {
                 dv = dyn_add(nm);
             }
             if let Some(i) = dv {
                 let dv = &mut dyns()[i];
-                dv.len = (if a[5] < dv.val.len() as u64 { a[5] } else { dv.val.len() as u64 }) as u32;
-                // SAFETY: as the C++: the guest's new value.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(a[4] as usize as *const u8, dv.val.as_mut_ptr(), dv.len as usize)
-                };
+                dv.val = bytes;
+                dv.len = len;
                 dv.set = true;
             }
             ilog!(kMissing, "sysctlbyname %.*s set (kept)", a[1] as c_int, nmp);
@@ -808,6 +815,28 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sysctl_faults_do_not_publish_partial_values() {
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        assert_eq!(sysctl(&mut ctx, &[1, 2, 0, 0, 0, 0]), Sys::fail(d::EFAULT_));
+        assert_eq!(sysctl(&mut ctx, &[1, 13, 0, 0, 0, 0]), Sys::fail(d::EINVAL_));
+        assert_eq!(sysctlbyname(&mut ctx, &[1, 4, 0, 0, 0, 0]), Sys::fail(d::EFAULT_));
+        assert_eq!(sysctlbyname(&mut ctx, &[1, 257, 0, 0, 0, 0]), Sys::fail(d::ENAMETOOLONG_));
+        let page = vm::test_guest_page();
+        let name = b"test.fault";
+        unsafe {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), page as *mut u8, name.len());
+        }
+        let query = [page, name.len() as u64, 0, 0, 1, 1];
+        assert_eq!(sysctlbyname(&mut ctx, &query), Sys::fail(d::EFAULT_));
+        assert!(dyn_find(name).is_none());
+        let e = &kEntries[by_name(b"hw.machine").unwrap()];
+        assert_eq!(table_request(e, &[0, 0, page, 1, 0, 0]), Sys::fail(d::EFAULT_));
+        unsafe {
+            libc::munmap(page as *mut _, vm::kPage as usize);
+        }
+    }
 
     #[test]
     fn sysctl_reads_the_shared_commpage_epoch_and_session_id() {
@@ -831,18 +860,20 @@ mod tests {
             unsafe { crate::global::copy_cstr(&mut *crate::g_exe_path.get(), exe.to_bytes()) };
             let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
             let name = c"kern.bootargs";
-            let mut args = [0xffu8; 1024];
-            let mut size = args.len() - 1;
-            let query = [
-                name.as_ptr() as u64,
-                name.to_bytes().len() as u64,
-                args.as_mut_ptr() as u64,
-                (&raw mut size) as u64,
-                0,
-                0,
-            ];
-            assert_eq!(sysctlbyname(&mut ctx, &query), Sys::ok(0));
-            assert_eq!(&args[..size], expected.to_bytes_with_nul(), "{exe:?}");
+            let page = vm::test_guest_page();
+            unsafe {
+                core::ptr::copy_nonoverlapping(name.as_ptr().cast::<u8>(), page as *mut u8, name.to_bytes().len());
+                let size = (page + 64) as *mut usize;
+                size.write(1023);
+                let query = [page, name.to_bytes().len() as u64, page + 128, size as u64, 0, 0];
+                assert_eq!(sysctlbyname(&mut ctx, &query), Sys::ok(0));
+                assert_eq!(
+                    core::slice::from_raw_parts((page + 128) as *const u8, size.read()),
+                    expected.to_bytes_with_nul(),
+                    "{exe:?}"
+                );
+                libc::munmap(page as *mut _, vm::kPage as usize);
+            }
         };
 
         check(c"/usr/libexec/backboardd", c"");

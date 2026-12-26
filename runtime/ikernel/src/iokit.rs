@@ -9101,17 +9101,21 @@ mod tests {
         let name = b"kern.bootuuid";
         let read = |value: &mut [u8; 64], size: &mut usize| {
             let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
-            crate::bsd_sysctl::sysctlbyname(
-                &mut ctx,
-                &[
-                    name.as_ptr() as u64,
-                    name.len() as u64,
-                    value.as_mut_ptr() as u64,
-                    core::ptr::from_mut(size) as u64,
-                    0,
-                    0,
-                ],
-            )
+            let page = crate::vm::test_guest_page();
+            unsafe {
+                core::ptr::copy_nonoverlapping(name.as_ptr(), page as *mut u8, name.len());
+                let len = (page + 64) as *mut usize;
+                len.write(*size);
+                let result =
+                    crate::bsd_sysctl::sysctlbyname(&mut ctx, &[page, name.len() as u64, page + 128, len as u64, 0, 0]);
+                *size = len.read();
+                if result.err == 0 {
+                    assert!(*size <= value.len());
+                    core::ptr::copy_nonoverlapping((page + 128) as *const u8, value.as_mut_ptr(), *size);
+                }
+                libc::munmap(page as *mut _, crate::vm::kPage as usize);
+                result
+            }
         };
         let media = |class: &[u8], name: &[u8], id: Value| {
             let mut n = Node { cls: class.to_vec(), name: name.to_vec(), ..Node::default() };
