@@ -753,8 +753,12 @@ fn resolve_impl(
     0
 }
 
+fn webkit_cache_dir(name: &[u8]) -> Option<usize> {
+    find(name, b"/NetworkCache/").or_else(|| find(name, b"/WebKitCache/"))
+}
+
 fn network_cache_link(src: &[u8], dst: &[u8]) -> bool {
-    let Some(cache) = find(src, b"/NetworkCache/") else { return false };
+    let Some(cache) = webkit_cache_dir(src) else { return false };
     let Some(blobs) = find(&src[cache..], b"/Blobs/").map(|b| cache + b) else { return false };
     // strncmp(src, dst, blobs - src): dst has src's first `blobs` bytes.
     if dst.len() < blobs || src[..blobs] != dst[..blobs] {
@@ -762,6 +766,17 @@ fn network_cache_link(src: &[u8], dst: &[u8]) -> bool {
     }
     let record = &dst[blobs..];
     record.starts_with(b"/Records/") && record.ends_with(b"-blob")
+}
+
+// Only a hash directly under Blobs or a record in this exact cache
+// contributes to the backing file's link count.
+fn same_cache_blob_alias(name: &[u8], body: &[u8]) -> bool {
+    let Some(backing) = find(body, b"/Blobs/.idroid/") else { return false };
+    let Some(tail) = name.strip_prefix(&body[..backing]) else { return false };
+    if let Some(hash) = tail.strip_prefix(b"/Blobs/") {
+        return !hash.is_empty() && !hash.contains(&b'/');
+    }
+    tail.starts_with(b"/Records/") && tail.ends_with(b"-blob")
 }
 
 fn c(s: &[u8]) -> CString {
@@ -845,7 +860,9 @@ pub fn link_fallback(src: &CStr, dst: &CStr, error: c_int) -> c_int {
     if error != libc::EACCES && error != libc::EPERM {
         return error;
     }
-    if !src.to_bytes().starts_with(root_bytes()) || !network_cache_link(src.to_bytes(), dst.to_bytes()) {
+    let Some(src_guest) = src.to_bytes().strip_prefix(root_bytes()) else { return error };
+    let Some(dst_guest) = dst.to_bytes().strip_prefix(root_bytes()) else { return error };
+    if !src_guest.starts_with(b"/") || !network_cache_link(src_guest, dst_guest) {
         return error;
     }
     // SAFETY: plain system calls on NUL-terminated paths.
@@ -869,9 +886,10 @@ pub fn unlink_file(name: &CStr) -> c_int {
     let nb = name.to_bytes();
     let rl = root_len();
     // SAFETY (each block below): plain system calls on NUL-terminated paths.
-    if find(nb, b"/NetworkCache/").is_none()
-        || !nb.starts_with(root_bytes())
-        || (find(nb, b"/Blobs/").is_none() && !nb.ends_with(b"-blob"))
+    if !nb.starts_with(root_bytes())
+        || nb.get(rl) != Some(&b'/')
+        || webkit_cache_dir(&nb[rl..]).is_none()
+        || (find(&nb[rl..], b"/Blobs/").is_none() && !nb.ends_with(b"-blob"))
     {
         return unsafe { libc::unlink(name.as_ptr()) };
     }
@@ -881,10 +899,8 @@ pub fn unlink_file(name: &CStr) -> c_int {
         return unsafe { libc::unlink(name.as_ptr()) };
     }
     let bb = cbuf(&body).to_bytes();
-    let backing = find(bb, b"/Blobs/.idroid/");
-    match backing {
-        Some(b) if nb.len() >= b && bb[..b] == nb[..b] => {}
-        _ => return unsafe { libc::unlink(name.as_ptr()) },
+    if !same_cache_blob_alias(nb, bb) {
+        return unsafe { libc::unlink(name.as_ptr()) };
     }
     unsafe {
         let fd =
@@ -2144,6 +2160,22 @@ mod tests {
         let copy = name(c"/private/var/mobile/extended/copy");
         assert_eq!(syscall(B_clonefileat, &[cwd, made, cwd, copy, 0]), Sys::ok(0));
         assert_eq!((mode("copy"), mode("copy/tool")), (0o755, 0o755));
+    }
+
+    #[test]
+    fn webkit_blob_alias_requires_the_same_cache_directory() {
+        let body = b"/NetworkCache/v/Blobs/.idroid/17";
+        assert!(same_cache_blob_alias(b"/NetworkCache/v/Blobs/hash", body));
+        assert!(same_cache_blob_alias(b"/NetworkCache/v/Records/x/y-blob", body));
+        for other in [
+            b"/NetworkCache/v2/Records/x-blob".as_slice(),
+            b"/NetworkCache/v/Blobs/.idroid/17",
+            b"/NetworkCache/v/Other/x-blob",
+            b"/NetworkCache/v/Records/x",
+        ] {
+            assert!(!same_cache_blob_alias(other, body));
+        }
+        assert!(network_cache_link(b"/WebKitCache/v/Blobs/hash", b"/WebKitCache/v/Records/x-blob"));
     }
 
     #[test]
