@@ -34,6 +34,11 @@ pub const DEFAULT_BOOTSTRAP_URL: &str = "https://apt.procurs.us/bootstraps/1900/
 /// Default upstream Sileo rootless Debian package.
 pub const DEFAULT_SILEO_URL: &str =
     "https://github.com/Sileo/Sileo/releases/download/2.5.1/org.coolstar.sileo_2.5.1_iphoneos-arm64.deb";
+/// ElleKit (palera1n's rootless `iphoneos-arm64` build). It provides `mobilesubstrate`, which most tweaks depend on.
+/// Pinned by SHA-256 because the release page has no signature.
+pub const DEFAULT_ELLEKIT_URL: &str =
+    "https://github.com/palera1n/ellekit/releases/download/palera1n/ellekit_7e3f92f_iphoneos-arm64.deb";
+pub const DEFAULT_ELLEKIT_SHA256: &str = "d0cc8567a47ffa0d34b91823c03c9c59c91aaf01956417ad267e62bb5298e2bb";
 /// Default iOS version advertised by virtual dpkg packages for `ikernel` firmware.
 pub const DEFAULT_IOS_VERSION: &str = "27.2.1";
 /// Required rootless architecture for iOS arm64.
@@ -280,6 +285,9 @@ pub struct BuildOptions {
     pub sileo_url: String,
     pub sileo_sha256: Option<String>,
     pub sileo_local: Option<PathBuf>,
+    pub ellekit_url: String,
+    pub ellekit_sha256: Option<String>,
+    pub ellekit_local: Option<PathBuf>,
     pub ios_version: String,
     pub out_dir: Option<PathBuf>,
     pub force_download: bool,
@@ -296,6 +304,9 @@ impl Default for BuildOptions {
             sileo_url: DEFAULT_SILEO_URL.to_owned(),
             sileo_sha256: None,
             sileo_local: None,
+            ellekit_url: DEFAULT_ELLEKIT_URL.to_owned(),
+            ellekit_sha256: Some(DEFAULT_ELLEKIT_SHA256.to_owned()),
+            ellekit_local: None,
             ios_version: DEFAULT_IOS_VERSION.to_owned(),
             out_dir: None,
             force_download: false,
@@ -1111,7 +1122,8 @@ fn write_script_if_changed(path: &Path, content: &[u8]) -> Result<(), String> {
 }
 
 /// Idempotently adds virtual system packages (`firmware`, `cy+os.ios`, `cy+cpu.arm64`,
-/// `org.swift.libswift`, `libkrw0-plugin`) and holds/epoch-pins `launchctl` in `Library/dpkg/status`.
+/// `org.swift.libswift`, `libkrw0-plugin`, `cy+model.iphone`, `gsc.telephony`) and holds/epoch-pins `launchctl` in
+/// `Library/dpkg/status`.
 pub fn ensure_virtual_dpkg_packages(status_file: &Path, ios_version: &str) -> Result<(), String> {
     let original = fs::read_to_string(status_file).map_err(|e| format!("read {}: {e}", status_file.display()))?;
 
@@ -1134,12 +1146,14 @@ pub fn ensure_virtual_dpkg_packages(status_file: &Path, ios_version: &str) -> Re
         }
     }
 
-    let virtual_pkgs: [(&str, &str, &str); 5] = [
+    let virtual_pkgs: [(&str, &str, &str); 7] = [
         ("firmware", ios_version, "Virtual iOS firmware version package"),
         ("cy+os.ios", ios_version, "Virtual iOS operating system package"),
         ("cy+cpu.arm64", "0", "Virtual arm64 CPU architecture package"),
         ("org.swift.libswift", "5.0", "Virtual Swift runtime package"),
         ("libkrw0-plugin", "1.0", "Virtual libkrw plugin placeholder"),
+        ("cy+model.iphone", "0", "Virtual iPhone model package"),
+        ("gsc.telephony", "0", "Virtual telephony capability package"),
     ];
 
     for (pkg, ver, desc) in virtual_pkgs {
@@ -1161,11 +1175,37 @@ pub fn ensure_virtual_dpkg_packages(status_file: &Path, ios_version: &str) -> Re
     Ok(())
 }
 
+/// Unpacks a `.deb` with `ar x`: `data.tar.*` into `stage_dir`, `control.tar.*` into the returned workspace's `control`.
+/// The workspace lives outside both extraction roots, so no archive entry can replace the control tar or its parent.
+fn unpack_deb(deb: &Path, cache_dir: &Path, stage_dir: &Path, name: &str) -> Result<DebWorkspace, String> {
+    let workspace = DebWorkspace::new(cache_dir).map_err(|e| format!("create {name} workspace: {e}"))?;
+    let ctrl_dir = workspace.0.join("control");
+    fs::create_dir(&ctrl_dir).map_err(|e| format!("mkdir {}: {e}", ctrl_dir.display()))?;
+    let abs = fs::canonicalize(deb).map_err(|e| format!("canonicalize {}: {e}", deb.display()))?;
+    let ar_status = Command::new("ar")
+        .arg("x")
+        .arg(&abs)
+        .current_dir(&workspace.0)
+        .status()
+        .map_err(|e| format!("failed to run 'ar': {e}"))?;
+    if !ar_status.success() {
+        return Err(format!("ar x {} failed with {ar_status}", abs.display()));
+    }
+    for (member, dest) in [("data", stage_dir), ("control", ctrl_dir.as_path())] {
+        let tar = find_deb_member(&workspace.0, &format!("{member}.tar."))?;
+        let progress = job::Progress::new(&format!("extract {name} {member}.tar"), "entries", 0);
+        extract_auto_tar(&tar, dest, false, Some(&progress))?;
+        progress.finish();
+    }
+    Ok(workspace)
+}
+
 /// Downloads and assembles the Procursus rootless bootstrap + Sileo into `out/ikernel-cache/jailbreak/jb.tar.gz`
 /// (with `manifest.txt` and `manifest.json`), using pure-Rust safe tar extraction and SHA-256 verification.
 pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<BootstrapManifest, String> {
     validate_https_url("bootstrap_url", &opts.bootstrap_url)?;
     validate_https_url("sileo_url", &opts.sileo_url)?;
+    validate_https_url("ellekit_url", &opts.ellekit_url)?;
 
     let cache_dir = opts.out_dir.clone().unwrap_or_else(|| repo_root.join(CACHE_REL_DIR));
     fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir {}: {e}", cache_dir.display()))?;
@@ -1190,6 +1230,16 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
             dst
         }
     };
+    let ellekit_path = match &opts.ellekit_local {
+        Some(p) => p.clone(),
+        None => {
+            let dst = cache_dir.join("ellekit_iphoneos-arm64.deb");
+            if opts.force_download || !dst.is_file() {
+                download_file(&opts.ellekit_url, &dst)?;
+            }
+            dst
+        }
+    };
 
     let bootstrap_sha256 = sha256_file_hex(&bootstrap_path)?;
     if let Some(want) = &opts.bootstrap_sha256 {
@@ -1201,6 +1251,12 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     if let Some(want) = &opts.sileo_sha256 {
         if !sileo_sha256.eq_ignore_ascii_case(want) {
             return Err(format!("sileo sha256 mismatch: got {sileo_sha256}, expected {want}"));
+        }
+    }
+    let ellekit_sha256 = sha256_file_hex(&ellekit_path)?;
+    if let Some(want) = &opts.ellekit_sha256 {
+        if !ellekit_sha256.eq_ignore_ascii_case(want) {
+            return Err(format!("ellekit sha256 mismatch: got {ellekit_sha256}, expected {want}"));
         }
     }
 
@@ -1216,31 +1272,9 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
         extract_compressed_tar(&bootstrap_path, "zstd", &["-dc"], &stage_dir, false, Some(&bootstrap_progress))?;
     bootstrap_progress.finish();
 
-    // 2. Unpack Sileo `.deb` via `ar x`, then pipe `data.tar.*` and `control.tar.*` into safe tar extractor.
-    // The ar workspace must live outside both archive extraction roots:
-    // neither bootstrap nor Sileo data entries can replace the control tar or its parent.
-    let deb_workspace = DebWorkspace::new(&cache_dir).map_err(|e| format!("create Sileo workspace: {e}"))?;
-    let deb_tmp = &deb_workspace.0;
-    let ctrl_dir = deb_tmp.join("control");
-    fs::create_dir(&ctrl_dir).map_err(|e| format!("mkdir {}: {e}", ctrl_dir.display()))?;
-    let abs_sileo = fs::canonicalize(&sileo_path).map_err(|e| format!("canonicalize {}: {e}", sileo_path.display()))?;
-    let ar_status = Command::new("ar")
-        .arg("x")
-        .arg(&abs_sileo)
-        .current_dir(deb_tmp)
-        .status()
-        .map_err(|e| format!("failed to run 'ar': {e}"))?;
-    if !ar_status.success() {
-        return Err(format!("ar x {} failed with {ar_status}", abs_sileo.display()));
-    }
-    let data_tar = find_deb_member(deb_tmp, "data.tar.")?;
-    let ctrl_tar = find_deb_member(deb_tmp, "control.tar.")?;
-    let data_progress = job::Progress::new("extract Sileo data.tar", "entries", 0);
-    let _data_report = extract_auto_tar(&data_tar, &stage_dir, false, Some(&data_progress))?;
-    data_progress.finish();
-    let ctrl_progress = job::Progress::new("extract Sileo control.tar", "entries", 0);
-    let _ctrl_report = extract_auto_tar(&ctrl_tar, &ctrl_dir, false, Some(&ctrl_progress))?;
-    ctrl_progress.finish();
+    // 2. Unpack the Sileo and ElleKit `.deb`s.
+    let sileo_deb = unpack_deb(&sileo_path, &cache_dir, &stage_dir, "Sileo")?;
+    let ellekit_deb = unpack_deb(&ellekit_path, &cache_dir, &stage_dir, "ElleKit")?;
 
     // Normalize prefix: accept either stage/var/jb or stage/private/var/jb.
     let priv_jb = stage_dir.join("private/var/jb");
@@ -1254,14 +1288,20 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     if !jb.join("Applications/Sileo.app").is_dir() {
         return Err("Sileo.app missing under var/jb/Applications after unpack".to_owned());
     }
+    if !jb.join("usr/lib/libellekit.dylib").is_file() {
+        return Err("libellekit.dylib missing under var/jb/usr/lib after unpack".to_owned());
+    }
 
-    // 3. Record org.coolstar.sileo in dpkg status if absent, then ensure runtime layout + virtual pkgs.
-    let ctrl_file = ctrl_dir.join("control");
+    // 3. Record both packages in dpkg status if absent, then ensure runtime layout + virtual pkgs.
     let status_file = jb.join("Library/dpkg/status");
-    ensure_no_symlink_ancestors(&ctrl_dir, "control", true).map_err(|e| e.to_string())?;
     ensure_no_symlink_ancestors(&jb, "Library/dpkg/status", true).map_err(|e| e.to_string())?;
-    if ctrl_file.is_file() && status_file.is_file() {
-        register_control(&status_file, &ctrl_file)?;
+    for deb in [&sileo_deb, &ellekit_deb] {
+        let ctrl_dir = deb.0.join("control");
+        ensure_no_symlink_ancestors(&ctrl_dir, "control", true).map_err(|e| e.to_string())?;
+        let ctrl_file = ctrl_dir.join("control");
+        if ctrl_file.is_file() && status_file.is_file() {
+            register_control(&status_file, &ctrl_file)?;
+        }
     }
     ensure_sileo_runtime_layout(&jb, &opts.ios_version)?;
     if let Some(binary) = &opts.oneios_ipa {
@@ -1269,8 +1309,7 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
         fs::copy(binary, &dest).map_err(|e| format!("copy {} to {}: {e}", binary.display(), dest.display()))?;
         set_safe_mode(&dest, 0o755, false);
     }
-    let _ = fs::remove_dir_all(&deb_tmp);
-    drop(deb_workspace);
+    drop((sileo_deb, ellekit_deb));
 
     // 4. Pack var/jb into jb.tar.gz using POSIX ustar tar + deterministic gzip (-n).
     let pack_progress = job::Progress::new("pack jb.tar.gz", "archives", 1);
@@ -1378,7 +1417,7 @@ impl DebWorkspace {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         for _ in 0..128 {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!(".oneios-sileo-{}-{seq}", std::process::id()));
+            let path = parent.join(format!(".oneios-deb-{}-{seq}", std::process::id()));
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1391,7 +1430,7 @@ impl DebWorkspace {
                 Err(error) => return Err(error),
             }
         }
-        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no unused Sileo workspace"))
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no unused deb workspace"))
     }
 }
 
@@ -1918,7 +1957,15 @@ mod tests {
 
         let status = fs::read_to_string(dir.0.join("Library/dpkg/status")).unwrap();
         assert!(status.contains("Package: launchctl\nStatus: hold ok installed\nVersion: 99:1.2.0-oneios\n"));
-        for pkg in ["firmware", "cy+os.ios", "cy+cpu.arm64", "org.swift.libswift", "libkrw0-plugin"] {
+        for pkg in [
+            "firmware",
+            "cy+os.ios",
+            "cy+cpu.arm64",
+            "org.swift.libswift",
+            "libkrw0-plugin",
+            "cy+model.iphone",
+            "gsc.telephony",
+        ] {
             assert_eq!(status.matches(&format!("Package: {pkg}\n")).count(), 1, "virtual pkg {pkg} once");
         }
 

@@ -40,7 +40,8 @@ OneiOS does not commit Procursus, Sileo, ElleKit, or Apple binaries to git. Once
 CLI downloads and verifies artifacts on demand into `out/ikernel-cache/jailbreak/`:
 
 ```sh
-# Download Procursus iphoneos-arm64 bootstrap + Sileo 2.5.1, build/sign the
+# Download Procursus iphoneos-arm64 bootstrap + Sileo 2.5.1 + ElleKit (SHA-256 pinned; it provides
+# mobilesubstrate, which most tweaks depend on, and stays off until ikernel-tweaks=1), build/sign the
 # LaunchServices helper, and assemble jb.tar.gz with virtual dpkg packages:
 oneios-tool build ikernel jailbreak
 
