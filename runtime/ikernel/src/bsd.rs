@@ -580,10 +580,23 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
     }
 }
 
-unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64, pre_st: Option<&libc::stat>) -> Sys {
-    if !vm::range_in_guest(out, size_of::<d::stat64_>() as u64) {
+fn guest_stat_result(addr: u64, fill: impl FnOnce(&mut d::stat64_) -> Sys) -> Sys {
+    if !vm::range_in_guest(addr, size_of::<d::stat64_>() as u64) {
         return Sys::fail(d::EFAULT_);
     }
+    let mut output = d::stat64_::default();
+    let result = fill(&mut output);
+    if result.err == 0 && !bsd_sysctl::copy_out(addr, ptr::from_ref(&output).cast(), size_of_val(&output)) {
+        return Sys::fail(d::EFAULT_);
+    }
+    result
+}
+
+unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64, pre_st: Option<&libc::stat>) -> Sys {
+    guest_stat_result(out, |st| unsafe { stat_into(host_path, follow, st, pre_st) })
+}
+
+unsafe fn stat_into(host_path: &CStr, follow: bool, out: &mut d::stat64_, pre_st: Option<&libc::stat>) -> Sys {
     unsafe {
         let mut st = zeroed::<libc::stat>();
         let r = if let Some(pre) = pre_st {
@@ -600,17 +613,16 @@ unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64, pre_st: Option<&libc
         let mut rdev = 0;
         if err == ENOENT && disk_node(host_path, &mut raw, &mut rdev, None) {
             disk_stat(&mut st, raw, rdev);
-            let out = &mut *gp::<d::stat64_>(out);
             d::stat_from_linux(&st, out);
             out.rdev = rdev as i32;
             return Sys::ok(0);
         }
         if err == ENOENT && crate::bt::is_available() && crate::bt::stat_device(host_path, &mut st) {
-            d::stat_from_linux(&st, &mut *gp(out));
+            d::stat_from_linux(&st, out);
             return Sys::ok(0);
         }
         if err == ENOENT && crate::gnss::is_available() && crate::gnss::stat_device(host_path, &mut st) {
-            d::stat_from_linux(&st, &mut *gp(out));
+            d::stat_from_linux(&st, out);
             return Sys::ok(0);
         }
         if r != 0
@@ -618,7 +630,7 @@ unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64, pre_st: Option<&libc
             && crate::baseband::is_available()
             && crate::baseband::stat_device(host_path, &mut st)
         {
-            d::stat_from_linux(&st, &mut *gp(out));
+            d::stat_from_linux(&st, out);
             return Sys::ok(0);
         }
         if err == ENOENT && host_path == crate::torch::kDevice {
@@ -627,13 +639,12 @@ unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64, pre_st: Option<&libc
             st.st_ino = 0x3fe;
             st.st_rdev = 0x0f01;
             st.st_blksize = 4096;
-            d::stat_from_linux(&st, &mut *gp(out));
+            d::stat_from_linux(&st, out);
             return Sys::ok(0);
         }
         if r != 0 {
             return Sys::fail(d::err(err));
         }
-        let out = &mut *gp::<d::stat64_>(out);
         d::apply_guest_mode(&mut st, Some(host_path), -1, follow, true, true);
         d::stat_from_linux(&st, out);
         out.flags = d::get_guest_flags(Some(host_path), -1, follow);
@@ -995,24 +1006,21 @@ unsafe fn do_getdirentries64(a: &[u64]) -> Sys {
     }
     let mut base = 0i64;
     let mut err = 0;
-    let mut empty = [];
-    let out =
-        if a[2] == 0 { &mut empty[..] } else { unsafe { core::slice::from_raw_parts_mut(gp(a[1]), a[2] as usize) } };
-    let n = crate::bsd_fd::getdirentries64(a[0] as c_int, out, (a[3] != 0).then_some(&mut base), &mut err);
+    let mut bytes = vec![0u8; a[2].min(16384) as usize];
+    let n = crate::bsd_fd::getdirentries64(a[0] as c_int, &mut bytes, (a[3] != 0).then_some(&mut base), &mut err);
     if n < 0 {
         return Sys::fail(err);
     }
-    if a[3] != 0 {
-        unsafe { ptr::write_unaligned(gp(a[3]), base) };
+    if (n > 0 && !bsd_sysctl::copy_out(a[1], bytes.as_ptr().cast(), n as usize))
+        || (a[3] != 0 && !bsd_sysctl::copy_out(a[3], ptr::from_ref(&base).cast(), 8))
+    {
+        return Sys::fail(d::EFAULT_);
     }
     Sys::ok(n as u64)
 }
 
 unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
-    if !vm::range_in_guest(out, size_of::<d::stat64_>() as u64) {
-        return Sys::fail(d::EFAULT_);
-    }
-    unsafe {
+    guest_stat_result(out, |out| unsafe {
         let mut st = zeroed::<libc::stat>();
         if fstat(fd, &mut st) != 0 {
             return Sys::fail(d::err(errno()));
@@ -1026,7 +1034,6 @@ unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
         } else {
             None
         };
-        let out = &mut *gp::<d::stat64_>(out);
         let mut rdev = 0;
         if file_type == S_IFREG && hp.is_some_and(|hp| host_path_is_disk(hp, Some(&mut rdev))) {
             disk_stat(&mut st, true, rdev);
@@ -1044,7 +1051,7 @@ unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
             }
         }
         Sys::ok(0)
-    }
+    })
 }
 
 #[repr(C)]
@@ -3968,6 +3975,20 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn stat_and_direntry_unmapped_outputs_fail_without_a_host_fault() {
+        use std::os::fd::AsRawFd;
+        let dir = std::fs::File::open(".").unwrap();
+        let fd = dir.as_raw_fd() as u64;
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let page = vm::test_guest_page();
+        assert_eq!(bsd(&mut ctx, B_fstat64, &[fd, page + 1]), Sys::ok(0));
+        // SAFETY: unmap this test's dedicated output page.
+        assert_eq!(unsafe { munmap(gp(page), vm::kPage as usize) }, 0);
+        assert_eq!(bsd(&mut ctx, B_fstat64, &[fd, page]), Sys::fail(d::EFAULT_));
+        assert_eq!(bsd(&mut ctx, B_getdirentries64, &[fd, page, 256, 0]), Sys::fail(d::EFAULT_));
+    }
 
     #[test]
     fn stat_and_direntry_reject_outputs_outside_the_guest() {
