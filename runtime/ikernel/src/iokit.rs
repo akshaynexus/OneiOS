@@ -1008,7 +1008,7 @@ impl<'a> XmlParser<'a> {
 
     fn parse(&mut self, v: &mut Value) -> bool {
         self.skip();
-        self.value(v)
+        self.value(v, 0)
     }
 
     fn skip(&mut self) {
@@ -1061,6 +1061,11 @@ impl<'a> XmlParser<'a> {
                     i += 4;
                     continue;
                 }
+                if t[i..].starts_with(b"&quot;") || t[i..].starts_with(b"&apos;") {
+                    r.push(if t[i + 1] == b'q' { b'"' } else { b'\'' });
+                    i += 6;
+                    continue;
+                }
                 if t[i..].starts_with(b"&amp;") {
                     r.push(b'&');
                     i += 5;
@@ -1073,13 +1078,24 @@ impl<'a> XmlParser<'a> {
         r
     }
 
-    fn value(&mut self, v: &mut Value) -> bool {
+    fn closing(&mut self, expected: &[u8]) -> bool {
+        let (mut close, mut empty) = (false, false);
+        let mut name = Vec::new();
+        self.tag(&mut name, &mut close, &mut empty) && close && !empty && name == expected
+    }
+    fn value(&mut self, v: &mut Value, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
         let mut name = Vec::new();
         let (mut close, mut empty) = (false, false);
         if !self.tag(&mut name, &mut close, &mut empty) || close {
             return false;
         }
         if name == b"true" || name == b"false" {
+            if !empty && !self.closing(&name) {
+                return false;
+            }
             v.t = T::kBool;
             v.b = name == b"true";
             return true;
@@ -1103,23 +1119,25 @@ impl<'a> XmlParser<'a> {
                     return false;
                 }
                 if c2 {
-                    return true;
+                    return n2 == name && !e2;
                 }
                 if v.t == T::kDict {
-                    if n2 != b"key" {
+                    if n2 != b"key" || e2 {
                         return false;
                     }
                     let k = self.text();
-                    self.tag(&mut n2, &mut c2, &mut e2);
+                    if !self.closing(b"key") {
+                        return false;
+                    }
                     let mut val = Value::default();
-                    if !self.value(&mut val) {
+                    if !self.value(&mut val, depth + 1) {
                         return false;
                     }
                     v.dict.push((k, val));
                 } else {
                     self.p_ = save;
                     let mut val = Value::default();
-                    if !self.value(&mut val) {
+                    if !self.value(&mut val, depth + 1) {
                         return false;
                     }
                     v.arr.push(val);
@@ -1127,10 +1145,8 @@ impl<'a> XmlParser<'a> {
             }
         }
         let t = if empty { Vec::new() } else { self.text() };
-        if !empty {
-            let mut n2 = Vec::new();
-            let (mut c2, mut e2) = (false, false);
-            self.tag(&mut n2, &mut c2, &mut e2);
+        if !empty && !self.closing(&name) {
+            return false;
         }
         if name == b"string" {
             v.t = T::kString;
@@ -1139,7 +1155,8 @@ impl<'a> XmlParser<'a> {
         }
         if name == b"integer" {
             v.t = T::kNumber;
-            v.num = strtoull0(&t);
+            let Some(num) = xml_integer(&t) else { return false };
+            v.num = num;
             return true;
         }
         if name == b"data" {
@@ -1166,12 +1183,17 @@ impl<'a> XmlParser<'a> {
     }
 }
 
-/// strtoull(s, nullptr, 0) on bytes.
-fn strtoull0(t: &[u8]) -> u64 {
-    let mut s = t.to_vec();
-    s.push(0);
-    // SAFETY: a NUL-terminated buffer.
-    unsafe { libc::strtoull(s.as_ptr().cast(), core::ptr::null_mut(), 0) as u64 }
+fn xml_integer(t: &[u8]) -> Option<u64> {
+    let s = std::ffi::CString::new(t).ok()?;
+    let mut end = core::ptr::null_mut();
+    crate::sys::set_errno(0);
+    // SAFETY: s is terminated and strtoull returns an end pointer within it.
+    let n = unsafe { libc::strtoull(s.as_ptr(), &mut end, 0) };
+    if crate::sys::errno() == libc::ERANGE || end.cast_const() == s.as_ptr() {
+        return None;
+    }
+    let tail = &t[end as usize - s.as_ptr() as usize..];
+    tail.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')).then_some(n as u64)
 }
 
 // ---- registry ---------------------------------------------------------------------------------
@@ -9857,6 +9879,33 @@ mod tests {
     fn equal_string_and_nul_padded_data() {
         assert!(equal(&vstr(b"D27AP"), &vbytes(b"D27AP\0\0")));
         assert!(!equal(&vstr(b"D27AP"), &vbytes(b"D28AP\0")));
+    }
+
+    #[test]
+    fn xml_requires_matching_closures_and_complete_numbers() {
+        let parse = |s: &str| {
+            let mut v = Value::default();
+            XmlParser::new(s.as_bytes()).parse(&mut v).then_some(v)
+        };
+        for bad in [
+            "<true></false>",
+            "<array></dict>",
+            "<dict><key/> <true/></dict>",
+            "<dict><key>foo</x><true/></dict>",
+            "<string>open",
+            "<integer> </integer>",
+            "<integer>18446744073709551616</integer>",
+            "<integer>09</integer>",
+            "<integer>5x</integer>",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+        assert_eq!(parse("<integer> 0x20 </integer>").unwrap().num, 32);
+        assert_eq!(parse("<string>&quot;&apos;</string>").unwrap().s, b"\"'");
+        for depth in [64, 65] {
+            let s = format!("{}<true></true>{}", "<array>".repeat(depth), "</array>".repeat(depth));
+            assert_eq!(parse(&s).is_some(), depth == 64);
+        }
     }
 
     #[test]
