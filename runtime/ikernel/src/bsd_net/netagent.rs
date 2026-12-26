@@ -227,11 +227,12 @@ pub(crate) fn connect_control(fd: c_int, bytes: &[u8]) -> Sys {
     let (addr, len) = endpoint.address();
     let flags = unsafe { fcntl(fd, F_GETFD) };
     let status = unsafe { fcntl(fd, F_GETFL) };
-    // SAFETY: replace only the control descriptor and preserve its close-on-exec flag.
+    // Set the status before publishing the new socket. If setup fails the
+    // original placeholder and its kqueue registrations must remain intact.
     let rc = unsafe {
         let r = if flags < 0 || status < 0 { -1 } else { bind(sock, ptr::from_ref(&addr).cast(), len) };
-        if r == 0 && dup2(sock, fd) >= 0 && fcntl(fd, F_SETFL, status) >= 0 {
-            fcntl(fd, F_SETFD, flags)
+        if r == 0 && fcntl(sock, F_SETFL, status) >= 0 {
+            crate::sys::dup3(sock, fd, if flags & FD_CLOEXEC != 0 { O_CLOEXEC } else { 0 })
         } else {
             -1
         }
@@ -243,6 +244,8 @@ pub(crate) fn connect_control(fd: c_int, bytes: &[u8]) -> Sys {
     }
     st.sessions[index] = Session { endpoint, used: 1, multiple: 0 };
     set_inert_ctl(fd, true);
+    drop(_hold);
+    kevent::control_socket_ready(fd);
     Sys::ok(0)
 }
 

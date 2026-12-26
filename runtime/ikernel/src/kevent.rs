@@ -4900,6 +4900,15 @@ pub(crate) mod tests {
 
     #[test]
     fn connecting_control_retargets_read_filters_to_packet_socket() {
+        check_control_read_filters(libc::SOCK_SEQPACKET);
+    }
+
+    #[test]
+    fn connecting_control_retargets_read_filters_to_netagent_datagram_socket() {
+        check_control_read_filters(libc::SOCK_DGRAM);
+    }
+
+    fn check_control_read_filters(kind: c_int) {
         test_ensure_epoll();
         for flags in [EV_ADD, EV_ADD | EV_CLEAR] {
             unsafe {
@@ -4911,7 +4920,7 @@ pub(crate) mod tests {
                 let mut events = [Kev::ZERO];
                 assert_eq!(kevent_call(q, &[read], &mut events, 0), Sys::ok(0));
                 let mut pair = [-1; 2];
-                assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()), 0);
+                assert_eq!(libc::socketpair(libc::AF_UNIX, kind, 0, pair.as_mut_ptr()), 0);
                 assert_eq!(crate::sys::dup3(pair[0], fd, libc::O_CLOEXEC), fd);
                 libc::close(pair[0]);
                 let packet = [0u8, 0, 0, 2, 0x45];

@@ -426,6 +426,8 @@ The guest utun control socket is backed by a nonpersistent Linux TUN and a
 packet-framing proxy. The tunnel uses libc's target-specific `TUNSETIFF` request
 type on both the Linux test host and Android. Connecting the control socket preserves nonblocking mode
 and directs existing kqueue read and write filters to the connected packet socket.
+The netagent control performs the same handoff for its datagram socket,
+including filters registered with `EV_CLEAR` before connect.
 Policy-selected sockets bind to that interface. Separate
 IPv4 and IPv6 routing tables and output-interface rules keep Android's default
 routes unchanged. Guest route socket updates also select the tunnel by longest
