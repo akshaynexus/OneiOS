@@ -1793,11 +1793,21 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
 /// clone_cache puts the firmware's cache files from src into dir, as clones where the file
 /// system has them (APFS), for prepare_cache to prepare.
 pub fn clone_cache(src: &Path, dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(errorf!("missing cache destination directory"));
+    }
     let all = glob_cache_files(src)?;
     if all.is_empty() {
         return Err(errorf!("no dyld_shared_cache_arm64e* in {}", src.display()));
     }
     mkdir_all(dir, 0o755)?;
+    // Different spelling, symlinks and bind mounts can all name the source.
+    // Compare the directories before unlinking even the first destination.
+    let from = stat(src)?;
+    let dest = stat(dir)?;
+    if (from.dev(), from.ino()) == (dest.dev(), dest.ino()) {
+        return Err(errorf!("cache -from requires a separate destination directory"));
+    }
     for p in all {
         let Some(base) = p.file_name() else {
             continue;
@@ -1807,7 +1817,11 @@ pub fn clone_cache(src: &Path, dir: &Path) -> Result<()> {
             continue;
         }
         let to = dir.join(base);
-        let _ = remove(&to);
+        if let Err(err) = fs::remove_file(&to) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(path_err("remove", &to)(err));
+            }
+        }
         if cfg!(target_os = "macos")
             && Command::new("cp").arg("-c").arg(&p).arg(&to).status().is_ok_and(|s| s.success())
         {
@@ -1859,6 +1873,30 @@ mod tests {
     use super::*;
     use crate::util::testutil::TempDir;
     use crate::util::write_file;
+
+    #[test]
+    fn clone_cache_never_unlinks_the_source_through_an_alias() {
+        let tmp = TempDir::new();
+        let source = tmp.join("cache[1]");
+        let alias = tmp.join("alias");
+        let dest = tmp.join("copy");
+        fs::create_dir(&source).unwrap();
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let name = "dyld_shared_cache_arm64e";
+        fs::write(source.join(name), b"original").unwrap();
+        for path in [&source, &alias, &source.join("."), Path::new("")] {
+            assert!(clone_cache(&source, path).is_err());
+            assert_eq!(fs::read(source.join(name)).unwrap(), b"original");
+        }
+        fs::create_dir_all(dest.join(name)).unwrap();
+        assert!(clone_cache(&source, &dest).is_err());
+        fs::remove_dir(dest.join(name)).unwrap();
+        fs::hard_link(source.join(name), dest.join(name)).unwrap();
+        clone_cache(&source, &dest).unwrap();
+        assert_eq!(fs::read(dest.join(name)).unwrap(), b"original");
+        fs::write(dest.join(name), b"patched").unwrap();
+        assert_eq!(fs::read(source.join(name)).unwrap(), b"original");
+    }
 
     #[test]
     fn slide_v5_stays_inside_its_mapping_and_slide_table() {
