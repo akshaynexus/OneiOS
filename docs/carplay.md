@@ -39,8 +39,12 @@ supplies it. The built-in panel keeps its own contacts, sender ID and edge gestu
 The [OEM receiver port](https://github.com/tiann/iDroid/commit/c1d26048) keeps the
 strict 109-byte two-finger layout. The native IOKit path also accepts packed
 absolute coordinates, Contact IDs, Tip Switch, In Range and split Contact Count
-reports with up to five contacts. A replacement ID lifts its predecessor first.
-The separate LAN compatibility decoder still takes two contacts.
+reports with up to five contacts. Touch fields must share one Report ID while
+unrelated vendor reports on other IDs stay allowed, and 32-bit HID logical
+ranges use widened 64-bit bounds and coordinate math
+([iDroid #5132](https://github.com/tiann/iDroid/commit/1a612fa1)). A replacement
+ID lifts its predecessor first. The separate LAN compatibility decoder still
+takes two contacts.
 
 A second external service, `CarPlayControls`, handles relative dials and wheels,
 consumer buttons, key arrays, hats and joystick axes. Multiple connections can

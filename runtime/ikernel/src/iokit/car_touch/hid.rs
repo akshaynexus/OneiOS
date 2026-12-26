@@ -54,18 +54,21 @@ impl Field {
         ((raw >> shift) & mask) as u32
     }
 
-    fn value(self, bytes: &[u8]) -> i32 {
+    fn value(self, bytes: &[u8]) -> i64 {
         let v = self.raw(bytes);
         if self.min < 0 {
-            signed(v, self.width)
+            i64::from(signed(v, self.width))
         } else {
-            v as i32
+            i64::from(v)
         }
     }
 
     fn coord(self, bytes: &[u8]) -> u16 {
-        let v = self.value(bytes).clamp(self.min, self.max) - self.min;
-        (i64::from(v) * 65535 / i64::from(self.max - self.min)) as u16
+        let min = i64::from(self.min);
+        let max = i64::from(self.max);
+        let v = self.value(bytes).clamp(min, max) - min;
+        let span = max - min;
+        (i128::from(v) * 65535 / i128::from(span)) as u16
     }
 }
 
@@ -106,6 +109,7 @@ impl Frame {
 
 #[derive(Default)]
 pub(super) struct Screen {
+    report_id: Option<u8>,
     fingers: Vec<Finger>,
     implicit_single: bool,
     count: Option<Field>,
@@ -120,12 +124,22 @@ pub(super) struct Screen {
 }
 
 impl Screen {
-    fn add(&mut self, slot: Option<usize>, usage: u32, f: Field) -> Option<()> {
+    fn bind_report_id(&mut self, id: u8) -> bool {
+        match self.report_id {
+            None => {
+                self.report_id = Some(id);
+                true
+            }
+            Some(existing) => existing == id,
+        }
+    }
+
+    fn add(&mut self, slot: Option<usize>, report_id: u8, usage: u32, f: Field) -> Option<()> {
         if usage == COUNT {
-            if f.width > 16 {
+            if f.width > 16 || !self.bind_report_id(report_id) {
                 return None;
             }
-            self.count = Some(f);
+            self.count.get_or_insert(f);
             return Some(());
         }
         if !matches!(usage, X | Y | TIP | 0x0d0033 | 0x090001 | 0x0d0032 | 0x0d0038 | 0x0d0051) {
@@ -144,15 +158,29 @@ impl Screen {
             }
         };
         let finger = self.fingers.get_mut(idx)?;
-        let dest = match usage {
-            X if (1..=32).contains(&f.width) && f.max > f.min => &mut finger.x,
-            Y if (1..=32).contains(&f.width) && f.max > f.min => &mut finger.y,
-            TIP | 0x0d0033 | 0x090001 if f.width <= 8 && f.max > f.min => &mut finger.tip,
-            0x0d0032 if f.width <= 8 => &mut finger.range,
-            0x0d0038 | 0x0d0051 if f.width <= 16 => &mut finger.id,
+        let already = match usage {
+            X if (1..=32).contains(&f.width) && f.max > f.min => finger.x.is_some(),
+            Y if (1..=32).contains(&f.width) && f.max > f.min => finger.y.is_some(),
+            TIP | 0x0d0033 | 0x090001 if f.width <= 8 && f.max > f.min => finger.tip.is_some(),
+            0x0d0032 if f.width <= 8 => finger.range.is_some(),
+            0x0d0038 | 0x0d0051 if f.width <= 16 => finger.id.is_some(),
             _ => return None,
         };
-        dest.get_or_insert(f);
+        if !already {
+            if !self.bind_report_id(report_id) {
+                return None;
+            }
+            let finger = self.fingers.get_mut(idx)?;
+            let dest = match usage {
+                X => &mut finger.x,
+                Y => &mut finger.y,
+                TIP | 0x0d0033 | 0x090001 => &mut finger.tip,
+                0x0d0032 => &mut finger.range,
+                0x0d0038 | 0x0d0051 => &mut finger.id,
+                _ => return None,
+            };
+            *dest = Some(f);
+        }
         Some(())
     }
 
@@ -379,12 +407,12 @@ enum Selectors {
 }
 
 impl Selectors {
-    fn map(&self, index: usize) -> Option<u32> {
+    fn map(&self, index: u64) -> Option<u32> {
         let usage = match self {
             Self::None => return None,
-            Self::List(list) => *list.get(index)?,
+            Self::List(list) => *list.get(usize::try_from(index).ok()?)?,
             Self::Range { page, min, max } => {
-                if index > usize::from(*max - *min) {
+                if index > u64::from(*max - *min) {
                     return None;
                 }
                 (*page << 16) | u32::from(*min + index as u16)
@@ -424,15 +452,19 @@ impl Button {
             let value = if self.usage == 0x010038 { &mut out.wheel } else { &mut out.dial };
             *value = value.saturating_add(delta).clamp(-4095, 4095);
         } else if !matches!(self.selectors, Selectors::None) {
-            if (f.min..=f.max).contains(&v) {
-                let index = (v - f.min) as usize;
+            let min = i64::from(f.min);
+            let max = i64::from(f.max);
+            if (min..=max).contains(&v) {
+                let index = (v - min) as u64;
                 if let Some(usage) = self.selectors.map(index) {
                     out.keys.add(usage)?;
                 }
             }
         } else if self.usage == 0x010039 {
-            let dir = v - f.min;
-            let mask: u8 = match f.max - f.min {
+            let raw = i64::from(f.raw(data));
+            let span = i64::from(f.max) - i64::from(f.min);
+            let dir = raw - i64::from(f.min);
+            let mask: u8 = match span {
                 3 if (0..4).contains(&dir) => [1, 4, 2, 8][dir as usize],
                 7 if (0..8).contains(&dir) => [1, 5, 4, 6, 2, 10, 8, 9][dir as usize],
                 _ => 0,
@@ -443,13 +475,15 @@ impl Button {
                 }
             }
         } else if matches!(self.usage, X | Y) {
+            let min = i64::from(f.min);
+            let max = i64::from(f.max);
+            let span = max - min;
             let (low, high) = if f.min < 0 && f.max > 0 {
-                let neg_mag = -f.min;
-                let pos_mag = f.max;
+                let neg_mag = -min;
+                let pos_mag = max;
                 (if neg_mag >= 16 { -(neg_mag / 8) } else { -1 }, if pos_mag >= 16 { pos_mag / 8 } else { 1 })
             } else {
-                let quarter = (f.max - f.min) / 4;
-                (f.min + quarter, f.max - quarter)
+                (min + span / 4, max - span / 4)
             };
             let (neg, pos) = if self.usage == X { (0x010093, 0x010092) } else { (0x010090, 0x010091) };
             if v <= low {
@@ -518,12 +552,13 @@ impl Report {
             self.buttons.push(Button { field, usage: 0, relative: false, selectors });
             return Some(());
         }
+        let span = i64::from(field.max) - i64::from(field.min);
         let valid = if matches!(usage, X | Y) {
             (2..=16).contains(&field.width)
                 && field.min < field.max
-                && ((field.min < 0 && field.max > 0) || (field.max - field.min) <= 255)
+                && ((field.min < 0 && field.max > 0) || span <= 255)
         } else if usage == 0x010039 {
-            (3..=8).contains(&field.width) && matches!(field.max - field.min, 3 | 7)
+            (3..=8).contains(&field.width) && matches!(span, 3 | 7)
         } else {
             field.width <= 8 && supported(usage)
         };
@@ -546,7 +581,7 @@ pub(super) enum Decoded {
 pub(super) struct Layout {
     uses_report_ids: bool,
     reports: Vec<Report>,
-    touch: Option<(u8, Screen)>,
+    touch: Option<Screen>,
 }
 
 impl Layout {
@@ -653,7 +688,7 @@ impl Layout {
                         if slot.is_some() || !matches!(val, 0 | 2) {
                             return None;
                         }
-                        let screen = &mut layout.touch.get_or_insert_with(|| (g.id, Screen::default())).1;
+                        let screen = layout.touch.get_or_insert_with(Screen::default);
                         if screen.implicit_single {
                             return None;
                         }
@@ -719,20 +754,20 @@ impl Layout {
                             };
                             if in_touch {
                                 if val & 6 != 2 {
-                                    return None;
+                                    if matches!(
+                                        u,
+                                        COUNT | X | Y | TIP | 0x0d0033 | 0x090001 | 0x0d0032 | 0x0d0038 | 0x0d0051
+                                    ) {
+                                        return None;
+                                    }
+                                    continue;
                                 }
                                 if let Some((_, None)) = slot {
                                     // Extra finger beyond SLOTS: ignore fields while advancing bits.
                                     continue;
                                 }
-                                let (id, s) = layout.touch.get_or_insert_with(|| (g.id, Screen::default()));
-                                if u == X {
-                                    if s.fingers.iter().any(|f| f.x.is_some()) && *id != g.id {
-                                        return None;
-                                    }
-                                    *id = g.id;
-                                }
-                                s.add(slot.and_then(|(_, index)| index), u, field)?;
+                                let s = layout.touch.get_or_insert_with(Screen::default);
+                                s.add(slot.and_then(|(_, index)| index), g.id, u, field)?;
                             } else {
                                 let report = layout.report_mut(g.id)?;
                                 report.button(u, field, val, &usages, range, g.page)?;
@@ -753,20 +788,21 @@ impl Layout {
             return None;
         }
         layout.uses_report_ids = saw_report_id;
-        if let Some((touch_id, screen)) = &layout.touch {
+        if let Some(screen) = &layout.touch {
+            let touch_id = screen.report_id?;
             if screen.fingers.is_empty() {
                 return None;
             }
-            let mut span_x = 0i32;
-            let mut span_y = 0i32;
+            let mut span_x = 0i64;
+            let mut span_y = 0i64;
             let mut first_has_id = false;
             for (i, s) in screen.fingers.iter().enumerate() {
                 let (x, y) = (s.x?, s.y?);
                 if s.tip.is_none() {
                     return None;
                 }
-                let sx = x.max - x.min;
-                let sy = y.max - y.min;
+                let sx = i64::from(x.max) - i64::from(x.min);
+                let sy = i64::from(y.max) - i64::from(y.min);
                 if sx <= 0 || sy <= 0 {
                     return None;
                 }
@@ -778,7 +814,7 @@ impl Layout {
                     return None;
                 }
             }
-            let rep = layout.reports.iter().find(|r| r.id == *touch_id)?;
+            let rep = layout.reports.iter().find(|r| r.id == touch_id)?;
             if rep.bits == 0 || rep.bits % 8 != 0 {
                 return None;
             }
@@ -796,8 +832,8 @@ impl Layout {
             (0, bytes)
         };
         let report = self.reports.iter().find(|r| r.id == id && bytes.len() == r.bits.div_ceil(8))?;
-        if let Some((want, screen)) = &mut self.touch {
-            if *want != id {
+        if let Some(screen) = &mut self.touch {
+            if screen.report_id != Some(id) {
                 return None;
             }
             return Some(Decoded::Touch(screen.decode(bytes)?));

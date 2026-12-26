@@ -400,7 +400,11 @@ Android linked. No receiver or phone was used.
 gate. Only `/usr/libexec/airplayd` can publish a validated receiver. Keep the strict
 109-byte two-finger layout and its 12-byte reports. [OEM HID](https://github.com/tiann/iDroid/commit/c1d26048)
 adds packed and split touch reports with up to five contacts and a separate
-controls service for keys, dials, hats and joystick directions. Parse descriptors
+controls service for keys, dials, hats and joystick directions.
+[Report ID and range hardening](https://github.com/tiann/iDroid/commit/1a612fa1)
+binds all six touch fields to one Report ID (leaving unrelated vendor Input
+reports allowed) and widens logical range, axis, selector and 32-bit coordinate
+math to 64 bits. Parse descriptors
 in the producer. Only bounded snapshots with monotonic timestamps cross the fork.
 The consumer service's shared futex wakes backboardd for hotplug and input.
 The reader owns the HID mapping, registry generation and contact state.
