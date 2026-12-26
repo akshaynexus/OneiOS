@@ -13,9 +13,8 @@ extern "C" {
  * (oneios_answer_code_is_loggable_c in OneiOSCompatLogic.h decides). */
 void oneios_signin_note_answer(NSString *what, id response, id data, NSError *error);
 
-/* The completion handler of an AMSURLSession task, wrapped to record the answer when `request` is the store sign-in;
- * any other request's handler, or one that does not take (result, error), comes back as it is. */
-id oneios_store_signin_observed(id request, id completionHandler);
+/* The HTTP status of an answer; from AppleMediaServices' error (AMSStatusCode) when that is all there is, else 0. */
+long oneios_answer_status(id response, NSError *error);
 
 #ifdef __cplusplus
 }

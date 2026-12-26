@@ -7,8 +7,6 @@
 
 #import "OneiOSSignInAnswer.h"
 
-#import <dlfcn.h>
-
 #import "OneiOSCompatLogic.h"
 #import "OneiOSSignInCompat.h"
 
@@ -68,21 +66,16 @@ NSString *header(NSHTTPURLResponse *http, NSString *name) {
   return oneios_answer_code_is_loggable_c(value.UTF8String) ? value : @"?";
 }
 
-id property(id object, NSString *name) {
-  return [object respondsToSelector:NSSelectorFromString(name)] ? [object valueForKey:name] : nil;
-}
-
-// void (^)(id, id): a block of any other shape must not be replaced by ours.
-BOOL takes_result_and_error(id block) {
-  static const char *(*signature_of)(void *) =
-      reinterpret_cast<const char *(*)(void *)>(dlsym(RTLD_DEFAULT, "_Block_signature"));
-  const char *types = signature_of ? signature_of((__bridge void *)block) : NULL;
-  NSMethodSignature *signature = types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
-  return signature.numberOfArguments == 3 && signature.methodReturnType[0] == 'v' &&
-         [signature getArgumentTypeAtIndex:1][0] == '@' && [signature getArgumentTypeAtIndex:2][0] == '@';
-}
-
 }  // namespace
+
+long oneios_answer_status(id response, NSError *error) {
+  if ([response isKindOfClass:[NSHTTPURLResponse class]]) return static_cast<long>([response statusCode]);
+  for (NSError *e = error; [e isKindOfClass:[NSError class]]; e = e.userInfo[NSUnderlyingErrorKey]) {
+    id status = e.userInfo[@"AMSStatusCode"];
+    if ([status respondsToSelector:@selector(integerValue)]) return static_cast<long>([status integerValue]);
+  }
+  return 0;
+}
 
 void oneios_signin_note_answer(NSString *what, id response, id data, NSError *error) {
   NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? response : nil;
@@ -91,22 +84,10 @@ void oneios_signin_note_answer(NSString *what, id response, id data, NSError *er
   collect_codes(body, 2, codes);
   oneios_signin_note([NSString
       stringWithFormat:@"%@: HTTP %ld bytes=%lu reason=%@ nac=%@ keys=[%@] codes=[%@] error=%@", what,
-                       (long)http.statusCode,
+                       oneios_answer_status(response, error),
                        (unsigned long)([data isKindOfClass:[NSData class]] ? [data length] : 0),
                        header(http, @"x-apple-reason-code"), header(http, @"X-MMe-Nas-Error"), key_names(body),
                        [codes componentsJoinedByString:@" "], error_chain(error)]);
-}
-
-id oneios_store_signin_observed(id request, id completionHandler) {
-  NSURL *url = [request isKindOfClass:[NSURLRequest class]] ? [request URL] : nil;
-  if (!completionHandler || !oneios_store_is_signin_url_c(url.host.UTF8String, url.path.UTF8String) ||
-      !takes_result_and_error(completionHandler))
-    return completionHandler;
-  void (^done)(id, id) = [completionHandler copy];
-  return [^(id result, id error) {
-    oneios_signin_note_answer(@"store sign-in", property(result, @"response"), property(result, @"data"), error);
-    done(result, error);
-  } copy];
 }
 
 #endif /* __APPLE__ && __OBJC__ */

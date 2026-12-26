@@ -26,10 +26,10 @@
 #if !ONEIOS_APPLEID_TEST
 #import "OneiOSGsaIdentity.h"
 #import "OneiOSICloudSignIn.h"
-#import "OneiOSSignInAnswer.h"
 #import "OneiOSSignInCompat.h"
 #import "OneiOSStoreGuid.h"
 #import "OneiOSStoreMachine.h"
+#import "OneiOSStoreSignIn.h"
 #endif
 
 #import <Security/Security.h>
@@ -1543,7 +1543,7 @@ static id oneios_maybe_rewrite_store_request(id request)
     [rewritten setValue:userAgent forHTTPHeaderField:@"User-Agent"];
     if (oneios_store_is_auth_native_c(originalRequest.HTTPMethod.UTF8String, host.UTF8String, path.UTF8String)) {
         /* A Mac store client signs in here; the plain path answers HTTP 200 without an account (docs/sapd.md). */
-        rewritten.URL = [originalRequest.URL URLByAppendingPathComponent:@"fast"];
+        rewritten.URL = oneios_store_signin_url(originalRequest.URL);
         NSString *localUser = oneios_gsa_identity_headers()[@"X-Apple-I-MD-LU"];
         if (localUser)
             [rewritten setValue:localUser forHTTPHeaderField:@"X-Apple-I-MD-LU"];
@@ -1611,7 +1611,7 @@ static void oneios_ams_create_data_task(id self, SEL selector, id request, unsig
         oneios_original_ams_create_data_task);
     id rewritten = oneios_maybe_rewrite_store_request(request);
     original(self, selector, rewritten, signpostID, activity, creationHandler,
-             oneios_store_signin_observed(rewritten, completionHandler));
+             oneios_store_signin_completion(self, rewritten, completionHandler));
 }
 
 /* --- Storefront suffix normalization (,32 -> ,29) --- */

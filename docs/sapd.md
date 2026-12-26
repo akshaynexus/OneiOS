@@ -555,7 +555,7 @@ the remaining hooks of the same activator from being installed, and the activato
     `_bagValueForKey:valueType:`) to return a frozen `AMSBagValue` with the 11 `absinthe-requests` rules from
     `tools/sapd/compat/AbsintheBag.h` whenever the key is missing or an `AMSFailingBagValue`.
   - In those and `accountsd`: the App Store sign-in goes out as the Mac store client that sapd's signature is made for
-    (`dt:1`): `POST auth.itunes.apple.com/auth/v1/native` becomes `/auth/v1/native/fast` with a `MacAppStore` user agent
+    (`dt:1`): `POST auth.itunes.apple.com/auth/v1/native` becomes `/auth/v1/native/fast/` with a `MacAppStore` user agent
     and the provider's `X-Apple-I-MD-LU`, as in `tiann/iauth`, which gets a verified account that way. On the plain path
     Apple answered HTTP 200 without an account and the App Store went back to the choice of sign-in method (SM-S928B,
     iOS 27.3 `24C69`, 2026-12-26). The user agent was meant to be replaced before, on three `-[AMSURLSession
@@ -565,6 +565,12 @@ the remaining hooks of the same activator from being installed, and the activato
     line, from `accountsd` and in sapd's log: `store sign-in: sent as the Mac store client (local user 1, store GUID 1)`;
     Apple's answer follows as `store sign-in: HTTP ...` (docs/userland.md 4e). Built, not phone-booted.
     `ONEIOS_STORE_UA` still overrides the user agent.
+    On the next boot (same phone and day, without the last slash) Apple refused the request: `AMSErrorDomain/301`, which
+    AppleMediaServices gives for any status outside 200-299; which one was not recorded. The address now ends in a slash
+    (`OneiOSStoreSignIn.mm`), as `blacktop/ipsw` and `ipatool` forks send it. A refusal that does not look at the
+    account (403, 404, 429, 5xx) gets one more request with the other spelling, after 1 s, or 50 s for 429
+    (`oneios_store_signin_repeat_delay_c`); any other answer gets none. The answer's line now has the status. Whether
+    the slash was the cause is [U]. Built, not phone-booted.
   - In the same processes `+[AMSDevice deviceGUID]` and `uniqueDeviceId` answer the provider's store GUID, 12 hex digits
     as on a Mac, instead of this phone's identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's
     body names it, and the purchases after it have to name the same one. Without a provisioned machine iOS's own answer

@@ -104,6 +104,18 @@ static inline int oneios_store_is_signin_url_c(const char *host, const char *pat
 }
 
 /*
+ * Seconds to wait before the store sign-in's one repeat, or -1 for none. Only answers that Apple's front door gives
+ * without looking at the account count (refused, no such address, unavailable, too many requests), so the repeat is not
+ * another try of the password. Apple let one request in 30 to 50 s through per network address when it answered 429.
+ */
+static inline int oneios_store_signin_repeat_delay_c(long status)
+{
+    if (status == 429)
+        return 50;
+    return status == 403 || status == 404 || (status >= 500 && status <= 599) ? 1 : -1;
+}
+
+/*
  * What may be written down of Apple's answer to a sign-in. The body can hold the account's name, address, number and
  * tokens, so only names and error codes pass: 1 to 64 of A-Z a-z 0-9 _ . - with at most six digits in all, which an
  * address, an account number, a token or a sentence does not fit.

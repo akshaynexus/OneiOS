@@ -128,6 +128,20 @@ static void test_store_auth_native(void)
     assert(!oneios_store_is_auth_native_c(NULL, NULL, NULL));
 }
 
+static void test_store_signin_repeat(void)
+{
+    assert(oneios_store_signin_repeat_delay_c(429) >= 30);
+    assert(oneios_store_signin_repeat_delay_c(403) == 1);
+    assert(oneios_store_signin_repeat_delay_c(404) == 1);
+    assert(oneios_store_signin_repeat_delay_c(503) == 1);
+    // An answer about the account, or none at all, is never followed by another request: the account could be locked.
+    assert(oneios_store_signin_repeat_delay_c(200) == -1);
+    assert(oneios_store_signin_repeat_delay_c(400) == -1);
+    assert(oneios_store_signin_repeat_delay_c(401) == -1);
+    assert(oneios_store_signin_repeat_delay_c(409) == -1);
+    assert(oneios_store_signin_repeat_delay_c(0) == -1);
+}
+
 static void test_signin_answer_privacy(void)
 {
     assert(oneios_store_is_signin_url_c("auth.itunes.apple.com", "/auth/v1/native"));
@@ -427,6 +441,7 @@ int main(void)
     test_gsa_hosts();
     test_icloud_setup_hosts();
     test_store_auth_native();
+    test_store_signin_repeat();
     test_signin_answer_privacy();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
