@@ -1152,6 +1152,37 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "camera metering replay",
         )?;
     }
+    if source.contains("static void send_target_fps_locked(") {
+        // The OneiOS host accepts one target rate per negotiated mode, and
+        // selects the matching Camera2 range. Never send iDroid's tag 6.
+        out = replace_once(
+            &out,
+            section(&out, "// Under the stream lock. A point carries", "static int set(CFTypeRef o,")?,
+            r#"static void send_target_fps_locked(struct StreamState *state) {
+  if (!state->control || !state->requestedMaxFps) return;
+  int cap = state->videoFPS > 0 ? state->videoFPS : (state->maxFrameRate >= 60 ? 60 : 30);
+  int fps = MIN(state->requestedMaxFps, cap);
+  if (fps <= 0 || fps == state->wireFPS) return;
+  oneios_send_u32_ctrl(state->control - 1, ONEIOS_OP_SET_FPS, (uint32_t)fps);
+  state->wireFPS = fps;
+}
+
+"#,
+            "camera frame rate control",
+        )?;
+        out = replace_once(
+            &out,
+            "    int cap = state->maxFrameRate >= 60 ? 60 : 30;",
+            "    int cap = state->videoFPS > 0 ? state->videoFPS : (state->maxFrameRate >= 60 ? 60 : 30);",
+            "camera frame rate ceiling",
+        )?;
+        out = replace_once(
+            &out,
+            "if (!isnan(d) && !isinf(d) && d > 0.0) val = (int)lround(d);",
+            "if (isfinite(d) && d > 0.0) val = (int)lround(fmin(d, cap));",
+            "camera bounded frame rate",
+        )?;
+    }
     let start_guard = "static int start_stream(CFTypeRef stream) {\n  struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n  pthread_mutex_lock(&state->lock);\n";
     out = replace_once(
         &out,
@@ -6154,6 +6185,10 @@ int main(void) {
         }
         assert!(!patched.contains("send_metering(state,"));
         assert!(!patched.contains("start_controls(state, control)"));
+        if raw.contains("static void send_target_fps_locked(") {
+            assert!(patched.contains("fps == state->wireFPS"));
+            assert!(!patched.contains("uint8_t cmd[3] = {CAMERA_CMD_TARGET_FPS"));
+        }
         assert!(patched.contains("state->videoFormatNames.count > 0 && state->videoFPS > 0"));
         assert!(patched.contains("ONEIOS_OP_SET_FPS, (uint32_t)state->videoFPS"));
         assert!(!patched.contains("/dev/idroid-camera-ultrawide-stream"));
