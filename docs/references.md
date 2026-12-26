@@ -207,6 +207,11 @@ the same day on fix/audio-volume-rt, section 2 "Audio" above).
   MIT file). The OneiOS adaptation in `OneiOSAppleID.mm` preserves the two-argument AuthKit callback and
   uses the existing provider's paired iCloud web sign-in fields. The source reference is available with
   `scripts/setup/get-references.sh AppleAuthStore`. Host-tested only.
+- [iAuth #6](https://github.com/tiann/iauth/pull/6)
+  ([`dc9228b`](https://github.com/tiann/iauth/commit/dc9228b5911317964c0e497ba459767aba7d352a),
+  GPL-3.0-or-later). The separate `OneiOSSignInCompat.mm` and `OneiOSSignInRetry.h` adapt the retry
+  limits for native resets and silent renewals. They preserve AuthKit failures and never replay a cached
+  success. Fetch the source with `scripts/setup/get-references.sh iauth`. Host-tested only.
 
 ### The ios-sweet fork network
 
