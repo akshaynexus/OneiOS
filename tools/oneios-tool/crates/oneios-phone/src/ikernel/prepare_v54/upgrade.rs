@@ -263,7 +263,7 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     install::install_v54_upgrade(&firmware, &root, &kernel, build, target.members.each_ref().map(|m| m.name.as_str()))
         .map_err(|e| anyhow::anyhow!("preparing {build}: {e}"))?;
     ensure!(source_build(stage, &root)? == build, "unexpected {build} system identity");
-    configure(&root, &config)?;
+    configure(&root, &config, payload.native_cellular)?;
     payload.install(stage, &root, &config)?;
     verify_root(&kernel, &root)?;
     stopped(stage)?;
@@ -276,6 +276,8 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     println!("iKernel: checking copied iOS data");
     data_check::verify_and_restore_links(&old, &root)
         .context("could not verify the iOS data copy. Original installation kept")?;
+    // The copied Data replaced the first-install launchd overrides.
+    payload.sync_cellular_overrides(&root)?;
     payload.verify_migrated_companion(stage, &old, &root)?;
     guest::register_migrated_companion(&old, &root, &work)?;
     // Only the verified private copy is mutable. The new root's initial Data was replaced.

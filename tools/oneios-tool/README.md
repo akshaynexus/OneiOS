@@ -3059,8 +3059,22 @@ It also adapts the `spaceattributiond` device-tree condition for per-app storage
 The installed phone tool also restores these jobs during a V54 guest update in `prepare-v54`.
 For these jobs only an actual restoration clears an old disable. Later explicit disables survive.
 With either cellular setting the sync also restores missing `duetexpertd` and `mobileassetd` for
-Add New Wallpaper and `passd` and `financed` for Passbook widgets. With `native-cellular=1` it
-restores the stock CallKit service on demand alongside CommCenter.
+Add New Wallpaper and `passd` and `financed` for Passbook widgets.
+
+On Galaxy S25 Ultra, `prepare-v54` and `sync-v54` restore CommCenter, its mobile helper and
+on-demand CallKit listeners by default only when Android reports `SM-S938*`, `pa3q` and
+`SM8750` together. Both commands apply the S25 Ultra's `native-cellular` setting from the
+base image, then the image overlay, then the session config. The matched S26 Ultra still
+requires `s26-cellular=1` and keeps its
+separate dual-SIM adaptation. Other phones require `native-cellular=1`. An explicit
+`native-cellular=0` disables cellular on all phones.
+
+For the S25 Ultra, stage the updated runtime and run
+`ONEIOS_IKERNEL_MODELS=SM-S938 oneios-tool phone --serial SERIAL ikernel prepare-v54`
+with iOS stopped. OneOS also prepares the guest at the next switch. A change in the effective
+cellular setting triggers a refresh even with the same runtime. The phone tool updates the
+three cellular launchd overrides on existing roots and after copying Data during a firmware
+upgrade, preserving unrelated overrides. This migration is host-tested only.
 
 Each V54 sync rebuilds the identity file and registry from the current phone. The first
 reported version in Android's comma-separated `gsm.version.baseband` supplies `baseband_version`

@@ -1470,11 +1470,22 @@ roots the sync restores missing jobs from `System/Library/xpc/launchd.plist.orig
 cellular setting. For these jobs it removes an old disable only when restoring the missing
 job, preserving later explicit disables. If both a job and its backup are missing, prepare a fresh
 root. When an updated runtime includes the new phone tool, `phone ikernel prepare-v54` applies
-the same missing-job migration during the guest update on the default 24B156 root. An unchanged
-runtime manifest skips that update. The sync also restores missing
+the same missing-job migration during the guest update on the default 24B156 root. The sync also restores missing
 `duetexpertd` and `mobileassetd` for PosterBoard and `passd` and `financed` for
-[Passbook widgets](userland.md#native-passbook-widget-services). With `native-cellular=1` it
-restores CommCenter and on-demand CallKit listeners. Repeat the sync after changing this setting.
+[Passbook widgets](userland.md#native-passbook-widget-services).
+
+Both `prepare-v54` and `sync-v54` restore CommCenter, its mobile helper and on-demand CallKit
+listeners by default on a Galaxy S25 Ultra whose Android properties match `SM-S938*`, `pa3q`
+and `SM8750` together. Set `native-cellular=0` to disable them. On this phone the session
+setting takes precedence over the image overlay, which overrides the base image. The matched S26 Ultra still
+requires `s26-cellular=1`. Other phones require `native-cellular=1`. An explicit
+`native-cellular=0` wins on every phone.
+
+On the S25 Ultra, stage the updated runtime and run `phone ikernel prepare-v54` with iOS stopped
+or let OneOS prepare the next switch. Changing the effective cellular setting triggers a guest
+refresh even with an unchanged runtime. The refresh and firmware upgrade update only the three
+cellular launchd overrides for this setting. No image rebuild is required. This migration is
+host-tested only. See the [phone validation steps](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra).
 
 The same command refreshes `System/Library/Caches/idroid/identity` and `registry.bin` from
 Android's `gsm.version.baseband`. It uses the first usable version across slots and skips empty or
@@ -2959,7 +2970,9 @@ with the v31 launchd policy. For an offline copy of a v14 through v30 iPhone roo
 `out/ikernel/host/fwprep job -root DIR` updates the cache in place using its stock backup.
 Keep the previous cache, disabled plist and prune stamp together for rollback. For an existing
 takeover root, rebuilding the host CLI and running `phone ikernel sync-v54` also refreshes baseband
-metadata. Staging a new DNS helper requires the matching [guest build](#native-runtime-build-ikernel-and-phone-ikernel).
+metadata. On the matched S25 Ultra, the updated phone tool restores the stock cellular jobs by
+default in `prepare-v54` and honors `native-cellular=0` when migrating existing Data.
+Staging a new DNS helper requires the matching [guest build](#native-runtime-build-ikernel-and-phone-ikernel).
 
 Use `oneios-tool phone ikernel rebuild-icons [--restore]` for
 [persistent icon recovery](userland.md#persistent-icon-recovery) with iOS stopped.
