@@ -205,6 +205,7 @@ struct NetInterfaces {
 
 #[derive(Clone, Copy, Default)]
 struct UplinkHint {
+    wifi_ifname: [u8; 16],
     wifi_ip: u32,
     wifi_mask: u32,
     wifi_gateway: u32,
@@ -215,6 +216,18 @@ struct UplinkHint {
     cell_gateway: u32,
     cell_mtu: u32,
     primary_cell: bool,
+}
+
+impl UplinkHint {
+    // An active Wi-Fi lease can coexist with a cellular default. AirPlay and
+    // Bonjour must agree on which live station backs en0, independent of
+    // getifaddrs order. A hint never creates a link or overrides a real
+    // Wi-Fi default, even if the old address lingers during a handover.
+    fn prefer_wifi(&self, current: &NetIfInfo, name: &[u8], addr: u32, primary: u32) -> bool {
+        let station = crate::global::cbuf(&self.wifi_ifname).to_bytes();
+        let rank = |device: &[u8], ip| (ip == primary, ip == self.wifi_ip && device == station);
+        current.addr == 0 || rank(name, addr) > rank(crate::global::cbuf(&current.linux_name).to_bytes(), current.addr)
+    }
 }
 
 pub(crate) fn is_wifi_linux_name(name: &[u8]) -> bool {
@@ -259,6 +272,9 @@ fn parse_uplink_state(text: &[u8]) -> UplinkHint {
             val = s;
         }
         match key {
+            b"wifi_ifname" if is_wifi_linux_name(val) && val.len() < h.wifi_ifname.len() && !val.contains(&0) => {
+                copy_linux_name(&mut h.wifi_ifname, val);
+            }
             b"wifi_ip" => h.wifi_ip = parse_ipv4_be(val).unwrap_or(h.wifi_ip),
             b"wifi_mask" => h.wifi_mask = parse_ipv4_be(val).unwrap_or(h.wifi_mask),
             b"wifi_gateway" => h.wifi_gateway = parse_ipv4_be(val).unwrap_or(h.wifi_gateway),
@@ -742,7 +758,7 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
                 let mask = (*(ia.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr;
 
                 if is_wifi_linux_name(name) && up {
-                    if !wifi_found || addr == primary_ip {
+                    if hint.prefer_wifi(&out.wifi, name, addr, primary_ip) {
                         let mut info = NetIfInfo {
                             addr,
                             mask,
@@ -819,7 +835,8 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
         } else {
             out.wifi.gateway = gateway_to(dest, out.wifi.addr, &mut out.wifi.has_default);
         }
-        if hint.wifi_ip == out.wifi.addr {
+        let matches_station = hint.wifi_ifname[0] == 0 || hint.wifi_ifname == out.wifi.linux_name;
+        if matches_station && hint.wifi_ip == out.wifi.addr {
             if out.wifi.gateway == 0 && hint.wifi_gateway != 0 {
                 out.wifi.gateway = hint.wifi_gateway;
             }
@@ -837,7 +854,9 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
         for (name, addr6, mask) in aliases {
             out.add_wifi_v6(crate::global::cbuf(&name).to_bytes(), addr6, mask);
         }
-        out.wifi_meta = hint.wifi_meta;
+        if matches_station && (hint.wifi_ip == 0 || hint.wifi_ip == out.wifi.addr) {
+            out.wifi_meta = hint.wifi_meta;
+        }
     }
 
     // network-v4 and uplink.state describe host-owned addresses only.
@@ -2383,6 +2402,43 @@ mod tests {
         samples.clear();
         assert_eq!(samples.lookup(wifi, tick + tick / 250, || None), None);
         assert_eq!(samples.lookup(0, 0, || None), None);
+    }
+
+    #[test]
+    fn airplay_en0_uses_the_live_wifi_lease_beside_a_cellular_default() {
+        let hint = parse_uplink_state(b"primary=rmnet_data0\nwifi_ifname=wlan1\nwifi_ip=192.168.10.2\n");
+        let cell = htonl(0x0a000002);
+        let old = htonl(0xc0a80a03);
+        let station = |name: &[u8], addr| {
+            let mut info = NetIfInfo { addr, mask: htonl(0xffffff00), ..Default::default() };
+            copy_linux_name(&mut info.linux_name, name);
+            info
+        };
+        let first = station(b"wlan0", old);
+        let live = station(b"wlan1", hint.wifi_ip);
+        assert!(hint.prefer_wifi(&first, b"wlan1", hint.wifi_ip, cell));
+        assert!(!hint.prefer_wifi(&live, b"wlan0", old, cell));
+        assert!(!hint.prefer_wifi(&first, b"wlan1", old, cell));
+        assert!(!hint.prefer_wifi(&first, b"swlan0", hint.wifi_ip, cell));
+        assert!(!hint.prefer_wifi(&first, b"wlan1", hint.wifi_ip, old));
+        assert!(hint.prefer_wifi(&live, b"wlan0", old, old));
+        assert!(!UplinkHint::default().prefer_wifi(&first, b"wlan1", hint.wifi_ip, cell));
+
+        let ifaces = NetInterfaces {
+            wifi: live,
+            cell: NetIfInfo { addr: cell, has_default: true, ..Default::default() },
+            primary_index: IFINDEX_CELL,
+            ..Default::default()
+        };
+        for op in [3, 6] {
+            let en0 = fixture_rt_iflist(&ifaces, true, 2, op, IFINDEX_WIFI as c_int);
+            assert!(en0.windows(4).any(|b| b == hint.wifi_ip.to_ne_bytes()));
+            assert!(!en0.windows(4).any(|b| b == cell.to_ne_bytes()));
+            let pdp = fixture_rt_iflist(&ifaces, true, 2, op, IFINDEX_CELL as c_int);
+            assert!(pdp.windows(4).any(|b| b == cell.to_ne_bytes()));
+        }
+        let routes = encode_rt_dump_v4(&ifaces, 2, 1, 0);
+        assert_eq!(&routes[4..6], &(IFINDEX_CELL as u16).to_ne_bytes());
     }
 
     #[test]

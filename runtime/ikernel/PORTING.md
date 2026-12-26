@@ -414,6 +414,17 @@ Run `cargo test --locked -- iokit::car_touch::` from this directory for
 the descriptor, fork, Mach notification, event queue and replacement tests.
 See [CarPlay](../../docs/carplay.md#receiver-touch) for remaining receiver checks.
 
+## Wireless CarPlay networking (`bsd_if`, `bsd_net`)
+
+[iDroid `d0697505`](https://github.com/tiann/iDroid/commit/d0697505) is adapted
+in [bsd_if.rs](src/bsd_if.rs): `UplinkHint` parses `wifi_ifname=` from
+`uplink.state`, deterministically selects the live Wi-Fi station lease on `en0`
+beside a cellular default route (`prefer_wifi`), and scopes `wifi_gateway`,
+`wifi_mtu`, and `wifi_meta` to the matching station (`matches_station`).
+Android panel `WifiNetworkSpecifier`/`Network.bindSocket()`/`IDWF` CarPlay links
+remain incompatible with root takeover. Host `bsd_if::tests::` (18/18) and
+Android ARM64 checks passed; phone not booted.
+
 ## AirPlay display encoder (`ftvc`)
 
 [iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c) is adapted to the
