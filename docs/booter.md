@@ -2951,7 +2951,14 @@ skips `ikernel-gpuhost`, and passes `--gpu-engine nativemetal` plus `--guest-env
 ikernel logs `ikernel: gpu engine nativemetal ready (...)`, moving its internal `surface_ram` memfd and
 `/dev/kgsl-3d0` / `/dev/udmabuf` descriptors above the `POSIX_SPAWN_CLOEXEC_DEFAULT` `0..1024` sweep (`>= 2000`)
 so child processes such as `backboardd` keep access to the shared IOSurface pool across `posix_spawn` (#567,
-#571, host-tested only). On unsupported GPUs or when the guest bundle is missing,
+#571, host-tested only).
+
+With NativeMetal active, iKernel reports `oneios-bl-sync=1` through `kern.bootargs` only to iOS
+`backboardd`. This keeps the shared plug-in's hosted brightness override out of
+[CoreBrightness display discovery](../drivers/brightness/README.md#native-ikernel-display-discovery).
+Updating `bin/ikernel` is sufficient. No guest image, plug-in or configuration change is needed.
+
+On unsupported GPUs or when the guest bundle is missing,
 xnuhost logs `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims` and starts the
 default Reims path. Under Reims, Adreno (`KgslAdreno`) and Samsung Xclipse (`DrmAmdgpu` / `sgpu`) hosts use the
 full Vulkan floor with GPU-composited `backboardd` and standard `DRM_FORMAT_XRGB8888` `IDFB` conversion; only
