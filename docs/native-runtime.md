@@ -403,6 +403,10 @@ iKernel implements the Darwin netagent control socket and NECP policy-session
 actions. Applied policies are shared across guest processes and evaluated on
 socket connection and sends. Unsupported policy conditions and results are
 rejected so that an unenforced policy cannot silently pass traffic.
+The last local descriptor or fileport releases that process's policy
+reference. A duplicate inherited across fork keeps the policy active.
+Guest task teardown releases remaining references, including after a kill,
+and the last release withdraws the policy and invalidates cached results.
 Socket domain attributes are shared by socket cookie across descriptor aliases.
 The utun control supports binding a unit before connecting it, with interface
 creation deferred until connect.

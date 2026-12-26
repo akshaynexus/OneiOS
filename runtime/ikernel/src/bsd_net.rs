@@ -1074,8 +1074,19 @@ pub fn necp_clofork(fd: c_int, flags: c_int) -> c_int {
     0
 }
 
-pub fn necp_before_fork() {
+pub fn necp_before_fork(child_pid: i32) {
     G_NECP_LOCK.lock();
+    if child_pid > 0 && G_HAS_NECP.load(Ordering::SeqCst) {
+        // SAFETY: the descriptor list stays locked across fork. The child
+        // discards local fileports and CLOFORK descriptors in necp_reset.
+        for desc in unsafe { necp_list() } {
+            if let Some(mapping) = &desc.policy_session {
+                if desc.fds.iter().any(|fd| !fd.clofork) {
+                    mapping.inherit(child_pid);
+                }
+            }
+        }
+    }
 }
 
 pub fn necp_after_fork() {
@@ -5906,6 +5917,10 @@ pub(crate) fn necp_opened() -> bool {
 }
 
 fn necp_open() -> Sys {
+    necp_open_with_policy(None)
+}
+
+fn necp_open_with_policy(policy_session: Option<policy_session::Mapping>) -> Sys {
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
         let fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -5924,7 +5939,7 @@ fn necp_open() -> Sys {
             fileports: Vec::new(),
             sockets: Vec::new(),
             state: NecpMapped(p.cast()),
-            policy_session: None,
+            policy_session,
         });
         let first = !G_HAS_NECP.swap(true, Ordering::SeqCst);
         drop(_lock);
@@ -8177,7 +8192,7 @@ mod tests {
 
     // ADD starts the real Network.framework route watcher, including the
     // process worker. Keep it and its guest identity in a fresh test process.
-    fn isolated_necp_monitor() -> bool {
+    pub(super) fn isolated_necp_monitor() -> bool {
         const CHILD: &str = "IKERNEL_TEST_NECP_MONITOR";
         let name = std::thread::current().name().unwrap().to_owned();
         if std::env::var(CHILD).as_deref() == Ok(&name) {

@@ -3536,6 +3536,8 @@ pub fn task_destroy(t: c_int, pid: i32) {
         (*tk).used = false;
         memobj::task_gone(t);
     }
+    drop(_h);
+    crate::bsd_net::policy_session::process_exit(pid);
 }
 
 /// The guest pid of task t (-1: none).

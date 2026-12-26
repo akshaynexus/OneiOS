@@ -45,16 +45,27 @@ const MAX_SESSIONS: usize = 64;
 #[repr(C)]
 struct Published {
     serial: u64,
-    owner: c_int,
+    session: u64,
     priority: u32,
     count: usize,
     records: [Record; MAX_RECORDS],
+}
+
+// One reference per guest process with a local descriptor or fileport.
+// Guest PIDs are allocated monotonically. A host PID can be reused.
+#[repr(C)]
+struct Holder {
+    pid: i32,
+    session: u64,
+    next: *mut Holder,
 }
 
 #[repr(C)]
 struct Registry {
     lock: shm::Lock,
     serial: u64,
+    next_session: u64,
+    holders: *mut Holder,
     sessions: [*mut Published; MAX_SESSIONS],
     count: core::sync::atomic::AtomicUsize,
     generation: core::sync::atomic::AtomicU64,
@@ -81,7 +92,27 @@ pub(crate) fn generation() -> u64 {
     }
 }
 
-pub(super) struct Mapping(*mut State, c_int);
+pub(super) struct Mapping(*mut State, u64);
+
+fn retain(pid: i32, session: Option<u64>) -> Option<u64> {
+    let registry = REGISTRY.load(Ordering::Acquire);
+    if registry.is_null() {
+        return None;
+    }
+    // SAFETY: only the shared registry lock reads or changes the list.
+    unsafe {
+        let _hold = shm::Hold::new(&(*registry).lock);
+        let r = &mut *registry;
+        let session = session.unwrap_or_else(|| {
+            r.next_session = r.next_session.wrapping_add(1).max(1);
+            r.next_session
+        });
+        let holder = shm::make::<Holder>(1);
+        *holder = Holder { pid, session, next: r.holders };
+        r.holders = holder;
+        Some(session)
+    }
+}
 
 impl Mapping {
     fn new() -> Result<Self, c_int> {
@@ -98,17 +129,23 @@ impl Mapping {
             (*state).next_id = 1;
             (*state).priority = 10;
         }
-        Ok(Self(state, unsafe { getpid() }))
+        let Some(session) = retain(crate::proc::self_pid(), None) else {
+            unsafe { munmap(p, size_of::<State>()) };
+            return Err(d::err(ENODEV));
+        };
+        Ok(Self(state, session))
+    }
+
+    pub(super) fn inherit(&self, child: i32) {
+        // Reserve before the host fork so the parent's close cannot race
+        // the child's first instruction. A failed spawn also destroys its task.
+        let _ = retain(child, Some(self.1));
     }
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // A fork can retain an alias. Only the original session owner removes
-        // the published rules when it closes the session.
-        if self.1 == unsafe { getpid() } {
-            unsafe { unpublish(&mut *self.0) };
-        }
+        release(crate::proc::self_pid(), Some(self.1));
         // SAFETY: this process owns this mapping until the descriptor is gone.
         unsafe {
             munmap(self.0.cast(), size_of::<State>());
@@ -116,21 +153,45 @@ impl Drop for Mapping {
     }
 }
 
-unsafe fn unpublish(state: &mut State) {
+// A killed task does not run Mapping::drop. Its reaper holds no local
+// mapping, so releases are keyed solely by shared session and guest PID.
+pub(crate) fn process_exit(pid: i32) {
+    release(pid, None);
+}
+
+fn release(pid: i32, session: Option<u64>) {
     let registry = REGISTRY.load(Ordering::Acquire);
-    if registry.is_null() || state.published == 0 {
+    if registry.is_null() {
         return;
     }
-    let _hold = unsafe { shm::Hold::new(&(*registry).lock) };
-    let r = unsafe { &mut *registry };
-    let slot = (state.published - 1) as usize;
-    if slot < MAX_SESSIONS && !r.sessions[slot].is_null() && unsafe { (*r.sessions[slot]).serial } == state.serial {
-        let p = core::mem::replace(&mut r.sessions[slot], ptr::null_mut());
-        r.count.fetch_sub(1, Ordering::Release);
-        shm::free(p.cast());
-        r.generation.fetch_add(1, Ordering::Release);
+    // SAFETY: the registry lock also protects readers of published snapshots.
+    unsafe {
+        let _hold = shm::Hold::new(&(*registry).lock);
+        let r = &mut *registry;
+        let mut link = ptr::from_mut(&mut r.holders);
+        while !(*link).is_null() {
+            let holder = *link;
+            let id = (*holder).session;
+            if (*holder).pid != pid || session.is_some_and(|wanted| wanted != id) {
+                link = ptr::addr_of_mut!((*holder).next);
+                continue;
+            }
+            *link = (*holder).next;
+            shm::free(holder.cast());
+            let mut other = r.holders;
+            while !other.is_null() && (*other).session != id {
+                other = (*other).next;
+            }
+            if other.is_null() {
+                if let Some(slot) = r.sessions.iter_mut().find(|p| !p.is_null() && (***p).session == id) {
+                    let p = core::mem::replace(slot, ptr::null_mut());
+                    r.count.fetch_sub(1, Ordering::Release);
+                    r.generation.fetch_add(1, Ordering::Release);
+                    shm::free(p.cast());
+                }
+            }
+        }
     }
-    state.published = 0;
 }
 
 pub(super) fn open() -> Sys {
@@ -144,16 +205,7 @@ pub(super) fn open() -> Sys {
         Ok(m) => m,
         Err(e) => return Sys::fail(e),
     };
-    let result = necp_open();
-    if result.err != 0 {
-        return result;
-    }
-    let _hold = lock::Hold::new(&G_NECP_LOCK);
-    // SAFETY: necp_open registered this descriptor before returning it.
-    unsafe {
-        necp_descriptor(result.v0 as c_int).unwrap().policy_session = Some(mapping);
-    }
-    result
+    necp_open_with_policy(Some(mapping))
 }
 
 // Policy conditions contain a type byte, a flags byte, then the value.
@@ -222,7 +274,7 @@ fn policy_result(bytes: &[u8]) -> Option<(u8, bool)> {
     Some((policy.result[0], supported_policy(&policy)))
 }
 
-fn publish(state: &mut State) -> Result<(), c_int> {
+fn publish(state: &mut State, session: u64) -> Result<(), c_int> {
     let registry = REGISTRY.load(Ordering::Acquire);
     if registry.is_null() {
         return Err(d::err(ENODEV));
@@ -255,19 +307,11 @@ fn publish(state: &mut State) -> Result<(), c_int> {
             }
             index
         } else {
-            // Reclaim sessions whose owner was killed without closing its fd.
-            for entry in &mut r.sessions {
-                if !entry.is_null() && libc::kill((**entry).owner, 0) < 0 && errno() == libc::ESRCH {
-                    shm::free((*entry).cast());
-                    *entry = ptr::null_mut();
-                    r.count.fetch_sub(1, Ordering::Release);
-                }
-            }
             let index = r.sessions.iter().position(|p| p.is_null()).ok_or(d::ENOSPC_)?;
             r.sessions[index] = shm::alloc(size_of::<Published>()).cast();
             r.serial = r.serial.wrapping_add(1).max(1);
             (*r.sessions[index]).serial = r.serial;
-            (*r.sessions[index]).owner = getpid();
+            (*r.sessions[index]).session = session;
             state.published = index as u32 + 1;
             state.serial = r.serial;
             r.count.fetch_add(1, Ordering::Release);
@@ -811,16 +855,16 @@ pub(super) fn action(a: &[u64]) -> Sys {
     let _hold = lock::Hold::new(&G_NECP_LOCK);
     // SAFETY: the descriptor registry is locked, and the mapping remains live
     // while the descriptor is registered. Its shared lock covers fork aliases.
-    let p = unsafe {
+    let (p, session) = unsafe {
         let Some(desc) = necp_descriptor(a[0] as c_int) else {
             return Sys::fail(if fcntl(a[0] as c_int, F_GETFD) < 0 { d::EBADF_ } else { d::err(ENODEV) });
         };
         let Some(mapping) = desc.policy_session.as_ref() else { return Sys::fail(d::err(ENODEV)) };
-        mapping.0
+        (mapping.0, mapping.1)
     };
     let _shared = unsafe { shm::Hold::new(&(*p).lock) };
     let state = unsafe { &mut *p };
-    let pid = unsafe { getpid() };
+    let pid = crate::proc::self_pid();
     if state.locked_pid != 0 && state.locked_pid != pid {
         return Sys::fail(d::EPERM_);
     }
@@ -855,7 +899,7 @@ pub(super) fn action(a: &[u64]) -> Sys {
                 }
             }
             4 => {
-                publish(state)?;
+                publish(state, session)?;
                 for record in &mut state.records {
                     if record.deleting != 0 {
                         record.id = 0;
@@ -908,6 +952,35 @@ mod tests {
         b.extend_from_slice(result);
         b.extend_from_slice(&[CONDITION, 2, 0, 0, 0, 0, 0]);
         b
+    }
+
+    #[test]
+    fn published_policy_lives_until_last_alias_or_task_exit() {
+        if !super::super::tests::isolated_necp_monitor() {
+            return;
+        }
+        init();
+        let mapping = Mapping::new().unwrap();
+        let first = mapping.1;
+        // SAFETY: the isolated process exclusively owns this staged policy.
+        unsafe { publish(&mut *mapping.0, first).unwrap() };
+        let published = generation();
+        mapping.inherit(2);
+        drop(mapping);
+        assert_eq!(generation(), published);
+        process_exit(2);
+        assert_eq!(generation(), published + 1);
+        process_exit(2);
+        assert_eq!(generation(), published + 1);
+
+        let mapping = Mapping::new().unwrap();
+        assert_ne!(first, mapping.1);
+        unsafe { publish(&mut *mapping.0, mapping.1).unwrap() };
+        let published = generation();
+        process_exit(crate::proc::self_pid());
+        assert_eq!(generation(), published + 1);
+        drop(mapping);
+        assert_eq!(generation(), published + 1);
     }
 
     #[test]

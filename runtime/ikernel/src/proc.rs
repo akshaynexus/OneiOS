@@ -184,7 +184,7 @@ pub fn owns_exit(tid: u32) -> bool {
     EXIT_OWNER.load(Ordering::Acquire) == tid
 }
 
-fn fork_guest() -> libc::pid_t {
+fn fork_guest(child_pid: i32) -> libc::pid_t {
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
     let aio = crate::bsd_aio::before_fork();
@@ -197,7 +197,7 @@ fn fork_guest() -> libc::pid_t {
     hostlink::volume_before_fork();
     torch::before_fork();
     hostlink::torch_before_fork();
-    trap::necp_before_fork();
+    trap::necp_before_fork(child_pid);
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
@@ -3178,7 +3178,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         result
     };
 
-    let host = if setexec { 0 } else { fork_guest() };
+    let host = if setexec { 0 } else { fork_guest(pid) };
     if host < 0 {
         let e = errno();
         discard_child(pslot, slot, pid, 0);
@@ -3443,7 +3443,7 @@ pub fn fork() -> Sys {
     };
     drop(wakes);
     let surfaces = iosurface::inherit_for_fork(slot);
-    let host = fork_guest();
+    let host = fork_guest(pid);
     drop(surfaces);
     if host < 0 {
         let e = errno();
@@ -4978,7 +4978,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn fork_guest_for_test() -> libc::pid_t {
-        fork_guest()
+        fork_guest(0)
     }
 
     #[test]
@@ -5165,7 +5165,7 @@ pub(crate) mod tests {
             // A stale registration points at a different host pipe which is also CLOEXEC.
             assert_eq!(crate::sys::dup3(helper[1], clear.v0 as c_int, libc::O_CLOEXEC), clear.v0 as c_int);
             let marked = [w, duplicate, replaced, guarded, ioctl, watch.v0, watch.v1];
-            let child = fork_guest();
+            let child = fork_guest(0);
             assert!(child >= 0);
             let mut byte = 0u8;
             if child == 0 {
@@ -5264,7 +5264,7 @@ pub(crate) mod tests {
         // clear both exit markers before the first shared lock acquisition.
         unsafe {
             assert_eq!((*self_ptr()).status, 42 << 8);
-            let pid = fork_guest();
+            let pid = fork_guest(0);
             assert!(pid >= 0);
             if pid == 0 {
                 libc::alarm(2);
