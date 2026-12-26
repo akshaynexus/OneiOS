@@ -2401,6 +2401,24 @@ fn qos_max_parallelism(qos: u64, flags: u64, reserved: u64) -> Sys {
     Sys::ok(bsd_sysctl::ncpu() as u64)
 }
 
+/// Darwin packs the 64-bit stack hint directly after mach_thread_self_offset.
+fn pthread_registration(addr: u64, app: bool) -> Result<(u32, u32), c_int> {
+    let mut data = [0u8; 56];
+    if !bsd_sysctl::copy_in(data.as_mut_ptr().cast(), addr, data.len()) {
+        return Err(d::EFAULT_);
+    }
+    let main = crate::qos::main_priority(app) as u64;
+    data[16..24].copy_from_slice(&main.to_ne_bytes());
+    data[36..44].copy_from_slice(&0x16f00_0000u64.to_ne_bytes());
+    data[44..48].fill(0); // first-fit psynch mutexes
+    if !bsd_sysctl::copy_out(addr + 16, data[16..24].as_ptr().cast(), 8)
+        || !bsd_sysctl::copy_out(addr + 36, data[36..48].as_ptr().cast(), 12)
+    {
+        return Err(d::EFAULT_);
+    }
+    Ok((u32::from_ne_bytes(data[24..28].try_into().unwrap()), u32::from_ne_bytes(data[32..36].try_into().unwrap())))
+}
+
 fn guest_msync(addr: u64, bytes: u64, flags: u64) -> Sys {
     const ASYNC: u64 = 1;
     const KILLPAGES: u64 = 4;
@@ -3373,29 +3391,29 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         },
         B_sysctl => bsd_sysctl::sysctl(c, a),
         B_sysctlbyname => bsd_sysctl::sysctlbyname(c, a),
-        B_bsdthread_register => unsafe {
-            let reg = &mut *threads::g_reg.get();
+        B_bsdthread_register => {
+            let offsets = if a[3] != 0 && a[4] >= 56 {
+                match pthread_registration(a[3], threads::current_process_is_app()) {
+                    Ok(pair) => Some(pair),
+                    Err(err) => return Sys::fail(err),
+                }
+            } else {
+                None
+            };
+            // SAFETY: registration precedes thread creation. Publish only after all guest access succeeds.
+            let reg = unsafe { &mut *threads::g_reg.get() };
             reg.thread_start = a[0];
             reg.wqthread = a[1];
             reg.pthread_size = a[2];
-            if a[3] != 0 && a[4] >= 56 {
-                let data = gp::<u8>(a[3]);
-                reg.tsd_offset = ptr::read_unaligned(data.add(24).cast::<u32>());
-                reg.mach_thread_self_offset = ptr::read_unaligned(data.add(32).cast::<u32>());
-                // main_qos: the main thread's QoS as a pthread priority. An app's main thread
-                // starts at user-interactive QoS, matching threads::reset_own_state_exec() (iDroid #4230).
-                let main_qos: u64 = crate::qos::main_priority(threads::current_process_is_app()) as u64;
-                let hint: u64 = 0x16f00_0000;
-                ptr::write_unaligned(data.add(16).cast::<u64>(), main_qos);
-                ptr::write_unaligned(data.add(40).cast::<u64>(), hint); // stack_addr_hint
-                let policy: u32 = 0x100; // ulock-based mutexes, first-fit
-                ptr::write_unaligned(data.add(48).cast::<u32>(), policy);
+            if let Some((tsd, mach)) = offsets {
+                reg.tsd_offset = tsd;
+                reg.mach_thread_self_offset = mach;
             }
             threads::registered();
             // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
             // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
             Sys::ok(0x4000_00df) // + WORKLOOP
-        },
+        }
         B_kqueue | B_guarded_kqueue_np => kevent::kqueue_create(),
         B_kevent => kevent::kevent(c, 363, a),
         B_kevent64 => kevent::kevent(c, 369, a),
@@ -3897,6 +3915,23 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn pthread_registration_returns_packed_hint_and_psynch_policy() {
+        let addr = vm::test_guest_page() + 1;
+        let mut data = [0x5au8; 56];
+        data[24..28].copy_from_slice(&112u32.to_ne_bytes());
+        data[32..36].copy_from_slice(&176u32.to_ne_bytes());
+        assert!(bsd_sysctl::copy_out(addr, data.as_ptr().cast(), data.len()));
+        assert_eq!(pthread_registration(addr, true), Ok((112, 176)));
+        let mut result = [0u8; 56];
+        assert!(bsd_sysctl::copy_in(result.as_mut_ptr().cast(), addr, result.len()));
+        data[16..24].copy_from_slice(&(crate::qos::main_priority(true) as u64).to_ne_bytes());
+        data[36..44].copy_from_slice(&0x16f00_0000u64.to_ne_bytes());
+        data[44..48].fill(0);
+        assert_eq!(result, data);
+        assert_eq!(pthread_registration(u64::MAX - 5, false), Err(d::EFAULT_));
+    }
 
     #[test]
     fn msync_checks_guest_pages_flags_and_wrapped_lengths() {
