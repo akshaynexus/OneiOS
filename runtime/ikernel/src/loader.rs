@@ -172,21 +172,23 @@ static g_cache_guest_path: Global<[u8; 320]> = Global::new([0; 320]);
 const kCacheFile: &CStr = c"dyld_shared_cache_arm64e";
 const kCacheHeaderSize: usize = 0x200;
 
-// The cache's main file as the guest names it: in g_cache_dir, wherever that is.
-fn cache_guest_path() -> &'static CStr {
-    // SAFETY: called during single-threaded exec/loader setup, matching C++'s static buffer.
-    unsafe {
-        let p = &mut *g_cache_guest_path.get();
-        let dir = &*g_cache_dir.get();
-        libc::snprintf(
-            p.as_mut_ptr().cast(),
-            p.len(),
-            c"%s/%s".as_ptr(),
-            dir.as_ptr().cast::<c_char>(),
-            kCacheFile.as_ptr(),
-        );
-        cbuf(p)
+// The guest resolver already checks main files and subcaches. The path dyld
+// sees and the optional restore list must never name a truncated prefix either.
+fn cache_path(out: &mut [u8], dir: &CStr, name: &CStr) -> bool {
+    let dir = dir.to_bytes();
+    let name = name.to_bytes_with_nul();
+    if dir.len() >= out.len() || name.len() > out.len() - dir.len() - 1 {
+        return false;
     }
+    out[..dir.len()].copy_from_slice(dir);
+    out[dir.len()] = b'/';
+    out[dir.len() + 1..][..name.len()].copy_from_slice(name);
+    true
+}
+
+fn cache_guest_path() -> &'static CStr {
+    // SAFETY: set together with g_cache_dir during single-threaded cache setup.
+    cbuf(unsafe { &*g_cache_guest_path.get() })
 }
 
 static g_wr_files: Global<[[u8; path::kMax]; kMaxWrFiles]> = Global::new([[0; path::kMax]; kMaxWrFiles]);
@@ -557,11 +559,11 @@ fn restore_metal_compositor(ro: &[vm::Range]) {
 fn restore_replaced_words(host_dir: &CStr) {
     let mut p = [0u8; path::kMax];
     let fname = if gpu::kept_from(c"backboardd") { c"idroid-restore-apps" } else { c"idroid-restore" };
-    // SAFETY: formats NUL-terminated path into p and opens the file.
-    let fd = unsafe {
-        libc::snprintf(p.as_mut_ptr().cast(), p.len(), c"%s/%s".as_ptr(), host_dir.as_ptr(), fname.as_ptr());
-        libc::open(p.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC)
-    };
+    if !cache_path(&mut p, host_dir, fname) {
+        return;
+    }
+    // SAFETY: cache_path produced a complete NUL-terminated path.
+    let fd = unsafe { libc::open(p.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         logf!("ikernel: no %s: the window server stays on the CPU", p.as_ptr().cast::<c_char>());
         return;
@@ -1550,6 +1552,14 @@ pub fn shared_cache_dir() -> &'static CStr {
 /// Maps every subcache found in the guest directory with the cache (resolved under the
 /// root). Fatal on failure.
 pub fn map_shared_cache(guest_dir: &CStr) {
+    // SAFETY: single-threaded cache setup, before any path is published.
+    let dir = unsafe { &mut *g_cache_dir.get() };
+    if guest_dir.to_bytes().len() >= dir.len()
+        || !cache_path(unsafe { &mut *g_cache_guest_path.get() }, guest_dir, kCacheFile)
+    {
+        fatal!("cache directory too long");
+    }
+    copy_cstr(dir, guest_dir.to_bytes());
     // SAFETY: single-threaded exec/startup cache reset.
     unsafe {
         *g_nknown.get() = 0;
@@ -1559,7 +1569,6 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         *g_nro_ranges.get() = 0;
         *g_cache_ready.get() = false;
         *g_cache_overflow.get() = false;
-        copy_cstr(&mut *g_cache_dir.get(), guest_dir.to_bytes());
     }
     g_nexec_maps.store(0, Ordering::Release);
     g_corecrypto_lo.store(0, Ordering::Relaxed);
@@ -2594,6 +2603,16 @@ mod tests {
         let mut next = Image::default();
         next.read_metadata(0x32, &[0; 24]);
         assert_eq!(next.uuid, [0; 16]);
+    }
+
+    #[test]
+    fn cache_path_requires_the_separator_and_terminator() {
+        let mut buf = [0xff; 8];
+        assert!(!cache_path(&mut buf[..7], c"/dir", c"ab"));
+        assert!(!cache_path(&mut buf[..4], c"/dir", c"ab"));
+        assert_eq!(buf, [0xff; 8]);
+        assert!(cache_path(&mut buf, c"/dir", c"ab"));
+        assert_eq!(cbuf(&buf), c"/dir/ab");
     }
 
     #[test]
