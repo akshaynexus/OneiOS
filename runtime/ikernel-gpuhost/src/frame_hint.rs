@@ -575,6 +575,7 @@ impl Sessions {
         }
         self.tids.clear();
         self.guest_tids.clear();
+        self.guest_target_ns = 0;
     }
 
     /// A frame the window drew at `now`, `actual_ns` after the compositor's swap, against a refresh of `period_ns`.
@@ -1035,6 +1036,7 @@ impl Sessions {
             }
             self.guest_asked.clear();
             self.guest_tids.clear();
+            self.guest_target_ns = 0;
             return None;
         }
         Some(self.ranked_guests())
@@ -2043,6 +2045,7 @@ mod tests {
         r.scan();
         assert_eq!(r.w().closed, [old]);
         assert!(r.hint.guest_tids.is_empty() && r.hint.guest_asked.is_empty());
+        assert_eq!(r.hint.guest_target_ns, 0);
         assert_eq!(r.hint.session, Some(1));
         assert_eq!(logged("refused"), 0);
     }
