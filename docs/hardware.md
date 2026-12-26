@@ -6783,6 +6783,8 @@ group zoom origins and retains the selected lens across asynchronous
 startup. The V54 profile uses the [HAL lens inventory](port-handoff/rear-hal.md)
 for optics, focus limits and still dimensions. On SM-S928B the wide and 5×
 sensors offer up to 4080×3060 and the other three offer up to 4000×3000.
+[Same-lens restarts](https://github.com/tiann/iDroid/commit/5dee2c6d)
+restore calibrated rear zoom before autofocus, including when changing frame rate.
 The HAL maps tap regions to the preview crop,
 clears stale AF triggers and seeds manual controls from live state. See
 [the camera bridge](../runtime/bridges/camera/README.md#native-ikernel-focus-exposure-and-flash).
