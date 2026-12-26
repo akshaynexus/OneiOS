@@ -1807,13 +1807,16 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 Sys::fail(d::EROFS_)
             } else if d::is_read_only_host_path(cbuf(&hp)) || casefold::crosses(cbuf(&hp), cbuf(&hp2)) {
                 Sys::fail(d::EXDEV_)
-            } else if libc::link(hp.as_ptr().cast(), hp2.as_ptr().cast()) == 0 {
-                Sys::ok(0)
             } else {
-                let e = path::link_fallback(cbuf(&hp), cbuf(&hp2), errno());
+                let e = if libc::link(hp.as_ptr().cast(), hp2.as_ptr().cast()) == 0 {
+                    0
+                } else {
+                    path::link_fallback(cbuf(&hp), cbuf(&hp2), errno())
+                };
                 if e != 0 {
                     Sys::fail(d::err(e))
                 } else {
+                    path::invalidate_sys_cache_host(cbuf(&hp2));
                     Sys::ok(0)
                 }
             }

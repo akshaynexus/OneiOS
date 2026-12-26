@@ -720,6 +720,7 @@ mod main_cpp {
             crate::commpage::init_session();
             crate::features::init();
             shm::init();
+            path::init_cache_epoch();
             crate::bsd_net::utun::init();
             bsd::sandbox::init();
             bsd_fs::init_volumes();
