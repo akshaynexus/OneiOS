@@ -788,7 +788,7 @@ fn denied(args: [u64; 3], addr: u64) -> Result<bool, c_int> {
     }
     let op = cbuf(&operation).to_bytes();
     let write = op.starts_with(b"file-write");
-    if !write && !op.starts_with(b"file-read") {
+    if !write && !op.starts_with(b"file-read") && op != b"file-test-existence" {
         return Ok(false);
     }
     let mut filter = [0u64; 2];
@@ -961,6 +961,12 @@ mod tests {
         assert!(!check(own, true));
         assert!(check(other, false));
         assert!(host_path_denied(c"/tmp/Users/darwin/Library/Containers/two/Data", false));
+        for (target, denied) in [(own, 0u64), (other, 1)] {
+            let op = put(128, c"file-test-existence");
+            let path = put(1536, target);
+            assert_eq!(syscall(2, &[out, 27, op, 1, path]), Sys::ok(0));
+            assert_eq!(handle(), denied);
+        }
 
         // Containerized non-root process cannot issue container tokens or set container paths (call 0x42).
         let cls = put(128, c"com.apple.sandbox.container");
