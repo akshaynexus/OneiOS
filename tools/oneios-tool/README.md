@@ -121,8 +121,8 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   reference pair, pass `--fwprep-ref` to both `fwprep` and `guest` builds, or run
   `oneios-tool build ikernel fwprep guest --guest-parts dns --fwprep-ref --out out/ikernel-ref`.
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
-- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench`
-  or omit `--guest-parts` for the eleven iOS parts. On a macOS host with the macOS SDK, opt-in
+- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app,installer,tests,netbench`
+  or omit `--guest-parts` for the twelve iOS parts. On a macOS host with the macOS SDK, opt-in
   `--gpu-parts bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` and
   `--guest-parts audio-mac,dns-mac,mac-input` builds the macOS audio HAL driver, DNS daemon and
   input helper under `out/ikernel/guest-mac/` (optionally staged into `lib/guest-mac/` in the

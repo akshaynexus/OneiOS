@@ -3050,6 +3050,33 @@ pub fn socket_ready(fd: c_int) {
     arm_waiting(fd, false);
 }
 
+/// A control connection replaces its placeholder file. Arm the regular
+/// watches and move the private EV_CLEAR duplicates to the connected file.
+pub(crate) fn control_socket_ready(fd: c_int) {
+    kev_hold!();
+    forget_socket(fd);
+    for i in 0..st().knote_end {
+        let k = kn(i);
+        if !k.used || k.dying || k.kev.ident != fd as u64 {
+            continue;
+        }
+        if k.edge_fd >= 0 {
+            let edge = k.edge_fd;
+            // The placeholder's edge watch was reserved but never armed.
+            if unsafe { crate::sys::dup3(fd, edge, libc::O_CLOEXEC) } < 0 {
+                ilog!(kMissing, "kevent: replacing control edge fd %d failed: errno %d", edge, errno());
+                continue;
+            }
+            let err = register_edge(i, edge);
+            if err != 0 {
+                ilog!(kMissing, "kevent: arming control edge fd %d failed: errno %d", edge, err);
+            }
+        } else if matches!(k.kev.filter, EVFILT_READ | EVFILT_WRITE) {
+            epoll_arm(i);
+        }
+    }
+}
+
 pub fn socket_gone(fd: c_int) {
     if !is_tracked_fd(fd) {
         return;
@@ -4869,6 +4896,36 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("knote for fd {fd} never became active");
+    }
+
+    #[test]
+    fn connecting_control_retargets_read_filters_to_packet_socket() {
+        test_ensure_epoll();
+        for flags in [EV_ADD, EV_ADD | EV_CLEAR] {
+            unsafe {
+                let q = kqueue_create().v0 as c_int;
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+                assert!(fd >= 0);
+                socket_waiting(fd);
+                let read = Kev { ident: fd as u64, filter: EVFILT_READ, flags, ..Kev::ZERO };
+                let mut events = [Kev::ZERO];
+                assert_eq!(kevent_call(q, &[read], &mut events, 0), Sys::ok(0));
+                let mut pair = [-1; 2];
+                assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()), 0);
+                assert_eq!(crate::sys::dup3(pair[0], fd, libc::O_CLOEXEC), fd);
+                libc::close(pair[0]);
+                let packet = [0u8, 0, 0, 2, 0x45];
+                assert_eq!(libc::write(pair[1], packet.as_ptr().cast(), packet.len()), packet.len() as isize);
+                control_socket_ready(fd);
+                assert_eq!(kevent_call(q, &[], &mut events, 1000), Sys::ok(1));
+                assert_eq!((events[0].ident, events[0].filter, events[0].data), (fd as u64, EVFILT_READ, 5));
+                assert_eq!(fd_closed(fd), 0);
+                assert_eq!(fd_closed(q), 0);
+                libc::close(fd);
+                libc::close(q);
+                libc::close(pair[1]);
+            }
+        }
     }
 
     #[test]

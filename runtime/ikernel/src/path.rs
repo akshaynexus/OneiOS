@@ -1572,6 +1572,45 @@ mod tests {
     }
 
     #[test]
+    fn extended_attribute_lists_expose_only_guest_names() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let file = test_root().join("private/var/list-attributes");
+        std::fs::write(&file, b"x").unwrap();
+        let path = c"/private/var/list-attributes".as_ptr() as u64;
+        let value = b"value";
+        assert_eq!(
+            syscall(B_setxattr, &[path, c"Subscription.Attributes".as_ptr() as u64, value.as_ptr() as u64, 5, 0, 0]),
+            Sys::ok(0)
+        );
+        let host = CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path, name and value are valid for the duration of the call.
+        assert_eq!(
+            unsafe { libc::setxattr(host.as_ptr(), c"user.idroid.mode".as_ptr(), value.as_ptr().cast(), 5, 0) },
+            0
+        );
+        let expected = b"Subscription.Attributes\0";
+        let size = expected.len() as u64;
+        assert_eq!(syscall(B_listxattr, &[path, 0, 0, 0]), Sys::ok(size));
+        let page = crate::vm::test_guest_page();
+        assert_eq!(syscall(B_listxattr, &[path, page, size - 1, 0]), Sys::fail(darwin::ERANGE_));
+        assert_eq!(syscall(B_listxattr, &[path, 1, size, 0]), Sys::fail(darwin::EFAULT_));
+        assert_eq!(syscall(B_listxattr, &[path, page, size, 0]), Sys::ok(size));
+        // SAFETY: the test guest page contains the bytes just copied out.
+        assert_eq!(unsafe { std::slice::from_raw_parts(page as *const u8, size as usize) }, expected);
+        let fd = syscall(B_open, &[path, 0, 0]);
+        assert_eq!(fd.err, 0);
+        assert_eq!(syscall(B_flistxattr, &[fd.v0, page, size, 0]), Sys::ok(size));
+        assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        assert_eq!(syscall(B_flistxattr, &[999_999, 0, 0, 0]), Sys::fail(darwin::EBADF_));
+        assert_eq!(syscall(B_listxattr, &[c"/missing-attributes".as_ptr() as u64, 0, 0, 0]).err, 2);
+    }
+
+    #[test]
     fn unsupported_compression_keeps_the_data_fork() {
         use crate::gen::*;
         if !crate::kevent::tests::isolated_kevent_test() {

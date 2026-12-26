@@ -709,6 +709,7 @@ mod main_cpp {
             crate::commpage::init_session();
             crate::features::init();
             shm::init();
+            crate::bsd_net::utun::init();
             bsd::sandbox::init();
             bsd_fs::init_volumes();
             if identity::mac() && scratch.is_null() && eq(program, c"/sbin/launchd") {
@@ -735,6 +736,8 @@ mod main_cpp {
             }
             ipc::init(first_pid);
             proc::init_first(first_pid);
+            crate::bsd_net::netagent::init();
+            crate::bsd_net::policy_session::init();
             crate::sysv_sem::init();
             memobj::init();
             iosurface::init();

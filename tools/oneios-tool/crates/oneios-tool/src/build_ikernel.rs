@@ -72,6 +72,7 @@ pub enum GuestPart {
     Dns,
     Gpsd,
     UltraIsland,
+    VpnAuth,
     CameraZoom,
     OneiosApp,
     Oneinstaller,
@@ -83,12 +84,13 @@ pub enum GuestPart {
     MacInput,
 }
 
-const V54_PARTS: [GuestPart; 7] = [
+const V54_PARTS: [GuestPart; 8] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::VpnAuth,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
 ];
@@ -109,7 +111,7 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -1125,7 +1127,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             fs::remove_dir(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
         }
     }
-    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_CAMERA_ZOOM] {
+    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_VPN_AUTH, pack::IKERNEL_CAMERA_ZOOM] {
         if source.join(optional).is_file() {
             continue;
         }
@@ -1527,6 +1529,7 @@ pub(crate) fn write_test_guest(guest: &Path, raw: bool) {
         ("usr/libexec/idroid-dns", "idroid-dns", 2, oneios_phone::ikernel::DNS_UDP_MARKER),
         ("usr/libexec/ikernel-gpsd", "com.apple.gpsd", 2, "com.apple.gpsd.ikernel"),
         (pack::IKERNEL_ISLAND, "org.oneios.UltraIsland", 6, "layout"),
+        (pack::IKERNEL_VPN_AUTH, "org.oneios.VPNAuth", 6, "VPN authentication status"),
         (pack::IKERNEL_CAMERA_ZOOM, "org.oneios.CameraZoom", 6, "camera zoom"),
         ("Applications/OneiOS.app/OneiOS", "org.oneios.ControlCenter", 2, "app"),
     ] {

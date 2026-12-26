@@ -433,6 +433,9 @@ pub enum Command {
         /// Replace the installed Ultra Island dylib in a stopped 24B156 root without changing settings or launchd
         #[arg(long, value_name = "PATH")]
         ultra_island: Option<PathBuf>,
+        /// Stage the signed guest VPN authentication helper.
+        #[arg(long, value_name = "FILE")]
+        vpn_auth: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -1685,6 +1688,7 @@ pub fn collect_update_items(
     registry: Option<&Path>,
     bundle: Option<&Path>,
     ultra_island: Option<&Path>,
+    vpn_auth: Option<&Path>,
 ) -> Result<Vec<UpdateItem>> {
     let mut items = Vec::new();
     let mut push_rt = |rel: &str, local: &Path| -> Result<()> {
@@ -1756,9 +1760,24 @@ pub fn collect_update_items(
             in_root: true,
         });
     }
+    if let Some(path) = vpn_auth {
+        let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+        validate_island_header(&bytes).context("--vpn-auth requires an arm64e Mach-O dylib")?;
+        let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("--vpn-auth signature: {e}"))?;
+        if !matches!(slices.as_slice(), [s] if s.identifier == "org.oneios.VPNAuth") {
+            bail!("--vpn-auth requires the signed OneiOS VPN authentication helper");
+        }
+        items.push(UpdateItem {
+            local: path.to_owned(),
+            rel: "usr/local/lib/liboneios-vpn-auth.dylib".into(),
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            mode: "0755",
+            in_root: true,
+        });
+    }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle or --ultra-island"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island or --vpn-auth"
         );
     }
     Ok(items)
@@ -2559,28 +2578,23 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
     }
-    let update_items = if let Command::Update {
-        gpuhost,
-        ikernel,
-        xnuhost,
-        runtime_files,
-        registry,
-        bundle,
-        ultra_island,
-    } = &command
-    {
-        Some(collect_update_items(
-            gpuhost.as_deref(),
-            ikernel.as_deref(),
-            xnuhost.as_deref(),
-            runtime_files,
-            registry.as_deref(),
-            bundle.as_deref(),
-            ultra_island.as_deref(),
-        )?)
-    } else {
-        None
-    };
+    let update_items =
+        if let Command::Update { gpuhost, ikernel, xnuhost, runtime_files, registry, bundle, ultra_island, vpn_auth } =
+            &command
+        {
+            Some(collect_update_items(
+                gpuhost.as_deref(),
+                ikernel.as_deref(),
+                xnuhost.as_deref(),
+                runtime_files,
+                registry.as_deref(),
+                bundle.as_deref(),
+                ultra_island.as_deref(),
+                vpn_auth.as_deref(),
+            )?)
+        } else {
+            None
+        };
     let allow_treble = matches!(
         &command,
         Command::Stage { allow_treble: true, .. }
@@ -4251,6 +4265,27 @@ mod tests {
     }
 
     #[test]
+    fn vpn_auth_update_rejects_unsigned_or_invalid_helpers() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let dir = std::env::temp_dir().join(format!("oneios-test-vpn-auth-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let payload = dir.join("helper.dylib");
+        let parsed = Cli::try_parse_from(["ikernel", "update", "--vpn-auth", payload.to_str().unwrap()]).unwrap();
+        assert!(matches!(parsed.cmd, Command::Update { vpn_auth: Some(ref path), .. } if path == &payload));
+        fs::write(&payload, b"invalid").unwrap();
+        assert!(collect_update_items(None, None, None, &[], None, None, None, Some(&payload)).is_err());
+        let unsigned = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
+        fs::write(&payload, unsigned).unwrap();
+        assert!(collect_update_items(None, None, None, &[], None, None, None, Some(&payload)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn update_existing_island_is_scoped_and_checks_original() {
         use clap::Parser;
         #[derive(Parser)]
@@ -4264,7 +4299,7 @@ mod tests {
         let payload = dir.join("new.dylib");
         let parsed = Cli::try_parse_from(["ikernel", "update", "--ultra-island", payload.to_str().unwrap()]).unwrap();
         assert!(matches!(parsed.cmd,Command::Update{ultra_island:Some(ref path),..} if path==&payload));
-        let collect = || collect_update_items(None, None, None, &[], None, None, Some(&payload));
+        let collect = || collect_update_items(None, None, None, &[], None, None, Some(&payload), None);
         fs::write(&payload, b"invalid").unwrap();
         assert!(collect().is_err());
         let header = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
@@ -4634,7 +4669,7 @@ mod tests {
         let reg = dir.join("registry.bin");
         fs::write(&gh, b"fake-gpuhost").unwrap();
         fs::write(&reg, b"fake-reg").unwrap();
-        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None, None).unwrap();
+        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None, None, None).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].rel, "bin/ikernel-gpuhost");
         assert_eq!(items[0].mode, "0755");
@@ -4647,7 +4682,7 @@ mod tests {
         let root_only = update_script(&items[1..], &[]);
         assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
         assert!(!root_only.contains("runtime.sha256"));
-        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None, None).is_err());
+        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None, None, None).is_err());
         let bundle = collect_update_items(
             None,
             None,
@@ -4666,6 +4701,7 @@ mod tests {
                 format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/OneiOS={}", gh.display()),
                 format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-3x.png={}", reg.display()),
             ],
+            None,
             None,
             None,
             None,

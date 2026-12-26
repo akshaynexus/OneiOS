@@ -904,6 +904,20 @@ Home icon center moved from about 69 points on 24B156 to 89 points on
 uses the observed pitch and symmetric margins. Guest preparation preserves
 the existing icon arrangement and any manually installed Ultra Island.
 
+## VPN consent on the software guest
+
+The signed `vpn-auth` guest helper is inserted into `nehelper` when present.
+For device-owner policy preflight, it reports `LAErrorPasscodeNotSet` only when
+AppleKeyStore explicitly reports the guest has no passcode and is unlocked
+since boot. All other evaluations retain the system implementation. The helper
+does not authorize a VPN or satisfy protected authentication requests.
+
+Build it with `oneios-tool build ikernel guest --guest-parts vpn-auth`.
+For a stopped iKernel session, stage it with
+`oneios-tool phone ikernel update --vpn-auth PATH`, together with the matching
+iKernel binary if the installed runtime lacks the insertion rule. VPN consent
+and tunnel activation need verification on the guest.
+
 Both scales:
 
 - 480x1040 and 720x1560 are not the point size of any iPhone. Apps and SpringBoard that lay out from the

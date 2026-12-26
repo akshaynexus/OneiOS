@@ -1326,6 +1326,11 @@ fn run_children(
         End::Stopped => {}
     }
     let n = supervisor::kill_all();
+    match super::vpn_routes::cleanup() {
+        Ok(0) => (),
+        Ok(count) => logi!("ikernel: removed {} private VPN routing rules", count),
+        Err(e) => loge!("ikernel: private VPN routing cleanup failed: {}", e),
+    }
     let code = supervisor::exit_code(end);
     logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
     code

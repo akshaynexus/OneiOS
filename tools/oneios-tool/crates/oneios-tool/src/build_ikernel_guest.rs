@@ -29,13 +29,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 11] = [
+const DEFAULT_PARTS: [GuestPart; 12] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::VpnAuth,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Installer,
@@ -43,13 +44,14 @@ const DEFAULT_PARTS: [GuestPart; 11] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 15] = [
+const ALL_PARTS: [GuestPart; 16] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::VpnAuth,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Oneinstaller,
@@ -3486,6 +3488,41 @@ pub(crate) fn plan_units(
                     sign_id: "org.oneios.netbench".into(),
                 });
             }
+            GuestPart::VpnAuth => {
+                let source = repo_root.join("userland/vpn-auth/OneiOSVPNAuth.m");
+                units.push(GuestUnit {
+                    cache_key: "vpn-auth".into(),
+                    label: "VPN authentication status".into(),
+                    sources: vec![require_file(&source)?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest/usr/local/lib/liboneios-vpn-auth.dylib"),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-fobjc-arc",
+                        "-dynamiclib",
+                        "-install_name",
+                        "/usr/local/lib/liboneios-vpn-auth.dylib",
+                        "-framework",
+                        "Foundation",
+                        "-framework",
+                        "LocalAuthentication",
+                        "-framework",
+                        "IOKit",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.VPNAuth".into(),
+                });
+            }
             GuestPart::UltraIsland => {
                 let dir = repo_root.join("userland/ultra-island");
                 units.push(GuestUnit {
@@ -4980,6 +5017,7 @@ int main(void) {
             ("guest/installer/idroid-installd.m", "int main(void) { return 0; }\n"),
             ("userland/ultra-island/ultra_island_geometry.c", ""),
             ("userland/ultra-island/UltraIslandTweak.m", ""),
+            ("userland/vpn-auth/OneiOSVPNAuth.m", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
             ("userland/ultra-island/ultra_island_targets.h", ""),
             ("userland/camera-zoom/CameraZoom.m", ""),

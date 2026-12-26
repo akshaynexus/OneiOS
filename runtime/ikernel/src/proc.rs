@@ -822,6 +822,7 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 // /usr/local/lib/liboneios-ultra-island.dylib. Inject it cleanly at spawn/exec time whenever the
 // dylib is present in the guest root (ikernel's AMFI policy already allows library insertion).
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
+const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
@@ -1039,11 +1040,22 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
         camera_zoom: wants_camera_zoom(path, true).is_some() && camera_zoom_dylib_exists(),
         ultra_island: is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists(),
     };
-    let n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    let mut n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    // nehelper needs the VPN authentication shim independently of Apple ID compatibility.
+    if path == b"/usr/libexec/nehelper" && n < out.len() {
+        if let Some(shim) = wants_vpn_auth_dylib(path, guest_regular_file_exists(kVpnAuthDylibPath)) {
+            out[n] = shim;
+            n += 1;
+        }
+    }
     if sapd_on && n != 0 && out[0] != kCameraZoomDylibPath.to_bytes() && out[0] != kUltraIslandDylibPath.to_bytes() {
         logf!("ikernel: sapd-compat: injecting %zu shim(s) into %s", n, program.as_ptr());
     }
     n
+}
+
+fn wants_vpn_auth_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    (exists && path == b"/usr/libexec/nehelper").then_some(kVpnAuthDylibPath.to_bytes())
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -1227,8 +1239,16 @@ pub fn linux_signal_to_darwin(sig: c_int) -> c_int {
     sig
 }
 
-const kSlotNames: [Option<&CStr>; 8] =
-    [Some(c"personas"), Some(c"fileports"), Some(c"audit"), Some(c"necp-offers"), None, None, None, None];
+const kSlotNames: [Option<&CStr>; 8] = [
+    Some(c"personas"),
+    Some(c"fileports"),
+    Some(c"audit"),
+    Some(c"necp-offers"),
+    Some(c"netagent"),
+    Some(c"necp-policies"),
+    None,
+    None,
+];
 
 pub(crate) fn set_pty_owner(number: u32, owner: Option<u32>) {
     // SAFETY: the shared process table is initialized before guest opens.
@@ -5606,6 +5626,14 @@ pub(crate) mod tests {
         assert_eq!(wants_camera_zoom(b"/Applications/Camera.app/PlugIns/CameraWidget.appex/CameraWidget", true), None);
         assert_eq!(wants_camera_zoom(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true), None);
     }
+    #[test]
+    fn vpn_auth_is_selected_only_for_nehelper() {
+        assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", true), Some(kVpnAuthDylibPath.to_bytes()));
+        assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", false), None);
+        assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nesessionmanager", true), None);
+        assert_eq!(wants_vpn_auth_dylib(b"/tmp/nehelper", true), None);
+    }
+
     #[test]
     fn springboard_gets_ultra_island_dylib_merged_cleanly_when_present() {
         if !isolated_guest_root("proc::tests::springboard_gets_ultra_island_dylib_merged_cleanly_when_present") {
