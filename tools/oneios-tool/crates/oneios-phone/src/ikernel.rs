@@ -38,6 +38,7 @@ use crate::log;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use oneios_fwprep::data::{airplay_clock_default, replaykit_codec_default, AIRPLAY_PREFS, REPLAYKIT_PREFS};
 pub use oneios_fwprep::launchd::DNS_UDP_MARKER;
+use oneios_package::pack;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
