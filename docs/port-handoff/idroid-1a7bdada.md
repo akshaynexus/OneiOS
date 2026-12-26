@@ -416,7 +416,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`3a6e355d`](https://github.com/tiann/iDroid/commit/3a6e355df5cfe5cadaccdbd0f004f1e6045b8799) | make newly created threads suspendable before entering guest code | Open in Rust. `signals.cpp`, `signals.h`, `threads.cpp` |
 | [`473c76eb`](https://github.com/tiann/iDroid/commit/473c76eb3caaa2c4e246e417fdc6b570bb2e9b62) | mach_port_deallocate ends a port set | Open in Rust. `ipc.cpp` |
 | [`5bbdb9b3`](https://github.com/tiann/iDroid/commit/5bbdb9b30f4741c1fd04c174108bfb1afb18f8ad) | move aside a StandBy Clock poster that has lost its role file too | Open in Rust fwprep. |
-| [`13b16d87`](https://github.com/tiann/iDroid/commit/13b16d87a2f8e17592aa8e2dc527e22e7f1f03b0) | NUL-terminate truncated pbi_comm, pbi_name, and pbsi_comm | Open in Rust. `bsd_proc.cpp` |
+| [`13b16d87`](https://github.com/tiann/iDroid/commit/13b16d87a2f8e17592aa8e2dc527e22e7f1f03b0) | NUL-terminate truncated pbi_comm, pbi_name, and pbsi_comm | `proc_name` exercises the short and long BSD info fields with full and truncated names. |
 | [`e174dd49`](https://github.com/tiann/iDroid/commit/e174dd49d59b3f969395b38137f18bed46d06959) | hold launchctl Status anywhere inside its dpkg stanza | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`1965163a`](https://github.com/tiann/iDroid/commit/1965163aac796737ebc4f81741ab7f18a5cc806c) | refuse overlapping CoW guards instead of clobbering orig_prot | Open in Rust. `memobj.cpp` |
 | [`90b596ce`](https://github.com/tiann/iDroid/commit/90b596ce225728193bf05249322a3618a3e19f49) | keep sidebar text dimmed in unfocused macOS windows | Open in Rust fwprep. |
