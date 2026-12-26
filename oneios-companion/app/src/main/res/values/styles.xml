@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- One UI's floating tab bar: SESL has one style for light and one for dark. -->
+    <style name="FloatingTabs" parent="@style/Widget.Design.Light.BottomNavigationView.Floating.IconText" />
+</resources>

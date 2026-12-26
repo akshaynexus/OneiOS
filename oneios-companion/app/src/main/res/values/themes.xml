@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- One UI look from io.github.tribalfs:oneui-design. It switches to its dark parent by itself. -->
+    <style name="Theme.OneiOSCompanion" parent="OneUITheme" />
+</resources>

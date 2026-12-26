@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The setup's state, its progress and its one button. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:paddingHorizontal="14dp"
+    android:paddingTop="24dp">
+
+    <TextView
+        android:id="@+id/setup_line"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:accessibilityLiveRegion="polite"
+        android:gravity="center"
+        android:minLines="2"
+        android:textColor="@color/text_secondary"
+        android:textSize="15sp" />
+
+    <androidx.appcompat.widget.SeslProgressBar
+        android:id="@+id/setup_bar"
+        style="@style/Widget.AppCompat.ProgressBar.Horizontal"
+        android:layout_width="match_parent"
+        android:layout_height="6dp"
+        android:layout_marginTop="12dp"
+        android:max="1000"
+        android:visibility="gone" />
+
+    <Button
+        android:id="@+id/setup_button"
+        style="@style/OneUI.ButtonStyleColored"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:backgroundTint="@color/oui_des_enabled_disabled_primary_color_selector"
+        android:minHeight="52dp"
+        android:text="Install" />
+</LinearLayout>

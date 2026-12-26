@@ -230,6 +230,7 @@ Resolved historical bringup issues and per-release test notes are tracked in [do
 | [`profiles/`](profiles) | Pinned IPSW manifests and per-device host profiles (`host-*.toml`) |
 | [`scripts/`](scripts) | Apple CDN fetchers, image assembly, release pipeline, and `tracker/sync-readme.sh` |
 | [`oneos/`](oneos) & [`app/`](app) | ABI contract and submodule for the OneOS companion app (`akshaynexus/OneOS`, branch `oneios`) |
+| [`oneios-companion/`](oneios-companion/README.md) | Android companion app: install iOS on the phone, switch to it, queue IPAs, runtime settings and shader cache backups |
 | [`docs/`](docs) | Architecture, build guide, hardware bringup, GPU stack, switches, device ports, and fork backport runbook |
 
 ---

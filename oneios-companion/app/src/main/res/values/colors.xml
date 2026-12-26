@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="page">@color/oui_des_round_and_bgcolor</color>
+    <color name="page_clear">#00F3F3F5</color>
+    <color name="card">#FFFFFF</color>
+    <color name="text_secondary">#6E6E73</color>
+    <color name="divider">#E3E3E6</color>
+    <color name="tabs_bg">#FFFFFF</color>
+</resources>
