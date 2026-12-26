@@ -2169,17 +2169,20 @@ pub fn prefer_mac_login_jpeg(root: &Path) -> Result<()> {
     rename(heic, backup)
 }
 
-/// Photos links its container to ~/Pictures. Create the missing target on a
-/// stopped guest without following a redirected home or changing existing entries.
-pub(crate) fn ensure_mac_pictures(root: &Path) -> Result<()> {
+/// Photos links its container to ~/Pictures and Foundation looks up ~/.Trash.
+/// Prepare the stopped guest without following a redirected home or changing existing entries.
+pub(crate) fn ensure_mac_home_directories(root: &Path) -> Result<()> {
     let home = crate::identity::real_dir(root, &format!("Users/{MAC_DEFAULT_USER}"))
         .ok_or_else(|| errorf!("expected a real macOS home directory"))?;
-    let path = home.join("Pictures");
-    match fs::DirBuilder::new().mode(0o700).create(&path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(path_err("mkdir", &path)(err)),
+    for name in ["Pictures", ".Trash"] {
+        let path = home.join(name);
+        if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&path) {
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(path_err("mkdir", &path)(err));
+            }
+        }
     }
+    Ok(())
 }
 
 /// Initialize the extracted macOS Data layout and local Aqua account.
@@ -2230,7 +2233,7 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
     ] {
         mkdir_all(root.join(dir), 0o755)?;
     }
-    ensure_mac_pictures(root)?;
+    ensure_mac_home_directories(root)?;
     // launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged,
     // and non-root users need execute permission on Preboot/Cryptexes to launch Safari and WebKit.
     for dir in [
@@ -3282,20 +3285,27 @@ mod tests {
         let root = TempDir::new();
         let home = root.join("Users/darwin");
         fs::create_dir_all(&home).unwrap();
-        ensure_mac_pictures(root.path()).unwrap();
+        ensure_mac_home_directories(root.path()).unwrap();
         let pictures = home.join("Pictures");
+        let trash = home.join(".Trash");
+        assert_eq!(fs::metadata(&trash).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(&pictures).unwrap().permissions().mode() & 0o777, 0o700);
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(trash.join("keep"), b"saved").unwrap();
         fs::remove_dir(&pictures).unwrap();
         symlink("my-photos", &pictures).unwrap();
-        ensure_mac_pictures(root.path()).unwrap();
+        ensure_mac_home_directories(root.path()).unwrap();
         assert_eq!(fs::read_link(&pictures).unwrap(), Path::new("my-photos"));
+        assert_eq!(fs::metadata(&trash).unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(fs::read(trash.join("keep")).unwrap(), b"saved");
 
         let other = TempDir::new();
         let redirected = TempDir::new();
         fs::create_dir(redirected.join("Users")).unwrap();
         symlink(other.path(), redirected.join("Users/darwin")).unwrap();
-        assert!(ensure_mac_pictures(redirected.path()).is_err());
+        assert!(ensure_mac_home_directories(redirected.path()).is_err());
         assert!(!other.join("Pictures").exists());
+        assert!(!other.join(".Trash").exists());
     }
 
     #[test]
