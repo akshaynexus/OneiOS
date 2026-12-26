@@ -14,9 +14,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 mod oneios_daemons;
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v32\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v31\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v32-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v33\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v32\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v33-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -86,7 +86,10 @@ const SIRI_SERVICES: &[&str] = &[
     "com.apple.modelcatalogd",
     "com.apple.modelmanagerd",
 ];
+// Fitness waits for its first availability query to com.apple.seymour before drawing the home screen.
+const FITCORE: &str = "com.apple.fitcore";
 const RESTORE_ONCE: &[&str] = &[
+    FITCORE,
     "com.apple.deviceconfigurationd",
     "com.apple.DeviceConfigurationAgent",
     RAPPORTD,
@@ -278,7 +281,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.spotlightknowledged.updater",
     "com.apple.parsecd",
     "com.apple.triald",
-    "com.apple.fitcore",
     "com.apple.fitcore.session",
     "com.apple.activityawardsd",
     "com.apple.activitysharingd",
@@ -490,6 +492,8 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v32-noapp\n"
+                        | b"p1-2-v31\n"
                         | b"p1-2-v31-noapp\n"
                         | b"p1-2-v30\n"
                         | b"p1-2-v30-noapp\n"
@@ -751,6 +755,12 @@ fn make_on_demand(job: &mut Dictionary, watch: bool) {
     job.remove("KeepAlive");
     if job.get("Label").and_then(Value::as_string) == Some("com.apple.symptomsd") {
         job.remove("WatchPaths");
+    }
+    if job.get("Label").and_then(Value::as_string) == Some(FITCORE) {
+        // Registration with apsd would wake FitCore at every boot after the first use.
+        if let Some(services) = job.get_mut("MachServices").and_then(Value::as_dictionary_mut) {
+            services.remove("com.apple.aps.seymour");
+        }
     }
     store_events::prune(job, watch);
 }
@@ -1300,6 +1310,14 @@ mod tests {
     }
 
     #[test]
+    fn fitness_restores_seymour_without_push_wake_or_session_job() {
+        for stamp in [b"p1-2-v32\n".as_slice(), b"p1-2-v32-noapp\n", b"p1-2-v31\n"] {
+            check_on_demand_migration(FITCORE, "com.apple.seymour", stamp);
+        }
+        assert!(disabled_labels(false).contains(&"com.apple.fitcore.session"));
+    }
+
+    #[test]
     fn stock_listeners_are_on_demand_and_respect_later_disables() {
         for (label, service) in [
             (RAPPORTD, "com.apple.PairingManager"),
@@ -1612,6 +1630,13 @@ mod tests {
         spec.insert("LaunchEvents".into(), dict([]));
         if label == "com.apple.symptomsd" {
             spec.insert("WatchPaths".into(), strs(&["/test"]));
+        }
+        if label == FITCORE {
+            spec.get_mut("MachServices")
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap()
+                .insert("com.apple.aps.seymour".into(), b(true));
         }
         let stock = dict([("LaunchDaemons", dict([(job, eager)]))]);
         let mut fresh = stock.as_dictionary().unwrap().clone();
