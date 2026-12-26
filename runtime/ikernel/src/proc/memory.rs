@@ -333,7 +333,7 @@ impl IdleHistory {
     }
 }
 
-fn idle_since(path: &[u8], dirty: Dirty, s: Status, now: i64) -> Option<i64> {
+fn idle_since(path: &[u8], dirty: Dirty, s: Status, held: i64, now: i64) -> Option<i64> {
     if s.effective != 0
         || s.assertion > 0
         || s.elevated
@@ -343,17 +343,30 @@ fn idle_since(path: &[u8], dirty: Dirty, s: Status, now: i64) -> Option<i64> {
     {
         return None;
     }
-    if !dirty.clean_idle() || dirty.clean_at <= 0 {
+    let tracked = dirty.flags & TRACKED != 0;
+    if tracked && dirty.clean_at <= 0 {
         return None;
     }
-    let since = dirty.clean_at.max(s.idle_since);
+    let managed = held > 0
+        && s.managed
+        && s.assigned
+        && s.idle_since > 0
+        && find(path, b".appex/").is_some()
+        && pressure_tier_for(path, false, false, false) == Some(0);
+    if !managed && !dirty.clean_idle() {
+        return None;
+    }
+    let mut since = dirty.clean_at.max(s.idle_since);
+    if managed {
+        since = since.max(held)
+    }
     let age = if dirty.flags & (DEFER | DEFER_ALWAYS) != 0 { 240 } else { 120 };
     if now.saturating_sub(since) < age * SECOND || protected_daemon(path) {
         return None;
     }
     let allowed = if find(path, b".appex/").is_some() {
         // The restrictive tier admits restartable widgets, posters and complications only.
-        pressure_tier_for(path, false, false, true) == Some(0)
+        managed || pressure_tier_for(path, false, false, true) == Some(0)
     } else {
         find(path, b".app/").is_none() && (path.starts_with(b"/usr/libexec/") || path.starts_with(b"/System/Library/"))
     };
@@ -374,7 +387,7 @@ impl Candidate {
             return None;
         }
         let path = cbuf(&p.path).to_bytes();
-        let since = idle_since(path, p.dirty, p.memstat, now)?;
+        let since = idle_since(path, p.dirty, p.memstat, p.held_since.load(Ordering::Acquire), now)?;
         Some(Self { pid: p.pid, host: p.host_pid, key: ShedHistory::key(path), since })
     }
 }
@@ -427,7 +440,22 @@ pub(super) fn reap_idle(now: i64) {
 mod idle_tests {
     use super::*;
     #[test]
+    fn managed_extensions_require_both_idle_and_suspension() {
+        let p = b"/A/Share.appex/Share";
+        let s = Status { assigned: true, managed: true, idle_since: SECOND, ..Status::default() };
+        let d = Dirty::default();
+        let now = 124 * SECOND;
+        assert_eq!(idle_since(p, d, s, 4 * SECOND, now), Some(4 * SECOND));
+        assert_eq!(idle_since(p, d, s, 4 * SECOND, now - 1), None);
+        assert_eq!(idle_since(p, d, s, 0, now), None);
+        assert_eq!(idle_since(p, d, Status { managed: false, ..s }, SECOND, now), None);
+        assert_eq!(idle_since(p, d, Status { idle_since: 5 * SECOND, ..s }, SECOND, now), None);
+        assert_eq!(idle_since(b"/A/Content.appex/com.apple.WebKit.WebContent", d, s, SECOND, now), None);
+        assert_eq!(idle_since(b"/A/Foo.app/Foo", d, s, SECOND, now), None);
+    }
+    #[test]
     fn idle_exit_limits_age_path_assertion_and_relaunch() {
+        let idle_since = |path: &[u8], d, s, now| super::idle_since(path, d, s, 0, now);
         let mut dirty = Dirty { flags: TRACKED | IDLE_EXIT, clean_at: SECOND, ..Dirty::default() };
         let mut s = Status::default();
         let bin = b"/usr/libexec/example";
