@@ -593,7 +593,7 @@ fn persona_find(t: *mut PersonaTable, a: &[u64]) -> Sys {
     Sys::ok(0)
 }
 
-fn persona_call(a: &[u64]) -> Sys {
+fn persona_call(th: *mut crate::signals::ThreadHost, a: &[u64]) -> Sys {
     // (operation, flags, kpersona_info* info, uid_t* id, size_t* idlen, char* path)
     let op = a[0] as u32;
     let t = personas();
@@ -610,7 +610,15 @@ fn persona_call(a: &[u64]) -> Sys {
             return Sys::fail(d::EFAULT_);
         }
     }
-    let current = proc::persona_of_pid(about);
+    // Only current-identity queries can see the caller's adopted voucher.
+    // PIDINFO and audit-token lookups refer to the process itself.
+    let current = if matches!(op, 4 | 5) {
+        ipc::thread_voucher_persona_by_key(crate::signals::caller_thread_key(th))
+            .filter(|&persona| persona != proc::kNoPersona)
+            .unwrap_or_else(|| proc::persona_of_pid(about))
+    } else {
+        proc::persona_of_pid(about)
+    };
     let mut requested = 0u32;
     if matches!(op, 3 | 5) && a[3] != 0 && !fetch(a[3], &mut requested) {
         return Sys::fail(d::EFAULT_);
@@ -975,7 +983,7 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
             }
         }
         B_coalition_info => Sys::fail(d::ENOTSUP_),
-        B_persona => persona_call(a),
+        B_persona => persona_call(c.th, a),
         B_fileport_makeport => fileport_makeport(a[0] as c_int, a[1]),
         B_fileport_makefd => fileport_makefd(a[0] as u32),
         B_csrctl => {
@@ -1102,6 +1110,42 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     #[test]
+    fn worker_voucher_identity_ends_before_the_next_work_item() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let port = ipc::ThreadPort::create();
+        // SAFETY: the block stays live for all synthetic calls.
+        let mut th: crate::signals::ThreadHost = unsafe { core::mem::zeroed() };
+        th.set_thread_port(port);
+        let mut c = Ctx { th: &mut th, uc: ptr::null_mut() };
+        let p = crate::vm::test_guest_page();
+        let get = |th| persona_call(th, &[4, 0, 0, p, 0, 0]);
+        let pid_info = |th| persona_call(th, &[6, 0, p + 512, 0, 0, 0]);
+        let initial = get(c.th);
+        let process = pid_info(c.th);
+        let voucher = ipc::kobject_port(Kobj::kVoucher, 1000);
+        assert_eq!(crate::bsd::bsd(&mut c, B_bsdthread_ctl, &[0x100, 0, voucher.into(), 2]), Sys::ok(0));
+        ipc::port_deallocate(voucher);
+        assert_eq!(get(c.th), Sys::ok(0));
+        let mut id = 0u32;
+        assert!(fetch(p, &mut id));
+        assert_eq!(id, 1000);
+        assert_eq!(persona_call(c.th, &[5, 0, p + 64, 0, 0, 0]), Sys::ok(0));
+        assert!(fetch(p + 68, &mut id));
+        assert_eq!(id, 1000);
+        assert_eq!(pid_info(c.th), process);
+        crate::threads::clear_worker_voucher(port);
+        assert_eq!(get(c.th), initial);
+        assert_eq!(ipc::thread_voucher_persona_by_key(port.key), None);
+        assert_eq!(crate::bsd::bsd(&mut c, B_bsdthread_ctl, &[0x100, 0, u32::MAX.into(), 2]), Sys::fail(d::ENOENT_));
+        port.terminate(port.name);
+    }
+
+    #[test]
     fn persona_search_combines_filters_and_counts_matches_before_copying() {
         if !crate::kevent::tests::isolated_kevent_test() {
             return;
@@ -1115,7 +1159,7 @@ mod tests {
             persona_fill(&mut query, id, kind, 501, name);
             assert!(send_value(p, &query));
             assert!(send_value(p + 512, &cap));
-            let result = persona_call(&[op, 0, p, dest, p + 512, 0]);
+            let result = persona_call(ptr::null_mut(), &[op, 0, p, dest, p + 512, 0]);
             let mut total = 0u64;
             assert!(fetch(p + 512, &mut total));
             (result, total)
@@ -1146,10 +1190,10 @@ mod tests {
         persona_fill(&mut info, 2345, 5, 501, b"example");
         assert!(send_value(page, &info));
         let bad = Sys::fail(d::EFAULT_);
-        assert_eq!(persona_call(&[1, 0, page, u64::MAX, 0, 0]), bad);
-        assert_eq!(persona_call(&[5, 0, 0, page + 4, 0, 0]), Sys::fail(d::ESRCH_));
-        assert_eq!(persona_call(&[1, 0, page, page + 512, 0, 0]), Sys::ok(0));
-        assert_eq!(persona_call(&[5, 0, u64::MAX, page + 4, 0, 0]), bad);
+        assert_eq!(persona_call(ptr::null_mut(), &[1, 0, page, u64::MAX, 0, 0]), bad);
+        assert_eq!(persona_call(ptr::null_mut(), &[5, 0, 0, page + 4, 0, 0]), Sys::fail(d::ESRCH_));
+        assert_eq!(persona_call(ptr::null_mut(), &[1, 0, page, page + 512, 0, 0]), Sys::ok(0));
+        assert_eq!(persona_call(ptr::null_mut(), &[5, 0, u64::MAX, page + 4, 0, 0]), bad);
         assert_eq!(zero_guest(0, 8), bad);
         assert_eq!(zero_guest(page, usize::MAX), bad);
         let s = AuditSession { asid: 47, ..Default::default() };

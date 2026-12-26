@@ -74,6 +74,9 @@ pub struct ThreadHost {
     /// What the thread asked the scheduler for (qos.rs), and the nice it has without that (threads.rs).
     pub(crate) sched_state: AtomicU32,
     pub(crate) base_nice: AtomicI32,
+    // Published with a suspended pthread's port. Its final resume clears
+    // eligibility under the same guard used to hand vouchers to a peer.
+    unstarted: AtomicBool,
 }
 
 impl ThreadHost {
@@ -404,6 +407,33 @@ pub(crate) fn with_thread(port: u32, f: impl FnOnce(&ThreadHost)) -> bool {
     // SAFETY: a listed block, under the lock its owner takes to leave the list.
     f(unsafe { &*th });
     true
+}
+
+pub(crate) fn caller_thread_key(caller: *mut ThreadHost) -> u64 {
+    let th = if caller.is_null() { current_thread() } else { caller };
+    if th.is_null() {
+        return 0;
+    }
+    // SAFETY: the syscall context or TLS names this caller's live block.
+    unsafe { (*th).thread_port_key.load(Ordering::Acquire) }
+}
+
+/// The retirement lock also serializes a peer voucher change with the
+/// final startup resume, which closes the window before it wakes the thread.
+pub(crate) fn with_thread_voucher_target(
+    port: u32,
+    caller: *mut ThreadHost,
+    f: impl FnOnce(u64, bool) -> c_int,
+) -> Option<c_int> {
+    let caller = if caller.is_null() { current_thread() } else { caller };
+    let _guard = RetiredHold::new();
+    let th = live_find(port);
+    if th.is_null() {
+        return None;
+    }
+    // SAFETY: the block cannot be retired while the callback runs.
+    let target = unsafe { &*th };
+    Some(f(target.thread_port_key.load(Ordering::Acquire), th == caller || target.unstarted.load(Ordering::Acquire)))
 }
 
 fn futex(w: &AtomicI32, op: c_int, val: i32, ts: *const libc::timespec) -> libc::c_long {
@@ -1034,6 +1064,7 @@ pub(crate) fn startup_enter(th: *mut ThreadHost, regs: &crate::threads::GuestReg
         m.pc = regs.pc;
         (*th).tsd = regs.x18;
         if suspended && live_has(th) {
+            (*th).unstarted.store(true, Ordering::Release);
             word(&raw mut (*th).suspend_count).fetch_add(1, Ordering::SeqCst);
         }
         call_enter(th, uc);
@@ -1365,6 +1396,8 @@ pub fn thread_resume_port(port: u32) -> c_int {
         match count.compare_exchange(c, c - 1, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => {
                 if c == 1 {
+                    // SAFETY: the live block is pinned by RetiredHold through the wake.
+                    unsafe { (*th).unstarted.store(false, Ordering::Release) };
                     futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
                 }
                 return 0;
@@ -1600,6 +1633,7 @@ pub fn thread_prepare() -> *mut ThreadHost {
     unsafe {
         core::ptr::write_bytes(th.cast::<u8>(), 0, offset_of!(ThreadHost, fast_q));
         (*th).thread_port_key.store(0, Ordering::Relaxed);
+        (*th).unstarted.store(false, Ordering::Relaxed);
         (*th).fast_uc.uc_mcontext.fault_address = 0;
         (*th).magic = ThreadHost::kMagic;
         (*th).host_x18 = x18;
@@ -2755,6 +2789,7 @@ pub fn guest_signals_on_fork(th: *mut ThreadHost) {
             (*th).pending_sigs = 0;
             (*th).has_sigsuspend_restore = 0;
             (*th).can_restart = 0;
+            (*th).unstarted.store(false, Ordering::Relaxed);
             // The thread that forked may have been suspended, or asked to end: not its copy.
             (*th).suspend_count = 0;
             (*th).stopped = 0;
@@ -3327,13 +3362,26 @@ mod tests {
             live_add(raw);
             startup_enter(raw, &regs, suspended);
             th.set_thread_port(port);
-            if !suspended {
+            let eligible = |caller| {
+                with_thread_voucher_target(port.name, caller, |key, allowed| {
+                    assert_eq!(key, port.key);
+                    c_int::from(allowed)
+                })
+            };
+            assert_eq!(eligible(raw), Some(1));
+            assert_eq!(eligible(null_mut()), Some(c_int::from(suspended)));
+            if suspended {
+                assert_eq!(thread_suspend_port(port.name), 0);
+                assert_eq!(thread_resume_port(port.name), 0);
+                assert_eq!(eligible(null_mut()), Some(1));
+            } else {
                 assert_eq!(thread_suspend_port(port.name), 0);
             }
             let mut out = [0u64; 34];
             assert_eq!(thread_get_state_port(port.name, 6, out.as_mut_ptr().cast(), &mut 68), 0);
             assert_eq!((&out[..8], out[18], out[31], out[32]), (&regs.x[..], regs.x18, regs.sp, regs.pc));
             assert_eq!(thread_resume_port(port.name), 0);
+            assert_eq!(eligible(null_mut()), Some(0));
             startup_leave(raw);
             assert_eq!(th.call_state, 0);
             assert!(th.in_call.is_null());

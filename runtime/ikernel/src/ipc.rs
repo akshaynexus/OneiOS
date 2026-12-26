@@ -299,6 +299,7 @@ struct Port {
     kind: Kind,
     kobj: Kobj,
     kobj_data: u64,
+    thread_voucher: u64,        // a thread's adopted send right, held independently of its guest name
     interest_wake: u64,         // tagged wake port for both interests and matching iterators
     interest_service: u32,      // retained provider port for kIoInterest
     interest_active: bool,      // the registration reply has been received
@@ -2098,6 +2099,10 @@ fn kill_port(id: u32, wake_self: bool) {
     let p_gen = unsafe {
         (*p).alive = false;
         (*p).recv_task = -1;
+        if (*p).thread_voucher != 0 {
+            let old = core::mem::take(&mut (*p).thread_voucher);
+            drop_send(port_for_key(old));
+        }
         let msgs = core::mem::replace(&mut (*p).head, ptr::null_mut());
         (*p).tail = ptr::null_mut();
         (*p).count = 0;
@@ -4452,6 +4457,99 @@ impl ThreadPort {
             }
         }
     }
+}
+
+// The caller transfers one acquired send right (or null) under the IPC lock.
+// Keeping the new right before releasing the old one permits re-adoption.
+fn adopt_voucher(thread: u32, voucher: u32) {
+    // SAFETY: thread was checked by ThreadPort::owned_id under this same lock.
+    let old = unsafe { core::mem::replace(&mut (*port_ptr(thread)).thread_voucher, port_key(voucher)) };
+    drop_send(port_for_key(old));
+}
+
+pub(crate) fn thread_set_voucher_by_key(key: u64, name: u32) -> c_int {
+    let _h = IpcHold::new();
+    let thread = ThreadPort { name: 0, key }.owned_id();
+    if thread == 0 {
+        return 4;
+    }
+    if name == kDead {
+        return 17;
+    }
+    let id = if name == 0 {
+        0
+    } else {
+        let Some(id) = voucher_id(name) else { return 4 };
+        // SAFETY: voucher_id validated the live voucher under the IPC lock.
+        unsafe { (*port_ptr(id)).srights += 1 };
+        id
+    };
+    adopt_voucher(thread, id);
+    0
+}
+
+pub(crate) fn thread_voucher_persona_by_key(key: u64) -> Option<u32> {
+    let _h = IpcHold::new();
+    let thread = ThreadPort { name: 0, key }.owned_id();
+    if thread == 0 {
+        return None;
+    }
+    // SAFETY: the lock keeps the thread and its adopted voucher live.
+    unsafe {
+        let id = port_for_key((*port_ptr(thread)).thread_voucher);
+        if id == 0 {
+            return None;
+        }
+        let p = port_ptr(id);
+        ((*p).kind == Kind::kKobj && (*p).kobj == Kobj::kVoucher).then_some((*p).kobj_data as u32)
+    }
+}
+
+pub(crate) fn thread_get_voucher(name: u32) -> Result<u32, c_int> {
+    let _h = IpcHold::new();
+    let thread = port_for_key(ThreadPort::send_key(name));
+    // SAFETY: port_for_key validates the slot generation under the IPC lock.
+    unsafe {
+        if thread == 0 || (*port_ptr(thread)).kind != Kind::kKobj || (*port_ptr(thread)).kobj != Kobj::kThread {
+            return Err(4);
+        }
+        let id = port_for_key((*port_ptr(thread)).thread_voucher);
+        if id == 0 {
+            return Ok(0);
+        }
+        (*port_ptr(id)).srights += 1;
+        Ok(insert(id, R_SEND))
+    }
+}
+
+// MIG consumes the descriptor even on a disallowed target. A valid right
+// to a non-voucher converts to a null voucher, as do null and dead names.
+pub(crate) fn thread_set_voucher(key: u64, name: u32, disposition: u8, eligible: bool) -> c_int {
+    if !matches!(disposition, 17 | 19 | 20) {
+        return 17;
+    }
+    let _h = IpcHold::new();
+    let mut id = 0;
+    let mut right = R_NONE;
+    if !copyin(name, disposition.into(), &mut id, &mut right) {
+        return 17;
+    }
+    // SAFETY: copyin returned either a live right under the IPC lock or a sentinel.
+    let valid = id != 0
+        && id != kDead
+        && right == R_SEND
+        && unsafe { (*port_ptr(id)).kind == Kind::kKobj && (*port_ptr(id)).kobj == Kobj::kVoucher };
+    if !valid {
+        release_right(id, right);
+        id = 0;
+    }
+    let thread = if eligible { ThreadPort { name: 0, key }.owned_id() } else { 0 };
+    if thread == 0 {
+        drop_send(id);
+        return 4;
+    }
+    adopt_voucher(thread, id);
+    0
 }
 
 // IOSurfaces can outlive both the producing task and its name for a shared GPU
@@ -7303,6 +7401,58 @@ mod tests {
         let _h = IpcHold::new();
         assert!(keys.into_iter().all(|key| port_for_key(key) == 0));
         assert!(G_DOOMED.with(Cell::get).is_none());
+    }
+
+    #[test]
+    fn thread_vouchers_survive_name_loss_and_release_on_retirement() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let th = ThreadPort::create();
+        let name = kobject_port(Kobj::kVoucher, 1001);
+        let first = object_key(name);
+        let live = |key| {
+            let _h = IpcHold::new();
+            port_for_key(key) != 0
+        };
+        assert_eq!(thread_get_voucher(th.name), Ok(0));
+        assert_eq!(thread_voucher_persona_by_key(th.key), None);
+        assert_eq!(thread_set_voucher_by_key(th.key, name), 0);
+        assert_eq!(port_deallocate(name), 0);
+        assert_eq!(thread_voucher_persona_by_key(th.key), Some(1001));
+        let copy = thread_get_voucher(th.name).unwrap();
+        assert_eq!(object_key(copy), first);
+        assert_eq!(thread_set_voucher_by_key(th.key, copy), 0);
+        assert_eq!(thread_set_voucher_by_key(th.key, kDead), 17);
+        assert_eq!(thread_set_voucher_by_key(th.key, kTaskName), 4);
+        assert_eq!(thread_set_voucher(th.key, copy, 18, true), 17);
+        assert_eq!(thread_set_voucher(th.key, copy, 17, false), 4);
+        assert_eq!(port_deallocate(copy), 15);
+        assert_eq!(thread_voucher_persona_by_key(th.key), Some(1001));
+
+        let moved = kobject_port(Kobj::kVoucher, 1002);
+        let second = object_key(moved);
+        assert_eq!(thread_set_voucher(th.key, moved, 17, true), 0);
+        assert!(!live(first));
+        assert_eq!(port_deallocate(moved), 15);
+        assert_eq!(thread_voucher_persona_by_key(th.key), Some(1002));
+        assert_eq!(thread_set_voucher(th.key, kTaskName, 19, true), 0);
+        assert_eq!(thread_get_voucher(th.name), Ok(0));
+        assert!(!live(second));
+
+        let last = kobject_port(Kobj::kVoucher, 1003);
+        let key = object_key(last);
+        assert_eq!(thread_set_voucher_by_key(th.key, last), 0);
+        assert_eq!(port_deallocate(last), 0);
+        assert_eq!(port_deallocate(th.name), 0);
+        assert_eq!(thread_voucher_persona_by_key(th.key), Some(1003));
+        let restored = th.restore();
+        let copy = thread_get_voucher(restored.name).unwrap();
+        assert_eq!(object_key(copy), key);
+        assert_eq!(port_deallocate(copy), 0);
+        restored.terminate(restored.name);
+        assert_eq!(thread_voucher_persona_by_key(th.key), None);
+        assert!(!live(key));
     }
 
     #[test]

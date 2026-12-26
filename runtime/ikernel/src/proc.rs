@@ -2089,6 +2089,14 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         th = thread_prepare();
     }
     guest_signals_on_exec(th);
+    // An exec retains the host thread, but the replacement image gets a
+    // fresh Mach thread object. Do not leak an adopted voucher or touch a
+    // recycled TSD name. terminate verifies both task and generation.
+    // SAFETY: th is the current thread's initialized block.
+    let old = unsafe { (*th).thread_port() };
+    if old.key != 0 {
+        old.terminate(old.name);
+    }
     let thread_port = ipc::ThreadPort::create();
     // SAFETY: th is this thread's live ThreadHost block.
     unsafe {
