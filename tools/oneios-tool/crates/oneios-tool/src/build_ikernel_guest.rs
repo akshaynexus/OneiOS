@@ -383,6 +383,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
         concat!(
             include_str!("../../../../../userland/camera-zoom/route_metadata.inc"),
+            include_str!("../../../../../userland/ikernel-camera/allocator_trace_gate.inc"),
+            include_str!("../../../../../userland/ikernel-camera/allocator_trace.inc"),
             include_str!("../../../../../userland/ikernel-camera/formats.inc"),
             include_str!("../../../../../userland/ikernel-camera/movie_rate_set.inc"),
             "\n",
@@ -1108,6 +1110,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    BOOL selected = oneios_select_format_locked(state, wanted, &retired);\n",
             "    if (selected) {\n",
             "      state->zoomVideoMode = mode;\n",
+            "      oneios_allocator_trace_arm_locked(state, mode);\n",
             "      oneios_scope_movie_bounds(&state->movieRateBounds, state->role, previousIndex != wanted);\n",
             "    }\n",
             "    if (retired >= 0) oneios_unpublish_locked(state);\n",
@@ -2546,6 +2549,15 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  NSMutableArray *streams = [NSMutableArray array];\n",
             "  NSArray *devices = [profile isKindOfClass:[NSDictionary class]] ? profile[@\"AVCaptureDevices\"] : nil;\n",
             "  if (![devices isKindOfClass:[NSArray class]]) return -12780;\n",
+            "  for (id d in devices) {\n",
+            "    if (![d isKindOfClass:[NSDictionary class]]) continue;\n",
+            "    id dedicatedVideo = d[@\"iDroidSeparateVideoTransport\"], role = d[@\"iDroidCameraRole\"];\n",
+            "    if ([dedicatedVideo isKindOfClass:[NSNumber class]] && [dedicatedVideo boolValue] &&\n",
+            "        [role isKindOfClass:[NSNumber class]] && [role unsignedIntValue] == ONEIOS_ROLE_WIDE) {\n",
+            "      oneios_install_allocator_trace();\n",
+            "      break;\n",
+            "    }\n",
+            "  }\n",
             "  NSMutableDictionary *lensByRole = [NSMutableDictionary dictionary];\n",
             "  struct OneIOSZoomInventory zoomInventory = {0};\n",
             "  for (NSDictionary *device in devices) {\n",
@@ -5551,6 +5563,24 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert!(status.success());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_bounds_allocator_trace() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
+        let exe = std::env::temp_dir().join(format!("oneios-camera-allocator-{}", std::process::id()));
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let output = Command::new(cc)
+            .current_dir(dir)
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "allocator_trace_test.c", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let status = Command::new(&exe).status().unwrap();
+        let _ = fs::remove_file(exe);
+        assert!(status.success());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn camera_provider_selects_profile_named_formats() {
@@ -6371,6 +6401,9 @@ int main(void) {
             "CMVideoFormatDescriptionCreate(NULL, 0x34323066u, previewWidth, previewHeight",
             "oneios_install_still_sink();",
             "oneios_install_preview();",
+            "oneios_install_allocator_trace();",
+            "oneios_allocator_trace_arm_locked(state, mode);",
+            "geometricDistortionCorrectionOnPreviewOutputEnabled",
             "port->standbyPort = grouped",
             "oneios_install_transport_ports();",
             "oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, st->groupWideBase)",
