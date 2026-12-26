@@ -309,6 +309,10 @@ pub fn guest_crashed(sig: c_int) -> ! {
     // SAFETY: plain libc calls; the parent's wait sees the signal.
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
+        let mut set = core::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, sig);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, core::ptr::null_mut());
         libc::raise(sig);
         libc::_exit(128 + sig)
     }

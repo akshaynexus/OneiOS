@@ -787,7 +787,8 @@ fn deliver_guest_signal_frame(
             && (*th).altstack_sp != 0
             && (*th).altstack_size >= frame_size + 128
         {
-            frame_sp = ((*th).altstack_sp + (*th).altstack_size - frame_size) & !15u64;
+            let Some(top) = (*th).altstack_sp.checked_add((*th).altstack_size) else { return false };
+            frame_sp = (top - frame_size) & !15u64;
             use_alt = true;
         } else {
             if m.sp < frame_size + 128 {
@@ -852,14 +853,9 @@ fn deliver_guest_signal_frame(
             }
         }
 
-        if fault {
-            // The stack may be what faulted (it ran into its guard page). Then there is no frame, as XNU's sendsig
-            // gives up, and the process ends.
-            if !crate::bsd_sysctl::copy_out(frame_sp, (&raw const frame).cast(), size_of::<DarwinSigFrame>()) {
-                return false;
-            }
-        } else {
-            ptr::copy_nonoverlapping((&raw const frame).cast::<u8>(), frame_sp as *mut u8, size_of::<DarwinSigFrame>());
+        // A signal can arrive as the guest stack crosses its guard page.
+        if !trap::copy_out(frame_sp, (&raw const frame).cast(), size_of::<DarwinSigFrame>()) {
+            return false;
         }
 
         let mut new_dmask = saved_dmask | act.mask;
@@ -1005,9 +1001,10 @@ fn deliver_pending_guest_signal(th: *mut ThreadHost, uc: *mut ucontext_t) {
                     (*uc).uc_mcontext.regs[16] = (*th).restart_x16;
                     (*uc).uc_mcontext.pstate = (*th).restart_pstate;
                 }
-                if deliver_guest_signal_frame(th, uc, dsig, &act, &si_copy, sender_pid, restore_mask, false) {
-                    return;
+                if !deliver_guest_signal_frame(th, uc, dsig, &act, &si_copy, sender_pid, restore_mask, false) {
+                    trap::guest_crashed(libc::SIGILL);
                 }
+                return;
             }
         }
         if from_sigsuspend {
@@ -1633,9 +1630,12 @@ pub fn current_thread() -> *mut ThreadHost {
 pub fn log_guest_frames(mut fp: u64) {
     // Frame-pointer walk through guest frames.
     let mut i: c_int = 0;
-    while i < 32 && vm::in_guest(fp) && (fp & 7) == 0 {
-        // SAFETY: fp is an aligned guest address (guest memory is this process's).
-        let (next, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
+    while i < 32 && vm::range_in_guest(fp, 16) && fp & 7 == 0 {
+        let mut pair = [0u64; 2];
+        if !read_guest(fp, pair.as_mut_ptr().cast(), 16) {
+            break;
+        }
+        let [next, ret] = pair;
         logf!("  frame %2d %#llx", i, ret & 0x0000007FFFFFFFFF);
         if next <= fp {
             break;
@@ -3251,6 +3251,9 @@ mod tests {
             let (ok, uc) = deliver(&mut th, 10, &info(libc::BUS_ADRERR, at + 24), at + vm::kPage + 64);
             assert!(!ok);
             assert_eq!(uc.uc_mcontext.pc, at + 0x40);
+            let mut blocked = uc;
+            assert!(!deliver_guest_signal_frame(&mut th, &mut blocked, 30, &caught, core::ptr::null(), 7, 0, false));
+            log_guest_frames(at);
             libc::munmap(sp, 4 * vm::kPage as usize);
         }
         vm::mark(at, 4 * vm::kPage, false);
