@@ -3160,6 +3160,23 @@ The sender now starts independently of the read-only index query and retains pen
 recovery work. See [Safari and AirPlay playback](port-handoff/boot45-playback.md)
 for the separate media cache and renderer waits.
 
+#### Recovering a disconnected native speaker
+
+On the Galaxy S26 Ultra SM-S948B ([#623](https://github.com/akshaynexus/OneiOS/issues/623),
+Android 17, iKernel 27.3 24C69, runtime 0.1.121), nonzero PCM reached AAudio and the live
+speaker index reached 15/15. After two pauses the MMAP read position stopped advancing for
+300 ms. At fallback, 75,776 frames appeared outstanding and the helper dropped 3,776 while
+rewinding into its 72,000-frame ring. The shared mixer opened, then the speaker socket broke.
+The guest kept sending audio. xnuhost rejected another 5,989,376 frames with `EPIPE`.
+The trace does not establish why the helper disconnected.
+
+On fallback the writer now requeues at most one MMAP buffer of accepted audio (6,144 frames
+on this phone) plus any unwritten suffix and the PCM still in the ring. A retryable mixer
+open failure inside the initial wait now preserves the request and queued playback.
+Host-tested only, not booted. After staging `bin/oneios-audio`, play short sounds across a pause
+and check that played frames advance after fallback. Check the iOS slider and mute, then verify
+One UI returns to its saved Media volume.
+
 #### Quiet gaps between native sounds
 
 The S24 Ultra session 63 reports exactly 5,846,656 frames received and played from
@@ -3624,6 +3641,8 @@ a PC boot with the null back end), the round trip through air.
   what it asks, the HAL taking at most 720 frames; no `Cannot set audio buffer frame size`.
 - Beside One UI: `bridgectl audio /data/local/tmp/oneios-audio 12` (the probe, the path) and `bridgectl audio-loop
   /data/local/tmp/oneios-audio 10` (the round trip); then the keyboard-click recording above, before and after.
+
+<a id="ikernel-takeover-speaker-handoff"></a>
 
 ### iKernel takeover host speaker volume (fix-native-audio-volume, 2026-12-21; host-tested, not phone-booted)
 

@@ -175,3 +175,12 @@ newest 250 ms for the stream and takes the stream when the open returns. A `NO_S
 and xnuhost's rejected periods, are counted in one line per 10 s instead of one per packet. The microphone's
 linger (`ONEIOS_AUDIO_MIC_LINGER_S`) is unchanged. `docs/hardware.md` section 6, "Takeover speaker: AAudio
 NO_SERVICE, periods rejected", has the lines and the tests.
+
+## Native speaker recovery after a pause
+
+The [SM-S948B playback failure](../../docs/hardware.md#recovering-a-disconnected-native-speaker)
+showed a stale MMAP read position after a pause. The helper now limits replay to what the
+endpoint could still hold and retries a prompt mixer disconnect. This needs no guest image change.
+
+Host-tested only, not booted. From `runtime/` run
+`cargo test --locked -p onebridges --lib -- native_mmap_stale_read native_stalled_mmap`.

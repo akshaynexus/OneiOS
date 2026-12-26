@@ -302,14 +302,11 @@ the path before). Beside One UI (system_server runs: `bridgectl audio`) it is no
 system_server runs`): there the volume is AudioService's.
 
 Native iKernel playback starts on the first complete IDAU frame. For 48 kHz interleaved stereo S16,
-`AU_START_PASSTHROUGH` in `AU_START.reserved` tells the helper to copy the volume-adjusted PCM to AAudio
-unchanged, including quiet samples and partial chunks. Without a verified handoff, native playback keeps Android's
-speaker level, including mute, across opens and route changes. Hosted virtio-snd keeps its clock correction, fades
-and 500 ms ring.
-
-[iKernel takeover](../../docs/hardware.md#ikernel-takeover-speaker-handoff): AU_NATIVE_LEVEL_PCM carries
-unscaled stereo with IDVL f32 bits in value. Only the receive loop can take or release the temporary MEDIA index;
-the detached diagnostics worker never writes. Test with `cargo test -p onebridges --lib speaker_handoff`.
+`AU_START_PASSTHROUGH` in `AU_START.reserved` preserves the volume-adjusted PCM, including quiet samples
+and partial chunks. [iKernel takeover](../../docs/hardware.md#ikernel-takeover-speaker-handoff) uses the
+same temporary live speaker index and restore rules as hosted output. `AU_NATIVE_LEVEL_PCM` carries
+unscaled stereo and the IDVL gain as f32 bits in `value`. The helper applies that gain once.
+Hosted virtio-snd keeps its clock correction, fades and 500 ms ring.
 
 Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it). Its initial ring holds
 72,000 stereo frames (1.5 seconds) for bursts. The writer supplies silence while priming and to cover
@@ -325,10 +322,10 @@ that refuses pause continues playing. `ONEIOS_AUDIO_NATIVE_IDLE=0` keeps the old
 output. Hosted STOP linger is independent. Run `cargo test --locked -p onebridges --lib -- audio::idle:: native_idle`
 in `runtime/` to exercise the policy and both output paths.
 
-The native writer starts without waiting for Android's read-only volume report. The helper
-allows only one outstanding report across stream reopens. A new guest START keeps any
-pending reconnect or mixer fallback until the writer has been joined. See the
-[Boot 46 playback measurements and recovery tests](../../docs/port-handoff/boot46-pcm.md).
+On [MMAP fallback](../../docs/hardware.md#recovering-a-disconnected-native-speaker) the writer
+bounds unread accepted frames by the endpoint capacity, even when the read counter is stale.
+Retryable open failures keep the requested stream and use the same backoff whether they
+arrive before or after the initial wait.
 
 From `runtime/`, run
 `cargo test --locked -p onebridges --lib native_passthrough` for fake MMAP and mixer reads,
