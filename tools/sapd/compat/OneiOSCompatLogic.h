@@ -57,7 +57,7 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
 
 /*
  * Processes that get the AuthKit Anisette-v3 provider hooks (AKAnisetteProvisioningService /
- * AKNativeAnisetteService / AKAnisetteProvisioningController) and the Type-2 store AMD relay.
+ * AKNativeAnisetteService / AKAnisetteProvisioningController) and the store machine (OneiOSStoreMachine.mm).
  * These are the AuthKit/BAA sign-in daemons; akd hosts the provisioning XPC services, the rest
  * drive AuthKit from AccountFramework. Kept separate from oneios_appleid_roles_for_process_c so
  * the keychain/store/bag/FairPlay roles (and their host tests) are unchanged.

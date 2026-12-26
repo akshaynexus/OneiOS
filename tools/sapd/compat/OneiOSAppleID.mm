@@ -29,6 +29,7 @@
 #import "OneiOSSignInAnswer.h"
 #import "OneiOSSignInCompat.h"
 #import "OneiOSStoreGuid.h"
+#import "OneiOSStoreMachine.h"
 #endif
 
 #import <Security/Security.h>
@@ -2735,7 +2736,6 @@ static IMP oneios_orig_nat_fetch;
 static IMP oneios_orig_nat_att_req;
 static IMP oneios_orig_apc_data_comp;
 static IMP oneios_orig_apc_req_comp;
-static IMP oneios_orig_ams_headers_type;
 static BOOL oneios_svc_att_req_hooked;
 static BOOL oneios_svc_iatt_req_hooked;
 static BOOL oneios_svc_att_dev_hooked;
@@ -2744,7 +2744,6 @@ static BOOL oneios_nat_fetch_hooked;
 static BOOL oneios_nat_att_req_hooked;
 static BOOL oneios_apc_data_comp_hooked;
 static BOOL oneios_apc_req_comp_hooked;
-static BOOL oneios_ams_headers_type_hooked;
 
 /* AKAnisetteProvisioningService attestationDataForRequestData:completion: -> AKBAAAttestationData */
 static void oneios_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
@@ -2947,22 +2946,6 @@ static void oneios_apc_req_comp(id self, SEL _cmd, id req, void (^completion)(id
         original(self, _cmd, req, completion);
 }
 
-/*
- * +[AMSAnisette _headersForRequest:account:type:] (store): type==2 gets the X-Apple-AMD* pair from
- * ONEIOS_AMD_URL; other types fall through so buyProduct still receives per-DSID Store V1 headers.
- */
-static id oneios_ams_headers_type(id self, SEL _cmd, id request, id account, NSInteger type)
-{
-    auto original =
-        reinterpret_cast<id (*)(id, SEL, id, id, NSInteger)>(oneios_orig_ams_headers_type);
-    if (type == 2 && oneios_amd_url() != nil && !oneios_is_main_thread()) {
-        NSDictionary *amd = oneios_fetch_store_amd_headers();
-        if (amd[@"X-Apple-AMD"] != nil && amd[@"X-Apple-AMD-M"] != nil)
-            return amd;
-    }
-    return original != NULL ? original(self, _cmd, request, account, type) : nil;
-}
-
 static BOOL oneios_appleid_activate_anisette(NSError **error)
 {
     os_unfair_lock_lock(&oneios_appleid_lock);
@@ -2973,7 +2956,6 @@ static BOOL oneios_appleid_activate_anisette(NSError **error)
     static const char *const kFetchBool[] = {"@", ":", "BOOL", "@"}; /* BOOL + completion block */
     static const char *const kFetchCtx[] = {"@", ":", "@", "BOOL", "@"};
     static const char *const kAttDev[] = {"@", ":", "@", "@", "@"}; /* device + request + completion block */
-    static const char *const kAmsType[] = {"@", ":", "@", "@", "INT"};
 
     Class delegate = oneios_active_signin_compat ? objc_getClass("AKAppleIDServerResourceLoadDelegate") : Nil;
     if (delegate) {
@@ -3028,15 +3010,6 @@ static BOOL oneios_appleid_activate_anisette(NSError **error)
                         &oneios_orig_apc_req_comp, &oneios_apc_req_comp_hooked,
                         @"-[AKAnisetteProvisioningController anisetteDataForURLRequest:completion:]");
     }
-
-    Class ams = objc_getClass("AMSAnisette");
-    if (ams) {
-        Class meta = object_getClass(ams);
-        oneios_try_hook(&ok, &first, meta, "_headersForRequest:account:type:", "@", kAmsType,
-                        sizeof(kAmsType) / sizeof(kAmsType[0]), reinterpret_cast<IMP>(oneios_ams_headers_type),
-                        &oneios_orig_ams_headers_type, &oneios_ams_headers_type_hooked,
-                        @"+[AMSAnisette _headersForRequest:account:type:]");
-    }
     os_unfair_lock_unlock(&oneios_appleid_lock);
     if (!ok && error)
         *error = first;
@@ -3076,6 +3049,28 @@ NSDictionary *oneios_signin_provider_response(void)
 NSDictionary *oneios_signin_anisette_headers(void)
 {
     return oneios_fetch_anisette_headers();
+}
+
+NSDictionary<NSString *, NSString *> *oneios_signin_store_amd_headers(void)
+{
+    return oneios_amd_url() ? oneios_fetch_store_amd_headers() : nil;
+}
+
+NSDictionary *oneios_signin_provider_request(NSString *method, NSString *path, NSData *body, long *status)
+{
+    *status = 0;
+    char host[64] = "", root[512] = "";
+    uint16_t port = 0;
+    const char *base = oneios_anisette_base_url().UTF8String;
+    if (!base || !oneios_anisette_is_loopback_url(base) ||
+        !oneios_anisette_parse_http_endpoint(base, host, sizeof(host), &port, root, sizeof(root)))
+        return nil;
+    const BOOL isMain = oneios_is_main_thread();
+    NSData *json = oneios_loopback_http_request(port, path.UTF8String, method, @{@"Accept": @"application/json"}, body,
+                                                isMain ? 80 : 1000,
+                                                (int)rw_sync_http_loopback_timeout_ms(12, isMain), 65536u, status, NULL);
+    id answer = json.length ? [NSJSONSerialization JSONObjectWithData:json options:0 error:nil] : nil;
+    return [answer isKindOfClass:[NSDictionary class]] ? answer : nil;
 }
 
 NSData *oneios_signin_nac_signature(NSData *body)
@@ -3299,6 +3294,11 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_icloud_signin_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(icloud-signin): %{public}@", error);
+        }
+        if (oneios_active_anisette || (oneios_active_roles & kOneiOSAppleIDRoleStore)) {
+            error = nil;
+            if (!oneios_store_machine_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-machine): %{public}@", error);
         }
         if (oneios_active_signin_compat) {
             error = nil;

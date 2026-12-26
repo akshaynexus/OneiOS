@@ -668,6 +668,14 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   I/O, saves no one-time tokens and never sends the private provider key names. The sign-in rollback
   `ONEIOS_APPLEID_SIGNIN_COMPAT=0` disables this hook. Host tests cover URL scope, header values and the
   block argument encoding. The arm64e library was built and checked against iOS 27 stubs, not phone-booted.
+- **The store's machines (`OneiOSStoreMachine.mm`, GPL-3.0-or-later, from `tiann/iauth`).** The store knows a machine per
+  device (type 2, `X-Apple-AMD`) and one per account (type 1, `X-Apple-MD`). When it does not know one, it answers with
+  an action: provision (`SP`), sync (`SM`) or erase (`RP`). iOS runs those in CoreADI, which cannot finish a provisioning
+  here, and only the type-2 headers came from the provider. In the store processes and the sign-in daemons, both kinds of
+  headers and the two CoreADI steps of `-[AMSAnisetteProvisionTask performProvisioning]` now go to the provider
+  (`/md`, `/store`, `/start`, `/finish`, `/erase`); iOS still sends the request between them. An erase is done at most
+  every 15 s per type. Proof lines, in sapd's log: `store machine: type 1 start, provider 200, ok 1` and `store machine:
+  type 1 finish, Apple's answer complete 1, provider 200`. Built, not phone-booted.
 - **Loopback-only by default.** A configured Anisette/AMD URL that is not `http://127.0.0.1:<port>` or
   `http://localhost:<port>` is refused (the shim logs it and does nothing) unless `ONEIOS_ANISETTE_ALLOW_REMOTE=1` is
   set; even then a remote request never runs on the main thread.

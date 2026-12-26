@@ -54,7 +54,8 @@ lib/liboneios-appleid.dylib, lib/liboneios-activation.dylib, lib/liboneios-locat
                          brunostjohn/ios-on-switch-lmao 9f681c3358; AuthKit Anisette relay and FairPlay guards
                          MIT from UniXNU/AppleAuthStore@ceacc01, OneiOSGsaIdentity.mm and
                          OneiOSICloudSignIn.mm MIT from UniXNU/AppleAuthStore@6721554; iOS-27 sign-in/sign-out hooks in
-                         OneiOSSignInCompat.mm GPL-3.0-or-later from tiann/iauth@88c16e9).
+                         OneiOSSignInCompat.mm and OneiOSStoreMachine.mm GPL-3.0-or-later from
+                         tiann/iauth@88c16e9).
 oneios-init, oneios-oslog
                          OneiOS's userland/helpers (MIT).
 NOTICE                   this file.

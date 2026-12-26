@@ -482,6 +482,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
             "OneiOSICloudSignIn.mm",
             "OneiOSSignInAnswer.mm",
             "OneiOSStoreGuid.mm",
+            "OneiOSStoreMachine.mm",
         ],
         dylib: "liboneios-appleid.dylib",
         identifier: "org.oneios.compat.appleid",
