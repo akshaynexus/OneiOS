@@ -2682,6 +2682,7 @@ unsafe fn control_bytes_to_host(
                     if crate::torch::is_writable_fd(fd) {
                         return (d::EPERM_, ptr::null_mut(), 0);
                     }
+                    kevent::prepare_poll_fd(fd);
                     fds[nfds] = fd;
                     nfds += 1;
                 }

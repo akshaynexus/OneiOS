@@ -2748,6 +2748,42 @@ mod tests {
         }
     }
     #[test]
+    fn poll_and_select_notice_already_pending_kqueue_events() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        // EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER. Use a fresh queue for
+        // each wait so neither inherits a watch installed by the other.
+        let change = guest_value(crate::kevent::Kev {
+            ident: 1,
+            filter: -10,
+            flags: 0x21,
+            fflags: 0x01000000,
+            ..Default::default()
+        });
+        for n in [B_poll, B_select] {
+            let queue = crate::kevent::kqueue_create();
+            assert_eq!(queue.err, 0);
+            let fd = queue.v0 as c_int;
+            let args = [queue.v0, change, 1, 0, 0, 0, 0, 0];
+            assert_eq!(crate::kevent::kevent(&mut ctx, B_kevent_qos, &args), Sys::ok(0));
+            if n == B_poll {
+                let pfd = guest_value(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+                assert_eq!(call(n, &[pfd, 1, 0]), Sys::ok(1));
+            } else {
+                let mut set = [0u8; 512];
+                set[fd as usize / 8] |= 1 << (fd % 8);
+                assert_eq!(call(n, &[queue.v0 + 1, guest_value(set), 0, 0, guest_value([0u64; 2])]), Sys::ok(1));
+            }
+            assert_eq!(crate::kevent::fd_closed(fd), 0);
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    #[test]
     fn pipe_poll_select_and_misc_calls() {
         let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
         let mut out = Sys::default();
@@ -4612,6 +4648,7 @@ unsafe fn do_poll(a: &[u64]) -> Sys {
         return Sys::fail(d::EFAULT_);
     }
     for (f, saved) in fds.fds().iter_mut().zip(events.iter_mut()) {
+        crate::kevent::prepare_poll_fd(f.fd);
         *saved = f.events;
         f.events = (f.events & 0x3f) | if (f.events & 0xc0) != 0 { libc::POLLIN } else { 0 };
     }
@@ -4673,6 +4710,7 @@ unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
             }
         }
         if ev != 0 {
+            crate::kevent::prepare_poll_fd(fd);
             fds.push(libc::pollfd { fd, events: ev, revents: 0 });
         }
     }
