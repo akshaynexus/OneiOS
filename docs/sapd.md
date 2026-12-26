@@ -597,6 +597,11 @@ the remaining hooks of the same activator from being installed, and the activato
     (`convertWizard`, `signupWizard`) now keep iOS's own user agent (`oneios_store_is_account_wizard_c`), and a `,13`
     storefront is turned back into iOS's `,29` as `,32` already was. Host-tested, not phone-booted. To reproduce the
     fault: sign in to the App Store with an account never used in the store, and tap Review.
+  - In the same processes a purchase does not wait for a reverse push, which held each `buyProduct` back for 36 s
+    (SM-S928B, iOS 27.3 `24C69`): `-[AMSURLRequestProperties reversePushType]` answers 1, which
+    `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not
+    said". The `reversePushSamplingPercentageForTask:` hook is only installed where that method returns a number.
+    Host-tested, not phone-booted. Proof line in iOS's log: `Reverse push disabled by caller`.
   - In the same processes `+[AMSDevice deviceGUID]` and `uniqueDeviceId` answer the provider's store GUID, 12 hex digits
     as on a Mac, instead of this phone's identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's
     body names it, and the purchases after it have to name the same one. Without a provisioned machine iOS's own answer

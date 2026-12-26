@@ -92,7 +92,6 @@ static IMP oneios_original_ac_set_storefront_media_type;
 static IMP oneios_original_http_value_for_header_field;
 static IMP oneios_original_http_all_header_fields;
 static IMP oneios_original_reverse_push_sampling_percentage;
-static IMP oneios_original_set_reverse_push_type;
 static IMP oneios_original_reverse_push_type;
 static IMP oneios_original_store_protocol_decode;
 static BOOL oneios_ssv_signature_with_data_hooked;
@@ -106,7 +105,6 @@ static BOOL oneios_ac_set_storefront_media_type_hooked;
 static BOOL oneios_http_value_for_header_field_hooked;
 static BOOL oneios_http_all_header_fields_hooked;
 static BOOL oneios_reverse_push_sampling_percentage_hooked;
-static BOOL oneios_set_reverse_push_type_hooked;
 static BOOL oneios_reverse_push_type_hooked;
 static BOOL oneios_store_protocol_decode_hooked;
 /* Hooks refused for an unexpected ABI, by label: checked and logged once, not again at every image load. */
@@ -1675,13 +1673,8 @@ static double oneios_reverse_push_sampling_percentage(id self, SEL selector, id 
     return 0.0;
 }
 
-static void oneios_set_reverse_push_type(id self, SEL selector, long long type)
-{
-    (void)type;
-    auto original = reinterpret_cast<void (*)(id, SEL, long long)>(oneios_original_set_reverse_push_type);
-    original(self, selector, 0);
-}
-
+/* 1 is "disabled by caller" to -[AMSURLSession shouldEnableReversePushForTask:]'s switch (iOS 27.3, 24C69). 0 only means
+ * that the caller did not say, and the sampling then turned it on. */
 static long long oneios_reverse_push_type(id self, SEL selector)
 {
     (void)self;
@@ -1699,7 +1692,7 @@ static int oneios_store_status_is_zero(NSDictionary *dictionary)
         return [static_cast<NSNumber *>(status) integerValue] == 0;
     if ([status isKindOfClass:NSString.class])
         return [static_cast<NSString *>(status) isEqualToString:@"0"];
-    return 0;
+    return 1;
 }
 
 static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id taskObject,
@@ -1993,11 +1986,15 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
      * argument: (Class self, SEL _cmd, id task). The 2-argument getter table made it "Unexpected ABI" on
      * iOS 27.2.1 (24B156), where the method really carries three arguments. */
     static const char *const kTaskArgs[] = {"@", ":", "@"};
-    static const char *const kSetterTypeArgs[] = {"@", ":", "INT"};
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     NSError *first = nil;
-    if (purchaseProtocolHandler) {
+    /* iOS 27.3 (24C69) returns a promise here instead of a number; the type below is enough there. */
+    Method sampling = purchaseProtocolHandler
+                          ? class_getClassMethod(purchaseProtocolHandler, NSSelectorFromString(@"reversePushSamplingPercentageForTask:"))
+                          : NULL;
+    const char *samplingTypes = sampling ? method_getTypeEncoding(sampling) : NULL;
+    if (samplingTypes && samplingTypes[0] == 'd') {
         oneios_try_hook(&ok, &first, object_getClass(purchaseProtocolHandler),
                         "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
                         sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
@@ -2007,11 +2004,6 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
                         @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
     }
     if (urlRequestProperties) {
-        oneios_try_hook(&ok, &first, urlRequestProperties, "setReversePushType:", "v", kSetterTypeArgs,
-                        sizeof(kSetterTypeArgs) / sizeof(kSetterTypeArgs[0]),
-                        reinterpret_cast<IMP>(oneios_set_reverse_push_type),
-                        &oneios_original_set_reverse_push_type, &oneios_set_reverse_push_type_hooked,
-                        @"-[AMSURLRequestProperties setReversePushType:]");
         oneios_try_hook(&ok, &first, urlRequestProperties, "reversePushType", "q", kGetterArgs,
                         sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
                         reinterpret_cast<IMP>(oneios_reverse_push_type), &oneios_original_reverse_push_type,
@@ -2073,7 +2065,6 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_http_value_for_header_field = NULL;
     oneios_original_http_all_header_fields = NULL;
     oneios_original_reverse_push_sampling_percentage = NULL;
-    oneios_original_set_reverse_push_type = NULL;
     oneios_original_reverse_push_type = NULL;
     oneios_original_store_protocol_decode = NULL;
     oneios_ssv_signature_with_data_hooked = NO;
@@ -2087,7 +2078,6 @@ void oneios_appleid_reset_for_test(void)
     oneios_http_value_for_header_field_hooked = NO;
     oneios_http_all_header_fields_hooked = NO;
     oneios_reverse_push_sampling_percentage_hooked = NO;
-    oneios_set_reverse_push_type_hooked = NO;
     oneios_reverse_push_type_hooked = NO;
     oneios_store_protocol_decode_hooked = NO;
     os_unfair_lock_lock(&oneios_store_compat_cache_lock);
