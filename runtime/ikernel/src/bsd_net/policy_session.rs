@@ -683,7 +683,7 @@ fn socket_endpoint(fd: c_int, peer: bool) -> Option<Endpoint> {
 fn check_socket(fd: c_int, destination: Option<&Address>, connected: bool) -> Result<(), c_int> {
     let registry = REGISTRY.load(Ordering::Acquire);
     let has_policy = !registry.is_null() && unsafe { (*registry).count.load(Ordering::Acquire) } != 0;
-    if !has_policy && !utun::has_routes() {
+    if !has_policy && !utun::has_routes() && !utun::has_scope() {
         return Ok(());
     }
     if !matches!(get_socket_int(fd, SO_DOMAIN), Some(AF_INET | AF_INET6)) {

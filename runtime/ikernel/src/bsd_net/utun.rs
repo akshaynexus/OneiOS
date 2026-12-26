@@ -76,6 +76,7 @@ struct State {
     slots: [Interface; SLOTS],
     pending: [Pending; 128],
     route_count: core::sync::atomic::AtomicUsize,
+    explicit_scope: AtomicBool,
     guest_routes: [GuestRoute; 256],
     route_generation: u64,
 }
@@ -562,6 +563,36 @@ fn packet_tunnel_entitlement(xml: &[u8]) -> bool {
     allowed
 }
 
+// IP_BOUND_IF is independent of the guest route list. This shared hint keeps
+// the no-tunnel fast path free of getsockopt calls, even across fd transfer.
+pub(super) fn note_scope() {
+    let p = STATE.load(Ordering::Acquire);
+    if !p.is_null() {
+        unsafe { (*p).explicit_scope.store(true, Ordering::Release) };
+    }
+}
+
+pub(super) fn has_scope() -> bool {
+    let p = STATE.load(Ordering::Acquire);
+    !p.is_null() && unsafe { (*p).explicit_scope.load(Ordering::Acquire) }
+}
+
+fn scoped_tunnel(s: &State, device: &[u8; IFNAMSIZ]) -> Option<u32> {
+    let mut active = false;
+    for i in &s.slots {
+        if i.index != 0 {
+            active = true;
+            if device[0] != 0 && &i.linux_name == device {
+                return Some(i.index);
+            }
+        }
+    }
+    if !active {
+        s.explicit_scope.store(false, Ordering::Release);
+    }
+    None
+}
+
 pub(super) fn is_tunnel_provider(path: &[u8]) -> bool {
     if !tunnel_extension_path(path) || !path.contains(&0) {
         return false;
@@ -780,13 +811,8 @@ pub(super) fn tunnel_route(remote: IpAddr) -> Option<u32> {
 /// default routes intact. The tunnel provider itself must reach its peer over
 /// the physical network.
 pub(crate) fn route_socket(fd: c_int, remote: IpAddr, connected: bool) -> Result<bool, c_int> {
-    let state = STATE.load(Ordering::Acquire);
-    if state.is_null()
-        || unsafe { (*state).route_count.load(Ordering::Acquire) } == 0
-        || remote.is_loopback()
-        || remote.is_multicast()
-        || remote.is_unspecified()
-    {
+    let routes = has_routes();
+    if (!routes && !has_scope()) || remote.is_loopback() || remote.is_multicast() || remote.is_unspecified() {
         return Ok(false);
     }
     // Darwin IP_BOUND_IF can have selected utun before the route was installed.
@@ -796,13 +822,13 @@ pub(crate) fn route_socket(fd: c_int, remote: IpAddr, connected: bool) -> Result
     if unsafe { getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device.as_mut_ptr().cast(), &mut len) } != 0 {
         return Err(d::err(errno()));
     }
-    if device[0] != 0 {
-        if let Some(tunnel) = interfaces().into_iter().find(|i| i.linux_name == device) {
-            bind_socket(fd, tunnel.index, remote)?;
+    if device[0] != 0 || !routes {
+        if let Some(index) = with_state(|s| scoped_tunnel(s, &device)).flatten() {
+            bind_socket(fd, index, remote)?;
             return Ok(true);
         }
     }
-    if current_is_provider_tree() {
+    if !routes || current_is_provider_tree() {
         return Ok(false);
     }
     let selected = with_state(|s| select_tunnel(&s.guest_routes, remote)).flatten();
@@ -1578,6 +1604,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bound_tunnel_is_visible_without_a_global_route() {
+        // SAFETY: boot uses the same empty shared state.
+        let mut state: State = unsafe { zeroed() };
+        let device = name_bytes("oiu42_0").unwrap();
+        state.slots[0] = Interface { index: IFINDEX_BASE, linux_name: device, ..Default::default() };
+        state.explicit_scope.store(true, Ordering::Release);
+        assert_eq!(state.route_count.load(Ordering::Acquire), 0);
+        assert_eq!(scoped_tunnel(&state, &device), Some(IFINDEX_BASE));
+        assert_eq!(scoped_tunnel(&state, &[0; IFNAMSIZ]), None);
+        assert!(state.explicit_scope.load(Ordering::Acquire));
+        state.slots[0].index = 0;
+        assert_eq!(scoped_tunnel(&state, &device), None);
+        assert!(!state.explicit_scope.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn child_discards_only_pump_side_descriptors() {
         use std::io::{Read, Write};
         use std::os::fd::IntoRawFd;
@@ -1811,7 +1853,9 @@ mod tests {
                 setsockopt(fd, SOL_SOCKET, libc::SO_BINDTODEVICE, i.linux_name.as_ptr().cast(), (name.len() + 1) as _);
             assert_eq!(rc, 0);
             // A socket scoped by Darwin before connecting still needs its table.
-            bind_socket(fd, i.index, "192.0.2.1".parse().unwrap()).unwrap();
+            note_scope();
+            assert!(!has_routes());
+            assert_eq!(route_socket(fd, "192.0.2.1".parse().unwrap(), false), Ok(true));
             let mut dst: sockaddr_in = zeroed();
             dst.sin_family = AF_INET as _;
             dst.sin_port = 443u16.to_be();

@@ -434,7 +434,8 @@ routes unchanged. Guest route socket updates also select the tunnel by longest
 destination prefix, with more-specific physical routes retained as exceptions.
 An `RTM_CHANGE` that selects a new interface replaces the matching route instead
 of leaving a stale tunnel route at the same prefix.
-Already-scoped sockets also install the private route table before sending.
+A socket scoped by `IP_BOUND_IF` or `IPV6_BOUND_IF` installs its private
+table before sending, even when no guest route or policy is published.
 IPv4-mapped IPv6 destinations use the IPv4 tunnel table.
 An explicit NECP `utun` scope follows the tunnel's configured address families.
 NECP `COPY_INTERFACE` returns the live tunnel's name, index, MTU, delegate,

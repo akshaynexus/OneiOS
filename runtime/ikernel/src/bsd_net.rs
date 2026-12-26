@@ -3266,7 +3266,12 @@ fn socket_bound_if(fd: c_int, a: &[u64], get: bool) -> Sys {
             if !vm::range_in_guest(a[3], size) {
                 return Sys::fail(d::EFAULT_);
             }
-            return bind_socket_to_darwin_if(fd, gp::<u32>(a[3]).read_unaligned());
+            let index = gp::<u32>(a[3]).read_unaligned();
+            let result = bind_socket_to_darwin_if(fd, index);
+            if result.err == 0 && index >= utun::IFINDEX_BASE {
+                utun::note_scope();
+            }
+            return result;
         }
         if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
             return Sys::fail(d::EFAULT_);
