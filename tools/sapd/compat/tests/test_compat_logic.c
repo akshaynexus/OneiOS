@@ -355,6 +355,10 @@ static void test_type_matching(void)
     assert(oneios_type_matches_c("d", "d") == 1);
     assert(oneios_type_matches_c("q", "i") == 0);
     assert(oneios_type_matches_c("d", "f") == 0);
+    /* `oneway void`, as iOS 27.3 (24C69) declares it: the qualifier is ignored, the type is still checked. */
+    assert(oneios_type_matches_c("v", "Vv") == 1);
+    assert(oneios_type_matches_c("@", "Vv") == 0);
+    assert(oneios_type_matches_c("v", "V") == 0);
     assert(oneios_type_matches_c(NULL, "@") == 0);
     assert(oneios_type_matches_c("@", NULL) == 0);
 }

@@ -322,11 +322,16 @@ static inline int oneios_type_is_integer_c(const char *type)
  *   "@"     an object: `@`, or a block `@?`. A completion handler is declared `@?`, and a hook that takes
  *           an `id` parameter passes the block through unchanged, so both are the same hook;
  *   else    the encoding itself, byte for byte (`:` for a selector, `^@` for an `NSError **`, `v`, `d`, `q`).
+ * A leading `V` (`oneway`) on `actual` is ignored: it is a declaration qualifier, not a type, and does not
+ * change the calling convention. iOS 27.3 (24C69) declares AKAnisetteProvisioningService's
+ * refreshBAADeviceTokenWithCompletion: as `Vv24@0:8@?16`.
  * A NULL `actual` (the runtime gave no type) never matches. */
 static inline int oneios_type_matches_c(const char *expected, const char *actual)
 {
     if (expected == NULL || actual == NULL)
         return 0;
+    if (actual[0] == 'V')
+        ++actual;
     if (!strcmp(expected, "BOOL"))
         return oneios_type_is_bool_c(actual);
     if (!strcmp(expected, "INT"))
