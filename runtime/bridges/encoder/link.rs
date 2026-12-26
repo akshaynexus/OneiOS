@@ -10,14 +10,18 @@ use crate::proto::MEDIA_PIXFMT_NV12;
 use std::io::{self, Read, Write};
 
 /// 2 (2026-11-23): the OPEN's input format, the OPEN_REPLY's coding, ENC_MSG_LOG. 3 (2026-11-24): the decoder (the
-/// pool, DEC_MSG_*). xnuhost and the helper ship together; a HELLO of another version is refused.
-pub const ENC_LINK_VERSION: u32 = 3;
+/// pool, DEC_MSG_*). 4 requires the native encoder's explicit terminal error
+/// contract (opt-in OPEN flag). xnuhost and helper ship together.
+pub const ENC_LINK_VERSION: u32 = 4;
 
 /// helper -> device at start: a = ENC_LINK_VERSION, b = the Android media services registered when it started
 /// ([`MEDIA_SERVICES`] bits), c = the ones it could ask about (0: none asked: an older helper, the stand-in, a host)
 pub const ENC_MSG_HELLO: u32 = 1;
 /// device -> helper: a = codec FourCC, b = width, c = height, payload = the input FourCC (u32 LE: NV12 or P010)
 pub const ENC_MSG_OPEN: u32 = 2;
+/// ENC_MSG_OPEN.pts selects the native OCDC terminal-error contract (0 is
+/// hosted virtio-media's existing behavior).
+pub const ENC_OPEN_TERMINAL_ERRORS: i64 = 1;
 /// helper -> device: session, a = 1 opened (0 refused), b = its coding ([`crate::backend::Coding`])
 pub const ENC_MSG_OPEN_REPLY: u32 = 3;
 /// device -> helper: session, pts (us) in pts, payload = the frame (NV12 or P010, as opened)
@@ -30,7 +34,7 @@ pub const ENC_MSG_CLOSE: u32 = 6;
 pub const ENC_MSG_CODED: u32 = 7;
 /// helper -> device: session (the drain finished, no more coded buffers)
 pub const ENC_MSG_EOS: u32 = 8;
-/// helper -> device: session
+/// helper -> device: terminal encoder session failure; a = positive errno. No later coded units or EOS for it.
 pub const ENC_MSG_ERROR: u32 = 9;
 /// helper -> device: session 0, a = 1 an error (0 news), payload = a line for xnuhost's log (the helper's own: its
 /// binder threads, its warm-up, an open that takes long and where it waits)

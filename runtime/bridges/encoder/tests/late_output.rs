@@ -36,3 +36,65 @@ fn units_after_the_feeds_stopped() {
     drop(s);
     b.stop();
 }
+
+/// A malformed input is accepted by the transport but rejected by the actual
+/// helper. It must wake the client with a terminal error, not strand the input.
+#[test]
+fn rejected_helper_feed_faults_one_session_and_next_session_can_encode() {
+    let b = HelperBackend::new(env!("CARGO_BIN_EXE_oneios-encoder"));
+    let mut broken =
+        b.open_checked_terminal(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 64, 64, &Default::default()).expect("opened");
+    assert!(broken.feed(&[1], 0, true).is_ok()); // copied to the helper
+    let begin = Instant::now();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match broken.poll(&mut buf) {
+            Err(err) => {
+                assert_eq!(err, libc::EINVAL);
+                break;
+            }
+            Ok(p) => assert_eq!(p, Polled::default()),
+        }
+        assert!(begin.elapsed() < Duration::from_secs(3), "helper rejected a feed but no error reached device");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(broken.poll(&mut buf).unwrap(), Polled::default()); // not a repeated poll error
+    let frame = vec![128u8; 64 * 64 * 3 / 2];
+    assert_eq!(broken.feed(&frame, 33_333, true), Err(libc::EINVAL));
+    drop(broken);
+
+    let mut good = b
+        .open_checked_terminal(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 64, 64, &Default::default())
+        .expect("different encoder epoch");
+    assert!(good.feed(&frame, 0, true).is_ok());
+    let begin = Instant::now();
+    loop {
+        let p = good.poll(&mut buf).expect("independent session");
+        if p.bytes > 0 {
+            assert_eq!(p.pts_us, 0);
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn legacy_hosted_session_can_encode_after_rejected_input() {
+    let b = HelperBackend::new(env!("CARGO_BIN_EXE_oneios-encoder"));
+    let mut enc = b.open(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 64, 64).expect("opened");
+    assert!(enc.feed(&[1], 0, true).is_ok());
+    let frame = vec![128u8; 64 * 64 * 3 / 2];
+    assert!(enc.feed(&frame, 33333, true).is_ok());
+    let begin = Instant::now();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let p = enc.poll(&mut buf).expect("legacy encoder should not be poisoned");
+        if p.bytes > 0 {
+            assert_eq!(p.pts_us, 33333);
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}

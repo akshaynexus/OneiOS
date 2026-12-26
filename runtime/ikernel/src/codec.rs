@@ -2469,6 +2469,7 @@ struct EncodeFrameItem {
 
 struct SessionShared {
     stopping: bool,
+    encoder_fault: Option<i32>,
     space_epoch: u64,
     events: VecDeque<SessionEvent>,
     outstanding: Vec<i64>,
@@ -2483,6 +2484,32 @@ struct SessionShared {
 }
 
 impl SessionShared {
+    fn fail_encoder(&mut self, err: i32) -> bool {
+        if self.encoder_fault.is_some() {
+            return false;
+        }
+        let err = if err == 0 { VT_ENCODER_MALFUNCTION } else { err };
+        self.encoder_fault = Some(err);
+        self.events.push_front(SessionEvent::EncodeError(err));
+        true
+    }
+
+    /// Remove earlier fed inputs and all accepted-but-unfed inputs from this
+    /// fatal epoch. Leave finish requests intact for their reserved statuses.
+    fn failed_encode_inputs(&mut self) -> Vec<EncodeFrameItem> {
+        let mut failed: Vec<_> = self.enc_frames.drain(..).collect();
+        let mut retained = VecDeque::new();
+        while let Some(ev) = self.events.pop_front() {
+            match ev {
+                SessionEvent::EncodeFrame(item) => failed.push(item),
+                SessionEvent::EncodedPacket { .. } | SessionEvent::EncodeError(_) | SessionEvent::EncodeEos => {}
+                other => retained.push_back(other),
+            }
+        }
+        self.events = retained;
+        failed
+    }
+
     fn next_encode_event(&mut self) -> Option<SessionEvent> {
         if self.finish_req.is_none() {
             return self.events.pop_front();
@@ -2517,6 +2544,7 @@ impl SessionShared {
 
     fn can_queue_encode(&self) -> bool {
         !self.stopping
+            && self.encoder_fault.is_none()
             && self.enc_frames.len() + self.events.iter().filter(|e| matches!(e, SessionEvent::EncodeFrame(_))).count()
                 < 64
     }
@@ -2573,6 +2601,7 @@ impl Session {
             shared: Arc::new((
                 Mutex::new(SessionShared {
                     stopping: false,
+                    encoder_fault: None,
                     space_epoch: 0,
                     events: VecDeque::new(),
                     outstanding: Vec::new(),
@@ -2861,8 +2890,10 @@ fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
                 {
                     let (lock, cv) = &*shared;
                     let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.events.push_back(SessionEvent::EncodedPacket { pts, flags, data });
-                    cv.notify_all();
+                    if g.encoder_fault.is_none() {
+                        g.events.push_back(SessionEvent::EncodedPacket { pts, flags, data });
+                        cv.notify_all();
+                    }
                 }
             }
         }
@@ -2872,8 +2903,10 @@ fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
             {
                 let (lock, cv) = &*shared;
                 let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                g.events.push_back(SessionEvent::EncodeEos);
-                cv.notify_all();
+                if g.encoder_fault.is_none() {
+                    g.events.push_back(SessionEvent::EncodeEos);
+                    cv.notify_all();
+                }
             }
         }
         MSG_ENC_ERROR => {
@@ -2887,8 +2920,9 @@ fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
             {
                 let (lock, cv) = &*shared;
                 let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                g.events.push_back(SessionEvent::EncodeError(err));
-                cv.notify_all();
+                if g.fail_encoder(err) {
+                    cv.notify_all();
+                }
             }
         }
         _ => {}
@@ -3306,7 +3340,13 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     let complete = !g.draining && g.enc_frames.is_empty();
                     if complete || now >= deadline {
                         let unacknowledged = delivery_stats.take_failed();
-                        let status = if complete && !unacknowledged { 0 } else { VT_ENCODER_MALFUNCTION };
+                        let status = g.encoder_fault.unwrap_or_else(|| {
+                            if complete && !unacknowledged {
+                                0
+                            } else {
+                                VT_ENCODER_MALFUNCTION
+                            }
+                        });
                         request_sync |= !complete;
                         let remaining: Vec<_> = g.enc_frames.drain(..).collect();
                         g.finish_req = None;
@@ -3349,6 +3389,15 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
 
         match ev {
             SessionEvent::EncodeFrame(mut item) => {
+                // A frame may have obtained its synchronous submit reply
+                // just before dispatch_host_message marked this epoch failed.
+                let fault = lock.lock().unwrap_or_else(PoisonError::into_inner).encoder_fault;
+                if let Some(err) = fault {
+                    failed += 1;
+                    delivery_stats.mark_failed();
+                    delivery::queue_frame_error(&arg, &item, err);
+                    continue;
+                }
                 if !arg.tiles {
                     let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
                         failed += 1;
@@ -3405,6 +3454,14 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         continue;
                     }
                     bitrate = item.bitrate;
+                }
+                // The failure event may have arrived while copying pixels.
+                let fault = lock.lock().unwrap_or_else(PoisonError::into_inner).encoder_fault;
+                if let Some(err) = fault {
+                    failed += 1;
+                    delivery_stats.mark_failed();
+                    delivery::queue_frame_error(&arg, &item, err);
+                    continue;
                 }
                 if arg.io.send(packet.clone()) {
                     since_sync = if flags != 0 { 1 } else { since_sync.saturating_add(1) };
@@ -3578,17 +3635,25 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 let pending = {
                     let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     g.draining = false;
-                    let remaining: Vec<_> = g.enc_frames.drain(..).collect();
+                    let remaining = if status != 0 {
+                        // Local transport failures and async helper failures
+                        // both invalidate this encoder until an explicit restart.
+                        g.encoder_fault = Some(status);
+                        g.failed_encode_inputs()
+                    } else {
+                        // Ordinary EOS is a valid restart boundary. Do not
+                        // discard frames queued after the finish request.
+                        g.enc_frames.drain(..).collect()
+                    };
                     let fin = g.finish_req.take();
                     (remaining, fin)
                 };
+                if status != 0 || !pending.0.is_empty() {
+                    delivery_stats.mark_failed();
+                }
                 for f in &pending.0 {
                     failed += 1;
-                    if pending.1.is_some() {
-                        delivery::queue_frame_error(&arg, f, err_code);
-                    } else {
-                        emit_encoded_frame(&arg, f, Err(err_code), &mut delivery_stats);
-                    }
+                    delivery::queue_frame_error(&arg, f, err_code);
                 }
                 if let Some((msg_type, req_id, _)) = pending.1 {
                     let failed_output = delivery_stats.take_failed();
@@ -3767,6 +3832,7 @@ impl Client {
         let (lock, _) = &*s.shared;
         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
         g.stopping = false;
+        g.encoder_fault = None;
         g.events.clear();
         g.outstanding.clear();
         g.given_at.clear();
@@ -4548,6 +4614,9 @@ impl Client {
         let Some(s) = self.sessions.get(uuid) else {
             return VT_INVALID_SESSION;
         };
+        if let Some(err) = s.shared.0.lock().unwrap_or_else(PoisonError::into_inner).encoder_fault {
+            return err;
+        }
         if s.encode_open_error != 0 {
             return s.encode_open_error;
         }

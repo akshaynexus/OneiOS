@@ -240,6 +240,19 @@ pub trait Backend: Send + Sync {
     ) -> Result<Box<dyn Session>, Refusal> {
         self.open_with_config(codec, input, width, height, config).ok_or(Refusal::Config)
     }
+    /// Native OCDC has explicit async terminal failure completion and can
+    /// reject an affected encoder epoch. Hosted virtio-media does not yet use
+    /// this contract; preserve its existing open_with_config behavior.
+    fn open_checked_terminal(
+        &self,
+        codec: u32,
+        input: u32,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+    ) -> Result<Box<dyn Session>, Refusal> {
+        self.open_checked(codec, input, width, height, config)
+    }
     /// What a refusal line may add (the helper: the Android media services that were not registered when it started,
     /// the likely reason its MediaCodec open waited). None: nothing to add.
     fn refusal_note(&self) -> Option<String> {

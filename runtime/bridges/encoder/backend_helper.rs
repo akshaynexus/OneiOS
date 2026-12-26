@@ -75,11 +75,43 @@ struct Slot {
     coding: Coding,
     ring: VecDeque<Coded>,
     got_eos: bool,
+    // Sticky terminal encoder fault: no old reference pictures may follow it.
+    fault: Option<i32>,
+    terminal_errors: bool,
     /// a decoder session's results go here (the receive thread calls it, the state's lock not held)
     sink: Option<DecodeSink>,
     /// an encoder session's: the device's worker, woken (the state's lock not held) at each coded unit and EOS and
     /// when the helper ends, so it waits for them instead of asking every millisecond (2026-11-25)
     wake: Option<Wakeup>,
+}
+
+impl Slot {
+    fn fail(&mut self, err: i32) -> bool {
+        if self.fault.is_some() {
+            return false;
+        }
+        self.fault = Some(if err > 0 { err } else { libc::EIO });
+        self.ring.clear();
+        self.got_eos = false;
+        true
+    }
+
+    fn push_coded(&mut self, coded: Coded) -> Result<bool, i32> {
+        if let Some(err) = self.fault {
+            return Err(err);
+        }
+        if self.ring.len() >= HELPER_CODED_RING {
+            if !self.terminal_errors {
+                return Ok(false);
+            } // unchanged hosted queue policy
+              // A dropped reference frame would corrupt later pictures and
+              // strand the source surface held by the waiting guest.
+            self.fail(libc::ENOBUFS);
+            return Err(libc::ENOBUFS);
+        }
+        self.ring.push_back(coded);
+        Ok(true)
+    }
 }
 
 /// The media pool as the helper maps it: the RAM's memfd (xnuhost's, open for the process's life), the pool's offset
@@ -251,18 +283,30 @@ impl Shared {
                     ENC_MSG_OPEN_REPLY => {
                         (s.open_ok, s.open_done, s.coding) = (m.session != 0 && m.a != 0, true, Coding::from_u32(m.b));
                     }
-                    ENC_MSG_CODED if !payload.is_empty() && s.ring.len() < HELPER_CODED_RING => {
-                        s.ring.push_back(Coded {
+                    ENC_MSG_CODED if !payload.is_empty() && s.fault.is_none() => {
+                        match s.push_coded(Coded {
                             bytes: payload,
                             pts: m.pts,
                             key: m.a & 1 != 0,
                             eos: (m.a >> 1) & 1 != 0,
-                        });
-                        woken = s.wake.clone(); // the unit is in the ring before the worker looks
+                        }) {
+                            Ok(true) => woken = s.wake.clone(),
+                            Ok(false) => {}
+                            Err(err) => {
+                                loge!("encoder: helper session {} coded queue overflow errno {}", m.session, err);
+                                woken = s.wake.clone();
+                            }
+                        }
+                    }
+                    ENC_MSG_ERROR if s.terminal_errors && s.sink.is_none() => {
+                        let err = i32::try_from(m.a).unwrap_or(libc::EIO);
+                        if s.fail(err) {
+                            woken = s.wake.clone();
+                        }
                     }
                     // a decoder's results (2026-11-24): to its sink, below, the lock let go
                     ENC_MSG_EOS if s.sink.is_some() => result = s.sink.clone().map(|k| (k, DecEvent::Eos)),
-                    ENC_MSG_EOS => {
+                    ENC_MSG_EOS if s.fault.is_none() => {
                         s.got_eos = true;
                         woken = s.wake.clone();
                     }
@@ -304,6 +348,11 @@ impl Shared {
         let wakes: Vec<Wakeup> = {
             let mut st = self.lock();
             st.gone = true;
+            for s in &mut st.slots {
+                if s.used && s.open_ok && s.sink.is_none() && s.terminal_errors {
+                    s.fail(libc::EPIPE);
+                }
+            }
             st.slots.iter().filter(|s| s.used).filter_map(|s| s.wake.clone()).collect()
         };
         self.cond.notify_all();
@@ -500,7 +549,13 @@ impl HelperBackend {
         let index = st.slots.iter().position(|s| !s.used).ok_or(Refusal::Busy)?;
         st.next_id = st.next_id.wrapping_add(1).max(1); // 0 is no session
         let id = st.next_id;
-        st.slots[index] = Slot { used: true, id, sink, ..Slot::default() };
+        st.slots[index] = Slot {
+            used: true,
+            id,
+            sink,
+            terminal_errors: open.type_ == ENC_MSG_OPEN && open.pts == ENC_OPEN_TERMINAL_ERRORS,
+            ..Slot::default()
+        };
         drop(st);
         open.session = id;
         let sent = shared.send(open, payload);
@@ -548,7 +603,13 @@ impl DecodeBackend for HelperBackend {
         }
         let open = EncMsg { a: codec, b: width, c: height, ..EncMsg::new(DEC_MSG_OPEN, 0) };
         let (id, coding) = self.open_session(open, &[], Some(sink)).ok()?;
-        Some(Box::new(HelperDecoder(HelperSession { shared: Arc::clone(&self.shared), id, coding })))
+        Some(Box::new(HelperDecoder(HelperSession {
+            shared: Arc::clone(&self.shared),
+            id,
+            coding,
+            fault_reported: false,
+            terminal_errors: false,
+        })))
     }
 }
 
@@ -583,6 +644,8 @@ struct HelperSession {
     shared: Arc<Shared>,
     id: u32,
     coding: Coding,
+    fault_reported: bool,
+    terminal_errors: bool,
 }
 
 impl Backend for HelperBackend {
@@ -613,10 +676,17 @@ impl Backend for HelperBackend {
         height: u32,
         config: &EncoderConfig,
     ) -> Result<Box<dyn Session>, Refusal> {
-        let open = EncMsg { a: codec, b: width, c: height, ..EncMsg::new(ENC_MSG_OPEN, 0) };
-        let payload = EncOpenPayload::new(input, config);
-        let (id, coding) = self.open_session(open, payload.as_bytes(), None)?;
-        Ok(Box::new(HelperSession { shared: Arc::clone(&self.shared), id, coding }))
+        self.open_encoder_mode(codec, input, width, height, config, false)
+    }
+    fn open_checked_terminal(
+        &self,
+        codec: u32,
+        input: u32,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+    ) -> Result<Box<dyn Session>, Refusal> {
+        self.open_encoder_mode(codec, input, width, height, config, true)
     }
 
     /// The media services the last helper found not registered at its start (its HELLO), the likely wait of an open
@@ -650,17 +720,46 @@ impl Backend for HelperBackend {
     }
 }
 
-impl HelperSession {
-    /// A session of the helper that runs now (a killed helper's sessions are cleared when the next one starts, and
-    /// ids are never reused).
-    fn live(&self) -> bool {
-        self.shared.lock().slot_of(self.id).is_some()
+impl HelperBackend {
+    fn open_encoder_mode(
+        &self,
+        codec: u32,
+        input: u32,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+        terminal_errors: bool,
+    ) -> Result<Box<dyn Session>, Refusal> {
+        let open = EncMsg {
+            a: codec,
+            b: width,
+            c: height,
+            pts: if terminal_errors { ENC_OPEN_TERMINAL_ERRORS } else { 0 },
+            ..EncMsg::new(ENC_MSG_OPEN, 0)
+        };
+        let payload = EncOpenPayload::new(input, config);
+        let (id, coding) = self.open_session(open, payload.as_bytes(), None)?;
+        Ok(Box::new(HelperSession {
+            shared: Arc::clone(&self.shared),
+            id,
+            coding,
+            fault_reported: false,
+            terminal_errors,
+        }))
     }
+}
 
+impl HelperSession {
     /// A message of this session's; a write that fails on a helper still thought alive kills it (`why`).
     fn send(&self, m: EncMsg, payload: &[u8], why: &str) -> Result<(), i32> {
-        if !self.live() {
-            return Err(libc::EPIPE); // its helper ended: never to the next one
+        {
+            let mut st = self.shared.lock();
+            let Some(s) = st.slot_of(self.id) else {
+                return Err(libc::EPIPE);
+            };
+            if let Some(err) = s.fault {
+                return Err(err);
+            }
         }
         let rc = self.shared.send(m, payload).map_err(|_| libc::EIO);
         if rc.is_err() {
@@ -680,16 +779,23 @@ impl Session for HelperSession {
 
     fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32> {
         let m = EncMsg { pts: pts_us, a: u32::from(force_key), ..EncMsg::new(ENC_MSG_FEED, self.id) };
-        self.send(m, frame, "did not take a frame").map_err(|_| libc::EIO)
+        self.send(m, frame, "did not take a frame").map_err(|err| if self.terminal_errors { err } else { libc::EIO })
     }
 
     fn drain(&mut self) -> Result<(), i32> {
-        self.send(EncMsg::new(ENC_MSG_DRAIN, self.id), &[], "did not take a drain").map_err(|_| libc::EIO)
+        self.send(EncMsg::new(ENC_MSG_DRAIN, self.id), &[], "did not take a drain").map_err(|err| {
+            if self.terminal_errors {
+                err
+            } else {
+                libc::EIO
+            }
+        })
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), i32> {
         let m = EncMsg { a: bitrate_bps, ..EncMsg::new(ENC_MSG_SET_BITRATE, self.id) };
-        self.send(m, &[], "did not take a bitrate change").map_err(|_| libc::EIO)
+        self.send(m, &[], "did not take a bitrate change")
+            .map_err(|err| if self.terminal_errors { err } else { libc::EIO })
     }
 
     /// The receive thread wakes the worker with each coded unit and EOS of this session, and when the helper ends
@@ -703,13 +809,24 @@ impl Session for HelperSession {
 
     fn poll(&mut self, buf: &mut [u8]) -> Result<Polled, i32> {
         let mut st = self.shared.lock();
-        // A session of a helper that ended: nothing comes any more (an error here would count at every worker poll).
-        let Some(s) = st.slot_of(self.id) else { return Ok(Polled::default()) };
+        // A slot may disappear when the process restarts. Report it once,
+        // not on every reactor poll.
+        let Some(s) = st.slot_of(self.id) else {
+            return if !self.terminal_errors || std::mem::replace(&mut self.fault_reported, true) {
+                Ok(Polled::default())
+            } else {
+                Err(libc::EPIPE)
+            };
+        };
+        if let Some(err) = s.fault {
+            return if std::mem::replace(&mut self.fault_reported, true) { Ok(Polled::default()) } else { Err(err) };
+        }
         if let Some(c) = s.ring.pop_front() {
-            // A unit larger than the guest's coded buffer is dropped and said once: left at the ring's head it came
-            // back as an error at every poll of the device's worker, for as long as the session lived, and no later
-            // frame got out.
             if c.bytes.len() > buf.len() {
+                if self.terminal_errors {
+                    s.fail(libc::ENOSPC);
+                    self.fault_reported = true;
+                }
                 return Err(libc::ENOSPC);
             }
             buf[..c.bytes.len()].copy_from_slice(&c.bytes);
@@ -735,5 +852,92 @@ impl Drop for HelperSession {
         if let Some(s) = self.shared.lock().slot_of(self.id) {
             *s = Slot::default();
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    fn coded(pts: i64) -> Coded {
+        Coded { bytes: vec![1, 2, 3], pts, key: false, eos: false }
+    }
+
+    #[test]
+    fn overflow_is_one_terminal_fault_and_never_continues_partial_picture_stream() {
+        let backend = HelperBackend::new("unused-in-this-fixture");
+        let mut session = HelperSession {
+            shared: backend.shared.clone(),
+            id: 9,
+            coding: Coding::Eight,
+            fault_reported: false,
+            terminal_errors: true,
+        };
+        let mut other = HelperSession {
+            shared: backend.shared.clone(),
+            id: 10,
+            coding: Coding::Eight,
+            fault_reported: false,
+            terminal_errors: true,
+        };
+        let mut buf = [0u8; 16];
+        {
+            let mut st = backend.shared.lock();
+            st.slots[0] = Slot { used: true, id: 9, open_ok: true, terminal_errors: true, ..Slot::default() };
+            st.slots[1] = Slot { used: true, id: 10, open_ok: true, terminal_errors: true, ..Slot::default() };
+            let s = st.slot_of(9).unwrap();
+            for i in 0..HELPER_CODED_RING {
+                assert!(s.push_coded(coded(i as i64)).is_ok());
+            }
+            assert_eq!(s.push_coded(coded(100)), Err(libc::ENOBUFS));
+            assert!(s.ring.is_empty());
+            assert_eq!(s.push_coded(coded(101)), Err(libc::ENOBUFS));
+            assert!(!s.fail(libc::EIO)); // first fault, not the unrelated later one
+            assert!(st.slot_of(10).unwrap().push_coded(coded(42)).is_ok());
+        }
+        assert_eq!(session.poll(&mut buf), Err(libc::ENOBUFS));
+        assert_eq!(session.poll(&mut buf), Ok(Polled::default()));
+        assert_eq!(session.feed(&[], 0, false), Err(libc::ENOBUFS)); // no helper socket exists, sticky error before I/O
+        assert_eq!(session.drain(), Err(libc::ENOBUFS));
+        assert_eq!(other.poll(&mut buf), Ok(Polled { bytes: 3, pts_us: 42, ..Polled::default() }));
+    }
+
+    #[test]
+    fn legacy_hosted_overflow_retains_existing_queue_and_does_not_fault() {
+        let mut slot = Slot::default();
+        for i in 0..HELPER_CODED_RING {
+            assert_eq!(slot.push_coded(coded(i as i64)), Ok(true));
+        }
+        assert_eq!(slot.push_coded(coded(100)), Ok(false));
+        assert_eq!(slot.fault, None);
+        assert_eq!(slot.ring.pop_front().unwrap().pts, 0);
+        assert_eq!(slot.push_coded(coded(101)), Ok(true));
+        assert_eq!(slot.ring.back().unwrap().pts, 101);
+    }
+    #[test]
+    fn terminal_helper_error_reaches_waiter_once_and_cannot_clear_on_late_eos() {
+        let backend = HelperBackend::new("unused-in-this-fixture");
+        let mut session = HelperSession {
+            shared: backend.shared.clone(),
+            id: 5,
+            coding: Coding::Eight,
+            fault_reported: false,
+            terminal_errors: true,
+        };
+        {
+            let mut st = backend.shared.lock();
+            st.slots[0] = Slot { used: true, id: 5, open_ok: true, terminal_errors: true, ..Slot::default() };
+            let s = st.slot_of(5).unwrap();
+            assert!(s.push_coded(coded(3)).is_ok());
+            assert!(s.fail(libc::EAGAIN));
+            assert_eq!(s.push_coded(coded(4)), Err(libc::EAGAIN));
+            // EOS arriving after error is ignored by the receive path; even a
+            // stale flag cannot mask the terminal error reported by poll().
+            s.got_eos = true;
+        }
+        assert_eq!(session.poll(&mut [0; 8]), Err(libc::EAGAIN));
+        assert_eq!(session.poll(&mut [0; 8]), Ok(Polled::default()));
+        backend.shared.lock().slots[0] = Slot::default();
+        assert_eq!(session.poll(&mut [0; 8]), Ok(Polled::default()));
     }
 }

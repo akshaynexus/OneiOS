@@ -1383,7 +1383,7 @@ mod tests {
             (0, 0x41, 1),
         ] {
             s.codec.outputs.push((vec![byte], BufferInfo { size: 1, flags, ..Default::default() }));
-            assert_eq!(crate::helper::after_feed(&link, 17, &mut s, &mut buf), count);
+            assert_eq!(crate::helper::after_feed(&link, 17, &mut s, &mut buf, true), Ok(count));
             let msg = crate::link::EncMsg::receive(&mut receiver).unwrap();
             assert_eq!((msg.session, msg.len), (17, 1));
             std::io::Read::read_exact(&mut receiver, &mut buf[..1]).unwrap();

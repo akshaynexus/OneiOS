@@ -147,11 +147,22 @@ fn send_coded(link: &Link, id: u32, p: &Polled, coded: &[u8]) {
     send(link, EncMsg { pts: p.pts_us, a: flags, ..EncMsg::new(ENC_MSG_CODED, id) }, &coded[..p.bytes]);
 }
 
-/// After a feed: every coded unit the session has ready (an error, or nothing more, ends it; so does an eos). The
-/// number of pictures sent. A configuration packet can arrive before the first picture.
-pub(crate) fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) -> u64 {
+/// Every ready coded unit; an error must reach the waiting client, not look like
+/// an empty output queue. Standalone codec configuration is not a picture.
+pub(crate) fn after_feed(
+    link: &Link,
+    id: u32,
+    enc: &mut dyn Session,
+    coded: &mut [u8],
+    terminal_errors: bool,
+) -> Result<u64, i32> {
     let mut pictures = 0;
-    while let Ok((p, config_only)) = enc.poll_with_config(coded) {
+    loop {
+        let (p, config_only) = match enc.poll_with_config(coded) {
+            Ok(p) => p,
+            Err(e) if terminal_errors => return Err(e),
+            Err(_) => break, // hosted virtio-media's existing policy
+        };
         if p.bytes == 0 && !p.eos {
             break;
         }
@@ -163,7 +174,33 @@ pub(crate) fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mu
             break;
         }
     }
-    pictures
+    Ok(pictures)
+}
+
+/// EAGAIN from MediaCodec.dequeueInputBuffer occurs before accepting the frame.
+/// Pump once and retry that same unconsumed buffer, never retry an uncertain
+/// queueInputBuffer/EIO. Two backend waits bound this path.
+fn feed_and_poll(
+    enc: &mut dyn Session,
+    payload: &[u8],
+    pts: i64,
+    force: bool,
+    mut pump: impl FnMut(&mut dyn Session) -> Result<u64, i32>,
+) -> Result<u64, i32> {
+    let mut sent = 0;
+    match enc.feed(payload, pts, force) {
+        Err(e) if e == libc::EAGAIN => {
+            sent += pump(enc)?;
+            enc.feed(payload, pts, force)?;
+        }
+        other => other?,
+    }
+    Ok(sent + pump(enc)?)
+}
+
+fn encoder_failed(link: &Link, id: u32, err: i32) {
+    say(link, true, &format!("session {id}: terminal encoder failure errno {err}"));
+    send(link, EncMsg { a: err.max(1) as u32, ..EncMsg::new(ENC_MSG_ERROR, id) }, &[]);
 }
 
 /// The first and the longest wait (ms) for a message while a session has frames fed and not yet coded: each wait that
@@ -180,9 +217,30 @@ fn message_within(fd: i32, ms: i32) -> bool {
     unsafe { libc::poll(&mut p, 1, ms) != 0 }
 }
 
-/// After a drain: every coded unit, then the EOS message once the drain's end came, or after about 2 s of nothing
-/// (the codec's flush is waited for that long at most).
-fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) {
+/// After a drain, report EOS only when the backend actually emitted it.
+fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) -> Result<(), i32> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let p = enc.poll(coded)?;
+        if p.bytes > 0 {
+            send_coded(link, id, &p, coded);
+        }
+        if p.eos {
+            send(link, EncMsg::new(ENC_MSG_EOS, id), &[]);
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(libc::ETIMEDOUT);
+        }
+        if p.bytes == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+// Hosted virtio-media does not consume asynchronous terminal failures.
+// Keep its previous drain policy until that guest queue has fault handling.
+fn legacy_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) {
     let mut waited = 0;
     while waited < 1000 {
         let p = enc.poll(coded).unwrap_or_default();
@@ -506,7 +564,7 @@ pub fn main() -> i32 {
     let threads = (!stub_wanted()).then(binder_threads);
     let backend = backend();
     // each session: its id, its codec, its frames fed and not yet coded
-    let mut sessions: Vec<(u32, Box<dyn Session>, u64)> = Vec::with_capacity(HELPER_SESSIONS);
+    let mut sessions: Vec<(u32, Box<dyn Session>, u64, bool)> = Vec::with_capacity(HELPER_SESSIONS);
     let mut coded = vec![0u8; CODED_CAP];
     let mut payload = Vec::new();
     // The media services MediaCodec's open may wait for (issue #551), asked once (never waits): in the HELLO for
@@ -541,10 +599,25 @@ pub fn main() -> i32 {
     loop {
         if sessions.iter().any(|s| s.2 > 0) && !message_within(reader.as_raw_fd(), wait_ms) {
             let mut out = 0;
-            for (id, enc, waiting) in sessions.iter_mut().filter(|s| s.2 > 0) {
-                let sent = after_feed(&link, *id, enc.as_mut(), &mut coded);
-                *waiting = waiting.saturating_sub(sent);
-                out += sent;
+            // Failure retires only its own helper session. The driver's
+            // outstanding input buffers get terminal errors via ENC_MSG_ERROR.
+            let mut i = 0;
+            while i < sessions.len() {
+                let (id, enc, waiting, terminal_errors) = &mut sessions[i];
+                if *waiting > 0 {
+                    match after_feed(&link, *id, enc.as_mut(), &mut coded, *terminal_errors) {
+                        Ok(sent) => {
+                            *waiting = waiting.saturating_sub(sent);
+                            out += sent;
+                        }
+                        Err(err) => {
+                            encoder_failed(&link, *id, err);
+                            drop(sessions.swap_remove(i));
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
             }
             wait_ms = if out != 0 { OUT_WAIT_MS[0] } else { (wait_ms * 2).min(OUT_WAIT_MS[1]) };
             continue;
@@ -555,7 +628,7 @@ pub fn main() -> i32 {
         if reader.read_exact(&mut payload).is_err() {
             break;
         }
-        let slot = sessions.iter().position(|(id, _, _)| *id == m.session);
+        let slot = sessions.iter().position(|(id, _, _, _)| *id == m.session);
         let decoder = decoders.iter().position(|(id, _)| *id == m.session);
         match (m.type_, slot) {
             (ENC_MSG_OPEN, _) => {
@@ -574,31 +647,57 @@ pub fn main() -> i32 {
                 }
                 let (ok, coding) = enc.as_ref().map_or((false, 0), |e| (true, e.coding() as u32));
                 if let Some(enc) = enc {
-                    sessions.push((m.session, enc, 0));
+                    sessions.push((m.session, enc, 0, m.pts == ENC_OPEN_TERMINAL_ERRORS));
                 }
                 send(&link, EncMsg { a: u32::from(ok), b: coding, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) }, &[]);
             }
             (ENC_MSG_FEED, Some(i)) => {
-                let (_, enc, waiting) = &mut sessions[i];
+                let (_, enc, waiting, terminal_errors) = &mut sessions[i];
                 let restarts = crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
-                let fed = enc.feed(&payload, m.pts, m.a & 1 != 0);
-                if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
-                    // once a movie: the codec flushed after its drain (zm110: it took no frame after the first stop)
-                    let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
-                    say(&link, false, &format!("session {}: flushed after its drain, {how}", m.session));
+                if *terminal_errors {
+                    let fed = feed_and_poll(enc.as_mut(), &payload, m.pts, m.a & 1 != 0, |enc| {
+                        after_feed(&link, m.session, enc, &mut coded, true)
+                    });
+                    if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
+                        let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
+                        say(&link, false, &format!("session {}: flushed after its drain, {how}", m.session));
+                    }
+                    match fed {
+                        Ok(sent) => *waiting = (*waiting + 1).saturating_sub(sent),
+                        Err(err) => {
+                            encoder_failed(&link, m.session, err);
+                            drop(sessions.swap_remove(i));
+                        }
+                    }
+                } else {
+                    let fed = enc.feed(&payload, m.pts, m.a & 1 != 0);
+                    if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
+                        let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
+                        say(&link, false, &format!("session {}: flushed after its drain, {how}", m.session));
+                    }
+                    let sent = after_feed(&link, m.session, enc.as_mut(), &mut coded, false).unwrap_or_default();
+                    *waiting = (*waiting + u64::from(fed.is_ok())).saturating_sub(sent);
                 }
-                let sent = after_feed(&link, m.session, enc.as_mut(), &mut coded); // whatever came out
-                *waiting = (*waiting + u64::from(fed.is_ok())).saturating_sub(sent);
             }
             (ENC_MSG_SET_BITRATE, Some(i)) => {
                 let enc = &mut sessions[i].1;
                 let _ = enc.set_bitrate(m.a);
             }
             (ENC_MSG_DRAIN, Some(i)) => {
-                let (_, enc, waiting) = &mut sessions[i];
-                let _ = enc.drain();
-                after_drain(&link, m.session, enc.as_mut(), &mut coded);
-                *waiting = 0; // the drain took every unit there was
+                let (_, enc, waiting, terminal_errors) = &mut sessions[i];
+                if *terminal_errors {
+                    match enc.drain().and_then(|()| after_drain(&link, m.session, enc.as_mut(), &mut coded)) {
+                        Ok(()) => *waiting = 0,
+                        Err(err) => {
+                            encoder_failed(&link, m.session, err);
+                            drop(sessions.swap_remove(i));
+                        }
+                    }
+                } else {
+                    let _ = enc.drain();
+                    legacy_drain(&link, m.session, enc.as_mut(), &mut coded);
+                    *waiting = 0;
+                }
             }
             (ENC_MSG_CLOSE, Some(i)) => drop(sessions.swap_remove(i)),
             // the decoder (2026-11-24)
@@ -644,4 +743,58 @@ pub fn main() -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct Script {
+        results: VecDeque<Result<(), i32>>,
+        calls: Vec<(i64, bool)>,
+    }
+    impl Session for Script {
+        fn feed(&mut self, _: &[u8], pts: i64, force: bool) -> Result<(), i32> {
+            self.calls.push((pts, force));
+            self.results.pop_front().unwrap()
+        }
+        fn drain(&mut self) -> Result<(), i32> {
+            Ok(())
+        }
+        fn poll(&mut self, _: &mut [u8]) -> Result<Polled, i32> {
+            Ok(Polled::default())
+        }
+    }
+
+    #[test]
+    fn retry_only_unconsumed_input_and_preserve_pts_when_encoder_busy() {
+        let mut s = Script { results: [Err(libc::EAGAIN), Ok(())].into(), calls: Vec::new() };
+        let mut polls = 0;
+        let counts = feed_and_poll(&mut s, &[7], 16666, true, |_| {
+            polls += 1;
+            Ok(1)
+        });
+        assert_eq!(counts, Ok(2));
+        assert_eq!(s.calls, [(16666, true), (16666, true)]);
+        assert_eq!(polls, 2);
+
+        let mut s = Script { results: [Err(libc::EAGAIN), Err(libc::EAGAIN)].into(), calls: Vec::new() };
+        assert_eq!(feed_and_poll(&mut s, &[7], 33333, false, |_| Ok(0)), Err(libc::EAGAIN));
+        assert_eq!(s.calls.len(), 2);
+
+        let mut s = Script { results: [Err(libc::EIO)].into(), calls: Vec::new() };
+        assert_eq!(
+            feed_and_poll(&mut s, &[7], 49999, false, |_| panic!("uncertain feed must not retry/poll")),
+            Err(libc::EIO)
+        );
+        assert_eq!(s.calls.len(), 1);
+    }
+
+    #[test]
+    fn encoder_poll_error_is_not_end_of_output_or_a_successful_feed() {
+        let mut s = Script { results: [Ok(())].into(), calls: Vec::new() };
+        assert_eq!(feed_and_poll(&mut s, &[7], 0, true, |_| Err(libc::ENOSPC)), Err(libc::ENOSPC));
+        assert_eq!(s.calls.len(), 1);
+    }
 }

@@ -697,16 +697,43 @@ struct Loop {
     refusals: EncRefusals,
 }
 
-/// An encoder open's configuration as remembered when refused: codec FourCC, input FourCC, width, height.
-type EncKey = (u32, u32, u32, u32);
+/// A refusal belongs to the actual requested configuration, not the lens or size.
+/// In particular a refused 4K60 encoder must not poison 4K24/30 until return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EncKey {
+    codec: u32,
+    input: u32,
+    w: u32,
+    h: u32,
+    controls: (u32, Option<u32>, u32, u32, Option<bool>),
+}
+impl EncKey {
+    fn new(codec: u32, input: u32, w: u32, h: u32, cfg: EncoderConfig) -> Self {
+        Self {
+            codec,
+            input,
+            w,
+            h,
+            controls: (cfg.fps, cfg.gop_frames, cfg.bitrate_bps, cfg.bitrate_mode as u32, cfg.prepend_headers),
+        }
+    }
+}
 
 /// Configurations remembered at most (a guest that asks for ever new sizes cannot grow the map without a bound; past
 /// it a refusal is answered as before, from the backend).
 const MAX_REMEMBERED_REFUSALS: usize = 64;
 
-fn enc_key_text((codec, input, w, h): EncKey) -> String {
-    let samples = if input == MEDIA_PIXFMT_P010 { "P010" } else { "NV12" };
-    format!("{} {w}x{h} ({samples})", codec_name(codec))
+fn enc_key_text(key: EncKey) -> String {
+    let samples = if key.input == MEDIA_PIXFMT_P010 { "P010" } else { "NV12" };
+    let (fps, gop, bps, mode, headers) = key.controls;
+    format!(
+        "{} {}x{} ({samples}) fps={} bps={} gop={gop:?} mode={mode} headers={headers:?}",
+        codec_name(key.codec),
+        key.w,
+        key.h,
+        fps,
+        bps
+    )
 }
 
 /// The refused encoder opens of this link's life (issue #551): what the same open is answered at once, and how many
@@ -1331,33 +1358,36 @@ impl Loop {
             return (0, ERR_NO_ENCODER, 0);
         };
         // An open this session already had refused (or the encoder is off): answered at once, counted (issue #551).
-        let key: EncKey = (ENCODER_CODECS[codec], req.input_fourcc, req.width, req.height);
+        let cfg = req.encoder_config();
+        let key = EncKey::new(ENCODER_CODECS[codec], req.input_fourcc, req.width, req.height, cfg);
         if let Some(err) = self.refusals.answer(key) {
             return (0, err, 0);
         }
-        let cfg = req.encoder_config();
-        let mut encoder =
-            match enc_backend.open_checked(ENCODER_CODECS[codec], req.input_fourcc, req.width, req.height, &cfg) {
-                Ok(encoder) => encoder,
-                Err(refusal) => {
-                    let err = self.refusals.remember(key, refusal);
-                    let note = enc_backend.refusal_note().map_or(String::new(), |n| format!("; {n}"));
-                    let then = match refusal {
-                        Refusal::Off => ": every encoder open is answered at once now, the repeats counted",
-                        Refusal::Config | Refusal::Hung => {
-                            ": the same open is answered at once now, the repeats counted"
-                        }
-                        Refusal::Busy => "",
-                    };
-                    loge!(
-                        "codec: the {} encoder refused {} ({}){note}{then}",
-                        enc_backend.name(),
-                        enc_key_text(key),
-                        refusal.text()
-                    );
-                    return (0, err, 0);
-                }
-            };
+        let mut encoder = match enc_backend.open_checked_terminal(
+            ENCODER_CODECS[codec],
+            req.input_fourcc,
+            req.width,
+            req.height,
+            &cfg,
+        ) {
+            Ok(encoder) => encoder,
+            Err(refusal) => {
+                let err = self.refusals.remember(key, refusal);
+                let note = enc_backend.refusal_note().map_or(String::new(), |n| format!("; {n}"));
+                let then = match refusal {
+                    Refusal::Off => ": every encoder open is answered at once now, the repeats counted",
+                    Refusal::Config | Refusal::Hung => ": the same open is answered at once now, the repeats counted",
+                    Refusal::Busy => "",
+                };
+                loge!(
+                    "codec: the {} encoder refused {} ({}){note}{then}",
+                    enc_backend.name(),
+                    enc_key_text(key),
+                    refusal.text()
+                );
+                return (0, err, 0);
+            }
+        };
         let waker = self.wake.clone();
         let _ = encoder.wakes(Arc::new(move || wake(&waker)));
         let coding = encoder.coding() as u32;
@@ -2384,8 +2414,8 @@ mod tests {
 
     #[test]
     fn refusals_are_remembered_answered_at_once_and_counted() {
-        let hevc_p010: EncKey = (MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010, 96, 96);
-        let h264: EncKey = (MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, 64, 64);
+        let hevc_p010 = EncKey::new(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010, 96, 96, EncoderConfig::default());
+        let h264 = EncKey::new(MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, 64, 64, EncoderConfig::default());
         let mut r = EncRefusals::default();
         assert_eq!(r.answer(hevc_p010), None, "nothing known yet: the backend is asked");
         assert_eq!(r.summary(), None, "no repeats: no line");
@@ -2409,7 +2439,10 @@ mod tests {
 
         // The give-up: every open, known or not, is answered ERR_NO_ENCODER at once.
         assert_eq!(r.remember(h264, Refusal::Off), ERR_NO_ENCODER);
-        assert_eq!(r.answer((MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 1920, 1080)), Some(ERR_NO_ENCODER));
+        assert_eq!(
+            r.answer(EncKey::new(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 1920, 1080, EncoderConfig::default())),
+            Some(ERR_NO_ENCODER)
+        );
         assert_eq!(r.answer(h264), Some(ERR_NO_ENCODER));
         let line = r.summary().unwrap();
         assert!(line.contains("2 encoder opens") && line.contains("(6 in all; the encoder is off for this session)"));
@@ -2419,12 +2452,105 @@ mod tests {
     fn remembered_refusals_are_bounded() {
         let mut r = EncRefusals::default();
         for w in 0..(MAX_REMEMBERED_REFUSALS as u32 + 10) {
-            r.remember((MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 2 * w + 2, 64), Refusal::Config);
+            r.remember(
+                EncKey::new(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 2 * w + 2, 64, EncoderConfig::default()),
+                Refusal::Config,
+            );
         }
         assert_eq!(r.configs.len(), MAX_REMEMBERED_REFUSALS);
-        assert_eq!(r.answer((MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 2, 64)), Some(ERR_ENCODER_FAILED));
-        let past = (MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 2 * MAX_REMEMBERED_REFUSALS as u32 + 2, 64);
+        assert_eq!(
+            r.answer(EncKey::new(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 2, 64, EncoderConfig::default())),
+            Some(ERR_ENCODER_FAILED)
+        );
+        let past = EncKey::new(
+            MEDIA_PIXFMT_HEVC,
+            MEDIA_PIXFMT_NV12,
+            2 * MAX_REMEMBERED_REFUSALS as u32 + 2,
+            64,
+            EncoderConfig::default(),
+        );
         assert_eq!(r.answer(past), None, "past the bound the backend is asked again");
+    }
+
+    #[test]
+    fn refused_hfr_configuration_does_not_poison_lower_rate_or_other_controls() {
+        for (width, height) in [(1920, 1080), (3840, 2160)] {
+            for codec in [MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC] {
+                let mut r = EncRefusals::default();
+                let cfg = EncoderConfig {
+                    fps: 60,
+                    bitrate_bps: 60_000_000,
+                    gop_frames: Some(120),
+                    bitrate_mode: BitrateMode::Vbr,
+                    prepend_headers: Some(true),
+                };
+                let key = |c| EncKey::new(codec, MEDIA_PIXFMT_NV12, width, height, c);
+                assert_eq!(r.remember(key(cfg), Refusal::Config), ERR_ENCODER_FAILED);
+                assert_eq!(r.answer(key(cfg)), Some(ERR_ENCODER_FAILED));
+                for other in [
+                    EncoderConfig { fps: 30, ..cfg },
+                    EncoderConfig { fps: 24, ..cfg },
+                    EncoderConfig { bitrate_bps: 30_000_000, ..cfg },
+                    EncoderConfig { gop_frames: Some(30), ..cfg },
+                    EncoderConfig { bitrate_mode: BitrateMode::Cbr, ..cfg },
+                    EncoderConfig { prepend_headers: None, ..cfg },
+                ] {
+                    assert_eq!(r.answer(key(other)), None);
+                }
+                assert_eq!(r.answer(key(cfg)), Some(ERR_ENCODER_FAILED));
+            }
+        }
+    }
+
+    #[test]
+    fn refused_uhd60_allows_uhd30_and_uhd24_over_ocdc() {
+        struct RateAware;
+        impl Backend for RateAware {
+            fn name(&self) -> &'static str {
+                "rate-aware-fixture"
+            }
+            fn open(&self, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Session>> {
+                None
+            }
+            fn open_with_config(
+                &self,
+                codec: u32,
+                input: u32,
+                w: u32,
+                h: u32,
+                cfg: &EncoderConfig,
+            ) -> Option<Box<dyn Session>> {
+                if cfg.fps == 60 {
+                    return None;
+                }
+                // No actual UHD encode in the fixture; the call proves the
+                // backend gets asked, and sees the exact distinct request.
+                assert!([24, 30].contains(&cfg.fps));
+                assert_eq!((w, h), (3840, 2160));
+                StubBackend.open_with_config(codec, input, 64, 64, cfg)
+            }
+        }
+        let pool = Arc::new(Pool::create("oneios-codec-test-hfr", 1 << 20).unwrap());
+        let server = CodecServer::start_with_backends(
+            CodecConfig { socket: path("refused-uhd60"), codecs: 1, ..CodecConfig::default() },
+            pool,
+            Arc::new(ChangingFormat),
+            Some(Arc::new(RateAware)),
+            None,
+        )
+        .unwrap();
+        let mut p = Peer::connect(&server.path);
+        p.hello_with_backend("rate-fixture");
+        let req =
+            EncOpenMsg { codec: 0, width: 3840, height: 2160, fps: 60, bitrate_bps: 60_000_000, ..Default::default() };
+        assert_eq!(p.open_encode(req).1, ERR_ENCODER_FAILED);
+        assert_eq!(p.open_encode(req).1, ERR_ENCODER_FAILED);
+        for fps in [30, 24] {
+            let (sid, err, _) = p.open_encode(EncOpenMsg { fps, ..req });
+            assert_ne!(sid, 0);
+            assert_eq!(err, 0);
+            p.send(MSG_ENC_CLOSE, sid, &[]);
+        }
     }
 
     /// Issue #551 end to end over the wire: the backend hangs in an HEVC 96x96 P010 open, then says it is off (the

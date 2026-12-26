@@ -354,3 +354,48 @@ fn reserved_finish_survives_saturation_and_out_of_order_callbacks() {
     assert_eq!(parse_vt_header(final_status).unwrap().request, 55);
     assert_eq!(param_s32(final_status, cc(b",err")), Some(VT_ENCODER_MALFUNCTION));
 }
+
+#[test]
+fn terminal_host_encoder_error_rejects_new_inputs_and_returns_accepted_ones_once() {
+    fn item(id: i64) -> EncodeFrameItem {
+        EncodeFrameItem {
+            force_key: false,
+            restore: false,
+            airplay_flags: false,
+            sync_interval: u32::MAX,
+            bitrate: 0,
+            frame_id: id,
+            host_pts_us: 0,
+            uuid: [8; 16],
+            pts: [0; 24],
+            duration: [0; 24],
+            surface_id: 7,
+            origin_x: 0,
+            origin_y: 0,
+            area_w: 128,
+            area_h: 128,
+        }
+    }
+    let f = DeliveryFixture::new();
+    let other = DeliveryFixture::new();
+    let mut g = f.session.shared.0.lock().unwrap();
+    g.enc_frames.push_back(item(1));
+    g.events.push_back(SessionEvent::EncodeFrame(item(2)));
+    g.events.push_back(SessionEvent::EncodeFinish {
+        msg_type: cc(b"ecfr"),
+        request: 7,
+        deadline: Instant::now() + Duration::from_secs(2),
+    });
+    g.events.push_back(SessionEvent::EncodeFrame(item(3)));
+    g.events.push_back(SessionEvent::EncodedPacket { pts: 1, flags: 0, data: vec![3] });
+    assert!(g.can_queue_encode());
+    assert!(g.fail_encoder(VT_ENCODER_MALFUNCTION));
+    assert!(!g.fail_encoder(VT_ENCODER_MALFUNCTION));
+    assert!(!g.can_queue_encode());
+    assert!(matches!(g.next_encode_event(), Some(SessionEvent::EncodeError(VT_ENCODER_MALFUNCTION))));
+    assert_eq!(g.failed_encode_inputs().iter().map(|f| f.frame_id).collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(g.failed_encode_inputs().is_empty());
+    assert!(matches!(g.next_encode_event(), Some(SessionEvent::EncodeFinish { request: 7, .. })));
+    assert!(g.next_encode_event().is_none());
+    assert!(other.session.shared.0.lock().unwrap().can_queue_encode());
+}

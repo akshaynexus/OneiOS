@@ -163,6 +163,10 @@ pub(super) struct DeliveryStats {
 }
 
 impl DeliveryStats {
+    pub(super) fn mark_failed(&mut self) {
+        self.since_finish = true;
+    }
+
     pub(super) fn take_failed(&mut self) -> bool {
         std::mem::take(&mut self.since_finish)
     }
