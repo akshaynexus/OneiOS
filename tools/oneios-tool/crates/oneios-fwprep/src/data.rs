@@ -432,8 +432,9 @@ pub fn sync_springboard_island_fill(root: &Path, fill: bool) -> Result<()> {
 /// Updates SpringBoard's managed preferences in place, preserving unrelated keys, plist format,
 /// host mode, and guest xattrs (`user.idroid.mode`, `user.idroid.owner`).
 ///
-/// When `set_lockscreen` is true (`fwprep data`), `SBDontLockEver` tracks `!lockscreen` and an
-/// empty resulting plist is removed. When `set_lockscreen` is false (`fwprep job`), missing,
+/// When `set_lockscreen` is true (`fwprep data`), retire the old plain clock override,
+/// set `SBDontLockEver` to track `!lockscreen` and remove an empty resulting plist.
+/// When `set_lockscreen` is false (`fwprep job`), missing,
 /// empty, or 1-key files left by an earlier build that overwrote this plist recover
 /// `SBDontLockEver` so existing app roots do not stay on the Lock Screen.
 /// Corrupt, symlinked, or non-dictionary files are left untouched and reported.
@@ -485,6 +486,10 @@ pub fn sync_springboard_managed_prefs(root: &Path, set_lockscreen: bool, lockscr
     let has_fill = doc.contains_key(ISLAND_FILL_KEY);
     let mut changed = false;
     if set_lockscreen {
+        if doc.get("SBDisallowGlassTime").and_then(Value::as_boolean) == Some(true) {
+            doc.remove("SBDisallowGlassTime");
+            changed = true;
+        }
         if lockscreen {
             if doc.remove("SBDontLockEver").is_some() {
                 changed = true;
@@ -1742,6 +1747,31 @@ mod tests {
         let is_binary = raw.starts_with(b"bplist");
         let doc = unmarshal(&raw).unwrap().into_dictionary().unwrap();
         (doc, is_binary)
+    }
+
+    #[test]
+    fn test_sync_springboard_lockscreen_retires_only_plain_clock_override() {
+        let root = TempDir::new();
+        let path = root.join(SPRINGBOARD_MANAGED_REL_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for value in [b(true), b(false), s("true")] {
+            let initial = marshal_xml(&dict([("SBDisallowGlassTime", value.clone()), ("Custom", s("keep"))])).unwrap();
+            fs::write(&path, &initial).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            sync_springboard_managed_prefs(root.path(), true, true, false).unwrap();
+            let (doc, binary) = read_sb_plist(&path);
+            assert!(!binary);
+            assert_eq!(doc.get("Custom"), Some(&s("keep")));
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            if value == b(true) {
+                assert!(!doc.contains_key("SBDisallowGlassTime"));
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), initial);
+            }
+        }
+        write_plist(&path, &dict([("SBDisallowGlassTime", b(true))])).unwrap();
+        sync_springboard_managed_prefs(root.path(), true, true, false).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

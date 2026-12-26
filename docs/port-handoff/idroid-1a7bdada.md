@@ -302,7 +302,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`b28c0e05`](https://github.com/tiann/iDroid/commit/b28c0e05b3bf5ec5b2e72cd4689b27abf3d98483) | support &lt;dst>.&lt;uuid> link fallback and inherit owner for sockets/FIFOs | Open in Rust. `darwin.cpp`, `path.cpp` |
 | [`826e0b9e`](https://github.com/tiann/iDroid/commit/826e0b9e88f2655e0d4db47f9d615d0787c23563) | stop advertising the Camera2 bridge after gpu-host exits | Open in Rust. `iokit.cpp` |
 | [`23c060c5`](https://github.com/tiann/iDroid/commit/23c060c58d2525651c1f61f1829680d76cf6d348) | default WindowServer to linear display surfaces | Open in Rust fwprep. |
-| [`ab02e0af`](https://github.com/tiann/iDroid/commit/ab02e0afe2da556244ead1fbf036061804ba520b) | retire the managed plain clock override on upgrade | Open in Rust fwprep. |
+| [`ab02e0af`](https://github.com/tiann/iDroid/commit/ab02e0afe2da556244ead1fbf036061804ba520b) | retire the managed plain clock override on upgrade | Native explicit preference sync removes only a legacy boolean true override. Preserve other values and OneiOS preference policy. Seven host tests. |
 | [`50072525`](https://github.com/tiann/iDroid/commit/5007252552499868fc90d5bc4eae1562d2fc6b6f) | prepare the Mac Trash alongside Pictures | Open in Rust fwprep. |
 | [`5d7b0f72`](https://github.com/tiann/iDroid/commit/5d7b0f72ddb535d48415da293a78ceb1478a7eb4) | keep the late volume-down screenshot transition together | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`29b2ece1`](https://github.com/tiann/iDroid/commit/29b2ece1bb4454fbd72d933924ff82e4a0a61b72) | wait for the old panel server before iOS boots again | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
