@@ -28,6 +28,7 @@ use crate::{
 };
 
 mod memory;
+mod retention;
 mod spawn;
 pub(crate) use memory::{control as memorystatus_control, dirty_control};
 
@@ -2544,6 +2545,7 @@ fn shed_under_pressure() {
         }
     }
     if identity::ios() {
+        retention::shed(now, total_kb, pct);
         memory::reap_idle(now)
     }
     if pct >= 12 {

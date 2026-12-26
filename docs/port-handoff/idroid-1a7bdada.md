@@ -464,7 +464,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`d9030f39`](https://github.com/tiann/iDroid/commit/d9030f39cad757a21d834e7eb4db9091bbc542d6) | map iOS desired accuracy to Android LocationRequest quality | Open in Rust. `bsd_sysctl.cpp`, `hostlink.h` |
 | [`a279a04e`](https://github.com/tiann/iDroid/commit/a279a04ea032ec6db2b2249a48cbb803dccd69dd) | back off Mac BluetoothAudio HFP retries when bluetoothd is disabled | Open in Rust fwprep. |
 | [`a30e86ec`](https://github.com/tiann/iDroid/commit/a30e86ec3f3cb25f0114af39a9491a613c3eacd5) | bridge Android location to macOS Location Services | Open in Rust fwprep. |
-| [`1a7bdada`](https://github.com/tiann/iDroid/commit/1a7bdada05131e92e64c99215f5cbeb6381c6528) | scale suspended user-app retention by RAM and separate helper .apps | Open in Rust. `proc.cpp`, `proc.h` |
+| [`1a7bdada`](https://github.com/tiann/iDroid/commit/1a7bdada05131e92e64c99215f5cbeb6381c6528) | scale suspended user-app retention by RAM and separate helper .apps | iOS RAM pressure uses separate helper and user LRUs, 15/45 s holds, 1 or 2–6 warm user apps and at most four deliveries per tick. Recheck host pid, hold and path, preserve restart cooldown and return reserve. No swap or hidden-Activity mode. Host retention and protected-UI tests. |
 
 ## Host checks
 
