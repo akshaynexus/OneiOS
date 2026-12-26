@@ -3098,8 +3098,11 @@ Omit `--kit KIT_DIR` when there is no separately staged kit.
 oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR --runtime RUNTIME_DIR --kit KIT_DIR
 ```
 
-With the installed runtime, even a complete kit, image add-on or overlay picks up the matching
-Apple ID library in `payload/lib/liboneios-appleid.dylib`. An older runtime without it keeps
+An image GPU add-on containing only compatibility libraries and `addons/oneios-anisetted` still
+allows an enabled overlay, staged kit or matching runtime to supply native services. An explicit
+SAPD disable still takes precedence. With the installed runtime, even a complete kit, image add-on
+or overlay picks up the matching Apple ID library in `payload/lib/liboneios-appleid.dylib`.
+An older runtime without it keeps
 the verified source copy. The command writes only
 `payload/` and `launchd.plist` there. It performs no download, mount or service launch.
 Use `oneios-tool phone ikernel status` to check the live listener and inspect the persistent

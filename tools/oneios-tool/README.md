@@ -5154,6 +5154,9 @@ oneios-tool image patches | addon-merge | sapd-place   # the app's other root ve
 oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR [--kit KIT_DIR] [--runtime RUNTIME_DIR]
                                             #  offline preparation for native iPhone takeover. Use a private
                                             #  scratch directory. Writes payload/ and launchd.plist when ready.
+                                            #  A GPU add-on with only compatibility libraries and anisetted
+                                            #  allows overlay, staged kit or runtime services. An explicit
+                                            #  SAPD disable takes precedence.
                                             #  The tool verifies the source and checks the matching add-on
                                             #  against runtime.json. It refreshes liboneios-appleid.dylib in
                                             #  scratch even for a complete kit, sidecar or overlay. If the

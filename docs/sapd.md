@@ -8,9 +8,10 @@ installation needs no new Data seed. The runtime package contains the startup co
 Mescal client and Apple assets remain local to the installed image or its add-on.
 
 1. Before launchd, xnuhost runs `oneios-tool sapd native --runtime /data/runtime` in the switch namespace. The image's
-   `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar (or no sidecar on an iKernel-only
-   build such as 24C69) allows the local `overlay/userland/sapd` kit or the owner-staged `/data/sapd-kit`
-   directory (mounted read-only by `oneios_switch.sh`). A disabled or incomplete SAPD sidecar prevents
+   `kernel.kc.gpuaddon` takes precedence when it contains SAPD service files or policy. A GPU add-on
+   carrying only compatibility libraries and `addons/oneios-anisetted` leaves service selection unchanged.
+   The local `overlay/userland/sapd` kit, the owner-staged `/data/sapd-kit` directory (mounted read-only
+   by `oneios_switch.sh`) or the matching runtime can still supply services. A disabled SAPD sidecar prevents
    fallback. An overlay containing the service configuration without its enable marker also blocks
    a separately staged kit, preserving `--disable-sapd` across runtime updates. The tool checks the
    enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes

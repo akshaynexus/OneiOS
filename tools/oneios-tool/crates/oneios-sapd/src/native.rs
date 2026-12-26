@@ -339,7 +339,9 @@ fn prepare_with_runtime(
             files.insert(name, data);
         }
     }
-    let sidecar = !files.is_empty();
+    // Runtime GPU add-ons also carry addons/ compatibility libraries and the daemon.
+    // Only the SAPD service tree or its policy files give the image precedence over native sources.
+    let sidecar = files.keys().any(|name| matches!(name.as_str(), CONF | MARKER) || name.starts_with("oneios/sapd/"));
     let overlay = image.join(OVERLAY);
     let overlay_enabled = !sidecar && overlay.join(MARKER).try_exists()?;
     // --disable-sapd leaves the configuration without its marker in either the sidecar or the overlay.
@@ -856,6 +858,34 @@ mod tests {
         )
         .unwrap();
         assert!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap().starts_with("off"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_compat_sidecar_does_not_disable_native_services() {
+        let (dir, files) = fixture("compat-sidecar");
+        let runtime = dir.join("runtime");
+        let out = dir.join("out");
+        let kit = dir.join("sapd-kit");
+        let overlay = dir.join(OVERLAY);
+        // An image can carry the runtime's GPU add-on without a hosted SAPD service.
+        let members = vec![
+            (APPLEID_ADDON_PATH.into(), 0o755, files[3].2.clone()),
+            (ANISETTE_ADDON_PATH.into(), 0o755, files[2].2.clone()),
+        ];
+        stage_runtime(&runtime, &[("kernel/gpuaddon", members)]);
+        fs::copy(runtime.join("kernel/gpuaddon"), dir.join("kernel.kc.gpuaddon")).unwrap();
+        let run = |kit| prepare_with_runtime(&dir, &dir, &out, kit, Some(&runtime), &[ASSET]);
+        assert_eq!(run(None).unwrap(), "ready (image overlay)");
+        fs::rename(overlay.join("oneios/sapd"), &kit).unwrap();
+        fs::remove_file(overlay.join(MARKER)).unwrap();
+        assert_eq!(run(Some(&kit)).unwrap(), "off (no enabled service)");
+        fs::remove_file(overlay.join(CONF)).unwrap();
+        assert_eq!(run(Some(&kit)).unwrap(), "ready (staged kit)");
+        let cache = document(&out.join("launchd.plist")).unwrap();
+        let jobs = cache.get("LaunchDaemons").unwrap();
+        assert!(jobs.contains(JOB) && jobs.contains(ANISETTE_JOB));
+        assert_eq!(run(None).unwrap(), "ready (runtime anisette)");
         fs::remove_dir_all(dir).unwrap();
     }
 
