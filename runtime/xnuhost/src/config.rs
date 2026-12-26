@@ -2281,10 +2281,17 @@ impl Config {
             }
             self.gpu = Gpu::TwoD;
         }
-        if self.host.is_some_and(|host| host.0.name == "galaxy-a07") {
+        if self.host.is_some_and(|host| host.0.name == "galaxy-a07") && self.engine == Engine::Xnu {
+            // Hosted XNU (engine=xnu) has no Mali backend to open: Turnip/KGSL is Adreno, NativeMetal compiles to
+            // Adreno IR3, radeonsi is Xclipse/amdgpu, and none of them opens /dev/mali0. Refuse gpu=3d by name there
+            // and keep the session on the documented 2D path. Under engine=ikernel the same key is accepted (the
+            // check above does not run): iKernel's GPU host draws through the phone's own Vulkan driver and takes Mali
+            // on the small floor (docs/gpu.md, docs/a07-4g.md section 4), so gpu=3d means "expect hardware Metal from
+            // the GPU host", not "open a hosted 3D device". Nothing here claims that path has run on this SoC.
             if self.gpu == Gpu::ThreeD {
                 return Err(ConfigError::new(
-                    "the experimental Galaxy A07 4G profile supports only 2D graphics (Mali-G57 has no 3D backend)",
+                    "the Galaxy A07 4G has no 3D backend in the hosted XNU engine (Mali-G57: no KGSL, no amdgpu); \
+                     engine=ikernel's GPU host is this phone's accelerated path",
                 ));
             }
             self.gpu = Gpu::TwoD;

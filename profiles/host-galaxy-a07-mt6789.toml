@@ -57,17 +57,24 @@ storage = "UFS 2.2, 64/128/256 GB, dedicated microSDXC"  # [F]
 # [F] ARM Mali-G57 MC2 (Valhall, 2 cores, up to 1.0-1.1 GHz) behind ARM's proprietary kbase kernel driver, userspace
 #      blob version "3.2 v1.r54p1-09bet0.ffb9e377f5d7c95fe2471f3c463d2515".
 # [I] the node is /dev/mali0 and there is no KGSL (/dev/kgsl-3d0), no DRM render node carrying a Vulkan driver, and no
-#      amdgpu/sgpu: confirm the exact nodes on the phone before trusting either. Neither 3D backend this tree ships can
-#      run on Mali - the Adreno/Turnip path needs KGSL and the Xclipse path needs the amdgpu UAPI - and there is no
-#      Metal implementation for Mali. The guest therefore uses the software 2D frame path, gpu=2d, and this profile does
-#      not claim acceleration. Panfrost/panthor (Mesa's open Mali drivers) do exist upstream for Valhall, but neither is
-#      in this tree and neither is a Metal backend; docs/a07-4g.md "The blocker: graphics" records what a future
-#      contributor would have to build.
+#      amdgpu/sgpu: confirm the exact nodes on the phone before trusting either.
+#
+#      Two engines, two answers (docs/a07-4g.md section 4):
+#      - hosted XNU (engine=xnu): no 3D at all. The Adreno/Turnip path needs KGSL, the Xclipse path needs the amdgpu
+#        UAPI, NativeMetal compiles to Adreno IR3, and none of them opens /dev/mali0. That engine's value of this key
+#        is gpu=2d, and gpu=3d there is refused by name in runtime/xnuhost/src/config.rs.
+#      - iKernel (engine=ikernel): the accelerated path, and the one this port targets. ikernel-gpuhost is Reims
+#        (Metal2Vulkan) and takes its Vulkan device from the phone, so on Mali it drives ARM's own driver; the tree
+#        gives Mali the small floor (M2V_SMALL_FLOOR=1, --gpu-not backboardd), a path written for Pixel 6 Pro's
+#        Mali-G78. Under engine=ikernel, gpu=3d is accepted and means "expect hardware Metal from the GPU host".
+#      [U] whether ARM's driver passes that floor on a 2-valhall-core G57, and whether the DRM scanout works on
+#      MT6789's display stack: nothing has run. Panfrost/panthor (Mesa's open Mali drivers) are upstream for Valhall
+#      but are not in this tree and are not a Metal backend; section 4.3 records what is still missing.
 chip_name = "Mali-G57 MC2 (Valhall)"
 kgsl_device = "none"
 dri_device = "[U] none expected (ARM kbase, /dev/mali0)"
-udmabuf = "[U] (kernel/GKI CONFIG_UDMABUF; not needed by the 2D path)"
-backend = "2d"
+udmabuf = "[U] (kernel/GKI CONFIG_UDMABUF; not needed by the 2D fallback)"
+backend = "2d (engine=xnu fallback); 3d under engine=ikernel via Reims over ARM's Vulkan driver [U]"
 
 [panel]
 # [F] 6.7 in PLS LCD, 720x1600, 20:9, 60/90 Hz adaptive, ~450 nits rated, no HDR. The panel's DRM modes and its exact

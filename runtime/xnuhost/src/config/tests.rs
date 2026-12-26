@@ -1643,6 +1643,61 @@ fn a07_host_profile_is_hosted_2d_on_its_own_panel() {
     fs::remove_dir_all(dir).ok();
 }
 
+/// The Galaxy A07 4G under `engine=ikernel` (docs/a07-4g.md 4): the same row, the DRM session, and `gpu=3d` accepted
+/// because iKernel's GPU host draws through the phone's own Vulkan driver instead of opening a hosted 3D device. The
+/// A07's 3D refusal is a hosted-engine rule and must not follow the phone into iKernel.
+#[test]
+fn a07_ikernel_accepts_gpu_3d_and_finishes_as_the_drm_session() {
+    let dir = testdir("a07-ikernel");
+    let image = image_set(&dir, "image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal: 3760000 kB\nMemAvailable: 2400000 kB\n");
+    let props = dir.join("a07.props");
+    write(
+        &props,
+        "[ro.product.model]: [SM-A075F]\n[ro.product.device]: [a07]\n[ro.board.platform]: [mt6789]\n\
+         [ro.soc.model]: [MT6789V/CD]\n[ro.soc.manufacturer]: [MediaTek]\n",
+    );
+    // The runtime folder iKernel resolves its own executables in (a stand-in bin/ikernel-gpuhost).
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    write(dir.join("bin/ikernel-gpuhost"), "fixture");
+    let common = [
+        "--image",
+        &image,
+        "--mode",
+        "takeover",
+        "--runtime",
+        dir.to_str().unwrap(),
+        "--set",
+        &format!("ram-meminfo={}", meminfo.display()),
+        "--set",
+        &format!("host-props={}", props.display()),
+        "--set",
+        &format!("host-root={}", dir.display()),
+    ];
+    let c = run(&[&common[..], &["--set", "engine=ikernel", "--set", "gpu=3d"]].concat()).unwrap();
+    assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-a07"));
+    assert_eq!(c.engine, Engine::Ikernel);
+    // iKernel shows iOS by DRM takeover and sizes the frame from KMS: no host-side frame and no guest RAM block.
+    assert_eq!(c.display, DisplayBackend::Drm);
+    assert_eq!(c.gpu, Gpu::ThreeD, "the hosted 3D refusal must not apply to engine=ikernel");
+    assert!(c.width == 0 && c.height == 0 && c.ram_bytes == 0);
+    // The same phone in the hosted engine still refuses it, and gpu=auto still lands on 2D there.
+    let hosted = [
+        "--image",
+        &image,
+        "--set",
+        &format!("ram-meminfo={}", meminfo.display()),
+        "--set",
+        &format!("host-props={}", props.display()),
+        "--set",
+        &format!("host-root={}", dir.display()),
+    ];
+    assert!(run(&[&hosted[..], &["--set", "gpu=3d"]].concat()).is_err());
+    assert_eq!(run(&[&hosted[..], &["--set", "gpu=auto"]].concat()).unwrap().gpu, Gpu::TwoD);
+    fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn a55_serial_follows_host_image_and_cli_precedence() {
     let dir = testdir("a55-serial");

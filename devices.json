@@ -581,7 +581,7 @@
         "SM-A075"
       ],
       "name": "galaxy-a07",
-      "note": "Experimental hosted-only Galaxy A07 4G (SM-A075 / a07, MediaTek Helio G99): iOS 16.5 (20F66), software 2D display only - the Mali-G57 MC2 has no 3D backend in this tree. Nothing has run on an A07: no phone boot, no touch, no return to One UI. A07 5G (SM-A076) is not covered. It needs root, and temporary root is enough: no bootloader unlock and no flashing, though the OEM-unlocking toggle has been reported removed on this model from One UI 8/8.5.",
+      "note": "Experimental Galaxy A07 4G (SM-A075 / a07, MediaTek Helio G99). Its accelerated path is the iKernel engine (engine=ikernel, gpu=3d): ikernel-gpuhost draws through the phone's own Mali Vulkan driver on the small floor (M2V_SMALL_FLOOR=1, no GPU backboardd). The hosted XNU engine has no 3D here, so it runs software 2D with iOS 16.5 (20F66); iKernel needs the native V54 root instead. Neither has run on an A07: no phone boot, no touch, no acceleration proof, no return to One UI. A07 5G (SM-A076) is not covered. It needs root, and temporary root is enough: no bootloader unlock and no flashing, though the OEM-unlocking toggle has been reported removed on this model from One UI 8/8.5.",
       "platforms": [
         "mt6789"
       ],
