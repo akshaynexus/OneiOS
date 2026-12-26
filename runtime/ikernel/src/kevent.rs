@@ -1485,18 +1485,46 @@ extern "C" fn proc_main(_: *mut c_void) -> *mut c_void {
     }
 }
 
-fn start_threads() {
+type HelperMain = extern "C" fn(*mut c_void) -> *mut c_void;
+
+fn start_threads() -> Result<(), c_int> {
+    start_threads_with(|main| {
+        let mut thread = 0;
+        let rc = create_host_thread(&mut thread, ptr::null(), main, ptr::null_mut());
+        (rc == 0).then_some(thread)
+    })
+}
+
+// Called under g_lock. Keep each successful helper and retry only the
+// missing ones, so resource pressure cannot leave a queue with no producer.
+fn start_threads_with(mut spawn: impl FnMut(HelperMain) -> Option<libc::pthread_t>) -> Result<(), c_int> {
+    if st().threads_started {
+        return Ok(());
+    }
+    ipc::set_ready_batch_hook(ports_ready_batch);
+    let mut error = d::ENOMEM_;
+    if st().epoll < 0 {
+        // SAFETY: plain system call, no borrowed arguments.
+        st().epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if st().epoll < 0 {
+            error = d::err(errno());
+        }
+    }
+    if st().epoll >= 0 && st().epoll_thread == 0 {
+        st().epoll_thread = spawn(epoll_main).unwrap_or(0);
+    }
+    if st().timer_thread == 0 {
+        st().timer_thread = spawn(timer_main).unwrap_or(0);
+    }
+    if st().proc_thread == 0 {
+        st().proc_thread = spawn(proc_main).unwrap_or(0);
+    }
     let s = st();
-    if s.threads_started {
-        return;
+    if s.epoll_thread == 0 || s.timer_thread == 0 || s.proc_thread == 0 {
+        return Err(error);
     }
     s.threads_started = true;
-    ipc::set_ready_batch_hook(ports_ready_batch);
-    // SAFETY: plain system call.
-    s.epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-    create_host_thread(&mut s.epoll_thread, ptr::null(), epoll_main, ptr::null_mut());
-    create_host_thread(&mut s.timer_thread, ptr::null(), timer_main, ptr::null_mut());
-    create_host_thread(&mut s.proc_thread, ptr::null(), proc_main, ptr::null_mut());
+    Ok(())
 }
 
 fn kick_timers() {
@@ -3224,6 +3252,9 @@ pub fn reset_after_fork() {
         unsafe { libc::close(s.epoll) };
     }
     s.epoll = -1;
+    s.epoll_thread = 0;
+    s.timer_thread = 0;
+    s.proc_thread = 0;
     s.threads_started = false;
 }
 
@@ -3326,10 +3357,13 @@ fn reset_queues() {
 /// Register the process's NECP notification source on the existing epoll thread.
 pub fn watch_network(fd: c_int) -> bool {
     kev_hold!();
-    start_threads();
+    let complete = start_threads().is_ok();
     kick_timers();
     if fd < 0 {
-        return true; // periodic checks only
+        return complete || st().timer_thread != 0; // periodic checks only
+    }
+    if !complete && st().epoll_thread == 0 {
+        return false;
     }
     let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: kNetworkEvent };
     // SAFETY: plain epoll_ctl on this process's epoll.
@@ -3338,7 +3372,9 @@ pub fn watch_network(fd: c_int) -> bool {
 
 pub fn kqueue_create() -> Sys {
     kev_hold!();
-    start_threads();
+    if let Err(err) = start_threads() {
+        return Sys::fail(err);
+    }
     for i in 0..kMaxKqs as c_int {
         let q = kqp(i);
         if q.used {
@@ -3432,6 +3468,9 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         let mut out: c_int = 0;
         let mut first_err: c_int = 0;
         kev_hold!();
+        if start_threads().is_err() {
+            return Sys::fail(d::ENOMEM_);
+        }
         let wkq = find_workloop(a[0], true);
         if wkq < 0 {
             return Sys::fail(d::ENOMEM_);
@@ -3468,7 +3507,9 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
     let mut out: c_int = 0;
     {
         kev_hold!();
-        start_threads();
+        if start_threads().is_err() {
+            return Sys::fail(d::ENOMEM_);
+        }
         kq = if flags & (KEVENT_FLAG_WORKQ | KEVENT_FLAG_WORKQ_MANAGER) != 0 {
             workq_kq()
         } else {
@@ -4158,6 +4199,36 @@ pub(crate) mod tests {
                 create_host_thread(&mut s.epoll_thread, ptr::null(), epoll_main, ptr::null_mut());
             }
         });
+    }
+
+    #[test]
+    fn missing_helpers_retry_without_duplicating_surviving_threads() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        {
+            kev_hold!();
+            let mut calls = 0;
+            let first = start_threads_with(|_| {
+                calls += 1;
+                (calls != 2).then_some(calls)
+            });
+            assert_eq!(first, Err(d::ENOMEM_));
+            assert_eq!((st().epoll_thread, st().timer_thread, st().proc_thread), (1, 0, 3));
+            assert!(!st().threads_started);
+            assert_eq!(
+                start_threads_with(|_| {
+                    calls += 1;
+                    Some(calls)
+                }),
+                Ok(())
+            );
+            assert_eq!((st().epoll_thread, st().timer_thread, st().proc_thread), (1, 4, 3));
+            assert_eq!(start_threads_with(|_| panic!("already running")), Ok(()));
+        }
+        reset_after_fork();
+        assert!(!st().threads_started);
+        assert_eq!((st().epoll_thread, st().timer_thread, st().proc_thread), (0, 0, 0));
     }
 
     #[test]
