@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+static bool oneios_profiled_movie_locked(const struct StreamState *state) {
+  return oneios_has_movie_contract(state->zoomInventory.hasModeTable, state->separateVideoTransport,
+                                   state->zoomVideoMode != 0);
+}
+
+// Called with the stream lock held, on profiled named Video formats only.
+static int oneios_set_movie_rate_locked(struct StreamState *state, CFTypeRef value,
+                                        enum OneIOSRateSide side, int *retired) {
+  *retired = -1;
+  if (value == kCFNull) value = NULL;
+  if (value && CFGetTypeID(value) != CFNumberGetTypeID()) return -12780;
+  double v = value ? [(NSNumber *)value doubleValue] : 0;
+  if (!oneios_role_bit(state->role) || !oneios_profiled_movie_locked(state)) return -12784;
+  int indices[4] = {-1, -1, -1, -1};
+  unsigned available = 0;
+  for (unsigned r = 0; r < 4; ++r) {
+    uint16_t tuple = oneios_video_tuple(state->videoWidth, state->videoHeight, oneios_movie_rates[r]);
+    if (!(state->zoomInventory.modes[state->role] & tuple)) continue;
+    for (NSUInteger i = 0; i < state->supportedFormats.count; ++i) {
+      if (oneios_named_tuple(state->supportedFormats, state->videoFormatNames, (int)i) == tuple) {
+        indices[r] = (int)i;
+        available |= 1u << r;
+        break;
+      }
+    }
+  }
+  oneios_scope_movie_bounds(&state->movieRateBounds, state->role, false);
+  struct OneIOSRateBounds next = state->movieRateBounds;
+  int fps = oneios_plan_movie_rate(&next, available, state->videoFPS, side, v);
+  if (!fps) {
+    // A refused pair cannot poison the next, independent graph transaction.
+    state->movieRateBounds.side = OneIOSNoBound;
+    state->movieRateBounds.deferred = 0;
+    return -12784;
+  }
+  if (fps != state->videoFPS) {
+    int index = -1;
+    for (unsigned r = 0; r < 4; ++r)
+      if (oneios_movie_rates[r] == fps) index = indices[r];
+    if (index < 0 || !oneios_select_format_locked(state, index, retired)) return -12784;
+    state->zoomVideoMode = oneios_named_tuple(state->supportedFormats, state->videoFormatNames, index);
+  }
+  state->movieRateBounds = next;
+  return 0;
+}

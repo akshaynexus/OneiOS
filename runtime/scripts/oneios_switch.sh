@@ -199,11 +199,33 @@ bootui() { # <a function of boot_status.sh> [arguments]
 # What is drawn comes from a log the guest writes: printable ASCII, one line, cut.
 plain() { printf '%s' "$1" | LC_ALL=C tr -c ' -~' ' ' | cut -c1-"${2:-200}"; }
 screen() { # <title|status> <text>
+    if [ "$(cat "$BOOTUI/ready" 2>/dev/null)" = drm ]; then
+        [ -d "$BOOTUI" ] || return 0
+        printf '%s\n' "$(plain "$2")" > "$BOOTUI/.$1.tmp" 2>/dev/null && mv -f "$BOOTUI/.$1.tmp" "$BOOTUI/$1" 2>/dev/null
+        return 0
+    fi
     bootui oneos_boot_write "$1" "$(plain "$2")"
 }
 # Starts the screen (the session only). The renderer gets 3 s for its first
 # frame; with or without one the switch goes on.
 bootui_begin() {
+    # iKernel's DRM takeover has a native KMS boot splash in xnuhost. SurfaceControl cannot survive its composer stop.
+    if [ "$ENGINE" = ikernel ] && [ "$DISPLAY_BACK" = drm ]; then
+        mkdir -p "$BOOTUI" || { echo "Boot screen: cannot create native status directory"; return 0; }
+        boot_gen="$(date +%s)-$$"
+        printf '%s\n' "$boot_gen" > "$BOOTUI/generation"
+        rm -f "$BOOTUI/stop" "$BOOTUI/ready" "$BOOTUI/progress" "$BOOTUI/next"
+        printf 'drm\n' > "$BOOTUI/ready"
+        printf '1\n' > "$BOOTUI/verbose"
+        printf 'iOS 27 / macOS\n' > "$BOOTUI/system_name"
+        printf 'Starting OneiOS\n' > "$BOOTUI/title"
+        printf 'Starting iKernel\n' > "$BOOTUI/status"
+        printf '1 %s 0.000\n' "$BOOT_STEPS" > "$BOOTUI/progress"
+        printf '%s\n' "$(stage_name 2)" > "$BOOTUI/next"
+        "$BB" setsid $SH "$SELF" --bootui </dev/null >>"$CTL/bootui.log" 2>&1 &
+        echo "Boot screen: native DRM status ready"
+        return 0
+    fi
     [ "$SMODE" = takeover ] && [ "$DISPLAY_BACK" = drm ] && { echo "Boot screen: off (display=drm in takeover)"; return 0; }
     [ "${ONEIOS_BOOTUI:-1}" != 0 ] || { echo "Boot screen: off (ONEIOS_BOOTUI=0)"; return 0; }
     for f in boot_status.sh OneOSBootStatus.dex oneos_boot_icon.png; do
@@ -257,9 +279,10 @@ log_scan() { # <first byte, from 1> <step so far>
         line ~ /^xnuhost I / {
             t = substr(line, 11)
             if (index(t, "xnuhost: session ABI ") == 1) { st = 2; boot = 1; first = 0; panic = ""; why = ""; code = ""; err = "" }
-            else if (t ~ /^memory: the guest.s RAM is held for the session/) s(3)
-            else if (t ~ /^memory: the guest.s RAM is held: / || index(t, "cpu0: entering the kernel at ") == 1) s(4)
-            else if (t ~ /^display: the guest.s first frame of its own/) s(11)
+            else if (t ~ /^memory: the guest.s RAM is held for the session/ || index(t, "ikernel: cpus=") == 1 || index(t, "ikernel: gpu engine:") == 1) s(3)
+            else if (t ~ /^memory: the guest.s RAM is held: / || index(t, "cpu0: entering the kernel at ") == 1 || index(t, "ikernel: gpu host:") == 1 || index(t, "ikernel: started, pid ") == 1) s(4)
+            else if (index(t, "ikernel: panel link on ") == 1 || index(t, "ikernel: panel link: connected") == 1) s(10)
+            else if (t ~ /^display: the guest.s first frame of its own/ || index(t, "ikernel: panel power on") == 1) s(11)
             else if (index(t, "guest ready: first frame") == 1) s(12)
             else if (index(t, "stopping: ") == 1) { why = substr(t, 11); sub(/ \(reason [0-9]+, code [0-9]+\)$/, "", why) }
             else if (t ~ /^exit [0-9]+$/) code = substr(t, 6)
@@ -420,8 +443,13 @@ end_of() { # <xnuhost pid>
 # where the cgroup has the memory controller. One line each, into return.log.
 death_notes() { # <xnuhost pid>
     _say() { echo "$(date '+%F %T') watcher: after xnuhost's end: $*"; }
-    _k=$($TMO dmesg 2>/dev/null | grep -i -E "out of memory|oom-kill|oom_reaper|killed process|lowmemorykiller|xnuhost|ikernel-gpuhost|[^0-9]$1[^0-9]" | tail -n 6 | cut -c1-300)
-    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no OOM kill and no line of ikernel-gpuhost, xnuhost or pid $1 in dmesg"; fi
+    # The killers' lines first, on their own: the session's own lines (binder's "returned -11" as xnuhost's pid ends)
+    # come after them and once took all six places, hiding the line that said who killed the GPU host (#551).
+    _d=$($TMO dmesg 2>/dev/null)
+    _k=$(printf '%s\n' "$_d" | grep -i -E "out of memory|oom-kill|oom_reaper|killed process|lowmemorykiller" | tail -n 6 | cut -c1-300)
+    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no OOM kill in dmesg"; fi
+    _k=$(printf '%s\n' "$_d" | grep -E "xnuhost|ikernel-gpuhos|[^0-9]$1[^0-9]" | grep -v -E "binder: .* returned -11" | tail -n 4 | cut -c1-300)
+    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no line of ikernel-gpuhost, xnuhost or pid $1 in dmesg"; fi
     _l=$($TMO logcat -d -b main,system,events -s lowmemorykiller killinfo 2>/dev/null | grep -E "xnuhost|ikernel-gpuhost|[^0-9]$1[^0-9]" | tail -n 3 | cut -c1-300)
     if [ -n "$_l" ]; then echo "$_l" | while IFS= read -r _x; do _say "lmkd: $_x"; done; else _say "lmkd: no kill of ikernel-gpuhost, xnuhost or pid $1 in logcat"; fi
     _l=$($TMO logcat -d -b main,system,crash --pid="$1" 2>/dev/null | tail -n 4 | cut -c1-300)
@@ -819,6 +847,18 @@ engine_select() {
         xnu|ikernel|gunyah) ;;
         *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu, ikernel or gunyah" ;;
     esac
+    # No engine= from the app or xnuhost.conf: iKernel on every phone (owner decision 2026-12-25, #529), when the
+    # staged runtime has bin/ikernel and the image is not the A56's iOS 16.5 (20F66). An explicit engine=xnu (or the
+    # app's pick) always wins; Gunyah stays an explicit opt-in.
+    if [ "$ENGINE_FROM" = default ] && [ "$AUTOMATIC" != 1 ]; then
+        if [ "${I_BUILD:-}" = 20F66 ]; then
+            ENGINE_FROM="default (iOS 16.5 image: xnu)"
+        elif [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ]; then
+            ENGINE=ikernel ENGINE_FROM="default (iKernel on every phone; set engine=xnu to keep Hosted XNU)"
+        else
+            ENGINE_FROM="default (the staged runtime ${R_VERSION:-?} has no bin/ikernel: xnu)"
+        fi
+    fi
     if [ "$AUTOMATIC" = 1 ]; then
         if [ "$ENGINE_FROM" = default ]; then
             ENGINE=ikernel ENGINE_FROM="automatic profile"
@@ -899,7 +939,11 @@ macos_ikernel_root_detect() {
     case "$_mr" in
         "$STAGE"/*) _mhost="$_mr" ;;
         /data/local/tmp/oneios/*) _mhost="$STAGE/${_mr#/data/local/tmp/oneios/}" ;;
-        /data/*) _mhost="$STAGE/${_mr#/data/}" ;;
+        /data/*)
+            _stage_path="$STAGE/${_mr#/data/}"
+            if [ -d "$_stage_path" ]; then _mhost="$_stage_path"
+            elif [ -n "$T" ]; then _mhost="$T$_mr"
+            else _mhost="$_mr"; fi ;;
         /*)
             if [ -n "$T" ]; then
                 case "$_mr" in "$T"/*) _mhost="$_mr" ;; *) _mhost="$T$_mr" ;; esac
@@ -1663,6 +1707,12 @@ case "$MODE" in
         soc_verify_boot_clocks || exit 1
         echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
         exit 0 ;;
+    --death-notes)
+        # The tests' way in (test-return-failsafes.sh, with a stand-in dmesg and logcat): what the watcher writes
+        # after xnuhost's end, for the pid given.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        death_notes "$2"
+        exit 0 ;;
     --usb-save)
         # The tests' way in (against a fake phone): the step the session takes at its baseline.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
@@ -2260,7 +2310,10 @@ case "$MODE" in
         if [ "$ENG" = ikernel ]; then
             export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=ikernel ONEIOS_ENGINE=ikernel ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
                    ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
+            # The DRM-native boot splash reads only root-owned, bounded status files from the switch feeder.
+            export ONEIOS_BOOT_STATUS_DIR=/data/control/bootui
         else
+            unset ONEIOS_BOOT_STATUS_DIR
             export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=takeover ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
                    ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
         fi
@@ -2470,33 +2523,37 @@ case "$MODE" in
         }
         # A first start is expected while there is no Data store yet (xnuhost
         # makes data.img on the first start); the log's own lines decide.
+        drm_splash=0
+        [ "$(cat "$BOOTUI/ready" 2>/dev/null)" = drm ] && drm_splash=1
         first=0
-        [ -s "$STAGE/data/data.img" ] || first=1
-        off=0 st=0 shown="" panic="" t=0 drawn=0 native=0 step="" since=0 frac=0 was_progress="" was_next=""
+        [ "$drm_splash" = 0 ] && [ ! -s "$STAGE/data/data.img" ] && first=1
+        off=0 st=0 shown="" panic="" t=0 drawn=$drm_splash native=0 step="" since=0 frac=0 was_progress="" was_next=""
         screen_bar 1 $first
         while live; do
             state=$(cat "$CTL/state" 2>/dev/null)
             case "$state" in starting|running) ;; *) break ;; esac
-            if display_up; then
-                echo "$(date '+%F %T') boot screen: the guest's picture is on the display helper's layer; the boot screen ends"
-                bootui oneos_boot_stop
-                break
-            fi
-            # The display helper, once it connects in a takeover, sets the
-            # display's projection to the panel's own mode and leaves it so
-            # (One UI's resolution setting may be smaller). The boot screen
-            # then draws for that size: the renderer reads this file.
-            if [ $native = 0 ] && grep -q 'oneios-display: display projection set to the active mode' "$CTL/display.log" 2>/dev/null; then
-                native=1
-                bootui oneos_boot_write native 1
-                echo "$(date '+%F %T') boot screen: the display helper set the projection to the panel's mode; drawing at that size"
-            fi
-            # A renderer that never posted a frame is not retried for the whole session.
-            [ -s "$BOOTUI/ready" ] && drawn=1
-            if [ $drawn = 0 ] && [ $t -ge 30 ]; then
-                echo "$(date '+%F %T') boot screen: the renderer posted no frame in 30 s (log $BOOTUI/renderer.log); the boot screen ends"
-                bootui oneos_boot_stop
-                break
+            if [ $drm_splash = 0 ]; then
+                if display_up; then
+                    echo "$(date '+%F %T') boot screen: the guest's picture is on the display helper's layer; the boot screen ends"
+                    bootui oneos_boot_stop
+                    break
+                fi
+                # The display helper, once it connects in a takeover, sets the
+                # display's projection to the panel's own mode and leaves it so
+                # (One UI's resolution setting may be smaller). The boot screen
+                # then draws for that size: the renderer reads this file.
+                if [ $native = 0 ] && grep -q 'oneios-display: display projection set to the active mode' "$CTL/display.log" 2>/dev/null; then
+                    native=1
+                    bootui oneos_boot_write native 1
+                    echo "$(date '+%F %T') boot screen: the display helper set the projection to the panel's mode; drawing at that size"
+                fi
+                # A renderer that never posted a frame is not retried for the whole session.
+                [ -s "$BOOTUI/ready" ] && drawn=1
+                if [ $drawn = 0 ] && [ $t -ge 30 ]; then
+                    echo "$(date '+%F %T') boot screen: the renderer posted no frame in 30 s (log $BOOTUI/renderer.log); the boot screen ends"
+                    bootui oneos_boot_stop
+                    break
+                fi
             fi
             # What the log gained since the last look, with 511 bytes before it
             # (a marker cut in two by the last read; a stage is only ever raised).
@@ -2530,7 +2587,14 @@ case "$MODE" in
             # back when xnuhost ends.
             if [ $gone = 1 ]; then show "$(why_ended)"; screen_put next "Going back to One UI" "$was_next" && was_next="Going back to One UI"
             elif [ -n "$panic" ]; then show "Kernel panic: $panic"; screen_put next "" "$was_next" && was_next=""
-            elif [ "$st" -gt 0 ]; then show "$(stage_name "$st")"; screen_bar "$st" $first
+            elif [ "$st" -gt 0 ]; then
+                show "$(stage_name "$st")"
+                screen_bar "$st" $first
+                if [ $drm_splash = 1 ] && [ "$st" -ge 12 ]; then
+                    echo "$(date '+%F %T') boot screen: iKernel first frame ready; native DRM status feeder ends"
+                    : > "$BOOTUI/stop" 2>/dev/null
+                    break
+                fi
             else screen_bar 1 $first
             fi
             sleep 1; t=$((t + 1))
@@ -3181,7 +3245,7 @@ echo "One UI's zygote: $(getprop init.svc.zygote); system_server: $(pidof system
 return_asked && end_for_return "xnuhost was started"
 
 echo "=== [4/5] $(date +%T) Starting xnuhost ==="
-screen status "Starting xnuhost"
+if [ "$ENGINE" = ikernel ]; then screen status "Starting iKernel"; else screen status "Starting xnuhost"; fi
 # A new mount namespace made from init's; --inner binds the stage over /data
 # there and execs xnuhost, so the pid it writes is xnuhost's own.
 "$BB" setsid "$BB" unshare -m /system/bin/sh "$SELF" --inner </dev/null >>"$SESSION/xnuhost.log" 2>&1 &

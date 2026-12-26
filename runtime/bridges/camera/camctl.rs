@@ -5,7 +5,7 @@
 //!   camctl [options] list                     the cameras of the back end, with the role each one gets
 //!   camctl [options] inventory                read-only oneios-camera-v1 records for native profile selection
 //!   camctl [options] modes                    all advertised output sizes and control modes, without capture
-//!   camctl [options] probe-video              opt-in bounded probe of one metadata-limited video mode
+//!   camctl [options] probe-video              opt-in bounded probe of one exact, normal-session YUV video mode
 //!   camctl [options] capture                  opens a camera, takes frames out of the ring, writes one as a PNG
 //!   camctl [options] helper PATH              the same through the helper process (PATH = oneios-camera), the
 //!                                             way xnuhost uses it: socket, ring descriptor, frame notes
@@ -13,6 +13,8 @@
 //!   --backend auto|ndk|hal|test   auto: ndk while system_server runs, else hal
 //!   --camera WHICH                wide (default), front, ultrawide, tele3, tele5, id:<camera id>, or a list index
 //!   --size WxH                    default 1280x720 (at most 4096x2160)
+//!   --features                    query supported diagnostic extensions without camera access
+//!   --control-caps                include optional per-route AF/manual capabilities in inventory/probe rows
 //!   --fps N                       default 30
 //!   --frames N                    default 60
 //!   probe-video                   requires --camera, --size and --fps; emits one measured inventory record
@@ -286,7 +288,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl --features | camctl [--control-caps] [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 struct Options {
     backend: String,
@@ -302,6 +304,8 @@ struct Options {
     frames: i32,
     zoom: f64,
     explicit_size: bool,
+    explicit_camera: bool,
+    control_caps: bool,
     explicit_fps: bool,
 }
 
@@ -344,6 +348,8 @@ fn options(args: &[String]) -> Option<Options> {
         frames: 60,
         zoom: 0.0,
         explicit_size: false,
+        explicit_camera: false,
+        control_caps: false,
         explicit_fps: false,
     };
     let mut i = 1;
@@ -353,6 +359,7 @@ fn options(args: &[String]) -> Option<Options> {
         match (a, v) {
             ("-v", _) => set_verbose(if verbose() < 1 { 1 } else { 2 }),
             ("-vv", _) => set_verbose(2),
+            ("--control-caps", _) => o.control_caps = true,
             ("--zoom", Some(v)) => {
                 o.zoom = atof(v);
                 i += 1;
@@ -362,6 +369,7 @@ fn options(args: &[String]) -> Option<Options> {
                 i += 1;
             }
             ("--camera", Some(v)) => {
+                o.explicit_camera = true;
                 o.which = v.to_owned();
                 i += 1;
             }
@@ -413,9 +421,15 @@ fn options(args: &[String]) -> Option<Options> {
         || o.height < 2
         || o.width > CAM_HELPER_PREVIEW_MAX_WIDTH as i32
         || o.height > CAM_HELPER_PREVIEW_MAX_HEIGHT as i32;
-    let bad_probe =
-        o.command == "probe-video" && (!o.explicit_size || !o.explicit_fps || o.helper.is_some() || o.fps > 1000);
-    (!bad && !bad_probe).then_some(o)
+    let bad_probe = o.command == "probe-video"
+        && (!o.explicit_camera
+            || !o.explicit_size
+            || !o.explicit_fps
+            || o.helper.is_some()
+            || o.zoom != 0.
+            || !crate::proto::FIXED_VIDEO_SIZES.contains(&(o.width as u32, o.height as u32))
+            || !crate::proto::FIXED_VIDEO_RATES.contains(&(o.fps as u32)));
+    (!bad && !bad_probe && (!o.control_caps || matches!(o.command.as_str(), "inventory" | "probe-video"))).then_some(o)
 }
 
 /// Reads frames until `frames` came, the stream ended, a wait timed out or the time is up: (stats, the last frame,
@@ -446,23 +460,15 @@ fn collect(
     (s, kept, first)
 }
 
-/// A mode is eligible only when advertised minimum duration is slower than the requested rate.
-fn metadata_contradicts_fps(camera: &CamInfo, width: i32, height: i32, fps: i32) -> bool {
-    let requested_duration = 1_000_000_000i64 / i64::from(fps);
-    camera
-        .modes
-        .video_modes
-        .iter()
-        .any(|&(w, h, minimum_ns)| w == width && h == height && minimum_ns > requested_duration)
-}
-
 /// Collect 60 contiguous frames within a hard wall-clock bound and retain their sensor timestamps.
 fn collect_probe(
     notes: &Notes,
     reader: &RingReader,
     picture: &mut [u8],
+    role: Role,
     width: i32,
     height: i32,
+    fps: i32,
 ) -> Result<Vec<u64>, String> {
     use std::time::Instant;
 
@@ -480,7 +486,7 @@ fn collect_probe(
             return Err("probe timed out before 60 frames".into());
         }
         let wait_ms = remaining.as_millis().clamp(1, 2000) as u64;
-        if !notes.wait(&mut seen, wait_ms) {
+        if reader.newest() == last_sequence && !notes.wait(&mut seen, wait_ms) {
             if notes.ended() != 0 {
                 return Err(format!("stream ended: {}", strerror(notes.ended())));
             }
@@ -491,13 +497,19 @@ fn collect_probe(
         }
         let mut frame = OcFrame::default();
         let previous_sequence = last_sequence;
-        match reader.read(&mut last_sequence, &mut frame, picture) {
+        match reader.read_next_for_role(&mut last_sequence, None, &mut frame, picture) {
             Ok(()) => {}
             Err(crate::ring::ReadError::Again) => continue,
             Err(error) => return Err(format!("frame ring read failed: {error:?}")),
         }
-        if previous_sequence != 0 && frame.sequence != previous_sequence + 1 {
+        if frame.sequence != previous_sequence + 1 {
             return Err(format!("missed frames in ring: sequence {} followed {}", previous_sequence, frame.sequence));
+        }
+        if frame.role != role as u32 || frame.fps != fps as u32 || frame.timestamp_ns == 0 {
+            return Err(format!(
+                "wrong route/request or missing sensor timestamp: role={} fps={} timestamp={}",
+                frame.role, frame.fps, frame.timestamp_ns
+            ));
         }
         if frame.width != width as u32 || frame.height != height as u32 {
             return Err(format!("returned {}x{}, requested {width}x{height}", frame.width, frame.height));
@@ -516,7 +528,7 @@ fn collect_probe(
 }
 
 fn valid_probe_samples(timestamps: &[u64], fps: i32) -> bool {
-    if !(60..=120).contains(&timestamps.len()) || fps <= 0 {
+    if !(60..=120).contains(&timestamps.len()) || fps <= 0 || timestamps[0] == 0 {
         return false;
     }
     let target_interval = 1_000_000_000u64.div_ceil(fps as u64);
@@ -525,16 +537,25 @@ fn valid_probe_samples(timestamps: &[u64], fps: i32) -> bool {
         return false;
     }
     let elapsed = timestamps[timestamps.len() - 1] - timestamps[0];
-    u128::from(timestamps.len() as u64 - 1) * 1_000_000_000u128 * 100 >= u128::from(elapsed) * fps as u128 * 95
+    let observed = u128::from(timestamps.len() as u64 - 1) * 1_000_000_000u128 * 100;
+    let target = u128::from(elapsed) * fps as u128;
+    (95 * target..=105 * target).contains(&observed)
 }
 
-fn measured_inventory_line(camera: &CamInfo, width: i32, height: i32, fps: i32, timestamps: &[u64]) -> Option<String> {
+fn measured_inventory_line(
+    camera: &CamInfo,
+    width: i32,
+    height: i32,
+    fps: i32,
+    timestamps: &[u64],
+    control_caps: bool,
+) -> Option<String> {
     use std::fmt::Write;
 
     if !valid_probe_samples(timestamps, fps) {
         return None;
     }
-    let mut line = camera.inventory_line()?;
+    let mut line = camera.inventory_with_control_caps(control_caps)?;
     let _ = write!(
         line,
         r#" measuredVideoModes=[{{"requestedWidth":{width},"requestedHeight":{height},"width":{width},"height":{height},"fps":{fps},"frameTimestampsNs":["#
@@ -545,7 +566,7 @@ fn measured_inventory_line(camera: &CamInfo, width: i32, height: i32, fps: i32, 
         }
         let _ = write!(line, "{timestamp}");
     }
-    line.push_str(r#"],"missedFrames":0}]"#);
+    line.push_str(r#"],"fixedRequest":true,"missedFrames":0}]"#);
     Some(line)
 }
 
@@ -621,10 +642,10 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
             return 1;
         };
         let camera = core.cameras()[index].clone();
-        if !metadata_contradicts_fps(&camera, o.width, o.height, o.fps) {
+        if !camera.normal_fixed_request(o.width, o.height, o.fps) {
             eprintln!(
-                "probe-video: {}x{} at {} fps is not contradicted by advertised minimum frame duration",
-                o.width, o.height, o.fps
+                "probe-video: {} does not support the exact normal YUV request {}x{} at [{},{}]",
+                camera.id, o.width, o.height, o.fps, o.fps
             );
             return 1;
         }
@@ -635,23 +656,38 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
                 return 1;
             }
         };
-        if let Err(err) = core.start(index, o.width, o.height, o.fps) {
+        if let Err(err) = core.start_fixed_video(index, o.width, o.height, o.fps) {
             println!("{}: camera {} did not start: {}", core.backend_name(), camera.id, strerror(err));
             return 1;
         }
-        let result = collect_probe(&notes, &reader, picture, o.width, o.height);
+        if core.backend_name() != "ndk"
+            || !core.camera().is_some_and(|active| {
+                active.role == camera.role && active.id == camera.id && active.parent == camera.parent
+            })
+            || (core.width(), core.height(), core.fps()) != (o.width, o.height, o.fps)
+        {
+            core.stop();
+            eprintln!("probe-video: selected route or negotiated mode changed; no evidence emitted");
+            return 1;
+        }
+        let result = collect_probe(&notes, &reader, picture, camera.role, o.width, o.height, o.fps);
         core.stop();
         match result {
-            Ok(timestamps) => match measured_inventory_line(&camera, o.width, o.height, o.fps, &timestamps) {
-                Some(line) => {
-                    println!("{line}");
-                    return 0;
+            Ok(timestamps) => {
+                match measured_inventory_line(&camera, o.width, o.height, o.fps, &timestamps, o.control_caps) {
+                    Some(line) => {
+                        let count = timestamps.len();
+                        let observed_fps = (count - 1) as f64 * 1e9 / (timestamps[count - 1] - timestamps[0]) as f64;
+                        eprintln!("probe-video: normal NDK YUV role={} id={} {}x{} request=[{},{}] contiguous helper seq=1..{} captured={:.2} fps by sensor timestamps; not an encoded-file measurement",camera.role.name(),camera.id,o.width,o.height,o.fps,o.fps,count,observed_fps);
+                        println!("{line}");
+                        return 0;
+                    }
+                    None => {
+                        println!("probe-video: measured sample could not be represented");
+                        return 1;
+                    }
                 }
-                None => {
-                    println!("probe-video: measured sample could not be represented");
-                    return 1;
-                }
-            },
+            }
             Err(error) => {
                 println!("probe-video: {error}");
                 return 1;
@@ -723,6 +759,10 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
 /// camctl's main: its exit code.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--features" {
+        println!("oneios-camera-control-caps-v1");
+        return 0; // query does not enumerate a camera, initialize binder, or open streams
+    }
     let Some(o) = options(&args) else {
         eprintln!("{USAGE}");
         return 2;
@@ -742,7 +782,7 @@ pub fn main() -> i32 {
             return i32::from(cameras.is_empty());
         }
         let mut emitted = false;
-        for line in cameras.iter().filter_map(CamInfo::inventory_line) {
+        for line in cameras.iter().filter_map(|camera| camera.inventory_with_control_caps(o.control_caps)) {
             println!("{line}");
             emitted = true;
         }
@@ -789,6 +829,9 @@ mod tests {
         assert!(options(&args("--camera wide --size 3840x2160 probe-video")).is_none());
         assert!(options(&args("--camera wide --size 3840x2160 --fps 60 probe-video")).is_some());
         assert!(options(&args("probe-video")).is_none());
+        assert!(options(&args("--size 1280x720 --fps 120 probe-video")).is_none());
+        assert!(options(&args("--camera tele5 --size 1280x720 --fps 120 probe-video")).is_some());
+        assert!(options(&args("--camera tele5 --size 1280x720 --fps 120 --zoom 2 probe-video")).is_none());
         assert!(options(&args("modes capture")).is_none());
         let uhd = options(&args("--camera wide --size 3840x2160 --fps 60 --frames 5 capture")).unwrap();
         assert_eq!((uhd.width, uhd.height, uhd.fps), (3840, 2160, 60));
@@ -813,22 +856,28 @@ mod tests {
     }
 
     #[test]
-    fn probe_requires_metadata_contradiction_and_emits_sensor_samples() {
+    fn probe_emits_strict_cadence_evidence() {
         use crate::meta::CamInfo;
         let mut camera = CamInfo::named("0", "0");
         camera.role = Role::Wide;
         camera.facing = OC_FACING_BACK;
         camera.modes.video_modes = vec![(3840, 2160, 33_333_333)];
-        assert!(metadata_contradicts_fps(&camera, 3840, 2160, 60));
-        assert!(!metadata_contradicts_fps(&camera, 3840, 2160, 30));
-        let line =
-            measured_inventory_line(&camera, 3840, 2160, 60, &(1..=60).map(|n| n * 16_666_667).collect::<Vec<_>>())
-                .unwrap();
+        assert!(!valid_probe_samples(&(1..=60).map(|n| n * 8_333_333).collect::<Vec<_>>(), 60));
+        assert!(!valid_probe_samples(&(0..60).map(|n| n * 16_666_667).collect::<Vec<_>>(), 60));
+        let line = measured_inventory_line(
+            &camera,
+            3840,
+            2160,
+            60,
+            &(1..=60).map(|n| n * 16_666_667).collect::<Vec<_>>(),
+            true,
+        )
+        .unwrap();
         assert!(line.starts_with("oneios-camera-v1 role=wide "));
         assert!(line.contains(r#"measuredVideoModes=[{"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":["#));
-        assert!(line.ends_with(r#""missedFrames":0}]"#));
+        assert!(line.ends_with(r#""fixedRequest":true,"missedFrames":0}]"#));
         assert_eq!(line.matches("frameTimestampsNs").count(), 1);
-        assert!(measured_inventory_line(&camera, 3840, 2160, 60, &[1, 1]).is_none());
+        assert!(measured_inventory_line(&camera, 3840, 2160, 60, &[1, 1], false).is_none());
         assert!(!valid_probe_samples(&(1..=60).map(|n| n * 33_333_333).collect::<Vec<_>>(), 60));
         assert!(valid_probe_samples(&(1..=60).map(|n| n * 16_666_667).collect::<Vec<_>>(), 60));
     }

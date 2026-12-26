@@ -440,7 +440,7 @@ impl RingReader {
     fn read_lane_for_role(
         &self,
         head: &AtomicU64,
-        slot_range: std::ops::Range<u32>,
+        lane: (std::ops::Range<u32>, bool),
         last: &mut u64,
         expected_role: Option<u32>,
         frame: &mut OcFrame,
@@ -453,9 +453,23 @@ impl RingReader {
             if latest == 0 || sequence == *last {
                 return Err(ReadError::Again);
             }
-            if !slot_range.contains(&slot) {
+            let (range, in_order) = &lane;
+            if !range.contains(&slot) {
                 return Err(ReadError::Corrupt);
             }
+            // The writer advances one slot per published preview sequence. Pick the
+            // oldest retained unread one for recording. A slow consumer may still
+            // overrun these slots; never block the provider or fabricate samples.
+            let (sequence, slot) = if *in_order {
+                if sequence < *last {
+                    return Err(ReadError::Again);
+                }
+                let capacity = range.end - range.start;
+                let behind = (sequence - *last - 1).min(u64::from(capacity - 1)) as u32;
+                (sequence - u64::from(behind), range.start + (slot - range.start + capacity - behind) % capacity)
+            } else {
+                (sequence, slot)
+            };
             let lock = self.map.lock(slot);
             let before = lock.load(Ordering::Acquire);
             if before & 1 != 0 {
@@ -472,6 +486,11 @@ impl RingReader {
                     continue;
                 }
                 return Err(ReadError::Corrupt);
+            }
+            // Publication may have advanced between observing the head and
+            // locking the slot. Never return a newer or older frame under this index.
+            if header.sequence != sequence {
+                continue;
             }
             if let Some(role) = expected_role {
                 if header.role != role {
@@ -526,7 +545,19 @@ impl RingReader {
         frame: &mut OcFrame,
         dst: &mut [u8],
     ) -> Result<(), ReadError> {
-        self.read_lane_for_role(self.map.latest(), 0..self.map.slots, last, expected_role, frame, dst)
+        self.read_lane_for_role(self.map.latest(), (0..self.map.slots, false), last, expected_role, frame, dst)
+    }
+
+    /// Oldest retained unread preview-lane sample (for a fixed video stream or cadence probe).
+    /// Unlike `read_for_role`, does not deliberately drop available frames.
+    pub(crate) fn read_next_for_role(
+        &self,
+        last: &mut u64,
+        expected_role: Option<u32>,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<(), ReadError> {
+        self.read_lane_for_role(self.map.latest(), (0..self.map.slots, true), last, expected_role, frame, dst)
     }
 
     /// Like [`RingReader::read_still`], filtering by `expected_role`.
@@ -542,7 +573,7 @@ impl RingReader {
         }
         self.read_lane_for_role(
             self.map.still_latest(),
-            self.map.slots..self.map.places(),
+            (self.map.slots..self.map.places(), false),
             last,
             expected_role,
             frame,
@@ -627,6 +658,33 @@ mod tests {
         let slot = w.begin();
         w.commit(slot, &header(14, 60001));
         assert_eq!(r.read(&mut last, &mut f, &mut buffer), Err(ReadError::Corrupt));
+    }
+
+    #[test]
+    fn recording_uses_retained_order_and_exposes_real_overruns() {
+        let mut w = RingWriter::create(4, 4096).unwrap();
+        let r = reader_of(&w);
+        let mut f = OcFrame::default();
+        let mut buf = vec![0; 128];
+        let mut last = 0;
+        for n in 1..=3 {
+            put_frame(&mut w, n, 128);
+        }
+        for seq in 1..=3 {
+            assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Ok(()));
+            assert_eq!((last, f.sequence, buf[0]), (seq, seq, seq as u8));
+        }
+        for n in 4..=9 {
+            put_frame(&mut w, n, 128);
+        }
+        let before = last;
+        assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut []), Err(ReadError::TooBig));
+        assert_eq!(last, before); // retry for a larger allocation must not consume the oldest slot
+        for seq in 6..=9 {
+            assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Ok(()));
+            assert_eq!((last, f.sequence, buf[0]), (seq, seq, seq as u8));
+        }
+        assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Err(ReadError::Again));
     }
 
     #[test]

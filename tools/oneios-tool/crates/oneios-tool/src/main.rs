@@ -11,6 +11,7 @@ use std::io::IsTerminal;
 
 mod build_all;
 mod build_bars;
+mod build_gsi;
 mod build_guest;
 mod build_gunyah;
 mod build_helpers;
@@ -39,6 +40,8 @@ enum BuildCommand {
     Runtime,
     /// Build the Rust ikernel, ikernel-gpuhost, and pinned iDroid artifacts for Android ARM64
     Ikernel(build_ikernel::Args),
+    /// Build or transform a standalone iOS 27.3 iKernel Project Treble GSI image (no Gunyah virtualization)
+    Gsi,
     /// Build the guest Metal and camera plugins or pack a boot addon
     Guest,
     /// Build the Gunyah native-VM host stack (crosvm, firmware, modules), boot disk and policies, or stage them
@@ -267,6 +270,13 @@ fn main() {
                     2
                 }
             }),
+            Some("gsi") => std::process::exit(match build_root() {
+                Ok(root) => build_gsi::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build gsi: {error}");
+                    2
+                }
+            }),
             Some("gunyah") if args.get(3).map(String::as_str) == Some("prepare") => {
                 std::process::exit(build_gunyah::prepare(&args[4..]))
             }
@@ -337,6 +347,11 @@ fn main() {
     // on the phone (docs/releases.md, "The SAPD kit")
     if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("kit-fetch") {
         std::process::exit(oneios_sapd::kit_transfer::main(&args[3..]));
+    }
+    // `sapd nac-fetch` (oneios-sapd nac_fetch): extract the pinned macOS 27.0.1 arm64e AppleAccount Mach-O
+    // from Apple's official restore IPSW over HTTP Range (AEA -> APFS -> dyld cache) for sapd's ARM64 NAC engine.
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("nac-fetch") {
+        std::process::exit(oneios_sapd::nac_fetch::main(&args[3..]));
     }
     // `image a56-gpu-place` (oneios-imagebuild a56gpu): the Galaxy A56's GPU plug-ins for a staged iOS 16.5 set, for the
     // app's root script at Update the kernel (docs/a56-gpu.md 6)
@@ -477,5 +492,32 @@ mod tests {
             "arg1",
         ])
         .is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "phone", "gsi", "probe"]).is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "gsi",
+            "stage",
+            "--runtime",
+            "out/stage/runtime",
+            "--profile",
+            "24C69",
+            "--firmware",
+            "inputs/ios-27.3-24C69-iPhone18-2",
+        ])
+        .is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "gsi",
+            "flash",
+            "--image",
+            "out/treble/oneios-ikernel-27.3-gsi.img",
+            "--slot",
+            "b",
+            "--dry-run",
+        ])
+        .is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "phone", "gsi", "standalone", "start"]).is_ok());
     }
 }

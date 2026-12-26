@@ -4,14 +4,30 @@
 
 #include <stdbool.h>
 #include <stddef.h>
-#include <stdint.h>
 
 /* Match only the observed 24B156 rear-photo six-stop layout. */
 bool oneios_camera_zoom_map_rear_photo(const double *factors, size_t factor_count,
                                        const double *display_factors, size_t display_count,
                                        double mapped_factors[6], double mapped_display_factors[6]);
 
-/* 24C69 CameraUI values: rear Video devices map to BackWide; other modes and front remain unchanged. */
-int64_t oneios_camera_zoom_map_video_device(int64_t mode, int64_t device);
-
+/* Reuse only the observed Photo layout. Internal factors use the actual
+ * virtual group's zoom origin; display factors are in rear-wide units. */
+struct OneIOSPhotoZoomPoints {
+    double ultra, wide, tele, supertele, groupWide;
+    // Explicit inventory only. Client (logical device) units; 0 means unknown.
+    double groupUltra, groupTele, groupLimit;
+};
+bool oneios_camera_zoom_from_profile(const double *factors, size_t count,
+                                     const double *displays, size_t display_count,
+                                     const struct OneIOSPhotoZoomPoints *points,
+                                     double out[6], double out_displays[6]);
+/* Inventory-backed S26. Both ordinary Photo and Video can publish the same rear
+ * detents. Do not infer mode from array length: qualify the numeric layout,
+ * its internal coordinate system, and explicit front-independent rear profile.
+ * Outputs keep exactly the input cardinality (five icons, optionally an
+ * additional terminal bound, capped by the generated format limits). False always means output buffers are untouched. */
+bool oneios_camera_zoom_profiled_detents(const double *factors, size_t count,
+                                         const double *displays, size_t display_count,
+                                         const struct OneIOSPhotoZoomPoints *profile,
+                                         double out[6], double out_displays[6]);
 #endif

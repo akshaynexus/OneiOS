@@ -442,7 +442,9 @@ jobs:
         working-directory: out/ikernel/guest
         run: |
           set -euo pipefail
+          grep -Eq '^[[:xdigit:]]{64} [ *]usr/local/lib/liboneios-camera-zoom\.dylib$' guest.sha256
           sha256sum --strict -c guest.sha256
+          LC_ALL=C grep -aFq 'oneios-camera-ui-v27-v1' usr/local/lib/liboneios-camera-zoom.dylib || { echo '::error::Missing 27.x camera UI adapter'; exit 1; }
           (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
       - name: Forward verified guest files into this run
         id: forward
@@ -678,14 +680,16 @@ jobs:
         if: steps.xcode.outputs.used != 'true'
         run: |
           set -euo pipefail
-          "$ONEIOS_TOOL" build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
+          "$ONEIOS_TOOL" build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app
           (
             cd out/ikernel/guest
             audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
             app=Applications/OneiOS.app
+            LC_ALL=C grep -aFq 'oneios-camera-ui-v27-v1' usr/local/lib/liboneios-camera-zoom.dylib || { echo '::error::Missing 27.x camera UI adapter'; exit 1; }
             sha256sum "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
               "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
-              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
+              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib \
+              usr/local/lib/liboneios-camera-zoom.dylib > guest.sha256
           )
           cd out/ikernel/guest/System/Library/Extensions
           bundle=reims-graphics.bundle
@@ -728,6 +732,7 @@ jobs:
             out/ikernel/guest/usr/libexec/idroid-dns
             out/ikernel/guest/usr/libexec/ikernel-gpsd
             out/ikernel/guest/usr/local/lib/liboneios-ultra-island.dylib
+            out/ikernel/guest/usr/local/lib/liboneios-camera-zoom.dylib
 
   linux-tool:
     needs: plan
@@ -1558,7 +1563,9 @@ jobs:
         working-directory: out/ikernel/guest
         run: |
           set -euo pipefail
+          grep -Eq '^[[:xdigit:]]{64} [ *]usr/local/lib/liboneios-camera-zoom\.dylib$' guest.sha256
           sha256sum --strict -c guest.sha256
+          LC_ALL=C grep -aFq 'oneios-camera-ui-v27-v1' usr/local/lib/liboneios-camera-zoom.dylib || { echo '::error::Missing 27.x camera UI adapter'; exit 1; }
           (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
       - name: Explain guest cache seeding after a toolchain change
         if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.producer == 'xcode-27' && needs.reims.outputs.guest_toolchain != needs.plan.outputs.guest_toolchain

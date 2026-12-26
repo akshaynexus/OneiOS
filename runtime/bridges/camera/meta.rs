@@ -637,6 +637,67 @@ impl CamInfo {
         ))
     }
 
+    /// Opt-in profile extension, not a claim that a vendor's laser/ranging is controllable.
+    /// Unknown Android keys stay unknown. AF, lens-position control and exposure
+    /// control are distinct; a minimum focus distance alone proves none of them.
+    pub(crate) fn control_caps_json(&self) -> String {
+        let fixed_lens = self.min_focus_distance == Some(0.0);
+        let af = if fixed_lens {
+            Some(false)
+        } else if self.af_modes.is_empty() {
+            None
+        } else {
+            Some(self.af_modes.iter().any(|m| (1..=4).contains(m)))
+        };
+        let manual_focus = if fixed_lens
+            || self.manual_focus_supported == Some(false)
+            || (!self.af_modes.is_empty() && !self.af_modes.contains(&0))
+        {
+            Some(false)
+        } else if self.manual_focus_supported == Some(true)
+            && self.min_focus_distance.is_some_and(|d| d.is_finite() && d > 0.)
+            && self.af_modes.contains(&0)
+        {
+            Some(true)
+        } else {
+            None
+        };
+        let manual_exposure_keys = self
+            .modes
+            .has_request_key(crate::backend_hal::TAG_SENSOR_SENSITIVITY)
+            .zip(self.modes.has_request_key(crate::backend_hal::TAG_SENSOR_EXPOSURE_TIME))
+            .map_or_else(|| self.modes.capabilities.contains(&CAPABILITY_MANUAL_SENSOR), |(iso, time)| iso && time);
+        let manual_exposure = if self.manual_exposure_supported == Some(false)
+            || (!self.modes.ae.is_empty() && !self.modes.ae.contains(&0))
+        {
+            Some(false)
+        } else if self.manual_exposure_supported == Some(true)
+            && manual_exposure_keys
+            && self.modes.ae.contains(&0)
+            && self.iso_range.is_some()
+            && self.exposure_time_range.is_some()
+        {
+            Some(true)
+        } else {
+            None
+        };
+        let fields = [("autoFocus", af), ("manualFocus", manual_focus), ("manualExposure", manual_exposure)];
+        let pairs = fields
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|supported| format!(r#""{k}":{supported}"#)))
+            .collect::<Vec<_>>();
+        format!("{{{}}}", pairs.join(","))
+    }
+
+    pub(crate) fn inventory_with_control_caps(&self, enabled: bool) -> Option<String> {
+        let mut row = self.inventory_line()?;
+        if enabled {
+            row.push_str(" controlCaps=");
+            row.push_str(&self.control_caps_json());
+        }
+        Some(row)
+    }
+
     /// The S24 Ultra's rear lenses are 13, 24, 67 and 111 mm equivalent. The limits sit between them.
     fn natural_role(&self) -> Role {
         match self.facing {
@@ -776,6 +837,39 @@ impl CamInfo {
     /// A fixed rate explicitly advertised by the HAL; variable ranges do not promise exact cadence.
     pub(crate) fn pick_fixed_fps(&self, fps: i32) -> Option<(i32, i32)> {
         self.fps.iter().copied().find(|&(lo, hi)| lo == fps && hi == fps)
+    }
+
+    /// Can this *normal*, single YUV output be requested at these exact settings?
+    /// Firmware preparation separately vets measured or minimum-duration evidence. For 120,
+    /// do not consume vendor high-speed-only entries or combine UHD and FPS maxima.
+    pub(crate) fn normal_fixed_request(&self, w: i32, h: i32, fps: i32) -> bool {
+        w > 0
+            && h > 0
+            && fps > 0
+            && w <= crate::proto::CAM_HELPER_PREVIEW_MAX_WIDTH as i32
+            && h <= crate::proto::CAM_HELPER_PREVIEW_MAX_HEIGHT as i32
+            && w % 2 == 0
+            && h % 2 == 0
+            && self.sizes.contains(&(w, h))
+            && self.modes.has_request_key(CAM_TAG_AE_TARGET_FPS_RANGE) != Some(false)
+            && self.pick_fixed_fps(fps).is_some()
+            && (fps < 120
+                || (fps == 120
+                    && self.modes.video_modes.iter().any(|&(mw, mh, ns)| {
+                        (mw, mh) == (w, h) && ns > 0 && ns <= 1_000_000_000u64.div_ceil(fps as u64) as i64
+                    })))
+    }
+
+    pub(crate) fn fixed_video_map(&self) -> u64 {
+        let mut bits = 0;
+        for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
+            for fps in crate::proto::FIXED_VIDEO_RATES {
+                if self.normal_fixed_request(w as i32, h as i32, fps as i32) {
+                    bits |= crate::proto::fixed_video_mode_bit(self.role as u32, w, h, fps).unwrap_or(0);
+                }
+            }
+        }
+        bits
     }
 
     /// What the guest is told of the camera (`cam_info_to_wire`).
@@ -1201,6 +1295,52 @@ pub(crate) mod tests {
             log_lines.last().unwrap(),
             r#"oneios-camera-fps-range-v1 role=wide id_hex=726561722d63616d657261 {"min":60,"max":60}"#
         );
+    }
+
+    #[test]
+    fn control_metadata_is_optional_and_does_not_invent_focus_controls() {
+        let mut c = CamInfo::named("10", "");
+        c.role = Role::Wide;
+        c.facing = OC_FACING_BACK;
+        c.min_focus_distance = Some(8.0);
+        assert_eq!(c.inventory_with_control_caps(false), c.inventory_line());
+        assert!(c.inventory_with_control_caps(true).unwrap().ends_with(" controlCaps={}"));
+        c.af_modes = vec![0, 4];
+        c.manual_focus_supported = Some(false);
+        assert_eq!(c.control_caps_json(), r#"{"autoFocus":true,"manualFocus":false}"#);
+        c.manual_focus_supported = Some(true);
+        c.manual_exposure_supported = Some(true);
+        c.modes.request_keys = vec![
+            crate::backend_hal::TAG_SENSOR_SENSITIVITY as i32,
+            crate::backend_hal::TAG_SENSOR_EXPOSURE_TIME as i32,
+        ];
+        c.modes.ae = vec![0, 1];
+        c.iso_range = Some((50, 6400));
+        c.exposure_time_range = Some((5000, 20_000_000));
+        assert_eq!(c.control_caps_json(), r#"{"autoFocus":true,"manualFocus":true,"manualExposure":true}"#);
+        c.min_focus_distance = Some(0.0);
+        c.modes.ae = vec![1];
+        assert_eq!(c.control_caps_json(), r#"{"autoFocus":false,"manualFocus":false,"manualExposure":false}"#);
+    }
+
+    #[test]
+    fn fvm1_is_per_role_and_requires_normal_yuv_120_evidence() {
+        use crate::proto::{fixed_video_mode_bit as bit, Role, OC_ROLE_TELE3, OC_ROLE_TELE5};
+        let mut c = CamInfo::named("physical 42", "parent 7");
+        c.role = Role::Tele5;
+        c.sizes = vec![(1280, 720), (3840, 2160)];
+        c.fps = vec![(24, 120), (30, 30)];
+        c.modes.video_modes = vec![(1280, 720, 8_333_334), (3840, 2160, 33_333_333)];
+        assert!(!c.normal_fixed_request(1280, 720, 120)); // variable range is not fixed
+        c.fps.push((120, 120));
+        assert!(c.normal_fixed_request(1280, 720, 120));
+        assert!(!c.normal_fixed_request(3840, 2160, 120)); // 4K and 120 on same lens != 4K120
+        assert!(!c.normal_fixed_request(1920, 1080, 30));
+        let map = c.fixed_video_map();
+        assert_ne!(map & bit(OC_ROLE_TELE5, 1280, 720, 120).unwrap(), 0);
+        assert_eq!(map & bit(OC_ROLE_TELE3, 1280, 720, 120).unwrap(), 0);
+        assert_eq!(map & bit(OC_ROLE_TELE5, 3840, 2160, 120).unwrap(), 0);
+        assert_eq!(bit(OC_ROLE_TELE5, 640, 480, 30), None);
     }
 
     #[test]

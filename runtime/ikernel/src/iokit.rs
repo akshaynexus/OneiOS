@@ -15,6 +15,7 @@ use crate::shm;
 mod acm;
 mod awdl;
 mod car_touch;
+mod fairplay;
 mod pointer;
 mod time_sync;
 
@@ -232,6 +233,7 @@ pub fn init() {
         *g_latest_compass.get() = shm::make::<LatestCompassMotion>(1);
     }
     g_io_stats.store(shm::make::<IoStats>(1), Ordering::Release);
+    fairplay::init_shm();
     crate::bsd_fs::storage::init();
     prepare_registry();
 }
@@ -1744,9 +1746,14 @@ fn make_ios_refresh_dict(hz: u32) -> Value {
     // QuartzCore multiplies heartbeat_rate() by hardware_minimum_frame_duration() == 2 and expects
     // a 2*hz base quantum (matching AppleInternalDisplay::heartbeat_rate's 2^-33 fallback); publish
     // 1/(2*hz) step words when hz > 60 so APT-enabled callers also pace at hz instead of hz/2.
-    let step_hz = if hz > 60 { hz * 2 } else { hz };
-    let step_32_32 = (1u64 << 32) / u64::from(step_hz);
-    let step_mach = commpage::kFrequency / u64::from(step_hz);
+    // The 60 Hz phone path follows iDroid: a fixed panel has no variable
+    // refresh steps. Retain the existing high-refresh APT quantum above 60.
+    let (step_32_32, step_mach) = if hz > 60 {
+        let quantum = u64::from(hz) * 2;
+        ((1u64 << 32) / quantum, commpage::kFrequency / quantum)
+    } else {
+        (0, 0)
+    };
     let mut dict = Value { t: T::kDict, ..Default::default() };
     set_prop(&mut dict, b"displayMinRefreshInterval", make_num(interval_32_32, 64));
     set_prop(&mut dict, b"displayMinRefreshIntervalMachTime", make_num(mach_ticks, 64));
@@ -1798,7 +1805,7 @@ fn sync_display_timing_on(nodes: &mut [Node], is_mac: bool) {
             find_mut(&mut n.props, b"TimingElements").is_some_and(|t| t.t == T::kArray && !t.arr.is_empty());
         if !has_timings {
             // iOS disp0 has no macOS TimingElements array: QuartzCore paces its CADisplay timer from
-            // IOMFBDisplayRefresh (6-key fixed-point/mach-time dictionary) when refresh > 60 Hz, and
+            // IOMFBDisplayRefresh (6-key fixed-point/mach-time dictionary) including at 60 Hz, and
             // reads MaxNumLayers from the IOMFBNumLayers dictionary.
             let num_layers_is_dict = find_mut(&mut n.props, b"IOMFBNumLayers").is_some_and(|v| v.t == T::kDict);
             if !num_layers_is_dict {
@@ -1820,15 +1827,16 @@ fn sync_display_timing_on(nodes: &mut [Node], is_mac: bool) {
                 set_prop(&mut align, b"PlaneBaseAlignmentLinear", make_num(64, 32));
                 set_prop(&mut n.props, b"DisplayPipePlaneBaseAlignment", align);
             }
-            if hz > 60 && hz <= 240 {
+            if (60..=240).contains(&hz) {
                 let dict = make_ios_refresh_dict(hz);
+                let step = dict.get(b"displayRefreshStepMachTime").unwrap().num;
                 set_prop(&mut n.props, b"IOMFBDisplayRefresh", dict);
                 logf!(
                     "ikernel: display timing: IOMFBDisplayRefresh fixed %u Hz (interval %llu, mach %llu, step_mach %llu)",
                     hz as c_uint,
                     ((1u64 << 32) / u64::from(hz)) as c_ulonglong,
                     (commpage::kFrequency / u64::from(hz)) as c_ulonglong,
-                    (commpage::kFrequency / u64::from(hz * 2)) as c_ulonglong
+                    step as c_ulonglong
                 );
             }
             continue;
@@ -2162,6 +2170,36 @@ fn load_registry_once(build: impl FnOnce()) {
     }
 }
 
+static PHONE_NOTCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_phone_notch(enabled: bool) {
+    PHONE_NOTCH.store(enabled, Ordering::Relaxed);
+}
+
+// UIKit chooses its screen shape from the artwork subtype. The mini has the
+// same 360x780 point grid as the 2x Mi A3. Keep V54 intact for other modes.
+pub fn compact_notch(width: u32, height: u32, scale: u32) -> bool {
+    (width, height, scale) == (720, 1560, 2)
+}
+
+fn apply_panel_shape(product: &mut Value, notch: bool, width: u32, height: u32, scale: u32) {
+    // As in iDroid, MobileGestalt uses a nonzero island-notch-location
+    // on /product. Keep the prepared V54 registry intact for rollback.
+    if notch {
+        del_prop(product, b"island-notch-location");
+        if compact_notch(width, height, scale) {
+            set_prop(product, b"artwork-scale-factor", vbytes(&scale.to_le_bytes()));
+            set_prop(product, b"artwork-device-subtype", vbytes(&2340u32.to_le_bytes()));
+            // iDroid's corner descriptor is a pixel radius and its backing scale.
+            let mut corner = [0u8; 8];
+            corner[..4].copy_from_slice(&75u32.to_le_bytes());
+            corner[4..].copy_from_slice(&scale.to_le_bytes());
+            set_prop(product, b"display-corner-radius", vbytes(&corner));
+            logf!("ikernel: display: 360x780 pt notch, artwork subtype 2340 at 2x, corner 75 px");
+        }
+    }
+}
+
 fn build_registry() {
     let mut hp = [0u8; path::kMax];
     path::resolve(c"/System/Library/Caches/idroid/registry.bin", true, &mut hp, None, None);
@@ -2194,6 +2232,11 @@ fn build_registry() {
         fatal!("IOKit registry: bad file");
     }
     add_node(&root, -1);
+    if PHONE_NOTCH.load(Ordering::Relaxed) {
+        for node in building_nodes().iter_mut().filter(|n| n.name == b"product") {
+            apply_panel_shape(&mut node.props, true, kPanelWidth(), kPanelHeight(), identity::display_scale());
+        }
+    }
     // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
     if identity::display_scale() != 3 {
         for n in building_nodes().iter_mut() {
@@ -2214,12 +2257,17 @@ fn build_registry() {
     size_disk();
     add_virtual_services();
     // SAFETY: build_registry runs under REGISTRY_LOCK.
-    if let Some(id) = unsafe { (*g_platform_identity.get()).as_ref() }.cloned() {
+    let platform_id = unsafe { (*g_platform_identity.get()).as_ref() }.cloned();
+    if let Some(ref id) = platform_id {
         let dt_root = reg().g_dt_root;
-        apply_platform_identity(building_nodes(), dt_root, &id);
+        apply_platform_identity(building_nodes(), dt_root, id);
     }
     if !identity::mac() {
         time_sync::publish(building_nodes());
+        // The software FairPlayIOKit device-identity service (oneios-fairplay=, default on): adid/fairplayd then get
+        // device-identity and Anisette provisioning selectors keyed to the persistent OneiOS identity; content-key DRM
+        // is never faked. Device-tree healing (udid-version, production fuses) stays in the loader (machine.rs), gated.
+        fairplay::publish(building_nodes(), platform_id.as_ref(), identity::get().machine().to_bytes());
         if identity::phone() && GUEST_LOCK_STATE == GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT {
             acm::publish(building_nodes());
         }
@@ -7939,6 +7987,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
+            if fairplay::handles(&g_nodes()[node as usize]) {
+                if let Err(err) = fairplay::open(type_) {
+                    out.ret = err;
+                    return true;
+                }
+            }
             if time_sync::local(&g_nodes()[node as usize]) && !time_sync::supports(&g_nodes()[node as usize], type_) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -8145,6 +8199,14 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     if async_ || cn.type_ != 0 {
                         out.ret = kIOReturnUnsupported;
                     } else if let Err(err) = acm::call(&rd, out) {
+                        out.ret = err;
+                    }
+                    return true;
+                }
+                if fairplay::handles(node) {
+                    if async_ || cn.type_ != 0 {
+                        out.ret = kIOReturnUnsupported;
+                    } else if let Err(err) = fairplay::call(&rd, out) {
                         out.ret = err;
                     }
                     return true;
@@ -9366,6 +9428,30 @@ mod tests {
     }
 
     #[test]
+    fn conventional_notch_preserves_product_display_metadata() {
+        let mut props = Value::default();
+        set_prop(&mut props, b"island-notch-location", vbytes(&144u32.to_le_bytes()));
+        set_prop(&mut props, b"artwork-device-subtype", vbytes(&2868u32.to_le_bytes()));
+        apply_panel_shape(&mut props, false, 720, 1560, 2);
+        assert_eq!(props.get(b"island-notch-location").unwrap().s, 144u32.to_le_bytes());
+        assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 2868u32.to_le_bytes());
+        apply_panel_shape(&mut props, true, 1080, 2340, 3);
+        assert!(props.get(b"island-notch-location").is_none());
+        assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 2868u32.to_le_bytes());
+    }
+
+    #[test]
+    fn compact_notch_aligns_product_artwork_with_native_backing_scale() {
+        let mut props = Value::default();
+        set_prop(&mut props, b"artwork-scale-factor", vbytes(&3u32.to_le_bytes()));
+        set_prop(&mut props, b"artwork-device-subtype", vbytes(&2868u32.to_le_bytes()));
+        apply_panel_shape(&mut props, true, 720, 1560, 2);
+        assert_eq!(props.get(b"artwork-scale-factor").unwrap().s, 2u32.to_le_bytes());
+        assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 2340u32.to_le_bytes());
+        assert_eq!(props.get(b"display-corner-radius").unwrap().s, [75, 0, 0, 0, 2, 0, 0, 0]);
+    }
+
+    #[test]
     fn baseband_manifest_is_binary_chosen_data_and_preserves_existing_metadata() {
         let mut chosen = Value { t: T::kDict, ..Default::default() };
         set_prop(&mut chosen, b"display-scale", vbytes(&3u32.to_le_bytes()));
@@ -9987,9 +10073,21 @@ mod tests {
         assert_eq!(d.get(b"displayMaxRefreshIntervalMachTime").map(|v| (v.num, v.bits)), Some((200_000, 64)));
         assert_eq!(d.get(b"displayRefreshStep").map(|v| (v.num, v.bits)), Some(((1u64 << 32) / 240, 64)));
         assert_eq!(d.get(b"displayRefreshStepMachTime").map(|v| (v.num, v.bits)), Some((100_000, 64)));
-        // 60 Hz keeps 1:1 step quantum.
+    }
+
+    #[test]
+    fn fixed_60hz_phone_advertises_one_interval_and_no_variable_steps() {
         let d60 = make_ios_refresh_dict(60);
-        assert_eq!(d60.get(b"displayRefreshStepMachTime").map(|v| (v.num, v.bits)), Some((400_000, 64)));
+        for (key, value) in [
+            ("displayMinRefreshInterval", (1u64 << 32) / 60),
+            ("displayMaxRefreshInterval", (1u64 << 32) / 60),
+            ("displayMinRefreshIntervalMachTime", 400_000),
+            ("displayMaxRefreshIntervalMachTime", 400_000),
+            ("displayRefreshStep", 0),
+            ("displayRefreshStepMachTime", 0),
+        ] {
+            assert_eq!(d60.get(key.as_bytes()).map(|v| (v.num, v.bits)), Some((value, 64)));
+        }
     }
 
     #[test]

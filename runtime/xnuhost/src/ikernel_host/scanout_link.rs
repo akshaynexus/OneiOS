@@ -45,6 +45,8 @@ pub const MAGIC_RELEASED: u32 = 0x4c52_534f; // "OSRL"
 pub const FLAG_ACQUIRE_FENCE: u32 = 1 << 0;
 /// `READY` flag bit 0: xnuhost owns the panel and flips frames.
 pub const FLAG_SHOWING: u32 = 1 << 0;
+/// `READY` flag bit 3: KMS rejected a non-linear modifier; GPU host must recreate scanout buffers as linear (`0`).
+pub const FLAG_REQUIRE_LINEAR: u32 = 1 << 3;
 /// `RELEASED` flag bit 0: one release sync_file fd is attached.
 pub const FLAG_RELEASE_FENCE: u32 = 1 << 0;
 
@@ -236,10 +238,11 @@ pub fn listen_seqpacket(addr: &str) -> std::io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// The host row's ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1 (galaxy-s24-exynos), set by `run` from the row's env list.
+/// Enabled by `run` on Exynos DPU (`exynos-drm` / `exynos-drmdpu`) hosts or when `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`.
 static FB_WIDTH_FROM_PITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `run`: linear frames get a framebuffer as wide as their pitch (the host row asks for it).
+/// `run`: linear 4-byte SDR frames get a framebuffer as wide as their pitch (`stride / 4`) on Exynos DPU hosts or when
+/// `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1` is set (`=0` disables as rollback).
 pub fn set_fb_width_from_pitch(on: bool) {
     FB_WIDTH_FROM_PITCH.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -250,6 +253,7 @@ pub fn set_fb_width_from_pitch(on: bool) {
 /// same at a pitch of 4352 or 4320, and a dump of the buffer was a clean frame at 4352. Where the row asks for it, a
 /// linear frame of a 4-byte format gets a framebuffer as wide as its pitch (1088); the plane's source rectangle, the
 /// panel's 1080 from the modeset, leaves the padding off the panel. Elsewhere, or for a tiled modifier: `width`.
+#[cfg(test)]
 fn fb_width_for(width: u32, stride: u32, modifier: u64, fourcc: u32) -> u32 {
     if FB_WIDTH_FROM_PITCH.load(std::sync::atomic::Ordering::Relaxed) {
         pitch_width(width, stride, modifier, fourcc)
@@ -459,7 +463,7 @@ pub trait ScanoutBackend: Send + 'static {
         modifier: u64,
     ) -> std::io::Result<ImportedFb>;
     fn destroy_buffer(&mut self, fb: ImportedFb);
-    fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>>;
+    fn flip(&mut self, fb: ImportedFb, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>>;
     fn restore(&mut self) -> Option<OwnedFd>;
     /// Restores the panel to a clean blank framebuffer, optionally waiting briefly on `wait_fence` if KMS reports
     /// `EBUSY` while a previous flip is still latching. Defaults to [`Self::restore`].
@@ -622,7 +626,7 @@ impl ScanoutBackend for DrmScanoutBackend {
         display::test_hdr_buffer(fb)
     }
     fn showing(&self) -> bool {
-        display::drm_atomic_ready()
+        display::drm_scanout_ready()
     }
 
     fn refresh_mhz(&self) -> u32 {
@@ -646,8 +650,8 @@ impl ScanoutBackend for DrmScanoutBackend {
         display::destroy_dma_buf(fb);
     }
 
-    fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
-        let out = display::flip_dma_buf(fb_id, in_fence_fd, transfer)?;
+    fn flip(&mut self, fb: ImportedFb, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
+        let out = display::flip_dma_buf(fb, in_fence_fd, transfer)?;
         if let Some(k) = &self.kgsl {
             k.on_frame();
         }
@@ -829,8 +833,10 @@ impl ReadySignal {
 struct Connection {
     fd: OwnedFd,
     hello_done: bool,
+    fb_width_from_pitch: bool,
     hdr_caps: u32,
     hdr_checked: bool,
+    require_linear: bool,
     last_sent_showing: Option<bool>,
     buffers: HashMap<u64, CachedBuffer>,
     failed_buffers: HashSet<u64>,
@@ -852,8 +858,10 @@ impl Connection {
         Self {
             fd,
             hello_done: false,
+            fb_width_from_pitch: FB_WIDTH_FROM_PITCH.load(Ordering::Relaxed),
             hdr_caps: 0,
             hdr_checked: false,
+            require_linear: false,
             last_sent_showing: None,
             buffers: HashMap::new(),
             failed_buffers: HashSet::new(),
@@ -872,6 +880,9 @@ impl Connection {
     fn send_ready(&mut self, showing: bool, refresh_mhz: u32) -> std::io::Result<()> {
         let mut pkt = Packet::ready(showing, refresh_mhz);
         pkt.flags |= self.hdr_caps;
+        if self.require_linear {
+            pkt.flags |= FLAG_REQUIRE_LINEAR;
+        }
         send_packet(self.fd.as_raw_fd(), &pkt, None)?;
         self.last_sent_showing = Some(showing);
         Ok(())
@@ -965,14 +976,14 @@ impl Connection {
                 return Ok(());
             }
         }
-        let fb_id = match self.buffers.get(&p.buffer).or_else(|| self.forgotten_active.get(&p.buffer)) {
+        let fb = match self.buffers.get(&p.buffer).or_else(|| self.forgotten_active.get(&p.buffer)) {
             Some(c)
                 if p.transfer == 0
                     || (self.hdr_checked
                         && c.fb.fourcc == u32::from_le_bytes(*b"AB30")
                         && self.hdr_caps & p.transfer != 0) =>
             {
-                c.fb.fb_id
+                c.fb
             }
             _ => {
                 self.stats.dropped += 1;
@@ -987,7 +998,7 @@ impl Connection {
         if self.on_screen.is_none() {
             self.kms_owner.store(true, Ordering::Release);
         }
-        match backend.flip(fb_id, p.acquire_fence.as_ref().map(|f| f.as_raw_fd()), p.transfer) {
+        match backend.flip(fb, p.acquire_fence.as_ref().map(|f| f.as_raw_fd()), p.transfer) {
             Ok(out_fence) => {
                 // Close acquire fence after commit (dropped with `p`).
                 drop(p.acquire_fence);
@@ -1001,7 +1012,7 @@ impl Connection {
                 if self.on_screen.is_none() && self.stats.flipped == 1 {
                     logi!(
                         "ikernel: scanout: first flip committed (fb={}, acquire_fence={}, out_fence={}, release_fence={})",
-                        fb_id,
+                        fb.fb_id,
                         if had_acquire { "yes" } else { "no" },
                         if out_fence.is_some() { "yes" } else { "no" },
                         if self_release { "prev(sde_output_fence)" } else { "next(drm_out_fence)" }
@@ -1152,7 +1163,11 @@ impl Connection {
                 if let Some(old) = self.buffers.remove(&pkt.buffer) {
                     self.retire_or_destroy(pkt.buffer, old, backend);
                 }
-                let fb_width = fb_width_for(pkt.width, pkt.stride, pkt.modifier, pkt.fourcc);
+                let fb_width = if self.fb_width_from_pitch {
+                    pitch_width(pkt.width, pkt.stride, pkt.modifier, pkt.fourcc)
+                } else {
+                    pkt.width
+                };
                 match backend.import_buffer(
                     dmabuf.as_raw_fd(),
                     fb_width,
@@ -1162,19 +1177,40 @@ impl Connection {
                     pkt.fourcc,
                     pkt.modifier,
                 ) {
-                    Ok(fb) => {
+                    Ok(mut fb) => {
+                        // Keep the plane's source rectangle (`SRC_W`) at the visible frame width (`pkt.width`,
+                        // e.g. 1080) even when `ADDFB2` used a pitch-padded width (`fb_width`, e.g. 1088) so Exynos
+                        // DPU reads the linear stride cleanly. Passing `SRC_W = 1088` onto a `CRTC_W = 1080`
+                        // non-scaling primary plane fails atomic commit with `-ENOTSUPP` (errno 524; #589/#590).
+                        fb.width = pkt.width;
                         self.failed_buffers.remove(&pkt.buffer);
-                        logi!(
-                            "ikernel: scanout: imported buffer {} ({}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
-                            pkt.buffer,
-                            fb_width,
-                            pkt.height,
-                            pkt.stride,
-                            pkt.offset,
-                            fourcc_text(fb.fourcc),
-                            fb.modifier,
-                            fb.fb_id
-                        );
+                        if fb_width != pkt.width {
+                            logi!(
+                                "ikernel: scanout: imported buffer {} ({}x{} src {}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
+                                pkt.buffer,
+                                fb_width,
+                                pkt.height,
+                                fb.width,
+                                fb.height,
+                                pkt.stride,
+                                pkt.offset,
+                                fourcc_text(fb.fourcc),
+                                fb.modifier,
+                                fb.fb_id
+                            );
+                        } else {
+                            logi!(
+                                "ikernel: scanout: imported buffer {} ({}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
+                                pkt.buffer,
+                                fb_width,
+                                pkt.height,
+                                pkt.stride,
+                                pkt.offset,
+                                fourcc_text(fb.fourcc),
+                                fb.modifier,
+                                fb.fb_id
+                            );
+                        }
                         self.buffers.insert(pkt.buffer, CachedBuffer { fb, _dmabuf: dmabuf });
                     }
                     Err(e) => {
@@ -1189,6 +1225,15 @@ impl Connection {
                                 pkt.modifier,
                                 e
                             );
+                        }
+                        if pkt.modifier != 0 && e.kind() == std::io::ErrorKind::Unsupported && !self.require_linear {
+                            self.require_linear = true;
+                            loge!(
+                                "ikernel: scanout: modifier {:#018x} unsupported by KMS ({}); signaling linear fallback to gpu-host",
+                                pkt.modifier,
+                                e
+                            );
+                            let _ = self.send_ready(showing, backend.refresh_mhz());
                         }
                     }
                 }
@@ -1857,6 +1902,8 @@ mod tests {
         transfers: Vec<u32>,
         next_fb: u32,
         fail_import_for_modifier: Option<u64>,
+        unsupported_import_for_modifier: Option<u64>,
+        no_out_fence: bool,
         fail_flips_left: usize,
         failed_flip_count: usize,
         ebusy_flips_left: usize,
@@ -1865,6 +1912,7 @@ mod tests {
         imported: Vec<(u32, u32, u32, u32, u64)>,
         destroyed: Vec<u32>,
         flipped: Vec<(u32, bool)>,
+        flipped_dims: Vec<(u32, u32, u32)>,
         restored: usize,
         out_fences_to_signal: Vec<OwnedFd>,
         restore_fences_to_signal: Vec<OwnedFd>,
@@ -1921,11 +1969,17 @@ mod tests {
             if s.fail_import_for_modifier == Some(modifier) {
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
+            if s.unsupported_import_for_modifier == Some(modifier) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("unsupported modifier {modifier:#018x}"),
+                ));
+            }
             let fb_id = s.next_fb;
             s.next_fb += 1;
             s.imported.push((fb_id, width, height, stride, modifier));
             self.state.1.notify_all();
-            Ok(ImportedFb { fb_id, handle: fb_id + 1000, fourcc, modifier })
+            Ok(ImportedFb { fb_id, handle: fb_id + 1000, width, height, fourcc, modifier })
         }
 
         fn destroy_buffer(&mut self, fb: ImportedFb) {
@@ -1934,7 +1988,12 @@ mod tests {
             self.state.1.notify_all();
         }
 
-        fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
+        fn flip(
+            &mut self,
+            fb: ImportedFb,
+            in_fence_fd: Option<RawFd>,
+            transfer: u32,
+        ) -> std::io::Result<Option<OwnedFd>> {
             let mut s = self.state.0.lock().unwrap();
             if s.fail_flips_left > 0 {
                 s.fail_flips_left -= 1;
@@ -1949,7 +2008,12 @@ mod tests {
                 return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
             }
             s.transfers.push(transfer);
-            s.flipped.push((fb_id, in_fence_fd.is_some()));
+            s.flipped.push((fb.fb_id, in_fence_fd.is_some()));
+            s.flipped_dims.push((fb.fb_id, fb.width, fb.height));
+            if s.no_out_fence {
+                self.state.1.notify_all();
+                return Ok(None);
+            }
             // Return an unsignaled eventfd if tests want to control signaling, else a signaled one.
             let out = if let Some(preset) = s.out_fences_to_signal.pop() { preset } else { dummy_fd() };
             self.state.1.notify_all();
@@ -1982,6 +2046,7 @@ mod tests {
         state.0.lock().unwrap().hdr_caps = 6;
         let mut sv = [-1; 2];
         // SAFETY: two output slots and both returned descriptors are newly owned.
+        // SAFETY: creating a connected local SOCK_SEQPACKET socketpair and wrapping the valid fds.
         let (host, peer) = unsafe {
             assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()), 0);
             (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
@@ -2026,6 +2091,54 @@ mod tests {
         assert_eq!(recv_blocking(peer.as_raw_fd()).0.flags, 5);
         assert_eq!(recv_blocking(peer.as_raw_fd()).0.seq, 5);
         assert!(c.handle_packet(frame(1, 6, 6), None, &mut *b, true, &mut ready).is_err());
+    }
+
+    #[test]
+    fn exynos_pitch_width_imports_padded_fb_and_flips_visible_src_width() {
+        let (mut b, state) = FakeBackend::new(120_000);
+        // SAFETY: creating a connected local SOCK_SEQPACKET socketpair and wrapping the valid fds.
+        let (host, peer) = unsafe {
+            let mut sv = [-1; 2];
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
+        };
+        let mut c = Connection::new(host, Arc::new(AtomicBool::new(false)));
+        c.fb_width_from_pitch = true;
+        let mut ready = ReadySignal::new(Box::new(|| {}));
+        let ab24 = u32::from_le_bytes(*b"AB24");
+        let hello = Packet {
+            magic: MAGIC_HELLO,
+            version: PROTOCOL_VERSION,
+            width: 1080,
+            height: 2340,
+            fourcc: ab24,
+            ..Default::default()
+        };
+        c.handle_packet(hello, None, &mut *b, true, &mut ready).unwrap();
+        let _ = recv_blocking(peer.as_raw_fd());
+
+        // Galaxy A57 / S24 Exynos linear gralloc buffer: 1080x2340 with 4352-byte stride (1088 * 4).
+        let buf = Packet {
+            magic: MAGIC_BUFFER,
+            version: PROTOCOL_VERSION,
+            buffer: 1,
+            width: 1080,
+            height: 2340,
+            stride: 4352,
+            fourcc: ab24,
+            modifier: 0,
+            ..Default::default()
+        };
+        c.handle_packet(buf, Some(dummy_fd()), &mut *b, true, &mut ready).unwrap();
+
+        let frame = Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 1, ..Default::default() };
+        c.handle_packet(frame, None, &mut *b, true, &mut ready).unwrap();
+
+        let s = state.0.lock().unwrap();
+        // ADDFB2 receives the pitch-padded width (1088) so Exynos DPU reads 4352 bytes/row without shearing.
+        assert_eq!(s.imported, [(100, 1088, 2340, 4352, 0)]);
+        // Atomic flip keeps SRC_W at the visible 1080 frame width (not 1088) so non-scaling DPP does not ENOTSUPP.
+        assert_eq!(s.flipped_dims, [(100, 1080, 2340)]);
     }
 
     #[test]
@@ -2526,6 +2639,7 @@ mod tests {
         let (mut backend, state) = FakeBackend::with_self_release(120_000, true);
         let mut sv = [-1; 2];
         // SAFETY: two output slots and both returned descriptors are newly owned.
+        // SAFETY: creating a connected local SOCK_SEQPACKET socketpair and wrapping the valid fds.
         let (host, peer) = unsafe {
             assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()), 0);
             (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
@@ -3276,5 +3390,118 @@ mod tests {
         assert!(state.0.lock().unwrap().destroyed.contains(&102), "fb 102 must be destroyed");
 
         conn.teardown(&mut *backend, false);
+    }
+
+    #[test]
+    fn unsupported_nonlinear_modifier_signals_require_linear_once_and_flips_linear_recovery() {
+        const UBWC: u64 = 0x0500_0000_0000_0001;
+        let sock = format!("@oneios-scanout-test-linear-fallback-{}", std::process::id());
+        let (backend, state) = FakeBackend::new(60_000);
+        {
+            let mut s = state.0.lock().unwrap();
+            s.unsupported_import_for_modifier = Some(UBWC);
+            s.no_out_fence = true;
+        }
+
+        let mut rx = ScanoutReceiver::start_with_backend(&sock, backend).unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((ready.magic, ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        // First non-linear buffer fails with Unsupported -> xnuhost emits READY(SHOWING | REQUIRE_LINEAR) once.
+        let dmabuf1 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 10,
+                width: 720,
+                height: 1560,
+                stride: 2880,
+                fourcc: 0x3432_4241,
+                modifier: UBWC,
+                ..Default::default()
+            },
+            Some(dmabuf1.as_raw_fd()),
+        )
+        .unwrap();
+        let (fallback_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((fallback_ready.magic, fallback_ready.flags), (MAGIC_READY, FLAG_SHOWING | FLAG_REQUIRE_LINEAR));
+
+        // A second non-linear buffer must not emit duplicate READY packets; its frame is still released cleanly.
+        let dmabuf2 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 11,
+                width: 720,
+                height: 1560,
+                stride: 2880,
+                fourcc: 0x3432_4241,
+                modifier: UBWC,
+                ..Default::default()
+            },
+            Some(dmabuf2.as_raw_fd()),
+        )
+        .unwrap();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 11, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (rel_rejected, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel_rejected.magic, rel_rejected.buffer, rel_rejected.seq), (MAGIC_RELEASED, 11, 1));
+
+        // Client switches to linear (modifier 0) and presents frames cleanly (no out-fence, matching Present::Flip).
+        let dmabuf_lin1 = dummy_fd();
+        let dmabuf_lin2 = dummy_fd();
+        for (buf_id, fd) in [(20u64, &dmabuf_lin1), (21u64, &dmabuf_lin2)] {
+            send_packet(
+                client.as_raw_fd(),
+                &Packet {
+                    magic: MAGIC_BUFFER,
+                    version: PROTOCOL_VERSION,
+                    buffer: buf_id,
+                    width: 720,
+                    height: 1560,
+                    stride: 2880,
+                    fourcc: 0x3432_4241,
+                    modifier: 0,
+                    ..Default::default()
+                },
+                Some(fd.as_raw_fd()),
+            )
+            .unwrap();
+        }
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 20, seq: 2, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 21, seq: 3, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        // Frame 2 is released without a fence once Frame 3 commits (Present::Flip out_fence == None path).
+        let (rel2, fence2) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel2.magic, rel2.buffer, rel2.seq, rel2.flags), (MAGIC_RELEASED, 20, 2, 0));
+        assert!(fence2.is_none());
+        assert_eq!(state.0.lock().unwrap().flipped.len(), 2);
+
+        rx.stop();
     }
 }

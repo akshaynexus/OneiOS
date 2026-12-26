@@ -501,7 +501,10 @@ impl ControlState {
 
 /// `struct cam_msg { uint32_t kind, status, a, b, c, d; uint64_t seq; }`
 pub const START_FLAG_RAW_STILL: u64 = 1;
+/// Original fixed AE request. It can describe a Photo stream with a full-size still.
 pub const START_FLAG_FIXED_FPS: u64 = 2;
+/// Profiled Video: single exact YUV stream, RECORD template and ordered reads.
+pub const START_FLAG_EXACT_VIDEO: u64 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

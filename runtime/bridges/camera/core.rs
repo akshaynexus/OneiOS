@@ -75,6 +75,8 @@ pub trait Backend: Send {
     ) -> Result<(), i32>;
     /// Closes the camera; returns when no frame callback runs any more.
     fn stop(&mut self);
+    /// Exact recording/probe contract for the next start. Best-effort preview leaves this off.
+    fn set_fixed_video(&mut self, _enabled: bool) {}
     /// Requests an optional second YUV still output stream (`None` = preview-only) for the next `start`.
     fn set_still(&mut self, _size: Option<(i32, i32)>) {}
     fn set_raw_still(&mut self, _enabled: bool) {}
@@ -121,6 +123,7 @@ pub struct FallbackBackend {
     use_secondary: bool,
     secondary_opened: bool,
     secondary_cameras: Vec<CamInfo>,
+    fixed_video: bool,
 }
 
 impl FallbackBackend {
@@ -140,6 +143,7 @@ impl FallbackBackend {
             use_secondary: false,
             secondary_opened: false,
             secondary_cameras: Vec::new(),
+            fixed_video: false,
         }
     }
 
@@ -153,7 +157,7 @@ impl FallbackBackend {
             .find(|c| {
                 c.facing == camera.facing
                     && c.role == camera.role
-                    && (!matches!(camera.role, Role::None | Role::Other)
+                    && ((!self.fixed_video && !matches!(camera.role, Role::None | Role::Other))
                         || (c.id == camera.id && c.parent == camera.parent))
             })
             .cloned()
@@ -269,6 +273,12 @@ impl Backend for FallbackBackend {
         } else {
             self.primary.stop();
         }
+    }
+
+    fn set_fixed_video(&mut self, enabled: bool) {
+        self.fixed_video = enabled;
+        self.primary.set_fixed_video(enabled);
+        self.secondary.set_fixed_video(enabled);
     }
 
     fn set_still(&mut self, size: Option<(i32, i32)>) {
@@ -420,6 +430,8 @@ struct StreamState {
     sequence: u64,
     /// of the newest still frame; goes on over a stop and start
     still_sequence: u64,
+    fixed_geometry: Option<(usize, usize)>,
+    video_rejected: u64,
     /// since the start
     frames: u64,
     /// sensor time of the first and the newest frame
@@ -450,6 +462,12 @@ impl FrameSink for Stream {
         let (sequence, first, w, h) = {
             let mut s = self.lock();
             let (w, h) = (picture.width, picture.height);
+            if s.running
+                && s.fixed_geometry.is_some_and(|wh| wh != (w, h) || timestamp_ns == 0 || timestamp_ns <= s.last_ns)
+            {
+                s.video_rejected += 1;
+                return;
+            }
             if !s.running || w == 0 || h == 0 || w & 1 != 0 || h & 1 != 0 {
                 return;
             }
@@ -664,6 +682,8 @@ impl Core {
             fps: 0,
             sequence: 0,
             still_sequence: 0,
+            fixed_geometry: None,
+            video_rejected: 0,
             frames: 0,
             first_ns: 0,
             last_ns: 0,
@@ -774,19 +794,40 @@ impl Core {
         raw: bool,
         require_fixed_fps: bool,
     ) -> Result<(), i32> {
+        self.start_capture(index, width, height, fps, still, raw, require_fixed_fps, false)
+    }
+
+    pub fn start_fixed_video(&mut self, index: usize, width: i32, height: i32, fps: i32) -> Result<(), i32> {
+        self.start_capture(index, width, height, fps, None, false, true, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_capture(
+        &mut self,
+        index: usize,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        raw: bool,
+        require_fixed_fps: bool,
+        exact_video: bool,
+    ) -> Result<(), i32> {
         if self.running {
             self.stop();
         }
+        self.backend.set_fixed_video(exact_video);
         self.backend.set_raw_still(raw && still.is_some());
         let fps = if fps == 0 { 30 } else { fps };
         let camera = self.backend.select_for_start(self.cameras.get(index).ok_or(libc::ENODEV)?, None)?;
-        if let Err(err) = self.open_camera(camera, width, height, fps, still, require_fixed_fps) {
+        if let Err(err) = self.open_camera(camera, width, height, fps, still, require_fixed_fps, exact_video) {
             let alternate = self.backend.select_for_start(&self.cameras[index], Some(err))?;
-            return self.open_camera(alternate, width, height, fps, still, require_fixed_fps);
+            return self.open_camera(alternate, width, height, fps, still, require_fixed_fps, exact_video);
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_camera(
         &mut self,
         camera: CamInfo,
@@ -795,6 +836,7 @@ impl Core {
         fps: i32,
         still: Option<(i32, i32)>,
         require_fixed_fps: bool,
+        exact_video: bool,
     ) -> Result<(), i32> {
         (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
         let (max_width, max_height) = if width > OC_MAX_WIDTH as i32 || height > OC_MAX_HEIGHT as i32 {
@@ -804,7 +846,12 @@ impl Core {
         };
         let mode = (width, height);
         let exact_high_resolution = width > OC_MAX_WIDTH as i32;
-        let picked = if exact_high_resolution {
+        if exact_video && !camera.normal_fixed_request(width, height, fps) {
+            cam_log!("camera {} does not offer exact normal YUV {width}x{height} at [{fps},{fps}]", camera.id);
+            return Err(libc::ENOTSUP);
+        }
+        let exact_size = exact_video || exact_high_resolution;
+        let picked = if exact_size {
             camera.sizes.contains(&mode).then_some(mode)
         } else {
             camera.pick_size_within(width, height, max_width as i32, max_height as i32)
@@ -826,6 +873,8 @@ impl Core {
         {
             let mut s = self.stream.lock();
             (s.role, s.orientation, s.fps) = (camera.role, camera.orientation as u32, hi as u32);
+            s.fixed_geometry = exact_video.then_some((w as usize, h as usize));
+            s.video_rejected = 0;
             (s.frames, s.first_ns, s.last_ns) = (0, 0, 0);
             s.running = true;
         }
@@ -835,7 +884,7 @@ impl Core {
         let attempt = self.backend.start(&camera, w, h, lo, hi, Arc::clone(&sink));
         let (attempt, w, h) = match (
             attempt,
-            if attempt == Err(libc::EOPNOTSUPP) && !exact_high_resolution { camera.fallback_size(w, h) } else { None },
+            if attempt == Err(libc::EOPNOTSUPP) && !exact_size { camera.fallback_size(w, h) } else { None },
         ) {
             (Err(libc::EOPNOTSUPP), Some((smaller_w, smaller_h))) => {
                 cam_log!(
@@ -885,7 +934,14 @@ impl Core {
             return;
         }
         self.backend.stop(); // returns when no frame callback runs any more
-        self.stream.lock().running = false;
+        {
+            let mut s = self.stream.lock();
+            s.running = false;
+            if s.fixed_geometry.is_some() {
+                cam_log!("camera: fixed {} published={} rejected_geometry_or_sensor_time={} first_sensor_ns={} last_sensor_ns={}",
+                    s.role.name(),s.frames,s.video_rejected,s.first_ns,s.last_ns);
+            }
+        }
         self.running = false;
         self.controls = ControlState::default();
     }
@@ -1320,6 +1376,87 @@ mod tests {
     }
 
     #[test]
+    fn legacy_fixed_ae_keeps_still_output_and_photo_geometry() {
+        let mut c = Core::new(Some("test"), None, None).unwrap();
+        c.list().unwrap();
+        let i = c.by_role(crate::proto::OC_ROLE_WIDE).unwrap();
+        c.start_with_raw_still_and_fps(i, 1440, 1080, 30, Some((4000, 3000)), false, true).unwrap();
+        assert_eq!((c.width(), c.height(), c.fps()), (1440, 1080, 30));
+        assert!(c.still_size().is_some());
+        assert_eq!(c.stream.lock().fixed_geometry, None);
+        c.stop();
+        assert_eq!(
+            c.start_with_raw_still_and_fps(i, 1440, 1080, 24, Some((4000, 3000)), false, true),
+            Err(libc::ENOTSUP)
+        );
+    }
+
+    #[test]
+    fn exact_video_never_opens_a_smaller_mode_on_refusal() {
+        type ModeAttempt = (i32, i32, i32, i32);
+        #[derive(Default)]
+        struct RefuseExact {
+            calls: Arc<Mutex<Vec<ModeAttempt>>>,
+            fixed: bool,
+        }
+        impl Backend for RefuseExact {
+            fn name(&self) -> &'static str {
+                "refuse"
+            }
+            fn list(&mut self, n: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(n)
+            }
+            fn set_fixed_video(&mut self, on: bool) {
+                self.fixed = on;
+            }
+            fn start(
+                &mut self,
+                _: &CamInfo,
+                w: i32,
+                h: i32,
+                lo: i32,
+                hi: i32,
+                _: Arc<dyn FrameSink>,
+            ) -> Result<(), i32> {
+                assert!(self.fixed);
+                self.calls.lock().unwrap().push((w, h, lo, hi));
+                Err(libc::EOPNOTSUPP)
+            }
+            fn stop(&mut self) {}
+        }
+        let backend = RefuseExact::default();
+        let calls = Arc::clone(&backend.calls);
+        let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
+        core.list().unwrap();
+        let index = core.find("wide").unwrap();
+        assert_eq!(core.start_fixed_video(index, 1440, 810, 30), Err(libc::ENOTSUP));
+        assert_eq!(core.start_fixed_video(index, 1920, 1080, 120), Err(libc::ENOTSUP));
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(core.start_fixed_video(index, 1920, 1080, 60), Err(libc::EOPNOTSUPP));
+        assert_eq!(*calls.lock().unwrap(), vec![(1920, 1080, 60, 60)]);
+        assert!(!core.running());
+    }
+
+    #[test]
+    fn fixed_video_does_not_publish_mislabeled_size_or_invent_timestamps() {
+        let core = Core::new(Some("test"), None, None).unwrap();
+        let picture =
+            Yuv { y: &[0; 8], cb: &[128; 2], cr: &[128; 2], y_stride: 4, c_stride: 2, c_step: 1, width: 4, height: 2 };
+        {
+            let mut s = core.stream.lock();
+            s.running = true;
+            s.fixed_geometry = Some((4, 2));
+        }
+        core.stream.frame(&picture, 0);
+        core.stream.frame(&picture, 100);
+        core.stream.frame(&picture, 99);
+        core.stream.frame(&Yuv { width: 2, ..picture }, 200);
+        core.stream.frame(&picture, 300);
+        let s = core.stream.lock();
+        assert_eq!((s.frames, s.video_rejected, s.first_ns, s.last_ns), (2, 3, 100, 300));
+    }
+
+    #[test]
     fn raw_still_keeps_calibration_and_bayer_rows_out_of_preview() {
         let core = Core::new(Some("test"), None, None).unwrap();
         let reader = crate::ring::RingReader::attach(core.ring_fd().unwrap()).unwrap();
@@ -1500,6 +1637,8 @@ mod tests {
         assert_eq!(core.still_size(), Some((4080, 3060)));
         // An unavailable lens must never resolve to a different rear sensor and report tele5.
         assert_eq!(core.start(tele5, 1920, 1080, 30), Err(libc::EACCES));
+        // Strict capture cannot silently substitute a different ID by matching the role.
+        assert_eq!(core.start_fixed_video(tele3, 1280, 720, 30), Err(libc::EACCES));
         assert_eq!(opened.lock().unwrap().len(), 2);
     }
 

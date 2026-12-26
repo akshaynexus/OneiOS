@@ -1611,7 +1611,13 @@ mod tests {
             assert!(path.len() <= 100 && required.lines().any(|member| member == path), "{path}");
             assert!(has(&path, &format!("{mode:04o}")), "{path}");
         }
-        assert!(has(&format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_ISLAND), "0755"));
+        // An older runtime kit may omit these. Fresh release artifacts must not:
+        // camera preparation cannot install a zoom adapter left out of the archive.
+        for name in [pack::IKERNEL_ISLAND, pack::IKERNEL_CAMERA_ZOOM] {
+            let path = format!("{}/{name}", pack::IKERNEL_GUEST);
+            assert!(required.lines().any(|member| member == path), "{path}");
+            assert!(has(&path, "0755"), "{path}");
+        }
         assert!(has("lib/LICENSES.ikernel-gpu.txt", "0644"));
         assert!(has("LICENSE.ikernel", "0644"));
         assert!(has("NOTICE", "0644"));

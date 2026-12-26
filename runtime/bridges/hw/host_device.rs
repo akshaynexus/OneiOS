@@ -458,7 +458,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // A SoC or platform is a fallback only when the Android phone identity is incomplete.
-static TABLE: [HostDevice; 23] = [
+static TABLE: [HostDevice; 24] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -1023,6 +1023,11 @@ static TABLE: [HostDevice; 23] = [
     // Kernel 5.10 non-GKI (no /dev/udmabuf), Adreno 730v2 (gen7-0-1), 1080x2340@120 panel.
     // CPU: 1x X2 + 3x A710 + 4x A510, all Arm 0x41 -> topology rule makes A510 cluster E, rest P.
     // Risk: kernel.panic_on_rcu_stall=1, softdog.soft_panic=1 -> must leave a little core free for RCU.
+    // boot-args-add [F] issue #485 (SM-S906U1 boot on main ffc5e6ed): backboardd's lock-screen pipeline
+    // (AmbientUI.InfographPoster, `spec=PBGRAXmw_A3S1Xhfu`) hit metal2vulkan's 20 s `budget exceeded: Time`, backboardd
+    // exited "Metal failed to build render pipeline", runningboardd took SpringBoard with it, and the cycle repeated
+    // (backboardd[63] -> [411] -> [554] -> [689]). An explicit oneios-compile-s applies to backboardd too
+    // (CompileDeadline.inc, #541): the 120 s every other client already gets. Only this row; the S24 Ultra keeps 20 s.
     HostDevice {
         name: "galaxy-s22-plus",
         label: "Galaxy S22+ (SM-S906, SM8450)",
@@ -1035,6 +1040,7 @@ static TABLE: [HostDevice; 23] = [
             "corner-radius=34",
             "gpu=auto",
             "session-mode=hosted",
+            "boot-args-add=oneios-compile-s=120",
         ],
         env: NONE,
         takeover: false,
@@ -1219,30 +1225,29 @@ static TABLE: [HostDevice; 23] = [
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
-    // Galaxy S25 FE (SM-S731B, r13s, Exynos 2400 / s5e9945, erd9945; issue #432, docs/port-handoff/s25-fe.md,
+    // Galaxy S25 FE (SM-S731*, r13s, Exynos 2400 / s5e9945, erd9945; issue #432, docs/port-handoff/s25-fe.md,
     // profiles/host-galaxy-s25-fe-s5e9945.toml). [F] SM-S731B, r13s, s5e9945, board platform erd9945, kernel
     // 6.1.162-android14-11, DRM card1-DSI-1 1080x2340@120hs/60hs/60phs, Samsung Xclipse 940 (Vulkan 1.3.304 ANGLE).
-    // Strictly matched on SM-S731B + r13s + s5e9945 together so other Exynos 2400 phones (S24/S24+/S24 FE/Flip7 FE)
-    // and the documented A56 model spoof (SM-S731B on a56x/s5e8855) never pick this row. Experimental hosted-only 2D
-    // defaults (720x1560 @2x, 60 Hz; 1080x2340@120 fallback); takeover stays false and unverified bridge defaults are
-    // left untouched until the first phone boot on SM-S731B.
+    // Strictly matched on SM-S731* + r13s + s5e9945 together so other Exynos 2400 phones (S24/S24+/S24 FE/Flip7 FE)
+    // and the documented A56 model spoof (SM-S731B on a56x/s5e8855) never pick this row. Aligned with galaxy-s24-exynos
+    // (same Exynos 2400 / s5e9945 / Xclipse 940 / card1 exynos-drm / 8 GB RAM): hosted stays gpu=2d while iKernel gets
+    // treble display/haptics discovery, linear FB pitch scanout, and proactive reclaim; takeover stays false until
+    // verified on an S25 FE.
     HostDevice {
         name: "galaxy-s25-fe",
-        label: "Galaxy S25 FE (SM-S731B, Exynos 2400)",
-        models: &["SM-S731B"],
+        label: "Galaxy S25 FE (SM-S731, Exynos 2400)",
+        models: &["SM-S731"],
         devices: &["r13s"],
         socs: &["s5e9945"],
         platforms: &["erd9945"],
         config: &[
             "gpu=2d",
-            "session-mode=hosted",
             "panel-fallback=1080x2340@120",
-            "width=720",
-            "height=1560",
-            "scale=2",
-            "hz=60",
+            "hw-backend-display=treble",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
         ],
-        env: NONE,
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"],
         takeover: false,
     },
     // Galaxy S24 Exynos (SM-S921B, e1s; Exynos 2400 s5e9945, platform erd9945) [F] read on an SM-S921B (One UI 8,
@@ -1252,8 +1257,8 @@ static TABLE: [HostDevice; 23] = [
     // the hosted path stays gpu=2d as the other Exynos rows. Run with engine=ikernel (iOS 27.3 24C69 and 27.2.1
     // 24B156): the panel is card1 (exynos-drm, DSI-1, 1080x2340 up to 120 Hz) and card0 is the sgpu node, which
     // treble discovery tells apart. env: no core_ctl on Exynos (ONEIOS_CPU_FAST_FIRST=1), and exynos-drm reads a
-    // linear framebuffer at width x 4 bytes a row whatever its pitch (ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1).
-    // The separate reclaim experiment is not included; normal memory policy remains unchanged.
+    // linear framebuffer at width x 4 bytes a row whatever its pitch (ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1), and 8 GB
+    // of RAM (ONEIOS_PROACTIVE_RECLAIM=1): docs/s24-exynos.md.
     HostDevice {
         name: "galaxy-s24-exynos",
         label: "Galaxy S24 Exynos (SM-S921B, s5e9945)",
@@ -1268,7 +1273,24 @@ static TABLE: [HostDevice; 23] = [
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
         ],
-        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"],
+        takeover: false,
+    },
+    // Google Pixel 6 Pro (raven, Tensor gs101, Mali-G78). [F] read on the phone 2026-12-17. The OneOS app matches a row by model and SoC.
+    // Other Tensor phones may report ro.soc.model=Tensor too. Hosted 2D until a boot proves more.
+    HostDevice {
+        name: "pixel-6-pro",
+        label: "Pixel 6 Pro (raven, gs101)",
+        models: &["Pixel 6 Pro"],
+        devices: &["raven"],
+        socs: &["Tensor"],
+        platforms: &["gs101"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=1440x3120@120",
+        ],
+        env: NONE,
         takeover: false,
     },
 ];
@@ -1425,11 +1447,11 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    // S25 FE defaults require the exact SM-S731B + r13s + s5e9945 tuple so other Exynos 2400 phones
+    // S25 FE defaults require the SM-S731* model prefix + r13s + s5e9945 tuple together so other Exynos 2400 phones
     // (S24/S24+/S24 FE/Flip7 FE) and the documented A56 model spoof (SM-S731B on a56x/s5e8855) never match it.
     if let Some(e) = TABLE.iter().find(|e| {
         e.name == "galaxy-s25-fe"
-            && any_case(e.models, &f.model)
+            && e.models.iter().any(|m| f.model.len() >= m.len() && f.model[..m.len()].eq_ignore_ascii_case(m))
             && any_case(e.devices, &f.device)
             && any_case(e.socs, &f.soc_model)
     }) {
@@ -1677,37 +1699,39 @@ mod tests {
     }
 
     #[test]
-    fn s25_fe_matches_exact_tuple_only() {
+    fn s25_fe_matches_sm_s731_tuple_with_s24_exynos_ikernel_defaults() {
         let good = facts("SM-S731B", "r13s", "erd9945", "s5e9945");
-        let (row, why) = host_match(&good).expect("exact S25 FE tuple must match");
+        let (row, why) = host_match(&good).expect("S25 FE tuple must match");
         assert_eq!(row.name, "galaxy-s25-fe");
         assert_eq!(why, "ro.product.model=SM-S731B");
         assert!(!row.takeover);
-        assert!(row.env.is_empty());
         assert_eq!(
             row.config,
             &[
                 "gpu=2d",
-                "session-mode=hosted",
                 "panel-fallback=1080x2340@120",
-                "width=720",
-                "height=1560",
-                "scale=2",
-                "hz=60",
+                "hw-backend-display=treble",
+                "hw-backend-haptics=treble",
+                "hw-backend-fallback=1",
             ]
         );
-        // Case-insensitive exact tuple match still works (same rule as A35).
-        let lower = facts("sm-s731b", "R13S", "ERD9945", "S5E9945");
-        assert_eq!(host_match(&lower).map(|(r, _)| r.name), Some("galaxy-s25-fe"));
+        assert_eq!(
+            row.env,
+            &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"]
+        );
+        // Case-insensitive and regional SM-S731* variants with r13s + s5e9945 match too.
+        for model in ["sm-s731b", "SM-S731U", "SM-S731U1", "SM-S731E", "SM-S731W"] {
+            assert_eq!(
+                host_match(&facts(model, "R13S", "ERD9945", "S5E9945")).map(|(r, _)| r.name),
+                Some("galaxy-s25-fe"),
+                "expected S25 FE match for {model}"
+            );
+        }
     }
 
     #[test]
     fn s25_fe_rejects_missing_conflicting_and_other_exynos_identities() {
         for (model, device, platform, soc) in [
-            // Other model suffixes or extra text
-            ("SM-S731U", "r13s", "erd9945", "s5e9945"),
-            ("SM-S731E", "r13s", "erd9945", "s5e9945"),
-            ("SM-S731B-test", "r13s", "erd9945", "s5e9945"),
             // Missing any part of the required tuple
             ("SM-S731B", "", "erd9945", "s5e9945"),
             ("SM-S731B", "r13s", "erd9945", ""),

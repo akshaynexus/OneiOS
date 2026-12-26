@@ -6,20 +6,27 @@ use super::super::{
     airplay_clock_default, camera_lens_map, pin_bundle_in_icon_state, CameraLenses, AIRPLAY_PREFS, CAMERA_PREFS,
     ONEIOS_APP_BUNDLE_ID,
 };
-use super::{
-    check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA,
-};
+use super::{check_bundle, optional, regular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA};
 use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{camera, launchd};
 use oneios_package::pack;
 use std::fs::{self, DirBuilder, Permissions};
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
+// Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v5=";
+const PREVIOUS_S26_ZOOM_PROFILES: [&str; 2] = [":s26-zoom-v3=", ":s26-zoom-v4="];
+const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
+const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
+const CAMERA_PENDING: &str = ":camera-pending";
 pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
 const LAUNCHD: &str = "System/Library/xpc/launchd.plist";
+const UICACHE: &str = "/var/jb/usr/bin/uicache";
+const UICACHE_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.uicache.plist";
 const STOCK: &str = "System/Library/xpc/launchd.plist.orig";
 const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
 const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
@@ -54,12 +61,73 @@ pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
 }
 
 const NATIVEMETAL_PUBLISH: &str = "System/Library/Extensions/NativeAdrenoMetal.publish";
+const LEGACY_CELL_DATA: &str = "usr/libexec/ikernel-cell-data";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstalledGuest {
+    Stale,
+    CameraProfileStale,
+    CameraPending,
+    Current,
+}
+
+impl InstalledGuest {
+    fn ready(self, after_this_prepare: bool) -> bool {
+        self == Self::Current || (self == Self::CameraPending && after_this_prepare)
+    }
+}
 
 pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
     camera_zoom: bool,
+    native_cellular_dual_sim_patch: Option<bool>,
+    jailbreak: bool,
     nativemetal: bool,
+    synthesized_sums: bool,
+}
+
+fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
+    use oneios_fwprep::plistx::{b, dict, marshal_binary, s, strs, unmarshal};
+    let mut doc = unmarshal(&fs::read(cache)?).map_err(|e| anyhow::anyhow!("reading launchd.plist: {e}"))?;
+    let jobs = doc
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("LaunchDaemons"))
+        .and_then(|v| v.as_dictionary_mut())
+        .context("missing LaunchDaemons")?;
+    let job = dict([
+        ("Label", s("com.oneios.uicache")),
+        ("ProgramArguments", strs(&[UICACHE, "-a"])),
+        ("UserName", s("mobile")),
+        ("RunAtLoad", b(true)),
+        ("ProcessType", s("Background")),
+        ("StandardErrorPath", s("/private/var/tmp/oneios-uicache.log")),
+        ("StandardOutPath", s("/private/var/tmp/oneios-uicache.log")),
+    ]);
+    if enabled {
+        if jobs.get(UICACHE_JOB) == Some(&job) {
+            return Ok(());
+        }
+        ensure!(
+            !jobs.contains_key(UICACHE_JOB)
+                || jobs
+                    .get(UICACHE_JOB)
+                    .and_then(|v| v.as_dictionary())
+                    .and_then(|d| d.get("Label"))
+                    .and_then(|v| v.as_string())
+                    == Some("com.oneios.uicache"),
+            "conflicting com.oneios.uicache launchd job"
+        );
+        jobs.insert(UICACHE_JOB.into(), job);
+    } else if jobs.get(UICACHE_JOB).is_some_and(|v| {
+        v.as_dictionary().and_then(|d| d.get("Label")).and_then(|v| v.as_string()) == Some("com.oneios.uicache")
+    }) {
+        jobs.remove(UICACHE_JOB);
+    } else {
+        return Ok(());
+    }
+    fs::write(cache, marshal_binary(&doc).map_err(|e| anyhow::anyhow!("writing launchd.plist: {e}"))?)?;
+    Ok(())
 }
 
 /// Locate the mandatory verified UniXNU/NativeMetal bundle in the staged runtime matching `os_build`
@@ -109,6 +177,58 @@ fn require_nativemetal_bundle(runtime: &Path, os_build: &str) -> Result<PathBuf>
     )
 }
 
+/// Compute the `runtime.sha256` manifest text (`<sha256>  <rel>\n`, sorted) for every regular
+/// file inside `runtime_dir`. Refuses symlinks at `runtime_dir` or anywhere within it.
+pub fn compute_runtime_sha256(runtime_dir: &Path) -> Result<String> {
+    let meta = runtime_dir.symlink_metadata().with_context(|| runtime_dir.display().to_string())?;
+    ensure!(meta.is_dir(), "expected a runtime directory at {}", runtime_dir.display());
+    let canonical = runtime_dir.canonicalize().with_context(|| runtime_dir.display().to_string())?;
+    fn walk(top: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
+        let here = if rel.is_empty() { top.to_path_buf() } else { top.join(rel) };
+        for entry in fs::read_dir(&here).with_context(|| here.display().to_string())? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|n| anyhow::anyhow!("{}: non-UTF-8 runtime entry {n:?}", here.display()))?;
+            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            let kind = entry.file_type()?;
+            ensure!(!kind.is_symlink(), "refusing symlink in staged runtime: {path}");
+            if kind.is_dir() {
+                walk(top, &path, out)?;
+            } else if kind.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut rels = Vec::new();
+    walk(&canonical, "", &mut rels)?;
+    rels.sort();
+    ensure!(!rels.is_empty(), "staged runtime directory {} is empty", runtime_dir.display());
+    let mut sums = String::new();
+    for rel in rels {
+        let hash = oneios_common::sha256_file(canonical.join(&rel))?.1;
+        sums.push_str(&format!("{hash}  {rel}\n"));
+    }
+    Ok(sums)
+}
+
+/// Compute and atomically write `runtime.sha256` (mode 0600) for `runtime_dir` to `sha_path`.
+/// Used by `phone ikernel stage`, `phone gsi stage`, and Treble runtime staging so `prepare-v54`
+/// always has a verified manifest beside `runtime/`. Returns the written manifest text.
+pub fn write_runtime_sha256(runtime_dir: &Path, sha_path: &Path) -> Result<String> {
+    let sums = compute_runtime_sha256(runtime_dir)?;
+    let parent = sha_path.parent().context("runtime.sha256 path has no parent")?;
+    ensure!(parent.symlink_metadata()?.is_dir(), "expected a directory at {}", parent.display());
+    if let Some(m) = optional(sha_path)? {
+        ensure!(m.is_file(), "refusing non-regular file at {}", sha_path.display());
+    }
+    oneios_fwprep::util::write_file_atomic(sha_path, sums.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    fs::set_permissions(sha_path, Permissions::from_mode(0o600))?;
+    Ok(sums)
+}
+
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
     let hash = oneios_common::sha256_file(path)?.1;
     let mut entries = sums.lines().filter_map(|line| {
@@ -120,27 +240,96 @@ fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+// A verified V54 root still has to identify itself as iOS: the Darwin build prefix
+// alone does not select a userland ABI. Never treat an unknown version as the latest.
+fn guest_is_ios27(root: &Path, expected_build: &str) -> Result<bool> {
+    use oneios_fwprep::plistx::{str_field, unmarshal};
+    let sv = root.join(SYSTEM_VERSION);
+    ensure!(regular(&sv)? <= 1024 * 1024, "oversized guest SystemVersion.plist");
+    let info = unmarshal(&fs::read(sv)?).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(str_field(&info, "ProductBuildVersion") == expected_build, "guest build changed during preparation");
+    let os = str_field(&info, "ProductName");
+    let version = str_field(&info, "ProductVersion");
+    let mut tail = version.split('.');
+    if !matches!(os.as_str(), "iPhone OS" | "iOS") || tail.next() != Some("27") {
+        return Ok(false);
+    }
+    Ok(tail.enumerate().all(|(index, p)| {
+        index < 2 && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().is_ok()
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StagedCameraUi {
+    Absent,
+    Legacy,
+    V27,
+}
+
+fn staged_camera_ui(runtime: &Path, sums: &str) -> Result<StagedCameraUi> {
+    let rel = format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_CAMERA_ZOOM);
+    let path = runtime.join(&rel);
+    let declared = sums.lines().any(|line| line.split_ascii_whitespace().nth(1) == Some(rel.as_str()));
+    if !declared {
+        // An older valid kit has no member. Ignore an orphan from a previous
+        // unpack rather than loading it or making unrelated camera/boot fail.
+        return Ok(StagedCameraUi::Absent);
+    }
+    ensure!(regular(&path).context("incomplete staged Camera UI kit")? > 0, "empty staged Camera UI library");
+    verify_runtime_file(sums, &rel, &path).context("staged Camera UI integrity")?;
+    Ok(if binary_has_marker(fs::File::open(path)?, ZOOM_V27_MARKER)? {
+        StagedCameraUi::V27
+    } else {
+        StagedCameraUi::Legacy
+    })
+}
+
 impl Payload {
-    pub(super) fn load(stage: &Path, config: &str, model: &str, os_build: &str) -> Result<Self> {
+    /// Package checks before the target firmware has been extracted. Do not use this
+    /// payload's stamp for an installed root; bind selection to the verified target below.
+    pub(super) fn preflight(stage: &Path, config: &str, model: &str, build: &str) -> Result<Self> {
+        Self::load(stage, config, model, build, None)
+    }
+
+    pub(super) fn for_root(stage: &Path, config: &str, model: &str, build: &str, root: &Path) -> Result<Self> {
+        Self::load(stage, config, model, build, Some(root))
+    }
+
+    fn load(stage: &Path, config: &str, model: &str, os_build: &str, root: Option<&Path>) -> Result<Self> {
         let runtime = stage.join("runtime");
         let bundle = check_bundle(stage)?;
-        let camera_zoom = model.starts_with("SM-S948") && matches!(os_build, "24B156" | "24C69");
+        let s26_ultra_host = super::super::current_s26_ultra_host_match();
+        let native_cellular = super::super::sync_native_cellular_for_host(config, s26_ultra_host)?;
+        let native_cellular_dual_sim_patch = s26_ultra_host.then_some(native_cellular);
+        let manifest = stage.join("runtime.sha256");
+        let (sums, synthesized_sums) = if optional(&manifest)?.is_some() {
+            regular(&manifest)?;
+            (fs::read_to_string(&manifest)?, false)
+        } else {
+            // Treble / GSI stages may omit the packaged manifest. Preserve upstream's
+            // deterministic runtime identity, but do not qualify an optional Camera UI
+            // binary from its own bytes or from an orphan in that staging directory.
+            (compute_runtime_sha256(&runtime)?, true)
+        };
+        let s26 = model.starts_with("SM-S948");
+        let qualified = s26 && root.map(|r| guest_is_ios27(r, os_build)).transpose()?.unwrap_or(false);
+        let staged = if !synthesized_sums && s26 && (qualified || root.is_none()) {
+            staged_camera_ui(&runtime, &sums)?
+        } else {
+            StagedCameraUi::Absent
+        };
+        // Only the *old binary* is build-specific. A tagged 27.x-aware library
+        // validates the guest CameraUI interface and profile before changing any UI.
+        let camera_zoom =
+            qualified && (staged == StagedCameraUi::V27 || (staged == StagedCameraUi::Legacy && os_build == "24B156"));
         let mut files = Vec::new();
-        let mut camera_zoom_found = false;
         for (rel, mode) in pack::ikernel_guest_files_in(&runtime.join(pack::IKERNEL_GUEST)) {
-            if rel == pack::IKERNEL_CAMERA_ZOOM {
-                if !camera_zoom {
-                    continue;
-                }
-                camera_zoom_found = true;
+            if rel == pack::IKERNEL_CAMERA_ZOOM && !camera_zoom {
+                continue;
             }
             let dest = pack::ikernel_guest_destination(rel);
             files.push((runtime.join(pack::IKERNEL_GUEST).join(rel), dest.to_owned(), mode));
         }
-        ensure!(
-            !camera_zoom || camera_zoom_found,
-            "SM-S948/24B156 or 24C69 camera zoom shim missing. Update the OneiOS runtime"
-        );
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
             let mode = if name == "reims-graphics" { 0o755 } else { 0o644 };
             files.push((bundle.join(name), format!("System/Library/Extensions/reims-graphics.bundle/{name}"), mode));
@@ -157,13 +346,24 @@ impl Payload {
             "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal".to_owned(),
             0o755,
         ));
-        let sums = stage.join("runtime.sha256");
-        regular(&sums)?;
-        let mut stamp = oneios_common::sha256_file(sums)?.1;
-        // Regenerate V54 profiles that still advertise the iPhone recording array on the PCM bridge.
-        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam3-muted" } else { ":cam3" });
+        let mut stamp = oneios_common::sha256_hex(sums.as_bytes());
+        // Invalidate cam3 profiles once: cam4 adds per-route formats/controls and processed photo output.
+        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam4-muted" } else { ":cam4" });
         if nativemetal {
             stamp.push_str(":nm");
+        }
+        if model.starts_with("SM-S948") {
+            // fwprep generates the profile on device: a tool-only upgrade can retain the runtime manifest.
+            stamp.push_str(S26_ZOOM_PROFILE);
+            stamp.push_str(os_build);
+            // Includes the tool's selection policy, not just the package digest: a
+            // previous tool could certify the same manifest after removing the dylib.
+            stamp.push_str(match (qualified, staged, camera_zoom) {
+                (true, StagedCameraUi::V27, true) => ":camera-ui=v27.1",
+                (true, StagedCameraUi::Legacy, true) => ":camera-ui=legacy",
+                (true, _, false) => ":camera-ui=unavailable",
+                _ => ":camera-ui=off",
+            });
         }
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
@@ -172,13 +372,22 @@ impl Payload {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
-        Ok(Self { files, stamp, camera_zoom, nativemetal })
+        let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
+        let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
+        Ok(Self { files, stamp, camera_zoom, native_cellular_dual_sim_patch, jailbreak, nativemetal, synthesized_sums })
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
         let path = stage.join("runtime.sha256");
-        regular(&path)?;
-        let sums = fs::read_to_string(path)?;
+        let sums = if optional(&path)?.is_some() {
+            regular(&path)?;
+            fs::read_to_string(path)?
+        } else if self.synthesized_sums {
+            compute_runtime_sha256(&stage.join("runtime"))?
+        } else {
+            regular(&path)?;
+            unreachable!()
+        };
         ensure!(
             self.stamp.split(':').next() == Some(oneios_common::sha256_hex(sums.as_bytes()).as_str()),
             "runtime changed during iOS preparation. Try again"
@@ -262,14 +471,33 @@ impl Payload {
     }
 
     pub(super) fn current(&self, root: &Path) -> Result<bool> {
+        // The switch re-execs with this flag after one prepare. A transient HAL failure must
+        // neither block that takeover nor certify an old camera profile for the next switch.
+        Ok(self.installed_guest(root)?.ready(std::env::var("ONEIOS_NATIVE_PREPARED").as_deref() == Ok("1")))
+    }
+
+    fn installed_guest(&self, root: &Path) -> Result<InstalledGuest> {
         let stamp = root.join(STAMP);
         if optional(&stamp)?.is_none() {
-            return Ok(false);
+            return Ok(InstalledGuest::Stale);
         }
         regular(&stamp)?;
-        if fs::read_to_string(stamp)? != self.stamp {
-            return Ok(false);
-        }
+        let actual = fs::read_to_string(stamp)?;
+        let state = if actual == self.stamp {
+            InstalledGuest::Current
+        } else if self.stamp.contains(S26_ZOOM_PROFILE)
+            && actual.strip_suffix(CAMERA_PENDING) == Some(self.stamp.as_str())
+        {
+            InstalledGuest::CameraPending
+        } else if self.stamp.contains(S26_ZOOM_PROFILE)
+            && PREVIOUS_S26_ZOOM_PROFILES.iter().any(|old| actual == self.stamp.replace(S26_ZOOM_PROFILE, old))
+        {
+            // Exact previous policy, with all package/build/UI fields unchanged. Still validate
+            // guest files below; this must not authorize takeover before the new profile prepares.
+            InstalledGuest::CameraProfileStale
+        } else {
+            return Ok(InstalledGuest::Stale);
+        };
         // A restored System tree can retain the stamp without the companion.
         // Legacy kits have no app members, so leave their manual installs alone.
         for (src, rel, mode) in &self.files {
@@ -277,32 +505,37 @@ impl Payload {
                 || rel == pack::IKERNEL_CAMERA_ZOOM
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
-                let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
+                let Some(installed) = optional(&root.join(rel))? else { return Ok(InstalledGuest::Stale) };
                 if !installed.is_file()
                     || installed.len() != regular(src)?
                     || installed.permissions().mode() & 0o777 != *mode
                     || oneios_common::sha256_file(root.join(rel))?.1 != oneios_common::sha256_file(src)?.1
                 {
-                    return Ok(false);
+                    return Ok(InstalledGuest::Stale);
                 }
             }
         }
         if self.nativemetal && optional(&root.join(NATIVEMETAL_PUBLISH))?.is_none() {
-            return Ok(false);
+            return Ok(InstalledGuest::Stale);
         }
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
-            return Ok(false);
+            return Ok(InstalledGuest::Stale);
         }
-        Ok(true)
+        if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
+            return Ok(InstalledGuest::Stale);
+        }
+        if let Some(enabled) = self.native_cellular_dual_sim_patch {
+            if !oneios_fwprep::cache::v54_native_cellular_dual_sim_patch_is_current(root, enabled)? {
+                return Ok(InstalledGuest::Stale);
+            }
+        }
+        Ok(state)
     }
 
     pub(super) fn install(&self, stage: &Path, root: &Path, config: &str) -> Result<()> {
         ensure!(v54(stage, root)?, "unexpected iKernel DeviceTree");
-        if !self.camera_zoom {
-            let stale = root.join(pack::IKERNEL_CAMERA_ZOOM);
-            if optional(&stale)?.is_some() {
-                fs::remove_file(&stale).context("removing unsupported Camera zoom shim")?;
-            }
+        if self.stamp.contains(":camera-ui=unavailable") {
+            eprintln!("iKernel: optional Camera UI compatibility unavailable in this runtime; retaining stock lens UI");
         }
         let base = stage.join(".ikernel-guest-update");
         DirBuilder::new().mode(0o700).create(&base).context("check for an interrupted .ikernel-guest-update")?;
@@ -311,6 +544,12 @@ impl Payload {
         fs::create_dir(&tmp)?;
         let sums = self.runtime_sums(stage)?;
         let mut updates = Vec::new();
+        if matches!(self.installed_guest(root)?, InstalledGuest::CameraPending | InstalledGuest::CameraProfileStale) {
+            // The exact release and its required files were validated above. Refresh only the camera
+            // transaction, once, without restaging binaries, touching launchd, or resetting preferences.
+            self.stage_camera_result(&tmp, &mut updates, prepare_camera(stage, root, &tmp, config))?;
+            return publish(cleanup, root, &updates, &[]);
+        }
         for (source, rel, mode) in &self.files {
             let file = source.strip_prefix(stage.join("runtime"))?.to_str().context("guest file name")?;
             let target = tmp.join(rel);
@@ -333,8 +572,16 @@ impl Payload {
             }
         }
         ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
-        launchd::restore_pruned_jobs(&tmp, sync_native_cellular(config)?).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let native_cellular =
+            super::super::sync_native_cellular_for_host(config, super::super::current_s26_ultra_host_match())?;
+        launchd::restore_pruned_jobs(&tmp, native_cellular).map_err(|e| anyhow::anyhow!("{e}"))?;
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let uicache = root.join(format!("private{UICACHE}"));
+        let uicache_enabled = self.jailbreak
+            && optional(&uicache)?.is_some_and(|m| {
+                m.is_file() && m.mode() & 0o111 != 0 && uicache.canonicalize().is_ok_and(|p| p == uicache)
+            });
+        configure_uicache(&tmp.join(LAUNCHD), uicache_enabled)?;
         let grid = tmp.join(pack::IKERNEL_ISLAND);
         let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
             Some(android_model()?)
@@ -347,7 +594,7 @@ impl Payload {
             installed: optional(&root.join(pack::IKERNEL_ISLAND))?.is_some(),
         };
         let layout = super::super::configure_island(&fs::read(&job)?, change)?;
-        if layout.is_none() || !model.as_deref().is_some_and(|m| m.starts_with("SM-S928")) {
+        if layout.is_none() || !model.as_deref().is_some_and(super::super::home_grid_model) {
             updates.retain(|(path, _)| *path != pack::IKERNEL_ISLAND);
         }
         if let Some(bytes) = layout {
@@ -371,17 +618,6 @@ impl Payload {
         updates.push((CAMERA_PREFS, 0o600));
         camera::publish_camera_services(&tmp.join(REGISTRY)).map_err(|e| anyhow::anyhow!("{e}"))?;
         updates.push((REGISTRY, 0o644));
-        // A busy or unavailable camera HAL must not block startup or
-        // substitute another phone's lenses. Leave its saved profile alone.
-        match prepare_camera(stage, root, &tmp, config) {
-            Ok(()) => {
-                if tmp.join(CAM_ORIG).is_file() {
-                    updates.push((CAM_ORIG, 0o644));
-                }
-                updates.push((CAM, 0o644));
-            }
-            Err(e) => eprintln!("iKernel: retaining current camera profile ({e})"),
-        }
         updates.push((LAUNCHD, 0o644));
         if self.nativemetal {
             let marker = tmp.join(NATIVEMETAL_PUBLISH);
@@ -390,13 +626,45 @@ impl Payload {
             updates.push((NATIVEMETAL_PUBLISH, 0o644));
         }
         updates.extend(companion_registration(root, &tmp, root, &tmp)?);
-        fs::create_dir_all(tmp.join(STAMP).parent().unwrap())?;
-        fs::write(tmp.join(STAMP), &self.stamp)?;
-        updates.push((STAMP, 0o600));
+        self.stage_camera_result(&tmp, &mut updates, prepare_camera(stage, root, &tmp, config))?;
 
         oneios_fwprep::data::restore_wallpapers(root)?;
-        publish(cleanup, root, &updates)?;
+        // Remove obsolete members in the same rollback-capable transaction as the new stamp.
+        let removals: &[&str] =
+            if self.camera_zoom { &[LEGACY_CELL_DATA] } else { &[LEGACY_CELL_DATA, pack::IKERNEL_CAMERA_ZOOM] };
+        publish(cleanup, root, &updates, removals)?;
+        if let Some(enabled) = self.native_cellular_dual_sim_patch {
+            let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, enabled)
+                .map_err(|e| anyhow::anyhow!("native dual-SIM capability: {e}"))?;
+            if enabled && !supported {
+                eprintln!("iKernel: native cellular dual-SIM adaptation unsupported; continuing without cache patch");
+            }
+        }
         oneios_fwprep::data::seed_screen_recording(root);
+        Ok(())
+    }
+
+    // Publish the profile (and any saved original) before its release marker in the
+    // same rollback-capable transaction; never publish partial HAL output on failure.
+    fn stage_camera_result(&self, tmp: &Path, updates: &mut Vec<(&str, u32)>, prepared: Result<()>) -> Result<()> {
+        let mut stamp = self.stamp.clone();
+        match prepared {
+            Ok(()) => {
+                if tmp.join(CAM_ORIG).is_file() {
+                    updates.push((CAM_ORIG, 0o644));
+                }
+                updates.push((CAM, 0o644));
+            }
+            Err(e) => {
+                eprintln!("iKernel: retaining current camera profile ({e})");
+                if stamp.contains(S26_ZOOM_PROFILE) {
+                    stamp.push_str(CAMERA_PENDING);
+                }
+            }
+        }
+        fs::create_dir_all(tmp.join(STAMP).parent().unwrap())?;
+        fs::write(tmp.join(STAMP), stamp)?;
+        updates.push((STAMP, 0o600));
         Ok(())
     }
 }
@@ -462,10 +730,12 @@ pub(super) fn register_migrated_companion(old: &Path, root: &Path, work: &Path) 
     publish_files(work, root, &updates, &mut Vec::new())
 }
 
-fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32)]) -> Result<()> {
+fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32)], removals: &[&str]) -> Result<()> {
     let base = cleanup.path();
     let mut applied = Vec::new();
-    if let Err(error) = publish_files(base, root, updates, &mut applied) {
+    let result = remove_files(base, root, removals, &mut applied)
+        .and_then(|()| publish_files(base, root, updates, &mut applied));
+    if let Err(error) = result {
         for (dst, old) in applied.into_iter().rev() {
             let rollback = if let Some(src) = old { fs::rename(src, dst) } else { fs::remove_file(dst) };
             if let Err(e) = rollback {
@@ -480,11 +750,58 @@ fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32
 }
 
 pub(super) fn android_model() -> Result<String> {
-    let prop = Command::new("/system/bin/getprop").arg("ro.product.model").output()?;
-    ensure!(prop.status.success(), "model unavailable");
-    let model = std::str::from_utf8(&prop.stdout)?.trim();
-    ensure!(!model.is_empty(), "model unavailable");
-    Ok(model.to_owned())
+    for prop_name in ["ro.product.model", "ro.product.vendor.model", "ro.product.odm.model", "ro.product.device"] {
+        match Command::new("/system/bin/getprop").arg(prop_name).output() {
+            Ok(prop) if prop.status.success() => {
+                let model = std::str::from_utf8(&prop.stdout)?.trim();
+                if !model.is_empty() {
+                    return Ok(model.to_owned());
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(model) = std::env::var("ONEIOS_HOST_MODEL") {
+                    let trimmed = model.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed.to_owned());
+                    }
+                }
+                return Ok("treble-gsi".to_owned());
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok("treble-gsi".to_owned())
+}
+
+const CAMERA_CONTROL_CAPS_MARKER: &[u8] = b"oneios-camera-control-caps-v1";
+
+/// Detect the optional camctl wire extension without opening a camera, invoking
+/// another inventory, or treating a failed HAL enumeration as a legacy binary.
+fn camera_control_caps_arg(binary: impl Read) -> std::io::Result<Option<&'static str>> {
+    Ok(binary_has_marker(binary, CAMERA_CONTROL_CAPS_MARKER)?.then_some("--control-caps"))
+}
+
+fn binary_has_marker(mut binary: impl Read, marker: &[u8]) -> std::io::Result<bool> {
+    let mut buf = [0; 16 * 1024];
+    debug_assert!(!marker.is_empty() && marker.len() < buf.len());
+    let mut prefix = 0;
+    loop {
+        let n = match binary.read(&mut buf[prefix..]) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Ok(false);
+        }
+        let end = prefix + n;
+        if buf[..end].windows(marker.len()).any(|s| s == marker) {
+            return Ok(true);
+        }
+        // A marker can cross a read boundary, including one just before EOF.
+        prefix = (marker.len() - 1).min(end);
+        buf.copy_within(end - prefix..end, 0);
+    }
 }
 
 fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result<()> {
@@ -492,9 +809,11 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result
     let model = product.as_str();
     let camctl = stage.join("runtime/bin/camctl");
     regular(&camctl)?;
+    let control_caps_arg = camera_control_caps_arg(fs::File::open(&camctl)?).context("checking camctl capabilities")?;
     let inventory = Command::new("/system/bin/toybox")
         .args(["timeout", "-k", "1", "12"])
         .arg(&camctl)
+        .args(control_caps_arg)
         .args(["--backend", "hal", "inventory"])
         .output()?;
     ensure!(inventory.status.success(), "camera HAL inventory unavailable");
@@ -508,6 +827,7 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result
                 "oneios-camera-probe",
             ])
             .arg(&camctl)
+            .args(control_caps_arg)
             .args(["--backend", "ndk", "--camera", "wide", "--size", "3840x2160", "--fps", "60", "probe-video"])
             .output()?;
         ensure!(probe.status.success(), "4K60 wide-camera probe unavailable");
@@ -650,6 +970,30 @@ fn publish_files(
     Ok(())
 }
 
+fn remove_files(
+    base: &Path,
+    root: &Path,
+    removals: &[&str],
+    applied: &mut Vec<(PathBuf, Option<PathBuf>)>,
+) -> Result<()> {
+    for &rel in removals {
+        let dst = root.join(rel);
+        let metadata = match fs::symlink_metadata(&dst) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(metadata.file_type().is_file(), "expected a regular file at {}", dst.display());
+        regular(&dst)?;
+        let backup = base.join("old").join(rel);
+        fs::create_dir_all(backup.parent().unwrap())?;
+        fs::hard_link(&dst, &backup)?;
+        fs::remove_file(&dst)?;
+        applied.push((dst, Some(backup)));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,7 +1025,12 @@ mod tests {
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
             member(stage, &format!("runtime/lib/guest/reims-graphics.bundle/{name}"), b"guest");
         }
-        for (dir, build) in [("runtime/lib/guest", "24B156"), ("runtime/lib/guest/24C69", "24C69")] {
+        for (dir, build) in [
+            ("runtime/lib/guest", "24B156"),
+            ("runtime/lib/guest/24C69", "24C69"),
+            ("runtime/lib/guest/24A1", "24A1"),
+            ("runtime/lib/guest/99Z99", "99Z99"),
+        ] {
             member(stage, &format!("{dir}/NativeAdrenoMetal.bundle/Info.plist"), b"plist");
             member(stage, &format!("{dir}/NativeAdrenoMetal.bundle/NativeAdrenoMetal"), b"macho");
             member(
@@ -729,8 +1078,8 @@ mod tests {
         member(&root, CAM_ORIG, stock);
         member(&root, CAM, b"previous profile");
         for build in ["24B156", "24C69"] {
-            let payload = Payload::load(&stage, "", "SM-S928B", build).unwrap();
-            assert!(payload.stamp.contains(":cam3"));
+            let payload = Payload::preflight(&stage, "", "SM-S928B", build).unwrap();
+            assert!(payload.stamp.contains(":cam4"));
             assert!(payload.nativemetal && payload.stamp.contains(":nm"));
             member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
             fs::set_permissions(
@@ -739,7 +1088,7 @@ mod tests {
             )
             .unwrap();
             member(&root, NATIVEMETAL_PUBLISH, b"1\n");
-            member(&root, STAMP, payload.stamp.replace(":cam3", ":cam2").as_bytes());
+            member(&root, STAMP, payload.stamp.replace(":cam4", ":cam3").as_bytes());
             assert!(!payload.current(&root).unwrap());
             member(&root, STAMP, payload.stamp.as_bytes());
             assert!(payload.current(&root).unwrap());
@@ -748,6 +1097,27 @@ mod tests {
         stage_camera_profile(&root, &updated, "SM-S948B", INVENTORY, true).unwrap();
         assert_eq!(fs::read(updated.join(CAM)).unwrap(), output);
         assert!(!updated.join(CAM_ORIG).exists());
+    }
+
+    #[test]
+    fn camera_control_caps_extension_is_opt_in_in_one_inventory_and_matching_probe() {
+        assert_eq!(camera_control_caps_arg(&b"old camctl: oneios-camera-v1"[..]).unwrap(), None);
+        let mut binary = vec![0; 16 * 1024 - 4];
+        binary.extend_from_slice(CAMERA_CONTROL_CAPS_MARKER);
+        assert_eq!(camera_control_caps_arg(&binary[..]).unwrap(), Some("--control-caps"));
+        binary.pop();
+        assert_eq!(camera_control_caps_arg(&binary[..]).unwrap(), None);
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("reading staged camctl"))
+            }
+        }
+        assert!(camera_control_caps_arg(Broken).is_err());
+        assert!(
+            super::super::super::CAMERA_INVENTORY.contains(std::str::from_utf8(CAMERA_CONTROL_CAPS_MARKER).unwrap())
+        );
+        assert!(super::super::super::CAMERA_INVENTORY.contains("set -- --control-caps"));
     }
 
     #[test]
@@ -760,36 +1130,24 @@ mod tests {
         assert!(merged.contains("role=front"));
         assert!(merge_video_probe_record(inventory, &probe.replace("id_hex=30", "id_hex=32"), "wide").is_err());
         assert!(merge_video_probe_record(inventory, probe, "tele3").is_err());
+        let caps = r#" controlCaps={"autoFocus":true,"manualFocus":false,"manualExposure":false}"#;
+        let extended = inventory.replacen('\n', &format!("{caps}\n"), 1);
+        assert!(merge_video_probe_record(&extended, &format!("{probe}{caps}"), "wide").is_ok());
+        assert!(merge_video_probe_record(&extended, probe, "wide").is_err());
     }
 
     #[test]
-    fn camera_zoom_shim_is_prepared_for_s948_24b156_and_24c69_only() {
+    fn s26_zoom_refresh_retries_only_the_profile_after_a_busy_hal() {
         let (stage, _guard) = super::super::tests::fixture();
         let guest = legacy_kit(&stage);
-        let camera_zoom_rel = pack::IKERNEL_CAMERA_ZOOM;
-        member(&guest, camera_zoom_rel, b"camera zoom shim");
-
-        let supported = Payload::load(&stage, "", "SM-S948B", "24B156").unwrap();
-        assert!(supported.camera_zoom);
-        assert!(supported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
-
-        let unsupported = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
-        assert!(!unsupported.camera_zoom);
-        assert!(!unsupported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
-        let other_host_24c69 = Payload::load(&stage, "", "SM-S928B", "24C69").unwrap();
-        assert!(!other_host_24c69.camera_zoom);
-        assert!(!other_host_24c69.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
-        let newer_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
-        assert!(newer_build.camera_zoom);
-        assert!(newer_build.stamp.contains(":cam3"));
-        assert!(newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
-        let unknown_build = Payload::load(&stage, "", "SM-S948B", "24C70").unwrap();
-        assert!(!unknown_build.camera_zoom);
-        assert!(!unknown_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
-
+        member(&guest, pack::IKERNEL_CAMERA_ZOOM, b"camera zoom shim");
         let root = stage.join("root");
-        fs::create_dir(&root).unwrap();
-        member(&root, STAMP, supported.stamp.as_bytes());
+        system_version(&root, "iPhone OS", "27.2.1", "24B156");
+        attest_zoom(&stage, &guest);
+        let payload = Payload::for_root(&stage, "", "SM-S948B", "24B156", &root).unwrap();
+        let unaffected = Payload::preflight(&stage, "", "SM-S928B", "24B156").unwrap();
+        assert!(!unaffected.stamp.contains(S26_ZOOM_PROFILE));
+        assert!(payload.stamp.contains(S26_ZOOM_PROFILE));
         member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
         fs::set_permissions(
             root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
@@ -797,16 +1155,211 @@ mod tests {
         )
         .unwrap();
         member(&root, NATIVEMETAL_PUBLISH, b"1\n");
-        assert!(!supported.current(&root).unwrap());
-        member(&root, camera_zoom_rel, b"camera zoom shim");
-        fs::set_permissions(root.join(camera_zoom_rel), Permissions::from_mode(0o755)).unwrap();
-        assert!(supported.current(&root).unwrap());
-        assert!(!unsupported.current(&root).unwrap());
+        member(&root, CAM, b"previous good profile");
+        member(&root, CAM_ORIG, b"saved stock");
+        let shim = pack::IKERNEL_CAMERA_ZOOM;
+        member(&root, shim, b"camera zoom shim");
+        fs::set_permissions(root.join(shim), Permissions::from_mode(0o755)).unwrap();
+        // Same runtime digest, pre-zoom fwprep. Also stale after this switch's prepare gate.
+        member(&root, STAMP, unaffected.stamp.as_bytes());
+        assert!(!payload.installed_guest(&root).unwrap().ready(true));
 
-        fs::remove_file(guest.join(camera_zoom_rel)).unwrap();
-        assert!(Payload::load(&stage, "", "SM-S948B", "24B156").is_err());
-        assert!(Payload::load(&stage, "", "SM-S948B", "24C69").is_err());
-        assert!(!Payload::load(&stage, "", "SM-S928B", "24B156").unwrap().camera_zoom);
+        let work = setup_work(&stage);
+        let tmp = work.path().join("new");
+        member(&tmp, CAM, b"incomplete");
+        member(&tmp, CAM_ORIG, b"incomplete original");
+        let mut changes = Vec::new();
+        payload.stage_camera_result(&tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).unwrap();
+        assert_eq!(changes, [(STAMP, 0o600)]);
+        publish(work, &root, &changes, &[]).unwrap();
+        assert_eq!(fs::read(root.join(CAM)).unwrap(), b"previous good profile");
+        assert_eq!(fs::read(root.join(CAM_ORIG)).unwrap(), b"saved stock");
+        let pending = payload.installed_guest(&root).unwrap();
+        assert!(pending == InstalledGuest::CameraPending);
+        assert!(pending.ready(true), "do not refuse the same takeover on the second --check");
+        assert!(!pending.ready(false), "retry on the next invocation");
+        let pending_stamp = fs::read_to_string(root.join(STAMP)).unwrap();
+        let next = stage.join("next-root");
+        system_version(&next, "iPhone OS", "27.3", "24C69");
+        let next_build = Payload::for_root(&stage, "", "SM-S948B", "24C69", &next).unwrap();
+        assert!(next_build.installed_guest(&root).unwrap() == InstalledGuest::Stale);
+        assert_ne!(next_build.stamp, payload.stamp);
+        member(&root, STAMP, format!("other-release{CAMERA_PENDING}").as_bytes());
+        assert!(!payload.installed_guest(&root).unwrap().ready(true));
+        member(&root, STAMP, pending_stamp.as_bytes());
+        member(&root, shim, b"bad zoom payload");
+        assert!(!payload.installed_guest(&root).unwrap().ready(true), "pending must not waive guest checks");
+        member(&root, shim, b"camera zoom shim");
+
+        let retry = setup_work(&stage);
+        let tmp = retry.path().join("new");
+        member(&tmp, CAM, b"new verified profile");
+        let mut changes = Vec::new();
+        payload.stage_camera_result(&tmp, &mut changes, Ok(())).unwrap();
+        assert_eq!(changes, [(CAM, 0o644), (STAMP, 0o600)]);
+        publish(retry, &root, &changes, &[]).unwrap();
+        assert!(payload.installed_guest(&root).unwrap().ready(false));
+        assert_eq!(fs::read(root.join(CAM)).unwrap(), b"new verified profile");
+        assert_eq!(fs::read(root.join(CAM_ORIG)).unwrap(), b"saved stock");
+        assert_eq!(fs::read_to_string(root.join(STAMP)).unwrap(), payload.stamp);
+        assert!(payload.stamp.contains(S26_ZOOM_PROFILE));
+    }
+
+    fn system_version(root: &Path, platform: &str, version: &str, build: &str) {
+        use oneios_fwprep::plistx::{dict, marshal_xml, s};
+        fs::create_dir_all(root).unwrap();
+        member(
+            root,
+            SYSTEM_VERSION,
+            &marshal_xml(&dict([
+                ("ProductName", s(platform)),
+                ("ProductVersion", s(version)),
+                ("ProductBuildVersion", s(build)),
+            ]))
+            .unwrap(),
+        );
+    }
+
+    fn attest_zoom(stage: &Path, guest: &Path) {
+        let path = guest.join(pack::IKERNEL_CAMERA_ZOOM);
+        let digest = oneios_common::sha256_file(&path).unwrap().1;
+        fs::write(
+            stage.join("runtime.sha256"),
+            format!("{digest}  {}/{}\n", pack::IKERNEL_GUEST, pack::IKERNEL_CAMERA_ZOOM),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn camera_ui_requires_real_ios27_system_version_and_verified_s26_kit() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        let root = stage.join("root");
+        let shim = pack::IKERNEL_CAMERA_ZOOM;
+        let mut binary = vec![0; 16 * 1024 - 5];
+        binary.extend_from_slice(ZOOM_V27_MARKER);
+        member(&guest, shim, &binary);
+        attest_zoom(&stage, &guest);
+        for (build, version) in [("24A1", "27"), ("24A1", "27.0"), ("24C69", "27.3"), ("99Z99", "27.99.1")] {
+            system_version(&root, "iPhone OS", version, build);
+            let selected = Payload::for_root(&stage, "", "SM-S948B", build, &root).unwrap();
+            assert!(
+                selected.camera_zoom
+                    && selected.stamp.contains(":camera-ui=v27.1")
+                    && selected.files.iter().any(|(_, rel, _)| rel == shim)
+            );
+            assert!(!Payload::for_root(&stage, "", "SM-S928B", build, &root).unwrap().camera_zoom);
+            assert!(!Payload::preflight(&stage, "", "SM-S948B", build).unwrap().camera_zoom);
+        }
+        for (platform, version) in [
+            ("macOS", "27.3"),
+            ("", "27"),
+            ("iPhone OS", "26.9"),
+            ("iPhone OS", "28.0"),
+            ("iOS", "27future"),
+            ("iOS", "27."),
+            ("iPhone OS", "27.3a"),
+            ("iPhone OS", "27.3.1.4"),
+            ("iPhone OS", ""),
+            ("iPhone OS", "270"),
+        ] {
+            system_version(&root, platform, version, "24C69");
+            assert!(
+                !Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap().camera_zoom,
+                "{platform}/{version}"
+            );
+        }
+        system_version(&root, "iPhone OS", "27.3", "24C69");
+        assert!(Payload::for_root(&stage, "", "SM-S948B", "24B156", &root).is_err());
+        let selected = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
+        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+        fs::set_permissions(
+            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+            Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        let previous = selected.stamp.replace(":camera-ui=v27.1", "");
+        member(&root, STAMP, previous.as_bytes());
+        assert!(!selected.current(&root).unwrap());
+        member(&root, STAMP, selected.stamp.as_bytes());
+        assert!(!selected.current(&root).unwrap(), "stamp without shim is stale");
+        member(&root, shim, &binary);
+        fs::set_permissions(root.join(shim), Permissions::from_mode(0o755)).unwrap();
+        assert!(selected.current(&root).unwrap());
+        // Same build, same runtime, same shim bytes: a tool-only upgrade must
+        // still regenerate the prior profile, including its nested capabilities.
+        for old in [":s26-zoom-v1=", ":s26-zoom-v2="] {
+            let old_profile = selected.stamp.replace(S26_ZOOM_PROFILE, old);
+            member(&root, STAMP, old_profile.as_bytes());
+            assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale, "{old} needs full preparation");
+        }
+        assert!(selected.stamp.contains(":s26-zoom-v5="));
+        for old in [":s26-zoom-v3=", ":s26-zoom-v4="] {
+            member(&root, STAMP, selected.stamp.replace(S26_ZOOM_PROFILE, old).as_bytes());
+            let state = selected.installed_guest(&root).unwrap();
+            assert!(state == InstalledGuest::CameraProfileStale);
+            assert!(!state.ready(false) && !state.ready(true));
+        }
+        let previous_profile = selected.stamp.replace(S26_ZOOM_PROFILE, ":s26-zoom-v4=");
+        member(&root, STAMP, format!("{previous_profile}{CAMERA_PENDING}").as_bytes());
+        assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale);
+        member(&root, STAMP, format!("{previous_profile}:different-release").as_bytes());
+        assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale);
+        member(&root, STAMP, selected.stamp.as_bytes());
+        binary[0] = 0xff;
+        member(&root, shim, &binary);
+        assert!(!selected.current(&root).unwrap(), "same-size wrong shim is stale");
+        member(&root, STAMP, previous_profile.as_bytes());
+        assert!(
+            selected.installed_guest(&root).unwrap() == InstalledGuest::Stale,
+            "old profile match must not waive guest checks"
+        );
+        member(&guest, shim, &binary);
+        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err(), "corrupt declared file");
+        fs::remove_file(guest.join(shim)).unwrap();
+        assert!(Payload::preflight(&stage, "", "SM-S948B", "24C69").is_err(), "missing declared file");
+        assert!(!Payload::for_root(&stage, "", "SM-S928B", "24C69", &root).unwrap().camera_zoom);
+    }
+
+    #[test]
+    fn legacy_kit_does_not_block_boot_or_stamp_a_newer_guest_as_zoom_capable() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        let root = stage.join("root");
+        system_version(&root, "iPhone OS", "27.3", "24C69");
+        let off = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
+        assert!(!off.camera_zoom && off.stamp.contains(":camera-ui=unavailable"));
+        member(&guest, pack::IKERNEL_CAMERA_ZOOM, b"legacy binary");
+        let orphan = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
+        assert!(!orphan.camera_zoom && orphan.stamp.contains(":camera-ui=unavailable"));
+        attest_zoom(&stage, &guest);
+        let old = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
+        assert!(!old.camera_zoom && !old.files.iter().any(|(_, rel, _)| rel == pack::IKERNEL_CAMERA_ZOOM));
+        system_version(&root, "iPhone OS", "27.2.1", "24B156");
+        let legacy = Payload::for_root(&stage, "", "SM-S948B", "24B156", &root).unwrap();
+        assert!(legacy.camera_zoom && legacy.stamp.contains(":camera-ui=legacy"));
+        fs::remove_file(stage.join("runtime.sha256")).unwrap();
+        let synthesized = Payload::for_root(&stage, "", "SM-S948B", "24B156", &root).unwrap();
+        assert!(synthesized.synthesized_sums && !synthesized.camera_zoom);
+        assert!(synthesized.stamp.contains(":camera-ui=unavailable"));
+    }
+
+    #[test]
+    fn removing_old_zoom_rolls_back_with_guest_updates() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        let shim = pack::IKERNEL_CAMERA_ZOOM;
+        member(&root, shim, b"old UI");
+        let work = setup_work(&stage);
+        assert!(publish(work, &root, &[(STAMP, 0o600)], &[LEGACY_CELL_DATA, shim]).is_err()); // missing staged stamp
+        assert_eq!(fs::read(root.join(shim)).unwrap(), b"old UI");
+        let work = setup_work(&stage);
+        member(&work.path().join("new"), STAMP, b"off");
+        publish(work, &root, &[(STAMP, 0o600)], &[LEGACY_CELL_DATA, shim]).unwrap();
+        assert!(!root.join(shim).exists());
+        assert_eq!(fs::read(root.join(STAMP)).unwrap(), b"off");
     }
 
     #[test]
@@ -815,7 +1368,7 @@ mod tests {
         legacy_kit(&stage);
 
         // Verified UniXNU-NativeMetal bundle for 24B156 is staged alongside reims-graphics.bundle.
-        let matched = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        let matched = Payload::preflight(&stage, "", "SM-S928B", "24B156").unwrap();
         assert!(matched.nativemetal);
         assert!(matched.stamp.contains(":nm"));
         assert!(matched
@@ -825,7 +1378,7 @@ mod tests {
                 && *mode == 0o755));
 
         // Missing build target is refused.
-        assert!(Payload::load(&stage, "", "SM-S928B", "24A446").is_err());
+        assert!(Payload::preflight(&stage, "", "SM-S928B", "24A446").is_err());
 
         // Legacy metal2vulkan NativeAdrenoMetal.bundle is refused (never installed as NativeMetal).
         member(
@@ -833,11 +1386,11 @@ mod tests {
             "runtime/lib/guest/NativeAdrenoMetal.build.json",
             br#"{"sources":{"metal2vulkan":"abc","NativeMetal":"def"}}"#,
         );
-        assert!(Payload::load(&stage, "", "SM-S928B", "24B156").is_err());
+        assert!(Payload::preflight(&stage, "", "SM-S928B", "24B156").is_err());
 
         // Missing NativeAdrenoMetal.bundle altogether is refused.
         fs::remove_dir_all(stage.join("runtime/lib/guest/NativeAdrenoMetal.bundle")).unwrap();
-        assert!(Payload::load(&stage, "", "SM-S928B", "24B156").is_err());
+        assert!(Payload::preflight(&stage, "", "SM-S928B", "24B156").is_err());
     }
 
     #[test]
@@ -846,14 +1399,14 @@ mod tests {
         let old = stage.join("old");
         fs::create_dir(&old).unwrap();
         let guest = legacy_kit(&stage);
-        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        let payload = Payload::preflight(&stage, "", "SM-S928B", "24B156").unwrap();
         assert!(payload.require_companion(&stage).is_err());
         payload.check_upgrade_kit(&stage, &old).unwrap();
         companion(&old);
         assert!(payload.check_upgrade_kit(&stage, &old).is_err());
         assert!(payload.verify_migrated_companion(&stage, &old, &stage.join("new")).is_err());
         member(&guest, "Applications/OneiOS.app/OneiOS", b"incomplete");
-        assert!(Payload::load(&stage, "", "SM-S928B", "24B156").is_err());
+        assert!(Payload::preflight(&stage, "", "SM-S928B", "24B156").is_err());
         assert_eq!(fs::read(old.join("Applications/OneiOS.app/OneiOS")).unwrap(), b"guest");
     }
 
@@ -874,7 +1427,7 @@ mod tests {
             sums.push_str(&format!("{hash}  {}/{rel}\n", pack::IKERNEL_GUEST));
         }
         fs::write(stage.join("runtime.sha256"), &sums).unwrap();
-        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        let payload = Payload::preflight(&stage, "", "SM-S928B", "24B156").unwrap();
         // A matching digest alone cannot make this fake executable a signed app.
         assert!(payload.require_companion(&stage).is_err());
         let check = || payload.verify_migrated_companion(&stage, &old, &root);
@@ -897,11 +1450,11 @@ mod tests {
     fn companion_uses_transport_names_for_checksums_and_uikit_names_on_disk() {
         let (stage, _guard) = super::super::tests::fixture();
         let guest = legacy_kit(&stage);
-        let legacy = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        let legacy = Payload::preflight(&stage, "", "SM-S928B", "24B156").unwrap();
         for (rel, _) in pack::IKERNEL_APP_FILES {
             member(&guest, rel, b"guest");
         }
-        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        let payload = Payload::preflight(&stage, "", "SM-S928B", "24B156").unwrap();
         assert_eq!(payload.files.len(), legacy.files.len() + 4);
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
@@ -986,6 +1539,35 @@ mod tests {
     }
 
     #[test]
+    fn existing_guest_migration_removes_only_obsolete_cell_data_helper() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let work = setup_work(&stage);
+        let root = stage.join("ikernel-root");
+        fs::create_dir(&root).unwrap();
+        member(&root, LEGACY_CELL_DATA, b"obsolete helper");
+        member(&root, "usr/libexec/idroid-dns", b"unrelated helper");
+        let payload = Payload {
+            files: Vec::new(),
+            stamp: "current-runtime".into(),
+            camera_zoom: false,
+            native_cellular_dual_sim_patch: None,
+            jailbreak: false,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
+        member(&root, STAMP, payload.stamp.as_bytes());
+        assert!(!payload.current(&root).unwrap());
+
+        publish(work, &root, &[], &[LEGACY_CELL_DATA]).unwrap();
+
+        assert!(!root.join(LEGACY_CELL_DATA).exists());
+        assert!(payload.current(&root).unwrap());
+        assert_eq!(fs::read(root.join("usr/libexec/idroid-dns")).unwrap(), b"unrelated helper");
+        let repeat = setup_work(&stage);
+        publish(repeat, &root, &[], &[LEGACY_CELL_DATA]).unwrap();
+    }
+
+    #[test]
     fn late_failure_restores_prior_files_and_does_not_publish_version() {
         let (stage, _guard) = super::super::tests::fixture();
         let work = setup_work(&stage);
@@ -995,13 +1577,16 @@ mod tests {
         fs::write(root.join("existing"), b"old").unwrap();
         fs::write(tmp.join("existing"), b"new").unwrap();
         fs::write(tmp.join("helper"), b"new").unwrap();
+        member(&root, "usr/libexec/ikernel-cell-data", b"obsolete helper");
         symlink(&stage, root.join("escape")).unwrap();
         assert!(publish(
             work,
             &root,
-            &[("existing", 0o755), ("helper", 0o755), ("escape/file", 0o644), (STAMP, 0o600)]
+            &[("existing", 0o755), ("helper", 0o755), ("escape/file", 0o644), (STAMP, 0o600)],
+            &["usr/libexec/ikernel-cell-data"]
         )
         .is_err());
+        assert_eq!(fs::read(root.join("usr/libexec/ikernel-cell-data")).unwrap(), b"obsolete helper");
         assert_eq!(fs::read(root.join("existing")).unwrap(), b"old");
         assert!(!root.join("helper").exists());
         assert!(!root.join(STAMP).exists());
@@ -1022,14 +1607,56 @@ mod tests {
         parent_dirs(&tmp, STAMP).unwrap();
         fs::write(tmp.join(AIRPLAY_PREFS), b"merged").unwrap();
         fs::write(tmp.join(STAMP), b"installed").unwrap();
-        let mut payload =
-            Payload { files: Vec::new(), stamp: "installed".into(), camera_zoom: false, nativemetal: false };
+        let mut payload = Payload {
+            files: Vec::new(),
+            stamp: "installed".into(),
+            camera_zoom: false,
+            native_cellular_dual_sim_patch: None,
+            jailbreak: false,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
         assert!(!payload.current(&root).unwrap());
-        publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)]).unwrap();
+        publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)], &[]).unwrap();
         assert_eq!(fs::read(root.join(AIRPLAY_PREFS)).unwrap(), b"merged");
         assert_eq!(fs::metadata(root.join(AIRPLAY_PREFS)).unwrap().permissions().mode() & 0o777, 0o640);
         assert!(payload.current(&root).unwrap());
         payload.stamp = "upgrade".into();
         assert!(!payload.current(&root).unwrap());
+    }
+
+    #[test]
+    fn write_runtime_sha256_and_absent_sums_fallback_work_cleanly_for_treble() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let _guest = legacy_kit(&stage);
+        let sums_path = stage.join("runtime.sha256");
+        fs::remove_file(&sums_path).unwrap();
+
+        // Without runtime.sha256 (Treble / GSI stage), Payload::load synthesizes a deterministic
+        // manifest over stage/runtime/ without modifying disk and still detects mid-run tampering.
+        let payload = Payload::preflight(&stage, "", "Pixel 9 Pro", "24C69").unwrap();
+        assert!(payload.synthesized_sums);
+        assert!(!sums_path.exists());
+        let sums = payload.runtime_sums(&stage).unwrap();
+        assert!(sums.contains("  lib/guest/reims-graphics.bundle/reims-graphics\n"));
+
+        // Modifying a runtime file after load is caught even without runtime.sha256 on disk.
+        let bundle_bin = stage.join("runtime/lib/guest/reims-graphics.bundle/reims-graphics");
+        let saved = fs::read(&bundle_bin).unwrap();
+        fs::write(&bundle_bin, b"tampered").unwrap();
+        assert!(payload.runtime_sums(&stage).unwrap_err().to_string().contains("runtime changed"));
+        fs::write(&bundle_bin, &saved).unwrap();
+
+        // write_runtime_sha256 produces the exact same manifest at mode 0600.
+        let written = write_runtime_sha256(&stage.join("runtime"), &sums_path).unwrap();
+        assert_eq!(written, sums);
+        assert_eq!(fs::metadata(&sums_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let from_file = Payload::preflight(&stage, "", "Pixel 9 Pro", "24C69").unwrap();
+        assert!(!from_file.synthesized_sums);
+        assert_eq!(from_file.stamp, payload.stamp);
+
+        // Symlinks inside runtime/ are rejected.
+        symlink(stage.join("runtime/bin/ikernel"), stage.join("runtime/bad-link")).unwrap();
+        assert!(compute_runtime_sha256(&stage.join("runtime")).unwrap_err().to_string().contains("symlink"));
     }
 }

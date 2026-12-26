@@ -211,28 +211,65 @@ static void raw_worker(void *ctx, size_t worker) {
   r->status[worker] = native ? 1 : 2;
 }
 
+static bool oneios_processed_nv12_format(int64_t format) {
+  return format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+         format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+}
+
+static bool oneios_processed_pool_number(CFTypeRef value) {
+  int64_t format = 0;
+  return value && CFGetTypeID(value) == CFNumberGetTypeID() &&
+         CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &format) && oneios_processed_nv12_format(format);
+}
+
+// Reject an explicit mismatch before advertising a ready shutter. CoreVideo
+// permits either a number or an array of candidate types; no attribute means
+// that we must defer the decision to the concrete buffer, not assume RAW.
+static bool oneios_still_pool_allows_nv12(CVPixelBufferPoolRef pool) {
+  if (!pool) return false;
+  CFDictionaryRef attrs = CVPixelBufferPoolGetPixelBufferAttributes(pool);
+  CFTypeRef value = attrs ? CFDictionaryGetValue(attrs, kCVPixelBufferPixelFormatTypeKey) : NULL;
+  if (!value) return true;
+  if (CFGetTypeID(value) != CFArrayGetTypeID()) return oneios_processed_pool_number(value);
+  CFArrayRef formats = (CFArrayRef)value;
+  CFIndex count = CFArrayGetCount(formats);
+  for (CFIndex i=0; i<count; ++i)
+    if (oneios_processed_pool_number(CFArrayGetValueAtIndex(formats,i))) return true;
+  return false;
+}
+
+// The sole active photo output is processed NV12. Check the pool we actually
+// got, not the requested ID or the fact that Core Image can render into it.
+// 10-bit bi-planar and single-plane Bayer buffers are not 8-bit Y + UV.
+// Plane geometry is available without CPU-locking a Core Image destination.
+static bool oneios_processed_nv12_output(CVPixelBufferRef dest) {
+  if (!dest) return false;
+  if (!oneios_processed_nv12_format(CVPixelBufferGetPixelFormatType(dest))) return false;
+  if (CVPixelBufferGetPlaneCount(dest) != 2) return false;
+  size_t w = CVPixelBufferGetWidthOfPlane(dest,0), h = CVPixelBufferGetHeightOfPlane(dest,0);
+  if (w < 2 || h < 2 || w > 4096 || h > 4096 || w*h > 4096*3072 || ((w|h)&1) ||
+      CVPixelBufferGetWidthOfPlane(dest,1) != w/2 || CVPixelBufferGetHeightOfPlane(dest,1) != h/2) return false;
+  size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(dest,0), uvStride = CVPixelBufferGetBytesPerRowOfPlane(dest,1);
+  return yStride >= w && uvStride >= w && yStride <= SIZE_MAX/h && uvStride <= SIZE_MAX/(h/2);
+}
+
 // The caller checks packet lengths and holds the destination's CoreVideo lock.
 // Return 1 only when both Accelerate operations completed on every strip,
 // 2 for a completed software fallback, 0 for invalid input or resource failure.
 static uint8_t oneios_raw_render(const uint8_t *meta, const uint8_t *samples,
                                  unsigned sw, unsigned sh, CVPixelBufferRef dest) {
-  if (!meta || !samples || !dest || memcmp(meta,"RAW1",4) || sw < 2 || sh < 2 ||
+  if (!meta || !samples || memcmp(meta,"RAW1",4) || sw < 2 || sh < 2 ||
       ((sw|sh)&1) || sw > 4096 || sh > 4096 || sw*sh > 4096*3072 ||
-      CVPixelBufferGetPlaneCount(dest) != 2) return 0;
+      !oneios_processed_nv12_output(dest)) return 0;
   size_t w = CVPixelBufferGetWidthOfPlane(dest,0), h = CVPixelBufferGetHeightOfPlane(dest,0);
-  if (w < 2 || h < 2 || w > 4096 || h > 4096 || w*h > 4096*3072 || ((w|h)&1) ||
-      CVPixelBufferGetWidthOfPlane(dest,1) != w/2 || CVPixelBufferGetHeightOfPlane(dest,1) != h/2) return 0;
   uint32_t fmt = CVPixelBufferGetPixelFormatType(dest);
-  if (fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
-      fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) return 0;
   OneIOSRaw r = { .sensor=samples, .sw=sw, .sh=sh, .width=(unsigned)w, .height=(unsigned)h,
                   .cfa=raw_word(meta+4), .rotation=raw_word(meta+124),
                   .limited=fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                   .y=CVPixelBufferGetBaseAddressOfPlane(dest,0), .uv=CVPixelBufferGetBaseAddressOfPlane(dest,1),
                   .yStride=CVPixelBufferGetBytesPerRowOfPlane(dest,0), .uvStride=CVPixelBufferGetBytesPerRowOfPlane(dest,1) };
   unsigned white = raw_word(meta+8), flags = raw_word(meta+116);
-  if (!r.y || !r.uv || r.yStride < w || r.uvStride < w || r.yStride > SIZE_MAX/h || r.uvStride > SIZE_MAX/h ||
-      r.cfa > 3 || !white || white > 65535 || r.rotation > 270 || r.rotation%90) return 0;
+  if (!r.y || !r.uv || r.cfa > 3 || !white || white > 65535 || r.rotation > 270 || r.rotation%90) return 0;
   r.ow = r.rotation%180 ? sh : sw;
   r.oh = r.rotation%180 ? sw : sh;
   float zoom = raw_float(meta+120);

@@ -45,6 +45,33 @@ pub(crate) fn preview_configuration_refused(failure: CallFailure) -> bool {
     matches!(failure, CallFailure::Service { exception: -8, status: 1 | 4 })
 }
 
+/// A logical parent carrying a bound physical output remains a real member route.
+/// Only legacy compatibility previews may drop that binding after refusal.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy)]
+struct StreamBinding<'a> {
+    id: &'a str,
+    named_s26u_lens: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl<'a> StreamBinding<'a> {
+    fn new(model: &str, id: &'a str, role: crate::proto::Role) -> Self {
+        use crate::proto::Role;
+        let named_s26u_lens = model.starts_with("SM-S948")
+            && matches!(role, Role::Wide | Role::Front | Role::Ultrawide | Role::Tele3 | Role::Tele5);
+        Self { id, named_s26u_lens }
+    }
+
+    fn expected_member(self) -> Option<&'a str> {
+        (self.named_s26u_lens && !self.id.is_empty()).then_some(self.id)
+    }
+
+    fn allow_logical_retry(self, fixed_video: bool, failure: CallFailure) -> bool {
+        !fixed_video && !self.id.is_empty() && !self.named_s26u_lens && preview_configuration_refused(failure)
+    }
+}
+
 /// Whether a failed `configureStreams` / `configureStreamsV2` attempt should advance to the next
 /// compatibility configuration (e.g. `configureStreamsV2` -> `configureStreams`, `DATASPACE_UNKNOWN` ->
 /// `DATASPACE_JFIF`, or preview `sessionParams` -> empty `sessionParams`). Never retries `CAMERA_IN_USE (2)`,
@@ -628,6 +655,8 @@ fn wait_fence(p: &mut impl Parcel) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
     pub id: i64,
+    /// The stream it belongs to, as the HAL says (0 preview, `STILL_STREAM`; -1 when the parcel did not say).
+    pub stream: i32,
     pub frame: u32,
     pub picture: bool,
     pub result: bool,
@@ -638,9 +667,10 @@ pub struct Returned {
 fn take_stream_buffer(p: &mut impl Parcel, frame: u32, with_picture: bool, done: &mut impl FnMut(Returned)) -> bool {
     let Some(end) = get_begin(p) else { return false };
     let mut id = 0;
+    let mut stream = -1;
     let mut status = 1;
     let ok = (|| {
-        p.read_i32()?; // streamId
+        stream = p.read_i32()?;
         id = p.read_i64()?;
         skip_parcelable(p).then_some(())?;
         status = p.read_i32()?;
@@ -650,7 +680,7 @@ fn take_stream_buffer(p: &mut impl Parcel, frame: u32, with_picture: bool, done:
     if ok {
         wait_fence(p);
     }
-    done(Returned { id, frame, picture: ok && with_picture && status == 0, result: with_picture });
+    done(Returned { id, stream, frame, picture: ok && with_picture && status == 0, result: with_picture });
     p.set_position(end)
 }
 
@@ -893,15 +923,23 @@ pub struct HalStream {
     pub hal_buffers: bool,
 }
 
-fn read_one_hal_stream(p: &mut impl Parcel) -> Option<(i32, HalStream)> {
+fn read_one_hal_stream(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<(i32, HalStream)> {
     let end = get_begin(p)?;
     let id = p.read_i32()?;
     let mut s =
         HalStream { format: p.read_i32()?, producer: p.read_i64()?, consumer: p.read_i64()?, ..Default::default() };
     s.max_buffers = p.read_i32()?;
+    let mut conflicting_member = false;
     let rest = (|| {
+        (p.position() < end).then_some(())?;
         p.read_i32()?; // overrideDataSpace
-        p.read_string()?; // physicalCameraId
+        (p.position() < end).then_some(())?;
+        let member = p.read_string()?; // HalStream.physicalCameraId
+        (p.position() <= end).then_some(())?;
+        // No echo is not contrary evidence. Never accept an affirmative *different*
+        // member for a physical selection, including on the separate still output.
+        conflicting_member = expected_member.is_some_and(|expected| !member.is_empty() && member != expected);
+        (p.position() < end).then_some(())?;
         p.read_bool()?; // supportOffline
         if p.position() < end {
             s.hal_buffers = p.read_bool().unwrap_or(false);
@@ -910,18 +948,22 @@ fn read_one_hal_stream(p: &mut impl Parcel) -> Option<(i32, HalStream)> {
     })();
     let _ = rest;
     let _ = p.set_position(end);
-    Some((id, s))
+    (!conflicting_member).then_some((id, s))
 }
 
 /// configureStreams' answer for 1..=4 configured streams: `(stream_id, HalStream)` pairs.
 pub fn read_hal_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
+    read_hal_streams_for(p, None)
+}
+
+fn read_hal_streams_for(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<Vec<(i32, HalStream)>> {
     let count = p.read_i32()?;
     if !(1..=4).contains(&count) {
         return None;
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        out.push(read_one_hal_stream(p)?);
+        out.push(read_one_hal_stream(p, expected_member)?);
     }
     Some(out)
 }
@@ -936,8 +978,12 @@ pub fn read_hal_stream(p: &mut impl Parcel) -> Option<HalStream> {
 
 /// configureStreamsV2's answer (AIDL v3+) for 1..=4 configured streams: `ConfigureStreamsRet { HalStream[] halStreams }`.
 pub fn read_configure_streams_ret_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
+    read_configure_streams_ret_for(p, None)
+}
+
+fn read_configure_streams_ret_for(p: &mut impl Parcel, expected_member: Option<&str>) -> Option<Vec<(i32, HalStream)>> {
     let end = get_begin(p)?;
-    let streams = read_hal_streams(p)?;
+    let streams = read_hal_streams_for(p, expected_member)?;
     let _ = p.set_position(end);
     Some(streams)
 }
@@ -2061,13 +2107,21 @@ impl StartBackoff {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod aidl_sensor;
 pub(crate) mod hidl_sensor;
 
 #[cfg(target_os = "android")]
-pub use ffi::{restore_cameraserver, HalBackend};
+pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
 
 #[cfg(not(target_os = "android"))]
 pub fn restore_cameraserver() {}
+
+/// `oneios-camera --sensor-stand-in`: Android only.
+#[cfg(not(target_os = "android"))]
+pub fn sensor_stand_in_main(_watch: i32) -> i32 {
+    2
+}
 
 #[cfg(target_os = "android")]
 mod ffi;
@@ -2089,6 +2143,67 @@ pub(crate) mod tests {
         }
         assert!(!preview_configuration_refused(CallFailure::Transaction(-libc::EBADMSG)));
         assert!(!preview_configuration_refused(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+    }
+
+    #[test]
+    fn named_s26u_physical_stream_never_retries_on_an_unbound_logical_parent() {
+        use crate::proto::Role::{Front, Other, Tele3, Tele5, Ultrawide, Wide};
+        let refused = CallFailure::Service { exception: -8, status: 4 };
+        for role in [Ultrawide, Wide, Tele3, Tele5, Front] {
+            for model in ["SM-S948B", "SM-S948U1"] {
+                let binding = StreamBinding::new(model, "member", role);
+                assert_eq!(binding.expected_member(), Some("member"));
+                assert!(!binding.allow_logical_retry(false, refused));
+            }
+            // Other models retain the existing preview-only compatibility path.
+            let legacy = StreamBinding::new("SM-S928B", "member", role);
+            assert_eq!(legacy.expected_member(), None);
+            assert!(legacy.allow_logical_retry(false, refused));
+            assert!(!legacy.allow_logical_retry(true, refused));
+        }
+        assert!(StreamBinding::new("SM-S948B", "member", Other).allow_logical_retry(false, refused));
+        assert!(!StreamBinding::new("SM-S928B", "", Wide).allow_logical_retry(false, refused));
+        assert!(!StreamBinding::new("SM-S928B", "member", Tele3)
+            .allow_logical_retry(false, CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+    }
+
+    #[test]
+    fn member_bound_reply_rejects_conflicting_preview_or_still_ids() {
+        fn reply(ids: [&str; 2], wrap: bool) -> Fake {
+            let mut p = Fake::default();
+            let span = wrap.then(|| put_begin(&mut p));
+            p.write_i32(2);
+            for (stream, id) in [0, STILL_STREAM].into_iter().zip(ids) {
+                let span = put_begin(&mut p);
+                p.write_i32(stream);
+                p.write_i32(FORMAT_YCBCR_420_888);
+                p.write_i64(0);
+                p.write_i64(0);
+                p.write_i32(3);
+                p.write_i32(DATASPACE_JFIF);
+                p.write_string(id);
+                p.write_bool(false);
+                put_end(&mut p, span);
+            }
+            if let Some(span) = span {
+                put_end(&mut p, span);
+            }
+            p
+        }
+        for wrap in [false, true] {
+            for (ids, ok) in [(["52", "52"], true), (["", "52"], true), (["58", "52"], false), (["52", "58"], false)] {
+                let mut p = reply(ids, wrap);
+                let parse = |p: &mut Fake, expected: Option<&str>| {
+                    if wrap {
+                        read_configure_streams_ret_for(p.rewind(), expected)
+                    } else {
+                        read_hal_streams_for(p.rewind(), expected)
+                    }
+                };
+                assert_eq!(parse(&mut p, Some("52")).is_some(), ok);
+                assert!(parse(&mut p, None).is_some());
+            }
+        }
     }
 
     /// A parcel of 4-byte words in memory: i32 one word, i64 two, a bool a word, a string or byte array its length
@@ -2282,14 +2397,41 @@ pub(crate) mod tests {
         }
         let mut got = Vec::new();
         read_results(p.rewind(), &mut |r| got.push(r));
-        let r = |id, frame, picture| Returned { id, frame, picture, result: true };
+        let r = |id, frame, picture| Returned { id, stream: 0, frame, picture, result: true };
         assert_eq!(got, [r(1, 4, true), r(2, 4, false), r(3, 5, true)]);
         let mut p = Fake::default();
         p.write_i32(1);
         returned_buffer(&mut p, 2, 0);
         let mut got = Vec::new();
         read_returned(p.rewind(), &mut |r| got.push(r));
-        assert_eq!(got, [Returned { id: 2, frame: 0, picture: false, result: false }]);
+        assert_eq!(got, [Returned { id: 2, stream: 0, frame: 0, picture: false, result: false }]);
+    }
+
+    #[test]
+    fn a_result_buffer_keeps_its_stream_whatever_its_id() {
+        // The Galaxy S24 Exynos provider gives every buffer back with bufferId 0; its streamId is right, and the
+        // helper finds the request's own buffer by frame and stream.
+        let mut p = Fake::default();
+        p.write_i32(1);
+        let s = put_begin(&mut p);
+        p.write_i32(62);
+        p.write_i64(0);
+        put_metadata(&mut p, &[0; 6]);
+        p.write_i32(2);
+        for stream in [0, STILL_STREAM] {
+            let b = put_begin(&mut p);
+            p.write_i32(stream);
+            p.write_i64(0);
+            put_handle(&mut p, None);
+            p.write_i32(0);
+            put_handle(&mut p, None);
+            put_end(&mut p, b);
+        }
+        put_end(&mut p, s);
+        let mut got = Vec::new();
+        read_results(p.rewind(), &mut |r| got.push(r));
+        let r = |stream| Returned { id: 0, stream, frame: 62, picture: true, result: true };
+        assert_eq!(got, [r(0), r(STILL_STREAM)]);
     }
 
     #[test]
@@ -3114,7 +3256,7 @@ pub(crate) mod tests {
         assert_eq!(ae.exposure_ns, 12_500_000);
         assert_eq!(ae.iso, 400);
         assert!((ae.zoom_ratio - 2.0).abs() < 1e-6);
-        assert_eq!(got, [Returned { id: 1, frame: 35, picture: true, result: true }]);
+        assert_eq!(got, [Returned { id: 1, stream: 0, frame: 35, picture: true, result: true }]);
     }
 
     #[test]
@@ -3614,5 +3756,74 @@ pub(crate) mod tests {
         assert_eq!(still_fps_range(&[(30, 30), (15, 24)]), Some((15, 24)));
         assert_eq!(still_fps_range(&[]), None);
         assert_eq!(still_fps_range(&[(0, 30), (60, 30), (-1, 30)]), None);
+    }
+
+    #[test]
+    fn the_sensor_stand_in_lists_the_gyroscope_it_hands_out() {
+        use super::aidl_sensor::*;
+        let mut one = Fake::default();
+        put_gyroscope(&mut one);
+        let mut list = Fake::default();
+        put_sensor_list(&mut list);
+        // libsensorndkbridge matches getDefaultSensor's answer against the list's entries field by field
+        assert_eq!(&list.data[4..], &one.data[..]);
+        list.rewind();
+        assert_eq!(list.read_i32(), Some(1));
+        let end = get_begin(&mut list).unwrap();
+        assert_eq!(list.read_i32(), Some(GYRO_HANDLE));
+        assert_eq!(list.read_string().as_deref(), Some(GYRO_NAME));
+        assert_eq!(list.read_string().as_deref(), Some(GYRO_VENDOR));
+        assert_eq!(list.read_i32(), Some(1));
+        assert_eq!(list.read_i32(), Some(SENSOR_TYPE_GYROSCOPE));
+        assert_eq!(list.read_string().as_deref(), Some(GYRO_TYPE_STRING));
+        let f = |p: &mut Fake| p.read_i32().map(|v| f32::from_bits(v as u32));
+        assert_eq!(f(&mut list), Some(GYRO_MAX_RANGE));
+        assert_eq!(f(&mut list), Some(GYRO_RESOLUTION));
+        assert_eq!(f(&mut list), Some(GYRO_POWER_MA));
+        assert_eq!(list.read_i32(), Some(GYRO_MIN_DELAY_US));
+        assert_eq!((list.read_i32(), list.read_i32()), (Some(0), Some(0)));
+        assert_eq!(list.read_string().as_deref(), Some(""));
+        assert_eq!(list.read_i32(), Some(GYRO_MAX_DELAY_US));
+        assert_eq!(list.read_i32(), Some(GYRO_FLAGS));
+        assert_eq!(list.position(), end); // fifteen fields, nothing after them
+    }
+
+    #[test]
+    fn the_sensor_stand_in_sends_a_gyroscope_at_rest() {
+        use super::aidl_sensor::*;
+        let mut p = Fake::default();
+        put_gyro_event(&mut p, 123_456_789);
+        p.rewind();
+        let end = get_begin(&mut p).unwrap();
+        assert_eq!(p.read_i64(), Some(123_456_789));
+        assert_eq!(p.read_i32(), Some(GYRO_HANDLE));
+        assert_eq!(p.read_i32(), Some(SENSOR_TYPE_GYROSCOPE));
+        assert_eq!((p.read_i32(), p.read_i32()), (Some(1), Some(PAYLOAD_VEC3)));
+        let vec3_end = get_begin(&mut p).unwrap();
+        for _ in 0..3 {
+            assert_eq!(p.read_i32(), Some(0));
+        }
+        assert_eq!(p.read_i32(), Some(SENSOR_STATUS_ACCURACY_HIGH));
+        assert_eq!(p.position(), vec3_end);
+        assert_eq!(p.position(), end);
+        // 1 and size; timestamp, handle, type; the union (1, tag); Vec3 (1, size, x, y, z, status)
+        assert_eq!(end, 4 + 4 + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 3 * 4 + 4);
+    }
+
+    #[test]
+    fn the_sensor_stand_in_reads_enable_and_bounds_its_rate() {
+        use super::aidl_sensor::*;
+        use std::time::Duration;
+        let mut p = Fake::default();
+        p.write_i32(GYRO_HANDLE);
+        p.write_i32(2_500);
+        p.write_i64(0);
+        p.rewind();
+        assert_eq!(read_enable(&mut p), Some((GYRO_HANDLE, 2_500, 0)));
+        assert_eq!(read_enable(&mut p), None);
+        assert_eq!(event_period(0), Duration::from_millis(5));
+        assert_eq!(event_period(2_500), Duration::from_millis(5));
+        assert_eq!(event_period(20_000), Duration::from_millis(20));
+        assert_eq!(event_period(10_000_000), Duration::from_millis(200));
     }
 }

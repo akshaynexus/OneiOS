@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Trusted role numbers come from the camera-link wire contract, not CameraUI enums.
+// Q: which physical optic can produce this exact output? Only roles that
+// really have a stream are added. A legacy profile can keep its old modes.
+struct OneIOSZoomInventory {
+  float base[6];                // native optical field relative to the rear wide
+  float display[6];             // optional client detent in rear-wide units; NOT a HAL crop
+  uint16_t modes[6];            // verified ordinary video tuples; not high-speed session modes
+  uint8_t present;
+  bool hasModeTable;
+};
+
+static uint8_t oneios_role_bit(unsigned role) {
+  return role > 0 && role < 6 ? (uint8_t)(1u << role) : 0;
+}
+
+static uint16_t oneios_video_tuple(int w, int h, int fps) {
+  int s = w == 1280 && h == 720 ? 0 : w == 1920 && h == 1080 ? 1 : w == 3840 && h == 2160 ? 2 : -1;
+  int r = fps == 24 ? 0 : fps == 30 ? 1 : fps == 60 ? 2 : fps == 120 ? 3 : -1;
+  return s >= 0 && r >= 0 ? (uint16_t)(1u << (4*s+r)) : (uint16_t)0x8000;
+}
+
+static float oneios_optical_base(const struct OneIOSZoomInventory *routes, unsigned role) {
+  return (routes->present & oneios_role_bit(role)) ? routes->base[role] : 0;
+}
+
+// Legacy and non-profiled devices express every client zoom directly in optical
+// units. A profiled detent is a separate coordinate: e.g. the 0.6× button is
+// the native 13/23 field, not a request to digitally crop it to 0.6.
+static float oneios_display_base(const struct OneIOSZoomInventory *routes, unsigned role) {
+  float optical = oneios_optical_base(routes, role);
+  return optical > 0 && routes->display[role] > 0 ? routes->display[role] : optical;
+}
+
+static bool oneios_at_detent(float wanted, float anchor) {
+  return fabsf(wanted - anchor) <= anchor * 0.00001f;
+}
+
+// Interpolate between native fields in the current device's coordinate system
+// (dual, dual-wide and triple have different members). At the four stops this
+// returns the actual optic; between stops it avoids a framing jump when the
+// physical lens changes. No fabrication of an unavailable fifth rear lens.
+static float oneios_optical_for_display(const struct OneIOSZoomInventory *routes,
+                                        uint8_t members, float wanted) {
+  float low = 0, high = 0, lowOptical = 0, highOptical = 0;
+  bool calibratedDisplay = false;
+  if (!isfinite(wanted) || wanted <= 0 || wanted > 100) return 0;
+  for (unsigned role = 1; role < 6; ++role) {
+    if (role == ONEIOS_ROLE_FRONT || !(members & oneios_role_bit(role))) continue;
+    float d = oneios_display_base(routes, role);
+    if (!(d > 0)) continue;
+    float optical = oneios_optical_base(routes, role);
+    calibratedDisplay |= routes->display[role] > 0;
+    if (oneios_at_detent(wanted, d)) return routes->display[role] > 0 ? optical : wanted;
+    if (d < wanted && d > low) { low = d; lowOptical = optical; }
+    if (d > wanted && (!high || d < high)) { high = d; highOptical = optical; }
+  }
+  if (!calibratedDisplay) return wanted;
+  if (low && high) return lowOptical + (highOptical-lowOptical) * ((wanted-low)/(high-low));
+  if (low) return lowOptical * (wanted/low);
+  if (high) return highOptical * (wanted/high);
+  return 0;
+}
+
+// BW consumes one logical Back port. Its effective base must be in CLIENT
+// units and apply to the lens that delivered the buffer, not the requested
+// one. Thus BW's totalZoom/base and the provider's per-frame crop agree during
+// asynchronous physical switches as well as at native and digital detents.
+static float oneios_feedback_client_base(const struct OneIOSZoomInventory *routes,
+                                          unsigned role, float display, float optical) {
+  float base = oneios_optical_base(routes, role);
+  if (!(base > 0)) return 0;
+  if (!(routes->display[role] > 0)) return base; // unmodified optical client coordinate
+  if (display > 0 && display <= 100 && optical > 0) return display / fmaxf(1.0f, fminf(20.0f, optical / base));
+  return oneios_display_base(routes, role);
+}
+
+// A switchable group may crop a wider member between detents. A button for a
+// known physical member is never such a crop when its current video tuple is
+// unavailable. Keep this check at the BW setter boundary, not only in routing.
+static bool oneios_refuses_detent(const struct OneIOSZoomInventory *routes, uint8_t members,
+                                  uint16_t mode, float wanted) {
+  if (!mode || !routes->hasModeTable || !isfinite(wanted) || wanted <= 0) return false;
+  for (unsigned role = 1; role < 6; ++role) {
+    if (role == ONEIOS_ROLE_FRONT || !(members & routes->present & oneios_role_bit(role))) continue;
+    float d = routes->display[role];
+    if (d > 0 && oneios_at_detent(wanted, d) && !(routes->modes[role] & mode)) return true;
+  }
+  return false;
+}
+
+static uint8_t oneios_choose_zoom_role(const struct OneIOSZoomInventory *routes,
+                                       uint8_t members, uint16_t mode, float wanted) {
+  if (!(wanted > 0) || !isfinite(wanted) || oneios_refuses_detent(routes, members, mode, wanted)) return 0;
+  float bestBase = 0, minBase = 0;
+  uint8_t best = 0, smallest = 0;
+  for (uint8_t role = 1; role < 6; role++) {
+    if (role == ONEIOS_ROLE_FRONT || !(members & oneios_role_bit(role))) continue;
+    float base = oneios_display_base(routes, role);
+    if (!(base > 0)) continue;
+    if (!smallest || base < minBase) { smallest = role; minBase = base; }
+    if (mode && routes->hasModeTable && !(routes->modes[role] & mode)) continue;
+    if ((base < wanted || oneios_at_detent(wanted, base)) && base > bestBase) { best = role; bestBase = base; }
+  }
+  if (best) return best;
+  // Clamp below the physical lower end only if that lens itself can do the
+  // requested mode. A tele-only tuple must not pretend to be a wider view.
+  if (smallest && (!mode || !routes->hasModeTable || (routes->modes[smallest] & mode))) return smallest;
+  return 0;
+}

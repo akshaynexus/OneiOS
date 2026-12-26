@@ -8,7 +8,7 @@ use crate::camera::{CameraLens, FpsRange, MeasuredVideoMode, TelephotoRoute, Vid
 use crate::util::{errorf, Result};
 use serde_json::Value as JsonValue;
 
-const FIELDS: [&str; 16] = [
+const FIELDS: [&str; 17] = [
     "role",
     "id_hex",
     "parent_hex",
@@ -25,6 +25,7 @@ const FIELDS: [&str; 16] = [
     "videoModes",
     "fpsRanges",
     "measuredVideoModes",
+    "controlCaps",
 ];
 
 struct Record<'a> {
@@ -119,19 +120,34 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
     let video_modes = parse_video_modes(fields.get("videoModes").copied().unwrap_or("-"))?;
     let fps_ranges = parse_fps_ranges(fields.get("fpsRanges").copied().unwrap_or("-"))?;
     let measured_video_modes = parse_measured_video_modes(fields.get("measuredVideoModes").copied().unwrap_or("-"))?;
+    let controls: HashMap<String, bool> = match fields.get("controlCaps") {
+        None => HashMap::new(), // v1's old inventory omitted independently verifiable controls
+        Some(raw) => serde_json::from_str(raw).map_err(|_| errorf!("invalid controlCaps object"))?,
+    };
+    if controls.keys().any(|key| !matches!(key.as_str(), "autoFocus" | "manualFocus" | "manualExposure")) {
+        return Err(errorf!("unrecognized controlCaps field"));
+    }
+    let fixed_focus = diopters == Some(0.0);
+    let width = dimension("still_w", 4096)?;
+    let height = dimension("still_h", 3072)?;
     let lens = CameraLens {
-        width: dimension("still_w", 4096)?,
+        width,
+        height,
+        native_still: Some((width, height)),
+        route_equiv35_mm: equiv35_mm,
         video_modes,
         fps_ranges,
         measured_video_modes,
-        height: dimension("still_h", 3072)?,
         // v1 uses the HAL's default-mode pixel array. A smaller YUV stream may be
         // cropped or scaled, so its dimensions alone cannot establish extra binning.
         pixel_size: optical("pixel_um")?,
         focal_length: optical("focal_mm")?,
         equiv35_mm,
         lens_f_number: optical("aperture")?,
-        has_auto_focus: diopters.map(|d| d > 0.0),
+        // A movable lens could be manual-only; min focus >0 alone isn't proof of AF.
+        has_auto_focus: if fixed_focus { Some(false) } else { controls.get("autoFocus").copied() },
+        manual_focus_supported: if fixed_focus { Some(false) } else { controls.get("manualFocus").copied() },
+        manual_exposure_supported: controls.get("manualExposure").copied(),
         minimum_focus_distance_mm,
         telephoto: TelephotoRoute::Standard,
     };
@@ -220,6 +236,10 @@ fn parse_measured_video_modes(raw: &str) -> Result<Vec<MeasuredVideoMode>> {
                 .and_then(JsonValue::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| errorf!("invalid measured video FPS"))?,
+            fixed_request: match object.get("fixedRequest") {
+                None => false, // Existing auto probes remain readable; not fixed-session evidence.
+                Some(v) => v.as_bool().ok_or_else(|| errorf!("invalid measured fixed-request flag"))?,
+            },
             frame_timestamps_ns,
             missed_frames: object
                 .get("missedFrames")
@@ -329,10 +349,42 @@ mod tests {
     const TELE5: &str = "oneios-camera-v1 role=tele5 id_hex=37 parent_hex=30 facing=back logical=0 orientation=90 still_w=4080 still_h=3060 min_focus_d=1.25 equiv35_mm=113 pixel_um=1.4 focal_mm=18.6 aperture=3.4";
 
     #[test]
+    fn explicit_focus_and_exposure_caps_are_independent_on_native_ports() {
+        use crate::{
+            camera::configure_camera_profile,
+            plistx::{b, dict, marshal_binary, s, unmarshal},
+        };
+        let mk = |row: &str, caps: &str| format!("{row} controlCaps={caps}");
+        let wide = mk(WIDE, r#"{"autoFocus":true,"manualFocus":false,"manualExposure":true}"#);
+        let three = mk(TELE3, r#"{"autoFocus":true,"manualFocus":true,"manualExposure":true}"#);
+        let five = mk(TELE5, r#"{"autoFocus":false,"manualFocus":true}"#);
+        let lenses = parse_inventory(&[wide.as_str(), FRONT, three.as_str(), five.as_str()].join("\n")).unwrap();
+        let names = ["Back Camera", "Front Camera", "Back Telephoto Camera", "Back Dual Camera"];
+        let ds = names.map(|name| dict([("uniqueName", s(name))]));
+        let src = marshal_binary(&dict([("AVCaptureDevices", plist::Value::Array(ds.to_vec()))])).unwrap();
+        let profile = unmarshal(&configure_camera_profile(&src, &lenses, "SM-S948B").unwrap()).unwrap();
+        let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+        for (i, (af, mf, me)) in
+            [(true, false, true), (false, false, false), (false, true, false), (false, false, false)]
+                .into_iter()
+                .enumerate()
+        {
+            let d = devices[i].as_dictionary().unwrap();
+            assert_eq!(d["hasAutoFocus"], b(af), "{}", names[i]);
+            assert_eq!(d["manualFocusSupported"], b(mf), "{}", names[i]);
+            assert_eq!(d["manualExposureSupported"], b(me), "{}", names[i]);
+            assert_eq!(d["smoothAutoFocusSupported"], b(false), "{}", names[i]);
+        }
+        for bad in [r#"{"autoFocus":1}"#, r#"{"laserFocus":true}"#, "null"] {
+            assert!(parse_inventory(&format!("{}\n{FRONT}", mk(WIDE, bad))).is_err());
+        }
+    }
+
+    #[test]
     fn parses_measured_modes_as_role_scoped_optional_evidence() {
-        let timestamps = (0..60).map(|frame| (frame * 16_940_000).to_string()).collect::<Vec<_>>().join(",");
+        let timestamps = (1..=60).map(|frame| (frame * 16_940_000).to_string()).collect::<Vec<_>>().join(",");
         let measured = format!(
-            r#"measuredVideoModes=[{{"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":[{timestamps}],"missedFrames":0}}]"#
+            r#"measuredVideoModes=[{{"fixedRequest":true,"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":[{timestamps}],"missedFrames":0}}]"#
         );
         let wide = VIDEO_WIDE.replace("fpsRanges=", &format!("{measured} fpsRanges="));
         let lenses = parse_inventory(&format!("{wide}\n{FRONT}")).unwrap();
@@ -342,16 +394,24 @@ mod tests {
                 width: 3840,
                 height: 2160,
                 fps: 60,
-                frame_timestamps_ns: (0..60).map(|frame| frame * 16_940_000).collect(),
+                fixed_request: true,
+                frame_timestamps_ns: (1..=60).map(|frame| frame * 16_940_000).collect(),
                 missed_frames: 0,
             }]
         );
         assert!(lenses["Front Camera"].measured_video_modes.is_empty());
+        let legacy = wide.replace(r#""fixedRequest":true,"#, "");
+        assert!(
+            !parse_inventory(&format!("{legacy}\n{FRONT}")).unwrap()["Back Camera"].measured_video_modes[0]
+                .fixed_request
+        );
+        let invalid = wide.replace(r#""fixedRequest":true"#, r#""fixedRequest":1"#);
+        assert!(parse_inventory(&format!("{invalid}\n{FRONT}")).is_err());
     }
 
     #[test]
     fn rejects_duplicate_measured_mode_keys() {
-        let timestamps = (0..60).map(|frame| (frame * 16_940_000).to_string()).collect::<Vec<_>>().join(",");
+        let timestamps = (1..=60).map(|frame| (frame * 16_940_000).to_string()).collect::<Vec<_>>().join(",");
         let one = format!(
             r#"{{"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":[{timestamps}],"missedFrames":0}}"#
         );
@@ -465,6 +525,67 @@ mod tests {
             (tele.width, tele.height, tele.focal_length, tele.minimum_focus_distance_mm),
             (4000, 3000, Some(7.9), Some(400))
         );
+    }
+
+    #[test]
+    fn s26_display_stops_and_virtual_client_factors_do_not_replace_native_optics() {
+        use crate::{
+            camera::{configure_camera_profile, normalize_s26_ultra_stills},
+            plistx::{dict, marshal_binary, s, unmarshal},
+        };
+        let names =
+            ["Back Camera", "Front Camera", "Back Ultra Wide Camera", "Back Telephoto Camera", "Back Triple Camera"];
+        let src = marshal_binary(&dict([(
+            "AVCaptureDevices",
+            plist::Value::Array(names.map(|name| dict([("uniqueName", s(name))])).to_vec()),
+        )]))
+        .unwrap();
+        // Exercises the inventory record path, including two physical roles sharing one V54 tele port.
+        let mut lenses = parse_inventory(&[TELE5, WIDE, ULTRA, FRONT, TELE3].join("\n")).unwrap();
+        normalize_s26_ultra_stills(&mut lenses);
+        for (model, s26) in [("SM-S948B", true), ("SM-S928B", false)] {
+            let out = configure_camera_profile(&src, &lenses, model).unwrap();
+            let tree = unmarshal(&out).unwrap();
+            let devices = tree.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+            let device = |name: &str| {
+                devices
+                    .iter()
+                    .filter_map(plist::Value::as_dictionary)
+                    .find(|d| d["uniqueName"].as_string() == Some(name))
+                    .unwrap()
+            };
+            let roles = |name: &str| device(name)["iDroidVideoModesByRole"].as_dictionary().unwrap();
+            for (group, ids) in [
+                ("Front Camera", &["2"][..]),
+                ("Back Triple Camera", &["1", "3", "4", "5"][..]),
+                ("Back Telephoto Camera", &["4", "5"][..]),
+            ] {
+                let rows = roles(group);
+                assert_eq!(rows.len(), ids.len());
+                for &id in ids {
+                    let row = rows[id].as_dictionary().unwrap();
+                    let (label, optical) = match id {
+                        "1" | "2" => (1.0, 1.0),
+                        "3" => (0.6, 14.0 / 22.0),
+                        "4" => (3.0, 61.0 / 22.0),
+                        "5" => (5.0, 113.0 / 22.0),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(row.get("displayZoomFactor").and_then(plist::Value::as_real), s26.then_some(label));
+                    assert_eq!(row["zoomFactor"].as_real(), Some(optical));
+                }
+            }
+            let (ultra, tele) = if s26 { (0.6, 3.0) } else { (14.0 / 22.0, 61.0 / 22.0) };
+            let triple = device("Back Triple Camera");
+            for key in
+                ["synchronizedStreamsClientBaseZoomFactorsByPortType", "synchronizedStreamsBaseZoomFactorOverrides"]
+            {
+                let group = triple[key].as_dictionary().unwrap();
+                assert_eq!(group["PortTypeBackSuperWide"].as_real(), Some(1.0));
+                assert_eq!(group["PortTypeBack"].as_real(), Some(1.0 / ultra));
+                assert_eq!(group["PortTypeBackTelephoto"].as_real(), Some(tele / ultra));
+            }
+        }
     }
 
     #[test]

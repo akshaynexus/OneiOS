@@ -863,15 +863,27 @@ pub fn clear_cache(_beg: u64, _end: u64) {}
 /// pages become memory of the process's own with the same bytes, put there in one step
 /// (other threads may be running in them). False if neither can be done.
 pub fn write_code(addr: u64, bytes: *const c_void, n: usize) -> bool {
+    note_ro_cache_write(addr, n as u64);
+    write_compat_code(addr, bytes, n)
+}
+
+/// Loader-only equivalent instructions and stubs are reusable with their cache mappings.
+/// All guest writes and unrelated code patches still invalidate the inherited cache.
+pub(crate) fn write_compat_code(addr: u64, bytes: *const c_void, n: usize) -> bool {
     let page = round_down(addr);
     let len = round_up(addr + n as u64) - page;
     memobj::prepare_write(page, len);
-    note_ro_cache_write(page, len);
     let at = page as *mut c_void;
     // SAFETY: guest code pages; the copy is a fresh private mapping of len bytes.
     unsafe {
         if libc::mprotect(at, len as usize, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) == 0 {
-            ptr::copy_nonoverlapping(bytes.cast::<u8>(), addr as *mut u8, n);
+            if n == 4 && (addr & 3) == 0 {
+                // Single aligned 32-bit store for ARM64 concurrent instruction modification (CMODX).
+                let word = bytes.cast::<u32>().read_unaligned();
+                (*(addr as *const AtomicU32)).store(word, Ordering::Release);
+            } else {
+                ptr::copy_nonoverlapping(bytes.cast::<u8>(), addr as *mut u8, n);
+            }
             libc::mprotect(at, len as usize, libc::PROT_READ | libc::PROT_EXEC);
         } else {
             let copy = libc::mmap(
@@ -1120,6 +1132,20 @@ pub fn write_held(addr: u64) -> bool {
     }
     // One taken while the range was held; a fault there long after it is another matter.
     monotonic_ns() - g_released_ns.load(Ordering::SeqCst) < 2 * 1000000000
+}
+
+/// Test hook: holds (or lets go of) writers to [lo, hi) as make_shareable does.
+#[cfg(test)]
+pub fn test_hold(lo: u64, hi: u64, holding: bool) {
+    g_held_lo.store(lo, Ordering::SeqCst);
+    g_held_hi.store(hi, Ordering::SeqCst);
+    if !holding {
+        g_released_ns.store(monotonic_ns(), Ordering::SeqCst);
+    }
+    g_holding.store(u32::from(holding), Ordering::SeqCst);
+    if !holding {
+        shm::futex_wake_all(&g_holding);
+    }
 }
 
 /// One zeroed page of this process's memory inside the guest's address range, for a test that passes guest pointers.

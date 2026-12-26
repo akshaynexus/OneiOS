@@ -46,6 +46,16 @@ pub const ERROR_CAMERA_DEVICE: i32 = 4;
 pub const ERROR_CAMERA_SERVICE: i32 = 5;
 pub const TEMPLATE_PREVIEW: i32 = 1;
 pub const TEMPLATE_STILL_CAPTURE: i32 = 2;
+/// Android camera2 TEMPLATE_RECORD (regular session, not constrained high speed).
+pub const TEMPLATE_RECORD: i32 = 3;
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn stream_template(fixed_video: bool) -> i32 {
+    if fixed_video {
+        TEMPLATE_RECORD
+    } else {
+        TEMPLATE_PREVIEW
+    }
+}
 pub const CAPTURE_FAILURE_REASON_FLUSHED: i32 = 0;
 // Tags meta.rs does not have (NdkCameraMetadataTags.h)
 pub const ACAMERA_SENSOR_TIMESTAMP: u32 = 0xe0010;
@@ -434,6 +444,7 @@ mod ffi {
         fn AImageReader_setImageListener(r: *mut AImageReader, l: *const ImageListener) -> i32;
         fn AImageReader_getWindow(r: *mut AImageReader, w: *mut *mut ANativeWindow) -> i32;
         fn AImageReader_delete(r: *mut AImageReader);
+        fn AImageReader_acquireNextImage(r: *mut AImageReader, i: *mut *mut AImage) -> i32;
         fn AImageReader_acquireLatestImage(r: *mut AImageReader, i: *mut *mut AImage) -> i32;
         fn AImage_getPlaneData(i: *const AImage, plane: c_int, data: *mut *mut u8, len: *mut c_int) -> i32;
         fn AImage_getPlaneRowStride(i: *const AImage, plane: c_int, stride: *mut i32) -> i32;
@@ -506,13 +517,25 @@ mod ffi {
 
     // ---- the callbacks: every one is counted, and printed (session and device ones always) -------------------
     extern "C" fn on_image(_: *mut c_void, reader: *mut AImageReader) {
+        read_image(reader, false);
+    }
+    extern "C" fn on_video_image(_: *mut c_void, reader: *mut AImageReader) {
+        read_image(reader, true);
+    }
+    fn read_image(reader: *mut AImageReader, fixed_video: bool) {
         let c = counters();
         let mut image: *mut AImage = null_mut();
         // SAFETY: the reader the NDK called us for; the image is deleted below.
-        let got = unsafe { AImageReader_acquireLatestImage(reader, &mut image) };
+        let got = unsafe {
+            if fixed_video {
+                AImageReader_acquireNextImage(reader, &mut image)
+            } else {
+                AImageReader_acquireLatestImage(reader, &mut image)
+            }
+        };
         if got != 0 || image.is_null() {
             if shown(Counters::bump(&c.bad_images)) || c.bad_images.load(Ordering::Relaxed) <= 3 {
-                cam_log!("ndk: image available, but acquireLatestImage: media status {got}");
+                cam_log!("ndk: image available, but image acquisition failed: media status {got}");
             }
             return;
         }
@@ -531,10 +554,11 @@ mod ffi {
                 && AImage_getHeight(image, &mut height) == 0
         };
         // SAFETY: as above.
-        unsafe {
-            AImage_getTimestamp(image, &mut time);
+        let valid_stamp = unsafe {
+            let status = AImage_getTimestamp(image, &mut time);
             AImage_getFormat(image, &mut format);
-        }
+            status == 0 && time > 0
+        };
         let n = Counters::bump(&c.images);
         if shown(n) {
             cam_log!(
@@ -546,7 +570,7 @@ mod ffi {
         let (ys, cs, step_u) = (y_stride.max(0) as usize, c_stride.max(0) as usize, step.max(0) as usize);
         let (luma, chroma) = Yuv::spans(ys, cs, step_u, w, h);
         let fits = luma <= ylen.max(0) as usize && chroma <= cblen.max(0) as usize && chroma <= crlen.max(0) as usize;
-        if ok && fits {
+        if ok && fits && (!fixed_video || valid_stamp) {
             // SAFETY: the planes are the image's, at least as long as the geometry needs (checked), alive until
             // AImage_delete below.
             let picture = unsafe { Yuv::from_raw(y, cb, cr, ys, cs, step_u, w, h) };
@@ -690,6 +714,7 @@ mod ffi {
         controls: ControlState,
         caps: ControlCaps,
         fps_range: [i32; 2],
+        fixed_video: bool,
     }
 
     // SAFETY: the NDK's camera objects may be used from any thread; the back end is used by one thread at a time
@@ -712,6 +737,7 @@ mod ffi {
                 controls: ControlState::default(),
                 caps: ControlCaps::empty(),
                 fps_range: [15, 30],
+                fixed_video: false,
             }
         }
     }
@@ -959,7 +985,10 @@ mod ffi {
                     step,
                     AImageReader_newWithUsage(width, height, AIMAGE_FORMAT_YUV_420_888, usage, 4, &mut self.reader),
                 )?;
-                let listener = ImageListener { context: null_mut(), on_image_available: on_image };
+                let listener = ImageListener {
+                    context: null_mut(),
+                    on_image_available: if self.fixed_video { on_video_image } else { on_image },
+                };
                 media("AImageReader_setImageListener", AImageReader_setImageListener(self.reader, &listener))?;
                 let mut window = null_mut();
                 media("AImageReader_getWindow", AImageReader_getWindow(self.reader, &mut window))?;
@@ -977,8 +1006,9 @@ mod ffi {
                 check(step, status)?;
                 check(step, ACaptureSessionOutputContainer_add(self.outputs, self.output))?;
                 // The repeating request: the preview template, its one target the reader's window.
-                let step = "createCaptureRequest(TEMPLATE_PREVIEW)";
-                check(step, ACameraDevice_createCaptureRequest(self.device, TEMPLATE_PREVIEW, &mut self.request))?;
+                let step = "createCaptureRequest";
+                let template = stream_template(self.fixed_video);
+                check(step, ACameraDevice_createCaptureRequest(self.device, template, &mut self.request))?;
                 check("request target", ACameraOutputTarget_create(window, &mut self.target))?;
                 check("request target", ACaptureRequest_addTarget(self.request, self.target))?;
                 let status = ACaptureRequest_setEntry_i32(
@@ -988,6 +1018,9 @@ mod ffi {
                     range.as_ptr(),
                 );
                 if status != ACAMERA_OK {
+                    if self.fixed_video {
+                        return Err(Failed("fixed AE target FPS range", status, 0));
+                    }
                     cam_log!(
                         "ndk: the request did not take the frame rate {}-{}: status {status} {} (the template's rate is used)",
                         range[0],
@@ -1027,7 +1060,7 @@ mod ffi {
                 )?;
                 if verbose() != 0 {
                     cam_log!(
-                        "ndk: repeating request set: sequence {sequence}, preview template, {}-{} fps",
+                        "ndk: repeating request set: sequence {sequence}, template {template}, {}-{} fps",
                         range[0],
                         range[1]
                     );
@@ -1130,6 +1163,10 @@ mod ffi {
             Ok(out)
         }
 
+        fn set_fixed_video(&mut self, enabled: bool) {
+            self.fixed_video = enabled;
+        }
+
         fn start(
             &mut self,
             camera: &CamInfo,
@@ -1213,7 +1250,8 @@ mod ffi {
                     || (previous.ae_region.is_some() && self.controls.ae_region.is_none());
                 if (matches!(control, CameraControl::Reset) || clear_region) && !self.target.is_null() {
                     let mut fresh = null_mut();
-                    let created = ACameraDevice_createCaptureRequest(self.device, TEMPLATE_PREVIEW, &mut fresh);
+                    let created =
+                        ACameraDevice_createCaptureRequest(self.device, stream_template(self.fixed_video), &mut fresh);
                     if created != ACAMERA_OK || fresh.is_null() {
                         self.controls = previous;
                         return Err(if created == ACAMERA_OK { libc::EIO } else { error_of(created) });
@@ -1224,12 +1262,17 @@ mod ffi {
                         self.controls = previous;
                         return Err(error_of(added));
                     }
-                    let _ = ACaptureRequest_setEntry_i32(
+                    let rate_status = ACaptureRequest_setEntry_i32(
                         fresh,
                         crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE,
                         2,
                         self.fps_range.as_ptr(),
                     );
+                    if self.fixed_video && rate_status != ACAMERA_OK {
+                        ACaptureRequest_free(fresh);
+                        self.controls = previous;
+                        return Err(error_of(rate_status));
+                    }
                     ACaptureRequest_free(self.request);
                     self.request = fresh;
                 }
@@ -1280,6 +1323,8 @@ mod tests {
 
     #[test]
     fn names_and_errnos() {
+        assert_eq!(stream_template(false), TEMPLATE_PREVIEW);
+        assert_eq!(stream_template(true), TEMPLATE_RECORD);
         assert_eq!(status_name(ACAMERA_ERROR_PERMISSION_DENIED), "ERROR_PERMISSION_DENIED");
         assert_eq!(status_name(-1), "?");
         assert_eq!(error_of(ACAMERA_ERROR_MAX_CAMERA_IN_USE), libc::EBUSY);

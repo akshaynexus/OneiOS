@@ -40,6 +40,9 @@ struct State {
     still_width: u32,
     still_height: u32,
     cameras: Vec<OcCamera>,
+    fixed_video_map: Option<u64>,
+    fixed_video: bool,
+    fixed_overruns: u64,
     torch_steps: u32,
     torch_seq: u64,
     torch_reply: Option<i32>,
@@ -130,6 +133,7 @@ impl Shared {
                     let list = &packet[std::mem::size_of::<Msg>()..];
                     let mut state = self.lock();
                     state.cameras = (0..count).map(|i| OcCamera::read_from(&list[i * 32..i * 32 + 32])).collect();
+                    state.fixed_video_map = (message.c == crate::proto::FIXED_VIDEO_MAP_V1).then_some(message.seq);
                     state.listed = true;
                     state.torch_steps = message.b;
                     self.changed.notify_all();
@@ -143,6 +147,15 @@ impl Shared {
                         let mut st = self.lock();
                         st.running = is_running;
                         if is_running {
+                            if st.fixed_video && st.fixed_video_map.is_some() {
+                                if let Some(head) = st.ring.as_ref().map(RingReader::newest) {
+                                    // Reconstruct low 32 bits relative to the latest publication, including wrap.
+                                    let age = (head as u32).wrapping_sub((message.seq >> 32) as u32);
+                                    if let Some(floor) = head.checked_sub(u64::from(age)) {
+                                        st.last = st.last.max(floor);
+                                    }
+                                }
+                            }
                             (st.width, st.height, st.fps) = (message.b, message.c, message.d);
                             (st.still_width, st.still_height) = still.unwrap_or((0, 0));
                         } else {
@@ -233,6 +246,9 @@ impl Camera {
             still_width: 0,
             still_height: 0,
             cameras: Vec::new(),
+            fixed_video_map: None,
+            fixed_video: false,
+            fixed_overruns: 0,
             torch_steps: 0,
             torch_seq: 0,
             torch_reply: None,
@@ -308,6 +324,13 @@ impl Camera {
         state.cameras.iter().take(max).copied().collect()
     }
 
+    /// Preflight a standard mode before disrupting a working lens. None means unknown (old helper,
+    /// no list yet, or not a standard tuple), not a successful probe or an encoded cadence claim.
+    pub fn supports_fixed_mode(&self, role: u32, width: u32, height: u32, fps: u32) -> Option<bool> {
+        let bit = crate::proto::fixed_video_mode_bit(role, width, height, fps)?;
+        self.shared.lock().fixed_video_map.map(|map| map & bit != 0)
+    }
+
     /// Asks the helper to open a camera (`br_camera_start`). It does not wait: the result is an [`Event::State`].
     pub fn start(&self, role: u32, width: u32, height: u32, fps: u32) -> Result<(), i32> {
         self.start_with_still(role, width, height, fps, None)
@@ -350,8 +373,33 @@ impl Camera {
         raw: bool,
         require_fixed_fps: bool,
     ) -> Result<(), i32> {
+        self.start_capture(role, width, height, fps, still, raw, require_fixed_fps, false)
+    }
+
+    /// An older helper may understand fixed AE without supporting the strict Video contract.
+    pub fn start_fixed_video(&self, role: u32, width: u32, height: u32, fps: u32) -> Result<(), i32> {
+        if self.supports_fixed_mode(role, width, height, fps) != Some(true) {
+            return Err(libc::ENOTSUP);
+        }
+        self.start_capture(role, width, height, fps, None, false, true, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_capture(
+        &self,
+        role: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        still: Option<(u32, u32)>,
+        raw: bool,
+        require_fixed_fps: bool,
+        exact_video: bool,
+    ) -> Result<(), i32> {
         let gone = {
             let mut state = self.shared.lock();
+            state.fixed_video = exact_video;
+            state.fixed_overruns = 0;
             // What is in the ring now is from before this start.
             if let Some((newest, newest_still)) = state.ring.as_ref().map(|r| (r.newest(), r.newest_still())) {
                 state.last = newest;
@@ -366,7 +414,8 @@ impl Camera {
         self.shared.send_capture_change(&Msg {
             status: still_packed,
             seq: (u64::from(raw && still.is_some()) * msg::START_FLAG_RAW_STILL)
-                | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 },
+                | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 }
+                | if exact_video { msg::START_FLAG_EXACT_VIDEO } else { 0 },
             a: role,
             b: width,
             c: height,
@@ -459,11 +508,32 @@ impl Camera {
         }
     }
 
-    /// Copies the newest unread frame whose role matches `role`, discarding stale frames from another camera.
+    /// True when a fixed recording can try another read without waiting for a fresh camera notification.
+    /// Stops busy rearming once the existing ring backlog has drained.
+    pub fn has_pending_video(&self) -> bool {
+        let st = self.shared.lock();
+        st.running && st.fixed_video && st.ring.as_ref().is_some_and(|r| r.newest() > st.last)
+    }
+
+    /// Published helper-ring samples lost before the reader consumed them in the current fixed start.
+    /// Does not count sensor, HAL, guest, or encoder losses.
+    pub fn fixed_video_overruns(&self) -> u64 {
+        self.shared.lock().fixed_overruns
+    }
+
+    /// Preview reads latest; fixed video consumes the oldest retained matching sample without allocating a queue.
     pub fn frame_for_role(&self, role: u32, frame: &mut OcFrame, dst: &mut [u8]) -> Result<(), ReadError> {
         let mut state = self.shared.lock();
         let state = &mut *state;
         match &state.ring {
+            Some(ring) if state.fixed_video => {
+                let before = state.last;
+                let result = ring.read_next_for_role(&mut state.last, Some(role), frame, dst);
+                if state.last > before {
+                    state.fixed_overruns += state.last - before - 1;
+                }
+                result
+            }
             Some(ring) => ring.read_for_role(&mut state.last, Some(role), frame, dst),
             None => Err(ReadError::Again),
         }
@@ -501,5 +571,94 @@ impl Camera {
 impl Drop for Camera {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod capture_intent_tests {
+    use super::*;
+    use crate::pod::Pod;
+    use crate::proto::{fixed_video_mode_bit, FIXED_VIDEO_MAP_V1, OC_ROLE_WIDE};
+
+    #[test]
+    fn profiled_video_sends_exact_supported_rate_and_never_falls_back_to_30() {
+        let (client, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        // Start is sent synchronously. Never let a missing request hang this test.
+        xh_core::fd::set_nonblocking(peer.as_fd(), true).unwrap();
+        let camera = Camera::from_socket(client, 0).unwrap();
+        let optic = OcCamera { role: OC_ROLE_WIDE, ..OcCamera::default() };
+        // Model a normal-session camera with 1080p24/30/60 and 4K30, but not normal 120.
+        let modes = [(1920, 1080, 24), (1920, 1080, 30), (1920, 1080, 60), (3840, 2160, 30)];
+        let mask =
+            modes.iter().fold(0, |bits, &(w, h, fps)| bits | fixed_video_mode_bit(optic.role, w, h, fps).unwrap());
+        msg::send(
+            peer.as_fd(),
+            &Msg { a: 1, c: FIXED_VIDEO_MAP_V1, seq: mask, ..Msg::new(Kind::Cameras) },
+            optic.as_bytes(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(camera.list(1, Duration::from_secs(2)), vec![optic]);
+
+        for (w, h, fps) in modes {
+            camera.start_fixed_video(optic.role, w, h, fps).unwrap();
+            let mut start = Msg::default();
+            let (len, _) = msg::recv(peer.as_fd(), start.as_bytes_mut()).unwrap();
+            assert_eq!(len, std::mem::size_of::<Msg>());
+            assert_eq!(Kind::from_wire(start.kind), Some(Kind::Start));
+            assert_eq!((start.a, start.b, start.c, start.d), (optic.role, w, h, fps));
+            assert_eq!(start.seq, msg::START_FLAG_FIXED_FPS | msg::START_FLAG_EXACT_VIDEO);
+        }
+        // 60 at 1080p must not leak into 4K, nor may 120 silently start any lower rate.
+        for (w, h, fps) in [(1920, 1080, 120), (3840, 2160, 60)] {
+            assert_eq!(camera.start_fixed_video(optic.role, w, h, fps), Err(libc::ENOTSUP));
+            let mut packet = Msg::default();
+            assert_eq!(
+                msg::recv(peer.as_fd(), packet.as_bytes_mut()).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn old_helper_keeps_fixed_ae_photo_and_cannot_accept_a_profiled_video() {
+        for supports_v2 in [false, true] {
+            let (client, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+            let camera = Camera::from_socket(client, 0).unwrap();
+            let optic = OcCamera { role: OC_ROLE_WIDE, ..OcCamera::default() };
+            let bit = fixed_video_mode_bit(OC_ROLE_WIDE, 1920, 1080, 30).unwrap();
+            msg::send(
+                peer.as_fd(),
+                &Msg {
+                    a: 1,
+                    c: if supports_v2 { FIXED_VIDEO_MAP_V1 } else { 0 },
+                    seq: if supports_v2 { bit } else { 0 },
+                    ..Msg::new(Kind::Cameras)
+                },
+                optic.as_bytes(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(camera.list(1, Duration::from_secs(2)), vec![optic]);
+            if !supports_v2 {
+                assert_eq!(camera.start_fixed_video(OC_ROLE_WIDE, 1920, 1080, 30), Err(libc::ENOTSUP));
+            }
+            camera.start_with_raw_still_and_fps(OC_ROLE_WIDE, 1440, 1080, 30, Some((4000, 3000)), false, true).unwrap();
+            let mut start = Msg::default();
+            msg::recv(peer.as_fd(), start.as_bytes_mut()).unwrap();
+            assert_eq!(Kind::from_wire(start.kind), Some(Kind::Start));
+            assert_eq!(start.seq, msg::START_FLAG_FIXED_FPS);
+            assert_eq!(msg::unpack_dims(start.status), Some((4000, 3000)));
+            assert!(!camera.shared.lock().fixed_video);
+            if supports_v2 {
+                camera.start_fixed_video(OC_ROLE_WIDE, 1920, 1080, 30).unwrap();
+                msg::recv(peer.as_fd(), start.as_bytes_mut()).unwrap();
+                assert_eq!(start.seq, msg::START_FLAG_FIXED_FPS | msg::START_FLAG_EXACT_VIDEO);
+                assert_eq!(msg::unpack_dims(start.status), None);
+                assert!(camera.shared.lock().fixed_video);
+            }
+            drop(peer);
+            camera.close();
+        }
     }
 }

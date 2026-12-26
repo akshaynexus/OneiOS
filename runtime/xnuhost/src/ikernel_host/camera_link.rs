@@ -49,6 +49,20 @@ pub const CMD_STILL: u8 = 1;
 // receive the tag 2 record before a preview whose sensor state changed.
 const CMD_FEEDBACK: u8 = 2;
 const CMD_RAW_STILL: u8 = 3;
+/// For an exact physical role, OP_ZOOM is relative to that lens (1000 = uncropped native).
+/// Older peers ignore this low, single-byte feature and continue using legacy focal compensation.
+const CMD_NATIVE_LENS_ZOOM: u8 = 4;
+/// End the profiled startup tuple. Normal guest writes the whole 4…6 block at once.
+const CMD_OPTIONS_READY: u8 = 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeStart {
+    role: Option<u32>,
+    size: Option<(u32, u32)>,
+    fps: Option<u32>,
+    raw: bool,
+    feedback: bool,
+}
 const START_OPTIONS_WINDOW: Duration = Duration::from_millis(40);
 pub const OP_SELECT_ROLE: u8 = 0x10;
 pub const OP_AF_MODE: u8 = 0x14;
@@ -92,6 +106,7 @@ pub enum GuestCommand {
     Still,
     Feedback,
     RawStill,
+    NativeStart(NativeStart),
     RawRendered(u8),
     /// Multi-lens role selection (`OC_ROLE_*`).
     SelectRole(u32),
@@ -112,6 +127,7 @@ pub struct ControlStreamParser {
     opcode: Option<u8>,
     expected_len: Option<usize>,
     buf: Vec<u8>,
+    native_start: Option<NativeStart>,
 }
 
 impl ControlStreamParser {
@@ -131,7 +147,55 @@ impl ControlStreamParser {
                 return false;
             }
         }
-        self.read_batch(fd, out)
+        self.read_complete_batch(fd, stop, out)
+    }
+
+    /// Never commit a prefix of a profiled start (e.g. UHD60 before the later tele selector).
+    /// A guest can split the small packet across writes, but cannot hold the old camera indefinitely.
+    fn read_complete_batch(&mut self, fd: RawFd, stop: RawFd, out: &mut Vec<GuestCommand>) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            if !self.read_batch(fd, out) {
+                return false;
+            }
+            if self.native_start.is_none() {
+                return true;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() || out.len() >= 64 {
+                return false;
+            }
+            let mut fds = [
+                libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 },
+            ];
+            // SAFETY: only the two live descriptors in this stack array are polled.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, rem.as_millis().max(1) as i32) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if rc <= 0 || fds[1].revents != 0 || fds[0].revents & libc::POLLIN == 0 {
+                return false;
+            }
+        }
+    }
+
+    fn emit(&mut self, cmd: GuestCommand, out: &mut Vec<GuestCommand>) -> Result<(), ()> {
+        if let Some(start) = self.native_start.as_mut() {
+            match cmd {
+                GuestCommand::SelectRole(role) if start.role.is_none() => start.role = Some(role),
+                GuestCommand::SetSize(w, h) if start.size.is_none() => start.size = Some((w, h)),
+                GuestCommand::SetFps(fps) if start.fps.is_none() => start.fps = Some(fps),
+                GuestCommand::Feedback => start.feedback = true,
+                GuestCommand::RawStill => start.raw = true,
+                _ => return Err(()),
+            }
+        } else if matches!(cmd, GuestCommand::SetFps(120)) {
+            return Err(());
+        } else {
+            out.push(cmd);
+        }
+        Ok(())
     }
 
     // Each byte can finish at most one command. Leave excess bytes in the
@@ -163,11 +227,22 @@ impl ControlStreamParser {
             match (self.opcode, self.expected_len) {
                 (None, _) => {
                     if b == CMD_STILL {
-                        out.push(GuestCommand::Still);
+                        self.emit(GuestCommand::Still, out)?;
                     } else if b == CMD_FEEDBACK {
-                        out.push(GuestCommand::Feedback);
+                        self.emit(GuestCommand::Feedback, out)?;
                     } else if b == CMD_RAW_STILL {
-                        out.push(GuestCommand::RawStill);
+                        self.emit(GuestCommand::RawStill, out)?;
+                    } else if b == CMD_NATIVE_LENS_ZOOM {
+                        if self.native_start.replace(NativeStart::default()).is_some() {
+                            return Err(());
+                        }
+                    } else if b == CMD_OPTIONS_READY {
+                        if let Some(start) = self.native_start.take() {
+                            if start.fps.is_some() && start.size.is_none() {
+                                return Err(());
+                            }
+                            out.push(GuestCommand::NativeStart(start));
+                        }
                     } else if b >= 0x10 {
                         self.opcode = Some(b);
                         self.expected_len = None;
@@ -179,7 +254,7 @@ impl ControlStreamParser {
                     if len > MAX_CTRL_PAYLOAD {
                         return Err(());
                     } else if len == 0 {
-                        out.push(decode_extended_command(op, &[]).ok_or(())?);
+                        self.emit(decode_extended_command(op, &[]).ok_or(())?, out)?;
                         self.opcode = None;
                     } else {
                         self.expected_len = Some(len);
@@ -188,7 +263,7 @@ impl ControlStreamParser {
                 (Some(op), Some(len)) => {
                     self.buf.push(b);
                     if self.buf.len() >= len {
-                        out.push(decode_extended_command(op, &self.buf[..len]).ok_or(())?);
+                        self.emit(decode_extended_command(op, &self.buf[..len]).ok_or(())?, out)?;
                         self.opcode = None;
                         self.expected_len = None;
                         self.buf.clear();
@@ -277,7 +352,7 @@ fn decode_extended_command(opcode: u8, payload: &[u8]) -> Option<GuestCommand> {
         }
         OP_SET_FPS if payload.len() == 4 => {
             let fps = read_u32_le(payload, 0);
-            matches!(fps, 24 | 30 | 60).then_some(GuestCommand::SetFps(fps))
+            matches!(fps, 24 | 30 | 60 | 120).then_some(GuestCommand::SetFps(fps))
         }
         _ => None,
     }
@@ -474,6 +549,11 @@ impl StreamTx {
     }
 
     fn send_frame(&mut self, fd: RawFd, frame: &OcFrame, tag: u8, ts_ns: u64, target: (u32, u32)) -> Result<(), ()> {
+        // Unknown packed/10-bit formats are not NV12. Reject before touching the socket
+        // prefix (including its optics feedback) or publishing mislabeled image data.
+        if !matches!(frame.format, onecamera::proto::OC_FMT_NV12 | OC_FMT_RAW16) {
+            return Err(());
+        }
         let rotation = sensor_to_guest_rotation(frame.orientation);
         if frame.format == OC_FMT_RAW16 {
             // Do not rotate or resize Bayer data: that would change its CFA pattern.
@@ -623,6 +703,101 @@ pub fn select_camera_for_role(primary_role: u32, cameras: &[OcCamera]) -> Option
     Some((c.role, w, h, c.orientation))
 }
 
+/// Legacy unprofiled Photo may emulate a missing rear field of view with a crop.
+/// Profiled Photo and fixed video are contracts for a specific physical route: neither the same-facing default nor a larger
+/// lens's maximum dimensions are evidence that this role can supply the requested video.
+fn select_stream_camera(requested: u32, cameras: &[OcCamera], exact_role: bool) -> Option<(u32, u32, u32, u32)> {
+    select_camera_for_role(requested, cameras).filter(|(actual, ..)| !exact_role || requested == *actual)
+}
+
+/// V1 SET_FPS is a fixed-AE hint, including for Photo (whose 4:3 geometry and
+/// full still output must survive). Only an atomic profiled Video start can
+/// opt into the single video surface, exact output contract and FIFO delivery.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+enum RateRequest {
+    #[default]
+    Auto,
+    Legacy(u32),
+    Video(u32),
+}
+impl RateRequest {
+    fn profiled(fps: Option<u32>) -> Self {
+        fps.map_or(Self::Auto, Self::Video)
+    }
+    fn fps(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Legacy(n) | Self::Video(n) => Some(n),
+        }
+    }
+    fn video(self) -> Option<u32> {
+        match self {
+            Self::Video(n) => Some(n),
+            _ => None,
+        }
+    }
+    fn native_geometry(self, role: u32) -> bool {
+        self.video().is_some() || (matches!(self, Self::Legacy(_)) && role == OC_ROLE_WIDE)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        self,
+        camera: &Camera,
+        role: u32,
+        w: u32,
+        h: u32,
+        fps: u32,
+        still: Option<(u32, u32)>,
+        raw: bool,
+    ) -> Result<(), i32> {
+        match self {
+            Self::Video(n) => camera.start_fixed_video(role, w, h, n),
+            _ => camera.start_with_raw_still_and_fps(role, w, h, fps, still, raw, matches!(self, Self::Legacy(_))),
+        }
+    }
+}
+
+/// Preview-only video sessions do not reserve a simultaneous 12 MP Photo buffer.
+/// A guest requesting a still during recording can take the ordinary video-frame fallback.
+fn stream_still_request(
+    is_s26: bool,
+    role: u32,
+    cameras: &[OcCamera],
+    requested_fps: Option<u32>,
+) -> Option<(u32, u32)> {
+    if requested_fps.is_some() {
+        None
+    } else {
+        camera_still_request(is_s26, role, cameras)
+    }
+}
+
+/// The old peer did not publish a capability bitmap. It can still run legacy
+/// Photo streams; without a bitmap we cannot preflight a fixed video contract.
+fn can_start_video(
+    session: &HelperSession,
+    requested_role: u32,
+    actual_role: u32,
+    size: (u32, u32),
+    fps: Option<u32>,
+) -> bool {
+    fps.is_none_or(|fps| {
+        actual_role == requested_role
+            && session.camera.supports_fixed_mode(actual_role, size.0, size.1, fps) == Some(true)
+    })
+}
+
+/// The helper's frame.fps is the configured sensor rate, not measured throughput. Do not let a
+/// stale frame, a HAL fallback or the photo resizer produce seemingly native fixed-video pixels.
+fn fixed_frame_matches(frame: &OcFrame, role: u32, size: (u32, u32), fps: u32, wire_dims: Option<(u32, u32)>) -> bool {
+    frame.role == role
+        && frame.format == onecamera::proto::OC_FMT_NV12
+        && (frame.width, frame.height, frame.fps) == (size.0, size.1, fps)
+        && wire_dims.is_none_or(|wire| {
+            rotated_dimensions(frame.width, frame.height, sensor_to_guest_rotation(frame.orientation)) == wire
+        })
+}
+
 // The V54 provider sends a lens-relative ratio after OP_SELECT_ROLE. On phones with
 // fewer lenses a role change can therefore need a new crop without a HAL restart.
 fn nominal_zoom_tenths(role: u32) -> i32 {
@@ -652,6 +827,14 @@ fn zoom_scale(requested: u32, actual: u32, cameras: &[OcCamera]) -> f32 {
         _ => nominal_zoom_tenths(actual) as f32 / 10.0,
     };
     (nominal_zoom_tenths(requested) as f32 / 10.0) / base
+}
+
+fn stream_zoom_scale(native_zoom: bool, requested: u32, actual: u32, cameras: &[OcCamera]) -> f32 {
+    if native_zoom && requested == actual {
+        1.0
+    } else {
+        zoom_scale(requested, actual, cameras)
+    }
 }
 
 fn routed_control(ctrl: CameraControl, ratio: f32) -> CameraControl {
@@ -742,7 +925,7 @@ fn replay_controls_for_role(camera: &Camera, controls: &ControlState, rotation_c
 /// An unobserved burst of lens selections needs only its last valid lens and
 /// the zoom commands that follow it. A shutter or any other control is a
 /// barrier: it must still see the lens selected before it.
-fn coalesce_lens_bursts(commands: &mut Vec<GuestCommand>, cameras: &[OcCamera]) {
+fn coalesce_lens_bursts(commands: &mut Vec<GuestCommand>, can_select: impl Fn(u32) -> bool) {
     let mut start = 0;
     while start < commands.len() {
         let mut end = start;
@@ -750,7 +933,7 @@ fn coalesce_lens_bursts(commands: &mut Vec<GuestCommand>, cameras: &[OcCamera]) 
         let mut last_role = None;
         while end < commands.len() {
             match commands[end] {
-                GuestCommand::SelectRole(role) if select_camera_for_role(role, cameras).is_some() => {
+                GuestCommand::SelectRole(role) if can_select(role) => {
                     first_role.get_or_insert(end);
                     last_role = Some(end);
                 }
@@ -1253,15 +1436,42 @@ impl Incoming {
         }
     }
 
-    fn valid_replacement(&mut self, events: i16) -> bool {
+    fn valid_replacement(&mut self, events: i16, session: &HelperSession) -> bool {
         let Some(peer) = &self.pending else { return false };
         if events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0 {
-            let mut mode = 0u8;
-            // SAFETY: leave the selector queued for read_mode_byte after Stop.
-            let n =
-                unsafe { libc::recv(peer.as_raw_fd(), (&raw mut mode).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
-            if n == 1 && valid_mode(mode) {
-                return true;
+            // A profiled client sends its complete startup options in one small write. When already
+            // queued with the selector, inspect them before tearing down the working connection.
+            // A legacy/bare selector does not encode a mode to preflight; HALs may not support
+            // two simultaneous opens, so stop handoff remains necessary for those clients.
+            let mut bytes = [0u8; 128];
+            // SAFETY: leave both selector and options queued for stream_peer after Stop.
+            let n = unsafe {
+                libc::recv(
+                    peer.as_raw_fd(),
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n > 0 && valid_mode(bytes[0]) {
+                let data = &bytes[..n as usize];
+                if data.get(1) != Some(&CMD_NATIVE_LENS_ZOOM) {
+                    return true;
+                }
+                let mut commands = Vec::new();
+                if ControlStreamParser::default().feed(&data[1..], &mut commands).is_ok() {
+                    if let Some(GuestCommand::NativeStart(opt)) = commands.first() {
+                        let wanted = opt.role.unwrap_or(mode_role(data[0]).unwrap());
+                        if select_stream_camera(wanted, &session.cameras, true).is_some_and(|(actual, w, h, _)| {
+                            can_start_video(session, wanted, actual, opt.size.unwrap_or((w, h)), opt.fps)
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+                logi!(
+                    "ikernel: camera: keeping current connection: incoming profiled route is incomplete or unsupported"
+                );
             }
             if n < 0
                 && matches!(io::Error::last_os_error().kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock)
@@ -1429,10 +1639,14 @@ fn yuv_still_model(model: &str) -> bool {
     YUV_STILL_MODELS.iter().any(|m| model.starts_with(m))
 }
 
-fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, yuv_default: bool) -> bool {
-    match setting {
-        Some(value) => value != std::ffi::OsStr::new("0"),
-        None => !yuv_default,
+// Only the documented values are overrides. In particular, a shell wrapper
+// exporting an empty variable must not enable raw capture on the S26 Ultra
+// or disable the automatic YUV retry for a different model.
+fn camera_raw_override(setting: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match setting.and_then(std::ffi::OsStr::to_str) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
     }
 }
 
@@ -1449,17 +1663,9 @@ fn note_raw_hang(raw_still: bool, forced: bool, raw_hung: &mut bool) -> bool {
 /// S26 preview and still outputs share the 4:3 aspect ratio on the HAL side. A 16:9 preview makes the
 /// telephoto HAL crop or zero the 4:3 still (3x looks digitally zoomed; 5x turns black). Use 1440x1080
 /// for the HAL preview and let the guest stream crop it to its unchanged 16:9 wire shape.
-fn camera_preview_request(
-    is_s26: bool,
-    raw_still: bool,
-    role: u32,
-    fixed_rate: bool,
-    width: u32,
-    height: u32,
-) -> (u32, u32) {
-    // A fixed-rate rear wide stream is selected by its exact HAL video mode.
-    // Only the photo preview and the other routes need the 4:3 still workaround.
-    if fixed_rate && role == OC_ROLE_WIDE {
+fn camera_preview_request(is_s26: bool, raw_still: bool, fixed_rate: bool, width: u32, height: u32) -> (u32, u32) {
+    // All fixed video formats describe the actual HAL stream. Only Photo needs the 4:3 workaround.
+    if fixed_rate {
         return (width, height);
     }
     if is_s26 && !raw_still && width == 1920 && height == 1080 {
@@ -1557,27 +1763,29 @@ fn restart_preview_for_options(
     is_s26: bool,
     raw_still: bool,
     (req_w, req_h): (u32, u32),
-    requested_fps: Option<u32>,
+    requested_fps: RateRequest,
     cameras: &[OcCamera],
     expected_start_seq: &mut u64,
     start_deadline: &mut Instant,
     start_ack_ms: i32,
 ) -> Result<(u32, u32, u32), i32> {
-    let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, requested_fps.is_some(), req_w, req_h);
-    let preview_fps = requested_fps.unwrap_or_else(|| camera_preview_fps(is_s26, raw_still, role));
-    let still = camera_still_request(is_s26 && !raw_still, role, cameras);
+    let (preview_w, preview_h) =
+        camera_preview_request(is_s26, raw_still, requested_fps.native_geometry(role), req_w, req_h);
+    let preview_fps = requested_fps.fps().unwrap_or_else(|| camera_preview_fps(is_s26, raw_still, role));
+    let still = stream_still_request(is_s26 && !raw_still, role, cameras, requested_fps.video());
     *expected_start_seq += 1;
     *start_deadline = Instant::now() + Duration::from_millis(start_ack_ms.max(1) as u64);
-    camera.start_with_raw_still_and_fps(
-        role,
-        preview_w,
-        preview_h,
-        preview_fps,
-        still,
-        raw_still,
-        requested_fps.is_some(),
-    )?;
+    requested_fps.start(camera, role, preview_w, preview_h, preview_fps, still, raw_still)?;
     Ok((preview_w, preview_h, preview_fps))
+}
+
+/// A working physical video route, saved until the first verified frame on its replacement.
+struct PreviousVideoRoute {
+    requested_role: u32,
+    role: u32,
+    rotation: u32,
+    zoom_factor: f32,
+    controls: ControlState,
 }
 
 struct PendingStreamStart<'a> {
@@ -1597,7 +1805,7 @@ fn restart_before_header(
     is_s26: bool,
     raw_still: bool,
     requested_size: (u32, u32),
-    requested_fps: Option<u32>,
+    requested_fps: RateRequest,
     cameras: &[OcCamera],
     active_controls: &ControlState,
     rotation: u32,
@@ -1704,10 +1912,10 @@ fn stream_peer(
     // physical model once and cache it; other devices keep RAW by default.
     static HOST_MODEL: LazyLock<Option<String>> =
         LazyLock::new(|| onebridges::hw::host_read("", "").ok().map(|facts| facts.model));
-    let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
+    let raw_override = camera_raw_override(std::env::var_os("ONEIOS_CAMERA_RAW").as_deref());
     let model = HOST_MODEL.as_deref();
     let yuv_default = model.is_some_and(yuv_still_model);
-    let mut raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default || incoming.raw_hung);
+    let mut raw_allowed = raw_override.unwrap_or(!(yuv_default || incoming.raw_hung));
     let is_s26 = model.is_some_and(|model| model.starts_with("SM-S948"));
 
     let Some(mut session) = camera_session(helper, source) else { return };
@@ -1719,41 +1927,58 @@ fn stream_peer(
         return;
     }
     let Some(mut requested_role) = mode_role(mode) else { return };
-    let mut selected = select_camera(mode, &session.cameras);
     let mut requested_size: Option<(u32, u32)> = None;
-    let mut requested_fps: Option<u32> = None;
+    let mut requested_fps = RateRequest::Auto;
     let mut initial_controls = Vec::new();
     let mut requested_torch: Option<u32> = None;
     let mut initial_stills = 0u32;
     let mut feedback = false;
+    let mut native_zoom = false;
     let mut raw_still = false;
     for cmd in initial_cmds {
         match cmd {
             GuestCommand::SelectRole(r) => {
-                if let Some(sel) = select_camera_for_role(r, &session.cameras) {
-                    if requested_role != r {
-                        initial_controls.retain(|c| !matches!(c, CameraControl::ZoomRatio(_)));
-                    }
-                    requested_role = r;
-                    selected = Some(sel);
+                if requested_role != r {
+                    initial_controls.retain(|c| !matches!(c, CameraControl::ZoomRatio(_)));
                 }
+                requested_role = r;
             }
             GuestCommand::SetSize(w, h) => requested_size = Some((w, h)),
-            GuestCommand::SetFps(fps) => requested_fps = Some(fps),
+            GuestCommand::SetFps(fps) => requested_fps = RateRequest::Legacy(fps),
             GuestCommand::Control(c) => initial_controls.push(c),
             GuestCommand::Torch(lvl) => requested_torch = Some(lvl),
             GuestCommand::Still => initial_stills = initial_stills.saturating_add(1),
             GuestCommand::Feedback => feedback = true,
+            GuestCommand::NativeStart(opt) => {
+                native_zoom = true;
+                requested_role = opt.role.unwrap_or(mode_role(mode).unwrap());
+                requested_size = opt.size;
+                requested_fps = RateRequest::profiled(opt.fps);
+                raw_still = opt.raw && raw_allowed;
+                feedback |= opt.feedback;
+            }
             GuestCommand::RawStill => raw_still = raw_allowed,
             GuestCommand::RawRendered(_) => {} // No still delivered on this connection yet.
         }
     }
-    let Some((mut role, mut req_w, mut req_h, default_orientation)) = selected else {
+    let Some((mut role, mut req_w, mut req_h, default_orientation)) =
+        select_stream_camera(requested_role, &session.cameras, native_zoom || requested_fps.video().is_some())
+    else {
         return;
     };
     if let Some((sw, sh)) = requested_size {
         // OP_SET_SIZE was validated, bounded and aligned by the parser.
         (req_w, req_h) = (sw, sh);
+    }
+    if !can_start_video(session, requested_role, role, (req_w, req_h), requested_fps.video()) {
+        loge!(
+            "ikernel: camera: role {} does not advertise requested video {}x{}@{:?}",
+            requested_role,
+            req_w,
+            req_h,
+            requested_fps
+        );
+        return;
     }
     if peer_already_closed(peer.as_raw_fd()) {
         return;
@@ -1761,11 +1986,17 @@ fn stream_peer(
 
     let Some(mut notify) = listen_camera(session) else { return };
     let mut active_rotation = sensor_to_guest_rotation(default_orientation);
-    let mut zoom_factor = zoom_scale(requested_role, role, &session.cameras);
+    let mut zoom_factor = stream_zoom_scale(native_zoom, requested_role, role, &session.cameras);
+    // A lens-relative OP_ZOOM after a rejected selector belongs to that rejected
+    // lens, not the currently visible one. Re-arm only on a supported selector.
+    let mut rejected_selector = false;
+    let mut previous_video: Option<PreviousVideoRoute> = None;
+    let mut pending_video_zoom = None;
     let mut active_controls = ControlState::default();
-    let still_req = camera_still_request(is_s26 && !raw_still, role, &session.cameras);
-    let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, requested_fps.is_some(), req_w, req_h);
-    let preview_fps = requested_fps.unwrap_or_else(|| camera_preview_fps(is_s26, raw_still, role));
+    let still_req = stream_still_request(is_s26 && !raw_still, role, &session.cameras, requested_fps.video());
+    let (preview_w, preview_h) =
+        camera_preview_request(is_s26, raw_still, requested_fps.native_geometry(role), req_w, req_h);
+    let preview_fps = requested_fps.fps().unwrap_or_else(|| camera_preview_fps(is_s26, raw_still, role));
     logi!(
         "ikernel: camera: mode {} -> starting role {} {}x{}@{} still={:?} (helper pid {})",
         mode,
@@ -1776,15 +2007,8 @@ fn stream_peer(
         still_req,
         session.camera.pid()
     );
-    if let Err(e) = session.camera.start_with_raw_still_and_fps(
-        role,
-        preview_w,
-        preview_h,
-        preview_fps,
-        still_req,
-        raw_still,
-        requested_fps.is_some(),
-    ) {
+    if let Err(e) = requested_fps.start(&session.camera, role, preview_w, preview_h, preview_fps, still_req, raw_still)
+    {
         loge!("ikernel: camera: start role {} failed (errno {}); recycling helper", role, e);
         close_helper(helper, source);
         return;
@@ -1832,6 +2056,9 @@ fn stream_peer(
     let mut expected_start_seq = 1u64;
     let mut deferred_stills = initial_stills;
     let mut fallback_still_pending = 0u32;
+    // Uses the same sensor frame already in tx.raw after its video packet drains.
+    // No extra pixel buffer. Shutter during recording must not consume a movie sample.
+    let mut video_snapshot: Option<OcFrame> = None;
     let mut next_still_tag = 1u32;
     let mut pending_still_tags: VecDeque<u32> = VecDeque::new();
     let mut start_deadline = Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
@@ -1868,12 +2095,19 @@ fn stream_peer(
         let now = Instant::now();
         let frame_remaining = first_frame_remaining(header_deadline, now);
         let start_timeout = !stream_started && now >= start_deadline;
+        let waiting_for_frame = !header_sent || previous_video.is_some();
         let frame_timeout = stream_started
-            && !header_sent
+            && waiting_for_frame
             && frame_remaining == Some(Duration::ZERO)
             && (invalid_first_frame || !notify.frame_ready.load(Ordering::Acquire))
             && candidate_frame.is_none();
-        if start_timeout || frame_timeout {
+        if frame_timeout && previous_video.is_some() {
+            // A live lens can ACK without ever producing pixels. Keep the old connection
+            // header and take the same bounded rollback path as a refused mode.
+            header_deadline = None;
+            notify.stream_err.store(libc::EPROTO, Ordering::Release);
+            signal_eventfd(notify.wake_fd.as_raw_fd());
+        } else if start_timeout || frame_timeout {
             if start_timeout {
                 loge!(
                     "ikernel: camera: role {} start timed out after {} ms (helper pid {} wedged); recycling helper",
@@ -1882,10 +2116,14 @@ fn stream_peer(
                     session.camera.pid()
                 );
             } else {
-                loge!("ikernel: camera: role {} acknowledged the start but sent no usable preview frame in {} ms; recycling helper (helper pid {})",
-                    role, FIRST_FRAME_WAIT.as_millis(), session.camera.pid());
+                loge!(
+                    "ikernel: camera: role {} acknowledged the start but sent no usable preview frame in {} ms; recycling helper (helper pid {})",
+                    role,
+                    FIRST_FRAME_WAIT.as_millis(),
+                    session.camera.pid()
+                );
             }
-            let retry = note_raw_hang(started_raw, raw_setting.is_some(), &mut incoming.raw_hung);
+            let retry = note_raw_hang(started_raw, raw_override == Some(true), &mut incoming.raw_hung);
             close_helper(helper, source);
             if !retry || header_sent || stopped.load(Ordering::Acquire) || peer_already_closed(peer.as_raw_fd()) {
                 return;
@@ -1941,7 +2179,7 @@ fn stream_peer(
         }
         let mut poll_timeout_ms = if !stream_started {
             start_deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32
-        } else if header_sent {
+        } else if !waiting_for_frame {
             -1
         } else {
             frame_remaining.map_or(-1, |rem| rem.as_millis().clamp(1, i32::MAX as u128) as i32)
@@ -1989,7 +2227,7 @@ fn stream_peer(
                 break;
             }
             let first_frame_due = stream_started
-                && !header_sent
+                && waiting_for_frame
                 && first_frame_remaining(header_deadline, Instant::now()) == Some(Duration::ZERO);
             if !first_frame_due || (!notify.frame_ready.load(Ordering::Acquire) && candidate_frame.is_none()) {
                 continue;
@@ -1998,7 +2236,7 @@ fn stream_peer(
         if fds[2].revents != 0 || stopped.load(Ordering::Acquire) {
             break;
         }
-        if fds[4].revents != 0 && incoming.valid_replacement(fds[4].revents) {
+        if fds[4].revents != 0 && incoming.valid_replacement(fds[4].revents, session) {
             logi!("ikernel: camera: preempting role {} for incoming stream request", role);
             break;
         }
@@ -2008,13 +2246,108 @@ fn stream_peer(
         if fds[0].revents != 0 {
             let mut peer_closed = (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
             cmds.clear();
-            if fds[0].revents & libc::POLLIN != 0 && !parser.read_batch(peer.as_raw_fd(), &mut cmds) {
+            if fds[0].revents & libc::POLLIN != 0
+                && !parser.read_complete_batch(peer.as_raw_fd(), stop.as_raw_fd(), &mut cmds)
+            {
                 break;
             }
-            coalesce_lens_bursts(&mut cmds, &session.cameras);
+            coalesce_lens_bursts(&mut cmds, |wanted| {
+                select_stream_camera(wanted, &session.cameras, native_zoom || requested_fps.video().is_some())
+                    .is_some_and(|(actual, w, h, orient)| {
+                        let size = if header_sent { (req_w, req_h) } else { requested_size.unwrap_or((w, h)) };
+                        can_start_video(session, wanted, actual, size, requested_fps.video())
+                            && (!header_sent
+                                || requested_fps.video().is_none()
+                                || rotated_dimensions(size.0, size.1, sensor_to_guest_rotation(orient))
+                                    == header_prev_dims)
+                    })
+            });
             for cmd in cmds.drain(..) {
                 match cmd {
                     GuestCommand::Feedback => tx.feedback = true,
+                    GuestCommand::NativeStart(opt) => {
+                        // The options arrived after the legacy initial wait. Apply the entire
+                        // tuple in one start, never test the new fps against the previous lens.
+                        let wanted = opt.role.unwrap_or(mode_role(mode).unwrap());
+                        let Some((actual, w, h, orientation)) = select_stream_camera(wanted, &session.cameras, true)
+                        else {
+                            peer_closed = true;
+                            break;
+                        };
+                        let size = opt.size.unwrap_or((w, h));
+                        if !can_start_video(session, wanted, actual, size, opt.fps)
+                            || (header_sent
+                                && (actual != role
+                                    || size != (req_w, req_h)
+                                    || RateRequest::profiled(opt.fps) != requested_fps))
+                        {
+                            loge!(
+                                "ikernel: camera: cannot satisfy late startup tuple for role {} at {}x{}@{:?}",
+                                wanted,
+                                size.0,
+                                size.1,
+                                opt.fps
+                            );
+                            peer_closed = true;
+                            break;
+                        }
+                        let raw = raw_allowed && opt.raw;
+                        let restart = !header_sent
+                            && (role != actual
+                                || (req_w, req_h) != size
+                                || requested_fps != RateRequest::profiled(opt.fps)
+                                || started_raw != (raw && opt.fps.is_none()));
+                        let factor = stream_zoom_scale(true, wanted, actual, &session.cameras);
+                        if actual != role {
+                            active_controls.zoom_ratio = None;
+                        } else if let Some(previous) = active_controls.zoom_ratio {
+                            active_controls.zoom_ratio = Some(previous / zoom_factor * factor);
+                        }
+                        native_zoom = true;
+                        zoom_factor = factor;
+                        requested_role = wanted;
+                        role = actual;
+                        (req_w, req_h) = size;
+                        requested_size = opt.size;
+                        requested_fps = RateRequest::profiled(opt.fps);
+                        active_rotation = sensor_to_guest_rotation(orientation);
+                        tx.raw_still = raw;
+                        tx.feedback |= opt.feedback;
+                        rejected_selector = false;
+                        if restart {
+                            candidate_frame = None;
+                            invalid_first_frame = false;
+                            started_raw = raw && requested_fps.video().is_none();
+                            if let Err(e) = restart_before_header(
+                                &session.camera,
+                                &notify,
+                                role,
+                                is_s26,
+                                raw,
+                                size,
+                                requested_fps,
+                                &session.cameras,
+                                &active_controls,
+                                active_rotation,
+                                timeouts.start_ack_ms,
+                                PendingStreamStart {
+                                    expected_start_seq: &mut expected_start_seq,
+                                    start_deadline: &mut start_deadline,
+                                    stream_started: &mut stream_started,
+                                    negotiated_still: &mut negotiated_still,
+                                    pending_still_tags: &mut pending_still_tags,
+                                    header_mode: &mut pending_header_mode,
+                                },
+                            ) {
+                                loge!("ikernel: camera: profiled start failed (errno {})", e);
+                                recycle_helper = true;
+                                peer_closed = true;
+                                break;
+                            }
+                        } else if let Some(zoom) = active_controls.zoom_ratio {
+                            let _ = session.camera.set_control(CameraControl::ZoomRatio(zoom));
+                        }
+                    }
                     // A late opt-in applies at the next lens open. Do not interrupt preview.
                     GuestCommand::RawStill => tx.raw_still = raw_allowed,
                     GuestCommand::RawRendered(status) => tx.raw_rendered(status),
@@ -2034,6 +2367,12 @@ fn stream_peer(
                             deferred_stills = deferred_stills.saturating_add(1).min(MAX_PENDING_STILLS as u32);
                         }
                     }
+                    GuestCommand::Control(CameraControl::ZoomRatio(_)) if rejected_selector => continue,
+                    GuestCommand::Control(CameraControl::ZoomRatio(z)) if previous_video.is_some() => {
+                        // Do not apply a new lens's digital crop to the previous one while the
+                        // HAL is deciding whether it can start that physical stream.
+                        pending_video_zoom = Some(z);
+                    }
                     GuestCommand::Control(ctrl) => {
                         let ctrl = routed_control(ctrl, zoom_factor);
                         forward_control(&session.camera, &mut active_controls, ctrl, active_rotation);
@@ -2046,11 +2385,28 @@ fn stream_peer(
                         // A late option can arrive while HAL is opening. Restart before
                         // committing the header so it cannot merely change bookkeeping.
                         if !header_sent && (sw, sh) != (req_w, req_h) {
+                            if !can_start_video(session, requested_role, role, (sw, sh), requested_fps.video()) {
+                                loge!(
+                                    "ikernel: camera: late size {}x{} not supported for role {} @{:?}",
+                                    sw,
+                                    sh,
+                                    role,
+                                    requested_fps
+                                );
+                                peer_closed = true;
+                                break;
+                            }
                             requested_size = Some((sw, sh));
                             (req_w, req_h) = (sw, sh);
                             candidate_frame = None;
                             started_raw = tx.raw_still
-                                && camera_still_request(is_s26 && !tx.raw_still, role, &session.cameras).is_some();
+                                && stream_still_request(
+                                    is_s26 && !tx.raw_still,
+                                    role,
+                                    &session.cameras,
+                                    requested_fps.video(),
+                                )
+                                .is_some();
                             if let Err(e) = restart_before_header(
                                 &session.camera,
                                 &notify,
@@ -2082,11 +2438,22 @@ fn stream_peer(
                     GuestCommand::SetFps(fps) => {
                         // Include whether the request is explicit: even an explicit 30 fps
                         // must replace the legacy variable-range/default selection.
-                        if !header_sent && requested_fps != Some(fps) {
-                            requested_fps = Some(fps);
+                        if !header_sent && requested_fps != RateRequest::Legacy(fps) {
+                            if native_zoom {
+                                // Profiled capture modes are set atomically, never patched piecemeal.
+                                peer_closed = true;
+                                break;
+                            }
+                            requested_fps = RateRequest::Legacy(fps);
                             candidate_frame = None;
                             started_raw = tx.raw_still
-                                && camera_still_request(is_s26 && !tx.raw_still, role, &session.cameras).is_some();
+                                && stream_still_request(
+                                    is_s26 && !tx.raw_still,
+                                    role,
+                                    &session.cameras,
+                                    requested_fps.video(),
+                                )
+                                .is_some();
                             if let Err(e) = restart_before_header(
                                 &session.camera,
                                 &notify,
@@ -2121,32 +2488,73 @@ fn stream_peer(
                     }
                     GuestCommand::SelectRole(wanted_role) => {
                         if wanted_role == requested_role {
+                            rejected_selector = false;
                             continue;
                         }
-                        if let Some((new_role, new_w, new_h, new_orient)) =
-                            select_camera_for_role(wanted_role, &session.cameras)
-                        {
+                        if let Some((new_role, new_w, new_h, new_orient)) = select_stream_camera(
+                            wanted_role,
+                            &session.cameras,
+                            native_zoom || requested_fps.video().is_some(),
+                        ) {
+                            let target =
+                                if header_sent { (req_w, req_h) } else { requested_size.unwrap_or((new_w, new_h)) };
+                            if !can_start_video(session, wanted_role, new_role, target, requested_fps.video())
+                                || (requested_fps.video().is_some()
+                                    && header_sent
+                                    && rotated_dimensions(target.0, target.1, sensor_to_guest_rotation(new_orient))
+                                        != header_prev_dims)
+                            {
+                                logi!(
+                                    "ikernel: camera: keeping role {}: role {} cannot supply current video mode",
+                                    role,
+                                    wanted_role
+                                );
+                                rejected_selector = true;
+                                tx.last_feedback = None; // repeat actual lens feedback after an unsupported selector
+                                continue;
+                            }
+                            rejected_selector = false;
+                            if requested_fps.video().is_some()
+                                && new_role != role
+                                && header_sent
+                                && stream_started
+                                && previous_video.is_none()
+                            {
+                                previous_video = Some(PreviousVideoRoute {
+                                    requested_role,
+                                    role,
+                                    rotation: active_rotation,
+                                    zoom_factor,
+                                    controls: active_controls,
+                                });
+                            }
+                            if wanted_role != requested_role {
+                                pending_video_zoom = None;
+                            }
                             requested_role = wanted_role;
                             let same_lens = new_role == role;
                             if new_role != role {
                                 let new_rot = sensor_to_guest_rotation(new_orient);
-                                let (target_w, target_h) =
-                                    if header_sent { (req_w, req_h) } else { requested_size.unwrap_or((new_w, new_h)) };
+                                let (target_w, target_h) = target;
                                 // The wire header stays fixed for this connection. The sensor selection does
                                 // not. Capping a 4080x3060 lens at the previous lens's 4000x3000 can make
                                 // Camera3 choose a preview-sized source, then enlarge it to the wire dimensions.
-                                let target_still =
-                                    camera_still_request(is_s26 && !tx.raw_still, new_role, &session.cameras);
+                                let target_still = stream_still_request(
+                                    is_s26 && !tx.raw_still,
+                                    new_role,
+                                    &session.cameras,
+                                    requested_fps.video(),
+                                );
                                 let (preview_w, preview_h) = camera_preview_request(
                                     is_s26,
                                     tx.raw_still,
-                                    new_role,
-                                    requested_fps.is_some(),
+                                    requested_fps.native_geometry(new_role),
                                     target_w,
                                     target_h,
                                 );
-                                let preview_fps =
-                                    requested_fps.unwrap_or_else(|| camera_preview_fps(is_s26, tx.raw_still, new_role));
+                                let preview_fps = requested_fps
+                                    .fps()
+                                    .unwrap_or_else(|| camera_preview_fps(is_s26, tx.raw_still, new_role));
                                 logi!(
                                     "ikernel: camera: switching active role {} -> {} ({}x{}@{} still={:?})",
                                     role,
@@ -2179,14 +2587,14 @@ fn stream_peer(
                                 start_deadline =
                                     Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
                                 started_raw = tx.raw_still && target_still.is_some();
-                                if let Err(e) = session.camera.start_with_raw_still_and_fps(
+                                if let Err(e) = requested_fps.start(
+                                    &session.camera,
                                     role,
                                     preview_w,
                                     preview_h,
                                     preview_fps,
                                     target_still,
                                     tx.raw_still,
-                                    requested_fps.is_some(),
                                 ) {
                                     loge!(
                                         "ikernel: camera: switch to role {} failed (errno {}); recycling helper",
@@ -2200,11 +2608,15 @@ fn stream_peer(
                                 // Start stops the old lens and resets its controls before opening the new one.
                                 replay_controls_for_role(&session.camera, &active_controls, active_rotation);
                             }
-                            zoom_factor = zoom_scale(requested_role, role, &session.cameras);
+                            zoom_factor = stream_zoom_scale(native_zoom, requested_role, role, &session.cameras);
                             if same_lens || zoom_factor != 1.0 {
                                 let zoom = routed_control(CameraControl::ZoomRatio(1.0), zoom_factor);
                                 forward_control(&session.camera, &mut active_controls, zoom, active_rotation);
                             }
+                        } else if native_zoom || requested_fps.video().is_some() {
+                            logi!("ikernel: camera: keeping role {}: no physical role {}", role, wanted_role);
+                            rejected_selector = true;
+                            tx.last_feedback = None;
                         }
                     }
                 }
@@ -2222,6 +2634,44 @@ fn stream_peer(
         let err = notify.stream_err.load(Ordering::Acquire);
         if err != 0 {
             loge!("ikernel: camera: role {} stream error (errno {}, helper pid {})", role, err, session.camera.pid());
+            // Static metadata cannot guarantee that the HAL accepts this particular capture
+            // session. Reopen the last working video route once; don't resize a different
+            // lens to hide the failure or loop forever on a persistent camera error.
+            if matches!(err, libc::EINVAL | libc::ENOTSUP | libc::EPROTO | libc::EBUSY)
+                && !session.camera.is_gone()
+                && notify.state_seq.load(Ordering::Acquire) >= expected_start_seq
+            {
+                if let (Some(previous), Some(fps)) = (previous_video.take(), requested_fps.video()) {
+                    logi!("ikernel: camera: reverting refused video role {} to {}", role, previous.role);
+                    requested_role = previous.requested_role;
+                    role = previous.role;
+                    active_rotation = previous.rotation;
+                    active_controls = previous.controls;
+                    zoom_factor = previous.zoom_factor;
+                    rejected_selector = true;
+                    pending_video_zoom = None;
+                    stream_started = false;
+                    pending_still_tags.clear();
+                    negotiated_still = None;
+                    pending_header_mode = None;
+                    candidate_frame = None;
+                    tx.last_feedback = None;
+                    notify.stream_err.store(0, Ordering::Release);
+                    notify.frame_ready.store(false, Ordering::Release);
+                    notify.still_ready.store(false, Ordering::Release);
+                    expected_start_seq += 1;
+                    start_deadline = Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
+                    if session.camera.start_fixed_video(role, req_w, req_h, fps).is_err() {
+                        recycle_helper = true;
+                        break;
+                    }
+                    replay_controls_for_role(&session.camera, &active_controls, active_rotation);
+                    if let Some(zoom) = active_controls.zoom_ratio {
+                        let _ = session.camera.set_control(CameraControl::ZoomRatio(zoom));
+                    }
+                    continue;
+                }
+            }
             if err == libc::EPIPE {
                 recycle_helper = true;
             }
@@ -2235,6 +2685,24 @@ fn stream_peer(
             header_wait = Some(Instant::now());
             header_deadline = Some(Instant::now() + FIRST_FRAME_WAIT);
             let (aw, ah, afps) = session.camera.active_mode();
+            if requested_fps.video().is_some_and(|fps| (aw, ah, afps) != (req_w, req_h, fps)) {
+                loge!(
+                    "ikernel: camera: fixed video role {} requested {}x{}@{:?}, HAL acknowledged {}x{}@{}; refusing fallback",
+                    role,
+                    req_w,
+                    req_h,
+                    requested_fps,
+                    aw,
+                    ah,
+                    afps
+                );
+                if previous_video.is_some() {
+                    notify.stream_err.store(libc::ENOTSUP, Ordering::Release);
+                    signal_eventfd(notify.wake_fd.as_raw_fd());
+                    continue;
+                }
+                break;
+            }
             if pending_header_mode.is_some() {
                 pending_header_mode = Some((aw, ah, afps));
             }
@@ -2266,6 +2734,15 @@ fn stream_peer(
         // redundant preview frames coalesce in the ring (latest-frame-wins) and framing stays intact.
         if tx.is_busy() {
             continue;
+        }
+        if let Some(still) = video_snapshot.take() {
+            let ts = monotonic_frame_ts(still.timestamp_ns, &mut last_still_ts_ns);
+            if tx.send_frame(peer.as_raw_fd(), &still, 1, ts, header_still_dims).is_err() {
+                break;
+            }
+            if tx.is_busy() {
+                continue;
+            }
         }
         // Deliver any completed dedicated still frame matched by request tag before preview frames.
         if stream_started && header_sent && notify.still_ready.swap(false, Ordering::AcqRel) {
@@ -2299,11 +2776,19 @@ fn stream_peer(
                 notify.frame_ready.store(true, Ordering::Release);
                 continue;
             }
-            let read_valid =
-                tx.read_preview(&session.camera, role, &mut frame).is_ok() && frame.status == 0 && frame.bytes > 0;
+            let read_valid = tx.read_preview(&session.camera, role, &mut frame).is_ok()
+                && frame.status == 0
+                && frame.bytes > 0
+                && frame.format == onecamera::proto::OC_FMT_NV12;
             match first_frame_choice(read_valid, candidate_frame.is_some(), deadline_expired) {
                 // A fresh frame wins: never replay a saved candidate afterwards.
-                FirstFrameChoice::Fresh => candidate_frame = None,
+                FirstFrameChoice::Fresh => {
+                    candidate_frame = None;
+                    if requested_fps.video().is_some() && session.camera.has_pending_video() {
+                        notify.frame_ready.store(true, Ordering::Release);
+                        signal_eventfd(notify.wake_fd.as_raw_fd());
+                    }
+                }
                 FirstFrameChoice::Candidate => {
                     if let Some(candidate) = candidate_frame.take() {
                         frame = candidate.restore(&mut tx.raw);
@@ -2323,6 +2808,42 @@ fn stream_peer(
         } else {
             continue;
         }
+        if let Some(fps) = requested_fps.video() {
+            if !fixed_frame_matches(&frame, role, (req_w, req_h), fps, header_sent.then_some(header_prev_dims)) {
+                // Ignore stale frames while waiting for the first valid frame. Never
+                // use the legacy timeout fallback for fixed video. If the HAL
+                // renegotiates an already published shape, fail closed.
+                if header_sent || deadline_expired {
+                    loge!(
+                        "ikernel: camera: wrong fixed video frame for role {}: {}x{}@{}",
+                        role,
+                        frame.width,
+                        frame.height,
+                        frame.fps
+                    );
+                    if previous_video.is_some() {
+                        notify.stream_err.store(libc::EPROTO, Ordering::Release);
+                        signal_eventfd(notify.wake_fd.as_raw_fd());
+                        continue;
+                    }
+                    break;
+                }
+                invalid_first_frame = true;
+                continue;
+            }
+        }
+        // The replacement now supplied actual pixels satisfying the old connection header.
+        if previous_video.take().is_some() {
+            header_deadline = None;
+            if let Some(z) = pending_video_zoom.take() {
+                forward_control(
+                    &session.camera,
+                    &mut active_controls,
+                    routed_control(CameraControl::ZoomRatio(z), zoom_factor),
+                    active_rotation,
+                );
+            }
+        }
         if let Some(expected) = pending_header_mode {
             let waited = header_wait.map_or(Duration::ZERO, |t| t.elapsed());
             if !header_mode_ready(Some(expected), (frame.width, frame.height, frame.fps), waited) {
@@ -2334,7 +2855,7 @@ fn stream_peer(
         }
         if !header_sent {
             active_rotation = sensor_to_guest_rotation(frame.orientation);
-            let (out_w, out_h) = if is_s26 && role == OC_ROLE_TELE5 && !started_raw {
+            let (out_w, out_h) = if is_s26 && role == OC_ROLE_TELE5 && !started_raw && requested_fps.video().is_none() {
                 rotated_dimensions(req_w, req_h, active_rotation)
             } else {
                 rotated_dimensions(frame.width, frame.height, active_rotation)
@@ -2371,7 +2892,13 @@ fn stream_peer(
         }
         let tag = if fallback_still_pending > 0 {
             fallback_still_pending -= 1;
-            1u8
+            if requested_fps.video().is_some() {
+                video_snapshot = Some(frame);
+                signal_eventfd(notify.wake_fd.as_raw_fd());
+                0u8
+            } else {
+                1u8
+            }
         } else {
             0u8
         };
@@ -2385,6 +2912,10 @@ fn stream_peer(
         }
     }
 
+    if requested_fps.video().is_some() {
+        logi!("ikernel: camera: final fixed start role {}: {} overwritten unread helper-ring frame(s); not sensor or encoder drops",
+            role, session.camera.fixed_video_overruns());
+    }
     // Stop Android camera capture and wait for helper's stop acknowledgement before reusing or closing so
     // HAL/NDK releases the device cleanly before a Back <-> Front switch or return to One UI. If the helper
     // is wedged (timed out on start or stop) or gone, kill and reap it immediately so HAL sessions never leak.
@@ -2559,10 +3090,16 @@ mod tests {
     #[test]
     fn raw_camera_default_is_scoped_and_explicit_setting_wins() {
         use std::ffi::OsStr;
-        assert!(!raw_camera_allowed(None, true));
-        assert!(raw_camera_allowed(None, false));
-        assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
-        assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
+        assert_eq!(camera_raw_override(Some(OsStr::new("1"))), Some(true));
+        assert_eq!(camera_raw_override(Some(OsStr::new("0"))), Some(false));
+        for setting in [None, Some(OsStr::new("")), Some(OsStr::new("auto")), Some(OsStr::new("typo"))] {
+            let value = camera_raw_override(setting);
+            assert_eq!(value, None, "invalid or unset must inherit the model's default");
+            assert!(!value.unwrap_or(!yuv_still_model("SM-S948B")));
+            assert!(value.unwrap_or(!yuv_still_model("SM-S928B")));
+            let mut hung = false;
+            assert!(note_raw_hang(true, value == Some(true), &mut hung));
+        }
         assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B"));
         assert!(!yuv_still_model("SM-S928B") && !yuv_still_model(""));
         let mut hung = false;
@@ -2622,14 +3159,11 @@ mod tests {
 
     #[test]
     fn s26_preview_uses_a_four_by_three_hal_preview_without_1920x1440() {
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, true, 1920, 1080), (1920, 1080));
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, true, 1920, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, false, 1920, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE3, false, 1920, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, false, 1920, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, false, 1440, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, true, OC_ROLE_TELE5, false, 1920, 1080), (1920, 1080));
-        assert_eq!(camera_preview_request(false, false, OC_ROLE_TELE5, false, 1920, 1080), (1920, 1080));
+        assert_eq!(camera_preview_request(true, false, true, 1920, 1080), (1920, 1080));
+        assert_eq!(camera_preview_request(true, false, false, 1920, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, false, 1440, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, true, false, 1920, 1080), (1920, 1080));
+        assert_eq!(camera_preview_request(false, false, false, 1920, 1080), (1920, 1080));
         assert_eq!(camera_preview_fps(true, false, OC_ROLE_TELE5), 60);
         assert_eq!(camera_preview_fps(true, true, OC_ROLE_TELE5), DEFAULT_FPS);
         assert_eq!(camera_preview_fps(true, false, OC_ROLE_WIDE), DEFAULT_FPS);
@@ -2729,6 +3263,7 @@ mod tests {
             orientation: 90,
             role: 1,
             reserved: [0, 0xfe70_0f80],
+            format: onecamera::proto::OC_FMT_NV12,
             ..Default::default()
         };
         let mut commands = vec![];
@@ -2763,7 +3298,15 @@ mod tests {
         hdr[0] = 1;
         hdr[1..HEADER_LEN].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
         let payload = [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
-        let mut frame = OcFrame { width: 4, height: 2, stride: 4, bytes: 12, orientation: 90, ..Default::default() };
+        let mut frame = OcFrame {
+            width: 4,
+            height: 2,
+            stride: 4,
+            bytes: 12,
+            orientation: 90,
+            format: onecamera::proto::OC_FMT_NV12,
+            ..Default::default()
+        };
         tx.raw[..payload.len()].copy_from_slice(&payload);
         let timestamp = 0x0102_0304_0506_0708;
         tx.send_frame(tx_fd.as_raw_fd(), &frame, 1, timestamp, (4, 2)).unwrap();
@@ -2879,6 +3422,35 @@ mod tests {
         state_override: Option<(u32, u32, u32)>,
         raw_starts: Option<Arc<Mutex<Vec<bool>>>>,
     ) -> Option<Camera> {
+        spawn_inproc_helper_routes(
+            hang_on_start,
+            allow_still,
+            spawns,
+            live,
+            joins,
+            controls_log,
+            torch_log,
+            frame_gate,
+            state_override,
+            raw_starts,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inproc_helper_routes(
+        hang_on_start: bool,
+        allow_still: fn(u32) -> bool,
+        spawns: Arc<AtomicU64>,
+        live: Arc<AtomicU64>,
+        joins: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
+        controls_log: Option<ControlLog>,
+        torch_log: Option<TorchLog>,
+        frame_gate: Option<Arc<AtomicBool>>,
+        state_override: Option<(u32, u32, u32)>,
+        raw_starts: Option<Arc<Mutex<Vec<bool>>>>,
+        reject_fixed_role: Option<u32>,
+    ) -> Option<Camera> {
         use onecamera::core::Core;
         use onecamera::msg::{self, Kind, Msg};
         use onecamera::pod::Pod;
@@ -2919,8 +3491,30 @@ mod tests {
                 .map(|c| c.to_wire())
                 .collect();
             let payload: Vec<u8> = list.iter().flat_map(|c| c.as_bytes().to_vec()).collect();
-            msg::send(theirs.as_fd(), &Msg { a: list.len() as u32, ..Msg::new(Kind::Cameras) }, &payload, None)
-                .expect("cameras");
+            // Deliberately disjoint masks: wide can start UHD60; ultra cannot.
+            // This is a transport fixture, not a claim about real camera hardware.
+            let mut fixed = 0;
+            for c in &list {
+                for (w, h, fps) in [(1280, 720, 30), (1920, 1080, 30), (3840, 2160, 60)] {
+                    if (w == 1920 || c.role == OC_ROLE_WIDE || (w == 1280 && c.role == OC_ROLE_FRONT))
+                        && (fps != 60 || c.role == OC_ROLE_WIDE)
+                    {
+                        fixed |= onecamera::proto::fixed_video_mode_bit(c.role, w, h, fps).unwrap_or(0);
+                    }
+                }
+            }
+            msg::send(
+                theirs.as_fd(),
+                &Msg {
+                    a: list.len() as u32,
+                    c: onecamera::proto::FIXED_VIDEO_MAP_V1,
+                    seq: fixed,
+                    ..Msg::new(Kind::Cameras)
+                },
+                &payload,
+                None,
+            )
+            .expect("cameras");
 
             while poll_one(theirs.as_fd(), libc::POLLIN, -1, false).is_ok() {
                 let mut m = Msg::default();
@@ -2952,7 +3546,10 @@ mod tests {
                             }
                             break;
                         }
-                        let still = if allow_still(m.a) {
+                        let still = if m.seq & msg::START_FLAG_EXACT_VIDEO != 0 {
+                            assert!(msg::unpack_dims(m.status).is_none(), "fixed video is preview-only");
+                            None
+                        } else if allow_still(m.a) {
                             // Each physical lens negotiates against the full still lane.
                             // A 4000x3000 header from the previous lens must not constrain it.
                             assert_eq!(msg::unpack_dims(m.status), Some((CAM_STILL_MAX_WIDTH, CAM_STILL_MAX_HEIGHT)));
@@ -2960,9 +3557,18 @@ mod tests {
                         } else {
                             None
                         };
-                        let rc = match core.by_role(m.a) {
-                            Some(i) => core.start_with_still(i, m.b as i32, m.c as i32, m.d as i32, still),
-                            None => Err(libc::ENODEV),
+                        let rc = if reject_fixed_role == Some(m.a) && m.seq & msg::START_FLAG_EXACT_VIDEO != 0 {
+                            core.stop();
+                            Err(libc::ENOTSUP)
+                        } else {
+                            match core.by_role(m.a) {
+                                Some(i) if m.seq & msg::START_FLAG_EXACT_VIDEO != 0 => {
+                                    assert_ne!(m.seq & msg::START_FLAG_FIXED_FPS, 0);
+                                    core.start_fixed_video(i, m.b as i32, m.c as i32, m.d as i32)
+                                }
+                                Some(i) => core.start_with_still(i, m.b as i32, m.c as i32, m.d as i32, still),
+                                None => Err(libc::ENODEV),
+                            }
                         };
                         let still_packed = core.still_size().map_or(0, |(w, h)| msg::pack_dims(w as u32, h as u32));
                         let (b, c, d) =
@@ -3484,6 +4090,331 @@ mod tests {
         buf.extend_from_slice(payload);
     }
 
+    fn profiled_start(role: u32, w: u32, h: u32, fps: u32) -> Vec<u8> {
+        let mut cmd = vec![CMD_NATIVE_LENS_ZOOM];
+        push_ext(&mut cmd, OP_SET_SIZE, &[w.to_le_bytes(), h.to_le_bytes()].concat());
+        push_ext(&mut cmd, OP_SET_FPS, &fps.to_le_bytes());
+        cmd.extend([CMD_RAW_STILL, CMD_FEEDBACK]);
+        push_ext(&mut cmd, OP_SELECT_ROLE, &[role as u8]);
+        cmd.push(CMD_OPTIONS_READY);
+        cmd
+    }
+
+    #[test]
+    fn profiled_start_is_atomic_across_fragmented_socket_reads() {
+        let mut parser = ControlStreamParser::default();
+        let mut commands = Vec::new();
+        let bytes = profiled_start(OC_ROLE_TELE5, 3840, 2160, 120);
+        for byte in &bytes[..bytes.len() - 1] {
+            parser.feed(&[*byte], &mut commands).unwrap();
+            assert!(commands.is_empty(), "never start wide with the tele-only tuple");
+        }
+        parser.feed(&[CMD_OPTIONS_READY], &mut commands).unwrap();
+        assert_eq!(
+            commands,
+            [GuestCommand::NativeStart(NativeStart {
+                role: Some(OC_ROLE_TELE5),
+                size: Some((3840, 2160)),
+                fps: Some(120),
+                raw: true,
+                feedback: true
+            })]
+        );
+        let mut malformed = ControlStreamParser::default();
+        assert!(malformed.feed(&[CMD_NATIVE_LENS_ZOOM, CMD_STILL], &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn fixed_frames_must_be_native_pixels_not_upscaled_photo_or_stale_lens_frames() {
+        let role = OC_ROLE_TELE5;
+        let f = OcFrame {
+            role,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            orientation: 90,
+            format: onecamera::proto::OC_FMT_NV12,
+            ..OcFrame::default()
+        };
+        let valid = |f: &OcFrame| fixed_frame_matches(f, role, (1920, 1080), 60, Some((1920, 1080)));
+        assert!(valid(&f));
+        assert!(!valid(&OcFrame { width: 1440, ..f })); // 4:3 tele photo work-around is not a 16:9 video
+        assert!(!valid(&OcFrame { role: OC_ROLE_WIDE, ..f }));
+        assert!(!valid(&OcFrame { fps: 30, ..f }));
+        assert!(!valid(&OcFrame { orientation: 0, ..f })); // rotation would require resizing the existing wire
+        assert!(!valid(&OcFrame { format: OC_FMT_RAW16, ..f }));
+        let only_wide = [OcCamera { role: OC_ROLE_WIDE, facing: OC_FACING_BACK as u32, ..OcCamera::default() }];
+        assert!(select_stream_camera(role, &only_wide, true).is_none());
+        assert_eq!(select_stream_camera(role, &only_wide, false).unwrap().0, OC_ROLE_WIDE);
+        let known_optics = [
+            OcCamera { role: OC_ROLE_WIDE, facing: OC_FACING_BACK as u32, equiv35_mm: 25, ..OcCamera::default() },
+            OcCamera { role, facing: OC_FACING_BACK as u32, equiv35_mm: 95, ..OcCamera::default() },
+        ];
+        assert_eq!(stream_zoom_scale(true, role, role, &known_optics), 1.0);
+        assert!(stream_zoom_scale(false, role, role, &known_optics) > 1.25);
+    }
+
+    // Exercise the real protocol, parser, stream loop, ring and HAL fixture over connected
+    // Unix sockets. No pathname listener, ambient Android device or global test socket needed.
+    fn paired_stream(factory: HelperFactory) -> (std::os::unix::net::UnixStream, JoinHandle<()>) {
+        let (peer, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let worker = std::thread::spawn(move || {
+            let source = SharedCamera::new(factory);
+            let mut helper = None;
+            let mut incoming = Incoming { listener: new_eventfd().unwrap(), pending: None, raw_hung: false };
+            let stop = new_eventfd().unwrap();
+            stream_peer(
+                peer.into(),
+                &mut incoming,
+                &stop,
+                &AtomicBool::new(false),
+                &source,
+                ServerTimeouts::default(),
+                &mut helper,
+            );
+            close_helper(&mut helper, &source);
+        });
+        (client, worker)
+    }
+
+    #[test]
+    fn unknown_pixel_format_is_not_photo_nv12_and_sends_nothing() {
+        use std::io::Read;
+        let (txfd, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut tx = StreamTx::new();
+        tx.feedback = true;
+        let frame =
+            OcFrame { width: 2, height: 2, bytes: 6, stride: 2, format: 77, orientation: 90, ..Default::default() };
+        for tag in [0, 1] {
+            assert!(tx.send_frame(txfd.as_raw_fd(), &frame, tag, 100, (2, 2)).is_err());
+            assert!(tx.prefix.is_empty());
+            assert!(matches!(rx.read(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        }
+    }
+
+    #[test]
+    fn video_rejects_disjoint_switch_and_restores_runtime_refusal_without_wrong_zoom() {
+        use std::io::{Read, Write};
+        // 720p30 exists on wide, not ultra. FHD30 exists on both lenses in static
+        // metadata but this HAL refuses to configure ultra. Old stream must stay/recover.
+        for (name, w, h, mode_fails_in_hal) in [("unsupported", 1280u32, 720u32, false), ("refused", 1920, 1080, true)]
+        {
+            let live = Arc::new(AtomicU64::new(0));
+            let live_f = live.clone();
+            let spawns = Arc::new(AtomicU64::new(0));
+            let spawns_f = spawns.clone();
+            let joins = Arc::new(Mutex::new(Vec::new()));
+            let joins_f = joins.clone();
+            let controls: ControlLog = Arc::new(Mutex::new(Vec::new()));
+            let controls_f = controls.clone();
+            let (mut client, server) = paired_stream(Box::new(move || {
+                spawn_inproc_helper_routes(
+                    false,
+                    |_| true,
+                    spawns_f.clone(),
+                    live_f.clone(),
+                    joins_f.clone(),
+                    Some(controls_f.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    mode_fails_in_hal.then_some(OC_ROLE_ULTRAWIDE),
+                )
+            }));
+            let mut req = vec![MODE_BACK];
+            req.extend(profiled_start(OC_ROLE_WIDE, w, h, 30));
+            client.write_all(&req).unwrap();
+            let mut hdr = [0; 16];
+            client.read_exact(&mut hdr).unwrap();
+            assert_eq!(&hdr[..], &[w.to_le_bytes(), h.to_le_bytes(), w.to_le_bytes(), h.to_le_bytes()].concat());
+            let mut frame = vec![0; (w as usize) * (h as usize) * 3 / 2 + 8];
+            let mut feedback = [0u8; 6];
+            client.read_exact(&mut feedback).unwrap();
+            assert_eq!(&feedback[..2], &[2, OC_ROLE_WIDE as u8]);
+            let mut tag = [0u8; 1];
+            client.read_exact(&mut tag).unwrap();
+            assert_eq!(tag, [0]);
+            client.read_exact(&mut frame).unwrap();
+            let mut ctrl = Vec::new();
+            push_ext(&mut ctrl, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
+            push_ext(&mut ctrl, OP_ZOOM, &4_000u32.to_le_bytes());
+            client.write_all(&ctrl).unwrap();
+            // A denial re-announces the actual physical role. Reading a complete next frame
+            // proves the peer stayed usable, not merely that the helper PID survived.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "no retained/restored feedback on {name}");
+                client.read_exact(&mut tag).unwrap();
+                if tag == [2] {
+                    let mut rest = [0; 5];
+                    client.read_exact(&mut rest).unwrap();
+                    assert_eq!(rest[0], OC_ROLE_WIDE as u8);
+                    client.read_exact(&mut tag).unwrap();
+                    assert_eq!(tag, [0]);
+                    client.read_exact(&mut frame).unwrap();
+                    break;
+                }
+                assert_eq!(tag, [0]);
+                client.read_exact(&mut frame).unwrap();
+            }
+            assert!(
+                !controls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(role, c)| *role == OC_ROLE_WIDE && *c == CameraControl::ZoomRatio(4.0)),
+                "rejected lens-relative zoom must not crop the retained wide stream"
+            );
+            drop(client);
+            server.join().unwrap();
+            for h in joins.lock().unwrap().drain(..) {
+                h.join().unwrap();
+            }
+            assert_eq!(live.load(Ordering::Acquire), 0);
+            assert_eq!(spawns.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn fixed_video_visits_each_physical_role_and_snapshot_keeps_the_movie_sample() {
+        use std::io::{Read, Write};
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let joins_f = joins.clone();
+        let (mut client, server) = paired_stream(Box::new(move || {
+            spawn_inproc_helper(false, Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), joins_f.clone())
+        }));
+        let (w, h) = (1920u32, 1080u32);
+        let mut start = vec![MODE_BACK];
+        start.extend(profiled_start(OC_ROLE_WIDE, w, h, 30));
+        client.write_all(&start).unwrap();
+        let mut header = [0; 16];
+        client.read_exact(&mut header).unwrap();
+        assert_eq!(&header[..], &[w.to_le_bytes(), h.to_le_bytes(), w.to_le_bytes(), h.to_le_bytes()].concat());
+        let mut pixels = vec![0; w as usize * h as usize * 3 / 2];
+        for (step, role) in
+            [OC_ROLE_WIDE, OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_FRONT].into_iter().enumerate()
+        {
+            if step != 0 {
+                let mut switch = Vec::new();
+                push_ext(&mut switch, OP_SELECT_ROLE, &[role as u8]);
+                client.write_all(&switch).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut matched = false;
+            loop {
+                assert!(Instant::now() < deadline, "role {role} did not supply a video frame");
+                let mut tag = [0];
+                client.read_exact(&mut tag).unwrap();
+                if tag == [2] {
+                    let mut feedback = [0; 5];
+                    client.read_exact(&mut feedback).unwrap();
+                    matched = feedback[0] == role as u8;
+                    continue;
+                }
+                assert_eq!(tag, [0]);
+                let mut pts = [0; 8];
+                client.read_exact(&mut pts).unwrap();
+                client.read_exact(&mut pixels).unwrap();
+                if matched {
+                    break;
+                }
+            }
+        }
+        client.write_all(&[CMD_STILL]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut last_movie_pts = None;
+        loop {
+            assert!(Instant::now() < deadline, "snapshot not delivered");
+            let mut tag = [0];
+            client.read_exact(&mut tag).unwrap();
+            if tag == [2] {
+                let mut feedback = [0; 5];
+                client.read_exact(&mut feedback).unwrap();
+                continue;
+            }
+            let mut pts = [0; 8];
+            client.read_exact(&mut pts).unwrap();
+            client.read_exact(&mut pixels).unwrap();
+            match tag[0] {
+                0 => last_movie_pts = Some(pts),
+                1 => {
+                    assert_eq!(last_movie_pts, Some(pts));
+                    break;
+                }
+                other => panic!("bad tag {other}"),
+            }
+        }
+        drop(client);
+        server.join().unwrap();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_photo_with_fixed_ae_hint_keeps_4_3_and_its_dedicated_still() {
+        use std::io::{Read, Write};
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let joins_f = joins.clone();
+        let (mut client, server) = paired_stream(Box::new(move || {
+            spawn_inproc_helper(false, Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), joins_f.clone())
+        }));
+        let mut req = vec![MODE_BACK];
+        // A non-profiled guest may send equal Fig Min/Max FPS during Photo.
+        // Its ordinary 4:3 preview isn't in the fixed-video capability bitmap.
+        push_ext(&mut req, OP_SET_SIZE, &[1440u32.to_le_bytes(), 1080u32.to_le_bytes()].concat());
+        push_ext(&mut req, OP_SET_FPS, &30u32.to_le_bytes());
+        client.write_all(&req).unwrap();
+        let mut hdr = [0; 16];
+        client.read_exact(&mut hdr).unwrap();
+        let dims: Vec<u32> = hdr.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(&dims[..2], &[1440, 1080]);
+        assert!(
+            dims[2] > dims[0] && dims[3] > dims[1],
+            "real dedicated still, not a snapshot of the smaller preview: {dims:?}"
+        );
+        drop(client);
+        server.join().unwrap();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn fixed_start_refuses_false_hal_ack_without_sending_dimensions() {
+        use std::io::{Read, Write};
+        let joins = Arc::new(Mutex::new(Vec::new()));
+        let joins_f = joins.clone();
+        let (mut client, server) = paired_stream(Box::new(move || {
+            spawn_inproc_helper_full(
+                false,
+                |_| true,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                joins_f.clone(),
+                None,
+                None,
+                None,
+                Some((640, 480, 24)),
+                None,
+            )
+        }));
+        let mut req = vec![MODE_BACK];
+        req.extend(profiled_start(OC_ROLE_WIDE, 1280, 720, 30));
+        client.write_all(&req).unwrap();
+        let mut one = [0; 1];
+        assert_eq!(client.read(&mut one).unwrap(), 0, "must not advertise the fallback as 720p30");
+        drop(client);
+        server.join().unwrap();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+    }
+
     #[test]
     fn set_size_and_fps_commands_preserve_requested_modes_without_truncation() {
         let high_frame_bytes = 3840u32 * 2160 * 3 / 2;
@@ -3501,12 +4432,15 @@ mod tests {
                 assert_eq!(parsed, [GuestCommand::SetSize(width, height), GuestCommand::SetFps(fps)]);
             }
         }
+        let mut unsupported_legacy = Vec::new();
+        push_ext(&mut unsupported_legacy, OP_SET_FPS, &120u32.to_le_bytes());
+        assert!(ControlStreamParser::default().feed(&unsupported_legacy, &mut Vec::new()).is_err());
         let odd_size = [3841u32.to_le_bytes(), 2160u32.to_le_bytes()].concat();
         assert!(decode_extended_command(OP_SET_SIZE, &odd_size).is_none());
         let too_tall = [3840u32.to_le_bytes(), 2162u32.to_le_bytes()].concat();
         assert!(decode_extended_command(OP_SET_SIZE, &too_tall).is_none());
 
-        for fps in [24_u32, 30, 60] {
+        for fps in [24_u32, 30, 60, 120] {
             assert_eq!(decode_extended_command(OP_SET_FPS, &fps.to_le_bytes()), Some(GuestCommand::SetFps(fps)));
         }
         assert!(decode_extended_command(OP_SET_FPS, &25u32.to_le_bytes()).is_none());
@@ -3600,7 +4534,7 @@ mod tests {
             GuestCommand::SelectRole(OC_ROLE_TELE5),
             GuestCommand::Control(ZoomRatio(2.0)),
         ];
-        coalesce_lens_bursts(&mut commands, &cameras);
+        coalesce_lens_bursts(&mut commands, |role| select_camera_for_role(role, &cameras).is_some());
         assert_eq!(
             commands,
             [
@@ -3625,7 +4559,7 @@ mod tests {
             GuestCommand::SelectRole(OC_ROLE_TELE5),
         ];
         let unchanged = invalid.clone();
-        coalesce_lens_bursts(&mut invalid, &cameras);
+        coalesce_lens_bursts(&mut invalid, |role| select_camera_for_role(role, &cameras).is_some());
         assert_eq!(invalid, unchanged);
 
         // Without a final zoom, a round trip back to the active lens can
@@ -3636,7 +4570,7 @@ mod tests {
             GuestCommand::SelectRole(OC_ROLE_WIDE),
         ];
         let unchanged = no_final_zoom.clone();
-        coalesce_lens_bursts(&mut no_final_zoom, &cameras);
+        coalesce_lens_bursts(&mut no_final_zoom, |role| select_camera_for_role(role, &cameras).is_some());
         assert_eq!(no_final_zoom, unchanged);
     }
 

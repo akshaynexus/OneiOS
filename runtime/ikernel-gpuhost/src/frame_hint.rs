@@ -2119,12 +2119,17 @@ mod tests {
         assert_eq!(parse_stat("10 (nospace)S 1 1 1 0 -1 0 0 0 0 0 1 2"), None);
         // The policy, field 41.
         let policy = |p: &str| format!("1 (x) S {}{p} 0 0", "1 ".repeat(37));
-        assert_eq!(parse_stat(&policy("0")).unwrap().2, false);
-        assert_eq!(parse_stat(&policy("1")).unwrap().2, true);
+        assert!(!parse_stat(&policy("0")).unwrap().2);
+        assert!(parse_stat(&policy("1")).unwrap().2);
         let me = Proc.threads();
         // SAFETY: gettid has no precondition.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
-        assert!(me.iter().any(|t| t.tid == tid && t.ticks.is_some() && !t.realtime));
+        // The runner decides this thread's policy (a CI container can run tests SCHED_FIFO/RR): compare with what the
+        // kernel says instead of assuming SCHED_OTHER.
+        // SAFETY: sched_getscheduler(0) reads the calling thread's policy and has no precondition.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        let rt = policy == libc::SCHED_FIFO || policy == libc::SCHED_RR;
+        assert!(me.iter().any(|t| t.tid == tid && t.ticks.is_some() && t.realtime == rt), "policy {policy}");
         assert!(Proc.host_alive(tid));
         assert!(!Proc.host_alive(0));
         // Outside the Linux PID range. Exercise the missing task paths without racing thread teardown.

@@ -247,8 +247,7 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     let kernel = stage.join("runtime/bin/ikernel");
     regular(&kernel)?;
     let model = guest::android_model()?;
-    let payload = guest::Payload::load(stage, &config, &model, build)?;
-    payload.check_upgrade_kit(stage, &old)?;
+    guest::Payload::preflight(stage, &config, &model, build)?.check_upgrade_kit(stage, &old)?;
     let firmware = slot.join("firmware");
     disk_space(&lock.0, 24)?;
     let need = data_bytes(&old)?;
@@ -263,6 +262,7 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     install::install_v54_upgrade(&firmware, &root, &kernel, build, target.members.each_ref().map(|m| m.name.as_str()))
         .map_err(|e| anyhow::anyhow!("preparing {build}: {e}"))?;
     ensure!(source_build(stage, &root)? == build, "unexpected {build} system identity");
+    let payload = guest::Payload::for_root(stage, &config, &model, build, &root)?;
     configure(&root, &config)?;
     payload.install(stage, &root, &config)?;
     verify_root(&kernel, &root)?;

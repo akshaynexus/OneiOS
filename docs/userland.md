@@ -633,6 +633,100 @@ Apple's device keys, and sign-in still fails; the report makes the stopping step
 command. Not phone-booted: host tests only (`cargo test` in runtime/ikernel `appleid`, tools/oneios-tool
 `-p oneios-ioslog appleid`).
 
+### 4e. The on-device Anisette provider and the injected-compat guards (`tools/sapd/compat`; 2026-12-25)
+
+**Why.** The sign-in chain of 4c/4d stops at `ADIProvisioningEnd failed -43004` / `AKAnisetteError -8004`: CoreADI's
+device-local half of Anisette provisioning cannot complete because the real FairPlay/SEP key operations are not
+available. OneiOS now ships an on-device **Anisette provider** (`oneios-anisetted`, loopback `127.0.0.1:6969`, built by
+Stream A) and the `tools/sapd/compat` shim relays AuthKit's Anisette-v3 providers to it, so AuthKit gets usable
+one-time-password headers without CoreADI's device-local provisioning. Ported on top of OneiOS's existing bridge from
+UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the pure-C policy lives in
+`tools/sapd/compat/compat_policy.h`, `oneios_anisette_http.h` and `fp_dead_xpc.h`, the ObjC++ glue in
+`OneiOSAppleID.mm`.
+
+- **Anisette-v3 provider relay (in akd/adid/accountsd/appleaccountd/Preferences).** The shim hooks
+  `-[AKAnisetteProvisioningService attestationDataForRequestData:completion:]` and the iOS 27 internal
+  `_attestationDataForRequestData:completion:` (both return an `AKBAAAttestationData` built from the provider's
+  `X-Apple-I-MD`/`-M`/`-RINFO`), plus `attestationDataForDevice:withRequest:completion:`,
+  `fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:`, the `AKNativeAnisetteService`
+  `fetchAnisetteDataAndProvisionIfNecessary:withCompletion:` / `fetchAttestationDataForRequestData:completion:`, and the
+  client-side `AKAnisetteProvisioningController` `anisetteDataWithCompletion:` / `anisetteDataForURLRequest:completion:`.
+  Every hook goes through OneiOS's ABI check (`oneios_replace_method`): a method whose encoding does not match is
+  refused once with its encoding logged, never force-patched. Config: `ONEIOS_ANISETTE_URL` (default
+  `http://127.0.0.1:6969`); Type-2 store AMD (`X-Apple-AMD`/`-M`, injected into `+[AMSAnisette
+  _headersForRequest:account:type:]` for `type == 2`) from `ONEIOS_AMD_URL` (default `<base>/store`).
+- **Loopback-only by default.** A configured Anisette/AMD URL that is not `http://127.0.0.1:<port>` or
+  `http://localhost:<port>` is refused (the shim logs it and does nothing) unless `ONEIOS_ANISETTE_ALLOW_REMOTE=1` is
+  set; even then a remote request never runs on the main thread.
+- **Hardened no-poll loopback client.** Loopback requests use a direct POSIX TCP HTTP/1.1 client with **zero**
+  `poll()`/`select()` (strict iOS Autobox, e.g. akd, denies `SYS_poll`=230): blocking sockets with
+  `TCP_CONNECTIONTIMEOUT` + `SO_SNDTIMEO`/`SO_RCVTIMEO`, a 250 ms hard cap on the main thread (so the `0x8BADF00D`
+  watchdog never fires) and up to 12 s off it, and a monotonic exponential-backoff circuit breaker (2 s..16 s) when the
+  provider is unreachable, so a down `oneios-anisetted` cannot storm. It never touches NSURLSession +
+  `dispatch_semaphore_wait` on loopback.
+- **FairPlay dead-XPC guard.** When no `fairplayd` can ever answer — no kernel FairPlay bridge (the 0118 software
+  `FairPlayIOKit` or real SEP hardware), and the `com.apple.fairplayd*` LaunchDaemons absent or disabled in
+  `/private/var/db/com.apple.xpc.launchd/disabled.plist` — the shim interposes `xpc_connection_create_mach_service` and
+  hands clients a cancelled XPC connection (`fp_dead_xpc.h`) so AMS/Music/App Store fail fast instead of hanging on a
+  Mach service nobody serves. The decision uses the vendored IOKit tri-state classifier (`rw_fp_classify_hw_iokit`,
+  IOResources reachability checked first so an unreachable registry is *indeterminate*, never a false "absent") and the
+  pure-C `disabled.plist` parser (XML + Apple `bplist00`). It is **OFF by default** on OneiOS because the 0118 bridge is
+  present; `ONEIOS_FP_DEAD_XPC=1`/`=0` forces it on/off. `tools/sapd/fairplay_serve.c` uses the same IOResources-first
+  tri-state, so a transient IOKit miss at `fairplayd` startup no longer sends it into the fast-fail loop (it passes
+  through with the 15 s exit-fallback armed) and a genuinely absent kext still fast-fails.
+- **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
+  `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
+  `rw_proc_needs_kc_compat` roster.
+
+Host-tested only, not phone-booted: `tools/sapd/compat/tests/test_compat_policy.c` and `test_compat_logic.c`
+(`gcc -Wall -Wextra -Werror`, also ASan/UBSan; run by `kernel/tests/host.sh`); `OneiOSAppleID.mm`,
+`OneiOSActivation.mm`, `OneiOSLocation.mm` and `fairplay_serve.c` compile clean against the on-host iOS SDK
+(`clang -target arm64-apple-ios17.0 -isysroot iPhoneOS26.5.sdk -fsyntax-only -fobjc-arc -Wall -Wextra -Werror`); the
+Darwin XPC regression test `test_fp_dead_xpc.m` syntax-checks against the SDK but must be run on a macOS host (it needs
+libxpc at runtime).
+
+### 4f. The iOS-27 clean sign-in / sign-out hooks (`tools/sapd/compat/OneiOSSignInCompat.mm`; 2026-12-25)
+
+**Why.** Even with usable Anisette (4e), iOS 27 sign-in/sign-out still stalls on a hosted-XNU phone that has no
+Apple SEP, no hardware APNs registration and missing cloud/backup daemons: sign-in hangs ~180 s on
+`IDSSignInController` waiting for APNs, `cdpd` loops its CloudKit repair, BAA attestation is demanded of a "VM",
+and sign-out blocks on absent dataclass daemons or is refused with `ACErrorDeniedByPlugin`. The hooks here make
+the no-Mac flow complete. They are **ported from `tiann/iauth@88c16e9` `src/auth_compat.mm` (GPL-3.0-or-later)**
+and live in their own file `tools/sapd/compat/OneiOSSignInCompat.mm`, which keeps iauth's GPL-3.0 SPDX header —
+the GPL code is **never merged into** the BSD-2-Clause-Patent `OneiOSAppleID.mm` (it only calls three thin
+bridges there: OneiOS's ABI-checked method replacement and the on-device Anisette data).
+
+On by default in the auth daemons, `cdpd`, `mobileactivationd`, `identityservicesd` and the Settings sign-out UI
+(`oneios_appleid_wants_signin_compat_c`); `ONEIOS_APPLEID_SIGNIN_COMPAT=0` turns them off. Every hook is
+class-gated (a no-op where the framework is absent) and goes through `oneios_replace_method` (refused-and-logged
+once on an unexpected ABI, never force-patched):
+
+- **BAA attestation exemption** — `AKDevice isStrongDeviceIdentitySupported` → NO,
+  `AKStrongDeviceIdentitySigner _shouldExcludeBAAForProcessName:requestHostName:completion:` → excludes,
+  `AKNativeAnisetteService _isProcessExemptedFromVMBAA` → YES, `AKBAAAttestationData`
+  `updateFromAnisetteData:`/`encodeWithCoder:`/`allHeaders` (filled from the provider), and the
+  `refreshBAADeviceTokenWithCompletion:` no-ops on `AKAnisetteProvisioningService`/`Controller`.
+- **cdpd repair-loop prevention** — `CDPDClientHandler` `handleCloudDataProtectionState…`/`repairCloudDataProtectionState…`/`repairPDPState…`
+  short-circuit when interactive, `shouldPerform{,Authenticated,SilentEscrowRecord}Repair…` → NO,
+  `CDPDStateMachine shouldAllowCDPEnrollment` → NO.
+- **APNs stall kill** — `IDSSignInController signInTimeout` capped at ≤5 s, and the two `signInUsername:…waitUntilRegistered:…`
+  entry points forced to `waitUntilRegistered=NO`.
+- **Find-My veto override** — `ACDAccountNotifier canRemoveAccount:inStore:error:` turns a Find-My
+  `ACErrorDeniedByPlugin` (com.apple.accounts 17) for an AppleAccount into success.
+- **Fast legacy sign-out path** — `+[AAFeatureFlags isBetterSignOutEnabled]` → NO,
+  `+[AAUIFeatureFlags isSignOutRedesignEnabled]` → NO, `-[AAUISignOutController _dataclassOptions]` → `@{}`.
+- **mobileactivationd local activation** — `DeviceType should_hactivate` → YES and
+  `MobileActivationDaemon getActivationStateWithCompletionBlock:` → `Activated`.
+
+Host-tested only (not phone-booted): `OneiOSSignInCompat.mm` and `OneiOSAppleID.mm` compile clean against the
+on-host iOS SDK (`-fobjc-arc -Wall -Wextra -Werror`) via `oneios-tool build compat`; the process roster is
+covered by `test_compat_logic.c` (`oneios_appleid_wants_signin_compat_c`). `oneios_appleid_activate_signin_compat`
+captures any first ABI-refusal `NSError` in a `__strong` local outside its `@autoreleasepool` and assigns `*error`
+after the pool drains (preventing the ARC dangling-pointer `SIGSEGV` in `objc_retain` when an ABI mismatch occurs in
+`Preferences`, `cdpd`, or `akd`), and `oneios_appleid_activate_anisette` shares `oneios_appleid_lock` and
+`oneios_try_hook` so all remaining AuthKit Anisette hooks still install after any single ABI refusal. The actual hook
+effect needs a phone boot.
+
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
 Everything they publish at 27.0.1 is iPad17,3 (J820AP). Checked against the iPhone18,2 device tree of the
@@ -683,6 +777,12 @@ xnuhost ... --set scale=2                              # one run, over the image
 | `overlay/userland/xnuhost.conf` `scale=N` | roottweak | xnuhost |
 | `/chosen display-scale`, `/product artwork-scale-factor`, `/chosen/xnuhost display-*`, boot argument `offline-legacy-unit-scale=N` | xnuhost (`docs/booter.md` 2.8) | MobileGestalt, the framebuffer driver |
 | `/chosen text-fixups` (scale 3, build 24A446, 24B156 or 24C69) | xnuhost | the kernel, for QuartzCore |
+
+By default, the iKernel iOS launch renders at the host panel's native geometry (`--panel 1440x3120@505`, 480x1040 points
+at `@3x` on the Galaxy S24 Ultra), matching the hosted engine above. When `display-resolution=balanced` is explicitly
+selected, xnuhost passes `--phone-display 1179x2556@3` (393x852 points) independently of the physical KMS scanout mode.
+`phone ikernel sync-v54` applies the matching 24B156 `CADisplayMode preferredScale` patch. The macOS iKernel launch does
+not receive an iOS phone display layout.
 
 Width and height are not a setting: xnuhost takes them from the panel, and the profile's `[display]` (1440x3120,
 120 Hz) is what it finds on this phone. An image built before this change has `main-screen-width=1320` in its
@@ -896,6 +996,17 @@ registration cache. On first install it adds the icon to compatible saved Home
 Screen layouts. Later updates leave the user's placement alone. During a firmware
 upgrade the same work runs against the migrated copy of Data. The original
 installation stays available for rollback. Host-tested only.
+
+When a first boot creates the Home Screen layout after guest preparation,
+`oneios-tool phone ikernel companion --allow-treble` reports the saved location
+and checks for the system bundle and a matching `OneiOS.app` bundle container.
+With iOS stopped, `--pin out/ikernel/guest` can add the verified system companion
+to a new last page. See [the reversible procedure](building.md#native-companion-icon).
+This leaves the app's signature, entitlements, installation type and registration
+unchanged. A visible icon or a container alone cannot establish a user install.
+The guest build uses system entitlements including `platform-application` and
+`com.apple.private.security.no-container`. A user install requires an appropriate
+user build and provisioning.
 
 | Helper | Job |
 |---|---|
@@ -1561,6 +1672,16 @@ to EV. A single-shot focus rectangle also meters exposure unless the
 client set a separate exposure point. Returning to continuous autofocus
 clears only the exposure point that followed focus.
 
+For the explicit S26 Ultra lens profile, the iOS 27 Camera zoom adapter
+recognizes paired stock five-stop arrays and their 24× or 40× terminal
+bounds, leaving unrelated and unqualified layouts unchanged. The terminal
+bound is capped by the advertised compatible profile, not treated as an
+optic. The provider preserves a frame-rate range request across repeated
+writes of the same format index and discards it on an actual format,
+lens or session change. First per-port output writes after Stop also
+normalize removal markers before graph validation. See the
+[handset observations and host-verification limits](camera-todo.md#s26-ultra-capability-routing-follow-up-ios-273-24c69).
+
 ### Native sensor still processing
 
 The OneiOS V54 provider asks the host for unprocessed Bayer stills. It
@@ -1585,6 +1706,37 @@ compatible RAW configuration retain the Android YUV still path.
 The system Camera app still receives a processed still from the ISP and
 controls the encoded photo. This does not publish an Apple ProRAW format,
 implement an Apple sensor driver or enable Apple Neural Engine processing.
+On S26 Ultra profiles whose known still outputs are at most 4096×3072,
+preparation explicitly disables the nested high-resolution Quadra
+capability flags in addition to the RAW output flags. Internal Fig RAW
+descriptors are retained for graph compatibility; they do not advertise
+an app-visible DNG. The updated S26 profile stamp regenerates these
+settings on an existing root even if runtime bytes have not changed.
+
+### Native phone artwork
+
+The V54 firmware kit retains the original 3x product metadata on disk. In
+memory, the 720x1560 at 2x conventional-notch mode uses artwork subtype 2340
+and scale 2. The radius descriptor uses 75 pixels at scale 2. This keeps
+the native backing size and touch axes while supplying UIKit with a screen
+shape for the 360x780-point grid. The setting leaves the saved icon order
+and widget positions alone. See [the boot settings](booter.md).
+
+### Native GPS daemon selection
+
+On the Mi A3 GSI with iOS 27.3 (`24C69`), the Android GNSS HAL lookup failed.
+The stock `gpsd` tried to find Apple SPI hardware and asserted twice in
+`GnssHalCommSpi.cpp` about eleven seconds apart. When xnuhost supplies a nonempty
+`--gnss-socket` path, iKernel now runs the installed executable
+`/usr/libexec/ikernel-gpsd` for launchd's `/usr/libexec/gpsd` request even if
+the socket is absent. The stock file and launchd job stay intact. Without a
+configured path, automatic discovery still requires an existing socket.
+
+The [guest bridge](../userland/ikernel-gpsd/ikernel-gpsd.m) waits for a CoreGPS
+`START` request before opening [the GNSS device](hardware.md#native-gnss-availability).
+Host tests passed with `runtime/ikernel/test-host.sh --bin ikernel -- gnss`.
+On a phone, check for `ikernel-gpsd: listening on Mach service com.apple.gpsd`
+and no repeated SPI assertion. A listening daemon alone does not confirm a location fix.
 
 ### Native cellular call services
 
@@ -1618,7 +1770,6 @@ stock and prepared 24B156 launchd caches retain BackBoard's
 `com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
 is in ikernel. It leaves CallKit listeners and cellular policy intact and
 requires no further launchd migration on an already synced root.
-
 ### DeviceConfiguration services
 
 The V54 iPhone launchd migration restores com.apple.deviceconfigurationd
@@ -1633,3 +1784,11 @@ its audio presets survive when the installed driver has the input FIFO.
 The wide camera gains supported 4:3 MultiCam formats. The profile clears
 unsupported vision data delivery in device and common settings.
 [Camera setup](building.md#6-on-the-phone) covers updating existing roots.
+
+### Native setup preferences after migration
+
+On a freshly prepared Mi A3 test root, the setup migrator left only the two-element
+`lastPrepareLaunchSentinel` value. For this specific state, stop the guest and run
+`oneios-tool phone ikernel repair-setup-seed --allow-treble`. The command backs up
+the original, keeps the sentinel and reapplies the installer defaults. It refuses a
+domain with additional keys. The backup path is printed on success.

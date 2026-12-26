@@ -1,9 +1,9 @@
 # OneiOS
 
 > [!WARNING]
-> **Known limitation: Apple ID sign-in and FairPlay do not work.**
-> Only basic App Store browsing while signed out works. Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay-protected content are not supported.
-> **Please don't open issues for these known limitations.** Report unrelated bugs separately.
+> **In progress (host-tested only, not yet phone-booted): Apple ID sign-in, App Store, and FairPlay.**
+> The on-device Anisette/ADI provider (`oneios-anisetted` with `fpdec`), mandatory SAP/Absinthe/NAC signer (`sapd`), iOS 27 sign-in/sign-out compat hooks, hosted XNU FairPlay pager (`0136`–`0139`), and native iKernel FairPlayIOKit bridge are integrated in source and host-tested, but not yet validated on a phone boot. Signed-in Apple ID, App Store downloads, and FairPlay-protected apps are not yet proven on hardware.
+> **Please don't open issues for unbooted Apple ID or FairPlay flows yet.** Report unrelated bugs separately.
 
 [![Join the OneiOS Discord](https://img.shields.io/badge/Discord-Join%20community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/wpWrNSDP7v)
 [![CI status on main](https://img.shields.io/github/actions/workflow/status/akshaynexus/OneiOS/release.yml?branch=main&event=push&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml?query=branch%3Amain+event%3Apush)
@@ -30,14 +30,18 @@ The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone 
 
 Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS userland requires Darwin / XNU syscalls and Mach IPC. `runtime/xnuhost` (written in Rust) supports **two runtime engines** selectable via `engine=` in `xnuhost.conf`:
 
-1. **Hosted XNU (`engine=xnu`, default / stable):** Runs a source-built **XNU 12377** kernel as a userspace Linux process (`xnuhost`) with `virtio-mmio` devices. Slower due to full kernel emulation, but has the most mature hardware coverage across supported phones.
-2. **Native iKernel (`engine=ikernel`, Alpha — based on the iDroid runtime):** Runs iOS processes natively as Linux processes under `ikernel` (`runtime/ikernel`, with `runtime/ikernel-gpuhost` using Turnip / Vulkan + `reims-vgpu` + `metal2vulkan`) supervised and bridged by `xnuhost` and `onebridges`. Significantly faster with lower thermals and zero-copy KMS scanout; currently in Alpha / active development.
+1. **Hosted XNU (`engine=xnu`, stable; set `engine=xnu` to use it):** Runs a source-built **XNU 12377** kernel as a userspace Linux process (`xnuhost`) with `virtio-mmio` devices. Slower due to full kernel emulation, but has the most mature hardware coverage across supported phones.
+2. **Native iKernel (`engine=ikernel`, the default on every phone when `engine=` is unset; Alpha, based on the iDroid runtime):** Runs iOS processes natively as Linux processes under `ikernel` (`runtime/ikernel`, with `runtime/ikernel-gpuhost` using Turnip / Vulkan + `reims-vgpu` + `metal2vulkan`) supervised and bridged by `xnuhost` and `onebridges`. Significantly faster with lower thermals and zero-copy KMS scanout; currently in Alpha / active development.
 
 Both engines share:
 
 - **Zero flashing:** The iOS image set stays in a directory alongside One UI; One UI's kernel and partitions remain untouched.
 - **Hardware bridges (`onebridges` + Project Treble):** Shared host drivers for `/dev/kgsl-3d0` (Turnip + Metal acceleration), DRM/KMS 120 Hz VRR takeover, evdev touch & S Pen, AAudio, Wi-Fi, Bluetooth, Camera (`ICameraProvider` AIDL + NDK), GNSS (`IGnss` AIDL), Baseband (QRTR/QMUX), brightness/ALS, haptics, and HEVC hardware codecs.
 - **Safe return to One UI:** Hold **Volume Up + Volume Down** (with a `SIGKILL` backstop) to return in place to One UI. `xnuhost` never grabs side keys exclusively, never runs realtime threads, and never writes `/sys/power`.
+
+Native macOS under iKernel reached its visible desktop on a Galaxy S25 Ultra (`SM-S938B`). The phone log recorded
+WindowServer startup, a successful first KMS flip, and subsequent scanout with zero dropped frames. This is one S25
+phone boot; the S24 Ultra has not been validated for macOS.
 
 [Architecture](docs/architecture.md) · [Native iKernel runtime (Alpha)](docs/native-runtime.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S24 Ultra Samsung-firmware facts (panel VRR, thermal ladder, camera inventory)](docs/s24u-firmware-mining.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
 
@@ -100,14 +104,15 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy S25](docs/s25.md) (`SM-S931B`) | 27.0.1 | Experimental. Fork boot reported; stability on current main is unverified. |
 | [Galaxy S25+](docs/s25.md) (`SM-S936B`) | 27.2.1 | Experimental. On-device sessions are documented; heat and graphics have been reported as problems. |
 | [Galaxy S26 Ultra](docs/s26.md) (`SM-S948B`) | 27.2.1 | Runs iOS 27.2.1 (24B156) with 3D acceleration through the OneOS switch and returns to One UI in place. Camera stills and 12 MP zoom, video with audio, S Pen, touch gestures, haptics, Privacy Display and thermal controls work. |
-| [Galaxy S24 Exynos](docs/s24-exynos.md) (`SM-S921B`, Exynos 2400) | 27.3, 27.2.1 (iKernel) | Experimental. Home Screen, touch and in-place return reported on contributor's builds; this compatibility-only integration has not been phone tested. Camera unverified; hosted XNU stays 2D. |
+| [Galaxy S24 Exynos](docs/s24-exynos.md) (`SM-S921B`, Exynos 2400) | 27.3, 27.2.1 (iKernel) | Experimental. iKernel takeover on one contributor's phone: Lock and Home Screen at 120 Hz, touch, apps, camera and return to One UI in place, with the row's proactive zram reclaim. Hosted XNU stays 2D. |
 | [Galaxy A56](docs/a56.md) (`SM-A566E`, Exynos 1580) | 16.5 | Experimental. Reached past the Lock Screen with touch on v0.1.24; stability is still limited. |
 | [Galaxy A55](docs/a55.md) (`SM-A556E`, Exynos 1480) | 16.5 | Experimental. A fork reached SpringBoard. The merged build tries Xclipse 3D by default (`gpu=auto`) and falls back to 2D; it still needs an on-device retest. |
 | [Galaxy A35](docs/a35.md) (`SM-A356B`, Exynos 1380) | 16.5 | Experimental hosted-only 2D. A fork reached the lock screen; touch and return to One UI remain unverified. |
-| [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1 | Experimental standalone Treble port. First frames on both versions; Metal acceleration verified on 27.2.1. Lock Screen and a responsive UI remain unverified. |
+| [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1, 27.3 | The flashed 27.3 GSI reached the Lock Screen and Home Screen with accelerated Turnip. Experimental. Frame pacing and hard resets remain under investigation. |
 | [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
-| [Galaxy S25 FE](profiles/host-galaxy-s25-fe-s5e9945.toml) (`SM-S731B` / `r13s`, Exynos 2400) | 27.2.1 target | Experimental hosted-only 2D profile (`720x1560` at 2x / 60 Hz, `1080x2340@120` fallback; [port notes](docs/port-handoff/s25-fe.md)). Awaiting first phone boot; takeover and 3D acceleration are not supported. |
-| [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only (`SM-S911`, SM8550 / Adreno 740). No hardware boot confirmed; Metal acceleration via Turnip/KGSL targeted. |
+| [Galaxy S25 FE](profiles/host-galaxy-s25-fe-s5e9945.toml) (`SM-S731*` / `r13s`, Exynos 2400) | 27.3, 27.2.1 target (iKernel) | Experimental profile aligned with Galaxy S24 Exynos (`1080x2340@120` fallback, treble display/haptics, pitch scanout, proactive zram reclaim; hosted XNU stays 2D; [port notes](docs/port-handoff/s25-fe.md)). Awaiting first mainline phone boot. |
+| [Galaxy S23](docs/s23.md) (`SM-S911*`, SM8550) | 27.2.1 | Experimental. Contributor reported Home Screen, 120 fps compositing (default icons), touch, haptics, rotation, audio, Wi-Fi and return to One UI on `SM-S911U1` (iKernel); upstream switch verification pending. |
+| [Pixel 6 Pro](docs/pixel6pro.md) (`raven`, Tensor GS101) | 27.2.1 target | Experimental hosted-only 2D profile (`Mali-G78`, `1440x3120@120` fallback). Contributor reported boot without usable GPU acceleration; takeover is not supported. |
 | Galaxy S23+ / S23 Ultra (`SM-S916*`, `SM-S918*`, SM8550) | 27 target | Experimental profile only (Adreno 740, `hw-backend-haptics=treble`). No hardware boot confirmed. |
 | [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
@@ -191,7 +196,7 @@ Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/on
 | Area | Current status | Details |
 |---|---|---|
 | **Camera** | Working for still photos on the S24 Ultra, iOS 27.3. All four rear cameras and the front saved JPEGs. Apple RAW development was verified on wide and ultrawide. | [Phone evidence](docs/port-handoff/rear-hal.md) and [remaining checks](docs/camera-todo.md) |
-| **App Store, Apple ID, and FairPlay** | Only basic App Store browsing while signed out works. Apple ID (Apple Account) sign-in and verification do not work yet. FairPlay is not fully working; App Store downloads, purchases, and protected content are not supported. | [docs/userland.md](docs/userland.md) |
+| **App Store, Apple ID, and FairPlay** | In progress (host-tested only, not yet phone-booted). On-device `oneios-anisetted` (`:6969`, with `fpdec`), mandatory `sapd` (`:8099`, SAP + Absinthe/NAC), iOS 27 sign-in/sign-out compat shims, hosted XNU `0136`–`0139` (AMFI inject + FairPlay pager), and native iKernel FairPlayIOKit are integrated in source; hardware sign-in and FairPlay launch still await phone-boot validation. | [docs/userland.md](docs/userland.md), [docs/sapd.md](docs/sapd.md) |
 | **Audio & Safari video** | Speaker, volume keys, and HEVC encode work; slight audio crackles and Safari YouTube preroll stalls still being tuned | [docs/hardware.md](docs/hardware.md) §6 |
 | **Motion sensors** | Auto-brightness & flashlight work; general motion sensors bridge is still WIP | [docs/hardware.md](docs/hardware.md) §7 |
 | **Galaxy A56 GPU (`AMFI`)** | Boots iOS 16.5 to Lock Screen/SpringBoard; `OneiOSRadeonGL` `AMFI ns25/0xdd` fix tracked in [#98](https://github.com/akshaynexus/OneiOS/issues/98) | [docs/a56.md](docs/a56.md) |

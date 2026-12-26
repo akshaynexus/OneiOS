@@ -22,14 +22,14 @@ use onecamera::backend_hal::{
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
 
-use crate::config::GpuLevel;
+use crate::config::{GpuLevel, Haptics};
 
 use super::baseband_link::BasebandServer;
 use super::brightness_link::BrightnessServer;
 use super::bt_link::BtServer;
 use super::camera_link::{CameraServer, SharedCamera};
 use super::carplay_link::{CarPlayConfig, CarPlayServer};
-use super::cell_link::CellLink;
+use super::cell_link::{CellLink, DataOptions};
 use super::childlog::Event;
 use super::codec_link::{CodecConfig, CodecServer};
 use super::control_link::{BridgeState, Bridges, ControlReporter};
@@ -38,15 +38,25 @@ use super::gnss_link::GnssServer;
 use super::haptic::HapticServer;
 use super::kgsl_boost::KgslBoost;
 use super::mic_link::{self, MicLink};
-use super::net_uplink::NetUplink;
+use super::net_uplink::{CellOwner, NetUplink};
 use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
-use super::thermal_link::{AlsCallback, Environment, ThermalAlsLink, ThermalConfig};
+use super::thermal_link::{AlsCallback, Environment, ReturnCallback, ThermalAlsLink, ThermalConfig};
 use super::touch::{Reader, WakePolicy};
 use super::unixlink::{self, Watch};
 use super::wire::{self, TorchRequest, TorchStatus};
+
+/// Cloneable/Debug wrapper around [`ReturnCallback`] so [`Paths`] remains `Clone + Debug`.
+#[derive(Clone)]
+pub struct ReturnHook(pub ReturnCallback);
+
+impl std::fmt::Debug for ReturnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReturnHook(..)")
+    }
+}
 
 /// Where the bridge finds its helpers and ikernel's sockets.
 #[derive(Clone, Debug)]
@@ -63,7 +73,13 @@ pub struct Paths {
     pub torch_mode: TorchMode,
     pub s24_ultra: bool,
     pub s25_ultra: bool,
+    /// Session runs in Android takeover (`SessionMode::Takeover`), enabling the mandatory 55 °C battery safeguard.
+    pub takeover: bool,
+    /// Optional return callback for the mandatory 55 °C battery safeguard (standalone GSI falls back to SIGTERM).
+    pub on_return: Option<ReturnHook>,
     pub touch_wake: WakePolicy,
+    /// Haptics mode (`haptics=auto|sim|off`).
+    pub haptics: Haptics,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
     /// Where the microphone FIFOs go (`<parent of ikernel-root>`, `mic_link.rs`; empty: no microphone for iOS)
@@ -83,6 +99,8 @@ pub struct Paths {
     /// Opt-in gate for Boot #19 A/B validation (`native-cellular=1` / `ONEIOS_IKERNEL_BASEBAND=1`)
     pub baseband_enabled: bool,
     pub s25_pdn: bool,
+    /// Root of the S26 iOS 24C69 guest, for read-only CommCenter data-SIM selection sync.
+    pub s26_slot_preferences_root: Option<String>,
     /// Use simulated QRTR/QMUX endpoint (`ONEIOS_BASEBAND_SIM=1`, host tests)
     pub baseband_sim: bool,
     /// Host-served VideoToolbox paravirtualization codec socket (`<scratch>/codec.sock`, empty to disable)
@@ -135,7 +153,10 @@ impl Default for Paths {
             torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
             s25_ultra: false,
+            takeover: false,
+            on_return: None,
             touch_wake: WakePolicy::Disabled,
+            haptics: Haptics::Auto,
             haptic_socket: String::new(),
             mic_dir: String::new(),
             mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
@@ -146,6 +167,7 @@ impl Default for Paths {
             baseband_socket: String::new(),
             baseband_enabled: false,
             s25_pdn: false,
+            s26_slot_preferences_root: None,
             baseband_sim: false,
             codec_socket: String::new(),
             carplay_enabled: false,
@@ -355,13 +377,38 @@ impl Bridge {
             drop(mic.take());
             *mic = MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
         }
+        // Use the same policy for the QMI producer and the route consumer. In native
+        // mode an existing IMS/other-SIM rmnet isn't the requested data connection.
+        let native_pdn = self.paths.s25_pdn
+            && self.paths.baseband_enabled
+            && !self.paths.baseband_sim
+            && !self.paths.baseband_socket.is_empty()
+            && !self.paths.scratch.is_empty();
+        let cell_env = std::env::var("ONEIOS_CELL_DATA").ok();
+        let mut data = DataOptions::new(self.paths.baseband_enabled, cell_env.as_deref(), None);
+        let owner = if native_pdn {
+            CellOwner::NativePdn
+        } else if self.paths.cell_iradio && data.enabled {
+            CellOwner::IRadio
+        } else {
+            CellOwner::Legacy
+        };
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
             *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
-                NetUplink::start(&self.paths.scratch, root_parent, self.paths.s24_ultra);
+                NetUplink::start_with_policy(&self.paths.scratch, root_parent, self.paths.s24_ultra, owner);
         }
         if self.paths.cell_iradio {
-            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start();
+            // The uplink (just started) replans when the link's own bearer comes up (report 68: cell=[down]).
+            data.notifier =
+                self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(NetUplink::cell_notifier);
+            let cell = CellLink::start(data);
+            if cell.is_none() && owner == CellOwner::IRadio {
+                if let Some(uplink) = self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    uplink.iradio_start_failed();
+                }
+            }
+            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = cell;
         }
         let boost = KgslBoost::start(self.paths.gpu_level, self.paths.gpu_anim_hold_ms);
         if let (Some(k), Some(control)) = (&boost, &self.control) {
@@ -451,7 +498,8 @@ impl Bridge {
             *self.baseband.lock().unwrap_or_else(|e| e.into_inner()) = BasebandServer::start_configured(
                 self.paths.baseband_socket.clone(),
                 self.paths.baseband_sim,
-                self.paths.s25_pdn.then(|| self.paths.scratch.clone()),
+                native_pdn.then(|| self.paths.scratch.clone()),
+                self.paths.s26_slot_preferences_root.clone(),
             );
         }
         if !self.paths.codec_socket.is_empty() && !self.paths.bin.is_empty() {
@@ -487,6 +535,9 @@ impl Bridge {
         let tcfg = ThermalConfig {
             case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
             s25_ultra: self.paths.s25_ultra,
+            takeover: self.paths.takeover,
+            battery_safeguard: true,
+            on_return: self.paths.on_return.as_ref().map(|h| h.0.clone()),
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
                 .then(|| self.paths.guest_thermal_level_file.clone()),
@@ -507,8 +558,14 @@ impl Bridge {
         self.environmental_mask.store(available, Ordering::Relaxed);
         *self.sensors.lock().unwrap_or_else(|e| e.into_inner()) = s;
         if !self.paths.haptic_socket.is_empty() {
-            *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) =
-                HapticServer::start(self.paths.haptic_socket.clone());
+            *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) = match self.paths.haptics {
+                Haptics::Off => {
+                    logi!("ikernel: haptics: off (haptics=off): iOS gets no actuator");
+                    None
+                }
+                Haptics::Sim => HapticServer::start_sim(self.paths.haptic_socket.clone()),
+                Haptics::Auto => HapticServer::start(self.paths.haptic_socket.clone()),
+            };
         }
         if !self.paths.camera_socket.is_empty() {
             let helper = format!("{}/oneios-camera", self.paths.bin);
@@ -555,7 +612,7 @@ impl Bridge {
                 self.brightness_link.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             );
             let haptics = state_of(
-                !self.paths.haptic_socket.is_empty(),
+                self.paths.haptics != Haptics::Off && !self.paths.haptic_socket.is_empty(),
                 self.haptic.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             );
             let dt2w = self.input.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.dt2w_enabled());

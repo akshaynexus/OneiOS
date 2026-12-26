@@ -31,6 +31,9 @@ pub const COMPAT_DYLIBS: [&str; 3] =
 /// The in-tree FairPlay daemon companion, not Apple's FairPlay executable.
 pub const FAIRPLAY_COMPAT_DYLIB: &str = "liboneios-fairplay.dylib";
 
+/// The in-tree on-device Anisette/ADI provider (+ fpdec), clean-room C + mbedTLS (no Apple bytes).
+pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
+
 fn service_leaf(name: &str) -> bool {
     !name.is_empty()
         && name.len() < 48
@@ -359,7 +362,14 @@ pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
         let record = (|| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&fs::read(dir.join("xnu.macho.build.json"))?)?)
         })();
-        for patch in ["0118-fairplayiokit.patch", "0124-sapd-dyld-inject.patch"] {
+        for patch in [
+            "0118-fairplayiokit.patch",
+            "0124-sapd-dyld-inject.patch",
+            "0136-auth-store-amfi-inject.patch",
+            "0137-csops-entitlements-teamid.patch",
+            "0138-fairplay-pager.patch",
+            "0139-vm-apple-protect-decrypt-err.patch",
+        ] {
             let path = format!("kernel/patches/oneios-hosted/{patch}");
             let result = (|| -> Result<()> {
                 let ledger = record.as_ref().map_err(|e| anyhow!("invalid kernel record: {e:#}"))?;
@@ -377,7 +387,7 @@ pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
             }
             Ok((read(&bytes)?, fs::read_to_string(dir.join("gpuaddon.cdhashes"))?))
         })();
-        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB]) {
+        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON]) {
             let result = bundle
                 .as_ref()
                 .map_err(|e| anyhow!("invalid add-on pair: {e:#}"))
@@ -495,11 +505,16 @@ pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
 /// code signature (verified via `oneios_tweaks::macho::describe`) so a partial or unsigned build fails loudly.
 /// The FairPlay companion is optional for older manual add-ons, but required for a normal release.
 pub fn compat_files(dir: &Path) -> Result<Vec<AddonFile>> {
-    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 1);
-    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB]) {
+    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 2);
+    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON]) {
         let path = dir.join(name);
         let data = match std::fs::read(&path) {
-            Err(e) if name == FAIRPLAY_COMPAT_DYLIB && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e)
+                if matches!(name, FAIRPLAY_COMPAT_DYLIB | ANISETTE_DAEMON)
+                    && e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
             result => result.with_context(|| {
                 format!("{}: cannot read compat dylib (run `oneios-tool build guest compat` first)", path.display())
             })?,
@@ -588,19 +603,26 @@ mod tests {
         let patches = source.join("kernel/patches/oneios-hosted");
         fs::create_dir_all(&patches).unwrap();
         fs::create_dir_all(&secondary).unwrap();
-        let records: Vec<_> = ["0118-fairplayiokit.patch", "0124-sapd-dyld-inject.patch"]
-            .into_iter()
-            .map(|name| {
-                fs::write(patches.join(name), name).unwrap();
-                serde_json::json!({
-                    "path": format!("kernel/patches/oneios-hosted/{name}"),
-                    "sha256": format!("{:x}", sha2::Sha256::digest(name.as_bytes())),
-                })
+        let records: Vec<_> = [
+            "0118-fairplayiokit.patch",
+            "0124-sapd-dyld-inject.patch",
+            "0136-auth-store-amfi-inject.patch",
+            "0137-csops-entitlements-teamid.patch",
+            "0138-fairplay-pager.patch",
+            "0139-vm-apple-protect-decrypt-err.patch",
+        ]
+        .into_iter()
+        .map(|name| {
+            fs::write(patches.join(name), name).unwrap();
+            serde_json::json!({
+                "path": format!("kernel/patches/oneios-hosted/{name}"),
+                "sha256": format!("{:x}", sha2::Sha256::digest(name.as_bytes())),
             })
-            .collect();
+        })
+        .collect();
         let files: Vec<_> = COMPAT_DYLIBS
             .into_iter()
-            .chain([FAIRPLAY_COMPAT_DYLIB])
+            .chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON])
             .map(|name| file(&format!("addons/{name}"), &signed_macho(true)))
             .collect();
         let bytes = pack(&files).unwrap();

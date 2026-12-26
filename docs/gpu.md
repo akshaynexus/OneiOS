@@ -16,10 +16,16 @@ launching iKernel. Failure ends setup and the normal return path restores Androi
 
 Check for `reims-vgpu: hardware Metal via Vulkan on`, `gpu-host: hardware Metal ready on @oneios-ikernel-gpu`
 and `ikernel: scanout: first flip committed`. A GPU node or a standalone self-test cannot prove a working
-guest display. Confirm usable frames, input and return separately. Host-tested only.
+guest display. On the Galaxy S25 Ultra (`SM-S938B`), a macOS iKernel boot reached the visible desktop; WindowServer
+started, the first KMS flip committed, and the scanout log reported 0 dropped frames. This does not validate the S24
+Ultra or establish a performance baseline.
+
+The native GSI scanout window reserves eight callback slots after the standard
+64-bit ANativeWindow operations. Unsupported vendor queries return `-ENOSYS`.
+The host layout test checks the callback offset and total size. An OEM loader
+calling these slots still needs validation on that device.
 
 ## Hosted XNU graphics
-
 **Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
 `oneios-tool build guest metal`, `build all`, and `release` now default to
 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) (`24d15979`) for hosted XNU (`xnuhost`),
@@ -61,6 +67,33 @@ surviving clients and Mach rights.
 For a [bulk-only surface](../runtime/ikernel/PORTING.md#iosurface-attachment-publication),
 QuartzCore can copy an empty attachment dictionary before the first keyed
 write. The Rust IOSurface and IOKit host suites passed. Not booted.
+
+On the Xiaomi Mi A3 the iDroid graphics bundle uses the wire v3 Reims GPU host.
+The flashed GSI with the staged Turnip driver defaults to iDroid's
+`TU_DEBUG=sysmem,noubwc` on this profile. Both one-shot tests reached Home on 24C69.
+Explicit `TU_DEBUG` values take precedence. Set `ikernel-turnip-uncompressed=0`
+to restore `nocb,sysmem` or `TU_DEBUG=nocb` in the supervisor environment for
+automatic tile selection. The earlier compressed system-memory run reached
+SpringBoard launch and Setup, then the phone reset with
+`TZ-xpu-uio`. The reset cause remains open. UniXNU's native PM4 path described above
+targets other GPU generations and uses a different transport.
+
+With the rollback setting, `phone gsi service start --turnip-sysmem-once`
+requests iDroid's `TU_DEBUG=sysmem,noubwc` preset. This prevents Turnip from choosing
+UBWC for internal images and leaves Metal and Vulkan acceleration enabled. It also
+omits `nocb`, so this comparison cannot isolate compression as the cause of a reset.
+
+For a one-launch comparison, `phone gsi service start --turnip-auto-once`
+selects iDroid's `TU_DEBUG=noubwc` on the stopped Mi A3 GSI on B. The same
+Turnip driver can choose GMEM or system memory for each pass. This does not
+force tiling or change the persistent preset. Compare a sustained drag's
+guest SwapEnd gaps and KMS intervals with the same input and panel settings.
+
+Standalone GSIs with a staged driver now use the same unfenced SwapBegin
+pacing as the S24 Ultra. It bounds work before rendering when a previous
+frame is still queued. Event-bearing swaps keep their fence handling.
+Compare `SwapBegin` paced and timed-out counts, coalesced swaps and KMS
+intervals. Use `ikernel-swap-pacing=0` to restore unrestricted submission.
 
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
@@ -1182,7 +1215,13 @@ the pageout and the unmap storm on every core) and UniXNU-zizhan's measured chan
   `METAL2VULKAN_COMPILE_DEADLINE_S` (1-600). `CompileDeadline.inc` sets it to 120 s in non-`backboardd` clients by
   default while keeping `backboardd` at 20 s (preserving S24 Ultra's default frame-path behavior). Passing an explicit
   `boot-args-add=oneios-compile-s=SECONDS` (1-600) applies to all Metal clients including `backboardd`;
-  `oneios-compile-s=0` keeps 20 s everywhere. Host-tested only (not phone-booted).
+  `oneios-compile-s=0` keeps 20 s everywhere. The Galaxy S22+ host table row (`galaxy-s22-plus`,
+  `runtime/bridges/hw/host_device.rs`) adds `oneios-compile-s=120` by default (issue #551): the S22+ boot on main
+  `ffc5e6ed` in #485 logged `backboardd` exiting "Metal failed to build render pipeline" (`budget exceeded: Time` on
+  the lock screen's `spec=PBGRAXmw_A3S1Xhfu` pipeline) four times, backboardd[63] -> [411] -> [554] -> [689], each
+  respawn taking SpringBoard with it. A user's own `boot-args-add=oneios-compile-s=N` still wins; the S24 Ultra and
+  every other row keep `backboardd` at 20 s. Host-tested only (not phone-booted). Proof on an S22+: no
+  `Compile(Budget(Time))` among `backboardd`'s `oneios-gpu-text` lines and no `sheng-exit: backboardd` respawns.
 - **The display helper's buffers write-only** (the second round, from `docs/ports-2026-11-25-gpu.md` G1). The window's
   buffers are CPU-cached, and each `ANativeWindow_lock` and post cleaned and invalidated the CPU's caches over the whole
   18 MB buffer (YumikoHayamato/OneiOS cdb297bbf measured 85% of the helper's time in that maintenance on the S25, the
@@ -3791,4 +3830,4 @@ gralloc gives with 64-pixel-aligned rows (stride 4352 for 1080). The DPP then re
 bytes a row whatever its pitch, so the `galaxy-s24-exynos` row's `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1` makes the
 framebuffer as wide as the pitch (1088) and lets the plane's 1080-wide source rectangle crop the padding. Before the
 modeset the row also turns off the CRTC and the planes One UI's composer left on it. Phone-booted on an SM-S921B:
-a clean picture at 120 Hz on contributor builds that also included a separate memory experiment. This compatibility-only integration is not yet phone-tested.
+a clean picture at 120 Hz.

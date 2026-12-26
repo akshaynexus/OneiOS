@@ -56,14 +56,10 @@ static id oneios_transport_ports(id self, SEL cmd) {
   if ([ports isKindOfClass:[NSSet class]]) return [NSSet setWithObject:@"PortTypeBack"];
   return @[@"PortTypeBack"];
 }
-// The graph sees the physical frame on its wide source. Its optical base must
-// follow the delivered lens, otherwise BW crops an already-telephoto image as
-// though it came from the wide sensor.
-static float oneios_mux_camera_base_zoom(float base, uint32_t role) {
-  if (role == ONEIOS_ROLE_TELE3) return base * 3.0f;
-  if (role == ONEIOS_ROLE_TELE5) return base * 5.0f;
-  if (role == ONEIOS_ROLE_FRONT) return base * ONEIOS_FRONT_UI_BASE_ZOOM;
-  return base;
+// The graph sees the physical frame on its wide source. Use the effective
+// client-zoom base for the delivered lens (not requested role or EXIF ratio).
+static float oneios_mux_camera_base_zoom(float base, uint32_t clientBaseQ10000) {
+  return clientBaseQ10000 ? base * ((float)clientBaseQ10000 / 10000.0f) : base;
 }
 typedef float (*OneIOSStreamBaseZoom)(id, SEL);
 static OneIOSStreamBaseZoom oneios_original_stream_base;
@@ -74,11 +70,11 @@ static float oneios_graph_stream_base(id stream, float base) {
   // sensor's native field already matches that 1x view, so make the graph treat
   // 1.585 as its base instead of cropping the native stream by 1.585.
   if ([@"PortTypeFront" isEqual:oneios_still_get(stream, "portType")])
-    return oneios_mux_camera_base_zoom(base, ONEIOS_ROLE_FRONT);
-  uint32_t role = __atomic_load_n(&g_oneios_mux_frame_role, __ATOMIC_RELAXED);
-  if ((role != ONEIOS_ROLE_TELE3 && role != ONEIOS_ROLE_TELE5) ||
-      ![@"PortTypeBack" isEqual:oneios_still_get(stream, "portType")]) return base;
-  return oneios_mux_camera_base_zoom(base, role);
+    return base * ONEIOS_FRONT_UI_BASE_ZOOM;
+  if (![@"PortTypeBack" isEqual:oneios_still_get(stream, "portType")]) return base;
+  // Read one atomic snapshot. A requested but rejected lens must never crop
+  // the still-live viewfinder as though it came from an accepted tele stream.
+  return oneios_mux_camera_base_zoom(base, __atomic_load_n(&g_oneios_mux_client_base_q10000, __ATOMIC_RELAXED));
 }
 
 static float oneios_stream_base(id self, SEL cmd) {
@@ -125,8 +121,7 @@ static id oneios_select_master(id self, SEL cmd, id current, id stats, float zoo
     if (st) {
       BOOL multiplex = st->physicalRole == ONEIOS_ROLE_WIDE && st->groupWideBase > 0;
       if (multiplex && st->clientZoom != zoom) {
-        st->clientZoom = zoom;
-        oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, st->groupWideBase);
+        if (oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, st->groupWideBase)) st->clientZoom = zoom;
       }
       oneios_unlock_active_stream(st);
       if (multiplex) return current;

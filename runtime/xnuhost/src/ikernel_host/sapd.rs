@@ -25,10 +25,13 @@ fn staged_kit_dir(image: &Path) -> Option<PathBuf> {
     kit.join("sapd-ios").is_file().then_some(kit)
 }
 
-fn has_any_source(image: &Path, kit: Option<&Path>) -> bool {
+fn has_any_source(image: &Path, kit: Option<&Path>, runtime: &Path) -> bool {
     image.join("kernel.kc.gpuaddon").is_file()
         || image.join("overlay/userland/sapd/oneios/enabled/sapd").is_file()
         || kit.is_some()
+        || runtime.join("kernel/gpuaddon").is_file()
+        || runtime.join("kernel/24C69/gpuaddon").is_file()
+        || runtime.join("kernel/24A446/gpuaddon").is_file()
 }
 
 pub(super) fn start(config: &Config) -> Option<Session> {
@@ -58,19 +61,30 @@ pub(super) fn start(config: &Config) -> Option<Session> {
 
 fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let image = Path::new(&config.image);
+    let runtime = Path::new(&config.runtime);
     let kit = staged_kit_dir(image);
-    if !has_any_source(image, kit.as_deref()) {
+    if !has_any_source(image, kit.as_deref(), runtime) {
         logi!(
-            "ikernel: sapd: off (no staged SAPD kit in {}/kernel.kc.gpuaddon, {}/overlay/userland/sapd, or /data/sapd-kit)",
+            "ikernel: sapd: off (no staged SAPD kit in {}/kernel.kc.gpuaddon, {}/overlay/userland/sapd, /data/sapd-kit, or {}/kernel/gpuaddon)",
             image.display(),
-            image.display()
+            image.display(),
+            runtime.display()
         );
         return Ok(None);
     }
     let root = Path::new(&config.ikernel.root).canonicalize()?;
     let out = Path::new(&config.ikernel.scratch).join("native-sapd");
     let mut cmd = Command::new(Path::new(&config.runtime).join("bin/oneios-tool"));
-    cmd.arg("sapd").arg("native").arg("--image").arg(image).arg("--root").arg(&root).arg("--out").arg(&out);
+    cmd.arg("sapd")
+        .arg("native")
+        .arg("--image")
+        .arg(image)
+        .arg("--root")
+        .arg(&root)
+        .arg("--out")
+        .arg(&out)
+        .arg("--runtime")
+        .arg(&config.runtime);
     if let Some(kit) = &kit {
         cmd.arg("--kit").arg(kit);
     }
@@ -91,21 +105,85 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let mut session = Session(Vec::new());
     session.bind(&out.join("payload"), &payload)?;
     session.bind(&out.join("launchd.plist"), &cache)?;
-    logi!("ikernel: sapd: {}: org.oneios.sapd and Mescal client mounted read-only", reply.trim());
+    let has_sapd = out.join("payload/sapd-ios").is_file();
+    let has_anisette = out.join("payload/oneios-anisetted").is_file();
+    let has_nac = out.join("payload/sapd-home/fp-engines/AOSKit_x86_64").is_file()
+        || out.join("payload/sapd-home/fp-engines/AOSKit_x86_64.zlib").is_file()
+        || out.join("payload/sapd-home/fp-engines/AppleAccount_26A434").is_file();
+    if has_sapd && has_anisette {
+        logi!(
+            "ikernel: sapd: {}: org.oneios.sapd ({}), com.oneios.anisetted (127.0.0.1:6969) and compat shims mounted read-only",
+            reply.trim(),
+            if has_nac { "SAP + NAC ready" } else { "SAP only, no NAC slice" }
+        );
+    } else if has_anisette {
+        logi!(
+            "ikernel: sapd: {}: com.oneios.anisetted (127.0.0.1:6969) and compat shims mounted read-only (no sapd-ios)",
+            reply.trim()
+        );
+    } else {
+        logi!(
+            "ikernel: sapd: {}: org.oneios.sapd and Mescal client mounted read-only (no oneios-anisetted)",
+            reply.trim()
+        );
+    }
     Ok(Some(session))
+}
+
+fn ensure_guest_state_dir(oneios_dir: &Path, name: &str) -> io::Result<()> {
+    let dir = oneios_dir.join(name);
+    if !dir.try_exists()? {
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other(format!("guest SAPD state path {name} crosses a link")));
+    }
+    // Match ikernel's guest owner xattr (`user.idroid.owner` = [501, 501] mobile:mobile) so oneios-anisetted
+    // and sapd-ios (both running as mobile) can read/write ADI state and FairPlay credentials. Ignore ENOTSUP
+    // on filesystems without user xattrs because ikernel's darwin::owner_for_path also defaults these paths to mobile.
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(c_path) = CString::new(dir.as_os_str().as_encoded_bytes()) {
+            let owner: [u32; 2] = [501, 501];
+            // SAFETY: c_path is NUL-terminated and owner points to 8 valid bytes.
+            unsafe {
+                libc::lsetxattr(
+                    c_path.as_ptr(),
+                    c"user.idroid.owner".as_ptr(),
+                    owner.as_ptr().cast(),
+                    std::mem::size_of_val(&owner),
+                    0,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn mountpoint(root: &Path) -> io::Result<PathBuf> {
     let mut dir = root.to_owned();
-    for part in ["private", "var", "oneios", "native-sapd"] {
+    for part in ["private", "var", "oneios"] {
         dir.push(part);
-        if !dir.try_exists()? && matches!(part, "oneios" | "native-sapd") {
+        if !dir.try_exists()? && part == "oneios" {
             fs::create_dir(&dir)?;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
         }
         if !dir.symlink_metadata()?.is_dir() {
             return Err(io::Error::other("guest SAPD mountpoint crosses a link"));
         }
+    }
+    // Pre-create mobile-writable state dirs under root-owned /private/var/oneios so oneios-anisetted and
+    // sapd-ios never fail with EACCES trying to mkdir inside /private/var/oneios (issue #563).
+    ensure_guest_state_dir(&dir, "adi")?;
+    ensure_guest_state_dir(&dir, "fairplay")?;
+    dir.push("native-sapd");
+    if !dir.try_exists()? {
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+    }
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("guest SAPD mountpoint crosses a link"));
     }
     Ok(dir)
 }
@@ -161,23 +239,31 @@ mod tests {
         let base = std::env::temp_dir().join(format!("xh-sapd-src-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let image = base.join("image");
+        let runtime = base.join("runtime");
         fs::create_dir_all(&image).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
         assert!(staged_kit_dir(&image).is_none());
-        assert!(!has_any_source(&image, None));
+        assert!(!has_any_source(&image, None, &runtime));
 
         // Sibling sapd-kit directory (e.g. /data/sapd-kit next to /data/image).
         let kit = base.join("sapd-kit");
         fs::create_dir_all(&kit).unwrap();
         fs::write(kit.join("sapd-ios"), b"bin").unwrap();
         assert_eq!(staged_kit_dir(&image).as_deref(), Some(kit.as_path()));
-        assert!(has_any_source(&image, Some(kit.as_path())));
+        assert!(has_any_source(&image, Some(kit.as_path()), &runtime));
 
-        // Removing sapd-kit leaves no source until overlay or sidecar is present.
+        // Removing sapd-kit leaves no source until runtime gpuaddon, overlay, or sidecar is present.
         fs::remove_dir_all(&kit).unwrap();
-        assert!(!has_any_source(&image, staged_kit_dir(&image).as_deref()));
+        assert!(!has_any_source(&image, staged_kit_dir(&image).as_deref(), &runtime));
+        fs::create_dir_all(runtime.join("kernel")).unwrap();
+        fs::write(runtime.join("kernel/gpuaddon"), b"addon").unwrap();
+        assert!(has_any_source(&image, None, &runtime));
+        fs::remove_file(runtime.join("kernel/gpuaddon")).unwrap();
+        assert!(!has_any_source(&image, None, &runtime));
+
         fs::create_dir_all(image.join("overlay/userland/sapd/oneios/enabled")).unwrap();
         fs::write(image.join("overlay/userland/sapd/oneios/enabled/sapd"), b"").unwrap();
-        assert!(has_any_source(&image, None));
+        assert!(has_any_source(&image, None, &runtime));
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -191,6 +277,12 @@ mod tests {
         assert!(!base.join("native-sapd").exists());
         fs::remove_file(guest.join("private/var/oneios")).unwrap();
         assert_eq!(mountpoint(&guest).unwrap(), guest.join("private/var/oneios/native-sapd"));
+        assert!(guest.join("private/var/oneios/adi").symlink_metadata().unwrap().is_dir());
+        assert!(guest.join("private/var/oneios/fairplay").symlink_metadata().unwrap().is_dir());
+        // Symlinked adi state directory is rejected.
+        fs::remove_dir(guest.join("private/var/oneios/adi")).unwrap();
+        std::os::unix::fs::symlink(&base, guest.join("private/var/oneios/adi")).unwrap();
+        assert!(mountpoint(&guest).is_err());
         fs::remove_dir_all(base).unwrap();
     }
 

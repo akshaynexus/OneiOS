@@ -100,6 +100,23 @@ pub const OC_ROLE_TELE3: u32 = Role::Tele3 as u32;
 pub const OC_ROLE_TELE5: u32 = Role::Tele5 as u32;
 pub const OC_ROLE_OTHER: u32 = Role::Other as u32;
 
+/// Optional helper/host feature map in the unused `Kind::Cameras` header fields:
+/// `c = FVM1`, `seq = bits`. The OcCamera array stays byte-for-byte compatible.
+/// Each named role has 12 bits: normal-session YUV geometry × fixed AE range.
+/// This is requestability, not evidence of sustained capture or encoded FPS.
+pub const FIXED_VIDEO_MAP_V1: u32 = u32::from_le_bytes(*b"FVM1");
+pub const FIXED_VIDEO_SIZES: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (3840, 2160)];
+pub const FIXED_VIDEO_RATES: [u32; 4] = [24, 30, 60, 120];
+
+pub fn fixed_video_mode_bit(role: u32, width: u32, height: u32, fps: u32) -> Option<u64> {
+    if !(OC_ROLE_WIDE..=OC_ROLE_TELE5).contains(&role) {
+        return None;
+    }
+    let size = FIXED_VIDEO_SIZES.iter().position(|&wh| wh == (width, height))?;
+    let rate = FIXED_VIDEO_RATES.iter().position(|&hz| hz == fps)?;
+    Some(1 << (((role - 1) as usize * FIXED_VIDEO_SIZES.len() + size) * FIXED_VIDEO_RATES.len() + rate))
+}
+
 /// Y plane, then interleaved CbCr at half size; rows `stride` apart.
 pub const OC_FMT_NV12: u32 = 1;
 /// Opt-in still lane only. RAW1 calibration followed by packed little-endian Bayer samples.
