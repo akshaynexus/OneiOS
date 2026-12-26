@@ -161,6 +161,45 @@ pub fn get() -> &'static Identity {
     unsafe { &*IDENTITY.get() }
 }
 
+// Presentation only. All profile and hardware decisions use the installed root.
+static DISPLAY_MODEL: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+
+fn valid_model(model: &[u8]) -> bool {
+    let Some(mut numbers) = [b"iPhone".as_slice(), b"iPad", b"iPod"]
+        .into_iter()
+        .find_map(|p| model.strip_prefix(p))
+        .map(|s| s.split(|&b| b == b','))
+    else {
+        return false;
+    };
+    let component = |s: &[u8]| matches!(s, [b'1'..=b'9'] | [b'1'..=b'9', b'0'..=b'9']);
+    numbers.next().is_some_and(component) && numbers.next().is_some_and(component) && numbers.next().is_none()
+}
+
+pub fn configure_device_model(model: &CStr) -> bool {
+    ios() && valid_model(model.to_bytes()) && DISPLAY_MODEL.set(model.to_owned()).is_ok()
+}
+
+pub fn model_override() -> Option<&'static CStr> {
+    DISPLAY_MODEL.get().map(|s| s.as_c_str())
+}
+
+pub fn displayed_model() -> &'static CStr {
+    model_override().unwrap_or_else(|| get().machine())
+}
+
+#[test]
+fn model_override_requires_canonical_mobile_identifiers() {
+    for valid in [c"iPhone18,2", c"iPad1,1", c"iPod99,99"] {
+        assert!(valid_model(valid.to_bytes()));
+    }
+    for bad in
+        [c"Mac1,1", c"iPhone", c"iPhone0,1", c"iPad1,01", c"iPod100,2", c"iPad1,1,1", c"iPhone1,-2", c"iPhone18,2 "]
+    {
+        assert!(!valid_model(bad.to_bytes()));
+    }
+}
+
 pub fn display_scale() -> u32 {
     SCALE.load(Ordering::Relaxed)
 }

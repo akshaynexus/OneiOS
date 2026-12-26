@@ -283,6 +283,20 @@ struct PlatformIdentity {
 
 static g_platform_identity: Global<Option<PlatformIdentity>> = Global::new(None);
 
+fn apply_display_model(nodes: &mut [Node], dt_root: c_int, board: &CStr, model: &CStr) {
+    let data = vbytes(model.to_bytes_with_nul());
+    let compatible = vbytes(&[board.to_bytes_with_nul(), model.to_bytes_with_nul(), b"AppleARM\0"].concat());
+    for (i, n) in nodes.iter_mut().enumerate() {
+        if i as c_int == dt_root || n.cls == b"AppleARMPE" || conforms(n, b"IOPlatformExpert") {
+            set_prop(&mut n.props, b"model", data.clone());
+            set_prop(&mut n.props, b"compatible", compatible.clone());
+        }
+        if n.name == b"product" {
+            set_prop(&mut n.props, b"sub-product-type", data.clone());
+        }
+    }
+}
+
 fn apply_platform_identity(nodes: &mut [Node], dt_root: c_int, id: &PlatformIdentity) {
     let platform = nodes
         .iter()
@@ -2283,6 +2297,10 @@ fn build_registry() {
         for node in building_nodes().iter_mut().filter(|n| n.name == b"product") {
             apply_panel_shape(&mut node.props, true, kPanelWidth(), kPanelHeight(), identity::display_scale());
         }
+    }
+    if let Some(model) = identity::model_override() {
+        let dt_root = reg().g_dt_root;
+        apply_display_model(building_nodes(), dt_root, identity::get().board(), model);
     }
     // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
     if identity::display_scale() != 3 {
@@ -9919,6 +9937,23 @@ mod tests {
         assert_eq!(table.get(i).unwrap().state.try_lock().unwrap().notify[2], 9);
         assert_eq!(table.add(Connection::new(4, 7)), hole + 1);
         assert!(table.get(hole).is_none());
+    }
+
+    #[test]
+    fn model_display_metadata_preserves_root_board_and_hardware_fields() {
+        let mut nodes = [
+            Node { cls: b"AppleARMPE".to_vec(), ..Default::default() },
+            Node::default(),
+            Node { name: b"product".to_vec(), ..Default::default() },
+        ];
+        set_prop(&mut nodes[2].props, b"fdr-product-type", vbytes(b"iPhone14,7\0"));
+        apply_display_model(&mut nodes, 1, c"D27AP", c"iPhone18,2");
+        for n in &nodes[..2] {
+            assert_eq!(n.props.get(b"model").unwrap().s, b"iPhone18,2\0");
+            assert_eq!(n.props.get(b"compatible").unwrap().s, b"D27AP\0iPhone18,2\0AppleARM\0");
+        }
+        assert_eq!(nodes[2].props.get(b"sub-product-type").unwrap().s, b"iPhone18,2\0");
+        assert_eq!(nodes[2].props.get(b"fdr-product-type").unwrap().s, b"iPhone14,7\0");
     }
 
     #[test]

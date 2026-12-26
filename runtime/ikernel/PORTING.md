@@ -11,6 +11,12 @@ The native `--phone-display WxH@SCALE` parser accepts a requested height of up
 to 22.5:9 rounded to even points, including `720x1800@2` and `1080x2700@3`.
 The normal device profiles and the separate Ultra canvas stay unchanged.
 
+The optional native `--device-model iPhone18,2` switch changes the model label
+for one boot of an iOS root. Accepted names use iPhone, iPad or iPod followed by
+two comma-separated integers from 1 through 99 without leading zeros. Omitting
+the option restores the installed label. The model participates in cache invalidation.
+The root controls the board, panel, firmware and provisioning identity throughout.
+
 ## Registry-backed boot UUID
 
 [`kern.bootuuid`](https://github.com/tiann/iDroid/commit/6e739b2a) names the

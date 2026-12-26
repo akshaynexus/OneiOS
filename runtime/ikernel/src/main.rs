@@ -144,6 +144,18 @@ pub(crate) fn sync_display_mode_cache(
     scale: u32,
     notch: bool,
 ) -> bool {
+    sync_model_cache(root, width, height, scale, notch, identity::phone(), identity::model_override())
+}
+
+fn sync_model_cache(
+    root: &std::path::Path,
+    width: u32,
+    height: u32,
+    scale: u32,
+    notch: bool,
+    phone: bool,
+    model: Option<&std::ffi::CStr>,
+) -> bool {
     if width == 0 || height == 0 || scale == 0 {
         return false;
     }
@@ -154,19 +166,24 @@ pub(crate) fn sync_display_mode_cache(
     } else {
         "-notch"
     };
-    let mode = format!("{width}x{height}@{scale}{shape}\n");
+    let label = model.map_or_else(String::new, |m| format!("|{}|v2", m.to_string_lossy()));
+    let mode = format!("{width}x{height}@{scale}{shape}{label}\n");
     let marker_dir = match root.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => std::path::Path::new("."),
     };
     let marker = marker_dir.join("display-mode");
+    let clear_override = !phone && model.is_none();
     if let Ok(meta) = std::fs::symlink_metadata(&marker) {
-        if meta.file_type().is_symlink() {
+        if !meta.file_type().is_file() {
             return false;
         }
-        if std::fs::read_to_string(&marker).ok().as_deref() == Some(mode.as_str()) {
+        let previous = std::fs::read_to_string(&marker).unwrap_or_default();
+        if previous == mode || (clear_override && !previous.ends_with("|v2\n")) {
             return false;
         }
+    } else if clear_override {
+        return false;
     }
 
     let remove_regular_file = |p: &std::path::Path| -> bool {
@@ -199,7 +216,11 @@ pub(crate) fn sync_display_mode_cache(
         }
     }
 
-    ok && std::fs::write(&marker, mode.as_bytes()).is_ok()
+    ok && if clear_override {
+        std::fs::remove_file(marker).is_ok()
+    } else {
+        std::fs::write(&marker, mode.as_bytes()).is_ok()
+    }
 }
 
 #[cfg(not(test))]
@@ -230,7 +251,7 @@ mod main_cpp {
 
     fn usage() -> ! {
         let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path,mach,launch] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
-[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] \
+[--phone-display WxH@SCALE] [--device-model iPhoneN,M|iPadN,M|iPodN,M] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] \
 [--gpu SOCKET | --gpu-record FILE | --gpu-engine reims|nativemetal] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
 [--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] \
 [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... [--gamepad SLOT VID PID FLAGS UUID NAME]... \
@@ -341,6 +362,7 @@ mod main_cpp {
             }
             let mut root: *const c_char = null();
             let mut display: *const c_char = null();
+            let mut device_model: *const c_char = null();
             let mut gpu_record: *const c_char = null();
             let mut gpu_host: *const c_char = null();
             let mut gpu_engine_nativemetal = false;
@@ -426,6 +448,9 @@ mod main_cpp {
                 } else if eq(a, c"--pid") && has {
                     i += 1;
                     first_pid = atoi(arg(i));
+                } else if eq(a, c"--device-model") && has && device_model.is_null() {
+                    i += 1;
+                    device_model = arg(i);
                 } else if eq(a, c"--phone-display") && has {
                     i += 1;
                     display = arg(i);
@@ -598,6 +623,9 @@ mod main_cpp {
                 path::set_shm_parent(cstr(scratch));
             }
             path::set_root(cstr(root));
+            if !device_model.is_null() && !identity::configure_device_model(cstr(device_model)) {
+                usage();
+            }
             crate::carplay::init_from_env();
             if !carplay_socket.is_null() || !avc_socket.is_null() {
                 crate::carplay::set_enabled(true);
@@ -633,7 +661,7 @@ mod main_cpp {
             crate::threads::set_ui_nice_floor(
                 std::env::var_os("ONEIOS_UI_NICE_FLOOR").as_deref() == Some(std::ffi::OsStr::new("1")),
             );
-            if identity::phone() && eq(program, c"/sbin/launchd") {
+            if identity::ios() && eq(program, c"/sbin/launchd") {
                 let phone = identity::get();
                 let width = match iokit::g_panel_width.load(Ordering::Relaxed) {
                     0 => phone.panel_width,
@@ -887,6 +915,23 @@ mod tests {
         assert!(!sync_display_mode_cache(&root, 1080, 2340, 3, false));
         assert!(victim.exists(), "symlink target outside root must never be unlinked");
         assert!(!dir.path().join("display-mode").exists());
+    }
+
+    #[test]
+    fn model_changes_refresh_once_and_ordinary_tablets_need_no_marker() {
+        let dir = TempDir::new("display-model");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let update = |phone, model| super::sync_model_cache(&root, 1170, 2532, 3, false, phone, model);
+        assert!(!update(false, None));
+        assert!(update(false, Some(c"iPhone18,2")));
+        assert!(!update(false, Some(c"iPhone18,2")));
+        assert!(update(false, Some(c"iPad9,1")));
+        assert!(update(false, None));
+        assert!(!dir.path().join("display-mode").exists());
+        assert!(update(true, Some(c"iPad9,1")));
+        assert!(update(true, None));
+        assert!(!update(true, None));
     }
 
     #[test]
