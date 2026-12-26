@@ -41,6 +41,7 @@ pub(crate) struct Interface {
     pub stats_out: [u64; 3],
     cookie: u64,
     routes: u8,
+    owner_pid: i32,
 }
 
 impl Interface {
@@ -838,7 +839,7 @@ pub(crate) fn bind_control(fd: c_int, sa: &[u8]) -> Sys {
             return Err(d::EINVAL_);
         }
         let available = |slot: usize| {
-            s.slots[slot].index == 0 && !s.pending.iter().any(|p| p.cookie != 0 && p.bound_unit == slot as u32 + 1)
+            s.slots[slot].owner_pid == 0 && !s.pending.iter().any(|p| p.cookie != 0 && p.bound_unit == slot as u32 + 1)
         };
         let slot = if unit == 0 {
             (0..SLOTS).find(|&slot| available(slot))
@@ -913,9 +914,10 @@ pub(crate) fn connect(fd: c_int, sa: &[u8]) -> Sys {
         return Sys::fail(d::EBADF_);
     }
     // Reserve a slot while holding the shared lock. Explicit units are 1-based.
+    let owner_pid = crate::proc::self_pid();
     let reserved = with_state(|s| {
         let available = |slot: usize| {
-            s.slots[slot].index == 0
+            s.slots[slot].owner_pid == 0
                 && !s
                     .pending
                     .iter()
@@ -926,7 +928,8 @@ pub(crate) fn connect(fd: c_int, sa: &[u8]) -> Sys {
         } else {
             (unit as usize).checked_sub(1).filter(|&n| n < SLOTS && available(n))
         }?;
-        s.slots[slot].index = IFINDEX_BASE + slot as u32;
+        // Keep a reservation invisible to interface lookups until connected.
+        s.slots[slot] = Interface { owner_pid, ..Interface::default() };
         Some(slot)
     })
     .flatten();
@@ -987,6 +990,7 @@ pub(crate) fn connect(fd: c_int, sa: &[u8]) -> Sys {
                 stats_out: [0; 3],
                 cookie: cookie.unwrap(),
                 routes: 0,
+                owner_pid,
             };
             if let Some(p) = s.pending.iter_mut().find(|p| p.cookie == pending.cookie) {
                 p.cookie = 0;
@@ -1009,7 +1013,7 @@ pub(crate) fn connect(fd: c_int, sa: &[u8]) -> Sys {
         Ok(())
     })();
     if let Err(e) = result {
-        with_state(|s| s.slots[slot].index = 0);
+        with_state(|s| retire_slot(s, slot, owner_pid));
         return Sys::fail(e);
     }
     set_inert_ctl(fd, false);
@@ -1019,7 +1023,36 @@ pub(crate) fn connect(fd: c_int, sa: &[u8]) -> Sys {
     Sys::ok(0)
 }
 
+fn retire_slot(s: &mut State, slot: usize, owner_pid: i32) -> Option<Interface> {
+    if owner_pid <= 0 || s.slots[slot].owner_pid != owner_pid {
+        return None;
+    }
+    let old = core::mem::take(&mut s.slots[slot]);
+    if old.index != 0 {
+        for route in &mut s.guest_routes {
+            if route.index == old.index {
+                route.index = 0;
+            }
+        }
+        let count = s.guest_routes.iter().filter(|r| r.index >= IFINDEX_BASE).count();
+        s.route_generation = s.route_generation.wrapping_add(1);
+        s.route_count.store(count, Ordering::Release);
+    }
+    Some(old)
+}
+
+// The packet pump is a thread of the connecting guest. A killed process
+// never runs its pump epilogue. Guest PIDs remain unique across slot reuse.
+pub(crate) fn process_exit(pid: i32) {
+    let retired = with_state(|s| (0..SLOTS).filter_map(|slot| retire_slot(s, slot, pid)).collect::<Vec<_>>());
+    // Do not wait for netlink ACKs while holding a shared registry lock.
+    for info in retired.into_iter().flatten() {
+        remove_routes(&info);
+    }
+}
+
 fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
+    let owner_pid = crate::proc::self_pid();
     let header = if flags & 4 != 0 { 20 } else { 4 };
     let mut outbound = vec![0u8; 65535 + header];
     let mut inbound = vec![0u8; 65535 + header];
@@ -1064,10 +1097,10 @@ fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
             if out_len != 0 && pollfds[1].revents & libc::POLLOUT != 0 {
                 let sent = libc::send(peer, outbound.as_ptr().cast(), out_len, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL);
                 if sent == out_len as isize {
-                    count_packet(slot, false, (out_len - header) as u64, false);
+                    count_packet(slot, owner_pid, false, (out_len - header) as u64, false);
                     out_len = 0;
                 } else if sent >= 0 || !matches!(errno(), libc::EAGAIN | libc::EINTR) {
-                    count_packet(slot, false, 0, true);
+                    count_packet(slot, owner_pid, false, 0, true);
                     logf!("ikernel: utun peer send failed result %d errno %d", sent, errno());
                     break;
                 }
@@ -1087,39 +1120,27 @@ fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
             if in_len != 0 && pollfds[0].revents & libc::POLLOUT != 0 {
                 let written = libc::write(tun, inbound[header..].as_ptr().cast(), in_len);
                 if written == in_len as isize {
-                    count_packet(slot, true, in_len as u64, false);
+                    count_packet(slot, owner_pid, true, in_len as u64, false);
                     in_len = 0;
                 } else if written >= 0 || !matches!(errno(), libc::EAGAIN | libc::EINTR) {
-                    count_packet(slot, true, 0, true);
+                    count_packet(slot, owner_pid, true, 0, true);
                     logf!("ikernel: utun write failed result %d errno %d", written, errno());
                     break;
                 }
             }
         }
-        with_state(|s| {
-            remove_routes(&s.slots[slot]);
-            let index = s.slots[slot].index;
-            for route in &mut s.guest_routes {
-                if route.index == index {
-                    route.index = 0;
-                }
-            }
-            let count = s.guest_routes.iter().filter(|r| r.index >= IFINDEX_BASE).count();
-            if count != s.route_count.load(Ordering::Relaxed) {
-                s.route_generation = s.route_generation.wrapping_add(1);
-            }
-            s.route_count.store(count, Ordering::Release);
-            s.slots[slot].index = 0;
+        with_state(|s| retire_slot(s, slot, owner_pid)).flatten().into_iter().for_each(|info| {
+            remove_routes(&info);
         });
         close(peer);
         close(tun);
     }
 }
 
-fn count_packet(slot: usize, input: bool, bytes: u64, error: bool) {
+fn count_packet(slot: usize, owner_pid: i32, input: bool, bytes: u64, error: bool) {
     with_state(|s| {
         let i = &mut s.slots[slot];
-        if i.index == 0 || i.ext_stats {
+        if i.owner_pid != owner_pid || i.index == 0 || i.ext_stats {
             return;
         }
         let stats = if input { &mut i.stats_in } else { &mut i.stats_out };
@@ -1505,6 +1526,30 @@ pub(crate) fn sockopt(fd: c_int, level: c_int, opt: c_int, addr: u64, len: u64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dead_pump_releases_only_its_own_routes_and_reservations() {
+        // SAFETY: the shared registry is zero initialized at boot.
+        let mut state: State = unsafe { zeroed() };
+        state.slots[0] = Interface { index: IFINDEX_BASE, owner_pid: 5, routes: 3, ..Default::default() };
+        state.slots[1] = Interface { index: IFINDEX_BASE + 1, owner_pid: 7, ..Default::default() };
+        state.slots[2].owner_pid = 5;
+        state.guest_routes[0].index = IFINDEX_BASE;
+        state.guest_routes[1].index = IFINDEX_BASE;
+        state.guest_routes[2].index = IFINDEX_BASE + 1;
+        state.guest_routes[3].index = bsd_if::IFINDEX_WIFI;
+        state.route_count.store(3, Ordering::Relaxed);
+        assert_eq!(retire_slot(&mut state, 0, 5).unwrap().routes, 3);
+        assert_eq!(retire_slot(&mut state, 2, 5).unwrap().index, 0);
+        assert_eq!(state.slots[2].owner_pid, 0);
+        assert_eq!(state.route_count.load(Ordering::Acquire), 1);
+        assert_eq!(state.guest_routes[2].index, IFINDEX_BASE + 1);
+        assert_eq!(state.guest_routes[3].index, bsd_if::IFINDEX_WIFI);
+        state.slots[0] = Interface { index: IFINDEX_BASE, owner_pid: 9, ..Default::default() };
+        assert!(retire_slot(&mut state, 0, 5).is_none());
+        assert_eq!(state.slots[0].owner_pid, 9);
+        assert_eq!(state.route_generation, 1);
+    }
 
     #[test]
     fn necp_route_snapshot_only_includes_live_up_interfaces() {

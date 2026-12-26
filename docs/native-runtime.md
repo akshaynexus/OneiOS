@@ -472,6 +472,9 @@ Other applications' DNS remains subject to the guest routes. Loopback proxy conn
 and the provider's own transport sockets select the physical uplink before
 guest tunnel policies are evaluated. The proxy removes its rules when the control socket closes,
 and the supervisor removes matching orphan rules after a session stops.
+If the process hosting the packet pump dies, its reaper also retires the
+interface and its guest routes, invalidates the route cache and removes
+that tunnel's host rules. A late exit cannot retire another owner's unit.
 The packet bridge keeps one pending packet per direction when a write would
 block, and waits for write readiness before retrying. This bounds buffering
 while applying backpressure to the sender.

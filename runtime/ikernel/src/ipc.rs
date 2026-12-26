@@ -3447,6 +3447,9 @@ pub fn become_task(t: c_int) {
 
 /// A late reaper must not destroy another process that reused the slot.
 pub fn task_destroy(t: c_int, pid: i32) {
+    // The guest PID is unique even when the task slot has been reused.
+    // Retiring its tunnel may wait for netlink, so do it outside IpcHold.
+    crate::bsd_net::utun::process_exit(pid);
     let _h = IpcHold::new();
     let tk = task_ptr(t);
     // SAFETY: hold g->lock.
