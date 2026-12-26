@@ -1688,6 +1688,9 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
         }
         2 | 3 => {
             // lock / unlock (id, options, seed*): writers change the seed
+            if p[2] != 0 && !vm::range_in_guest(p[2], 4) {
+                return kIOReturnBadArgument as u32 as u64;
+            }
             let mut l = Local::default();
             if !local(id, &mut l) {
                 return not_found;
@@ -2752,11 +2755,18 @@ mod tests {
         assert_eq!(uc.load(Ordering::SeqCst), 0);
 
         // Writable unlock bumps seed; read-only unlock does not.
-        let mut seed_out = 0u32;
-        assert_eq!(trap(3, &[id as u64, 1 /* read_only */, &mut seed_out as *mut u32 as u64]), 0);
-        assert_eq!(seed_out, 0);
-        assert_eq!(trap(3, &[id as u64, 0 /* write */, &mut seed_out as *mut u32 as u64]), 0);
-        assert_eq!(seed_out, 1);
+        for op in [2, 3] {
+            for bad in [1, vm::kGuestHi - 3, u64::MAX] {
+                assert_eq!(trap(op, &[id as u64, 0, bad]), kIOReturnBadArgument as u32 as u64);
+            }
+        }
+        let seed_out = vm::test_guest_page() + 1;
+        // SAFETY: seed_out has four bytes on our private writable guest page.
+        let seed = || unsafe { core::ptr::read_unaligned(seed_out as *const u32) };
+        assert_eq!(trap(3, &[id as u64, 1 /* read_only */, seed_out]), 0);
+        assert_eq!(seed(), 0);
+        assert_eq!(trap(3, &[id as u64, 0 /* write */, seed_out]), 0);
+        assert_eq!(seed(), 1);
 
         {
             let _hold = local_hold();

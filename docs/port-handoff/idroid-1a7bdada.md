@@ -49,7 +49,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`7ac7051f`](https://github.com/tiann/iDroid/commit/7ac7051f4e547b845747c5df20b5d98196238974) | validate guest buffer pointers and return EFAULT | Open in Rust. `bsd_fs.cpp` |
 | [`9b349bda`](https://github.com/tiann/iDroid/commit/9b349bda03f7e00667f14e44c0d64ac7cef06f64) | bound Reader strings, BinParser depth, and property buffer copies | Open in Rust. `iokit.cpp` |
 | [`8e5cc2a0`](https://github.com/tiann/iDroid/commit/8e5cc2a01c7af8fd110f58e7c1e9d844b8aa299c) | validate guest pointers in stat, getdirentries64, readv, and write log paths | Open in Rust. `bsd.cpp` |
-| [`b0d19e64`](https://github.com/tiann/iDroid/commit/b0d19e6428d0f9265f4ed9a37cba19979c472104) | validate seed output pointer before locking or mutating state | Open in Rust. `iosurface.cpp` |
+| [`b0d19e64`](https://github.com/tiann/iDroid/commit/b0d19e6428d0f9265f4ed9a37cba19979c472104) | validate seed output pointer before locking or mutating state | Ported seed range validation before GPU fencing and seed mutation. Boundary and unchanged-seed checks added. |
 | [`7c6f3941`](https://github.com/tiann/iDroid/commit/7c6f39412ba0000da08386e7b51fe22677b6ee9b) | bound cache/fat table offsets and retry short/EINTR pread | Open in Rust. `loader.cpp` |
 | [`76186ffe`](https://github.com/tiann/iDroid/commit/76186ffec7a2baa3e0abd2f08768d75948965d8b) | retry waitpid on EINTR and guard detach path truncation | Open in Rust. `diskimage.cpp` |
 | [`5766c3e4`](https://github.com/tiann/iDroid/commit/5766c3e43f4dc096576c26f5e95832531be5fba0) | handle EINTR, short writes, and O_EXCL staging in file-write paths | Open in Rust. `bsd_fs.cpp`, `gpu.cpp`, `iosurface.cpp`, `proc.cpp` |
