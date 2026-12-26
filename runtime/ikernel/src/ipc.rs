@@ -2271,7 +2271,7 @@ fn desc_size(type_: u8) -> u32 {
 
 /// XNU osfmk/ipc/ipc_policy.h, IPC_KMSG_MAX_BODY_SPACE, with the 68-byte maximum Mach trailer on arm64
 /// (osfmk/mach/message.h).
-const kMaxSendSize: u32 = 48 * 1024 * 1024 - 68;
+pub(crate) const kMaxSendSize: u32 = 48 * 1024 * 1024 - 68;
 
 /// The most ports one message may carry, in port, guarded-port and out-of-line port descriptors together.
 const kMaxMsgPorts: u64 = 16383;
