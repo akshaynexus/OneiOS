@@ -96,7 +96,7 @@ pub(crate) struct GuestUnit {
 }
 
 /// Resolve the guest sub-steps to build in canonical order, deduplicated.
-/// Omitting `--guest-parts` selects the 11 iOS parts so Linux builds never require a macOS SDK;
+/// Omitting `--guest-parts` selects the 12 iOS parts so Linux builds never require a macOS SDK;
 /// macOS parts (`audio-mac`, `dns-mac`, `mac-input`) run when explicitly requested.
 pub(crate) fn resolve_parts(requested: &[GuestPart]) -> Vec<GuestPart> {
     if requested.is_empty() {

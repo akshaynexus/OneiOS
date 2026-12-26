@@ -415,6 +415,7 @@ impl Payload {
         for (src, rel, mode) in &self.files {
             if Path::new(rel).starts_with(pack::IKERNEL_APP)
                 || rel == pack::IKERNEL_CAMERA_ZOOM
+                || rel == pack::IKERNEL_VPN_AUTH
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
@@ -965,6 +966,33 @@ mod tests {
         assert!(merged.contains("role=front"));
         assert!(merge_video_probe_record(inventory, &probe.replace("id_hex=30", "id_hex=32"), "wide").is_err());
         assert!(merge_video_probe_record(inventory, probe, "tele3").is_err());
+    }
+
+    #[test]
+    fn restored_root_with_current_stamp_still_needs_the_matching_vpn_helper() {
+        for build in ["24B156", "24C69"] {
+            let (stage, _guard) = super::super::tests::fixture();
+            let guest = legacy_kit(&stage);
+            member(&guest, pack::IKERNEL_VPN_AUTH, b"current");
+            let payload = Payload::load(&stage, "", "SM-S928B", build).unwrap();
+            let root = stage.join("restored");
+            fs::create_dir(&root).unwrap();
+            member(&root, STAMP, payload.stamp.as_bytes());
+            member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+            for (src, rel, mode) in &payload.files {
+                if rel != pack::IKERNEL_VPN_AUTH {
+                    member(&root, rel, &fs::read(src).unwrap());
+                    fs::set_permissions(root.join(rel), Permissions::from_mode(*mode)).unwrap();
+                }
+            }
+            assert!(!payload.current(&root).unwrap());
+            member(&root, pack::IKERNEL_VPN_AUTH, b"oldcode");
+            let helper = root.join(pack::IKERNEL_VPN_AUTH);
+            fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
+            assert!(!payload.current(&root).unwrap());
+            fs::write(&helper, b"current").unwrap();
+            assert!(payload.current(&root).unwrap());
+        }
     }
 
     #[test]

@@ -1088,7 +1088,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         let ctx =
             Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
         crate::build_ikernel_guest::build(&ctx).map_err(|e| {
-            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app` outputs)", dir.display())
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app` outputs)", dir.display())
         })?;
         source = ctx.out.join("guest");
         raw = true;
@@ -1850,6 +1850,7 @@ mod tests {
             ("lib/guest/reims-graphics.bundle/wire-version-3", 0o644),
             ("lib/guest/ikernel/24B156/usr/libexec/idroid-dns", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib", 0o755),
+            ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-vpn-auth.dylib", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib", 0o755),
             ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
             ("lib/LICENSES.ikernel-gpu.txt", 0o644),
@@ -1860,7 +1861,7 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 11);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 12);
         for (name, mode) in pack::IKERNEL_APP_FILES {
             let staged = kit.join(name);
             assert_eq!(
@@ -1875,13 +1876,16 @@ mod tests {
         stage_runtime_from_dir(&dir, &dst, &repacked).unwrap();
         pack::check_ikernel_guest(&repacked.join(pack::IKERNEL_GUEST)).unwrap();
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_VPN_AUTH).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).join("OneiOS").is_file());
         fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_VPN_AUTH)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_CAMERA_ZOOM)).unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
         assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
+        assert!(!kit.join(pack::IKERNEL_VPN_AUTH).exists());
         assert!(!kit.join(pack::IKERNEL_APP).exists());
         let dns = src.join("guest/usr/libexec/idroid-dns");
         fs::remove_file(&dns).unwrap();

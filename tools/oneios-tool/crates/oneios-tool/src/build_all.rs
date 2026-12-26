@@ -989,7 +989,7 @@ mod tests {
                 "gpu",
                 "guest",
                 "--guest-parts",
-                "audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app,netbench",
+                "audio,camera,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app,netbench",
                 "--gpu-parts",
                 "lib,driver,bundle",
                 "--out",
