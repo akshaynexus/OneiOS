@@ -118,6 +118,16 @@ static void test_icloud_setup_hosts(void)
     assert(!oneios_is_icloud_setup_host_c(NULL));
 }
 
+static void test_store_auth_native(void)
+{
+    assert(oneios_store_is_auth_native_c("POST", "auth.itunes.apple.com", "/auth/v1/native"));
+    // An already rewritten request is not rewritten again, and other hosts and methods stay as they are.
+    assert(!oneios_store_is_auth_native_c("POST", "auth.itunes.apple.com", "/auth/v1/native/fast"));
+    assert(!oneios_store_is_auth_native_c("GET", "auth.itunes.apple.com", "/auth/v1/native"));
+    assert(!oneios_store_is_auth_native_c("POST", "buy.itunes.apple.com", "/auth/v1/native"));
+    assert(!oneios_store_is_auth_native_c(NULL, NULL, NULL));
+}
+
 static void test_fairplay_agent_guard(void)
 {
     // Kernel 0118 FairPlayIOKit bridge present -> keep AMSUserAgent native by default.
@@ -394,6 +404,7 @@ int main(void)
     test_native_store_signin();
     test_gsa_hosts();
     test_icloud_setup_hosts();
+    test_store_auth_native();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();

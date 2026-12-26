@@ -89,6 +89,13 @@ static inline int oneios_is_icloud_setup_host_c(const char *host)
     return length == nameLength || host[length - nameLength - 1] == '-';
 }
 
+/* The store sign-in, POST auth.itunes.apple.com/auth/v1/native. Anything below that path is left alone. */
+static inline int oneios_store_is_auth_native_c(const char *method, const char *host, const char *path)
+{
+    return method && host && path && !strcasecmp(method, "POST") && !strcasecmp(host, "auth.itunes.apple.com") &&
+           !strcmp(path, "/auth/v1/native");
+}
+
 /*
  * Processes that get the iOS-27 clean sign-in / sign-out compatibility hooks (the BAA attestation
  * exemption, the cdpd repair-loop guard, the IDSSignInController 180 s APNs stall kill, the Find-My

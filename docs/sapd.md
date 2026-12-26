@@ -552,6 +552,16 @@ the remaining hooks of the same activator from being installed, and the activato
   - In `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore`: hooks `ISAMSBagShim` (`arrayForKey:` and
     `_bagValueForKey:valueType:`) to return a frozen `AMSBagValue` with the 11 `absinthe-requests` rules from
     `tools/sapd/compat/AbsintheBag.h` whenever the key is missing or an `AMSFailingBagValue`.
+  - In those and `accountsd`: the App Store sign-in goes out as the Mac store client that sapd's signature is made for
+    (`dt:1`): `POST auth.itunes.apple.com/auth/v1/native` becomes `/auth/v1/native/fast` with a `MacAppStore` user agent
+    and the provider's `X-Apple-I-MD-LU`, as in `tiann/iauth`, which gets a verified account that way. On the plain path
+    Apple answered HTTP 200 without an account and the App Store went back to the choice of sign-in method (SM-S928B,
+    iOS 27.3 `24C69`, 2026-12-26). The user agent was meant to be replaced before, on three `-[AMSURLSession
+    dataTaskWithRequest:...]` methods, but on 27.3 those only wrap `createDataTaskWithRequest:signpostID:activity:
+    dataTaskCreationCompletionHandler:requestCompletionHandler:`, and the sign-in's request promise calls that one
+    directly. It is hooked now, so the store user agent also reaches the purchase requests made with a promise. Proof
+    line, from `accountsd`: `OneiOSAppleID: store sign-in goes out as the Mac store client`. Host-tested only, not
+    phone-booted. `ONEIOS_STORE_UA` still overrides the user agent.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
     so real `fairplayd.H2` flows are untouched (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0`).

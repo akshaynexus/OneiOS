@@ -83,6 +83,7 @@ static IMP oneios_original_ssv_sign_data_completion;
 static IMP oneios_original_ams_data_task_signpost;
 static IMP oneios_original_ams_data_task_completion;
 static IMP oneios_original_ams_data_task;
+static IMP oneios_original_ams_create_data_task;
 static IMP oneios_original_ac_set_storefront;
 static IMP oneios_original_ac_set_storefront_media_type;
 static IMP oneios_original_http_value_for_header_field;
@@ -96,6 +97,7 @@ static BOOL oneios_ssv_sign_data_completion_hooked;
 static BOOL oneios_ams_data_task_signpost_hooked;
 static BOOL oneios_ams_data_task_completion_hooked;
 static BOOL oneios_ams_data_task_hooked;
+static BOOL oneios_ams_create_data_task_hooked;
 static BOOL oneios_ac_set_storefront_hooked;
 static BOOL oneios_ac_set_storefront_media_type_hooked;
 static BOOL oneios_http_value_for_header_field_hooked;
@@ -466,8 +468,9 @@ BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
  * wait uses pthread_cond_timedwait (never a dispatch semaphore on the main thread).
  */
 static NSString *const oneios_store_error_domain = @"org.oneios.compat.appleid.store";
+/* The Mac store client that sapd's signature is made for (dt:1); the value is tiann/iauth's. */
 static NSString *const oneios_store_default_user_agent =
-    @"iTunes/12.6.5 (Macintosh; OS X 10.13.6) AppleWebKit/605.1.15";
+    @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
 
 static NSURL *oneios_sapd_url(void)
 {
@@ -1535,6 +1538,15 @@ static id oneios_maybe_rewrite_store_request(id request)
                                        ? static_cast<NSMutableURLRequest *>(request)
                                        : [originalRequest mutableCopy];
     [rewritten setValue:userAgent forHTTPHeaderField:@"User-Agent"];
+    if (oneios_store_is_auth_native_c(originalRequest.HTTPMethod.UTF8String, host.UTF8String, path.UTF8String)) {
+        /* A Mac store client signs in here; the plain path answers HTTP 200 without an account (docs/sapd.md). */
+        rewritten.URL = [originalRequest.URL URLByAppendingPathComponent:@"fast"];
+        NSString *localUser = oneios_gsa_identity_headers()[@"X-Apple-I-MD-LU"];
+        if (localUser)
+            [rewritten setValue:localUser forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: store sign-in goes out as the Mac store client (local user %d)",
+               localUser != nil);
+    }
     if (oneios_store_download_enabled() && body &&
         ([path containsString:@"buyProduct"] || [path containsString:@"volumeStoreDownloadProduct"])) {
         objc_setAssociatedObject(rewritten, &oneios_store_context_key,
@@ -1584,6 +1596,17 @@ static id oneios_ams_data_task(id self, SEL selector, id request)
     id task = original(self, selector, rewritten);
     oneios_store_attach_context(task, rewritten);
     return task;
+}
+
+/* iOS 27.3 (24C69) makes every AMS task here: the three methods above end in this one, and the request promises, which
+ * the store sign-in uses, call only this one. A request that was already rewritten above stays as it is. */
+static void oneios_ams_create_data_task(id self, SEL selector, id request, unsigned long long signpostID, id activity,
+                                        id creationHandler, id completionHandler)
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, unsigned long long, id, id, id)>(
+        oneios_original_ams_create_data_task);
+    original(self, selector, oneios_maybe_rewrite_store_request(request), signpostID, activity, creationHandler,
+             completionHandler);
 }
 
 /* --- Storefront suffix normalization (,32 -> ,29) --- */
@@ -1876,6 +1899,7 @@ BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **err
     static const char *const kDataTaskArgs[] = {"@", ":", "@"};
     static const char *const kDataTaskCompletionArgs[] = {"@", ":", "@", "@"};
     static const char *const kDataTaskSignpostArgs[] = {"@", ":", "@", "INT", "@"};
+    static const char *const kCreateTaskArgs[] = {"@", ":", "@", "INT", "@", "@", "@"};
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     NSError *first = nil;
@@ -1893,6 +1917,12 @@ BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **err
                     sizeof(kDataTaskArgs) / sizeof(kDataTaskArgs[0]), reinterpret_cast<IMP>(oneios_ams_data_task),
                     &oneios_original_ams_data_task, &oneios_ams_data_task_hooked,
                     @"-[AMSURLSession dataTaskWithRequest:]");
+    oneios_try_hook(&ok, &first, amsURLSession,
+                    "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:"
+                    "requestCompletionHandler:",
+                    "v", kCreateTaskArgs, sizeof(kCreateTaskArgs) / sizeof(kCreateTaskArgs[0]),
+                    reinterpret_cast<IMP>(oneios_ams_create_data_task), &oneios_original_ams_create_data_task,
+                    &oneios_ams_create_data_task_hooked, @"-[AMSURLSession createDataTaskWithRequest:signpostID:...]");
     os_unfair_lock_unlock(&oneios_appleid_lock);
     if (!ok && error)
         *error = first;
@@ -2026,6 +2056,7 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_ams_data_task_signpost = NULL;
     oneios_original_ams_data_task_completion = NULL;
     oneios_original_ams_data_task = NULL;
+    oneios_original_ams_create_data_task = NULL;
     oneios_original_ac_set_storefront = NULL;
     oneios_original_ac_set_storefront_media_type = NULL;
     oneios_original_http_value_for_header_field = NULL;
@@ -2039,6 +2070,7 @@ void oneios_appleid_reset_for_test(void)
     oneios_ams_data_task_signpost_hooked = NO;
     oneios_ams_data_task_completion_hooked = NO;
     oneios_ams_data_task_hooked = NO;
+    oneios_ams_create_data_task_hooked = NO;
     oneios_ac_set_storefront_hooked = NO;
     oneios_ac_set_storefront_media_type_hooked = NO;
     oneios_http_value_for_header_field_hooked = NO;
