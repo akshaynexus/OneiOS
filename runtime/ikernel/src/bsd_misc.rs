@@ -23,30 +23,36 @@ use crate::shm::{Hold, Lock};
 use crate::sys::errno;
 use crate::trap::{Ctx, Sys};
 
-fn gp<T>(addr: u64) -> *mut T {
-    addr as usize as *mut T
-}
-
-// The reference uses memcpy for these guest buffers, which need not be aligned.
+#[cfg(test)]
 unsafe fn read_guest<T: Copy>(addr: u64) -> T {
-    unsafe { gp::<T>(addr).read_unaligned() }
+    unsafe { (addr as *const T).read_unaligned() }
+}
+#[cfg(test)]
+unsafe fn write_guest<T: Copy>(addr: u64, value: T) {
+    unsafe { (addr as *mut T).write_unaligned(value) }
 }
 
-unsafe fn write_guest<T: Copy>(addr: u64, value: T) {
-    unsafe { gp::<T>(addr).write_unaligned(value) }
-}
+// Only fixed-width integer records without padding or invalid bit patterns
+// may cross the ABI through fetch or send_value.
+trait Record: Copy {}
+impl Record for i32 {}
+impl Record for u32 {}
+impl Record for u64 {}
+impl Record for [i32; 3] {}
+impl<const N: usize> Record for [u8; N] {}
+impl Record for CreateParams {}
 
 // Use initialized integer records only. The guest may supply unaligned
 // pointers or remove the mapping while a request is in flight.
-fn fetch<T>(addr: u64, out: &mut T) -> bool {
+fn fetch<T: Record>(addr: u64, out: &mut T) -> bool {
     crate::trap::copy_in(ptr::from_mut(out).cast(), addr, size_of::<T>())
 }
 
-fn send_value<T>(addr: u64, value: &T) -> bool {
+fn send_value<T: Record>(addr: u64, value: &T) -> bool {
     crate::trap::copy_out(addr, ptr::from_ref(value).cast(), size_of::<T>())
 }
 
-fn output<T>(addr: u64, value: &T) -> Sys {
+fn output<T: Record>(addr: u64, value: &T) -> Sys {
     if send_value(addr, value) {
         Sys::ok(0)
     } else {
@@ -65,6 +71,7 @@ struct PersonaTable {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct AuditSession {
     used: bool,
     asid: i32,
@@ -123,27 +130,45 @@ fn audit_alloc_locked(sessions: &mut [AuditSession; 128], asid: i32) -> Option<&
     Some(s)
 }
 
-unsafe fn audit_write_addr(s: &AuditSession, dst: u64, len: usize) {
-    // SAFETY: caller supplies len writable guest bytes.
-    unsafe {
-        gp::<u8>(dst).write_bytes(0, len);
-        if len >= 4 {
-            write_guest(dst, s.auid);
-        }
-        if len >= 12 {
-            write_guest(dst + 4, s.mask_s);
-            write_guest(dst + 8, s.mask_f);
-        }
-        if len >= 36 {
-            write_guest(dst + 12, s.termid);
-        }
-        if len >= 40 {
-            write_guest(dst + 36, s.asid);
-        }
-        if len >= 48 {
-            write_guest(dst + 40, s.flags);
-        }
+fn zero_guest(mut dst: u64, mut len: usize) -> Sys {
+    const ZERO: [u8; 4096] = [0; 4096];
+    if len != 0 && !crate::vm::range_in_guest(dst, len as u64) {
+        return Sys::fail(d::EFAULT_);
     }
+    while len != 0 {
+        let n = len.min(ZERO.len());
+        if !crate::trap::copy_out(dst, ZERO.as_ptr().cast(), n) {
+            return Sys::fail(d::EFAULT_);
+        }
+        len -= n;
+        dst += n as u64;
+    }
+    Sys::ok(0)
+}
+
+fn audit_write_addr(s: AuditSession, dst: u64, len: usize) -> Sys {
+    let mut buf = [0u8; 48];
+    if len >= 4 {
+        buf[..4].copy_from_slice(&s.auid.to_ne_bytes());
+    }
+    if len >= 12 {
+        buf[4..8].copy_from_slice(&s.mask_s.to_ne_bytes());
+        buf[8..12].copy_from_slice(&s.mask_f.to_ne_bytes());
+    }
+    if len >= 36 {
+        buf[12..36].copy_from_slice(&s.termid);
+    }
+    if len >= 40 {
+        buf[36..40].copy_from_slice(&s.asid.to_ne_bytes());
+    }
+    if len >= 48 {
+        buf[40..].copy_from_slice(&s.flags.to_ne_bytes());
+    }
+    let n = len.min(buf.len());
+    if !crate::trap::copy_out(dst, buf.as_ptr().cast(), n) {
+        return Sys::fail(d::EFAULT_);
+    }
+    zero_guest(dst + n as u64, len - n)
 }
 
 fn persona_fill(info: &mut [u8; 348], id: u32, kind: i32, uid: u32, name: &[u8]) {
@@ -500,8 +525,10 @@ fn fileport_makeport(fd: c_int, name_out: u64) -> Sys {
         ipc::fileport_abort(name, key);
         return Sys::fail(d::err(e));
     }
-    // SAFETY: the guest supplies the result address.
-    unsafe { write_guest(name_out, name) };
+    if !send_value(name_out, &name) {
+        ipc::port_deallocate(name);
+        return Sys::fail(d::EFAULT_);
+    }
     Sys::ok(0)
 }
 
@@ -532,6 +559,14 @@ fn persona_call(a: &[u64]) -> Sys {
         }
     }
     let current = proc::persona_of_pid(about);
+    let mut requested = 0u32;
+    if matches!(op, 3 | 5) && a[3] != 0 && !fetch(a[3], &mut requested) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let mut entry = [0u8; 348];
+    if matches!(op, 1 | 2) && a[2] != 0 && !fetch(a[2], &mut entry) {
+        return Sys::fail(d::EFAULT_);
+    }
     // SAFETY: t is the shared PersonaTable; fields are accessed only while _hold holds its lock.
     let _hold = unsafe { Hold::new(&(*t).lock) };
     let id_of = |info: &[u8; 348]| u32::from_ne_bytes(info[4..8].try_into().unwrap());
@@ -544,29 +579,27 @@ fn persona_call(a: &[u64]) -> Sys {
             if a[2] == 0 || n >= 64 {
                 return Sys::fail(d::EINVAL_);
             }
-            // SAFETY: guest supplies 348-byte kpersona_info and optional id_out; lock is held.
-            let (id, kind) = unsafe {
-                let mut entry: [u8; 348] = read_guest(a[2]);
-                let mut id = id_of(&entry);
-                if id == 0 || id == u32::MAX {
+            let mut id = id_of(&entry);
+            if id == 0 || id == u32::MAX {
+                // SAFETY: next_id and the table are protected by _hold.
+                unsafe {
                     id = 1000u32.wrapping_add((*t).next_id);
                     (*t).next_id = (*t).next_id.wrapping_add(1);
                 }
-                entry[4..8].copy_from_slice(&id.to_ne_bytes());
-                info[n] = entry;
-                (*t).n += 1;
-                if a[3] != 0 {
-                    write_guest(a[3], id);
-                }
-                (id, type_of(&entry))
-            };
-            ilog!(kLoad, "persona alloc id %u type %d", id, kind);
+            }
+            if a[3] != 0 && !send_value(a[3], &id) {
+                return Sys::fail(d::EFAULT_);
+            }
+            entry[4..8].copy_from_slice(&id.to_ne_bytes());
+            info[n] = entry;
+            // SAFETY: n is below capacity and _hold serializes publication.
+            unsafe { (*t).n += 1 };
+            ilog!(kLoad, "persona alloc id %u type %d", id, type_of(&entry));
             Sys::ok(0)
         }
         3 => {
             // DEALLOC
-            // SAFETY: optional guest id pointer; lock is held.
-            let id: u32 = if a[3] != 0 { unsafe { read_guest(a[3]) } } else { 0 };
+            let id = requested;
             if let Some(i) = info[..n].iter().position(|entry| id_of(entry) == id) {
                 info.copy_within(i + 1..n, i);
                 unsafe { (*t).n -= 1 };
@@ -574,63 +607,45 @@ fn persona_call(a: &[u64]) -> Sys {
             }
             Sys::fail(d::ESRCH_)
         }
-        4 | 6 | 10 => {
-            // GET, PIDINFO, PIDINFO by audit token
-            for entry in &info[..n] {
-                if id_of(entry) != current {
-                    continue;
-                }
-                // SAFETY: guest output buffers follow the persona syscall ABI.
-                unsafe {
-                    if op == 4 && a[3] != 0 {
-                        write_guest(a[3], current);
-                    }
-                    if op != 4 && a[2] != 0 {
-                        write_guest(a[2], *entry);
-                    }
-                }
-                return Sys::ok(0);
+        4 | 5 | 6 | 10 => {
+            let id = if op == 5 && requested != 0 { requested } else { current };
+            let Some(snap) = info[..n].iter().find(|e| id_of(e) == id).copied() else { return Sys::fail(d::ESRCH_) };
+            drop(_hold);
+            if op == 4 && a[3] != 0 {
+                output(a[3], &id)
+            } else if op != 4 && a[2] != 0 {
+                output(a[2], &snap)
+            } else {
+                Sys::ok(0)
             }
-            Sys::fail(d::ESRCH_)
-        }
-        5 => {
-            // INFO (id 0 means the caller)
-            // SAFETY: optional guest id input and info output pointers.
-            let mut id: u32 = if a[3] != 0 { unsafe { read_guest(a[3]) } } else { 0 };
-            if id == 0 {
-                id = current;
-            }
-            for entry in &info[..n] {
-                if id_of(entry) == id {
-                    if a[2] != 0 {
-                        unsafe { write_guest(a[2], *entry) };
-                    }
-                    return Sys::ok(0);
-                }
-            }
-            Sys::fail(d::ESRCH_)
         }
         7 | 9 => {
-            // FIND, FIND_BY_TYPE
-            // SAFETY: guest pointers follow the persona FIND/FIND_BY_TYPE ABI.
-            unsafe {
-                let want_type: i32 = if op == 9 && a[2] != 0 { read_guest(a[2] + 8) } else { -1 };
-                let cap: u64 = if a[4] != 0 { read_guest(a[4]) } else { 0 };
-                let mut found = 0u64;
-                for entry in &info[..n] {
-                    if op == 9 && type_of(entry) != want_type {
-                        continue;
-                    }
-                    if a[3] != 0 && found < cap {
-                        write_guest(a[3] + 4 * found, id_of(entry));
-                    }
-                    found += 1;
-                }
-                if a[4] != 0 {
-                    write_guest(a[4], found);
-                }
+            let mut cap = 0u64;
+            let mut kind = -1i32;
+            if (a[4] != 0 && !fetch(a[4], &mut cap))
+                || (op == 9 && a[2] != 0 && !a[2].checked_add(8).is_some_and(|p| fetch(p, &mut kind)))
+            {
+                return Sys::fail(d::EFAULT_);
             }
-            Sys::ok(0)
+            let mut ids = [0u32; 64];
+            let mut found = 0usize;
+            for e in &info[..n] {
+                if op == 9 && type_of(e) != kind {
+                    continue;
+                }
+                ids[found] = id_of(e);
+                found += 1;
+            }
+            drop(_hold);
+            let size = found.min(cap as usize) * 4;
+            if size != 0 && a[3] != 0 && !crate::trap::copy_out(a[3], ids.as_ptr().cast(), size) {
+                return Sys::fail(d::EFAULT_);
+            }
+            if a[4] != 0 {
+                output(a[4], &(found as u64))
+            } else {
+                Sys::ok(0)
+            }
         }
         _ => {
             ilog!(kMissing, "persona op %u", op);
@@ -669,7 +684,9 @@ fn auditon(cmd: i32, addr: u64, len: usize) -> Sys {
                 let Some(s) = audit_find_locked(&mut (*t).sessions, asid) else {
                     return Sys::fail(d::EINVAL_);
                 };
-                audit_write_addr(s, addr, len);
+                let snapshot = *s;
+                drop(_hold);
+                return audit_write_addr(snapshot, addr, len);
             }
             39 => {
                 // A_GETSFLAGS
@@ -712,7 +729,9 @@ fn auditon(cmd: i32, addr: u64, len: usize) -> Sys {
                 let Some(s) = audit_find_locked(&mut (*t).sessions, asid) else {
                     return Sys::fail(d::EINVAL_);
                 };
-                audit_write_addr(s, addr + 4, len - 4);
+                let snapshot = *s;
+                drop(_hold);
+                return audit_write_addr(snapshot, addr + 4, len - 4);
             }
             _ => {}
         }
@@ -724,13 +743,17 @@ fn setaudit_addr(addr: u64, len: u64) -> Sys {
     if addr == 0 || len < 48 {
         return Sys::fail(d::EINVAL_);
     }
-    // SAFETY: the guest supplies at least 48 bytes; session records are updated under their lock.
+    let mut record = [0u8; 48];
+    if !fetch(addr, &mut record) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let auid = i32::from_ne_bytes(record[..4].try_into().unwrap());
+    let mask_s = u32::from_ne_bytes(record[4..8].try_into().unwrap());
+    let mask_f = u32::from_ne_bytes(record[8..12].try_into().unwrap());
+    let req_asid = i32::from_ne_bytes(record[36..40].try_into().unwrap());
+    let flags = u64::from_ne_bytes(record[40..].try_into().unwrap());
+    // SAFETY: the shared audit table is updated under its lock.
     let new_asid = unsafe {
-        let auid = read_guest(addr);
-        let mask_s = read_guest(addr + 4);
-        let mask_f = read_guest(addr + 8);
-        let req_asid: i32 = read_guest(addr + 36);
-        let flags = read_guest(addr + 40);
         let t = audit_table();
         let _hold = Hold::new(&(*t).lock);
         let new_asid = match req_asid {
@@ -749,7 +772,7 @@ fn setaudit_addr(addr: u64, len: u64) -> Sys {
         s.auid = auid;
         s.mask_s = mask_s;
         s.mask_f = mask_f;
-        s.termid = read_guest(addr + 12);
+        s.termid.copy_from_slice(&record[12..36]);
         s.flags = flags;
         new_asid
     };
@@ -933,9 +956,7 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
         B_fileport_makefd => fileport_makefd(a[0] as u32),
         B_csrctl => {
             if a[0] == 1 && a[1] != 0 && a[2] >= 4 {
-                // SAFETY: guest supplies at least 4 writable bytes.
-                unsafe { write_guest(a[1], 0u32) };
-                Sys::ok(0)
+                output(a[1], &0u32)
             } else {
                 Sys::fail(d::EPERM_)
             }
@@ -947,41 +968,52 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
             } else {
                 let req = a[0] as i32;
                 let asid = if req > 0 { req } else { proc::asid() };
-                // SAFETY: guest supplies a writable mach_port_name_t pointer.
-                unsafe { write_guest(a[1], ipc::kobject_port(Kobj::kAuditSession, asid as u64)) };
-                Sys::ok(0)
+                let name = ipc::kobject_port(Kobj::kAuditSession, asid as u64);
+                let result = output(a[1], &name);
+                if result.err != 0 && name != 0 {
+                    ipc::port_deallocate(name);
+                }
+                result
             }
         }
         B_getaudit_addr => {
             if a[0] != 0 && a[1] != 0 {
                 let t = audit_table();
-                // SAFETY: audit table is accessed under its lock; guest supplies a[1] writable bytes.
-                unsafe {
+                let asid = proc::asid();
+                // SAFETY: snapshot the shared record before touching guest memory.
+                let s = unsafe {
                     let _hold = Hold::new(&(*t).lock);
-                    if let Some(s) = audit_find_locked(&mut (*t).sessions, proc::asid()) {
-                        audit_write_addr(s, a[0], a[1] as usize);
-                    } else {
-                        gp::<u8>(a[0]).write_bytes(0, a[1] as usize);
-                        if a[1] >= 40 {
-                            write_guest(a[0] + 36, proc::asid());
-                        }
-                    }
-                }
+                    audit_find_locked(&mut (*t).sessions, asid)
+                        .copied()
+                        .unwrap_or(AuditSession { asid, ..Default::default() })
+                };
+                audit_write_addr(s, a[0], a[1] as usize)
+            } else {
+                Sys::ok(0)
             }
-            Sys::ok(0)
         }
         B_kas_info | B_stack_snapshot_with_config | B_microstackshot | B_grab_pgo_data => Sys::fail(d::ENOTSUP_),
         B_thread_selfusage => Sys::ok(0),
-        B_thread_selfcounts => {
-            if a[1] != 0 && a[2] != 0 {
-                // SAFETY: guest supplies a[2] writable bytes.
-                unsafe { gp::<u8>(a[1]).write_bytes(0, a[2] as usize) };
-            }
-            Sys::ok(0)
-        }
+        B_thread_selfcounts => zero_guest(a[1], a[2] as usize),
         B_os_fault_with_payload => {
-            let text = if a[4] != 0 { gp::<libc::c_char>(a[4]).cast_const() } else { c"".as_ptr() };
-            logf!("ikernel: os_fault_with_payload ns %llu code %#llx: %s", a[0], a[1], text);
+            let mut text = [0u8; 256];
+            if a[4] != 0 {
+                for (i, byte) in text[..255].iter_mut().enumerate() {
+                    if !a[4]
+                        .checked_add(i as u64)
+                        .is_some_and(|p| crate::trap::copy_in(ptr::from_mut(byte).cast(), p, 1))
+                        || *byte == 0
+                    {
+                        break;
+                    }
+                }
+            }
+            logf!(
+                "ikernel: os_fault_with_payload ns %llu code %#llx: %s",
+                a[0],
+                a[1],
+                text.as_ptr().cast::<libc::c_char>()
+            );
             Sys::ok(0)
         }
         B_gethostuuid => {
@@ -1044,6 +1076,34 @@ mod tests {
     use crate::shm;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn checked_audit_output_and_persona_allocation_do_not_publish_on_fault() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let page = crate::vm::test_guest_page();
+        let mut info = [0u8; 348];
+        persona_fill(&mut info, 2345, 5, 501, b"example");
+        assert!(send_value(page, &info));
+        let bad = Sys::fail(d::EFAULT_);
+        assert_eq!(persona_call(&[1, 0, page, u64::MAX, 0, 0]), bad);
+        assert_eq!(persona_call(&[5, 0, 0, page + 4, 0, 0]), Sys::fail(d::ESRCH_));
+        assert_eq!(persona_call(&[1, 0, page, page + 512, 0, 0]), Sys::ok(0));
+        assert_eq!(persona_call(&[5, 0, u64::MAX, page + 4, 0, 0]), bad);
+        assert_eq!(zero_guest(0, 8), bad);
+        assert_eq!(zero_guest(page, usize::MAX), bad);
+        let s = AuditSession { asid: 47, ..Default::default() };
+        assert_eq!(audit_write_addr(s, page + 1, 64), Sys::ok(0));
+        let mut value = 0i32;
+        assert!(fetch(page + 37, &mut value));
+        assert_eq!(value, 47);
+        assert_eq!(audit_write_addr(s, u64::MAX, 64), bad);
+        assert_eq!(setaudit_addr(u64::MAX, 48), bad);
+    }
 
     #[test]
     fn policy_and_accounting_require_accessible_buffers() {
@@ -1215,8 +1275,10 @@ mod tests {
     }
 
     fn make(fd: c_int) -> u32 {
+        let page = crate::vm::test_guest_page();
+        assert_eq!(fileport_makeport(fd, page), Sys::ok(0));
         let mut name = 0u32;
-        assert_eq!(fileport_makeport(fd, ptr::from_mut(&mut name) as u64), Sys::ok(0));
+        assert!(fetch(page, &mut name));
         assert_ne!(name, 0);
         name
     }
