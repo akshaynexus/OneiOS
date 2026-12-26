@@ -2179,6 +2179,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     wait_pid_hold();
     // Suspension and backboard startup must not consume the launch budget.
     crate::loader::readahead::begin_launch(path_cstr, crate::threads::current_process_is_app());
+    gpu::start_launch(path_cstr.to_bytes());
     enter_guest(&r);
 }
 

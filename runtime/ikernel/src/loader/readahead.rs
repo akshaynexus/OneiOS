@@ -102,10 +102,11 @@ pub(crate) fn fcntl_hint(fd: c_int, cmd: c_int, arg: u64) {
     unsafe { libc::posix_fadvise(fd, off, len, advice) };
 }
 
-fn launch_app(path: &[u8], app: bool) -> bool {
+pub(crate) fn launch_app(path: &[u8], app: bool) -> bool {
     if !app
         || find(path, b".app/").is_none()
         || find(path, b".appex/").is_some()
+        || find(path, b".xpc/").is_some()
         || path.starts_with(b"/System/Library/CoreServices/")
         || path.starts_with(b"/System/Library/PrivateFrameworks/")
         || path.starts_with(b"/System/Library/Frameworks/")
@@ -513,6 +514,7 @@ mod tests {
         for path in [
             b"/usr/bin/tool" as &[u8],
             b"/Applications/Camera.app/Foo.appex/Foo",
+            b"/Applications/Camera.app/Foo.xpc/Foo",
             b"/System/Library/CoreServices/Foo.app/Foo",
             b"/System/Library/PrivateFrameworks/Kit/Foo.app/Foo",
             b"/System/Library/Frameworks/Kit/Foo.app/Foo",

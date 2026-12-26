@@ -141,6 +141,19 @@ on superseded evented swaps. It requires a valid replacement layout, preserves
 fence order and notifies a reader that missed the front during retirement.
 Host scanout, blank barriers and ordinary unfenced swaps keep their existing path.
 
+For a cold foreground app, iKernel sends `FRAME_THREAD` kind 2 after any
+suspended start. The GPU host verifies the peer's main thread and requests
+ADPF headroom on the hint worker. The 100 ms guest minimum ends early once
+the new app supplies a measured frame. Requests are rate limited to one per
+100 ms. `ikernel-features=-frame-hint` suppresses the request.
+
+With HomeCores active, that app's main thread can use the faster cores in
+its current cpuset for up to 1.5 seconds. Clones and forked children retain
+the original mask. Explicit program affinity takes precedence. Disable
+this placement with `ikernel-features=-home-cores`. Thermal limits and
+the return guard stay in effect. Host tests cover these paths. Cold start
+latency on a phone remains unmeasured.
+
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
 attachments before Reims processes them. This keeps the packed XR layout

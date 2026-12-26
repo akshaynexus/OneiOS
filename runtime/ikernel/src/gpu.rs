@@ -100,7 +100,8 @@ pub mod gpulink {
     pub const kSurfaceGone: Op = 14;
     /// The calling process's thread in[0] (a host thread id) carries iOS's frames: the
     /// compositor's render/swap thread, or the main thread of an app. in[1] is 1 for the
-    /// compositor, and 0 or absent for an app. The host puts it under the frame's performance
+    /// compositor, 2 for a cold foreground launch, and 0 or absent for an ordinary app.
+    /// The host puts it under the frame's performance
     /// hint with its own frame threads, the compositor's before the apps' where capped
     /// (`runtime/ikernel-gpuhost/src/frame_hint.rs`). kIOReturnBadArgument where the thread is
     /// not the caller's. Of no client.
@@ -1805,8 +1806,22 @@ pub fn reset() {
     }
     // `reset()` runs on the main thread of every exec'd image after `PR_SET_NAME` has updated comm.
     // Register SpringBoard and app main threads once for the GPU host's guest frame hint session.
-    if app {
+    if app && !cold_launch(path) {
         frame_thread(false);
+    }
+}
+
+fn cold_launch(path: &[u8]) -> bool {
+    crate::identity::ios()
+        && is_frame_app_process(path)
+        && crate::loader::readahead::launch_app(path, crate::threads::current_process_is_app())
+}
+
+/// Called after any suspended start, immediately before dyld enters the guest.
+pub(crate) fn start_launch(path: &[u8]) {
+    if cold_launch(path) {
+        register_frame_thread(2);
+        crate::home_cores::begin_launch();
     }
 }
 
@@ -2210,14 +2225,18 @@ pub enum Present {
     NotRendered,
 }
 
-fn send_frame_thread_on(fd: c_int, tid: i32, compositor: bool) -> i32 {
-    plain_call(fd, gpulink::kFrameThread, &[tid as u64, u64::from(compositor)], None)
+fn send_frame_thread_on(fd: c_int, tid: i32, kind: u64) -> i32 {
+    plain_call(fd, gpulink::kFrameThread, &[tid as u64, kind], None)
 }
 
 /// Names the calling thread to the GPU host as a frame thread (`gpulink::kFrameThread`): `compositor`
 /// for the compositor's render/swap thread, `false` for an app's main thread. No-op without a host or
 /// when `ikernel-features=-frame-hint` disables frame hints.
 pub fn frame_thread(compositor: bool) {
+    register_frame_thread(u64::from(compositor));
+}
+
+fn register_frame_thread(kind: u64) {
     if host_empty() || !crate::features::on(crate::features::Feature::FrameHint) {
         return;
     }
@@ -2230,7 +2249,7 @@ pub fn frame_thread(compositor: bool) {
     if fd < 0 {
         return;
     }
-    let _ = send_frame_thread_on(fd, tid, compositor);
+    let _ = send_frame_thread_on(fd, tid, kind);
     close_fd(fd);
 }
 
@@ -2593,7 +2612,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut rq = gpulink::Request::default();
             let mut got = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let n = unsafe {
                     libc::recv(
                         b.as_raw_fd(),
@@ -2612,14 +2631,16 @@ mod tests {
             }
             got
         });
-        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 1234, false), 0);
-        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 5678, true), 0);
+        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 1234, 0), 0);
+        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 5678, 1), 0);
+        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 9012, 2), 0);
         let got = server.join().unwrap();
         assert_eq!(
             got,
             vec![
                 (gpulink::kMagic, gpulink::kFrameThread, 2, 1234, 0),
                 (gpulink::kMagic, gpulink::kFrameThread, 2, 5678, 1),
+                (gpulink::kMagic, gpulink::kFrameThread, 2, 9012, 2),
             ]
         );
         assert_eq!(gpulink::kFrameThread, 17);
