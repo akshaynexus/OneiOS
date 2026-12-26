@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -1015,15 +1015,49 @@ fn mark_migrated(root: &Path, v: &Path) -> Result<()> {
     )
 }
 
+fn disk_is_formatted(image: &Path) -> Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let file =
+        File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(image).map_err(path_err("open", image))?;
+    let mut magic = [0; 4];
+    match file.read_exact_at(&mut magic, 32) {
+        Ok(()) => Ok(&magic == b"NXSB"),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(path_err("read disk header", image)(e)),
+    }
+}
+
 fn make_disk(root: &Path, ikernel: &str) -> Result<()> {
     let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let disks = parent.join("disks");
     let image = disks.join("disk0s1");
-    if fs::metadata(&image).is_ok_and(|info| info.len() > 0) {
-        return Ok(());
-    }
     mkdir_all(&disks, 0o755)?;
-    File::create(&image).map_err(path_err("open", &image))?.set_len(128 << 30).map_err(path_err("truncate", &image))?;
+    if !disks.symlink_metadata().map_err(path_err("stat", &disks))?.is_dir() {
+        return Err(errorf!("{} is not a disk directory", disks.display()));
+    }
+    match image.symlink_metadata() {
+        Ok(info) if !info.is_file() => return Err(errorf!("{} is not a regular disk image", image.display())),
+        Ok(_) if disk_is_formatted(&image)? => return Ok(()),
+        Ok(_) => {
+            // A crash before newfs can leave a full-size sparse image. Retain
+            // the old file for recovery even if it has an unexpected header.
+            let mut backup = image.with_extension("unformatted");
+            let mut n = 1;
+            while backup.symlink_metadata().is_ok() {
+                n += 1;
+                backup = image.with_extension(format!("unformatted.{n}"));
+            }
+            rename(&image, backup)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(path_err("stat", &image)(e)),
+    }
+    let disk = File::create_new(&image).map_err(path_err("open", &image))?;
+    if let Err(e) = disk.set_len(128 << 30) {
+        let _ = fs::remove_file(&image);
+        return Err(path_err("truncate", &image)(e));
+    }
+    drop(disk);
 
     let scratch = parent.join("fwprep-scratch");
     let _ = remove_all(&scratch);
@@ -1037,14 +1071,8 @@ fn make_disk(root: &Path, ikernel: &str) -> Result<()> {
         .current_dir(parent);
     let (out, status) = combined_output(&mut cmd);
     let _ = remove_all(&scratch);
-    let mut magic = [0; 4];
-    if let Ok(mut disk) = File::open(&image) {
-        if disk.seek(SeekFrom::Start(32)).is_ok() {
-            let _ = disk.read_exact(&mut magic);
-        }
-    }
-    if &magic != b"NXSB" {
-        let _ = remove(&image);
+    if !disk_is_formatted(&image)? {
+        let _ = fs::remove_file(&image);
         return Err(errorf!("newfs_apfs did not format disk0s1 ({status}): {}", last_lines(&out, 10)));
     }
     Ok(())
@@ -1889,12 +1917,42 @@ mod tests {
     }
 
     #[test]
+    fn make_disk_reuses_only_formatted_images_and_keeps_old_files() {
+        use std::os::unix::fs::MetadataExt;
+        let base = TempDir::new();
+        let root = base.join("root");
+        let image = base.join("disks/disk0s1");
+        fs::create_dir(base.join("disks")).unwrap();
+        let formatter = base.join("formatter");
+        fs::write(&formatter, b"#!/bin/sh\nprintf NXSB | dd of=disks/disk0s1 bs=1 seek=32 conv=notrunc\n").unwrap();
+        chmod(&formatter, 0o755).unwrap();
+        let other = base.join("other");
+        fs::write(&other, b"keep").unwrap();
+        symlink(&other, &image).unwrap();
+        assert!(make_disk(&root, formatter.to_str().unwrap()).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        fs::remove_file(&image).unwrap();
+        fs::write(&image, b"NXSB").unwrap(); // wrong offset
+        assert!(make_disk(&root, "/nonexistent-formatter").is_err());
+        assert!(!image.exists());
+        assert_eq!(fs::read(image.with_extension("unformatted")).unwrap(), b"NXSB");
+        File::create(&image).unwrap().set_len(128 << 30).unwrap();
+        make_disk(&root, formatter.to_str().unwrap()).unwrap();
+        assert!(disk_is_formatted(&image).unwrap());
+        let before = image.metadata().unwrap();
+        assert_eq!(before.len(), 128 << 30);
+        assert_eq!(image.with_extension("unformatted.2").metadata().unwrap().len(), 128 << 30);
+        make_disk(&root, "/nonexistent-formatter").unwrap();
+        assert_eq!(image.metadata().unwrap().ino(), before.ino());
+    }
+
+    #[test]
     fn test_data_cmd_springboard_preserves_xml_and_rejects_symlink() {
         let base = TempDir::new();
         let root = base.join("root");
         let disks = base.join("disks");
         fs::create_dir_all(&disks).unwrap();
-        fs::write(disks.join("disk0s1"), b"x").unwrap();
+        fs::write(disks.join("disk0s1"), [[0; 32].as_slice(), b"NXSB"].concat()).unwrap();
         let sys_dir = root.join("System/Library/CoreServices");
         fs::create_dir_all(&sys_dir).unwrap();
         write_plist(
@@ -2070,7 +2128,7 @@ mod tests {
             let root = base.join("root");
             let disks = base.join("disks");
             fs::create_dir_all(&disks).unwrap();
-            fs::write(disks.join("disk0s1"), [1u8]).unwrap();
+            fs::write(disks.join("disk0s1"), [[0; 32].as_slice(), b"NXSB"].concat()).unwrap();
             let sys_ver = root.join("System/Library/CoreServices/SystemVersion.plist");
             fs::create_dir_all(sys_ver.parent().unwrap()).unwrap();
             write_plist(&sys_ver, &dict([("ProductBuildVersion", s("24B156"))])).unwrap();
