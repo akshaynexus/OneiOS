@@ -407,6 +407,10 @@ Socket domain attributes are shared by socket cookie across descriptor aliases.
 The utun control supports binding a unit before connecting it, with interface
 creation deferred until connect.
 
+Changing guest routes or a tunnel's addresses, flags or MTU requires a
+guest effective UID of zero. The check runs on each mutation, including
+requests through an inherited descriptor. Interface queries remain available.
+
 For connected Unix sockets, `LOCAL_PEERPID` and `LOCAL_PEEREPID` report the
 guest PID corresponding to Linux's peer credentials. This lets services such
 as mDNSResponder identify clients of ordinary new Unix connections instead of

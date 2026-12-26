@@ -605,11 +605,20 @@ fn update_guest_route(routes: &mut [GuestRoute], operation: u8, route: GuestRout
     Ok(changed)
 }
 
+fn route_change_allowed(operation: u8, privileged: bool) -> bool {
+    !matches!(operation, 1..=3) || privileged
+}
+
 /// Record guest route changes without altering Android's routing tables.
 /// Physical routes serve as more-specific exceptions to tunnel routes.
 pub(crate) fn route_write(packet: &[u8]) -> Result<(), c_int> {
     if !matches!(packet.get(3), Some(1..=3)) {
         return Ok(());
+    }
+    // PF_ROUTE is also available to ordinary readers. Mutations affect
+    // every process, including when a privileged opener passed the fd.
+    if !route_change_allowed(packet[3], crate::proc::cred_copy().euid == 0) {
+        return Err(d::EPERM_);
     }
     let addresses = route_addresses(packet).ok_or(d::EINVAL_)?;
     let Some(ip) = addresses[0].and_then(route_ip) else { return Ok(()) };
@@ -1145,6 +1154,11 @@ fn identity_ioctl(cmd: u32, request: &mut [u8], delegate: u32) -> bool {
     true
 }
 
+fn changes_interface(cmd: u32) -> bool {
+    // The supported Darwin setters have IOC_IN only, except SIOCSIFISVPN.
+    cmd & 0xc000_0000 == 0x8000_0000 || cmd == 0xc02069df
+}
+
 /// Handle interface configuration only for a live guest utun. Other interfaces
 /// are left to the normal Darwin interface implementation.
 pub(crate) fn if_ioctl(cmd: u32, arg: u64) -> Option<Sys> {
@@ -1163,8 +1177,11 @@ pub(crate) fn if_ioctl(cmd: u32, arg: u64) -> Option<Sys> {
     }
     let end = req[..16].iter().position(|&b| b == 0).unwrap_or(16);
     let info = interface_named(&req[..end])?;
+    let privileged = !changes_interface(cmd) || crate::proc::cred_copy().euid == 0;
+    if !privileged {
+        return Some(Sys::fail(d::EPERM_));
+    }
     let delegate = info.delegate_index();
-    let privileged = cmd != 0xc02069df || crate::proc::cred_copy().euid == 0;
     let slot = (info.index - IFINDEX_BASE) as usize;
     let result = with_state(|s| -> Result<bool, c_int> {
         let current = &mut s.slots[slot];
@@ -1505,6 +1522,24 @@ mod tests {
         assert!(identity_ioctl(0xc02069d9, &mut request, 0));
         assert_eq!(u64::from_ne_bytes(request[16..24].try_into().unwrap()), 1);
         assert!(!identity_ioctl(0, &mut request, 0));
+    }
+
+    #[test]
+    fn route_and_tunnel_setters_require_privilege_but_queries_do_not() {
+        for op in 1..=3 {
+            assert!(!route_change_allowed(op, false));
+            assert!(route_change_allowed(op, true));
+        }
+        assert!(route_change_allowed(4, false)); // RTM_GET
+        for set in [
+            0x80206910, 0x80206934, 0x8020690c, 0x8020690e, 0x80206916, 0x8040691a, 0x80206919, 0x8120690c, 0x8080691a,
+            0x81206919, 0xc02069df,
+        ] {
+            assert!(changes_interface(set));
+        }
+        for get in [0xc0206911, 0xc0206933, 0xc1206921, 0xc02069ce, 0xc020699d] {
+            assert!(!changes_interface(get));
+        }
     }
 
     #[test]
