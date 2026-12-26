@@ -1039,7 +1039,9 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
             eprintln!("fwprep: cannot refresh Wi-Fi service: {err}");
         }
     }
-    ensure_own_jobs(root)
+    ensure_own_jobs(root)?;
+    crate::data::container_db::quarantine_zeroed_databases(root);
+    Ok(())
 }
 
 #[cfg(test)]
