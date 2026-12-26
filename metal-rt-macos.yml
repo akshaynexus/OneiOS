@@ -1,0 +1,78 @@
+name: OneiOS S23 Ultra - Metal RT Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - s23ultra-metal-rt
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s23ultra-metal-rt
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Metal RT on macOS
+    runs-on: macos-26
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: s23ultra-metal-rt
+          submodules: recursive
+
+      - name: Check Apple toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build dependencies
+        run: |
+          brew update
+          brew install ninja glslang shaderc spirv-tools bison llvm pkg-config uv
+          uv pip install --system meson mako pyyaml
+
+      - name: Install Android NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configure Android NDK
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-03
+          components: rust-src
+          targets: aarch64-linux-android,aarch64-apple-ios
+
+      - name: Build OneiOS CLI
+        run: |
+          cargo build --release \
+            --manifest-path tools/oneios-tool/Cargo.toml \
+            --bin oneios-tool
+
+      - name: Build Metal RT
+        run: |
+          ./tools/oneios-tool/target/release/oneios-tool \
+            build guest metal --metal-rt
+
+      - name: Upload build outputs and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s23ultra-metal-rt-build
+          path: |
+            out/metal-rt/
+            out/ikernel/gpu/
+            logs/
+          if-no-files-found: warn
+          retention-days: 7
