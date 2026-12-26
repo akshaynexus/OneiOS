@@ -1047,6 +1047,7 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
     } else {
         crate::cache::refresh_d27_cache_patches(root)?;
         crate::data::seed_screen_recording(root);
+        crate::data::seed_single_home_press(root);
         if let Err(err) = crate::data::seed_managed_global_prefs(root, false) {
             eprintln!("fwprep: cannot set managed global preferences: {err}");
         }

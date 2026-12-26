@@ -211,6 +211,7 @@ pub fn prepare_data_with_island_fill(root: &Path, ikernel: &str, lockscreen: boo
     apply_hosted_ios_prefs_inner(&v, island_fill != "keep")?;
     if !watch {
         seed_screen_recording(root);
+        seed_single_home_press(root);
         // Seed only new AirPlay domains here. sync-v54 handles the guarded merge
         // of existing guest files, including their ownership metadata.
         let airplay = root.join(AIRPLAY_PREFS);
@@ -297,10 +298,34 @@ pub fn seed_screen_recording(root: &Path) {
     }
 }
 
+const SPRINGBOARD_USER_PREFS: &str = "private/var/mobile/Library/Preferences/com.apple.springboard.plist";
+const SINGLE_HOME_KEY: &str = "SBDisableHomeButtonDoublePress";
+
+// Use the user domain. sync-v54 retires a stale managed lockscreen override,
+// and the user may explicitly opt back into the double press delay.
+pub(crate) fn seed_single_home_press(root: &Path) {
+    if !matches!(crate::launchd::product_name(root).as_str(), "iPhone OS" | "iPadOS" | "iOS") {
+        return;
+    }
+    if let Err(err) =
+        seed_mobile_preference(root, SPRINGBOARD_USER_PREFS, |old| preference_default(old, SINGLE_HOME_KEY, b(true)))
+    {
+        eprintln!("fwprep: keeping current SpringBoard Home preference: {err}");
+    }
+}
+
 fn seed_recording_codec(root: &Path) -> Result<()> {
+    seed_mobile_preference(root, REPLAYKIT_PREFS, replaykit_codec_default)
+}
+
+fn seed_mobile_preference(
+    root: &Path,
+    relative: &str,
+    update: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>>,
+) -> Result<()> {
     // The guest is stopped. Reject links at every level including dangling ones.
     let mut dir = root.to_path_buf();
-    for name in Path::new(REPLAYKIT_PREFS).parent().unwrap().components() {
+    for name in Path::new(relative).parent().unwrap().components() {
         dir.push(name);
         match fs::symlink_metadata(&dir) {
             Ok(info) if info.is_dir() => (),
@@ -312,7 +337,7 @@ fn seed_recording_codec(root: &Path) -> Result<()> {
             Err(err) => return Err(path_err("lstat", &dir)(err)),
         }
     }
-    update_preference(root.join(REPLAYKIT_PREFS), 0o644, replaykit_codec_default)
+    update_preference(root.join(relative), 0o644, update)
 }
 
 /// The caller verifies each parent directory on a stopped guest. Keep unrelated
@@ -1747,6 +1772,33 @@ mod tests {
         let is_binary = raw.starts_with(b"bplist");
         let doc = unmarshal(&raw).unwrap().into_dictionary().unwrap();
         (doc, is_binary)
+    }
+
+    #[test]
+    fn single_home_press_is_an_ios_default_not_an_override() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let version = root.join("System/Library/CoreServices/SystemVersion.plist");
+        fs::create_dir_all(version.parent().unwrap()).unwrap();
+        let path = root.join(SPRINGBOARD_USER_PREFS);
+        for product in ["Watch OS", "macOS", "Apple TVOS", "tvOS"] {
+            write_plist(&version, &dict([("ProductName", s(product))])).unwrap();
+            seed_single_home_press(root);
+            assert!(!path.exists());
+        }
+        write_plist(&version, &dict([("ProductName", s("iPhone OS"))])).unwrap();
+        seed_single_home_press(root);
+        assert_eq!(
+            unmarshal(&fs::read(&path).unwrap()).unwrap().as_dictionary().unwrap().get(SINGLE_HOME_KEY),
+            Some(&b(true))
+        );
+        assert!(!root.join(SPRINGBOARD_MANAGED_REL_PATH).exists());
+        for raw in [marshal_xml(&dict([(SINGLE_HOME_KEY, b(false)), ("Other", b(true))])).unwrap(), b"damaged".to_vec()]
+        {
+            fs::write(&path, &raw).unwrap();
+            seed_single_home_press(root);
+            assert_eq!(fs::read(&path).unwrap(), raw);
+        }
     }
 
     #[test]

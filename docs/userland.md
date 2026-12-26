@@ -1,5 +1,14 @@
 # iOS 27 userland for OneiOS
 
+## Home on native iOS
+
+On iPhone and iPad roots, firmware data preparation and job refresh seed
+`SBDisableHomeButtonDoublePress` in the mobile user's SpringBoard preferences.
+This removes the wait for a second Home press. An explicit false restores the
+double-press window. Managed lockscreen and Dynamic Island settings stay separate.
+A Home release also starts the existing bounded HomeCores window when enabled.
+The preference and input path are host-tested. Guest response time is unmeasured.
+
 For native [service staging](sapd.md), an overlay prepared with `--disable-sapd`
 keeps the service off even if OneOS has a separately downloaded kit beside the image.
 An explicit launchd opt-out also continues to take precedence.

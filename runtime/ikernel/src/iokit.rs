@@ -5993,6 +5993,9 @@ fn stylus_from_host(
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
 // volume), down or up.
 fn enqueue_key(d: &mut HidService, usage_page: u32, usage: u32, down: bool, timestamp: u64) {
+    if usage_page == kUsagePageConsumer && usage == 0x40 && !down {
+        crate::home_cores::begin();
+    }
     let ts = if timestamp != 0 { timestamp } else { mach_time_of(&mut d.input_time, 0) };
     let q = HidKeyboardEvent {
         h: HidEventHeader {
