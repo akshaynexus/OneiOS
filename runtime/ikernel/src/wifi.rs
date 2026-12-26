@@ -215,7 +215,7 @@ impl WifiState {
             return None;
         }
         let n = usize::from(b[4]).min(32);
-        Some(WifiState {
+        let mut st = WifiState {
             powered: b[0] != 0,
             link: b[1],
             assoc_result: b[2],
@@ -233,7 +233,23 @@ impl WifiState {
             power_cycle: le_u32(b, 100),
             mac: b[92..98].try_into().ok()?,
             country: [b[98], b[99]],
-        })
+        };
+        st.clear_unassociated();
+        Some(st)
+    }
+
+    /// Unassociated reports (`LINK_OFF`, `LINK_IDLE`, `LINK_SCANNING`) must not carry stale
+    /// association identity, frequency, or signal fields. Associated states (`LINK_AUTH` and
+    /// above) keep their fields intact, including an all-zero BSSID sentinel.
+    fn clear_unassociated(&mut self) {
+        if !self.powered || self.link < LINK_AUTH {
+            self.keyed = false;
+            self.ssid.clear();
+            self.bssid = [0; 6];
+            self.freq_mhz = 0;
+            self.rssi_dbm = 0;
+            self.tx_rate_mbps = 0;
+        }
     }
 
     pub fn up(&self) -> bool {
@@ -1317,13 +1333,8 @@ pub fn apply_guest_power(mut st: WifiState, guest_on: bool) -> WifiState {
         st.powered = false;
         st.link = LINK_OFF;
         st.assoc_result = 0;
-        st.keyed = false;
-        st.ssid.clear();
-        st.bssid = [0; 6];
-        st.freq_mhz = 0;
-        st.rssi_dbm = 0;
-        st.tx_rate_mbps = 0;
     }
+    st.clear_unassociated();
     st
 }
 
@@ -3480,5 +3491,74 @@ mod tests {
 
         set_sock_path_for_test(None);
         let _ = server.join();
+    }
+
+    #[test]
+    fn unassociated_reports_strip_stale_bssid_and_frequency_without_affecting_associated_links() {
+        let base_idle = WifiState::decode(&encode_test_state(true, b"")).unwrap();
+        let query_all = |st: &WifiState| {
+            (
+                get(IOC_SSID, st, 32),
+                get(IOC_BSSID, st, 6),
+                get(IOC_CHANNEL, st, 16),
+                get(IOC_RSSI, st, 64),
+                get(IOC_CURRENT_NETWORK, st, SCAN_RECORD27),
+                answer_get(IOC_AUTH_TYPE, st),
+                answer_get(IOC_CIPHER_KEY, st),
+                answer_get(IOC_PHY_MODE, st),
+                answer_get(IOC_RATE, st),
+            )
+        };
+        let expected_idle = query_all(&base_idle);
+
+        // Fluctuating stale BSSID/frequency/SSID/security on unassociated wire states must
+        // decode cleanly to zeroed association fields while preserving assoc_result and metadata.
+        for (powered, link, bssid, freq) in [
+            (1u8, LINK_IDLE, [0x02, 0xd2, 0, 0, 0, 0x02], 2462u32),
+            (1, LINK_IDLE, [0xaa; 6], 5180),
+            (1, LINK_SCANNING, [0x02, 0xd2, 0, 0, 0, 0x02], 5745),
+            (0, LINK_OFF, [0x11; 6], 5180),
+            (0, LINK_UP, [0x22; 6], 2437),
+        ] {
+            let mut raw = state_bytes();
+            raw[0] = powered;
+            raw[1] = link;
+            raw[2] = 21;
+            raw[3] = 1;
+            raw[37..43].copy_from_slice(&bssid);
+            raw[44..48].copy_from_slice(&freq.to_le_bytes());
+            let st = WifiState::decode(&raw).unwrap();
+            assert_eq!(st.powered, powered != 0);
+            assert_eq!(st.link, link);
+            assert_eq!(st.assoc_result, 21, "preserve last association result when idle");
+            assert!(!st.keyed && st.ssid.is_empty() && st.bssid == [0; 6]);
+            assert_eq!((st.freq_mhz, st.rssi_dbm, st.tx_rate_mbps), (0, 0, 0));
+            assert_eq!((st.scan_gen, st.mac, st.country), (7, [0xaa; 6], *b"IN"));
+            assert_eq!(query_all(&st), expected_idle);
+        }
+
+        // Unassociated fallback state (e.g. uplink.state without an active Wi-Fi link) also strips
+        // stale BSSID/frequency while keeping interface identity intact.
+        let mut fallback_idle = WifiState::decode(&state_bytes()).unwrap();
+        fallback_idle.link = LINK_IDLE;
+        let normalized = apply_guest_power(fallback_idle.clone(), true);
+        assert!(normalized.powered && normalized.link == LINK_IDLE);
+        assert!(!normalized.keyed && normalized.ssid.is_empty() && normalized.bssid == [0; 6]);
+        assert_eq!((normalized.freq_mhz, normalized.rssi_dbm, normalized.tx_rate_mbps), (0, 0, 0));
+        assert_eq!((normalized.mac, normalized.country), (fallback_idle.mac, fallback_idle.country));
+
+        // Associated states keep both real BSSIDs and the all-zero BSSID sentinel intact.
+        for link in [LINK_AUTH, LINK_ASSOC, LINK_UP] {
+            let mut raw = state_bytes();
+            raw[1] = link;
+            let st = WifiState::decode(&raw).unwrap();
+            assert_eq!(
+                (st.link, st.bssid, st.freq_mhz, st.ssid.as_slice()),
+                (link, [1, 2, 3, 4, 5, 6], 5180, &b"Home"[..])
+            );
+            raw[37..43].fill(0);
+            let zero_bssid = WifiState::decode(&raw).unwrap();
+            assert_eq!((zero_bssid.link, zero_bssid.bssid, zero_bssid.ssid.as_slice()), (link, [0; 6], &b"Home"[..]));
+        }
     }
 }

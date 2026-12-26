@@ -442,7 +442,14 @@ associate ioctls with `EFAULT`.
 fixed-size `supported_channels()` replies with 4 KiB checked zero-tail
 streaming (`out_channels()`) and serializes `kev_ioctl`, `open_event_socket`,
 and `fd_closed` under `KEV_FILTERS` with `Acquire`/`Release` fd tracking and
-nonblocking `CTL_OP_FILTER` sends. Host `wifi::tests::`, `net_uplink::tests::`,
+nonblocking `CTL_OP_FILTER` sends.
+[iDroid `703ba772`](https://github.com/tiann/iDroid/commit/703ba772) adds
+`WifiState::clear_unassociated()` in both `WifiState::decode` and
+`apply_guest_power` to strip stale BSSID, frequency, SSID, RSSI, tx-rate, and
+security fields whenever `!powered || link < LINK_AUTH` (preserving
+`assoc_result` and associated `[0; 6]` BSSID sentinels), complementing
+`xnuhost` `net_uplink.rs`'s existing `LINK_UP`-gated KEV events. Host
+`wifi::tests::` + `bsd_if` Wi-Fi tests (23/23), `net_uplink::tests::` (42/42),
 and Android ARM64 checks passed; phone not booted.
 
 ## AirPlay display encoder (`ftvc`)
