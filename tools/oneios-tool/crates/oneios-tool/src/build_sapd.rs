@@ -329,6 +329,8 @@ impl<'a> SapdBuild<'a> {
             .env("CC_aarch64_apple_ios", wrappers.join("clang"))
             .env("CARGO_TARGET_AARCH64_APPLE_IOS_LINKER", wrappers.join("clang"))
             .env("SAPD_UNICORN_LIB", unicorn)
+            // Unicorn's minimum: rustc's own default is iOS 10, which has no ___chkstk_darwin.
+            .env("IPHONEOS_DEPLOYMENT_TARGET", std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into()))
             .env("CARGO_BUILD_JOBS", jobs.to_string())
             .args(["build", "--release", "--target", "aarch64-apple-ios", "--manifest-path"])
             .arg(self.root.join("tools/sapd/Cargo.toml"))
@@ -336,9 +338,7 @@ impl<'a> SapdBuild<'a> {
             .arg(jobs.to_string());
         ios.apply(&mut cargo);
         if ios.host != "Darwin" {
-            cargo
-                .env("SDKROOT", &ios.sdk)
-                .env("IPHONEOS_DEPLOYMENT_TARGET", std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into()));
+            cargo.env("SDKROOT", &ios.sdk);
         }
         checked(&mut cargo, "build iOS sapd")?;
         let built = self.root.join("tools/sapd/target/aarch64-apple-ios/release/sapd");
