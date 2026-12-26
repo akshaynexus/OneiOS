@@ -2150,6 +2150,19 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 }
                 let mut addr = Address::default();
                 let r = if is_recv {
+                    if a[2] != 0 && !vm::range_in_guest(a[1], a[2]) {
+                        // Nonblocking sockets report a pending error or EAGAIN before a
+                        // bad destination. Peek only on this exceptional path.
+                        if message_flags(a[3] as u32) & MSG_DONTWAIT != 0 || fcntl(fd, F_GETFL) & O_NONBLOCK != 0 {
+                            let mut byte = 0u8;
+                            if recv(fd, ptr::from_mut(&mut byte).cast(), 1, MSG_PEEK | MSG_DONTWAIT) < 0 {
+                                *out = Sys::fail(d::err(errno()));
+                                return true;
+                            }
+                        }
+                        *out = Sys::fail(d::EFAULT_);
+                        return true;
+                    }
                     let mut receive = || {
                         recvfrom(
                             fd,
@@ -2206,6 +2219,10 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 let mut done = false;
                 if e == 0 && a[4] != 0 {
                     e = lo_route(fd, &mut addr, false, &mut done);
+                }
+                if e == 0 && a[2] != 0 && !vm::range_in_guest(a[1], a[2]) {
+                    *out = Sys::fail(d::EFAULT_);
+                    return true;
                 }
                 if e == 0 {
                     e = check_send_route(fd, (a[4] != 0).then_some(&addr)).err().unwrap_or(0);
@@ -6612,6 +6629,25 @@ mod throughput;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn datagram_payload_bounds_preserve_pending_data_and_would_block() {
+        use std::os::fd::AsRawFd;
+        let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        let mut result = Sys::ok(0);
+        let bad = [b.as_raw_fd() as u64, u64::MAX, 4, 0, 0, 0];
+        assert!(net_call(B_sendto_nocancel, &bad, &mut result));
+        assert_eq!(result, Sys::fail(d::EFAULT_));
+        assert!(net_call(B_recvfrom, &bad, &mut result));
+        assert_eq!(result, Sys::fail(d::EAGAIN_));
+        a.send(b"test").unwrap();
+        assert!(net_call(B_recvfrom_nocancel, &bad, &mut result));
+        assert_eq!(result, Sys::fail(d::EFAULT_));
+        let mut data = [0; 4];
+        assert_eq!(b.recv(&mut data).unwrap(), 4);
+        assert_eq!(&data, b"test");
+    }
 
     #[test]
     fn unix_peer_pid_reports_guest_identity_for_connected_sockets() {
