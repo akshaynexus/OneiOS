@@ -1646,7 +1646,14 @@ static void oneios_ams_create_data_task(id self, SEL selector, id request, unsig
     if (oneios_store_signin_refuse(request, completionHandler))
         return;
     id rewritten = oneios_maybe_rewrite_store_request(request);
-    original(self, selector, rewritten, signpostID, activity, creationHandler,
+    /* The task only exists later, in this handler. It gets what the purchase was for, which the answer needs. */
+    void (^created)(id, void *) = creationHandler;
+    void (^attach)(id, void *) = ^(id task, void *rest) {
+        oneios_store_attach_context(task, rewritten);
+        if (created)
+            created(task, rest);
+    };
+    original(self, selector, rewritten, signpostID, activity, attach,
              oneios_store_signin_completion(self, rewritten, completionHandler));
 }
 

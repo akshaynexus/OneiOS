@@ -581,11 +581,13 @@ the remaining hooks of the same activator from being installed, and the activato
     likely reading, not proven: the log of that boot does not show whether the token was sent. With
     one client `pd` answers 200 and the purchase of a free app `status=0` (phone-booted, same phone and day).
     AppleMediaServices compresses a purchase before our hook sees it and, on 27.3, reads the answer in
-    `-[AMSURLProtocolHandler decodeMutableData:task:completionHandler:]`; both are handled. The download after the
-    purchase does not work yet: on 27.3 the shim does not know which app the answer is for (`STDQ ... adamId=(null)` in
-    iOS's log), and the button turns into the cloud. Proof lines in sapd's log:
-    `store purchase: sent to /WebObjects/MZFinance.woa/wa/buyProduct (token 1, account 1, cookies 1, store machine 1,
-    GUID 1)`, then `store purchase: HTTP 200` with `status=0`. To reproduce the fault: sign in to the App Store, tap Get on a free
+    `-[AMSURLProtocolHandler decodeMutableData:task:completionHandler:]`; both are handled.
+  - After such a purchase the shim asks for the download itself (`volumeStoreDownloadProduct`). On 27.3 the task is made
+    after the hooked method returned, so it did not know which app was bought (`STDQ ... adamId=(null)` in iOS's log) and
+    sent nothing; the hook now also takes the task from the creation handler. The download is host-tested, not
+    phone-booted. Proof lines in sapd's log: `store purchase: sent to /WebObjects/MZFinance.woa/wa/buyProduct (token 1,
+    account 1, cookies 1, store machine 1, GUID 1)`, then `store purchase: HTTP 200` with
+    `status=0` and `store download: HTTP 200` with `songList` among the names. To reproduce the fault: sign in to the App Store, tap Get on a free
     app and give the password; the button keeps turning.
   - The answer with HTTP 200 was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
     `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
