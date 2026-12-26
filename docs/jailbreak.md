@@ -47,6 +47,8 @@ oneios-tool build ikernel jailbreak
 
 # After returning to One UI, install the archive into the prepared iKernel guest root:
 oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz
+# A root without /var/jb gets the whole bootstrap. An existing one keeps its packages, and only Sileo and
+# its helpers are renewed; add --replace to install all of it (the old one stays as jb.old-<time>).
 
 # Or unpack a user-supplied archive safely into a local staging directory:
 oneios-tool phone ikernel jailbreak unpack --archive /path/to/jb.tar.gz --dest /path/to/root/private/var/jb

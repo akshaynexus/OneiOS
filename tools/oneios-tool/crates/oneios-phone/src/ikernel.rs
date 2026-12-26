@@ -278,6 +278,10 @@ pub enum Command {
         /// Built `jb.tar.gz` from `oneios-tool build ikernel jailbreak`
         #[arg(long)]
         archive: PathBuf,
+        /// Put the whole archive in place of an existing /var/jb, which is kept beside it as jb.old-<time>.
+        /// Without this an existing /var/jb keeps its packages and only Sileo and the helpers are renewed.
+        #[arg(long)]
+        replace: bool,
     },
     /// Copy a built guest app bundle into the staged root's /var/jb/Applications (no image rebuild; the
     /// boot-time uicache job registers it on the next guest start).
@@ -786,7 +790,42 @@ fn install_guest_app(adb: &Adb, app: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install_jailbreak(adb: &Adb, archive: &Path) -> Result<()> {
+/// Unpacks and checks the archive beside /var/jb first, so that a broken one changes nothing. A root without
+/// /var/jb gets all of it (Sileo needs the bootstrap's dpkg and apt) in one rename.
+fn install_jailbreak_script(remote: &str, digest: &str, root: &str, busybox: &str, replace: bool) -> String {
+    let replace = u8::from(replace);
+    format!(
+        r#"set -eu
+archive='{remote}'; root='{root}'; busybox='{busybox}'; replace={replace}
+jb="$root/private/var/jb"; tmp="$root/private/var/.jb-bootstrap-new"
+[ -d "$root/private/var" ] || {{ echo 'iKernel root is not prepared'; exit 1; }}
+[ ! -e "$jb" ] || [ $replace = 1 ] || [ -f "$jb/.oneios_jb_enabled" ] || {{ echo 'refusing to change an existing /var/jb without its OneiOS marker (--replace keeps it as jb.old-<time> and installs this one)'; exit 1; }}
+got="$($busybox sha256sum "$archive" | cut -d' ' -f1)"
+[ "$got" = '{digest}' ] || {{ echo 'bootstrap archive SHA-256 mismatch'; exit 1; }}
+rm -rf "$tmp"; mkdir -p "$tmp"
+$busybox tar -xzf "$archive" -C "$tmp"
+[ -d "$tmp/Applications/Sileo.app" ] || {{ echo 'bootstrap app payload incomplete'; exit 1; }}
+[ -x "$tmp/usr/bin/oneios-ipa" ] && [ -x "$tmp/usr/bin/uicache" ] || {{ echo 'bootstrap registration tools missing'; exit 1; }}
+[ -x "$tmp/usr/bin/dpkg" ] && [ -f "$tmp/Library/dpkg/status" ] || {{ echo 'bootstrap package manager missing'; exit 1; }}
+printf '1\n' > "$tmp/.oneios_jb_enabled"
+if [ -e "$jb" ] && [ $replace = 0 ]; then
+  mkdir -p "$jb/Applications" "$jb/usr/bin"
+  rm -rf "$jb/Applications/Sileo.app"; $busybox cp -a "$tmp/Applications/Sileo.app" "$jb/Applications/Sileo.app"
+  for tool in oneios-ipa uicache; do cp -f "$tmp/usr/bin/$tool" "$jb/usr/bin/$tool"; chmod 0755 "$jb/usr/bin/$tool"; done
+  rm -rf "$tmp"
+  echo 'renewed Sileo and its helpers; the installed packages are kept'
+else
+  old=
+  if [ -e "$jb" ]; then old="$jb.old-$(date +%s)"; mv "$jb" "$old"; echo "kept the previous /var/jb as ${{old##*/}}"; fi
+  mv "$tmp" "$jb" || {{ [ -z "$old" ] || mv "$old" "$jb"; exit 1; }}
+  echo 'installed the bootstrap and Sileo in /var/jb'
+fi
+rm -f "$archive"
+"#
+    )
+}
+
+fn install_jailbreak(adb: &Adb, archive: &Path, replace: bool) -> Result<()> {
     adb.refuse_in_session()?;
     refuse_running(adb)?;
     let archive = fs::canonicalize(archive).with_context(|| format!("archive {}", archive.display()))?;
@@ -795,23 +834,7 @@ fn install_jailbreak(adb: &Adb, archive: &Path) -> Result<()> {
     let remote = "/data/local/tmp/oneios-jailbreak-install.tar.gz".to_owned();
     adb.push(archive.to_str().context("archive path is not UTF-8")?, &remote)?;
     let root = format!("{}/ikernel-root", crate::adb::STAGE);
-    let jb = format!("{root}/private/var/jb");
-    let temp = format!("{root}/private/var/.jb-bootstrap-new");
-    let script = format!(
-        "set -eu\narchive='{remote}'\nroot='{root}'\njb='{jb}'\ntmp='{temp}'\nbusybox='{busybox}'\n\
-         [ -d \"$root/private/var\" ] || {{ echo 'iKernel root is not prepared'; exit 1; }}\n\
-         [ ! -e \"$jb\" ] || [ -f \"$jb/.oneios_jb_enabled\" ] || {{ echo 'refusing to overwrite an existing /var/jb without its OneiOS marker'; exit 1; }}\n\
-         got=\"$($busybox sha256sum \"$archive\" | cut -d' ' -f1)\"\n\
-         [ \"$got\" = '{digest}' ] || {{ echo 'bootstrap archive SHA-256 mismatch'; exit 1; }}\n\
-         rm -rf \"$tmp\"; mkdir -p \"$tmp\"\n\
-         $busybox tar -xzf \"$archive\" -C \"$tmp\"\n\
-         [ -d \"$tmp/Applications/Sileo.app\" ] || {{ echo 'bootstrap app payload incomplete'; exit 1; }}\n\
-         [ -x \"$tmp/usr/bin/oneios-ipa\" ] && [ -x \"$tmp/usr/bin/uicache\" ] || {{ echo 'bootstrap registration tools missing'; exit 1; }}\n\
-         mkdir -p \"$jb/Applications\" \"$jb/usr/bin\"; for app in Sileo; do rm -rf \"$jb/Applications/$app.app\"; $busybox cp -a \"$tmp/Applications/$app.app\" \"$jb/Applications/$app.app\"; done; for tool in oneios-ipa uicache; do cp -f \"$tmp/usr/bin/$tool\" \"$jb/usr/bin/$tool\"; chmod 0755 \"$jb/usr/bin/$tool\"; done; printf '1\\n' > \"$jb/.oneios_jb_enabled\"\n\
-         rm -rf \"$tmp\" \"$archive\"\n\
-         echo 'installed Sileo under /var/jb/Applications (OneInstaller goes in with phone ikernel install-guest-app)'\n",
-        busybox = crate::adb::BUSYBOX,
-    );
+    let script = install_jailbreak_script(&remote, &digest, &root, crate::adb::BUSYBOX, replace);
     print!("{}", adb.root_ok(&script, "installing rootless bootstrap and apps")?);
     Ok(())
 }
@@ -2613,7 +2636,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
         Command::OldV54 { .. } => unreachable!("on-device cleanup handled before connecting to adb"),
         Command::Stage { dir, .. } => stage(&adb, &dir).map(|_| 0),
-        Command::InstallJailbreak { archive } => install_jailbreak(&adb, &archive).map(|_| 0),
+        Command::InstallJailbreak { archive, replace } => install_jailbreak(&adb, &archive, replace).map(|_| 0),
         Command::InstallGuestApp { app } => install_guest_app(&adb, &app).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
@@ -3962,6 +3985,70 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jailbreak_install_is_whole_on_a_new_root_and_keeps_an_existing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = std::env::temp_dir().join(format!("oneios-jb-install-{}", std::process::id()));
+        let (src, root) = (top.join("src"), top.join("root"));
+        let var = root.join("private/var");
+        fs::create_dir_all(&var).unwrap();
+        for f in [
+            "Applications/Sileo.app/Sileo",
+            "usr/bin/oneios-ipa",
+            "usr/bin/uicache",
+            "usr/bin/dpkg",
+            "Library/dpkg/status",
+        ] {
+            let f = src.join(f);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, "new").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // `env` runs the host's own tools in busybox's place.
+        let run = |replace: bool, digest: Option<&str>| {
+            let archive = top.join("jb.tar.gz");
+            assert!(std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&src)
+                .arg(".")
+                .status()
+                .unwrap()
+                .success());
+            let real = oneios_common::sha256_file(&archive).unwrap().1;
+            let script = install_jailbreak_script(
+                archive.to_str().unwrap(),
+                digest.unwrap_or(&real),
+                root.to_str().unwrap(),
+                "env",
+                replace,
+            );
+            std::process::Command::new("sh").arg("-c").arg(script).output().unwrap().status.success()
+        };
+        let jb = var.join("jb");
+        assert!(!run(false, Some("0")));
+        assert!(!jb.exists());
+        assert!(run(false, None));
+        assert!(jb.join("usr/bin/dpkg").is_file() && jb.join(".oneios_jb_enabled").is_file());
+        assert!(!var.join(".jb-bootstrap-new").exists());
+
+        fs::write(jb.join("Library/dpkg/status"), "my packages").unwrap();
+        fs::write(jb.join("Applications/Sileo.app/Sileo"), "old").unwrap();
+        assert!(run(false, None));
+        assert_eq!(fs::read_to_string(jb.join("Library/dpkg/status")).unwrap(), "my packages");
+        assert_eq!(fs::read_to_string(jb.join("Applications/Sileo.app/Sileo")).unwrap(), "new");
+
+        fs::remove_file(jb.join(".oneios_jb_enabled")).unwrap();
+        assert!(!run(false, None), "someone else's /var/jb is left alone");
+        assert!(run(true, None));
+        assert_eq!(fs::read_to_string(jb.join("Library/dpkg/status")).unwrap(), "new");
+        let old =
+            fs::read_dir(&var).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("jb.old-"));
+        assert_eq!(fs::read_to_string(old.unwrap().path().join("Library/dpkg/status")).unwrap(), "my packages");
+        fs::remove_dir_all(&top).unwrap();
+    }
+
     #[test]
     fn relative_paths_reject_tildes() {
         assert!(super::valid_rel_path("assets/icon@3x.png", "file").is_ok());
