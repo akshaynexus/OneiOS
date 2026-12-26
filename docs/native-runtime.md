@@ -437,6 +437,9 @@ queries use the same longest-prefix tunnel selection as guest sockets.
 Route changes invalidate those results even when the addresses stay the same.
 NECP reports tunnel policy parameters and delegated interfaces separately.
 Connected IPv4 flow viability checks the tunnel's current source address.
+For global IPv6 destinations, `sendto`, `sendmsg` and `sendmsg_x` select
+the guest route before testing host reachability. This allows an IPv6
+tunnel over a physical IPv4-only uplink.
 The netagent control socket supports token count and low-water queries and
 low-water configuration. Token storage and consumption are not yet implemented.
 `connectx` accepts the same tunnel interface and installs its routing table before

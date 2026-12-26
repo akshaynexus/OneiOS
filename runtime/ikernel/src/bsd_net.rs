@@ -2195,17 +2195,9 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 let mut done = false;
                 if e == 0 && a[4] != 0 {
                     e = lo_route(fd, &mut addr, false, &mut done);
-                    if e == 0 && !lo_routed(&addr) && global_ipv6_unreachable(fd, addr.ptr()) {
-                        e = d::err(ENETUNREACH);
-                    }
                 }
                 if e == 0 {
-                    let policy = if a[4] == 0 {
-                        policy_session::check_connected(fd)
-                    } else {
-                        policy_session::check(fd, Some(&addr))
-                    };
-                    e = policy.err().unwrap_or(0);
+                    e = check_send_route(fd, (a[4] != 0).then_some(&addr)).err().unwrap_or(0);
                 }
                 let dgram = e == 0 && local_dgram(fd);
                 let sflags = MSG_NOSIGNAL
@@ -3069,9 +3061,6 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
                 let mut e = peer.read(h.name, h.name_len, false);
                 if e == 0 {
                     e = lo_route(fd, peer, false, &mut false);
-                    if e == 0 && !lo_routed(peer) && global_ipv6_unreachable(fd, peer.ptr()) {
-                        e = d::err(ENETUNREACH);
-                    }
                 }
                 if e != 0 {
                     return Sys::fail(e);
@@ -3083,12 +3072,7 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
         let mut control_stack;
         let mut control_heap = Vec::<usize>::new();
         if !receive {
-            let policy = if h.name == 0 {
-                policy_session::check_connected(fd)
-            } else {
-                policy_session::check(fd, peer.as_ref())
-            };
-            if let Err(e) = policy {
+            if let Err(e) = check_send_route(fd, peer.as_ref()) {
                 return Sys::fail(e);
             }
             let kind = socket_kind(fd);
@@ -3703,13 +3687,23 @@ fn global_ipv6_unreachable(fd: c_int, sa: *const sockaddr) -> bool {
     }
 }
 
-fn connect_socket(fd: c_int, dst: &mut Address, web_quic: bool) -> Sys {
-    if let Err(e) = policy_session::check(fd, Some(dst)) {
-        return Sys::fail(e);
+// Select and install the guest route before probing the host. A physical
+// IPv4-only uplink can still carry a tunnel with a global IPv6 destination.
+fn check_send_route(fd: c_int, dst: Option<&Address>) -> Result<(), c_int> {
+    let Some(dst) = dst else { return policy_session::check_connected(fd) };
+    policy_session::check(fd, Some(dst))?;
+    if !lo_routed(dst) && global_ipv6_unreachable(fd, ptr::from_ref(&dst.storage).cast()) {
+        return Err(d::err(ENETUNREACH));
     }
-    if !lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr()) {
-        kevent::socket_ready(fd);
-        return Sys::fail(d::err(ENETUNREACH));
+    Ok(())
+}
+
+fn connect_socket(fd: c_int, dst: &mut Address, web_quic: bool) -> Sys {
+    if let Err(e) = check_send_route(fd, Some(dst)) {
+        if e == d::err(ENETUNREACH) {
+            kevent::socket_ready(fd);
+        }
+        return Sys::fail(e);
     }
     let guard = if web_quic {
         let Some(cookie) = socket_cookie(fd) else { return Sys::fail(d::err(ENETUNREACH)) };
@@ -9692,6 +9686,39 @@ mod tests {
             assert_eq!(n, Some(8));
             assert_eq!(&out[..8], &[59, 111, 160, 195, 59, 111, 160, 197]);
         }
+    }
+
+    #[test]
+    fn ipv6_send_route_honors_a_policy_denial_before_host_reachability() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        policy_session::init();
+        let session = policy_session::open();
+        assert_eq!(session.err, 0);
+        with_guest_page(|page| unsafe {
+            // ORDER=1, RESULT=DROP, CONDITION=DEFAULT.
+            let rule = [2u8, 4, 0, 0, 0, 1, 0, 0, 0, 4, 1, 0, 0, 0, 3, 3, 2, 0, 0, 0, 0, 0];
+            ptr::copy_nonoverlapping(rule.as_ptr(), page, rule.len());
+            assert_eq!(
+                policy_session::action(&[session.v0, 1, page as u64, rule.len() as u64, page.add(64) as u64, 4]),
+                Sys::ok(0)
+            );
+            assert_eq!(policy_session::action(&[session.v0, 4, 0, 0, 0, 0]), Sys::ok(0));
+            let fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if fd >= 0 {
+                let mut dst = Address::default();
+                let addr = &mut *ptr::from_mut(&mut dst.storage).cast::<sockaddr_in6>();
+                addr.sin6_family = AF_INET6 as _;
+                addr.sin6_addr.s6_addr = "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets();
+                addr.sin6_port = 443u16.to_be();
+                dst.len = size_of::<sockaddr_in6>() as _;
+                assert_eq!(check_send_route(fd, Some(&dst)), Err(d::EACCES_));
+                close(fd);
+            }
+        });
+        net_fd_closed(session.v0 as c_int);
+        unsafe { close(session.v0 as c_int) };
     }
 
     #[test]
