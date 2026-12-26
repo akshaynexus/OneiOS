@@ -11,7 +11,7 @@
 //! `max_brightness`, `/sys/fs/cgroup/oneios_session/cgroup.procs`. Nothing is listed and nothing under /sys/power.
 
 use crate::adb::{last_lines, session_check_script, Adb, BUSYBOX, STAGE};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::time::{Duration, Instant};
@@ -548,12 +548,19 @@ pub enum Gesture {
     },
 }
 
+fn percent(p: f64) -> Result<f64> {
+    ensure!((0.0..=100.0).contains(&p), "{p} is outside 0..100 (percent of the screen)");
+    Ok(p)
+}
+
+/// CLI and sequence positions can be checked without knowing the phone's evdev range.
+pub(super) fn parse_percent(raw: &str) -> Result<f64> {
+    percent(raw.parse().with_context(|| format!("{raw:?} is not a number"))?)
+}
+
 /// A percent of an axis whose largest value is `max` (Samsung's touch screen: 4095).
 fn axis(p: f64, max: i32) -> Result<i32> {
-    if !(0.0..=100.0).contains(&p) || p.is_nan() {
-        bail!("{p} is outside 0..100 (percent of the screen)");
-    }
-    Ok((p / 100.0 * f64::from(max)).round() as i32)
+    Ok((percent(p)? / 100.0 * f64::from(max)).round() as i32)
 }
 
 /// Finds the touch screen's evdev node by its name (Samsung's `sec_touchscreen`) and prints `NODE MAX_X MAX_Y`.
@@ -728,18 +735,20 @@ pub enum Step {
 /// `tap X Y`, `swipe X1 Y1 X2 Y2 [MS [STEPS]]`, `pinch X Y FROM TO [MS [STEPS]]`, `drag HOLD_MS MS X,Y X,Y ...`,
 /// `wait MS`, and `repeat N` ... `end` around steps to run N times.
 pub fn parse_steps(lines: &[String]) -> Result<Vec<Step>> {
-    fn nums(w: &[&str], line: &str) -> Result<Vec<f64>> {
-        w.iter().map(|s| s.parse::<f64>().with_context(|| format!("{s:?} in {line:?} is not a number"))).collect()
-    }
     let mut stack: Vec<(u32, Vec<Step>)> = vec![(1, Vec::new())];
     for raw in lines.iter().flat_map(|l| l.split('#').next().unwrap_or("").split(';')) {
-        let line = raw.split('#').next().unwrap_or("").trim();
+        let line = raw.trim();
         if line.is_empty() {
             continue;
         }
         let w: Vec<&str> = line.split_whitespace().collect();
+        // A float-to-integer cast silently turns negative and NaN timings into zero.
+        let integer =
+            |s: &str| s.parse::<u32>().with_context(|| format!("{s:?} in {line:?} must be a nonnegative integer"));
+        let position = |s: &str| parse_percent(s).with_context(|| format!("invalid position in {line:?}"));
         let step = match w[0] {
             "repeat" => {
+                ensure!(w.len() == 2, "{line:?}: repeat N");
                 let n: u32 = w
                     .get(1)
                     .and_then(|s| s.parse().ok())
@@ -749,6 +758,7 @@ pub fn parse_steps(lines: &[String]) -> Result<Vec<Step>> {
                 continue;
             }
             "end" => {
+                ensure!(w.len() == 1, "{line:?}: end takes no arguments");
                 if stack.len() < 2 {
                     bail!("{line:?} without a repeat");
                 }
@@ -762,40 +772,47 @@ pub fn parse_steps(lines: &[String]) -> Result<Vec<Step>> {
                 }
                 continue;
             }
-            "wait" => Step::Wait(nums(&w[1..], line)?.first().copied().context("wait needs MS")? as u32),
-            "tap" => match nums(&w[1..], line)?[..] {
-                [x, y] => Step::Gesture(Gesture::Tap { x, y }),
-                _ => bail!("{line:?}: tap X Y"),
-            },
-            "swipe" => match nums(&w[1..], line)?[..] {
-                [x1, y1, x2, y2] => Step::Gesture(Gesture::Swipe { x1, y1, x2, y2, steps: 12, ms: 200 }),
-                [x1, y1, x2, y2, ms] => Step::Gesture(Gesture::Swipe { x1, y1, x2, y2, steps: 12, ms: ms as u32 }),
-                [x1, y1, x2, y2, ms, s] => {
-                    Step::Gesture(Gesture::Swipe { x1, y1, x2, y2, steps: s as u32, ms: ms as u32 })
+            "wait" => {
+                ensure!(w.len() == 2, "{line:?}: wait MS");
+                Step::Wait(integer(w[1])?)
+            }
+            "tap" => {
+                ensure!(w.len() == 3, "{line:?}: tap X Y");
+                Step::Gesture(Gesture::Tap { x: position(w[1])?, y: position(w[2])? })
+            }
+            "swipe" | "pinch" => {
+                let (usage, default_ms, default_steps) = match w[0] {
+                    "swipe" => ("swipe X1 Y1 X2 Y2 [MS [STEPS]]", 200, 12),
+                    _ => ("pinch X Y FROM TO [MS [STEPS]]", 600, 20),
+                };
+                ensure!((5..=7).contains(&w.len()), "{line:?}: {usage}");
+                let (x, y) = (position(w[1])?, position(w[2])?);
+                let (a, b) = (position(w[3])?, position(w[4])?);
+                let ms = w.get(5).copied().map(integer).transpose()?.unwrap_or(default_ms);
+                let steps = w.get(6).copied().map(integer).transpose()?.unwrap_or(default_steps);
+                ensure!(ms > 0 && steps > 0, "{line:?}: MS and STEPS must be positive");
+                if w[0] == "swipe" {
+                    Step::Gesture(Gesture::Swipe { x1: x, y1: y, x2: a, y2: b, ms, steps })
+                } else {
+                    ensure!(a > 0.0 && b > 0.0, "{line:?}: pinch distances must be positive");
+                    // Both fingers must fit at the widest end of the linear interpolation.
+                    let half = a.max(b) / 2.0;
+                    ensure!(x - half >= 0.0 && x + half <= 100.0, "{line:?}: pinch reaches outside the screen");
+                    Step::Gesture(Gesture::Pinch { x, y, from: a, to: b, ms, steps })
                 }
-                _ => bail!("{line:?}: swipe X1 Y1 X2 Y2 [MS [STEPS]]"),
-            },
-            "pinch" => match nums(&w[1..], line)?[..] {
-                [x, y, from, to] => Step::Gesture(Gesture::Pinch { x, y, from, to, steps: 20, ms: 600 }),
-                [x, y, from, to, ms] => Step::Gesture(Gesture::Pinch { x, y, from, to, steps: 20, ms: ms as u32 }),
-                [x, y, from, to, ms, s] => {
-                    Step::Gesture(Gesture::Pinch { x, y, from, to, steps: s as u32, ms: ms as u32 })
-                }
-                _ => bail!("{line:?}: pinch X Y FROM TO [MS [STEPS]]"),
-            },
+            }
             "drag" => {
-                if w.len() < 4 {
-                    bail!("{line:?}: drag HOLD_MS MS X,Y X,Y ...");
-                }
-                let t = nums(&w[1..3], line)?;
+                ensure!((4..=53).contains(&w.len()), "{line:?}: drag HOLD_MS MS X,Y ... needs 1 to 50 points");
+                let (hold_ms, ms) = (integer(w[1])?, integer(w[2])?);
+                ensure!(w.len() == 4 || ms > 0, "{line:?}: drag movement needs a positive duration");
                 let points = w[3..]
                     .iter()
                     .map(|p| {
                         let (x, y) = p.split_once(',').with_context(|| format!("{p:?} is not X,Y"))?;
-                        Ok((x.parse::<f64>()?, y.parse::<f64>()?))
+                        Ok((position(x)?, position(y)?))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                Step::Gesture(Gesture::Drag { points, hold_ms: t[0] as u32, steps: 30, ms: t[1] as u32 })
+                Step::Gesture(Gesture::Drag { points, hold_ms, steps: 30, ms })
             }
             other => bail!("{other:?}: not a step (tap, swipe, pinch, drag, wait, repeat, end)"),
         };
@@ -1073,6 +1090,41 @@ mod inject_tests {
         assert!(inject_script(&Gesture::Tap { x: 101.0, y: 0.0 }, "/dev/input/event7", 4095, 4095).is_err());
         assert!(inject_script(&Gesture::Tap { x: f64::NAN, y: 0.0 }, "/dev/input/event7", 4095, 4095).is_err());
         assert!(inject_script(&Gesture::Tap { x: 1.0, y: 0.0 }, "/dev/input/event7; reboot", 4095, 4095).is_err());
+    }
+
+    #[test]
+    fn check_the_entire_sequence_before_probing_the_touchscreen() {
+        for invalid in [
+            "tap NaN 1",
+            "tap 101 0",
+            "swipe 1 2 3 -1",
+            "swipe 0 0 100 100 0",
+            "swipe 0 0 100 100 5 0",
+            "swipe 1 2 3 4 inf",
+            "swipe 1 2 3 4 1.2.3",
+            "swipe 1 2 3 4 20 1.5",
+            "pinch 10 50 20 21",
+            "pinch 90 50 21 20",
+            "pinch 50 50 0 1",
+            "pinch 50 50 5 10 -1",
+            "drag -1 25 50,50",
+            "drag 30 0 0,0 20,30",
+            "drag 0 25 0,0 50,inf",
+            "wait -1",
+            "wait NaN",
+            "wait 4294967296",
+            "wait 0 1",
+            "repeat 1 2; wait 1; end",
+            "repeat 2; wait 1; end now",
+        ] {
+            assert!(parse_steps(&["tap 10 20".into(), format!("repeat 2; {invalid}; end")]).is_err(), "{invalid}");
+        }
+        assert!(parse_steps(&[format!("drag 100 20 {}", "50,25 ".repeat(51))]).is_err());
+        let steps =
+            parse_steps(&["wait 0; pinch 50 100 5 100; swipe 0 0 100 100; drag 0 25 0,0 100,100".into()]).unwrap();
+        assert!(matches!(steps[1], Step::Gesture(Gesture::Pinch { steps: 20, ms: 600, .. })));
+        assert!(matches!(steps[2], Step::Gesture(Gesture::Swipe { steps: 12, ms: 200, .. })));
+        seq_script(&steps, "/dev/input/event7", 4095, 4095).unwrap();
     }
 
     #[test]

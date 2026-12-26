@@ -2059,7 +2059,7 @@ $T phone inject power                 # one power key press during a live takeov
 $T phone inject text --check          # check the awake native iOS or macOS iKernel panel without typing
 $T phone inject text                  # hidden prompt; printable text only, no Return key
 $T phone inject text --enter          # hidden prompt; send Return after the text
-$T phone screenshot --out out/private/shot.png  # one new PNG in takeover, original stays in guest Photos
+$T phone screenshot --out out/private/shot.png  # one new PNG in takeover, original stays in guest Photos (validates args/paths before ADB)
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
