@@ -102,6 +102,34 @@ static STATE: AtomicPtr<State> = AtomicPtr::new(ptr::null_mut());
 static ROUTE_LOGGED: AtomicBool = AtomicBool::new(false);
 static ROUTE_ERRORS: AtomicUsize = AtomicUsize::new(0);
 
+// CLOEXEC does not run when iKernel replaces a guest image. A fork copies
+// file descriptors but leaves the proxy thread in the parent.
+static PUMP_LOCK: lock::Lock = lock::Lock::new();
+static PUMP_FDS: Global<Vec<(c_int, c_int)>> = Global::new(Vec::new());
+
+pub(crate) fn before_fork() {
+    PUMP_LOCK.lock();
+}
+
+fn close_pump_copies(copies: &mut Vec<(c_int, c_int)>) {
+    for (tun, peer) in copies.drain(..) {
+        // SAFETY: these are the child-private helper descriptors, never
+        // the guest-facing control socket or one of its aliases.
+        unsafe {
+            close(peer);
+            close(tun);
+        }
+    }
+}
+
+pub(crate) fn after_fork(child: bool) {
+    if child {
+        // SAFETY: the fork guard covers creation, registration and close.
+        close_pump_copies(unsafe { &mut *PUMP_FDS.get() });
+    }
+    PUMP_LOCK.unlock();
+}
+
 pub(crate) fn init() {
     // Called after shm::init and before the first guest fork.
     STATE.store(shm::make::<State>(1), Ordering::Release);
@@ -937,6 +965,7 @@ pub(crate) fn connect(fd: c_int, sa: &[u8]) -> Sys {
     let result = (|| -> Result<(), c_int> {
         let linux = name_bytes(&format!("oiu{:x}_{:x}", unsafe { libc::getpid() }, slot)).ok_or(d::EINVAL_)?;
         let name = name_bytes(&format!("utun{slot}")).ok_or(d::EINVAL_)?;
+        let _fork = lock::Hold::new(&PUMP_LOCK);
         let tun = open_tun(linux)?;
         let mut initial: Interface = unsafe { zeroed() };
         initial.linux_name = linux;
@@ -954,6 +983,23 @@ pub(crate) fn connect(fd: c_int, sa: &[u8]) -> Sys {
             return Err(e);
         }
         let cookie = socket_cookie(pair[0]);
+        // Reserve the worker before replacing the caller's fd. On spawn or
+        // dup failure the caller retains the placeholder and its bind state.
+        let (start, ready) = std::sync::mpsc::channel();
+        let peer = pair[1];
+        let worker = std::thread::Builder::new().name("ikernel-utun".into()).spawn(move || {
+            if let Ok(()) = ready.recv() {
+                pump(slot, tun, peer, pending.flags);
+            }
+        });
+        if let Err(e) = worker {
+            unsafe {
+                close(pair[0]);
+                close(peer);
+                close(tun);
+            }
+            return Err(d::err(e.raw_os_error().unwrap_or(libc::ENOMEM)));
+        }
         if cookie.is_none()
             || unsafe { crate::sys::dup3(pair[0], fd, if flags & FD_CLOEXEC != 0 { libc::O_CLOEXEC } else { 0 }) } < 0
         {
@@ -996,20 +1042,10 @@ pub(crate) fn connect(fd: c_int, sa: &[u8]) -> Sys {
                 p.cookie = 0;
             }
         });
-        // The proxy owns the TUN and peer. Closing the last guest descriptor
-        // wakes it and removes the isolated routing rules before closing TUN.
-        if std::thread::Builder::new()
-            .name("ikernel-utun".into())
-            .spawn(move || pump(slot, tun, pair[1], pending.flags))
-            .is_err()
-        {
-            unsafe {
-                close(tun);
-                close(pair[1]);
-                close(fd);
-            }
-            return Err(d::err(libc::ENOMEM));
-        }
+        // SAFETY: the fork guard remains held until both fds are recorded.
+        unsafe { (*PUMP_FDS.get()).push((tun, peer)) };
+        // The worker's only operation before handoff is waiting on this sender.
+        let _ = start.send(());
         Ok(())
     })();
     if let Err(e) = result {
@@ -1132,6 +1168,8 @@ fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
         with_state(|s| retire_slot(s, slot, owner_pid)).flatten().into_iter().for_each(|info| {
             remove_routes(&info);
         });
+        let _fork = lock::Hold::new(&PUMP_LOCK);
+        (*PUMP_FDS.get()).retain(|&pair| pair != (tun, peer));
         close(peer);
         close(tun);
     }
@@ -1526,6 +1564,30 @@ pub(crate) fn sockopt(fd: c_int, level: c_int, opt: c_int, addr: u64, len: u64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_discards_only_pump_side_descriptors() {
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        let (mut guest, mut peer) = UnixStream::pair().unwrap();
+        let (mut other, mut tun) = UnixStream::pair().unwrap();
+        let mut inherited = vec![(tun.try_clone().unwrap().into_raw_fd(), peer.try_clone().unwrap().into_raw_fd())];
+        close_pump_copies(&mut inherited);
+        assert!(inherited.is_empty());
+        peer.write_all(b"x").unwrap();
+        tun.write_all(b"y").unwrap();
+        drop((peer, tun));
+        let mut byte = [0];
+        guest.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'x']);
+        other.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'y']);
+        guest.set_nonblocking(true).unwrap();
+        other.set_nonblocking(true).unwrap();
+        assert_eq!(guest.read(&mut byte).unwrap(), 0);
+        assert_eq!(other.read(&mut byte).unwrap(), 0);
+    }
 
     #[test]
     fn dead_pump_releases_only_its_own_routes_and_reservations() {

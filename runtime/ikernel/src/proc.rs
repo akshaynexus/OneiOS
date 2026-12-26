@@ -201,10 +201,12 @@ fn fork_guest(child_pid: i32) -> libc::pid_t {
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
+    crate::bsd_net::utun::before_fork();
     // Snapshot branch sites, RX permissions and their shared-cache pools together.
     let patches = crate::loader::PacgaLockGuard::lock();
     let (child, saved_errno) = aio.fork();
     drop(patches);
+    crate::bsd_net::utun::after_fork(child == 0);
     gnss.after_fork(child == 0);
     drop(grants);
     drop(placement);

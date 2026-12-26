@@ -478,6 +478,9 @@ that tunnel's host rules. A late exit cannot retire another owner's unit.
 The packet bridge keeps one pending packet per direction when a write would
 block, and waits for write readiness before retrying. This bounds buffering
 while applying backpressure to the sender.
+The worker must start successfully before connect replaces the control
+descriptor. A guest fork closes the child's copies of the private TUN
+and proxy endpoints while preserving guest-facing descriptors.
 See [userland.md](userland.md#vpn-consent-on-the-software-guest) for consent
 handling and [building.md](building.md) for staging commands.
 
