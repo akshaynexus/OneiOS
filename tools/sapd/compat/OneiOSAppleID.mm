@@ -2129,7 +2129,7 @@ __attribute__((used)) static const struct {
  * ============================================================================ */
 
 static pthread_mutex_t oneios_ani_cb_mu = PTHREAD_MUTEX_INITIALIZER;
-static oneios_backoff_state_t oneios_ani_cb = {0u, 0LL};
+static oneios_provider_backoffs_t oneios_ani_cb;
 static __thread int oneios_in_anisette_fetch = 0;
 
 static BOOL oneios_is_main_thread(void)
@@ -2215,27 +2215,24 @@ static void oneios_configure_loopback_socket(int fd, int connect_ms, int io_ms)
  * Never touches NSURLSession / dispatch_semaphore_wait (so no trap=-36 / 0x8BADF00D main-thread
  * stalls), and uses blocking sockets + TCP_CONNECTIONTIMEOUT + SO_SNDTIMEO/SO_RCVTIMEO with ZERO
  * poll()/select() syscalls, because strict iOS Autobox profiles (akd denies SYS_poll=230) would
- * otherwise kill the request. The whole exchange is bounded by `total_ms` (250 ms on the main
+ * otherwise kill the request. Both attempts share one monotonic deadline (250 ms on the main
  * thread, see rw_sync_http_loopback_timeout_ms).
  */
 static NSData *oneios_loopback_http_request(uint16_t port, const char *path, NSString *method,
                                             NSDictionary<NSString *, NSString *> *hdrs, NSData *reqBody, int connect_ms,
-                                            int total_ms, size_t max_body, long *status_out, int *connect_err_out)
+                                            int64_t deadline_ms, size_t max_body, long *status_out, int *connect_err_out)
 {
     if (status_out)
         *status_out = 0;
     if (connect_err_out)
         *connect_err_out = 0;
-    if (port == 0u || path == NULL || path[0] != '/' || total_ms <= 0 || max_body == 0u)
+    int64_t remaining_ms = deadline_ms - oneios_monotonic_ms();
+    if (port == 0u || path == NULL || path[0] != '/' || remaining_ms <= 0 || max_body == 0u)
         return nil;
-    int64_t deadline_ms = oneios_monotonic_ms() + (int64_t)total_ms;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        if (connect_err_out)
-            *connect_err_out = errno;
+    if (fd < 0)
         return nil;
-    }
-    oneios_configure_loopback_socket(fd, connect_ms > 0 ? connect_ms : 100, total_ms);
+    oneios_configure_loopback_socket(fd, connect_ms > 0 ? connect_ms : 100, (int)remaining_ms);
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_len = sizeof(sa);
@@ -2397,7 +2394,7 @@ static NSData *oneios_loopback_http_request(uint16_t port, const char *path, NSS
  * ONEIOS_ANISETTE_ALLOW_REMOTE=1 is set, and then only off the main thread, via a bounded
  * NSURLSession sync (never on the main thread, to avoid the watchdog).
  */
-static NSDictionary *oneios_provider_get_json(NSString *urlStr)
+static NSDictionary *oneios_provider_get_json(NSString *urlStr, oneios_provider_endpoint_t endpoint)
 {
     if (urlStr == nil)
         return nil;
@@ -2405,7 +2402,7 @@ static NSDictionary *oneios_provider_get_json(NSString *urlStr)
         return nil;
     int64_t now_ms = oneios_monotonic_ms();
     pthread_mutex_lock(&oneios_ani_cb_mu);
-    BOOL cbOpen = oneios_backoff_is_open(&oneios_ani_cb, now_ms) ? YES : NO;
+    BOOL cbOpen = oneios_backoff_is_open(&oneios_ani_cb, endpoint, now_ms) ? YES : NO;
     pthread_mutex_unlock(&oneios_ani_cb_mu);
     if (cbOpen)
         return nil;
@@ -2424,17 +2421,19 @@ static NSDictionary *oneios_provider_get_json(NSString *urlStr)
         char path[512] = "";
         uint16_t port = 0u;
         if (oneios_anisette_parse_http_endpoint(urlc, host, sizeof(host), &port, path, sizeof(path))) {
-            int64_t total_ms = rw_sync_http_loopback_timeout_ms(12, is_main);
+            int64_t deadline_ms = oneios_monotonic_ms() + rw_sync_http_loopback_timeout_ms(12, is_main);
             int conn_ms = is_main ? 80 : 1000;
-            for (int attempt = 0;; attempt++) {
-                status = 0;
-                respData = oneios_loopback_http_request(port, path, @"GET",
-                                                        @{@"User-Agent": @"OneiOSAnisette/1.0",
-                                                          @"Accept": @"application/json"},
-                                                        nil, conn_ms, (int)total_ms, 65536u, &status, NULL);
-                if (is_main || !oneios_anisette_should_retry_connect(true, status, attempt))
-                    break;
-                usleep(100000);
+            auto request = [&](int *connect_error) {
+                return oneios_loopback_http_request(port, path, @"GET",
+                                                    @{@"User-Agent": @"OneiOSAnisette/1.0",
+                                                      @"Accept": @"application/json"},
+                                                    nil, conn_ms, deadline_ms, 65536u, &status, connect_error);
+            };
+            int connect_error = 0;
+            respData = request(&connect_error);
+            if (oneios_anisette_should_retry_connect(is_main, connect_error, deadline_ms - oneios_monotonic_ms())) {
+                usleep(ONEIOS_CONNECT_RETRY_MS * 1000);
+                respData = request(NULL);
             }
         }
     } else {
@@ -2473,14 +2472,8 @@ static NSDictionary *oneios_provider_get_json(NSString *urlStr)
     }
     oneios_in_anisette_fetch--;
 
-    if (status == 0 || status == 503) {
-        pthread_mutex_lock(&oneios_ani_cb_mu);
-        (void)oneios_backoff_record_failure(&oneios_ani_cb, oneios_monotonic_ms(), 2000LL, 16000LL);
-        pthread_mutex_unlock(&oneios_ani_cb_mu);
-        return nil;
-    }
     pthread_mutex_lock(&oneios_ani_cb_mu);
-    oneios_backoff_record_success(&oneios_ani_cb);
+    oneios_backoff_record_result(&oneios_ani_cb, endpoint, status, oneios_monotonic_ms());
     pthread_mutex_unlock(&oneios_ani_cb_mu);
     if (status != 200 || respData == nil)
         return nil;
@@ -2523,7 +2516,7 @@ static NSDictionary *oneios_fetch_anisette_headers(void)
     NSString *base = oneios_anisette_base_url();
     if (base == nil)
         return nil;
-    NSDictionary *dict = oneios_provider_get_json([base stringByAppendingString:@"/"]);
+    NSDictionary *dict = oneios_provider_get_json([base stringByAppendingString:@"/"], ONEIOS_PROVIDER_ACCOUNT);
     id otp = dict[@"X-Apple-I-MD"];
     id mid = dict[@"X-Apple-I-MD-M"];
     BOOL valid = [otp isKindOfClass:[NSString class]] && [(NSString *)otp length] > 0 &&
@@ -2555,7 +2548,7 @@ static NSDictionary *oneios_fetch_store_amd_headers(void)
     NSString *amd = oneios_amd_url();
     if (amd == nil)
         return oneios_fetch_anisette_headers();
-    NSDictionary *dict = oneios_provider_get_json(amd);
+    NSDictionary *dict = oneios_provider_get_json(amd, ONEIOS_PROVIDER_STORE);
     if (dict == nil)
         return nil;
     id otp = dict[@"X-Apple-AMD"];
