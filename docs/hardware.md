@@ -6731,6 +6731,12 @@ can use the socket if it becomes available. No location data is synthesized.
 The [subscription lifecycle](port-handoff/idroid-gnss-fork.md) scopes cached
 fixes to an open descriptor and retires pending callbacks on the final
 disconnect or HAL death. Only active clients receive fixes.
+[Accuracy hints](https://github.com/tiann/iDroid/commit/d9030f39) combine
+the strongest active requirement and the shortest interval. A request
+of 100 m or coarser may permit low-power operation. Precise, emergency,
+unknown and unobservable demand retain the best setting. A phone check
+must verify `position mode interval=... low_power=...`, the first PVTM
+and `HAL closed`. Vendors may ignore the low-power hint.
 
 ### Identifying the mobile data slot
 

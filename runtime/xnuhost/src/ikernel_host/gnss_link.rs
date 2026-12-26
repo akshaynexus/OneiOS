@@ -16,7 +16,8 @@
 //!   `$GPVTG`, `$GPGSA`) terminated with `*XX\r\n` and a valid XOR checksum.
 //! - `kind = 3` (`WIRE_KIND_STATUS`): 4-byte little-endian `IGnssCallback.GnssStatusValue` / engine
 //!   state update.
-//! - `kind = 4` (`WIRE_KIND_CTRL`, guest -> host): 4-byte little-endian `min_interval_ms` update.
+//! - `kind = 4` (`WIRE_KIND_CTRL`, guest -> host): flags 0 sets 4-byte little-endian
+//!   `min_interval_ms`, flags 1 sets a one-byte accuracy hint (1 balanced, 2 best).
 //!
 //! Lifecycle guarantees (the way back to One UI always works):
 //! - Read-only `probe()` checks whether `android.hardware.gnss.IGnss/default` is registered without
@@ -109,6 +110,8 @@ pub const WIRE_KIND_FIX: u8 = 1;
 pub const WIRE_KIND_NMEA: u8 = 2;
 pub const WIRE_KIND_STATUS: u8 = 3;
 pub const WIRE_KIND_CTRL: u8 = 4;
+const CTRL_ACCURACY: u8 = 1;
+const BALANCED_ACCURACY_METERS: i32 = 100;
 
 const DEFAULT_MIN_INTERVAL_MS: i32 = 1000;
 const MIN_INTERVAL_CLAMP_MS: i32 = 100;
@@ -526,7 +529,7 @@ pub fn encode_position_mode_options(min_interval_ms: i32, low_power_mode: bool) 
         p.put_i32(POSITION_MODE_STANDALONE);
         p.put_i32(POSITION_RECURRENCE_PERIODIC);
         p.put_i32(min_interval_ms.clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS));
-        p.put_i32(0); // preferredAccuracyMeters (best available)
+        p.put_i32(if low_power_mode { BALANCED_ACCURACY_METERS } else { 0 }); // preferredAccuracyMeters
         p.put_i32(0); // preferredTimeMs (default TTFF)
         p.put_i32(i32::from(low_power_mode));
     });
@@ -539,7 +542,7 @@ pub fn encode_position_mode_v1(min_interval_ms: i32, low_power_mode: bool) -> Pa
     p.put_i32(POSITION_MODE_STANDALONE);
     p.put_i32(POSITION_RECURRENCE_PERIODIC);
     p.put_i32(min_interval_ms.clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS));
-    p.put_i32(0); // preferredAccuracyMeters
+    p.put_i32(if low_power_mode { BALANCED_ACCURACY_METERS } else { 0 }); // preferredAccuracyMeters
     p.put_i32(0); // preferredTimeMs
     p.put_i32(i32::from(low_power_mode));
     p
@@ -721,9 +724,7 @@ pub trait GnssBackend: Send + Sync {
     fn label(&self) -> &'static str;
     fn start(&self, min_interval_ms: i32, on_event: GnssEventCallback) -> Result<(), String>;
     fn stop(&self);
-    fn set_interval_ms(&self, _min_interval_ms: i32) -> Result<(), String> {
-        Ok(())
-    }
+    fn set_position_mode(&self, min_interval_ms: i32, low_power_mode: bool) -> Result<(), String>;
     fn inject_time(&self, _time_ms: i64, _time_reference_ms: i64, _uncertainty_ms: i32) -> Result<(), String> {
         Ok(())
     }
@@ -902,15 +903,15 @@ impl GnssBackend for AidlGnssBackend {
         }
     }
 
-    fn set_interval_ms(&self, min_interval_ms: i32) -> Result<(), String> {
+    fn set_position_mode(&self, min_interval_ms: i32, low_power_mode: bool) -> Result<(), String> {
         let guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(s) = guard.as_ref() else {
             return Ok(());
         };
         let mode_p = if s.version >= 2 {
-            encode_position_mode_options(min_interval_ms, false)
+            encode_position_mode_options(min_interval_ms, low_power_mode)
         } else {
-            encode_position_mode_v1(min_interval_ms, false)
+            encode_position_mode_v1(min_interval_ms, low_power_mode)
         };
         s.conn
             .call_void(s.handle, IGNSS_SET_POSITION_MODE, &mode_p)
@@ -1015,8 +1016,35 @@ impl GnssConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PositionRequest {
+    interval_ms: i32,
+    balanced: bool,
+}
+
+impl PositionRequest {
+    fn update(&mut self, flags: u8, payload: &[u8]) -> bool {
+        match (flags, payload) {
+            (0, [a, b, c, d]) => {
+                self.interval_ms =
+                    i32::from_le_bytes([*a, *b, *c, *d]).clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
+            }
+            (CTRL_ACCURACY, [1]) => self.balanced = true,
+            (CTRL_ACCURACY, [2]) => self.balanced = false,
+            _ => return false,
+        }
+        true
+    }
+
+    fn merge(self, other: Self) -> Self {
+        // Low power is safe only if every active owner asked for it.
+        Self { interval_ms: self.interval_ms.min(other.interval_ms), balanced: self.balanced && other.balanced }
+    }
+}
+
 struct ClientConn {
     fd: OwnedFd,
+    request: PositionRequest,
     tx_queue: VecDeque<Vec<u8>>,
     tx_offset: usize,
     rx_framer: WireFramer,
@@ -1024,8 +1052,8 @@ struct ClientConn {
 }
 
 impl ClientConn {
-    fn new(fd: OwnedFd) -> Self {
-        Self { fd, tx_queue: VecDeque::new(), tx_offset: 0, rx_framer: WireFramer::new(), dropped_frames: 0 }
+    fn new(fd: OwnedFd, request: PositionRequest) -> Self {
+        Self { fd, request, tx_queue: VecDeque::new(), tx_offset: 0, rx_framer: WireFramer::new(), dropped_frames: 0 }
     }
 
     fn enqueue(&mut self, frame: Vec<u8>) {
@@ -1189,8 +1217,11 @@ fn serve_loop(
     let mut sv_summary = SvSummary::default();
     let mut last_fix: Option<(GnssFix, i64)> = None;
     let mut fixes_emitted: u64 = 0;
-    let initial_interval_ms = cfg.min_interval_ms.clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
-    let mut current_interval_ms = initial_interval_ms;
+    let initial_request = PositionRequest {
+        interval_ms: cfg.min_interval_ms.clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS),
+        balanced: false,
+    };
+    let mut applied = initial_request;
     let mut read_buf = [0u8; 1024];
 
     // Binder can finish a callback after stop, including a death notification.
@@ -1246,6 +1277,7 @@ fn serve_loop(
         //    (before accept or broadcast `swap_remove`/`clear` can shift or remove slots).
         let polled_clients = fds.len().saturating_sub(3);
         let mut remove_indices = Vec::new();
+        let mut requests_changed = false;
         for idx in 0..polled_clients {
             let rev = fds[3 + idx].revents;
             if rev == 0 {
@@ -1268,18 +1300,9 @@ fn serve_loop(
                     }
                 } else {
                     let frames = clients[idx].rx_framer.feed(&read_buf[..n as usize]);
-                    for (kind, _flags, payload) in frames {
-                        if kind == WIRE_KIND_CTRL && payload.len() >= 4 {
-                            let req = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-                                .clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
-                            if req != current_interval_ms {
-                                current_interval_ms = req;
-                                if rx_events.is_some() {
-                                    if let Err(why) = backend.set_interval_ms(current_interval_ms) {
-                                        loge!("ikernel: gnss: interval update failed: {}", why);
-                                    }
-                                }
-                            }
+                    for (kind, flags, payload) in frames {
+                        if kind == WIRE_KIND_CTRL {
+                            requests_changed |= clients[idx].request.update(flags, &payload);
                         }
                     }
                 }
@@ -1292,6 +1315,7 @@ fn serve_loop(
         }
         for idx in remove_indices.into_iter().rev() {
             clients.remove(idx);
+            requests_changed = true;
         }
         // A replacement connection may already be waiting in this poll batch.
         stop_if_idle(&clients, &mut rx_events, fixes_emitted);
@@ -1318,10 +1342,10 @@ fn serve_loop(
                 }
                 if rx_events.is_none() {
                     let queue = Arc::new(Mutex::new(VecDeque::new()));
-                    match backend.start(initial_interval_ms, make_callback(&queue)) {
+                    match backend.start(initial_request.interval_ms, make_callback(&queue)) {
                         Ok(()) => {
                             rx_events = Some(queue);
-                            current_interval_ms = initial_interval_ms;
+                            applied = initial_request;
                             sv_summary = SvSummary::default();
                             last_fix = None;
                             fixes_emitted = 0;
@@ -1332,7 +1356,7 @@ fn serve_loop(
                         }
                     }
                 }
-                let mut conn = ClientConn::new(peer);
+                let mut conn = ClientConn::new(peer, initial_request);
                 if let Some((cached, recorded_boot_ms)) = last_fix {
                     let (_, now_boot_ms) = host_gnss_time_ms();
                     if now_boot_ms.saturating_sub(recorded_boot_ms) <= FRESH_FIX_REPLAY_MAX_AGE_MS {
@@ -1350,11 +1374,13 @@ fn serve_loop(
                     }
                 }
                 clients.push(conn);
+                requests_changed = true;
                 logi!("ikernel: gnss: guest client connected (clients={})", clients.len());
             }
         }
 
         // 3. Drain asynchronous HAL events and broadcast structured fix + NMEA sentences to all clients.
+        let before_broadcast = clients.len();
         if fds[1].revents != 0 {
             drain_eventfd(rx_wake_fd);
             let Some(queue) = &rx_events else { continue };
@@ -1437,8 +1463,28 @@ fn serve_loop(
             }
         }
 
-        // 4. Cleanly stop & close Android GNSS HAL as soon as the last guest disconnects.
+        // 4. Combine only live requests, once per batch. A failed write during
+        // broadcast can remove a peer just like an explicit disconnect.
         stop_if_idle(&clients, &mut rx_events, fixes_emitted);
+        if clients.is_empty() {
+            last_fix = None;
+        } else if requests_changed || clients.len() != before_broadcast {
+            let request = clients.iter().map(|client| client.request).reduce(PositionRequest::merge).unwrap();
+            if request != applied {
+                match backend.set_position_mode(request.interval_ms, request.balanced) {
+                    Ok(()) => {
+                        applied = request;
+                        logi!(
+                            "ikernel: gnss: position mode interval={}ms low_power={} clients={}",
+                            applied.interval_ms,
+                            applied.balanced,
+                            clients.len()
+                        );
+                    }
+                    Err(why) => loge!("ikernel: gnss: position mode update failed: {}", why),
+                }
+            }
+        }
     }
 
     if rx_events.take().is_some() {
@@ -1462,6 +1508,7 @@ mod tests {
         stops: AtomicUsize,
         time_injects: AtomicUsize,
         last_interval: AtomicU32,
+        low_power: AtomicBool,
         cb: Mutex<Option<GnssEventCallback>>,
         state_cv: Condvar,
         active: Mutex<bool>,
@@ -1474,6 +1521,7 @@ mod tests {
                 stops: AtomicUsize::new(0),
                 time_injects: AtomicUsize::new(0),
                 last_interval: AtomicU32::new(0),
+                low_power: AtomicBool::new(false),
                 cb: Mutex::new(None),
                 state_cv: Condvar::new(),
                 active: Mutex::new(false),
@@ -1512,6 +1560,18 @@ mod tests {
             true
         }
 
+        fn expect_mode(&self, interval_ms: u32, low_power: bool) {
+            let (_guard, timeout) = self
+                .state_cv
+                .wait_timeout_while(self.active.lock().unwrap(), Duration::from_secs(2), |active| {
+                    !*active
+                        || self.last_interval.load(Ordering::SeqCst) != interval_ms
+                        || self.low_power.load(Ordering::SeqCst) != low_power
+                })
+                .unwrap();
+            assert!(!timeout.timed_out(), "expected {interval_ms}ms low_power={low_power}");
+        }
+
         fn emit(&self, ev: GnssEvent) {
             if let Some(cb) = self.cb.lock().unwrap().as_ref() {
                 cb(ev);
@@ -1526,6 +1586,7 @@ mod tests {
 
         fn start(&self, min_interval_ms: i32, on_event: GnssEventCallback) -> Result<(), String> {
             self.starts.fetch_add(1, Ordering::SeqCst);
+            self.low_power.store(false, Ordering::SeqCst);
             self.last_interval.store(min_interval_ms as u32, Ordering::SeqCst);
             *self.cb.lock().unwrap() = Some(on_event);
             *self.active.lock().unwrap() = true;
@@ -1540,8 +1601,11 @@ mod tests {
             self.state_cv.notify_all();
         }
 
-        fn set_interval_ms(&self, min_interval_ms: i32) -> Result<(), String> {
+        fn set_position_mode(&self, min_interval_ms: i32, low_power_mode: bool) -> Result<(), String> {
+            let _guard = self.active.lock().unwrap();
             self.last_interval.store(min_interval_ms as u32, Ordering::SeqCst);
+            self.low_power.store(low_power_mode, Ordering::SeqCst);
+            self.state_cv.notify_all();
             Ok(())
         }
 
@@ -1788,6 +1852,46 @@ mod tests {
     }
 
     #[test]
+    fn malformed_controls_leave_the_live_request_unchanged() {
+        let initial = PositionRequest { interval_ms: 500, balanced: true };
+        let mut request = initial;
+        assert!(!request.update(0, &[1, 0, 0]));
+        assert!(!request.update(0, &[1, 0, 0, 0, 1]));
+        assert!(!request.update(CTRL_ACCURACY, &[]));
+        assert!(!request.update(CTRL_ACCURACY, &[0]));
+        assert!(!request.update(CTRL_ACCURACY, &[3]));
+        assert!(!request.update(CTRL_ACCURACY, &[2, 0, 0, 0]));
+        assert!(!request.update(2, &[2]));
+        assert_eq!(request, initial);
+    }
+
+    #[test]
+    fn strongest_live_accuracy_and_fastest_interval_win_until_their_owner_leaves() {
+        let sock = temp_sock("requests");
+        let backend = MockGnssBackend::new();
+        let mut server = GnssServer::start_with(GnssConfig::new(sock.clone()), backend.clone()).unwrap();
+        let interval = |ms: i32| encode_wire_frame(WIRE_KIND_CTRL, 0, &ms.to_le_bytes()).unwrap();
+        let quality = |payload: &[u8]| encode_wire_frame(WIRE_KIND_CTRL, CTRL_ACCURACY, payload).unwrap();
+        let mut first = UnixStream::connect(&sock).unwrap();
+        first.write_all(&[interval(5000), quality(&[1])].concat()).unwrap();
+        backend.expect_mode(5000, true);
+        let mut second = UnixStream::connect(&sock).unwrap();
+        backend.expect_mode(DEFAULT_MIN_INTERVAL_MS as u32, false);
+        second.write_all(&[interval(250), quality(&[1])].concat()).unwrap();
+        backend.expect_mode(250, true);
+        second.write_all(&[interval(300), quality(&[0]), quality(&[2, 0, 0, 0])].concat()).unwrap();
+        backend.expect_mode(300, true);
+        second.write_all(&quality(&[2])).unwrap();
+        backend.expect_mode(300, false);
+        drop(second);
+        backend.expect_mode(5000, true);
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+        drop(first);
+        assert!(backend.wait_active(false, Duration::from_secs(2)));
+        server.stop();
+    }
+
+    #[test]
     fn aidl_v3_v4_parcel_encoding_and_callback_dispatch() {
         // PositionModeOptions v2..v4 parcelable encoding
         let p_v3 = encode_position_mode_options(250, true);
@@ -1797,7 +1901,7 @@ mod tests {
         assert_eq!(r.i32(), POSITION_MODE_STANDALONE);
         assert_eq!(r.i32(), POSITION_RECURRENCE_PERIODIC);
         assert_eq!(r.i32(), 250);
-        assert_eq!(r.i32(), 0);
+        assert_eq!(r.i32(), 100);
         assert_eq!(r.i32(), 0);
         assert_eq!(r.i32(), 1);
         assert_eq!(r.position(), end);
@@ -1812,6 +1916,11 @@ mod tests {
         assert_eq!(r1.i32(), 0);
         assert_eq!(r1.i32(), 0);
         assert_eq!(r1.i32(), 0);
+        let balanced_v1 = encode_position_mode_v1(1000, true);
+        let mut rb = balanced_v1.reader();
+        assert!(rb.token(GNSS_DESCRIPTOR));
+        assert_eq!([rb.i32(), rb.i32()], [POSITION_MODE_STANDALONE, POSITION_RECURRENCE_PERIODIC]);
+        assert_eq!([rb.i32(), rb.i32(), rb.i32(), rb.i32()], [1000, 100, 0, 1]);
 
         // IGnss::injectTime encoding
         let pt = encode_inject_time(1_797_172_245_500, 123_456, 1000);

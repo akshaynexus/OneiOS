@@ -1767,7 +1767,10 @@ The [guest bridge](../userland/ikernel-gpsd/ikernel-gpsd.m) waits for a CoreGPS
 Each XPC connection owns its normal and emergency subscriptions. Replies
 go to the requester. Idle clients receive no fixes and cannot keep the
 device open. A failed read source closes the descriptor before reporting
-unavailability.
+unavailability. The helper samples read-only CoreLocation status during
+active requests and discards stale results. Visibility of status and
+appstatus under the existing `com.apple.coregps` entitlement still needs
+device verification. A missing result keeps best accuracy.
 Host tests passed with `runtime/ikernel/test-host.sh --bin ikernel -- gnss`.
 On a phone, check for `ikernel-gpsd: listening on Mach service com.apple.gpsd`
 and no repeated SPI assertion. A listening daemon alone does not confirm a location fix.

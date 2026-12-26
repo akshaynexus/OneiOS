@@ -57,6 +57,8 @@ pub const WIRE_KIND_FIX: u8 = 1;
 pub const WIRE_KIND_NMEA: u8 = 2;
 pub const WIRE_KIND_STATUS: u8 = 3;
 pub const WIRE_KIND_CTRL: u8 = 4;
+// A one-byte accuracy hint cannot be mistaken for a legacy four-byte interval.
+const CTRL_ACCURACY: u8 = 1;
 
 // `GnssFix::flags` bitmask matching `android.hardware.gnss.GnssLocation`.
 pub const HAS_LAT_LONG: u32 = 0x0001;
@@ -90,6 +92,8 @@ pub const GNSS_IOC_GET_FIX: u32 = 0x4058_4701;
 pub const GNSS_IOC_SET_INTERVAL: u32 = 0x8004_4702;
 /// Custom Darwin `_IOR('G', 3, int32_t)` ioctl to read the latest `IGnssCallback.GnssStatusValue`.
 pub const GNSS_IOC_GET_STATUS: u32 = 0x4004_4703;
+/// Darwin `_IOW('G', 4, uint32_t)`: 1 = balanced, 2 = best. Close releases demand.
+pub const GNSS_IOC_SET_ACCURACY: u32 = 0x8004_4704;
 
 // Darwin TIOCM_* bits (DTR | RTS | CTS | CD | DSR).
 const TIOCM_ONLINE: u32 = 0x0002 | 0x0004 | 0x0020 | 0x0040 | 0x0100;
@@ -689,13 +693,18 @@ pub fn ioctl(fd: c_int, req: u32, arg: u64) -> Option<Sys> {
             unsafe { ptr::write_unaligned(arg as usize as *mut GnssFix, fix) };
             Some(Sys::ok(0))
         }
-        GNSS_IOC_SET_INTERVAL => {
-            if !valid_guest_range(arg, size_of::<i32>() as u64) {
+        GNSS_IOC_SET_INTERVAL | GNSS_IOC_SET_ACCURACY => {
+            let mut value = 0i32;
+            if !crate::trap::copy_in((&raw mut value).cast(), arg, size_of::<i32>()) {
                 return Some(Sys::fail(d::EFAULT_));
             }
-            // SAFETY: valid_guest_range verified 4 readable bytes above.
-            let interval_ms = unsafe { ptr::read_unaligned(arg as usize as *const i32) };
-            let frame = encode_interval_ctrl(interval_ms);
+            let frame = if req == GNSS_IOC_SET_INTERVAL {
+                encode_interval_ctrl(value)
+            } else if matches!(value, 1 | 2) {
+                encode_wire_frame(WIRE_KIND_CTRL, CTRL_ACCURACY, &[value as u8]).expect("one byte fits")
+            } else {
+                return Some(Sys::fail(d::EINVAL_));
+            };
             // SAFETY: send(MSG_NOSIGNAL) onto the guest socketpair fd forwards WIRE_KIND_CTRL to proxy_loop -> gnss.sock.
             let n = unsafe { libc::send(fd, frame.as_ptr().cast(), frame.len(), libc::MSG_NOSIGNAL) };
             if n < 0 {
@@ -1268,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn status_and_set_interval_ioctls_roundtrip() {
+    fn status_interval_and_accuracy_ioctls_roundtrip() {
         let sock = temp_sock("status-ioctl");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();
@@ -1282,19 +1291,15 @@ mod tests {
 
             let mut framer = WireFramer::new();
             let mut buf = [0u8; 256];
-            let mut got_interval = None;
+            let mut controls = Vec::new();
             loop {
                 let n = conn.read(&mut buf).unwrap();
                 if n == 0 {
                     break;
                 }
-                for (kind, _, payload) in framer.feed(&buf[..n]) {
-                    if kind == WIRE_KIND_CTRL && payload.len() >= 4 {
-                        got_interval = Some(i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]));
-                    }
-                }
+                controls.extend(framer.feed(&buf[..n]));
             }
-            got_interval
+            controls
         });
 
         let fd = open_device_to(&sock, GnssMode::Binary, 0).expect("open /dev/gnss");
@@ -1312,13 +1317,34 @@ mod tests {
         assert_eq!(status, 3);
         assert_eq!(reading(fd).1, 3);
 
-        let want_ms: i32 = 500;
-        assert_eq!(ioctl(fd, GNSS_IOC_SET_INTERVAL, (&raw const want_ms) as usize as u64).unwrap().err, 0);
+        let page = crate::vm::test_guest_page();
+        let control = |request, value: i32| {
+            assert!(crate::trap::copy_out(page + 1, (&raw const value).cast(), 4));
+            ioctl(fd, request, page + 1).unwrap().err
+        };
+        assert_eq!(control(GNSS_IOC_SET_INTERVAL, 500), 0);
+        assert_eq!(control(GNSS_IOC_SET_ACCURACY, 1), 0);
+        assert_eq!(control(GNSS_IOC_SET_ACCURACY, 0), d::EINVAL_);
+        assert_eq!(control(GNSS_IOC_SET_ACCURACY, 3), d::EINVAL_);
+        assert_eq!(control(GNSS_IOC_SET_ACCURACY, 2), 0);
+        // SAFETY: this test owns the entire mapping.
+        unsafe {
+            assert_eq!(libc::mprotect(page as *mut c_void, crate::vm::kPage as usize, libc::PROT_NONE), 0);
+            assert_eq!(ioctl(fd, GNSS_IOC_SET_ACCURACY, page).unwrap().err, d::EFAULT_);
+            assert_eq!(libc::munmap(page as *mut c_void, crate::vm::kPage as usize), 0);
+        }
 
         close_fd(fd);
         // SAFETY: fd is exclusively owned by this test.
         unsafe { libc::close(fd) };
-        assert_eq!(host_thread.join().unwrap(), Some(500));
+        assert_eq!(
+            host_thread.join().unwrap(),
+            vec![
+                (WIRE_KIND_CTRL, 0, 500i32.to_le_bytes().to_vec()),
+                (WIRE_KIND_CTRL, CTRL_ACCURACY, vec![1]),
+                (WIRE_KIND_CTRL, CTRL_ACCURACY, vec![2]),
+            ]
+        );
         let _ = std::fs::remove_file(sock.to_str().unwrap());
     }
 }

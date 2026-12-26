@@ -32,6 +32,20 @@ uint8_t coregps_subscriptions(uint8_t current, int32_t request, bool start_ok) {
     }
 }
 
+uint32_t coregps_client_accuracy(bool system, bool active, double started, double stopped, double meters) {
+    /* A privacy arrow can survive STOP. Only a newer START is evidence of current demand. */
+    if (system || !active || !isfinite(started) || !isfinite(stopped) || started <= 0 || started <= stopped) {
+        return COREGPS_NO_HINT;
+    }
+    return isfinite(meters) && meters >= 100.0 ? COREGPS_BALANCED : COREGPS_HIGH;
+}
+
+uint32_t coregps_session_accuracy(uint8_t subscriptions, uint32_t hint, uint64_t query, uint64_t current) {
+    if (!subscriptions || query != current) return COREGPS_NO_HINT;
+    /* Keep best accuracy if the status API is unavailable or any emergency request is live. */
+    return subscriptions == COREGPS_NORMAL && hint == COREGPS_BALANCED ? COREGPS_BALANCED : COREGPS_HIGH;
+}
+
 /* ---- Minimal Protobuf Wire Writer ---- */
 
 typedef struct {

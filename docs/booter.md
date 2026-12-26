@@ -2803,7 +2803,8 @@ One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah
 
 The [native GNSS link](hardware.md#native-gnss-availability) retires pending
 fixes when its last reader disconnects or the HAL dies. The next reader
-starts a fresh session.
+starts a fresh session. The OGNS accuracy hint is independent of interval.
+The HAL receives the strongest setting among live readers.
 
 For a Galaxy S25 FE iOS session the host requests the [SpringBoard startup guard](native-runtime.md#s25-fe-springboard-startup).
 iKernel limits it to the initial SpringBoard on 24C69 and claims it only when the helper is present.
