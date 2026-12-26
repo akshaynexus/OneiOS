@@ -2686,6 +2686,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if a[3] as u32 & !d::AT_STAT_FLAGS_ != 0 {
                 return Sys::fail(d::EINVAL_);
             }
+            if a[3] & 0x400 != 0 {
+                // AT_FDONLY ignores even a null path.
+                let fd = a[0] as c_int;
+                return if fd == d::AT_FDCWD_ { Sys::fail(d::EBADF_) } else { do_fstat(fd, a[2]) };
+            }
             let mut hp = [0; path::kMax];
             let mut st = None;
             let follow = a[3] as c_int & d::AT_SYMLINK_NOFOLLOW_ == 0;
@@ -3845,6 +3850,22 @@ mod tests {
             assert_eq!(bsd(&mut ctx, B_terminate_with_payload, &[pid as u64, 0, 0, 0, 0, 1, 0]), Sys::fail(d::EINVAL_));
         }
     }
+    #[test]
+    fn fstatat_fdonly_ignores_path_and_rejects_cwd() {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let page = vm::test_guest_page();
+        let mut call = |fd: c_int, flags| bsd(&mut ctx, B_fstatat64, &[fd as u64, 0, page, flags]);
+        assert_eq!(call(f.as_raw_fd(), 0x400), Sys::ok(0));
+        assert_eq!(call(d::AT_FDCWD_, 0x400), Sys::fail(d::EBADF_));
+        assert_eq!(call(-1, 0x400), Sys::fail(d::EBADF_));
+        assert_eq!(call(-1, 0x401), Sys::fail(d::EINVAL_));
+        unsafe {
+            munmap(gp(page), vm::kPage as usize);
+        }
+    }
+
     #[test]
     fn stat_of_missing_linguistic_asset_is_enoent() {
         // Safari aborts when stat on a missing LinguisticData asset bundle answers anything but
