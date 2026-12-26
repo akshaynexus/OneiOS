@@ -706,6 +706,40 @@ exports:
 ...
 ";
 
+/// Arms the Mescal hooks of `inject_mescal.m` when AppleMediaServices loads after the library.
+const MESCAL_LATE_ARM: &str = r#"static void hakios_mescal_init(void);
+static dispatch_queue_t mescal_arm_queue;
+static _Atomic bool mescal_arm_queued;
+
+static void
+mescal_arm(__unused void *context)
+{
+	mescal_arm_queued = false;
+	if (!ours && (objc_getClass("AMSMescalSession") != Nil || objc_getClass("AMSMescal") != Nil ||
+	    objc_getClass("AMSMescalFairPlay") != Nil)) {
+		hakios_mescal_init();
+	}
+}
+
+static void
+mescal_objc_image_loaded(__unused const struct mach_header *header)
+{
+	if (!ours && !atomic_exchange(&mescal_arm_queued, true)) {
+		dispatch_async_f(mescal_arm_queue, NULL, mescal_arm);
+	}
+}
+
+static void
+mescal_arm_when_loaded(void)
+{
+	if (mescal_arm_queue == NULL) {
+		mescal_arm_queue = dispatch_queue_create("org.oneios.mescal.arm", DISPATCH_QUEUE_SERIAL);
+		objc_addLoadImageFunc(mescal_objc_image_loaded);
+	}
+}
+
+"#;
+
 /// Stage OneiOS compile-time fixes onto the fetched hakios `inject_mescal.m`:
 /// 1. Mirror `say()` to `os_log` and cache `/dev/console` `EPERM`/`EACCES` so sandboxed apps
 ///    (Weather, App Store, Music) record `hakios: mescal:` in `ioslog.txt` without spamming
@@ -722,9 +756,8 @@ exports:
 /// 4. Fix `new_fp_initType` / `old_fp_initType` (`-[AMSMescalFairPlay initWithMescalType:logKey:error:]`):
 ///    `mescalType` is an `NSInteger` (typically 1), not `id`, and `-init...` under `-fobjc-arc`
 ///    requires `ns_consumed` + `ns_returns_retained`.
-/// 5. Hook `AppleMediaServices` from `pat_image_added` too if a process loads AMS after the constructor (accountsd
-///    does, with its first sign-in). dyld may announce an image before the Objective-C runtime has its classes, so a
-///    miss there is tried again once the load is over: `dlopen(RTLD_NOLOAD)` waits for it.
+/// 5. Arm the hooks later ([`MESCAL_LATE_ARM`]) if a process loads AMS after the constructor (accountsd does, with
+///    its first sign-in).
 fn stage_mescal_source(path: &Path) -> Result<()> {
     let mut text = fs::read_to_string(path)?;
     let include_target = "#include <unistd.h>";
@@ -733,7 +766,7 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
     }
     text = text.replacen(
         include_target,
-        "#include <dlfcn.h>\n#include <errno.h>\n#include <os/log.h>\n#include <pthread.h>\n#include <sys/time.h>\n#include <unistd.h>",
+        "#include <errno.h>\n#include <os/log.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <sys/time.h>\n#include <unistd.h>",
         1,
     );
     let say_old = concat!(
@@ -1090,45 +1123,20 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
         return Err("sapd-build: inject_mescal.m missing expected old_fp_initType cast".into());
     }
     text = text.replacen(fp_init_cast_old, "old_fp_initType = (oneios_fp_init_fn_t)method_getImplementation(im);", 1);
-    let pat_decl = "static void\npat_image_added(";
-    if !text.contains(pat_decl) {
-        return Err("sapd-build: inject_mescal.m missing pat_image_added".into());
+    // accountsd loads AppleMediaServices long after this library, as a plug-in of the first store sign-in. dyld's
+    // add-image callback is too early for it (objc has not registered the classes yet), so the late arming hangs on
+    // objc's own load-image callback. That one runs under objc's runtime lock: it only queues the lookup, which then
+    // waits for the lock. The queue is serial, so the hooks are installed once.
+    let constructor = "__attribute__((constructor))\nstatic void\nhakios_mescal_init(void)\n{\n";
+    if !text.contains(constructor) {
+        return Err("sapd-build: inject_mescal.m missing hakios_mescal_init constructor".into());
     }
-    text = text.replacen(pat_decl, "static void hakios_mescal_init(void);\n\nstatic void\npat_image_added(", 1);
-    let pat_guard = "\tif (pat_hooked || header == NULL || header->magic != MH_MAGIC_64) {";
-    if !text.contains(pat_guard) {
-        return Err("sapd-build: inject_mescal.m missing pat_image_added guard".into());
-    }
-    text =
-        text.replacen(pat_guard, "\tif ((pat_hooked && ours) || header == NULL || header->magic != MH_MAGIC_64) {", 1);
-    let pat_check =
-        "\tif (base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}";
-    if !text.contains(pat_check) {
-        return Err("sapd-build: inject_mescal.m missing NetworkServiceProxy check".into());
-    }
-    text = text.replacen(
-        pat_check,
-        "\tif (!pat_hooked && base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}\n\tif (!ours && base != NULL && strcmp(base + 1, \"AppleMediaServices\") == 0) {\n\t\thakios_mescal_init();\n\t\tif (!ours) {\n\t\t\tdispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{\n\t\t\t\tdlopen(\"/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices\", RTLD_LAZY | RTLD_NOLOAD);\n\t\t\t\thakios_mescal_init();\n\t\t\t});\n\t\t}\n\t}",
-        1,
-    );
-    let end_register = "\t_dyld_register_func_for_add_image(pat_image_added);";
-    if !text.contains(end_register) {
-        return Err("sapd-build: inject_mescal.m missing pat_image_added registration".into());
-    }
-    text = text.replacen(
-        end_register,
-        "\tif (!image_cb_registered) {\n\t\timage_cb_registered = true;\n\t\t_dyld_register_func_for_add_image(pat_image_added);\n\t}",
-        1,
-    );
+    text = text.replacen(constructor, &format!("{MESCAL_LATE_ARM}{constructor}"), 1);
     let early_return = "\tif (!ours) {\n\t\treturn;\n\t}";
     if !text.contains(early_return) {
         return Err("sapd-build: inject_mescal.m missing early !ours return".into());
     }
-    text = text.replacen(
-        early_return,
-        "\tstatic bool image_cb_registered;\n\tif (!ours) {\n\t\tif (!image_cb_registered) {\n\t\t\timage_cb_registered = true;\n\t\t\t_dyld_register_func_for_add_image(pat_image_added);\n\t\t}\n\t\treturn;\n\t}",
-        1,
-    );
+    text = text.replacen(early_return, "\tif (!ours) {\n\t\tmescal_arm_when_loaded();\n\t\treturn;\n\t}", 1);
     fs::write(path, text)?;
     Ok(())
 }

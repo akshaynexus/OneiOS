@@ -293,7 +293,9 @@ validation-data counterpart of the SAP signer. It runs Apple's **OS X 10.9 AOSKi
 `tools/sapd/corefp/absinthe_nac.c` (MPL-2.0, vendored from UniXNU/AppleAuthStore@ceacc01) through the
 OneiOS Unicorn vtable shim `tools/sapd/corefp/nac_uc_api.c`. The handshake is live against
 `setup.icloud.com/setup/qualify/{cert,session}` (NACInit → base64 request in `X-MMe-Nas-Session` →
-`session-info` → NACKeyEstablishment), with the session re-established every nine minutes.
+`session-info` → NACKeyEstablishment), with the session re-established every nine minutes. The x86-64 engine's
+handshake names its machine in `X-MMe-Client-Info` (`NAC_CLIENT_INFO`, a MacBookPro13,3); the arm64 engine's sends
+no such header, as in `tiann/iauth`, because its session request already carries a Mac14,2.
 
 HTTP surface added for it (loopback only): `POST /nac/sign` (aliases `/absinthe-sign`, `/absinthe`),
 `GET /nac/healthz`, `GET /nac/readyz`, and the unified `GET /health`.
@@ -671,7 +673,8 @@ addon).** Verified live on the phone:
   3. Keep synchronous hooks (`signData:bag:error:`, `AMSMescalFairPlay signData:error:`) on
      `pthread_mutex_t` + `pthread_cond_timedwait` (no Mach trap 38, denied by `Autobox`) with a bounded 20 s
      timeout and direct error return instead of falling back to broken in-process FairPlay SAP crypto.
-  4. Hook lazy-loaded `AppleMediaServices` and fix ARC ownership/parameter typing on
+  4. Hook lazy-loaded `AppleMediaServices` (`MESCAL_LATE_ARM`: from objc's load-image callback, since dyld's comes
+     before the classes are registered and left `accountsd` "watching nothing") and fix ARC ownership/parameter typing on
      `-[AMSMescalFairPlay initWithMescalType:logKey:error:]` (`NSInteger` + `ns_consumed` / `ns_returns_retained`).
 - `tools/sapd/src/service.rs` builds `Signer::new()` outside the state mutex (coalescing concurrent `/sign`
   callers onto a `Condvar` while keeping `/healthz` and `/readyz` non-blocking, returning `503 Service
