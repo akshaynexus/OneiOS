@@ -920,18 +920,24 @@ guest seed. Local `--no-metal --build-only` and `--apk-only` runs log that the r
 A boot add-on does not prove a successful sign-in. Standalone SAPD, Apple's daemon and firmware or
 asset caches are not public runtime release contents. See [the guest build guide](sapd.md#the-build).
 
-The gate is one implementation, `oneios-tool ios check-release-addons DIR --source REPO`
+The runtime gate is `oneios-tool ios check-release-addons DIR --source REPO`
 (`tools/oneios-tool/crates/oneios-ios/src/addon.rs`), called by both `check-release-runtime.sh` in CI
 and `oneios-tool release` locally, so its result is the same on both paths. For each kernel
-(24A446, 24B156) it reads the build record and requires hosted `0118-fairplayiokit.patch`,
+(24A446, 24B156 and 24C69 when present) it reads the build record and requires hosted `0118-fairplayiokit.patch`,
 `0124-sapd-dyld-inject.patch`, `0136-auth-store-amfi-inject.patch`, `0137-csops-entitlements-teamid.patch`,
 `0138-fairplay-pager.patch`, and `0139-vm-apple-protect-decrypt-err.patch` at the exact SHA-256 of the patch in the checkout (a record built before
 a patch changed is stale), and it unpacks the boot addon to confirm it really carries
-`addons/liboneios-{appleid,activation,location,fairplay}.dylib` and that `gpuaddon.cdhashes` names
+`addons/liboneios-{appleid,activation,location,fairplay}.dylib` and `addons/oneios-anisetted`.
+The matching `gpuaddon.cdhashes` must name
 each one's CDHash recomputed from the addon's own bytes. A name in the list is not enough: a mismatched
 addon/list pair is refused. `cargo test -p oneios-ios addon::tests::release_` covers a complete archive,
 a missing dylib, a stale list and a stale patch record. Both supported build records are required,
-whether 24B156 or 24A446 occupies the root; the gate does not silently accept a missing secondary kernel.
+whether 24B156 or 24A446 occupies the root.
+
+When the local release includes the runtime add-ons and SAPD kit, `oneios-tool release VERSION --skip-tests`
+also compares the five files in every packaged build with the verified contents of the kit before drafting
+either release. A stale library with its own matching signature list still fails the comparison. This check
+also runs with `--build-only`. The release tests cover a stale signed Apple ID library and a missing daemon.
 
 To build a local release with fresh hosted kernels before the public kernel pins are updated, set
 both `ONEIOS_RELEASE_KERNEL_24A446` and `ONEIOS_RELEASE_KERNEL_24B156` to the source-built output

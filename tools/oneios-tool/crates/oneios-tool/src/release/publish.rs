@@ -172,6 +172,11 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
     let mut kit = Assets::new();
     if !args.no_kit {
         checked_pair(&files, &format!("{kit_tag}.tar.zst"), &mut kit)?;
+        if !args.apk_only && !args.no_metal {
+            lane.phase("Comparing runtime compatibility libraries and Anisette with the verified SAPD kit");
+            oneios_ios::addon::check_release_kit(&out.join("runtime-unpacked"), &out.join("kit/stage"))
+                .map_err(|e| format!("runtime and SAPD kit consistency: {e:#}"))?;
+        }
     }
 
     lane.phase("Writing release notes");

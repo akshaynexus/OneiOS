@@ -2556,16 +2556,19 @@ Without the guest kit, use the [manual Gunyah staging instructions](gunyah.md#th
 `tool` is the release's version (up to v0.1.16 every release said the crate's `0.1.0`; issue 75).
 The first release is [`v0.1.0`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.0) (2026-11-10).
 
-**The SAPD kit lane.** `oneios-tool release VERSION` also builds and publishes the SAPD kit the phone fetches
+**The SAPD kit lane.** `oneios-tool release VERSION --skip-tests` also builds and publishes the SAPD kit the phone fetches
 without a PC, as a lane of its own with its log in `out/release-local/VERSION/logs/kit.log`. The lane calls
 `oneios-tool build kit VERSION --out out/release-local/VERSION/files --work out/release-local/VERSION/kit`, which
 runs the existing builders (`build guest sapd --component ios,inject` for the phone signer and the inject and
 compatibility dylibs: no host binary, and no Apple file, since the asset component is not selected; then
 `build helpers core` for the signed arm64e `oneios-init`, and `oneios-oslog` when that build makes one), stages
-`sapd-ios`, `lib/*.dylib`, `oneios-init`, `oneios-oslog` and `NOTICE`, checks that every program is a signed arm64
+`sapd-ios`, `oneios-anisetted`, `lib/*.dylib`, `oneios-init`, `oneios-oslog` and `NOTICE`, checks that every program is a signed arm64
 or arm64e Mach-O for iOS and that no Apple file is among the members, packs the stage with the Rust archive helper
 and `zstd -19` as `sapd-kit-<VERSION>.tar.zst` with its `.sha256`, and verifies the archive with the phone's own
-`kit-fetch` reader. The same command is a lane of `oneios-tool build all` (`--no-kit`, or `--no-sapd`, leaves it
+`kit-fetch` reader. Before publication, a release with both the kit and runtime add-ons compares the four
+compatibility libraries and `oneios-anisetted` in every unpacked runtime add-on with the verified kit.
+Any missing or different file stops the release, including a local `--build-only` run.
+The same kit command is a lane of `oneios-tool build all` (`--no-kit`, or `--no-sapd`, leaves it
 out), which packs what the guest and helpers lanes already built. The lane needs the iOS cross
 toolchain of section 9 (`scripts/setup/ios-toolchain.sh`), `ldid`, `codesign_allocate`, and network access to the
 pinned hakios inject sources and to Unicorn's 2.1.4 release tarball; `--no-kit` leaves the lane out, and the release

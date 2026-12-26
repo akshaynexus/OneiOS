@@ -76,8 +76,11 @@ See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
 ### Local releases
 
-`oneios-tool release VERSION --build-only` builds and verifies the runtime, OneOS APK and SAPD kit, runs
-the host tests and writes linked release notes to `out/release-local/VERSION/`. The runtime includes Hosted
+Run the host tests separately before releasing. `oneios-tool release VERSION --skip-tests --build-only`
+builds and verifies the runtime, OneOS APK and SAPD kit and writes linked release notes to
+`out/release-local/VERSION/`. It compares all four shared compatibility libraries and `oneios-anisetted`
+in every runtime add-on against the archive-verified kit. A mismatch stops publication even if both
+copies pass their individual signature checks. The runtime includes Hosted
 XNU, iKernel, Gunyah host files, the pinned kernels and guest plug-ins by default. Add `--gunyah-guest-kit`
 for the optional guest seed. The same command without `--build-only` publishes; see
 [releasing from a build machine](../../docs/releases.md#releasing-from-a-build-machine).
