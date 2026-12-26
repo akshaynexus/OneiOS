@@ -3446,6 +3446,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_mach_eventlink_signal_wait_until => eventlink_wait_trap(a, true),
         B_kdebug_trace64 | B_kdebug_trace | B_kdebug_trace_string => Sys::ok(0),
         B_kdebug_typefilter => Sys::fail(d::EINVAL_),
+        // Unlike kill, terminate_with_payload must never select a process group.
+        B_terminate_with_payload if a[0] as i32 <= 0 => Sys::fail(d::EINVAL_),
         B_terminate_with_payload if a[0] as i32 != proc::self_pid() => {
             let reason = if a[5] != 0 { unsafe { gstr(a[5]) } } else { c"" };
             proc::terminate_with_payload(a[0] as i32, a[1] as u32, a[2], a[6], reason)
@@ -3836,6 +3838,13 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn terminate_payload_requires_a_positive_pid_before_copying_the_reason() {
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        for pid in [0, -1, -17, i32::MIN] {
+            assert_eq!(bsd(&mut ctx, B_terminate_with_payload, &[pid as u64, 0, 0, 0, 0, 1, 0]), Sys::fail(d::EINVAL_));
+        }
+    }
     #[test]
     fn stat_of_missing_linguistic_asset_is_enoent() {
         // Safari aborts when stat on a missing LinguisticData asset bundle answers anything but

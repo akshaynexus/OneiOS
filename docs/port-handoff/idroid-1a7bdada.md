@@ -97,7 +97,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`57f7ad42`](https://github.com/tiann/iDroid/commit/57f7ad425104df9b030c5ebe7ef345df6778441b) | keep SiriTTS available on demand for speech synthesis | Open in Rust fwprep. |
 | [`56bf8b95`](https://github.com/tiann/iDroid/commit/56bf8b9590d339edfca467ac128097686eabae39) | answer F_ADDFILESIGS_FOR_DYLD_SIM with the end of the signed range | Open in Rust. `bsd.cpp`, `codesign_parse.h` |
 | [`1d7fd6c2`](https://github.com/tiann/iDroid/commit/1d7fd6c230c1bba8dfb9b275f560f6bf86e02e45) | fstatat with AT_FDONLY stats the descriptor | Open in Rust. `bsd.cpp` |
-| [`89b47d95`](https://github.com/tiann/iDroid/commit/89b47d95a3eb3a03fff0d663688de00d23f3a4cf) | refuse pid &lt;= 0 in terminate_with_payload | Open in Rust. `bsd.cpp` |
+| [`89b47d95`](https://github.com/tiann/iDroid/commit/89b47d95a3eb3a03fff0d663688de00d23f3a4cf) | refuse pid &lt;= 0 in terminate_with_payload | `bsd.rs` rejects zero and negative PIDs before reading the reason. Covered by `terminate_payload`. |
 | [`01c39b3a`](https://github.com/tiann/iDroid/commit/01c39b3aa05c85de48ce9b0f96276e6c2421863e) | IOKit's main port is one port, as on XNU | Already in `ipc::io_main_port` and both `mig.rs` entry points. |
 | [`adebb218`](https://github.com/tiann/iDroid/commit/adebb2180ce3d8b6c9f8bb8d4ed6547393972010) | a bad guest pointer passed to a Mach trap no longer faults ikernel | Open in Rust. `entry.S`, `ipc.cpp`, `ipc.h`, `mach.cpp`, `signals.h` |
 | [`e11bd3cd`](https://github.com/tiann/iDroid/commit/e11bd3cd19ebd761cf6de487fe5084e5eae30b71) | map fixed-priority and precedence thread policies to Linux nice | Already in `qos.rs`, `threads.rs` and the two Mach policy handlers. |
