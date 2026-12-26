@@ -897,10 +897,12 @@ mod tests {
         proc::init_first(27);
         crate::path::set_root(c"/tmp");
         let page = crate::vm::test_guest_page();
+        let policy = page + 12288;
+        assert!(bsd_sysctl::copy_out(policy, c"Sandbox".as_ptr().cast(), 8));
         let syscall = |call: u64, fields: &[u64]| {
             assert!(bsd_sysctl::copy_out(page, fields.as_ptr().cast(), std::mem::size_of_val(fields)));
             let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
-            bsd::bsd(&mut ctx, gen::B___mac_syscall, &[c"Sandbox".as_ptr() as u64, call, page])
+            bsd::bsd(&mut ctx, gen::B___mac_syscall, &[policy, call, page])
         };
         let put = |off: u64, bytes: &CStr| {
             assert!(bsd_sysctl::copy_out(page + off, bytes.as_ptr().cast(), bytes.to_bytes_with_nul().len()));

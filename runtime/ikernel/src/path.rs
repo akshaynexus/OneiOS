@@ -1569,10 +1569,10 @@ mod tests {
         let fd = base.as_raw_fd() as u64;
         let out = crate::vm::test_guest_page();
         let nofollow = darwin::AT_SYMLINK_NOFOLLOW_ as u64;
-        assert_eq!(syscall(B_lstat64, &[c"/var".as_ptr() as u64, out]), Sys::ok(0));
+        assert_eq!(syscall(B_lstat64, &[guest_name(c"/var"), out]), Sys::ok(0));
         assert_eq!(guest_stat_at(out).mode as u32 & libc::S_IFMT, libc::S_IFLNK);
         for call in [B_lstat64, B_lstat64_extended, B_stat64] {
-            assert_eq!(syscall(call, &[c"/var/".as_ptr() as u64, out, 0, 0]), Sys::ok(0));
+            assert_eq!(syscall(call, &[guest_name(c"/var/"), out, 0, 0]), Sys::ok(0));
             assert_eq!(guest_stat_at(out).mode as u32 & libc::S_IFMT, libc::S_IFDIR);
             for (name, err) in [
                 (c"/private/var/file/", darwin::ENOTDIR_),
@@ -1581,7 +1581,7 @@ mod tests {
                 (c"/loop1/", darwin::ELOOP_),
                 (c"/.nofollow/var/", darwin::ELOOP_),
             ] {
-                assert_eq!(syscall(call, &[name.as_ptr() as u64, out, 0, 0]), Sys::fail(err));
+                assert_eq!(syscall(call, &[guest_name(name), out, 0, 0]), Sys::fail(err));
             }
         }
         // Absolute link targets remain inside the guest even from a relative dirfd lookup.
@@ -1826,10 +1826,10 @@ mod tests {
         let held = std::fs::File::open(dir).unwrap();
         let fd = held.as_raw_fd() as u64;
         let set = |name: &CStr| {
-            let args = in_guest(&[fd, name.as_ptr() as u64]);
-            assert_eq!(syscall(B___mac_syscall, &[c"Sandbox".as_ptr() as u64, 0x105, args]), Sys::ok(0));
+            let args = in_guest(&[fd, guest_name(name)]);
+            assert_eq!(syscall(B___mac_syscall, &[guest_name(c"Sandbox"), 0x105, args]), Sys::ok(0));
         };
-        let open = || syscall(B_open, &[c"/Users/darwin/vault".as_ptr() as u64, darwin::O_DIRECTORY_ as u64, 0]);
+        let open = || syscall(B_open, &[guest_name(c"/Users/darwin/vault"), darwin::O_DIRECTORY_ as u64, 0]);
         set(c"shortcuts_sandbox_profile");
         assert!(!crate::bsd::macos::profile_vault_denied(held.as_raw_fd()));
         let opened = open();
@@ -2034,7 +2034,7 @@ mod tests {
         std::fs::create_dir_all(&apps).unwrap();
         let hp = CString::new(apps.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(darwin::set_guest_mode(Some(&hp), -1, 0o775, true), 0);
-        let dir = c"/Applications".as_ptr() as u64;
+        let dir = guest_name(c"/Applications");
         let file = guest_name(c"/Applications/staged");
         let existing = apps.join("staged");
         std::fs::write(&existing, b"staged").unwrap();
@@ -2070,10 +2070,10 @@ mod tests {
             input[4..8].copy_from_slice(&flags.to_ne_bytes());
             input.extend_from_slice(path.to_bytes_with_nul());
             let mut result = -1i32;
-            assert_eq!(
-                syscall(B_access_extended, &[input.as_ptr() as u64, input.len() as u64, &raw mut result as u64, 501]),
-                Sys::ok(0)
-            );
+            let page = in_guest(&result);
+            assert!(crate::trap::copy_out(page + 16, input.as_ptr().cast(), input.len()));
+            assert_eq!(syscall(B_access_extended, &[page + 16, input.len() as u64, page, 501]), Sys::ok(0));
+            guest_result(page, &mut result);
             result
         };
         for bit in [15, 17, 19] {
@@ -2222,7 +2222,7 @@ mod tests {
         crate::proc::init_first(1);
         let _root = test_root();
         let open = |s: &CStr| {
-            let r = syscall(B_open, &[s.as_ptr() as u64, (darwin::O_NOCTTY_ | 2) as u64, 0]);
+            let r = syscall(B_open, &[guest_name(s), (darwin::O_NOCTTY_ | 2) as u64, 0]);
             assert_eq!(r.err, 0);
             r.v0
         };
@@ -2235,14 +2235,16 @@ mod tests {
             assert_eq!(syscall(B_ioctl, &[master, 0x20007454, 0]), Sys::ok(0));
             assert_eq!(syscall(B_ioctl, &[master, 0x20007452, 0]), Sys::ok(0));
             let mut name = [0u8; 128];
-            assert_eq!(syscall(B_ioctl, &[master, 0x40807453, name.as_mut_ptr() as u64]), Sys::ok(0));
+            let name_addr = in_guest(&name);
+            assert_eq!(syscall(B_ioctl, &[master, 0x40807453, name_addr]), Sys::ok(0));
+            guest_result(name_addr, &mut name);
             let slave = open(cbuf(&name));
             (*crate::proc::cred()).ruid = 502;
             let out = crate::vm::test_guest_page();
             assert_eq!(syscall(B_fstat64, &[slave, out]), Sys::ok(0));
             let st = guest_stat_at(out);
             assert_eq!((st.uid, st.gid), (501, 4));
-            assert_eq!(syscall(B_stat64, &[name.as_ptr() as u64, out]), Sys::ok(0));
+            assert_eq!(syscall(B_stat64, &[name_addr, out]), Sys::ok(0));
             let st = guest_stat_at(out);
             assert_eq!((st.uid, st.gid), (501, 4));
             assert_eq!(crate::proc::pty_owner(u32::MAX), 502);
@@ -2511,7 +2513,7 @@ mod tests {
         drop(dir);
         assert_eq!(std::thread::spawn(|| host("indexState", true).1).join().unwrap(), "/indexState");
         let flags = darwin::O_CREAT_ | darwin::O_RDWR_ | darwin::O_EXCL_;
-        let args = [c"indexState".as_ptr() as u64, flags as u64, 3, 0, 0o600];
+        let args = [guest_name(c"indexState"), flags as u64, 3, 0, 0o600];
         let opened = syscall(B_open_dprotected_np, &args);
         assert_eq!(opened.err, 0);
         // SAFETY: successful open returns a new, owned descriptor.

@@ -4611,10 +4611,9 @@ pub(crate) mod tests {
         assert!(alias >= 0);
         socket_duplicated(fd, alias);
         let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
-        let off = 0i32;
-        for (op, arg, value) in
-            [(crate::gen::B_fcntl, 4, 0), (crate::gen::B_ioctl, 0x8004667e, (&raw const off) as u64)]
-        {
+        let off = crate::vm::test_guest_page();
+        assert!(crate::trap::copy_out(off, ptr::from_ref(&0i32).cast(), 4));
+        for (op, arg, value) in [(crate::gen::B_fcntl, 4, 0), (crate::gen::B_ioctl, 0x8004667e, off)] {
             assert_eq!(crate::bsd::bsd(&mut ctx, op, &[alias as u64, arg, value]), Sys::ok(0));
             // SAFETY: fcntl reads status on the original open file description.
             assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK, 0);

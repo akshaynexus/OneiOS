@@ -34,7 +34,7 @@ unsafe fn write_guest<T: Copy>(addr: u64, value: T) {
 
 // Only fixed-width integer records without padding or invalid bit patterns
 // may cross the ABI through fetch or send_value.
-trait Record: Copy {}
+pub(crate) trait Record: Copy {}
 impl Record for i32 {}
 impl Record for u32 {}
 impl Record for u64 {}
@@ -44,11 +44,11 @@ impl Record for CreateParams {}
 
 // Use initialized integer records only. The guest may supply unaligned
 // pointers or remove the mapping while a request is in flight.
-fn fetch<T: Record>(addr: u64, out: &mut T) -> bool {
+pub(crate) fn fetch<T: Record>(addr: u64, out: &mut T) -> bool {
     crate::trap::copy_in(ptr::from_mut(out).cast(), addr, size_of::<T>())
 }
 
-fn send_value<T: Record>(addr: u64, value: &T) -> bool {
+pub(crate) fn send_value<T: Record>(addr: u64, value: &T) -> bool {
     crate::trap::copy_out(addr, ptr::from_ref(value).cast(), size_of::<T>())
 }
 
