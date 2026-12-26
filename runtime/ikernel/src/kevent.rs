@@ -14,6 +14,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::bsd_net;
+use crate::bsd_sysctl::{copy_in, copy_out};
 use crate::commpage;
 use crate::darwin as d;
 use crate::global::Global;
@@ -1081,9 +1082,9 @@ fn detach_knote(i: c_int) {
     }
 }
 
-fn read_u64(addr: u64) -> u64 {
-    // SAFETY: a guest address libdispatch handed the kernel (memcpy in the C++).
-    unsafe { ptr::read_unaligned(addr as *const u64) }
+fn read_u64(addr: u64) -> Option<u64> {
+    let mut value = 0u64;
+    copy_in((&raw mut value).cast(), addr, 8).then_some(value)
 }
 
 /// The thread holding a workloop's drain lock right now (0: free), read from the dispatch
@@ -1093,9 +1094,10 @@ fn wl_lock_owner(kq: c_int) -> u32 {
     while cur != 0 {
         let k = kn(cur as c_int - 1);
         if k.kev.filter == EVFILT_WORKLOOP && (k.kev.fflags & NOTE_WL_THREAD_REQUEST) != 0 && k.kev.ext[1] != 0 {
-            let cur_v = read_u64(k.kev.ext[1]);
-            let o = (cur_v as u32) & !3u32;
-            return if o != 0 { o | 3 } else { 0 };
+            if let Some(cur_v) = read_u64(k.kev.ext[1]) {
+                let o = (cur_v as u32) & !3u32;
+                return if o != 0 { o | 3 } else { 0 };
+            }
         }
         cur = k.kq_next;
     }
@@ -2012,14 +2014,6 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
 }
 
 /// The debounce check of workloop changes: *addr & mask must still be value.
-fn wl_stale(c: &Kev) -> bool {
-    let addr = c.ext[1];
-    if addr == 0 {
-        return false;
-    }
-    wl_state_stale(c, read_u64(addr))
-}
-
 fn wl_state_stale(c: &Kev, cur: u64) -> bool {
     let mask = c.ext[2]; // XNU: (value at addr & mask) != (expected & mask); 0 never stale
     (cur & mask) != (c.ext[3] & mask)
@@ -2074,8 +2068,25 @@ fn send_space(fd: c_int) -> c_int {
     (buf / 2).saturating_sub(queued).max(1)
 }
 
-/// Produces an event when the knote is still active.
-/// Called with g_lock held; may drop it to receive a message.
+// Move upwards in bounded chunks, from the end in case the guest ranges overlap.
+fn move_message(src: u64, dst: u64, mut count: u64) -> bool {
+    if src == dst {
+        return true;
+    }
+    let mut chunk = [0u8; 1024];
+    while count != 0 {
+        let len = count.min(chunk.len() as u64);
+        count -= len;
+        if !copy_in(chunk.as_mut_ptr().cast(), src + count, len as usize)
+            || !copy_out(dst + count, chunk.as_ptr().cast(), len as usize)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Produce an event while the knote is active. May drop g_lock to receive a message.
 fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
     let ok = produce_inner(i, out, data_top, data_bottom, stack_data);
     sync_active(i);
@@ -2178,7 +2189,8 @@ fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_botto
                 temp_unlock();
                 let mut got = 0u32;
                 let mut more = false;
-                let r = ipc::receive_watched(name, key, opts, buf, cap, &mut got, Some(&mut member), Some(&mut more));
+                let mut r =
+                    ipc::receive_watched(name, key, opts, buf, cap, &mut got, Some(&mut member), Some(&mut more));
                 if matches!(r, 0x10004002 | 0x10004003 | 0x10004009) {
                     // MACH_RCV_TIMED_OUT: another receiver took it. INVALID_NAME, PORT_DIED: the port it watched
                     // is gone. No event.
@@ -2189,13 +2201,14 @@ fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_botto
                 }
                 if r == 0 && stack_data && ext1 == 0 {
                     if let Some(t) = top {
-                        let full = got + 68;
-                        // SAFETY: the message lies in the caller's data buffer, below *t.
-                        unsafe {
-                            let dst = (*t - full as u64) & !7u64;
-                            ptr::copy(buf as *const u8, dst as *mut u8, full as usize);
+                        let full = u64::from(got) + 68;
+                        // SAFETY: t is the caller's local cursor, not guest memory.
+                        let dst = unsafe { (*t).saturating_sub(full) } & !7u64;
+                        if dst < buf || !move_message(buf, dst, full) {
+                            r = ipc::MACH_RCV_INVALID_DATA as u64;
+                        } else {
                             buf = dst;
-                            *t = dst;
+                            unsafe { *t = dst };
                         }
                     }
                 }
@@ -2274,14 +2287,13 @@ fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_botto
                               // The request's debounce (queue state address, mask, value) checked again now: a
                               // queue that went idle meanwhile must not get a thread (libdispatch asserts on it;
                               // it pokes again when it enqueues).
-            if (k.kev.fflags & NOTE_WL_THREAD_REQUEST) != 0 && k.kev.ext[1] != 0 && wl_stale(&k.kev) {
-                ilog!(kTrap, "  wl thread request %#llx stale at delivery: parked", k.kev.ident);
-                return false;
-            }
             if (k.kev.fflags & NOTE_WL_THREAD_REQUEST) != 0 && k.kev.ext[1] != 0 {
                 // Drain-locked by a thread (a sync owner): no servicer meanwhile, as in XNU. The
                 // request stays pending and is looked at again on the workloop's next change.
-                let cur = read_u64(k.kev.ext[1]);
+                let Some(cur) = read_u64(k.kev.ext[1]) else { return false };
+                if wl_state_stale(&k.kev, cur) {
+                    return false;
+                }
                 let lock_owner = (cur as u32) & !3u32;
                 if lock_owner != 0 && (lock_owner | 3) != st().collecting_thread {
                     k.active = true; // looked at again when the workloop changes (the unlock pokes it)
@@ -2479,60 +2491,76 @@ fn workq_kq() -> c_int {
     s.workq_kq
 }
 
-/// Converts between the user forms and Kev.
-fn load(addr: u64, which: c_int) -> Kev {
-    let mut k = Kev::default();
-    let p = addr as *const u8;
-    // SAFETY: the guest's change list (memcpy in the C++).
-    unsafe {
-        if which == 374 {
-            k = ptr::read_unaligned(p as *const Kev);
-        } else {
-            // kevent64_s: ident, filter, flags, fflags, data, udata, ext[2]; struct kevent: the first 32 bytes
-            k.ident = ptr::read_unaligned(p as *const u64);
-            k.filter = ptr::read_unaligned(p.add(8) as *const i16);
-            k.flags = ptr::read_unaligned(p.add(10) as *const u16);
-            k.fflags = ptr::read_unaligned(p.add(12) as *const u32);
-            k.data = ptr::read_unaligned(p.add(16) as *const i64);
-            k.udata = ptr::read_unaligned(p.add(24) as *const u64);
-            if which == 369 {
-                k.ext[0] = ptr::read_unaligned(p.add(32) as *const u64);
-                k.ext[1] = ptr::read_unaligned(p.add(40) as *const u64);
-            }
-        }
+/// Narrow kevents have a different layout to kevent_qos_s. The classic
+/// 32-byte form ends immediately before the two kevent64 extension words.
+#[repr(C)]
+#[derive(Default)]
+struct Kev64 {
+    ident: u64,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: i64,
+    udata: u64,
+    ext: [u64; 2],
+}
+const _: () = assert!(size_of::<Kev64>() == 48);
+
+fn stride(which: c_int) -> u64 {
+    match which {
+        374 => 72,
+        369 => 48,
+        _ => 32,
     }
-    k
 }
 
-fn stride(which: c_int) -> u32 {
+fn load(base: u64, index: c_int, which: c_int) -> Option<Kev> {
+    let len = stride(which);
+    let addr = base.checked_add(index as u64 * len)?;
     if which == 374 {
-        72
-    } else if which == 369 {
-        48
-    } else {
-        32
+        let mut k = Kev::ZERO;
+        return copy_in((&raw mut k).cast(), addr, len as usize).then_some(k);
     }
+    let mut k = Kev64::default();
+    if !copy_in((&raw mut k).cast(), addr, len as usize) {
+        return None;
+    }
+    Some(Kev {
+        ident: k.ident,
+        filter: k.filter,
+        flags: k.flags,
+        fflags: k.fflags,
+        data: k.data,
+        udata: k.udata,
+        ext: [k.ext[0], k.ext[1], 0, 0],
+        ..Kev::ZERO
+    })
 }
 
-fn store(addr: u64, which: c_int, k: &Kev) {
-    let p = addr as *mut u8;
-    // SAFETY: the guest's event list (memcpy in the C++).
-    unsafe {
-        if which == 374 {
-            ptr::write_unaligned(p as *mut Kev, *k);
-        } else {
-            ptr::write_unaligned(p as *mut u64, k.ident);
-            ptr::write_unaligned(p.add(8) as *mut i16, k.filter);
-            ptr::write_unaligned(p.add(10) as *mut u16, k.flags);
-            ptr::write_unaligned(p.add(12) as *mut u32, k.fflags);
-            ptr::write_unaligned(p.add(16) as *mut i64, k.data);
-            ptr::write_unaligned(p.add(24) as *mut u64, k.udata);
-            if which == 369 {
-                ptr::write_unaligned(p.add(32) as *mut u64, k.ext[0]);
-                ptr::write_unaligned(p.add(40) as *mut u64, k.ext[1]);
-            }
-        }
+fn store(base: u64, index: c_int, which: c_int, k: &Kev) -> bool {
+    let len = stride(which);
+    let Some(addr) = base.checked_add(index as u64 * len) else { return false };
+    if which == 374 {
+        return write_events(addr, core::slice::from_ref(k));
     }
+    let narrow = Kev64 {
+        ident: k.ident,
+        filter: k.filter,
+        flags: k.flags,
+        fflags: k.fflags,
+        data: k.data,
+        udata: k.udata,
+        ext: [k.ext[0], k.ext[1]],
+    };
+    copy_out(addr, (&raw const narrow).cast(), len as usize)
+}
+
+fn write_events(list: u64, events: &[Kev]) -> bool {
+    events.is_empty() || copy_out(list, events.as_ptr().cast(), size_of_val(events))
+}
+
+fn change_fault() -> Kev {
+    Kev { flags: EV_ERROR, data: d::EFAULT_ as i64, ..Kev::ZERO }
 }
 
 /// A workloop is a dynamic kqueue: it exists while something refers to it (a knote, the
@@ -2637,8 +2665,16 @@ fn new_wl_knote(kq: c_int, kev: Option<&Kev>) -> c_int {
 /// EVFILT_WORKLOOP changes. Called with g_lock held; SYNC_WAIT drops it while waiting.
 fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
     let q = kqp(kq);
+    // Debounce and owner discovery must use the same snapshot, even if
+    // libdispatch unlocks or hands off its queue during the change.
+    let state = if c.ext[1] == 0 {
+        0
+    } else if let Some(word) = read_u64(c.ext[1]) {
+        word
+    } else {
+        return d::EFAULT_;
+    };
     if crate::log::log_on(crate::log::Log::kTrap) {
-        let cur = if c.ext[1] != 0 { read_u64(c.ext[1]) } else { 0 };
         logf!(
             "  wl %#llx change ident %#llx flags %#x fflags %#x qos %#x ext %#llx/%#llx/%#llx/%#llx cur %#llx",
             q.wl_id,
@@ -2650,12 +2686,9 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
             c.ext[1],
             c.ext[2],
             c.ext[3],
-            cur
+            state
         );
     }
-    // Debounce and owner discovery must use the same snapshot. An unlock or
-    // handoff may race the change even with the kernel's own lock held.
-    let state = if c.ext[1] != 0 { read_u64(c.ext[1]) } else { 0 };
     let stale = c.ext[1] != 0 && wl_state_stale(c, state);
     record(if stale { b'S' } else { b'W' }, kq, c, q.owner as c_int);
     if c.fflags & NOTE_WL_DISCOVER_INTERMEDIATE != 0 {
@@ -2691,14 +2724,13 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
         if c.fflags & NOTE_WL_IGNORE_ESTALE != 0 {
             return 0;
         }
-        let cur = read_u64(c.ext[1]);
         ilog!(
             kMissing,
             "workloop %#llx stale: ident %#llx fflags %#x have %#llx want %#llx mask %#llx",
             q.wl_id,
             c.ident,
             c.fflags,
-            cur,
+            state,
             c.ext[3],
             c.ext[2]
         );
@@ -2825,7 +2857,6 @@ pub fn workloop_collect(
     // (the servicer rescans for work when it finishes), or later activations would see
     // a request outstanding forever and never ask for a thread. Its changes still apply:
     // a thread that served the queue earlier returns with the re-enables of what it handled.
-    let other_servicer = kqp(kq).servicing && kqp(kq).servicer != thread;
     if !returning {
         kqp(kq).requested = false;
     }
@@ -2834,13 +2865,17 @@ pub fn workloop_collect(
     let mut evs = [Kev::ZERO; 16];
     let mut nerr = 0usize;
     for i in 0..nchanges {
-        let mut ch = load(changes + i as u64 * 72, 374);
+        let Some(mut ch) = load(changes, i, 374) else {
+            evs[nerr.min(15)] = change_fault();
+            nerr = (nerr + 1).min(16);
+            break;
+        };
         let err = if ch.filter == EVFILT_WORKLOOP { apply_workloop(kq, &ch) } else { apply(kq, &ch) };
         if err != 0 && nerr < 16 {
             ch.flags |= EV_ERROR;
             ch.data = err as i64;
             if ch.filter == EVFILT_WORKLOOP && ch.ext[1] != 0 {
-                ch.ext[3] = read_u64(ch.ext[1]);
+                ch.ext[3] = read_u64(ch.ext[1]).unwrap_or(ch.ext[3]);
             }
             evs[nerr] = ch;
             nerr += 1;
@@ -2849,18 +2884,12 @@ pub fn workloop_collect(
     // A thread request fires once per poke (EV_ADD|EV_ENABLE); one still registered at
     // return does not ask for another round by itself.
     let mut top = data_buf + data_size;
-    let write_out = |evs: &[Kev], n: usize| {
-        // SAFETY: list is the worker's kevent_qos_s[16] with the kqueue_id_t before it.
-        unsafe {
-            ptr::copy_nonoverlapping(evs.as_ptr().cast::<u8>(), list as *mut u8, n * 72);
-            ptr::write_unaligned((list - 8) as *mut u64, id);
-        }
-    };
-    if other_servicer {
-        // Only the failed changes go back; the servicer picks up what the changes enabled.
-        write_out(&evs, nerr);
+    let write_out =
+        |events: &[Kev]| list >= 8 && write_events(list, events) && copy_out(list - 8, (&raw const id).cast(), 8);
+    // A change may have dropped g_lock. Check the current servicer.
+    if kqp(kq).servicing && kqp(kq).servicer != thread {
         *data_left = data_size;
-        return nerr as c_int;
+        return if write_out(&evs[..nerr]) { nerr as c_int } else { 0 };
     }
     // The servicer is known before collecting: producing an event may drop g_lock, and a
     // second thread must not start serving the queue meanwhile.
@@ -2873,6 +2902,8 @@ pub fn workloop_collect(
     let n =
         nerr as c_int + collect(kq, &mut evs[nerr..], 16 - nerr as c_int, Some(&mut top), data_buf, true, -1, skip_wl);
     st().collecting_thread = 0;
+    *data_left = top - data_buf;
+    let n = if write_out(&evs[..n as usize]) { n } else { 0 };
     let q = kqp(kq);
     q.servicing = n > 0;
     q.servicer = if n > 0 { thread } else { 0 };
@@ -2883,8 +2914,6 @@ pub fn workloop_collect(
         // Work that arrived while it was being served gets a new thread.
         request_if_pending(kq);
     }
-    write_out(&evs, n as usize); // kqueue_id_t before the list
-    *data_left = top - data_buf;
     if n != 0 {
         ilog!(kTrap, "  wl %#llx served by port %#x", id, thread);
     }
@@ -3335,7 +3364,7 @@ pub fn workloop_ctl(a: &[u64]) -> Sys {
     if a[3] < 16 || a[2] == 0 {
         return Sys::fail(d::EINVAL_);
     }
-    let id = read_u64(a[2] + 8);
+    let Some(id) = a[2].checked_add(8).and_then(read_u64) else { return Sys::fail(d::EFAULT_) };
     kev_hold!();
     match a[0] {
         1 => {
@@ -3397,7 +3426,7 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
             return Sys::fail(d::ENOMEM_);
         }
         for i in 0..nchanges {
-            let ch = load(a[1] + i as u64 * 72, 374);
+            let Some(ch) = load(a[1], i, 374) else { return Sys::fail(d::EFAULT_) };
             let err = if ch.filter == EVFILT_WORKLOOP { apply_workloop(wkq, &ch) } else { apply(wkq, &ch) };
             if err != 0 {
                 // As kevent: an error goes into the event list when there is room.
@@ -3406,9 +3435,11 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
                     e.flags |= EV_ERROR;
                     e.data = err as i64;
                     if ch.filter == EVFILT_WORKLOOP && ch.ext[1] != 0 {
-                        e.ext[3] = read_u64(ch.ext[1]); // the value seen
+                        e.ext[3] = read_u64(ch.ext[1]).unwrap_or(ch.ext[3]); // the value seen
                     }
-                    store(a[3] + out as u64 * 72, 374, &e);
+                    if !store(a[3], out, 374, &e) {
+                        return Sys::fail(d::EFAULT_);
+                    }
                     out += 1;
                 } else if first_err == 0 {
                     first_err = err;
@@ -3439,33 +3470,47 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
             if kqp(kq).fd == CLOSED_KQ {
                 break;
             }
-            let ch = load(a[1] + i as u64 * stride(which) as u64, which);
+            // Earlier changes still count if a later record is unreadable.
+            let Some(ch) = load(a[1], i, which) else {
+                put_queue(kq);
+                return Sys::fail(d::EFAULT_);
+            };
             let err = apply(kq, &ch);
             if (err != 0 || (ch.flags & EV_RECEIPT) != 0) && out < nevents {
                 let mut e = ch;
                 e.flags = EV_ERROR;
                 e.data = err as i64;
-                store(a[3] + out as u64 * stride(which) as u64, which, &e);
+                if !store(a[3], out, which, &e) {
+                    put_queue(kq);
+                    return Sys::fail(d::EFAULT_);
+                }
                 out += 1;
             } else if err != 0 {
                 ilog!(kMissing, "kevent change ident %llu filter %d: errno %d", ch.ident, ch.filter as c_int, err);
             }
         }
         let closed = kqp(kq).fd == CLOSED_KQ;
-        if closed || out != 0 || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) != 0 || kqp(kq).workq {
+        if closed || out != 0 || nevents <= 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) != 0 || kqp(kq).workq {
             put_queue(kq);
             return if closed && out == 0 { Sys::fail(d::EBADF_) } else { Sys::ok(out as u64) };
         }
     }
 
     // Wait for events.
+    let fail_wait = |err| {
+        kev_hold!();
+        put_queue(kq);
+        Sys::fail(err)
+    };
     let mut timeout_ns: i64 = -1;
     if flags & KEVENT_FLAG_IMMEDIATE != 0 {
         timeout_ns = 0;
     }
     if timeout_ptr != 0 {
-        // SAFETY: the guest's struct timespec.
-        let ts = unsafe { ptr::read_unaligned(timeout_ptr as *const [i64; 2]) };
+        let mut ts = [0i64; 2];
+        if !copy_in(ts.as_mut_ptr().cast(), timeout_ptr, 16) {
+            return fail_wait(d::EFAULT_);
+        }
         timeout_ns = ts[0].wrapping_mul(1000000000).wrapping_add(ts[1]);
     }
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -3482,9 +3527,9 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
     let mut data_top: u64 = 0;
     let mut data_bottom: u64 = 0;
     if which == 374 && a[5] != 0 && a[6] != 0 {
-        let avail = read_u64(a[6]);
+        let Some(end) = read_u64(a[6]).and_then(|avail| a[5].checked_add(avail)) else { return fail_wait(d::EFAULT_) };
         data_bottom = a[5];
-        data_top = a[5] + avail;
+        data_top = end;
     }
     let mut evs = [Kev::ZERO; 64];
     let mut waiting = false;
@@ -3519,13 +3564,20 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
             }
         }
         if n > 0 {
-            for (i, e) in evs[..n as usize].iter().enumerate() {
-                store(a[3] + i as u64 * stride(which) as u64, which, e);
+            let events = &evs[..n as usize];
+            let sent = if which == 374 {
+                write_events(a[3], events)
+            } else {
+                events.iter().enumerate().all(|(i, e)| store(a[3], i as c_int, which, e))
+            };
+            if !sent {
+                return Sys::fail(d::EFAULT_);
             }
             if which == 374 && a[6] != 0 {
                 let left = data_top.wrapping_sub(data_bottom);
-                // SAFETY: the guest's data_available word.
-                unsafe { ptr::write_unaligned(a[6] as *mut u64, left) };
+                if !copy_out(a[6], (&raw const left).cast(), 8) {
+                    return Sys::fail(d::EFAULT_);
+                }
             }
             return Sys::ok(n as u64);
         }
@@ -3560,14 +3612,15 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
     }
 }
 
-fn apply_workq_changes(kq: c_int, changes: u64, nchanges: c_int) {
+fn apply_workq_changes(kq: c_int, changes: u64, nchanges: c_int) -> bool {
     for i in 0..nchanges {
-        let ch = load(changes + i as u64 * 72, 374);
+        let Some(ch) = load(changes, i, 374) else { return false };
         let err = apply(kq, &ch);
         if err != 0 {
             ilog!(kMissing, "workq kevent change ident %llu filter %d: errno %d", ch.ident, ch.filter as c_int, err);
         }
     }
+    true
 }
 
 /// Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`
@@ -3587,12 +3640,29 @@ pub fn workq_collect(
 ) -> c_int {
     kev_hold!();
     let kq = workq_kq();
-    apply_workq_changes(kq, changes, nchanges);
-    let mut top = data_buf + data_size;
     let mut evs = [Kev::ZERO; 16];
-    let n = collect(kq, &mut evs, 16, Some(&mut top), data_buf, true, if manager { 1 } else { 0 }, false);
-    // SAFETY: list is the worker's kevent_qos_s[16].
-    unsafe { ptr::copy_nonoverlapping(evs.as_ptr().cast::<u8>(), list as *mut u8, n as usize * 72) };
+    let nerr = if apply_workq_changes(kq, changes, nchanges) {
+        0
+    } else {
+        evs[0] = change_fault();
+        1
+    };
+    let mut top = data_buf + data_size;
+    let n = nerr
+        + collect(
+            kq,
+            &mut evs[nerr as usize..],
+            16 - nerr,
+            Some(&mut top),
+            data_buf,
+            true,
+            if manager { 1 } else { 0 },
+            false,
+        );
+    *data_left = top - data_buf;
+    if !write_events(list, &evs[..n as usize]) {
+        return 0;
+    }
     for e in &evs[..n as usize] {
         ilog!(
             kTrap,
@@ -3604,7 +3674,6 @@ pub fn workq_collect(
             e.data
         );
     }
-    *data_left = top - data_buf;
     n
 }
 
@@ -3766,9 +3835,9 @@ pub(crate) mod tests {
     fn kev_forms_round_trip() {
         let k = Kev { ident: 7, filter: EVFILT_USER, flags: EV_ADD, fflags: 3, data: -2, udata: 9, ..Kev::ZERO };
         for which in [363, 369, 374] {
-            let mut buf = [0u8; 72];
-            store(buf.as_mut_ptr() as u64, which, &k);
-            let l = load(buf.as_ptr() as u64, which);
+            let buf = crate::vm::test_guest_page();
+            assert!(store(buf, 0, which, &k));
+            let l = load(buf, 0, which).unwrap();
             assert_eq!((l.ident, l.filter, l.flags, l.fflags, l.data, l.udata), (7, EVFILT_USER, EV_ADD, 3, -2, 9));
             assert_eq!(stride(which), [32, 48, 72][[363, 369, 374].iter().position(|&w| w == which).unwrap()]);
         }
@@ -3850,25 +3919,62 @@ pub(crate) mod tests {
             assert_eq!(kqp(id).owner, 0);
         }
         // Simulate a worker arriving after the normal watchdog retry.
-        let mut buf = [0u64; 1 + 16 * 9];
         let mut left = 0;
-        let list = buf.as_mut_ptr() as u64 + 8;
+        let list = addr + 16;
         assert_eq!(workloop_collect(request.ident, 0, 0, list, 0, 0, &mut left, false, 0x7403), 1);
-        assert_eq!(load(list, 374).ident, request.ident);
+        assert_eq!(load(list, 0, 374).unwrap().ident, request.ident);
         assert_eq!(workloop_collect(request.ident, 0, 0, list, 0, 0, &mut left, true, 0x7403), 0);
         // SAFETY: this isolated test does not use the queue or page again.
         assert_eq!(unsafe { libc::munmap(page, 16384) }, 0);
     }
 
     #[test]
+    fn bad_guest_lists_keep_prior_changes_and_release_the_queue() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        test_ensure_epoll();
+        let fd = kqueue_create().v0;
+        let page = crate::vm::test_guest_page();
+        let record = page + 1024;
+        // SAFETY: protect a page in this isolated test mapping.
+        assert_eq!(unsafe { libc::mprotect((page + 8192) as *mut _, 4096, libc::PROT_NONE) }, 0);
+        let first = page + 8192 - 72;
+        let add = Kev { ident: 1, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR, fflags: NOTE_TRIGGER, ..Kev::ZERO };
+        assert!(store(first, 0, 374, &add));
+        let call = |which, a: &[u64]| kevent(&mut Ctx { uc: ptr::null_mut(), th: ptr::null_mut() }, which, a);
+        let fail = Sys::fail(d::EFAULT_);
+        assert_eq!(call(374, &[fd, first, 2, 0, 0, 0, 0, 1]), fail);
+        assert_eq!(call(374, &[fd, 0, 0, record, 1, 0, 0, 1]), Sys::ok(1));
+        assert_eq!(load(record, 0, 374).unwrap().ident, 1);
+        assert_eq!(call(363, &[fd, 0, 0, record, 1, u64::MAX]), fail);
+        assert_eq!(call(374, &[fd, 0, 0, record, 1, page, 1, 1]), fail);
+        assert!(store(first, 0, 374, &Kev { flags: EV_ADD | EV_RECEIPT, ..add }));
+        assert_eq!(call(374, &[fd, first, 1, 1, 1, 0, 0, 1]), fail);
+        assert_eq!(workloop_ctl(&[1, 0, u64::MAX, 16]), fail);
+        assert_eq!(call(375, &[99, 1, 1, 0, 0, 0, 0, 0]), fail);
+        assert!(store(first, 0, 374, &Kev { filter: EVFILT_WORKLOOP, ext: [0, 1, 0, 0], ..add }));
+        assert_eq!(call(375, &[99, first, 1, 0, 0, 0, 0, 0]), fail);
+        let mut left = 0;
+        assert_eq!(workloop_collect(99, 1, 1, page + 8, 0, 0, &mut left, false, 3), 1);
+        assert_eq!(load(page + 8, 0, 374).unwrap().data, d::EFAULT_ as i64);
+        assert_eq!(workloop_collect(99, 1, 1, 1, 0, 0, &mut left, true, 3), 0);
+        assert_eq!(workq_collect(1, 1, page, 0, 0, &mut left, false), 1);
+        assert_eq!(load(page, 0, 374).unwrap().data, d::EFAULT_ as i64);
+        kev_hold!();
+        assert!(!kqp(find_workloop(99, false)).servicing);
+        assert_eq!(kqp(kq_from_fd(fd as c_int)).active_refs, 0);
+    }
+
+    #[test]
     fn stale_check() {
         let word: u64 = 0x10;
-        let mut c = Kev { ext: [0, &word as *const u64 as u64, 0xff, 0x10], ..Kev::ZERO };
-        assert!(!wl_stale(&c));
+        let mut c = Kev { ext: [0, 0, 0xff, 0x10], ..Kev::ZERO };
+        assert!(!wl_state_stale(&c, word));
         c.ext[3] = 0x11;
-        assert!(wl_stale(&c));
+        assert!(wl_state_stale(&c, word));
         c.ext[2] = 0; // mask 0: never stale
-        assert!(!wl_stale(&c));
+        assert!(!wl_state_stale(&c, word));
     }
 
     #[test]
@@ -3881,26 +3987,31 @@ pub(crate) mod tests {
     }
 
     fn kevent_call(kq: c_int, changes: &[Kev], events: &mut [Kev], timeout_ms: i64) -> Sys {
-        let mut ch_buf = vec![0u8; changes.len() * 48];
+        // A guest page per calling thread also covers tests with concurrent waiters.
+        thread_local! { static BUF: u64 = crate::vm::test_guest_page(); }
+        let page = BUF.with(|p| *p);
+        assert!((changes.len() + events.len()) * 48 + 16 <= crate::vm::kPage as usize);
+        let ch_buf = page + 16;
+        let ev_buf = ch_buf + changes.len() as u64 * 48;
         for (i, ch) in changes.iter().enumerate() {
-            store(ch_buf.as_mut_ptr() as u64 + (i * 48) as u64, 369, ch);
+            assert!(store(ch_buf, i as c_int, 369, ch));
         }
-        let mut ev_buf = vec![0u8; events.len() * 48];
         let ts = [timeout_ms / 1000, (timeout_ms % 1000) * 1_000_000];
+        assert!(copy_out(page, ts.as_ptr().cast(), 16));
         let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
         let args = [
             kq as u64,
-            if changes.is_empty() { 0 } else { ch_buf.as_ptr() as u64 },
+            if changes.is_empty() { 0 } else { ch_buf },
             changes.len() as u64,
-            if events.is_empty() { 0 } else { ev_buf.as_mut_ptr() as u64 },
+            if events.is_empty() { 0 } else { ev_buf },
             events.len() as u64,
             0,
-            ts.as_ptr() as u64,
+            page,
         ];
         let r = kevent(&mut ctx, 369, &args);
         if r.err == 0 {
             for i in 0..(r.v0 as usize).min(events.len()) {
-                events[i] = load(ev_buf.as_ptr() as u64 + (i * 48) as u64, 369);
+                events[i] = load(ev_buf, i as c_int, 369).unwrap();
             }
         }
         r
