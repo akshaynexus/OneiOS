@@ -332,6 +332,8 @@ struct Proc {
     kill_request: KillRequest, // pending until waitid confirms SIGKILL, cleared with the slot
     suspend_count: AtomicI32,  // > 0: held before entering guest code
     suspend_seq: AtomicU32,
+    held_since: AtomicI64, // RunningBoard pid_suspend is independent of START_SUSPENDED
+    hold_seq: AtomicU32,
     execs: u32, // EVFILT_PROC: images entered (NOTE_EXEC)
     forks: u32, // children created (NOTE_FORK)
     // Its process watcher sleeps on this word, but for slot 0's, which sleeps on the table's: see Wakes.
@@ -2151,6 +2153,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     wait_for_backboard(path_cstr);
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
+    wait_pid_hold();
     enter_guest(&r);
 }
 
@@ -4984,6 +4987,69 @@ pub fn set_task_suppression_of_pid(pid: i32, sup: TaskSuppressionPolicy) -> bool
     }
 }
 
+/// Check on return to guest code after releasing all iKernel locks. Host helpers keep running.
+#[inline]
+pub(crate) fn pid_held() -> bool {
+    // SAFETY: the current process owns its table slot until exit.
+    !table_ptr().is_null() && unsafe { (*self_ptr()).held_since.load(Ordering::Acquire) != 0 }
+}
+
+pub(crate) fn interrupt_pid_hold() {
+    if pid_held() {
+        // SAFETY: only the futex sequence changes. A terminating thread must leave its wait.
+        unsafe {
+            shm::wake_all(&(*self_ptr()).hold_seq);
+        }
+    }
+}
+
+pub(crate) fn wait_pid_hold() {
+    if !pid_held() {
+        return;
+    }
+    // SAFETY: the sequence lives in shared memory. Read it before testing the held flag
+    // so a concurrent resume before FUTEX_WAIT cannot strand a guest thread.
+    let seq = unsafe { &(*self_ptr()).hold_seq };
+    loop {
+        let ticket = seq.load(Ordering::Acquire);
+        if !pid_held() || thread_ending() {
+            break;
+        }
+        shm::wait(seq, ticket, -1, None);
+    }
+}
+
+pub(crate) fn pid_suspend_resume(pid: i32, suspend: bool) -> Sys {
+    if pid <= 0 {
+        return Sys::fail(d::EPERM_);
+    }
+    let t = table_ptr();
+    // SAFETY: the table lock guards target lifetime and credentials.
+    unsafe {
+        let _hold = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited {
+            return Sys::fail(d::ESRCH_);
+        }
+        let from = &*cred();
+        if ![from.ruid, from.euid].iter().any(|&id| id == 0 || id == (*p).cred.euid) {
+            return Sys::fail(d::EPERM_);
+        }
+        if suspend {
+            if (*p).held_since.load(Ordering::Acquire) != 0 {
+                return Sys::fail(d::EPERM_);
+            }
+            (*p).held_since.store(steady_now_ns().max(1), Ordering::Release);
+        } else if (*p).held_since.swap(0, Ordering::AcqRel) != 0 {
+            shm::wake_all(&(*p).hold_seq);
+        } else if (*p).suspend_count.load(Ordering::Acquire) > 0 {
+            (*p).suspend_count.fetch_sub(1, Ordering::Release);
+            shm::wake_all(&(*p).suspend_seq);
+        }
+    }
+    Sys::ok(0)
+}
+
 pub fn suspend_resume(pid: i32, suspend: bool) -> Sys {
     let t = table_ptr();
     // SAFETY: lock guards procs.
@@ -5034,6 +5100,35 @@ pub(crate) mod tests {
 
     pub(crate) fn fork_guest_for_test() -> libc::pid_t {
         fork_guest(0)
+    }
+
+    #[test]
+    fn pid_hold_has_one_owner_and_does_not_consume_start_suspended() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_first(73);
+        assert_eq!(pid_suspend_resume(0, true), Sys::fail(d::EPERM_));
+        assert_eq!(pid_suspend_resume(72, true), Sys::fail(d::ESRCH_));
+        assert_eq!(suspend_resume(73, true), Sys::ok(0));
+        assert_eq!(pid_suspend_resume(73, true), Sys::ok(0));
+        assert!(pid_held());
+        assert_eq!(pid_suspend_resume(73, true), Sys::fail(d::EPERM_));
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                tx.send(pid_held()).unwrap();
+                wait_pid_hold();
+                assert!(!pid_held());
+            });
+            assert!(rx.recv().unwrap());
+            assert_eq!(pid_suspend_resume(73, false), Sys::ok(0));
+        });
+        let count = unsafe { &(*self_ptr()).suspend_count };
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        assert_eq!(pid_suspend_resume(73, false), Sys::ok(0));
+        assert_eq!(count.load(Ordering::Acquire), 0);
     }
 
     #[test]

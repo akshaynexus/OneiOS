@@ -6365,10 +6365,10 @@ fn set_motion_interval(m: &MotionSensor, us: u32) -> u32 {
     }
 }
 
-// What a motion service's clients last asked for, if they did.
+// BackBoard restores the first advertised rate on disconnect. An unused service must start off.
 fn motion_interval_of(m: &MotionSensor) -> Option<u32> {
     if m.sensor != hostlink::kCompassMotion {
-        return hostlink::sensor_interval_of(m.sensor);
+        return Some(hostlink::sensor_interval_of(m.sensor).unwrap_or(0));
     }
     let i = kCompassUsages.iter().position(|&u| u == m.usage)?;
     // SAFETY: allocated in shared memory by init() before the first fork (null in a test that has not).
@@ -6378,7 +6378,7 @@ fn motion_interval_of(m: &MotionSensor) -> Option<u32> {
             return None;
         }
         let _hold = shm::Hold::new(&(*latest).lock);
-        (*latest).rate_set[i].then_some((*latest).rate_us[i])
+        Some(if (*latest).rate_set[i] { (*latest).rate_us[i] } else { 0 })
     }
 }
 
@@ -9000,7 +9000,7 @@ mod tests {
             let mut snapshot = Value::default();
             node_properties(node, &mut snapshot).get(key).map(|v| v.num)
         };
-        assert_eq!(prop(2, b"ReportInterval"), Some(8333), "nobody has set it");
+        assert_eq!(prop(2, b"ReportInterval"), Some(0), "nobody has set it");
         assert_eq!(prop(2, b"QueueSize"), Some(u64::from(kHidQueueSize)));
         let [first, second] = nodes.map(|n| motion_sensor_of_node(n).unwrap());
         assert_eq!(set_motion_interval(first, 50_000), 50_000);

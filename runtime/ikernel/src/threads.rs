@@ -473,6 +473,8 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
         (*th).tsd = s.regs.x18;
         set_port_slot(s.regs.x18, (*th).thread_port().name);
     }
+    crate::proc::wait_pid_hold();
+    crate::signals::end_if_terminating();
     enter_guest(&s.regs)
 }
 

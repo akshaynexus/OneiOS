@@ -457,10 +457,11 @@ fn park(th: *mut ThreadHost, uc: *mut ucontext_t) {
                 }
                 futex(count, FUTEX_WAIT_PRIVATE, c, null());
             }
+            proc::wait_pid_hold();
             stopped.store(0, Ordering::SeqCst);
             // A suspend between the count reaching 0 and `stopped` clearing saw the thread stopped:
             // it stays so.
-            if count.load(Ordering::SeqCst) == 0 && terminating.load(Ordering::SeqCst) == 0 {
+            if count.load(Ordering::SeqCst) == 0 && !proc::pid_held() && terminating.load(Ordering::SeqCst) == 0 {
                 break;
             }
         }
@@ -1028,7 +1029,7 @@ fn call_leave(th: *mut ThreadHost, uc: *mut ucontext_t) {
     // SAFETY: th is this thread's live block.
     unsafe {
         let was = word(&raw mut (*th).call_state).swap(0, Ordering::SeqCst);
-        if was == 2 || word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0 {
+        if was == 2 || word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0 || proc::pid_held() {
             park(th, uc);
         }
         AtomicPtr::from_ptr(&raw mut (*th).in_call).store(null_mut(), Ordering::Release);
@@ -1050,7 +1051,9 @@ fn call_leave(th: *mut ThreadHost, uc: *mut ucontext_t) {
 pub fn stop_if_suspended(th: *mut ThreadHost, uc: *mut ucontext_t) {
     // SAFETY: th is this thread's live block.
     if unsafe {
-        word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0 || (*th).terminating.load(Ordering::SeqCst) != 0
+        word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0
+            || (*th).terminating.load(Ordering::SeqCst) != 0
+            || proc::pid_held()
     } {
         park(th, uc);
     }
@@ -1127,6 +1130,7 @@ pub fn thread_terminate_port(port: u32) -> c_int {
             if (*th).terminating.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
                 return 37; // KERN_TERMINATED
             }
+            proc::interrupt_pid_hold();
             // Where a suspended thread would stand, it ends instead (one parked already, now).
             let count = word(&raw mut (*th).suspend_count);
             count.fetch_add(1, Ordering::SeqCst);
@@ -1257,6 +1261,7 @@ pub fn stop_exec_siblings() -> bool {
         // SAFETY: a listed block's thread cannot retire while g_retired_lock is held.
         unsafe {
             if (*th).terminating.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                proc::interrupt_pid_hold();
                 let count = word(&raw mut (*th).suspend_count);
                 count.fetch_add(1, Ordering::SeqCst);
                 futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
