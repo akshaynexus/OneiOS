@@ -28,6 +28,7 @@ use crate::{
 };
 
 mod memory;
+mod spawn;
 pub(crate) use memory::dirty_control;
 
 const kMaxProcs: usize = 512;
@@ -1140,31 +1141,23 @@ unsafe fn find_env_value(envp: *mut *mut c_char, key_eq: &[u8]) -> Option<*const
     None
 }
 
-/// Copies a NULL-terminated guest string array into the host heap.
-/// `extra`: strings appended to the copy (--guest-env, for every program's environment).
-unsafe fn copy_strings(arr: u64, extra: &[*const c_char]) -> *mut *mut c_char {
-    // SAFETY: forwarded with no dylib insertion.
+/// Append host-provided values to a checked snapshot of the guest strings.
+unsafe fn copy_strings(arr: &[CString], extra: &[*const c_char]) -> *mut *mut c_char {
+    // SAFETY: extra contains live host strings.
     unsafe { copy_env_strings(arr, extra, &[]) }
 }
 
-/// Like `copy_strings`, additionally preserving explicit guest `CA_DISABLE_APT=` overrides and
-/// merging optional `DYLD_INSERT_LIBRARIES` paths without shadowing existing entries.
-unsafe fn copy_env_strings(arr: u64, extra: &[*const c_char], insert_dylibs: &[&[u8]]) -> *mut *mut c_char {
-    let v = arr as *const u64;
-    let mut n = 0usize;
-    // SAFETY: v is null or a NUL-terminated array of guest string pointers.
+/// Preserve explicit guest CA_DISABLE_APT and merge existing library paths.
+unsafe fn copy_env_strings(arr: &[CString], extra: &[*const c_char], insert_dylibs: &[&[u8]]) -> *mut *mut c_char {
+    let n = arr.len();
+    // SAFETY: the snapshot owns each string for the duration of the copy.
     unsafe {
-        if !v.is_null() {
-            while *v.add(n) != 0 {
-                n += 1;
-            }
-        }
         let extra_cap = extra.len() + insert_dylibs.len();
         let r = libc::calloc(n + extra_cap + 1, core::mem::size_of::<*mut c_char>()).cast::<*mut c_char>();
         let mut out_len = 0usize;
         let mut guest_has_ca_disable_apt = false;
-        for i in 0..n {
-            let src = (*v.add(i)) as *const c_char;
+        for item in arr {
+            let src = item.as_ptr();
             if CStr::from_ptr(src).to_bytes().starts_with(b"CA_DISABLE_APT=") {
                 guest_has_ca_disable_apt = true;
             }
@@ -2794,24 +2787,13 @@ fn script_fallbacks() -> bool {
 /// The directory posix_spawn's CHDIR actions lead to, in the guest's terms: the child looks for a relative program
 /// there. None without one, or an action's errno.
 ///
-/// # Safety
-/// `fa` is null or the guest's _posix_spawn_file_actions.
-unsafe fn spawn_cwd(fa: u64) -> Result<Option<CString>, c_int> {
+fn spawn_cwd(files: &[u8]) -> Result<Option<CString>, c_int> {
     let mut cwd: Option<CString> = None;
-    if fa == 0 {
-        return Ok(cwd);
-    }
-    // SAFETY: the caller's: a count at +4, then actions of 1040 bytes each from +8.
-    let count = unsafe { ptr::read_unaligned((fa + 4) as *const c_int) }.clamp(0, 256) as usize;
-    for i in 0..count {
-        // SAFETY: as above; a CHDIR action (5) has its path at +8.
-        let dir = unsafe {
-            let act = (fa as *const u8).add(8 + i * 1040);
-            if ptr::read_unaligned(act.cast::<c_int>()) != 5 {
-                continue;
-            }
-            CStr::from_ptr(act.add(8).cast())
-        };
+    for act in files.chunks_exact(1040) {
+        if i32::from_ne_bytes(act[..4].try_into().unwrap()) != 5 {
+            continue;
+        }
+        let dir = CStr::from_bytes_until_nul(&act[8..]).map_err(|_| d::ENAMETOOLONG_)?;
         let (mut host, mut guest) = ([0u8; path::kMax], [0u8; path::kMax]);
         let e = path::resolve(dir, true, &mut host, Some(&mut guest), cwd.as_deref());
         if e != 0 {
@@ -2854,114 +2836,35 @@ unsafe fn script_argv(argv: *mut *mut c_char, target: &Target) -> *mut *mut c_ch
 /// posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 ///             char** argv, char** envp)
 pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
-    // SAFETY: guest passed a NUL-terminated path string in a[1].
-    let requested = unsafe { CStr::from_ptr(a[1] as *const c_char) };
-    // SAFETY: a[2] is null or the guest's _posix_spawn_args_desc, with its file actions at +24.
-    let cwd = match unsafe { spawn_cwd(if a[2] != 0 { *(a[2] as *const u64).add(3) } else { 0 }) } {
+    let requested = match spawn::path(a[1]) {
+        Ok(p) => p,
+        Err(e) => return Sys::fail(e),
+    };
+    let args = match spawn::Args::read(a[2]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    let cwd = match spawn_cwd(&args.files) {
         Ok(cwd) => cwd,
         Err(e) => return Sys::fail(e),
     };
-    let target = match exec_target(requested, cwd.as_deref()) {
-        Ok(target) => target,
+    let target = match exec_target(&requested, cwd.as_deref()) {
+        Ok(t) => t,
         Err(e) => return Sys::fail(e),
     };
     let effective_gpath = target.path.as_c_str();
     let gpath = effective_gpath.as_ptr();
-    let mut flags: i16 = 0;
-    let mut fa: u64 = 0;
-    let mut pa: u64 = 0;
-    let mut sigdefault: u32 = 0;
-    let mut sigmask: u32 = 0;
-    let mut spawn_pgroup: i32 = 0;
-    let mut persona: [u32; 4] = [0; 4];
-    let mut have_persona = false;
-    let mut spawn_coal: [u64; 2] = [0; 2];
-    let mut spawn_sandbox = false;
+    let flags = i16::from_ne_bytes(args.attr[..2].try_into().unwrap());
+    let sigdefault = u32::from_ne_bytes(args.attr[4..8].try_into().unwrap());
+    let sigmask = u32::from_ne_bytes(args.attr[8..12].try_into().unwrap());
+    let spawn_pgroup = i32::from_ne_bytes(args.attr[12..16].try_into().unwrap());
+    let spawn_coal = args.coal;
+    let spawn_sandbox = args.sandbox;
+    let have_persona = args.persona.is_some();
+    let persona = args.persona.unwrap_or_default();
     let mut spawn_container = [0u8; crate::bsd_fs::K_DARWIN_PATH_MAX];
-    if a[2] != 0 {
-        // SAFETY: a[2] is the guest's _posix_spawn_args_desc pointer.
-        unsafe {
-            let desc = a[2] as *const u64;
-            let attr = *desc.add(1);
-            fa = *desc.add(3);
-            pa = *desc.add(5);
-            if *desc.add(8) >= 48 && *desc.add(9) != 0 && vm::range_in_guest(*desc.add(9), 48) {
-                // _posix_spawn_coalition_info: two 24-byte entries (resource, jetsam), psci_id at +0.
-                let ci = *desc.add(9) as *const u8;
-                spawn_coal[0] = ptr::read_unaligned(ci.cast::<u64>());
-                spawn_coal[1] = ptr::read_unaligned(ci.add(24).cast::<u64>());
-            }
-            if *desc.add(6) >= 8 && *desc.add(7) != 0 && !identity::mac() {
-                // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
-                // On macOS, Seatbelt profiles live as .sb files compiled in user space (secinitd /
-                // libsandbox); skipping sandbox_spawnattrs_t lets secinitd + user containermanagerd
-                // assign the user's container and apply App Sandbox after exec.
-                // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
-                // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
-                let mx = *desc.add(7) as *const u8;
-                let count = ptr::read_unaligned(mx.add(4).cast::<i32>());
-                let mut i: i32 = 0;
-                while i < count && 8 + (i as u64 + 1) * 144 <= *desc.add(6) {
-                    let ent = mx.add(8 + (i as usize) * 144);
-                    if libc::strncmp(ent.cast(), c"Sandbox".as_ptr(), 128) == 0 {
-                        spawn_sandbox = true;
-                        let sdata = ptr::read_unaligned(ent.add(128).cast::<u64>());
-                        let slen = ptr::read_unaligned(ent.add(136).cast::<u64>());
-                        if sdata != 0 && slen > 0x50 && vm::range_in_guest(sdata, 0x51) {
-                            let clen = ptr::read_unaligned((sdata + 0x0c) as *const u32);
-                            if clen > 0
-                                && (clen as usize) < spawn_container.len()
-                                && 0x50u64 + u64::from(clen) <= slen
-                                && vm::range_in_guest(sdata + 0x50, u64::from(clen))
-                            {
-                                ptr::copy_nonoverlapping(
-                                    (sdata + 0x50) as *const u8,
-                                    spawn_container.as_mut_ptr(),
-                                    clen as usize,
-                                );
-                                spawn_container[clen as usize] = 0;
-                            } else {
-                                let cp = (sdata + 0x50) as *const u8;
-                                if *cp == b'/' {
-                                    let maxn = (slen - 0x50).min(spawn_container.len() as u64);
-                                    if vm::range_in_guest(sdata + 0x50, maxn) {
-                                        let n = libc::strnlen(cp.cast(), maxn as usize);
-                                        if n < spawn_container.len() {
-                                            ptr::copy_nonoverlapping(cp, spawn_container.as_mut_ptr(), n);
-                                            spawn_container[n] = 0;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if *desc.add(10) >= 16 && *desc.add(11) != 0 {
-                // _posix_spawn_persona_info: id, flags, uid, gid, ...
-                ptr::copy_nonoverlapping((*desc.add(11)) as *const u8, persona.as_mut_ptr().cast::<u8>(), 16);
-                have_persona = true;
-            }
-            if attr != 0 {
-                // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
-                flags = ptr::read_unaligned(attr as *const i16);
-                sigdefault = ptr::read_unaligned((attr + 4) as *const u32);
-                sigmask = ptr::read_unaligned((attr + 8) as *const u32);
-                spawn_pgroup = ptr::read_unaligned((attr + 12) as *const i32);
-            }
-        }
-        if have_persona {
-            ilog!(
-                kLoad,
-                "posix_spawn %s: persona id %u flags %#x uid %u gid %u",
-                gpath,
-                persona[0],
-                persona[1],
-                persona[2],
-                persona[3]
-            );
-        }
+    if let Some(name) = &args.container {
+        copy_cstr(&mut spawn_container, name.as_bytes())
     }
     let setexec = (flags & 0x40) != 0;
     let want_setpgroup = (flags & 0x02) != 0 && (flags & 0x400) == 0;
@@ -3009,15 +2912,25 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
     }
 
-    // SAFETY: a[3] and a[4] are guest argv/envp arrays.
-    let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
+    let values = match spawn::strings(a[3]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    let env = match spawn::strings(a[4]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    // SAFETY: the snapshot owns argv until the copy is complete.
+    let argv = unsafe { script_argv(copy_strings(&values, &[]), &target) };
+    drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
-    // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[4], &added[..nadded], inserts) };
+    // SAFETY: added contains live host strings.
+    let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
+    drop(env);
     if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
@@ -3170,14 +3083,11 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
 
     // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
-    if pa != 0 {
-        // SAFETY: pa points to guest _posix_spawn_port_actions.
-        let count = unsafe { ptr::read_unaligned((pa + 4) as *const c_int) };
-        let limit = count.clamp(0, 4096) as usize; // a job with many services has hundreds (watch ports)
-        for i in 0..limit {
-            // SAFETY: each port action is 24 bytes starting at pa + 8.
+    {
+        for action in args.ports.chunks_exact(24) {
+            // SAFETY: every port action in the checked snapshot has 24 bytes.
             let (ty, port, which) = unsafe {
-                let act = (pa as *const u8).add(8 + i * 24);
+                let act = action.as_ptr();
                 (
                     ptr::read_unaligned(act.cast::<c_int>()),
                     ptr::read_unaligned(act.add(8).cast::<u32>()),
@@ -3239,8 +3149,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
         }
         if a[0] != 0 {
-            // SAFETY: guest pid_t* out pointer.
-            unsafe { ptr::write_unaligned(a[0] as *mut i32, pid) };
+            // The child is live. A bad optional result cannot undo the spawn.
+            trap::copy_out(a[0], addr_of!(pid).cast(), 4);
         }
         ilog!(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
         ilog!(kLaunch, "ikernel: posix_spawn %s -> pid %d", gpath, pid);
@@ -3277,13 +3187,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     gpu::release_spawn_surface_ram();
     // File actions.
     let mut keep = [false; 1025];
-    if fa != 0 {
-        // SAFETY: fa points to guest _posix_spawn_file_actions.
-        let count = unsafe { ptr::read_unaligned((fa + 4) as *const c_int) };
-        let limit = count.clamp(0, 256) as usize;
-        for i in 0..limit {
-            // SAFETY: each file action is 1040 bytes starting at fa + 8.
-            let act = unsafe { (fa as *const u8).add(8 + i * 1040) };
+    {
+        for action in args.files.chunks_exact(1040) {
+            // OPEN and CHDIR paths were bounded in the same immutable snapshot.
+            let act = action.as_ptr();
             let (ty, fd) =
                 unsafe { (ptr::read_unaligned(act.cast::<c_int>()), ptr::read_unaligned(act.add(4).cast::<c_int>())) };
             if ty == 2 {
@@ -3403,6 +3310,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
+    drop(args);
     enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
 }
 
@@ -3522,24 +3430,36 @@ pub fn fork() -> Sys {
 
 /// execve(path, argv, envp)
 pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
-    // SAFETY: guest passed a NUL-terminated path string in a[0].
-    let requested = unsafe { CStr::from_ptr(a[0] as *const c_char) };
-    let target = match exec_target(requested, None) {
+    let requested = match spawn::path(a[0]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    let target = match exec_target(&requested, None) {
         Ok(target) => target,
         Err(e) => return Sys::fail(e),
     };
     let effective_gpath = target.path.as_c_str();
     let mut path_copy = [0u8; 1024];
     copy_cstr(&mut path_copy, effective_gpath.to_bytes());
-    // SAFETY: a[1] and a[2] are guest argv/envp arrays.
-    let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
+    let values = match spawn::strings(a[1]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    let env = match spawn::strings(a[2]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    // SAFETY: the snapshot owns argv until the copy is complete.
+    let argv = unsafe { script_argv(copy_strings(&values, &[]), &target) };
+    drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
-    // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[2], &added[..nadded], inserts) };
+    // SAFETY: added contains live host strings.
+    let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
+    drop(env);
     if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
@@ -4254,6 +4174,23 @@ impl Waited {
 /// waitid(idtype, id, siginfo_t* infop, options). The numbers of bsd/sys/wait.h differ from Linux's. The notification
 /// is copied out before it is consumed, so one that cannot be written can be waited for again, and WNOWAIT leaves it.
 pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
+    wait_child(c, a, None)
+}
+
+#[derive(Clone, Copy)]
+struct WaitOutput {
+    status: u64,
+    usage: u64,
+}
+
+impl WaitOutput {
+    fn write(self, status: i32, usage: &[u8; 144]) -> bool {
+        (self.status == 0 || trap::copy_out(self.status, addr_of!(status).cast(), 4))
+            && (self.usage == 0 || trap::copy_out(self.usage, usage.as_ptr().cast(), usage.len()))
+    }
+}
+
+fn wait_child(c: &mut Ctx, a: &[u64], output: Option<WaitOutput>) -> Sys {
     const NOHANG: u32 = 1;
     const EXITED: u32 = 4;
     const STOPPED: u32 = 8;
@@ -4319,7 +4256,19 @@ pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
                 }
                 let terminal = matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED);
                 let report = !(terminal && autoreap);
-                if report {
+                if let Some(out) = output {
+                    // WNOWAIT keeps the child collectible on a failed write. The actual usage
+                    // of an exited child is available only when wait4 collects it below.
+                    let status = match info.si_code {
+                        libc::CLD_EXITED => info.si_status() << 8,
+                        libc::CLD_DUMPED => info.si_status() | 0x80,
+                        libc::CLD_STOPPED | libc::CLD_TRAPPED => (info.si_status() << 8) | 0x7f,
+                        _ => info.si_status(),
+                    };
+                    if report && !out.write(wait_status_to_darwin(status), &[0; 144]) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                } else if report {
                     let mut out = DarwinSigInfo {
                         signo: 20, // SIGCHLD
                         pid: (*p).pid,
@@ -4354,7 +4303,7 @@ pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
                         live = true;
                         continue;
                     }
-                    return Sys::ok(0);
+                    return Sys::ok(if output.is_some() { (*p).pid as u64 } else { 0 });
                 }
                 let mut st = 0;
                 let mut ru: libc::rusage = core::mem::zeroed();
@@ -4366,16 +4315,22 @@ pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
                 if report {
                     add_usage(&mut (*self_ptr()).children_ru, &ru);
                 }
-                reaped = Some(((*p).host_pid, (*p).pid, take_task(p), report));
+                reaped = Some(((*p).host_pid, (*p).pid, take_task(p), report, st, ru));
                 break;
             }
         }
-        if let Some((host, pid, task, report)) = reaped {
+        if let Some((host, pid, task, report, st, ru)) = reaped {
             if task >= 0 {
                 ipc::task_destroy(task, pid); // when the child could not (killed)
             }
             torch::release_process(host);
             if report {
+                if let Some(out) = output {
+                    if !out.write(wait_status_to_darwin(st), &d::rusage_from_linux(ru)) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    return Sys::ok(pid as u64);
+                }
                 return Sys::ok(0);
             }
             continue;
@@ -4417,85 +4372,16 @@ unsafe fn host_waitid(host: libc::id_t, info: &mut libc::siginfo_t, options: c_i
 
 /// wait4(pid, status*, options, rusage*)
 pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
-    let autoreap = guest_sigchld_autoreap();
-    if autoreap {
-        reap_auto_reaped_children();
-    }
-    let t = table_ptr();
-    let gpid = a[0] as i32;
-    let mut hpid: libc::pid_t = -1;
-    if gpid > 0 {
-        // SAFETY: lock guards procs.
-        unsafe {
-            let _h = shm::Hold::new(&(*t).lock);
-            let p = by_pid(t, gpid);
-            if p.is_null() || (*p).ppid != (*self_ptr()).pid {
-                return Sys::fail(d::ECHILD_);
-            }
-            hpid = (*p).host_pid;
-        }
-    }
-    let options = (a[2] as c_int) & (libc::WNOHANG | libc::WUNTRACED);
-    loop {
-        let mut st: c_int = 0;
-        // SAFETY: an all-zero rusage is valid.
-        let mut ru: libc::rusage = unsafe { core::mem::zeroed() };
-        let mut r: libc::pid_t;
-        loop {
-            // SAFETY: plain wait4(2).
-            r = unsafe { libc::wait4(hpid, &mut st, options, &mut ru) };
-            if r < 0 && errno() == libc::EINTR && (thread_ending() || guest_signal_has_pending(c.th)) {
-                return Sys::fail(d::EINTR_);
-            }
-            if !(r < 0 && errno() == libc::EINTR) {
-                break;
-            }
-        }
-        if r < 0 {
-            return Sys::fail(d::err(errno()));
-        }
-        if r == 0 {
-            return Sys::ok(0);
-        }
-        let mut out_pid: i32 = 0;
-        let mut reap_task: c_int = -1;
-        // SAFETY: lock guards procs.
-        unsafe {
-            let _h = shm::Hold::new(&(*t).lock);
-            let p = by_host_pid(t, r);
-            if !p.is_null() {
-                out_pid = (*p).pid;
-                if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
-                    (*p).exited = true;
-                    (*p).used = false;
-                    reap_task = take_task(p);
-                    if !autoreap {
-                        add_usage(&mut (*self_ptr()).children_ru, &ru); // whether asked for or not
-                    }
-                }
-            }
-        }
-        if reap_task >= 0 {
-            ipc::task_destroy(reap_task, out_pid); // when the child could not (killed)
-        }
-        if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
-            torch::release_process(r);
-        }
-        if autoreap && (libc::WIFEXITED(st) || libc::WIFSIGNALED(st)) {
-            continue;
-        }
-        let dst = wait_status_to_darwin(st);
-        // SAFETY: a[1] and a[3] are guest out pointers when non-null.
-        unsafe {
-            if a[1] != 0 {
-                ptr::write_unaligned(a[1] as *mut c_int, dst);
-            }
-            if a[3] != 0 {
-                ptr::write_unaligned(a[3] as *mut [u8; 144], d::rusage_from_linux(ru));
-            }
-        }
-        return Sys::ok(out_pid as u64);
-    }
+    let (kind, id) = match a[0] as i32 {
+        -1 => (0, 0),
+        0 => (2, pgid_of(self_pid())),
+        i32::MIN => return Sys::fail(d::EINVAL_),
+        pid if pid < 0 => (2, -pid),
+        pid => (1, pid),
+    };
+    // Translate Darwin wait4's WNOHANG and WUNTRACED to waitid options.
+    let flags = 4 | (a[2] & 1) | ((a[2] & 2) << 2);
+    wait_child(c, &[kind, id as u64, 0, flags], Some(WaitOutput { status: a[1], usage: a[3] }))
 }
 
 /// Keep only the fixed Darwin exit reason, never pointers into another process.
@@ -5698,11 +5584,10 @@ pub(crate) mod tests {
         let words = |argv: &[&CStr], script: &[&CStr]| {
             let target =
                 Target { path: c"/bin/sh".to_owned(), script_args: script.iter().map(|&w| w.to_owned()).collect() };
-            let mut guest: Vec<u64> = argv.iter().map(|w| w.as_ptr() as u64).collect();
-            guest.push(0);
-            // SAFETY: an array of live strings, ended by a null; what comes back is freed once.
+            let guest: Vec<CString> = argv.iter().map(|s| (*s).to_owned()).collect();
+            // SAFETY: the returned array is freed once.
             unsafe {
-                let out = script_argv(copy_strings(guest.as_ptr() as u64, &[]), &target);
+                let out = script_argv(copy_strings(&guest, &[]), &target);
                 let all = (0..).map(|i| *out.add(i)).take_while(|s| !s.is_null());
                 let all: Vec<String> = all.map(|s| CStr::from_ptr(s).to_str().unwrap().to_owned()).collect();
                 free_strings(out);
@@ -5730,8 +5615,7 @@ pub(crate) mod tests {
                 act[..4].copy_from_slice(&ty.to_ne_bytes());
                 act[8..8 + dir.len()].copy_from_slice(dir);
             }
-            // SAFETY: the array has the layout spawn_cwd reads.
-            unsafe { spawn_cwd(fa.as_ptr() as u64) }
+            spawn_cwd(&fa[8..])
         };
         assert_eq!(actions(&[(1, b"/gone")]), Ok(None), "no CHDIR");
         assert_eq!(actions(&[(5, b"/a"), (2, b""), (5, b"b")]), Ok(Some(c"/a/b".to_owned())));
@@ -5851,10 +5735,10 @@ pub(crate) mod tests {
         assert_eq!(wants_ultra_island_dylib(b"/usr/libexec/backboardd", true), None);
 
         // Fresh injection when launchd stripped DYLD_INSERT_LIBRARIES.
-        let guest_plain = [c"ONEIOS_ULTRA_MODEL=SM-S928B".as_ptr() as u64, 0];
+        let guest_plain = [c"ONEIOS_ULTRA_MODEL=SM-S928B".to_owned()];
         let extra = [c"CA_HEARTBEAT_RATE=120".as_ptr(), kCaDisableAptEnv.as_ptr()];
         unsafe {
-            let envp = copy_env_strings(guest_plain.as_ptr() as u64, &extra, &[kUltraIslandDylibPath.to_bytes()]);
+            let envp = copy_env_strings(&guest_plain, &extra, &[kUltraIslandDylibPath.to_bytes()]);
             let mut entries = Vec::new();
             let mut p = envp;
             while !(*p).is_null() {
@@ -5880,9 +5764,9 @@ pub(crate) mod tests {
         // Merges into an existing DYLD_INSERT_LIBRARIES without duplicating or shadowing,
         // and preserves an explicit guest CA_DISABLE_APT=0 override.
         let guest_existing =
-            [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfoo.dylib".as_ptr() as u64, c"CA_DISABLE_APT=0".as_ptr() as u64, 0];
+            [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfoo.dylib".to_owned(), c"CA_DISABLE_APT=0".to_owned()];
         unsafe {
-            let envp = copy_env_strings(guest_existing.as_ptr() as u64, &extra, &[kUltraIslandDylibPath.to_bytes()]);
+            let envp = copy_env_strings(&guest_existing, &extra, &[kUltraIslandDylibPath.to_bytes()]);
             let mut entries = Vec::new();
             let mut p = envp;
             while !(*p).is_null() {
@@ -5983,7 +5867,6 @@ pub(crate) mod tests {
         shm::init();
         init_first(42);
         let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
-        let mut status = 0i32;
         let code = 0x123456788badf00du64;
         assert_eq!(terminate_with_payload(0, 15, code, 0, c""), Sys::fail(d::EINVAL_));
         assert_eq!(terminate_with_payload(-2, 15, code, 0, c""), Sys::fail(d::EINVAL_));
@@ -6068,8 +5951,11 @@ pub(crate) mod tests {
                     assert_eq!(b.add(24).cast::<u64>().read_unaligned(), buf as u64 + 32);
                 }
             }
-            assert_eq!(wait4(&mut ctx, &[133, ptr::addr_of_mut!(status) as u64, 0, 0]), Sys::ok(133));
-            assert_eq!(status, libc::SIGKILL);
+            assert_eq!(wait4(&mut ctx, &[133, u64::MAX, 0, 0]), Sys::fail(d::EFAULT_));
+            assert_eq!(wait4(&mut ctx, &[133, 0, 0, u64::MAX]), Sys::fail(d::EFAULT_));
+            assert_eq!(wait4(&mut ctx, &[133, buf as u64, 0, 0]), Sys::ok(133));
+            // SAFETY: buf is still mapped and contains the returned status.
+            assert_eq!(unsafe { buf.cast::<i32>().read() }, libc::SIGKILL);
             assert_eq!(child_exit_reason(133), Err(d::ESRCH_));
         }
         // SAFETY: release the mapping acquired above.
