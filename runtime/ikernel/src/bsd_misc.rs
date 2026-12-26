@@ -1003,9 +1003,9 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
 }
 
 const _: () = {
-    assert!(size_of::<PersonaTable>() == 22284);
+    assert!(size_of::<PersonaTable>() == 22288);
     assert!(size_of::<AuditSession>() == 56);
-    assert!(size_of::<AuditTable>() == 7176);
+    assert!(size_of::<AuditTable>() == 7184);
     assert!(size_of::<FileportChannel>() <= 64 * 1024);
     assert!(size_of::<CreateParams>() == 16);
 };
