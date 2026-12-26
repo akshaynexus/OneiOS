@@ -16,7 +16,8 @@ static int oneios_set_movie_rate_locked(struct StreamState *state, CFTypeRef val
   unsigned available = 0;
   for (unsigned r = 0; r < 4; ++r) {
     uint16_t tuple = oneios_video_tuple(state->videoWidth, state->videoHeight, oneios_movie_rates[r]);
-    if (!(state->zoomInventory.modes[state->role] & tuple)) continue;
+    if (!oneios_can_configure_movie_tuple(&state->zoomInventory, state->role, state->physicalRole,
+        tuple, state->standbyVideoModes, state->separateVideoTransport, oneios_stream_busy_for_standby(state))) continue;
     for (NSUInteger i = 0; i < state->supportedFormats.count; ++i) {
       if (oneios_named_tuple(state->supportedFormats, state->videoFormatNames, (int)i) == tuple) {
         indices[r] = (int)i;

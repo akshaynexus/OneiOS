@@ -14,10 +14,28 @@ static BOOL oneios_stream_geometry_ok(id format) {
          width == (int)width && height == (int)height;
 }
 
+// The fwprep-only marker names graph placeholders, not physical AV device
+// formats. Validate the exact row and reject any malformed or conflicting marker.
+// A placeholder is still a movie format for Fig's cadence/output configuration.
+static bool oneios_uhd_format_name(id name) {
+  return [name isEqual:@"2160p24"] || [name isEqual:@"2160p30"] || [name isEqual:@"2160p60"];
+}
+static uint16_t oneios_valid_standby_row(id name, id row) {
+  if (!oneios_uhd_format_name(name) || !oneios_stream_geometry_ok(row) ||
+      [row[@"SensorWidth"] intValue] != 3840 || [row[@"SensorHeight"] intValue] != 2160) return 0;
+  id value = row[@"MaxFrameRate"];
+  if (![value isKindOfClass:[NSNumber class]]) return 0;
+  double rate = [value doubleValue];
+  if ((rate != 24 && rate != 30 && rate != 60) || ![name isEqual:[NSString stringWithFormat:@"2160p%d", (int)rate]]) return 0;
+  return oneios_video_tuple(3840, 2160, (int)rate);
+}
+
 static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *deviceFormats, NSDictionary *presets,
                                          int stillWidth, int stillHeight, bool separateVideo, NSSet **outVideoNames,
-                                         int *outFallbackWidth, int *outFallbackHeight, int *outFallbackFps) {
+                                         int *outFallbackWidth, int *outFallbackHeight, int *outFallbackFps,
+                                         id standbyDeclarations, uint16_t *outStandbyModes) {
   if (outVideoNames) *outVideoNames = nil;
+  if (outStandbyModes) *outStandbyModes = 0;
   __block int fallbackWidth = stillWidth > 1920 ? 1920 : stillWidth;
   __block int fallbackHeight = stillHeight > 1080 ? 1080 : stillHeight;
   __block int fallbackFps = 0;
@@ -61,6 +79,25 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
           ![photoNames containsObject:name]) [videoNames addObject:name];
     }
   }
+  // Do not confuse an unsupported secondary's graph geometry with a photo
+  // sensor. The actual physical route table remains the authority for Start.
+  if (separateVideo && photoStreamName && [standbyDeclarations isKindOfClass:[NSArray class]] &&
+      [standbyDeclarations count] <= 3 && outStandbyModes) {
+    NSMutableSet *standbyNames = [NSMutableSet set];
+    uint16_t standbyModes = 0;
+    for (id name in standbyDeclarations) {
+      uint16_t tuple = [name isKindOfClass:[NSString class]] ? oneios_valid_standby_row(name, formats[name]) : 0;
+      if (!tuple || (standbyModes & tuple) || [photoNames containsObject:name] || [videoNames containsObject:name]) {
+        [standbyNames removeAllObjects];
+        standbyModes = 0;
+        break;
+      }
+      standbyModes |= tuple;
+      [standbyNames addObject:name];
+    }
+    *outStandbyModes = standbyModes;
+    [videoNames unionSet:standbyNames];
+  }
   // Only legacy profiles share the sensor entry for every video preset. With
   // named modes, VGA can still share Photo and must not shrink its preview.
   if (photoStreamName && !videoNames.count && [presets isKindOfClass:[NSDictionary class]] &&
@@ -101,6 +138,10 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
   for (id name in names) {
     id value = formats[name];
     if (![name isKindOfClass:[NSString class]] || ![value isKindOfClass:[NSDictionary class]]) continue;
+    // An unrecognized/unreferenced graph-only UHD row cannot masquerade as
+    // Photo, including on an old profile with stale/malformed marker metadata.
+    if (separateVideo && oneios_uhd_format_name(name) && ![videoNames containsObject:name] &&
+        ![photoNames containsObject:name]) continue;
     NSDictionary *entry = value;
     if (!oneios_stream_geometry_ok(entry)) continue;
     int width = [entry[@"SensorWidth"] intValue], height = [entry[@"SensorHeight"] intValue];
@@ -170,7 +211,7 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
   return [[result copy] autorelease];
 }
 
-static int oneios_default_format_index(NSArray *formats, NSSet *videoNames) {
+static int oneios_default_format_index(NSArray *formats, NSSet *videoNames, uint16_t standbyModes) {
   // Sorting names puts "1080p120" before "1080p30". Never start a camera
   // at 120 merely because we added that mode. Prefer ordinary 1080p30,
   // then a supported 30/24/60/120 mode; do not manufacture a default.
@@ -181,18 +222,29 @@ static int oneios_default_format_index(NSArray *formats, NSSet *videoNames) {
     if (![name isKindOfClass:[NSString class]] || ![videoNames containsObject:name]) continue;
     int w = [value[@"SensorWidth"] intValue], h = [value[@"SensorHeight"] intValue];
     int fps = [value[@"VideoMaxFrameRate"] intValue];
+    if (standbyModes & oneios_video_tuple(w, h, fps)) continue;
     int rateRank = fps == 30 ? 0 : fps == 24 ? 1 : fps == 60 ? 2 : fps == 120 ? 3 : 4;
     int sizeRank = w == 1920 && h == 1080 ? 0 : w == 1280 && h == 720 ? 1 : 2;
     int rank = 3 * rateRank + sizeRank;
     if (rank < bestRank) { bestRank = rank; bestIndex = (int)index; }
   }
-  return bestIndex >= 0 ? bestIndex : (formats.count ? 0 : -1);
+  if (bestIndex >= 0) return bestIndex;
+  // Malformed/no Photo profiles must not initialize a physical stream to an
+  // unsupported graph-only slot, even when it is the first/only sorted row.
+  for (NSUInteger index = 0; index < formats.count; index++) {
+    id value = formats[index];
+    if (![value isKindOfClass:[NSDictionary class]]) continue;
+    uint16_t tuple = oneios_video_tuple([value[@"SensorWidth"] intValue], [value[@"SensorHeight"] intValue],
+                                       [value[@"VideoMaxFrameRate"] intValue]);
+    if (!(standbyModes & tuple)) return (int)index;
+  }
+  return -1;
 }
 
 // On hardware where a named Video mode opens a still-less session, an app
 // that simply starts the camera must get Photo by default. Only a subsequent
 // explicit Video FormatIndex may opt into a recording-only reader.
-static int oneios_initial_mode_index(NSArray *formats, NSSet *videoNames, id photoName, bool separateVideo) {
+static int oneios_initial_mode_index(NSArray *formats, NSSet *videoNames, id photoName, bool separateVideo, uint16_t standbyModes) {
   if (separateVideo) {
     int firstStill = -1;
     for (NSUInteger index = 0; index < formats.count; index++) {
@@ -203,7 +255,13 @@ static int oneios_initial_mode_index(NSArray *formats, NSSet *videoNames, id pho
     }
     if (firstStill >= 0) return firstStill;
   }
-  return oneios_default_format_index(formats, videoNames);
+  return oneios_default_format_index(formats, videoNames, standbyModes);
+}
+
+// A graph-only configuration exception is never safe during Start/open,
+// a live pump, or its deferred format-restart handoff.
+static bool oneios_stream_busy_for_standby(const struct StreamState *state) {
+  return state->control || state->pumping || state->opening || state->formatRestartPending;
 }
 
 // Photo and Video can share the same NV12 transport. A pump draining

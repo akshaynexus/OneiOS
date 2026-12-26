@@ -20,6 +20,59 @@ static uint16_t oneios_video_tuple(int w, int h, int fps) {
   return s >= 0 && r >= 0 ? (uint16_t)(1u << (4*s+r)) : (uint16_t)0x8000;
 }
 
+// Spare bit 15 denotes an invalid tuple, never a camera mode. The graph-only
+// exception is deliberately restricted to 4K at 24/30/60, not high-speed or Photo.
+#define ONEIOS_STANDBY_UHD_MASK ((uint16_t)((1u << 8) | (1u << 9) | (1u << 10)))
+static bool oneios_valid_movie_tuple(uint16_t mode) {
+  return mode && !(mode & (mode - 1u)) && (mode & 0x0fffu);
+}
+
+static bool oneios_role_supports_movie(const struct OneIOSZoomInventory *routes,
+                                      unsigned role, uint16_t mode) {
+  if (!mode) return true; // Photo has no fixed movie tuple.
+  if (!routes->hasModeTable) return true; // Legacy graphs keep their contract.
+  return oneios_valid_movie_tuple(mode) && oneios_role_bit(role) && (routes->modes[role] & mode);
+}
+
+static bool oneios_is_standby_constituent(unsigned role) {
+  return role == ONEIOS_ROLE_ULTRAWIDE || role == ONEIOS_ROLE_TELE3 || role == ONEIOS_ROLE_TELE5;
+}
+
+// BW configures all constituent ports before it marks the secondary as standby.
+// An unsupported actual role may accept only a marked UHD graph row on its own
+// idle secondary stream. Never retire an active transport for that exception.
+static bool oneios_can_configure_movie_tuple(const struct OneIOSZoomInventory *routes,
+    unsigned role, unsigned physicalRole, uint16_t mode, uint16_t standbyModes,
+    bool dedicated, bool active) {
+  if (!mode) return true;
+  if (!routes->hasModeTable) return !(mode & standbyModes);
+  if (oneios_role_supports_movie(routes, role, mode)) return true;
+  return dedicated && !active && role == physicalRole && oneios_is_standby_constituent(physicalRole) &&
+      oneios_valid_movie_tuple(mode) && (mode & standbyModes & ONEIOS_STANDBY_UHD_MASK);
+}
+
+// Called only for a real socket open, not a group's no-op standby Start. A
+// graph-only declaration may never substitute for independent route evidence.
+static bool oneios_can_open_movie_tuple(const struct OneIOSZoomInventory *routes,
+    unsigned role, uint16_t mode, uint16_t standbyModes) {
+  if (mode && (mode & standbyModes) && !routes->hasModeTable) return false;
+  return oneios_role_supports_movie(routes, role, mode);
+}
+
+// A logical group uses the same Fig telephoto port for both Samsung tele
+// lenses. Only a group echo can preserve the already selected 5x lens.
+static uint8_t oneios_effective_group_role(unsigned currentRole, unsigned requestedRole, bool grouped) {
+  if (!oneios_role_bit(requestedRole)) return 0;
+  return grouped && currentRole == ONEIOS_ROLE_TELE5 && requestedRole == ONEIOS_ROLE_TELE3
+      ? ONEIOS_ROLE_TELE5 : (uint8_t)requestedRole;
+}
+
+static bool oneios_group_movie_route_allowed(const struct OneIOSZoomInventory *routes,
+    uint8_t members, unsigned role, uint16_t mode, uint16_t standbyModes) {
+  return oneios_role_bit(role) && (routes->present & members & oneios_role_bit(role)) &&
+      oneios_can_open_movie_tuple(routes, role, mode, standbyModes);
+}
+
 static float oneios_optical_base(const struct OneIOSZoomInventory *routes, unsigned role) {
   return (routes->present & oneios_role_bit(role)) ? routes->base[role] : 0;
 }

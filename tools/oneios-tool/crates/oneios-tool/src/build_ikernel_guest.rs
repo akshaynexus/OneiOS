@@ -335,6 +335,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  struct OneIOSZoomInventory zoomInventory;\n",
             "  uint8_t zoomGroupMask;\n",
             "  uint16_t zoomVideoMode;\n",
+            "  uint16_t standbyVideoModes; // Graph-mode declarations, NOT physical capability.\n",
             "  struct OneIOSRateBounds movieRateBounds;\n",
             "  float requestedDisplay, requestedOptical;\n",
             "  bool focusSensor;\n",
@@ -353,6 +354,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  unsigned outputWrites; // Maps supplied since the last Stop.\n",
             "  bool separateVideoTransport;\n",
             "  bool formatRestartPending;\n",
+            "  bool opening;\n",
+            "  uint64_t openingSession; // Generation-owned in-flight socket open.\n",
             "  float zoomFactor;\n",
             "  float groupWideBase, clientZoom;\n",
             "  uint16_t exposureBiasQ8; // Fig linear gain, zero means unset.\n",
@@ -616,20 +619,22 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  // START is an edge, even at the same point. The helper returns it to IDLE itself.\n",
             "  if (!continuous) oneios_send_u8_ctrl(fd, ONEIOS_OP_AF_TRIGGER, 1u);\n",
             "}\n",
-            "static void oneios_group_role_locked(struct StreamState *state, int fd, uint8_t role) {\n",
-            "  if (state->front || role == ONEIOS_ROLE_FRONT || state->role == role) return;\n",
-            "  uint8_t bit = oneios_role_bit(role);\n",
-            "  if (!(state->zoomInventory.present & bit) || (state->zoomGroupMask && !(state->zoomGroupMask & bit)) ||\n",
-            "      (state->zoomVideoMode && state->zoomInventory.hasModeTable && !(state->zoomInventory.modes[role] & state->zoomVideoMode))) return;\n",
-            "  // Both Samsung teles back the same V54 telephoto port. A Fig primary echo must\n",
-            "  // not undo the BW zoom hook's 5x switch. The hook also handles zooming back out.\n",
-            "  if (state->role == ONEIOS_ROLE_TELE5 && role == ONEIOS_ROLE_TELE3) return;\n",
-            "  if (fd >= 0 && !oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, role)) return;\n",
+            "static bool oneios_group_role_exact_locked(struct StreamState *state, int fd, uint8_t role, bool grouped) {\n",
+            "  if (state->front || role == ONEIOS_ROLE_FRONT) return false;\n",
+            "  role = oneios_effective_group_role(state->role, role, grouped);\n",
+            "  uint8_t members = state->zoomGroupMask ?: state->zoomInventory.present;\n",
+            "  if (!oneios_group_movie_route_allowed(&state->zoomInventory, members, role, state->zoomVideoMode, state->standbyVideoModes)) return false;\n",
+            "  if (state->role == role) return true;\n",
+            "  if (fd >= 0 && !oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, role)) return false;\n",
             "  state->role = role;\n",
             "  oneios_scope_movie_bounds(&state->movieRateBounds, role, true);\n",
             "  state->requestedDisplay = state->requestedOptical = 0;\n",
             "  state->zoomFactor = 1.0f;\n",
             "  oneios_publish_mux_base_locked(state);\n",
+            "  return true;\n",
+            "}\n",
+            "static bool oneios_group_role_locked(struct StreamState *state, int fd, uint8_t role) {\n",
+            "  return oneios_group_role_exact_locked(state, fd, role, true);\n",
             "}\n",
             "static void oneios_replay_controls_locked(struct StreamState *state, int fd) {\n",
             "  if (fd < 0) return;\n",
@@ -817,6 +822,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  uint8_t targetRole = oneios_choose_zoom_role(&state->zoomInventory, members, state->zoomVideoMode, display);\n",
             "  float optical = oneios_optical_for_display(&state->zoomInventory, members, display);\n",
             "  if (!targetRole || !isfinite(optical) || !(optical > 0)) {\n",
+            "    if (state->zoomVideoMode && state->zoomInventory.hasModeTable) return false;\n",
             "    return !oneios_refuses_detent(&state->zoomInventory, members, state->zoomVideoMode, display);\n",
             "  }\n",
             "  float lensZoom = optical / state->zoomInventory.base[targetRole];\n",
@@ -848,8 +854,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  uint8_t saved = st->zoomGroupMask;\n",
             "  uint8_t members = declaredMembers ? (saved ? saved & declaredMembers : declaredMembers)\n",
             "                                    : (saved ? saved : st->zoomInventory.present);\n",
-            "  if (!st->front && base > 0 && oneios_refuses_detent(&st->zoomInventory, members, st->zoomVideoMode, zoom/base))\n",
-            "    return false;\n",
+            "  if (!st->front && base > 0 && st->zoomVideoMode && st->zoomInventory.hasModeTable &&\n",
+            "      !oneios_choose_zoom_role(&st->zoomInventory, members, st->zoomVideoMode, zoom/base)) return false;\n",
             "  if (st->clientZoom || (saved && declaredMembers && !members)) return true;\n",
             "  st->zoomGroupMask = members;\n",
             "  bool ok = oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, base);\n",
@@ -1101,8 +1107,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    uint16_t mode = oneios_named_tuple(state->supportedFormats, state->videoFormatNames, wanted);\n",
             "    // A virtual view of a physical port can expose more formats than the current optic.\n",
             "    // Reject before stopping a live session; never silently switch lens to accept the tuple.\n",
-            "    if (mode && state->zoomInventory.hasModeTable &&\n",
-            "        !(state->zoomInventory.modes[state->role] & mode)) {\n",
+            "    if (!oneios_can_configure_movie_tuple(&state->zoomInventory, state->role, state->physicalRole,\n",
+            "        mode, state->standbyVideoModes, state->separateVideoTransport, oneios_stream_busy_for_standby(state))) {\n",
             "      pthread_mutex_unlock(&state->lock);\n",
             "      return -12784;\n",
             "    }\n",
@@ -1203,7 +1209,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
   pthread_mutex_lock(&state->lock);
   // A live mode change already owns a Start. Never wait on this pump from
   // a Fig callback, or reopen it after an explicit Stop or a newer session.
-  if (restart ? !oneios_restart_due_locked(state, restart) : state->formatRestartPending) {
+  if (state->opening || (restart ? !oneios_restart_due_locked(state, restart) : state->formatRestartPending)) {
     pthread_mutex_unlock(&state->lock);
     return 0;
   }
@@ -1231,6 +1237,12 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     )?;
     if multiport {
         // Only this pinned provider family has independently bound movie outputs.
+        out = replace_once(
+            &out,
+            "  while (state->pumping)\n    pthread_cond_wait(&state->done, &state->lock);\n  if (state->control) {",
+            "  uint64_t requestedSession = state->session;\n  while (state->pumping)\n    pthread_cond_wait(&state->done, &state->lock);\n  if (state->opening || state->session != requestedSession || state->control ||\n      (restart ? !oneios_restart_due_locked(state, restart) : state->formatRestartPending)) {",
+            "recheck opening generation after pump wait",
+        )?;
         out = replace_once(
             &out,
             "static int oneios_start_session(CFTypeRef stream, uint64_t restart) {",
@@ -1266,6 +1278,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     bool latestStill = false, stillDeferred = false;
     if (!oneios_initial_graph_locked(state, &latestStill, &stillDeferred, true)) {
       state->hasStillOutput = false;
+      if (state->opening && state->openingSession == expectedSession) state->opening = false;
       pthread_mutex_unlock(&state->lock);
       shutdown(fd, SHUT_RDWR); close(control); close(fd);
       return -12780;
@@ -1305,6 +1318,27 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "start_stream OneiOS device",
         )?;
     }
+    out = replace_once(
+        &out,
+        "  uint64_t expectedSession = state->session;\n  pthread_mutex_unlock(&state->lock);",
+        r#"  // The secondary's graph-only UHD row can be configured before group
+  // activation. It must never become a standalone/ineligible HAL start.
+  if (!oneios_can_open_movie_tuple(&state->zoomInventory, state->role, state->zoomVideoMode, state->standbyVideoModes)) {
+    os_log(OS_LOG_DEFAULT, "oneios-mode: physical-start-denied role=%{public}u tuple=%{public}x standby=%{public}x", state->role, state->zoomVideoMode, state->standbyVideoModes);
+    pthread_mutex_unlock(&state->lock);
+    return -12784;
+  }
+  uint64_t expectedSession = state->session;
+  state->opening = true; state->openingSession = expectedSession;
+  pthread_mutex_unlock(&state->lock);"#,
+        "own socket open generation",
+    )?;
+    // The physical source has two stopped/superseded generation checks after
+    // open. The synthetic provider fixture deliberately has neither.
+    out = out.replace(
+        "  if (state->control || state->session != expectedSession) {\n    int alreadyRunning = state->control != 0;",
+        "  if (state->control || state->session != expectedSession) {\n    if (state->opening && state->openingSession == expectedSession) state->opening = false;\n    int alreadyRunning = state->control != 0;",
+    );
     let port_expr = if multiport { "(NSString *)port" } else { "front ? @\"PortTypeFront\" : @\"PortTypeBack\"" };
     let meta_port = if multiport {
         "(NSString *)port"
@@ -1641,6 +1675,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         concat!(
             "  if (fd < 0) {\n",
             "    perror(\"camera-provider open\");\n",
+            "    pthread_mutex_lock(&state->lock);\n",
+            "    if (state->opening && state->openingSession == expectedSession) state->opening = false;\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
             "    return -12780;\n",
             "  }\n",
             "  int nosig = 1;\n",
@@ -1648,6 +1685,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  int control = fcntl(fd, F_DUPFD_CLOEXEC, 0);\n",
             "  if (control < 0) {\n",
             "    close(fd);\n",
+            "    pthread_mutex_lock(&state->lock);\n",
+            "    if (state->opening && state->openingSession == expectedSession) state->opening = false;\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
             "    return -12780;\n",
             "  }\n",
             "  (void)setsockopt(control, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));"
@@ -1660,6 +1700,15 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         concat!(
             "  // Commit the latest requested mode after open() and both session checks.\n",
             "  int wire[3] = {0};\n",
+            "  if (state->opening && state->openingSession == expectedSession) state->opening = false;\n",
+            "  // open() released the lock: revalidate the latest role and tuple before any socket Start.\n",
+            "  if (state->standbyPort || !oneios_can_open_movie_tuple(&state->zoomInventory, state->role, state->zoomVideoMode, state->standbyVideoModes)) {\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-mode: physical-start-invalidated role=%{public}u tuple=%{public}x standby=%{public}x\", state->role, state->zoomVideoMode, state->standbyVideoModes);\n",
+            "    state->formatRestartPending = false; state->hasStillOutput = false;\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
+            "    shutdown(fd, SHUT_RDWR); close(control); close(fd);\n",
+            "    return -12784;\n",
+            "  }\n",
             "  // A legacy graph sharing one sensor entry for Photo/Video cannot label a fixed Video tuple.\n",
             "  bool strict = oneios_use_profiled_start(state->zoomInventory.hasModeTable, state->separateVideoTransport, state->videoFormatNames.count != 0);\n",
             "  oneios_requested_modes_locked(state, wire, strict);\n",
@@ -1695,6 +1744,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         concat!(
             "  int fd = state->control ? state->control - 1 : -1;\n",
             "  state->control = 0;\n",
+            "  state->opening = false;\n",
             "  state->formatRestartPending = false;\n",
             "  state->outputWrites = 0;\n",
             "  state->movieRateBounds = (struct OneIOSRateBounds){0};\n",
@@ -1887,6 +1937,65 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  for (id stream in requested)\n",
             "    if ([members indexOfObjectIdenticalTo:stream] == NSNotFound) return -12780;\n",
             "  @synchronized (sg->props) {\n",
+            // Check the imaging primary that this transaction would pick, before
+            // publishing its state. AF/AE/AWB-only and group release writes must
+            // remain independent. Only partial UHD groups need the new path.
+            r#"    struct StreamState *guardedOwner = NULL;
+    BOOL guardedMovie = NO;
+    BOOL changesPrimary = (activation && requested.count) || (sync && !sg->props[@"PrimaryStream"]) ||
+        (config && (changes[@"PrimaryStream"] || !v));
+    if (changesPrimary) {
+      id primary = sg->props[@"PrimaryStream"], synchronization = sg->props[@"SynchronizationPrimaryStream"];
+      NSArray *prospectivePorts = activation ? requested : sg->props[@"ActiveStreams"];
+      if (config) {
+        if (!v || changes[@"PrimaryStream"] == [NSNull null]) primary = nil;
+        else if (changes[@"PrimaryStream"]) primary = changes[@"PrimaryStream"];
+      } else if (sync) {
+        synchronization = (id)v == [NSNull null] ? nil : (id)v;
+      }
+      id prospective = primary ?: synchronization ?: (id)sg->masterStream;
+      if (activation && [requested indexOfObjectIdenticalTo:prospective] == NSNotFound) prospective = requested.firstObject;
+      BOOL grouped = prospectivePorts.count ? [prospectivePorts indexOfObjectIdenticalTo:(id)sg->masterStream] != NSNotFound : !activation;
+      struct StreamState *selectedState = CMBaseObjectGetDerivedStorage((CFTypeRef)prospective);
+      struct StreamState *owner = grouped ? CMBaseObjectGetDerivedStorage(sg->masterStream) : selectedState;
+      if (owner && selectedState) {
+        uint16_t prospectiveMode = 0;
+        // Secondary FormatIndex can be written first. Snapshot it without
+        // taking two stream locks, and prefer the actual master's mode below.
+        if (selectedState != owner) {
+          pthread_mutex_lock(&selectedState->lock);
+          prospectiveMode = selectedState->zoomVideoMode;
+          pthread_mutex_unlock(&selectedState->lock);
+        }
+        pthread_mutex_lock(&owner->lock);
+        uint16_t tuple = owner->zoomVideoMode ?: prospectiveMode;
+        if (owner->separateVideoTransport && owner->zoomInventory.hasModeTable &&
+            (tuple & ONEIOS_STANDBY_UHD_MASK)) {
+          uint8_t allowed = grouped ? [sg->props[@"OneIOSPhysicalRoles"] unsignedCharValue] : oneios_role_bit(selectedState->physicalRole);
+          uint8_t effective = oneios_effective_group_role(owner->role, selectedState->physicalRole, grouped);
+          if (!oneios_group_movie_route_allowed(&owner->zoomInventory, allowed, effective, tuple, owner->standbyVideoModes)) {
+            pthread_mutex_unlock(&owner->lock);
+            return -12784;
+          }
+          // Apply the real route while the same lock still protects its mode.
+          // A later FormatIndex must validate against this selected role.
+          uint8_t previousMask = owner->zoomGroupMask;
+          owner->zoomGroupMask = allowed;
+          BOOL chosen = oneios_group_role_exact_locked(owner, owner->control ? owner->control - 1 : -1,
+              selectedState->physicalRole, grouped);
+          owner->zoomGroupMask = previousMask;
+          if (!chosen) {
+            pthread_mutex_unlock(&owner->lock);
+            return -12784;
+          }
+          guardedOwner = owner;
+          guardedMovie = YES;
+        } else {
+          pthread_mutex_unlock(&owner->lock);
+        }
+      }
+    }
+"#,
             "    if (config) {\n",
             "      if (!changes) [sg->props removeObjectsForKeys:oneios_primary_keys()];\n",
             "      else for (NSString *name in oneios_primary_keys()) {\n",
@@ -1899,6 +2008,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    } else {\n",
             "      [sg->props removeObjectForKey:key];\n",
             "    }\n",
+            "    if (guardedOwner) pthread_mutex_unlock(&guardedOwner->lock);\n",
             "    // BW can activate a singleton before sending a primary configuration. Its synchronization\n",
             "    // source and AF/AE/AWB sources are separate from the selected imaging lens.\n",
             "    if (activation || (config && changes[@\"PrimaryStream\"])) {\n",
@@ -1938,6 +2048,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    CFTypeRef master = (CFTypeRef)selected;\n",
             "    struct StreamState *ms = CMBaseObjectGetDerivedStorage(master);\n",
             "    struct StreamState *wide = CMBaseObjectGetDerivedStorage(sg->masterStream);\n",
+            "    // The guarded UHD route was applied before reporting the new primary.\n",
+            "    if (guardedMovie) return 0;\n",
             "    // The group can be configured before start_stream, even while the front camera is running.\n",
             "    pthread_mutex_lock(&wide->lock);\n",
             "    if (!wide->control) oneios_group_role_locked(wide, -1, ms->physicalRole);\n",
@@ -2632,15 +2744,22 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    state->sensorID = oneios_default_sensor_id(modelDir, state->portType, role);\n",
             "    state->properties = [device[@\"iDroidLensProperties\"] isKindOfClass:[NSDictionary class]]\n",
             "        ? [device[@\"iDroidLensProperties\"] mutableCopy] : [[NSMutableDictionary alloc] init];\n",
+            "    id standbyDeclarations = oneios_is_standby_constituent(role) ? device[@\"iDroidStandbyVideoModes\"] : nil;\n",
             "    state->supportedFormats = [oneios_supported_formats(formats, ms[@\"AVCaptureDeviceFormats\"],\n",
             "        ms[@\"AVCaptureSessionPresets\"], state->width, state->height, state->separateVideoTransport, &state->videoFormatNames,\n",
-            "        &state->fallbackVideoWidth, &state->fallbackVideoHeight, &state->fallbackVideoFPS) retain];\n",
+            "        &state->fallbackVideoWidth, &state->fallbackVideoHeight, &state->fallbackVideoFPS,\n",
+            "        standbyDeclarations, &state->standbyVideoModes) retain];\n",
+            "    if (state->standbyVideoModes) os_log(OS_LOG_DEFAULT, \"oneios-camera-standby-video-v1 role=%{public}u graph-mask=%{public}x\", role, state->standbyVideoModes);\n",
+            "    BOOL initialized = NO;\n",
             "    if (state->supportedFormats.count > 0) {\n",
             "      pthread_mutex_lock(&state->lock);\n",
-            "      int initialIndex = oneios_initial_mode_index(state->supportedFormats, state->videoFormatNames, stillName, state->separateVideoTransport);\n",
-            "      if (initialIndex >= 0) (void)oneios_select_format_locked(state, initialIndex, NULL);\n",
+            "      int initialIndex = oneios_initial_mode_index(state->supportedFormats, state->videoFormatNames, stillName, state->separateVideoTransport, state->standbyVideoModes);\n",
+            "      if (initialIndex >= 0) initialized = oneios_select_format_locked(state, initialIndex, NULL);\n",
             "      pthread_mutex_unlock(&state->lock);\n",
             "    }\n",
+            "    // A malformed graph-only profile with no valid initial format cannot\n",
+            "    // fall through to the legacy geometry as though it were Photo.\n",
+            "    if (standbyDeclarations && !initialized) { CFRelease(stream); return -12784; }\n",
             "    [streams addObject:(id)stream];\n",
             "    CFRelease(stream);\n",
             "  }"
@@ -5631,10 +5750,11 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             r#"struct StreamState {
   int control;
   uint64_t session;
-  bool pumping, hasStillOutput, formatRestartPending;
+  bool pumping, hasStillOutput, formatRestartPending, opening;
   uint16_t exposureBiasQ8;
   uint8_t afMode, role, physicalRole, zoomGroupMask, feedbackRole;
   uint16_t zoomVideoMode;
+  uint16_t standbyVideoModes;
   struct OneIOSRateBounds movieRateBounds;
   float requestedDisplay, requestedOptical, clientZoom, groupWideBase;
   struct OneIOSZoomInventory zoomInventory;
@@ -5659,7 +5779,7 @@ static bool record(int fd, int op, int value) {
 #define oneios_send_region_ctrl(fd, op, r) record(fd, op, r[0])
 "#,
             section("static void oneios_publish_mux_base_locked", "static bool oneios_send_ctrl"),
-            section("static bool oneios_reuse_transport", "static BOOL oneios_can_keep_transport_locked"),
+            section("static bool oneios_stream_busy_for_standby", "static BOOL oneios_can_keep_transport_locked"),
             section("static bool oneios_use_profiled_start", "static bool oneios_positive_u32"),
             section("static int32_t oneios_bias_milli_ev", "static void oneios_replay_controls_locked"),
             section("static bool oneios_apply_rear_zoom_and_lens_locked", "static int oneios_stream_copy_impl"),
@@ -5674,6 +5794,12 @@ int main(void) {
   assert(!oneios_reuse_transport(true, 4, false, 1920, 1080, 30, 1920, 1080, 60));
   assert(!oneios_reuse_transport(true, 4, false, 1920, 1080, 30, 1280, 720, 30));
   assert(!oneios_reuse_transport(true, 0, false, 1920, 1080, 30, 1920, 1080, 30));
+  struct StreamState idleSecondary = { .opening=true };
+  assert(oneios_stream_busy_for_standby(&idleSecondary));
+  idleSecondary.opening=false; idleSecondary.formatRestartPending=true;
+  assert(oneios_stream_busy_for_standby(&idleSecondary));
+  idleSecondary.formatRestartPending=false;
+  assert(!oneios_stream_busy_for_standby(&idleSecondary));
   // SM-S948 wide: the same wire dimensions can hide different HAL shapes.
   assert(!oneios_reuse_transport(true, 4, true, 1920, 1080, 0, 1920, 1080, 30));
   assert(!oneios_reuse_transport(true, 4, true, 1920, 1080, 30, 1920, 1080, 0));
@@ -5854,6 +5980,31 @@ int main(void) {
     .display = {0,1,1,.6f,3,5}
   };
   for (uint8_t role = 1; role <= 5; ++role) s26.modes[role] = oneios_video_tuple(1920,1080,30);
+  // Simulate a Wide/Tele3 UHD group. The latter can configure an idle graph row,
+  // but cannot be promoted to an imaging primary or physically opened.
+  struct OneIOSZoomInventory profiledUhd = s26;
+  uint16_t uhd = oneios_video_tuple(3840,2160,30);
+  profiledUhd.modes[ONEIOS_ROLE_WIDE] |= uhd;
+  profiledUhd.modes[ONEIOS_ROLE_TELE5] |= uhd;
+  assert(oneios_can_configure_movie_tuple(&profiledUhd,ONEIOS_ROLE_TELE3,ONEIOS_ROLE_TELE3,uhd,uhd,true,false));
+  assert(oneios_can_configure_movie_tuple(&profiledUhd,ONEIOS_ROLE_WIDE,ONEIOS_ROLE_TELE3,uhd,0,true,false));
+  assert(oneios_can_open_movie_tuple(&profiledUhd,ONEIOS_ROLE_WIDE,uhd,0));
+  assert(!oneios_can_configure_movie_tuple(&profiledUhd,ONEIOS_ROLE_TELE3,ONEIOS_ROLE_WIDE,uhd,uhd,true,false));
+  struct OneIOSZoomInventory legacyUhd = profiledUhd; legacyUhd.hasModeTable=false;
+  assert(!oneios_can_configure_movie_tuple(&legacyUhd,ONEIOS_ROLE_TELE3,ONEIOS_ROLE_TELE3,uhd,uhd,true,false));
+  assert(!oneios_can_open_movie_tuple(&legacyUhd,ONEIOS_ROLE_TELE3,uhd,uhd));
+  assert(!oneios_can_configure_movie_tuple(&profiledUhd,ONEIOS_ROLE_TELE3,ONEIOS_ROLE_TELE3,uhd,uhd,true,true));
+  assert(!oneios_can_open_movie_tuple(&profiledUhd,ONEIOS_ROLE_TELE3,uhd,uhd));
+  assert(oneios_group_movie_route_allowed(&profiledUhd,profiledUhd.present,ONEIOS_ROLE_WIDE,uhd,0));
+  assert(!oneios_group_movie_route_allowed(&profiledUhd,profiledUhd.present,ONEIOS_ROLE_TELE3,uhd,uhd));
+  uint8_t sharedEcho = oneios_effective_group_role(ONEIOS_ROLE_TELE5,ONEIOS_ROLE_TELE3,true);
+  assert(sharedEcho==ONEIOS_ROLE_TELE5 && oneios_group_movie_route_allowed(&profiledUhd,profiledUhd.present,sharedEcho,uhd,0));
+  assert(oneios_effective_group_role(ONEIOS_ROLE_TELE5,ONEIOS_ROLE_TELE3,false)==ONEIOS_ROLE_TELE3);
+  struct StreamState uhdPrimary = {.role=ONEIOS_ROLE_WIDE,.physicalRole=ONEIOS_ROLE_WIDE,.zoomInventory=profiledUhd,
+      .zoomVideoMode=uhd,.groupWideBase=1.f/.6f};
+  assert(!oneios_group_role_locked(&uhdPrimary,1,ONEIOS_ROLE_TELE3) && uhdPrimary.role==ONEIOS_ROLE_WIDE);
+  assert(!oneios_set_client_zoom_locked(&uhdPrimary,1,.6f*uhdPrimary.groupWideBase,uhdPrimary.groupWideBase,0));
+
   struct StreamState primary = {.role = ONEIOS_ROLE_WIDE, .feedbackRole = ONEIOS_ROLE_WIDE,
       .physicalRole = ONEIOS_ROLE_WIDE, .zoomInventory = s26, .groupWideBase = 1.f/.6f,
       .zoomVideoMode = oneios_video_tuple(1920,1080,30)};
@@ -6394,6 +6545,11 @@ int main(void) {
             "oneios_start_session(stream, session)",
             "oneios_restart_due_locked(state, restart)",
             "state->formatRestartPending = false;",
+            "oneios-camera-standby-video-v1",
+            "iDroidStandbyVideoModes",
+            "oneios_stream_busy_for_standby(state)",
+            "if (guardedMovie) return 0;",
+            "oneios_group_movie_route_allowed(&owner->zoomInventory",
             "iDroidSeparateVideoTransport",
             "state->outputWrites = 0;",
             "oneios_can_emit(state->session, session, state->control, state->outputsChanged)",
@@ -6425,6 +6581,16 @@ int main(void) {
             "CMIStyleEngineProcessor",
         ] {
             assert!(patched.contains(needle), "patched provider.m missing expected symbol/hook: {needle}");
+        }
+        for needle in [
+            "state->openingSession = expectedSession",
+            "oneios-mode: physical-start-denied",
+            "oneios-mode: physical-start-invalidated",
+        ] {
+            assert!(patched.contains(needle), "provider missing start guard: {needle}");
+        }
+        if raw.contains("  CFStringRef unique;") {
+            assert!(patched.contains("state->session != requestedSession"));
         }
         assert!(!patched.contains("MSG_NOSIGNAL"), "iOS lacks MSG_NOSIGNAL; must use SO_NOSIGPIPE");
         assert!(!patched.contains("CMCapture.framework/D27/AVCaptureSession.plist"));
