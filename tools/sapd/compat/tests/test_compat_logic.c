@@ -128,6 +128,28 @@ static void test_store_auth_native(void)
     assert(!oneios_store_is_auth_native_c(NULL, NULL, NULL));
 }
 
+static void test_signin_answer_privacy(void)
+{
+    assert(oneios_store_is_signin_url_c("auth.itunes.apple.com", "/auth/v1/native"));
+    assert(oneios_store_is_signin_url_c("auth.itunes.apple.com", "/auth/v1/native/fast"));
+    assert(!oneios_store_is_signin_url_c("buy.itunes.apple.com", "/auth/v1/native"));
+
+    assert(oneios_answer_code_is_loggable_c("ICLOUD_UNSUPPORTED_DEVICE"));
+    assert(oneios_answer_code_is_loggable_c("MZFinance.BadLogin.Configurator_message"));
+    assert(oneios_answer_code_is_loggable_c("-5000"));
+    // An address, an account number, a token, a sentence and nothing at all.
+    assert(!oneios_answer_code_is_loggable_c("someone@example.com"));
+    assert(!oneios_answer_code_is_loggable_c("12345678901"));
+    assert(!oneios_answer_code_is_loggable_c("AwIAAAECAAHYugAAAABl1234567890"));
+    assert(!oneios_answer_code_is_loggable_c("Your account is locked"));
+    assert(!oneios_answer_code_is_loggable_c(""));
+    assert(!oneios_answer_code_is_loggable_c(NULL));
+
+    assert(oneios_answer_key_is_code_c("failureType"));
+    assert(!oneios_answer_key_is_code_c("passwordToken"));
+    assert(!oneios_answer_key_is_code_c(NULL));
+}
+
 static void test_fairplay_agent_guard(void)
 {
     // Kernel 0118 FairPlayIOKit bridge present -> keep AMSUserAgent native by default.
@@ -405,6 +427,7 @@ int main(void)
     test_gsa_hosts();
     test_icloud_setup_hosts();
     test_store_auth_native();
+    test_signin_answer_privacy();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();

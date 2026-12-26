@@ -18,6 +18,7 @@
 
 #import "OneiOSCompatLogic.h"
 #import "OneiOSGsaIdentity.h"
+#import "OneiOSSignInAnswer.h"
 #import "OneiOSSignInCompat.h"
 
 namespace {
@@ -72,8 +73,8 @@ id hook_url_request(id self, SEL _cmd) {
   BOOL login = is_token_exchange(url);
   NSDictionary *identity = icloud_identity();
   if (login)
-    os_log(OS_LOG_DEFAULT, "OneiOSICloudSignIn: %{public}s uses the provider's machine: %d", kRequests[N],
-           identity != nil);
+    oneios_signin_note([NSString stringWithFormat:@"iCloud token exchange: %s names the provider's machine %d, serial %d",
+                                                  kRequests[N], identity != nil, identity[@"X-Apple-I-SRL-NO"] != nil]);
   if (!identity) return request;
   NSMutableURLRequest *aligned = [request mutableCopy];
   NSDictionary *fields = oneios_identity_aligned_fields(aligned.allHTTPHeaderFields, identity, required_keys(login));
@@ -99,14 +100,20 @@ void hook_session_headers(id self, SEL _cmd, id session, NSURLSessionTask *task,
     orig(self, _cmd, session, task, response, done);
     return;
   }
+  BOOL login = is_token_exchange(task.currentRequest.URL ?: task.originalRequest.URL);
   orig(self, _cmd, session, task, response, ^(BOOL retry, NSDictionary *headers) {
     NSDictionary *identity = retry ? icloud_identity() : nil;
+    NSString *own = headers[@"X-Apple-I-SRL-NO"], *serial = identity[@"X-Apple-I-SRL-NO"];
+    if (login && retry)
+      oneios_signin_note([NSString
+          stringWithFormat:@"iCloud token exchange: iOS's own serial %d, replaced %d", own != nil,
+                           own && serial && ![own isEqual:serial]]);
     done(retry, identity ? oneios_identity_aligned_fields(headers, identity, required_keys(NO)) : headers);
   });
 }
 
 // --- -[AAResponse initWithHTTPResponse:data:mediaType:]: what Apple answered to the token exchange -----------------
-// iOS logs the answer as <private>; the reason code tells a refused machine from a refused signature.
+// iOS logs the answer as <private>; its codes tell a refused machine from a refused signature.
 
 typedef id (*response_init)(__attribute__((ns_consumed)) id, SEL, id, id, id) __attribute__((ns_returns_retained));
 IMP g_orig_response = nullptr;
@@ -114,12 +121,8 @@ BOOL g_h_response = NO;
 
 __attribute__((ns_returns_retained)) id hook_response(__attribute__((ns_consumed)) id self, SEL _cmd, id http, id data,
                                                       id mediaType) {
-  if ([http isKindOfClass:[NSHTTPURLResponse class]] && is_token_exchange([http URL])) {
-    NSString *reason = [http valueForHTTPHeaderField:@"x-apple-reason-code"];
-    NSString *nac = [http valueForHTTPHeaderField:@"X-MMe-Nas-Error"];
-    os_log(OS_LOG_DEFAULT, "OneiOSICloudSignIn: token exchange HTTP %ld reason=%{public}@ nac=%{public}@",
-           (long)[http statusCode], reason ?: @"none", nac ?: @"none");
-  }
+  if ([http isKindOfClass:[NSHTTPURLResponse class]] && is_token_exchange([http URL]))
+    oneios_signin_note_answer(@"iCloud token exchange", http, data, nil);
   return reinterpret_cast<response_init>(g_orig_response)(self, _cmd, http, data, mediaType);
 }
 

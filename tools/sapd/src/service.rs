@@ -19,6 +19,8 @@ use std::time::Duration;
 
 pub const LISTEN_ADDR: &str = "127.0.0.1:8099";
 const MAX_BODY: usize = 1 << 20;
+/// The longest `POST /note` line kept.
+const MAX_NOTE: usize = 600;
 const WARM_WAIT_TIMEOUT: Duration = Duration::from_secs(95);
 
 struct SignerState {
@@ -414,6 +416,10 @@ impl Service {
                     self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                 }
             },
+            ("POST", "/note") => {
+                log(&format!("note: {}", note_line(body)));
+                self.respond(&mut stream, 200, b"ok\n")
+            }
             ("GET", "/identity") => match crate::nac::machine_json(None) {
                 Some(json) => self.respond_bytes(&mut stream, 200, "application/json", json.as_bytes()),
                 None => self.respond(&mut stream, 404, b"not provisioned\n"),
@@ -490,6 +496,11 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
+/// A note from another process as one log line: printable ASCII only, so it cannot forge a line of its own.
+fn note_line(body: &[u8]) -> String {
+    body.iter().take(MAX_NOTE).map(|&b| if (0x20..0x7f).contains(&b) { char::from(b) } else { '?' }).collect()
+}
+
 fn find_header_end(request: &[u8]) -> Option<usize> {
     request.windows(4).position(|w| w == b"\r\n\r\n")
 }
@@ -532,6 +543,15 @@ mod tests {
         let req = b"POST /sign HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc";
         assert_eq!(find_header_end(req), Some(38));
         assert_eq!(find_header_end(b"no end here"), None);
+    }
+
+    #[test]
+    fn note_stays_one_short_line() {
+        assert_eq!(
+            note_line(b"store sign-in: HTTP 200\nsapd: signer ready"),
+            "store sign-in: HTTP 200?sapd: signer ready"
+        );
+        assert_eq!(note_line(&[b'a'; MAX_NOTE + 1]).len(), MAX_NOTE);
     }
 
     #[test]

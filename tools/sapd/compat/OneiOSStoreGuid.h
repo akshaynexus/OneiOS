@@ -13,6 +13,9 @@ extern "C" {
  * ABI-checked like the other sign-in hooks; safe to call again. */
 BOOL oneios_store_guid_activate(NSError **error);
 
+/* Whether this process has that GUID already. */
+BOOL oneios_store_guid_known(void);
+
 #ifdef __cplusplus
 }
 #endif

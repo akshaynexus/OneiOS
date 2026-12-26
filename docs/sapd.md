@@ -285,7 +285,9 @@ HTTP surface added for it (loopback only): `POST /nac/sign` (aliases `/absinthe-
 `GET /nac/healthz`, `GET /nac/readyz`, and the unified `GET /health`. `GET /identity` answers
 `{"serial":...,"store_guid":...}`: the serial of the provisioned machine the engine signs for and the provider's store
 GUID (404 before provisioning), so that the sign-in shims describe the same machine (docs/userland.md 4e). The engine is
-rebuilt before a signature when the provider has provisioned another machine since.
+rebuilt before a signature when the provider has provisioned another machine since. `POST /note` writes the body to
+sapd's log as one `note: ...` line (printable ASCII, 600 characters at most); the sign-in shims record Apple's answers
+with it.
 
 **Engine flavors.** Two flavors of the Apple FairPlay/SAP engine are supported, selected by what is staged
 in the `fp-engines` directory:
@@ -560,13 +562,13 @@ the remaining hooks of the same activator from being installed, and the activato
     dataTaskWithRequest:...]` methods, but on 27.3 those only wrap `createDataTaskWithRequest:signpostID:activity:
     dataTaskCreationCompletionHandler:requestCompletionHandler:`, and the sign-in's request promise calls that one
     directly. It is hooked now, so the store user agent also reaches the purchase requests made with a promise. Proof
-    line, from `accountsd`: `OneiOSAppleID: store sign-in goes out as the Mac store client`. Host-tested only, not
-    phone-booted. `ONEIOS_STORE_UA` still overrides the user agent.
+    line, from `accountsd` and in sapd's log: `store sign-in: sent as the Mac store client (local user 1, store GUID 1)`;
+    Apple's answer follows as `store sign-in: HTTP ...` (docs/userland.md 4e). Built, not phone-booted.
+    `ONEIOS_STORE_UA` still overrides the user agent.
   - In the same processes `+[AMSDevice deviceGUID]` and `uniqueDeviceId` answer the provider's store GUID, 12 hex digits
     as on a Mac, instead of this phone's identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's
     body names it, and the purchases after it have to name the same one. Without a provisioned machine iOS's own answer
-    stays. Proof line: `OneiOSStoreGuid: the store GUID is the provisioned machine's`. Host-tested only, not
-    phone-booted.
+    stays. Proof line: `OneiOSStoreGuid: the store GUID is the provisioned machine's`. Built, not phone-booted.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
     so real `fairplayd.H2` flows are untouched (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0`).

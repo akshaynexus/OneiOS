@@ -26,6 +26,7 @@
 #if !ONEIOS_APPLEID_TEST
 #import "OneiOSGsaIdentity.h"
 #import "OneiOSICloudSignIn.h"
+#import "OneiOSSignInAnswer.h"
 #import "OneiOSSignInCompat.h"
 #import "OneiOSStoreGuid.h"
 #endif
@@ -1545,8 +1546,9 @@ static id oneios_maybe_rewrite_store_request(id request)
         NSString *localUser = oneios_gsa_identity_headers()[@"X-Apple-I-MD-LU"];
         if (localUser)
             [rewritten setValue:localUser forHTTPHeaderField:@"X-Apple-I-MD-LU"];
-        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: store sign-in goes out as the Mac store client (local user %d)",
-               localUser != nil);
+        oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent as the Mac store client (local user %d, "
+                                                      @"store GUID %d)",
+                                                      localUser != nil, oneios_store_guid_known()]);
     }
     if (oneios_store_download_enabled() && body &&
         ([path containsString:@"buyProduct"] || [path containsString:@"volumeStoreDownloadProduct"])) {
@@ -1606,8 +1608,9 @@ static void oneios_ams_create_data_task(id self, SEL selector, id request, unsig
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id, unsigned long long, id, id, id)>(
         oneios_original_ams_create_data_task);
-    original(self, selector, oneios_maybe_rewrite_store_request(request), signpostID, activity, creationHandler,
-             completionHandler);
+    id rewritten = oneios_maybe_rewrite_store_request(request);
+    original(self, selector, rewritten, signpostID, activity, creationHandler,
+             oneios_store_signin_observed(rewritten, completionHandler));
 }
 
 /* --- Storefront suffix normalization (,32 -> ,29) --- */
@@ -3095,6 +3098,16 @@ NSDictionary<NSString *, NSString *> *oneios_signin_machine(void)
         return nil;
     id machine = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
     return [machine isKindOfClass:[NSDictionary class]] ? machine : nil;
+}
+
+void oneios_signin_note(NSString *line)
+{
+    os_log(OS_LOG_DEFAULT, "OneiOSSignIn: %{public}@", line);
+    NSData *body = [line dataUsingEncoding:NSUTF8StringEncoding];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        (void)oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/note", @"POST",
+                                           @{@"Content-Type": @"text/plain"}, body, 250, 2000, 256u, NULL, NULL);
+    });
 }
 
 id oneios_signin_build_baa(NSDictionary *hdrs)

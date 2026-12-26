@@ -96,6 +96,48 @@ static inline int oneios_store_is_auth_native_c(const char *method, const char *
            !strcmp(path, "/auth/v1/native");
 }
 
+/* The same request before or after it was rewritten for the Mac store client. */
+static inline int oneios_store_is_signin_url_c(const char *host, const char *path)
+{
+    return host && path && !strcasecmp(host, "auth.itunes.apple.com") &&
+           (!strcmp(path, "/auth/v1/native") || !strcmp(path, "/auth/v1/native/fast"));
+}
+
+/*
+ * What may be written down of Apple's answer to a sign-in. The body can hold the account's name, address, number and
+ * tokens, so only names and error codes pass: 1 to 64 of A-Z a-z 0-9 _ . - with at most six digits in all, which an
+ * address, an account number, a token or a sentence does not fit.
+ */
+static inline int oneios_answer_code_is_loggable_c(const char *text)
+{
+    size_t length = 0, digits = 0;
+    if (!text)
+        return 0;
+    for (; text[length]; ++length) {
+        const char c = text[length];
+        const int digit = c >= '0' && c <= '9';
+        if (!digit && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '_' && c != '.' && c != '-')
+            return 0;
+        digits += digit ? 1 : 0;
+        if (length >= 64 || digits > 6)
+            return 0;
+    }
+    return length > 0;
+}
+
+/* The keys whose value is an error code. Every other key is logged by name only. */
+static inline int oneios_answer_key_is_code_c(const char *key)
+{
+    static const char *const kKeys[] = {"status",     "statusCode", "status-code", "error",       "errorCode",
+                                        "error-code", "error_code", "code",        "ec",          "reason",
+                                        "failureType", "localizedError"};
+    for (size_t i = 0; key && i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
+        if (!strcmp(key, kKeys[i]))
+            return 1;
+    }
+    return 0;
+}
+
 /*
  * Processes that get the iOS-27 clean sign-in / sign-out compatibility hooks (the BAA attestation
  * exemption, the cdpd repair-loop guard, the IDSSignInController 180 s APNs stall kill, the Find-My

@@ -39,6 +39,9 @@ NSData *oneios_signin_nac_signature(NSData *body);
 /* The provisioned machine as sapd's NAC engine signs it (GET /identity): "serial", and "store_guid" when there is
  * one. nil before provisioning or without sapd. Bounded to 250 ms, so it may run on the main thread. */
 NSDictionary<NSString *, NSString *> *oneios_signin_machine(void);
+/* Write one line about a sign-in to iOS's log and, without waiting, to sapd's log (POST /note), which is still there
+ * after the session. Never pass account data. */
+void oneios_signin_note(NSString *line);
 /* Build an AKBAAAttestationData (with setClientOrHostExcludesBAA:YES) from Anisette headers, or nil. */
 id oneios_signin_build_baa(NSDictionary *hdrs);
 

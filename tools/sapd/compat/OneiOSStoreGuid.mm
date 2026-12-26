@@ -51,6 +51,8 @@ const IMP kGetterHooks[kGetterCount] = {reinterpret_cast<IMP>(hook_getter<0>), r
 
 }  // namespace
 
+BOOL oneios_store_guid_known(void) { return store_guid() != nil; }
+
 BOOL oneios_store_guid_activate(NSError **error) {
   static const char *const kNoArgs[] = {"@", ":"};
   Class device = objc_getClass("AMSDevice");
