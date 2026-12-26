@@ -138,6 +138,11 @@ const fn oid(v: &[c_int]) -> [c_int; 4] {
     o
 }
 
+fn has_cap(vector: libc::c_ulong, bit: u64) -> i64 {
+    // Test hosts have different auxiliary vector bit assignments.
+    i64::from(cfg!(target_arch = "aarch64") && unsafe { libc::getauxval(vector) } as u64 & bit != 0)
+}
+
 static kEntries: &[Entry] = &[
     e!("kern.ostype", [1, 1], || str(c"Darwin")),
     e!("kern.osrelease", [1, 2], || str(c"27.2.0")),
@@ -270,6 +275,41 @@ static kEntries: &[Entry] = &[
     e!("hw.perflevel0.logicalcpu", [0], || i32(ncpu() as i64)),
     e!("hw.perflevel0.physicalcpu_max", [0], || i32(ncpu() as i64)),
     e!("hw.perflevel0.logicalcpu_max", [0], || i32(ncpu() as i64)),
+    e!("hw.optional.AdvSIMD", [0], || i32(1)),
+    e!("hw.optional.AdvSIMD_HPFPCvt", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDHP))),
+    e!("hw.optional.armv8_1_atomics", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ATOMICS))),
+    e!("hw.optional.armv8_2_fhm", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDFHM))),
+    e!("hw.optional.armv8_2_sha3", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA3))),
+    e!("hw.optional.armv8_2_sha512", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA512))),
+    e!("hw.optional.armv8_3_compnum", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_FCMA))),
+    e!("hw.optional.arm.FEAT_FP", [0], || i32(1)),
+    e!("hw.optional.arm.FEAT_AdvSIMD", [0], || i32(1)),
+    e!("hw.optional.arm.FEAT_AES", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_AES))),
+    e!("hw.optional.arm.FEAT_PMULL", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_PMULL))),
+    e!("hw.optional.arm.FEAT_SHA1", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA1))),
+    e!("hw.optional.arm.FEAT_SHA256", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA2))),
+    e!("hw.optional.arm.FEAT_CRC32", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_CRC32))),
+    e!("hw.optional.arm.FEAT_RDM", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDRDM))),
+    e!("hw.optional.arm.FEAT_LSE2", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_USCAT))),
+    e!("hw.optional.arm.FEAT_FP16", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_FPHP))),
+    e!("hw.optional.arm.FEAT_FHM", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDFHM))),
+    e!("hw.optional.arm.FEAT_DotProd", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDDP))),
+    e!("hw.optional.arm.FEAT_FCMA", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_FCMA))),
+    e!("hw.optional.arm.FEAT_JSCVT", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_JSCVT))),
+    e!("hw.optional.arm.FEAT_LRCPC", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_LRCPC))),
+    e!("hw.optional.arm.FEAT_LRCPC2", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ILRCPC))),
+    e!("hw.optional.arm.FEAT_SHA3", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA3))),
+    e!("hw.optional.arm.FEAT_SHA512", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA512))),
+    e!("hw.optional.arm.FEAT_FlagM", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_FLAGM))),
+    e!("hw.optional.arm.FEAT_FlagM2", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_FLAGM2))),
+    e!("hw.optional.arm.FEAT_FRINTTS", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_FRINT))),
+    e!("hw.optional.arm.FEAT_I8MM", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_I8MM))),
+    e!("hw.optional.arm.FEAT_BF16", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_BF16))),
+    e!("hw.optional.arm.FEAT_DIT", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_DIT))),
+    e!("hw.optional.arm.FEAT_DPB", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_DCPOP))),
+    e!("hw.optional.arm.FEAT_DPB2", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_DCPODP))),
+    e!("hw.optional.arm.FEAT_SB", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SB))),
+    e!("hw.optional.arm.FEAT_BTI", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_BTI))),
     e!("hw.optional.arm64", [0], || i32(1)),
     e!("hw.optional.neon", [0], || i32(1)),
     e!("hw.optional.floatingpoint", [0], || i32(1)),
@@ -830,6 +870,18 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
 mod tests {
     use super::*;
 
+    #[test]
+    fn optional_cpu_features_match_the_host_masks() {
+        let read = |key: &[u8]| match (kEntries[by_name(key).unwrap()].get)() {
+            Value::I32(v) => v,
+            _ => panic!("expected a feature flag"),
+        };
+        assert_eq!(read(b"hw.optional.AdvSIMD"), 1);
+        assert_eq!(read(b"hw.optional.arm.FEAT_FP"), 1);
+        assert_eq!(read(b"hw.optional.arm.FEAT_RDM"), has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDRDM));
+        assert_eq!(read(b"hw.optional.arm.FEAT_FHM"), read(b"hw.optional.armv8_2_fhm"));
+        assert_eq!(read(b"hw.optional.arm.FEAT_BTI"), has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_BTI));
+    }
     #[test]
     fn kern_clockrate_matches_darwin_clockinfo() {
         let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
