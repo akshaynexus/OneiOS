@@ -2,7 +2,7 @@
 
 //! kernel/main.cpp. ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //!
-//!   ikernel --root DIR [--casefold-volume PATH] [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--p-cores PROGRAMS] [--e-cores PROGRAMS] /guest/path [args...]
+//!   ikernel --root DIR [--casefold-volume PATH] [--direct-lookup] [--log trap,missing,load,vm,path,mach,launch] [-e KEY=VALUE]... [--p-cores PROGRAMS] [--e-cores PROGRAMS] /guest/path [args...]
 //!   ikernel --root DIR --check-root
 //!
 //! Rust port of iDroid's kernel/ (tiann/iDroid 2340844). See PORTING.md. One module per kernel/ file.
@@ -228,7 +228,7 @@ mod main_cpp {
     }
 
     fn usage() -> ! {
-        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
+        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path,mach,launch] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
 [--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] \
 [--gpu SOCKET | --gpu-record FILE | --gpu-engine reims|nativemetal] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
 [--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] \
@@ -245,7 +245,7 @@ mod main_cpp {
 
     fn parse_log(s: &CStr) -> u32 {
         let mut m = 0u32;
-        let kNames: [(&[u8], Log); 8] = [
+        let kNames: [(&[u8], Log); 10] = [
             (b"trap", Log::kTrap),
             (b"missing", Log::kMissing),
             (b"load", Log::kLoad),
@@ -254,6 +254,8 @@ mod main_cpp {
             (b"enter", Log::kEnter),
             (b"caller", Log::kCaller),
             (b"frames", Log::kFrames),
+            (b"mach", Log::kMach),
+            (b"launch", Log::kLaunch),
         ];
         // snprintf(buf, sizeof buf, "%s", s) into char buf[256], then strtok(buf, ","): empty tokens are skipped.
         let s = s.to_bytes();
@@ -266,6 +268,14 @@ mod main_cpp {
             }
         }
         m
+    }
+
+    #[test]
+    fn log_categories_enable_mach_and_launch_independently() {
+        assert_eq!(parse_log(c""), 0);
+        assert_eq!(parse_log(c"mach"), Log::kMach.0);
+        assert_eq!(parse_log(c"launch"), Log::kLaunch.0);
+        assert_eq!(parse_log(c"trap,mach,launch"), Log::kTrap.0 | Log::kMach.0 | Log::kLaunch.0);
     }
 
     /// Until the guest's handlers are in place: a system call the host's own seccomp filter rejects (an Android app's

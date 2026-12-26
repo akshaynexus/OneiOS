@@ -1945,6 +1945,7 @@ pub fn exec_replace(path_in: &CStr, argv_in: *const *const c_char) -> ! {
 }
 
 fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *const c_char, replacing: bool) -> ! {
+    ilog!(kLaunch, "ikernel: enter_image pid %d %s", crate::proc::self_pid(), path_in.to_bytes().as_ptr());
     // Copy everything that may live in the old image first.
     let mut path_buf = [0u8; 1024];
     copy_cstr(&mut path_buf, path_in.to_bytes());
@@ -3206,6 +3207,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             unsafe { ptr::write_unaligned(a[0] as *mut i32, pid) };
         }
         ilog!(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
+        ilog!(kLaunch, "ikernel: posix_spawn %s -> pid %d", gpath, pid);
         return finish(Sys::ok(0));
     }
 
