@@ -316,8 +316,17 @@ if [ -r /proc/self/cmdline ]; then
   "$TOOL" ioslog health --stage "$W/stage2" > /dev/null 2> "$W/health.err"
   [ ! -s "$W/health.err" ] && ok "ioslog health: a pid file of a process that is gone is no session" || bad "ioslog health: a stale pid file" "$(head -n 2 "$W/health.err")"
 else echo "(no /proc here: ioslog health's session line is not checked)"; fi
-if grep -Eqi 'find |ls -R|du |/sys/power|reboot' "$W/adb.log" "$W/root.log"; then bad "a tree walk, /sys/power or a restart was sent to the phone" "$(grep -Ehi 'find |ls -R|du |/sys/power|reboot' "$W/adb.log" "$W/root.log" | head -n 2)"
-else ok "nothing sent to the phone walks a tree, writes /sys/power or restarts ($(wc -l < "$W/adb.log") adb calls, their root scripts too)"; fi
+# Inspect the two ikernel status scripts separately. Their only walks are the exact cache measurements
+# below, whose expanded paths and symlink handling are checked by ikernel.sh. Keep every other verb strict.
+unsafe='find |ls -R|du |/sys/power|reboot'
+cache_walks=$(cat <<'SH'
+        kib=$(du -sk "$dir" 2>/dev/null | awk 'NR==1 {print $1}')
+    kib=$(du -sk "$cache" 2>/dev/null | awk 'NR==1 {print $1}')
+SH
+)
+if grep -Eqi "$unsafe" "$W/adb.log" "$W/root.log"; then bad "a tree walk, /sys/power or a restart was sent to the phone" "$(grep -Ehi "$unsafe" "$W/adb.log" "$W/root.log" | head -n 2)"
+elif [ "$(grep -Ei "$unsafe" "$W/ik-status.log")" != "$(printf '%s\n' "$cache_walks" "$cache_walks")" ]; then bad "unexpected tree walk, /sys/power or restart in ikernel status" "$(grep -Ei "$unsafe" "$W/ik-status.log")"
+else ok "only ikernel status measures its GPU caches, no other tree walks, /sys/power or restarts ($(wc -l < "$W/adb.log") adb calls, their root scripts too)"; fi
 "$TOOL" phone sparse-write "$W/sw.img" < "$S/data/data.img" > "$W/sw.out" 2>&1 && cmp -s "$W/sw.img" "$S/data/data.img" && [ $(($(stat -c %b "$W/sw.img") * 512)) -lt $((2 << 20)) ] \
   && ok "sparse-write: the same bytes, sparse" || bad "sparse-write" "$(cat "$W/sw.out")"
 gzip -1 -c "$S/data/data.img" | "$TOOL" phone sparse-write "$W/swz.img" --gunzip --expect-size 50331648 > "$W/sw.out" 2>&1 && cmp -s "$W/swz.img" "$S/data/data.img" \

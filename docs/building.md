@@ -688,6 +688,9 @@ For a **standalone, headless** run beside One UI, use `phone ikernel stage` and 
 These use `/data/local/tmp/oneios/ikernel/root` and the `oneios_ikernel` cgroup. The standalone default
 IPSW targets iPhone14,7. For an installed iPhone18,2 takeover root, use [section 6](#6-on-the-phone).
 Every `phone ikernel` command requires an explicit adb serial even with a single device attached.
+The standalone `run` and `boot` helpers resolve the staged executable and optional GPU host before entering
+the child shell. They pass the argument list unchanged and join the cgroup before launch. Both the busy
+check and `phone ikernel stop` read membership from `cgroup.procs`, even when its reported size is zero.
 
 For a separate **macOS 27.2.1 (`MacBookAir10,1`, `26B131`)** root alongside iOS 27 (without touching
 `/data/local/tmp/oneios/ikernel-root` or `image/`), build the macOS guest bundles on a macOS host and

@@ -1020,11 +1020,11 @@ pub fn stop_lines() -> String {
     s += "if [ -d \"$CG\" ]; then\n";
     s += "  n=$(grep -c . \"$CG/cgroup.procs\" 2>/dev/null || true); [ -n \"$n\" ] || n=0\n";
     s += "  [ ! -e \"$CG/cgroup.kill\" ] || echo 1 > \"$CG/cgroup.kill\" 2>/dev/null || true\n";
-    s += "  t=0; while [ -s \"$CG/cgroup.procs\" ] && [ $t -lt 50 ]; do\n";
+    s += "  t=0; while grep -q . \"$CG/cgroup.procs\" 2>/dev/null && [ $t -lt 50 ]; do\n";
     s += "    for p in $(cat \"$CG/cgroup.procs\" 2>/dev/null); do kill -9 \"$p\" 2>/dev/null || true; done\n";
     s += "    sleep 0.1; t=$((t + 1))\n";
     s += "  done\n";
-    s += "  [ -s \"$CG/cgroup.procs\" ] && echo \"@@LEFT $(cat \"$CG/cgroup.procs\" | tr '\\n' ' ')\"\n";
+    s += "  grep -q . \"$CG/cgroup.procs\" 2>/dev/null && echo \"@@LEFT $(cat \"$CG/cgroup.procs\" | tr '\\n' ' ')\"\n";
     s += "  rmdir \"$CG\" 2>/dev/null || true\n";
     s += "fi\n";
     s += "echo \"@@ENDED $n\"\n";
@@ -1041,15 +1041,18 @@ fn cgroup_lines() -> String {
 
 /// The command that starts PROGRAM inside the cgroup at OOM score 0: `sh -c` puts itself in, then execs it.
 fn in_cgroup(command: &str) -> String {
+    // Expand the checked paths and quoted arguments in the calling shell. IK and G are
+    // local variables there. sh -c takes a label for $0, then the exact argv for exec.
     format!(
-        "sh -c 'echo $$ > {CGROUP}/cgroup.procs || exit 125; echo 0 > /proc/self/oom_score_adj 2>/dev/null; exec {command}'"
+        "sh -c 'echo $$ > {CGROUP}/cgroup.procs || exit 125; echo 0 > /proc/self/oom_score_adj 2>/dev/null; exec \"$@\"' oneios-cgroup {command}"
     )
 }
 
 /// The lines that refuse when the cgroup has processes (a boot or a run is going).
 fn busy_check() -> String {
+    // cgroupfs can report st_size 0 even with live processes in the group.
     format!(
-        "if [ -s {CGROUP}/cgroup.procs ]; then echo \"@@REFUSED ikernel is running ($(grep -c . {CGROUP}/cgroup.procs) processes): phone ikernel stop first\"; exit 3; fi\n"
+        "if grep -q . {CGROUP}/cgroup.procs 2>/dev/null; then echo \"@@REFUSED ikernel is running ($(grep -c . {CGROUP}/cgroup.procs) processes): phone ikernel stop first\"; exit 3; fi\n"
     )
 }
 
@@ -1167,7 +1170,7 @@ pub fn boot_script(opts: &RunOpts, gpu: bool, extra: &[String]) -> Result<String
         s += "[ -x \"$G/bin/gpu-host\" ] || { echo '@@REFUSED no gpu/bin/gpu-host: stage a build with the GPU host (build ikernel gpu)'; exit 3; }\n";
         s += "mkdir -p \"$G/tmp\"; rm -f \"$G/host.log\"\n";
         let host = in_cgroup(&format!(
-            "{BB} setsid env HOME=$G TMPDIR=$G/tmp $G/bin/gpu-host -v {GPU_SOCKET}",
+            "{BB} setsid env HOME=\"$G\" TMPDIR=\"$G/tmp\" \"$G/bin/gpu-host\" -v {GPU_SOCKET}",
             BB = crate::adb::BUSYBOX
         ));
         s += &format!("(cd \"$G\" && {host} > \"$G/host.log\" 2>&1 < /dev/null &)\n");
@@ -4541,6 +4544,25 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_launch_preserves_local_paths_and_arguments() {
+        let launch = in_cgroup("\"$IK\" '%s\\n' \"$G/gpu host\" 'two words'");
+        // Exercise both shells using an ordinary stdout sink, without touching a cgroup.
+        let launch = launch
+            .replace(&format!("{CGROUP}/cgroup.procs"), "/dev/null")
+            .replace("/proc/self/oom_score_adj", "/dev/null");
+        let result = std::process::Command::new("sh")
+            .env_remove("IK")
+            .env_remove("G")
+            .args(["-c", &format!("IK=printf; G='a directory'; {launch}")])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(result.stdout, b"a directory/gpu host\ntwo words\n");
+        assert!(busy_check().contains("grep -q ."));
+        assert_eq!(stop_lines().matches("grep -q .").count(), 2);
+    }
+
+    #[test]
     fn run_script_quotes_and_cleans_up() {
         let opts = RunOpts { reference: true, log: Some("trap,missing".into()) };
         let s = run_script(&opts, &["/usr/local/bin/hello".into(), "a=1".into()], 30, "run-ref.log").unwrap();
@@ -4569,7 +4591,7 @@ mod tests {
         }
         let g = boot_script(&RunOpts { reference: true, log: None }, true, &[]).unwrap();
         assert!(g.contains("--gpu @oneios-ikernel-gpu --gpu-not cameracaptured"));
-        assert!(g.contains("gpu-host -v @oneios-ikernel-gpu"));
+        assert!(g.contains("\"$G/bin/gpu-host\" -v @oneios-ikernel-gpu"));
         assert!(boot_script(&RunOpts::default(), false, &["a;b".into()]).is_err());
     }
 

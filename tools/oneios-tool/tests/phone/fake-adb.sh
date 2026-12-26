@@ -11,7 +11,7 @@
 #                      new file begun with the same first line, which the session goes on writing): a new file
 #   FAKE_CUT=FILE      a `tail -f` or `tail -F` that is running is cut off when FILE appears (the fake removes it):
 #                      adb dropping at the moment a test chooses
-#   FAKE_PUSH_CORRUPT=1  a pushed file arrives with one byte more (a copy that is not the file sent)
+#   FAKE_PUSH_CORRUPT=1  a pushed file (also inside a pushed directory) arrives with one byte more
 #   FAKE_ADB_LOG=FILE  every call is appended to FILE
 #   FAKE_ROOT_LOG=FILE every script for root's shell (`su -c 'sh -s'`, on stdin) is appended to FILE, as the tool
 #                      sent it
@@ -86,8 +86,14 @@ shell|exec-out)
   exec bash -c "$cmd" ;;
 push)
   dst=$(printf '%s' "$3" | rewrite)
+  copy=$dst
+  [ ! -d "$dst" ] || copy=$dst/$(basename "$2")
   mkdir -p "$(dirname "$dst")" && cp -r "$2" "$dst" || exit 1
-  [ -z "${FAKE_PUSH_CORRUPT:-}" ] || [ ! -f "$dst" ] || printf 'x' >> "$dst"
+  if [ -n "${FAKE_PUSH_CORRUPT:-}" ]; then
+    # ikernel stage pushes each top-level directory into an existing folder.
+    [ ! -d "$copy" ] || copy=$(find "$copy" -type f -print | head -n 1)
+    [ ! -f "$copy" ] || printf 'x' >> "$copy" || exit 1
+  fi
   echo "$2: 1 file pushed" ;;
 install)
   shift

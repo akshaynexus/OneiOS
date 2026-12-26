@@ -2892,6 +2892,9 @@ For `phone ikernel`, set `ANDROID_SERIAL` or use `phone --serial SERIAL ikernel 
 device connected. These commands target an installed takeover root. Stop iOS and standalone
 guest processes first. The standalone `ikernel stage`, `prepare-root` and headless `boot`
 commands use a separate root. See the [full procedure](../../docs/building.md#6-on-the-phone).
+The headless `run` and `boot` commands pass the staged program and arguments directly across the cgroup
+launcher. The startup check and `stop` read the PIDs in `cgroup.procs`. A zero file size alone does not
+mean the group is idle.
 
 With the V54 guest stopped, `oneios-tool phone ikernel island` reads the
 installed Ultra Island library SHA-256 and the saved mode, top offset, scale
