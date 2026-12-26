@@ -469,9 +469,10 @@ BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
  * wait uses pthread_cond_timedwait (never a dispatch semaphore on the main thread).
  */
 static NSString *const oneios_store_error_domain = @"org.oneios.compat.appleid.store";
-/* The Mac store client that sapd's signature is made for (dt:1); the value is tiann/iauth's. */
+/* Apple Configurator, as in ipatool. The sign-in and everything that uses its session name the same client: with a
+ * sign-in as Configurator and a purchase as the Mac App Store, Apple answered MissingPasswordToken. */
 static NSString *const oneios_store_default_user_agent =
-    @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
+    @"Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6";
 
 static NSURL *oneios_sapd_url(void)
 {
@@ -1465,6 +1466,23 @@ static void oneios_ssv_sign_data_completion(id self, SEL selector, id data,
     });
 }
 
+/* An app's purchase goes to the address Configurator uses (ipatool), and what it carries is written down: only
+ * whether each part is there, never its value. */
+static void oneios_store_prepare_purchase(NSMutableURLRequest *request, NSDictionary *body)
+{
+    NSString *address = request.URL.absoluteString;
+    if (body && !body[@"offerName"] && [address containsString:@"/MZBuy.woa/wa/buyProduct"])
+        request.URL = [NSURL URLWithString:[address stringByReplacingOccurrencesOfString:@"/MZBuy.woa/"
+                                                                              withString:@"/MZFinance.woa/"]];
+    oneios_signin_note([NSString
+        stringWithFormat:@"store purchase: sent to %@ (token %d, account %d, cookies %d, store machine %d, GUID %d)",
+                         request.URL.path, [request valueForHTTPHeaderField:@"X-Token"].length > 0,
+                         [request valueForHTTPHeaderField:@"X-Dsid"].length > 0,
+                         [request valueForHTTPHeaderField:@"Cookie"].length > 0,
+                         [request valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
+                         [[body[@"guid"] description] length] > 0]);
+}
+
 /* --- One consistent store User-Agent, with the opt-in STDRDL download rewrite --- */
 static id oneios_maybe_rewrite_store_request(id request)
 {
@@ -1479,6 +1497,7 @@ static id oneios_maybe_rewrite_store_request(id request)
     BOOL wantsUserAgent = isBuy ||
                           [host isEqualToString:@"pd.itunes.apple.com"] ||
                           [host isEqualToString:@"entitlements.itunes.apple.com"] ||
+                          [host isEqualToString:@"ts.itunes.apple.com"] ||
                           ([host isEqualToString:@"auth.itunes.apple.com"] && [path hasPrefix:@"/auth/v1/native"]);
     if (!wantsUserAgent || oneios_store_is_account_wizard_c(path.UTF8String))
         return request;
@@ -1542,19 +1561,14 @@ static id oneios_maybe_rewrite_store_request(id request)
                                        ? static_cast<NSMutableURLRequest *>(request)
                                        : [originalRequest mutableCopy];
     [rewritten setValue:userAgent forHTTPHeaderField:@"User-Agent"];
-    if (oneios_store_is_signin_url_c(host.UTF8String, path.UTF8String)) {
-        /* Apple Configurator at iOS's own address, the Mac App Store at .../fast (OneiOSStoreSignIn.mm). */
-        const BOOL configurator =
-            oneios_store_is_auth_native_c(originalRequest.HTTPMethod.UTF8String, host.UTF8String, path.UTF8String);
-        NSString *localUser = configurator ? nil : oneios_gsa_identity_headers()[@"X-Apple-I-MD-LU"];
-        if (configurator && !getenv("ONEIOS_STORE_UA"))
-            [rewritten setValue:oneios_store_signin_user_agent forHTTPHeaderField:@"User-Agent"];
-        [rewritten setValue:localUser forHTTPHeaderField:@"X-Apple-I-MD-LU"];
-        oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent as %@ (store machine %d, store GUID %d)",
-                                                      configurator ? @"Configurator" : @"the Mac App Store",
+    if (oneios_store_is_auth_native_c(originalRequest.HTTPMethod.UTF8String, host.UTF8String, path.UTF8String)) {
+        [rewritten setValue:nil forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+        oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent as Configurator (store machine %d, store GUID %d)",
                                                       [rewritten valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
                                                       oneios_store_guid_known()]);
     }
+    if ([path containsString:@"buyProduct"])
+        oneios_store_prepare_purchase(rewritten, body);
     if (oneios_store_download_enabled() && body &&
         ([path containsString:@"buyProduct"] || [path containsString:@"volumeStoreDownloadProduct"])) {
         objc_setAssociatedObject(rewritten, &oneios_store_context_key,
@@ -1618,7 +1632,7 @@ static void oneios_ams_create_data_task(id self, SEL selector, id request, unsig
              oneios_store_signin_completion(self, rewritten, completionHandler));
 }
 
-/* --- Storefront suffix normalization (,13 and ,32 -> ,29) --- */
+/* --- Storefront suffix normalization (,13, ,32 and ,34 -> ,29) --- */
 static void oneios_ac_set_storefront(id self, SEL selector, id storefront)
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id)>(oneios_original_ac_set_storefront);
@@ -1679,7 +1693,7 @@ static long long oneios_reverse_push_type(id self, SEL selector)
 {
     (void)self;
     (void)selector;
-    return 0;
+    return 1;
 }
 
 /* --- Store download path (AMSURLProtocolHandler), gated behind ONEIOS_STORE_DOWNLOAD=1 --- */
@@ -1692,7 +1706,7 @@ static int oneios_store_status_is_zero(NSDictionary *dictionary)
         return [static_cast<NSNumber *>(status) integerValue] == 0;
     if ([status isKindOfClass:NSString.class])
         return [static_cast<NSString *>(status) isEqualToString:@"0"];
-    return 1;
+    return 0;
 }
 
 static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id taskObject,
@@ -1723,12 +1737,13 @@ static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id
     NSDictionary *dictionary = static_cast<NSDictionary *>(decoded);
 
     NSURLRequest *currentRequest = task.currentRequest ?: task.originalRequest;
-    os_log(OS_LOG_DEFAULT,
-           "OneiOSAppleID: decode path=%{public}@ status=%{public}@ failureType=%{public}@ songs=%lu", path ?: @"?",
-           dictionary[@"status"] ?: @"nil", dictionary[@"failureType"] ?: @"nil",
-           static_cast<unsigned long>([dictionary[@"songList"] isKindOfClass:NSArray.class]
-                                          ? static_cast<NSArray *>(dictionary[@"songList"]).count
-                                          : 0));
+    oneios_signin_note([NSString
+        stringWithFormat:@"%@: answer status=%@ failureType=%@ dialog=%d songs=%lu", path.lastPathComponent,
+                         dictionary[@"status"] ?: @"none", dictionary[@"failureType"] ?: @"none",
+                         dictionary[@"dialog"] != nil,
+                         static_cast<unsigned long>([dictionary[@"songList"] isKindOfClass:NSArray.class]
+                                                        ? static_cast<NSArray *>(dictionary[@"songList"]).count
+                                                        : 0)]);
 
     NSDictionary *context = objc_getAssociatedObject(task, &oneios_store_context_key);
     if (!context && currentRequest) {
@@ -3334,7 +3349,7 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_store_signin_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-signin): %{public}@", error);
-            /* 3. Storefront normalization (,13 and ,32 -> ,29): kills the storefront ping-pong
+            /* 3. Storefront normalization (,13, ,32 and ,34 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;
             if (!oneios_appleid_activate_storefront(objc_getClass("ACAccount"), objc_getClass("NSHTTPURLResponse"),

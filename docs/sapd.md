@@ -554,48 +554,35 @@ the remaining hooks of the same activator from being installed, and the activato
   - In `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore`: hooks `ISAMSBagShim` (`arrayForKey:` and
     `_bagValueForKey:valueType:`) to return a frozen `AMSBagValue` with the 11 `absinthe-requests` rules from
     `tools/sapd/compat/AbsintheBag.h` whenever the key is missing or an `AMSFailingBagValue`.
-  - In those and `accountsd`: the App Store sign-in goes out as the Mac store client that sapd's signature is made for
-    (`dt:1`): `POST auth.itunes.apple.com/auth/v1/native` becomes `/auth/v1/native/fast/` with a `MacAppStore` user agent
-    and the provider's `X-Apple-I-MD-LU`, as in `tiann/iauth`, which gets a verified account that way. On the plain path
-    Apple answered HTTP 200 without an account and the App Store went back to the choice of sign-in method (SM-S928B,
-    iOS 27.3 `24C69`, 2026-12-26). The user agent was meant to be replaced before, on three `-[AMSURLSession
-    dataTaskWithRequest:...]` methods, but on 27.3 those only wrap `createDataTaskWithRequest:signpostID:activity:
-    dataTaskCreationCompletionHandler:requestCompletionHandler:`, and the sign-in's request promise calls that one
-    directly. It is hooked now, so the store user agent also reaches the purchase requests made with a promise. Proof
-    line, from `accountsd` and in sapd's log: `store sign-in: sent as the Mac store client (local user 1, store GUID 1)`;
-    Apple's answer follows as `store sign-in: HTTP ...` (docs/userland.md 4e). Built, not phone-booted.
-    `ONEIOS_STORE_UA` still overrides the user agent.
-    On the next boot (same phone and day, without the last slash) Apple refused the request: `AMSErrorDomain/301`, which
-    AppleMediaServices gives for any status outside 200-299; which one was not recorded. The address now ends in a slash
-    (`OneiOSStoreSignIn.mm`), as `blacktop/ipsw` and `ipatool` forks send it. A refusal that does not look at the
-    account (403, 404, 429, 5xx) got one more request with the other spelling. The answer's line now has the
-    status. The next boot's answer was HTTP 200, so the request is accepted this way (same phone and day).
-  - The three sign-ins of the next two boots did not reach the store: an empty HTTP 301 over HTTP/3, then an empty 204
-    twice over HTTP/2. AppleMediaServices logs `Environment: (null)` for them, and the store's own name for an answer
-    from the store. `ipatool`'s users report the same empty 204 and 301 changing from try to try (its issues 513, 520 and
-    530), and it sends the request again. A 204 is not an error to AppleMediaServices, so the sign-in just went back to
-    the choice of method. Now such an answer (204, a redirect, 403, 404, 5xx) is followed by up to two more requests,
-    each after 30 s, or 50 s for a 429 (`oneios_store_signin_repeat_delay_c`); any other answer by none.
-    `accountsd`, which sends the sign-in, also makes its URL sessions without HTTP/3, as the clients that work do
-    (`-[NSURLSessionConfiguration set_allowsHTTP3:]`, `OneiOSStoreSignIn.mm`): phone-booted (both 204 answers came with
-    `protocol="h2"`), but not enough alone. The repeat was phone-booted with a wait of 5 s: a 301, then HTTP 429, so the
-    waits are longer now, which is host-tested only. The network may matter too: the one answer from the store came over
-    mobile data, none so far over the Wi-Fi tried. Proof lines in sapd's log: `store sign-in: sent again in 30 s`, then
-    `store sign-in: HTTP 200`. To reproduce the fault: sign in to the App
-    Store; when Apple drops the request, the choice of sign-in method comes back without a message.
-  - With those waits, over mobile data, all three requests got an empty HTTP 503 (same phone and day), so the repeats alone
-    are not enough. All these requests went to `/auth/v1/native/fast/` as the Mac App Store. `ipatool`'s issue 642 reports
-    the same 301, 204 and 404 there, and a sign-in that works at `/auth/v1/native`, the address in iOS's own bag, as Apple
-    Configurator 2.21 with the store machine's headers; its 2.8.3 sends it so. The sign-in now goes out that way first, and
-    each repeat is sent as the other client. An empty HTTP 200 counts as dropped too. Host-tested, not phone-booted. Proof
-    lines in sapd's log: `store sign-in: sent as Configurator (store machine 1, store GUID 1)`, then `store sign-in: HTTP
-    200` with `bytes` above 0. Purchases still go out as the Mac App Store.
+  - In those and `accountsd`: the store sign-in goes to iOS's own address, `POST auth.itunes.apple.com/auth/v1/native`,
+    as Apple Configurator 2.21 with the store machine's headers, as `ipatool` 2.8.3 signs in (its issue 642). Phone-proven
+    on SM-S928B, iOS 27.3 `24C69`, 2026-12-26: the account was signed in to the App Store. Proof lines in sapd's log:
+    `store sign-in: sent as Configurator (store machine 1, store GUID 1)`, then `store sign-in: HTTP 200` with `bytes`
+    above 0 and `passwordToken` among the names. `ONEIOS_STORE_UA` overrides the user agent. The hook is on
+    `-[AMSURLSession createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:
+    requestCompletionHandler:]`, which every task of 27.3 goes through; the `dataTaskWithRequest:...` methods only wrap it.
+    An earlier way, `/auth/v1/native/fast/` as the Mac App Store, was dropped by Apple's front door on the same phone
+    (empty 301, 204, 429 and 503 answers) and is gone.
+  - Apple's front door can drop a sign-in without looking at the account: an empty 200 or 204, a redirect, 403, 404, 429
+    or 5xx, for which AppleMediaServices logs `Environment: (null)`. iOS then goes back to the choice of sign-in method
+    without a message. Such an answer is followed by up to two more requests, each after 30 s, or 50 s for a 429
+    (`oneios_store_signin_repeat_delay_c`); any other answer by none. `accountsd` makes its URL sessions without HTTP/3,
+    as the clients that work do (`OneiOSStoreSignIn.mm`). Proof line: `store sign-in: sent again in 30 s`.
+  - What uses the session names the same client as the sign-in: purchases, `pd`, `entitlements` and `ts.itunes.apple.com`.
+    When the sign-in was Configurator's and the purchase the Mac App Store's, `buyProduct` answered
+    `MZCommerce.ASN.MissingPasswordToken` (2070) and `pd` 401 (same phone and day). An app's purchase also goes to
+    `MZFinance.woa/wa/buyProduct`, as `ipatool` sends it, instead of `MZBuy.woa`. That the client was the cause is the
+    likely reading, not proven: the log of that boot does not show whether the token was sent. Host-tested, not
+    phone-booted. Proof lines in sapd's log: `store purchase: sent to /WebObjects/MZFinance.woa/wa/buyProduct (token 1,
+    account 1, cookies 1, store machine 1, GUID 1)`, then `buyProduct: answer status=0` and
+    `volumeStoreDownloadProduct: answer ... songs=1`. To reproduce the fault: sign in to the App Store, tap Get on a free
+    app and give the password; the button keeps turning.
   - The answer with HTTP 200 was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
     `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
     page (`finance-app.itunes.apple.com/account/convert`, which iOS's bag leaves out of `commerce-ui-urls`) and the Mac's
     storefront (`,13`), and the App Store logged `Unhandled page url` and went back to Today. The account pages
     (`convertWizard`, `signupWizard`) now keep iOS's own user agent (`oneios_store_is_account_wizard_c`), and a `,13`
-    storefront is turned back into iOS's `,29` as `,32` already was. Host-tested, not phone-booted. To reproduce the
+    storefront (and Configurator's `,34`) is turned back into iOS's `,29` as `,32` already was. Host-tested, not phone-booted. To reproduce the
     fault: sign in to the App Store with an account never used in the store, and tap Review.
   - In the same processes a purchase does not wait for a reverse push, which held each `buyProduct` back for 36 s
     (SM-S928B, iOS 27.3 `24C69`): `-[AMSURLRequestProperties reversePushType]` answers 1, which

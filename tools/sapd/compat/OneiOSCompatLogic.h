@@ -105,13 +105,6 @@ static inline int oneios_store_is_account_wizard_c(const char *path)
     return path && (strstr(path, "convertWizard") || strstr(path, "signupWizard") || strstr(path, "signUpWizard"));
 }
 
-/* The same request before or after it was rewritten for the Mac store client. */
-static inline int oneios_store_is_signin_url_c(const char *host, const char *path)
-{
-    return host && path && !strcasecmp(host, "auth.itunes.apple.com") &&
-           (!strcmp(path, "/auth/v1/native") || !strcmp(path, "/auth/v1/native/fast"));
-}
-
 /*
  * Seconds to wait before the store sign-in is sent again, or -1 for never. repeats is how many times this sign-in was
  * sent again already. Only answers that Apple's front door gives without looking at the account count (empty,
@@ -311,13 +304,15 @@ static inline int oneios_store_header_is_store_front_c(const char *header_name)
 }
 
 /*
- * Where a storefront ("143503-2,13 t:...") names a Mac store platform, ",13" or ",32", or NULL. Apple answers a Mac
- * store client with one, and iOS then drops its bag and fetches the Mac's. redfin's fix for that loop, for ",32" only.
+ * Where a storefront ("143503-2,13 t:...") names a Mac store platform, ",13", ",32" or Apple Configurator's ",34", or
+ * NULL. Apple answers a Mac store client with one, and iOS then drops its bag and fetches the Mac's. redfin's fix for
+ * that loop, for ",32" only.
  */
 static inline const char *oneios_store_mac_platform_c(const char *storefront)
 {
     for (const char *at = storefront ? strchr(storefront, ',') : NULL; at; at = strchr(at + 1, ',')) {
-        if ((!strncmp(at, ",13", 3) || !strncmp(at, ",32", 3)) && !(at[3] >= '0' && at[3] <= '9'))
+        if ((!strncmp(at, ",13", 3) || !strncmp(at, ",32", 3) || !strncmp(at, ",34", 3)) &&
+            !(at[3] >= '0' && at[3] <= '9'))
             return at;
     }
     return NULL;

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// How the store sign-in is sent, and the few repeats it gets. Apple answers a sign-in it drops with an empty
-// body, and which client gets through changes. iOS's own address, /auth/v1/native, takes Apple Configurator (ipatool
-// signs in this way) and /auth/v1/native/fast takes the Mac App Store, so a repeat goes out as the other client. The
-// clients that work use HTTP/2 or older, so the sign-in is kept off HTTP/3.
+// How the store sign-in is sent, and the few repeats it gets when Apple drops it with an empty body.
+// It goes to iOS's own address as Apple Configurator (ipatool signs in this way), like the
+// purchases after it. The clients that work use HTTP/2 or older, so the sign-in is kept off HTTP/3.
 
 #if defined(__APPLE__) && defined(__OBJC__)
 
@@ -15,6 +14,7 @@
 #import <objc/message.h>
 #import <stdlib.h>
 #import <string.h>
+
 
 #import "OneiOSCompatLogic.h"
 #import "OneiOSSignInAnswer.h"
@@ -56,12 +56,14 @@ BOOL takes_result_and_error(id block) {
          [signature getArgumentTypeAtIndex:1][0] == '@' && [signature getArgumentTypeAtIndex:2][0] == '@';
 }
 
-// The same sign-in for the other client. OneiOSAppleID.mm picks the user agent by the address.
+BOOL is_signin(id request) {
+  if (![request isKindOfClass:[NSURLRequest class]]) return NO;
+  NSURLRequest *sent = request;
+  return oneios_store_is_auth_native_c(sent.HTTPMethod.UTF8String, sent.URL.host.UTF8String, sent.URL.path.UTF8String);
+}
+
 NSMutableURLRequest *repeat_of(NSURLRequest *request) {
-  NSURLComponents *address = [NSURLComponents componentsWithURL:request.URL resolvingAgainstBaseURL:NO];
-  address.path = [address.path hasSuffix:@"/native"] ? @"/auth/v1/native/fast/" : @"/auth/v1/native";
   NSMutableURLRequest *repeat = [request mutableCopy];
-  repeat.URL = address.URL;
   // The one-time password may have run out during the wait.
   NSDictionary *machine = [repeat valueForHTTPHeaderField:@"X-Apple-AMD"] ? oneios_signin_store_amd_headers() : nil;
   for (NSString *name in machine) [repeat setValue:machine[name] forHTTPHeaderField:name];
@@ -97,14 +99,8 @@ BOOL oneios_store_signin_activate(NSError **error) {
                                       @"+[NSURLSession sessionWithConfiguration:delegate:delegateQueue:]", error);
 }
 
-NSString *const oneios_store_signin_user_agent =
-    @"Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6";
-
 id oneios_store_signin_completion(id session, id request, id completionHandler) {
-  NSURL *url = [request isKindOfClass:[NSURLRequest class]] ? [request URL] : nil;
-  if (!completionHandler || !oneios_store_is_signin_url_c(url.host.UTF8String, url.path.UTF8String) ||
-      !takes_result_and_error(completionHandler))
-    return completionHandler;
+  if (!completionHandler || !is_signin(request) || !takes_result_and_error(completionHandler)) return completionHandler;
   void (^done)(id, id) = [completionHandler copy];
   const BOOL may_repeat = [session respondsToSelector:@selector(dataTaskPromiseWithRequest:)];
   NSURLRequest *sent = [request copy];

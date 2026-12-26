@@ -8,9 +8,6 @@
 extern "C" {
 #endif
 
-/* The store sign-in's user agent at iOS's own address: Apple Configurator's. At .../fast it is the Mac App Store's. */
-extern NSString *const oneios_store_signin_user_agent;
-
 /* The completion handler of an AMSURLSession task, wrapped when `request` is the store sign-in: Apple's answer is
  * recorded, and a refusal that did not look at the account is followed by a few more requests on `session`. Any other
  * request's handler, or one that does not take (result, error), comes back as it is. */

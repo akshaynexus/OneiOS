@@ -160,10 +160,6 @@ static void test_store_signin_repeat(void)
 
 static void test_signin_answer_privacy(void)
 {
-    assert(oneios_store_is_signin_url_c("auth.itunes.apple.com", "/auth/v1/native"));
-    assert(oneios_store_is_signin_url_c("auth.itunes.apple.com", "/auth/v1/native/fast"));
-    assert(!oneios_store_is_signin_url_c("buy.itunes.apple.com", "/auth/v1/native"));
-
     assert(oneios_answer_code_is_loggable_c("ICLOUD_UNSUPPORTED_DEVICE"));
     assert(oneios_answer_code_is_loggable_c("MZFinance.BadLogin.Configurator_message"));
     assert(oneios_answer_code_is_loggable_c("-5000"));
@@ -282,9 +278,11 @@ static void test_store_host_and_headers(void)
 
 static void test_storefront_normalization(void)
 {
-    // A Mac platform (,13 or ,32) is found where it stands; iOS's own and plain storefronts pass through.
+    // A Mac platform (,13, ,32 or ,34) is found where it stands; iOS's own and plain storefronts pass through.
     assert(!strcmp(oneios_store_mac_platform_c("143503-2,13"), ",13"));
     assert(!strcmp(oneios_store_mac_platform_c("143465,32,17"), ",32,17"));
+    // What Apple Configurator's sign-in answered on the phone.
+    assert(!strcmp(oneios_store_mac_platform_c("143503-2,34"), ",34"));
     assert(!oneios_store_mac_platform_c("143503-2,29"));
     assert(!oneios_store_mac_platform_c("143441,130"));
     assert(!oneios_store_mac_platform_c("143441"));
