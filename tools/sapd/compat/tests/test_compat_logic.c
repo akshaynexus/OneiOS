@@ -95,6 +95,18 @@ static void test_signin_compat_procs(void)
     assert(oneios_appleid_wants_signin_compat_c(NULL) == 0);
 }
 
+static void test_gsa_hosts(void)
+{
+    assert(oneios_is_gsa_host_c("gsa.apple.com"));
+    assert(oneios_is_gsa_host_c("GSAS.apple.com"));
+    assert(oneios_is_gsa_host_c("idmsa.apple.com"));
+    // The store and iCloud keep iOS's own headers, and a lookalike never gets the identity.
+    assert(!oneios_is_gsa_host_c("auth.itunes.apple.com"));
+    assert(!oneios_is_gsa_host_c("setup.icloud.com"));
+    assert(!oneios_is_gsa_host_c("gsa.apple.com.example.org"));
+    assert(!oneios_is_gsa_host_c(NULL));
+}
+
 static void test_fairplay_agent_guard(void)
 {
     // Kernel 0118 FairPlayIOKit bridge present -> keep AMSUserAgent native by default.
@@ -369,6 +381,7 @@ int main(void)
     test_anisette_provider_procs();
     test_signin_compat_procs();
     test_native_store_signin();
+    test_gsa_hosts();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();

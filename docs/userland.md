@@ -687,6 +687,21 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   present; `ONEIOS_FP_DEAD_XPC=1`/`=0` forces it on/off. `tools/sapd/fairplay_serve.c` uses the same IOResources-first
   tri-state, so a transient IOKit miss at `fairplayd` startup no longer sends it into the fast-fail loop (it passes
   through with the 15 s exit-fallback armed) and a genuinely absent kext still fast-fails.
+- **The interposed function keeps the original's ownership.** The interpose is always in place in an injected
+  process, even with the guard off, so `oneios_xpc_connection_create_mach_service` must be `XPC_RETURNS_RETAINED`
+  like the function it replaces; a `static_assert` on the two function types enforces it. Up to runtime 0.1.120 it was
+  not: ARC autoreleased the result and callers over-released the connection. In a native iKernel session (iOS 27.3
+  `24C69`) `nehelper` logged `invalidated after the last release of the connection object` for its own
+  `com.apple.nehelper` listener 1 ms after activating it.
+- **One machine per sign-in request (`OneiOSGsaIdentity.mm`).** The one-time password belongs to the machine the provider
+  provisioned (its client info, device id and local user hash, returned as `X-Redwood-GSA-*` and `X-Apple-I-MD-LU`).
+  Without this, AuthKit sent that password beside the iPhone's own description, which Apple's server can refuse with
+  `ec -22410` (`AKAuthenticationServerError`, shown in Settings as an unknown error). The hooks on
+  `-[AIASSession requestWithURL:data:clientInfo:...]` (the SRP requests: headers and the body's `cpd`) and on
+  `-[NSMutableURLRequest ak_add...]` (the sign-in web pages) replace the description, only for `gsa.apple.com`,
+  `gsas.apple.com` and `idmsa.apple.com` (`oneios_is_gsa_host_c`); App Store and iCloud requests keep iOS's own
+  headers. Proof line, from akd: `OneiOSGsaIdentity: sign-in request uses the provider's machine (cpd=1)`. Adapted from
+  `UniXNU/AppleAuthStore`. A provider that does not return `X-Redwood-GSA-*` leaves the requests unchanged.
 - **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
   `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
   `rw_proc_needs_kc_compat` roster.

@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +68,14 @@ static inline int oneios_appleid_wants_anisette_c(const char *progname)
         return 0;
     return !strcmp(progname, "akd") || !strcmp(progname, "adid") || !strcmp(progname, "accountsd") ||
            !strcmp(progname, "appleaccountd") || !strcmp(progname, "Preferences");
+}
+
+/* Apple's sign-in hosts, which check that the Anisette headers and the machine described beside them agree. An exact
+ * match: App Store and iCloud hosts must keep iOS's own headers. */
+static inline int oneios_is_gsa_host_c(const char *host)
+{
+    return host && (!strcasecmp(host, "gsa.apple.com") || !strcasecmp(host, "gsas.apple.com") ||
+                    !strcasecmp(host, "idmsa.apple.com"));
 }
 
 /*
