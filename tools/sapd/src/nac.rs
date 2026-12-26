@@ -40,8 +40,8 @@ pub const AOSKIT_SHA256: &str = "86c2474b9fedd54e5624afb5907d5cae3b2b51c2cd012ee
 pub const NAC_CERT_URL: &str = "https://setup.icloud.com/setup/qualify/cert?ver=P3.13.0";
 pub const NAC_SESSION_URL: &str = "https://setup.icloud.com/setup/qualify/session";
 
-/// The `X-MMe-Client-Info` the NAC handshake sends. Matches the engine's default
-/// (MacBookPro13,3 / Mac OS X 26.6 / 25F84) identity.
+/// The `X-MMe-Client-Info` the x86-64 engine's handshake sends. Matches that engine's
+/// default (MacBookPro13,3 / Mac OS X 26.6 / 25F84) identity.
 pub const NAC_CLIENT_INFO: &str = "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AOSKit/282>";
 
 /// A NAC session is re-established after nine minutes (the reference TTL).
@@ -381,6 +381,16 @@ impl NacEngine {
         matches!(self, NacEngine::Arm64(_))
     }
 
+    /// What the handshake says about the machine. The arm64 engine's session request already carries its own
+    /// (Mac14,2) hardware, so naming the x86-64 engine's machine beside it would describe two different Macs.
+    fn handshake_headers(&self) -> &'static [(&'static str, &'static str)] {
+        if self.is_arm64() {
+            &[]
+        } else {
+            &[("X-MMe-Client-Info", NAC_CLIENT_INFO)]
+        }
+    }
+
     /// `NACInit(cert)` -> `(ctx, sessionInfoRequest)`.
     pub fn init(&mut self, cert: &[u8]) -> crate::Result<(u64, Vec<u8>)> {
         if cert.is_empty() {
@@ -547,8 +557,8 @@ impl NacSigner {
         self.teardown();
 
         if self.cached_cert.is_empty() {
-            let (code, body) = crate::httpc::get(NAC_CERT_URL, &[("X-MMe-Client-Info", NAC_CLIENT_INFO)])
-                .context("NAC qualify/cert")?;
+            let (code, body) =
+                crate::httpc::get(NAC_CERT_URL, self.engine.handshake_headers()).context("NAC qualify/cert")?;
             if code != 200 || body.len() < 100 {
                 bail!("NAC qualify/cert failed (status={code}, {} bytes)", body.len());
             }
@@ -565,11 +575,13 @@ impl NacSigner {
         };
 
         let request_b64 = b64_encode(&request);
-        let (code, body) = crate::httpc::post_headers(
-            NAC_SESSION_URL,
-            &[("X-MMe-Client-Info", NAC_CLIENT_INFO), ("X-MMe-Nas-Session", &request_b64)],
-            &[],
-        )
+        let mut headers = self.engine.handshake_headers().to_vec();
+        headers.push(("X-MMe-Nas-Session", &request_b64));
+        let (code, body) = if self.engine.is_arm64() {
+            crate::httpc::get(NAC_SESSION_URL, &headers)
+        } else {
+            crate::httpc::post_headers(NAC_SESSION_URL, &headers, &[])
+        }
         .context("NAC qualify/session")?;
         if code != 200 || body.is_empty() {
             self.engine.dispose(ctx);

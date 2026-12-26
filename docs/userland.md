@@ -719,7 +719,10 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   there (`NAC 676 bytes -> sapd 1205 bytes`) and the answer changed to HTTP 409, `ICLOUD_UNSUPPORTED_DEVICE` in
   Settings. sapd had signed with the OS X 10.9 AOSKit engine, the only one `sapd kit-fetch` installed; `tiann/iauth`
   gets HTTP 200 for this request with the arm64 AppleAccount engine, so `kit-fetch` now installs that one too
-  (docs/sapd.md). Sign-in with it is not phone-booted yet.
+  (docs/sapd.md). The next boot signed with it (`NAC 676 bytes -> sapd 1077 bytes`) and still got the 409: sapd's
+  handshake for that engine named the other engine's machine. It no longer does; sign-in with that change is not
+  phone-booted yet. `OneiOSICloudSignIn: token exchange HTTP <n> reason=<code>` records Apple's answer, which iOS
+  itself logs as `<private>`.
 - **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
   `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
   `rw_proc_needs_kc_compat` roster.

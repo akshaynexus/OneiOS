@@ -104,6 +104,24 @@ void hook_session_headers(id self, SEL _cmd, id session, NSURLSessionTask *task,
   });
 }
 
+// --- -[AAResponse initWithHTTPResponse:data:mediaType:]: what Apple answered to the token exchange -----------------
+// iOS logs the answer as <private>; the reason code tells a refused machine from a refused signature.
+
+typedef id (*response_init)(__attribute__((ns_consumed)) id, SEL, id, id, id) __attribute__((ns_returns_retained));
+IMP g_orig_response = nullptr;
+BOOL g_h_response = NO;
+
+__attribute__((ns_returns_retained)) id hook_response(__attribute__((ns_consumed)) id self, SEL _cmd, id http, id data,
+                                                      id mediaType) {
+  if ([http isKindOfClass:[NSHTTPURLResponse class]] && is_token_exchange([http URL])) {
+    NSString *reason = [http valueForHTTPHeaderField:@"x-apple-reason-code"];
+    NSString *nac = [http valueForHTTPHeaderField:@"X-MMe-Nas-Error"];
+    os_log(OS_LOG_DEFAULT, "OneiOSICloudSignIn: token exchange HTTP %ld reason=%{public}@ nac=%{public}@",
+           (long)[http statusCode], reason ?: @"none", nac ?: @"none");
+  }
+  return reinterpret_cast<response_init>(g_orig_response)(self, _cmd, http, data, mediaType);
+}
+
 // --- The NAC signature --------------------------------------------------------------------------------------------
 
 // Never on the caller's queue: AppleAccount waits on it with dispatch_sync, and sapd's first signature needs Apple.
@@ -160,6 +178,11 @@ BOOL oneios_icloud_signin_activate(NSError **error) {
                                        kNacHeaderArgs, 5, reinterpret_cast<IMP>(hook_nac_headers), &g_orig_nac_headers,
                                        &g_h_nac_headers, @"-[AAURLSessionContext _additionalAbsintheHeadersForData:...]",
                                        error);
+  }
+  if (Class response = objc_getClass("AAResponse")) {
+    ok &= oneios_signin_replace_method(response, "initWithHTTPResponse:data:mediaType:", "@", kNacHeaderArgs, 5,
+                                       reinterpret_cast<IMP>(hook_response), &g_orig_response, &g_h_response,
+                                       @"-[AAResponse initWithHTTPResponse:data:mediaType:]", error);
   }
   if (Class signer = objc_getClass("AAAbsintheSigner")) {
     ok &= oneios_signin_replace_method(signer, "signatureForData:completion:", "v", kSignerArgs, 4,
