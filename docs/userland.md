@@ -703,9 +703,19 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   `ec -22410` (`AKAuthenticationServerError`, shown in Settings as an unknown error). The hooks on
   `-[AIASSession requestWithURL:data:clientInfo:...]` (the SRP requests: headers and the body's `cpd`) and on
   `-[NSMutableURLRequest ak_add...]` (the sign-in web pages) replace the description, only for `gsa.apple.com`,
-  `gsas.apple.com` and `idmsa.apple.com` (`oneios_is_gsa_host_c`); App Store and iCloud requests keep iOS's own
-  headers. Proof line, from akd: `OneiOSGsaIdentity: sign-in request uses the provider's machine (cpd=1)`. Adapted from
-  `UniXNU/AppleAuthStore`. A provider that does not return `X-Redwood-GSA-*` leaves the requests unchanged.
+  `gsas.apple.com` and `idmsa.apple.com` (`oneios_is_gsa_host_c`); App Store requests keep iOS's own headers. Proof line, from akd: `OneiOSGsaIdentity: sign-in request uses the provider's machine (cpd=1)`. Adapted from
+  `UniXNU/AppleAuthStore`. A provider that does not return `X-Redwood-GSA-*` leaves the requests unchanged. On an
+  SM-S928B (native iKernel, iOS 27.3 `24C69`, 2026-12-26) the password and the two-factor code were accepted.
+- **The iCloud token exchange (`OneiOSICloudSignIn.mm`).** After the code, AppleAccount trades the sign-in token for an
+  iCloud one at `setup.icloud.com/setup/signin/v2/login`. In the same session that request got HTTP 400, twice, and
+  Settings showed "could not communicate with the server": it described the iPhone although the token belongs to the
+  provider's machine, and its NAC signature had failed (`Failed to initialize context: -42184`). The hooks on
+  `-[AARequest urlRequest]`, its two login subclasses and `-[AAURLSessionContext URLSession:task:
+  getAppleIDHeadersForResponse:completionHandler:]` describe the provider's machine, only for `setup.icloud.com` and
+  `pNN-setup.icloud.com` (`oneios_is_icloud_setup_host_c`); the ones on `_additionalAbsintheHeadersForData:...` and
+  `-[AAAbsintheSigner signatureForData:completion:]` take the signature from sapd (`POST /nac/sign`), and leave the
+  header out when sapd has none. Proof lines, from Preferences: `OneiOSICloudSignIn: AALoginAccountRequest uses the
+  provider's machine: 1` and `NAC <n> bytes -> sapd <n> bytes`. Not phone-booted yet.
 - **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
   `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
   `rw_proc_needs_kc_compat` roster.

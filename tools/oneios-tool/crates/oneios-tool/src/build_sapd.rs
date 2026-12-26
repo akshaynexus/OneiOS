@@ -475,8 +475,8 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
         source: "OneiOSAppleID.mm",
         // The iOS-27 clean sign-in/sign-out hooks (GPL-3.0, ported from tiann/iauth) ship in the
         // same AppleID shim; they call thin bridges exported from OneiOSAppleID.mm.
-        // OneiOSGsaIdentity.mm (MIT, from UniXNU/AppleAuthStore) uses the same bridges.
-        extra_sources: &["OneiOSSignInCompat.mm", "OneiOSGsaIdentity.mm"],
+        // OneiOSGsaIdentity.mm and OneiOSICloudSignIn.mm (MIT, from UniXNU/AppleAuthStore) use the same bridges.
+        extra_sources: &["OneiOSSignInCompat.mm", "OneiOSGsaIdentity.mm", "OneiOSICloudSignIn.mm"],
         dylib: "liboneios-appleid.dylib",
         identifier: "org.oneios.compat.appleid",
         frameworks: &["CoreFoundation", "Foundation", "Security"],

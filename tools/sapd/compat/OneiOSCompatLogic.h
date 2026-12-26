@@ -71,11 +71,22 @@ static inline int oneios_appleid_wants_anisette_c(const char *progname)
 }
 
 /* Apple's sign-in hosts, which check that the Anisette headers and the machine described beside them agree. An exact
- * match: App Store and iCloud hosts must keep iOS's own headers. */
+ * match: App Store and iCloud hosts must keep iOS's own headers here. */
 static inline int oneios_is_gsa_host_c(const char *host)
 {
     return host && (!strcasecmp(host, "gsa.apple.com") || !strcasecmp(host, "gsas.apple.com") ||
                     !strcasecmp(host, "idmsa.apple.com"));
+}
+
+/* iCloud's account setup hosts: setup.icloud.com, and pNN-setup.icloud.com once an account has a partition. */
+static inline int oneios_is_icloud_setup_host_c(const char *host)
+{
+    static const char kName[] = "setup.icloud.com";
+    const size_t nameLength = sizeof(kName) - 1;
+    const size_t length = host ? strlen(host) : 0;
+    if (length < nameLength || strcasecmp(host + length - nameLength, kName))
+        return 0;
+    return length == nameLength || host[length - nameLength - 1] == '-';
 }
 
 /*

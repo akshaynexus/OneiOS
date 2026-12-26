@@ -26,6 +26,7 @@
 #import "AbsintheBag.h"
 #if !ONEIOS_APPLEID_TEST
 #import "OneiOSGsaIdentity.h"
+#import "OneiOSICloudSignIn.h"
 #import "OneiOSSignInCompat.h"
 #else
 // No on-device provider in the Foundation request fixture.
@@ -3128,6 +3129,17 @@ NSDictionary *oneios_signin_anisette_headers(void)
     return oneios_fetch_anisette_headers();
 }
 
+NSData *oneios_signin_nac_signature(NSData *body)
+{
+    if (oneios_is_main_thread())
+        return nil;
+    long status = 0;
+    NSData *signature = oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/nac/sign",
+                                                     @"POST", @{@"Content-Type": @"application/octet-stream"}, body,
+                                                     250, 20000, 16384u, &status, NULL);
+    return status == 200 ? signature : nil;
+}
+
 id oneios_signin_build_baa(NSDictionary *hdrs)
 {
     return oneios_build_ak_baa_attestation_data(hdrs);
@@ -3314,6 +3326,9 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_gsa_identity_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(gsa-identity): %{public}@", error);
+            error = nil;
+            if (!oneios_icloud_signin_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(icloud-signin): %{public}@", error);
         }
         if (oneios_active_signin_compat) {
             error = nil;

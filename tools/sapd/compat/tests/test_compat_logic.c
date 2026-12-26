@@ -107,6 +107,17 @@ static void test_gsa_hosts(void)
     assert(!oneios_is_gsa_host_c(NULL));
 }
 
+static void test_icloud_setup_hosts(void)
+{
+    assert(oneios_is_icloud_setup_host_c("setup.icloud.com"));
+    assert(oneios_is_icloud_setup_host_c("p52-Setup.icloud.com"));
+    // Other iCloud services keep iOS's own headers, and a lookalike never gets the identity.
+    assert(!oneios_is_icloud_setup_host_c("gateway.icloud.com"));
+    assert(!oneios_is_icloud_setup_host_c("evilsetup.icloud.com"));
+    assert(!oneios_is_icloud_setup_host_c("setup.icloud.com.example.org"));
+    assert(!oneios_is_icloud_setup_host_c(NULL));
+}
+
 static void test_fairplay_agent_guard(void)
 {
     // Kernel 0118 FairPlayIOKit bridge present -> keep AMSUserAgent native by default.
@@ -382,6 +393,7 @@ int main(void)
     test_signin_compat_procs();
     test_native_store_signin();
     test_gsa_hosts();
+    test_icloud_setup_hosts();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();
