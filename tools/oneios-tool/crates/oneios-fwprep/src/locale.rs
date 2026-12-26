@@ -172,30 +172,46 @@ impl LocaleSettings {
     }
 }
 
-/// Applies what differs between `want` and the stamp's `last`, then writes the updated stamp.
+/// Checkpoint a completed preference group before the next one can fail.
+/// A retry or a change back must respect choices made in the guest since then.
 pub fn apply_locale(root: &Path, want: &LocaleSettings) -> Result<()> {
     want.valid()?;
     let stamp = root.join(LOCALE_STAMP);
-    let last = read_file(&stamp).ok().and_then(|raw| LocaleSettings::from_json(&raw)).unwrap_or_default();
+    mkdir_all(stamp.parent().unwrap(), 0o755)?;
+    let mut saved = match stamp.symlink_metadata() {
+        Ok(info) if info.is_file() => LocaleSettings::from_json(&read_file(&stamp)?),
+        Ok(_) => return Err(errorf!("{}: not a regular file", stamp.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(crate::util::path_err("stat", &stamp)(e)),
+    };
+    let last = saved.clone().unwrap_or_default();
+    let mut next = last.clone();
+    let mut checkpoint = |settings: &LocaleSettings| {
+        if saved.as_ref() != Some(settings) {
+            write_file_atomic(&stamp, &settings.to_json())?;
+            saved = Some(settings.clone());
+        }
+        Ok::<(), Error>(())
+    };
     let v = root.join("private/var");
     let mut global = Dictionary::new();
-    let mut changed = false;
     if !want.locale.is_empty() && want.locale != last.locale {
         global.insert("AppleLocale".into(), s(&want.locale));
-        changed = true;
+        next.locale.clone_from(&want.locale);
     }
     if !want.languages.is_empty() && want.languages != last.languages {
         global.insert("AppleLanguages".into(), Value::Array(want.languages.iter().map(|l| s(l)).collect()));
-        changed = true;
+        next.languages.clone_from(&want.languages);
     }
     if !want.hour24.is_empty() && want.hour24 != last.hour24 {
         global.insert("AppleICUForce24HourTime".into(), b(want.hour24 == "yes"));
         global.insert("AppleICUForce12HourTime".into(), b(want.hour24 == "no"));
-        changed = true;
+        next.hour24.clone_from(&want.hour24);
     }
     let prefs = v.join("mobile/Library/Preferences");
     let global_path = prefs.join(".GlobalPreferences.plist");
     if !want.keyboards.is_empty() && want.keyboards != last.keyboards {
+        next.keyboards.clone_from(&want.keyboards);
         let mut have: Vec<Value> = read_file(&global_path)
             .ok()
             .and_then(|raw| unmarshal(&raw).ok())
@@ -218,12 +234,12 @@ pub fn apply_locale(root: &Path, want: &LocaleSettings) -> Result<()> {
         if seeded || kbs.len() != have.len() {
             global.insert("AppleKeyboards".into(), Value::Array(kbs));
             global.insert("AppleKeyboardsExpanded".into(), int(1));
-            changed = true;
         }
     }
-    if changed {
+    if !global.is_empty() {
         merge_plist(&global_path, &global)?;
     }
+    checkpoint(&next)?;
     if !want.dark.is_empty() && want.dark != last.dark {
         // UIKit's appearance setting (Settings > Display & Brightness): 1 light, 2 dark,
         // Automatic from 100 (the one last chosen kept as MostRecentAutomaticMode).
@@ -252,11 +268,15 @@ pub fn apply_locale(root: &Path, want: &LocaleSettings) -> Result<()> {
             entries.insert("UserInterfaceStyleMode".into(), int(m));
             merge_plist(&style_path, &entries)?;
         }
+        next.dark.clone_from(&want.dark);
+        checkpoint(&next)?;
     }
     if !want.text_size.is_empty() && want.text_size != last.text_size {
         let mut entries = Dictionary::new();
         entries.insert("UIPreferredContentSizeCategoryName".into(), s(&want.text_size));
         merge_plist(&prefs.join("com.apple.UIKit.plist"), &entries)?;
+        next.text_size.clone_from(&want.text_size);
+        checkpoint(&next)?;
     }
     let mut ax = Dictionary::new();
     if !want.reduce_motion.is_empty() && want.reduce_motion != last.reduce_motion {
@@ -274,17 +294,24 @@ pub fn apply_locale(root: &Path, want: &LocaleSettings) -> Result<()> {
     if !ax.is_empty() {
         merge_plist(&prefs.join("com.apple.Accessibility.plist"), &ax)?;
     }
-    if let Some(parent) = stamp.parent() {
-        mkdir_all(parent, 0o755)?;
+    if !want.reduce_motion.is_empty() {
+        next.reduce_motion.clone_from(&want.reduce_motion);
     }
-    let mut next = stamp_after(&last, want);
+    if !want.bold_text.is_empty() {
+        next.bold_text.clone_from(&want.bold_text);
+    }
+    if !want.reduce_transparency.is_empty() {
+        next.reduce_transparency.clone_from(&want.reduce_transparency);
+    }
+    checkpoint(&next)?;
     if !want.locale.is_empty() {
         let uk = uk_locale(&want.locale);
         if uk || last.uk_phone {
             next.uk_phone = sync_sales_region(root, uk, &next)?;
+            checkpoint(&next)?;
         }
     }
-    write_file_atomic(&stamp, &next.to_json())
+    Ok(())
 }
 
 fn uk_locale(locale: &str) -> bool {
@@ -371,38 +398,6 @@ pub(crate) fn merge_plist(path: &Path, keys: &Dictionary) -> Result<()> {
         }
         marshal_binary(&Value::Dictionary(doc)).map(Some)
     })
-}
-
-fn stamp_after(last: &LocaleSettings, want: &LocaleSettings) -> LocaleSettings {
-    let mut next = last.clone();
-    if !want.locale.is_empty() {
-        next.locale = want.locale.clone();
-    }
-    if !want.languages.is_empty() {
-        next.languages = want.languages.clone();
-    }
-    if !want.hour24.is_empty() {
-        next.hour24 = want.hour24.clone();
-    }
-    if !want.dark.is_empty() {
-        next.dark = want.dark.clone();
-    }
-    if !want.text_size.is_empty() {
-        next.text_size = want.text_size.clone();
-    }
-    if !want.reduce_motion.is_empty() {
-        next.reduce_motion = want.reduce_motion.clone();
-    }
-    if !want.bold_text.is_empty() {
-        next.bold_text = want.bold_text.clone();
-    }
-    if !want.reduce_transparency.is_empty() {
-        next.reduce_transparency = want.reduce_transparency.clone();
-    }
-    if !want.keyboards.is_empty() {
-        next.keyboards = want.keyboards.clone();
-    }
-    next
 }
 
 pub fn locale_cmd(args: &[String]) -> Result<()> {
@@ -650,6 +645,61 @@ mod tests {
         fs::write(&global, b"not a plist").unwrap();
         assert!(apply_locale(root.path(), &LocaleSettings { locale: "en_US".into(), ..Default::default() }).is_err());
         assert_eq!(fs::read(&global).unwrap(), b"not a plist");
+    }
+
+    #[test]
+    fn failed_accessibility_update_allows_retry_or_revert() {
+        for retry in [false, true] {
+            let root = TempDir::new();
+            let prefs = root.join("private/var/mobile/Library/Preferences");
+            let global = prefs.join(".GlobalPreferences.plist");
+            let ax = prefs.join("com.apple.Accessibility.plist");
+            let old = LocaleSettings {
+                locale: "en_US".into(),
+                hour24: "yes".into(),
+                bold_text: "no".into(),
+                reduce_transparency: "yes".into(),
+                ..Default::default()
+            };
+            apply_locale(root.path(), &old).unwrap();
+            let good = fs::read(&ax).unwrap();
+            fs::write(&ax, b"broken").unwrap();
+            let mut doc = read_dict(&global);
+            doc.insert("AppleLocale".into(), s("fr_FR"));
+            write_plist(&global, &Value::Dictionary(doc)).unwrap();
+            let update = LocaleSettings {
+                hour24: "no".into(),
+                bold_text: "yes".into(),
+                reduce_transparency: "no".into(),
+                dark: "yes".into(),
+                text_size: "UICTContentSizeCategoryXL".into(),
+                ..Default::default()
+            };
+            assert!(apply_locale(root.path(), &update).is_err());
+            let stamp = LocaleSettings::from_json(&fs::read(root.join(LOCALE_STAMP)).unwrap()).unwrap();
+            assert_eq!(stamp.hour24, update.hour24);
+            assert_eq!(stamp.dark, update.dark);
+            assert_eq!(stamp.text_size, update.text_size);
+            assert_eq!(stamp.bold_text, old.bold_text);
+            assert_eq!(stamp.reduce_transparency, old.reduce_transparency);
+            assert_eq!(read_dict(&global)["AppleICUForce24HourTime"], b(false));
+            fs::write(&ax, good).unwrap();
+            if retry {
+                // The guest changed the clock after the successful global merge.
+                let mut doc = read_dict(&global);
+                doc.insert("AppleICUForce24HourTime".into(), b(true));
+                doc.insert("AppleICUForce12HourTime".into(), b(false));
+                write_plist(&global, &Value::Dictionary(doc)).unwrap();
+            }
+            apply_locale(root.path(), if retry { &update } else { &old }).unwrap();
+            let doc = read_dict(&global);
+            assert_eq!(doc["AppleLocale"], s("fr_FR"));
+            assert_eq!(doc["AppleICUForce24HourTime"], b(true));
+            assert_eq!(doc["AppleICUForce12HourTime"], b(false));
+            let doc = read_dict(&ax);
+            assert_eq!(doc["EnhancedTextLegibilityEnabled"], b(retry));
+            assert_eq!(doc["EnhancedBackgroundContrastEnabled"], b(!retry));
+        }
     }
 
     #[test]
