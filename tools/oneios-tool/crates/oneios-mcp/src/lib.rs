@@ -5,7 +5,7 @@
 //! this executable (`target/release/oneios-tool`), else the error says so. No build commands: the phone does the
 //! work, this server only frames it.
 //!
-//! Text uses the phone library's native keyboard link without passing it in process arguments.
+//! A supervised copy of this binary reads text from a private pipe and uses the native keyboard link.
 
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
@@ -20,6 +20,7 @@ pub const PROTOCOL_VERSION: &str = "2024-11-05";
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_OUTPUT: u64 = 1024 * 1024;
 const MAX_TEXT: usize = 128;
+const TEXT_WORKER_SERIAL: &str = "ONEIOS_MCP_TEXT_WORKER_SERIAL";
 
 /// The server's state: the tool binary override (tests, `ONEIOS_TOOL`) and the pinned adb serial.
 #[derive(Default)]
@@ -106,8 +107,14 @@ impl Server {
 /// Serve newline-delimited MCP JSON-RPC on standard input and output.
 pub fn serve() -> std::io::Result<()> {
     use std::io::BufRead;
-    let mut server = Server::default();
     let stdin = std::io::stdin();
+    if let Some(serial) = std::env::var_os(TEXT_WORKER_SERIAL) {
+        let serial = serial.to_str().ok_or_else(|| io::Error::other("invalid keyboard worker serial"))?;
+        let text = read_text_frame(stdin.lock())?;
+        return oneios_phone::send_text((!serial.is_empty()).then_some(serial), &text)
+            .map_err(|e| io::Error::other(format!("typing: {e}")));
+    }
+    let mut server = Server::default();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
         let line = line?;
@@ -206,7 +213,10 @@ impl Server {
     }
 
     fn type_text(&self, text: &str, args: &Value) -> Result<Value, String> {
-        oneios_phone::send_text(self.serial.as_deref(), text).map_err(|e| format!("typing: {e}"))?;
+        // adb can stall during discovery, preflight or delivery. Supervise all
+        // of it, so a timed-out thread cannot type into a later session.
+        let mut worker = text_worker(self.serial.as_deref()).map_err(|e| format!("keyboard worker: {e}"))?;
+        run_text(&mut worker, text, CALL_TIMEOUT)?;
         with_screenshot(self, args, json!({}), "Sent key events. Check the field before submitting.".into())
     }
 
@@ -327,13 +337,59 @@ fn xy(args: &Value) -> Result<(f64, f64), String> {
 
 fn type_text(args: &Value) -> Result<String, String> {
     let t = args.get("text").and_then(Value::as_str).ok_or("text: a string is required")?;
+    validate_text(t)?;
+    Ok(t.to_string())
+}
+
+fn validate_text(t: &str) -> Result<(), String> {
     if t.is_empty() || t.len() > MAX_TEXT {
         return Err(format!("text: 1 to {MAX_TEXT} characters"));
     }
     if !t.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
         return Err("text: printable US ASCII only, one line, no newline".to_string());
     }
-    Ok(t.to_string())
+    Ok(())
+}
+
+fn text_worker(serial: Option<&str>) -> io::Result<Command> {
+    // Never route text to an external ONEIOS_TOOL override. Only the child
+    // receives this marker, and an empty serial keeps the normal adb selection.
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("mcp").env(TEXT_WORKER_SERIAL, serial.unwrap_or_default());
+    Ok(cmd)
+}
+
+fn text_pipe(text: &str) -> io::Result<io::PipeReader> {
+    validate_text(text).map_err(io::Error::other)?;
+    let (reader, mut writer) = io::pipe()?;
+    // This entire frame fits in an empty pipe before we start the child.
+    // The leading NUL also keeps ordinary JSON input out of the worker.
+    writer.write_all(&[0, text.len() as u8])?;
+    writer.write_all(text.as_bytes())?;
+    Ok(reader)
+}
+
+fn read_text_frame(input: impl Read) -> io::Result<String> {
+    let mut frame = Vec::new();
+    input.take((MAX_TEXT + 3) as u64).read_to_end(&mut frame)?;
+    let [0, len, bytes @ ..] = frame.as_slice() else {
+        return Err(io::Error::other("invalid keyboard frame"));
+    };
+    if bytes.len() != usize::from(*len) {
+        return Err(io::Error::other("invalid keyboard frame"));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| io::Error::other("invalid keyboard frame"))?;
+    validate_text(text).map_err(io::Error::other)?;
+    Ok(text.to_owned())
+}
+
+fn run_text(cmd: &mut Command, text: &str, timeout: Duration) -> Result<(), String> {
+    let input = text_pipe(text).map_err(|e| format!("keyboard pipe: {e}"))?;
+    let (status, _, err) = run_child_with_timeout(cmd, input.into(), timeout)?;
+    if !status.success() {
+        return Err(failure(&status, &[], &err));
+    }
+    Ok(())
 }
 
 fn swipe(args: &Value) -> Result<(f64, f64, f64, f64, u32, u32), String> {
@@ -751,6 +807,37 @@ mod tests {
         let r = call(&mut s, "set_serial", json!({ "serial": null }));
         assert!(text_of(&r).contains("default"));
         assert_eq!(s.serial, None);
+    }
+
+    #[test]
+    fn text_worker_keeps_the_pinned_serial_and_reads_only_a_private_frame() {
+        let cmd = text_worker(Some("serial-11")).unwrap();
+        assert_eq!(cmd.get_program(), std::env::current_exe().unwrap());
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["mcp"]);
+        assert_eq!(cmd.get_envs().collect::<Vec<_>>(), [(TEXT_WORKER_SERIAL.as_ref(), Some("serial-11".as_ref()))]);
+        let cmd = text_worker(None).unwrap();
+        assert_eq!(cmd.get_envs().collect::<Vec<_>>(), [(TEXT_WORKER_SERIAL.as_ref(), Some("".as_ref()))]);
+        let text = " $ '\"\\ ".repeat(16);
+        assert_eq!(read_text_frame(text_pipe(&text).unwrap()).unwrap(), text);
+        let max = "x".repeat(MAX_TEXT);
+        assert_eq!(read_text_frame(text_pipe(&max).unwrap()).unwrap(), max);
+        assert!(text_pipe(&"x".repeat(MAX_TEXT + 1)).is_err());
+    }
+
+    #[test]
+    fn invalid_keyboard_frames_fail_without_echoing_input() {
+        for frame in [&b"{}"[..], b"\0\x07secret", b"\0\x05secret", b"\0\x07secret\n", b"\0\0"] {
+            assert!(!read_text_frame(frame).unwrap_err().to_string().contains("secret"));
+        }
+    }
+
+    #[test]
+    fn text_delivery_cannot_outlive_the_command_deadline() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "kill -STOP $$"]);
+        let err = run_text(&mut cmd, "private", Duration::from_millis(250)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(!err.contains("private"));
     }
 
     #[test]

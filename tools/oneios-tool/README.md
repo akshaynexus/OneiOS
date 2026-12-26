@@ -77,7 +77,9 @@ See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 ## mcp: the phone's screen as a Model Context Protocol server
 
 `oneios-tool mcp` serves phone controls over stdio. Actions use the phone commands and typing uses the same
-native keyboard link as `phone inject text`. Set `ONEIOS_TOOL` to override the executable used for commands.
+native keyboard link as `phone inject text`. Typing runs in a copy of the server executable with the same
+120 s deadline as other commands. A private pipe carries the text. The `ONEIOS_TOOL` override applies
+only to the other phone commands. After a timeout, check the focused field before retrying.
 
 | Tool | Runs | Notes |
 |---|---|---|
