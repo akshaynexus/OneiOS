@@ -86,6 +86,8 @@ enum Tool {
     Sym(oneios_sym::Cli),
     /// Build, verify, and optionally publish a full OneiOS release
     Release(release::Args),
+    /// Print GitHub release notes without building or publishing
+    ReleaseNotes(release::notes::Args),
     /// Select warmup keys from observed first-use pipeline waits in a local trace
     WarmupSelect(warmup_select::Args),
     /// Read an xnuhost session log: stacks, timeline, diff, gpu, cpu, display, perf
@@ -418,6 +420,16 @@ fn main() {
                 Ok(root) => release::main(args, &root),
                 Err(error) => {
                     eprintln!("release: {error}");
+                    2
+                }
+            },
+            Tool::ReleaseNotes(args) => match build_root().and_then(|root| release::notes::preview(args, &root)) {
+                Ok(notes) => {
+                    print!("{notes}");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("release-notes: {error}");
                     2
                 }
             },

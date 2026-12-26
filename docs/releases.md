@@ -2111,11 +2111,16 @@ reuse the host CLI you invoked. The runtime package still builds the separate An
 - **kit**: builds and verifies the SAPD kit.
 - **tests**: `check-tracked-files.sh`, `check-invariants.sh`, `bash -n`, shellcheck when it is installed, and the host tests.
 
-When all enabled lanes pass, it checks every `.sha256` and writes the changelog since the last `v` tag. See the top
-of this file. It then creates the release as a
-draft with every asset and verifies the remote checksums before making it public at HEAD. The SAPD kit has
-a separate draft and tag. If publishing fails after draft creation, inspect the drafts before retrying. The tag's CI run sees the release
-already exists (plan job), so it builds and tests again and uploads nothing.
+When all enabled lanes pass, the tool checks every `.sha256` and renders the
+[public changelogs](building.md#public-release-notes). It uses `docs/changelogs/v<VERSION>.md` for the main
+release and `docs/changelogs/sapd-kit-<VERSION>.md` for the companion. With no matching file it groups a
+short selection of changes since the previous release. Technical evidence stays in the PR and build logs.
+The main notes link the full comparison and include the Android updater fields once when the APK ships.
+Use `oneios-tool release-notes VERSION --no-kit` to preview a runtime without a companion.
+
+The publisher verifies remote checksums on the drafts before making them public at HEAD. The SAPD kit has
+a separate draft and tag. If publishing fails after draft creation, inspect the drafts before retrying.
+The tag workflow skips a release already published by the local tool.
 
 ```sh
 git pull --ff-only --tags origin main

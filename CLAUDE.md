@@ -15,7 +15,7 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > 2. Fix the cause in our code. Look for leaks, busy loops, polling without a sleep, the same event sent again and
 >    again (iOS redraws or asks again), work repeated per frame or per key, and slow paths (a syscall here costs about
 >    70 us, a page fault about 30 us: 20-30 times an iPhone).
-> 3. Say what the fix changes, how it was tested (host tests), and which phone lines prove it.
+> 3. In the handoff, say what the fix changes, which host tests ran and which phone log lines prove it.
 >
 > A lasting tool (an `oneios-tool` command, a cheap log line that stays on) is fine; a one-boot probe is not. Give
 > this rule to every helper you start. Do not leave a task half done: finish it, or say exactly what is left.
@@ -39,13 +39,13 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > test-kernel or `--mode bench` boots) to check a change, unless the owner asks for it. Run the fast host tests
 > (`runtime/host-tests.sh`, whose qemu `boot` part now runs only with `QEMU=1`; `kernel/tests/host.sh`, unit tests),
 > build, and test directly on the phone attached to this machine (`adb devices -l`, `oneios-tool phone`): the phone is
-> the test. If no phone is currently attached, say "not booted" and list what to stage and the proof lines.
+> the test. If no phone is currently attached, say "not booted" in the handoff and list what to stage and the proof lines.
 
 > **Device testing is non-mandatory for issue fixes; close fixed issues automatically (2026-12-21).** Do not block
 > fixing or closing issues on device/phone testing unless the owner explicitly asks for device testing in that session.
 > When a PR fixes issues, include GitHub closing keywords (`Closes #N` / `Fixes #N`) in the PR description so merging
-> closes them automatically. Continue noting clearly in PRs and release notes whether changes were host-tested only or
-> phone-booted.
+> closes them automatically. In PRs, technical docs and handoffs, distinguish host tests from phone boots.
+> Name the devices tested and include the evidence for each result.
 
 > **No unbooted S24 Ultra default flips in releases (2026-11-29).** Never change an S24 Ultra default
 > (`runtime/xnuhost/src/config.rs`, `kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp`,
@@ -57,8 +57,8 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > in the applicable shipping device/backend defaults rather than leaving them opt-in indefinitely. Existing installs
 > should pick up the new behavior with the runtime update, without a new setting or image rebuild unless the change
 > actually requires one. Preserve explicit user settings; keep an off switch or documented rollback for higher-risk
-> changes, and report the devices and validation level. Scope device-specific changes to the appropriate profile.
-> Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
+> changes, and record the devices and validation level in the handoff. Scope device-specific changes to the appropriate
+> profile. Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
 
 > **Keep the battery safeguard on by default (2026-12-16).** In Android takeover, a battery reading at or above
 > 55 C must request return to One UI on every device and hold the 60% CPU ceiling (or a stricter cap) until
@@ -71,10 +71,18 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > `624bab3`) as a stopgap without asking the owner first. `oneios-tool release` defaults to `metal2vulkan-rt` and
 > refuses publishing legacy `624bab3` without `ONEIOS_ALLOW_LEGACY_METAL=1`.
 
-> **Always include a changelog with commit/PR links on updates (2026-11-29).** Every release, GitHub release note,
-> tracker update, and user-facing update summary must include a clear categorized changelog of what changed, with
-> clickable links to the corresponding commits and PRs whenever possible (and an explicit note on what was phone-booted
-> vs host-tested only).
+> **Write short, categorized changelogs (2026-12-26).** For releases, tracker updates and user-facing summaries,
+> describe what changed for users and link each change to the relevant PR or commit whenever possible.
+> Keep host and device results in tracker updates and handoffs.
+>
+> **Public GitHub release notes.** Write the main body in `docs/changelogs/v<VERSION>.md` and kit changes alone in
+> `docs/changelogs/sapd-kit-<VERSION>.md`. GitHub supplies the title. Use one sentence case `##` heading per relevant
+> topic and short, plain bullets with inline links. Keep important migration warnings and compatibility limits.
+> Omit emojis, duplicate headings, routine install or matching kit reminders, validation and phone status, test counts,
+> logs, checksums, build or CI metadata and raw commit lists.
+> Let the CLI add full comparison links. When an APK is present, it also adds one line for the Android updater
+> containing `versionName **<name>**, versionCode **<code>**`. Leave both out of the source files.
+> [Preview both bodies](docs/building.md#public-release-notes) with `oneios-tool release-notes` before publishing.
 
 > **Run `cargo fmt` after every Rust edit (2026-12-08).** Immediately after modifying any Rust code, run
 > `cargo fmt --all` on each touched workspace (`runtime`, `tools/oneios-tool`, `tools/oneios-gui`, `tools/sapd`) using

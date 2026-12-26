@@ -102,15 +102,36 @@ the client does not inherit your shell's PATH.
 ### Local releases
 
 Run the host tests separately before releasing. `oneios-tool release VERSION --skip-tests --build-only`
-builds and verifies the runtime, OneiOS APK and SAPD kit and writes linked release notes to
-`out/release-local/VERSION/`. The APK lane checks the full application ID `com.akshaynexus.oneios` and publishes
+builds and verifies the runtime, OneiOS APK and SAPD kit. It writes `notes.md` and, for the kit, `kit-notes.md`
+in `out/release-local/VERSION/`. The APK lane checks the full application ID `com.akshaynexus.oneios` and produces
 `OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The runtime lane compares all four shared compatibility libraries and `oneios-anisetted`
 in every runtime add-on against the archive-verified kit. A mismatch stops publication even if both
 copies pass their individual signature checks. The runtime includes Hosted
 XNU, iKernel, Gunyah host files, the pinned kernels and guest plug-ins by default. Add `--gunyah-guest-kit`
-for the optional guest seed. The same command without `--build-only` publishes; see
-[releasing from a build machine](../../docs/releases.md#releasing-from-a-build-machine).
+for the optional guest seed. Omit `--build-only` to
+[publish from a build machine](../../docs/releases.md#releasing-from-a-build-machine).
 The terminal shows live per-lane progress. Each lane also writes a log.
+
+### Preview release notes
+
+`oneios-tool release-notes` prints Markdown to stdout without building or publishing. The first command
+previews the main release with an APK. The second previews just the SAPD kit.
+
+```sh
+oneios-tool release-notes 0.1.121 --apk-version 0.5.259 --apk-code 388
+oneios-tool release-notes 0.1.121 --kit
+```
+
+The main release reads `docs/changelogs/v<VERSION>.md`. The `--kit` option reads
+`docs/changelogs/sapd-kit-<VERSION>.md` for kit changes alone. A missing file triggers a short summary
+grouped into fixes and updates. The CLI adds a comparison link to the main notes and a link back to
+them from the kit. Use `--no-kit` to omit the companion link. Supply `--apk-version` and `--apk-code` together
+only for a release with an APK. In this example the CLI adds one line containing
+`versionName **0.5.259**, versionCode **388**` for the Android updater.
+
+GitHub supplies the title. Follow the [release notes example](../../docs/building.md#public-release-notes)
+for migration warnings, sentence case `##` headings and short bullets linking changes to PRs or commits.
+Keep host and device evidence in PRs, technical docs and handoffs.
 
 ### Native Rust ikernel build (Alpha)
 
@@ -433,9 +454,9 @@ Exit status: 0; 1 for anything that stopped it (`build kit: WHY` on standard err
 beside the package lane) and takes `--package-version` as its version: it packs what the guest lane built into
 `out/sapd` and what the helpers lane built into `out/userland/helpers`, and builds nothing again. The archive goes
 to `out/kit/<version>/`. `--no-kit` leaves the lane out (a machine without the iOS cross toolchain, ldid and
-codesign_allocate); `--no-sapd` leaves it out too, since there is nothing to pack. `oneios-tool release`'s
-kit lane is this command (`--out` its files folder, `--work` its kit folder) plus the upload: the kit release is
-published with the same linked changelog as the main release and a line saying the kit is host-tested only.
+codesign_allocate). `--no-sapd` leaves it out too, since there is nothing to pack. The `oneios-tool release`
+kit lane runs this command with its files folder as `--out` and its kit folder as `--work`. It publishes
+the archive as a separate prerelease with [kit-specific notes](#preview-release-notes).
 
 ## serve: one process for the app (the protocol)
 

@@ -1,5 +1,6 @@
 //! Host-side release orchestration. Component builders still own their build and validation logic.
 mod apk;
+pub(crate) mod notes;
 mod publish;
 mod runtime;
 

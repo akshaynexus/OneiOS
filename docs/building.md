@@ -2624,12 +2624,40 @@ Any missing or different file stops the release, including a local `--build-only
 The same kit command is a lane of `oneios-tool build all` (`--no-kit`, or `--no-sapd`, leaves it
 out), which packs what the guest and helpers lanes already built. The lane needs the iOS cross
 toolchain of section 9 (`scripts/setup/ios-toolchain.sh`), `ldid`, `codesign_allocate`, and network access to the
-pinned hakios inject sources and to Unicorn's 2.1.4 release tarball; `--no-kit` leaves the lane out, and the release
-notes then say that the phone cannot fetch the SAPD kit of this version. A kit that cannot be built or uploaded fails
-the release. It is published after the main release as a pre-release of its own, `sapd-kit-<VERSION>`, so that it
-never becomes `releases/latest`, which the app reads for the runtime package, with the same linked changelog block
-as the main release and a line saying it is host-tested only: [releases.md](releases.md), "The SAPD
-kit", and [sapd.md](sapd.md).
+pinned hakios inject sources and to Unicorn's 2.1.4 release tarball. With `--no-kit`, the phone cannot fetch a
+kit for this version. When the kit is enabled, a build or upload failure stops the release. The CLI publishes
+[`sapd-kit-<VERSION>`](releases.md#the-sapd-kit) after the main release as a separate prerelease with its own notes.
+This keeps `releases/latest` pointing to the runtime. See [SAPD](sapd.md) for details.
+
+### Public release notes
+
+Write the main GitHub release body in `docs/changelogs/v<VERSION>.md`. Put only SAPD kit changes in
+`docs/changelogs/sapd-kit-<VERSION>.md`. GitHub supplies each title. Lead with any important migration warning
+or compatibility limit. Use one sentence case `##` heading per relevant topic and short, plain bullets.
+Link the affected feature or action to its PR or commit. This example uses changes from 0.1.121.
+
+```markdown
+> Keep OneOS installed until you [import your settings](https://github.com/akshaynexus/OneOS/commit/082a4c2d)
+> on first launch of OneiOS.
+
+## Updates and storage
+
+- iKernel on iOS 27.3 no longer asks for [Hosted XNU updates](https://github.com/akshaynexus/OneOS/commit/226675a5).
+
+## Messages
+
+- Restored [SMS alerts](https://github.com/akshaynexus/OneiOS/pull/580) after upgrades on cellular devices.
+```
+
+Skip duplicate headings, emojis, routine installation steps and matching kit reminders. Keep validation results,
+phone status, test counts and logs in PRs, technical docs and handoffs. Leave checksums, build and CI metadata
+and raw commit lists out of both public bodies.
+
+The CLI links the full comparison from the main release. Use `--no-kit` to omit the companion link.
+When the release includes an APK, the CLI also adds one line for the Android
+updater, such as `versionName **0.5.259**, versionCode **388**`. Leave these generated details out of the curated
+files. If a file is missing, the CLI generates a short summary grouped by topic for that release.
+Use the [preview commands in section 10](#10-rust-tools-oneios-tool) to review each body before publishing.
 
 ## 9. iOS user-space code (executables, dylibs, bundles): Xcode on macOS, a cross toolchain on Linux
 
@@ -2907,6 +2935,15 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+`oneios-tool release-notes` prints the [public release notes](#public-release-notes) as Markdown to stdout
+without building or publishing. Supply both APK fields for the main release when it includes the app.
+Use `--kit` to preview the separate SAPD kit body.
+
+```sh
+oneios-tool release-notes 0.1.121 --apk-version 0.5.259 --apk-code 388
+oneios-tool release-notes 0.1.121 --kit
+```
 
 Run `oneios-tool build ikernel guest --guest-parts boot-guard` to build and sign the arm64e
 [S25 FE startup guard](native-runtime.md#s25-fe-springboard-startup) on its own. The full guest
