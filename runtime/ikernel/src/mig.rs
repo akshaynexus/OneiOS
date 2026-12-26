@@ -360,8 +360,8 @@ fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
             2
         }
         5 => {
-            // HOST_PRIORITY_INFO
-            let v: [i32; 8] = [31, 47, 31, 0, 4, 63, 80, 127];
+            // HOST_PRIORITY_INFO: kernel, system, server, user, depress, idle, min, max.
+            let v: [i32; 8] = [80, 80, 64, 31, 0, 0, 0, 79];
             let n = if cap < 8 { cap } else { 8 };
             out[..n as usize].copy_from_slice(&v[..n as usize]);
             n
@@ -1818,6 +1818,16 @@ mod tests {
         assert_eq!(words[5], id + 100);
         assert_eq!(words[1], n);
         words[..n as usize / 4].to_vec()
+    }
+
+    #[test]
+    fn host_info_priority_fields_follow_xnu_order() {
+        let expected = [80, 80, 64, 31, 0, 0, 0, 79];
+        for cap in 0..=9 {
+            let reply = wire_reply(MIG_host_info, Kobj::kHost, 0, &[5, cap]);
+            assert_eq!(reply[9], cap.min(8));
+            assert_eq!(&reply[10..], &expected[..cap.min(8) as usize]);
+        }
     }
 
     #[test]
