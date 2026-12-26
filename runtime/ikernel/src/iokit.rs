@@ -3923,9 +3923,13 @@ fn ool_reply(out: &mut ReplySpec, bytes: Vec<u8>) {
 struct FrontBuffer {
     id: u32,
     picture: hostlink::Picture,
+    retired: bool,
+    missed_scan: bool,
 }
 // its fields under the lock
 static g_front: Mutex<FrontBuffer> = Mutex::new(FrontBuffer {
+    retired: false,
+    missed_scan: false,
     id: 0,
     picture: hostlink::Picture { pixels: core::ptr::null(), width: 0, height: 0, bytes_per_row: 0, rgba16f: false },
 });
@@ -3948,11 +3952,15 @@ thread_local! {
 fn front_lock(out: &mut hostlink::Picture) -> bool {
     let id;
     {
-        let f = front();
+        let mut f = front();
         id = f.id;
+        if id == 0 {
+            f.missed_scan |= f.retired;
+            return false;
+        }
         let mut lay = iosurface::Props::default();
         let mut base: *mut c_void = core::ptr::null_mut();
-        if id == 0 || !iosurface::hold(id, &mut lay, &mut base) {
+        if !iosurface::hold(id, &mut lay, &mut base) {
             return false;
         }
         *out = f.picture;
@@ -3965,6 +3973,21 @@ fn front_lock(out: &mut hostlink::Picture) -> bool {
     }
     true
 }
+// A concurrent scan holds a separate reference. Stop new scans before
+// releasing the producer's fence and drop our hold outside the front lock.
+fn retire_front() {
+    let old = {
+        let mut f = front();
+        if f.id == 0 {
+            return;
+        }
+        f.retired = true;
+        f.picture.pixels = core::ptr::null();
+        std::mem::take(&mut f.id)
+    };
+    iosurface::unhold(old);
+}
+
 fn front_unlock() {
     let id = t_front_read.with(|t| t.replace(0));
     if id != 0 {
@@ -4071,6 +4094,8 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     }
     if let Some(picture) = cpu_picture(surface) {
         let mut f = front();
+        f.retired = false;
+        let missed_scan = std::mem::take(&mut f.missed_scan);
         if f.id != surface.id {
             let old = f.id;
             f.id = std::mem::take(&mut surface.id); // transfer the queued swap's hold to the CPU front
@@ -4084,8 +4109,8 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
         }
         hostlink::set_scanout(front_lock, front_unlock);
         result.has_cpu_front = true;
-        if !result.on_host {
-            hostlink::changed(false);
+        if !result.on_host || missed_scan {
+            hostlink::changed(result.on_host);
         }
     }
     if result.on_host || result.has_cpu_front {
@@ -4470,7 +4495,7 @@ fn frames_note(taken_ms: u64, queued_ms: u64) {
 /// Mailbox-coalesce queued non-blank swaps so a temporary GPU stall (e.g. heavy wallpaper or
 /// Liquid Glass pass) never leaves `show_swaps` draining dozens of stale frames sequentially.
 /// Move stale swaps out whole so releasing surface holds cannot block the queue lock.
-/// The caller retains their retire events until the newest swap is ready.
+/// The caller retires evented swaps in order when a hidden front must be freed first.
 fn pop_coalesced_swap(queue: &mut VecDeque<Swap>, superseded: &mut Vec<Swap>) -> Option<Swap> {
     let mut swap = queue.pop_front()?;
     if !swap.blank {
@@ -4506,6 +4531,52 @@ fn enqueue_blank_swap(queue: &mut VecDeque<Swap>) {
     queue.push_back(Swap { blank: true, signals: dropped_signals, ..Default::default() });
 }
 
+const HIDDEN_RETRY_NS: u64 = 100_000_000;
+
+fn fast_retire_hidden(last: u64, now: u64, on_host: bool, older: &[Swap], next: &Swap) -> bool {
+    let evented = |s: &Swap| {
+        !s.blank
+            && s.unresolved_waits == 0
+            && s.unresolved_signals == 0
+            && (!s.waits.is_empty() || !s.signals.is_empty())
+    };
+    !on_host
+        && last != 0
+        && now.saturating_sub(last) < HIDDEN_RETRY_NS
+        && !older.is_empty()
+        && evented(next)
+        && next.surface.as_ref().and_then(cpu_picture).is_some()
+        && older.iter().all(evented)
+}
+
+// The compositor may be waiting to reuse the current front to finish
+// rendering the first stale swap. Release that front before any waits.
+fn retire_hidden_chain(
+    shown: &mut Vec<SwapEvent>,
+    older: &mut Vec<Swap>,
+    mut release: impl FnMut(),
+    mut wait: impl FnMut(&SwapEvent),
+    mut signal: impl FnMut(&SwapEvent),
+) {
+    if !shown.is_empty() {
+        release();
+        for e in shown.drain(..) {
+            signal(&e);
+        }
+    }
+    for old in older.drain(..) {
+        for e in &old.waits {
+            wait(e);
+        }
+        for e in &old.signals {
+            signal(e);
+        }
+        if let Some(client) = old.frame_info.upgrade() {
+            client.completed(old.id, 0);
+        }
+    }
+}
+
 extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     // SwapEnd starts this worker once per process. Publish readiness outside the frame loop.
     if program_name() == b"backboardd\0" {
@@ -4516,6 +4587,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     let mut settle = false;
     let mut shown_surface = None; // the GPU can keep the source when it gives no copy notice
     let mut superseded = Vec::new();
+    let mut last_attempt_ns = 0;
     loop {
         let (mut swap, taken_ns) = {
             let mut hold = swaps_lock();
@@ -4550,6 +4622,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             (swap, taken_ns)
         };
         if swap.blank {
+            last_attempt_ns = 0;
             // The GPU's host shows the surface no longer, so the compositor may let go of it.
             if (shown_surface.is_some() || g_front_on_host.load(Ordering::SeqCst))
                 && gpu::present_surface(0, None, 0, 0)
@@ -4567,13 +4640,34 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             settle = false;
             continue;
         }
-        for old in &mut superseded {
-            old.surface = None;
+        if fast_retire_hidden(
+            last_attempt_ns,
+            taken_ns,
+            shown_surface.is_some() || g_front_on_host.load(Ordering::SeqCst),
+            &superseded,
+            &swap,
+        ) {
+            retire_hidden_chain(
+                &mut shown,
+                &mut superseded,
+                retire_front,
+                |e| {
+                    gpu::event_wait(e.name, e.value, kSwapWaitMs);
+                },
+                swap_event_signal,
+            );
+        } else {
+            for old in &mut superseded {
+                old.surface = None;
+            }
         }
         let by_host = gpu::present() && !gpu::is_nativemetal();
         let here = swap.waits_here(by_host && crate::features::on(crate::features::Feature::QueuedPresent));
         let ready = swap.waits[..here].iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
         let result = show_swap(&mut swap, by_host, ready);
+        if ready {
+            last_attempt_ns = frames_now_ns();
+        }
         let ready = ready && !result.not_rendered;
         // Superseded swaps were submitted before `swap`; once `swap` has completed (or timed out),
         // release their retire events so the compositor can reuse their surfaces immediately.
@@ -4847,6 +4941,11 @@ struct FrameInfoClient {
 
 impl FrameInfoClient {
     fn presented(&self, id: u32) {
+        self.completed(id, commpage::absolute_time());
+    }
+
+    // Zero denotes a retired frame that never reached scanout.
+    fn completed(&self, id: u32, presented_at: u64) {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
@@ -4855,7 +4954,7 @@ impl FrameInfoClient {
         if ipc::port_is_receive(self.port) && ipc::peek(self.port, &mut pending, None) {
             return;
         }
-        let args = [1, u64::from(id), commpage::absolute_time()];
+        let args = [1, u64::from(id), presented_at];
         for disposition in [kMachMsgTypeMakeSend, kMachMsgTypeCopySend] {
             let msg = async_message(self.port, disposition, &self.reference, &args);
             if ipc::kernel_send(self.port, disposition, &msg[..100 + 8 * args.len()], 0)
@@ -10811,6 +10910,44 @@ mod tests {
         assert_eq!(swap.waits_here(true), 2);
         swap.waits.clear();
         assert_eq!(swap.waits_here(true), 0);
+    }
+
+    #[test]
+    fn hidden_evented_replacements_retire_before_waiting_for_reused_surfaces() {
+        let event = |name| SwapEvent { name, value: 1 };
+        let mut shown = vec![event(1)];
+        let mut older = vec![Swap { waits: vec![event(2)], signals: vec![event(3)], ..Default::default() }];
+        let mut next = Swap { waits: vec![event(4)], ..Default::default() };
+        assert!(!fast_retire_hidden(1, 2, false, &older, &next));
+        let layout = iosurface::Props {
+            width: 1,
+            height: 1,
+            element_width: 1,
+            element_height: 1,
+            bytes_per_row: 4,
+            bytes_per_element: 4,
+            pixel_format: 0x42475241,
+            alloc_size: 4,
+            ..Default::default()
+        };
+        next.surface = Some(SwapSurface { id: 0, base: 0, transfer: 0, layout });
+        assert!(!fast_retire_hidden(1, 2, true, &older, &next));
+        assert!(!fast_retire_hidden(0, 2, false, &older, &next));
+        assert!(!fast_retire_hidden(1, 1 + HIDDEN_RETRY_NS, false, &older, &next));
+        next.blank = true;
+        assert!(!fast_retire_hidden(1, 2, false, &older, &next));
+        next.blank = false;
+        assert!(fast_retire_hidden(1, HIDDEN_RETRY_NS, false, &older, &next));
+        let order = std::cell::RefCell::new(Vec::new());
+        retire_hidden_chain(
+            &mut shown,
+            &mut older,
+            || order.borrow_mut().push(0),
+            |e| order.borrow_mut().push(e.name),
+            |e| order.borrow_mut().push(e.name),
+        );
+        assert_eq!(order.into_inner(), [0, 1, 2, 3]);
+        assert!(shown.is_empty() && older.is_empty());
     }
 
     #[test]

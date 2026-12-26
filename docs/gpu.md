@@ -134,6 +134,13 @@ frame is still queued. Event-bearing swaps keep their fence handling.
 Compare `SwapBegin` paced and timed-out counts, coalesced swaps and KMS
 intervals. Use `ikernel-swap-pacing=0` to restore unrestricted submission.
 
+When the GPU host is not showing the front buffer, a two-buffer compositor can
+need the front back before its next render fence can fire. Within 100 ms of a
+presentation attempt, the native swap worker can retire that front before waiting
+on superseded evented swaps. It requires a valid replacement layout, preserves
+fence order and notifies a reader that missed the front during retirement.
+Host scanout, blank barriers and ordinary unfenced swaps keep their existing path.
+
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
 attachments before Reims processes them. This keeps the packed XR layout
