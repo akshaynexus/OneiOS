@@ -1398,9 +1398,14 @@ fn mkdir_entry(r: &mut dyn VolumeReader, id: u64, path: &Path, dirs: Option<&mut
     Ok(())
 }
 
+struct DirectoryWalk<'a> {
+    stop: &'a AtomicBool,
+    visited: HashSet<u64>,
+}
+
 impl Extractor<'_> {
     fn dir(&mut self, r: &mut dyn VolumeReader, id: u64, dest: &Path, rel: &str, stop: &AtomicBool) -> Result<()> {
-        self.walk_dir(r, id, dest, rel, stop, &mut HashSet::new())
+        self.walk_dir(r, id, dest, rel, &mut DirectoryWalk { stop, visited: HashSet::new() }, 0)
     }
 
     fn walk_dir(
@@ -1409,14 +1414,17 @@ impl Extractor<'_> {
         id: u64,
         dest: &Path,
         rel: &str,
-        stop: &AtomicBool,
-        ancestors: &mut HashSet<u64>,
+        walk: &mut DirectoryWalk<'_>,
+        depth: usize,
     ) -> Result<()> {
+        let stop = walk.stop;
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        if ancestors.len() > 256 || !ancestors.insert(id) {
-            return Err(errorf!("{rel}: APFS directory cycle or excessive depth"));
+        // APFS permits hard links to files only. Rewalking a directory on
+        // another branch can expand a tiny graph into an exponential tree.
+        if depth > 256 || !walk.visited.insert(id) {
+            return Err(errorf!("{rel}: APFS directory cycle, repeated directory or excessive depth"));
         }
         let mut entries = r.read_dir_id(id).map_err(|e| errorf!("{rel}: {e}"))?;
         if let Some(filter) = &self.opts.filter {
@@ -1425,7 +1433,6 @@ impl Extractor<'_> {
         if !rel.is_empty() {
             if entries.is_empty() {
                 self.jobs.push(FileJob { id, path: dest.to_path_buf(), rel: rel.to_string(), first: None }, stop);
-                ancestors.remove(&id);
                 return Ok(());
             }
             mkdir_entry(r, id, dest, Some(&mut self.dirs)).map_err(|e| errorf!("{rel}: {e}"))?;
@@ -1443,7 +1450,7 @@ impl Extractor<'_> {
             let path = dest.join(&ent.name);
             match ent.kind {
                 DT_DIR => {
-                    self.walk_dir(r, ent.id, &path, &child_rel, stop, ancestors)?;
+                    self.walk_dir(r, ent.id, &path, &child_rel, walk, depth + 1)?;
                 }
                 DT_LNK => {
                     let target = r.readlink(ent.id).map_err(|e| errorf!("{child_rel}: {e}"))?;
@@ -1463,7 +1470,6 @@ impl Extractor<'_> {
                 }
             }
         }
-        ancestors.remove(&id);
         Ok(())
     }
 
@@ -2175,9 +2181,11 @@ mod tests {
             };
             ext.dir(volume, 1, root.path(), "", &AtomicBool::new(false))?;
             queue.close();
-            assert!(queue.pop().is_none());
+            assert!(queue.pop().is_none(), "unexpected queued entry");
             Ok::<(), Error>(())
         };
+        v.dirs.insert(1, vec![entry(2, "a", DT_DIR), entry(2, "b", DT_DIR)]);
+        assert!(walk(&mut v).unwrap_err().to_string().contains("repeated directory"));
         v.dirs.insert(1, vec![entry(2, "sub", DT_DIR)]);
         v.dirs.insert(2, vec![entry(1, "cycle", DT_DIR)]);
         assert!(walk(&mut v).unwrap_err().to_string().contains("cycle"));
