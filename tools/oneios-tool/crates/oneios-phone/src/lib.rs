@@ -37,6 +37,10 @@ pub mod sparse;
 pub mod speed;
 pub mod standby;
 mod typing;
+/// Send a bounded line through the native keyboard link without exposing it in process arguments.
+pub fn send_text(serial: Option<&str>, text: &str) -> anyhow::Result<()> {
+    typing::send_text(serial, text)
+}
 pub mod wifi;
 
 pub use checks::{checks_main, ChecksCli};

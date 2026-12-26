@@ -3318,6 +3318,10 @@ with one thread and 0.59 s with four (the same tree); the stage's SHA-256 check 
 `ffbe95f7...`, and the same 24 files). The disk and one large file's SHA-256 bound the rest (README "Measured on
 the Linux PC").
 
+`oneios-tool mcp` serves phone controls over stdio. It uses the phone library's native keyboard link for
+typing and the `oneios-tool phone` commands for other actions. Run `cargo test -p oneios-mcp` from
+`tools/oneios-tool` for the synthetic tests. See [the CLI README](../tools/oneios-tool/README.md) for setup.
+
 ## 11. Desktop GUI (`tools/oneios-gui`)
 
 `tools/oneios-gui` (**OneiOS Studio**) is a standalone desktop companion for `oneios-tool` and OneiOS's host scripts,

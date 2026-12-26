@@ -74,6 +74,28 @@ require a handset or iOS SDK.
 
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
+## mcp: the phone's screen as a Model Context Protocol server
+
+`oneios-tool mcp` serves phone controls over stdio. Actions use the phone commands and typing uses the same
+native keyboard link as `phone inject text`. Set `ONEIOS_TOOL` to override the executable used for commands.
+
+| Tool | Runs | Notes |
+|---|---|---|
+| `screenshot` | `phone screenshot --out FILE` | the PNG comes back as MCP image content and the path as text |
+| `tap(x, y)` | `phone inject tap X Y` | percent of the screen, 0 to 100 |
+| `type(text)` | native keyboard link | one line of printable US ASCII (1 to 128 characters) into the focused field; never sends Return |
+| `power_button` | `phone inject power` | the guest's power key, once |
+| `swipe(x1, y1, x2, y2, steps?, ms?)` | `phone inject swipe ...` | defaults 12 steps over 200 ms |
+| `seq(steps[])` | each step in order | steps are the tools above (`tap`, `type`, `power_button`, `swipe`, `screenshot`); the sequence stops at the first failing step |
+| `set_serial(serial)` | - | pins the adb serial (`--serial`) for every later call; `null` returns to the default selection |
+
+Every action tool takes `screenshot: true` to capture the screen right after the action and return the image
+with the result: one call is action plus visual confirmation. Spawned phone commands have a 120 s timeout.
+Tests are synthetic (a stand-in `oneios-tool` script): `cargo test -p oneios-mcp`.
+
+Configure an MCP client to run `oneios-tool` with the argument `mcp`. Use the absolute executable path when
+the client does not inherit your shell's PATH.
+
 ### Local releases
 
 `oneios-tool release VERSION --build-only` builds and verifies the runtime, OneOS APK and SAPD kit, runs
