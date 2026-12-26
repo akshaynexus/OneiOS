@@ -7185,6 +7185,55 @@ fn apfs_members<'a>(nodes: &'a [Node], container: &'a Node) -> impl Iterator<Ite
     container.children.iter().filter_map(|&idx| nodes.get(idx as usize)).filter(|n| n.cls == b"AppleAPFSVolume")
 }
 
+fn apfs_space_info(nodes: &[Node], container: &Node, size: u64, free: u64) -> Option<Value> {
+    let disk = nodes.get(container.parent as usize)?.props.get(b"BSD Name")?;
+    if disk.t != T::kString || disk.s.is_empty() {
+        return None;
+    }
+    let mut info = Value { t: T::kDict, ..Value::default() };
+    let mut volumes = 0;
+    for volume in apfs_members(nodes, container) {
+        let Some(name) = volume.props.get(b"BSD Name").filter(|v| v.t == T::kString && !v.s.is_empty()) else {
+            continue;
+        };
+        let role = num_of(&volume.props, b"RoleValue");
+        let mut entry = Value { t: T::kDict, ..Value::default() };
+        set_prop(&mut entry, b"Role", make_num(role, 32));
+        for (key, value) in [
+            (b"fs_free".as_slice(), free),
+            (b"fs_quota", 0),
+            (b"fs_reserve", 0),
+            (b"fs_size", size),
+            (b"fs_used", crate::bsd_fs::storage::apfs_used(role, size, free)),
+        ] {
+            set_prop(&mut entry, key, make_num(value, 64));
+        }
+        set_prop(&mut info, &name.s, entry);
+        volumes += 1;
+    }
+    let mut totals = Value { t: T::kDict, ..Value::default() };
+    set_prop(&mut totals, b"Max volume count", make_num(100, 32));
+    set_prop(&mut totals, b"Volume count", make_num(volumes, 32));
+    set_prop(&mut totals, b"blksize", make_num(4096, 32));
+    for (key, value) in
+        [(b"free".as_slice(), free), (b"reserve", 0), (b"size", size), (b"used", size.saturating_sub(free))]
+    {
+        set_prop(&mut totals, key, make_num(value, 64));
+    }
+    info.dict.insert(0, (disk.s.clone(), totals));
+    Some(info)
+}
+
+fn reply_apfs_space(out: &mut ReplySpec, info: &Value) {
+    let mut bytes = Vec::new();
+    xml(&mut bytes, info);
+    bytes.push(0);
+    ool_reply(out, bytes);
+    out.inband(&[]);
+    out.u32(0);
+    out.u32(out.ool_len);
+}
+
 // Selector 44 returns indices into the same list as selector 9. Only
 // actual volumes count, even when a container has other child services.
 fn apfs_group(nodes: &[Node], container: &Node, input: &[u8], output: &mut [u8]) -> Result<u32, i32> {
@@ -8345,6 +8394,45 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             true
         }
+        2872 => {
+            // io_connect_method_var_output. APFSExtendedSpaceInfo expects
+            // NUL-terminated IOCF XML in the kernel-allocated descriptor.
+            let Some(cn) = conn else {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            };
+            let container = &g_nodes()[cn.node as usize];
+            if rd.left() < 8 {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            }
+            let selector = rd.u32();
+            let count = rd.u32() as usize;
+            if count > 16 || rd.left() < count * 8 {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            }
+            if container.cls != b"AppleAPFSContainer" || selector != 8 {
+                out.ret = kIOReturnUnsupported;
+                return true;
+            }
+            let mut hp = [0; path::kMax];
+            // SAFETY: resolved host path and local statfs output buffer.
+            let mut st: libc::statfs = unsafe { core::mem::zeroed() };
+            if path::resolve(c"/private/var", true, &mut hp, None, None) != 0
+                || unsafe { libc::statfs(cbuf(&hp).as_ptr(), &mut st) } != 0
+            {
+                out.ret = kIOReturnNotFound;
+                return true;
+            }
+            let (size, free) = crate::bsd_fs::storage::container_space(&st);
+            if let Some(info) = apfs_space_info(g_nodes(), container, size, free) {
+                reply_apfs_space(out, &info);
+            } else {
+                out.ret = kIOReturnNotFound;
+            }
+            true
+        }
         2865 | 2866 => {
             // io_connect_method, io_connect_async_method
             // The GPU bundle's calls are every frame's: in the log only with the traps.
@@ -9278,6 +9366,38 @@ mod tests {
         assert_eq!(sizes(&update), [PLACEHOLDER]);
         apply_disk_size(&mut update, Some(HOST_SIZE), DiskProfile::Phone { update: true });
         assert_eq!(sizes(&update), [HOST_SIZE]);
+    }
+
+    #[test]
+    fn apfs_space_output_uses_one_shared_pool_and_a_terminated_xml_reply() {
+        let mut nodes = vec![
+            Node::default(),
+            Node { parent: 0, children: vec![2, 3, 4, -1], ..Node::default() },
+            Node { cls: b"AppleAPFSVolume".to_vec(), ..Node::default() },
+            Node::default(),
+            Node { cls: b"AppleAPFSVolume".to_vec(), ..Node::default() },
+        ];
+        set_prop(&mut nodes[0].props, b"BSD Name", vstr(b"disk1"));
+        for (index, role, name) in [(2, 1, b"disk1s1"), (4, 0x40, b"disk1s2")] {
+            set_prop(&mut nodes[index].props, b"BSD Name", vstr(name));
+            set_prop(&mut nodes[index].props, b"RoleValue", make_num(role, 32));
+        }
+        let info = apfs_space_info(&nodes, &nodes[1], 10_000, 3_500).unwrap();
+        assert_eq!(num_of(info.get(b"disk1").unwrap(), b"Volume count"), 2);
+        assert_eq!(num_of(info.get(b"disk1").unwrap(), b"used"), 6_500);
+        assert_eq!(num_of(info.get(b"disk1s1").unwrap(), b"fs_used"), 0);
+        assert_eq!(num_of(info.get(b"disk1s2").unwrap(), b"fs_used"), 6_500);
+        let mut out = ReplySpec::default();
+        reply_apfs_space(&mut out, &info);
+        assert!(out.has_ool);
+        assert_eq!(out.payload.len(), 12);
+        assert_eq!(&out.payload[8..], &out.ool_len.to_ne_bytes());
+        // SAFETY: this thread still owns the most recent reply.
+        let bytes = unsafe { core::slice::from_raw_parts(out.ool.cast::<u8>(), out.ool_len as usize) };
+        assert!(bytes.starts_with(b"<dict>"));
+        assert!(bytes.ends_with(b"</dict>\0"));
+        nodes[1].parent = -1;
+        assert!(apfs_space_info(&nodes, &nodes[1], 0, 0).is_none());
     }
 
     #[test]
