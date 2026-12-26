@@ -101,6 +101,7 @@ pub struct Paths {
     pub s25_pdn: bool,
     /// Root of the S26 iOS 24C69 guest, for read-only CommCenter data-SIM selection sync.
     pub s26_slot_preferences_root: Option<String>,
+    pub native_cellular_apn: Option<String>,
     /// Use simulated QRTR/QMUX endpoint (`ONEIOS_BASEBAND_SIM=1`, host tests)
     pub baseband_sim: bool,
     /// Host-served VideoToolbox paravirtualization codec socket (`<scratch>/codec.sock`, empty to disable)
@@ -168,6 +169,7 @@ impl Default for Paths {
             baseband_enabled: false,
             s25_pdn: false,
             s26_slot_preferences_root: None,
+            native_cellular_apn: None,
             baseband_sim: false,
             codec_socket: String::new(),
             carplay_enabled: false,
@@ -500,6 +502,7 @@ impl Bridge {
                 self.paths.baseband_sim,
                 native_pdn.then(|| self.paths.scratch.clone()),
                 self.paths.s26_slot_preferences_root.clone(),
+                self.paths.native_cellular_apn.clone(),
             );
         }
         if !self.paths.codec_socket.is_empty() && !self.paths.bin.is_empty() {
