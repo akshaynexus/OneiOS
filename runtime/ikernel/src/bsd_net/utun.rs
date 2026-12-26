@@ -1087,6 +1087,15 @@ pub(crate) fn process_exit(pid: i32) {
     }
 }
 
+fn pump_events(pending_read: usize, pending_write: usize) -> i16 {
+    let read = if pending_read == 0 { POLLIN } else { 0 };
+    read | if pending_write != 0 { libc::POLLOUT } else { 0 }
+}
+
+fn terminal_read(n: isize, error: impl FnOnce() -> c_int) -> bool {
+    n == 0 || (n < 0 && !matches!(error(), libc::EAGAIN | libc::EINTR))
+}
+
 fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
     let owner_pid = crate::proc::self_pid();
     let header = if flags & 4 != 0 { 20 } else { 4 };
@@ -1101,8 +1110,8 @@ fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
         loop {
             // Keep at most one packet in each direction. Stop reading that
             // direction until its destination can accept the entire packet.
-            pollfds[0].events = if out_len == 0 { POLLIN } else { 0 } | if in_len != 0 { libc::POLLOUT } else { 0 };
-            pollfds[1].events = if in_len == 0 { POLLIN } else { 0 } | if out_len != 0 { libc::POLLOUT } else { 0 };
+            pollfds[0].events = pump_events(out_len, in_len);
+            pollfds[1].events = pump_events(in_len, out_len);
             if poll(pollfds.as_mut_ptr(), 2, -1) < 0 {
                 if errno() == libc::EINTR {
                     continue;
@@ -1116,6 +1125,9 @@ fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
             }
             if out_len == 0 && pollfds[0].revents & POLLIN != 0 {
                 let n = libc::read(tun, outbound[header..].as_mut_ptr().cast(), outbound.len() - header);
+                if terminal_read(n, errno) {
+                    break;
+                }
                 if n > 0 && flags & 1 == 0 {
                     let family = match outbound[header] >> 4 {
                         4 => 2u32,
@@ -1143,7 +1155,7 @@ fn pump(slot: usize, tun: c_int, peer: c_int, flags: u32) {
             }
             if in_len == 0 && pollfds[1].revents & POLLIN != 0 {
                 let n = libc::recv(peer, inbound.as_mut_ptr().cast(), inbound.len(), libc::MSG_DONTWAIT);
-                if n == 0 {
+                if terminal_read(n, errno) {
                     break;
                 }
                 if n > header as isize && flags & 2 == 0 {
@@ -1611,6 +1623,21 @@ mod tests {
         assert!(retire_slot(&mut state, 0, 5).is_none());
         assert_eq!(state.slots[0].owner_pid, 9);
         assert_eq!(state.route_generation, 1);
+    }
+
+    #[test]
+    fn pump_stops_on_terminal_reads_and_applies_independent_backpressure() {
+        assert_eq!(pump_events(0, 0), POLLIN);
+        assert_eq!(pump_events(1, 0), 0);
+        assert_eq!(pump_events(0, 1), POLLIN | libc::POLLOUT);
+        assert_eq!(pump_events(1, 1), libc::POLLOUT);
+        assert!(!terminal_read(5, || panic!("successful reads have no errno")));
+        assert!(!terminal_read(-1, || libc::EINTR));
+        assert!(!terminal_read(-1, || libc::EAGAIN));
+        assert!(terminal_read(0, || libc::EAGAIN));
+        assert!(terminal_read(-1, || libc::EIO));
+        assert!(terminal_read(-1, || libc::ENODEV));
+        assert!(terminal_read(-1, || libc::ECONNRESET));
     }
 
     #[test]

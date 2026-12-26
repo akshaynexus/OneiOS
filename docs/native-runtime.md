@@ -476,7 +476,9 @@ If the process hosting the packet pump dies, its reaper also retires the
 interface and its guest routes, invalidates the route cache and removes
 that tunnel's host rules. A late exit cannot retire another owner's unit.
 The packet bridge keeps one pending packet per direction when a write would
-block, and waits for write readiness before retrying. This bounds buffering
+block, and waits for write readiness before retrying. End of input or a
+permanent read error stops the proxy. Interrupted or temporarily unavailable
+reads return to the readiness wait. This bounds buffering
 while applying backpressure to the sender.
 The worker must start successfully before connect replaces the control
 descriptor. A guest fork closes the child's copies of the private TUN
