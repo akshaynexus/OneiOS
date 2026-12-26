@@ -4,11 +4,11 @@
 
 ### GPU checks and reporting
 
-- [Runtime preflight](https://github.com/akshaynexus/OneiOS/commit/0f8de92780adcdd7fd18ca02fb6b566ac4674def)
+- [Runtime preflight](https://github.com/akshaynexus/OneiOS/commit/86239b02) ([#616](https://github.com/akshaynexus/OneiOS/pull/616))
   stops automatic profiles before Android takeover on known unsupported devices or a confirmed
   hardware Metal limitation. The reason starts with `ONEIOS_GPU_UNSUPPORTED` even when the driver
   printed warnings first. A timeout or missing library keeps its own error.
-- [OneOS #51](https://github.com/akshaynexus/OneOS/pull/51) ([app pin `41357fe6`](https://github.com/akshaynexus/OneOS/commit/41357fe6fce5ded5c3c1f6bf74b206d9355e5ab8))
+- [OneOS #51](https://github.com/akshaynexus/OneOS/pull/51) ([0.5.246, versionCode 375](https://github.com/akshaynexus/OneOS/commit/8205523ad578d647b7a95db8f74bb8d9ec47a105))
   adds the Galaxy A34, A26, Tab A9 and Tab S9 FE Wi-Fi to the existing checks. The app explains the
   refusal, keeps logs available and skips duplicate reports and retries. Use **Check again** after
   a driver change. Return to One UI and local cleanup remain available.
@@ -18,7 +18,8 @@
   directs Mali questions to [#549](https://github.com/akshaynexus/OneiOS/issues/549).
 
 **Validation** — Host-tested only, not booted. The runtime host and package suites, 16 GPU host
-tests, and OneOS JVM suites passed (902 passed, 7 skipped). The tracker build, typecheck and
+tests, and OneOS JVM suites passed (902 passed, 7 skipped). The OneOS 0.5.246 debug APK passed
+the archive checks for all 3,372 entries. The tracker build, typecheck and
 124 local Worker tests passed. The production API description and docs were verified by GET.
 No production report was filed. To verify on a phone, stage this app and runtime with the existing
 image. Expect **GPU not supported** on the [Galaxy A34](https://github.com/akshaynexus/OneiOS/issues/614).
