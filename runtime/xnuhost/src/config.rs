@@ -1847,9 +1847,14 @@ impl Config {
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
             "native-cellular" => self.native_cellular = Some(flag(value)?),
             "native-cellular-apn" => {
-                if value.is_empty()
-                    || value.len() > 100
-                    || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                // Match pdn.c's apn_bytes_valid before opening the radio session.
+                if value.len() > 100
+                    || !value.split('.').all(|label| {
+                        (1..=63).contains(&label.len())
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
                 {
                     return Err(BadSetting.into());
                 }
@@ -3328,6 +3333,8 @@ impl Config {
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "native-cellular"
+            | "native-cellular-apn"
             | "s26-cellular" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {

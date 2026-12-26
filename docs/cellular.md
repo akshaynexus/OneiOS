@@ -727,6 +727,12 @@ An environment override cannot opt another phone in. The host PDN path has
 no iOS-version whitelist; individual guest adaptations still require a verified
 code signature.
 
+The S25 Ultra device row requests native cellular for takeover by default. A saved
+`native-cellular=0` overrides the row. `native-cellular-apn` supplies an optional fallback
+when the modem has provided no attach APN. It accepts up to 100 ASCII bytes in dot-separated
+labels of 1–63 letters or digits with internal hyphens. Invalid labels fail configuration
+before a session starts. These profile and parser checks were tested on the host only.
+
 **Subscription and ownership**
 
 - The backend worker owns one PDN per session generation. Both guest QMUX

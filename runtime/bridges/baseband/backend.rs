@@ -186,8 +186,9 @@ unsafe extern "C" fn nas_available(ctx: *mut c_void, available: bool) {
 struct Pdn(NonNull<c_void>);
 impl Pdn {
     fn open(config: &PdnConfig) -> Option<Rc<Self>> {
-        // SAFETY: create copies the C string and returns a new, uniquely owned session.
         let fallback_apn = config.apn.as_ref().map_or(std::ptr::null(), |apn| apn.as_ptr());
+        // SAFETY: scratch and the optional APN are live CStrings for this call. The constructor
+        // copies both strings (NULL means no fallback) and returns a new, uniquely owned session.
         let raw = unsafe {
             br_pdn_create_with_apn(
                 config.scratch.as_ptr(),

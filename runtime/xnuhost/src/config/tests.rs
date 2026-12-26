@@ -4344,6 +4344,24 @@ fn ikernel_engine_has_no_ram_block_and_no_caps() {
 }
 
 #[test]
+fn cellular_apn_uses_the_modem_label_limits_and_respects_overrides() {
+    let mut config = Config::new();
+    let image = Config::new();
+    let hw = HwSettings::default();
+    config.set("native-cellular", "0").unwrap();
+    config.set("native-cellular-apn", "ims-1.example").unwrap();
+    assert!(config.given_above(&image, &hw, "native-cellular", "1"));
+    assert!(config.given_above(&image, &hw, "native-cellular-apn", "other"));
+    for invalid in ["", "a..b", ".test", "a.", "-a", "a-.b", "a_b", &"a".repeat(64)] {
+        assert!(config.set("native-cellular-apn", invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(config.native_cellular_apn.as_deref(), Some("ims-1.example"));
+    let max = format!("{}.{}", "a".repeat(63), "b".repeat(36));
+    assert!(config.set("native-cellular-apn", &max).is_ok());
+    assert!(config.set("native-cellular-apn", &format!("{max}c")).is_err());
+}
+
+#[test]
 fn s26_cellular_is_explicit_and_master_off_wins() {
     let mut config = Config::new();
     assert!(!config.s26_cellular);
