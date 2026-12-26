@@ -2570,6 +2570,31 @@ mod tests {
     }
 
     #[test]
+    fn clone_copy_completes_short_and_interrupted_writes() {
+        #[derive(Default)]
+        struct ShortWriter(Vec<u8>, bool);
+        impl std::io::Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let len = 2.min(bytes.len());
+                self.0.extend_from_slice(&bytes[..len]);
+                Ok(len)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut dst = ShortWriter::default();
+        let data = b"clone bytes";
+        assert_eq!(copy_stream(&mut &data[..], &mut dst), 0);
+        assert_eq!(dst.0, data);
+        assert_eq!(copy_stream(&mut &data[..], &mut &mut [0u8; 2][..]), libc::EIO);
+    }
+
+    #[test]
     fn getattrlist_and_clone_tree_roundtrip() {
         let base = std::env::temp_dir().join(format!("ikernel-bsdfs-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -3523,6 +3548,23 @@ pub(crate) fn copy_in_path(p: u64, out: &mut [u8]) -> c_int {
 
 static G_FICLONE_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Resume from the current file offsets. Read retries interrupted calls and
+/// write_all completes short writes, treating a zero write as an I/O error.
+pub(crate) fn copy_stream(input: &mut impl std::io::Read, output: &mut impl std::io::Write) -> c_int {
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => return 0,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return e.raw_os_error().unwrap_or(libc::EIO),
+        };
+        if let Err(e) = output.write_all(&buf[..n]) {
+            return e.raw_os_error().unwrap_or(libc::EIO);
+        }
+    }
+}
+
 /// clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
 /// with the guest's modes, extended attributes and (unless the caller is to own the copy)
 /// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
@@ -3637,27 +3679,21 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
                 if errno() == libc::EINTR {
                     continue;
                 }
-                // (not across these file systems, or not this kernel): by hand
-                let mut buf = [0u8; 1 << 16];
-                let mut r;
-                loop {
-                    r = libc::read(in_fd, buf.as_mut_ptr().cast(), buf.len());
-                    if r <= 0 {
-                        break;
-                    }
-                    if libc::write(out_fd, buf.as_ptr().cast(), r as usize) != r {
-                        e = d::err(errno());
-                        break;
-                    }
-                }
-                if r < 0 {
-                    e = d::err(errno());
+                // Both descriptors remain live until the common close below.
+                use std::os::fd::FromRawFd;
+                let mut src = core::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(in_fd));
+                let mut dst = core::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(out_fd));
+                let error = copy_stream(&mut *src, &mut *dst);
+                if error != 0 {
+                    e = d::err(error);
                 }
                 break;
             }
         }
         libc::close(in_fd);
-        libc::close(out_fd);
+        if libc::close(out_fd) != 0 && e == 0 {
+            e = d::err(errno());
+        }
         if e != 0 {
             libc::unlink(dst.as_ptr());
             return e;
