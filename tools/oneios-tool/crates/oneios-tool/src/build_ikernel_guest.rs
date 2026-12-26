@@ -221,6 +221,17 @@ fn replace_once(src: &str, needle: &str, replacement: &str, label: &str) -> Resu
 ///    multi-lens stream creation (Wide, Front, Ultrawide, Telephoto), and full camera control (`SetProperty` ->
 ///    extended `[opcode >= 0x10, len, payload]` packets over `camera.sock` for AF/AE/Bias/ISO/Duration/Zoom/Flash/Torch).
 pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
+    // Only the OneiOS wire loop is replaced. Keep upstream pixel conversion,
+    // scratch ownership and output negotiation on either side of it.
+    fn section<'a>(source: &'a str, begin: &str, end: &str) -> Result<&'a str> {
+        if source.matches(begin).count() != 1 || source.matches(end).count() != 1 {
+            return Err(format!("camera provider: missing or ambiguous {begin:?}..{end:?}"));
+        }
+        let start = source.find(begin).unwrap();
+        let stop = source.find(end).unwrap();
+        source.get(start..stop).ok_or_else(|| format!("camera provider: reversed {begin:?}..{end:?}"))
+    }
+    let bgra = source.contains("#include \"nv12.h\"");
     // #722 added a third stream device. The OneiOS host selects all rear
     // lenses on its existing back stream with ONEIOS_OP_SELECT_ROLE. Keep
     // the two-device --src layout as well as the current port-aware one.
@@ -925,24 +936,41 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "stream_copy preview/still configurations",
     )?;
+    if bgra {
+        out = replace_once(
+            &out,
+            "#include \"nv12.h\"",
+            "#include \"nv12.h\"\n#define ONEIOS_CAMERA_BGRA 1",
+            "camera NV12 conversion",
+        )?;
+        out = replace_once(&out, "      [video release];\n", "", "BGRA split output ownership")?;
+    }
     out = replace_once(
         &out,
-        concat!(
-            "    NSDictionary *output = @{\n",
-            "      @\"NativeWidth\" : @(state->width),\n",
-            "      @\"NativeHeight\" : @(state->height),\n",
-            "      @\"SupportedPixelFormats\" : @[ @0x34323076, @0x34323066 ]\n",
-            "    };\n",
-            "    if (fmt) {\n",
-            "      *out = CFRetain((CFTypeRef) @[ @{\n",
-            "        @\"SupportedOutputs\" :\n",
-            "            @{@\"PrimaryScaler\" : output, @\"StillImage\" : output},"
-        ),
+        if bgra {
+            section(&out, "    NSDictionary *output = @{\n", "\n        @\"SensorWidth\" : @(state->width),")?
+        } else {
+            concat!(
+                "    NSDictionary *output = @{\n",
+                "      @\"NativeWidth\" : @(state->width),\n",
+                "      @\"NativeHeight\" : @(state->height),\n",
+                "      @\"SupportedPixelFormats\" : @[ @0x34323076, @0x34323066 ]\n",
+                "    };\n",
+                "    if (fmt) {\n",
+                "      *out = CFRetain((CFTypeRef) @[ @{\n",
+                "        @\"SupportedOutputs\" :\n",
+                "            @{@\"PrimaryScaler\" : output, @\"StillImage\" : output},"
+            )
+        },
         concat!(
             "    NSDictionary *prevOut = @{\n",
             "      @\"NativeWidth\" : @(prevW),\n",
             "      @\"NativeHeight\" : @(prevH),\n",
+            "#ifdef ONEIOS_CAMERA_BGRA\n",
+            "      @\"SupportedPixelFormats\" : @[ @0x34323076, @0x34323066, @(kCVPixelFormatType_32BGRA) ]\n",
+            "#else\n",
             "      @\"SupportedPixelFormats\" : @[ @0x34323076, @0x34323066 ]\n",
+            "#endif\n",
             "    };\n",
             "    NSDictionary *stillOut = @{\n",
             "      @\"NativeWidth\" : @(state->width),\n",
@@ -1199,9 +1227,15 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     } else {
         "state->portType ?: (front ? @\"PortTypeFront\" : @\"PortTypeBack\")"
     };
-    out = replace_once(
-        &out,
-        &concat!(
+    let original_pump = if bgra {
+        section(
+            &out,
+            "    int64_t first = 0;\n    CMTime base = kCMTimeInvalid;",
+            "\n  }\n  [outputs release];\n  free(scratch.bytes);",
+        )?
+        .to_owned()
+    } else {
+        concat!(
             "    int64_t first = 0;\n",
             "    CMTime base = kCMTimeInvalid;\n",
             "    // The viewfinder and recorder both retain buffers from this continuous output.\n",
@@ -1282,7 +1316,12 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        }\n",
             "      }\n",
             "    }"
-        ).replace("$PORT", port_expr),
+        )
+        .replace("$PORT", port_expr)
+    };
+    out = replace_once(
+        &out,
+        &original_pump,
         &concat!(
             "    static dispatch_queue_t stillQueue = NULL;\n",
             "    static dispatch_once_t stillQueueOnce;\n",
@@ -1518,6 +1557,32 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         ).replace("$PORT", meta_port),
         "pump monotonic PTS, still queue, and MetadataDictionary",
     )?;
+    if bgra {
+        let crop = source.contains("uint16_t *cropW, uint16_t *cropH");
+        let fill = r#"          } else {
+            OSType format = CVPixelBufferGetPixelFormatType(pixel);
+            bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                        format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            uint16_t cropW = frameWidth, cropH = frameHeight;
+            bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight$CROP)
+                               : !still && format == kCVPixelFormatType_32BGRA &&
+                                 fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch$CROP);
+            if (!filled) { CVPixelBufferRelease(pixel); continue; }
+          }
+          if (CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA)
+  "#
+        .replace("$CROP", if crop { ", &cropW, &cropH" } else { "" });
+        out = replace_once(
+            &out,
+            section(
+                &out,
+                "          } else if ((CVPixelBufferGetPixelFormatType(pixel) !=",
+                "          CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,",
+            )?,
+            &fill,
+            "camera video pool formats",
+        )?;
+    }
     out = replace_once(
         &out,
         concat!(
@@ -3278,6 +3343,16 @@ fn prepare_camera_provider(cache: &Path, src: &Path) -> Result<PathBuf> {
     if fs::read_to_string(&dst).ok().as_deref() != Some(patched.as_str()) {
         fs::write(&dst, &patched).map_err(|e| format!("{}: {e}", dst.display()))?;
     }
+    if raw.contains("#include \"nv12.h\"") {
+        let header = src.with_file_name("nv12.h");
+        let text = fs::read_to_string(&header).map_err(|e| format!("{}: {e}", header.display()))?;
+        // vImage must be able to partition a large preview among workers.
+        let tiled = replace_once(&text, "kvImageDoNotTile", "kvImageNoFlags", "camera BGRA tiling")?;
+        let copy = dst.with_file_name("nv12.h");
+        if fs::read_to_string(&copy).ok().as_deref() != Some(&tiled) {
+            fs::write(&copy, tiled).map_err(|e| format!("{}: {e}", copy.display()))?;
+        }
+    }
     // Since iDroid #2746 the provider includes the CMBaseObject layout from base.h.
     let header = src.with_file_name("base.h");
     if header.is_file() {
@@ -3367,7 +3442,7 @@ pub(crate) fn plan_units(
                     label: "ISP.mediacapture".into(),
                     sources: vec![provider, preview],
                     extra_inputs: std::iter::once(upstream_provider.clone())
-                        .chain(Some(upstream_provider.with_file_name("base.h")).filter(|h| h.is_file()))
+                        .chain(["base.h", "nv12.h"].map(|h| upstream_provider.with_file_name(h)).into_iter().filter(|h| h.is_file()))
                         .collect(),
                     entitlements: None,
                     plist_copy: None,
@@ -6054,6 +6129,13 @@ int main(void) {
         let patched = patch_camera_provider(&raw).expect("patch_camera_provider must succeed");
         assert!(!patched.contains("\"encoder.h\""));
         assert!(!patched.contains("registerVideoEncoder("));
+        if raw.contains("#include \"nv12.h\"") {
+            assert!(patched.contains("!still && format == kCVPixelFormatType_32BGRA"));
+            assert!(patched.contains("fill_bgra(pixel, buf + 8"));
+            assert_eq!(patched.matches("free(scratch.bytes)").count(), 1);
+            assert!(patched.contains("#define ONEIOS_CAMERA_BGRA 1"));
+            assert!(!patched.contains("[video release];"));
+        }
         assert!(patched.contains("state->videoFormatNames.count > 0 && state->videoFPS > 0"));
         assert!(patched.contains("ONEIOS_OP_SET_FPS, (uint32_t)state->videoFPS"));
         assert!(!patched.contains("/dev/idroid-camera-ultrawide-stream"));
