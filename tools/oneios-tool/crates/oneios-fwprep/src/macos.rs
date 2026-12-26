@@ -1376,17 +1376,35 @@ pub fn prune_mac_launchd(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn launch_dir_exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(info) if info.is_dir() => Ok(true),
+        Ok(_) => Err(errorf!("{}: expected a launch job directory", path.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(path_err("lstat", path)(err)),
+    }
+}
+
 fn prune_mac_launch_dir(root: &Path, rel_dir: &str, core: &[&str], reabsorb_disabled: bool) -> Result<()> {
     let dir = root.join(rel_dir);
     let orig = dir.with_extension("orig");
-    if stat(&orig).is_err_and(|err| err.is_not_exist()) && stat(&dir).is_ok_and(|info| info.is_dir()) {
+    if !launch_dir_exists(&orig)? && launch_dir_exists(&dir)? {
         if reabsorb_disabled {
             let dis = dir.with_extension("disabled");
-            if let Ok(dis_entries) = fs::read_dir(&dis) {
-                for e in dis_entries.flatten() {
-                    let _ = rename(dis.join(e.file_name()), dir.join(e.file_name()));
+            if launch_dir_exists(&dis)? {
+                // Snapshot only after all old jobs have moved. On failure the
+                // next refresh can resume from the remaining disabled jobs.
+                for entry in fs::read_dir(&dis).map_err(path_err("open", &dis))? {
+                    let entry = entry.map_err(path_err("readdir", &dis))?;
+                    let target = dir.join(entry.file_name());
+                    match target.symlink_metadata() {
+                        Ok(_) => return Err(errorf!("{}: conflicting launch agent", target.display())),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(path_err("lstat", &target)(e)),
+                    }
+                    rename(entry.path(), target)?;
                 }
-                let _ = remove_all(&dis);
+                fs::remove_dir(&dis).map_err(path_err("rmdir", &dis))?;
             }
         }
         rename(&dir, &orig)?;
@@ -2650,6 +2668,45 @@ mod tests {
         let dk = pbkdf2_sha512(b"darwin", &salt, 2, 128);
         assert_eq!(dk.len(), 128);
         assert_eq!(crate::util::hex(&dk[..16]), "f8d942767b61c8eaa899483e1423a85f");
+    }
+
+    #[test]
+    fn disabled_agent_migration_preserves_conflicts_and_can_resume() {
+        let root = TempDir::new();
+        let rel = "System/Library/LaunchAgents";
+        let live = root.join(rel);
+        let disabled = live.with_extension("disabled");
+        let orig = live.with_extension("orig");
+        let name = "old.plist";
+        let migrate = || prune_mac_launch_dir(root.path(), rel, &[], true);
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir(&disabled).unwrap();
+        let old = dict([("Label", s("old")), ("MachServices", dict([("old", b(true))]))]);
+        write_plist(disabled.join(name), &old).unwrap();
+        fs::write(live.join(name), b"conflict").unwrap();
+        assert!(migrate().is_err());
+        assert_eq!(fs::read(live.join(name)).unwrap(), b"conflict");
+        assert_eq!(unmarshal(&fs::read(disabled.join(name)).unwrap()).unwrap(), old);
+        assert!(!orig.exists());
+        fs::remove_file(live.join(name)).unwrap();
+        migrate().unwrap();
+        assert!(!disabled.exists());
+        for dir in [&live, &orig] {
+            assert_eq!(unmarshal(&fs::read(dir.join(name)).unwrap()).unwrap(), old);
+        }
+    }
+
+    #[test]
+    fn disabled_agent_migration_does_not_follow_links() {
+        let root = TempDir::new();
+        let outside = TempDir::new();
+        let live = root.join("LaunchAgents");
+        fs::create_dir(&live).unwrap();
+        fs::write(outside.join("other.plist"), b"keep").unwrap();
+        symlink(outside.path(), live.with_extension("disabled")).unwrap();
+        assert!(prune_mac_launch_dir(root.path(), "LaunchAgents", &[], true).is_err());
+        assert!(!live.with_extension("orig").exists());
+        assert_eq!(fs::read(outside.join("other.plist")).unwrap(), b"keep");
     }
 
     #[test]
