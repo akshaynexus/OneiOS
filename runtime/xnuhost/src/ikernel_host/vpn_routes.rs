@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 const PRIORITY: u32 = 9990;
 const PROTOCOL: u8 = 99;
 const TABLE_BASE: u32 = 43000;
+const FIB_RULE_OIF_DETACHED: u32 = 0x10;
 
 fn align4(n: usize) -> usize {
     (n + 3) & !3
@@ -20,7 +21,9 @@ fn owned_rule(body: &[u8]) -> bool {
         || !matches!(body[0] as i32, libc::AF_INET | libc::AF_INET6)
         || body[1..7] != [0; 6]
         || body[7] != 1
-        || body[8..12] != [0; 4]
+        // Linux sets this dump-only flag when a nonpersistent TUN goes
+        // away. Leave a still-attached rule (including another guest's) alone.
+        || body[8..12] != FIB_RULE_OIF_DETACHED.to_ne_bytes()
     {
         return false;
     }
@@ -69,8 +72,10 @@ fn socket() -> io::Result<OwnedFd> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: the checked socket descriptor has no other owner.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let timeout = libc::timeval { tv_sec: 1, tv_usec: 0 };
+    // SAFETY: the descriptor is live and setsockopt copies the complete timeval during the call.
     if unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
@@ -94,8 +99,10 @@ fn request(fd: &OwnedFd, kind: u16, flags: u16, body: &[u8]) -> io::Result<()> {
     msg.extend_from_slice(&1u32.to_ne_bytes());
     msg.extend_from_slice(&0u32.to_ne_bytes());
     msg.extend_from_slice(body);
+    // SAFETY: all fields of sockaddr_nl are integers. Zero selects the kernel peer and no groups.
     let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     kernel.nl_family = libc::AF_NETLINK as _;
+    // SAFETY: msg and kernel are readable for the given lengths and remain live until sendto returns.
     let n = unsafe {
         libc::sendto(
             fd.as_raw_fd(),
@@ -116,8 +123,11 @@ fn request(fd: &OwnedFd, kind: u16, flags: u16, body: &[u8]) -> io::Result<()> {
 }
 
 fn receive(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: a zero bit pattern is valid for all sockaddr_nl fields, including its reserved padding.
     let mut sender: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     let mut len = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+    // SAFETY: buf and sender are exclusive, writable buffers. MSG_TRUNC can report more bytes
+    // than fit in buf, so the returned length is checked before the caller can use it.
     let n = unsafe {
         libc::recvfrom(
             fd.as_raw_fd(),
@@ -163,10 +173,12 @@ fn list_rules(family: u8) -> io::Result<Vec<Vec<u8>>> {
                 return Ok(rules);
             } // NLMSG_DONE
             if ty == 2 {
-                return Err(io::Error::new(io::ErrorKind::Other, "rule dump failed"));
+                return Err(io::Error::other("rule dump failed"));
             }
             if ty == 32 && body.first() == Some(&family) && owned_rule(body) {
-                rules.push(body.to_vec());
+                let mut request = body.to_vec();
+                request[8..12].fill(0); // RTM_DELRULE takes the original selectors.
+                rules.push(request);
             }
             at += align4(len);
         }
@@ -201,8 +213,11 @@ pub(super) fn cleanup() -> io::Result<usize> {
     let mut count = 0;
     for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
         for rule in list_rules(family)? {
-            delete_rule(&rule)?;
-            count += 1;
+            match delete_rule(&rule) {
+                Ok(()) => count += 1,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(count)
@@ -214,6 +229,7 @@ mod tests {
 
     fn rule(name: &[u8], table: u32, protocol: u8, priority: u32) -> Vec<u8> {
         let mut b = vec![libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        b[8..12].copy_from_slice(&FIB_RULE_OIF_DETACHED.to_ne_bytes());
         let mut attr = |ty: u16, v: &[u8]| {
             b.extend_from_slice(&((v.len() + 4) as u16).to_ne_bytes());
             b.extend_from_slice(&ty.to_ne_bytes());
@@ -227,6 +243,19 @@ mod tests {
         attr(17, name);
         attr(21, &[protocol]);
         b
+    }
+
+    #[test]
+    fn cleanup_skips_live_and_unrelated_rules_in_both_families() {
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let mut r = rule(b"oiu123abc_f\0", 43015, 99, 9990);
+            r[0] = family as u8;
+            assert!(owned_rule(&r));
+            for flags in [0u32, 0x08, 0x12] {
+                r[8..12].copy_from_slice(&flags.to_ne_bytes());
+                assert!(!owned_rule(&r));
+            }
+        }
     }
 
     #[test]

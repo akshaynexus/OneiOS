@@ -3404,6 +3404,13 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.
 
+### Native iKernel VPN shutdown
+
+After the supervisor reaps the guest, it checks both IP families for orphan
+VPN rules. A rule must carry Linux's `FIB_RULE_OIF_DETACHED` flag and match
+the private protocol, priority, interface name and per-unit table. Live
+interfaces and rules with additional selectors stay untouched.
+
 ### Native iKernel extended attributes
 
 The native filesystem stores guest extended attributes in Linux's `user.*` namespace.
