@@ -331,6 +331,15 @@ The S24 Ultra candidate shares the Qualcomm bridge; its rmnet data link mapping,
 
 Validate with a known working ordinary SIM: compare registration and data after disabling Wi-Fi, send and receive a text (including the incoming banner), then use a consenting test handset for incoming and outgoing calls and check audio in both directions. Hang up, return to One UI, and repeat a data request and ordinary call there. Test a session restart and an early exit as separate cases. Record device and build, not SIM or phone identifiers. A green host test proves neither carrier compatibility nor voice/audio on a phone.
 
+The iKernel native-cellular guest preparation restores the Messages jobs and
+seeds a missing SMS notification migration marker using the installed iOS build;
+an existing marker and other preferences are preserved. On a Galaxy S26 Ultra
+with iOS 27.3 (24C69), the owner confirmed SMS send and receive on a full-service
+SIM and a notification while locked with the earlier PR build. The other SIM
+was data-only. Cellular-policy toggles and upgrade migration are host-tested
+only; this observation does not establish carrier compatibility or long-term
+reliability.
+
 Reference: [ASoftware v0.1.8](https://github.com/alpersamur3/asoft-ios-android/releases/tag/v0.1.8) reports calls, SMS and mobile data on one rooted S25 Ultra; its report describes sound only as partial. The source brought over is the [asoft-hosted snapshot](https://github.com/alpersamur3/asoft-hosted/tree/f3af69576aff59c8b54058586c95236e7c290244). The private binary from their release is not used.
 
 ### What a 24B156 boot with native cellular showed (2026-12-10, reported)

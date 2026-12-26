@@ -1752,6 +1752,16 @@ test covers both settings, a repeat sync and listener preservation. The updated
 cache was staged for Boot 34. Listener availability alone proves neither modem
 startup nor a working call.
 
+Native cellular also restores `com.apple.imagent`, `com.apple.StatusKitAgent`
+and `com.apple.cmfsyncagent`. Guest preparation seeds the missing Messages
+migration build marker from the installed System version without replacing an
+existing marker or other preferences; firmware upgrades apply it to the verified
+Data copy. With cellular disabled, these jobs follow the disabled policy. On the
+Galaxy S26 Ultra with iOS 27.3 (24C69), the owner confirmed SMS send and receive,
+a lock-screen notification and a physical volume-chord return with the earlier
+[#580](https://github.com/akshaynexus/OneiOS/pull/580) build. The updated policy
+transitions and upgrade path are host-tested only.
+
 On Boot 36 the restored daemon aborted while discovering displays. Both the
 stock and prepared 24B156 launchd caches retain BackBoard's
 `com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)

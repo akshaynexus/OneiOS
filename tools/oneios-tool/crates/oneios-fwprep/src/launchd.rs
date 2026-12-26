@@ -152,7 +152,11 @@ fn native_on_demand_services() -> Vec<&'static str> {
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CALLSERVICESD: &str = "com.apple.telephonyutilities.callservicesd";
-const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD];
+const IMAGENT: &str = "com.apple.imagent";
+const STATUSKIT: &str = "com.apple.StatusKitAgent";
+const CMFSYNC: &str = "com.apple.cmfsyncagent";
+const CELLULAR_DISABLED_LABELS: &[&str] =
+    &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD, IMAGENT, STATUSKIT, CMFSYNC];
 
 // Crash-looping SEP/APFS daemons, Apple Intelligence daemons (no Apple Neural Engine on Android),
 // and auxiliary symptomsd telemetry helpers (core com.apple.symptomsd remains on demand for Storefront).
@@ -289,10 +293,10 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     CALLSERVICESD,
     "com.apple.callverificationd",
     "com.apple.voicemail.vmd",
-    "com.apple.imagent",
-    "com.apple.StatusKitAgent",
+    IMAGENT,
+    STATUSKIT,
     "com.apple.sociallayerd",
-    "com.apple.cmfsyncagent",
+    CMFSYNC,
     // iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
     "com.apple.backupd",
     "com.apple.ind",
@@ -1707,6 +1711,9 @@ mod tests {
                 ("cellular.plist", dict([("Label", s(COMMCENTER)), ("RunAtLoad", b(true))])),
                 ("noncellular.plist", dict([("Label", s(COMMCENTER))])),
                 ("helper.plist", dict([("Label", s(COMMCENTER_MOBILE_HELPER))])),
+                ("imagent.plist", dict([("Label", s(IMAGENT)), ("RunAtLoad", b(true))])),
+                ("statuskit.plist", dict([("Label", s(STATUSKIT)), ("RunAtLoad", b(true))])),
+                ("cmfsync.plist", dict([("Label", s(CMFSYNC)), ("RunAtLoad", b(true))])),
                 (
                     "calls.plist",
                     dict([
@@ -1740,7 +1747,10 @@ mod tests {
         }
         let cache = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
         let jobs = cache["LaunchDaemons"].as_dictionary().unwrap();
-        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs.len(), 7);
+        for name in ["imagent.plist", "statuskit.plist", "cmfsync.plist"] {
+            assert_eq!(jobs[name], stock.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap()[name]);
+        }
         assert_eq!(
             jobs["calls.plist"],
             dict([("Label", s(CALLSERVICESD)), ("MachServices", dict([("com.apple.callkit.service", b(true))]))])
