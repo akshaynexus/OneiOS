@@ -757,7 +757,7 @@ const MAC_DISABLED_DAEMONS: &[&str] = &[
     "com.apple.symptomsd-diag",
     "com.apple.spindump",
     "com.apple.SubmitDiagInfo",
-    "com.apple.suhelperd",
+    // Keep suhelperd on demand. Software Update needs it to create the download directory.
     "com.apple.dasd",
     "com.apple.coreduetd",
     "com.apple.biomed",
@@ -924,7 +924,7 @@ fn mac_job_program(job: &Dictionary) -> &str {
         .unwrap_or("")
 }
 
-pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-14\n";
+pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-15\n";
 
 /// Enables the macOS 27 MenuBarAgent (`MenuBarQFA = true`) so right-side menu bar status
 /// items and third-party AppKit NSStatusItem scenes appear.
@@ -3223,6 +3223,42 @@ mod tests {
         symlink(root, &prefs).unwrap();
         refresh_mac_launchd(root).unwrap();
         assert!(!path.exists());
+    }
+
+    fn check_mac_job_upgrade(previous_stamp: &str, kind: &str, label: &str) {
+        let _lock = crate::util::testutil::lock_umask();
+        let root = TempDir::new();
+        let xpc = root.join("System/Library/xpc");
+        let dir = root.join("System/Library").join(kind);
+        let orig = dir.with_extension("orig");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&orig).unwrap();
+        let name = format!("{label}.plist");
+        let key = format!("/System/Library/{kind}/{name}");
+        let service = dict([(label, b(true))]);
+        let job = dict([
+            ("Label", s(label)),
+            ("MachServices", service.clone()),
+            ("RunAtLoad", b(true)),
+            ("KeepAlive", b(true)),
+            ("LaunchEvents", dict([])),
+        ]);
+        write_plist(orig.join(&name), &job).unwrap();
+        write_plist(xpc.join("launchd.plist.orig"), &dict([("LaunchDaemons", dict([(&key, job)]))])).unwrap();
+        write_plist(xpc.join("launchd.plist"), &dict([("LaunchDaemons", dict([]))])).unwrap();
+        fs::write(xpc.join(".launchd.pruned"), previous_stamp).unwrap();
+        refresh_mac_launchd(root.path()).unwrap();
+        let cache = unmarshal(&fs::read(xpc.join("launchd.plist")).unwrap()).unwrap();
+        let jobs = cache.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        let expected = dict([("Label", s(label)), ("MachServices", service)]);
+        assert_eq!(jobs.get(&key), Some(&expected));
+        assert_eq!(unmarshal(&fs::read(dir.join(name)).unwrap()).unwrap(), expected);
+        assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), MAC_LAUNCHD_PRUNE_VERSION.as_bytes());
+    }
+
+    #[test]
+    fn refresh_mac_launchd_restores_update_helper_on_demand() {
+        check_mac_job_upgrade("mac-14\n", "LaunchDaemons", "com.apple.suhelperd");
     }
 
     #[test]
