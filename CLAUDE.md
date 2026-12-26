@@ -47,6 +47,17 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > closes them automatically. In PRs, technical docs and handoffs, distinguish host tests from phone boots.
 > Name the devices tested and include the evidence for each result.
 
+> **Review open issues after every release (2026-12-26).** Once the release is public, automatically review all
+> open GitHub issues in this repository, including older reports. Read each report and its latest comments.
+> Compare the reported device, engine, build and symptoms with the fixes in the published tag and the assets
+> actually shipped, including the app revision when relevant. A commit on `main` or a mention in a changelog
+> alone is insufficient. Recheck the issue before closing it.
+>
+> Close fully resolved reports as completed without asking again. Keep partially addressed reports, uncertain
+> matches, regressions reported on the new build and ongoing tracking issues open. Verify each closure on GitHub
+> and follow the T3 linking rules below. In the handoff, link closed issues to their fixes and briefly explain
+> what remains open. Keep this review out of the public release notes.
+
 > **No unbooted S24 Ultra default flips in releases (2026-11-29).** Never change an S24 Ultra default
 > (`runtime/xnuhost/src/config.rs`, `kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp`,
 > `userland/metal/rt/RtSwitches.inc`, `userland/metal/rt/bridge/src/abi/device.rs` capability flags) in a tagged release
