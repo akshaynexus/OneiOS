@@ -2030,13 +2030,9 @@ fn dump_guest_threads(si: *mut libc::siginfo_t, uc: *mut ucontext_t) {
                     }
                     let mut at = 0usize;
                     while at < n as usize {
-                        // linux_dirent64: ino, off, reclen (u16 at 16), type, name (at 19)
-                        let len = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
-                        if len == 0 {
-                            break;
-                        }
-                        let tid = libc::atoi(buf.as_ptr().add(at + 19).cast());
+                        let Some((len, name)) = crate::bsd_fd::linux_dirent(&buf[at..n as usize]) else { break };
                         at += len;
+                        let Some(tid) = crate::bsd_proc::proc_number(name) else { continue };
                         if tid <= 0 || tid == self_ {
                             continue;
                         }
