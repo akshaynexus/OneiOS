@@ -444,8 +444,11 @@ connecting. A tunnel-scoped IPv6 connection uses its own routing table for
 reachability.
 The interface supports the privileged `SIOCSIFISVPN` flag, reports it through
 `SIOCGIFXFLAGS`, and reports its delegated interface through `SIOCGIFDELEGATE`.
-Tunnel extension processes whose bundle name contains `tunnel` retain physical
-connectivity to the VPN server, and so does anything they spawn: the proxy core
+To use the provider path, a live extension must have `tunnel` in its bundle
+name and declare `packet-tunnel-provider` in its Network Extension entitlement.
+The software guest reads the executable's entitlement data. This check alone
+does not authenticate its publisher. The extension and its children retain
+physical connectivity to the VPN server. The proxy core
 (Xray and friends) usually runs from a data-container path without `.appex`, so
 the check also walks up to eight guest parents for a tunnel-extension ancestor.
 Sockets explicitly delegated to the extension

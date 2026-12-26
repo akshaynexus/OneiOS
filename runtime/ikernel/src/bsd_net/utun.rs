@@ -517,7 +517,7 @@ pub(crate) fn has_routes() -> bool {
     !p.is_null() && unsafe { (*p).route_count.load(Ordering::Acquire) != 0 }
 }
 
-pub(super) fn is_tunnel_provider(path: &[u8]) -> bool {
+fn tunnel_extension_path(path: &[u8]) -> bool {
     let path = before_nul(path);
     path.windows(7).position(|w| w == b".appex/").is_some_and(|end| {
         let start = path[..end].iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1);
@@ -525,10 +525,27 @@ pub(super) fn is_tunnel_provider(path: &[u8]) -> bool {
     })
 }
 
+fn packet_tunnel_entitlement(xml: &[u8]) -> bool {
+    let mut allowed = false;
+    crate::codesign::string_values(xml, b"com.apple.developer.networking.networkextension", |value| {
+        allowed |= value == b"packet-tunnel-provider";
+    });
+    allowed
+}
+
+pub(super) fn is_tunnel_provider(path: &[u8]) -> bool {
+    if !tunnel_extension_path(path) || !path.contains(&0) {
+        return false;
+    }
+    let mut allowed = false;
+    crate::codesign::read_entitlements(cbuf(path), |xml| allowed = packet_tunnel_entitlement(xml));
+    allowed
+}
+
 pub(super) fn delegated_to_provider(fd: c_int) -> bool {
     let Some(pid) = super::socket_attrs::delegated_pid(fd) else { return false };
     let mut path = [0; 512];
-    crate::proc::info_with_path(pid, &mut path).is_some() && is_tunnel_provider(&path)
+    crate::proc::info_with_path(pid, &mut path).is_some_and(|info| !info.exited) && is_tunnel_provider(&path)
 }
 
 pub(super) fn current_is_provider() -> bool {
@@ -539,11 +556,15 @@ pub(super) fn current_is_provider() -> bool {
 /// a provider spawns (Xray and friends) usually runs from a data-container path
 /// without `.appex`, so its own upstream sockets must still bypass the tunnel:
 /// otherwise they route back into it and the uplink never opens.
-fn ancestor_is_provider(start: i32, mut step: impl FnMut(i32) -> Option<(i32, [u8; 512])>) -> bool {
+fn ancestor_is_provider(
+    start: i32,
+    mut step: impl FnMut(i32) -> Option<(i32, [u8; 512])>,
+    is_provider: impl Fn(&[u8]) -> bool,
+) -> bool {
     let mut pid = start;
     for _ in 0..8 {
         let Some((parent, path)) = step(pid) else { return false };
-        if is_tunnel_provider(&path) {
+        if is_provider(&path) {
             return true;
         }
         if parent <= 1 || parent == pid {
@@ -563,11 +584,15 @@ pub(super) fn current_is_provider_tree() -> bool {
 }
 
 pub(super) fn provider_tree(pid: i32) -> bool {
-    ancestor_is_provider(pid, |pid| {
-        let mut path = [0u8; 512];
-        let info = crate::proc::info_with_path(pid, &mut path)?;
-        Some((info.ppid, path))
-    })
+    ancestor_is_provider(
+        pid,
+        |pid| {
+            let mut path = [0u8; 512];
+            let info = crate::proc::info_with_path(pid, &mut path).filter(|info| !info.exited)?;
+            Some((info.ppid, path))
+        },
+        is_tunnel_provider,
+    )
 }
 
 // RTM_CHANGE identifies the old route by destination and mask, not by the
@@ -1561,11 +1586,22 @@ mod tests {
 
     #[test]
     fn recognizes_tunnel_extension_executables() {
-        assert!(is_tunnel_provider(
+        assert!(tunnel_extension_path(
             b"/private/var/containers/Bundle/Application/A/Happ.app/PlugIns/Tunnel.appex/Tunnel\0"
         ));
-        assert!(!is_tunnel_provider(b"/Applications/Tunnel.app/Tunnel\0"));
-        assert!(!is_tunnel_provider(b"/Applications/Happ.app/PlugIns/Widget.appex/Widget\0"));
+        assert!(!tunnel_extension_path(b"/Applications/Tunnel.app/Tunnel\0"));
+        assert!(!tunnel_extension_path(b"/Applications/Happ.app/PlugIns/Widget.appex/Widget\0"));
+    }
+
+    #[test]
+    fn provider_needs_an_explicit_packet_tunnel_grant() {
+        let key = "<key>com.apple.developer.networking.networkextension</key>";
+        let grant = "<string>packet-tunnel-provider</string>";
+        let other = "<string>app-proxy-provider</string>";
+        assert!(packet_tunnel_entitlement(format!("{key}<array>{other}{grant}</array>").as_bytes()));
+        assert!(!packet_tunnel_entitlement(format!("{key}<array>{other}</array>{grant}").as_bytes()));
+        assert!(!packet_tunnel_entitlement(format!("<key>other</key>{grant}").as_bytes()));
+        assert!(!packet_tunnel_entitlement(b""));
     }
 
     #[test]
@@ -1586,7 +1622,7 @@ mod tests {
             buf[..path.len().min(512)].copy_from_slice(&path[..path.len().min(512)]);
             Some((ppid, buf))
         };
-        assert!(ancestor_is_provider(20, step));
+        assert!(ancestor_is_provider(20, step, tunnel_extension_path));
         // A process with no provider ancestor walks to the root and stops.
         let table: HashMap<i32, (i32, Vec<u8>)> =
             HashMap::from([(30, (31, b"/usr/sbin/mDNSResponder\0".to_vec())), (31, (1, b"/sbin/launchd\0".to_vec()))]);
@@ -1596,7 +1632,7 @@ mod tests {
             buf[..path.len()].copy_from_slice(path);
             Some((*ppid, buf))
         };
-        assert!(!ancestor_is_provider(30, step));
+        assert!(!ancestor_is_provider(30, step, tunnel_extension_path));
         // A parent cycle terminates instead of looping forever.
         let table: HashMap<i32, (i32, Vec<u8>)> =
             HashMap::from([(40, (41, b"/a\0".to_vec())), (41, (40, b"/b\0".to_vec()))]);
@@ -1606,7 +1642,7 @@ mod tests {
             buf[..path.len()].copy_from_slice(path);
             Some((*ppid, buf))
         };
-        assert!(!ancestor_is_provider(40, step));
+        assert!(!ancestor_is_provider(40, step, tunnel_extension_path));
     }
 
     #[test]
