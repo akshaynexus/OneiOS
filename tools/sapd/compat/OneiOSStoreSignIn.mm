@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// How the store sign-in is sent, and the few repeats it gets when Apple drops it with an empty body.
-// It goes to iOS's own address as Apple Configurator (ipatool signs in this way), like the
+// How the store sign-in is sent, the few repeats it gets when Apple drops it with an empty body, and the limit on how
+// often iOS may sign in again. It goes to iOS's own address as Apple Configurator (ipatool signs in this way), like the
 // purchases after it. The clients that work use HTTP/2 or older, so the sign-in is kept off HTTP/3.
 
 #if defined(__APPLE__) && defined(__OBJC__)
@@ -14,7 +14,7 @@
 #import <objc/message.h>
 #import <stdlib.h>
 #import <string.h>
-
+#import <time.h>
 
 #import "OneiOSCompatLogic.h"
 #import "OneiOSSignInAnswer.h"
@@ -55,6 +55,11 @@ BOOL takes_result_and_error(id block) {
   return signature.numberOfArguments == 3 && signature.methodReturnType[0] == 'v' &&
          [signature getArgumentTypeAtIndex:1][0] == '@' && [signature getArgumentTypeAtIndex:2][0] == '@';
 }
+
+os_unfair_lock g_budget_lock = OS_UNFAIR_LOCK_INIT;
+oneios_store_signin_budget_t g_budget;
+
+long long now_seconds() { return static_cast<long long>(clock_gettime_nsec_np(CLOCK_MONOTONIC) / NSEC_PER_SEC); }
 
 BOOL is_signin(id request) {
   if (![request isKindOfClass:[NSURLRequest class]]) return NO;
@@ -99,6 +104,20 @@ BOOL oneios_store_signin_activate(NSError **error) {
                                       @"+[NSURLSession sessionWithConfiguration:delegate:delegateQueue:]", error);
 }
 
+BOOL oneios_store_signin_refuse(id request, id completionHandler) {
+  if (!completionHandler || !is_signin(request) || !takes_result_and_error(completionHandler)) return NO;
+  os_unfair_lock_lock(&g_budget_lock);
+  const BOOL allowed = oneios_store_signin_allowed_c(&g_budget, now_seconds());
+  os_unfair_lock_unlock(&g_budget_lock);
+  if (allowed) return NO;
+  oneios_signin_note([NSString stringWithFormat:@"store sign-in: not sent, %d accepted in the last %d s already",
+                                                ONEIOS_STORE_SIGNIN_BURST, ONEIOS_STORE_SIGNIN_WINDOW]);
+  void (^done)(id, id) = [completionHandler copy];
+  NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorResourceUnavailable userInfo:nil];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ done(nil, error); });
+  return YES;
+}
+
 id oneios_store_signin_completion(id session, id request, id completionHandler) {
   if (!completionHandler || !is_signin(request) || !takes_result_and_error(completionHandler)) return completionHandler;
   void (^done)(id, id) = [completionHandler copy];
@@ -109,7 +128,13 @@ id oneios_store_signin_completion(id session, id request, id completionHandler) 
     id data = property(result, @"data");
     oneios_signin_note_answer(@"store sign-in", response, data, error);
     // An empty 204 comes without an error, and iOS then just shows the choice of sign-in method again.
-    const int delay = may_repeat ? next_repeat(front_door_status(response, data, error)) : -1;
+    const long status = front_door_status(response, data, error);
+    if (status == 200) {
+      os_unfair_lock_lock(&g_budget_lock);
+      oneios_store_signin_accepted_c(&g_budget, now_seconds());
+      os_unfair_lock_unlock(&g_budget_lock);
+    }
+    const int delay = may_repeat ? next_repeat(status) : -1;
     if (delay < 0) {
       done(result, error);
       return;

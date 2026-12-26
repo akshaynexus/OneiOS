@@ -568,6 +568,12 @@ the remaining hooks of the same activator from being installed, and the activato
     without a message. Such an answer is followed by up to two more requests, each after 30 s, or 50 s for a 429
     (`oneios_store_signin_repeat_delay_c`); any other answer by none. `accountsd` makes its URL sessions without HTTP/3,
     as the clients that work do (`OneiOSStoreSignIn.mm`). Proof line: `store sign-in: sent again in 30 s`.
+  - iOS signs in again for each store request that is answered with 401. When the store did not take the session, that was
+    29 accepted sign-ins in 80 s (same phone and day), then HTTP 429. After four accepted sign-ins in
+    120 s `accountsd` sends no more (`oneios_store_signin_allowed_c`); the next one gets
+    `NSURLErrorResourceUnavailable`. The limit was phone-booted while it still counted sign-ins that Apple's front door had
+    dropped, and then held one back right after a purchase; that it counts accepted ones only is host-tested. Proof line
+    in sapd's log: `store sign-in: not sent, 4 accepted in the last 120 s already`.
   - What uses the session names the same client as the sign-in: purchases, `pd`, `entitlements` and `ts.itunes.apple.com`.
     When the sign-in was Configurator's and the purchase the Mac App Store's, `buyProduct` answered
     `MZCommerce.ASN.MissingPasswordToken` (2070) and `pd` 401 (same phone and day). An app's purchase also goes to

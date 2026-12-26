@@ -8,6 +8,10 @@
 extern "C" {
 #endif
 
+/* Whether `request` is a store sign-in that must not go out because too many just did. The handler then gets an error,
+ * so iOS ends the request that asked for the sign-in instead of signing in over and over. */
+BOOL oneios_store_signin_refuse(id request, id completionHandler);
+
 /* The completion handler of an AMSURLSession task, wrapped when `request` is the store sign-in: Apple's answer is
  * recorded, and a refusal that did not look at the account is followed by a few more requests on `session`. Any other
  * request's handler, or one that does not take (result, error), comes back as it is. */

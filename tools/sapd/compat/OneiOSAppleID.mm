@@ -1627,6 +1627,8 @@ static void oneios_ams_create_data_task(id self, SEL selector, id request, unsig
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id, unsigned long long, id, id, id)>(
         oneios_original_ams_create_data_task);
+    if (oneios_store_signin_refuse(request, completionHandler))
+        return;
     id rewritten = oneios_maybe_rewrite_store_request(request);
     original(self, selector, rewritten, signpostID, activity, creationHandler,
              oneios_store_signin_completion(self, rewritten, completionHandler));

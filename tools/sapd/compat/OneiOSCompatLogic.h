@@ -124,6 +124,34 @@ static inline int oneios_store_signin_repeat_delay_c(long status, int repeats)
 }
 
 /*
+ * Whether one more store sign-in may be sent at `now` (seconds of a clock that never goes back). When the store does
+ * not take the session, iOS signs in again for every request that comes back with 401: 29 times in 80 s on one boot,
+ * until Apple answered 429. A person needs two in a row (the account, then the password for a purchase).
+ */
+#define ONEIOS_STORE_SIGNIN_BURST 4
+#define ONEIOS_STORE_SIGNIN_WINDOW 120
+typedef struct {
+    long long accepted[ONEIOS_STORE_SIGNIN_BURST];
+    int next;
+    int count;
+} oneios_store_signin_budget_t;
+
+static inline int oneios_store_signin_allowed_c(const oneios_store_signin_budget_t *budget, long long now)
+{
+    return budget->count < ONEIOS_STORE_SIGNIN_BURST ||
+           now - budget->accepted[budget->next] >= ONEIOS_STORE_SIGNIN_WINDOW;
+}
+
+/* Only a sign-in the store answered counts. One that Apple's front door dropped has its own wait before the repeat. */
+static inline void oneios_store_signin_accepted_c(oneios_store_signin_budget_t *budget, long long now)
+{
+    budget->accepted[budget->next] = now;
+    budget->next = (budget->next + 1) % ONEIOS_STORE_SIGNIN_BURST;
+    if (budget->count < ONEIOS_STORE_SIGNIN_BURST)
+        ++budget->count;
+}
+
+/*
  * What may be written down of Apple's answer to a sign-in. The body can hold the account's name, address, number and
  * tokens, so only names and error codes pass: 1 to 64 of A-Z a-z 0-9 _ . - with at most six digits in all, which an
  * address, an account number, a token or a sentence does not fit.
