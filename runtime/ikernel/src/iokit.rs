@@ -6459,35 +6459,42 @@ fn motion_interval_of(m: &MotionSensor) -> Option<u32> {
     }
 }
 
+fn guest_input(addr: u64, count: u64, maximum: u64) -> Option<Vec<u8>> {
+    if count == 0 || count > maximum || !vm::range_in_guest(addr, count) {
+        return None;
+    }
+    let mut buf = vec![0; count as usize];
+    crate::trap::copy_in(buf.as_mut_ptr().cast(), addr, buf.len()).then_some(buf)
+}
+
+fn property_input(rq: &Request) -> Option<Vec<u8>> {
+    if rq.bits & 0x80000000 == 0 || rq.size < 24 + 4 + 16 || rq.body.is_null() {
+        return None;
+    }
+    // SAFETY: MIG supplies the checked inline descriptor. Its referenced
+    // bytes are guest memory and must be copied before parsing.
+    let desc = unsafe { core::slice::from_raw_parts(rq.body.cast::<u8>(), 20) };
+    if u32::from_ne_bytes(desc[..4].try_into().unwrap()) == 0 || desc[15] != 1 {
+        return None;
+    }
+    let addr = u64::from_ne_bytes(desc[4..12].try_into().unwrap());
+    let size = u32::from_ne_bytes(desc[16..20].try_into().unwrap());
+    guest_input(addr, u64::from(size), 1 << 20)
+}
+
+fn guest_output(addr: u64, bytes: &[u8]) -> bool {
+    bytes.is_empty() || crate::trap::copy_out(addr, bytes.as_ptr().cast(), bytes.len())
+}
+
 // Properties the HID event system sets on a service (io_registry_entry_set_properties or
 // io_connect_set_properties: one OOL descriptor, serialized properties). On a motion sensor
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
 fn motion_properties(node: c_int, rq: &Request) {
-    if (rq.bits & 0x80000000) == 0 || rq.size < 24 + 4 + 16 {
-        return;
-    }
-    // SAFETY: rq.size >= 44 guarantees body has at least 20 bytes.
-    let (count, desc_type, addr, size) = unsafe {
-        let count = core::ptr::read_unaligned(rq.body as *const u32);
-        let desc_type = *rq.body.add(4 + 11);
-        let addr = core::ptr::read_unaligned(rq.body.add(4) as *const u64);
-        let size = core::ptr::read_unaligned(rq.body.add(4 + 12) as *const u32);
-        (count, desc_type, addr, size)
-    };
-    if count == 0 || desc_type != 1
-    /* MACH_MSG_OOL_DESCRIPTOR */
-    {
-        return;
-    }
-    if !vm::range_in_guest(addr, size as u64) {
-        return;
-    }
-    // SAFETY: range_in_guest checked [addr, addr + size) is inside guest memory.
-    let raw = unsafe { core::slice::from_raw_parts(addr as *const u8, size as usize) };
+    let Some(raw) = property_input(rq) else { return };
     let mut v = Value::default();
-    if !parse_matching(raw, &mut v) {
+    if !parse_matching(&raw, &mut v) {
         return;
     }
     let Some(interval) = v.get(b"ReportInterval") else { return };
@@ -8151,21 +8158,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         || g_nodes()[n as usize].cls == b"IOMobileFramebufferShim"
                         || g_nodes()[n as usize].name == b"disp0")
                 {
-                    if (rq.bits & 0x80000000) != 0 && rq.size >= 24 + 4 + 16 {
-                        // SAFETY: rq.size >= 44 guarantees one OOL descriptor header.
-                        let (count, desc_type, addr, size) = unsafe {
-                            (
-                                core::ptr::read_unaligned(rq.body as *const u32),
-                                *rq.body.add(4 + 11),
-                                core::ptr::read_unaligned(rq.body.add(4) as *const u64),
-                                core::ptr::read_unaligned(rq.body.add(4 + 12) as *const u32),
-                            )
-                        };
-                        if count != 0 && desc_type == 1 && vm::range_in_guest(addr, size as u64) {
-                            // SAFETY: range_in_guest validated [addr, addr + size).
-                            let raw = unsafe { core::slice::from_raw_parts(addr as *const u8, size as usize) };
-                            let _ = crate::brightness::on_set_properties(raw);
-                        }
+                    if let Some(raw) = property_input(rq) {
+                        let _ = crate::brightness::on_set_properties(&raw);
                     }
                 }
                 out.u32(0); // result
@@ -8498,9 +8492,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let mut inband = rd.inband();
             let ool_in = rd.u64();
             let ool_in_size = rd.u64();
-            if ool_in != 0 && ool_in_size != 0 && ool_in_size <= (64u64 << 20) {
-                // SAFETY: caller-provided OOL input buffer in guest address space.
-                inband = unsafe { core::slice::from_raw_parts(ool_in as *const u8, ool_in_size as usize) }.to_vec();
+            if ool_in_size != 0 {
+                let Some(bytes) = guest_input(ool_in, ool_in_size, 64 << 20) else {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                };
+                inband = bytes;
             }
             let mut inband_out = rd.u32();
             let mut scalar_out = rd.u32();
@@ -8599,11 +8596,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 scalar_out = nsc as u32;
                 if ool_addr != 0 && ool_out != 0 {
                     let n = resp.struct_out.len().min(ool_out as usize);
-                    if n > 0 && vm::range_in_guest(ool_addr, n as u64) {
-                        // SAFETY: range_in_guest validated [ool_addr, ool_addr + n).
-                        unsafe { core::ptr::copy_nonoverlapping(resp.struct_out.as_ptr(), ool_addr as *mut u8, n) };
-                        ool_written = n as u64;
+                    if !guest_output(ool_addr, &resp.struct_out[..n]) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
                     }
+                    ool_written = n as u64;
                     inband_out = 0;
                 } else {
                     let n = resp.struct_out.len().min(obytes.len());
@@ -8704,12 +8701,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     return true;
                 }
                 if ool_addr != 0 && ool_out != 0 {
-                    if (so.len() as u64) > ool_out || !vm::range_in_guest(ool_addr, so.len() as u64) {
+                    if (so.len() as u64) > ool_out || !guest_output(ool_addr, &so) {
                         out.ret = kIOReturnBadArgument;
                         return true;
                     }
-                    // SAFETY: range_in_guest checked [ool_addr, ool_addr + so.len()).
-                    unsafe { core::ptr::copy_nonoverlapping(so.as_ptr(), ool_addr as *mut u8, so.len()) };
                     ool_written = so.len() as u64;
                     inband_out = 0;
                 } else {
@@ -8751,13 +8746,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         out.ret = kIOReturnNoSpace;
                         return true;
                     }
-                    if !so.is_empty() {
-                        if !vm::range_in_guest(ool_addr, so.len() as u64) {
-                            out.ret = kIOReturnBadArgument;
-                            return true;
-                        }
-                        // SAFETY: the guest range above covers the complete serialized result.
-                        unsafe { core::ptr::copy_nonoverlapping(so.as_ptr(), ool_addr as *mut u8, so.len()) };
+                    if !guest_output(ool_addr, &so) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
                     }
                     ool_written = so.len() as u64;
                     inband_out = 0;
@@ -9087,12 +9078,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     };
                     let qsize = core::mem::size_of::<HidKeyboardEvent>();
                     if ool_addr != 0 && ool_out != 0 {
-                        if ool_out < qsize as u64 || !vm::range_in_guest(ool_addr, qsize as u64) {
+                        if ool_out < qsize as u64 || !guest_output(ool_addr, as_bytes(&q)) {
                             out.ret = kIOReturnBadArgument;
                             return true;
                         }
-                        // SAFETY: range_in_guest checked [ool_addr, ool_addr + qsize).
-                        unsafe { core::ptr::copy_nonoverlapping(as_bytes(&q).as_ptr(), ool_addr as *mut u8, qsize) };
                         ool_written = qsize as u64;
                         inband_out = 0;
                     } else {
@@ -9126,13 +9115,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     Ok(resp) => {
                         if ool_addr != 0 && ool_out != 0 {
                             let n = resp.len().min(ool_out as usize);
-                            if n > 0 && !vm::range_in_guest(ool_addr, n as u64) {
+                            if !guest_output(ool_addr, &resp[..n]) {
                                 out.ret = kIOReturnBadArgument;
                                 return true;
-                            }
-                            if n > 0 {
-                                // SAFETY: range_in_guest validated [ool_addr, ool_addr + n).
-                                unsafe { core::ptr::copy_nonoverlapping(resp.as_ptr(), ool_addr as *mut u8, n) };
                             }
                             ool_written = n as u64;
                             inband_out = 0;
@@ -9366,6 +9351,29 @@ mod tests {
         assert_eq!(sizes(&update), [PLACEHOLDER]);
         apply_disk_size(&mut update, Some(HOST_SIZE), DiskProfile::Phone { update: true });
         assert_eq!(sizes(&update), [HOST_SIZE]);
+    }
+
+    #[test]
+    fn iokit_guest_descriptors_reject_truncation_and_unmapped_buffers() {
+        let page = vm::test_guest_page();
+        let mut header = [0u8; 20];
+        header[..4].copy_from_slice(&1u32.to_ne_bytes());
+        header[4..12].copy_from_slice(&page.to_ne_bytes());
+        header[15] = 1;
+        header[16..].copy_from_slice(&4u32.to_ne_bytes());
+        let mut rq = Request { bits: 0x80000000, size: 44, body: header.as_ptr().cast(), ..Default::default() };
+        assert!(guest_output(page, b"test"));
+        assert_eq!(property_input(&rq).unwrap(), b"test");
+        rq.size = 43;
+        assert!(property_input(&rq).is_none());
+        rq.size = 44;
+        assert!(guest_input(page, (1 << 20) + 1, 1 << 20).is_none());
+        assert!(guest_input(u64::MAX, 4, 1 << 20).is_none());
+        // SAFETY: this test owns the scratch page and now unmaps it.
+        assert_eq!(unsafe { libc::munmap(page as *mut _, vm::kPage as usize) }, 0);
+        assert!(property_input(&rq).is_none());
+        assert!(!guest_output(page, b"no"));
+        assert!(guest_output(0, &[]));
     }
 
     #[test]
