@@ -8,7 +8,7 @@
   stops automatic profiles before Android takeover on known unsupported devices or a confirmed
   hardware Metal limitation. The reason starts with `ONEIOS_GPU_UNSUPPORTED` even when the driver
   printed warnings first. A timeout or missing library keeps its own error.
-- [OneOS #51](https://github.com/akshaynexus/OneOS/pull/51) ([app pin `41357fe6`](https://github.com/akshaynexus/OneOS/commit/41357fe6fce5ded5c3c1f6bf74b206d9355e5ab8))
+- [OneOS #51](https://github.com/akshaynexus/OneOS/pull/51) ([0.5.246, versionCode 375](https://github.com/akshaynexus/OneOS/commit/8205523ad578d647b7a95db8f74bb8d9ec47a105))
   adds the Galaxy A34, A26, Tab A9 and Tab S9 FE Wi-Fi to the existing checks. The app explains the
   refusal, keeps logs available and skips duplicate reports and retries. Use **Check again** after
   a driver change. Return to One UI and local cleanup remain available.
