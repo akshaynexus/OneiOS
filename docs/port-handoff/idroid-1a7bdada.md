@@ -381,7 +381,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`1db27a3b`](https://github.com/tiann/iDroid/commit/1db27a3b1a8b31dabcff3d32c7f1a43994fe7b5e) | harden SileoDownload against symlinks, bad listings, and leaked handles | iDroid Activity or app resources. OneOS has its own UI and takeover bridges. |
 | [`c51f2265`](https://github.com/tiann/iDroid/commit/c51f2265584160dd60b8c70b2cd5d9d52c2821a6) | add bsdlocktest covering advisory record locks and timed commands | Separate upstream tooling, documentation or test harness. |
 | [`74a6a6e8`](https://github.com/tiann/iDroid/commit/74a6a6e894199a97af0b734190eef19118afd55c) | no circle of receive rights, and no deep recursion | Open in Rust. `ipc.cpp` |
-| [`6a826278`](https://github.com/tiann/iDroid/commit/6a826278e12806c8cbfd9b38d6e527367f62fcfd) | answer kern.clockrate | Open in Rust. `bsd_sysctl.cpp` |
+| [`6a826278`](https://github.com/tiann/iDroid/commit/6a826278e12806c8cbfd9b38d6e527367f62fcfd) | answer kern.clockrate | `kern_clockrate` covers the 20-byte structure, short reads and read-only `S,clockinfo` metadata. |
 | [`b9cc1dd0`](https://github.com/tiann/iDroid/commit/b9cc1dd06c1dc93712674e63d9483a65805619f7) | reject duplicate keys before replacing an ABI baseline | Separate upstream tooling, documentation or test harness. |
 | [`a77bc002`](https://github.com/tiann/iDroid/commit/a77bc002531ff370e3f50e0f7ddaa96553c82cea) | allow coherent VK_EXT_shader_tile_image without feedback_loop | Verify GPU replay at the new lock. |
 | [`66d43c1e`](https://github.com/tiann/iDroid/commit/66d43c1e0777a88330acb233dc75669070c54b92) | advance linear data_out buffer, pin workloop slots, and saturate timer math | Open in Rust. `kevent.cpp` |

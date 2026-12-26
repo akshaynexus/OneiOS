@@ -28,6 +28,7 @@ enum Value {
     I32(i64),
     I64(i64),
     Timeval(timeval32x),
+    ClockInfo([i32; 5]),
 }
 
 type Getter = fn() -> Value;
@@ -155,6 +156,8 @@ static kEntries: &[Entry] = &[
     e!("kern.securelevel", [1, 9], || i32(0)),
     e!("kern.hostname", [1, 10], || str(if loader::is_macos() { c"Mac" } else { id().hostname() })),
     e!("kern.hostid", [1, 11], || i32(0)),
+    // hz, tick (us), tickadj, stathz and profhz are Darwin constants.
+    e!("kern.clockrate", [1, 12], || Value::ClockInfo([100, 10000, 0, 100, 100])),
     e!("kern.boottime", [1, 21], || {
         let us = crate::commpage::boot_wall_us();
         Value::Timeval(timeval32x { sec: (us / 1_000_000) as i64, usec: (us % 1_000_000) as i32, pad: 0 })
@@ -356,6 +359,10 @@ fn table_request(e: &Entry, a: &[u64]) -> Sys {
         Value::I64(_) => {
             src = i64b.as_ptr();
             len = 8;
+        }
+        Value::ClockInfo(ref rates) => {
+            src = rates.as_ptr().cast();
+            len = core::mem::size_of_val(rates);
         }
         Value::Timeval(ref tv) => {
             src = (tv as *const timeval32x).cast();
@@ -675,6 +682,13 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         return Sys::fail(d::EFAULT_);
     }
     let name = |i: usize| mib[i];
+    if n == 4 && mib[..4] == [0, 4, 1, 12] {
+        // CTL_SYSCTL, OIDFMT, CTL_KERN, KERN_CLOCKRATE
+        let mut info = [0u8; 16];
+        info[..4].copy_from_slice(&0x80000005u32.to_ne_bytes()); // CTLFLAG_RD | CTLTYPE_OPAQUE
+        info[4..].copy_from_slice(b"S,clockinfo\0");
+        return read_blob(info.as_ptr().cast(), info.len() as u64, a[2], a[3]);
+    }
     if n >= 2 && name(0) == 0 && name(1) == 3 {
         // sysctl.name2oid: newp = name, oldp = int[]
         let mut buf = [0u8; 256];
@@ -815,6 +829,30 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kern_clockrate_matches_darwin_clockinfo() {
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        assert_eq!(by_name(b"kern.clockrate"), by_oid(&[1, 12]));
+        let page = vm::test_guest_page();
+        unsafe {
+            let size = (page + 32) as *mut u64;
+            let values = (page + 64) as *const i32;
+            (page as *mut [i32; 4]).write([0, 4, 1, 12]);
+            let mut query = [page + 8, 2, values as u64, size as u64, 0, 0];
+            size.write(16);
+            assert_eq!(sysctl(&mut ctx, &query), Sys::fail(d::ENOMEM_));
+            size.write(20);
+            assert_eq!(sysctl(&mut ctx, &query), Sys::ok(0));
+            assert_eq!(core::slice::from_raw_parts(values, 5), &[100, 10000, 0, 100, 100]);
+            query[0] = page;
+            query[1] = 4;
+            assert_eq!(sysctl(&mut ctx, &query), Sys::ok(0));
+            assert_eq!(values.read() as u32, 0x80000005);
+            assert_eq!(CStr::from_ptr(values.add(1).cast()), c"S,clockinfo");
+            libc::munmap(page as *mut _, vm::kPage as usize);
+        }
+    }
 
     #[test]
     fn sysctl_faults_do_not_publish_partial_values() {
