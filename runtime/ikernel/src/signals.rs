@@ -251,7 +251,37 @@ fn deliverable_linux_to_darwin(lsig: c_int) -> c_int {
 
 const kUncatchableDarwinMask: u32 = (1u32 << (9 - 1)) | (1u32 << (17 - 1));
 
+struct HostStart {
+    main: extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+}
+
+extern "C" fn host_start(arg: *mut c_void) -> *mut c_void {
+    // SAFETY: create_host_thread transfers this allocation to the helper on success.
+    let start = *unsafe { Box::from_raw(arg.cast::<HostStart>()) };
+    crate::threads::reset_helper_nice();
+    (start.main)(start.arg)
+}
+
 pub fn create_host_thread(
+    t: *mut libc::pthread_t,
+    attr: *const libc::pthread_attr_t,
+    main: extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+) -> c_int {
+    let start = Box::into_raw(Box::new(HostStart { main, arg }));
+    let r = create_guest_thread(t, attr, host_start, start.cast());
+    if r != 0 {
+        // SAFETY: no thread took ownership when pthread_create failed.
+        unsafe {
+            drop(Box::from_raw(start));
+        }
+    }
+    r
+}
+
+// Guest threads set their own nice as they enter the selected QoS class.
+pub(crate) fn create_guest_thread(
     t: *mut libc::pthread_t,
     attr: *const libc::pthread_attr_t,
     main: extern "C" fn(*mut c_void) -> *mut c_void,
