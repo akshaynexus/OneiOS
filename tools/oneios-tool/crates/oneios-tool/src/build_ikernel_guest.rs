@@ -29,13 +29,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 11] = [
+const DEFAULT_PARTS: [GuestPart; 12] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::VpnAuth,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Installer,
@@ -43,13 +44,14 @@ const DEFAULT_PARTS: [GuestPart; 11] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 15] = [
+const ALL_PARTS: [GuestPart; 16] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::VpnAuth,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Oneinstaller,
@@ -94,7 +96,7 @@ pub(crate) struct GuestUnit {
 }
 
 /// Resolve the guest sub-steps to build in canonical order, deduplicated.
-/// Omitting `--guest-parts` selects the 11 iOS parts so Linux builds never require a macOS SDK;
+/// Omitting `--guest-parts` selects the 12 iOS parts so Linux builds never require a macOS SDK;
 /// macOS parts (`audio-mac`, `dns-mac`, `mac-input`) run when explicitly requested.
 pub(crate) fn resolve_parts(requested: &[GuestPart]) -> Vec<GuestPart> {
     if requested.is_empty() {
@@ -3486,6 +3488,41 @@ pub(crate) fn plan_units(
                     sign_id: "org.oneios.netbench".into(),
                 });
             }
+            GuestPart::VpnAuth => {
+                let source = repo_root.join("userland/vpn-auth/OneiOSVPNAuth.m");
+                units.push(GuestUnit {
+                    cache_key: "vpn-auth".into(),
+                    label: "VPN authentication status".into(),
+                    sources: vec![require_file(&source)?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest/usr/local/lib/liboneios-vpn-auth.dylib"),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-fobjc-arc",
+                        "-dynamiclib",
+                        "-install_name",
+                        "/usr/local/lib/liboneios-vpn-auth.dylib",
+                        "-framework",
+                        "Foundation",
+                        "-framework",
+                        "LocalAuthentication",
+                        "-framework",
+                        "IOKit",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.VPNAuth".into(),
+                });
+            }
             GuestPart::UltraIsland => {
                 let dir = repo_root.join("userland/ultra-island");
                 units.push(GuestUnit {
@@ -4383,8 +4420,10 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         if !jb.is_file() {
             return Err("the oneinstaller guest part needs the jailbreak bootstrap: run `oneios-tool build ikernel jailbreak` first".to_owned());
         }
-        let src = ctx.root.join("userland/OneInstaller/TrollStoreLite");
-        if !src.join("Makefile").is_file() {
+        let project = ctx.root.join("userland/OneInstaller");
+        let src = project.join("TrollStoreLite");
+        let helper_src = project.join("RootHelper");
+        if !src.join("Makefile").is_file() || !helper_src.join("Makefile").is_file() {
             return Err("userland/OneInstaller is not checked out: git submodule update --init userland/OneInstaller"
                 .to_owned());
         }
@@ -4395,6 +4434,20 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                 Path::new(&home).join(".theos")
             }
         };
+        job::step("build OneInstaller root helper (Theos)");
+        let status = Command::new("make")
+            .current_dir(&helper_src)
+            .env("THEOS", &theos)
+            .args(["DEBUG=0", "TROLLSTORE_LITE=1"])
+            .status()
+            .map_err(|e| format!("run make in {}: {e}", helper_src.display()))?;
+        if !status.success() {
+            return Err("Theos build of OneInstaller root helper failed".to_owned());
+        }
+        let helper = helper_src.join(".theos/obj/trollstorehelper_lite");
+        if !helper.is_file() {
+            return Err(format!("missing OneInstaller root helper at {}", helper.display()));
+        }
         job::step("build OneInstaller (Theos)");
         let status = Command::new("make")
             .current_dir(&src)
@@ -4413,13 +4466,19 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         let dest = ctx.out.join("guest/Applications/OneInstaller.app");
         let _ = fs::remove_dir_all(&dest);
         fs::create_dir_all(dest.parent().expect("Applications dir")).map_err(|e| e.to_string())?;
-        Command::new("/bin/cp")
+        let status = Command::new("/bin/cp")
             .arg("-R")
             .arg(&app)
             .arg(&dest)
             .status()
             .map_err(|e| format!("cp {}: {e}", app.display()))?;
+        if !status.success() {
+            return Err(format!("failed to copy {}", app.display()));
+        }
+        fs::copy(&helper, dest.join("trollstorehelper"))
+            .map_err(|e| format!("stage OneInstaller root helper {}: {e}", helper.display()))?;
         outputs.push(dest.join("TrollStoreLite"));
+        outputs.push(dest.join("trollstorehelper"));
     }
 
     if !ios_parts.is_empty() {
@@ -4980,6 +5039,7 @@ int main(void) {
             ("guest/installer/idroid-installd.m", "int main(void) { return 0; }\n"),
             ("userland/ultra-island/ultra_island_geometry.c", ""),
             ("userland/ultra-island/UltraIslandTweak.m", ""),
+            ("userland/vpn-auth/OneiOSVPNAuth.m", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
             ("userland/ultra-island/ultra_island_targets.h", ""),
             ("userland/camera-zoom/CameraZoom.m", ""),

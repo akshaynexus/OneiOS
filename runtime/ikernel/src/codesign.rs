@@ -429,12 +429,18 @@ fn non_system_category(path: &[u8], sig: &Sig) -> u32 {
     }
 }
 
-fn validation_category(path: &CStr) -> u32 {
+pub(crate) fn validation_category(path: &CStr) -> u32 {
     if system_binary(path.to_bytes()) {
         return 1;
     }
     let _lock = Hold::new(&g_sig_mu);
     non_system_category(path.to_bytes(), sig_of(path))
+}
+
+/// Copy the code directory's signing identifier while holding the signature cache lock.
+pub(crate) fn signing_identifier(path: &CStr) -> [u8; 256] {
+    let _lock = Hold::new(&g_sig_mu);
+    sig_of(path).ident
 }
 
 /// Reads the SHA-256 CDHash (first 20 bytes) from a Mach-O `LC_CODE_SIGNATURE` superblob

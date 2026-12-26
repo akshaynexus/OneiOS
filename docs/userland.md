@@ -965,6 +965,20 @@ Whether 3 is "more correct" than another value: 3 is the only scale an iPhone id
 480x1040 is the closest a whole-number scale gets to the Pro Max's 440x956 at this panel's size; a fractional
 scale (3.27 would give 440 points) is not something UIKit has. So 3 stays the default.
 
+## VPN consent on the software guest
+
+The signed `vpn-auth` guest helper is inserted into `nehelper` when present.
+For device-owner policy preflight, it reports `LAErrorPasscodeNotSet` only when
+AppleKeyStore explicitly reports the guest has no passcode and is unlocked
+since boot. All other evaluations retain the system implementation. The helper
+does not authorize a VPN or satisfy protected authentication requests.
+
+Build it with `oneios-tool build ikernel guest --guest-parts vpn-auth`.
+For a stopped iKernel session, stage it with
+`oneios-tool phone ikernel update --vpn-auth PATH`, together with the matching
+iKernel binary if the installed runtime lacks the insertion rule. VPN consent
+and tunnel activation need verification on the guest.
+
 ## 6. Boot contract: what the booter and kernel must provide
 
 `boot-contract.json` (schema 1). The booter builds the device tree from `adt`; the kernel implements

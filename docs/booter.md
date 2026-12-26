@@ -68,6 +68,8 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | Input | Default | What |
 | --- | --- | --- |
 | `--image DIR` | required | the image set (`docs/image-format.md`) |
+| `display-resolution=auto` in iKernel | profile | The S25 Ultra selects a 1179×2556 logical iOS canvas. Use `native` for its physical panel geometry. S24 Ultra keeps native geometry and Mi A3 keeps its single 720×1560 @2 setting. |
+| `--set native-cellular-apn=APN` | unset | Fallback for an eligible native modem session with no attach APN. The switch catalog and xnuhost enforce the same limit of 100 bytes total and 63 bytes per dot-separated ASCII label. Internal hyphens are allowed. |
 | `--kernel FILE` | `DIR/kernel.kc`, else `DIR/kernel.macho` | the kernel collection: `MH_FILESET`, or an `MH_EXECUTE` kernel |
 | `FILE.trustcache`, `.vroot`, `.gpuaddon`, `.ramdisk`, `.adt` | optional | DarwinBoot's sidecars beside the kernel, same formats and checks. `.gpuaddon` is the boot addon the kernel writes into the Data store: the Metal plug-in (`addons/`) and, since hosted 0090, the capture plug-in (`camera/`); `oneios-tool ios addon` makes it, `phone addon` stages it (the manifest need not list it). Without one, the runtime's `kernel/<build>/gpuaddon` or `kernel/gpuaddon` with its `.cdhashes` (in the 24B156-default release layout: `kernel/gpuaddon` for 24B156 and `kernel/24A446/gpuaddon` for 24A446; older releases used the reverse layout), when its plug-ins' `oneios-target` names the set's build (`addon.rs`; its CDHashes join the trust caches sidecar; issue #86) |
 | `DIR/identity.adt` | optional | the device's own decoded device tree: model, target-type, board name and `/product` are taken from it. Without it the root has model iPhone18,2 and target-type V54 (since fix-ios-compressor: iOS names its jetsam properties by it, section 2.2). No script writes one (2026-11-13: `scripts/image/build.sh` does not, and the PC's set `out/image-pc/24A446` has none), so `/product` is only `product-name`, `artwork-scale-factor` and `model`: none of the iPhone's own `/product` (`artwork-display-gamut P3`, `oled-display`, `graphics-featureset-class APPLE10`, `ui-background-quality 100`, ...), which MobileGestalt answers from. Since 2026-11-22 (fix-artwork-traits) the no-identity `/product` also has the artwork and GPU feature-set values CoreUI needs (`artwork-device-idiom` phone, `artwork-device-subtype` 2868, `artwork-display-gamut` sRGB, `artwork-dynamic-displaymode` 0, `graphics-featureset-class` APPLE10 and its fallbacks without APPLE2 and MTL2,2 when xnuhost's `astc=0`, with them at its default `astc=1` since 2026-11-25 (`Machine::astc`, `set_featuresets`; MobileGestalt then answers DeviceSupportsASTC); [userland.md](userland.md) "The artwork answers"). `--set identity=out/kernel-inputs/24B156/devicetree.bin` (the matching build's decoded tree as it is) gives them for one run (`kernel/patches/oneios-hosted/display/README.md`, "What iOS reads about the panel") |
@@ -2934,7 +2936,7 @@ given; `display=shm` is refused).
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
-| `ikernel-log` | empty | ikernel's own `--log` mask |
+| `ikernel-log` | empty | ikernel's own `--log` mask; `mach` and `launch` enable Mach IPC and process-launch traces |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 | `ikernel-os` | `auto` | `auto\|ios\|macos`: guest OS selection for `ikernel-root` (`auto` checks `SystemVersion.plist` for `macOS` or `Caches/idroid/identity` for `machine=Mac`; see [macos-ikernel.md](macos-ikernel.md), host-tested only) |
 | `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
@@ -2945,6 +2947,10 @@ in the existing 36-byte OCDC encoder open. A GOP word of `4294967294`
 passes through to the helper for sender-timed HEVC. A word of `4294967295`
 still selects the backend default. Stage the guest, xnuhost and encoder
 from the same runtime. Host-tested only, phone not booted.
+
+Set `ikernel-log=mach,launch` in the session configuration to enable both traces on the next boot.
+`mach` records Mach messages and port ownership with a shared limit of 24,000 entries. `launch` records
+image entry and process spawn. Both are off by default and respect `--only` when supplied.
 
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu | --gpu-engine nativemetal] [--log M] /sbin/launchd`; no RAM size, CPU set
@@ -3408,6 +3414,31 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
    guest side UniXNU-droidvm's `DroidVMVirtioGpu3D.cpp` and the Metal plugin. (In since: `src/virtio_gpu.rs` serves 2D and 3D, the renderer is `src/gpu3d_kgsl.rs` on drm2kgsl, [gpu.md](gpu.md).)
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.
+
+### Native iKernel VPN shutdown
+
+After the supervisor reaps the guest, it checks both IP families for orphan
+VPN rules. A rule must carry Linux's `FIB_RULE_OIF_DETACHED` flag and match
+the private protocol, priority, interface name and per-unit table. Live
+interfaces and rules with additional selectors stay untouched.
+
+### Native iKernel extended attributes
+
+The native filesystem stores guest extended attributes in Linux's `user.*` namespace.
+`listxattr` and `flistxattr` return the guest names without that prefix and omit
+iKernel's private ownership, mode and document metadata. The path form honors
+`XATTR_NOFOLLOW`. A zero-sized buffer requests the required length, and a short
+buffer returns `ERANGE`.
+
+Happ stores subscription attributes on its subscription directory. Returning an
+empty attribute list prevented the app from reading them after a successful
+download. The regression test `path::tests::extended_attribute_lists_expose_only_guest_names`
+checks path and descriptor queries, buffer errors and private attribute filtering.
+
+On the Galaxy S25 Ultra (SM-S938B), the test passed on Android and the rebuilt
+iKernel exposed `Subscription.Attributes` in the guest. Happ displayed the
+subscription and its refresh logged HTTP 200, 12 servers and `UPDATED subscription`.
+The VPN tunnel itself was not tested.
 
 ### Native iKernel modem bridge
 

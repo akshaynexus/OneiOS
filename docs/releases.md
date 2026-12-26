@@ -1448,6 +1448,14 @@ oneios-tool build package 0.1.7-dev                  # -> out/release/oneios-run
 
 ## CI and releases
 
+The iKernel release inventory requires the signed `vpn-auth` and `camera-zoom`
+libraries. The local release and CI guest builders include both, and the
+runtime archive check refuses a partial kit. Preparation compares the installed
+VPN helper with its runtime copy on iOS 27.2.1 and 27.3 even on a restored
+root whose install stamp still matches. Camera zoom keeps its existing device
+and build restrictions. Host tests cover the archive and restored-root paths.
+The VPN consent flow still needs a phone test.
+
 The "build and release" workflow, `.github/workflows/release.yml`, builds the runtime and app. It calls
 `.github/workflows/metal-plugin.yml` for the native Reims guest. Manual runs of that workflow still build
 the hosted Metal plug-in for a selected target.

@@ -581,16 +581,37 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
 
     // A root prepared by fwprep may have had these job definitions pruned from its cache.
     restore_pruned_jobs(root, native_cellular)?;
-    if !native_cellular {
-        return Ok(());
+    if native_cellular {
+        sync_cellular_overrides(root, true)?;
     }
-    let path = db.join("disabled.plist");
-    let mut disabled =
-        unmarshal(&read_file(&path)?)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
-    for label in CELLULAR_DISABLED_LABELS {
-        disabled.remove(label);
-    }
-    write_file_atomic(path, &marshal_xml_indent(&Value::Dictionary(disabled))?)
+    Ok(())
+}
+
+/// Update only the radio jobs on a stopped guest. The caller checks the parent
+/// directories, including when a firmware upgrade has just replaced Data.
+pub fn sync_cellular_overrides(root: &Path, enabled: bool) -> Result<()> {
+    let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
+    crate::data::update_preference(path, 0o644, |old| {
+        let mut disabled = match old {
+            Some(raw) => {
+                unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?
+            }
+            None => Dictionary::new(),
+        };
+        let mut changed = false;
+        for &label in CELLULAR_DISABLED_LABELS {
+            if enabled {
+                changed |= disabled.remove(label).is_some();
+            } else if disabled.get(label) != Some(&b(true)) {
+                disabled.insert(label.into(), b(true));
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        marshal_xml_indent(&Value::Dictionary(disabled)).map(Some)
+    })
 }
 
 // Older fwprep removed the job and wrote a true override. Clear that override only
@@ -1693,6 +1714,29 @@ mod tests {
             assert_eq!(flags.get("com.example.user-disabled"), Some(&b(true)));
             assert_eq!(flags.get(COMMCENTER), Some(&b(true)));
         }
+    }
+
+    #[test]
+    fn cellular_refresh_only_changes_radio_overrides_and_rejects_damaged_data() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        sync_cellular_overrides(root, true).unwrap();
+        assert!(!path.exists());
+        let keep = dict([("com.apple.DumpPanic", b(false)), ("com.example.user-disabled", b(true))]);
+        write_plist(&path, &keep).unwrap();
+        for enabled in [false, false, true, true] {
+            sync_cellular_overrides(root, enabled).unwrap();
+            let mut actual = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
+            for &label in CELLULAR_DISABLED_LABELS {
+                assert_eq!(actual.remove(label), (!enabled).then_some(b(true)));
+            }
+            assert_eq!(Value::Dictionary(actual), keep);
+        }
+        fs::write(&path, b"damaged").unwrap();
+        assert!(sync_cellular_overrides(root, true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"damaged");
     }
 
     #[test]

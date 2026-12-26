@@ -2059,7 +2059,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             }
         }
         B_setxattr | B_fsetxattr | B_removexattr | B_fremovexattr => change_xattr(n, a, &mut hp),
-        B_listxattr | B_flistxattr => Sys::ok(0),
+        B_listxattr | B_flistxattr => list_xattrs(n, a, &mut hp),
         B_setsid => proc::setsid(),
         B_getsid => proc::getsid(a[0] as i32),
         B_setpgid => proc::setpgid(a[0] as i32, a[1] as i32),
@@ -3859,6 +3859,82 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     );
     libc::close(held);
     res
+}
+
+// Linux stores guest attributes in user.* alongside iKernel's private metadata.
+// Return Darwin's NUL-separated names, excluding host and iKernel attributes.
+unsafe fn list_xattrs(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+    let by_fd = n == B_flistxattr;
+    let nofollow = a[3] & 1 != 0;
+    if !by_fd {
+        let e = at(d::AT_FDCWD_, a[0], !nofollow, hp, None);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+        if crate::bsd::sandbox::host_path_denied(cbuf(hp), false) {
+            return Sys::fail(d::EPERM_);
+        }
+    }
+    let list = |buf: *mut c_char, size: usize| {
+        if by_fd {
+            libc::flistxattr(a[0] as c_int, buf, size)
+        } else if nofollow {
+            libc::llistxattr(hp.as_ptr().cast(), buf, size)
+        } else {
+            libc::listxattr(hp.as_ptr().cast(), buf, size)
+        }
+    };
+    let size = list(null_mut(), 0);
+    if size < 0 {
+        return if errno() == libc::EOPNOTSUPP { Sys::ok(0) } else { host(size as i64) };
+    }
+    if size == 0 {
+        return Sys::ok(0);
+    }
+    let mut names = vec![0u8; size as usize];
+    let used = list(names.as_mut_ptr().cast(), names.len());
+    if used < 0 {
+        return host(used as i64);
+    }
+    names.truncate(used as usize);
+    let mut end = 0;
+    let mut start = 0;
+    while start < names.len() {
+        let Some(len) = names[start..].iter().position(|&b| b == 0) else {
+            return Sys::fail(d::EINVAL_);
+        };
+        let entry = &names[start..start + len];
+        if let Some(name) = entry.strip_prefix(b"user.") {
+            let private = matches!(
+                name,
+                b"idroid.mode"
+                    | b"idroid.owner"
+                    | b"idroid.flags"
+                    | b"idroid.docid"
+                    | b"idroid.bloblinks"
+                    | b"idroid.lastdocid"
+                    | b"idroid.volume"
+                    | b"idroid.oneios.next-document.v1"
+                    | b"idroid.oneios.document.v1"
+                    | b"idroid.oneios.write-generation.v1"
+            );
+            if !private {
+                names.copy_within(start + 5..start + len + 1, end);
+                end += len - 4;
+            }
+        }
+        start += len + 1;
+    }
+    if a[2] == 0 {
+        return Sys::ok(end as u64);
+    }
+    if a[2] < end as u64 {
+        return Sys::fail(d::ERANGE_);
+    }
+    if end != 0 && !copy_out(a[1], names.as_ptr().cast(), end) {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(end as u64)
 }
 
 // Preserve XATTR_NOFOLLOW throughout path resolution and the host call.

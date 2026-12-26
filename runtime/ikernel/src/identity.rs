@@ -215,14 +215,15 @@ pub unsafe fn configure_display(spec: &CStr) -> bool {
     if !phone() {
         return false;
     }
-    // Match the hosted OneiOS S24 Ultra layout: 393x852 points at @3, independent of physical scanout pixels.
-    if spec == c"1179x2556@3" {
+    // Keep the S24 Ultra canvas independent of physical scanout, at either requested scale.
+    if spec == c"1179x2556@2" || spec == c"1179x2556@3" {
+        let scale = if spec == c"1179x2556@2" { 2 } else { 3 };
         // SAFETY: caller provides exclusive startup access.
         let id = unsafe { &mut *IDENTITY.get() };
         id.panel_width = 1179;
         id.panel_height = 2556;
         id.panel_ppi = (460 * 1179 + 585) / 1170;
-        SCALE.store(3, Ordering::Relaxed);
+        SCALE.store(scale, Ordering::Relaxed);
         return true;
     }
     let Some((w, h, scale)) = phone_mode(spec) else { return false };

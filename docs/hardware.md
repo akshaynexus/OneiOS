@@ -6636,6 +6636,8 @@ The separate 24A446 BBUpdater transport error remains unverified.
 
 The [native packet data fallback](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
 requires a matched SM-S938 / pa3q / SM8750 or SM-S948B / m3q / SM8850.
+The S25 Ultra profile enables native cellular by default for takeover. A saved
+`native-cellular=0` still wins. S26 Ultra retains its separate opt-in.
 Each session owns its network changes and preserves pre-existing Android routes,
 rules, addresses and link settings. The contributor reported Safari over cellular
 on an earlier S25 Ultra build; the revised cleanup and Android connectivity after

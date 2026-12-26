@@ -836,6 +836,7 @@ pub fn main(config: &Config) -> i32 {
         s26_slot_preferences_root: (s25_pdn
             && config.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s26-ultra"))
         .then(|| s.root.clone()),
+        native_cellular_apn: config.native_cellular_apn.clone(),
         codec_socket: s.codec_socket(),
         carplay_enabled: !is_macos && (s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1")),
         carplay_socket: if is_macos { String::new() } else { s.carplay_socket() },
@@ -1123,6 +1124,15 @@ struct ChildrenPlan {
     sapd: bool,
 }
 
+fn balanced_iphone_layout(profile: &str, resolution: crate::config::DisplayResolution) -> bool {
+    use crate::config::DisplayResolution;
+    match resolution {
+        DisplayResolution::Auto => profile == "galaxy-s25-ultra",
+        DisplayResolution::Balanced => true,
+        DisplayResolution::Native => false,
+    }
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
@@ -1242,7 +1252,7 @@ fn run_children(
             }
         }
     }
-    let balanced_display = config.display_resolution == crate::config::DisplayResolution::Balanced;
+    let balanced_display = balanced_iphone_layout(profile, config.display_resolution);
     let argv = options::argv_for_guest_display_with_engine_and_balanced(
         s,
         plan.panel,
@@ -1326,6 +1336,11 @@ fn run_children(
         End::Stopped => {}
     }
     let n = supervisor::kill_all();
+    match super::vpn_routes::cleanup() {
+        Ok(0) => (),
+        Ok(count) => logi!("ikernel: removed {} private VPN routing rules", count),
+        Err(e) => loge!("ikernel: private VPN routing cleanup failed: {}", e),
+    }
     let code = supervisor::exit_code(end);
     logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
     code
@@ -1388,6 +1403,16 @@ mod tests {
         assert!(hold_after_xpu_reset(reason, "b", &dir).unwrap());
         std::fs::remove_file(dir.join("treble-xpu-boot")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn s25_ultra_uses_its_logical_canvas_without_overriding_native_panels() {
+        use crate::config::DisplayResolution::*;
+        for profile in ["galaxy-s24-ultra", "galaxy-s25-ultra", "galaxy-s25", "xiaomi-mi-a3", ""] {
+            assert_eq!(balanced_iphone_layout(profile, Auto), profile == "galaxy-s25-ultra");
+            assert!(!balanced_iphone_layout(profile, Native));
+            assert!(balanced_iphone_layout(profile, Balanced));
+        }
     }
 
     #[test]

@@ -64,7 +64,8 @@ const SIOCDELMULTI: u32 = iow(b'i', 50, 32);
 const SIOCSIFLLADDR: u32 = iow(b'i', 60, 32);
 const SIOCPROTODETACH: u32 = iowr(b'i', 81, 32);
 const SIOCSIFXFLAGS: u32 = iow(b'i', 156, 32);
-const SIOCGIFXFLAGS: u32 = iowr(b'i', 157, 32);
+const SIOCGIFDELEGATE: u32 = iowr(b'i', 157, 32);
+const SIOCGIFXFLAGS: u32 = iowr(b'i', 206, 32);
 const SIOCGIFLLADDR: u32 = iowr(b'i', 158, 32);
 const SIOCGIFADDR_IN6: u32 = iowr(b'i', 33, 288);
 const SIOCGIFNETMASK_IN6: u32 = iowr(b'i', 37, 288);
@@ -106,7 +107,8 @@ const _: () = {
     assert!(SIOCADDMULTI == 0x80206931);
     assert!(SIOCDELMULTI == 0x80206932);
     assert!(SIOCSIFXFLAGS == 0x8020699c);
-    assert!(SIOCGIFXFLAGS == 0xc020699d);
+    assert!(SIOCGIFDELEGATE == 0xc020699d);
+    assert!(SIOCGIFXFLAGS == 0xc02069ce);
     assert!(SIOCGIFLLADDR == 0xc020699e);
     assert!(SIOCSA80211 == 0x802869c8);
     assert!(SIOCGA80211 == 0xc02869c9);
@@ -591,6 +593,27 @@ impl NetInterfaces {
 
 fn net_interfaces() -> NetInterfaces {
     interface_snapshot(false)
+}
+
+/// The current physical uplink, independent of guest tunnel routes.
+pub(crate) fn physical_uplink() -> Option<u32> {
+    let interfaces = net_interfaces();
+    match interfaces.primary_index {
+        IFINDEX_WIFI if interfaces.wifi.addr != 0 => Some(IFINDEX_WIFI),
+        IFINDEX_CELL if interfaces.cell.addr != 0 => Some(IFINDEX_CELL),
+        // No default route was detected (for example, right after the switch,
+        // before the uplink hint arrives). Any addressed physical interface
+        // still carries the provider's traffic.
+        _ => {
+            if interfaces.wifi.addr != 0 {
+                Some(IFINDEX_WIFI)
+            } else if interfaces.cell.addr != 0 {
+                Some(IFINDEX_CELL)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 // Darwin puts the IPv4 sockaddr at offset 16 in both ifreq (delete) and in_aliasreq (add).
@@ -1138,7 +1161,45 @@ fn encode_interfaces_with_baseband(
             awdl.ipv6_ll,
         );
     }
+    for tun in crate::bsd_net::utun::interfaces() {
+        let n = tun.name.iter().position(|&b| b == 0).unwrap_or(tun.name.len());
+        let ipv6 = (tun.addr6 != [0; 16]).then(|| {
+            let mut mask = [0u8; 16];
+            for bit in 0..tun.prefix6.min(128) as usize {
+                mask[bit / 8] |= 0x80 >> (bit % 8);
+            }
+            (tun.addr6, mask)
+        });
+        append_if(
+            tun.index as u16,
+            &tun.name[..n],
+            1,
+            tun.flags as i32,
+            tun.mtu,
+            &[],
+            tun.addr != 0,
+            tun.addr,
+            tun.mask,
+            false,
+            ipv6,
+        );
+    }
     out
+}
+
+/// Resolve the guest interface name used by network agent ioctls.
+pub(crate) fn interface_index(name: &[u8]) -> Option<u32> {
+    match name {
+        b"lo0" => Some(IFINDEX_LO),
+        b"en0" => Some(IFINDEX_WIFI),
+        b"pdp_ip0" if net_interfaces().cell.addr != 0 || crate::baseband::is_available() => Some(IFINDEX_CELL),
+        b"awdl0" if linux_awdl_index().is_some() => Some(IFINDEX_AWDL),
+        _ => crate::bsd_net::utun::interface_named(name).map(|i| i.index),
+    }
+}
+
+pub(crate) fn interface_exists(name: &[u8]) -> bool {
+    interface_index(name).is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1260,7 +1321,9 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
     let has_cell = ifaces.cell.addr != 0;
     // net.link.generic.system.ifcount (IFMIB_SYSTEM=1, IFMIB_IFCOUNT=1): highest if_index.
     if n == 5 && name[3] == 1 && name[4] == 1 {
-        let ifcount = if ifaces.awdl.is_some() {
+        let ifcount = if let Some(tun) = crate::bsd_net::utun::interfaces().last() {
+            tun.index
+        } else if ifaces.awdl.is_some() {
             IFINDEX_AWDL
         } else if has_cell {
             IFINDEX_CELL
@@ -1284,7 +1347,16 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
                 let awdl = ifaces.awdl.unwrap();
                 (IFNAME_AWDL.to_bytes(), awdl.flags as u32, IFT_ETHER, 6, 14, awdl.mtu)
             }
-            _ => (b"en0", en0_mib_flags, IFT_ETHER, 6, 14, ifaces.wifi.mtu),
+            _ => {
+                if let Some(tun) = crate::bsd_net::utun::interface(idx as u32) {
+                    // Copy the name into the output below while the snapshot is live.
+                    let n = tun.name.iter().position(|&b| b == 0).unwrap_or(16);
+                    p[..n].copy_from_slice(&tun.name[..n]);
+                    (&[], tun.flags, 1, 0, 0, tun.mtu)
+                } else {
+                    (b"en0", en0_mib_flags, IFT_ETHER, 6, 14, ifaces.wifi.mtu)
+                }
+            }
         };
         p[..ifn.len()].copy_from_slice(ifn);
         p[20..24].copy_from_slice(&flags.to_ne_bytes());
@@ -1293,13 +1365,22 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
         d[3] = addrlen;
         d[4] = hdrlen;
         d[8..12].copy_from_slice(&mtu.to_ne_bytes());
+        if let Some(tun) = crate::bsd_net::utun::interface(idx as u32) {
+            d[24..32].copy_from_slice(&tun.stats_in[0].to_ne_bytes());
+            d[32..40].copy_from_slice(&tun.stats_in[2].to_ne_bytes());
+            d[40..48].copy_from_slice(&tun.stats_out[0].to_ne_bytes());
+            d[48..56].copy_from_slice(&tun.stats_out[2].to_ne_bytes());
+            d[64..72].copy_from_slice(&tun.stats_in[1].to_ne_bytes());
+            d[72..80].copy_from_slice(&tun.stats_out[1].to_ne_bytes());
+        }
     };
     if n == 6 && name[3] == 2 && name[5] == 1 {
         // IFMIB_IFDATA, idx, IFDATA_GENERAL
         let idx = name[4] as u32;
         let ok = matches!(idx, IFINDEX_LO | IFINDEX_WIFI)
             || (has_cell && idx == IFINDEX_CELL)
-            || (ifaces.awdl.is_some() && idx == IFINDEX_AWDL);
+            || (ifaces.awdl.is_some() && idx == IFINDEX_AWDL)
+            || crate::bsd_net::utun::interface(idx).is_some();
         if !ok {
             return Sys::fail(d::ENOENT_);
         }
@@ -1317,6 +1398,9 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
         }
         if ifaces.awdl.is_some() {
             append_mib(&mut out, IFINDEX_AWDL as c_int);
+        }
+        for tun in crate::bsd_net::utun::interfaces() {
+            append_mib(&mut out, tun.index as c_int);
         }
         return read_blob(out.as_ptr().cast(), out.len() as u64, oldp, oldlenp);
     }
@@ -1350,10 +1434,29 @@ pub struct NecpRoutes {
     pub cell_route_device: [u8; 16],
     pub wifi_ipv6_ll: [u8; 16],
     pub awdl_ready: bool,
+    pub tunnel_families: (u16, u16),
+    pub tunnel_route_generation: u64,
+    pub tunnel_ipv4: [u32; 16],
+}
+
+impl NecpRoutes {
+    pub fn tunnel_ipv4_address(&self, index: u32) -> Option<u32> {
+        let slot = index.checked_sub(crate::bsd_net::utun::IFINDEX_BASE)?;
+        self.tunnel_ipv4.get(slot as usize).copied().filter(|&address| address != 0)
+    }
+
+    pub fn tunnel_family_flags(&self, index: u32) -> u32 {
+        let Some(slot) = index.checked_sub(crate::bsd_net::utun::IFINDEX_BASE) else { return 0 };
+        let Some(bit) = 1u16.checked_shl(slot) else { return 0 };
+        let ipv4 = if self.tunnel_families.0 & bit != 0 { 4 } else { 0 };
+        let ipv6 = if self.tunnel_families.1 & bit != 0 { 8 } else { 0 };
+        ipv4 | ipv6
+    }
 }
 
 pub fn net_necp_interfaces() -> NecpRoutes {
     let ifaces = net_interfaces();
+    let (tunnel_families, tunnel_route_generation, tunnel_ipv4) = crate::bsd_net::utun::necp_routes();
     NecpRoutes {
         primary: ifaces.primary_index,
         wifi_addr: ifaces.wifi.addr,
@@ -1363,6 +1466,9 @@ pub fn net_necp_interfaces() -> NecpRoutes {
         // Match the addresses published by NET_RT_IFLIST, including late link-local assignment.
         wifi_ipv6_ll: ifaces.wifi.ipv6_ll,
         awdl_ready: ifaces.awdl.is_some_and(|info| info.ipv6_ll.is_some()),
+        tunnel_families,
+        tunnel_route_generation,
+        tunnel_ipv4,
     }
 }
 
@@ -1373,6 +1479,9 @@ pub fn awdl_mac() -> Option<[u8; 6]> {
 
 /// Effective MTU for a Darwin interface index.
 pub fn net_if_mtu(index: u32) -> u32 {
+    if let Some(tun) = crate::bsd_net::utun::interface(index) {
+        return tun.mtu;
+    }
     match index {
         IFINDEX_LO => 16384,
         IFINDEX_CELL => net_interfaces().cell.mtu,
@@ -1383,6 +1492,9 @@ pub fn net_if_mtu(index: u32) -> u32 {
 
 /// Underlying Linux interface name (`wlan0`, `rmnet_data0`, `lo`) for a Darwin interface index.
 pub fn net_if_linux_name(index: u32) -> Option<[u8; 16]> {
+    if let Some(i) = crate::bsd_net::utun::interface(index) {
+        return Some(i.linux_name);
+    }
     match index {
         IFINDEX_LO => {
             let mut n = [0u8; 16];
@@ -1439,6 +1551,12 @@ pub fn net_if_darwin_index_for_linux(linux_index: u32) -> Option<u32> {
         b"lo" => Some(IFINDEX_LO),
         b"awdl0" => Some(IFINDEX_AWDL),
         name => {
+            if let Some(tun) = crate::bsd_net::utun::interfaces()
+                .into_iter()
+                .find(|i| crate::global::cbuf(&i.linux_name).to_bytes() == name)
+            {
+                return Some(tun.index);
+            }
             let ifaces = net_interfaces();
             if name == crate::global::cbuf(&ifaces.wifi.linux_name).to_bytes() {
                 Some(IFINDEX_WIFI)
@@ -1510,6 +1628,9 @@ pub(crate) fn received_ifindex(linux_index: u32) -> u32 {
 /// Primary IPv4 address (network byte order) of a Darwin interface (`1` lo0, `4` en0, `5` pdp_ip0).
 #[allow(dead_code)]
 pub fn net_if_ipv4(darwin_index: u32) -> Option<u32> {
+    if let Some(i) = crate::bsd_net::utun::interface(darwin_index) {
+        return (i.addr != 0).then_some(i.addr);
+    }
     match darwin_index {
         IFINDEX_LO => Some(htonl(0x7f00_0001)),
         IFINDEX_WIFI => {
@@ -1531,6 +1652,9 @@ pub fn net_ifindex_for_ipv4(addr_be: u32) -> u32 {
     }
     let mut primary = 0;
     let matched = LOCAL_ADDRESSES.lookup(addr_be, commpage::absolute_time(), || {
+        if let Some(tun) = crate::bsd_net::utun::interfaces().into_iter().find(|i| i.addr != 0 && i.addr == addr_be) {
+            return Some(tun.index);
+        }
         let ifaces = net_interfaces();
         primary = ifaces.primary_index;
         if addr_be != 0 && ifaces.cell.addr == addr_be {
@@ -1564,8 +1688,7 @@ pub fn net_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
 }
 
 /// Declared in bsd.cpp.
-// configd listens for its own route acknowledgements. As the actual route belongs
-// to Android, requests don't change it. Return an error if no reply could be queued.
+// Guest routes are recorded separately. Android's routing tables remain unchanged.
 pub fn net_route_write(fd: c_int, buf: u64, len: usize) -> Sys {
     if len < 92 || len > u16::MAX as usize {
         return Sys::fail(d::EINVAL_);
@@ -1577,6 +1700,9 @@ pub fn net_route_write(fd: c_int, buf: u64, len: usize) -> Sys {
     let size = u16::from_ne_bytes([packet[0], packet[1]]);
     if size as usize != len || packet[2] != 5 {
         return Sys::fail(d::EINVAL_);
+    }
+    if let Err(e) = crate::bsd_net::utun::route_write(&packet) {
+        return Sys::fail(e);
     }
     packet[8] |= 0x40; // RTF_DONE
     let pid: i32 = proc::self_pid();
@@ -1823,6 +1949,10 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
     // SAFETY: getsockopt into a local int.
     if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, addr_of_mut!(ty).cast(), &mut size) } != 0 {
         *out = Sys::fail(d::err(errno()));
+        return true;
+    }
+    if let Some(result) = crate::bsd_net::utun::if_ioctl(cmd, arg) {
+        *out = result;
         return true;
     }
     if cmd == 0xc00c6924 {
@@ -2147,7 +2277,9 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             answer(out, arg, &devmtu)
         }
         0xc020698e /* SIOCGIFEFLAGS */ if awdl.is_some() => answer(out, arg, &IFEF_AWDL_MASK),
-        0xc020695b /* SIOCGIFCAP */ | 0xc020698e /* SIOCGIFEFLAGS */ | SIOCGIFXFLAGS => answer(out, arg, &0u64),
+        0xc020695b /* SIOCGIFCAP */ | 0xc020698e /* SIOCGIFEFLAGS */ | SIOCGIFDELEGATE | SIOCGIFXFLAGS => {
+            answer(out, arg, &0u64)
+        }
         0xc020698a => {
             // SIOCGIFLINKQUALITYMETRIC
             let up = lo

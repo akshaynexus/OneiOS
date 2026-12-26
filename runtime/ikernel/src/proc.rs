@@ -184,7 +184,7 @@ pub fn owns_exit(tid: u32) -> bool {
     EXIT_OWNER.load(Ordering::Acquire) == tid
 }
 
-fn fork_guest() -> libc::pid_t {
+fn fork_guest(child_pid: i32) -> libc::pid_t {
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
     let aio = crate::bsd_aio::before_fork();
@@ -197,14 +197,16 @@ fn fork_guest() -> libc::pid_t {
     hostlink::volume_before_fork();
     torch::before_fork();
     hostlink::torch_before_fork();
-    trap::necp_before_fork();
+    trap::necp_before_fork(child_pid);
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
+    crate::bsd_net::utun::before_fork();
     // Snapshot branch sites, RX permissions and their shared-cache pools together.
     let patches = crate::loader::PacgaLockGuard::lock();
     let (child, saved_errno) = aio.fork();
     drop(patches);
+    crate::bsd_net::utun::after_fork(child == 0);
     gnss.after_fork(child == 0);
     drop(grants);
     drop(placement);
@@ -822,6 +824,7 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 // /usr/local/lib/liboneios-ultra-island.dylib. Inject it cleanly at spawn/exec time whenever the
 // dylib is present in the guest root (ikernel's AMFI policy already allows library insertion).
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
+const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
@@ -1039,11 +1042,22 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
         camera_zoom: wants_camera_zoom(path, true).is_some() && camera_zoom_dylib_exists(),
         ultra_island: is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists(),
     };
-    let n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    let mut n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    // nehelper needs the VPN authentication shim independently of Apple ID compatibility.
+    if path == b"/usr/libexec/nehelper" && n < out.len() {
+        if let Some(shim) = wants_vpn_auth_dylib(path, guest_regular_file_exists(kVpnAuthDylibPath)) {
+            out[n] = shim;
+            n += 1;
+        }
+    }
     if sapd_on && n != 0 && out[0] != kCameraZoomDylibPath.to_bytes() && out[0] != kUltraIslandDylibPath.to_bytes() {
         logf!("ikernel: sapd-compat: injecting %zu shim(s) into %s", n, program.as_ptr());
     }
     n
+}
+
+fn wants_vpn_auth_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    (exists && path == b"/usr/libexec/nehelper").then_some(kVpnAuthDylibPath.to_bytes())
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -1227,8 +1241,16 @@ pub fn linux_signal_to_darwin(sig: c_int) -> c_int {
     sig
 }
 
-const kSlotNames: [Option<&CStr>; 8] =
-    [Some(c"personas"), Some(c"fileports"), Some(c"audit"), Some(c"necp-offers"), None, None, None, None];
+const kSlotNames: [Option<&CStr>; 8] = [
+    Some(c"personas"),
+    Some(c"fileports"),
+    Some(c"audit"),
+    Some(c"necp-offers"),
+    Some(c"netagent"),
+    Some(c"necp-policies"),
+    None,
+    None,
+];
 
 pub(crate) fn set_pty_owner(number: u32, owner: Option<u32>) {
     // SAFETY: the shared process table is initialized before guest opens.
@@ -1925,6 +1947,7 @@ pub fn exec_replace(path_in: &CStr, argv_in: *const *const c_char) -> ! {
 }
 
 fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *const c_char, replacing: bool) -> ! {
+    ilog!(kLaunch, "ikernel: enter_image pid %d %s", crate::proc::self_pid(), path_in.to_bytes().as_ptr());
     // Copy everything that may live in the old image first.
     let mut path_buf = [0u8; 1024];
     copy_cstr(&mut path_buf, path_in.to_bytes());
@@ -3157,7 +3180,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         result
     };
 
-    let host = if setexec { 0 } else { fork_guest() };
+    let host = if setexec { 0 } else { fork_guest(pid) };
     if host < 0 {
         let e = errno();
         discard_child(pslot, slot, pid, 0);
@@ -3186,6 +3209,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             unsafe { ptr::write_unaligned(a[0] as *mut i32, pid) };
         }
         ilog!(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
+        ilog!(kLaunch, "ikernel: posix_spawn %s -> pid %d", gpath, pid);
         return finish(Sys::ok(0));
     }
 
@@ -3421,7 +3445,7 @@ pub fn fork() -> Sys {
     };
     drop(wakes);
     let surfaces = iosurface::inherit_for_fork(slot);
-    let host = fork_guest();
+    let host = fork_guest(pid);
     drop(surfaces);
     if host < 0 {
         let e = errno();
@@ -4956,7 +4980,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn fork_guest_for_test() -> libc::pid_t {
-        fork_guest()
+        fork_guest(0)
     }
 
     #[test]
@@ -5143,7 +5167,7 @@ pub(crate) mod tests {
             // A stale registration points at a different host pipe which is also CLOEXEC.
             assert_eq!(crate::sys::dup3(helper[1], clear.v0 as c_int, libc::O_CLOEXEC), clear.v0 as c_int);
             let marked = [w, duplicate, replaced, guarded, ioctl, watch.v0, watch.v1];
-            let child = fork_guest();
+            let child = fork_guest(0);
             assert!(child >= 0);
             let mut byte = 0u8;
             if child == 0 {
@@ -5242,7 +5266,7 @@ pub(crate) mod tests {
         // clear both exit markers before the first shared lock acquisition.
         unsafe {
             assert_eq!((*self_ptr()).status, 42 << 8);
-            let pid = fork_guest();
+            let pid = fork_guest(0);
             assert!(pid >= 0);
             if pid == 0 {
                 libc::alarm(2);
@@ -5606,6 +5630,14 @@ pub(crate) mod tests {
         assert_eq!(wants_camera_zoom(b"/Applications/Camera.app/PlugIns/CameraWidget.appex/CameraWidget", true), None);
         assert_eq!(wants_camera_zoom(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true), None);
     }
+    #[test]
+    fn vpn_auth_is_selected_only_for_nehelper() {
+        assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", true), Some(kVpnAuthDylibPath.to_bytes()));
+        assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", false), None);
+        assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nesessionmanager", true), None);
+        assert_eq!(wants_vpn_auth_dylib(b"/tmp/nehelper", true), None);
+    }
+
     #[test]
     fn springboard_gets_ultra_island_dylib_merged_cleanly_when_present() {
         if !isolated_guest_root("proc::tests::springboard_gets_ultra_island_dylib_merged_cleanly_when_present") {

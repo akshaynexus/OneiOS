@@ -1564,6 +1564,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneios-mcp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "oneios-phone",
+ "serde_json",
+]
+
+[[package]]
 name = "oneios-package"
 version = "0.1.0"
 dependencies = [
@@ -1711,6 +1720,7 @@ dependencies = [
  "oneios-kernel",
  "oneios-ksym",
  "oneios-log",
+ "oneios-mcp",
  "oneios-package",
  "oneios-phone",
  "oneios-prelink",

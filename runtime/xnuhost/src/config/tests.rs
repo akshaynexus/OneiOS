@@ -1917,6 +1917,9 @@ fn host_device() {
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
+    assert_eq!(c.native_cellular, Some(true));
+    let disabled = rig.finish_sets(Some(&props), None, &["native-cellular=0"]).unwrap();
+    assert_eq!(disabled.native_cellular, Some(false));
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1440, height: 3120, hz: 120 }));
     assert_eq!((c.width, c.height, c.scale, c.hz), (1179, 2556, 3, 60));
     assert_eq!((c.artwork_subtype, c.corner_radius), (2556, 19));
@@ -1958,6 +1961,7 @@ fn host_device() {
     assert!(std::env::var_os("ONEIOS_THERMAL_SOC_TRIPS").is_none());
     assert!(std::env::var_os("ONEIOS_CPU_FAST_FIRST").is_none());
     let mut c = host_clear(c);
+    c.native_cellular = off.native_cellular;
     c.panel_fallback = None;
     (c.width, c.height, c.scale, c.hz) = (off.width, off.height, off.scale, off.hz);
     (c.artwork_subtype, c.corner_radius) = (off.artwork_subtype, off.corner_radius);
@@ -4341,6 +4345,24 @@ fn ikernel_engine_has_no_ram_block_and_no_caps() {
     assert!(Config::new().set("ikernel-os", "bad").is_err());
     assert!(Config::new().set("ikernel-panel", "100x100").is_err());
     assert!(Config::new().set("ikernel-input", "bad").is_err());
+}
+
+#[test]
+fn cellular_apn_uses_the_modem_label_limits_and_respects_overrides() {
+    let mut config = Config::new();
+    let image = Config::new();
+    let hw = HwSettings::default();
+    config.set("native-cellular", "0").unwrap();
+    config.set("native-cellular-apn", "ims-1.example").unwrap();
+    assert!(config.given_above(&image, &hw, "native-cellular", "1"));
+    assert!(config.given_above(&image, &hw, "native-cellular-apn", "other"));
+    for invalid in ["", "a..b", ".test", "a.", "-a", "a-.b", "a_b", &"a".repeat(64)] {
+        assert!(config.set("native-cellular-apn", invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(config.native_cellular_apn.as_deref(), Some("ims-1.example"));
+    let max = format!("{}.{}", "a".repeat(63), "b".repeat(36));
+    assert!(config.set("native-cellular-apn", &max).is_ok());
+    assert!(config.set("native-cellular-apn", &format!("{max}c")).is_err());
 }
 
 #[test]

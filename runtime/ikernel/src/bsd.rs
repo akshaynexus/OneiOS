@@ -1303,6 +1303,12 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
             _ => {}
         }
         let mut net_res = Sys::default();
+        if let Some(res) = bsd_net::netagent::ioctl(fd, req, arg) {
+            return res;
+        }
+        if let Some(res) = bsd_net::utun::ioctl(fd, req, arg) {
+            return res;
+        }
         if bsd_if::net_ioctl(fd, req, arg, &mut net_res) {
             return net_res;
         }
@@ -1320,6 +1326,13 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                             ptr::write_unaligned(gp(arg), crate::bt::kCtlSkId);
                         } else {
                             return Sys::fail(d::ENOENT_);
+                        }
+                    } else if let Some(id) =
+                        bsd_net::netagent::control_id(&name[..nul]).or_else(|| bsd_net::utun::control_id(&name[..nul]))
+                    {
+                        ptr::write_unaligned(gp(arg), id);
+                        if id == bsd_net::utun::CONTROL_ID {
+                            bsd_net::utun::note_control(fd);
                         }
                     } else {
                         ptr::write_unaligned(gp(arg), 1u32);
@@ -2403,8 +2416,15 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
+            let vector = iovec { iov_base: gp(a[1]), iov_len: a[2] as usize };
+            if let Some(res) = bsd_net::control_send(fd, &[vector]) {
+                return res;
+            }
             if bsd_net::net_route_fd(fd) {
                 return bsd_if::net_route_write(fd, a[1], a[2] as usize);
+            }
+            if let Err(e) = bsd_net::policy_check_connected(fd) {
+                return Sys::fail(e);
             }
             if log_on(Log::kTrap) && a[2] < 1024 {
                 let mut t = [0u8; 200];
@@ -2484,6 +2504,19 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             let fd = a[0] as c_int;
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
+            }
+            if bsd_net::is_control_fd(fd) {
+                let count = a[2] as c_int;
+                if !(0..=1024).contains(&count) || !vm::range_in_guest(a[1], count as u64 * size_of::<iovec>() as u64) {
+                    return Sys::fail(d::EINVAL_);
+                }
+                let vectors: Vec<_> = (0..count as usize).map(|i| gp::<iovec>(a[1]).add(i).read_unaligned()).collect();
+                if let Some(res) = bsd_net::control_send(fd, &vectors) {
+                    return res;
+                }
+            }
+            if let Err(e) = bsd_net::policy_check_connected(fd) {
+                return Sys::fail(e);
             }
             if log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2) {
                 let v = gp::<iovec>(a[1]);

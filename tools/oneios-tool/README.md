@@ -74,6 +74,31 @@ require a handset or iOS SDK.
 
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
+## mcp: the phone's screen as a Model Context Protocol server
+
+`oneios-tool mcp` serves phone controls over stdio. Actions use the phone commands and typing uses the same
+native keyboard link as `phone inject text`. Typing runs in a copy of the server executable with the same
+120 s deadline as other commands. A private pipe carries the text. The `ONEIOS_TOOL` override applies
+only to the other phone commands. After a timeout, check the focused field before retrying.
+
+| Tool | Runs | Notes |
+|---|---|---|
+| `screenshot` | `phone screenshot --out FILE` | the PNG comes back as MCP image content and the path as text |
+| `tap(x, y)` | `phone inject tap X Y` | percent of the screen, 0 to 100 |
+| `type(text)` | native keyboard link | one line of printable US ASCII (1 to 128 characters) into the focused field; never sends Return |
+| `power_button` | `phone inject power` | the guest's power key, once |
+| `swipe(x1, y1, x2, y2, steps?, ms?)` | `phone inject swipe ...` | defaults 12 steps over 200 ms |
+| `seq(steps[])` | each step in order | steps are the tools above (`tap`, `type`, `power_button`, `swipe`, `screenshot`); the sequence stops at the first failing step |
+| `set_serial(serial)` | - | pins the adb serial (`--serial`) for every later call; `null` returns to the default selection |
+
+Every action tool takes `screenshot: true` to capture the screen right after the action and return the image
+with the result. Each phone command has a 120 s deadline, including output collection. On timeout the
+server stops the command's process group. Each output stream has a 1 MiB limit. The PNG travels separately.
+Tests are synthetic (a stand-in `oneios-tool` script): `cargo test -p oneios-mcp`.
+
+Configure an MCP client to run `oneios-tool` with the argument `mcp`. Use the absolute executable path when
+the client does not inherit your shell's PATH.
+
 ### Local releases
 
 Run the host tests separately before releasing. `oneios-tool release VERSION --skip-tests --build-only`
@@ -124,8 +149,8 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   reference pair, pass `--fwprep-ref` to both `fwprep` and `guest` builds, or run
   `oneios-tool build ikernel fwprep guest --guest-parts dns --fwprep-ref --out out/ikernel-ref`.
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
-- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench`
-  or omit `--guest-parts` for the eleven iOS parts. On a macOS host with the macOS SDK, opt-in
+- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app,installer,tests,netbench`
+  or omit `--guest-parts` for the twelve iOS parts. On a macOS host with the macOS SDK, opt-in
   `--gpu-parts bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` and
   `--guest-parts audio-mac,dns-mac,mac-input` builds the macOS audio HAL driver, DNS daemon and
   input helper under `out/ikernel/guest-mac/` (optionally staged into `lib/guest-mac/` in the
@@ -2817,9 +2842,9 @@ both kernel rollback files and verify them against the staged manifest.
 ### Native V54 update and rollback files
 
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
-includes the signed DNS, audio, camera, GPS, Ultra layout, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
+includes the signed DNS, audio, camera, GPS, Ultra layout, VPN status, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
 For prebuilt inputs, supply the guest files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app`.
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,camera-zoom,oneios-app`.
 The Camera zoom shim is prepared automatically only on verified `SM-S948*` devices; unsupported models do not receive it. Older kits can omit the Ultra helper or the companion. New releases require both.
 On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.
@@ -3040,8 +3065,22 @@ It also adapts the `spaceattributiond` device-tree condition for per-app storage
 The installed phone tool also restores these jobs during a V54 guest update in `prepare-v54`.
 For these jobs only an actual restoration clears an old disable. Later explicit disables survive.
 With either cellular setting the sync also restores missing `duetexpertd` and `mobileassetd` for
-Add New Wallpaper and `passd` and `financed` for Passbook widgets. With `native-cellular=1` it
-restores the stock CallKit service on demand alongside CommCenter.
+Add New Wallpaper and `passd` and `financed` for Passbook widgets.
+
+On Galaxy S25 Ultra, `prepare-v54` and `sync-v54` restore CommCenter, its mobile helper and
+on-demand CallKit listeners by default only when Android reports `SM-S938*`, `pa3q` and
+`SM8750` together. Both commands apply the S25 Ultra's `native-cellular` setting from the
+base image, then the image overlay, then the session config. The matched S26 Ultra still
+requires `s26-cellular=1` and keeps its
+separate dual-SIM adaptation. Other phones require `native-cellular=1`. An explicit
+`native-cellular=0` disables cellular on all phones.
+
+For the S25 Ultra, stage the updated runtime and run
+`ONEIOS_IKERNEL_MODELS=SM-S938 oneios-tool phone --serial SERIAL ikernel prepare-v54`
+with iOS stopped. OneOS also prepares the guest at the next switch. A change in the effective
+cellular setting triggers a refresh even with the same runtime. The phone tool updates the
+three cellular launchd overrides on existing roots and after copying Data during a firmware
+upgrade, preserving unrelated overrides. This migration is host-tested only.
 
 Each V54 sync rebuilds the identity file and registry from the current phone. The first
 reported version in Android's comma-separated `gsm.version.baseband` supplies `baseband_version`

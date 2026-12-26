@@ -40,6 +40,12 @@ pub const kEventlinkOnWait: u8 = 2;
 
 // mach_msg return codes.
 pub const MACH_MSG_SUCCESS: u32 = 0;
+static MACH_TRACE: AtomicUsize = AtomicUsize::new(0);
+
+// Bound the opt-in trace so a busy guest cannot fill the session log.
+fn mach_trace(limit: usize) -> bool {
+    MACH_TRACE.load(Ordering::Relaxed) < limit && MACH_TRACE.fetch_add(1, Ordering::Relaxed) < limit
+}
 pub const MACH_SEND_INVALID_DATA: u32 = 0x10000002;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x10000003;
 pub const MACH_SEND_TIMED_OUT: u32 = 0x10000004;
@@ -2916,6 +2922,12 @@ fn receive_of(
     if let Some(m) = out_more.as_deref_mut() {
         *m = false;
     }
+    if log_on(Log::kMach) {
+        let pid = unsafe { (*task_ptr(cur_task())).pid };
+        if mach_trace(24000) {
+            logf!("ikernel: mach_recv pid %d name %#x", pid, name);
+        }
+    }
     let mut waited_on: Option<(*mut Port, u32, u32)> = None;
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if timeout_ms > 0 {
@@ -3435,6 +3447,9 @@ pub fn become_task(t: c_int) {
 
 /// A late reaper must not destroy another process that reused the slot.
 pub fn task_destroy(t: c_int, pid: i32) {
+    // The guest PID is unique even when the task slot has been reused.
+    // Retiring its tunnel may wait for netlink, so do it outside IpcHold.
+    crate::bsd_net::utun::process_exit(pid);
     let _h = IpcHold::new();
     let tk = task_ptr(t);
     // SAFETY: hold g->lock.
@@ -3524,6 +3539,8 @@ pub fn task_destroy(t: c_int, pid: i32) {
         (*tk).used = false;
         memobj::task_gone(t);
     }
+    drop(_h);
+    crate::bsd_net::policy_session::process_exit(pid);
 }
 
 /// The guest pid of task t (-1: none).
@@ -5728,6 +5745,16 @@ fn wait_for_room(a: &MsgArgs) -> Result<IpcHold, u32> {
 }
 
 pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
+    let trace_pid = if log_on(Log::kMach) { Some(unsafe { (*task_ptr(cur_task())).pid }) } else { None };
+    if let Some(trace_pid) = trace_pid.filter(|_| mach_trace(20000)) {
+        logf!(
+            "ikernel: mach_msg pid %d send %d remote %#x size %u",
+            trace_pid,
+            ((a.options & 1) != 0) as libc::c_int,
+            a.remote,
+            a.send_size
+        );
+    }
     if (a.options & 1) != 0 {
         if a.send_size > kMaxSendSize {
             return MACH_SEND_TOO_LARGE as u64;
@@ -5747,6 +5774,16 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                 Err(e) => return e as u64,
             };
             let re = entry(a.remote);
+            if let Some(trace_pid) = trace_pid.filter(|_| mach_trace(24000)) {
+                let owner = unsafe {
+                    if re.is_null() || (*re).port == 0 || (*re).port as usize >= kMaxPorts {
+                        -1
+                    } else {
+                        (*port_ptr((*re).port)).recv_task
+                    }
+                };
+                logf!("ikernel: mach_send pid %d remote %#x owner %d", trace_pid, a.remote, owner);
+            }
             // SAFETY: hold g->lock.
             let is_kobj = unsafe {
                 !re.is_null()

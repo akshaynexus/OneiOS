@@ -144,6 +144,8 @@ enum Tool {
     /// One process for the OneOS app, started as root once per flow: a request per line on standard input, JSON
     /// lines back (README "serve": the protocol). --request JSON runs requests from the command line
     Serve(oneios_serve::Cli),
+    /// Serve phone controls over the Model Context Protocol on standard input and output
+    Mcp,
     /// The helpers of the comparison scripts (tools/oneios-tool/tests): kcmap, ksym-make-log, ksym-compare,
     /// kernel-diff, mkstream
     Debug {
@@ -380,6 +382,14 @@ fn main() {
     }
     let status = match Top::try_parse_from(&args) {
         Ok(top) => match top.tool {
+            Tool::Mcp => {
+                if let Err(error) = oneios_mcp::serve() {
+                    eprintln!("mcp: {error}");
+                    1
+                } else {
+                    0
+                }
+            }
             Tool::Build { command: BuildCommand::Fetch(args), .. } => {
                 match oneios_image::build_fetch::run(args, build_root().ok().as_deref()) {
                     Ok(()) => 0,
