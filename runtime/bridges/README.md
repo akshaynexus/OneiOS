@@ -86,6 +86,12 @@ On iKernel, the event stream feeding mDNSResponder stays nonblocking so a draine
 Wi-Fi event cannot hold its resolver lock. The [guest browse command](../../docs/port-handoff/airplay-browse.md)
 checks both multicast groups and the live guest DNS-SD socket.
 
+## Native Bluetooth rings
+
+The iKernel HCI and user-pipe transmit paths advance their Skywalk cursors
+through every successful packet on a partial error. A retry begins at the
+failed slot, preserving packet order across the existing Bluetooth link.
+
 ## Native cellular
 
 On native iKernel, `baseband/backend/serving.rs` borrows a private NAS client

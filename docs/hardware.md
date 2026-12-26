@@ -1428,6 +1428,11 @@ preserve the request for repeated BLE advertisements across a rejected reset.
 Host-tested only; this does not add the AirPods setup card or prove reconnection.
 [Switch Bluetooth reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/ef11d78)
 
+The [native Skywalk rings](https://github.com/tiann/iDroid/commit/93ea84aa)
+publish completed packets when a later transmit slot fails. After repair
+the retry starts at the failed slot. Twenty host tests covered partial
+errors and delivery order. Bluetooth audio on a phone remains unverified.
+
 ### Native Bluetooth startup without host flow control
 
 On [the S25 FE report](https://github.com/akshaynexus/OneiOS/issues/621), twelve controller sessions
