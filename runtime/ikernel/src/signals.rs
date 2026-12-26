@@ -1013,6 +1013,42 @@ fn deliver_pending_guest_signal(th: *mut ThreadHost, uc: *mut ucontext_t) {
     }
 }
 
+/// A worker may park before its first upcall. Publish a complete, immutable
+/// frame before anyone can resolve the thread port, even for that first wait.
+pub(crate) fn startup_enter(th: *mut ThreadHost, regs: &crate::threads::GuestRegs, suspended: bool) {
+    // SAFETY: this thread exclusively initializes its block before publishing its port.
+    unsafe {
+        let uc = &raw mut (*th).fast_uc;
+        uc.write(core::mem::zeroed());
+        (*th).fast_q = [0; 64];
+        let m = &mut (*uc).uc_mcontext;
+        m.regs[..8].copy_from_slice(&regs.x);
+        m.regs[18] = regs.x18;
+        m.sp = regs.sp;
+        m.pc = regs.pc;
+        (*th).tsd = regs.x18;
+        if suspended && live_has(th) {
+            word(&raw mut (*th).suspend_count).fetch_add(1, Ordering::SeqCst);
+        }
+        call_enter(th, uc);
+    }
+}
+
+pub(crate) fn startup_leave(th: *mut ThreadHost) {
+    // SAFETY: the startup frame belongs to this thread until guest entry.
+    unsafe {
+        let was = word(&raw mut (*th).call_state).swap(0, Ordering::SeqCst);
+        if was == 2
+            || word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0
+            || (*th).terminating.load(Ordering::SeqCst) != 0
+            || proc::pid_held()
+        {
+            park(th, &raw mut (*th).fast_uc);
+        }
+        AtomicPtr::from_ptr(&raw mut (*th).in_call).store(null_mut(), Ordering::Release);
+    }
+}
+
 /// The system call a thread is in: entered, and left (where it stops if suspended meanwhile).
 /// call_state is 1 in a call, 2 once a suspender has taken the call's registers as the
 /// thread's (the thread is then stopped without a signal, which would interrupt the call).
@@ -3257,6 +3293,36 @@ mod tests {
             libc::munmap(sp, 4 * vm::kPage as usize);
         }
         vm::mark(at, 4 * vm::kPage, false);
+    }
+
+    #[test]
+    fn peer_reads_initial_frame_before_worker_or_suspended_pthread_entry() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
+        proc::init_first(1);
+        for suspended in [false, true] {
+            // SAFETY: the test owns this synthetic unentered peer through live_remove.
+            let mut th: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+            let raw = &raw mut *th;
+            let port = ThreadPort::create();
+            let regs = crate::threads::GuestRegs { pc: 0x1000, sp: 0x3000, x18: 0x4010, x: [7; 8] };
+            live_add(raw);
+            startup_enter(raw, &regs, suspended);
+            th.set_thread_port(port);
+            if !suspended {
+                assert_eq!(thread_suspend_port(port.name), 0);
+            }
+            let mut out = [0u64; 34];
+            assert_eq!(thread_get_state_port(port.name, 6, out.as_mut_ptr().cast(), &mut 68), 0);
+            assert_eq!((&out[..8], out[18], out[31], out[32]), (&regs.x[..], regs.x18, regs.sp, regs.pc));
+            assert_eq!(thread_resume_port(port.name), 0);
+            startup_leave(raw);
+            assert_eq!(th.call_state, 0);
+            assert!(th.in_call.is_null());
+            live_remove(raw);
+            port.terminate(port.name);
+        }
     }
 
     #[test]

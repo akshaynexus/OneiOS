@@ -411,7 +411,8 @@ struct Start {
     sigmask: u32, // creator's Darwin signal mask (0 for workqueue threads)
     initial_nice: c_int,
     initial_state: u32,
-    pthread_made: bool, // XNU's thread_terminate refuses it
+    pthread_made: bool,                             // XNU's thread_terminate refuses it
+    ready: Option<std::sync::mpsc::SyncSender<()>>, // suspended pthread startup
 }
 
 /// Threads started and not in the live table yet: exec waits for them too (stop_exec_siblings cannot see them).
@@ -456,6 +457,23 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
         set_thread_nice(0, s.initial_nice);
         start_state_packed(s.initial_state, base);
     }
+    let initial = if s.worker.is_null() {
+        if s.regs.x[1] == s.port.name as u64 {
+            s.regs.x[1] = port.name as u64;
+        }
+        s.regs
+    } else {
+        // SAFETY: this thread owns the worker and its stack.
+        let stack = unsafe { (*s.worker).stack_base } + vm::kPage;
+        let pthread = stack + kWqStackSize + kPthreadTOffset;
+        GuestRegs {
+            x: [pthread, u64::from(port.name), stack, 0, 0, 0, 0, 0],
+            sp: pthread & !15,
+            pc: reg().wqthread,
+            x18: pthread + u64::from(reg().tsd_offset),
+        }
+    };
+    crate::signals::startup_enter(th, &initial, s.ready.is_some());
     // SAFETY: thread_prepare returns this thread's live block.
     let host_tid = unsafe {
         (*th).set_thread_port(port);
@@ -475,16 +493,17 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
             sync_worker_port(th, s.worker);
             s.kevent_flags = 0;
         }
-    } else if s.regs.x[1] == s.port.name as u64 {
-        s.regs.x[1] = port.name as u64;
     }
     // SAFETY: th is this thread's block; x18 is the new thread's TSD base.
     unsafe {
         (*th).tsd = s.regs.x18;
         set_port_slot(s.regs.x18, (*th).thread_port().name);
     }
+    if let Some(ready) = s.ready.take() {
+        let _ = ready.send(());
+    }
     crate::proc::wait_pid_hold();
-    crate::signals::end_if_terminating();
+    crate::signals::startup_leave(th);
     enter_guest(&s.regs)
 }
 
@@ -929,6 +948,7 @@ fn dispatch_worker_request(rq: &Request) {
                 initial_nice: want_nice,
                 initial_state: 0,
                 pthread_made: true,
+                ready: None,
             });
             if e != 0 {
                 // SAFETY: the failed start never published the worker.
@@ -1219,6 +1239,7 @@ fn spawn_with_nice(
     initial_nice: c_int,
     initial_state: u32,
     pthread_made: bool,
+    suspended: bool,
 ) -> c_int {
     let cur = current_thread();
     let sigmask = if !cur.is_null() {
@@ -1227,7 +1248,13 @@ fn spawn_with_nice(
     } else {
         0
     };
-    start_thread(Start {
+    let (ready, wait) = if suspended {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let err = start_thread(Start {
         regs: *r,
         port: thread_port,
         kevent_flags: 0,
@@ -1236,12 +1263,26 @@ fn spawn_with_nice(
         initial_nice,
         initial_state,
         pthread_made,
-    })
+        ready,
+    });
+    if err == 0 {
+        if let Some(wait) = wait {
+            let _ = wait.recv();
+        }
+    }
+    err
 }
 
 /// Starts a host thread that enters guest code with these registers.
 pub fn spawn(r: &GuestRegs, thread_port: u32) {
-    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice(), 0, false);
+    spawn_with_nice(
+        r,
+        ipc::ThreadPort::from_name(thread_port),
+        current_process_sched_tier().baseline_nice(),
+        0,
+        false,
+        false,
+    );
 }
 
 /// bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -1276,7 +1317,7 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     }
     let initial_state = qos::decode_bsdthread_create_state(raw_flags);
     let initial_nice = nice_for_bsdthread_create(current_process_sched_tier(), raw_flags);
-    let err = spawn_with_nice(&r, port, initial_nice, initial_state, true);
+    let err = spawn_with_nice(&r, port, initial_nice, initial_state, true, raw_flags & 0x20000000 != 0);
     if err != 0 {
         set_port_slot(x18, saved_port);
         port.terminate(port.name);
