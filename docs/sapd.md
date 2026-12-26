@@ -578,10 +578,13 @@ the remaining hooks of the same activator from being installed, and the activato
     When the sign-in was Configurator's and the purchase the Mac App Store's, `buyProduct` answered
     `MZCommerce.ASN.MissingPasswordToken` (2070) and `pd` 401 (same phone and day). An app's purchase also goes to
     `MZFinance.woa/wa/buyProduct`, as `ipatool` sends it, instead of `MZBuy.woa`. That the client was the cause is the
-    likely reading, not proven: the log of that boot does not show whether the token was sent. Host-tested, not
-    phone-booted. Proof lines in sapd's log: `store purchase: sent to /WebObjects/MZFinance.woa/wa/buyProduct (token 1,
-    account 1, cookies 1, store machine 1, GUID 1)`, then `buyProduct: answer status=0` and
-    `volumeStoreDownloadProduct: answer ... songs=1`. To reproduce the fault: sign in to the App Store, tap Get on a free
+    likely reading, not proven: the log of that boot does not show whether the token was sent. With
+    one client `pd` answers 200 (phone-booted, same phone and day). The purchase itself is not phone-proven.
+    AppleMediaServices compresses a purchase before our hook sees it and, on 27.3, reads the answer in
+    `-[AMSURLProtocolHandler decodeMutableData:task:completionHandler:]`; until both were handled, neither the address nor
+    the download after a purchase was ever changed there. That part is host-tested. Proof lines in sapd's log: `store purchase: sent to /WebObjects/MZFinance.woa/wa/buyProduct (token 1,
+    account 1, cookies 1, store machine 1, GUID 1)`, then `store purchase: HTTP 200` with
+    `status=0` and `store download: HTTP 200` with `songList` among the names. To reproduce the fault: sign in to the App Store, tap Get on a free
     app and give the password; the button keeps turning.
   - The answer with HTTP 200 was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
     `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
@@ -594,7 +597,7 @@ the remaining hooks of the same activator from being installed, and the activato
     (SM-S928B, iOS 27.3 `24C69`): `-[AMSURLRequestProperties reversePushType]` answers 1, which
     `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not
     said". The `reversePushSamplingPercentageForTask:` hook is only installed where that method returns a number.
-    Host-tested, not phone-booted. Proof line in iOS's log: `Reverse push disabled by caller`.
+    Phone-booted on the same phone; proof line in iOS's log: `Reverse push disabled by caller`.
   - In the same processes `+[AMSDevice deviceGUID]` and `uniqueDeviceId` answer the provider's store GUID, 12 hex digits
     as on a Mac, instead of this phone's identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's
     body names it, and the purchases after it have to name the same one. Without a provisioned machine iOS's own answer

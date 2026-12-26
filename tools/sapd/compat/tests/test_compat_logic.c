@@ -180,6 +180,15 @@ static void test_store_signin_budget(void)
     }
 }
 
+static void test_gzip_body(void)
+{
+    const unsigned char gzip[] = {0x1f, 0x8b, 0x08};
+    assert(oneios_data_is_gzip_c(gzip, sizeof(gzip)));
+    assert(!oneios_data_is_gzip_c("<?xml", 5));
+    assert(!oneios_data_is_gzip_c(gzip, 1));
+    assert(!oneios_data_is_gzip_c(NULL, 0));
+}
+
 static void test_signin_answer_privacy(void)
 {
     assert(oneios_answer_code_is_loggable_c("ICLOUD_UNSUPPORTED_DEVICE"));
@@ -480,6 +489,7 @@ int main(void)
     test_store_account_wizard();
     test_store_signin_repeat();
     test_store_signin_budget();
+    test_gzip_body();
     test_signin_answer_privacy();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();

@@ -411,6 +411,13 @@ static inline int oneios_store_should_rewrite_stdrdl_c(const char *path, const c
     return adam_id && adam_id[0] != '\0' && guid && guid[0] != '\0';
 }
 
+/* Whether data starts as gzip does (RFC 1952). */
+static inline int oneios_data_is_gzip_c(const void *data, size_t length)
+{
+    const unsigned char *bytes = (const unsigned char *)data;
+    return bytes && length > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+}
+
 /* One-tap STDQ: the purchase answered status=0 with no dialog, no failure and an empty
  * songList; pricing parameters empty (or STDQ) means the free app itself, so the download is
  * auto-issued (redfin's Case A). */
