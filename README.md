@@ -1,6 +1,6 @@
 # OneiOS
 
-> [!NOTICE]
+> [!WARNING]
 > **In progress (host-tested only, not yet phone-booted): Apple ID sign-in, App Store, and FairPlay.**
 > The on-device Anisette/ADI provider (`oneios-anisetted` with `fpdec`), mandatory SAP/Absinthe/NAC signer (`sapd`), iOS 27 sign-in/sign-out compat hooks, hosted XNU FairPlay pager (`0136`–`0139`), and native iKernel FairPlayIOKit bridge are integrated in source and host-tested, but not yet validated on a phone boot. Signed-in Apple ID, App Store downloads, and FairPlay-protected apps are not yet proven on hardware.
 > **Please don't open issues for unbooted Apple ID or FairPlay flows yet.** Report unrelated bugs separately.
