@@ -1124,6 +1124,15 @@ struct ChildrenPlan {
     sapd: bool,
 }
 
+fn balanced_iphone_layout(profile: &str, resolution: crate::config::DisplayResolution) -> bool {
+    use crate::config::DisplayResolution;
+    match resolution {
+        DisplayResolution::Auto => profile == "galaxy-s25-ultra",
+        DisplayResolution::Balanced => true,
+        DisplayResolution::Native => false,
+    }
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
@@ -1243,7 +1252,7 @@ fn run_children(
             }
         }
     }
-    let balanced_display = config.display_resolution == crate::config::DisplayResolution::Balanced;
+    let balanced_display = balanced_iphone_layout(profile, config.display_resolution);
     let argv = options::argv_for_guest_display_with_engine_and_balanced(
         s,
         plan.panel,
@@ -1394,6 +1403,16 @@ mod tests {
         assert!(hold_after_xpu_reset(reason, "b", &dir).unwrap());
         std::fs::remove_file(dir.join("treble-xpu-boot")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn s25_ultra_uses_its_logical_canvas_without_overriding_native_panels() {
+        use crate::config::DisplayResolution::*;
+        for profile in ["galaxy-s24-ultra", "galaxy-s25-ultra", "galaxy-s25", "xiaomi-mi-a3", ""] {
+            assert_eq!(balanced_iphone_layout(profile, Auto), profile == "galaxy-s25-ultra");
+            assert!(!balanced_iphone_layout(profile, Native));
+            assert!(balanced_iphone_layout(profile, Balanced));
+        }
     }
 
     #[test]

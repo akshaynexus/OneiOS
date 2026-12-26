@@ -820,9 +820,8 @@ pub fn argv_for_guest_display_with_engine(
     )
 }
 
-/// Like [`argv_for_guest_display_with_engine`], with explicit opt-in `balanced_display`
-/// (`display-resolution=balanced`, passing `--phone-display 1179x2556@3` for iOS). By default iOS renders at the
-/// host panel's native geometry (`--panel WxH@PPI`, e.g. `1440x3120@3` / 480x1040 points on Galaxy S24 Ultra).
+/// Like [`argv_for_guest_display_with_engine`], with the balanced layout requested by the S25 Ultra
+/// profile or an explicit display-resolution setting. The physical panel geometry stays independent.
 #[allow(clippy::too_many_arguments)]
 pub fn argv_for_guest_display_with_engine_and_balanced(
     s: &Settings,
@@ -854,10 +853,6 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
     match guest_os {
         GuestOs::Ios => {
             a.extend([
-                // iOS's logical canvas is independent of the physical scanout.
-                // Without this the framebuffer's panel pixels become UI points.
-                "--phone-display".into(),
-                "1179x2556@3".into(),
                 "--torch-socket".into(),
                 s.torch_socket(),
                 "--bt-socket".into(),
@@ -928,7 +923,7 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
     }
     // --panel sets physical pixels and PPI only. Pass --phone-display only when a scaled layout is required:
     // - Xiaomi Mi A3's native 2x iDroid layout (720x1560@2), or
-    // - an explicit display-resolution=balanced override (1179x2556@3).
+    // - S25 Ultra auto or an explicit display-resolution=balanced override.
     // Native panels such as Galaxy S24 Ultra (1440x3120@3, 480x1040 pt) must NOT be overridden to 1179x2556@3.
     if guest_os == GuestOs::Ios {
         if profile == "xiaomi-mi-a3" && (panel.width, panel.height, scale) == (720, 1560, 2) {
@@ -936,7 +931,7 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
             a.push(format!("{}x{}@{scale}", panel.width, panel.height));
         } else if balanced_display {
             a.push("--phone-display".into());
-            a.push("1179x2556@3".into());
+            a.push(if scale == 2 { "1179x2556@2" } else { "1179x2556@3" }.into());
         }
     }
     a.push(s.program.clone());
@@ -1142,8 +1137,7 @@ mod tests {
             line,
             "/rt/bin/ikernel --root /data/ikernel-root --scratch /data/ikernel-scratch --panel-port 27042 \
              --panel 1440x3120@505 --refresh 120 --battery-socket /data/ikernel-scratch/battery.sock \
-             --phone-display 1179x2556@3 --torch-socket /data/ikernel-scratch/torch.sock \
-             --bt-socket /data/ikernel-scratch/bt.sock \
+             --torch-socket /data/ikernel-scratch/torch.sock --bt-socket /data/ikernel-scratch/bt.sock \
              --brightness-socket /data/ikernel-scratch/brightness.sock --gnss-socket /data/ikernel-scratch/gnss.sock \
              --baseband-socket /data/ikernel-scratch/baseband.sock \
              --codec-socket /data/ikernel-scratch/codec.sock \
@@ -1165,6 +1159,20 @@ mod tests {
             true,
         );
         assert!(balanced.windows(2).any(|w| w == ["--phone-display", "1179x2556@3"]));
+        assert_eq!(balanced.iter().filter(|arg| arg.as_str() == "--phone-display").count(), 1);
+        let scaled = argv_for_guest_display_with_engine_and_balanced(
+            &s,
+            Panel { width: 1440, height: 3120, hz: 60 },
+            505,
+            GuestOs::Ios,
+            0,
+            "galaxy-s25-ultra",
+            2,
+            GpuEngine::Reims,
+            true,
+            true,
+        );
+        assert!(scaled.windows(2).any(|w| w == ["--phone-display", "1179x2556@2"]));
         // Mi A3 emits --phone-display exactly once (720x1560@2), never duplicated.
         let mi_a3 = argv_for_display(&s, Panel { width: 720, height: 1560, hz: 60 }, "xiaomi-mi-a3", 2);
         assert_eq!(mi_a3.iter().filter(|arg| arg.as_str() == "--phone-display").count(), 1);

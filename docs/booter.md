@@ -68,6 +68,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | Input | Default | What |
 | --- | --- | --- |
 | `--image DIR` | required | the image set (`docs/image-format.md`) |
+| `display-resolution=auto` in iKernel | profile | The S25 Ultra selects a 1179×2556 logical iOS canvas. Use `native` for its physical panel geometry. S24 Ultra keeps native geometry and Mi A3 keeps its single 720×1560 @2 setting. |
 | `--set native-cellular-apn=APN` | unset | Fallback for an eligible native modem session with no attach APN. Dot-separated ASCII labels allow internal hyphens and have a 63-byte limit. The total limit is 100 bytes. |
 | `--kernel FILE` | `DIR/kernel.kc`, else `DIR/kernel.macho` | the kernel collection: `MH_FILESET`, or an `MH_EXECUTE` kernel |
 | `FILE.trustcache`, `.vroot`, `.gpuaddon`, `.ramdisk`, `.adt` | optional | DarwinBoot's sidecars beside the kernel, same formats and checks. `.gpuaddon` is the boot addon the kernel writes into the Data store: the Metal plug-in (`addons/`) and, since hosted 0090, the capture plug-in (`camera/`); `oneios-tool ios addon` makes it, `phone addon` stages it (the manifest need not list it). Without one, the runtime's `kernel/<build>/gpuaddon` or `kernel/gpuaddon` with its `.cdhashes` (in the 24B156-default release layout: `kernel/gpuaddon` for 24B156 and `kernel/24A446/gpuaddon` for 24A446; older releases used the reverse layout), when its plug-ins' `oneios-target` names the set's build (`addon.rs`; its CDHashes join the trust caches sidecar; issue #86) |
