@@ -421,9 +421,15 @@ in [bsd_if.rs](src/bsd_if.rs): `UplinkHint` parses `wifi_ifname=` from
 `uplink.state`, deterministically selects the live Wi-Fi station lease on `en0`
 beside a cellular default route (`prefer_wifi`), and scopes `wifi_gateway`,
 `wifi_mtu`, and `wifi_meta` to the matching station (`matches_station`).
-Android panel `WifiNetworkSpecifier`/`Network.bindSocket()`/`IDWF` CarPlay links
-remain incompatible with root takeover. Host `bsd_if::tests::` (18/18) and
-Android ARM64 checks passed; phone not booted.
+[iDroid `64dd7a24`](https://github.com/tiann/iDroid/commit/64dd7a24) is adapted
+in [bsd_net.rs](src/bsd_net.rs) for the compatible `en0`/Bonjour paths:
+per-datagram Darwin `IP_TTL` cmsg translation (`1..=255`), `IPV6_PKTINFO`
+embedded link-local zone reconciliation (`link_local_zone`), and unscoped
+`224.0.0.251:5353` NECP `NecpScope::Wifi` routing without changing explicit
+bindings or `utun`. Android panel `WifiNetworkSpecifier`/`Network.bindSocket()`/`IDWF`
+CarPlay links, auxiliary mDNS senders, and media-daemon scoping remain
+incompatible with root takeover. Host `bsd_if::tests::` (18/18), `bsd_net::tests::`
+(74/74, 4 netns ignored), and Android ARM64 checks passed; phone not booted.
 
 ## AirPlay display encoder (`ftvc`)
 
