@@ -2387,10 +2387,12 @@ fn is_loopback_addr(ss: &sockaddr_storage) -> bool {
 }
 
 fn is_loopback_darwin_addr(addr: u64, len: u64) -> bool {
-    if addr == 0 || len < 8 || !vm::range_in_guest(addr, len.min(28)) {
+    // Transfer accounting runs after the syscall, when the caller may have
+    // already unmapped the peer address. Treat an unreadable address as unknown.
+    let mut p = [0u8; 28];
+    if len < 8 || !bsd_sysctl::copy_in(p.as_mut_ptr().cast(), addr, len.min(28) as usize) {
         return false;
     }
-    let p = unsafe { core::slice::from_raw_parts(gp::<u8>(addr), len.min(28) as usize) };
     let af = p[1];
     if af == 2 && len >= 8 {
         return p[4] == 127;
@@ -4131,6 +4133,26 @@ mod tests {
         assert_eq!(bsd(&mut ctx, B_fstat64, &[fd, end]), Sys::fail(d::EFAULT_));
         assert_eq!(bsd(&mut ctx, B_getdirentries64, &[fd, end, 32, 0]), Sys::fail(d::EFAULT_));
         assert_eq!(bsd(&mut ctx, B_getdirentries64, &[fd, 0, 0, end]), Sys::fail(d::EFAULT_));
+    }
+
+    #[test]
+    fn loopback_accounting_uses_a_bounded_peer_snapshot() {
+        let addr = vm::test_guest_page();
+        let mut peer = [0u8; 28];
+        peer[1] = 2;
+        peer[4] = 127;
+        assert!(bsd_sysctl::copy_out(addr, peer.as_ptr().cast(), peer.len()));
+        assert!(is_loopback_darwin_addr(addr, 8));
+        assert!(!is_loopback_darwin_addr(addr, 7));
+        peer[1] = 30;
+        peer[23] = 1;
+        assert!(bsd_sysctl::copy_out(addr, peer.as_ptr().cast(), peer.len()));
+        assert!(is_loopback_darwin_addr(addr, u64::MAX));
+        assert!(!is_loopback_darwin_addr(addr, 23));
+        // SAFETY: the test owns this mapping and does not use it after unmapping.
+        assert_eq!(unsafe { munmap(addr as *mut c_void, vm::kPage as usize) }, 0);
+        assert!(!is_loopback_darwin_addr(addr, 28));
+        assert!(!is_loopback_darwin_addr(u64::MAX, 8));
     }
 
     #[test]
