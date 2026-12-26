@@ -1180,28 +1180,41 @@ fn serve_loop(
         loge!("ikernel: gnss: rx eventfd failed");
         return;
     };
+    let rx_wake = Arc::new(rx_wake);
     let rx_wake_fd = rx_wake.as_raw_fd();
-    let rx_events: Arc<Mutex<VecDeque<GnssEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+    type EventQueue = Arc<Mutex<VecDeque<GnssEvent>>>;
+    let mut rx_events: Option<EventQueue> = None;
 
     let mut clients: Vec<ClientConn> = Vec::new();
-    let mut hal_active = false;
     let mut sv_summary = SvSummary::default();
     let mut last_fix: Option<(GnssFix, i64)> = None;
     let mut fixes_emitted: u64 = 0;
-    let mut current_interval_ms = cfg.min_interval_ms.clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
+    let initial_interval_ms = cfg.min_interval_ms.clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
+    let mut current_interval_ms = initial_interval_ms;
     let mut read_buf = [0u8; 1024];
 
-    let make_callback = |rx_events: &Arc<Mutex<VecDeque<GnssEvent>>>, rx_wake_fd: RawFd| -> GnssEventCallback {
-        let q = Arc::clone(rx_events);
+    // Binder can finish a callback after stop, including a death notification.
+    // Retire the queue with its session and never write to a recycled eventfd.
+    let make_callback = |rx_events: &EventQueue| -> GnssEventCallback {
+        let queue = Arc::downgrade(rx_events);
+        let wake = Arc::downgrade(&rx_wake);
         Arc::new(move |ev: GnssEvent| {
+            let (Some(q), Some(wake)) = (queue.upgrade(), wake.upgrade()) else { return };
             let mut g = q.lock().unwrap_or_else(PoisonError::into_inner);
             if g.len() >= RX_EVENT_QUEUE_MAX {
                 g.pop_front();
             }
             g.push_back(ev);
             drop(g);
-            wake_eventfd(rx_wake_fd);
+            wake_eventfd(wake.as_raw_fd());
         })
+    };
+
+    let stop_if_idle = |clients: &[ClientConn], events: &mut Option<EventQueue>, fixes: u64| {
+        if clients.is_empty() && events.take().is_some() {
+            backend.stop();
+            logi!("ikernel: gnss: all guest clients disconnected (fixes={}); HAL closed", fixes);
+        }
     };
 
     while !stopped.load(Ordering::Acquire) {
@@ -1261,7 +1274,7 @@ fn serve_loop(
                                 .clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
                             if req != current_interval_ms {
                                 current_interval_ms = req;
-                                if hal_active {
+                                if rx_events.is_some() {
                                     if let Err(why) = backend.set_interval_ms(current_interval_ms) {
                                         loge!("ikernel: gnss: interval update failed: {}", why);
                                     }
@@ -1280,6 +1293,8 @@ fn serve_loop(
         for idx in remove_indices.into_iter().rev() {
             clients.remove(idx);
         }
+        // A replacement connection may already be waiting in this poll batch.
+        stop_if_idle(&clients, &mut rx_events, fixes_emitted);
 
         // 2. Accept new guest clients (same UID only) and lazily start the GNSS HAL on 0 -> 1 transition.
         if fds[0].revents & libc::POLLIN != 0 {
@@ -1301,11 +1316,12 @@ fn serve_loop(
                 if !same_uid(peer.as_raw_fd()) || clients.len() >= MAX_CLIENTS {
                     continue;
                 }
-                if !hal_active {
-                    let cb = make_callback(&rx_events, rx_wake_fd);
-                    match backend.start(current_interval_ms, cb) {
+                if rx_events.is_none() {
+                    let queue = Arc::new(Mutex::new(VecDeque::new()));
+                    match backend.start(initial_interval_ms, make_callback(&queue)) {
                         Ok(()) => {
-                            hal_active = true;
+                            rx_events = Some(queue);
+                            current_interval_ms = initial_interval_ms;
                             sv_summary = SvSummary::default();
                             last_fix = None;
                             fixes_emitted = 0;
@@ -1341,8 +1357,9 @@ fn serve_loop(
         // 3. Drain asynchronous HAL events and broadcast structured fix + NMEA sentences to all clients.
         if fds[1].revents != 0 {
             drain_eventfd(rx_wake_fd);
+            let Some(queue) = &rx_events else { continue };
             let pending: Vec<GnssEvent> = {
-                let mut g = rx_events.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut g = queue.lock().unwrap_or_else(PoisonError::into_inner);
                 g.drain(..).collect()
             };
             for ev in pending {
@@ -1366,12 +1383,10 @@ fn serve_loop(
                         }
                     }
                     GnssEvent::RequestTime => {
-                        if hal_active {
-                            let (utc_ms, boot_ms) = host_gnss_time_ms();
-                            if utc_ms > 0 {
-                                if let Err(why) = backend.inject_time(utc_ms, boot_ms, DEFAULT_TIME_UNCERTAINTY_MS) {
-                                    loge!("ikernel: gnss: injectTime on HAL request failed: {}", why);
-                                }
+                        let (utc_ms, boot_ms) = host_gnss_time_ms();
+                        if utc_ms > 0 {
+                            if let Err(why) = backend.inject_time(utc_ms, boot_ms, DEFAULT_TIME_UNCERTAINTY_MS) {
+                                loge!("ikernel: gnss: injectTime on HAL request failed: {}", why);
                             }
                         }
                     }
@@ -1415,25 +1430,18 @@ fn serve_loop(
                     }
                     GnssEvent::HalDied => {
                         loge!("ikernel: gnss: Android GNSS HAL died; disconnecting {} client(s)", clients.len());
-                        backend.stop();
-                        hal_active = false;
-                        last_fix = None;
                         clients.clear();
+                        break;
                     }
                 }
             }
         }
 
         // 4. Cleanly stop & close Android GNSS HAL as soon as the last guest disconnects.
-        if hal_active && clients.is_empty() {
-            backend.stop();
-            hal_active = false;
-            last_fix = None;
-            logi!("ikernel: gnss: all guest clients disconnected (fixes={}); HAL closed", fixes_emitted);
-        }
+        stop_if_idle(&clients, &mut rx_events, fixes_emitted);
     }
 
-    if hal_active {
+    if rx_events.take().is_some() {
         backend.stop();
     }
     clients.clear();
@@ -1752,15 +1760,26 @@ mod tests {
         client.write_all(&ctrl).unwrap();
 
         // Disconnect client: HAL must stop cleanly so One UI regains GPS immediately.
+        let retired = backend.cb.lock().unwrap().clone().unwrap();
         drop(client);
         assert!(backend.wait_active(false, Duration::from_secs(2)), "HAL did not stop on client disconnect");
         assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
         assert_eq!(backend.last_interval.load(Ordering::SeqCst), 500);
 
         // Reconnect, then drop server while client is still connected: HAL must still stop & socket unlink!
-        let _client2 = UnixStream::connect(&sock).expect("reconnect gnss.sock");
+        let mut client2 = UnixStream::connect(&sock).expect("reconnect gnss.sock");
+        client2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert!(backend.wait_active(true, Duration::from_secs(2)), "HAL did not restart on second client");
         assert_eq!(backend.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.last_interval.load(Ordering::SeqCst), DEFAULT_MIN_INTERVAL_MS as u32);
+        // A late fix and death callback from the previous session must do nothing.
+        retired(GnssEvent::Location(expected_fix));
+        retired(GnssEvent::HalDied);
+        let fresh = GnssFix { latitude_deg: 12.5, ..sample_fix_ne() };
+        backend.emit(GnssEvent::Location(fresh));
+        let mut frame = [0; WIRE_HEADER_LEN + WIRE_FIX_LEN];
+        client2.read_exact(&mut frame).unwrap();
+        assert_eq!(GnssFix::decode_wire(&frame[WIRE_HEADER_LEN..]).unwrap().latitude_deg, 12.5);
 
         server.stop();
         assert!(!*backend.active.lock().unwrap(), "HAL remained active after server.stop()");

@@ -6728,6 +6728,9 @@ requests before the Android GNSS HAL is available. Device discovery still checks
 for `gnss.sock`. When opening `/dev/gnss` fails, the daemon returns
 `COREGPS_RESULT_UNAVAILABLE` and waits for another request. A later `START`
 can use the socket if it becomes available. No location data is synthesized.
+The [subscription lifecycle](port-handoff/idroid-gnss-fork.md) scopes cached
+fixes to an open descriptor and retires pending callbacks on the final
+disconnect or HAL death. Only active clients receive fixes.
 
 ### Identifying the mobile data slot
 

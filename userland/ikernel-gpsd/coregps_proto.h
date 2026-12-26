@@ -72,6 +72,14 @@ typedef enum {
     COREGPS_REQ_STOP_EMERGENCY_POSITION = 61,
 } CoreGpsRequestType;
 
+/* Independent subscriptions on one XPC connection. A failed START acquires none. */
+enum {
+    COREGPS_NORMAL = 1,
+    COREGPS_EMERGENCY_PREEMPTIVE = 2,
+    COREGPS_EMERGENCY_POSITION = 4,
+};
+uint8_t coregps_subscriptions(uint8_t current, int32_t request, bool start_ok);
+
 /* `proto::gpsd::Indication::Type` (24B156 CoreGPS-367.0.2) */
 typedef enum {
     COREGPS_IND_DEFAULT = 0,

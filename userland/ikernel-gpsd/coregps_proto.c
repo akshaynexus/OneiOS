@@ -9,6 +9,29 @@
 #include <math.h>
 #include <string.h>
 
+uint8_t coregps_subscriptions(uint8_t current, int32_t request, bool start_ok) {
+    switch (request) {
+        case COREGPS_REQ_START:
+            return start_ok ? current | COREGPS_NORMAL : current;
+        case COREGPS_REQ_START_EMERGENCY_PREEMPTIVE:
+            return start_ok ? current | COREGPS_EMERGENCY_PREEMPTIVE : current;
+        case COREGPS_REQ_START_EMERGENCY_POSITION:
+            return start_ok ? current | COREGPS_EMERGENCY_POSITION : current;
+        case COREGPS_REQ_STOP:
+            return current & ~COREGPS_NORMAL;
+        case COREGPS_REQ_STOP_EMERGENCY_PREEMPTIVE:
+            return current & ~COREGPS_EMERGENCY_PREEMPTIVE;
+        case COREGPS_REQ_STOP_EMERGENCY_POSITION:
+            return current & ~COREGPS_EMERGENCY_POSITION;
+        case COREGPS_REQ_RESET:
+        case COREGPS_REQ_TERMINATION_IMMINENT:
+        case COREGPS_REQ_EXIT:
+            return 0;
+        default:
+            return current;
+    }
+}
+
 /* ---- Minimal Protobuf Wire Writer ---- */
 
 typedef struct {

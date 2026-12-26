@@ -306,11 +306,34 @@ static void test_edge_cases_and_invalid_fixes(void) {
     assert(n > 0);
 }
 
+static void test_client_subscriptions(void) {
+    uint8_t a = coregps_subscriptions(0, COREGPS_REQ_START, false);
+    assert(a == 0);
+    a = coregps_subscriptions(a, COREGPS_REQ_START, true);
+    a = coregps_subscriptions(a, COREGPS_REQ_START, true);
+    assert(coregps_subscriptions(a, COREGPS_REQ_START_EMERGENCY_POSITION, false) == COREGPS_NORMAL);
+    uint8_t b = coregps_subscriptions(0, COREGPS_REQ_PING, true);
+    assert(a == COREGPS_NORMAL && b == 0);
+    b = coregps_subscriptions(b, COREGPS_REQ_START_EMERGENCY_POSITION, true);
+    b = coregps_subscriptions(b, COREGPS_REQ_START_EMERGENCY_PREEMPTIVE, true);
+    a = coregps_subscriptions(a, COREGPS_REQ_STOP, true);
+    assert(a == 0 && b == (COREGPS_EMERGENCY_POSITION | COREGPS_EMERGENCY_PREEMPTIVE));
+    assert(coregps_subscriptions(b, COREGPS_REQ_STOP, true) == b);
+    assert(coregps_subscriptions(b, COREGPS_REQ_RESET, true) == 0);
+    assert(coregps_subscriptions(b, COREGPS_REQ_EXIT, true) == 0);
+    assert(coregps_subscriptions(b, COREGPS_REQ_TERMINATION_IMMINENT, true) == 0);
+    b = coregps_subscriptions(b, COREGPS_REQ_STOP_EMERGENCY_POSITION, true);
+    assert(b == COREGPS_EMERGENCY_PREEMPTIVE);
+    b = coregps_subscriptions(b, COREGPS_REQ_STOP_EMERGENCY_PREEMPTIVE, true);
+    assert((a | b) == 0);
+}
+
 int main(void) {
+    test_client_subscriptions();
     test_decode_request_with_unknown_fields();
     test_encode_start_stop_status();
     test_encode_pvtm_fix_satisfies_locationd_invariants();
     test_edge_cases_and_invalid_fixes();
-    printf("PASS: test_coregps_proto (4/4 tests passed)\n");
+    printf("PASS: test_coregps_proto (5/5 tests passed)\n");
     return 0;
 }
