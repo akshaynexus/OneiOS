@@ -511,6 +511,61 @@ fn mac_storage(id: &mut Ids) -> RegNode {
     }
 }
 
+// Bind the built-in pointer and scroll filters to Trackpad settings.
+fn mac_trackpad_properties() -> VDict {
+    use RegValue::{Array, Bool, Dict, Num, U32};
+    let element = |page, usage, relative| {
+        Dict(VDict(vec![kv("UsagePage", Num(page)), kv("Usage", Num(usage)), kv("IsRelative", Bool(relative))]))
+    };
+    let mut pointer = vec![element(1, 0x30, true), element(1, 0x31, true)];
+    pointer.extend((1..=5).map(|button| element(9, button, false)));
+    let scroll = vec![element(1, 0x38, true), element(0x0c, 0x238, true)];
+    let pair = |usage| Dict(VDict(vec![kv("DeviceUsagePage", Num(1)), kv("DeviceUsage", Num(usage))]));
+    VDict(vec![
+        kv("DeviceUsagePairs", Array(vec![pair(2), pair(1)])),
+        kv("RelativePointer", Dict(VDict(vec![kv("Elements", Array(pointer))]))),
+        kv("Scroll", Dict(VDict(vec![kv("Elements", Array(scroll))]))),
+        kv("SupportedHIDEventMask", Num(1 << 17 | 1 << 6)),
+        kv("HIDPointerButtonCount", U32(5)),
+        kv("HIDPointerAccelerationType", v_str("HIDTrackpadAcceleration")),
+        kv("HIDScrollAccelerationType", v_str("HIDTrackpadScrollAcceleration")),
+        kv("HIDPointerResolution", U32(400 << 16)),
+        kv("HIDScrollResolution", U32(9 << 16)),
+    ])
+}
+
+pub(crate) fn migrate_mac_trackpad(tree: &mut RegValue) {
+    let RegValue::Dict(node) = tree else { return };
+    if node.get("class") == Some(&v_str("IOHIDEventDriver")) {
+        if let Some(RegValue::Dict(props)) = node.get_mut("props") {
+            if props.get("Product") == Some(&v_str("Apple Internal Trackpad")) {
+                for entry in mac_trackpad_properties().0 {
+                    if entry.k == b"DeviceUsagePairs" {
+                        if let (Some(RegValue::Array(current)), RegValue::Array(pairs)) =
+                            (props.get_mut(&entry.k), &entry.v)
+                        {
+                            for pair in pairs {
+                                if !current.contains(pair) {
+                                    current.push(pair.clone());
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if props.get(&entry.k).is_none() {
+                        props.0.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(RegValue::Array(children)) = node.get_mut("children") {
+        for child in children {
+            migrate_mac_trackpad(child);
+        }
+    }
+}
+
 /// Build the IOKit registry for an Apple Silicon Mac firmware.
 /// Display TimingElements and IOFBTransform are written with default geometry and synced at
 /// boot by ikernel (`sync_display_timing`) to match `--panel` and `--refresh`.
@@ -600,7 +655,7 @@ pub fn build_mac_registry(dt: &DtNode) -> RegNode {
     // HID services: desktop keyboard (0x01/0x06), trackpad pointer (0x01/0x02), consumer buttons (0x0C/0x01),
     // and integrated touchscreen (0x0D/0x04).
     services.push(hid_service(&mut id, "keyboard", "Apple Internal Keyboard", 0x01, 0x06, VDict::default()));
-    services.push(hid_service(&mut id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, VDict::default()));
+    services.push(hid_service(&mut id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, mac_trackpad_properties()));
     services.push(hid_service(&mut id, "buttons", "Buttons", 0x0C, 0x01, VDict::default()));
     services.push(hid_service(
         &mut id,
@@ -2890,10 +2945,40 @@ mod tests {
     }
 
     #[test]
+    fn mac_trackpad_upgrade_is_idempotent_and_preserves_custom_resolution() {
+        use RegValue::{Array, Dict, U32};
+        let mut ids = Ids { next: 42 };
+        let service = hid_service(
+            &mut ids,
+            "pointer",
+            "Apple Internal Trackpad",
+            1,
+            2,
+            VDict(vec![kv("HIDPointerResolution", U32(300 << 16))]),
+        );
+        let mut tree = node_value(&service);
+        migrate_mac_trackpad(&mut tree);
+        let once = tree.clone();
+        migrate_mac_trackpad(&mut tree);
+        assert_eq!(tree, once);
+        let Dict(node) = tree else { panic!() };
+        let Some(Dict(props)) = node.get("props") else { panic!() };
+        assert_eq!(props.get("HIDPointerResolution"), Some(&U32(300 << 16)));
+        assert_eq!(props.get("HIDScrollResolution"), Some(&U32(9 << 16)));
+        assert_eq!(props.get("HIDPointerAccelerationType"), Some(&v_str("HIDTrackpadAcceleration")));
+        assert_eq!(props.get("HIDScrollAccelerationType"), Some(&v_str("HIDTrackpadScrollAcceleration")));
+        assert!(matches!(props.get("DeviceUsagePairs"),Some(Array(pairs)) if pairs.len()==2));
+        for (key, count) in [("RelativePointer", 7), ("Scroll", 2)] {
+            let Some(Dict(group)) = props.get(key) else { panic!() };
+            assert!(matches!(group.get("Elements"),Some(Array(elements)) if elements.len()==count));
+        }
+    }
+
+    #[test]
     fn mac_registry_refresh_upgrades_storage_without_device_tree() {
         use crate::registry::{refresh_registry, MAC_REGISTRY_VERSION, REGISTRY_DIR, REGISTRY_FILE, REGISTRY_STAMP};
         use crate::registry_migrate::{read_registry, registry_nodes};
-        for old_stamp in ["mac-2\n", "mac-3\n", "mac-4\n", "mac-5\n", "mac-6\n"] {
+        for old_stamp in ["mac-2\n", "mac-3\n", "mac-4\n", "mac-5\n", "mac-6\n", "mac-7\n"] {
             let tmp = TempDir::new();
             let dir = tmp.join(REGISTRY_DIR);
             fs::create_dir_all(&dir).unwrap();

@@ -151,12 +151,14 @@ in a DeviceTree, including placeholder properties.
 After a successful [registry refresh](https://github.com/tiann/iDroid/commit/0800a4db),
 `fwprep registry -root DIR` removes stale MobileGestalt files from the mobile account
 and SystemGroup containers. It skips linked directories, linked files and non-files.
-The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-7.
+The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-8.
 The [macOS installer update](https://github.com/tiann/iDroid/commit/ec4fc133) migrates
-mac-2 through mac-6 in place. System and Data share a volume group UUID derived from
+mac-2 through mac-7 in place. System and Data share a volume group UUID derived from
 the installed System ID when absent. Refresh removes the generated, unmounted update
 snapshot. Existing volume IDs, custom UUIDs and unrelated properties survive.
-Mac refresh adds the FSKit LiveFS service and internal disk icon for DiskArbitration. On mobile
+The [internal trackpad](https://github.com/tiann/iDroid/commit/de8ad7a6) gains relative axes,
+five buttons, vertical and horizontal scroll, and pointer and scroll acceleration types.
+Existing IDs and custom resolutions survive the upgrade. Mac refresh adds the FSKit LiveFS service and internal disk icon for DiskArbitration. On mobile
 platforms the previous generation keeps a valid customised registry byte for byte.
 Only its cache and stamp change. On Mac the refresh also migrates generated volume
 identifiers while retaining custom values.

@@ -1467,7 +1467,7 @@ pub fn make_registry(devicetree: &Path, out: &Path, camera: bool) -> Result<()> 
 
 pub const REGISTRY_VERSION: &str = "9\n";
 pub const WATCH_REGISTRY_VERSION: &str = "3.3\n";
-pub const MAC_REGISTRY_VERSION: &str = "mac-7\n";
+pub const MAC_REGISTRY_VERSION: &str = "mac-8\n";
 pub const PAD_REGISTRY_VERSION: &str = "3\n";
 
 fn stamp_for(dt: &DtNode) -> &'static str {
@@ -1517,10 +1517,11 @@ pub fn refresh_registry(root: &Path, tree: &Path) -> Result<bool> {
     );
     if valid
         && version == MAC_REGISTRY_VERSION
-        && matches!(stamp.as_slice(), b"mac-2\n" | b"mac-3\n" | b"mac-4\n" | b"mac-5\n" | b"mac-6\n")
+        && matches!(stamp.as_slice(), b"mac-2\n" | b"mac-3\n" | b"mac-4\n" | b"mac-5\n" | b"mac-6\n" | b"mac-7\n")
     {
         let mut tree = current?;
         crate::macos::migrate_mac_storage(&mut tree)?;
+        crate::macos::migrate_mac_trackpad(&mut tree);
         write_registry_and_stamp(&dir, &tree, version)?;
     } else if valid && only_cache {
         write_file_atomic(dir.join(REGISTRY_STAMP), version.as_bytes())?;

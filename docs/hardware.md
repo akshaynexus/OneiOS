@@ -22,7 +22,10 @@ on the phone. **Nothing in this file has run on the phone**: the host bridges pa
 for Android, and the kernel-side drivers compile and link-check against the kernel build.
 
 Mac guests can receive [trackpad and pointer reports](../runtime/ikernel/PORTING.md#mac-panel-motion)
-over the native panel socket. This does not change phone touchscreen pacing.
+over the native panel socket. The Mac registry advertises Trackpad pointer and scroll controls.
+IOHIDSystem keeps their 16.16 values in the shared input queue for the session. A settings
+change in one guest process is visible to HID readers in another. External mice keep
+their own properties. Host-tested only. Phone touchscreen pacing is unchanged.
 
 ## 0. State at a glance
 

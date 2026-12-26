@@ -203,6 +203,7 @@ struct ButtonReports {
     count: u32,
     pending: [ButtonReport; 32],
     car: car_touch::Shared,
+    parameters: HidParameters,
 }
 static g_buttons: Global<*mut ButtonReports> = Global::new(core::ptr::null_mut());
 static g_pen_enabled: AtomicBool = AtomicBool::new(false);
@@ -2991,6 +2992,108 @@ fn read_battery(props: &mut Value) {
     }
 }
 
+const HID_ACCEL_KEYS: [&[u8]; 6] = [
+    b"HIDTrackpadAcceleration",
+    b"HIDPointerAcceleration",
+    b"HIDMouseAcceleration",
+    b"HIDScrollAcceleration",
+    b"HIDTrackpadScrollAcceleration",
+    b"HIDMouseScrollAcceleration",
+];
+
+#[derive(Clone, Copy, Default)]
+struct HidParameters {
+    values: [i64; 6],
+    valid: u8,
+}
+
+fn hid_fixed(v: &Value) -> Option<i64> {
+    match v.t {
+        T::kNumber if v.is_float() => {
+            let n = v.real();
+            n.is_finite().then(|| (n.clamp(-1024.0, 1024.0) * 65536.0).round() as i64)
+        }
+        T::kNumber if v.bits == 32 => Some(v.num as i32 as i64),
+        T::kNumber => Some(v.num as i64),
+        T::kData if v.s.len() == 4 => Some(i32::from_le_bytes(v.s.as_slice().try_into().ok()?) as i64),
+        T::kData if v.s.len() == 8 => Some(i64::from_le_bytes(v.s.as_slice().try_into().ok()?)),
+        _ => None,
+    }
+}
+
+fn built_in_trackpad(n: &Node) -> bool {
+    !n.car_touch
+        && conforms(n, b"IOHIDEventService")
+        && num_of(&n.props, b"PrimaryUsagePage") == u64::from(kUsagePageGenericDesktop)
+        && num_of(&n.props, b"PrimaryUsage") == u64::from(kUsagePointer)
+        && n.props.get(b"Built-In").is_some_and(|v| v.t == T::kBool && v.b)
+}
+
+fn set_hid_parameters(v: &Value) {
+    let mut update = HidParameters::default();
+    for dict in [Some(v), v.get(b"HIDParameters")].into_iter().flatten().filter(|d| d.t == T::kDict) {
+        for (i, &key) in HID_ACCEL_KEYS.iter().enumerate() {
+            if let Some(fixed) = dict.get(key).and_then(hid_fixed) {
+                update.values[i] = fixed;
+                update.valid |= 1 << i;
+            }
+        }
+    }
+    if update.valid == 0 {
+        return;
+    }
+    // SAFETY: the input arena is created before the first guest fork. The
+    // shared lock covers the complete update, never parsing or allocation.
+    unsafe {
+        let b = *g_buttons.get();
+        if b.is_null() {
+            return;
+        }
+        let _hold = shm::Hold::new(&(*b).lock);
+        for (i, &val) in update.values.iter().enumerate() {
+            if update.valid & (1 << i) != 0 {
+                (*b).parameters.values[i] = val;
+            }
+        }
+        (*b).parameters.valid |= update.valid;
+    }
+}
+
+fn hid_parameters(n: &Node, snapshot: &mut Value) -> bool {
+    let system = conforms(n, b"IOHIDSystem");
+    if !system && !built_in_trackpad(n) {
+        return false;
+    }
+    // SAFETY: take a local copy under the shared input lock.
+    let hp = unsafe {
+        let b = *g_buttons.get();
+        if b.is_null() {
+            return false;
+        }
+        let _hold = shm::Hold::new(&(*b).lock);
+        (*b).parameters
+    };
+    let mask = if system { hp.valid } else { hp.valid & ((1 << 0) | (1 << 4)) };
+    if mask == 0 {
+        return false;
+    }
+    *snapshot = n.props.clone();
+    let mut nested = if system { n.props.get(b"HIDParameters").cloned().unwrap_or_default() } else { Value::default() };
+    for (i, &key) in HID_ACCEL_KEYS.iter().enumerate() {
+        if mask & (1 << i) != 0 {
+            let val = make_num(hp.values[i] as u64, 64);
+            if system {
+                set_prop(&mut nested, key, val.clone());
+            }
+            set_prop(snapshot, key, val);
+        }
+    }
+    if system {
+        set_prop(snapshot, b"HIDParameters", nested);
+    }
+    true
+}
+
 fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
     properties_for(node, snapshot, true)
 }
@@ -3001,6 +3104,9 @@ fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
 fn single_property<'a>(node: c_int, key: &[u8], snapshot: &'a mut Value, sample: bool) -> Option<&'a Value> {
     let n = &g_nodes()[node as usize];
     let props = &n.props;
+    if (key == b"HIDParameters" || HID_ACCEL_KEYS.contains(&key)) && hid_parameters(n, snapshot) {
+        return snapshot.get(key);
+    }
     if node == reg().g_car_touch || node == reg().g_backlight || node == reg().g_battery {
         return properties_for(node, snapshot, sample).get(key);
     }
@@ -3059,6 +3165,9 @@ fn single_property<'a>(node: c_int, key: &[u8], snapshot: &'a mut Value, sample:
 
 fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a Value {
     let props = &g_nodes()[node as usize].props;
+    if hid_parameters(&g_nodes()[node as usize], snapshot) {
+        return snapshot;
+    }
     if node == reg().g_car_touch {
         *snapshot = props.clone();
         car_touch::published().properties(snapshot);
@@ -6497,6 +6606,11 @@ fn motion_properties(node: c_int, rq: &Request) {
     if !parse_matching(&raw, &mut v) {
         return;
     }
+    let service = &g_nodes()[node as usize];
+    if conforms(service, b"IOHIDSystem") || built_in_trackpad(service) {
+        set_hid_parameters(&v);
+        return;
+    }
     let Some(interval) = v.get(b"ReportInterval") else { return };
     if interval.t != T::kNumber {
         return;
@@ -8151,7 +8265,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             if rq.id == 2828 || rq.id == 2821 {
                 let n = if rq.id == 2828 { node } else { conn.map_or(-1, |c| c.node) };
-                if n >= 0 && conforms(&g_nodes()[n as usize], b"IOHIDEventService") {
+                if n >= 0
+                    && (conforms(&g_nodes()[n as usize], b"IOHIDEventService")
+                        || conforms(&g_nodes()[n as usize], b"IOHIDSystem"))
+                {
                     motion_properties(n, rq);
                 } else if n >= 0
                     && (conforms(&g_nodes()[n as usize], b"AppleARMBacklight")
@@ -11912,6 +12029,50 @@ mod tests {
         unsafe { *g_conns.get() = saved_conns };
         *building_registry() = saved_reg;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn macos_trackpad_and_system_share_only_supported_hid_parameters() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_input();
+        REGISTRY_READY.store(true, Ordering::Release);
+        let mut system = Node { cls: b"IOHIDSystem".to_vec(), ..Default::default() };
+        let mut defaults = Value::default();
+        set_prop(&mut defaults, b"HIDClickTime", make_num(123, 64));
+        set_prop(&mut system.props, b"HIDParameters", defaults);
+        let mut pad = Node { cls: b"IOHIDEventService".to_vec(), ..Default::default() };
+        set_prop(&mut pad.props, b"PrimaryUsagePage", make_num(1, 32));
+        set_prop(&mut pad.props, b"PrimaryUsage", make_num(2, 32));
+        set_prop(&mut pad.props, b"Built-In", vflag(true));
+        let mut external = pad.clone();
+        set_prop(&mut external.props, b"Built-In", vflag(false));
+        building_registry().g_nodes = vec![system, pad, external];
+        let mut input = Value::default();
+        set_prop(&mut input, HID_ACCEL_KEYS[0], make_num(1, 32));
+        set_prop(&mut input, HID_ACCEL_KEYS[2], make_num(u32::MAX as u64, 32));
+        let mut params = Value::default();
+        set_prop(&mut params, HID_ACCEL_KEYS[0], make_num(1.5f64.to_bits(), 63));
+        set_prop(
+            &mut params,
+            HID_ACCEL_KEYS[4],
+            Value { t: T::kData, s: (-65536i32).to_le_bytes().to_vec(), ..Default::default() },
+        );
+        set_prop(&mut input, b"HIDParameters", params);
+        set_hid_parameters(&input);
+        let mut snapshot = Value::default();
+        let props = node_properties(0, &mut snapshot);
+        let nested = props.get(b"HIDParameters").unwrap();
+        assert_eq!(num_of(nested, b"HIDClickTime"), 123);
+        assert_eq!(num_of(nested, HID_ACCEL_KEYS[0]), 98304);
+        assert_eq!(num_of(props, HID_ACCEL_KEYS[2]) as i64, -1);
+        assert_eq!(single_property(1, HID_ACCEL_KEYS[4], &mut snapshot, false).unwrap().num as i64, -65536);
+        assert!(single_property(1, HID_ACCEL_KEYS[2], &mut snapshot, false).is_none());
+        assert!(single_property(2, HID_ACCEL_KEYS[0], &mut snapshot, false).is_none());
+        assert_eq!(hid_fixed(&make_num(f64::NAN.to_bits(), 63)), None);
+        assert_eq!(hid_fixed(&make_num(2048f64.to_bits(), 63)), Some(1024 << 16));
     }
 
     #[test]
