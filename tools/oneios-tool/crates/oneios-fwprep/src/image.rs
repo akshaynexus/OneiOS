@@ -3,7 +3,7 @@
 //! APFS image reader over random-access `ReadAt` (plain, GPT-wrapped, AEA-encrypted, or ZIP section),
 //! plus parallel tree extraction (`ls`, `extract`, `decrypt` from iDroid's `image.go`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -1276,6 +1276,9 @@ pub fn extract(
     let mut walker = make_reader();
     let top = walker.lookup(from)?;
     mkdir_all(dest, 0o755)?;
+    if !dest.symlink_metadata().map_err(path_err("lstat", dest))?.is_dir() {
+        return Err(errorf!("{}: not a directory", dest.display()));
+    }
 
     // fwprep extracts one volume at a time. Give new entries their final mode on
     // creation even under Android's 0077 umask, saving a chmod per entry. Defer
@@ -1378,7 +1381,12 @@ fn mkdir_entry(r: &mut dyn VolumeReader, id: u64, path: &Path, dirs: Option<&mut
     let mode = unix_mode(f.mode) | 0o700;
     let existed = match DirBuilder::new().mode(mode).create(path) {
         Ok(()) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !path.symlink_metadata().map_err(path_err("lstat", path))?.is_dir() {
+                return Err(errorf!("{}: not a directory", path.display()));
+            }
+            true
+        }
         Err(e) => return Err(path_err("mkdir", path)(e)),
     };
     if existed || mode & EXTRACT_MASK != 0 {
@@ -1392,8 +1400,23 @@ fn mkdir_entry(r: &mut dyn VolumeReader, id: u64, path: &Path, dirs: Option<&mut
 
 impl Extractor<'_> {
     fn dir(&mut self, r: &mut dyn VolumeReader, id: u64, dest: &Path, rel: &str, stop: &AtomicBool) -> Result<()> {
+        self.walk_dir(r, id, dest, rel, stop, &mut HashSet::new())
+    }
+
+    fn walk_dir(
+        &mut self,
+        r: &mut dyn VolumeReader,
+        id: u64,
+        dest: &Path,
+        rel: &str,
+        stop: &AtomicBool,
+        ancestors: &mut HashSet<u64>,
+    ) -> Result<()> {
         if stop.load(Ordering::Acquire) {
             return Ok(());
+        }
+        if ancestors.len() > 256 || !ancestors.insert(id) {
+            return Err(errorf!("{rel}: APFS directory cycle or excessive depth"));
         }
         let mut entries = r.read_dir_id(id).map_err(|e| errorf!("{rel}: {e}"))?;
         if let Some(filter) = &self.opts.filter {
@@ -1402,19 +1425,25 @@ impl Extractor<'_> {
         if !rel.is_empty() {
             if entries.is_empty() {
                 self.jobs.push(FileJob { id, path: dest.to_path_buf(), rel: rel.to_string(), first: None }, stop);
+                ancestors.remove(&id);
                 return Ok(());
             }
             mkdir_entry(r, id, dest, Some(&mut self.dirs)).map_err(|e| errorf!("{rel}: {e}"))?;
         }
-        for ent in entries {
-            let child_rel = if rel.is_empty() { ent.name.clone() } else { format!("{rel}/{}", ent.name) };
-            if ent.name.contains('/') || ent.name.contains('\0') || ent.name == "." || ent.name == ".." {
+        let mut names = HashSet::with_capacity(entries.len());
+        for ent in &entries {
+            if ent.name.is_empty() || ent.name.contains(['/', '\0']) || ent.name == "." || ent.name == ".." {
                 return Err(errorf!("unsafe name {} in {rel}", quote(&ent.name)));
             }
+            // Never schedule two operations for the same pathname.
+            if !names.insert(ent.name.as_str()) {
+                continue;
+            }
+            let child_rel = if rel.is_empty() { ent.name.clone() } else { format!("{rel}/{}", ent.name) };
             let path = dest.join(&ent.name);
             match ent.kind {
                 DT_DIR => {
-                    self.dir(r, ent.id, &path, &child_rel, stop)?;
+                    self.walk_dir(r, ent.id, &path, &child_rel, stop, ancestors)?;
                 }
                 DT_LNK => {
                     let target = r.readlink(ent.id).map_err(|e| errorf!("{child_rel}: {e}"))?;
@@ -1434,6 +1463,7 @@ impl Extractor<'_> {
                 }
             }
         }
+        ancestors.remove(&id);
         Ok(())
     }
 
@@ -1512,7 +1542,17 @@ fn extract_file(
     let (mut out, existing) = match OpenOptions::new().write(true).create_new(true).mode(mode).open(path) {
         Ok(file) => (file, false),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let file = OpenOptions::new().write(true).truncate(true).open(path).map_err(path_err("open", path))?;
+            use std::os::unix::fs::MetadataExt;
+            let file = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(path_err("open", path))?;
+            let info = file.metadata().map_err(path_err("stat", path))?;
+            if !info.is_file() || info.nlink() != 1 {
+                return Err(errorf!("{}: expected a regular, unshared file", path.display()));
+            }
+            file.set_len(0).map_err(path_err("truncate", path))?;
             (file, true)
         }
         Err(err) => return Err(path_err("open", path)(err)),
@@ -2114,6 +2154,52 @@ mod tests {
         patch_cache(&dir).unwrap();
         // After patch_cache: still rebased once (not double-rebased), and now code-patched.
         check(MAC_CODE_PATCHES[0].words[0]);
+    }
+
+    #[test]
+    fn apfs_walk_checks_names_cycles_and_existing_links() {
+        let root = TempDir::new();
+        let outside = TempDir::new();
+        let entry = |id, name: &str, kind| DirEntry { id, name: name.into(), kind };
+        let mut v = TestVolume::default();
+        v.files.insert(2, TestFile { mode: 0o755, size: 0, data: Vec::new() });
+        let walk = |volume: &mut TestVolume| {
+            let queue = JobQueue::new(8);
+            let mut ext = Extractor {
+                opts: &ExtractOptions::default(),
+                jobs: &queue,
+                first: HashMap::new(),
+                dirs: Vec::new(),
+                files: AtomicI64::new(0),
+                bytes: AtomicI64::new(0),
+            };
+            ext.dir(volume, 1, root.path(), "", &AtomicBool::new(false))?;
+            queue.close();
+            assert!(queue.pop().is_none());
+            Ok::<(), Error>(())
+        };
+        v.dirs.insert(1, vec![entry(2, "sub", DT_DIR)]);
+        v.dirs.insert(2, vec![entry(1, "cycle", DT_DIR)]);
+        assert!(walk(&mut v).unwrap_err().to_string().contains("cycle"));
+        for name in ["", ".", "..", "a/b", "a\0b"] {
+            v.dirs.insert(1, vec![entry(3, name, DT_REG)]);
+            assert!(walk(&mut v).unwrap_err().to_string().contains("unsafe name"));
+        }
+        v.dirs.insert(1, vec![entry(3, "dup", DT_LNK), entry(2, "dup", DT_DIR)]);
+        walk(&mut v).unwrap();
+        assert!(root.join("dup").is_symlink());
+        symlink(outside.path(), root.join("redirect")).unwrap();
+        v.dirs.insert(1, vec![entry(2, "redirect", DT_DIR)]);
+        assert!(walk(&mut v).unwrap_err().to_string().contains("not a directory"));
+        let target = outside.join("target");
+        fs::write(&target, b"original").unwrap();
+        symlink(&target, root.join("link")).unwrap();
+        fs::hard_link(&target, root.join("alias")).unwrap();
+        for name in ["link", "alias"] {
+            assert!(extract_file(&mut v, &mut [0; 32], 2, &root.join(name), &AtomicI64::new(0), &AtomicI64::new(0))
+                .is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+        }
     }
 
     #[test]
