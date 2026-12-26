@@ -36,6 +36,24 @@ unsafe fn write_guest<T: Copy>(addr: u64, value: T) {
     unsafe { gp::<T>(addr).write_unaligned(value) }
 }
 
+// Use initialized integer records only. The guest may supply unaligned
+// pointers or remove the mapping while a request is in flight.
+fn fetch<T>(addr: u64, out: &mut T) -> bool {
+    crate::trap::copy_in(ptr::from_mut(out).cast(), addr, size_of::<T>())
+}
+
+fn send_value<T>(addr: u64, value: &T) -> bool {
+    crate::trap::copy_out(addr, ptr::from_ref(value).cast(), size_of::<T>())
+}
+
+fn output<T>(addr: u64, value: &T) -> Sys {
+    if send_value(addr, value) {
+        Sys::ok(0)
+    } else {
+        Sys::fail(d::EFAULT_)
+    }
+}
+
 static NEXT_COALITION: AtomicU64 = AtomicU64::new(100);
 
 #[repr(C)]
@@ -507,13 +525,10 @@ fn persona_call(a: &[u64]) -> Sys {
         return Sys::fail(d::ENOMEM_);
     }
     let mut about = proc::self_pid();
-    // SAFETY: guest input pointers follow the persona syscall ABI.
-    unsafe {
-        if op == 6 && a[3] != 0 {
-            about = read_guest(a[3]);
-        }
-        if op == 10 && a[3] != 0 {
-            about = read_guest(a[3] + 20);
+    if matches!(op, 6 | 10) && a[3] != 0 {
+        let offset = if op == 10 { 20 } else { 0 };
+        if !a[3].checked_add(offset).is_some_and(|p| fetch(p, &mut about)) {
+            return Sys::fail(d::EFAULT_);
         }
     }
     let current = proc::persona_of_pid(about);
@@ -644,7 +659,10 @@ fn auditon(cmd: i32, addr: u64, len: usize) -> Sys {
                 if addr == 0 || len < 48 {
                     return Sys::fail(d::EINVAL_);
                 }
-                let req: i32 = read_guest(addr + 36);
+                let mut req = 0i32;
+                if !addr.checked_add(36).is_some_and(|p| fetch(p, &mut req)) {
+                    return Sys::fail(d::EFAULT_);
+                }
                 let t = audit_table();
                 let _hold = Hold::new(&(*t).lock);
                 let asid = if req == 0 { proc::asid() } else { req };
@@ -661,14 +679,18 @@ fn auditon(cmd: i32, addr: u64, len: usize) -> Sys {
                 let t = audit_table();
                 let _hold = Hold::new(&(*t).lock);
                 let flags = audit_find_locked(&mut (*t).sessions, proc::asid()).map_or(0, |s| s.flags);
-                write_guest(addr, flags);
+                drop(_hold);
+                return output(addr, &flags);
             }
             40 => {
                 // A_SETSFLAGS
                 if addr == 0 || len < 8 {
                     return Sys::fail(d::EINVAL_);
                 }
-                let flags: u64 = read_guest(addr);
+                let mut flags = 0u64;
+                if !fetch(addr, &mut flags) {
+                    return Sys::fail(d::EFAULT_);
+                }
                 let t = audit_table();
                 let _hold = Hold::new(&(*t).lock);
                 if let Some(s) = audit_alloc_locked(&mut (*t).sessions, proc::asid()) {
@@ -680,7 +702,10 @@ fn auditon(cmd: i32, addr: u64, len: usize) -> Sys {
                 if addr == 0 || len < 44 {
                     return Sys::fail(d::EINVAL_);
                 }
-                let pid = read_guest(addr);
+                let mut pid = 0i32;
+                if !fetch(addr, &mut pid) {
+                    return Sys::fail(d::EFAULT_);
+                }
                 let asid = proc::asid_of_pid(pid);
                 let t = audit_table();
                 let _hold = Hold::new(&(*t).lock);
@@ -751,12 +776,17 @@ fn work_interval_ctl(a: &[u64]) -> Sys {
             if !size_ok {
                 return Sys::fail(d::EINVAL_);
             }
-            // SAFETY: CREATE2 supplies an in/out CreateParams buffer.
-            let mut p: CreateParams = unsafe { read_guest(addr) };
+            let mut p = CreateParams { id: 0, port: 0, flags: 0 };
+            if !fetch(addr, &mut p) {
+                return Sys::fail(d::EFAULT_);
+            }
             p.id = (unsafe { libc::getpid() } as u64) << 32 | u64::from(NEXT.fetch_add(1, Ordering::SeqCst));
             p.port = if p.flags & 0x1 != 0 { ipc::kobject_port(Kobj::kWorkInterval, p.flags.into()) } else { 0 };
-            unsafe { write_guest(addr, p) };
-            Sys::ok(0)
+            let result = output(addr, &p);
+            if result.err != 0 && p.port != 0 {
+                ipc::port_deallocate(p.port);
+            }
+            result
         }
         9 => {
             // GET_FLAGS
@@ -765,9 +795,7 @@ fn work_interval_ctl(a: &[u64]) -> Sys {
             if !size_ok || ipc::kobject_of(name, Some(&mut flags)) != Kobj::kWorkInterval {
                 return Sys::fail(d::EINVAL_);
             }
-            // SAFETY: GET_FLAGS supplies an output CreateParams buffer.
-            unsafe { write_guest(addr, CreateParams { id: 0, port: name, flags: flags as u32 }) };
-            Sys::ok(0)
+            output(addr, &CreateParams { id: 0, port: name, flags: flags as u32 })
         }
         1 => Sys::fail(d::ENOTSUP_), // CREATE: removed from XNU
         _ => Sys::ok(0),
@@ -782,8 +810,11 @@ fn iopolicysys(cmd: u64, addr: u64) -> Sys {
     if addr == 0 {
         return Sys::fail(d::EFAULT_);
     }
-    // SAFETY: the guest supplies a struct _iopol_param_t of three int32_t values.
-    let [scope, kind, policy]: [i32; 3] = unsafe { read_guest(addr) };
+    let mut params = [0i32; 3];
+    if !fetch(addr, &mut params) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let [scope, kind, policy] = params;
     if !(0..=2).contains(&scope) || !(0..32).contains(&kind) {
         return Sys::fail(d::EINVAL_);
     }
@@ -795,8 +826,7 @@ fn iopolicysys(cmd: u64, addr: u64) -> Sys {
         (1, _) => {
             let value =
                 if scope == 1 { THREAD.with(|p| p[kind].get()) } else { PROCESS[scope][kind].load(Ordering::Relaxed) };
-            // SAFETY: the result field is the third int32_t in the guest buffer.
-            unsafe { write_guest(addr + 8, value) };
+            return output(addr + 8, &value);
         }
         _ => return Sys::fail(d::EINVAL_),
     }
@@ -831,10 +861,10 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
         }
         B_memorystatus_get_level => {
             if a[0] != 0 {
-                // SAFETY: guest supplies a writable int32_t pointer.
-                unsafe { write_guest(a[0], proc::memorystatus_level()) };
+                output(a[0], &proc::memorystatus_level())
+            } else {
+                Sys::ok(0)
             }
-            Sys::ok(0)
         }
         B_proc_rlimit_control
         | B_process_policy
@@ -892,10 +922,10 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
         B_iopolicysys => iopolicysys(a[0], a[1]),
         B_coalition => {
             if a[0] == 1 && a[1] != 0 {
-                // SAFETY: guest supplies a writable uint64_t pointer.
-                unsafe { write_guest(a[1], NEXT_COALITION.fetch_add(1, Ordering::SeqCst)) };
+                output(a[1], &NEXT_COALITION.fetch_add(1, Ordering::SeqCst))
+            } else {
+                Sys::ok(0)
             }
-            Sys::ok(0)
         }
         B_coalition_info => Sys::fail(d::ENOTSUP_),
         B_persona => persona_call(a),
@@ -959,9 +989,7 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 Sys::fail(d::EFAULT_)
             } else {
                 let uuid = *crate::device_id::uuid_bytes(identity::mac());
-                // SAFETY: guest supplies a 16-byte uuid_t buffer.
-                unsafe { write_guest(a[0], uuid) };
-                Sys::ok(0)
+                output(a[0], &uuid)
             }
         }
         B_getrusage => {
@@ -985,10 +1013,10 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 }
             };
             if a[1] != 0 {
-                // SAFETY: guest supplies a 144-byte struct rusage buffer.
-                unsafe { write_guest(a[1], d::rusage_from_linux(ru)) };
+                output(a[1], &d::rusage_from_linux(ru))
+            } else {
+                Sys::ok(0)
             }
-            Sys::ok(0)
         }
         B_setrlimit => Sys::ok(0),
         B_sigpending => match crate::signals::guest_sigpending(c.th) {
@@ -1016,6 +1044,27 @@ mod tests {
     use crate::shm;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn policy_and_accounting_require_accessible_buffers() {
+        let mut c = Ctx { th: ptr::null_mut(), uc: ptr::null_mut() };
+        let page = crate::vm::test_guest_page();
+        let bad = Sys::fail(d::EFAULT_);
+        assert_eq!(iopolicysys(1, page + 1), Sys::ok(0));
+        for prot in [libc::PROT_READ, libc::PROT_NONE] {
+            // SAFETY: the test owns this guest page.
+            assert_eq!(unsafe { libc::mprotect(page as *mut _, crate::vm::kPage as usize, prot) }, 0);
+            assert_eq!(work_interval_ctl(&[4, 0, page, 16]), bad);
+            assert_eq!(iopolicysys(1, page + 1), bad);
+            for (call, args) in [(B_gethostuuid, [page, 0]), (B_getrusage, [0, page]), (B_coalition, [1, page])] {
+                let mut out = Sys::default();
+                assert!(misc_call(&mut c, call, &args, &mut out));
+                assert_eq!(out, bad);
+            }
+        }
+        assert_eq!(auditon(32, u64::MAX, 48), bad);
+        assert_eq!(auditon(40, page, 8), bad);
+    }
 
     #[test]
     fn sigpending_writes_exactly_one_guest_mask_and_checks_the_destination() {
