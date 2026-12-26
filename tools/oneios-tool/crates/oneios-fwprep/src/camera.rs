@@ -1373,6 +1373,15 @@ pub fn configure_camera_profile_with_input(
         // its own exact 16:9 transport on the selected physical lens, including 30fps.
         if s26_ultra {
             device.insert("iDroidSeparateVideoTransport".into(), b(true));
+            // The stock rear ultra-wide can still request Apple ISP rectification at the
+            // device level, separately from GeometricDistortionCorrectionSupported in
+            // each video format. This passthrough does not implement that correction.
+            // Do not synthesize a device key or reinterpret an unknown profile type.
+            if name == "Back Ultra Wide Camera"
+                && device.get("geometricDistortionCorrection").and_then(PlistValue::as_boolean) == Some(true)
+            {
+                device.insert("geometricDistortionCorrection".into(), b(false));
+            }
         } else {
             device.remove("iDroidSeparateVideoTransport");
         }
@@ -2458,6 +2467,61 @@ mod tests {
         let native_zooms = triple["synchronizedStreamsClientBaseZoomFactorsByPortType"].as_dictionary().unwrap();
         assert_eq!(native_zooms["PortTypeBack"].as_real(), Some(1.0 / 0.6));
         assert_eq!(native_zooms["PortTypeBackTelephoto"].as_real(), Some(3.0 / 0.6));
+    }
+
+    #[test]
+    fn s26_physical_ultra_disclaims_stock_device_rectification_without_rewriting_other_roles_or_formats() {
+        // On 24C69 the stock physical ultra-wide retains this *device* Boolean even
+        // when the generated 1080p30 format already says GDC is unsupported.
+        let key = "geometricDistortionCorrection";
+        let ultra = "Back Ultra Wide Camera";
+        let names = ["Back Camera", ultra, "Back Telephoto Camera", "Front Camera", "Back Dual Wide Camera"];
+        let lens = CameraLens {
+            width: 4000,
+            height: 3000,
+            video_modes: vec![VideoMode { width: 1920, height: 1080, min_frame_duration_ns: 33_333_333 }],
+            fps_ranges: vec![FpsRange { min: 30, max: 30 }],
+            ..Default::default()
+        };
+        let lenses = names[..4].iter().map(|&name| (name.to_string(), lens.clone())).collect();
+        let generate = |model, flag: Option<PlistValue>| {
+            let devices = names
+                .iter()
+                .map(|&name| {
+                    let mut device = dict([("uniqueName", s(name))]).into_dictionary().unwrap();
+                    // Mark the controls too, to catch an accidental global/recursive rewrite.
+                    if let Some(value) = if name == ultra { flag.clone() } else { Some(b(true)) } {
+                        device.insert(key.into(), value);
+                    }
+                    PlistValue::Dictionary(device)
+                })
+                .collect();
+            let source = marshal_binary(&dict([("AVCaptureDevices", PlistValue::Array(devices))])).unwrap();
+            configure_camera_profile(&source, &lenses, model).unwrap()
+        };
+        for model in ["SM-S948B", "SM-S928B"] {
+            for input in [Some(b(true)), Some(b(false)), None, Some(s("unknown"))] {
+                let output = generate(model, input.clone());
+                let profile = unmarshal(&output).unwrap();
+                let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+                assert_eq!(devices.len(), names.len());
+                for device in devices.iter().map(|row| row.as_dictionary().unwrap()) {
+                    let name = device["uniqueName"].as_string().unwrap();
+                    let expected = if name != ultra {
+                        Some(b(true))
+                    } else if model == "SM-S948B" && input == Some(b(true)) {
+                        Some(b(false))
+                    } else {
+                        input.clone()
+                    };
+                    assert_eq!(device.get(key), expected.as_ref(), "{model} {name} {input:?}");
+                }
+                assert_eq!(configure_camera_profile(&output, &lenses, model).unwrap(), output);
+            }
+        }
+        // Both inputs must generate byte-identical S26U profiles, including all
+        // Photo/video presets, physical routes, zoom factors and transport settings.
+        assert_eq!(generate("SM-S948B", Some(b(true))), generate("SM-S948B", Some(b(false))));
     }
 
     #[test]

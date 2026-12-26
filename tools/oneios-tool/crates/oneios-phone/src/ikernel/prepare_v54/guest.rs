@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
-// Refresh rear named video capability metadata even when runtime and CameraUI shim bytes are unchanged.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v4=";
-const PREVIOUS_S26_ZOOM_PROFILE: &str = ":s26-zoom-v3=";
+// Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v5=";
+const PREVIOUS_S26_ZOOM_PROFILES: [&str; 2] = [":s26-zoom-v3=", ":s26-zoom-v4="];
 const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
 const CAMERA_PENDING: &str = ":camera-pending";
@@ -490,7 +490,7 @@ impl Payload {
         {
             InstalledGuest::CameraPending
         } else if self.stamp.contains(S26_ZOOM_PROFILE)
-            && actual == self.stamp.replace(S26_ZOOM_PROFILE, PREVIOUS_S26_ZOOM_PROFILE)
+            && PREVIOUS_S26_ZOOM_PROFILES.iter().any(|old| actual == self.stamp.replace(S26_ZOOM_PROFILE, old))
         {
             // Exact previous policy, with all package/build/UI fields unchanged. Still validate
             // guest files below; this must not authorize takeover before the new profile prepares.
@@ -1292,13 +1292,16 @@ mod tests {
         for old in [":s26-zoom-v1=", ":s26-zoom-v2="] {
             let old_profile = selected.stamp.replace(S26_ZOOM_PROFILE, old);
             member(&root, STAMP, old_profile.as_bytes());
-            assert!(!selected.current(&root).unwrap(), "{old} capture profile still needs re-preparation");
+            assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale, "{old} needs full preparation");
         }
-        let previous_profile = selected.stamp.replace(S26_ZOOM_PROFILE, PREVIOUS_S26_ZOOM_PROFILE);
-        member(&root, STAMP, previous_profile.as_bytes());
-        let old = selected.installed_guest(&root).unwrap();
-        assert!(old == InstalledGuest::CameraProfileStale);
-        assert!(!old.ready(false) && !old.ready(true));
+        assert!(selected.stamp.contains(":s26-zoom-v5="));
+        for old in [":s26-zoom-v3=", ":s26-zoom-v4="] {
+            member(&root, STAMP, selected.stamp.replace(S26_ZOOM_PROFILE, old).as_bytes());
+            let state = selected.installed_guest(&root).unwrap();
+            assert!(state == InstalledGuest::CameraProfileStale);
+            assert!(!state.ready(false) && !state.ready(true));
+        }
+        let previous_profile = selected.stamp.replace(S26_ZOOM_PROFILE, ":s26-zoom-v4=");
         member(&root, STAMP, format!("{previous_profile}{CAMERA_PENDING}").as_bytes());
         assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale);
         member(&root, STAMP, format!("{previous_profile}:different-release").as_bytes());
