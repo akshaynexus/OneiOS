@@ -1907,9 +1907,11 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             return err;
         }
     }
+    if k.kev.flags & EV_UDATA_SPECIFIC == 0 {
+        k.kev.udata = c.udata;
+    }
     if c.flags & EV_ADD != 0 {
         let k = kn(i);
-        k.kev.udata = c.udata;
         // How events are delivered is settled for the lifetime of the registration (a descriptor's: iDroid #3847), and
         // with it the private duplicate of an EV_CLEAR watch.
         let keep = match c.filter {
@@ -1957,6 +1959,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         }
     }
     if c.filter == EVFILT_USER {
+        k.kev.data = c.data;
         let ctrl = c.fflags & 0xc0000000;
         let ff = c.fflags & 0x00ffffff;
         if ctrl == 0x40000000 {
@@ -2096,6 +2099,7 @@ fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_botto
             k.active = false;
         }
         EVFILT_USER => {
+            out.data = k.kev.data;
             if k.kev.flags & EV_CLEAR != 0 {
                 k.active = false;
             }
@@ -4297,6 +4301,26 @@ pub(crate) mod tests {
             assert!(libc::fcntl(fd, libc::F_GETFD) >= 0);
             libc::close(fd);
             libc::close(unrelated);
+        }
+    }
+
+    #[test]
+    fn user_touch_delivers_latest_data_and_cookie() {
+        test_ensure_epoll();
+        for key in [0, EV_UDATA_SPECIFIC] {
+            let queue = kqueue_create();
+            assert_eq!(queue.err, 0);
+            let fd = queue.v0 as c_int;
+            let add =
+                Kev { ident: 7, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR | key, udata: 91, data: 5, ..Kev::ZERO };
+            let cookie = if key == 0 { 92 } else { 91 };
+            let trigger = Kev { flags: key, fflags: NOTE_TRIGGER, data: -31, udata: cookie, ..add };
+            let mut ev = [Kev::ZERO];
+            assert_eq!(kevent_call(fd, &[add, trigger], &mut ev, 0), Sys::ok(1));
+            assert_eq!((ev[0].data, ev[0].udata), (-31, cookie));
+            assert_eq!(kevent_call(fd, &[], &mut ev, 0), Sys::ok(0));
+            assert_eq!(fd_closed(fd), 0);
+            unsafe { libc::close(fd) };
         }
     }
 
