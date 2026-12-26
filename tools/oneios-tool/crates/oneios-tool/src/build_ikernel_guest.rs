@@ -1183,6 +1183,40 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "camera bounded frame rate",
         )?;
     }
+    if source.contains("static uint8_t flash_command_for_value(") {
+        // Tags 3 and 4 select other OneiOS features. Set the HAL flash
+        // control first, then issue the ordinary one-byte still request.
+        out = replace_once(
+            &out,
+            section(
+                &out,
+                "      if (!flashVal) flashVal = state->properties",
+                "      ssize_t n;\n      do {\n        n = send(state->control - 1, &shutter,",
+            )?,
+            r#"      uint8_t mode = state->hasFlashMode ? state->flashMode : 0;
+      if (flashVal) {
+        uint8_t command = flash_command_for_value(flashVal);
+        mode = command == CAMERA_CMD_STILL_FLASH_ON ? 1 : command == CAMERA_CMD_STILL_FLASH_AUTO ? 3 : 0;
+      }
+      oneios_send_u8_ctrl(state->control - 1, ONEIOS_OP_FLASH_MODE, state->front ? 0 : mode);
+      const uint8_t shutter = 1;
+"#,
+            "OneiOS photo flash",
+        )?;
+        // Tag 2 is already the compact OneiOS AF/AE record. Asking for a
+        // second layout here would desynchronize the frame stream.
+        out = replace_once(
+            &out,
+            section(
+                &out,
+                "  if (active) {\n    const uint8_t enableMeta",
+                "  if (active && read_all(fd, sizes, sizeof(sizes))",
+            )?,
+            "",
+            "camera feedback request",
+        )?;
+        out = replace_once(&out, "    pthread_mutex_lock(&state->lock);\n    struct SceneMeta sceneMeta = state->sceneMeta;\n    pthread_mutex_unlock(&state->lock);\n", "", "camera feedback snapshot")?;
+    }
     let start_guard = "static int start_stream(CFTypeRef stream) {\n  struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n  pthread_mutex_lock(&state->lock);\n";
     out = replace_once(
         &out,
@@ -6182,6 +6216,12 @@ int main(void) {
             assert_eq!(patched.matches("free(scratch.bytes)").count(), 1);
             assert!(patched.contains("#define ONEIOS_CAMERA_BGRA 1"));
             assert!(!patched.contains("[video release];"));
+        }
+        if raw.contains("static uint8_t flash_command_for_value(") {
+            assert!(patched.contains("const uint8_t shutter = 1;"));
+            assert!(patched.contains("command == CAMERA_CMD_STILL_FLASH_AUTO ? 3"));
+            assert!(patched.contains("stop_stream_internal(stream, true)"));
+            assert!(!patched.contains("send(fd, &enableMeta"));
         }
         assert!(!patched.contains("send_metering(state,"));
         assert!(!patched.contains("start_controls(state, control)"));
