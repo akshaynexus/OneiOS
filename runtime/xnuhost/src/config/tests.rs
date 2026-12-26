@@ -1682,10 +1682,13 @@ fn a07_ikernel_accepts_gpu_3d_and_finishes_as_the_drm_session() {
     assert_eq!(c.display, DisplayBackend::Drm);
     assert_eq!(c.gpu, Gpu::ThreeD, "the hosted 3D refusal must not apply to engine=ikernel");
     assert!(c.width == 0 && c.height == 0 && c.ram_bytes == 0);
-    // The same phone in the hosted engine still refuses it, and gpu=auto still lands on 2D there.
+    // The same phone in the hosted engine still refuses it, and gpu=auto still lands on 2D there. (The hosted engine
+    // also needs a guest size: iKernel allocates no RAM block at all, which is why the run above needs none.)
     let hosted = [
         "--image",
         &image,
+        "--ram",
+        "4G",
         "--set",
         &format!("ram-meminfo={}", meminfo.display()),
         "--set",
