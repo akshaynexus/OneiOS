@@ -3916,6 +3916,14 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relative_paths_reject_tildes() {
+        assert!(super::valid_rel_path("assets/icon@3x.png", "file").is_ok());
+        for path in ["~/file", "assets/icon~ipad.png", "assets/~user"] {
+            assert!(super::valid_rel_path(path, "file").is_err(), "{path}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn cold_gpu_cache_preserves_both_runs_and_refuses_double_parking() {
