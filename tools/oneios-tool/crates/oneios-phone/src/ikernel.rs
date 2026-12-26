@@ -808,6 +808,9 @@ $busybox tar -xzf "$archive" -C "$tmp"
 [ -x "$tmp/usr/bin/oneios-ipa" ] && [ -x "$tmp/usr/bin/uicache" ] || {{ echo 'bootstrap registration tools missing'; exit 1; }}
 [ -x "$tmp/usr/bin/dpkg" ] && [ -f "$tmp/Library/dpkg/status" ] || {{ echo 'bootstrap package manager missing'; exit 1; }}
 printf '1\n' > "$tmp/.oneios_jb_enabled"
+# The archive carries its builder's IDs; the bootstrap's are root's, but for mobile's home.
+$busybox chown -hR 0:0 "$tmp"
+[ ! -d "$tmp/var/mobile" ] || $busybox chown -hR 501:501 "$tmp/var/mobile"
 if [ -e "$jb" ] && [ $replace = 0 ]; then
   mkdir -p "$jb/Applications" "$jb/usr/bin"
   rm -rf "$jb/Applications/Sileo.app"; $busybox cp -a "$tmp/Applications/Sileo.app" "$jb/Applications/Sileo.app"
@@ -4004,7 +4007,10 @@ mod tests {
             fs::write(&f, "new").unwrap();
             fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // `env` runs the host's own tools in busybox's place.
+        // The host's own tools in busybox's place, but for chown, which needs root.
+        let busybox = top.join("busybox");
+        fs::write(&busybox, "#!/bin/sh\n[ \"$1\" = chown ] || exec \"$@\"\necho \"$@\" >> \"$0.log\"\n").unwrap();
+        fs::set_permissions(&busybox, fs::Permissions::from_mode(0o755)).unwrap();
         let run = |replace: bool, digest: Option<&str>| {
             let archive = top.join("jb.tar.gz");
             assert!(std::process::Command::new("tar")
@@ -4021,7 +4027,7 @@ mod tests {
                 archive.to_str().unwrap(),
                 digest.unwrap_or(&real),
                 root.to_str().unwrap(),
-                "env",
+                busybox.to_str().unwrap(),
                 replace,
             );
             std::process::Command::new("sh").arg("-c").arg(script).output().unwrap().status.success()
@@ -4032,6 +4038,7 @@ mod tests {
         assert!(run(false, None));
         assert!(jb.join("usr/bin/dpkg").is_file() && jb.join(".oneios_jb_enabled").is_file());
         assert!(!var.join(".jb-bootstrap-new").exists());
+        assert!(fs::read_to_string(top.join("busybox.log")).unwrap().starts_with("chown -hR 0:0 "));
 
         fs::write(jb.join("Library/dpkg/status"), "my packages").unwrap();
         fs::write(jb.join("Applications/Sileo.app/Sileo"), "old").unwrap();
