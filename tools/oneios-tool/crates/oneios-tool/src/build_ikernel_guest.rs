@@ -145,6 +145,7 @@ pub(crate) fn test_extra_flags(name: &str, metallib: Option<&Path>) -> Option<Ve
         "motionattitude" => Some(frameworks(["UIKit", "CoreMotion", "CoreLocation"])),
         "postersnapshot" => Some(frameworks(["UIKit", "QuartzCore", "CoreGraphics"])),
         "network" => Some(frameworks(["Network"])),
+        "avcpreset" => Some(frameworks(["AVFoundation", "CoreMedia"])),
         "tone" => Some(frameworks(["AVFAudio"])),
         "surfacetiles" => Some(frameworks(["IOSurface"])),
         "atxwrite" => Some(frameworks(["CoreGraphics", "ImageIO", "IOSurface"])),
@@ -5430,6 +5431,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             ["-framework", "UIKit", "-framework", "QuartzCore", "-framework", "CoreGraphics"]
         );
         assert_eq!(test_extra_flags("network", None).unwrap(), frameworks(["Network"]));
+        assert_eq!(test_extra_flags("avcpreset", None).unwrap(), frameworks(["AVFoundation", "CoreMedia"]));
         assert_eq!(test_extra_flags("tone", None).unwrap(), ["-framework", "AVFAudio"]);
         assert_eq!(test_extra_flags("surfacetiles", None).unwrap(), ["-framework", "IOSurface"]);
         assert_eq!(
