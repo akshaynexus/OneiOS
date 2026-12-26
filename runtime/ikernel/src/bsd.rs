@@ -1514,16 +1514,21 @@ unsafe fn guest_cas32(addr: *mut u32, expected: *mut u32, desired: u32) -> c_int
 // waiter sleeps on U (a shared futex: process-shared condvars live in shared memory)
 // for the value it saw, so a signal that came first is never lost, and returns EINTR:
 // libpthread treats that as a wakeup and settles S itself (one waiter fewer).
-unsafe fn cv_useq(cv: u64) -> *mut u32 {
-    let bits = unsafe { ptr::read_unaligned(gp::<u32>(cv + 12)) };
-    let misalign = (bits >> 29) & 1 != 0;
-    gp::<u32>(cv + if misalign { 24 } else { 32 })
+fn cv_useq(cv: u64) -> Option<*mut u32> {
+    let mut bits = 0u32;
+    if !vm::range_in_guest(cv, 48) || !bsd_sysctl::copy_in(ptr::from_mut(&mut bits).cast(), cv + 12, 4) {
+        return None;
+    }
+    let addr = cv + if (bits >> 29) & 1 != 0 { 24 } else { 32 };
+    (addr & 3 == 0).then_some(gp(addr))
 }
 
 unsafe fn psynch_cvwait(a: &[u64]) -> Sys {
     // (cv, cvlsgen, cvugen, mutex, mugen, flags, sec, nsec)
     unsafe {
-        let u = cv_useq(a[0]);
+        let Some(u) = cv_useq(a[0]) else {
+            return Sys::fail(d::EFAULT_);
+        };
         let seen = a[2] as u32;
         let sec = a[6] as i64;
         let nsec = a[7] as i32;
@@ -1535,24 +1540,30 @@ unsafe fn psynch_cvwait(a: &[u64]) -> Sys {
             psynch_mutexdrop(a[3]);
         }
         let r = syscall(SYS_futex, u, FUTEX_WAIT, seen, tp, ptr::null::<c_void>(), 0);
-        if r != 0 && errno() == ETIMEDOUT {
-            return Sys::fail(d::ETIMEDOUT_);
+        if r < 0 && matches!(errno(), EFAULT | ETIMEDOUT) {
+            return Sys::fail(d::err(errno()));
         }
         Sys::fail(d::EINTR_)
     }
 }
 
 unsafe fn psynch_cvwake(cv: u64, all: bool) -> Sys {
-    unsafe {
+    let Some(u) = cv_useq(cv) else {
+        return Sys::fail(d::EFAULT_);
+    };
+    let r = unsafe {
         syscall(
             SYS_futex,
-            cv_useq(cv),
+            u,
             FUTEX_WAKE,
             if all { i32::MAX } else { 1 },
             ptr::null::<c_void>(),
             ptr::null::<c_void>(),
             0,
-        );
+        )
+    };
+    if r < 0 && errno() == EFAULT {
+        return Sys::fail(d::EFAULT_);
     }
     Sys::ok(0)
 }
@@ -1567,20 +1578,9 @@ unsafe fn psynch_cvsignal(a: &[u64]) -> Sys {
         // pthread_cond_signal_thread_np does not advance U before entering the kernel.
         // Publish the signaller's L before waking: a waiter may have released its
         // mutex and sampled U without having reached FUTEX_WAIT yet.
-        if !vm::range_in_guest(a[0], 48) {
+        let Some(u) = cv_useq(a[0]) else {
             return Sys::fail(d::EFAULT_);
-        }
-        let mut bits = 0u32;
-        let local = iovec { iov_base: ptr::from_mut(&mut bits).cast(), iov_len: size_of::<u32>() };
-        let remote = iovec { iov_base: gp::<c_void>(a[0] + 12), iov_len: size_of::<u32>() };
-        if process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != size_of::<u32>() as isize {
-            return Sys::fail(d::EFAULT_);
-        }
-        let u_addr = a[0] + if (bits >> 29) & 1 != 0 { 24 } else { 32 };
-        if (u_addr & 3) != 0 || !vm::range_in_guest(u_addr, 4) {
-            return Sys::fail(d::EFAULT_);
-        }
-        let u = gp::<u32>(u_addr);
+        };
 
         let mut seen = a[2] as u32;
         let limit = (a[1] as u32) & !0xff;
@@ -3975,6 +3975,21 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn condvar_wait_and_signal_validate_guest_layout() {
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let page = vm::test_guest_page();
+        for cv in [1, page + 1, vm::kGuestHi - 44, u64::MAX] {
+            for op in [B_psynch_cvwait, B_psynch_cvbroad, B_psynch_cvsignal] {
+                assert_eq!(bsd(&mut ctx, op, &[cv, 0, 0, 0, 0, 0, 0, 1]), Sys::fail(d::EFAULT_));
+            }
+        }
+        assert_eq!(cv_useq(page), Some(gp(page + 32)));
+        assert!(bsd_sysctl::copy_out(page + 12, ptr::from_ref(&(1u32 << 29)).cast(), 4));
+        assert_eq!(cv_useq(page), Some(gp(page + 24)));
+        assert_eq!(bsd(&mut ctx, B_psynch_cvbroad, &[page]), Sys::ok(0));
+    }
 
     #[test]
     fn stat_and_direntry_unmapped_outputs_fail_without_a_host_fault() {
