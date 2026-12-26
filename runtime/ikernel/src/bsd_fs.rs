@@ -964,10 +964,11 @@ fn statfs64(mount: Mount, hs: &libc::statfs) -> Statfs64 {
     statfs64_full(&ResolvedMount::from_static(mount), hs)
 }
 
-unsafe fn fill_statfs_full(mount: &ResolvedMount, host_path: &CStr, out: u64) {
+unsafe fn fill_statfs_full(mount: &ResolvedMount, host_path: &CStr, out: u64) -> bool {
     let mut hs = zeroed();
     libc::statfs(host_path.as_ptr(), &mut hs);
-    write_unaligned(out as *mut Statfs64, statfs64_full(mount, &hs));
+    let record = statfs64_full(mount, &hs);
+    copy_out(out, (&raw const record).cast(), size_of::<Statfs64>())
 }
 
 type PathBuf = [u8; path::kMax];
@@ -1513,7 +1514,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
     *out = match n {
         B_statfs64 | B_fstatfs64 => {
             let e = if n == B_statfs64 {
-                at(d::AT_FDCWD_, a[0], true, &mut hp, Some(&mut guest))
+                entry_at(d::AT_FDCWD_, a[0], true, &mut hp, Some(&mut guest), false)
             } else {
                 let e = fd_guest_path(a[0] as c_int, &mut guest);
                 if e == 0 {
@@ -1530,8 +1531,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 if mount.on_cstr() == c"/" && d::is_macos_sealed_guest_path(cbuf(&guest)) {
                     mount.flags |= 0x1 | 0x40000000;
                 }
-                fill_statfs_full(&mount, cbuf(&hp), a[1]);
-                Sys::ok(0)
+                if fill_statfs_full(&mount, cbuf(&hp), a[1]) { Sys::ok(0) } else { Sys::fail(d::EFAULT_) }
             }
         }
         B_getfsstat64 => {
@@ -1548,7 +1548,10 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 }
                 for (i, mount) in mounts[..count].iter().enumerate() {
                     path::resolve(mount.on_cstr(), true, &mut hp, None, None);
-                    fill_statfs_full(mount, cbuf(&hp), a[0] + (i * size_of::<Statfs64>()) as u64);
+                    if !fill_statfs_full(mount, cbuf(&hp), a[0] + (i * size_of::<Statfs64>()) as u64) {
+                        *out = Sys::fail(d::EFAULT_);
+                        return true;
+                    }
                 }
                 Sys::ok(count as u64)
             }
@@ -2309,6 +2312,37 @@ mod tests {
     }
 
     #[test]
+    fn inaccessible_stat_poll_and_select_buffers_return_efault() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let page = crate::vm::test_guest_page();
+        let fault = Sys::fail(d::EFAULT_);
+        let stat_size = size_of::<Statfs64>() as u64;
+        let path = guest_value(*b"/\0");
+        assert_eq!(call(B_statfs64, &[1, page]), fault);
+        assert_eq!(call(B_statfs64, &[path, page]), Sys::ok(0));
+        assert_eq!(call(B_getfsstat64, &[page, stat_size]), Sys::ok(1));
+        assert_eq!(call(B_poll, &[0, 0, 0]), Sys::ok(0));
+        assert_eq!(call(B_poll, &[1, 4097, 0]), Sys::fail(d::EINVAL_));
+        let timeout = guest_value([0u64; 2]);
+        let set = guest_value([0u32; 128]);
+        // SAFETY: change only these tests' private guest pages.
+        unsafe {
+            assert_eq!(libc::mprotect(set as *mut _, crate::vm::kPage as usize, libc::PROT_READ), 0);
+            assert_eq!(libc::mprotect(page as *mut _, crate::vm::kPage as usize, libc::PROT_NONE), 0);
+            for addr in [page, set] {
+                assert_eq!(call(B_statfs64, &[path, addr]), fault);
+                assert_eq!(call(B_getfsstat64, &[addr, stat_size]), fault);
+                assert_eq!(call(B_poll, &[addr, 1, 0]), fault);
+                assert_eq!(call(B_select, &[1, addr, 0, 0, timeout]), fault);
+            }
+            assert_eq!(libc::munmap(page as *mut _, crate::vm::kPage as usize), 0);
+            assert_eq!(libc::munmap(set as *mut _, crate::vm::kPage as usize), 0);
+        }
+    }
+
+    #[test]
     fn named_semaphores_validate_names_and_both_path_boundaries_before_io() {
         let page = crate::vm::test_guest_page();
         let mut path = [0u8; path::kMax];
@@ -2608,12 +2642,13 @@ mod tests {
             let (reader, mut writer) = UnixStream::pair().unwrap();
             writer.write_all(&[1]).unwrap();
             let fd = reader.as_raw_fd() as usize;
-            let mut set = vec![0u32; fd / 32 + 1];
-            set[fd / 32] = 1 << (fd % 32);
-            let ready = [fd as u64 + 1, set.as_mut_ptr() as u64, 0, 0, limit, mask_addr];
+            let set = crate::vm::test_guest_page();
+            let word = (set as *mut u32).add(fd / 32);
+            word.write(1 << (fd % 32));
+            let ready = [fd as u64 + 1, set, 0, 0, limit, mask_addr];
             assert!(fs_call(&mut ctx, B_pselect_nocancel, &ready, &mut out));
             assert_eq!(out, Sys::ok(1));
-            assert_eq!(set[fd / 32], 1 << (fd % 32));
+            assert_eq!(word.read(), 1 << (fd % 32));
             th.pending_sigs = GUEST_USR1;
             (mask_addr as *mut u32).write(GUEST_USR1);
             assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
@@ -2684,15 +2719,20 @@ mod tests {
 
         assert_eq!(unsafe { libc::write(wfd, b"x".as_ptr().cast(), 1) }, 1);
         let mut pfd = libc::pollfd { fd: rfd, events: libc::POLLIN | 0x40, revents: 0 };
-        assert!(fs_call(&mut ctx, B_poll, &[(&mut pfd as *mut libc::pollfd) as u64, 1, 10], &mut out));
+        let poll_arg = guest_value(pfd);
+        assert!(fs_call(&mut ctx, B_poll, &[poll_arg, 1, 10], &mut out));
+        assert!(copy_in((&raw mut pfd).cast(), poll_arg, size_of_val(&pfd)));
+        assert_eq!(pfd.events, libc::POLLIN | 0x40);
         assert_eq!(out.err, 0);
         assert_eq!(out.v0, 1);
         assert_eq!(pfd.revents & (libc::POLLIN | 0x40), libc::POLLIN | 0x40);
 
-        let mut rfds = [0u8; 128];
+        let mut rfds = [0u8; 512];
         rfds[(rfd / 8) as usize] |= 1u8 << (rfd % 8);
         let tv = guest_value([0u32; 4]);
-        assert!(fs_call(&mut ctx, B_select, &[(rfd + 1) as u64, rfds.as_mut_ptr() as u64, 0, 0, tv], &mut out,));
+        let set = guest_value(rfds);
+        assert!(fs_call(&mut ctx, B_select, &[(rfd + 1) as u64, set, 0, 0, tv], &mut out));
+        assert!(copy_in(rfds.as_mut_ptr().cast(), set, rfds.len()));
         assert_eq!(out.err, 0);
         assert_eq!(out.v0, 1);
         assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
@@ -2703,8 +2743,9 @@ mod tests {
         {
             let tv = guest_value([sec, usec]);
             rfds[(rfd / 8) as usize] |= 1u8 << (rfd % 8);
-            let args = [(rfd + 1) as u64, rfds.as_mut_ptr() as u64, 0, 0, tv];
+            let args = [(rfd + 1) as u64, guest_value(rfds), 0, 0, tv];
             assert!(fs_call(&mut ctx, B_select, &args, &mut out));
+            assert!(copy_in(rfds.as_mut_ptr().cast(), args[1], rfds.len()));
             assert_eq!(out, ready.map_or(Sys::fail(d::EINVAL_), Sys::ok), "{sec} s {usec} us");
             assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
         }
@@ -2713,7 +2754,9 @@ mod tests {
         many[0].fd = rfd;
         many[64].fd = rfd;
         many[99].fd = rfd;
-        assert!(fs_call(&mut ctx, B_poll, &[many.as_mut_ptr() as u64, 100, 0], &mut out));
+        let poll_arg = guest_value(many);
+        assert!(fs_call(&mut ctx, B_poll, &[poll_arg, 100, 0], &mut out));
+        assert!(copy_in(many.as_mut_ptr().cast(), poll_arg, size_of_val(&many)));
         assert_eq!(out, Sys::ok(3));
         let ready: Vec<usize> = (0..100).filter(|&i| many[i].revents != 0).collect();
         assert_eq!(ready, [0, 64, 99]);
@@ -3348,6 +3391,9 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     // XNU takes a bulk listing only with the attributes it needs and no volume group. Check the whole list before
     // reading entries, whose offset moves. The entries then see this copy, not a list the guest may change.
     let Some(list) = AttrList::copy_in(a[1]) else { return Sys::fail(d::EFAULT_) };
+    if a[3] != 0 && !crate::vm::range_in_guest(a[2], a[3]) {
+        return Sys::fail(d::EFAULT_);
+    }
     const REQUIRED: u32 = 0x1 | 0x80000000; // ATTR_CMN_NAME, ATTR_CMN_RETURNED_ATTRS
     let refused = if a[4] & revision::EXTENDED != 0 { FORK_VALID } else { FORK_VALID | CMNEXT_VALID };
     if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & refused != 0 {
@@ -3417,7 +3463,11 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
             }
             rec[..4].copy_from_slice(&(aligned as u32).to_ne_bytes());
             rec[len..aligned].fill(0);
-            core::ptr::copy_nonoverlapping(rec.as_ptr(), (a[2] + used) as *mut u8, aligned);
+            if !copy_out(a[2] + used, rec.as_ptr().cast(), aligned) {
+                // Resume at the first entry the guest did not receive.
+                libc::lseek(fd, pos, libc::SEEK_SET);
+                return if count == 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(count) };
+            }
             used += aligned as u64;
             count += 1;
             pos = offset;
@@ -4413,25 +4463,40 @@ unsafe fn do_poll(a: &[u64]) -> Sys {
     if nfds > 4096 {
         return Sys::fail(d::EINVAL_);
     }
-    let gfds = a[0] as *mut libc::pollfd;
+    let nfds = nfds as usize;
     let mut fds = PollSet::new();
-    for i in 0..nfds as usize {
-        let mut f = read_unaligned(gfds.add(i));
+    fds.len = nfds;
+    let mut near = [0i16; 64];
+    let mut far;
+    let events = if nfds <= near.len() {
+        &mut near[..nfds]
+    } else {
+        fds.far.resize(nfds, fds.near[0]);
+        far = vec![0i16; nfds];
+        &mut far[..]
+    };
+    let bytes = size_of_val(fds.fds());
+    if nfds != 0 && !copy_in(fds.fds().as_mut_ptr().cast(), a[0], bytes) {
+        return Sys::fail(d::EFAULT_);
+    }
+    for (f, saved) in fds.fds().iter_mut().zip(events.iter_mut()) {
+        *saved = f.events;
         f.events = (f.events & 0x3f) | if (f.events & 0xc0) != 0 { libc::POLLIN } else { 0 };
-        fds.push(f);
     }
     let r = fds.poll(a[2] as c_int);
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }
-    for (i, f) in fds.fds().iter().enumerate() {
-        let mut g = read_unaligned(gfds.add(i));
+    for (f, saved) in fds.fds().iter_mut().zip(events) {
+        f.events = *saved;
         let mut ev = f.revents & 0x3f;
-        if (ev & libc::POLLIN) != 0 && (g.events & 0x40) != 0 {
+        if (ev & libc::POLLIN) != 0 && (f.events & 0x40) != 0 {
             ev |= 0x40; // POLLRDNORM
         }
-        g.revents = ev;
-        write_unaligned(gfds.add(i), g);
+        f.revents = ev;
+    }
+    if nfds != 0 && !copy_out(a[0], fds.fds().as_ptr().cast(), bytes) {
+        return Sys::fail(d::EFAULT_);
     }
     Sys::ok(r as u64)
 }
@@ -4444,11 +4509,13 @@ unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
         return Sys::fail(d::EINVAL_);
     }
     let ps = n == B_pselect || n == B_pselect_nocancel;
-    let sets: [*mut u8; 3] = [
-        if a[1] != 0 { a[1] as *mut u8 } else { null_mut() },
-        if a[2] != 0 { a[2] as *mut u8 } else { null_mut() },
-        if a[3] != 0 { a[3] as *mut u8 } else { null_mut() },
-    ];
+    let set_bytes = (nd as usize).div_ceil(32) * 4;
+    let mut sets = [[0u8; 512]; 3];
+    for (set, &addr) in sets.iter_mut().zip(&a[1..4]) {
+        if addr != 0 && set_bytes != 0 && !copy_in(set.as_mut_ptr().cast(), addr, set_bytes) {
+            return Sys::fail(d::EFAULT_);
+        }
+    }
     let mut timeout = -1 as c_int;
     if a[4] != 0 {
         // Darwin's timeval ends with a 32-bit microsecond count and padding.
@@ -4469,7 +4536,7 @@ unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
     for fd in 0..nd {
         let mut ev = 0i16;
         for k in 0..3 {
-            if !sets[k].is_null() && ((*sets[k].add((fd / 8) as usize) >> (fd % 8)) & 1) != 0 {
+            if (sets[k][(fd / 8) as usize] >> (fd % 8)) & 1 != 0 {
                 ev |= K_EV[k];
             }
         }
@@ -4489,11 +4556,8 @@ unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }
-    let set_bytes = (nd as usize + 31) / 32 * 4;
-    for &set in &sets {
-        if !set.is_null() && set_bytes != 0 {
-            core::ptr::write_bytes(set, 0, set_bytes);
-        }
+    for set in &mut sets {
+        set[..set_bytes].fill(0);
     }
     let mut ready = 0u64;
     for f in fds.fds().iter() {
@@ -4503,10 +4567,15 @@ unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
         for k in 0..3 {
             // An error or hangup makes the descriptor readable and writable, as select reports it.
             let hit = if k == 2 { libc::POLLPRI } else { K_EV[k] | libc::POLLERR | libc::POLLHUP };
-            if !sets[k].is_null() && (f.events & K_EV[k]) != 0 && (f.revents & hit) != 0 {
-                *sets[k].add((f.fd / 8) as usize) |= 1u8 << (f.fd % 8);
+            if (f.events & K_EV[k]) != 0 && (f.revents & hit) != 0 {
+                sets[k][(f.fd / 8) as usize] |= 1u8 << (f.fd % 8);
                 ready += 1;
             }
+        }
+    }
+    for (set, &addr) in sets.iter().zip(&a[1..4]) {
+        if addr != 0 && set_bytes != 0 && !copy_out(addr, set.as_ptr().cast(), set_bytes) {
+            return Sys::fail(d::EFAULT_);
         }
     }
     Sys::ok(ready)

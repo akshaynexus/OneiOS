@@ -3931,7 +3931,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 len
             );
             if req & 0x4000_0000 != 0 && a[2] != 0 && len != 0 {
-                unsafe { ptr::write_bytes(gp::<u8>(a[2]), 0, len as usize) };
+                static ZEROS: [u8; 8192] = [0; 8192];
+                if !bsd_sysctl::copy_out(a[2], ZEROS.as_ptr().cast(), len as usize) {
+                    return Sys::fail(d::EFAULT_);
+                }
             }
             Sys::ok(0)
         }
@@ -4279,6 +4282,29 @@ mod tests {
         assert_eq!(call(-1, 0x401), Sys::fail(d::EINVAL_));
         unsafe {
             munmap(gp(page), vm::kPage as usize);
+        }
+    }
+
+    #[test]
+    fn fsctl_fallback_zeroes_only_writable_guest_output() {
+        let page = vm::test_guest_page();
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        for num in [B_fsctl, B_ffsctl] {
+            let mut call = |req, addr| bsd(&mut ctx, num, &[0, req, addr, 0]);
+            let read = 0x4004_5aef;
+            assert_eq!(call(read, 0), Sys::ok(0));
+            assert_eq!(call(read, u64::MAX), Sys::fail(d::EFAULT_));
+            assert_eq!(call(0x8004_5aef, u64::MAX), Sys::ok(0));
+            // SAFETY: the isolated guest page belongs to the test.
+            unsafe {
+                let out = page as *mut u64;
+                out.write(u64::MAX);
+                assert_eq!(call(read, page), Sys::ok(0));
+                assert_eq!(out.read(), 0xffff_ffff_0000_0000);
+                assert_eq!(libc::mprotect(out.cast(), vm::kPage as usize, PROT_NONE), 0);
+                assert_eq!(call(read, page), Sys::fail(d::EFAULT_));
+                assert_eq!(libc::mprotect(out.cast(), vm::kPage as usize, PROT_READ | PROT_WRITE), 0);
+            }
         }
     }
 

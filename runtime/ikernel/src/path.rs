@@ -1488,9 +1488,9 @@ mod tests {
             assert_eq!(syscall(B_getattrlistbulk, &[fd, 0, 0, 0, 0]), Sys::fail(darwin::EPERM_));
         }
         set(c"com.apple.QuickLook.thumbnailcache");
-        let mut out = [0u8; 128];
+        let out = crate::vm::test_guest_page();
         let attrs = in_guest(&[5u32, 0x80000001, 0, 0, 0, 0]);
-        assert_eq!(syscall(B_getattrlistbulk, &[fd, attrs, out.as_mut_ptr() as u64, out.len() as u64, 0]), Sys::ok(1));
+        assert_eq!(syscall(B_getattrlistbulk, &[fd, attrs, out, 128, 0]), Sys::ok(1));
         set(c"shortcuts_sandbox_profile_copy");
         assert!(!crate::bsd::macos::profile_vault_denied(held.as_raw_fd()));
     }
@@ -1585,8 +1585,13 @@ mod tests {
         assert_eq!(host("b", true).1, "/System/Library/Guests/b");
         let mut rec = [0u8; 256];
         let attrs = in_guest(&[5u32, 0x84000001, 0, 0, 0, 0]);
-        let args = [fd, attrs, rec.as_mut_ptr() as u64, rec.len() as u64, 0];
+        let args = [fd, attrs, in_guest(&rec), rec.len() as u64, 0];
+        let bad = crate::vm::test_guest_page();
+        // SAFETY: this mapping belongs to the test.
+        unsafe { assert_eq!(libc::mprotect(bad as *mut _, crate::vm::kPage as usize, libc::PROT_NONE), 0) };
+        assert_eq!(syscall(B_getattrlistbulk, &[fd, attrs, bad, 256, 0]), Sys::fail(darwin::EFAULT_));
         assert_eq!(syscall(B_getattrlistbulk, &args), Sys::ok(2));
+        assert!(crate::trap::copy_in(rec.as_mut_ptr().cast(), args[2], rec.len()));
         let second = u32::from_ne_bytes(rec[..4].try_into().unwrap()) as usize;
         for offset in [0, second] {
             assert_eq!(&rec[offset + 32..offset + 40], &dir.metadata().unwrap().ino().to_ne_bytes());
@@ -2088,7 +2093,7 @@ mod tests {
         assert_eq!(result, Sys::ok(0));
         let dir = std::fs::File::open(base).unwrap();
         let mut rec = [0u32; 12];
-        let out = rec.as_mut_ptr() as u64;
+        let out = in_guest(&rec);
         // iDroid #3351: refused whole, before an entry is read. NAME and RETURNED_ATTRS are required, a volume group
         // and the fork bits are not taken, and ATTR_CMNEXT_* only with FSOPT_ATTR_CMN_EXTENDED.
         for (attrs, options) in [
@@ -2105,6 +2110,7 @@ mod tests {
         let attrs = [5u32, 0x80180001, 0, 0, 0, 0];
         let args = [dir.as_raw_fd() as u64, in_guest(&attrs), out, 48, 0x20];
         assert_eq!(syscall(B_getattrlistbulk, &args), Sys::ok(1));
+        assert!(crate::trap::copy_in(rec.as_mut_ptr().cast(), out, 48));
         assert_eq!(&rec[..6], &[48, 0x80180001, 0, 0, 0, 0]);
         assert_eq!(rec[8], 1);
         assert_ne!(rec[9], 0);
