@@ -255,9 +255,6 @@ impl<'a> SapdBuild<'a> {
             .args([
                 "-G",
                 "Ninja",
-                "-DCMAKE_AR=/usr/bin/llvm-ar",
-                "-DCMAKE_RANLIB=/usr/bin/llvm-ranlib",
-                "-DCMAKE_INSTALL_NAME_TOOL=/usr/bin/llvm-install-name-tool",
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_SHARED_LIBS=OFF",
                 "-DUNICORN_ARCH=x86;aarch64",
@@ -267,6 +264,9 @@ impl<'a> SapdBuild<'a> {
                 "-DCMAKE_SYSTEM_PROCESSOR=arm64",
                 "-DCMAKE_OSX_ARCHITECTURES=arm64",
             ])
+            .arg(format!("-DCMAKE_AR={}", archive_tool(&ios, "ar")?))
+            .arg(format!("-DCMAKE_RANLIB={}", archive_tool(&ios, "ranlib")?))
+            .arg(format!("-DCMAKE_INSTALL_NAME_TOOL={}", archive_tool(&ios, "install_name_tool")?))
             .arg(format!("-DCMAKE_OSX_SYSROOT={}", ios.sdk.display()))
             .arg(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}"))
             .arg(format!("-DCMAKE_C_COMPILER={}", wrappers.join("clang").display()))
@@ -1313,6 +1313,17 @@ where
         let left = left.join().map_err(|_| "parallel sapd compile panicked")?;
         left.and(right)
     })
+}
+
+/// The iOS archive tool `name`: Xcode's on macOS, LLVM's on Linux.
+fn archive_tool(ios: &IosEnv, name: &str) -> Result<String> {
+    if ios.host == "Darwin" {
+        return super::output_text(
+            Command::new("xcrun").args(["--sdk", "iphoneos", "--find", name]),
+            &format!("find {name}"),
+        );
+    }
+    Ok(format!("/usr/bin/llvm-{}", name.replace('_', "-")))
 }
 
 fn require_tool(name: &str) -> Result<PathBuf> {
