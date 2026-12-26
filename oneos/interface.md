@@ -367,6 +367,23 @@ staged runtime changes. The existing OneOS root script installs the runtime's
 switch script and reads the same preflight progress messages. The protocol
 is unchanged. See [first switch](../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
 
+The exact line `ONEIOS_IKERNEL_WITHOUT_IMAGE=1` in the staged `oneios_switch.sh`
+advertises support for starting iOS from the installed iKernel root alone. The
+app must also verify the installation before offering hosted image removal.
+Retain `ikernel-root/`, `disks/`, `config/` and `data/` including `ikernel-scratch/`.
+Preserve any settings still in the image before removing it. A remaining
+`image/`, `image.conf`, `image.ids` or `image.sha256`, including a dangling link,
+keeps the iOS switch on the hosted image checks.
+
+With all four absent, both quick and full preflight require the standard,
+root-owned iOS installation, its APFS disk, matching runtime tools and GPU host.
+The switch requires `phone ikernel update-v54 --local STAGE --check` to confirm
+`24B156` or `24C69`, then checks the loader with
+`phone ikernel prepare-v54 --local STAGE --check`. It reports `format ikernel-ios`
+with the installed version. A real switch may refresh storage or guest files
+before repeating preflight. First installation still requires a complete image.
+Host-tested with both builds. Phone takeover and return remain unverified.
+
 - **Automatic takeover mode:** `engine=ikernel` automatically drives the panel via DRM takeover at its native mode
   (`display=drm` is forced unless given; `display=shm` is refused), without SurfaceFlinger or the hosted display helper.
   The switch's session ABI (`--session-abi 1`, `--runtime`, `--image`, `--data`, `--session`, mount namespace, cgroup,
@@ -831,7 +848,7 @@ the phone": why there and not in the APK). The fork runs it for one flow at a ti
 ### Native iOS 27.3 update
 
 OneOS reads the installed iKernel build separately from the hosted image.
-The hosted manifest stays on 24B156 after a native upgrade. For a stopped,
+If retained, the hosted manifest stays on 24B156 after a native upgrade. For a stopped,
 standard V54 installation, `status` runs the verified runtime tool's
 `phone ikernel update-v54 --local STAGE --check`. The optional
 `@@RESULT native` record carries one of these values.

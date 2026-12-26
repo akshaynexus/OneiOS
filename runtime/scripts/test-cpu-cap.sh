@@ -1120,8 +1120,8 @@ echo 'takeover preflight test: pass (bad xnuhost.conf keys surface exact config 
 # (a) When engine=ikernel and ikernel-root points to an existing macOS root (SystemVersion.plist with <string>macOS</string>),
 #     stage_checks and --check succeed without hosted image/ or image.conf while still requiring bin/ikernel,
 #     bin/ikernel-gpuhost, and `ikernel --root ... --check-root`.
-# (b) Standard iOS S24 Ultra preflight still requires image/ and image.conf when no macOS root is configured.
-new_macos_stage_fixture() {
+# (b) An unprepared iOS stage still requires the hosted image.
+new_ikernel_stage_fixture() {
     new_fixture 350 300
     mkdir -p "$stage/runtime/bin" "$stage/config" "$stage/ikernel-macos-root/System/Library/CoreServices"
     cp "$SWITCH" "$stage/oneios_switch.sh"
@@ -1164,7 +1164,7 @@ S24_INFO
     chmod 700 "$FIXTURE/bin/xnuhost"
 }
 
-new_macos_stage_fixture
+new_ikernel_stage_fixture
 printf 'engine=ikernel\nikernel-root=/data/ikernel-macos-root\n' > "$stage/config/xnuhost.conf"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1) ||
     fail 'standalone macOS ikernel-root preflight failed without hosted image/'
@@ -1188,14 +1188,118 @@ if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhos
 fi
 contains 'lacks bin/ikernel-gpuhost'
 
-# Standard iOS S24 Ultra preflight (without macOS root) still requires hosted image/ and image.conf.
+# No installed iOS root and no image to prepare one from.
 printf 'engine=ikernel\n' > "$stage/config/xnuhost.conf"
 if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
     fail 'iOS S24 Ultra preflight unexpectedly passed without hosted image/'
 fi
 contains 'PREFLIGHT REFUSED: no iOS image set is staged'
 cleanup
-echo 'macOS ikernel preflight test: pass (standalone macOS root skips hosted image/, validates gpuhost + --check-root; iOS preflight unchanged)'
+echo 'macOS ikernel preflight test: pass (standalone macOS root validates gpuhost + --check-root; missing iOS root refused)'
+
+# After hosted cleanup, both installed builds still use the real runtime list
+# and both read-only V54 checks. No fake phone may run a mutating preparation.
+new_ikernel_stage_fixture
+grep -Fxq 'ONEIOS_IKERNEL_WITHOUT_IMAGE=1' "$stage/oneios_switch.sh" || fail 'missing iKernel capability marker'
+mkdir -p "$stage/ikernel-root/private/var" "$stage/disks" "$stage/data/ikernel-scratch"
+touch "$stage/ikernel-root/.system-volume" "$stage/ikernel-root/private/var/.data-volume"
+printf '%032dNXSB' 0 > "$stage/disks/disk0s1"
+echo keep > "$stage/data/ikernel-scratch/saved"
+echo personal > "$stage/ikernel-root/private/var/saved"
+chmod -R go-w "$stage"
+cat > "$stage/runtime/bin/oneios-tool" <<'CHECK_V54'
+#!/bin/sh
+[ "$*" = "phone ikernel $3 --local $ONEIOS_TEST_ROOT/data/local/tmp/oneios --check" ] || exit 3
+echo 'WARNING: linker: diagnostic from linker64' >&2
+case "$3" in
+    update-v54|prepare-v54) cat "$ONEIOS_TEST_ROOT/$3" && [ ! -e "$ONEIOS_TEST_ROOT/$3-fail" ] ;;
+    *) exit 3 ;;
+esac
+CHECK_V54
+chmod 700 "$stage/runtime/bin/oneios-tool"
+(cd "$stage/runtime" && sha256sum bin/*) > "$stage/runtime.sha256"
+(cd "$stage/runtime" && stat -c '%d:%i:%s:%Y %n' bin/*) > "$stage/runtime.ids"
+chmod 600 "$stage/runtime.ids"
+ios_stage() {
+    ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" "$@" 2>&1
+}
+ios_refuses() {
+    if OUTPUT=$(ios_stage --check); then fail "iOS stage passed despite $1"; fi
+    contains 'PREFLIGHT REFUSED:'
+    contains "$1"
+}
+echo 'iKernel root ready' > "$FIXTURE/prepare-v54"
+echo 'iKernel: installed 24B156' > "$FIXTURE/update-v54"
+OUTPUT=$(ios_stage --check) || fail "$OUTPUT"
+contains 'image 27.2.1 24B156 format ikernel-ios'
+echo 'iKernel: installed 24C69' > "$FIXTURE/update-v54"
+OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_CHECK_QUICK=1 ios_stage --check) || fail "$OUTPUT"
+contains 'image 27.3 24C69 format ikernel-ios'
+OUTPUT=$(ios_stage) || fail "$OUTPUT"
+contains 'image 27.3 24C69 format ikernel-ios'
+ONEIOS_ENGINE=xnu ios_refuses 'no iOS image set is staged'
+ONEIOS_GUEST_OS=macos ios_refuses 'use the installed iOS root'
+printf 'ikernel-root=/data/custom\n' > "$stage/config/xnuhost.conf"
+chmod 600 "$stage/config/xnuhost.conf"
+ios_refuses 'default iKernel root'
+printf 'ikernel-os=macos\n' > "$stage/config/xnuhost.conf"
+ios_refuses 'select iOS or prepare the macOS root'
+printf 'engine=ikernel\nikernel-root=/data/ikernel-root\n' > "$stage/config/xnuhost.conf"
+for status in 'V54 guest update' 'refresh iOS storage'; do
+    echo "iKernel root needs preparation before takeover ($status)" > "$FIXTURE/prepare-v54"
+    OUTPUT=$(ios_stage --check) || fail "$OUTPUT"
+    contains "before takeover ($status)"
+    ONEIOS_NATIVE_PREPARED=1 ios_refuses 'still missing after preparation'
+done
+echo 'iKernel root needs preparation before takeover (local image)' > "$FIXTURE/prepare-v54"
+ios_refuses 'requires an existing, verified iOS root'
+echo 'incomplete root: dyld cache missing' > "$FIXTURE/prepare-v54"
+touch "$FIXTURE/prepare-v54-fail"
+ios_refuses 'dyld cache missing'
+rm "$FIXTURE/prepare-v54-fail"
+echo 'iKernel root ready' > "$FIXTURE/prepare-v54"
+echo 'iKernel: installed 24A446' > "$FIXTURE/update-v54"
+ios_refuses 'did not confirm'
+printf 'iKernel: installed 24C69\niKernel: installed 24B156\n' > "$FIXTURE/update-v54"
+ios_refuses 'did not confirm'
+echo 'iKernel: installed 24C69' > "$FIXTURE/update-v54"
+touch "$FIXTURE/update-v54-fail"
+ios_refuses 'PREFLIGHT REFUSED: iKernel: installed 24C69'
+rm "$FIXTURE/update-v54-fail"
+chmod g+w "$stage/ikernel-root"
+ios_refuses 'root-owned ikernel-root'
+chmod g-w "$stage/ikernel-root"
+mv "$stage/disks/disk0s1" "$stage/disks/saved"
+ln -s saved "$stage/disks/disk0s1"
+ios_refuses 'unsafe iKernel file: disks/disk0s1'
+rm "$stage/disks/disk0s1"
+touch "$stage/disks/disk0s1"
+ios_refuses 'invalid iKernel APFS disk'
+mv "$stage/disks/saved" "$stage/disks/disk0s1"
+chmod -x "$stage/runtime/bin/ikernel-gpuhost"
+ios_refuses 'needs staged runtime bin/ikernel-gpuhost'
+chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
+for remnant in image image.conf image.ids image.sha256; do
+    ln -s missing "$stage/$remnant"
+    ios_refuses 'no iOS image set is staged'
+    rm "$stage/$remnant"
+done
+mkdir "$stage/image"
+printf 'format=1\nversion=16.5\nbuild=20F66\n' > "$stage/image.conf"
+echo test > "$stage/image/kernel.kc"
+(cd "$stage/image" && sha256sum kernel.kc) > "$stage/image.sha256"
+(cd "$stage/image" && stat -c '%d:%i:%s:%Y %n' kernel.kc) > "$stage/image.ids"
+chmod -R go-w "$stage/image" "$stage"/image.*
+rm "$stage/config/xnuhost.conf"
+touch "$FIXTURE/prepare-v54-fail"
+OUTPUT=$(ios_stage --check) || fail "$OUTPUT"
+contains 'image 16.5 20F66 format 1'
+echo changed > "$stage/image/kernel.kc"
+ONEIOS_ENGINE=ikernel ios_refuses 'changed since it was staged'
+equals_file "$stage/ikernel-root/private/var/saved" personal
+equals_file "$stage/data/ikernel-scratch/saved" keep
+cleanup
+echo 'native iOS stage test: pass (24B156/24C69 without image, refreshes, unsafe and partial stages, iOS 16.5)'
 
 # 27. iKernel boot CPU pace caps policies to 62% during the initial boot window, then lifts back to 100%,
 #     and battery safeguard (60% at 55 C + return) still overrides it immediately.

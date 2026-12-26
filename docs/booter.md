@@ -2905,6 +2905,23 @@ image and session state. A matching existing V54 installation gets its bundled g
 update through the same path before takeover. The normal return path and hosted
 switches are unchanged.
 
+An installed iPhone18,2 root can start without a hosted image. This requires
+`engine=ikernel`, the default `/data/ikernel-root`, and **all four** hosted entries
+absent from the stage (`image/`, `image.conf`, `image.ids`, `image.sha256`). A
+partial set still goes through hosted verification. The switch checks ownership,
+the APFS signature on `disks/disk0s1` and both volume markers. It takes the iOS
+version from the installed build confirmed by `update-v54 --check` (27.2.1 for
+`24B156`, 27.3 for `24C69`). The loader check in `prepare-v54 --check` must also
+pass. Only a guest update or storage refresh may run before a fresh preflight.
+
+The session still passes `--image /data/image` to xnuhost. The mount step skips
+the absent directory. In iKernel mode xnuhost uses the parent path to find
+`/data/config/xnuhost.conf` and the installed root. Scratch stays under
+`/data/data/ikernel-scratch`. The switch creates no replacement image and
+does not erase the root, disks or scratch. Restore a complete image for hosted
+XNU or a new installation. Host fixtures covered both builds and config lookup.
+No phone boot was run for this change.
+
 The native iPhone runtime serves positional file I/O for the MediaToolbox disk cache.
 Each participating process starts one file worker on first use. It parks when there
 is no work. Overlapping Mach receive watches keep distinct registrations, so deleting

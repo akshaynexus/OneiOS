@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # iKernel takeover tries a temporary speaker volume handoff. ONEIOS_AUDIO_HOST_VOLUME=keep disables it.
 # The OneiOS session: One UI's framework stops and xnuhost (XNU as a process,
-# from the OneiOS runtime package) starts with the staged iOS image set.
+# from the OneiOS runtime package) starts with the staged image or a verified native root.
 # docs/oneios.md; the contract with xnuhost is OneiOS's oneos/interface.md
 # (session ABI 1). Modelled on oneos_switch.sh: every refusal comes before the
 # first change, One UI's zygote is stopped and kept stopped, and the way back
@@ -11,6 +11,7 @@
 #   oneios_switch.sh --check    the preflight only; changes nothing
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
 # --check only validates an installed root or the inputs for that preparation.
+# An installed 24B156 or 24C69 iKernel root can run after hosted image removal.
 # Automatic phone profiles require iKernel, DRM takeover and hardware Metal.
 # ONEIOS_GPU_UNSUPPORTED identifies a known device or a confirmed Metal requirement failure before takeover.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
@@ -82,6 +83,8 @@ SESSION="$STAGE/session"
 CTL="$STAGE/control"
 SELF="$STAGE/oneios_switch.sh"
 ABI=1
+# Capability checked by the app before offering to remove the hosted image.
+ONEIOS_IKERNEL_WITHOUT_IMAGE=1
 APP="${ONEIOS_APP:-0}"
 [ "$APP" = 1 ] || APP=0
 MODE="${1:-session}"
@@ -521,6 +524,11 @@ stage_checks() {
     elif [ -n "${ONEIOS_TEST_XNUHOST:-}" ]; then
         read_host_info "$ONEIOS_TEST_XNUHOST"
     fi
+    # The default engine must see the 20F66 exception on its first selection.
+    # This hint never replaces the full hosted stage checks below.
+    IC="$STAGE/image.conf"
+    I_BUILD=
+    if [ -f "$IC" ] && root_only "$IC"; then I_BUILD=$(conf "$IC" build); fi
     engine_select
     if [ "$ENGINE" = gunyah ]; then
         # Gunyah boots a separate guest disk with its own local preparation.
@@ -535,10 +543,13 @@ stage_checks() {
         I_FORMAT=ikernel-macos I_VERSION=macOS I_BUILD=ikernel
         return 0
     fi
+    if [ "$ENGINE" = ikernel ] && [ -d "$STAGE/ikernel-root" ] && hosted_image_absent; then
+        native_ios_stage
+        return 0
+    fi
 
     # The image set: its format must be one this runtime boots.
     checking "Checking staged iOS image…"
-    IC="$STAGE/image.conf"
     [ -f "$IC" ] && [ -d "$STAGE/image" ] && [ ! -L "$STAGE/image" ] ||
         refuse "no iOS image set is staged: import the one you built with OneiOS's scripts in the OneOS app"
     root_only "$IC" && root_only "$STAGE/image" || refuse "the staged image set is not root's"
@@ -925,9 +936,72 @@ native_root_failure() { # <exit status> <step>
         END { print substr(reason, 1, 400) }')
     refuse "${native_reason:-iKernel $2 failed (oneios-tool exit $1). Check the staged runtime.}"
 }
-# An image set that passes the hosted checks is not an extracted iKernel
-# filesystem. Check the same guest links/cache the loader will use. Keep the
-# app's status and switch --check paths read-only, including on first install.
+# A partial import, a stale record or a dangling link still needs the hosted checks.
+hosted_image_absent() {
+    for _entry in image image.conf image.ids image.sha256; do
+        [ ! -e "$STAGE/$_entry" ] && [ ! -L "$STAGE/$_entry" ] || return 1
+    done
+}
+
+# Both V54 checks must give one unambiguous status even if the Android linker
+# also warns on stderr. Never invoke update-v54 without --check here.
+native_v54_status() { # <command> <step>
+    native_tool="$STAGE/runtime/bin/oneios-tool"
+    [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
+        refuse "iKernel needs the matching runtime's bin/oneios-tool"
+    native_result=$("$native_tool" phone ikernel "$1" --local "$STAGE" --check </dev/null 2>&1) ||
+        native_root_failure "$?" "$2"
+    native_result=$(printf '%s\n' "$native_result" | awk '
+        !/^WARNING: linker: / { count++; result = $0 }
+        END { if (count == 1) print result }')
+}
+
+# Only the standard iPhone installation can stand alone. update-v54 checks
+# the stopped session, exchange journal, root, DeviceTree, build and volume
+# markers. Check the sibling disk here too, as for V54 slot selection.
+native_ios_stage() {
+    checking "Checking installed iKernel iOS without a hosted image…"
+    for _dir in runtime/bin ikernel-root disks; do
+        [ -d "$STAGE/$_dir" ] && root_only "$STAGE/$_dir" ||
+            refuse "iKernel needs a root-owned $_dir directory without links or write access by others"
+    done
+    for _dir in config data data/ikernel-scratch; do
+        [ -e "$STAGE/$_dir" ] || [ -L "$STAGE/$_dir" ] || continue
+        [ -d "$STAGE/$_dir" ] && root_only "$STAGE/$_dir" || refuse "unsafe iKernel directory: $_dir"
+    done
+    _conf="$STAGE/config/xnuhost.conf"
+    if [ -e "$_conf" ] || [ -L "$_conf" ]; then
+        [ -f "$_conf" ] && root_only "$_conf" || refuse "unsafe iKernel config/xnuhost.conf"
+    fi
+    [ -z "${ONEIOS_CONFIG:-}" ] && [ "${ONEIOS_GUEST_OS:-ios}" = ios ] ||
+        refuse "without a hosted image, use the installed iOS root and the staged config"
+    case "$(takeover_conf ikernel-os)" in
+        ''|auto|ios) ;;
+        *) refuse "without a hosted image, select iOS or prepare the macOS root" ;;
+    esac
+    case "$(takeover_conf ikernel-root)" in
+        ''|/data/ikernel-root|/data/ikernel-root/) ;;
+        *) refuse "without a hosted image, iOS requires the default iKernel root" ;;
+    esac
+    for _bin in ikernel ikernel-gpuhost; do
+        _exe="$STAGE/runtime/bin/$_bin"
+        [ -f "$_exe" ] && [ -x "$_exe" ] && root_only "$_exe" ||
+            refuse "the installed iKernel root needs staged runtime bin/$_bin"
+    done
+    for _file in ikernel-root/.system-volume ikernel-root/private/var/.data-volume disks/disk0s1; do
+        [ -f "$STAGE/$_file" ] && root_only "$STAGE/$_file" || refuse "missing or unsafe iKernel file: $_file"
+    done
+    [ "$(od -An -tx1 -j32 -N4 "$STAGE/disks/disk0s1" 2>/dev/null | tr -d ' \n')" = 4e585342 ] ||
+        refuse "invalid iKernel APFS disk (disks/disk0s1)"
+    native_v54_status update-v54 "installed build check"
+    case "$native_result" in
+        'iKernel: installed 24B156') I_VERSION=27.2.1 I_BUILD=24B156 ;;
+        'iKernel: installed 24C69') I_VERSION=27.3 I_BUILD=24C69 ;;
+        *) refuse "iKernel did not confirm an installed 24B156 or 24C69 root" ;;
+    esac
+    I_FORMAT=ikernel-ios
+}
+
 # Standalone macOS iKernel root detection: when engine=ikernel and ikernel-root in xnuhost.conf points to an existing
 # macOS root (System/Library/CoreServices/SystemVersion.plist containing <string>macOS</string>), preflight validates
 # the staged runtime (including bin/ikernel and bin/ikernel-gpuhost) and `ikernel --root ... --check-root` without
@@ -960,8 +1034,12 @@ macos_ikernel_root_detect() {
     return 0
 }
 native_root_check() {
+    if [ "${I_FORMAT:-}" = ikernel-ios ]; then
+        [ "$ENGINE" = ikernel ] && hosted_image_absent ||
+            refuse "the engine or hosted image changed during iKernel preflight"
+    fi
     [ "$ENGINE" = ikernel ] || return 0
-    if macos_ikernel_root_detect; then
+    if [ "${I_FORMAT:-}" != ikernel-ios ] && macos_ikernel_root_detect; then
         checking "Checking the iKernel macOS guest filesystem…"
         _ik="$STAGE/runtime/bin/ikernel"
         _gh="$STAGE/runtime/bin/ikernel-gpuhost"
@@ -980,19 +1058,18 @@ native_root_check() {
         return 0
     fi
     checking "Checking the iKernel guest filesystem…"
-    native_tool="$STAGE/runtime/bin/oneios-tool"
-    [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
-        refuse "iKernel needs the matching runtime's bin/oneios-tool"
-    native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" --check </dev/null 2>&1) ||
-        native_root_failure "$?" "root check"
-    # Android's dynamic linker may warn on stderr even on success. Still
-    # require exactly one status line before allowing preparation or takeover.
-    native_result=$(printf '%s\n' "$native_result" | awk '
-        !/^WARNING: linker: / { count++; result = $0 }
-        END { if (count == 1) print result }')
+    native_v54_status prepare-v54 "root check"
     case "$native_result" in
         'iKernel root ready') ;;
         'iKernel root needs preparation '*)
+            if [ "${I_FORMAT:-}" = ikernel-ios ]; then
+                # Only refreshes reached after the installed root's loader check.
+                case "$native_result" in
+                    'iKernel root needs preparation before takeover (V54 guest update)'|\
+                    'iKernel root needs preparation before takeover (refresh iOS storage)') ;;
+                    *) refuse "without a hosted image, iKernel requires an existing, verified iOS root" ;;
+                esac
+            fi
             [ "${ONEIOS_NATIVE_PREPARED:-0}" != 1 ] || refuse "iKernel root is still missing after preparation"
             checking "$native_result"
             [ "$MODE" = session ] || return 0
@@ -2908,7 +2985,10 @@ if [ -n "$T" ]; then
     stage_checks
     [ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
     engine_pick
-    [ "$MODE" != --check ] || native_root_check
+    if [ "$MODE" = --check ] || [ "$I_FORMAT" = ikernel-ios ]; then
+        MODE=--check
+        native_root_check
+    fi
     echo "TEST ROOT: stage checks passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image $I_VERSION $I_BUILD format $I_FORMAT); nothing was started"
     exit 0
 fi

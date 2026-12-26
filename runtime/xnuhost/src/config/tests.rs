@@ -4389,6 +4389,42 @@ fn s26_cellular_is_explicit_and_master_off_wins() {
 }
 
 #[test]
+fn ikernel_switch_keeps_stage_paths_after_hosted_image_removal() {
+    let stage = testdir("ikernel-without-image");
+    let image = stage.join("image");
+    let data = stage.join("data");
+    fs::create_dir_all(stage.join("config")).unwrap();
+    fs::create_dir_all(stage.join("ikernel-root")).unwrap();
+    fs::create_dir_all(data.join("ikernel-scratch")).unwrap();
+    write(stage.join("config/xnuhost.conf"), "ikernel-ppi=460\n");
+    // --inner still supplies the ABI 1 image path even when the directory is absent.
+    let c = run(&[
+        "--mode",
+        "ikernel",
+        "--session-abi",
+        "1",
+        "--runtime",
+        "/rt",
+        "--image",
+        image.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--set",
+        "session-mode=takeover",
+        "--set",
+        "display=drm",
+        "--set",
+        "host-device=none",
+    ])
+    .unwrap();
+    assert_eq!(c.ikernel.root, stage.join("ikernel-root").to_str().unwrap());
+    assert_eq!(c.ikernel.scratch, data.join("ikernel-scratch").to_str().unwrap());
+    assert_eq!(c.ikernel.ppi, 460);
+    assert!(c.kernel.is_empty() && c.disks.is_empty() && !image.exists());
+    assert!(run(&["--image", image.to_str().unwrap(), "--set", "host-device=none"]).is_err());
+}
+
+#[test]
 fn standalone_ikernel_allows_omitting_image_when_root_is_set() {
     let dir = testdir("standalone-ikernel");
     let root = dir.join("ikernel-root");
