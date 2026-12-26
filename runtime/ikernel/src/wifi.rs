@@ -1678,6 +1678,11 @@ pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> S
             Err(e) => Sys::fail(e),
         };
     }
+    // Check the whole advertised span before reading a field, truncating a
+    // copy or advancing a scan reader. The copies still check page access.
+    if rq.req_data != 0 && rq.req_len != 0 && !crate::vm::range_in_guest(rq.req_data, u64::from(rq.req_len)) {
+        return Sys::fail(d::EFAULT_);
+    }
     if set_req {
         let has_payload = rq.req_data != 0 || rq.req_len != 0;
         let mut data = Vec::new();
@@ -1693,6 +1698,12 @@ pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> S
                 return Sys::fail(d::EFAULT_);
             }
             data = u32s(&[1, 1, state0]);
+        } else if rq.req_len != 0
+            && matches!(rq.req_type, IOC_SCAN_REQ | IOC_SCAN_REQ_MULTIPLE | IOC_ASSOCIATE)
+            && rq.req_data == 0
+        {
+            // A missing input must not turn a directed probe into a wildcard scan.
+            return Sys::fail(d::EFAULT_);
         } else if rq.req_data != 0 && rq.req_len != 0 {
             data = vec![0u8; (rq.req_len as usize).min(16 * 1024)];
             if !copy_in(data.as_mut_ptr().cast(), rq.req_data, data.len()) {
@@ -2037,6 +2048,64 @@ mod tests {
 
     fn words(b: &[u8]) -> Vec<u32> {
         b.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect()
+    }
+
+    fn write_request(arg: u64, req_type: i32, req_data: u64, req_len: u32) {
+        let mut rq = Apple80211Req { req_type, req_data, req_len, ..Default::default() };
+        rq.req_if_name[..3].copy_from_slice(b"en0");
+        assert!(copy_out(arg, (&raw const rq).cast(), core::mem::size_of_val(&rq)));
+    }
+
+    #[test]
+    fn guest_faults_reach_apple80211_and_event_callers() {
+        let _guard = CONTROL_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        set_sock_path_for_test(Some("/dev/null/wifi.sock".into()));
+        let arg = crate::vm::test_guest_page();
+        let data = crate::vm::test_guest_page();
+        let protect = |addr: u64, prot| {
+            // SAFETY: each page belongs exclusively to this test.
+            assert_eq!(unsafe { libc::mprotect(addr as *mut _, crate::vm::kPage as usize, prot) }, 0);
+        };
+        let live = || WifiState::decode(&state_bytes()).unwrap();
+        let fault = Sys::fail(d::EFAULT_);
+        protect(data, libc::PROT_NONE);
+        assert_eq!(ioctl(false, data, live), fault);
+        for ty in [IOC_SCAN_REQ, IOC_SCAN_REQ_MULTIPLE, IOC_ASSOCIATE] {
+            for ptr in [data, 0] {
+                write_request(arg, ty, ptr, ASSOC_REQUEST27_LEN);
+                assert_eq!(ioctl(true, arg, live), fault, "set {ty}");
+            }
+        }
+        let (socket, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let fd = socket.as_raw_fd();
+        mark_test_event_socket(fd);
+        assert_eq!(kev_ioctl(fd, SIOCSKEVFILT, data), Some(fault));
+        assert_eq!(kev_ioctl(fd, SIOCGKEVFILT, data), Some(fault));
+        fd_closed(fd);
+
+        for prot in [libc::PROT_NONE, libc::PROT_READ] {
+            protect(data, prot);
+            for ty in [IOC_CARD_CAPABILITIES, IOC_POWER, IOC_CURRENT_NETWORK] {
+                write_request(arg, ty, data, 256);
+                assert_eq!(ioctl(false, arg, live), fault, "get {ty}");
+            }
+        }
+        protect(data, libc::PROT_READ | libc::PROT_WRITE);
+        for ty in [IOC_OP_MODE, IOC_STATE, IOC_SSID] {
+            write_request(arg, ty, data, if ty == IOC_SSID { 32 } else { 0 });
+            protect(arg, libc::PROT_READ);
+            assert_eq!(ioctl(false, arg, live), fault, "write back {ty}");
+            protect(arg, libc::PROT_READ | libc::PROT_WRITE);
+        }
+        // Reject an impossible capacity before consulting the radio or consuming a record.
+        write_request(arg, IOC_SCAN_RESULT, crate::vm::guest_hi() - 64, SCAN_RECORD27 as u32);
+        assert_eq!(ioctl(false, arg, || panic!("invalid scan reached radio")), fault);
+        set_sock_path_for_test(None);
+        // SAFETY: both pages were allocated for this test and are no longer used.
+        unsafe {
+            libc::munmap(data as *mut _, crate::vm::kPage as usize);
+            libc::munmap(arg as *mut _, crate::vm::kPage as usize);
+        }
     }
 
     #[test]

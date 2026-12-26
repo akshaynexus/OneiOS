@@ -431,6 +431,15 @@ CarPlay links, auxiliary mDNS senders, and media-daemon scoping remain
 incompatible with root takeover. Host `bsd_if::tests::` (18/18), `bsd_net::tests::`
 (74/74, 4 netns ignored), and Android ARM64 checks passed; phone not booted.
 
+## Wi-Fi guest buffers and events (`wifi.rs`)
+
+[iDroid `3ff985c3`](https://github.com/tiann/iDroid/commit/3ff985c3) validates
+full Apple80211 guest buffer spans (`vm::range_in_guest`) in
+[wifi.rs](src/wifi.rs) before reading fields, truncating outputs, or advancing
+scan cursors, and rejects null `req_data` with non-zero `req_len` on scan and
+associate ioctls with `EFAULT`. Host `wifi::tests::` and Android ARM64 checks
+passed; phone not booted.
+
 ## AirPlay display encoder (`ftvc`)
 
 [iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c) is adapted to the
