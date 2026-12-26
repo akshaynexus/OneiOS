@@ -15,8 +15,8 @@ use std::time::Duration;
 use crate::aea::{read_metadata, Reader as AeaReader, DEFAULT_DIAL};
 use crate::readat::ReadAt;
 use crate::util::{
-    chmod, copy_file, errno_text, errorf, mkdir_all, num_cpu, path_err, quote, read_file, remove, symlink, write_file,
-    Error, Result, UmaskGuard,
+    chmod, copy_file, errno_text, errorf, mkdir_all, num_cpu, path_err, quote, read_file, symlink, write_file, Error,
+    Result, UmaskGuard,
 };
 
 // APFS constants (Apple File System Reference).
@@ -1454,7 +1454,7 @@ impl Extractor<'_> {
                 }
                 DT_LNK => {
                     let target = r.readlink(ent.id).map_err(|e| errorf!("{child_rel}: {e}"))?;
-                    let _ = remove(&path);
+                    unlink_for_link(&path)?;
                     symlink(&target, &path)?;
                 }
                 DT_REG => {
@@ -1516,17 +1516,23 @@ fn unpack_job(
     Ok(())
 }
 
+// A worker can still be populating an empty directory. Never let a link
+// take its place, even if two APFS names collide on a case-insensitive host.
+fn unlink_for_link(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(path_err("unlink", path)(e)),
+    }
+}
+
 /// Android may deny hard links to an app. A copy needs the complete file too.
 fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
     match fs::hard_link(from, to) {
         Ok(()) => Ok(()),
         Err(err) => {
             // A denied link may not have checked whether the destination exists.
-            if let Err(rem_err) = remove(to) {
-                if !rem_err.is_not_exist() {
-                    return Err(rem_err);
-                }
-            }
+            unlink_for_link(to)?;
             if err.kind() == std::io::ErrorKind::AlreadyExists && fs::hard_link(from, to).is_ok() {
                 return Ok(());
             }
@@ -2160,6 +2166,18 @@ mod tests {
         patch_cache(&dir).unwrap();
         // After patch_cache: still rebased once (not double-rebased), and now code-patched.
         check(MAC_CODE_PATCHES[0].words[0]);
+    }
+
+    #[test]
+    fn apfs_links_do_not_replace_empty_directories() {
+        let root = TempDir::new();
+        let src = root.join("source");
+        let dest = root.join("worker");
+        fs::write(&src, b"data").unwrap();
+        fs::create_dir(&dest).unwrap();
+        assert!(unlink_for_link(&dest).is_err());
+        assert!(link_or_copy(&src, &dest).is_err());
+        assert!(dest.is_dir());
     }
 
     #[test]

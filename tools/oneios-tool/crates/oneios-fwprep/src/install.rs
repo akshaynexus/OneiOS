@@ -673,7 +673,9 @@ pub fn extract_v54_os_cryptex(image: &Path, dest: &Path) -> Result<()> {
     let im = Image::open_plain(&staged_file(image)?)?;
     extract(&im, "", &dest, install_options(&dest, false, IOS_CACHE_DIR), Some(&progress_bytes))
         .map_err(|e| e.wrap("extracting the OS cryptex"))?;
-    patch_cache(&dest.join(IOS_CACHE_DIR)).map_err(|e| e.wrap("preparing the shared cache"))?;
+    let cache = dest.join(IOS_CACHE_DIR);
+    mkdir_in_root(&dest, &cache)?;
+    patch_cache(&cache).map_err(|e| e.wrap("preparing the shared cache"))?;
     Ok(())
 }
 
@@ -710,6 +712,38 @@ pub fn root_build(root: &Path) -> Result<String> {
         .and_then(plist::Value::as_string)
         .map(str::to_owned)
         .ok_or_else(|| errorf!("{}: missing ProductBuildVersion", path.display()))
+}
+
+/// The system volume can supply a link such as private/preboot. Check each
+/// existing component before creating the next one on this stopped root.
+fn mkdir_in_root(root: &Path, dir: &Path) -> Result<()> {
+    use std::path::Component;
+    let rel = dir.strip_prefix(root).map_err(|_| errorf!("{} is outside the root", dir.display()))?;
+    let base = root.canonicalize().map_err(path_err("resolve", root))?;
+    let mut current = base.clone();
+    for part in rel.components() {
+        let Component::Normal(name) = part else {
+            return Err(errorf!("unsafe install directory {}", dir.display()));
+        };
+        current.push(name);
+        match current.symlink_metadata() {
+            Ok(info) if info.is_dir() => (),
+            Ok(info) if info.is_symlink() => {
+                let resolved = current.canonicalize().map_err(path_err("resolve", &current))?;
+                if !resolved.starts_with(&base) || !resolved.is_dir() {
+                    return Err(errorf!("invalid install directory link {}", current.display()));
+                }
+                current = resolved;
+            }
+            Ok(_) => return Err(errorf!("{}: not a directory", current.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o755).create(&current).map_err(path_err("mkdir", &current))?;
+            }
+            Err(e) => return Err(path_err("lstat", &current)(e)),
+        }
+    }
+    Ok(())
 }
 
 /// Open one volume at a time for the standalone installer, which may need an
@@ -757,13 +791,14 @@ fn install_root(
         } else {
             (root.join("private/preboot/Cryptexes/OS"), IOS_CACHE_DIR)
         };
+        mkdir_in_root(root, &cryptex_root)?;
         extract(&im, "", &cryptex_root, install_options(&cryptex_root, false, cryptex_cache), Some(&progress_bytes))
             .map_err(|err| err.wrap("OS cryptex"))?;
         drop(im);
         cache_dir = cryptex_root.join(cryptex_cache);
         if device == MAC_DEVICE {
             let link_dir = root.join("System/Cryptexes");
-            mkdir_all(&link_dir, 0o755)?;
+            mkdir_in_root(root, &link_dir)?;
             let link = link_dir.join("OS");
             if fs::symlink_metadata(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
                 symlink("../Volumes/Preboot/Cryptexes/OS", &link)?;
@@ -781,12 +816,13 @@ fn install_root(
             };
             // No progress of its own: it is in the cryptex step, whose count the OS cryptex
             // has just brought to its end, and a second count from zero would take the bar back.
+            mkdir_in_root(root, &app_cryptex_root)?;
             extract(&im, "", &app_cryptex_root, ExtractOptions::default(), None)
                 .map_err(|err| err.wrap("App cryptex"))?;
             drop(im);
             if device == MAC_DEVICE {
                 let link_dir = root.join("System/Cryptexes");
-                mkdir_all(&link_dir, 0o755)?;
+                mkdir_in_root(root, &link_dir)?;
                 let link = link_dir.join("App");
                 if fs::symlink_metadata(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
                     symlink("../Volumes/Preboot/Cryptexes/App", &link)?;
@@ -796,9 +832,10 @@ fn install_root(
     }
 
     step("cache");
+    mkdir_in_root(root, &cache_dir)?;
     crate::cache::patch_installed_cache(&cache_dir, device, root).map_err(|err| err.wrap("shared cache"))?;
     if device == MAC_DEVICE {
-        alias_macos_cache(&cache_dir)?;
+        alias_macos_cache(root, &cache_dir)?;
     }
 
     step("registry");
@@ -823,10 +860,10 @@ fn install_root(
 /// iKernel checks the iOS shared-cache path before the macOS `System/Library/dyld` path. Expose the
 /// patched Mac cryptex cache at that first path with hard links: Android denies creating symlinks in
 /// the sealed guest tree, and linking the cache files does not copy their multi-gigabyte contents.
-fn alias_macos_cache(cache_dir: &Path) -> Result<()> {
+fn alias_macos_cache(root: &Path, cache_dir: &Path) -> Result<()> {
     let library = cache_dir.parent().ok_or_else(|| errorf!("macOS cache directory has no Library parent"))?;
     let alias = library.join("Caches/com.apple.dyld");
-    fs::create_dir_all(&alias).map_err(path_err("create macOS cache alias", &alias))?;
+    mkdir_in_root(root, &alias)?;
     for entry in fs::read_dir(cache_dir).map_err(path_err("read macOS shared cache", cache_dir))? {
         let entry = entry.map_err(path_err("read macOS shared cache entry", cache_dir))?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
@@ -958,6 +995,24 @@ mod tests {
         assert_eq!(mac.app_cryptex_image, "141-12233-179.dmg");
         assert_eq!(mac.app_cryptex_size, 54_525_952);
         assert!(firmware_for("Unknown1,1").is_none());
+    }
+
+    #[test]
+    fn cryptex_directories_can_follow_only_in_root_links() {
+        let root = crate::util::testutil::TempDir::new();
+        let outside = crate::util::testutil::TempDir::new();
+        let dir = root.join("private/preboot/Cryptexes/OS");
+        fs::create_dir_all(root.join("private")).unwrap();
+        fs::create_dir_all(root.join("System/Volumes/Preboot")).unwrap();
+        let link = root.join("private/preboot");
+        symlink(outside.path(), &link).unwrap();
+        assert!(mkdir_in_root(root.path(), &dir).is_err());
+        assert!(mkdir_in_root(root.path(), &root.join("../other")).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        fs::remove_file(&link).unwrap();
+        symlink("../System/Volumes/Preboot", &link).unwrap();
+        mkdir_in_root(root.path(), &dir).unwrap();
+        assert!(root.join("System/Volumes/Preboot/Cryptexes/OS").is_dir());
     }
 
     #[test]

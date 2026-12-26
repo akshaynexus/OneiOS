@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -541,7 +541,9 @@ impl PatchContext {
         // preparation. It must never inherit another cache's fixed addresses.
         let mut patches: &[CodePatch] = &[];
         let mut uuid = String::new();
-        if let Ok(f) = fs::File::open(dir.join("dyld_shared_cache_arm64e")) {
+        if let Ok(f) =
+            OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(dir.join("dyld_shared_cache_arm64e"))
+        {
             let mut header = [0u8; 0x68];
             if f.read_exact_at(&mut header, 0).is_ok() && header.starts_with(b"dyld_v1") {
                 let id = hex(&header[0x58..]);
@@ -901,33 +903,30 @@ fn write_tsd_index(dir: &Path, uuid: &[u8], addr: u64, mut sites: Vec<u64>) -> R
 // map_file gives fn the file, mapped shared and writable: what fn changes is the file's.
 // Sealed read-only cache files are made temporarily owner-writable and restored once unmapped.
 fn map_file(path: &Path, f: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
-    struct RestoreMode<'a> {
-        path: &'a Path,
-        mode: Option<u32>,
+    struct RestoreMode {
+        file: fs::File,
+        permissions: fs::Permissions,
     }
-    impl Drop for RestoreMode<'_> {
+    impl Drop for RestoreMode {
         fn drop(&mut self) {
-            if let Some(mode) = self.mode {
-                let _ = chmod(self.path, mode);
-            }
+            let _ = self.file.set_permissions(self.permissions.clone());
         }
     }
 
-    let mut restore = RestoreMode { path, mode: None };
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
+    let mut restore = None;
+    let open = |writable| OpenOptions::new().read(true).write(writable).custom_flags(libc::O_NOFOLLOW).open(path);
+    let file = match open(true) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            if let Ok(st) = stat(path) {
-                let perm = st.permissions().mode() & 0o777;
-                if perm & 0o200 == 0 && chmod(path, perm | 0o200).is_ok() {
-                    restore.mode = Some(perm);
-                    OpenOptions::new().read(true).write(true).open(path).map_err(path_err("open", path))?
-                } else {
-                    return Err(path_err("open", path)(err));
-                }
-            } else {
+            let file = open(false).map_err(path_err("open", path))?;
+            let info = file.metadata().map_err(path_err("stat", path))?;
+            let perm = info.permissions().mode() & 0o777;
+            if !info.is_file() || perm & 0o200 != 0 {
                 return Err(path_err("open", path)(err));
             }
+            file.set_permissions(fs::Permissions::from_mode(perm | 0o200)).map_err(path_err("chmod", path))?;
+            restore = Some(RestoreMode { file, permissions: info.permissions() });
+            open(true).map_err(path_err("open", path))?
         }
         Err(err) => return Err(path_err("open", path)(err)),
     };
@@ -1873,6 +1872,18 @@ mod tests {
     use super::*;
     use crate::util::testutil::TempDir;
     use crate::util::write_file;
+
+    #[test]
+    fn writable_cache_mapping_refuses_a_symlink() {
+        let tmp = TempDir::new();
+        let original = tmp.join("original");
+        let link = tmp.join("cache");
+        fs::write(&original, [0; 512]).unwrap();
+        chmod(&original, 0o444).unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        assert!(map_file(&link, |_| panic!("mapped the link target")).is_err());
+        assert_eq!(stat(&original).unwrap().permissions().mode() & 0o777, 0o444);
+    }
 
     #[test]
     fn clone_cache_never_unlinks_the_source_through_an_alias() {
