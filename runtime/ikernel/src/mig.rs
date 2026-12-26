@@ -1138,6 +1138,12 @@ pub fn serve(
         }
         // A garbage collector stopping the world (Boehm GC in Unity's IL2CPP): the thread is the
         // one the message was sent to, named by the port in the sender's space (this process's).
+        MIG_thread_suspend | MIG_thread_resume | MIG_thread_get_state_to_user if kind != Kobj::kThread => {
+            // The destination was resolved under the IPC lock. A later lookup
+            // by name must never turn a non-thread request into a thread call.
+            *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+            return 0;
+        }
         MIG_thread_suspend => {
             *n = r.simple(thread_suspend_port(rq.remote), &[]);
             return 0;
@@ -2409,6 +2415,15 @@ mod tests {
         // (the old call has no such flags to refuse, and the same layout up to the protections)
         data[24..28].copy_from_slice(&2u32.to_ne_bytes());
         assert_eq!(ask(Kobj::kTask, 100, &data), KERN_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn thread_operations_require_a_thread_destination() {
+        for id in [MIG_thread_suspend, MIG_thread_resume, MIG_thread_get_state_to_user, MIG_thread_info] {
+            let reply = wire_reply(id, Kobj::kTask, 0, &[15, 130]);
+            assert_eq!(reply.len(), 9);
+            assert_eq!(reply[8] as i32, KERN_INVALID_ARGUMENT);
+        }
     }
 
     #[test]

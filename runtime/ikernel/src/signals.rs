@@ -372,10 +372,16 @@ fn live_has(th: *mut ThreadHost) -> bool {
     g_live.iter().any(|slot| slot.load(Ordering::Acquire) == th)
 }
 
+/// Caller holds RetiredHold. Resolve only stable keys from live local send rights.
 fn live_find(port: u32) -> *mut ThreadHost {
     let key = ThreadPort::from_name(port).key;
     if key == 0 {
         return null_mut();
+    }
+    let me = tls_th();
+    // SAFETY: the caller's own block is live even when the thread list was full.
+    if !me.is_null() && unsafe { (*me).thread_port_key.load(Ordering::Acquire) } == key {
+        return me;
     }
     for slot in &g_live {
         let th = slot.load(Ordering::Acquire);
@@ -1097,52 +1103,61 @@ pub fn stop_if_suspended(th: *mut ThreadHost, uc: *mut ucontext_t) {
 }
 
 pub fn thread_suspend_port(port: u32) -> c_int {
-    let th = live_find(port);
-    if th.is_null() {
-        logf!("ikernel: thread_suspend: no thread of port %#x", port);
-        return 4; // KERN_INVALID_ARGUMENT
-    }
-    if th == tls_th() {
-        // The current syscall must finish its reply. call_leave parks the
-        // caller before re-entering the guest, until resumed or terminated.
-        // SAFETY: th is this thread's live host block.
-        word(unsafe { &raw mut (*th).suspend_count }).fetch_add(1, Ordering::SeqCst);
-        return 0;
-    }
-    // SAFETY: th is a listed live block.
-    let (count, stopped, call_state, host_tid) = unsafe {
-        (
-            word(&raw mut (*th).suspend_count),
-            word(&raw mut (*th).stopped),
-            word(&raw mut (*th).call_state),
-            (*th).host_tid,
-        )
+    let (th, tid, key) = {
+        let _guard = RetiredHold::new();
+        let th = live_find(port);
+        if th.is_null() {
+            return 4;
+        }
+        // SAFETY: retirement and reuse are excluded until the guard drops.
+        unsafe {
+            let count = word(&raw mut (*th).suspend_count);
+            if count.fetch_add(1, Ordering::SeqCst) > 0 || th == tls_th() {
+                return 0;
+            }
+            (th, (*th).host_tid, (*th).thread_port_key.load(Ordering::Acquire))
+        }
     };
-    if count.fetch_add(1, Ordering::SeqCst) > 0 {
+    // Revalidate after each wait. Never keep a Rust reference into a block
+    // while its owner can exit, unmap it or hand it to another host thread.
+    let gone = move || {
+        !live_has(th) || unsafe { (*th).host_tid != tid || (*th).thread_port_key.load(Ordering::Acquire) != key }
+    };
+    for _ in 0..500 {
+        let addr = {
+            let _guard = RetiredHold::new();
+            if gone() {
+                return 0;
+            }
+            // SAFETY: this is the same live peer under the retirement guard.
+            unsafe {
+                let stopped = &raw mut (*th).stopped;
+                if word(stopped).load(Ordering::SeqCst) != 0
+                    || matches!(
+                        word(&raw mut (*th).call_state).compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst),
+                        Ok(_) | Err(2)
+                    )
+                {
+                    return 0;
+                }
+                if libc::syscall(libc::SYS_tgkill, getpid_(), tid, kSuspendSignal) != 0 && errno() == libc::ESRCH {
+                    return 0;
+                }
+                stopped
+            }
+        };
+        futex_call(addr.cast(), FUTEX_WAIT_PRIVATE, 0, &kStopTick);
+    }
+    let _guard = RetiredHold::new();
+    if gone() {
         return 0;
     }
-    for _tries in 0..500 {
-        if stopped.load(Ordering::SeqCst) != 0 {
-            return 0;
-        }
-        match call_state.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return 0,
-            Err(2) => return 0,
-            Err(_) => {}
-        }
-        // SAFETY: tgkill sends kSuspendSignal to the target guest thread.
-        if unsafe { libc::syscall(libc::SYS_tgkill, getpid_(), host_tid, kSuspendSignal) } != 0
-            && errno() == libc::ESRCH
-        {
-            return 0;
-        }
-        let ts = libc::timespec { tv_sec: 0, tv_nsec: 2 * 1000 * 1000 };
-        futex(stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
-    }
-    logf!("ikernel: thread_suspend: thread %d did not stop in a second", host_tid);
-    count.fetch_sub(1, Ordering::SeqCst);
+    logf!("ikernel: thread_suspend: thread %d did not stop in a second", tid);
+    // SAFETY: the peer still owns the same block.
+    let count = word(unsafe { &raw mut (*th).suspend_count });
+    let _ = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v > 0).then(|| v - 1));
     futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
-    5 // KERN_FAILURE
+    5
 }
 
 const kStopTick: libc::timespec = libc::timespec { tv_sec: 0, tv_nsec: 2 * 1000 * 1000 };
@@ -1335,6 +1350,7 @@ pub fn set_pthread_made(th: *mut ThreadHost) {
 }
 
 pub fn thread_resume_port(port: u32) -> c_int {
+    let _guard = RetiredHold::new();
     let th = live_find(port);
     if th.is_null() {
         return 4;
@@ -1405,6 +1421,7 @@ static GET_STATE_REPORTS: StateReports = StateReports::new();
 /// ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 /// `out` (room for `*count` words); `*count` becomes the words written.
 pub fn thread_get_state_port(port: u32, flavor: u32, out: *mut u32, count: &mut u32) -> c_int {
+    let _guard = RetiredHold::new();
     let th = live_find(port);
     if th.is_null() {
         return 4;
@@ -3323,6 +3340,30 @@ mod tests {
             live_remove(raw);
             port.terminate(port.name);
         }
+    }
+
+    #[test]
+    fn retired_slot_cannot_suspend_or_inspect_its_replacement() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
+        // SAFETY: this test owns the block until it is removed from the live set.
+        let mut th: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+        let raw = &raw mut *th;
+        let stale = ThreadPort::create();
+        let new = ThreadPort::create();
+        th.set_thread_port(stale);
+        live_add(raw);
+        live_remove(raw);
+        th.set_thread_port(new);
+        live_add(raw);
+        assert_eq!(thread_suspend_port(stale.name), 4);
+        assert_eq!(thread_resume_port(stale.name), 4);
+        assert_eq!(thread_get_state_port(stale.name, 15, [0; 130].as_mut_ptr(), &mut 130), 4);
+        assert_eq!(th.suspend_count, 0);
+        live_remove(raw);
+        new.terminate(new.name);
+        stale.terminate(stale.name);
     }
 
     #[test]
