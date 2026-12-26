@@ -1229,7 +1229,7 @@ mod tests {
         };
         assert_eq!(revision(B_getattrlist, name, 0), (0, 0));
         assert_eq!(revision(B_getattrlist, name, 0x20), (1, 0));
-        let source = b"abcdefgh".as_ptr() as u64;
+        let source = in_guest(b"abcdefgh");
         assert_eq!(syscall(B_write, &[fd, source, 8]), Sys::ok(8));
         let duplicate = syscall(B_dup, &[fd]);
         assert_eq!(duplicate.err, 0);

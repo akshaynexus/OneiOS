@@ -2419,6 +2419,26 @@ fn pthread_registration(addr: u64, app: bool) -> Result<(u32, u32), c_int> {
     Ok((u32::from_ne_bytes(data[24..28].try_into().unwrap()), u32::from_ne_bytes(data[32..36].try_into().unwrap())))
 }
 
+/// Snapshot the vector descriptors before inspecting or using any of the buffers.
+fn guest_iovecs(addr: u64, count: c_int) -> Result<Vec<iovec>, c_int> {
+    if !(1..=1024).contains(&count) {
+        return Err(d::EINVAL_);
+    }
+    let mut vectors = vec![iovec { iov_base: ptr::null_mut(), iov_len: 0 }; count as usize];
+    if !bsd_sysctl::copy_in(vectors.as_mut_ptr().cast(), addr, size_of_val(vectors.as_slice()))
+        || vectors.iter().any(|v| v.iov_len != 0 && !vm::range_in_guest(v.iov_base as u64, v.iov_len as u64))
+    {
+        return Err(d::EFAULT_);
+    }
+    // Linux checks even an empty vector's address. Darwin ignores that base entirely.
+    for v in &mut vectors {
+        if v.iov_len == 0 {
+            v.iov_base = ptr::null_mut();
+        }
+    }
+    Ok(vectors)
+}
+
 fn guest_msync(addr: u64, bytes: u64, flags: u64) -> Sys {
     const ASYNC: u64 = 1;
     const KILLPAGES: u64 = 4;
@@ -2477,6 +2497,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         | B_aio_return
         | B_aio_cancel => crate::bsd_aio::call(num, a),
         B_read | B_read_nocancel => unsafe {
+            if a[2] != 0 && !vm::range_in_guest(a[1], a[2]) {
+                return Sys::fail(d::EFAULT_);
+            }
             let fd = a[0] as c_int;
             let mut r = read(fd, gp(a[1]), a[2] as usize);
             if r < 0 && errno() == EFAULT && memobj::prepare_write(a[1], a[2]) {
@@ -2485,6 +2508,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             transfer(fd, false, host(r), 0, 0)
         },
         B_write | B_write_nocancel => unsafe {
+            if a[2] != 0 && !vm::range_in_guest(a[1], a[2]) {
+                return Sys::fail(d::EFAULT_);
+            }
             let fd = a[0] as c_int;
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
@@ -2499,10 +2525,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if let Err(e) = bsd_net::policy_check_connected(fd) {
                 return Sys::fail(e);
             }
-            if log_on(Log::kTrap) && a[2] < 1024 {
+            if log_on(Log::kTrap) && (1..1024).contains(&a[2]) {
                 let mut t = [0u8; 200];
                 let m = (a[2] as usize).min(t.len() - 1);
-                ptr::copy_nonoverlapping(gp::<u8>(a[1]), t.as_mut_ptr(), m);
+                if !bsd_sysctl::copy_in(t.as_mut_ptr().cast(), a[1], m) {
+                    return Sys::fail(d::EFAULT_);
+                }
                 for b in &mut t[..m] {
                     if !(0x20..=0x7e).contains(b) {
                         *b = b'.';
@@ -2517,11 +2545,19 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             if r < 0 && errno() == EBADF && (a[0] == 1 || a[0] == 2) {
                 // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
-                logf!("[pid %d fd %d] %.*s", proc::self_pid(), fd, a[2].min(900) as c_int, gp::<c_char>(a[1]));
+                let mut text = [0u8; 901];
+                let count = a[2].min(900) as usize;
+                if count != 0 && bsd_sysctl::copy_in(text.as_mut_ptr().cast(), a[1], count) {
+                    logf!("[pid %d fd %d] %.*s", proc::self_pid(), fd, count as c_int, text.as_ptr().cast::<c_char>());
+                }
+                return Sys::fail(d::EBADF_);
             }
             transfer(fd, true, written(fd, r), 0, 0)
         },
         B_pread | B_pread_nocancel => unsafe {
+            if a[2] != 0 && !vm::range_in_guest(a[1], a[2]) {
+                return Sys::fail(d::EFAULT_);
+            }
             let fd = a[0] as c_int;
             let mut r = pread(fd, gp(a[1]), a[2] as usize, a[3] as off_t);
             if r < 0 && errno() == EFAULT && memobj::prepare_write(a[1], a[2]) {
@@ -2530,15 +2566,18 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             transfer(fd, false, host(r), 0, 0)
         },
         B_pwrite | B_pwrite_nocancel => unsafe {
+            if a[2] != 0 && !vm::range_in_guest(a[1], a[2]) {
+                return Sys::fail(d::EFAULT_);
+            }
             let fd = a[0] as c_int;
             transfer(fd, true, written(fd, pwrite(fd, gp(a[1]), a[2] as usize, a[3] as off_t)), 0, 0)
         },
-        B_pwritev | B_pwritev_nocancel => unsafe {
-            let fd = a[0] as c_int;
-            transfer(fd, true, written(fd, pwritev(fd, gp::<iovec>(a[1]), a[2] as c_int, a[3] as off_t)), 0, 0)
-        },
+
         // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
         B_guarded_write_np => unsafe {
+            if a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
+                return Sys::fail(d::EFAULT_);
+            }
             let fd = a[0] as c_int;
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
@@ -2546,59 +2585,64 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             transfer(fd, true, written(fd, write(fd, gp(a[2]), a[3] as usize)), 0, 0)
         },
         B_guarded_pwrite_np => unsafe {
+            if a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
+                return Sys::fail(d::EFAULT_);
+            }
             let fd = a[0] as c_int;
             transfer(fd, true, written(fd, pwrite(fd, gp(a[2]), a[3] as usize, a[4] as off_t)), 0, 0)
         },
-        B_guarded_writev_np => unsafe {
+        B_readv | B_readv_nocancel | B_preadv | B_preadv_nocancel => unsafe {
             let fd = a[0] as c_int;
-            if torch::is_inherited_writable(fd) {
-                return Sys::fail(d::EPERM_);
-            }
-            transfer(fd, true, written(fd, writev(fd, gp::<iovec>(a[2]), a[3] as c_int)), 0, 0)
-        },
-        B_readv | B_readv_nocancel => unsafe {
-            let fd = a[0] as c_int;
-            let iov = gp::<iovec>(a[1]);
-            let cnt = a[2] as c_int;
-            let mut r = readv(fd, iov, cnt);
-            if r < 0 && errno() == EFAULT && cnt > 0 && cnt <= 1024 {
+            let vectors = match guest_iovecs(a[1], a[2] as c_int) {
+                Ok(v) => v,
+                Err(e) => return Sys::fail(e),
+            };
+            let recv = || {
+                if matches!(num, B_preadv | B_preadv_nocancel) {
+                    preadv(fd, vectors.as_ptr(), vectors.len() as c_int, a[3] as off_t)
+                } else {
+                    readv(fd, vectors.as_ptr(), vectors.len() as c_int)
+                }
+            };
+            let mut r = recv();
+            if r < 0 && errno() == EFAULT {
                 let mut hit = false;
-                for i in 0..cnt as usize {
-                    let v = ptr::read_unaligned(iov.add(i));
+                for v in &vectors {
                     hit |= memobj::prepare_write(v.iov_base as u64, v.iov_len as u64);
                 }
                 if hit {
-                    r = readv(fd, iov, cnt);
+                    r = recv();
                 }
             }
             transfer(fd, false, host(r), 0, 0)
         },
-        B_writev | B_writev_nocancel => unsafe {
+        B_writev | B_writev_nocancel | B_guarded_writev_np | B_pwritev | B_pwritev_nocancel => unsafe {
             let fd = a[0] as c_int;
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
-            if bsd_net::is_control_fd(fd) {
-                let count = a[2] as c_int;
-                if !(0..=1024).contains(&count) || !vm::range_in_guest(a[1], count as u64 * size_of::<iovec>() as u64) {
-                    return Sys::fail(d::EINVAL_);
-                }
-                let vectors: Vec<_> = (0..count as usize).map(|i| gp::<iovec>(a[1]).add(i).read_unaligned()).collect();
-                if let Some(res) = bsd_net::control_send(fd, &vectors) {
-                    return res;
-                }
+            let offset = if num == B_guarded_writev_np { 2 } else { 1 };
+            let vectors = match guest_iovecs(a[offset], a[offset + 1] as c_int) {
+                Ok(v) => v,
+                Err(e) => return Sys::fail(e),
+            };
+            let cnt = vectors.len() as c_int;
+            if matches!(num, B_pwritev | B_pwritev_nocancel) {
+                return transfer(fd, true, written(fd, pwritev(fd, vectors.as_ptr(), cnt, a[3] as off_t)), 0, 0);
+            }
+            if let Some(res) = bsd_net::control_send(fd, &vectors) {
+                return res;
             }
             if let Err(e) = bsd_net::policy_check_connected(fd) {
                 return Sys::fail(e);
             }
             if log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2) {
-                let v = gp::<iovec>(a[1]);
-                let cnt = (a[2] as c_int).min(8);
-                for k in 0..cnt.max(0) as usize {
-                    let iov = ptr::read_unaligned(v.add(k));
+                for iov in vectors.iter().take(8) {
                     let mut t = [0u8; 600];
                     let m = iov.iov_len.min(t.len() - 1);
-                    ptr::copy_nonoverlapping(iov.iov_base.cast::<u8>(), t.as_mut_ptr(), m);
+                    if m == 0 || !bsd_sysctl::copy_in(t.as_mut_ptr().cast(), iov.iov_base as u64, m) {
+                        continue;
+                    }
                     for b in &mut t[..m] {
                         if !(0x20..=0x7e).contains(b) {
                             *b = b'.';
@@ -2608,9 +2652,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     logf!("  writev fd %d: %s", fd, t.as_ptr().cast::<c_char>());
                 }
             }
-            let mut r = writev(fd, gp::<iovec>(a[1]), a[2] as c_int);
+            let mut r = writev(fd, vectors.as_ptr(), cnt);
             if r < 0 && bsd_net::net_lo_reconnect(fd) {
-                r = writev(fd, gp::<iovec>(a[1]), a[2] as c_int);
+                r = writev(fd, vectors.as_ptr(), cnt);
             }
             transfer(fd, true, written(fd, r), 0, 0)
         },
@@ -3915,6 +3959,36 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn guest_io_snapshots_vectors_and_validates_every_buffer() {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open("/dev/zero").unwrap();
+        let fd = f.as_raw_fd() as u64;
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let addr = vm::test_guest_page();
+        let payload = addr + 128;
+        let set = |base: u64, len: usize| {
+            let pair = [base, len as u64];
+            assert!(bsd_sysctl::copy_out(addr, pair.as_ptr().cast(), 16));
+        };
+        set(payload, 4);
+        let copy = guest_iovecs(addr, 1).unwrap();
+        for op in [B_preadv, B_preadv_nocancel] {
+            assert_eq!(bsd(&mut ctx, op, &[fd, addr, 1, 1]), Sys::ok(4));
+        }
+        set(u64::MAX, 4);
+        assert_eq!(copy[0].iov_base as u64, payload);
+        for op in [B_readv, B_writev, B_preadv, B_pwritev] {
+            assert_eq!(bsd(&mut ctx, op, &[fd, addr, 1, 0]), Sys::fail(d::EFAULT_));
+            assert_eq!(bsd(&mut ctx, op, &[fd, addr, 1025, 0]), Sys::fail(d::EINVAL_));
+        }
+        for op in [B_read, B_write, B_pread, B_pwrite] {
+            assert_eq!(bsd(&mut ctx, op, &[fd, vm::kGuestHi - 1, 2, 0]), Sys::fail(d::EFAULT_));
+        }
+        set(u64::MAX, 0);
+        assert_eq!(bsd(&mut ctx, B_readv, &[fd, addr, 1]), Sys::ok(0));
+    }
 
     #[test]
     fn pthread_registration_returns_packed_hint_and_psynch_policy() {
