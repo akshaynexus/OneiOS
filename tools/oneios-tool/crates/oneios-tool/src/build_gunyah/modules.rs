@@ -132,6 +132,11 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 pub(super) fn hugepage(ctx: &Ctx, builder: ModuleBuilder) -> Result<()> {
     let src = ctx.out.join("src/gh-hugepage-reserve");
     super::fetch(&pin("gh-hugepage-reserve"), &src, &ctx.log("fetch-gh-hugepage-reserve"))?;
+    super::git(&src, &["checkout", "-q", "--", "."])?;
+    for file in patch_files(&ctx.root, &["hugepage"])? {
+        let path = file.to_string_lossy().into_owned();
+        super::git(&src, &["apply", &path])?;
+    }
     let abi = src.join("abi");
     if abi.join("gen_kapi.awk").is_file() && abi.join("kapi_abi.tsv").is_file() {
         let header = fs::File::create(abi.join("kapi_abi.gen.h")).map_err(|e| format!("{}: {e}", abi.display()))?;

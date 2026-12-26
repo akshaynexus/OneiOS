@@ -25,6 +25,12 @@ UniXNU               https://github.com/UniXNU/UniXNU.git                 1446f4
 Droid-VM-UniXNU      https://github.com/Droid-VM/UniXNU.git               62d0b11773ec17561fb409ed6e4c5adfa29ff45b wip/droidvm
 UniXNU-droidvm       https://github.com/Droid-VM/UniXNU-droidvm.git       f9121cdc629d64cbd148980cdeef1f069c7f0068 wip/hackintosh
 xnu-linux-toolchain  https://github.com/Allenwdk/xnu-linux-toolchain.git  909990e4ec2c6cda30c20cdb23219946918c7fd6 main
+NativeHidInput       https://github.com/UniXNU/ShengHidInput.git          24f1f3fbed6feff42e1ca02e2ce386a5c3c36da8 main
+NativeAdreno         https://github.com/Droid-VM/NativeAdreno.git         627836d507ef08037fff2f9b12e9274ba7b2a4f3 wip/hackintosh
+NativeMetal          https://github.com/Droid-VM/NativeMetal.git          b0d6a07a3da3e23486593aff235904177e94a3ff wip/hackintosh
+NativeMobileDisplay  https://github.com/Droid-VM/NativeMobileDisplay.git  ed08bd437b93772d4c41d74633af12446918f18a wip/hackintosh
+AdrenoPM4            https://github.com/UniXNU/AdrenoPM4.git              282606b528b2595bc4274ea7490b62b323f35a5f main
+ArmSmmu4K            https://github.com/UniXNU/ArmSmmu4K.git              83969cd874503e65997ff7639f7dcf3d0a92cd17 main
 '
 # out/toolchain/src/NAME: what xnu-linux-toolchain's bootstrap.sh builds. Its own clones are unpinned heads;
 # linux/setup-toolchain.sh puts these commits there first. cctools-port: the ld64-956.6 branch UniXNU qualifies

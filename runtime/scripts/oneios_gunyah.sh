@@ -33,6 +33,7 @@ VCPUS=8                     # 8 (4E+4P) | 6 | 4
 CPU_AFFINITY=auto
 THERMAL=auto                # auto | cool | max
 PLANES=auto                 # auto (split on a panel 1440 or more pixels wide) | single | split
+SOC=auto                    # auto (from ro.soc.model) | sm8750 (S25 family) | sm8850 (S26 Ultra)
 GUEST_WIDTH=1179
 GUEST_HEIGHT=2556
 ENABLE_AUDIO=1
@@ -62,6 +63,7 @@ usage: oneios_gunyah.sh [options]
   --cpus 4|6|8              vCPUs (default: 8)
   --thermal auto|cool|max   CPU and GPU profile (default: auto)
   --planes auto|single|split
+  --soc auto|sm8750|sm8850  host SoC of the thermal and vCPU tables (default: auto from ro.soc.model)
   --guest-res WxH           guest canvas (default: 1179x2556)
   --no-audio | --no-media | --no-wifi | --camera | --direct
   --return-mode reboot|soft-reboot|fast
@@ -503,6 +505,7 @@ while [ $# -gt 0 ]; do
         --cpus)            VCPUS="$2"; CLI_VCPUS=1; shift 2 ;;
         --thermal)         THERMAL="$2"; shift 2 ;;
         --planes)          PLANES="$2"; shift 2 ;;
+        --soc)             SOC="$2"; shift 2 ;;
         --guest-res)       GUEST_WIDTH="${2%x*}"; GUEST_HEIGHT="${2#*x}"; shift 2 ;;
         --no-audio)        ENABLE_AUDIO=0; shift ;;
         --no-media)        ENABLE_MEDIA=0; shift ;;
@@ -573,19 +576,29 @@ if [ -f "${SESSION_CONF}" ]; then
     fi
 fi
 # A 1440-wide QHD+ panel (the S25 Ultra, the S24 Ultra) needs two SDE planes. The base S25 has 1080x2340.
+# The S26 Ultra (SM-S948*) has the 1440x3120 panel but its guest framebuffer is 1179x2556 (odd width): the SDE
+# two-plane split halves the source width and needs it even, so the single plane scales 1179 -> 1440 instead.
 if [ "${PLANES}" = "auto" ]; then
     PLANES=single
     case "$(getprop ro.product.model 2>/dev/null)" in
         SM-S931*) ;;
         SM-S938*) PLANES=split ;;
+        SM-S948*) ;;
         *)
             PANEL_WIDTH="$(sed -n '1s/^\([0-9]\{1,\}\)x.*/\1/p' /sys/class/drm/card0-DSI-1/modes 2>/dev/null || true)"
             if [ "${PANEL_WIDTH:-0}" -ge 1440 ] 2>/dev/null; then PLANES=split; fi ;;
     esac
 fi
+# The host SoC selects the thermal and vCPU tables (SM8750: the S25 family; SM8850: the S26 Ultra).
+if [ "${SOC}" = "auto" ]; then
+    case "$(getprop ro.soc.model 2>/dev/null)" in
+        SM8850) SOC=sm8850 ;;
+        *) SOC=sm8750 ;;
+    esac
+fi
 # The thermal and vCPU tables are oneios-gunyah's (runtime/gunyah/src/s25.rs), so this script and crosvm's command
 # line read the same numbers.
-PROFILE="$("${GUNYAH_BIN}" profile "${THERMAL}" "${VCPUS}")" || exit 2
+PROFILE="$("${GUNYAH_BIN}" profile "${THERMAL}" "${VCPUS}" "${SOC}")" || exit 2
 eval "${PROFILE}"
 [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="${CPU_AFFINITY_AUTO}"
 
@@ -632,6 +645,27 @@ restore_oneui() {
     RESTORED=1
     set +e
     echo "==> Restoring One UI (KMS mode=${SWITCH_MODE})..."
+    # The failsafe return reboots the phone and a temporary (RAM) root is gone afterwards; keep the session logs
+    # readable over adb so a failed start can be diagnosed without rooting again.
+    dmesg > "${STAGE}/logs/dmesg.log" 2>/dev/null || true
+    {
+        echo "== refill_stat"
+        cat /sys/module/gh_hugepage_reserve/parameters/refill_stat 2>/dev/null
+        echo "== vm_owners"
+        cat /sys/module/gh_hugepage_reserve/parameters/vm_owners 2>/dev/null
+        echo "== served_summary"
+        cat /sys/module/gh_hugepage_reserve/parameters/served_summary 2>/dev/null
+        echo "== reclaim_debug"
+        cat /sys/module/gh_hugepage_reserve/parameters/reclaim_debug 2>/dev/null
+        echo "== lsmod"
+        lsmod 2>/dev/null
+        echo "== meminfo"
+        grep -E "MemTotal|MemFree|MemAvailable|CmaTotal|CmaFree|AnonHugePages|ShmemHugePages" /proc/meminfo 2>/dev/null
+        echo "== buddyinfo"
+        cat /proc/buddyinfo 2>/dev/null
+    } > "${STAGE}/logs/session-state.txt" 2>&1
+    chmod 0644 "${STAGE}/logs/"* 2>/dev/null || true
+    [ -d "${STAGE}/logs" ] && chmod 0755 "${STAGE}/logs" 2>/dev/null || true
     if [ -s "${STAGE}/logs/last-exit-reason.txt" ]; then
         echo "    Exit reason: $(cat "${STAGE}/logs/last-exit-reason.txt" 2>/dev/null)"
     fi
@@ -1026,6 +1060,16 @@ if lsmod | grep -q udmabuf; then
 else
     insmod "${GUNYAH_LIB}/mods/udmabuf-gki-${GKI}.ko"
 fi
+# Module state next to the session log: the udmabuf mode and msm_prime decide whether the display can import
+# guest-pool scanout buffers directly (pool-scanout udmabuf import engaged) or must CPU-copy every frame.
+UDMABUF_MOD="$(lsmod 2>/dev/null | awk '/^udmabuf/{print $1; exit}')"
+echo "    Host modules: $(lsmod 2>/dev/null | awk '/^(gunyah_host_share|gh_unmovable|udmabuf)/{printf "%s ", $1}')"
+if [ -n "${UDMABUF_MOD}" ]; then
+    for _p in mode msm_prime; do
+        echo "    ${UDMABUF_MOD}.${_p}=$(cat "/sys/module/${UDMABUF_MOD}/parameters/${_p}" 2>/dev/null)"
+    done
+fi
+unset UDMABUF_MOD _p
 
 echo "==> Waking the display & acquiring wake_lock BEFORE stopping One UI..."
 echo "crosvm_kms" > /sys/power/wake_lock 2>/dev/null || true
@@ -1075,6 +1119,8 @@ stop_display_services() {
         fi
         n=$((n + 1)); sleep 0.1
     done
+    # crosvm's KMS external takeover refuses to start while the composer runs; stopping it is required on every
+    # SoC. On SM8850 the sentinel lights the CRTC again with the atomic reset/mode/plane path instead of SETCRTC.
     if [ -n "${COMPOSER_SVC}" ]; then
         setprop ctl.stop "${COMPOSER_SVC}" 2>/dev/null || true
         n=0
@@ -1363,6 +1409,10 @@ if [ -d "${HP_PARAM}" ] && [ "${SWITCH_MODE}" = "full" ]; then
         echo "==> Fast restart: reusing existing hugepage pool (avail=${CUR_AVAIL} x 2 MiB = $((CUR_AVAIL * 2)) MiB; skipping 45s harvest)"
         echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
     else
+    # One UI has just been stopped: drop the page cache it left so the harvest can turn those
+    # pageblocks into 2 MiB pool pages instead of compacting around them.
+    sync
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     # Wait/cancel any background boot_acquire first so pool_want update always takes effect
     echo 0 > "${HP_PARAM}/acquire" 2>/dev/null || true
     w=0
@@ -1558,11 +1608,23 @@ echo "${MEM_MIB}" > "${STAGE}/last_mem"
 : > "${STAGE}/logs/crosvm.log"
 : > "${STAGE}/logs/console.log"
 
-echo "==> Launching crosvm (mem=${MEM_MIB} MiB, parcel=${PARCEL_MB} MiB, cpus=${VCPUS}, thermal=${THERMAL}, planes=${PLANES}, touch=${TOUCH_DEV:-none})..."
+# Optional A/B for the video-mode commit queue depth: echo 2, 3 or 4 into ${STAGE}/kms-queue-depth
+# before switching (crosvm defaults to 2 when the file or variable is absent).
+if [ -f "${STAGE}/kms-queue-depth" ]; then
+    KMS_DEPTH="$(tr -dc '0-9' < "${STAGE}/kms-queue-depth" 2>/dev/null || true)"
+    case "${KMS_DEPTH}" in 2|3|4) export ONEOS_KMS_QUEUE_DEPTH="${KMS_DEPTH}" ;; esac
+fi
+# The virtio-gpu worker serves the guest's SUBMIT_3D, RESOURCE_FLUSH copies and the KMS commit
+# queue on one thread. Promote it (and the KGSL fence sync threads it spawns) to SCHED_FIFO:
+# running as root gives CAP_SYS_NICE, and the worker blocks in KGSL/epoll rather than spinning.
+# CROSVM_GPU_RT_PRIO=0/off leaves it on CFS; an explicit value wins.
+export CROSVM_GPU_RT_PRIO="${CROSVM_GPU_RT_PRIO:-50}"
+echo "==> Launching crosvm (mem=${MEM_MIB} MiB, parcel=${PARCEL_MB} MiB, cpus=${VCPUS}, thermal=${THERMAL}, planes=${PLANES}, touch=${TOUCH_DEV:-none}${KMS_DEPTH:+, kms-queue-depth=${KMS_DEPTH}}, gpu-rt-prio=${CROSVM_GPU_RT_PRIO})..."
 # oneios-gunyah launch builds crosvm's command line (runtime/gunyah/src/s25.rs) and then becomes crosvm, so its pid is
-# crosvm's pid.
+# crosvm's pid. ONEOS_KMS_SHOT_DIR lets a root shell capture the scanned-out frame safely from crosvm itself: touch
+# ${STAGE}/kms-shot.req and read ${STAGE}/kms-shot.ppm (no second DRM client while crosvm is master).
 # shellcheck disable=SC2086 # LAUNCH_ARGS is a list of words.
-"${GUNYAH_BIN}" launch \
+ONEOS_KMS_SHOT_DIR="${STAGE}" "${GUNYAH_BIN}" launch \
     --stage "${STAGE}" \
     --crosvm "${CROSVM}" \
     --firmware "${FIRMWARE}" \
@@ -1571,6 +1633,7 @@ echo "==> Launching crosvm (mem=${MEM_MIB} MiB, parcel=${PARCEL_MB} MiB, cpus=${
     --cpu-affinity "${CPU_AFFINITY:-none}" \
     --thermal "${THERMAL}" \
     --planes "${PLANES}" \
+    --soc "${SOC}" \
     --guest-size "${GUEST_WIDTH}x${GUEST_HEIGHT}" \
     --parcel-mb "${PARCEL_MB}" \
     --media-pool-mb "${MEDIA_POOL_MB}" \

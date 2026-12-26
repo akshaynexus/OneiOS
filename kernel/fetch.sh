@@ -31,4 +31,9 @@ while read -r name url commit branch; do
 done <<ROWS
 $(pin_rows "$PINS_SOURCES")
 ROWS
+# Droid-VM-UniXNU's drivers and kits are submodules (separate repositories); `unixnu fetch` fetches XNU's own
+# feeds, not these, and a fresh external/ needs them for the native-VM build (e.g. drivers/VirtioMmioBlock).
+if git -C "$DEST/Droid-VM-UniXNU" rev-parse --git-dir >/dev/null 2>&1; then
+  git -C "$DEST/Droid-VM-UniXNU" submodule update --init --recursive || fail=1
+fi
 exit $fail

@@ -154,6 +154,89 @@ struct Crtc {
     mode: ModeInfo,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct SetClientCap {
+    capability: u64,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct GetProperty {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; 32],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PropEnum {
+    value: u64,
+    name: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ObjGetProperties {
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_props: u32,
+    obj_id: u32,
+    obj_type: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PlaneRes {
+    plane_id_ptr: u64,
+    count_planes: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct GetPlane {
+    plane_id: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    possible_crtcs: u32,
+    gamma_size: u32,
+    count_format_types: u32,
+    format_type_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Atomic {
+    flags: u32,
+    count_objs: u32,
+    objs_ptr: u64,
+    count_props_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    reserved: u64,
+    user_data: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct CreateBlob {
+    data: u64,
+    length: u32,
+    blob_id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DestroyBlob {
+    blob_id: u32,
+}
+
 const fn ioc(dir: u32, nr: u32, size: usize) -> libc::c_ulong {
     ((dir << 30) | ((size as u32) << 16) | ((b'd' as u32) << 8) | nr) as libc::c_ulong
 }
@@ -163,6 +246,7 @@ const fn iowr(nr: u32, size: usize) -> libc::c_ulong {
 const SET_MASTER: libc::c_ulong = ioc(0, 0x1e, 0);
 const DROP_MASTER: libc::c_ulong = ioc(0, 0x1f, 0);
 const GETRESOURCES: libc::c_ulong = iowr(0xa0, mem::size_of::<CardRes>());
+const GETCRTC: libc::c_ulong = iowr(0xa1, mem::size_of::<Crtc>());
 const SETCRTC: libc::c_ulong = iowr(0xa2, mem::size_of::<Crtc>());
 const GETENCODER: libc::c_ulong = iowr(0xa6, mem::size_of::<GetEncoder>());
 const GETCONNECTOR: libc::c_ulong = iowr(0xa7, mem::size_of::<GetConnector>());
@@ -170,6 +254,22 @@ const ADDFB: libc::c_ulong = iowr(0xae, mem::size_of::<FbCmd>());
 const RMFB: libc::c_ulong = iowr(0xaf, mem::size_of::<u32>());
 const CREATE_DUMB: libc::c_ulong = iowr(0xb2, mem::size_of::<CreateDumb>());
 const DESTROY_DUMB: libc::c_ulong = iowr(0xb4, mem::size_of::<u32>());
+const SET_CLIENT_CAP: libc::c_ulong = ioc(1, 0x0d, mem::size_of::<SetClientCap>());
+const GETPROPERTY: libc::c_ulong = iowr(0xaa, mem::size_of::<GetProperty>());
+const GETPLANERESOURCES: libc::c_ulong = iowr(0xb5, mem::size_of::<PlaneRes>());
+const GETPLANE: libc::c_ulong = iowr(0xb6, mem::size_of::<GetPlane>());
+const OBJ_GETPROPERTIES: libc::c_ulong = iowr(0xb9, mem::size_of::<ObjGetProperties>());
+const ATOMIC: libc::c_ulong = iowr(0xbc, mem::size_of::<Atomic>());
+const CREATEPROPBLOB: libc::c_ulong = iowr(0xbd, mem::size_of::<CreateBlob>());
+const DESTROYPROPBLOB: libc::c_ulong = iowr(0xbe, mem::size_of::<DestroyBlob>());
+const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
+const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
+const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
+const ATOMIC_TEST_ONLY: u32 = 0x0100;
+const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
+const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
 
 fn xioctl<T>(fd: RawFd, req: libc::c_ulong, arg: *mut T) -> io::Result<()> {
     loop {
@@ -217,6 +317,315 @@ impl Drop for Card {
         }
         let _ = xioctl(fd, DROP_MASTER, std::ptr::null_mut::<u8>());
     }
+}
+
+#[derive(Clone)]
+struct Prop {
+    id: u32,
+    value: u64,
+    name: String,
+}
+
+struct PlaneInfo {
+    id: u32,
+    crtc: u32,
+    possible: u32,
+    props: Vec<Prop>,
+}
+
+fn prop_name(name: &[u8; 32]) -> String {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    String::from_utf8_lossy(&name[..end]).into_owned()
+}
+
+fn object_props(fd: RawFd, obj_id: u32, obj_type: u32) -> Vec<Prop> {
+    let mut ids = vec![0u32; 64];
+    let mut vals = vec![0u64; 64];
+    let mut o = ObjGetProperties {
+        props_ptr: ids.as_mut_ptr() as u64,
+        prop_values_ptr: vals.as_mut_ptr() as u64,
+        count_props: ids.len() as u32,
+        obj_id,
+        obj_type,
+    };
+    if xioctl(fd, OBJ_GETPROPERTIES, &mut o).is_err() {
+        return Vec::new();
+    }
+    let n = o.count_props as usize;
+    if n > ids.len() && n <= 256 {
+        ids.resize(n, 0);
+        vals.resize(n, 0);
+        o.props_ptr = ids.as_mut_ptr() as u64;
+        o.prop_values_ptr = vals.as_mut_ptr() as u64;
+        o.count_props = n as u32;
+        if xioctl(fd, OBJ_GETPROPERTIES, &mut o).is_err() {
+            return Vec::new();
+        }
+    }
+    let count = (o.count_props as usize).min(ids.len());
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut gp = GetProperty { prop_id: ids[i], ..Default::default() };
+        if xioctl(fd, GETPROPERTY, &mut gp).is_ok() {
+            out.push(Prop { id: ids[i], value: vals[i], name: prop_name(&gp.name) });
+        }
+    }
+    out
+}
+
+fn find_prop(props: &[Prop], want: &str) -> Option<Prop> {
+    props.iter().find(|p| p.name == want).cloned()
+}
+
+fn find_enum(fd: RawFd, prop_id: u32, want: &str) -> Option<u64> {
+    let mut gp = GetProperty { prop_id, ..Default::default() };
+    if xioctl(fd, GETPROPERTY, &mut gp).is_err() || gp.count_enum_blobs == 0 || gp.count_enum_blobs > 64 {
+        return None;
+    }
+    let mut enums = vec![PropEnum::default(); gp.count_enum_blobs as usize];
+    let mut gp2 = GetProperty {
+        prop_id,
+        enum_blob_ptr: enums.as_mut_ptr() as u64,
+        count_enum_blobs: enums.len() as u32,
+        ..Default::default()
+    };
+    if xioctl(fd, GETPROPERTY, &mut gp2).is_err() {
+        return None;
+    }
+    let n = (gp2.count_enum_blobs as usize).min(enums.len());
+    enums[..n].iter().find(|e| prop_name(&e.name) == want).map(|e| e.value)
+}
+
+fn enable_atomic(fd: RawFd) -> io::Result<()> {
+    let mut cap = SetClientCap { capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES, value: 1 };
+    xioctl(fd, SET_CLIENT_CAP, &mut cap)?;
+    let mut cap = SetClientCap { capability: DRM_CLIENT_CAP_ATOMIC, value: 1 };
+    xioctl(fd, SET_CLIENT_CAP, &mut cap)
+}
+
+fn crtc_index(fd: RawFd, crtc_id: u32) -> io::Result<usize> {
+    let mut res = CardRes::default();
+    xioctl(fd, GETRESOURCES, &mut res)?;
+    let n = res.count_crtcs as usize;
+    let mut crtcs = vec![0u32; n.max(1)];
+    res.crtc_id_ptr = crtcs.as_mut_ptr() as u64;
+    res.connector_id_ptr = 0;
+    res.encoder_id_ptr = 0;
+    res.fb_id_ptr = 0;
+    res.count_crtcs = n as u32;
+    res.count_connectors = 0;
+    res.count_encoders = 0;
+    res.count_fbs = 0;
+    xioctl(fd, GETRESOURCES, &mut res)?;
+    let count = (res.count_crtcs as usize).min(crtcs.len());
+    crtcs[..count]
+        .iter()
+        .position(|&c| c == crtc_id)
+        .ok_or_else(|| io::Error::other(format!("CRTC {crtc_id} not in card resources")))
+}
+
+fn discover_planes(fd: RawFd, crtc_idx: usize) -> io::Result<Vec<PlaneInfo>> {
+    let mut ids = vec![0u32; 64];
+    let mut pr = PlaneRes { plane_id_ptr: ids.as_mut_ptr() as u64, count_planes: ids.len() as u32, pad: 0 };
+    xioctl(fd, GETPLANERESOURCES, &mut pr)?;
+    let n = pr.count_planes as usize;
+    if n > ids.len() && n <= 256 {
+        ids.resize(n, 0);
+        pr.plane_id_ptr = ids.as_mut_ptr() as u64;
+        pr.count_planes = n as u32;
+        xioctl(fd, GETPLANERESOURCES, &mut pr)?;
+    }
+    let count = (pr.count_planes as usize).min(ids.len());
+    let bit = 1u32.checked_shl(crtc_idx as u32).unwrap_or(0);
+    let mut out = Vec::new();
+    for &id in &ids[..count] {
+        let mut gp = GetPlane { plane_id: id, ..Default::default() };
+        if xioctl(fd, GETPLANE, &mut gp).is_err() || (gp.possible_crtcs & bit) == 0 {
+            continue;
+        }
+        let props = object_props(fd, id, DRM_MODE_OBJECT_PLANE);
+        out.push(PlaneInfo { id, crtc: gp.crtc_id, possible: gp.possible_crtcs, props });
+    }
+    Ok(out)
+}
+
+fn select_primary_plane(planes: &[PlaneInfo], crtc: u32, crtc_idx: usize) -> io::Result<&PlaneInfo> {
+    let bit = 1u32.checked_shl(crtc_idx as u32).unwrap_or(0);
+    planes
+        .iter()
+        .filter(|p| p.possible & bit != 0 && p.props.iter().any(|x| x.name == "FB_ID"))
+        .max_by_key(|p| {
+            let primary = find_prop(&p.props, "type").map(|x| x.value) == Some(DRM_PLANE_TYPE_PRIMARY);
+            let rank = if p.crtc == crtc && primary {
+                2u8
+            } else if primary {
+                1u8
+            } else {
+                0u8
+            };
+            (rank, (p.possible == bit) as u8, std::cmp::Reverse(p.id))
+        })
+        .ok_or_else(|| io::Error::other(format!("no primary plane for CRTC {crtc}")))
+}
+
+fn atomic_commit(fd: RawFd, objs: &[u32], counts: &[u32], props: &[u32], values: &[u64], flags: u32) -> io::Result<()> {
+    let mut o = objs.to_vec();
+    let mut c = counts.to_vec();
+    let mut p = props.to_vec();
+    let mut v = values.to_vec();
+    let mut req = Atomic {
+        flags,
+        count_objs: o.len() as u32,
+        objs_ptr: o.as_mut_ptr() as u64,
+        count_props_ptr: c.as_mut_ptr() as u64,
+        props_ptr: p.as_mut_ptr() as u64,
+        prop_values_ptr: v.as_mut_ptr() as u64,
+        reserved: 0,
+        user_data: 0,
+    };
+    xioctl(fd, ATOMIC, &mut req)
+}
+
+fn atomic_test_and_commit(
+    fd: RawFd,
+    objs: &[u32],
+    counts: &[u32],
+    props: &[u32],
+    values: &[u64],
+    flags: u32,
+) -> io::Result<()> {
+    atomic_commit(fd, objs, counts, props, values, flags | ATOMIC_TEST_ONLY)?;
+    atomic_commit(fd, objs, counts, props, values, flags)
+}
+
+/// Binds the connector to `crtc`, activates the CRTC and attaches `mode`'s blob (mode only, no planes).
+fn atomic_mode_only(
+    fd: RawFd,
+    connector: u32,
+    crtc: u32,
+    conn_props: &[Prop],
+    crtc_props: &[Prop],
+    mode: &ModeInfo,
+) -> io::Result<()> {
+    let conn_crtc = find_prop(conn_props, "CRTC_ID").ok_or_else(|| io::Error::other("connector has no CRTC_ID"))?;
+    let active = find_prop(crtc_props, "ACTIVE").ok_or_else(|| io::Error::other("CRTC has no ACTIVE"))?;
+    let mode_prop = find_prop(crtc_props, "MODE_ID").ok_or_else(|| io::Error::other("CRTC has no MODE_ID"))?;
+    let frame_trigger =
+        find_prop(conn_props, "frame_trigger_mode").and_then(|p| find_enum(fd, p.id, "default").map(|v| (p.id, v)));
+    let mut blob =
+        CreateBlob { data: mode as *const ModeInfo as u64, length: mem::size_of::<ModeInfo>() as u32, blob_id: 0 };
+    xioctl(fd, CREATEPROPBLOB, &mut blob)?;
+    if blob.blob_id == 0 {
+        return Err(io::Error::other("CREATEPROPBLOB returned no blob id"));
+    }
+    let result = (|| -> io::Result<()> {
+        let mut counts = vec![1u32, 2u32];
+        let mut props = vec![conn_crtc.id];
+        let mut values = vec![crtc as u64];
+        if let Some((id, v)) = frame_trigger {
+            counts[0] = 2;
+            props.push(id);
+            values.push(v);
+        }
+        props.extend_from_slice(&[active.id, mode_prop.id]);
+        values.extend_from_slice(&[1, blob.blob_id as u64]);
+        atomic_test_and_commit(fd, &[connector, crtc], &counts, &props, &values, ATOMIC_ALLOW_MODESET)?;
+        let conn_now = object_props(fd, connector, DRM_MODE_OBJECT_CONNECTOR);
+        if find_prop(&conn_now, "CRTC_ID").map(|p| p.value) != Some(crtc as u64) {
+            return Err(io::Error::other(format!("connector {connector} CRTC_ID readback mismatch")));
+        }
+        let crtc_now = object_props(fd, crtc, DRM_MODE_OBJECT_CRTC);
+        if find_prop(&crtc_now, "ACTIVE").map(|p| p.value) != Some(1)
+            || find_prop(&crtc_now, "MODE_ID").map(|p| p.value) != Some(blob.blob_id as u64)
+        {
+            return Err(io::Error::other(format!("CRTC {crtc} ACTIVE/MODE_ID readback mismatch")));
+        }
+        let mut state = Crtc { crtc_id: crtc, ..Default::default() };
+        xioctl(fd, GETCRTC, &mut state)?;
+        if state.mode_valid == 0 || state.mode.hdisplay != mode.hdisplay || state.mode.vdisplay != mode.vdisplay {
+            return Err(io::Error::other(format!(
+                "CRTC {crtc} mode readback: valid={} {}x{}",
+                state.mode_valid, state.mode.hdisplay, state.mode.vdisplay
+            )));
+        }
+        Ok(())
+    })();
+    let mut destroy = DestroyBlob { blob_id: blob.blob_id };
+    let _ = xioctl(fd, DESTROYPROPBLOB, &mut destroy);
+    result
+}
+
+fn atomic_set_mode(fd: RawFd, connector: u32, crtc: u32, mode: &ModeInfo) -> io::Result<()> {
+    enable_atomic(fd)?;
+    let conn_props = object_props(fd, connector, DRM_MODE_OBJECT_CONNECTOR);
+    let crtc_props = object_props(fd, crtc, DRM_MODE_OBJECT_CRTC);
+    atomic_mode_only(fd, connector, crtc, &conn_props, &crtc_props, mode)
+}
+
+/// The SM8850's msm_drm validates planes against a zero-sized adjusted CRTC mode after Android releases the display,
+/// so legacy SETCRTC fails with E2BIG. This is the complete disable/re-enable cycle the xnuhost display does for
+/// the Galaxy S26 Ultra: reset the CRTC and its planes, activate the mode alone, then attach the primary plane.
+fn atomic_light(fd: RawFd, connector: u32, crtc: u32, crtc_idx: usize, mode: &ModeInfo, fb: u32) -> io::Result<()> {
+    enable_atomic(fd)?;
+    let conn_props = object_props(fd, connector, DRM_MODE_OBJECT_CONNECTOR);
+    let crtc_props = object_props(fd, crtc, DRM_MODE_OBJECT_CRTC);
+    let conn_crtc = find_prop(&conn_props, "CRTC_ID").ok_or_else(|| io::Error::other("connector has no CRTC_ID"))?;
+    let crtc_active = find_prop(&crtc_props, "ACTIVE").ok_or_else(|| io::Error::other("CRTC has no ACTIVE"))?;
+    let crtc_mode = find_prop(&crtc_props, "MODE_ID").ok_or_else(|| io::Error::other("CRTC has no MODE_ID"))?;
+
+    let planes = discover_planes(fd, crtc_idx)?;
+    let mut objs = vec![connector, crtc];
+    let mut counts = vec![1u32, 2u32];
+    let mut props = vec![conn_crtc.id, crtc_active.id, crtc_mode.id];
+    let mut values = vec![0u64, 0, 0];
+    for p in planes.iter().filter(|p| p.crtc == crtc) {
+        let fb_prop =
+            find_prop(&p.props, "FB_ID").ok_or_else(|| io::Error::other(format!("plane {} has no FB_ID", p.id)))?;
+        let crtc_prop =
+            find_prop(&p.props, "CRTC_ID").ok_or_else(|| io::Error::other(format!("plane {} has no CRTC_ID", p.id)))?;
+        objs.push(p.id);
+        counts.push(2);
+        props.extend_from_slice(&[fb_prop.id, crtc_prop.id]);
+        values.extend_from_slice(&[0, 0]);
+    }
+    atomic_test_and_commit(fd, &objs, &counts, &props, &values, ATOMIC_ALLOW_MODESET)?;
+
+    atomic_mode_only(fd, connector, crtc, &conn_props, &crtc_props, mode)?;
+
+    let planes = discover_planes(fd, crtc_idx)?;
+    let primary = select_primary_plane(&planes, crtc, crtc_idx)?;
+    let (w, h) = (u64::from(mode.hdisplay), u64::from(mode.vdisplay));
+    let plane_props = [
+        ("FB_ID", fb as u64),
+        ("CRTC_ID", crtc as u64),
+        ("SRC_X", 0),
+        ("SRC_Y", 0),
+        ("SRC_W", w << 16),
+        ("SRC_H", h << 16),
+        ("CRTC_X", 0),
+        ("CRTC_Y", 0),
+        ("CRTC_W", w),
+        ("CRTC_H", h),
+    ];
+    let mut pids = Vec::with_capacity(plane_props.len());
+    let mut pvals = Vec::with_capacity(plane_props.len());
+    for (name, value) in plane_props {
+        let p = find_prop(&primary.props, name)
+            .ok_or_else(|| io::Error::other(format!("plane {} has no {name}", primary.id)))?;
+        pids.push(p.id);
+        pvals.push(value);
+    }
+    atomic_test_and_commit(fd, &[primary.id], &[pids.len() as u32], &pids, &pvals, 0)?;
+
+    let mut gp = GetPlane { plane_id: primary.id, ..Default::default() };
+    xioctl(fd, GETPLANE, &mut gp)?;
+    if gp.crtc_id != crtc || gp.fb_id != fb {
+        return Err(io::Error::other(format!(
+            "plane {} readback: crtc={} fb={} (want crtc={crtc} fb={fb})",
+            primary.id, gp.crtc_id, gp.fb_id
+        )));
+    }
+    Ok(())
 }
 
 /// The best connected output: (connector, CRTC, preferred mode, another rate of the same size).
@@ -288,11 +697,38 @@ fn pick_output(fd: RawFd) -> io::Result<(u32, u32, ModeInfo, Option<ModeInfo>)> 
         if crtc == 0 || best.as_ref().is_some_and(|b| b.0 >= prio) {
             continue;
         }
-        let mode = modes.iter().find(|m| m.type_ & DRM_MODE_TYPE_PREFERRED != 0).copied().unwrap_or(modes[0]);
+        eprintln!(
+            "[kms-sentinel] connector {conn} modes: {}",
+            modes
+                .iter()
+                .map(|m| format!("{}{}", m.name(), if m.type_ & DRM_MODE_TYPE_PREFERRED != 0 { "*" } else { "" }))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        // crosvm's KMS external takeover accepts only SDE command-mode panels; connectors also list video modes.
+        let has_cmd = modes.iter().any(|m| m.name().contains("cmd"));
+        let matches_kind = |m: &&ModeInfo| !has_cmd || m.name().contains("cmd");
+        let mode = modes
+            .iter()
+            .filter(|m| matches_kind(m))
+            .find(|m| m.type_ & DRM_MODE_TYPE_PREFERRED != 0)
+            .or_else(|| {
+                modes
+                    .iter()
+                    .filter(|m| matches_kind(m))
+                    .max_by_key(|m| (u64::from(m.hdisplay) * u64::from(m.vdisplay), m.vrefresh))
+            })
+            .copied()
+            .unwrap_or(modes[0]);
         // Another refresh rate at the same size (60 Hz first), to bounce a Samsung LTPO panel's rate.
-        let same_size =
-            |m: &&ModeInfo| m.hdisplay == mode.hdisplay && m.vdisplay == mode.vdisplay && m.vrefresh != mode.vrefresh;
-        let alt = modes.iter().filter(same_size).find(|m| m.vrefresh == 60).or_else(|| modes.iter().find(same_size));
+        let same_size = |m: &&ModeInfo| {
+            matches_kind(m) && m.hdisplay == mode.hdisplay && m.vdisplay == mode.vdisplay && m.vrefresh != mode.vrefresh
+        };
+        let alt = modes
+            .iter()
+            .filter(|m| same_size(m))
+            .find(|m| m.vrefresh == 60)
+            .or_else(|| modes.iter().find(|m| same_size(m)));
         best = Some((prio, conn, crtc, mode, alt.copied()));
     }
     best.map(|(_, conn, crtc, mode, alt)| (conn, crtc, mode, alt))
@@ -304,6 +740,19 @@ fn samsung_panel_vrr() -> Option<(i32, i32)> {
     let mut it = text.split_whitespace().map(|w| w.parse::<i32>().ok());
     let hz = it.next()??;
     Some((hz, it.next().flatten().unwrap_or(-1)))
+}
+
+fn set_crtc(fd: RawFd, conn: &mut u32, crtc_id: u32, fb_id: u32, m: ModeInfo) -> io::Result<()> {
+    let mut c = Crtc {
+        set_connectors_ptr: conn as *mut u32 as u64,
+        count_connectors: 1,
+        crtc_id,
+        fb_id,
+        mode_valid: 1,
+        mode: m,
+        ..Default::default()
+    };
+    xioctl(fd, SETCRTC, &mut c)
 }
 
 impl Card {
@@ -343,19 +792,15 @@ impl Card {
             // A new dumb buffer is zero-filled by the kernel: black.
             card.buffers.push(Buffer { handle: dumb.handle, fb_id: fb.fb_id });
         }
-        let mut set = |fb_id: u32, m: ModeInfo| {
-            let mut c = Crtc {
-                set_connectors_ptr: &mut conn as *mut u32 as u64,
-                count_connectors: 1,
-                crtc_id,
-                fb_id,
-                mode_valid: 1,
-                mode: m,
-                ..Default::default()
-            };
-            xioctl(raw, SETCRTC, &mut c)
-        };
-        set(card.buffers[0].fb_id, mode)?;
+        let crtc_idx = crtc_index(raw, crtc_id)?;
+        let mut atomic_path = false;
+        if let Err(legacy) = set_crtc(raw, &mut conn, crtc_id, card.buffers[0].fb_id, mode) {
+            eprintln!("[kms-sentinel] legacy SETCRTC failed ({legacy}); trying the atomic modeset (SM8850)");
+            atomic_light(raw, conn, crtc_id, crtc_idx, &mode, card.buffers[0].fb_id).map_err(|e| {
+                io::Error::other(format!("SETCRTC failed ({legacy}) and the atomic modeset failed ({e})"))
+            })?;
+            atomic_path = true;
+        }
         // A Samsung SM8750 LTPO panel skips its rate switch on the first SETCRTC after off, so it can stay at One
         // UI's last idle rate (often 30 Hz). Bounce through the other rate, then pin LFD so it stays at full rate.
         let mut vrr = samsung_panel_vrr();
@@ -367,10 +812,17 @@ impl Card {
                     alt.name(),
                     mode.name()
                 );
-                let _ = set(card.buffers[1].fb_id, alt);
-                std::thread::sleep(Duration::from_millis(50));
-                let _ = set(card.buffers[0].fb_id, mode);
-                std::thread::sleep(Duration::from_millis(50));
+                if atomic_path {
+                    let _ = atomic_set_mode(raw, conn, crtc_id, &alt);
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = atomic_set_mode(raw, conn, crtc_id, &mode);
+                    std::thread::sleep(Duration::from_millis(50));
+                } else {
+                    let _ = set_crtc(raw, &mut conn, crtc_id, card.buffers[1].fb_id, alt);
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = set_crtc(raw, &mut conn, crtc_id, card.buffers[0].fb_id, mode);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 vrr = samsung_panel_vrr();
             }
         }
@@ -535,6 +987,32 @@ mod tests {
         assert_eq!(GETCONNECTOR, 0xc050_64a7);
         assert_eq!(CREATE_DUMB, 0xc020_64b2);
         assert_eq!(DROP_MASTER, 0x641f);
+        assert_eq!(mem::size_of::<SetClientCap>(), 16);
+        assert_eq!(mem::size_of::<GetProperty>(), 64);
+        assert_eq!(mem::size_of::<PropEnum>(), 40);
+        assert_eq!(mem::size_of::<ObjGetProperties>(), 32);
+        assert_eq!(mem::size_of::<PlaneRes>(), 16);
+        assert_eq!(mem::size_of::<GetPlane>(), 32);
+        assert_eq!(mem::size_of::<Atomic>(), 56);
+        assert_eq!(mem::size_of::<CreateBlob>(), 16);
+        assert_eq!(mem::size_of::<DestroyBlob>(), 4);
+        assert_eq!(SET_CLIENT_CAP, 0x4010_640d);
+        assert_eq!(GETPROPERTY, 0xc040_64aa);
+        assert_eq!(GETPLANERESOURCES, 0xc010_64b5);
+        assert_eq!(GETPLANE, 0xc020_64b6);
+        assert_eq!(OBJ_GETPROPERTIES, 0xc020_64b9);
+        assert_eq!(ATOMIC, 0xc038_64bc);
+        assert_eq!(CREATEPROPBLOB, 0xc010_64bd);
+        assert_eq!(DESTROYPROPBLOB, 0xc004_64be);
+        assert_eq!(GETCRTC, 0xc068_64a1);
+    }
+
+    #[test]
+    fn prop_names_stop_at_the_nul() {
+        let mut name = [0u8; 32];
+        name[..4].copy_from_slice(b"type");
+        assert_eq!(prop_name(&name), "type");
+        assert_eq!(prop_name(&[0u8; 32]), "");
     }
 
     #[test]

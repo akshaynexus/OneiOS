@@ -15,15 +15,17 @@ index e30081d..5a53e58 100644
                      "KMS requires command mode with autorefresh disabled"
                  );
                  active.push(crtc);
-@@ -468,8 +470,10 @@ impl Device {
+@@ -468,8 +470,12 @@ impl Device {
              ..Default::default()
          };
          ioctl(&file, 0xa1, &mut info)?;
 +        let mode_name = text(&info.mode.name);
 +        base::info!("kms: CRTC {} valid={} mode='{}'", crtc, info.valid, mode_name);
++        // SM8850's S6E3HAG panel (S26 Ultra) reports its SDE command-mode timing as "...xvidHS"; the SDE
++        // output fence still signals PP_DONE, as xnuhost's SM8850 KMS path relies on.
          ensure!(
 -            info.valid != 0 && text(&info.mode.name).ends_with("cmd"),
-+            info.valid != 0 && mode_name.contains("cmd"),
++            info.valid != 0 && (mode_name.contains("cmd") || mode_name.contains("vidHS")),
              "KMS supports only SDE command-mode panels"
          );
          let width = info.mode.hdisplay as u32;
