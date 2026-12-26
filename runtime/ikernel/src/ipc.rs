@@ -4883,6 +4883,31 @@ pub fn port_get_refs(task: c_int, name: u32, right: u32, refs: &mut u32) -> c_in
     0
 }
 
+// A saturated uref count can only be cleared with -MACH_PORT_UREFS_MAX.
+// Multiple message deliveries may have put the internal count above that limit.
+fn urefs_after(refs: u32, delta: i32) -> Result<u32, c_int> {
+    const MAX: u32 = u16::MAX as u32;
+    if delta.unsigned_abs() > MAX {
+        return Err(18);
+    }
+    if refs >= MAX {
+        return Ok(if delta == -(MAX as i32) { 0 } else { refs });
+    }
+    refs.checked_add_signed(delta).map(|n| n.min(MAX)).ok_or(18)
+}
+
+// A standalone send-once name without a notification isn't in the reverse
+// index. Discover its port's death when the name is next inspected.
+fn refresh_send_once(e: &mut Entry) {
+    if e.sonce != 0 && !e.recv && e.send_urefs == 0 && !port_alive(e.port, e.port_gen) {
+        e.dead_urefs = e.sonce;
+        e.sonce = 0;
+        e.was_port = e.port;
+        e.port = kDead;
+        e.port_gen = 0;
+    }
+}
+
 pub fn port_mod_refs(name: u32, right: u32, delta: i32) -> c_int {
     if right > 4 {
         return 18; // KERN_INVALID_VALUE
@@ -4891,41 +4916,47 @@ pub fn port_mod_refs(name: u32, right: u32, delta: i32) -> c_int {
         return if right == 0 || right == 2 { 0 } else { 15 };
     }
     let _h = IpcHold::new();
-    if name == 0 || (name == kDead && (right == 0 || right == 2)) {
-        return 0;
-    }
     let e = entry(name);
     if e.is_null() {
         return 15;
     }
     // SAFETY: hold g->lock.
     unsafe {
+        refresh_send_once(&mut *e);
+        let held = match right {
+            0 => (*e).send_urefs != 0,
+            1 => (*e).recv,
+            2 => (*e).sonce != 0,
+            3 => (*e).pset,
+            4 => (*e).dead_urefs != 0,
+            _ => unreachable!(),
+        };
+        if !held {
+            return 17; // KERN_INVALID_RIGHT, including a query with delta zero
+        }
+        if matches!(right, 1..=3) && !matches!(delta, -1 | 0) {
+            return 18;
+        }
         match right {
             0 => {
-                // SEND
-                if (*e).dead_urefs != 0 {
-                    (*e).dead_urefs = ((*e).dead_urefs as i32).wrapping_add(delta) as u32;
-                    if (*e).dead_urefs == 0 {
-                        free_name(name);
-                    }
+                let id = (*e).port;
+                if !port_alive(id, (*e).port_gen) {
+                    return 17;
+                }
+                let before = (*e).send_urefs;
+                let Ok(after) = urefs_after(before, delta) else { return 18 };
+                let p = port_ptr(id);
+                if fixed_kobj(p) {
+                    (*e).send_urefs = after.max(1);
                     return 0;
                 }
-                if delta < 0 && delta.unsigned_abs() > (*e).send_urefs {
-                    return 18;
-                }
-                if fixed_kobj(port_ptr((*e).port)) {
-                    let v = ((*e).send_urefs as i32).wrapping_add(delta);
-                    (*e).send_urefs = if v < 1 { 1 } else { v as u32 };
-                    return 0;
-                }
-                if delta > 0 {
-                    (*e).send_urefs += delta as u32;
-                    (*port_ptr((*e).port)).srights += delta;
-                } else {
-                    for _ in 0..delta.unsigned_abs() {
-                        (*e).send_urefs -= 1;
-                        drop_send((*e).port);
-                    }
+                (*e).send_urefs = after;
+                if after > before {
+                    (*p).srights += (after - before) as i32;
+                } else if after < before {
+                    // Only the last release can notify the receiver or end the object.
+                    (*p).srights -= (before - after - 1) as i32;
+                    drop_send(id);
                 }
                 if (*e).send_urefs == 0 && !(*e).recv && (*e).sonce == 0 && !(*e).pset {
                     free_name(name);
@@ -4935,9 +4966,6 @@ pub fn port_mod_refs(name: u32, right: u32, delta: i32) -> c_int {
             1 => {
                 // RECEIVE
                 if delta < 0 {
-                    if !(*e).recv {
-                        return 17;
-                    }
                     (*e).recv = false;
                     kill_port((*e).port, true);
                     if (*e).send_urefs == 0 && (*e).sonce == 0 && (*e).dead_urefs == 0 {
@@ -4948,7 +4976,7 @@ pub fn port_mod_refs(name: u32, right: u32, delta: i32) -> c_int {
             }
             2 => {
                 // SEND_ONCE
-                if delta < 0 && (*e).sonce != 0 {
+                if delta < 0 {
                     let id = (*e).port;
                     let gen = (*e).port_gen;
                     (*e).sonce -= 1;
@@ -4963,7 +4991,7 @@ pub fn port_mod_refs(name: u32, right: u32, delta: i32) -> c_int {
             }
             3 => {
                 // PORT_SET
-                if delta < 0 && (*e).pset {
+                if delta < 0 {
                     destroy_set((*e).port, true);
                     free_name(name);
                 }
@@ -4971,11 +4999,10 @@ pub fn port_mod_refs(name: u32, right: u32, delta: i32) -> c_int {
             }
             4 => {
                 // DEAD_NAME
-                if (*e).dead_urefs != 0 {
-                    (*e).dead_urefs = ((*e).dead_urefs as i32).wrapping_add(delta) as u32;
-                    if (*e).dead_urefs == 0 {
-                        free_name(name);
-                    }
+                let Ok(after) = urefs_after((*e).dead_urefs, delta) else { return 18 };
+                (*e).dead_urefs = after;
+                if after == 0 {
+                    free_name(name);
                 }
                 0
             }
@@ -5203,19 +5230,7 @@ pub fn port_request_notification(
                 // 72: DEAD_NAME
                 // 66: SEND_POSSIBLE: with sync, answered now or once the queue has room; without, armed by a send
                 // that times out (MACH_SEND_NOTIFY). Either also tells of the port's death.
-                if (*e).dead_urefs == 0
-                    && (*e).port != kDead
-                    && (*e).sonce != 0
-                    && !(*e).recv
-                    && (*e).send_urefs == 0
-                    && !port_alive((*e).port, (*e).port_gen)
-                {
-                    (*e).dead_urefs = (*e).sonce;
-                    (*e).sonce = 0;
-                    (*e).was_port = (*e).port;
-                    (*e).port = kDead;
-                    (*e).port_gen = 0;
-                }
+                refresh_send_once(&mut *e);
                 if (*e).dead_urefs != 0 || (*e).port == kDead {
                     // Only a send-possible request takes a name that is dead already, and is answered
                     // at once; a dead-name request for one is refused, whatever `sync`
@@ -7256,7 +7271,8 @@ mod tests {
         for _ in 0..100_000 {
             assert_eq!(kobject_port(Kobj::kIoObject, 0), entry);
         }
-        assert_eq!(port_mod_refs(entry, 0, -100_001), 0);
+        assert_eq!(port_mod_refs(entry, 0, -100_001), 18);
+        assert_eq!(port_mod_refs(entry, 0, -65535), 0);
         assert_eq!(kobject_of(entry, None), Kobj::kNone);
         let again = kobject_port(Kobj::kIoObject, 0);
         assert_eq!(object_key(again), key);
@@ -7719,6 +7735,46 @@ mod tests {
             (*tk).waiters.store(0, Ordering::Relaxed);
         }
         assert!(flushed2.is_empty(), "already-posted port must not amplify task futex wakes");
+    }
+
+    #[test]
+    fn mod_refs_checks_kind_delta_and_saturation_before_mutating() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let port = port_allocate(1);
+        let set = port_allocate(3);
+        let dead = port_allocate(4);
+        assert_eq!(port_mod_refs(port, 0, 0), 17);
+        assert_eq!(port_mod_refs(port, 4, -1), 17);
+        assert_eq!(port_mod_refs(dead, 0, -1), 17);
+        let once = {
+            let _h = IpcHold::new();
+            insert(unsafe { (*entry(port)).port }, R_SEND_ONCE)
+        };
+        for (name, right) in [(port, 1), (once, 2), (set, 3)] {
+            assert_eq!(port_mod_refs(name, right, 1), 18);
+            assert_eq!(port_mod_refs(name, right, -2), 18);
+            assert_eq!(port_mod_refs(name, right, 0), 0);
+        }
+        assert_eq!(port_insert_right(port, port, 20), 0);
+        for (name, right) in [(port, 0), (dead, 4)] {
+            for delta in [i32::MIN, -65536, -2, 65536, i32::MAX] {
+                assert_eq!(port_mod_refs(name, right, delta), 18);
+            }
+            let mut refs = 0;
+            assert_eq!(port_get_refs(cur_task(), name, right, &mut refs), 0);
+            assert_eq!(refs, 1);
+            assert_eq!(port_mod_refs(name, right, 65535), 0);
+            assert_eq!(port_mod_refs(name, right, -1), 0);
+            assert_eq!(port_get_refs(cur_task(), name, right, &mut refs), 0);
+            assert_eq!(refs, 65535);
+            assert_eq!(port_mod_refs(name, right, -65535), 0);
+        }
+        assert_eq!(port_mod_refs(port, 1, -1), 0);
+        assert_eq!(port_mod_refs(once, 2, -1), 17);
+        assert_eq!(port_mod_refs(once, 4, -1), 0);
+        assert_eq!(port_mod_refs(once, 4, 0), 15);
     }
 
     #[test]
