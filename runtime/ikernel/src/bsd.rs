@@ -1379,6 +1379,34 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 }
                 return host(fcntl(fd, F_SETFL, if on != 0 { fl | O_NONBLOCK } else { fl & !O_NONBLOCK }));
             }
+            0x4004667a => {
+                // FIODTYPE
+                let mut st = zeroed::<libc::stat>();
+                if fstat(fd, &mut st) != 0 {
+                    return Sys::fail(d::err(errno()));
+                }
+                if st.st_mode & S_IFMT == S_IFSOCK {
+                    return Sys::fail(d::EOPNOTSUPP_);
+                }
+                let kind: i32 = if isatty(fd) != 0 {
+                    3
+                } else if st.st_mode & S_IFMT == S_IFCHR && libc::major(st.st_rdev) == 1 {
+                    match libc::minor(st.st_rdev) {
+                        3 | 5 => 2, // Darwin reports null and zero as D_DISK.
+                        8 | 9 => 0,
+                        _ => return Sys::fail(d::ENOTTY_),
+                    }
+                } else if fd_is_disk(fd, &mut st, None) {
+                    2
+                } else {
+                    return Sys::fail(d::ENOTTY_);
+                };
+                return if bsd_sysctl::copy_out(arg, ptr::from_ref(&kind).cast(), 4) {
+                    Sys::ok(0)
+                } else {
+                    Sys::fail(d::EFAULT_)
+                };
+            }
             0x4004667f => return host(ioctl(fd, 0x541b, gp::<c_void>(arg))),
             0x20006601 => return host(exec_pipes::set_fd_flags(fd, FD_CLOEXEC)),
             0x20006602 => return host(fcntl(fd, F_SETFD, 0)),
@@ -3866,6 +3894,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fiodtype_reports_devices_and_checks_output() {
+        use std::os::fd::AsRawFd;
+        let page = vm::test_guest_page();
+        let call = |fd: c_int, addr| unsafe { do_ioctl(&[fd as u64, 0x4004667a, addr]) };
+        for (name, kind) in [("/dev/null", 2), ("/dev/zero", 2), ("/dev/urandom", 0)] {
+            let f = std::fs::File::open(name).unwrap();
+            assert_eq!(call(f.as_raw_fd(), page), Sys::ok(0));
+            assert_eq!(unsafe { *(page as *const i32) }, kind);
+            assert_eq!(call(f.as_raw_fd(), 1), Sys::fail(d::EFAULT_));
+        }
+        let pair = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(call(pair.0.as_raw_fd(), page), Sys::fail(d::EOPNOTSUPP_));
+        assert_eq!(call(-1, page), Sys::fail(d::EBADF_));
+        unsafe {
+            munmap(gp(page), vm::kPage as usize);
+        }
+    }
     #[test]
     fn stat_of_missing_linguistic_asset_is_enoent() {
         // Safari aborts when stat on a missing LinguisticData asset bundle answers anything but
