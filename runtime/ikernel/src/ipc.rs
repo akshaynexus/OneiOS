@@ -2515,7 +2515,15 @@ fn copyin_msg(
                             return MACH_SEND_INVALID_MEMORY as u64;
                         }
                         (*d).data = shm::alloc_raw(sz as usize).cast::<u8>();
-                        ptr::copy_nonoverlapping(addr as *const u8, (*d).data, sz as usize);
+                        if matches!(sender, Sender::Task(_)) {
+                            if !trap::copy_in((*d).data.cast(), addr, sz as usize) {
+                                (*m).ndesc = i + 1;
+                                destroy_msg(m);
+                                return MACH_SEND_INVALID_MEMORY as u64;
+                            }
+                        } else {
+                            ptr::copy_nonoverlapping(addr as *const u8, (*d).data, sz as usize);
+                        }
                         if (*d).dealloc != 0 {
                             if let Sender::Task(ref mut dl) = sender {
                                 dl.add(addr, sz as u64);
@@ -2535,8 +2543,19 @@ fn copyin_msg(
                         return MACH_SEND_INVALID_MEMORY as u64;
                     }
                     (*d).ports = shm::make::<u32>(if cnt != 0 { cnt as usize } else { 1 });
+                    // Snapshot every name before consuming the first MOVE right.
+                    // Resolve in place, overwriting each name once it is consumed.
+                    let nm = if matches!(sender, Sender::Task(_)) && cnt != 0 {
+                        if !trap::copy_in((*d).ports.cast(), addr, cnt as usize * 4) {
+                            shm::free((*d).ports.cast());
+                            destroy_msg(m);
+                            return MACH_SEND_INVALID_MEMORY as u64;
+                        }
+                        (*d).ports.cast_const()
+                    } else {
+                        addr as *const u32
+                    };
                     (*d).rights = shm::make::<u8>(if cnt != 0 { cnt as usize } else { 1 });
-                    let nm = addr as *const u32;
                     for k in 0..cnt as usize {
                         let mut dp = 0u32;
                         let mut dr = R_NONE;
@@ -4737,18 +4756,10 @@ pub fn port_construct(options_ptr: u64, context: u64) -> Result<u32, c_int> {
     let mut flags = 0u32;
     let mut qlimit = kDefaultQlimit;
     if options_ptr != 0 {
-        if !vm::range_in_guest(options_ptr, 4) {
+        if !trap::copy_in((&raw mut flags).cast(), options_ptr, 4)
+            || flags & 0x02 /*MPO_QLIMIT*/ != 0 && !trap::copy_in((&raw mut qlimit).cast(), options_ptr + 4, 4)
+        {
             return Err(1);
-        }
-        // SAFETY: guest options pointer passed by caller: flags, then mpl_qlimit.
-        unsafe {
-            flags = ptr::read_unaligned(options_ptr as *const u32);
-            if flags & 0x02 /*MPO_QLIMIT*/ != 0 {
-                if !vm::range_in_guest(options_ptr, 8) {
-                    return Err(1);
-                }
-                qlimit = ptr::read_unaligned((options_ptr + 4) as *const u32);
-            }
         }
     }
     if qlimit > kMaxQlimit {
@@ -5316,19 +5327,20 @@ pub fn port_request_notification(
 }
 
 pub fn port_get_attributes(name: u32, flavor: i32, info: u64, count_ptr: u64) -> c_int {
-    if !vm::range_in_guest(count_ptr, 4) {
+    let mut cnt = 0u32;
+    if !trap::copy_in((&raw mut cnt).cast(), count_ptr, 4) {
         return 1;
     }
-    let _h = IpcHold::new();
-    let e = entry(name);
-    if e.is_null() {
-        return 15;
-    }
-    // SAFETY: hold g->lock; count_ptr and info are guest pointers provided by the trap caller.
+    let mut out = [0i32; 10];
+    let mut n = 1u32;
+    // SAFETY: take a coherent snapshot while holding the IPC lock. Guest
+    // copyout and its possible copy-on-write handling run after release.
     unsafe {
-        let cnt = ptr::read_unaligned(count_ptr as *const u32);
-        let mut out = [0i32; 10];
-        let mut n = 1u32;
+        let _h = IpcHold::new();
+        let e = entry(name);
+        if e.is_null() {
+            return 15;
+        }
         let pid = if (*e).port == kDead { 0 } else { (*e).port };
         let p = port_ptr(pid);
         let qlimit = if pid == 0 { kDefaultQlimit } else { (*p).qlimit } as i32;
@@ -5346,16 +5358,12 @@ pub fn port_get_attributes(name: u32, flavor: i32, info: u64, count_ptr: u64) ->
             }
             _ => {}
         }
-        if n > cnt {
-            n = cnt;
-        }
-        if n != 0 {
-            if !vm::range_in_guest(info, u64::from(n) * 4) {
-                return 1;
-            }
-            ptr::copy_nonoverlapping(out.as_ptr().cast::<u8>(), info as *mut u8, (n as usize) * 4);
-        }
-        ptr::write_unaligned(count_ptr as *mut u32, n);
+    }
+    n = n.min(cnt);
+    if (n != 0 && !trap::copy_out(info, out.as_ptr().cast(), n as usize * 4))
+        || !trap::copy_out(count_ptr, (&raw const n).cast(), 4)
+    {
+        return 1;
     }
     0
 }
@@ -6322,6 +6330,35 @@ mod tests {
         assert!(!peek(port, &mut 0, None));
         assert_eq!(send_ool(port, 0, 1, 0), 0);
         assert_eq!(send_ool(port, 0, 2, 0), 0);
+    }
+
+    #[test]
+    fn unreadable_ool_arrays_do_not_take_a_partial_set_of_rights() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let port = port_allocate(1);
+        let moved = port_allocate(1);
+        assert_eq!(port_insert_right(moved, moved, 20), 0);
+        let page = vm::test_guest_page();
+        let fault = page + 8192;
+        // SAFETY: this isolated mapping has a writable first half.
+        assert_eq!(unsafe { libc::mprotect(fault as *mut _, 8192, libc::PROT_NONE) }, 0);
+        assert!(trap::copy_out(fault - 4, moved.to_ne_bytes().as_ptr().cast(), 4));
+        assert_eq!(send_ool(port, fault - 4, 2, 2), MACH_SEND_INVALID_MEMORY as u64);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(cur_task(), moved, 0, &mut refs), 0);
+        assert_eq!(refs, 1);
+        for kind in [1, 3] {
+            assert_eq!(send_ool(port, fault - 4, kind, 8), MACH_SEND_INVALID_MEMORY as u64);
+        }
+        assert!(!peek(port, &mut 0, None));
+        assert!(trap::copy_out(fault - 4, 2u32.to_ne_bytes().as_ptr().cast(), 4));
+        assert_eq!(port_construct(fault - 4, 0), Err(1));
+        assert_eq!(port_get_attributes(port, 1, page, fault), 1);
+        assert_eq!(port_get_attributes(port, 1, fault, fault - 4), 1);
+        assert_eq!(port_get_attributes(port, 1, fault, page), 0); // zero requested words
     }
 
     #[test]
