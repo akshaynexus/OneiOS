@@ -734,7 +734,7 @@ jobs:
 
   linux-tool:
     needs: plan
-    if: needs.plan.outputs.runtime == 'true'
+    if: needs.plan.outputs.runtime == 'true' || needs.plan.outputs.publish == 'true'
     runs-on: ${{ needs.plan.outputs.fast_runner }}
     timeout-minutes: 20
     env:
@@ -2030,10 +2030,10 @@ jobs:
           retention-days: 14
 
   release:
-    needs: [plan, checks, host-tests, runtime, apk]
+    needs: [plan, checks, host-tests, runtime, apk, linux-tool]
     if: >-
       always() && !cancelled() && needs.plan.outputs.publish == 'true' &&
-      needs.checks.result == 'success' &&
+      needs.checks.result == 'success' && needs.linux-tool.result == 'success' &&
       (needs.host-tests.result == 'success' || needs.host-tests.result == 'skipped' && needs.plan.outputs.runtime == 'false') &&
       (needs.runtime.result == 'success' || needs.runtime.result == 'skipped' && needs.plan.outputs.runtime == 'false') &&
       (needs.apk.result == 'success' || needs.apk.result == 'skipped' && needs.plan.outputs.apk == 'false')
@@ -2053,9 +2053,6 @@ jobs:
       APK_SHA256: ${{ needs.apk.outputs.sha256 }}
       APK_NAME: ${{ needs.apk.outputs.version_name }}
       APK_CODE: ${{ needs.apk.outputs.version_code }}
-      FORK_COMMIT: ${{ needs.apk.outputs.fork_commit }}
-      FORK_BRANCH: ${{ needs.apk.outputs.fork_branch }}
-      PACKAGES_TOKEN: ${{ needs.apk.outputs.packages_token }}
       SIGNED_WITH: ${{ needs.apk.outputs.signed_with }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2097,34 +2094,39 @@ jobs:
           fi
           printf '%s\n' "${files[@]}" > ../release-files.txt
           ls -l "${files[@]}"
+      - name: Download the release formatter and package checker
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify the same-run CLI
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          sha256sum --strict -c oneios-tool.sha256
+          chmod 0755 oneios-tool
+          printf 'ONEIOS_TOOL=%s\n' "$PWD/oneios-tool" >> "$GITHUB_ENV"
       - name: Refuse to publish an incomplete runtime
         if: needs.plan.outputs.runtime == 'true'
         run: .github/scripts/check-release-runtime.sh "out/release/oneios-runtime-$VERSION-arm64.tar.zst" "$VERSION" "$GITHUB_SHA" require-auth
-      - name: Notes
+      - name: Render release notes
         run: |
           set -euo pipefail
+          args=(release-notes "$VERSION" --no-kit)
+          if [ "$HAS_APK" = true ]; then
+            args+=(--apk-version "$APK_NAME" --apk-code "$APK_CODE")
+          fi
+          if [ "$HAS_RUNTIME" = true ]; then
+            read -r seed _ seed_commit < .github/release-guest-pin.txt
+            echo "Hosted guest seed $seed at $seed_commit" >> "$GITHUB_STEP_SUMMARY"
+          fi
           {
-            echo "Built by [run $GITHUB_RUN_ID](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) from OneiOS commit \`$GITHUB_SHA\`."
-            echo
-            changelog="docs/changelogs/v$VERSION.md"
-            if [ -f "$changelog" ]; then
-              cat "$changelog"
+            if [[ "$HAS_APK" == true && "$SIGNED_WITH" == "a debug key made for this run"* ]]; then
+              echo '> **Signing key changed.** Android cannot install this APK over a copy signed with another key. Back up app data before uninstalling the old copy.'
               echo
             fi
-            if [ "$HAS_RUNTIME" = true ]; then
-              read -r seed _ seed_commit < .github/release-guest-pin.txt
-              echo "- **Hosted guest plug-ins**: verified binaries carried forward from [$seed](https://github.com/akshaynexus/OneiOS/releases/tag/$seed), source commit \`$seed_commit\`."
-              echo "- **Native GPU**: Reims guest and Android GPU stack built from this run's checkout."
-              echo "- **Runtime** \`oneios-runtime-$VERSION-arm64.tar.zst\` (+ \`.sha256\`): the runtime package for the OneOS fork (branch \`oneios\`). OneiOS's own code only: no Apple firmware; the iOS image set is built locally. See [docs/releases.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releases.md)."
-              echo "- **oneios-tool for the phone** \`oneios-tool-$VERSION-android-arm64\` (+ \`.sha256\`): the package's \`bin/oneios-tool\` by itself (OneiOS's Rust tools for Android arm64, stripped), which the OneOS app runs as root from the staged runtime."
-            else
-              echo "- **No runtime** in this release (built as \"apk only\"): it is not marked latest, so the app's runtime download keeps the latest release that has one."
-            fi
-            if [ "$HAS_APK" = true ]; then
-              echo "- **OneiOS app** \`$APK\` (+ \`.sha256\`, SHA-256 \`$APK_SHA256\`): versionName **$APK_NAME**, versionCode **$APK_CODE**, the full edition's debug build of [akshaynexus/OneOS](https://github.com/akshaynexus/OneOS) branch \`$FORK_BRANCH\` at commit [\`$FORK_COMMIT\`](https://github.com/akshaynexus/OneOS/commit/$FORK_COMMIT) (the head of the branch when it was built). Signed with $SIGNED_WITH. It carries no system image and no package set (checked by \`.github/scripts/check-apk.sh\`): the Android sets are downloaded by the app, the iOS image set is one you build yourself."
-            else
-              echo "- **No APK** in this release (built as \"runtime only\")."
-            fi
+            "$ONEIOS_TOOL" "${args[@]}"
           } > notes.md
           cat notes.md
       - name: Release (assets are added, never replaced)
@@ -2134,18 +2136,26 @@ jobs:
           flags=()
           [[ $VERSION == *-* ]] && flags+=(--prerelease)
           [ "$HAS_RUNTIME" = true ] || flags+=(--latest=false)
-          if [ "$HAS_RUNTIME" = true ]; then title="OneiOS runtime $VERSION"; else title="OneiOS $VERSION"; fi
-          [ "$HAS_APK" = true ] && title="$title, OneiOS $APK_NAME"
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          title="OneiOS $VERSION"
+          if [ "$HAS_APK" = true ]; then title="$title · Android app $APK_NAME"; fi
+          update_notes=false
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish,body > existing.json; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title" "${flags[@]}" --notes-file notes.md --draft
-          elif [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
-            target=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)
-            [ "$target" = "$GITHUB_SHA" ] || { echo "::error::Existing draft targets $target, not $GITHUB_SHA"; exit 1; }
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
           else
-            echo "release $TAG exists: its notes get this run's part"
-            { gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body; echo; echo "---"; echo; cat notes.md; } > notes-all.md
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes-all.md
+            if [ "$(jq -r .isDraft existing.json)" = true ]; then
+              target=$(jq -r .targetCommitish existing.json)
+              [ "$target" = "$GITHUB_SHA" ] || { echo "::error::Existing draft targets $target, not $GITHUB_SHA"; exit 1; }
+            fi
+            # A retry can add the APK to a runtime-only release. Preserve existing edits and
+            # append only the updater line if absent, never a second copy of the changelog.
+            jq -r '.body // ""' existing.json > previous.md
+            if ! grep -q '[^[:space:]]' previous.md; then
+              update_notes=true
+            elif [ "$HAS_APK" = true ] && ! grep -qi versionCode previous.md; then
+              grep -F "versionName **$APK_NAME**, versionCode **$APK_CODE**" notes.md > apk-line.md
+              { cat previous.md; echo; cat apk-line.md; } > notes.md
+              update_notes=true
+            fi
           fi
           have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.digest)"')
           up=()
@@ -2162,6 +2172,9 @@ jobs:
             want="sha256:$(sha256sum "out/release/$f" | cut -d' ' -f1)"
             grep -Fxq "$f $want" <<< "$have" || { echo "::error::Wrong remote digest for $f; not publishing"; exit 1; }
           done
+          if [ "$update_notes" = true ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          fi
           if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
           fi

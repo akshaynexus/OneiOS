@@ -1522,7 +1522,8 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   The `runtime` verdict still requires both jobs. A workflow edit can change their cache keys, so a cold build is
   not a speed comparison if no compatible fallback is available.
   Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
-  If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
+  For publication the `linux-tool` job also runs on APK-only releases. The release job verifies
+  that CLI's digest and commit before rendering the [same Markdown as local releases](building.md#public-release-notes).
 - The **Linux APK jobs** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
   Ubuntu uses the runner's Android SDK platform 37 and build-tools 37.0.0, installing missing components with
   `sdkmanager`. This avoids extracting a cache over directories owned by the runner image. Both jobs install
@@ -1575,10 +1576,11 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 - **release**: needs runtime and apk (each a success, or skipped because the dispatch asked for the other only).
   Checks the commit is on `main` and that the tag, when it exists, is at the built commit (a tag is never moved);
   downloads the artifacts, checks their `.sha256` (the runtime's and the phone tool's; and that the APK is the file
-  the apk job checked), writes the
-  notes, creates the release (a pre-release when the version has a suffix; `--latest=false` without a runtime), or
-  adds this run's notes to an existing one. Assets are added, never replaced: an asset already on the release with
-  the same SHA-256 (GitHub's `digest`) is left, one with other bytes stops the job.
+  the apk job checked), and creates a draft. A version suffix marks a prerelease. APK-only releases
+  use `--latest=false`. Actions calls `oneios-tool release-notes VERSION --no-kit` with the APK version
+  and code when present. A rerun preserves the existing body. Adding an APK to a runtime-only tag
+  adds the missing updater line once, after the remote asset checks. An existing file with the same
+  SHA-256 is left in place. A digest mismatch stops publication.
 - Nothing of Apple's is downloaded. Actions are pinned by commit. A rerun needs Actions write, which the agents'
   token may not have; a push starts a new run.
 
@@ -2087,11 +2089,9 @@ git tag -a v0.1.0 -m "OneiOS runtime 0.1.0" && git push origin v0.1.0
 gh workflow run release.yml --ref main -f version=0.1.0 -f build=both      # "runtime only", "apk only"
 ```
 
-The workflow does the rest: the runtime from this commit, the APK from the head of the fork's branch `oneios`
-(not from the commit recorded for `app/`). Check the release page for the four files (two with "runtime only" or
-"apk only") and the commits in the notes, then tell the oneos agent the tag (`docs/agents.md`). To redo a broken
-release: delete the release and the tag, fix, tag again; never replace an asset under the same version once the
-fork may have downloaded it (the workflow refuses to: an asset with other bytes under the same name stops it).
+The workflow builds the runtime from the selected commit and the APK from the head of the fork's
+`oneios` branch. Check the job summary for source revisions. Check the release for the requested
+runtime, phone CLI or APK and their checksum files. Use a new version to replace a published asset.
 
 ### Releasing from a build machine
 
@@ -2161,7 +2161,7 @@ Options:
   says "ok"); on the build laptop it took 7 minutes on 2026-11-24 with `out/metal` from an earlier build. A runtime
   that CI builds (`release.yml`) takes its hosted guest files and GPU sidecars from the maintainer-built,
   checksum-pinned source release. It preserves their build records and notices and records the seed tag and commit
-  in release notes. CI builds native Reims separately. After building hosted guest changes on the build machine, point
+  in the job summary. CI builds native Reims separately. After building hosted guest changes on the build machine, point
   `.github/release-guest-pin.txt` to that release's tag, runtime archive SHA-256, and manifest commit in that order.
   Until then, do not list source-only hosted guest changes as shipped in the Actions build.
 - The Galaxy A56's GPU plug-ins (since 2026-11-25; [a56-gpu.md](a56-gpu.md) 6) go beside the Adreno one: built from HEAD
