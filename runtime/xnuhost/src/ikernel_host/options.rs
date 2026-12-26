@@ -294,6 +294,8 @@ pub struct Settings {
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,
+    /// ikernel-camera-fhd25-alias=1|0 (0): consumed by V54 guest preparation only.
+    pub camera_fhd25_alias: bool,
     /// Preserve native island traits unless the profile selects a conventional notch.
     pub dynamic_island: bool,
     /// Use iDroid's uncompressed system-memory mode on the Mi A3 GSI.
@@ -340,6 +342,7 @@ const KEYS: &[&str] = &[
     "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
+    "ikernel-camera-fhd25-alias",
     "ikernel-dynamic-island",
     "ikernel-turnip-uncompressed",
     "ikernel-refresh-source",
@@ -376,6 +379,7 @@ impl Default for Settings {
             features: String::new(),
             swap_pacing: true,
             home_grid: true,
+            camera_fhd25_alias: false,
             dynamic_island: true,
             turnip_uncompressed: true,
             refresh_source: RefreshSource::Kms,
@@ -484,6 +488,7 @@ impl Settings {
             }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
+            "ikernel-camera-fhd25-alias" => self.camera_fhd25_alias = parse_bool(value)?,
             "ikernel-dynamic-island" => self.dynamic_island = parse_bool(value)?,
             "ikernel-turnip-uncompressed" => self.turnip_uncompressed = parse_bool(value)?,
             "ikernel-refresh-source" => {
@@ -557,6 +562,7 @@ impl Settings {
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
+                "ikernel-camera-fhd25-alias" => self.camera_fhd25_alias = lower.camera_fhd25_alias,
                 "ikernel-dynamic-island" => self.dynamic_island = lower.dynamic_island,
                 "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
@@ -1270,6 +1276,7 @@ mod tests {
         assert!(s.swap_release);
         assert!(s.swap_pacing);
         assert!(s.home_grid);
+        assert!(!s.camera_fhd25_alias);
         assert_eq!(s.refresh_source, RefreshSource::Kms);
         assert!(s.gpu_deadline_submit);
         assert!(s.scanout_ubwc);
@@ -1283,6 +1290,7 @@ mod tests {
         assert_eq!(s.set("ikernel-swap-release", "maybe"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-swap-pacing", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-home-grid", "2"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-camera-fhd25-alias", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-refresh-source", "vrr"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-gpu-deadline-submit", ""), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-scanout-ubwc", "auto"), Err(KeyError::Bad));
@@ -1299,6 +1307,7 @@ mod tests {
         lower.set("ikernel-swap-release", "0").unwrap();
         lower.set("ikernel-swap-pacing", "0").unwrap();
         lower.set("ikernel-home-grid", "0").unwrap();
+        lower.set("ikernel-camera-fhd25-alias", "1").unwrap();
         lower.set("ikernel-refresh-source", "kms").unwrap();
         lower.set("ikernel-gpu-deadline-submit", "0").unwrap();
         lower.set("ikernel-hdr", "1").unwrap();
@@ -1309,6 +1318,7 @@ mod tests {
         assert!(!s.swap_release, "lower layer swap-release=0 fills unset higher key");
         assert!(!s.swap_pacing && s.was_set("ikernel-swap-pacing"));
         assert!(!s.home_grid && s.was_set("ikernel-home-grid"));
+        assert!(s.camera_fhd25_alias && s.was_set("ikernel-camera-fhd25-alias"));
         assert_eq!(s.refresh_source, RefreshSource::Legacy, "higher layer refresh-source=legacy wins");
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
         assert!(!s.hdr);

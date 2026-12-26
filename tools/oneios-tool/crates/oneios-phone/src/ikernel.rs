@@ -3317,6 +3317,78 @@ fn camera_requires_the_driver_input_endpoint() {
     assert!(!driver_has_microphone(b"/dev/idroid-audio-pcm"));
 }
 
+// Manual sync may replace the guest ISP independently of a runtime update.
+// If the experimental profile is requested, attest the exact provider from
+// the packaged runtime manifest; an unrelated ISP build is not sufficient.
+fn camera_fhd25_alias_for_sync(adb: &Adb, model: &str, provider: Option<&Path>) -> Result<bool> {
+    use crate::adb::STAGE;
+    use oneios_fwprep::{
+        camera::CAMERA_FHD25_ALIAS_MARKER,
+        plistx::{str_field, unmarshal},
+    };
+    if !model.starts_with("SM-S948") {
+        return Ok(false);
+    }
+    let config = adb.root_ok(
+        &format!("f='{STAGE}/config/xnuhost.conf'; if [ -e \"$f\" ]; then cat \"$f\"; fi"),
+        "reading camera alias configuration",
+    )?;
+    if !session_flag(&config, "ikernel-camera-fhd25-alias", false)? {
+        return Ok(false);
+    }
+    let version_path = format!("{STAGE}/ikernel-root/System/Library/CoreServices/SystemVersion.plist");
+    let version = adb.exec_out(&adb.root_cmd(&format!(
+        "f='{version_path}'; test -f \"$f\" && test ! -L \"$f\" && test \"$(stat -c %s \"$f\")\" -le 1048576 && cat \"$f\""
+    )))?.wait_with_output()?;
+    ensure!(version.status.success(), "FHD25 alias requires a readable guest SystemVersion.plist");
+    let info = unmarshal(&version.stdout).map_err(|e| anyhow!("{e}"))?;
+    let os = str_field(&info, "ProductName");
+    let version = str_field(&info, "ProductVersion");
+    let mut tail = version.split('.');
+    ensure!(
+        matches!(os.as_str(), "iPhone OS" | "iOS")
+            && tail.next() == Some("27")
+            && tail.enumerate().all(|(index, value)| index < 2
+                && !value.is_empty()
+                && value.bytes().all(|b| b.is_ascii_digit())
+                && value.parse::<u32>().is_ok())
+            && !str_field(&info, "ProductBuildVersion").is_empty(),
+        "FHD25 alias requires an iOS 27.x guest"
+    );
+    const ISP: &str = "System/Library/MediaCapture/ISP.mediacapture";
+    let rel = format!("{}/{}", pack::IKERNEL_GUEST, ISP);
+    let manifest = adb.root_ok(
+        &format!("f='{STAGE}/runtime.sha256'; test -f \"$f\" && test ! -L \"$f\" && cat \"$f\""),
+        "reading packaged runtime manifest for FHD25 alias",
+    )?;
+    let mut entries = manifest.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let digest = fields.next()?;
+        (fields.next() == Some(rel.as_str()) && fields.next().is_none()).then_some(digest)
+    });
+    let declared = entries.next().context("FHD25 alias requires a declared ISP provider")?;
+    ensure!(declared.len() == 64 && entries.next().is_none(), "ambiguous FHD25 alias ISP manifest entry");
+    let (actual, marker_present) = if let Some(path) = provider {
+        let bytes = fs::read(path)?;
+        (
+            sha256_file_local(path)?,
+            bytes.windows(CAMERA_FHD25_ALIAS_MARKER.len()).any(|w| w == CAMERA_FHD25_ALIAS_MARKER.as_bytes()),
+        )
+    } else {
+        let path = format!("{STAGE}/ikernel-root/{ISP}");
+        let digest = adb.root_ok(
+            &format!("test -f '{path}' && test ! -L '{path}' && sha256sum '{path}'"),
+            "verifying installed ISP for FHD25 alias",
+        )?;
+        let actual = digest.split_ascii_whitespace().next().context("missing installed ISP digest")?.to_owned();
+        let marker_present = adb.root(&format!("grep -aFq '{CAMERA_FHD25_ALIAS_MARKER}' '{path}'"))?.ok();
+        (actual, marker_present)
+    };
+    ensure!(actual == declared && marker_present,
+        "FHD25 alias requires the manifest-matched provider with its compatibility marker; use prepare-v54 with the matched runtime");
+    Ok(true)
+}
+
 fn camera_profile_item(
     adb: &Adb,
     audio: Option<&Path>,
@@ -3356,14 +3428,21 @@ fn camera_profile_item(
             // readable regular installed provider carrying the contract marker.
             adb.root(&format!("test -f '{path}' && test ! -L '{path}' && grep -aFq '{standby_marker}' '{path}'"))?.ok()
         };
-    let patched = oneios_fwprep::camera::configure_camera_profile_with_standby_video(
+    let fhd25_alias = camera_fhd25_alias_for_sync(adb, model.trim(), provider)?;
+    let patched = oneios_fwprep::camera::configure_camera_profile_with_video_contracts(
         source,
         &lenses,
         model.trim(),
         input,
         camera_standby,
+        fhd25_alias,
     )
     .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
+    let alias_key = oneios_fwprep::camera::CAMERA_FHD25_ALIAS_KEY.as_bytes();
+    ensure!(
+        !fhd25_alias || patched.windows(alias_key.len()).any(|w| w == alias_key),
+        "FHD25 alias was requested but no genuine 1080p24 route is available"
+    );
     let cam_out = work.join("AVCaptureSession.patched.plist");
     fs::write(&cam_out, &patched)?;
     Ok(UpdateItem { local: cam_out, rel: V54_CAMERA.into(), sha256: String::new(), mode: "0644", in_root: true })

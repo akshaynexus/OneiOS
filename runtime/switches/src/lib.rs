@@ -1205,6 +1205,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-swap-release"),
     flag("ikernel-swap-pacing"),
     flag("ikernel-home-grid"),
+    flag("ikernel-camera-fhd25-alias"),
     flag("ikernel-dynamic-island"),
     flag("ikernel-turnip-uncompressed"),
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),

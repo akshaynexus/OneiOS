@@ -255,7 +255,8 @@ const VIDEO_TARGETS: &[(i64, i64)] = &[(1280, 720), (1920, 1080), (3840, 2160)];
 // evidence that a particular output can sustain a rate; join it with the YUV duration.
 const VIDEO_RATES: &[u32] = &[24, 30, 60, 120];
 // An unqualified preset is not an opt-in to HFR. Prefer normal playback cadence.
-const PRESET_RATE_ORDER: &[u32] = &[30, 24, 60, 120];
+// 25 is a nominal guest alias only: it is never part of VIDEO_RATES or HAL capability tests.
+const PRESET_RATE_ORDER: &[u32] = &[30, 24, 60, 120, 25];
 
 impl MeasuredVideoMode {
     pub(crate) fn is_credible(&self) -> bool {
@@ -395,6 +396,16 @@ fn physical_camera_video_modes(name: &str, lens: &CameraLens, s26_ultra: bool) -
 /// Provider marker required before publishing a virtual Wide-backed UHD mode
 /// that another constituent can only configure while dormant.
 pub const CAMERA_STANDBY_VIDEO_MARKER: &str = "oneios-camera-standby-video-v1";
+/// Provider understands the nominal FHD25 -> actual FHD24 PAL alias.
+pub const CAMERA_FHD25_ALIAS_MARKER: &str = "oneios-camera-fhd25-alias-v1";
+pub const CAMERA_FHD25_ALIAS_KEY: &str = "iDroidFHD25Alias";
+
+const ACTUAL_FHD24: VideoConfiguration = (1920, 1080, 24);
+const NOMINAL_FHD25: VideoConfiguration = (1920, 1080, 25);
+
+fn has_fhd25_alias(enabled: bool, actual: &[VideoConfiguration]) -> bool {
+    enabled && actual.contains(&ACTUAL_FHD24)
+}
 
 fn is_group_uhd_video((w, h, fps): VideoConfiguration) -> bool {
     (w, h) == (3840, 2160) && matches!(fps, 24 | 30 | 60)
@@ -1024,8 +1035,22 @@ pub fn configure_camera_profile_with_standby_video(
     input: CameraMicrophone,
     standby_video: bool,
 ) -> Result<Vec<u8>> {
+    configure_camera_profile_with_video_contracts(source, lenses, model, input, standby_video, false)
+}
+
+/// Optional PAL alias requires a separately verified compatible provider and
+/// a genuine fixed 1080p24 capability. The native role inventory stays unchanged.
+pub fn configure_camera_profile_with_video_contracts(
+    source: &[u8],
+    lenses: &HashMap<String, CameraLens>,
+    model: &str,
+    input: CameraMicrophone,
+    standby_video: bool,
+    fhd25_alias: bool,
+) -> Result<Vec<u8>> {
     let s26_ultra = model.starts_with("SM-S948");
     let standby_video = standby_video && s26_ultra;
+    let fhd25_alias = fhd25_alias && s26_ultra;
     let bounded_s26 = s26_ultra && !lenses.is_empty() && lenses.values().all(photo::fits_processed_still);
     let five_only =
         matches!(lenses.get("Back Telephoto Camera").map(|lens| &lens.telephoto), Some(TelephotoRoute::FiveOnly));
@@ -1093,9 +1118,15 @@ pub fn configure_camera_profile_with_standby_video(
                              max_zoom: f64,
                              auto_focus: bool,
                              has_video_inventory: bool,
-                             available_video: Vec<VideoConfiguration>,
+                             mut available_video: Vec<VideoConfiguration>,
                              standby_shapes: &[VideoConfiguration]|
      -> PlistValue {
+        // Separate UI-visible alias from actual physical inventory. This is the
+        // only place where nominal 25 enters the generated Apple formats.
+        let nominal_pal = has_fhd25_alias(fhd25_alias, &available_video);
+        if nominal_pal {
+            available_video.push(NOMINAL_FHD25);
+        }
         let mut presets = existing_presets.cloned().unwrap_or_default();
         if presets.is_empty() {
             presets = fallback_presets.clone();
@@ -1130,6 +1161,10 @@ pub fn configure_camera_profile_with_standby_video(
                     // All presets are resolved once below with the same rate policy.
                     presets.insert(key, dict([]));
                 }
+            }
+            if nominal_pal {
+                // Same established named-rate preset scheme; no UHD25 is ever generated.
+                presets.insert("AVCaptureSessionPreset1080p25".into(), dict([]));
             }
         }
         let format = format!("{}x{}", lens.width, lens.height);
@@ -1308,6 +1343,7 @@ pub fn configure_camera_profile_with_standby_video(
         // Never keep a stale marker if the provider changed, the profile was
         // regenerated for another model, or a previously probed tuple is gone.
         device.remove("iDroidStandbyVideoModes");
+        device.remove(CAMERA_FHD25_ALIAS_KEY);
         if raw_name == "Microphone" {
             if input != CameraMicrophone::Disabled {
                 // /dev/idroid-mic-pcm carries one 48 kHz input duplicated to stereo.
@@ -1343,6 +1379,9 @@ pub fn configure_camera_profile_with_standby_video(
             let has_af = controls.auto;
             let (has_video_inventory, available_video) =
                 virtual_camera_video_modes(required, lenses, s26_ultra, standby_video);
+            if has_fhd25_alias(fhd25_alias, &available_video) {
+                device.insert(CAMERA_FHD25_ALIAS_KEY.into(), b(true));
+            }
             if let Some(mm) = required.iter().filter_map(|name| lenses[*name].minimum_focus_distance_mm).min() {
                 device.insert("minimumFocusDistance".into(), int(mm));
             } else {
@@ -1468,6 +1507,9 @@ pub fn configure_camera_profile_with_standby_video(
         let has_af = controls.auto;
         let sensor = if name.starts_with("Back ") { lenses.get("Back Camera").unwrap_or(lens) } else { lens };
         let (has_video_inventory, available_video) = physical_camera_video_modes(&name, lens, s26_ultra);
+        if has_fhd25_alias(fhd25_alias, &available_video) {
+            device.insert(CAMERA_FHD25_ALIAS_KEY.into(), b(true));
+        }
         let standby_shapes = standby_modes.get(name.as_str()).map(Vec::as_slice).unwrap_or_default();
         if !standby_shapes.is_empty() {
             device.insert(
@@ -2938,6 +2980,130 @@ mod tests {
             .unwrap()
             .contains_key("2160p30"));
         assert_eq!(generate(&source, &lenses, "SM-S928B", true), generate(&source, &lenses, "SM-S928B", false));
+    }
+
+    #[test]
+    fn s26_nominal_fhd25_alias_requires_real_fhd24_and_never_changes_native_capabilities() {
+        let names = [
+            "Back Camera",
+            "Back Ultra Wide Camera",
+            "Back Telephoto Camera",
+            "Front Camera",
+            "Back Dual Camera",
+            "Back Dual Wide Camera",
+            "Back Triple Camera",
+        ];
+        let source = marshal_binary(&dict([(
+            "AVCaptureDevices",
+            PlistValue::Array(names.iter().map(|name| dict([("uniqueName", s(*name))])).collect()),
+        )]))
+        .unwrap();
+        let lens = || CameraLens {
+            width: 4000,
+            height: 3000,
+            video_modes: vec![
+                VideoMode { width: 1920, height: 1080, min_frame_duration_ns: 16_666_666 },
+                VideoMode { width: 3840, height: 2160, min_frame_duration_ns: 33_333_333 },
+            ],
+            fps_ranges: [24, 25, 30, 60].into_iter().map(|fps| FpsRange { min: fps, max: fps }).collect(),
+            ..Default::default()
+        };
+        let mut tele = lens();
+        tele.telephoto = TelephotoRoute::Shared { five: Box::new(lens()) };
+        let mut lenses = HashMap::from([
+            ("Back Camera".to_owned(), lens()),
+            ("Back Ultra Wide Camera".to_owned(), lens()),
+            ("Back Telephoto Camera".to_owned(), tele),
+            ("Front Camera".to_owned(), lens()),
+        ]);
+        let generate = |source: &[u8], lenses: &HashMap<String, CameraLens>, model, alias| {
+            configure_camera_profile_with_video_contracts(
+                source,
+                lenses,
+                model,
+                CameraMicrophone::Disabled,
+                true,
+                alias,
+            )
+            .unwrap()
+        };
+        let devices = |profile: &[u8]| -> Vec<Dictionary> {
+            unmarshal(profile).unwrap().as_dictionary().unwrap()["AVCaptureDevices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(PlistValue::as_dictionary)
+                .cloned()
+                .collect()
+        };
+        let off = generate(&source, &lenses, "SM-S948B", false);
+        let on = generate(&source, &lenses, "SM-S948B", true);
+        assert_eq!(generate(&on, &lenses, "SM-S948B", true), on);
+        let enabled = devices(&on);
+        let disabled = devices(&off);
+        assert_eq!(enabled.len(), 7);
+        for (current, old) in enabled.iter().zip(&disabled) {
+            let name = current["uniqueName"].as_string().unwrap();
+            assert_eq!(current["uniqueName"], old["uniqueName"]);
+            assert_eq!(current[CAMERA_FHD25_ALIAS_KEY], b(true), "{name}");
+            assert!(!old.contains_key(CAMERA_FHD25_ALIAS_KEY));
+            assert_eq!(current["iDroidVideoModesByRole"], old["iDroidVideoModesByRole"], "{name}");
+            let actual = current["iDroidVideoModesByRole"].as_dictionary().unwrap();
+            for role in actual.values() {
+                let formats = role.as_dictionary().unwrap()["formats"].as_array().unwrap();
+                assert!(formats.contains(&s("1080p24")), "{name}");
+                assert!(!formats.contains(&s("1080p25")) && !formats.contains(&s("2160p25")), "{name}");
+            }
+            let ms = current["MultiStream"].as_dictionary().unwrap();
+            let prior = old["MultiStream"].as_dictionary().unwrap();
+            let formats = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+            let alias = formats["1080p25"].as_dictionary().unwrap();
+            for (k, v) in [
+                ("Width", 1920),
+                ("Height", 1080),
+                ("MinFrameRate", 25),
+                ("MaxFrameRate", 25),
+                ("MaxFrameRateOverride", 25),
+            ] {
+                assert_eq!(alias[k], int(v), "{name}:{k}");
+            }
+            assert_eq!(alias["CaptureStreamFormat"], s("1080p25"));
+            let streams = ms["FigCaptureStreamFormats"].as_dictionary().unwrap();
+            let alias_stream = streams["1080p25"].as_dictionary().unwrap();
+            assert_eq!(alias_stream["SensorWidth"], int(1920));
+            assert_eq!(alias_stream["SensorHeight"], int(1080));
+            assert_eq!(alias_stream["MaxFrameRate"], int(25));
+            let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
+            let pal = presets["AVCaptureSessionPreset1080p25"].as_dictionary().unwrap();
+            assert_eq!(pal["DeviceFormat"], s("1080p25"));
+            assert_eq!(pal["MinFrameRate"], int(25));
+            assert_eq!(pal["MaxFrameRate"], int(25));
+            assert_eq!(
+                presets["AVCaptureSessionPreset1920x1080"].as_dictionary().unwrap()["DeviceFormat"],
+                s("1080p30")
+            );
+            assert!(!formats.contains_key("2160p25") && !streams.contains_key("2160p25"));
+            let mut without_alias = formats.clone();
+            without_alias.remove("1080p25");
+            assert_eq!(&without_alias, prior["AVCaptureDeviceFormats"].as_dictionary().unwrap());
+        }
+        // Regeneration removes previous alias and marker without changing other formats.
+        assert_eq!(generate(&on, &lenses, "SM-S948B", false), off);
+        assert_eq!(generate(&source, &lenses, "SM-S928B", true), generate(&source, &lenses, "SM-S928B", false));
+
+        // A real camera-level 25 range does not qualify this experimental alias.
+        lenses.get_mut("Back Ultra Wide Camera").unwrap().fps_ranges.retain(|r| r.min != 24);
+        let partial = generate(&source, &lenses, "SM-S948B", true);
+        let partial_devices = devices(&partial);
+        for device in &partial_devices {
+            let name = device["uniqueName"].as_string().unwrap();
+            if ["Back Ultra Wide Camera", "Back Dual Wide Camera", "Back Triple Camera"].contains(&name) {
+                assert!(!device.contains_key(CAMERA_FHD25_ALIAS_KEY), "{name}");
+                let formats =
+                    device["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+                assert!(!formats.contains_key("1080p25"), "{name}");
+            }
+        }
     }
 
     #[test]

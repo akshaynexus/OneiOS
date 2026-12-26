@@ -413,6 +413,23 @@ mod tests {
     }
 
     #[test]
+    fn phone_conf_edit_fhd25_alias_accepts_boolean_without_touching_other_settings() {
+        let cat = cat();
+        let key = "ikernel-camera-fhd25-alias";
+        let text = "# camera test\nikernel-home-grid=1\n";
+        let enabled = edit(&cat, text, &[(key.into(), Some("1".into()))]).unwrap();
+        let parsed = parse(&cat, &enabled);
+        assert!(parsed.errors.is_empty() && parsed.unknown.is_empty());
+        assert!(parsed.set.contains(&(key.into(), "1".into())));
+        assert!(enabled.contains(text));
+        assert!(edit(&cat, &enabled, &[(key.into(), Some("2".into()))]).is_err());
+        let disabled = edit(&cat, &enabled, &[(key.into(), Some("0".into()))]).unwrap();
+        assert!(parse(&cat, &disabled).set.contains(&(key.into(), "0".into())));
+        let removed = edit(&cat, &disabled, &[(key.into(), None)]).unwrap();
+        assert!(!parse(&cat, &removed).set.iter().any(|(k, _)| k == key));
+    }
+
+    #[test]
     fn missing_value_is_separate_from_warnings_and_has_explicit_choices() {
         let cat = cat();
         for broken in ["native-cellular", "native-cellular="] {
