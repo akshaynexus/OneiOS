@@ -26,6 +26,7 @@ const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCa
 const CAM_ORIG: &str =
     "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist.idroid-original";
 const REGISTRY: &str = "System/Library/Caches/idroid/registry.bin";
+const SMS_RECORD_STORE: &str = oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_PREFS;
 const ICON_STATES: [&str; 2] = [
     "private/var/mobile/Library/SpringBoard/IconState.plist",
     "private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
@@ -209,6 +210,13 @@ pub fn write_runtime_sha256(runtime_dir: &Path, sha_path: &Path) -> Result<Strin
     Ok(sums)
 }
 
+fn native_cellular_stamp(mut stamp: String, enabled: bool) -> String {
+    if enabled {
+        stamp.push_str(":native-cell");
+    }
+    stamp
+}
+
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
     let hash = oneios_common::sha256_file(path)?.1;
     let mut entries = sums.lines().filter_map(|line| {
@@ -283,6 +291,7 @@ impl Payload {
         if nativemetal {
             stamp.push_str(":nm");
         }
+        stamp = native_cellular_stamp(stamp, native_cellular);
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -324,6 +333,10 @@ impl Payload {
             "runtime changed during iOS preparation. Try again"
         );
         Ok(sums)
+    }
+
+    pub(super) fn native_cellular_enabled(&self) -> bool {
+        self.native_cellular
     }
 
     fn has_companion(&self) -> bool {
@@ -484,6 +497,28 @@ impl Payload {
         ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
         launchd::restore_pruned_jobs(&tmp, self.native_cellular).map_err(|e| anyhow::anyhow!("{e}"))?;
         self.sync_cellular_overrides(&tmp)?;
+        if self.native_cellular {
+            let build = oneios_fwprep::install::root_build(root).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let sms = root.join(SMS_RECORD_STORE);
+            let existing = if optional(&sms)?.is_some() {
+                regular(&sms)?;
+                Some(fs::read(&sms)?)
+            } else {
+                None
+            };
+            if let Some(bytes) = oneios_fwprep::data::preference_default(
+                existing.as_deref(),
+                oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_KEY,
+                oneios_fwprep::plistx::s(&build),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            {
+                let target = tmp.join(SMS_RECORD_STORE);
+                fs::create_dir_all(target.parent().unwrap())?;
+                fs::write(target, bytes)?;
+                updates.push((SMS_RECORD_STORE, 0o600));
+            }
+        }
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
         let uicache = root.join(format!("private{UICACHE}"));
         let uicache_enabled = self.jailbreak
@@ -800,7 +835,8 @@ fn publish_files(
         let old = if optional(&dst)?.is_some() {
             regular(&dst)?;
             let bytes = fs::read(&src)?;
-            let preserve_mobile = matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS) || ICON_STATES.contains(&rel);
+            let preserve_mobile =
+                matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS | SMS_RECORD_STORE) || ICON_STATES.contains(&rel);
             if fs::read(&dst)? == bytes && (preserve_mobile || fs::metadata(&dst)?.permissions().mode() & 0o777 == mode)
             {
                 continue;
@@ -858,6 +894,30 @@ fn remove_files(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_cellular_stamp_refreshes_existing_root_on_both_toggles() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        let disabled = native_cellular_stamp("runtime".into(), false);
+        let enabled = native_cellular_stamp("runtime".into(), true);
+        let payload = |stamp: String, native_cellular| Payload {
+            files: Vec::new(),
+            stamp,
+            camera_zoom: false,
+            cellular_host: CellularHost::Other,
+            native_cellular,
+            jailbreak: false,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
+        member(&root, STAMP, disabled.as_bytes());
+        assert!(!payload(enabled.clone(), true).current(&root).unwrap());
+        fs::write(root.join(STAMP), &enabled).unwrap();
+        assert!(payload(enabled, true).current(&root).unwrap());
+        assert!(!payload(disabled, false).current(&root).unwrap());
+    }
+
     use super::*;
     use std::os::unix::fs::symlink;
 

@@ -2323,6 +2323,11 @@ whole table; xnuhost's log has the line at its start. On another phone the defau
 For a new device, start with the [device porting guide](porting.md) and its Rust CLI hardware baseline.
 The historical S25 capture below is supplemental, not the generic first step.
 
+If the automatic profile check returns `PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED`, the switch
+stops before Android takeover. Keep the reason from the check and see
+[automatic profile graphics](gpu.md#automatic-profile-graphics). Rebuilding the iOS image cannot
+add missing Vulkan features to the Android GPU driver.
+
 **Galaxy S25 probe:** `tools/probe/s25-probe.sh` is a read-only script for the phone (root, One UI running): CPU,
 kernel config, KGSL, panel, touch, haptics, battery, Bluetooth HAL kind, SELinux. `adb push
 tools/probe/s25-probe.sh /data/local/tmp/` then `adb shell su -c 'sh /data/local/tmp/s25-probe.sh'` (`... s25-probe.sh s25-plus` on an S25+: the output names only); it prints the

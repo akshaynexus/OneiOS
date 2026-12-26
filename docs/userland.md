@@ -723,9 +723,12 @@ on-host iOS SDK (`-fobjc-arc -Wall -Wextra -Werror`) via `oneios-tool build comp
 covered by `test_compat_logic.c` (`oneios_appleid_wants_signin_compat_c`). `oneios_appleid_activate_signin_compat`
 captures any first ABI-refusal `NSError` in a `__strong` local outside its `@autoreleasepool` and assigns `*error`
 after the pool drains (preventing the ARC dangling-pointer `SIGSEGV` in `objc_retain` when an ABI mismatch occurs in
-`Preferences`, `cdpd`, or `akd`), and `oneios_appleid_activate_anisette` shares `oneios_appleid_lock` and
-`oneios_try_hook` so all remaining AuthKit Anisette hooks still install after any single ABI refusal. The actual hook
-effect needs a phone boot.
+`Preferences`, `cdpd`, or `akd`), and `oneios_appleid_activate_anisette` shares `oneios_appleid_lock` and `oneios_try_hook` so all remaining AuthKit
+Anisette hooks still install after any single ABI refusal, `oneios_xpc_connection_create_mach_service` carries
+`XPC_RETURNS_RETAINED` under `-fobjc-arc` (preventing `objc_autoreleaseReturnValue` over-releases of every XPC
+connection in `AppStore`, `akd`, and `Preferences`, #550/#608), and `oneios_build_ak_*` uses
+`NS_RETURNS_RETAINED`/`ns_consumed` `objc_msgSend` casts for dynamic `alloc`/`init`. The actual hook effect needs a
+phone boot.
 
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
@@ -1762,6 +1765,16 @@ The disabled policy applies again after syncing with cellular off. The migration
 test covers both settings, a repeat sync and listener preservation. The updated
 cache was staged for Boot 34. Listener availability alone proves neither modem
 startup nor a working call.
+
+Native cellular also restores `com.apple.imagent`, `com.apple.StatusKitAgent`
+and `com.apple.cmfsyncagent`. Guest preparation seeds the missing Messages
+migration build marker from the installed System version without replacing an
+existing marker or other preferences; firmware upgrades apply it to the verified
+Data copy. With cellular disabled, these jobs follow the disabled policy. On the
+Galaxy S26 Ultra with iOS 27.3 (24C69), the owner confirmed SMS send and receive,
+a lock-screen notification and a physical volume-chord return with the earlier
+[#580](https://github.com/akshaynexus/OneiOS/pull/580) build. The updated policy
+transitions and upgrade path are host-tested only.
 
 On Boot 36 the restored daemon aborted while discovering displays. Both the
 stock and prepared 24B156 launchd caches retain BackBoard's

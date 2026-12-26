@@ -1,5 +1,31 @@
 # Releases
 
+## Unreleased
+
+### GPU checks and reporting
+
+- [Runtime preflight](https://github.com/akshaynexus/OneiOS/commit/86239b02) ([#616](https://github.com/akshaynexus/OneiOS/pull/616))
+  stops automatic profiles before Android takeover on known unsupported devices or a confirmed
+  hardware Metal limitation. The reason starts with `ONEIOS_GPU_UNSUPPORTED` even when the driver
+  printed warnings first. A timeout or missing library keeps its own error.
+- [OneOS #51](https://github.com/akshaynexus/OneOS/pull/51) ([0.5.246, versionCode 375](https://github.com/akshaynexus/OneOS/commit/8205523ad578d647b7a95db8f74bb8d9ec47a105))
+  adds the Galaxy A34, A26, Tab A9 and Tab S9 FE Wi-Fi to the existing checks. The app explains the
+  refusal, keeps logs available and skips duplicate reports and retries. Use **Check again** after
+  a driver change. Return to One UI and local cleanup remain available.
+- [iOSOnAnd](https://github.com/akshaynexus/iOSOnAnd/commit/5a9e69ad4ed016f986b90a23398ed9b569492dff)
+  returns HTTP 422 with `code: "unsupported_gpu"` before saving a report or opening an issue,
+  including for older clients. The [GitHub issue chooser](https://github.com/akshaynexus/OneiOS/commit/229ab44557cc06c5d66435e8cfec35e4edbdb53f)
+  directs Mali questions to [#549](https://github.com/akshaynexus/OneiOS/issues/549).
+
+**Validation** — Host-tested only, not booted. The runtime host and package suites, 16 GPU host
+tests, and OneOS JVM suites passed (902 passed, 7 skipped). The OneOS 0.5.246 debug APK passed
+the archive checks for all 3,372 entries. The tracker build, typecheck and
+124 local Worker tests passed. The production API description and docs were verified by GET.
+No production report was filed. To verify on a phone, stage this app and runtime with the existing
+image. Expect **GPU not supported** on the [Galaxy A34](https://github.com/akshaynexus/OneiOS/issues/614).
+On a compatible automatic profile, check for `Hardware Metal preflight: ok`, the first committed flip
+and a clean return to Android.
+
 ## v0.1.120
 
 Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [app pin `f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) together with **OneiOS runtime 0.1.120** and **SAPD kit 0.1.120** (freshly rebuilt `liboneios-appleid.dylib` across all three `kernel/{,24A446/,24C69/}gpuaddon` archives and `sapd-kit-0.1.120`). Keep your existing iKernel image and data.

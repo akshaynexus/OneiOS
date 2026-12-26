@@ -2427,9 +2427,13 @@ diagonally. If the opened card has no usable
 connector, its one error line is `display: no connected KMS connector on
 <card> (driver <name>, N connector(s): <id> <type>-<n> <reason> (<modes> modes), ...)`, or `0 connectors: a GPU-only
 card`.
-The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, runs a read-only
-`ikernel-gpuhost --check-metal` preflight probe BEFORE stopping Android (refusing GPUs below the Vulkan 1.3 /
-`metal2vulkan` floor such as Mali-G52/G57/G68 while One UI is still running), records `control/base/require-metal`,
+The switch prints `Host profile: host-info: ...` during preflight and selects DRM takeover.
+For automatic profiles it checks known unsupported models and codenames, then runs
+`ikernel-gpuhost --check-metal` for other devices while Android is still running. A known incompatibility
+or a failed probe with a specific hardware Metal requirement missing produces
+`PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED`. The switch checks the driver output before truncating it
+for OneOS. A timeout or a generic Reims initialization error also stops the switch, with its own diagnostic.
+On success, the switch records `control/base/require-metal`
 and passes `ONEIOS_REQUIRE_METAL=1` into xnuhost and the GPU host. If `xnuhost.conf` sets `host-device=none` while an
 automatic launch is requested, the switch refuses with an explicit message pointing to `host-device=none`.
 `ikernel_host::run::main` logs the `host:` line on every iKernel session, and `oneios-tool log summary` prints it
@@ -2957,7 +2961,14 @@ skips `ikernel-gpuhost`, and passes `--gpu-engine nativemetal` plus `--guest-env
 ikernel logs `ikernel: gpu engine nativemetal ready (...)`, moving its internal `surface_ram` memfd and
 `/dev/kgsl-3d0` / `/dev/udmabuf` descriptors above the `POSIX_SPAWN_CLOEXEC_DEFAULT` `0..1024` sweep (`>= 2000`)
 so child processes such as `backboardd` keep access to the shared IOSurface pool across `posix_spawn` (#567,
-#571, host-tested only). On unsupported GPUs or when the guest bundle is missing,
+#571, host-tested only).
+
+With NativeMetal active, iKernel reports `oneios-bl-sync=1` through `kern.bootargs` only to iOS
+`backboardd`. This keeps the shared plug-in's hosted brightness override out of
+[CoreBrightness display discovery](../drivers/brightness/README.md#native-ikernel-display-discovery).
+Updating `bin/ikernel` is sufficient. No guest image, plug-in or configuration change is needed.
+
+On unsupported GPUs or when the guest bundle is missing,
 xnuhost logs `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims` and starts the
 default Reims path. Under Reims, Adreno (`KgslAdreno`) and Samsung Xclipse (`DrmAmdgpu` / `sgpu`) hosts use the
 full Vulkan floor with GPU-composited `backboardd` and standard `DRM_FORMAT_XRGB8888` `IDFB` conversion; only

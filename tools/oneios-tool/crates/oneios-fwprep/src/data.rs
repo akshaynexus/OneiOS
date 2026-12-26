@@ -245,7 +245,7 @@ pub fn replaykit_codec_default(existing: Option<&[u8]>) -> Result<Option<Vec<u8>
     preference_default(existing, "recordingHEVC", dict([("Enabled", b(false))]))
 }
 
-pub(crate) fn preference_default(existing: Option<&[u8]>, key: &str, value: Value) -> Result<Option<Vec<u8>>> {
+pub fn preference_default(existing: Option<&[u8]>, key: &str, value: Value) -> Result<Option<Vec<u8>>> {
     let mut values = match existing {
         Some(raw) => {
             unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("{key} preferences require a dictionary"))?
@@ -262,6 +262,30 @@ pub(crate) fn preference_default(existing: Option<&[u8]>, key: &str, value: Valu
     } else {
         marshal_binary(&values).map(Some)
     }
+}
+
+pub const NATIVE_CELLULAR_MIGRATION_PREFS: &str =
+    "private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist";
+pub const NATIVE_CELLULAR_MIGRATION_KEY: &str = "kIMDPersistenceLastBuild";
+
+/// Seed the native-cellular migration marker without replacing guest data.
+pub fn seed_native_cellular_migration(root: &Path, build: &str) -> Result<()> {
+    let mut dir = root.to_path_buf();
+    for name in Path::new(NATIVE_CELLULAR_MIGRATION_PREFS).parent().unwrap().components() {
+        dir.push(name);
+        match fs::symlink_metadata(&dir) {
+            Ok(info) if info.is_dir() => (),
+            Ok(_) => return Err(errorf!("expected a directory at {}", dir.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&dir).map_err(path_err("mkdir", &dir))?;
+                chmod(&dir, 0o755)?;
+            }
+            Err(err) => return Err(path_err("lstat", &dir)(err)),
+        }
+    }
+    update_preference(root.join(NATIVE_CELLULAR_MIGRATION_PREFS), 0o600, |existing| {
+        preference_default(existing, NATIVE_CELLULAR_MIGRATION_KEY, s(build))
+    })
 }
 
 /// A malformed override must not hold up an install or a boot.
@@ -1987,6 +2011,54 @@ mod tests {
             assert!(is_malformed_managed_global_prefs(&err), "unexpected error: {err}");
             assert_eq!(fs::read(&path).unwrap(), bad);
         }
+    }
+
+    #[test]
+    fn native_cellular_migration_preserves_format_and_explicit_values_and_rejects_bad_paths() {
+        let root = TempDir::new();
+        let path = root.join(NATIVE_CELLULAR_MIGRATION_PREFS);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let xml = marshal_xml(&dict([("Other", s("keep"))])).unwrap();
+        fs::write(&path, &xml).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        seed_native_cellular_migration(root.path(), "24C69").unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert!(!raw.starts_with(b"bplist"));
+        let values = unmarshal(&raw).unwrap();
+        let values = values.as_dictionary().unwrap();
+        assert_eq!(values.get("Other"), Some(&s("keep")));
+        assert_eq!(values.get(NATIVE_CELLULAR_MIGRATION_KEY), Some(&s("24C69")));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+
+        for input in [dict([]), dict([("Other", s("keep"))])] {
+            let binary = marshal_binary(&input).unwrap();
+            fs::write(&path, binary).unwrap();
+            seed_native_cellular_migration(root.path(), "24C69").unwrap();
+            let raw = fs::read(&path).unwrap();
+            assert!(raw.starts_with(b"bplist"));
+            let values = unmarshal(&raw).unwrap();
+            let values = values.as_dictionary().unwrap();
+            assert_eq!(values.get(NATIVE_CELLULAR_MIGRATION_KEY), Some(&s("24C69")));
+            assert_eq!(values.get("Other"), input.as_dictionary().unwrap().get("Other"));
+        }
+
+        let explicit = marshal_binary(&dict([(NATIVE_CELLULAR_MIGRATION_KEY, s("24B156"))])).unwrap();
+        fs::write(&path, &explicit).unwrap();
+        seed_native_cellular_migration(root.path(), "24C69").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), explicit);
+
+        let malformed = b"not a plist";
+        fs::write(&path, malformed).unwrap();
+        assert!(seed_native_cellular_migration(root.path(), "24C69").is_err());
+        assert_eq!(fs::read(&path).unwrap(), malformed);
+
+        let outside_root = TempDir::new();
+        let outside = outside_root.join("outside.plist");
+        fs::write(&outside, &explicit).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(seed_native_cellular_migration(root.path(), "24C69").is_err());
+        assert_eq!(fs::read(&outside).unwrap(), explicit);
     }
 
     #[test]
