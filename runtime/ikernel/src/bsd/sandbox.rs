@@ -334,7 +334,7 @@ fn within(name: &[u8], base: &[u8]) -> bool {
     base == b"/" || name.strip_prefix(base).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"))
 }
 
-fn normalized(path: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn normalized(path: &[u8]) -> Option<Vec<u8>> {
     if !path.starts_with(b"/") || path.contains(&0) {
         return None;
     }
@@ -932,9 +932,21 @@ mod tests {
         let out = page + 8192;
         // SAFETY: out is aligned in our page and the preceding consume wrote this handle.
         let handle = || unsafe { (out as *const u64).read() };
+        assert_eq!(syscall(0x43, &[out, out + 8]), Sys::ok(0));
+        assert_eq!(handle(), 0);
         let n = issue_as_root(c"com.apple.sandbox.container", own);
         assert_eq!(syscall(6, &[page + 4096, n, out]), Sys::ok(0));
         assert_eq!(syscall(7, &[handle()]), Sys::ok(0));
+        assert_eq!(syscall(0x43, &[out, out + 8]), Sys::ok(0));
+        assert_eq!(handle(), 1);
+        // SAFETY: both slots are aligned in the reserved guest page.
+        unsafe {
+            assert_eq!(((out + 8) as *const u64).read(), 0);
+            (out as *mut u64).write(42);
+        }
+        assert_eq!(syscall(0x43, &[out, 1]), Sys::fail(d::EFAULT_));
+        assert_eq!(handle(), 42);
+        assert_eq!(syscall(0x43, &[0, 0]), Sys::ok(0));
         assert!(!check(own, true));
         assert!(check(other, false));
         assert!(host_path_denied(c"/tmp/Users/darwin/Library/Containers/two/Data", false));

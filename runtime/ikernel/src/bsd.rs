@@ -3463,6 +3463,21 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 guest_put!(result, 0u32);
                 return Sys::ok(0);
             }
+            if policy_bytes == Some(b"Sandbox") && call == 0x43 && crate::identity::ios() {
+                let out = guest_get!(a[2], [u64; 2]);
+                // Try the second target before changing the first. Both are optional.
+                if out[1] != 0 {
+                    let old = guest_get!(out[1], u64);
+                    guest_put!(out[1], old);
+                }
+                if out[0] != 0 {
+                    guest_put!(out[0], u64::from(proc::container_expected()));
+                }
+                if out[1] != 0 {
+                    guest_put!(out[1], 0u64);
+                }
+                return Sys::ok(0);
+            }
             if policy_bytes == Some(b"Sandbox") && call == 4 {
                 // sandbox_container_path_for_pid / _for_audit_token: {pid, pidversion, buffer, size,
                 // is_audit_token}. Real XNU returns ENOTSUP when the process has no container, and

@@ -373,9 +373,10 @@ struct Proc {
     sandbox_bypass: AtomicBool,
     child_exited: AtomicU32, // nonzero when a child exited (for lock-free SIGCHLD autoreap)
     container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX],
+    container_from_env: bool, // HOME hint only, guarded by the process table lock
     pending_container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX], // targeted, never inherited
-    coalition_id: [u64; 2],                                    // resource (0) and jetsam (1) coalition ids (inherited)
-    task_role: i32,                          // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
+    coalition_id: [u64; 2],   // resource (0) and jetsam (1) coalition ids (inherited)
+    task_role: i32,           // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
     task_suppression: TaskSuppressionPolicy, // TASK_SUPPRESSION_POLICY (macOS); reset on exec
     tcp_rx_bytes: AtomicU64,
     tcp_tx_bytes: AtomicU64,
@@ -2863,6 +2864,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let spawn_sandbox = args.sandbox;
     let have_persona = args.persona.is_some();
     let persona = args.persona.unwrap_or_default();
+    let mut container_from_env = false;
     let mut spawn_container = [0u8; crate::bsd_fs::K_DARWIN_PATH_MAX];
     if let Some(name) = &args.container {
         copy_cstr(&mut spawn_container, name.as_bytes())
@@ -2973,6 +2975,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         if let Some(f) = found.filter(|f| f.len() < spawn_container.len()) {
             copy_cstr(&mut spawn_container, f);
+            container_from_env = true;
         }
     }
 
@@ -3005,6 +3008,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
             if spawn_container[0] != 0 {
                 let _h = shm::Hold::new(&(*t).lock);
+                (*s).container_from_env = container_from_env
+                    && ((*s).container_from_env || !same_container(cbuf(&(*s).container), cbuf(&spawn_container)));
                 copy_cstr(&mut (*s).container, cbuf(&spawn_container).to_bytes());
             }
         }
@@ -3067,9 +3072,12 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             };
             (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire) || spawn_sandbox, Ordering::Release);
             if spawn_container[0] != 0 {
+                (*p).container_from_env = container_from_env
+                    && ((*s).container_from_env || !same_container(cbuf(&(*s).container), cbuf(&spawn_container)));
                 copy_cstr(&mut (*p).container, cbuf(&spawn_container).to_bytes());
             } else {
                 (*p).container = (*s).container;
+                (*p).container_from_env = (*s).container_from_env;
             }
             if have_persona {
                 adopt_persona(p, &persona);
@@ -3382,6 +3390,7 @@ pub fn fork() -> Sys {
         (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire), Ordering::Release);
         (*p).sandbox_bypass.store((*s).sandbox_bypass.load(Ordering::Acquire), Ordering::Release);
         (*p).container = (*s).container;
+        (*p).container_from_env = (*s).container_from_env;
         (*p).task = slot;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).args = (*s).args;
@@ -3632,6 +3641,7 @@ pub fn set_container(pid: i32, path_in: &CStr) -> bool {
         if p.is_null() {
             return false;
         }
+        (*p).container_from_env = false;
         let b = path_in.to_bytes();
         if !b.is_empty() {
             copy_cstr(&mut (*p).container, b);
@@ -3699,6 +3709,24 @@ pub fn issue_container(pid: i32, path_in: &CStr) {
     }
 }
 
+fn same_container(a: &CStr, b: &CStr) -> bool {
+    use crate::bsd::sandbox::normalized;
+    normalized(a.to_bytes()).zip(normalized(b.to_bytes())).is_some_and(|(a, b)| a == b)
+}
+
+pub fn container_expected() -> bool {
+    let t = table_ptr();
+    if t.is_null() {
+        return false;
+    }
+    // SAFETY: the process table lock protects both fields.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = self_ptr();
+        !p.is_null() && (*p).container[0] != 0 && !(*p).container_from_env
+    }
+}
+
 /// Only a matching pending offer may become a new container. Return true
 /// for a consumed foreign offer that needs a separate, releasable handle.
 pub fn consume_container(path_in: &CStr) -> bool {
@@ -3714,7 +3742,11 @@ pub fn consume_container(path_in: &CStr) -> bool {
         if (*p).container[0] == 0 {
             copy_cstr(&mut (*p).container, path_in.to_bytes());
         }
-        cbuf(&(*p).container) != path_in
+        if same_container(cbuf(&(*p).container), path_in) {
+            (*p).container_from_env = false;
+            return false;
+        }
+        true
     }
 }
 
@@ -6395,6 +6427,17 @@ pub(crate) mod tests {
         set_container(0, c"/var/mobile/Containers/Data/Application/TEST");
         assert!(container_of_pid(0, &mut cbuf_out));
         assert_eq!(cbuf(&cbuf_out), c"/var/mobile/Containers/Data/Application/TEST");
+        assert!(container_expected());
+        // SAFETY: simulate launchd providing only a HOME hint under the table lock.
+        unsafe {
+            let _h = shm::Hold::new(&(*table_ptr()).lock);
+            (*self_ptr()).container_from_env = true;
+        }
+        assert!(!container_expected());
+        let alias = c"/private/var/mobile/Containers/Data/Application/TEST/";
+        issue_container(1, alias);
+        assert!(!consume_container(alias));
+        assert!(container_expected());
         set_container(1, c"");
         assert!(!container_of_pid(1, &mut cbuf_out));
 
