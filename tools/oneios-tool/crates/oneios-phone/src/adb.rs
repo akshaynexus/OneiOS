@@ -240,11 +240,11 @@ pub fn last_lines(text: &str, n: usize) -> String {
 /// A word that goes into a script for root's shell: only what cannot be read as shell syntax.
 pub fn plain(word: &str, what: &str) -> Result<()> {
     let ok = !word.is_empty()
-        && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/,".contains(&b))
+        && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/,@".contains(&b))
         && !word.starts_with('-')
         && !word.split('/').any(|part| part == ".." || part.is_empty());
     if !ok {
-        bail!("{what} \"{word}\" has characters this tool does not put into a root shell (letters, digits and ._+-/ only)");
+        bail!("{what} \"{word}\" has characters this tool does not put into a root shell (letters, digits and ._+-/,@ only)");
     }
     Ok(())
 }
@@ -252,6 +252,14 @@ pub fn plain(word: &str, what: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_rejects_tildes_in_root_shell_arguments() {
+        assert!(plain("assets/icon@3x.png", "file").is_ok());
+        for path in ["~/file", "assets/icon~ipad.png", "assets/~user"] {
+            assert!(plain(path, "file").is_err(), "{path}");
+        }
+    }
 
     /// What the phone runs for the session check, byte for byte: the stand-in phone maps /proc on a host without
     /// one (macOS); the tool must not send anything else to make the stand-in pass.
