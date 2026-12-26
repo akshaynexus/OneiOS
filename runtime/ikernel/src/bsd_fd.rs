@@ -15,6 +15,31 @@ use crate::sys::errno;
 /// struct linux_dirent64's fixed head: d_ino, d_off, d_reclen, d_type, then d_name.
 const kDirentNameOff: usize = 19;
 
+/// The terminator must belong to this record, even when the next one is valid.
+pub(crate) fn linux_dirent(record: &[u8]) -> Option<(usize, &[u8])> {
+    let len = u16::from_ne_bytes(record.get(16..18)?.try_into().ok()?) as usize;
+    let name = record.get(kDirentNameOff..len)?;
+    let end = name.iter().position(|&c| c == 0)?;
+    Some((len, &name[..end]))
+}
+
+#[test]
+fn linux_dirent_checks_every_record_boundary() {
+    let mut bytes = [b'x'; 32];
+    bytes[16..18].copy_from_slice(&24u16.to_ne_bytes());
+    bytes[24] = 0;
+    assert!(linux_dirent(&bytes).is_none());
+    bytes[23] = 0;
+    for n in 0..24 {
+        assert!(linux_dirent(&bytes[..n]).is_none());
+    }
+    assert_eq!(linux_dirent(&bytes), Some((24, &b"xxxx"[..])));
+    for len in [0u16, 18, 19, 33, u16::MAX] {
+        bytes[16..18].copy_from_slice(&len.to_ne_bytes());
+        assert!(linux_dirent(&bytes).is_none());
+    }
+}
+
 /// getdirentries64(2): reads fd's directory entries into out (out.len() is the C++ cap), each packed as
 /// Darwin's struct dirent (64-bit inode). base, when given, is set to the directory
 /// offset the block starts at - XNU's basep, which libc's telldir cookies are fixed up
@@ -48,15 +73,17 @@ pub fn getdirentries64(fd: c_int, out: &mut [u8], base: Option<&mut i64>, err: &
             let mut full = false;
             while i < n {
                 let e = &buf[i..n];
+                let Some((d_reclen, name)) = linux_dirent(e) else {
+                    *err = d::EIO_;
+                    return -1;
+                };
                 let ino = u64::from_ne_bytes(e[0..8].try_into().unwrap());
                 let off = i64::from_ne_bytes(e[8..16].try_into().unwrap());
-                let d_reclen = u16::from_ne_bytes(e[16..18].try_into().unwrap()) as usize;
                 let d_type = e[18];
-                let name = &e[kDirentNameOff..d_reclen.min(e.len())];
-                let namlen = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                let namlen = name.len();
                 // Darwin's record: d_ino, d_seekoff, d_reclen, d_namlen, d_type, d_name, 8-aligned.
                 let rec = (8 + 8 + 2 + 2 + 1 + namlen + 1 + 7) & !7usize;
-                if used + rec > cap {
+                if rec > cap - used {
                     libc::lseek(fd, pos, libc::SEEK_SET); // resume at this entry next time
                     full = true;
                     break;

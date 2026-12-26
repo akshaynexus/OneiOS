@@ -43,7 +43,7 @@ The reference kernel and Go tool are separate from the shipping Rust executables
 | [`faef76b6`](https://github.com/tiann/iDroid/commit/faef76b6bc9f1302150844f26be862376bf6e867) | validate host_info request size and output capacity | Rust `mig.rs` rejects malformed requests and short fixed-size results. `mig::tests::` passed 17 cases on Linux. |
 | [`37cd7da2`](https://github.com/tiann/iDroid/commit/37cd7da265a6bf650ddfa02e9b388d5c09738d6d) | validate dirent64 record length in dump_guest_threads | Open in Rust. `signals.cpp` |
 | [`ab5ef4c4`](https://github.com/tiann/iDroid/commit/ab5ef4c434f3ec39948ed6c175a2c331d544687d) | validate FD argument and SCM_RIGHTS cmsg length | No display-relay tool in OneiOS. Native KMS uses the scanout socket. |
-| [`bde5b0ab`](https://github.com/tiann/iDroid/commit/bde5b0ab27696a588552fab07df2daa4c956cb0f) | avoid overflow and validate dirent64 record bounds | Open in Rust. `bsd_fd.cpp` |
+| [`bde5b0ab`](https://github.com/tiann/iDroid/commit/bde5b0ab27696a588552fab07df2daa4c956cb0f) | avoid overflow and validate dirent64 record bounds | `bsd_fd.rs` validates each header, length and NUL inside its record. Covered by `linux_dirent`. |
 | [`4b08c96c`](https://github.com/tiann/iDroid/commit/4b08c96c059a08f22e86a83584f04beddf243653) | parse /proc/&lt;pid>/fd entries strictly without atoi | Open in Rust. `bsd_proc.cpp` |
 | [`15ebb8e3`](https://github.com/tiann/iDroid/commit/15ebb8e3d208e734293b82bf32c2ad78a3bf0143) | bsd_misc answers EFAULT for a bad guest pointer | Open in Rust. `bsd_misc.cpp` |
 | [`7ac7051f`](https://github.com/tiann/iDroid/commit/7ac7051f4e547b845747c5df20b5d98196238974) | validate guest buffer pointers and return EFAULT | Open in Rust. `bsd_fs.cpp` |
