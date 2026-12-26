@@ -544,12 +544,64 @@ fn fileport_makefd(name: u32) -> Sys {
     Sys::ok(fd.into_raw_fd() as u64)
 }
 
+fn persona_find(t: *mut PersonaTable, a: &[u64]) -> Sys {
+    let mut cap = 0u64;
+    let mut query = [0u8; 344];
+    if !fetch(a[4], &mut cap) || !fetch(a[2], &mut query) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let version = u32::from_ne_bytes(query[..4].try_into().unwrap());
+    let id = u32::from_ne_bytes(query[4..8].try_into().unwrap());
+    let kind = i32::from_ne_bytes(query[8..12].try_into().unwrap());
+    let name = query[88..343].split(|&b| b == 0).next().unwrap();
+    if !matches!(version, 1 | 2) || !(0..=8).contains(&kind) || (name.is_empty() && id == proc::kNoPersona && kind == 0)
+    {
+        let _ = send_value(a[4], &0u64);
+        return Sys::fail(d::EINVAL_);
+    }
+    let mut ids = [0u32; 64];
+    let mut found = 0usize;
+    // SAFETY: the table is initialized by personas and stable under its shared lock.
+    unsafe {
+        let _hold = Hold::new(&(*t).lock);
+        let info = &(*t).info;
+        for e in &info[..(*t).n as usize] {
+            let stored = u32::from_ne_bytes(e[4..8].try_into().unwrap());
+            if id != proc::kNoPersona && stored != id {
+                continue;
+            }
+            if kind != 0 && e[8..12] != kind.to_ne_bytes() {
+                continue;
+            }
+            if !name.is_empty() && e[88..344].split(|&b| b == 0).next() != Some(name) {
+                continue;
+            }
+            ids[found] = stored;
+            found += 1;
+        }
+    }
+    if !send_value(a[4], &(found as u64)) {
+        return Sys::fail(d::EFAULT_);
+    }
+    if found == 0 {
+        return Sys::fail(d::ESRCH_);
+    }
+    let size = found.min(cap as usize) * size_of::<u32>();
+    if size != 0 && !crate::trap::copy_out(a[3], ids.as_ptr().cast(), size) {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
+
 fn persona_call(a: &[u64]) -> Sys {
     // (operation, flags, kpersona_info* info, uid_t* id, size_t* idlen, char* path)
     let op = a[0] as u32;
     let t = personas();
     if t.is_null() {
         return Sys::fail(d::ENOMEM_);
+    }
+    if matches!(op, 7 | 9) {
+        return persona_find(t, a);
     }
     let mut about = proc::self_pid();
     if matches!(op, 6 | 10) && a[3] != 0 {
@@ -615,34 +667,6 @@ fn persona_call(a: &[u64]) -> Sys {
                 output(a[3], &id)
             } else if op != 4 && a[2] != 0 {
                 output(a[2], &snap)
-            } else {
-                Sys::ok(0)
-            }
-        }
-        7 | 9 => {
-            let mut cap = 0u64;
-            let mut kind = -1i32;
-            if (a[4] != 0 && !fetch(a[4], &mut cap))
-                || (op == 9 && a[2] != 0 && !a[2].checked_add(8).is_some_and(|p| fetch(p, &mut kind)))
-            {
-                return Sys::fail(d::EFAULT_);
-            }
-            let mut ids = [0u32; 64];
-            let mut found = 0usize;
-            for e in &info[..n] {
-                if op == 9 && type_of(e) != kind {
-                    continue;
-                }
-                ids[found] = id_of(e);
-                found += 1;
-            }
-            drop(_hold);
-            let size = found.min(cap as usize) * 4;
-            if size != 0 && a[3] != 0 && !crate::trap::copy_out(a[3], ids.as_ptr().cast(), size) {
-                return Sys::fail(d::EFAULT_);
-            }
-            if a[4] != 0 {
-                output(a[4], &(found as u64))
             } else {
                 Sys::ok(0)
             }
@@ -1076,6 +1100,38 @@ mod tests {
     use crate::shm;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn persona_search_combines_filters_and_counts_matches_before_copying() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let p = crate::vm::test_guest_page() + 1;
+        let run = |op, id, kind, name: &[u8], cap: u64, dest| {
+            let mut query = [0u8; 348];
+            persona_fill(&mut query, id, kind, 501, name);
+            assert!(send_value(p, &query));
+            assert!(send_value(p + 512, &cap));
+            let result = persona_call(&[op, 0, p, dest, p + 512, 0]);
+            let mut total = 0u64;
+            assert!(fetch(p + 512, &mut total));
+            (result, total)
+        };
+        for op in [7, 9] {
+            assert_eq!(run(op, 1000, 5, b"mobile", 1, p + 640), (Sys::ok(0), 1));
+            let mut id = 0u32;
+            assert!(fetch(p + 640, &mut id));
+            assert_eq!(id, 1000);
+            assert_eq!(run(op, u32::MAX, 5, b"", 0, 0), (Sys::ok(0), 1));
+            assert_eq!(run(op, 1001, 5, b"mobile", 1, 0), (Sys::fail(d::ESRCH_), 0));
+            assert_eq!(run(op, 1000, 0, b"", 1, 0), (Sys::fail(d::EFAULT_), 1));
+            assert_eq!(run(op, u32::MAX, 0, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
+            assert_eq!(run(op, 1000, 9, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
+        }
+    }
 
     #[test]
     fn checked_audit_output_and_persona_allocation_do_not_publish_on_fault() {

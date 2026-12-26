@@ -49,6 +49,8 @@ fn mach_trace(limit: usize) -> bool {
 pub const MACH_SEND_INVALID_DATA: u32 = 0x10000002;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x10000003;
 pub const MACH_SEND_TIMED_OUT: u32 = 0x10000004;
+pub const MACH_SEND_INVALID_VOUCHER: u32 = 0x10000005;
+const MACH_RCV_VOUCHER: u64 = 0x800;
 pub const MACH_SEND_INTERRUPTED: u32 = 0x10000007;
 pub const MACH_SEND_MSG_TOO_SMALL: u32 = 0x10000008;
 pub const MACH_SEND_INVALID_RIGHT: u32 = 0x1000000a;
@@ -150,9 +152,10 @@ const _: () = assert!(size_of::<Msg>() <= 112);
 #[repr(C)]
 struct Msg {
     next: *mut Msg,
-    bits: u32,
+    voucher_key: u64, // the send right retained by this message until receive or discard
     id: u32,
     dest_right: u8,
+    complex: bool,
     sent_by_task: bool, // false on zero-initialized kernel notifications, timer and IOKit messages
     has_io_notifier: bool,
     reply_right: u8,
@@ -1746,6 +1749,7 @@ fn destroy_msg(m: *mut Msg) {
         } else {
             release_right(port_for_key((*m).reply_key), (*m).reply_right);
         }
+        drop_send(port_for_key((*m).voucher_key));
         for i in 0..(*m).ndesc as usize {
             let d = (*m).descs.add(i);
             if (*d).type_ == 0 || (*d).type_ == 4 {
@@ -2077,7 +2081,7 @@ fn kill_port(id: u32, wake_self: bool) {
             // SAFETY: m and descs are freshly allocated in the shared arena.
             unsafe {
                 (*m).id = 69;
-                (*m).bits = 0x80000000u32;
+                (*m).complex = true;
                 (*m).dest_right = R_SEND_ONCE;
                 (*m).ndesc = 1;
                 (*m).descs = shm::make::<Desc>(1);
@@ -2547,7 +2551,7 @@ fn msg_size(m: *const Msg) -> u32 {
     // SAFETY: caller holds g->lock or owns m.
     unsafe {
         let mut s = 24 + (*m).body_len;
-        if ((*m).bits & 0x80000000u32) != 0 {
+        if (*m).complex {
             s += 4;
             for i in 0..(*m).ndesc as usize {
                 s += desc_size((*(*m).descs.add(i)).type_);
@@ -2603,15 +2607,31 @@ enum Sender<'a> {
     Task(&'a mut DeallocList),
 }
 
-fn copyin_msg(
-    buf: *const u8,
-    size: u32,
-    bits: u32,
-    local: u32,
-    id: u32,
-    out: &mut *mut Msg,
-    mut sender: Sender<'_>,
-) -> u64 {
+// A voucher is either absent or a live send right to a voucher object.
+// Validate before consuming the destination right, under the same IPC lock.
+fn voucher_id(name: u32) -> Option<u32> {
+    let e = entry(name);
+    // SAFETY: the caller holds the IPC lock, and the send right pins the object.
+    unsafe {
+        if e.is_null() || (*e).send_urefs == 0 || !port_alive((*e).port, (*e).port_gen) {
+            return None;
+        }
+        let p = port_ptr((*e).port);
+        ((*p).kind == Kind::kKobj && (*p).kobj == Kobj::kVoucher).then_some((*e).port)
+    }
+}
+
+fn valid_voucher(a: &MsgArgs) -> bool {
+    match (a.bits >> 16) & 0x1f {
+        0 => true,
+        17 | 19 => a.voucher == 0 || voucher_id(a.voucher).is_some(),
+        _ => false,
+    }
+}
+
+fn copyin_msg(a: &MsgArgs, out: &mut *mut Msg, mut sender: Sender<'_>) -> u64 {
+    let MsgArgs { bits, send_size: size, local, id, .. } = *a;
+    let buf = a.buf as *const u8;
     let mut wire = WireDescs::default();
     // SAFETY: the caller provides size bytes.
     let off = match unsafe { scan_msg_descriptors(buf, size, bits, Some(&mut wire)) } {
@@ -2622,7 +2642,7 @@ fn copyin_msg(
     let m = Msg::allocate(count, size as usize - off);
     // SAFETY: caller holds g->lock; m is freshly allocated; buf holds `size` bytes from guest or kernel.
     unsafe {
-        (*m).bits = bits & 0x80000000u32;
+        (*m).complex = bits & 0x80000000 != 0;
         (*m).id = id;
         // Only task messages need the audit-session lock. A synthesized
         // kernel reply has its own fixed identity, independent of the caller.
@@ -2638,12 +2658,22 @@ fn copyin_msg(
             (*m).sender_auid = trap::audit_auid_of((*m).sender_asid);
         }
 
+        let voucher_disp = (bits >> 16) & 0x1f;
+        if voucher_disp != 0 && a.voucher != 0 {
+            let mut voucher = 0;
+            let mut right = R_NONE;
+            if !copyin(a.voucher, voucher_disp, &mut voucher, &mut right) {
+                destroy_msg(m);
+                return MACH_SEND_INVALID_VOUCHER as u64;
+            }
+            (*m).voucher_key = port_key(voucher);
+        }
         let local_disp = (bits >> 8) & 0x1F;
         if local != 0 {
             let mut rp = 0u32;
             let mut rr = R_NONE;
             if !copyin(local, local_disp, &mut rp, &mut rr) {
-                shm::free(m.cast());
+                destroy_msg(m);
                 return MACH_SEND_INVALID_RIGHT as u64;
             }
             (*m).reply_key = port_key(rp);
@@ -2807,6 +2837,7 @@ struct CopyoutMeta {
     size: u32,
     reply_name: u32,
     local_name: u32,
+    voucher_name: u32,
     seqno: u32,
     context: u64,
     io_interest: u64, // the notifier this registration reply hands over (activate_io_interest)
@@ -2858,7 +2889,7 @@ pub fn test_register_interest(key: u64) -> u32 {
 
 // Phase 1 of copyout (under g->lock): transfer carried port rights into this task's space
 // and snapshot port metadata. Repurposes d.port / d.ports[k] to hold receiver names.
-fn prepare_copyout_msg(m: *mut Msg, dest_id: u32) -> CopyoutMeta {
+fn prepare_copyout_msg(m: *mut Msg, dest_id: u32, options: u64) -> CopyoutMeta {
     let mut meta = CopyoutMeta { size: msg_size(m), ..CopyoutMeta::default() };
     // SAFETY: caller holds g->lock and owns m.
     unsafe {
@@ -2876,13 +2907,22 @@ fn prepare_copyout_msg(m: *mut Msg, dest_id: u32) -> CopyoutMeta {
         }
         meta.reply_name = meta.rights.insert(right_for_key((*m).reply_key), (*m).reply_right);
         (*m).reply_key = 0;
+        if (*m).voucher_key != 0 {
+            let id = port_for_key((*m).voucher_key);
+            (*m).voucher_key = 0;
+            if options & MACH_RCV_VOUCHER != 0 {
+                meta.voucher_name = meta.rights.insert(id, R_SEND);
+            } else {
+                drop_send(id);
+            }
+        }
         let dp = port_ptr(dest_id);
         let idx = *rev(cur_task()).add(dest_id as usize);
         meta.local_name = if idx != 0 { name_in(cur_task(), idx) } else { 0 };
         meta.seqno = (*dp).seqno;
         (*dp).seqno += 1;
         meta.context = (*dp).context;
-        if ((*m).bits & 0x80000000u32) != 0 {
+        if (*m).complex {
             for i in 0..(*m).ndesc as usize {
                 let d = (*m).descs.add(i);
                 if (*d).type_ == 0 || (*d).type_ == 4 {
@@ -2947,13 +2987,14 @@ fn write_message(
     // SAFETY: the receiver exclusively owns the message and its serialized
     // descriptors. Guest buffers are passed only to the checked copy helper.
     let (m_id, m_body, m_body_len) = unsafe {
-        let bits = (*m).bits
+        let bits = (u32::from((*m).complex) << 31)
+            | if meta.voucher_name != 0 { u32::from(R_SEND) << 16 } else { 0 }
             | (u32::from((*m).dest_right) << 8)
             | if meta.reply_name != 0 { (*m).reply_right as u32 } else { 0 };
-        let h: [u32; 6] = [bits, meta.size, meta.reply_name, meta.local_name, 0, (*m).id];
+        let h: [u32; 6] = [bits, meta.size, meta.reply_name, meta.local_name, meta.voucher_name, (*m).id];
         copyout::write(out, h.map(u32::to_ne_bytes).as_flattened())?;
         let mut p = out.wrapping_add(24);
-        if ((*m).bits & 0x80000000u32) != 0 {
+        if (*m).complex {
             copyout::write(p, &(*m).ndesc.to_ne_bytes())?;
             p = p.wrapping_add(4);
             for i in 0..(*m).ndesc as usize {
@@ -3223,7 +3264,7 @@ fn receive_of(
                         return MACH_RCV_TOO_LARGE as u64;
                     }
                     let m = dequeue(id);
-                    meta = prepare_copyout_msg(m, id);
+                    meta = prepare_copyout_msg(m, id, options);
                     if let Some(more) = out_more.as_deref_mut() {
                         let mut bad2 = false;
                         *more = ready_port(name, key, &mut bad2) != 0;
@@ -5639,7 +5680,7 @@ pub fn port_peek(task: c_int, name: u32, trailer_type: u32, seqno: u32, room: u3
             return Err(5);
         }
         let mut size = msg_size(m) + 8;
-        if (*m).bits & 0x80000000 != 0 {
+        if (*m).complex {
             size += (0..(*m).ndesc as usize).map(|i| 16 - desc_size((*(*m).descs.add(i)).type_)).sum::<u32>();
         }
         Ok(Peeked { seqno: want, size, id: (*m).id as i32, trailer: trailer(&*m, 8, want, 0), trailer_bytes })
@@ -5831,7 +5872,7 @@ fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coales
         let service = (*notifier).interest_service;
         if service != 0 {
             (*port_ptr(service)).srights += 1;
-            (*m).bits = 0x80000000u32;
+            (*m).complex = true;
             (*m).ndesc = 1;
             (*m).descs = shm::make::<Desc>(1);
             (*(*m).descs).type_ = 0;
@@ -5880,7 +5921,14 @@ pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_noti
     let bits = u32::from_ne_bytes(msg[0..4].try_into().unwrap());
     let id = u32::from_ne_bytes(msg[20..24].try_into().unwrap());
     let mut m: *mut Msg = ptr::null_mut();
-    let r = copyin_msg(msg.as_ptr(), msg.len() as u32, bits & !0x1F1Fu32, 0, id, &mut m, Sender::Kernel);
+    let args = MsgArgs {
+        buf: msg.as_ptr() as u64,
+        send_size: msg.len() as u32,
+        bits: bits & !0x1f1f1f,
+        id,
+        ..Default::default()
+    };
+    let r = copyin_msg(&args, &mut m, Sender::Kernel);
     if r != 0 {
         if right == R_SEND {
             drop_send(dest_id);
@@ -6034,6 +6082,9 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                 Ok(hold) => hold,
                 Err(e) => return e as u64,
             };
+            if !valid_voucher(a) {
+                return MACH_SEND_INVALID_VOUCHER as u64;
+            }
             let re = entry(a.remote);
             if let Some(trace_pid) = trace_pid.filter(|_| mach_trace(24000)) {
                 let owner = unsafe {
@@ -6058,6 +6109,11 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                     let p = port_ptr((*re).port);
                     kind = (*p).kobj;
                     kdata = (*p).kobj_data;
+                }
+                // A MOVE_SEND to a kernel object consumes the voucher too,
+                // even though there is no intermediate message queue.
+                if (a.bits >> 16) & 0x1f == 17 && a.voucher != 0 {
+                    port_deallocate_locked(a.voucher, None);
                 }
             } else {
                 let mut dest_id = 0u32;
@@ -6086,7 +6142,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                     send_err = MACH_SEND_INVALID_DEST as u64;
                 } else {
                     let mut m: *mut Msg = ptr::null_mut();
-                    send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &mut m, Sender::Task(&mut deallocs));
+                    send_err = copyin_msg(a, &mut m, Sender::Task(&mut deallocs));
                     if send_err == 0 {
                         // SAFETY: hold g->lock; m is valid.
                         unsafe {
@@ -7247,6 +7303,89 @@ mod tests {
         let _h = IpcHold::new();
         assert!(keys.into_iter().all(|key| port_for_key(key) == 0));
         assert!(G_DOOMED.with(Cell::get).is_none());
+    }
+
+    #[test]
+    fn vouchers_follow_send_rights_and_require_a_receive_opt_in() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let dest = port_allocate(1);
+        assert_eq!(port_insert_right(dest, dest, 20), 0);
+        let voucher = kobject_port(Kobj::kVoucher, 1001);
+        let send = |remote, disp: u32, vdisp: u32, name| {
+            let bytes = [0u8; 24];
+            let args = MsgArgs {
+                options: 1,
+                remote,
+                bits: disp | (vdisp << 16),
+                voucher: name,
+                id: crate::gen::MIG_host_info,
+                buf: bytes.as_ptr() as u64,
+                send_size: 24,
+                ..Default::default()
+            };
+            mach_msg(&mut Ctx { uc: ptr::null_mut(), th: ptr::null_mut() }, &args)
+        };
+        let receive_voucher = |options| {
+            let mut out = [0u32; 16];
+            assert_eq!(receive_into(dest, options, out.as_mut_ptr() as u64, 64, &mut 0), 0);
+            ((out[0] >> 16) & 0x1f, out[4])
+        };
+        let check_refs = |name, expected| {
+            let mut refs = 0;
+            assert_eq!(port_get_refs(cur_task(), name, 0, &mut refs), 0);
+            assert_eq!(refs, expected);
+        };
+        let live = |key| {
+            let _h = IpcHold::new();
+            port_for_key(key) != 0
+        };
+
+        for (disp, name) in [(19, dest), (19, kDead), (19, 0xdeadbeef), (16, voucher), (18, 0)] {
+            assert_eq!(send(dest, 17, disp, name), MACH_SEND_INVALID_VOUCHER as u64);
+        }
+        check_refs(dest, 1);
+        assert!(!peek(dest, &mut 0, None));
+        for (disp, name) in [(0, 0xdeadbeef), (19, 0)] {
+            assert_eq!(send(dest, 19, disp, name), 0);
+            assert_eq!(receive_voucher(MACH_RCV_VOUCHER), (0, 0));
+        }
+
+        assert_eq!(send(dest, 19, 19, voucher), 0);
+        assert_eq!(receive_voucher(MACH_RCV_VOUCHER), (17, voucher));
+        check_refs(voucher, 2);
+        assert_eq!(port_deallocate(voucher), 0);
+        assert_eq!(send(dest, 19, 19, voucher), 0);
+        assert_eq!(receive_into(dest, MACH_RCV_VOUCHER, 0, 64, &mut 0), MACH_RCV_INVALID_DATA as u64);
+        check_refs(voucher, 1);
+
+        let key = object_key(voucher);
+        assert_eq!(send(dest, 19, 17, voucher), 0);
+        assert_eq!(port_get_refs(cur_task(), voucher, 0, &mut 0), 15);
+        let (disp, moved) = receive_voucher(MACH_RCV_VOUCHER);
+        assert_eq!(disp, 17);
+        assert_eq!(object_key(moved), key);
+        check_refs(moved, 1);
+        let mut data = 0;
+        assert_eq!(kobject_of(moved, Some(&mut data)), Kobj::kVoucher);
+        assert_eq!(data, 1001);
+        assert_eq!(send(dest, 19, 17, moved), 0);
+        assert_eq!(receive_voucher(0), (0, 0));
+        assert!(!live(key));
+
+        let kernel = kobject_port(Kobj::kVoucher, 1002);
+        let key = object_key(kernel);
+        assert_eq!(send(kHostName, 19, 19, dest), MACH_SEND_INVALID_VOUCHER as u64);
+        assert_eq!(send(kHostName, 19, 17, kernel), 0);
+        assert!(!live(key));
+        let unread = kobject_port(Kobj::kVoucher, 1003);
+        let key = object_key(unread);
+        assert_eq!(send(dest, 19, 17, unread), 0);
+        assert!(live(key));
+        assert_eq!(port_destruct(dest, -1, 0), 0);
+        assert!(!live(key));
     }
 
     #[test]
