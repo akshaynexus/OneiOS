@@ -85,26 +85,10 @@ OneOS 0.5.243, runtime 0.1.121 and native iOS 27.3 (24C69) describes a working c
 and a failed sign-in. The session shows the staged kit mounted and injection requested for
 `akd` and `accountsd`. It contains no sign-in error chain. The cause on that phone is unconfirmed.
 
-In 0.1.121 the older Apple Media Services task handlers applied the download User-Agent to native
-sign-in. The two asynchronous task creation methods on 24C69 could skip those handlers entirely.
-The Apple ID shim now handles both forms, with and without a signpost ID. In `accountsd` it uses
-[AppleAuthStore's account route](https://github.com/UniXNU/AppleAuthStore/blob/6721554e9f47249c95f2895f1f7b8e636168aee5/compat/AppleAuthStoreCompat.mm#L6037-L6088)
-for an exact HTTPS POST to `auth.itunes.apple.com/auth/v1/native` on port 443 when the Anisette
-provider is configured. It changes only the path on a copy to `/auth/v1/native/fast`. The original
-query, headers, cookies, body or stream, activity and both completion handlers stay with AMS.
-Apple handles the sign-in challenge and result. A nested task creation cannot append `/fast` again.
-
-`ONEIOS_APPLEID_SIGNIN_COMPAT=0` leaves the original path in use. The download User-Agent and
-purchase body parser never apply to the authentication host, even with this override.
-The first routed request in each process logs `OneiOSAppleID: accountsd routed native Store sign-in`
-without account data. That line confirms dispatch only. Confirm success with the Store account
-state after any two-factor challenge.
-
-Host checks matched the two method signatures in 24C69 and exercised the task handlers with
-mock requests and callbacks, including failure delivery. A local replay using the 0.1.121
-image add-on selected the rebuilt library from the updated runtime with and without a staged
-kit. The Darwin fixture in `tools/sapd/compat/tests/test_store_auth.mm` was syntax-checked
-against the iOS SDK. No live account or device was used.
+For one day `accountsd` sent this sign-in to `/auth/v1/native/fast` (AppleAuthStore's route, host-tested only). On a
+Galaxy S24 Ultra (SM-S928B, iOS 27.3 `24C69`, 2026-12-26) Apple's front door dropped requests to that address with empty
+301, 204, 429 and 503 answers, and took the same account at iOS's own address, `/auth/v1/native`, from a request that
+names Apple Configurator. The Apple ID shim's list below has the details.
 
 ### Account lookups after a Store request
 
