@@ -5,6 +5,7 @@
 pub(crate) mod exec_pipes;
 pub(crate) mod macos;
 pub(crate) mod sandbox;
+mod sendfile;
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
@@ -2732,6 +2733,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             transfer(fd, true, written(fd, r), 0, 0)
         },
+        B_sendfile => sendfile::call(c, a),
         B_guarded_close_np | B_close | B_close_nocancel => unsafe {
             let fd = a[0] as c_int;
             if fd == log::kLogFd {
