@@ -680,6 +680,9 @@ impl<'a> BinParser<'a> {
     }
 
     fn one(&mut self, v: &mut Value, end: &mut bool, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
         if let Some(budget) = &mut self.attachment_budget {
             if depth > 16 || *budget < size_of::<Value>() {
                 return false;
@@ -3556,52 +3559,47 @@ struct Reader {
 
 impl Reader {
     fn new(rq: &Request) -> Self {
-        // SAFETY: data and data_size describe the request's inline bytes.
-        Reader { p_: rq.data, end_: unsafe { rq.data.add(rq.data_size as usize) } }
+        let len = if rq.data.is_null() { 0 } else { rq.data_size as usize };
+        Reader { p_: rq.data, end_: rq.data.wrapping_add(len) }
     }
     fn left(&self) -> usize {
         (self.end_ as usize).saturating_sub(self.p_ as usize)
     }
+    fn take(&mut self, n: usize) -> &[u8] {
+        let left = self.left();
+        if n > left {
+            self.p_ = self.end_;
+            return &[];
+        }
+        if n == 0 {
+            return &[];
+        }
+        let start = self.p_;
+        self.p_ = self.p_.wrapping_add(((n + 3) & !3).min(left));
+        // SAFETY: n bytes remain in the borrowed inline request, and n is nonzero.
+        unsafe { core::slice::from_raw_parts(start, n) }
+    }
     fn u32(&mut self) -> u32 {
-        // SAFETY: as the C++, the routine's fixed layout says these bytes are there.
-        let v = unsafe { core::ptr::read_unaligned(self.p_ as *const u32) };
-        self.p_ = self.p_.wrapping_add(4);
-        v
+        u32::from_ne_bytes(self.take(4).try_into().unwrap_or_default())
     }
     fn u64(&mut self) -> u64 {
-        // SAFETY: as u32.
-        let v = unsafe { core::ptr::read_unaligned(self.p_ as *const u64) };
-        self.p_ = self.p_.wrapping_add(8);
-        v
+        u64::from_ne_bytes(self.take(8).try_into().unwrap_or_default())
     }
     fn cstr(&mut self) -> Vec<u8> {
-        // c_string[*:N]: offset, count, bytes (count includes the NUL)
-        self.u32();
-        let n = self.u32();
-        // SAFETY: as u32.
-        let mut s = unsafe { core::slice::from_raw_parts(self.p_, n as usize) }.to_vec();
-        self.p_ = self.p_.wrapping_add(((n + 3) & !3u32) as usize);
+        self.u32(); // offset
+        let mut s = self.inband();
         while s.last() == Some(&0) {
             s.pop();
         }
         s
     }
     fn inband(&mut self) -> Vec<u8> {
-        let n = self.u32();
-        // SAFETY: as u32.
-        let s = unsafe { core::slice::from_raw_parts(self.p_, n as usize) }.to_vec();
-        self.p_ = self.p_.wrapping_add(((n + 3) & !3u32) as usize);
-        s
+        let n = self.u32() as usize;
+        self.take(n).to_vec()
     }
     fn scalars(&mut self) -> Vec<u64> {
-        let n = self.u32();
-        let mut v = vec![0u64; n as usize];
-        if n != 0 {
-            // SAFETY: as u32.
-            unsafe { core::ptr::copy_nonoverlapping(self.p_, v.as_mut_ptr() as *mut u8, n as usize * 8) };
-        }
-        self.p_ = self.p_.wrapping_add(n as usize * 8);
-        v
+        let n = self.u32() as usize;
+        self.take(n * 8).chunks_exact(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap())).collect()
     }
 
     fn interest(&mut self, type_: &mut Vec<u8>, refs: &mut [u64; 8], wide: bool) -> bool {
@@ -7559,8 +7557,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let buf = rd.u64();
                 let bufsize = rd.u64();
                 if buf != 0 && bufsize >= bytes.len() as u64 {
-                    // SAFETY: caller-supplied guest output buffer of bufsize bytes.
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
+                    if !crate::trap::copy_out(buf, bytes.as_ptr().cast(), bytes.len()) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
+                    }
                     ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
@@ -7611,8 +7611,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let buf = rd.u64();
                 let bufsize = rd.u64();
                 if buf != 0 && bufsize >= bytes.len() as u64 {
-                    // SAFETY: caller-supplied guest output buffer of bufsize bytes.
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
+                    if !crate::trap::copy_out(buf, bytes.as_ptr().cast(), bytes.len()) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
+                    }
                     ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
@@ -9539,12 +9541,14 @@ mod tests {
         reply_cstr(&mut property, b"");
         reply_cstr(&mut property, b"bootstage");
         property.u32(0);
-        let mut buffer = [0u8; 32];
-        property.u64(buffer.as_mut_ptr() as u64);
-        property.u64(buffer.len() as u64);
+        let page = crate::vm::test_guest_page();
+        property.u64(page);
+        property.u64(32);
         call(Kobj::kIoObject, control, 2889, &property.payload);
         let mut stage = Value::default();
-        assert!(BinParser::new(&buffer).parse(&mut stage));
+        // SAFETY: the reply occupies the first 32 bytes of the test guest mapping.
+        let buffer = unsafe { core::slice::from_raw_parts(page as *const u8, 32) };
+        assert!(BinParser::new(buffer).parse(&mut stage));
         assert_eq!((stage.t, stage.bits, stage.num), (T::kNumber, 32, u64::from(baseband::bootstage())));
 
         let check_client = |node, class: &[u8]| {
@@ -9855,6 +9859,31 @@ mod tests {
         assert!(!equal(&vstr(b"D27AP"), &vbytes(b"D28AP\0")));
     }
 
+    #[test]
+    fn reader_bounds_inline_fields_and_binary_nesting() {
+        for len in 0..=12 {
+            let buf = [0xff; 12];
+            let rq = Request { data: buf.as_ptr(), data_size: len, ..Default::default() };
+            assert!(Reader::new(&rq).cstr().is_empty());
+            assert!(Reader::new(&rq).inband().is_empty());
+            assert!(Reader::new(&rq).scalars().is_empty());
+            if len < 8 {
+                assert_eq!(Reader::new(&rq).u64(), 0)
+            }
+        }
+        let buf = [1, 0, 0, 0, b'a'];
+        let mut rd = Reader::new(&Request { data: buf.as_ptr(), data_size: 5, ..Default::default() });
+        assert_eq!(rd.inband(), b"a");
+        assert_eq!(rd.left(), 0);
+        for depth in [64, 65] {
+            let mut bytes = vec![0xd3, 0, 0, 0];
+            for _ in 0..depth {
+                bytes.extend_from_slice(&0x82000001u32.to_le_bytes())
+            }
+            bytes.extend_from_slice(&0x8b000001u32.to_le_bytes());
+            assert_eq!(BinParser::new(&bytes).parse(&mut Value::default()), depth == 64);
+        }
+    }
     #[test]
     fn reader_interest_narrow_and_wide() {
         let mut buf = Vec::new();
@@ -11230,13 +11259,15 @@ mod tests {
             reply_cstr(&mut req, b"IOService");
             reply_cstr(&mut req, key);
             req.u32(3); // kIORegistryIterateRecursively | kIORegistryIterateParents
-            let mut buf = [0u8; 64];
-            req.u64(buf.as_mut_ptr() as u64);
-            req.u64(buf.len() as u64);
+            let page = crate::vm::test_guest_page();
+            req.u64(page);
+            req.u64(64);
             let reply = call(Kobj::kIoObject, accel, 2889, &req.payload);
             assert_eq!(reply.ret, 0);
             let mut val = Value::default();
-            assert!(BinParser::new(&buf).parse(&mut val));
+            // SAFETY: the reply occupies the first 64 bytes of the test guest mapping.
+            let buf = unsafe { core::slice::from_raw_parts(page as *const u8, 64) };
+            assert!(BinParser::new(buf).parse(&mut val));
             assert_eq!(val.t, T::kData);
             assert_eq!(val.s, expected.to_le_bytes());
         }
