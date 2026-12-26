@@ -4300,7 +4300,27 @@ fn xattr_name(darwin_name: &CStr, out: &mut [u8]) -> c_int {
 }
 
 unsafe fn do_utimes(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
-    let mut tv = [zeroed::<libc::timeval>(); 2];
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // Darwin resolves and holds the named vnode before reading the timestamps.
+    // An absent file therefore takes precedence over a bad times pointer.
+    let held = if n == B_utimes {
+        if let Err(e) = metadata_at(d::AT_FDCWD_, a[0], 0, hp) {
+            return Sys::fail(e);
+        }
+        if crate::bsd::sandbox::host_path_denied(cbuf(hp), true) {
+            return Sys::fail(d::EPERM_);
+        }
+        if d::is_read_only_host_path(cbuf(hp)) {
+            return Sys::fail(d::EROFS_);
+        }
+        let fd = libc::open(hp.as_ptr().cast(), libc::O_PATH | libc::O_CLOEXEC);
+        if fd < 0 {
+            return Sys::fail(d::err(errno()));
+        }
+        Some(OwnedFd::from_raw_fd(fd))
+    } else {
+        None
+    };
     let mut ts = [zeroed::<libc::timespec>(); 2];
     let has_times = a[1] != 0;
     if has_times {
@@ -4311,29 +4331,21 @@ unsafe fn do_utimes(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
         let Ok([(sec0, usec0), (sec1, usec1)]) = crate::jailbreak::decode_darwin_timeval_pair(&raw) else {
             return Sys::fail(d::EINVAL_);
         };
-        tv[0] = libc::timeval { tv_sec: sec0 as libc::time_t, tv_usec: usec0 as libc::suseconds_t };
-        tv[1] = libc::timeval { tv_sec: sec1 as libc::time_t, tv_usec: usec1 as libc::suseconds_t };
         ts[0] = libc::timespec { tv_sec: sec0 as libc::time_t, tv_nsec: (i64::from(usec0) * 1000) as libc::c_long };
         ts[1] = libc::timespec { tv_sec: sec1 as libc::time_t, tv_nsec: (i64::from(usec1) * 1000) as libc::c_long };
     }
-    if n == B_futimes {
+    let times = if has_times { ts.as_ptr() } else { null() };
+    if let Some(held) = held {
+        let mut name = [0u8; 32];
+        libc::snprintf(name.as_mut_ptr().cast(), name.len(), c"/proc/self/fd/%d".as_ptr(), held.as_raw_fd());
+        host(libc::utimensat(libc::AT_FDCWD, name.as_ptr().cast(), times, 0))
+    } else {
         let fd = a[0] as c_int;
         if d::is_read_only_fd(fd) {
             return Sys::fail(d::EROFS_);
         }
-        return host(libc::futimens(fd, if has_times { ts.as_ptr() } else { null() }));
+        host(libc::futimens(fd, times))
     }
-    let e = at(d::AT_FDCWD_, a[0], true, hp, None);
-    if e != 0 {
-        return Sys::fail(e);
-    }
-    if crate::bsd::sandbox::host_path_denied(cbuf(hp), true) {
-        return Sys::fail(d::EPERM_);
-    }
-    if d::is_read_only_host_path(cbuf(hp)) {
-        return Sys::fail(d::EROFS_);
-    }
-    host(libc::utimes(hp.as_ptr().cast(), if has_times { tv.as_ptr() } else { null() }))
 }
 
 /// macOS `Quarantine` MAC syscall calls 80..=83 (`qtn_file_init_with_path` / `apply_to_path` /

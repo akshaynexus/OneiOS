@@ -1218,6 +1218,25 @@ mod tests {
     }
 
     #[test]
+    fn utimes_resolves_the_path_before_copying_timevals() {
+        use crate::gen::{B_futimes, B_utimes};
+        use std::os::unix::fs::MetadataExt;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let file = test_root().join("private/var/mobile/utimes");
+        std::fs::write(&file, b"x").unwrap();
+        let path = guest_name(c"/private/var/mobile/utimes");
+        let missing = guest_name(c"/private/var/mobile/utimes-missing");
+        assert_eq!(syscall(B_utimes, &[missing, 1]), Sys::fail(darwin::ENOENT_));
+        assert_eq!(syscall(B_utimes, &[path, 1]), Sys::fail(darwin::EFAULT_));
+        assert_eq!(syscall(B_futimes, &[u64::MAX, 1]), Sys::fail(darwin::EFAULT_));
+        assert_eq!(syscall(B_utimes, &[path, in_guest(&[111i64, 123, 222, 456])]), Sys::ok(0));
+        let meta = file.metadata().unwrap();
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (222, 456000));
+    }
+
+    #[test]
     fn metadata_trailing_slash_requires_a_directory_even_for_lstat() {
         use crate::gen::{B_fstatat64, B_getattrlist, B_getattrlistat, B_lstat64, B_lstat64_extended, B_stat64};
         let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
