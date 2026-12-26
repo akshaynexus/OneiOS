@@ -21,6 +21,7 @@ use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use xnuhost_abi::wifi::{scan_ies, MAX_SCAN_IES};
 
 use crate::trap::{copy_in, copy_out, Sys};
 use crate::{commpage, darwin as d};
@@ -115,6 +116,8 @@ pub const IOC_VIRTUAL_IF_STATE: i32 = 503;
 /// The 24A446 scan record (2280 bytes): the 1164-byte `apple80211_scan_result`, a longer element area, the tail with
 /// TIMESTAMP (0x8d0, continuous-clock ns) and PHY_MODE (0x8e0).
 pub const SCAN_RECORD27: usize = 2280;
+const SCAN_IE_OFFSET: usize = 140;
+const _: () = assert!(SCAN_IE_OFFSET + MAX_SCAN_IES <= SCAN_RECORD_TIMESTAMP);
 pub const SCAN_RESULT_LEN: usize = 1164;
 pub const SCAN_RECORD_TIMESTAMP: usize = 0x8d0;
 pub const SCAN_RECORD_PHY_MODE: usize = 0x8e0;
@@ -608,7 +611,7 @@ pub fn security_of(ies: &[u8]) -> Option<Security> {
 
 /// The host includes time in its cache up to GET_SCAN. Anchor each page on receipt so slow readers
 /// advance AGE without moving TIMESTAMP or charging the host's cache time twice.
-fn scan_record(e: &ScanEntry, received_ns: u64, now_ns: u64) -> Vec<u8> {
+fn scan_record(e: &ScanEntry, received_ns: u64, now_ns: u64, capacity: usize) -> Vec<u8> {
     let mut r = vec![0u8; SCAN_RECORD27];
     let ch = channel_of(u32::from(e.freq_mhz));
     put_ne(&mut r, 0, &1u32.to_ne_bytes());
@@ -634,9 +637,11 @@ fn scan_record(e: &ScanEntry, received_ns: u64, now_ns: u64) -> Vec<u8> {
     let seen = received_ns.saturating_sub(age_ms * 1_000_000);
     let age = (age_ms + now_ns.saturating_sub(received_ns) / 1_000_000).min(u64::from(u32::MAX)) as u32;
     put_ne(&mut r, 0x84, &age.to_ne_bytes());
-    let ies = &e.ies[..e.ies.len().min(1024)];
+    // Older hosts may end a packet in the middle of an element. The
+    // record's advertised length must also fit the caller's actual buffer.
+    let ies = scan_ies(&e.ies, capacity.saturating_sub(SCAN_IE_OFFSET));
     put_ne(&mut r, 138, &(ies.len() as u16).to_ne_bytes());
-    r[140..140 + ies.len()].copy_from_slice(ies);
+    r[SCAN_IE_OFFSET..SCAN_IE_OFFSET + ies.len()].copy_from_slice(ies);
     put_ne(&mut r, SCAN_RECORD_TIMESTAMP, &seen.to_ne_bytes());
     put_ne(&mut r, SCAN_RECORD_PHY_MODE, &phy_mode_of(u32::from(e.freq_mhz), &e.ies).to_ne_bytes());
     r
@@ -644,7 +649,7 @@ fn scan_record(e: &ScanEntry, received_ns: u64, now_ns: u64) -> Vec<u8> {
 
 /// APPLE80211_IOC_CURRENT_NETWORK: the joined network's record (its scan entry's elements when the last scan has
 /// it), seen now.
-pub fn current_network_record(st: &WifiState, seen: Option<&ScanEntry>, now_ns: u64) -> Vec<u8> {
+pub fn current_network_record(st: &WifiState, seen: Option<&ScanEntry>, now_ns: u64, capacity: usize) -> Vec<u8> {
     // A station sample may arrive after ASSOC_DONE. Only borrow measurements
     // from this exact AP, never a same-name neighbor or the previous association.
     let seen = seen.filter(|e| st.bssid != [0; 6] && e.bssid == st.bssid && e.ssid == st.ssid);
@@ -671,7 +676,7 @@ pub fn current_network_record(st: &WifiState, seen: Option<&ScanEntry>, now_ns: 
         e.noise_dbm = st.noise_dbm as i16;
     }
     e.age_ms = 0;
-    scan_record(&e, now_ns, now_ns)
+    scan_record(&e, now_ns, now_ns, capacity)
 }
 
 /// APPLE80211_IOC_CHANNELS_INFO (10016 bytes): count at 0x0c, per channel the number at 0x32e+i, DFS 0x64e+i, 40 MHz
@@ -915,6 +920,7 @@ static CTL_CONNECTED_SAID: AtomicBool = AtomicBool::new(false);
 static EV_CONNECTED_SAID: AtomicBool = AtomicBool::new(false);
 static FIRST_POWER_SAID: AtomicBool = AtomicBool::new(false);
 static FIRST_SCAN_SAID: AtomicBool = AtomicBool::new(false);
+static FIRST_SCAN_RESULT_SAID: AtomicBool = AtomicBool::new(false);
 static FIRST_JOIN_SAID: AtomicBool = AtomicBool::new(false);
 static ASSOC_REJECT_LOGGED: AtomicU64 = AtomicU64::new(0);
 
@@ -1339,19 +1345,23 @@ pub(crate) fn link_state(fallback: impl FnOnce() -> WifiState) -> WifiState {
     state_inner(true, fallback)
 }
 
-fn request_get(ty: i32, fallback: impl FnOnce() -> WifiState) -> Answer {
+fn request_get(ty: i32, capacity: usize, fallback: impl FnOnce() -> WifiState) -> Answer {
     // wifid drains the independent background batch before a foreground scan.
     // We do no offloaded scans. End its empty cursor without querying the radio
     // or consuming/restarting the foreground reader (iDroid d0164e72).
     if ty == IOC_BATCH_SCAN_RESULT {
         return Answer::Err(d::EIO_);
     }
+    // Reject a missing or undersized header before advancing the live cursor.
+    if matches!(ty, IOC_SCAN_RESULT | IOC_CURRENT_NETWORK) && capacity < SCAN_IE_OFFSET {
+        return Answer::Err(d::EINVAL_);
+    }
     // Control Center and Settings can hold separate command and event sockets.
     // Refresh association identity before consulting scan records. A visible AP
     // can remain in the scan after DISASSOCIATE. Other gets share the snapshot.
     let fresh = matches!(ty, IOC_POWER | IOC_ASSOCIATE_RESULT | IOC_STATE | IOC_SSID | IOC_BSSID | IOC_CURRENT_NETWORK);
     let st = if fresh { link_state(fallback) } else { state(fallback) };
-    get(ty, &st)
+    get(ty, &st, capacity)
 }
 
 fn invalidate_state() {
@@ -1484,11 +1494,11 @@ impl ScanView {
     }
 }
 
-fn next_scan_record(tid: libc::pid_t, st: &WifiState) -> Option<Vec<u8>> {
+fn next_scan_record(tid: libc::pid_t, st: &WifiState, capacity: usize) -> Option<Vec<u8>> {
     let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     v.observe_power(st);
     let sample = v.next(tid, fetch_scan)?;
-    Some(scan_record(&sample.entry, sample.received_ns, guest_continuous_ns()))
+    Some(scan_record(&sample.entry, sample.received_ns, guest_continuous_ns(), capacity))
 }
 
 fn scan_entry_of(st: &WifiState) -> Option<ScanEntry> {
@@ -1524,7 +1534,7 @@ fn guest_continuous_ns() -> u64 {
 }
 
 /// A get of `ty` with `st` (SCAN_RESULT and CURRENT_NETWORK read the scan list).
-pub fn get(ty: i32, st: &WifiState) -> Answer {
+pub fn get(ty: i32, st: &WifiState, capacity: usize) -> Answer {
     match ty {
         IOC_CARD_CAPABILITIES => Answer::Bytes(live_card_caps().to_vec()),
         IOC_SCAN_RESULT => {
@@ -1533,7 +1543,7 @@ pub fn get(ty: i32, st: &WifiState) -> Answer {
             }
             // SAFETY: gettid has no precondition.
             let tid = unsafe { libc::gettid() };
-            match next_scan_record(tid, st) {
+            match next_scan_record(tid, st, capacity) {
                 Some(record) => Answer::Out(record),
                 None => Answer::Err(d::EIO_), // after the last record
             }
@@ -1547,7 +1557,7 @@ pub fn get(ty: i32, st: &WifiState) -> Answer {
                 return Answer::Err(d::ENOENT_);
             }
             let seen = scan_entry_of(st);
-            Answer::Out(current_network_record(st, seen.as_ref(), guest_continuous_ns()))
+            Answer::Out(current_network_record(st, seen.as_ref(), guest_continuous_ns(), capacity))
         }
         _ => {
             if !known_get(ty) {
@@ -1699,7 +1709,8 @@ pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> S
             Err(e) => Sys::fail(e),
         };
     }
-    let rc = match request_get(rq.req_type, fallback) {
+    let capacity = if rq.req_data == 0 { 0 } else { rq.req_len as usize };
+    let rc = match request_get(rq.req_type, capacity, fallback) {
         Answer::Err(e) => Err(e),
         Answer::Value(v) => {
             if rq.req_len == 0 || rq.req_data == 0 {
@@ -1727,7 +1738,12 @@ pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> S
         }
     };
     match rc {
-        Ok(()) if copy_out(arg, (&raw const rq).cast(), core::mem::size_of::<Apple80211Req>()) => Sys::ok(0),
+        Ok(()) if copy_out(arg, (&raw const rq).cast(), core::mem::size_of::<Apple80211Req>()) => {
+            if rq.req_type == IOC_SCAN_RESULT && !FIRST_SCAN_RESULT_SAID.swap(true, Ordering::Relaxed) {
+                logf!("ikernel: wifi: first SCAN_RESULT delivered (%zu bytes)", capacity.min(SCAN_RECORD27));
+            }
+            Sys::ok(0)
+        }
         Ok(()) => Sys::fail(d::EFAULT_),
         Err(e) => Sys::fail(e),
     }
@@ -1807,7 +1823,8 @@ pub fn userclient_request(
         set_with_val(rq.req_type, &in_payload[..len], req_len, has_payload, rq.req_val)?;
         return Ok(Vec::new());
     }
-    let mut bytes = match request_get(rq.req_type, fallback) {
+    let capacity = if req_len == 0 { out_cap } else { out_cap.min(req_len as usize) };
+    let mut bytes = match request_get(rq.req_type, capacity, fallback) {
         Answer::Err(e) => return Err(e),
         Answer::Value(v) => {
             if out_cap >= 8 {
@@ -2157,7 +2174,7 @@ mod tests {
     #[test]
     fn scan_age_advances_only_since_page_receipt_and_timestamp_stays_fixed() {
         let fields = |age_ms, received_ns, now_ns| {
-            let r = scan_record(&ScanEntry { age_ms, ..ScanEntry::default() }, received_ns, now_ns);
+            let r = scan_record(&ScanEntry { age_ms, ..ScanEntry::default() }, received_ns, now_ns, SCAN_RECORD27);
             (
                 u32::from_ne_bytes(r[0x84..0x88].try_into().unwrap()),
                 u64::from_ne_bytes(r[0x8d0..0x8d8].try_into().unwrap()),
@@ -2218,6 +2235,29 @@ mod tests {
     }
 
     #[test]
+    fn scan_records_keep_complete_elements_beyond_the_legacy_limit() {
+        let mut ies = b"\x00\x04Cafe".to_vec();
+        let mut vendor = vec![221, 251];
+        vendor.resize(253, 0);
+        for _ in 0..4 {
+            ies.extend_from_slice(&vendor);
+        }
+        assert_eq!(ies.len(), 1018);
+        ies.extend_from_slice(&RSN_WPA2_PSK_CCMP);
+        let end = ies.len();
+        ies.extend_from_slice(&[221, 6, 1, 2]); // an incomplete final element from an older host
+        let entry = ScanEntry { ies, ssid: b"Cafe".to_vec(), ..Default::default() };
+        let record = scan_record(&entry, 123, 123, SCAN_RECORD27);
+        assert_eq!(usize::from(le_u16(&record, 138)), end);
+        assert_eq!(&record[140..140 + end], &entry.ies[..end]);
+        assert_eq!(security_of(&record[140..140 + end]), Some(WPA2_PERSONAL));
+        assert_eq!(&record[140 + end..140 + end + 4], &[0; 4]);
+        let short = scan_record(&entry, 123, 123, 140 + 1024);
+        assert_eq!(le_u16(&short, 138), 1018);
+        assert_eq!(&short[140 + 1018..140 + 1024], &[0; 6]);
+    }
+
+    #[test]
     fn scan_records_and_pages_have_the_24a446_layout() {
         // An HT + VHT + HE 5 GHz network with OFDM rates.
         let ies = vec![0, 4, b'C', b'a', b'f', b'e', 1, 4, 0x8c, 0x12, 0x98, 0x24, 45, 1, 0, 191, 1, 0, 255, 2, 35, 0];
@@ -2232,7 +2272,7 @@ mod tests {
             age_ms: 1500,
             ies: ies.clone(),
         };
-        let r = scan_record(&e, 10_000_000_000, 10_000_000_000);
+        let r = scan_record(&e, 10_000_000_000, 10_000_000_000, SCAN_RECORD27);
         assert_eq!(r.len(), SCAN_RECORD27);
         assert_eq!(words(&r[..16]), vec![1, 1, 149, 0x12]);
         assert_eq!(i16::from_ne_bytes([r[22], r[23]]), -60);
@@ -2260,20 +2300,20 @@ mod tests {
             keyed: true,
             ..WifiState::default()
         };
-        let cur = current_network_record(&st, Some(&e), 5_000);
+        let cur = current_network_record(&st, Some(&e), 5_000, SCAN_RECORD27);
         assert_eq!(
             (i16::from_ne_bytes([cur[22], cur[23]]), u32::from_ne_bytes(cur[0x84..0x88].try_into().unwrap())),
             (-48, 0)
         );
         assert_eq!(u64::from_ne_bytes(cur[0x8d0..0x8d8].try_into().unwrap()), 5_000);
-        let bare = current_network_record(&st, None, 5_000);
+        let bare = current_network_record(&st, None, 5_000, SCAN_RECORD27);
         assert_eq!((bare[0x60], bare[34]), (4, 8), "without a scan entry: the name and an OFDM rate set");
         // A keyed join without its scan entry is not described as WEP: privacy plus an RSN element.
         let len = usize::from(u16::from_ne_bytes([bare[138], bare[139]]));
         assert_eq!(u16::from_ne_bytes([bare[26], bare[27]]) & 0x0010, 0x0010);
         assert_eq!(security_of(&bare[140..140 + len]), Some(WPA2_PERSONAL));
         let open = WifiState { keyed: false, ..st.clone() };
-        let open = current_network_record(&open, None, 5_000);
+        let open = current_network_record(&open, None, 5_000, SCAN_RECORD27);
         let len = usize::from(u16::from_ne_bytes([open[138], open[139]]));
         assert_eq!((u16::from_ne_bytes([open[26], open[27]]) & 0x0010, security_of(&open[140..140 + len])), (0, None));
 
@@ -2316,7 +2356,7 @@ mod tests {
             ..ScanEntry::default()
         };
         let reading = |state: &WifiState, entry: Option<&ScanEntry>| {
-            let record = current_network_record(state, entry, 123);
+            let record = current_network_record(state, entry, 123, SCAN_RECORD27);
             let signed = |at| i16::from_ne_bytes([record[at], record[at + 1]]);
             assert_eq!(&record[28..34], &state.bssid);
             (ne_u32_at(&record, 8), signed(22), signed(18), signed(20))
@@ -2432,7 +2472,7 @@ mod tests {
     #[test]
     fn card_caps_returns_bytes_channel_handles_6ghz_ch2_and_scan_ssid_parses_directed_probes() {
         let st = WifiState::decode(&state_bytes()).unwrap();
-        assert_eq!(get(IOC_CARD_CAPABILITIES, &st), Answer::Bytes(card_caps().to_vec()));
+        assert_eq!(get(IOC_CARD_CAPABILITIES, &st, 0), Answer::Bytes(card_caps().to_vec()));
 
         // 6 GHz channel 2 (5935 MHz) must not underflow; 5955 MHz is channel 1.
         assert_eq!(channel_of(5935), [1, 2, 0x2 | 0x10 | 0x2000]);
@@ -2609,7 +2649,7 @@ mod tests {
         // with guest ticks so a Linux uptime timestamp cannot pass even on a fast host.
         for (ty, age) in [(IOC_SCAN_RESULT, 125u64), (IOC_CURRENT_NETWORK, 0)] {
             let before = crate::commpage::absolute_time() * 125 / 3;
-            let Answer::Out(record) = get(ty, &st) else { panic!("missing scan record") };
+            let Answer::Out(record) = get(ty, &st, SCAN_RECORD27) else { panic!("missing scan record") };
             let after = crate::commpage::absolute_time() * 125 / 3;
             let seen = u64::from_ne_bytes(record[0x8d0..0x8d8].try_into().unwrap());
             // The scan can predate this test process. CoreWiFi timestamps
@@ -2619,7 +2659,7 @@ mod tests {
             let latest = after.saturating_sub(age_ns);
             assert!((earliest..=latest).contains(&seen), "req {ty}: {seen} outside {earliest}..={latest}");
         }
-        assert_eq!(get(IOC_SCAN_RESULT, &st), Answer::Err(d::EIO_));
+        assert_eq!(get(IOC_SCAN_RESULT, &st, SCAN_RECORD27), Answer::Err(d::EIO_));
         assert_eq!(set(IOC_POWER, &u32s(&[1, 1, 0, 0, 0, 0]), 24), Ok(()));
         assert_eq!(set(IOC_SCAN_REQ, &[], 0), Err(50));
         let mut req = vec![0u8; ASSOC_REQUEST27_LEN as usize];
@@ -2632,7 +2672,7 @@ mod tests {
         assert_eq!(set(25, &[], 0), Err(d::EOPNOTSUPP_), "refused set: never sent");
         assert_eq!(set(564, &[0; 8], 8), Ok(()), "accepted without effect: never sent");
         // SCAN_RESULT: an empty list ends at once with EIO.
-        assert_eq!(get(IOC_SCAN_RESULT, &st), Answer::Err(d::EIO_));
+        assert_eq!(get(IOC_SCAN_RESULT, &st, SCAN_RECORD27), Answer::Err(d::EIO_));
 
         let ops: Vec<u16> = asked.lock().unwrap().iter().map(|(op, _)| *op).collect();
         assert_eq!(
@@ -2862,6 +2902,8 @@ mod tests {
         };
         assert_eq!(read(IOC_BATCH_SCAN_RESULT), Err(d::EIO_));
         assert_eq!(set(IOC_SCAN_REQ, &[], 0), Ok(()));
+        let short = Apple80211Req { req_type: IOC_SCAN_RESULT, ..Default::default() };
+        assert_eq!(userclient_request(false, &short, &[], 139, WifiState::default), Err(d::EINVAL_));
         let network = read(IOC_SCAN_RESULT).unwrap();
         assert_eq!(&network[0x60..0x65], b"\x04Home");
         assert_eq!(read(IOC_BATCH_SCAN_RESULT), Err(d::EIO_));
@@ -2985,7 +3027,11 @@ mod tests {
             (masked.ipv4, masked.prefix, masked.gateway, masked.mac, masked.country),
             (live.ipv4, live.prefix, live.gateway, live.mac, live.country,)
         );
-        assert_eq!(get(IOC_SCAN_RESULT, &masked), Answer::Err(d::EIO_), "no scan entries while powered off");
+        assert_eq!(
+            get(IOC_SCAN_RESULT, &masked, SCAN_RECORD27),
+            Answer::Err(d::EIO_),
+            "no scan entries while powered off"
+        );
         assert_eq!(apply_guest_power(live.clone(), true), live);
 
         let dir = std::env::temp_dir().join(format!("oneios-ik-wifi-pwr-{}", std::process::id()));
@@ -3134,9 +3180,9 @@ mod tests {
         assert_eq!(ioctl_power_get(), 0, "guest immediately sees Wi-Fi off");
         let st_off = state(WifiState::default);
         assert!(!st_off.powered && st_off.ssid.is_empty());
-        assert_eq!(get(IOC_SSID, &st_off), Answer::Err(d::ENOENT_));
-        assert_eq!(get(IOC_CURRENT_NETWORK, &st_off), Answer::Err(d::ENOENT_));
-        assert_eq!(get(IOC_SCAN_RESULT, &st_off), Answer::Err(d::EIO_));
+        assert_eq!(get(IOC_SSID, &st_off, 32), Answer::Err(d::ENOENT_));
+        assert_eq!(get(IOC_CURRENT_NETWORK, &st_off, SCAN_RECORD27), Answer::Err(d::ENOENT_));
+        assert_eq!(get(IOC_SCAN_RESULT, &st_off, SCAN_RECORD27), Answer::Err(d::EIO_));
         assert_eq!(*power_sets.lock().unwrap(), vec![0]);
 
         // Truncated and unmapped payloads must fail EINVAL/EFAULT without changing state or notifying host.

@@ -3140,6 +3140,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   off/on. Older hosts leave the word zero. The worker performs the matching
   radio operations in order. If a power change fails it reconciles the
   visible switch unless a newer request supersedes it.
+  The [native scan protocol](port-handoff/wifi-autojoin.md#s26-ultra-on-24c69)
+  carries up to 2,048 bytes of complete information elements per network. Each
+  page still fits one 32 KiB control packet. The first successful BSD scan
+  copy per process logs its size without network names or addresses.
   A private eventfd interrupts the worker's DHCP receive wait on leave,
   power-off, replacement join, loss of the selected link or teardown.
   This covers discovery, renewal and rebinding. The next association

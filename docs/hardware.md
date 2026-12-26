@@ -269,7 +269,9 @@ then confirm `phone ikernel status` shows an address, gateway and DNS servers.
 
 On the [S26 Ultra running 24C69](port-handoff/wifi-autojoin.md#s26-ultra-on-24c69),
 iOS requests a background scan batch before its first live scan. Native iKernel
-returns the end of an empty batch without consuming any live results. Both the
+returns the end of an empty batch without consuming any live results. The live
+scan and current network records now hold up to 2,048 bytes of whole information
+elements, so the old 1,024-byte cutoff cannot split a security field. Both the
 BSD and IO80211 paths passed host tests. On-device association remains unverified.
 
 The Wi-Fi control socket and the Apple80211 event socket deliver messages independently.

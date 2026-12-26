@@ -49,6 +49,7 @@ use onebridges::wifi::{chip, wlan};
 use onecell::data::HostLink;
 use onecell::uplink::{kind_of, Kind as UplinkKind};
 use xh_core::{loge, logi};
+use xnuhost_abi::wifi::{scan_ies, MAX_SCAN_IES};
 
 /// Dedicated Linux routing table owned exclusively by `ikernel` takeover sessions.
 pub const TABLE_IKERNEL: u32 = 208;
@@ -2865,7 +2866,7 @@ fn path_exists(p: &str) -> bool {
 //   19 CURRENT_BSS ()                     -> GET_SCAN page for the actual association only
 //
 // A GET_SCAN entry: [6] bssid, u8 ssid_len, [32] ssid, i16 rssi, i16 noise, u16 freq_mhz, u16 beacon_interval,
-// u16 capability, u32 age_ms, u16 ie_len, ie_len bytes of information elements (at most CTL_MAX_IES).
+// u16 capability, u32 age_ms, u16 ie_len, ie_len bytes of whole information elements (at most MAX_SCAN_IES).
 
 /// The control socket's name under the scratch folder.
 pub const CTL_SOCK_NAME: &str = "wifi.sock";
@@ -2885,7 +2886,6 @@ pub const CTL_REPLY_HDR_LEN: usize = 12;
 pub const CTL_STATE_LEN: usize = 104;
 pub const CTL_JOIN_LEN: usize = 106;
 pub const CTL_SCAN_ENTRY_FIXED: usize = 55;
-pub const CTL_MAX_IES: usize = 1024;
 /// The largest packet either side sends (a GET_SCAN page is cut to fit).
 pub const CTL_MAX_MSG: usize = 32 * 1024;
 
@@ -3191,7 +3191,7 @@ impl JoinRequest {
 }
 
 /// One GET_SCAN entry's bytes.
-fn encode_scan_entry(b: &ScannedBss, elapsed_ms: u32, out: &mut Vec<u8>) {
+fn encode_scan_entry(b: &ScannedBss, ies: &[u8], elapsed_ms: u32, out: &mut Vec<u8>) {
     out.extend_from_slice(&b.bssid);
     let ssid = b.ssid.as_bytes();
     let n = ssid.len().min(32);
@@ -3207,7 +3207,6 @@ fn encode_scan_entry(b: &ScannedBss, elapsed_ms: u32, out: &mut Vec<u8>) {
     // Missing SEEN_MS_AGO: the dump is our first observation. Reserve MAX for unknown on the wire.
     let age_ms = if b.age_ms == u32::MAX { 0 } else { b.age_ms };
     put_u32(out, age_ms.saturating_add(elapsed_ms).min(u32::MAX - 1));
-    let ies = &b.ies[..b.ies.len().min(CTL_MAX_IES)];
     put_u16(out, ies.len() as u16);
     out.extend_from_slice(ies);
 }
@@ -3222,11 +3221,12 @@ fn encode_scan_page(generation: u32, list: &[ScannedBss], start: usize, elapsed:
     put_u32(&mut out, 0);
     let mut count = 0u32;
     for b in list.iter().skip(start) {
-        let need = CTL_SCAN_ENTRY_FIXED + b.ies.len().min(CTL_MAX_IES);
+        let ies = scan_ies(&b.ies, MAX_SCAN_IES);
+        let need = CTL_SCAN_ENTRY_FIXED + ies.len();
         if CTL_REPLY_HDR_LEN + out.len() + need > CTL_MAX_MSG {
             break;
         }
-        encode_scan_entry(b, elapsed_ms, &mut out);
+        encode_scan_entry(b, ies, elapsed_ms, &mut out);
         count += 1;
     }
     out[12..16].copy_from_slice(&count.to_le_bytes());
@@ -6011,6 +6011,22 @@ mod tests {
     }
 
     #[test]
+    fn scan_wire_preserves_long_elements_and_omits_partial_tails() {
+        let mut vendor = vec![221, 254];
+        vendor.resize(256, 0);
+        let mut ap = ScannedBss { ies: vendor.repeat(7), ..Default::default() };
+        ap.ies.extend_from_slice(&[1, 1, 12]);
+        let end = ap.ies.len();
+        for tail in [vendor.as_slice(), &[221, 8, 1, 2], &[1]] {
+            ap.ies.truncate(end);
+            ap.ies.extend_from_slice(tail);
+            let page = encode_scan_page(1, std::slice::from_ref(&ap), 0, Duration::ZERO);
+            assert_eq!(usize::from(le_u16(&page, 16 + 53)), end);
+            assert_eq!(&page[16 + CTL_SCAN_ENTRY_FIXED..], &ap.ies[..end]);
+        }
+    }
+
+    #[test]
     fn scan_pages_fit_one_packet_and_continue_where_they_stopped() {
         let list: Vec<ScannedBss> = (0..64u8)
             .map(|i| ScannedBss {
@@ -6019,7 +6035,7 @@ mod tests {
                 rssi_dbm: -40 - i32::from(i),
                 freq_mhz: 2412,
                 age_ms: u32::from(i),
-                ies: vec![i; 1500], // cut to CTL_MAX_IES on the wire
+                ies: [221, 2, i, i].repeat(600), // more than a full iOS 27.3 record
                 beacon_interval: 100,
                 capability: 0x431,
             })
@@ -6035,7 +6051,7 @@ mod tests {
         assert_eq!(le_u16(e, 39) as i16, -40);
         assert_eq!(le_u16(e, 43), 2412);
         assert_eq!((le_u16(e, 45), le_u16(e, 47)), (100, 0x431));
-        assert_eq!(le_u16(e, 53) as usize, CTL_MAX_IES);
+        assert_eq!(le_u16(e, 53) as usize, MAX_SCAN_IES);
         let p1 = encode_scan_page(3, &list, count as usize, Duration::from_millis(7000));
         assert_eq!(le_u32(&p1, 16 + 49), count + 7000);
         assert_eq!(le_u32(&p1, 8), count);

@@ -2783,7 +2783,7 @@ mod tests {
         );
         assert_eq!(wifi::answer_get(wifi::IOC_STATE, &st), wifi::Answer::Value(4));
         assert_eq!(wifi::answer_get(wifi::IOC_RATE, &st), wifi::Answer::Value(1200));
-        let rec = wifi::current_network_record(&st, None, 123_456_789);
+        let rec = wifi::current_network_record(&st, None, 123_456_789, wifi::SCAN_RECORD27);
         assert_eq!((rec.len(), rec[0x60], &rec[0x61..0x69], &rec[28..34]), (2280, 8, &b"MyHome6E"[..], &st.bssid[..]));
         assert_eq!(u64::from_ne_bytes(rec[0x8d0..0x8d8].try_into().unwrap()), 123_456_789);
     }
