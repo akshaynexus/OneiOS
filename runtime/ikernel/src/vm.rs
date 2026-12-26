@@ -693,6 +693,11 @@ fn allocate_macos_non_heap(len: u64, addr: u64, align: u64, hi: u64) -> u64 {
     }
 }
 
+fn heap_fits_range(len: u64, align: u64) -> bool {
+    let start = kHeapRangeLo.next_multiple_of(align);
+    start <= kHeapRangeHi && len <= kHeapRangeHi - start
+}
+
 fn map_region(
     addr_io: &mut u64,
     size: u64,
@@ -717,7 +722,12 @@ fn map_region(
     if (flags & 1) != 0 {
         // VM_FLAGS_ANYWHERE
         let heap = is_heap_tag(flags >> 24);
-        if heap {
+        if heap && crate::identity::mac() && !heap_fits_range(len, align) {
+            // Large aligned cages cannot fit even in an empty heap. Fragmentation alone
+            // must never let an ordinary tagged allocation leave the heap range.
+            let hint = if (kHeapRangeHi..hi).contains(&addr) { addr } else { kHeapRangeHi };
+            addr = allocate_in(len, hint, align, kHeapRangeHi, hi, false);
+        } else if heap {
             let hint = if addr >= kHeapRangeLo && addr < kHeapRangeHi { addr } else { kHeapRangeLo };
             addr = allocate_in(len, hint, align, kHeapRangeLo, kHeapRangeHi, false);
         } else if !crate::identity::mac() {
@@ -1343,6 +1353,14 @@ mod tests {
         assert_eq!(mprotect_range(base, kGuestHi), None);
     }
 
+    #[test]
+    fn macos_heap_fit_includes_alignment_loss() {
+        assert!(heap_fits_range(kHeapRangeHi - kHeapRangeLo, kPage));
+        assert!(!heap_fits_range(kHeapRangeHi - kHeapRangeLo + kPage, kPage));
+        assert!(heap_fits_range(6 << 30, 8 << 30));
+        assert!(!heap_fits_range((6 << 30) + kPage, 8 << 30));
+        assert!(!heap_fits_range(kPage, 32 << 30));
+    }
     #[test]
     fn macos_large_non_heap_allocation_spills_into_192gib_upper_range() {
         if !crate::kevent::tests::isolated_kevent_test() {
