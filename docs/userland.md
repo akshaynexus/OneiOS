@@ -715,7 +715,11 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   `pNN-setup.icloud.com` (`oneios_is_icloud_setup_host_c`); the ones on `_additionalAbsintheHeadersForData:...` and
   `-[AAAbsintheSigner signatureForData:completion:]` take the signature from sapd (`POST /nac/sign`), and leave the
   header out when sapd has none. Proof lines, from Preferences: `OneiOSICloudSignIn: AALoginAccountRequest uses the
-  provider's machine: 1` and `NAC <n> bytes -> sapd <n> bytes`. Not phone-booted yet.
+  provider's machine: 1` and `NAC <n> bytes -> sapd <n> bytes`. On the same phone, later that day, both lines were
+  there (`NAC 676 bytes -> sapd 1205 bytes`) and the answer changed to HTTP 409, `ICLOUD_UNSUPPORTED_DEVICE` in
+  Settings. sapd had signed with the OS X 10.9 AOSKit engine, the only one `sapd kit-fetch` installed; `tiann/iauth`
+  gets HTTP 200 for this request with the arm64 AppleAccount engine, so `kit-fetch` now installs that one too
+  (docs/sapd.md). Sign-in with it is not phone-booted yet.
 - **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
   `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
   `rw_proc_needs_kc_compat` roster.

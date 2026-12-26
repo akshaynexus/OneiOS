@@ -27,6 +27,13 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    and `oneios-tool sapd native --runtime` stages it alongside CoreFP. The runtime can supply missing
    compatibility libraries and start `oneios-anisetted` even before a kit is installed, unless disabled.
    `oneios-tool image patches` flags a stale `sapd-kit` lacking `oneios-anisetted`
+   then the arm64 `AppleAccount_26A434` beside it (as `sapd nac-fetch` does, about 55 MB of ranged reads). sapd
+   prefers the second one; when it cannot be fetched the command says so and keeps the kit with AOSKit alone.
+   and `oneios-tool sapd native --runtime` stages it alongside CoreFP. If an existing phone's staged `sapd-kit` or
+   image add-on predates `oneios-anisetted` (or has no `sapd-kit` yet, unless explicitly disabled),
+   `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted` and compat shims
+   from the staged runtime's `gpuaddon` so Apple ID works on the first boot after a runtime update without
+   rebuilding the image, while `oneios-tool image patches` flags any stale `sapd-kit` lacking `oneios-anisetted`
    or `AOSKit_x86_64` as `missing` so the OneOS app atomically refreshes it via `sapd-kit <dir> replace`.
    Native `ikernel` injects `liboneios-appleid.dylib` across the full hosted `0124` + `0136` auth, iCloud,
    StoreKit, and `installd` daemon allowlist (host-tested only, #574).
