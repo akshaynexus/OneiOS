@@ -4839,6 +4839,12 @@ fn port_deallocate_locked(name: u32, key: Option<u64>) -> c_int {
             }
             return 0;
         }
+        if (*e).pset {
+            // The name owns the set. Unlink its members without taking their receive rights.
+            destroy_set((*e).port, true);
+            free_name(name);
+            return 0;
+        }
     }
     17
 }
@@ -7713,6 +7719,28 @@ mod tests {
             (*tk).waiters.store(0, Ordering::Relaxed);
         }
         assert!(flushed2.is_empty(), "already-posted port must not amplify task futex wakes");
+    }
+
+    #[test]
+    fn deallocating_one_set_keeps_ready_members_in_other_sets() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let member = port_allocate(1);
+        let first = port_allocate(3);
+        let other = port_allocate(3);
+        assert_eq!(port_insert_member(member, first), 0);
+        assert_eq!(port_insert_member(member, other), 0);
+        assert_eq!(kernel_send(member, 20, &[0; 24], 0), 0);
+        assert_eq!(port_deallocate(first), 0);
+        assert_eq!(port_deallocate(first), 15);
+        assert_eq!(port_type(first, &mut 0), 15);
+        assert!(port_is_receive(member));
+        let mut ready = 0;
+        assert!(peek(other, &mut 0, Some(&mut ready)));
+        assert_eq!(ready, member);
+        assert_eq!(port_deallocate(other), 0);
+        assert!(peek(member, &mut 0, None));
     }
 
     #[test]
