@@ -786,6 +786,52 @@ fn reply_recv_cap(op: gpulink::Op, struct_out_max: u64) -> usize {
     }
 }
 
+/// Take the one optional SCM_RIGHTS descriptor. Even a truncated message can
+/// have installed descriptors in the receiver, including a second FD in the
+/// alignment padding of CMSG_SPACE(sizeof(int)).
+///
+/// SAFETY: reply is the result of recvmsg and owns any descriptors it names.
+unsafe fn take_reply_fd(reply: &libc::msghdr) -> Result<c_int, ()> {
+    let mut got = -1;
+    let mut bad = reply.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
+    // SAFETY: validate each header against the returned control length before walking its payload.
+    unsafe {
+        let mut cm = libc::CMSG_FIRSTHDR(reply);
+        while !cm.is_null() {
+            let off = cm as usize - reply.msg_control as usize;
+            let len = (*cm).cmsg_len as usize;
+            let header = libc::CMSG_LEN(0) as usize;
+            if len < header || len > (reply.msg_controllen as usize).saturating_sub(off) {
+                bad = true;
+                break;
+            }
+            if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
+                let bytes = len - header;
+                bad |= bytes != size_of::<c_int>();
+                for i in 0..bytes / size_of::<c_int>() {
+                    let fd = libc::CMSG_DATA(cm).cast::<c_int>().add(i).read_unaligned();
+                    if fd < 0 {
+                        bad = true;
+                    } else if got == -1 {
+                        got = fd;
+                    } else {
+                        close_fd(fd);
+                        bad = true;
+                    }
+                }
+            }
+            cm = libc::CMSG_NXTHDR(reply, cm);
+        }
+    }
+    if bad {
+        if got >= 0 {
+            close_fd(got);
+        }
+        return Err(());
+    }
+    Ok(got)
+}
+
 /// One request and its reply. The reply's bytes past its header land in `bytes`, a file it
 /// carries in *passed.
 fn exchange(
@@ -847,15 +893,9 @@ fn exchange(
         if n < 0 {
             return false;
         }
-        let mut got: c_int = -1;
-        let mut cm = libc::CMSG_FIRSTHDR(&reply);
-        while !cm.is_null() {
-            if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
-                got = libc::CMSG_DATA(cm).cast::<c_int>().read_unaligned();
-            }
-            cm = libc::CMSG_NXTHDR(&reply, cm);
-        }
-        let mut ok = n >= rp_size as isize && (reply.msg_flags & libc::MSG_TRUNC) == 0;
+        let received = take_reply_fd(&reply);
+        let mut ok = n >= rp_size as isize && received.is_ok();
+        let got = received.unwrap_or(-1);
         if ok {
             *rp = recv_buf.cast::<gpulink::Reply>().read_unaligned();
             ok = rp_size + rp.struct_out_size as usize == n as usize && rp.scalars_out <= gpulink::kScalars;
@@ -2872,6 +2912,46 @@ mod tests {
             }
             assert_eq!(storage, buf.as_ptr());
             LARGE_REPLY.set(buf);
+        }
+    }
+
+    #[test]
+    fn gpu_reply_rejects_short_control_and_closes_truncated_or_surplus_rights() {
+        // SAFETY: aligned space for one header and two descriptors, each handed off exactly once.
+        unsafe {
+            let mut storage = [0u64; 4];
+            let mut msg: libc::msghdr = core::mem::zeroed();
+            assert_eq!(take_reply_fd(&msg), Ok(-1));
+            msg.msg_control = storage.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(8) as _;
+            let cm = libc::CMSG_FIRSTHDR(&msg);
+            (*cm).cmsg_level = libc::SOL_SOCKET;
+            (*cm).cmsg_type = libc::SCM_RIGHTS;
+            (*cm).cmsg_len = (libc::CMSG_LEN(0) - 1) as _;
+            assert!(take_reply_fd(&msg).is_err());
+            for (count, flags) in [(1, 0), (1, libc::MSG_TRUNC), (1, libc::MSG_CTRUNC), (2, 0)] {
+                let mut pipe = [-1; 2];
+                assert_eq!(libc::pipe2(pipe.as_mut_ptr(), libc::O_NONBLOCK), 0);
+                msg.msg_flags = flags;
+                (*cm).cmsg_len = libc::CMSG_LEN(4 * count) as _;
+                let fds = libc::CMSG_DATA(cm).cast::<c_int>();
+                fds.write_unaligned(pipe[1]);
+                if count == 2 {
+                    let second = libc::dup(pipe[1]);
+                    assert!(second >= 0);
+                    fds.add(1).write_unaligned(second);
+                }
+                let result = take_reply_fd(&msg);
+                if count == 1 && flags == 0 {
+                    assert_eq!(result, Ok(pipe[1]));
+                    close_fd(pipe[1]);
+                } else {
+                    assert_eq!(result, Err(()));
+                }
+                let mut byte = 0u8;
+                assert_eq!(libc::read(pipe[0], core::ptr::from_mut(&mut byte).cast(), 1), 0);
+                close_fd(pipe[0]);
+            }
         }
     }
 
