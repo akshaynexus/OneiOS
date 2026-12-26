@@ -406,8 +406,16 @@ const GUNYAH_HOST_INPUTS: &[&str] = &[
     "tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs",
 ];
 
-pub(super) fn warm_gunyah_host_key(ctx: &super::Context) -> Option<String> {
-    let key = plugin_key(ctx, GUNYAH_HOST_INPUTS);
+fn gunyah_host_key(ctx: &super::Context, no_docker: bool) -> String {
+    let mut inputs = GUNYAH_HOST_INPUTS.to_vec();
+    if no_docker {
+        inputs.push("native-ddk");
+    }
+    plugin_key(ctx, &inputs)
+}
+
+pub(super) fn warm_gunyah_host_key(ctx: &super::Context, no_docker: bool) -> Option<String> {
+    let key = gunyah_host_key(ctx, no_docker);
     ctx.root.join("out/release-cache/gunyah-host").join(&key).is_dir().then_some(key)
 }
 
@@ -415,9 +423,10 @@ pub(super) fn prepare_gunyah(lane: &mut Lane, args: &Args) -> Result<(), String>
     let gunyah = lane.ctx.root.join("out/gunyah");
     if args.gunyah_host_dir.is_none() {
         let dir = lane.ctx.out.join("gunyah-host");
-        let key = lane.ctx.gunyah_host_cache_key.clone().unwrap_or_else(|| plugin_key(&lane.ctx, GUNYAH_HOST_INPUTS));
+        let key = lane.ctx.gunyah_host_cache_key.clone().unwrap_or_else(|| gunyah_host_key(&lane.ctx, args.no_docker));
         cached_with_key(lane, "gunyah-host", &key, &dir, |l| {
-            l.run(l.tool(&["build", "gunyah", "host"]).env("ONEIOS_GUNYAH_OUT", &gunyah))?;
+            let builder = crate::build_gunyah::ModuleBuilder::select(args.no_docker);
+            l.run(l.tool(&["build", "gunyah", "host"]).args(builder.flag()).env("ONEIOS_GUNYAH_OUT", &gunyah))?;
             copy_tree(l, &gunyah.join("host"), &dir)
         })?;
     }

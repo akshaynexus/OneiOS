@@ -1732,8 +1732,11 @@ dependencies = [
  "rand_core 0.6.4",
  "rayon",
  "rsa",
+ "ruzstd",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
+ "ureq",
  "xnuloader",
 ]
 

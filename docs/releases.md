@@ -2237,6 +2237,12 @@ tools/oneios-tool/target/release/oneios-tool release VERSION --skip-tests --buil
 # Add --gunyah-guest-kit if the optional Gunyah guest kernel seed is needed.
 ```
 
+Use `oneios-tool release VERSION --skip-tests --no-docker` for [native Gunyah module builds](gunyah.md#the-build-in-order)
+from [PR #561](https://github.com/akshaynexus/OneiOS/pull/561). It skips Docker checks and runs the pinned DDK
+directly, with a separate host cache key. A previously built host can also be supplied with
+`--gunyah-host-dir out/gunyah/host`, which bypasses the module build entirely. Both paths keep the host
+payload and package checks. The default compiler still uses Docker on a cache miss.
+
 The CLI exports `ANDROID_HOME` as the SDK it found, `~/Android/Sdk` included. Gradle reads the SDK from that
 variable or from `local.properties` only. A run under tmux started from ssh had neither, and v0.1.21's first run
 failed in the guest's build with "SDK location not found". It also puts `~/.cargo/bin` first in `PATH` when rustup

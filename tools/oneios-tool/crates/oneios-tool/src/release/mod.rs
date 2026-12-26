@@ -68,6 +68,9 @@ pub struct Args {
     /// Omit Gunyah host components
     #[arg(long, conflicts_with_all = ["gunyah_host_dir", "gunyah_loaders", "gunyah_guest_kit"])]
     no_gunyah: bool,
+    /// Build Gunyah host modules directly from verified DDK archives without Docker
+    #[arg(long)]
+    no_docker: bool,
     /// Reuse an existing Gunyah host build
     #[arg(long)]
     gunyah_host_dir: Option<PathBuf>,
@@ -537,14 +540,14 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
     };
     let host = needs_gunyah_build(args);
     if host {
-        ctx.gunyah_host_cache_key = runtime::warm_gunyah_host_key(&ctx);
+        ctx.gunyah_host_cache_key = runtime::warm_gunyah_host_key(&ctx, args.no_docker);
     }
     let build_host = host && ctx.gunyah_host_cache_key.is_none();
     if build_host {
         check_gunyah_rust(ctx.path.as_deref())?;
     }
     crate::build_gunyah::ensure_build_dependencies(
-        build_host,
+        build_host.then(|| crate::build_gunyah::ModuleBuilder::select(args.no_docker)),
         args.gunyah_loaders || args.gunyah_guest_kit,
         args.gunyah_guest_kit,
     )?;
@@ -801,6 +804,11 @@ mod tests {
         };
         assert!(needs_gunyah_build(&args(&[])));
         assert!(needs_gunyah_build(&args(&["--gunyah-guest-kit"])));
+        assert!(!args(&[]).no_docker);
+        let native = args(&["--no-docker"]);
+        assert!(native.no_docker && needs_gunyah_build(&native));
+        assert!(!needs_gunyah_build(&args(&["--no-docker", "--gunyah-host-dir", "verified"])));
+        assert!(!needs_gunyah_build(&args(&["--no-docker", "--apk-only"])));
         for flags in [&["--apk-only"][..], &["--no-gunyah"][..], &["--gunyah-host-dir", "prebuilt"][..]] {
             assert!(!needs_gunyah_build(&args(flags)));
         }

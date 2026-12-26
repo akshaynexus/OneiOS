@@ -362,8 +362,8 @@ hard links and no download. It fetches iOS 27.3 only when no image is installed.
 |---|---|---|
 | `crosvm` | `out/gunyah/host/crosvm` | the NDK, Rust 1.85.1, meson, libclang |
 | `edk2` | `out/gunyah/host/edk2-gunyah.fd` | gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev |
-| `host-mods` | `out/gunyah/host/mods/*.ko` | Docker (the pinned 6.1, 6.6 and 6.12 DDK images) |
-| `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | Docker |
+| `host-mods` | `out/gunyah/host/mods/*.ko` | Docker or `--no-docker` with verified 6.1, 6.6 and 6.12 DDK archives |
+| `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | Same DDK selection and the static arm64 ABI helper |
 | `loaders` | `out/gunyah/efi/UniXNU.efi`, `DarwinBoot.efi` | Clang, `external/Droid-VM-UniXNU` |
 | `policies` | `out/gunyah/verified-root/` (owner key, `RootAnchor.c`, `root-policies.bin`) | openssl, the image set |
 | `adt` | `out/gunyah/efi/kernel.kc.adt`, `kernel.kc.trustcache` | `external/UniXNU-droidvm`, the kernel inputs |
@@ -371,6 +371,11 @@ hard links and no download. It fetches iOS 27.3 only when no image is installed.
 | `stage` | the images and the disk in `/data/local/tmp/oneos-ios` on the phone | adb, root |
 
 `host` is `crosvm edk2 host-mods hugepage`. `all` is `host loaders policies adt disk`. `stage` runs only when named.
+
+Use `oneios-tool build gunyah host --no-docker` to compile host modules directly on Linux.
+`oneios-tool build all --profile 24C69 --with-gunyah-guest-kit --no-docker` and
+`oneios-tool release VERSION --skip-tests --no-docker` use the same [native build](../../docs/gunyah.md#the-build-in-order).
+The flag preserves the selected components. It never enables Gunyah on its own.
 `build package --with-gunyah` puts `out/gunyah/host` in the package's `lib/gunyah`. docs/gunyah.md section 9 gives the
 order of the whole build. Exit status: 0; 1 for a failed component (`build gunyah: WHY`); 2 for a wrong command line.
 

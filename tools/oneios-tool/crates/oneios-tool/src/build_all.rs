@@ -99,6 +99,9 @@ struct Options {
     /// Include the Gunyah host stack and phone setup kit in a 24A446 runtime package.
     #[arg(long, requires = "profile", conflicts_with = "no_package")]
     with_gunyah_guest_kit: bool,
+    /// Build Gunyah host modules directly from the verified DDK archives, without Docker.
+    #[arg(long)]
+    no_docker: bool,
     /// Omit the camera plugin from the guest kit and image.
     #[arg(long)]
     no_camera: bool,
@@ -326,14 +329,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
     };
     let mut lanes = vec![kernel, guest, helpers];
     if plan.options.with_gunyah_guest_kit {
-        lanes.push(
-            Lane::new(
-                "gunyah",
-                jobs,
-                vec!["gunyah".into(), "host".into(), "guest-kit".into(), "--build".into(), build.into()],
-            )
-            .env("ONEIOS_GUNYAH_OUT", text(&plan.gunyah)),
-        );
+        let mut args = vec!["gunyah".into(), "host".into(), "guest-kit".into(), "--build".into(), build.into()];
+        args.extend(crate::build_gunyah::ModuleBuilder::select(plan.options.no_docker).flag().map(str::to_owned));
+        lanes.push(Lane::new("gunyah", jobs, args).env("ONEIOS_GUNYAH_OUT", text(&plan.gunyah)));
     }
     if plan.options.with_radeon {
         lanes.push(Lane::new(
@@ -798,7 +796,8 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         return 2;
     }
     if options.with_gunyah_guest_kit {
-        if let Err(error) = crate::build_gunyah::ensure_build_dependencies(true, true, true) {
+        let builder = crate::build_gunyah::ModuleBuilder::select(options.no_docker);
+        if let Err(error) = crate::build_gunyah::ensure_build_dependencies(Some(builder), true, true) {
             eprintln!("build all: {error}");
             return 1;
         }
@@ -965,6 +964,21 @@ mod tests {
             assert!(!lanes.iter().any(|lane| lane.name == "runtime"));
             assert_eq!(fetch_lane(&plan, jobs).jobs, jobs);
         }
+    }
+
+    #[test]
+    fn native_ddk_is_opt_in_and_only_affects_gunyah() {
+        for (flags, native) in [(&[][..], false), (&["--no-docker"][..], true)] {
+            let args = [&["--profile", "24C69", "--with-gunyah-guest-kit"][..], flags].concat();
+            let lanes = build_lanes(&Plan::new(Path::new("/repo"), parse(&args).unwrap()), 4);
+            let task = lanes.iter().find(|lane| lane.name == "gunyah").unwrap();
+            assert_eq!(task.args.iter().any(|arg| arg == "--no-docker"), native);
+            assert!(task.args.iter().any(|arg| arg == "host"));
+            assert!(task.args.iter().any(|arg| arg == "guest-kit"));
+            assert!(lanes.iter().filter(|l| l.name != "gunyah").all(|l| !l.args.iter().any(|a| a == "--no-docker")));
+        }
+        let plain = Plan::new(Path::new("/repo"), parse(&["--no-docker"]).unwrap());
+        assert!(!build_lanes(&plain, 4).iter().any(|lane| lane.name == "gunyah"));
     }
 
     #[test]

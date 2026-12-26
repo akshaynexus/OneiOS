@@ -2594,8 +2594,8 @@ For a local firmware, host-module, or guest-kit build it lists the missing packa
 `sudo pacman -S --needed`. CI and non-interactive shells get the manual command instead; the CLI never installs
 packages without confirmation. A cached or prebuilt Gunyah host skips the host dependencies, but not checks for
 explicitly requested EFI loaders or a native kernel seed. A custom `CLANG_BIN` must already contain the full
-CLANGPDB toolchain. When building host modules, Docker must also be running and accessible to the current user.
-The CLI checks this but does not start the service or grant Docker permissions.
+CLANGPDB toolchain. The default module builder checks Docker access without starting a service or granting
+permissions. With `--no-docker` it uses the [verified DDK archives](gunyah.md#the-build-in-order) instead.
 
 The firmware build parallelizes submodule fetches and BaseTools within its job budget. See [Gunyah build
 logs](gunyah.md#the-build-in-order) if a checkout is slow or interrupted.
@@ -2906,6 +2906,11 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+For a Gunyah build without Docker, use `oneios-tool build gunyah host --no-docker`,
+`oneios-tool build all --profile 24C69 --with-gunyah-guest-kit --no-docker` or
+`oneios-tool release VERSION --skip-tests --no-docker`. The flag only changes the module compiler.
+It keeps all requested host files. Builds without Gunyah modules never require a running daemon.
 
 `oneios-tool app install --release v0.1.121` selects a OneiOS release by tag and verifies
 the manager APK's SHA-256. See [section 7](#install-the-oneios-android-manager) for the manual
