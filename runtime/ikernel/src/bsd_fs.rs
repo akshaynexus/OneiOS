@@ -3425,7 +3425,11 @@ unsafe fn do_getattrlist(
             0x100 => o.put32(0),
             revision::GEN_COUNT => o.put32(generation),
             revision::DOCUMENT_ID => o.put32(document),
-            0x200 | 0x800 | 0x10000000 => o.time(st.st_ctime as i64, st.st_ctime_nsec as i64),
+            0x200 => {
+                let [sec, nsec] = creation_time(host_path, fd, follow, &st);
+                o.time(sec, nsec);
+            }
+            0x800 | 0x10000000 => o.time(st.st_ctime as i64, st.st_ctime_nsec as i64),
             0x400 => o.time(st.st_mtime as i64, st.st_mtime_nsec as i64),
             0x1000 => o.time(st.st_atime as i64, st.st_atime_nsec as i64),
             0x2000 => o.time(0, 0),
@@ -4010,7 +4014,7 @@ fn copy_in_filesec(addr: u64) -> Result<Vec<u8>, c_int> {
     Ok(whole)
 }
 
-fn immutable_acl_path(host: &CStr, fd: c_int) -> bool {
+fn immutable_metadata_path(host: &CStr, fd: c_int) -> bool {
     let mut resolved = [0; path::kMax];
     let name = if fd >= 0 && fd_host_path(fd, &mut resolved) { cbuf(&resolved) } else { host };
     if d::g_macos_ssv.load(Relaxed) {
@@ -4021,11 +4025,11 @@ fn immutable_acl_path(host: &CStr, fd: c_int) -> bool {
 }
 
 // The caller has already checked that this is a regular file or directory.
-fn read_acl(host: &CStr, fd: c_int, follow: bool, data: &mut [u8; ACL_MAX_SIZE]) -> usize {
-    if immutable_acl_path(host, fd) {
+fn read_metadata(host: &CStr, fd: c_int, follow: bool, name: &CStr, data: &mut [u8]) -> usize {
+    if immutable_metadata_path(host, fd) {
         return 0;
     }
-    let attr = ACL_ATTR.as_ptr();
+    let attr = name.as_ptr();
     let ptr = data.as_mut_ptr().cast();
     // SAFETY: names are terminated and the output is bounded by data. O_PATH
     // descriptors need their /proc name because fgetxattr returns EBADF.
@@ -4045,8 +4049,26 @@ fn read_acl(host: &CStr, fd: c_int, follow: bool, data: &mut [u8; ACL_MAX_SIZE])
             libc::lgetxattr(host.as_ptr(), attr, ptr, data.len())
         }
     };
-    if n >= d::kFilesecHeader as isize && filesec_header(data) == Some((n as usize, true)) {
-        n as usize
+    n.max(0) as usize
+}
+
+pub(crate) const CRTIME_ATTR: &CStr = c"user.idroid.crtime";
+
+pub(crate) fn creation_time(host: &CStr, fd: c_int, follow: bool, st: &libc::stat) -> [i64; 2] {
+    let mut raw = [0; 16];
+    if matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
+        && read_metadata(host, fd, follow, CRTIME_ATTR, &mut raw) == raw.len()
+    {
+        [i64::from_ne_bytes(raw[..8].try_into().unwrap()), i64::from_ne_bytes(raw[8..].try_into().unwrap())]
+    } else {
+        [st.st_ctime as i64, st.st_ctime_nsec as i64]
+    }
+}
+
+fn read_acl(host: &CStr, fd: c_int, follow: bool, data: &mut [u8; ACL_MAX_SIZE]) -> usize {
+    let n = read_metadata(host, fd, follow, ACL_ATTR, data);
+    if n >= d::kFilesecHeader && filesec_header(data) == Some((n, true)) {
+        n
     } else {
         0
     }
@@ -4055,7 +4077,7 @@ fn read_acl(host: &CStr, fd: c_int, follow: bool, data: &mut [u8; ACL_MAX_SIZE])
 // For setattrlist, host is the /proc/self/fd path of the held file. New
 // directories and clones use the newly created name without following links.
 fn store_acl(host: &CStr, held: c_int, data: &[u8]) -> c_int {
-    if immutable_acl_path(host, held) {
+    if immutable_metadata_path(host, held) {
         return 0;
     }
     let attr = ACL_ATTR.as_ptr();

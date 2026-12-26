@@ -649,6 +649,8 @@ unsafe fn stat_into(host_path: &CStr, follow: bool, out: &mut d::stat64_, pre_st
         d::apply_guest_mode(&mut st, Some(host_path), -1, follow, true, true);
         d::stat_from_linux(&st, out);
         out.flags = d::get_guest_flags(Some(host_path), -1, follow);
+        let [sec, nsec] = bsd_fs::creation_time(host_path, -1, follow, &st);
+        out.birthtime = d::timespec_ { sec, nsec };
         let dev = bsd_fs::volume_dev(host_path);
         if dev >= 0 {
             out.dev = dev;
@@ -1103,6 +1105,8 @@ unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
         d::apply_guest_mode(&mut st, hp, fd, true, true, true);
         d::stat_from_linux(&st, out);
         out.flags = d::get_guest_flags(hp, fd, true);
+        let [sec, nsec] = bsd_fs::creation_time(hp.unwrap_or(c""), fd, true, &st);
+        out.birthtime = d::timespec_ { sec, nsec };
         if matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) {
             let dev = hp.map_or_else(|| bsd_fs::volume_dev_fd(fd), bsd_fs::volume_dev);
             if dev >= 0 {
@@ -4360,6 +4364,29 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stat_and_fstat_report_staged_creation_time() {
+        use std::os::fd::AsRawFd;
+        let file = std::env::temp_dir().join(format!("oneios-birth-{}", std::process::id()));
+        let handle = std::fs::File::create_new(&file).unwrap();
+        let name = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        let fd = handle.as_raw_fd();
+        let page = vm::test_guest_page();
+        let stamp = [1_620_000_000i64, 123_456_789i64];
+        // SAFETY: the file, xattr bytes and guest page belong to this test.
+        unsafe {
+            assert_eq!(libc::fsetxattr(fd, bsd_fs::CRTIME_ATTR.as_ptr(), stamp.as_ptr().cast(), 16, 0), 0);
+            assert_eq!(do_stat(&name, true, page, None), Sys::ok(0));
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(do_fstat(fd, page + 512), Sys::ok(0));
+            for addr in [page, page + 512] {
+                let birth = (*gp::<d::stat64_>(addr)).birthtime;
+                assert_eq!([birth.sec, birth.nsec], stamp);
+            }
+            munmap(gp(page), vm::kPage as usize);
+        }
     }
 
     #[test]
