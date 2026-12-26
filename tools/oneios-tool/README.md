@@ -3348,8 +3348,13 @@ What each does:
   editing session config never blocks a switch even on legacy manifests. xnuhost refuses a set whose verified files
   differ ("trust caches of /data/image: a file of the image set is not the one manifest.json lists"): on 2026-11-12
   23:04 a cycle staged the Mac's own `out/image/24A446/manifest.json` (another set: `data.seed` `58db87e4`, the
-  phone's is `f201d6ca`) with a new kernel, and the session ended 2 s after One UI was stopped. `switch` runs it
-  first and refuses before anything is stopped; `stage image` runs it after staging and warns.
+  phone's is `f201d6ca`) with a new kernel, and the session ended 2 s after One UI was stopped. `switch` checks
+  the manifest first whenever any hosted image files or records remain. `stage image` checks it after staging and warns.
+- After hosted image removal, `phone switch` requires the staged switch to advertise
+  `ONEIOS_IKERNEL_WITHOUT_IMAGE=1` and the app's read-only status to confirm iKernel, iOS, both native binaries,
+  installed build `24B156` or `24C69` and a ready preflight. The app repeats full preflight before takeover.
+  This applies only when `image/`, `image.conf`, `image.ids` and `image.sha256` are all absent.
+  `phone image-check` still requires the hosted manifest. Host-tested only.
 - `conf show|push|set|unset|clear` (2026-11-29) reads or edits the separate mutable session config at
   `STAGE/config/xnuhost.conf` (visible to xnuhost as `/data/config/xnuhost.conf`), outside `image/` and
   `manifest.json`. `push`, `set`, and `unset` validate against the built-in switch catalog (`oneios-conf`) and write

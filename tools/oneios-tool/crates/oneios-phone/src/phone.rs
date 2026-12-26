@@ -202,13 +202,51 @@ mod bootui_tests {
 
 // ---------------------------------------------------------------- switch and return
 
+// A partial hosted stage still goes through image_check. Only a runtime
+// which advertises native startup can hand this check to its own preflight.
+const SWITCH_STAGE: &str = r#"
+for f in image image.conf image.ids image.sha256; do
+    if [ -e "$f" ] || [ -L "$f" ]; then echo image; exit 0; fi
+done
+if [ -f oneios_switch.sh ] && [ ! -L oneios_switch.sh ] && grep -Fxq 'ONEIOS_IKERNEL_WITHOUT_IMAGE=1' oneios_switch.sh; then
+    echo ikernel
+else
+    echo image
+fi
+"#;
+
+fn native_switch_build(status: &[String]) -> Result<&str> {
+    let field = |prefix: &str| {
+        let mut values = status.iter().filter_map(|line| line.strip_prefix(prefix));
+        values.next().filter(|_| values.next().is_none())
+    };
+    let (Some("ikernel 1 1"), Some("ios"), Some(build @ ("24B156" | "24C69"))) =
+        (field("@@RESULT engine "), field("@@RESULT guest-os "), field("@@RESULT native "))
+    else {
+        bail!("no hosted image: select iKernel with a verified 24B156 or 24C69 iOS installation, or restore the image");
+    };
+    if !status.iter().any(|s| s == "@@OK status") {
+        bail!("iKernel preflight did not complete");
+    }
+    match field("@@RESULT ready ") {
+        Some("1") => Ok(build),
+        Some(reason) => bail!("iKernel preflight refused: {}", reason.trim_start_matches("0 ")),
+        None => bail!("iKernel preflight did not confirm readiness"),
+    }
+}
+
 /// Start a session as the app does: the root script's preflight, then the switch, detached.
 pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
     adb.need_root()?;
     adb.refuse_in_session()?;
-    // before One UI is stopped: a set xnuhost would refuse ends the session seconds after the switch
-    let n = image_check(adb)?;
-    println!("image: manifest.json and the {n} files it lists agree");
+    let stage = adb.root_ok(&format!("cd {STAGE} || exit 1\n{SWITCH_STAGE}"), "checking the switch stage")?;
+    if stage.trim() == "ikernel" {
+        // Status is read-only. The switch repeats full preflight before takeover.
+        println!("iKernel: installed {} without a hosted image", native_switch_build(&root_status(adb)?)?);
+    } else {
+        let n = image_check(adb)?;
+        println!("image: manifest.json and the {n} files it lists agree");
+    }
     let code = match version_code {
         Some(code) => code,
         None => installed_app(adb, APP_ID)?
@@ -242,6 +280,59 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
     }
     println!("switch started (versionCode {code}); One UI stops in about 40 s. Watch: oneios-tool phone log --follow --markers");
     Ok(code)
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::{native_switch_build, SWITCH_STAGE};
+    use std::{fs, os::unix::fs::symlink, process::Command};
+
+    #[test]
+    fn native_preflight_requires_a_capable_switch_and_no_image_records() {
+        let dir = std::env::temp_dir().join(format!("oneios-switch-stage-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let _guard = oneios_common::job::temp(&dir);
+        let check = || {
+            let out = Command::new("sh").current_dir(&dir).args(["-c", SWITCH_STAGE]).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(check(), "image\n");
+        let script = dir.join("oneios_switch.sh");
+        fs::write(&script, "# ONEIOS_IKERNEL_WITHOUT_IMAGE=1\n").unwrap();
+        assert_eq!(check(), "image\n");
+        fs::write(&script, "ONEIOS_IKERNEL_WITHOUT_IMAGE=1\n").unwrap();
+        assert_eq!(check(), "ikernel\n");
+        for name in ["image", "image.conf", "image.ids", "image.sha256"] {
+            symlink("missing", dir.join(name)).unwrap();
+            assert_eq!(check(), "image\n");
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        fs::create_dir(dir.join("image")).unwrap();
+        assert_eq!(check(), "image\n");
+    }
+
+    #[test]
+    fn only_an_installed_and_ready_native_ios_stage_can_skip_the_manifest() {
+        let ready =
+            "@@RESULT engine ikernel 1 1\n@@RESULT guest-os ios\n@@RESULT native 24B156\n@@RESULT ready 1\n@@OK status";
+        let parse = |s: &str| native_switch_build(&s.lines().map(String::from).collect::<Vec<_>>()).map(str::to_owned);
+        assert_eq!(parse(ready).unwrap(), "24B156");
+        assert_eq!(parse(&ready.replace("24B156", "24C69")).unwrap(), "24C69");
+        for (from, to) in [
+            ("24B156", "unprepared"),
+            ("24B156", "24A446"),
+            ("ikernel 1 1", "xnu 1 1"),
+            ("ikernel 1 1", "gunyah 1 1"),
+            ("ikernel 1 1", "ikernel 1 0"),
+            ("guest-os ios", "guest-os macos"),
+            ("@@OK status", ""),
+            ("ready 1", "ready 0 missing cache"),
+            ("ready 1", "ready 1\n@@RESULT ready 0"),
+        ] {
+            assert!(parse(&ready.replace(from, to)).is_err(), "{to}");
+        }
+    }
 }
 
 /// How a return ended.

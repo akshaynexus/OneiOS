@@ -1566,6 +1566,14 @@ in Photos. Check Photos before retrying a failed copy. See the
 
 ### Check a live native takeover
 
+After hosted image removal, use `$T phone status` with iOS stopped. Confirm
+iKernel, the installed build (`24B156` or `24C69`) and a ready preflight.
+`$T phone switch` accepts this combination when the runtime advertises
+`ONEIOS_IKERNEL_WITHOUT_IMAGE=1` and `image/`, `image.conf`, `image.ids` and
+`image.sha256` are all absent. Any remaining entry keeps the manifest check.
+`$T phone image-check` always requires a hosted image. Restore the image to
+use hosted XNU or prepare a new iOS root. This path was host-tested only.
+
 With the prepared root and `engine=ikernel` selected, run `$T phone switch`. Follow startup with
 `$T phone log --follow --markers --grep 'versions:|guest ready: first frame'`. Check for
 `engine ikernel` in the versions line and `guest ready: first frame` in the session log.
@@ -1996,7 +2004,7 @@ $T phone sim esim                  # One UI inventory and separate guest transpo
 $T phone sim profiles --slot 1     # or --slot 2; supported S24/S25 Ultra already in exclusive Takeover
                                    # shared host eUICC counts only, no identifiers or writes; host-tested only
 $T phone sums                      # the staged files' sha256
-$T phone image-check               # the staged manifest.json lists the staged files (switch checks it first; xnuhost.conf skipped)
+$T phone image-check               # verify the hosted manifest before a switch with an image (xnuhost.conf skipped)
 $T phone refresh-addons --sapd-kit DIR  # refresh installed runtime plug-ins and SAPD from a matching unpacked public kit
 $T phone prune                     # preview verified 24B156 duplicates and old kernel files with iOS stopped
 $T phone prune --apply NAME...     # exact names from the preview only. Removing kernel.prev discards Restore kernel
