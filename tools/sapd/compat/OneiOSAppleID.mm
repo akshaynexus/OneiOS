@@ -27,6 +27,7 @@
 #import "OneiOSGsaIdentity.h"
 #import "OneiOSICloudSignIn.h"
 #import "OneiOSSignInCompat.h"
+#import "OneiOSStoreGuid.h"
 #endif
 
 #import <Security/Security.h>
@@ -3318,6 +3319,9 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_appleid_activate_store_user_agent(objc_getClass("AMSURLSession"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
+            error = nil;
+            if (!oneios_store_guid_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-guid): %{public}@", error);
             /* 3. Storefront normalization (,32 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;

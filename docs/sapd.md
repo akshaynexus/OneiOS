@@ -562,6 +562,11 @@ the remaining hooks of the same activator from being installed, and the activato
     directly. It is hooked now, so the store user agent also reaches the purchase requests made with a promise. Proof
     line, from `accountsd`: `OneiOSAppleID: store sign-in goes out as the Mac store client`. Host-tested only, not
     phone-booted. `ONEIOS_STORE_UA` still overrides the user agent.
+  - In the same processes `+[AMSDevice deviceGUID]` and `uniqueDeviceId` answer the provider's store GUID, 12 hex digits
+    as on a Mac, instead of this phone's identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's
+    body names it, and the purchases after it have to name the same one. Without a provisioned machine iOS's own answer
+    stays. Proof line: `OneiOSStoreGuid: the store GUID is the provisioned machine's`. Host-tested only, not
+    phone-booted.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
     so real `fairplayd.H2` flows are untouched (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0`).
