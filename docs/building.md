@@ -2327,7 +2327,11 @@ render node, 2D only in this tree) and udmabuf limits, and exits 2 otherwise. Ho
 The Ultra's host record is `profiles/host-galaxy-s25-ultra-sm8750.toml`; its bring-up deltas (Adreno 830 fence
 default, `virgl_fence_table_init`) are in [s25.md](s25.md), "Galaxy S25 Ultra". While a session runs, the guest's
 debug shell (dropbear on port 2222, `userland/helpers/build-dropbear.sh`) is reachable through
-`scripts/phone/ssh-forward.sh start` (phone-side busybox `nc` relay + `adb forward tcp:2222 tcp:7222`).
+`scripts/phone/ssh-forward.sh start`, then `ssh -p 2222 root@127.0.0.1`. Native iKernel uses a direct USB
+ADB forward to the phone's port 2222; hosted TAP sessions use a phone-side busybox `nc` relay to
+192.168.77.2:2222. Neither path changes Wi-Fi or cellular settings. Use `SSH_TRANSPORT=direct` or
+`SSH_TRANSPORT=tap` to override detection, and `scripts/phone/ssh-forward.sh stop` to remove the forward.
+Dropbear requires the guest's `/private/var/root/.ssh/authorized_keys` to contain the client's public key.
 
 **Getting the image set onto the phone:** it is about 11 GB and never published. Serve it from the PC privately
 over several Cloudflare quick tunnels at once, so a download manager fetches it in parallel parts from all of them
