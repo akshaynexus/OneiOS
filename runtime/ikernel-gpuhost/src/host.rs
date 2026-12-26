@@ -2234,6 +2234,30 @@ impl Host {
                         pass_fd = s.ram_fd;
                     }
                 }
+                gpulink::SURFACE_PUBLISH => {
+                    let id = rq.input[0];
+                    if rq.scalars_in != 1 || id == 0 || id > u32::MAX as u64 {
+                        rp.result = K_IO_RETURN_BAD_ARGUMENT;
+                    } else {
+                        // A producer may export several frames under one write lock. A
+                        // publication never waits for a writer or downloads device data.
+                        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(b) = surf.surfaces.get_mut(&(id as u32)) {
+                            if !b.making
+                                && !b.releasing
+                                && !b.quarantined
+                                && !b.syncing
+                                && !b.written
+                                && b.writes.is_empty()
+                            {
+                                b.cpu_gen = b.cpu_gen.wrapping_add(1);
+                                // SAFETY: the live block owns this header under surface_lock.
+                                unsafe { store64(s.region().add((b.offset + K_SURFACE_GEN_AT) as usize), b.cpu_gen) };
+                            }
+                        }
+                        rp.result = K_IO_RETURN_SUCCESS;
+                    }
+                }
                 gpulink::SURFACE_LOCK => {
                     rp.result = self.surface_lock(fd, rq.input[0] as u32, rq.input[1] != 0);
                 }
@@ -3956,7 +3980,7 @@ impl Host {
                         false
                     });
                     if !read_only {
-                        now_b.cpu_gen += 1;
+                        now_b.cpu_gen = now_b.cpu_gen.wrapping_add(1);
                         unsafe {
                             store64(s.region().add((now_b.offset + K_SURFACE_GEN_AT) as usize), now_b.cpu_gen);
                         }
@@ -6678,8 +6702,23 @@ mod tests {
         rq.input[0] = 77;
         rq.input[1] = 0; // read-write
 
+        let publish = |count, id| {
+            let mut request = gpulink::Request {
+                magic: gpulink::MAGIC,
+                op: gpulink::SURFACE_PUBLISH,
+                scalars_in: count,
+                ..Default::default()
+            };
+            request.input[0] = id;
+            h.rpc(client_fd.as_raw_fd(), &request, &[]).0.result
+        };
+        for (count, id) in [(0, 77), (2, 77), (1, 0), (1, 1u64 << 32 | 77)] {
+            assert_eq!(publish(count, id), K_IO_RETURN_BAD_ARGUMENT);
+        }
+        assert_eq!(publish(1, 78), K_IO_RETURN_SUCCESS);
         // A rejected download must leave the GPU result dirty and CPU generation unchanged.
         h.host.surface_lock.lock().unwrap().note_write(77, surf_off, 7, 8);
+        assert_eq!(publish(1, 77), K_IO_RETURN_SUCCESS);
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!(rp.result, K_IO_RETURN_ABORTED);
         assert!(h.host.surface_lock.lock().unwrap().surfaces[&77].written);
@@ -6691,6 +6730,27 @@ mod tests {
         assert_eq!(gen, 1);
         assert!(!h.host.surface_lock.lock().unwrap().surfaces[&77].written);
         assert!(h.host.surface_lock.lock().unwrap().writers.is_empty());
+        for generation in [2, 3] {
+            assert_eq!(publish(1, 77), K_IO_RETURN_SUCCESS);
+            assert_eq!(unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) }, generation);
+        }
+        for phase in 0..6 {
+            {
+                let mut state = h.host.surface_lock.lock().unwrap();
+                let b = state.surfaces.get_mut(&77).unwrap();
+                b.making = phase == 0;
+                b.releasing = phase == 1;
+                b.syncing = phase == 2;
+                b.quarantined = phase == 3;
+                b.written = phase == 4;
+                if phase == 5 {
+                    b.writes.push((7, 9));
+                }
+            }
+            assert_eq!(publish(1, 77), K_IO_RETURN_SUCCESS);
+            assert_eq!(unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) }, 3);
+        }
+        h.host.surface_lock.lock().unwrap().surfaces.get_mut(&77).unwrap().writes.clear();
 
         let mut poll = gpulink::Request {
             magic: gpulink::MAGIC,

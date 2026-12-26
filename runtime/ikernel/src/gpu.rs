@@ -105,6 +105,7 @@ pub mod gpulink {
     pub const kFrameThread: Op = 17;
     pub const kSurfacePoll: Op = 18;
     pub const kSurfaceClientGone: Op = 19;
+    pub const kSurfacePublish: Op = 20;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug)]
@@ -2368,6 +2369,11 @@ pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
 /// hold what the GPU drew; a lock that writes has the GPU read them again.
 pub fn surface_lock(id: u32, read_only: bool) -> i32 {
     any_call(gpulink::kSurfaceLock, &[id as u64, if read_only { 1 } else { 0 }])
+}
+
+/// Hand off CPU writes to a cached texture without unlocking the surface.
+pub fn surface_publish(id: u32) {
+    let _ = any_call(gpulink::kSurfacePublish, &[id as u64]);
 }
 
 pub fn surface_polling() -> bool {

@@ -91,6 +91,14 @@ For a [bulk-only surface](../runtime/ikernel/PORTING.md#iosurface-attachment-pub
 QuartzCore can copy an empty attachment dictionary before the first keyed
 write. The Rust IOSurface and IOKit host suites passed. Not booted.
 
+When Camera exports [panorama frames](https://github.com/tiann/iDroid/commit/27741987)
+under one write lock, each Mach port handoff advances the GPU host's generation
+for a clean in-place surface. The public seed changes on writable unlock. Pending
+device writes, downloads and releases keep their own ordering. The lock trap pins
+its mapping and backing even if the client releases it concurrently. Linux host
+tests covered successive exports, invalid requests, busy blocks and release races.
+The pinned Reims wire check passed. The guest `metalsurf --publish` case is unbooted.
+
 On the Xiaomi Mi A3 the iDroid graphics bundle uses the wire v3 Reims GPU host.
 The flashed GSI with the staged Turnip driver defaults to iDroid's
 `TU_DEBUG=sysmem,noubwc` on this profile. Both one-shot tests reached Home on 24C69.
