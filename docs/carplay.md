@@ -24,7 +24,7 @@ Wireless CarPlay splits cleanly across the existing `ikernel` / `xnuhost` bounda
 
 - **Wi-Fi LAN (`wlan0`)**: Reuses `runtime/xnuhost/src/ikernel_host/net_uplink.rs` (`en0` <-> `wlan0` infrastructure Wi-Fi with Bonjour/mDNS multicast routing in table `208`). CarPlay TCP/UDP sockets are scoped to `wlan0` (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`) only for the explicitly confirmed receiver endpoint.
 - **Bluetooth HCI**: Reuses `runtime/xnuhost/src/ikernel_host/bt_link.rs` + `runtime/ikernel/src/bt.rs` (native Android HIDL/AIDL Bluetooth HAL over `<scratch>/bt.sock`) for pairing and Wireless iAP2 (`00000000-deca-fade-deca-deafdecacafe`) discovery.
-- **Hardware H.264 Encoding**: Reuses OneiOS's existing `oneencoder` crate (`oneios-encoder` dynamic helper linking Android `libmediandk`) configured in CBR streaming mode (`i-frame-interval = 2s`, `prepend-sps-pps-to-idr-frames = 1`, `clamp(w * h * fps / 8, 2 Mbps, 40 Mbps)`).
+- **Hardware H.264 Encoding**: Reuses OneiOS's existing `oneencoder` crate (`oneios-encoder` dynamic helper linking Android `libmediandk`). Over the native `OCDC` v1 VideoToolbox link (`runtime/ikernel/src/codec.rs`, `codec/display.rs`), iPhone `/usr/libexec/airplayd` receives a `ftvc` hardware H.264 encoder registration whenever the host advertises AVC encode (without requiring `ikernel-carplay`), with parallel `420f`/`420v` NV12 packing and outbound VUI timing injection ([iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c)). The opt-in `OAVC` CarPlay path keeps CBR streaming (`i-frame-interval = 2s`, `prepend-sps-pps-to-idr-frames = 1`, `clamp(w * h * fps / 8, 2 Mbps, 40 Mbps)`).
 
 ## Receiver touch
 

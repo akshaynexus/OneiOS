@@ -27,6 +27,13 @@ periodic keyframes. If CBR fails, VBR gets the same settings before
 retrying the old streaming parameters. The default GOP word remains
 `u32::MAX`. Host tests passed, phone not booted.
 
+For iPhone `/usr/libexec/airplayd` H.264 display streams ([iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c)),
+the native iKernel VideoToolbox link registers `ftvc` over `OCDC` v1 whenever
+the host advertises AVC encode (without requiring `ikernel-carplay`), packs
+`420f`/`420v` NV12 frames across parallel strips, injects missing VUI timing
+into outbound SPS, and emits `avc1` format descriptions. Host tests passed,
+phone not booted.
+
 On Android 16 and later, the helper checks NV12 video streams against
 the hardware encoder's advertised input, coded size, frame rate and bitrate
 at open. An existing matching hardware choice wins. If the first vendor

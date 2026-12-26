@@ -414,6 +414,20 @@ Run `cargo test --locked -- iokit::car_touch::` from this directory for
 the descriptor, fork, Mach notification, event queue and replacement tests.
 See [CarPlay](../../docs/carplay.md#receiver-touch) for remaining receiver checks.
 
+## AirPlay display encoder (`ftvc`)
+
+[iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c) is adapted to the
+native `OCDC` v1 VideoToolbox link in [codec.rs](src/codec.rs),
+[codec/display.rs](src/codec/display.rs), [codec/avc.rs](src/codec/avc.rs), and
+[codec/bits.rs](src/codec/bits.rs). When the host advertises hardware AVC encode,
+iPhone `/usr/libexec/airplayd` receives a hardware-rated `ftvc` encoder
+registration without requiring `--carplay` or enabling wireless CarPlay
+networking. Frame packing converts `420f` full-range and `420v` video-range NV12
+surfaces across `StripPool::parallel_rows`, `display_sps` injects nominal
+variable-rate VUI timing when absent, eager hardware open preserves clean
+software fallback on refusal, and coded samples report `avc1` format
+descriptions. Host `codec::` tests and Android ARM64 checks passed; phone not booted.
+
 ## Mac panel motion
 
 The [iDroid pointer pacer](https://github.com/tiann/iDroid/commit/8487278c)
