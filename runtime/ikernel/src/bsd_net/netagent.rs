@@ -163,15 +163,24 @@ pub(crate) fn is_fd(fd: c_int) -> bool {
     Endpoint::from_fd(fd).is_some()
 }
 
+fn clear_references(associations: &mut [Association], assertions: &mut [Assertion], uuid: [u8; 16]) {
+    for association in associations {
+        if association.uuid == uuid {
+            association.uuid = [0; 16];
+        }
+    }
+    for assertion in assertions {
+        if assertion.agent == uuid {
+            *assertion = Assertion { client: [0; 16], agent: [0; 16] };
+        }
+    }
+}
+
 fn clear_endpoint(state: &mut State, endpoint: Endpoint) {
     for r in &mut state.agents {
         if r.used != 0 && r.endpoint == endpoint {
             let uuid: [u8; 16] = r.bytes[..16].try_into().unwrap();
-            for a in &mut state.associations {
-                if a.uuid == uuid {
-                    a.uuid = [0; 16];
-                }
-            }
+            clear_references(&mut state.associations, &mut state.assertions, uuid);
             r.used = 0;
         }
     }
@@ -254,15 +263,23 @@ fn set_registered(bytes: &mut [u8]) {
 fn update(st: &mut State, endpoint: Endpoint, op: u32, payload: &[u8]) -> Result<(), c_int> {
     let session = st.sessions.iter().find(|s| s.used != 0 && s.endpoint == endpoint).ok_or(d::err(ENOTCONN))?;
     let multiple = session.multiple != 0;
-    let generation = st.generation.load(Ordering::Relaxed).wrapping_add(1) as u32;
     match op {
         1 | 3 => {
             if !valid_agent(payload) || payload[..16].iter().all(|&b| b == 0) {
                 return Err(d::EINVAL_);
             }
             let uuid = &payload[..16];
-            let existing = st.agents.iter().position(|a| a.used != 0 && &a.bytes[..16] == uuid);
+            let mut existing = st.agents.iter().position(|a| a.used != 0 && &a.bytes[..16] == uuid);
             if op == 1 {
+                // A restarted agent may register before any lookup or session
+                // pressure. The abstract address survives dup and fd transfer.
+                if let Some(i) = existing {
+                    let owner = st.agents[i].endpoint;
+                    if owner != endpoint && !owner.alive() {
+                        clear_endpoint(st, owner);
+                        existing = None;
+                    }
+                }
                 if existing.is_some() || (!multiple && st.agents.iter().any(|a| a.used != 0 && a.endpoint == endpoint))
                 {
                     return Err(d::EEXIST_);
@@ -279,7 +296,7 @@ fn update(st: &mut State, endpoint: Endpoint, op: u32, payload: &[u8]) -> Result
             a.bytes[..payload.len()].copy_from_slice(payload);
             set_registered(&mut a.bytes[..payload.len()]);
             a.length = payload.len() as u32;
-            a.generation = generation;
+            a.generation = st.generation.load(Ordering::Relaxed).wrapping_add(1) as u32;
             if op == 1 {
                 a.use_count = 0;
                 a.token_low_water = 0;
@@ -293,11 +310,7 @@ fn update(st: &mut State, endpoint: Endpoint, op: u32, payload: &[u8]) -> Result
             for a in &mut st.agents {
                 if a.used != 0 && a.endpoint == endpoint && (!multiple || a.bytes[..16] == payload[..16]) {
                     let uuid: [u8; 16] = a.bytes[..16].try_into().unwrap();
-                    for association in &mut st.associations {
-                        if association.uuid == uuid {
-                            association.uuid = [0; 16];
-                        }
-                    }
+                    clear_references(&mut st.associations, &mut st.assertions, uuid);
                     a.used = 0;
                 }
             }
@@ -636,11 +649,7 @@ pub(crate) fn sockopt(fd: c_int, a: &[u64], get: bool) -> Option<Sys> {
             for r in &mut st.agents {
                 if r.used != 0 && r.endpoint == endpoint {
                     let uuid: [u8; 16] = r.bytes[..16].try_into().unwrap();
-                    for a in &mut st.associations {
-                        if a.uuid == uuid {
-                            a.uuid = [0; 16];
-                        }
-                    }
+                    clear_references(&mut st.associations, &mut st.assertions, uuid);
                     r.used = 0;
                 }
             }
@@ -865,7 +874,16 @@ mod tests {
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<State>();
         assert!(!ptr.is_null());
         let state = unsafe { &mut *ptr };
-        let a = Endpoint { name: [1; 32], len: 20 };
+        use std::os::fd::AsRawFd;
+        let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        let mut a = Endpoint { name: [0; 32], len: 32 };
+        a.name[..PREFIX.len()].copy_from_slice(PREFIX);
+        a.name[12..16].copy_from_slice(&std::process::id().to_ne_bytes());
+        let (addr, len) = a.address();
+        // SAFETY: addr lives through bind and len is bounded by the endpoint.
+        assert_eq!(unsafe { bind(socket.as_raw_fd(), ptr::from_ref(&addr).cast(), len) }, 0);
+        let alias = socket.try_clone().unwrap();
+        drop(socket);
         let b = Endpoint { name: [2; 32], len: 20 };
         state.sessions[0] = Session { endpoint: a, used: 1, multiple: 0 };
         state.sessions[1] = Session { endpoint: b, used: 1, multiple: 1 };
@@ -874,7 +892,16 @@ mod tests {
         assert_eq!(update(state, b, 3, &agent(1, b"two")), Err(d::EINVAL_));
         assert_eq!(update(state, a, 3, &agent(1, b"two")), Ok(()));
         assert_eq!(state.agents[0].bytes[208] & REGISTERED as u8, 1);
-        assert_eq!(update(state, a, 2, &[]), Ok(()));
+        state.associations[0].uuid = [1; 16];
+        state.assertions[0] = Assertion { client: [3; 16], agent: [1; 16] };
+        drop(alias);
+        assert_eq!(update(state, b, 1, &agent(1, b"replacement")), Ok(()));
+        assert_eq!(state.sessions[0].used, 0);
+        assert_eq!(state.associations[0].uuid, [0; 16]);
+        assert_eq!(state.assertions[0].client, [0; 16]);
+        state.assertions[0] = Assertion { client: [4; 16], agent: [1; 16] };
+        assert_eq!(update(state, b, 2, &[1; 16]), Ok(()));
+        assert_eq!(state.assertions[0].client, [0; 16]);
         assert_eq!(state.agents[0].used, 0);
         unsafe { std::alloc::dealloc(ptr.cast(), layout) };
     }

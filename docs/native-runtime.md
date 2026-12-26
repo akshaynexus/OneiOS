@@ -446,6 +446,9 @@ the guest route before testing host reachability. This allows an IPv6
 tunnel over a physical IPv4-only uplink.
 The netagent control socket supports token count and low-water queries and
 low-water configuration. Token storage and consumption are not yet implemented.
+A restarted agent can register its UUID once the last alias of its old
+control socket closes. Retiring the old registration clears its interface
+associations and client assertions before the UUID can be reused.
 `connectx` accepts the same tunnel interface and installs its routing table before
 connecting. A tunnel-scoped IPv6 connection uses its own routing table for
 reachability.
