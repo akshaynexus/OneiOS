@@ -10,6 +10,7 @@
 //! - `clipboard`: foreground UIKit helper (`arm64`, iOS 15.0) -> `guest/usr/local/share/idroid/clip/Payload/Clip.app/`
 //! - `dns`: UDP/configd bridge (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-dns`.
 //!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
+//! - `status-bar` builds the 2x notch helper at `guest/usr/libexec/idroid-status-bar.dylib`
 //! - `boot-guard`: SpringBoard startup guard (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `installer`: app installer daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-installd`
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 13] = [
+const DEFAULT_PARTS: [GuestPart; 14] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -39,6 +40,7 @@ const DEFAULT_PARTS: [GuestPart; 13] = [
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
     GuestPart::BootGuard,
+    GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Installer,
@@ -46,7 +48,7 @@ const DEFAULT_PARTS: [GuestPart; 13] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 17] = [
+const ALL_PARTS: [GuestPart; 18] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -55,6 +57,7 @@ const ALL_PARTS: [GuestPart; 17] = [
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
     GuestPart::BootGuard,
+    GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Oneinstaller,
@@ -3715,6 +3718,34 @@ pub(crate) fn plan_units(
                     sign_id: "org.oneios.VPNAuth".into(),
                 });
             }
+            GuestPart::StatusBar => {
+                let path = oneios_package::pack::IKERNEL_STATUS_BAR;
+                units.push(GuestUnit {
+                    cache_key: "status-bar".into(),
+                    label: "Split status bar".into(),
+                    sources: vec![require_file(&idroid_src.join("guest/panel/StatusBar.m"))?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: Path::new("guest").join(path),
+                    expected_arch: "arm64e",
+                    min_ios: "16.0".into(),
+                    target: "arm64e-apple-ios16.0".into(),
+                    flags: [
+                        "-Os",
+                        "-Wall",
+                        "-dynamiclib",
+                        "-install_name",
+                        &format!("/{path}"),
+                        "-framework",
+                        "Foundation",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.StatusBar".into(),
+                });
+            }
             GuestPart::BootGuard => {
                 let source = repo_root.join("userland/boot-guard/oneios_boot_guard.c");
                 let path = oneios_package::pack::IKERNEL_BOOT_GUARD;
@@ -5305,6 +5336,7 @@ int main(void) {
             ("guest/installer/network_check.h", "// guest network check\n"),
             ("guest/panel/Motion.m", "#import \"Motion.h\"\n"),
             ("guest/panel/Motion.h", "// motion\n"),
+            ("guest/panel/StatusBar.m", "// split status bar\n"),
             (
                 "guest/installer/entitlements.plist",
                 r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -5473,6 +5505,12 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(bench.dest_rel, Path::new("bench/netbench-ios"));
         assert_eq!(bench.sign_id, "org.oneios.netbench");
         assert_eq!(bench.sources, [dir.join("runtime/ikernel/tests/netbench.c")]);
+        let bar = by_key("status-bar");
+        assert!(crate::build_ikernel::runtime_guest_parts().contains(&GuestPart::StatusBar));
+        assert_eq!(bar.sources, [dir.join("guest/panel/StatusBar.m")]);
+        assert_eq!(bar.sign_id, "org.oneios.StatusBar");
+        assert_eq!(bar.dest_rel, Path::new("guest/usr/libexec/idroid-status-bar.dylib"));
+        assert_eq!(bar.target, "arm64e-apple-ios16.0");
         let guard = by_key("boot-guard");
         assert_eq!(guard.sources, [dir.join("userland/boot-guard/oneios_boot_guard.c")]);
         assert_eq!(guard.expected_arch, "arm64e");

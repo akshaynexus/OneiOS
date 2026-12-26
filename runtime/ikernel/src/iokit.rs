@@ -2233,6 +2233,10 @@ fn load_registry_once(build: impl FnOnce()) {
 
 static PHONE_NOTCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn phone_notch() -> bool {
+    PHONE_NOTCH.load(Ordering::Relaxed)
+}
+
 pub fn set_phone_notch(enabled: bool) {
     PHONE_NOTCH.store(enabled, Ordering::Relaxed);
 }
@@ -2293,7 +2297,7 @@ fn build_registry() {
         fatal!("IOKit registry: bad file");
     }
     add_node(&root, -1);
-    if PHONE_NOTCH.load(Ordering::Relaxed) {
+    if phone_notch() {
         for node in building_nodes().iter_mut().filter(|n| n.name == b"product") {
             apply_panel_shape(&mut node.props, true, kPanelWidth(), kPanelHeight(), identity::display_scale());
         }

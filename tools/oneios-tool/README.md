@@ -174,8 +174,10 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   reference pair, pass `--fwprep-ref` to both `fwprep` and `guest` builds, or run
   `oneios-tool build ikernel fwprep guest --guest-parts dns --fwprep-ref --out out/ikernel-ref`.
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
-- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench`
-  or omit `--guest-parts` for the thirteen default iOS parts (all except `oneinstaller`).
+- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench`
+  or omit `--guest-parts` for the fourteen default iOS parts (all except `oneinstaller`).
+  `oneios-tool build ikernel guest --guest-parts status-bar` builds only the signed
+  [2× notch helper](../../docs/userland.md#split-status-bar) in `guest/usr/libexec/`.
   `oneios-tool build ikernel guest --guest-parts boot-guard` builds the signed
   [S25 FE startup guard](../../docs/native-runtime.md#s25-fe-springboard-startup) alone.
   On a macOS host with the macOS SDK, opt-in
@@ -2878,7 +2880,7 @@ both kernel rollback files and verify them against the staged manifest.
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
 includes the signed DNS, audio, camera, GPS, Ultra layout, VPN status, SpringBoard startup guard, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
 For prebuilt inputs, supply the guest files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app`.
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app`.
 The Camera zoom shim is prepared automatically only on verified `SM-S948*` devices; unsupported models do not receive it. Older kits can omit the Ultra helper or the companion. New releases require both.
 On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.

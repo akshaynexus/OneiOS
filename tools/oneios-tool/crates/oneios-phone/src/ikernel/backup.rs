@@ -578,6 +578,7 @@ const PARTS: &[&str] = &[
     "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib",
     "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-vpn-auth.dylib",
     "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-boot-guard.dylib",
+    "runtime/lib/guest/ikernel/24B156/usr/libexec/idroid-status-bar.dylib",
     "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/OneiOS",
     "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/Info.plist",
     "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-2x.png",
@@ -601,6 +602,7 @@ const PARTS: &[&str] = &[
     "ikernel-root/usr/local/lib/liboneios-camera-zoom.dylib",
     "ikernel-root/usr/local/lib/liboneios-vpn-auth.dylib",
     "ikernel-root/usr/local/lib/liboneios-boot-guard.dylib",
+    "ikernel-root/usr/libexec/idroid-status-bar.dylib",
     "ikernel-root/Applications/OneiOS.app/OneiOS",
     "ikernel-root/Applications/OneiOS.app/Info.plist",
     "ikernel-root/Applications/OneiOS.app/AppIcon60x60@2x.png",
@@ -690,7 +692,9 @@ mod tests {
             "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib",
             "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-vpn-auth.dylib",
             "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-boot-guard.dylib",
+            "runtime/lib/guest/ikernel/24B156/usr/libexec/idroid-status-bar.dylib",
             "ikernel-root/usr/local/lib/liboneios-boot-guard.dylib",
+            "ikernel-root/usr/libexec/idroid-status-bar.dylib",
         ] {
             assert!(PARTS.contains(&file));
         }

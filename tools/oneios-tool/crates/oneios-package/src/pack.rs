@@ -456,6 +456,7 @@ pub const IKERNEL_ISLAND: &str = "usr/local/lib/liboneios-ultra-island.dylib";
 pub const IKERNEL_VPN_AUTH: &str = "usr/local/lib/liboneios-vpn-auth.dylib";
 /// Staged when supplied by the runtime. Only iKernel decides whether to load it in SpringBoard.
 pub const IKERNEL_BOOT_GUARD: &str = "usr/local/lib/liboneios-boot-guard.dylib";
+pub const IKERNEL_STATUS_BAR: &str = "usr/libexec/idroid-status-bar.dylib";
 /// Camera.app zoom stops shim, automatically prepared only for verified SM-S948 models.
 pub const IKERNEL_CAMERA_ZOOM: &str = "usr/local/lib/liboneios-camera-zoom.dylib";
 /// The runtime importers accept '-' but not '@'. Only the two UIKit icon names
@@ -495,6 +496,7 @@ pub fn ikernel_guest_files_in(dir: &Path) -> impl Iterator<Item = (&'static str,
         .chain(present(IKERNEL_ISLAND).then_some((IKERNEL_ISLAND, 0o755)))
         .chain(present(IKERNEL_VPN_AUTH).then_some((IKERNEL_VPN_AUTH, 0o755)))
         .chain(present(IKERNEL_BOOT_GUARD).then_some((IKERNEL_BOOT_GUARD, 0o755)))
+        .chain(present(IKERNEL_STATUS_BAR).then_some((IKERNEL_STATUS_BAR, 0o755)))
         .chain(present(IKERNEL_CAMERA_ZOOM).then_some((IKERNEL_CAMERA_ZOOM, 0o755)))
         .chain(present(IKERNEL_APP).then_some(IKERNEL_APP_FILES).into_iter().flatten())
 }
@@ -518,6 +520,8 @@ fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Res
         }
         if relative == IKERNEL_VPN_AUTH {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.VPNAuth")))?;
+        } else if relative == IKERNEL_STATUS_BAR {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.StatusBar")))?;
         } else if relative == IKERNEL_BOOT_GUARD {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.BootGuard")))?;
         } else if relative == IKERNEL_ISLAND {

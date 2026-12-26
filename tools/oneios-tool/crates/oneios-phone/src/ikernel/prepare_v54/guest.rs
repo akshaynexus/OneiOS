@@ -430,6 +430,7 @@ impl Payload {
                 || rel == pack::IKERNEL_CAMERA_ZOOM
                 || rel == pack::IKERNEL_VPN_AUTH
                 || rel == pack::IKERNEL_BOOT_GUARD
+                || rel == pack::IKERNEL_STATUS_BAR
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
@@ -1066,6 +1067,7 @@ mod tests {
     #[test]
     fn restored_root_with_current_stamp_still_needs_the_matching_boot_guard() {
         check_restored_helper(pack::IKERNEL_BOOT_GUARD, "SM-S731B");
+        check_restored_helper(pack::IKERNEL_STATUS_BAR, "SM-A550");
     }
 
     #[test]

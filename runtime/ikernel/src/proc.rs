@@ -853,6 +853,7 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
 const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
 const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
+const STATUS_BAR_PATH: &CStr = c"/usr/libexec/idroid-status-bar.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
@@ -1104,6 +1105,27 @@ fn claim_springboard_guard(ticket: &AtomicU32, program: &[u8], build: &CStr) -> 
 
 fn wants_vpn_auth_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
     (exists && path == b"/usr/libexec/nehelper").then_some(kVpnAuthDylibPath.to_bytes())
+}
+
+fn status_bar_selected(path: &[u8], notch: bool, scale: u32, explicit: bool) -> bool {
+    path == crate::home_cores::kSpringBoard && notch && scale == 2 && !explicit
+}
+
+fn image_dylibs(program: &CStr, env: &[CString], added: &[*const c_char], out: &mut [&'static [u8]; 2]) -> usize {
+    let n = service_dylibs(program, out);
+    // The existing profile-specific SpringBoard helpers take precedence.
+    if n != 0 || program.to_bytes() != crate::home_cores::kSpringBoard {
+        return n;
+    }
+    let explicit =
+        env_has_key(added, kDyldInsertPrefix) || env.iter().any(|s| s.to_bytes().starts_with(kDyldInsertPrefix));
+    if status_bar_selected(program.to_bytes(), crate::iokit::phone_notch(), identity::display_scale(), explicit)
+        && guest_regular_file_exists(STATUS_BAR_PATH)
+    {
+        out[0] = STATUS_BAR_PATH.to_bytes();
+        return 1;
+    }
+    0
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -2930,7 +2952,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
-    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
@@ -3472,7 +3494,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
-    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
@@ -5772,6 +5794,16 @@ pub(crate) mod tests {
         assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", false), None);
         assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nesessionmanager", true), None);
         assert_eq!(wants_vpn_auth_dylib(b"/tmp/nehelper", true), None);
+    }
+
+    #[test]
+    fn only_2x_notched_springboard_can_select_the_split_bar() {
+        let sb = crate::home_cores::kSpringBoard;
+        assert!(status_bar_selected(sb, true, 2, false));
+        assert!(!status_bar_selected(sb, true, 2, true));
+        assert!(!status_bar_selected(sb, true, 3, false));
+        assert!(!status_bar_selected(sb, false, 2, false));
+        assert!(!status_bar_selected(b"/Applications/Other.app/SpringBoard", true, 2, false));
     }
 
     #[test]

@@ -978,6 +978,15 @@ Whether 3 is "more correct" than another value: 3 is the only scale an iPhone id
 480x1040 is the closest a whole-number scale gets to the Pro Max's 440x956 at this panel's size; a fractional
 scale (3.27 would give 440 points) is not something UIKit has. So 3 stays the default.
 
+## Split status bar
+
+Only SpringBoard on a phone configured for a conventional notch and 2× display scale can
+load `/usr/libexec/idroid-status-bar.dylib`. When UIKit has no matching fixed layout, the
+helper positions the clock and battery on either side of the notch. Native islands, other
+scales and explicit `DYLD_INSERT_LIBRARIES` keep their existing layout. The Ultra and
+startup helpers take priority. Older kits without this library still use the stock layout.
+The profile selection has host coverage. The visual result needs a phone boot.
+
 ## S25 FE startup recovery
 
 Build the signed SpringBoard guard with `oneios-tool build ikernel guest --guest-parts boot-guard`.
