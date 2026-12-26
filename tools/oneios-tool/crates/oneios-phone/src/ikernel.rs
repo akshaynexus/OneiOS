@@ -4296,6 +4296,7 @@ mod tests {
         assert!(matches!(Cli::try_parse_from(["ikernel", "island"]).unwrap().cmd, Command::Island));
         let dir = std::env::temp_dir().join(format!("oneios-test-island-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
         let payload = dir.join("new.dylib");
         let parsed = Cli::try_parse_from(["ikernel", "update", "--ultra-island", payload.to_str().unwrap()]).unwrap();
         assert!(matches!(parsed.cmd,Command::Update{ultra_island:Some(ref path),..} if path==&payload));
