@@ -2504,13 +2504,19 @@ fn copy_bytes(src: u64, size: u64, dst: u64, dst_checked: bool) -> c_int {
 // guard was installed and the range is now read-only.
 fn begin_cow_guard(addr: u64, len: u64, orig_prot: c_int) -> bool {
     let mut lg = LocalGuard::new();
-    lg.remove_overlap_locked(addr, addr + len);
-    let m = lm(addr, addr + len, 0, 0, orig_prot, true, false, true);
+    let Some(end) = addr.checked_add(len) else { return false };
+    // /proc/self/maps reports a guarded page as read-only. A new snapshot must not
+    // replace the original writer's protection or consume its pending commit.
+    if lg.maps().iter().any(|m| m.cow_ro && addr < m.hi && m.lo < end) {
+        return false;
+    }
+    lg.remove_overlap_locked(addr, end);
+    let m = lm(addr, end, 0, 0, orig_prot, true, false, true);
     if !lg.insert_slot_locked(m) {
         return false;
     }
     if (orig_prot & PROT_WRITE) != 0 && mprotect(addr, len, orig_prot & !PROT_WRITE) != 0 {
-        lg.remove_overlap_locked(addr, addr + len);
+        lg.remove_overlap_locked(addr, end);
         return false;
     }
     true
@@ -4903,6 +4909,9 @@ mod tests {
         assert_ne!(p, libc::MAP_FAILED);
         let addr = p as u64;
         assert!(begin_cow_guard(addr, len, rw));
+        assert!(!begin_cow_guard(addr, len, PROT_READ));
+        assert!(!begin_cow_guard(addr + vm::kPage, vm::kPage, PROT_READ));
+        assert!(LocalGuard::new().find_guard_slot(addr, len).is_some());
         // The kernel has already delivered write faults to both workers. Run the
         // second handler after the first has returned and removed the guard.
         assert!(on_write_fault(addr));
