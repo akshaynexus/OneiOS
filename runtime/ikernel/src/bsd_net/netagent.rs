@@ -871,6 +871,11 @@ mod tests {
 
     #[test]
     fn registration_is_owned_by_its_control_session() {
+        // A concurrent test can fork between bind and the last close and
+        // temporarily keep the abstract address alive in its child.
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
         // State is too large for a test thread's stack. Its zero representation
         // is the same empty state used by the shared arena at boot.
         let layout = std::alloc::Layout::new::<State>();
