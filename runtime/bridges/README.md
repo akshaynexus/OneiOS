@@ -110,6 +110,8 @@ See [the input protocol and short recording tests](../../drivers/audio/README.md
 The Bluetooth bridge clears its connection and LE state on successful HCI Reset completion.
 The native iKernel H4 shim also clears the guest's local erroneous-data reporting setting
 on that completion. See [controller startup and readback](../../docs/hardware.md#native-bluetooth-startup-and-settings-on-sm-s918u1).
+On controllers missing both host flow commands, iKernel also handles [buffer sizing and flow
+control negotiation](../../docs/hardware.md#native-bluetooth-startup-without-host-flow-control) locally until reset.
 The hosted Wonder bridge reserves queue space for an AWDL disable command during saturation,
 while bridge shutdown takes priority over queued commands.
 Native iKernel reuses `wifi::awdl::AwdlSession` directly in xnuhost, with a session-owned

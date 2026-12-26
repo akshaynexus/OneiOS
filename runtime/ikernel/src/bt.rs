@@ -26,6 +26,7 @@
 //! are answered locally with `Command Complete (status 0)` so they never reach Qualcomm WCN785x; Broadcom
 //! `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass) clears `Filter_Duplicates` on
 //! `0x200c`/`0x2042`; `0x0c6d` clears `Simultaneous_LE_Host`; `0x1002` / `0x0c6d` / `0x2007` events are normalized.
+//! Controllers without host buffer and flow-control commands can complete setup with flow control off.
 //! The guest can read back its erroneous-data reporting setting even on a controller that rejects the write.
 
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -568,19 +569,23 @@ const LEGACY_OK_VSC: &[u16] = &[
     0xfd47,
 ];
 
+// Read Local Supported Commands, octet 10: Set Controller To Host Flow Control and Host Buffer Size.
+const HOST_FLOW_COMMANDS: u8 = 0x20 | 0x40;
+
 /// Per-connection HCI shim mirroring `drivers/bluetooth/oneios_bt_h4.c`.
 #[derive(Debug)]
 pub struct HciShim {
     /// Answer every OGF `0x3f` VSC with a 7-byte `Command Complete (status 0)` (BTVC/VM mode for iOS 27).
     pub vsc_empty: bool,
     reporting: ErrorReporting,
+    local_host_flow: bool,
     /// Set by Broadcom VSC `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass); cleared after a successful HCI Reset.
     pub dup_bypass: bool,
 }
 
 impl Default for HciShim {
     fn default() -> Self {
-        Self { vsc_empty: true, reporting: ErrorReporting::default(), dup_bypass: false }
+        Self { vsc_empty: true, reporting: ErrorReporting::default(), local_host_flow: false, dup_bypass: false }
     }
 }
 
@@ -621,6 +626,17 @@ impl HciShim {
             15usize
         } else if op == 0x204a {
             8usize
+        } else if self.local_host_flow && matches!(op, 0x0c33 | 0x0c31) {
+            // Host buffer sizes have no effect with controller-to-host flow control off.
+            // 24C69's flow-control callback accepts Unsupported Feature (OI status 717).
+            // Never promise ACL/SCO credits the controller cannot enforce.
+            status = match (op, &cmd[4..]) {
+                (0x0c33, params) if params.len() == 7 => 0,
+                (0x0c31, [0]) => 0,
+                (0x0c31, [1..=3]) => 0x11,
+                _ => 0x12, // Invalid HCI Command Parameters
+            };
+            7
         } else if op == 0x0c5a && self.reporting.read_local {
             if cmd[3] != 0 {
                 status = 0x12; // Invalid HCI Command Parameters
@@ -686,11 +702,19 @@ impl HciShim {
         if reset_complete(ev) {
             self.dup_bypass = false;
             self.reporting = ErrorReporting::default();
+            self.local_host_flow = false;
             return false; // state changed; packet unchanged
         }
         let op = u16::from_le_bytes([ev[4], ev[5]]);
-        // 0x1002 Read_Local_Supported_Commands (7 + 64 bytes): expose Erroneous Data Reporting bits (handled locally).
+        // 0x1002 Read_Local_Supported_Commands (7 + 64 bytes).
         if op == 0x1002 && ev.len() == 7 + 64 && ev[6] == 0 {
+            // After LE Set Default Subrate, 24C69 aborts before sending Host Buffer Size
+            // if the mask lacks it. Expose the local pair only when both commands are
+            // absent. Leave real commands and Host Number Of Completed Packets untouched.
+            self.local_host_flow = ev[7 + 10] & HOST_FLOW_COMMANDS == 0;
+            if self.local_host_flow {
+                ev[7 + 10] |= HOST_FLOW_COMMANDS;
+            }
             self.reporting.read_local |= ev[7 + 18] & 0x04 == 0;
             self.reporting.write_local |= ev[7 + 18] & 0x08 == 0;
             ev[7 + 18] |= 0x0c;
@@ -3198,6 +3222,50 @@ mod tests {
     }
 
     #[test]
+    fn missing_host_flow_commands_reach_the_optional_flow_control_callback() {
+        let mut shim = HciShim::default();
+        let mut mask = [0; 7 + 64];
+        mask[..7].copy_from_slice(&[H4_EVENT, 0x0e, 68, 1, 2, 0x10, 0]);
+        mask[7 + 10] = 0x1f;
+        mask[7 + 18] = 0x0c;
+        let mut expected = mask;
+        expected[7 + 10] |= 0x60;
+        assert!(shim.fix_event(&mut mask));
+        assert_eq!(mask, expected);
+
+        let buffers = [H4_COMMAND, 0x33, 0x0c, 7, 0xfd, 3, 0, 8, 0, 0, 0];
+        assert_eq!(shim.local_answer(&buffers).unwrap(), [H4_EVENT, 0x0e, 4, 1, 0x33, 0x0c, 0]);
+        for (mode, status) in [(0, 0), (1, 0x11), (2, 0x11), (3, 0x11), (4, 0x12)] {
+            let command = [H4_COMMAND, 0x31, 0x0c, 1, mode];
+            assert_eq!(shim.local_answer(&command).unwrap(), [H4_EVENT, 0x0e, 4, 1, 0x31, 0x0c, status]);
+        }
+        for op in [0x31, 0x33] {
+            assert_eq!(shim.local_answer(&[H4_COMMAND, op, 0x0c, 0]).unwrap()[6], 0x12);
+        }
+        assert!(shim.local_answer(&[H4_COMMAND, 0x35, 0x0c, 5, 1, 1, 0, 1, 0]).is_none());
+        assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 3, 0x0c, 0x0c]));
+        assert!(shim.local_answer(&buffers).is_some());
+        assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 3, 0x0c, 0]));
+        assert!(shim.local_answer(&buffers).is_none());
+    }
+
+    #[test]
+    fn real_host_flow_commands_and_failed_mask_reads_are_untouched() {
+        for (bits, status) in [(0x20, 0), (0x40, 0), (0x60, 0), (0xff, 0), (0, 0x03)] {
+            let mut shim = HciShim::default();
+            let mut mask = [0; 7 + 64];
+            mask[..7].copy_from_slice(&[H4_EVENT, 0x0e, 68, 1, 2, 0x10, status]);
+            mask[7 + 10] = bits;
+            mask[7 + 18] = 0x0c;
+            let original = mask;
+            shim.fix_event(&mut mask);
+            assert_eq!(mask, original);
+            assert!(shim.local_answer(&[H4_COMMAND, 0x33, 0x0c, 7, 0xfd, 3, 0, 8, 0, 0, 0]).is_none());
+            assert!(shim.local_answer(&[H4_COMMAND, 0x31, 0x0c, 1, 1]).is_none());
+        }
+    }
+
+    #[test]
     fn reporting_survives_missing_or_rejected_commands_until_a_successful_reset() {
         let read = [H4_COMMAND, 0x5a, 0x0c, 0];
         let write = [H4_COMMAND, 0x5b, 0x0c, 1, 1];
@@ -3913,6 +3981,8 @@ mod tests {
             (&[H4_COMMAND, 0xe2, 0xfc, 8, 0x1e, 0, 0, 0, 1, 0, 0, 0], 0xfce2),
             (&[H4_COMMAND, 0x6d, 0x0c, 0x02, 0x01, 0x01], 0x0c6d),
             (&[H4_COMMAND, 0x4a, 0x20, 0], 0x204a),
+            (&[H4_COMMAND, 0x33, 0x0c, 7, 0xfd, 3, 0, 8, 0, 0, 0], 0x0c33),
+            (&[H4_COMMAND, 0x31, 0x0c, 1, 1], 0x0c31),
             (&[H4_COMMAND, 0x5b, 0x0c, 1, 1], 0x0c5b),
             (&[H4_COMMAND, 0x5a, 0x0c, 0], 0x0c5a),
             (&[H4_COMMAND, 0x42, 0x20, 6, 1, 1, 0, 0, 0, 0], 0x2042),
@@ -3932,11 +4002,13 @@ mod tests {
             assert_eq!(ev_pkt[0], H4_EVENT);
             assert_eq!(ev_pkt[1], 0x0e);
             assert_eq!(u16::from_le_bytes([ev_pkt[4], ev_pkt[5]]), expected_op);
-            assert_eq!(ev_pkt[6], 0x00, "status for {expected_op:#06x} must be 0x00");
+            let expected_status = if expected_op == 0x0c31 { 0x11 } else { 0 };
+            assert_eq!(ev_pkt[6], expected_status, "status for {expected_op:#06x}");
             if expected_op == 0x1001 {
                 assert_eq!(&ev_pkt[7..], &[12, 0, 0, 12, 0x1d, 0, 1, 0]);
             }
             if expected_op == 0x1002 {
+                assert_eq!(ev_pkt[7 + 10], 0x60, "allow host buffer setup without promising packet credits");
                 assert_eq!(ev_pkt[7 + 18] & 0x0c, 0x0c, "0x1002 Erroneous Data Reporting bits must be set");
             }
             if expected_op == 0x0c5a {

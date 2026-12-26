@@ -1421,6 +1421,21 @@ preserve the request for repeated BLE advertisements across a rejected reset.
 Host-tested only; this does not add the AirPods setup card or prove reconnection.
 [Switch Bluetooth reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/ef11d78)
 
+### Native Bluetooth startup without host flow control
+
+On [the S25 FE report](https://github.com/akshaynexus/OneiOS/issues/621), twelve controller sessions
+each completed 22 commands through LE Set Default Subrate (`0x207d`), then disconnected. iOS 27.3
+checks Host Buffer Size next. The recording lacks the command mask, so it cannot establish why
+Bluetooth disconnected or whether Bluetooth delayed SpringBoard.
+
+When the controller advertises neither Host Buffer Size nor Set Controller To Host Flow Control,
+iKernel acknowledges buffer sizing and disabling flow control locally. Enabling it returns Unsupported
+Feature (`0x11`). The guest can continue without relying on unimplemented packet credits. A controller
+advertising either command retains its original path. A successful reset clears the local response mode.
+
+Host-tested with simulated controllers, not booted. Stage the updated runtime and check for `0c33*`,
+`0c31*` on the local path, `bt: sk init ok`, working discovery and no repeated disconnects at command 22.
+
 ### Native Bluetooth startup and Settings on SM-S918U1
 
 In [#469](https://github.com/akshaynexus/OneiOS/issues/469) on 24C69, Settings waited
