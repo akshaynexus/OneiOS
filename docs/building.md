@@ -2109,9 +2109,11 @@ does not include standalone `sapd-ios`, the separate FairPlay userspace bridge, 
    to identify the default kernel profile. A prebuilt Metal directory may not contain the same shims.
 2. **Check what the phone actually booted.** Install the intended OneiOS runtime and use **Update the kernel**
    for that image's exact iOS build, then start a fresh guest session. `oneios-tool phone status` and
-   `oneios-tool phone image-check` can check the staged versions and files. An image-specific
+   `oneios-tool phone image-check` can check the staged versions and files. For hosted XNU, an image-specific
    `kernel.kc.gpuaddon` takes precedence over the runtime fallback; if present, verify that it came from
-   the intended build before changing it. Do not replace the Data seed to troubleshoot sign-in.
+   the intended build before changing it. For [native iKernel](sapd.md#native-ikernel), the matching
+   runtime can refresh the Apple ID library in session scratch even with a complete image sidecar.
+   Do not replace the Data seed to troubleshoot sign-in.
 3. **Check the switches.** In OneOS Switches or `oneios-tool phone conf show`, check for saved overrides
    `oneios-appleid-compat=0` or `sheng-gpu-addon=0`. If you intended to test the release defaults, remove
    just those overrides and restart the guest. Do not change the device identity or disable security checks.
@@ -2969,9 +2971,17 @@ Use `oneios-tool phone ikernel storage --json` for the [native capacity](#native
 in bytes. The phone tool measures the stopped root and iKernel reads that record at launch.
 Update both binaries together. The OneOS storage editor calls the same command locally.
 
-Native iPhone takeover calls `oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR`
-automatically for an installed [SAPD kit](sapd.md#native-ikernel). For an offline staging check, use a
-private, dedicated output directory outside the guest root and image. The command writes only
+Native iPhone takeover runs the following [SAPD preparation](sapd.md#native-ikernel) automatically.
+For an offline upgrade check, use a private scratch directory outside the guest root and image.
+Omit `--kit KIT_DIR` when there is no separately staged kit.
+
+```sh
+oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR --runtime RUNTIME_DIR --kit KIT_DIR
+```
+
+With the installed runtime, even a complete kit, image add-on or overlay picks up the matching
+Apple ID library in `payload/lib/liboneios-appleid.dylib`. An older runtime without it keeps
+the verified source copy. The command writes only
 `payload/` and `launchd.plist` there. It performs no download, mount or service launch.
 Use `oneios-tool phone ikernel status` to check the live listener and inspect the persistent
 [native GPU caches](#native-display-and-service-diagnostics).

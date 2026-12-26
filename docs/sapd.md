@@ -16,27 +16,34 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
    against the manifest-listed owner trust file or overlay file digests against the manifest (and rejects
    symlinks in `sapd-kit`), and all four Apple asset sizes and SHA-256 pins. Preparation is offline. When
-   SAPD is disabled by boot-args or no staged kit is present, xnuhost logs an explicit `ikernel: sapd: off (...)`
+   SAPD is disabled by boot-args or no service is available, xnuhost logs an explicit `ikernel: sapd: off (...)`
    line instead of skipping silently.
    Both `sapd-kit-<version>.tar.zst` (where `oneios-anisetted` is required) and `oneios-runtime`'s
    `kernel/{,24A446/,24C69/}gpuaddon` archives (checked by `check-release-addons`) carry
    `oneios-anisetted` (`addons/oneios-anisetted`) alongside all four Apple ID / FairPlay compat shims.
    `oneios-tool sapd kit-fetch` also extracts and SHA-256 verifies Apple's `AOSKit_x86_64` NAC whitebox slice
    from the same `OSXUpd10.9.pkg` into `sapd-home/fp-engines/AOSKit_x86_64` for iCloud qualification (`/nac/sign`),
-   and `oneios-tool sapd native --runtime` stages it alongside CoreFP. If an existing phone's staged `sapd-kit` or
-   image add-on predates `oneios-anisetted` (or has no `sapd-kit` yet, unless explicitly disabled),
-   `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted` and compat shims
-   from the staged runtime's `gpuaddon` so Apple ID works on the first boot after a runtime update without
-   rebuilding the image, while `oneios-tool image patches` flags any stale `sapd-kit` lacking `oneios-anisetted`
+   and `oneios-tool sapd native --runtime` stages it alongside CoreFP. The runtime can supply missing
+   compatibility libraries and start `oneios-anisetted` even before a kit is installed, unless disabled.
+   `oneios-tool image patches` flags a stale `sapd-kit` lacking `oneios-anisetted`
    or `AOSKit_x86_64` as `missing` so the OneOS app atomically refreshes it via `sapd-kit <dir> replace`.
    Native `ikernel` injects `liboneios-appleid.dylib` across the full hosted `0124` + `0136` auth, iCloud,
    StoreKit, and `installd` daemon allowlist (host-tested only, #574).
-2. The tool writes the six payload files and a copy of the current launchd cache under
+2. After verifying the selected kit, sidecar or overlay, the tool takes `liboneios-appleid.dylib`
+   from the matching installed runtime even when the source already has every optional file.
+   It uses the native root's `ProductBuildVersion` (the image manifest build if absent), preferring
+   `kernel/<build>/gpuaddon` over `kernel/gpuaddon`. The default must identify the build through
+   its kernel profile or a bundle `oneios-target` to replace a library. Any conflicting target leaves
+   the source in place. The runtime archive must match its SHA-256
+   in `runtime.json` to replace a library, and the replacement must be a signed arm64 or arm64e
+   iOS Mach-O dylib. Invalid inputs fail preparation. Older runtimes without the member keep the
+   checked source copy. Existing companion libraries, daemons and owner assets stay with the source.
+   The tool writes the session payload and a copy of the current launchd cache under
    `<ikernel-scratch>/native-sapd`. Only those mounts are presented read-only to the guest at
    `/private/var/oneios/native-sapd` and `/System/Library/xpc/launchd.plist`.
    The session cache adds the `org.oneios.sapd` job as `mobile` with `SAPD_HOME`, launchd's bootstrap
    port, keepalive and a 30-second restart throttle. The original cache and its backup stay intact.
-3. After both mounts succeed, iKernel supplies only `libhakios-mescal.dylib` to the specific
+3. After both mounts succeed, iKernel supplies `libhakios-mescal.dylib` to the specific
    App Store, Weather (`Weather`, `WeatherWidget`, `WeatherFace`, `weatherd`,
    `com.apple.weatherkit.authservice`), Stocks, Music and related framework executables listed in
    `runtime/ikernel/src/proc.rs` (`mescal_client`). Existing library entries are preserved. `fwprep`
@@ -46,14 +53,22 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    to Apple's services.
 4. Session teardown removes the mounts. The next boot revalidates the source before reusing scratch
    files. Watch, macOS, custom initial programs, an existing or explicitly disabled `org.oneios.sapd`
-   job, and missing or invalid kits skip automatic startup. `oneios-tool image patches` recognizes
+   job, and invalid service inputs prevent automatic SAPD startup. `oneios-tool image patches` recognizes
    `image/overlay/userland/sapd`, `sapd-kit`, and native `ikernel: sapd: sapd-native: ready (` session log evidence
    alongside hosted add-ons. For rollback, set `oneios-service-addon=0` in the effective boot arguments
    and restart. Native startup also honors `oneios-sapd-inject=0`, `sheng-gpu-addon=0` and a kit staged
-   with `--disable-sapd`.
+   with `--disable-sapd`. The `oneios-appleid-compat=0` switch still disables Apple ID injection.
    (2026-12-21, issue #464: `weatherd` `LaunchEvents` preservation, `/data/sapd-kit` fallback, non-silent
    `ikernel: sapd: off` logging, `WeatherFace` Mescal client, and `image patches` iKernel recognition are
    host-tested only, not yet phone-booted.)
+
+The runtime refresh is host-tested only. On a fresh phone session, look for
+`ikernel: sapd: sapd-native: ready (` and `ikernel: sapd-compat: injecting 1 shim(s) into`
+for `AuthKit.framework/akd`.
+To verify the exact revision, compare the SHA-256 of
+`<ikernel-scratch>/native-sapd/payload/lib/liboneios-appleid.dylib` with the Apple ID library
+from the selected runtime add-on. Mount and injection logs alone cannot identify the library revision
+or establish successful sign-in.
 
 During the [S26 Ultra report](https://github.com/akshaynexus/OneiOS/issues/468), both 24C69
 sessions recorded `ikernel: sapd: off (no staged SAPD kit ...)`. On a host fixture the runtime's
