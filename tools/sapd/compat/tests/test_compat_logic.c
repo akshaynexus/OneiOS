@@ -128,6 +128,16 @@ static void test_store_auth_native(void)
     assert(!oneios_store_is_auth_native_c(NULL, NULL, NULL));
 }
 
+static void test_store_account_wizard(void)
+{
+    assert(oneios_store_is_account_wizard_c(
+        "/WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/convertWizard"));
+    assert(oneios_store_is_account_wizard_c("/WebObjects/MZFinance.woa/wa/signupWizard"));
+    // Purchases go on as the Mac store client.
+    assert(!oneios_store_is_account_wizard_c("/WebObjects/MZBuy.woa/wa/buyProduct"));
+    assert(!oneios_store_is_account_wizard_c(NULL));
+}
+
 static void test_store_signin_repeat(void)
 {
     assert(oneios_store_signin_repeat_delay_c(429) >= 30);
@@ -266,13 +276,13 @@ static void test_store_host_and_headers(void)
 
 static void test_storefront_normalization(void)
 {
-    // ,32 (macOS) -> ,29 normalization needed; ,29 and plain storefronts pass through.
-    assert(oneios_store_storefront_needs_normalization_c("143441,32") == 1);
-    assert(oneios_store_storefront_needs_normalization_c("143465,32,17") == 1);
-    assert(oneios_store_storefront_needs_normalization_c("143441,29") == 0);
-    assert(oneios_store_storefront_needs_normalization_c("143441") == 0);
-    assert(oneios_store_storefront_needs_normalization_c(NULL) == 0);
-    assert(oneios_store_storefront_needs_normalization_c("") == 0);
+    // A Mac platform (,13 or ,32) is found where it stands; iOS's own and plain storefronts pass through.
+    assert(!strcmp(oneios_store_mac_platform_c("143503-2,13"), ",13"));
+    assert(!strcmp(oneios_store_mac_platform_c("143465,32,17"), ",32,17"));
+    assert(!oneios_store_mac_platform_c("143503-2,29"));
+    assert(!oneios_store_mac_platform_c("143441,130"));
+    assert(!oneios_store_mac_platform_c("143441"));
+    assert(!oneios_store_mac_platform_c(NULL));
 }
 
 static void test_os_version_helpers(void)
@@ -441,6 +451,7 @@ int main(void)
     test_gsa_hosts();
     test_icloud_setup_hosts();
     test_store_auth_native();
+    test_store_account_wizard();
     test_store_signin_repeat();
     test_signin_answer_privacy();
     test_fairplay_agent_guard();

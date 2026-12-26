@@ -569,8 +569,15 @@ the remaining hooks of the same activator from being installed, and the activato
     AppleMediaServices gives for any status outside 200-299; which one was not recorded. The address now ends in a slash
     (`OneiOSStoreSignIn.mm`), as `blacktop/ipsw` and `ipatool` forks send it. A refusal that does not look at the
     account (403, 404, 429, 5xx) gets one more request with the other spelling, after 1 s, or 50 s for 429
-    (`oneios_store_signin_repeat_delay_c`); any other answer gets none. The answer's line now has the status. Whether
-    the slash was the cause is [U]. Built, not phone-booted.
+    (`oneios_store_signin_repeat_delay_c`); any other answer gets none. The answer's line now has the status. The next
+    boot's answer was HTTP 200, so the request is accepted this way (same phone and day).
+  - That answer was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
+    `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
+    page (`finance-app.itunes.apple.com/account/convert`, which iOS's bag leaves out of `commerce-ui-urls`) and the Mac's
+    storefront (`,13`), and the App Store logged `Unhandled page url` and went back to Today. The account pages
+    (`convertWizard`, `signupWizard`) now keep iOS's own user agent (`oneios_store_is_account_wizard_c`), and a `,13`
+    storefront is turned back into iOS's `,29` as `,32` already was. Host-tested, not phone-booted. To reproduce the
+    fault: sign in to the App Store with an account never used in the store, and tap Review.
   - In the same processes `+[AMSDevice deviceGUID]` and `uniqueDeviceId` answer the provider's store GUID, 12 hex digits
     as on a Mac, instead of this phone's identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's
     body names it, and the purchases after it have to name the same one. Without a provisioned machine iOS's own answer

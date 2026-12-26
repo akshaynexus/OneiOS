@@ -12,7 +12,7 @@
 //   - store role (appstored/itunesstored/AppStore/amsaccountsd/accountsd, from ios-redfin):
 //     SSV FairPlay SAP signing to OneiOS's loopback sapd (http://127.0.0.1:8099/sign, env
 //     ONEIOS_SAPD_URL), one consistent store User-Agent (env ONEIOS_STORE_UA), storefront
-//     suffix normalization (,32 -> ,29) on ACAccount and *.itunes.apple.com response headers,
+//     suffix normalization (,13 and ,32 -> ,29) on ACAccount and *.itunes.apple.com response headers,
 //     and the APSR reverse-push disable; the STDRDL/STDQ purchase-download path lands behind
 //     ONEIOS_STORE_DOWNLOAD=0 disables the STDQ/STDRDL store download path (default on).
 // Apple-side contracts identified by oosexgang/hakios-xnu-kernel.
@@ -710,9 +710,12 @@ static NSString *oneios_store_normalized_storefront(NSString *storefront)
 {
     if (![storefront isKindOfClass:NSString.class])
         return storefront;
-    if (!oneios_store_storefront_needs_normalization_c(storefront.UTF8String))
+    const char *text = storefront.UTF8String;
+    const char *platform = oneios_store_mac_platform_c(text);
+    if (!platform)
         return storefront;
-    NSString *fixed = [storefront stringByReplacingOccurrencesOfString:@",32" withString:@",29"];
+    /* Everything up to the platform is ASCII, so its byte offset is its character offset. */
+    NSString *fixed = [storefront stringByReplacingCharactersInRange:NSMakeRange(platform - text, 3) withString:@",29"];
     os_log(OS_LOG_DEFAULT, "OneiOSAppleID: normalized storefront %{public}@ -> %{public}@", storefront, fixed);
     return fixed;
 }
@@ -1479,7 +1482,7 @@ static id oneios_maybe_rewrite_store_request(id request)
                           [host isEqualToString:@"pd.itunes.apple.com"] ||
                           [host isEqualToString:@"entitlements.itunes.apple.com"] ||
                           ([host isEqualToString:@"auth.itunes.apple.com"] && [path hasPrefix:@"/auth/v1/native"]);
-    if (!wantsUserAgent)
+    if (!wantsUserAgent || oneios_store_is_account_wizard_c(path.UTF8String))
         return request;
     NSString *userAgent = oneios_store_user_agent();
 
@@ -1614,7 +1617,7 @@ static void oneios_ams_create_data_task(id self, SEL selector, id request, unsig
              oneios_store_signin_completion(self, rewritten, completionHandler));
 }
 
-/* --- Storefront suffix normalization (,32 -> ,29) --- */
+/* --- Storefront suffix normalization (,13 and ,32 -> ,29) --- */
 static void oneios_ac_set_storefront(id self, SEL selector, id storefront)
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id)>(oneios_original_ac_set_storefront);
@@ -3335,7 +3338,7 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_store_guid_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-guid): %{public}@", error);
-            /* 3. Storefront normalization (,32 -> ,29): kills the storefront ping-pong
+            /* 3. Storefront normalization (,13 and ,32 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;
             if (!oneios_appleid_activate_storefront(objc_getClass("ACAccount"), objc_getClass("NSHTTPURLResponse"),
