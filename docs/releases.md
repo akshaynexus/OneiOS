@@ -45,6 +45,9 @@ for a separate kit install. Start a fresh session after updating.
 
 ### Networking and phone controls
 
+- [Bluetooth startup](https://github.com/akshaynexus/OneiOS/commit/0c52e04c) can now continue
+  on controllers missing both host flow commands. The S25 FE report shows repeated disconnects
+  after 22 commands. It does not establish whether those disconnects delayed the Lock Screen.
 - [#618](https://github.com/akshaynexus/OneiOS/pull/618) ([merge](https://github.com/akshaynexus/OneiOS/commit/f2bbcd87))
   includes guest VPN consent and routing, [tunnel cleanup](https://github.com/akshaynexus/OneiOS/commit/4a75d32f)
   and the [signed VPN helper](https://github.com/akshaynexus/OneiOS/commit/f311b344).
@@ -76,7 +79,8 @@ for a separate kit install. Start a fresh session after updating.
 
 ### Display, Messages and input
 
-- [Galaxy S25 FE startup](https://github.com/akshaynexus/OneiOS/issues/621) on iOS 27.3 now allows
+- [Galaxy S25 FE startup](https://github.com/akshaynexus/OneiOS/commit/78b384d5)
+  ([#621](https://github.com/akshaynexus/OneiOS/issues/621)) on iOS 27.3 now allows
   one SpringBoard relaunch if startup remains incomplete, the screen is awake and the main queue
   stops responding. This targets a stall after the boot animation begins. The report does not
   identify the blocked thread. Confirm a usable Lock Screen and return to One UI on the affected model.
@@ -105,6 +109,17 @@ for a separate kit install. Start a fresh session after updating.
   including for older clients. The [GitHub issue chooser](https://github.com/akshaynexus/OneiOS/commit/229ab44557cc06c5d66435e8cfec35e4edbdb53f)
   directs Mali questions to [#549](https://github.com/akshaynexus/OneiOS/issues/549).
 
+### Gunyah builds
+
+- The [native module builder](https://github.com/akshaynexus/OneiOS/commit/f3cd12e1) and
+  [optional BTF generation](https://github.com/akshaynexus/OneiOS/commit/5550624d) adapt two changes
+  from [#561](https://github.com/akshaynexus/OneiOS/pull/561). Use
+  `oneios-tool build gunyah host --no-docker` on Linux. The same flag works with `build all`
+  and `release`. Docker remains the default for fresh module builds.
+- Both native builds produced all 13 arm64 modules for 6.1, 6.6 and 6.12, including a run
+  without `pahole`. Checks covered the module hashes, version strings and static arm64 helper.
+  The release reuses the verified Gunyah host files from 0.1.120. No modules were loaded on a phone.
+
 ### Validation
 
 **Host-tested only, not booted.** The signed Apple ID library resolved all 159 imports against the
@@ -113,10 +128,13 @@ and the thermal and return safeguards. On a supported phone, look for `ikernel: 
 and `ikernel: sapd-compat: injecting` for `akd` and Preferences. Compare the session library's SHA-256
 with the kit and try Settings and App Store sign-in. Injection logs alone cannot confirm sign-in.
 
-The Android host suite passed 934 tests and skipped eight. The CLI suites passed 540 tests
-and skipped five. All 452 simulated phone checks passed, including the [S26 profile](https://github.com/akshaynexus/OneiOS/commit/e8685a1c)
+The Android host suite passed 934 tests and skipped eight. Final CLI, package and phone library
+suites passed 173, 22 and 336 tests respectively, with five skipped across these suites.
+All 452 simulated phone checks passed, including the [S26 profile](https://github.com/akshaynexus/OneiOS/commit/e8685a1c)
 and [USB recovery](https://github.com/akshaynexus/OneiOS/commit/ddb36ec1). The build also passed
-39 kernel checks, 787 iKernel tests and 16 GPU host tests. Both Android editions built and the full APK
+39 kernel checks, 791 iKernel tests (10 skipped), 99 guest helper checks and 16 GPU host tests.
+The [netagent ownership test](https://github.com/akshaynexus/OneiOS/commit/8fff833a)
+now runs in isolation so other tests cannot inherit its socket. Both Android editions built and the full APK
 reported the expected ID, launcher, storage activity and signing certificate. Native
 iKernel switch simulations covered both supported builds with the hosted image absent.
 After staging the new app and runtime, look for `format ikernel-ios`, `guest ready: first frame`
