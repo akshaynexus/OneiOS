@@ -1007,6 +1007,9 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
         crate::cache::refresh_mac_cache_patches(root)?;
         crate::macos::ensure_mac_guest_jobs(root)?;
         crate::macos::ensure_mac_display_override(root)?;
+        if let Err(err) = crate::macos::ensure_mac_pictures(root) {
+            eprintln!("fwprep: cannot prepare macOS Pictures directory: {err}");
+        }
         if let Err(err) = crate::macos::enable_mac_apps(root) {
             eprintln!("fwprep: cannot enable macOS Apps: {err}");
         }

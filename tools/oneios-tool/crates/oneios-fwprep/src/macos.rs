@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -855,9 +855,8 @@ const MAC_DISABLED_AGENTS: &[&str] = &[
     "com.apple.transparencyd",
     "com.apple.ScreenTimeAgent",
     "com.apple.knowledge-agent",
-    "com.apple.photoanalysisd",
+    // Photos uses photolibraryd and its widget uses photoanalysisd on demand.
     "com.apple.mediaanalysisd",
-    "com.apple.photolibraryd",
     "com.apple.askpermissiond",
     "com.apple.AskPermissionUI",
     "com.apple.assistant_cdmd",
@@ -924,7 +923,7 @@ fn mac_job_program(job: &Dictionary) -> &str {
         .unwrap_or("")
 }
 
-pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-15\n";
+pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-16\n";
 
 /// Enables the macOS 27 MenuBarAgent (`MenuBarQFA = true`) so right-side menu bar status
 /// items and third-party AppKit NSStatusItem scenes appear.
@@ -2170,6 +2169,19 @@ pub fn prefer_mac_login_jpeg(root: &Path) -> Result<()> {
     rename(heic, backup)
 }
 
+/// Photos links its container to ~/Pictures. Create the missing target on a
+/// stopped guest without following a redirected home or changing existing entries.
+pub(crate) fn ensure_mac_pictures(root: &Path) -> Result<()> {
+    let home = crate::identity::real_dir(root, &format!("Users/{MAC_DEFAULT_USER}"))
+        .ok_or_else(|| errorf!("expected a real macOS home directory"))?;
+    let path = home.join("Pictures");
+    match fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(path_err("mkdir", &path)(err)),
+    }
+}
+
 /// Initialize the extracted macOS Data layout and local Aqua account.
 #[allow(clippy::too_many_lines)]
 pub fn prepare_macos_data(root: &Path) -> Result<()> {
@@ -2218,6 +2230,7 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
     ] {
         mkdir_all(root.join(dir), 0o755)?;
     }
+    ensure_mac_pictures(root)?;
     // launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged,
     // and non-root users need execute permission on Preboot/Cryptexes to launch Safari and WebKit.
     for dir in [
@@ -3254,6 +3267,35 @@ mod tests {
         assert_eq!(jobs.get(&key), Some(&expected));
         assert_eq!(unmarshal(&fs::read(dir.join(name)).unwrap()).unwrap(), expected);
         assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), MAC_LAUNCHD_PRUNE_VERSION.as_bytes());
+    }
+
+    #[test]
+    fn refresh_mac_launchd_restores_photos_on_demand() {
+        for label in ["com.apple.photolibraryd", "com.apple.photoanalysisd"] {
+            check_mac_job_upgrade("mac-15\n", "LaunchAgents", label);
+        }
+        assert!(MAC_DISABLED_AGENTS.contains(&"com.apple.mediaanalysisd"));
+    }
+
+    #[test]
+    fn mac_home_preparation_preserves_existing_entries_and_rejects_redirects() {
+        let root = TempDir::new();
+        let home = root.join("Users/darwin");
+        fs::create_dir_all(&home).unwrap();
+        ensure_mac_pictures(root.path()).unwrap();
+        let pictures = home.join("Pictures");
+        assert_eq!(fs::metadata(&pictures).unwrap().permissions().mode() & 0o777, 0o700);
+        fs::remove_dir(&pictures).unwrap();
+        symlink("my-photos", &pictures).unwrap();
+        ensure_mac_pictures(root.path()).unwrap();
+        assert_eq!(fs::read_link(&pictures).unwrap(), Path::new("my-photos"));
+
+        let other = TempDir::new();
+        let redirected = TempDir::new();
+        fs::create_dir(redirected.join("Users")).unwrap();
+        symlink(other.path(), redirected.join("Users/darwin")).unwrap();
+        assert!(ensure_mac_pictures(redirected.path()).is_err());
+        assert!(!other.join("Pictures").exists());
     }
 
     #[test]
