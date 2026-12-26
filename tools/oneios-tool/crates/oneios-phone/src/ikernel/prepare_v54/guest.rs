@@ -17,8 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
-// Rebuild movie snapshot capabilities even when runtime and CameraUI shim bytes are unchanged.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v3=";
+// Refresh rear named video capability metadata even when runtime and CameraUI shim bytes are unchanged.
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v4=";
+const PREVIOUS_S26_ZOOM_PROFILE: &str = ":s26-zoom-v3=";
 const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
 const CAMERA_PENDING: &str = ":camera-pending";
@@ -65,6 +66,7 @@ const LEGACY_CELL_DATA: &str = "usr/libexec/ikernel-cell-data";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InstalledGuest {
     Stale,
+    CameraProfileStale,
     CameraPending,
     Current,
 }
@@ -487,6 +489,12 @@ impl Payload {
             && actual.strip_suffix(CAMERA_PENDING) == Some(self.stamp.as_str())
         {
             InstalledGuest::CameraPending
+        } else if self.stamp.contains(S26_ZOOM_PROFILE)
+            && actual == self.stamp.replace(S26_ZOOM_PROFILE, PREVIOUS_S26_ZOOM_PROFILE)
+        {
+            // Exact previous policy, with all package/build/UI fields unchanged. Still validate
+            // guest files below; this must not authorize takeover before the new profile prepares.
+            InstalledGuest::CameraProfileStale
         } else {
             return Ok(InstalledGuest::Stale);
         };
@@ -536,8 +544,8 @@ impl Payload {
         fs::create_dir(&tmp)?;
         let sums = self.runtime_sums(stage)?;
         let mut updates = Vec::new();
-        if self.installed_guest(root)? == InstalledGuest::CameraPending {
-            // The exact release and its required files were validated above. Retry only the camera
+        if matches!(self.installed_guest(root)?, InstalledGuest::CameraPending | InstalledGuest::CameraProfileStale) {
+            // The exact release and its required files were validated above. Refresh only the camera
             // transaction, once, without restaging binaries, touching launchd, or resetting preferences.
             self.stage_camera_result(&tmp, &mut updates, prepare_camera(stage, root, &tmp, config))?;
             return publish(cleanup, root, &updates, &[]);
@@ -1193,6 +1201,8 @@ mod tests {
         assert!(payload.installed_guest(&root).unwrap().ready(false));
         assert_eq!(fs::read(root.join(CAM)).unwrap(), b"new verified profile");
         assert_eq!(fs::read(root.join(CAM_ORIG)).unwrap(), b"saved stock");
+        assert_eq!(fs::read_to_string(root.join(STAMP)).unwrap(), payload.stamp);
+        assert!(payload.stamp.contains(S26_ZOOM_PROFILE));
     }
 
     fn system_version(root: &Path, platform: &str, version: &str, build: &str) {
@@ -1284,10 +1294,24 @@ mod tests {
             member(&root, STAMP, old_profile.as_bytes());
             assert!(!selected.current(&root).unwrap(), "{old} capture profile still needs re-preparation");
         }
+        let previous_profile = selected.stamp.replace(S26_ZOOM_PROFILE, PREVIOUS_S26_ZOOM_PROFILE);
+        member(&root, STAMP, previous_profile.as_bytes());
+        let old = selected.installed_guest(&root).unwrap();
+        assert!(old == InstalledGuest::CameraProfileStale);
+        assert!(!old.ready(false) && !old.ready(true));
+        member(&root, STAMP, format!("{previous_profile}{CAMERA_PENDING}").as_bytes());
+        assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale);
+        member(&root, STAMP, format!("{previous_profile}:different-release").as_bytes());
+        assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale);
         member(&root, STAMP, selected.stamp.as_bytes());
         binary[0] = 0xff;
         member(&root, shim, &binary);
         assert!(!selected.current(&root).unwrap(), "same-size wrong shim is stale");
+        member(&root, STAMP, previous_profile.as_bytes());
+        assert!(
+            selected.installed_guest(&root).unwrap() == InstalledGuest::Stale,
+            "old profile match must not waive guest checks"
+        );
         member(&guest, shim, &binary);
         assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err(), "corrupt declared file");
         fs::remove_file(guest.join(shim)).unwrap();

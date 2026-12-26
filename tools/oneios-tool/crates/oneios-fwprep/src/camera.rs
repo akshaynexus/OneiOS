@@ -1023,6 +1023,7 @@ pub fn configure_camera_profile_with_input(
         .unwrap_or_default();
 
     let build_multistream = |wide: bool,
+                             rear: bool,
                              existing_presets: Option<&Dictionary>,
                              lens: &CameraLens,
                              sensor: &CameraLens,
@@ -1123,6 +1124,12 @@ pub fn configure_camera_profile_with_input(
                 // Keep the still-capable Photo/shared formats above unchanged.
                 if s26_ultra {
                     format.remove("HighResStillImageDimensions");
+                    if rear {
+                        // The dedicated HAL movie transport provides the lens's processed NV12.
+                        // It has no Apple-ISP calibration or overscan for CMCapture's separate
+                        // geometric-distortion-corrected preview/video outputs.
+                        format.insert("GeometricDistortionCorrectionSupported".into(), b(false));
+                    }
                 }
                 format.insert("MinFrameRate".into(), int(fps as i64));
                 format.insert("MaxFrameRate".into(), int(fps as i64));
@@ -1313,6 +1320,7 @@ pub fn configure_camera_profile_with_input(
                 "MultiStream".into(),
                 build_multistream(
                     false,
+                    true,
                     existing_presets.as_ref(),
                     base_lens,
                     base_lens,
@@ -1385,6 +1393,7 @@ pub fn configure_camera_profile_with_input(
             "MultiStream".into(),
             build_multistream(
                 name == "Back Camera",
+                name.starts_with("Back "),
                 existing_presets.as_ref(),
                 lens,
                 sensor,
@@ -2449,6 +2458,106 @@ mod tests {
         let native_zooms = triple["synchronizedStreamsClientBaseZoomFactorsByPortType"].as_dictionary().unwrap();
         assert_eq!(native_zooms["PortTypeBack"].as_real(), Some(1.0 / 0.6));
         assert_eq!(native_zooms["PortTypeBackTelephoto"].as_real(), Some(3.0 / 0.6));
+    }
+
+    #[test]
+    fn s26_rear_named_video_formats_explicitly_disclaim_apple_geometric_distortion_correction() {
+        let names = [
+            "Back Camera",
+            "Back Ultra Wide Camera",
+            "Back Telephoto Camera",
+            "Front Camera",
+            "Back Dual Camera",
+            "Back Dual Wide Camera",
+            "Back Triple Camera",
+        ];
+        let gdc = "GeometricDistortionCorrectionSupported";
+        let source = marshal_binary(&dict([(
+            "AVCaptureDevices",
+            PlistValue::Array(
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &name)| {
+                        let mut device = dict([("uniqueName", s(name))]).into_dictionary().unwrap();
+                        // Existing stock profiles can have an enabled device-level key or omit it.
+                        if i % 2 == 0 {
+                            device.insert(gdc.into(), b(true));
+                        }
+                        PlistValue::Dictionary(device)
+                    })
+                    .collect(),
+            ),
+        )]))
+        .unwrap();
+        let video = |four_k: bool| CameraLens {
+            width: 4000,
+            height: 3000,
+            video_modes: VIDEO_TARGETS
+                .iter()
+                .filter(|&&(width, _)| four_k || width != 3840)
+                .map(|&(width, height)| VideoMode { width, height, min_frame_duration_ns: 16_666_667 })
+                .collect(),
+            fps_ranges: [24, 30, 60].into_iter().map(|fps| FpsRange { min: fps, max: fps }).collect(),
+            ..Default::default()
+        };
+        let mut tele = video(false);
+        tele.telephoto = TelephotoRoute::Shared { five: Box::new(video(false)) };
+        let lenses = HashMap::from([
+            ("Back Camera".to_owned(), video(true)),
+            ("Back Ultra Wide Camera".to_owned(), video(true)),
+            ("Back Telephoto Camera".to_owned(), tele),
+            ("Front Camera".to_owned(), video(true)),
+        ]);
+
+        for model in ["SM-S948B", "SM-S928B"] {
+            let output = configure_camera_profile(&source, &lenses, model).unwrap();
+            let profile = unmarshal(&output).unwrap();
+            let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+            for name in names {
+                let device = devices
+                    .iter()
+                    .filter_map(PlistValue::as_dictionary)
+                    .find(|d| d["uniqueName"].as_string() == Some(name))
+                    .unwrap();
+                let multi = device["MultiStream"].as_dictionary().unwrap();
+                let formats = multi["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+                let fig = multi["FigCaptureStreamFormats"].as_dictionary().unwrap();
+                let deny = model == "SM-S948B" && name.starts_with("Back ");
+                for rate in [24, 30, 60] {
+                    for resolution in ["720p", "1080p"] {
+                        let mode = format!("{resolution}{rate}");
+                        let format = formats[&mode].as_dictionary().unwrap();
+                        assert_eq!(
+                            format.get(gdc).and_then(PlistValue::as_boolean),
+                            deny.then_some(false),
+                            "{model} {name} {mode}"
+                        );
+                        assert_eq!(format["CaptureStreamFormat"], s(&mode));
+                        assert_eq!(fig[&mode].as_dictionary().unwrap()["MaxFrameRate"], int(rate));
+                    }
+                }
+                // The unsupported 120 Hz and non-common 4K modes stay absent.
+                assert!(!formats.contains_key("1080p120"));
+                if name == "Back Telephoto Camera" || name == "Back Dual Camera" || name == "Back Triple Camera" {
+                    assert!(!formats.contains_key("2160p30"));
+                } else {
+                    let format = formats["2160p30"].as_dictionary().unwrap();
+                    assert_eq!(format.get(gdc).and_then(PlistValue::as_boolean), deny.then_some(false));
+                }
+                // Photo/shared sensor format does not acquire the dedicated-video flag.
+                let presets = multi["AVCaptureSessionPresets"].as_dictionary().unwrap();
+                let photo = presets["AVCaptureSessionPresetPhoto"].as_dictionary().unwrap()["DeviceFormat"]
+                    .as_string()
+                    .unwrap();
+                let photo_format = formats[photo].as_dictionary().unwrap();
+                assert!(!photo_format.contains_key(gdc), "{model} {name} Photo");
+                assert!(photo_format.contains_key("HighResStillImageDimensions"));
+                assert!(!formats["Common"].as_dictionary().unwrap().contains_key(gdc));
+            }
+            // Re-preparing the generated profile must not change its bytes.
+            assert_eq!(configure_camera_profile(&output, &lenses, model).unwrap(), output);
+        }
     }
 
     #[test]
