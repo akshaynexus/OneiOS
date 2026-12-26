@@ -3320,6 +3320,7 @@ fn camera_requires_the_driver_input_endpoint() {
 fn camera_profile_item(
     adb: &Adb,
     audio: Option<&Path>,
+    provider: Option<&Path>,
     camera_lenses: CameraLenses,
     source: &[u8],
     work: &Path,
@@ -3343,8 +3344,26 @@ fn camera_profile_item(
             adb.root(&format!("test \"$ONEIOS_IKERNEL_MIC\" != 0 && grep -aq {CAMERA_MIC_FIFO} {STAGE}/ikernel-root/{CAMERA_AUDIO_DRIVER}"))?.ok()
         };
     let input = oneios_fwprep::camera::CameraMicrophone::idroid_pcm(microphone);
-    let patched = oneios_fwprep::camera::configure_camera_profile_with_input(source, &lenses, model.trim(), input)
-        .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
+    // The manual sync transaction may explicitly replace ISP.mediacapture.
+    // Match the provider that will be installed, never its previous version.
+    let standby_marker = oneios_fwprep::camera::CAMERA_STANDBY_VIDEO_MARKER;
+    let camera_standby = model.trim().starts_with("SM-S948")
+        && if let Some(path) = provider {
+            fs::read(path)?.windows(standby_marker.len()).any(|w| w == standby_marker.as_bytes())
+        } else {
+            let path = format!("{STAGE}/ikernel-root/System/Library/MediaCapture/ISP.mediacapture");
+            // Existing manual provider updates are allowed. Only qualify a
+            // readable regular installed provider carrying the contract marker.
+            adb.root(&format!("test -f '{path}' && test ! -L '{path}' && grep -aFq '{standby_marker}' '{path}'"))?.ok()
+        };
+    let patched = oneios_fwprep::camera::configure_camera_profile_with_standby_video(
+        source,
+        &lenses,
+        model.trim(),
+        input,
+        camera_standby,
+    )
+    .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
     let cam_out = work.join("AVCaptureSession.patched.plist");
     fs::write(&cam_out, &patched)?;
     Ok(UpdateItem { local: cam_out, rel: V54_CAMERA.into(), sha256: String::new(), mode: "0644", in_root: true })
@@ -3379,7 +3398,6 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         Some(dir) => collect_oneios_app_items(dir)?,
         None => Vec::new(),
     };
-    let extra_items = sync_v54_extra_items(audio_driver, camera_provider, gpsd)?;
     let work = std::env::temp_dir().join(format!("oneios-sync-v54-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     fs::DirBuilder::new().mode(0o700).create(&work)?;
@@ -3390,6 +3408,18 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     let _guard = WorkGuard(&work);
+    // Snapshot the explicit ISP artifact once: the marker used to generate
+    // the profile and the SHA-verified provider sent by update_staged must
+    // come from the same bytes, even if a concurrent build updates the source.
+    let snapshot = camera_provider
+        .map(|provider| -> Result<PathBuf> {
+            let target = work.join("ISP.mediacapture");
+            fs::copy(provider, &target)?;
+            Ok(target)
+        })
+        .transpose()?;
+    let camera_provider = snapshot.as_deref();
+    let extra_items = sync_v54_extra_items(audio_driver, camera_provider, gpsd)?;
     if camera_only {
         use crate::adb::STAGE;
         // A pending guest refresh would overwrite both camera files on the next switch.
@@ -3409,7 +3439,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
             bail!("--camera-only requires the original V54 profile saved by a full sync");
         }
         let mut items = extra_items;
-        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &original.stdout, &work)?);
+        items.push(camera_profile_item(adb, audio_driver, camera_provider, camera_lenses, &original.stdout, &work)?);
         for item in &mut items {
             item.sha256 = sha256_file_local(&item.local)?;
         }
@@ -3815,7 +3845,14 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     if has_v54_cam {
-        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &fs::read(&cam_orig_local)?, &work)?);
+        items.push(camera_profile_item(
+            adb,
+            audio_driver,
+            camera_provider,
+            camera_lenses,
+            &fs::read(&cam_orig_local)?,
+            &work,
+        )?);
     }
     items.extend(oneios_app_items);
     for (name, local) in pulled_sb_icons {

@@ -4198,10 +4198,14 @@ mod tests {
     #[test]
     fn video_rejects_disjoint_switch_and_restores_runtime_refusal_without_wrong_zoom() {
         use std::io::{Read, Write};
-        // 720p30 exists on wide, not ultra. FHD30 exists on both lenses in static
-        // metadata but this HAL refuses to configure ultra. Old stream must stay/recover.
-        for (name, w, h, mode_fails_in_hal) in [("unsupported", 1280u32, 720u32, false), ("refused", 1920, 1080, true)]
-        {
+        // 720p30 and UHD60 exist on wide, not ultra. FHD30 exists on both
+        // lenses in static metadata but this HAL refuses to configure ultra.
+        // Old stream must stay/recover even for a group-only UHD mode.
+        for (name, w, h, fps, mode_fails_in_hal) in [
+            ("unsupported", 1280u32, 720u32, 30, false),
+            ("refused", 1920, 1080, 30, true),
+            ("unsupported-uhd", 3840, 2160, 60, false),
+        ] {
             let live = Arc::new(AtomicU64::new(0));
             let live_f = live.clone();
             let spawns = Arc::new(AtomicU64::new(0));
@@ -4226,7 +4230,7 @@ mod tests {
                 )
             }));
             let mut req = vec![MODE_BACK];
-            req.extend(profiled_start(OC_ROLE_WIDE, w, h, 30));
+            req.extend(profiled_start(OC_ROLE_WIDE, w, h, fps));
             client.write_all(&req).unwrap();
             let mut hdr = [0; 16];
             client.read_exact(&mut hdr).unwrap();

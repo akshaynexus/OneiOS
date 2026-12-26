@@ -18,8 +18,11 @@ use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 // Profile generation also depends on fwprep, even when the runtime and CameraUI shim bytes are unchanged.
-const S26_ZOOM_PROFILE: &str = ":s26-zoom-v5=";
-const PREVIOUS_S26_ZOOM_PROFILES: [&str; 2] = [":s26-zoom-v3=", ":s26-zoom-v4="];
+const S26_ZOOM_PROFILE: &str = ":s26-zoom-v6=";
+const PREVIOUS_S26_ZOOM_PROFILES: [&str; 3] = [":s26-zoom-v3=", ":s26-zoom-v4=", ":s26-zoom-v5="];
+const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
+const CAMERA_STANDBY_PROFILE_KEY: &[u8] = b"iDroidStandbyVideoModes";
+const CAMERA_VIDEO_PROBE_STAMP: &str = ":camera-uhd-probe=v1";
 const ZOOM_V27_MARKER: &[u8] = b"oneios-camera-ui-v27-v1";
 const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
 const CAMERA_PENDING: &str = ":camera-pending";
@@ -81,6 +84,7 @@ pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
     camera_zoom: bool,
+    camera_standby: bool,
     native_cellular_dual_sim_patch: Option<bool>,
     jailbreak: bool,
     nativemetal: bool,
@@ -322,6 +326,22 @@ impl Payload {
         // validates the guest CameraUI interface and profile before changing any UI.
         let camera_zoom =
             qualified && (staged == StagedCameraUi::V27 || (staged == StagedCameraUi::Legacy && os_build == "24B156"));
+        // A tool-only refresh may otherwise publish standby rows against an old
+        // ISP. Verify both the staged matching provider and, on profile-only
+        // refresh, its installed counterpart before enabling the new contract.
+        let camera_standby = if qualified && !synthesized_sums {
+            let rel = format!("{}/{}", pack::IKERNEL_GUEST, CAMERA_PROVIDER);
+            let provider = runtime.join(&rel);
+            regular(&provider).context("camera provider required for V54 preparation")?;
+            let compatible =
+                binary_has_marker(fs::File::open(&provider)?, camera::CAMERA_STANDBY_VIDEO_MARKER.as_bytes())?;
+            if compatible {
+                verify_runtime_file(&sums, &rel, &provider).context("staged ISP standby capability integrity")?;
+            }
+            compatible
+        } else {
+            false
+        };
         let mut files = Vec::new();
         for (rel, mode) in pack::ikernel_guest_files_in(&runtime.join(pack::IKERNEL_GUEST)) {
             if rel == pack::IKERNEL_CAMERA_ZOOM && !camera_zoom {
@@ -368,13 +388,25 @@ impl Payload {
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
+        if s26 && super::super::session_flag(config, "ikernel-camera-video-probe", false)? {
+            stamp.push_str(CAMERA_VIDEO_PROBE_STAMP);
+        }
         for (src, _, _) in &files {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
         let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
         let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
-        Ok(Self { files, stamp, camera_zoom, native_cellular_dual_sim_patch, jailbreak, nativemetal, synthesized_sums })
+        Ok(Self {
+            files,
+            stamp,
+            camera_zoom,
+            camera_standby,
+            native_cellular_dual_sim_patch,
+            jailbreak,
+            nativemetal,
+            synthesized_sums,
+        })
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
@@ -490,7 +522,9 @@ impl Payload {
         {
             InstalledGuest::CameraPending
         } else if self.stamp.contains(S26_ZOOM_PROFILE)
-            && PREVIOUS_S26_ZOOM_PROFILES.iter().any(|old| actual == self.stamp.replace(S26_ZOOM_PROFILE, old))
+            && (PREVIOUS_S26_ZOOM_PROFILES.iter().any(|old| actual == self.stamp.replace(S26_ZOOM_PROFILE, old))
+                || (actual.strip_suffix(CAMERA_VIDEO_PROBE_STAMP) == Some(self.stamp.as_str()))
+                || (self.stamp.strip_suffix(CAMERA_VIDEO_PROBE_STAMP) == Some(actual.as_str())))
         {
             // Exact previous policy, with all package/build/UI fields unchanged. Still validate
             // guest files below; this must not authorize takeover before the new profile prepares.
@@ -503,6 +537,7 @@ impl Payload {
         for (src, rel, mode) in &self.files {
             if Path::new(rel).starts_with(pack::IKERNEL_APP)
                 || rel == pack::IKERNEL_CAMERA_ZOOM
+                || (self.camera_standby && rel == CAMERA_PROVIDER)
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(InstalledGuest::Stale) };
@@ -512,6 +547,26 @@ impl Payload {
                     || oneios_common::sha256_file(root.join(rel))?.1 != oneios_common::sha256_file(src)?.1
                 {
                     return Ok(InstalledGuest::Stale);
+                }
+            }
+        }
+        // A manual ISP replacement does not necessarily change the runtime
+        // stamp. If a standby profile is still present, do not certify an old
+        // installed provider that cannot interpret it. Compatible manual
+        // updates may remain until the next actual runtime refresh.
+        if !self.camera_standby && self.stamp.contains(S26_ZOOM_PROFILE) {
+            let profile = root.join(CAM);
+            if optional(&profile)?.is_some() {
+                regular(&profile)?;
+                if binary_has_marker(fs::File::open(profile)?, CAMERA_STANDBY_PROFILE_KEY)? {
+                    let provider = root.join(CAMERA_PROVIDER);
+                    if optional(&provider)?.is_none() {
+                        return Ok(InstalledGuest::Stale);
+                    }
+                    regular(&provider)?;
+                    if !binary_has_marker(fs::File::open(provider)?, camera::CAMERA_STANDBY_VIDEO_MARKER.as_bytes())? {
+                        return Ok(InstalledGuest::Stale);
+                    }
                 }
             }
         }
@@ -547,7 +602,12 @@ impl Payload {
         if matches!(self.installed_guest(root)?, InstalledGuest::CameraPending | InstalledGuest::CameraProfileStale) {
             // The exact release and its required files were validated above. Refresh only the camera
             // transaction, once, without restaging binaries, touching launchd, or resetting preferences.
-            self.stage_camera_result(&tmp, &mut updates, prepare_camera(stage, root, &tmp, config))?;
+            self.stage_camera_result(
+                root,
+                &tmp,
+                &mut updates,
+                prepare_camera(stage, root, &tmp, config, self.camera_standby),
+            )?;
             return publish(cleanup, root, &updates, &[]);
         }
         for (source, rel, mode) in &self.files {
@@ -626,7 +686,12 @@ impl Payload {
             updates.push((NATIVEMETAL_PUBLISH, 0o644));
         }
         updates.extend(companion_registration(root, &tmp, root, &tmp)?);
-        self.stage_camera_result(&tmp, &mut updates, prepare_camera(stage, root, &tmp, config))?;
+        self.stage_camera_result(
+            root,
+            &tmp,
+            &mut updates,
+            prepare_camera(stage, root, &tmp, config, self.camera_standby),
+        )?;
 
         oneios_fwprep::data::restore_wallpapers(root)?;
         // Remove obsolete members in the same rollback-capable transaction as the new stamp.
@@ -646,7 +711,13 @@ impl Payload {
 
     // Publish the profile (and any saved original) before its release marker in the
     // same rollback-capable transaction; never publish partial HAL output on failure.
-    fn stage_camera_result(&self, tmp: &Path, updates: &mut Vec<(&str, u32)>, prepared: Result<()>) -> Result<()> {
+    fn stage_camera_result(
+        &self,
+        root: &Path,
+        tmp: &Path,
+        updates: &mut Vec<(&str, u32)>,
+        prepared: Result<()>,
+    ) -> Result<()> {
         let mut stamp = self.stamp.clone();
         match prepared {
             Ok(()) => {
@@ -656,6 +727,17 @@ impl Payload {
                 updates.push((CAM, 0o644));
             }
             Err(e) => {
+                // Downgrading to an ISP without the standby contract while
+                // retaining that contract's old profile would be unsafe. Abort
+                // the whole publish; leave the previous working kit in place.
+                let current_profile = root.join(CAM);
+                if !self.camera_standby && optional(&current_profile)?.is_some() {
+                    regular(&current_profile)?;
+                    ensure!(
+                        !binary_has_marker(fs::File::open(current_profile)?, CAMERA_STANDBY_PROFILE_KEY)?,
+                        "camera profile refresh failed ({e}); refusing to replace standby-capable ISP with an incompatible provider"
+                    );
+                }
                 eprintln!("iKernel: retaining current camera profile ({e})");
                 if stamp.contains(S26_ZOOM_PROFILE) {
                     stamp.push_str(CAMERA_PENDING);
@@ -804,7 +886,7 @@ fn binary_has_marker(mut binary: impl Read, marker: &[u8]) -> std::io::Result<bo
     }
 }
 
-fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result<()> {
+fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str, camera_standby: bool) -> Result<()> {
     let product = android_model()?;
     let model = product.as_str();
     let camctl = stage.join("runtime/bin/camctl");
@@ -819,35 +901,52 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result
     ensure!(inventory.status.success(), "camera HAL inventory unavailable");
     let mut records = std::str::from_utf8(&inventory.stdout)?.to_owned();
     if super::super::session_flag(config, "ikernel-camera-video-probe", false)? && model.starts_with("SM-S948") {
-        let probe = Command::new("/system/bin/toybox")
-            .args([
-                "sh",
-                "-c",
-                "if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi; exec timeout -k 1 17 \"$@\"",
-                "oneios-camera-probe",
-            ])
-            .arg(&camctl)
-            .args(control_caps_arg)
-            .args(["--backend", "ndk", "--camera", "wide", "--size", "3840x2160", "--fps", "60", "probe-video"])
-            .output()?;
-        ensure!(probe.status.success(), "4K60 wide-camera probe unavailable");
-        let probe_record = std::str::from_utf8(&probe.stdout)?;
-        records = merge_video_probe_record(&records, probe_record, "wide")?;
+        let probe_result = (|| -> Result<String> {
+            let probe = Command::new("/system/bin/toybox")
+                .args([
+                    "sh",
+                    "-c",
+                    "if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi; exec timeout -k 1 17 \"$@\"",
+                    "oneios-camera-probe",
+                ])
+                .arg(&camctl)
+                .args(control_caps_arg)
+                .args(["--backend", "ndk", "--camera", "wide", "--size", "3840x2160", "--fps", "60", "probe-video"])
+                .output()?;
+            ensure!(probe.status.success(), "4K60 wide-camera probe unavailable");
+            let probe_record = std::str::from_utf8(&probe.stdout)?;
+            merge_video_probe_record(&records, probe_record, "wide")
+        })();
+        match probe_result {
+            Ok(merged) => records = merged,
+            // The bounded optional probe must not block independently
+            // enumerated 4K24/30 or FHD modes. No probe evidence is emitted.
+            Err(e) => {
+                eprintln!("iKernel: 4K60 measurement unavailable, retaining enumerated video capability only ({e})")
+            }
+        }
     }
     let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
     let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
         && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
-    stage_camera_profile(root, tmp, model, &records, microphone)
+    stage_camera_profile(root, tmp, model, &records, microphone, camera_standby)
 }
 
-fn stage_camera_profile(root: &Path, tmp: &Path, model: &str, records: &str, microphone: bool) -> Result<()> {
+fn stage_camera_profile(
+    root: &Path,
+    tmp: &Path,
+    model: &str,
+    records: &str,
+    microphone: bool,
+    camera_standby: bool,
+) -> Result<()> {
     let lenses = camera_lens_map(model, CameraLenses::Auto, Some(records))?;
     let saved = optional(&root.join(CAM_ORIG))?.is_some();
     let source = root.join(if saved { CAM_ORIG } else { CAM });
     regular(&source)?;
     let original = fs::read(source)?;
     let input = camera::CameraMicrophone::idroid_pcm(microphone);
-    let patched = camera::configure_camera_profile_with_input(&original, &lenses, model, input)
+    let patched = camera::configure_camera_profile_with_standby_video(&original, &lenses, model, input, camera_standby)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     fs::create_dir_all(tmp.join(CAM).parent().unwrap())?;
     if !saved {
@@ -1066,7 +1165,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         member(&root, CAM, stock);
         let fresh = stage.join("fresh");
-        stage_camera_profile(&root, &fresh, "SM-S948B", INVENTORY, true).unwrap();
+        stage_camera_profile(&root, &fresh, "SM-S948B", INVENTORY, true, false).unwrap();
         assert_eq!(fs::read(fresh.join(CAM_ORIG)).unwrap(), stock);
         let output = fs::read(fresh.join(CAM)).unwrap();
         let profile = unmarshal(&output).unwrap().into_dictionary().unwrap();
@@ -1094,7 +1193,7 @@ mod tests {
             assert!(payload.current(&root).unwrap());
         }
         let updated = stage.join("updated");
-        stage_camera_profile(&root, &updated, "SM-S948B", INVENTORY, true).unwrap();
+        stage_camera_profile(&root, &updated, "SM-S948B", INVENTORY, true, false).unwrap();
         assert_eq!(fs::read(updated.join(CAM)).unwrap(), output);
         assert!(!updated.join(CAM_ORIG).exists());
     }
@@ -1169,7 +1268,7 @@ mod tests {
         member(&tmp, CAM, b"incomplete");
         member(&tmp, CAM_ORIG, b"incomplete original");
         let mut changes = Vec::new();
-        payload.stage_camera_result(&tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).unwrap();
+        payload.stage_camera_result(&root, &tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).unwrap();
         assert_eq!(changes, [(STAMP, 0o600)]);
         publish(work, &root, &changes, &[]).unwrap();
         assert_eq!(fs::read(root.join(CAM)).unwrap(), b"previous good profile");
@@ -1195,7 +1294,7 @@ mod tests {
         let tmp = retry.path().join("new");
         member(&tmp, CAM, b"new verified profile");
         let mut changes = Vec::new();
-        payload.stage_camera_result(&tmp, &mut changes, Ok(())).unwrap();
+        payload.stage_camera_result(&root, &tmp, &mut changes, Ok(())).unwrap();
         assert_eq!(changes, [(CAM, 0o644), (STAMP, 0o600)]);
         publish(retry, &root, &changes, &[]).unwrap();
         assert!(payload.installed_guest(&root).unwrap().ready(false));
@@ -1228,6 +1327,68 @@ mod tests {
             format!("{digest}  {}/{}\n", pack::IKERNEL_GUEST, pack::IKERNEL_CAMERA_ZOOM),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn standby_profile_requires_verified_matching_provider_and_safe_downgrade() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        let root = stage.join("root");
+        system_version(&root, "iPhone OS", "27.3", "24C69");
+        let provider = camera::CAMERA_STANDBY_VIDEO_MARKER.as_bytes();
+        member(&guest, CAMERA_PROVIDER, provider);
+        let rel = format!("{}/{}", pack::IKERNEL_GUEST, CAMERA_PROVIDER);
+        let digest = oneios_common::sha256_file(guest.join(CAMERA_PROVIDER)).unwrap().1;
+        fs::write(stage.join("runtime.sha256"), format!("{digest}  {rel}\n")).unwrap();
+        let payload = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
+        assert!(payload.camera_standby);
+        assert!(!Payload::for_root(&stage, "", "SM-S928B", "24C69", &root).unwrap().camera_standby);
+        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+        fs::set_permissions(
+            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+            Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
+        let old_stamp = payload.stamp.replace(S26_ZOOM_PROFILE, ":s26-zoom-v5=");
+        member(&root, STAMP, old_stamp.as_bytes());
+        member(&root, CAMERA_PROVIDER, b"legacy provider");
+        fs::set_permissions(root.join(CAMERA_PROVIDER), Permissions::from_mode(0o755)).unwrap();
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::Stale);
+        member(&root, CAMERA_PROVIDER, provider);
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+        member(&root, STAMP, payload.stamp.as_bytes());
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::Current);
+        let probe = Payload::for_root(&stage, "ikernel-camera-video-probe=1\n", "SM-S948B", "24C69", &root).unwrap();
+        assert!(probe.stamp.ends_with(CAMERA_VIDEO_PROBE_STAMP));
+        assert!(probe.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+        member(&root, STAMP, probe.stamp.as_bytes());
+        assert!(payload.installed_guest(&root).unwrap() == InstalledGuest::CameraProfileStale);
+        member(&guest, CAMERA_PROVIDER, &[provider, b"corrupt"].concat());
+        assert!(Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).is_err());
+
+        member(&guest, CAMERA_PROVIDER, b"old");
+        let old_digest = oneios_common::sha256_file(guest.join(CAMERA_PROVIDER)).unwrap().1;
+        fs::write(stage.join("runtime.sha256"), format!("{old_digest}  {rel}\n")).unwrap();
+        let old = Payload::for_root(&stage, "", "SM-S948B", "24C69", &root).unwrap();
+        assert!(!old.camera_standby);
+        let tmp = stage.join("camera-downgrade");
+        fs::create_dir(&tmp).unwrap();
+        member(&root, CAM, CAMERA_STANDBY_PROFILE_KEY);
+        member(&root, STAMP, old.stamp.as_bytes());
+        member(&root, CAMERA_PROVIDER, b"legacy");
+        assert!(old.installed_guest(&root).unwrap() == InstalledGuest::Stale);
+        member(&root, CAMERA_PROVIDER, provider);
+        assert!(old.installed_guest(&root).unwrap() == InstalledGuest::Current, "compatible manual override");
+        let mut changes = Vec::new();
+        assert!(old.stage_camera_result(&root, &tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).is_err());
+        assert!(changes.is_empty());
+        assert_eq!(fs::read(root.join(CAMERA_PROVIDER)).unwrap(), provider);
+        assert!(!tmp.join(STAMP).exists());
+        // A compatible provider can keep the old profile pending.
+        payload.stage_camera_result(&root, &tmp, &mut changes, Err(anyhow::anyhow!("busy HAL"))).unwrap();
+        assert_eq!(changes, [(STAMP, 0o600)]);
+        assert!(fs::read_to_string(tmp.join(STAMP)).unwrap().ends_with(CAMERA_PENDING));
     }
 
     #[test]
@@ -1294,8 +1455,8 @@ mod tests {
             member(&root, STAMP, old_profile.as_bytes());
             assert!(selected.installed_guest(&root).unwrap() == InstalledGuest::Stale, "{old} needs full preparation");
         }
-        assert!(selected.stamp.contains(":s26-zoom-v5="));
-        for old in [":s26-zoom-v3=", ":s26-zoom-v4="] {
+        assert!(selected.stamp.contains(":s26-zoom-v6="));
+        for old in PREVIOUS_S26_ZOOM_PROFILES {
             member(&root, STAMP, selected.stamp.replace(S26_ZOOM_PROFILE, old).as_bytes());
             let state = selected.installed_guest(&root).unwrap();
             assert!(state == InstalledGuest::CameraProfileStale);
@@ -1550,6 +1711,7 @@ mod tests {
             files: Vec::new(),
             stamp: "current-runtime".into(),
             camera_zoom: false,
+            camera_standby: false,
             native_cellular_dual_sim_patch: None,
             jailbreak: false,
             nativemetal: false,
@@ -1611,6 +1773,7 @@ mod tests {
             files: Vec::new(),
             stamp: "installed".into(),
             camera_zoom: false,
+            camera_standby: false,
             native_cellular_dual_sim_patch: None,
             jailbreak: false,
             nativemetal: false,
