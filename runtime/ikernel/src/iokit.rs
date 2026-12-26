@@ -1910,7 +1910,11 @@ fn sync_display_timing_on(nodes: &mut [Node], is_mac: bool) {
 // IOKit and statfs should describe the same filesystem for that mount.
 fn size_disk() {
     if let Some(capacity) = crate::bsd_fs::storage::capacity() {
-        apply_disk_size(building_nodes(), Some(capacity), true, crate::bsd_fs::storage::has_update_volume());
+        apply_disk_size(
+            building_nodes(),
+            Some(capacity),
+            DiskProfile::Phone { update: crate::bsd_fs::storage::has_update_volume() },
+        );
         publish_boot_storage_device(building_nodes());
         return;
     }
@@ -1918,8 +1922,14 @@ fn size_disk() {
     if path::resolve(c"/private/var", true, &mut hp, None, None) != 0 {
         return;
     }
-    let is_phone = identity::get().machine().to_bytes().starts_with(b"iPhone");
-    apply_disk_size(building_nodes(), disk_capacity(cbuf(&hp)), is_phone, false);
+    let profile = if identity::mac() {
+        DiskProfile::Mac
+    } else if identity::phone() {
+        DiskProfile::Phone { update: false }
+    } else {
+        DiskProfile::Other
+    };
+    apply_disk_size(building_nodes(), disk_capacity(cbuf(&hp)), profile);
 }
 
 // SpaceAttribution walks from the boot volume up to IOBlockStorageDevice,
@@ -2004,7 +2014,13 @@ fn disk_capacity(host_path: &CStr) -> Option<u64> {
     (hs.f_blocks as u64).checked_mul(hs.f_bsize as u64).filter(|&size| size != 0)
 }
 
-fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, is_phone: bool, has_update: bool) {
+enum DiskProfile {
+    Phone { update: bool },
+    Mac,
+    Other,
+}
+
+fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, profile: DiskProfile) {
     let Some(size) = capacity.filter(|&size| size != 0) else { return };
     for node in nodes {
         let volume = |bsd: &[u8], role: &[u8]| {
@@ -2013,9 +2029,14 @@ fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, is_phone: bool, ha
                     roles.t == T::kArray && roles.arr.iter().any(|entry| entry.t == T::kString && entry.s == role)
                 })
         };
-        let shared = is_phone
-            && node.cls == b"AppleAPFSVolume"
-            && (volume(b"disk0s1s2", b"Data") || (has_update && volume(b"disk0s1s5", b"Update")));
+        let shared = match profile {
+            DiskProfile::Phone { update } => {
+                node.cls == b"AppleAPFSVolume"
+                    && (volume(b"disk0s1s2", b"Data") || (update && volume(b"disk0s1s5", b"Update")))
+            }
+            DiskProfile::Mac => matches!(node.cls.as_slice(), b"AppleAPFSMedia" | b"AppleAPFSVolume"),
+            DiskProfile::Other => false,
+        };
         if node.cls != b"IOMedia" && !shared {
             continue;
         }
@@ -9098,21 +9119,29 @@ mod tests {
 
         let mut no_capacity = fixture.clone();
         assert_eq!(disk_capacity(c""), None);
-        apply_disk_size(&mut no_capacity, disk_capacity(c""), true, false);
-        apply_disk_size(&mut no_capacity, Some(0), true, false);
+        apply_disk_size(&mut no_capacity, disk_capacity(c""), DiskProfile::Phone { update: false });
+        apply_disk_size(&mut no_capacity, Some(0), DiskProfile::Phone { update: false });
         assert_eq!(sizes(&no_capacity), [PLACEHOLDER; 6]);
 
         let mut non_phone = fixture.clone();
-        apply_disk_size(&mut non_phone, Some(HOST_SIZE), false, false);
+        apply_disk_size(&mut non_phone, Some(HOST_SIZE), DiskProfile::Other);
         assert_eq!(sizes(&non_phone), [HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
 
+        let mut mac = [
+            media(b"AppleAPFSMedia", b"disk3", b"Container"),
+            media(b"AppleAPFSVolume", b"disk3s1", b"System"),
+            media(b"AppleAPFSVolume", b"disk3s5", b"Data"),
+            media(b"AppleAPFSSnapshot", b"disk3s1s1", b"System"),
+        ];
+        apply_disk_size(&mut mac, Some(HOST_SIZE), DiskProfile::Mac);
+        assert_eq!(sizes(&mac), [HOST_SIZE, HOST_SIZE, HOST_SIZE, PLACEHOLDER]);
         let mut phone = fixture;
-        apply_disk_size(&mut phone, Some(HOST_SIZE), true, false);
+        apply_disk_size(&mut phone, Some(HOST_SIZE), DiskProfile::Phone { update: false });
         assert_eq!(sizes(&phone), [HOST_SIZE, HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
         let mut update = [media(b"AppleAPFSVolume", b"disk0s1s5", b"Update")];
-        apply_disk_size(&mut update, Some(HOST_SIZE), true, false);
+        apply_disk_size(&mut update, Some(HOST_SIZE), DiskProfile::Phone { update: false });
         assert_eq!(sizes(&update), [PLACEHOLDER]);
-        apply_disk_size(&mut update, Some(HOST_SIZE), true, true);
+        apply_disk_size(&mut update, Some(HOST_SIZE), DiskProfile::Phone { update: true });
         assert_eq!(sizes(&update), [HOST_SIZE]);
     }
 
@@ -9209,7 +9238,7 @@ mod tests {
         set_prop(&mut nodes[1].props, b"Whole", vflag(true));
         set_prop(&mut nodes[1].props, b"Size", make_num(128 << 30, 64));
         let size = 48_335_224_832;
-        apply_disk_size(&mut nodes, Some(size), true, true);
+        apply_disk_size(&mut nodes, Some(size), DiskProfile::Phone { update: true });
         publish_boot_storage_device(&mut nodes);
         publish_boot_storage_device(&mut nodes);
         assert_eq!(nodes.len(), 6);

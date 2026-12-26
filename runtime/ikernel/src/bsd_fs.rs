@@ -69,16 +69,17 @@ const MAC_DATA_ON: &CStr = c"/System/Volumes/Data";
 const MAC_HARDWARE: Mount = Mount {
     on: c"/System/Volumes/Hardware",
     kind: c"apfs",
-    from: c"/dev/disk0s2s3",
+    from: c"/dev/disk2s3",
     flags: DATA.flags | 0x100000,
     fsid: 0x1000005,
 };
 const MAC_MOUNTS: [Mount; 5] = [
-    Mount { from: c"/dev/disk0s1s1", flags: 0x1000 | 0x4000 | 0x8000 | 0x800000, ..ROOT },
+    Mount { from: c"/dev/disk1s1", flags: 0x1000 | 0x4000 | 0x8000 | 0x800000, ..ROOT },
     DEV,
-    Mount { on: MAC_DATA_ON, flags: DATA.flags | 0x100000, ..DATA },
-    Mount { on: MAC_PREBOOT_ON, flags: PREBOOT.flags | 0x100000, ..PREBOOT },
-    Mount { from: c"/dev/disk0s1s3", ..CRYPTEX },
+    Mount { on: MAC_DATA_ON, from: c"/dev/disk1s2", flags: DATA.flags | 0x100000, ..DATA },
+    Mount { on: MAC_PREBOOT_ON, from: c"/dev/disk1s3", flags: PREBOOT.flags | 0x100000, ..PREBOOT },
+    // The OS cryptex is a directory on the Preboot volume.
+    Mount { from: c"/dev/disk1s3", ..CRYPTEX },
 ];
 
 /// Returns `/System/Volumes/Data` if `guest` is a macOS firmlinked root (`/Users`, `/private`,
@@ -2507,6 +2508,11 @@ mod tests {
     #[test]
     fn mount_selection_and_inode_cache() {
         assert_eq!(mount_of(b"/").fsid, ROOT.fsid);
+        assert!(mount_of(b"/").from.to_bytes().ends_with(b"@/dev/disk0s1s1"));
+        assert_eq!(mount_of(b"/private/var").from, c"/dev/disk0s1s2");
+        assert_eq!(mount_of(b"/private/preboot").from, c"/dev/disk0s1s3");
+        assert_eq!(mount_of(b"/System/Cryptexes/OS").from, c"/dev/disk2s1");
+        assert_eq!(mount_in(b"/private/var/hardware", &PHONE_MOUNTS).from, c"/dev/disk0s1s7");
         assert_eq!(mount_of(b"/dev").fsid, DEV.fsid);
         assert_eq!(mount_of(b"/dev/null").fsid, DEV.fsid);
         assert_eq!(mount_of(b"/device").fsid, ROOT.fsid);
@@ -2845,13 +2851,18 @@ mod tests {
         let root_c = std::ffi::CString::new(base.to_str().unwrap()).unwrap();
         path::set_root(&root_c);
 
-        // Verify MAC_MOUNTS cryptex device and Hardware volume in active_mounts_vec.
-        assert_eq!(MAC_MOUNTS[4].on, c"/System/Cryptexes/OS");
-        assert_eq!(MAC_MOUNTS[4].from, c"/dev/disk0s1s3");
         let mounts = active_mounts_vec();
-        assert!(mounts.iter().any(|m| m.on_cstr() == c"/System/Volumes/Hardware"
-            && m.from_cstr() == c"/dev/disk0s2s3"
-            && m.fsid == 0x1000005));
+        for (on, from, fsid) in [
+            (c"/", c"/dev/disk1s1", 0x1000001),
+            (MAC_DATA_ON, c"/dev/disk1s2", 0x1000002),
+            (MAC_PREBOOT_ON, c"/dev/disk1s3", 0x1000003),
+            (c"/System/Cryptexes/OS", c"/dev/disk1s3", 0x1000004),
+            (c"/System/Volumes/Hardware", c"/dev/disk2s3", 0x1000005),
+        ] {
+            let mount = mounts.iter().find(|m| m.on_cstr() == on).unwrap();
+            assert_eq!((mount.from_cstr(), mount.fsid), (from, fsid), "{on:?}");
+        }
+        assert_eq!(mount_of_full(b"/Users/darwin").from_cstr(), c"/dev/disk1s2");
 
         // ATTR_CMN_FILEID and ATTR_CMN_PARENTID for the two joined roots
         // and for an independent APFS volume.

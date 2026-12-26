@@ -58,8 +58,10 @@ tests with one private fixture skipped. Host only, no guest boot.
 retains the complete 32-bit device-name hash in a 36-character identifier.
 The former first field was four characters too long. Registry refresh
 migrates the exact generated values in mac-2 and mac-3 APFS volume nodes,
-retaining local UUIDs and unrelated properties. The mac-4 stamp prevents
-repeated rewrites. [The Rust kernel](../../runtime/ikernel/PORTING.md#registry-backed-boot-uuid)
+retaining local UUIDs and unrelated properties. [Synthesized disks](https://github.com/tiann/iDroid/commit/943a307c)
+now give the System, Data and Preboot volumes `disk1s1` through `disk1s3` and the
+Hardware volume `disk2s3`. The `mac-5` upgrade preserves identifiers in mac-2 through
+mac-4 trees. Native mounts and IOKit agree on disk names and host capacity. [The Rust kernel](../../runtime/ikernel/PORTING.md#registry-backed-boot-uuid)
 returns that System identifier to Mac APFS clients. This does not change any phone identity.
 
 From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep -- macos:: registry::`
@@ -149,7 +151,7 @@ in a DeviceTree, including placeholder properties.
 After a successful [registry refresh](https://github.com/tiann/iDroid/commit/0800a4db),
 `fwprep registry -root DIR` removes stale MobileGestalt files from the mobile account
 and SystemGroup containers. It skips linked directories, linked files and non-files.
-The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-4. On mobile
+The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-5. On mobile
 platforms the previous generation keeps a valid customised registry byte for byte.
 Only its cache and stamp change. On Mac the refresh also migrates generated volume
 identifiers while retaining custom values.

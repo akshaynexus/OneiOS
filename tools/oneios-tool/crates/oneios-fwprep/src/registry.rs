@@ -1467,7 +1467,7 @@ pub fn make_registry(devicetree: &Path, out: &Path, camera: bool) -> Result<()> 
 
 pub const REGISTRY_VERSION: &str = "9\n";
 pub const WATCH_REGISTRY_VERSION: &str = "3.3\n";
-pub const MAC_REGISTRY_VERSION: &str = "mac-4\n";
+pub const MAC_REGISTRY_VERSION: &str = "mac-5\n";
 pub const PAD_REGISTRY_VERSION: &str = "3\n";
 
 fn stamp_for(dt: &DtNode) -> &'static str {
@@ -1515,13 +1515,10 @@ pub fn refresh_registry(root: &Path, tree: &Path) -> Result<bool> {
         (stamp.as_slice(), version),
         (b"8\n", REGISTRY_VERSION) | (b"2\n", PAD_REGISTRY_VERSION) | (b"3.2\n", WATCH_REGISTRY_VERSION)
     );
-    if valid && version == MAC_REGISTRY_VERSION && matches!(stamp.as_slice(), b"mac-2\n" | b"mac-3\n") {
+    if valid && version == MAC_REGISTRY_VERSION && matches!(stamp.as_slice(), b"mac-2\n" | b"mac-3\n" | b"mac-4\n") {
         let mut tree = current?;
-        if crate::macos::repair_volume_uuids(&mut tree) {
-            write_registry_and_stamp(&dir, &tree, version)?;
-        } else {
-            write_file_atomic(dir.join(REGISTRY_STAMP), version.as_bytes())?;
-        }
+        crate::macos::migrate_mac_storage(&mut tree)?;
+        write_registry_and_stamp(&dir, &tree, version)?;
     } else if valid && only_cache {
         write_file_atomic(dir.join(REGISTRY_STAMP), version.as_bytes())?;
     } else {
