@@ -207,14 +207,35 @@ fn send(ctx: &Ctx, a: &[u64], sent: &mut i64) -> Result<(), c_int> {
     if !bsd_sysctl::copy_in(ptr::from_mut(&mut limit).cast(), a[3], 8) {
         return Err(d::EFAULT_);
     }
-    if a[4] != 0 {
-        return Err(d::ENOTSUP_);
+    // sf_hdtr on Darwin arm64 is two pointer/count pairs, each padded to 16 bytes.
+    let mut parts = [0u64; 4];
+    if a[4] != 0 && !bsd_sysctl::copy_in(parts.as_mut_ptr().cast(), a[4], size_of_val(&parts)) {
+        return Err(d::EFAULT_);
     }
     let mut sender = Sender { ctx, source, destination, timeout, blocking, sent: 0 };
-    let result = sender.body(offset, limit);
+    let mut body_sent = 0;
+    let result = (|| {
+        if parts[0] != 0 {
+            sender.push(&mut guest_iovecs(parts[0], parts[1] as c_int)?)?;
+        }
+        let before = sender.sent;
+        let body = sender.body(offset, limit);
+        body_sent = sender.sent - before;
+        body?;
+        if parts[2] != 0 {
+            let before = sender.sent;
+            match sender.push(&mut guest_iovecs(parts[2], parts[3] as c_int)?) {
+                Err(d::EAGAIN_ | d::EINTR_) if sender.sent > before && !signals::thread_ending() => (),
+                other => other?,
+            }
+        }
+        Ok(())
+    })();
     *sent = sender.sent;
+    if body_sent > 0 {
+        transfer(src, false, Sys::ok(body_sent as u64), 0, 0);
+    }
     if *sent > 0 {
-        transfer(src, false, Sys::ok(*sent as u64), 0, 0);
         transfer(dst, true, Sys::ok(*sent as u64), 0, 0);
     }
     result
@@ -247,6 +268,47 @@ mod tests {
         let (tx, rx) = UnixStream::pair().unwrap();
         rx.set_nonblocking(true).unwrap();
         (file, tx, rx, vm::test_guest_page())
+    }
+
+    #[test]
+    fn sendfile_headers_count_against_limit_and_trailer_faults_preserve_progress() {
+        let (file, tx, mut rx, page) = fixture();
+        let ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let mut data = [0u8; 16];
+        let parts = [page + 128, 2, page + 160, 1];
+        let args = [file.as_raw_fd() as u64, tx.as_raw_fd() as u64, 1, page, page + 64, 0];
+        let run = |h, t| {
+            let vectors = [page + 256, 1, h, 1, t, 1];
+            let mut count = 4i64;
+            assert!(bsd_sysctl::copy_out(page, ptr::from_ref(&count).cast(), 8));
+            assert!(bsd_sysctl::copy_out(page + 64, parts.as_ptr().cast(), 32));
+            assert!(bsd_sysctl::copy_out(page + 128, vectors.as_ptr().cast(), 48));
+            assert!(bsd_sysctl::copy_out(page + 256, b"[]!".as_ptr().cast(), 3));
+            let r = call(&ctx, &args);
+            assert!(bsd_sysctl::copy_in(ptr::from_mut(&mut count).cast(), page, 8));
+            (r.err, count)
+        };
+        assert_eq!(run(1, page + 258), (d::EFAULT_, 0));
+        assert_eq!(rx.read(&mut data).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(run(page + 257, page + 258), (0, 5));
+        assert_eq!(rx.read(&mut data).unwrap(), 5);
+        assert_eq!(&data[..5], b"[]bc!");
+        assert_eq!(run(page + 257, 1), (d::EFAULT_, 4));
+        assert_eq!(rx.read(&mut data).unwrap(), 4);
+        assert_eq!(&data[..4], b"[]bc");
+    }
+
+    #[test]
+    fn sendfile_nonblocking_progress_is_reported_to_guest() {
+        let (file, tx, _rx, page) = fixture();
+        tx.set_nonblocking(true).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        let ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let args = [file.as_raw_fd() as u64, tx.as_raw_fd() as u64, 0, page, 0, 0];
+        assert_eq!(call(&ctx, &args), Sys::fail(d::EAGAIN_));
+        let mut count = 0i64;
+        assert!(bsd_sysctl::copy_in(ptr::from_mut(&mut count).cast(), page, 8));
+        assert!((1..16 * 1024 * 1024).contains(&count));
     }
 
     #[test]
