@@ -14,6 +14,18 @@ framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a p
 
 ### Automatic profile startup
 
+Before stopping Android, the [switch](../scripts/oneios_switch.sh) checks automatic
+profiles against the reported Mali models and codenames. For other automatic
+profiles it runs `ikernel-gpuhost --check-metal` without scanout or a socket.
+Success requires exit 0 and `gpu-host: hardware Metal ready`.
+
+The switch starts its refusal with `PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED`
+for a known device or a failed probe that names a missing Vulkan requirement.
+It selects the reason before applying OneOS's 400-character limit. Mali refusals
+refer to [OneiOS #549](https://github.com/akshaynexus/OneiOS/issues/549).
+Timeouts, missing libraries, and generic device creation failures still stop the
+switch and keep their own diagnostics. These paths are host-tested only.
+
 With `ONEIOS_REQUIRE_METAL=1`, xnuhost waits for
 `gpu-host: hardware Metal ready on @oneios-ikernel-gpu` before it starts iKernel.
 The GPU host sends that line immediately before the ordinary listening line and

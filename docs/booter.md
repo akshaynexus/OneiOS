@@ -2425,9 +2425,13 @@ diagonally. If the opened card has no usable
 connector, its one error line is `display: no connected KMS connector on
 <card> (driver <name>, N connector(s): <id> <type>-<n> <reason> (<modes> modes), ...)`, or `0 connectors: a GPU-only
 card`.
-The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, runs a read-only
-`ikernel-gpuhost --check-metal` preflight probe BEFORE stopping Android (refusing GPUs below the Vulkan 1.3 /
-`metal2vulkan` floor such as Mali-G52/G57/G68 while One UI is still running), records `control/base/require-metal`,
+The switch prints `Host profile: host-info: ...` during preflight and selects DRM takeover.
+For automatic profiles it checks known unsupported models and codenames, then runs
+`ikernel-gpuhost --check-metal` for other devices while Android is still running. A known incompatibility
+or a failed probe with a specific hardware Metal requirement missing produces
+`PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED`. The switch checks the driver output before truncating it
+for OneOS. A timeout or a generic Reims initialization error also stops the switch, with its own diagnostic.
+On success, the switch records `control/base/require-metal`
 and passes `ONEIOS_REQUIRE_METAL=1` into xnuhost and the GPU host. If `xnuhost.conf` sets `host-device=none` while an
 automatic launch is requested, the switch refuses with an explicit message pointing to `host-device=none`.
 `ikernel_host::run::main` logs the `host:` line on every iKernel session, and `oneios-tool log summary` prints it
