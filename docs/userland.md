@@ -466,7 +466,11 @@ listens on `127.0.0.1:8099` (loopback only) and answers `POST /sign`, so storefr
 Weather browse as content **without an Apple ID**. It is a OneiOS-native port (Rust, `tools/sapd`, built
 by `scripts/sapd/build.sh` into `out/sapd`) of ipatool v2.7.0's SAP engine; hakios's `inject_mescal.m` /
 `inject_store.c` (built from a pinned hakios commit) hook the AMS Mescal classes in the store/AMS
-daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent.
+daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent. In a native iKernel
+session `mescal_client` (`runtime/ikernel/src/proc.rs`) picks the programs by their exact path. `accountsd` is one of
+them because App Store sign-in is signed inside it (`auth.itunes.apple.com/auth/v1/native`); iOS 27.3 (`24C69`) has it
+at `Accounts.framework/accountsd`, without `Support/`, so runtime 0.1.120 left it out and the request went unsigned
+(`Failed to add Mescal headers`, `AMSErrorDomain` 12).
 
 - `oneios-tool build image ... --patch-sapd out/sapd`
   stages it from local materials: a `oneios-init` service
