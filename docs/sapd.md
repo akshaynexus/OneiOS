@@ -568,10 +568,29 @@ the remaining hooks of the same activator from being installed, and the activato
     On the next boot (same phone and day, without the last slash) Apple refused the request: `AMSErrorDomain/301`, which
     AppleMediaServices gives for any status outside 200-299; which one was not recorded. The address now ends in a slash
     (`OneiOSStoreSignIn.mm`), as `blacktop/ipsw` and `ipatool` forks send it. A refusal that does not look at the
-    account (403, 404, 429, 5xx) gets one more request with the other spelling, after 1 s, or 50 s for 429
-    (`oneios_store_signin_repeat_delay_c`); any other answer gets none. The answer's line now has the status. The next
-    boot's answer was HTTP 200, so the request is accepted this way (same phone and day).
-  - That answer was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
+    account (403, 404, 429, 5xx) got one more request with the other spelling. The answer's line now has the
+    status. The next boot's answer was HTTP 200, so the request is accepted this way (same phone and day).
+  - The three sign-ins of the next two boots did not reach the store: an empty HTTP 301 over HTTP/3, then an empty 204
+    twice over HTTP/2. AppleMediaServices logs `Environment: (null)` for them, and the store's own name for an answer
+    from the store. `ipatool`'s users report the same empty 204 and 301 changing from try to try (its issues 513, 520 and
+    530), and it sends the request again. A 204 is not an error to AppleMediaServices, so the sign-in just went back to
+    the choice of method. Now such an answer (204, a redirect, 403, 404, 5xx) is followed by up to two more requests,
+    each after 30 s, or 50 s for a 429 (`oneios_store_signin_repeat_delay_c`); any other answer by none.
+    `accountsd`, which sends the sign-in, also makes its URL sessions without HTTP/3, as the clients that work do
+    (`-[NSURLSessionConfiguration set_allowsHTTP3:]`, `OneiOSStoreSignIn.mm`): phone-booted (both 204 answers came with
+    `protocol="h2"`), but not enough alone. The repeat was phone-booted with a wait of 5 s: a 301, then HTTP 429, so the
+    waits are longer now, which is host-tested only. The network may matter too: the one answer from the store came over
+    mobile data, none so far over the Wi-Fi tried. Proof lines in sapd's log: `store sign-in: sent again in 30 s`, then
+    `store sign-in: HTTP 200`. To reproduce the fault: sign in to the App
+    Store; when Apple drops the request, the choice of sign-in method comes back without a message.
+  - With those waits, over mobile data, all three requests got an empty HTTP 503 (same phone and day), so the repeats alone
+    are not enough. All these requests went to `/auth/v1/native/fast/` as the Mac App Store. `ipatool`'s issue 642 reports
+    the same 301, 204 and 404 there, and a sign-in that works at `/auth/v1/native`, the address in iOS's own bag, as Apple
+    Configurator 2.21 with the store machine's headers; its 2.8.3 sends it so. The sign-in now goes out that way first, and
+    each repeat is sent as the other client. An empty HTTP 200 counts as dropped too. Host-tested, not phone-booted. Proof
+    lines in sapd's log: `store sign-in: sent as Configurator (store machine 1, store GUID 1)`, then `store sign-in: HTTP
+    200` with `bytes` above 0. Purchases still go out as the Mac App Store.
+  - The answer with HTTP 200 was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
     `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
     page (`finance-app.itunes.apple.com/account/convert`, which iOS's bag leaves out of `commerce-ui-urls`) and the Mac's
     storefront (`,13`), and the App Store logged `Unhandled page url` and went back to Today. The account pages

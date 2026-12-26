@@ -1544,15 +1544,18 @@ static id oneios_maybe_rewrite_store_request(id request)
                                        ? static_cast<NSMutableURLRequest *>(request)
                                        : [originalRequest mutableCopy];
     [rewritten setValue:userAgent forHTTPHeaderField:@"User-Agent"];
-    if (oneios_store_is_auth_native_c(originalRequest.HTTPMethod.UTF8String, host.UTF8String, path.UTF8String)) {
-        /* A Mac store client signs in here; the plain path answers HTTP 200 without an account (docs/sapd.md). */
-        rewritten.URL = oneios_store_signin_url(originalRequest.URL);
-        NSString *localUser = oneios_gsa_identity_headers()[@"X-Apple-I-MD-LU"];
-        if (localUser)
-            [rewritten setValue:localUser forHTTPHeaderField:@"X-Apple-I-MD-LU"];
-        oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent as the Mac store client (local user %d, "
-                                                      @"store GUID %d)",
-                                                      localUser != nil, oneios_store_guid_known()]);
+    if (oneios_store_is_signin_url_c(host.UTF8String, path.UTF8String)) {
+        /* Apple Configurator at iOS's own address, the Mac App Store at .../fast (OneiOSStoreSignIn.mm). */
+        const BOOL configurator =
+            oneios_store_is_auth_native_c(originalRequest.HTTPMethod.UTF8String, host.UTF8String, path.UTF8String);
+        NSString *localUser = configurator ? nil : oneios_gsa_identity_headers()[@"X-Apple-I-MD-LU"];
+        if (configurator && !getenv("ONEIOS_STORE_UA"))
+            [rewritten setValue:oneios_store_signin_user_agent forHTTPHeaderField:@"User-Agent"];
+        [rewritten setValue:localUser forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+        oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent as %@ (store machine %d, store GUID %d)",
+                                                      configurator ? @"Configurator" : @"the Mac App Store",
+                                                      [rewritten valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
+                                                      oneios_store_guid_known()]);
     }
     if (oneios_store_download_enabled() && body &&
         ([path containsString:@"buyProduct"] || [path containsString:@"volumeStoreDownloadProduct"])) {
@@ -3338,6 +3341,9 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_store_guid_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-guid): %{public}@", error);
+            error = nil;
+            if (!oneios_store_signin_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-signin): %{public}@", error);
             /* 3. Storefront normalization (,13 and ,32 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;

@@ -140,16 +140,22 @@ static void test_store_account_wizard(void)
 
 static void test_store_signin_repeat(void)
 {
-    assert(oneios_store_signin_repeat_delay_c(429) >= 30);
-    assert(oneios_store_signin_repeat_delay_c(403) == 1);
-    assert(oneios_store_signin_repeat_delay_c(404) == 1);
-    assert(oneios_store_signin_repeat_delay_c(503) == 1);
+    assert(oneios_store_signin_repeat_delay_c(429, 0) >= 30);
+    assert(oneios_store_signin_repeat_delay_c(301, 0) == 30);
+    assert(oneios_store_signin_repeat_delay_c(403, 0) == 30);
+    assert(oneios_store_signin_repeat_delay_c(404, 0) == 30);
+    assert(oneios_store_signin_repeat_delay_c(503, 0) == 30);
     // An answer about the account, or none at all, is never followed by another request: the account could be locked.
-    assert(oneios_store_signin_repeat_delay_c(200) == -1);
-    assert(oneios_store_signin_repeat_delay_c(400) == -1);
-    assert(oneios_store_signin_repeat_delay_c(401) == -1);
-    assert(oneios_store_signin_repeat_delay_c(409) == -1);
-    assert(oneios_store_signin_repeat_delay_c(0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(200, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(304, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(400, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(401, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(409, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(0, 0) == -1);
+    /* Empty and without an error is how Apple's front door most often drops it; the repeats stop. */
+    assert(oneios_store_signin_repeat_delay_c(204, 0) == 30);
+    assert(oneios_store_signin_repeat_delay_c(204, ONEIOS_STORE_SIGNIN_REPEATS) == -1);
+    assert(oneios_store_signin_repeat_delay_c(429, 1) == 50);
 }
 
 static void test_signin_answer_privacy(void)
