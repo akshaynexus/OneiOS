@@ -2954,7 +2954,12 @@ static int mic_source_index(const void* id, uint32_t size) {
 fn patch_audio_mic(source: &str) -> Result<String> {
     let mut out = source.to_owned();
     let edits: &[(&str, &str, &str)] = &[
-        ("mic volume id", "kObjMic, kObjInput, kObjSource\n};", "kObjMic, kObjInput, kObjSource, kObjMicVolume\n};"),
+        // iDroid #4884 appended the TV jack. Keep its numeric ID, including in --src builds.
+        if source.contains("kObjSource, kObjJack\n};") {
+            ("mic volume id", "kObjMic, kObjInput, kObjSource, kObjJack\n};", "kObjMic, kObjInput, kObjSource, kObjJack, kObjMicVolume\n};")
+        } else {
+            ("mic volume id", "kObjMic, kObjInput, kObjSource\n};", "kObjMic, kObjInput, kObjSource, kObjMicVolume\n};")
+        },
         ("mic headers", "#include <stdatomic.h>\n", "#include <math.h>\n#include <stdatomic.h>\n"),
         (
             "mic volume scope",
@@ -5691,6 +5696,8 @@ int main(void) {
 
     #[test]
     fn digital_mic_has_an_input_volume_range_and_unity_gain_by_default() {
+        let with_jack = MIC_FIXTURE.replacen("kObjSource\n};", "kObjSource, kObjJack\n};", 1);
+        assert!(patch_audio_mic(&with_jack).unwrap().contains("kObjSource, kObjJack, kObjMicVolume\n};"));
         let patched = patch_audio_mic(MIC_FIXTURE).unwrap();
         for part in [
             "children[] = {kObjMic, kObjSource, kObjMicVolume}",
