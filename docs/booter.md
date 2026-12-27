@@ -3446,6 +3446,14 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.
 
+### Native iKernel route lookups
+
+The guest's PF_ROUTE `RTM_GET` replies include the selected interface, route
+prefix and source address. Tunnel routes use the guest's recorded routes.
+Physical routes use the current uplink and connected Wi-Fi subnet. Missing
+routes return an error in the reply. These lookups leave Android's routes
+unchanged.
+
 ### Native iKernel VPN shutdown
 
 After the supervisor reaps the guest, it checks both IP families for orphan

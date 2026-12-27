@@ -807,6 +807,25 @@ pub(super) fn tunnel_route(remote: IpAddr) -> Option<u32> {
     with_state(|s| select_tunnel(&s.guest_routes, remote)).flatten()
 }
 
+/// Return the guest's most specific recorded route for a routing socket query.
+pub(crate) fn lookup_guest_route(remote: IpAddr) -> Option<(u32, u8, IpAddr)> {
+    with_state(|s| {
+        s.guest_routes
+            .iter()
+            .filter(|r| r.index != 0 && route_matches(r, remote))
+            .max_by_key(|r| (r.prefix, r.index >= IFINDEX_BASE))
+            .map(|r| {
+                let address = if r.family == 4 {
+                    IpAddr::from([r.address[0], r.address[1], r.address[2], r.address[3]])
+                } else {
+                    IpAddr::from(r.address)
+                };
+                (r.index, r.prefix, address)
+            })
+    })
+    .flatten()
+}
+
 /// Route guest sockets through the configured tunnel while keeping the host's
 /// default routes intact. The tunnel provider itself must reach its peer over
 /// the physical network.
