@@ -2944,6 +2944,11 @@ valve do not exist in this mode; iOS's processes allocate and free like any Linu
 whole phone, like OneOS's Android GSI). The panel is DRM takeover at its own mode (`display=drm` is forced unless
 given; `display=shm` is refused).
 
+For iKernel processes running as mobile (UID 501) without an explicit persona,
+the runtime supplies the mobile bank persona (501). Bank vouchers also answer
+the persona token query with the creator's process identity. Explicit personas
+retain their assigned value.
+
 | Key | Default | What |
 |---|---|---|
 | `engine` | `xnu` | `ikernel` selects this mode |

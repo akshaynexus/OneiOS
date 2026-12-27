@@ -119,6 +119,7 @@ pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GI
 /// for every caller, persona(2) and the task's bank voucher alike.
 pub const kNoPersona: u32 = 0xffffffff;
 pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
+pub const kMobilePersona: u32 = 501;
 
 /// Process metadata for KERN_PROC_PID and proc_info, read in one table lookup.
 /// An exited one stays in the table until its parent reaps it.
@@ -3712,14 +3713,20 @@ pub fn container_of_pid(pid: i32, out: &mut [u8]) -> bool {
 pub fn persona_of_pid(pid: i32) -> u32 {
     let t = table_ptr();
     // SAFETY: lock guards procs.
-    let persona = unsafe {
+    let (persona, uid) = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
         if p.is_null() {
             return kNoPersona;
         }
-        (*p).persona
+        ((*p).persona, (*p).cred.euid)
     };
+    // Mobile applications need a bank persona when XPC sends their identity to
+    // containermanagerd. launchd can spawn them with uid 501 without explicit
+    // persona attributes; an absent bank persona makes group lookups fail.
+    if persona == kNoPersona && uid == 501 {
+        return kMobilePersona;
+    }
     if persona == kNoPersona && identity::watch() {
         return kSystemPersona;
     }

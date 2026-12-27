@@ -766,19 +766,57 @@ pub fn serve(
         }
         MIG_mach_voucher_attr_command if kind == Kobj::kVoucher => {
             // (voucher) key, command, in_content[*], out_content size -> out_content[*].
-            // The bank attribute's BANK_PERSONA_ID (3) returns the voucher's persona;
-            // BANK_PERSONA_ADOPT_ANY (4) reports whether the caller may adopt arbitrary personas.
+            // Bank commands: TOKEN (2), ID (3), ADOPT_ANY (4), originator/proximate PID (5).
             let key: u32 = arg(rq, 0);
             let command: u32 = arg(rq, 4);
             let in_count: u32 = arg(rq, 8);
             let out_cap: u32 = if in_count <= 4096 { arg(rq, 12 + ((in_count + 3) & !3u32)) } else { 0 };
-            if key != 3 || (command != 3 && command != 4) || out_cap < 4 {
+            if key != 3 || !matches!(command, 2..=5) {
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
                 return 0;
             }
-            let val: u32 = if command == 3 { rq.kobj_data as u32 } else { 1 };
-            let payload: [u32; 2] = [4, val];
-            *n = r.simple(KERN_SUCCESS, bytes_of(&payload));
+            let pid = (rq.kobj_data >> 32) as i32;
+            let persona = rq.kobj_data as u32;
+            let mut payload = [0u8; 100];
+            let size = match command {
+                2 => {
+                    let mut info = proc::Info::default();
+                    let mut cred = proc::Cred::default();
+                    if !proc::info_of_pid(pid, &mut info) || !proc::cred_of_pid(pid, &mut cred) {
+                        *n = r.simple(17, &[]); // KERN_INVALID_OBJECT: creator has exited
+                        return 0;
+                    }
+                    // struct proc_persona_info, twice: originator and proximate.
+                    let mut token = [0u8; 48];
+                    token[0..8].copy_from_slice(&info.started_us.to_ne_bytes());
+                    token[8..12].copy_from_slice(&pid.to_ne_bytes());
+                    token[12..16].copy_from_slice(&1u32.to_ne_bytes());
+                    token[16..20].copy_from_slice(&1u32.to_ne_bytes());
+                    token[20..24].copy_from_slice(&persona.to_ne_bytes());
+                    token[24..28].copy_from_slice(&cred.euid.to_ne_bytes());
+                    token[28..32].copy_from_slice(&cred.egid.to_ne_bytes());
+                    token[32..48].copy_from_slice(&info.uuid);
+                    payload[4..52].copy_from_slice(&token);
+                    payload[52..100].copy_from_slice(&token);
+                    96u32
+                }
+                5 => {
+                    payload[4..8].copy_from_slice(&pid.to_ne_bytes());
+                    payload[8..12].copy_from_slice(&pid.to_ne_bytes());
+                    8
+                }
+                _ => {
+                    let val = if command == 3 { persona } else { 1 };
+                    payload[4..8].copy_from_slice(&val.to_ne_bytes());
+                    4
+                }
+            };
+            if out_cap < size {
+                *n = r.simple(3, &[]); // KERN_NO_SPACE
+                return 0;
+            }
+            payload[..4].copy_from_slice(&size.to_ne_bytes());
+            *n = r.simple(KERN_SUCCESS, &payload[..4 + size as usize]);
             return 0;
         }
         MIG_semaphore_destroy => {

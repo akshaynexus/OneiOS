@@ -194,10 +194,10 @@ fn personas() -> *mut PersonaTable {
         unsafe {
             let _hold = Hold::new(&(*t).lock);
             if (*t).n == 0 {
-                persona_fill(&mut (*t).info[0], 1000, 5, 501, b"mobile");
+                persona_fill(&mut (*t).info[0], proc::kMobilePersona, 5, 501, b"mobile");
                 persona_fill(&mut (*t).info[1], 1001, 6, 0, b"systemproxy");
                 (*t).n = 2;
-                (*t).next_id = 2;
+                (*t).next_id = 502;
                 if identity::watch() {
                     persona_fill(&mut (*t).info[2], proc::kSystemPersona, 4, 0, b"system");
                     (*t).n = 3;
@@ -643,7 +643,11 @@ fn persona_call(th: *mut crate::signals::ThreadHost, a: &[u64]) -> Sys {
             if id == 0 || id == u32::MAX {
                 // SAFETY: next_id and the table are protected by _hold.
                 unsafe {
-                    id = 1000u32.wrapping_add((*t).next_id);
+                    // The systemproxy persona already occupies 1001.
+                    if (*t).next_id == 1001 {
+                        (*t).next_id += 1;
+                    }
+                    id = (*t).next_id;
                     (*t).next_id = (*t).next_id.wrapping_add(1);
                 }
             }
@@ -1165,15 +1169,15 @@ mod tests {
             (result, total)
         };
         for op in [7, 9] {
-            assert_eq!(run(op, 1000, 5, b"mobile", 1, p + 640), (Sys::ok(0), 1));
+            assert_eq!(run(op, proc::kMobilePersona, 5, b"mobile", 1, p + 640), (Sys::ok(0), 1));
             let mut id = 0u32;
             assert!(fetch(p + 640, &mut id));
-            assert_eq!(id, 1000);
+            assert_eq!(id, proc::kMobilePersona);
             assert_eq!(run(op, u32::MAX, 5, b"", 0, 0), (Sys::ok(0), 1));
             assert_eq!(run(op, 1001, 5, b"mobile", 1, 0), (Sys::fail(d::ESRCH_), 0));
-            assert_eq!(run(op, 1000, 0, b"", 1, 0), (Sys::fail(d::EFAULT_), 1));
+            assert_eq!(run(op, proc::kMobilePersona, 0, b"", 1, 0), (Sys::fail(d::EFAULT_), 1));
             assert_eq!(run(op, u32::MAX, 0, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
-            assert_eq!(run(op, 1000, 9, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
+            assert_eq!(run(op, proc::kMobilePersona, 9, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
         }
     }
 

@@ -481,7 +481,9 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
         }
         off += 16 + r[3] as u64;
     }
-    let voucher = if have { ipc::kobject_port(Kobj::kVoucher, persona as u64) } else { 0 };
+    // Keep the creating process with the bank attribute for PERSONA_TOKEN queries.
+    let data = (u64::from(proc::self_pid() as u32) << 32) | u64::from(persona);
+    let voucher = if have { ipc::kobject_port(Kobj::kVoucher, data) } else { 0 };
     if !put(a[3], voucher) {
         if voucher != 0 {
             ipc::port_deallocate(voucher);
