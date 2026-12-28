@@ -1213,3 +1213,11 @@ process slot reuse. The S24 Ultra v24 log resolved the names and executable
 messages of `akd`, `adid` and `spaceattributiond`. Existing traces retain their old
 UUIDs. This change supplies executable metadata only and leaves Apple Account
 verification unchanged.
+
+## IPv4-mapped Network.framework streams
+
+NECP stream assignment accepts IPv4 addresses returned on dual-stack IPv6
+sockets. Both endpoints are normalized to IPv4 before checking the selected
+interface and publishing the flow. Native IPv6 addresses remain outside this
+IPv4 flow representation. The host regression test connects an IPv6 socket to
+an IPv4 loopback listener and verifies the assigned tuple.

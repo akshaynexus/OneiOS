@@ -5087,25 +5087,25 @@ struct NecpSocketPath {
 
 impl NecpSocketPath {
     fn sample(fd: c_int, routes: NecpRoutes, stream_interface: Option<u32>) -> Option<Self> {
-        // SAFETY: both calls provide full IPv4 buffers and validate the family.
+        // Network.framework can use an IPv6 socket for an IPv4 destination.
+        // Read full addresses and normalize mapped IPv4 before assigning the flow.
         unsafe {
-            let mut local: sockaddr_in = zeroed();
-            let mut remote: sockaddr_in = zeroed();
-            let size = size_of::<sockaddr_in>() as socklen_t;
+            let mut local: sockaddr_storage = zeroed();
+            let mut remote: sockaddr_storage = zeroed();
+            let size = size_of::<sockaddr_storage>() as socklen_t;
             let mut len = size;
             if getsockname(fd, ptr::from_mut(&mut local).cast(), &mut len) != 0
-                || len != size
-                || local.sin_family as c_int != AF_INET
-                || local.sin_port == 0
+                || len > size
                 || getpeername(fd, ptr::from_mut(&mut remote).cast(), &mut len) != 0
-                || len != size
-                || remote.sin_family as c_int != AF_INET
-                || remote.sin_port == 0
+                || len > size
             {
                 return None;
             }
-            let src = local.sin_addr.s_addr;
-            let dst = remote.sin_addr.s_addr;
+            let (src, local_port) = ipv4_socket_tuple(&local)?;
+            let (dst, remote_port) = ipv4_socket_tuple(&remote)?;
+            if local_port == 0 || remote_port == 0 {
+                return None;
+            }
             let bound = if routes.tunnel_families.0 != 0 { bound_ifindex(fd).ok()? } else { 0 };
             let interface = if Ipv4Addr::from(dst.to_ne_bytes()).is_loopback()
                 && Ipv4Addr::from(src.to_ne_bytes()).is_loopback()
@@ -5130,8 +5130,8 @@ impl NecpSocketPath {
                 interface,
                 local: src,
                 remote: dst,
-                local_port: local.sin_port,
-                remote_port: remote.sin_port,
+                local_port,
+                remote_port,
                 cell_device,
             })
         }
@@ -5156,6 +5156,24 @@ impl NecpSocketPath {
                 && active == INTERFACE_INDEX
                 && self.local != 0
                 && self.local == routes.wifi_addr)
+    }
+}
+
+fn ipv4_socket_tuple(addr: &sockaddr_storage) -> Option<(u32, u16)> {
+    // SAFETY: sockaddr_storage has sufficient size and alignment for either family.
+    unsafe {
+        match c_int::from(addr.ss_family) {
+            AF_INET => {
+                let sin = &*ptr::from_ref(addr).cast::<sockaddr_in>();
+                Some((sin.sin_addr.s_addr, sin.sin_port))
+            }
+            AF_INET6 => {
+                let sin = &*ptr::from_ref(addr).cast::<sockaddr_in6>();
+                let ip = Ipv6Addr::from(sin.sin6_addr.s6_addr).to_ipv4_mapped()?;
+                Some((u32::from_ne_bytes(ip.octets()), sin.sin6_port))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -6627,6 +6645,19 @@ mod throughput;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn necp_stream_assigns_ipv4_mapped_ipv6_socket() {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = std::net::TcpStream::connect((Ipv6Addr::from([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1]), port)).unwrap();
+        let path = NecpSocketPath::sample(stream.as_raw_fd(), NecpRoutes::default(), None).unwrap();
+        assert_eq!(path.interface, bsd_if::IFINDEX_LO);
+        assert_eq!(path.local, u32::from_ne_bytes([127, 0, 0, 1]));
+        assert_eq!(path.remote, u32::from_ne_bytes([127, 0, 0, 1]));
+        assert_eq!(path.remote_port, port.to_be());
+    }
 
     #[test]
     fn socket_vector_snapshot_survives_rewrites_and_checks_every_entry() {
