@@ -246,6 +246,25 @@ impl<'a> SapdBuild<'a> {
             fs::set_permissions(path, permissions)?;
         }
         let build = self.root.join("out/unicorn/ios");
+        // /usr/bin carries the clang shims but not the llvm binutils on a stock
+        // macOS; resolve them through xcrun (Homebrew llvm) when absent there.
+        let llvm_tool = |name: &str| -> PathBuf {
+            let direct = PathBuf::from("/usr/bin").join(name);
+            if direct.is_file() {
+                return direct;
+            }
+            Command::new("xcrun")
+                .args(["-f", name])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| PathBuf::from(s.trim()))
+                .filter(|p| p.is_file())
+                .unwrap_or(direct)
+        };
+        let llvm_ar = llvm_tool("llvm-ar");
+        let llvm_ranlib = llvm_tool("llvm-ranlib");
+        let llvm_install_name_tool = llvm_tool("llvm-install-name-tool");
         let mut configure = Command::new("cmake");
         configure
             .arg("-S")
@@ -255,9 +274,6 @@ impl<'a> SapdBuild<'a> {
             .args([
                 "-G",
                 "Ninja",
-                "-DCMAKE_AR=/usr/bin/llvm-ar",
-                "-DCMAKE_RANLIB=/usr/bin/llvm-ranlib",
-                "-DCMAKE_INSTALL_NAME_TOOL=/usr/bin/llvm-install-name-tool",
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_SHARED_LIBS=OFF",
                 "-DUNICORN_ARCH=x86;aarch64",
@@ -267,6 +283,9 @@ impl<'a> SapdBuild<'a> {
                 "-DCMAKE_SYSTEM_PROCESSOR=arm64",
                 "-DCMAKE_OSX_ARCHITECTURES=arm64",
             ])
+            .arg(format!("-DCMAKE_AR={}", llvm_ar.display()))
+            .arg(format!("-DCMAKE_RANLIB={}", llvm_ranlib.display()))
+            .arg(format!("-DCMAKE_INSTALL_NAME_TOOL={}", llvm_install_name_tool.display()))
             .arg(format!("-DCMAKE_OSX_SYSROOT={}", ios.sdk.display()))
             .arg(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}"))
             .arg(format!("-DCMAKE_C_COMPILER={}", wrappers.join("clang").display()))
@@ -336,10 +355,15 @@ impl<'a> SapdBuild<'a> {
             .arg(jobs.to_string());
         ios.apply(&mut cargo);
         if ios.host != "Darwin" {
-            cargo
-                .env("SDKROOT", &ios.sdk)
-                .env("IPHONEOS_DEPLOYMENT_TARGET", std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into()));
+            cargo.env("SDKROOT", &ios.sdk);
         }
+        // rustc links aarch64-apple-ios (no version suffix) at the 10.0 default,
+        // where libSystem.tbd hides ___chkstk_darwin; name the deployment min so
+        // the linker resolves it (Unicorn's large-frame helpers reference it).
+        let min = std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into());
+        cargo
+            .env("IPHONEOS_DEPLOYMENT_TARGET", &min)
+            .env("RUSTFLAGS", format!("-C link-arg=-miphoneos-version-min={min}"));
         checked(&mut cargo, "build iOS sapd")?;
         let built = self.root.join("tools/sapd/target/aarch64-apple-ios/release/sapd");
         if let Some(ldid) = find_ldid(&ios) {
