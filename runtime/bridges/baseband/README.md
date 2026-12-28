@@ -29,13 +29,17 @@ active subscription. Neither transport discovery nor a successful QMUX exchange
 proves carrier registration. The native guest's eUICC restrictions apply on
 both interfaces.
 
-## S25 Ultra and S26 Ultra session ownership
+## S25 Ultra, S26 Ultra and REDMAGIC 11 Pro+ session ownership
 
 The [native packet data worker](../../../docs/cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
 owns the WDS client and cleanup for the whole backend generation. It binds
 only the selected SIM, or a single verified SIM when no slot is selected.
 Discovery has no PDN pointer. Guest interfaces borrow the session until their
 readers exit. The packet reader never changes link flags.
+
+The named and automatic NX809J profiles require explicit `native-cellular=1` and a
+matching physical board. They use the worker's modem DNS and bearer identity
+when Wi-Fi drops. `ONEIOS_S25_PDN=0` restores legacy link discovery.
 
 The worker copies the optional `native-cellular-apn` at session creation. It is used
 only if the attach APN is unavailable. The host configuration parser checks the
@@ -70,3 +74,28 @@ Stage the rebuilt `bin/xnuhost` with the host power-request integration.
 Check for one `native QMUX1 startup NAS serving` per uninterrupted online period,
 bidirectional `guest QMUX` traffic and no `host state: link 0` caused by a PCI
 close alone. Check `ResetModem unsupported` separately.
+
+## Native call notifications
+
+On a physical iKernel VOICE endpoint the proxy requests call notifications
+after opening or reconnecting the socket. The registration reply stays private.
+CommCenter can still change the registration. All Call Status indications and
+successful Get All Call Info replies with a call list update the audio route.
+Each QMUX interface tracks the latest request separately for each subscription.
+A newer query or a valid indication on any VOICE client of that subscription
+supersedes older snapshots. Rebinding a client discards its pending snapshot.
+The proxy still forwards each reply to the guest with its original transaction ID.
+Incoming setup, ringing and waiting leave the ringtone with iOS.
+
+On a physically matched NX809J the worker sends Android audio policy
+`IN_CALL` on a routed call and `NORMAL` on teardown. It skips Samsung's
+`g_call_sim_slot` and `g_call_state` parameters, whose failure would otherwise
+abort the mode change. A failed reset is retried on the next cleanup.
+
+For [REDMAGIC 11 Pro+ #642](https://github.com/akshaynexus/OneiOS/issues/642),
+the submitted log shows AudioRecord preparation with capture stopped. It cannot
+confirm microphone samples or the vendor's call route. Host fixtures in
+`runtime/tests/pdn.sh` cover registration, invalid replies and out-of-order
+snapshots across multiple clients on two subscriptions.
+Verify incoming ringing, answer, two-way speech, hangup and Android audio
+restoration on NX809J before claiming device support.

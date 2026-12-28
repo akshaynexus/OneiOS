@@ -1,11 +1,48 @@
 # Releases
 
-## Unreleased Android app
+## Built-in setup
 
-- [OneMacOS stays visible beside OneiOS](https://github.com/akshaynexus/OneOS/commit/2a08d6cdf099ff74c489bc63975ef8afda8154a9)
-  wherever iOS is offered. The Galaxy S24 Ultra can open macOS setup. Other phones show the device requirement.
-- [Classic and New look have platform tabs](https://github.com/akshaynexus/OneOS/commit/1b09f2bbd7d532b468c92238ee465836c39984bf)
-  for choosing either card without swiping. Android ROMs remain off by default.
+Local APK releases build the [Sileo bootstrap](jailbreak.md) before assembling the full app.
+Set `ONEIOS_SKIP_JAILBREAK=1` to omit it. In CI the iOS guest producer supplies the archive
+and manifest to combined runtime and app builds. APK-only CI builds and standalone Android
+checkouts without the archive offer computer setup. Probe builds never include it.
+
+Gradle checks the size and SHA-256 against `out/ikernel-cache/jailbreak/manifest.txt`.
+Only `assets/oneios/jb.tgz` may carry that archive. The APK audit checks its digest again.
+The runtime ships the updated OneiOS app and signed `usr/libexec/idroid-installd`.
+Installing the APK alone leaves the guest unchanged. The Android setup and recovery changes
+adapt [#631](https://github.com/akshaynexus/OneiOS/pull/631) in the existing app.
+
+## v0.1.125
+
+[OneiOS 0.1.125](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.125) · [Android app 0.5.270](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.125/OneiOS-0.5.270-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.125)
+
+The [main changelog](changelogs/v0.1.125.md) covers Android setup and recovery, the guest Apps tab,
+wireless connections and [device changes](#device-changes-in-0125). The [kit changelog](changelogs/sapd-kit-0.1.125.md)
+covers Apple ID connection timeouts. Android revision [`536d8d94`](https://github.com/akshaynexus/OneOS/commit/536d8d94)
+has version code 399.
+
+## v0.1.124
+
+[OneiOS 0.1.124](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.124) · [Android app 0.5.264](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.124/OneiOS-0.5.264-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.124)
+
+The [main changelog](changelogs/v0.1.124.md) covers the OneMacOS setup files, GPU checks,
+Wi-Fi network names, return to Android and build progress. The [kit changelog](changelogs/sapd-kit-0.1.124.md)
+records the companion contents. Android revision `ed2ffbab` has version code 393.
+
+## v0.1.123
+
+[OneiOS 0.1.123](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.123) · [Android app 0.5.262](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.123/OneiOS-0.5.262-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.123)
+
+See the [main changelog](changelogs/v0.1.123.md) for non-S24 Ultra OneMacOS enablement with one-time disclaimer and iKernel GPU refusal dialog, App Store sign-in and purchase fixes, the `#630` UID 501 persona UUID crash fix, GPU patch replay fixes, and `akcode-progress` integration.
+The [SAPD kit changelog](changelogs/sapd-kit-0.1.123.md) covers App Store sign-in, purchase, and retry-limit fixes.
+
+## v0.1.122
+
+[OneiOS 0.1.122](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.122) · [Android app 0.5.261](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.122/OneiOS-0.5.261-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.122)
+
+See the [main changelog](changelogs/v0.1.122.md) for the OneMacOS platform tabs and separate setup page, Apple ID, audio, Wi-Fi, camera, location, macOS and native iKernel updates through `1a7bdada`.
+The [SAPD kit changelog](changelogs/sapd-kit-0.1.122.md) covers native App Store sign-in fixes.
 
 ## v0.1.121
 
@@ -725,6 +762,30 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 
 [Full runtime changelog](https://github.com/akshaynexus/OneiOS/compare/v0.1.93...v0.1.94) · [Full OneOS changelog](https://github.com/akshaynexus/OneOS/compare/fa6445de...a22cd1d6)
 
+## Android compatibility in 0.1.124
+
+- **Snapdragon S22.** App revision `ed2ffbab` lets the runtime check Turnip on
+  [SCG13 and SM-S9010](s22.md#galaxy-s22-vulkan-checks) when Android advertises
+  Vulkan 1.1. The SCG13 session log confirms rendering through Turnip. Host tests cover both app decisions.
+
+- **GPU compatibility.** App revision `e688b1ff` and the automatic runtime profile recognize the reported
+  [Galaxy A07](https://github.com/akshaynexus/OneiOS/issues/620) and
+  [Galaxy A24](https://github.com/akshaynexus/OneiOS/issues/640) before setup.
+  The app shows **GPU not supported** and suppresses new and queued unsupported-device reports.
+  See [GPU checks](gpu.md) for the exact models. Host-tested only.
+
+## Device changes in 0.1.125
+
+- [Galaxy S22 SCG13](https://github.com/akshaynexus/OneiOS/issues/652) and
+  [REDMAGIC 11 Pro+](https://github.com/akshaynexus/OneiOS/issues/642) gain named profiles.
+  OneOS keeps the iKernel and hardware Metal checks and offers compatible
+  builds `24C69` and `24B156`. The REDMAGIC uses shared speaker playback
+  and Android call mode without Samsung audio parameters.
+- An older call-state reply from a second client on the same SIM can no longer
+  change the audio route after a more recent call notification.
+- [Galaxy S26 Ultra SM-S948B](https://github.com/akshaynexus/OneiOS/issues/650)
+  starts limiting CPU clocks at 42 °C on the Samsung case sensor in iKernel takeover.
+
 ## Unreleased native runtime
 
 - **iDroid 60710777.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
@@ -1271,7 +1332,7 @@ MIT with `fpdec` MPL-2.0 (from `UniXNU/AppleAuthStore@ceacc01`) and links `apple
 3.6.2 (Apache-2.0 OR GPL-2.0-or-later); the hakios inject sources are MIT for hakios's own work and APSL-2.0
 where they extend XNU; the compatibility shims under `tools/sapd/compat` are BSD-2-Clause-Patent with MIT AuthKit
 Anisette / FairPlay guards from `UniXNU/AppleAuthStore@ceacc01` and GPL-3.0-or-later iOS 27 sign-in/sign-out hooks
-in `OneiOSSignInCompat.mm` from `tiann/iauth@88c16e9`. `xnuhost` also links the shared BSD-2-Clause-Patent AWDL core,
+in `OneiOSSignInCompat.mm` and store machine hooks in `OneiOSStoreMachine.mm` from `tiann/iauth@88c16e9`. `xnuhost` also links the shared BSD-2-Clause-Patent AWDL core,
 whose attribution and license are in the runtime archive's `NOTICE`. `oneios-init` and `oneios-oslog` are
 OneiOS's `userland/helpers` (MIT).
 
@@ -1395,16 +1456,28 @@ oneios-tool build package 0.1.7-dev                  # -> out/release/oneios-run
 
 ## CI and releases
 
-The hosted guest seed is [v0.1.121](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.121)
-from [fc3f26a2](https://github.com/akshaynexus/OneiOS/commit/fc3f26a20d88c3f7481663d21a1017a787a15bad).
-The public runtime digest matches the local archive and its manifest records a clean build.
-Host-side staging from that archive reproduced the published kit's Apple ID, activation and
-location libraries and Anisette daemon on 24A446, 24B156 and 24C69. This release was not phone-booted.
+The [OneMacOS setup failure on the S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/644)
+also affects other phones using v0.1.123. The published runtime lacks `lib/guest-mac/`.
+For runtime releases, including manual dry runs, the `macos-guest` job builds the signed guest
+with Xcode and uploads `ci-ikernel-guest-mac`. The Linux packaging job consumes it even on an iOS
+guest cache hit and runs `.github/scripts/check-mac-guest.sh` with `ONEIOS_REQUIRE_MAC_GUEST=1`.
+On Linux, `oneios-tool release` cross-compiles the guest with the SDK in `out/macos-sdk/`
+or `MACOS_SDK`. It checks for a full SDK or a complete prebuilt guest before building
+and checks the extracted archive before publishing. See [building](building.md) for local staging.
 
-The iKernel release inventory requires the signed `vpn-auth`, `boot-guard` and `camera-zoom`
-libraries. The local release and CI guest builders include all three, and the
-runtime archive check refuses a partial kit. Preparation compares the installed
-VPN and startup helpers with their runtime copies on iOS 27.2.1 and 27.3 even on a restored
+The hosted guest seed is [v0.1.125](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.125)
+from [b269eeb8](https://github.com/akshaynexus/OneiOS/commit/b269eeb897e6b9f3349a8d9006e8006ba5cc41b2).
+The host release used `oneios-tool release 0.1.125 --skip-tests --gunyah-host-dir out/gunyah/host`
+after separate host tests. The Gunyah firmware, modules and crosvm matched v0.1.124.
+The downloaded runtime matched the local SHA-256 and recorded a clean build. CI staging verified
+the three pinned kernels and extracted the hosted boot add-ons for 24A446, 24B156 and 24C69.
+The runtime passed the required auth add-on checks. This release was not booted on a phone.
+
+The iKernel release inventory requires the signed `vpn-auth`, `boot-guard`, `status-bar` and `camera-zoom`
+libraries. The local release and CI guest builders include all four. A cached guest manifest
+must cover `usr/libexec/idroid-status-bar.dylib`, and the runtime archive check refuses a
+partial kit. Preparation compares the installed VPN, [split status bar](userland.md#split-status-bar)
+and startup helpers with their runtime copies on iOS 27.2.1 and 27.3 even on a restored
 root whose install stamp still matches. Camera zoom keeps its existing device
 and build restrictions. Host tests cover the archive and restored-root paths.
 The VPN consent flow still needs a phone test.
@@ -1417,6 +1490,7 @@ the hosted Metal plug-in for a selected target.
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
        ├── host-test-shards ubuntu-24.04 tool/iKernel tests, ELF and host scripts, runtime units/lint/ARM64 → host-tests
        ├── reims        ubuntu/xcode   tries xcode-27 (30s acquire timeout), else falls back to Linux iOS cross-compile
+       ├── macos-guest  xcode-27       OneMacOS graphics, audio, DNS and input for runtime releases
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
        ├── apk-script-tests ubuntu-24.04 all StageScriptTest and OneiosScriptTest cases across ten lanes
@@ -2251,3 +2325,11 @@ had keys of their own), the fork's `docs/oneios.md` "CI".
 ```sh
 for r in akshaynexus/OneiOS akshaynexus/OneOS; do base64 -w0 secrets/oneios-debug.keystore | gh secret set ONEIOS_DEBUG_KEYSTORE_B64 -R "$r"; done
 ```
+
+### Device test graphics evidence
+
+For [Galaxy S25 FE #624](https://github.com/akshaynexus/OneiOS/issues/624), the Android form
+shows direct Vulkan scanout evidence from the latest session and keeps the user's selection.
+Older tools omit this evidence. The reported SM-S731B log from runtime 0.1.121 recorded
+`first frame queued directly from Vulkan` and `first flip committed`. Host replay confirmed the
+new summary field. Refresh rate, memory policy and thermal safeguards are unchanged.

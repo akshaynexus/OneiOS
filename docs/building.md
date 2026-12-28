@@ -66,7 +66,10 @@ The CLI prints build phases, completed work, speed, and the estimated time left 
 total. Interactive `build all` defaults to `--progress bars`: one live bar per lane with phase, amount, speed,
 ETA, and elapsed time. `--progress text` selects plain lines, `--progress json` emits the same updates as JSON
 records prefixed with `@@BUILD_PROGRESS ` for the GUI and other clients, and `--progress off` hides progress
-while retaining tool output and errors. Non-terminal output never uses ANSI redraws.
+while retaining tool output and errors. Non-terminal and agent (`T3CODE_THREAD_ID`) sessions avoid ANSI cursor
+redraws, report stages and ETA to AK Code (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL`) or OSC 9;4 terminals,
+and emit throttled `[oneios progress]` milestone lines on `stderr` (disabled by `--quiet`, `--json`,
+`--progress off`, `--progress json`, or `AKCODE_PROGRESS=0`).
 `scripts/bg.sh NAME "$T" build …` saves the output to `logs/NAME.log` for `tail -f`.
 
 Kernel and Android compilation use the CPUs available to the process. Android shares its job budget between
@@ -584,13 +587,21 @@ oneios-tool build ikernel all --skip gpu                         # standard targ
 oneios-tool build ikernel fwprep                                 # Rust oneios-fwprep -> bin/fwprep (Android) + host/fwprep
 oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
 oneios-tool build ikernel jailbreak
-oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz # after return to One UI
+oneios-tool phone ikernel install-jailbreak # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
 oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode # experimental signed iOS passcode library
 oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac,native-metal]
 oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS or Linux cross-compile with MACOS_SDK) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
 ```
+
+`oneios-tool build all --with-jailbreak` also builds the Sileo setup archive. The phone installer
+defaults to `out/ikernel-cache/jailbreak/jb.tar.gz`. Use `--replace` only to back up and replace
+a managed root. The normal refresh preserves package state. Android uses `--local` with the APK
+asset on stdin. Build the Apps tab and its user-app installer together with
+`oneios-tool build ikernel guest --guest-parts oneios-app,installer`. Check `xtool sdk status`
+and `swift sdk list` on a cross-build host. Standalone OneInstaller is optional.
+The shipped installer omits debug symbols so Linux cross-builds do not require `dsymutil`.
 
 The jailbreak bundle includes a guest `uicache` shim. Its `-p APP.app` mode mounts and registers a package
 app during a native iKernel session. Update both the runtime and jailbreak bundle to use this mode.
@@ -601,7 +612,7 @@ See [Jailbreak support](jailbreak.md).
 | `rust` | Rust `runtime/ikernel` (`aarch64-linux-android`, static) | `bin/ikernel` |
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
-| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench` with `--guest-parts`, plus macOS guest helpers `audio-mac,dns-mac,mac-input` (native Xcode on macOS, or Linux cross-compile against `MACOS_SDK` / `out/macos-sdk/`). Omitting the option selects the thirteen default iOS parts and automatically adds the three macOS guest helpers whenever a full `MacOSX*.sdk` is present. Linux uses the xtool SDK and embeds source for six Metal tests. `oneinstaller` builds the `userland/OneInstaller` submodule with Theos into `guest/Applications/OneInstaller.app` and needs the jailbreak bootstrap (`build ikernel jailbreak`) first. | Signed guest files under `guest/` (iOS) and `guest-mac/` (macOS) in root layout, benchmark pair under `bench/` |
+| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench` with `--guest-parts`, plus macOS guest helpers `audio-mac,dns-mac,mac-input` (native Xcode on macOS, or Linux cross-compile against `MACOS_SDK` / `out/macos-sdk/`). Omitting the option selects the fourteen default iOS parts and automatically adds the three macOS guest helpers whenever a full `MacOSX*.sdk` is present. Linux uses the xtool SDK and embeds source for six Metal tests. `oneinstaller` builds the `userland/OneInstaller` submodule into `guest/Applications/OneInstaller.app` using xtool when configured, otherwise Theos. | Signed guest files under `guest/` (iOS) and `guest-mac/` (macOS) in root layout, benchmark pair under `bench/` |
 | `gpu` | Reims `3b899cbd`, Metal2Vulkan `2d78d33a`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` plus mandatory `UniXNU/NativeMetal` (`native-metal`, built via `build guest metal --build 24B156`, sharing `out/nativemetal`; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on macOS or via Linux cross-compile against `MACOS_SDK` / `out/macos-sdk/`, automatically included in default `gpu` runs when a full `MacOSX*.sdk` is present) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, `guest/System/Library/Extensions/NativeAdrenoMetal.bundle`, `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
@@ -660,10 +671,7 @@ An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebui
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
 The native runtime also carries the signed V54 DNS, audio, camera, GPS, Ultra layout
 helper and [OneiOS companion](../userland/OneiOSApp/README.md) in
-`lib/guest/ikernel/24B156/`. If `out/ikernel/guest-mac/` is present with validated macOS
-guest bundles (`reims-graphics.bundle`, `iDroidAudio.driver`, `idroid-dns`, optional
-`idroid-mac-input`), runtime staging copies them into `lib/guest-mac/` without touching
-`lib/guest/`; Linux-only builds omit `lib/guest-mac/` without error. If a prebuilt has no guest kit, packaging builds the
+`lib/guest/ikernel/24B156/`. If a prebuilt has no iOS guest kit, packaging builds the
 kit from source. Older kits may omit the layout helper or the companion. Release
 checks require both. A partial app bundle or an invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
@@ -685,13 +693,27 @@ in a complete local runtime package, add `--with-ikernel-face-id` alongside
 `--with-ikernel --with-ikernel-passcode` to `build all`.
 With the guest stopped, update the components using
 `oneios-tool phone ikernel update --passcode out/ikernel-faceid/guest/usr/local/lib/liboneios-passcode.dylib --face-id out/ikernel-faceid/guest/usr/local/lib/liboneios-faceid.dylib --face-unlock out/ikernel-faceid/guest/usr/libexec/oneios-faceunlockd`.
+With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
+On Linux, put the complete SDK directory under `out/macos-sdk/` (for example
+`out/macos-sdk/MacOSX26.5.sdk/`) or set `MACOS_SDK` to that directory. Check for
+`usr/include/stdio.h` and `System/Library/Frameworks/Metal.framework` inside it.
+The two CoreAudio headers in an iPhoneOS-only xtool installation are insufficient.
+Keep the SDK outside Git and release assets. `oneios-tool release` cross-compiles the guest locally.
+To build the macOS files alone, run
+`oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input`.
+The Linux cross-build signs both Reims slices with the same Info.plist and resource envelope as it stages.
+For a host without the SDK, extract the matching `ci-ikernel-guest-mac` artifact into
+`out/ikernel/guest-mac/`. If using `IKERNEL_DIR`, put the files in its `guest-mac/` or `lib/guest-mac/`.
+Runtime staging validates them and keeps them separate from iOS in `lib/guest-mac/`.
+Local iOS-only builds can omit them. Publishing a runtime requires graphics, audio and DNS for
+[OneMacOS setup](macos-ikernel.md#41-setting-up-on-the-phone-oneos-app-onemacos).
 
 The Reims guest build checks the selected iPhoneOS SDK's Metal declarations before compilation. It adds
 compatibility declarations only for types or properties that its headers lack. The ad hoc signature covers the
 Mach-O. On macOS, run `codesign --verify` on a copy of `reims-graphics` outside the bundle so the verifier
 checks the embedded signature without expecting a bundle resource seal.
 
-For a split build, run `oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app`
+For a split build, run `oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer`
 on the guest build host. Transfer the resulting `out/ikernel/guest/` files to the same relative paths on Linux,
 including the empty `wire-version-3` file. Use the same checkout revision on both hosts. Install the Android
 target for Reims with `rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android`
@@ -737,6 +759,11 @@ oneios-tool phone switch
 oneios-tool phone conf unset ikernel-root
 oneios-tool phone conf unset ikernel-scratch
 ```
+
+The OneMacOS app saves the same paths with One UI's `/data/local/tmp/oneios/` prefix.
+The runtime maps that prefix to `/data/` during takeover. For [#648](macos-ikernel.md#41-setting-up-on-the-phone-oneos-app-onemacos),
+update the runtime including its switch script. An existing macOS installation that passes
+`ikernel --check-root` needs no new IPSW extraction or configuration change.
 
 ```sh
 export ANDROID_SERIAL=SERIAL
@@ -1142,6 +1169,9 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
   phone's GPU, panel, HALs, SELinux and KernelSU.
 
 ## 6. On the phone
+
+With iOS stopped, use **Jailbreak and hardware options** in the full Android app or run
+`oneios-tool phone ikernel install-jailbreak` after building the archive. See [setup and rollback](jailbreak.md).
 
 ### First iKernel switch on iPhone18,2 24B156
 
@@ -1958,6 +1988,14 @@ with `oneios-tool phone conf set KEY=VALUE` / `phone conf push FILE` (outside `i
 `phone manifest --stage` and never invalidates the image set). Legacy `image/overlay/userland/xnuhost.conf` is still read
 as a lower-precedence fallback and ignored by manifest verification.
 
+**Galaxy S25 Ultra AV1 playback.** The updated runtime uses the stream's own AV1 sequence header
+when the container and the first frame both provide one ([#666](https://github.com/akshaynexus/OneiOS/issues/666)).
+No image rebuild is needed. With the matching CLI, `oneios-tool phone status` shows the profile default
+`decoder-av1-seq=1`. Check saved overrides with `oneios-tool phone conf show`.
+With iOS stopped, use `oneios-tool phone conf set decoder-av1-seq=0` to pass both headers through,
+or `oneios-tool phone conf unset decoder-av1-seq` to remove the override for the next session.
+Host-tested only.
+
 **iKernel takeover speaker volume.** The handoff is tried by default and keeps software volume
 when the device's Android audio policy cannot safely hand over the built-in speaker.
 To keep Android's speaker level for a direct switch, pass `ONEIOS_AUDIO_HOST_VOLUME=keep` to
@@ -2109,11 +2147,12 @@ $T phone backlight set 5350        # 1..12750; the return writes One UI's own va
 $T phone inject swipe 50 99.5 50 60   # only during a session: home (swipe up from the bottom edge), percent of the screen
 $T phone inject swipe 75 50 10 50     # on the Cover Sheet: the camera page (a 200 ms flick; --ms 1500 is a drag the page takes back)
 $T phone inject tap 50 50             # one tap
+$T phone inject seq "drag 600 0 50,25"  # stationary press-and-hold (HOLD_MS 1..=60000; releases slot 0 on error or Ctrl-C)
 $T phone inject power                 # one power key press during a live takeover
 $T phone inject text --check          # check the awake native iOS or macOS iKernel panel without typing
 $T phone inject text                  # hidden prompt; printable text only, no Return key
 $T phone inject text --enter          # hidden prompt; send Return after the text
-$T phone screenshot --out out/private/shot.png  # one new PNG in takeover, original stays in guest Photos
+$T phone screenshot --out out/private/shot.png  # one new PNG in takeover, original stays in guest Photos (validates args/paths before ADB)
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
@@ -2405,12 +2444,19 @@ kernel config, KGSL, panel, touch, haptics, battery, Bluetooth HAL kind, SELinux
 tools/probe/s25-probe.sh /data/local/tmp/` then `adb shell su -c 'sh /data/local/tmp/s25-probe.sh'` (`... s25-probe.sh s25-plus` on an S25+: the output names only); it prints the
 path of `oneios-<s25|s25-plus>-probe-<time>.tar.gz` (a folder per run; with the runtime staged, `gpu_crash.txt` holds gpuctl's crash-buffer lines and tombstones). What each file decides: [s25.md](s25.md).
 
-**Galaxy S25 Ultra, S25, S25+, S26 Ultra, S26, A56, S23, Xiaomi Mi A3:** `scripts/port/verify-host.sh` is the read-only gate before any of the above on a
-phone other than the S24 Ultra (root, One UI running): it accepts `SM-S928`/`e3q`/`SM8650` (S24 Ultra),
-`SM-S938`/`pa3q`/`SM8750` (S25 Ultra), `SM-S931`/`pa1q`/`SM8750` (S25), `SM-S936`/`pa2q`/`SM8750` (S25+), `SM-S948`/`m3q`/`SM8850` (S26 Ultra, since 2026-11-23: [s26.md](s26.md)), `SM-S942`/`m1q`/`SM8850` and `SC-51G` (S26) and `SM-S942`/`m1s`/`s5e9965` (S26 Exynos), `SM-A566`/`a56x`/`s5e8855` (A56), `SM-S911`/`dm1q`/`SM8550` (S23, issue #111: [s23.md](s23.md)) and `Mi A3`/`laurel_sprout`/`SM6125` (Xiaomi Mi A3), the
-model, codename and SoC as one row (an S24 model on an SM8750 is refused), prints the KGSL chip id (the A56: its amdgpu
-render node, 2D only in this tree) and udmabuf limits, and exits 2 otherwise. Host test against stand-in phones:
-`sh scripts/port/test-verify-host.sh` (34 cases; part `port` of `runtime/host-tests.sh`).
+**Read-only host check.** Run `scripts/port/verify-host.sh` as root with Android running.
+Supported model, codename and SoC combinations include `SM-S928`/`e3q`/`SM8650` (S24 Ultra),
+`SM-S938`/`pa3q`/`SM8750` (S25 Ultra), `SM-S931`/`pa1q`/`SM8750` (S25),
+`SM-S936`/`pa2q`/`SM8750` (S25+), `SM-S948`/`m3q`/`SM8850` ([S26 Ultra](s26.md)),
+`SM-S942` or `SC-51G` with `m1q`/`SM8850` (S26), `SM-S942`/`m1s`/`s5e9965` (S26 Exynos),
+`SM-A566`/`a56x`/`s5e8855` (A56), `SM-S911`/`dm1q`/`SM8550` ([S23](s23.md))
+and `Mi A3`/`laurel_sprout`/`SM6125` (Xiaomi Mi A3). Mismatches exit with code 2.
+The [Galaxy S22](s22.md) requires `SCG13/SCG13/SM8450/taro` and the
+[REDMAGIC 11 Pro+](redmagic.md) requires `NX809J/NX809J/SM8850/canoe` and
+`ro.soc.manufacturer=QTI`. These checks include the board platform and ignore case.
+The script prints GPU and udmabuf details. Both phones still require hardware Metal
+when the KGSL chip ID is unreadable. Run `sh scripts/port/test-verify-host.sh` for the
+stand-in phones used by the `port` part of `runtime/host-tests.sh`.
 `adb push scripts/port/verify-host.sh /data/local/tmp/` then `adb shell su -c 'sh /data/local/tmp/verify-host.sh'`.
 The Ultra's host record is `profiles/host-galaxy-s25-ultra-sm8750.toml`; its bring-up deltas (Adreno 830 fence
 default, `virgl_fence_table_init`) are in [s25.md](s25.md), "Galaxy S25 Ultra". While a session runs, the guest's
@@ -2990,6 +3036,21 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+`oneios-tool devices --json` includes [galaxy-s22](s22.md) for SCG13 and
+[redmagic-11-pro-plus](redmagic.md) for NX809J. Install the updated OneOS app
+and stage the matching runtime with its switch scripts. The image picker
+offers `24C69` and `24B156`. Check `xnuhost --host-info` on the phone for
+the named device and `engine=ikernel metal=required` before switching.
+Both profiles retain the untested-device warning.
+
+The `build ikernel jailbreak` target creates and validates the optional Sileo archive.
+`phone ikernel install-jailbreak` deploys it. Local APK releases include it unless
+`ONEIOS_SKIP_JAILBREAK=1` is set. See [Android packaging](releases.md#built-in-setup).
+
+For [saved Wi-Fi selection](userland.md#import-a-saved-wi-fi-network), build
+`oneios-tool build ikernel guest --guest-parts oneios-app`. The UIKit companion links
+NetworkExtension and needs the matching xnuhost, switch and return scripts.
+
 `oneios-tool release-notes` prints the [public release notes](#public-release-notes) as Markdown to stdout
 without building or publishing. Supply both APK fields for the main release when it includes the app.
 Use `--kit` to preview the separate SAPD kit body.
@@ -2998,6 +3059,10 @@ Use `--kit` to preview the separate SAPD kit body.
 oneios-tool release-notes 0.1.121 --apk-version 0.5.259 --apk-code 388
 oneios-tool release-notes 0.1.121 --kit
 ```
+
+Run `oneios-tool build ikernel guest --guest-parts status-bar` to build just the signed
+`guest/usr/libexec/idroid-status-bar.dylib` for [2× notched phones](userland.md#split-status-bar).
+The normal iOS guest set and both release builders include it.
 
 Run `oneios-tool build ikernel guest --guest-parts boot-guard` to build and sign the arm64e
 [S25 FE startup guard](native-runtime.md#s25-fe-springboard-startup) on its own. The full guest
@@ -3229,6 +3294,10 @@ list, `runtime/switches` (crate `oneios-switches`), from which xnuhost's own `sw
 (`oneios-tool build package` step 1d). The JSON of each command, the checks and the write rules:
 [tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf".
 
+The catalog includes `decoder-av1-seq` as a boolean configuration key. It defaults to `0` globally
+and to `1` in the [Galaxy S25 Ultra profile](#staging-and-session-settings). Use `phone conf` to
+override it. The app's Switches screen has no toggle for this key.
+
 ```sh
 oneios-tool switches --json [--runtime DIR]          # every switch: where, kind, values, default, off, group, title, help, phone, warning
 oneios-tool conf show FILE --json                    # text, set, boot_args_add, unknown, errors, warnings (a missing FILE is empty)
@@ -3347,6 +3416,10 @@ record, `exit N` or `killed by signal S (NAME)`, from the OneOS app after 0.5.80
 of memory at the end` when xnuhost's last `memory: the host is short of memory` line had no "over" after it, booter.md
 2.2 "The host's pressure"). See [booter.md](booter.md) 2.9b and the `log` section in
 [the tool guide](../tools/oneios-tool/README.md) for the report format.
+
+The Android report form uses `vulkan_frame` from `oneios-tool log summary <LOG> --json` or
+`serve` command `log-summary`. True means the latest boot queued a direct Vulkan frame.
+False means the marker was absent. A GPU self-test or the hosted profile alone cannot establish rendering.
 
 For iKernel, `log summary` and the report ZIP's `summary.txt` count processes shed under memory
 pressure as jetsam kills. The GPU row includes `gpu-host:` output and the supervisor's exit message.
@@ -3513,6 +3586,8 @@ commands. Each phone command, including the typing worker, has a 120 s deadline
 for execution and output collection, with a 1 MiB limit each for stdout and stderr. On timeout the
 server stops the command's process group. Run `cargo test -p oneios-mcp` from `tools/oneios-tool`
 for the synthetic tests. See [the CLI README](../tools/oneios-tool/README.md) for setup.
+
+**Live progress and ETA (`akcode-progress` v0.2).** Long-running `oneios-tool` commands (`build all|fetch|kernel|runtime|ikernel|gsi|guest|gunyah|image|package|kit`, `release`, `phone stage|pull-data|gsi flash`, `fwprep`, and subprocesses such as `curl`, `git`, `ninja`, `cmake`, `cargo`, `adb`, and `fastboot`) auto-detect AK Code (`T3CODE_PROGRESS_URL`, `AKCODE_PROGRESS_URL`, `T3CODE_THREAD_ID`), interactive OSC 9;4 terminals, and non-interactive coding-agent stderr via `oneios-common/src/progress.rs`. Every pipeline and task streams AK Code v2 `BuildReporter` / `LaneHandle` payloads (per-stage or parallel-lane progress, live EWMA ETAs, child PIDs, and process-tree CPU/RAM/Disk I/O telemetry) with RAII cleanup on exit or error; non-interactive or agent sessions print throttled single-line `[oneios progress]` milestones to `stderr` (stage transitions, >=10% steps, >=15s heartbeats, done/error) while keeping `stdout` clean. Pass `--quiet` / `-q`, `--json`, `--progress off`, `--progress json`, or `AKCODE_PROGRESS=0` to disable emission completely (`serve` and `mcp` suppress it automatically).
 
 ## 11. Desktop GUI (`tools/oneios-gui`)
 

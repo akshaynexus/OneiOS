@@ -154,7 +154,7 @@ pub struct InterfaceLink {
     pub mac: Option<[u8; 6]>,
     pub mtu: u32,
     pub dns: Vec<Ipv4Addr>,
-    pub ssid: Option<String>,
+    pub ssid: Option<Vec<u8>>,
     pub bssid: Option<[u8; 6]>,
     pub freq_mhz: Option<u32>,
     pub rssi_dbm: Option<i32>,
@@ -164,7 +164,8 @@ pub struct InterfaceLink {
 /// One visible Wi-Fi BSS returned by an nl80211 scan (`NL80211_CMD_GET_SCAN`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScannedBss {
-    pub ssid: String,
+    /// The SSID element is up to 32 octets. Its bytes identify the network even when it isn't UTF-8.
+    pub ssid: Vec<u8>,
     pub bssid: [u8; 6],
     pub rssi_dbm: i32,
     pub freq_mhz: u32,
@@ -543,12 +544,12 @@ impl Drop for NetUplink {
 fn log_uplink_summary(info: &UplinkInfo, wlan_exists: bool, ps: &PsOutcome, sysctl_tuned: bool, rtpm: &str) {
     let wifi = match &info.wifi {
         Some(w) => format!(
-            "{} {}/{} gw={} ssid={}",
+            "{} {}/{} gw={} ssid_len={}",
             w.ifname,
             w.ip,
             w.prefix,
             w.gateway.map_or_else(|| "direct".into(), |g| g.to_string()),
-            w.ssid.as_deref().unwrap_or("?")
+            w.ssid.as_ref().map_or(0, Vec::len)
         ),
         None if wlan_exists => "idle (iOS controlled)".into(),
         None => "down".into(),
@@ -638,7 +639,7 @@ fn disable_power_save(ifname: &str, restore: &mut RestorePlan, retry_on_busy: bo
 /// Wi-Fi link. Never reuses Android snapshots or `dhcp.wlan0.*` properties.
 fn acquire_wifi_link(
     ifname: &str,
-    joined_ssid: &str,
+    joined_ssid: &[u8],
     joined_bssid: Option<[u8; 6]>,
     supplicant: Option<&Supplicant>,
     restore: &mut RestorePlan,
@@ -850,8 +851,21 @@ pub fn format_uplink_state(info: &UplinkInfo) -> String {
             s.push_str(&format!("wifi_gateway={gw}\n"));
         }
         if let Some(ssid) = &w.ssid {
-            let safe: String = ssid.chars().filter(|&c| c != '\n' && c != '\r').collect();
-            s.push_str(&format!("wifi_ssid={safe}\n"));
+            // Keep simple names readable by older guests. Never put arbitrary octets or
+            // record delimiters in this line-oriented fallback file.
+            if let Some(name) = std::str::from_utf8(ssid)
+                .ok()
+                .filter(|name| name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_')))
+            {
+                s.push_str(&format!("wifi_ssid={name}\n"));
+            } else {
+                use std::fmt::Write;
+                s.push_str("wifi_ssid_hex=");
+                for b in ssid {
+                    write!(s, "{b:02x}").unwrap();
+                }
+                s.push('\n');
+            }
         }
         if let Some(bssid) = w.bssid {
             s.push_str(&format!(
@@ -2593,7 +2607,7 @@ fn nl80211_set_power_save(ifindex: u32, state: u32) -> Result<(), i32> {
 
 #[derive(Clone, Debug, Default)]
 struct NlLinkInfo {
-    ssid: Option<String>,
+    ssid: Option<Vec<u8>>,
     bssid: Option<[u8; 6]>,
     freq_mhz: Option<u32>,
     rssi_dbm: Option<i32>,
@@ -2609,7 +2623,7 @@ fn nl80211_get_link_info(ifindex: u32) -> NlLinkInfo {
     let _ = g.call(NL80211_CMD_GET_INTERFACE, 0, attrs, |a| {
         for (k, v) in nl::attrs(a) {
             if k == NL80211_ATTR_SSID && !v.is_empty() && v.len() <= 32 {
-                info.ssid = Some(String::from_utf8_lossy(v).into_owned());
+                info.ssid = Some(v.to_vec());
             } else if k == NL80211_ATTR_WIPHY_FREQ {
                 info.freq_mhz = nl::u32_of(v).filter(|&f| f > 0);
             }
@@ -2650,7 +2664,7 @@ fn nl80211_get_link_info(ifindex: u32) -> NlLinkInfo {
     info
 }
 
-fn extract_ssid_from_ies(ies: &[u8]) -> Option<String> {
+fn extract_ssid_from_ies(ies: &[u8]) -> Option<&[u8]> {
     let mut i = 0;
     while i + 2 <= ies.len() {
         let (id, len) = (ies[i], ies[i + 1] as usize);
@@ -2660,7 +2674,7 @@ fn extract_ssid_from_ies(ies: &[u8]) -> Option<String> {
         if id == 0 && len > 0 && len <= 32 {
             let bytes = &ies[i + 2..i + 2 + len];
             if bytes.iter().any(|&b| b != 0) {
-                return Some(String::from_utf8_lossy(bytes).into_owned());
+                return Some(bytes);
             }
         }
         i += 2 + len;
@@ -2671,7 +2685,7 @@ fn extract_ssid_from_ies(ies: &[u8]) -> Option<String> {
 /// Chooses the BSS's information elements and non-empty SSID, falling back from
 /// `NL80211_BSS_INFORMATION_ELEMENTS` to `NL80211_BSS_BEACON_IES` when the primary IEs are empty
 /// or omit a usable SSID element while `beacon_ies` carry one.
-fn select_bss_ies<'a>(ies: &'a [u8], beacon_ies: &'a [u8]) -> Option<(&'a [u8], String)> {
+fn select_bss_ies<'a>(ies: &'a [u8], beacon_ies: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
     if !ies.is_empty() {
         if let Some(ssid) = extract_ssid_from_ies(ies) {
             return Some((ies, ssid));
@@ -2744,7 +2758,7 @@ fn nl80211_dump_scan(g: &mut Genl, ifindex: u32) -> Vec<ScannedBss> {
             let Some(bssid) = bssid else { continue };
             if let Some((chosen_ies, ssid)) = select_bss_ies(ies, beacon_ies) {
                 found.push(ScannedBss {
-                    ssid,
+                    ssid: ssid.to_vec(),
                     bssid,
                     rssi_dbm,
                     freq_mhz,
@@ -2864,6 +2878,7 @@ fn path_exists(p: &str) -> bool {
 //   15 DISCONNECT  ()                     -> ()
 //   16 SCAN_CLEAR  ()                     -> ()
 //   19 CURRENT_BSS ()                     -> GET_SCAN page for the actual association only
+//   20 LAST_DEAUTH ()                     -> u32 reason, [6] peer (all zero if none)
 //
 // A GET_SCAN entry: [6] bssid, u8 ssid_len, [32] ssid, i16 rssi, i16 noise, u16 freq_mhz, u16 beacon_interval,
 // u16 capability, u32 age_ms, u16 ie_len, ie_len bytes of whole information elements (at most MAX_SCAN_IES).
@@ -2880,6 +2895,7 @@ pub const CTL_OP_JOIN: u16 = 14;
 pub const CTL_OP_DISCONNECT: u16 = 15;
 pub const CTL_OP_SCAN_CLEAR: u16 = 16;
 const CTL_OP_CURRENT_BSS: u16 = 19;
+const CTL_OP_LAST_DEAUTH: u16 = 20;
 pub const CTL_REPLY: u16 = 0x8000;
 pub const CTL_HDR_LEN: usize = 8;
 pub const CTL_REPLY_HDR_LEN: usize = 12;
@@ -3015,7 +3031,7 @@ impl LiveWifi {
         self.assoc_result = ASSOC_OK;
         self.keyed = keyed;
         if let Some(ssid) = &l.ssid {
-            self.ssid = ssid.as_bytes()[..ssid.len().min(32)].to_vec();
+            self.ssid = ssid[..ssid.len().min(32)].to_vec();
         }
         if let Some(b) = l.bssid {
             self.bssid = b;
@@ -3193,7 +3209,7 @@ impl JoinRequest {
 /// One GET_SCAN entry's bytes.
 fn encode_scan_entry(b: &ScannedBss, ies: &[u8], elapsed_ms: u32, out: &mut Vec<u8>) {
     out.extend_from_slice(&b.bssid);
-    let ssid = b.ssid.as_bytes();
+    let ssid = &b.ssid;
     let n = ssid.len().min(32);
     out.push(n as u8);
     let mut s = [0u8; 32];
@@ -3397,7 +3413,7 @@ trait Radio: Send {
 
 enum Cmd {
     Power(bool),
-    Scan(Option<Vec<u8>>),
+    Scan,
     ScanReused,
     Join(JoinRequest),
     Disconnect,
@@ -3419,12 +3435,16 @@ struct ScanCache {
     // CURRENT_NETWORK must keep the associated AP's RSN and capabilities even when
     // a subsequent scan omits it or SCANCACHE_CLEAR clears the discovery list.
     current: Option<ScannedBss>,
+    // Keep a departed AP separate from the current identity and the discovery list.
+    last_deauth: [u8; 10],
     generation: u32,
     list: Vec<ScannedBss>,
     /// Only a fresh dump resets this anchor. Reuse advances generation, never the observation.
     stored_at: Option<Instant>,
     good_until: Option<Instant>,
-    /// A scan is queued or running: another request gets its SCAN_DONE.
+    /// A wildcard scan also runs for a directed probe. The reverse is not true.
+    /// Keep the latest directed request until a scan actually covers it.
+    directed: Option<Vec<u8>>,
     busy: bool,
 }
 
@@ -3433,7 +3453,7 @@ impl ScanCache {
     /// iOS request, keeping the chosen BSSID and its security IEs together.
     fn association<'a>(&'a self, req: &JoinRequest, now: Instant) -> (Option<&'a ScannedBss>, bool) {
         let wildcard = req.bssid == [0; 6] || req.bssid == [0xff; 6];
-        let same = self.list.iter().filter(|b| b.ssid.as_bytes() == req.ssid);
+        let same = self.list.iter().filter(|b| b.ssid == req.ssid);
         let strongest = same.clone().filter(|b| wildcard || b.bssid == req.bssid).max_by_key(|b| b.rssi_dbm);
         let Some(reference) = strongest else { return (None, false) };
         let Some(stored) = self.stored_at.filter(|_| self.good_until.is_some_and(|end| now < end)) else {
@@ -3626,6 +3646,10 @@ impl Ctl {
         {
             let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
             cache.current = None;
+            if involuntary && old.link == LINK_UP && reason != 0 {
+                cache.last_deauth[..4].copy_from_slice(&reason.to_le_bytes());
+                cache.last_deauth[4..].copy_from_slice(&old.bssid);
+            }
             if power == Some(false) {
                 *cache = ScanCache { generation: cache.generation.wrapping_add(1), ..Default::default() };
             }
@@ -3724,6 +3748,8 @@ impl Ctl {
                 Some((0, Vec::new()))
             }
             CTL_OP_SCAN => {
+                // Order admission with power changes and scan publication.
+                let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
                 if !self.with_live(|l| l.powered) {
                     return Some((-libc::ENETDOWN, Vec::new()));
                 }
@@ -3733,14 +3759,23 @@ impl Ctl {
                     .filter(|&n| n > 0 && payload.len() > n)
                     .map(|n| payload[1..1 + n].to_vec());
                 let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
+                if ssid.is_some() {
+                    cache.directed = ssid;
+                }
                 if cache.busy {
-                    return Some((0, Vec::new())); // gets the running scan's SCAN_DONE
+                    return Some((0, Vec::new()));
                 }
                 cache.busy = true;
-                let reuse = ssid.is_none() && cache.good_until.is_some_and(|t| Instant::now() < t);
+                let reuse = cache.directed.is_none() && cache.good_until.is_some_and(|t| Instant::now() < t);
                 drop(cache);
-                self.enqueue(if reuse { Cmd::ScanReused } else { Cmd::Scan(ssid) });
+                queue.push_back(if reuse { Cmd::ScanReused } else { Cmd::Scan });
+                drop(queue);
+                self.cv.notify_all();
                 Some((0, Vec::new()))
+            }
+            CTL_OP_LAST_DEAUTH => {
+                let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
+                Some((0, cache.last_deauth.to_vec()))
             }
             CTL_OP_CURRENT_BSS => {
                 let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3771,6 +3806,7 @@ impl Ctl {
                     return Some((-libc::ENXIO, Vec::new()));
                 }
                 // The join is under way from the request on: ASSOCIATE_RESULT reads "running" at once.
+                self.scan.lock().unwrap_or_else(PoisonError::into_inner).last_deauth = [0; 10];
                 self.with_live(|l| {
                     l.assoc_result = ASSOC_RUNNING;
                     if l.link != LINK_UP {
@@ -3875,7 +3911,7 @@ impl Worker {
     fn handle(&mut self, cmd: Cmd) {
         // Discard work made obsolete while the worker was doing radio I/O.
         // A new scan or join *after* power-on is behind the power commands.
-        if matches!(cmd, Cmd::Scan(_) | Cmd::ScanReused | Cmd::Join(_)) {
+        if matches!(cmd, Cmd::Scan | Cmd::ScanReused | Cmd::Join(_)) {
             let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if queue.iter().any(|c| matches!(c, Cmd::Power(false)))
                 || (matches!(cmd, Cmd::Join(_)) && queue.iter().any(Cmd::ends_association))
@@ -3885,14 +3921,14 @@ impl Worker {
         }
         match cmd {
             Cmd::Power(on) => self.power(on),
-            Cmd::Scan(ssid) => self.scan(ssid.as_deref()),
+            Cmd::Scan => self.scan(),
             Cmd::ScanReused => {
                 // A queued off-on cycle may have invalidated the scan since admission.
                 let expiry = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).good_until;
                 if expiry.is_some_and(|t| Instant::now() < t) {
                     self.reuse_done_at = Some(Instant::now() + SCAN_REUSE_DELAY);
                 } else {
-                    self.scan(None);
+                    self.scan();
                 }
             }
             Cmd::Join(req) => self.join(req),
@@ -3924,13 +3960,19 @@ impl Worker {
         }
         if self.reuse_done_at.is_some_and(|t| t <= now) {
             self.reuse_done_at = None;
-            let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if !queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
                 let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-                cache.busy = false;
-                cache.generation = cache.generation.wrapping_add(1); // every reader starts the list again
-                drop(cache);
-                self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
+                // The guest can clear the cache or ask for a specific network
+                // during the delayed completion. Do not announce stale results.
+                if cache.directed.is_some() || !cache.good_until.is_some_and(|t| now < t) {
+                    queue.push_back(Cmd::Scan);
+                } else {
+                    cache.busy = false;
+                    cache.generation = cache.generation.wrapping_add(1);
+                    drop(cache);
+                    self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
+                }
             }
         }
         if self.next_sample.is_some_and(|t| t <= now) {
@@ -4025,7 +4067,13 @@ impl Worker {
         n
     }
 
-    fn scan(&mut self, ssid: Option<&[u8]>) {
+    fn scan(&mut self) {
+        // Take the target under the same power fence as admission. A stale
+        // worker must not consume a target from a subsequent off/on cycle.
+        let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
+            return;
+        }
         if !self.ctl.with_live(|l| l.powered) {
             self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).busy = false;
             return;
@@ -4035,8 +4083,14 @@ impl Worker {
                 l.link = LINK_SCANNING;
             }
         });
-        let result = self.radio.scan(ssid);
-        let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let ssid = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).directed.take();
+        drop(queue);
+        let result = self.radio.scan(ssid.as_deref());
+        self.finish_scan(ssid, result);
+    }
+
+    fn finish_scan(&self, ssid: Option<Vec<u8>>, result: Result<Vec<ScannedBss>, i32>) {
+        let mut queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
             return;
         }
@@ -4045,6 +4099,16 @@ impl Worker {
                 l.link = LINK_IDLE;
             }
         });
+        {
+            let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.directed.is_some() && cache.directed != ssid {
+                // The current radio call did not probe the requested SSID.
+                // Queue behind pending link changes and coalesce repeated requests.
+                queue.push_back(Cmd::Scan);
+                return;
+            }
+            cache.directed = None;
+        }
         let (n, summary, err) = match result {
             Ok(list) => {
                 let summary = scan_summary(&list);
@@ -4254,7 +4318,7 @@ impl Worker {
 
     fn remember_current_bss(&self, bssid: [u8; 6], ssid: &[u8]) -> Option<(u32, i32)> {
         let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.current = cache.list.iter().find(|b| b.bssid == bssid && b.ssid.as_bytes() == ssid).cloned();
+        cache.current = cache.list.iter().find(|b| b.bssid == bssid && b.ssid == ssid).cloned();
         cache.current.as_ref().map(|b| (b.freq_mhz, b.rssi_dbm))
     }
 
@@ -4949,12 +5013,11 @@ impl Radio for RealRadio {
         if let Some(s) = self.supplicant.as_mut() {
             let _ = s.release_bssid();
         }
-        let ssid = String::from_utf8_lossy(ssid).into_owned();
         let previous = self.acquiring.take();
         self.lease = None;
         let link = acquire_wifi_link(
             &self.ifname,
-            &ssid,
+            ssid,
             bssid,
             self.supplicant.as_ref(),
             &mut self.restore,
@@ -5731,7 +5794,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         // uplink.state carries Wi-Fi telemetry fields for bsd_if SIOCGA80211 once iOS joins.
-        let info = UplinkInfo {
+        let mut info = UplinkInfo {
             wifi: Some(InterfaceLink {
                 ifname: "wlan0".into(),
                 ip: Ipv4Addr::new(192, 168, 1, 42),
@@ -5759,6 +5822,12 @@ mod tests {
         assert!(state.contains("wifi_freq_mhz=5745\n"));
         assert!(state.contains("wifi_rssi=-48\n"));
         assert!(state.contains("wifi_rate_mbps=1200\n"));
+
+        let name = b"\xfe\0\nprimary=x\r";
+        info.wifi.as_mut().unwrap().ssid = Some(name.to_vec());
+        let state = format_uplink_state(&info);
+        assert!(state.contains("wifi_ssid_hex=fe000a7072696d6172793d780d\n"));
+        assert!(!state.contains("wifi_ssid=") && !state.contains("primary=x"));
     }
 
     // ------------------------------------------------------------ live Wi-Fi control
@@ -5800,6 +5869,36 @@ mod tests {
         assert_eq!(cache.association(&req, now), (None, false));
         req.bssid = [0; 6];
         assert_eq!(cache.association(&req, now + SCAN_REUSE), (Some(&cache.list[0]), false));
+    }
+
+    #[test]
+    fn scan_and_join_distinguish_ssids_that_decode_to_the_same_text() {
+        let now = Instant::now();
+        let mut cache = dual_band(now);
+        cache.list.truncate(2);
+        let mut name = [b'N'; 32];
+        for (ap, first) in cache.list.iter_mut().zip([0xff, 0xfe]) {
+            // The names differ by one octet. Neither is UTF-8 and the second AP is weaker.
+            name[0] = first;
+            let mut beacon = vec![0, 32];
+            beacon.extend_from_slice(&name);
+            beacon.extend_from_slice(&ap.ies);
+            let (ies, parsed) = select_bss_ies(&[], &beacon).unwrap();
+            ap.ssid = parsed.to_owned();
+            ap.ies = ies.to_vec();
+        }
+        let mut req = jreq(&name, KEY_PMK, &[7; 32], true);
+        assert_eq!(cache.association(&req, now).0, Some(&cache.list[1]));
+        req.bssid = cache.list[0].bssid;
+        assert_eq!(cache.association(&req, now), (None, false));
+        req.bssid = cache.list[1].bssid;
+        assert_eq!(cache.association(&req, now), (Some(&cache.list[1]), true));
+        let page = encode_scan_page(1, &cache.list, 1, Duration::ZERO);
+        let entry = &page[16..];
+        assert_eq!(entry[6], 32);
+        assert_eq!(entry[7..39], name);
+        assert_eq!(&entry[CTL_SCAN_ENTRY_FIXED + 2..CTL_SCAN_ENTRY_FIXED + 34], &name);
+        assert_eq!(req.to_ow_join().unwrap().ssid(), &name);
     }
 
     #[test]
@@ -6030,7 +6129,7 @@ mod tests {
     fn scan_pages_fit_one_packet_and_continue_where_they_stopped() {
         let list: Vec<ScannedBss> = (0..64u8)
             .map(|i| ScannedBss {
-                ssid: format!("net{i}"),
+                ssid: format!("net{i}").into_bytes(),
                 bssid: [i; 6],
                 rssi_dbm: -40 - i32::from(i),
                 freq_mhz: 2412,
@@ -6095,10 +6194,11 @@ mod tests {
         let no_ssid_ies = vec![1, 2, 0x82, 0x84];
         let nul_ssid_ies = vec![0, 4, 0, 0, 0, 0, 1, 2, 0x82, 0x84];
         let probe_ies = vec![0, 5, b'P', b'r', b'o', b'b', b'e'];
-        assert_eq!(select_bss_ies(&[], &beacon_ies), Some((beacon_ies.as_slice(), "Home".into())));
-        assert_eq!(select_bss_ies(&no_ssid_ies, &beacon_ies), Some((beacon_ies.as_slice(), "Home".into())));
-        assert_eq!(select_bss_ies(&nul_ssid_ies, &beacon_ies), Some((beacon_ies.as_slice(), "Home".into())));
-        assert_eq!(select_bss_ies(&probe_ies, &beacon_ies), Some((probe_ies.as_slice(), "Probe".into())));
+        let home = Some((beacon_ies.as_slice(), b"Home".as_slice()));
+        assert_eq!(select_bss_ies(&[], &beacon_ies), home);
+        assert_eq!(select_bss_ies(&no_ssid_ies, &beacon_ies), home);
+        assert_eq!(select_bss_ies(&nul_ssid_ies, &beacon_ies), home);
+        assert_eq!(select_bss_ies(&probe_ies, &beacon_ies), Some((probe_ies.as_slice(), b"Probe".as_slice())));
         assert_eq!(select_bss_ies(&no_ssid_ies, &[]), None);
     }
 
@@ -6175,7 +6275,7 @@ mod tests {
             Ok(())
         }
         fn configure(&mut self, ssid: &[u8], bssid: Option<[u8; 6]>, _wait: &LeaseWait) -> Option<InterfaceLink> {
-            self.note(format!("configure {}", String::from_utf8_lossy(ssid)));
+            self.note(format!("configure len={}", ssid.len()));
             if let Some(ready) = self.address_ready.take() {
                 ready.recv_timeout(Duration::from_secs(5)).expect("test did not release DHCP");
             }
@@ -6188,7 +6288,7 @@ mod tests {
                 mac: Some([2; 6]),
                 mtu: 1500,
                 dns: vec![Ipv4Addr::new(192, 168, 7, 1)],
-                ssid: Some(String::from_utf8_lossy(ssid).into_owned()),
+                ssid: Some(ssid.to_vec()),
                 bssid: bssid.or(Some([7; 6])),
                 freq_mhz: Some(5180),
                 rssi_dbm: Some(-40),
@@ -6550,20 +6650,21 @@ mod tests {
             signal_sent: None,
         };
         let p = Pending {
-            ssid: b"Home".to_vec(),
+            ssid: b"Home\xff".to_vec(),
             bssid: [0; 6],
             deadline: Instant::now(),
             reselect_at: None,
             modern: true,
             keyed: true,
         };
-        worker.store_scan(vec![ScannedBss { ssid: "Home".into(), bssid: [7; 6], ..ScannedBss::default() }], true);
+        worker.store_scan(vec![ScannedBss { ssid: p.ssid.clone(), bssid: [7; 6], ..ScannedBss::default() }], true);
         worker.joined(&p, [0; 6], 0);
         assert!(ctl.live_snapshot().ipv4.is_none());
         let link = worker.radio.configure(&p.ssid, None, &ctl.lease_wait).unwrap();
         worker.update_address(Some(&link));
         let live = ctl.live_snapshot();
         assert_eq!((live.link, live.keyed, live.bssid, live.freq_mhz), (LINK_UP, true, [7; 6], 5180));
+        assert_eq!(LiveWifi::decode(&live.encode()).unwrap().ssid, p.ssid);
         assert_eq!(live.ipv4, Some((link.ip, 24)));
         assert_eq!(ctl.scan.lock().unwrap().current.as_ref().unwrap().bssid, [7; 6]);
         worker.update_address(None);
@@ -6579,7 +6680,81 @@ mod tests {
         assert_eq!(before.assoc_result, ASSOC_RUNNING);
         worker.update_address(Some(&link));
         assert_eq!(ctl.live_snapshot(), before);
-        assert_eq!(*log.lock().unwrap(), ["configure Home"]);
+        assert_eq!(*log.lock().unwrap(), ["configure len=5"]);
+    }
+
+    #[test]
+    fn deauth_query_is_read_only_and_scoped_to_the_previous_link() {
+        let ctl = Ctl::new(LiveWifi { powered: true, link: LINK_UP, bssid: [2; 6], ..Default::default() });
+        let get = || ctl.request(-1, CTL_OP_LAST_DEAUTH, &[]).unwrap();
+        assert_eq!(get(), (0, vec![0; 10]));
+        assert_eq!(ctl.live_snapshot().link, LINK_UP);
+        for reset in [CTL_OP_JOIN, CTL_OP_SET_POWER] {
+            ctl.with_live(|l| {
+                l.link = LINK_UP;
+                l.bssid = [2; 6];
+            });
+            assert!(ctl.clear_link(None, true, 4));
+            ctl.request(-1, CTL_OP_SCAN_CLEAR, &[]);
+            assert_eq!(get(), (0, vec![4, 0, 0, 0, 2, 2, 2, 2, 2, 2]));
+            assert_eq!(ctl.live_snapshot().bssid, [0; 6]);
+            let request =
+                if reset == CTL_OP_JOIN { jreq(b"Cafe", KEY_NONE, &[], true).encode().to_vec() } else { vec![0] };
+            assert_eq!(ctl.request(-1, reset, &request).unwrap().0, 0);
+            assert_eq!(get(), (0, vec![0; 10]));
+        }
+    }
+
+    #[test]
+    fn directed_scan_survives_wildcard_and_cache_clear_before_completion() {
+        let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = Worker {
+            ctl: ctl.clone(),
+            radio: Box::new(FakeRadio {
+                log: log.clone(),
+                sink: SupSink::new(),
+                scan: dual_band(Instant::now()).list,
+                selection: 0,
+                address_ready: None,
+            }),
+            pending: None,
+            reuse_done_at: None,
+            next_sample: None,
+            signal_sent: None,
+        };
+        let request = |bytes: &[u8]| assert_eq!(ctl.request(-1, CTL_OP_SCAN, bytes).unwrap().0, 0);
+        let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+        request(&[0]);
+        assert!(matches!(next(), Cmd::Scan)); // general scan in flight
+        request(b"\x04Home");
+        request(b"\x04Home");
+        request(&[0]);
+        worker.finish_scan(None, Ok(vec![]));
+        assert_eq!(ctl.scan.lock().unwrap().generation, 0);
+        worker.handle(next());
+        assert!(ctl.queue.lock().unwrap().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["scan 4"]);
+
+        for directed in [true, false] {
+            request(&[0]);
+            worker.handle(next());
+            assert!(worker.reuse_done_at.is_some());
+            if directed {
+                request(b"\x04Home");
+            } else {
+                ctl.request(-1, CTL_OP_SCAN_CLEAR, &[]);
+            }
+            let generation = ctl.scan.lock().unwrap().generation;
+            worker.reuse_done_at = Some(Instant::now());
+            worker.timers();
+            assert_eq!(ctl.scan.lock().unwrap().generation, generation);
+            worker.handle(next());
+            let cache = ctl.scan.lock().unwrap();
+            assert_eq!(cache.generation, generation + 1);
+            assert!(!cache.busy && cache.directed.is_none() && !cache.list.is_empty());
+        }
+        assert_eq!(*log.lock().unwrap(), ["scan 4", "scan 4", "scan 0"]);
     }
 
     #[test]
@@ -6835,7 +7010,7 @@ mod tests {
             let live = ctl.live_snapshot();
             assert!(live.link == LINK_IDLE && live.assoc_result == 0 && live.ssid.is_empty());
         }
-        assert_eq!(*log.lock().unwrap(), ["configure Home", "lost", "configure Home", "lost"]);
+        assert_eq!(*log.lock().unwrap(), ["configure len=4", "lost", "configure len=4", "lost"]);
     }
 
     #[test]

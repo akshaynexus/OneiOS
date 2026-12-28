@@ -475,6 +475,10 @@ of leaving a stale tunnel route at the same prefix.
 A socket scoped by `IP_BOUND_IF` or `IPV6_BOUND_IF` installs its private
 table before sending, even when no guest route or policy is published.
 IPv4-mapped IPv6 destinations use the IPv4 tunnel table.
+The connected socket also takes `recvmsg_x` and `sendmsg_x`: NetworkExtension reads a
+tunnel only with `recvmsg_x`, and packets it cannot read keep the socket readable, so
+`identityservicesd` spins on its read event.
+
 An explicit NECP `utun` scope follows the tunnel's configured address families.
 NECP `COPY_INTERFACE` returns the live tunnel's name, index, MTU, delegate,
 multicast capability and scoped default routes. Unbound remote endpoint
@@ -1226,6 +1230,48 @@ empty in both `PROC_PIDUNIQIDENTIFIERINFO` and `PROC_PIDT_BSDINFOWITHUNIQID`.
 The loader now reads `LC_UUID` from the selected Mach-O slice. A fork inherits
 that value. An exec publishes the new path and UUID together before notifying
 observers, with zero for an image that lacks a valid UUID command.
+
+## Settings and Bluetooth power changes on 24C69
+
+On the Galaxy S24 Ultra in [#646](https://github.com/akshaynexus/OneiOS/issues/646),
+RunningBoard recorded four 105-second `Preferences` process-exit watchdogs. One
+main thread was waiting for a synchronous CoreBluetooth reply while
+`BTSDevicesController` created the shared pairing agent. The other three were
+waiting in `CBXpcConnection _sendBarrier` as Settings entered the background.
+The same session recorded 17 `bluetoothd` null calls with LR `0x100318218`
+after HCI initialization. These stacks identify a Bluetooth dependency in the
+captured hangs. They do not establish the cause of every blank Settings screen.
+
+The [24C69 H4 guard](hardware.md#native-bluetooth-h4-callback-on-24c69) handles
+the optional callback during power-off. The loader checks the selected Mach-O
+slice for an empty H4 slot at `+0x60`, a populated close slot at `+0x20` and
+the exact dispatcher before changing its private mapping. The following
+transport close still runs. Settings, CoreBluetooth and the watchdog keep their
+normal behavior.
+
+Each Skywalk control owns one channel reservation. A late open cannot publish
+over a replacement control. On host disconnect, iKernel clears `CSM_ACTIVE`
+before waking the UART reader. The mapping survives until channel close so the
+reader can drain the last events. The host observes client hangup while waiting
+for HAL initialization or the opening HCI Reset. A pending Reset gets the
+existing 250 ms close window to complete without a duplicate command. If the
+HAL refuses to queue a command, the host ends that session so the guest can
+reconnect.
+
+Run the host checks from the repository root. The H4 guard notes describe how
+to include a local 24C69 executable in the loader test.
+
+```sh
+(cd runtime/ikernel && cargo test --locked --bin ikernel -- bt:: h4_callback)
+(cd runtime && cargo test --locked -p xnuhost --lib ikernel_host::bt_link::)
+```
+
+Host-tested only, phone not booted. Stage both `bin/ikernel` and `bin/xnuhost`.
+Check for `bt: guarded absent H4 callback (24C69)`, `bt: sk init ok` and
+`bt: guest client connected; controller ready`. Toggle Bluetooth in Control
+Center, confirm discovery, open and background Settings repeatedly and return
+to One UI. Check for a clean `HAL closed` at disconnect, no recurring null
+calls or restart loop and no further `Preferences` watchdogs.
 
 ## Skywalk nexus controller syscalls and user-pipe channels
 

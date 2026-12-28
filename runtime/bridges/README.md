@@ -1,10 +1,29 @@
 # runtime/bridges: the host side of OneiOS's hardware
 
+If the AIDL supplicant is missing during a join session, the bridge also asks
+hwservicemanager for the vendor HIDL station. The bridge tries the 1.4 callbacks first and falls
+back to 1.0. It uses the newest available network setters and rejects SAE
+and OWE if only the 1.0 key management API is available. It removes only
+the network and interface it created. Inspection can query a HIDL station
+without adding an interface or disconnecting a network.
+The [Galaxy S23 FE report](https://github.com/akshaynexus/OneiOS/issues/641)
+shows successful scans and four missing AIDL service lookups. Host tests cover
+the HIDL parcels and security selection. A device test must still confirm
+`vendor HIDL station ready`, `completed: joined`, DHCP and return to Android.
+
 Native [Wi-Fi scan handling](../ikernel/PORTING.md#wi-fi-scan-generations)
 keeps event delivery in xnuhost and pins results per guest reader. The supplicant
 callback holds its own session's sink. Its weak control reference and the quiet
 flag on teardown keep it separate from a new takeover
 ([iDroid callback lifecycle](https://github.com/tiann/iDroid/commit/686d425c)).
+Native `wifi.sock` operation 20 returns a little-endian 32-bit reason and the six-byte
+peer address for the last involuntary link loss. Apple80211 GET 29 reads this
+record without changing scan or association state.
+When a directed probe arrives during a wildcard scan, the worker retains the
+latest requested network until it has probed it. It releases the command queue
+lock during radio I/O and discards requests from before power-off.
+The guest accepts inline and list forms of Apple80211 scan request 10.
+The existing control packet carries one target alongside the wildcard probe.
 
 The crate `onebridges` (Rust, in the runtime's workspace `runtime/Cargo.toml`; `runtime/RUST.md`). What each device
 is, on the phone and for iOS: `docs/hardware.md`. The kernel side (C, built into the hosted kernel): `drivers/`. The
@@ -50,14 +69,16 @@ stages them), `oneios-audio` (dynamic: the NDK's libaaudio), `fake-hal` (the sta
 | `battery/` | the phone's battery for iOS: Android's `power_supply` nodes read every 3 s, normalized, changes sent to the guest; `batteryctl` (the phone test); its own `README.md` |
 | `thermal/` | temperatures and thermal steps, `thermalctl`; its own `README.md` |
 | `camera/` | the camera (fable-camera), crate `onecamera`: the helper process `oneios-camera`, the frame ring, xnuhost's end and `camctl`; its own `README.md` |
-| `encoder/` | the video encoder, crate `oneencoder`: `oneios-encoder`, `encctl`; its own `README.md` |
+| [`encoder/`](encoder/README.md) | Video encoding and decoding through MediaCodec, with `oneios-encoder` and `encctl` in crate `oneencoder` |
 | `tools/bridgectl.rs` | tries each bridge on the phone without xnuhost (root) |
 | `tools/wifictl.rs` | the Wi-Fi bridge on the phone without xnuhost (root): `status`, `scan`, `join`, `restore`, `p2p` (every radio's peer-to-peer paths and Google's Wonder radio: `wifi/p2p.rs`), `wonder` (a session on Wonder's raw 802.11 path beside wlan0, AWDL's frames counted: `wifi/wonder.rs`) |
 | `tools/sensorctl.rs` | the sensor hub on the phone without xnuhost (root): `qrtr [--sensors]` (read only: QRTR's services, service 400, each sensor's SUIDs), `stream` (`sensors/README.md`) |
 | `tests/` | the binder tests (`harness = false`), each on a binderfs mounted in a user namespace (`hal/binderfs.rs`; the PC kernel's `CONFIG_ANDROID_BINDERFS`; no root; skipped with a printed reason without it): `test_hidl_binder.rs` (the Bluetooth HAL client against a fake hwservicemanager and IBluetoothHci, and in the A56's layout against a fake servicemanager and AIDL IBluetoothHci on a second device of the same binderfs, `ONEIOS_BINDER`), `hal_binder.rs` (battery, thermal and haptics' treble backends against `fake-hal`), `test_aidl_binder.rs` (the supplicant client against a fake service manager and supplicant). A kernel whose `CONFIG_ANDROID_BINDER_DEVICES` is empty (Ubuntu's; the Mac's container kernel) mounts a binderfs with only `binder-control`: the tests ask it for the device by name (`BINDER_CTL_ADD`). The fake HAL retries `BINDER_SET_CONTEXT_MGR` while the last scenario's killed HAL still holds it (`EBUSY`, up to 2 s). On a Mac: `runtime/host-tests.sh`, in Apple's `container` with a kernel built with binderfs ([building.md](../../docs/building.md) section 4). The other tests sit beside their modules (`#[cfg(test)]`): the Wi-Fi bridge's frames, the nl80211 channel list reader, the DHCP reader (the REQUEST forms of RFC 2131 4.3.2, iOS's and another station's, and their log lines), station, parcels, join plan and callbacks, the Wonder session (`wifi/test_wonder.rs`) |
 
 Native iKernel uses [guest scan timestamps and elapsed scan ages](../../docs/port-handoff/wifi-autojoin.md)
-for known-network discovery. The [native supplicant](../../docs/port-handoff/boot41-bssid.md)
+for known-network discovery. It matches the [original SSID bytes](../../docs/hardware.md#native-wi-fi-join-results)
+against scan entries, preserving names outside UTF-8 through association and address updates.
+The [native supplicant](../../docs/port-handoff/boot41-bssid.md)
 can select a specific AP or prefer strong 5 GHz on a compatible automatic join. It clears
 the transient selection before DHCP. The completed supplicant callback supplies
 the AP and frequency for immediate link notification. DHCP publishes the
@@ -85,6 +106,23 @@ server list while offline. The [AirPlay checks](../../docs/airdrop.md) cover Bon
 On iKernel, the event stream feeding mDNSResponder stays nonblocking so a drained
 Wi-Fi event cannot hold its resolver lock. The [guest browse command](../../docs/port-handoff/airplay-browse.md)
 checks both multicast groups and the live guest DNS-SD socket.
+
+## Native Bluetooth rings
+
+On 24C69, the [H4 callback guard](../../docs/hardware.md#native-bluetooth-h4-callback-on-24c69)
+keeps the guest from calling a missing transport function after startup.
+It leaves the real HAL and Skywalk rings enabled.
+
+Each Bluetooth control reserves a channel by UUID. A late open from an older
+control cannot replace it. On disconnect the guest clears the active flag
+before waking the reader and keeps the mapping until the channel closes.
+The host watches for client hangup while opening the HAL and waiting for
+Reset. A pending Reset shares the bounded shutdown wait. The next client
+gets a fresh session even if the previous command failed to queue.
+
+The iKernel HCI and user-pipe transmit paths advance their Skywalk cursors
+through every successful packet on a partial error. A retry begins at the
+failed slot, preserving packet order across the existing Bluetooth link.
 
 ## Native cellular
 
@@ -279,6 +317,12 @@ exclusive, mmap 1, burst B, ...; MMAP exclusive: the DSP reads the buffer`, or t
 given`, `MMAP shared ...`). Beside One UI system_server runs, so an MMAP shared answer is kept there (in a session
 it is not): `ONEIOS_AUDIO_SYSTEM_SERVER=0 bridgectl audio ...` behaves as a session does. Its reports end
 `latency about N ms; end-to-end N ms (...)`; on MMAP exclusive about 10-20 ms is expected [I], was 128-137.
+On the [REDMAGIC 11 Pro+](../../docs/redmagic.md), the named profile sets
+`ONEIOS_AUDIO_MMAP=off` to open the mixer directly after repeated exclusive
+playback stalls in [#642](https://github.com/akshaynexus/OneiOS/issues/642).
+An explicit `ONEIOS_AUDIO_MMAP=exclusive` restores the previous selection.
+This setting only affects playback.
+
 `audio-loop` plays N clicks (20 ms of 1 kHz at -30 dBFS, 0.5 s apart) while the microphone records, and prints
 when each was heard after it was handed to the helper (`audio-loop: click K: heard N ms after ...`), the noise and
 the threshold (`noise -52 dBFS`: 18 dB above it, at least -56 dBFS), and `audio-loop: round trip (the speaker + the

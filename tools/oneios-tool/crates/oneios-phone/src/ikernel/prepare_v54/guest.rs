@@ -70,7 +70,27 @@ pub(super) struct Payload {
     synthesized_sums: bool,
 }
 
-fn configure_bootstrap_jobs(cache: &Path, enabled: bool) -> Result<()> {
+fn uicache_enabled(root: &Path, jailbreak: bool) -> Result<bool> {
+    let tool = root.join(format!("private{UICACHE}"));
+    Ok(jailbreak
+        && optional(&tool)?
+            .is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0 && tool.canonicalize().is_ok_and(|p| p == tool)))
+}
+
+// Setup can change the launchd job without changing the runtime manifest.
+fn stamp_jailbreak(stamp: &mut String, root: &Path, config: &str) -> Result<bool> {
+    let marker = root.join("private/var/jb/.oneios_jb_enabled");
+    let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
+    if jailbreak {
+        stamp.push_str(":pwdb");
+    }
+    if uicache_enabled(root, jailbreak)? {
+        stamp.push_str(":uicache");
+    }
+    Ok(jailbreak)
+}
+
+fn configure_bootstrap_jobs(cache: &Path, enabled: bool, uicache_enabled: bool) -> Result<()> {
     use oneios_fwprep::plistx::{b, dict, marshal_binary, s, strs, unmarshal};
     let mut doc = unmarshal(&fs::read(cache)?).map_err(|e| anyhow::anyhow!("reading launchd.plist: {e}"))?;
     let jobs = doc
@@ -97,7 +117,7 @@ fn configure_bootstrap_jobs(cache: &Path, enabled: bool) -> Result<()> {
         let owned = jobs
             .get(path)
             .is_some_and(|v| v.as_dictionary().and_then(|d| d.get("Label")).and_then(|v| v.as_string()) == Some(label));
-        if enabled {
+        if enabled && (path != UICACHE_JOB || uicache_enabled) {
             ensure!(!jobs.contains_key(path) || owned, "conflicting {label} launchd job");
             jobs.insert(path.into(), job);
         } else if owned {
@@ -300,11 +320,7 @@ impl Payload {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
-        let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
-        let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
-        if jailbreak {
-            stamp.push_str(":pwdb");
-        }
+        let jailbreak = stamp_jailbreak(&mut stamp, &stage.join("ikernel-root"), config)?;
         Ok(Self { files, stamp, camera_zoom, cellular_host, native_cellular, jailbreak, nativemetal, synthesized_sums })
     }
 
@@ -434,6 +450,8 @@ impl Payload {
                 || rel == pack::IKERNEL_PASSCODE
                 || rel == pack::IKERNEL_FACE_ID
                 || rel == pack::IKERNEL_FACE_UNLOCK
+                || rel == pack::IKERNEL_INSTALLER
+                || rel == pack::IKERNEL_STATUS_BAR
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
@@ -528,12 +546,7 @@ impl Payload {
             }
         }
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let uicache = root.join(format!("private{UICACHE}"));
-        let uicache_enabled = self.jailbreak
-            && optional(&uicache)?.is_some_and(|m| {
-                m.is_file() && m.mode() & 0o111 != 0 && uicache.canonicalize().is_ok_and(|p| p == uicache)
-            });
-        configure_bootstrap_jobs(&tmp.join(LAUNCHD), uicache_enabled)?;
+        configure_bootstrap_jobs(&tmp.join(LAUNCHD), self.jailbreak, uicache_enabled(root, self.jailbreak)?)?;
         let grid = tmp.join(pack::IKERNEL_ISLAND);
         let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
             Some(android_model()?)
@@ -913,6 +926,29 @@ fn remove_files(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn installing_after_a_stock_boot_refreshes_the_registration_job_and_off_removes_it() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.join("ikernel-root");
+        fs::create_dir(&root).unwrap();
+        let state = |config| {
+            let mut stamp = "runtime".to_owned();
+            let on = stamp_jailbreak(&mut stamp, &root, config).unwrap();
+            (on, stamp)
+        };
+        assert_eq!(state(""), (false, "runtime".into()));
+        member(&root, "private/var/jb/.oneios_jb_enabled", b"1");
+        assert_eq!(state(""), (true, "runtime:pwdb".into()));
+        let rel = "private/var/jb/usr/bin/uicache";
+        member(&root, rel, b"tool");
+        fs::set_permissions(root.join(rel), Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(state(""), (true, "runtime:pwdb:uicache".into()));
+        assert_eq!(state("ikernel-jailbreak=0"), (false, "runtime".into()));
+        fs::remove_file(root.join(rel)).unwrap();
+        symlink("/bin/sh", root.join(rel)).unwrap();
+        assert_eq!(state("ikernel-jailbreak=1"), (true, "runtime:pwdb".into()));
+    }
+
+    #[test]
     fn native_cellular_stamp_refreshes_existing_root_on_both_toggles() {
         let (stage, _guard) = super::super::tests::fixture();
         let root = stage.join("root");
@@ -945,13 +981,13 @@ mod tests {
         let (stage, _guard) = super::super::tests::fixture();
         let cache = stage.join("launchd.plist");
         fs::write(&cache, marshal_binary(&dict([("LaunchDaemons", dict([]))])).unwrap()).unwrap();
-        configure_bootstrap_jobs(&cache, true).unwrap();
+        configure_bootstrap_jobs(&cache, true, true).unwrap();
         let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
         let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
         assert!(jobs.contains_key(UICACHE_JOB));
         let job = jobs[PWDB_JOB].as_dictionary().unwrap();
         assert_eq!(job["UserName"].as_string(), Some("root"));
-        configure_bootstrap_jobs(&cache, false).unwrap();
+        configure_bootstrap_jobs(&cache, false, false).unwrap();
         let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
         let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
         assert!(!jobs.contains_key(UICACHE_JOB) && !jobs.contains_key(PWDB_JOB));
@@ -1101,6 +1137,8 @@ mod tests {
     #[test]
     fn restored_root_with_current_stamp_still_needs_the_matching_boot_guard() {
         check_restored_helper(pack::IKERNEL_BOOT_GUARD, "SM-S731B");
+        check_restored_helper(pack::IKERNEL_STATUS_BAR, "SM-A550");
+        check_restored_helper(pack::IKERNEL_INSTALLER, "SM-S928B");
     }
 
     #[test]

@@ -232,6 +232,11 @@ posted` and leaves the boot screen visible under its empty layer, until `session
 matches is unchanged. A helper started again in a session that is already ready posts at once. The fork's rule
 (`display_up`), its 30 s rule for a renderer that never drew and the dead-man timer need no change.
 
+**Native iOS Wi-Fi picker.** Just before the session namespace hides One UI data, the switch invokes
+`xnuhost --prepare-wifi-picker`. It writes only available Android network names, protection and hidden
+flags to `control/wifi-choices.json` (0600). This optional step can fail without blocking launch.
+The return deletes the file on both normal and failsafe paths. See [the request format](../docs/booter.md).
+
 **The boot screen's files (`control/bootui/`, the fork's `oneios_switch.sh`; a bar since 2026-11-22).** Root's,
 written only by the switch, its feeder (`--bootui`) and the return; the guest cannot write there. `title`,
 `system_name`, `status` (one line: the step running now, a panic, or why xnuhost ended), `hint` (the way back),
@@ -495,8 +500,9 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
    /data/local/tmp/oneios/session/wifi.state`: it puts wlan0's GRO and `disable_ipv6` back and removes the file.
    Without it nothing breaks (`docs/hardware.md` section 3, "Return": IPv6 off is how One UI's framework itself
    leaves wlan0 between networks, GRO off only costs receive speed); a clean stop of xnuhost does it itself.
-3. Checks that nothing of the session is left and One UI's vold, keystore2, surfaceflinger and SELinux mode
-   are as they were at the switch, on the same boot. Then starts One UI's zygote in place.
+3. Checks that nothing of the session is left and One UI's vold, keystore2, servicemanager and SELinux mode
+   are as they were at the switch, on the same boot. Restarts the display and other services before starting
+   One UI's zygote in place.
    - **shmem THP restore (2026-12-24, host-tested only, not phone-booted):** `shmem_restore` writes the saved
      bare mode to `/sys/kernel/mm/transparent_hugepage/shmem_enabled` with the shell builtin `echo` (one
      `write()` syscall rather than Toybox `printf`'s two writes that triggered `EINVAL` on the trailing
@@ -508,6 +514,14 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
      `hwcomposer-3-0`, `composer-hal-3-0`, `composer-3-0`), `control/base/props` and live `getprop` matching
      `running|stopped|restarting`, and a `/vendor/etc/init/*.rc` fallback for `android.hardware.graphics.composer`
      (#486, #514, #507, #505), using `ctl.start` when stopped and `ctl.restart` when running.
+   - **HIDL composer registration (2026-12-27, host-tested, not booted).** After init reports a successful
+     start or restart, Gate B gives [`lshal wait`](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/cmds/lshal/WaitCommand.cpp)
+     10 seconds to retrieve `android.hardware.graphics.composer@2.1::IComposer/default`, the base interface
+     [Android 17 SurfaceFlinger requests](https://android.googlesource.com/platform/frameworks/native/+/android-17.0.0_r1/services/surfaceflinger/DisplayHardware/HidlComposerHal.cpp).
+     If that fails, one five-second `lshal list -i -S --types=b --neat` fallback accepts only an exact HIDL 2.x
+     default composer with status `alive`. The init service must still be running. AIDL composer checks stay
+     unchanged. Both paths require a new SurfaceFlinger process and a registered `SurfaceFlinger` service.
+     See the [Galaxy S23 return reports](../docs/s23.md#return-to-one-ui-on-android-17).
    - **`audioserver` restart and Gate C deferral (2026-12-24, host-tested only, not phone-booted):** Gate B
      records the old `audioserver` PID, uses `ctl.restart audioserver` when running (or `ctl.start` when
      stopped) so vendor HAL `onrestart` hooks run, and verifies `init.svc.audioserver=running` with a fresh PID
@@ -653,8 +667,15 @@ For an unlisted ARM64 phone with a complete identity, OneOS can request
 The app launcher sets `ONEIOS_ENGINE=ikernel`, `ONEIOS_SESSION_MODE=takeover`
 and `ONEIOS_REQUIRE_METAL=1` for this request. Saved engine preferences stay intact.
 The staged switch asks xnuhost for `--host-info` before selecting the engine.
-It requires the prefix `host-info: device=automatic takeover=untested engine=ikernel metal=required `
-and prints `Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
+It accepts `host-info: device=automatic takeover=untested engine=ikernel metal=required `
+or the same prefix with `device=galaxy-s22` or `device=redmagic-11-pro-plus`.
+The named rows use `exact_models` and `requires_metal=true` in `devices.json`.
+OneOS checks the device, SoC, board platform and any required SoC manufacturer,
+then sends the same status and switch arguments as for an automatic profile.
+Their empty `models` lists leave older apps on automatic detection. Updated
+apps limit native image choices to `24C69` and `24B156` and recheck saved
+choices before resuming a download. The switch prints
+`Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
 OneOS requires that exact line as well as successful preflight. The detached switch checks again,
 records `control/base/require-metal` and passes the requirement to the inner xnuhost.
 

@@ -10,9 +10,11 @@
 //! - `clipboard`: foreground UIKit helper (`arm64`, iOS 15.0) -> `guest/usr/local/share/idroid/clip/Payload/Clip.app/`
 //! - `dns`: UDP/configd bridge (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-dns`.
 //!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
+//! - `status-bar` builds the 2x notch helper at `guest/usr/libexec/idroid-status-bar.dylib`
 //! - `boot-guard`: SpringBoard startup guard (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
 //! - `passcode`: opt-in software passcode (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-passcode.dylib`
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
+//! - `oneinstaller`: legacy standalone installer, built only when explicitly selected.
 //! - `installer`: app installer daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-installd`
 //! - `tests`: `tests/guest/*.{c,m}`, `aiocheck`, `backportcheck`, `ipccheck` and `clockcheck` -> `guest/usr/local/bin/<name>`,
 //!   `tests/abi/*.c` -> `guest/usr/local/bin/abi-<name>`
@@ -31,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 13] = [
+const DEFAULT_PARTS: [GuestPart; 14] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -40,6 +42,7 @@ const DEFAULT_PARTS: [GuestPart; 13] = [
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
     GuestPart::BootGuard,
+    GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Installer,
@@ -47,7 +50,7 @@ const DEFAULT_PARTS: [GuestPart; 13] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 19] = [
+const ALL_PARTS: [GuestPart; 20] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -58,6 +61,7 @@ const ALL_PARTS: [GuestPart; 19] = [
     GuestPart::BootGuard,
     GuestPart::Passcode,
     GuestPart::FaceId,
+    GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Oneinstaller,
@@ -3396,6 +3400,34 @@ enum {{ kDnsHeader{udp}"#
     Ok(out)
 }
 
+fn prepare_installer(cache: &Path, src: &Path) -> Result<PathBuf> {
+    let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let (engine, _) = raw.split_once("int main(int argc, char **argv) {").ok_or("installer entry point changed")?;
+    let tracked = "BOOL tracked = trackedInstall(entry);";
+    let receipt = "return [text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];";
+    if engine.matches(tracked).count() != 1 || engine.matches(receipt).count() != 1 {
+        return Err("installer job tracking or receipt format changed".into());
+    }
+    let inbox = "/private/var/mobile/Media/iDroidInbox";
+    let skip = r#"if ([n hasPrefix:@"."] || [n hasSuffix:@".part"]) continue;"#;
+    if !engine.contains(inbox) || engine.matches(skip).count() != 1 {
+        return Err("installer inbox format changed".into());
+    }
+    let mut code = engine
+        .replace(inbox, "/private/var/mobile/Library/OneiOSInbox")
+        .replace(skip, "if (![[NSUUID alloc] initWithUUIDString:n]) continue;")
+        .replace(tracked, "BOOL tracked = [[NSUUID alloc] initWithUUIDString:entry.lastPathComponent] != nil || trackedInstall(entry);")
+        .replace(receipt, r#"if (![text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil]) return NO;
+  if (lchown(file.fileSystemRepresentation, 501, 501)) return NO;
+  notify_post("org.oneios.installer.receipt");
+  return YES;"#);
+    code.push_str(include_str!("../../../../../userland/OneiOSApp/installer-main.inc"));
+    let dest = cache.join("guest/installer/oneios-installd.m");
+    fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+    fs::write(&dest, code).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
 fn prepare_dns_bridge(cache: &Path, src: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let patched = patch_dns_bridge(&raw)?;
@@ -3718,6 +3750,34 @@ pub(crate) fn plan_units(
                     sign_id: "org.oneios.VPNAuth".into(),
                 });
             }
+            GuestPart::StatusBar => {
+                let path = oneios_package::pack::IKERNEL_STATUS_BAR;
+                units.push(GuestUnit {
+                    cache_key: "status-bar".into(),
+                    label: "Split status bar".into(),
+                    sources: vec![require_file(&idroid_src.join("guest/panel/StatusBar.m"))?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: Path::new("guest").join(path),
+                    expected_arch: "arm64e",
+                    min_ios: "16.0".into(),
+                    target: "arm64e-apple-ios16.0".into(),
+                    flags: [
+                        "-Os",
+                        "-Wall",
+                        "-dynamiclib",
+                        "-install_name",
+                        &format!("/{path}"),
+                        "-framework",
+                        "Foundation",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.StatusBar".into(),
+                });
+            }
             GuestPart::BootGuard => {
                 let source = repo_root.join("userland/boot-guard/oneios_boot_guard.c");
                 let path = oneios_package::pack::IKERNEL_BOOT_GUARD;
@@ -3911,8 +3971,16 @@ pub(crate) fn plan_units(
                 units.push(GuestUnit {
                     cache_key: "oneios-app".into(),
                     label: "OneiOS.app".into(),
-                    sources: vec![src],
-                    extra_inputs: vec![plist.clone()],
+                    sources: vec![
+                        src,
+                        require_file(&dir.join("OneiOSAppsTab.m"))?,
+                        require_file(&dir.join("OneiOSImport.m"))?,
+                    ],
+                    extra_inputs: vec![
+                        plist.clone(),
+                        require_file(&dir.join("OneiOSAppsTab.h"))?,
+                        require_file(&dir.join("OneiOSImport.h"))?,
+                    ],
                     entitlements: Some(ent),
                     plist_copy: Some((plist, PathBuf::from("guest/Applications/OneiOS.app/Info.plist"))),
                     dest_rel: PathBuf::from("guest/Applications/OneiOS.app/OneiOS"),
@@ -3935,6 +4003,11 @@ pub(crate) fn plan_units(
                         "CoreGraphics",
                         "-framework",
                         "QuartzCore",
+                        "-framework",
+                        "NetworkExtension",
+                        "-framework",
+                        "UniformTypeIdentifiers",
+                        "-lz",
                     ]
                     .into_iter()
                     .map(str::to_owned)
@@ -3955,7 +4028,7 @@ pub(crate) fn plan_units(
                 units.push(GuestUnit {
                     cache_key: "installer".into(),
                     label: "idroid-installd".into(),
-                    sources: vec![src],
+                    sources: vec![prepare_installer(cache, &src)?],
                     extra_inputs: headers,
                     entitlements: Some(ent),
                     plist_copy: None,
@@ -3963,10 +4036,19 @@ pub(crate) fn plan_units(
                     expected_arch: "arm64e",
                     min_ios: ios_min.to_owned(),
                     target: target27.clone(),
-                    flags: ["-O1", "-g", "-Wall", "-fobjc-arc", "-framework", "Foundation"]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
+                    flags: [
+                        "-O1",
+                        "-g0", // The shipped daemon has no dSYM. Linux cross-builds need no dsymutil.
+                        "-Wall",
+                        "-fobjc-arc",
+                        "-framework",
+                        "Foundation",
+                        "-I",
+                        &idroid_src.join("guest/installer").to_string_lossy(),
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
                     sign_id: "idroid-installd".into(),
                 });
             }
@@ -4696,9 +4778,88 @@ fn android_netbench(ctx: &Ctx, unit: &GuestUnit) -> Result<PathBuf> {
     Ok(dest)
 }
 
+fn build_installer(ctx: &Ctx) -> Result<PathBuf> {
+    let xtool = Command::new("xtool")
+        .args(["sdk", "status"])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Darwin SDK is installed"));
+    if xtool {
+        let cache = ctx.root.join(crate::jailbreak::CACHE_REL_DIR);
+        fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
+        let guest = cache.join("xtool-stage");
+        crate::jailbreak::stage_oneinstaller(&cache, &guest, None)?;
+        let dest = guest.join("Applications/OneInstaller.app");
+        crate::build_oneinstaller::build(ctx, &dest)?;
+        let output = ctx.out.join("guest/Applications/OneInstaller.app");
+        crate::build_ikernel::copy_bundle_dir(&dest, &output)?;
+        return Ok(output);
+    }
+    let project = ctx.root.join("userland/OneInstaller");
+    let src = project.join("TrollStoreLite");
+    let helper_src = project.join("RootHelper");
+    if !src.join("Makefile").is_file() || !helper_src.join("Makefile").is_file() {
+        return Err(
+            "userland/OneInstaller is not checked out: git submodule update --init userland/OneInstaller".to_owned()
+        );
+    }
+    let theos = match std::env::var_os("THEOS") {
+        Some(t) => PathBuf::from(t),
+        None => {
+            let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set".to_owned())?;
+            Path::new(&home).join(".theos")
+        }
+    };
+    job::step("build OneInstaller root helper (Theos)");
+    let status = Command::new("make")
+        .current_dir(&helper_src)
+        .env("THEOS", &theos)
+        .args(["DEBUG=0", "TROLLSTORE_LITE=1"])
+        .status()
+        .map_err(|e| format!("run make in {}: {e}", helper_src.display()))?;
+    if !status.success() {
+        return Err("Theos build of OneInstaller root helper failed".to_owned());
+    }
+    let helper = helper_src.join(".theos/obj/trollstorehelper_lite");
+    if !helper.is_file() {
+        return Err(format!("missing OneInstaller root helper at {}", helper.display()));
+    }
+    job::step("build OneInstaller (Theos)");
+    let status = Command::new("make")
+        .current_dir(&src)
+        .env("THEOS", &theos)
+        .env("TARGET", "iphone:clang:27.2:26.0")
+        .status()
+        .map_err(|e| format!("run make in {}: {e}", src.display()))?;
+    if !status.success() {
+        return Err("Theos build of userland/OneInstaller failed".to_owned());
+    }
+    let app = src.join(".theos/obj/iphone/debug/TrollStoreLite.app");
+    let app = if app.join("Info.plist").is_file() { app } else { src.join(".theos/obj/debug/TrollStoreLite.app") };
+    if !app.join("Info.plist").is_file() {
+        return Err(format!("no TrollStoreLite.app under {}", app.display()));
+    }
+    let dest = ctx.out.join("guest/Applications/OneInstaller.app");
+    let _ = fs::remove_dir_all(&dest);
+    fs::create_dir_all(dest.parent().expect("Applications dir")).map_err(|e| e.to_string())?;
+    let status = Command::new("/bin/cp")
+        .arg("-R")
+        .arg(&app)
+        .arg(&dest)
+        .status()
+        .map_err(|e| format!("cp {}: {e}", app.display()))?;
+    if !status.success() {
+        return Err(format!("failed to copy {}", app.display()));
+    }
+    fs::copy(&helper, dest.join("trollstorehelper"))
+        .map_err(|e| format!("stage OneInstaller root helper {}: {e}", helper.display()))?;
+
+    Ok(dest)
+}
+
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let parts = resolve_parts(&ctx.guest_parts);
-    let ios_parts: Vec<GuestPart> = parts.iter().copied().filter(|p| !is_mac_guest_part(*p)).collect();
+    let ios_parts: Vec<GuestPart> =
+        parts.iter().copied().filter(|p| !is_mac_guest_part(*p) && *p != GuestPart::Oneinstaller).collect();
     let mut mac_parts: Vec<GuestPart> = parts.iter().copied().filter(|p| is_mac_guest_part(*p)).collect();
     if mac_parts.is_empty() && ctx.guest_parts.is_empty() && crate::build_ikernel::resolve_macos_sdk(&ctx.root).is_ok()
     {
@@ -4708,7 +4869,8 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         || parts.iter().any(|p| {
             !matches!(
                 p,
-                GuestPart::Gpsd
+                GuestPart::Oneinstaller
+                    | GuestPart::Gpsd
                     | GuestPart::UltraIsland
                     | GuestPart::BootGuard
                     | GuestPart::Passcode
@@ -4722,67 +4884,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let mut outputs = Vec::new();
 
     if parts.contains(&GuestPart::Oneinstaller) {
-        let jb = ctx.root.join(crate::jailbreak::CACHE_REL_DIR).join("jb.tar.gz");
-        if !jb.is_file() {
-            return Err("the oneinstaller guest part needs the jailbreak bootstrap: run `oneios-tool build ikernel jailbreak` first".to_owned());
-        }
-        let project = ctx.root.join("userland/OneInstaller");
-        let src = project.join("TrollStoreLite");
-        let helper_src = project.join("RootHelper");
-        if !src.join("Makefile").is_file() || !helper_src.join("Makefile").is_file() {
-            return Err("userland/OneInstaller is not checked out: git submodule update --init userland/OneInstaller"
-                .to_owned());
-        }
-        let theos = match std::env::var_os("THEOS") {
-            Some(t) => PathBuf::from(t),
-            None => {
-                let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set".to_owned())?;
-                Path::new(&home).join(".theos")
-            }
-        };
-        job::step("build OneInstaller root helper (Theos)");
-        let status = Command::new("make")
-            .current_dir(&helper_src)
-            .env("THEOS", &theos)
-            .args(["DEBUG=0", "TROLLSTORE_LITE=1"])
-            .status()
-            .map_err(|e| format!("run make in {}: {e}", helper_src.display()))?;
-        if !status.success() {
-            return Err("Theos build of OneInstaller root helper failed".to_owned());
-        }
-        let helper = helper_src.join(".theos/obj/trollstorehelper_lite");
-        if !helper.is_file() {
-            return Err(format!("missing OneInstaller root helper at {}", helper.display()));
-        }
-        job::step("build OneInstaller (Theos)");
-        let status = Command::new("make")
-            .current_dir(&src)
-            .env("THEOS", &theos)
-            .env("TARGET", "iphone:clang:27.2:26.0")
-            .status()
-            .map_err(|e| format!("run make in {}: {e}", src.display()))?;
-        if !status.success() {
-            return Err("Theos build of userland/OneInstaller failed".to_owned());
-        }
-        let app = src.join(".theos/obj/iphone/debug/TrollStoreLite.app");
-        let app = if app.join("Info.plist").is_file() { app } else { src.join(".theos/obj/debug/TrollStoreLite.app") };
-        if !app.join("Info.plist").is_file() {
-            return Err(format!("no TrollStoreLite.app under {}", app.display()));
-        }
-        let dest = ctx.out.join("guest/Applications/OneInstaller.app");
-        let _ = fs::remove_dir_all(&dest);
-        fs::create_dir_all(dest.parent().expect("Applications dir")).map_err(|e| e.to_string())?;
-        let status = Command::new("/bin/cp")
-            .arg("-R")
-            .arg(&app)
-            .arg(&dest)
-            .status()
-            .map_err(|e| format!("cp {}: {e}", app.display()))?;
-        if !status.success() {
-            return Err(format!("failed to copy {}", app.display()));
-        }
-        fs::copy(&helper, dest.join("trollstorehelper"))
-            .map_err(|e| format!("stage OneInstaller root helper {}: {e}", helper.display()))?;
+        let dest = build_installer(ctx)?;
         outputs.push(dest.join("TrollStoreLite"));
         outputs.push(dest.join("trollstorehelper"));
     }
@@ -5366,7 +5468,11 @@ int main(void) {
   </array></dict>
 </dict></plist>"#,
             ),
-            ("guest/installer/idroid-installd.m", "int main(void) { return 0; }\n"),
+            ("guest/installer/idroid-installd.m", "/private/var/mobile/Media/iDroidInbox\nif ([n hasPrefix:@\".\"] || [n hasSuffix:@\".part\"]) continue;\nBOOL tracked = trackedInstall(entry);\nreturn [text writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];\nint main(int argc, char **argv) {}"),
+            ("userland/OneiOSApp/LinuxUIKit/OneiOSAppsTab.m", ""),
+            ("userland/OneiOSApp/LinuxUIKit/OneiOSAppsTab.h", ""),
+            ("userland/OneiOSApp/LinuxUIKit/OneiOSImport.m", ""),
+            ("userland/OneiOSApp/LinuxUIKit/OneiOSImport.h", ""),
             ("userland/ultra-island/ultra_island_geometry.c", ""),
             ("userland/ultra-island/UltraIslandTweak.m", ""),
             ("userland/vpn-auth/OneiOSVPNAuth.m", ""),
@@ -5400,6 +5506,7 @@ int main(void) {
             ("guest/installer/network_check.h", "// guest network check\n"),
             ("guest/panel/Motion.m", "#import \"Motion.h\"\n"),
             ("guest/panel/Motion.h", "// motion\n"),
+            ("guest/panel/StatusBar.m", "// split status bar\n"),
             (
                 "guest/installer/entitlements.plist",
                 r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -5589,6 +5696,12 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(bench.dest_rel, Path::new("bench/netbench-ios"));
         assert_eq!(bench.sign_id, "org.oneios.netbench");
         assert_eq!(bench.sources, [dir.join("runtime/ikernel/tests/netbench.c")]);
+        let bar = by_key("status-bar");
+        assert!(crate::build_ikernel::runtime_guest_parts().contains(&GuestPart::StatusBar));
+        assert_eq!(bar.sources, [dir.join("guest/panel/StatusBar.m")]);
+        assert_eq!(bar.sign_id, "org.oneios.StatusBar");
+        assert_eq!(bar.dest_rel, Path::new("guest/usr/libexec/idroid-status-bar.dylib"));
+        assert_eq!(bar.target, "arm64e-apple-ios16.0");
         let guard = by_key("boot-guard");
         assert_eq!(guard.sources, [dir.join("userland/boot-guard/oneios_boot_guard.c")]);
         assert_eq!(guard.expected_arch, "arm64e");
@@ -5645,7 +5758,10 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             app.plist_copy.as_ref().map(|(_, dst)| dst.as_path()),
             Some(Path::new("guest/Applications/OneiOS.app/Info.plist"))
         );
+        assert_eq!(app.sources.len(), 3);
+        assert!(app.flags.iter().any(|f| f == "UniformTypeIdentifiers"));
         assert!(app.entitlements.is_some());
+        assert!(app.flags.windows(2).any(|pair| pair == ["-framework", "NetworkExtension"]));
         let audio = by_key("audio");
         assert_eq!(audio.sources, [cache.join("guest/audio/idroid_audio.c")]);
         assert_eq!(
@@ -5713,6 +5829,11 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let inst = by_key("installer");
         assert_eq!(inst.expected_arch, "arm64e");
         assert_eq!(inst.dest_rel, Path::new("guest/usr/libexec/idroid-installd"));
+        let engine = fs::read_to_string(&inst.sources[0]).unwrap();
+        assert!(engine.contains("org.oneios.installer.receipt"));
+        assert!(engine.contains("kern.oneios_jailbreak"));
+        assert!(engine.contains("/Library/OneiOSInbox"));
+        assert!(!engine.contains("/Media/iDroidInbox"));
         assert!(inst.entitlements.is_some());
         assert_eq!(inst.extra_inputs.len(), 4);
         assert!(inst.extra_inputs.contains(&dir.join("guest/installer/network_check.h")));
@@ -5896,6 +6017,12 @@ int main(void) {
   assert(oneios_still_port_mask(7, STILL_WIDE, STILL_TELE) == (STILL_WIDE | STILL_TELE));
   assert(oneios_still_port_mask(7, STILL_ULTRA, 0) == STILL_ULTRA);
   assert(oneios_still_port_mask(7, STILL_TELE, 0) == STILL_TELE);
+  // A device with a tele stream whose sources leave it out builds a single-stream sink.
+  assert(oneios_still_lacks_tele(true, true, false));
+  assert(oneios_still_lacks_tele(true, false, false));
+  assert(!oneios_still_lacks_tele(true, true, true));
+  assert(!oneios_still_lacks_tele(false, true, false));
+  assert(!oneios_still_lacks_tele(false, false, false));
   for (unsigned mask = 1; mask <= 7; ++mask) {
     assert(oneios_still_port_mask(mask, 0, 0) == mask);
     for (unsigned base = 1; base <= 4; base *= 2) {

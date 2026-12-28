@@ -395,6 +395,15 @@ struct IfReq {
     data: [u8; 24],
 }
 
+/// The guest side of a connected tunnel (one packet a message).
+pub(super) fn is_tunnel(fd: c_int) -> bool {
+    socket_cookie(fd).is_some_and(|cookie| with_state(|s| tunnel_cookie(&s.slots, cookie)).unwrap_or(false))
+}
+
+fn tunnel_cookie(slots: &[Interface; SLOTS], cookie: u64) -> bool {
+    slots.iter().any(|i| i.index != 0 && i.cookie == cookie)
+}
+
 fn open_tun(name: [u8; 16]) -> Result<c_int, c_int> {
     unsafe {
         let flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC;
@@ -1636,6 +1645,79 @@ mod tests {
         state.slots[0].index = 0;
         assert_eq!(scoped_tunnel(&state, &device), None);
         assert!(!state.explicit_scope.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn only_the_guest_side_of_a_live_tunnel_takes_datagram_batches() {
+        let mut pair = [-1; 2];
+        // SAFETY: pair is writable; both descriptors are closed below.
+        assert_eq!(unsafe { socketpair(AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) }, 0);
+        let [guest, pump] = pair.map(|fd| socket_cookie(fd).unwrap());
+        let mut slots = [Interface::default(); SLOTS];
+        assert!(!tunnel_cookie(&slots, guest));
+        slots[3] = Interface { cookie: guest, owner_pid: 5, ..Default::default() };
+        assert!(!tunnel_cookie(&slots, guest), "a reserved slot is not a tunnel yet");
+        slots[3].index = IFINDEX_BASE + 3;
+        assert!(tunnel_cookie(&slots, guest));
+        assert!(!tunnel_cookie(&slots, pump));
+        unsafe {
+            close(pair[0]);
+            close(pair[1]);
+        }
+    }
+
+    #[test]
+    fn tunnel_batches_drain_the_read_event_and_return_completed_prefixes() {
+        use crate::bsd_net::tests::{isolated_necp_monitor, with_guest_page};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        // The registry is process-wide. Install a synthetic live slot only in a fresh child.
+        if !isolated_necp_monitor() {
+            return;
+        }
+        init();
+        let mut pair = [-1; 2];
+        // SAFETY: socketpair initializes both fds on success, each owned exactly once.
+        let [guest, pump] = unsafe {
+            assert_eq!(socketpair(AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK, 0, pair.as_mut_ptr()), 0);
+            pair.map(|fd| OwnedFd::from_raw_fd(fd))
+        };
+        let fd = guest.as_raw_fd();
+        let peer = pump.as_raw_fd();
+        let cookie = socket_cookie(fd).unwrap();
+        with_state(|s| s.slots[0] = Interface { index: IFINDEX_BASE, cookie, ..Default::default() }).unwrap();
+        // SAFETY: three headers, vectors and disjoint payloads fit within the guest page.
+        with_guest_page(|page| unsafe {
+            let header = |i: usize| page.cast::<DarwinMsghdrX>().add(i);
+            let payload = |i: usize| page.add(512 + 16 * i);
+            for i in 0..3 {
+                let iov = page.add(256).cast::<iovec>().add(i);
+                payload(i).write_bytes(10 + i as u8, i + 1);
+                iov.write(iovec { iov_base: payload(i).cast(), iov_len: i + 1 });
+                header(i).write(DarwinMsghdrX { header: DarwinMsghdr { iov, count: 1, ..zeroed() }, data_len: 99 });
+            }
+            let addr = page as u64;
+            assert_eq!(send_datagrams(peer, addr, 1, 0), Sys::fail(d::EOPNOTSUPP_));
+            (*header(2)).header.count = -1;
+            assert_eq!(send_datagrams(fd, addr, 3, 0), Sys::ok(2));
+            assert_eq!(((*header(0)).data_len, (*header(1)).data_len, (*header(2)).data_len), (1, 2, 99));
+            (*header(2)).header.count = 1;
+            for i in 0..2 {
+                let mut buf = [0u8; 4];
+                let n = libc::recv(peer, buf.as_mut_ptr().cast(), buf.len(), 0);
+                assert_eq!(n, (i + 1) as isize);
+                assert_eq!(&buf[..=i], &[10 + i as u8; 2][..=i]);
+                payload(i).write_bytes(0, i + 1);
+                (*header(i)).data_len = 99;
+                assert_eq!(libc::send(peer, buf.as_ptr().cast(), i + 1, 0), n);
+            }
+            assert_eq!(receive_datagrams(fd, addr, 3, 0x80), Sys::ok(2));
+            assert_eq!(((*header(0)).data_len, (*header(1)).data_len, (*header(2)).data_len), (1, 2, 99));
+            assert_eq!((*payload(0), *payload(1), *payload(1).add(1)), (10, 11, 11));
+            assert_eq!(receive_datagrams(fd, addr, 1, 0x80), Sys::fail(d::EAGAIN_));
+            with_state(|s| s.slots[0] = Interface::default()).unwrap();
+            assert_eq!(receive_datagrams(fd, addr, 1, 0x80), Sys::fail(d::EOPNOTSUPP_));
+        });
     }
 
     #[test]

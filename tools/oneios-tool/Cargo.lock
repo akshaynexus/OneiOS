@@ -80,6 +80,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "akcode-progress"
+version = "0.2.0"
+source = "git+https://github.com/akshaynexus/akcode-progress#0e674783c2d2c00e35fc7cb063b237ce7fd646ef"
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1337,6 +1342,7 @@ dependencies = [
 name = "oneios-common"
 version = "0.1.0"
 dependencies = [
+ "akcode-progress",
  "anyhow",
  "libc",
  "memmap2",
@@ -1384,6 +1390,7 @@ dependencies = [
  "lzma-rs",
  "lzvn-core",
  "memmap2",
+ "oneios-common",
  "oneios-image",
  "plist",
  "serde_json",

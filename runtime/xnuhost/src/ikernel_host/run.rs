@@ -466,10 +466,30 @@ fn baseband_disabled_reason(config: &Config, env_requested: bool) -> Option<&'st
 }
 
 fn native_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
-    enabled
-        && !simulated
-        && matches!(profile, "galaxy-s25-ultra" | "galaxy-s26-ultra")
-        && crate::session::native_cellular_host(profile, facts)
+    if !enabled || simulated {
+        return false;
+    }
+    match profile {
+        "galaxy-s25-ultra" | "galaxy-s26-ultra" => crate::session::native_cellular_host(profile, facts),
+        // #642: the inherited rmnet link had no DNS. Bind the actual data SIM
+        // via WDS instead of treating a leftover Android bearer as its uplink.
+        "auto" | "redmagic-11-pro-plus" => {
+            onebridges::hw::host_match(facts).is_some_and(|(host, _)| host.name == "redmagic-11-pro-plus")
+        }
+        _ => false,
+    }
+}
+
+fn pdn_profile(config: &Config) -> Option<&str> {
+    let profile = config
+        .host
+        .map(|host| host.0.name)
+        .or_else(|| (config.host_device.eq_ignore_ascii_case("auto") && config.require_metal).then_some("auto"))?;
+    // A baseband environment override alone must not take over the NX809J data connection.
+    if matches!(profile, "auto" | "redmagic-11-pro-plus") && config.native_cellular != Some(true) {
+        return None;
+    }
+    Some(profile)
 }
 
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
@@ -793,9 +813,9 @@ pub fn main(config: &Config) -> i32 {
         && !baseband_sim
         && config.wifi != crate::config::Wifi::Cell
         && !std::env::var("ONEIOS_S25_PDN").is_ok_and(|v| v == "0")
-        && config.host.as_ref().is_some_and(|host| {
+        && pdn_profile(config).is_some_and(|profile| {
             host_read("", "")
-                .is_ok_and(|physical| native_pdn_allowed(host.0.name, &physical, baseband_enabled, baseband_sim))
+                .is_ok_and(|physical| native_pdn_allowed(profile, &physical, baseband_enabled, baseband_sim))
         });
     // iOS's microphone (mic_link.rs): on by default; ONEIOS_IKERNEL_MIC=0 is the rollback (iOS then has no input).
     let mic_dir = if is_macos || std::env::var("ONEIOS_IKERNEL_MIC").is_ok_and(|v| v == "0") {
@@ -1484,7 +1504,50 @@ mod tests {
     }
 
     #[test]
-    fn host_pdn_is_exclusive_to_matched_native_s25_and_s26_ultra() {
+    fn automatic_pdn_requires_opted_in_physical_nx809j() {
+        let mut config = Config::default();
+        config.host_device = "auto".into();
+        config.require_metal = true;
+        assert_eq!(pdn_profile(&config), None);
+        config.native_cellular = Some(true);
+        let profile = pdn_profile(&config).unwrap();
+        let mut facts = onebridges::hw::HostFacts {
+            model: "NX809J".into(),
+            device: "NX809J".into(),
+            platform: "canoe".into(),
+            soc_model: "SM8850".into(),
+            soc_manufacturer: "QTI".into(),
+            ..Default::default()
+        };
+        assert!(native_pdn_allowed(profile, &facts, true, false));
+        let named = onebridges::hw::host_match(&facts).unwrap().0.name;
+        assert_eq!(named, "redmagic-11-pro-plus");
+        assert!(native_pdn_allowed(named, &facts, true, false));
+        assert!(!native_pdn_allowed(named, &facts, false, false));
+        assert!(!native_pdn_allowed(named, &facts, true, true));
+        assert!(!native_pdn_allowed(profile, &facts, false, false));
+        assert!(!native_pdn_allowed(profile, &facts, true, true));
+        assert!(!native_pdn_allowed("galaxy-s26-ultra", &facts, true, false));
+        facts.device = "m3q".into();
+        assert!(!native_pdn_allowed(named, &facts, true, false));
+        assert!(!native_pdn_allowed(profile, &facts, true, false));
+        facts.device = "NX809J".into();
+        facts.soc_model = "SM8750".into();
+        assert!(!native_pdn_allowed(profile, &facts, true, false));
+        config.host_device = "none".into();
+        assert_eq!(pdn_profile(&config), None);
+        config.host = onebridges::hw::host_find(named).map(crate::config::Host);
+        config.session_mode = crate::config::SessionMode::Takeover;
+        assert_eq!(pdn_profile(&config), Some(named));
+        config.native_cellular = None;
+        assert!(baseband_enabled(&config, true));
+        assert_eq!(pdn_profile(&config), None);
+        config.native_cellular = Some(false);
+        assert_eq!(pdn_profile(&config), None);
+    }
+
+    #[test]
+    fn host_pdn_checks_matched_native_s25_and_s26_ultra() {
         let mut facts = onebridges::hw::HostFacts {
             model: "SM-S938B".into(),
             device: "pa3q".into(),

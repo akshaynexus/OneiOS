@@ -17,9 +17,17 @@ Rebased onto iDroid 225b97ce: view_type_check holds the 1D array rule upstream a
 swizzle_check refuses shader writes alone, and sampled_view_tests::swizzled_render_target...
 checks that MTLTextureUsageUnknown narrows to SHADER_READ | PIXEL_FORMAT_VIEW while explicit
 shader-write usages stay refused.
+---
+ .../src/tests/cube_views.rs                   |  41 +++++
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/sampled_view.rs                 |   6 +-
+ .../src/tests/swizzle_usage.rs                |  52 +++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 146 ++++++++++++------
+ 5 files changed, 200 insertions(+), 46 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/cube_views.rs b/crates/metal2vulkan-runtime/src/tests/cube_views.rs
-index 2a0458c..4ff2777 100644
+index 2a0458cc6e492d3f10a9394eb38f02fbee7d6373..4ff2777cd65913e57da6d4110b41924a4c7c67c4 100644
 --- a/crates/metal2vulkan-runtime/src/tests/cube_views.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/cube_views.rs
 @@ -604,3 +604,44 @@ mod on_device {
@@ -68,7 +76,7 @@ index 2a0458c..4ff2777 100644
 +    ));
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
-index 744f78c..8ea4257 100644
+index 467dae210d7c688b43ab331427a57c904e4ec4f1..523ec119b94af9dce6d4fa2dd0915cb67f82c098 100644
 --- a/crates/metal2vulkan-runtime/src/tests/mod.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
 @@ -278,6 +278,7 @@ mod surface_modifiers;
@@ -76,11 +84,11 @@ index 744f78c..8ea4257 100644
  mod suspend;
  mod swizzle;
 +mod swizzle_usage;
- mod texture_barrier;
  mod take_split;
  mod texture;
+ mod texture_accesses;
 diff --git a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
-index 9b64d98..d153dc9 100644
+index 9b64d9896bc9340431fc51badedb638d3590708b..d153dc974de95acf3278813f5f19acd0c47cb75d 100644
 --- a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
 @@ -208,12 +208,16 @@ fn swizzled_render_target_passes_own_checks_while_shader_write_stays_refused() {
@@ -103,7 +111,7 @@ index 9b64d98..d153dc9 100644
      }
 diff --git a/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
 new file mode 100644
-index 0000000..ae3de88
+index 0000000000000000000000000000000000000000..ae3de885315bacfc138f42400eb06fb2f317f479
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
 @@ -0,0 +1,52 @@
@@ -160,7 +168,7 @@ index 0000000..ae3de88
 +    assert!(swizzle_check(&plain, own_usage(&plain)).is_ok());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index b534e05..e940ea2 100644
+index b534e057bd405270426a8e804d459135d5982b3c..e940ea2fb4ef328bca1d315b2b7a2acb72438d16 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -5103,13 +5103,32 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {

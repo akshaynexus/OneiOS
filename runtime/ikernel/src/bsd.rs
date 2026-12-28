@@ -31,8 +31,41 @@ fn gp<T>(addr: u64) -> *mut T {
     addr as *mut T
 }
 
-unsafe fn gstr<'a>(addr: u64) -> &'a CStr {
-    unsafe { CStr::from_ptr(gp(addr)) }
+// Fixed-width guest records can be unaligned or unmapped between calls.
+// Keep the ABI types restricted to integer-only, padding-free records.
+impl bsd_misc::Record for DarwinTermios {}
+impl bsd_misc::Record for i64 {}
+impl bsd_misc::Record for [i64; 2] {}
+impl bsd_misc::Record for [u16; 4] {}
+impl bsd_misc::Record for [u32; 2] {}
+impl<const N: usize> bsd_misc::Record for [u64; N] {}
+
+macro_rules! guest_get {
+    ($addr:expr, $ty:ty) => {{
+        let mut record = <$ty>::default();
+        if !bsd_misc::fetch($addr, &mut record) {
+            return Sys::fail(d::EFAULT_);
+        }
+        record
+    }};
+}
+
+macro_rules! guest_put {
+    ($addr:expr, $value:expr) => {{
+        if !bsd_misc::send_value($addr, &$value) {
+            return Sys::fail(d::EFAULT_);
+        }
+    }};
+}
+
+macro_rules! guest_string {
+    ($addr:expr, $buf:expr) => {{
+        let err = bsd_fs::copy_in_path($addr, &mut $buf);
+        if err != 0 {
+            return Sys::fail(err);
+        }
+        cbuf(&$buf)
+    }};
 }
 
 trait HostRet {
@@ -194,7 +227,12 @@ unsafe fn resolve_at(
     if p == 0 {
         return d::EFAULT_;
     }
-    let guest = unsafe { gstr(p) };
+    let mut guest_buf = [0; path::kMax];
+    let err = bsd_fs::copy_in_path(p, &mut guest_buf);
+    if err != 0 {
+        return err;
+    }
+    let guest = cbuf(&guest_buf);
     let directory = metadata && guest.to_bytes().len() > 1 && guest.to_bytes().ends_with(b"/");
     let mut base = [0; path::kMax];
     let base = if guest.to_bytes().starts_with(b"/") || dirfd as c_int == d::AT_FDCWD_ {
@@ -474,7 +512,7 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
         }
         let want = mode as u32 & 0o7777;
         let narrow = lflags & O_CREAT != 0 && want & 0o600 != 0o600;
-        let creating = lflags & O_CREAT != 0 && access(host_path.as_ptr(), F_OK) != 0;
+        let mut creating = lflags & O_CREAT != 0 && access(host_path.as_ptr(), F_OK) != 0;
         let mut image = [0; path::kMax];
         if disk_node(host_path, &mut false, &mut 0, Some(&mut image)) {
             let image = cbuf(&image);
@@ -522,7 +560,23 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/baseband" | b"/dev/qmux1" | b"/dev/qmux2" if crate::baseband::is_available() => {
                 return crate::baseband::handle_device_open(host_path, lflags)
             }
-            b"/dev/fsevents" => return host(open(c"/dev/null".as_ptr(), O_RDONLY | (lflags & O_CLOEXEC))),
+            b"/dev/fsevents" => {
+                let mac = d::g_macos_ssv.load(Ordering::Relaxed);
+                if mac && proc::cred_copy().euid != 0 {
+                    return Sys::fail(d::EACCES_);
+                }
+                let fd = open(c"/dev/null".as_ptr(), O_RDONLY | (lflags & O_CLOEXEC));
+                if fd >= 0 && mac {
+                    if !fsevents::note(fd) {
+                        close(fd);
+                        return Sys::fail(d::EMFILE_);
+                    }
+                    if lflags & O_CLOEXEC != 0 {
+                        exec_pipes::lock().note(fd);
+                    }
+                }
+                return host(fd);
+            }
             _ => {}
         }
         if host_path == hostlink::kAudioDevice {
@@ -548,7 +602,14 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
         let checked =
             d::g_macos_ssv.load(Ordering::Relaxed) && lflags & O_PATH == 0 && (lflags & (O_TRUNC | O_ACCMODE)) != 0;
         let open_flags = if checked { lflags & !O_TRUNC } else { lflags };
-        let fd = open(host_path.as_ptr(), open_flags, if narrow { want | 0o600 } else { want });
+        let create_mode = if narrow { want | 0o600 } else { want };
+        let watch_create = creating && fsevents::wanted(fsevents::kCreateFile);
+        let mut fd = open(host_path.as_ptr(), open_flags | if watch_create { O_EXCL } else { 0 }, create_mode);
+        if watch_create && fd < 0 && errno() == EEXIST && open_flags & O_EXCL == 0 {
+            // A concurrent creator won. Never announce or chmod its file.
+            creating = false;
+            fd = open(host_path.as_ptr(), open_flags, create_mode);
+        }
         if fd >= 0 && lflags & O_DIRECTORY != 0 && macos::profile_vault_denied(fd) {
             close(fd);
             return Sys::fail(d::EPERM_);
@@ -568,6 +629,12 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
         if fd >= 0 && creating {
             let cred = &*proc::cred();
             d::set_owner(Some(host_path), fd, cred.euid, cred.egid, true, true);
+            if watch_create {
+                let mut st = zeroed::<libc::stat>();
+                if fstat(fd, &mut st) == 0 && st.st_mode & S_IFMT == S_IFREG {
+                    bsd_fs::event_created(host_path);
+                }
+            }
         }
         if fd >= 0 && matches!(host_path.to_bytes(), b"/dev/ptmx" | b"/dev/pts/ptmx") {
             let mut ptn = 0u32;
@@ -649,6 +716,8 @@ unsafe fn stat_into(host_path: &CStr, follow: bool, out: &mut d::stat64_, pre_st
         d::apply_guest_mode(&mut st, Some(host_path), -1, follow, true, true);
         d::stat_from_linux(&st, out);
         out.flags = d::get_guest_flags(Some(host_path), -1, follow);
+        let [sec, nsec] = bsd_fs::creation_time(host_path, -1, follow, &st);
+        out.birthtime = d::timespec_ { sec, nsec };
         let dev = bsd_fs::volume_dev(host_path);
         if dev >= 0 {
             out.dev = dev;
@@ -733,6 +802,8 @@ fn do_mmap(a: &[u64]) -> Sys {
                 }
             }
             mprotect(r, len as usize, prot);
+        } else if in_file != 0 && prot == PROT_READ {
+            loader::readahead::prefetch_file(addr, in_file.min(len));
         }
         // searchd reads its index files to the end of the page they end in.
         if let Some((lo, hi)) = vm::private_file_tail(in_file, len, vm::host_page()) {
@@ -820,7 +891,8 @@ unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
     };
     unsafe {
         if n == B_setrlimit {
-            let mut rl = ptr::read_unaligned(gp::<rlimit>(a[1]));
+            let [rlim_cur, rlim_max] = guest_get!(a[1], [u64; 2]);
+            let mut rl = rlimit { rlim_cur, rlim_max };
             let mut old = zeroed::<rlimit>();
             let shown = NOFILE_MAX.load(Ordering::Relaxed);
             if r == RLIMIT_NOFILE && shown != u64::MAX {
@@ -858,7 +930,7 @@ unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
             rl.rlim_cur = rlimit_to_darwin(rl.rlim_cur);
             rl.rlim_max = rlimit_to_darwin(rl.rlim_max);
         }
-        ptr::write_unaligned(gp(a[1]), rl);
+        guest_put!(a[1], [rl.rlim_cur, rl.rlim_max]);
     }
     Sys::ok(0)
 }
@@ -960,8 +1032,15 @@ fn file_advice(fd: c_int, cmd: c_int, arg: u64) -> Sys {
     }
 }
 
+fn is_internal_fd(fd: c_int) -> bool {
+    fsevents::is_internal_fd(fd) || crate::gpu::is_host_pidfd(fd)
+}
+
 unsafe fn do_fcntl(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
+    if is_internal_fd(fd) {
+        return Sys::fail(d::EBADF_);
+    }
     let cmd = a[1] as c_int;
     let arg = a[2];
     unsafe {
@@ -1018,13 +1097,15 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                     return Sys::fail(d::EBADF_);
                 }
                 let len = cbuf(&guest).to_bytes().len().min(1023);
-                ptr::copy_nonoverlapping(guest.as_ptr(), gp::<u8>(arg), len);
-                gp::<u8>(arg).add(len).write(0);
+                guest[len] = 0;
+                if !bsd_sysctl::copy_out(arg, guest.as_ptr().cast(), len + 1) {
+                    return Sys::fail(d::EFAULT_);
+                }
                 Sys::ok(0)
             }
             // F_NOCACHE, F_RDADVISE, F_RDAHEAD, F_FULLFSYNC, F_BARRIERFSYNC and
-            // F_SPECULATIVE_READ: hints about a file's own reading and writing, accepted and not
-            // acted on. XNU answers EBADF for a descriptor that is closed, a pipe or a socket,
+            // F_SPECULATIVE_READ. Forward read hints only on regular files.
+            // XNU answers EBADF for a descriptor that is closed, a pipe or a socket,
             // and EINVAL for the two read-ahead ranges of a directory.
             48 | 44 | 45 | 51 | 85 | 101 => {
                 let mut st = zeroed::<libc::stat>();
@@ -1033,6 +1114,9 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 } else if matches!(cmd, 44 | 101) && st.st_mode & S_IFMT == S_IFDIR {
                     Sys::fail(d::EINVAL_)
                 } else {
+                    if matches!(cmd, 44 | 45 | 101) && st.st_mode & S_IFMT == S_IFREG {
+                        loader::readahead::fcntl_hint(fd, cmd, arg);
+                    }
                     Sys::ok(0)
                 }
             }
@@ -1041,7 +1125,7 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 if cmd == 97 && arg != 0 {
                     let mut st = zeroed::<libc::stat>();
                     if fstat(fd, &mut st) == 0 {
-                        ptr::write_unaligned(gp(arg), st.st_size);
+                        guest_put!(arg, st.st_size);
                     }
                 }
                 Sys::ok(0)
@@ -1103,6 +1187,8 @@ unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
         d::apply_guest_mode(&mut st, hp, fd, true, true, true);
         d::stat_from_linux(&st, out);
         out.flags = d::get_guest_flags(hp, fd, true);
+        let [sec, nsec] = bsd_fs::creation_time(hp.unwrap_or(c""), fd, true, &st);
+        out.birthtime = d::timespec_ { sec, nsec };
         if matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) {
             let dev = hp.map_or_else(|| bsd_fs::volume_dev_fd(fd), bsd_fs::volume_dev);
             if dev >= 0 {
@@ -1114,7 +1200,7 @@ unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct DarwinTermios {
     iflag: u64,
     oflag: u64,
@@ -1295,10 +1381,10 @@ unsafe fn do_ioctl_termios(fd: c_int, req: u32, arg: u64) -> Sys {
             return Sys::fail(d::err(errno()));
         }
         if req == 0x40487413 {
-            ptr::write_unaligned(gp(arg), termios_to_darwin(&lt));
+            guest_put!(arg, termios_to_darwin(&lt));
             return Sys::ok(0);
         }
-        termios_to_linux(&ptr::read_unaligned(gp(arg)), &mut lt);
+        termios_to_linux(&guest_get!(arg, DarwinTermios), &mut lt);
         let linux_req = match req {
             0x80487415 => TCSETSW2,
             0x80487416 => TCSETSF2,
@@ -1321,8 +1407,18 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
     unsafe {
         match req {
             0x40487413 | 0x80487414 | 0x80487415 | 0x80487416 => return do_ioctl_termios(fd, req, arg),
-            0x40087468 => return host(ioctl(fd, 0x5413, gp::<c_void>(arg))),
-            0x80087467 => return host(ioctl(fd, 0x5414, gp::<c_void>(arg))),
+            0x40087468 => {
+                let mut size = [0u16; 4];
+                if ioctl(fd, 0x5413, size.as_mut_ptr()) != 0 {
+                    return Sys::fail(d::err(errno()));
+                }
+                guest_put!(arg, size);
+                return Sys::ok(0);
+            }
+            0x80087467 => {
+                let size = guest_get!(arg, [u16; 4]);
+                return host(ioctl(fd, 0x5414, size.as_ptr()));
+            }
             0x20007454 => {
                 // TIOCPTYGRANT: a pty master's alone, the only descriptor that answers TIOCGPTN.
                 // The host's refusal varies, so anything else open is ENOTTY.
@@ -1344,8 +1440,8 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 }
                 let mut pty = [0 as c_char; 128];
                 snprintf(pty.as_mut_ptr(), pty.len(), c"/dev/pts/%u".as_ptr(), ptn);
-                if arg != 0 {
-                    ptr::copy_nonoverlapping(pty.as_ptr(), gp(arg), pty.len());
+                if !bsd_sysctl::copy_out(arg, pty.as_ptr().cast(), pty.len()) {
+                    return Sys::fail(d::EFAULT_);
                 }
                 return Sys::ok(0);
             }
@@ -1358,14 +1454,14 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 if ioctl(fd, 0x540f, &mut hpgrp as *mut pid_t) != 0 {
                     return Sys::fail(d::err(errno()));
                 }
-                ptr::write_unaligned(gp(arg), proc::guest_pgid_of_host(hpgrp));
+                guest_put!(arg, proc::guest_pgid_of_host(hpgrp));
                 return Sys::ok(0);
             }
             0x80047476 => {
                 if arg == 0 {
                     return Sys::fail(d::EFAULT_);
                 }
-                let gpgrp = ptr::read_unaligned(gp::<i32>(arg));
+                let gpgrp = guest_get!(arg, i32);
                 if gpgrp <= 0 {
                     return Sys::fail(d::EINVAL_);
                 }
@@ -1390,61 +1486,42 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
         match req {
             0x800c6502 => return Sys::ok(0), // SIOCSKEVFILT
             0xc0644e03 => {
-                if arg != 0 {
+                {
                     // struct ctl_info { u32 ctl_id; char ctl_name[96]; }
-                    let name = core::slice::from_raw_parts(gp::<u8>(arg + 4), 96);
+                    let Some(start) = arg.checked_add(4) else { return Sys::fail(d::EFAULT_) };
+                    let mut name = [0u8; 96];
+                    if arg == 0 || !bsd_sysctl::copy_in(name.as_mut_ptr().cast(), start, name.len()) {
+                        return Sys::fail(d::EFAULT_);
+                    }
                     let nul = name.iter().position(|&b| b == 0).unwrap_or(96);
                     if &name[..nul] == crate::bt::kCtlUartName && crate::bt::is_available() {
-                        ptr::write_unaligned(gp(arg), crate::bt::kCtlUartId);
+                        guest_put!(arg, crate::bt::kCtlUartId);
                     } else if &name[..nul] == crate::bt::kCtlSkName {
                         if crate::bt::is_available() {
-                            ptr::write_unaligned(gp(arg), crate::bt::kCtlSkId);
+                            guest_put!(arg, crate::bt::kCtlSkId);
                         } else {
                             return Sys::fail(d::ENOENT_);
                         }
                     } else if let Some(id) =
                         bsd_net::netagent::control_id(&name[..nul]).or_else(|| bsd_net::utun::control_id(&name[..nul]))
                     {
-                        ptr::write_unaligned(gp(arg), id);
+                        guest_put!(arg, id);
                         if id == bsd_net::utun::CONTROL_ID {
                             bsd_net::utun::note_control(fd);
                         }
                     } else {
-                        ptr::write_unaligned(gp(arg), 1u32);
+                        guest_put!(arg, 1u32);
                     }
                 }
                 return Sys::ok(0);
             }
-            0x80187301 => {
-                if arg == 0 {
-                    return Sys::fail(d::EFAULT_);
-                }
-                let out_fd = ptr::read_unaligned(gp::<u64>(arg + 16));
-                if out_fd == 0 {
-                    return Sys::fail(d::EINVAL_);
-                }
-                let mut pfd = [0; 2];
-                if pipe2(pfd.as_mut_ptr(), O_CLOEXEC) != 0 {
-                    return Sys::fail(d::err(errno()));
-                }
-                // Keep the write endpoint open so guest readers block idle.
-                use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
-                static FSEVENTS_WR: [AtomicI32; 8] = [const { AtomicI32::new(-1) }; 8];
-                for writer in &FSEVENTS_WR {
-                    if writer.compare_exchange(-1, pfd[1], Relaxed, Relaxed).is_ok() {
-                        break;
-                    }
-                }
-                ptr::write_unaligned(gp(out_fd), pfd[0]);
-                fsevents::note(pfd[0]);
-                return Sys::ok(0);
-            }
-            fsevents::kGetCurrentId => {
-                let e = fsevents::current_id(fd, arg);
-                return if e != 0 { Sys::fail(e) } else { Sys::ok(0) };
-            }
+            fsevents::kClone
+            | fsevents::kDeviceFilter
+            | fsevents::kWantCompact
+            | fsevents::kWantExtended
+            | fsevents::kGetCurrentId => return fsevents::ioctl(fd, req, arg),
             0x8004667e => {
-                let on = ptr::read_unaligned(gp::<i32>(arg));
+                let on = guest_get!(arg, i32);
                 let fl = fcntl(fd, F_GETFL);
                 if fl < 0 {
                     return Sys::fail(d::err(errno()));
@@ -1482,12 +1559,19 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                     Sys::fail(d::EFAULT_)
                 };
             }
-            0x4004667f => return host(ioctl(fd, 0x541b, gp::<c_void>(arg))),
+            0x4004667f => {
+                let mut available = 0i32;
+                if ioctl(fd, 0x541b, &mut available as *mut i32) != 0 {
+                    return Sys::fail(d::err(errno()));
+                }
+                guest_put!(arg, available);
+                return Sys::ok(0);
+            }
             0x20006601 => return host(exec_pipes::set_fd_flags(fd, FD_CLOEXEC)),
             0x20006602 => return host(fcntl(fd, F_SETFD, 0)),
             0x40046501 => {
                 if arg != 0 {
-                    ptr::write_unaligned(gp(arg), 0u32);
+                    guest_put!(arg, 0u32);
                 }
                 return Sys::ok(0);
             }
@@ -1497,16 +1581,19 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
         if req & 0xff00 == u32::from(b'd') << 8 && fd_is_disk(fd, &mut img, None) {
             const BLOCK: u32 = 4096;
             match req {
-                0x40046418 | 0x4004644d => ptr::write_unaligned(gp(arg), BLOCK),
-                0x40086419 => ptr::write_unaligned(gp(arg), img.st_size as u64 / u64::from(BLOCK)),
+                0x40046418 | 0x4004644d => guest_put!(arg, BLOCK),
+                0x40086419 => guest_put!(arg, img.st_size as u64 / u64::from(BLOCK)),
                 0x20006416 => return host(fsync(fd)),
-                0x4004644c => ptr::write_unaligned(gp(arg), 0x10u32),
-                0x4004644f => ptr::write_unaligned(gp(arg), 1u32),
+                0x4004644c => guest_put!(arg, 0x10u32),
+                0x4004644f => guest_put!(arg, 1u32),
                 0x8010641f => {
-                    let extents = ptr::read_unaligned(gp::<u64>(arg));
-                    let count = ptr::read_unaligned(gp::<u32>(arg + 8));
+                    let extents = guest_get!(arg, u64);
+                    let count = guest_get!(arg.saturating_add(8), u32);
+                    if count != 0 && !vm::range_in_guest(extents, u64::from(count) * 16) {
+                        return Sys::fail(d::EFAULT_);
+                    }
                     for k in 0..u64::from(count) {
-                        let [offset, len] = ptr::read_unaligned(gp::<[u64; 2]>(extents + 16 * k));
+                        let [offset, len] = guest_get!(extents + 16 * k, [u64; 2]);
                         if fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset as i64, len as i64) != 0 {
                             return Sys::fail(d::err(errno()));
                         }
@@ -2163,20 +2250,42 @@ struct UlockWaiters {
     n: i32,
 }
 
-const kUlockSlots: usize = 512;
-static g_ulock_waiters: Global<[UlockWaiters; kUlockSlots]> =
-    Global::new([UlockWaiters { addr: 0, n: 0 }; kUlockSlots]);
-static g_ulock_waiters_lock: crate::lock::Lock = crate::lock::Lock::new();
+const EMPTY_WAITER: UlockWaiters = UlockWaiters { addr: 0, n: 0 };
+
+#[repr(align(64))]
+struct UlockStripe {
+    lock: crate::lock::Lock,
+    total: AtomicU32,
+    slots: Global<[UlockWaiters; 16]>,
+    overflow: Global<Vec<UlockWaiters>>,
+}
+
+static ULOCKS: [UlockStripe; 64] = [const {
+    UlockStripe {
+        lock: crate::lock::Lock::new(),
+        total: AtomicU32::new(0),
+        slots: Global::new([EMPTY_WAITER; 16]),
+        overflow: Global::new(Vec::new()),
+    }
+}; 64];
+
+fn ulock_stripe(addr: u64) -> &'static UlockStripe {
+    &ULOCKS[(((addr >> 2) ^ (addr >> 10) ^ (addr >> 18)) as usize) & (ULOCKS.len() - 1)]
+}
 
 pub fn reset_sync_after_fork() {
     memobj::reset_lock_after_fork();
     path::reset_sys_cache_after_fork();
-    unsafe {
-        for w in (*g_ulock_waiters.get()).iter_mut() {
-            *w = UlockWaiters { addr: 0, n: 0 };
+    for stripe in &ULOCKS {
+        stripe.lock.reset();
+        stripe.total.store(0, Ordering::Relaxed);
+        // SAFETY: single surviving thread. A vanished writer could have
+        // been reallocating the overflow list, so never inspect its copy.
+        unsafe {
+            stripe.slots.get().write([EMPTY_WAITER; 16]);
+            stripe.overflow.get().write(Vec::new());
         }
     }
-    g_ulock_waiters_lock.reset();
     for g in &g_mutex_grants {
         g.addr.store(0, Ordering::SeqCst);
         g.grants.store(0, Ordering::SeqCst);
@@ -2229,48 +2338,55 @@ fn psynch_mutexdrop(m: u64) -> Sys {
     Sys::ok(0)
 }
 
-fn ulock_waiters_lock() {
-    g_ulock_waiters_lock.lock();
+// Change an exact address count under its stripe lock. Look for an
+// existing overflow record even if a fixed slot has since become free.
+fn ulock_waiters(addr: u64, delta: i32) -> u64 {
+    let stripe = ulock_stripe(addr);
+    if delta == 0 && stripe.total.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let _guard = crate::lock::Hold::new(&stripe.lock);
+    // SAFETY: the stripe lock exclusively protects both collections.
+    let (slots, overflow) = unsafe { (&mut *stripe.slots.get(), &mut *stripe.overflow.get()) };
+    let left = if let Some(w) = slots.iter_mut().chain(overflow.iter_mut()).find(|w| w.n > 0 && w.addr == addr) {
+        w.n += delta;
+        w.n
+    } else if delta > 0 {
+        let entry = UlockWaiters { addr, n: 1 };
+        if let Some(w) = slots.iter_mut().chain(overflow.iter_mut()).find(|w| w.n == 0) {
+            *w = entry;
+        } else {
+            overflow.push(entry);
+        }
+        1
+    } else {
+        return 0;
+    };
+    if delta > 0 {
+        stripe.total.fetch_add(1, Ordering::SeqCst);
+    } else if delta < 0 {
+        stripe.total.fetch_sub(1, Ordering::SeqCst);
+    }
+    left as u64
 }
 
-fn ulock_waiters_unlock() {
-    g_ulock_waiters_lock.unlock();
-}
-
-fn ulock_waiter_enter(addr: u64) {
-    ulock_waiters_lock();
-    let waiters = unsafe { &mut *g_ulock_waiters.get() };
-    let mut free_slot = None;
-    for (i, w) in waiters.iter_mut().enumerate() {
-        if w.n > 0 && w.addr == addr {
-            w.n += 1;
-            ulock_waiters_unlock();
-            return;
+fn ulock_load(addr: u64, bytes: u32) -> Option<u64> {
+    let mut word = 0u64;
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        extern "C" {
+            fn idroid_guest_load_acq(addr: *const u8, out: *mut u64, size: u32) -> i32;
         }
-        if free_slot.is_none() && w.n == 0 {
-            free_slot = Some(i);
-        }
+        // SAFETY: guest range checked by caller, with mapping fault recovery in entry.S.
+        let rc = unsafe { idroid_guest_load_acq(addr as *const u8, &mut word, bytes) };
+        (rc == 0).then_some(word)
     }
-    if let Some(i) = free_slot {
-        waiters[i] = UlockWaiters { addr, n: 1 };
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    {
+        let ok = bsd_sysctl::copy_in(ptr::from_mut(&mut word).cast(), addr, bytes as usize);
+        core::sync::atomic::fence(Ordering::Acquire);
+        ok.then_some(word)
     }
-    ulock_waiters_unlock();
-}
-
-// Leaves and returns the waiters that remain.
-fn ulock_waiter_leave(addr: u64) -> c_int {
-    ulock_waiters_lock();
-    let waiters = unsafe { &mut *g_ulock_waiters.get() };
-    let mut left = 0;
-    for w in waiters.iter_mut() {
-        if w.n > 0 && w.addr == addr {
-            w.n -= 1;
-            left = w.n;
-            break;
-        }
-    }
-    ulock_waiters_unlock();
-    left
 }
 
 unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys {
@@ -2279,11 +2395,16 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
     if !vm::range_in_guest(addr, if ulock_64(kind) { 8 } else { 4 }) {
         return ulock_result(op, d::EFAULT_, 0);
     }
-    if ulock_64(kind) {
-        let cur = unsafe { ptr::read_unaligned(gp::<u64>(addr)) };
-        if cur != value {
-            return ulock_result(op, 0, 0);
-        }
+    if addr & 3 != 0 {
+        return ulock_result(op, d::EINVAL_, 0);
+    }
+    let wide = ulock_64(kind);
+    let Some(current) = ulock_load(addr, if wide { 8 } else { 4 }) else {
+        return ulock_result(op, d::EFAULT_, 0);
+    };
+    let expected = if wide { value } else { u64::from(value as u32) };
+    if current != expected {
+        return Sys::ok(if kind == 2 { ulock_waiters(addr, 0) } else { 0 });
     }
     let ts =
         timespec { tv_sec: (timeout_ns / 1_000_000_000) as time_t, tv_nsec: (timeout_ns % 1_000_000_000) as c_long };
@@ -2292,7 +2413,14 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
     // a shared one across processes reports one, which costs at most a needless wake).
     let unfair = kind == 2 || kind == 4;
     if kind == 2 {
-        ulock_waiter_enter(addr);
+        ulock_waiters(addr, 1);
+        // Publish before rereading. An unlock that observed zero waiters
+        // has already changed the word, so we must not sleep on its old value.
+        let current = ulock_load(addr, 4);
+        if current != Some(expected) {
+            let left = ulock_waiters(addr, -1);
+            return if current.is_some() { Sys::ok(left) } else { ulock_result(op, d::EFAULT_, 0) };
+        }
     }
     let r = unsafe {
         syscall(
@@ -2306,7 +2434,7 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
         )
     };
     let err = if r < 0 { errno() } else { 0 };
-    let left = if kind == 2 { ulock_waiter_leave(addr) as u64 } else { 1 };
+    let left = if kind == 2 { ulock_waiters(addr, -1) } else { 1 };
     if err == ETIMEDOUT {
         return ulock_result(op, d::ETIMEDOUT_, 0);
     }
@@ -2326,6 +2454,19 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
 unsafe fn do_ulock_wake(op: u32, addr: u64) -> Sys {
     let kind = op & 0xff;
     let shared = ulock_shared(kind);
+    if kind == 2 {
+        if !vm::range_in_guest(addr, 4) {
+            return ulock_result(op, d::EFAULT_, 0);
+        }
+        if addr & 3 != 0 {
+            return ulock_result(op, d::EINVAL_, 0);
+        }
+        // Pair the guest unlock store with the registration/recheck above.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if ulock_stripe(addr).total.load(Ordering::SeqCst) == 0 {
+            return ulock_result(op, d::ENOENT_, 0);
+        }
+    }
     let all = op & 0x100 != 0; // ULF_WAKE_ALL
     let r = unsafe {
         syscall(
@@ -2578,6 +2719,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(d::EFAULT_);
             }
             let fd = a[0] as c_int;
+            let watcher = fsevents::watcher(fd);
+            if watcher != 0 {
+                return fsevents::read_events(watcher, fd, a[1], a[2] as usize);
+            }
             let mut r = read(fd, gp(a[1]), a[2] as usize);
             if r < 0 && errno() == EFAULT && memobj::prepare_write(a[1], a[2]) {
                 r = read(fd, gp(a[1]), a[2] as usize);
@@ -2674,6 +2819,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 Ok(v) => v,
                 Err(e) => return Sys::fail(e),
             };
+            if matches!(num, B_readv | B_readv_nocancel) {
+                let watcher = fsevents::watcher(fd);
+                if watcher != 0 {
+                    return fsevents::readv_events(watcher, fd, &vectors);
+                }
+            }
             let recv = || {
                 if matches!(num, B_preadv | B_preadv_nocancel) {
                     preadv(fd, vectors.as_ptr(), vectors.len() as c_int, a[3] as off_t)
@@ -2738,7 +2889,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_sendfile => sendfile::call(c, a),
         B_guarded_close_np | B_close | B_close_nocancel => unsafe {
             let fd = a[0] as c_int;
-            if fd == log::kLogFd {
+            if fd == log::kLogFd || is_internal_fd(fd) {
                 return Sys::fail(d::EBADF_);
             }
             if num == B_guarded_close_np && fd >= 0 {
@@ -2787,13 +2938,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if a[3] != 0 && (a[4] & 2/* GUARD_DUP */) != 0 {
                 new_flags = FD_CLOEXEC;
             } else if a[3] == 0 {
-                new_flags = if a[5] != 0 { ptr::read_unaligned(gp::<c_int>(a[5])) & FD_CLOEXEC } else { 0 };
+                new_flags = if a[5] != 0 { guest_get!(a[5], c_int) & FD_CLOEXEC } else { 0 };
+            }
+            if a[5] != 0 {
+                guest_put!(a[5], old_flags);
             }
             if new_flags != old_flags && exec_pipes::set_fd_flags(fd, new_flags) < 0 {
                 return Sys::fail(d::err(errno()));
-            }
-            if a[5] != 0 {
-                ptr::write_unaligned(gp::<c_int>(a[5]), old_flags);
             }
             Sys::ok(0)
         },
@@ -2803,11 +2954,17 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_open_dprotected_np => unsafe { do_open(d::AT_FDCWD_.into(), a[0], a[1] as c_int, a[4] as c_int) },
         B_openat_dprotected_np => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[5] as c_int) },
         B_openat | B_openat_nocancel => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[3] as c_int) },
-        B_dup => unsafe { duplicated(a[0] as c_int, dup(a[0] as c_int), false) },
+        B_dup => unsafe {
+            let fd = a[0] as c_int;
+            if is_internal_fd(fd) {
+                return Sys::fail(d::EBADF_);
+            }
+            duplicated(fd, dup(fd), false)
+        },
         B_dup2 => unsafe {
             let (from, to) = (a[0] as c_int, a[1] as c_int);
             let mut lo = -1;
-            if to == log::kLogFd {
+            if to == log::kLogFd || is_internal_fd(from) || is_internal_fd(to) {
                 return Sys::fail(d::EBADF_);
             }
             let replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
@@ -2836,7 +2993,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if from == to {
                 return Sys::fail(d::EINVAL_);
             }
-            if to == log::kLogFd {
+            if to == log::kLogFd || is_internal_fd(from) || is_internal_fd(to) {
                 return Sys::fail(d::EBADF_);
             }
             let replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
@@ -2859,7 +3016,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_fstat64 | B_fstat64_extended => unsafe {
             let r = do_fstat(a[0] as c_int, a[1]);
             if r.err == 0 && num == B_fstat64_extended && a[3] != 0 {
-                ptr::write_unaligned(gp(a[3]), 0u64);
+                guest_put!(a[3], 0u64);
             }
             r
         },
@@ -2873,7 +3030,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             let r = do_stat(cbuf(&hp), follow, a[1], st.as_ref());
             if r.err == 0 && matches!(num, B_stat64_extended | B_lstat64_extended) && a[3] != 0 {
-                ptr::write_unaligned(gp(a[3]), 0u64);
+                guest_put!(a[3], 0u64);
             }
             r
         },
@@ -2925,10 +3082,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 }
             } else {
                 // A terminal slash always asks for a directory.
-                let as_dir = matches!(gstr(name).to_bytes(), [_, .., b'/']);
+                let mut name_buf = [0; path::kMax];
+                let guest = guest_string!(name, name_buf);
+                let as_dir = matches!(guest.to_bytes(), [_, .., b'/']);
                 let link_itself = flags & d::AT_SYMLINK_NOFOLLOW_ as u32 != 0 && !as_dir;
                 let e = if num == B_access {
-                    path::resolve(gstr(name), true, &mut hp, None, None)
+                    path::resolve(guest, true, &mut hp, None, None)
                 } else {
                     at_path(a[0] as i64, name, !link_itself, &mut hp)
                 };
@@ -2966,22 +3125,31 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             macos::access(hp, amode, flags & d::AT_EACCESS_ as u32 != 0)
         },
-        B_access_extended => unsafe {
+        B_access_extended => {
             // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
             // flags, pad[2]} then the names; an offset of 0 reuses the previous name. Each
             // result is an errno. The extended rights (delete, append, ...) map onto W_OK.
-            let base = gp::<u8>(a[0]);
-            let first = ptr::read_unaligned(base.cast::<u32>());
-            let count = first / 16;
-            if count == 0 || u64::from(first) > a[1] {
+            if !(16..=65536).contains(&a[1]) {
                 return Sys::fail(d::EINVAL_);
             }
+            let mut entries = vec![0u8; a[1] as usize];
+            if !bsd_sysctl::copy_in(entries.as_mut_ptr().cast(), a[0], entries.len()) {
+                return Sys::fail(d::EFAULT_);
+            }
+            let first = u32::from_ne_bytes(entries[..4].try_into().unwrap()) as usize;
+            if first < 16 || first % 16 != 0 || first > entries.len() {
+                return Sys::fail(d::EINVAL_);
+            }
+            let mut results = Vec::with_capacity(first / 16);
             let mut name: Option<&CStr> = None;
-            for i in 0..count as usize {
-                let off = ptr::read_unaligned(base.add(i * 16).cast::<u32>());
-                let flags = ptr::read_unaligned(base.add(i * 16 + 4).cast::<i32>());
+            for entry in entries[..first].chunks_exact(16) {
+                let off = u32::from_ne_bytes(entry[..4].try_into().unwrap()) as usize;
+                let flags = i32::from_ne_bytes(entry[4..8].try_into().unwrap());
                 if off != 0 {
-                    name = Some(CStr::from_ptr(base.add(off as usize).cast()));
+                    name = entries.get(off..).and_then(|b| CStr::from_bytes_until_nul(b).ok());
+                    if name.is_none() || off < first {
+                        return Sys::fail(d::EINVAL_);
+                    }
                 }
                 let mut res = d::EINVAL_;
                 let mut hp = [0u8; path::kMax];
@@ -2997,12 +3165,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                         };
                     }
                 }
-                if a[2] != 0 {
-                    ptr::write_unaligned(gp::<u8>(a[2]).add(i * 4).cast::<i32>(), res);
-                }
+                results.push(res);
+            }
+            if a[2] != 0 && !bsd_sysctl::copy_out(a[2], results.as_ptr().cast(), size_of_val(results.as_slice())) {
+                return Sys::fail(d::EFAULT_);
             }
             Sys::ok(0)
-        },
+        }
         B_readlink | B_readlinkat => unsafe {
             let mut hp = [0u8; path::kMax];
             let e = if num == B_readlink {
@@ -3010,7 +3179,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 if a[0] == 0 {
                     d::EFAULT_
                 } else {
-                    path::resolve(gstr(a[0]), false, &mut hp, None, None)
+                    let mut guest = [0; path::kMax];
+                    path::resolve(guest_string!(a[0], guest), false, &mut hp, None, None)
                 }
             } else {
                 at_path(a[0] as i64, a[1], false, &mut hp)
@@ -3019,11 +3189,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(e);
             }
             let hp = cbuf(&hp);
-            if num == B_readlink {
-                host(readlink(hp.as_ptr(), gp(a[1]), a[2] as usize))
-            } else {
-                host(readlink(hp.as_ptr(), gp(a[2]), a[3] as usize))
+            let (addr, len) = if num == B_readlink { (a[1], a[2]) } else { (a[2], a[3]) };
+            if len != 0 && !vm::range_in_guest(addr, len) {
+                return Sys::fail(d::EFAULT_);
             }
+            host(readlink(hp.as_ptr(), gp(addr), len as usize))
         },
         B_getdirentries64 => unsafe { do_getdirentries64(a) },
         B_fcntl | B_fcntl_nocancel => unsafe { do_fcntl(a) },
@@ -3108,6 +3278,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             Sys::ok(0)
         }
         B_madvise => {
+            if a[2] <= 3 {
+                loader::readahead::guest_madvise(a[0], a[1], a[2]);
+                return Sys::ok(0);
+            }
             // MADV_ZERO (11): every guest page the range touches reads as zeroes afterwards, or the
             // call fails and malloc and WebKit clear the memory themselves. WebKit asks whether the
             // kernel knows this advice by giving it for a page it mapped PROT_NONE.
@@ -3142,6 +3316,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_minherit | B_mlock | B_munlock => Sys::ok(0),
         B_msync | B_msync_nocancel => guest_msync(a[0], a[1], a[2]),
 
+        B_shmget => crate::sysv_shm::get(a[0] as i32, a[1], a[2] as i32),
+        B_shmat => crate::sysv_shm::attach(a[0] as i32, a[1], a[2] as i32),
+        B_shmdt => crate::sysv_shm::detach(a[0]),
+        B_shmctl => crate::sysv_shm::control(a[0] as i32, a[1] as i32, a[2]),
         B_semget => crate::sysv_sem::get(a[0] as i32, a[1] as i32, a[2] as i32),
         B_semctl => crate::sysv_sem::control(a[0] as i32, a[1] as i32, a[2] as i32, a[3]),
         B_semop => crate::sysv_sem::operate(a[0] as i32, a[1], u64::from(a[2] as u32)),
@@ -3179,7 +3357,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 Sys::fail(d::EFAULT_)
             }
         },
-        B_gettimeofday => unsafe {
+        B_gettimeofday => {
             if (a[0] != 0 && !vm::range_in_guest(a[0], 16)) || (a[2] != 0 && !vm::range_in_guest(a[2], 8)) {
                 return Sys::fail(d::EFAULT_);
             }
@@ -3188,13 +3366,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             };
             if a[0] != 0 {
                 let v = [tv.tv_sec as i64, (tv.tv_nsec / 1_000) as i64];
-                ptr::write_unaligned(gp::<[i64; 2]>(a[0]), v);
+                guest_put!(a[0], v);
             }
             if a[2] != 0 {
-                ptr::write_unaligned(gp::<u64>(a[2]), ticks);
+                guest_put!(a[2], ticks);
             }
             Sys::ok2(0, 0)
-        },
+        }
         B_getrlimit | B_setrlimit => unsafe { do_rlimit(num, a) },
         B_sigsuspend | B_sigsuspend_nocancel => {
             let err = signals::guest_sigsuspend(c.th, a[0] as u32);
@@ -3248,7 +3426,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if !vm::range_in_guest(a[0], 8) {
                 return Sys::fail(d::EFAULT_);
             }
-            unsafe { ptr::write_unaligned(gp::<u64>(a[0]), (*loader::g_cache.get()).base) };
+            guest_put!(a[0], unsafe { (*loader::g_cache.get()).base });
             Sys::ok(0)
         }
         B_csops => codesign::csops(c, a, false),
@@ -3262,14 +3440,15 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
         }
         B___mac_syscall => unsafe {
-            let policy = if a[0] != 0 { Some(gstr(a[0])) } else { None };
+            let mut policy_buf = [0; 256];
+            let policy = if a[0] != 0 { Some(guest_string!(a[0], policy_buf)) } else { None };
             let policy_bytes = policy.map(CStr::to_bytes);
             let call = a[1] as u32;
             if policy_bytes == Some(b"AMFI") && call == 90 {
                 // amfi_check_dyld_policy_self: allow everything (paths, interposing, printing).
-                let args = ptr::read_unaligned(gp::<[u64; 2]>(a[2]));
+                let args = guest_get!(a[2], [u64; 2]);
                 if args[1] != 0 {
-                    ptr::write_unaligned(gp::<u64>(args[1]), 0x3ffu64);
+                    guest_put!(args[1], 0x3ffu64);
                 }
                 return Sys::ok(0);
             }
@@ -3277,11 +3456,26 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 // amfi_launch_constraint_matches_process(audit token, lwcr, size, result): every
                 // process satisfies every constraint. The result (0x404 bytes) starts with the code,
                 // 0 for a match.
-                let result = ptr::read_unaligned(gp::<u64>(a[2] + 0x30));
+                let result = guest_get!(a[2].saturating_add(0x30), u64);
                 if !vm::range_in_guest(result, 4) {
                     return Sys::fail(d::EFAULT_);
                 }
-                ptr::write_unaligned(gp::<u32>(result), 0);
+                guest_put!(result, 0u32);
+                return Sys::ok(0);
+            }
+            if policy_bytes == Some(b"Sandbox") && call == 0x43 && crate::identity::ios() {
+                let out = guest_get!(a[2], [u64; 2]);
+                // Try the second target before changing the first. Both are optional.
+                if out[1] != 0 {
+                    let old = guest_get!(out[1], u64);
+                    guest_put!(out[1], old);
+                }
+                if out[0] != 0 {
+                    guest_put!(out[0], u64::from(proc::container_expected()));
+                }
+                if out[1] != 0 {
+                    guest_put!(out[1], 0u64);
+                }
                 return Sys::ok(0);
             }
             if policy_bytes == Some(b"Sandbox") && call == 4 {
@@ -3291,7 +3485,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 if !vm::range_in_guest(a[2], 32) {
                     return Sys::fail(d::EFAULT_);
                 }
-                let args = ptr::read_unaligned(gp::<[u64; 4]>(a[2]));
+                let args = guest_get!(a[2], [u64; 4]);
                 if args[3] != 0 && !vm::range_in_guest(args[2], args[3]) {
                     return Sys::fail(d::EFAULT_);
                 }
@@ -3303,7 +3497,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 if (args[3] as usize) < need {
                     return Sys::fail(d::ENOMEM_);
                 }
-                ptr::copy_nonoverlapping(cpath.as_ptr(), gp::<u8>(args[2]), need);
+                if !bsd_sysctl::copy_out(args[2], cpath.as_ptr().cast(), need) {
+                    return Sys::fail(d::EFAULT_);
+                }
                 return Sys::ok(0);
             }
             if policy_bytes == Some(b"Sandbox") && call == 0x42 {
@@ -3350,12 +3546,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 if !vm::range_in_guest(a[2], 16) {
                     return Sys::fail(d::EFAULT_);
                 }
-                let args = ptr::read_unaligned(gp::<[u64; 2]>(a[2]));
+                let args = guest_get!(a[2], [u64; 2]);
                 let fd = args[0] as c_int;
                 if args[1] == 0 {
                     return Sys::fail(d::EINVAL_);
                 }
-                let sc = gstr(args[1]);
+                let mut class = [0; 1024];
+                let sc = guest_string!(args[1], class);
                 let r = fsetxattr(fd, c"user.com.apple.rootless".as_ptr(), sc.as_ptr().cast(), sc.to_bytes().len(), 0);
                 if r < 0 && errno() != ENOTSUP && errno() != EOPNOTSUPP {
                     return Sys::fail(d::err(errno()));
@@ -3381,11 +3578,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 let cls = if args[0] != 0 { cbuf(&class) } else { c"com.apple.app-sandbox.read-write" };
                 let subj = cbuf(&subject);
                 let target_pid = args[5] as i32;
-                let mut tok = match sandbox::issue_extension(cls, args[1] as u32, subj, args[3], target_pid) {
+                let tok = match sandbox::issue_extension(cls, args[1] as u32, subj, args[3], target_pid) {
                     Ok(t) => t,
                     Err(e) => return Sys::fail(e),
                 };
-                tok.push(0);
                 if !bsd_sysctl::copy_out(args[4], tok.as_ptr().cast(), tok.len()) {
                     return Sys::fail(d::EFAULT_);
                 }
@@ -3676,13 +3872,19 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         // Unlike kill, terminate_with_payload must never select a process group.
         B_terminate_with_payload if a[0] as i32 <= 0 => Sys::fail(d::EINVAL_),
         B_terminate_with_payload if a[0] as i32 != proc::self_pid() => {
-            let reason = if a[5] != 0 { unsafe { gstr(a[5]) } } else { c"" };
+            let mut reason_buf = [0; 1024];
+            let reason = if a[5] != 0 { guest_string!(a[5], reason_buf) } else { c"" };
             proc::terminate_with_payload(a[0] as i32, a[1] as u32, a[2], a[6], reason)
         }
         B_terminate_with_payload | B_abort_with_payload => unsafe {
             // abort_with_payload(reason_namespace, reason_code, payload, size, reason_string, flags)
             let str_addr = if num == B_abort_with_payload { a[4] } else { a[5] };
-            let reason = if str_addr != 0 { gstr(str_addr) } else { c"" };
+            let mut reason_buf = [0; 1024];
+            let reason = if str_addr != 0 && bsd_fs::copy_in_path(str_addr, &mut reason_buf) == 0 {
+                cbuf(&reason_buf)
+            } else {
+                c""
+            };
             let exe = cbuf(&*crate::g_exe_path.get());
             logf!(
                 "ikernel: %s (pid %d %s) namespace %llu code %#llx: %s",
@@ -3702,8 +3904,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if !vm::range_in_guest(a[0], 8) || !vm::range_in_guest(a[1], 8) {
                 return Sys::fail(d::EFAULT_);
             }
-            let fsid = ptr::read_unaligned(gp::<i32>(a[0]));
-            let ino = ptr::read_unaligned(gp::<u64>(a[1]));
+            let fsid = guest_get!(a[0], i32);
+            let ino = guest_get!(a[1], u64);
             let dflags = (a[2] as c_int) & !d::O_EVTONLY_;
             let lflags = d::open_flags_to_linux(dflags);
             let destructive = lflags & (O_TRUNC | O_APPEND);
@@ -3805,7 +4007,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         },
         B_fsgetpath | B_fsgetpath_ext => unsafe {
             // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
-            let fsid = ptr::read_unaligned(gp::<[u32; 2]>(a[2]));
+            let fsid = guest_get!(a[2], [u32; 2]);
             let dev = fsid[0] as i32;
             let mut cached = [0u8; path::kMax];
             let mut root_buf = [0u8; crate::diskimage::K_MOUNT_POINT_MAX];
@@ -3840,7 +4042,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if (len as u64) > a[1] {
                 return Sys::fail(d::ENOSPC_);
             }
-            ptr::copy_nonoverlapping(known.as_ptr().cast::<u8>(), gp::<u8>(a[0]), len);
+            if !bsd_sysctl::copy_out(a[0], known.as_ptr().cast(), len) {
+                return Sys::fail(d::EFAULT_);
+            }
             Sys::ok(len as u64)
         },
         B_crossarch_trap => Sys::fail(d::ENOTSUP_),
@@ -3893,6 +4097,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 let res = unsafe {
                     if d::is_read_only_fd(held) {
                         Sys::fail(d::EROFS_)
+                    } else if bsd_fs::fd_write_denied(held) {
+                        Sys::fail(d::EPERM_)
                     } else {
                         let mut st = zeroed::<libc::stat>();
                         if fstat(held, &mut st) != 0 {
@@ -4169,6 +4375,42 @@ mod tests {
     }
 
     #[test]
+    fn bsd_checked_access_and_ioctl_reject_unmapped_records_before_changing_flags() {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let file = f.as_raw_fd() as u64;
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let page = vm::test_guest_page();
+        let mut bad = [1u8; 32];
+        bad[..4].copy_from_slice(&16u32.to_ne_bytes());
+        assert!(bsd_sysctl::copy_out(page, bad.as_ptr().cast(), bad.len()));
+        assert_eq!(bsd(&mut ctx, B_access_extended, &[page, 32, 0, 0]), Sys::fail(d::EINVAL_));
+        assert_eq!(bsd(&mut ctx, B_access_extended, &[page, 65537, 0, 0]), Sys::fail(d::EINVAL_));
+        // SAFETY: the scratch page is unmapped for the fault tests.
+        unsafe {
+            assert_eq!(munmap(gp(page), vm::kPage as usize), 0);
+        }
+        for (num, args) in [
+            (B_access_extended, [page, 32, 0]),
+            (B_ioctl, [file, 0x8004667e, page]),
+            (B_ioctl, [file, 0xc0644e03, page]),
+            (B_ioctl, [file, 0x40046501, page]),
+            (B_fcntl, [file, 50, page]),
+            (B_open, [page, 0, 0]),
+            (B_getrlimit, [8, page, 0]),
+            (B_fsgetpath, [0, 8, page]),
+            (B___mac_syscall, [page, 0, 0]),
+        ] {
+            let mut a = [0u64; 8];
+            a[..3].copy_from_slice(&args);
+            assert_eq!(bsd(&mut ctx, num, &a), Sys::fail(d::EFAULT_), "{num}");
+        }
+        let flags = unsafe { fcntl(file as i32, F_GETFD) };
+        assert_eq!(bsd(&mut ctx, B_change_fdguard_np, &[file, 0, 0, 0, 0, page]), Sys::fail(d::EFAULT_));
+        assert_eq!(unsafe { fcntl(file as i32, F_GETFD) }, flags);
+    }
+
+    #[test]
     fn guest_io_snapshots_vectors_and_validates_every_buffer() {
         use std::os::fd::AsRawFd;
         let f = std::fs::File::open("/dev/zero").unwrap();
@@ -4302,6 +4544,58 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn launch_read_hints_keep_offsets_and_directory_errors() {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open("/proc/self/stat").unwrap();
+        let dir = std::fs::File::open(".").unwrap();
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let page = vm::test_guest_page();
+        // SAFETY: guest scratch mapping for the read-advice record.
+        unsafe {
+            ((page + 8) as *mut u64).write(4096);
+        }
+        for cmd in [44, 45, 101] {
+            let arg = if cmd == 45 { 1 } else { page };
+            assert_eq!(bsd(&mut ctx, B_fcntl, &[file.as_raw_fd() as u64, cmd, arg]), Sys::ok(0));
+            assert_eq!(
+                bsd(&mut ctx, B_fcntl, &[dir.as_raw_fd() as u64, cmd, arg]),
+                if cmd == 45 { Sys::ok(0) } else { Sys::fail(d::EINVAL_) }
+            );
+        }
+        for advice in 0..=3 {
+            assert_eq!(bsd(&mut ctx, B_madvise, &[page + 1, 1024, advice]), Sys::ok(0));
+        }
+        unsafe {
+            assert_eq!(lseek(file.as_raw_fd(), 0, SEEK_CUR), 0);
+            assert_eq!(((page + 8) as *const u64).read(), 4096);
+            munmap(gp(page), vm::kPage as usize);
+        }
+    }
+
+    #[test]
+    fn stat_and_fstat_report_staged_creation_time() {
+        use std::os::fd::AsRawFd;
+        let file = std::env::temp_dir().join(format!("oneios-birth-{}", std::process::id()));
+        let handle = std::fs::File::create_new(&file).unwrap();
+        let name = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        let fd = handle.as_raw_fd();
+        let page = vm::test_guest_page();
+        let stamp = [1_620_000_000i64, 123_456_789i64];
+        // SAFETY: the file, xattr bytes and guest page belong to this test.
+        unsafe {
+            assert_eq!(libc::fsetxattr(fd, bsd_fs::CRTIME_ATTR.as_ptr(), stamp.as_ptr().cast(), 16, 0), 0);
+            assert_eq!(do_stat(&name, true, page, None), Sys::ok(0));
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(do_fstat(fd, page + 512), Sys::ok(0));
+            for addr in [page, page + 512] {
+                let birth = (*gp::<d::stat64_>(addr)).birthtime;
+                assert_eq!([birth.sec, birth.nsec], stamp);
+            }
+            munmap(gp(page), vm::kPage as usize);
+        }
     }
 
     #[test]
@@ -4532,6 +4826,46 @@ mod tests {
     }
 
     #[test]
+    fn ulock_counts_colliding_waiters_and_rechecks_guest_memory() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let page = vm::test_guest_page();
+        let colliders: Vec<_> = (0..)
+            .map(|i| page + i * 4u64)
+            .filter(|&addr| ptr::eq(ulock_stripe(addr), ulock_stripe(page)))
+            .take(18)
+            .collect();
+        for &addr in &colliders {
+            assert_eq!(ulock_waiters(addr, 1), 1);
+        }
+        assert_eq!(ulock_waiters(colliders[1], -1), 0);
+        assert_eq!(ulock_waiters(colliders[17], 1), 2);
+        assert_eq!(ulock_waiters(colliders[17], -1), 1);
+        // SAFETY: isolated guest page, initial word zero. A mismatch
+        // returns the number still waiting at this exact address.
+        unsafe {
+            assert_eq!(do_ulock_wait(2, page, 1, 1000), Sys::ok(1));
+            assert_eq!(do_ulock_wait(1, page, 1, 1000), Sys::ok(0));
+            assert_eq!(do_ulock_wait(5, page, 1 << 32, 1000), Sys::ok(0));
+            assert_eq!(do_ulock_wait(2, page + 1, 0, 1000), Sys::fail(d::EINVAL_));
+            assert_eq!(do_ulock_wake(2, page + 2), Sys::fail(d::EINVAL_));
+            for (i, &addr) in colliders.iter().enumerate() {
+                if i != 1 {
+                    assert_eq!(ulock_waiters(addr, -1), 0);
+                }
+            }
+            assert_eq!(ulock_stripe(page).total.load(Ordering::SeqCst), 0);
+            assert_eq!(do_ulock_wake(0x0100_0002, page), Sys::ok((-(d::ENOENT_ as i64)) as u64));
+            assert_eq!(do_ulock_wait(2, page, 0, 1000), Sys::fail(d::ETIMEDOUT_));
+            assert_eq!(ulock_waiters(page, 0), 0);
+            assert_eq!(mprotect(gp(page), vm::kPage as usize, PROT_NONE), 0);
+            assert_eq!(do_ulock_wait(2, page, 0, 1000), Sys::fail(d::EFAULT_));
+            assert_eq!(do_ulock_wait(5, page, 0, 1000), Sys::fail(d::EFAULT_));
+        }
+    }
+
+    #[test]
     fn ulock_and_eventlink_helpers() {
         assert!(!ulock_shared(1));
         assert!(!ulock_shared(2));
@@ -4589,12 +4923,14 @@ mod tests {
         let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
 
         // Call 180: responsibility_get_pid_responsible_for_pid
+        let policy = page + 768;
+        assert!(bsd_sysctl::copy_out(policy, c"Quarantine".as_ptr().cast(), 11));
         let args180_addr = page;
         let out_pid_addr = page + 64;
         let out_uid_addr = page + 72;
         let args180: [u64; 3] = [1, out_pid_addr, out_uid_addr];
         assert!(bsd_sysctl::copy_out(args180_addr, args180.as_ptr().cast(), size_of_val(&args180)));
-        let r = bsd(&mut ctx, B___mac_syscall, &[c"Quarantine".as_ptr() as u64, 180, args180_addr]);
+        let r = bsd(&mut ctx, B___mac_syscall, &[policy, 180, args180_addr]);
         assert_eq!(r, Sys::ok(0));
         let mut got_pid = 0u64;
         let mut got_uid = 0u64;
@@ -4605,7 +4941,7 @@ mod tests {
         // Non-existent pid returns ESRCH.
         let bad180: [u64; 3] = [99999, out_pid_addr, out_uid_addr];
         assert!(bsd_sysctl::copy_out(args180_addr, bad180.as_ptr().cast(), size_of_val(&bad180)));
-        let r = bsd(&mut ctx, B___mac_syscall, &[c"Quarantine".as_ptr() as u64, 180, args180_addr]);
+        let r = bsd(&mut ctx, B___mac_syscall, &[policy, 180, args180_addr]);
         assert_eq!(r, Sys::fail(d::ESRCH_));
 
         // Call 182: responsibility_get_* (audit token + path + secondary zeroed len)
@@ -4621,7 +4957,7 @@ mod tests {
         assert!(bsd_sysctl::copy_out(sec_len_addr, ptr::from_ref(&sec_cap).cast(), 8));
         let args182: [u64; 10] = [1, 0, tok_addr, plen_addr, pbuf_addr, 0, sec_len_addr, sec_buf_addr, 0, 0];
         assert!(bsd_sysctl::copy_out(args182_addr, args182.as_ptr().cast(), size_of_val(&args182)));
-        let r = bsd(&mut ctx, B___mac_syscall, &[c"Quarantine".as_ptr() as u64, 182, args182_addr]);
+        let r = bsd(&mut ctx, B___mac_syscall, &[policy, 182, args182_addr]);
         assert_eq!(r, Sys::ok(0));
         let mut tok = [0i32; 8];
         let mut sec_out = 99u64;

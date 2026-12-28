@@ -202,10 +202,6 @@ the same day on fix/audio-volume-rt, section 2 "Audio" above).
 
 ### Apple sign-in updates (2026-12-26)
 
-- [AppleAuthStore's native account route](https://github.com/UniXNU/AppleAuthStore/blob/6721554e9f47249c95f2895f1f7b8e636168aee5/compat/AppleAuthStoreCompat.mm#L6037-L6088)
-  (MIT file) is shared by the Apple ID shim's older and asynchronous AMS request handlers.
-  The [OneiOS implementation](sapd.md#native-app-store-sign-in) keeps the headers supplied by AMS
-  and limits routing to the same HTTPS origin. Host-tested only.
 - [AppleAuthStore #10](https://github.com/UniXNU/AppleAuthStore/pull/10)
   ([`6721554`](https://github.com/UniXNU/AppleAuthStore/commit/6721554e9f47249c95f2895f1f7b8e636168aee5),
   MIT file). The OneiOS adaptation in `OneiOSAppleID.mm` preserves the two-argument AuthKit callback and
@@ -214,8 +210,10 @@ the same day on fix/audio-volume-rt, section 2 "Audio" above).
 - [iAuth #6](https://github.com/tiann/iauth/pull/6)
   ([`dc9228b`](https://github.com/tiann/iauth/commit/dc9228b5911317964c0e497ba459767aba7d352a),
   GPL-3.0-or-later). The separate `OneiOSSignInCompat.mm` and `OneiOSSignInRetry.h` adapt the retry
-  limits for native resets and silent renewals. They preserve AuthKit failures and never replay a cached
-  success. Fetch the source with `scripts/setup/get-references.sh iauth`. Host-tested only.
+  limits for native resets and silent renewals (kept **off by default** and opt-in via
+  `ONEIOS_APPLEID_SIGNIN_RETRY_LIMIT=1` because default throttling stalled Apple ID sign-in and triggered
+  "An Unknown Error Occurred"). They preserve AuthKit failures and never replay a cached success. Fetch the
+  source with `scripts/setup/get-references.sh iauth`. Host-tested only.
 
 ### The ios-sweet fork network
 

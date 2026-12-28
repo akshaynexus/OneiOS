@@ -19,7 +19,7 @@ use crate::kevent;
 use crate::lock::{futex_call, Hold, Lock};
 use crate::qos;
 use crate::signals::{
-    create_host_thread, current_thread, end_if_terminating, guest_signals_set_mask, log_stragglers, set_pthread_made,
+    create_guest_thread, current_thread, end_if_terminating, guest_signals_set_mask, log_stragglers, set_pthread_made,
     stop_exec_siblings, thread_prepare, thread_retire, threads_retired_reset, ThreadHost,
 };
 use crate::sys::{FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
@@ -283,6 +283,10 @@ fn set_thread_nice(tid: c_int, nice: c_int) {
     }
 }
 
+pub(crate) fn reset_helper_nice() {
+    set_thread_nice(0, current_process_sched_tier().baseline_nice());
+}
+
 /// Applies the QoS-mapped Linux nice for `pthread_priority_t` `pp` to the calling thread.
 /// Intended for `bsdthread_ctl` QoS updates without requiring `CAP_SYS_NICE`.
 pub fn apply_qos_nice_for_priority(pp: u64) {
@@ -424,7 +428,7 @@ fn start_thread(s: Start) -> c_int {
     g_starting.fetch_add(1, Ordering::SeqCst);
     let e = detached_attr(|attr| {
         let mut t: libc::pthread_t = 0;
-        create_host_thread(&mut t, attr, host_thread_main, s.cast())
+        create_guest_thread(&mut t, attr, host_thread_main, s.cast())
     });
     if e != 0 {
         g_starting.fetch_sub(1, Ordering::SeqCst);
@@ -1660,7 +1664,7 @@ mod tests {
         let start = |which: usize| {
             READY.store(0, Ordering::SeqCst);
             let mut t: libc::pthread_t = 0;
-            assert_eq!(create_host_thread(&mut t, ptr::null(), blocked_main, which as *mut c_void), 0);
+            assert_eq!(crate::signals::create_host_thread(&mut t, ptr::null(), blocked_main, which as *mut c_void), 0);
             while READY.load(Ordering::SeqCst) == 0 {
                 futex(&READY, FUTEX_WAIT_PRIVATE, 0);
             }
@@ -1828,6 +1832,31 @@ mod tests {
         assert_eq!(dequeue_best_pending(&mut pending, &mut n, false).unwrap().wl_id, 3);
         assert_eq!(dequeue_best_pending(&mut pending, &mut n, false).unwrap().wl_id, 2);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn only_host_helpers_reset_to_process_baseline() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        extern "C" fn read_nice(_: *mut c_void) -> *mut c_void {
+            // SAFETY: getpriority with tid zero queries only the calling thread.
+            unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) as isize as *mut c_void }
+        }
+        select_process_tier(b"/Applications/PosterBoard.app/PosterBoard");
+        let before = read_nice(ptr::null_mut()) as isize;
+        let baseline = current_process_sched_tier().baseline_nice() as isize;
+        for (start, expected) in
+            [(crate::signals::create_host_thread as fn(_, _, _, _) -> _, baseline), (create_guest_thread, before)]
+        {
+            let mut t = 0;
+            let mut result = ptr::null_mut();
+            assert_eq!(start(&mut t, ptr::null(), read_nice, ptr::null_mut()), 0);
+            // SAFETY: successfully created a joinable thread just above.
+            assert_eq!(unsafe { libc::pthread_join(t, &mut result) }, 0);
+            assert_eq!(result as isize, expected);
+            assert_eq!(read_nice(ptr::null_mut()) as isize, before);
+        }
     }
 
     #[test]

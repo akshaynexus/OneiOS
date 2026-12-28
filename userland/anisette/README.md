@@ -11,13 +11,18 @@ It runs **on by default** (owner decision); the runtime off switch is the
 boot-arg `oneios-anisette=0` (which stops the binary being staged), and
 `oneios-fpdec=0` disables only the FairPlay endpoints.
 
+For each HTTPS request the provider tries each IPv4 address once, with at most
+four TCP attempts sharing a four-second connect budget before URLSession fallback.
+DNS, TLS and response processing can still take longer. The host tests cover
+the connect budget. The S25 sign-in result remains unverified.
+
 ## Files
 
 | File | License | Origin |
 | --- | --- | --- |
 | `oneios_anisetted.mm` | MIT | `anisetted/unixnu_anisetted.mm`, adapted for OneiOS |
 | `anisetted_http.h` | MIT | `anisetted/anisetted_http.h`, adapted |
-| `auth_native.h` | MIT | Native account request matching from the same header, shared with the Apple ID shim |
+| `auth_native.h` | MIT | Native account request matching from the same header |
 | `fpdec.c`, `fpdec.h` | MPL-2.0 | `anisetted/fpdec.c` / `.h` (offline FairPlay decryptor) |
 | `apple-auth-store-v1-md.patch` | (applies to apple-auth, MIT) | kept verbatim; applied to the pinned apple-auth checkout at build time |
 | `com.oneios.anisetted.plist` | MIT | `anisetted/org.unixnu.anisetted.plist`, adapted |

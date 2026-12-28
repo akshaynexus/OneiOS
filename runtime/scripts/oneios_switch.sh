@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# Native iOS prepares a root-only Wi-Fi network picker before the stage hides Android data.
 # iKernel takeover tries a temporary speaker volume handoff. ONEIOS_AUDIO_HOST_VOLUME=keep disables it.
 # The OneiOS session: One UI's framework stops and xnuhost (XNU as a process,
 # from the OneiOS runtime package) starts with the staged image or a verified native root.
@@ -12,6 +13,7 @@
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
 # --check only validates an installed root or the inputs for that preparation.
 # An installed 24B156 or 24C69 iKernel root can run after hosted image removal.
+# macOS roots under /data are checked inside the stage that replaces /data at takeover.
 # Automatic phone profiles require iKernel, DRM takeover and hardware Metal.
 # ONEIOS_GPU_UNSUPPORTED identifies a known device or a confirmed Metal requirement failure before takeover.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
@@ -22,7 +24,7 @@
 #   oneios_switch.sh --stop-loop X (internal) keeps One UI's zygote (and the takeover's stops) stopped; X: xnuhost, for --prop-wait
 #   oneios_switch.sh --bootui   (internal) the boot screen's stage line, from xnuhost's log
 #   oneios_switch.sh --usb-watch (internal) keeps adb on the USB gadget through the session
-#   oneios_switch.sh --cpu-cap  (internal) the Android takeover's CPU cap (session-mode=takeover only)
+#   oneios_switch.sh --cpu-cap  (internal) takeover CPU cap, including SM-S948B lrp and CPU/GPU junction limits
 #   oneios_switch.sh --takeover-stops (tests only) the Android takeover's stops against a fake phone
 #
 # The session mode (docs/oneios.md, "Android takeover"; OneiOS's oneos/interface.md 4a): session-mode=hosted, the
@@ -543,6 +545,9 @@ stage_checks() {
         I_FORMAT=ikernel-macos I_VERSION=macOS I_BUILD=ikernel
         return 0
     fi
+    if [ "$ENGINE" = ikernel ] && [ "$(takeover_conf ikernel-os)" = macos ] && [ -n "$(takeover_conf ikernel-root)" ]; then
+        refuse "macOS root is unavailable in the session: check ikernel-root or prepare macOS in One UI"
+    fi
     if [ "$ENGINE" = ikernel ] && [ -d "$STAGE/ikernel-root" ] && hosted_image_absent; then
         native_ios_stage
         return 0
@@ -830,11 +835,15 @@ read_host_info() {
     HOST_RAW=$("$@" 2>&1 </dev/null)
     HOST_RC=$?
     HOST_INFO=$(printf '%s\n' "$HOST_RAW" | grep -m1 '^host-info: ')
-    case "$HOST_INFO" in
-        "host-info: device=automatic takeover=untested engine=ikernel metal=required "*)
-            [ "$HOST_RC" = 0 ] || refuse "automatic profile detection failed"
-            AUTOMATIC=1 ;;
-        "host-info: device=automatic "*) refuse "automatic profiles require a runtime with iKernel and hardware Metal enforcement" ;;
+    # Keep the automatic app handshake and GPU checks when a phone gains a named iKernel-only profile.
+    host_profile=${HOST_INFO#host-info: device=}
+    case "${host_profile%% *}" in
+        automatic|galaxy-s22|redmagic-11-pro-plus)
+            [ "$HOST_RC" = 0 ] || refuse "host profile detection failed"
+            case "${host_profile#* }" in
+                "takeover=untested engine=ikernel metal=required "*) AUTOMATIC=1 ;;
+                *) refuse "these profiles require a runtime with iKernel and hardware Metal enforcement" ;;
+            esac ;;
     esac
 }
 engine_select() {
@@ -1012,14 +1021,13 @@ macos_ikernel_root_detect() {
     [ "$ENGINE" = ikernel ] || return 1
     _mr=$(takeover_conf ikernel-root)
     [ -n "$_mr" ] || return 1
+    # --inner replaces /data with the stage. Never approve a host-only
+    # fallback that the loader cannot see after that bind (#648).
+    case "$_mr/" in /data/../*|/data/*/../*) return 1 ;; esac
     case "$_mr" in
         "$STAGE"/*) _mhost="$_mr" ;;
         /data/local/tmp/oneios/*) _mhost="$STAGE/${_mr#/data/local/tmp/oneios/}" ;;
-        /data/*)
-            _stage_path="$STAGE/${_mr#/data/}"
-            if [ -d "$_stage_path" ]; then _mhost="$_stage_path"
-            elif [ -n "$T" ]; then _mhost="$T$_mr"
-            else _mhost="$_mr"; fi ;;
+        /data/*) _mhost="$STAGE/${_mr#/data/}" ;;
         /*)
             if [ -n "$T" ]; then
                 case "$_mr" in "$T"/*) _mhost="$_mr" ;; *) _mhost="$T$_mr" ;; esac
@@ -1419,7 +1427,8 @@ check_known_mali() {
         NR == 1 {
             model = toupper($0)
             sub(/^(SAMSUNG )?(SM[-_ ]?)?/, "", model)
-            if (model ~ /^[AX][0-9][0-9][0-9]([A-Z]1?|0)?(\/DSN?)?$/) code = substr(model, 1, 4)
+            if (model ~ /^A(075|245)F(\/DSN?)?$/) code = substr(model, 1, 5)
+            else if (model ~ /^[AX][0-9][0-9][0-9]([A-Z]1?|0)?(\/DSN?)?$/) code = substr(model, 1, 4)
         }
         NR == 2 { print code ":" tolower($0) }')
     case "$_m_id" in
@@ -1427,7 +1436,7 @@ check_known_mali() {
             unsupported_metal "Galaxy A34 (Mali-G68 MC4) lacks shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
         A266:*|*:a26x|X510:*|*:gts9fewifi)
             unsupported_metal "Mali-G68 lacks shaderInt64 and shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
-        X115:*|*:gta9|A165:*|*:a16|A175:*|*:a17)
+        X115:*|*:gta9|A165:*|*:a16|A175:*|*:a17|A075F:*|*:a07|A245F:*|*:a24)
             unsupported_metal "This Mali-G57 MC2 driver lacks a required Vulkan feature or compute limit." ;;
         A336:*|*:a33x)
             unsupported_metal "Galaxy A33 (Mali-G68) reports Vulkan 1.1. Hardware Metal needs Vulkan 1.3." ;;
@@ -1594,7 +1603,8 @@ takeover_checks() {
 
 # The Android takeover's CPU cap (--cpu-cap) uses two independent readings in tenths of a degree C. The case sensor
 # (Samsung's lrp; the board thermistor where there is none) applies the reversible cap already used by the app's
-# takeover path: 45/47/50 C, with 2 C hysteresis, at 80/65/50 % of each policy's top. The cell
+# takeover path: 45/47/50 C (42/44/46 C on SM-S948B iKernel with lrp), with 2 C hysteresis,
+# at 80/65/50 % of each policy's top. The cell
 # (power_supply/battery/temp) caps at 80 % at 50 C and 60 % at 52 C. At 55 C it requests return to One UI
 # and holds the cap until the session ends. Case levels and battery levels 1-2 recover one step after three
 # readings 2 C below the holding threshold. S26 junction caps recover independently after 24 quarter-second ticks.
@@ -1614,11 +1624,11 @@ cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
     elif [ $cl_b -ge 500 ]; then LV=1
     else LV=0; fi
 }
-cap_case_level() { # <case> <margin>, tenths of a degree: LV; matches app/switcher/assets/oneos_switch.sh
+cap_case_level() { # <case> <margin>, tenths of a degree: LV
     cl_b=$(($1 + $2))
-    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge 500 ]; then LV=3
-    elif [ $cl_b -ge 470 ]; then LV=2
-    elif [ $cl_b -ge 450 ]; then LV=1
+    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge "$CASE_L3" ]; then LV=3
+    elif [ "$cl_b" -ge "$CASE_L2" ]; then LV=2
+    elif [ "$cl_b" -ge "$CASE_L1" ]; then LV=1
     else LV=0; fi
 }
 cap_pct() { # choose the stricter percentage, battery wins ties
@@ -1919,7 +1929,7 @@ case "$MODE" in
         csay() { echo "$(date '+%F %T') cpu-cap: $*"; }
         CASE_F="$T/sys/class/power_supply/battery/lrp" CASE_N=lrp
         [ -r "$CASE_F" ] || CASE_F="$T/sys/class/sec/sec-ap-thermistor/temperature" CASE_N=sec-ap-thermistor
-        CASE_POLICY=standard
+        CASE_POLICY=standard CASE_L1=450 CASE_L2=470 CASE_L3=500
         if [ "$(getprop ro.product.model)" = SM-S931B ]; then
             CASE_POLICY=off
             case "$(takeover_conf s25-case-cpu-cap):$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" in
@@ -2023,6 +2033,11 @@ case "$MODE" in
         SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0 SOC_LOW=0
         if [ -s "$CTL/base/s26-soc-policy" ]; then
             SOC_ON=1
+            # #650: the enclosure stayed above 42 C for minutes below the 70 C junction trip.
+            # Use the thermal bridge's moderate/heavy/trapping case steps only with Samsung lrp.
+            if [ "$CASE_N" = lrp ]; then
+                CASE_POLICY=s26-lrp CASE_L1=420 CASE_L2=440 CASE_L3=460
+            fi
             SOC_ZONES=$(soc_zones)
         fi
         soc_tick() {
@@ -3413,7 +3428,7 @@ if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
     fi
     echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
 fi
-# The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; only battery level 3 asks for return.
+# The Android takeover's CPU cap: model-specific case policy, battery 50/52/55 C.
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
 if [ "$SMODE" = takeover ]; then
@@ -3467,6 +3482,18 @@ return_asked && end_for_return "xnuhost was started"
 
 echo "=== [4/5] $(date +%T) Starting xnuhost ==="
 if [ "$ENGINE" = ikernel ]; then screen status "Starting iKernel"; else screen status "Starting xnuhost"; fi
+# xnuhost cannot read One UI's /data once --inner mounts the stage over it.
+# Prepare only picker metadata in the root-only control directory. The control
+# link shares names with iOS only on request. Failure must never prevent a boot.
+rm -f "$CTL/wifi-choices.json"
+if [ "$ENGINE" = ikernel ] && [ -z "$MACOS_IKERNEL_ROOT" ] && [ "${ONEIOS_GUEST_OS:-ios}" = ios ]; then
+    case "$(takeover_conf ikernel-os)" in
+        ''|ios|auto)
+            "$STAGE/runtime/$R_XNUHOST" --prepare-wifi-picker >/dev/null 2>&1 ||
+                echo "Saved Wi-Fi picker unavailable"
+            ;;
+    esac
+fi
 # A new mount namespace made from init's; --inner binds the stage over /data
 # there and execs xnuhost, so the pid it writes is xnuhost's own.
 "$BB" setsid "$BB" unshare -m /system/bin/sh "$SELF" --inner </dev/null >>"$SESSION/xnuhost.log" 2>&1 &

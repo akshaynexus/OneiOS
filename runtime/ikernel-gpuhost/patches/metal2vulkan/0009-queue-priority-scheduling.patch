@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 226047a369daae0494ccf7a6bd045e5956ab058c Mon Sep 17 00:00:00 2001
 From: OneiOS maintainers <oneios@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:31:36 +0530
 Subject: [PATCH] OneiOS: add QueuePriority scheduling on the shared VkQueue
@@ -17,8 +17,13 @@ wallpaper/thumbnail queues on the device's single VkQueue.
   higher-priority queue waits on an event signaled by a lower-priority
   queue, preventing priority inversion on shared IOSurface fences.
 ---
+ crates/metal2vulkan-runtime/src/lib.rs    |   2 +-
+ crates/metal2vulkan-runtime/src/queue.rs  |  32 ++++
+ crates/metal2vulkan-runtime/src/submit.rs | 212 ++++++++++++++++++----
+ 3 files changed, 210 insertions(+), 36 deletions(-)
+
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index 091419ddb..234b8436f 100644
+index 091419ddb6ccf1ee465700f5f15fc4cbfc430c59..234b8436f12fbabdaa769bebe0fc4b3743996988 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -191,7 +191,7 @@ pub use pass::{
@@ -31,7 +36,7 @@ index 091419ddb..234b8436f 100644
  pub use render_encoder::{
      IndexBuffer, KeptWhole, PassCut, PatchIndexBuffers, RenderCommandEncoder, ScissorRect,
 diff --git a/crates/metal2vulkan-runtime/src/queue.rs b/crates/metal2vulkan-runtime/src/queue.rs
-index 456c4dd63..5a090ab90 100644
+index 456c4dd6318327d84bd2f538dd5e82133ed78bba..5a090ab908643c109e6e92ca715117e21d9feff7 100644
 --- a/crates/metal2vulkan-runtime/src/queue.rs
 +++ b/crates/metal2vulkan-runtime/src/queue.rs
 @@ -8,6 +8,25 @@ use crate::fault::Recent;
@@ -95,7 +100,7 @@ index 456c4dd63..5a090ab90 100644
              })
          });
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index eda12548f..d637b8755 100644
+index eda12548fee1dfb298541b1b1f3b029caa61eff2..d637b8755349cac74134211ab48886cc50e176ea 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -86,7 +86,7 @@ use crate::fill;

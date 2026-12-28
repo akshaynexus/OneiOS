@@ -14,16 +14,31 @@ discrete hardware device and rejects CPU, virtual and known software drivers. Th
 live DRM link and the [hardware readiness message](../runtime/ikernel-gpuhost/PROTOCOL.md) before
 launching iKernel. Failure ends setup and the normal return path restores Android.
 
+The [Camera2 preview service](https://github.com/tiann/iDroid/commit/826e0b9e)
+uses the identity of the process that answered the Reims handshake. Closing
+the handshake socket leaves the preview available. If that process exits,
+IOKit stops advertising `AppleCamera/iDroidCamera` while the supervisor
+returns to Android. NativeMetal and sessions without a GPU host keep
+their existing discovery behavior. Host tests covered peer exit and registry
+lookup. The effect on a live camera session is unverified.
+
 **GPU not supported** means the current GPU and driver cannot supply the hardware Metal features
 the automatic profile requires. On the [Galaxy A34](https://github.com/akshaynexus/OneiOS/issues/614),
 the Mali-G68 MC4 driver lacked `shaderOutputLayer` and allowed 512 compute workgroup invocations
 where Metal2Vulkan requires 1024. The [Galaxy Tab A9](https://github.com/akshaynexus/OneiOS/issues/613)
 reported Vulkan 1.3 and still failed the check. A Vulkan version alone cannot establish support.
 
-OneOS checks known models and codenames before setup. Unlisted devices still get a hardware
-check. The runtime flags confirmed incompatibilities with `ONEIOS_GPU_UNSUPPORTED` while Android
+OneiOS checks known models and codenames before setup. The automatic runtime profile also
+rejects the [Galaxy A07](https://github.com/akshaynexus/OneiOS/issues/620) (`SM-A075F`, `a07`)
+and [Galaxy A24](https://github.com/akshaynexus/OneiOS/issues/640) (`SM-A245F`, `a24`)
+before launching the GPU host. Other variants still get a hardware check.
+The runtime flags confirmed incompatibilities with `ONEIOS_GPU_UNSUPPORTED` while Android
 is still running. Follow [Mali support in #549](https://github.com/akshaynexus/OneiOS/issues/549)
 for these refusals. If a helper is missing or the check times out, investigate that error separately.
+
+On the [Snapdragon S22](s22.md#galaxy-s22-vulkan-checks), Android's Vulkan 1.1
+declaration describes the system driver. On SCG13 and SM-S9010 with matching SM8450 hardware the app
+defers to the live Metal check because iKernel can use the bundled Turnip driver.
 
 Check for `reims-vgpu: hardware Metal via Vulkan on`, `gpu-host: hardware Metal ready on @oneios-ikernel-gpu`
 and `ikernel: scanout: first flip committed`. A GPU node or a standalone self-test cannot prove a working
@@ -125,6 +140,26 @@ pacing as the S24 Ultra. It bounds work before rendering when a previous
 frame is still queued. Event-bearing swaps keep their fence handling.
 Compare `SwapBegin` paced and timed-out counts, coalesced swaps and KMS
 intervals. Use `ikernel-swap-pacing=0` to restore unrestricted submission.
+
+When the GPU host is not showing the front buffer, a two-buffer compositor can
+need the front back before its next render fence can fire. Within 100 ms of a
+presentation attempt, the native swap worker can retire that front before waiting
+on superseded evented swaps. It requires a valid replacement layout, preserves
+fence order and notifies a reader that missed the front during retirement.
+Host scanout, blank barriers and ordinary unfenced swaps keep their existing path.
+
+For a cold foreground app, iKernel sends `FRAME_THREAD` kind 2 after any
+suspended start. The GPU host verifies the peer's main thread and requests
+ADPF headroom on the hint worker. The 100 ms guest minimum ends early once
+the new app supplies a measured frame. Requests are rate limited to one per
+100 ms. `ikernel-features=-frame-hint` suppresses the request.
+
+With HomeCores active, that app's main thread can use the faster cores in
+its current cpuset for up to 1.5 seconds. Clones and forked children retain
+the original mask. Explicit program affinity takes precedence. Disable
+this placement with `ikernel-features=-home-cores`. Thermal limits and
+the return guard stay in effect. Host tests cover these paths. Cold start
+latency on a phone remains unmeasured.
 
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
@@ -3785,6 +3820,28 @@ keeps the colour input exchange for `BGR10_XR` and its sRGB twin only, and raise
 after it for a `BGRA10_XR` fetch blend. Host-tested only, not booted. On the S26 Ultra, compare the
 screens that showed swapped colours, then check XR content such as HDR photos, the Weather app and
 Lock Screen wallpapers on the S24 Ultra and the S25.
+
+### In-place colour reads and texture tests on Turnip
+
+Three translator patches cut fragment work on Turnip. Each has its own switch, read from the GPU
+host's environment, and is off unless a device row sets it.
+
+- [Userland 0010](../userland/metal/ikernel-patches/metal2vulkan/0010-skip-texture-tests-no-binding-needs.patch),
+  `METAL2VULKAN_PLAIN_TEXTURES=1`: a pipeline leaves out the extended-range and pixel-coordinate
+  tests when no texture or sampler the draw binds needs them.
+- [Userland 0011](../userland/metal/ikernel-patches/metal2vulkan/0011-read-a-colour-input-once.patch),
+  `METAL2VULKAN_FETCH_ONCE=1`: a pass's own colour is read once for the uses that read dominates.
+- [Userland 0012](../userland/metal/ikernel-patches/metal2vulkan/0012-order-every-pipeline-of-an-ordered-subpass.patch),
+  `METAL2VULKAN_RASTER_ORDER=all`: every pipeline of an ordered subpass is ordered, so only a
+  rendering's first in-place read waits on a barrier.
+- [Userland 0013](../userland/metal/ikernel-patches/metal2vulkan/0013-copy-linear-bgra-attachments-on-turnip.patch):
+  on the Adreno 730 with Turnip a BGRA8 render target that its own pass may read is drawn as an optimal image and copied,
+  not laid linear in place. Without it, iOS screenshots on the Galaxy S22 Ultra had red and blue exchanged
+  outside glass. This one has no setting. Other Turnip devices keep the linear image.
+
+The `galaxy-s22-ultra` row sets all three. On SM-S908U1 (Adreno 730, 1440x3088) they cut the mean GPU
+time of a heavy job by 6% in the Today View, 7% while opening apps and 8% while swiping, in an
+off, on, on, off run on 2026-12-20. That was on the previous translator base; this one is not measured.
 
 ### GPU role and utilization
 

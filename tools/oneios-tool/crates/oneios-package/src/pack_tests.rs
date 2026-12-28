@@ -72,6 +72,31 @@ fn optional_boot_guard_and_passcode_require_their_own_dylib_identities() {
     )
     .unwrap();
     check(&root).unwrap();
+    let installer = guest.join(IKERNEL_INSTALLER);
+    std::fs::write(&installer, signed_macho("idroid-installd", MH_EXECUTE, true, b"old").0).unwrap();
+    assert!(matches!(check(&root), Err(Stop::Refused(_))));
+    std::fs::write(&installer, signed_macho("idroid-installd", MH_EXECUTE, true, b"kern.oneios_jailbreak").0).unwrap();
+    check(&root).unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|file| file == (IKERNEL_INSTALLER, 0o755)));
+    let bar = guest.join(IKERNEL_STATUS_BAR);
+    std::fs::write(&bar, signed_macho("org.oneios.BootGuard", MH_DYLIB, true, b"wrong").0).unwrap();
+    assert!(matches!(check(&root),Err(Stop::Refused(text)) if text.contains("org.oneios.StatusBar")));
+    std::fs::write(&bar, signed_macho("org.oneios.StatusBar", MH_DYLIB, true, b"bar").0).unwrap();
+    check(&root).unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|file| file == (IKERNEL_STATUS_BAR, 0o755)));
+    let guard = guest.join(IKERNEL_BOOT_GUARD);
+    std::fs::create_dir_all(guard.parent().unwrap()).unwrap();
+    std::fs::write(&guard, signed_macho("org.oneios.BootGuard", MH_DYLIB, true, b"guard").0).unwrap();
+    check(&root).unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|file| file == (IKERNEL_BOOT_GUARD, 0o755)));
+    let passcode = guest.join(IKERNEL_PASSCODE);
+    std::fs::create_dir_all(passcode.parent().unwrap()).unwrap();
+    std::fs::write(&passcode, signed_macho("org.oneios.Passcode", MH_DYLIB, true, b"passcode").0).unwrap();
+    check(&root).unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|file| file == (IKERNEL_PASSCODE, 0o755)));
+    std::fs::write(&passcode, signed_macho("org.oneios.VPNAuth", MH_DYLIB, true, b"wrong").0).unwrap();
+    assert!(matches!(check(&root), Err(Stop::Refused(text)) if text.contains("org.oneios.Passcode")));
+    std::fs::remove_file(passcode).unwrap();
     for (relative, identity) in
         [(IKERNEL_BOOT_GUARD, "org.oneios.BootGuard"), (IKERNEL_PASSCODE, "org.oneios.Passcode")]
     {

@@ -31,6 +31,16 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > **Follow long jobs via logs, not polling (2026-11-25).** Use the environment's job monitor when available.
 > Read the result and exit status before reporting success or failure.
 
+> **Report live progress with `akcode-progress` when AK Code is available (2026-12-27).** When running under AK Code
+> (`T3CODE_PROGRESS_URL`, `AKCODE_PROGRESS_URL`, or `T3CODE_THREAD_ID` is set), run long-running `oneios-tool`
+> commands (`build`, `release`, `phone stage|pull-data|gsi flash`, `fwprep`) with progress reporting active — use the
+> default or `--progress text` (`oneios-tool build --progress text ...`, `oneios-tool release ... --progress text`) and
+> preserve the `T3CODE_*` / `AKCODE_*` environment variables so live stages, percentages, and ETAs stream automatically
+> to AK Code and emit throttled `[oneios progress]` lines on `stderr`. Do not pass `--progress off`, `--progress json`,
+> `--quiet`/`-q`, `--json`, or `AKCODE_PROGRESS=0` unless machine-readable output is required. Wire any new
+> long-running Rust subcommand or subprocess wrapper through `oneios_common::progress` (`akcode-progress`) rather than
+> running silent ad-hoc shell loops.
+
 > **Always skip the tests lane in releases (2026-12-11).** Build releases with
 > `oneios-tool release VERSION --skip-tests`: host tests are run and fixed separately before the release,
 > never as a release lane. The runtime lane's own package and auth add-on checks still run.
@@ -46,6 +56,17 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > When a PR fixes issues, include GitHub closing keywords (`Closes #N` / `Fixes #N`) in the PR description so merging
 > closes them automatically. In PRs, technical docs and handoffs, distinguish host tests from phone boots.
 > Name the devices tested and include the evidence for each result.
+
+> **Galaxy A series and iKernel (2026-12-27).** OneiOS does not officially support iKernel on Samsung Galaxy
+> A-series phones. During issue triage, including after releases, check the model, engine, latest comments and
+> linked PRs. Reply once that the device is unsupported and close individual A-series iKernel reports and
+> support requests as **not planned**. Verify the closure and unlink the issue. A community boot or an
+> automatic profile alone does not establish support.
+>
+> Keep a report open when a project PR is adding support for that model. Review support PRs on their merits.
+> Once a support PR lands, check what it covers before applying this rule. Assess hosted XNU, mixed-device
+> trackers and bugs affecting supported phones separately. If the device or engine is unclear, check the
+> evidence before closing.
 
 > **Review open issues after every release (2026-12-26).** Once the release is public, automatically review all
 > open GitHub issues in this repository, including older reports. Read each report and its latest comments.
@@ -125,6 +146,11 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
   they replace, and skip patches already included in the pinned source. If the workflow cannot apply the series,
   fix the workflow or the affected individual patches. Verify the series applies cleanly from the pinned base
   before committing or pushing. Any temporary combined diff must stay in ignored build output.
+- **Prefer xtool for cross-compilation.** When xtool and a compatible SDK are installed, use them to
+  cross-compile iOS and other supported apps from source. Check `xtool sdk status` and `swift sdk list`.
+  Keep app builds in `oneios-tool`, using the xtool Darwin SDK with Swift and Clang as appropriate.
+  Respect explicit SDK overrides. Document any target or component that still requires another toolchain
+  or a prebuilt dependency and verify the resulting app bundle.
 - **One Rust build interface (2026-12-04).** Every new build step and its orchestration belongs in the Rust
   `tools/oneios-tool` crates. Do not add a Bash, Python, or second-language build entry point, and do not leave two
   competing ways to build the same component. Each component must work both as a standalone

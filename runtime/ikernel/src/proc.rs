@@ -119,7 +119,7 @@ pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GI
 /// for every caller, persona(2) and the task's bank voucher alike.
 pub const kNoPersona: u32 = 0xffffffff;
 pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
-pub const kMobilePersona: u32 = 501;
+pub const kMobilePersona: u32 = 1000;
 
 /// Process metadata for KERN_PROC_PID and proc_info, read in one table lookup.
 /// An exited one stays in the table until its parent reaps it.
@@ -191,6 +191,17 @@ pub fn owns_exit(tid: u32) -> bool {
 }
 
 fn fork_guest(child_pid: i32) -> libc::pid_t {
+    fork_guest_inner(child_pid, false)
+}
+
+fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
+    crate::loader::readahead::before_fork();
+    // Spawn replaces the inherited VM immediately. Only fork duplicates
+    // the caller's System V attachments in the guest table.
+    let Some(_segments) = crate::sysv_shm::before_fork(inherit_segments.then_some(child_pid)) else {
+        set_errno(libc::ENOMEM);
+        return -1;
+    };
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
     let aio = crate::bsd_aio::before_fork();
@@ -207,12 +218,14 @@ fn fork_guest(child_pid: i32) -> libc::pid_t {
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
+    let fsevents = crate::fsevents::before_fork();
     crate::bsd_net::utun::before_fork();
     // Snapshot branch sites, RX permissions and their shared-cache pools together.
     let patches = crate::loader::PacgaLockGuard::lock();
     let (child, saved_errno) = aio.fork();
     drop(patches);
     crate::bsd_net::utun::after_fork(child == 0);
+    fsevents.after_fork(child == 0);
     gnss.after_fork(child == 0);
     drop(grants);
     drop(placement);
@@ -222,6 +235,7 @@ fn fork_guest(child_pid: i32) -> libc::pid_t {
         // host fork. Reset before any helper can take a shared lock.
         EXIT_OWNER.store(0, Ordering::Relaxed);
         shm::reset_after_fork();
+        crate::loader::readahead::after_fork_child();
     }
     trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
@@ -232,6 +246,9 @@ fn fork_guest(child_pid: i32) -> libc::pid_t {
     crate::baseband::after_fork(child == 0);
     battery::after_fork(child == 0);
     crate::bsd::exec_pipes::after_fork(pipes, child == 0);
+    if child < 0 && inherit_segments {
+        crate::sysv_shm::release(child_pid);
+    }
     set_errno(saved_errno);
     child
 }
@@ -359,9 +376,10 @@ struct Proc {
     sandbox_bypass: AtomicBool,
     child_exited: AtomicU32, // nonzero when a child exited (for lock-free SIGCHLD autoreap)
     container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX],
+    container_from_env: bool, // HOME hint only, guarded by the process table lock
     pending_container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX], // targeted, never inherited
-    coalition_id: [u64; 2],                                    // resource (0) and jetsam (1) coalition ids (inherited)
-    task_role: i32,                          // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
+    coalition_id: [u64; 2],   // resource (0) and jetsam (1) coalition ids (inherited)
+    task_role: i32,           // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
     task_suppression: TaskSuppressionPolicy, // TASK_SUPPRESSION_POLICY (macOS); reset on exec
     tcp_rx_bytes: AtomicU64,
     tcp_tx_bytes: AtomicU64,
@@ -575,6 +593,7 @@ unsafe fn take_task(p: *mut Proc) -> c_int {
     // SAFETY: caller holds g->lock and p is a valid Proc slot.
     unsafe {
         crate::sysv_sem::release((*p).pid); // SEM_UNDO of a process that was killed
+        crate::sysv_shm::release((*p).pid);
         if (*p).task_gone {
             return -1;
         }
@@ -841,6 +860,7 @@ const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
 const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
 const kPasscodeDylibPath: &CStr = c"/usr/local/lib/liboneios-passcode.dylib";
 const kFaceIdDylibPath: &CStr = c"/usr/local/lib/liboneios-faceid.dylib";
+const STATUS_BAR_PATH: &CStr = c"/usr/libexec/idroid-status-bar.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
@@ -900,6 +920,8 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/Applications/Weather.app/Extensions/WeatherWidget.appex/WeatherWidget"
         | b"/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace"
         | b"/Applications/Music.app/Music"
+        // iOS 27.3 (24C69) has accountsd at the framework's root; App Store sign-in is signed inside it.
+        | b"/System/Library/Frameworks/Accounts.framework/accountsd"
         | b"/System/Library/Frameworks/Accounts.framework/Support/accountsd"
         | b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored"
         | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
@@ -1085,9 +1107,11 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots])
             }
         }
     }
-    if let Some(shim) = wants_passcode_dylib(path, HAVE_PASSCODE.load(Ordering::Relaxed)) {
-        out[n] = shim;
-        n += 1;
+    if n < out.len() {
+        if let Some(shim) = wants_passcode_dylib(path, HAVE_PASSCODE.load(Ordering::Relaxed)) {
+            out[n] = shim;
+            n += 1;
+        }
     }
     if HAVE_FACE_ID.load(Ordering::Relaxed) && wants_passcode_dylib(path, true).is_some() && n < out.len() {
         out[n] = kFaceIdDylibPath.to_bytes();
@@ -1113,6 +1137,32 @@ fn claim_springboard_guard(ticket: &AtomicU32, program: &[u8], build: &CStr) -> 
 
 fn wants_vpn_auth_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
     (exists && path == b"/usr/libexec/nehelper").then_some(kVpnAuthDylibPath.to_bytes())
+}
+
+fn status_bar_selected(path: &[u8], notch: bool, scale: u32, explicit: bool) -> bool {
+    path == crate::home_cores::kSpringBoard && notch && scale == 2 && !explicit
+}
+
+fn image_dylibs(
+    program: &CStr,
+    env: &[CString],
+    added: &[*const c_char],
+    out: &mut [&'static [u8]; kServiceDylibSlots],
+) -> usize {
+    let n = service_dylibs(program, out);
+    // The existing profile-specific SpringBoard helpers take precedence.
+    if n != 0 || program.to_bytes() != crate::home_cores::kSpringBoard {
+        return n;
+    }
+    let explicit =
+        env_has_key(added, kDyldInsertPrefix) || env.iter().any(|s| s.to_bytes().starts_with(kDyldInsertPrefix));
+    if status_bar_selected(program.to_bytes(), crate::iokit::phone_notch(), identity::display_scale(), explicit)
+        && guest_regular_file_exists(STATUS_BAR_PATH)
+    {
+        out[0] = STATUS_BAR_PATH.to_bytes();
+        return 1;
+    }
+    0
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -1295,7 +1345,7 @@ const kSlotNames: [Option<&CStr>; 8] = [
     Some(c"necp-offers"),
     Some(c"netagent"),
     Some(c"necp-policies"),
-    None,
+    Some(c"fsevents"),
     None,
 ];
 
@@ -2050,6 +2100,7 @@ pub fn exec_replace(path_in: &CStr, argv_in: *const *const c_char) -> ! {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(cbuf(&path_copy), argv_in, envp.as_ptr(), true);
@@ -2132,6 +2183,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
     let fd0_open = unsafe { libc::fcntl(0, libc::F_GETFD) >= 0 };
     ilog!(kLoad, "exec %s: fd0 %s", path_cstr.as_ptr(), if fd0_open { c"open".as_ptr() } else { c"closed".as_ptr() });
+    crate::sysv_shm::release(self_pid());
     iosurface::reset();
     gpu::reset();
     loader::reset_and_map_shared_cache(loader::shared_cache_dir());
@@ -2242,6 +2294,9 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
     wait_pid_hold();
+    // Suspension and backboard startup must not consume the launch budget.
+    crate::loader::readahead::begin_launch(path_cstr, crate::threads::current_process_is_app());
+    gpu::start_launch(path_cstr.to_bytes());
     enter_guest(&r);
 }
 
@@ -2270,6 +2325,7 @@ fn release_task(status: c_int) {
     };
     // Before the parent sees the exit. Siblings asleep in semop find the process ending and take nothing.
     crate::sysv_sem::release(pid);
+    crate::sysv_shm::release(pid);
     if pid == 1 || log_on(Log::kLoad) {
         logf!("ikernel: pid %d (%s) exits, status %#x", pid, path_ptr, status);
     }
@@ -2926,6 +2982,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let spawn_sandbox = args.sandbox;
     let have_persona = args.persona.is_some();
     let persona = args.persona.unwrap_or_default();
+    let mut container_from_env = false;
     let mut spawn_container = [0u8; crate::bsd_fs::K_DARWIN_PATH_MAX];
     if let Some(name) = &args.container {
         copy_cstr(&mut spawn_container, name.as_bytes())
@@ -2990,7 +3047,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
-    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
@@ -3036,6 +3093,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         if let Some(f) = found.filter(|f| f.len() < spawn_container.len()) {
             copy_cstr(&mut spawn_container, f);
+            container_from_env = true;
         }
     }
 
@@ -3068,6 +3126,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
             if spawn_container[0] != 0 {
                 let _h = shm::Hold::new(&(*t).lock);
+                (*s).container_from_env = container_from_env
+                    && ((*s).container_from_env || !same_container(cbuf(&(*s).container), cbuf(&spawn_container)));
                 copy_cstr(&mut (*s).container, cbuf(&spawn_container).to_bytes());
             }
         }
@@ -3130,9 +3190,12 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             };
             (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire) || spawn_sandbox, Ordering::Release);
             if spawn_container[0] != 0 {
+                (*p).container_from_env = container_from_env
+                    && ((*s).container_from_env || !same_container(cbuf(&(*s).container), cbuf(&spawn_container)));
                 copy_cstr(&mut (*p).container, cbuf(&spawn_container).to_bytes());
             } else {
                 (*p).container = (*s).container;
+                (*p).container_from_env = (*s).container_from_env;
             }
             if have_persona {
                 adopt_persona(p, &persona);
@@ -3377,6 +3440,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     if setexec {
         kevent::reset_after_exec();
     }
+    crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     drop(args);
@@ -3444,6 +3508,7 @@ pub fn fork() -> Sys {
         (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire), Ordering::Release);
         (*p).sandbox_bypass.store((*s).sandbox_bypass.load(Ordering::Acquire), Ordering::Release);
         (*p).container = (*s).container;
+        (*p).container_from_env = (*s).container_from_env;
         (*p).task = slot;
         (*p).dyld_info = (*s).dyld_info;
         (*p).dyld_info_final = (*s).dyld_info_final;
@@ -3458,7 +3523,7 @@ pub fn fork() -> Sys {
     };
     drop(wakes);
     let surfaces = iosurface::inherit_for_fork(slot);
-    let host = fork_guest(pid);
+    let host = fork_guest_inner(pid, true);
     drop(surfaces);
     if host < 0 {
         let e = errno();
@@ -3526,7 +3591,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
-    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
@@ -3550,6 +3615,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(cbuf(&path_copy), argv.cast(), envp.cast(), true);
@@ -3695,6 +3761,7 @@ pub fn set_container(pid: i32, path_in: &CStr) -> bool {
         if p.is_null() {
             return false;
         }
+        (*p).container_from_env = false;
         let b = path_in.to_bytes();
         if !b.is_empty() {
             copy_cstr(&mut (*p).container, b);
@@ -3762,22 +3829,45 @@ pub fn issue_container(pid: i32, path_in: &CStr) {
     }
 }
 
+fn same_container(a: &CStr, b: &CStr) -> bool {
+    use crate::bsd::sandbox::normalized;
+    normalized(a.to_bytes()).zip(normalized(b.to_bytes())).is_some_and(|(a, b)| a == b)
+}
+
+pub fn container_expected() -> bool {
+    let t = table_ptr();
+    if t.is_null() {
+        return false;
+    }
+    // SAFETY: the process table lock protects both fields.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = self_ptr();
+        !p.is_null() && (*p).container[0] != 0 && !(*p).container_from_env
+    }
+}
+
 /// Only a matching pending offer may become a new container. Return true
-/// for a consumed foreign offer that needs a separate, releasable handle.
+/// for a consumed foreign container token that needs a separate, releasable handle.
 pub fn consume_container(path_in: &CStr) -> bool {
     let t = table_ptr();
     // SAFETY: lock guards procs.
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = self_ptr();
-        if (*p).pending_container[0] == 0 || cbuf(&(*p).pending_container) != path_in {
-            return false;
+        if (*p).pending_container[0] != 0 && cbuf(&(*p).pending_container) == path_in {
+            if (*p).container[0] == 0
+                && !(*p).sandbox_bypass.load(Ordering::Acquire)
+                && crate::bsd::sandbox::data_container_path(path_in.to_bytes())
+            {
+                copy_cstr(&mut (*p).container, path_in.to_bytes());
+            }
+            if (*p).container[0] != 0 && same_container(cbuf(&(*p).container), path_in) {
+                (*p).container_from_env = false;
+            }
+            (*p).pending_container[0] = 0;
         }
-        (*p).pending_container[0] = 0;
-        if (*p).container[0] == 0 {
-            copy_cstr(&mut (*p).container, path_in.to_bytes());
-        }
-        cbuf(&(*p).container) != path_in
+        (*p).container[0] != 0 && !same_container(cbuf(&(*p).container), path_in)
     }
 }
 
@@ -5558,6 +5648,7 @@ pub(crate) mod tests {
         // Store + Apple ID daemons get colon-joined Mescal + AppleID shims, and the opt-in store-download env.
         for path in [
             b"/Applications/AppStore.app/AppStore".as_slice(),
+            b"/System/Library/Frameworks/Accounts.framework/accountsd",
             b"/System/Library/Frameworks/Accounts.framework/Support/accountsd",
             b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
             b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
@@ -5873,6 +5964,16 @@ pub(crate) mod tests {
             free_strings(envp);
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn only_2x_notched_springboard_can_select_the_split_bar() {
+        let sb = crate::home_cores::kSpringBoard;
+        assert!(status_bar_selected(sb, true, 2, false));
+        assert!(!status_bar_selected(sb, true, 2, true));
+        assert!(!status_bar_selected(sb, true, 3, false));
+        assert!(!status_bar_selected(sb, false, 2, false));
+        assert!(!status_bar_selected(b"/Applications/Other.app/SpringBoard", true, 2, false));
     }
 
     #[test]
@@ -6534,8 +6635,43 @@ pub(crate) mod tests {
         set_container(0, c"/var/mobile/Containers/Data/Application/TEST");
         assert!(container_of_pid(0, &mut cbuf_out));
         assert_eq!(cbuf(&cbuf_out), c"/var/mobile/Containers/Data/Application/TEST");
+        assert!(container_expected());
+        // SAFETY: simulate launchd providing only a HOME hint under the table lock.
+        unsafe {
+            let _h = shm::Hold::new(&(*table_ptr()).lock);
+            (*self_ptr()).container_from_env = true;
+        }
+        assert!(!container_expected());
+        let alias = c"/private/var/mobile/Containers/Data/Application/TEST/";
+        issue_container(1, alias);
+        assert!(!consume_container(alias));
+        assert!(container_expected());
         set_container(1, c"");
         assert!(!container_of_pid(1, &mut cbuf_out));
+
+        for lookup in [
+            c"/var/containers/Bundle/Application/APP",
+            c"/var/mobile/Containers/Shared/AppGroup/GROUP",
+            c"/var/containers/Data/Application",
+            c"/var/mobile/Containers/Data/Application/../X",
+            c"/Users/test/Library/Containers/App/Data/tmp",
+        ] {
+            issue_container(1, lookup);
+            assert!(!consume_container(lookup));
+            assert!(!container_expected());
+        }
+        let data = c"/var/containers/Data/PluginKitPlugin/APP";
+        set_sandbox_bypass(true);
+        issue_container(1, data);
+        assert!(!consume_container(data));
+        assert!(!container_expected());
+        set_sandbox_bypass(false);
+        assert!(!consume_container(data));
+        assert!(!container_expected());
+        issue_container(1, data);
+        assert!(!consume_container(data));
+        assert!(container_expected());
+        set_container(1, c"");
 
         // issue_container + consume_container: only matching path promotes pending_container -> container
         issue_container(1, c"relative/path"); // ignored (must start with '/')
@@ -6546,6 +6682,11 @@ pub(crate) mod tests {
         consume_container(c"/Users/test/Library/Containers/Other/Data");
         assert!(!container_of_pid(1, &mut cbuf_out));
         consume_container(c"/Users/test/Library/Containers/App/Data");
+        assert!(container_of_pid(1, &mut cbuf_out));
+        assert_eq!(cbuf(&cbuf_out), c"/Users/test/Library/Containers/App/Data");
+        // Foreign container tokens without a matching pending_container still grant an extension handle.
+        assert!(consume_container(c"/Users/test/Library/Containers/Other/Data"));
+        assert!(!consume_container(c"/Users/test/Library/Containers/App/Data"));
         assert!(container_of_pid(1, &mut cbuf_out));
         assert_eq!(cbuf(&cbuf_out), c"/Users/test/Library/Containers/App/Data");
         set_container(1, c"");

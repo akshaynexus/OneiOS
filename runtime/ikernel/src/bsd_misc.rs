@@ -34,7 +34,7 @@ unsafe fn write_guest<T: Copy>(addr: u64, value: T) {
 
 // Only fixed-width integer records without padding or invalid bit patterns
 // may cross the ABI through fetch or send_value.
-trait Record: Copy {}
+pub(crate) trait Record: Copy {}
 impl Record for i32 {}
 impl Record for u32 {}
 impl Record for u64 {}
@@ -44,11 +44,11 @@ impl Record for CreateParams {}
 
 // Use initialized integer records only. The guest may supply unaligned
 // pointers or remove the mapping while a request is in flight.
-fn fetch<T: Record>(addr: u64, out: &mut T) -> bool {
+pub(crate) fn fetch<T: Record>(addr: u64, out: &mut T) -> bool {
     crate::trap::copy_in(ptr::from_mut(out).cast(), addr, size_of::<T>())
 }
 
-fn send_value<T: Record>(addr: u64, value: &T) -> bool {
+pub(crate) fn send_value<T: Record>(addr: u64, value: &T) -> bool {
     crate::trap::copy_out(addr, ptr::from_ref(value).cast(), size_of::<T>())
 }
 
@@ -194,7 +194,10 @@ fn personas() -> *mut PersonaTable {
         unsafe {
             let _hold = Hold::new(&(*t).lock);
             if (*t).n == 0 {
-                persona_fill(&mut (*t).info[0], proc::kMobilePersona, 5, 501, b"mobile");
+                // usermanagerd derives UID 501's personal persona unique string as this UUID and skips
+                // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it
+                // and rejects mismatches with INVALID_PERSONA (76) during _container_init().
+                persona_fill(&mut (*t).info[0], 1000, 5, 501, b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
                 persona_fill(&mut (*t).info[1], 1001, 6, 0, b"systemproxy");
                 (*t).n = 2;
                 (*t).next_id = 502;
@@ -541,6 +544,7 @@ fn fileport_makefd(name: u32) -> Sys {
     };
     kevent::socket_from_fileport(key, fd.as_raw_fd());
     bsd_net::necp_from_fileport(key, fd.as_raw_fd());
+    crate::fsevents::fd_received(fd.as_raw_fd());
     Sys::ok(fd.into_raw_fd() as u64)
 }
 
@@ -1168,14 +1172,23 @@ mod tests {
             assert!(fetch(p + 512, &mut total));
             (result, total)
         };
+        const UID501_UUID: &[u8] = b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5";
+        let req = 1000u32;
+        assert!(send_value(p + 704, &req));
+        assert_eq!(persona_call(ptr::null_mut(), &[5, 0, p + 768, p + 704, 0, 0]), Sys::ok(0));
+        let mut info = [0u8; 348];
+        assert!(fetch(p + 768, &mut info));
+        assert_eq!(u32::from_ne_bytes(info[344..348].try_into().unwrap()), 501);
+        assert_eq!(info[88..344].split(|&b| b == 0).next(), Some(UID501_UUID));
         for op in [7, 9] {
-            assert_eq!(run(op, proc::kMobilePersona, 5, b"mobile", 1, p + 640), (Sys::ok(0), 1));
+            assert_eq!(run(op, 1000, 5, UID501_UUID, 1, p + 640), (Sys::ok(0), 1));
             let mut id = 0u32;
             assert!(fetch(p + 640, &mut id));
             assert_eq!(id, proc::kMobilePersona);
             assert_eq!(run(op, u32::MAX, 5, b"", 0, 0), (Sys::ok(0), 1));
-            assert_eq!(run(op, 1001, 5, b"mobile", 1, 0), (Sys::fail(d::ESRCH_), 0));
-            assert_eq!(run(op, proc::kMobilePersona, 0, b"", 1, 0), (Sys::fail(d::EFAULT_), 1));
+            assert_eq!(run(op, 1000, 5, b"mobile", 1, 0), (Sys::fail(d::ESRCH_), 0));
+            assert_eq!(run(op, 1001, 5, UID501_UUID, 1, 0), (Sys::fail(d::ESRCH_), 0));
+            assert_eq!(run(op, 1000, 0, b"", 1, 0), (Sys::fail(d::EFAULT_), 1));
             assert_eq!(run(op, u32::MAX, 0, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
             assert_eq!(run(op, proc::kMobilePersona, 9, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
         }

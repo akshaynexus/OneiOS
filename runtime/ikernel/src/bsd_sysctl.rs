@@ -143,6 +143,14 @@ fn has_cap(vector: libc::c_ulong, bit: u64) -> i64 {
     i64::from(cfg!(target_arch = "aarch64") && unsafe { libc::getauxval(vector) } as u64 & bit != 0)
 }
 
+// Expose the policy actually selected for launchd. A marker left on disk
+// after an explicit opt-out must not reactivate the guest installer.
+static BOOT_JAILBREAK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_boot_jailbreak(enabled: bool) {
+    BOOT_JAILBREAK.store(enabled, Ordering::Release);
+}
+
 static kEntries: &[Entry] = &[
     e!("kern.ostype", [1, 1], || str(c"Darwin")),
     e!("kern.osrelease", [1, 2], || str(c"27.2.0")),
@@ -243,7 +251,7 @@ static kEntries: &[Entry] = &[
     e!("vm.ecc.enabled", [0], || i32(0)),
     e!("kern.bootobjectspath", [0], || str(c"")),
     e!("kern.memorystatus_level", [0], || i32(proc::memorystatus_level() as i64)),
-    e!("hw.machine", [6, 1], || str(if loader::is_macos() { c"arm64" } else { id().machine() })),
+    e!("hw.machine", [6, 1], || str(if loader::is_macos() { c"arm64" } else { identity::displayed_model() })),
     e!("hw.model", [6, 2], || str(if loader::is_macos() { c"MacBookAir10,1" } else { id().board() })),
     e!("hw.ncpu", [6, 3], || i32(ncpu() as i64)),
     e!("hw.byteorder", [6, 4], || i32(1234)),
@@ -269,7 +277,7 @@ static kEntries: &[Entry] = &[
     e!("hw.tbfrequency", [0], || i64(commpage::kFrequency as i64)),
     e!("hw.pagesize32", [0], || i64(16384)),
     e!("hw.targettype", [0], || str(if loader::is_macos() { c"J313" } else { id().target_type() })),
-    e!("hw.product", [0], || str(if loader::is_macos() { c"MacBookAir10,1" } else { id().machine() })),
+    e!("hw.product", [0], || str(if loader::is_macos() { c"MacBookAir10,1" } else { identity::displayed_model() })),
     e!("hw.nperflevels", [0], || i32(1)),
     e!("hw.perflevel0.physicalcpu", [0], || i32(ncpu() as i64)),
     e!("hw.perflevel0.logicalcpu", [0], || i32(ncpu() as i64)),
@@ -330,6 +338,7 @@ static kEntries: &[Entry] = &[
     e!("machdep.cpu.core_count", [0], || i32(ncpu() as i64)),
     e!("machdep.cpu.thread_count", [0], || i32(ncpu() as i64)),
     e!("security.mac.amfi.developer_mode_status", [0], || i32(1)),
+    e!("kern.oneios_jailbreak", [0], || i32(i64::from(BOOT_JAILBREAK.load(Ordering::Acquire)))),
     e!("security.mac.sandbox.sentinel", [0], || str(c".sb-00000000")),
 ];
 const kCount: c_int = kEntries.len() as c_int;
@@ -372,7 +381,11 @@ fn by_oid(oid: &[c_int]) -> Option<usize> {
 fn table_request(e: &Entry, a: &[u64]) -> Sys {
     if a[4] != 0 {
         // XNU hvg_sysctl.c registers this integer without CTLFLAG_WR. Boot policy is read-only.
-        return if e.name == "kern.hv_vmm_present" { Sys::fail(d::EPERM_) } else { Sys::ok(0) };
+        return if matches!(e.name, "kern.hv_vmm_present" | "kern.oneios_jailbreak") {
+            Sys::fail(d::EPERM_)
+        } else {
+            Sys::ok(0)
+        };
     }
     let (oldp, oldlenp) = (a[2], a[3]);
     let v = (e.get)();
@@ -1070,6 +1083,17 @@ mod tests {
             assert_eq!(hv_vmm_present_for(exe, true), 0, "expected VMM hidden for {:?}", exe);
             assert_eq!(hv_vmm_present_for(exe, false), 0, "expected VMM hidden for {:?}", exe);
         }
+    }
+
+    #[test]
+    fn installer_policy_is_read_only_and_defaults_off() {
+        let e = &kEntries[by_name(b"kern.oneios_jailbreak").unwrap()];
+        assert!(matches!((e.get)(), Value::I32(0)));
+        assert_eq!(table_request(e, &[0, 0, 0, 0, 1, 4]), Sys::fail(d::EPERM_));
+        set_boot_jailbreak(true);
+        let on = (e.get)();
+        set_boot_jailbreak(false);
+        assert!(matches!(on, Value::I32(1)));
     }
 
     #[test]
