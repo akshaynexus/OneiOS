@@ -231,7 +231,28 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Rewrite any environment variable whose key or value is not valid UTF-8 to a
+/// lossy UTF-8 copy, so `std::env::vars()` (used by cargo build scripts such as
+/// `libm` and `compiler_builtins`) never panics on a non-UTF-8 entry inherited
+/// from a shell whose locale mangled a path (e.g. a Cyrillic checkout directory).
+fn sanitize_env() {
+    let bad: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(key, value)| key.to_str().is_none() || value.to_str().is_none())
+        .map(|(key, value)| {
+            (
+                std::ffi::OsString::from(key.to_string_lossy().into_owned()),
+                std::ffi::OsString::from(value.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    for (key, value) in bad {
+        // Safe here: main has not spawned threads yet.
+        unsafe { std::env::set_var(&key, &value) };
+    }
+}
+
 fn main() {
+    sanitize_env();
     let mut args: Vec<String> = std::env::args().collect();
     if let Err(text) = own_options(&mut args) {
         eprintln!("oneios-tool: {text}");
