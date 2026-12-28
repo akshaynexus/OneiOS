@@ -741,9 +741,11 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
         plan.profile.clone(),
     ];
     if !plan.options.no_anisette && !plan.options.no_sapd {
-        let anisetted = root.join("out/sapd").join(oneios_sapd::ANISETTE_DAEMON);
-        if anisetted.is_file() {
-            files.push(anisetted);
+        for daemon in [oneios_sapd::ANISETTE_DAEMON, oneios_sapd::FAIRPLAYD_DAEMON] {
+            let path = root.join("out/sapd").join(daemon);
+            if path.is_file() {
+                files.push(path);
+            }
         }
     }
     let mut hash = Sha256::new();

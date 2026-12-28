@@ -647,9 +647,9 @@ tracker's bundle does not carry, and native iKernel wrote nothing of the chain.
 storefront jobs" below) Apple's server accepts Anisette provisioning start (HTTP 200), and CoreADI's
 `ADIProvisioningEnd` then fails on the device with -43004, so AuthKit ends with `AKAuthenticationError` -7018 over
 `AKAnisetteError` -8004. Provisioning end is where the device's FairPlay part of ADI runs. On hosted XNU adid opens
-the 0118 software FairPlayIOKit bridge (selector 100). Native iKernel has no FairPlayIOKit service at all
-(`runtime/ikernel/src/iokit.rs` registers none), so on native adid's lookup fails, which the new `fairplay` step
-shows as the first stop. The bridge's answers are self-signed: they are not the FairPlay key operations that
+the 0118 software FairPlayIOKit bridge (selector 100). Native iKernel publishes its software `FairPlayIOKit`
+(`runtime/ikernel/src/iokit/fairplay.rs`, attached in `iokit.rs`); selector 40 (`fairplaydeviceidentityd`, 32-byte
+in/out) now answers a stable per-device derived value instead of `0xe00002c7`. The bridge's answers are self-signed: they are not the FairPlay key operations that
 Apple's provisioning answer is sealed for, so neither engine is expected to pass -43004 with them [U]. The keychain
 step (`ACMContextCreate failed: -5`, -26276) needs the Secure Enclave and fails after it. No change here supplies
 Apple's device keys, and sign-in still fails; the report makes the stopping step and its codes readable in one
@@ -798,6 +798,22 @@ Host-tested only, not phone-booted: `tools/sapd/compat/tests/test_compat_policy.
 (`clang -target arm64-apple-ios17.0 -isysroot iPhoneOS26.5.sdk -fsyntax-only -fobjc-arc -Wall -Wextra -Werror`); the
 Darwin XPC regression test `test_fp_dead_xpc.m` syntax-checks against the SDK but must be run on a macOS host (it needs
 libxpc at runtime).
+
+**Offline FairPlay install (2026-12-29, host-tested only).** `oneios-fairplayd` (`userland/fairplay/`,
+loopback `127.0.0.1:6968`, state `/private/var/oneios/fairplay`, log `/private/var/tmp/oneios-fairplayd.log`;
+port of `tiann/iauth`'s `idroid_fairplayd`, GPL-3.0-or-later, on the vendored MIT iOSStore FairPlay engine)
+imports an `IPATFPA1` `.fpauth` or a 16-byte credential, injects SINF, decrypts a downloaded IPA with the
+`fairplay` engine, serves it as a Range asset and registers each decrypted Mach-O's SHA-256 for 15 minutes
+(`docs/sapd.md`, "Offline FairPlay decryption"). `OneiOSFairPlayCompat.mm` (GPL-3.0-or-later, separate from the
+BSD shim) hooks `appstored`'s `AppInstallDownloadTask`/`AppInstallInstallTask` to point the download at that
+asset and `installd`'s `+[MICodeSigningVerifier _validateSignatureAndCopyInfoForURL:withOptions:error:]` to accept
+a daemon-verified binary whose own signature check failed. `installd` now has its own role
+(`kOneiOSAppleIDRoleInstall`); without an imported key the hooks leave the old path unchanged. `fpdec`'s kernel
+device path is now `/dev/oneios_fp` (matching the hosted pager patch); the native iKernel emulates that device and
+decrypts registered `cryptid=1` pages in the loader, and answers `FairPlayIOKit` selector 40 with a stable
+per-device value. Host tests: `sh userland/anisette/tests/host-test.sh` (now also runs
+`userland/fairplay/tests/host-test.sh`) and `test_compat_logic.c`; the arm64 iOS cross-compile of
+`oneios-fairplayd` passed. Not booted on a phone.
 
 ### 4f. The iOS-27 clean sign-in / sign-out hooks (`tools/sapd/compat/OneiOSSignInCompat.mm`; 2026-12-25)
 

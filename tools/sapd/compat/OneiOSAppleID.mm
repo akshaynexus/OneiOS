@@ -31,6 +31,7 @@
 #import "OneiOSStoreGuid.h"
 #import "OneiOSStoreMachine.h"
 #import "OneiOSStoreSignIn.h"
+#import "OneiOSFairPlayCompat.h"
 #endif
 
 #import <Security/Security.h>
@@ -3123,6 +3124,44 @@ void oneios_signin_note(NSString *line)
     });
 }
 
+/* Bridges for the GPL-3.0-or-later offline FairPlay install hooks (OneiOSFairPlayCompat.mm). */
+BOOL oneios_fairplay_replace_method(Class target, const char *selectorName, const char *expectedRet,
+                                    const char *const *expectedArgs, unsigned argCount, IMP replacement,
+                                    IMP *originalOut, BOOL *hookedFlag, NSString *label, NSError **error)
+{
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = oneios_replace_method(target, selectorName, expectedRet, expectedArgs, argCount, replacement,
+                                    originalOut, hookedFlag, label, error);
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    return ok;
+}
+
+NSData *oneios_fairplay_loopback_request(uint16_t port, NSString *method, NSString *path, NSString *contentType,
+                                         NSData *body, long *status)
+{
+    if (status)
+        *status = 0;
+    if (path.length == 0 || path.UTF8String[0] != '/')
+        return nil;
+    NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary dictionaryWithCapacity:2];
+    headers[@"Accept"] = @"application/json";
+    if (contentType.length > 0)
+        headers[@"Content-Type"] = contentType;
+    const oneios_loopback_limits_t limits = oneios_provider_limits(oneios_monotonic_ms, oneios_is_main_thread());
+    return oneios_loopback_http_request(port, path.UTF8String, method, headers, body, limits, status, NULL);
+}
+
+void oneios_fairplay_note(NSString *line)
+{
+    os_log(OS_LOG_DEFAULT, "OneiOSFairPlay: %{public}@", line);
+    NSData *body = [line dataUsingEncoding:NSUTF8StringEncoding];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        (void)oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/note", @"POST",
+                                           @{@"Content-Type": @"text/plain"}, body,
+                                           oneios_note_limits(oneios_monotonic_ms), NULL, NULL);
+    });
+}
+
 id oneios_signin_build_baa(NSDictionary *hdrs)
 {
     return oneios_build_ak_baa_attestation_data(hdrs);
@@ -3370,6 +3409,14 @@ static void oneios_appleid_apply(void)
             /* 5. Store download path (opt-in: ONEIOS_STORE_DOWNLOAD=1 until phone-proven). */
             error = nil;
             if (!oneios_appleid_activate_store_download(objc_getClass("AMSURLProtocolHandler"), &error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
+        }
+        /* 6. Offline FairPlay install hooks (GPL-3.0-or-later, OneiOSFairPlayCompat.mm):
+         *    appstored AppInstallDownloadTask/AppInstallInstallTask and installd
+         *    MICodeSigningVerifier. Inactive when oneios-fairplayd has no imported authorization. */
+        if (oneios_active_roles & (kOneiOSAppleIDRoleStore | kOneiOSAppleIDRoleInstall)) {
+            error = nil;
+            if (!oneios_appleid_activate_fairplay_install(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
         }
     }

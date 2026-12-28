@@ -37,6 +37,7 @@ mod darwin;
 mod device_id;
 mod diskimage;
 mod exec_target;
+mod fairplay_keys;
 mod features;
 mod fsevents;
 mod gen;

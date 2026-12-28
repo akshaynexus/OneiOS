@@ -14,6 +14,8 @@ use rayon::prelude::*;
 mod anisette_build;
 #[path = "build_fairplay.rs"]
 mod fairplay_build;
+#[path = "build_fairplayd.rs"]
+mod fairplayd_build;
 #[path = "build_metal.rs"]
 mod metal_build;
 #[path = "build_nativemetal.rs"]
@@ -249,6 +251,8 @@ enum Action {
     Fairplay(fairplay_build::Options),
     /// Build the on-device Anisette/ADI provider oneios-anisetted (+ fpdec).
     Anisette(anisette_build::Options),
+    /// Build the on-device offline FairPlay decrypt daemon oneios-fairplayd.
+    Fairplayd(fairplayd_build::Options),
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
@@ -294,6 +298,10 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         anisette_build::build(root, options)?;
         return Ok(());
     }
+    if let Action::Fairplayd(options) = &action {
+        fairplayd_build::build(root, options)?;
+        return Ok(());
+    }
 
     let settings = match &action {
         Action::All(settings) => &settings.guest,
@@ -306,6 +314,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         | Action::Sapd(_)
         | Action::Fairplay(_)
         | Action::Anisette(_)
+        | Action::Fairplayd(_)
         | Action::Radeon { .. } => {
             unreachable!()
         }

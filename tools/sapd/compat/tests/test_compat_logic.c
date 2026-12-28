@@ -61,6 +61,79 @@ static void test_appleid_roles(void)
     assert(oneios_appleid_roles_for_process_c("cdpd") == kOneiOSAppleIDRoleKeychain);
     assert(oneios_appleid_roles_for_process_c("cloudd") == kOneiOSAppleIDRoleKeychain);
     assert(oneios_appleid_roles_for_process_c("apsd") == kOneiOSAppleIDRoleKeychain);
+    // installd gets only the offline FairPlay signature-verification role.
+    assert(oneios_appleid_roles_for_process_c("installd") == kOneiOSAppleIDRoleInstall);
+}
+
+static void test_fairplay_helpers(void)
+{
+    /* Source URL policy: HTTPS Apple CDN hosts only, never the daemon's own loopback asset. */
+    assert(oneios_fairplay_source_url_eligible_c("https", "iosapps.itunes.apple.com") == 1);
+    assert(oneios_fairplay_source_url_eligible_c("HTTPS", "IOSAPPS.ITUNES.APPLE.COM") == 1);
+    assert(oneios_fairplay_source_url_eligible_c("https", "p25-content.mzstatic.com") == 1);
+    assert(oneios_fairplay_source_url_eligible_c("https", "x.cdn-apple.com") == 1);
+    assert(oneios_fairplay_source_url_eligible_c("http", "iosapps.itunes.apple.com") == 0);
+    assert(oneios_fairplay_source_url_eligible_c("https", "127.0.0.1") == 0);
+    assert(oneios_fairplay_source_url_eligible_c("https", "localhost") == 0);
+    assert(oneios_fairplay_source_url_eligible_c("https", "::1") == 0);
+    assert(oneios_fairplay_source_url_eligible_c("https", "apple.com") == 0);
+    assert(oneios_fairplay_source_url_eligible_c("https", "evilexample.com") == 0);
+    assert(oneios_fairplay_source_url_eligible_c("https", "iosapps.itunes.apple.com.evil.net") == 0);
+    assert(oneios_fairplay_source_url_eligible_c(NULL, "iosapps.itunes.apple.com") == 0);
+    assert(oneios_fairplay_source_url_eligible_c("https", NULL) == 0);
+    assert(oneios_fairplay_is_loopback_host_c("127.0.0.1") == 1);
+    assert(oneios_fairplay_is_loopback_host_c("localhost") == 1);
+    assert(oneios_fairplay_is_loopback_host_c("::1") == 1);
+    assert(oneios_fairplay_is_loopback_host_c("iosapps.itunes.apple.com") == 0);
+    assert(oneios_fairplay_is_loopback_host_c(NULL) == 0);
+
+    /* Asset id and URL/status/verified path building. */
+    char buf[256] = "";
+    assert(oneios_fairplay_asset_id_valid_c("abc123") == 1);
+    assert(oneios_fairplay_asset_id_valid_c("a-b.c_d") == 1);
+    assert(oneios_fairplay_asset_id_valid_c("") == 0);
+    assert(oneios_fairplay_asset_id_valid_c(NULL) == 0);
+    assert(oneios_fairplay_asset_id_valid_c("a/b") == 0);
+    assert(oneios_fairplay_asset_id_valid_c("a?b") == 0);
+    assert(oneios_fairplay_asset_url_c(buf, sizeof buf, "abc123") == 1);
+    assert(!strcmp(buf, "http://127.0.0.1:6968/v1/fairplay/asset/abc123"));
+    assert(oneios_fairplay_asset_url_c(buf, 10, "abc123") == 0);
+    assert(oneios_fairplay_asset_status_path_c(buf, sizeof buf, "abc123") == 1);
+    assert(!strcmp(buf, "/v1/fairplay/asset/status?id=abc123"));
+    assert(oneios_fairplay_asset_status_path_c(buf, sizeof buf, "a/b") == 0);
+
+    const char *sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert(oneios_fairplay_verified_path_c(buf, sizeof buf, sha) == 1);
+    assert(!strcmp(buf, "/v1/fairplay/verified?sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    assert(oneios_fairplay_verified_path_c(buf, sizeof buf, "0123") == 0);
+    assert(oneios_fairplay_verified_path_c(buf, sizeof buf, "zz23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 0);
+    assert(oneios_fairplay_verified_path_c(buf, sizeof buf, NULL) == 0);
+    assert(oneios_fairplay_verified_path_c(buf, sizeof buf, "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789") == 1);
+
+    /* Daemon CSRF content types: JSON for asset POSTs, octet-stream for import, none for GET. */
+    assert(!strcmp(oneios_fairplay_request_content_type_c("POST", "/v1/fairplay/asset"), "application/json"));
+    assert(!strcmp(oneios_fairplay_request_content_type_c("POST", "/v1/fairplay/asset/remove"), "application/json"));
+    assert(!strcmp(oneios_fairplay_request_content_type_c("POST", "/v1/fairplay/import"), "application/octet-stream"));
+    assert(oneios_fairplay_request_content_type_c("GET", "/v1/fairplay/asset") == NULL);
+    assert(oneios_fairplay_request_content_type_c("POST", "/v1/fairplay/status") == NULL);
+
+    /* disk_usage: max(old, max(uncompressed, size + 50%)). */
+    assert(oneios_fairplay_disk_usage_c(0, 0, 0) == 0);
+    assert(oneios_fairplay_disk_usage_c(100, 1000, 0) == 1500);
+    assert(oneios_fairplay_disk_usage_c(100, 1000, 3000) == 3000);
+    assert(oneios_fairplay_disk_usage_c(4000, 1000, 0) == 4000);
+    assert(oneios_fairplay_disk_usage_c(100, 0, 5000) == 100);
+
+    /* Cache keys. */
+    assert(oneios_fairplay_cache_key_item_c(buf, sizeof buf, 12345) == 1);
+    assert(!strcmp(buf, "i:12345"));
+    assert(oneios_fairplay_cache_key_item_c(buf, sizeof buf, 0) == 0);
+    assert(oneios_fairplay_cache_key_bundle_c(buf, sizeof buf, "com.example.app") == 1);
+    assert(!strcmp(buf, "b:com.example.app"));
+    assert(oneios_fairplay_cache_key_bundle_c(buf, sizeof buf, "") == 0);
+    assert(oneios_fairplay_sinf_cache_path_c(buf, sizeof buf, 12345) == 1);
+    assert(!strcmp(buf, "/private/var/tmp/oneios-fairplay-sinf-12345.bin"));
+    assert(oneios_fairplay_sinf_cache_path_c(buf, sizeof buf, 0) == 0);
 }
 
 static void test_anisette_provider_procs(void)
@@ -490,6 +563,7 @@ static void test_type_matching(void)
 int main(void)
 {
     test_appleid_roles();
+    test_fairplay_helpers();
     test_anisette_provider_procs();
     test_signin_compat_procs();
     test_native_store_signin();

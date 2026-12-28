@@ -40,6 +40,7 @@ $T build guest all --build 24B156
 $T build guest nativemetal test                      # UniXNU/NativeMetal Rust workspace + xnuhost VirtGpuChannel tests
 $T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
 $T build guest anisette [--out FILE]                 # on-device Anisette/ADI provider oneios-anisetted + fpdec (default: out/anisette/oneios-anisetted)
+$T build guest fairplayd [--out FILE]                # on-device offline FairPlay IPA decrypt daemon oneios-fairplayd (:6968, userland/fairplay) (default: out/fairplayd/oneios-fairplayd)
 $T build guest sapd --flavor macos|android           # sapd signer + assets (default: macos with AOSKit NAC; android for arm64-v8a fp-engines)
 $T build helpers core
 $T build ikernel                                   # native runtime binaries (rust + gpuhost)
@@ -2662,11 +2663,11 @@ without a PC, as a lane of its own with its log in `out/release-local/VERSION/lo
 runs the existing builders (`build guest sapd --component ios,inject` for the phone signer and the inject and
 compatibility dylibs: no host binary, and no Apple file, since the asset component is not selected; then
 `build helpers core` for the signed arm64e `oneios-init`, and `oneios-oslog` when that build makes one), stages
-`sapd-ios`, `oneios-anisetted`, `lib/*.dylib`, `oneios-init`, `oneios-oslog` and `NOTICE`, checks that every program is a signed arm64
+`sapd-ios`, `oneios-anisetted`, `oneios-fairplayd` (built with `build guest fairplayd`), `lib/*.dylib`, `oneios-init`, `oneios-oslog` and `NOTICE`, checks that every program is a signed arm64
 or arm64e Mach-O for iOS and that no Apple file is among the members, packs the stage with the Rust archive helper
 and `zstd -19` as `sapd-kit-<VERSION>.tar.zst` with its `.sha256`, and verifies the archive with the phone's own
 `kit-fetch` reader. Before publication, a release with both the kit and runtime add-ons compares the four
-compatibility libraries and `oneios-anisetted` in every unpacked runtime add-on with the verified kit.
+compatibility libraries, `oneios-anisetted` and `oneios-fairplayd` in every unpacked runtime add-on with the verified kit.
 Any missing or different file stops the release, including a local `--build-only` run.
 The same kit command is a lane of `oneios-tool build all` (`--no-kit`, or `--no-sapd`, leaves it
 out), which packs what the guest and helpers lanes already built. The lane needs the iOS cross

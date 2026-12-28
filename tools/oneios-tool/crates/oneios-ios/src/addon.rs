@@ -34,6 +34,13 @@ pub const FAIRPLAY_COMPAT_DYLIB: &str = "liboneios-fairplay.dylib";
 /// The in-tree on-device Anisette/ADI provider (+ fpdec), clean-room C + mbedTLS (no Apple bytes).
 pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
 
+/// The in-tree on-device offline FairPlay IPA decryption daemon (`127.0.0.1:6968`, GPL-3.0-or-later, no Apple bytes).
+pub const FAIRPLAYD_DAEMON: &str = "oneios-fairplayd";
+
+fn is_daemon(name: &str) -> bool {
+    matches!(name, ANISETTE_DAEMON | FAIRPLAYD_DAEMON)
+}
+
 fn service_leaf(name: &str) -> bool {
     !name.is_empty()
         && name.len() < 48
@@ -351,8 +358,8 @@ fn kernel_dirs(stage: &Path) -> Result<Vec<(String, PathBuf)>> {
 pub fn check_release_kit(stage: &Path, kit: &Path) -> Result<()> {
     use std::fs;
     let mut expected = Vec::new();
-    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON]) {
-        let path = if name == ANISETTE_DAEMON { kit.join(name) } else { kit.join("lib").join(name) };
+    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
+        let path = if is_daemon(name) { kit.join(name) } else { kit.join("lib").join(name) };
         let data = fs::read(&path).with_context(|| path.display().to_string())?;
         if data.is_empty() {
             bail!("{}: empty SAPD kit member", path.display());
@@ -413,7 +420,7 @@ pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
             }
             Ok((read(&bytes)?, fs::read_to_string(dir.join("gpuaddon.cdhashes"))?))
         })();
-        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON]) {
+        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
             let result = bundle
                 .as_ref()
                 .map_err(|e| anyhow!("invalid add-on pair: {e:#}"))
@@ -531,12 +538,12 @@ pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
 /// code signature (verified via `oneios_tweaks::macho::describe`) so a partial or unsigned build fails loudly.
 /// The FairPlay companion is optional for older manual add-ons, but required for a normal release.
 pub fn compat_files(dir: &Path) -> Result<Vec<AddonFile>> {
-    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 2);
-    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON]) {
+    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 3);
+    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
         let path = dir.join(name);
         let data = match std::fs::read(&path) {
             Err(e)
-                if matches!(name, FAIRPLAY_COMPAT_DYLIB | ANISETTE_DAEMON)
+                if matches!(name, FAIRPLAY_COMPAT_DYLIB | ANISETTE_DAEMON | FAIRPLAYD_DAEMON)
                     && e.kind() == std::io::ErrorKind::NotFound =>
             {
                 continue;
@@ -648,7 +655,7 @@ mod tests {
         .collect();
         let files: Vec<_> = COMPAT_DYLIBS
             .into_iter()
-            .chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON])
+            .chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON])
             .map(|name| file(&format!("addons/{name}"), &signed_macho(true)))
             .collect();
         let bytes = pack(&files).unwrap();
@@ -667,7 +674,7 @@ mod tests {
         fs::create_dir_all(kit.join("lib")).unwrap();
         for (path, _, data) in &files {
             let name = path.strip_prefix("addons/").unwrap();
-            let dir = if name == ANISETTE_DAEMON { kit.clone() } else { kit.join("lib") };
+            let dir = if is_daemon(name) { kit.clone() } else { kit.join("lib") };
             fs::write(dir.join(name), data).unwrap();
         }
         assert!(check_release_kit(&stage, &kit).is_ok());

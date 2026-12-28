@@ -235,6 +235,7 @@ pub fn init() {
     }
     g_io_stats.store(shm::make::<IoStats>(1), Ordering::Release);
     fairplay::init_shm();
+    crate::fairplay_keys::init_shm();
     crate::bsd_fs::storage::init();
     prepare_registry();
 }

@@ -108,9 +108,12 @@ apple-auth           https://github.com/apple-auth/apple-auth.git         98c862
 # ios-guacamole     coreycusick, iOS 27.2 on the OnePlus 7 Pro, MIT: userland/camera/ (the capture plug-in and graph hooks that
 #                   give a live preview on iOS 27; docs/ports-2026-11-25-hw.md section 3).
 # mapple_gpu_mali   open-mapple, a Mali GPU driver for XNU: GPL-3.0, read only (ideas; no code into MIT or APSL files).
+# iOSStore          WindySha/iOSStore at the pin used by oneios-sapd's NAC export and userland/fairplay
+#                   (vendored MIT FairPlay engine + core subset); docs/references.md.
 EXTRA='
 AppleAuthStore       https://github.com/UniXNU/AppleAuthStore.git          6721554e9f47249c95f2895f1f7b8e636168aee5 main
 iauth                https://github.com/tiann/iauth.git                   dc9228b5911317964c0e497ba459767aba7d352a main
+iOSStore             https://github.com/WindySha/iOSStore.git             9883225cbacb7af257477d009eaa2ef1dda2abba main
 UniXNU-shennong      https://github.com/YX2748198202-lab/UniXNU-shennong.git 363cc770793ca998a70801b70798e17aadb64261 main
 UniXNU-houji         https://github.com/lonzzi/UniXNU-houji.git           99beb109d66d24d3a1780901cb8958ec3fb24b06 main
 hakios-sm8650        https://github.com/Fearless109/hakios-sm8650.git     ea803679f5a8a0a72c454b5e0bf32cfb3d983107 main

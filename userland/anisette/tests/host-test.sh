@@ -14,6 +14,9 @@
 #      assertions also run; otherwise they compile out and the fpdec.c-only
 #      coverage still runs.
 #
+#   3. the vendored oneios-fairplayd engine/daemon (userland/fairplay/tests/host-test.sh)
+#      unless FAIRPLAYD_HOST_TEST=0.
+#
 # NOT covered here (needs the iOS SDK: `oneios-tool build guest anisette`): the
 # arm64e cross-compile and ad-hoc codesign of the oneios-anisetted daemon with
 # the vendored apple-auth ADI core, and any on-phone behaviour.
@@ -49,5 +52,10 @@ echo "--- 2. test_fpdec_crypto ---"
 "$CC" $COMMON $SAN -Wno-unused-function $FPDEC_EXTRA -DUNIXNU_FPDEC_LIBRARY_ONLY \
   "$HERE/test_fpdec_crypto.c" "$ANI/fpdec.c" -o "$WORK/t_fpdec"
 "$WORK/t_fpdec"
+
+echo "--- 3. fairplayd host test (userland/fairplay/tests/host-test.sh) ---"
+if [ "${FAIRPLAYD_HOST_TEST:-1}" = 1 ]; then
+  sh "$ANI/../fairplay/tests/host-test.sh"
+fi
 
 echo "== oneios-anisetted host-test: PASS =="

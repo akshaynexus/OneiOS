@@ -2,10 +2,11 @@
 //! Software `FairPlayIOKit` device-identity service for native `iKernel` iOS boots.
 //!
 //! Mirrors the pure software device-identity and Anisette (`adid`) provisioning selectors of
-//! `OneiOSFairPlay.cpp` (`0..=5`, `7`, `8`, `21`, `22`, `23`, `26`, `100`) keyed to the guest's
-//! persistent OneiOS device identity. Content-key and Apple hardware-DRM frames (such as
-//! `fairplayd.H2`'s 552-byte obfuscated RPC on selector `21`) are never faked and return
-//! `kIOReturnUnsupported` (`0xe00002c7`).
+//! `OneiOSFairPlay.cpp` (`0..=5`, `7`, `8`, `21`, `22`, `23`, `26`, `40`, `100`) keyed to the guest's
+//! persistent OneiOS device identity. Selector `40` (`fairplaydeviceidentityd`'s 32-byte user-buffer
+//! device-identity crypto query) answers a stable per-device derived 32-byte value. Content-key and
+//! Apple hardware-DRM frames (such as `fairplayd.H2`'s 552-byte obfuscated RPC on selector `21`) are
+//! never faked and return `kIOReturnUnsupported` (`0xe00002c7`).
 
 use core::ffi::{c_char, c_int, c_uint};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -58,6 +59,9 @@ const SEL_SCOPED_SIGN: u32 = 21;
 const SEL_DEVICE_IDENTITY: u32 = 22;
 const SEL_HW_INFO: u32 = 23;
 const SEL_DEVICE_TYPE: u32 = 26;
+/// `fairplaydeviceidentityd`: 32-byte in/out device-identity crypto query (report 143).
+const SEL_IDENTITY_CRYPTO: u32 = 40;
+const IDENTITY_CRYPTO_SIZE: usize = 32;
 const SEL_PROVISIONING: u32 = 100;
 
 const MAX_LOW_SELECTOR: usize = 48;
@@ -107,6 +111,7 @@ struct FairPlayStats {
     types: AtomicU32,
     scoped: AtomicU32,
     hwinfo: AtomicU32,
+    identity_crypto: AtomicU32,
     provisions: AtomicU32,
     high_logged: AtomicU32,
     low_logged: [AtomicU32; MAX_LOW_SELECTOR],
@@ -124,6 +129,7 @@ impl FairPlayStats {
             types: AtomicU32::new(0),
             scoped: AtomicU32::new(0),
             hwinfo: AtomicU32::new(0),
+            identity_crypto: AtomicU32::new(0),
             provisions: AtomicU32::new(0),
             high_logged: AtomicU32::new(0),
             low_logged: [const { AtomicU32::new(0) }; MAX_LOW_SELECTOR],
@@ -483,6 +489,7 @@ fn selector_name(selector: u32) -> &'static [u8] {
         SEL_DEVICE_IDENTITY => b"device identity\0",
         SEL_HW_INFO => b"hardware info\0",
         SEL_DEVICE_TYPE => b"device type\0",
+        SEL_IDENTITY_CRYPTO => b"device identity crypto (32B)\0",
         SEL_PROVISIONING => b"provisioning (adid)\0",
         _ => b"unimplemented\0",
     }
@@ -605,6 +612,27 @@ fn dispatch_selector(dev: &DeviceState, selector: u32, input: &[u8], out_cap: us
             }
             stats().types.fetch_add(1, Ordering::Relaxed);
             Ok(reply)
+        }
+        SEL_IDENTITY_CRYPTO => {
+            // fairplaydeviceidentityd drives selector 40 as a 32-byte in/out crypto buffer
+            // (observed in=32 out=32). Its exact Apple algorithm is unknown, so answer a stable,
+            // per-device derived value keyed to the input and our software identity.
+            if input.len() > IDENTITY_CRYPTO_SIZE {
+                return Err(kIOReturnBadArgument);
+            }
+            if out_cap < IDENTITY_CRYPTO_SIZE {
+                return Err(kIOReturnNoSpace);
+            }
+            let mut msg = Vec::with_capacity(13 + input.len());
+            msg.extend_from_slice(b"sel40.v1");
+            if input.is_empty() {
+                msg.extend_from_slice(&[0u8; IDENTITY_CRYPTO_SIZE]);
+            } else {
+                msg.extend_from_slice(input);
+            }
+            let out = hmac_sha256(&dev.identity_key, &msg);
+            stats().identity_crypto.fetch_add(1, Ordering::Relaxed);
+            Ok(out.to_vec())
         }
         SEL_HW_INFO => {
             let kind = match input.len() {
@@ -872,6 +900,29 @@ mod tests {
             respond(&build_method_req(SEL_SCOPED_SIGN, &drm_frame, 552), &mut drm_out),
             Err(kIOReturnUnsupported)
         );
+
+        // Selector 40 (fairplaydeviceidentityd): 32-byte in/out crypto buffer answers a stable
+        // per-device 32-byte value (no longer 0xe00002c7); short output is NoSpace.
+        let mut s40_in = [0x11u8; 32];
+        s40_in[0] = 0x42;
+        let mut s40_out = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &s40_in, 32), &mut s40_out), Ok(()));
+        let s40_blob = decode_inband_reply(&s40_out.payload);
+        assert_eq!(s40_blob.len(), 32);
+        assert_ne!(s40_blob, &s40_in[..], "not a plain echo");
+        let mut s40_again = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &s40_in, 32), &mut s40_again), Ok(()));
+        assert_eq!(decode_inband_reply(&s40_again.payload), s40_blob, "stable across calls");
+        let mut s40_other = ReplySpec::default();
+        let mut s40_in2 = s40_in;
+        s40_in2[0] ^= 1;
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &s40_in2, 32), &mut s40_other), Ok(()));
+        assert_ne!(decode_inband_reply(&s40_other.payload), s40_blob, "keyed by the input");
+        let mut s40_short = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &s40_in, 16), &mut s40_short), Err(kIOReturnNoSpace));
+        let mut s40_empty = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &[], 32), &mut s40_empty), Ok(()));
+        assert_eq!(decode_inband_reply(&s40_empty.payload).len(), 32);
 
         // Selector 23 (OHW1) and Selector 26 (device type + model prefix).
         let mut hw_out = ReplySpec::default();

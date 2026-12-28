@@ -118,7 +118,7 @@ the client does not inherit your shell's PATH.
 Run the host tests separately before releasing. `oneios-tool release VERSION --skip-tests --build-only`
 builds and verifies the runtime, OneiOS APK and SAPD kit. It writes `notes.md` and, for the kit, `kit-notes.md`
 in `out/release-local/VERSION/`. The APK lane checks the full application ID `com.akshaynexus.oneios` and produces
-`OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The runtime lane compares all four shared compatibility libraries and `oneios-anisetted`
+`OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The runtime lane compares all four shared compatibility libraries and `oneios-anisetted` and `oneios-fairplayd`
 in every runtime add-on against the archive-verified kit. A mismatch stops publication even if both
 copies pass their individual signature checks. The runtime includes Hosted
 XNU, iKernel, Gunyah host files, the pinned kernels and guest plug-ins by default. Add `--gunyah-guest-kit`
@@ -396,6 +396,16 @@ against pinned `apple-auth` v0.1.3 (with `apple-auth-store-v1-md.patch`) and Mbe
 `build guest all` and `build all` run it by default (`--no-anisette` opts out) and copy the binary into
 `out/sapd/oneios-anisetted` when sapd is enabled so `build kit` and `image sapd-patch` stage it automatically.
 
+## build guest fairplayd
+
+`oneios-tool build guest fairplayd [--out FILE] [--cache-dir DIR] [--no-sign]`
+cross-compiles `oneios-fairplayd` (`userland/fairplay/`, loopback `127.0.0.1:6968` offline FairPlay IPA
+decrypt daemon, port of `tiann/iauth`'s `idroid_fairplayd`; GPL-3.0-or-later) against the vendored MIT
+iOSStore FairPlay engine into `out/fairplayd/oneios-fairplayd` by default and ad-hoc signs it
+(`com.oneios.fairplayd`). The SAPD kit build (`build kit`), the release runtime lane and the native iKernel
+staging carry the binary as `oneios-fairplayd` / `addons/oneios-fairplayd` and start it with a
+`com.oneios.fairplayd` launchd job. See [SAPD](../../docs/sapd.md#offline-fairplay-decryption-oneios-fairplayd-and-the-install-hooks).
+
 ## build gunyah: Galaxy S25 host runtime and guest setup
 
 `oneios-tool build gunyah guest-kit` builds the reusable EFI loaders and a native kernel seed for each of iOS 27.3, 27.2.1 and 27.0.1
@@ -462,7 +472,8 @@ What it does, in order:
 2. **The stage** (`WORK/stage`): the kit's own members, in the order `sapd kit-fetch` lists them (`sapd-ios`,
    `lib/libhakios-mescal.dylib`, `lib/libhakios-store.dylib`, `lib/liboneios-fairplay.dylib`,
    `lib/liboneios-appleid.dylib`, `lib/liboneios-activation.dylib`, `lib/liboneios-location.dylib`, `oneios-init`,
-   `oneios-oslog` when the helpers build made one, `oneios-anisetted` when the guest build made one, `NOTICE`),
+   `oneios-oslog` when the helpers build made one, `oneios-anisetted` when the guest build made one, `oneios-fairplayd`
+   (reused from `--compat` or built with `build guest fairplayd`), `NOTICE`),
    the programs mode 0755 and the notice 0644. A member the build has not made is an error (`the sapd build has no lib/...`,
    `the helpers build has no oneios-init`), except `oneios-oslog` and `oneios-anisetted`.
 3. **The checks.** Nothing of Apple's may be in the stage (`sapd-home/...`, `CommerceKit`, `CommerceCore`,
