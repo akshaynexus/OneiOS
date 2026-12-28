@@ -410,11 +410,20 @@ fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
             8
         }
         17 => {
-            // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
-            if cap < 5 {
-                cap
-            } else {
+            // TASK_DYLD_INFO is packed to four bytes. Older clients request the first four words.
+            if cap < 4 {
+                return 0;
+            }
+            let Some((addr, size)) = proc::dyld_info_of_pid(ipc::pid_of_task(task)) else { return 0 };
+            out[0] = addr as i32;
+            out[1] = (addr >> 32) as i32;
+            out[2] = size as i32;
+            out[3] = (size >> 32) as i32;
+            if cap >= 5 {
+                out[4] = 1; // TASK_DYLD_ALL_IMAGE_INFO_64
                 5
+            } else {
+                4
             }
         }
         _ => {

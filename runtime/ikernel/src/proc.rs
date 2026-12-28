@@ -331,6 +331,8 @@ struct Proc {
     host_pid: i32,
     host_pgid: i32,
     task: i32,
+    dyld_info: (u64, u64), // address and size of this task's dyld image info
+    dyld_info_final: bool,
     status: i32,
     kill_request: KillRequest, // pending until waitid confirms SIGKILL, cleared with the slot
     suspend_count: AtomicI32,  // > 0: held before entering guest code
@@ -636,6 +638,8 @@ fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
             (*s).args = args;
             set_comm(s, path);
             (*s).uuid = uuid;
+            (*s).dyld_info = (0, 0);
+            (*s).dyld_info_final = false;
             (*s).memorystatus_entitled = entitled;
             // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
             (*s).cred.sugid = false;
@@ -1518,6 +1522,49 @@ pub fn task_of_pid(pid: i32) -> c_int {
     }
 }
 
+/// Publish the dyld anchor for this process after mapping the dynamic linker.
+fn set_dyld_info(info: (u64, u64)) {
+    let t = table_ptr();
+    // SAFETY: the table lock protects the live process slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        (*self_ptr()).dyld_info = info;
+    }
+}
+
+/// dyld may replace the disk image's anchor with the in-cache anchor once.
+pub fn register_dyld_info(addr: u64, size: u64) -> bool {
+    if addr == 0 || addr.checked_add(size).is_none() {
+        return false;
+    }
+    let t = table_ptr();
+    // SAFETY: the table lock protects the live process slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = self_ptr();
+        if (*p).dyld_info_final {
+            return false;
+        }
+        (*p).dyld_info_final = (*p).dyld_info != (0, 0);
+        (*p).dyld_info = (addr, size);
+        true
+    }
+}
+
+pub fn dyld_info_of_pid(pid: i32) -> Option<(u64, u64)> {
+    let t = table_ptr();
+    // SAFETY: the table lock protects the process slot and its lifetime.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited {
+            None
+        } else {
+            Some((*p).dyld_info)
+        }
+    }
+}
+
 /// Normal-CFS scheduling tier applied at `exec_image` (strictly `SCHED_OTHER`, never realtime) so CoreAnimation
 /// compositing (`backboardd`), SpringBoard UI/Liquid Glass/Control Center, and foreground apps execute on Big/Prime
 /// cores instead of stalling on LITTLE cores while background `.appex` extensions stay at normal priority.
@@ -2157,6 +2204,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     if de != 0 {
         fatal!("cannot load dyld: errno %d", de);
     }
+    set_dyld_info(dyld.all_image_info);
     crate::home_cores::on_exec(path_cstr.to_bytes());
 
     // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
@@ -3397,6 +3445,8 @@ pub fn fork() -> Sys {
         (*p).sandbox_bypass.store((*s).sandbox_bypass.load(Ordering::Acquire), Ordering::Release);
         (*p).container = (*s).container;
         (*p).task = slot;
+        (*p).dyld_info = (*s).dyld_info;
+        (*p).dyld_info_final = (*s).dyld_info_final;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).args = (*s).args;
         (*p).comm = (*s).comm;

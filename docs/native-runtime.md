@@ -1,5 +1,14 @@
 # Native iOS runtime: Rust ikernel
 
+## Dyld image information
+
+On exec, iKernel records the address and size of dyld's `__all_image_info`
+section. `TASK_DYLD_INFO` returns this task's anchor and the 64-bit format.
+When dyld enters the shared cache, `PROC_INFO_CALL_SET_DYLD_IMAGES` replaces
+the disk anchor with the live in-cache anchor once. Fork inherits the anchor
+until the child executes a new image. Clients such as Sentry can then read
+the live image information during startup.
+
 On V54, guest updates restore the seven parked wallpaper apps for Settings.
 See [wallpaper testing and IOSurface ownership](port-handoff/wallpaper-guest.md)
 for the memory-pressure report and verification steps.
