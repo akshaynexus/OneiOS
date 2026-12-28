@@ -2007,9 +2007,10 @@ streamed over SSH to a temporary guest directory, checked for its expected
 size, and removed after the operation. Only OneInstaller-managed apps can be
 uninstalled. The shell opens an interactive SSH terminal when stdin is a
 terminal and also supports piped input or a command with arguments.
-Interactive sessions request a PTY with `TERM=xterm-256color`. When the
-bootstrap's zsh and terminfo database are present, the tool starts zsh with
-`TERMINFO=/var/jb/usr/share/terminfo` for color and line-editing support.
+Interactive sessions request a PTY. The guest's patched Dropbear selects
+the bootstrap zsh when its terminfo database is available and sets
+`TERMINFO=/var/jb/usr/share/terminfo`. It substitutes `xterm-256color`
+for an empty or dumb terminal type.
 
 The tool asks ADB for a free ephemeral local port with `--no-rebind` and
 removes the forward when the SSH session ends, including on Ctrl-C. It uses

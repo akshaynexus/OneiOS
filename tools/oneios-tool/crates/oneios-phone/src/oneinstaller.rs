@@ -166,7 +166,7 @@ pub fn run(serial: Option<&str>, request: Request) -> Result<i32> {
     let installer = matches!(&request, Request::Oneinstaller(_));
     let shell = matches!(&request, Request::Shell(_));
     let mut upload = None;
-    let mut remote = match request {
+    let remote = match request {
         Request::Oneinstaller(CommandArgs::Install { ipa, force, installd }) => {
             if !ipa.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ipa")) || !ipa.is_file() {
                 bail!("expected a local .ipa file: {}", ipa.display());
@@ -207,18 +207,7 @@ pub fn run(serial: Option<&str>, request: Request) -> Result<i32> {
     }
     // An interactive terminal needs a PTY. Piped input and IPA bytes must remain unmodified.
     if remote.is_none() && std::io::stdin().is_terminal() {
-        // Dropbear passes TERM to the guest PTY. A dumb TERM breaks zsh's
-        // cursor movement and Backspace redraw in the guest.
-        cmd.env("TERM", "xterm-256color").arg("-tt");
-        // Set TERMINFO before starting zsh so it can resolve the bootstrap's
-        // terminal entry during initialization.
-        remote = Some(ssh_script(
-            r#"if [ -x /var/jb/usr/bin/zsh ] && [ -d /var/jb/usr/share/terminfo ]; then
-                export TERMINFO=/var/jb/usr/share/terminfo
-                exec /var/jb/usr/bin/zsh -il
-            fi
-            exec "${SHELL:-/bin/sh}" -il"#,
-        ));
+        cmd.arg("-tt");
     } else {
         cmd.arg("-T");
     }
