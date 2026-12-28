@@ -132,6 +132,8 @@ oneios-tool phone switch                  # the boot-time com.oneios.uicache job
 The command copies the bundle into the staged root's `/var/jb/Applications` (replacing any existing
 `TrollStoreLite.app` when installing `OneInstaller.app`); registration happens at the next guest start, not
 at copy time. The bootstrap's patched `uicache` (see above) is what the app's own installs rely on.
+The command also creates `/var/jb/bin/oneinstaller`. Run `oneinstaller --help` as root
+in the guest for installation, listing and registration commands.
 
 OneInstaller also needs the Procursus `ldid` package in `/var/jb/usr/bin/ldid`. The bootstrap archive
 does not currently include it. If the guest cannot reach the package repository, download `ldid` and
