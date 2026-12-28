@@ -1987,6 +1987,40 @@ With One UI running, stage the new image and a kernel built with hosted patch 01
 switch into the new iOS version, run `oneios-tool phone system-apps prepare-upgrade`. The boot copies
 the stock bundles from that image into the writable staging directory for Apple's System App Migrator.
 For an already-upgraded phone that shows cloud icons for bundled apps, run
+### OneInstaller and SSH on the running guest
+
+With iOS running and its SSH service listening on guest port 2222, use the
+Android ADB connection to reach it. App operations require OneInstaller and
+its root helper at `/var/jb/bin/oneinstaller` on the guest.
+
+```sh
+oneios-tool phone oneinstaller install ./MyApp.ipa
+oneios-tool phone oneinstaller install ./MyApp.ipa --force
+oneios-tool phone oneinstaller uninstall com.example.app
+oneios-tool phone shell
+oneios-tool phone shell id
+```
+
+Install and uninstall use OneInstaller's default custom method. Pass
+`--installd` to either operation to select its system method. The IPA is
+streamed over SSH to a temporary guest directory, checked for its expected
+size, and removed after the operation. Only OneInstaller-managed apps can be
+uninstalled. The shell opens an interactive SSH terminal when stdin is a
+terminal and also supports piped input or a command with arguments.
+Interactive sessions request a PTY with `TERM=xterm-256color`. When the
+bootstrap's zsh and terminfo database are present, the tool starts zsh with
+`TERMINFO=/var/jb/usr/share/terminfo` for color and line-editing support.
+
+The tool asks ADB for a free ephemeral local port with `--no-rebind` and
+removes the forward when the SSH session ends, including on Ctrl-C. It uses
+OpenSSH's host-key verification. The shell automatically accepts a new key
+on first use and rejects changed keys. App operations retain OpenSSH's
+configured first-use behavior. The default host-key alias is stable
+per ADB serial; set `ONEIOS_SSH_HOST_KEY_ALIAS` to reuse an already verified
+alias in your SSH configuration. Verify the guest key on first connection.
+Use `--serial` to select a phone when multiple ADB devices are attached.
+`ADB` and `SSH` can name alternate executables.
+
 `oneios-tool phone system-apps restore` beside One UI and switch into iOS to rebuild the app registrations.
 In OneiOS Studio these actions are under **Samsung → System apps**. Both use the installed image's stock
 bundles. After checking the apps, return to One UI and run `oneios-tool phone system-apps clear`, or
@@ -2967,6 +3001,8 @@ For a Gunyah build without Docker, use `oneios-tool build gunyah host --no-docke
 `oneios-tool release VERSION --skip-tests --no-docker`. The flag only changes the module compiler.
 It keeps all requested host files. Builds without Gunyah modules never require a running daemon.
 The native compiler skips module BTF generation if the host lacks `pahole`.
+Installing its `OneInstaller.app` with `phone ikernel install-guest-app` also links
+the helper as `/var/jb/bin/oneinstaller`. See [Jailbreak support](jailbreak.md).
 
 `oneios-tool app install --release v0.1.121` selects a OneiOS release by tag and verifies
 the manager APK's SHA-256. See [section 7](#install-the-oneios-android-manager) for the manual

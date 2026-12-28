@@ -176,6 +176,8 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
 - **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,persona-fallback,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench`
   or omit `--guest-parts` for the fourteen default iOS parts (all except `oneinstaller`).
+  Installing the built `OneInstaller.app` with `phone ikernel install-guest-app` also
+  links `/var/jb/bin/oneinstaller` for root CLI use.
   `oneios-tool build ikernel guest --guest-parts boot-guard` builds the signed
   [S25 FE startup guard](../../docs/native-runtime.md#s25-fe-springboard-startup) alone.
   `oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode` builds the experimental
@@ -3191,6 +3193,19 @@ netbench, synced V54 and reached the native first frame. The first screenshot pr
 release's asset), `stage image`, `sums`, `image-check`, `switch`, `log --follow --markers`, `log --list`, `log --file`.
 The initial `pull-data` ran there on 2026-11-13 over wireless adb as a single gzip stream and broke twice.
 The current command transfers verified chunks (below, "The copy that goes on").
+Use the running guest's SSH service through a temporary, automatically
+allocated ADB forward. App operations require `/var/jb/bin/oneinstaller` on
+the guest and default to its custom method. The shell also supports piped
+input and commands. See [the SSH and OneInstaller guide](../../docs/building.md#oneinstaller-and-ssh-on-the-running-guest)
+for host-key verification and options.
+
+```sh
+oneios-tool phone oneinstaller install ./MyApp.ipa
+oneios-tool phone oneinstaller uninstall com.example.app
+oneios-tool phone shell
+oneios-tool phone shell id
+```
+
 
 ```sh
 oneios-tool phone install-ipa FILE.ipa --ios-udid UDID  # host ideviceinstaller from PATH; installs a signed, provisioned app on an already paired USB iOS device, not via ADB (docs/building.md)

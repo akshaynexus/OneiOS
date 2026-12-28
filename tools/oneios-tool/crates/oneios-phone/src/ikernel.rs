@@ -783,7 +783,7 @@ fn install_guest_app(adb: &Adb, app: &Path) -> Result<()> {
     let remote = "/data/local/tmp/oneios-guest-app.tgz";
     adb.push(tarball.to_str().context("tarball path is not UTF-8")?, remote)?;
     let script = format!(
-        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\n[ '{name}' = 'OneInstaller.app' ] && rm -rf TrollStoreLite.app\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
+        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\n[ '{name}' = 'OneInstaller.app' ] && rm -rf TrollStoreLite.app\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\nif [ '{name}' = 'OneInstaller.app' ]; then\n  [ -x \"$R/OneInstaller.app/trollstorehelper\" ] || {{ echo 'OneInstaller helper missing'; exit 1; }}\n  B=\"$R/../bin\"\n  mkdir -p \"$B\"\n  if [ -e \"$B/oneinstaller\" ] || [ -L \"$B/oneinstaller\" ]; then\n    [ \"$(readlink \"$B/oneinstaller\")\" = '../Applications/OneInstaller.app/trollstorehelper' ] || {{ echo 'refusing to replace existing oneinstaller'; exit 1; }}\n  fi\n  ln -sfn ../Applications/OneInstaller.app/trollstorehelper \"$B/oneinstaller\"\nfi\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
     );
     print!("{}", adb.root_ok(&script, "installing guest app")?);
     Ok(())
