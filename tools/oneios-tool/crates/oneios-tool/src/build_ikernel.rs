@@ -75,6 +75,7 @@ pub enum GuestPart {
     VpnAuth,
     BootGuard,
     Passcode,
+    FaceId,
     CameraZoom,
     OneiosApp,
     Oneinstaller,
@@ -99,6 +100,7 @@ const V54_PARTS: [GuestPart; 9] = [
 ];
 
 pub(crate) const PASSCODE_OUT: &str = "out/ikernel-passcode";
+pub(crate) const FACE_ID_OUT: &str = "out/ikernel-faceid";
 
 /// The benchmark is built alongside the native stack but never copied to the runtime.
 pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
@@ -1138,6 +1140,8 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         pack::IKERNEL_BOOT_GUARD,
         pack::IKERNEL_CAMERA_ZOOM,
         pack::IKERNEL_PASSCODE,
+        pack::IKERNEL_FACE_ID,
+        pack::IKERNEL_FACE_UNLOCK,
     ] {
         if source.join(optional).is_file() {
             continue;
@@ -1486,7 +1490,9 @@ pub fn main(args: Args, root: &Path) -> i32 {
             return 2;
         }
     };
-    let default_out = if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::Passcode) {
+    let default_out = if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::FaceId) {
+        FACE_ID_OUT
+    } else if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::Passcode) {
         PASSCODE_OUT
     } else {
         "out/ikernel"
@@ -1855,6 +1861,11 @@ mod tests {
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
         write_test_guest(&src.join("guest"), true);
+        fs::write(
+            src.join("guest").join(pack::IKERNEL_PASSCODE),
+            oneios_testkit::fixture::signed_macho("org.oneios.Passcode", 6, true, b"passcode").0,
+        )
+        .unwrap();
         fs::write(src.join("guest/usr/libexec/test-only"), b"extraneous").unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         for (rel, want_mode) in [
@@ -1872,6 +1883,7 @@ mod tests {
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-vpn-auth.dylib", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-boot-guard.dylib", 0o755),
+            ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-passcode.dylib", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib", 0o755),
             ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
             ("lib/LICENSES.ikernel-gpu.txt", 0o644),
@@ -1882,7 +1894,7 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 13);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 14);
         for (name, mode) in pack::IKERNEL_APP_FILES {
             let staged = kit.join(name);
             assert_eq!(
@@ -1899,17 +1911,20 @@ mod tests {
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_VPN_AUTH).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_BOOT_GUARD).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_PASSCODE).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).join("OneiOS").is_file());
         fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_VPN_AUTH)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_BOOT_GUARD)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_PASSCODE)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_CAMERA_ZOOM)).unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
         assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
         assert!(!kit.join(pack::IKERNEL_VPN_AUTH).exists());
         assert!(!kit.join(pack::IKERNEL_BOOT_GUARD).exists());
+        assert!(!kit.join(pack::IKERNEL_PASSCODE).exists());
         assert!(!kit.join(pack::IKERNEL_APP).exists());
         let dns = src.join("guest/usr/libexec/idroid-dns");
         fs::remove_file(&dns).unwrap();

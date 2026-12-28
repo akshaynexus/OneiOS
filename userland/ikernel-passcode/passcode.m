@@ -135,6 +135,7 @@ static os_unfair_lock stateLock = OS_UNFAIR_LOCK_INIT;
 static PasscodeRecord current;
 static PasscodeStoreResult storeState;
 static BOOL locked;
+static BOOL pinSinceStart;
 static unsigned failures;
 static double retryUntil;
 static __weak id keybag;
@@ -251,7 +252,10 @@ static BOOL checkCode(NSString *code, BOOL unlock, NSError **error)
     if (matched) {
         failures = 0;
         retryUntil = 0;
-        if (unlock) locked = NO;
+        if (unlock) {
+            locked = NO;
+            pinSinceStart = YES;
+        }
     } else if (allowed) {
         if (failures < 8) ++failures;
         retryUntil = monotonicSeconds() + PasscodeRetryDelay(failures);
@@ -262,6 +266,48 @@ static BOOL checkCode(NSString *code, BOOL unlock, NSError **error)
     if (!matched && error) *error = wrongCode();
     if (allowed) tellKeybag();
     return matched;
+}
+
+// SpringBoard interface for the optional face matcher. A match can only
+// unlock an enrolled device after a successful passcode unlock this session.
+__attribute__((visibility("default"), used)) BOOL OneiOSPasscodeIsLocked(void)
+{
+    os_unfair_lock_lock(&stateLock);
+    BOOL result = springboard && atomic_load(&installed) && storeState == PasscodeStoreEnrolled && locked;
+    os_unfair_lock_unlock(&stateLock);
+    return result;
+}
+
+__attribute__((visibility("default"), used)) BOOL OneiOSPasscodeFaceAllowed(void)
+{
+    os_unfair_lock_lock(&stateLock);
+    BOOL result = springboard && atomic_load(&installed) && storeState == PasscodeStoreEnrolled && pinSinceStart;
+    os_unfair_lock_unlock(&stateLock);
+    return result;
+}
+
+__attribute__((visibility("default"), used)) BOOL OneiOSPasscodeUnlockByFace(BOOL openNow)
+{
+    os_unfair_lock_lock(&stateLock);
+    BOOL result = springboard && atomic_load(&installed) && storeState == PasscodeStoreEnrolled
+        && pinSinceStart && locked && monotonicSeconds() >= retryUntil;
+    if (result) {
+        locked = NO;
+        failures = 0;
+        retryUntil = 0;
+    }
+    os_unfair_lock_unlock(&stateLock);
+    if (!result) return NO;
+    tellKeybag();
+    event("screen unlocked by face");
+    if (openNow) dispatch_async(dispatch_get_main_queue(), ^{
+        Class cls = objc_getClass("SBLockScreenManager");
+        SEL shared = @selector(sharedInstanceForMainDisplayIfExists);
+        SEL unlock = @selector(lockScreenViewControllerRequestsUnlock);
+        id manager = [cls respondsToSelector:shared] ? SEND(id, cls, shared) : nil;
+        if ([manager respondsToSelector:unlock]) ((void (*)(id, SEL))objc_msgSend)(manager, unlock);
+    });
+    return YES;
 }
 
 static BOOL submit(id options, BOOL unlock, NSError **error)
@@ -668,6 +714,25 @@ static void imageAdded(const struct mach_header *header, intptr_t slide)
     }
 }
 
+static void startFaceId(void)
+{
+    const char *path = "/usr/local/lib/liboneios-faceid.dylib";
+    if (access(path, R_OK) != 0) return; // Optional guest component.
+    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        NSLog(@"oneios-passcode: Face ID load failed: %s", dlerror());
+        return;
+    }
+    void (*startFace)(void) = (void (*)(void))dlsym(handle, "oneios_faceid_start");
+    if (!startFace) {
+        NSLog(@"oneios-passcode: Face ID entry point missing: %s", path);
+        dlclose(handle);
+        return;
+    }
+    // Keep the handle alive for the lifetime of the installed hooks.
+    startFace();
+}
+
 __attribute__((constructor))
 static void start(void)
 {
@@ -696,5 +761,6 @@ static void start(void)
         }
         _dyld_register_func_for_add_image(imageAdded);
         if (springboard && !atomic_load(&installed)) event("SpringBoard hooks pending or incompatible");
+        dispatch_async(dispatch_get_main_queue(), ^{ startFaceId(); });
     }
 }

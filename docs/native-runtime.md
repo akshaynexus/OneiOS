@@ -195,6 +195,23 @@ The owner reported that passcode use works on the Galaxy S25 Ultra. With the iOS
 session stopped, `oneios-tool phone passcode reset` removes the verifier from
 the default native guest root. Do not rely on this experimental build to secure data.
 
+The opt-in `face-id` guest part builds a Settings/SpringBoard library and
+`oneios-faceunlockd`. It adapts ios-hyper's enrollment and lock-screen hooks
+and uses AVFoundation's front camera with Vision faceprints. The daemon runs
+only when both files are installed. A launchd job updates the MobileGestalt
+cache's `PearlIDCapability` answer when the cache is created or replaced, as
+Settings selects its pane from that cached answer. Build it together with `passcode` using
+`oneios-tool build ikernel guest --guest-parts passcode,face-id`.
+The passcode shim explicitly starts the Face ID hooks on the main queue.
+This avoids relying on initialization of an early inserted library.
+For a complete local runtime package, use
+`oneios-tool build all --with-ikernel --with-ikernel-passcode --with-ikernel-face-id`.
+Face unlock requires a successful passcode unlock since SpringBoard started.
+This is experimental camera-based matching, without TrueDepth or a verified
+liveness check. Camera access, enrollment and repeated unlock require phone
+validation. The front camera working in Camera.app alone does not establish
+daemon access or Vision faceprint availability.
+
 Without the experimental library, the native software guest has no device passcode facility. Its read-only
 AppleKeyStore device state and extended state now report the same configuration
 as its existing lock-state query. The structured queries previously returned

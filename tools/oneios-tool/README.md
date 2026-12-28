@@ -184,8 +184,13 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   [native software passcode library](../../docs/native-runtime.md#native-iphone-passcode-state).
   To include it in a complete local package, use `oneios-tool build all --with-ikernel --with-ikernel-passcode`.
   The passcode component is opt-in and uses the same native build cache.
+  Select `passcode,face-id` with `build ikernel guest --guest-parts` to build
+  the camera-based Face ID library and daemon. For a complete local package,
+  add `--with-ikernel-face-id` alongside `--with-ikernel --with-ikernel-passcode`.
   Install the signed helper in the stopped guest with `phone ikernel update --passcode FILE`,
   alongside `--ikernel FILE` when rebuilding iKernel.
+  Update the signed Face ID UI library with `phone ikernel update --face-id FILE`
+  and the daemon with `--face-unlock FILE` while the guest is stopped.
   While iOS is stopped, `oneios-tool phone passcode reset` clears the software passcode
   from the default iKernel guest root. It refuses an active session.
   On a macOS host with the macOS SDK, opt-in
@@ -3188,11 +3193,6 @@ netbench, synced V54 and reached the native first frame. The first screenshot pr
 
 ### Phone command reference
 
-`oneios-tool phone [--serial S] CMD`: the phone on adb. Written against a stand-in (`tests/phone/fake-adb.sh`);
-**run on the real phone on 2026-11-12** (the Mac, SM-S928B): `status`, `stage runtime` (runtime 0.1.7 from the
-release's asset), `stage image`, `sums`, `image-check`, `switch`, `log --follow --markers`, `log --list`, `log --file`.
-The initial `pull-data` ran there on 2026-11-13 over wireless adb as a single gzip stream and broke twice.
-The current command transfers verified chunks (below, "The copy that goes on").
 Use the running guest's SSH service through a temporary, automatically
 allocated ADB forward. App operations require `/var/jb/bin/oneinstaller` on
 the guest and default to its custom method. The shell also supports piped
@@ -3206,6 +3206,11 @@ oneios-tool phone shell
 oneios-tool phone shell id
 ```
 
+`oneios-tool phone [--serial S] CMD`: the phone on adb. Written against a stand-in (`tests/phone/fake-adb.sh`);
+**run on the real phone on 2026-11-12** (the Mac, SM-S928B): `status`, `stage runtime` (runtime 0.1.7 from the
+release's asset), `stage image`, `sums`, `image-check`, `switch`, `log --follow --markers`, `log --list`, `log --file`.
+The initial `pull-data` ran there on 2026-11-13 over wireless adb as a single gzip stream and broke twice.
+The current command transfers verified chunks (below, "The copy that goes on").
 
 ```sh
 oneios-tool phone install-ipa FILE.ipa --ios-udid UDID  # host ideviceinstaller from PATH; installs a signed, provisioned app on an already paired USB iOS device, not via ADB (docs/building.md)

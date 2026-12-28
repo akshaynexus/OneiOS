@@ -372,6 +372,8 @@ impl Payload {
     /// Re-read the final System copy against that same manifest before publication.
     pub(super) fn verify_migrated_companion(&self, stage: &Path, old: &Path, root: &Path) -> Result<()> {
         self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_PASSCODE)?;
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_FACE_ID)?;
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_FACE_UNLOCK)?;
         if !self.has_companion() {
             self.check_upgrade_kit(stage, old)?;
             return self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_CAMERA_ZOOM);
@@ -430,6 +432,8 @@ impl Payload {
                 || rel == pack::IKERNEL_VPN_AUTH
                 || rel == pack::IKERNEL_BOOT_GUARD
                 || rel == pack::IKERNEL_PASSCODE
+                || rel == pack::IKERNEL_FACE_ID
+                || rel == pack::IKERNEL_FACE_UNLOCK
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
@@ -593,6 +597,11 @@ impl Payload {
         let mut removals = vec![LEGACY_CELL_DATA];
         if !self.has_passcode_helper() {
             removals.push(pack::IKERNEL_PASSCODE);
+        }
+        for path in [pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK] {
+            if !self.files.iter().any(|(_, rel, _)| rel == path) {
+                removals.push(path);
+            }
         }
         publish(cleanup, root, &updates, &removals)?;
         if self.cellular_host == CellularHost::S26Ultra {
@@ -889,6 +898,7 @@ fn remove_files(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
+        parent_dirs(root, rel)?;
         ensure!(metadata.file_type().is_file(), "expected a regular file at {}", dst.display());
         regular(&dst)?;
         let backup = base.join("old").join(rel);
@@ -898,7 +908,6 @@ fn remove_files(
         applied.push((dst, Some(backup)));
     }
     Ok(())
-        parent_dirs(root, rel)?;
 }
 
 #[cfg(test)]
@@ -1077,6 +1086,11 @@ mod tests {
     }
 
     #[test]
+    fn restored_root_with_current_stamp_still_needs_the_matching_passcode_helper() {
+        check_restored_helper(pack::IKERNEL_PASSCODE, "SM-S928B");
+    }
+
+    #[test]
     fn camera_zoom_shim_is_prepared_only_for_s948_24b156() {
         let (stage, _guard) = super::super::tests::fixture();
         let guest = legacy_kit(&stage);
@@ -1085,11 +1099,6 @@ mod tests {
 
         let supported = Payload::load(&stage, "", "SM-S948B", "24B156").unwrap();
         assert!(supported.camera_zoom);
-    #[test]
-    fn restored_root_with_current_stamp_still_needs_the_matching_passcode_helper() {
-        check_restored_helper(pack::IKERNEL_PASSCODE, "SM-S928B");
-    }
-
         assert!(supported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
 
         let unsupported = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();

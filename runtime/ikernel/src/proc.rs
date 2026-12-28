@@ -836,13 +836,15 @@ const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dyl
 const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
 const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
 const kPasscodeDylibPath: &CStr = c"/usr/local/lib/liboneios-passcode.dylib";
+const kFaceIdDylibPath: &CStr = c"/usr/local/lib/liboneios-faceid.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
 // SpringBoard can load Ultra Island, the startup guard and the passcode shim together.
-const kServiceDylibSlots: usize = 3;
+const kServiceDylibSlots: usize = 4;
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 static HAVE_PASSCODE: AtomicBool = AtomicBool::new(false);
+static HAVE_FACE_ID: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -1081,6 +1083,10 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots])
     }
     if let Some(shim) = wants_passcode_dylib(path, HAVE_PASSCODE.load(Ordering::Relaxed)) {
         out[n] = shim;
+        n += 1;
+    }
+    if HAVE_FACE_ID.load(Ordering::Relaxed) && wants_passcode_dylib(path, true).is_some() && n < out.len() {
+        out[n] = kFaceIdDylibPath.to_bytes();
         n += 1;
     }
     n
@@ -1355,6 +1361,12 @@ pub fn init_first(pid: i32) {
             && identity::phone()
             && identity::get().os_version().to_bytes().starts_with(b"27.")
             && guest_regular_file_exists(kPasscodeDylibPath),
+        Ordering::Relaxed,
+    );
+    HAVE_FACE_ID.store(
+        HAVE_PASSCODE.load(Ordering::Relaxed)
+            && guest_regular_file_exists(kFaceIdDylibPath)
+            && guest_regular_file_exists(c"/usr/libexec/oneios-faceunlockd"),
         Ordering::Relaxed,
     );
     crate::bsd_fs::revision::init();
@@ -5741,6 +5753,76 @@ pub(crate) mod tests {
         assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", false), None);
         assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nesessionmanager", true), None);
         assert_eq!(wants_vpn_auth_dylib(b"/tmp/nehelper", true), None);
+    }
+
+    #[test]
+    fn passcode_shim_targets_only_the_stock_phone_ui() {
+        let shim = Some(kPasscodeDylibPath.to_bytes());
+        for path in [
+            crate::home_cores::kSpringBoard,
+            b"/Applications/Preferences.app/Preferences",
+            b"/private/preboot/Cryptexes/OS/Applications/Preferences.app/Preferences",
+            b"/System/Cryptexes/OS/Applications/Preferences.app/Preferences",
+        ] {
+            assert_eq!(wants_passcode_dylib(path, true), shim);
+            assert_eq!(wants_passcode_dylib(path, false), None);
+        }
+        for path in [
+            b"/System/Library/CoreServices/SpringBoard.app/SpringBoardHelper".as_slice(),
+            b"/private/var/containers/Bundle/Application/UUID/Preferences.app/Preferences",
+            b"/Applications/Other.app/Preferences",
+            b"/usr/sbin/securityd",
+        ] {
+            assert_eq!(wants_passcode_dylib(path, true), None);
+        }
+    }
+
+    #[test]
+    fn passcode_shim_preserves_other_springboard_and_settings_inserts() {
+        if !isolated_guest_root("proc::tests::passcode_shim_preserves_other_springboard_and_settings_inserts") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("oneios-passcode-test-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("usr/local/lib")).unwrap();
+        std::fs::create_dir_all(base.join("System/Library/Caches/idroid")).unwrap();
+        std::fs::write(
+            base.join("System/Library/Caches/idroid/identity"),
+            b"machine=iPhone18,2\nos_build=24C69\nos_version=27.3\n",
+        )
+        .unwrap();
+        for lib in [kPasscodeDylibPath, kUltraIslandDylibPath] {
+            std::fs::write(base.join(lib.to_str().unwrap().trim_start_matches('/')), b"fixture").unwrap();
+        }
+        path::set_root(&CString::new(base.to_str().unwrap()).unwrap());
+        shm::init();
+        init_first(1);
+        // SAFETY: init_first installed the table in this isolated test process.
+        unsafe { (*table_ptr()).springboard_guard.store(1, Ordering::Relaxed) };
+        let mut slots = [b"".as_slice(); kServiceDylibSlots];
+        let springboard = c"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+        assert_eq!(service_dylibs(springboard, &mut slots), 3);
+        assert_eq!(slots, [kUltraIslandDylibPath, kBootGuardPath, kPasscodeDylibPath].map(CStr::to_bytes));
+
+        NATIVE_SAPD.store(true, Ordering::Relaxed);
+        APPLEID_COMPAT.store(true, Ordering::Relaxed);
+        HAVE_APPLEID.store(true, Ordering::Relaxed);
+        let count = service_dylibs(c"/Applications/Preferences.app/Preferences", &mut slots);
+        assert_eq!(&slots[..count], &[kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]);
+        // SAFETY: the snapshot and slots stay live through the copy, and envp is freed once.
+        unsafe {
+            let envp = copy_env_strings(
+                &[c"DYLD_INSERT_LIBRARIES=/usr/lib/libfixture.dylib".to_owned()],
+                &[],
+                &slots[..count],
+            );
+            let value = CStr::from_ptr(find_env_value(envp, kDyldInsertPrefix).unwrap());
+            assert_eq!(
+                value.to_bytes().split(|&b| b == b':').collect::<Vec<_>>(),
+                [b"/usr/lib/libfixture.dylib".as_slice(), kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]
+            );
+            free_strings(envp);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

@@ -439,6 +439,12 @@ pub enum Command {
         /// Install the signed software passcode helper in the stopped guest root.
         #[arg(long, value_name = "FILE")]
         passcode: Option<PathBuf>,
+        /// Install the signed guest Face ID UI library in the stopped guest root.
+        #[arg(long, value_name = "FILE")]
+        face_id: Option<PathBuf>,
+        /// Install the signed guest Face ID daemon in the stopped guest root.
+        #[arg(long, value_name = "FILE")]
+        face_unlock: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -1705,6 +1711,9 @@ pub fn collect_update_items(
                 || path == Path::new(pack::IKERNEL_BOOT_GUARD)
                 || path == Path::new(pack::IKERNEL_VPN_AUTH)
                 || path == Path::new(pack::IKERNEL_CAMERA_ZOOM)
+                || path == Path::new(pack::IKERNEL_PASSCODE)
+                || path == Path::new(pack::IKERNEL_FACE_ID)
+                || path == Path::new(pack::IKERNEL_FACE_UNLOCK)
                 || pack::ikernel_guest_files()
                     .chain(pack::IKERNEL_APP_FILES)
                     .any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)
@@ -2596,6 +2605,8 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         ultra_island,
         vpn_auth,
         passcode,
+        face_id,
+        face_unlock,
     } = &command
     {
         let mut items = collect_update_items(
@@ -2608,12 +2619,16 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             ultra_island.as_deref(),
             vpn_auth.as_deref(),
         );
-        if let Some(path) = passcode {
+        for (path, option, identifier, rel) in [
+            (passcode, "--passcode", "org.oneios.Passcode", "usr/local/lib/liboneios-passcode.dylib"),
+            (face_id, "--face-id", "org.oneios.FaceID", "usr/local/lib/liboneios-faceid.dylib"),
+        ] {
+            let Some(path) = path else { continue };
             let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-            validate_island_header(&bytes).context("--passcode requires an arm64e Mach-O dylib")?;
-            let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("--passcode signature: {e}"))?;
-            if !matches!(slices.as_slice(), [s] if s.identifier == "org.oneios.Passcode") {
-                bail!("--passcode requires the signed OneiOS passcode helper");
+            validate_island_header(&bytes).with_context(|| format!("{option} requires an arm64e Mach-O dylib"))?;
+            let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("{option} signature: {e}"))?;
+            if !matches!(slices.as_slice(), [s] if s.identifier == identifier) {
+                bail!("{option} requires the signed OneiOS library {identifier}");
             }
             let mut entries = match items {
                 Ok(entries) => entries,
@@ -2633,7 +2648,39 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             };
             entries.push(UpdateItem {
                 local: path.clone(),
-                rel: "usr/local/lib/liboneios-passcode.dylib".into(),
+                rel: rel.into(),
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                mode: "0755",
+                in_root: true,
+            });
+            items = Ok(entries);
+        }
+        if let Some(path) = face_unlock {
+            let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+            validate_oneios_app_header(&bytes).context("--face-unlock requires an arm64e Mach-O executable")?;
+            let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("--face-unlock signature: {e}"))?;
+            if !matches!(slices.as_slice(), [s] if s.identifier == "org.oneios.FaceUnlock") {
+                bail!("--face-unlock requires the signed OneiOS Face ID daemon");
+            }
+            let mut entries = match items {
+                Ok(entries) => entries,
+                Err(_)
+                    if gpuhost.is_none()
+                        && ikernel.is_none()
+                        && xnuhost.is_none()
+                        && runtime_files.is_empty()
+                        && registry.is_none()
+                        && bundle.is_none()
+                        && ultra_island.is_none()
+                        && vpn_auth.is_none() =>
+                {
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            };
+            entries.push(UpdateItem {
+                local: path.clone(),
+                rel: "usr/libexec/oneios-faceunlockd".into(),
                 sha256: format!("{:x}", Sha256::digest(&bytes)),
                 mode: "0755",
                 in_root: true,

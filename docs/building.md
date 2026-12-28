@@ -679,6 +679,12 @@ For a complete local runtime package, use `oneios-tool build all --with-ikernel 
 That option shares the native build cache and keeps its output in a separate directory. A complete
 native kit supplied with `IKERNEL_DIR` can carry the library as an optional guest file. The default
 guest selection and the default `build all --with-ikernel` build omit the passcode component.
+Build the experimental camera-based Face ID components with
+`oneios-tool build ikernel guest --guest-parts passcode,face-id`. To include them
+in a complete local runtime package, add `--with-ikernel-face-id` alongside
+`--with-ikernel --with-ikernel-passcode` to `build all`.
+With the guest stopped, update the components using
+`oneios-tool phone ikernel update --passcode out/ikernel-faceid/guest/usr/local/lib/liboneios-passcode.dylib --face-id out/ikernel-faceid/guest/usr/local/lib/liboneios-faceid.dylib --face-unlock out/ikernel-faceid/guest/usr/libexec/oneios-faceunlockd`.
 
 The Reims guest build checks the selected iPhoneOS SDK's Metal declarations before compilation. It adds
 compatibility declarations only for types or properties that its headers lack. The ad hoc signature covers the
@@ -1981,12 +1987,6 @@ change signing or install system apps. If only `adb devices` can see the phone, 
 install target for this command yet. Verify the requested UDID: another paired device is a valid
 destination if explicitly selected.
 
-### System apps after an iOS upgrade
-
-With One UI running, stage the new image and a kernel built with hosted patch 0123. Before the first
-switch into the new iOS version, run `oneios-tool phone system-apps prepare-upgrade`. The boot copies
-the stock bundles from that image into the writable staging directory for Apple's System App Migrator.
-For an already-upgraded phone that shows cloud icons for bundled apps, run
 ### OneInstaller and SSH on the running guest
 
 With iOS running and its SSH service listening on guest port 2222, use the
@@ -2021,6 +2021,12 @@ alias in your SSH configuration. Verify the guest key on first connection.
 Use `--serial` to select a phone when multiple ADB devices are attached.
 `ADB` and `SSH` can name alternate executables.
 
+### System apps after an iOS upgrade
+
+With One UI running, stage the new image and a kernel built with hosted patch 0123. Before the first
+switch into the new iOS version, run `oneios-tool phone system-apps prepare-upgrade`. The boot copies
+the stock bundles from that image into the writable staging directory for Apple's System App Migrator.
+For an already-upgraded phone that shows cloud icons for bundled apps, run
 `oneios-tool phone system-apps restore` beside One UI and switch into iOS to rebuild the app registrations.
 In OneiOS Studio these actions are under **Samsung → System apps**. Both use the installed image's stock
 bundles. After checking the apps, return to One UI and run `oneios-tool phone system-apps clear`, or
@@ -2995,14 +3001,14 @@ oneios-tool release-notes 0.1.121 --kit
 Run `oneios-tool build ikernel guest --guest-parts boot-guard` to build and sign the arm64e
 [S25 FE startup guard](native-runtime.md#s25-fe-springboard-startup) on its own. The full guest
 and release builds include it automatically. `oneinstaller` remains a separate opt-in guest part.
+Installing its `OneInstaller.app` with `phone ikernel install-guest-app` also links
+the helper as `/var/jb/bin/oneinstaller`. See [Jailbreak support](jailbreak.md).
 
 For a Gunyah build without Docker, use `oneios-tool build gunyah host --no-docker`,
 `oneios-tool build all --profile 24C69 --with-gunyah-guest-kit --no-docker` or
 `oneios-tool release VERSION --skip-tests --no-docker`. The flag only changes the module compiler.
 It keeps all requested host files. Builds without Gunyah modules never require a running daemon.
 The native compiler skips module BTF generation if the host lacks `pahole`.
-Installing its `OneInstaller.app` with `phone ikernel install-guest-app` also links
-the helper as `/var/jb/bin/oneinstaller`. See [Jailbreak support](jailbreak.md).
 
 `oneios-tool app install --release v0.1.121` selects a OneiOS release by tag and verifies
 the manager APK's SHA-256. See [section 7](#install-the-oneios-android-manager) for the manual

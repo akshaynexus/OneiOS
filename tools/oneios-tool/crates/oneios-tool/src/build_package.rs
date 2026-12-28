@@ -959,6 +959,11 @@ fn notices(
                 "The native software passcode library is built from userland/ikernel-passcode (MIT, LICENSE).\n",
             );
         }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_FACE_ID).is_file() {
+            notice.push_str(
+                "Face ID components are adapted from ios-hyper (APSL-2.0, userland/ikernel-faceid/LICENSE).\n",
+            );
+        }
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).is_dir() {
             notice.push_str("The OneiOS companion app is built from userland/OneiOSApp/LinuxUIKit (MIT, LICENSE).\n");
         }
