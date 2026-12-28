@@ -1381,7 +1381,12 @@ fn run_children(
 /// `width * 4` bytes per row, shearing e.g. `1080x2340` stride `4352` (`1088 * 4`) into ~17 diagonal bands (#584).
 /// Enabled automatically whenever `display::is_exynos_drm()` is true or the host row / environment sets
 /// `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`; explicit `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0` disables it as a rollback.
-fn fb_width_from_pitch_enabled(_is_macos: bool, row_env: &[&str], env_override: Option<&str>, exynos_drm: bool) -> bool {
+fn fb_width_from_pitch_enabled(
+    _is_macos: bool,
+    row_env: &[&str],
+    env_override: Option<&str>,
+    exynos_drm: bool,
+) -> bool {
     match env_override {
         Some("0") => false,
         Some("1") => true,
