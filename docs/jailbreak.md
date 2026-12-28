@@ -57,6 +57,13 @@ oneios-tool phone ikernel jailbreak enable-tweaks
 oneios-tool phone ikernel jailbreak safe-mode-reset
 ```
 
+Native iKernel guest preparation installs a root launchd job that creates
+missing `/var/jb/etc/pwd.db` and `spwd.db` from the bootstrap's
+`master.passwd`. Procursus tools linked to the prefixed-root version of
+libiosexec use these databases for account lookups. Existing databases are
+preserved. The job runs when the jailbreak and its registration helper are
+enabled during guest preparation.
+
 The pure-Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`) enforces:
 
 - POSIX ustar, PAX (`x`/`g`), and GNU LongName (`L`/`K`) support

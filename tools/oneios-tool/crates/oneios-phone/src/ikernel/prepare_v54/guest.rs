@@ -20,6 +20,8 @@ pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
 const LAUNCHD: &str = "System/Library/xpc/launchd.plist";
 const UICACHE: &str = "/var/jb/usr/bin/uicache";
 const UICACHE_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.uicache.plist";
+const PWDB_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.pwdb.plist";
+const PWDB_SCRIPT: &str = include_str!("pwdb.sh");
 const STOCK: &str = "System/Library/xpc/launchd.plist.orig";
 const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
 const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
@@ -68,7 +70,7 @@ pub(super) struct Payload {
     synthesized_sums: bool,
 }
 
-fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
+fn configure_bootstrap_jobs(cache: &Path, enabled: bool) -> Result<()> {
     use oneios_fwprep::plistx::{b, dict, marshal_binary, s, strs, unmarshal};
     let mut doc = unmarshal(&fs::read(cache)?).map_err(|e| anyhow::anyhow!("reading launchd.plist: {e}"))?;
     let jobs = doc
@@ -76,7 +78,7 @@ fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
         .and_then(|d| d.get_mut("LaunchDaemons"))
         .and_then(|v| v.as_dictionary_mut())
         .context("missing LaunchDaemons")?;
-    let job = dict([
+    let uicache = dict([
         ("Label", s("com.oneios.uicache")),
         ("ProgramArguments", strs(&[UICACHE, "-a"])),
         ("UserName", s("mobile")),
@@ -85,27 +87,22 @@ fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
         ("StandardErrorPath", s("/private/var/tmp/oneios-uicache.log")),
         ("StandardOutPath", s("/private/var/tmp/oneios-uicache.log")),
     ]);
-    if enabled {
-        if jobs.get(UICACHE_JOB) == Some(&job) {
-            return Ok(());
+    let pwdb = dict([
+        ("Label", s("com.oneios.pwdb")),
+        ("ProgramArguments", strs(&["/var/jb/bin/sh", "-c", PWDB_SCRIPT])),
+        ("UserName", s("root")),
+        ("RunAtLoad", b(true)),
+    ]);
+    for (path, label, job) in [(UICACHE_JOB, "com.oneios.uicache", uicache), (PWDB_JOB, "com.oneios.pwdb", pwdb)] {
+        let owned = jobs
+            .get(path)
+            .is_some_and(|v| v.as_dictionary().and_then(|d| d.get("Label")).and_then(|v| v.as_string()) == Some(label));
+        if enabled {
+            ensure!(!jobs.contains_key(path) || owned, "conflicting {label} launchd job");
+            jobs.insert(path.into(), job);
+        } else if owned {
+            jobs.remove(path);
         }
-        ensure!(
-            !jobs.contains_key(UICACHE_JOB)
-                || jobs
-                    .get(UICACHE_JOB)
-                    .and_then(|v| v.as_dictionary())
-                    .and_then(|d| d.get("Label"))
-                    .and_then(|v| v.as_string())
-                    == Some("com.oneios.uicache"),
-            "conflicting com.oneios.uicache launchd job"
-        );
-        jobs.insert(UICACHE_JOB.into(), job);
-    } else if jobs.get(UICACHE_JOB).is_some_and(|v| {
-        v.as_dictionary().and_then(|d| d.get("Label")).and_then(|v| v.as_string()) == Some("com.oneios.uicache")
-    }) {
-        jobs.remove(UICACHE_JOB);
-    } else {
-        return Ok(());
     }
     fs::write(cache, marshal_binary(&doc).map_err(|e| anyhow::anyhow!("writing launchd.plist: {e}"))?)?;
     Ok(())
@@ -305,6 +302,9 @@ impl Payload {
         }
         let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
         let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
+        if jailbreak {
+            stamp.push_str(":pwdb");
+        }
         Ok(Self { files, stamp, camera_zoom, cellular_host, native_cellular, jailbreak, nativemetal, synthesized_sums })
     }
 
@@ -533,7 +533,7 @@ impl Payload {
             && optional(&uicache)?.is_some_and(|m| {
                 m.is_file() && m.mode() & 0o111 != 0 && uicache.canonicalize().is_ok_and(|p| p == uicache)
             });
-        configure_uicache(&tmp.join(LAUNCHD), uicache_enabled)?;
+        configure_bootstrap_jobs(&tmp.join(LAUNCHD), uicache_enabled)?;
         let grid = tmp.join(pack::IKERNEL_ISLAND);
         let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
             Some(android_model()?)
@@ -938,6 +938,24 @@ mod tests {
 
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn bootstrap_jobs_install_and_remove_password_database_job() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, unmarshal};
+        let (stage, _guard) = super::super::tests::fixture();
+        let cache = stage.join("launchd.plist");
+        fs::write(&cache, marshal_binary(&dict([("LaunchDaemons", dict([]))])).unwrap()).unwrap();
+        configure_bootstrap_jobs(&cache, true).unwrap();
+        let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        assert!(jobs.contains_key(UICACHE_JOB));
+        let job = jobs[PWDB_JOB].as_dictionary().unwrap();
+        assert_eq!(job["UserName"].as_string(), Some("root"));
+        configure_bootstrap_jobs(&cache, false).unwrap();
+        let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        assert!(!jobs.contains_key(UICACHE_JOB) && !jobs.contains_key(PWDB_JOB));
+    }
 
     fn setup_work(stage: &Path) -> oneios_common::job::Temp {
         let base = stage.join("work");
