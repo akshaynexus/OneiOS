@@ -14,7 +14,7 @@ diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.
 index 240ac20ac1af420d2938604154aace04813ec39e..55da9e13c4eed3924d7fe6184a814c334b32f0d3 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -5426,15 +5426,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6130,15 +6130,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          let lane = decoder.lane();
          let expected = walk.to_lane;
          let begun_whole = matches!(&begun, Ok(Ok(_)));
@@ -39,8 +39,8 @@ index 240ac20ac1af420d2938604154aace04813ec39e..55da9e13c4eed3924d7fe6184a814c33
 +                _ => false,
 +            };
          let control = Arc::clone(self);
-         let read_on_lane = walk.read_on_lane;
-         let awaited = walk.awaited;
+         let (made, read_on_lane) = (walk.made, walk.read_on_lane);
+         let (awaited, compiling) = (walk.awaited, walk.compiling);
 @@ -5448,7 +5450,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          } else {
              0
