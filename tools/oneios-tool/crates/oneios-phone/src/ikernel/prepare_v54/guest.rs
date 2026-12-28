@@ -898,6 +898,7 @@ fn remove_files(
         applied.push((dst, Some(backup)));
     }
     Ok(())
+        parent_dirs(root, rel)?;
 }
 
 #[cfg(test)]
@@ -1084,6 +1085,11 @@ mod tests {
 
         let supported = Payload::load(&stage, "", "SM-S948B", "24B156").unwrap();
         assert!(supported.camera_zoom);
+    #[test]
+    fn restored_root_with_current_stamp_still_needs_the_matching_passcode_helper() {
+        check_restored_helper(pack::IKERNEL_PASSCODE, "SM-S928B");
+    }
+
         assert!(supported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
 
         let unsupported = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
