@@ -479,6 +479,12 @@ The connected socket also takes `recvmsg_x` and `sendmsg_x`: NetworkExtension re
 tunnel only with `recvmsg_x`, and packets it cannot read keep the socket readable, so
 `identityservicesd` spins on its read event.
 
+On 2026-12-28, a Galaxy S25 Ultra (SM-S938B) running iOS 27.2.1 and Happ
+loaded `apple.com` and `example.com` in Safari with the tunnel active. The
+previous repeating `identityservicesd` high-rate events were absent during
+the check. The two tunnel batch regression tests passed on Android ARM64.
+This was a short device check; extended stability was not measured.
+
 An explicit NECP `utun` scope follows the tunnel's configured address families.
 NECP `COPY_INTERFACE` returns the live tunnel's name, index, MTU, delegate,
 multicast capability and scoped default routes. Unbound remote endpoint
