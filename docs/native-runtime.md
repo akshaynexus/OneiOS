@@ -1214,6 +1214,20 @@ messages of `akd`, `adid` and `spaceattributiond`. Existing traces retain their 
 UUIDs. This change supplies executable metadata only and leaves Apple Account
 verification unchanged.
 
+## Native kevent delivery rates
+
+The native collector synchronizes a delivered knote once, when it finishes
+the busy operation. This also handles a knote deleted while delivery released
+the queue lock. Synchronizing it before and after that step repeated the
+readiness bookkeeping on every delivery.
+
+For sustained rates above 4096 deliveries per second, iKernel reports the
+guest PID, sampled filter, last identifier and flags in `xnuhost.log` as
+`ikernel: kevent high rate:`. Reports are limited to one per process per
+30 seconds. The identifier belongs to the last delivery and may differ from
+the most common sampled filter. This diagnostic does not establish that a
+high rate is erroneous.
+
 ## IPv4-mapped Network.framework streams
 
 NECP stream assignment accepts IPv4 addresses returned on dual-stack IPv6
