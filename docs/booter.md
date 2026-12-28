@@ -2986,6 +2986,10 @@ given; `display=shm` is refused).
 | `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
 | `ikernel-input` | `auto` | `auto\|trackpad\|touch-mouse`: touchscreen mode (`auto` uses `IDTP` relative trackpad on macOS and `IDTC` multitouch on iOS; `touch-mouse` sends rotated `IDPT` absolute pointer events on macOS) |
 
+For [iKernel video playback](hardware.md#ikernel-video-bursts), xnuhost requeues a decoder
+buffer when the guest releases the corresponding picture. All native decoder formats use
+the existing OCDC `MSG_RELEASE` message. This needs only a runtime update.
+
 The native codec socket forwards [AVConference screen timing](port-handoff/airplay-codec.md#screen-rate-and-keyframes)
 in the existing 36-byte OCDC encoder open. A GOP word of `4294967294`
 passes through to the helper for sender-timed HEVC. A word of `4294967295`

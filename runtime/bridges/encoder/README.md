@@ -489,10 +489,14 @@ paravirtualized decoder had nothing to use. The guest's side and 24A446's messag
 **The pictures' copies.**
 - The helper maps the media pool: xnuhost sends its RAM memfd by SCM_RIGHTS in the first message after the HELLO
   (`ENC_MSG_POOL`, link version 3: the file offset of the pool and its size; `HelperBackend::set_pool`).
-- Each picture is copied once on the host, from MediaCodec's output buffer into the guest's CAPTURE buffer. That is
-  two `copy_from_slice`s for NV12 at MediaCodec's stride; row by row when cropped at the left or top, or for P010,
-  whose high bytes are taken.
-- It is copied once in the guest, into the IOSurface, through a kernel mapping kept per surface.
+- On hosted XNU, the helper copies each picture from MediaCodec's output into the guest's CAPTURE
+  buffer. NV12 at MediaCodec's stride takes two `copy_from_slice` calls. For a left or top crop,
+  or for P010, the helper processes rows and takes the high bytes for P010.
+- On [iKernel](../../../docs/hardware.md#ikernel-video-bursts), the helper releases MediaCodec's
+  output after writing to a private CAPTURE buffer. xnuhost copies the picture in parallel into
+  the client's isolated pool and requeues that CAPTURE buffer on `MSG_RELEASE`. When all slots
+  are held, `Core.ready` keeps later pictures in order until a slot is free.
+- The guest copies the picture into the IOSurface.
 - Only the compressed frames cross the socket.
 - Not zero-copy: MediaCodec's ByteBuffer mode copies its own graphic buffer once more inside Codec2 [I]. A
   Surface/AHardwareBuffer output would need the guest's surfaces imported as dma-bufs (udmabuf, as the GPU's); not

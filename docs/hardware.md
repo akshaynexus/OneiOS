@@ -6409,6 +6409,26 @@ In a separate host replay, FFmpeg matched all 144 frame comparisons to the clean
 The fix has not been booted on a phone. Look for `only the last kept (decoder-av1-seq=1)`
 followed by a nonzero picture count in `codec: session N closed: decode AV1, fed …, pictures …`.
 
+### iKernel video bursts
+
+The [same SM-S938B report](https://github.com/akshaynexus/OneiOS/issues/666) also showed
+H.264 drops. One session logged `fed 2017, pictures 1573, dropped 444`. The counters alone
+cannot tell how many drops came from a full pool.
+
+In the native codec server, returning a private CAPTURE buffer immediately after copying
+its picture let the helper deliver another picture while iKernel still held all eight
+destinations. xnuhost now pairs each CAPTURE buffer with space in the client's isolated pool.
+The guest's `MSG_RELEASE` makes room for the next picture. Releasing an old picture after
+a format change frees its client slot without queuing a buffer in the new format.
+Other sessions can keep decoding while one waits.
+
+From `runtime/`, `cargo test --locked -p xnuhost --lib a_decode_burst` exercises a full pool
+and checks that the final picture precedes end of stream. The 720×1280 case went from eight
+pictures and one drop to nine pictures and zero drops. A separate host replay with synthetic
+input delivered all 4,272 pictures across two H.264 sessions at 720×1280 and 1920×1080.
+On a phone, compare `codec: session N closed: decode H.264, fed …, pictures …, dropped …`
+for similar drained bursts. This change has only been tested on the host.
+
 ## 7h. The host device (host-device, 2026-11-21)
 
 One tree for every known host phone: xnuhost finds which phone it runs on at its start and takes that phone's
