@@ -184,7 +184,18 @@ These totals do not confirm that every app appeared in Settings.
 
 ## Native iPhone passcode state
 
-The native software guest has no device passcode facility. Its read-only
+An experimental, opt-in native iKernel screen passcode library is built with
+`oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode`.
+It stores a salted software verifier under
+`/private/var/mobile/Library/Preferences/org.oneios.passcode` and injects into
+SpringBoard and Settings on iPhone iOS 27. The guest's AppleKeyStore remains
+passcode-free. Its private method compatibility, repeated lock, Settings flow,
+and notification delivery have not been independently verified on a phone.
+The owner reported that passcode use works on the Galaxy S25 Ultra. With the iOS
+session stopped, `oneios-tool phone passcode reset` removes the verifier from
+the default native guest root. Do not rely on this experimental build to secure data.
+
+Without the experimental library, the native software guest has no device passcode facility. Its read-only
 AppleKeyStore device state and extended state now report the same configuration
 as its existing lock-state query. The structured queries previously returned
 zero-filled buffers. On the S24 Ultra v24, SpringBoard reported

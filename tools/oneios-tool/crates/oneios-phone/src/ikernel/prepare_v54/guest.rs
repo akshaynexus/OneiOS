@@ -371,9 +371,10 @@ impl Payload {
     /// install() checked the signed bundle in the private update directory.
     /// Re-read the final System copy against that same manifest before publication.
     pub(super) fn verify_migrated_companion(&self, stage: &Path, old: &Path, root: &Path) -> Result<()> {
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_PASSCODE)?;
         if !self.has_companion() {
             self.check_upgrade_kit(stage, old)?;
-            return self.verify_camera_zoom_copy(stage, root);
+            return self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_CAMERA_ZOOM);
         }
         let sums = self.runtime_sums(stage)?;
         let app = root.join(pack::IKERNEL_APP);
@@ -387,31 +388,29 @@ impl Payload {
             verify_runtime_file(&sums, &format!("{}/{name}", pack::IKERNEL_GUEST), &target)
                 .context("migrated OneiOS.app differs from the verified runtime")?;
         }
-        self.verify_camera_zoom_copy(stage, root)
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_CAMERA_ZOOM)
     }
 
-    fn verify_camera_zoom_copy(&self, stage: &Path, root: &Path) -> Result<()> {
-        let target = root.join(pack::IKERNEL_CAMERA_ZOOM);
-        let Some(installed) = optional(&target)? else {
-            ensure!(!self.camera_zoom, "migrated SM-S948 root is missing the Camera zoom shim");
-            return Ok(());
-        };
-        ensure!(self.camera_zoom, "unsupported model's migrated root contains the Camera zoom shim");
-        let (source, _, mode) = self
-            .files
-            .iter()
-            .find(|(_, rel, _)| rel == pack::IKERNEL_CAMERA_ZOOM)
-            .context("Camera zoom shim absent from prepared V54 payload")?;
+    fn verify_optional_dylib_copy(&self, stage: &Path, root: &Path, path: &str) -> Result<()> {
+        let target = root.join(path);
+        let payload = self.files.iter().find(|(_, rel, _)| rel == path);
+        let installed = optional(&target)?;
+        ensure!(installed.is_some() == payload.is_some(), "migrated {path} presence differs from the payload");
+        let (Some(installed), Some((source, _, mode))) = (installed, payload) else { return Ok(()) };
         ensure!(
             installed.is_file()
                 && installed.len() == regular(source)?
                 && installed.permissions().mode() & 0o777 == *mode,
-            "migrated Camera zoom shim metadata differs from the verified runtime"
+            "migrated {path} metadata differs from the verified runtime"
         );
         let sums = self.runtime_sums(stage)?;
         let relative = source.strip_prefix(stage.join("runtime"))?.to_str().context("guest file name")?;
         verify_runtime_file(&sums, relative, &target)?;
         Ok(())
+    }
+
+    fn has_passcode_helper(&self) -> bool {
+        self.files.iter().any(|(_, path, _)| path == pack::IKERNEL_PASSCODE)
     }
 
     pub(super) fn current(&self, root: &Path) -> Result<bool> {
@@ -430,6 +429,7 @@ impl Payload {
                 || rel == pack::IKERNEL_CAMERA_ZOOM
                 || rel == pack::IKERNEL_VPN_AUTH
                 || rel == pack::IKERNEL_BOOT_GUARD
+                || rel == pack::IKERNEL_PASSCODE
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
             {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
@@ -446,6 +446,9 @@ impl Payload {
             return Ok(false);
         }
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
+            return Ok(false);
+        }
+        if !self.has_passcode_helper() && optional(&root.join(pack::IKERNEL_PASSCODE))?.is_some() {
             return Ok(false);
         }
         if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
@@ -587,7 +590,11 @@ impl Payload {
         updates.push((STAMP, 0o600));
 
         oneios_fwprep::data::restore_wallpapers(root)?;
-        publish(cleanup, root, &updates, &[LEGACY_CELL_DATA])?;
+        let mut removals = vec![LEGACY_CELL_DATA];
+        if !self.has_passcode_helper() {
+            removals.push(pack::IKERNEL_PASSCODE);
+        }
+        publish(cleanup, root, &updates, &removals)?;
         if self.cellular_host == CellularHost::S26Ultra {
             let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, self.native_cellular)
                 .map_err(|e| anyhow::anyhow!("native dual-SIM capability: {e}"))?;

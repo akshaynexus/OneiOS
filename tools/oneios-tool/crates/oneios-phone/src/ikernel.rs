@@ -436,6 +436,9 @@ pub enum Command {
         /// Stage the signed guest VPN authentication helper.
         #[arg(long, value_name = "FILE")]
         vpn_auth: Option<PathBuf>,
+        /// Install the signed software passcode helper in the stopped guest root.
+        #[arg(long, value_name = "FILE")]
+        passcode: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -2583,23 +2586,64 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
     }
-    let update_items =
-        if let Command::Update { gpuhost, ikernel, xnuhost, runtime_files, registry, bundle, ultra_island, vpn_auth } =
-            &command
-        {
-            Some(collect_update_items(
-                gpuhost.as_deref(),
-                ikernel.as_deref(),
-                xnuhost.as_deref(),
-                runtime_files,
-                registry.as_deref(),
-                bundle.as_deref(),
-                ultra_island.as_deref(),
-                vpn_auth.as_deref(),
-            )?)
-        } else {
-            None
-        };
+    let update_items = if let Command::Update {
+        gpuhost,
+        ikernel,
+        xnuhost,
+        runtime_files,
+        registry,
+        bundle,
+        ultra_island,
+        vpn_auth,
+        passcode,
+    } = &command
+    {
+        let mut items = collect_update_items(
+            gpuhost.as_deref(),
+            ikernel.as_deref(),
+            xnuhost.as_deref(),
+            runtime_files,
+            registry.as_deref(),
+            bundle.as_deref(),
+            ultra_island.as_deref(),
+            vpn_auth.as_deref(),
+        );
+        if let Some(path) = passcode {
+            let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+            validate_island_header(&bytes).context("--passcode requires an arm64e Mach-O dylib")?;
+            let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("--passcode signature: {e}"))?;
+            if !matches!(slices.as_slice(), [s] if s.identifier == "org.oneios.Passcode") {
+                bail!("--passcode requires the signed OneiOS passcode helper");
+            }
+            let mut entries = match items {
+                Ok(entries) => entries,
+                Err(_)
+                    if gpuhost.is_none()
+                        && ikernel.is_none()
+                        && xnuhost.is_none()
+                        && runtime_files.is_empty()
+                        && registry.is_none()
+                        && bundle.is_none()
+                        && ultra_island.is_none()
+                        && vpn_auth.is_none() =>
+                {
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            };
+            entries.push(UpdateItem {
+                local: path.clone(),
+                rel: "usr/local/lib/liboneios-passcode.dylib".into(),
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                mode: "0755",
+                in_root: true,
+            });
+            items = Ok(entries);
+        }
+        Some(items?)
+    } else {
+        None
+    };
     let allow_treble = matches!(
         &command,
         Command::Stage { allow_treble: true, .. }

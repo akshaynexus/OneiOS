@@ -835,10 +835,14 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
 const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
 const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
+const kPasscodeDylibPath: &CStr = c"/usr/local/lib/liboneios-passcode.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
+// SpringBoard can load Ultra Island, the startup guard and the passcode shim together.
+const kServiceDylibSlots: usize = 3;
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
+static HAVE_PASSCODE: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -943,7 +947,7 @@ fn classify_service_dylibs(
     sapd_on: bool,
     compat_on: bool,
     avail: CompatAvail,
-    out: &mut [&'static [u8]; 2],
+    out: &mut [&'static [u8]; kServiceDylibSlots],
 ) -> usize {
     let mut n = 0usize;
     if sapd_on && is_system_guest_binary(path) {
@@ -1036,7 +1040,7 @@ fn classify_service_dylibs(
     0
 }
 
-fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
+fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots]) -> usize {
     let path = program.to_bytes();
     let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
     let compat_on = APPLEID_COMPAT.load(Ordering::Relaxed);
@@ -1075,7 +1079,20 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
             }
         }
     }
+    if let Some(shim) = wants_passcode_dylib(path, HAVE_PASSCODE.load(Ordering::Relaxed)) {
+        out[n] = shim;
+        n += 1;
+    }
     n
+}
+
+fn wants_passcode_dylib(path: &[u8], installed: bool) -> Option<&'static [u8]> {
+    (installed
+        && matches!(
+            strip_cryptex_prefix(path),
+            crate::home_cores::kSpringBoard | b"/Applications/Preferences.app/Preferences"
+        ))
+    .then_some(kPasscodeDylibPath.to_bytes())
 }
 
 fn claim_springboard_guard(ticket: &AtomicU32, program: &[u8], build: &CStr) -> bool {
@@ -1332,6 +1349,14 @@ pub fn init_first(pid: i32) {
         HAVE_LOCATION.store(guest_regular_file_exists(kLocationDylibPath), Ordering::Relaxed);
         HAVE_FAIRPLAY.store(guest_regular_file_exists(kFairPlayDylibPath), Ordering::Relaxed);
     }
+    // The opt-in guest component is staged before launchd and uses the iPhone iOS 27 UI ABI.
+    HAVE_PASSCODE.store(
+        pid == 1
+            && identity::phone()
+            && identity::get().os_version().to_bytes().starts_with(b"27.")
+            && guest_regular_file_exists(kPasscodeDylibPath),
+        Ordering::Relaxed,
+    );
     crate::bsd_fs::revision::init();
     let guard = pid == 1
         && std::env::var("ONEIOS_S25_FE_BOOT_GUARD").as_deref() == Ok("1")
@@ -2904,13 +2929,13 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
     drop(env);
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.contains(&kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3438,13 +3463,13 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
     drop(env);
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.contains(&kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -5466,7 +5491,7 @@ pub(crate) mod tests {
             camera_zoom: false,
             ultra_island: false,
         };
-        let mut slots: [&'static [u8]; 2] = [b"", b""];
+        let mut slots = [b"".as_slice(); kServiceDylibSlots];
 
         // Store + Apple ID daemons get colon-joined Mescal + AppleID shims, and the opt-in store-download env.
         for path in [

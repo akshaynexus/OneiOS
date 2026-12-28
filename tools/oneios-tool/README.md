@@ -178,6 +178,14 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   or omit `--guest-parts` for the fourteen default iOS parts (all except `oneinstaller`).
   `oneios-tool build ikernel guest --guest-parts boot-guard` builds the signed
   [S25 FE startup guard](../../docs/native-runtime.md#s25-fe-springboard-startup) alone.
+  `oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode` builds the experimental
+  [native software passcode library](../../docs/native-runtime.md#native-iphone-passcode-state).
+  To include it in a complete local package, use `oneios-tool build all --with-ikernel --with-ikernel-passcode`.
+  The passcode component is opt-in and uses the same native build cache.
+  Install the signed helper in the stopped guest with `phone ikernel update --passcode FILE`,
+  alongside `--ikernel FILE` when rebuilding iKernel.
+  While iOS is stopped, `oneios-tool phone passcode reset` clears the software passcode
+  from the default iKernel guest root. It refuses an active session.
   On a macOS host with the macOS SDK, opt-in
   `--gpu-parts bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` and
   `--guest-parts audio-mac,dns-mac,mac-input` builds the macOS audio HAL driver, DNS daemon and

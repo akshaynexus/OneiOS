@@ -96,6 +96,9 @@ struct Options {
     /// Build and stage both Rust iKernel ports, the GPU stack and 24B156 native guest services.
     #[arg(long)]
     with_ikernel: bool,
+    /// Include experimental software passcode support in the local iKernel package.
+    #[arg(long, requires = "with_ikernel", conflicts_with = "no_package")]
+    with_ikernel_passcode: bool,
     /// Include the Gunyah host stack and phone setup kit in a 24A446 runtime package.
     #[arg(long, requires = "profile", conflicts_with = "no_package")]
     with_gunyah_guest_kit: bool,
@@ -188,7 +191,12 @@ impl Plan {
             sapd: root.join("out/sapd"),
             kit: root.join("out/kit").join(&options.package_version),
             radeon: root.join("out/metal-amd"),
-            ikernel: root.join("out/ikernel"),
+            // Separate output sets so a previous opt-in build cannot affect the default package.
+            ikernel: root.join(if options.with_ikernel_passcode {
+                crate::build_ikernel::PASSCODE_OUT
+            } else {
+                "out/ikernel"
+            }),
             gunyah: root.join("out/gunyah"),
             image_out,
             runtime_stage,
@@ -352,7 +360,8 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
                 "guest".into(),
                 "--guest-parts".into(),
                 crate::build_ikernel::runtime_guest_parts()
-                    .iter()
+                    .into_iter()
+                    .chain(plan.options.with_ikernel_passcode.then_some(crate::build_ikernel::GuestPart::Passcode))
                     .map(|part| part.to_possible_value().unwrap().get_name().to_owned())
                     .collect::<Vec<_>>()
                     .join(","),

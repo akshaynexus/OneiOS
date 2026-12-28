@@ -74,6 +74,7 @@ pub enum GuestPart {
     UltraIsland,
     VpnAuth,
     BootGuard,
+    Passcode,
     CameraZoom,
     OneiosApp,
     Oneinstaller,
@@ -97,6 +98,8 @@ const V54_PARTS: [GuestPart; 9] = [
     GuestPart::OneiosApp,
 ];
 
+pub(crate) const PASSCODE_OUT: &str = "out/ikernel-passcode";
+
 /// The benchmark is built alongside the native stack but never copied to the runtime.
 pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
     V54_PARTS.into_iter().chain([GuestPart::Netbench]).collect()
@@ -113,13 +116,13 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
+    /// Subset of `guest` steps to run (comma-separated, `passcode` and `oneinstaller` are opt-in)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
     #[arg(long)]
     fwprep_ref: bool,
-    /// The output folder (default: out/ikernel)
+    /// The output folder (default: out/ikernel, or out/ikernel-passcode when building passcode)
     #[arg(long, value_name = "DIR")]
     out: Option<PathBuf>,
     /// An iDroid source tree to build instead of the pinned commit (e.g. a checkout with local changes)
@@ -1129,8 +1132,13 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             fs::remove_dir(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
         }
     }
-    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_VPN_AUTH, pack::IKERNEL_BOOT_GUARD, pack::IKERNEL_CAMERA_ZOOM]
-    {
+    for optional in [
+        pack::IKERNEL_ISLAND,
+        pack::IKERNEL_VPN_AUTH,
+        pack::IKERNEL_BOOT_GUARD,
+        pack::IKERNEL_CAMERA_ZOOM,
+        pack::IKERNEL_PASSCODE,
+    ] {
         if source.join(optional).is_file() {
             continue;
         }
@@ -1478,7 +1486,12 @@ pub fn main(args: Args, root: &Path) -> i32 {
             return 2;
         }
     };
-    let out = match std::path::absolute(args.out.unwrap_or_else(|| root.join("out/ikernel"))) {
+    let default_out = if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::Passcode) {
+        PASSCODE_OUT
+    } else {
+        "out/ikernel"
+    };
+    let out = match std::path::absolute(args.out.unwrap_or_else(|| root.join(default_out))) {
         Ok(out) => out,
         Err(error) => {
             eprintln!("build ikernel: output path: {error}");

@@ -23,6 +23,7 @@ pub mod local;
 pub mod log;
 mod media_sample;
 mod media_wait;
+mod passcode;
 pub mod phone;
 pub mod procs;
 mod prune;
@@ -59,6 +60,11 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Recover the native iKernel software screen passcode
+    Passcode {
+        #[command(subcommand)]
+        command: passcode::Command,
+    },
     /// iDroid's ikernel beside One UI (native runtime bring-up): stage, prepare-root, run, boot, stop, diff, status, log
     Ikernel {
         #[command(subcommand)]
@@ -800,6 +806,7 @@ pub fn main(cli: Cli) -> i32 {
         other => other,
     };
     let result = match command {
+        Command::Passcode { command } => Adb::connect(serial).and_then(|adb| passcode::run(&adb, command)),
         Command::InstallIpa { ipa, ios_udid } => {
             if serial.is_some() {
                 Err(anyhow::anyhow!("install-ipa does not use --serial; choose the paired iOS target with --ios-udid"))

@@ -586,6 +586,7 @@ oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
 oneios-tool build ikernel jailbreak
 oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
+oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode # experimental signed iOS passcode library
 oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac,native-metal]
 oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS or Linux cross-compile with MACOS_SDK) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
@@ -666,6 +667,18 @@ guest bundles (`reims-graphics.bundle`, `iDroidAudio.driver`, `idroid-dns`, opti
 kit from source. Older kits may omit the layout helper or the companion. Release
 checks require both. A partial app bundle or an invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
+
+The experimental [native iPhone passcode](native-runtime.md#native-iphone-passcode-state) builds
+with `oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode`.
+The signed library is at `out/ikernel-passcode/guest/usr/local/lib/liboneios-passcode.dylib`.
+With iOS stopped, install the rebuilt iKernel and signed helper using
+`oneios-tool phone ikernel update --ikernel out/ikernel-passcode/bin/ikernel --passcode out/ikernel-passcode/guest/usr/local/lib/liboneios-passcode.dylib --runtime-file lib/guest/ikernel/24B156/usr/local/lib/liboneios-passcode.dylib=out/ikernel-passcode/guest/usr/local/lib/liboneios-passcode.dylib`.
+With the iOS session stopped, `oneios-tool phone passcode reset` clears the
+software verifier in the default iKernel guest root. It refuses an active session.
+For a complete local runtime package, use `oneios-tool build all --with-ikernel --with-ikernel-passcode`.
+That option shares the native build cache and keeps its output in a separate directory. A complete
+native kit supplied with `IKERNEL_DIR` can carry the library as an optional guest file. The default
+guest selection and the default `build all --with-ikernel` build omit the passcode component.
 
 The Reims guest build checks the selected iPhoneOS SDK's Metal declarations before compilation. It adds
 compatibility declarations only for types or properties that its headers lack. The ad hoc signature covers the

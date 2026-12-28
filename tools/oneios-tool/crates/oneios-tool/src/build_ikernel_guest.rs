@@ -11,6 +11,7 @@
 //! - `dns`: UDP/configd bridge (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-dns`.
 //!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
 //! - `boot-guard`: SpringBoard startup guard (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
+//! - `passcode`: opt-in software passcode (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-passcode.dylib`
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `installer`: app installer daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-installd`
 //! - `tests`: `tests/guest/*.{c,m}`, `aiocheck`, `backportcheck`, `ipccheck` and `clockcheck` -> `guest/usr/local/bin/<name>`,
@@ -46,7 +47,7 @@ const DEFAULT_PARTS: [GuestPart; 13] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 17] = [
+const ALL_PARTS: [GuestPart; 18] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -55,6 +56,7 @@ const ALL_PARTS: [GuestPart; 17] = [
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
     GuestPart::BootGuard,
+    GuestPart::Passcode,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Oneinstaller,
@@ -3736,6 +3738,40 @@ pub(crate) fn plan_units(
                     sign_id: "org.oneios.BootGuard".into(),
                 });
             }
+            GuestPart::Passcode => {
+                let dir = repo_root.join("userland/ikernel-passcode");
+                let path = oneios_package::pack::IKERNEL_PASSCODE;
+                units.push(GuestUnit {
+                    cache_key: "passcode".into(),
+                    label: "iKernel software passcode".into(),
+                    sources: vec![require_file(&dir.join("passcode.m"))?, require_file(&dir.join("store.m"))?],
+                    extra_inputs: vec![require_file(&dir.join("store.h"))?],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: Path::new("guest").join(path),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        // Objective-C method hooks keep all arguments from the original ABI.
+                        "-Wno-unused-parameter",
+                        "-fobjc-arc",
+                        "-dynamiclib",
+                        "-install_name",
+                        &format!("/{path}"),
+                        "-framework",
+                        "Foundation",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.Passcode".into(),
+                });
+            }
             GuestPart::UltraIsland => {
                 let dir = repo_root.join("userland/ultra-island");
                 units.push(GuestUnit {
@@ -4621,6 +4657,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                 GuestPart::Gpsd
                     | GuestPart::UltraIsland
                     | GuestPart::BootGuard
+                    | GuestPart::Passcode
                     | GuestPart::CameraZoom
                     | GuestPart::OneiosApp
                     | GuestPart::Netbench
