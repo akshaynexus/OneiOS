@@ -133,6 +133,13 @@ The command copies the bundle into the staged root's `/var/jb/Applications` (rep
 `TrollStoreLite.app` when installing `OneInstaller.app`); registration happens at the next guest start, not
 at copy time. The bootstrap's patched `uicache` (see above) is what the app's own installs rely on.
 
+OneInstaller also needs the Procursus `ldid` package in `/var/jb/usr/bin/ldid`. The bootstrap archive
+does not currently include it. If the guest cannot reach the package repository, download `ldid` and
+its missing dependencies for `iphoneos-arm64` on the host, transfer them over the guest SSH connection,
+and install the local `.deb` files with `apt-get`. See [the SSH forwarding instructions](building.md)
+for the connection. The OneInstaller helper checks the rootless path explicitly on OneiOS because libroot
+can otherwise resolve it to `/usr/bin/ldid`.
+
 ## ElleKit Tweak Injection and Automatic SpringBoard Safe Mode
 
 When both `jailbreak` and `tweaks` are opted in:
