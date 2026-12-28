@@ -5851,7 +5851,7 @@ pub(crate) mod tests {
         let mut slots = [b"".as_slice(); kServiceDylibSlots];
         let springboard = c"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
         assert_eq!(service_dylibs(springboard, &mut slots), 3);
-        assert_eq!(slots, [kUltraIslandDylibPath, kBootGuardPath, kPasscodeDylibPath].map(CStr::to_bytes));
+        assert_eq!(&slots[..3], &[kUltraIslandDylibPath, kBootGuardPath, kPasscodeDylibPath].map(CStr::to_bytes));
 
         NATIVE_SAPD.store(true, Ordering::Relaxed);
         APPLEID_COMPAT.store(true, Ordering::Relaxed);
