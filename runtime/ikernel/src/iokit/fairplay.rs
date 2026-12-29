@@ -76,10 +76,8 @@ const MAX_LOW_SELECTOR: usize = 48;
 const MAX_HIGH_LOGS: u32 = 16;
 const FIXED_METHOD_BYTES: usize = 5 * 4 + 4 * 8;
 
-const CONSTANT_ROOT: [u8; 32] = [
-    0x6f, 0x6e, 0x65, 0x69, 0x6f, 0x73, 0x2d, 0x66, 0x61, 0x69, 0x72, 0x70, 0x6c, 0x61, 0x79, 0x2d, 0x73, 0x6f, 0x66,
-    0x74, 0x77, 0x61, 0x72, 0x65, 0x2d, 0x72, 0x6f, 0x6f, 0x74, 0x2d, 0x76, 0x31,
-];
+// The root when the Data store's identity is not in the registry (hosted `kConstantRoot`).
+const CONSTANT_ROOT: [u8; 32] = *b"OneiOS FairPlay: not a secret.29";
 
 #[derive(Clone, Copy)]
 struct DeviceState {
@@ -198,27 +196,77 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+/// One 256-bit key per (slot, label): AES-256-ECB of a block under `root`, exactly hosted
+/// `deriveKey` / keystore's class-key derivation, so hosted and native boots share the same identity.
 fn derive_key(root: &[u8; 32], slot: u32, label: &[u8]) -> Option<[u8; 32]> {
-    if label.len() > MAX_LABEL {
-        return None;
-    }
-    let slot_le = slot.to_le_bytes();
-    let len_le = (label.len() as u32).to_le_bytes();
-    let mut msg = Vec::with_capacity(17 + 8 + label.len());
-    msg.extend_from_slice(b"OneiOSFairPlay.v1");
-    msg.extend_from_slice(&slot_le);
-    msg.extend_from_slice(&len_le);
-    msg.extend_from_slice(label);
-    Some(hmac_sha256(root, &msg))
+    let digest = sha256_bytes(&[label]);
+    let mut block = *b"OneiOS FP key \0\0";
+    block[14] = slot as u8;
+    block[15] = digest[0];
+    Some(crate::fairplay_keys::aes256_encrypt(root, &block))
 }
 
-fn build_device_state(platform_id: Option<&PlatformIdentity>, model: &[u8]) -> DeviceState {
+/// The Data store identity bytes `(volume-uuid, sha256)` with their NUL terminators: from the
+/// registry node IODeviceTree:/arm-io/data-store when present, else the xnuhost-provided
+/// `ONEIOS_DATASTORE_UUID` / `ONEIOS_DATASTORE_SHA256` environment. None unless both are present.
+pub(crate) fn store_identity_bytes_for_aks() -> Option<(Vec<u8>, Vec<u8>)> {
+    store_identity_bytes()
+}
+
+pub(super) fn store_identity_bytes() -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut uuid = Vec::new();
+    let mut sha = Vec::new();
+    super::load();
+    let idx = super::from_path(b"IODeviceTree:/arm-io/data-store");
+    if idx >= 0 {
+        let props = &super::g_nodes()[idx as usize].props;
+        for (key, out) in [(&b"oneios,volume-uuid"[..], &mut uuid), (&b"oneios,sha256"[..], &mut sha)] {
+            if let Some(v) = props.get(key) {
+                let bytes = if v.t == super::T::kString || v.t == super::T::kData { &v.s[..] } else { &[][..] };
+                let mut copy = bytes.to_vec();
+                if copy.last() != Some(&0) {
+                    copy.push(0);
+                }
+                *out = copy;
+            }
+        }
+    }
+    if uuid.is_empty() || sha.is_empty() {
+        let env_uuid = std::env::var("ONEIOS_DATASTORE_UUID").unwrap_or_default();
+        let env_sha = std::env::var("ONEIOS_DATASTORE_SHA256").unwrap_or_default();
+        if !env_uuid.is_empty() && !env_sha.is_empty() {
+            uuid = env_uuid.into_bytes();
+            uuid.push(0);
+            sha = env_sha.into_bytes();
+            sha.push(0);
+        }
+    }
+    if uuid.is_empty() || sha.is_empty() {
+        return None;
+    }
+    Some((uuid, sha))
+}
+
+/// SHA-256 of a label and the Data store's identity bytes, exactly hosted storeDigest().
+pub(super) fn store_digest(label: &[u8]) -> Option<[u8; 32]> {
+    let (uuid, sha) = store_identity_bytes()?;
+    Some(sha256_bytes(&[label, &uuid, &sha]))
+}
+
+/// The FairPlay device root: SHA-256("OneiOSFairPlayDeviceRoot" || volume-uuid || sha256).
+fn store_identity() -> Option<[u8; 32]> {
+    store_digest(b"OneiOSFairPlayDeviceRoot")
+}
+
+fn build_device_state(_platform_id: Option<&PlatformIdentity>, model: &[u8]) -> DeviceState {
     let mut st = DeviceState::default();
-    if let Some(id) = platform_id.filter(|i| !i.serial.is_empty() && !i.uuid.is_empty()) {
-        let ecid_le = id.ecid.to_le_bytes();
-        st.root =
-            sha256_bytes(&[b"OneiOSFairPlayDeviceRoot", &id.serial, &[0], &id.uuid, &[0], &id.mlb, &[0], &ecid_le]);
+    // The device root is SHA-256 of "OneiOSFairPlayDeviceRoot" and the Data store's own identity
+    // (volume UUID + seed hash), exactly as hosted storeRoot() reads it; constant fallback otherwise.
+    if let Some(root) = store_identity() {
+        st.root = root;
         st.store_keyed = true;
+    } else {
+        st.root = CONSTANT_ROOT;
     }
     st.identity_key = derive_key(&st.root, 0, b"device").expect("static label fits");
     st.device_id = sha256_bytes(&[b"device.id", &st.identity_key]);
@@ -960,8 +1008,17 @@ mod tests {
             ecid: 0x0123_4567_89ab_cdef,
         };
         let id_b = PlatformIdentity { serial: b"ONEIOSTESTB2".to_vec(), ..id_a.clone() };
+        // Drive the Data store identity through the environment (the registry has no data-store node here).
+        std::env::set_var("ONEIOS_DATASTORE_UUID", "AAAA1111-0000-4000-8000-000000000001");
+        std::env::set_var(
+            "ONEIOS_DATASTORE_SHA256",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        );
         let dev_a = build_device_state(Some(&id_a), b"iPhone18,2");
+        std::env::set_var("ONEIOS_DATASTORE_UUID", "BBBB2222-0000-4000-8000-000000000002");
         let dev_b = build_device_state(Some(&id_b), b"iPhone18,2");
+        std::env::remove_var("ONEIOS_DATASTORE_UUID");
+        std::env::remove_var("ONEIOS_DATASTORE_SHA256");
         let fallback = build_device_state(None, b"iPhone18,2");
 
         assert!(dev_a.self_tested && dev_a.store_keyed);
@@ -969,6 +1026,7 @@ mod tests {
         assert!(fallback.self_tested && !fallback.store_keyed);
         assert_ne!(dev_a.device_id, dev_b.device_id);
         assert_ne!(dev_a.device_id, fallback.device_id);
+        assert_eq!(fallback.root, CONSTANT_ROOT);
     }
 
     #[test]

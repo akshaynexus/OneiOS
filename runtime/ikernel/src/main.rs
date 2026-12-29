@@ -14,6 +14,7 @@
 
 #[macro_use]
 mod log;
+mod aks_soft;
 mod appleid;
 mod baseband;
 mod battery;

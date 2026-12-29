@@ -1356,3 +1356,125 @@ mod tests {
         flush_all();
     }
 }
+
+// ---- AES-256 (one block) for the AppleKeyStore class keys and RFC 5649 key wrap --------------------------
+
+fn aes256_expand_key(key: &[u8; 32]) -> [u8; 240] {
+    const RCON8: [u8; 8] = [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40];
+    let mut rk = [0u8; 240];
+    rk[..32].copy_from_slice(key);
+    for i in 8..60usize {
+        let mut t = [rk[(i - 1) * 4], rk[(i - 1) * 4 + 1], rk[(i - 1) * 4 + 2], rk[(i - 1) * 4 + 3]];
+        if i % 8 == 0 {
+            let tmp = t[0];
+            t[0] = SBOX[t[1] as usize] ^ RCON8[i / 8];
+            t[1] = SBOX[t[2] as usize];
+            t[2] = SBOX[t[3] as usize];
+            t[3] = SBOX[tmp as usize];
+        } else if i % 8 == 4 {
+            for b in &mut t {
+                *b = SBOX[*b as usize];
+            }
+        }
+        for j in 0..4 {
+            rk[i * 4 + j] = rk[(i - 8) * 4 + j] ^ t[j];
+        }
+    }
+    rk
+}
+
+pub(crate) fn aes256_encrypt_block(rk: &[u8; 240], input: &[u8; 16]) -> [u8; 16] {
+    let mut s = [0u8; 16];
+    for i in 0..16 {
+        s[i] = input[i] ^ rk[i];
+    }
+    for r in 1..=14usize {
+        let mut t = [0u8; 16];
+        for row in 0..4 {
+            for col in 0..4 {
+                let src_col = (col + row) % 4;
+                t[row + 4 * col] = SBOX[s[row + 4 * src_col] as usize];
+            }
+        }
+        if r < 14 {
+            for col in 0..4 {
+                let c = &t[col * 4..col * 4 + 4];
+                let (a0, a1, a2, a3) = (c[0], c[1], c[2], c[3]);
+                let xr = a0 ^ a1 ^ a2 ^ a3;
+                let base = col * 4;
+                s[base] = a0 ^ xr ^ xtime(a0 ^ a1);
+                s[base + 1] = a1 ^ xr ^ xtime(a1 ^ a2);
+                s[base + 2] = a2 ^ xr ^ xtime(a2 ^ a3);
+                s[base + 3] = a3 ^ xr ^ xtime(a3 ^ a0);
+            }
+        } else {
+            s = t;
+        }
+        for i in 0..16 {
+            s[i] ^= rk[r * 16 + i];
+        }
+    }
+    s
+}
+
+pub(crate) fn aes256_decrypt_block(rk: &[u8; 240], input: &[u8; 16]) -> [u8; 16] {
+    let mut s = [0u8; 16];
+    for i in 0..16 {
+        s[i] = input[i] ^ rk[224 + i];
+    }
+    for r in (0..14usize).rev() {
+        let mut t = [0u8; 16];
+        for row in 0..4 {
+            for col in 0..4 {
+                let src_col = (col + 4 - row) % 4;
+                t[row + 4 * col] = RSBOX[s[row + 4 * src_col] as usize];
+            }
+        }
+        for i in 0..16 {
+            t[i] ^= rk[r * 16 + i];
+        }
+        if r == 0 {
+            s = t;
+            break;
+        }
+        for col in 0..4 {
+            let base = col * 4;
+            let a = [t[base], t[base + 1], t[base + 2], t[base + 3]];
+            s[base] = gmul(a[0], 14) ^ gmul(a[1], 11) ^ gmul(a[2], 13) ^ gmul(a[3], 9);
+            s[base + 1] = gmul(a[0], 9) ^ gmul(a[1], 14) ^ gmul(a[2], 11) ^ gmul(a[3], 13);
+            s[base + 2] = gmul(a[0], 13) ^ gmul(a[1], 9) ^ gmul(a[2], 14) ^ gmul(a[3], 11);
+            s[base + 3] = gmul(a[0], 11) ^ gmul(a[1], 13) ^ gmul(a[2], 9) ^ gmul(a[3], 14);
+        }
+    }
+    s
+}
+
+/// AES-256 ECB of one block under a 32-byte key.
+pub(crate) fn aes256_encrypt(key: &[u8; 32], input: &[u8; 16]) -> [u8; 16] {
+    aes256_encrypt_block(&aes256_expand_key(key), input)
+}
+
+pub(crate) fn aes256_decrypt(key: &[u8; 32], input: &[u8; 16]) -> [u8; 16] {
+    aes256_decrypt_block(&aes256_expand_key(key), input)
+}
+
+#[cfg(test)]
+mod aes256_tests {
+    use super::*;
+
+    #[test]
+    fn aes256_fips197_vector() {
+        // FIPS-197 C.3: key 000102..1f, plaintext 00112233445566778899aabbccddeeff.
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let pt: [u8; 16] =
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        let ct = aes256_encrypt(&key, &pt);
+        let expect: [u8; 16] =
+            [0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49, 0x60, 0x89];
+        assert_eq!(ct, expect);
+        assert_eq!(aes256_decrypt(&key, &ct), pt);
+    }
+}
