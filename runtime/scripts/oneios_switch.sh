@@ -629,7 +629,8 @@ check_list() {
 # Ultra, 2026-11-12; OneiOS docs/hardware.md 7d). These nodes are saved while One
 # UI is whole (clocks_save, into control/base/clocks: node, One UI's value, the
 # session's) and the hardware's range is written once system_server is gone
-# (clocks_tops); the return writes One UI's values back before its zygote starts,
+# (clocks_tops); before its zygote starts, the return releases the floors (and with
+# clocks-top=hardware the ceilings too; clocks-top=oneui writes One UI's saved ceilings back),
 # on every path that stopped One UI, a killed xnuhost's too. The kernel's thermal
 # zones, trips and cooling devices are never written: they, LMh and xnuhost's own
 # thermal step (OneiOS runtime/bridges/thermal) cap the session. Nothing under
@@ -737,7 +738,7 @@ clocks_save() {
     echo "Clocks of One UI: $(awk '{ printf "%s %s, ", $1, $2 }' "$out" | sed 's/, $//')$pl"
 }
 clocks_tops() {
-    # The mark first: from here the return writes One UI's values back.
+    # The mark first: from here the return restores/releases the clock limits.
     echo "$(date +%s)" > "$CTL/clocks.set"
     rm -f "$CTL/base/s26-cpufreq-limit"
     s26_soc=0

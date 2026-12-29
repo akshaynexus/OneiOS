@@ -210,14 +210,14 @@ clocks_restore() {
                     say "clocks: $node $was -> $CV ($CV_FROM)"
                 else
                     case "$node" in
-                        */scaling_max_freq) echo "$node $old $CV" >> "$CTL/clocks.pending" ;;
+                        */scaling_max_freq) echo "$node $CV" >> "$CTL/clocks.pending" ;;
                         *) say "clocks: $node could not be written back to $CV (logged only)" ;;
                     esac
                 fi
             done
         fi
         if [ -s "$CTL/clocks.pending" ]; then
-            while read -r node old value; do
+            while read -r node value; do
                 was=$(cat "$T$node" 2>/dev/null)
                 if echo "$value" 2>/dev/null > "$T$node"; then
                     say "clocks: $node $was -> $value (retry)"
@@ -228,24 +228,24 @@ clocks_restore() {
                 case "$now_val" in
                     ''|*[!0-9]*) verified=0 ;;
                     *)
-                        if [ "$now_val" -gt 0 ] && [ "$now_val" -ge "$old" ]; then
+                        if [ "$now_val" -gt 0 ] && [ "$now_val" -ge "$value" ]; then
                             verified=1
                         fi ;;
                 esac
                 if [ "$verified" = 1 ]; then
-                    say "clocks: $node could not be written back to $old, but reads $now_val (>= One UI's $old; no takeover cap remains)"
+                    say "clocks: $node could not be written back to $value, but reads $now_val (>= target $value; no takeover cap remains)"
                 elif [ "$TAKEOVER" = 1 ] && [ "$CAP_LEVEL" != 0 ]; then
-                    say "clocks: $node could not be written back to $old (it reads ${now_val:-unreadable}; the Android takeover's CPU cap was at level $CAP_LEVEL)"
+                    say "clocks: $node could not be written back to $value (it reads ${now_val:-unreadable}; the Android takeover's CPU cap was at level $CAP_LEVEL)"
                     echo "$node" >> "$CTL/clocks.unwritten"
                 else
-                    say "clocks: $node could not be written back to $old (logged only)"
+                    say "clocks: $node could not be written back to $value (logged only)"
                 fi
             done < "$CTL/clocks.pending"
         fi
         rm -f "$CTL/clocks.pending" "$CTL/clocks.set"
     fi
     if [ "$TAKEOVER" = 1 ] && grep -q '/scaling_max_freq$' "$CTL/clocks.unwritten" 2>/dev/null; then
-        failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be written back to One UI's value"
+        failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be restored"
     fi
 }
 # The shmem THP mode back to the bare mode the switch saved ($BASE/shmem_enabled;
