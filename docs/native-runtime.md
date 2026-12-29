@@ -524,7 +524,8 @@ route so its upstream connection cannot loop back into the tunnel.
 On 2026-12-29, the owner confirmed Safari loaded with Happ connected on a
 Galaxy S25 Ultra (SM-S938B), after the iKernel update. Telegram had remained
 usable during the failure. Long-term stability was not measured in this check.
-Route changes invalidate those results even when the addresses stay the same.
+Tunnel changes invalidate Wi-Fi-scoped clients and their assigned streams
+even when the Wi-Fi address and DNS settings stay the same.
 NECP reports tunnel policy parameters and delegated interfaces separately.
 Connected IPv4 flow viability checks the tunnel's current source address.
 For global IPv6 destinations, `sendto`, `sendmsg` and `sendmsg_x` select

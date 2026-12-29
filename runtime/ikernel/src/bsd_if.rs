@@ -1738,7 +1738,7 @@ struct RouteAnswer {
 
 fn route_answer(ip: std::net::IpAddr, scope: u32, ifaces: &NetInterfaces) -> Option<RouteAnswer> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let recorded = crate::bsd_net::utun::lookup_guest_route(ip).filter(|(index, _, _)| scope == 0 || scope == *index);
+    let recorded = crate::bsd_net::utun::lookup_guest_route(ip, scope);
     let (index, prefix, destination) = if ip.is_loopback() {
         (
             IFINDEX_LO,
@@ -1757,6 +1757,11 @@ fn route_answer(ip: std::net::IpAddr, scope: u32, ifaces: &NetInterfaces) -> Opt
             (IFINDEX_WIFI, bits.count_ones() as u8, IpAddr::from(wifi_network.to_ne_bytes()))
         } else {
             let index = if scope != 0 { scope } else { ifaces.primary_index };
+            // Only physical uplinks have an implicit default. A scoped tunnel
+            // lookup must match one of its installed routes.
+            if !matches!(index, IFINDEX_WIFI | IFINDEX_CELL) {
+                return None;
+            }
             (index, 0, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         }
     } else {
@@ -2541,6 +2546,23 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_get_filters_by_scope_before_ranking_split_tunnel_routes() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::bsd_net::utun::install_test_split_tunnel();
+        let tunnel = crate::bsd_net::utun::IFINDEX_BASE;
+        let mut ifaces = NetInterfaces::default();
+        ifaces.wifi.addr = u32::from_ne_bytes([192, 168, 1, 6]);
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        assert_eq!(route_answer(ip, 0, &ifaces).unwrap().index, IFINDEX_WIFI);
+        let scoped = route_answer(ip, tunnel, &ifaces).unwrap();
+        assert_eq!((scoped.index, scoped.prefix), (tunnel, 8));
+        assert!(route_answer(std::net::IpAddr::from([203, 0, 113, 1]), tunnel, &ifaces).is_none());
+    }
 
     #[test]
     fn route_get_reports_interface_source_and_mask() {

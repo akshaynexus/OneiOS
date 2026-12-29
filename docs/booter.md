@@ -3492,7 +3492,8 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
 ### Native iKernel route lookups
 
 The guest's PF_ROUTE `RTM_GET` replies include the selected interface, route
-prefix and source address. Tunnel routes use the guest's recorded routes.
+prefix and source address. Scoped queries select the longest matching prefix
+on the requested interface. A split tunnel has no implicit default route.
 Physical routes use the current uplink and connected Wi-Fi subnet. Missing
 routes return an error in the reply. These lookups leave Android's routes
 unchanged.

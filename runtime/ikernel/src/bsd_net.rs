@@ -5059,10 +5059,8 @@ impl NecpScope {
     fn changed(self, old: NecpRoutes, new: NecpRoutes) -> bool {
         let index = self.interface(new);
         index != self.interface(old)
-            || (matches!(self, Self::Primary | Self::Ipv4Peer(_) | Self::Ipv6Peer(_) | Self::Tunnel(_))
-                && (old.tunnel_route_generation != new.tunnel_route_generation
-                    || old.tunnel_families != new.tunnel_families
-                    || old.tunnel_ipv4 != new.tunnel_ipv4))
+            || (matches!(self, Self::Primary | Self::Wifi | Self::Ipv4Peer(_) | Self::Ipv6Peer(_) | Self::Tunnel(_))
+                && tunnel_routes_changed(old, new))
             || (index >= utun::IFINDEX_BASE
                 && (old.tunnel_family_flags(index) != new.tunnel_family_flags(index)
                     || old.tunnel_ipv4_address(index) != new.tunnel_ipv4_address(index)))
@@ -5072,6 +5070,12 @@ impl NecpScope {
                 && (old.wifi_ipv6_ll != new.wifi_ipv6_ll
                     || (self != Self::WifiLinkLocal && old.wifi_addr != new.wifi_addr)))
     }
+}
+
+fn tunnel_routes_changed(old: NecpRoutes, new: NecpRoutes) -> bool {
+    old.tunnel_route_generation != new.tunnel_route_generation
+        || old.tunnel_families != new.tunnel_families
+        || old.tunnel_ipv4 != new.tunnel_ipv4
 }
 
 #[repr(C)]
@@ -5116,7 +5120,12 @@ impl NecpFlow {
 
     fn stream_viability_changed(&self, old: NecpRoutes, new: NecpRoutes) -> bool {
         let viable = |routes| self.path.stream_viable(self.stream_scope.interface(routes), routes);
-        self.stream && self.cookie != 0 && self.path.interface != 0 && viable(old) != viable(new)
+        // The old destination route is no longer available. Refresh each
+        // Wi-Fi-scoped stream independently, even when en0 stayed up.
+        self.stream
+            && self.cookie != 0
+            && self.path.interface != 0
+            && ((self.stream_scope == NecpScope::Wifi && tunnel_routes_changed(old, new)) || viable(old) != viable(new))
     }
 }
 
@@ -6992,6 +7001,69 @@ mod tests {
             explicit.routed_interface_with(routes, Some(remote), |_| panic!("explicit tunnel"), || false),
             tunnel
         );
+    }
+
+    #[test]
+    fn necp_wifi_streams_report_tunnel_removal_with_unchanged_uplink() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        utun::install_test_split_tunnel();
+        let (tunnel_families, tunnel_route_generation, tunnel_ipv4) = utun::necp_routes();
+        let wifi = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: 1, ..Default::default() };
+        let routes = NecpRoutes { tunnel_families, tunnel_route_generation, tunnel_ipv4, ..wifi };
+        let fd = necp_open();
+        assert_eq!(fd.err, 0);
+        let fd = fd.v0 as c_int;
+        // SAFETY: the isolated child owns the NECP descriptor and its shared mapping.
+        unsafe {
+            let guard = lock::Hold::new(&G_NECP_LOCK);
+            let state = &mut (*necp_descriptor(fd).unwrap().state.0).inner;
+            let id = [0x10; 16];
+            state.client[0] = NecpClient {
+                id,
+                scope: NecpScope::Wifi,
+                socket_wifi: true,
+                socket_cell: false,
+                read: true,
+                pid: getpid(),
+            };
+            state.nclients.store(1, Ordering::SeqCst);
+            state.routes = routes;
+            let ids = [[0x11; 16], [0x13; 16]];
+            for (i, flow_id) in ids.into_iter().enumerate() {
+                let mut flow = NecpFlow::new(flow_id, id, false);
+                flow.stream = true;
+                flow.stream_scope = NecpScope::Wifi;
+                flow.cookie = i as u64 + 1;
+                flow.path = NecpSocketPath {
+                    interface: utun::IFINDEX_BASE,
+                    local: tunnel_ipv4[0],
+                    remote: u32::from_ne_bytes([10, 1, 0, 1]),
+                    ..Default::default()
+                };
+                assert!(flow.path.stream_viable(state.client[0].flow_interface(routes, Some(flow.path)), routes));
+                state.flow[i] = flow;
+            }
+            state.nflows = ids.len();
+            utun::init(); // replace the isolated tunnel registry with an empty one
+            assert!(state.install_routes(wifi, 0));
+            assert!(!state.client[0].read);
+            for flow_id in ids {
+                let size = NECP_BASE_RESULT_LEN + NECP_SOCKET_FLOW_LEN;
+                assert_eq!(
+                    necp_copy_result(state, &[], 16, flow_id, size, |bytes| {
+                        assert_eq!(bytes[NECP_BASE_RESULT_LEN + 31], 0x40);
+                        true
+                    }),
+                    Sys::ok(size as u64)
+                );
+            }
+            assert!(!state.flow_updates);
+            drop(guard);
+            net_fd_closed(fd);
+            close(fd);
+        }
     }
 
     #[test]
