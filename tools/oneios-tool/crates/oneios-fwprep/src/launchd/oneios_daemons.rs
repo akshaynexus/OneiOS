@@ -40,7 +40,7 @@ const FAIRPLAYD_LABEL: &str = "com.oneios.fairplayd";
 const FAIRPLAYD_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.fairplayd.plist";
 const FAIRPLAYD_PROGRAM: &str = "/usr/libexec/oneios-fairplayd";
 const FAIRPLAYD_BINARY: &str = "usr/libexec/oneios-fairplayd";
-const FAIRPLAYD_STATE_DIR: &str = "/private/var/oneios/fairplay";
+const FAIRPLAYD_STATE_DIR: &str = "/private/var/oneios"; // parent state root; the daemon stores under <root>/fairplay
 const FAIRPLAYD_LOG: &str = "/private/var/tmp/oneios-fairplayd.log";
 
 const SAPD_LABEL: &str = "org.oneios.sapd";

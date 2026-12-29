@@ -496,8 +496,8 @@ fn fairplayd_is_verified_and_staged_when_present_and_cleaned_on_merge_when_absen
             && *m == 0o644
             && d.windows(b"arg=--port\n".len()).any(|w| w == b"arg=--port\n")
             && d.windows(b"arg=6968\n".len()).any(|w| w == b"arg=6968\n")
-            && d.windows(b"arg=/private/var/oneios/fairplay\n".len())
-                .any(|w| w == b"arg=/private/var/oneios/fairplay\n")
+            && d.windows(b"arg=/private/var/oneios\n".len())
+                .any(|w| w == b"arg=/private/var/oneios\n")
     }));
     assert!(read.iter().any(|(n, _, _)| n == "oneios/enabled/fairplayd"));
 

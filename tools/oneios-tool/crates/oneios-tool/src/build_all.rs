@@ -738,6 +738,7 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
         Path::new("out/sapd/lib/libhakios-mescal.dylib").to_path_buf(),
         Path::new("out/sapd/lib/libhakios-store.dylib").to_path_buf(),
         Path::new("out/sapd/lib/liboneios-fairplay.dylib").to_path_buf(),
+        Path::new("out/sapd/lib/liboneios-appleid.dylib").to_path_buf(),
         plan.profile.clone(),
     ];
     if !plan.options.no_anisette && !plan.options.no_sapd {

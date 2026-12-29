@@ -398,6 +398,16 @@ fn execute(root: &Path, action: Action) -> Result<()> {
                     fs::set_permissions(&dst, fs::metadata(&anisetted)?.permissions())?;
                 }
             }
+            // The offline FairPlay daemon ships with the Anisette provider (both are Apple ID / FairPlay
+            // default components); build it into out/fairplayd and copy beside oneios-anisetted.
+            let fairplayd = fairplayd_build::build(root, &fairplayd_build::Options::with_out(None))?;
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
+                let dst = sapd_dir.join(oneios_sapd::FAIRPLAYD_DAEMON);
+                if dst != fairplayd {
+                    fs::copy(&fairplayd, &dst)?;
+                    fs::set_permissions(&dst, fs::metadata(&fairplayd)?.permissions())?;
+                }
+            }
         }
         if !options.no_compat {
             let dest = out.join("compat");

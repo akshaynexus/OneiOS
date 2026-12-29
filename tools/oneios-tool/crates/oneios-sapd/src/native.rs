@@ -173,7 +173,7 @@ fn session_cache(
                 FAIRPLAYD_LABEL,
                 "/private/var/oneios/native-sapd/oneios-fairplayd",
                 "/private/var/tmp/oneios-fairplayd.log",
-                &[("ONEIOS_FAIRPLAY_STATE_DIR", "/private/var/oneios/fairplay")],
+                &[("ONEIOS_FAIRPLAY_STATE_DIR", "/private/var/oneios")],
             ),
         );
         added = true;
@@ -1128,7 +1128,7 @@ mod tests {
         assert!(job.get("KeepAlive").unwrap().truthy());
         assert_eq!(
             job.get("EnvironmentVariables").unwrap().get("ONEIOS_FAIRPLAY_STATE_DIR").unwrap().as_str(),
-            Some("/private/var/oneios/fairplay")
+            Some("/private/var/oneios")
         );
         assert!(daemons.get(JOB).is_none());
         fs::remove_dir_all(dir).unwrap();
