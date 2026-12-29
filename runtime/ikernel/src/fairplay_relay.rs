@@ -48,8 +48,8 @@ struct Slot {
     len: AtomicU32,
     out_len: AtomicU32,
     status: AtomicU32,
-    input: [u8; MAX_INPUT],
-    output: [u8; MAX_INPUT],
+    input: core::cell::UnsafeCell<[u8; MAX_INPUT]>,
+    output: core::cell::UnsafeCell<[u8; MAX_INPUT]>,
 }
 
 impl Slot {
@@ -62,8 +62,8 @@ impl Slot {
             len: AtomicU32::new(0),
             out_len: AtomicU32::new(0),
             status: AtomicU32::new(0),
-            input: [0; MAX_INPUT],
-            output: [0; MAX_INPUT],
+            input: core::cell::UnsafeCell::new([0; MAX_INPUT]),
+            output: core::cell::UnsafeCell::new([0; MAX_INPUT]),
         }
     }
 }
@@ -216,7 +216,7 @@ pub(super) fn next(cap: usize) -> Result<Vec<u8>, i32> {
             buf[4..8].copy_from_slice(&slot.selector.load(Ordering::Acquire).to_le_bytes());
             buf[8..12].copy_from_slice(&(len as u32).to_le_bytes());
             // SAFETY: the slot is ours (state 2) and lives in shared memory.
-            unsafe { core::ptr::copy_nonoverlapping(slot.input.as_ptr(), buf.as_mut_ptr().add(HEAD), len) };
+            unsafe { core::ptr::copy_nonoverlapping(slot.input.get().cast::<u8>(), buf.as_mut_ptr().add(HEAD), len) };
             return Ok(buf);
         }
         let left = deadline - now_ms();
@@ -247,7 +247,9 @@ pub(super) fn answer(input: &[u8]) -> Result<Vec<u8>, i32> {
             slot.status.store(status, Ordering::Release);
             slot.out_len.store(out_len as u32, Ordering::Release);
             // SAFETY: the slot is taken (state 2) and lives in shared memory.
-            unsafe { core::ptr::copy_nonoverlapping(input.as_ptr().add(HEAD), slot.output.as_mut_ptr(), out_len) };
+            unsafe {
+                core::ptr::copy_nonoverlapping(input.as_ptr().add(HEAD), slot.output.get().cast::<u8>(), out_len)
+            };
             slot.state.store(3, Ordering::Release);
             slot.word.fetch_add(1, Ordering::Release);
             shm::futex_wake_all(&slot.word);
@@ -286,7 +288,7 @@ pub(super) fn call(selector: u32, input: &[u8], out_cap: usize) -> Option<Vec<u8
     slot.out_len.store(0, Ordering::Release);
     slot.status.store(kIOReturnTimeout as u32, Ordering::Release);
     // SAFETY: the slot is ours (state 1) and lives in shared memory.
-    unsafe { core::ptr::copy_nonoverlapping(input.as_ptr(), slot.input.as_mut_ptr(), input.len()) };
+    unsafe { core::ptr::copy_nonoverlapping(input.as_ptr(), slot.input.get().cast::<u8>(), input.len()) };
     relay().queued.fetch_add(1, Ordering::Release);
     shm::futex_wake_all(&relay().queued);
 
@@ -308,7 +310,7 @@ pub(super) fn call(selector: u32, input: &[u8], out_cap: usize) -> Option<Vec<u8
     let result = if answered && status == kIOReturnSuccess as u32 && out_len <= out_cap {
         let mut out = vec![0u8; out_len];
         // SAFETY: the slot is answered (state 3) and lives in shared memory.
-        unsafe { core::ptr::copy_nonoverlapping(slot.output.as_ptr(), out.as_mut_ptr(), out_len) };
+        unsafe { core::ptr::copy_nonoverlapping(slot.output.get().cast::<u8>(), out.as_mut_ptr(), out_len) };
         Some(out)
     } else {
         None

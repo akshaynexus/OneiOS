@@ -167,7 +167,7 @@ fn format_uuid_v8(digest: &[u8; 32]) -> [u8; 16] {
     u
 }
 
-fn der_int_content(mut v: u64) -> Vec<u8> {
+fn der_int_content(v: u64) -> Vec<u8> {
     let mut raw = [0u8; 8];
     for i in 0..8 {
         raw[i] = (v >> (56 - 8 * i)) as u8;
@@ -621,7 +621,7 @@ fn compute_ref_key_tag(
         Some(d) => sha256(&[&encode_der(d)]),
         None => sha256(&[]),
     };
-    wrap_tag(&auth, &[&header, &ed_digest].concat())
+    wrap_tag(&auth, &[&header[..], &ed_digest[..]].concat())
 }
 
 fn build_ref_key_blob(key_class: i64, key_type: i64, ed: Option<Der>) -> Result<(Vec<u8>, [u8; REF_KEY_ID_SIZE]), i32> {

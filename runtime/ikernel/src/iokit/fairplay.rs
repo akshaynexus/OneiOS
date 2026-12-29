@@ -203,7 +203,9 @@ fn derive_key(root: &[u8; 32], slot: u32, label: &[u8]) -> Option<[u8; 32]> {
     let mut block = *b"OneiOS FP key \0\0";
     block[14] = slot as u8;
     block[15] = digest[0];
-    Some(crate::fairplay_keys::aes256_encrypt(root, &block))
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&crate::fairplay_keys::aes256_encrypt(root, &block));
+    Some(out)
 }
 
 /// The Data store identity bytes `(volume-uuid, sha256)` with their NUL terminators: from the

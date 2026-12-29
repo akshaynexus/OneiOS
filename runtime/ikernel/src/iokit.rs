@@ -487,6 +487,7 @@ const kIOReturnNotPrivileged: i32 = 0xe00002c1_u32 as i32;
 const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
 const kIOReturnTimeout: i32 = 0xe00002d6_u32 as i32;
+const kIOReturnNotReady: i32 = 0xe00002d8_u32 as i32;
 const kIOReturnBusy: i32 = 0xe00002d5_u32 as i32;
 const kIOReturnNotPermitted: i32 = 0xe00002e2_u32 as i32;
 const kAksRefKeyOperation: u32 = 43; // AppleKeyStore: an operation on a SEP reference key
