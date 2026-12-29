@@ -817,7 +817,7 @@ mod tests {
         assert_eq!(unwrap_key(&kek, &wrapped).unwrap(), plain);
 
         let ck = class_key(6);
-        let key: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect();
+        let key: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect();
         for len in [32usize, 5, 40] {
             let w = wrap_key(&ck, &key[..len]).unwrap();
             assert_eq!(w.len(), (len + 7) / 8 * 8 + 8);
