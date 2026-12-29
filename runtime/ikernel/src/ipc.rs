@@ -3192,8 +3192,7 @@ fn receive_of(
     mut out_more: Option<&mut bool>,
     stack_top: Option<&mut u64>,
 ) -> u64 {
-    let receiver_persona =
-        (options & MACH_RCV_VOUCHER != 0).then(|| proc::persona_of_pid(proc::self_pid()));
+    let receiver_persona = (options & MACH_RCV_VOUCHER != 0).then(|| proc::persona_of_pid(proc::self_pid()));
     if let Some(m) = out_more.as_deref_mut() {
         *m = false;
     }
