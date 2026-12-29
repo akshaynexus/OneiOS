@@ -411,8 +411,8 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         }
         if !options.no_compat {
             let dest = out.join("compat");
-            if let Some(sapd_dir) = sapd_dir {
-                fs::create_dir_all(&dest)?;
+            fs::create_dir_all(&dest)?;
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
                 for name in
                     oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB])
                 {
@@ -423,6 +423,35 @@ fn execute(root: &Path, action: Action) -> Result<()> {
                 }
             } else {
                 sapd_build::build_compat(root, Some(dest.clone()))?;
+            }
+            // The two Apple ID / FairPlay daemons belong in the compat directory with the shims, so an
+            // addon assembled from out/compat carries them even when sapd itself is omitted.
+            if !options.no_anisette {
+                let anisette =
+                    options.anisette_out.clone().unwrap_or_else(|| root.join("out/anisette/oneios-anisetted"));
+                let fairplayd = root.join("out/fairplayd/oneios-fairplayd");
+                for (name, src) in
+                    [(oneios_sapd::ANISETTE_DAEMON, anisette), (oneios_sapd::FAIRPLAYD_DAEMON, fairplayd)]
+                {
+                    if src.is_file() {
+                        let dst = dest.join(name);
+                        if dst != src {
+                            fs::copy(&src, &dst)?;
+                            fs::set_permissions(&dst, fs::metadata(&src)?.permissions())?;
+                        }
+                    }
+                }
+            }
+            // The SAPD kit dir (out/sapd) carries the daemons too.
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
+                for name in [oneios_sapd::ANISETTE_DAEMON, oneios_sapd::FAIRPLAYD_DAEMON] {
+                    let src = dest.join(name);
+                    let dst = sapd_dir.join(name);
+                    if src.is_file() && dst != src {
+                        fs::copy(&src, &dst)?;
+                        fs::set_permissions(&dst, fs::metadata(&src)?.permissions())?;
+                    }
+                }
             }
             compat_dir = Some(dest);
         }

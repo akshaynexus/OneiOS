@@ -255,7 +255,10 @@ pub fn verify_materials(sapd_dir: &Path) -> Result<()> {
 
     for name in [ANISETTE_DAEMON, FAIRPLAYD_DAEMON] {
         let daemon = sapd_dir.join(name);
-        if daemon.is_file() {
+        if !daemon.is_file() {
+            bail!("SAPD kit is missing {name} (Apple ID / FairPlay daemon); refresh the SAPD kit");
+        }
+        {
             let bytes = std::fs::read(&daemon).with_context(|| format!("read {}", daemon.display()))?;
             let slices = oneios_tweaks::macho::describe(&bytes)
                 .map_err(|e| anyhow::anyhow!("SAPD file is not a signed Mach-O: {}: {e}", daemon.display()))?;

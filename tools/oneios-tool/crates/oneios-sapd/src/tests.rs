@@ -53,6 +53,9 @@ fn materials(name: &str) -> PathBuf {
     for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB] {
         std::fs::write(dir.join(dylib), signed_manager()).unwrap();
     }
+    for daemon in [ANISETTE_DAEMON, FAIRPLAYD_DAEMON] {
+        std::fs::write(dir.join(daemon), signed_manager()).unwrap();
+    }
     dir
 }
 
@@ -496,8 +499,7 @@ fn fairplayd_is_verified_and_staged_when_present_and_cleaned_on_merge_when_absen
             && *m == 0o644
             && d.windows(b"arg=--port\n".len()).any(|w| w == b"arg=--port\n")
             && d.windows(b"arg=6968\n".len()).any(|w| w == b"arg=6968\n")
-            && d.windows(b"arg=/private/var/oneios\n".len())
-                .any(|w| w == b"arg=/private/var/oneios\n")
+            && d.windows(b"arg=/private/var/oneios\n".len()).any(|w| w == b"arg=/private/var/oneios\n")
     }));
     assert!(read.iter().any(|(n, _, _)| n == "oneios/enabled/fairplayd"));
 

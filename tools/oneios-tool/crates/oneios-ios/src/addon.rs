@@ -536,22 +536,15 @@ pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
 /// Read the 3 OneiOS compatibility shim dylibs (`liboneios-{appleid,activation,location}.dylib`) from `dir`
 /// for packing under `addons/` (hosted 0031). Every expected dylib must be present and carry a valid Mach-O
 /// code signature (verified via `oneios_tweaks::macho::describe`) so a partial or unsigned build fails loudly.
-/// The FairPlay companion is optional for older manual add-ons, but required for a normal release.
+/// The FairPlay companion, Anisette provider and offline FairPlay daemon are required in every add-on
+/// built from a normal compat directory (they are built by `build guest all` / `build guest compat`).
 pub fn compat_files(dir: &Path) -> Result<Vec<AddonFile>> {
     let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 3);
     for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
         let path = dir.join(name);
-        let data = match std::fs::read(&path) {
-            Err(e)
-                if matches!(name, FAIRPLAY_COMPAT_DYLIB | ANISETTE_DAEMON | FAIRPLAYD_DAEMON)
-                    && e.kind() == std::io::ErrorKind::NotFound =>
-            {
-                continue;
-            }
-            result => result.with_context(|| {
-                format!("{}: cannot read compat dylib (run `oneios-tool build guest compat` first)", path.display())
-            })?,
-        };
+        let data = std::fs::read(&path).with_context(|| {
+            format!("{}: cannot read compat dylib (run `oneios-tool build guest compat` first)", path.display())
+        })?;
         let slices = oneios_tweaks::macho::describe(&data)
             .map_err(|e| anyhow!("{}: not a signed Mach-O: {e}", path.display()))?;
         if slices.is_empty() || slices.iter().any(|slice| slice.cdhash.is_empty()) {
@@ -910,7 +903,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dylib = signed_macho(true);
         let expected_cdhash = oneios_tweaks::macho::describe(&dylib).unwrap()[0].cdhash.clone();
-        for name in COMPAT_DYLIBS {
+        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
             std::fs::write(dir.join(name), &dylib).unwrap();
         }
         let files = compat_files(&dir).unwrap();
@@ -920,6 +913,9 @@ mod tests {
                 ("addons/liboneios-appleid.dylib", 0o755),
                 ("addons/liboneios-activation.dylib", 0o755),
                 ("addons/liboneios-location.dylib", 0o755),
+                ("addons/liboneios-fairplay.dylib", 0o755),
+                ("addons/oneios-anisetted", 0o755),
+                ("addons/oneios-fairplayd", 0o755),
             ]
         );
         let hashes = cdhashes(&files);
@@ -928,15 +924,13 @@ mod tests {
             format!(
                 "{expected_cdhash} addons/liboneios-appleid.dylib\n\
                  {expected_cdhash} addons/liboneios-activation.dylib\n\
-                 {expected_cdhash} addons/liboneios-location.dylib\n"
+                 {expected_cdhash} addons/liboneios-location.dylib\n\
+                 {expected_cdhash} addons/liboneios-fairplay.dylib\n\
+                 {expected_cdhash} addons/oneios-anisetted\n\
+                 {expected_cdhash} addons/oneios-fairplayd\n"
             )
         );
         let fairplay = dir.join(FAIRPLAY_COMPAT_DYLIB);
-        std::fs::write(&fairplay, &dylib).unwrap();
-        let files = compat_files(&dir).unwrap();
-        let companion = format!("addons/{FAIRPLAY_COMPAT_DYLIB}");
-        assert!(files.iter().any(|(name, mode, _)| name == &companion && *mode == 0o755));
-        assert!(cdhashes(&files).contains(&format!("{expected_cdhash} {companion}\n")));
         std::fs::write(&fairplay, b"not a signed Mach-O").unwrap();
         assert!(compat_files(&dir).is_err());
         std::fs::remove_file(&fairplay).unwrap();

@@ -3421,10 +3421,12 @@ static void oneios_appleid_apply(void)
             if (!oneios_appleid_activate_store_download(objc_getClass("AMSURLProtocolHandler"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
         }
-        /* 6. Offline FairPlay install hooks (GPL-3.0-or-later, OneiOSFairPlayCompat.mm):
-         *    appstored AppInstallDownloadTask/AppInstallInstallTask and installd
-         *    MICodeSigningVerifier. Inactive when oneios-fairplayd has no imported authorization. */
-        if (oneios_active_roles & (kOneiOSAppleIDRoleStore | kOneiOSAppleIDRoleInstall)) {
+        /* 6. Offline FairPlay / Apple ID hooks (GPL-3.0-or-later, OneiOSFairPlayCompat.mm):
+         *    appstored AppInstallDownloadTask/AppInstallInstallTask, installd
+         *    MICodeSigningVerifier, store-role AMSKeybag kbsync, and akd self-2FA login code.
+         *    Inactive when the daemons are unavailable. */
+        if (oneios_active_roles & (kOneiOSAppleIDRoleStore | kOneiOSAppleIDRoleInstall) || oneios_active_anisette ||
+            oneios_active_signin_compat) {
             error = nil;
             if (!oneios_appleid_activate_fairplay_install(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
