@@ -1507,6 +1507,7 @@ void* handle_http_client(void* arg) {
     } else if (rq.method == "POST" && rq.path == "/v1/fairplay/erase") {
       handle_erase(fd);
     } else if (rq.method == "POST" && rq.path == "/v1/fairplay/asset") {
+      sync_enroll_credentials();
       NSDictionary* body = parse_json_body(rq.body);
       ipa::secure_zero(rq.body);
       NSString* url = body && [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : nil;
@@ -1691,6 +1692,11 @@ int main(int argc, char** argv) {
     std::vector<std::string> pos;
     bool replace = false;
     std::string report;
+    // The launchd job passes --state-dir <root> (parent of fairplay/); the native job also sets
+    // ONEIOS_FAIRPLAY_STATE_DIR. An explicit --state-dir still wins.
+    if (const char* env_dir = getenv("ONEIOS_FAIRPLAY_STATE_DIR"); env_dir && env_dir[0]) {
+      g_state_dir = env_dir;
+    }
     for (int i = 1; i < argc; ++i) {
       if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
         g_port = static_cast<uint16_t>(atoi(argv[++i]));

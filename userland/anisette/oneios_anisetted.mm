@@ -61,6 +61,7 @@
 #include <unistd.h>
 
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>

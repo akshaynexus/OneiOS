@@ -1795,6 +1795,9 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
 
     NSString *host = response.URL.host;
     NSString *path = response.URL.path;
+    NSURLRequest *currentRequest = task.currentRequest ?: task.originalRequest;
+    if (host.length > 0 && oneios_fp_is_buy_host_c(host.UTF8String) && currentRequest)
+        oneios_fairplay_auto_enroll_on_request(currentRequest);
     BOOL isBuyProduct = [path containsString:@"buyProduct"];
     BOOL isVolumeDownload = [path containsString:@"volumeStoreDownloadProduct"];
     if ((!isBuyProduct && !isVolumeDownload) || !oneios_store_host_is_itunes_c(host.UTF8String))
@@ -1803,8 +1806,6 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
     if (response.statusCode != 200 || ![decoded isKindOfClass:NSDictionary.class])
         return decoded;
     NSDictionary *dictionary = static_cast<NSDictionary *>(decoded);
-
-    NSURLRequest *currentRequest = task.currentRequest ?: task.originalRequest;
 
     NSDictionary *context = objc_getAssociatedObject(task, &oneios_store_context_key);
     if (!context && currentRequest) {
