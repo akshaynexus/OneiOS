@@ -515,6 +515,12 @@ An explicit NECP `utun` scope follows the tunnel's configured address families.
 NECP `COPY_INTERFACE` returns the live tunnel's name, index, MTU, delegate,
 multicast capability and scoped default routes. Unbound remote endpoint
 queries use the same longest-prefix tunnel selection as guest sockets.
+Wi-Fi-scoped NECP flows also follow that selection when the destination
+routes through the tunnel. The tunnel provider itself keeps its physical
+route so its upstream connection cannot loop back into the tunnel.
+On 2026-12-29, the owner confirmed Safari loaded with Happ connected on a
+Galaxy S25 Ultra (SM-S938B), after the iKernel update. Telegram had remained
+usable during the failure. Long-term stability was not measured in this check.
 Route changes invalidate those results even when the addresses stay the same.
 NECP reports tunnel policy parameters and delegated interfaces separately.
 Connected IPv4 flow viability checks the tunnel's current source address.

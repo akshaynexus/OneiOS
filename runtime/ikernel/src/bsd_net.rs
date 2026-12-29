@@ -4976,14 +4976,28 @@ impl NecpClient {
     // Both client path evaluation and assigned flows use the guest route,
     // unless the client required a specific interface or owns the tunnel.
     fn routed_interface(&self, routes: NecpRoutes, remote: Option<u32>) -> u32 {
+        self.routed_interface_with(routes, remote, utun::tunnel_route, || {
+            utun::provider_tree(crate::proc::guest_pid_of_signal_safe(self.pid))
+        })
+    }
+
+    fn routed_interface_with(
+        &self,
+        routes: NecpRoutes,
+        remote: Option<u32>,
+        tunnel_route: impl FnOnce(IpAddr) -> Option<u32>,
+        is_provider: impl FnOnce() -> bool,
+    ) -> u32 {
         let destination = match self.scope {
             NecpScope::Ipv4Peer(ip) => Some(IpAddr::from(ip.to_ne_bytes())),
             NecpScope::Ipv6Peer(ip) => Some(IpAddr::from(ip)),
-            NecpScope::Primary if self.socket_wifi => remote.map(|ip| IpAddr::from(ip.to_ne_bytes())),
+            // Network.framework can retain the physical Wi-Fi scope while
+            // the guest's destination route selects a packet tunnel.
+            NecpScope::Primary | NecpScope::Wifi if self.socket_wifi => remote.map(|ip| IpAddr::from(ip.to_ne_bytes())),
             _ => None,
         };
-        if let Some(index) = destination.and_then(utun::tunnel_route) {
-            if !utun::provider_tree(crate::proc::guest_pid_of_signal_safe(self.pid)) {
+        if let Some(index) = destination.and_then(tunnel_route) {
+            if !is_provider() {
                 return NecpScope::Tunnel(index).interface(routes);
             }
         }
@@ -6945,6 +6959,39 @@ mod tests {
 
     fn necp_scope(parameters: &[u8]) -> NecpScope {
         necp_policy(parameters).0
+    }
+
+    #[test]
+    fn necp_wifi_scoped_flows_follow_tunnel_routes_without_looping_the_provider() {
+        let routes = NecpRoutes {
+            primary: INTERFACE_INDEX,
+            wifi_addr: u32::from_ne_bytes([192, 168, 1, 5]),
+            tunnel_families: (1, 0),
+            ..Default::default()
+        };
+        let client = NecpClient {
+            id: [0; 16],
+            read: false,
+            scope: NecpScope::Wifi,
+            socket_wifi: true,
+            socket_cell: false,
+            pid: 0,
+        };
+        let remote = u32::from_ne_bytes([203, 0, 113, 1]);
+        let tunnel = utun::IFINDEX_BASE;
+        let lookup = |ip| {
+            assert_eq!(ip, IpAddr::from([203, 0, 113, 1]));
+            Some(tunnel)
+        };
+        assert_eq!(client.routed_interface_with(routes, Some(remote), lookup, || false), tunnel);
+        assert_eq!(client.routed_interface_with(routes, Some(remote), lookup, || true), INTERFACE_INDEX);
+        assert_eq!(client.routed_interface_with(routes, Some(remote), |_| None, || false), INTERFACE_INDEX);
+        assert_eq!(client.routed_interface_with(routes, None, |_| panic!("no destination"), || false), INTERFACE_INDEX);
+        let explicit = NecpClient { scope: NecpScope::Tunnel(tunnel), socket_wifi: false, ..client };
+        assert_eq!(
+            explicit.routed_interface_with(routes, Some(remote), |_| panic!("explicit tunnel"), || false),
+            tunnel
+        );
     }
 
     #[test]
