@@ -226,8 +226,19 @@ from `tiann/iauth`'s `idroid_fairplayd`; GPL-3.0-or-later, built against the ven
 FairPlay engine) runs on loopback `127.0.0.1:6968` with state under `/private/var/oneios/fairplay` and log
 `/private/var/tmp/oneios-fairplayd.log`. On hosted XNU it is a root service; native iKernel stages it into
 the runtime add-on and starts `com.oneios.fairplayd`. It accepts a `.fpauth` authorization (`IPATFPA1`) or a
-16-byte iPhone credential through `/v1/fairplay/import`, serves decrypted IPAs to `appstored` as Range assets
+16-byte iPhone credential through `/v1/fairplay/import` (or mirrors the zero-VM `.cred` files
+`oneios-anisetted` writes), serves decrypted IPAs to `appstored` as Range assets
 (`/v1/fairplay/asset`), and keeps a 15-minute verified Mach-O SHA-256 registry (`/v1/fairplay/verified`).
+
+`oneios-anisetted` (`:6969`, above) also runs zero-VM FairPlay machine authorization
+(`userland/anisette/redwood/redwood_fp_enroll.*`, from AppleAuthStore PR #12, GPL-3.0-or-later;
+tables from hyperion-cs/appleseum). `POST /v1/fairplay/auto_enroll` takes the account's DSID and
+`X-Token`, posts `commerce/machine/authorize` with the daemon's own store GUID and GSA/AMD headers,
+unwraps the keybag and writes 16-byte `.cred` credentials into `/private/var/oneios/fairplay`.
+`GET /v1/fairplay/enroll_status` reports the state. With no external export, this is how the first
+credential appears: `OneiOSFairPlayCompat.mm` observes `appstored`'s Store buy-host requests and
+asks `oneios-anisetted` to enroll once per DSID when `.fpdec_armed` is absent. `oneios-fairplayd`
+mirrors those `.cred` files into its own `credentials/` layout.
 
 The injected `liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSFairPlayCompat.mm`, GPL-3.0-or-later, a
 separate translation unit calling the BSD shim's bridges) hooks `appstored`'s `AppInstallDownloadTask` and
@@ -235,7 +246,7 @@ separate translation unit calling the BSD shim's bridges) hooks `appstored`'s `A
 `installd`'s `+[MICodeSigningVerifier _validateSignatureAndCopyInfoForURL:withOptions:error:]` to accept a
 binary whose SHA-256 the daemon reported as verified when its own signature check fails. The `installd`
 role is new (`kOneiOSAppleIDRoleInstall`), so the shim does nothing else in that process. When the daemon
-has no imported key, the hooks leave the old path unchanged.
+has no credential or authorization yet, the hooks leave the old path unchanged.
 
 On native iKernel, `fpdec` (`oneios-anisetted`, `RW_FPDEC_BACKEND_AUTO`) registers per-page keys through the
 emulated `/dev/oneios_fp` ioctls (`runtime/ikernel/src/fairplay_keys.rs`, matching

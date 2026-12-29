@@ -29,6 +29,13 @@ BOOL oneios_fairplay_replace_method(Class target, const char *selectorName, cons
 NSData *oneios_fairplay_loopback_request(uint16_t port, NSString *method, NSString *path, NSString *contentType,
                                          NSData *body, long *status);
 void oneios_fairplay_note(NSString *line);
+NSString *oneios_fairplay_anisette_base(void);
+
+/* Implemented in OneiOSFairPlayCompat.mm (GPL): observe a Store request for X-Dsid/X-Token and
+ * trigger oneios-anisetted's zero-VM FairPlay auto-enrollment once per DSID when unarmed. */
+void oneios_fairplay_auto_enroll_on_request(NSURLRequest *request);
+/* Implemented in OneiOSFairPlayCompat.mm (GPL): record that the daemon accepted (dsid) or 409. */
+void oneios_fairplay_auto_enroll_done(unsigned long long dsid);
 
 #ifdef __cplusplus
 }

@@ -24,6 +24,7 @@
 
 #import "OneiOSFairPlayCompat.h"
 #include "OneiOSCompatLogic.h"
+#include "OneiOSLoopback.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -348,6 +349,81 @@ BOOL fairplay_prepare_asset(id dlTask, NSString *sourceURL, NSArray<NSData *> *s
     usleep(200000);
   }
 }
+
+// --- appstored: zero-VM FairPlay auto-enrollment trigger (UniXNU/AppleAuthStore PR #12) ---------
+// oneios-anisetted's /v1/fairplay/auto_enroll runs kbsync + commerce/machine/authorize + keybag
+// decryption itself and writes 16-byte .cred files (its fpdec reads them; this daemon mirrors them
+// into its own credentials/ directory). Ask once per DSID on a buy-host store request when no
+// credential is armed yet.
+pthread_mutex_t g_fp_enroll_trigger_mu = PTHREAD_MUTEX_INITIALIZER;
+unsigned long long g_fp_enroll_done_dsid = 0ULL;
+unsigned long long g_fp_enroll_last_dsid = 0ULL;
+int64_t g_fp_enroll_last_ms = 0LL;
+
+}  // namespace
+
+void oneios_fairplay_auto_enroll_done(unsigned long long dsid) {
+  pthread_mutex_lock(&g_fp_enroll_trigger_mu);
+  if (dsid != 0ULL) g_fp_enroll_done_dsid = dsid;
+  pthread_mutex_unlock(&g_fp_enroll_trigger_mu);
+}
+
+void oneios_fairplay_auto_enroll_reset_for_test(void) {
+  pthread_mutex_lock(&g_fp_enroll_trigger_mu);
+  g_fp_enroll_done_dsid = 0ULL;
+  g_fp_enroll_last_dsid = 0ULL;
+  g_fp_enroll_last_ms = 0LL;
+  pthread_mutex_unlock(&g_fp_enroll_trigger_mu);
+}
+
+void oneios_fairplay_auto_enroll_on_request(NSURLRequest *request) {
+  if (![request isKindOfClass:[NSURLRequest class]]) return;
+  const char *prog = getprogname();
+  if (!prog || strcmp(prog, "appstored") != 0) return;
+  NSURL *url = request.URL;
+  NSString *host = url.host.lowercaseString;
+  if (host.length == 0 || !oneios_fp_is_buy_host_c(host.UTF8String)) return;
+  NSString *base = oneios_fairplay_anisette_base();
+  if (base.length == 0 || !oneios_anisette_is_loopback_url(base.UTF8String)) return;
+  NSString *tok = [request valueForHTTPHeaderField:@"X-Token"];
+  NSString *dsidStr = [request valueForHTTPHeaderField:@"X-Dsid"];
+  if (dsidStr.length == 0) dsidStr = [request valueForHTTPHeaderField:@"iCloud-DSID"];
+  if (tok.length == 0 || tok.length > 4096 || dsidStr.length == 0) return;
+  unsigned long long dsid = strtoull(dsidStr.UTF8String, nullptr, 10);
+  if (dsid == 0ULL) return;
+  const int armed = access(ONEIOS_FP_ARMED_MARKER_PATH, F_OK) == 0 ? 1 : 0;
+  const int64_t now = monotonic_ms();
+  pthread_mutex_lock(&g_fp_enroll_trigger_mu);
+  const int go = oneios_fp_should_auto_enroll_c(1, 1, armed, dsid, 1, g_fp_enroll_done_dsid, g_fp_enroll_last_dsid,
+                                                (long long)now, (long long)g_fp_enroll_last_ms);
+  if (go) {
+    g_fp_enroll_last_dsid = dsid;
+    g_fp_enroll_last_ms = now;
+  }
+  pthread_mutex_unlock(&g_fp_enroll_trigger_mu);
+  if (!go) return;
+  char pod[16] = "";
+  (void)oneios_fairplay_enroll_pod_c(host.UTF8String, pod, sizeof pod);
+  NSString *podLabel = pod[0] ? [NSString stringWithUTF8String:pod] : @"none";
+  NSString *sf = [request valueForHTTPHeaderField:@"X-Apple-Store-Front"];
+  char body[4600];
+  if (!oneios_fp_auto_enroll_json_c(body, sizeof body, dsid, tok.UTF8String, pod[0] ? pod : nullptr,
+                                    sf.length > 0 ? sf.UTF8String : nullptr))
+    return;
+  NSData *payload = [NSData dataWithBytes:body length:strlen(body)];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    @autoreleasepool {
+      long status = 0;
+      (void)oneios_fairplay_loopback_request(ONEIOS_FAIRPLAY_ANISETTE_PORT, @"POST", @"/v1/fairplay/auto_enroll",
+                                             @"application/json", payload, &status);
+      if (status == 200 || status == 409) oneios_fairplay_auto_enroll_done(dsid);
+      oneios_fairplay_note([NSString stringWithFormat:@"zero-VM fp auto_enroll dsid=%llu pod=%@ status=%ld", dsid,
+                                                      podLabel, status]);
+    }
+  });
+}
+
+namespace {
 
 BOOL rewrite_package_asset(id pkg, id pprops, NSString *urlStr, unsigned long long fileSize,
                            unsigned long long uncompressedSize, NSData *sinf, unsigned long long itemId,

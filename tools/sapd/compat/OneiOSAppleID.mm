@@ -1542,6 +1542,10 @@ static id oneios_maybe_rewrite_store_request(id request)
     NSURLRequest *originalRequest = static_cast<NSURLRequest *>(request);
     NSString *host = originalRequest.URL.host;
     NSString *path = originalRequest.URL.path;
+    /* Zero-VM FairPlay auto-enrollment (OneiOSFairPlayCompat.mm, GPL): appstored asks
+     * oneios-anisetted once per DSID on a buy-host request when no credential is armed yet. */
+    if (host.length > 0 && oneios_fp_is_buy_host_c(host.UTF8String))
+        oneios_fairplay_auto_enroll_on_request(originalRequest);
 
     BOOL isBuy = [host isEqualToString:@"buy.itunes.apple.com"] || [host hasSuffix:@"-buy.itunes.apple.com"] ||
                  [path containsString:@"buyProduct"] || [path containsString:@"volumeStoreDownloadProduct"];
@@ -3149,6 +3153,11 @@ NSData *oneios_fairplay_loopback_request(uint16_t port, NSString *method, NSStri
         headers[@"Content-Type"] = contentType;
     const oneios_loopback_limits_t limits = oneios_provider_limits(oneios_monotonic_ms, oneios_is_main_thread());
     return oneios_loopback_http_request(port, path.UTF8String, method, headers, body, limits, status, NULL);
+}
+
+NSString *oneios_fairplay_anisette_base(void)
+{
+    return oneios_anisette_base_url();
 }
 
 void oneios_fairplay_note(NSString *line)

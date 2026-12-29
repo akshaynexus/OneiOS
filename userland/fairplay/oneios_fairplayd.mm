@@ -207,6 +207,48 @@ bool prepare_fairplay_dirs() {
   return ensure_private_dir(fairplay_dir()) && ensure_private_dir(work_dir());
 }
 
+// `oneios-anisetted`'s zero-VM FairPlay enrollment (redwood_fp_enroll, userland/anisette) writes
+// 16-byte credentials into /private/var/oneios/fairplay/<user>_<key>.cred; its fpdec reads them from
+// there. This daemon keeps its own layout (<state>/fairplay/credentials/<hash>.bin), so mirror any
+// `.cred` files in the shared credential directory into it (idempotent; the hash name dedupes).
+void sync_enroll_credentials() {
+  // Shared credential directory of oneios-anisetted/fpdec (RW_FPDEC_DEFAULT_CRED_DIR usually, or
+  // under the same parent state dir when --state-dir was moved for tests).
+  const char* env_cred = getenv("ONEIOS_FP_CRED_DIR");
+  const std::string shared_cred_dir = (env_cred && env_cred[0]) ? env_cred : "/private/var/oneios/fairplay";
+  const char* kSharedCredDir = shared_cred_dir.c_str();
+  const std::string dest = ipa::fairplay::credentials_saved_dir(g_state_dir);
+  if (dest == kSharedCredDir) return;
+  DIR* dir = opendir(kSharedCredDir);
+  if (!dir) return;
+  struct dirent* de = nullptr;
+  while ((de = readdir(dir)) != nullptr) {
+    const std::string name = de->d_name;
+    if (name.size() <= 5 || name.compare(name.size() - 5, 5, ".cred") != 0) continue;
+    const std::string path = path_join(kSharedCredDir, name);
+    uint8_t key[16];
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) continue;
+    ssize_t extra = 0;
+    uint8_t probe = 0;
+    ssize_t n = read(fd, key, sizeof key);
+    if (n == (ssize_t)sizeof key) extra = read(fd, &probe, 1);
+    close(fd);
+    if (n != (ssize_t)sizeof key || extra != 0) continue;
+    bool all_zero = true;
+    for (size_t i = 0; i < sizeof key; i++) if (key[i] != 0) all_zero = false;
+    if (!all_zero) {
+      try {
+        ipa::fairplay::credential_import_saved(g_state_dir, ipa::BytesView(key, sizeof key));
+      } catch (...) {
+      }
+    }
+    ipa::secure_zero(key, sizeof key);
+  }
+  closedir(dir);
+}
+
+
 std::string ensure_token() {
   uint8_t b[16];
   arc4random_buf(b, sizeof b);
@@ -226,6 +268,7 @@ struct AuthInfo {
 };
 
 AuthInfo auth_info() {
+  sync_enroll_credentials();
   AuthInfo out;
   std::string path = ipa::fairplay::authorization_saved_path_for(g_state_dir);
   out.authorization_file = file_exists(path);
@@ -812,6 +855,7 @@ bool decrypt_once(const std::string& source, const std::string& output,
                   ipa::fairplay::IpaDecryptResult* result, std::string* error,
                   bool* passthrough) {
   if (passthrough) *passthrough = false;
+  sync_enroll_credentials();
   bool have_authorization = false;
   bool have_credential = false;
   try { have_authorization = ipa::fairplay::authorization_saved_available(g_state_dir); } catch (...) {}

@@ -161,7 +161,9 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
 
     let mm = ani_dir.join("oneios_anisetted.mm");
     let fpdec = ani_dir.join("fpdec.c");
-    for p in [&mm, &fpdec] {
+    let enroll_dir = ani_dir.join("redwood");
+    let enroll_src = enroll_dir.join("redwood_fp_enroll.cpp");
+    for p in [&mm, &fpdec, &enroll_src] {
         if !p.is_file() {
             return Err(format!("anisette: missing {}", p.display()).into());
         }
@@ -198,6 +200,21 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
     ios.apply(&mut cc);
     checked(&mut cc, "compile fpdec.c")?;
 
+    let enroll_obj = out.with_file_name("redwood_fp_enroll.o");
+    let mut ecxx = Command::new(root.join("scripts/ios/ios-clang++"));
+    ecxx.current_dir(root)
+        .args(["-std=c++20", "-O2", "-g0", "-Wall", "-Wextra", "-Wno-unused-function"])
+        .arg("-I")
+        .arg(&enroll_dir)
+        .arg("-I")
+        .arg(&deps.mbed_inc)
+        .arg("-c")
+        .arg(&enroll_src)
+        .arg("-o")
+        .arg(&enroll_obj);
+    ios.apply(&mut ecxx);
+    checked(&mut ecxx, "compile redwood_fp_enroll.cpp")?;
+
     let mut cxx = Command::new(root.join("scripts/ios/ios-clang++"));
     cxx.current_dir(root)
         .args(["-std=c++20", "-O2", "-g0", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-function"])
@@ -210,6 +227,7 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
         .arg(&deps.mbed_inc)
         .arg(&mm)
         .arg(&fpdec_obj)
+        .arg(&enroll_obj)
         .arg(&deps.aa_lib)
         .arg(&deps.mbed_lib)
         .args(["-framework", "Foundation", "-framework", "Security"])
@@ -218,6 +236,7 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
     ios.apply(&mut cxx);
     checked(&mut cxx, "compile and link oneios-anisetted")?;
     let _ = fs::remove_file(&fpdec_obj);
+    let _ = fs::remove_file(&enroll_obj);
     fs::set_permissions(&out, fs::Permissions::from_mode(0o755))?;
 
     if !opts.no_sign {

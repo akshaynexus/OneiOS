@@ -560,10 +560,42 @@ static void test_type_matching(void)
     assert(oneios_type_matches_c("@", NULL) == 0);
 }
 
+static void test_fp_auto_enroll_gate(void)
+{
+    const unsigned long long dsid = 1234567890ULL;
+    /* Only appstored + loopback + unarmed + positive DSID + X-Token. */
+    assert(oneios_fp_should_auto_enroll_c(1, 1, 0, dsid, 1, 0ULL, 0ULL, 1000LL, 0LL));
+    assert(!oneios_fp_should_auto_enroll_c(0, 1, 0, dsid, 1, 0ULL, 0ULL, 1000LL, 0LL));
+    assert(!oneios_fp_should_auto_enroll_c(1, 0, 0, dsid, 1, 0ULL, 0ULL, 1000LL, 0LL));
+    assert(!oneios_fp_should_auto_enroll_c(1, 1, 1, dsid, 1, 0ULL, 0ULL, 1000LL, 0LL));
+    assert(!oneios_fp_should_auto_enroll_c(1, 1, 0, 0ULL, 1, 0ULL, 0ULL, 1000LL, 0LL));
+    assert(!oneios_fp_should_auto_enroll_c(1, 1, 0, dsid, 0, 0ULL, 0ULL, 1000LL, 0LL));
+    /* Latched DSID and the 120 s per-DSID cooldown. */
+    assert(!oneios_fp_should_auto_enroll_c(1, 1, 0, dsid, 1, dsid, 0ULL, 1000LL, 0LL));
+    assert(!oneios_fp_should_auto_enroll_c(1, 1, 0, dsid, 1, 0ULL, dsid, 1000LL, 1000LL));
+    assert(!oneios_fp_should_auto_enroll_c(1, 1, 0, dsid, 1, 0ULL, dsid, 120999LL, 1000LL));
+    assert(oneios_fp_should_auto_enroll_c(1, 1, 0, dsid, 1, 0ULL, dsid, 121000LL, 1000LL));
+    assert(oneios_fp_should_auto_enroll_c(1, 1, 0, dsid, 1, 0ULL, dsid, 500LL, 1000LL));
+    assert(oneios_fp_should_auto_enroll_c(1, 1, 0, dsid + 1ULL, 1, 0ULL, dsid, 1000LL, 1000LL));
+    /* Request JSON. */
+    char buf[256];
+    assert(oneios_fp_auto_enroll_json_c(buf, sizeof buf, dsid, "tok", "11", "143441-1,29"));
+    assert(strstr(buf, "\"dsid\":1234567890") != NULL);
+    assert(strstr(buf, "\"x_token\":\"tok\"") != NULL);
+    assert(strstr(buf, "\"pod\":\"11\"") != NULL);
+    assert(strstr(buf, "\"storefront\":\"143441-1,29\"") != NULL);
+    assert(oneios_fp_auto_enroll_json_c(buf, sizeof buf, dsid, "tok", NULL, NULL));
+    assert(strcmp(buf, "{\"dsid\":1234567890,\"x_token\":\"tok\"}") == 0);
+    assert(!oneios_fp_auto_enroll_json_c(buf, 8, dsid, "tok", NULL, NULL));
+    assert(!oneios_fp_auto_enroll_json_c(buf, sizeof buf, 0ULL, "tok", NULL, NULL));
+    assert(!oneios_fp_auto_enroll_json_c(buf, sizeof buf, dsid, NULL, NULL, NULL));
+}
+
 int main(void)
 {
     test_appleid_roles();
     test_fairplay_helpers();
+    test_fp_auto_enroll_gate();
     test_anisette_provider_procs();
     test_signin_compat_procs();
     test_native_store_signin();

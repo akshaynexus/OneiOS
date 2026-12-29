@@ -592,6 +592,94 @@ static inline int oneios_fairplay_cache_key_bundle_c(char *out, size_t cap, cons
     return n > 0 && (size_t)n < cap;
 }
 
+/* --- Zero-VM FairPlay auto-enrollment trigger (appstored side, UniXNU/AppleAuthStore PR #12) ---
+ * oneios-anisetted's /v1/fairplay/auto_enroll does the kbsync + commerce/machine/authorize +
+ * keybag -> 16-byte .cred enrollment itself. appstored asks for it once per DSID when no credential
+ * is armed yet and the store request carries an X-Token; this pure-C gate is the appstored decision. */
+static inline int oneios_fp_should_auto_enroll_c(int is_appstored, int loopback, int armed_marker_exists,
+                                                 unsigned long long dsid, int has_xtoken,
+                                                 unsigned long long latched_done_dsid,
+                                                 unsigned long long last_attempt_dsid, long long now_ms,
+                                                 long long last_attempt_ms)
+{
+    if (!is_appstored || !loopback || armed_marker_exists || dsid == 0ULL || !has_xtoken)
+        return 0;
+    if (latched_done_dsid == dsid)
+        return 0;
+    if (last_attempt_dsid == dsid && last_attempt_ms > 0LL && now_ms >= last_attempt_ms &&
+        (now_ms - last_attempt_ms) < 120000LL)
+        return 0;
+    return 1;
+}
+
+/* Build the /v1/fairplay/auto_enroll request JSON body (dsid, x_token, optional pod / storefront). */
+static inline int oneios_fp_auto_enroll_json_c(char *out, size_t cap, unsigned long long dsid, const char *x_token,
+                                               const char *pod, const char *storefront)
+{
+    if (!out || cap == 0 || dsid == 0ULL || !x_token || x_token[0] == '\0')
+        return 0;
+    int n = snprintf(out, cap, "{\"dsid\":%llu,\"x_token\":\"%s\"", dsid, x_token);
+    if (n <= 0 || (size_t)n >= cap)
+        return 0;
+    if (pod && pod[0] != '\0') {
+        int m = snprintf(out + n, cap - (size_t)n, ",\"pod\":\"%s\"", pod);
+        if (m <= 0 || (size_t)m >= cap - (size_t)n)
+            return 0;
+        n += m;
+    }
+    if (storefront && storefront[0] != '\0') {
+        int m = snprintf(out + n, cap - (size_t)n, ",\"storefront\":\"%s\"", storefront);
+        if (m <= 0 || (size_t)m >= cap - (size_t)n)
+            return 0;
+        n += m;
+    }
+    int c = snprintf(out + n, cap - (size_t)n, "}");
+    if (c <= 0 || (size_t)c >= cap - (size_t)n)
+        return 0;
+    return 1;
+}
+
+/* The armed marker oneios-anisetted/fpdec writes when a FairPlay credential is present. */
+#define ONEIOS_FP_ARMED_MARKER_PATH "/private/var/containers/Bundle/Application/.fpdec_armed"
+#define ONEIOS_FAIRPLAY_ANISETTE_PORT 6969
+
+/* Is the host a Store buy host (buy.itunes.apple.com or pNN-buy.itunes.apple.com)? */
+static inline int oneios_fp_is_buy_host_c(const char *host)
+{
+    if (!host || host[0] == '\0')
+        return 0;
+    if (!strcasecmp(host, "buy.itunes.apple.com"))
+        return 1;
+    const size_t hlen = strlen(host);
+    static const char suffix[] = "-buy.itunes.apple.com";
+    const size_t slen = sizeof(suffix) - 1u;
+    return hlen > slen && !strcasecmp(host + hlen - slen, suffix);
+}
+
+/* Extract the pod number (`p11-buy.itunes.apple.com` -> `11`, `buy.itunes.apple.com` -> `none`). */
+static inline int oneios_fairplay_enroll_pod_c(const char *host, char *out, size_t cap)
+{
+    if (out && cap > 0)
+        out[0] = '\0';
+    if (!host || !out || cap < 5 || !oneios_fp_is_buy_host_c(host))
+        return 0;
+    if (host[0] != 'p' && host[0] != 'P') {
+        if (cap < 5)
+            return 0;
+        memcpy(out, "none", 5);
+        return 1;
+    }
+    const char *p = host + 1;
+    size_t d = 0;
+    while (p[d] >= '0' && p[d] <= '9')
+        d++;
+    if (d == 0 || d >= cap)
+        return 0;
+    memcpy(out, p, d);
+    out[d] = '\0';
+    return 1;
+}
+
 /* Best-effort on-disk sinf cache for an item, to survive an appstored restart between download and
  * install. The in-memory cache is authoritative while appstored runs. */
 static inline int oneios_fairplay_sinf_cache_path_c(char *out, size_t cap, unsigned long long item_id)
