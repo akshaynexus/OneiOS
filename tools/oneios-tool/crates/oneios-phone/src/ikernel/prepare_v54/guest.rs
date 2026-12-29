@@ -4,7 +4,8 @@
 
 use super::super::{
     airplay_clock_default, camera_lens_map, current_cellular_host, pin_bundle_in_icon_state,
-    sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, CAMERA_PREFS, ONEIOS_APP_BUNDLE_ID,
+    sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, AUTH_HELPERS, CAMERA_PREFS,
+    ONEIOS_APP_BUNDLE_ID,
 };
 use super::{check_bundle, optional, regular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA};
 use anyhow::{ensure, Context, Result};
@@ -427,8 +428,8 @@ impl Payload {
         Ok(())
     }
 
-    fn has_passcode_helper(&self) -> bool {
-        self.files.iter().any(|(_, path, _)| path == pack::IKERNEL_PASSCODE)
+    fn absent_auth_helpers(&self) -> impl Iterator<Item = &'static str> + '_ {
+        AUTH_HELPERS.into_iter().filter(|path| !self.files.iter().any(|(_, rel, _)| rel == path))
     }
 
     pub(super) fn current(&self, root: &Path) -> Result<bool> {
@@ -470,8 +471,10 @@ impl Payload {
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
             return Ok(false);
         }
-        if !self.has_passcode_helper() && optional(&root.join(pack::IKERNEL_PASSCODE))?.is_some() {
-            return Ok(false);
+        for path in self.absent_auth_helpers() {
+            if optional(&root.join(path))?.is_some() {
+                return Ok(false);
+            }
         }
         if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
             return Ok(false);
@@ -608,14 +611,7 @@ impl Payload {
 
         oneios_fwprep::data::restore_wallpapers(root)?;
         let mut removals = vec![LEGACY_CELL_DATA];
-        if !self.has_passcode_helper() {
-            removals.push(pack::IKERNEL_PASSCODE);
-        }
-        for path in [pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK] {
-            if !self.files.iter().any(|(_, rel, _)| rel == path) {
-                removals.push(path);
-            }
-        }
+        removals.extend(self.absent_auth_helpers());
         publish(cleanup, root, &updates, &removals)?;
         if self.cellular_host == CellularHost::S26Ultra {
             let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, self.native_cellular)
@@ -1126,6 +1122,9 @@ mod tests {
             assert!(!payload.current(&root).unwrap());
             fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
             assert!(payload.current(&root).unwrap());
+            if AUTH_HELPERS.contains(&name) {
+                assert!(!legacy.current(&root).unwrap(), "a restored {name} must be removed from a stock kit");
+            }
         }
     }
 
@@ -1142,8 +1141,10 @@ mod tests {
     }
 
     #[test]
-    fn restored_root_with_current_stamp_still_needs_the_matching_passcode_helper() {
-        check_restored_helper(pack::IKERNEL_PASSCODE, "SM-S928B");
+    fn restored_root_with_current_stamp_still_needs_the_matching_auth_helpers() {
+        for name in AUTH_HELPERS {
+            check_restored_helper(name, "SM-S928B");
+        }
     }
 
     #[test]

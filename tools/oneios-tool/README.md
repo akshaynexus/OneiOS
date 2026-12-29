@@ -219,10 +219,10 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   Select `passcode,face-id` with `build ikernel guest --guest-parts` to build
   the camera-based Face ID library and daemon. For a complete local package,
   add `--with-ikernel-face-id` alongside `--with-ikernel --with-ikernel-passcode`.
-  Install the signed helper in the stopped guest with `phone ikernel update --passcode FILE`,
-  alongside `--ikernel FILE` when rebuilding iKernel.
-  Update the signed Face ID UI library with `phone ikernel update --face-id FILE`
-  and the daemon with `--face-unlock FILE` while the guest is stopped.
+  With iOS stopped, use `phone ikernel update --passcode FILE` to update both the guest and
+  the staged V54 runtime, including its file hashes and IDs. Add `--ikernel FILE` when rebuilding iKernel.
+  For the first Face ID install include `--passcode FILE --face-id FILE --face-unlock FILE` together.
+  A later update can reuse the remaining helpers when their runtime hashes match.
   While iOS is stopped, `oneios-tool phone passcode reset` clears the software passcode
   from the default iKernel guest root. It refuses an active session.
   The optional OneInstaller app can be installed with `phone ikernel install-guest-app`, which also links `/var/jb/bin/oneinstaller`.

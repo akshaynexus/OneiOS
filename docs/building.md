@@ -676,11 +676,13 @@ kit from source. Older kits may omit the layout helper or the companion. Release
 checks require both. A partial app bundle or an invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
 
-The experimental [native iPhone passcode](native-runtime.md#native-iphone-passcode-state) builds
-with `oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode`.
+Build iKernel and the experimental [native iPhone passcode](native-runtime.md#native-iphone-passcode-state)
+with `oneios-tool build ikernel rust guest --guest-parts passcode --out out/ikernel-passcode`.
 The signed library is at `out/ikernel-passcode/guest/usr/local/lib/liboneios-passcode.dylib`.
 With iOS stopped, install the rebuilt iKernel and signed helper using
-`oneios-tool phone ikernel update --ikernel out/ikernel-passcode/bin/ikernel --passcode out/ikernel-passcode/guest/usr/local/lib/liboneios-passcode.dylib --runtime-file lib/guest/ikernel/24B156/usr/local/lib/liboneios-passcode.dylib=out/ikernel-passcode/guest/usr/local/lib/liboneios-passcode.dylib`.
+`oneios-tool phone ikernel update --ikernel out/ikernel-passcode/bin/ikernel --passcode out/ikernel-passcode/guest/usr/local/lib/liboneios-passcode.dylib`.
+The helper flags update the stopped guest and the staged V54 runtime, including
+`runtime.sha256` and `runtime.ids`, so the next `prepare-v54` keeps the updated files.
 With the iOS session stopped, `oneios-tool phone passcode reset` clears the
 software verifier in the default iKernel guest root. It refuses an active session.
 For a complete local runtime package, use `oneios-tool build all --with-ikernel --with-ikernel-passcode`.
@@ -688,11 +690,13 @@ That option shares the native build cache and keeps its output in a separate dir
 native kit supplied with `IKERNEL_DIR` can carry the library as an optional guest file. The default
 guest selection and the default `build all --with-ikernel` build omit the passcode component.
 Build the experimental camera-based Face ID components with
-`oneios-tool build ikernel guest --guest-parts passcode,face-id`. To include them
+`oneios-tool build ikernel rust guest --guest-parts passcode,face-id`. To include them
 in a complete local runtime package, add `--with-ikernel-face-id` alongside
 `--with-ikernel --with-ikernel-passcode` to `build all`.
-With the guest stopped, update the components using
-`oneios-tool phone ikernel update --passcode out/ikernel-faceid/guest/usr/local/lib/liboneios-passcode.dylib --face-id out/ikernel-faceid/guest/usr/local/lib/liboneios-faceid.dylib --face-unlock out/ikernel-faceid/guest/usr/libexec/oneios-faceunlockd`.
+With the guest stopped, install all three helpers together on first use.
+Run `oneios-tool phone ikernel update --ikernel out/ikernel-faceid/bin/ikernel --passcode out/ikernel-faceid/guest/usr/local/lib/liboneios-passcode.dylib --face-id out/ikernel-faceid/guest/usr/local/lib/liboneios-faceid.dylib --face-unlock out/ikernel-faceid/guest/usr/libexec/oneios-faceunlockd`.
+Later Face ID updates can omit helpers already verified in the staged runtime.
+
 With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
 On Linux, put the complete SDK directory under `out/macos-sdk/` (for example
 `out/macos-sdk/MacOSX26.5.sdk/`) or set `MACOS_SDK` to that directory. Check for
