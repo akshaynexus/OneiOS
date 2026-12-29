@@ -31,7 +31,7 @@
 #endif
 #include "fpdec.h"
 #ifndef ONEIOS_ANISETTED_NO_FP_ENROLL
-#include "redwood/redwood_fp_enroll.h"
+#include "redwood_fp_enroll.h"
 #define ONEIOS_FP_ENROLL 1
 #endif
 

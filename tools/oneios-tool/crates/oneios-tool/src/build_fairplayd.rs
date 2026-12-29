@@ -3,14 +3,16 @@
 //!
 //! It cross-compiles, for the pinned non-PAC `arm64-apple-ios<min>` target (the
 //! same slice type iauth's `idroid-fairplayd` uses):
-//!   1. the vendored iOSStore `fairplay/*.cpp` + `fairplay/current/*.cpp` and
-//!      the needed `core/*.cpp` subset under `userland/fairplay` into a cached
-//!      static library `liboneios_fairplay_engine.a` (`out/fairplayd/deps`),
+//!   1. the iOSStore `fairplay/*.cpp` + `fairplay/current/*.cpp` and the needed
+//!      `core/*.cpp` subset from the `userland/fairplay/iOSStore` submodule into a
+//!      cached static library `liboneios_fairplay_engine.a` (`out/fairplayd/deps`),
 //!   2. `userland/fairplay/oneios_fairplayd.mm`, linked against that library plus
 //!      Foundation, zlib and pthread,
 //! then ad-hoc signs the executable (`com.oneios.fairplayd`).
 //!
-//! No network or Apple files are needed: the engine is vendored in-repo.
+//! The engine is the pinned MIT iOSStore submodule (gitlink `9883225`); no Apple
+//! files are needed. The submodule lives at `userland/fairplay/iOSStore`:
+//! `git submodule update --init userland/fairplay/iOSStore`.
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -23,8 +25,8 @@ use rayon::prelude::*;
 
 use super::{build_jobs, checked, output_text, IosEnv, Result};
 
-/// The vendored FairPlay engine sources (`userland/fairplay/<rel>`), relative
-/// to the vendor root. Kept explicit and checked against the tree by a unit test.
+/// The iOSStore FairPlay engine sources (`userland/fairplay/iOSStore/app/src/main/cpp/<rel>`),
+/// relative to the submodule's cpp root. Kept explicit and checked against the tree by a unit test.
 pub const FAIRPLAY_SOURCES: &[&str] = &[
     "fairplay/current/class.cpp",
     "fairplay/current/current.cpp",
@@ -50,7 +52,7 @@ pub const FAIRPLAY_SOURCES: &[&str] = &[
     "fairplay/fairplay_supf.cpp",
 ];
 
-/// The core helpers the FairPlay engine links against (`userland/fairplay/core`).
+/// The core helpers the FairPlay engine links against (`userland/fairplay/iOSStore/app/src/main/cpp/core`).
 pub const CORE_SOURCES: &[&str] = &[
     "core/bytes.cpp",
     "core/compress.cpp",
@@ -70,6 +72,9 @@ pub const CORE_SOURCES: &[&str] = &[
     "core/timeutil.cpp",
     "core/zip.cpp",
 ];
+
+/// Path of the pinned iOSStore engine root inside the `userland/fairplay/iOSStore` submodule.
+pub const IOSSTORE_CPP_DIR: &str = "userland/fairplay/iOSStore/app/src/main/cpp";
 
 const ENGINE_LIB_NAME: &str = "liboneios_fairplay_engine.a";
 const SIGN_IDENTIFIER: &str = "com.oneios.fairplayd";
@@ -119,13 +124,20 @@ fn cache_stamp(ios: &IosEnv, target: &str, fp_dir: &Path) -> Result<String> {
 
 pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
     let fp_dir = root.join("userland/fairplay");
+    let engine_dir = root.join(IOSSTORE_CPP_DIR);
     let mm = fp_dir.join("oneios_fairplayd.mm");
     if !mm.is_file() {
         return Err(format!("fairplayd: missing {}", mm.display()).into());
     }
+    if !engine_dir.join("fairplay/fairplay_api.h").is_file() {
+        return Err(
+            "fairplayd: iOSStore submodule is not checked out: git submodule update --init userland/fairplay/iOSStore"
+                .into(),
+        );
+    }
     for rel in engine_sources() {
-        if !fp_dir.join(rel).is_file() {
-            return Err(format!("fairplayd: missing vendored source {rel}").into());
+        if !engine_dir.join(rel).is_file() {
+            return Err(format!("fairplayd: missing iOSStore source {rel}").into());
         }
     }
 
@@ -141,10 +153,10 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
 
     let lib = cache.join(ENGINE_LIB_NAME);
     let stamp_path = cache.join("stamp.txt");
-    let want_stamp = cache_stamp(&ios, &target, &fp_dir)?;
+    let want_stamp = cache_stamp(&ios, &target, &engine_dir)?;
     let ready = lib.is_file() && fs::read_to_string(&stamp_path).map(|s| s == want_stamp).unwrap_or(false);
     if !ready {
-        build_engine_lib(root, &ios, &fp_dir, &target, &cache, &lib, jobs)?;
+        build_engine_lib(root, &ios, &engine_dir, &target, &cache, &lib, jobs)?;
         fs::write(&stamp_path, want_stamp)?;
     }
 
@@ -162,7 +174,7 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
             "-Wno-deprecated-declarations",
         ])
         .arg("-I")
-        .arg(&fp_dir)
+        .arg(&engine_dir)
         .arg(&mm)
         .arg(&lib)
         .args(["-framework", "Foundation", "-lz", "-lpthread"])
@@ -324,8 +336,12 @@ mod tests {
 
     #[test]
     fn engine_source_list_matches_vendored_tree() {
-        let fp_dir = repo_root().join("userland/fairplay");
-        assert!(fp_dir.is_dir(), "missing {}", fp_dir.display());
+        let fp_dir = repo_root().join(IOSSTORE_CPP_DIR);
+        assert!(
+            fp_dir.is_dir(),
+            "missing {} (git submodule update --init userland/fairplay/iOSStore)",
+            fp_dir.display()
+        );
         let mut on_disk = BTreeSet::new();
         for dir in ["fairplay", "core"] {
             let base = fp_dir.join(dir);
@@ -342,8 +358,13 @@ mod tests {
             }
         }
         let listed: BTreeSet<String> = engine_sources().into_iter().map(str::to_owned).collect();
-        // Every listed source exists, and every vendored .cpp is compiled.
-        assert_eq!(listed, on_disk, "build_fairplayd source list drifted from userland/fairplay");
+        // Every listed source exists in the pinned iOSStore submodule, and every FairPlay engine .cpp
+        // (fairplay/ and fairplay/current/) is compiled; the core subset is a subset of iOSStore's core.
+        let missing: Vec<&String> = listed.difference(&on_disk).collect();
+        assert!(missing.is_empty(), "build_fairplayd sources missing from iOSStore: {missing:?}");
+        let fairplay: BTreeSet<String> = on_disk.iter().filter(|p| p.starts_with("fairplay/")).cloned().collect();
+        let listed_fp: BTreeSet<String> = listed.iter().filter(|p| p.starts_with("fairplay/")).cloned().collect();
+        assert_eq!(listed_fp, fairplay, "every iOSStore fairplay/ engine source must be compiled");
     }
 
     #[test]

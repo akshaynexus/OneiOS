@@ -3,18 +3,19 @@
 `oneios-fairplayd` is OneiOS's loopback (127.0.0.1:6968) offline FairPlay IPA
 decryption daemon for the App Store install path. It derives the work key from
 a user-imported `.fpauth` (Apple Silicon Mac export, `IPATFPA1`) or a 16-byte
-iPhone credential and decrypts with the vendored iOSStore `fairplay` engine.
+iPhone credential and decrypts with the pinned iOSStore `fairplay` engine.
 No Apple binary is bundled and the input IPA is never modified.
 
 | File | License | Origin |
 | --- | --- | --- |
 | `oneios_fairplayd.mm` | GPL-3.0-or-later | ported from `tiann/iauth@dc9228b` `src/idroid_fairplayd.mm`, adapted for OneiOS |
-| `fairplay/`, `core/` | MIT | vendored from `WindySha/iOSStore@9883225cbacb7af257477d009eaa2ef1dda2abba` |
-| `LICENSE` | MIT | iOSStore `LICENSE` (verbatim) |
-| `tests/` | MIT | host tests + public FairPlay vector JSONs (MIT) |
+| `iOSStore/` | MIT (submodule) | `WindySha/iOSStore` pinned at `9883225cbacb7af257477d009eaa2ef1dda2abba`: `app/src/main/cpp/{fairplay,core}` and its public test vectors |
+| `tests/` | MIT | host tests (`test_fairplay.cpp`); the vector JSONs come from `iOSStore/app/src/main/cpp/tests/data/fairplay/` |
 
-Each vendored source keeps `// SPDX-License-Identifier: MIT` and a
-`// Vendored from WindySha/iOSStore@9883225 (MIT); adapted for OneiOS.` line.
+`iOSStore/` is the git submodule `userland/fairplay/iOSStore`
+(`git submodule update --init userland/fairplay/iOSStore`), not a copy in this
+tree. The build compiles `app/src/main/cpp/fairplay/*.cpp`,
+`fairplay/current/*.cpp` and the `core/` subset it needs directly from it.
 
 ## State and log
 
@@ -67,10 +68,12 @@ with output under `<state-dir>/fairplay` like iOSStore's saved layout.
 ## Build
 
 `oneios-tool build guest fairplayd [--out PATH] [--no-sign]` (Rust; no Python)
-cross-compiles the vendored engine into a cached static library under
-`out/fairplayd/deps`, links `oneios_fairplayd.mm` for arm64-apple-ios<
-`ios.min`> (non-PAC, like iauth), and ad-hoc signs the executable as
-`com.oneios.fairplayd`.
+cross-compiles the engine from the `userland/fairplay/iOSStore` submodule into
+a cached static library under `out/fairplayd/deps`, links `oneios_fairplayd.mm`
+for arm64-apple-ios<`ios.min`> (non-PAC, like iauth), and ad-hoc signs the
+executable as `com.oneios.fairplayd`.
 
-Host check: `sh userland/fairplay/tests/host-test.sh` (offline; builds the
-engine, runs `test_fairplay` and syntax-checks the daemon on macOS Foundation).
+Host check: `git submodule update --init userland/fairplay/iOSStore` (once),
+then `sh userland/fairplay/tests/host-test.sh` (offline; builds the engine from
+the submodule, runs `test_fairplay` and syntax-checks the daemon on macOS
+Foundation).

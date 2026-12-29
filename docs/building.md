@@ -656,6 +656,19 @@ git submodule update --init --checkout -- external/ikernel-oneios
 oneios-tool build ikernel all
 ```
 
+The FairPlay engine and zero-VM enrollment sources are submodules too:
+
+```sh
+git submodule update --init userland/fairplay/iOSStore userland/anisette/AppleAuthStore
+```
+
+`userland/fairplay/iOSStore` is WindySha/iOSStore (`9883225`, MIT), compiled by `build guest fairplayd`
+and the fairplay host test; `userland/anisette/AppleAuthStore` is UniXNU/AppleAuthStore PR #12
+(`39ff0b8`, `Allenwdk/AppleAuthStore`), which supplies `redwood_fp_enroll.*` and `apple-auth-store-v1-md.patch`
+for `build guest anisette`. A clone with `--recurse-submodules` gets them too; before `build guest all`,
+`build guest anisette`, `build guest fairplayd`, `oneios-tool release` or
+`userland/anisette/tests/host-test.sh`, make sure both are checked out.
+
 Use `--src DIR` to select an edited iDroid tree. The builder checks every GPU series
 before changing a cached checkout. See the [GPU patch inventory](port-handoff/gpu-patches.md)
 and [guest compatibility](port-handoff/idroid-guest-c5efe1f5.md).

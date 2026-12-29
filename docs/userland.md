@@ -804,7 +804,7 @@ libxpc at runtime).
 
 **Offline FairPlay install (2026-12-29, host-tested only).** `oneios-fairplayd` (`userland/fairplay/`,
 loopback `127.0.0.1:6968`, state `/private/var/oneios/fairplay`, log `/private/var/tmp/oneios-fairplayd.log`;
-port of `tiann/iauth`'s `idroid_fairplayd`, GPL-3.0-or-later, on the vendored MIT iOSStore FairPlay engine)
+port of `tiann/iauth`'s `idroid_fairplayd`, GPL-3.0-or-later, on the MIT iOSStore FairPlay engine submodule)
 imports an `IPATFPA1` `.fpauth` or a 16-byte credential, injects SINF, decrypts a downloaded IPA with the
 `fairplay` engine, serves it as a Range asset and registers each decrypted Mach-O's SHA-256 for 15 minutes
 (`docs/sapd.md`, "Offline FairPlay decryption"). `OneiOSFairPlayCompat.mm` (GPL-3.0-or-later, separate from the

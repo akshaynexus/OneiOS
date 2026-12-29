@@ -42,10 +42,10 @@ sapd-ios                 OneiOS's tools/sapd (MIT / GPL-3.0-or-later), a Rust po
                          statically (GPL-2.0 for Unicorn's own code), so this binary is distributed under
                          GPL; that is why the kit is not part of the MIT runtime package.
 oneios-anisetted         OneiOS's userland/anisette (MIT, with fpdec MPL-2.0), vendored and adapted from
-                         UniXNU/AppleAuthStore@ceacc01; links apple-auth v0.1.6 (MIT), redwood_fp_enroll (GPL-3.0-or-later) and MbedTLS 3.6.2
+                         UniXNU/AppleAuthStore@ceacc01; links apple-auth v0.1.6 (MIT), redwood_fp_enroll (GPL-3.0-or-later, from the AppleAuthStore submodule) and MbedTLS 3.6.2
                          (Apache-2.0 OR GPL-2.0-or-later).
 oneios-fairplayd         OneiOS's userland/fairplay offline FairPlay IPA decryption daemon (GPL-3.0-or-later,
-                         ported from tiann/iauth@dc9228b).
+                         ported from tiann/iauth@dc9228b, on the WindySha/iOSStore submodule userland/fairplay/iOSStore).
 lib/libhakios-mescal.dylib, lib/libhakios-store.dylib
                          built from oosexgang/hakios-xnu-kernel components/apple-id/src (MIT for hakios's own
                          work; APSL-2.0 where it extends XNU) with OneiOS's compile-time fixes.

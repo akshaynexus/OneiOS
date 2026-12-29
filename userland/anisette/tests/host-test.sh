@@ -14,7 +14,7 @@
 #      assertions also run; otherwise they compile out and the fpdec.c-only
 #      coverage still runs.
 #
-#   3. the zero-VM FairPlay enrollment (userland/anisette/redwood/redwood_fp_enroll.cpp:
+#   3. the zero-VM FairPlay enrollment (userland/anisette/AppleAuthStore/anisetted/redwood_fp_enroll.cpp:
 #      kbsync golden vectors, keybag unwrap, SIDB extraction) when MbedTLS headers/library
 #      are available (MBEDTLS_DIR or /tmp/mbedtls-3.6.2; skipped otherwise).
 #   4. the vendored oneios-fairplayd engine/daemon (userland/fairplay/tests/host-test.sh)
@@ -67,8 +67,13 @@ if [ -n "$MB" ] && [ -f "$MB/library/aes.c" ]; then
     [ -f "$MB/library/$src.c" ] && "$CC" -O2 -I"$MB/include" -I"$MB/library" -c "$MB/library/$src.c" -o "$WORK/mb_$src.o"
   done
   if command -v clang++ >/dev/null 2>&1; then CXX=clang++; else CXX=g++; fi
-  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -I "$ANI/redwood" -I "$HERE" -I "$MB/include" \
-    "$ANI/redwood/redwood_fp_enroll.cpp" "$HERE/test_fp_enroll.cpp" "$WORK"/mb_*.o -o "$WORK/t_fp_enroll"
+  REDWOOD="$ANI/AppleAuthStore/anisetted"
+  if [ ! -f "$REDWOOD/redwood_fp_enroll.cpp" ]; then
+    echo "missing AppleAuthStore submodule: git submodule update --init userland/anisette/AppleAuthStore" >&2
+    exit 1
+  fi
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -I "$REDWOOD" -I "$HERE" -I "$MB/include" \
+    "$REDWOOD/redwood_fp_enroll.cpp" "$HERE/test_fp_enroll.cpp" "$WORK"/mb_*.o -o "$WORK/t_fp_enroll"
   "$WORK/t_fp_enroll"
 else
   echo "skipped: zero-VM FairPlay enrollment test (set MBEDTLS_DIR to MbedTLS 3.6.2 source)"

@@ -24,11 +24,17 @@ the connect budget. The S25 sign-in result remains unverified.
 | `anisetted_http.h` | MIT | `anisetted/anisetted_http.h`, adapted |
 | `auth_native.h` | MIT | Native account request matching from the same header |
 | `fpdec.c`, `fpdec.h` | MPL-2.0 | `anisetted/fpdec.c` / `.h` (offline FairPlay decryptor) |
-| `redwood/redwood_fp_enroll.{h,cpp}`, `redwood/redwood_fp_enroll_assets.h` | GPL-3.0-or-later | AppleAuthStore PR #12 (`39ff0b8`, `anisetted/redwood_fp_enroll.*`), from GIT-LINCC/nx789j-hakios-ios26; protocol tables from hyperion-cs/appleseum (Apache-2.0) — zero-VM FairPlay machine authorization (`kbsync` + `commerce/machine/authorize` + keybag -> 16-byte `.cred` credentials) |
-| `apple-auth-store-v1-md.patch` | (applies to apple-auth v0.1.6, MIT) | kept verbatim (AppleAuthStore PR #12: per-DSID Store provisioning + platform selection); applied to the pinned apple-auth checkout at build time |
+| `AppleAuthStore/` | MPL-2.0 repo, `redwood_fp_enroll*` GPL-3.0-or-later (submodule) | `UniXNU/AppleAuthStore` PR [#12](https://github.com/UniXNU/AppleAuthStore/pull/12) at `39ff0b8` (`Allenwdk/AppleAuthStore`, ref `pr/zero-vm-icloud-appstore-apns`): `anisetted/redwood_fp_enroll.{h,cpp}`, `anisetted/redwood_fp_enroll_assets.h` (from GIT-LINCC/nx789j-hakios-ios26; protocol tables from hyperion-cs/appleseum, Apache-2.0) and `anisetted/apple-auth-store-v1-md.patch` — zero-VM FairPlay machine authorization (`kbsync` + `commerce/machine/authorize` + keybag -> 16-byte `.cred` credentials) and per-DSID Store provisioning |
 | `com.oneios.anisetted.plist` | MIT | `anisetted/org.unixnu.anisetted.plist`, adapted |
 | `entitlements.plist` | MIT | `anisetted/entitlements.plist` |
 | `tests/test_anisetted_http.c`, `tests/test_fpdec_crypto.c`, `tests/test_fp_enroll.cpp`, `tests/kb_vecs.h` | MIT / GPL-3.0-or-later (test) | `tests/`, adapted; `test_fp_enroll.cpp` from AppleAuthStore PR #12's `test_fp_enroll_host.py` |
+
+`AppleAuthStore/` is the git submodule `userland/anisette/AppleAuthStore`
+(`git submodule update --init userland/anisette/AppleAuthStore`).
+`oneios_anisetted.mm` includes `redwood_fp_enroll.h` from
+`AppleAuthStore/anisetted/`, and `oneios-tool build guest anisette` compiles
+`AppleAuthStore/anisetted/redwood_fp_enroll.cpp` and applies
+`AppleAuthStore/anisetted/apple-auth-store-v1-md.patch` to apple-auth v0.1.6.
 
 Each vendored C/C++ source keeps its SPDX header and carries a
 `// Vendored from UniXNU/AppleAuthStore@ceacc01 (MPL-2.0); adapted for OneiOS.`
@@ -92,7 +98,7 @@ pinned arm64e iOS target:
    `out/` cache, `docs/references.md`), with `apple-auth-store-v1-md.patch` applied, →
    `libapple_auth_adi.a`;
 3. `fpdec.c` (`-DUNIXNU_FPDEC_LIBRARY_ONLY`) and
-   `redwood/redwood_fp_enroll.cpp` (MbedTLS 3.6.2 AES/MD5/SHA-1 only);
+   `AppleAuthStore/anisetted/redwood_fp_enroll.cpp` (MbedTLS 3.6.2 AES/MD5/SHA-1 only);
 4. `oneios_anisetted.mm`, linked against the two static libs + Foundation +
    Security,
 

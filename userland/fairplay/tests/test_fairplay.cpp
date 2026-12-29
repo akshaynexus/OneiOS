@@ -40,7 +40,7 @@ using Record = ipa::fairplay::PageRecord;
 constexpr size_t kPage = ipa::fairplay::kPageBytes;
 
 Json load_vectors_file(const std::string& path) {
-    for (const std::string& prefix : {std::string(""), std::string("userland/fairplay/")}) {
+    for (const std::string& prefix : {std::string(""), std::string("userland/fairplay/iOSStore/app/src/main/cpp/")}) {
         std::string p = prefix + path;
         struct stat st {};
         if (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return Json::parse(fs::read_text(p));

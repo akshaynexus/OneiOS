@@ -5,8 +5,8 @@
 //! A Rust port of AppleAuthStore's `scripts/build-anisetted.py` (no Python per
 //! CLAUDE.md). It cross-compiles, for the pinned arm64e iOS target:
 //!   1. MbedTLS 3.6.2 `libmbedcrypto.a` (cmake),
-//!   2. `apple-auth` v0.1.6 ADI/Store core (pinned commit, with the vendored
-//!      `apple-auth-store-v1-md.patch` applied as a separate patch) into
+//!   2. `apple-auth` v0.1.6 ADI/Store core (pinned commit, with
+//!      `apple-auth-store-v1-md.patch` from the AppleAuthStore submodule applied as a separate patch) into
 //!      `libapple_auth_adi.a` (MIT),
 //!   3. the vendored `userland/anisette/fpdec.c` (`-DUNIXNU_FPDEC_LIBRARY_ONLY`),
 //!   4. the vendored `userland/anisette/oneios_anisetted.mm`, linked against the
@@ -29,6 +29,9 @@ use rayon::prelude::*;
 
 use super::{build_jobs, checked, output_text, IosEnv, Result};
 
+/// The AppleAuthStore submodule (gitlink `39ff0b8`, PR #12): its `anisetted/` supplies
+/// `redwood_fp_enroll.*` and `apple-auth-store-v1-md.patch` at the same pin as the files.
+pub const APPLEAUTHSTORE_DIR: &str = "userland/anisette/AppleAuthStore";
 const APPLE_AUTH_REPO: &str = "https://github.com/apple-auth/apple-auth.git";
 const APPLE_AUTH_TAG: &str = "v0.1.6";
 const APPLE_AUTH_COMMIT: &str = "e8d4002c6eb51944d5aa05b0f45d035205939e0b";
@@ -139,9 +142,14 @@ impl Tooling {
 
 pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
     let ani_dir = root.join("userland/anisette");
-    let patch = ani_dir.join("apple-auth-store-v1-md.patch");
+    let aas_dir = root.join(APPLEAUTHSTORE_DIR);
+    let patch = aas_dir.join("anisetted/apple-auth-store-v1-md.patch");
     if !patch.is_file() {
-        return Err(format!("anisette: missing {}", patch.display()).into());
+        return Err(format!(
+            "anisette: missing {} (git submodule update --init {APPLEAUTHSTORE_DIR})",
+            patch.display()
+        )
+        .into());
     }
 
     if let Some(checkout) = &opts.self_test_patch {
@@ -161,7 +169,7 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
 
     let mm = ani_dir.join("oneios_anisetted.mm");
     let fpdec = ani_dir.join("fpdec.c");
-    let enroll_dir = ani_dir.join("redwood");
+    let enroll_dir = aas_dir.join("anisetted");
     let enroll_src = enroll_dir.join("redwood_fp_enroll.cpp");
     for p in [&mm, &fpdec, &enroll_src] {
         if !p.is_file() {
@@ -221,6 +229,8 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
         .args(["-Wno-deprecated-declarations", "-DAPPLE_AUTH_STATIC_DEFINE"])
         .arg("-I")
         .arg(&ani_dir)
+        .arg("-I")
+        .arg(&enroll_dir)
         .arg("-I")
         .arg(&deps.aa_inc)
         .arg("-I")
