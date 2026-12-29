@@ -676,7 +676,11 @@ cpufreq_limit_pick() { # <want kHz>: highest frequency in Samsung's cpufreq_tabl
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
-    rm -f "$CTL/base/ikernel-boot-pace"
+    rm -f "$CTL/base/ikernel-boot-pace" "$CTL/base/clocks-release"
+    # What One UI's ceilings read here can be a passing limit (heat, Power saving): scaling_max_freq reads the
+    # effective one. Where the session runs to the hardware's top the return releases them to it as well
+    # (oneios_return.sh, clocks_value); clocks-top=oneui keeps One UI's.
+    [ "$CLOCKS_TOP" != hardware ] || [ "${S26_SOC_POLICY:-0}" = 1 ] || echo 1 > "$CTL/base/clocks-release"
     if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
         echo 1 > "$CTL/base/s26-soc-policy"
     elif [ "${ENGINE:-xnu}" = ikernel ] && [ "${ONEIOS_BOOT_CPU_CAP:-1}" != 0 ]; then

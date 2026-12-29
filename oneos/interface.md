@@ -204,8 +204,9 @@ gone), and feeds Samsung's software watchdog. It saves One UI's clock caps (each
 `scaling_min_freq`/`scaling_max_freq`, `/sys/kernel/gpu/gpu_max_clock`, KGSL's `max_gpuclk`) and, once system_server
 is gone, writes the hardware's range (with `clocks-top=oneui` from `xnuhost --host-info`, the S25 Ultra's row since
 2026-12-08: the CPU ceilings `scaling_max_freq` and `cpufreq_max_limit` stay at One UI's values, never under 60 % of
-the top; the floors and the GPU are lifted as before); the return writes One UI's values back before zygote
-(`docs/hardware.md` 7d).
+the top; the floors and the GPU are lifted as before); the return releases the floors, and with
+`clocks-top=hardware` the ceilings too, before zygote (`oneui`: One UI's saved ceilings are written back;
+`docs/hardware.md` 7d).
 **Asked of the fork, not done yet (fix-ram-hugepages, 2026-11-15):** the same for
 `/sys/kernel/mm/transparent_hugepage/shmem_enabled`: save it, write `advise` (Linux's default is `never`; GKI 6.1 has
 `CONFIG_TRANSPARENT_HUGEPAGE=y` and `..._MADVISE=y`), and write the saved value back at the return before zygote.

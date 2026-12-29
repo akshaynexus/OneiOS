@@ -167,6 +167,21 @@ failsafe() {
 # Android takeover whose CPU cap was in force (level 1 or more): a policy's
 # scaling_max_freq left at the cap would slow One UI until a restart, so that is
 # the restart.
+#
+# Not every saved value is One UI's setting: scaling_max_freq and scaling_min_freq read the effective limits, so
+# the baseline can hold a throttle or a boost of the moment, and written back that stays until a reboot (an
+# SM-S918B kept 1593600 of 3360000 on policy7). So a floor always goes back to the session's released value (the
+# third column: cpuinfo_min_freq, -1), and a ceiling does where the switch marked it (base/clocks-release,
+# clocks-top=hardware): One UI's own services limit again from there. Otherwise the saved value.
+clocks_value() { # <node> <saved> <session's>: CV, CV_FROM
+    CV=$2 CV_FROM="One UI's"
+    case "${3#-}" in ''|*[!0-9]*) return 0 ;; esac
+    case "$1" in
+        */scaling_min_freq|*/cpufreq_min_limit) ;;
+        *) [ -e "$CTL/base/clocks-release" ] || return 0 ;;
+    esac
+    CV=$3 CV_FROM="released; One UI's read $2"
+}
 clocks_restore() {
     rm -f "$CTL/clocks.unwritten" "$CTL/clocks.pending"
     if [ -e "$CTL/clocks.set" ]; then
@@ -178,10 +193,11 @@ clocks_restore() {
                 case "$node" in *..*) continue ;; esac
                 case "${old#-}" in ''|*[!0-9]*) continue ;; esac
                 was=$(cat "$T$node" 2>/dev/null)
-                if echo "$old" 2>/dev/null > "$T$node"; then
-                    say "clocks: $node $was -> $old (One UI's)"
+                clocks_value "$node" "$old" "$new"
+                if echo "$CV" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $CV ($CV_FROM)"
                 else
-                    say "clocks: $node could not be written back to $old (logged only)"
+                    say "clocks: $node could not be written back to $CV (logged only)"
                 fi
             done 2>/dev/null < "$CTL/base/clocks"
             awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$CTL/base/clocks" 2>/dev/null | while read -r node old new; do
@@ -189,21 +205,22 @@ clocks_restore() {
                 case "$node" in *..*) continue ;; esac
                 case "${old#-}" in ''|*[!0-9]*) continue ;; esac
                 was=$(cat "$T$node" 2>/dev/null)
-                if echo "$old" 2>/dev/null > "$T$node"; then
-                    say "clocks: $node $was -> $old (One UI's)"
+                clocks_value "$node" "$old" "$new"
+                if echo "$CV" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $CV ($CV_FROM)"
                 else
                     case "$node" in
-                        */scaling_max_freq) echo "$node $old" >> "$CTL/clocks.pending" ;;
-                        *) say "clocks: $node could not be written back to $old (logged only)" ;;
+                        */scaling_max_freq) echo "$node $old $CV" >> "$CTL/clocks.pending" ;;
+                        *) say "clocks: $node could not be written back to $CV (logged only)" ;;
                     esac
                 fi
             done
         fi
         if [ -s "$CTL/clocks.pending" ]; then
-            while read -r node old; do
+            while read -r node old value; do
                 was=$(cat "$T$node" 2>/dev/null)
-                if echo "$old" 2>/dev/null > "$T$node"; then
-                    say "clocks: $node $was -> $old (One UI's; retry)"
+                if echo "$value" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $value (retry)"
                     continue
                 fi
                 now_val=$(cat "$T$node" 2>/dev/null)
