@@ -170,11 +170,11 @@ The Safari photo-picker investigation on a Galaxy S25 Ultra found a registered
 PNG whose file-provider handoff failed with Cocoa error 256 and item-provider
 error -1000. Cross-process cache coverage is tested on the host.
 
-Bank voucher copies and persona modifications retain the original holder PID.
-Persona tokens report the holder's process identity and unique ID, while the
-bank persona ID can differ after modification. This follows XNU's bank holder
-and persona token handling. The host regression test covers copying a voucher
-before modifying its persona. On Mach message receive, iKernel also applies
+Bank vouchers snapshot the original holder's identity when created. Forwarding
+updates the immediate sender in the transmitted copy and leaves the retained
+voucher unchanged. Persona tokens and PID queries can report both identities
+after either process exits. Modifying the bank persona leaves both identities
+intact. On Mach message receive, iKernel also applies
 XNU's bank persona adoption rule. A task in a default persona retains its own
 persona when it cannot adopt the sender's. System and system-proxy personas
 can adopt a compatible persona. The receive path retains the original holder.

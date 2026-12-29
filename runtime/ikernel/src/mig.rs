@@ -59,6 +59,7 @@ pub struct Request {
     // Filled by parse(): inline data after the descriptors and the NDR record, and the
     // port names carried by port descriptors (in order).
     pub kobj_data: u64, // the destination kernel object's data (task index, ...)
+    pub(crate) bank: Option<ipc::BankVoucher>, // copied under the IPC lock for voucher queries
     pub data: *const u8,
     pub data_size: u32,
     pub nports: u32,
@@ -77,6 +78,7 @@ impl Default for Request {
             id: 0,
             body: core::ptr::null(),
             kobj_data: 0,
+            bank: None,
             data: core::ptr::null(),
             data_size: 0,
             nports: 0,
@@ -784,45 +786,39 @@ pub fn serve(
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
                 return 0;
             }
-            let pid = (rq.kobj_data >> 32) as i32;
-            let persona = rq.kobj_data as u32;
+            let Some(bank) = rq.bank else {
+                *n = r.simple(17, &[]); // KERN_INVALID_OBJECT
+                return 0;
+            };
             let mut payload = [0u8; 100];
             let size = match command {
                 2 => {
-                    let mut info = proc::Info::default();
-                    let mut cred = proc::Cred::default();
-                    if !proc::info_of_pid(pid, &mut info) || !proc::cred_of_pid(pid, &mut cred) {
-                        *n = r.simple(17, &[]); // KERN_INVALID_OBJECT: creator has exited
-                        return 0;
+                    // proc_persona_info describes the two tasks as they were
+                    // when the voucher was created and sent. Either may have
+                    // exited, and the adopted persona can differ from both.
+                    for (token, task) in payload[4..].chunks_exact_mut(48).zip([bank.originator, bank.proximate]) {
+                        token[0..8].copy_from_slice(&(task.pid as u64).to_ne_bytes());
+                        token[8..12].copy_from_slice(&task.pid.to_ne_bytes());
+                        token[12..16].copy_from_slice(&1u32.to_ne_bytes());
+                        token[16..20].copy_from_slice(&1u32.to_ne_bytes());
+                        token[20..24].copy_from_slice(&task.persona.to_ne_bytes());
+                        token[24..28].copy_from_slice(&task.euid.to_ne_bytes());
+                        token[28..32].copy_from_slice(&task.egid.to_ne_bytes());
+                        token[32..48].copy_from_slice(&task.uuid);
                     }
-                    // struct proc_persona_info, twice: originator and proximate.
-                    let mut token = [0u8; 48];
-                    // XNU's token describes the bank tasks, even when the bank
-                    // account has a different adopted persona. Its unique ID
-                    // must match PROC_PIDUNIQIDENTIFIERINFO.
-                    token[0..8].copy_from_slice(&(pid as u64).to_ne_bytes());
-                    token[8..12].copy_from_slice(&pid.to_ne_bytes());
-                    token[12..16].copy_from_slice(&1u32.to_ne_bytes());
-                    token[16..20].copy_from_slice(&1u32.to_ne_bytes());
-                    token[20..24].copy_from_slice(&proc::persona_of_pid(pid).to_ne_bytes());
-                    token[24..28].copy_from_slice(&cred.euid.to_ne_bytes());
-                    token[28..32].copy_from_slice(&cred.egid.to_ne_bytes());
-                    token[32..48].copy_from_slice(&info.uuid);
-                    payload[4..52].copy_from_slice(&token);
-                    payload[52..100].copy_from_slice(&token);
                     96u32
                 }
                 1 => {
-                    payload[4..8].copy_from_slice(&pid.to_ne_bytes());
+                    payload[4..8].copy_from_slice(&bank.originator.pid.to_ne_bytes());
                     4
                 }
                 5 => {
-                    payload[4..8].copy_from_slice(&pid.to_ne_bytes());
-                    payload[8..12].copy_from_slice(&pid.to_ne_bytes());
+                    payload[4..8].copy_from_slice(&bank.originator.pid.to_ne_bytes());
+                    payload[8..12].copy_from_slice(&bank.proximate.pid.to_ne_bytes());
                     8
                 }
                 _ => {
-                    let val = if command == 3 { persona } else { 1 };
+                    let val = if command == 3 { bank.persona } else { 1 };
                     payload[4..8].copy_from_slice(&val.to_ne_bytes());
                     4
                 }

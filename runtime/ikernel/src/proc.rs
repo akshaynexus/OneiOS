@@ -3887,6 +3887,27 @@ pub fn container_of_pid(pid: i32, out: &mut [u8]) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BankIdentity {
+    pub pid: i32,
+    pub persona: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub uuid: [u8; 16],
+}
+
+/// Snapshot the current bank task without a PID scan or a nested IPC lock.
+pub(crate) fn bank_identity() -> BankIdentity {
+    // SAFETY: the current process is live, and the table lock protects its credentials and executable identity.
+    let mut task = unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        let p = &*self_ptr();
+        BankIdentity { pid: p.pid, persona: p.persona, euid: p.cred.euid, egid: p.cred.egid, uuid: p.uuid }
+    };
+    task.persona = effective_persona(task.persona, task.euid);
+    task
+}
+
 pub fn persona_of_pid(pid: i32) -> u32 {
     let t = table_ptr();
     // SAFETY: lock guards procs.
@@ -3898,6 +3919,10 @@ pub fn persona_of_pid(pid: i32) -> u32 {
         }
         ((*p).persona, (*p).cred.euid)
     };
+    effective_persona(persona, uid)
+}
+
+fn effective_persona(persona: u32, uid: u32) -> u32 {
     // Mobile applications need a bank persona when XPC sends their identity to
     // containermanagerd. launchd can spawn them with uid 501 without explicit
     // persona attributes; an absent bank persona makes group lookups fail.
