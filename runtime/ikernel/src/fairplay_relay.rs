@@ -98,14 +98,18 @@ pub(super) fn init_shm() {
     unsafe { *RELAY.get() = shm::make::<Relay>(1) };
 }
 
-static FALLBACK_RELAY: Relay = Relay::new();
+/// A process-local relay for host tests that never called init_shm.
+#[repr(transparent)]
+struct SyncRelay(Relay);
+unsafe impl Sync for SyncRelay {}
+static FALLBACK_RELAY: SyncRelay = SyncRelay(Relay::new());
 
 fn relay() -> &'static Relay {
     // SAFETY: allocated once in init_shm before any guest forks (the arena address is shared by every process);
     // a host test that never called init_shm uses a process-local fallback.
-    let p = RELAY.load(Ordering::Acquire);
+    let p = unsafe { *RELAY.get() };
     if p.is_null() {
-        &FALLBACK_RELAY
+        &FALLBACK_RELAY.0
     } else {
         unsafe { &*p }
     }
