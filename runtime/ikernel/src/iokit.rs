@@ -7306,7 +7306,7 @@ fn aks_selector(
         10 => {
             // aks_wrap_key: scalars {handle, class}, key in, wrapped out, class as scalar out.
             let cls = scalars.get(1).copied().unwrap_or(0) as u32;
-            let key = if scalars.len() == 2 && inband.is_empty() { &[][..] } else { inband };
+            let key = inband;
             if key.is_empty() || key.len() > 512 {
                 return Err(kIOReturnBadArgument);
             }
@@ -9337,12 +9337,29 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         return true;
                     }
                     Ok((reply, oscal_out, ool_len)) => {
+                        let mut reply = reply;
+                        if ool_addr != 0 && ool_out != 0 {
+                            if reply.len() as u64 > ool_out {
+                                out.ret = kIOReturnNoSpace;
+                                return true;
+                            }
+                            if !guest_output(ool_addr, &reply) {
+                                out.ret = kIOReturnBadArgument;
+                                return true;
+                            }
+                            ool_written = reply.len() as u64;
+                            inband_out = 0;
+                            reply = Vec::new();
+                        } else if reply.len() > inband_out as usize {
+                            out.ret = kIOReturnNoSpace;
+                            return true;
+                        }
                         obytes = reply;
                         inband_out = obytes.len() as u32;
                         for (i, v) in oscal_out.iter().enumerate().take(oscal.len()) {
                             oscal[i] = *v;
                         }
-                        ool_written = ool_len;
+                        let _ = ool_len;
                     }
                 }
             } else if cls == b"IOPMrootDomain" && selector == 17 && scalar_out >= 1 {
