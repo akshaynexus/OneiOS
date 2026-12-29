@@ -1134,7 +1134,7 @@ mod tests {
         let mut relay_slot = 0;
         assert_eq!(ipc::kobject_of(opened_relay.ports[0], Some(&mut relay_slot)), Kobj::kIoConnect);
         let reg = dispatch(Kobj::kIoConnect, 2865, relay_slot, &build_method_req(0, &[], 0));
-        assert_eq!(reg.ret, kIOReturnNotPermitted);
+        assert_eq!(reg.ret, super::kIOReturnNotPermitted);
         assert_eq!(ipc::port_deallocate(opened_relay.ports[0]), 0);
 
         // Standard user-client type 0 opens and answers selector 100.

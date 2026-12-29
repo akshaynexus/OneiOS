@@ -187,7 +187,7 @@ fn owns_relay() -> bool {
 /// must fit the caller's output, or the request stays queued for a larger buffer.
 pub(super) fn next(cap: usize) -> Result<Vec<u8>, i32> {
     if !owns_relay() {
-        return Err(super::kIOReturnNotAttached);
+        return Err(kIOReturnNotAttached);
     }
     if cap < HEAD {
         return Err(kIOReturnBadArgument);
@@ -226,7 +226,7 @@ pub(super) fn next(cap: usize) -> Result<Vec<u8>, i32> {
 /// selector 2: [u32 id][u32 status][u32 len][bytes] answers the queued request.
 pub(super) fn answer(input: &[u8]) -> Result<Vec<u8>, i32> {
     if !owns_relay() {
-        return Err(super::kIOReturnNotAttached);
+        return Err(kIOReturnNotAttached);
     }
     if input.len() < HEAD {
         return Err(kIOReturnBadArgument);
