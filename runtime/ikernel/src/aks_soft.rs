@@ -254,9 +254,8 @@ fn wrap_tag(key: &[u8; 32], plain: &[u8]) -> [u8; REF_TAG_SIZE] {
 fn wrap_stream(key: &[u8; 32], tag: &[u8; REF_TAG_SIZE], input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     for (chunk, at) in input.chunks(32).enumerate() {
-        let counter =
-            [(at as u32 >> 5) as u8, (at as u32 >> 13) as u8, (at as u32 >> 21) as u8, (at as u32 >> 29) as u8];
-        let _ = chunk;
+        let at = (at * 32) as u32;
+        let counter = [(at >> 5) as u8, (at >> 13) as u8, (at >> 21) as u8, (at >> 29) as u8];
         let digest = sha256(&[key, b"S", tag, &counter]);
         let mut out_chunk = chunk.to_vec();
         for i in 0..out_chunk.len() {
