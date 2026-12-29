@@ -38,6 +38,7 @@ mod device_id;
 mod diskimage;
 mod exec_target;
 mod fairplay_keys;
+mod fairplay_relay;
 mod features;
 mod fsevents;
 mod gen;

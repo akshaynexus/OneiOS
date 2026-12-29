@@ -486,6 +486,9 @@ const kIOReturnNoDevice: i32 = 0xe00002c0_u32 as i32;
 const kIOReturnNotPrivileged: i32 = 0xe00002c1_u32 as i32;
 const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
+const kIOReturnTimeout: i32 = 0xe00002d6_u32 as i32;
+const kIOReturnBusy: i32 = 0xe00002d5_u32 as i32;
+const kIOReturnNotPermitted: i32 = 0xe00002e2_u32 as i32;
 const kAksRefKeyOperation: u32 = 43; // AppleKeyStore: an operation on a SEP reference key
 const kWrappedKeyMagic: u32 = 0x574b4449; // 'IDKW': AppleKeyStore wrapped keys
 
@@ -8723,9 +8726,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     return true;
                 }
                 if fairplay::handles(node) {
-                    if async_ || cn.type_ != 0 {
+                    if async_ {
                         out.ret = kIOReturnUnsupported;
-                    } else if let Err(err) = fairplay::call(&rd, out) {
+                    } else if let Err(err) = fairplay::call(&rd, cn.type_, out) {
                         out.ret = err;
                     }
                     return true;
