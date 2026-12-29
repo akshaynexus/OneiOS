@@ -2966,7 +2966,7 @@ whole phone, like OneOS's Android GSI). The panel is DRM takeover at its own mod
 given; `display=shm` is refused).
 
 For iKernel processes running as mobile (UID 501) without an explicit persona,
-the runtime supplies the mobile bank persona (501). Bank voucher queries return
+the runtime supplies the mobile bank persona (ID 1000). Bank voucher queries return
 the original holder and the most recent sender separately, even after either
 process exits. Explicit personas retain their assigned value.
 
