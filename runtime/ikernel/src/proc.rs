@@ -1107,16 +1107,6 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots])
             }
         }
     }
-    if n < out.len() {
-        if let Some(shim) = wants_passcode_dylib(path, HAVE_PASSCODE.load(Ordering::Relaxed)) {
-            out[n] = shim;
-            n += 1;
-        }
-    }
-    if HAVE_FACE_ID.load(Ordering::Relaxed) && wants_passcode_dylib(path, true).is_some() && n < out.len() {
-        out[n] = kFaceIdDylibPath.to_bytes();
-        n += 1;
-    }
     n
 }
 
@@ -1149,20 +1139,30 @@ fn image_dylibs(
     added: &[*const c_char],
     out: &mut [&'static [u8]; kServiceDylibSlots],
 ) -> usize {
-    let n = service_dylibs(program, out);
-    // The existing profile-specific SpringBoard helpers take precedence.
-    if n != 0 || program.to_bytes() != crate::home_cores::kSpringBoard {
-        return n;
+    let path = program.to_bytes();
+    let mut n = service_dylibs(program, out);
+    // Resolve the profile before appending optional UI libraries.
+    if n == 0 && path == crate::home_cores::kSpringBoard {
+        let explicit =
+            env_has_key(added, kDyldInsertPrefix) || env.iter().any(|s| s.to_bytes().starts_with(kDyldInsertPrefix));
+        if status_bar_selected(path, crate::iokit::phone_notch(), identity::display_scale(), explicit)
+            && guest_regular_file_exists(STATUS_BAR_PATH)
+        {
+            out[0] = STATUS_BAR_PATH.to_bytes();
+            n = 1;
+        }
     }
-    let explicit =
-        env_has_key(added, kDyldInsertPrefix) || env.iter().any(|s| s.to_bytes().starts_with(kDyldInsertPrefix));
-    if status_bar_selected(program.to_bytes(), crate::iokit::phone_notch(), identity::display_scale(), explicit)
-        && guest_regular_file_exists(STATUS_BAR_PATH)
-    {
-        out[0] = STATUS_BAR_PATH.to_bytes();
-        return 1;
+    if n < out.len() {
+        if let Some(shim) = wants_passcode_dylib(path, HAVE_PASSCODE.load(Ordering::Relaxed)) {
+            out[n] = shim;
+            n += 1;
+            if n < out.len() && HAVE_FACE_ID.load(Ordering::Relaxed) {
+                out[n] = kFaceIdDylibPath.to_bytes();
+                n += 1;
+            }
+        }
     }
-    0
+    n
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -5941,13 +5941,27 @@ pub(crate) mod tests {
         unsafe { (*table_ptr()).springboard_guard.store(1, Ordering::Relaxed) };
         let mut slots = [b"".as_slice(); kServiceDylibSlots];
         let springboard = c"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
-        assert_eq!(service_dylibs(springboard, &mut slots), 3);
+        assert_eq!(image_dylibs(springboard, &[], &[], &mut slots), 3);
         assert_eq!(&slots[..3], &[kUltraIslandDylibPath, kBootGuardPath, kPasscodeDylibPath].map(CStr::to_bytes));
+
+        std::fs::remove_file(base.join(kUltraIslandDylibPath.to_str().unwrap().trim_start_matches('/'))).unwrap();
+        std::fs::create_dir_all(base.join("usr/libexec")).unwrap();
+        std::fs::write(base.join(STATUS_BAR_PATH.to_str().unwrap().trim_start_matches('/')), b"fixture").unwrap();
+        // SAFETY: the isolated test owns the guest identity and has no other guest threads.
+        assert!(unsafe { identity::configure_display(c"720x1560@2") });
+        crate::iokit::set_phone_notch(true);
+        HAVE_FACE_ID.store(true, Ordering::Relaxed);
+        assert_eq!(image_dylibs(springboard, &[], &[], &mut slots), 3);
+        assert_eq!(&slots[..3], &[STATUS_BAR_PATH, kPasscodeDylibPath, kFaceIdDylibPath].map(CStr::to_bytes));
+        let explicit = [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfixture.dylib".to_owned()];
+        assert_eq!(image_dylibs(springboard, &explicit, &[], &mut slots), 2);
+        assert_eq!(&slots[..2], &[kPasscodeDylibPath, kFaceIdDylibPath].map(CStr::to_bytes));
+        HAVE_FACE_ID.store(false, Ordering::Relaxed);
 
         NATIVE_SAPD.store(true, Ordering::Relaxed);
         APPLEID_COMPAT.store(true, Ordering::Relaxed);
         HAVE_APPLEID.store(true, Ordering::Relaxed);
-        let count = service_dylibs(c"/Applications/Preferences.app/Preferences", &mut slots);
+        let count = image_dylibs(c"/Applications/Preferences.app/Preferences", &[], &[], &mut slots);
         assert_eq!(&slots[..count], &[kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]);
         // SAFETY: the snapshot and slots stay live through the copy, and envp is freed once.
         unsafe {

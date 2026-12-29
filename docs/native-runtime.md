@@ -223,7 +223,10 @@ An experimental, opt-in native iKernel screen passcode library is built with
 `oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode`.
 It stores a salted software verifier under
 `/private/var/mobile/Library/Preferences/org.oneios.passcode` and injects into
-SpringBoard and Settings on iPhone iOS 27. The guest's AppleKeyStore remains
+SpringBoard and Settings on iPhone iOS 27. On 2× notched profiles, SpringBoard
+keeps its split status bar when passcode or Face ID support is installed.
+An explicit library override still takes precedence over the split bar.
+The guest's AppleKeyStore remains
 passcode-free. Its private method compatibility, repeated lock, Settings flow,
 and notification delivery have not been independently verified on a phone.
 The owner reported that passcode use works on the Galaxy S25 Ultra. With the iOS
