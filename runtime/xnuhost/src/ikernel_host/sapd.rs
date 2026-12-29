@@ -111,7 +111,7 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let nac_state = nac_engines_state(&out.join("payload/sapd-home/fp-engines"));
     if has_sapd && has_anisette {
         logi!(
-            "ikernel: sapd: {}: org.oneios.sapd ({}), com.oneios.anisetted (127.0.0.1:6969), {}{} and compat shims mounted read-only",
+            "ikernel: sapd: {}: org.oneios.sapd ({}), com.oneios.anisetted (127.0.0.1:6969), {}and compat shims mounted read-only",
             reply.trim(),
             nac_state,
             if has_fairplayd { "com.oneios.fairplayd (127.0.0.1:6968), " } else { "" },
