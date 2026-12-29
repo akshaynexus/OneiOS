@@ -30,7 +30,7 @@ pub(crate) struct Interface {
     pub peer: u32,
     pub mtu: u32,
     pub flags: u32,
-    is_vpn: bool,
+    pub(crate) is_vpn: bool,
     pub addr6: [u8; 16],
     pub prefix6: u8,
     external_flags: u32,

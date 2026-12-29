@@ -521,6 +521,22 @@ queries use the same longest-prefix tunnel selection as guest sockets.
 Wi-Fi-scoped NECP flows also follow that selection when the destination
 routes through the tunnel. The tunnel provider itself keeps its physical
 route so its upstream connection cannot loop back into the tunnel.
+NECP policy sessions support account and XNU's generic or named entitlement
+conditions for socket flows. Socket evaluation uses the registered client's
+account and domain along with the actual socket endpoints. A session is still
+rejected if it contains an unsupported result or condition.
+Bound-interface conditions evaluate Darwin interface flags, extended flags and
+extra flags using XNU's per-word overlap rules, including negated conditions.
+Delegated socket policies distinguish the effective process from the process
+using the socket and evaluate the delegate platform-binary condition.
+IP tunnel results read the interface name after the four-byte secondary result.
+This keeps sockets already bound to the tunnel, including the system resolver's
+UDP sockets, on the interface named by the VPN policy.
+On 2026-12-29, a Galaxy S25 Ultra (SM-S938B) with Happ connected showed
+`utun1` as the primary interface. A live UDP DNS query sourced from
+`198.18.0.1` received two answers, and Safari loaded example.org and
+wikipedia.org. The owner also confirmed YouTube worked. This check does not
+establish long-term stability.
 On 2026-12-29, the owner confirmed Safari loaded with Happ connected on a
 Galaxy S25 Ultra (SM-S938B), after the iKernel update. Telegram had remained
 usable during the failure. Long-term stability was not measured in this check.

@@ -5455,7 +5455,14 @@ fn socket_cookie(fd: c_int) -> Option<u64> {
 
 /// Return the NECP client identity and its requested flags for this socket's
 /// open description. A duplicated or passed descriptor retains the cookie.
-pub(crate) fn client_for_socket(fd: c_int) -> Option<([u8; 16], u32)> {
+pub(crate) struct SocketClient {
+    id: [u8; 16],
+    flags: u32,
+    domain: [u8; 253],
+    account: Option<Vec<u8>>,
+}
+
+pub(crate) fn client_for_socket(fd: c_int) -> Option<SocketClient> {
     if !G_HAS_NECP.load(Ordering::Acquire) {
         return None;
     }
@@ -5469,16 +5476,23 @@ pub(crate) fn client_for_socket(fd: c_int) -> Option<([u8; 16], u32)> {
             let Some(flow) = state.flow[..state.nflows].iter().find(|f| f.cookie == cookie) else { continue };
             let Some(index) = state.clients().iter().position(|c| c.id == flow.client) else { continue };
             let mut params = state.parameters[index].data();
-            let mut flags = 0;
+            let mut client = SocketClient { id: flow.client, flags: 0, domain: [0; 253], account: None };
             while let Some(header) = params.get(..5) {
                 let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
                 let Some((value, next)) = params[5..].split_at_checked(len) else { break };
-                if header[0] == 250 && value.len() == 4 {
-                    flags = u32::from_ne_bytes(value.try_into().unwrap());
+                match header[0] {
+                    3 => {
+                        let name = before_nul(value);
+                        let len = name.len().min(client.domain.len());
+                        client.domain[..len].copy_from_slice(&name[..len]);
+                    }
+                    4 if !before_nul(value).is_empty() => client.account = Some(before_nul(value).to_vec()),
+                    250 if value.len() == 4 => client.flags = u32::from_ne_bytes(value.try_into().unwrap()),
+                    _ => (),
                 }
                 params = next;
             }
-            return Some((flow.client, flags));
+            return Some(client);
         }
     }
     None

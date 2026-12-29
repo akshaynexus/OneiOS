@@ -1236,6 +1236,22 @@ pub(crate) fn interface_index(name: &[u8]) -> Option<u32> {
     }
 }
 
+/// Darwin interface flags used by both interface queries and NECP.
+pub(crate) fn policy_interface_flags(name: &[u8]) -> [u32; 3] {
+    match name {
+        b"lo0" => [0x8049, 0, 0],
+        b"en0" => {
+            let mut ifaces = net_interfaces();
+            let powered = ifaces.refresh_en0();
+            [en0_flags(&ifaces, powered) as u32, 0, 0]
+        }
+        b"pdp_ip0" => [net_interfaces().cell.cell_flags() as u32, 0, 0],
+        b"awdl0" => [net_interfaces().awdl.map_or(0, |i| i.flags as u32), 0x0010_0000, 0],
+        _ => crate::bsd_net::utun::interface_named(name)
+            .map_or([0; 3], |i| [i.flags, 0, if i.is_vpn { 0x0001_0000 } else { 0 }]),
+    }
+}
+
 pub(crate) fn interface_exists(name: &[u8]) -> bool {
     interface_index(name).is_some()
 }
