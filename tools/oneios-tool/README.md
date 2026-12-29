@@ -5,6 +5,10 @@ guest, helper, runtime-package, SAPD-kit and image flow with shared caches and f
 `oneios-tool build --help` also lists every standalone fetch, kernel, runtime, ikernel, gsi, guest, image, package,
 helper and kit builder.
 
+Before starting build tools, `oneios-tool` drops environment variables whose names
+contain invalid UTF-8. For valid names, it replaces invalid UTF-8 in values with
+U+FFFD. Use UTF-8 paths so child processes can locate the intended files.
+
 ### Project Treble iKernel GSI builder & flasher (`build gsi`, `phone gsi`)
 
 Initial V54 preparation from host firmware includes any regular `.key` file

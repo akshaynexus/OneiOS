@@ -3040,6 +3040,11 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+Use UTF-8 for paths in build environment variables. On startup, `oneios-tool`
+drops variables with invalid UTF-8 names and replaces invalid bytes in values
+with the Unicode replacement character (U+FFFD). Build subprocesses inherit
+these changes. The invoking shell keeps its original environment.
+
 `oneios-tool devices --json` includes [galaxy-s22](s22.md) for SCG13 and
 [redmagic-11-pro-plus](redmagic.md) for NX809J. Install the updated OneOS app
 and stage the matching runtime with its switch scripts. The image picker

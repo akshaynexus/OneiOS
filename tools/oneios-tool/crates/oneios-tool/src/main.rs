@@ -7,6 +7,7 @@
 //! and 1 for wrong arguments, everything else exits 2.
 
 use clap::{Parser, Subcommand};
+use std::ffi::OsString;
 use std::io::IsTerminal;
 
 mod build_all;
@@ -237,23 +238,31 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Rewrite any environment variable whose key or value is not valid UTF-8 to a
-/// lossy UTF-8 copy, so `std::env::vars()` (used by cargo build scripts such as
-/// `libm` and `compiler_builtins`) never panics on a non-UTF-8 entry inherited
-/// from a shell whose locale mangled a path (e.g. a Cyrillic checkout directory).
-fn sanitize_env() {
-    let bad: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(key, value)| key.to_str().is_none() || value.to_str().is_none())
-        .map(|(key, value)| {
-            (
-                std::ffi::OsString::from(key.to_string_lossy().into_owned()),
-                std::ffi::OsString::from(value.to_string_lossy().into_owned()),
-            )
+/// Build scripts using `std::env::vars()` panic on non-UTF-8 entries. Preserve
+/// the original key for removal, since a lossy name can shadow a valid key.
+fn env_repairs(entries: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, Option<String>)> {
+    entries
+        .filter_map(|(key, value)| {
+            if key.to_str().is_none() {
+                Some((key, None))
+            } else if value.to_str().is_none() {
+                Some((key, Some(value.to_string_lossy().into_owned())))
+            } else {
+                None
+            }
         })
-        .collect();
-    for (key, value) in bad {
-        // Safe here: main has not spawned threads yet.
-        unsafe { std::env::set_var(&key, &value) };
+        .collect()
+}
+
+fn sanitize_env() {
+    for (key, value) in env_repairs(std::env::vars_os()) {
+        // SAFETY: main has not spawned threads and the environment iterator has been dropped.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 }
 
@@ -559,6 +568,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn env_repairs_drop_invalid_keys_without_overwriting_valid_names() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let invalid = OsString::from_vec(b"NAME_\xff".to_vec());
+        let entries = [
+            ("NAME_\u{fffd}".into(), "keep".into()),
+            (invalid.clone(), "discard".into()),
+            ("PATH_HINT".into(), OsString::from_vec(b"dir/\xfe".to_vec())),
+            ("LANG".into(), "en_US.UTF-8".into()),
+        ];
+        assert_eq!(
+            env_repairs(entries.into_iter()),
+            [(invalid, None), ("PATH_HINT".into(), Some("dir/\u{fffd}".into()))]
+        );
+    }
 
     #[test]
     fn cli_wires_ikernel_build_and_phone_diff() {
