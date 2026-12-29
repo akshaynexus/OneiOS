@@ -10789,7 +10789,7 @@ mod tests {
         assert_eq!(denied.ret, kIOReturnUnsupported);
         assert!(denied.payload.is_empty());
 
-        // AppleKeyStore wrap (10) & unwrap (11): RFC 5649 under the per-class key (40 bytes for 32-byte key).
+        // AppleKeyStore wrap (10) & unwrap (11): RFC 5649 under the per-class key (24 bytes for this 16-byte key).
         let key = b"0123456789abcdef";
         let body = build_method_req(10, &[0, 4], key, 64, 1);
         let rq = Request {
@@ -10803,7 +10803,7 @@ mod tests {
         assert!(serve(Kobj::kIoConnect, &rq, &mut out));
         assert_eq!(out.ret, 0);
         let wrapped_len = u32::from_ne_bytes(out.payload[0..4].try_into().unwrap()) as usize;
-        assert_eq!(wrapped_len, 40);
+        assert_eq!(wrapped_len, 24);
         let wrapped = out.payload[4..4 + wrapped_len].to_vec();
 
         // Unwrap with matching class succeeds
