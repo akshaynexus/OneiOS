@@ -1039,6 +1039,11 @@ mod tests {
             mlb: b"C02FP24B100000001".to_vec(),
             ecid: 0x1122_3344_5566_7788,
         };
+        std::env::set_var("ONEIOS_DATASTORE_UUID", "AAAA1111-0000-4000-8000-000000000001");
+        std::env::set_var(
+            "ONEIOS_DATASTORE_SHA256",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        );
         let dev = build_device_state(Some(&id), b"iPhone18,2");
         // SAFETY: serialized within test state setup.
         unsafe { *STATE.get() = dev };

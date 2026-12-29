@@ -9339,7 +9339,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                     Ok((reply, oscal_out, ool_len)) => {
                         let mut reply = reply;
-                        if ool_addr != 0 && ool_out != 0 {
+                        if ool_out != 0 {
                             if reply.len() as u64 > ool_out {
                                 out.ret = kIOReturnNoSpace;
                                 return true;
