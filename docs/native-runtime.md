@@ -540,8 +540,9 @@ establish long-term stability.
 On 2026-12-29, the owner confirmed Safari loaded with Happ connected on a
 Galaxy S25 Ultra (SM-S938B), after the iKernel update. Telegram had remained
 usable during the failure. Long-term stability was not measured in this check.
-Tunnel changes invalidate Wi-Fi-scoped clients and their assigned streams
-even when the Wi-Fi address and DNS settings stay the same.
+When a tunnel changes, each Wi-Fi-scoped TCP stream and connected UDP flow
+(including QUIC) gets its own NECP update even if Wi-Fi and DNS stay the same.
+Reading one flow's result leaves the others pending.
 NECP reports tunnel policy parameters and delegated interfaces separately.
 Connected IPv4 flow viability checks the tunnel's current source address.
 For global IPv6 destinations, `sendto`, `sendmsg` and `sendmsg_x` select

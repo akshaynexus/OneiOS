@@ -5088,8 +5088,8 @@ struct NecpFlow {
     stream: bool,
     updated: bool,
     path: NecpSocketPath,
-    // Fixed at verified TCP assignment; route changes never relabel the old socket.
-    stream_scope: NecpScope,
+    // Keep the policy that assigned this socket even if its route later changes.
+    assigned_scope: NecpScope,
 }
 
 impl NecpFlow {
@@ -5102,7 +5102,7 @@ impl NecpFlow {
             stream: false,
             updated: false,
             path: NecpSocketPath::default(),
-            stream_scope: NecpScope::Unavailable,
+            assigned_scope: NecpScope::Unavailable,
         }
     }
 
@@ -5118,14 +5118,25 @@ impl NecpFlow {
         self.stream && self.cookie != 0 && self.path.interface == 0
     }
 
-    fn stream_viability_changed(&self, old: NecpRoutes, new: NecpRoutes) -> bool {
-        let viable = |routes| self.path.stream_viable(self.stream_scope.interface(routes), routes);
-        // The old destination route is no longer available. Refresh each
-        // Wi-Fi-scoped stream independently, even when en0 stayed up.
-        self.stream
-            && self.cookie != 0
-            && self.path.interface != 0
-            && ((self.stream_scope == NecpScope::Wifi && tunnel_routes_changed(old, new)) || viable(old) != viable(new))
+    fn viable(&self, active: u32, routes: NecpRoutes) -> bool {
+        if self.stream {
+            self.path.stream_viable(active, routes)
+        } else {
+            self.path.viable(active, routes)
+        }
+    }
+
+    fn viability_changed(&self, old: NecpRoutes, new: NecpRoutes) -> bool {
+        if self.cookie == 0 || self.path.interface == 0 {
+            return false;
+        }
+        // The previous destination route is gone. A tunnel change can reroute
+        // both TCP and connected UDP even when the physical Wi-Fi lease is unchanged.
+        if self.assigned_scope == NecpScope::Wifi && tunnel_routes_changed(old, new) {
+            return true;
+        }
+        let viable = |routes| self.viable(self.assigned_scope.interface(routes), routes);
+        viable(old) != viable(new)
     }
 }
 
@@ -5533,9 +5544,9 @@ impl NecpInner {
         }
         if old != routes {
             // COPY_UPDATED_RESULT may consume the shared client result for just one
-            // flow. Wake every affected assigned stream independently; no fd scan.
+            // flow. Wake every affected assigned socket independently, without an fd scan.
             for flow in &mut self.flow[..self.nflows] {
-                if flow.stream_viability_changed(old, routes) {
+                if flow.viability_changed(old, routes) {
                     flow.updated = true;
                     self.flow_updates = true;
                 }
@@ -5565,7 +5576,7 @@ impl NecpInner {
         let Some(path) = NecpSocketPath::sample(fd, self.routes, Some(active)) else { return };
         let active = client.flow_interface(self.routes, Some(path));
         if path.stream_viable(active, self.routes) && socket_cookie(fd) == Some(flow.cookie) {
-            self.flow[index].stream_scope = client.scope;
+            self.flow[index].assigned_scope = client.scope;
             self.flow[index].path = path;
             self.flow[index].updated = true;
             self.flow_updates = true;
@@ -5908,6 +5919,7 @@ fn necp_socket_path(fd: c_int, check: SocketCheck) -> bool {
                 path = NecpSocketPath::default(); // the rejected connect is undone below
             }
             if state.flow[index].path != path {
+                state.flow[index].assigned_scope = client.scope;
                 state.flow[index].path = path;
                 state.flow[index].updated = true;
                 state.flow_updates = true;
@@ -6360,7 +6372,7 @@ fn necp_socket_result(flow: NecpFlow, active: u32, routes: NecpRoutes) -> [u8; N
         at += 5 + value.len();
     };
     put(16, &flow.id);
-    let viable = if flow.stream { path.stream_viable(active, routes) } else { path.viable(active, routes) };
+    let viable = flow.viable(active, routes);
     let flags: u32 = 0x40 | if viable { 0x80 } else { 0 }; // ASSIGNED, VIABLE
     put(7, &flags.to_ne_bytes());
     let mut interface = [0u8; 8];
@@ -7018,7 +7030,7 @@ mod tests {
     }
 
     #[test]
-    fn necp_wifi_streams_report_tunnel_removal_with_unchanged_uplink() {
+    fn necp_wifi_flows_report_tunnel_removal_with_unchanged_uplink() {
         if !isolated_necp_monitor() {
             return;
         }
@@ -7044,11 +7056,13 @@ mod tests {
             };
             state.nclients.store(1, Ordering::SeqCst);
             state.routes = routes;
-            let ids = [[0x11; 16], [0x13; 16]];
+            // Read UDP first. Consuming the client result must not hide the
+            // second datagram or either TCP stream from COPY_UPDATED_RESULT.
+            let ids = [[0x11; 16], [0x13; 16], [0x15; 16], [0x17; 16]];
             for (i, flow_id) in ids.into_iter().enumerate() {
                 let mut flow = NecpFlow::new(flow_id, id, false);
-                flow.stream = true;
-                flow.stream_scope = NecpScope::Wifi;
+                flow.stream = i >= 2;
+                flow.assigned_scope = NecpScope::Wifi;
                 flow.cookie = i as u64 + 1;
                 flow.path = NecpSocketPath {
                     interface: utun::IFINDEX_BASE,
@@ -7056,7 +7070,7 @@ mod tests {
                     remote: u32::from_ne_bytes([10, 1, 0, 1]),
                     ..Default::default()
                 };
-                assert!(flow.path.stream_viable(state.client[0].flow_interface(routes, Some(flow.path)), routes));
+                assert!(flow.viable(state.client[0].flow_interface(routes, Some(flow.path)), routes));
                 state.flow[i] = flow;
             }
             state.nflows = ids.len();
@@ -7074,6 +7088,8 @@ mod tests {
                 );
             }
             assert!(!state.flow_updates);
+            assert!(!state.install_routes(wifi, 0));
+            assert_eq!(necp_copy_result(state, &[], 16, ids[1], 0, |_| panic!("duplicate update")), Sys::ok(0));
             drop(guard);
             net_fd_closed(fd);
             close(fd);
@@ -9161,7 +9177,7 @@ mod tests {
                 let mut f = NecpFlow::new(id, client_id, false);
                 f.stream = true;
                 f.cookie = i as u64 + 1;
-                f.stream_scope = NecpScope::Primary;
+                f.assigned_scope = NecpScope::Primary;
                 f.path = NecpSocketPath {
                     interface: INTERFACE_INDEX,
                     local: 1,
