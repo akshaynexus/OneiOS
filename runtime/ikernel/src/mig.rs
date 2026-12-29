@@ -780,7 +780,7 @@ pub fn serve(
             let command: u32 = arg(rq, 4);
             let in_count: u32 = arg(rq, 8);
             let out_cap: u32 = if in_count <= 4096 { arg(rq, 12 + ((in_count + 3) & !3u32)) } else { 0 };
-            if key != 3 || !matches!(command, 2..=5) {
+            if key != 3 || !matches!(command, 1..=5) {
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
                 return 0;
             }
@@ -797,17 +797,24 @@ pub fn serve(
                     }
                     // struct proc_persona_info, twice: originator and proximate.
                     let mut token = [0u8; 48];
-                    token[0..8].copy_from_slice(&info.started_us.to_ne_bytes());
+                    // XNU's token describes the bank tasks, even when the bank
+                    // account has a different adopted persona. Its unique ID
+                    // must match PROC_PIDUNIQIDENTIFIERINFO.
+                    token[0..8].copy_from_slice(&(pid as u64).to_ne_bytes());
                     token[8..12].copy_from_slice(&pid.to_ne_bytes());
                     token[12..16].copy_from_slice(&1u32.to_ne_bytes());
                     token[16..20].copy_from_slice(&1u32.to_ne_bytes());
-                    token[20..24].copy_from_slice(&persona.to_ne_bytes());
+                    token[20..24].copy_from_slice(&proc::persona_of_pid(pid).to_ne_bytes());
                     token[24..28].copy_from_slice(&cred.euid.to_ne_bytes());
                     token[28..32].copy_from_slice(&cred.egid.to_ne_bytes());
                     token[32..48].copy_from_slice(&info.uuid);
                     payload[4..52].copy_from_slice(&token);
                     payload[52..100].copy_from_slice(&token);
                     96u32
+                }
+                1 => {
+                    payload[4..8].copy_from_slice(&pid.to_ne_bytes());
+                    4
                 }
                 5 => {
                     payload[4..8].copy_from_slice(&pid.to_ne_bytes());

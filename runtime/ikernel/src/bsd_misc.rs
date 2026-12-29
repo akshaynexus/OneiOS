@@ -212,6 +212,29 @@ fn personas() -> *mut PersonaTable {
     t
 }
 
+/// XNU permits a task to inherit a different bank persona only from an
+/// adoption-enabled system or system-proxy persona with a compatible UID.
+pub fn persona_can_adopt(current: u32, requested: u32) -> bool {
+    if current == requested {
+        return true;
+    }
+    let table = personas();
+    if table.is_null() {
+        return false;
+    }
+    // SAFETY: the shared persona table is protected by its lock.
+    unsafe {
+        let _hold = Hold::new(&(*table).lock);
+        let entries = &(&(*table).info)[..(*table).n as usize];
+        let find = |id| entries.iter().find(|e| u32::from_ne_bytes(e[4..8].try_into().unwrap()) == id);
+        let (Some(own), Some(other)) = (find(current), find(requested)) else { return false };
+        let kind = i32::from_ne_bytes(own[8..12].try_into().unwrap());
+        let own_uid = u32::from_ne_bytes(own[344..348].try_into().unwrap());
+        let other_uid = u32::from_ne_bytes(other[344..348].try_into().unwrap());
+        matches!(kind, 4 | 6) && (own_uid == u32::MAX || own_uid == proc::kAuthIdNone || own_uid == other_uid)
+    }
+}
+
 // A Mach fileport retains an open file description, even after its creating
 // process exits. A private descriptor table in the first ikernel process
 // owns those references. Children inherit only the request socket. SCM_RIGHTS

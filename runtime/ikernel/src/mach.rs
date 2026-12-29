@@ -432,6 +432,7 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
     const kBankCreate: u32 = 610;
     const kModifyPersona: u32 = 611;
     let mut persona: u32 = 0;
+    let mut holder = proc::self_pid();
     let mut have = false;
     if a[2] > 5120 {
         return KERN_INVALID_ARGUMENT;
@@ -452,6 +453,7 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
             let mut data: u64 = 0;
             if r[2] != 0 && ipc::kobject_of(r[2], Some(&mut data)) == Kobj::kVoucher {
                 persona = data as u32;
+                holder = (data >> 32) as i32;
                 have = true;
             } else if bank && r[1] == kRedeem {
                 return 0x14; // KERN_INVALID_CAPABILITY: nothing to redeem
@@ -460,14 +462,24 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
             // The calling task's own bank attribute: its persona (mach_voucher_persona_self;
             // libdispatch's task voucher).
             persona = proc::persona_of_pid(proc::self_pid());
+            holder = proc::self_pid();
             have = true;
         } else if bank && r[1] == kSendPreprocess {
             // (made ready to travel in a message: the same attribute)
         } else if bank && r[1] == kModifyPersona && r[3] >= 4 {
-            // struct persona_modify_info { persona_id; unique_pid }. (XNU asks for the
-            // persona-management entitlement; entitlements are not enforced here.)
-            persona = u32::from_ne_bytes(recipe[16..20].try_into().unwrap());
-            have = true;
+            // XNU modifies the previous bank holder, which may have been copied
+            // into this recipe or supplied explicitly by a different task.
+            if r[2] != 0 {
+                let mut data = 0;
+                if ipc::kobject_of(r[2], Some(&mut data)) != Kobj::kVoucher {
+                    return 0x14; // KERN_INVALID_CAPABILITY
+                }
+                holder = (data >> 32) as i32;
+                have = true;
+            }
+            if have {
+                persona = u32::from_ne_bytes(recipe[16..20].try_into().unwrap());
+            }
         } else if (bank || r[0] == kKeyAll) && r[1] == kRemove {
             have = false;
         } else if bank {
@@ -482,7 +494,7 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
         off += 16 + r[3] as u64;
     }
     // Keep the creating process with the bank attribute for PERSONA_TOKEN queries.
-    let data = (u64::from(proc::self_pid() as u32) << 32) | u64::from(persona);
+    let data = (u64::from(holder as u32) << 32) | u64::from(persona);
     let voucher = if have { ipc::kobject_port(Kobj::kVoucher, data) } else { 0 };
     if !put(a[3], voucher) {
         if voucher != 0 {
@@ -496,6 +508,27 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persona_modification_retains_the_copied_bank_holder() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let page = vm::test_guest_page();
+        let original = ipc::kobject_port(Kobj::kVoucher, (594u64 << 32) | 200);
+        // libdispatch copies the originator voucher, then modifies the forming voucher.
+        let recipes = [3u32, 1, original, 0, 3, 611, 0, 16, 1000, 0, 594, 0];
+        assert!(put(page, recipes));
+        assert_eq!(host_create_mach_voucher(&[0, page, 48, page + 64]), KERN_SUCCESS);
+        let mut result = 0u32;
+        assert!(crate::trap::copy_in((&mut result as *mut u32).cast(), page + 64, 4));
+        let mut data = 0;
+        assert_eq!(ipc::kobject_of(result, Some(&mut data)), Kobj::kVoucher);
+        assert_eq!(data, (594u64 << 32) | 1000);
+        ipc::port_deallocate(result);
+        ipc::port_deallocate(original);
+    }
 
     #[test]
     fn mach_traps_contain_missing_and_oversized_guest_inputs() {

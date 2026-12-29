@@ -158,6 +158,32 @@ Free space alone does not establish support for installing an iOS update in
 Settings. This native port targets a verified 24B156 image. The size check in
 `softwareupdateservicesd` runs separately from that installer.
 
+### File-reference URLs
+
+iKernel shares its bounded inode-to-path cache across guest processes. A file
+reference obtained by one process can therefore be resolved by another through
+`fsgetpath` or `openbyid_np`. Entries are checked against the requested volume
+and inode, and callers still validate the resolved file. Cache misses use the
+existing bounded directory search. Paths longer than 511 bytes are uncached.
+
+The Safari photo-picker investigation on a Galaxy S25 Ultra found a registered
+PNG whose file-provider handoff failed with Cocoa error 256 and item-provider
+error -1000. Cross-process cache coverage is tested on the host.
+
+Bank voucher copies and persona modifications retain the original holder PID.
+Persona tokens report the holder's process identity and unique ID, while the
+bank persona ID can differ after modification. This follows XNU's bank holder
+and persona token handling. The host regression test covers copying a voucher
+before modifying its persona. On Mach message receive, iKernel also applies
+XNU's bank persona adoption rule. A task in a default persona retains its own
+persona when it cannot adopt the sender's. System and system-proxy personas
+can adopt a compatible persona. The receive path retains the original holder.
+
+**Galaxy S25 Ultra, 2026-12-29.** The owner confirmed that selecting a photo
+and confirming it in Safari attached it to the Google AI composer on the
+updated iKernel. The earlier filesystem change alone did not resolve the
+failure. The voucher and receive-path regression tests passed on Linux.
+
 **S24 Ultra verification, 2026-12-16.** The OneOS root command and host CLI
 shared a 32 → 36 → 32 GiB limit. Both 1 and 999 GiB were rejected. Automatic
 was restored before switching. The v22 boot logged 27,177,525,248 bytes used

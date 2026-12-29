@@ -2894,7 +2894,7 @@ pub fn test_register_interest(key: u64) -> u32 {
 
 // Phase 1 of copyout (under g->lock): transfer carried port rights into this task's space
 // and snapshot port metadata. Repurposes d.port / d.ports[k] to hold receiver names.
-fn prepare_copyout_msg(m: *mut Msg, dest_id: u32, options: u64) -> CopyoutMeta {
+fn prepare_copyout_msg(m: *mut Msg, dest_id: u32, options: u64, receiver_persona: Option<u32>) -> CopyoutMeta {
     let mut meta = CopyoutMeta { size: msg_size(m), ..CopyoutMeta::default() };
     // SAFETY: caller holds g->lock and owns m.
     unsafe {
@@ -2913,9 +2913,22 @@ fn prepare_copyout_msg(m: *mut Msg, dest_id: u32, options: u64) -> CopyoutMeta {
         meta.reply_name = meta.rights.insert(right_for_key((*m).reply_key), (*m).reply_right);
         (*m).reply_key = 0;
         if (*m).voucher_key != 0 {
-            let id = port_for_key((*m).voucher_key);
+            let mut id = port_for_key((*m).voucher_key);
             (*m).voucher_key = 0;
             if options & MACH_RCV_VOUCHER != 0 {
+                if id != 0 && (*port_ptr(id)).kind == Kind::kKobj && (*port_ptr(id)).kobj == Kobj::kVoucher {
+                    let data = (*port_ptr(id)).kobj_data;
+                    if let Some(persona) = receiver_persona {
+                        if !bsd_misc::persona_can_adopt(persona, data as u32) {
+                            // XNU auto-redeems the bank account on receive. A
+                            // task unable to adopt the sender's persona gets
+                            // its own persona while retaining the holder.
+                            let replacement = new_kobject(Kobj::kVoucher, (data & !0xffff_ffff) | u64::from(persona));
+                            drop_send(id);
+                            id = replacement;
+                        }
+                    }
+                }
                 meta.voucher_name = meta.rights.insert(id, R_SEND);
             } else {
                 drop_send(id);
@@ -3179,6 +3192,8 @@ fn receive_of(
     mut out_more: Option<&mut bool>,
     stack_top: Option<&mut u64>,
 ) -> u64 {
+    let receiver_persona =
+        (options & MACH_RCV_VOUCHER != 0).then(|| proc::persona_of_pid(proc::self_pid()));
     if let Some(m) = out_more.as_deref_mut() {
         *m = false;
     }
@@ -3269,7 +3284,7 @@ fn receive_of(
                         return MACH_RCV_TOO_LARGE as u64;
                     }
                     let m = dequeue(id);
-                    meta = prepare_copyout_msg(m, id, options);
+                    meta = prepare_copyout_msg(m, id, options, receiver_persona);
                     if let Some(more) = out_more.as_deref_mut() {
                         let mut bad2 = false;
                         *more = ready_port(name, key, &mut bad2) != 0;
@@ -7463,7 +7478,9 @@ mod tests {
         proc::init_first(1);
         let dest = port_allocate(1);
         assert_eq!(port_insert_right(dest, dest, 20), 0);
-        let voucher = kobject_port(Kobj::kVoucher, 1001);
+        let own_persona = proc::persona_of_pid(proc::self_pid());
+        let own_data = (u64::from(proc::self_pid() as u32) << 32) | u64::from(own_persona);
+        let voucher = kobject_port(Kobj::kVoucher, own_data);
         let send = |remote, disp: u32, vdisp: u32, name| {
             let bytes = [0u8; 24];
             let args = MsgArgs {
@@ -7520,10 +7537,20 @@ mod tests {
         check_refs(moved, 1);
         let mut data = 0;
         assert_eq!(kobject_of(moved, Some(&mut data)), Kobj::kVoucher);
-        assert_eq!(data, 1001);
+        assert_eq!(data, own_data);
         assert_eq!(send(dest, 19, 17, moved), 0);
         assert_eq!(receive_voucher(0), (0, 0));
         assert!(!live(key));
+
+        // A default-persona task cannot adopt a different persona from an
+        // incoming bank account, but the original holder remains intact.
+        let foreign = kobject_port(Kobj::kVoucher, (594u64 << 32) | 1000);
+        assert_eq!(send(dest, 19, 17, foreign), 0);
+        let (_, received) = receive_voucher(MACH_RCV_VOUCHER);
+        let mut redeemed = 0;
+        assert_eq!(kobject_of(received, Some(&mut redeemed)), Kobj::kVoucher);
+        assert_eq!(redeemed, (594u64 << 32) | u64::from(own_persona));
+        port_deallocate(received);
 
         let kernel = kobject_port(Kobj::kVoucher, 1002);
         let key = object_key(kernel);
