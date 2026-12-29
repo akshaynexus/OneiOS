@@ -17,10 +17,15 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::{
-    kIOReturnBadArgument, kIOReturnBusy, kIOReturnNoSpace, kIOReturnNotFound, kIOReturnNotPermitted, kIOReturnSuccess,
-    kIOReturnTimeout,
-};
+// IOReturn codes (the iokit.rs constants are private to the iokit module).
+const kIOReturnSuccess: i32 = 0;
+const kIOReturnBadArgument: i32 = 0xe000_02c2_u32 as i32;
+const kIOReturnBusy: i32 = 0xe000_02d5_u32 as i32;
+const kIOReturnTimeout: i32 = 0xe000_02d6_u32 as i32;
+const kIOReturnNotPermitted: i32 = 0xe000_02e2_u32 as i32;
+const kIOReturnNotAttached: i32 = 0xe000_02d9_u32 as i32;
+const kIOReturnNotFound: i32 = 0xe000_02f0_u32 as i32;
+const kIOReturnNoSpace: i32 = 0xe000_02db_u32 as i32;
 use crate::global::Global;
 use crate::shm;
 
