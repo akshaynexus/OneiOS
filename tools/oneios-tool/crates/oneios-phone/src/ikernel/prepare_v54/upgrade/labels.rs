@@ -1,46 +1,131 @@
 //! Populate Android's own restorecon cache while One UI is up. A failure elsewhere
 //! in init's recursive /data pass can prevent it from saving even this subtree's
 //! digest. Never manufacture security.sehash or force a walk past a matching one.
-use super::{directory, find_old_slots, old::no_mounts, regular, source_build, stopped};
+use super::{directory, find_old_slots, guest, old::no_mounts, optional, regular, source_build, stopped};
 use crate::adb::STAGE;
 use anyhow::{ensure, Context, Result};
 use oneios_common::progress::TaskProgress;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Called under the stage lock after a verified V54 install, update or repair.
-/// Contexts are path-specific, so wait for publication at the final name.
-/// The optimization must never turn a successful installation into a failed one.
-pub(in crate::ikernel::prepare_v54) fn refresh_labels(stage: &Path) {
-    if !cfg!(target_os = "android") || stage != Path::new(STAGE) {
-        return;
-    }
-    if let Err(err) = refresh_roots(stage, 0, |root| restore(root, Path::new("/system/bin/restorecon"), digest_present))
-    {
-        eprintln!("iKernel: skipping Android label cache: {err:#}");
-    }
+const RECORD: &str = ".oneios-restorecon";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Check,
+    Prepare,
+    Repair,
 }
 
-fn refresh_roots(stage: &Path, owner: u32, mut restore: impl FnMut(&Path) -> Result<()>) -> Result<()> {
+pub(in crate::ikernel::prepare_v54) fn labels_pending(stage: &Path) -> bool {
+    run(stage, Action::Check)
+}
+
+/// Called under the stage lock after verification and publication at the final
+/// name. Contexts are path-specific. Labeling is independent of guest readiness.
+pub(in crate::ikernel::prepare_v54) fn refresh_labels(stage: &Path, repair: bool) {
+    run(stage, if repair { Action::Repair } else { Action::Prepare });
+}
+
+fn run(stage: &Path, action: Action) -> bool {
+    if !cfg!(target_os = "android") || stage != Path::new(STAGE) {
+        return false;
+    }
+    // The fingerprint schedules another platform check after an OTA. Only
+    // Android can decide whether the stored digest matches its current rules.
+    let build = Command::new("/system/bin/getprop")
+        .arg("ro.build.fingerprint")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| oneios_common::sha256_hex(&out.stdout))
+        .unwrap_or_default();
+    let result = refresh_roots(stage, 0, action, &build, digest_present, |root| {
+        restore(root, Path::new("/system/bin/restorecon"), digest_present)
+    });
+    result.unwrap_or_else(|err| {
+        if action != Action::Check {
+            eprintln!("iKernel: skipping Android label cache: {err:#}");
+        }
+        false
+    })
+}
+
+fn refresh_roots(
+    stage: &Path,
+    owner: u32,
+    action: Action,
+    build: &str,
+    digest: impl Fn(&File) -> Result<()>,
+    mut restore: impl FnMut(&Path) -> Result<()>,
+) -> Result<bool> {
     let base = directory(stage)?;
     ensure!(base.uid() == owner && base.mode() & 0o022 == 0, "unsafe stage");
     stopped(stage)?;
     no_mounts(stage)?;
-    let mut apply = |root: &Path| -> Result<()> {
+    let active = stage.join("ikernel-root");
+    let verified_inode = |root: &Path| -> Result<u64> {
         let meta = directory(root)?;
         ensure!(meta.uid() == owner && meta.mode() & 0o022 == 0 && meta.dev() == base.dev(), "unsafe root");
         regular(&root.join(".system-volume"))?;
         regular(&root.join("private/var/.data-volume"))?;
-        println!("iKernel: checking Android SELinux labels for {}", root.display());
+        Ok(meta.ino())
+    };
+    let active_inode = verified_inode(&active)?;
+    // Guest installation publishes its stamp before this pass, including on
+    // standalone installs. A change to its contents resets the retry budget.
+    let stamp = active.join(guest::STAMP);
+    let guest = if optional(&stamp)?.is_some() {
+        ensure!(regular(&stamp)? <= 4096, "invalid guest stamp");
+        oneios_common::sha256_file(&stamp)?.1
+    } else {
+        String::new()
+    };
+    let mut pending = false;
+    let mut apply = |root: &Path, inode: u64| -> Result<()> {
+        // The record stays beside this path even if selection swaps the roots.
+        let key = format!("{build} {guest} {inode}");
+        let record = root.parent().unwrap().join(RECORD);
+        let previous = match optional(&record)? {
+            None => String::new(),
+            Some(m) => {
+                ensure!(
+                    m.uid() == owner && m.mode() & 0o022 == 0 && m.nlink() == 1 && regular(&record)? <= 256,
+                    "unsafe Android label record"
+                );
+                fs::read_to_string(&record)?
+            }
+        };
+        if action != Action::Repair
+            && (previous == format!("deferred {key}")
+                || previous == format!("present {key}") && digest(&File::open(root)?).is_ok())
+        {
+            return Ok(());
+        }
+        pending = true;
+        if action == Action::Check {
+            return Ok(());
+        }
+        // Reserve this attempt before starting the possibly long walk. A kill
+        // or reboot leaves one retry, just like a nonzero exit or missing xattr.
+        let save = |state: &str| {
+            oneios_fwprep::util::write_file_atomic_mode(&record, format!("{state} {key}").as_bytes(), 0o600)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        let retry = action != Action::Repair && previous == format!("retry {key}");
+        save(if retry { "deferred" } else { "retry" })?;
+        let target = if root == active { "iKernel" } else { "the saved iOS copy" };
+        println!("CHECKING: Checking Android SELinux labels for {target}. This can take several minutes…");
         let progress = TaskProgress::new("Check Android labels on the iKernel root");
         progress.set(0);
         match restore(root) {
             Ok(()) => {
                 progress.finish();
                 println!("iKernel: security.sehash present for {}. Android checks the match at boot.", root.display());
+                save("present")?;
             }
             Err(err) => {
                 progress.fail("Android label cache unavailable");
@@ -49,7 +134,7 @@ fn refresh_roots(stage: &Path, owner: u32, mut restore: impl FnMut(&Path) -> Res
         }
         Ok(())
     };
-    apply(&stage.join("ikernel-root"))?;
+    apply(&active, active_inode)?;
     // A retained rollback copy can be just as large as the active installation.
     for slot in find_old_slots(stage)? {
         let Ok(meta) = directory(&slot) else { continue };
@@ -58,12 +143,14 @@ fn refresh_roots(stage: &Path, owner: u32, mut restore: impl FnMut(&Path) -> Res
         }
         let root = slot.join("root");
         if source_build(stage, &root).is_ok() {
-            if let Err(err) = apply(&root) {
-                eprintln!("iKernel: skipping Android label cache for {}: {err:#}", root.display());
+            if let Err(err) = verified_inode(&root).and_then(|inode| apply(&root, inode)) {
+                if action != Action::Check {
+                    eprintln!("iKernel: skipping Android label cache for {}: {err:#}", root.display());
+                }
             }
         }
     }
-    Ok(())
+    Ok(pending)
 }
 
 fn restore(root: &Path, tool: &Path, digest: impl FnOnce(&File) -> Result<()>) -> Result<()> {
@@ -126,7 +213,6 @@ fn digest_present(_: &File) -> Result<()> {
 mod tests {
     use super::*;
     use crate::ikernel::prepare_v54::{guest, tests::fixture, PROFILE_24C69_TOML, TREE_24C69_SHA, TREE_24C69_SIZE};
-    use std::fs;
     use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 
     fn install(root: &Path) {
@@ -134,6 +220,90 @@ mod tests {
         fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(root.join(".system-volume"), b"").unwrap();
         fs::write(root.join("private/var/.data-volume"), b"").unwrap();
+    }
+
+    #[test]
+    fn a_current_guest_recovers_after_interruption_without_repeating_completed_work() {
+        let (stage, _guard) = fixture();
+        let owner = stage.metadata().unwrap().uid();
+        let root = stage.join("ikernel-root");
+        install(&root);
+        let stamp = root.join(guest::STAMP);
+        fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+        fs::write(&stamp, b"installed").unwrap();
+        let check = |build, present: bool| {
+            refresh_roots(
+                &stage,
+                owner,
+                Action::Check,
+                build,
+                |_| {
+                    ensure!(present, "digest lost");
+                    Ok(())
+                },
+                |_| panic!("read-only preflight ran restorecon"),
+            )
+            .unwrap()
+        };
+        // Publication or guest installation finished but labeling never started.
+        assert!(check("android", true));
+        assert!(!stage.join(RECORD).exists());
+        // Capture the exact state on disk while restorecon is still running.
+        let mut interrupted = Vec::new();
+        refresh_roots(
+            &stage,
+            owner,
+            Action::Prepare,
+            "android",
+            |_| Ok(()),
+            |_| {
+                interrupted = fs::read(stage.join(RECORD))?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!check("android", true));
+        fs::write(stage.join(RECORD), &interrupted).unwrap();
+        assert!(check("android", true));
+        assert_eq!(fs::read(stage.join(RECORD)).unwrap(), interrupted);
+        assert!(refresh_roots(&stage, owner, Action::Prepare, "android", |_| Ok(()), |_| Ok(())).unwrap());
+        assert!(!check("android", true));
+        assert!(
+            !refresh_roots(&stage, owner, Action::Prepare, "android", |_| Ok(()), |_| panic!("repeat walk")).unwrap()
+        );
+        assert!(check("android", false));
+        assert!(check("ota", true));
+        fs::write(&stamp, b"updated").unwrap();
+        assert!(check("android", true));
+        fs::write(&stamp, b"installed").unwrap();
+        fs::rename(&root, stage.join("previous")).unwrap();
+        install(&root);
+        fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+        fs::write(stamp, b"installed").unwrap();
+        assert!(check("android", true));
+    }
+
+    #[test]
+    fn persistent_errors_get_one_retry_and_do_not_block_explicit_repair() {
+        let (stage, _guard) = fixture();
+        let owner = stage.metadata().unwrap().uid();
+        install(&stage.join("ikernel-root"));
+        let attempt = |action, build| {
+            let mut called = false;
+            let pending = refresh_roots(&stage, owner, action, build, digest_present, |_| {
+                called = true;
+                anyhow::bail!("read-only filesystem")
+            })
+            .unwrap();
+            (pending, called)
+        };
+        assert_eq!(attempt(Action::Prepare, "android"), (true, true));
+        assert_eq!(attempt(Action::Check, "android"), (true, false));
+        assert_eq!(attempt(Action::Prepare, "android"), (true, true));
+        assert_eq!(attempt(Action::Check, "android"), (false, false));
+        assert_eq!(attempt(Action::Prepare, "android"), (false, false));
+        assert_eq!(attempt(Action::Check, "ota"), (true, false));
+        assert_eq!(attempt(Action::Repair, "android"), (true, true));
     }
 
     #[test]
@@ -165,19 +335,31 @@ mod tests {
         install(&stage.join("custom"));
         install(&stage.join(".ikernel-prepare/root"));
         symlink(&slot, stage.join(".v54-99X2")).unwrap();
-        let run = || {
+        let run = |fail: &Path| {
             let mut calls = Vec::new();
-            refresh_roots(&stage, stage.metadata().unwrap().uid(), |root| {
-                calls.push(root.to_owned());
-                // A cache failure must neither fail preparation nor suppress the other tree.
-                anyhow::bail!("unavailable")
-            })
+            refresh_roots(
+                &stage,
+                stage.metadata().unwrap().uid(),
+                Action::Prepare,
+                "phone",
+                |_| Ok(()),
+                |root| {
+                    calls.push(root.to_owned());
+                    // A cache failure must neither fail preparation nor suppress the other tree.
+                    ensure!(root != fail, "unavailable");
+                    Ok(())
+                },
+            )
             .unwrap();
             calls
         };
-        assert_eq!(run(), [active.clone(), copy]);
+        assert_eq!(run(&active), [active.clone(), copy.clone()]);
+        assert_eq!(run(&active), std::slice::from_ref(&active));
+        assert!(run(&active).is_empty());
+        fs::remove_file(slot.join(RECORD)).unwrap();
+        assert_eq!(run(&copy), std::slice::from_ref(&copy));
         fs::write(tree, b"unverified").unwrap();
-        assert_eq!(run(), [active]);
+        assert!(run(&copy).is_empty());
     }
 
     #[test]
@@ -186,7 +368,12 @@ mod tests {
         let owner = stage.metadata().unwrap().uid();
         let root = stage.join("ikernel-root");
         let outside = stage.join("custom");
-        let refused = || assert!(refresh_roots(&stage, owner, |_| panic!("unsafe restorecon")).is_err());
+        let refused = || {
+            assert!(refresh_roots(&stage, owner, Action::Prepare, "phone", digest_present, |_| panic!(
+                "unsafe restorecon"
+            ))
+            .is_err())
+        };
         install(&outside);
         symlink(&outside, &root).unwrap();
         refused();
@@ -197,6 +384,10 @@ mod tests {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o775)).unwrap();
         refused();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(outside.join(".system-volume"), stage.join(RECORD)).unwrap();
+        refused();
+        assert!(stage.join(RECORD).is_symlink());
+        fs::remove_file(stage.join(RECORD)).unwrap();
         fs::create_dir(stage.join("session")).unwrap();
         symlink(root.join(".system-volume"), stage.join("session/xnuhost.pid")).unwrap();
         refused();

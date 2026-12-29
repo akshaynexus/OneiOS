@@ -647,6 +647,13 @@ records a `security.sehash` digest of the matching file context rules. A matchin
 digest lets `init` skip the directory and its descendants even if it still scans
 the rest of `/data`. A policy change can require a new scan.
 
+OneiOS keeps a separate `.oneios-restorecon` retry record beside each root.
+Only Android writes `security.sehash` and checks whether it still matches.
+The next switch, even without a hosted image, checks a root again if its record
+is missing, its digest was lost, the Android build fingerprint changed or the
+guest stamp changed. It skips roots already covered. After a failure each root
+gets one automatic retry.
+
 Host-tested only. The preparation log reports `security.sehash present`
 when the command succeeds and the directory has a 20-byte digest. The message
 alone cannot confirm a match. On failure the tool reports the command status

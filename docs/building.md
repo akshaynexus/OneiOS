@@ -1227,20 +1227,23 @@ See [native startup](native-runtime.md#first-switch-and-loader-check) for the pr
 For an existing V54 installation, update the runtime and switch to iKernel once.
 Fresh installs include this step. Leave One UI running while Android checks the
 SELinux labels under `/data/local/tmp/oneios/ikernel-root` and any verified V54
-rollback copies. The first pass can take several minutes. The guest stays in place.
-Custom roots, storage measurements and `--check` skip this step.
+rollback copies. The guest stays in place. The first pass can take several minutes.
+`switch.log` shows a `CHECKING` step for each root. The switch continues even if
+the app's log viewer pauses.
 
-With iOS stopped, you can also run preparation from the host and see output
-as it happens. For an SM-S918B, use the following command. Add `--repair` to retry the label check
-if the installed guest files are already current.
+With iOS stopped, you can also run pending checks from the host and see preparation
+output as it happens. For an SM-S918B, use the following command.
 
 ```sh
 ONEIOS_IKERNEL_MODELS=SM-S918 oneios-tool phone --serial SERIAL ikernel prepare-v54
 ```
 
 On later Android boots, `init` can [skip the guest tree](native-runtime.md#android-boot-and-selinux-labels)
-when the SELinux rules still match. If Android cannot save the cache, iKernel preparation
-can still finish, but the boot delay may persist.
+when the SELinux rules still match. If a label check fails, iKernel can still
+start, but the Android boot delay may persist. The next switch retries that root
+once. Further attempts wait for a guest or Android update. Add `--repair` to the
+command above to retry sooner. Custom roots, storage measurements and `--check`
+skip the label pass.
 
 #### Native iOS storage
 
