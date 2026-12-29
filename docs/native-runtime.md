@@ -647,8 +647,10 @@ records a `security.sehash` digest of the matching file context rules. A matchin
 digest lets `init` skip the directory and its descendants even if it still scans
 the rest of `/data`. A policy change can require a new scan.
 
-Host-tested only. The preparation log reports `Android restorecon cache present`
-when the command succeeds and the directory has a 20-byte digest. On successive
+Host-tested only. The preparation log reports `security.sehash present`
+when the command succeeds and the directory has a 20-byte digest. The message
+alone cannot confirm a match. On failure the tool reports the command status
+and recognized system errors without logging guest filenames. On successive
 Android boots, look for a shorter
 `restorecon --recursive --skip-ce /data` step and no further `Could not stat`
 lines beneath `ikernel-root`. Android may also log `Skipping restorecon on directory`

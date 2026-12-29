@@ -6,6 +6,7 @@ use crate::adb::STAGE;
 use anyhow::{ensure, Context, Result};
 use oneios_common::progress::TaskProgress;
 use std::fs::File;
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -17,7 +18,8 @@ pub(in crate::ikernel::prepare_v54) fn refresh_labels(stage: &Path) {
     if !cfg!(target_os = "android") || stage != Path::new(STAGE) {
         return;
     }
-    if let Err(err) = refresh_roots(stage, 0, |root| restore(root, Path::new("/system/bin/restorecon"), cached)) {
+    if let Err(err) = refresh_roots(stage, 0, |root| restore(root, Path::new("/system/bin/restorecon"), digest_present))
+    {
         eprintln!("iKernel: skipping Android label cache: {err:#}");
     }
 }
@@ -38,7 +40,7 @@ fn refresh_roots(stage: &Path, owner: u32, mut restore: impl FnMut(&Path) -> Res
         match restore(root) {
             Ok(()) => {
                 progress.finish();
-                println!("iKernel: Android restorecon cache present for {}", root.display());
+                println!("iKernel: security.sehash present for {}. Android checks the match at boot.", root.display());
             }
             Err(err) => {
                 progress.fail("Android label cache unavailable");
@@ -64,35 +66,60 @@ fn refresh_roots(stage: &Path, owner: u32, mut restore: impl FnMut(&Path) -> Res
     Ok(())
 }
 
-fn restore(root: &Path, tool: &Path, cached: impl FnOnce(&File) -> bool) -> Result<()> {
+fn restore(root: &Path, tool: &Path, digest: impl FnOnce(&File) -> Result<()>) -> Result<()> {
     let dir = File::open(root)?;
-    // Keep guest filenames out of the switch log. Android does a physical,
-    // single-filesystem traversal and decides whether its saved digest matches.
-    let status = Command::new(tool)
+    let mut child = Command::new(tool)
         .arg("-R")
         .arg(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::piped())
+        .spawn()
         .context("running Android restorecon")?;
-    ensure!(status.success(), "restorecon failed ({status})");
+    // Toybox prints a path and errno. Drain other implementations' diagnostics
+    // too, but never buffer the whole walk or log guest-controlled names.
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut message = Vec::new();
+    let _ = stderr.by_ref().take(2048).read_to_end(&mut message);
+    let _ = io::copy(&mut stderr, &mut io::sink());
+    let status = child.wait()?;
+    if !status.success() {
+        let message = String::from_utf8_lossy(&message);
+        let reason = message.lines().filter_map(|line| line.rsplit_once(": ")).map(|(_, msg)| msg).find(|msg| {
+            matches!(
+                *msg,
+                "Permission denied"
+                    | "Operation not permitted"
+                    | "Operation not supported"
+                    | "Read-only file system"
+                    | "No space left on device"
+                    | "No such file or directory"
+                    | "Invalid argument"
+                    | "Input/output error"
+                    | "No data available"
+            )
+        });
+        anyhow::bail!("restorecon failed ({status}): {}", reason.unwrap_or("see Android SELinux log"));
+    }
     // libselinux can report a failed setxattr only to logcat and return success.
-    ensure!(cached(&dir), "no security.sehash after restorecon");
-    Ok(())
+    digest(&dir)
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
-fn cached(dir: &File) -> bool {
+fn digest_present(dir: &File) -> Result<()> {
     use std::os::fd::AsRawFd;
     // SAFETY: the descriptor is held open and a zero-size query needs no output buffer.
     let len = unsafe { libc::fgetxattr(dir.as_raw_fd(), c"security.sehash".as_ptr(), std::ptr::null_mut(), 0) };
-    len == 20
+    if len < 0 {
+        return Err(io::Error::last_os_error()).context("reading security.sehash");
+    }
+    ensure!(len == 20, "unexpected security.sehash length {len}");
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
-fn cached(_: &File) -> bool {
-    false
+fn digest_present(_: &File) -> Result<()> {
+    anyhow::bail!("security.sehash unavailable")
 }
 
 #[cfg(test)]
@@ -189,11 +216,19 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
-        restore(&root, &tool, |dir| dir.metadata().unwrap().ino() == root.metadata().unwrap().ino()).unwrap();
-        assert!(restore(&root, &tool, cached).unwrap_err().to_string().contains("security.sehash"));
-        fs::write(&tool, "#!/bin/sh\nexit 1\n").unwrap();
-        assert!(restore(&root, &tool, |_| true).is_err());
+        restore(&root, &tool, |dir| {
+            assert_eq!(dir.metadata()?.ino(), root.metadata()?.ino());
+            Ok(())
+        })
+        .unwrap();
+        assert!(restore(&root, &tool, digest_present).unwrap_err().to_string().contains("security.sehash"));
+        fs::write(&tool, "#!/bin/sh\necho 'restorecon: /private/guest-name: Permission denied' >&2\nexit 1\n").unwrap();
+        let error = restore(&root, &tool, |_| Ok(())).unwrap_err().to_string();
+        assert!(error.contains("Permission denied") && !error.contains("guest-name"), "{error}");
+        fs::write(&tool, "#!/bin/sh\necho 'restorecon: /guest: unknown private name' >&2\nexit 1\n").unwrap();
+        let error = restore(&root, &tool, |_| Ok(())).unwrap_err().to_string();
+        assert!(error.contains("exit status") && !error.contains("private"), "{error}");
         fs::remove_file(&tool).unwrap();
-        assert!(restore(&root, &tool, |_| true).is_err());
+        assert!(restore(&root, &tool, |_| Ok(())).is_err());
     }
 }
