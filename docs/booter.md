@@ -3494,9 +3494,10 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
 The guest's PF_ROUTE `RTM_GET` replies include the selected interface, route
 prefix and source address. Scoped queries select the longest matching prefix
 on the requested interface. A split tunnel has no implicit default route.
-Physical routes use the current uplink and connected Wi-Fi subnet. Missing
-routes return an error in the reply. These lookups leave Android's routes
-unchanged.
+Wi-Fi and cellular report a default route only when the selected interface
+has one. Local-only Wi-Fi can still reach its connected subnet when the
+subnet mask is known. Missing routes return an error in the reply. These
+lookups leave Android's routes unchanged.
 
 ### Native iKernel VPN shutdown
 

@@ -151,6 +151,10 @@ impl Default for NetIfInfo {
 }
 
 impl NetIfInfo {
+    fn has_ipv4_default(&self) -> bool {
+        self.addr != 0 && self.has_default
+    }
+
     fn wifi_link_local(&self) -> Option<([u8; 16], [u8; 16])> {
         (self.addr != 0 && self.has_ipv6_ll).then_some((self.ipv6_ll, MASK_IPV6_64))
     }
@@ -1310,7 +1314,7 @@ fn encode_rt_dump_v4(ifaces: &NetInterfaces, af: c_int, op: c_int, flags_arg: c_
         return out;
     }
     let append_default = |out: &mut Vec<u8>, idx: u16, iftype: u8, info: &NetIfInfo| {
-        if info.addr == 0 || !info.has_default {
+        if !info.has_ipv4_default() {
             return;
         }
         let flags: i32 = 0x1 | 0x40 | 0x800 | if info.gateway != 0 { 0x2 } else { 0 }; // UP, DONE, STATIC, [GATEWAY]
@@ -1767,15 +1771,20 @@ fn route_answer(ip: std::net::IpAddr, scope: u32, ifaces: &NetInterfaces) -> Opt
         let bits = u32::from_be_bytes(ifaces.wifi.mask.to_ne_bytes());
         let wifi_network = ifaces.wifi.addr & ifaces.wifi.mask;
         if ifaces.wifi.addr != 0
+            && ifaces.wifi.mask != 0
             && (scope == 0 || scope == IFINDEX_WIFI)
             && u32::from_ne_bytes(v4.octets()) & ifaces.wifi.mask == wifi_network
         {
             (IFINDEX_WIFI, bits.count_ones() as u8, IpAddr::from(wifi_network.to_ne_bytes()))
         } else {
             let index = if scope != 0 { scope } else { ifaces.primary_index };
-            // Only physical uplinks have an implicit default. A scoped tunnel
-            // lookup must match one of its installed routes.
-            if !matches!(index, IFINDEX_WIFI | IFINDEX_CELL) {
+            // Match the route dump even when a local-only link has a lease.
+            let uplink = match index {
+                IFINDEX_WIFI => &ifaces.wifi,
+                IFINDEX_CELL => &ifaces.cell,
+                _ => return None,
+            };
+            if !uplink.has_ipv4_default() {
                 return None;
             }
             (index, 0, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
@@ -2581,6 +2590,34 @@ mod tests {
     }
 
     #[test]
+    fn route_get_requires_a_default_for_off_link_physical_destinations() {
+        use std::net::IpAddr;
+        let mut ifaces = NetInterfaces {
+            wifi: NetIfInfo {
+                addr: u32::from_ne_bytes([192, 168, 1, 6]),
+                mask: u32::from_ne_bytes([255, 255, 255, 0]),
+                ..Default::default()
+            },
+            cell: NetIfInfo { addr: u32::from_ne_bytes([10, 1, 0, 2]), has_default: true, ..Default::default() },
+            primary_index: IFINDEX_CELL,
+            ..Default::default()
+        };
+        let remote = IpAddr::from([203, 0, 113, 1]);
+        let lan = IpAddr::from([192, 168, 1, 9]);
+        assert_eq!(route_answer(lan, IFINDEX_WIFI, &ifaces).unwrap().prefix, 24);
+        assert!(route_answer(remote, IFINDEX_WIFI, &ifaces).is_none());
+        assert_eq!(route_answer(remote, 0, &ifaces).unwrap().index, IFINDEX_CELL);
+
+        // Without a mask, en0 must not claim every address as a LAN peer.
+        ifaces.wifi.mask = 0;
+        assert!(route_answer(remote, IFINDEX_WIFI, &ifaces).is_none());
+        assert_eq!(route_answer(remote, 0, &ifaces).unwrap().index, IFINDEX_CELL);
+        ifaces.cell.has_default = false;
+        assert!(route_answer(remote, IFINDEX_CELL, &ifaces).is_none());
+        assert!(route_answer(remote, 0, &ifaces).is_none());
+    }
+
+    #[test]
     fn route_get_reports_interface_source_and_mask() {
         use std::net::IpAddr;
         let mut request = [0u8; 108];
@@ -2617,6 +2654,7 @@ mod tests {
         ifaces.wifi.addr = u32::from_ne_bytes([192, 168, 1, 6]);
         ifaces.wifi.mask = u32::from_ne_bytes([255, 255, 255, 0]);
         ifaces.wifi.gateway = u32::from_ne_bytes([192, 168, 1, 1]);
+        ifaces.wifi.has_default = true;
         ifaces.primary_index = IFINDEX_WIFI;
         let lan = route_answer(IpAddr::from([192, 168, 1, 1]), 0, &ifaces).unwrap();
         assert_eq!((lan.index, lan.prefix, lan.gateway), (IFINDEX_WIFI, 24, None));
