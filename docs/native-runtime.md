@@ -634,6 +634,26 @@ verify `iKernel root prepared` followed by a new `Preflight passed`, launchd
 survival, first scanout and a successful return to One UI. The next switch
 must reuse the root without extracting the image again.
 
+### Android boot and SELinux labels
+
+On the SM-S918B in [#681](https://github.com/akshaynexus/OneiOS/issues/681),
+Android's `post-fs-data` step spent over two minutes walking `/data` before
+zygote started. During [iKernel preparation](building.md#android-boot-after-ikernel-installation),
+the phone tool runs Android's `/system/bin/restorecon -R` separately on the verified
+default V54 root and verified copies in private firmware slots. This lets each
+tree finish independently of errors elsewhere under `/data`.
+[Android's SELinux library](https://android.googlesource.com/platform/external/selinux/+/refs/heads/main/libselinux/src/android/android_device.c)
+records a `security.sehash` digest of the matching file context rules. A matching
+digest lets `init` skip the directory and its descendants even if it still scans
+the rest of `/data`. A policy change can require a new scan.
+
+Host-tested only. The preparation log reports `Android restorecon cache present`
+when the command succeeds and the directory has a 20-byte digest. On successive
+Android boots, look for a shorter
+`restorecon --recursive --skip-ce /data` step and no further `Could not stat`
+lines beneath `ikernel-root`. Android may also log `Skipping restorecon on directory`
+for the root or one of its parents.
+
 ### Full resources and bounded realtime
 
 - **Full hardware resources (owner decision 2026-12-12):** before spawning any thread or child, `xnuhost` widens its

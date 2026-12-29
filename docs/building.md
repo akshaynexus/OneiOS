@@ -1222,6 +1222,26 @@ Do not erase a partial root, an existing `disks/` directory or interrupted `.ike
 to make a check pass. Preserve them and repair the installation or select hosted XNU.
 See [native startup](native-runtime.md#first-switch-and-loader-check) for the proof lines.
 
+#### Android boot after iKernel installation
+
+For an existing V54 installation, update the runtime and switch to iKernel once.
+Fresh installs include this step. Leave One UI running while Android checks the
+SELinux labels under `/data/local/tmp/oneios/ikernel-root` and any verified V54
+rollback copies. The first pass can take several minutes. The guest stays in place.
+Custom roots, storage measurements and `--check` skip this step.
+
+You can also apply the runtime update from the host with iOS stopped. For an
+SM-S918B, use the following command. Add `--repair` to retry the label check
+if the installed guest files are already current.
+
+```sh
+ONEIOS_IKERNEL_MODELS=SM-S918 oneios-tool phone --serial SERIAL ikernel prepare-v54
+```
+
+On later Android boots, `init` can [skip the guest tree](native-runtime.md#android-boot-and-selinux-labels)
+when the SELinux rules still match. If Android cannot save the cache, iKernel preparation
+can still finish, but the boot delay may persist.
+
 #### Native iOS storage
 
 In OneOS select **iOS → On this phone → iOS storage**. With every engine it shows what the iOS image, its data, the

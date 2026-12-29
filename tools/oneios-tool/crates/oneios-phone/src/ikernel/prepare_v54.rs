@@ -712,7 +712,8 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 let model = guest::android_model()?;
                 let os_build = install::root_build(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let payload = guest::Payload::load(stage, &config, &model, &os_build)?;
-                if !payload.current(&root)? {
+                let update = !payload.current(&root)?;
+                if update {
                     if check {
                         println!("iKernel root needs preparation before takeover (V54 guest update)");
                         return Ok(());
@@ -725,6 +726,11 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                     return Ok(());
                 }
                 if !check {
+                    // The payload stamp includes the runtime manifest. Revisit older installations
+                    // on update, but never repeat an uncached walk for routine storage measurements.
+                    if update || repair {
+                        upgrade::refresh_labels(stage);
+                    }
                     storage::prepare(&root)?;
                     // A reported or uncertain live session keeps its old trees.
                     if matches!(repair::live(stage), Ok(false)) {
@@ -804,6 +810,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
     disk_space(&lock.0, 2)?;
     storage::prepare(&tmp)?;
     publish(&work, &root)?;
+    upgrade::refresh_labels(stage);
     println!("iKernel root prepared");
     Ok(())
 }
@@ -898,6 +905,7 @@ fn local_from_firmware_locked(
                         return Ok(());
                     }
                     payload.install(stage, &root, &config)?;
+                    upgrade::refresh_labels(stage);
                     println!("iKernel guest updated");
                 }
                 if check && storage::stale(stage, &root)? {
@@ -986,6 +994,7 @@ fn local_from_firmware_locked(
     disk_space(&lock.0, 2)?;
     storage::prepare(&tmp)?;
     publish(&work, &root)?;
+    upgrade::refresh_labels(stage);
     println!("iKernel root prepared");
     Ok(())
 }

@@ -63,19 +63,19 @@ fn transfers(slot: &Path) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn no_mounts(stage: &Path) -> Result<()> {
+pub(super) fn no_mounts(stage: &Path) -> Result<()> {
     let stage = stage.to_str().context("stage path")?;
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
     let inside = mounts
         .lines()
         .filter_map(|l| l.split(' ').nth(4))
-        .any(|m| m.strip_prefix(stage).is_some_and(|rest| rest.starts_with('/')));
+        .any(|m| m == stage || m.strip_prefix(stage).is_some_and(|rest| rest.starts_with('/')));
     ensure!(!inside, "something is mounted in the OneiOS stage. Restart the phone first");
     Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn no_mounts(_: &Path) -> Result<()> {
+pub(super) fn no_mounts(_: &Path) -> Result<()> {
     Ok(())
 }
 
