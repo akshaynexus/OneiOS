@@ -98,9 +98,17 @@ pub(super) fn init_shm() {
     unsafe { *RELAY.get() = shm::make::<Relay>(1) };
 }
 
+static FALLBACK_RELAY: Relay = Relay::new();
+
 fn relay() -> &'static Relay {
-    // SAFETY: allocated once in init_shm before any guest forks; the arena address is shared by every process.
-    unsafe { &**RELAY.get() }
+    // SAFETY: allocated once in init_shm before any guest forks (the arena address is shared by every process);
+    // a host test that never called init_shm uses a process-local fallback.
+    let p = RELAY.load(Ordering::Acquire);
+    if p.is_null() {
+        &FALLBACK_RELAY
+    } else {
+        unsafe { &*p }
+    }
 }
 
 fn who() -> Vec<u8> {

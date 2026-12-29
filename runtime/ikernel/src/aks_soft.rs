@@ -834,7 +834,7 @@ mod tests {
         let cfg = encode_config();
         assert_eq!(cfg[0], 0x31);
         assert!(cfg.windows(3).any(|w| w == b"etp"));
-        assert!(cfg.windows(3).any(|w| w == b"guuid"));
+        assert!(cfg.windows(5).any(|w| w == b"guuid"));
 
         // Create a key, seal and unseal, then tamper the ciphertext.
         let req = |op: &str, extra: Vec<(Vec<u8>, Der)>| {
