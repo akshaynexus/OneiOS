@@ -2989,7 +2989,8 @@ signed device tree is absent from the image build cache. See [first switch](../.
 
 On Android, `prepare-v54` lets the system cache a digest of the SELinux rules for the
 verified default root. Android can then [skip the guest tree at boot](../../docs/building.md#android-boot-after-ikernel-installation).
-After updating the runtime, switch once or run preparation with iOS stopped.
+After updating the runtime, switch once or run `prepare-v54` with iOS stopped.
+The host CLI streams preparation output as the phone checks the roots.
 Fresh installs, guest updates, firmware staging and selection also cover verified
 V54 copies in private slots. The first pass can take several minutes. `--repair`
 retries the cache step. `--check` remains read-only.

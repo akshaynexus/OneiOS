@@ -168,8 +168,9 @@ pub(super) fn staged_volume_pins(stage: &Path, spec: V54Build) -> Result<[(Strin
     Ok([out.remove(0), out.remove(0)])
 }
 
-pub(super) fn remote(adb: &Adb, check: bool, repair: bool) -> Result<()> {
+fn remote(adb: &Adb, build: Option<&str>, check: bool, repair: bool) -> Result<()> {
     adb.refuse_in_session()?;
+    let build = build.map(|b| format!(" --build {b}")).unwrap_or_default();
     let option = if check {
         " --check"
     } else if repair {
@@ -177,12 +178,12 @@ pub(super) fn remote(adb: &Adb, check: bool, repair: bool) -> Result<()> {
     } else {
         ""
     };
-    let text = adb.root_ok(
-        &format!("{STAGE}/runtime/bin/oneios-tool phone ikernel prepare-v54 --local {STAGE}{option}"),
-        "preparing the native iKernel root",
-    )?;
-    print!("{text}");
-    Ok(())
+    let command = format!("{STAGE}/runtime/bin/oneios-tool phone ikernel prepare-v54 --local {STAGE}{build}{option}");
+    if check {
+        print!("{}", adb.root_ok(&command, "checking the native iKernel root")?);
+        return Ok(());
+    }
+    adb.root_stream(&command, "preparing the native iKernel root")
 }
 
 pub(super) fn remote_with_options(
@@ -200,18 +201,8 @@ pub(super) fn remote_with_options(
     if let Some(build) = build {
         ensure!(!repair, "--repair cannot be combined with --build");
         upgrade::build_arg(build).map_err(anyhow::Error::msg)?;
-        adb.refuse_in_session()?;
-        let check_flag = if check { " --check" } else { "" };
-        let text = adb.root_ok(
-            &format!(
-                "{STAGE}/runtime/bin/oneios-tool phone ikernel prepare-v54 --local {STAGE} --build {build}{check_flag}"
-            ),
-            "preparing the native iKernel root",
-        )?;
-        print!("{text}");
-        return Ok(());
     }
-    remote(adb, check, repair)
+    remote(adb, build, check, repair)
 }
 
 fn verify_device_tree_file(path: &Path, spec: V54Build) -> Result<()> {
@@ -365,7 +356,7 @@ pub(in crate::ikernel) fn remote_from_firmware(
         "checking existing iKernel root",
     )?;
     if probe.trim() == "PRESENT" {
-        return remote(adb, check, false);
+        return remote(adb, None, check, false);
     }
 
     let mut transfers: Vec<(String, PathBuf, u64, String)> = Vec::new();

@@ -1230,8 +1230,8 @@ SELinux labels under `/data/local/tmp/oneios/ikernel-root` and any verified V54
 rollback copies. The first pass can take several minutes. The guest stays in place.
 Custom roots, storage measurements and `--check` skip this step.
 
-You can also apply the runtime update from the host with iOS stopped. For an
-SM-S918B, use the following command. Add `--repair` to retry the label check
+With iOS stopped, you can also run preparation from the host and see output
+as it happens. For an SM-S918B, use the following command. Add `--repair` to retry the label check
 if the installed guest files are already current.
 
 ```sh
