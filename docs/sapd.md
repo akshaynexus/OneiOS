@@ -235,7 +235,10 @@ the runtime add-on and starts `com.oneios.fairplayd`. It accepts a `.fpauth` aut
 tables from hyperion-cs/appleseum). `POST /v1/fairplay/auto_enroll` takes the account's DSID and
 `X-Token`, posts `commerce/machine/authorize` with the daemon's own store GUID and GSA/AMD headers,
 unwraps the keybag and writes 16-byte `.cred` credentials into `/private/var/oneios/fairplay`.
-`GET /v1/fairplay/enroll_status` reports the state. With no external export, this is how the first
+`GET /v1/fairplay/enroll_status` reports the state. `oneios-anisetted` (apple-auth v0.1.6) also
+provisions the GSA profile for the iPhone ADI platform by default (`/reprovision?platform=mac|iphone`
+switches it) and serves `GET /login_code` for the self-2FA hook in `akd`
+(`+[AKAppleIDCodeGenerator generateLoginCode:]` returns that code). With no external export, this is how the first
 credential appears: `OneiOSFairPlayCompat.mm` observes `appstored`'s Store buy-host requests and
 asks `oneios-anisetted` to enroll once per DSID when `.fpdec_armed` is absent. `oneios-fairplayd`
 mirrors those `.cred` files into its own `credentials/` layout.

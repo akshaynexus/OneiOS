@@ -5,7 +5,7 @@
 //! A Rust port of AppleAuthStore's `scripts/build-anisetted.py` (no Python per
 //! CLAUDE.md). It cross-compiles, for the pinned arm64e iOS target:
 //!   1. MbedTLS 3.6.2 `libmbedcrypto.a` (cmake),
-//!   2. `apple-auth` v0.1.3 ADI/Store core (pinned commit, with the vendored
+//!   2. `apple-auth` v0.1.6 ADI/Store core (pinned commit, with the vendored
 //!      `apple-auth-store-v1-md.patch` applied as a separate patch) into
 //!      `libapple_auth_adi.a` (MIT),
 //!   3. the vendored `userland/anisette/fpdec.c` (`-DUNIXNU_FPDEC_LIBRARY_ONLY`),
@@ -30,8 +30,8 @@ use rayon::prelude::*;
 use super::{build_jobs, checked, output_text, IosEnv, Result};
 
 const APPLE_AUTH_REPO: &str = "https://github.com/apple-auth/apple-auth.git";
-const APPLE_AUTH_TAG: &str = "v0.1.3";
-const APPLE_AUTH_COMMIT: &str = "98c862f7bebc8283a9b87f1578e703f0765dc81d";
+const APPLE_AUTH_TAG: &str = "v0.1.6";
+const APPLE_AUTH_COMMIT: &str = "e8d4002c6eb51944d5aa05b0f45d035205939e0b";
 
 const MBEDTLS_URL: &str = "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2";
 const MBEDTLS_SHA256: &str = "8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca";

@@ -25,7 +25,7 @@ the connect budget. The S25 sign-in result remains unverified.
 | `auth_native.h` | MIT | Native account request matching from the same header |
 | `fpdec.c`, `fpdec.h` | MPL-2.0 | `anisetted/fpdec.c` / `.h` (offline FairPlay decryptor) |
 | `redwood/redwood_fp_enroll.{h,cpp}`, `redwood/redwood_fp_enroll_assets.h` | GPL-3.0-or-later | AppleAuthStore PR #12 (`39ff0b8`, `anisetted/redwood_fp_enroll.*`), from GIT-LINCC/nx789j-hakios-ios26; protocol tables from hyperion-cs/appleseum (Apache-2.0) — zero-VM FairPlay machine authorization (`kbsync` + `commerce/machine/authorize` + keybag -> 16-byte `.cred` credentials) |
-| `apple-auth-store-v1-md.patch` | (applies to apple-auth, MIT) | kept verbatim; applied to the pinned apple-auth checkout at build time |
+| `apple-auth-store-v1-md.patch` | (applies to apple-auth v0.1.6, MIT) | kept verbatim (AppleAuthStore PR #12: per-DSID Store provisioning + platform selection); applied to the pinned apple-auth checkout at build time |
 | `com.oneios.anisetted.plist` | MIT | `anisetted/org.unixnu.anisetted.plist`, adapted |
 | `entitlements.plist` | MIT | `anisetted/entitlements.plist` |
 | `tests/test_anisetted_http.c`, `tests/test_fpdec_crypto.c`, `tests/test_fp_enroll.cpp`, `tests/kb_vecs.h` | MIT / GPL-3.0-or-later (test) | `tests/`, adapted; `test_fp_enroll.cpp` from AppleAuthStore PR #12's `test_fp_enroll_host.py` |
@@ -48,6 +48,14 @@ still overriding.
 
 ## Network contract (loopback only, `127.0.0.1:6969`)
 
+- `GET /login_code` → `{code, counter, ttl, adi_platform}`: the 6-digit trusted-device code
+  derived clean-room from the provider's GSA `otp16 || mid60` (`SHA-1` low 64 bits `% 1000000`);
+  the compat shim's `AKAppleIDCodeGenerator generateLoginCode:` hook returns it as a number.
+- ADI platform: `apple-auth` v0.1.6 provisions a GrandSlam profile for the iPhone platform
+  (`ProfilePlatform::iphone`, client info `<iPhone18,2> <iPhone OS;27.0.1;24A446> ...`) by default,
+  or the Mac platform when `/private/var/oneios/adi_platform.txt` says `mac`; `GET /reprovision?platform=iphone|mac`
+  (or `platform=ios`) overrides it for that reset. `profile.bin`/`store_profile.bin` use the shared
+  `apple-auth-store-v1-md.patch` (v0.1.6: per-DSID Store provisioning and the platform fix).
 - `GET /`, `GET /v1/headers`, `GET /anisette` → Type 1 GrandSlam Anisette JSON
   (`X-Apple-I-MD`, `-MD-M`, `-MD-RINFO`, `-MD-LU`, `-SRL-NO`, `-Client-Time`,
   `-TimeZone`, `X-Apple-Locale`, `X-Mme-Device-Id`).
@@ -80,8 +88,8 @@ The daemon binds `INADDR_LOOPBACK` only.
 pinned arm64e iOS target:
 
 1. MbedTLS 3.6.2 → `libmbedcrypto.a` (cmake);
-2. the pinned `apple-auth` v0.1.3 (`98c862f`, `get-references.sh apple-auth`,
-   `docs/references.md`), with `apple-auth-store-v1-md.patch` applied, →
+2. the pinned `apple-auth` v0.1.6 (`e8d4002`, `get-references.sh apple-auth` /
+   `out/` cache, `docs/references.md`), with `apple-auth-store-v1-md.patch` applied, →
    `libapple_auth_adi.a`;
 3. `fpdec.c` (`-DUNIXNU_FPDEC_LIBRARY_ONLY`) and
    `redwood/redwood_fp_enroll.cpp` (MbedTLS 3.6.2 AES/MD5/SHA-1 only);

@@ -391,7 +391,7 @@ See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
 
 `oneios-tool build guest anisette [--out FILE] [--cache-dir DIR] [--pagesize 4096|16384] [--no-sign]`
 cross-compiles `oneios-anisetted` (`userland/anisette/`, `:6969` Anisette/ADI provider + in-process `fpdec`)
-against pinned `apple-auth` v0.1.3 (with `apple-auth-store-v1-md.patch`) and MbedTLS 3.6.2 into
+against pinned `apple-auth` v0.1.6 (with `apple-auth-store-v1-md.patch`) and MbedTLS 3.6.2 into
 `out/anisette/oneios-anisetted` by default, and ad-hoc signs it with `userland/anisette/entitlements.plist`.
 `build guest all` and `build all` run it by default (`--no-anisette` opts out) and copy the binary into
 `out/sapd/oneios-anisetted` when sapd is enabled so `build kit` and `image sapd-patch` stage it automatically.

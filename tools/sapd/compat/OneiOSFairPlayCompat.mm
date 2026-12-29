@@ -1027,6 +1027,81 @@ void activate_keybag_hooks(NSError **first) {
   }
 }
 
+// --- akd: self-2FA login code (AppleAuthStore PR #12, clean-room ADIGenerateOTPCode via /login_code)
+// +[AKAppleIDCodeGenerator generateLoginCode:] returns the 6-digit code derived from the provider's
+// GSA OTP; -[AKAppleIDPushHelperService _shouldProcessPushMessage:withAccount:] lets command 100
+// (ShowLoginCode) through while self-2FA is active. The live code is never logged.
+IMP g_orig_ak_codegen = nullptr;
+BOOL g_h_ak_codegen = NO;
+IMP g_orig_ak_push = nullptr;
+BOOL g_h_ak_push = NO;
+
+bool self_2fa_enabled() {
+  return access("/private/var/oneios/disable_self_2fa", F_OK) != 0 && oneios_signin_anisette_available();
+}
+
+bool fetch_login_code(uint32_t *out_code) {
+  if (out_code) *out_code = 0u;
+  if (!out_code) return false;
+  long status = 0;
+  NSDictionary *dict = oneios_signin_provider_request(@"GET", @"/login_code", nil, &status);
+  if (status != 200 || ![dict isKindOfClass:[NSDictionary class]]) return false;
+  id codeObj = dict[@"code"];
+  if (![codeObj isKindOfClass:[NSNumber class]]) return false;
+  int64_t raw = [(NSNumber *)codeObj longLongValue];
+  if (raw < 0 || raw > 999999) return false;
+  *out_code = (uint32_t)raw;
+  return true;
+}
+
+id hook_ak_generate_login_code(id self, SEL _cmd, NSError *__autoreleasing *errorOut) {
+  auto orig = reinterpret_cast<id (*)(id, SEL, NSError *__autoreleasing *)>(g_orig_ak_codegen);
+  if (self != nil && self_2fa_enabled()) {
+    uint32_t code = 0u;
+    if (fetch_login_code(&code)) {
+      if (errorOut) *errorOut = nil;
+      oneios_fairplay_note([NSString stringWithFormat:@"AKAppleIDCodeGenerator generateLoginCode -> local ADI ok"]);
+      return [NSNumber numberWithUnsignedInt:code];
+    }
+    oneios_fairplay_note(@"AKAppleIDCodeGenerator local /login_code unavailable, delegating to orig");
+  }
+  return orig ? orig(self, _cmd, errorOut) : nil;
+}
+
+BOOL hook_ak_should_process_push(id self, SEL _cmd, id message, id account) {
+  auto orig = reinterpret_cast<BOOL (*)(id, SEL, id, id)>(g_orig_ak_push);
+  if (message != nil) {
+    SEL cmd_sel = sel_registerName("command");
+    if ([message respondsToSelector:cmd_sel]) {
+      unsigned long long cmd = reinterpret_cast<unsigned long long (*)(id, SEL)>(objc_msgSend)(message, cmd_sel);
+      bool ani_on = oneios_signin_anisette_available();
+      bool self2fa = self_2fa_enabled();
+      if (ani_on && !self2fa && cmd == 100ULL) {
+        oneios_fairplay_note(@"suppress 2FA login-code push cmd=100 (self-2FA disabled)");
+        return NO;
+      }
+    }
+  }
+  return orig ? orig(self, _cmd, message, account) : NO;
+}
+
+void activate_self_2fa_hooks(NSError **first) {
+  Class gen = objc_getClass("AKAppleIDCodeGenerator");
+  if (gen) {
+    static const char *const kGenArgs[] = {"@", ":", "^@"};
+    (void)register_hook(object_getClass(gen), "generateLoginCode:", "@", kGenArgs, 3,
+                        reinterpret_cast<IMP>(hook_ak_generate_login_code), &g_orig_ak_codegen, &g_h_ak_codegen,
+                        @"+[AKAppleIDCodeGenerator generateLoginCode:]", first);
+  }
+  Class push = objc_getClass("AKAppleIDPushHelperService");
+  if (push) {
+    static const char *const kPushArgs[] = {"@", ":", "@", "@"};
+    (void)register_hook(push, "_shouldProcessPushMessage:withAccount:", "BOOL", kPushArgs, 4,
+                        reinterpret_cast<IMP>(hook_ak_should_process_push), &g_orig_ak_push, &g_h_ak_push,
+                        @"-[AKAppleIDPushHelperService _shouldProcessPushMessage:withAccount:]", first);
+  }
+}
+
 // --- OneiOS bridge: class-gated and ABI-checked hook registration ----------------------------------
 
 BOOL register_hook(Class target, const char *selectorName, const char *expectedRet, const char *const *expectedArgs,
@@ -1072,6 +1147,9 @@ BOOL oneios_appleid_activate_fairplay_install(NSError **error) {
     }
     if (roles & kOneiOSAppleIDRoleStore) {
       activate_keybag_hooks(&first);
+    }
+    if (strcmp(name, "akd") == 0) {
+      activate_self_2fa_hooks(&first);
     }
     if ((roles & kOneiOSAppleIDRoleStore) && strcmp(name, "appstored") == 0) {
       Class downloadTask = objc_getClass("AppInstallDownloadTask");
