@@ -25,18 +25,20 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    `127.0.0.1:6968`) alongside all four Apple ID / FairPlay compat shims.
    `oneios-tool sapd kit-fetch` also extracts and SHA-256 verifies Apple's `AOSKit_x86_64` NAC whitebox slice
    from the same `OSXUpd10.9.pkg` into `sapd-home/fp-engines/AOSKit_x86_64` for iCloud qualification (`/nac/sign`),
-   and `oneios-tool sapd native --runtime` stages it alongside CoreFP. The runtime can supply missing
-   compatibility libraries and start `oneios-anisetted` even before a kit is installed, unless disabled.
-   `oneios-tool image patches` flags a stale `sapd-kit` lacking `oneios-anisetted`
-   then the arm64 `AppleAccount_26A434` beside it (as `sapd nac-fetch` does, about 55 MB of ranged reads). sapd
-   prefers the second one; when it cannot be fetched the command says so and keeps the kit with AOSKit alone.
-   and `oneios-tool sapd native --runtime` stages it alongside CoreFP. If an existing phone's staged `sapd-kit` or
+   then the arm64 `AppleAccount_26A434` beside it (as `sapd nac-fetch` does, about 55 MB of ranged reads) and the
+   paired macOS 27.0.1 (`26A434`) `fairplayd_26A434` + `FairPlayIOKit_26A434` binaries (as `sapd fairplay-fetch`
+   does) into `sapd-home/fp-engines/`. sapd prefers `AppleAccount_26A434` for NAC and boots the paired FairPlay
+   Unicorn runtime in the background when both FairPlay files are staged; when optional assets cannot be fetched
+   the command warns and keeps the kit usable.
+   `oneios-tool sapd native --runtime` stages all verified `fp-engines` slices alongside CoreFP (up to 32 MiB per
+   asset) and prefers `/data/sapd-kit` over an older image add-on or overlay whenever the kit supplies
+   `oneios-anisetted`, `oneios-fairplayd`, NAC slices, or the paired FairPlay assets that the image lacks.
+   The runtime can supply missing compatibility libraries and start `oneios-anisetted` even before a kit is
+   installed, unless disabled. If an existing phone's staged `sapd-kit` or
    image add-on predates `oneios-anisetted` (or has no `sapd-kit` yet, unless explicitly disabled),
    `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted`,
    `oneios-fairplayd` and compat shims from the staged runtime's `gpuaddon` so Apple ID works on the
-   first boot after a runtime update without rebuilding the image, and prefers `/data/sapd-kit` over an
-   older image add-on or overlay whenever the kit supplies `oneios-anisetted`, `oneios-fairplayd` or
-   NAC slices (`AOSKit_x86_64` / `AppleAccount_26A434`) that the image lacks. `oneios-tool image patches`
+   first boot after a runtime update without rebuilding the image. `oneios-tool image patches`
    flags any stale `sapd-kit`, `image/kernel.kc.gpuaddon` or `image/overlay/userland/sapd` lacking
    `oneios-anisetted`, `oneios-fairplayd` or a NAC slice as `missing` so the OneOS app automatically
    refreshes it via `sapd-kit <dir> replace` (and recognizes `sapd-kit` once staged).
@@ -410,8 +412,25 @@ committed, CLAUDE.md). OneiOS implements both halves natively:
   assets are absent). `/health` reports the active SAP flavor in `"sap":{"flavor":"macos"|"android"}`.
   Host-tested offline only; phone-boot validation pending.
 
+- **Paired macOS FairPlay runtime (`tools/sapd/corefp/nac_arm64.{h,cpp}`, `src/fairplay_rt.rs`, `fairplay_fetch.rs`):**
+  runs the pinned macOS 27.0.1 (`26A434`) `FairPlayIOKit` kext (`0x700000000510`, kernel base `0xfffffe0007004000`,
+  with `DYLD_CHAINED_PTR_64_KERNEL_CACHE` relocation and software `IOAESAccelerator` AES-128-CBC) paired with
+  `fairplayd` (`0x600000000000`, paused at `CFRunLoopRun`) under Unicorn ARM64 (design adapted from
+  `londek/ipadecrypt` / `brunostjohn/ios-on-switch-lmao`'s `ModernADI`).
+  `oneios-tool sapd fairplay-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]` extracts and verifies
+  `fairplayd_26A434` (`17,389,744` B, SHA-256 `1e58d37e…`) from the IPSW SystemOS APFS volume and exports
+  `FairPlayIOKit_26A434` from `kernelcache.release.mac13j` (`IM4P` -> LZFSE -> `MH_FILESET` -> standalone Mach-O
+  with resolved kernel symbols).
+  When both files are staged in `fp-engines/`, `sapd` boots the pair in the background, reports its state under
+  `"fairplay"` in `GET /health` and `GET /fairplay/readyz`, and serves `POST /fairplay/mach` (accepting raw Mach
+  messages or `"FPME"` complex OOL envelopes) and `POST /fairplay/iokit` (IOKit selector + optional selector-26
+  indirect buffer).
+  Host-tested against Apple's live `26A434` IPSW extraction (`fairplay-fetch`) and live Unicorn boot + `"FPME"`
+  MIG 1204 dispatch (`0.43 s`); phone validation pending unless noted below.
+
 ```sh
-oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]  # extract & verify AppleAccount_26A434
+oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]       # extract & verify AppleAccount_26A434
+oneios-tool sapd fairplay-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]  # extract & verify fairplayd + FairPlayIOKit
 sapd nac-image status [--state-dir DIR]   # is the arm64 AppleAccount available (cache or staged)? + the pins
 sapd nac-image fetch  [--state-dir DIR]   # cache -> staged -> oneios-tool sapd nac-fetch; verify
 ```
@@ -562,20 +581,21 @@ union-mounts them at `/System/Library/Extensions/` (where Apple's Sandbox and Sy
     fallback recover — without it the requests racing the exit are lost with no failure signal and
     every Apple-auth flow stalls at loading.
     (`ONEIOS_FP_WATCH_ONLY=1` disables even the exit fallback; `ONEIOS_FP_FORCE_STUB=1` forces stub mode.)
-  - **Fast-fail MIG responder (automatic on older kernels without `com_apple_driver_FairPlayIOKit` /
-    `AvpFairPlayDriver`):** checks in to `com.apple.fairplayd` and `com.apple.fairplayd.versioned` on direct
-    per-port `mach_msg` worker threads (avoiding Protobox's Mach trap 20 denial), replies `KERN_FAILURE` while
-    calling `mach_msg_destroy()` to free complex OOL VM descriptors/vouchers on MIG `1200`/`1202` (preventing
-    per-RPC VM leaks), and rejects peers on `com.apple.fairplayd.xpc`. Static inspection of `24B156`
-    `fairplayd.H2` confirms its `com.apple.fairplayd.versioned` MIG subsystem defines only four routines
-    (`1200`–`1203`), where `1200` (`send=64`, complex 1 OOL -> `reply=212`, 2 descriptors) and `1202` (`send=84`,
-    complex 1 OOL -> complex OOL reply) are multiplexed FairPlay-obfuscated OOL RPCs; when stub fallback is
-    active, they stay honestly refused with `KERN_FAILURE`.
+  - **Sapd-backed MIG bridge + fast-fail fallback (automatic when `fairplayd.H2` exits prematurely or on kernels
+    without a working driver):** checks in to `com.apple.fairplayd` and `com.apple.fairplayd.versioned` on direct
+    per-port `mach_msg` worker threads (avoiding Protobox's Mach trap 20 denial). For each MIG request (including
+    complex OOL descriptors on `1200`/`1202`), it serializes an `"FPME"` envelope to `sapd`'s
+    `POST http://127.0.0.1:8099/fairplay/mach` and returns the emulated macOS `fairplayd` reply (including complex
+    OOL reply descriptors) to the caller. If `sapd` is unavailable, warming up, returns non-200, or
+    `ONEIOS_FP_FORCE_FASTFAIL=1` is set (rollback switch), it falls back immediately to replying `KERN_FAILURE`
+    while calling `mach_msg_destroy()` to free complex OOL VM descriptors/vouchers (preventing per-RPC VM leaks),
+    and rejects peers on `com.apple.fairplayd.xpc`.
 
 The companion is also the kernel relay's handler (2026-12-10): it opens the FairPlay service with the type
-`0x4f4e45` and services `OneiOSFairPlayRelayUserClient` (0 register, 1 next, 2 answer), so every call the
-bridge does not implement in software is decided in user space
-(kernel/patches/oneios-hosted/fairplay/README.md, "The user-space relay").
+`0x4f4e45` and services `OneiOSFairPlayRelayUserClient` (0 register, 1 next, 2 answer), forwarding unhandled
+IOKit selectors to `POST http://127.0.0.1:8099/fairplay/iokit` when `sapd`'s FairPlay runtime is ready (and
+falling back to `kIOReturnNotReady` when unavailable or `ONEIOS_FP_FORCE_FASTFAIL=1`;
+kernel/patches/oneios-hosted/fairplay/README.md, "The user-space relay").
 
 The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-out) plus 0121's
 `/private/var/oneios/enabled/sapd` marker. On a store without sapd the marker is absent and the patch is

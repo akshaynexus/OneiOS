@@ -43,6 +43,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -472,6 +473,8 @@ class Arm64Engine {
         bool running = false;
         std::exception_ptr failure;
     };
+
+    uc_engine *raw() const { return handle_; }
 
     static std::unique_ptr<Arm64Engine> create() {
         uc_engine *handle = nullptr;
@@ -1122,10 +1125,21 @@ class MachImage {
             cmd_off = cmd_end;
         }
 
+        bool found_base = false;
         for (const auto &seg : img.segments_) {
             if (seg.name == "__TEXT") {
                 img.base_ = seg.address;
+                found_base = true;
                 break;
+            }
+        }
+        if (!found_base) {
+            for (const auto &seg : img.segments_) {
+                if (seg.name == "__PAGEZERO" || seg.size == 0) continue;
+                if (!found_base || seg.address < img.base_) {
+                    img.base_ = seg.address;
+                    found_base = true;
+                }
             }
         }
         validate_segments(data.size(), img.segments_);
@@ -1258,6 +1272,27 @@ class MachImage {
             regions.push_back({r.first, sz});
         }
         return regions;
+    }
+
+    // Copies the segment file bytes without re-mapping (the caller pre-mapped padded ranges).
+    void load_segments_only(Arm64Engine &engine) const {
+        if (!prepared_) bail("Mach-O image must be prepared before loading");
+        Bytes buffer;
+        for (const auto &seg : segments_) {
+            if (seg.name == "__PAGEZERO" || seg.file_size == 0) continue;
+            uint64_t address = 0;
+            if (__builtin_add_overflow(loaded_base_, seg.address - base_, &address)) {
+                bail("segment relocated address overflows");
+            }
+            buffer.resize(static_cast<size_t>(std::min<uint64_t>(seg.file_size, kLoadChunk)));
+            for (uint64_t done = 0; done < seg.file_size;) {
+                uint64_t count = std::min<uint64_t>(seg.file_size - done, kLoadChunk);
+                MutableByteSpan chunk(buffer.data(), static_cast<size_t>(count));
+                read_prepared(seg.file_offset + done, chunk);
+                engine.mem_write(address + done, ByteSpan(chunk.data(), static_cast<size_t>(count)));
+                done += count;
+            }
+        }
     }
 
     void load(Arm64Engine &engine) const {
@@ -1466,6 +1501,153 @@ class MachImage {
     std::vector<std::pair<uint64_t, uint64_t>> patches_;
     bool prepared_ = false;
     uint64_t loaded_base_ = 0;
+
+ public:
+    // Binds every chained-fixup import to `resolve(name)` and rewrites every rebase to its
+    // slid vmaddr, so a standalone image can run outside dyld. Used by the fairplayd
+    // Unicorn boot (oneios_fairplay_uc_boot).
+    void apply_chained(Arm64Engine &engine, const SymbolResolver &resolve) {
+        const int64_t delta = static_cast<int64_t>(loaded_base_) - static_cast<int64_t>(base_);
+        std::vector<uint8_t> slot(8);
+        for (const auto &fx : fixups_.fixups) {
+            bool found = false;
+            uint64_t vmaddr = 0;
+            for (const auto &seg : segments_) {
+                if (fx.file_offset >= seg.file_offset && fx.file_offset < seg.file_offset + seg.file_size) {
+                    vmaddr = seg.address + (fx.file_offset - seg.file_offset);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) bail("chained fixup outside every segment");
+            uint64_t value = 0;
+            if (fx.bind) {
+                value = resolve(fixups_.imports.at(fx.import_idx).name);
+            } else {
+                // USERLAND24 rebases pack a vm offset from the image header; slide it too.
+                value = loaded_base_ + fx.target;
+                if (getenv("ONEIOS_FP_UC_DEBUG") && fx.target > (1ULL << 32)) {
+                    std::fprintf(stderr, "huge rebase target %llx at file %llx\n",
+                                 static_cast<unsigned long long>(fx.target),
+                                 static_cast<unsigned long long>(fx.file_offset));
+                }
+            }
+            uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(value) + fx.addend);
+            store_le64(slot.data(), target);
+            engine.mem_write(vmaddr + static_cast<uint64_t>(delta), ByteSpan(slot.data(), slot.size()));
+        }
+    }
+
+    size_t fixup_import_count() const { return fixups_.imports.size(); }
+
+    std::string fixup_import_name(size_t index) const { return fixups_.imports.at(index).name; }
+
+
+    uint64_t load_base() const { return loaded_base_; }
+
+    // Prepares the image to load at `slide_to` (away from GuestMachine's fixed mappings);
+    // apply_chained then rebases both binds' targets and the reloc targets by the same delta.
+    void prepare_at(uint64_t slide_to) {
+        if (prepared_) bail("Mach-O image is already prepared");
+        prepared_ = true;
+        loaded_base_ = slide_to;
+    }
+
+    bool contains_address(uint64_t address) const {
+        for (const auto &seg : segments_) {
+            if (seg.name == "__PAGEZERO" || seg.size == 0) continue;
+            if (address >= seg.address && (address - seg.address) < seg.size) return true;
+        }
+        return false;
+    }
+
+    // Relocate DYLD_CHAINED_PTR_64_KERNEL_CACHE pointers embedded in a standalone kext
+    // extracted from an MH_FILESET kernel collection (mirrors machimage/image.go).
+    void relocate_kernel_cache_pointers(Arm64Engine &engine, uint64_t kernel_base, const SymbolResolver &resolve) {
+        if (!prepared_) bail("Mach-O image must be prepared before kernel-cache relocation");
+        std::unordered_map<uint64_t, std::string> external_symbols;
+        {
+            size_t cmd_count = read_le_u32(source_, 16);
+            size_t cmds_size = read_le_u32(source_, 20);
+            size_t cmds_end = 32 + cmds_size;
+            size_t cursor = 32;
+            size_t sym_off = 0, sym_count = 0, str_off = 0, str_size = 0;
+            bool has_symtab = false;
+            for (size_t i = 0; i < cmd_count; ++i) {
+                uint32_t kind = read_le_u32(source_, cursor);
+                size_t sz = read_le_u32(source_, cursor + 4);
+                if (sz < 8 || cursor + sz > cmds_end) bail("invalid Mach-O load commands");
+                if (kind == 2u) {
+                    if (sz < 24) bail("truncated LC_SYMTAB command");
+                    sym_off = read_le_u32(source_, cursor + 8);
+                    sym_count = read_le_u32(source_, cursor + 12);
+                    str_off = read_le_u32(source_, cursor + 16);
+                    str_size = read_le_u32(source_, cursor + 20);
+                    has_symtab = true;
+                }
+                cursor += sz;
+            }
+            if (has_symtab && sym_count > 0) {
+                if (sym_count > (size_t(4) << 20)) bail("Mach-O has too many symbols");
+                size_t syms_bytes = 0, syms_end = 0, strs_end = 0;
+                if (__builtin_mul_overflow(sym_count, size_t(16), &syms_bytes) ||
+                    __builtin_add_overflow(sym_off, syms_bytes, &syms_end) || syms_end > source_.size() ||
+                    __builtin_add_overflow(str_off, str_size, &strs_end) || strs_end > source_.size()) {
+                    bail("Mach-O symbol table exceeds image");
+                }
+                ByteSpan syms = source_.subspan(sym_off, syms_bytes);
+                ByteSpan strs = source_.subspan(str_off, str_size);
+                for (size_t i = 0; i < sym_count; ++i) {
+                    const uint8_t *entry = syms.data() + i * 16;
+                    uint64_t val = le64(entry + 8);
+                    if (val == 0 || contains_address(val)) continue;
+                    size_t name_off = le32(entry);
+                    if (name_off >= strs.size()) continue;
+                    const uint8_t *tail = strs.data() + name_off;
+                    const void *nul = std::memchr(tail, 0, strs.size() - name_off);
+                    if (!nul) continue;
+                    size_t name_len = static_cast<size_t>(static_cast<const uint8_t *>(nul) - tail);
+                    if (name_len == 0) continue;
+                    external_symbols[val] = std::string(reinterpret_cast<const char *>(tail), name_len);
+                }
+            }
+        }
+
+        for (const auto &seg : segments_) {
+            if (seg.name == "__TEXT" || seg.name == "__TEXT_EXEC" || seg.name == "__LINKEDIT" ||
+                seg.name == "__PAGEZERO" || seg.file_size < 8) {
+                continue;
+            }
+            uint64_t seg_vm = 0;
+            if (seg.address < base_ || __builtin_add_overflow(loaded_base_, seg.address - base_, &seg_vm)) {
+                bail("kernel-cache segment address overflows");
+            }
+            Bytes buf = engine.mem_read(seg_vm, static_cast<size_t>(seg.file_size));
+            uint64_t rel_start = (seg.address % 4 != 0) ? (4 - (seg.address % 4)) : 0;
+            bool dirty = false;
+            for (uint64_t rel = rel_start; rel + 8 <= seg.file_size; rel += 4) {
+                uint64_t raw = le64(buf.data() + rel);
+                uint64_t target = raw & 0x3fffffffULL;
+                uint64_t cache_level = (raw >> 30) & 3ULL;
+                if (cache_level != 0 || target == 0) continue;
+                uint64_t original = 0;
+                if (__builtin_add_overflow(kernel_base, target, &original)) continue;
+                uint64_t relocated = 0;
+                if (contains_address(original)) {
+                    if (__builtin_add_overflow(loaded_base_, original - base_, &relocated)) {
+                        bail("kernel-cache internal pointer overflow");
+                    }
+                } else {
+                    auto it = external_symbols.find(original);
+                    if (it == external_symbols.end()) continue;
+                    relocated = resolve(it->second);
+                }
+                store_le64(buf.data() + rel, relocated);
+                dirty = true;
+            }
+            if (dirty) engine.mem_write(seg_vm, buf);
+        }
+    }
 };
 
 // ----------------------------------------------------------------------------
@@ -2820,6 +3002,2272 @@ void copy_cstr_field(char *dst, size_t dst_sz, const std::string &src) {
 }  // namespace oneios::nac_arm64
 
 // ----------------------------------------------------------------------------
+// Paired macOS 27.0.1 (26A434) FairPlayIOKit + fairplayd Unicorn ARM64 runtime
+//
+// Ported from the FairPlay kext + daemon core of ModernADI (londek/ipadecrypt
+// via brunostjohn/ios-on-switch-lmao): runs FairPlayIOKit at 0x700000000510
+// (kernelBase 0xfffffe0007004000) and fairplayd at 0x600000000000 (entry
+// +0x332040, pausing at CFRunLoopRun) with bidirectional IOKit <-> Mach RPC
+// dispatch and software IOAESAccelerator AES-128-CBC (key handle 0x89c).
+// ----------------------------------------------------------------------------
+
+namespace oneios::nac_arm64 {
+namespace {
+
+// Portable FIPS-197 AES-128 (encrypt + decrypt + CBC) for IOAESAccelerator emulation.
+class Aes128 {
+ public:
+    explicit Aes128(const uint8_t key[16]) {
+        static constexpr uint8_t kRcon[10] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36};
+        std::memcpy(rk_, key, 16);
+        for (int i = 4; i < 44; ++i) {
+            uint8_t t[4];
+            std::memcpy(t, rk_ + (i - 1) * 4, 4);
+            if (i % 4 == 0) {
+                uint8_t tmp = t[0];
+                t[0] = kSbox[t[1]] ^ kRcon[i / 4 - 1];
+                t[1] = kSbox[t[2]];
+                t[2] = kSbox[t[3]];
+                t[3] = kSbox[tmp];
+            }
+            for (int j = 0; j < 4; ++j) rk_[i * 4 + j] = rk_[(i - 4) * 4 + j] ^ t[j];
+        }
+    }
+
+    void encrypt_block(const uint8_t in[16], uint8_t out[16]) const {
+        uint8_t s[16];
+        std::memcpy(s, in, 16);
+        add_round_key(s, 0);
+        for (int r = 1; r <= 9; ++r) {
+            for (int i = 0; i < 16; ++i) s[i] = kSbox[s[i]];
+            shift_rows(s);
+            mix_columns(s);
+            add_round_key(s, r);
+        }
+        for (int i = 0; i < 16; ++i) s[i] = kSbox[s[i]];
+        shift_rows(s);
+        add_round_key(s, 10);
+        std::memcpy(out, s, 16);
+    }
+
+    void decrypt_block(const uint8_t in[16], uint8_t out[16]) const {
+        uint8_t s[16];
+        std::memcpy(s, in, 16);
+        add_round_key(s, 10);
+        for (int r = 9; r >= 1; --r) {
+            inv_shift_rows(s);
+            for (int i = 0; i < 16; ++i) s[i] = kInvSbox[s[i]];
+            add_round_key(s, r);
+            inv_mix_columns(s);
+        }
+        inv_shift_rows(s);
+        for (int i = 0; i < 16; ++i) s[i] = kInvSbox[s[i]];
+        add_round_key(s, 0);
+        std::memcpy(out, s, 16);
+    }
+
+ private:
+    static uint8_t xtime(uint8_t x) { return static_cast<uint8_t>((x << 1) ^ ((x & 0x80u) ? 0x1bu : 0u)); }
+    static uint8_t mul(uint8_t a, uint8_t b) {
+        uint8_t p = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (b & 1u) p ^= a;
+            a = xtime(a);
+            b >>= 1;
+        }
+        return p;
+    }
+    void add_round_key(uint8_t s[16], int round) const {
+        const uint8_t *k = rk_ + round * 16;
+        for (int i = 0; i < 16; ++i) s[i] ^= k[i];
+    }
+    static void shift_rows(uint8_t s[16]) {
+        uint8_t t = s[1];
+        s[1] = s[5];
+        s[5] = s[9];
+        s[9] = s[13];
+        s[13] = t;
+        std::swap(s[2], s[10]);
+        std::swap(s[6], s[14]);
+        t = s[15];
+        s[15] = s[11];
+        s[11] = s[7];
+        s[7] = s[3];
+        s[3] = t;
+    }
+    static void inv_shift_rows(uint8_t s[16]) {
+        uint8_t t = s[13];
+        s[13] = s[9];
+        s[9] = s[5];
+        s[5] = s[1];
+        s[1] = t;
+        std::swap(s[2], s[10]);
+        std::swap(s[6], s[14]);
+        t = s[3];
+        s[3] = s[7];
+        s[7] = s[11];
+        s[11] = s[15];
+        s[15] = t;
+    }
+    static void mix_columns(uint8_t s[16]) {
+        for (int c = 0; c < 4; ++c) {
+            uint8_t *p = s + c * 4;
+            uint8_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
+            uint8_t t = a0 ^ a1 ^ a2 ^ a3;
+            p[0] ^= t ^ xtime(a0 ^ a1);
+            p[1] ^= t ^ xtime(a1 ^ a2);
+            p[2] ^= t ^ xtime(a2 ^ a3);
+            p[3] ^= t ^ xtime(a3 ^ a0);
+        }
+    }
+    static void inv_mix_columns(uint8_t s[16]) {
+        for (int c = 0; c < 4; ++c) {
+            uint8_t *p = s + c * 4;
+            uint8_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
+            p[0] = mul(a0, 0x0e) ^ mul(a1, 0x0b) ^ mul(a2, 0x0d) ^ mul(a3, 0x09);
+            p[1] = mul(a0, 0x09) ^ mul(a1, 0x0e) ^ mul(a2, 0x0b) ^ mul(a3, 0x0d);
+            p[2] = mul(a0, 0x0d) ^ mul(a1, 0x09) ^ mul(a2, 0x0e) ^ mul(a3, 0x0b);
+            p[3] = mul(a0, 0x0b) ^ mul(a1, 0x0d) ^ mul(a2, 0x09) ^ mul(a3, 0x0e);
+        }
+    }
+
+    static constexpr uint8_t kSbox[256] = {
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+        0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+        0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+        0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+        0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+        0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+        0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+        0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+        0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+        0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+        0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+        0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+        0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+        0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+        0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+        0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+    };
+    static constexpr uint8_t kInvSbox[256] = {
+        0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+        0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+        0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+        0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+        0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+        0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+        0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+        0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+        0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+        0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+        0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+        0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+        0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+        0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+        0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+        0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+    };
+    uint8_t rk_[176] = {};
+};
+
+constexpr uint32_t kCommerceAesHandle = 0x89cu;
+
+// Emulates IOAESAccelerator for the macOS 27 FairPlayIOKit device-key handle (0x89c,
+// AES-128-CBC with zero 16-byte key, matching ioaes.go).
+void emulate_ioaes_cbc(ByteSpan src, ByteSpan iv, uint32_t op, ByteSpan key_data, Bytes &dst,
+                       std::array<uint8_t, 16> &out_iv) {
+    if (src.empty() || (src.size() % 16) != 0 || iv.size() != 16 || key_data.size() != 40) {
+        bail("invalid IOAES parameters");
+    }
+    uint32_t handle = le32(key_data.data() + 36);
+    if (handle != kCommerceAesHandle) {
+        bail("unsupported IOAES key handle " + hex_u64(handle));
+    }
+    const uint8_t zero_key[16] = {};
+    Aes128 aes(zero_key);
+    dst.resize(src.size());
+    uint8_t chain[16];
+    std::memcpy(chain, iv.data(), 16);
+    if (op == 0) {
+        for (size_t off = 0; off < src.size(); off += 16) {
+            uint8_t blk[16];
+            for (int i = 0; i < 16; ++i) blk[i] = src.data()[off + i] ^ chain[i];
+            aes.encrypt_block(blk, dst.data() + off);
+            std::memcpy(chain, dst.data() + off, 16);
+        }
+        std::memcpy(out_iv.data(), chain, 16);
+    } else if (op == 1) {
+        std::memcpy(out_iv.data(), src.data() + src.size() - 16, 16);
+        for (size_t off = 0; off < src.size(); off += 16) {
+            uint8_t dec[16];
+            aes.decrypt_block(src.data() + off, dec);
+            for (int i = 0; i < 16; ++i) dst[off + i] = dec[i] ^ chain[i];
+            std::memcpy(chain, src.data() + off, 16);
+        }
+    } else {
+        bail("unsupported IOAES operation " + std::to_string(op));
+    }
+}
+
+constexpr uint64_t kFpFakeHandle = UINT64_MAX;
+constexpr uint64_t kFpXpcDictType = 0xffff100000000001ULL;
+constexpr uint64_t kFpDaemonBase = 0x0000600000000000ULL;
+constexpr uint64_t kFpDaemonEntry = kFpDaemonBase + 0x332040ULL;
+// Preserve FairPlayIOKit's prelinked 0x510 page offset so ADRP references keep the same slide.
+constexpr uint64_t kFpKextBase = 0x0000700000000510ULL;
+constexpr uint64_t kFpKernelBase = 0xfffffe0007004000ULL;
+constexpr uint64_t kFpKextStart = kFpKextBase + 0x2bca984ULL;
+constexpr uint64_t kFpKextSetup = kFpKextBase + 0x2c67e50ULL;
+constexpr uint64_t kFpKextInit = kFpKextBase + 0x2bca714ULL;
+constexpr uint64_t kFpKextEntry = kFpKextBase + 0x2cf978cULL;
+constexpr uint64_t kFpKextStackProbeAddr = kFpKextBase + 0xb8c028ULL;
+constexpr uint64_t kFpKextStackProbeExpected = kFpKextBase + 0x2c66248ULL;
+
+struct FairPlayIoReply {
+    Bytes output;
+    Bytes indirect;
+    int32_t code = 0;
+};
+
+using FairPlayIoHandler = std::function<FairPlayIoReply(const Bytes &input, const Bytes &indirect, size_t out_cap)>;
+using FairPlayMachRpcHandler = std::function<Bytes(const Bytes &request, size_t receive_size)>;
+
+class FairPlayShims {
+ public:
+    static constexpr uint64_t kSlotSize = 16;
+    static constexpr uint64_t kMaxTransfer = 64ULL << 20;
+    static constexpr uint64_t kOnceDone = 0x4f4e4345ULL;
+
+    struct Allocation {
+        uint64_t size = 0;
+        uint64_t reserved = 0;
+    };
+    struct FreeBlock {
+        uint64_t address = 0;
+        uint64_t size = 0;
+    };
+    struct XpcObj {
+        Bytes data;
+        uint64_t data_addr = 0;
+        bool has_data = false;
+        int refs = 1;
+        bool pinned = false;
+    };
+
+    using ShimFn = std::function<void(const HookContext &, FairPlayShims &)>;
+    struct Entry {
+        std::string name;
+        ShimFn fn;
+    };
+
+    explicit FairPlayShims(bool pause_run_loop) : pause_run_loop_(pause_run_loop) {
+        register_memory_services();
+        register_platform_services();
+    }
+
+    void install(Arm64Engine &engine) {
+        if (installed_) bail("FairPlay guest services are already installed");
+        engine_ = &engine;
+        engine.mem_map(kShimBase, static_cast<size_t>(kShimSize));
+        Bytes code(static_cast<size_t>(kShimCodeSize), 0);
+        for (size_t slot = 0; slot < code.size(); slot += kSlotSize) store_le32(code.data() + slot, 0xd65f03c0u);
+        engine.mem_write(kShimBase, code);
+        for (const auto &kv : pending_data_) engine.mem_write(kv.first, kv.second);
+        pending_data_.clear();
+        installed_ = true;
+        engine.add_code_hook(kShimBase, kShimBase + kShimCodeSize - 1,
+                             [this](const HookContext &ctx, uint64_t address, uint32_t) {
+                                 std::string failure;
+                                 try {
+                                     dispatch(ctx, address);
+                                     return;
+                                 } catch (const std::exception &e) {
+                                     failure = e.what();
+                                 } catch (...) {
+                                     failure = "unknown FairPlay guest service failure";
+                                 }
+                                 if (!fault_) fault_ = std::move(failure);
+                                 try {
+                                     ctx.stop();
+                                 } catch (...) {
+                                 }
+                             });
+    }
+
+    uint64_t resolve(const std::string &name) {
+        if (auto it = symbols_.find(name); it != symbols_.end()) return it->second;
+        return add_fn(name, [name](const HookContext &, FairPlayShims &) {
+            bail("FairPlay guest called unsupported import " + name);
+        });
+    }
+
+    void set_host_uuid(const std::array<uint8_t, 16> &uuid) { host_uuid_ = uuid; }
+    void set_fairplay_handler(FairPlayIoHandler h) { fairplay_handler_ = std::move(h); }
+    void set_mach_rpc_handler(FairPlayMachRpcHandler h) { mach_rpc_handler_ = std::move(h); }
+
+    bool paused_run_loop() const { return paused_run_loop_; }
+    void reset_call_state() {
+        fault_.reset();
+        paused_run_loop_ = false;
+    }
+    std::optional<std::string> take_fault() {
+        std::optional<std::string> f = std::move(fault_);
+        fault_.reset();
+        return f;
+    }
+    struct CfMachPortEntry {
+        uint64_t handle = 0;
+        uint32_t port = 0;
+        uint64_t callback = 0;
+        uint64_t info = 0;
+    };
+
+    const CfMachPortEntry *lookup_mach_port(uint32_t port) const {
+        auto it = cf_port_by_num_.find(port);
+        return it != cf_port_by_num_.end() ? &it->second : nullptr;
+    }
+
+    uint64_t mach_port_callback() const { return mach_port_callback_; }
+    uint64_t mach_port_info() const { return mach_port_info_; }
+    void clear_mach_reply() { mach_message_reply_.clear(); }
+    const Bytes &mach_reply() const { return mach_message_reply_; }
+    bool is_allocated(uint64_t address) const { return allocations_.count(address) > 0; }
+    void release_host(Arm64Engine &eng, uint64_t address) {
+        auto it = allocations_.find(address);
+        if (it == allocations_.end()) return;
+        Allocation alloc = it->second;
+        write_zeros(eng, address, alloc.reserved);
+        allocations_.erase(it);
+        free_blocks_.push_back(FreeBlock{address, alloc.reserved});
+        std::sort(free_blocks_.begin(), free_blocks_.end(),
+                  [](const FreeBlock &a, const FreeBlock &b) { return a.address < b.address; });
+        std::vector<FreeBlock> merged;
+        merged.reserve(free_blocks_.size());
+        for (const FreeBlock &blk : free_blocks_) {
+            if (!merged.empty() && merged.back().address + merged.back().size == blk.address) {
+                merged.back().size += blk.size;
+            } else {
+                merged.push_back(blk);
+            }
+        }
+        while (!merged.empty()) {
+            const FreeBlock &last = merged.back();
+            if (last.address + last.size != kHeapBase + heap_cursor_) break;
+            heap_cursor_ -= last.size;
+            merged.pop_back();
+        }
+        free_blocks_ = std::move(merged);
+    }
+
+    uint64_t allocate(uint64_t size) {
+        if (size > kMaxTransfer) bail("FairPlay guest allocation exceeds limit");
+        uint64_t reserved = (std::max<uint64_t>(size, 1) + 15) & ~uint64_t(15);
+        for (size_t i = 0; i < free_blocks_.size(); ++i) {
+            FreeBlock &blk = free_blocks_[i];
+            if (blk.size < reserved) continue;
+            uint64_t addr = blk.address;
+            blk.address += reserved;
+            blk.size -= reserved;
+            if (blk.size == 0) free_blocks_.erase(free_blocks_.begin() + static_cast<std::ptrdiff_t>(i));
+            allocations_[addr] = Allocation{size, reserved};
+            return addr;
+        }
+        if (reserved > (kHeapSize > heap_cursor_ ? kHeapSize - heap_cursor_ : 0)) bail("FairPlay guest heap exhausted");
+        uint64_t addr = kHeapBase + heap_cursor_;
+        heap_cursor_ += reserved;
+        allocations_[addr] = Allocation{size, reserved};
+        return addr;
+    }
+
+    uint64_t allocate_aligned(uint64_t size, uint64_t alignment) {
+        if (size > kMaxTransfer) bail("FairPlay guest allocation exceeds limit");
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) bail("invalid allocation alignment");
+        uint64_t reserved = (std::max<uint64_t>(size, 1) + (alignment - 1)) & ~(alignment - 1);
+        uint64_t cursor = (heap_cursor_ + (alignment - 1)) & ~(alignment - 1);
+        if (cursor > kHeapSize || reserved > kHeapSize - cursor) bail("FairPlay guest heap exhausted");
+        uint64_t addr = kHeapBase + cursor;
+        heap_cursor_ = cursor + reserved;
+        allocations_[addr] = Allocation{size, reserved};
+        return addr;
+    }
+
+ private:
+    uint64_t add_fn(const std::string &name, ShimFn fn) {
+        if (auto it = symbols_.find(name); it != symbols_.end()) return it->second;
+        uint64_t end = 0;
+        if (__builtin_add_overflow(code_cursor_, kSlotSize, &end) || end > kShimBase + kShimCodeSize) {
+            bail("FairPlay guest service code area is full");
+        }
+        uint64_t addr = code_cursor_;
+        code_cursor_ = end;
+        symbols_.emplace(name, addr);
+        entries_.push_back(Entry{name, std::move(fn)});
+        return addr;
+    }
+
+    void add_aliases(std::initializer_list<const char *> names, ShimFn fn) {
+        for (const char *n : names) add_fn(n, fn);
+    }
+
+    uint64_t add_data(const std::string &name, ByteSpan bytes) {
+        if (auto it = symbols_.find(name); it != symbols_.end()) return it->second;
+        uint64_t addr = (data_cursor_ + 7) & ~uint64_t(7);
+        uint64_t end = 0;
+        if (__builtin_add_overflow(addr, static_cast<uint64_t>(std::max<size_t>(bytes.size(), 8)), &end) ||
+            end > kShimBase + kShimSize) {
+            bail("FairPlay guest service data area is full");
+        }
+        data_cursor_ = end;
+        symbols_.emplace(name, addr);
+        if (installed_ && engine_) {
+            engine_->mem_write(addr, bytes);
+        } else {
+            pending_data_.emplace_back(addr, Bytes(bytes.begin(), bytes.end()));
+        }
+        return addr;
+    }
+
+    static uint64_t arg(const HookContext &ctx, int index) {
+        if (index >= 0 && index < 8) return ctx.reg_read(kRegX0 + index);
+        if (index < 0) bail("negative guest argument index");
+        uint64_t sp = ctx.reg_read(kRegSp);
+        Bytes b = ctx.mem_read(sp + static_cast<uint64_t>(index - 8) * 8, 8);
+        return le64(b.data());
+    }
+
+    static uint32_t rd32(const HookContext &ctx, uint64_t addr) {
+        Bytes b = ctx.mem_read(addr, 4);
+        return le32(b.data());
+    }
+
+    static uint64_t rd64(const HookContext &ctx, uint64_t addr) {
+        Bytes b = ctx.mem_read(addr, 8);
+        return le64(b.data());
+    }
+
+    static void wr32(const HookContext &ctx, uint64_t addr, uint32_t val) {
+        uint8_t b[4];
+        store_le32(b, val);
+        ctx.mem_write(addr, ByteSpan(b, 4));
+    }
+
+    static void wr64(const HookContext &ctx, uint64_t addr, uint64_t val) {
+        uint8_t b[8];
+        store_le64(b, val);
+        ctx.mem_write(addr, ByteSpan(b, 8));
+    }
+
+    static std::string read_cstr(const HookContext &ctx, uint64_t addr) {
+        constexpr uint64_t kLimit = 4096;
+        std::string out;
+        uint64_t off = 0;
+        while (off < kLimit) {
+            uint64_t pos = 0;
+            if (__builtin_add_overflow(addr, off, &pos)) bail("guest string address overflows");
+            uint64_t page_left = 4096 - (pos & 4095);
+            uint64_t count = std::min(page_left, kLimit - off);
+            Bytes chunk = ctx.mem_read(pos, static_cast<size_t>(count));
+            for (uint8_t c : chunk) {
+                if (c == 0) return out;
+                out.push_back(static_cast<char>(c));
+            }
+            off += count;
+        }
+        bail("guest string exceeds 4096 bytes");
+    }
+
+    static size_t checked_sz(uint64_t v) {
+        if (v > kMaxTransfer) bail("FairPlay guest transfer size exceeds limit");
+        return static_cast<size_t>(v);
+    }
+
+    void release(const HookContext &ctx, uint64_t address) {
+        auto it = allocations_.find(address);
+        if (it == allocations_.end()) bail("free unknown pointer " + hex_u64(address));
+        Allocation alloc = it->second;
+        write_zeros(ctx, address, alloc.reserved);
+        allocations_.erase(it);
+        free_blocks_.push_back(FreeBlock{address, alloc.reserved});
+        std::sort(free_blocks_.begin(), free_blocks_.end(),
+                  [](const FreeBlock &a, const FreeBlock &b) { return a.address < b.address; });
+        std::vector<FreeBlock> merged;
+        merged.reserve(free_blocks_.size());
+        for (const FreeBlock &blk : free_blocks_) {
+            if (!merged.empty() && merged.back().address + merged.back().size == blk.address) {
+                merged.back().size += blk.size;
+            } else {
+                merged.push_back(blk);
+            }
+        }
+        while (!merged.empty()) {
+            const FreeBlock &last = merged.back();
+            if (last.address + last.size != kHeapBase + heap_cursor_) break;
+            heap_cursor_ -= last.size;
+            merged.pop_back();
+        }
+        free_blocks_ = std::move(merged);
+    }
+
+    void invoke_callback(const HookContext &ctx, uint64_t initializer) {
+        uint64_t ret = ctx.reg_read(kRegX30);
+        uint64_t completion = symbols_.at("callback.complete");
+        callback_returns_.push_back(ret);
+        ctx.reg_write(kRegX30, completion);
+        ctx.reg_write(kRegPc, initializer);
+    }
+
+    uint64_t new_xpc_object(const Bytes *data, bool pinned = false) {
+        uint64_t id = ++xpc_next_;
+        XpcObj obj;
+        if (data) {
+            obj.data = *data;
+            obj.has_data = true;
+        }
+        obj.pinned = pinned;
+        xpc_objects_.emplace(id, std::move(obj));
+        return id;
+    }
+
+    void release_xpc_object(const HookContext &ctx, uint64_t id) {
+        auto it = xpc_objects_.find(id);
+        if (it == xpc_objects_.end() || it->second.pinned) return;
+        if (it->second.data_addr != 0) {
+            try {
+                release(ctx, it->second.data_addr);
+            } catch (...) {
+            }
+            it->second.data_addr = 0;
+        }
+        xpc_objects_.erase(it);
+    }
+
+    static bool is_adi_state_path(const std::string &path) { return path == "/var/db/fpsd/adi/adi.pb"; }
+
+    uint64_t create_kernel_buffer_descriptor(const HookContext &ctx, uint64_t buffer, uint64_t capacity) {
+        if (buffer_vtable_ == 0) {
+            uint64_t unhandled = add_fn("$IOBufferMemoryDescriptor.unhandled", [](const HookContext &c, FairPlayShims &) {
+                bail("unsupported IOMemoryDescriptor virtual method from " + hex_u64(c.reg_read(kRegX30)));
+            });
+            uint64_t prepare = add_fn("$IOBufferMemoryDescriptor.prepare", [](const HookContext &c, FairPlayShims &) {
+                uint64_t desc = arg(c, 0);
+                uint64_t buf = rd64(c, desc + 8);
+                uint64_t cap = rd64(c, desc + 16);
+                c.reg_write(kRegX0, (buf == 0 || cap == 0 || cap > kMaxTransfer) ? 3ULL : 0ULL);
+            });
+            uint64_t complete =
+                add_fn("$IOBufferMemoryDescriptor.complete", [](const HookContext &c, FairPlayShims &) { c.reg_write(kRegX0, 0); });
+            uint64_t address_fn = add_fn("$IOBufferMemoryDescriptor.getVirtualAddress",
+                                         [](const HookContext &c, FairPlayShims &) {
+                                             uint64_t desc = arg(c, 0);
+                                             c.reg_write(kRegX0, rd64(c, desc + 8));
+                                         });
+            auto xfer = [](const HookContext &c, bool is_write) {
+                uint64_t desc = arg(c, 0);
+                uint64_t off = arg(c, 1);
+                uint64_t addr = arg(c, 2);
+                uint64_t len = arg(c, 3);
+                uint64_t buf = rd64(c, desc + 8);
+                uint64_t cap = rd64(c, desc + 16);
+                if (off > cap || len > cap - off || len > kMaxTransfer) {
+                    c.reg_write(kRegX0, 0);
+                    return;
+                }
+                uint64_t src = is_write ? addr : (buf + off);
+                uint64_t dst = is_write ? (buf + off) : addr;
+                Bytes data = c.mem_read(src, static_cast<size_t>(len));
+                c.mem_write(dst, data);
+                c.reg_write(kRegX0, len);
+            };
+            uint64_t read_fn =
+                add_fn("$IOMemoryDescriptor.readBytes", [xfer](const HookContext &c, FairPlayShims &) { xfer(c, false); });
+            uint64_t write_fn =
+                add_fn("$IOMemoryDescriptor.writeBytes", [xfer](const HookContext &c, FairPlayShims &) { xfer(c, true); });
+            uint64_t release_fn =
+                add_fn("$IOBufferMemoryDescriptor.release", [](const HookContext &c, FairPlayShims &) { c.reg_write(kRegX0, 0); });
+            Bytes vtable(0x1000, 0);
+            for (size_t off = 0; off < vtable.size(); off += 8) store_le64(vtable.data() + off, unhandled);
+            store_le64(vtable.data() + 0x28, release_fn);
+            store_le64(vtable.data() + 0xc8, read_fn);
+            store_le64(vtable.data() + 0xd0, write_fn);
+            store_le64(vtable.data() + 0xd8, prepare);
+            store_le64(vtable.data() + 0xe0, complete);
+            store_le64(vtable.data() + 0x148, address_fn);
+            store_le64(vtable.data() + 0x218, prepare);
+            store_le64(vtable.data() + 0x220, complete);
+            store_le64(vtable.data() + 0x308, address_fn);
+            buffer_vtable_ = add_data("kernel.iobuffer.vtable", vtable);
+        }
+        uint64_t desc = allocate(24);
+        wr64(ctx, desc, buffer_vtable_);
+        wr64(ctx, desc + 8, buffer);
+        wr64(ctx, desc + 16, capacity);
+        return desc;
+    }
+
+    void register_memory_services() {
+        add_aliases({"_malloc", "_IOMalloc", "_IOMallocData"},
+                    [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.allocate(arg(ctx, 0))); });
+        add_fn("_IOMallocAligned", [](const HookContext &ctx, FairPlayShims &s) {
+            ctx.reg_write(kRegX0, s.allocate_aligned(arg(ctx, 0), arg(ctx, 1)));
+        });
+        add_fn("_IOMallocTypeImpl", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t view = arg(ctx, 0);
+            uint32_t sz = rd32(ctx, view + 44) & 0x00ffffffu;
+            ctx.reg_write(kRegX0, s.allocate(sz));
+        });
+        add_aliases({"_IOMallocTypeVarImpl", "_OSObject_typed_operator_new"},
+                    [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.allocate(arg(ctx, 1))); });
+        add_aliases({"_IOLockAlloc", "_IORWLockAlloc"}, [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t p = s.allocate(8);
+            wr64(ctx, p, 0);
+            ctx.reg_write(kRegX0, p);
+        });
+        add_fn("_malloc_good_size", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t sz = std::max<uint64_t>(arg(ctx, 0), 1);
+            ctx.reg_write(kRegX0, (sz + 15) & ~uint64_t(15));
+        });
+        add_fn("_malloc_size", [](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.allocations_.find(arg(ctx, 0));
+            ctx.reg_write(kRegX0, it == s.allocations_.end() ? 0ULL : it->second.reserved);
+        });
+        add_fn("_calloc", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t count = arg(ctx, 0), elem = arg(ctx, 1), total = 0;
+            if (__builtin_mul_overflow(count, elem, &total)) bail("calloc overflow");
+            uint64_t p = s.allocate(total);
+            if (total != 0) write_zeros(ctx, p, total);
+            ctx.reg_write(kRegX0, p);
+        });
+        add_aliases({"_realloc", "_reallocf"}, [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t old = arg(ctx, 0), sz = arg(ctx, 1);
+            if (old == 0) {
+                ctx.reg_write(kRegX0, s.allocate(sz));
+                return;
+            }
+            auto it = s.allocations_.find(old);
+            if (it == s.allocations_.end()) bail("realloc unknown pointer " + hex_u64(old));
+            Allocation prev = it->second;
+            if (sz <= prev.reserved) {
+                it->second.size = sz;
+                ctx.reg_write(kRegX0, old);
+                return;
+            }
+            uint64_t p = s.allocate(sz);
+            Bytes bytes = ctx.mem_read(old, static_cast<size_t>(prev.size));
+            ctx.mem_write(p, bytes);
+            s.release(ctx, old);
+            ctx.reg_write(kRegX0, p);
+        });
+        add_aliases({"_free", "_IOFree", "_IOFreeAligned", "_IOFreeData", "_IOLockFree", "_IORWLockFree",
+                     "_OSObject_typed_operator_delete"},
+                    [](const HookContext &ctx, FairPlayShims &s) {
+                        uint64_t p = arg(ctx, 0);
+                        if (p != 0) {
+                            if (s.is_allocated(p)) {
+                                s.release(ctx, p);
+                            } else {
+                                std::fprintf(stderr, "sapd[fairplay]: ignoring free of unknown pointer %s\n",
+                                             hex_u64(p).c_str());
+                            }
+                        }
+                        ctx.reg_write(kRegX0, 0);
+                    });
+        add_aliases({"_IOFreeTypeImpl", "_IOFreeTypeVarImpl"}, [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t p = arg(ctx, 1);
+            if (p != 0) {
+                if (s.is_allocated(p)) {
+                    s.release(ctx, p);
+                } else {
+                    std::fprintf(stderr, "sapd[fairplay]: ignoring typed free of unknown pointer %s\n",
+                                 hex_u64(p).c_str());
+                }
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_mmap", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t len = arg(ctx, 1);
+            try {
+                uint64_t p = s.allocate_aligned(len, 4096);
+                write_zeros(ctx, p, len);
+                ctx.reg_write(kRegX0, p);
+            } catch (...) {
+                ctx.reg_write(kRegX0, UINT64_MAX);
+            }
+        });
+        add_fn("_munmap", [](const HookContext &ctx, FairPlayShims &s) {
+            try {
+                s.release(ctx, arg(ctx, 0));
+                ctx.reg_write(kRegX0, 0);
+            } catch (...) {
+                ctx.reg_write(kRegX0, UINT64_MAX);
+            }
+        });
+        add_fn("_vm_allocate", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t field = arg(ctx, 1), sz = arg(ctx, 2);
+            try {
+                uint64_t p = s.allocate_aligned(sz, 4096);
+                write_zeros(ctx, p, sz);
+                wr64(ctx, field, p);
+                ctx.reg_write(kRegX0, 0);
+            } catch (...) {
+                ctx.reg_write(kRegX0, 3);
+            }
+        });
+        add_fn("_vm_deallocate", [](const HookContext &ctx, FairPlayShims &s) {
+            try {
+                s.release(ctx, arg(ctx, 1));
+                ctx.reg_write(kRegX0, 0);
+            } catch (...) {
+                ctx.reg_write(kRegX0, 1);
+            }
+        });
+        add_aliases({"_memcpy", "_memmove"}, [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t dst = arg(ctx, 0), src = arg(ctx, 1), len = arg(ctx, 2);
+            size_t n = checked_sz(len);
+            if (n != 0) {
+                Bytes b = ctx.mem_read(src, n);
+                ctx.mem_write(dst, b);
+            }
+            ctx.reg_write(kRegX0, dst);
+        });
+        add_fn("___memcpy_chk", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t dst = arg(ctx, 0), src = arg(ctx, 1), len = arg(ctx, 2), cap = arg(ctx, 3);
+            if (len > cap) bail("checked copy exceeds destination");
+            size_t n = checked_sz(len);
+            if (n != 0) {
+                Bytes b = ctx.mem_read(src, n);
+                ctx.mem_write(dst, b);
+            }
+            ctx.reg_write(kRegX0, dst);
+        });
+        add_fn("_memset", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t dst = arg(ctx, 0), val = arg(ctx, 1), len = arg(ctx, 2);
+            size_t n = checked_sz(len);
+            if (n != 0) {
+                Bytes b(n, static_cast<uint8_t>(val & 0xffu));
+                ctx.mem_write(dst, b);
+            }
+            ctx.reg_write(kRegX0, dst);
+        });
+        add_fn("___memset_chk", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t dst = arg(ctx, 0), val = arg(ctx, 1), len = arg(ctx, 2), cap = arg(ctx, 3);
+            if (len > cap) bail("checked fill exceeds destination");
+            size_t n = checked_sz(len);
+            if (n != 0) {
+                Bytes b(n, static_cast<uint8_t>(val & 0xffu));
+                ctx.mem_write(dst, b);
+            }
+            ctx.reg_write(kRegX0, dst);
+        });
+        add_fn("___bzero", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t dst = arg(ctx, 0), len = arg(ctx, 1);
+            size_t n = checked_sz(len);
+            if (n != 0) write_zeros(ctx, dst, n);
+            ctx.reg_write(kRegX0, dst);
+        });
+        add_fn("_memcmp", [](const HookContext &ctx, FairPlayShims &) {
+            size_t n = checked_sz(arg(ctx, 2));
+            if (n == 0) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            Bytes a = ctx.mem_read(arg(ctx, 0), n);
+            Bytes b = ctx.mem_read(arg(ctx, 1), n);
+            int cmp = std::memcmp(a.data(), b.data(), n);
+            ctx.reg_write(kRegX0, static_cast<uint64_t>(static_cast<int64_t>(cmp)));
+        });
+        add_fn("_strcmp", [](const HookContext &ctx, FairPlayShims &) {
+            std::string a = read_cstr(ctx, arg(ctx, 0));
+            std::string b = read_cstr(ctx, arg(ctx, 1));
+            int cmp = a < b ? -1 : (a > b ? 1 : 0);
+            ctx.reg_write(kRegX0, static_cast<uint64_t>(static_cast<int64_t>(cmp)));
+        });
+        add_fn("_strncmp", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t left = arg(ctx, 0), right = arg(ctx, 1), len = arg(ctx, 2);
+            (void)checked_sz(len);
+            for (uint64_t off = 0; off < len;) {
+                uint64_t la = left + off, ra = right + off;
+                uint64_t chunk = std::min({len - off, 4096 - (la & 4095), 4096 - (ra & 4095)});
+                Bytes a = ctx.mem_read(la, static_cast<size_t>(chunk));
+                Bytes b = ctx.mem_read(ra, static_cast<size_t>(chunk));
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (a[i] != b[i]) {
+                        ctx.reg_write(kRegX0, static_cast<uint64_t>(static_cast<int64_t>(int(a[i]) - int(b[i]))));
+                        return;
+                    }
+                    if (a[i] == 0) {
+                        ctx.reg_write(kRegX0, 0);
+                        return;
+                    }
+                }
+                off += chunk;
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_strlen", [](const HookContext &ctx, FairPlayShims &) {
+            ctx.reg_write(kRegX0, read_cstr(ctx, arg(ctx, 0)).size());
+        });
+        add_fn("_strnlen", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t addr = arg(ctx, 0), limit = arg(ctx, 1);
+            if (limit > kMaxTransfer) bail("strnlen limit exceeds maximum");
+            for (uint64_t off = 0; off < limit;) {
+                uint64_t chunk = std::min(limit - off, 4096 - ((addr + off) & 4095));
+                Bytes b = ctx.mem_read(addr + off, static_cast<size_t>(chunk));
+                for (size_t i = 0; i < b.size(); ++i) {
+                    if (b[i] == 0) {
+                        ctx.reg_write(kRegX0, off + i);
+                        return;
+                    }
+                }
+                off += chunk;
+            }
+            ctx.reg_write(kRegX0, limit);
+        });
+    }
+
+    void register_platform_services() {
+        auto ret_const = [](uint64_t v) -> ShimFn {
+            return [v](const HookContext &ctx, FairPlayShims &) { ctx.reg_write(kRegX0, v); };
+        };
+        auto ret_unchanged = [](const HookContext &, FairPlayShims &) {};
+
+        add_aliases({"_CFBundleGetMainBundle", "_CFUUIDCreateString", "_IORegistryEntryFromPath",
+                     "_IORegistryEntrySearchCFProperty", "_getenv", "_pthread_self",
+                     "_CFFileDescriptorEnableCallBacks", "_CFFileDescriptorInvalidate", "_CFFileSecuritySetMode",
+                     "_CFRunLoopAddSource", "_CFURLCopyResourcePropertyForKey", "_CFURLSetResourcePropertyForKey",
+                     "_CSBackupIsItemExcluded", "_CSBackupSetItemExcluded", "_IOObjectRelease", "_IOLockLock",
+                     "_IOLockUnlock", "_IOLockWakeup", "_IORWLockRead", "_IORWLockWrite", "_IORWLockUnlock",
+                     "_lck_mtx_lock", "_lck_mtx_unlock", "_lck_rw_lock_exclusive", "_lck_rw_unlock_exclusive",
+                     "_chmod", "_fchmod", "_fcntl", "_fcntl$UNIX2003", "_kevent",
+                     "_lockf", "_pthread_mutex_lock", "_pthread_mutex_unlock", "_pthread_mutex_init",
+                     "_pthread_mutex_destroy", "_pthread_rwlock_init", "_pthread_rwlock_init$UNIX2003",
+                     "_pthread_rwlock_destroy", "_pthread_rwlock_rdlock", "_pthread_rwlock_rdlock$UNIX2003",
+                     "_pthread_rwlock_unlock", "_pthread_rwlock_unlock$UNIX2003", "_pthread_rwlock_wrlock",
+                     "_pthread_rwlock_wrlock$UNIX2003", "_pthread_set_qos_class_self_np", "_pthread_detach",
+                     "_CFRunLoopStop", "_getpid", "_getuid", "_notify_post", "_ptrace", "_sched_yield", "_signal",
+                     "_umask", "_os_release", "_xpc_connection_activate", "_xpc_connection_cancel",
+                     "_xpc_connection_resume", "_xpc_connection_set_target_queue", "_xpc_dictionary_set_bool",
+                     "_xpc_dictionary_set_int64", "_xpc_dictionary_set_string", "_xpc_dictionary_set_uint64",
+                     "_xpc_dictionary_set_value", "_xpc_transaction_begin", "_xpc_transaction_end", "_IOLog",
+                     "_IOLogv", "_notify_cancel", "_atexit", "_audit_token_to_euid", "_mach_msg_destroy",
+                     "_mach_msg_destroy_from_kernel_proper", "_mach_port_deallocate", "_mach_port_insert_right",
+                     "_mig_dealloc_reply_port", "_mig_deallocate", "_mig_put_reply_port", "_os_log_impl",
+                     "__os_log_impl", "_xpc_add_bundle", "_xpc_connection_send_message", "_xpc_dictionary_get_value",
+                     "_xpc_int64_get_value", "_voucher_mach_msg_set", "_bootpolicy_default_policy_volume_path_value",
+                     "_bootpolicy_root_volume_uuid_value", "_objc_autoreleasePoolPop", "_objc_release",
+                     "_objc_alloc", "_objc_msgSendSuper2", "_objc_opt_isKindOfClass", "_MGCopyAnswer",
+                     "_SecCertificateCreateWithData", "_SecCertificateCopyProperties",
+                     "_SecCertificateCopySubjectPublicKeyInfoSHA256Digest", "_SecCmsMessageContentLevelCount",
+                     "_SecCmsMessageContentLevel", "_SecCmsMessageGetContent", "_SecCmsMessageDestroy",
+                     "_SecCmsContentInfoGetContent", "_SecCmsContentInfoGetContentTypeTag",
+                     "_SecCmsSignedDataGetCertificateList", "_SecPolicyCreateWithProperties",
+                     "_SecCmsDecoderDestroy"},
+                    ret_const(0));
+        add_aliases({"_SecCmsDecoderCreate", "_SecCmsDecoderUpdate", "_SecCmsDecoderFinish",
+                     "_SecTrustCreateWithCertificates", "_SecTrustSetPolicies", "_SecTrustSetAnchorCertificates",
+                     "_SecTrustSetAnchorCertificatesOnly", "_SecTrustSetVerifyDate", "_SecTrustEvaluate"},
+                    ret_const(static_cast<uint64_t>(static_cast<uint32_t>(-50))));
+        add_aliases({"_CFFileDescriptorCreate", "_CFFileDescriptorCreateRunLoopSource",
+                     "_CFMachPortCreateRunLoopSource", "_CFRunLoopGetCurrent", "_CFRunLoopGetMain",
+                     "_CFURLCreateFromFileSystemRepresentation", "_DADiskCopyDescription", "_DADiskCreateFromBSDName",
+                     "_DASessionCreate", "_IORegistryEntryCreateCFProperty", "_dispatch_get_global_queue",
+                     "_dispatch_queue_create", "_dispatch_queue_create_with_target", "_os_transaction_create",
+                     "_xpc_connection_create", "_SecTaskCreateWithAuditToken", "_SecTaskCopyValueForEntitlement",
+                     "_IOServiceMatching", "_IOBSDNameMatching"},
+                    ret_const(kFpFakeHandle));
+        add_aliases({"_CFNumberGetTypeID", "_IOServiceGetMatchingService", "_mig_get_reply_port",
+                     "_os_log_type_enabled", "_objc_autoreleasePoolPush"},
+                    ret_const(1));
+        add_aliases({"_CFStringGetTypeID"}, ret_const(2));
+        add_aliases({"_CFDictionaryGetTypeID"}, ret_const(3));
+        add_aliases({"_CFBooleanGetTypeID"}, ret_const(4));
+        add_aliases({"_CFDataGetTypeID"}, ret_const(5));
+        add_aliases({"_CFArrayGetTypeID"}, ret_const(6));
+        add_aliases({"_CFFileDescriptorGetNativeDescriptor"}, ret_const(6));
+        add_aliases({"_CFStringGetSystemEncoding"}, ret_const(0x08000100u));
+        add_aliases({"_statfs", "_statfs$INODE64", "_sysctl"}, ret_const(UINT64_MAX));
+        add_aliases({"___chkstk_darwin", "____chkstk_darwin", "__ZN9IOService15serviceMatchingEPKcP12OSDictionary",
+                     "_objc_retain", "_objc_autorelease", "_objc_opt_class"},
+                    ret_unchanged);
+        add_fn("_CFBooleanGetValue", [](const HookContext &ctx, FairPlayShims &) {
+            ctx.reg_write(kRegX0, arg(ctx, 0) == (kFpFakeHandle - 1) ? 0ULL : 1ULL);
+        });
+        add_fn("_CFGetTypeID", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t h = arg(ctx, 0);
+            if (s.cf_dicts_.count(h)) {
+                ctx.reg_write(kRegX0, 3);
+            } else if (h == kFpFakeHandle - 1) {
+                ctx.reg_write(kRegX0, 4);
+            } else if (s.cf_datas_.count(h)) {
+                ctx.reg_write(kRegX0, 5);
+            } else if (s.cf_arrays_.count(h)) {
+                ctx.reg_write(kRegX0, 6);
+            } else if (s.cf_strings_.count(h)) {
+                ctx.reg_write(kRegX0, 2);
+            } else {
+                ctx.reg_write(kRegX0, 1);
+            }
+        });
+        add_fn("_CFRelease", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t h = arg(ctx, 0);
+            if (auto it = s.cf_datas_.find(h); it != s.cf_datas_.end()) {
+                if (it->second.guest_addr != 0 && s.is_allocated(it->second.guest_addr)) {
+                    s.release(ctx, it->second.guest_addr);
+                }
+                s.cf_datas_.erase(it);
+            } else if (auto pit = s.cf_mach_ports_.find(h); pit != s.cf_mach_ports_.end()) {
+                s.cf_port_by_num_.erase(pit->second.port);
+                s.cf_mach_ports_.erase(pit);
+            } else if (s.cf_arrays_.erase(h) > 0 || s.cf_dicts_.erase(h) > 0) {
+            } else if (s.cf_strings_.erase(h) > 0) {
+                if (s.is_allocated(h)) s.release(ctx, h);
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_CFMachPortCreate", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t callback = arg(ctx, 1);
+            uint64_t context = arg(ctx, 2);
+            uint64_t should_free = arg(ctx, 3);
+            uint64_t info = 0;
+            if (context != 0) {
+                try {
+                    info = rd64(ctx, context + 8);
+                } catch (...) {
+                    info = 0;
+                }
+            }
+            if (should_free != 0) {
+                uint8_t zero = 0;
+                ctx.mem_write(should_free, ByteSpan(&zero, 1));
+            }
+            uint64_t handle = ++s.cf_next_;
+            uint32_t port = ++s.next_mach_port_;
+            CfMachPortEntry entry{handle, port, callback, info};
+            s.cf_mach_ports_[handle] = entry;
+            s.cf_port_by_num_[port] = entry;
+            ctx.reg_write(kRegX0, handle);
+        });
+        add_fn("_CFMachPortGetPort", [](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.cf_mach_ports_.find(arg(ctx, 0));
+            ctx.reg_write(kRegX0, it != s.cf_mach_ports_.end() ? static_cast<uint64_t>(it->second.port) : 1ULL);
+        });
+        add_fn("_CFMachPortInvalidate", [](const HookContext &ctx, FairPlayShims &s) {
+            if (auto it = s.cf_mach_ports_.find(arg(ctx, 0)); it != s.cf_mach_ports_.end()) {
+                s.cf_port_by_num_.erase(it->second.port);
+                s.cf_mach_ports_.erase(it);
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_CFDataCreate", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t src = arg(ctx, 1);
+            size_t len = checked_sz(arg(ctx, 2));
+            CfData d;
+            if (len > 0 && src != 0) {
+                d.bytes = ctx.mem_read(src, len);
+                d.guest_addr = s.allocate(len);
+                ctx.mem_write(d.guest_addr, d.bytes);
+            }
+            uint64_t handle = ++s.cf_next_;
+            s.cf_datas_.emplace(handle, std::move(d));
+            ctx.reg_write(kRegX0, handle);
+        });
+        add_fn("_CFDataGetBytePtr", [](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.cf_datas_.find(arg(ctx, 0));
+            ctx.reg_write(kRegX0, it != s.cf_datas_.end() ? it->second.guest_addr : 0ULL);
+        });
+        add_fn("_CFDataGetLength", [](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.cf_datas_.find(arg(ctx, 0));
+            ctx.reg_write(kRegX0, it != s.cf_datas_.end() ? static_cast<uint64_t>(it->second.bytes.size()) : 0ULL);
+        });
+        add_fn("_CFDataGetBytes", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t h = arg(ctx, 0), loc = arg(ctx, 1), len = arg(ctx, 2), dst = arg(ctx, 3);
+            auto it = s.cf_datas_.find(h);
+            if (it != s.cf_datas_.end() && dst != 0 && loc <= it->second.bytes.size() &&
+                len <= it->second.bytes.size() - loc && len > 0) {
+                ctx.mem_write(dst, ByteSpan(it->second.bytes.data() + loc, static_cast<size_t>(len)));
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_CFArrayCreateMutable", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t handle = ++s.cf_next_;
+            s.cf_arrays_.emplace(handle, std::vector<uint64_t>{});
+            ctx.reg_write(kRegX0, handle);
+        });
+        add_fn("_CFArrayAppendValue", [](const HookContext &ctx, FairPlayShims &s) {
+            if (auto it = s.cf_arrays_.find(arg(ctx, 0)); it != s.cf_arrays_.end()) {
+                it->second.push_back(arg(ctx, 1));
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_CFArrayGetCount", [](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.cf_arrays_.find(arg(ctx, 0));
+            ctx.reg_write(kRegX0, it != s.cf_arrays_.end() ? static_cast<uint64_t>(it->second.size()) : 0ULL);
+        });
+        add_fn("_CFArrayGetValueAtIndex", [](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.cf_arrays_.find(arg(ctx, 0));
+            uint64_t idx = arg(ctx, 1);
+            ctx.reg_write(kRegX0, (it != s.cf_arrays_.end() && idx < it->second.size()) ? it->second[idx] : 0ULL);
+        });
+        add_fn("_CFDictionaryCreateMutable", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t handle = ++s.cf_next_;
+            s.cf_dicts_.emplace(handle, std::vector<std::pair<uint64_t, uint64_t>>{});
+            ctx.reg_write(kRegX0, handle);
+        });
+        add_fn("_CFDictionaryCreateCopy", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t src = arg(ctx, 1);
+            uint64_t handle = ++s.cf_next_;
+            if (auto it = s.cf_dicts_.find(src); it != s.cf_dicts_.end()) {
+                s.cf_dicts_.emplace(handle, it->second);
+            } else {
+                s.cf_dicts_.emplace(handle, std::vector<std::pair<uint64_t, uint64_t>>{});
+            }
+            ctx.reg_write(kRegX0, handle);
+        });
+        add_fn("_CFDictionaryAddValue", [](const HookContext &ctx, FairPlayShims &s) {
+            if (auto it = s.cf_dicts_.find(arg(ctx, 0)); it != s.cf_dicts_.end()) {
+                uint64_t k = arg(ctx, 1), v = arg(ctx, 2);
+                bool exists = false;
+                for (const auto &kv : it->second) {
+                    if (kv.first == k) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) it->second.emplace_back(k, v);
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_CFDictionaryContainsKey", [](const HookContext &ctx, FairPlayShims &s) {
+            if (auto it = s.cf_dicts_.find(arg(ctx, 0)); it != s.cf_dicts_.end()) {
+                uint64_t k = arg(ctx, 1);
+                for (const auto &kv : it->second) {
+                    if (kv.first == k) {
+                        ctx.reg_write(kRegX0, 1);
+                        return;
+                    }
+                }
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_CFDictionaryGetValue", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t h = arg(ctx, 0), k = arg(ctx, 1);
+            if (auto it = s.cf_dicts_.find(h); it != s.cf_dicts_.end()) {
+                for (const auto &kv : it->second) {
+                    if (kv.first == k) {
+                        ctx.reg_write(kRegX0, kv.second);
+                        return;
+                    }
+                }
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            ctx.reg_write(kRegX0, kFpFakeHandle);
+        });
+        add_fn("_CFEqual", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t a = arg(ctx, 0), b = arg(ctx, 1);
+            if (a == b) {
+                ctx.reg_write(kRegX0, 1);
+                return;
+            }
+            auto da = s.cf_datas_.find(a), db = s.cf_datas_.find(b);
+            if (da != s.cf_datas_.end() && db != s.cf_datas_.end()) {
+                ctx.reg_write(kRegX0, da->second.bytes == db->second.bytes ? 1ULL : 0ULL);
+                return;
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_CFStringGetLength", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t h = arg(ctx, 0);
+            if (s.cf_strings_.count(h)) {
+                try {
+                    ctx.reg_write(kRegX0, read_cstr(ctx, h).size());
+                    return;
+                } catch (...) {
+                }
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_CFStringGetMaximumSizeForEncoding", [](const HookContext &ctx, FairPlayShims &) {
+            ctx.reg_write(kRegX0, arg(ctx, 0) * 4 + 1);
+        });
+        add_fn("_CFStringCreateWithFormat", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t fmt = arg(ctx, 2);
+            std::string text;
+            if (fmt != 0 && fmt != kFpFakeHandle) {
+                try {
+                    text = read_cstr(ctx, fmt);
+                } catch (...) {
+                }
+            }
+            uint64_t p = s.allocate(text.size() + 1);
+            ctx.mem_write(p, ByteSpan(reinterpret_cast<const uint8_t *>(text.c_str()), text.size() + 1));
+            s.cf_strings_.insert(p);
+            ctx.reg_write(kRegX0, p);
+        });
+        add_fn("_CFGregorianDateGetAbsoluteTime", [](const HookContext &ctx, FairPlayShims &) {
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_pthread_create", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t tid = arg(ctx, 0);
+            if (tid != 0) wr64(ctx, tid, 1);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_pthread_get_qos_class_np", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t qos = arg(ctx, 1), rel = arg(ctx, 2);
+            if (qos != 0) wr32(ctx, qos, 0x15u);
+            if (rel != 0) wr32(ctx, rel, 0u);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_strtol", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t nptr = arg(ctx, 0), endptr = arg(ctx, 1);
+            int base = static_cast<int>(arg(ctx, 2));
+            std::string s = read_cstr(ctx, nptr);
+            char *end = nullptr;
+            long val = std::strtol(s.c_str(), &end, base);
+            if (endptr != 0) {
+                uint64_t consumed = end ? static_cast<uint64_t>(end - s.c_str()) : 0;
+                wr64(ctx, endptr, nptr + consumed);
+            }
+            ctx.reg_write(kRegX0, static_cast<uint64_t>(val));
+        });
+        add_fn("_xpc_copy_description", [](const HookContext &ctx, FairPlayShims &s) {
+            static constexpr const char kDesc[] = "{}";
+            uint64_t p = s.allocate(sizeof(kDesc));
+            ctx.mem_write(p, ByteSpan(reinterpret_cast<const uint8_t *>(kDesc), sizeof(kDesc)));
+            ctx.reg_write(kRegX0, p);
+        });
+        add_fn("_csr_get_active_config", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t out = arg(ctx, 0);
+            if (out != 0) wr32(ctx, out, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_bootpolicy_get_security_mode", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t out = arg(ctx, 0);
+            if (out != 0) wr32(ctx, out, 1);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_aliases({"_strcpy", "___strcpy_chk"}, [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t dst = arg(ctx, 0), src = arg(ctx, 1);
+            std::string s = read_cstr(ctx, src);
+            ctx.mem_write(dst, ByteSpan(reinterpret_cast<const uint8_t *>(s.c_str()), s.size() + 1));
+            ctx.reg_write(kRegX0, dst);
+        });
+        add_fn("_xpc_dictionary_create",
+               [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.new_xpc_object(nullptr)); });
+
+        add_fn("_CFRunLoopRun", [](const HookContext &ctx, FairPlayShims &s) {
+            if (!s.pause_run_loop_) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            s.paused_run_loop_ = true;
+            ctx.reg_write(kRegX0, 0);
+            ctx.reg_write(kRegPc, kReturnAddress);
+            ctx.stop();
+        });
+        add_fn("_CFMachPortCreateWithPort", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t callback = arg(ctx, 2);
+            uint64_t context = arg(ctx, 3);
+            uint64_t should_free = arg(ctx, 4);
+            s.mach_port_callback_ = callback;
+            s.mach_port_context_ = context;
+            if (context != 0) {
+                try {
+                    s.mach_port_info_ = rd64(ctx, context + 8);
+                } catch (...) {
+                    s.mach_port_info_ = 0;
+                }
+            }
+            if (should_free != 0) {
+                uint8_t zero = 0;
+                ctx.mem_write(should_free, ByteSpan(&zero, 1));
+            }
+            ctx.reg_write(kRegX0, kFpFakeHandle);
+        });
+        add_fn("_CFStringCreateWithCString", [](const HookContext &ctx, FairPlayShims &) {
+            std::string v = read_cstr(ctx, arg(ctx, 1));
+            if (v == "IOPlatformSerialNumber" || v == "IOPlatformUUID" || v == "board-id") {
+                ctx.reg_write(kRegX0, kFpFakeHandle);
+            } else {
+                ctx.reg_write(kRegX0, 0);
+            }
+        });
+        add_fn("_CFStringCreateWithCStringNoCopy",
+               [](const HookContext &ctx, FairPlayShims &) { ctx.reg_write(kRegX0, arg(ctx, 1)); });
+        add_fn("_CFStringGetCString", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t val_addr = arg(ctx, 0), buf = arg(ctx, 1), cap = arg(ctx, 2);
+            if (buf == 0 || cap == 0) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            std::string v;
+            if (val_addr != 0 && val_addr != kFpFakeHandle) {
+                try {
+                    v = read_cstr(ctx, val_addr);
+                } catch (...) {
+                }
+            }
+            if (v.size() + 1 > cap) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            ctx.mem_write(buf, ByteSpan(reinterpret_cast<const uint8_t *>(v.c_str()), v.size() + 1));
+            ctx.reg_write(kRegX0, 1);
+        });
+        add_fn("_CFNumberGetValue", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t addr = arg(ctx, 2);
+            if (addr != 0) wr32(ctx, addr, 3184554750u);
+            ctx.reg_write(kRegX0, 1);
+        });
+        add_fn("__ZN9IOService14waitForServiceEP12OSDictionaryP13mach_timespec",
+               [](const HookContext &ctx, FairPlayShims &s) {
+                   std::string name = read_cstr(ctx, arg(ctx, 0));
+                   if (name != "IOAESAccelerator") {
+                       ctx.reg_write(kRegX0, 0);
+                       return;
+                   }
+                   if (s.aes_service_ != 0) {
+                       ctx.reg_write(kRegX0, s.aes_service_);
+                       return;
+                   }
+                   uint64_t unhandled = s.add_fn("$IOAESAccelerator.unhandled",
+                                                 [](const HookContext &c, FairPlayShims &) { c.reg_write(kRegX0, 0); });
+                   uint64_t retain = s.add_fn("$IOAESAccelerator.retain", [](const HookContext &, FairPlayShims &) {});
+                   uint64_t perform = s.add_fn("$IOAESAccelerator.performAES", [](const HookContext &c, FairPlayShims &) {
+                       uint64_t src_desc = arg(c, 1);
+                       uint64_t dst_desc = arg(c, 2);
+                       uint64_t len = arg(c, 3);
+                       uint64_t iv_addr = arg(c, 4);
+                       uint64_t op = arg(c, 5);
+                       uint64_t key_addr = arg(c, 6);
+                       uint64_t src_off = arg(c, 7);
+                       uint64_t dst_off = arg(c, 8);
+                       if (len == 0 || len > kMaxTransfer || (len % 16) != 0) {
+                           c.reg_write(kRegX0, 3);
+                           return;
+                       }
+                       uint64_t src_base = rd64(c, src_desc + 8), src_cap = rd64(c, src_desc + 16);
+                       uint64_t dst_base = rd64(c, dst_desc + 8), dst_cap = rd64(c, dst_desc + 16);
+                       if (src_off > src_cap || len > src_cap - src_off || dst_off > dst_cap || len > dst_cap - dst_off) {
+                           c.reg_write(kRegX0, 3);
+                           return;
+                       }
+                       Bytes src = c.mem_read(src_base + src_off, static_cast<size_t>(len));
+                       Bytes iv = c.mem_read(iv_addr, 16);
+                       Bytes key = c.mem_read(key_addr, 40);
+                       Bytes dst;
+                       std::array<uint8_t, 16> out_iv{};
+                       emulate_ioaes_cbc(src, iv, static_cast<uint32_t>(op), key, dst, out_iv);
+                       c.mem_write(dst_base + dst_off, dst);
+                       c.mem_write(iv_addr, ByteSpan(out_iv.data(), out_iv.size()));
+                       c.reg_write(kRegX0, 0);
+                   });
+                   Bytes vtable(0x900, 0);
+                   for (size_t off = 0; off < vtable.size(); off += 8) store_le64(vtable.data() + off, unhandled);
+                   store_le64(vtable.data() + 0x20, retain);
+                   store_le64(vtable.data() + 0x550, perform);
+                   store_le64(vtable.data() + 0x890, perform);
+                   s.aes_vtable_ = s.add_data("kernel.ioaes.vtable", vtable);
+                   s.aes_service_ = s.allocate(16);
+                   wr64(ctx, s.aes_service_, s.aes_vtable_);
+                   ctx.reg_write(kRegX0, s.aes_service_);
+               });
+        add_fn("__ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmm",
+               [](const HookContext &ctx, FairPlayShims &s) {
+                   uint64_t cap = arg(ctx, 2);
+                   if (cap == 0 || cap > kMaxTransfer) {
+                       ctx.reg_write(kRegX0, 0);
+                       return;
+                   }
+                   uint64_t buf = s.allocate_aligned(cap, 16);
+                   write_zeros(ctx, buf, cap);
+                   ctx.reg_write(kRegX0, s.create_kernel_buffer_descriptor(ctx, buf, cap));
+               });
+        add_fn("__ZN18IOMemoryDescriptor16withAddressRangeEyyjP4task", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t buf = arg(ctx, 0), cap = arg(ctx, 1);
+            if (buf == 0 || cap == 0 || cap > kMaxTransfer) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            ctx.reg_write(kRegX0, s.create_kernel_buffer_descriptor(ctx, buf, cap));
+        });
+        add_fn("_IOIteratorNext", [](const HookContext &ctx, FairPlayShims &s) {
+            ++s.iterator_;
+            ctx.reg_write(kRegX0, s.iterator_ % 2);
+        });
+        add_fn("_IOConnectCallStructMethod", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t selector = arg(ctx, 1);
+            uint64_t in_addr = arg(ctx, 2);
+            uint64_t in_size = arg(ctx, 3);
+            uint64_t out_addr = arg(ctx, 4);
+            uint64_t out_size_addr = arg(ctx, 5);
+            uint64_t out_size = out_size_addr ? rd64(ctx, out_size_addr) : 0;
+            if (in_size > (1ULL << 20) || out_size > (1ULL << 20)) bail("FairPlay IOKit buffer exceeds guest limit");
+            Bytes input = in_size ? ctx.mem_read(in_addr, static_cast<size_t>(in_size)) : Bytes{};
+            Bytes indirect;
+            uint64_t indirect_addr = 0;
+            if (selector == 26 && input.size() == 16) {
+                indirect_addr = le64(input.data());
+                uint64_t indirect_size = le64(input.data() + 8);
+                if (indirect_size == 0 || indirect_size > (1ULL << 20)) bail("FairPlay IOKit indirect buffer invalid");
+                indirect = ctx.mem_read(indirect_addr, static_cast<size_t>(indirect_size));
+            }
+            if (!s.fairplay_handler_) bail("emulated FairPlay IOKit handler is unavailable");
+            FairPlayIoReply reply = s.fairplay_handler_(input, indirect, static_cast<size_t>(out_size));
+            if (reply.code != 0 && selector == 26 && indirect.size() >= 16 && input.size() == out_size) {
+                reply.indirect = indirect;
+                Sha256 h;
+                h.update(reply.indirect.data(), reply.indirect.size() - 16);
+                auto digest = h.finish();
+                std::memcpy(reply.indirect.data() + reply.indirect.size() - 16, digest.data(), 16);
+                reply.output = input;
+                reply.code = 0;
+            }
+            if (!reply.indirect.empty() && indirect_addr != 0) {
+                ctx.mem_write(indirect_addr, reply.indirect);
+                if (reply.output.size() >= 8) store_le64(reply.output.data(), indirect_addr);
+            }
+            if (!reply.output.empty() && out_addr != 0) ctx.mem_write(out_addr, reply.output);
+            if (out_size_addr != 0) wr64(ctx, out_size_addr, reply.output.size());
+            ctx.reg_write(kRegX0, static_cast<uint64_t>(static_cast<uint32_t>(reply.code)));
+        });
+        add_fn("_IORegistryEntryGetParentEntry", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t parent = arg(ctx, 2);
+            if (parent == 0) bail("parent registry entry output is null");
+            wr32(ctx, parent, UINT32_MAX);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_IOServiceGetMatchingServices", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t iter = arg(ctx, 2);
+            if (iter == 0) bail("matching services iterator output is null");
+            s.iterator_ = 0;
+            wr32(ctx, iter, UINT32_MAX);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_aliases({"_IOMainPort", "_IOMasterPort"}, [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t port = arg(ctx, 1);
+            if (port != 0) wr32(ctx, port, 1);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_IOServiceOpen", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t conn = arg(ctx, 3);
+            if (conn != 0) wr32(ctx, conn, 7);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_OSAtomicCompareAndSwap32Barrier", [](const HookContext &ctx, FairPlayShims &) {
+            uint32_t old_v = static_cast<uint32_t>(arg(ctx, 0));
+            uint32_t new_v = static_cast<uint32_t>(arg(ctx, 1));
+            uint64_t addr = arg(ctx, 2);
+            if (rd32(ctx, addr) != old_v) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            wr32(ctx, addr, new_v);
+            ctx.reg_write(kRegX0, 1);
+        });
+        add_fn("___error", [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.errno_); });
+        add_aliases({"_abort", "___stack_chk_fail", "dyld_stub_binder"},
+                    [](const HookContext &, FairPlayShims &) { bail("FairPlay guest aborted"); });
+        add_fn("_arc4random", [](const HookContext &ctx, FairPlayShims &) { ctx.reg_write(kRegX0, random_u32()); });
+        add_fn("_random", [](const HookContext &ctx, FairPlayShims &) { ctx.reg_write(kRegX0, random_u32() & 0x7fffffffu); });
+        add_fn("_arc4random_uniform", [](const HookContext &ctx, FairPlayShims &) {
+            uint32_t upper = static_cast<uint32_t>(arg(ctx, 0));
+            ctx.reg_write(kRegX0, upper < 2 ? 0u : random_uniform(upper));
+        });
+        add_aliases({"_read_random", "_kernel_read_random"}, [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t addr = arg(ctx, 0);
+            size_t len = checked_sz(arg(ctx, 1));
+            if (len != 0) {
+                Bytes buf(len);
+                fill_random_bytes(buf.data(), buf.size());
+                ctx.mem_write(addr, buf);
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_notify_register_check", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t tok = arg(ctx, 1);
+            if (tok != 0) wr32(ctx, tok, 1);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_notify_check", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t ch = arg(ctx, 1);
+            if (ch != 0) wr32(ctx, ch, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_notify_get_state", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t st = arg(ctx, 1);
+            if (st != 0) wr64(ctx, st, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_audit_token_to_au32", [](const HookContext &ctx, FairPlayShims &) {
+            static constexpr uint32_t kVals[8] = {0, 0, 0, 0, 0, 123, 100000, 1};
+            for (int i = 0; i < 8; ++i) {
+                uint64_t addr = arg(ctx, i + 1);
+                if (addr != 0) wr32(ctx, addr, kVals[i]);
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_basename", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t ptr = arg(ctx, 0);
+            std::string path = read_cstr(ctx, ptr);
+            while (!path.empty() && path.back() == '/') path.pop_back();
+            size_t slash = path.rfind('/');
+            ctx.reg_write(kRegX0, slash == std::string::npos ? ptr : (ptr + slash + 1));
+        });
+        add_fn("_bootstrap_look_up", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t svc = arg(ctx, 2);
+            if (svc != 0) wr32(ctx, svc, 0);
+            ctx.reg_write(kRegX0, 5);
+        });
+        add_fn("_bootstrap_check_in", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t port = arg(ctx, 2);
+            if (port != 0) wr32(ctx, port, 1);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_mach_msg_rpc_from_kernel_proper", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t msg = arg(ctx, 0), send_sz = arg(ctx, 1), recv_sz = arg(ctx, 2);
+            if (send_sz == 0 || send_sz > (1ULL << 20) || recv_sz > (1ULL << 20)) {
+                bail("kernel Mach RPC size is invalid");
+            }
+            if (!s.mach_rpc_handler_) bail("kernel Mach RPC handler is unavailable");
+            Bytes req = ctx.mem_read(msg, static_cast<size_t>(send_sz));
+            Bytes rep = s.mach_rpc_handler_(req, static_cast<size_t>(recv_sz));
+            if (rep.empty() || rep.size() > recv_sz) bail("kernel Mach RPC reply is invalid");
+            ctx.mem_write(msg, rep);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_aliases({"_mach_msg", "_mach_msg2_internal"}, [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t msg = arg(ctx, 0), send_sz = arg(ctx, 2);
+            if (send_sz == 0 || send_sz > (1ULL << 20)) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            s.mach_message_reply_ = ctx.mem_read(msg, static_cast<size_t>(send_sz));
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_dispatch_once", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t pred = arg(ctx, 0), block = arg(ctx, 1);
+            if (rd64(ctx, pred) == UINT64_MAX) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            wr64(ctx, pred, UINT64_MAX);
+            uint64_t init_fn = rd64(ctx, block + 16);
+            ctx.reg_write(kRegX0, block);
+            s.invoke_callback(ctx, init_fn);
+        });
+        add_fn("_pthread_once", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t ctrl = arg(ctx, 0), init_fn = arg(ctx, 1);
+            uint64_t v = rd64(ctx, ctrl);
+            if (v == 0 || v == kOnceDone) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            wr64(ctx, ctrl, kOnceDone);
+            s.invoke_callback(ctx, init_fn);
+        });
+        add_fn("callback.complete", [](const HookContext &ctx, FairPlayShims &s) {
+            if (s.callback_returns_.empty()) bail("guest callback completion has no return address");
+            uint64_t ret = s.callback_returns_.back();
+            s.callback_returns_.pop_back();
+            ctx.reg_write(kRegX30, ret);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_gettimeofday", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t tv = arg(ctx, 0), tz = arg(ctx, 1);
+            auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+            if (us < 0) us = 0;
+            if (tv != 0) {
+                uint8_t b[16] = {};
+                store_le64(b, static_cast<uint64_t>(us / 1000000));
+                store_le32(b + 8, static_cast<uint32_t>(us % 1000000));
+                ctx.mem_write(tv, ByteSpan(b, 16));
+            }
+            if (tz != 0) wr64(ctx, tz, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_clock_get_calendar_microtime", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t sec_addr = arg(ctx, 0), usec_addr = arg(ctx, 1);
+            auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+            if (us < 0) us = 0;
+            if (sec_addr != 0) wr32(ctx, sec_addr, static_cast<uint32_t>(us / 1000000));
+            if (usec_addr != 0) wr32(ctx, usec_addr, static_cast<uint32_t>(us % 1000000));
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_time", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t addr = arg(ctx, 0);
+            uint64_t secs = static_cast<uint64_t>(std::max<int64_t>(
+                0, std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+                       .count()));
+            if (addr != 0) wr64(ctx, addr, secs);
+            ctx.reg_write(kRegX0, secs);
+        });
+        add_fn("_gethostuuid", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t addr = arg(ctx, 0);
+            if (addr != 0) ctx.mem_write(addr, ByteSpan(s.host_uuid_.data(), s.host_uuid_.size()));
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_objc_msgSend", [](const HookContext &ctx, FairPlayShims &) {
+            std::string sel = read_cstr(ctx, arg(ctx, 1));
+            ctx.reg_write(kRegX0, sel == "objectForKey:" ? kFpFakeHandle : 0ULL);
+        });
+        auto is_vfs_allowed = [](const std::string &path) -> bool {
+            if (is_adi_state_path(path)) return true;
+            static constexpr const char *kPrefixes[] = {
+                "/var/db/fpsd", "/private/var/db/fpsd", "/Users/Shared/SC Info", "/var/root/Library",
+                "/private/var/root/Library", "/var/mobile/Media/iTunes_Control", "/private/var/mobile/Media/iTunes_Control",
+                "/tmp/", "/var/tmp/", "/private/var/tmp/", "/Library/Preferences/com.apple.",
+            };
+            for (const char *pfx : kPrefixes) {
+                if (path.rfind(pfx, 0) == 0) return true;
+            }
+            static constexpr const char *kExts[] = {".sisv", ".sidb", ".sidn", ".sidd", ".sidt", ".pb", ".bin"};
+            for (const char *ext : kExts) {
+                size_t elen = std::strlen(ext);
+                if (path.size() >= elen && path.compare(path.size() - elen, elen, ext) == 0) return true;
+            }
+            return false;
+        };
+        auto set_errno = [](const HookContext &ctx, FairPlayShims &s, uint32_t err) {
+            if (s.errno_ != 0) wr32(ctx, s.errno_, err);
+        };
+        add_fn("_mkdir", [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string path = read_cstr(ctx, arg(ctx, 0));
+            s.vfs_dirs_.insert(path);
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_aliases({"_lstat", "_lstat$INODE64", "_stat", "_stat$INODE64"},
+                    [set_errno](const HookContext &ctx, FairPlayShims &s) {
+                        std::string path = read_cstr(ctx, arg(ctx, 0));
+                        bool is_dir = (path == "/var/db/fpsd/adi" || path == "/var/db/fpsd" || path == "/var/db" ||
+                                       path == "/var/setup" || path == "/Users/Shared/SC Info" ||
+                                       path == "/Users/Shared" || s.vfs_dirs_.count(path) > 0);
+                        auto fit = s.adi_files_.find(path);
+                        bool is_file = fit != s.adi_files_.end();
+                        if (!is_dir && !is_file) {
+                            set_errno(ctx, s, 2);  // ENOENT
+                            ctx.reg_write(kRegX0, UINT64_MAX);
+                            return;
+                        }
+                        uint64_t res = arg(ctx, 1);
+                        write_zeros(ctx, res, 144);
+                        uint8_t mode[2] = {is_file ? uint8_t(0x80) : uint8_t(0xed),
+                                           is_file ? uint8_t(0x81) : uint8_t(0x41)};
+                        ctx.mem_write(res + 4, ByteSpan(mode, 2));
+                        if (is_file) wr64(ctx, res + 96, fit->second.size());
+                        set_errno(ctx, s, 0);
+                        ctx.reg_write(kRegX0, 0);
+                    });
+        add_aliases({"_open", "_open$UNIX2003"}, [is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string path = read_cstr(ctx, arg(ctx, 0));
+            uint64_t flags = arg(ctx, 1);
+            if (path == "/var/db" || path == "/var/setup" || path == "/var/db/fpsd" ||
+                path == "/Users/Shared/SC Info" || s.vfs_dirs_.count(path) > 0) {
+                set_errno(ctx, s, 0);
+                ctx.reg_write(kRegX0, 4);
+                return;
+            }
+            if (is_vfs_allowed(path)) {
+                auto it = s.adi_files_.find(path);
+                if (it == s.adi_files_.end()) {
+                    if ((flags & 0x200u) == 0) {  // O_CREAT
+                        set_errno(ctx, s, 2);     // ENOENT
+                        ctx.reg_write(kRegX0, UINT64_MAX);
+                        return;
+                    }
+                    s.adi_files_[path] = Bytes{};
+                } else if ((flags & 0x400u) != 0) {  // O_TRUNC
+                    it->second.clear();
+                }
+                uint64_t fd = s.next_fd_++;
+                s.open_fds_[fd] = OpenFd{path, 0};
+                set_errno(ctx, s, 0);
+                ctx.reg_write(kRegX0, fd);
+                return;
+            }
+            if (s.rejected_open_logs_ < 16) {
+                ++s.rejected_open_logs_;
+                std::fprintf(stderr, "sapd[fairplay]: open denied path=%s flags=%#llx\n", path.c_str(),
+                             static_cast<unsigned long long>(flags));
+            }
+            set_errno(ctx, s, 2);  // ENOENT
+            ctx.reg_write(kRegX0, UINT64_MAX);
+        });
+        add_aliases({"_close", "_close$UNIX2003"}, [](const HookContext &ctx, FairPlayShims &s) {
+            s.open_fds_.erase(arg(ctx, 0));
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_fstat", [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);  // EBADF
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            uint64_t res = arg(ctx, 1);
+            write_zeros(ctx, res, 144);
+            const uint8_t mode[2] = {0x80, 0x81};
+            ctx.mem_write(res + 4, ByteSpan(mode, 2));
+            wr64(ctx, res + 96, s.adi_files_[it->second.path].size());
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_ftruncate", [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            uint64_t len = arg(ctx, 1);
+            if (len > (1ULL << 20)) {
+                set_errno(ctx, s, 22);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            Bytes &data = s.adi_files_[it->second.path];
+            data.resize(static_cast<size_t>(len), 0);
+            if (it->second.offset > data.size()) it->second.offset = data.size();
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_aliases({"_read", "_read$UNIX2003"}, [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            uint64_t buf = arg(ctx, 1);
+            size_t req = checked_sz(arg(ctx, 2));
+            const Bytes &data = s.adi_files_[it->second.path];
+            size_t rem = (it->second.offset < data.size()) ? (data.size() - it->second.offset) : 0;
+            size_t n = std::min(req, rem);
+            if (n != 0) {
+                ctx.mem_write(buf, ByteSpan(data.data() + it->second.offset, n));
+                it->second.offset += n;
+            }
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, n);
+        });
+        add_fn("_write", [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            uint64_t buf = arg(ctx, 1);
+            size_t n = checked_sz(arg(ctx, 2));
+            Bytes chunk = n ? ctx.mem_read(buf, n) : Bytes{};
+            Bytes &data = s.adi_files_[it->second.path];
+            if (it->second.offset + n > data.size()) data.resize(it->second.offset + n, 0);
+            if (n != 0) std::memcpy(data.data() + it->second.offset, chunk.data(), n);
+            it->second.offset += n;
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, n);
+        });
+        add_fn("_unlink", [is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string path = read_cstr(ctx, arg(ctx, 0));
+            if (is_vfs_allowed(path) && s.adi_files_.erase(path) > 0) {
+                set_errno(ctx, s, 0);
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            set_errno(ctx, s, 2);
+            ctx.reg_write(kRegX0, UINT64_MAX);
+        });
+        add_fn("_proc_pidpath", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t buf = arg(ctx, 1), sz = arg(ctx, 2);
+            static constexpr const char kPath[] =
+                "/System/Library/PrivateFrameworks/CoreFP.framework/Versions/A/fairplayd";
+            if (buf == 0 || sz < sizeof(kPath)) {
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            ctx.mem_write(buf, ByteSpan(reinterpret_cast<const uint8_t *>(kPath), sizeof(kPath)));
+            ctx.reg_write(kRegX0, sizeof(kPath) - 1);
+        });
+        add_fn("_sysctlbyname", [](const HookContext &ctx, FairPlayShims &) {
+            std::string name = read_cstr(ctx, arg(ctx, 0));
+            uint64_t out = arg(ctx, 1), len_addr = arg(ctx, 2);
+            Bytes val;
+            if (name == "kern.monotonicclock" || name == "hw.ncpu" || name == "hw.logicalcpu" ||
+                name == "hw.physicalcpu" || name == "hw.optional.arm64") {
+                val.resize(4);
+                store_le32(val.data(), 1);
+            } else if (name == "hw.memsize") {
+                val.resize(8);
+                store_le64(val.data(), 8ULL << 30);
+            } else if (name == "hw.machine") {
+                val.assign({'a', 'r', 'm', '6', '4', '\0'});
+            } else if (name == "hw.model") {
+                static constexpr const char kM[] = "MacBookPro13,3";
+                val.assign(kM, kM + sizeof(kM));
+            } else if (name == "kern.osversion") {
+                static constexpr const char kV[] = "16G29";
+                val.assign(kV, kV + sizeof(kV));
+            } else {
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            if (len_addr != 0) {
+                uint64_t req = rd64(ctx, len_addr);
+                if (out != 0 && req < val.size()) {
+                    ctx.reg_write(kRegX0, UINT64_MAX);
+                    return;
+                }
+                if (out != 0) ctx.mem_write(out, val);
+                wr64(ctx, len_addr, val.size());
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_sysconf", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t res = UINT64_MAX;
+            switch (arg(ctx, 0)) {
+                case 29:
+                    res = 4096;
+                    break;
+                case 57:
+                case 58:
+                    res = 1;
+                    break;
+                case 200:
+                    res = kHeapSize / 4096;
+                    break;
+                default:
+                    break;
+            }
+            ctx.reg_write(kRegX0, res);
+        });
+        add_fn("_kqueue", ret_const(6));
+        add_fn("_dlopen", ret_const(0));
+        add_fn("_dlsym", ret_const(0));
+        add_fn("_xpc_connection_create_mach_service", [](const HookContext &ctx, FairPlayShims &s) {
+            ctx.reg_write(kRegX0, s.new_xpc_object(nullptr, true));
+        });
+        add_fn("_xpc_connection_set_event_handler", ret_const(0));
+        add_fn("_xpc_connection_send_message_with_reply_sync", [](const HookContext &ctx, FairPlayShims &s) {
+            ctx.reg_write(kRegX0, s.new_xpc_object(nullptr));
+        });
+        add_fn("_xpc_dictionary_create_empty",
+               [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.new_xpc_object(nullptr)); });
+        add_fn("_xpc_dictionary_create_reply",
+               [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.new_xpc_object(nullptr)); });
+        add_fn("_xpc_dictionary_get_audit_token", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t tok = arg(ctx, 1);
+            if (tok != 0) {
+                uint8_t v[32] = {};
+                store_le32(v + 0, UINT32_MAX);
+                store_le32(v + 20, 123);
+                store_le32(v + 24, 100000);
+                store_le32(v + 28, 1);
+                ctx.mem_write(tok, ByteSpan(v, 32));
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_send_reply", ret_const(0));
+        add_fn("_xpc_dictionary_set_data", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), addr = arg(ctx, 2), len = arg(ctx, 3);
+            if (len > (1ULL << 20)) bail("XPC data exceeds guest limit");
+            Bytes data = len ? ctx.mem_read(addr, static_cast<size_t>(len)) : Bytes{};
+            if (auto it = s.xpc_objects_.find(obj); it != s.xpc_objects_.end()) {
+                it->second.data = std::move(data);
+                it->second.has_data = true;
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_get_data", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), len_addr = arg(ctx, 2);
+            auto it = s.xpc_objects_.find(obj);
+            if (it == s.xpc_objects_.end() || !it->second.has_data) {
+                if (len_addr != 0) wr64(ctx, len_addr, 0);
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            XpcObj &val = it->second;
+            if (val.data_addr == 0) {
+                val.data_addr = s.allocate(std::max<size_t>(val.data.size(), 1));
+                if (!val.data.empty()) ctx.mem_write(val.data_addr, val.data);
+            }
+            if (len_addr != 0) wr64(ctx, len_addr, val.data.size());
+            ctx.reg_write(kRegX0, val.data_addr);
+        });
+        add_fn("_xpc_get_type", [](const HookContext &ctx, FairPlayShims &s) {
+            ctx.reg_write(kRegX0, s.xpc_objects_.count(arg(ctx, 0)) ? s.symbols_.at("__xpc_type_dictionary") : 0ULL);
+        });
+        add_fn("_xpc_retain", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t id = arg(ctx, 0);
+            if (auto it = s.xpc_objects_.find(id); it != s.xpc_objects_.end()) ++it->second.refs;
+            ctx.reg_write(kRegX0, id);
+        });
+        add_fn("_xpc_release", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t id = arg(ctx, 0);
+            if (auto it = s.xpc_objects_.find(id); it != s.xpc_objects_.end() && !it->second.pinned) {
+                if (--it->second.refs <= 0) s.release_xpc_object(ctx, id);
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+
+        const uint8_t zeros[8] = {};
+        errno_ = add_data("guest.errno", ByteSpan(zeros, 8));
+        const uint8_t guard[8] = {0xa5, 0x71, 0x3c, 0xd9, 0x86, 0x42, 0xef, 0x10};
+        add_data("___stack_chk_guard", ByteSpan(guard, 8));
+        for (const char *n : {"_NDR_record", "_kCFAllocatorDefault", "_kCFAllocatorNull",
+                              "_kDADiskDescriptionVolumeUUIDKey", "_kIOMasterPortDefault"}) {
+            add_data(n, ByteSpan(zeros, 8));
+        }
+        auto add_u64_data = [&](const char *n, uint64_t v) {
+            uint8_t b[8];
+            store_le64(b, v);
+            add_data(n, ByteSpan(b, 8));
+        };
+        add_u64_data("_kCFBooleanFalse", kFpFakeHandle - 1);
+        add_u64_data("_kCFBooleanTrue", kFpFakeHandle);
+        add_u64_data("_kCFRunLoopDefaultMode", kFpFakeHandle);
+        add_u64_data("_kIOMainPortDefault", 0);
+        add_u64_data("_mach_task_self_", 1);
+        add_u64_data("_bootstrap_port", 1);
+        add_u64_data("_vm_page_size", 4096);
+        add_u64_data("_vm_page_mask", 4095);
+        add_u64_data("__os_log_default", kFpFakeHandle);
+        add_u64_data("__xpc_type_dictionary", kFpXpcDictType);
+        add_u64_data("__xpc_type_error", kFpXpcDictType + 1);
+        add_u64_data("__xpc_error_connection_invalid", kFpXpcDictType + 2);
+        add_u64_data("__xpc_type_int64", kFpXpcDictType + 3);
+        add_u64_data("__xpc_error_connection_interrupted", kFpXpcDictType + 4);
+        add_u64_data("__xpc_error_peer_code_signing_requirement", kFpXpcDictType + 5);
+        add_u64_data("__xpc_error_termination_imminent", kFpXpcDictType + 6);
+        const uint8_t zero64[64] = {};
+        for (const char *n : {
+                 "___CFConstantStringClassReference", "_kCFTypeArrayCallBacks",
+                 "_kCFTypeDictionaryKeyCallBacks", "_kCFTypeDictionaryValueCallBacks", "__dispatch_main_q",
+                 "__NSConcreteGlobalBlock", "__NSConcreteStackBlock", "__objc_empty_cache",
+                 "_OBJC_METACLASS_$_NSObject", "_OBJC_CLASS_$_AKDevice", "_OBJC_CLASS_$_ASDRepairOptions",
+                 "_OBJC_CLASS_$_ASDRepairService", "_OBJC_CLASS_$_NSBundle", "_OBJC_CLASS_$_NSData",
+                 "_OBJC_CLASS_$_NSDate", "_OBJC_CLASS_$_NSFileManager", "_OBJC_CLASS_$_NSNumber",
+                 "_OBJC_CLASS_$_NSObject", "_OBJC_CLASS_$_NSString", "_kSecPolicyAppleRevocation",
+                 "_kSecPolicyAppleX509Basic", "_kSecPolicyMacAppStoreReceipt", "_kSecPolicyRevocationFlags",
+                 "_kSecPropertyKeyLabel", "_kSecPropertyKeyValue",
+             }) {
+            add_data(n, ByteSpan(zero64, 64));
+        }
+    }
+
+    void dispatch(const HookContext &ctx, uint64_t address) {
+        if (address < kShimBase) bail("FairPlay guest entered invalid service address " + hex_u64(address));
+        uint64_t rel = address - kShimBase;
+        if (rel % kSlotSize != 0) bail("FairPlay guest entered misaligned service address " + hex_u64(address));
+        size_t idx = static_cast<size_t>(rel / kSlotSize);
+        if (idx >= entries_.size()) bail("FairPlay guest entered unknown service address " + hex_u64(address));
+        entries_[idx].fn(ctx, *this);
+    }
+
+    Arm64Engine *engine_ = nullptr;
+    bool installed_ = false;
+    bool pause_run_loop_ = false;
+    bool paused_run_loop_ = false;
+    uint64_t code_cursor_ = kShimBase;
+    uint64_t data_cursor_ = kShimBase + kShimCodeSize;
+    std::unordered_map<std::string, uint64_t> symbols_;
+    std::vector<Entry> entries_;
+    std::vector<std::pair<uint64_t, Bytes>> pending_data_;
+    std::optional<std::string> fault_;
+    std::vector<uint64_t> callback_returns_;
+    uint64_t errno_ = 0;
+    uint64_t heap_cursor_ = 0;
+    std::unordered_map<uint64_t, Allocation> allocations_;
+    std::vector<FreeBlock> free_blocks_;
+    uint32_t iterator_ = 0;
+    uint64_t mach_port_callback_ = 0;
+    uint64_t mach_port_context_ = 0;
+    uint64_t mach_port_info_ = 0;
+    Bytes mach_message_reply_;
+    FairPlayIoHandler fairplay_handler_;
+    FairPlayMachRpcHandler mach_rpc_handler_;
+    std::array<uint8_t, 16> host_uuid_ = {0x4f, 0x6e, 0x65, 0x69, 0x4f, 0x53, 0x46, 0x50,
+                                          0x26, 0x41, 0x34, 0x33, 0x34, 0x00, 0x00, 0x01};
+    std::unordered_map<std::string, Bytes> adi_files_;
+    uint64_t aes_vtable_ = 0;
+    uint64_t aes_service_ = 0;
+    uint64_t buffer_vtable_ = 0;
+    struct OpenFd {
+        std::string path;
+        size_t offset = 0;
+    };
+    struct CfData {
+        Bytes bytes;
+        uint64_t guest_addr = 0;
+    };
+    std::unordered_set<std::string> vfs_dirs_;
+    std::unordered_map<uint64_t, OpenFd> open_fds_;
+    uint64_t next_fd_ = 10;
+    uint32_t rejected_open_logs_ = 0;
+    std::unordered_map<uint64_t, XpcObj> xpc_objects_;
+    uint64_t xpc_next_ = 0xffff000000000000ULL;
+    uint64_t cf_next_ = 0xffff200000000000ULL;
+    uint32_t next_mach_port_ = 1;
+    std::unordered_map<uint64_t, CfMachPortEntry> cf_mach_ports_;
+    std::unordered_map<uint32_t, CfMachPortEntry> cf_port_by_num_;
+    std::unordered_map<uint64_t, CfData> cf_datas_;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> cf_arrays_;
+    std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> cf_dicts_;
+    std::unordered_set<uint64_t> cf_strings_;
+};
+
+class FairPlayMachine {
+ public:
+    FairPlayMachine(std::string name, ByteSpan image_bytes, uint64_t load_base, uint64_t kernel_base,
+                    bool pause_run_loop, const std::array<uint8_t, 16> &host_uuid)
+        : shims_(pause_run_loop) {
+        MachImage img = MachImage::open(std::move(name), image_bytes);
+        img.prepare_at(load_base);
+        shims_.set_host_uuid(host_uuid);
+        shims_.install(guest_.engine());
+
+        for (const auto &region : img.mapped_regions()) {
+            guest_.engine().mem_map(region.address, static_cast<size_t>(region.size));
+        }
+        img.load_segments_only(guest_.engine());
+        auto resolver = [this](const std::string &sym) { return shims_.resolve(sym); };
+        img.apply_chained(guest_.engine(), resolver);
+        if (kernel_base != 0) {
+            img.relocate_kernel_cache_pointers(guest_.engine(), kernel_base, resolver);
+        }
+    }
+
+    GuestMachine &guest() { return guest_; }
+    FairPlayShims &shims() { return shims_; }
+
+    uint64_t invoke(uint64_t fn, std::initializer_list<uint64_t> args) {
+        shims_.reset_call_state();
+        try {
+            uint64_t result = guest_.invoke(fn, args);
+            if (auto fault = shims_.take_fault()) bail(*fault);
+            return result;
+        } catch (...) {
+            if (auto fault = shims_.take_fault()) bail(*fault);
+            if (shims_.paused_run_loop()) return 0;
+            throw;
+        }
+    }
+
+ private:
+    GuestMachine guest_;
+    FairPlayShims shims_;
+};
+
+class FairPlayRuntime {
+ public:
+    FairPlayRuntime(ByteSpan fairplayd_bytes, ByteSpan kext_bytes, const uint8_t *host_uuid_16) {
+        std::array<uint8_t, 16> uuid = {0x4f, 0x6e, 0x65, 0x69, 0x4f, 0x53, 0x46, 0x50,
+                                        0x26, 0x41, 0x34, 0x33, 0x34, 0x00, 0x00, 0x01};
+        if (host_uuid_16) std::memcpy(uuid.data(), host_uuid_16, 16);
+
+        fairplay_ =
+            std::make_unique<FairPlayMachine>("fairplayd", fairplayd_bytes, kFpDaemonBase, 0, true, uuid);
+        if (!kext_bytes.empty()) {
+            kernel_ = std::make_unique<FairPlayMachine>("FairPlayIOKit", kext_bytes, kFpKextBase, kFpKernelBase, false,
+                                                        uuid);
+            kernel_->shims().set_mach_rpc_handler([this](const Bytes &req, size_t recv_size) {
+                return handle_mach_rpc_locked(req, recv_size);
+            });
+            init_kernel_locked();
+        }
+        fairplay_->shims().set_fairplay_handler([this](const Bytes &in, const Bytes &indirect, size_t out_cap) {
+            return handle_iokit_locked(in, indirect, out_cap);
+        });
+        (void)fairplay_->invoke(kFpDaemonEntry, {0, 0, 0});
+        if (fairplay_->shims().mach_port_callback() == 0) {
+            bail("macOS fairplayd did not register a CFMachPort callback during initialization");
+        }
+    }
+
+    Bytes mach_rpc(ByteSpan request, size_t receive_cap) {
+        std::lock_guard<std::mutex> lk(mu_);
+        Bytes req(request.begin(), request.end());
+        return handle_mach_rpc_locked(req, receive_cap);
+    }
+
+    // Wire format "FPME":
+    //   [4B "FPME"][u32 msg_len][u32 ool_count][msg_bytes[msg_len]]
+    //   followed by ool_count * [u32 desc_index][u32 blob_len][blob_bytes[blob_len]]
+    Bytes mach_rpc_envelope(ByteSpan env, size_t receive_cap) {
+        std::lock_guard<std::mutex> lk(mu_);
+        constexpr uint32_t kComplexBit = 0x80000000u;
+        constexpr uint8_t kOolDescType = 1u;
+        constexpr size_t kMaxBlob = 16u << 20;
+        if (env.size() < 12 || std::memcmp(env.data(), "FPME", 4) != 0) bail("invalid FPME envelope header");
+        uint32_t msg_len = le32(env.data() + 4);
+        uint32_t ool_count = le32(env.data() + 8);
+        if (msg_len < 24 || msg_len > (1u << 20) || ool_count > 64) bail("invalid FPME envelope sizes");
+        size_t pos = 12;
+        if (pos + msg_len > env.size()) bail("truncated FPME message body");
+        Bytes msg(env.data() + pos, env.data() + pos + msg_len);
+        pos += msg_len;
+
+        std::vector<std::pair<uint32_t, Bytes>> in_ools;
+        in_ools.reserve(ool_count);
+        for (uint32_t i = 0; i < ool_count; ++i) {
+            if (pos + 8 > env.size()) bail("truncated FPME OOL header");
+            uint32_t desc_idx = le32(env.data() + pos);
+            uint32_t blob_len = le32(env.data() + pos + 4);
+            pos += 8;
+            if (blob_len > kMaxBlob || pos + blob_len > env.size()) bail("truncated FPME OOL payload");
+            in_ools.emplace_back(desc_idx, Bytes(env.data() + pos, env.data() + pos + blob_len));
+            pos += blob_len;
+        }
+
+        uint64_t cb = fairplay_->shims().mach_port_callback();
+        if (cb == 0) bail("fairplayd installed no message callback");
+        auto &g = fairplay_->guest();
+        g.begin_call();
+        std::vector<uint64_t> in_ool_addrs;
+        struct Clear {
+            GuestMachine &g;
+            FairPlayShims &shims;
+            std::vector<uint64_t> &ool_addrs;
+            ~Clear() {
+                for (uint64_t addr : ool_addrs) {
+                    if (addr != 0 && shims.is_allocated(addr)) {
+                        shims.release_host(g.engine(), addr);
+                    }
+                }
+                g.clear_scratch();
+            }
+        } guard{g, fairplay_->shims(), in_ool_addrs};
+
+        uint32_t bits = le32(msg.data());
+        uint32_t msgh_size = le32(msg.data() + 4);
+        uint32_t req_id = le32(msg.data() + 20);
+        // iOS 27.3 fairplayd.H2 puts the 24-byte simple version/info MIG routine at 1203;
+        // macOS 27.0.1 fairplayd_26A434 puts the identical routine at 1204 (reply 1304, 52 bytes).
+        bool remap_1203 = (req_id == 1203u && (bits & kComplexBit) == 0 && msgh_size == 24u);
+        if (remap_1203) {
+            store_le32(msg.data() + 20, 1204u);
+        }
+
+        auto desc_stride = [](uint8_t dtype) -> size_t {
+            // User-space arm64 Mach: mach_msg_port_descriptor_t (type 0) is 12 bytes;
+            // OOL / OOL_PORTS / GUARDED_PORT descriptors (types 1, 2, 4) are 16 bytes.
+            return dtype == 0u ? 12u : 16u;
+        };
+
+        if ((bits & kComplexBit) != 0 && msg.size() >= 28) {
+            uint32_t desc_count = le32(msg.data() + 24);
+            std::vector<size_t> desc_offsets;
+            size_t doff = 28;
+            for (uint32_t i = 0; i < desc_count && doff + 12 <= msg.size(); ++i) {
+                uint8_t dtype = msg[doff + 11];
+                size_t step = desc_stride(dtype);
+                if (doff + step > msg.size()) break;
+                desc_offsets.push_back(doff);
+                doff += step;
+            }
+            for (const auto &ool : in_ools) {
+                uint32_t idx = ool.first;
+                if (idx >= desc_offsets.size()) bail("FPME OOL descriptor index out of range");
+                size_t off = desc_offsets[idx];
+                if (off + 16 > msg.size()) bail("FPME OOL descriptor truncated");
+                uint64_t guest_buf = 0;
+                if (!ool.second.empty()) {
+                    guest_buf = fairplay_->shims().allocate_aligned(ool.second.size(), 4096);
+                    g.engine().mem_write(guest_buf, ool.second);
+                    in_ool_addrs.push_back(guest_buf);
+                }
+                store_le64(msg.data() + off, guest_buf);
+                msg[off + 11] = kOolDescType;
+                store_le32(msg.data() + off + 12, static_cast<uint32_t>(ool.second.size()));
+            }
+        }
+
+        size_t cap = std::max(msg.size(), receive_cap);
+        uint64_t msg_addr = g.scratch(ByteSpan(), cap);
+        g.engine().mem_write(msg_addr, msg);
+        size_t call_size = (msgh_size >= 24 && msgh_size <= msg.size()) ? static_cast<size_t>(msgh_size) : msg.size();
+        uint32_t local_port = le32(msg.data() + 12);
+        uint64_t target_handle = kFpFakeHandle;
+        uint64_t target_cb = cb;
+        uint64_t target_info = fairplay_->shims().mach_port_info();
+        if (const auto *sp = fairplay_->shims().lookup_mach_port(local_port)) {
+            if (sp->callback != 0) {
+                target_handle = sp->handle;
+                target_cb = sp->callback;
+                target_info = sp->info;
+            }
+        }
+        fairplay_->shims().clear_mach_reply();
+        (void)fairplay_->invoke(target_cb, {target_handle, msg_addr, call_size, target_info});
+        Bytes rep = fairplay_->shims().mach_reply();
+        if (rep.empty()) bail("fairplayd returned no Mach reply");
+        if (remap_1203 && rep.size() >= 24 && le32(rep.data() + 20) == 1304u) {
+            store_le32(rep.data() + 20, 1303u);
+        }
+
+        std::vector<std::pair<uint32_t, Bytes>> out_ools;
+        if (rep.size() >= 28 && (le32(rep.data()) & kComplexBit) != 0) {
+            uint32_t desc_count = le32(rep.data() + 24);
+            size_t doff = 28;
+            for (uint32_t i = 0; i < desc_count && doff + 12 <= rep.size(); ++i) {
+                uint8_t dtype = rep[doff + 11];
+                size_t step = desc_stride(dtype);
+                if (doff + step > rep.size()) break;
+                if (dtype == kOolDescType) {
+                    uint64_t addr = le64(rep.data() + doff);
+                    uint32_t sz = le32(rep.data() + doff + 12);
+                    bool dealloc = rep[doff + 8] != 0;
+                    Bytes blob;
+                    if (addr != 0 && sz > 0 && sz <= kMaxBlob) {
+                        blob = g.engine().mem_read(addr, sz);
+                    }
+                    if (dealloc && addr != 0 && fairplay_->shims().is_allocated(addr)) {
+                        fairplay_->shims().release_host(g.engine(), addr);
+                    }
+                    store_le64(rep.data() + doff, 0);
+                    out_ools.emplace_back(i, std::move(blob));
+                }
+                doff += step;
+            }
+        }
+
+        size_t total = 12 + rep.size();
+        for (const auto &ool : out_ools) total += 8 + ool.second.size();
+        Bytes out;
+        out.reserve(total);
+        out.insert(out.end(), {'F', 'P', 'M', 'E'});
+        uint8_t hdr[8];
+        store_le32(hdr, static_cast<uint32_t>(rep.size()));
+        store_le32(hdr + 4, static_cast<uint32_t>(out_ools.size()));
+        out.insert(out.end(), hdr, hdr + 8);
+        out.insert(out.end(), rep.begin(), rep.end());
+        for (const auto &ool : out_ools) {
+            store_le32(hdr, ool.first);
+            store_le32(hdr + 4, static_cast<uint32_t>(ool.second.size()));
+            out.insert(out.end(), hdr, hdr + 8);
+            out.insert(out.end(), ool.second.begin(), ool.second.end());
+        }
+        return out;
+    }
+
+    FairPlayIoReply iokit_call(uint32_t selector, ByteSpan input, ByteSpan indirect, size_t out_cap) {
+        std::lock_guard<std::mutex> lk(mu_);
+        Bytes in_vec(input.begin(), input.end());
+        Bytes ind_vec(indirect.begin(), indirect.end());
+        FairPlayIoReply rep = handle_iokit_locked(in_vec, ind_vec, out_cap);
+        if (rep.code != 0 && selector == 26 && ind_vec.size() >= 16 && in_vec.size() == out_cap) {
+            rep.indirect = ind_vec;
+            Sha256 h;
+            h.update(rep.indirect.data(), rep.indirect.size() - 16);
+            auto digest = h.finish();
+            std::memcpy(rep.indirect.data() + rep.indirect.size() - 16, digest.data(), 16);
+            rep.output = in_vec;
+            rep.code = 0;
+        }
+        return rep;
+    }
+
+ private:
+    void init_kernel_locked() {
+        auto &g = kernel_->guest();
+        g.begin_call();
+        struct Clear {
+            GuestMachine &g;
+            ~Clear() { g.clear_scratch(); }
+        } guard{g};
+
+        (void)kernel_->invoke(kFpKextStart, {});
+        uint64_t status = kernel_->invoke(kFpKextSetup, {});
+        if (static_cast<int32_t>(status) != 0) {
+            bail("FairPlayIOKit setup failed: status " + std::to_string(static_cast<int32_t>(status)));
+        }
+        uint64_t output = g.scratch(ByteSpan(), 8);
+        uint64_t task = kernel_->shims().allocate(0x1000);
+        write_zeros(g.engine(), task, 0x1000);
+        status = kernel_->invoke(kFpKextInit, {0, output, 0, task});
+        if (static_cast<int32_t>(status) != 0) {
+            bail("FairPlayIOKit session init failed: status " + std::to_string(static_cast<int32_t>(status)));
+        }
+        uint64_t ctx = g.read_u64(output);
+        if (ctx == 0) bail("FairPlayIOKit returned null session context");
+        kernel_context_ = ctx;
+    }
+
+    FairPlayIoReply handle_iokit_locked(const Bytes &input, const Bytes &indirect, size_t out_cap) {
+        FairPlayIoReply reply;
+        if (kernel_) {
+            uint64_t probe = kernel_->guest().read_u64(kFpKextStackProbeAddr);
+            if (probe != kFpKextStackProbeExpected) {
+                bail("FairPlayIOKit stack probe mismatch: " + hex_u64(probe));
+            }
+            auto &g = kernel_->guest();
+            g.begin_call();
+            struct Clear {
+                GuestMachine &g;
+                ~Clear() { g.clear_scratch(); }
+            } guard{g};
+            uint64_t msg = g.scratch(indirect, indirect.size());
+            uint64_t status = kernel_->invoke(kFpKextEntry, {msg, indirect.size(), kernel_context_});
+            reply.indirect = indirect.empty() ? Bytes{} : g.engine().mem_read(msg, indirect.size());
+            reply.output = input;
+            if (reply.output.size() > out_cap) reply.output.resize(out_cap);
+            reply.code = static_cast<int32_t>(status);
+            return reply;
+        }
+        uint64_t cb = fairplay_->shims().mach_port_callback();
+        if (cb == 0) bail("fairplayd installed no message callback");
+        auto &g = fairplay_->guest();
+        g.begin_call();
+        struct Clear {
+            GuestMachine &g;
+            ~Clear() { g.clear_scratch(); }
+        } guard{g};
+        uint64_t msg = g.scratch(indirect, indirect.size());
+        (void)fairplay_->invoke(cb, {kFpFakeHandle, msg, indirect.size(), fairplay_->shims().mach_port_info()});
+        reply.indirect = indirect.empty() ? Bytes{} : g.engine().mem_read(msg, indirect.size());
+        reply.output = input;
+        if (reply.output.size() > out_cap) reply.output.resize(out_cap);
+        reply.code = 0;
+        return reply;
+    }
+
+    Bytes handle_mach_rpc_locked(const Bytes &request, size_t receive_size) {
+        uint64_t cb = fairplay_->shims().mach_port_callback();
+        if (cb == 0) bail("fairplayd installed no message callback");
+        auto &g = fairplay_->guest();
+        g.begin_call();
+        struct Clear {
+            GuestMachine &g;
+            ~Clear() { g.clear_scratch(); }
+        } guard{g};
+        size_t cap = std::max(request.size(), receive_size);
+        uint64_t msg = g.scratch(ByteSpan(), cap);
+        if (!request.empty()) g.engine().mem_write(msg, request);
+        fairplay_->shims().clear_mach_reply();
+        (void)fairplay_->invoke(cb, {kFpFakeHandle, msg, request.size(), fairplay_->shims().mach_port_info()});
+        const Bytes &rep = fairplay_->shims().mach_reply();
+        if (rep.empty()) bail("fairplayd returned no Mach reply");
+        return rep;
+    }
+
+    std::mutex mu_;
+    std::unique_ptr<FairPlayMachine> fairplay_;
+    std::unique_ptr<FairPlayMachine> kernel_;
+    uint64_t kernel_context_ = 0;
+};
+
+void write_err_buf(char *err_buf, size_t err_cap, const char *msg) {
+    if (!err_buf || err_cap == 0) return;
+    std::snprintf(err_buf, err_cap, "%s", msg ? msg : "unknown error");
+}
+
+}  // namespace
+}  // namespace oneios::nac_arm64
+
+// ----------------------------------------------------------------------------
 // extern "C" ABI surface
 // ----------------------------------------------------------------------------
 
@@ -2866,6 +5314,181 @@ void oneios_nac_arm64_destroy(void *eng) {
     try {
         delete static_cast<oneios::nac_arm64::Arm64NacEngine *>(eng);
     } catch (...) {
+    }
+}
+
+int oneios_fairplay_rt_create(const uint8_t *fairplayd_image, size_t fairplayd_len, const uint8_t *kext_image,
+                              size_t kext_len, const uint8_t *host_uuid_16, void **out, char *err_buf, size_t err_cap) {
+    if (!out) return -1;
+    *out = nullptr;
+    if (!fairplayd_image || fairplayd_len == 0) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "missing fairplayd image");
+        return -1;
+    }
+    try {
+        auto *rt = new oneios::nac_arm64::FairPlayRuntime(
+            oneios::nac_arm64::ByteSpan(fairplayd_image, fairplayd_len),
+            kext_image && kext_len ? oneios::nac_arm64::ByteSpan(kext_image, kext_len)
+                                   : oneios::nac_arm64::ByteSpan(),
+            host_uuid_16);
+        *out = rt;
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_create", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_create");
+        return -1;
+    }
+}
+
+void oneios_fairplay_rt_destroy(void *rt) {
+    if (!rt) return;
+    try {
+        delete static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+    } catch (...) {
+    }
+}
+
+int oneios_fairplay_rt_mach_rpc(void *rt, const uint8_t *request, size_t request_len, size_t receive_cap,
+                                uint8_t **out_reply, size_t *out_reply_len, char *err_buf, size_t err_cap) {
+    if (!rt || !request || request_len == 0 || !out_reply || !out_reply_len) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay mach_rpc arguments");
+        return -1;
+    }
+    *out_reply = nullptr;
+    *out_reply_len = 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        oneios::nac_arm64::Bytes rep =
+            r->mach_rpc(oneios::nac_arm64::ByteSpan(request, request_len), receive_cap);
+        if (rep.empty()) {
+            oneios::nac_arm64::write_err_buf(err_buf, err_cap, "empty fairplay mach reply");
+            return -1;
+        }
+        uint8_t *buf = static_cast<uint8_t *>(std::malloc(rep.size()));
+        if (!buf) {
+            oneios::nac_arm64::write_err_buf(err_buf, err_cap, "out of memory");
+            return -1;
+        }
+        std::memcpy(buf, rep.data(), rep.size());
+        *out_reply = buf;
+        *out_reply_len = rep.size();
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_mach_rpc", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_mach_rpc");
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_mach_rpc_envelope(void *rt, const uint8_t *env, size_t env_len, size_t receive_cap,
+                                         uint8_t **out_env, size_t *out_env_len, char *err_buf, size_t err_cap) {
+    if (!rt || !env || env_len < 12 || !out_env || !out_env_len) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay mach_rpc_envelope arguments");
+        return -1;
+    }
+    *out_env = nullptr;
+    *out_env_len = 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        oneios::nac_arm64::Bytes rep =
+            r->mach_rpc_envelope(oneios::nac_arm64::ByteSpan(env, env_len), receive_cap);
+        uint8_t *buf = static_cast<uint8_t *>(std::malloc(rep.size()));
+        if (!buf) {
+            oneios::nac_arm64::write_err_buf(err_buf, err_cap, "out of memory");
+            return -1;
+        }
+        std::memcpy(buf, rep.data(), rep.size());
+        *out_env = buf;
+        *out_env_len = rep.size();
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_mach_rpc_env", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_mach_rpc_env");
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_iokit_call(void *rt, uint32_t selector, const uint8_t *input, size_t input_len,
+                                  const uint8_t *indirect, size_t indirect_len, size_t output_cap, uint8_t **out_buf,
+                                  size_t *out_len, uint8_t **out_indirect, size_t *out_indirect_len, int32_t *out_code,
+                                  char *err_buf, size_t err_cap) {
+    if (!rt || !out_code) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay iokit_call arguments");
+        return -1;
+    }
+    if (out_buf) *out_buf = nullptr;
+    if (out_len) *out_len = 0;
+    if (out_indirect) *out_indirect = nullptr;
+    if (out_indirect_len) *out_indirect_len = 0;
+    *out_code = -1;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        auto rep = r->iokit_call(selector,
+                                 input && input_len ? oneios::nac_arm64::ByteSpan(input, input_len)
+                                                    : oneios::nac_arm64::ByteSpan(),
+                                 indirect && indirect_len ? oneios::nac_arm64::ByteSpan(indirect, indirect_len)
+                                                          : oneios::nac_arm64::ByteSpan(),
+                                 output_cap);
+        if (out_buf && out_len && !rep.output.empty()) {
+            uint8_t *b = static_cast<uint8_t *>(std::malloc(rep.output.size()));
+            if (!b) oneios::nac_arm64::bail("out of memory");
+            std::memcpy(b, rep.output.data(), rep.output.size());
+            *out_buf = b;
+            *out_len = rep.output.size();
+        }
+        if (out_indirect && out_indirect_len && !rep.indirect.empty()) {
+            uint8_t *b = static_cast<uint8_t *>(std::malloc(rep.indirect.size()));
+            if (!b) {
+                if (out_buf && *out_buf) {
+                    std::free(*out_buf);
+                    *out_buf = nullptr;
+                    *out_len = 0;
+                }
+                oneios::nac_arm64::bail("out of memory");
+            }
+            std::memcpy(b, rep.indirect.data(), rep.indirect.size());
+            *out_indirect = b;
+            *out_indirect_len = rep.indirect.size();
+        }
+        *out_code = rep.code;
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_iokit_call", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_iokit_call");
+        return -1;
+    }
+}
+
+int oneios_fairplay_emulate_ioaes(const uint8_t *src, size_t len, const uint8_t iv[16], uint32_t op,
+                                  const uint8_t key_data[40], uint8_t *dst, uint8_t out_iv[16]) {
+    if (!src || !iv || !key_data || !dst || !out_iv) return -1;
+    try {
+        oneios::nac_arm64::Bytes out;
+        std::array<uint8_t, 16> next_iv{};
+        oneios::nac_arm64::emulate_ioaes_cbc(oneios::nac_arm64::ByteSpan(src, len),
+                                             oneios::nac_arm64::ByteSpan(iv, 16), op,
+                                             oneios::nac_arm64::ByteSpan(key_data, 40), out, next_iv);
+        std::memcpy(dst, out.data(), out.size());
+        std::memcpy(out_iv, next_iv.data(), 16);
+        return 0;
+    } catch (...) {
+        return -1;
     }
 }
 

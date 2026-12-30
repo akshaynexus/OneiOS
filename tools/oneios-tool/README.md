@@ -410,6 +410,11 @@ executed at runtime by `sapd`'s Unicorn ARM64 ELF64 engine).
 macOS 27.0.1 (`26A434`) arm64e `AppleAccount` (`AppleAccount_26A434`, `4,771,992` B) from Apple's official
 restore IPSW over HTTP Range (AEA1 HPKE -> APFS -> LZBITMAP -> split dyld shared cache v5 -> `__LINKEDIT`
 export) for `sapd`'s `Arm64NacEngine`.
+`oneios-tool sapd fairplay-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]` extracts and verifies
+macOS 27.0.1 (`26A434`) arm64e `fairplayd` (`fairplayd_26A434`, `17,389,744` B, SHA-256 `1e58d37e…`) and
+exports `FairPlayIOKit` (`FairPlayIOKit_26A434`) from the IPSW's `kernelcache.release.mac13j` (`MH_FILESET`)
+for `sapd`'s paired FairPlay Unicorn runtime (`POST /fairplay/mach`, `POST /fairplay/iokit`); `sapd kit-fetch`
+and `sapd native` fetch and stage them automatically when available.
 Linux x86-64 uses the pinned Unicorn wheel. The macOS and iOS builds share a verified Unicorn 2.1.4
 source archive built with `-DUNICORN_ARCH=x86;aarch64`, with a separate extraction for each target. Supply a local archive via
 `--unicorn-tarball FILE` or `UNICORN_TARBALL`. Set `--unicorn-src DIR` or `UNICORN_SRC` to override

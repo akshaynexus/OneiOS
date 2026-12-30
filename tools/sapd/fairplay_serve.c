@@ -32,11 +32,13 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <netinet/in.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -45,6 +47,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -72,6 +76,8 @@ typedef struct {
 typedef struct {
 	const char *name;
 	mach_port_t port;
+	uint32_t unicorn_port;
+	bool heap_allocated;
 } fairplay_port_ctx_t;
 
 static bool g_bridge_passthrough;
@@ -229,6 +235,434 @@ kernel_fairplay_driver_probe(bool *has_main, bool *has_avp)
 }
 
 /*
+ * Minimal libSystem-only loopback HTTP/1.1 POST client to sapd (127.0.0.1:8099).
+ * Used to bridge FairPlay Mach MIG messages (`/fairplay/mach`, "FPME" envelope) and
+ * relayed FairPlayIOKit calls (`/fairplay/iokit`) to sapd's paired Unicorn FairPlayIOKit +
+ * fairplayd runtime without pulling in Foundation or CFNetwork.
+ */
+static int
+fairplay_sapd_post(const char *path, const uint8_t *body, size_t body_len, uint8_t **out_body, size_t *out_len)
+{
+	if (!path || !out_body || !out_len) {
+		return -1;
+	}
+	*out_body = NULL;
+	*out_len = 0;
+
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return -1;
+	}
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+	struct timeval tv;
+	tv.tv_sec = 5;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(8099);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		close(fd);
+		return -1;
+	}
+
+	char hdr[256];
+	int hlen = snprintf(hdr, sizeof(hdr),
+	    "POST %s HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Type: application/octet-stream\r\n"
+	    "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+	    path, body_len);
+	if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) {
+		close(fd);
+		return -1;
+	}
+
+	size_t sent = 0;
+	while (sent < (size_t)hlen) {
+		ssize_t n = send(fd, hdr + sent, (size_t)hlen - sent, 0);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			close(fd);
+			return -1;
+		}
+		sent += (size_t)n;
+	}
+	sent = 0;
+	while (sent < body_len) {
+		ssize_t n = send(fd, body + sent, body_len - sent, 0);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			close(fd);
+			return -1;
+		}
+		sent += (size_t)n;
+	}
+
+	size_t cap = 4096;
+	size_t len = 0;
+	uint8_t *buf = (uint8_t *)malloc(cap);
+	if (!buf) {
+		close(fd);
+		return -1;
+	}
+	for (;;) {
+		if (len + 4096 > cap) {
+			if (cap >= (2u << 20)) {
+				free(buf);
+				close(fd);
+				return -1;
+			}
+			cap *= 2;
+			uint8_t *next = (uint8_t *)realloc(buf, cap);
+			if (!next) {
+				free(buf);
+				close(fd);
+				return -1;
+			}
+			buf = next;
+		}
+		ssize_t n = recv(fd, buf + len, cap - len, 0);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n < 0) {
+			free(buf);
+			close(fd);
+			return -1;
+		}
+		if (n == 0) {
+			break;
+		}
+		len += (size_t)n;
+	}
+	close(fd);
+
+	/* Find HTTP header end ("\r\n\r\n") and parse status code. */
+	size_t hend = 0;
+	for (size_t i = 0; i + 3 < len; ++i) {
+		if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+			hend = i + 4;
+			break;
+		}
+	}
+	if (hend == 0 || hend < 12 || strncmp((const char *)buf, "HTTP/1.", 7) != 0) {
+		free(buf);
+		return -1;
+	}
+	int status = atoi((const char *)buf + 9);
+	if (status != 200) {
+		free(buf);
+		return status > 0 ? status : -1;
+	}
+	size_t rlen = len - hend;
+	uint8_t *resp = (uint8_t *)malloc(rlen ? rlen : 1);
+	if (!resp) {
+		free(buf);
+		return -1;
+	}
+	if (rlen > 0) {
+		memcpy(resp, buf + hend, rlen);
+	}
+	free(buf);
+	*out_body = resp;
+	*out_len = rlen;
+	return 200;
+}
+
+static size_t
+fairplay_desc_stride(uint8_t dtype)
+{
+	/* User-space arm64 Mach: port descriptor (type 0) is 12 bytes; OOL/OOL_PORTS/GUARDED are 16 bytes. */
+	return dtype == MACH_MSG_PORT_DESCRIPTOR ? 12u : 16u;
+}
+
+typedef struct {
+	uint32_t unicorn_port;
+	mach_port_t real_port;
+} fairplay_bridged_port_t;
+
+static pthread_mutex_t g_bridged_ports_mu = PTHREAD_MUTEX_INITIALIZER;
+static fairplay_bridged_port_t g_bridged_ports[64];
+static size_t g_bridged_port_count = 0;
+
+static void *serve_one_port(void *arg);
+
+static mach_port_t
+fairplay_bridge_reply_port(uint32_t unicorn_port)
+{
+	if (unicorn_port == 0) {
+		return MACH_PORT_NULL;
+	}
+	pthread_mutex_lock(&g_bridged_ports_mu);
+	for (size_t i = 0; i < g_bridged_port_count; ++i) {
+		if (g_bridged_ports[i].unicorn_port == unicorn_port) {
+			mach_port_t existing = g_bridged_ports[i].real_port;
+			pthread_mutex_unlock(&g_bridged_ports_mu);
+			return existing;
+		}
+	}
+	mach_port_t real_port = MACH_PORT_NULL;
+	kern_return_t kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &real_port);
+	if (kr != KERN_SUCCESS || !MACH_PORT_VALID(real_port)) {
+		pthread_mutex_unlock(&g_bridged_ports_mu);
+		return MACH_PORT_NULL;
+	}
+	kr = mach_port_insert_right(mach_task_self(), real_port, real_port, MACH_MSG_TYPE_MAKE_SEND);
+	if (kr != KERN_SUCCESS) {
+		mach_port_mod_refs(mach_task_self(), real_port, MACH_PORT_RIGHT_RECEIVE, -1);
+		pthread_mutex_unlock(&g_bridged_ports_mu);
+		return MACH_PORT_NULL;
+	}
+	if (g_bridged_port_count < 64) {
+		g_bridged_ports[g_bridged_port_count].unicorn_port = unicorn_port;
+		g_bridged_ports[g_bridged_port_count].real_port = real_port;
+		g_bridged_port_count++;
+		fairplay_port_ctx_t *pctx = (fairplay_port_ctx_t *)calloc(1, sizeof(*pctx));
+		if (pctx) {
+			pctx->name = "com.apple.fairplayd.session";
+			pctx->port = real_port;
+			pctx->unicorn_port = unicorn_port;
+			pctx->heap_allocated = true;
+			pthread_t th;
+			if (pthread_create(&th, NULL, serve_one_port, pctx) == 0) {
+				pthread_detach(th);
+			} else {
+				free(pctx);
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_bridged_ports_mu);
+	return real_port;
+}
+
+static bool
+fairplay_forward_mig_to_sapd(const mach_msg_header_t *req_hdr, size_t req_total_len, mach_port_t reply_port,
+                             kern_return_t *send_kr_out)
+{
+	if (getenv("ONEIOS_FP_FORCE_FASTFAIL") != NULL || !MACH_PORT_VALID(reply_port)) {
+		return false;
+	}
+	const uint8_t *raw = (const uint8_t *)req_hdr;
+	bool complex = (req_hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0;
+	uint32_t desc_count = 0;
+	uint32_t ool_count = 0;
+	size_t extra_bytes = 0;
+	size_t req_desc_offs[32];
+	uint32_t req_desc_parsed = 0;
+	if (complex && req_total_len >= 28) {
+		memcpy(&desc_count, raw + 24, 4);
+		if (desc_count > 32) {
+			return false;
+		}
+		size_t doff = 28;
+		for (uint32_t i = 0; i < desc_count && doff + 12 <= req_total_len; ++i) {
+			uint8_t dtype = raw[doff + 11];
+			size_t step = fairplay_desc_stride(dtype);
+			if (doff + step > req_total_len) {
+				break;
+			}
+			req_desc_offs[req_desc_parsed++] = doff;
+			if (dtype == MACH_MSG_OOL_DESCRIPTOR) {
+				uint32_t bsz = 0;
+				memcpy(&bsz, raw + doff + 12, 4);
+				if (bsz > (1u << 20)) {
+					return false;
+				}
+				ool_count++;
+				extra_bytes += 8 + (size_t)bsz;
+			}
+			doff += step;
+		}
+	}
+
+	size_t env_len = 12 + req_total_len + extra_bytes;
+	uint8_t *env = (uint8_t *)malloc(env_len);
+	if (!env) {
+		return false;
+	}
+	memcpy(env, "FPME", 4);
+	uint32_t u32_mlen = (uint32_t)req_total_len;
+	memcpy(env + 4, &u32_mlen, 4);
+	memcpy(env + 8, &ool_count, 4);
+	memcpy(env + 12, raw, req_total_len);
+	/* Map any bridged real Mach port descriptors back to their Unicorn port numbers in the envelope. */
+	if (complex && req_desc_parsed > 0) {
+		pthread_mutex_lock(&g_bridged_ports_mu);
+		for (uint32_t i = 0; i < req_desc_parsed; ++i) {
+			size_t doff = req_desc_offs[i];
+			if (raw[doff + 11] != MACH_MSG_PORT_DESCRIPTOR) {
+				continue;
+			}
+			uint32_t rport = 0;
+			memcpy(&rport, raw + doff, 4);
+			for (size_t j = 0; j < g_bridged_port_count; ++j) {
+				if ((uint32_t)g_bridged_ports[j].real_port == rport) {
+					uint32_t uport = g_bridged_ports[j].unicorn_port;
+					memcpy(env + 12 + doff, &uport, 4);
+					break;
+				}
+			}
+		}
+		pthread_mutex_unlock(&g_bridged_ports_mu);
+	}
+	size_t pos = 12 + req_total_len;
+	if (complex && ool_count > 0) {
+		for (uint32_t i = 0; i < req_desc_parsed; ++i) {
+			size_t doff = req_desc_offs[i];
+			if (raw[doff + 11] != MACH_MSG_OOL_DESCRIPTOR) {
+				continue;
+			}
+			uint64_t ptr_val = 0;
+			uint32_t bsz = 0;
+			memcpy(&ptr_val, raw + doff, 8);
+			memcpy(&bsz, raw + doff + 12, 4);
+			memcpy(env + pos, &i, 4);
+			memcpy(env + pos + 4, &bsz, 4);
+			pos += 8;
+			if (bsz > 0 && ptr_val != 0) {
+				memcpy(env + pos, (const void *)(uintptr_t)ptr_val, bsz);
+			}
+			pos += bsz;
+		}
+	}
+
+	uint8_t *rep_env = NULL;
+	size_t rep_env_len = 0;
+	int http = fairplay_sapd_post("/fairplay/mach", env, env_len, &rep_env, &rep_env_len);
+	free(env);
+	if (http != 200 || !rep_env || rep_env_len < 12 || memcmp(rep_env, "FPME", 4) != 0) {
+		free(rep_env);
+		return false;
+	}
+
+	uint32_t rmsg_len = 0, rool_count = 0;
+	memcpy(&rmsg_len, rep_env + 4, 4);
+	memcpy(&rool_count, rep_env + 8, 4);
+	if (rmsg_len < sizeof(mach_msg_header_t) || rmsg_len > 65536 || rool_count > 32 ||
+	    12 + (size_t)rmsg_len > rep_env_len) {
+		free(rep_env);
+		return false;
+	}
+
+	uint8_t *rmsg = (uint8_t *)malloc(rmsg_len);
+	if (!rmsg) {
+		free(rep_env);
+		return false;
+	}
+	memcpy(rmsg, rep_env + 12, rmsg_len);
+
+	/* Walk reply descriptors sequentially (12-byte port descriptors vs 16-byte OOL descriptors). */
+	size_t rep_desc_offs[32];
+	uint32_t rep_desc_parsed = 0;
+	bool rep_complex = (((const mach_msg_header_t *)rmsg)->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0;
+	if (rep_complex && rmsg_len >= 28) {
+		uint32_t rdesc_count = 0;
+		memcpy(&rdesc_count, rmsg + 24, 4);
+		if (rdesc_count > 32) {
+			free(rep_env);
+			free(rmsg);
+			return false;
+		}
+		size_t doff = 28;
+		for (uint32_t i = 0; i < rdesc_count && doff + 12 <= rmsg_len; ++i) {
+			uint8_t dtype = rmsg[doff + 11];
+			size_t step = fairplay_desc_stride(dtype);
+			if (doff + step > rmsg_len) {
+				break;
+			}
+			rep_desc_offs[rep_desc_parsed++] = doff;
+			if (dtype == MACH_MSG_PORT_DESCRIPTOR) {
+				uint32_t uport = 0;
+				memcpy(&uport, rmsg + doff, 4);
+				mach_port_t real_port = fairplay_bridge_reply_port(uport);
+				uint32_t rp = (uint32_t)real_port;
+				memcpy(rmsg + doff, &rp, 4);
+				rmsg[doff + 10] = MACH_PORT_VALID(real_port) ? MACH_MSG_TYPE_COPY_SEND : 0;
+			}
+			doff += step;
+		}
+	}
+
+	void *ool_allocs[32];
+	size_t ool_alloc_count = 0;
+	size_t rpos = 12 + (size_t)rmsg_len;
+	bool ok = true;
+	for (uint32_t i = 0; i < rool_count; ++i) {
+		if (rpos + 8 > rep_env_len) {
+			ok = false;
+			break;
+		}
+		uint32_t idx = 0, blen = 0;
+		memcpy(&idx, rep_env + rpos, 4);
+		memcpy(&blen, rep_env + rpos + 4, 4);
+		rpos += 8;
+		if (idx >= rep_desc_parsed) {
+			ok = false;
+			break;
+		}
+		size_t doff = rep_desc_offs[idx];
+		if (rpos + blen > rep_env_len || doff + 16 > rmsg_len) {
+			ok = false;
+			break;
+		}
+		void *buf = NULL;
+		if (blen > 0) {
+			buf = malloc(blen);
+			if (!buf) {
+				ok = false;
+				break;
+			}
+			memcpy(buf, rep_env + rpos, blen);
+			ool_allocs[ool_alloc_count++] = buf;
+		}
+		uint64_t addr_val = (uint64_t)(uintptr_t)buf;
+		memcpy(rmsg + doff, &addr_val, 8);
+		rmsg[doff + 8] = 0; /* deallocate = FALSE */
+		rmsg[doff + 9] = MACH_MSG_VIRTUAL_COPY;
+		rmsg[doff + 10] = 0;
+		rmsg[doff + 11] = MACH_MSG_OOL_DESCRIPTOR;
+		memcpy(rmsg + doff + 12, &blen, 4);
+		rpos += blen;
+	}
+	free(rep_env);
+
+	if (ok) {
+		mach_msg_header_t *rh = (mach_msg_header_t *)rmsg;
+		mach_msg_bits_t cbit = rh->msgh_bits & MACH_MSGH_BITS_COMPLEX;
+		rh->msgh_bits = cbit | MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+		rh->msgh_size = rmsg_len;
+		rh->msgh_remote_port = reply_port;
+		rh->msgh_local_port = MACH_PORT_NULL;
+		rh->msgh_voucher_port = MACH_PORT_NULL;
+		kern_return_t kr = mach_msg(rh, MACH_SEND_MSG, rmsg_len, 0, MACH_PORT_NULL,
+		    MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+		if (send_kr_out) {
+			*send_kr_out = kr;
+		}
+		if (kr != KERN_SUCCESS) {
+			say("oneios-fairplay-stub: sapd reply mach_msg send failed %#x (rmsg_len=%u rools=%u rdescs=%u) -- falling back\n",
+			    kr, (unsigned)rmsg_len, (unsigned)rool_count, (unsigned)rep_desc_parsed);
+			ok = false;
+		}
+	}
+	for (size_t i = 0; i < ool_alloc_count; ++i) {
+		free(ool_allocs[i]);
+	}
+	free(rmsg);
+	return ok;
+}
+
+/*
  * Serve a single FairPlay MachService port directly with mach_msg().
  *
  * Why one thread per port instead of a Mach port set: Apple's Protobox sandbox for fairplayd.H2
@@ -240,17 +674,24 @@ static void *
 serve_one_port(void *arg)
 {
 	fairplay_port_ctx_t ctx = *(const fairplay_port_ctx_t *)arg;
+	if (ctx.heap_allocated) {
+		free(arg);
+	}
 	unsigned long handled = 0;
+	unsigned long proxied = 0;
 
-	say("oneios-fairplay-stub: serving %s (port %#x) directly with fast-fail MIG errors\n",
-	    ctx.name, (unsigned)ctx.port);
+	say("oneios-fairplay-stub: serving %s (port %#x, uport %u) via sapd FairPlay bridge (fast-fail fallback)\n",
+	    ctx.name, (unsigned)ctx.port, (unsigned)ctx.unicorn_port);
 
 	for (;;) {
 		union {
 			mach_msg_header_t Head;
 			unsigned char space[8192];
 		} req;
-		kern_return_t kr = mach_msg(&req.Head, MACH_RCV_MSG, 0, sizeof(req), ctx.port,
+		mach_msg_option_t rcv_opts = MACH_RCV_MSG |
+		    MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) |
+		    MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT);
+		kern_return_t kr = mach_msg(&req.Head, rcv_opts, 0, sizeof(req), ctx.port,
 		    MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
 
 		if (kr != KERN_SUCCESS) {
@@ -267,26 +708,43 @@ serve_one_port(void *arg)
 		}
 		int id = req.Head.msgh_id;
 		mach_msg_size_t req_size = req.Head.msgh_size;
+		size_t total_len = req_size;
+		if (total_len + sizeof(mach_msg_audit_trailer_t) <= sizeof(req)) {
+			total_len += sizeof(mach_msg_audit_trailer_t);
+		}
 		bool complex = (req.Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0;
 		mach_port_t reply = req.Head.msgh_remote_port;
+		if (ctx.unicorn_port != 0) {
+			req.Head.msgh_local_port = (mach_port_t)ctx.unicorn_port;
+		}
 		handled++;
 		if (MACH_PORT_VALID(reply)) {
-			oneios_mig_reply_error_t rep;
+			kern_return_t send_kr = KERN_FAILURE;
+			if (fairplay_forward_mig_to_sapd(&req.Head, total_len, reply, &send_kr)) {
+				proxied++;
+				if (proxied <= 32 || (proxied % 100) == 0) {
+					say("oneios-fairplay-stub: %s MIG id %d (size %u%s) -> sapd FairPlay reply (send %#x, proxied %lu/%lu)\n",
+					    ctx.name, id, (unsigned)req_size, complex ? ", complex" : "", send_kr,
+					    proxied, handled);
+				}
+			} else {
+				oneios_mig_reply_error_t rep;
 
-			memset(&rep, 0, sizeof(rep));
-			rep.Head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
-			rep.Head.msgh_size = sizeof(rep);
-			rep.Head.msgh_remote_port = reply;
-			rep.Head.msgh_local_port = MACH_PORT_NULL;
-			rep.Head.msgh_voucher_port = MACH_PORT_NULL;
-			rep.Head.msgh_id = id + 100;
-			rep.NDR = NDR_record;
-			rep.RetCode = KERN_FAILURE;
-			kr = mach_msg(&rep.Head, MACH_SEND_MSG, sizeof(rep), 0, MACH_PORT_NULL,
-			    MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
-			if (handled <= 32 || (handled % 100) == 0) {
-				say("oneios-fairplay-stub: %s MIG id %d (size %u%s) -> KERN_FAILURE (send %#x, total %lu)\n",
-				    ctx.name, id, (unsigned)req_size, complex ? ", complex" : "", kr, handled);
+				memset(&rep, 0, sizeof(rep));
+				rep.Head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+				rep.Head.msgh_size = sizeof(rep);
+				rep.Head.msgh_remote_port = reply;
+				rep.Head.msgh_local_port = MACH_PORT_NULL;
+				rep.Head.msgh_voucher_port = MACH_PORT_NULL;
+				rep.Head.msgh_id = id + 100;
+				rep.NDR = NDR_record;
+				rep.RetCode = KERN_FAILURE;
+				kr = mach_msg(&rep.Head, MACH_SEND_MSG, sizeof(rep), 0, MACH_PORT_NULL,
+				    MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+				if (handled <= 32 || (handled % 100) == 0) {
+					say("oneios-fairplay-stub: %s MIG id %d (size %u%s) -> KERN_FAILURE (send %#x, total %lu)\n",
+					    ctx.name, id, (unsigned)req_size, complex ? ", complex" : "", kr, handled);
+				}
 			}
 		} else if (handled <= 32) {
 			say("oneios-fairplay-stub: %s MIG id %d (size %u%s) had no reply port (total %lu)\n",
@@ -482,19 +940,54 @@ ONEIOS_INTERPOSE(oneios__exit, _exit)
 static io_connect_t g_relay = IO_OBJECT_NULL;
 static pthread_t g_relay_thread;
 
-// What the companion does with a relayed call. The frame semantics of Apple's multiplexed RPC are not mapped
-// (ABI-fairplayd.md marks them [U]), so this logs the request and answers that it has no handler for the shape
-// yet; the kernel then returns kIOReturnNotReady to the caller. The real work goes here: a handler fills `out`
-// and `*outLen` and sets `*status` to kIOReturnSuccess.
+// Forward relayed FairPlayIOKit calls to sapd's Unicorn FairPlayIOKit runtime
+// (`POST /fairplay/iokit`), falling back to kIOReturnNotReady when the runtime is not staged.
 static void
 oneios_fairplay_handle_request(uint32_t selector, const uint8_t *in, size_t len, uint8_t *out, uint32_t *outLen,
                                uint32_t *status)
 {
-	(void)out;
 	*outLen = 0;
 	*status = kIOReturnNotReady;
-	say("oneios-fairplay-relay: selector %u (%zu bytes, head %02x %02x %02x %02x): no handler for this shape yet\n",
-	    selector, len, len > 0 ? in[0] : 0, len > 1 ? in[1] : 0, len > 2 ? in[2] : 0, len > 3 ? in[3] : 0);
+	if (getenv("ONEIOS_FP_FORCE_FASTFAIL") != NULL || len > ONEIOS_FP_RELAY_MAX) {
+		return;
+	}
+	uint8_t req_buf[16 + ONEIOS_FP_RELAY_MAX];
+	uint32_t in_len = 0;
+	uint32_t ind_len = (uint32_t)len;
+	uint32_t out_cap = ONEIOS_FP_RELAY_MAX;
+	memcpy(req_buf + 0, &selector, 4);
+	memcpy(req_buf + 4, &in_len, 4);
+	memcpy(req_buf + 8, &ind_len, 4);
+	memcpy(req_buf + 12, &out_cap, 4);
+	if (len > 0) {
+		memcpy(req_buf + 16, in, len);
+	}
+	uint8_t *resp = NULL;
+	size_t resp_len = 0;
+	int http = fairplay_sapd_post("/fairplay/iokit", req_buf, 16 + len, &resp, &resp_len);
+	if (http == 200 && resp && resp_len >= 12) {
+		int32_t code = 0;
+		uint32_t olen = 0, ilen = 0;
+		memcpy(&code, resp + 0, 4);
+		memcpy(&olen, resp + 4, 4);
+		memcpy(&ilen, resp + 8, 4);
+		if (12 + (size_t)olen + (size_t)ilen <= resp_len) {
+			const uint8_t *payload = ilen > 0 ? (resp + 12 + olen) : (resp + 12);
+			uint32_t plen = ilen > 0 ? ilen : olen;
+			if (plen <= ONEIOS_FP_RELAY_MAX) {
+				if (plen > 0) {
+					memcpy(out, payload, plen);
+				}
+				*outLen = plen;
+				*status = (uint32_t)code;
+				free(resp);
+				return;
+			}
+		}
+	}
+	free(resp);
+	say("oneios-fairplay-relay: selector %u (%zu bytes, head %02x %02x %02x %02x): sapd iokit unavailable (http %d)\n",
+	    selector, len, len > 0 ? in[0] : 0, len > 1 ? in[1] : 0, len > 2 ? in[2] : 0, len > 3 ? in[3] : 0, http);
 }
 
 static void *
