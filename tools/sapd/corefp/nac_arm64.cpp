@@ -42,6 +42,9 @@
 #include <string_view>
 #include <thread>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -3359,10 +3362,11 @@ class FairPlayShims {
     }
 
     void set_record_rpc_shims(bool on) { record_rpc_shims_ = on; }
-    void set_client_identity(uint64_t fp_client_id, uint32_t pid, uint32_t euid) {
+    void set_client_identity(uint64_t fp_client_id, uint32_t pid, uint32_t euid, uint64_t ent_mask = 0ULL) {
         current_fp_client_id_ = fp_client_id ? fp_client_id : 1974055701ULL;
         current_client_pid_ = pid ? pid : 123u;
         current_client_euid_ = euid;
+        current_ent_mask_ = ent_mask;
     }
     void clear_rpc_trace() { rpc_trace_.clear(); }
     const std::string &rpc_trace() const { return rpc_trace_; }
@@ -4437,6 +4441,27 @@ class FairPlayShims {
                        ctx.reg_write(kRegX0, kFpClientIdNumHandle);
                        return;
                    }
+                   if ((s.current_ent_mask_ & (1ULL << 63)) != 0ULL) {
+                       auto check_bit = [&](int bit, const char *label) {
+                           bool has = (s.current_ent_mask_ & (1ULL << bit)) != 0ULL;
+                           if (s.record_rpc_shims_) {
+                               s.append_rpc_trace(std::string("ent(") + label + "=" + (has ? "1" : "0") + ")");
+                           }
+                           ctx.reg_write(kRegX0, has ? kFpBoolTrueHandle : 0ULL);
+                       };
+                       if (ent == "com.apple.private.fpsd.client") {
+                           check_bit(0, "fpsd");
+                           return;
+                       }
+                       if (ent == "FairPlay-CoreML-Client") {
+                           check_bit(1, "coreml");
+                           return;
+                       }
+                       if (ent == "FairPlay-Classic-Client") {
+                           check_bit(2, "classic");
+                           return;
+                       }
+                   }
                    if (s.record_rpc_shims_ && !ent.empty()) {
                        s.append_rpc_trace("ent(" + ent + ")");
                    }
@@ -4868,7 +4893,7 @@ class FairPlayShims {
                 if (path.rfind(pfx, 0) == 0) return true;
             }
             static constexpr const char *kExts[] = {".sisv", ".sidb", ".sidn", ".sidd", ".sidt",
-                                                    ".sido", ".scinfo", ".pb", ".bin"};
+                                                    ".sids", ".sido", ".scinfo", ".pb", ".bin"};
             for (const char *ext : kExts) {
                 size_t elen = std::strlen(ext);
                 if (path.size() >= elen && path.compare(path.size() - elen, elen, ext) == 0) return true;
@@ -4885,7 +4910,8 @@ class FairPlayShims {
         auto is_vfs_dir = [](const FairPlayShims &s, const std::string &path) -> bool {
             static constexpr const char *kDirs[] = {
                 "/", "/var", "/private", "/private/var", "/var/db", "/private/var/db", "/var/db/fpsd",
-                "/private/var/db/fpsd", "/var/db/fpsd/adi", "/private/var/db/fpsd/adi", "/var/db/fpsd/dvp",
+                "/private/var/db/fpsd", "/var/db/fpsd/SC Info", "/private/var/db/fpsd/SC Info",
+                "/var/db/fpsd/adi", "/private/var/db/fpsd/adi", "/var/db/fpsd/dvp",
                 "/private/var/db/fpsd/dvp", "/var/setup", "/private/var/setup", "/Users", "/Users/Shared",
                 "/Users/Shared/SC Info", "/var/root", "/var/root/Library", "/private/var/root",
                 "/private/var/root/Library", "/var/mobile", "/private/var/mobile", "/var/mobile/Media",
@@ -5142,6 +5168,8 @@ class FairPlayShims {
                 s.xpc_listener_conn_ = id;
                 std::fprintf(stderr, "sapd[fairplay]: registered XPC listener '%s' (conn=%s flags=%llu)\n",
                              name.c_str(), hex_u64(id).c_str(), static_cast<unsigned long long>(flags));
+            } else if (!is_listener && s.record_rpc_shims_ && !name.empty()) {
+                s.append_rpc_trace("xpc_conn(" + name + ")");
             }
             ctx.reg_write(kRegX0, id);
         });
@@ -5177,7 +5205,163 @@ class FairPlayShims {
             ctx.reg_write(kRegX0, 0);
         });
         add_fn("_xpc_connection_send_message_with_reply_sync", [](const HookContext &ctx, FairPlayShims &s) {
-            ctx.reg_write(kRegX0, s.new_xpc_object(nullptr));
+            uint64_t conn_id = arg(ctx, 0);
+            uint64_t req_id = arg(ctx, 1);
+            std::string svc;
+            if (auto cit = s.xpc_objects_.find(conn_id); cit != s.xpc_objects_.end()) {
+                svc = cit->second.service_name;
+            }
+            std::vector<XpcEntry> req_entries;
+            std::string req_keys;
+            if (auto rit = s.xpc_objects_.find(req_id);
+                rit != s.xpc_objects_.end() && rit->second.kind == XpcObjKind::Dictionary) {
+                req_entries = rit->second.entries;
+                for (const auto &e : req_entries) {
+                    if (!req_keys.empty()) req_keys += ',';
+                    req_keys += e.key;
+                }
+            }
+            std::vector<XpcEntry> rep_entries;
+            std::string rep_note = "empty";
+#ifdef __APPLE__
+            if (!svc.empty() && svc != "com.apple.fairplayd.xpc") {
+                using xpc_obj_t = void *;
+                using xpc_type_t = const void *;
+                using create_conn_fn = xpc_obj_t (*)(const char *, void *, uint64_t);
+                using set_eh_fn = void (*)(xpc_obj_t, void (^)(xpc_obj_t));
+                using conn_op_fn = void (*)(xpc_obj_t);
+                using send_sync_fn = xpc_obj_t (*)(xpc_obj_t, xpc_obj_t);
+                using dict_create_fn = xpc_obj_t (*)(const char *const *, const xpc_obj_t *, size_t);
+                using get_type_fn = xpc_type_t (*)(xpc_obj_t);
+                using dict_apply_fn = bool (*)(xpc_obj_t, bool (^)(const char *, xpc_obj_t));
+                using release_fn = void (*)(xpc_obj_t);
+                using set_data_fn = void (*)(xpc_obj_t, const char *, const void *, size_t);
+                using set_i64_fn = void (*)(xpc_obj_t, const char *, int64_t);
+                using set_u64_fn = void (*)(xpc_obj_t, const char *, uint64_t);
+                using set_bool_fn = void (*)(xpc_obj_t, const char *, bool);
+                using set_str_fn = void (*)(xpc_obj_t, const char *, const char *);
+                using data_ptr_fn = const void *(*)(xpc_obj_t);
+                using data_len_fn = size_t (*)(xpc_obj_t);
+                using i64_val_fn = int64_t (*)(xpc_obj_t);
+                using u64_val_fn = uint64_t (*)(xpc_obj_t);
+                using bool_val_fn = bool (*)(xpc_obj_t);
+                using str_ptr_fn = const char *(*)(xpc_obj_t);
+
+                auto fn_create = reinterpret_cast<create_conn_fn>(dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service"));
+                auto fn_set_eh = reinterpret_cast<set_eh_fn>(dlsym(RTLD_DEFAULT, "xpc_connection_set_event_handler"));
+                auto fn_resume = reinterpret_cast<conn_op_fn>(dlsym(RTLD_DEFAULT, "xpc_connection_resume"));
+                auto fn_cancel = reinterpret_cast<conn_op_fn>(dlsym(RTLD_DEFAULT, "xpc_connection_cancel"));
+                auto fn_send_sync = reinterpret_cast<send_sync_fn>(dlsym(RTLD_DEFAULT, "xpc_connection_send_message_with_reply_sync"));
+                auto fn_dict_create = reinterpret_cast<dict_create_fn>(dlsym(RTLD_DEFAULT, "xpc_dictionary_create"));
+                auto fn_get_type = reinterpret_cast<get_type_fn>(dlsym(RTLD_DEFAULT, "xpc_get_type"));
+                auto fn_apply = reinterpret_cast<dict_apply_fn>(dlsym(RTLD_DEFAULT, "xpc_dictionary_apply"));
+                auto fn_release = reinterpret_cast<release_fn>(dlsym(RTLD_DEFAULT, "xpc_release"));
+                auto fn_set_data = reinterpret_cast<set_data_fn>(dlsym(RTLD_DEFAULT, "xpc_dictionary_set_data"));
+                auto fn_set_i64 = reinterpret_cast<set_i64_fn>(dlsym(RTLD_DEFAULT, "xpc_dictionary_set_int64"));
+                auto fn_set_u64 = reinterpret_cast<set_u64_fn>(dlsym(RTLD_DEFAULT, "xpc_dictionary_set_uint64"));
+                auto fn_set_bool = reinterpret_cast<set_bool_fn>(dlsym(RTLD_DEFAULT, "xpc_dictionary_set_bool"));
+                auto fn_set_str = reinterpret_cast<set_str_fn>(dlsym(RTLD_DEFAULT, "xpc_dictionary_set_string"));
+                auto fn_data_ptr = reinterpret_cast<data_ptr_fn>(dlsym(RTLD_DEFAULT, "xpc_data_get_bytes_ptr"));
+                auto fn_data_len = reinterpret_cast<data_len_fn>(dlsym(RTLD_DEFAULT, "xpc_data_get_length"));
+                auto fn_i64_val = reinterpret_cast<i64_val_fn>(dlsym(RTLD_DEFAULT, "xpc_int64_get_value"));
+                auto fn_u64_val = reinterpret_cast<u64_val_fn>(dlsym(RTLD_DEFAULT, "xpc_uint64_get_value"));
+                auto fn_bool_val = reinterpret_cast<bool_val_fn>(dlsym(RTLD_DEFAULT, "xpc_bool_get_value"));
+                auto fn_str_ptr = reinterpret_cast<str_ptr_fn>(dlsym(RTLD_DEFAULT, "xpc_string_get_string_ptr"));
+                xpc_type_t t_dict = dlsym(RTLD_DEFAULT, "_xpc_type_dictionary");
+                xpc_type_t t_data = dlsym(RTLD_DEFAULT, "_xpc_type_data");
+                xpc_type_t t_i64 = dlsym(RTLD_DEFAULT, "_xpc_type_int64");
+                xpc_type_t t_u64 = dlsym(RTLD_DEFAULT, "_xpc_type_uint64");
+                xpc_type_t t_bool = dlsym(RTLD_DEFAULT, "_xpc_type_bool");
+                xpc_type_t t_str = dlsym(RTLD_DEFAULT, "_xpc_type_string");
+                xpc_type_t t_err = dlsym(RTLD_DEFAULT, "_xpc_type_error");
+
+                if (fn_create && fn_set_eh && fn_resume && fn_cancel && fn_send_sync && fn_dict_create &&
+                    fn_get_type && fn_apply && fn_release && t_dict) {
+                    xpc_obj_t c = fn_create(svc.c_str(), nullptr, 0);
+                    if (c != nullptr) {
+                        fn_set_eh(c, ^(xpc_obj_t) {});
+                        fn_resume(c);
+                        xpc_obj_t m = fn_dict_create(nullptr, nullptr, 0);
+                        for (const auto &e : req_entries) {
+                            switch (e.kind) {
+                                case XpcValKind::Data:
+                                    if (fn_set_data) fn_set_data(m, e.key.c_str(), e.data.data(), e.data.size());
+                                    break;
+                                case XpcValKind::Int64:
+                                    if (fn_set_i64) fn_set_i64(m, e.key.c_str(), e.i64);
+                                    break;
+                                case XpcValKind::Uint64:
+                                    if (fn_set_u64) fn_set_u64(m, e.key.c_str(), e.u64);
+                                    break;
+                                case XpcValKind::Bool:
+                                    if (fn_set_bool) fn_set_bool(m, e.key.c_str(), e.b);
+                                    break;
+                                case XpcValKind::String:
+                                    if (fn_set_str) fn_set_str(m, e.key.c_str(), e.str.c_str());
+                                    break;
+                            }
+                        }
+                        xpc_obj_t r = fn_send_sync(c, m);
+                        fn_release(m);
+                        fn_cancel(c);
+                        fn_release(c);
+                        if (r != nullptr) {
+                            xpc_type_t rt = fn_get_type(r);
+                            if (rt == t_dict) {
+                                std::vector<XpcEntry> *out_vec = &rep_entries;
+                                fn_apply(r, ^bool(const char *k, xpc_obj_t v) {
+                                    xpc_type_t vt = fn_get_type(v);
+                                    XpcEntry ne;
+                                    ne.key = k ? k : "";
+                                    if (vt == t_data && fn_data_ptr && fn_data_len) {
+                                        ne.kind = XpcValKind::Data;
+                                        const uint8_t *bp = static_cast<const uint8_t *>(fn_data_ptr(v));
+                                        size_t bl = fn_data_len(v);
+                                        if (bp && bl > 0 && bl <= (4u << 20)) ne.data.assign(bp, bp + bl);
+                                        out_vec->push_back(std::move(ne));
+                                    } else if (vt == t_i64 && fn_i64_val) {
+                                        ne.kind = XpcValKind::Int64;
+                                        ne.i64 = fn_i64_val(v);
+                                        out_vec->push_back(std::move(ne));
+                                    } else if (vt == t_u64 && fn_u64_val) {
+                                        ne.kind = XpcValKind::Uint64;
+                                        ne.u64 = fn_u64_val(v);
+                                        out_vec->push_back(std::move(ne));
+                                    } else if (vt == t_bool && fn_bool_val) {
+                                        ne.kind = XpcValKind::Bool;
+                                        ne.b = fn_bool_val(v);
+                                        out_vec->push_back(std::move(ne));
+                                    } else if (vt == t_str && fn_str_ptr) {
+                                        ne.kind = XpcValKind::String;
+                                        const char *sp = fn_str_ptr(v);
+                                        if (sp) ne.str = sp;
+                                        out_vec->push_back(std::move(ne));
+                                    }
+                                    return true;
+                                });
+                                rep_note.clear();
+                                for (const auto &e : rep_entries) {
+                                    if (!rep_note.empty()) rep_note += ',';
+                                    rep_note += e.key;
+                                }
+                                if (rep_note.empty()) rep_note = "dict0";
+                            } else if (rt == t_err) {
+                                rep_note = "xpc_err";
+                            } else {
+                                rep_note = "non_dict";
+                            }
+                            fn_release(r);
+                        } else {
+                            rep_note = "null";
+                        }
+                    }
+                }
+            }
+#endif
+            if (s.record_rpc_shims_) {
+                s.append_rpc_trace("xpc_sync(" + svc + ":" + req_keys + ")->" + rep_note);
+            }
+            ctx.reg_write(kRegX0, s.new_xpc_dict_with_entries(std::move(rep_entries)));
         });
         add_aliases({"_xpc_dictionary_create", "_xpc_dictionary_create_empty", "_xpc_dictionary_create_reply"},
                     [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.new_xpc_object(nullptr)); });
@@ -5634,6 +5818,7 @@ class FairPlayShims {
     uint64_t current_fp_client_id_ = 1974055701ULL;
     uint32_t current_client_pid_ = 123u;
     uint32_t current_client_euid_ = 0u;
+    uint64_t current_ent_mask_ = 0ULL;
 };
 
 class FairPlayMachine {
@@ -5971,6 +6156,7 @@ class FairPlayRuntime {
         uint64_t fp_client_id = 1974055701ULL;
         uint32_t client_pid = 123u;
         uint32_t client_euid = 0u;
+        uint64_t ent_mask = 0ULL;
         std::vector<FairPlayShims::XpcEntry> filtered_entries;
         filtered_entries.reserve(req_entries.size());
         for (auto &e : req_entries) {
@@ -5980,11 +6166,13 @@ class FairPlayRuntime {
                 client_pid = static_cast<uint32_t>(e.u64);
             } else if (e.key == "__oneios_fp_euid" && e.kind == FairPlayShims::XpcValKind::Uint64) {
                 client_euid = static_cast<uint32_t>(e.u64);
+            } else if (e.key == "__oneios_fp_ent_mask" && e.kind == FairPlayShims::XpcValKind::Uint64) {
+                ent_mask = e.u64;
             } else {
                 filtered_entries.push_back(std::move(e));
             }
         }
-        fairplay_->shims().set_client_identity(fp_client_id, client_pid, client_euid);
+        fairplay_->shims().set_client_identity(fp_client_id, client_pid, client_euid, ent_mask);
 
         uint64_t req_obj = fairplay_->shims().new_xpc_dict_with_entries(std::move(filtered_entries));
         g.begin_call();

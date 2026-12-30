@@ -848,6 +848,7 @@ start_xpc_fast_fail(void)
 	typedef unsigned long (*cf_typeid_fn_t)(const void *);
 	typedef unsigned long (*cf_get_typeid_fn_t)(void);
 	typedef bool (*cf_num_val_fn_t)(const void *, long, void *);
+	typedef bool (*cf_bool_val_fn_t)(const void *);
 	typedef bool (*cf_str_cstr_fn_t)(const void *, char *, long, uint32_t);
 	typedef void *(*cf_str_create_fn_t)(const void *, const char *, uint32_t);
 	typedef void (*cf_release_fn_t)(const void *);
@@ -879,11 +880,16 @@ start_xpc_fast_fail(void)
 	cf_typeid_fn_t fn_cf_typeid = (cf_typeid_fn_t)dlsym(RTLD_DEFAULT, "CFGetTypeID");
 	cf_get_typeid_fn_t fn_cf_num_tid = (cf_get_typeid_fn_t)dlsym(RTLD_DEFAULT, "CFNumberGetTypeID");
 	cf_num_val_fn_t fn_cf_num_val = (cf_num_val_fn_t)dlsym(RTLD_DEFAULT, "CFNumberGetValue");
+	cf_get_typeid_fn_t fn_cf_bool_tid = (cf_get_typeid_fn_t)dlsym(RTLD_DEFAULT, "CFBooleanGetTypeID");
+	cf_bool_val_fn_t fn_cf_bool_val = (cf_bool_val_fn_t)dlsym(RTLD_DEFAULT, "CFBooleanGetValue");
 	cf_get_typeid_fn_t fn_cf_str_tid = (cf_get_typeid_fn_t)dlsym(RTLD_DEFAULT, "CFStringGetTypeID");
 	cf_str_cstr_fn_t fn_cf_str_cstr = (cf_str_cstr_fn_t)dlsym(RTLD_DEFAULT, "CFStringGetCString");
 	cf_str_create_fn_t fn_cf_str_create = (cf_str_create_fn_t)dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
 	cf_release_fn_t fn_cf_release = (cf_release_fn_t)dlsym(RTLD_DEFAULT, "CFRelease");
 	void *cf_ent_key = fn_cf_str_create ? fn_cf_str_create(NULL, "fairplay-client", 0x08000100u /* UTF8 */) : NULL;
+	void *cf_ent_fpsd = fn_cf_str_create ? fn_cf_str_create(NULL, "com.apple.private.fpsd.client", 0x08000100u) : NULL;
+	void *cf_ent_coreml = fn_cf_str_create ? fn_cf_str_create(NULL, "FairPlay-CoreML-Client", 0x08000100u) : NULL;
+	void *cf_ent_classic = fn_cf_str_create ? fn_cf_str_create(NULL, "FairPlay-Classic-Client", 0x08000100u) : NULL;
 
 	oneios_xpc_type_t type_conn = dlsym(RTLD_DEFAULT, "_xpc_type_connection");
 	oneios_xpc_type_t type_dict = dlsym(RTLD_DEFAULT, "_xpc_type_dictionary");
@@ -989,6 +995,21 @@ start_xpc_fast_fail(void)
 							}
 							fn_cf_release(val);
 						}
+						uint64_t ent_mask = (1ULL << 63);
+						void *bool_keys[3] = {cf_ent_fpsd, cf_ent_coreml, cf_ent_classic};
+						for (int bi = 0; bi < 3; ++bi) {
+							if (!bool_keys[bi]) continue;
+							void *bv = fn_sectask_ent(task, bool_keys[bi], NULL);
+							if (bv) {
+								bool ok = true;
+								if (fn_cf_bool_tid && fn_cf_bool_val && fn_cf_typeid(bv) == fn_cf_bool_tid()) {
+									ok = fn_cf_bool_val(bv);
+								}
+								if (ok) ent_mask |= (1ULL << bi);
+								fn_cf_release(bv);
+							}
+						}
+						fpxe_append_entry(&req, 3, "__oneios_fp_ent_mask", &ent_mask, 8);
 						fn_cf_release(task);
 					}
 				}

@@ -428,20 +428,26 @@ committed, CLAUDE.md). OneiOS implements both halves natively:
     `msgh_local_port` to Unicorn bootstrap port `1` so primary `172B id=1202` and session MIG (`1200..1204`) calls
     dispatch cleanly.
   - `POST /fairplay/xpc`: accepts `"FPXE"` XPC dictionaries from `com.apple.fairplayd.xpc`, forwards synthetic
-    caller metadata (`__oneios_fp_client`, `__oneios_fp_pid`, `__oneios_fp_euid`) into the guest `SecTask` /
-    `fairplay-client` entitlement shim (returning a `CFNumber` client ID with 64-bit `CFNumberGetValue` support),
-    provides CF boolean/Mach-O `__cfstring`, `IORegistryEntry*` (`IOMACAddress`, `IOBuiltin`, platform serial/UUID,
-    `board-id`, `unique-chip-id`, `model`), obfuscated MobileGestalt (`MGCopyAnswer`), `FPDI` dictionary/array, and
-    iOS FairPlay VFS/stat shims, and records compact per-RPC shim traces (`oneios_fairplay_rt_last_trace`).
+    caller metadata (`__oneios_fp_client`, `__oneios_fp_pid`, `__oneios_fp_euid`, and `__oneios_fp_ent_mask` for
+    `com.apple.private.fpsd.client`, `FairPlay-CoreML-Client`, and `FairPlay-Classic-Client`) into the guest
+    `SecTask` entitlement shim (returning a `CFNumber` client ID with 64-bit `CFNumberGetValue` support and
+    truthful boolean entitlements), bridges outbound client `_xpc_connection_send_message_with_reply_sync` calls on
+    Apple targets (using `-fblocks` in `tools/sapd/build.rs` and the ADI/FairPlay client entitlements in
+    `tools/sapd/sapd-ent.plist`, guarding against `com.apple.fairplayd.xpc` self-recursion), provides CF
+    boolean/Mach-O `__cfstring`, `IORegistryEntry*` (`IOMACAddress`, `IOBuiltin`, platform serial/UUID, `board-id`,
+    `unique-chip-id`, `model`), obfuscated MobileGestalt (`MGCopyAnswer`), `FPDI` dictionary/array, and iOS
+    FairPlay VFS/stat shims (including `/var/db/fpsd/SC Info` and `.sids`), and records compact per-RPC shim traces
+    (`oneios_fairplay_rt_last_trace`).
   - `POST /fairplay/iokit`: IOKit selector dispatch plus optional selector-26 indirect buffer.
   **Validation:** host-tested with live `26A434` IPSW extraction (`fairplay-fetch`) and `tools/sapd` `cargo test`
   (63/63 passing against `out/fp-26a434`, including `"FPME"` MIG dispatch and `"FPXE"` XPC client-ID forwarding).
   On the Galaxy S24 Ultra (`SM-S928B`, iKernel iOS 27.3 `24C69`), selectors 21–23, primary bootstrap port `1`
-  rewriting (`fairplay-mach` 100% `rc=0`), and the `"FPXE"` `com.apple.fairplayd.xpc` bridge are phone-verified
-  (`Music`, `itunescloudd`, and `appstored` reach `fairplayd_26A434` with `status=0` replies, clearing
-  `ICError -7500` / `FairPlayHardwareInfoInvalid`). The caller `fairplay-client` `CFNumber` entitlement-forwarding
-  fix (targeting the subsequent `ICError -7501` / `ICFairPlayError -42003` rejection) is host-tested and compiled
-  into `liboneios-fairplay.dylib`, pending phone staging and boot verification.
+  rewriting (`fairplay-mach` 100% `rc=0`), the `"FPXE"` `com.apple.fairplayd.xpc` bridge, caller `fairplay-client`
+  + boolean entitlement-mask forwarding, and outbound XPC client forwarding to `com.apple.adid` are phone-verified
+  (`Music` clears `ICError -7500`, `ICError -7501` / `ICFairPlayError -42003`, and `SonicKit.FairPlay.Error Code=10`,
+  reaches `SC Info.sidb/.sidn/.sids/.sido` lookups + `xpc_sync(com.apple.adid:data)->data` + `AVContentKeySession`
+  creation; remaining playback blockers are `ICFairPlayError -42018` on missing `SC Info` keybag / `adid` reply
+  handling and `lskdP7d` exiting with `exit(92)`).
 
 ```sh
 oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]       # extract & verify AppleAccount_26A434
@@ -602,10 +608,11 @@ union-mounts them at `/System/Library/Extensions/` (where Apple's Sandbox and Sy
     (including complex OOL descriptors on `1200`/`1202`), it serializes an `"FPME"` envelope to `sapd`'s
     `POST http://127.0.0.1:8099/fairplay/mach` and returns the emulated macOS `fairplayd` reply (including complex
     OOL reply descriptors) to the caller. For `com.apple.fairplayd.xpc`, it runs an XPC Mach service listener that
-    extracts the caller's `audit_token_t` (`pid`, `euid`) and `fairplay-client` entitlement (`CFNumber` or
-    `CFString` via `SecTaskCopyValueForEntitlement`), serializes the request dictionary plus synthetic caller
-    metadata into an `"FPXE"` envelope to `POST http://127.0.0.1:8099/fairplay/xpc`, and deserializes the `"FPXE"`
-    reply back into an `xpc_object_t`. If `sapd` is unavailable, warming up, returns non-200, or
+    extracts the caller's `audit_token_t` (`pid`, `euid`), `fairplay-client` entitlement (`CFNumber` or
+    `CFString`), and boolean FairPlay client entitlements (`com.apple.private.fpsd.client`,
+    `FairPlay-CoreML-Client`, `FairPlay-Classic-Client` via `SecTaskCopyValueForEntitlement`), serializes the
+    request dictionary plus synthetic caller metadata (`__oneios_fp_*`) into an `"FPXE"` envelope to
+    `POST http://127.0.0.1:8099/fairplay/xpc`, and deserializes the `"FPXE"` reply back into an `xpc_object_t`. If `sapd` is unavailable, warming up, returns non-200, or
     `ONEIOS_FP_FORCE_FASTFAIL=1` is set (rollback switch), it falls back immediately to replying `KERN_FAILURE`
     while calling `mach_msg_destroy()` to free complex OOL VM descriptors/vouchers (preventing per-RPC VM leaks),
     and cancels peers on `com.apple.fairplayd.xpc`.
