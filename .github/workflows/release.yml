@@ -1470,7 +1470,10 @@ jobs:
           tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input
           cd out/ikernel/guest-mac
           bundle=System/Library/Extensions/reims-graphics.bundle
-          xcrun lipo "$bundle/Contents/MacOS/reims-graphics" -verify_arch arm64 arm64e
+          # One architecture per call: the lipo on the current xcode-27 image refuses two.
+          for arch in arm64 arm64e; do
+            xcrun lipo "$bundle/Contents/MacOS/reims-graphics" -verify_arch "$arch"
+          done
           codesign --verify --strict "$bundle"
           # The HAL is signed as a standalone Mach-O. Verify it outside the driver directory.
           cp -p Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio "$RUNNER_TEMP/iDroidAudio"
