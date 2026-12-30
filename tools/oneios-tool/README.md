@@ -3462,6 +3462,10 @@ oneios-tool phone screenshot --photos --out NEW.png  # guest gesture screenshot,
 oneios-tool phone pull-log DIR --native --apple-account [--since UTC]  # export only Apple Account logs and reports
 oneios-tool phone benchmark apple-account run NEW_DIR  # one incorrect-password test on the S24 Ultra
 oneios-tool phone benchmark apple-account collect DIR  # logs from the test's UTC start time
+oneios-tool phone benchmark apple-music OUT_DIR [--mode radio|stream|observe] [--tap-xy X,Y] [--dismiss-alert] [--wait-secs 4] [--dyld-cache MAIN] [--no-screenshots] [--json]
+                                              # fast Apple Music Radio/stream check: batched preflight, direct GPU snapshot, cached uuidtext Persist+Special trace pull, PASS/FAIL verdict
+oneios-tool phone benchmark apple-music --analyze DIR [--mode radio|stream|observe] [--json]
+                                              # offline Apple Music classifier on a saved capture directory
 oneios-tool phone benchmark voice-memos OUT_DIR [--record-secs 4] [--open-via spotlight|coords] [--app-xy X,Y] [--record-xy X,Y] [--stop-xy X,Y] [--no-screenshots] [--json]
                                               # live Voice Memos mic capture test: opens app, records, captures screenshots + logs, classifies PASS/FAIL
 oneios-tool phone benchmark voice-memos --analyze DIR [--json]       # offline Voice Memos PASS/FAIL check on saved DIR (xnuhost.log + ioslog.txt)
