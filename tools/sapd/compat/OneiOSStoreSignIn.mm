@@ -2,7 +2,8 @@
 //
 // How the store sign-in is sent, the few repeats it gets when Apple drops it with an empty body, and the limit on how
 // often iOS may sign in again. It goes to iOS's own address as Apple Configurator (ipatool signs in this way), like the
-// purchases after it. The clients that work use HTTP/2 or older, so the sign-in is kept off HTTP/3.
+// purchases after it, unless Music asked for it (oneios_store_request_use_fast_c). The clients that work use HTTP/2 or
+// older, so the sign-in is kept off HTTP/3.
 
 #if defined(__APPLE__) && defined(__OBJC__)
 
@@ -79,8 +80,8 @@ uint64_t fnv1a_utf8(NSString *value) {
   return hash ? hash : 1ULL;
 }
 
-// Extract normalized appleId (falling back to X-Dsid) and an in-memory credential fingerprint from the
-// sign-in body (handling AMS gzip compression and plist or JSON encoding). Neither value is ever logged.
+// Extract the client with the normalized appleId (falling back to X-Dsid) and an in-memory credential fingerprint from
+// the sign-in body (handling AMS gzip compression and plist or JSON encoding). Neither value is ever logged.
 void signin_request_identity(id request, NSString *__autoreleasing *accountOut, uint64_t *credHashOut) {
   if (accountOut) *accountOut = nil;
   if (credHashOut) *credHashOut = 0;
@@ -115,6 +116,13 @@ void signin_request_identity(id request, NSString *__autoreleasing *accountOut, 
   if (!accountKey) {
     NSString *dsid = [urlReq valueForHTTPHeaderField:@"X-Dsid"];
     if (dsid.length > 0) accountKey = [NSString stringWithFormat:@"dsid:%@", dsid];
+  }
+  // The answer to one client's sign-in is of no use to the other.
+  if (accountKey) {
+    const int fast = oneios_store_request_use_fast_c(getenv("ONEIOS_STORE_AUTH_MODE"), getenv("ONEIOS_STORE_AUTH_FAST"),
+                                                     getprogname(), urlReq.URL.path.UTF8String,
+                                                     [urlReq valueForHTTPHeaderField:@"User-Agent"].UTF8String);
+    accountKey = [(fast ? @"mac:" : @"configurator:") stringByAppendingString:accountKey];
   }
   if (accountOut) *accountOut = accountKey;
 }

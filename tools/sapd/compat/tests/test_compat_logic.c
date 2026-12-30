@@ -450,6 +450,37 @@ static void test_store_auth_native(void)
     assert(oneios_store_auth_use_fast_c("CONFIGURATOR", NULL) == 0);
     assert(oneios_store_auth_use_fast_c("native", NULL) == 0);
 
+    /* The App Store signs in and buys as one client (else buyProduct answers BadPasswordToken). */
+    const char *const signin = "/auth/v1/native";
+    const char *const store_programs[] = {"AppStore", "appstored", "itunesstored", "amsaccountsd",
+                                          "StoreKitUIService"};
+    for (size_t i = 0; i < sizeof(store_programs) / sizeof(store_programs[0]); ++i) {
+        assert(!oneios_store_request_use_fast_c(NULL, NULL, store_programs[i], "/x", "AppStore/3.0 iOS/27.3"));
+        assert(oneios_store_request_use_fast_c(NULL, "1", store_programs[i], "/x", NULL));
+        assert(oneios_store_request_use_fast_c("macappstore", NULL, store_programs[i], "/x", NULL));
+    }
+    const char *const other_programs[] = {"Music", "itunescloudd", "amsengagementd", "storekitd", "appstored2"};
+    for (size_t i = 0; i < sizeof(other_programs) / sizeof(other_programs[0]); ++i) {
+        assert(oneios_store_request_use_fast_c(NULL, NULL, other_programs[i], "/x", NULL));
+        assert(!oneios_store_request_use_fast_c(NULL, "0", other_programs[i], "/x", NULL));
+        assert(!oneios_store_request_use_fast_c("configurator", NULL, other_programs[i], "/x", NULL));
+    }
+    assert(oneios_store_request_use_fast_c(NULL, NULL, NULL, signin, NULL));
+    /* accountsd signs in for everyone: only Music's sign-in is MacAppStore's. */
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, NULL));
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, ""));
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "AppStore/3.0 iOS/27.3"));
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "MusicRecognition/1.0 iOS/27.3"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "Music/1.0 iOS/27.3"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "com.apple.music/1.0 iOS/27.3"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "itunescloudd"));
+    assert(!oneios_store_request_use_fast_c(NULL, "0", "accountsd", signin, "Music/1.0 iOS/27.3"));
+    /* A request that was rewritten keeps its client when it is seen again or sent again. */
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "Configurator/2.21 (Macintosh)"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", "/auth/v1/native/fast", "MacAppStore/3.0 (dt:1)"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", "/auth/v1/native/fast", "custom"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", "/v1/status", "MacAppStore/3.0 (dt:1)"));
+
     /* Path rewrite produces exact /auth/v1/native/fast (never trailing slash) and is idempotent. */
     const char *rw = oneios_store_auth_rewrite_path_c(1, "POST", "https", "auth.itunes.apple.com", 0, "/auth/v1/native");
     assert(rw && !strcmp(rw, "/auth/v1/native/fast"));
