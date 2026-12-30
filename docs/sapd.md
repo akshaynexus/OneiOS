@@ -556,13 +556,11 @@ union-mounts them at `/System/Library/Extensions/` (where Apple's Sandbox and Sy
     (bypassing `__DATA,__interpose` on `exit`/`_exit`, as proved in S24 Ultra boot12), the constructor arms an
     **`atexit()` handler + `__attribute__((destructor))`** alongside `__DATA,__interpose` on `bootstrap_check_in`,
     `exit`, and `_exit`. If real `fairplayd.H2` exits prematurely within 15 s of startup, the fallback
-    catches the early exit: a **clean** exit (status 0, a plain return from `main()` — the on-demand
-    daemon's own lifecycle, as the 24C69 S24 Ultra boots showed) is only logged and the process is let
-    to die so launchd re-registers the Mach services and respawns it for the next client (holding the
-    ports here fast-failed every later client against a dead daemon, which blocked Apple Music's
-    subscription lease); a **failure** exit (non-zero) verifies any recorded Mach ports still hold a
-    live `MACH_PORT_TYPE_RECEIVE` right (re-checking in
-    otherwise), and enters fast-fail MIG so Music / App Store / Weather never hang.
+    catches the exit (clean or not) and enters fast-fail MGI so Music / App Store / Weather never
+    hang: the 24C69 on-demand instances return from `main()` in 0-22 ms (launchd pushes the respawn
+    out by 10 seconds), and the instant `KERN_FAILURE` is also what lets the Apple ID shim's dt:1
+    fallback recover — without it the requests racing the exit are lost with no failure signal and
+    every Apple-auth flow stalls at loading.
     (`ONEIOS_FP_WATCH_ONLY=1` disables even the exit fallback; `ONEIOS_FP_FORCE_STUB=1` forces stub mode.)
   - **Fast-fail MIG responder (automatic on older kernels without `com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`):** checks in to `com.apple.fairplayd` and `com.apple.fairplayd.versioned` on direct
