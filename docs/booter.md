@@ -1,5 +1,12 @@
 # The booter: xnuhost and the loader
 
+Native iOS can request a restart after the first frame. The inner session shell
+waits for xnuhost teardown, clears readiness and starts a fresh child in the same
+namespace and cgroup. The watcher checks the parent, namespace and process name
+before adopting the new PID. Return requests take precedence. The host can supply
+[session-only executable patches](building.md#restart-native-ios-while-one-ui-stays-stopped).
+The companion's runtime tail skips incomplete leading lines after a burst or log rotation.
+
 See [frame handoff](idroid-frame-handoff.md) for how xnuhost wakes the DRM copy worker only on new mailbox work, keeps separate damage regions, and publishes grouped fence completions.
 
 For native iKernel sessions, the UI boost scan skips reading a thread name when policy, process and nice value already determine its tier. Thermal backoff matches previously capped threads by TID in a hash table. Both changes preserve the eligibility rules, temperature thresholds, caps and restoration checks.
