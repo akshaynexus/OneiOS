@@ -1759,15 +1759,21 @@ job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a ses
 `com.apple.fairplayd.H2` job in the native launchd cache on demand instead of
 deleting it on fresh roots and v24/v25 upgrades. The job registers
 `com.apple.fairplayd.versioned` and `.xpc`; the injected
-`liboneios-fairplay.dylib` companion already handles an early H2 exit and
-serves the Mach service. An explicit `disabled.plist` entry for
-`com.apple.fairplayd.H2` is preserved, and local H2 job replacements are left
-alone. `com.apple.lskdd` stays disabled because it exits 92 in a one-second
-loop without SEP. Host-tested only, no protected playback claim: the
-installed-app on-the-fly decryptor (`fpdec` and `oneios-anisetted`) decrypts
-Mach-O pages from SINF/SUPF through `/dev/oneios_fp`; it has no FairPlay
-Streaming/CKC key path, so this restores the Apple Music/AMS FairPlay service
-and device-identity reachability rather than streaming key decryption.
+`liboneios-fairplay.dylib` companion arms an early-H2-exit net. Since the same
+day a clean exit (status 0, a plain return from `main()`) is the daemon's own
+on-demand lifecycle — launchd re-registers the Mach services and respawns it for
+the next client — so the companion only logs it and lets the process die; only a
+failure exit (non-zero) takes over the fast-fail MIG serve loop (holding the
+ports on a clean exit fast-failed every later client against a dead daemon,
+which is what blocked Apple Music's subscription lease). An explicit
+`disabled.plist` entry for `com.apple.fairplayd.H2` is preserved, and local H2
+job replacements are left alone. `com.apple.lskdd` stays disabled because it
+exits 92 in a one-second loop without SEP. Host-tested only, no protected
+playback claim: the installed-app on-the-fly decryptor (`fpdec` and
+`oneios-anisetted`) decrypts Mach-O pages from SINF/SUPF through
+`/dev/oneios_fp`; it has no FairPlay Streaming/CKC key path, so this restores
+the Apple Music/AMS FairPlay service and device-identity reachability rather than
+streaming key decryption.
 
 **Version 34 (`p1-2-v34`, 2026-12-30).** Restores `com.apple.findmy.findmylocated`,
 `com.apple.icloud.findmydeviced`, `com.apple.icloud.searchpartyd` (AirTags / Find My items), and
@@ -1842,20 +1848,25 @@ Verified on the S24 Ultra (`SM-S928B`, iOS 27.3 `24C69`, 2026-12-30):
   streaming (`subPlaybackDispatch`) and Radio `getTracks` fail with `ICError -7500`
   (`MPCEnginePlayerError Code=20 "Lease prevention error"`,
   `AVPersistableContentKeyRequest CoreMediaErrorDomain -19152`,
-  `SonicKit.FairPlay.Error Code=10`). The 24C69 boot traced this to a missing
-  kernel service, not the SEP alone: `fairplayd.H2` looks the FairPlay driver up
-  as Apple's virtual-platform class (`IOProviderClass = AvpFairPlayDriver`) and
-  exits before opening a user client when it finds nothing, after which
-  `oneios-fairplay-stub` fast-fails every FairPlay XPC peer
-  (`appleid: fairplayd.H2[188] IOKit lookup failed: no service: ...AvpFairPlayDriver...`
-  beside `oneios-fairplay-stub: serving 2 FairPlay MachService(s)`; `appstored`'s
-  `com.apple.fairplayd.xpc` connection was rejected a minute later). The native
-  iKernel now publishes the `AvpFairPlayDriver` spelling beside
-  `com_apple_driver_FairPlayIOKit` (`runtime/ikernel/src/iokit/fairplay.rs`, the
-  same software identity and selector surface, `AvpFairPlayUserClient` for opens),
-  matching the hosted 0118 bridge, so the daemon stays resident and serves its own
-  Mach services. Host-tested only, not phone-booted; protected playback still needs
-  a phone boot to verify. DRM-free Purchased Music
+  `SonicKit.FairPlay.Error Code=10`). Two OneiOS-side causes were traced and fixed
+  from the 24C69 boots: (1) `fairplayd.H2` looked the FairPlay driver up as
+  Apple's virtual-platform class (`IOProviderClass = AvpFairPlayDriver`), found
+  no service (the native iKernel published only
+  `com_apple_driver_FairPlayIOKit`) and exited before opening a user client —
+  `runtime/ikernel/src/iokit/fairplay.rs` now publishes the `AvpFairPlayDriver`
+  spelling beside the main service, matching the hosted 0118 bridge; (2) the
+  daemon's clean ~500 ms exit is its normal on-demand lifecycle (it returns from
+  `main()` after serving), but `liboneios-fairplay.dylib`'s early-exit fallback
+  held the checked-in Mach ports and fast-failed every later XPC peer (Music's
+  lease requests included) against the dead daemon — a clean exit now lets the
+  process die so launchd re-registers and respawns it per request; only failure
+  exits keep the fast-fail takeover. Evidence lines:
+  `appleid: fairplayd.H2[188] IOKit lookup failed: no service: ...AvpFairPlayDriver...`,
+  `oneios-fairplay-stub: serving 2 FairPlay MachService(s) with fast-fail MIG errors`
+  (both gone after the fixes) and, after, `oneios-fairplay-stub: real fairplayd
+  exited cleanly ... letting launchd re-register the services (no fallback)`.
+  Protected playback itself still needs a phone boot to verify against Apple's
+  servers. DRM-free Purchased Music
   redownload (`downloaddispatch.itunes.apple.com/r/redownload`) asks to confirm
   the Apple Account password (`MZCommerce.ASN.Redownload.BadPasswordToken_message`)
   when the session only has a silent PET cookie without a cached `passwordToken`.

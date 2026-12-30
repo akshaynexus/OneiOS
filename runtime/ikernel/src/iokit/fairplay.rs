@@ -878,16 +878,38 @@ pub(super) fn call(rd: &Reader, type_: u32, out: &mut ReplySpec) -> Result<(), i
     }
     let len = rd.left();
     if !(FIXED_METHOD_BYTES..=FIXED_METHOD_BYTES + 4096 + 16 * 8).contains(&len) {
+        log_wire_gate(len, type_, kIOReturnBadArgument);
         return Err(kIOReturnBadArgument);
     }
     let mut raw = vec![0u8; len];
     if !crate::bsd_sysctl::copy_in(raw.as_mut_ptr().cast(), rd.p_ as u64, len) {
         return Err(kIOReturnBadArgument);
     }
-    if type_ == fairplay_relay::TYPE {
-        return respond_relay(&raw, out);
+    let result = if type_ == fairplay_relay::TYPE { respond_relay(&raw, out) } else { respond(&raw, out) };
+    if let Err(err) = &result {
+        log_wire_gate(len, type_, *err);
     }
-    respond(&raw, out)
+    result
+}
+
+/// A FairPlay user-client call that failed before or inside the wire parse (a shape this build does not
+/// take, or a dispatch error), logged a bounded number of times: the wire shapes above are 24B156's, and
+/// this line names what a newer fairplayd sends so the surface can be widened on evidence.
+static g_wire_logs: AtomicU32 = AtomicU32::new(0);
+fn log_wire_gate(len: usize, type_: u32, err: i32) {
+    const MAX_LOGS: u32 = 8;
+    let n = g_wire_logs.fetch_add(1, Ordering::Relaxed);
+    if n >= MAX_LOGS {
+        return;
+    }
+    let who = program_name();
+    logf!(
+        "ikernel: oneios-fairplay: call rejected at the wire: %u bytes, type %#x -> 0x%x (from %s)",
+        len as c_uint,
+        type_ as c_uint,
+        err as c_uint,
+        who.as_ptr().cast::<c_char>()
+    );
 }
 
 /// A relay connection (`0x4f4e45`): selector 0 register, 1 next, 2 answer; anything else bad argument.
