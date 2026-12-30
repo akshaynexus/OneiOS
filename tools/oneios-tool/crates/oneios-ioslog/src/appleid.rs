@@ -16,7 +16,8 @@
 //! 1. `adid`: akd reaches adid's Mach service (failed: akd's `com.apple.adid` lookups fail; ADI -45017).
 //! 2. `containers`: the sandbox maps akd's and adid's system containers (failed: `no system container path`).
 //! 3. `fairplay`: adid and fairplayd find a FairPlay service (failed: `ikernel: appleid: ... found no service:
-//!    ...FairPlay...`; hosted: `FairPlayIOKit started in software`).
+//!    ...FairPlay...` or `...AvpFairPlay...`, fairplayd.H2's iOS 27.3 AVP lookup; ok: `FairPlayIOKit started
+//!    in software` and `AvpFairPlayDriver published`).
 //! 4. `network`: akd and the account daemons reach Apple (failed: `NSURLErrorDomain` in those processes).
 //! 5. `anisette-start`: Apple's server answers provisioning start (failed: an HTTP code other than 200).
 //! 6. `anisette-end`: CoreADI ends provisioning on the device (failed: `ADIProvisioningEnd failed`, -43004).
@@ -228,9 +229,13 @@ fn steps() -> Vec<Step> {
             name: "fairplay",
             what: "adid and fairplayd find a FairPlay service",
             whose: Whose::Ours,
-            next: "native iKernel has no FairPlayIOKit driver: adid's provisioning has no device side (hosted XNU has the 0118 software bridge)",
-            ok: vec![re(r"FairPlayIOKit started in software"), re(r"oneios-fairplay: selector 100 .*: 0x0\b")],
-            fail: vec![re(r"ikernel: appleid: \S+\[\d+\] IOKit lookup failed: no service: .*FairPlay")],
+            next: "the kernel's software FairPlayIOKit is missing or disabled: check the `ikernel: oneios-fairplay:` start line and `oneios-fairplay=0`; on iOS 27.3 fairplayd.H2 also needs the AvpFairPlayDriver spelling (it exits before opening a user client without it)",
+            ok: vec![
+                re(r"FairPlayIOKit started in software"),
+                re(r"AvpFairPlayDriver published"),
+                re(r"oneios-fairplay: selector 100 .*: 0x0\b"),
+            ],
+            fail: vec![re(r"ikernel: appleid: \S+\[\d+\] IOKit lookup failed: no service: .*(FairPlay|AvpFairPlay)")],
             fail_from: &[],
         },
         Step {

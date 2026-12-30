@@ -751,7 +751,10 @@ the remaining hooks of the same activator from being installed, and the activato
     Playlists (`Favourite Songs`, `Internet Songs`, `Purchased Music`), and 354+ Favourite Songs loaded with zero
     `40300` / `ICFairPlayError` / HTTP 403 errors. FairPlay Streaming subscription playback (`subPlaybackDispatch`) and
     Radio `getTracks` still fail with `ICError -7500` / `MPCEnginePlayerError Code=20` / `CoreMediaErrorDomain -19152`
-    because `fairplayd.H2` exits without Apple hardware SEP.
+    in that boot: `fairplayd.H2` looked the FairPlay driver up as `AvpFairPlayDriver`, found no service (the native
+    iKernel published only `com_apple_driver_FairPlayIOKit`) and exited before opening a user client, so the
+    companion's fast-fail stub rejected every FairPlay XPC peer. `fairplay.rs` now publishes the `AvpFairPlayDriver`
+    spelling too (host-tested, not yet phone-booted; see docs/userland.md's Apple Music section for the log lines).
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`) **and** checks that at least one `com.apple.fairplayd*` LaunchDaemon plist is effectively
     enabled and registered with `launchd` (`bootstrap_look_up` probe in `oneios_fp_daemon_plists_effectively_present()`
@@ -759,7 +762,7 @@ the remaining hooks of the same activator from being installed, and the activato
     when both the bridge and an active daemon service are present are
     `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` and `-[SSDevice _fairPlayDeviceTypeString]` kept native and
     the dead-XPC guard kept off. On native iKernel (`fairplay.rs` publishes `com_apple_driver_FairPlayIOKit` and
-    launchd policy `p1-2-v35` keeps `com.apple.fairplayd.H2` on demand), both FairPlay device-type hooks return `"dt:1"` (aligning
+    `AvpFairPlayDriver`, and launchd policy `p1-2-v35` keeps `com.apple.fairplayd.H2` on demand), both FairPlay device-type hooks return `"dt:1"` (aligning
     `AMSUserAgent` and `SSDevice` across Store daemons and `accountsd` with `SapPlatform::macos` SAP-200; host-tested,
     pending S24 Ultra phone boot) and the dead-XPC guard arms automatically (override with
     `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0` and `ONEIOS_FP_DEAD_XPC=1|0`). Phone-booted (SM-S928B, iOS 27.3 `24C69`,

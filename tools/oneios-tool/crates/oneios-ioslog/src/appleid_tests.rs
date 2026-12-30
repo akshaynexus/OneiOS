@@ -227,7 +227,29 @@ fn kernel_lines_are_listed_and_name_their_process() {
     assert!(kernel[0].as_str().unwrap().starts_with("adid[228] IOKit lookup failed: no service"));
     let text = s.text("test", false);
     assert!(text.contains("stopped at: fairplay"), "{text}");
-    assert!(text.contains("next: native iKernel has no FairPlayIOKit driver"), "{text}");
+    assert!(text.contains("next: the kernel's software FairPlayIOKit is missing or disabled"), "{text}");
+}
+
+#[test]
+fn the_ios273_avp_lookup_fails_the_fairplay_step_until_the_service_is_published() {
+    let mut s = Scan::new();
+    let miss = "[240871.973] xnuhost I ikernel: appleid: fairplayd.H2[188] IOKit lookup failed: no service: <dict><key>IOProviderClass</key><string>AvpFairPlayDriver</string></dict>";
+    s.add(None, "kernel", miss, miss);
+    let json = s.json(&["avp".to_string()]);
+    assert_eq!(json["stopped"]["step"], "fairplay");
+    assert_eq!(json["stopped"]["whose"], "ours");
+    assert!(json["stopped"]["next"].as_str().unwrap().contains("AvpFairPlayDriver"));
+
+    let mut ok = Scan::new();
+    for line in [
+        "[240854.315] xnuhost I ikernel: oneios-fairplay: FairPlayIOKit started in software (device-identity root, model=iPhone18,2)",
+        "[240854.320] xnuhost I ikernel: oneios-fairplay: AvpFairPlayDriver published (fairplayd.H2's AVP lookup, opens AvpFairPlayUserClient)",
+    ] {
+        ok.add(None, "kernel", line, line);
+    }
+    let json = ok.json(&["avp-ok".to_string()]);
+    assert!(json.get("stopped").unwrap().is_null());
+    assert_eq!(step(&json, "fairplay")["state"], "ok");
 }
 
 #[test]

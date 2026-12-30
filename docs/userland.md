@@ -651,7 +651,8 @@ storefront jobs" below) Apple's server accepts Anisette provisioning start (HTTP
 `ADIProvisioningEnd` then fails on the device with -43004, so AuthKit ends with `AKAuthenticationError` -7018 over
 `AKAnisetteError` -8004. Provisioning end is where the device's FairPlay part of ADI runs. On hosted XNU adid opens
 the 0118 software FairPlayIOKit bridge (selector 100). Native iKernel publishes its software `FairPlayIOKit`
-(`runtime/ikernel/src/iokit/fairplay.rs`, attached in `iokit.rs`); selector 40 (`fairplaydeviceidentityd`, 32-byte
+(`runtime/ikernel/src/iokit/fairplay.rs`, attached in `iokit.rs`, both Apple driver spellings:
+`com_apple_driver_FairPlayIOKit` and `AvpFairPlayDriver`); selector 40 (`fairplaydeviceidentityd`, 32-byte
 in/out) now answers a stable per-device derived value instead of `0xe00002c7`. The bridge's answers are self-signed: they are not the FairPlay key operations that
 Apple's provisioning answer is sealed for, so neither engine is expected to pass -43004 with them [U]. The keychain
 step (`ACMContextCreate failed: -5`, -26276) needs the Secure Enclave and fails after it. No change here supplies
@@ -1841,8 +1842,20 @@ Verified on the S24 Ultra (`SM-S928B`, iOS 27.3 `24C69`, 2026-12-30):
   streaming (`subPlaybackDispatch`) and Radio `getTracks` fail with `ICError -7500`
   (`MPCEnginePlayerError Code=20 "Lease prevention error"`,
   `AVPersistableContentKeyRequest CoreMediaErrorDomain -19152`,
-  `SonicKit.FairPlay.Error Code=10`) because `fairplayd.H2` exits without Apple
-  hardware SEP and enters `oneios-fairplay-stub`. DRM-free Purchased Music
+  `SonicKit.FairPlay.Error Code=10`). The 24C69 boot traced this to a missing
+  kernel service, not the SEP alone: `fairplayd.H2` looks the FairPlay driver up
+  as Apple's virtual-platform class (`IOProviderClass = AvpFairPlayDriver`) and
+  exits before opening a user client when it finds nothing, after which
+  `oneios-fairplay-stub` fast-fails every FairPlay XPC peer
+  (`appleid: fairplayd.H2[188] IOKit lookup failed: no service: ...AvpFairPlayDriver...`
+  beside `oneios-fairplay-stub: serving 2 FairPlay MachService(s)`; `appstored`'s
+  `com.apple.fairplayd.xpc` connection was rejected a minute later). The native
+  iKernel now publishes the `AvpFairPlayDriver` spelling beside
+  `com_apple_driver_FairPlayIOKit` (`runtime/ikernel/src/iokit/fairplay.rs`, the
+  same software identity and selector surface, `AvpFairPlayUserClient` for opens),
+  matching the hosted 0118 bridge, so the daemon stays resident and serves its own
+  Mach services. Host-tested only, not phone-booted; protected playback still needs
+  a phone boot to verify. DRM-free Purchased Music
   redownload (`downloaddispatch.itunes.apple.com/r/redownload`) asks to confirm
   the Apple Account password (`MZCommerce.ASN.Redownload.BadPasswordToken_message`)
   when the session only has a silent PET cookie without a cached `passwordToken`.
