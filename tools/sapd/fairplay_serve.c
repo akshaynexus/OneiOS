@@ -10,11 +10,11 @@
  *   main() (which goes through dyld -> libSystem exit(), bypassing __DATA,__interpose on exit/_exit
  *   as observed in S24 Ultra boot12) or calls exit()/_exit() during startup (within 15 s) before
  *   staying resident, an atexit() handler + __attribute__((destructor)) + interposed exit/_exit
- *   catches the exit: a CLEAN exit (status 0 / a plain return from main) is the daemon's own
- *   on-demand lifecycle -- launchd re-registers the Mach services and respawns it for the next
- *   client -- so the companion only logs and lets the process die; a FAILURE exit takes over the
- *   fast-fail MIG serve loop (reusing any live Mach receive ports fairplayd.H2 already checked in
- *   to) so AMS/Music/AppStore/Weather never hang against a crash-looping daemon.
+ *   catches the exit and falls back to the fast-fail MIG serve loop (reusing any live
+ *   Mach receive ports fairplayd.H2 already checked in to) so AMS/Music/AppStore/Weather never hang:
+ *   the 24C69 on-demand instances return from main() in 0-22 ms (launchd pushes the respawn out by
+ *   10 seconds), and without the instant KERN_FAILURE the requests racing the exit are lost with no
+ *   failure signal, so AMS waits on them forever and every Apple-auth flow stalls at loading.
  * - Fast-fail MIG responder (automatic on older kernels without com_apple_driver_FairPlayIOKit or
  *   AvpFairPlayDriver, or when ONEIOS_FP_FORCE_STUB=1 is set): checks in to com.apple.fairplayd
  *   and com.apple.fairplayd.versioned on direct per-port mach_msg worker threads (avoiding
@@ -426,19 +426,13 @@ maybe_enter_startup_fallback(const char *trigger, int status)
 	if (__atomic_exchange_n(&g_fallback_entered, true, __ATOMIC_ACQ_REL)) {
 		return;
 	}
-	if (status == 0) {
-		/*
-		 * A clean return from main is the daemon's own lifecycle decision (an on-demand
-		 * fairplayd.H2 returns after serving its caller; launchd re-registers the Mach
-		 * services and respawns it for the next client). Holding the checked-in ports
-		 * here fast-fails every later client against a dead daemon, which is what broke
-		 * Apple Music's subscription lease. The fallback stays for failure exits.
-		 */
-		say("oneios-fairplay-stub: real fairplayd exited cleanly via %s after %ld ms -- "
-		    "letting launchd re-register the services (no fallback)\n",
-		    trigger, ms);
-		return;
-	}
+	/*
+	 * Always take over. The 24C69 evidence: fairplayd.H2's on-demand instances return from main()
+	 * in 0-22 ms (launchd: "Service only ran for 0 seconds. Pushing respawn out by 10 seconds"),
+	 * so requests racing the exit are lost with no failure signal and AMS hangs forever on them
+	 * (App Store, Music, AirPlay stuck at loading). The fast-fail KERN_FAILURE is what lets the
+	 * Apple ID shim's dt:1 fallback recover. A clean exit is still logged with its status.
+	 */
 	say("oneios-fairplay-stub: real fairplayd exited early via %s(%d) after %ld ms -- "
 	    "entering fast-fail MIG fallback so AMS does not hang\n",
 	    trigger, status, ms);
