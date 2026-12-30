@@ -1643,12 +1643,12 @@ pub(crate) fn build_settings_for_capture(
                 }
             }
             _ => {
-                let clamped = zoom.clamp(0.5, 100.0);
+                // Without advertised CONTROL_ZOOM_RATIO_RANGE (e.g. HIDL legacy/0), physical single-lens
+                // cameras have min zoom 1.0; sending < 1.0 triggers UBSAN overflow in Samsung's TsAwb HAL.
+                let clamped = zoom.clamp(1.0, 100.0);
                 overrides.push(MetaOverride::f32_val(TAG_CONTROL_ZOOM_RATIO, clamped));
-                if clamped > 1.001 {
-                    if let Some(crop) = caps.crop_region_for_zoom(clamped) {
-                        overrides.push(MetaOverride::i32s(TAG_SCALER_CROP_REGION, &crop));
-                    }
+                if let Some(crop) = caps.crop_region_for_zoom(clamped) {
+                    overrides.push(MetaOverride::i32s(TAG_SCALER_CROP_REGION, &crop));
                 }
             }
         }

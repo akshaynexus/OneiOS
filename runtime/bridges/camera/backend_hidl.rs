@@ -230,6 +230,11 @@ impl HidlBackend {
             Ok(false) => {}
             Err(e) => cam_log!("hidl: the stand-in sensor service was refused ({e}); the provider may wait for it"),
         }
+        match session::register_display_config_stand_in(binder, &router) {
+            Ok(true) => cam_log!("hidl: no IDisplayConfig@2.0 is served (composer is stopped): a stand-in is registered"),
+            Ok(false) => {}
+            Err(e) => cam_log!("hidl: the stand-in IDisplayConfig service was refused ({e}); the provider may wait for it"),
+        }
         self.host = Some((Arc::clone(&router), looper));
         Ok(router)
     }
