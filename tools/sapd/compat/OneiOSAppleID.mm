@@ -818,6 +818,11 @@ static NSData *oneios_sapd_sign_sync(NSData *data, NSError *__autoreleasing *err
     return signature;
 }
 
+NSData *oneios_signin_sap_signature(NSData *data)
+{
+    return data.length > 0 ? oneios_sapd_sign_sync(data, nil) : nil;
+}
+
 static NSURLSession *oneios_store_session(void)
 {
     static NSURLSession *session;
@@ -2298,7 +2303,8 @@ static id oneios_maybe_rewrite_store_request(id request)
                                                              hasAMD ? 1 : 0) != 0;
     BOOL isConfirmBuy = [host isEqualToString:@"buylite.itunes.apple.com"] &&
                         oneios_store_is_confirm_buy_c(path.UTF8String);
-    if ((!wantsUserAgent && !wantsAMD && !isConfirmBuy) || oneios_store_is_account_wizard_c(path.UTF8String))
+    if ((!wantsUserAgent && !wantsAMD && !isConfirmBuy) || (oneios_store_is_account_wizard_c(path.UTF8String) &&
+                                                            !oneios_store_is_convert_wizard_c(path.UTF8String)))
         return request;
     NSString *userAgent = oneios_store_user_agent_for_mode(uaMode);
     NSString *purchaseUserAgent = oneios_store_configurator_user_agent();
@@ -5528,6 +5534,9 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_store_signin_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-signin): %{public}@", error);
+            error = nil;
+            if (!oneios_store_review_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-review): %{public}@", error);
             /* 3. Storefront normalization (,13, ,32 and ,34 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;

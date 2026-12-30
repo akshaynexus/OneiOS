@@ -195,9 +195,39 @@ static inline const char *oneios_fairplay_device_type_c(void)
 }
 
 /*
- * The pages that complete an account in the store (MZFinance.woa/wa/...convertWizard, signupWizard). They keep iOS's
- * own user agent: a Mac's gets the Mac's page, which iOS's bag leaves out and the App Store then drops.
+ * "Review" for an account that was never used in the store. The page needs the session of the store sign-in, which
+ * went out as a Mac: asked for as an iPhone, the store answers "Sign In Required" and the App Store shows an error.
  */
+static inline int oneios_store_is_convert_wizard_c(const char *path)
+{
+    return path && strstr(path, "convertWizard") != NULL;
+}
+
+/*
+ * The page "Review" ends on. It needs the `iTunes` object of iOS's older account viewer (iTunesStoreUI), and Apple's bag
+ * has no rule for it: the App Store does not route it, and the viewer refuses it ("Legacy web view not allowed").
+ */
+static inline int oneios_store_is_review_page_c(const char *host, const char *path)
+{
+    static const char kPage[] = "/account/convert";
+    const size_t n = sizeof(kPage) - 1;
+    return host && path && !strcasecmp(host, "finance-app.itunes.apple.com") && !strncmp(path, kPage, n) &&
+           (path[n] == '\0' || path[n] == '/');
+}
+
+/*
+ * The form of that page. Asked for as a Mac, the store sends the Mac's layout (address fields in groups, no billing
+ * name of its own), which the iPhone page shows as empty rows.
+ */
+static inline int oneios_store_is_review_form_c(const char *path)
+{
+    static const char kForm[] = "/convertAccountFieldsSrv";
+    const size_t n = sizeof(kForm) - 1;
+    const size_t len = path ? strlen(path) : 0;
+    return len >= n && !strcmp(path + len - n, kForm);
+}
+
+/* The pages that complete an account in the store (MZFinance.woa/wa/...convertWizard, signupWizard). */
 static inline int oneios_store_is_account_wizard_c(const char *path)
 {
     return path && (strstr(path, "convertWizard") || strstr(path, "signupWizard") || strstr(path, "signUpWizard"));
@@ -337,7 +367,7 @@ static inline int oneios_is_music_library_sync_host_c(const char *host)
  * hosts (`bag.itunes.apple.com`, `init.itunes.apple.com`), `client-api.itunes.apple.com` (StorePlatform
  * Music lookups), `genius-*.itunes.apple.com` / `librarydaap.itunes.apple.com` (Cloud Library Match/DAAP),
  * `xp.apple.com`, `buylite.itunes.apple.com` / `/buy/v1/confirmBuy`, `buy.itunes.apple.com/commerce/...`,
- * non-Apple hosts, and account wizards always keep iOS's native User-Agent.
+ * non-Apple hosts, the signup wizard and the form of the account review page always keep iOS's native User-Agent.
  */
 static inline int oneios_store_request_needs_session_ua_c(const char *host, const char *path, int has_store_auth)
 {
@@ -354,7 +384,9 @@ static inline int oneios_store_request_needs_session_ua_c(const char *host, cons
         return 0;
     if (oneios_is_store_bag_host_c(host))
         return 0;
-    if (oneios_store_is_account_wizard_c(path))
+    if (oneios_store_is_account_wizard_c(path) && !oneios_store_is_convert_wizard_c(path))
+        return 0;
+    if (oneios_store_is_review_form_c(path))
         return 0;
     /* iOS 27.3 sends new app purchases and redownloads to buylite.itunes.apple.com/buy/v1/confirmBuy.
      * STDRDL redownloads are rewritten to volumeStoreDownloadProduct with Configurator/2.21 in
@@ -782,7 +814,7 @@ static inline int oneios_answer_key_is_code_c(const char *key)
 {
     static const char *const kKeys[] = {"status",     "statusCode", "status-code", "error",       "errorCode",
                                         "error-code", "error_code", "code",        "ec",          "reason",
-                                        "failureType", "localizedError"};
+                                        "failureType", "localizedError", "dialogId"};
     for (size_t i = 0; key && i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
         if (!strcmp(key, kKeys[i]))
             return 1;

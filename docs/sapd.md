@@ -740,10 +740,24 @@ the remaining hooks of the same activator from being installed, and the activato
   - The answer with HTTP 200 was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
     `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
     page (`finance-app.itunes.apple.com/account/convert`, which iOS's bag leaves out of `commerce-ui-urls`) and the Mac's
-    storefront (`,13`), and the App Store logged `Unhandled page url` and went back to Today. The account pages
-    (`convertWizard`, `signupWizard`) now keep iOS's own user agent (`oneios_store_is_account_wizard_c`), and a `,13`
-    storefront (and Configurator's `,34`) is turned back into iOS's `,29` as `,32` already was. Host-tested, not phone-booted. To reproduce the
-    fault: sign in to the App Store with an account never used in the store, and tap Review.
+    storefront (`,13`), and the App Store logged `Unhandled page url` and went back to Today. With iOS's own user agent
+    the store answered `MZFinance.ConvertAccountLoginRequired` instead, as the sign-in had gone out as a Mac. So
+    `convertWizard` goes out as the Mac again (`oneios_store_is_convert_wizard_c`), and only `signupWizard` keeps iOS's
+    user agent. Apple's page needs the `iTunes` object of iOS's older account viewer (`StoreKitUIService`), and that
+    viewer refused it with `Legacy web view not allowed`, for the same missing bag rule. `+[AMSOpenURL openStandardURL:]`
+    now sends the page to that viewer through the App Store's own `action=account` link, and `-[AMSURLParser typeForURL:]`
+    answers 1, the type the viewer accepts (`oneios_store_review_activate`). A `,13`
+    storefront (and Configurator's `,34`) is turned back into iOS's `,29` as `,32` already was. The change of client and
+    these two hooks are phone-booted (SM-S918B, iOS 27.3 `24C69`, 2026-12-31: the page opens). Next then failed with
+    "We've run into a problem": the page signs each step with `-[SUScriptFairPlayContext signData:]`, which had no
+    session, as the bag has no `account-flow-url-patterns` either. When iOS gives no signature, that method now returns
+    sapd's, and `-[SUScriptFairPlayContext isOpen]` answers YES, as iOS otherwise keeps the object from the page
+    (phone-booted the same day: Next goes on to the payment step). That step had empty rows for the billing name and
+    address: its form, `convertAccountFieldsSrv`, was asked for as a Mac and came in the Mac's layout. It now keeps
+    iOS's user agent (`oneios_store_is_review_form_c`; phone-booted the same day: the rows are there and the review
+    completes). Proof lines in iOS's log: `account page: opening the review page in the account viewer`,
+    `account page: the account viewer may show the review page`, then `account page: signed a step for the page`. To
+    reproduce the fault: sign in to the App Store with an account never used in the store, and tap Review.
   - In the same processes a purchase does not wait for a reverse push, which held each `buyProduct` back for 36 s
     (SM-S928B, iOS 27.3 `24C69`): `-[AMSURLRequestProperties reversePushType]` answers 1, which
     `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not
