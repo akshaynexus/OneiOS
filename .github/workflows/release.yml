@@ -2256,6 +2256,12 @@ jobs:
             fi
             "$ONEIOS_TOOL" "${args[@]}"
           } > notes.md
+          # The formatter links to akshaynexus/OneiOS; this tag and its files are on the repository that releases them.
+          if [ "$GITHUB_REPOSITORY" != akshaynexus/OneiOS ]; then
+            up=https://github.com/akshaynexus/OneiOS
+            sed -i -e "s#$up/releases/download/$TAG/#https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/#g" \
+              -e "s#\($up/compare/[^ )]*\)\.\.\.$TAG)#\1...${GITHUB_REPOSITORY%%/*}:$TAG)#g" notes.md
+          fi
           cat notes.md
       - name: Release (assets are added, never replaced)
         run: |
