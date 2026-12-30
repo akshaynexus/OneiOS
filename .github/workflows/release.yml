@@ -1484,9 +1484,48 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  compat-guest:
+    # The Apple ID, iCloud, Store and FairPlay libraries from this commit, not the pinned guest seed's.
+    needs: plan
+    if: needs.plan.outputs.runtime == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The iOSStore and AppleAuthStore submodules
+        run: git submodule update --init userland/fairplay/iOSStore userland/anisette/AppleAuthStore
+      - name: Build and sign the compatibility libraries, Anisette and FairPlay daemons
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          tool="$PWD/tools/oneios-tool/target/release/oneios-tool"
+          mkdir -p out/compat
+          "$tool" build guest compat --out out/compat
+          "$tool" build guest anisette --out out/compat/oneios-anisetted
+          "$tool" build guest fairplayd --out out/compat/oneios-fairplayd
+          git rev-parse HEAD > out/compat/commit
+          cd out/compat
+          shasum -a 256 liboneios-appleid.dylib liboneios-activation.dylib liboneios-location.dylib \
+            liboneios-fairplay.dylib oneios-anisetted oneios-fairplayd > compat.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-compat-guest
+          path: |
+            out/compat/*.dylib
+            out/compat/oneios-anisetted
+            out/compat/oneios-fairplayd
+            out/compat/commit
+            out/compat/compat.sha256
+          if-no-files-found: error
+          retention-days: 3
+
   runtime-package:
-    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, macos-guest]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, macos-guest, compat-guest]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && needs.compat-guest.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
@@ -1639,6 +1678,22 @@ jobs:
           key: ${{ needs.plan.outputs.guest_cache_key }}
       - name: Stage both pinned kernels and the verified guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-compat-guest
+          path: out/ci-compat-guest
+      - name: Replace the seed's sign-in libraries with this commit's
+        run: |
+          set -euo pipefail
+          compat="$PWD/out/ci-compat-guest"
+          test "$(cat "$compat/commit")" = "$GITHUB_SHA"
+          (cd "$compat" && sha256sum --strict -c compat.sha256)
+          count=0
+          for addon in out/ci-release-inputs/guest/kernel/gpuaddon out/ci-release-inputs/guest/kernel/*/gpuaddon; do
+            "$ONEIOS_TOOL" ios addon "$addon" --merge "$addon" --replace --compat "$compat"
+            count=$((count + 1))
+          done
+          test "$count" = 3
       - name: Package with native ikernel and the Gunyah runtime (refuses Apple files and what Android cannot load)
         env:
           IKERNEL_DIR: ${{ github.workspace }}/out/ikernel
