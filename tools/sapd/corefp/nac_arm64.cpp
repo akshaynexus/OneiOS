@@ -580,7 +580,15 @@ class Arm64Engine {
             uc_reg_read(handle_, kRegPc, &pc);
             bail("Unicorn ARM64 emulation timed out at pc=" + hex_u64(pc));
         }
-        check(code, "uc_emu_start");
+        if (code != ONEIOS_UC_ERR_OK) {
+            uint64_t pc = 0, lr = 0, sp = 0;
+            uc_reg_read(handle_, kRegPc, &pc);
+            uc_reg_read(handle_, kRegX30, &lr);
+            uc_reg_read(handle_, kRegSp, &sp);
+            const char *msg = uc_strerror(code);
+            bail("uc_emu_start: err " + std::to_string(code) + " (" + (msg ? msg : "unknown") +
+                 ") pc=" + hex_u64(pc) + " lr=" + hex_u64(lr) + " sp=" + hex_u64(sp));
+        }
     }
 
  private:
@@ -3180,11 +3188,17 @@ void emulate_ioaes_cbc(ByteSpan src, ByteSpan iv, uint32_t op, ByteSpan key_data
         bail("invalid IOAES parameters");
     }
     uint32_t handle = le32(key_data.data() + 36);
-    if (handle != kCommerceAesHandle) {
+    if (handle < 0x899u || handle > 0x89cu) {
         bail("unsupported IOAES key handle " + hex_u64(handle));
     }
-    const uint8_t zero_key[16] = {};
-    Aes128 aes(zero_key);
+    uint8_t key[16] = {};
+    if (handle != kCommerceAesHandle) {
+        // Deterministic per-slot 128-bit key for UID/GID slots 0x899..0x89b; 0x89c stays zero_key.
+        key[0] = static_cast<uint8_t>(handle & 0xffu);
+        key[1] = static_cast<uint8_t>((handle >> 8) & 0xffu);
+        key[15] = 0x5au;
+    }
+    Aes128 aes(key);
     dst.resize(src.size());
     uint8_t chain[16];
     std::memcpy(chain, iv.data(), 16);
@@ -3210,6 +3224,9 @@ void emulate_ioaes_cbc(ByteSpan src, ByteSpan iv, uint32_t op, ByteSpan key_data
 }
 
 constexpr uint64_t kFpFakeHandle = UINT64_MAX;
+constexpr uint64_t kFpBoolFalseHandle = kFpFakeHandle - 1;
+constexpr uint64_t kFpBoolTrueHandle = kFpFakeHandle - 2;
+constexpr uint64_t kFpClientIdNumHandle = kFpFakeHandle - 3;
 constexpr uint64_t kFpXpcDictType = 0xffff100000000001ULL;
 constexpr uint64_t kFpDaemonBase = 0x0000600000000000ULL;
 constexpr uint64_t kFpDaemonEntry = kFpDaemonBase + 0x332040ULL;
@@ -3220,6 +3237,9 @@ constexpr uint64_t kFpKextStart = kFpKextBase + 0x2bca984ULL;
 constexpr uint64_t kFpKextSetup = kFpKextBase + 0x2c67e50ULL;
 constexpr uint64_t kFpKextInit = kFpKextBase + 0x2bca714ULL;
 constexpr uint64_t kFpKextEntry = kFpKextBase + 0x2cf978cULL;
+constexpr uint64_t kFpKextRunVersioned = kFpKextBase + 0x2c67130ULL;  // _UeFdbi (selector 21)
+constexpr uint64_t kFpKextGetVersion = kFpKextBase + 0x2c66f20ULL;    // _V2F1SYee (selector 22)
+constexpr uint64_t kFpKextGetCaps = kFpKextBase + 0x2c68f5cULL;       // _QIWEiU (selector 23)
 constexpr uint64_t kFpKextStackProbeAddr = kFpKextBase + 0xb8c028ULL;
 constexpr uint64_t kFpKextStackProbeExpected = kFpKextBase + 0x2c66248ULL;
 
@@ -3229,7 +3249,8 @@ struct FairPlayIoReply {
     int32_t code = 0;
 };
 
-using FairPlayIoHandler = std::function<FairPlayIoReply(const Bytes &input, const Bytes &indirect, size_t out_cap)>;
+using FairPlayIoHandler =
+    std::function<FairPlayIoReply(uint32_t selector, const Bytes &input, const Bytes &indirect, size_t out_cap)>;
 using FairPlayMachRpcHandler = std::function<Bytes(const Bytes &request, size_t receive_size)>;
 
 class FairPlayShims {
@@ -3246,10 +3267,45 @@ class FairPlayShims {
         uint64_t address = 0;
         uint64_t size = 0;
     };
+    enum class XpcValKind : uint8_t {
+        Data = 1,
+        Int64 = 2,
+        Uint64 = 3,
+        Bool = 4,
+        String = 5,
+    };
+    struct XpcEntry {
+        std::string key;
+        XpcValKind kind = XpcValKind::Data;
+        Bytes data;
+        int64_t i64 = 0;
+        uint64_t u64 = 0;
+        bool b = false;
+        std::string str;
+        uint64_t guest_addr = 0;
+    };
+    enum class XpcObjKind : uint8_t {
+        Dictionary = 0,
+        Connection = 1,
+        Int64 = 2,
+        Uint64 = 3,
+        Bool = 4,
+        String = 5,
+        Data = 6,
+    };
     struct XpcObj {
+        XpcObjKind kind = XpcObjKind::Dictionary;
         Bytes data;
         uint64_t data_addr = 0;
         bool has_data = false;
+        int64_t i64 = 0;
+        uint64_t u64 = 0;
+        bool b = false;
+        std::string str;
+        std::vector<XpcEntry> entries;
+        std::string service_name;
+        bool is_listener = false;
+        uint64_t event_handler_block = 0;
         int refs = 1;
         bool pinned = false;
     };
@@ -3260,7 +3316,8 @@ class FairPlayShims {
         ShimFn fn;
     };
 
-    explicit FairPlayShims(bool pause_run_loop) : pause_run_loop_(pause_run_loop) {
+    explicit FairPlayShims(bool pause_run_loop)
+        : pause_run_loop_(pause_run_loop), trace_shims_(std::getenv("ONEIOS_FP_TRACE_SHIMS") != nullptr) {
         register_memory_services();
         register_platform_services();
     }
@@ -3301,6 +3358,20 @@ class FairPlayShims {
         });
     }
 
+    void set_record_rpc_shims(bool on) { record_rpc_shims_ = on; }
+    void set_client_identity(uint64_t fp_client_id, uint32_t pid, uint32_t euid) {
+        current_fp_client_id_ = fp_client_id ? fp_client_id : 1974055701ULL;
+        current_client_pid_ = pid ? pid : 123u;
+        current_client_euid_ = euid;
+    }
+    void clear_rpc_trace() { rpc_trace_.clear(); }
+    const std::string &rpc_trace() const { return rpc_trace_; }
+    void append_rpc_trace(const std::string &item) {
+        if (rpc_trace_.size() >= 900) return;
+        if (!rpc_trace_.empty()) rpc_trace_ += ';';
+        rpc_trace_ += item;
+    }
+
     void set_host_uuid(const std::array<uint8_t, 16> &uuid) { host_uuid_ = uuid; }
     void set_fairplay_handler(FairPlayIoHandler h) { fairplay_handler_ = std::move(h); }
     void set_mach_rpc_handler(FairPlayMachRpcHandler h) { mach_rpc_handler_ = std::move(h); }
@@ -3331,6 +3402,55 @@ class FairPlayShims {
     uint64_t mach_port_info() const { return mach_port_info_; }
     void clear_mach_reply() { mach_message_reply_.clear(); }
     const Bytes &mach_reply() const { return mach_message_reply_; }
+    uint64_t xpc_listener_conn() const { return xpc_listener_conn_; }
+    uint64_t xpc_event_handler(uint64_t conn) const {
+        auto it = xpc_objects_.find(conn);
+        return it != xpc_objects_.end() ? it->second.event_handler_block : 0ULL;
+    }
+    uint64_t new_xpc_connection(const std::string &name, bool is_listener, bool pinned) {
+        uint64_t id = ++xpc_next_;
+        XpcObj obj;
+        obj.kind = XpcObjKind::Connection;
+        obj.service_name = name;
+        obj.is_listener = is_listener;
+        obj.pinned = pinned;
+        xpc_objects_.emplace(id, std::move(obj));
+        return id;
+    }
+    uint64_t new_xpc_dict_with_entries(std::vector<XpcEntry> entries) {
+        uint64_t id = ++xpc_next_;
+        XpcObj obj;
+        obj.kind = XpcObjKind::Dictionary;
+        obj.entries = std::move(entries);
+        xpc_objects_.emplace(id, std::move(obj));
+        return id;
+    }
+    void release_xpc_object_host(Arm64Engine &eng, uint64_t id) {
+        auto it = xpc_objects_.find(id);
+        if (it == xpc_objects_.end() || it->second.pinned) return;
+        if (it->second.data_addr != 0 && is_allocated(it->second.data_addr)) {
+            release_host(eng, it->second.data_addr);
+            it->second.data_addr = 0;
+        }
+        for (auto &e : it->second.entries) {
+            if (e.guest_addr != 0 && is_allocated(e.guest_addr)) {
+                release_host(eng, e.guest_addr);
+                e.guest_addr = 0;
+            }
+        }
+        xpc_objects_.erase(it);
+    }
+    void clear_xpc_reply() {
+        has_xpc_reply_ = false;
+        xpc_reply_entries_.clear();
+    }
+    bool has_xpc_reply() const { return has_xpc_reply_; }
+    const std::vector<XpcEntry> &xpc_reply_entries() const { return xpc_reply_entries_; }
+    std::vector<std::pair<uint64_t, uint64_t>> take_spawned_threads() {
+        auto out = std::move(spawned_threads_);
+        spawned_threads_.clear();
+        return out;
+    }
     bool is_allocated(uint64_t address) const { return allocations_.count(address) > 0; }
     void release_host(Arm64Engine &eng, uint64_t address) {
         auto it = allocations_.find(address);
@@ -3537,6 +3657,15 @@ class FairPlayShims {
             } catch (...) {
             }
             it->second.data_addr = 0;
+        }
+        for (auto &e : it->second.entries) {
+            if (e.guest_addr != 0 && is_allocated(e.guest_addr)) {
+                try {
+                    release(ctx, e.guest_addr);
+                } catch (...) {
+                }
+                e.guest_addr = 0;
+            }
         }
         xpc_objects_.erase(it);
     }
@@ -3830,7 +3959,7 @@ class FairPlayShims {
         };
         auto ret_unchanged = [](const HookContext &, FairPlayShims &) {};
 
-        add_aliases({"_CFBundleGetMainBundle", "_CFUUIDCreateString", "_IORegistryEntryFromPath",
+        add_aliases({"_CFBundleGetMainBundle", "_CFUUIDCreateString",
                      "_IORegistryEntrySearchCFProperty", "_getenv", "_pthread_self",
                      "_CFFileDescriptorEnableCallBacks", "_CFFileDescriptorInvalidate", "_CFFileSecuritySetMode",
                      "_CFRunLoopAddSource", "_CFURLCopyResourcePropertyForKey", "_CFURLSetResourcePropertyForKey",
@@ -3845,16 +3974,15 @@ class FairPlayShims {
                      "_pthread_rwlock_wrlock$UNIX2003", "_pthread_set_qos_class_self_np", "_pthread_detach",
                      "_CFRunLoopStop", "_getpid", "_getuid", "_notify_post", "_ptrace", "_sched_yield", "_signal",
                      "_umask", "_os_release", "_xpc_connection_activate", "_xpc_connection_cancel",
-                     "_xpc_connection_resume", "_xpc_connection_set_target_queue", "_xpc_dictionary_set_bool",
-                     "_xpc_dictionary_set_int64", "_xpc_dictionary_set_string", "_xpc_dictionary_set_uint64",
-                     "_xpc_dictionary_set_value", "_xpc_transaction_begin", "_xpc_transaction_end", "_IOLog",
+                     "_xpc_connection_resume", "_xpc_connection_set_target_queue",
+                     "_xpc_transaction_begin", "_xpc_transaction_end", "_IOLog",
                      "_IOLogv", "_notify_cancel", "_atexit", "_audit_token_to_euid", "_mach_msg_destroy",
                      "_mach_msg_destroy_from_kernel_proper", "_mach_port_deallocate", "_mach_port_insert_right",
                      "_mig_dealloc_reply_port", "_mig_deallocate", "_mig_put_reply_port", "_os_log_impl",
-                     "__os_log_impl", "_xpc_add_bundle", "_xpc_connection_send_message", "_xpc_dictionary_get_value",
-                     "_xpc_int64_get_value", "_voucher_mach_msg_set", "_bootpolicy_default_policy_volume_path_value",
+                     "__os_log_impl", "_xpc_add_bundle", "_voucher_mach_msg_set",
+                     "_bootpolicy_default_policy_volume_path_value",
                      "_bootpolicy_root_volume_uuid_value", "_objc_autoreleasePoolPop", "_objc_release",
-                     "_objc_alloc", "_objc_msgSendSuper2", "_objc_opt_isKindOfClass", "_MGCopyAnswer",
+                     "_objc_alloc", "_objc_msgSendSuper2", "_objc_opt_isKindOfClass",
                      "_SecCertificateCreateWithData", "_SecCertificateCopyProperties",
                      "_SecCertificateCopySubjectPublicKeyInfoSHA256Digest", "_SecCmsMessageContentLevelCount",
                      "_SecCmsMessageContentLevel", "_SecCmsMessageGetContent", "_SecCmsMessageDestroy",
@@ -3869,11 +3997,12 @@ class FairPlayShims {
         add_aliases({"_CFFileDescriptorCreate", "_CFFileDescriptorCreateRunLoopSource",
                      "_CFMachPortCreateRunLoopSource", "_CFRunLoopGetCurrent", "_CFRunLoopGetMain",
                      "_CFURLCreateFromFileSystemRepresentation", "_DADiskCopyDescription", "_DADiskCreateFromBSDName",
-                     "_DASessionCreate", "_IORegistryEntryCreateCFProperty", "_dispatch_get_global_queue",
+                     "_DASessionCreate", "_dispatch_get_global_queue",
                      "_dispatch_queue_create", "_dispatch_queue_create_with_target", "_os_transaction_create",
-                     "_xpc_connection_create", "_SecTaskCreateWithAuditToken", "_SecTaskCopyValueForEntitlement",
+                     "_xpc_connection_create", "_SecTaskCreateWithAuditToken",
                      "_IOServiceMatching", "_IOBSDNameMatching"},
                     ret_const(kFpFakeHandle));
+        add_aliases({"_IORegistryEntryFromPath"}, ret_const(1));
         add_aliases({"_CFNumberGetTypeID", "_IOServiceGetMatchingService", "_mig_get_reply_port",
                      "_os_log_type_enabled", "_objc_autoreleasePoolPush"},
                     ret_const(1));
@@ -3889,13 +4018,13 @@ class FairPlayShims {
                      "_objc_retain", "_objc_autorelease", "_objc_opt_class"},
                     ret_unchanged);
         add_fn("_CFBooleanGetValue", [](const HookContext &ctx, FairPlayShims &) {
-            ctx.reg_write(kRegX0, arg(ctx, 0) == (kFpFakeHandle - 1) ? 0ULL : 1ULL);
+            ctx.reg_write(kRegX0, arg(ctx, 0) == kFpBoolFalseHandle ? 0ULL : 1ULL);
         });
         add_fn("_CFGetTypeID", [](const HookContext &ctx, FairPlayShims &s) {
             uint64_t h = arg(ctx, 0);
             if (s.cf_dicts_.count(h)) {
                 ctx.reg_write(kRegX0, 3);
-            } else if (h == kFpFakeHandle - 1) {
+            } else if (h == kFpBoolFalseHandle || h == kFpBoolTrueHandle) {
                 ctx.reg_write(kRegX0, 4);
             } else if (s.cf_datas_.count(h)) {
                 ctx.reg_write(kRegX0, 5);
@@ -3904,7 +4033,16 @@ class FairPlayShims {
             } else if (s.cf_strings_.count(h)) {
                 ctx.reg_write(kRegX0, 2);
             } else {
-                ctx.reg_write(kRegX0, 1);
+                // Detect Mach-O __cfstring literal ([isa:8][flags:8][cstr:8][len:8]).
+                bool is_cfstr = false;
+                if (h >= 0x100000000ULL && h != kFpFakeHandle) {
+                    try {
+                        uint64_t flags = rd64(ctx, h + 8);
+                        if ((flags & 0xfffu) == 0x7c8u || (flags & 0xfffu) == 0x7d0u) is_cfstr = true;
+                    } catch (...) {
+                    }
+                }
+                ctx.reg_write(kRegX0, is_cfstr ? 2ULL : 1ULL);
             }
         });
         add_fn("_CFRelease", [](const HookContext &ctx, FairPlayShims &s) {
@@ -4036,11 +4174,37 @@ class FairPlayShims {
             }
             ctx.reg_write(kRegX0, 0);
         });
-        add_fn("_CFDictionaryContainsKey", [](const HookContext &ctx, FairPlayShims &s) {
+        auto cf_str_eq = [](const HookContext &ctx, FairPlayShims &s, uint64_t a, uint64_t b) -> bool {
+            if (a == b) return true;
+            auto get_s = [&](uint64_t h) -> std::optional<std::string> {
+                if (h == 0 || h == kFpFakeHandle || h == kFpBoolFalseHandle || h == kFpBoolTrueHandle) return std::nullopt;
+                if (s.cf_strings_.count(h)) {
+                    try {
+                        return read_cstr(ctx, h);
+                    } catch (...) {
+                        return std::nullopt;
+                    }
+                }
+                if (h >= 0x100000000ULL) {
+                    try {
+                        uint64_t flags = rd64(ctx, h + 8);
+                        if ((flags & 0xfffu) == 0x7c8u || (flags & 0xfffu) == 0x7d0u) {
+                            uint64_t cp = rd64(ctx, h + 16) & 0x0000ffffffffffffULL;
+                            if (cp >= 0x100000000ULL) return read_cstr(ctx, cp);
+                        }
+                    } catch (...) {
+                    }
+                }
+                return std::nullopt;
+            };
+            auto sa = get_s(a), sb = get_s(b);
+            return sa && sb && *sa == *sb;
+        };
+        add_fn("_CFDictionaryContainsKey", [cf_str_eq](const HookContext &ctx, FairPlayShims &s) {
             if (auto it = s.cf_dicts_.find(arg(ctx, 0)); it != s.cf_dicts_.end()) {
                 uint64_t k = arg(ctx, 1);
                 for (const auto &kv : it->second) {
-                    if (kv.first == k) {
+                    if (cf_str_eq(ctx, s, kv.first, k)) {
                         ctx.reg_write(kRegX0, 1);
                         return;
                     }
@@ -4048,11 +4212,11 @@ class FairPlayShims {
             }
             ctx.reg_write(kRegX0, 0);
         });
-        add_fn("_CFDictionaryGetValue", [](const HookContext &ctx, FairPlayShims &s) {
+        add_fn("_CFDictionaryGetValue", [cf_str_eq](const HookContext &ctx, FairPlayShims &s) {
             uint64_t h = arg(ctx, 0), k = arg(ctx, 1);
             if (auto it = s.cf_dicts_.find(h); it != s.cf_dicts_.end()) {
                 for (const auto &kv : it->second) {
-                    if (kv.first == k) {
+                    if (cf_str_eq(ctx, s, kv.first, k)) {
                         ctx.reg_write(kRegX0, kv.second);
                         return;
                     }
@@ -4062,7 +4226,7 @@ class FairPlayShims {
             }
             ctx.reg_write(kRegX0, kFpFakeHandle);
         });
-        add_fn("_CFEqual", [](const HookContext &ctx, FairPlayShims &s) {
+        add_fn("_CFEqual", [cf_str_eq](const HookContext &ctx, FairPlayShims &s) {
             uint64_t a = arg(ctx, 0), b = arg(ctx, 1);
             if (a == b) {
                 ctx.reg_write(kRegX0, 1);
@@ -4073,16 +4237,28 @@ class FairPlayShims {
                 ctx.reg_write(kRegX0, da->second.bytes == db->second.bytes ? 1ULL : 0ULL);
                 return;
             }
-            ctx.reg_write(kRegX0, 0);
+            ctx.reg_write(kRegX0, cf_str_eq(ctx, s, a, b) ? 1ULL : 0ULL);
         });
         add_fn("_CFStringGetLength", [](const HookContext &ctx, FairPlayShims &s) {
             uint64_t h = arg(ctx, 0);
+            if (h == 0 || h == kFpFakeHandle || h == kFpBoolFalseHandle || h == kFpBoolTrueHandle) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
             if (s.cf_strings_.count(h)) {
                 try {
                     ctx.reg_write(kRegX0, read_cstr(ctx, h).size());
                     return;
                 } catch (...) {
                 }
+            }
+            try {
+                uint64_t flags = rd64(ctx, h + 8);
+                if ((flags & 0xfffu) == 0x7c8u || (flags & 0xfffu) == 0x7d0u) {
+                    ctx.reg_write(kRegX0, rd64(ctx, h + 24));
+                    return;
+                }
+            } catch (...) {
             }
             ctx.reg_write(kRegX0, 0);
         });
@@ -4106,9 +4282,14 @@ class FairPlayShims {
         add_fn("_CFGregorianDateGetAbsoluteTime", [](const HookContext &ctx, FairPlayShims &) {
             ctx.reg_write(kRegX0, 0);
         });
-        add_fn("_pthread_create", [](const HookContext &ctx, FairPlayShims &) {
+        add_fn("_pthread_create", [](const HookContext &ctx, FairPlayShims &s) {
             uint64_t tid = arg(ctx, 0);
-            if (tid != 0) wr64(ctx, tid, 1);
+            uint64_t fn = arg(ctx, 2) & 0x0000ffffffffffffULL;
+            uint64_t fn_arg = arg(ctx, 3);
+            if (tid != 0) wr64(ctx, tid, static_cast<uint64_t>(s.spawned_threads_.size() + 1));
+            if (fn != 0) {
+                s.spawned_threads_.emplace_back(fn, fn_arg);
+            }
             ctx.reg_write(kRegX0, 0);
         });
         add_fn("_pthread_get_qos_class_np", [](const HookContext &ctx, FairPlayShims &) {
@@ -4183,29 +4364,165 @@ class FairPlayShims {
             }
             ctx.reg_write(kRegX0, kFpFakeHandle);
         });
-        add_fn("_CFStringCreateWithCString", [](const HookContext &ctx, FairPlayShims &) {
-            std::string v = read_cstr(ctx, arg(ctx, 1));
-            if (v == "IOPlatformSerialNumber" || v == "IOPlatformUUID" || v == "board-id") {
-                ctx.reg_write(kRegX0, kFpFakeHandle);
-            } else {
-                ctx.reg_write(kRegX0, 0);
+        auto make_fp_cf_string = [](const HookContext &ctx, FairPlayShims &s, const std::string &text) -> uint64_t {
+            uint64_t p = s.allocate(text.size() + 1);
+            ctx.mem_write(p, ByteSpan(reinterpret_cast<const uint8_t *>(text.c_str()), text.size() + 1));
+            s.cf_strings_.insert(p);
+            return p;
+        };
+        auto make_fp_cf_data = [](const HookContext &ctx, FairPlayShims &s, const Bytes &bytes) -> uint64_t {
+            CfData d;
+            d.bytes = bytes;
+            if (!bytes.empty()) {
+                d.guest_addr = s.allocate(bytes.size());
+                ctx.mem_write(d.guest_addr, bytes);
             }
+            uint64_t handle = ++s.cf_next_;
+            s.cf_datas_.emplace(handle, std::move(d));
+            return handle;
+        };
+        auto read_cf_string_key = [](const HookContext &ctx, FairPlayShims &s, uint64_t h) -> std::string {
+            if (h == 0 || h == kFpFakeHandle || h == kFpBoolFalseHandle || h == kFpBoolTrueHandle) return {};
+            if (s.cf_strings_.count(h)) {
+                try {
+                    return read_cstr(ctx, h);
+                } catch (...) {
+                    return {};
+                }
+            }
+            // Mach-O __CFString literal: [isa:8][flags:8][cstr_ptr:8][len:8]
+            try {
+                uint64_t cstr_ptr = rd64(ctx, h + 16) & 0x0000ffffffffffffULL;
+                if (cstr_ptr >= 0x100000000ULL) {
+                    return read_cstr(ctx, cstr_ptr);
+                }
+            } catch (...) {
+            }
+            try {
+                return read_cstr(ctx, h);
+            } catch (...) {
+                return {};
+            }
+        };
+        add_fn("_CFStringCreateWithCString", [make_fp_cf_string](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t ptr = arg(ctx, 1);
+            if (ptr == 0) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            std::string v = read_cstr(ctx, ptr);
+            ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, v));
         });
-        add_fn("_CFStringCreateWithCStringNoCopy",
-               [](const HookContext &ctx, FairPlayShims &) { ctx.reg_write(kRegX0, arg(ctx, 1)); });
-        add_fn("_CFStringGetCString", [](const HookContext &ctx, FairPlayShims &) {
+        add_fn("_CFStringCreateWithCStringNoCopy", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t ptr = arg(ctx, 1);
+            if (ptr != 0) {
+                s.cf_strings_.insert(ptr);
+                if (s.record_rpc_shims_) {
+                    try {
+                        std::string v = read_cstr(ctx, ptr);
+                        if (!v.empty() && v.size() <= 64) s.append_rpc_trace("cfstr(" + v + ")");
+                    } catch (...) {
+                    }
+                }
+            }
+            ctx.reg_write(kRegX0, ptr);
+        });
+        add_fn("_SecTaskCopyValueForEntitlement",
+               [read_cf_string_key, make_fp_cf_string](const HookContext &ctx, FairPlayShims &s) {
+                   std::string ent = read_cf_string_key(ctx, s, arg(ctx, 1));
+                   if (ent == "fairplay-client") {
+                       if (s.record_rpc_shims_) {
+                           s.append_rpc_trace("ent(fairplay-client=" + std::to_string(s.current_fp_client_id_) + ")");
+                       }
+                       ctx.reg_write(kRegX0, kFpClientIdNumHandle);
+                       return;
+                   }
+                   if (s.record_rpc_shims_ && !ent.empty()) {
+                       s.append_rpc_trace("ent(" + ent + ")");
+                   }
+                   if (ent == "com.apple.private.fairplay.FPDI") {
+                       uint64_t dh = ++s.cf_next_;
+                       uint64_t ah = ++s.cf_next_;
+                       s.cf_arrays_.emplace(ah, std::vector<uint64_t>{});
+                       std::vector<std::pair<uint64_t, uint64_t>> entries;
+                       entries.emplace_back(make_fp_cf_string(ctx, s, "client-identifier"),
+                                            make_fp_cf_string(ctx, s, "com.apple.Music"));
+                       entries.emplace_back(make_fp_cf_string(ctx, s, "capabilities"), ah);
+                       s.cf_dicts_.emplace(dh, std::move(entries));
+                       ctx.reg_write(kRegX0, dh);
+                       return;
+                   }
+                   ctx.reg_write(kRegX0, kFpBoolTrueHandle);
+               });
+        add_fn("_IORegistryEntryCreateCFProperty",
+               [read_cf_string_key, make_fp_cf_string, make_fp_cf_data](const HookContext &ctx, FairPlayShims &s) {
+                   std::string k = read_cf_string_key(ctx, s, arg(ctx, 1));
+                   if (s.record_rpc_shims_ && !k.empty()) s.append_rpc_trace("ioprop(" + k + ")");
+                   if (k == "IOPlatformSerialNumber" || k == "serial-number") {
+                       ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, "C02ONEIOS26A4"));
+                   } else if (k == "IOPlatformUUID") {
+                       char uuid_str[40];
+                       const auto &u = s.host_uuid_;
+                       std::snprintf(uuid_str, sizeof(uuid_str),
+                                     "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                                     u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12],
+                                     u[13], u[14], u[15]);
+                       ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, uuid_str));
+                   } else if (k == "IOMACAddress") {
+                       const auto &u = s.host_uuid_;
+                       const uint8_t mac[6] = {0x02, u[0], u[1], u[2], u[3], u[4]};
+                       ctx.reg_write(kRegX0, make_fp_cf_data(ctx, s, Bytes(mac, mac + 6)));
+                   } else if (k == "IOBuiltin") {
+                       ctx.reg_write(kRegX0, kFpBoolTrueHandle);
+                   } else if (k == "board-id") {
+                       const uint8_t bid[4] = {0x0a, 0x00, 0x00, 0x00};
+                       ctx.reg_write(kRegX0, make_fp_cf_data(ctx, s, Bytes(bid, bid + 4)));
+                   } else if (k == "unique-chip-id") {
+                       ctx.reg_write(kRegX0, make_fp_cf_data(ctx, s, Bytes(s.host_uuid_.begin(), s.host_uuid_.begin() + 8)));
+                   } else if (k == "model") {
+                       static constexpr const char kModel[] = "Mac14,2";
+                       ctx.reg_write(kRegX0,
+                                     make_fp_cf_data(ctx, s, Bytes(kModel, kModel + sizeof(kModel))));
+                   } else {
+                       ctx.reg_write(kRegX0, kFpFakeHandle);
+                   }
+               });
+        add_fn("_MGCopyAnswer",
+               [read_cf_string_key, make_fp_cf_string](const HookContext &ctx, FairPlayShims &s) {
+                   std::string k = read_cf_string_key(ctx, s, arg(ctx, 0));
+                   if (s.record_rpc_shims_ && !k.empty()) s.append_rpc_trace("mg(" + k + ")");
+                   const auto &u = s.host_uuid_;
+                   if (k == "SerialNumber" || k == "VasUgeSzVyHdB27g2XpN0g") {
+                       ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, "C02ONEIOS26A4"));
+                   } else if (k == "ProductType") {
+                       ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, "Mac14,2"));
+                   } else if (k == "UniqueDeviceID") {
+                       char udid[40];
+                       std::snprintf(udid, sizeof(udid), "%02x%02x%02x%02x-%02x%02x%02x%02x%02x%02x%02x%02x",
+                                     u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11]);
+                       ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, udid));
+                   } else if (k == "UniqueChipID" || k == "TF31PAB6aO8KAbPyNKSxKA") {
+                       // CFNumber handle (kFpFakeHandle -> _CFNumberGetValue yields stable ECID).
+                       ctx.reg_write(kRegX0, kFpFakeHandle);
+                   } else if (k == "BluetoothAddress" || k == "k5lVWbXuiZHLA17KGiVUAA") {
+                       char mac[24];
+                       std::snprintf(mac, sizeof(mac), "02:%02x:%02x:%02x:%02x:%02x", u[1], u[2], u[3], u[4], u[5]);
+                       ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, mac));
+                   } else if (k == "WifiAddress" || k == "gI6iODv8MZuiP0IA+efJCw") {
+                       char mac[24];
+                       std::snprintf(mac, sizeof(mac), "02:%02x:%02x:%02x:%02x:%02x", u[0], u[1], u[2], u[3], u[4]);
+                       ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, mac));
+                   } else {
+                       ctx.reg_write(kRegX0, 0);
+                   }
+               });
+        add_fn("_CFStringGetCString", [read_cf_string_key](const HookContext &ctx, FairPlayShims &s) {
             uint64_t val_addr = arg(ctx, 0), buf = arg(ctx, 1), cap = arg(ctx, 2);
             if (buf == 0 || cap == 0) {
                 ctx.reg_write(kRegX0, 0);
                 return;
             }
-            std::string v;
-            if (val_addr != 0 && val_addr != kFpFakeHandle) {
-                try {
-                    v = read_cstr(ctx, val_addr);
-                } catch (...) {
-                }
-            }
+            std::string v = read_cf_string_key(ctx, s, val_addr);
             if (v.size() + 1 > cap) {
                 ctx.reg_write(kRegX0, 0);
                 return;
@@ -4213,9 +4530,19 @@ class FairPlayShims {
             ctx.mem_write(buf, ByteSpan(reinterpret_cast<const uint8_t *>(v.c_str()), v.size() + 1));
             ctx.reg_write(kRegX0, 1);
         });
-        add_fn("_CFNumberGetValue", [](const HookContext &ctx, FairPlayShims &) {
+        add_fn("_CFNumberGetValue", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t h = arg(ctx, 0);
+            uint64_t num_type = arg(ctx, 1);
             uint64_t addr = arg(ctx, 2);
-            if (addr != 0) wr32(ctx, addr, 3184554750u);
+            uint64_t val = (h == kFpClientIdNumHandle) ? s.current_fp_client_id_ : 3184554750ULL;
+            if (addr != 0) {
+                // kCFNumberSInt64Type(4), kCFNumberLongType(10), kCFNumberLongLongType(11), kCFNumberCFIndexType(14)
+                if (num_type == 4 || num_type == 10 || num_type == 11 || num_type == 14) {
+                    wr64(ctx, addr, val);
+                } else {
+                    wr32(ctx, addr, static_cast<uint32_t>(val));
+                }
+            }
             ctx.reg_write(kRegX0, 1);
         });
         add_fn("__ZN9IOService14waitForServiceEP12OSDictionaryP13mach_timespec",
@@ -4312,7 +4639,15 @@ class FairPlayShims {
                 indirect = ctx.mem_read(indirect_addr, static_cast<size_t>(indirect_size));
             }
             if (!s.fairplay_handler_) bail("emulated FairPlay IOKit handler is unavailable");
-            FairPlayIoReply reply = s.fairplay_handler_(input, indirect, static_cast<size_t>(out_size));
+            FairPlayIoReply reply =
+                s.fairplay_handler_(static_cast<uint32_t>(selector), input, indirect, static_cast<size_t>(out_size));
+            s.append_rpc_trace("io(" + std::to_string(selector) + "," + std::to_string(in_size) + ")=" +
+                               std::to_string(reply.code));
+            if (s.trace_shims_) {
+                std::fprintf(stderr, "fp-shim: _IOConnectCallStructMethod sel=%llu in=%llu ind=%zu out=%llu -> rc=%d\n",
+                             static_cast<unsigned long long>(selector), static_cast<unsigned long long>(in_size),
+                             indirect.size(), static_cast<unsigned long long>(out_size), reply.code);
+            }
             if (reply.code != 0 && selector == 26 && indirect.size() >= 16 && input.size() == out_size) {
                 reply.indirect = indirect;
                 Sha256 h;
@@ -4398,11 +4733,12 @@ class FairPlayShims {
             if (st != 0) wr64(ctx, st, 0);
             ctx.reg_write(kRegX0, 0);
         });
-        add_fn("_audit_token_to_au32", [](const HookContext &ctx, FairPlayShims &) {
-            static constexpr uint32_t kVals[8] = {0, 0, 0, 0, 0, 123, 100000, 1};
+        add_fn("_audit_token_to_au32", [](const HookContext &ctx, FairPlayShims &s) {
+            const uint32_t vals[8] = {0, s.current_client_euid_, 0, s.current_client_euid_, 0, s.current_client_pid_,
+                                      100000, 1};
             for (int i = 0; i < 8; ++i) {
                 uint64_t addr = arg(ctx, i + 1);
-                if (addr != 0) wr32(ctx, addr, kVals[i]);
+                if (addr != 0) wr32(ctx, addr, vals[i]);
             }
             ctx.reg_write(kRegX0, 0);
         });
@@ -4418,8 +4754,12 @@ class FairPlayShims {
             if (svc != 0) wr32(ctx, svc, 0);
             ctx.reg_write(kRegX0, 5);
         });
-        add_fn("_bootstrap_check_in", [](const HookContext &ctx, FairPlayShims &) {
+        add_fn("_bootstrap_check_in", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t name_ptr = arg(ctx, 1);
             uint64_t port = arg(ctx, 2);
+            if (s.trace_shims_ && name_ptr != 0) {
+                std::fprintf(stderr, "fp-shim: _bootstrap_check_in name='%s'\n", read_cstr(ctx, name_ptr).c_str());
+            }
             if (port != 0) wr32(ctx, port, 1);
             ctx.reg_write(kRegX0, 0);
         });
@@ -4518,13 +4858,17 @@ class FairPlayShims {
             if (is_adi_state_path(path)) return true;
             static constexpr const char *kPrefixes[] = {
                 "/var/db/fpsd", "/private/var/db/fpsd", "/Users/Shared/SC Info", "/var/root/Library",
-                "/private/var/root/Library", "/var/mobile/Media/iTunes_Control", "/private/var/mobile/Media/iTunes_Control",
-                "/tmp/", "/var/tmp/", "/private/var/tmp/", "/Library/Preferences/com.apple.",
+                "/private/var/root/Library", "/var/mobile/Media/iTunes_Control",
+                "/private/var/mobile/Media/iTunes_Control", "/var/mobile/Library/FairPlay",
+                "/private/var/mobile/Library/FairPlay", "/var/mobile/Containers",
+                "/private/var/mobile/Containers", "/tmp/", "/var/tmp/", "/private/var/tmp/",
+                "/Library/Preferences/com.apple.",
             };
             for (const char *pfx : kPrefixes) {
                 if (path.rfind(pfx, 0) == 0) return true;
             }
-            static constexpr const char *kExts[] = {".sisv", ".sidb", ".sidn", ".sidd", ".sidt", ".pb", ".bin"};
+            static constexpr const char *kExts[] = {".sisv", ".sidb", ".sidn", ".sidd", ".sidt",
+                                                    ".sido", ".scinfo", ".pb", ".bin"};
             for (const char *ext : kExts) {
                 size_t elen = std::strlen(ext);
                 if (path.size() >= elen && path.compare(path.size() - elen, elen, ext) == 0) return true;
@@ -4534,85 +4878,120 @@ class FairPlayShims {
         auto set_errno = [](const HookContext &ctx, FairPlayShims &s, uint32_t err) {
             if (s.errno_ != 0) wr32(ctx, s.errno_, err);
         };
-        add_fn("_mkdir", [set_errno](const HookContext &ctx, FairPlayShims &s) {
-            std::string path = read_cstr(ctx, arg(ctx, 0));
+        auto norm_vfs_path = [](std::string p) -> std::string {
+            while (p.size() > 1 && p.back() == '/') p.pop_back();
+            return p;
+        };
+        auto is_vfs_dir = [](const FairPlayShims &s, const std::string &path) -> bool {
+            static constexpr const char *kDirs[] = {
+                "/", "/var", "/private", "/private/var", "/var/db", "/private/var/db", "/var/db/fpsd",
+                "/private/var/db/fpsd", "/var/db/fpsd/adi", "/private/var/db/fpsd/adi", "/var/db/fpsd/dvp",
+                "/private/var/db/fpsd/dvp", "/var/setup", "/private/var/setup", "/Users", "/Users/Shared",
+                "/Users/Shared/SC Info", "/var/root", "/var/root/Library", "/private/var/root",
+                "/private/var/root/Library", "/var/mobile", "/private/var/mobile", "/var/mobile/Media",
+                "/private/var/mobile/Media", "/var/mobile/Media/iTunes_Control",
+                "/private/var/mobile/Media/iTunes_Control", "/var/mobile/Media/iTunes_Control/iTunes",
+                "/private/var/mobile/Media/iTunes_Control/iTunes", "/var/mobile/Library",
+                "/private/var/mobile/Library", "/var/mobile/Library/FairPlay",
+                "/private/var/mobile/Library/FairPlay", "/tmp", "/var/tmp", "/private/var/tmp",
+            };
+            for (const char *d : kDirs) {
+                if (path == d) return true;
+            }
+            if (s.vfs_dirs_.count(path) > 0) return true;
+            std::string prefix = path + "/";
+            for (const auto &kv : s.adi_files_) {
+                if (kv.first.rfind(prefix, 0) == 0) return true;
+            }
+            return false;
+        };
+        auto write_darwin_stat = [](const HookContext &ctx, uint64_t res, const std::string &path, bool is_file,
+                                    uint64_t size) {
+            write_zeros(ctx, res, 144);
+            wr32(ctx, res + 0, 1u);  // st_dev
+            uint8_t mode[2] = {is_file ? uint8_t(0x80) : uint8_t(0xed),
+                               is_file ? uint8_t(0x81) : uint8_t(0x41)};
+            ctx.mem_write(res + 4, ByteSpan(mode, 2));
+            uint8_t nlink[2] = {is_file ? uint8_t(1) : uint8_t(2), 0};
+            ctx.mem_write(res + 6, ByteSpan(nlink, 2));
+            uint64_t ino = 0x10000ULL | (static_cast<uint64_t>(std::hash<std::string>{}(path)) & 0xffffffffULL);
+            wr64(ctx, res + 8, ino);
+            if (is_file) wr64(ctx, res + 96, size);
+            wr32(ctx, res + 112, 4096u);  // st_blksize
+        };
+        add_fn("_mkdir", [norm_vfs_path, set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string path = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
             s.vfs_dirs_.insert(path);
+            s.append_rpc_trace("mkdir(" + path + ")");
             set_errno(ctx, s, 0);
             ctx.reg_write(kRegX0, 0);
         });
         add_aliases({"_lstat", "_lstat$INODE64", "_stat", "_stat$INODE64"},
-                    [set_errno](const HookContext &ctx, FairPlayShims &s) {
-                        std::string path = read_cstr(ctx, arg(ctx, 0));
-                        bool is_dir = (path == "/var/db/fpsd/adi" || path == "/var/db/fpsd" || path == "/var/db" ||
-                                       path == "/var/setup" || path == "/Users/Shared/SC Info" ||
-                                       path == "/Users/Shared" || s.vfs_dirs_.count(path) > 0);
+                    [norm_vfs_path, is_vfs_dir, write_darwin_stat, set_errno](const HookContext &ctx, FairPlayShims &s) {
+                        std::string path = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
+                        bool is_dir = is_vfs_dir(s, path);
                         auto fit = s.adi_files_.find(path);
                         bool is_file = fit != s.adi_files_.end();
                         if (!is_dir && !is_file) {
+                            s.append_rpc_trace("stat(" + path + ")=ENOENT");
                             set_errno(ctx, s, 2);  // ENOENT
                             ctx.reg_write(kRegX0, UINT64_MAX);
                             return;
                         }
-                        uint64_t res = arg(ctx, 1);
-                        write_zeros(ctx, res, 144);
-                        uint8_t mode[2] = {is_file ? uint8_t(0x80) : uint8_t(0xed),
-                                           is_file ? uint8_t(0x81) : uint8_t(0x41)};
-                        ctx.mem_write(res + 4, ByteSpan(mode, 2));
-                        if (is_file) wr64(ctx, res + 96, fit->second.size());
+                        write_darwin_stat(ctx, arg(ctx, 1), path, is_file, is_file ? fit->second.size() : 0ULL);
                         set_errno(ctx, s, 0);
                         ctx.reg_write(kRegX0, 0);
                     });
-        add_aliases({"_open", "_open$UNIX2003"}, [is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
-            std::string path = read_cstr(ctx, arg(ctx, 0));
-            uint64_t flags = arg(ctx, 1);
-            if (path == "/var/db" || path == "/var/setup" || path == "/var/db/fpsd" ||
-                path == "/Users/Shared/SC Info" || s.vfs_dirs_.count(path) > 0) {
-                set_errno(ctx, s, 0);
-                ctx.reg_write(kRegX0, 4);
-                return;
-            }
-            if (is_vfs_allowed(path)) {
-                auto it = s.adi_files_.find(path);
-                if (it == s.adi_files_.end()) {
-                    if ((flags & 0x200u) == 0) {  // O_CREAT
-                        set_errno(ctx, s, 2);     // ENOENT
+        add_aliases({"_open", "_open$UNIX2003"},
+                    [norm_vfs_path, is_vfs_dir, is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
+                        std::string path = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
+                        uint64_t flags = arg(ctx, 1);
+                        if (is_vfs_dir(s, path)) {
+                            set_errno(ctx, s, 0);
+                            ctx.reg_write(kRegX0, 4);
+                            return;
+                        }
+                        if (is_vfs_allowed(path)) {
+                            auto it = s.adi_files_.find(path);
+                            if (it == s.adi_files_.end()) {
+                                if ((flags & 0x200u) == 0) {  // O_CREAT
+                                    s.append_rpc_trace("open(" + path + ")=ENOENT");
+                                    set_errno(ctx, s, 2);     // ENOENT
+                                    ctx.reg_write(kRegX0, UINT64_MAX);
+                                    return;
+                                }
+                                s.adi_files_[path] = Bytes{};
+                                s.append_rpc_trace("creat(" + path + ")");
+                            } else if ((flags & 0x400u) != 0) {  // O_TRUNC
+                                it->second.clear();
+                            }
+                            uint64_t fd = s.next_fd_++;
+                            s.open_fds_[fd] = OpenFd{path, 0};
+                            set_errno(ctx, s, 0);
+                            ctx.reg_write(kRegX0, fd);
+                            return;
+                        }
+                        s.append_rpc_trace("open(" + path + ")=DENY");
+                        if (s.rejected_open_logs_ < 16) {
+                            ++s.rejected_open_logs_;
+                            std::fprintf(stderr, "sapd[fairplay]: open denied path=%s flags=%#llx\n", path.c_str(),
+                                         static_cast<unsigned long long>(flags));
+                        }
+                        set_errno(ctx, s, 2);  // ENOENT
                         ctx.reg_write(kRegX0, UINT64_MAX);
-                        return;
-                    }
-                    s.adi_files_[path] = Bytes{};
-                } else if ((flags & 0x400u) != 0) {  // O_TRUNC
-                    it->second.clear();
-                }
-                uint64_t fd = s.next_fd_++;
-                s.open_fds_[fd] = OpenFd{path, 0};
-                set_errno(ctx, s, 0);
-                ctx.reg_write(kRegX0, fd);
-                return;
-            }
-            if (s.rejected_open_logs_ < 16) {
-                ++s.rejected_open_logs_;
-                std::fprintf(stderr, "sapd[fairplay]: open denied path=%s flags=%#llx\n", path.c_str(),
-                             static_cast<unsigned long long>(flags));
-            }
-            set_errno(ctx, s, 2);  // ENOENT
-            ctx.reg_write(kRegX0, UINT64_MAX);
-        });
+                    });
         add_aliases({"_close", "_close$UNIX2003"}, [](const HookContext &ctx, FairPlayShims &s) {
             s.open_fds_.erase(arg(ctx, 0));
             ctx.reg_write(kRegX0, 0);
         });
-        add_fn("_fstat", [set_errno](const HookContext &ctx, FairPlayShims &s) {
+        add_fn("_fstat", [write_darwin_stat, set_errno](const HookContext &ctx, FairPlayShims &s) {
             auto it = s.open_fds_.find(arg(ctx, 0));
             if (it == s.open_fds_.end()) {
                 set_errno(ctx, s, 9);  // EBADF
                 ctx.reg_write(kRegX0, UINT64_MAX);
                 return;
             }
-            uint64_t res = arg(ctx, 1);
-            write_zeros(ctx, res, 144);
-            const uint8_t mode[2] = {0x80, 0x81};
-            ctx.mem_write(res + 4, ByteSpan(mode, 2));
-            wr64(ctx, res + 96, s.adi_files_[it->second.path].size());
+            write_darwin_stat(ctx, arg(ctx, 1), it->second.path, true, s.adi_files_[it->second.path].size());
             set_errno(ctx, s, 0);
             ctx.reg_write(kRegX0, 0);
         });
@@ -4748,43 +5127,207 @@ class FairPlayShims {
         add_fn("_dlopen", ret_const(0));
         add_fn("_dlsym", ret_const(0));
         add_fn("_xpc_connection_create_mach_service", [](const HookContext &ctx, FairPlayShims &s) {
-            ctx.reg_write(kRegX0, s.new_xpc_object(nullptr, true));
+            std::string name;
+            uint64_t name_ptr = arg(ctx, 0);
+            if (name_ptr != 0) {
+                try {
+                    name = read_cstr(ctx, name_ptr);
+                } catch (...) {
+                }
+            }
+            uint64_t flags = arg(ctx, 2);
+            bool is_listener = (flags & 1ULL) != 0;
+            uint64_t id = s.new_xpc_connection(name, is_listener, true);
+            if (is_listener && (name == "com.apple.fairplayd.xpc" || s.xpc_listener_conn_ == 0)) {
+                s.xpc_listener_conn_ = id;
+                std::fprintf(stderr, "sapd[fairplay]: registered XPC listener '%s' (conn=%s flags=%llu)\n",
+                             name.c_str(), hex_u64(id).c_str(), static_cast<unsigned long long>(flags));
+            }
+            ctx.reg_write(kRegX0, id);
         });
-        add_fn("_xpc_connection_set_event_handler", ret_const(0));
+        add_fn("_xpc_connection_set_event_handler", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t conn = arg(ctx, 0), block = arg(ctx, 1);
+            auto it = s.xpc_objects_.find(conn);
+            if (it != s.xpc_objects_.end() && block != 0) {
+                uint64_t stored = block;
+                if (block >= kStackBase && block < kStackEnd) {
+                    uint64_t desc = rd64(ctx, block + 24) & 0x0000ffffffffffffULL;
+                    uint64_t sz = 64;
+                    if (desc != 0) {
+                        try {
+                            uint64_t dsz = rd64(ctx, desc + 8);
+                            if (dsz >= 32 && dsz <= 4096) sz = dsz;
+                        } catch (...) {
+                        }
+                    }
+                    Bytes raw = ctx.mem_read(block, static_cast<size_t>(sz));
+                    stored = s.allocate(sz);
+                    ctx.mem_write(stored, raw);
+                }
+                it->second.event_handler_block = stored;
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_connection_send_message", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t msg = arg(ctx, 1);
+            if (auto it = s.xpc_objects_.find(msg); it != s.xpc_objects_.end() && it->second.kind == XpcObjKind::Dictionary) {
+                s.xpc_reply_entries_ = it->second.entries;
+                s.has_xpc_reply_ = true;
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
         add_fn("_xpc_connection_send_message_with_reply_sync", [](const HookContext &ctx, FairPlayShims &s) {
             ctx.reg_write(kRegX0, s.new_xpc_object(nullptr));
         });
-        add_fn("_xpc_dictionary_create_empty",
-               [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.new_xpc_object(nullptr)); });
-        add_fn("_xpc_dictionary_create_reply",
-               [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.new_xpc_object(nullptr)); });
-        add_fn("_xpc_dictionary_get_audit_token", [](const HookContext &ctx, FairPlayShims &) {
+        add_aliases({"_xpc_dictionary_create", "_xpc_dictionary_create_empty", "_xpc_dictionary_create_reply"},
+                    [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.new_xpc_object(nullptr)); });
+        add_fn("_xpc_dictionary_get_audit_token", [](const HookContext &ctx, FairPlayShims &s) {
             uint64_t tok = arg(ctx, 1);
             if (tok != 0) {
                 uint8_t v[32] = {};
                 store_le32(v + 0, UINT32_MAX);
-                store_le32(v + 20, 123);
+                store_le32(v + 4, s.current_client_euid_);
+                store_le32(v + 12, s.current_client_euid_);
+                store_le32(v + 20, s.current_client_pid_);
                 store_le32(v + 24, 100000);
                 store_le32(v + 28, 1);
                 ctx.mem_write(tok, ByteSpan(v, 32));
             }
             ctx.reg_write(kRegX0, 0);
         });
-        add_fn("_xpc_dictionary_send_reply", ret_const(0));
-        add_fn("_xpc_dictionary_set_data", [](const HookContext &ctx, FairPlayShims &s) {
-            uint64_t obj = arg(ctx, 0), addr = arg(ctx, 2), len = arg(ctx, 3);
+        add_fn("_xpc_dictionary_send_reply", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t msg = arg(ctx, 0);
+            if (auto it = s.xpc_objects_.find(msg); it != s.xpc_objects_.end() && it->second.kind == XpcObjKind::Dictionary) {
+                s.xpc_reply_entries_ = it->second.entries;
+                s.has_xpc_reply_ = true;
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        auto upsert_entry = [](XpcObj &dict, XpcEntry ent) {
+            for (auto &cur : dict.entries) {
+                if (cur.key == ent.key) {
+                    cur = std::move(ent);
+                    return;
+                }
+            }
+            dict.entries.push_back(std::move(ent));
+        };
+        add_fn("_xpc_dictionary_set_data", [upsert_entry](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1), addr = arg(ctx, 2), len = arg(ctx, 3);
             if (len > (1ULL << 20)) bail("XPC data exceeds guest limit");
-            Bytes data = len ? ctx.mem_read(addr, static_cast<size_t>(len)) : Bytes{};
+            std::string key = key_ptr ? read_cstr(ctx, key_ptr) : std::string();
+            Bytes data = (len && addr) ? ctx.mem_read(addr, static_cast<size_t>(len)) : Bytes{};
             if (auto it = s.xpc_objects_.find(obj); it != s.xpc_objects_.end()) {
-                it->second.data = std::move(data);
+                it->second.data = data;
                 it->second.has_data = true;
+                if (!key.empty()) {
+                    XpcEntry ent;
+                    ent.key = std::move(key);
+                    ent.kind = XpcValKind::Data;
+                    ent.data = std::move(data);
+                    upsert_entry(it->second, std::move(ent));
+                }
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_set_int64", [upsert_entry](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1);
+            int64_t val = static_cast<int64_t>(arg(ctx, 2));
+            if (auto it = s.xpc_objects_.find(obj); it != s.xpc_objects_.end() && key_ptr != 0) {
+                XpcEntry ent;
+                ent.key = read_cstr(ctx, key_ptr);
+                ent.kind = XpcValKind::Int64;
+                ent.i64 = val;
+                upsert_entry(it->second, std::move(ent));
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_set_uint64", [upsert_entry](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1), val = arg(ctx, 2);
+            if (auto it = s.xpc_objects_.find(obj); it != s.xpc_objects_.end() && key_ptr != 0) {
+                XpcEntry ent;
+                ent.key = read_cstr(ctx, key_ptr);
+                ent.kind = XpcValKind::Uint64;
+                ent.u64 = val;
+                upsert_entry(it->second, std::move(ent));
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_set_bool", [upsert_entry](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1);
+            bool val = arg(ctx, 2) != 0;
+            if (auto it = s.xpc_objects_.find(obj); it != s.xpc_objects_.end() && key_ptr != 0) {
+                XpcEntry ent;
+                ent.key = read_cstr(ctx, key_ptr);
+                ent.kind = XpcValKind::Bool;
+                ent.b = val;
+                upsert_entry(it->second, std::move(ent));
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_set_string", [upsert_entry](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1), val_ptr = arg(ctx, 2);
+            if (auto it = s.xpc_objects_.find(obj); it != s.xpc_objects_.end() && key_ptr != 0 && val_ptr != 0) {
+                XpcEntry ent;
+                ent.key = read_cstr(ctx, key_ptr);
+                ent.kind = XpcValKind::String;
+                ent.str = read_cstr(ctx, val_ptr);
+                upsert_entry(it->second, std::move(ent));
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_set_value", [upsert_entry](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1), val_id = arg(ctx, 2);
+            auto dit = s.xpc_objects_.find(obj);
+            auto vit = s.xpc_objects_.find(val_id);
+            if (dit != s.xpc_objects_.end() && vit != s.xpc_objects_.end() && key_ptr != 0) {
+                XpcEntry ent;
+                ent.key = read_cstr(ctx, key_ptr);
+                if (vit->second.kind == XpcObjKind::Int64) {
+                    ent.kind = XpcValKind::Int64;
+                    ent.i64 = vit->second.i64;
+                    upsert_entry(dit->second, std::move(ent));
+                } else if (vit->second.kind == XpcObjKind::Uint64) {
+                    ent.kind = XpcValKind::Uint64;
+                    ent.u64 = vit->second.u64;
+                    upsert_entry(dit->second, std::move(ent));
+                } else if (vit->second.kind == XpcObjKind::Bool) {
+                    ent.kind = XpcValKind::Bool;
+                    ent.b = vit->second.b;
+                    upsert_entry(dit->second, std::move(ent));
+                } else if (vit->second.kind == XpcObjKind::String) {
+                    ent.kind = XpcValKind::String;
+                    ent.str = vit->second.str;
+                    upsert_entry(dit->second, std::move(ent));
+                } else if (vit->second.kind == XpcObjKind::Data || vit->second.has_data) {
+                    ent.kind = XpcValKind::Data;
+                    ent.data = vit->second.data;
+                    upsert_entry(dit->second, std::move(ent));
+                }
             }
             ctx.reg_write(kRegX0, 0);
         });
         add_fn("_xpc_dictionary_get_data", [](const HookContext &ctx, FairPlayShims &s) {
-            uint64_t obj = arg(ctx, 0), len_addr = arg(ctx, 2);
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1), len_addr = arg(ctx, 2);
             auto it = s.xpc_objects_.find(obj);
-            if (it == s.xpc_objects_.end() || !it->second.has_data) {
+            if (it == s.xpc_objects_.end()) {
+                if (len_addr != 0) wr64(ctx, len_addr, 0);
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            std::string key = key_ptr ? read_cstr(ctx, key_ptr) : std::string();
+            for (auto &e : it->second.entries) {
+                if (e.key == key && e.kind == XpcValKind::Data) {
+                    if (e.guest_addr == 0) {
+                        e.guest_addr = s.allocate(std::max<size_t>(e.data.size(), 1));
+                        if (!e.data.empty()) ctx.mem_write(e.guest_addr, e.data);
+                    }
+                    if (len_addr != 0) wr64(ctx, len_addr, e.data.size());
+                    ctx.reg_write(kRegX0, e.guest_addr);
+                    return;
+                }
+            }
+            if (!it->second.has_data) {
                 if (len_addr != 0) wr64(ctx, len_addr, 0);
                 ctx.reg_write(kRegX0, 0);
                 return;
@@ -4797,8 +5340,152 @@ class FairPlayShims {
             if (len_addr != 0) wr64(ctx, len_addr, val.data.size());
             ctx.reg_write(kRegX0, val.data_addr);
         });
+        add_fn("_xpc_dictionary_get_int64", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1);
+            auto it = s.xpc_objects_.find(obj);
+            if (it != s.xpc_objects_.end() && key_ptr != 0) {
+                std::string key = read_cstr(ctx, key_ptr);
+                for (const auto &e : it->second.entries) {
+                    if (e.key == key && e.kind == XpcValKind::Int64) {
+                        ctx.reg_write(kRegX0, static_cast<uint64_t>(e.i64));
+                        return;
+                    }
+                }
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_get_uint64", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1);
+            auto it = s.xpc_objects_.find(obj);
+            if (it != s.xpc_objects_.end() && key_ptr != 0) {
+                std::string key = read_cstr(ctx, key_ptr);
+                for (const auto &e : it->second.entries) {
+                    if (e.key == key && e.kind == XpcValKind::Uint64) {
+                        ctx.reg_write(kRegX0, e.u64);
+                        return;
+                    }
+                }
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_get_bool", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1);
+            auto it = s.xpc_objects_.find(obj);
+            if (it != s.xpc_objects_.end() && key_ptr != 0) {
+                std::string key = read_cstr(ctx, key_ptr);
+                for (const auto &e : it->second.entries) {
+                    if (e.key == key && e.kind == XpcValKind::Bool) {
+                        ctx.reg_write(kRegX0, e.b ? 1ULL : 0ULL);
+                        return;
+                    }
+                }
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_get_string", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1);
+            auto it = s.xpc_objects_.find(obj);
+            if (it != s.xpc_objects_.end() && key_ptr != 0) {
+                std::string key = read_cstr(ctx, key_ptr);
+                for (auto &e : it->second.entries) {
+                    if (e.key == key && e.kind == XpcValKind::String) {
+                        if (e.guest_addr == 0) {
+                            Bytes nul(e.str.begin(), e.str.end());
+                            nul.push_back(0);
+                            e.guest_addr = s.allocate(nul.size());
+                            ctx.mem_write(e.guest_addr, nul);
+                        }
+                        ctx.reg_write(kRegX0, e.guest_addr);
+                        return;
+                    }
+                }
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_dictionary_get_value", [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t obj = arg(ctx, 0), key_ptr = arg(ctx, 1);
+            auto it = s.xpc_objects_.find(obj);
+            if (it == s.xpc_objects_.end() || key_ptr == 0) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            std::string key = read_cstr(ctx, key_ptr);
+            for (const auto &e : it->second.entries) {
+                if (e.key != key) continue;
+                uint64_t vid = ++s.xpc_next_;
+                XpcObj v;
+                switch (e.kind) {
+                    case XpcValKind::Int64:
+                        v.kind = XpcObjKind::Int64;
+                        v.i64 = e.i64;
+                        break;
+                    case XpcValKind::Uint64:
+                        v.kind = XpcObjKind::Uint64;
+                        v.u64 = e.u64;
+                        break;
+                    case XpcValKind::Bool:
+                        v.kind = XpcObjKind::Bool;
+                        v.b = e.b;
+                        break;
+                    case XpcValKind::String:
+                        v.kind = XpcObjKind::String;
+                        v.str = e.str;
+                        break;
+                    case XpcValKind::Data:
+                        v.kind = XpcObjKind::Data;
+                        v.data = e.data;
+                        v.has_data = true;
+                        break;
+                }
+                s.xpc_objects_.emplace(vid, std::move(v));
+                ctx.reg_write(kRegX0, vid);
+                return;
+            }
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_xpc_int64_get_value", [](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.xpc_objects_.find(arg(ctx, 0));
+            ctx.reg_write(kRegX0, (it != s.xpc_objects_.end() && it->second.kind == XpcObjKind::Int64)
+                                      ? static_cast<uint64_t>(it->second.i64)
+                                      : 0ULL);
+        });
+        add_fn("_xpc_uint64_get_value", [](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.xpc_objects_.find(arg(ctx, 0));
+            ctx.reg_write(kRegX0, (it != s.xpc_objects_.end() && it->second.kind == XpcObjKind::Uint64) ? it->second.u64
+                                                                                                         : 0ULL);
+        });
+        add_fn("_xpc_bool_get_value", [](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.xpc_objects_.find(arg(ctx, 0));
+            ctx.reg_write(kRegX0, (it != s.xpc_objects_.end() && it->second.kind == XpcObjKind::Bool && it->second.b)
+                                      ? 1ULL
+                                      : 0ULL);
+        });
+        add_fn("_xpc_copy_description", [](const HookContext &ctx, FairPlayShims &s) {
+            const char desc[] = "<xpc>";
+            uint64_t p = s.allocate(sizeof(desc));
+            ctx.mem_write(p, ByteSpan(reinterpret_cast<const uint8_t *>(desc), sizeof(desc)));
+            ctx.reg_write(kRegX0, p);
+        });
         add_fn("_xpc_get_type", [](const HookContext &ctx, FairPlayShims &s) {
-            ctx.reg_write(kRegX0, s.xpc_objects_.count(arg(ctx, 0)) ? s.symbols_.at("__xpc_type_dictionary") : 0ULL);
+            auto it = s.xpc_objects_.find(arg(ctx, 0));
+            if (it == s.xpc_objects_.end()) {
+                ctx.reg_write(kRegX0, 0ULL);
+                return;
+            }
+            switch (it->second.kind) {
+                case XpcObjKind::Dictionary:
+                    ctx.reg_write(kRegX0, s.symbols_.at("__xpc_type_dictionary"));
+                    break;
+                case XpcObjKind::Int64:
+                    ctx.reg_write(kRegX0, s.symbols_.at("__xpc_type_int64"));
+                    break;
+                case XpcObjKind::Connection:
+                    ctx.reg_write(kRegX0, kFpXpcDictType + 10);
+                    break;
+                default:
+                    ctx.reg_write(kRegX0, kFpXpcDictType + 11);
+                    break;
+            }
         });
         add_fn("_xpc_retain", [](const HookContext &ctx, FairPlayShims &s) {
             uint64_t id = arg(ctx, 0);
@@ -4826,8 +5513,8 @@ class FairPlayShims {
             store_le64(b, v);
             add_data(n, ByteSpan(b, 8));
         };
-        add_u64_data("_kCFBooleanFalse", kFpFakeHandle - 1);
-        add_u64_data("_kCFBooleanTrue", kFpFakeHandle);
+        add_u64_data("_kCFBooleanFalse", kFpBoolFalseHandle);
+        add_u64_data("_kCFBooleanTrue", kFpBoolTrueHandle);
         add_u64_data("_kCFRunLoopDefaultMode", kFpFakeHandle);
         add_u64_data("_kIOMainPortDefault", 0);
         add_u64_data("_mach_task_self_", 1);
@@ -4864,6 +5551,26 @@ class FairPlayShims {
         if (rel % kSlotSize != 0) bail("FairPlay guest entered misaligned service address " + hex_u64(address));
         size_t idx = static_cast<size_t>(rel / kSlotSize);
         if (idx >= entries_.size()) bail("FairPlay guest entered unknown service address " + hex_u64(address));
+        if (trace_shims_) {
+            std::fprintf(stderr, "fp-shim: %s(x0=%s x1=%s x2=%s)\n", entries_[idx].name.c_str(),
+                         hex_u64(arg(ctx, 0)).c_str(), hex_u64(arg(ctx, 1)).c_str(), hex_u64(arg(ctx, 2)).c_str());
+        }
+        if (record_rpc_shims_) {
+            const std::string &n = entries_[idx].name;
+            bool noise = (n == "_malloc" || n == "_free" || n == "_calloc" || n == "_realloc" || n == "_memcpy" ||
+                          n == "_memmove" || n == "_memset" || n == "_memcmp" || n == "___memcpy_chk" ||
+                          n == "___memset_chk" || n == "___chkstk_darwin" || n == "_strlen" || n == "_strnlen" ||
+                          n == "_arc4random" || n == "_gettimeofday" || n == "_CFRelease" ||
+                          n == "_CFBooleanGetTypeID" || n == "_CFGetTypeID" || n == "_CFBooleanGetValue" ||
+                          n == "_CFStringCreateWithCStringNoCopy" || n == "_SecTaskCreateWithAuditToken" ||
+                          n == "_SecTaskCopyValueForEntitlement" || n == "_IORegistryEntryCreateCFProperty" ||
+                          n == "_MGCopyAnswer" || n == "_xpc_get_type" || n == "_xpc_release" ||
+                          n == "_xpc_dictionary_get_audit_token" || n == "_xpc_dictionary_get_data" ||
+                          n == "_xpc_dictionary_create_reply" || n == "_xpc_dictionary_set_data" ||
+                          n == "_xpc_dictionary_set_int64" || n == "_xpc_connection_send_message" ||
+                          n.rfind("_pthread_rwlock_", 0) == 0 || n.rfind("_pthread_mutex_", 0) == 0);
+            if (!noise) append_rpc_trace(n);
+        }
         entries_[idx].fn(ctx, *this);
     }
 
@@ -4871,6 +5578,8 @@ class FairPlayShims {
     bool installed_ = false;
     bool pause_run_loop_ = false;
     bool paused_run_loop_ = false;
+    bool trace_shims_ = false;
+    bool record_rpc_shims_ = false;
     uint64_t code_cursor_ = kShimBase;
     uint64_t data_cursor_ = kShimBase + kShimCodeSize;
     std::unordered_map<std::string, uint64_t> symbols_;
@@ -4909,6 +5618,10 @@ class FairPlayShims {
     uint32_t rejected_open_logs_ = 0;
     std::unordered_map<uint64_t, XpcObj> xpc_objects_;
     uint64_t xpc_next_ = 0xffff000000000000ULL;
+    uint64_t xpc_listener_conn_ = 0;
+    bool has_xpc_reply_ = false;
+    std::vector<XpcEntry> xpc_reply_entries_;
+    std::vector<std::pair<uint64_t, uint64_t>> spawned_threads_;
     uint64_t cf_next_ = 0xffff200000000000ULL;
     uint32_t next_mach_port_ = 1;
     std::unordered_map<uint64_t, CfMachPortEntry> cf_mach_ports_;
@@ -4917,6 +5630,10 @@ class FairPlayShims {
     std::unordered_map<uint64_t, std::vector<uint64_t>> cf_arrays_;
     std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> cf_dicts_;
     std::unordered_set<uint64_t> cf_strings_;
+    std::string rpc_trace_;
+    uint64_t current_fp_client_id_ = 1974055701ULL;
+    uint32_t current_client_pid_ = 123u;
+    uint32_t current_client_euid_ = 0u;
 };
 
 class FairPlayMachine {
@@ -4978,12 +5695,27 @@ class FairPlayRuntime {
             });
             init_kernel_locked();
         }
-        fairplay_->shims().set_fairplay_handler([this](const Bytes &in, const Bytes &indirect, size_t out_cap) {
-            return handle_iokit_locked(in, indirect, out_cap);
-        });
+        fairplay_->shims().set_fairplay_handler(
+            [this](uint32_t selector, const Bytes &in, const Bytes &indirect, size_t out_cap) {
+                return handle_iokit_locked(selector, in, indirect, out_cap);
+            });
         (void)fairplay_->invoke(kFpDaemonEntry, {0, 0, 0});
         if (fairplay_->shims().mach_port_callback() == 0) {
             bail("macOS fairplayd did not register a CFMachPort callback during initialization");
+        }
+        auto threads = fairplay_->shims().take_spawned_threads();
+        for (const auto &[fn, fn_arg] : threads) {
+            std::fprintf(stderr, "sapd[fairplay]: running spawned init thread fn=%s arg=%s\n", hex_u64(fn).c_str(),
+                         hex_u64(fn_arg).c_str());
+            try {
+                fairplay_->guest().begin_call();
+                (void)fairplay_->invoke(fn, {fn_arg});
+                fairplay_->guest().clear_scratch();
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "sapd[fairplay]: spawned init thread %s ended: %s\n", hex_u64(fn).c_str(),
+                             e.what());
+                fairplay_->guest().clear_scratch();
+            }
         }
     }
 
@@ -5085,9 +5817,6 @@ class FairPlayRuntime {
             }
         }
 
-        size_t cap = std::max(msg.size(), receive_cap);
-        uint64_t msg_addr = g.scratch(ByteSpan(), cap);
-        g.engine().mem_write(msg_addr, msg);
         size_t call_size = (msgh_size >= 24 && msgh_size <= msg.size()) ? static_cast<size_t>(msgh_size) : msg.size();
         uint32_t local_port = le32(msg.data() + 12);
         uint64_t target_handle = kFpFakeHandle;
@@ -5099,7 +5828,15 @@ class FairPlayRuntime {
                 target_cb = sp->callback;
                 target_info = sp->info;
             }
+        } else {
+            // Request targets the primary checked-in service port (bootstrap_check_in returned port 1).
+            // Rewrite msgh_local_port from the real iOS Mach port name (e.g. 0x4503) to port 1 so
+            // fairplayd's MIG 1202 port lookup recognizes the primary port instead of returning KERN_FAILURE (5).
+            store_le32(msg.data() + 12, 1u);
         }
+        size_t cap = std::max(msg.size(), receive_cap);
+        uint64_t msg_addr = g.scratch(ByteSpan(), cap);
+        g.engine().mem_write(msg_addr, msg);
         fairplay_->shims().clear_mach_reply();
         (void)fairplay_->invoke(target_cb, {target_handle, msg_addr, call_size, target_info});
         Bytes rep = fairplay_->shims().mach_reply();
@@ -5153,11 +5890,183 @@ class FairPlayRuntime {
         return out;
     }
 
+    // Wire format "FPXE":
+    //   [4B "FPXE"][u32 entry_count]
+    //   each entry: [u8 tag][u16 key_len][u32 val_len][key_bytes][val_bytes]
+    //   tag: 1=DATA, 2=INT64(8B LE), 3=UINT64(8B LE), 4=BOOL(1B), 5=STRING
+    Bytes xpc_rpc(ByteSpan env) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (env.size() < 8 || std::memcmp(env.data(), "FPXE", 4) != 0) bail("invalid FPXE envelope header");
+        uint32_t count = le32(env.data() + 4);
+        if (count > 64) bail("FPXE entry count exceeds limit");
+        size_t pos = 8;
+        std::vector<FairPlayShims::XpcEntry> req_entries;
+        req_entries.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (pos + 7 > env.size()) bail("truncated FPXE entry header");
+            const uint8_t *p = env.data() + pos;
+            uint8_t tag = p[0];
+            uint16_t klen = static_cast<uint16_t>(p[1] | (static_cast<uint16_t>(p[2]) << 8));
+            uint32_t vlen = le32(p + 3);
+            pos += 7;
+            if (klen == 0 || klen > 256 || vlen > (1u << 20) || pos + klen + vlen > env.size()) {
+                bail("invalid FPXE entry bounds");
+            }
+            FairPlayShims::XpcEntry e;
+            e.key.assign(reinterpret_cast<const char *>(env.data() + pos), klen);
+            pos += klen;
+            const uint8_t *vptr = env.data() + pos;
+            pos += vlen;
+            switch (tag) {
+                case 1:
+                    e.kind = FairPlayShims::XpcValKind::Data;
+                    e.data.assign(vptr, vptr + vlen);
+                    break;
+                case 2:
+                    if (vlen != 8) bail("invalid FPXE int64 length");
+                    e.kind = FairPlayShims::XpcValKind::Int64;
+                    e.i64 = static_cast<int64_t>(le64(vptr));
+                    break;
+                case 3:
+                    if (vlen != 8) bail("invalid FPXE uint64 length");
+                    e.kind = FairPlayShims::XpcValKind::Uint64;
+                    e.u64 = le64(vptr);
+                    break;
+                case 4:
+                    if (vlen != 1) bail("invalid FPXE bool length");
+                    e.kind = FairPlayShims::XpcValKind::Bool;
+                    e.b = vptr[0] != 0;
+                    break;
+                case 5:
+                    e.kind = FairPlayShims::XpcValKind::String;
+                    e.str.assign(reinterpret_cast<const char *>(vptr), vlen);
+                    break;
+                default:
+                    bail("unsupported FPXE entry tag");
+            }
+            req_entries.push_back(std::move(e));
+        }
+
+        uint64_t listener = fairplay_->shims().xpc_listener_conn();
+        uint64_t listener_blk = listener ? fairplay_->shims().xpc_event_handler(listener) : 0ULL;
+        if (listener == 0 || listener_blk == 0) {
+            bail("fairplayd registered no com.apple.fairplayd.xpc listener handler");
+        }
+        auto &g = fairplay_->guest();
+        auto invoke_block = [&](uint64_t blk, uint64_t event_obj) {
+            uint64_t fn = g.read_u64(blk + 16) & 0x0000ffffffffffffULL;
+            if (fn == 0) bail("fairplayd XPC block has null invoke pointer");
+            (void)fairplay_->invoke(fn, {blk, event_obj});
+        };
+
+        if (xpc_peer_conn_ == 0 || fairplay_->shims().xpc_event_handler(xpc_peer_conn_) == 0) {
+            xpc_peer_conn_ = fairplay_->shims().new_xpc_connection("com.apple.fairplayd.xpc.peer", false, true);
+            g.begin_call();
+            invoke_block(listener_blk, xpc_peer_conn_);
+            g.clear_scratch();
+        }
+        uint64_t peer_blk = fairplay_->shims().xpc_event_handler(xpc_peer_conn_);
+        if (peer_blk == 0) bail("fairplayd XPC listener did not install peer event handler");
+
+        uint64_t fp_client_id = 1974055701ULL;
+        uint32_t client_pid = 123u;
+        uint32_t client_euid = 0u;
+        std::vector<FairPlayShims::XpcEntry> filtered_entries;
+        filtered_entries.reserve(req_entries.size());
+        for (auto &e : req_entries) {
+            if (e.key == "__oneios_fp_client" && e.kind == FairPlayShims::XpcValKind::Uint64) {
+                if (e.u64 != 0) fp_client_id = e.u64;
+            } else if (e.key == "__oneios_fp_pid" && e.kind == FairPlayShims::XpcValKind::Uint64) {
+                client_pid = static_cast<uint32_t>(e.u64);
+            } else if (e.key == "__oneios_fp_euid" && e.kind == FairPlayShims::XpcValKind::Uint64) {
+                client_euid = static_cast<uint32_t>(e.u64);
+            } else {
+                filtered_entries.push_back(std::move(e));
+            }
+        }
+        fairplay_->shims().set_client_identity(fp_client_id, client_pid, client_euid);
+
+        uint64_t req_obj = fairplay_->shims().new_xpc_dict_with_entries(std::move(filtered_entries));
+        g.begin_call();
+        struct XpcGuard {
+            GuestMachine &g;
+            FairPlayShims &shims;
+            uint64_t req_obj;
+            ~XpcGuard() {
+                shims.set_record_rpc_shims(false);
+                shims.release_xpc_object_host(g.engine(), req_obj);
+                g.clear_scratch();
+            }
+        } xguard{g, fairplay_->shims(), req_obj};
+
+        fairplay_->shims().clear_rpc_trace();
+        fairplay_->shims().set_record_rpc_shims(true);
+        fairplay_->shims().clear_xpc_reply();
+        invoke_block(peer_blk, req_obj);
+        fairplay_->shims().set_record_rpc_shims(false);
+        Bytes out;
+        out.insert(out.end(), {'F', 'P', 'X', 'E'});
+        uint8_t hdr[4];
+        if (!fairplay_->shims().has_xpc_reply()) {
+            store_le32(hdr, 0u);
+            out.insert(out.end(), hdr, hdr + 4);
+            return out;
+        }
+        const auto &rep = fairplay_->shims().xpc_reply_entries();
+        store_le32(hdr, static_cast<uint32_t>(rep.size()));
+        out.insert(out.end(), hdr, hdr + 4);
+        for (const auto &e : rep) {
+            uint8_t eh[7];
+            eh[0] = static_cast<uint8_t>(e.kind);
+            uint16_t klen = static_cast<uint16_t>(std::min<size_t>(e.key.size(), 256));
+            eh[1] = static_cast<uint8_t>(klen & 0xffu);
+            eh[2] = static_cast<uint8_t>((klen >> 8) & 0xffu);
+            uint32_t vlen = 0;
+            uint8_t num_buf[8];
+            const uint8_t *vptr = nullptr;
+            switch (e.kind) {
+                case FairPlayShims::XpcValKind::Data:
+                    vlen = static_cast<uint32_t>(e.data.size());
+                    vptr = e.data.data();
+                    break;
+                case FairPlayShims::XpcValKind::Int64:
+                    vlen = 8;
+                    store_le64(num_buf, static_cast<uint64_t>(e.i64));
+                    vptr = num_buf;
+                    break;
+                case FairPlayShims::XpcValKind::Uint64:
+                    vlen = 8;
+                    store_le64(num_buf, e.u64);
+                    vptr = num_buf;
+                    break;
+                case FairPlayShims::XpcValKind::Bool:
+                    vlen = 1;
+                    num_buf[0] = e.b ? 1 : 0;
+                    vptr = num_buf;
+                    break;
+                case FairPlayShims::XpcValKind::String:
+                    vlen = static_cast<uint32_t>(e.str.size());
+                    vptr = reinterpret_cast<const uint8_t *>(e.str.data());
+                    break;
+            }
+            store_le32(eh + 3, vlen);
+            out.insert(out.end(), eh, eh + 7);
+            out.insert(out.end(), e.key.begin(), e.key.begin() + klen);
+            if (vlen > 0 && vptr) out.insert(out.end(), vptr, vptr + vlen);
+        }
+        return out;
+    }
+
+    std::string last_trace() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return fairplay_ ? fairplay_->shims().rpc_trace() : std::string();
+    }
+
     FairPlayIoReply iokit_call(uint32_t selector, ByteSpan input, ByteSpan indirect, size_t out_cap) {
         std::lock_guard<std::mutex> lk(mu_);
         Bytes in_vec(input.begin(), input.end());
         Bytes ind_vec(indirect.begin(), indirect.end());
-        FairPlayIoReply rep = handle_iokit_locked(in_vec, ind_vec, out_cap);
+        FairPlayIoReply rep = handle_iokit_locked(selector, in_vec, ind_vec, out_cap);
         if (rep.code != 0 && selector == 26 && ind_vec.size() >= 16 && in_vec.size() == out_cap) {
             rep.indirect = ind_vec;
             Sha256 h;
@@ -5187,6 +6096,7 @@ class FairPlayRuntime {
         uint64_t output = g.scratch(ByteSpan(), 8);
         uint64_t task = kernel_->shims().allocate(0x1000);
         write_zeros(g.engine(), task, 0x1000);
+        kernel_task_ = task;
         status = kernel_->invoke(kFpKextInit, {0, output, 0, task});
         if (static_cast<int32_t>(status) != 0) {
             bail("FairPlayIOKit session init failed: status " + std::to_string(static_cast<int32_t>(status)));
@@ -5196,7 +6106,7 @@ class FairPlayRuntime {
         kernel_context_ = ctx;
     }
 
-    FairPlayIoReply handle_iokit_locked(const Bytes &input, const Bytes &indirect, size_t out_cap) {
+    FairPlayIoReply handle_iokit_locked(uint32_t selector, const Bytes &input, const Bytes &indirect, size_t out_cap) {
         FairPlayIoReply reply;
         if (kernel_) {
             uint64_t probe = kernel_->guest().read_u64(kFpKextStackProbeAddr);
@@ -5209,6 +6119,43 @@ class FairPlayRuntime {
                 GuestMachine &g;
                 ~Clear() { g.clear_scratch(); }
             } guard{g};
+            if (selector == 22 || selector == 23) {
+                uint64_t fn = (selector == 22) ? kFpKextGetVersion : kFpKextGetCaps;
+                uint32_t val = static_cast<uint32_t>(kernel_->invoke(fn, {}));
+                reply.output.resize(std::min<size_t>(out_cap, 4));
+                if (reply.output.size() == 4) store_le32(reply.output.data(), val);
+                reply.code = 0;
+                return reply;
+            }
+            if (selector == 21) {
+                if (input.size() < 0x228 || out_cap < 0x228) {
+                    reply.code = static_cast<int32_t>(0xe00002c2u);
+                    return reply;
+                }
+                uint32_t in_payload_len = le32(input.data() + 0x220);
+                if (in_payload_len > 0x200) {
+                    reply.code = static_cast<int32_t>(0xe00002c2u);
+                    return reply;
+                }
+                uint64_t in_addr = g.scratch(input, 0x228);
+                uint64_t out_addr = g.scratch(ByteSpan(), 0x228);
+                uint8_t init_out_len[4];
+                store_le32(init_out_len, 0x200u);
+                uint64_t out_len_addr = g.scratch(ByteSpan(init_out_len, 4), 4);
+                uint64_t status = kernel_->invoke(
+                    kFpKextRunVersioned,
+                    {kernel_task_, static_cast<uint64_t>(le32(input.data() + 0)),
+                     static_cast<uint64_t>(le32(input.data() + 4)), static_cast<uint64_t>(le32(input.data() + 8)),
+                     in_addr + 0x0c, in_addr + 0x20, static_cast<uint64_t>(in_payload_len), out_addr + 0x0c,
+                     out_addr + 0x20, out_len_addr});
+                reply.output = g.engine().mem_read(out_addr, 0x228);
+                store_le32(reply.output.data() + 0x224, static_cast<uint32_t>(status));
+                if (static_cast<uint32_t>(status) == 0) {
+                    store_le32(reply.output.data() + 0x220, g.read_u32(out_len_addr));
+                }
+                reply.code = 0;
+                return reply;
+            }
             uint64_t msg = g.scratch(indirect, indirect.size());
             uint64_t status = kernel_->invoke(kFpKextEntry, {msg, indirect.size(), kernel_context_});
             reply.indirect = indirect.empty() ? Bytes{} : g.engine().mem_read(msg, indirect.size());
@@ -5257,6 +6204,8 @@ class FairPlayRuntime {
     std::unique_ptr<FairPlayMachine> fairplay_;
     std::unique_ptr<FairPlayMachine> kernel_;
     uint64_t kernel_context_ = 0;
+    uint64_t kernel_task_ = 0;
+    uint64_t xpc_peer_conn_ = 0;
 };
 
 void write_err_buf(char *err_buf, size_t err_cap, const char *msg) {
@@ -5417,6 +6366,52 @@ int oneios_fairplay_rt_mach_rpc_envelope(void *rt, const uint8_t *env, size_t en
         oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
         oneios::nac_arm64::log_unknown("fairplay_mach_rpc_env");
         return -1;
+    }
+}
+
+int oneios_fairplay_rt_xpc_rpc(void *rt, const uint8_t *env, size_t env_len, uint8_t **out_env, size_t *out_env_len,
+                               char *err_buf, size_t err_cap) {
+    if (!rt || !env || env_len < 8 || !out_env || !out_env_len) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay xpc_rpc arguments");
+        return -1;
+    }
+    *out_env = nullptr;
+    *out_env_len = 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        oneios::nac_arm64::Bytes rep = r->xpc_rpc(oneios::nac_arm64::ByteSpan(env, env_len));
+        uint8_t *buf = static_cast<uint8_t *>(std::malloc(rep.size()));
+        if (!buf) {
+            oneios::nac_arm64::write_err_buf(err_buf, err_cap, "out of memory");
+            return -1;
+        }
+        std::memcpy(buf, rep.data(), rep.size());
+        *out_env = buf;
+        *out_env_len = rep.size();
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_xpc_rpc", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_xpc_rpc");
+        return -1;
+    }
+}
+
+size_t oneios_fairplay_rt_last_trace(void *rt, char *out_buf, size_t out_cap) {
+    if (!rt || !out_buf || out_cap == 0) return 0;
+    out_buf[0] = '\0';
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        std::string t = r->last_trace();
+        size_t n = std::min(t.size(), out_cap - 1);
+        if (n > 0) std::memcpy(out_buf, t.data(), n);
+        out_buf[n] = '\0';
+        return n;
+    } catch (...) {
+        return 0;
     }
 }
 

@@ -58,6 +58,16 @@ extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> c_int;
+    fn oneios_fairplay_rt_xpc_rpc(
+        rt: *mut c_void,
+        env: *const u8,
+        env_len: usize,
+        out_env: *mut *mut u8,
+        out_env_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn oneios_fairplay_rt_last_trace(rt: *mut c_void, out_buf: *mut c_char, out_cap: usize) -> usize;
     fn oneios_fairplay_rt_iokit_call(
         rt: *mut c_void,
         selector: u32,
@@ -310,6 +320,54 @@ impl FairPlayRuntime {
         Ok(reply)
     }
 
+    /// Dispatch a serialized `"FPXE"` XPC dictionary RPC envelope to the resident
+    /// `fairplayd` `com.apple.fairplayd.xpc` listener/peer handler and return an `"FPXE"` reply.
+    pub fn xpc_rpc(&self, env: &[u8]) -> crate::Result<Vec<u8>> {
+        if env.len() < 8 || &env[..4] != b"FPXE" {
+            bail!("FairPlay XPC RPC envelope missing FPXE header");
+        }
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        let mut err_buf = [0 as c_char; 512];
+        // SAFETY: `self.raw` is a live runtime handle; buffers remain valid across the call.
+        let rc = unsafe {
+            oneios_fairplay_rt_xpc_rpc(
+                self.raw,
+                env.as_ptr(),
+                env.len(),
+                &mut out_ptr,
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 || out_ptr.is_null() {
+            if !out_ptr.is_null() {
+                // SAFETY: allocated by `oneios_fairplay_rt_xpc_rpc`.
+                unsafe { oneios_nac_arm64_free_buf(out_ptr) };
+            }
+            let detail = c_err_string(&err_buf);
+            bail!("FairPlay XPC RPC failed: {}", if detail.is_empty() { "unknown error" } else { &detail });
+        }
+        // SAFETY: `out_ptr` points to `out_len` bytes allocated by C++ malloc and freed immediately below.
+        let reply = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+        // SAFETY: allocated by `oneios_fairplay_rt_xpc_rpc`.
+        unsafe { oneios_nac_arm64_free_buf(out_ptr) };
+        Ok(reply)
+    }
+
+    /// Return a concise summary of VFS / IOKit events observed during the last RPC.
+    pub fn last_trace(&self) -> String {
+        let mut buf = [0 as c_char; 1024];
+        // SAFETY: `self.raw` is a live runtime handle; `buf` is valid for writes.
+        let n = unsafe { oneios_fairplay_rt_last_trace(self.raw, buf.as_mut_ptr(), buf.len()) };
+        if n == 0 {
+            return String::new();
+        }
+        let bytes: Vec<u8> = buf[..n].iter().map(|&c| c as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     /// Forward an IOKit selector call (e.g. selector 26 + indirect buffer) to `FairPlayIOKit`.
     pub fn iokit_call(
         &self,
@@ -456,5 +514,17 @@ mod tests {
             assert_eq!(rep_id, expected_rep_id);
             assert_eq!(rep_rc, 0);
         }
+
+        // Verify `com.apple.fairplayd.xpc` listener + peer handler round-trip with a `"data"` FPXE dictionary.
+        let mut xpc_req = Vec::new();
+        xpc_req.extend_from_slice(b"FPXE");
+        xpc_req.extend_from_slice(&1u32.to_le_bytes());
+        xpc_req.push(1u8); // DATA
+        xpc_req.extend_from_slice(&4u16.to_le_bytes()); // len("data")
+        xpc_req.extend_from_slice(&16u32.to_le_bytes()); // 16-byte dummy payload
+        xpc_req.extend_from_slice(b"data");
+        xpc_req.extend_from_slice(&[0u8; 16]);
+        let xpc_rep = rt.xpc_rpc(&xpc_req).expect("FPXE XPC listener round-trip");
+        assert!(xpc_rep.len() >= 8 && &xpc_rep[..4] == b"FPXE");
     }
 }

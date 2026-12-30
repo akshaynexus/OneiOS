@@ -766,6 +766,59 @@ serve_one_port(void *arg)
 typedef void *oneios_xpc_object_t;
 typedef void *oneios_xpc_type_t;
 typedef void (^oneios_xpc_handler_t)(oneios_xpc_object_t);
+typedef bool (^oneios_xpc_applier_t)(const char *key, oneios_xpc_object_t val);
+
+typedef struct {
+	uint8_t *buf;
+	size_t len;
+	size_t cap;
+	uint32_t count;
+} fpxe_buf_t;
+
+static bool
+fpxe_reserve(fpxe_buf_t *b, size_t add)
+{
+	if (b->len + add <= b->cap) {
+		return true;
+	}
+	size_t ncap = b->cap ? b->cap * 2 : 1024;
+	while (ncap < b->len + add) {
+		if (ncap > (2u << 20)) {
+			return false;
+		}
+		ncap *= 2;
+	}
+	uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
+	if (!nb) {
+		return false;
+	}
+	b->buf = nb;
+	b->cap = ncap;
+	return true;
+}
+
+static bool
+fpxe_append_entry(fpxe_buf_t *b, uint8_t tag, const char *key, const void *val, uint32_t vlen)
+{
+	size_t klen = key ? strlen(key) : 0;
+	if (klen == 0 || klen > 256 || vlen > (1u << 20) || b->count >= 64) {
+		return false;
+	}
+	if (!fpxe_reserve(b, 7 + klen + vlen)) {
+		return false;
+	}
+	b->buf[b->len + 0] = tag;
+	b->buf[b->len + 1] = (uint8_t)(klen & 0xffu);
+	b->buf[b->len + 2] = (uint8_t)((klen >> 8) & 0xffu);
+	memcpy(b->buf + b->len + 3, &vlen, 4);
+	memcpy(b->buf + b->len + 7, key, klen);
+	if (vlen > 0 && val) {
+		memcpy(b->buf + b->len + 7 + klen, val, vlen);
+	}
+	b->len += 7 + klen + vlen;
+	b->count++;
+	return true;
+}
 
 static void
 start_xpc_fast_fail(void)
@@ -773,18 +826,78 @@ start_xpc_fast_fail(void)
 	typedef oneios_xpc_object_t (*create_fn_t)(const char *, dispatch_queue_t, uint64_t);
 	typedef void (*set_handler_fn_t)(oneios_xpc_object_t, oneios_xpc_handler_t);
 	typedef void (*conn_op_fn_t)(oneios_xpc_object_t);
+	typedef void (*send_msg_fn_t)(oneios_xpc_object_t, oneios_xpc_object_t);
 	typedef oneios_xpc_type_t (*get_type_fn_t)(oneios_xpc_object_t);
+	typedef bool (*dict_apply_fn_t)(oneios_xpc_object_t, oneios_xpc_applier_t);
+	typedef oneios_xpc_object_t (*dict_reply_fn_t)(oneios_xpc_object_t);
+	typedef void (*xpc_release_fn_t)(oneios_xpc_object_t);
+	typedef const void *(*data_ptr_fn_t)(oneios_xpc_object_t);
+	typedef size_t (*data_len_fn_t)(oneios_xpc_object_t);
+	typedef int64_t (*i64_val_fn_t)(oneios_xpc_object_t);
+	typedef uint64_t (*u64_val_fn_t)(oneios_xpc_object_t);
+	typedef bool (*bool_val_fn_t)(oneios_xpc_object_t);
+	typedef const char *(*str_ptr_fn_t)(oneios_xpc_object_t);
+	typedef void (*set_data_fn_t)(oneios_xpc_object_t, const char *, const void *, size_t);
+	typedef void (*set_i64_fn_t)(oneios_xpc_object_t, const char *, int64_t);
+	typedef void (*set_u64_fn_t)(oneios_xpc_object_t, const char *, uint64_t);
+	typedef void (*set_bool_fn_t)(oneios_xpc_object_t, const char *, bool);
+	typedef void (*set_str_fn_t)(oneios_xpc_object_t, const char *, const char *);
+	typedef void (*get_audit_fn_t)(oneios_xpc_object_t, audit_token_t *);
+	typedef void *(*sectask_create_fn_t)(const void *, audit_token_t);
+	typedef void *(*sectask_ent_fn_t)(void *, const void *, void **);
+	typedef unsigned long (*cf_typeid_fn_t)(const void *);
+	typedef unsigned long (*cf_get_typeid_fn_t)(void);
+	typedef bool (*cf_num_val_fn_t)(const void *, long, void *);
+	typedef bool (*cf_str_cstr_fn_t)(const void *, char *, long, uint32_t);
+	typedef void *(*cf_str_create_fn_t)(const void *, const char *, uint32_t);
+	typedef void (*cf_release_fn_t)(const void *);
 
 	create_fn_t fn_create = (create_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
 	set_handler_fn_t fn_set_handler = (set_handler_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_set_event_handler");
 	conn_op_fn_t fn_resume = (conn_op_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_resume");
 	conn_op_fn_t fn_cancel = (conn_op_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_cancel");
+	send_msg_fn_t fn_send = (send_msg_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_send_message");
 	get_type_fn_t fn_get_type = (get_type_fn_t)dlsym(RTLD_DEFAULT, "xpc_get_type");
+	dict_apply_fn_t fn_apply = (dict_apply_fn_t)dlsym(RTLD_DEFAULT, "xpc_dictionary_apply");
+	dict_reply_fn_t fn_create_reply = (dict_reply_fn_t)dlsym(RTLD_DEFAULT, "xpc_dictionary_create_reply");
+	xpc_release_fn_t fn_release = (xpc_release_fn_t)dlsym(RTLD_DEFAULT, "xpc_release");
+	data_ptr_fn_t fn_data_ptr = (data_ptr_fn_t)dlsym(RTLD_DEFAULT, "xpc_data_get_bytes_ptr");
+	data_len_fn_t fn_data_len = (data_len_fn_t)dlsym(RTLD_DEFAULT, "xpc_data_get_length");
+	i64_val_fn_t fn_i64_val = (i64_val_fn_t)dlsym(RTLD_DEFAULT, "xpc_int64_get_value");
+	u64_val_fn_t fn_u64_val = (u64_val_fn_t)dlsym(RTLD_DEFAULT, "xpc_uint64_get_value");
+	bool_val_fn_t fn_bool_val = (bool_val_fn_t)dlsym(RTLD_DEFAULT, "xpc_bool_get_value");
+	str_ptr_fn_t fn_str_ptr = (str_ptr_fn_t)dlsym(RTLD_DEFAULT, "xpc_string_get_string_ptr");
+	set_data_fn_t fn_set_data = (set_data_fn_t)dlsym(RTLD_DEFAULT, "xpc_dictionary_set_data");
+	set_i64_fn_t fn_set_i64 = (set_i64_fn_t)dlsym(RTLD_DEFAULT, "xpc_dictionary_set_int64");
+	set_u64_fn_t fn_set_u64 = (set_u64_fn_t)dlsym(RTLD_DEFAULT, "xpc_dictionary_set_uint64");
+	set_bool_fn_t fn_set_bool = (set_bool_fn_t)dlsym(RTLD_DEFAULT, "xpc_dictionary_set_bool");
+	set_str_fn_t fn_set_str = (set_str_fn_t)dlsym(RTLD_DEFAULT, "xpc_dictionary_set_string");
+	get_audit_fn_t fn_dict_audit = (get_audit_fn_t)dlsym(RTLD_DEFAULT, "xpc_dictionary_get_audit_token");
+	get_audit_fn_t fn_conn_audit = (get_audit_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_get_audit_token");
+	sectask_create_fn_t fn_sectask_create = (sectask_create_fn_t)dlsym(RTLD_DEFAULT, "SecTaskCreateWithAuditToken");
+	sectask_ent_fn_t fn_sectask_ent = (sectask_ent_fn_t)dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+	cf_typeid_fn_t fn_cf_typeid = (cf_typeid_fn_t)dlsym(RTLD_DEFAULT, "CFGetTypeID");
+	cf_get_typeid_fn_t fn_cf_num_tid = (cf_get_typeid_fn_t)dlsym(RTLD_DEFAULT, "CFNumberGetTypeID");
+	cf_num_val_fn_t fn_cf_num_val = (cf_num_val_fn_t)dlsym(RTLD_DEFAULT, "CFNumberGetValue");
+	cf_get_typeid_fn_t fn_cf_str_tid = (cf_get_typeid_fn_t)dlsym(RTLD_DEFAULT, "CFStringGetTypeID");
+	cf_str_cstr_fn_t fn_cf_str_cstr = (cf_str_cstr_fn_t)dlsym(RTLD_DEFAULT, "CFStringGetCString");
+	cf_str_create_fn_t fn_cf_str_create = (cf_str_create_fn_t)dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+	cf_release_fn_t fn_cf_release = (cf_release_fn_t)dlsym(RTLD_DEFAULT, "CFRelease");
+	void *cf_ent_key = fn_cf_str_create ? fn_cf_str_create(NULL, "fairplay-client", 0x08000100u /* UTF8 */) : NULL;
+
 	oneios_xpc_type_t type_conn = dlsym(RTLD_DEFAULT, "_xpc_type_connection");
+	oneios_xpc_type_t type_dict = dlsym(RTLD_DEFAULT, "_xpc_type_dictionary");
+	oneios_xpc_type_t type_data = dlsym(RTLD_DEFAULT, "_xpc_type_data");
+	oneios_xpc_type_t type_i64 = dlsym(RTLD_DEFAULT, "_xpc_type_int64");
+	oneios_xpc_type_t type_u64 = dlsym(RTLD_DEFAULT, "_xpc_type_uint64");
+	oneios_xpc_type_t type_bool = dlsym(RTLD_DEFAULT, "_xpc_type_bool");
+	oneios_xpc_type_t type_str = dlsym(RTLD_DEFAULT, "_xpc_type_string");
 
 	if (!fn_create || !fn_set_handler || !fn_resume || !fn_cancel || !fn_get_type || !type_conn) {
 		return;
 	}
+	bool can_bridge = (getenv("ONEIOS_FP_FORCE_FASTFAIL") == NULL) && fn_send && fn_apply && fn_create_reply &&
+	                  fn_release && type_dict && fn_set_data && fn_set_i64;
 	static oneios_xpc_object_t listener;
 	dispatch_queue_t q = dispatch_queue_create("com.oneios.fairplay.xpc", DISPATCH_QUEUE_SERIAL);
 	/* XPC_CONNECTION_MACH_SERVICE_LISTENER == (1 << 0) */
@@ -792,15 +905,170 @@ start_xpc_fast_fail(void)
 	if (listener == NULL) {
 		return;
 	}
-	fn_set_handler(listener, ^(oneios_xpc_object_t event) {
-		if (event != NULL && fn_get_type(event) == type_conn) {
-			fn_set_handler(event, ^(__unused oneios_xpc_object_t msg) {});
-			fn_resume(event);
-			fn_cancel(event);
+	static unsigned long xpc_proxied = 0;
+	fn_set_handler(listener, ^(oneios_xpc_object_t peer) {
+		if (peer == NULL || fn_get_type(peer) != type_conn) {
+			return;
 		}
+		if (!can_bridge) {
+			fn_set_handler(peer, ^(__unused oneios_xpc_object_t msg) {});
+			fn_resume(peer);
+			fn_cancel(peer);
+			return;
+		}
+		fn_set_handler(peer, ^(oneios_xpc_object_t msg) {
+			if (msg == NULL || fn_get_type(msg) != type_dict) {
+				return;
+			}
+			__block fpxe_buf_t req = {0};
+			if (!fpxe_reserve(&req, 8)) {
+				fn_cancel(peer);
+				return;
+			}
+			memcpy(req.buf, "FPXE", 4);
+			memset(req.buf + 4, 0, 4);
+			req.len = 8;
+			fn_apply(msg, ^bool(const char *key, oneios_xpc_object_t val) {
+				oneios_xpc_type_t vt = fn_get_type(val);
+				if (vt == type_data && fn_data_ptr && fn_data_len) {
+					size_t dlen = fn_data_len(val);
+					fpxe_append_entry(&req, 1, key, fn_data_ptr(val), (uint32_t)dlen);
+				} else if (vt == type_i64 && fn_i64_val) {
+					int64_t v = fn_i64_val(val);
+					fpxe_append_entry(&req, 2, key, &v, 8);
+				} else if (vt == type_u64 && fn_u64_val) {
+					uint64_t v = fn_u64_val(val);
+					fpxe_append_entry(&req, 3, key, &v, 8);
+				} else if (vt == type_bool && fn_bool_val) {
+					uint8_t v = fn_bool_val(val) ? 1 : 0;
+					fpxe_append_entry(&req, 4, key, &v, 1);
+				} else if (vt == type_str && fn_str_ptr) {
+					const char *s = fn_str_ptr(val);
+					if (s) {
+						fpxe_append_entry(&req, 5, key, s, (uint32_t)strlen(s));
+					}
+				}
+				return true;
+			});
+			audit_token_t tok;
+			memset(&tok, 0, sizeof(tok));
+			bool have_tok = false;
+			if (fn_dict_audit) {
+				fn_dict_audit(msg, &tok);
+				have_tok = (tok.val[5] != 0);
+			}
+			if (!have_tok && fn_conn_audit) {
+				fn_conn_audit(peer, &tok);
+				have_tok = (tok.val[5] != 0);
+			}
+			if (have_tok) {
+				uint64_t pid64 = (uint64_t)tok.val[5];
+				uint64_t euid64 = (uint64_t)tok.val[1];
+				fpxe_append_entry(&req, 3, "__oneios_fp_pid", &pid64, 8);
+				fpxe_append_entry(&req, 3, "__oneios_fp_euid", &euid64, 8);
+				if (fn_sectask_create && fn_sectask_ent && cf_ent_key && fn_cf_typeid && fn_cf_release) {
+					void *task = fn_sectask_create(NULL, tok);
+					if (task) {
+						void *val = fn_sectask_ent(task, cf_ent_key, NULL);
+						if (val) {
+							uint64_t cid = 0;
+							unsigned long tid = fn_cf_typeid(val);
+							if (fn_cf_num_tid && fn_cf_num_val && tid == fn_cf_num_tid()) {
+								int64_t n = 0;
+								if (fn_cf_num_val(val, 4 /* kCFNumberSInt64Type */, &n) && n > 0) {
+									cid = (uint64_t)n;
+								}
+							} else if (fn_cf_str_tid && fn_cf_str_cstr && tid == fn_cf_str_tid()) {
+								char buf[64];
+								if (fn_cf_str_cstr(val, buf, (long)sizeof(buf), 0x08000100u)) {
+									cid = strtoull(buf, NULL, 10);
+								}
+							}
+							if (cid != 0) {
+								fpxe_append_entry(&req, 3, "__oneios_fp_client", &cid, 8);
+							}
+							fn_cf_release(val);
+						}
+						fn_cf_release(task);
+					}
+				}
+			}
+			memcpy(req.buf + 4, &req.count, 4);
+
+			uint8_t *resp = NULL;
+			size_t resp_len = 0;
+			int status = fairplay_sapd_post("/fairplay/xpc", req.buf, req.len, &resp, &resp_len);
+			free(req.buf);
+			if (status != 200 || !resp || resp_len < 8 || memcmp(resp, "FPXE", 4) != 0) {
+				free(resp);
+				say("oneios-fairplay-stub: com.apple.fairplayd.xpc -> sapd failed (status %d); cancelling peer\n",
+				    status);
+				fn_cancel(peer);
+				return;
+			}
+			uint32_t rcount = 0;
+			memcpy(&rcount, resp + 4, 4);
+			if (rcount == 0) {
+				free(resp);
+				return;
+			}
+			oneios_xpc_object_t reply = fn_create_reply(msg);
+			if (!reply) {
+				free(resp);
+				return;
+			}
+			size_t pos = 8;
+			for (uint32_t i = 0; i < rcount && pos + 7 <= resp_len; ++i) {
+				uint8_t tag = resp[pos];
+				uint16_t klen = (uint16_t)resp[pos + 1] | ((uint16_t)resp[pos + 2] << 8);
+				uint32_t vlen = 0;
+				memcpy(&vlen, resp + pos + 3, 4);
+				pos += 7;
+				if (klen == 0 || klen > 256 || pos + klen + vlen > resp_len) {
+					break;
+				}
+				char key[257];
+				memcpy(key, resp + pos, klen);
+				key[klen] = '\0';
+				pos += klen;
+				const uint8_t *vptr = resp + pos;
+				pos += vlen;
+				if (tag == 1 && fn_set_data) {
+					fn_set_data(reply, key, vptr, vlen);
+				} else if (tag == 2 && vlen == 8 && fn_set_i64) {
+					int64_t v = 0;
+					memcpy(&v, vptr, 8);
+					fn_set_i64(reply, key, v);
+				} else if (tag == 3 && vlen == 8 && fn_set_u64) {
+					uint64_t v = 0;
+					memcpy(&v, vptr, 8);
+					fn_set_u64(reply, key, v);
+				} else if (tag == 4 && vlen == 1 && fn_set_bool) {
+					fn_set_bool(reply, key, vptr[0] != 0);
+				} else if (tag == 5 && fn_set_str) {
+					char *s = (char *)malloc(vlen + 1);
+					if (s) {
+						memcpy(s, vptr, vlen);
+						s[vlen] = '\0';
+						fn_set_str(reply, key, s);
+						free(s);
+					}
+				}
+			}
+			free(resp);
+			fn_send(peer, reply);
+			fn_release(reply);
+			xpc_proxied++;
+			if (xpc_proxied <= 32 || (xpc_proxied % 100) == 0) {
+				say("oneios-fairplay-stub: com.apple.fairplayd.xpc -> sapd reply (keys %u, proxied %lu)\n",
+				    rcount, xpc_proxied);
+			}
+		});
+		fn_resume(peer);
 	});
 	fn_resume(listener);
-	say("oneios-fairplay-stub: rejecting peers on com.apple.fairplayd.xpc (fast-fail)\n");
+	say("oneios-fairplay-stub: %s com.apple.fairplayd.xpc\n",
+	    can_bridge ? "bridging" : "rejecting peers on (fast-fail)");
 }
 
 static void

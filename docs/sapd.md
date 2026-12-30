@@ -414,19 +414,34 @@ committed, CLAUDE.md). OneiOS implements both halves natively:
 
 - **Paired macOS FairPlay runtime (`tools/sapd/corefp/nac_arm64.{h,cpp}`, `src/fairplay_rt.rs`, `fairplay_fetch.rs`):**
   runs the pinned macOS 27.0.1 (`26A434`) `FairPlayIOKit` kext (`0x700000000510`, kernel base `0xfffffe0007004000`,
-  with `DYLD_CHAINED_PTR_64_KERNEL_CACHE` relocation and software `IOAESAccelerator` AES-128-CBC) paired with
-  `fairplayd` (`0x600000000000`, paused at `CFRunLoopRun`) under Unicorn ARM64 (design adapted from
-  `londek/ipadecrypt` / `brunostjohn/ios-on-switch-lmao`'s `ModernADI`).
+  with `DYLD_CHAINED_PTR_64_KERNEL_CACHE` relocation, selectors 21/22/23 (`_UeFdbi`, `_V2F1SYee`, `_QIWEiU`), and
+  software `IOAESAccelerator` AES-128-CBC including slots `0x899..0x89c`) paired with `fairplayd` (`0x600000000000`,
+  paused at `CFRunLoopRun`) under Unicorn ARM64 (design adapted from `londek/ipadecrypt` /
+  `brunostjohn/ios-on-switch-lmao`'s `ModernADI`).
   `oneios-tool sapd fairplay-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]` extracts and verifies
   `fairplayd_26A434` (`17,389,744` B, SHA-256 `1e58d37e…`) from the IPSW SystemOS APFS volume and exports
   `FairPlayIOKit_26A434` from `kernelcache.release.mac13j` (`IM4P` -> LZFSE -> `MH_FILESET` -> standalone Mach-O
   with resolved kernel symbols).
   When both files are staged in `fp-engines/`, `sapd` boots the pair in the background, reports its state under
-  `"fairplay"` in `GET /health` and `GET /fairplay/readyz`, and serves `POST /fairplay/mach` (accepting raw Mach
-  messages or `"FPME"` complex OOL envelopes) and `POST /fairplay/iokit` (IOKit selector + optional selector-26
-  indirect buffer).
-  Host-tested against Apple's live `26A434` IPSW extraction (`fairplay-fetch`) and live Unicorn boot + `"FPME"`
-  MIG 1204 dispatch (`0.43 s`); phone validation pending unless noted below.
+  `"fairplay"` in `GET /health` and `GET /fairplay/readyz`, and serves:
+  - `POST /fairplay/mach`: accepts raw Mach messages or `"FPME"` complex OOL envelopes, rewriting non-session
+    `msgh_local_port` to Unicorn bootstrap port `1` so primary `172B id=1202` and session MIG (`1200..1204`) calls
+    dispatch cleanly.
+  - `POST /fairplay/xpc`: accepts `"FPXE"` XPC dictionaries from `com.apple.fairplayd.xpc`, forwards synthetic
+    caller metadata (`__oneios_fp_client`, `__oneios_fp_pid`, `__oneios_fp_euid`) into the guest `SecTask` /
+    `fairplay-client` entitlement shim (returning a `CFNumber` client ID with 64-bit `CFNumberGetValue` support),
+    provides CF boolean/Mach-O `__cfstring`, `IORegistryEntry*` (`IOMACAddress`, `IOBuiltin`, platform serial/UUID,
+    `board-id`, `unique-chip-id`, `model`), obfuscated MobileGestalt (`MGCopyAnswer`), `FPDI` dictionary/array, and
+    iOS FairPlay VFS/stat shims, and records compact per-RPC shim traces (`oneios_fairplay_rt_last_trace`).
+  - `POST /fairplay/iokit`: IOKit selector dispatch plus optional selector-26 indirect buffer.
+  **Validation:** host-tested with live `26A434` IPSW extraction (`fairplay-fetch`) and `tools/sapd` `cargo test`
+  (63/63 passing against `out/fp-26a434`, including `"FPME"` MIG dispatch and `"FPXE"` XPC client-ID forwarding).
+  On the Galaxy S24 Ultra (`SM-S928B`, iKernel iOS 27.3 `24C69`), selectors 21–23, primary bootstrap port `1`
+  rewriting (`fairplay-mach` 100% `rc=0`), and the `"FPXE"` `com.apple.fairplayd.xpc` bridge are phone-verified
+  (`Music`, `itunescloudd`, and `appstored` reach `fairplayd_26A434` with `status=0` replies, clearing
+  `ICError -7500` / `FairPlayHardwareInfoInvalid`). The caller `fairplay-client` `CFNumber` entitlement-forwarding
+  fix (targeting the subsequent `ICError -7501` / `ICFairPlayError -42003` rejection) is host-tested and compiled
+  into `liboneios-fairplay.dylib`, pending phone staging and boot verification.
 
 ```sh
 oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]       # extract & verify AppleAccount_26A434
@@ -581,15 +596,19 @@ union-mounts them at `/System/Library/Extensions/` (where Apple's Sandbox and Sy
     fallback recover — without it the requests racing the exit are lost with no failure signal and
     every Apple-auth flow stalls at loading.
     (`ONEIOS_FP_WATCH_ONLY=1` disables even the exit fallback; `ONEIOS_FP_FORCE_STUB=1` forces stub mode.)
-  - **Sapd-backed MIG bridge + fast-fail fallback (automatic when `fairplayd.H2` exits prematurely or on kernels
-    without a working driver):** checks in to `com.apple.fairplayd` and `com.apple.fairplayd.versioned` on direct
-    per-port `mach_msg` worker threads (avoiding Protobox's Mach trap 20 denial). For each MIG request (including
-    complex OOL descriptors on `1200`/`1202`), it serializes an `"FPME"` envelope to `sapd`'s
+  - **Sapd-backed MIG + XPC bridge + fast-fail fallback (automatic when `fairplayd.H2` exits prematurely or on
+    kernels without a working driver):** checks in to `com.apple.fairplayd` and `com.apple.fairplayd.versioned` on
+    direct per-port `mach_msg` worker threads (avoiding Protobox's Mach trap 20 denial). For each MIG request
+    (including complex OOL descriptors on `1200`/`1202`), it serializes an `"FPME"` envelope to `sapd`'s
     `POST http://127.0.0.1:8099/fairplay/mach` and returns the emulated macOS `fairplayd` reply (including complex
-    OOL reply descriptors) to the caller. If `sapd` is unavailable, warming up, returns non-200, or
+    OOL reply descriptors) to the caller. For `com.apple.fairplayd.xpc`, it runs an XPC Mach service listener that
+    extracts the caller's `audit_token_t` (`pid`, `euid`) and `fairplay-client` entitlement (`CFNumber` or
+    `CFString` via `SecTaskCopyValueForEntitlement`), serializes the request dictionary plus synthetic caller
+    metadata into an `"FPXE"` envelope to `POST http://127.0.0.1:8099/fairplay/xpc`, and deserializes the `"FPXE"`
+    reply back into an `xpc_object_t`. If `sapd` is unavailable, warming up, returns non-200, or
     `ONEIOS_FP_FORCE_FASTFAIL=1` is set (rollback switch), it falls back immediately to replying `KERN_FAILURE`
     while calling `mach_msg_destroy()` to free complex OOL VM descriptors/vouchers (preventing per-RPC VM leaks),
-    and rejects peers on `com.apple.fairplayd.xpc`.
+    and cancels peers on `com.apple.fairplayd.xpc`.
 
 The companion is also the kernel relay's handler (2026-12-10): it opens the FairPlay service with the type
 `0x4f4e45` and services `OneiOSFairPlayRelayUserClient` (0 register, 1 next, 2 answer), forwarding unhandled

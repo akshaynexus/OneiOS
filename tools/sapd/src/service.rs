@@ -273,6 +273,15 @@ impl Service {
         }
     }
 
+    fn fairplay_xpc_rpc(&self, body: &[u8]) -> Result<(Vec<u8>, String), SignError> {
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        let reply = rt.xpc_rpc(body).map_err(SignError::Sign)?;
+        let trace = rt.last_trace();
+        Ok((reply, trace))
+    }
+
     /// Binary wire format for `POST /fairplay/iokit`:
     ///   req:  [u32 selector][u32 in_len][u32 indirect_len][u32 out_cap][in_bytes][indirect_bytes]
     ///   resp: [i32 code][u32 out_len][u32 indirect_out_len][out_bytes][indirect_out_bytes]
@@ -552,17 +561,56 @@ impl Service {
                         } else {
                             (0, 0, 0)
                         };
-                        log(&format!(
-                            "fairplay-mach({}B id={req_id}) -> rep={}B id={rep_id} rc={rep_rc} ools={rep_ools}",
-                            body.len(),
-                            reply.len()
-                        ));
+                        if rep_rc != 0 && body.len() >= 36 && &body[..4] == b"FPME" {
+                            let msz = u32::from_le_bytes(body[4..8].try_into().unwrap_or([0; 4]));
+                            let in_ools = u32::from_le_bytes(body[8..12].try_into().unwrap_or([0; 4]));
+                            let lport = u32::from_le_bytes(body[24..28].try_into().unwrap_or([0; 4]));
+                            log(&format!(
+                                "fairplay-mach({}B id={req_id} lport={lport:#x} msz={msz} in_ools={in_ools}) -> rep={}B id={rep_id} rc={rep_rc} ools={rep_ools}",
+                                body.len(),
+                                reply.len()
+                            ));
+                        } else {
+                            log(&format!(
+                                "fairplay-mach({}B id={req_id}) -> rep={}B id={rep_id} rc={rep_rc} ools={rep_ools}",
+                                body.len(),
+                                reply.len()
+                            ));
+                        }
                         self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply)
                     }
                     Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
                     Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
                     Err(SignError::Sign(e)) => {
                         log(&format!("fairplay-mach({}B id={req_id}) failed: {e:#}", body.len()));
+                        self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                    }
+                }
+            }
+            ("POST", "/fairplay/xpc") => {
+                let req_summary = summarize_fpxe(body);
+                match self.fairplay_xpc_rpc(body) {
+                    Ok((reply, trace)) => {
+                        let rep_summary = summarize_fpxe(&reply);
+                        if trace.is_empty() {
+                            log(&format!(
+                                "fairplay-xpc({}B {req_summary}) -> rep={}B {rep_summary}",
+                                body.len(),
+                                reply.len()
+                            ));
+                        } else {
+                            log(&format!(
+                                "fairplay-xpc({}B {req_summary}) -> rep={}B {rep_summary} [{trace}]",
+                                body.len(),
+                                reply.len()
+                            ));
+                        }
+                        self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply)
+                    }
+                    Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                    Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                    Err(SignError::Sign(e)) => {
+                        log(&format!("fairplay-xpc({}B {req_summary}) failed: {e:#}", body.len()));
                         self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                     }
                 }
@@ -704,9 +752,72 @@ fn console_mirror(line: &str) {
     }
 }
 
+/// Concisely summarizes an `"FPXE"` FairPlay XPC dictionary envelope for logging
+/// without exposing opaque payload bytes (e.g. `keys=2 status=0 data=352B`).
+fn summarize_fpxe(env: &[u8]) -> String {
+    if env.len() < 8 || &env[..4] != b"FPXE" {
+        return "keys=0".to_owned();
+    }
+    let count = u32::from_le_bytes(env[4..8].try_into().unwrap_or([0; 4]));
+    let mut parts = vec![format!("keys={count}")];
+    let mut pos = 8usize;
+    for _ in 0..count.min(16) {
+        if pos + 7 > env.len() {
+            break;
+        }
+        let tag = env[pos];
+        let klen = u16::from_le_bytes([env[pos + 1], env[pos + 2]]) as usize;
+        let vlen = u32::from_le_bytes(env[pos + 3..pos + 7].try_into().unwrap_or([0; 4])) as usize;
+        pos += 7;
+        if klen == 0 || pos + klen + vlen > env.len() {
+            break;
+        }
+        let key = std::str::from_utf8(&env[pos..pos + klen]).unwrap_or("?");
+        pos += klen;
+        let val = &env[pos..pos + vlen];
+        pos += vlen;
+        match tag {
+            1 => parts.push(format!("{key}={vlen}B")),
+            2 if vlen == 8 => {
+                let n = i64::from_le_bytes(val.try_into().unwrap_or([0; 8]));
+                parts.push(format!("{key}={n}"));
+            }
+            3 if vlen == 8 => {
+                let n = u64::from_le_bytes(val.try_into().unwrap_or([0; 8]));
+                parts.push(format!("{key}={n}"));
+            }
+            4 if vlen == 1 => parts.push(format!("{key}={}", val[0] != 0)),
+            5 => parts.push(format!("{key}=str({vlen}B)")),
+            _ => parts.push(format!("{key}=tag{tag}({vlen}B)")),
+        }
+    }
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarize_fpxe_reports_status_and_data_lengths() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"FPXE");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        // status = -42003 (i64)
+        buf.push(2);
+        buf.extend_from_slice(&6u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(b"status");
+        buf.extend_from_slice(&(-42003i64).to_le_bytes());
+        // data = 352 bytes
+        buf.push(1);
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&352u32.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&vec![0u8; 352]);
+        assert_eq!(summarize_fpxe(&buf), "keys=2 status=-42003 data=352B");
+        assert_eq!(summarize_fpxe(b"bad"), "keys=0");
+    }
 
     #[test]
     fn header_end_found() {

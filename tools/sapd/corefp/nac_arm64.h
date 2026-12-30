@@ -157,6 +157,21 @@ int oneios_fairplay_rt_mach_rpc_envelope(void *rt,
                                          char *err_buf,
                                          size_t err_cap);
 
+/* Dispatch a serialized "FPXE" XPC dictionary RPC envelope to the resident
+ * fairplayd `com.apple.fairplayd.xpc` listener/peer event handler and return
+ * an "FPXE" reply dictionary envelope. Allocates `*out_env` (`*out_env_len` bytes);
+ * free with `oneios_nac_arm64_free_buf`. */
+int oneios_fairplay_rt_xpc_rpc(void *rt,
+                               const uint8_t *env,
+                               size_t env_len,
+                               uint8_t **out_env,
+                               size_t *out_env_len,
+                               char *err_buf,
+                               size_t err_cap);
+
+/* Copy a concise summary of VFS/IOKit events from the most recent RPC into `out_buf`. */
+size_t oneios_fairplay_rt_last_trace(void *rt, char *out_buf, size_t out_cap);
+
 /* Forward an IOKit struct-method call (e.g. selector 26 with optional indirect buffer)
  * to the emulated FairPlayIOKit kext. Allocates `*out_buf` and optionally `*out_indirect`;
  * free non-NULL outputs with `oneios_nac_arm64_free_buf`. */
