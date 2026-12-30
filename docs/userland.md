@@ -1783,7 +1783,7 @@ earlier session Music received HTTP 403 responses. A subsequent session
 reported no network route (`NSURLErrorDomain -1009`). Neither observation
 identifies a specific track or license request.
 
-In the last captured session, at 03:00:13 UTC, `itunescloudd` reported an
+In the 03:00:13 UTC session, `itunescloudd` reported an
 expired token and declined a repeat silent sign-in after a recent attempt
 (`ICError -7402`). At 03:00:17 it could not determine cloud capabilities
 (`-7901`). At 03:01:20 and 03:02:25, subscription status failed with
@@ -1795,9 +1795,57 @@ returned zero entitlements after the error. That result cannot establish
 whether the account has a subscription.
 
 Run `oneios-tool ioslog appleid ioslog.txt xnuhost.log` on one capture at a
-time. The last capture has no Music process records. It establishes a failure
+time. The 03:00 capture has no Music process records. It establishes a failure
 during subscription lookup and leaves the cause of the rejected session open.
 It cannot confirm a missing request header or a FairPlay playback failure.
+
+At 07:13:41 UTC the same phone reported an enabled individual subscription after
+a library token change. Eight MusicKit responses returned HTTP 403 (40300).
+Device registration returned HTTP 500 twice. Each time the cloud library
+coordinator reported error 2022 and disabled sync with reason -3. These were
+separate requests. The first 403 preceded the first registration failure.
+The first change left URL session headers and media-token selection to iOS
+in Music and `itunescloudd`.
+
+The next 24C69 boot reached Music and Search. At 07:26:59 UTC AuthKit reported
+server throttling (`-7120`). At 07:27:01 device registration declined another
+silent authentication (`-7402`) and Cloud Library disabled sync. Six MusicKit
+requests still returned 40300. This change did not establish playback.
+
+In the 07:44 session, `phone pull-log --native --dyld-cache MAIN` recovered the
+MusicUI and iTunesCloud records for 24C69. Home's `ListenNowPageIntent` received
+HTTP 403 on the recommendations endpoint, while catalog suggestions got 200.
+At 07:52:02 UTC, enabling the library started device registration. The service
+returned HTTP 200 with a “Sign-In Required” dialog. After two retries, iOS
+declined another silent sign-in and disabled sync. At 07:52:18,
+`itunescloudd` reported `isAppleMusicSubscriber=1, cloudLibraryIsOn=0` even
+though Music logged “Successfully enabled Cloud Library”. Check the resulting
+library state before treating that message as success.
+
+The [Apple ID library](sapd.md) now runs its Store/Music role in `Music` and
+`itunescloudd` with native iOS User-Agent preserved for `buylite.itunes.apple.com` /
+`/buy/v1/confirmBuy`, `client-api.itunes.apple.com`, `buy.itunes.apple.com/commerce/...`,
+`genius-*.itunes.apple.com`, `librarydaap.itunes.apple.com`, and `xp.apple.com`,
+while aligning `-[ICDeviceInfo fairPlayDeviceType]` (`dt:1`), `+[ICADIUtilities]`
+Type-2 AMD headers, and store GUID.
+
+Verified on the S24 Ultra (`SM-S928B`, iOS 27.3 `24C69`, 2026-12-30):
+- **App Store:** Strava (`com.strava.stravaride`) Get -> Install reaches native
+  authorization without the "not compatible with your Mac" rejection.
+- **Apple Music browsing and Cloud Library:** Home, New, Radio, Search, Cloud
+  Library (`cloudEnabled=YES`, Saga DAAP sync complete, `MediaLibrary.sqlitedb`
+  populated to 4.43 MB), Playlists (`Favourite Songs`, `Internet Songs`,
+  `Purchased Music`), and Favourite Songs load cleanly with zero `40300`,
+  `ICFairPlayError`, or HTTP 403 errors.
+- **Apple Music protected playback (hardware FairPlay boundary):** Subscription
+  streaming (`subPlaybackDispatch`) and Radio `getTracks` fail with `ICError -7500`
+  (`MPCEnginePlayerError Code=20 "Lease prevention error"`,
+  `AVPersistableContentKeyRequest CoreMediaErrorDomain -19152`,
+  `SonicKit.FairPlay.Error Code=10`) because `fairplayd.H2` exits without Apple
+  hardware SEP and enters `oneios-fairplay-stub`. DRM-free Purchased Music
+  redownload (`downloaddispatch.itunes.apple.com/r/redownload`) asks to confirm
+  the Apple Account password (`MZCommerce.ASN.Redownload.BadPasswordToken_message`)
+  when the session only has a silent PET cookie without a cached `passwordToken`.
 
 ### Chrono startup on V54
 

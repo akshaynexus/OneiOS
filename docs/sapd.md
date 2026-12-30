@@ -642,8 +642,9 @@ the remaining hooks of the same activator from being installed, and the activato
     never fabricating fake tokens and purging any stale `redwood-media-token` in `AMSMediaTokenServiceStore`).
     `-[AMSMediaTokenService fetchMediaToken]` and `cachedMediaToken` fall back to the freshly captured genuine JWT
     (with a bounded <= 2 s off-thread wait only while an `apiToken` fetch is in flight) when native FairPlay/Mescal
-    media-token minting fails (`-42184` / `3027`), unblocking Apple Music (`Music`, `itunescloudd`, `amsaccountsd`,
-    `AppStore`) storefront and catalog requests. Proof lines in `ioslog.txt`:
+    media-token minting fails (`-42184` / `3027`) in Store and Music clients (`AppStore`, `amsaccountsd`, `Music`,
+    `itunescloudd`).
+    Proof lines in `ioslog.txt`:
     `OneiOSAppleID: captured genuine storefront media JWT (... chars, src=...)` and
     `OneiOSAppleID: AMSMediaTokenService fetchMediaToken -> fallback to captured genuine storefront JWT`.
   - Apple's front door can drop a sign-in without looking at the account: an empty 200 or 204, a redirect, 403, 404, 429
@@ -699,12 +700,12 @@ the remaining hooks of the same activator from being installed, and the activato
     `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not
     said". The `reversePushSamplingPercentageForTask:` hook is only installed where that method returns a number.
     Phone-booted on the same phone; proof line in iOS's log: `Reverse push disabled by caller`.
-  - In the same processes (`appstored`, `itunesstored`, `AppStore`, `amsaccountsd`, `itunescloudd`, `Music`,
+  - In the Store and Music processes (`appstored`, `itunesstored`, `AppStore`, `amsaccountsd`, `itunescloudd`, `Music`,
     `amsengagementd`, `storekitd`, and `accountsd`), `+[AMSDevice deviceGUID]`, `+[AMSDevice uniqueDeviceId]`, and
     `-[ICDeviceInfo deviceGUID]` answer the provider's store GUID, 12 hex digits as on a Mac, instead of this phone's
-    identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's body names it, and signed-in Store,
-    Music (`iTunesCloud`), and subscription requests after it carry the same GUID (aligning both `X-Guid` headers and
-    `?guid=` URL query parameters) and the matching `MacAppStore/3.0 ... AMS/1 (dt:1)` `User-Agent` across
+    identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`). Their sign-in and subsequent Store
+    requests carry the same GUID (aligning both `X-Guid` headers and
+    `?guid=` URL query parameters whenever UA or AMD alignment applies) and the matching `MacAppStore/3.0 ... AMS/1 (dt:1)` `User-Agent` across
     `AMSURLSession` and `NSURLSession` (`dataTaskWithRequest:*`, `uploadTaskWithRequest:*`, and
     `downloadTaskWithRequest:*`), reserving `Configurator/2.21` strictly for `volumeStoreDownloadProduct` and
     `buyProduct` purchases (or full rollback via `ONEIOS_STORE_AUTH_FAST=0` / `ONEIOS_STORE_AUTH_MODE=configurator`).
@@ -712,29 +713,45 @@ the remaining hooks of the same activator from being installed, and the activato
     explicit Store/Music endpoints (`buy`, `pd`, `entitlements`, `ts`, `musicstatus`, `radio`, `downloaddispatch`,
     `mzstorekit`, `sync`, `se2`, and `play.itunes.apple.com`, including `pNN-` partitions) even on cookie-only
     sessions (`X-Dsid` or `Cookie: mz_at0-`/`mz_at_ssl-` when `X-Token` is absent), plus any other non-excluded
-    `*.apple.com` request carrying store auth (`oneios_store_request_needs_session_ua_c`, leaving `bag.itunes.apple.com`,
-    `init.itunes.apple.com`, GSA, iCloud, AMP API `amp-api*.apple.com` endpoints, logged-out catalog requests, and
-    account wizards with iOS's native `User-Agent`). `iTunesCloud` FairPlay SAP signing (`ICSAPSession` /
+    `*.apple.com` request carrying store auth (`oneios_store_request_needs_session_ua_c`). The following always keep
+    iOS's native `User-Agent`: `bag.itunes.apple.com`, `init.itunes.apple.com`, GSA, iCloud, AMP API
+    `amp-api*.apple.com`, `buylite.itunes.apple.com` / `/buy/v1/confirmBuy` (so non-STDRDL iPhone-only purchases like
+    Strava do not fail with "This app is not compatible with your Mac"), `client-api.itunes.apple.com` (StorePlatform
+    Music lookups, which return HTTP 403 under `MacAppStore/3.0`), `buy.itunes.apple.com/commerce/...` (Apple Music
+    `subscriptionStatus` and `cloudLibrary/enable`, which return HTTP 500/400 under `MacAppStore/3.0` and HTTP 200
+    under native iOS UA carrying `dt:1` plus AMD headers and aligned GUID), `genius-*.itunes.apple.com` and
+    `librarydaap.itunes.apple.com` (Cloud Library Match/DAAP sync, where rewriting `genius-download` to
+    `MacAppStore/3.0` returned raw gzip without `Content-Encoding: gzip`, causing `medialibraryd`
+    `ML3SetCloudIDImportOperation` to roll back and stall Library sync at 25%), `xp.apple.com`, logged-out catalog
+    requests, and account wizards. `iTunesCloud` FairPlay SAP signing (`ICSAPSession` /
     `ICFPSAPContext`) is routed to loopback `sapd` alongside `SSVFairPlaySAPSession`
-    (`oneios_appleid_activate_ic_signing`), Type-2 `X-Apple-AMD` / `X-Apple-AMD-M` headers (without
-    `X-Apple-AMD-RINFO`, matching stock iOS `AMSAnisette` type 2) from
-    `oneios-anisetted` are attached when absent on `musicstatus`, `entitlements`, `downloaddispatch`, `radio`, `play`,
-    `sync`, `se2`, and `mzstorekit.itunes.apple.com` (`oneios_store_request_needs_amd_headers_c`), `iTunesCloud`
+    (`oneios_appleid_activate_ic_signing`), `+[ICADIUtilities generateMachineDataForAccountID:returningMachineIDData:otpData:error:]`
+    (with `ICMachineDataSession` / `ICStoreURLRequest` fallbacks in `OneiOSStoreMachine.mm`) and Type-2 `X-Apple-AMD` /
+    `X-Apple-AMD-M` headers (without `X-Apple-AMD-RINFO`, matching stock iOS `AMSAnisette` type 2) from
+    `oneios-anisetted` supply machine data when absent on `buy`, `musicstatus`, `entitlements`, `downloaddispatch`,
+    `radio`, `play`, `sync`, `se2`, and `mzstorekit.itunes.apple.com` (`oneios_store_request_needs_amd_headers_c`),
+    `-[ICDeviceInfo fairPlayDeviceType]` falls back to `1` (`dt:1`) when native `fairplayd.H2` returns `0`, `iTunesCloud`
     machine-data actions (`X-Apple-Action: SP|SM|RP` via `ICMachineDataActionHandler` and
     `ICMachineData{Provision,Sync,Erase}Operation` in `OneiOSStoreMachine.mm`) route through `oneios-anisetted`
     `/store?reprovision=1` instead of failing with `ICFairPlayError -43004`, and `AMSKeybag` + `SSAccount` kbsync/import
     fallbacks in `OneiOSFairPlayCompat.mm` cover all ObjC and Swift selectors
     (`keybagSyncDataWithAccountID:transactionType:error:`, `keybagSyncData:transactionType:outError:`,
     `keybagSyncDataWithAccountID:transactionType:errorForSwift:`, `importKeybagWithData:error:`,
-    `importKeybagData:outError:`, and `-[SSAccount getKeybagSyncDataWithType:completionHandler:]`; all host-tested,
-    not yet phone-booted). Without a
+    `importKeybagData:outError:`, and `-[SSAccount getKeybagSyncDataWithType:completionHandler:]`). Without a
     provisioned machine iOS's own answer stays. Proof lines:
     `OneiOSStoreGuid: the store GUID is the provisioned machine's`,
     `OneiOSAppleID: ICSAPSession signData ... -> sapd ...`,
+    `OneiOSAppleID: hooked -[ICDeviceInfo fairPlayDeviceType] (int)`,
+    `store machine (iTunesCloud): hooked +[ICADIUtilities generateMachineDataForAccountID:returningMachineIDData:otpData:error:]`,
     `OneiOSAppleID: aligned session host=... ua=... guid=... amd=... auth=... xtok=... dsid=... ck=...`,
     `OneiOSFairPlay: SSAccount kbsync fallback dsid=...`, and
     `store machine (iTunesCloud): action SP -> provider 200`.
-    Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): `store GUID 1` in the sign-in's proof line.
+    Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-30): Strava `confirmBuy` reached native App Store authorization
+    without "not compatible with your Mac"; Apple Music Home, New, Radio, Search, Cloud Library (`cloudEnabled=YES`),
+    Playlists (`Favourite Songs`, `Internet Songs`, `Purchased Music`), and 354+ Favourite Songs loaded with zero
+    `40300` / `ICFairPlayError` / HTTP 403 errors. FairPlay Streaming subscription playback (`subPlaybackDispatch`) and
+    Radio `getTracks` still fail with `ICError -7500` / `MPCEnginePlayerError Code=20` / `CoreMediaErrorDomain -19152`
+    because `fairplayd.H2` exits without Apple hardware SEP.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`) **and** checks that at least one `com.apple.fairplayd*` LaunchDaemon plist is effectively
     enabled and registered with `launchd` (`bootstrap_look_up` probe in `oneios_fp_daemon_plists_effectively_present()`
