@@ -1506,14 +1506,14 @@ static bool ensureCoreFpStoreAdiProvisioned() {
             r.HTTPMethod = method;
             r.timeoutInterval = 15.0;
             r.HTTPBody = reqBody;
-            [r setValue:@"akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0" forHTTPHeaderField:@"User-Agent"];
+            [r setValue:@"AppleMusic/6.0" forHTTPHeaderField:@"User-Agent"];
             [r setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
             [r setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
             [r setValue:@"0000000000000000000000000000000000000000000000000000000000000001"
                 forHTTPHeaderField:@"X-Apple-I-MD-LU"];
-            [r setValue:@"<MacBookPro18,3> <macOS;15.0;24A335> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+            [r setValue:@"<Pixel 8 Pro> <Android;14;UQ1A.240205.004> <com.apple.AuthKit/1 (com.apple.android.music/6.0)>"
                 forHTTPHeaderField:@"X-MMe-Client-Info"];
-            [r setValue:@"akd" forHTTPHeaderField:@"X-Apple-Client-App-Name"];
+            [r setValue:@"Music" forHTTPHeaderField:@"X-Apple-Client-App-Name"];
             [r setValue:nowUtc forHTTPHeaderField:@"X-Apple-I-Client-Time"];
             [r setValue:@"UTC" forHTTPHeaderField:@"X-Apple-I-TimeZone"];
             return r;
@@ -1564,7 +1564,8 @@ static bool ensureCoreFpStoreAdiProvisioned() {
         finReq.HTTPMethod = @"POST";
         finReq.timeoutInterval = 15.0;
         finReq.HTTPBody = [endXmlStr dataUsingEncoding:NSUTF8StringEncoding];
-        [finReq setValue:@"Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6" forHTTPHeaderField:@"User-Agent"];
+        [finReq setValue:@"Music/6.0 Android/14 model/Pixel 8 Pro build/UQ1A.240205.004 (dt:66)"
+            forHTTPHeaderField:@"User-Agent"];
         [finReq setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
         [finReq setValue:@"en-US" forHTTPHeaderField:@"Accept-Language"];
         NSData *finResp = syncUrlRequest(finReq, &code);
@@ -1822,34 +1823,6 @@ void swz_FP_stopLease(id self, SEL _cmd, id completion) {
     });
 }
 
-using IMP_ICAdiGenMd = BOOL (*)(id, SEL, unsigned long long, NSData *__autoreleasing *, NSData *__autoreleasing *,
-                                NSError *__autoreleasing *);
-IMP_ICAdiGenMd g_orig_ICAdi_genMd = nullptr;
-
-BOOL swz_ICAdi_genMd(id self, SEL _cmd, unsigned long long accountID, NSData *__autoreleasing *midOut,
-                     NSData *__autoreleasing *otpOut, NSError *__autoreleasing *errOut) {
-    if (coreFpFairPlayAvailable() && ensureCoreFpStoreAdiProvisioned()) {
-        const uint64_t kStoreDsid = UINT64_MAX;
-        uint32_t ost = 0;
-        std::vector<uint8_t> obody;
-        if (coreFpRpcCall(19 /* ADI_OTP_REQUEST */, 0, &kStoreDsid, 8, &ost, nullptr, &obody) &&
-            ost == 0 && obody.size() > 8) {
-            uint32_t mlen = 0;
-            memcpy(&mlen, obody.data(), 4);
-            if (mlen > 0 && 4 + mlen < obody.size()) {
-                uint32_t olen = static_cast<uint32_t>(obody.size() - 4 - mlen);
-                NSData *midData = [NSData dataWithBytes:obody.data() + 4 length:mlen];
-                NSData *otpData = [NSData dataWithBytes:obody.data() + 4 + mlen length:olen];
-                if (midOut) *midOut = midData;
-                if (otpOut) *otpOut = otpData;
-                if (errOut) *errOut = nil;
-                return YES;
-            }
-        }
-    }
-    return g_orig_ICAdi_genMd(self, _cmd, accountID, midOut, otpOut, errOut);
-}
-
 static void appendBridgeDiagLine(NSString *line) {
     if (!line || line.length == 0) return;
     NSString *logFile = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-music-bridge.log"];
@@ -1863,16 +1836,154 @@ static void appendBridgeDiagLine(NSString *line) {
     close(fd);
 }
 
+static os_unfair_lock g_catalogLock = OS_UNFAIR_LOCK_INIT;
+static NSString *g_catalogJwt = nil;
+static NSString *g_catalogStorefront = @"us";
+
+static NSString *storefrontFromHeader(NSString *sfHdr) {
+    if (!sfHdr || sfHdr.length < 6) return nil;
+    NSString *prefix = [sfHdr substringToIndex:6];
+    static NSDictionary<NSString *, NSString *> *map = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"143441": @"us", @"143444": @"gb", @"143455": @"ca", @"143460": @"au",
+            @"143467": @"in", @"143443": @"de", @"143442": @"fr", @"143462": @"jp",
+            @"143465": @"cn", @"143466": @"kr", @"143503": @"br", @"143468": @"mx",
+            @"143454": @"es", @"143450": @"it", @"143452": @"nl", @"143456": @"se",
+            @"143459": @"ch", @"143464": @"sg", @"143463": @"hk", @"143470": @"tw",
+        };
+    });
+    return map[prefix];
+}
+
+static NSString *ensureCatalogDeveloperJwt() {
+    {
+        UnfairLockGuard guard(g_catalogLock);
+        if (g_catalogJwt.length > 40) return g_catalogJwt;
+    }
+    @autoreleasepool {
+        NSMutableURLRequest *r1 = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://music.apple.com"]];
+        r1.timeoutInterval = 10.0;
+        [r1 setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            forHTTPHeaderField:@"User-Agent"];
+        NSInteger code = 0;
+        NSData *htmlData = syncUrlRequest(r1, &code);
+        if (code != 200 || htmlData.length == 0) return nil;
+        NSString *html = [[NSString alloc] initWithData:htmlData encoding:NSUTF8StringEncoding];
+        if (!html) return nil;
+        NSRegularExpression *reJs = [NSRegularExpression regularExpressionWithPattern:@"/assets/index~[^\"'\\s]+\\.js"
+                                                                              options:0 error:nil];
+        NSTextCheckingResult *mJs = [reJs firstMatchInString:html options:0 range:NSMakeRange(0, html.length)];
+        if (!mJs || mJs.range.location == NSNotFound) return nil;
+        NSString *jsPath = [html substringWithRange:mJs.range];
+        NSString *jsUrl = [@"https://music.apple.com" stringByAppendingString:jsPath];
+        NSMutableURLRequest *r2 = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:jsUrl]];
+        r2.timeoutInterval = 12.0;
+        [r2 setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            forHTTPHeaderField:@"User-Agent"];
+        NSData *jsData = syncUrlRequest(r2, &code);
+        if (code != 200 || jsData.length == 0) return nil;
+        NSString *js = [[NSString alloc] initWithData:jsData encoding:NSUTF8StringEncoding];
+        if (!js) return nil;
+        NSRegularExpression *reJwt = [NSRegularExpression regularExpressionWithPattern:@"eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"
+                                                                               options:0 error:nil];
+        NSTextCheckingResult *mJwt = [reJwt firstMatchInString:js options:0 range:NSMakeRange(0, js.length)];
+        if (!mJwt || mJwt.range.location == NSNotFound) return nil;
+        NSString *jwt = [js substringWithRange:mJwt.range];
+        if (jwt.length > 40) {
+            UnfairLockGuard guard(g_catalogLock);
+            g_catalogJwt = jwt;
+            appendBridgeDiagLine([NSString stringWithFormat:@"catalog dev JWT ready (%lu chars)",
+                                  static_cast<unsigned long>(jwt.length)]);
+            return jwt;
+        }
+    }
+    return nil;
+}
+
+static NSString *resolveCatalogEnhancedHlsUrl(int64_t adamId, NSString *storefrontHint) {
+    if (adamId <= 0) return nil;
+    NSString *jwt = ensureCatalogDeveloperJwt();
+    if (jwt.length == 0) {
+        appendBridgeDiagLine([NSString stringWithFormat:@"resolveCatalogEnhancedHls(%lld): no dev JWT",
+                              static_cast<long long>(adamId)]);
+        return nil;
+    }
+    NSString *sf = storefrontHint;
+    if (sf.length == 0) {
+        UnfairLockGuard guard(g_catalogLock);
+        sf = g_catalogStorefront ?: @"us";
+    }
+    @autoreleasepool {
+        NSString *urlStr = [NSString stringWithFormat:
+            @"https://amp-api.music.apple.com/v1/catalog/%@/songs/%lld?extend=extendedAssetUrls",
+            sf, static_cast<long long>(adamId)];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+        req.timeoutInterval = 10.0;
+        [req setValue:[@"Bearer " stringByAppendingString:jwt] forHTTPHeaderField:@"Authorization"];
+        [req setValue:@"https://music.apple.com" forHTTPHeaderField:@"Origin"];
+        [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+        NSInteger code = 0;
+        NSData *respData = syncUrlRequest(req, &code);
+        if (code != 200 || respData.length == 0) {
+            appendBridgeDiagLine([NSString stringWithFormat:@"resolveCatalogEnhancedHls(%lld, sf=%@): http=%ld",
+                                  static_cast<long long>(adamId), sf, static_cast<long>(code)]);
+            return nil;
+        }
+        id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+        if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+        NSArray *dataArr = static_cast<NSDictionary *>(parsed)[@"data"];
+        if (![dataArr isKindOfClass:[NSArray class]] || dataArr.count == 0) return nil;
+        NSDictionary *song = [dataArr[0] isKindOfClass:[NSDictionary class]] ? dataArr[0] : nil;
+        NSDictionary *attrs = [song[@"attributes"] isKindOfClass:[NSDictionary class]] ? song[@"attributes"] : nil;
+        NSDictionary *ext = [attrs[@"extendedAssetUrls"] isKindOfClass:[NSDictionary class]] ? attrs[@"extendedAssetUrls"] : nil;
+        NSString *hls = ext[@"enhancedHls"] ?: ext[@"plus"];
+        if ([hls isKindOfClass:[NSString class]] && hls.length > 0) {
+            appendBridgeDiagLine([NSString stringWithFormat:@"resolveCatalogEnhancedHls(%lld, sf=%@) -> %@",
+                                  static_cast<long long>(adamId), sf, hls]);
+            return hls;
+        }
+        appendBridgeDiagLine([NSString stringWithFormat:@"resolveCatalogEnhancedHls(%lld, sf=%@): no enhancedHls",
+                              static_cast<long long>(adamId), sf]);
+    }
+    return nil;
+}
+
 using IMP_ICURLRespInit = id (*)(id, SEL, id, id, id, id);
 IMP_ICURLRespInit g_orig_ICURLResp_init = nullptr;
 
 id swz_ICURLResp_init(id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id perf) {
-    id obj = g_orig_ICURLResp_init(self, _cmd, urlResp, urlReq, bodyData, perf);
+    NSData *overrideBody = nil;
     if ([urlReq isKindOfClass:[NSURLRequest class]]) {
-        NSURL *u = static_cast<NSURLRequest *>(urlReq).URL;
+        NSURLRequest *rq = static_cast<NSURLRequest *>(urlReq);
+        NSURL *u = rq.URL;
         NSString *host = u.host.lowercaseString ?: @"";
         NSString *path = u.path ?: @"";
+
+        // Capture active Music.app storefront and media JWT from amp-api calls.
+        if ([host containsString:@"amp-api.music.apple.com"]) {
+            NSString *auth = [rq valueForHTTPHeaderField:@"Authorization"];
+            if ([auth hasPrefix:@"Bearer "] && auth.length > 50) {
+                NSString *tok = [auth substringFromIndex:7];
+                UnfairLockGuard guard(g_catalogLock);
+                g_catalogJwt = tok;
+            }
+            if ([path hasPrefix:@"/v1/catalog/"]) {
+                NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
+                if (parts.count >= 4 && parts[3].length == 2) {
+                    UnfairLockGuard guard(g_catalogLock);
+                    g_catalogStorefront = parts[3].lowercaseString;
+                }
+            }
+        }
+
         if ([host containsString:@"play.itunes.apple.com"] || [host containsString:@"radio.itunes.apple.com"]) {
+            NSString *sfFromHdr = storefrontFromHeader([rq valueForHTTPHeaderField:@"X-Apple-Store-Front"]);
+            if (sfFromHdr.length == 2) {
+                UnfairLockGuard guard(g_catalogLock);
+                g_catalogStorefront = sfFromHdr;
+            }
             NSInteger code = [urlResp isKindOfClass:[NSHTTPURLResponse class]]
                                  ? static_cast<NSHTTPURLResponse *>(urlResp).statusCode
                                  : 0;
@@ -1890,10 +2001,10 @@ id swz_ICURLResp_init(id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id 
                 id msg = d[@"customerMessage"] ?: d[@"dialog"] ?: d[@"message"];
                 BOOL hasAssets = (d[@"songList"] != nil || d[@"tracks"] != nil || d[@"stations"] != nil);
                 if (code != 200 || ft != nil || !hasAssets) {
-                    NSURLRequest *rq = static_cast<NSURLRequest *>(urlReq);
                     BOOL hasSig = [rq valueForHTTPHeaderField:@"X-Apple-ActionSignature"].length > 0;
                     BOOL hasAmd = [rq valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
                     NSString *reqKeys = @"-";
+                    int64_t reqAdamId = 0;
                     if (rq.HTTPBody.length > 0) {
                         id rp = [NSPropertyListSerialization propertyListWithData:rq.HTTPBody options:0 format:nil error:nil];
                         if (!rp) rp = [NSJSONSerialization JSONObjectWithData:rq.HTTPBody options:0 error:nil];
@@ -1901,12 +2012,53 @@ id swz_ICURLResp_init(id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id 
                             NSDictionary *rd = static_cast<NSDictionary *>(rp);
                             NSString *rg = [rd[@"guid"] description] ?: @"-";
                             reqKeys = [NSString stringWithFormat:@"guid=%@ keys=%@", rg, [[rd allKeys] componentsJoinedByString:@","]];
+                            id adamObj = rd[@"salableAdamId"] ?: rd[@"adamId"] ?: rd[@"songId"];
+                            if ([adamObj respondsToSelector:@selector(longLongValue)]) {
+                                reqAdamId = [adamObj longLongValue];
+                            }
                         }
                     }
                     appendBridgeDiagLine([NSString stringWithFormat:@"ICURLResponse %@%@ http=%ld len=%lu ft=%@ msg=%@ keys=%@ | req(sig=%d amd=%d %@)",
                                           host, path, static_cast<long>(code), static_cast<unsigned long>(bd.length),
                                           ft ?: @"-", msg ?: @"-", [[d allKeys] componentsJoinedByString:@","],
                                           hasSig ? 1 : 0, hasAmd ? 1 : 0, reqKeys]);
+
+                    // When subPlaybackDispatch omits songList (e.g. failureType=5115) for a catalog
+                    // salableAdamId, resolve the official enhancedHls manifest from amp-api.music.apple.com
+                    // so MPCModelGenericAVItem builds an AVURLAsset routed into our native FairPlay
+                    // Streaming controller (libCoreLSKD.so + ICSecureKeyDeliveryRequest).
+                    if ([path containsString:@"subPlaybackDispatch"] && reqAdamId > 0 && coreFpFairPlayAvailable()) {
+                        NSString *enhancedHls = resolveCatalogEnhancedHlsUrl(reqAdamId, sfFromHdr);
+                        if (enhancedHls.length > 0) {
+                            NSDictionary *synth = @{
+                                @"songList": @[
+                                    @{
+                                        @"songId": @(reqAdamId),
+                                        @"hls-playlist-url": enhancedHls,
+                                        @"hls-key-cert-url": @"https://s.mzstatic.com/skdtool_2021_certbundle.bin",
+                                        @"hls-key-server-url": @"https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps",
+                                        @"hls-key-server-protocol": @"itunes",
+                                        @"assets": @[
+                                            @{
+                                                @"flavor": @"28:ctrp256",
+                                                @"URL": enhancedHls,
+                                            }
+                                        ],
+                                    }
+                                ],
+                            };
+                            NSData *plData = [NSPropertyListSerialization dataWithPropertyList:synth
+                                                                                        format:NSPropertyListXMLFormat_v1_0
+                                                                                       options:0
+                                                                                         error:nil];
+                            if (plData.length > 0) {
+                                overrideBody = plData;
+                                appendBridgeDiagLine([NSString stringWithFormat:@"subPlaybackDispatch synthesized songList for adamId=%lld (%lu B)",
+                                                      static_cast<long long>(reqAdamId),
+                                                      static_cast<unsigned long>(plData.length)]);
+                            }
+                        }
+                    }
                 }
             } else if (code != 200 || bd.length == 0) {
                 appendBridgeDiagLine([NSString stringWithFormat:@"ICURLResponse %@%@ http=%ld len=%lu (non-dict)",
@@ -1914,7 +2066,35 @@ id swz_ICURLResp_init(id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id 
             }
         }
     }
-    return obj;
+    return g_orig_ICURLResp_init(self, _cmd, urlResp, urlReq, overrideBody ?: bodyData, perf);
+}
+
+using IMP_ICRadioPerform = void (*)(id, SEL, id);
+IMP_ICRadioPerform g_orig_ICRadio_perform = nullptr;
+
+void swz_ICRadio_perform(id self, SEL _cmd, id responseHandler) {
+    NSString *stId = invokeObjSelector(self, sel_registerName("stationStringID"));
+    if (![stId isKindOfClass:[NSString class]]) stId = @"-";
+    void (^origCb)(id, NSError *) = responseHandler ? [responseHandler copy] : nil;
+    void (^wrapped)(id, NSError *) = ^(id resp, NSError *err) {
+        if (err || !resp) {
+            NSError *u1 = err.userInfo[NSUnderlyingErrorKey];
+            NSError *u2 = [u1 isKindOfClass:[NSError class]] ? u1.userInfo[NSUnderlyingErrorKey] : nil;
+            appendBridgeDiagLine([NSString stringWithFormat:@"ICRadioGetTracksRequest(%@) FAILED err=%@/%ld(%@) u1=%@/%ld u2=%@/%ld",
+                                  stId, err.domain ?: @"-", static_cast<long>(err.code),
+                                  err.localizedDescription ?: @"-",
+                                  [u1 isKindOfClass:[NSError class]] ? u1.domain : @"-",
+                                  [u1 isKindOfClass:[NSError class]] ? static_cast<long>(u1.code) : 0L,
+                                  [u2 isKindOfClass:[NSError class]] ? u2.domain : @"-",
+                                  [u2 isKindOfClass:[NSError class]] ? static_cast<long>(u2.code) : 0L]);
+        } else {
+            NSArray *tr = invokeObjSelector(resp, sel_registerName("tracks"));
+            appendBridgeDiagLine([NSString stringWithFormat:@"ICRadioGetTracksRequest(%@) OK tracks=%lu",
+                                  stId, [tr isKindOfClass:[NSArray class]] ? static_cast<unsigned long>(tr.count) : 0UL]);
+        }
+        if (origCb) origCb(resp, err);
+    };
+    g_orig_ICRadio_perform(self, _cmd, wrapped);
 }
 
 // --- AVFoundation hooks -----------------------------------------------------
@@ -2457,9 +2637,9 @@ void installHooks() {
                                swz_ICURLResp_init, &g_orig_ICURLResp_init)) {
             ++hookedCount;
         }
-        if (hookClassMethod(objc_getClass("ICADIUtilities"),
-                            sel_registerName("generateMachineDataForAccountID:returningMachineIDData:otpData:error:"),
-                            swz_ICAdi_genMd, &g_orig_ICAdi_genMd)) {
+        if (hookInstanceMethod(objc_getClass("ICRadioGetTracksRequest"),
+                               sel_registerName("performWithResponseHandler:"),
+                               swz_ICRadio_perform, &g_orig_ICRadio_perform)) {
             ++hookedCount;
         }
 
