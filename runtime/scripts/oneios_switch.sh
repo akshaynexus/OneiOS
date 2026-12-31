@@ -74,6 +74,18 @@ if [ -n "$T" ]; then
 fi
 SH=/system/bin/sh
 [ -z "$T" ] || SH="${ONEIOS_TEST_SH:-/bin/sh}"
+# Temproot helpers (e.g. dfroot-s21) can grant uid 0 in u:r:shell:s0, where init's
+# userspace property_service denies ctl.stop even when the kernel is permissive.
+# Re-exec into u:r:ksu:s0 when available so takeover stops and DRM master work.
+if [ -z "$T" ] && [ -z "${ONEIOS_REEXEC_KSU:-}" ] && [ "$(id -u)" = 0 ] && command -v runcon >/dev/null 2>&1; then
+    case "$(id -Z 2>/dev/null || true)" in
+        u:r:shell:s0*)
+            if runcon u:r:ksu:s0 true 2>/dev/null; then
+                ONEIOS_REEXEC_KSU=1 exec runcon u:r:ksu:s0 "$SH" "$0" "$@"
+            fi
+            ;;
+    esac
+fi
 P="$T/proc"
 STAGE="$T/data/local/tmp/oneios"
 ANDROID_STAGE="$T/data/local/tmp/oneos"
