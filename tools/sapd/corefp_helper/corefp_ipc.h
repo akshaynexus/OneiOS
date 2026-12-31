@@ -103,6 +103,9 @@ void corefp_ipc_server_set_socket_mode(corefp_ipc_server_t *srv, uint32_t mode);
 // Override deterministic device identity seed (primarily for reproducible host tests).
 void corefp_ipc_server_set_device_id(corefp_ipc_server_t *srv, const char *device_id);
 
+// Override the 6-byte FairPlayHWInfo GUID (e.g. matching oneios-anisetted's store_guid).
+void corefp_ipc_server_set_hw_guid(corefp_ipc_server_t *srv, const uint8_t guid6[6]);
+
 // Attempt to load an AArch64 ELF library into the server.
 // Returns COREFP_STATUS_OK, COREFP_STATUS_NOT_CONFIGURED (if absent), or COREFP_STATUS_LOAD_FAILED.
 uint32_t corefp_ipc_server_load_lib(corefp_ipc_server_t *srv,

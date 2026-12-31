@@ -154,6 +154,8 @@ struct corefp_ipc_server {
     const char *device_id_source;
     char android_id[17];
     corefp_hw_info_t default_hw_info;
+    bool hw_guid_overridden;
+    uint8_t hw_guid_override[6];
 
     corefp_session_t sessions[COREFP_MAX_SESSIONS];
     uint32_t next_session_id;
@@ -541,8 +543,12 @@ static void derive_device_identity(corefp_ipc_server_t *srv) {
     CC_SHA256_Final(hw_hash, &hw_ctx);
     memset(&srv->default_hw_info, 0, sizeof(srv->default_hw_info));
     srv->default_hw_info.id_length = 6u;
-    srv->default_hw_info.id[0] = (uint8_t)((hw_hash[0] & 0xfeu) | 0x02u);
-    memcpy(&srv->default_hw_info.id[1], &hw_hash[1], 5u);
+    if (srv->hw_guid_overridden) {
+        memcpy(srv->default_hw_info.id, srv->hw_guid_override, 6u);
+    } else {
+        srv->default_hw_info.id[0] = (uint8_t)((hw_hash[0] & 0xfeu) | 0x02u);
+        memcpy(&srv->default_hw_info.id[1], &hw_hash[1], 5u);
+    }
 }
 
 static void derive_default_hw_info(const corefp_ipc_server_t *srv, corefp_hw_info_t *out) {
@@ -554,6 +560,18 @@ static void derive_default_hw_info(const corefp_ipc_server_t *srv, corefp_hw_inf
     out->id_length = 6u;
     static const uint8_t kDefaultId[6] = {0x02, 0x55, 0x4e, 0x58, 0x73, 0x68};
     memcpy(out->id, kDefaultId, 6u);
+}
+
+void corefp_ipc_server_set_hw_guid(corefp_ipc_server_t *srv, const uint8_t guid6[6]) {
+    if (!srv || !guid6) return;
+    memcpy(srv->hw_guid_override, guid6, 6u);
+    srv->hw_guid_overridden = true;
+    memset(&srv->default_hw_info, 0, sizeof(srv->default_hw_info));
+    srv->default_hw_info.id_length = 6u;
+    memcpy(srv->default_hw_info.id, guid6, 6u);
+    // Reset any cached FP subscription context so FairPlayInitContext rebinds the aligned GUID.
+    srv->fp_sub_ctx = 0u;
+    srv->fp_sub_ctx_ready = false;
 }
 
 void corefp_ipc_server_set_socket_mode(corefp_ipc_server_t *srv, uint32_t mode) {

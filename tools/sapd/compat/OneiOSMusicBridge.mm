@@ -1822,6 +1822,34 @@ void swz_FP_stopLease(id self, SEL _cmd, id completion) {
     });
 }
 
+using IMP_ICAdiGenMd = BOOL (*)(id, SEL, unsigned long long, NSData *__autoreleasing *, NSData *__autoreleasing *,
+                                NSError *__autoreleasing *);
+IMP_ICAdiGenMd g_orig_ICAdi_genMd = nullptr;
+
+BOOL swz_ICAdi_genMd(id self, SEL _cmd, unsigned long long accountID, NSData *__autoreleasing *midOut,
+                     NSData *__autoreleasing *otpOut, NSError *__autoreleasing *errOut) {
+    if (coreFpFairPlayAvailable() && ensureCoreFpStoreAdiProvisioned()) {
+        const uint64_t kStoreDsid = UINT64_MAX;
+        uint32_t ost = 0;
+        std::vector<uint8_t> obody;
+        if (coreFpRpcCall(19 /* ADI_OTP_REQUEST */, 0, &kStoreDsid, 8, &ost, nullptr, &obody) &&
+            ost == 0 && obody.size() > 8) {
+            uint32_t mlen = 0;
+            memcpy(&mlen, obody.data(), 4);
+            if (mlen > 0 && 4 + mlen < obody.size()) {
+                uint32_t olen = static_cast<uint32_t>(obody.size() - 4 - mlen);
+                NSData *midData = [NSData dataWithBytes:obody.data() + 4 length:mlen];
+                NSData *otpData = [NSData dataWithBytes:obody.data() + 4 + mlen length:olen];
+                if (midOut) *midOut = midData;
+                if (otpOut) *otpOut = otpData;
+                if (errOut) *errOut = nil;
+                return YES;
+            }
+        }
+    }
+    return g_orig_ICAdi_genMd(self, _cmd, accountID, midOut, otpOut, errOut);
+}
+
 static void appendBridgeDiagLine(NSString *line) {
     if (!line || line.length == 0) return;
     NSString *logFile = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-music-bridge.log"];
@@ -1862,9 +1890,23 @@ id swz_ICURLResp_init(id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id 
                 id msg = d[@"customerMessage"] ?: d[@"dialog"] ?: d[@"message"];
                 BOOL hasAssets = (d[@"songList"] != nil || d[@"tracks"] != nil || d[@"stations"] != nil);
                 if (code != 200 || ft != nil || !hasAssets) {
-                    appendBridgeDiagLine([NSString stringWithFormat:@"ICURLResponse %@%@ http=%ld len=%lu ft=%@ msg=%@ keys=%@",
+                    NSURLRequest *rq = static_cast<NSURLRequest *>(urlReq);
+                    BOOL hasSig = [rq valueForHTTPHeaderField:@"X-Apple-ActionSignature"].length > 0;
+                    BOOL hasAmd = [rq valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
+                    NSString *reqKeys = @"-";
+                    if (rq.HTTPBody.length > 0) {
+                        id rp = [NSPropertyListSerialization propertyListWithData:rq.HTTPBody options:0 format:nil error:nil];
+                        if (!rp) rp = [NSJSONSerialization JSONObjectWithData:rq.HTTPBody options:0 error:nil];
+                        if ([rp isKindOfClass:[NSDictionary class]]) {
+                            NSDictionary *rd = static_cast<NSDictionary *>(rp);
+                            NSString *rg = [rd[@"guid"] description] ?: @"-";
+                            reqKeys = [NSString stringWithFormat:@"guid=%@ keys=%@", rg, [[rd allKeys] componentsJoinedByString:@","]];
+                        }
+                    }
+                    appendBridgeDiagLine([NSString stringWithFormat:@"ICURLResponse %@%@ http=%ld len=%lu ft=%@ msg=%@ keys=%@ | req(sig=%d amd=%d %@)",
                                           host, path, static_cast<long>(code), static_cast<unsigned long>(bd.length),
-                                          ft ?: @"-", msg ?: @"-", [[d allKeys] componentsJoinedByString:@","]]);
+                                          ft ?: @"-", msg ?: @"-", [[d allKeys] componentsJoinedByString:@","],
+                                          hasSig ? 1 : 0, hasAmd ? 1 : 0, reqKeys]);
                 }
             } else if (code != 200 || bd.length == 0) {
                 appendBridgeDiagLine([NSString stringWithFormat:@"ICURLResponse %@%@ http=%ld len=%lu (non-dict)",
@@ -2413,6 +2455,11 @@ void installHooks() {
         if (hookInstanceMethod(objc_getClass("ICURLResponse"),
                                sel_registerName("initWithURLResponse:urlRequest:bodyData:performanceMetrics:"),
                                swz_ICURLResp_init, &g_orig_ICURLResp_init)) {
+            ++hookedCount;
+        }
+        if (hookClassMethod(objc_getClass("ICADIUtilities"),
+                            sel_registerName("generateMachineDataForAccountID:returningMachineIDData:otpData:error:"),
+                            swz_ICAdi_genMd, &g_orig_ICAdi_genMd)) {
             ++hookedCount;
         }
 

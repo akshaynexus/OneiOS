@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn corefp_ipc_server_create(adi_root: *const c_char) -> *mut c_void;
     fn corefp_ipc_server_destroy(srv: *mut c_void);
     fn corefp_ipc_server_set_device_id(srv: *mut c_void, device_id: *const c_char);
+    fn corefp_ipc_server_set_hw_guid(srv: *mut c_void, guid6: *const u8);
     fn corefp_ipc_server_load_lib(
         srv: *mut c_void,
         lib_path: *const c_char,
@@ -178,6 +179,10 @@ impl CoreFpHelper {
                     // SAFETY: `raw` is live and `c_id` is NUL-terminated.
                     unsafe { corefp_ipc_server_set_device_id(raw, c_id.as_ptr()) };
                 }
+            }
+            if let Some(mac) = crate::nac::load_store_guid_mac(None) {
+                // SAFETY: `raw` is live and `mac` is a valid 6-byte GUID matching oneios-anisetted's store_guid.
+                unsafe { corefp_ipc_server_set_hw_guid(raw, mac.as_ptr()) };
             }
             let mut helper = Self { raw, loaded: false, lib_path: None };
             for cand in candidate_lib_paths(home_override) {
