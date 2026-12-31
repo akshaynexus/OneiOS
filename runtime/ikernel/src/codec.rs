@@ -94,6 +94,7 @@ const HOST_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 // delayed MediaCodec output (helper wakeups back off to 64 ms), then drain
 // encoders that buffer the last picture. The original finish deadline still applies.
 const ENCODE_OUTPUT_GRACE: Duration = Duration::from_millis(128);
+const QUEUE_ROOM_POLL: Duration = Duration::from_millis(1);
 const MIN_PARALLEL_ROWS: usize = 32;
 
 // ---- `OCDC` v1 Wire Constants (must match `runtime/xnuhost/src/ikernel_host/codec_link.rs`) ----------------
@@ -2444,6 +2445,24 @@ struct GuestQueue {
 }
 
 impl GuestQueue {
+    /// Whether the guest has read enough for another piece of a large message. The other half stays free for the
+    /// short replies the user client sends meanwhile: nothing sends those again.
+    fn has_bulk_room(&self) -> bool {
+        if self.queue_addr == 0 {
+            return true; // `enqueue` refuses it
+        }
+        // SAFETY: the same mapping as in `enqueue`.
+        let (head, tail) = unsafe {
+            let words = self.queue_addr as *mut u32;
+            (
+                (*(words.add(1) as *const AtomicU32)).load(Ordering::Acquire),
+                (*(words.add(2) as *const AtomicU32)).load(Ordering::Acquire),
+            )
+        };
+        let used = if tail >= head { tail - head } else { QUEUE_CAPACITY - head + tail };
+        used <= QUEUE_CAPACITY / 2
+    }
+
     fn enqueue(&self, data: &[u8]) -> bool {
         if self.queue_addr == 0 || self.notify_port == 0 || data.is_empty() || data.len() > MAX_GUEST_MESSAGE {
             return false;
@@ -2954,6 +2973,32 @@ fn enqueue_guest(queue: &Arc<Mutex<GuestQueue>>, bytes: &[u8]) -> bool {
     queue.lock().unwrap_or_else(PoisonError::into_inner).enqueue(bytes)
 }
 
+/// Queues one piece of an encoded picture once the guest has read enough of what came before it. A 1080p keyframe can
+/// be larger than the whole queue. Dropping one of its pieces lost the picture without an answer, and the camera's
+/// buffer with it: a few such keyframes stopped the preview and the recording.
+fn enqueue_bulk(
+    shared: &Arc<(Mutex<SessionShared>, Condvar)>,
+    queue: &Arc<Mutex<GuestQueue>>,
+    bytes: &[u8],
+    deadline: Instant,
+) -> bool {
+    let (lock, cv) = &**shared;
+    loop {
+        {
+            let q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.has_bulk_room() {
+                return q.enqueue(bytes);
+            }
+        }
+        let g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.stopping || Instant::now() >= deadline {
+            return false;
+        }
+        // The guest moves the queue's head without telling us. A close still wakes this at once.
+        drop(cv.wait_timeout(g, QUEUE_ROOM_POLL).unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
 fn wait_guest_reply(
     shared: &Arc<(Mutex<SessionShared>, Condvar)>,
     queue: &Arc<Mutex<GuestQueue>>,
@@ -3276,6 +3321,7 @@ fn emit_encoded_frame(arg: &EncodeWorkerArg, frame: &EncodeFrameItem, sample: Re
     let id_key = if arg.tiles { cc(b",til") } else { cc(b",frm") };
     let mut sent = 0usize;
     let mut first = true;
+    let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
     loop {
         let room = if first { MAX_GUEST_MESSAGE - 48 - 24 - 20 - 20 - 32 - 16 } else { MAX_GUEST_MESSAGE - 48 - 16 };
         let chunk = (sbuf.len() - sent).min(room);
@@ -3306,7 +3352,7 @@ fn emit_encoded_frame(arg: &EncodeWorkerArg, frame: &EncodeFrameItem, sample: Re
             }
             return false;
         }
-        if !enqueue_guest(&arg.queue, &msg) {
+        if !enqueue_bulk(&arg.shared, &arg.queue, &msg, deadline) {
             return false;
         }
     }
@@ -5734,6 +5780,51 @@ mod tests {
             arrays = rest;
             nal
         })
+    }
+
+    #[test]
+    fn a_picture_larger_than_the_queue_waits_for_the_guest() {
+        const PIECE: usize = MAX_GUEST_MESSAGE;
+        const PIECES: usize = 2 * QUEUE_CAPACITY as usize / PIECE;
+        let mut memory = vec![0u64; QUEUE_MAP_BYTES as usize / 8];
+        let queue_addr = memory.as_mut_ptr() as u64;
+        let queue = Arc::new(Mutex::new(GuestQueue { queue_addr, notify_port: 1 }));
+        let shared = Session::new(cc(b"avc1"), true).shared;
+        let piece = |i: usize| vec![i as u8; PIECE];
+
+        let sender = {
+            let (shared, queue) = (Arc::clone(&shared), Arc::clone(&queue));
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                (0..PIECES).all(|i| enqueue_bulk(&shared, &queue, &piece(i), deadline))
+            })
+        };
+        // The guest is slow to read. The picture waits and leaves room for the user client's own replies.
+        while queue.lock().unwrap().has_bulk_room() {
+            std::thread::yield_now();
+        }
+        assert!(!sender.is_finished());
+        assert!(enqueue_guest(&queue, b"reply"));
+        let (mut next, mut replies) = (0, 0);
+        while next < PIECES {
+            let message = dequeue_guest(queue_addr);
+            if message == b"reply" {
+                replies += 1;
+                continue;
+            }
+            assert!(message.len() == PIECE && message.iter().all(|&v| v == next as u8), "piece {next}");
+            next += 1;
+        }
+        assert!(sender.join().unwrap());
+        assert_eq!(replies, 1);
+
+        // A guest that reads nothing costs the picture at the deadline, or at once when the session closes.
+        while queue.lock().unwrap().has_bulk_room() {
+            assert!(enqueue_guest(&queue, &piece(0)));
+        }
+        assert!(!enqueue_bulk(&shared, &queue, &piece(0), Instant::now()));
+        shared.0.lock().unwrap().stopping = true;
+        assert!(!enqueue_bulk(&shared, &queue, &piece(0), Instant::now() + Duration::from_secs(60)));
     }
 
     #[test]
