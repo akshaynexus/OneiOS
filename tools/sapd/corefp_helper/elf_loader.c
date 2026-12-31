@@ -8,7 +8,11 @@
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <pthread.h>
+#if defined(MAP_JIT) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+#define COREFP_USE_JIT_WX 1
+#endif
 #endif
 #include <stdarg.h>
 #include <stdbool.h>
@@ -819,7 +823,7 @@ int corefp_elf_load_from_memory(const uint8_t *data,
     // Copy file-backed segment data and explicitly zero .bss tail.
     // On 16 KiB Darwin hosts with APRR / MAP_JIT W^X enforcement, temporarily
     // allow writes to MAP_JIT pages while copying segments, then re-protect.
-#if defined(__APPLE__) && defined(MAP_JIT)
+#if defined(COREFP_USE_JIT_WX)
     const bool jit_wx = used_map_jit && (pthread_jit_write_protect_supported_np() != 0);
     if (jit_wx) {
         pthread_jit_write_protect_np(0);
@@ -841,7 +845,7 @@ int corefp_elf_load_from_memory(const uint8_t *data,
             memset(dst + ph.p_filesz, 0, (size_t)(ph.p_memsz - ph.p_filesz));
         }
     }
-#if defined(__APPLE__) && defined(MAP_JIT)
+#if defined(COREFP_USE_JIT_WX)
     if (jit_wx) {
         pthread_jit_write_protect_np(1);
     }
@@ -983,7 +987,7 @@ int corefp_elf_load_from_memory(const uint8_t *data,
     }
 
     int rel_err = COREFP_ELF_OK;
-#if defined(__APPLE__) && defined(MAP_JIT)
+#if defined(COREFP_USE_JIT_WX)
     if (jit_wx) {
         pthread_jit_write_protect_np(0);
     }
@@ -991,7 +995,7 @@ int corefp_elf_load_from_memory(const uint8_t *data,
     bool rel_ok = apply_relr_table(mod, dt_relr, dt_relrsz, &rel_err, err_buf, err_buf_size) &&
                   apply_rela_table(mod, dt_rela, dt_relasz, resolver, resolver_ctx, &rel_err, err_buf, err_buf_size) &&
                   apply_rela_table(mod, dt_jmprel, dt_pltrelsz, resolver, resolver_ctx, &rel_err, err_buf, err_buf_size);
-#if defined(__APPLE__) && defined(MAP_JIT)
+#if defined(COREFP_USE_JIT_WX)
     if (jit_wx) {
         pthread_jit_write_protect_np(1);
     }

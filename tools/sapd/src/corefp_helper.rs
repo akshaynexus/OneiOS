@@ -71,6 +71,7 @@ pub fn candidate_lib_paths(home_override: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(has_corefp_helper)]
 fn default_adi_root() -> PathBuf {
     if let Ok(dir) = std::env::var("ONEIOS_COREFP_ADI_DIR") {
         let dir = dir.trim();
