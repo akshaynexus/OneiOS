@@ -137,6 +137,17 @@ struct corefp_ipc_server {
     void *fn_kd_destroy_decrypt;
     void *fn_kd_dispose_storage;
 
+    // Real Apple FairPlay Subscription Bag & Lease exports (libstoreapi.so -> libCoreFP.so).
+    void *fn_fp_init_ctx;
+    void *fn_fp_is_valid_ctx;
+    void *fn_fp_sub_bag_req;
+    void *fn_fp_sub_import_bag;
+    void *fn_fp_sub_lease_req;
+    void *fn_fp_sub_status;
+    void *fn_fp_sub_stop_lease;
+    uint32_t fp_sub_ctx;
+    bool fp_sub_ctx_ready;
+
     // Socket permissions and deterministic per-device FairPlay/ADI identity.
     mode_t socket_mode;
     char device_id_override[128];
@@ -355,6 +366,15 @@ static void unload_current_module(corefp_ipc_server_t *srv) {
     srv->fn_kd_decrypt_sample = NULL;
     srv->fn_kd_destroy_decrypt = NULL;
     srv->fn_kd_dispose_storage = NULL;
+    srv->fn_fp_init_ctx = NULL;
+    srv->fn_fp_is_valid_ctx = NULL;
+    srv->fn_fp_sub_bag_req = NULL;
+    srv->fn_fp_sub_import_bag = NULL;
+    srv->fn_fp_sub_lease_req = NULL;
+    srv->fn_fp_sub_status = NULL;
+    srv->fn_fp_sub_stop_lease = NULL;
+    srv->fp_sub_ctx = 0u;
+    srv->fp_sub_ctx_ready = false;
 }
 
 static corefp_elf_module_t *try_load_sibling(const char *dir, const char *soname) {
@@ -702,6 +722,14 @@ uint32_t corefp_ipc_server_load_lib(corefp_ipc_server_t *srv,
             srv->fn_kd_destroy_decrypt = corefp_elf_lookup_symbol(srv->mod_storeapi, "N8pdwAfn");
             srv->fn_kd_dispose_storage = corefp_elf_lookup_symbol(srv->mod_storeapi, "Ud5PNQt99i");
 
+            srv->fn_fp_init_ctx = corefp_elf_lookup_symbol(srv->mod_storeapi, "XtCqEf5X");
+            srv->fn_fp_is_valid_ctx = corefp_elf_lookup_symbol(srv->mod_storeapi, "df35957c4e0");
+            srv->fn_fp_sub_bag_req = corefp_elf_lookup_symbol(srv->mod_storeapi, "V3lNO");
+            srv->fn_fp_sub_import_bag = corefp_elf_lookup_symbol(srv->mod_storeapi, "jr3lMuU8uaAR");
+            srv->fn_fp_sub_lease_req = corefp_elf_lookup_symbol(srv->mod_storeapi, "PhUojZmspd");
+            srv->fn_fp_sub_status = corefp_elf_lookup_symbol(srv->mod_storeapi, "NjiEJ7prRY3");
+            srv->fn_fp_sub_stop_lease = corefp_elf_lookup_symbol(srv->mod_storeapi, "YMQGEcsGvUj");
+
             // Bind FootHill FairPlay wrapper to libCoreFP.so (triggers dlopen/dlsym through our registry).
             if (srv->fn_fp_load_lib) {
                 (void)corefp_x18_call1(srv->fn_fp_load_lib, (uintptr_t)lib_path);
@@ -773,6 +801,45 @@ static void json_escape(const char *src, char *dst, size_t dst_sz) {
     if (dst_sz > 0) dst[out] = '\0';
 }
 
+static bool ensure_fp_sub_ctx(corefp_ipc_server_t *srv, int32_t *out_rc) {
+    if (out_rc) *out_rc = 0;
+    if (!srv || !srv->fn_fp_init_ctx) {
+        if (out_rc) *out_rc = -1;
+        return false;
+    }
+    if (srv->fp_sub_ctx_ready && srv->fp_sub_ctx != 0u) {
+        if (!srv->fn_fp_is_valid_ctx || corefp_x18_call1(srv->fn_fp_is_valid_ctx, srv->fp_sub_ctx) != 0) {
+            return true;
+        }
+        srv->fp_sub_ctx_ready = false;
+        srv->fp_sub_ctx = 0u;
+    }
+    char sc_dir[PATH_MAX];
+    const char *adi_root = corefp_bionic_get_adi_root();
+    if (!adi_root || adi_root[0] == '\0') {
+        adi_root = "/private/var/tmp/oneios-corefp-adi";
+    }
+    if (snprintf(sc_dir, sizeof(sc_dir), "%s/scinfo", adi_root) >= (int)sizeof(sc_dir)) {
+        if (out_rc) *out_rc = -2;
+        return false;
+    }
+    (void)mkdir(adi_root, 0700);
+    (void)mkdir(sc_dir, 0700);
+    uint32_t ctx = 0u;
+    int32_t rc = (int32_t)corefp_x18_call4(srv->fn_fp_init_ctx,
+                                           (uintptr_t)&srv->default_hw_info,
+                                           (uintptr_t)&srv->default_hw_info,
+                                           (uintptr_t)sc_dir,
+                                           (uintptr_t)&ctx);
+    if (out_rc) *out_rc = rc;
+    if (rc != 0 || ctx == 0u) {
+        return false;
+    }
+    srv->fp_sub_ctx = ctx;
+    srv->fp_sub_ctx_ready = true;
+    return true;
+}
+
 static void handle_request(corefp_ipc_server_t *srv,
                            const corefp_ipc_header_t *req,
                            const uint8_t *req_payload,
@@ -820,7 +887,7 @@ static void handle_request(corefp_ipc_server_t *srv,
                 "\"nac_sign\":%s,\"fps_spc\":%s,\"fps_ckc\":%s},"
                 "\"apple_modules\":{\"corefp_core\":%s,\"sap\":%s,\"sap_prime\":%s,"
                 "\"adi\":%s,\"adi_prov\":%s,\"adi_otp\":%s,"
-                "\"fpdi\":%s,\"fpdi_lifecycle\":%s,\"kd_fps\":%s,\"kd_fps_decrypt\":%s}}",
+                "\"fpdi\":%s,\"fpdi_lifecycle\":%s,\"kd_fps\":%s,\"kd_fps_decrypt\":%s,\"fp_sub\":%s}}",
                 srv->mod ? "ready" : "not_configured",
                 srv->mod ? "true" : "false",
                 esc_lib,
@@ -846,6 +913,10 @@ static void handle_request(corefp_ipc_server_t *srv,
                 (srv->fn_kd_gen_spc && srv->fn_kd_proc_ckc) ? "true" : "false",
                 (srv->fn_kd_gen_req_spc_movie_id && srv->fn_kd_proc_ckc && srv->fn_kd_decrypt_sample &&
                  srv->fn_kd_dispose_storage)
+                    ? "true"
+                    : "false",
+                (srv->fn_fp_init_ctx && srv->fn_fp_sub_bag_req && srv->fn_fp_sub_import_bag &&
+                 srv->fn_fp_sub_lease_req && srv->fn_fp_sub_status && srv->fn_fp_dispose_storage)
                     ? "true"
                     : "false");
             if (n < 0 || (size_t)n >= cap) {
@@ -2564,6 +2635,309 @@ static void handle_request(corefp_ipc_server_t *srv,
             }
             memset(sess, 0, sizeof(*sess));
             resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_FP_SUB_BAG_REQ: {
+            // Payload: [u64 account_id][u32 tx_type][u32 mid_len][mid_bytes]
+            if (!srv->fn_fp_sub_bag_req || !srv->fn_fp_dispose_storage) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (!req_payload || req->payload_len < 16u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint64_t account_id = 0;
+            uint32_t tx_type = 0;
+            uint32_t mid_len = 0;
+            memcpy(&account_id, req_payload + 0, 8u);
+            memcpy(&tx_type, req_payload + 8, 4u);
+            memcpy(&mid_len, req_payload + 12, 4u);
+            if (16u + (size_t)mid_len != req->payload_len) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            int32_t init_rc = 0;
+            if (!ensure_fp_sub_ctx(srv, &init_rc)) {
+                uint8_t *out = (uint8_t *)malloc(4u);
+                if (out) {
+                    memcpy(out, &init_rc, 4u);
+                    *resp_payload = out;
+                    resp->payload_len = 4u;
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                return;
+            }
+            const uint8_t *mid_ptr = (mid_len > 0u) ? (req_payload + 16) : NULL;
+            uint8_t *bag_ptr = NULL;
+            uint32_t bag_len = 0u;
+            int32_t rc = (int32_t)corefp_x18_call7(srv->fn_fp_sub_bag_req,
+                                                   (uint64_t)srv->fp_sub_ctx,
+                                                   account_id,
+                                                   (uint64_t)tx_type,
+                                                   (uintptr_t)mid_ptr,
+                                                   (uint64_t)mid_len,
+                                                   (uintptr_t)&bag_ptr,
+                                                   (uintptr_t)&bag_len);
+            if (rc != 0 || (!bag_ptr && bag_len > 0u) || bag_len > COREFP_IPC_MAX_PAYLOAD - 4u) {
+                if (bag_ptr) {
+                    (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)bag_ptr);
+                }
+                uint8_t *out = (uint8_t *)malloc(4u);
+                if (out) {
+                    memcpy(out, &rc, 4u);
+                    *resp_payload = out;
+                    resp->payload_len = 4u;
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                return;
+            }
+            uint8_t *out = (uint8_t *)malloc(4u + (size_t)bag_len);
+            if (!out) {
+                if (bag_ptr) {
+                    (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)bag_ptr);
+                }
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            memcpy(out, &rc, 4u);
+            if (bag_len > 0u && bag_ptr) {
+                memcpy(out + 4, bag_ptr, bag_len);
+            }
+            if (bag_ptr) {
+                (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)bag_ptr);
+            }
+            *resp_payload = out;
+            resp->payload_len = 4u + bag_len;
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_FP_SUB_IMPORT_BAG: {
+            // Payload: [u32 bag_len][bag_bytes]
+            if (!srv->fn_fp_sub_import_bag || !srv->fn_fp_dispose_storage) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (!req_payload || req->payload_len < 4u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint32_t bag_len = 0u;
+            memcpy(&bag_len, req_payload, 4u);
+            if (bag_len == 0u || 4u + (size_t)bag_len != req->payload_len) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            int32_t init_rc = 0;
+            if (!ensure_fp_sub_ctx(srv, &init_rc)) {
+                uint8_t *out = (uint8_t *)malloc(4u);
+                if (out) {
+                    memcpy(out, &init_rc, 4u);
+                    *resp_payload = out;
+                    resp->payload_len = 4u;
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                return;
+            }
+            uint8_t *lease_ptr = NULL;
+            uint32_t lease_len = 0u;
+            int32_t rc = (int32_t)corefp_x18_call5(srv->fn_fp_sub_import_bag,
+                                                   (uint64_t)srv->fp_sub_ctx,
+                                                   (uintptr_t)(req_payload + 4),
+                                                   (uint64_t)bag_len,
+                                                   (uintptr_t)&lease_ptr,
+                                                   (uintptr_t)&lease_len);
+            if (rc != 0 || lease_len > COREFP_IPC_MAX_PAYLOAD - 4u) {
+                if (lease_ptr) {
+                    (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)lease_ptr);
+                }
+                uint8_t *out = (uint8_t *)malloc(4u);
+                if (out) {
+                    memcpy(out, &rc, 4u);
+                    *resp_payload = out;
+                    resp->payload_len = 4u;
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                return;
+            }
+            uint8_t *out = (uint8_t *)malloc(4u + (size_t)lease_len);
+            if (!out) {
+                if (lease_ptr) {
+                    (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)lease_ptr);
+                }
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            memcpy(out, &rc, 4u);
+            if (lease_len > 0u && lease_ptr) {
+                memcpy(out + 4, lease_ptr, lease_len);
+            }
+            if (lease_ptr) {
+                (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)lease_ptr);
+            }
+            *resp_payload = out;
+            resp->payload_len = 4u + lease_len;
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_FP_SUB_LEASE_REQ: {
+            // Payload: [u64 account_id][u32 tx_type][u32 cert_len][u32 asset_len][cert_bytes][asset_bytes]
+            if (!srv->fn_fp_sub_lease_req || !srv->fn_fp_dispose_storage) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (!req_payload || req->payload_len < 20u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint64_t account_id = 0;
+            uint32_t tx_type = 0, cert_len = 0, asset_len = 0;
+            memcpy(&account_id, req_payload + 0, 8u);
+            memcpy(&tx_type, req_payload + 8, 4u);
+            memcpy(&cert_len, req_payload + 12, 4u);
+            memcpy(&asset_len, req_payload + 16, 4u);
+            if (20u + (size_t)cert_len + (size_t)asset_len != req->payload_len) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            int32_t init_rc = 0;
+            if (!ensure_fp_sub_ctx(srv, &init_rc)) {
+                uint8_t *out = (uint8_t *)malloc(4u);
+                if (out) {
+                    memcpy(out, &init_rc, 4u);
+                    *resp_payload = out;
+                    resp->payload_len = 4u;
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                return;
+            }
+            const uint8_t *cert_ptr = (cert_len > 0u) ? (req_payload + 20) : NULL;
+            const uint8_t *asset_ptr = (asset_len > 0u) ? (req_payload + 20 + cert_len) : NULL;
+            uint8_t *lease_ptr = NULL;
+            uint32_t lease_len = 0u;
+            uint8_t *extra_ptr = NULL;
+            uint32_t extra_len = 0u;
+            int32_t rc = (int32_t)corefp_x18_call11(srv->fn_fp_sub_lease_req,
+                                                    (uint64_t)srv->fp_sub_ctx,
+                                                    account_id,
+                                                    (uint64_t)tx_type,
+                                                    (uintptr_t)cert_ptr,
+                                                    (uint64_t)cert_len,
+                                                    (uintptr_t)asset_ptr,
+                                                    (uint64_t)asset_len,
+                                                    (uintptr_t)&lease_ptr,
+                                                    (uintptr_t)&lease_len,
+                                                    (uintptr_t)&extra_ptr,
+                                                    (uintptr_t)&extra_len);
+            if (rc != 0 || lease_len > COREFP_IPC_MAX_PAYLOAD - 8u ||
+                extra_len > COREFP_IPC_MAX_PAYLOAD - 8u - lease_len) {
+                if (lease_ptr) (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)lease_ptr);
+                if (extra_ptr) (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)extra_ptr);
+                uint8_t *out = (uint8_t *)malloc(4u);
+                if (out) {
+                    memcpy(out, &rc, 4u);
+                    *resp_payload = out;
+                    resp->payload_len = 4u;
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                return;
+            }
+            uint8_t *out = (uint8_t *)malloc(8u + (size_t)lease_len + (size_t)extra_len);
+            if (!out) {
+                if (lease_ptr) (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)lease_ptr);
+                if (extra_ptr) (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)extra_ptr);
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            memcpy(out, &rc, 4u);
+            memcpy(out + 4, &lease_len, 4u);
+            if (lease_len > 0u && lease_ptr) memcpy(out + 8, lease_ptr, lease_len);
+            if (extra_len > 0u && extra_ptr) memcpy(out + 8 + lease_len, extra_ptr, extra_len);
+            if (lease_ptr) (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)lease_ptr);
+            if (extra_ptr) (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)extra_ptr);
+            *resp_payload = out;
+            resp->payload_len = 8u + lease_len + extra_len;
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_FP_SUB_STATUS: {
+            if (!srv->fn_fp_sub_status || !srv->fn_fp_dispose_storage) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            int32_t init_rc = 0;
+            if (!ensure_fp_sub_ctx(srv, &init_rc)) {
+                uint8_t *out = (uint8_t *)malloc(4u);
+                if (out) {
+                    memcpy(out, &init_rc, 4u);
+                    *resp_payload = out;
+                    resp->payload_len = 4u;
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                return;
+            }
+            uint8_t *list_ptr = NULL;
+            uint32_t count = 0u;
+            int32_t rc = (int32_t)corefp_x18_call3(srv->fn_fp_sub_status,
+                                                   (uint64_t)srv->fp_sub_ctx,
+                                                   (uintptr_t)&list_ptr,
+                                                   (uintptr_t)&count);
+            if (rc != 0 || count > 256u) {
+                if (list_ptr) (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)list_ptr);
+                uint8_t *out = (uint8_t *)malloc(4u);
+                if (out) {
+                    memcpy(out, &rc, 4u);
+                    *resp_payload = out;
+                    resp->payload_len = 4u;
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                return;
+            }
+            size_t bytes = (size_t)count * 16u;
+            uint8_t *out = (uint8_t *)malloc(8u + bytes);
+            if (!out) {
+                if (list_ptr) (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)list_ptr);
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            memcpy(out, &rc, 4u);
+            memcpy(out + 4, &count, 4u);
+            if (bytes > 0u && list_ptr) memcpy(out + 8, list_ptr, bytes);
+            if (list_ptr) (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)list_ptr);
+            *resp_payload = out;
+            resp->payload_len = 8u + (uint32_t)bytes;
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_FP_SUB_STOP_LEASE: {
+            if (!srv->fn_fp_sub_stop_lease) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            int32_t init_rc = 0;
+            if (!ensure_fp_sub_ctx(srv, &init_rc)) {
+                uint8_t *out = (uint8_t *)malloc(4u);
+                if (out) {
+                    memcpy(out, &init_rc, 4u);
+                    *resp_payload = out;
+                    resp->payload_len = 4u;
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                return;
+            }
+            int32_t rc = (int32_t)corefp_x18_call1(srv->fn_fp_sub_stop_lease, (uint64_t)srv->fp_sub_ctx);
+            uint8_t *out = (uint8_t *)malloc(4u);
+            if (out) {
+                memcpy(out, &rc, 4u);
+                *resp_payload = out;
+                resp->payload_len = 4u;
+            }
+            resp->status = (rc == 0) ? COREFP_STATUS_OK : COREFP_STATUS_CRYPTO_FAILED;
             return;
         }
 

@@ -59,6 +59,11 @@ typedef enum corefp_ipc_opcode {
     COREFP_OP_KD_DESTROY_MOVIE_ID = 35,
     COREFP_OP_KD_DESTROY_EXCHANGE = 36,
     COREFP_OP_KD_DESTROY_DECRYPT = 37,
+    COREFP_OP_FP_SUB_BAG_REQ = 38,
+    COREFP_OP_FP_SUB_IMPORT_BAG = 39,
+    COREFP_OP_FP_SUB_LEASE_REQ = 40,
+    COREFP_OP_FP_SUB_STATUS = 41,
+    COREFP_OP_FP_SUB_STOP_LEASE = 42,
 } corefp_ipc_opcode_t;
 
 typedef enum corefp_ipc_status {

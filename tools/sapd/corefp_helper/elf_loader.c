@@ -840,6 +840,15 @@ int corefp_elf_load_from_memory(const uint8_t *data,
         uint8_t *dst = vaddr_to_ptr(mod, ph.p_vaddr);
         if (ph.p_filesz > 0) {
             memcpy(dst, data + ph.p_offset, (size_t)ph.p_filesz);
+            if ((ph.p_flags & COREFP_PF_X) != 0) {
+                uint32_t *insns = (uint32_t *)dst;
+                size_t count = (size_t)ph.p_filesz / 4u;
+                for (size_t j = 0; j < count; ++j) {
+                    if (insns[j] == 0xd4000001u) { // AArch64 `svc #0` -> `brk #0x5000`
+                        insns[j] = 0xd42a0000u;
+                    }
+                }
+            }
         }
         if (ph.p_memsz > ph.p_filesz) {
             memset(dst + ph.p_filesz, 0, (size_t)(ph.p_memsz - ph.p_filesz));

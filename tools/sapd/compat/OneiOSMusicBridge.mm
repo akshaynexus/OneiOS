@@ -22,16 +22,20 @@
 #include "MusicFairPlayController.hpp"
 
 #include <dirent.h>
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <os/lock.h>
 #include <os/log.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1325,15 +1329,493 @@ BOOL swz_LeaseStatus_hasOnline(id self, SEL _cmd) {
     return g_orig_LeaseStatus_hasOnline(self, _cmd);
 }
 
+static void appendBridgeDiagLine(NSString *line);
+
+// --- Native libCoreFP.so + libCoreADI.so Subscription FairPlay bridge (sapd POST /corefp/rpc) ---
+
+struct CoreFpRpcHdr {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t opcode;
+    uint32_t status;
+    uint32_t session_id;
+    uint32_t payload_len;
+    uint32_t reserved;
+};
+
+static bool coreFpRpcCall(uint16_t opcode, uint32_t sessionId, const void *payload, uint32_t payloadLen,
+                          uint32_t *outStatus, uint32_t *outSid, std::vector<uint8_t> *outBody) {
+    if (outStatus) *outStatus = 6;
+    if (outSid) *outSid = 0;
+    if (outBody) outBody->clear();
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    struct timeval tv {};
+    tv.tv_sec = 10;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(8099);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+        close(fd);
+        return false;
+    }
+
+    CoreFpRpcHdr req {};
+    req.magic = 0x43465031u;
+    req.version = 1;
+    req.opcode = opcode;
+    req.session_id = sessionId;
+    req.payload_len = payloadLen;
+
+    size_t bodyLen = sizeof(req) + payloadLen;
+    char hdr[256];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "POST /corefp/rpc HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Type: application/octet-stream\r\n"
+                        "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                        bodyLen);
+    if (hlen <= 0 || static_cast<size_t>(hlen) >= sizeof(hdr)) {
+        close(fd);
+        return false;
+    }
+    auto sendAll = [&](const void *p, size_t n) -> bool {
+        const uint8_t *b = static_cast<const uint8_t *>(p);
+        size_t off = 0;
+        while (off < n) {
+            ssize_t w = send(fd, b + off, n - off, 0);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) return false;
+            off += static_cast<size_t>(w);
+        }
+        return true;
+    };
+    bool ok = sendAll(hdr, static_cast<size_t>(hlen)) && sendAll(&req, sizeof(req)) &&
+              (payloadLen == 0 || sendAll(payload, payloadLen));
+    if (!ok) {
+        close(fd);
+        return false;
+    }
+    std::vector<uint8_t> raw;
+    raw.reserve(2048);
+    uint8_t chunk[4096];
+    for (;;) {
+        ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        if (raw.size() + static_cast<size_t>(n) > 4u * 1024u * 1024u) {
+            close(fd);
+            return false;
+        }
+        raw.insert(raw.end(), chunk, chunk + n);
+    }
+    close(fd);
+
+    size_t hend = 0;
+    for (size_t i = 0; i + 3 < raw.size(); ++i) {
+        if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+            hend = i + 4;
+            break;
+        }
+    }
+    if (hend < 12 || memcmp(raw.data(), "HTTP/1.", 7) != 0) return false;
+    if (atoi(reinterpret_cast<const char *>(raw.data()) + 9) != 200) return false;
+    if (raw.size() < hend + sizeof(CoreFpRpcHdr)) return false;
+
+    CoreFpRpcHdr rep {};
+    memcpy(&rep, raw.data() + hend, sizeof(rep));
+    if (rep.magic != 0x43465031u || rep.version != 1) return false;
+    size_t avail = raw.size() - hend - sizeof(CoreFpRpcHdr);
+    if (avail < rep.payload_len) return false;
+    if (outStatus) *outStatus = rep.status;
+    if (outSid) *outSid = rep.session_id;
+    if (outBody && rep.payload_len > 0) {
+        outBody->assign(raw.data() + hend + sizeof(CoreFpRpcHdr),
+                        raw.data() + hend + sizeof(CoreFpRpcHdr) + rep.payload_len);
+    }
+    return true;
+}
+
+static NSData *syncUrlRequest(NSURLRequest *req, NSInteger *outCode) {
+    if (outCode) *outCode = 0;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *outData = nil;
+    __block NSInteger code = 0;
+    NSURLSession *sess = [NSURLSession sharedSession];
+    NSURLSessionDataTask *task = [sess dataTaskWithRequest:req
+        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            (void)e;
+            outData = d;
+            if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+                code = static_cast<NSHTTPURLResponse *>(r).statusCode;
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+    [task resume];
+    (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC));
+    if (outCode) *outCode = code;
+    return outData;
+}
+
+static bool ensureCoreFpStoreAdiProvisioned() {
+    static os_unfair_lock sProvLock = OS_UNFAIR_LOCK_INIT;
+    static std::atomic<bool> sProvisioned{false};
+    if (sProvisioned.load(std::memory_order_acquire)) {
+        return true;
+    }
+    UnfairLockGuard guard(sProvLock);
+    if (sProvisioned.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    const uint64_t kStoreDsid = UINT64_MAX; // -1 = Store ADI (auth.itunes.apple.com/auth/v1/otp/1.5/finish)
+    uint32_t st = 0;
+    std::vector<uint8_t> body;
+    if (coreFpRpcCall(14 /* ADI_STATUS */, 0, &kStoreDsid, 8, &st, nullptr, &body) && st == 0 && body.size() >= 4) {
+        int32_t rc = 0;
+        memcpy(&rc, body.data(), 4);
+        if (rc == 0) {
+            sProvisioned.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+
+    @autoreleasepool {
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        df.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"UTC"];
+        df.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss'Z'";
+        NSString *nowUtc = [df stringFromDate:[NSDate date]] ?: @"2026-12-31T12:00:00Z";
+
+        NSString *devId = @"4D3F77E8-9A8E-4E55-A1AB-BB3D4A15FCF6";
+        NSString *guidStr = @"024d3f77e89a";
+        Class devInfoCls = objc_getClass("ICDeviceInfo");
+        if (devInfoCls && [devInfoCls respondsToSelector:sel_registerName("currentDeviceInfo")]) {
+            id di = invokeObjSelector(devInfoCls, sel_registerName("currentDeviceInfo"));
+            NSString *g = invokeObjSelector(di, sel_registerName("deviceGUID"));
+            if ([g isKindOfClass:[NSString class]] && g.length >= 12) {
+                guidStr = g;
+            }
+        }
+        auto makeGsaReq = ^NSMutableURLRequest *(NSString *urlStr, NSString *method, NSData *reqBody) {
+            NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+            r.HTTPMethod = method;
+            r.timeoutInterval = 15.0;
+            r.HTTPBody = reqBody;
+            [r setValue:@"akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0" forHTTPHeaderField:@"User-Agent"];
+            [r setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+            [r setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
+            [r setValue:@"0000000000000000000000000000000000000000000000000000000000000001"
+                forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+            [r setValue:@"<MacBookPro18,3> <macOS;15.0;24A335> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                forHTTPHeaderField:@"X-MMe-Client-Info"];
+            [r setValue:@"akd" forHTTPHeaderField:@"X-Apple-Client-App-Name"];
+            [r setValue:nowUtc forHTTPHeaderField:@"X-Apple-I-Client-Time"];
+            [r setValue:@"UTC" forHTTPHeaderField:@"X-Apple-I-TimeZone"];
+            return r;
+        };
+
+        NSInteger code = 0;
+        NSData *bagData = syncUrlRequest(makeGsaReq(@"https://gsa.apple.com/grandslam/GsService2/lookup", @"GET", nil), &code);
+        if (code != 200 || bagData.length == 0) {
+            appendBridgeDiagLine([NSString stringWithFormat:@"corefp Store ADI lookup failed http=%ld", static_cast<long>(code)]);
+            return false;
+        }
+        NSDictionary *bag = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:nil error:nil];
+        NSString *startUrl = [bag[@"urls"] isKindOfClass:[NSDictionary class]] ? bag[@"urls"][@"midStartProvisioning"] : nil;
+        if (![startUrl isKindOfClass:[NSString class]] || startUrl.length == 0) {
+            appendBridgeDiagLine(@"corefp Store ADI lookup missing midStartProvisioning");
+            return false;
+        }
+        NSData *startXml = [@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *spimResp = syncUrlRequest(makeGsaReq(startUrl, @"POST", startXml), &code);
+        if (code != 200 || spimResp.length == 0) {
+            appendBridgeDiagLine([NSString stringWithFormat:@"corefp Store ADI start failed http=%ld", static_cast<long>(code)]);
+            return false;
+        }
+        NSDictionary *spimPl = [NSPropertyListSerialization propertyListWithData:spimResp options:0 format:nil error:nil];
+        NSString *spimB64 = [spimPl[@"Response"] isKindOfClass:[NSDictionary class]] ? spimPl[@"Response"][@"spim"] : nil;
+        NSData *spim = [spimB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:spimB64 options:0] : nil;
+        if (spim.length == 0) {
+            appendBridgeDiagLine(@"corefp Store ADI start missing spim");
+            return false;
+        }
+
+        std::vector<uint8_t> p1(8 + spim.length);
+        memcpy(p1.data(), &kStoreDsid, 8);
+        memcpy(p1.data() + 8, spim.bytes, spim.length);
+        uint32_t sid = 0;
+        std::vector<uint8_t> cpim;
+        if (!coreFpRpcCall(17 /* ADI_PROV_START */, 0, p1.data(), static_cast<uint32_t>(p1.size()), &st, &sid, &cpim) ||
+            st != 0 || cpim.empty()) {
+            appendBridgeDiagLine([NSString stringWithFormat:@"corefp ADI_PROV_START failed st=%u", st]);
+            return false;
+        }
+        NSString *cpimB64 = [[NSData dataWithBytes:cpim.data() length:cpim.size()] base64EncodedStringWithOptions:0];
+        NSString *endXmlStr = [NSString stringWithFormat:
+            @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            @"<plist version=\"1.0\"><dict><key>clientData</key><string>%@</string><key>guid</key><string>%@</string></dict></plist>",
+            cpimB64, guidStr];
+        NSMutableURLRequest *finReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"]];
+        finReq.HTTPMethod = @"POST";
+        finReq.timeoutInterval = 15.0;
+        finReq.HTTPBody = [endXmlStr dataUsingEncoding:NSUTF8StringEncoding];
+        [finReq setValue:@"Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6" forHTTPHeaderField:@"User-Agent"];
+        [finReq setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
+        [finReq setValue:@"en-US" forHTTPHeaderField:@"Accept-Language"];
+        NSData *finResp = syncUrlRequest(finReq, &code);
+        if (code != 200 || finResp.length == 0) {
+            appendBridgeDiagLine([NSString stringWithFormat:@"corefp Store ADI finish failed http=%ld", static_cast<long>(code)]);
+            return false;
+        }
+        NSDictionary *finPl = [NSPropertyListSerialization propertyListWithData:finResp options:0 format:nil error:nil];
+        NSString *siB64 = finPl[@"settingInfo"];
+        NSString *tkB64 = finPl[@"transportKey"];
+        NSData *si = [siB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:siB64 options:0] : nil;
+        NSData *tk = [tkB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:tkB64 options:0] : nil;
+        if (si.length == 0 || tk.length == 0) {
+            appendBridgeDiagLine(@"corefp Store ADI finish missing settingInfo/transportKey");
+            return false;
+        }
+        uint32_t siLen = static_cast<uint32_t>(si.length);
+        std::vector<uint8_t> p2(4 + si.length + tk.length);
+        memcpy(p2.data(), &siLen, 4);
+        memcpy(p2.data() + 4, si.bytes, si.length);
+        memcpy(p2.data() + 4 + si.length, tk.bytes, tk.length);
+        std::vector<uint8_t> r2;
+        if (!coreFpRpcCall(18 /* ADI_PROV_END */, sid, p2.data(), static_cast<uint32_t>(p2.size()), &st, nullptr, &r2) ||
+            st != 0) {
+            appendBridgeDiagLine([NSString stringWithFormat:@"corefp ADI_PROV_END failed st=%u", st]);
+            return false;
+        }
+        sProvisioned.store(true, std::memory_order_release);
+        appendBridgeDiagLine(@"corefp Store ADI provisioned OK (adi.pb persisted)");
+        return true;
+    }
+}
+
+struct OneiOSFPSubscriptionInfo {
+    uint64_t accountID;
+    int32_t state;
+};
+
+using IMP_FPGenBag = void (*)(id, SEL, uint64_t, uint32_t, id, id);
+using IMP_FPGenLease = void (*)(id, SEL, uint64_t, uint32_t, id, id, id);
+using IMP_FPKeyStatusForAcct = id (*)(id, SEL, uint64_t, NSError **);
+using IMP_FPKeyStatusList = void (*)(id, SEL, id);
+using IMP_FPStopLease = void (*)(id, SEL, id);
+
+IMP_FPGenBag g_orig_FP_genBag = nullptr;
+IMP_FPGenLease g_orig_FP_genLease = nullptr;
+IMP_FPKeyStatusForAcct g_orig_FP_keyStatusForAcct = nullptr;
+IMP_FPKeyStatusList g_orig_FP_keyStatusList = nullptr;
+IMP_FPStopLease g_orig_FP_stopLease = nullptr;
+
+static id buildKeyStatusObj(uint64_t accountID, int32_t state) {
+    Class ksCls = objc_getClass("ICMusicSubscriptionFairPlayKeyStatus");
+    if (!ksCls) return nil;
+    id obj = [ksCls alloc];
+    SEL initSel = sel_registerName("initWithFairPlaySubscriptionInfo:");
+    if ([obj respondsToSelector:initSel]) {
+        OneiOSFPSubscriptionInfo info { accountID, state };
+        using InitFn = id (*)(id, SEL, OneiOSFPSubscriptionInfo);
+        return reinterpret_cast<InitFn>(objc_msgSend)(obj, initSel, info);
+    }
+    return nil;
+}
+
+void swz_FP_genBag(id self, SEL _cmd, uint64_t accountID, uint32_t txType, id machineIDData, id completion) {
+    if (!coreFpFairPlayAvailable() || !completion) {
+        g_orig_FP_genBag(self, _cmd, accountID, txType, machineIDData, completion);
+        return;
+    }
+    void (^cb)(NSData *, NSError *) = [completion copy];
+    NSData *mid = [machineIDData isKindOfClass:[NSData class]] ? [static_cast<NSData *>(machineIDData) copy] : nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!ensureCoreFpStoreAdiProvisioned()) {
+            cb(nil, [NSError errorWithDomain:@"ICFairPlayError" code:-45061 userInfo:nil]);
+            return;
+        }
+        NSData *useMid = mid;
+        if (useMid.length == 0) {
+            uint64_t storeDsid = UINT64_MAX;
+            uint32_t ost = 0;
+            std::vector<uint8_t> obody;
+            if (coreFpRpcCall(19 /* ADI_OTP_REQUEST */, 0, &storeDsid, 8, &ost, nullptr, &obody) && ost == 0 && obody.size() > 8) {
+                uint32_t mlen = 0;
+                memcpy(&mlen, obody.data(), 4);
+                if (mlen > 0 && 4 + mlen <= obody.size()) {
+                    useMid = [NSData dataWithBytes:obody.data() + 4 length:mlen];
+                }
+            }
+        }
+        uint32_t mlen = static_cast<uint32_t>(useMid.length);
+        std::vector<uint8_t> payload(16 + mlen);
+        memcpy(payload.data() + 0, &accountID, 8);
+        memcpy(payload.data() + 8, &txType, 4);
+        memcpy(payload.data() + 12, &mlen, 4);
+        if (mlen > 0) memcpy(payload.data() + 16, useMid.bytes, mlen);
+        uint32_t st = 0;
+        std::vector<uint8_t> resp;
+        if (coreFpRpcCall(38 /* FP_SUB_BAG_REQ */, 0, payload.data(), static_cast<uint32_t>(payload.size()), &st, nullptr, &resp) &&
+            st == 0 && resp.size() > 4) {
+            NSData *bagReq = [NSData dataWithBytes:resp.data() + 4 length:resp.size() - 4];
+            appendBridgeDiagLine([NSString stringWithFormat:@"FP_SUB_BAG_REQ acct=%llu tx=%u mid=%uB -> %luB OK",
+                                  static_cast<unsigned long long>(accountID), txType, mlen,
+                                  static_cast<unsigned long>(bagReq.length)]);
+            cb(bagReq, nil);
+            return;
+        }
+        int32_t rc = (resp.size() >= 4) ? *reinterpret_cast<const int32_t *>(resp.data()) : -42110;
+        appendBridgeDiagLine([NSString stringWithFormat:@"FP_SUB_BAG_REQ acct=%llu tx=%u mid=%uB FAILED st=%u rc=%d",
+                              static_cast<unsigned long long>(accountID), txType, mlen, st, rc]);
+        cb(nil, [NSError errorWithDomain:@"ICFairPlayError" code:rc userInfo:nil]);
+    });
+}
+
+void swz_FP_genLease(id self, SEL _cmd, uint64_t accountID, uint32_t txType, id certData, id assetData, id completion) {
+    if (!coreFpFairPlayAvailable() || !completion) {
+        g_orig_FP_genLease(self, _cmd, accountID, txType, certData, assetData, completion);
+        return;
+    }
+    void (^cb)(NSData *, NSError *) = [completion copy];
+    NSData *cert = [certData isKindOfClass:[NSData class]] ? [static_cast<NSData *>(certData) copy] : nil;
+    NSData *asset = [assetData isKindOfClass:[NSData class]] ? [static_cast<NSData *>(assetData) copy] : nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        (void)ensureCoreFpStoreAdiProvisioned();
+        uint32_t clen = static_cast<uint32_t>(cert.length);
+        uint32_t alen = static_cast<uint32_t>(asset.length);
+        std::vector<uint8_t> payload(20 + clen + alen);
+        memcpy(payload.data() + 0, &accountID, 8);
+        memcpy(payload.data() + 8, &txType, 4);
+        memcpy(payload.data() + 12, &clen, 4);
+        memcpy(payload.data() + 16, &alen, 4);
+        if (clen > 0) memcpy(payload.data() + 20, cert.bytes, clen);
+        if (alen > 0) memcpy(payload.data() + 20 + clen, asset.bytes, alen);
+        uint32_t st = 0;
+        std::vector<uint8_t> resp;
+        if (coreFpRpcCall(40 /* FP_SUB_LEASE_REQ */, 0, payload.data(), static_cast<uint32_t>(payload.size()), &st, nullptr, &resp) &&
+            st == 0 && resp.size() >= 8) {
+            uint32_t llen = 0;
+            memcpy(&llen, resp.data() + 4, 4);
+            if (llen > 0 && 8 + llen <= resp.size()) {
+                NSData *leaseReq = [NSData dataWithBytes:resp.data() + 8 length:llen];
+                appendBridgeDiagLine([NSString stringWithFormat:@"FP_SUB_LEASE_REQ acct=%llu tx=%u -> %uB OK",
+                                      static_cast<unsigned long long>(accountID), txType, llen]);
+                cb(leaseReq, nil);
+                return;
+            }
+        }
+        int32_t rc = (resp.size() >= 4) ? *reinterpret_cast<const int32_t *>(resp.data()) : -42110;
+        appendBridgeDiagLine([NSString stringWithFormat:@"FP_SUB_LEASE_REQ acct=%llu tx=%u FAILED st=%u rc=%d",
+                              static_cast<unsigned long long>(accountID), txType, st, rc]);
+        cb(nil, [NSError errorWithDomain:@"ICFairPlayError" code:rc userInfo:nil]);
+    });
+}
+
 void swz_FP_importKBLease(id self, SEL _cmd, id kbData, id leaseData, id completion) {
-    g_orig_FP_importKBLease(self, _cmd, kbData, leaseData, wrapErrorOnlyCompletion(completion, "importSubscriptionKeyBag+lease"));
+    if (!coreFpFairPlayAvailable() || ![kbData isKindOfClass:[NSData class]]) {
+        g_orig_FP_importKBLease(self, _cmd, kbData, leaseData, completion);
+        return;
+    }
+    void (^cb)(NSError *) = completion ? [completion copy] : nil;
+    NSData *kb = [static_cast<NSData *>(kbData) copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        (void)ensureCoreFpStoreAdiProvisioned();
+        uint32_t blen = static_cast<uint32_t>(kb.length);
+        std::vector<uint8_t> payload(4 + blen);
+        memcpy(payload.data(), &blen, 4);
+        if (blen > 0) memcpy(payload.data() + 4, kb.bytes, blen);
+        uint32_t st = 0;
+        std::vector<uint8_t> resp;
+        if (coreFpRpcCall(39 /* FP_SUB_IMPORT_BAG */, 0, payload.data(), static_cast<uint32_t>(payload.size()), &st, nullptr, &resp) &&
+            st == 0) {
+            appendBridgeDiagLine([NSString stringWithFormat:@"FP_SUB_IMPORT_BAG(%uB) OK", blen]);
+            if (cb) cb(nil);
+            return;
+        }
+        int32_t rc = (resp.size() >= 4) ? *reinterpret_cast<const int32_t *>(resp.data()) : -42110;
+        appendBridgeDiagLine([NSString stringWithFormat:@"FP_SUB_IMPORT_BAG(%uB) FAILED st=%u rc=%d", blen, st, rc]);
+        if (cb) cb([NSError errorWithDomain:@"ICFairPlayError" code:rc userInfo:nil]);
+    });
 }
 
 void swz_FP_importKB(id self, SEL _cmd, id kbData, id completion) {
-    g_orig_FP_importKB(self, _cmd, kbData, wrapErrorOnlyCompletion(completion, "importSubscriptionKeyBag"));
+    swz_FP_importKBLease(self, _cmd, kbData, nil, completion);
 }
 
-void appendBridgeDiagLine(NSString *line) {
+id swz_FP_keyStatusForAcct(id self, SEL _cmd, uint64_t accountID, NSError **errorOut) {
+    if (!coreFpFairPlayAvailable()) {
+        return g_orig_FP_keyStatusForAcct(self, _cmd, accountID, errorOut);
+    }
+    uint32_t st = 0;
+    std::vector<uint8_t> resp;
+    if (coreFpRpcCall(41 /* FP_SUB_STATUS */, 0, nullptr, 0, &st, nullptr, &resp) && st == 0 && resp.size() >= 8) {
+        uint32_t count = 0;
+        memcpy(&count, resp.data() + 4, 4);
+        for (uint32_t i = 0; i < count && 8 + (i + 1) * 16 <= resp.size(); ++i) {
+            uint64_t aid = 0;
+            int32_t state = 0;
+            memcpy(&aid, resp.data() + 8 + i * 16, 8);
+            memcpy(&state, resp.data() + 8 + i * 16 + 8, 4);
+            if (aid == accountID) {
+                if (errorOut) *errorOut = nil;
+                return buildKeyStatusObj(aid, state);
+            }
+        }
+        if (errorOut) *errorOut = nil;
+        return buildKeyStatusObj(accountID, 0);
+    }
+    return g_orig_FP_keyStatusForAcct(self, _cmd, accountID, errorOut);
+}
+
+void swz_FP_keyStatusList(id self, SEL _cmd, id completion) {
+    if (!coreFpFairPlayAvailable() || !completion) {
+        g_orig_FP_keyStatusList(self, _cmd, completion);
+        return;
+    }
+    void (^cb)(NSArray *, NSError *) = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint32_t st = 0;
+        std::vector<uint8_t> resp;
+        if (coreFpRpcCall(41 /* FP_SUB_STATUS */, 0, nullptr, 0, &st, nullptr, &resp) && st == 0 && resp.size() >= 8) {
+            uint32_t count = 0;
+            memcpy(&count, resp.data() + 4, 4);
+            NSMutableArray *arr = [NSMutableArray arrayWithCapacity:count];
+            for (uint32_t i = 0; i < count && 8 + (i + 1) * 16 <= resp.size(); ++i) {
+                uint64_t aid = 0;
+                int32_t state = 0;
+                memcpy(&aid, resp.data() + 8 + i * 16, 8);
+                memcpy(&state, resp.data() + 8 + i * 16 + 8, 4);
+                id ks = buildKeyStatusObj(aid, state);
+                if (ks) [arr addObject:ks];
+            }
+            cb(arr, nil);
+            return;
+        }
+        cb(@[], nil);
+    });
+}
+
+void swz_FP_stopLease(id self, SEL _cmd, id completion) {
+    if (!coreFpFairPlayAvailable()) {
+        g_orig_FP_stopLease(self, _cmd, completion);
+        return;
+    }
+    void (^cb)(NSError *) = completion ? [completion copy] : nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint32_t st = 0;
+        std::vector<uint8_t> resp;
+        (void)coreFpRpcCall(42 /* FP_SUB_STOP_LEASE */, 0, nullptr, 0, &st, nullptr, &resp);
+        if (cb) cb(nil);
+    });
+}
+
+static void appendBridgeDiagLine(NSString *line) {
     if (!line || line.length == 0) return;
     NSString *logFile = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-music-bridge.log"];
     int fd = open(logFile.fileSystemRepresentation, O_CREAT | O_WRONLY | O_APPEND, 0644);
@@ -1886,17 +2368,39 @@ void installHooks() {
                                swz_LeaseStatus_takenPrev, &g_orig_LeaseStatus_takenPrev)) {
             ++hookedCount;
         }
-        if (hookInstanceMethod(leaseStatusCls, sel_registerName("hasOnlinePlaybackKeys"),
-                               swz_LeaseStatus_hasOnline, &g_orig_LeaseStatus_hasOnline)) {
+        // Keep hasOnlinePlaybackKeys real so Music.app runs the real subscription keybag
+        // acquisition flow through our native libCoreFP.so ICMusicSubscriptionFairPlayController hooks.
+        (void)g_orig_LeaseStatus_hasOnline;
+        (void)swz_LeaseStatus_hasOnline;
+        Class fpCtrlCls = objc_getClass("ICMusicSubscriptionFairPlayController");
+        if (hookInstanceMethod(fpCtrlCls,
+                               sel_registerName("generateSubscriptionBagRequestWithAccountUniqueIdentifier:transactionType:machineIDData:completionHandler:"),
+                               swz_FP_genBag, &g_orig_FP_genBag)) {
             ++hookedCount;
         }
-        Class fpCtrlCls = objc_getClass("ICMusicSubscriptionFairPlayController");
+        if (hookInstanceMethod(fpCtrlCls,
+                               sel_registerName("generateSubscriptionLeaseRequestWithAccountUniqueID:transactionType:certificateData:assetIDData:completionHandler:"),
+                               swz_FP_genLease, &g_orig_FP_genLease)) {
+            ++hookedCount;
+        }
         if (hookInstanceMethod(fpCtrlCls, sel_registerName("importSubscriptionKeyBagData:leaseInfoData:completionHandler:"),
                                swz_FP_importKBLease, &g_orig_FP_importKBLease)) {
             ++hookedCount;
         }
         if (hookInstanceMethod(fpCtrlCls, sel_registerName("importSubscriptionKeyBagData:completionHandler:"),
                                swz_FP_importKB, &g_orig_FP_importKB)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(fpCtrlCls, sel_registerName("getKeyStatusForAccountUniqueIdentifier:error:"),
+                               swz_FP_keyStatusForAcct, &g_orig_FP_keyStatusForAcct)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(fpCtrlCls, sel_registerName("getKeyStatusListWithCompletionHandler:"),
+                               swz_FP_keyStatusList, &g_orig_FP_keyStatusList)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(fpCtrlCls, sel_registerName("stopSubscriptionLeaseWithCompletion:"),
+                               swz_FP_stopLease, &g_orig_FP_stopLease)) {
             ++hookedCount;
         }
         if (hookInstanceMethod(objc_getClass("ICURLResponse"),

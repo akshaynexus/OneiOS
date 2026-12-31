@@ -52,6 +52,46 @@ _corefp_x18_call8:
     add     sp, sp, #112
     ret
 
+// uint64_t corefp_x18_call11(void *fn, uint64_t a0..a10)
+// On Darwin/AAPCS64 entry: x0=fn, x1=a0..x7=a6, [sp,#0]=a7, [sp,#8]=a8, [sp,#16]=a9, [sp,#24]=a10.
+.globl _corefp_x18_call11
+.p2align 2
+_corefp_x18_call11:
+    ldp     x9, x10, [sp, #0]
+    ldp     x11, x12, [sp, #16]
+    sub     sp, sp, #160
+    stp     x29, x30, [sp, #32]
+    stp     x19, x20, [sp, #48]
+    stp     x1, x2, [sp, #64]
+    stp     x3, x4, [sp, #80]
+    stp     x5, x6, [sp, #96]
+    stp     x7, x9, [sp, #112]
+    stp     x10, x11, [sp, #0]
+    str     x12, [sp, #16]
+    add     x29, sp, #32
+
+    mov     x19, x0
+    mov     x20, x18
+
+    mov     x0, x20
+    bl      _corefp_x18_slot_push
+
+    ldp     x0, x1, [sp, #64]
+    ldp     x2, x3, [sp, #80]
+    ldp     x4, x5, [sp, #96]
+    ldp     x6, x7, [sp, #112]
+    blr     x19
+
+    mov     x18, x20
+    stp     x0, x1, [sp, #128]
+    bl      _corefp_x18_slot_pop
+    ldp     x0, x1, [sp, #128]
+
+    ldp     x19, x20, [sp, #48]
+    ldp     x29, x30, [sp, #32]
+    add     sp, sp, #160
+    ret
+
 // uint64_t corefp_x18_call_with_sentinel(void *fn,
 //                                        uint64_t a0, uint64_t a1,
 //                                        uint64_t sentinel_x18,

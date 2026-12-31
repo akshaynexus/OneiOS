@@ -16,9 +16,11 @@
 #include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ucontext.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -100,6 +102,8 @@ static char g_adi_root[PATH_MAX] = "/private/var/db/unixnu-corefp";
 
 static _Thread_local int g_bionic_errno = 0;
 
+static void corefp_install_linux_svc_trap(void);
+
 static void bionic_init_impl(void) {
     arc4random_buf(&g_bionic_stack_chk_guard, sizeof(g_bionic_stack_chk_guard));
     g_bionic_stack_chk_guard &= ~(uintptr_t)0xffu;
@@ -107,6 +111,7 @@ static void bionic_init_impl(void) {
         g_bionic_stack_chk_guard = (uintptr_t)0x55aa33cc11223300ULL;
     }
     arc4random_buf(g_bionic_at_random, sizeof(g_bionic_at_random));
+    corefp_install_linux_svc_trap();
 }
 
 void corefp_bionic_init(void) {
@@ -2567,6 +2572,162 @@ DECL_TRAMP(fflush);
 DECL_TRAMP(fputc);
 DECL_TRAMP(fwrite);
 DECL_TRAMP(fprintf);
+static struct sigaction g_prev_sigtrap;
+
+static int64_t corefp_linux_svc_dispatch(int64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
+                                         uint64_t a3, uint64_t a4, uint64_t a5) {
+    // Helper: convert shim return (-1 with bionic errno) into Linux raw syscall return (-linux_errno).
+    int64_t r = 0;
+    switch (nr) {
+        case 34: { // mkdirat(dirfd, path, mode)
+            int dirfd = (int)(int32_t)a0;
+            const char *path = (const char *)(uintptr_t)a1;
+            if (dirfd == -100) { // AT_FDCWD
+                r = corefp_shim_mkdir(path, (mode_t)a2);
+            } else {
+                r = mkdirat(dirfd, path, (mode_t)a2);
+                if (r < 0) set_bionic_linux_errno(errno);
+            }
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        }
+        case 35: { // unlinkat(dirfd, path, flags)
+            int dirfd = (int)(int32_t)a0;
+            const char *path = (const char *)(uintptr_t)a1;
+            int flags = (int)(int32_t)a2;
+            if (dirfd == -100 && (flags & 0x200) == 0) {
+                r = corefp_shim_unlink(path);
+            } else {
+                char translated[PATH_MAX];
+                const char *tp = (dirfd == -100 && corefp_bionic_translate_path(path, translated, sizeof(translated)) == 0)
+                                     ? translated
+                                     : path;
+                r = (flags & 0x200) ? rmdir(tp) : unlinkat(dirfd == -100 ? AT_FDCWD : dirfd, tp, 0);
+                if (r < 0) set_bionic_linux_errno(errno);
+            }
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        }
+        case 46: // ftruncate(fd, len)
+            r = corefp_shim_ftruncate((int)(int32_t)a0, (off_t)a1);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 48: // faccessat(dirfd, path, mode, flags)
+            r = corefp_shim_access((const char *)(uintptr_t)a1, (int)(int32_t)a2);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 56: // openat(dirfd, path, flags, mode)
+            r = corefp_shim_openat((int)(int32_t)a0, (const char *)(uintptr_t)a1, (int)(int32_t)a2, (mode_t)a3);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 57: // close(fd)
+            r = corefp_shim_close((int)(int32_t)a0);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 62: // lseek(fd, off, whence)
+            r = (int64_t)corefp_shim_lseek((int)(int32_t)a0, (off_t)a1, (int)(int32_t)a2);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 63: // read(fd, buf, count)
+            r = (int64_t)corefp_shim_read((int)(int32_t)a0, (void *)(uintptr_t)a1, (size_t)a2);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 64: // write(fd, buf, count)
+            r = (int64_t)corefp_shim_write((int)(int32_t)a0, (const void *)(uintptr_t)a1, (size_t)a2);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 67: // pread64(fd, buf, count, off)
+            r = (int64_t)corefp_shim_pread((int)(int32_t)a0, (void *)(uintptr_t)a1, (size_t)a2, (off_t)a3);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 68: // pwrite64(fd, buf, count, off)
+            r = (int64_t)pwrite((int)(int32_t)a0, (const void *)(uintptr_t)a1, (size_t)a2, (off_t)a3);
+            if (r < 0) {
+                set_bionic_linux_errno(errno);
+                return -(int64_t)*corefp_shim___errno();
+            }
+            return r;
+        case 79: // newfstatat(dirfd, path, statbuf, flags)
+            r = corefp_shim_fstatat((int)(int32_t)a0, (const char *)(uintptr_t)a1,
+                                    (void *)(uintptr_t)a2, (int)(int32_t)a3);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 80: // fstat(fd, statbuf)
+            r = corefp_shim_fstat((int)(int32_t)a0, (void *)(uintptr_t)a1);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 82: // fsync(fd)
+            r = fsync((int)(int32_t)a0);
+            if (r < 0) {
+                set_bionic_linux_errno(errno);
+                return -(int64_t)*corefp_shim___errno();
+            }
+            return 0;
+        case 113: // clock_gettime(clk, tp)
+            r = corefp_shim_clock_gettime((int)(int32_t)a0, (struct timespec *)(uintptr_t)a1);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 169: // gettimeofday(tv, tz)
+            r = corefp_shim_gettimeofday((corefp_linux_timeval_t *)(uintptr_t)a0, (void *)(uintptr_t)a1);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 172: // getpid
+            return (int64_t)getpid();
+        case 174: // getuid
+            return (int64_t)getuid();
+        case 175: // geteuid
+            return (int64_t)geteuid();
+        case 178: { // gettid
+            uint64_t tid = 0;
+            (void)pthread_threadid_np(NULL, &tid);
+            return (int64_t)(tid & 0x7fffffffu);
+        }
+        case 215: // munmap
+            r = corefp_shim_munmap((void *)(uintptr_t)a0, (size_t)a1);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 222: { // mmap
+            void *p = corefp_shim_mmap((void *)(uintptr_t)a0, (size_t)a1, (int)(int32_t)a2,
+                                       (int)(int32_t)a3, (int)(int32_t)a4, (off_t)a5);
+            if (p == MAP_FAILED) {
+                return -(int64_t)*corefp_shim___errno();
+            }
+            return (int64_t)(uintptr_t)p;
+        }
+        case 226: // mprotect
+            r = corefp_shim_mprotect((void *)(uintptr_t)a0, (size_t)a1, (int)(int32_t)a2);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 276: // renameat2(olddirfd, oldpath, newdirfd, newpath, flags)
+            r = corefp_shim_rename((const char *)(uintptr_t)a1, (const char *)(uintptr_t)a3);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        case 278: // getrandom(buf, buflen, flags)
+            r = (int64_t)corefp_shim_getrandom((void *)(uintptr_t)a0, (size_t)a1, (unsigned int)a2);
+            return (r < 0) ? -(int64_t)*corefp_shim___errno() : r;
+        default:
+            fprintf(stderr, "corefp-helper: unhandled Linux inline svc #%lld\n", (long long)nr);
+            return -38; // -ENOSYS
+    }
+}
+
+static void corefp_sigtrap_handler(int sig, siginfo_t *info, void *uctx) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    if (uc && uc->uc_mcontext) {
+        uint64_t pc = uc->uc_mcontext->__ss.__pc;
+        if (pc != 0 && (pc & 3u) == 0 && *(const uint32_t *)(uintptr_t)pc == 0xd42a0000u) {
+            uint64_t *x = uc->uc_mcontext->__ss.__x;
+            int64_t ret = corefp_linux_svc_dispatch((int64_t)x[8], x[0], x[1], x[2], x[3], x[4], x[5]);
+            x[0] = (uint64_t)ret;
+            uc->uc_mcontext->__ss.__pc = pc + 4u;
+            return;
+        }
+    }
+    if (g_prev_sigtrap.sa_flags & SA_SIGINFO) {
+        if (g_prev_sigtrap.sa_sigaction) {
+            g_prev_sigtrap.sa_sigaction(sig, info, uctx);
+            return;
+        }
+    } else if (g_prev_sigtrap.sa_handler != SIG_DFL && g_prev_sigtrap.sa_handler != SIG_IGN) {
+        g_prev_sigtrap.sa_handler(sig);
+        return;
+    }
+    signal(SIGTRAP, SIG_DFL);
+    raise(SIGTRAP);
+}
+
+static void corefp_install_linux_svc_trap(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = corefp_sigtrap_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGTRAP, &sa, &g_prev_sigtrap);
+}
+
 static int corefp_qsort_cmp_thunk(void *ctx, const void *a, const void *b) {
     return (int)(int64_t)corefp_x18_call2(ctx, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)b);
 }

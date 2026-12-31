@@ -64,6 +64,19 @@ uint64_t corefp_x18_call8(void *fn,
                           uint64_t a6,
                           uint64_t a7);
 
+uint64_t corefp_x18_call11(void *fn,
+                           uint64_t a0,
+                           uint64_t a1,
+                           uint64_t a2,
+                           uint64_t a3,
+                           uint64_t a4,
+                           uint64_t a5,
+                           uint64_t a6,
+                           uint64_t a7,
+                           uint64_t a8,
+                           uint64_t a9,
+                           uint64_t a10);
+
 // Test helper: temporarily sets x18 = sentinel_x18, calls corefp_x18_call8(fn, a0, a1, ...),
 // captures x18 immediately after return into *out_x18_after, and restores original x18.
 uint64_t corefp_x18_call_with_sentinel(void *fn,
