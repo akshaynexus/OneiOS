@@ -1237,6 +1237,30 @@ void handle_status(int fd) {
   reply_json(fd, 200, "OK", d);
 }
 
+void notify_sapd_reload_scinfo() {
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s < 0) return;
+  struct timeval tv{};
+  tv.tv_sec = 2;
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  struct sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(8099);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
+    static const char kReq[] =
+        "POST /fairplay/reload-scinfo HTTP/1.1\r\n"
+        "Host: 127.0.0.1:8099\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n";
+    (void)send(s, kReq, sizeof(kReq) - 1, 0);
+    char buf[128];
+    (void)recv(s, buf, sizeof(buf), 0);
+  }
+  close(s);
+}
+
 void handle_import(int fd, HttpRequest& rq) {
   bool replace = query_param(rq.query, "replace") == "1";
   std::string err;
@@ -1255,6 +1279,9 @@ void handle_import(int fd, HttpRequest& rq) {
                                           @"error": [NSString stringWithUTF8String:err.c_str()]});
     logf("IMPORT failed kind=%s bytes=%zu", kind, body_size);
     return;
+  }
+  if (strcmp(kind, "authorization") == 0) {
+    std::thread(notify_sapd_reload_scinfo).detach();
   }
   logf("IMPORT ok kind=%s bytes=%zu", kind, body_size);
   reply_json(fd, 200, "OK", @{@"ok": @YES, @"kind": [NSString stringWithUTF8String:kind]});

@@ -287,8 +287,15 @@ On native iKernel, `fpdec` (`oneios-anisetted`, `RW_FPDEC_BACKEND_AUTO`) registe
 emulated `/dev/oneios_fp` ioctls (`runtime/ikernel/src/fairplay_keys.rs`, matching
 `FairPlayPagerCore.h`), and the loader decrypts a `cryptid=1` Mach-O in RAM when a registered key set matches
 its `(dev, ino, file_size, slice_offset, cpu_type/subtype)` and crypt range; without keys it still logs and
-fails with `ENOEXEC`. `FairPlayIOKit` selector 40 (`fairplaydeviceidentityd`, 32-byte in/out) now answers a
-stable per-device derived value instead of `0xe00002c7`. Host-tested only; not booted.
+fails with `ENOEXEC`. `FairPlayIOKit` selector 40 (`fairplaydeviceidentityd`, 32-byte in/out) answers a
+stable per-device derived value instead of `0xe00002c7`, and `iokit/fairplay.rs` also publishes
+`com_apple_driver_KeyDeliveryIOKit` (`com_apple_driver_KeyDeliveryIOKitUserClient`) beside `AvpFairPlayDriver`
+for `lskdP7d` (`appleid.rs` tracks `lskdP7d` and `lskdd` lookups and exits). In `sapd`, the paired Unicorn
+`fairplayd` VFS (`tools/sapd/corefp/nac_arm64.cpp`, `tools/sapd/src/fairplay_rt.rs`) persists `/var/db/fpsd/SC Info`,
+`adi`, and `dvp` files under `<SAPD_HOME>/fpsd-vfs` (or `$ONEIOS_FPSD_VFS_DIR`), normalizes `/private/var/` to
+`/var/`, implements `_lseek`/`_pread`/`_pwrite`/`_rename`/`_access`/`_fsync`, seeds `SC Info.sidb`/`SC Info.sids`
+from an imported `IPATFPA1` `.fpauth` file when present, and exposes `POST /fairplay/reload-scinfo` (called by
+`oneios-fairplayd` after importing `.fpauth`). Host-tested only; not booted.
 
 Signing happens on the phone's own Wi-Fi (sapd does the small SAP setup handshake with Apple once, then
 signs from then on; the NAC engine does the iCloud qualify handshake and re-establishes its session every

@@ -311,6 +311,17 @@ impl Service {
         Ok(out)
     }
 
+    fn fairplay_reload_scinfo(&self) -> Result<usize, SignError> {
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        let fpauth = crate::fairplay_rt::resolve_fpauth_path();
+        if !fpauth.is_file() {
+            return Ok(0);
+        }
+        rt.seed_from_fpauth_path(&fpauth).map_err(SignError::Sign)
+    }
+
     fn fairplay_prebuild(&self) {
         let Ok(mut guard) = self.fairplay.lock() else { return };
         if guard.runtime.is_some() || guard.degraded.is_some() {
@@ -624,6 +635,18 @@ impl Service {
                 Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
                 Err(SignError::Sign(e)) => {
                     log(&format!("fairplay-iokit({} bytes) failed: {e:#}", body.len()));
+                    self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                }
+            },
+            ("POST", "/fairplay/reload-scinfo") => match self.fairplay_reload_scinfo() {
+                Ok(n) => {
+                    log(&format!("fairplay-reload-scinfo: seeded {n} SC Info file(s)"));
+                    self.respond_bytes(&mut stream, 200, "application/json", format!("{{\"seeded\":{n}}}").as_bytes())
+                }
+                Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                Err(SignError::Sign(e)) => {
+                    log(&format!("fairplay-reload-scinfo failed: {e:#}"));
                     self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                 }
             },

@@ -68,6 +68,21 @@ extern "C" {
         err_cap: usize,
     ) -> c_int;
     fn oneios_fairplay_rt_last_trace(rt: *mut c_void, out_buf: *mut c_char, out_cap: usize) -> usize;
+    fn oneios_fairplay_rt_set_vfs_dir(
+        rt: *mut c_void,
+        dir_path: *const c_char,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn oneios_fairplay_rt_seed_vfs_file(
+        rt: *mut c_void,
+        guest_path: *const c_char,
+        data: *const u8,
+        len: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn oneios_fairplay_rt_vfs_file_count(rt: *mut c_void) -> usize;
     fn oneios_fairplay_rt_iokit_call(
         rt: *mut c_void,
         selector: u32,
@@ -211,13 +226,102 @@ fn default_host_uuid() -> [u8; 16] {
     *b"OneiOSFP26A434\x00\x01"
 }
 
+/// Parsed `IPATFPA1` (`.fpauth`) export containing the 6-byte hardware binding
+/// and 1..2 `SC Info` authorization database blobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FpAuthBundle {
+    pub hardware: [u8; 6],
+    pub databases: Vec<Vec<u8>>,
+}
+
+const FPAUTH_MAGIC: &[u8; 8] = b"IPATFPA1";
+const FPAUTH_MAX_DB_BYTES: usize = 4 << 20;
+const DEFAULT_FPAUTH_PATH: &str = "/private/var/oneios/fairplay/authorization.fpauth";
+
+/// Parse an `IPATFPA1` (`.fpauth`) authorization export.
+pub fn parse_fpauth_scinfo(bytes: &[u8]) -> crate::Result<FpAuthBundle> {
+    if bytes.len() < 15 || &bytes[..8] != FPAUTH_MAGIC {
+        bail!("invalid IPATFPA1 .fpauth magic or header");
+    }
+    let mut hardware = [0u8; 6];
+    hardware.copy_from_slice(&bytes[8..14]);
+    let count = bytes[14] as usize;
+    if count == 0 || count > 2 {
+        bail!("invalid .fpauth database count: {count}");
+    }
+    let mut pos = 15usize;
+    let mut databases = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 4 > bytes.len() {
+            bail!("truncated .fpauth database length");
+        }
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if len == 0 || len > FPAUTH_MAX_DB_BYTES || pos + len > bytes.len() {
+            bail!("invalid .fpauth database bounds: {len}");
+        }
+        databases.push(bytes[pos..pos + len].to_vec());
+        pos += len;
+    }
+    if pos != bytes.len() {
+        bail!("unexpected trailing bytes in .fpauth ({} extra)", bytes.len() - pos);
+    }
+    Ok(FpAuthBundle { hardware, databases })
+}
+
+/// Resolve the persistent VFS backing directory for Unicorn `fairplayd` (`/var/db/fpsd/SC Info`, `adi`, `dvp`).
+pub fn resolve_vfs_dir(home_override: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Ok(env_dir) = std::env::var("ONEIOS_FPSD_VFS_DIR") {
+        if !env_dir.is_empty() {
+            return Some(std::path::PathBuf::from(env_dir));
+        }
+    }
+    if let Some(home) = home_override {
+        return Some(home.join("fpsd-vfs"));
+    }
+    if let Ok(sapd_home) = std::env::var("SAPD_HOME") {
+        if !sapd_home.is_empty() {
+            return Some(std::path::PathBuf::from(sapd_home).join("fpsd-vfs"));
+        }
+    }
+    Some(std::path::PathBuf::from("/private/var/oneios/sapd-home/fpsd-vfs"))
+}
+
+/// Resolve the path to an imported `IPATFPA1` `.fpauth` file (if any).
+pub fn resolve_fpauth_path() -> std::path::PathBuf {
+    if let Ok(env_path) = std::env::var("ONEIOS_FPAUTH_PATH") {
+        if !env_path.is_empty() {
+            return std::path::PathBuf::from(env_path);
+        }
+    }
+    std::path::PathBuf::from(DEFAULT_FPAUTH_PATH)
+}
+
 impl FairPlayRuntime {
     /// Load verified `fairplayd_26A434` + `FairPlayIOKit_26A434` from `fp-engines`
     /// and boot the paired Unicorn ARM64 runtime.
     pub fn open(home_override: Option<&Path>) -> crate::Result<Self> {
         let (fp_bytes, kext_bytes) = load_images(home_override)?;
         let uuid = default_host_uuid();
-        Self::from_bytes(&fp_bytes, &kext_bytes, Some(&uuid))
+        let rt = Self::from_bytes(&fp_bytes, &kext_bytes, Some(&uuid))?;
+        if let Some(vfs_dir) = resolve_vfs_dir(home_override) {
+            if let Err(e) = rt.set_vfs_dir(&vfs_dir) {
+                eprintln!("sapd[fairplay]: warning: persistent fpsd-vfs disabled ({}): {e:#}", vfs_dir.display());
+            }
+        }
+        let fpauth = resolve_fpauth_path();
+        if fpauth.is_file() {
+            match rt.seed_from_fpauth_path(&fpauth) {
+                Ok(n) if n > 0 => {
+                    eprintln!("sapd[fairplay]: seeded {n} SC Info file(s) from {}", fpauth.display());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("sapd[fairplay]: warning: failed to seed SC Info from {}: {e:#}", fpauth.display());
+                }
+            }
+        }
+        Ok(rt)
     }
 
     /// Boot the paired Unicorn ARM64 runtime directly from verified image bytes.
@@ -356,6 +460,66 @@ impl FairPlayRuntime {
         Ok(reply)
     }
 
+    /// Back the Unicorn `fairplayd` VFS with a persistent host directory and load existing files.
+    pub fn set_vfs_dir(&self, dir: &Path) -> crate::Result<()> {
+        let dir_c = std::ffi::CString::new(dir.to_string_lossy().as_bytes())
+            .context("FairPlay VFS directory contains NUL byte")?;
+        let mut err_buf = [0 as c_char; 512];
+        // SAFETY: `self.raw` is a live runtime handle; CString and error buffer remain valid.
+        let rc =
+            unsafe { oneios_fairplay_rt_set_vfs_dir(self.raw, dir_c.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
+        if rc != 0 {
+            let detail = c_err_string(&err_buf);
+            bail!("FairPlay set_vfs_dir failed: {}", if detail.is_empty() { "unknown error" } else { &detail });
+        }
+        Ok(())
+    }
+
+    /// Seed a file into the Unicorn `fairplayd` VFS (and persist it when a VFS directory is set).
+    pub fn seed_vfs_file(&self, guest_path: &str, data: &[u8]) -> crate::Result<()> {
+        let path_c = std::ffi::CString::new(guest_path).context("FairPlay VFS guest path contains NUL byte")?;
+        let mut err_buf = [0 as c_char; 512];
+        // SAFETY: `self.raw` is live; pointers stay valid for the call duration.
+        let rc = unsafe {
+            oneios_fairplay_rt_seed_vfs_file(
+                self.raw,
+                path_c.as_ptr(),
+                if data.is_empty() { ptr::null() } else { data.as_ptr() },
+                data.len(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            let detail = c_err_string(&err_buf);
+            bail!("FairPlay seed_vfs_file failed: {}", if detail.is_empty() { "unknown error" } else { &detail });
+        }
+        Ok(())
+    }
+
+    /// Parse an `IPATFPA1` `.fpauth` file and seed its `SC Info` database(s) into the Unicorn `fairplayd` VFS.
+    pub fn seed_from_fpauth_path(&self, path: &Path) -> crate::Result<usize> {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let bundle = parse_fpauth_scinfo(&bytes)?;
+        let mut seeded = 0usize;
+        if let Some(primary) = bundle.databases.first() {
+            self.seed_vfs_file("/var/db/fpsd/SC Info/SC Info.sidb", primary)?;
+            self.seed_vfs_file("/Users/Shared/SC Info/SC Info.sidb", primary)?;
+            seeded += 2;
+        }
+        if let Some(secondary) = bundle.databases.get(1) {
+            self.seed_vfs_file("/var/db/fpsd/SC Info/SC Info.sids", secondary)?;
+            seeded += 1;
+        }
+        Ok(seeded)
+    }
+
+    /// Return the number of files currently present in the Unicorn `fairplayd` VFS.
+    pub fn vfs_file_count(&self) -> usize {
+        // SAFETY: `self.raw` is a live runtime handle.
+        unsafe { oneios_fairplay_rt_vfs_file_count(self.raw) }
+    }
+
     /// Return a concise summary of VFS / IOKit events observed during the last RPC.
     pub fn last_trace(&self) -> String {
         let mut buf = [0 as c_char; 1024];
@@ -453,6 +617,41 @@ pub fn emulate_ioaes(src: &[u8], iv: &[u8; 16], op: u32, key_data: &[u8; 40]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_fpauth_scinfo_accepts_one_and_two_databases_and_rejects_malformed() {
+        let mut one = Vec::new();
+        one.extend_from_slice(b"IPATFPA1");
+        one.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        one.push(1);
+        one.extend_from_slice(&4u32.to_le_bytes());
+        one.extend_from_slice(b"SIDB");
+        let parsed = parse_fpauth_scinfo(&one).expect("valid 1-db fpauth");
+        assert_eq!(parsed.hardware, [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        assert_eq!(parsed.databases, vec![b"SIDB".to_vec()]);
+
+        let mut two = Vec::new();
+        two.extend_from_slice(b"IPATFPA1");
+        two.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        two.push(2);
+        two.extend_from_slice(&4u32.to_le_bytes());
+        two.extend_from_slice(b"SIDB");
+        two.extend_from_slice(&4u32.to_le_bytes());
+        two.extend_from_slice(b"SIDS");
+        let parsed2 = parse_fpauth_scinfo(&two).expect("valid 2-db fpauth");
+        assert_eq!(parsed2.databases.len(), 2);
+        assert_eq!(parsed2.databases[1], b"SIDS");
+
+        // Reject bad magic, bad count, truncated payload, and trailing bytes.
+        assert!(parse_fpauth_scinfo(b"BADMAGIC1234567").is_err());
+        let mut bad_count = one.clone();
+        bad_count[14] = 0;
+        assert!(parse_fpauth_scinfo(&bad_count).is_err());
+        let mut trailing = one.clone();
+        trailing.push(0);
+        assert!(parse_fpauth_scinfo(&trailing).is_err());
+        assert!(parse_fpauth_scinfo(&one[..one.len() - 1]).is_err());
+    }
 
     #[test]
     fn ioaes_zero_key_cbc_roundtrip_and_nist_vector() {

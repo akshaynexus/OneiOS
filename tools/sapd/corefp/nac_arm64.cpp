@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <exception>
 #include <fcntl.h>
 #include <functional>
@@ -40,6 +41,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -3377,6 +3379,133 @@ class FairPlayShims {
     }
 
     void set_host_uuid(const std::array<uint8_t, 16> &uuid) { host_uuid_ = uuid; }
+    static std::string canonical_vfs_path(std::string p) {
+        while (p.size() > 1 && p.back() == '/') p.pop_back();
+        if (p == "/private/var") return "/var";
+        if (p.rfind("/private/var/", 0) == 0) return p.substr(8);
+        if (p == "/private/tmp") return "/tmp";
+        if (p.rfind("/private/tmp/", 0) == 0) return p.substr(8);
+        return p;
+    }
+    bool vfs_host_path(const std::string &guest_path, std::string &out_host) const {
+        if (vfs_dir_.empty()) return false;
+        std::string c = canonical_vfs_path(guest_path);
+        if (c.empty() || c[0] != '/' || c.find('\0') != std::string::npos) return false;
+        size_t pos = 1;
+        while (pos <= c.size()) {
+            size_t slash = c.find('/', pos);
+            std::string seg = (slash == std::string::npos) ? c.substr(pos) : c.substr(pos, slash - pos);
+            if (seg == "..") return false;
+            if (slash == std::string::npos) break;
+            pos = slash + 1;
+        }
+        out_host = vfs_dir_ + c;
+        return true;
+    }
+    static bool ensure_host_dir_recursive(const std::string &dir) {
+        if (dir.empty()) return false;
+        struct stat st {};
+        if (::stat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+        size_t slash = dir.find_last_of('/');
+        if (slash != std::string::npos && slash > 0) {
+            if (!ensure_host_dir_recursive(dir.substr(0, slash))) return false;
+        }
+        if (::mkdir(dir.c_str(), 0700) == 0) return true;
+        return errno == EEXIST && ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    }
+    void persist_vfs_file(const std::string &guest_path, const Bytes &data) const {
+        std::string host;
+        if (!vfs_host_path(guest_path, host)) return;
+        size_t slash = host.find_last_of('/');
+        if (slash != std::string::npos && slash > 0) {
+            if (!ensure_host_dir_recursive(host.substr(0, slash))) return;
+        }
+        std::string tmp = host + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+        int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return;
+        size_t off = 0;
+        bool ok = true;
+        while (off < data.size()) {
+            ssize_t w = ::write(fd, data.data() + off, data.size() - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                ok = false;
+                break;
+            }
+            off += static_cast<size_t>(w);
+        }
+        if (ok) (void)::fchmod(fd, 0600);
+        ::close(fd);
+        if (!ok || ::rename(tmp.c_str(), host.c_str()) != 0) {
+            (void)::unlink(tmp.c_str());
+        }
+    }
+    void remove_persisted_vfs_file(const std::string &guest_path) const {
+        std::string host;
+        if (!vfs_host_path(guest_path, host)) return;
+        (void)::unlink(host.c_str());
+    }
+    void load_vfs_dir_recursive(const std::string &host_dir, const std::string &guest_prefix) {
+        DIR *d = ::opendir(host_dir.c_str());
+        if (!d) return;
+        struct dirent *de = nullptr;
+        while ((de = ::readdir(d)) != nullptr) {
+            const char *name = de->d_name;
+            if (!name || name[0] == '\0' || std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) continue;
+            std::string hpath = host_dir + "/" + name;
+            std::string gpath = canonical_vfs_path(guest_prefix + "/" + name);
+            struct stat st {};
+            if (::lstat(hpath.c_str(), &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                vfs_dirs_.insert(gpath);
+                load_vfs_dir_recursive(hpath, gpath);
+            } else if (S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_size <= (4LL << 20)) {
+                // Skip orphaned temporary files from interrupted writes.
+                std::string nstr(name);
+                if (nstr.find(".tmp.") != std::string::npos) continue;
+                int fd = ::open(hpath.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) continue;
+                Bytes buf(static_cast<size_t>(st.st_size));
+                size_t got = 0;
+                bool ok = true;
+                while (got < buf.size()) {
+                    ssize_t r = ::read(fd, buf.data() + got, buf.size() - got);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) {
+                        ok = false;
+                        break;
+                    }
+                    got += static_cast<size_t>(r);
+                }
+                ::close(fd);
+                if (ok) adi_files_[gpath] = std::move(buf);
+            }
+        }
+        ::closedir(d);
+    }
+    void set_vfs_dir(const std::string &dir_path) {
+        std::string clean = dir_path;
+        while (clean.size() > 1 && clean.back() == '/') clean.pop_back();
+        if (clean.empty()) return;
+        if (!ensure_host_dir_recursive(clean)) {
+            bail("cannot create FairPlay VFS directory: " + clean);
+        }
+        vfs_dir_ = std::move(clean);
+        load_vfs_dir_recursive(vfs_dir_, "");
+    }
+    void seed_vfs_file(const std::string &guest_path, ByteSpan data) {
+        std::string c = canonical_vfs_path(guest_path);
+        if (c.empty() || c[0] != '/') bail("invalid FairPlay VFS guest path");
+        if (data.size() > (4u << 20)) bail("FairPlay VFS seed file exceeds 4 MiB limit");
+        size_t slash = c.find_last_of('/');
+        if (slash != std::string::npos && slash > 0) {
+            vfs_dirs_.insert(c.substr(0, slash));
+        }
+        Bytes copy(data.begin(), data.end());
+        persist_vfs_file(c, copy);
+        adi_files_[std::move(c)] = std::move(copy);
+    }
+    size_t vfs_file_count() const { return adi_files_.size(); }
     void set_fairplay_handler(FairPlayIoHandler h) { fairplay_handler_ = std::move(h); }
     void set_mach_rpc_handler(FairPlayMachRpcHandler h) { mach_rpc_handler_ = std::move(h); }
 
@@ -4904,8 +5033,7 @@ class FairPlayShims {
             if (s.errno_ != 0) wr32(ctx, s.errno_, err);
         };
         auto norm_vfs_path = [](std::string p) -> std::string {
-            while (p.size() > 1 && p.back() == '/') p.pop_back();
-            return p;
+            return FairPlayShims::canonical_vfs_path(std::move(p));
         };
         auto is_vfs_dir = [](const FairPlayShims &s, const std::string &path) -> bool {
             static constexpr const char *kDirs[] = {
@@ -4968,6 +5096,16 @@ class FairPlayShims {
                         set_errno(ctx, s, 0);
                         ctx.reg_write(kRegX0, 0);
                     });
+        add_fn("_access", [norm_vfs_path, is_vfs_dir, set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string path = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
+            if (is_vfs_dir(s, path) || s.adi_files_.count(path) > 0) {
+                set_errno(ctx, s, 0);
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            set_errno(ctx, s, 2);  // ENOENT
+            ctx.reg_write(kRegX0, UINT64_MAX);
+        });
         add_aliases({"_open", "_open$UNIX2003"},
                     [norm_vfs_path, is_vfs_dir, is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
                         std::string path = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
@@ -4987,9 +5125,11 @@ class FairPlayShims {
                                     return;
                                 }
                                 s.adi_files_[path] = Bytes{};
+                                s.persist_vfs_file(path, s.adi_files_[path]);
                                 s.append_rpc_trace("creat(" + path + ")");
                             } else if ((flags & 0x400u) != 0) {  // O_TRUNC
                                 it->second.clear();
+                                s.persist_vfs_file(path, it->second);
                             }
                             uint64_t fd = s.next_fd_++;
                             s.open_fds_[fd] = OpenFd{path, 0};
@@ -5010,6 +5150,47 @@ class FairPlayShims {
             s.open_fds_.erase(arg(ctx, 0));
             ctx.reg_write(kRegX0, 0);
         });
+        add_aliases({"_fsync", "_fdatasync"}, [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it != s.open_fds_.end()) {
+                auto fit = s.adi_files_.find(it->second.path);
+                if (fit != s.adi_files_.end()) s.persist_vfs_file(fit->first, fit->second);
+            }
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_lseek", [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);  // EBADF
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            int64_t off = static_cast<int64_t>(arg(ctx, 1));
+            int whence = static_cast<int>(arg(ctx, 2));
+            const Bytes &data = s.adi_files_[it->second.path];
+            int64_t base = 0;
+            if (whence == 0) {
+                base = 0;
+            } else if (whence == 1) {
+                base = static_cast<int64_t>(it->second.offset);
+            } else if (whence == 2) {
+                base = static_cast<int64_t>(data.size());
+            } else {
+                set_errno(ctx, s, 22);  // EINVAL
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            int64_t next = base + off;
+            if (next < 0) {
+                set_errno(ctx, s, 22);  // EINVAL
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            it->second.offset = static_cast<size_t>(next);
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, static_cast<uint64_t>(next));
+        });
         add_fn("_fstat", [write_darwin_stat, set_errno](const HookContext &ctx, FairPlayShims &s) {
             auto it = s.open_fds_.find(arg(ctx, 0));
             if (it == s.open_fds_.end()) {
@@ -5029,7 +5210,7 @@ class FairPlayShims {
                 return;
             }
             uint64_t len = arg(ctx, 1);
-            if (len > (1ULL << 20)) {
+            if (len > (4ULL << 20)) {
                 set_errno(ctx, s, 22);
                 ctx.reg_write(kRegX0, UINT64_MAX);
                 return;
@@ -5037,6 +5218,7 @@ class FairPlayShims {
             Bytes &data = s.adi_files_[it->second.path];
             data.resize(static_cast<size_t>(len), 0);
             if (it->second.offset > data.size()) it->second.offset = data.size();
+            s.persist_vfs_file(it->second.path, data);
             set_errno(ctx, s, 0);
             ctx.reg_write(kRegX0, 0);
         });
@@ -5059,6 +5241,29 @@ class FairPlayShims {
             set_errno(ctx, s, 0);
             ctx.reg_write(kRegX0, n);
         });
+        add_aliases({"_pread", "_pread$UNIX2003"}, [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            uint64_t buf = arg(ctx, 1);
+            size_t req = checked_sz(arg(ctx, 2));
+            int64_t off = static_cast<int64_t>(arg(ctx, 3));
+            if (off < 0) {
+                set_errno(ctx, s, 22);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            const Bytes &data = s.adi_files_[it->second.path];
+            size_t uoff = static_cast<size_t>(off);
+            size_t rem = (uoff < data.size()) ? (data.size() - uoff) : 0;
+            size_t n = std::min(req, rem);
+            if (n != 0) ctx.mem_write(buf, ByteSpan(data.data() + uoff, n));
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, n);
+        });
         add_fn("_write", [set_errno](const HookContext &ctx, FairPlayShims &s) {
             auto it = s.open_fds_.find(arg(ctx, 0));
             if (it == s.open_fds_.end()) {
@@ -5073,12 +5278,56 @@ class FairPlayShims {
             if (it->second.offset + n > data.size()) data.resize(it->second.offset + n, 0);
             if (n != 0) std::memcpy(data.data() + it->second.offset, chunk.data(), n);
             it->second.offset += n;
+            s.persist_vfs_file(it->second.path, data);
             set_errno(ctx, s, 0);
             ctx.reg_write(kRegX0, n);
         });
-        add_fn("_unlink", [is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
-            std::string path = read_cstr(ctx, arg(ctx, 0));
+        add_aliases({"_pwrite", "_pwrite$UNIX2003"}, [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            uint64_t buf = arg(ctx, 1);
+            size_t n = checked_sz(arg(ctx, 2));
+            int64_t off = static_cast<int64_t>(arg(ctx, 3));
+            if (off < 0) {
+                set_errno(ctx, s, 22);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            size_t uoff = static_cast<size_t>(off);
+            Bytes chunk = n ? ctx.mem_read(buf, n) : Bytes{};
+            Bytes &data = s.adi_files_[it->second.path];
+            if (uoff + n > data.size()) data.resize(uoff + n, 0);
+            if (n != 0) std::memcpy(data.data() + uoff, chunk.data(), n);
+            s.persist_vfs_file(it->second.path, data);
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, n);
+        });
+        add_fn("_rename", [norm_vfs_path, is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string src = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
+            std::string dst = norm_vfs_path(read_cstr(ctx, arg(ctx, 1)));
+            auto it = s.adi_files_.find(src);
+            if (!is_vfs_allowed(dst) || it == s.adi_files_.end()) {
+                set_errno(ctx, s, 2);  // ENOENT
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            Bytes data = std::move(it->second);
+            s.adi_files_.erase(it);
+            s.remove_persisted_vfs_file(src);
+            s.persist_vfs_file(dst, data);
+            s.adi_files_[dst] = std::move(data);
+            s.append_rpc_trace("rename(" + src + "->" + dst + ")");
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_unlink", [norm_vfs_path, is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string path = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
             if (is_vfs_allowed(path) && s.adi_files_.erase(path) > 0) {
+                s.remove_persisted_vfs_file(path);
                 set_errno(ctx, s, 0);
                 ctx.reg_write(kRegX0, 0);
                 return;
@@ -5784,6 +6033,7 @@ class FairPlayShims {
     FairPlayMachRpcHandler mach_rpc_handler_;
     std::array<uint8_t, 16> host_uuid_ = {0x4f, 0x6e, 0x65, 0x69, 0x4f, 0x53, 0x46, 0x50,
                                           0x26, 0x41, 0x34, 0x33, 0x34, 0x00, 0x00, 0x01};
+    std::string vfs_dir_;
     std::unordered_map<std::string, Bytes> adi_files_;
     uint64_t aes_vtable_ = 0;
     uint64_t aes_service_ = 0;
@@ -6250,6 +6500,21 @@ class FairPlayRuntime {
         return fairplay_ ? fairplay_->shims().rpc_trace() : std::string();
     }
 
+    void set_vfs_dir(const std::string &dir_path) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fairplay_) fairplay_->shims().set_vfs_dir(dir_path);
+    }
+
+    void seed_vfs_file(const std::string &guest_path, ByteSpan data) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fairplay_) fairplay_->shims().seed_vfs_file(guest_path, data);
+    }
+
+    size_t vfs_file_count() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return fairplay_ ? fairplay_->shims().vfs_file_count() : 0;
+    }
+
     FairPlayIoReply iokit_call(uint32_t selector, ByteSpan input, ByteSpan indirect, size_t out_cap) {
         std::lock_guard<std::mutex> lk(mu_);
         Bytes in_vec(input.begin(), input.end());
@@ -6598,6 +6863,57 @@ size_t oneios_fairplay_rt_last_trace(void *rt, char *out_buf, size_t out_cap) {
         if (n > 0) std::memcpy(out_buf, t.data(), n);
         out_buf[n] = '\0';
         return n;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int oneios_fairplay_rt_set_vfs_dir(void *rt, const char *dir_path, char *err_buf, size_t err_cap) {
+    if (!rt || !dir_path || dir_path[0] == '\0') {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay set_vfs_dir arguments");
+        return -1;
+    }
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        r->set_vfs_dir(dir_path);
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_set_vfs_dir", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_set_vfs_dir");
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_seed_vfs_file(void *rt, const char *guest_path, const uint8_t *data, size_t len, char *err_buf,
+                                     size_t err_cap) {
+    if (!rt || !guest_path || guest_path[0] == '\0' || (len > 0 && !data)) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay seed_vfs_file arguments");
+        return -1;
+    }
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        r->seed_vfs_file(guest_path, len ? oneios::nac_arm64::ByteSpan(data, len) : oneios::nac_arm64::ByteSpan());
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_seed_vfs_file", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_seed_vfs_file");
+        return -1;
+    }
+}
+
+size_t oneios_fairplay_rt_vfs_file_count(void *rt) {
+    if (!rt) return 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        return r->vfs_file_count();
     } catch (...) {
         return 0;
     }

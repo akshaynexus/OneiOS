@@ -172,6 +172,26 @@ int oneios_fairplay_rt_xpc_rpc(void *rt,
 /* Copy a concise summary of VFS/IOKit events from the most recent RPC into `out_buf`. */
 size_t oneios_fairplay_rt_last_trace(void *rt, char *out_buf, size_t out_cap);
 
+/* Back the Unicorn fairplayd VFS (`/var/db/fpsd/SC Info`, `/var/db/fpsd/adi`, etc.)
+ * with a persistent directory on disk. Loads existing files into memory immediately
+ * and flushes subsequent writes/renames/unlinks atomically. Returns 0 on success. */
+int oneios_fairplay_rt_set_vfs_dir(void *rt,
+                                   const char *dir_path,
+                                   char *err_buf,
+                                   size_t err_cap);
+
+/* Seed a file into the Unicorn fairplayd VFS (e.g. `/var/db/fpsd/SC Info/SC Info.sidb`)
+ * and persist it to the configured VFS directory when set. Returns 0 on success. */
+int oneios_fairplay_rt_seed_vfs_file(void *rt,
+                                     const char *guest_path,
+                                     const uint8_t *data,
+                                     size_t len,
+                                     char *err_buf,
+                                     size_t err_cap);
+
+/* Return the number of files currently loaded in the Unicorn fairplayd VFS. */
+size_t oneios_fairplay_rt_vfs_file_count(void *rt);
+
 /* Forward an IOKit struct-method call (e.g. selector 26 with optional indirect buffer)
  * to the emulated FairPlayIOKit kext. Allocates `*out_buf` and optionally `*out_indirect`;
  * free non-NULL outputs with `oneios_nac_arm64_free_buf`. */
