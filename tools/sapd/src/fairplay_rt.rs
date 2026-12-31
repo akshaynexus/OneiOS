@@ -20,11 +20,23 @@ use std::ptr;
 pub const FAIRPLAYD_FILENAME: &str = "fairplayd_26A434";
 /// Pinned filename for the exported macOS 27.0.1 (`26A434`) `FairPlayIOKit` kext.
 pub const FAIRPLAY_KEXT_FILENAME: &str = "FairPlayIOKit_26A434";
+/// Pinned filename for the thinned macOS 27.0.1 (`26A434`) arm64e `adid` slice.
+pub const ADID_FILENAME: &str = "adid_26A434";
+/// Pinned filename for the thinned macOS 27.0.1 (`26A434`) arm64e `lskdd` slice.
+pub const LSKDD_FILENAME: &str = "lskdd_26A434";
 
 /// Exact pinned size of the macOS 27.0.1 (`26A434`) arm64e `fairplayd` slice.
 pub const FAIRPLAYD_SIZE: usize = 17_389_744;
 /// Exact pinned SHA-256 of the macOS 27.0.1 (`26A434`) arm64e `fairplayd` slice.
 pub const FAIRPLAYD_SHA256: &str = "1e58d37e9602dd0ca5e24b14762063b6c310248b4d3a94272771d815e4ea1784";
+/// Exact pinned size of the macOS 27.0.1 (`26A434`) arm64e `adid` slice.
+pub const ADID_SIZE: usize = 3_047_808;
+/// Exact pinned SHA-256 of the macOS 27.0.1 (`26A434`) arm64e `adid` slice.
+pub const ADID_SHA256: &str = "43419a206c28bc93ecb8884256088d18306a0a462350f83adbced8e60a94e390";
+/// Exact pinned size of the macOS 27.0.1 (`26A434`) arm64e `lskdd` slice.
+pub const LSKDD_SIZE: usize = 15_252_800;
+/// Exact pinned SHA-256 of the macOS 27.0.1 (`26A434`) arm64e `lskdd` slice.
+pub const LSKDD_SHA256: &str = "958c01884bba34fa9be65ed8278d1e0236db58ca02a8c40b2e805cc6f730c24a";
 
 extern "C" {
     fn oneios_fairplay_rt_create(
@@ -84,6 +96,31 @@ extern "C" {
     ) -> c_int;
     fn oneios_fairplay_rt_vfs_file_count(rt: *mut c_void) -> usize;
     fn oneios_fairplay_rt_set_mac(rt: *mut c_void, mac_6: *const u8) -> c_int;
+    fn oneios_fairplay_rt_load_adid(
+        rt: *mut c_void,
+        adid_image: *const u8,
+        adid_len: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn oneios_fairplay_rt_load_lskdd(
+        rt: *mut c_void,
+        lskdd_image: *const u8,
+        lskdd_len: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn oneios_fairplay_rt_lskd_xpc_rpc(
+        rt: *mut c_void,
+        env: *const u8,
+        env_len: usize,
+        out_env: *mut *mut u8,
+        out_env_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn oneios_fairplay_rt_has_adid(rt: *mut c_void) -> c_int;
+    fn oneios_fairplay_rt_has_lskdd(rt: *mut c_void) -> c_int;
     fn oneios_fairplay_rt_iokit_call(
         rt: *mut c_void,
         selector: u32,
@@ -166,6 +203,48 @@ pub fn verify_fairplayd(data: &[u8]) -> crate::Result<()> {
         bail!("fairplayd_26A434 SHA-256 mismatch: got {got}, expected {FAIRPLAYD_SHA256}");
     }
     Ok(())
+}
+
+/// Verify the pinned macOS 27.0.1 (`26A434`) arm64e `adid` slice.
+pub fn verify_adid(data: &[u8]) -> crate::Result<()> {
+    if data.len() != ADID_SIZE {
+        bail!("adid_26A434 has size {}, expected {ADID_SIZE}", data.len());
+    }
+    let got = hex_digest(data);
+    if got != ADID_SHA256 {
+        bail!("adid_26A434 SHA-256 mismatch: got {got}, expected {ADID_SHA256}");
+    }
+    Ok(())
+}
+
+/// Verify the pinned macOS 27.0.1 (`26A434`) arm64e `lskdd` slice.
+pub fn verify_lskdd(data: &[u8]) -> crate::Result<()> {
+    if data.len() != LSKDD_SIZE {
+        bail!("lskdd_26A434 has size {}, expected {LSKDD_SIZE}", data.len());
+    }
+    let got = hex_digest(data);
+    if got != LSKDD_SHA256 {
+        bail!("lskdd_26A434 SHA-256 mismatch: got {got}, expected {LSKDD_SHA256}");
+    }
+    Ok(())
+}
+
+/// Load optional verified `adid_26A434` or `lskdd_26A434` from the `fp-engines` directories.
+fn load_optional_image(
+    home_override: Option<&Path>,
+    names: &[&str],
+    verify: fn(&[u8]) -> crate::Result<()>,
+) -> Option<Vec<u8>> {
+    for dir in engines::fp_engine_dirs(home_override) {
+        let Some(path) = names.iter().map(|n| dir.join(n)).find(|p| p.is_file()) else {
+            continue;
+        };
+        match std::fs::read(&path).and_then(|b| verify(&b).map(|()| b).map_err(std::io::Error::other)) {
+            Ok(bytes) => return Some(bytes),
+            Err(e) => eprintln!("sapd[fairplay]: warning: skipping {}: {e}", path.display()),
+        }
+    }
+    None
 }
 
 /// Verify that `FairPlayIOKit_26A434` is a valid arm64/arm64e Mach-O image.
@@ -328,6 +407,18 @@ impl FairPlayRuntime {
                 Err(e) => {
                     eprintln!("sapd[fairplay]: warning: failed to seed SC Info from {}: {e:#}", fpauth.display());
                 }
+            }
+        }
+        if let Some(adid_bytes) = load_optional_image(home_override, &[ADID_FILENAME, "adid"], verify_adid) {
+            match rt.load_adid(&adid_bytes) {
+                Ok(()) => eprintln!("sapd[fairplay]: paired macOS adid_26A434 Unicorn daemon ready"),
+                Err(e) => eprintln!("sapd[fairplay]: warning: paired adid_26A434 failed to boot: {e:#}"),
+            }
+        }
+        if let Some(lskdd_bytes) = load_optional_image(home_override, &[LSKDD_FILENAME, "lskdd"], verify_lskdd) {
+            match rt.load_lskdd(&lskdd_bytes) {
+                Ok(()) => eprintln!("sapd[fairplay]: paired macOS lskdd_26A434 Unicorn daemon ready"),
+                Err(e) => eprintln!("sapd[fairplay]: warning: paired lskdd_26A434 failed to boot: {e:#}"),
             }
         }
         Ok(rt)
@@ -536,6 +627,93 @@ impl FairPlayRuntime {
     pub fn vfs_file_count(&self) -> usize {
         // SAFETY: `self.raw` is a live runtime handle.
         unsafe { oneios_fairplay_rt_vfs_file_count(self.raw) }
+    }
+
+    /// Boot the paired macOS 27.0.1 (`26A434`) `adid` daemon inside this runtime.
+    pub fn load_adid(&self, adid_bytes: &[u8]) -> crate::Result<()> {
+        verify_adid(adid_bytes)?;
+        let mut err_buf = [0 as c_char; 512];
+        // SAFETY: `self.raw` is live; slice pointer stays valid for the call duration.
+        let rc = unsafe {
+            oneios_fairplay_rt_load_adid(
+                self.raw,
+                adid_bytes.as_ptr(),
+                adid_bytes.len(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            let detail = c_err_string(&err_buf);
+            bail!("boot paired adid Unicorn daemon: {}", if detail.is_empty() { "unknown error" } else { &detail });
+        }
+        Ok(())
+    }
+
+    /// Boot the paired macOS 27.0.1 (`26A434`) `lskdd` daemon inside this runtime.
+    pub fn load_lskdd(&self, lskdd_bytes: &[u8]) -> crate::Result<()> {
+        verify_lskdd(lskdd_bytes)?;
+        let mut err_buf = [0 as c_char; 512];
+        // SAFETY: `self.raw` is live; slice pointer stays valid for the call duration.
+        let rc = unsafe {
+            oneios_fairplay_rt_load_lskdd(
+                self.raw,
+                lskdd_bytes.as_ptr(),
+                lskdd_bytes.len(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            let detail = c_err_string(&err_buf);
+            bail!("boot paired lskdd Unicorn daemon: {}", if detail.is_empty() { "unknown error" } else { &detail });
+        }
+        Ok(())
+    }
+
+    /// Dispatch a serialized `"FPXE"` XPC dictionary envelope to the paired `lskdd` daemon.
+    pub fn lskd_xpc_rpc(&self, env: &[u8]) -> crate::Result<Vec<u8>> {
+        if env.len() < 8 || &env[..4] != b"FPXE" {
+            bail!("LSKD XPC RPC envelope missing FPXE header");
+        }
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        let mut err_buf = [0 as c_char; 512];
+        // SAFETY: `self.raw` is live; buffers stay valid across the FFI call.
+        let rc = unsafe {
+            oneios_fairplay_rt_lskd_xpc_rpc(
+                self.raw,
+                env.as_ptr(),
+                env.len(),
+                &mut out_ptr,
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 || out_ptr.is_null() {
+            if !out_ptr.is_null() {
+                // SAFETY: allocated by `oneios_fairplay_rt_lskd_xpc_rpc`.
+                unsafe { oneios_nac_arm64_free_buf(out_ptr) };
+            }
+            let detail = c_err_string(&err_buf);
+            bail!("LSKD XPC RPC failed: {}", if detail.is_empty() { "unknown error" } else { &detail });
+        }
+        // SAFETY: `out_ptr` points to `out_len` bytes allocated by C++ malloc.
+        let reply = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+        // SAFETY: allocated by `oneios_fairplay_rt_lskd_xpc_rpc`.
+        unsafe { oneios_nac_arm64_free_buf(out_ptr) };
+        Ok(reply)
+    }
+
+    pub fn has_adid(&self) -> bool {
+        // SAFETY: `self.raw` is a live runtime handle.
+        unsafe { oneios_fairplay_rt_has_adid(self.raw) != 0 }
+    }
+
+    pub fn has_lskdd(&self) -> bool {
+        // SAFETY: `self.raw` is a live runtime handle.
+        unsafe { oneios_fairplay_rt_has_lskdd(self.raw) != 0 }
     }
 
     /// Return a concise summary of VFS / IOKit events observed during the last RPC.

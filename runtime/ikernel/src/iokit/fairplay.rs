@@ -688,6 +688,9 @@ fn dispatch_selector(dev: &DeviceState, selector: u32, input: &[u8], out_cap: us
     if !dev.self_tested {
         return Err(kIOReturnUnsupported);
     }
+    if selector == 1 && input.is_empty() && out_cap == STATUS_WORD_SIZE {
+        return Ok(1u32.to_le_bytes().to_vec());
+    }
     if selector <= 5 {
         return Ok(Vec::new());
     }

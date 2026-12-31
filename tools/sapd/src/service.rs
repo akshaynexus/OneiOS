@@ -311,6 +311,15 @@ impl Service {
         Ok(out)
     }
 
+    fn fairplay_lskd_xpc_rpc(&self, body: &[u8]) -> Result<(Vec<u8>, String), SignError> {
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        let reply = rt.lskd_xpc_rpc(body).map_err(SignError::Sign)?;
+        let trace = rt.last_trace();
+        Ok((reply, trace))
+    }
+
     fn fairplay_reload_scinfo(&self, body: &[u8]) -> Result<usize, SignError> {
         let mut guard =
             self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
@@ -641,6 +650,34 @@ impl Service {
                     self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                 }
             },
+            ("POST", "/fairplay/lskd-xpc") => {
+                let req_summary = summarize_fpxe(body);
+                match self.fairplay_lskd_xpc_rpc(body) {
+                    Ok((reply, trace)) => {
+                        let rep_summary = summarize_fpxe(&reply);
+                        if trace.is_empty() {
+                            log(&format!(
+                                "lskd-xpc({}B {req_summary}) -> rep={}B {rep_summary}",
+                                body.len(),
+                                reply.len()
+                            ));
+                        } else {
+                            log(&format!(
+                                "lskd-xpc({}B {req_summary}) -> rep={}B {rep_summary} [{trace}]",
+                                body.len(),
+                                reply.len()
+                            ));
+                        }
+                        self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply)
+                    }
+                    Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                    Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                    Err(SignError::Sign(e)) => {
+                        log(&format!("lskd-xpc({}B {req_summary}) failed: {e:#}", body.len()));
+                        self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                    }
+                }
+            }
             ("POST", "/fairplay/reload-scinfo") => match self.fairplay_reload_scinfo(body) {
                 Ok(n) => {
                     log(&format!("fairplay-reload-scinfo: seeded {n} SC Info file(s)"));
