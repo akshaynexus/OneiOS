@@ -110,6 +110,16 @@ extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> c_int;
+    fn oneios_fairplay_rt_lskd_mach_rpc_envelope(
+        rt: *mut c_void,
+        env: *const u8,
+        env_len: usize,
+        receive_cap: usize,
+        out_env: *mut *mut u8,
+        out_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
     fn oneios_fairplay_rt_lskd_xpc_rpc(
         rt: *mut c_void,
         env: *const u8,
@@ -669,6 +679,41 @@ impl FairPlayRuntime {
             bail!("boot paired lskdd Unicorn daemon: {}", if detail.is_empty() { "unknown error" } else { &detail });
         }
         Ok(())
+    }
+
+    /// Dispatch a serialized `"FPME"` Mach MIG envelope to the paired `lskdd` daemon (`com.apple.lskdd`).
+    pub fn lskd_mach_rpc_envelope(&self, env: &[u8], receive_cap: usize) -> crate::Result<Vec<u8>> {
+        if env.len() < 12 || &env[..4] != b"FPME" {
+            bail!("lskd Mach RPC envelope must start with FPME");
+        }
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let mut err_buf = [0 as c_char; 512];
+        // SAFETY: `self.raw` is valid for `&self`, buffers are valid for the call.
+        let rc = unsafe {
+            oneios_fairplay_rt_lskd_mach_rpc_envelope(
+                self.raw,
+                env.as_ptr(),
+                env.len(),
+                receive_cap,
+                &mut out_ptr,
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 || out_ptr.is_null() {
+            let detail = c_err_string(&err_buf);
+            if !out_ptr.is_null() {
+                // SAFETY: allocated by `oneios_fairplay_rt_lskd_mach_rpc_envelope`.
+                unsafe { oneios_nac_arm64_free_buf(out_ptr) };
+            }
+            bail!("lskdd Mach RPC envelope failed: {}", if detail.is_empty() { "unknown error" } else { &detail });
+        }
+        // SAFETY: allocated by `oneios_fairplay_rt_lskd_mach_rpc_envelope`.
+        let out = unsafe { std::slice::from_raw_parts(out_ptr, out_len).to_vec() };
+        unsafe { oneios_nac_arm64_free_buf(out_ptr) };
+        Ok(out)
     }
 
     /// Dispatch a serialized `"FPXE"` XPC dictionary envelope to the paired `lskdd` daemon.

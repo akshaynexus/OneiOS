@@ -213,6 +213,17 @@ int oneios_fairplay_rt_load_lskdd(void *rt,
                                   char *err_buf,
                                   size_t err_cap);
 
+/* Dispatch a serialized "FPME" Mach MIG envelope to the resident `lskdd`
+ * `com.apple.lskdd` CFMachPort handler and return an "FPME" reply envelope. */
+int oneios_fairplay_rt_lskd_mach_rpc_envelope(void *rt,
+                                              const uint8_t *env,
+                                              size_t env_len,
+                                              size_t receive_cap,
+                                              uint8_t **out_env,
+                                              size_t *out_len,
+                                              char *err_buf,
+                                              size_t err_cap);
+
 /* Dispatch a serialized "FPXE" XPC dictionary envelope to the resident `lskdd`
  * `com.apple.lskdd.xpc` listener/peer handler and return an "FPXE" reply envelope. */
 int oneios_fairplay_rt_lskd_xpc_rpc(void *rt,

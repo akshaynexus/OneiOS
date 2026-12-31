@@ -311,6 +311,13 @@ impl Service {
         Ok(out)
     }
 
+    fn fairplay_lskd_mach_rpc(&self, body: &[u8], receive_cap: usize) -> Result<Vec<u8>, SignError> {
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        rt.lskd_mach_rpc_envelope(body, receive_cap).map_err(SignError::Sign)
+    }
+
     fn fairplay_lskd_xpc_rpc(&self, body: &[u8]) -> Result<(Vec<u8>, String), SignError> {
         let mut guard =
             self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
@@ -650,6 +657,38 @@ impl Service {
                     self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                 }
             },
+            ("POST", "/fairplay/lskd-mach") => {
+                let recv_cap = 16384usize;
+                let req_id = if body.len() >= 36 && &body[..4] == b"FPME" {
+                    u32::from_le_bytes(body[32..36].try_into().unwrap_or([0; 4]))
+                } else {
+                    0
+                };
+                match self.fairplay_lskd_mach_rpc(body, recv_cap) {
+                    Ok(reply) => {
+                        let (rep_id, rep_rc, rep_ools) = if reply.len() >= 48 && &reply[..4] == b"FPME" {
+                            let ools = u32::from_le_bytes(reply[8..12].try_into().unwrap_or([0; 4]));
+                            let id = u32::from_le_bytes(reply[32..36].try_into().unwrap_or([0; 4]));
+                            let rc = i32::from_le_bytes(reply[44..48].try_into().unwrap_or([0; 4]));
+                            (id, rc, ools)
+                        } else {
+                            (0, 0, 0)
+                        };
+                        log(&format!(
+                            "lskd-mach({}B id={req_id}) -> rep={}B id={rep_id} rc={rep_rc} ools={rep_ools}",
+                            body.len(),
+                            reply.len()
+                        ));
+                        self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply)
+                    }
+                    Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                    Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                    Err(SignError::Sign(e)) => {
+                        log(&format!("lskd-mach({}B id={req_id}) failed: {e:#}", body.len()));
+                        self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                    }
+                }
+            }
             ("POST", "/fairplay/lskd-xpc") => {
                 let req_summary = summarize_fpxe(body);
                 match self.fairplay_lskd_xpc_rpc(body) {
@@ -840,6 +879,13 @@ fn summarize_fpxe(env: &[u8]) -> String {
         let val = &env[pos..pos + vlen];
         pos += vlen;
         match tag {
+            1 if key == "data" && vlen >= 16 => {
+                let w0 = u32::from_le_bytes(val[0..4].try_into().unwrap_or([0; 4]));
+                let w1 = i32::from_le_bytes(val[4..8].try_into().unwrap_or([0; 4]));
+                let w2 = i32::from_le_bytes(val[8..12].try_into().unwrap_or([0; 4]));
+                let w3 = i32::from_le_bytes(val[12..16].try_into().unwrap_or([0; 4]));
+                parts.push(format!("{key}={vlen}B[{w0:#x},{w1},{w2},{w3}]"));
+            }
             1 => parts.push(format!("{key}={vlen}B")),
             2 if vlen == 8 => {
                 let n = i64::from_le_bytes(val.try_into().unwrap_or([0; 8]));
@@ -878,7 +924,7 @@ mod tests {
         buf.extend_from_slice(&352u32.to_le_bytes());
         buf.extend_from_slice(b"data");
         buf.extend_from_slice(&vec![0u8; 352]);
-        assert_eq!(summarize_fpxe(&buf), "keys=2 status=-42003 data=352B");
+        assert_eq!(summarize_fpxe(&buf), "keys=2 status=-42003 data=352B[0x0,0,0,0]");
         assert_eq!(summarize_fpxe(b"bad"), "keys=0");
     }
 

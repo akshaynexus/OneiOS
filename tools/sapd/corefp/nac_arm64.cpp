@@ -6312,6 +6312,17 @@ class FairPlayRuntime {
     //   followed by ool_count * [u32 desc_index][u32 blob_len][blob_bytes[blob_len]]
     Bytes mach_rpc_envelope(ByteSpan env, size_t receive_cap) {
         std::lock_guard<std::mutex> lk(mu_);
+        return mach_rpc_envelope_on_locked(*fairplay_, "fairplayd", env, receive_cap, true);
+    }
+
+    Bytes lskd_mach_rpc_envelope(ByteSpan env, size_t receive_cap) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!lskdd_) bail("macOS lskdd Unicorn daemon is not loaded");
+        return mach_rpc_envelope_on_locked(*lskdd_, "lskdd", env, receive_cap, false);
+    }
+
+    Bytes mach_rpc_envelope_on_locked(FairPlayMachine &daemon, const char *daemon_name, ByteSpan env,
+                                      size_t receive_cap, bool allow_remap_1203) {
         constexpr uint32_t kComplexBit = 0x80000000u;
         constexpr uint8_t kOolDescType = 1u;
         constexpr size_t kMaxBlob = 16u << 20;
@@ -6336,9 +6347,9 @@ class FairPlayRuntime {
             pos += blob_len;
         }
 
-        uint64_t cb = fairplay_->shims().mach_port_callback();
-        if (cb == 0) bail("fairplayd installed no message callback");
-        auto &g = fairplay_->guest();
+        uint64_t cb = daemon.shims().mach_port_callback();
+        if (cb == 0) bail(std::string(daemon_name) + " installed no message callback");
+        auto &g = daemon.guest();
         g.begin_call();
         std::vector<uint64_t> in_ool_addrs;
         struct Clear {
@@ -6353,14 +6364,14 @@ class FairPlayRuntime {
                 }
                 g.clear_scratch();
             }
-        } guard{g, fairplay_->shims(), in_ool_addrs};
+        } guard{g, daemon.shims(), in_ool_addrs};
 
         uint32_t bits = le32(msg.data());
         uint32_t msgh_size = le32(msg.data() + 4);
         uint32_t req_id = le32(msg.data() + 20);
         // iOS 27.3 fairplayd.H2 puts the 24-byte simple version/info MIG routine at 1203;
         // macOS 27.0.1 fairplayd_26A434 puts the identical routine at 1204 (reply 1304, 52 bytes).
-        bool remap_1203 = (req_id == 1203u && (bits & kComplexBit) == 0 && msgh_size == 24u);
+        bool remap_1203 = allow_remap_1203 && (req_id == 1203u && (bits & kComplexBit) == 0 && msgh_size == 24u);
         if (remap_1203) {
             store_le32(msg.data() + 20, 1204u);
         }
@@ -6389,7 +6400,7 @@ class FairPlayRuntime {
                 if (off + 16 > msg.size()) bail("FPME OOL descriptor truncated");
                 uint64_t guest_buf = 0;
                 if (!ool.second.empty()) {
-                    guest_buf = fairplay_->shims().allocate_aligned(ool.second.size(), 4096);
+                    guest_buf = daemon.shims().allocate_aligned(ool.second.size(), 4096);
                     g.engine().mem_write(guest_buf, ool.second);
                     in_ool_addrs.push_back(guest_buf);
                 }
@@ -6403,8 +6414,8 @@ class FairPlayRuntime {
         uint32_t local_port = le32(msg.data() + 12);
         uint64_t target_handle = kFpFakeHandle;
         uint64_t target_cb = cb;
-        uint64_t target_info = fairplay_->shims().mach_port_info();
-        if (const auto *sp = fairplay_->shims().lookup_mach_port(local_port)) {
+        uint64_t target_info = daemon.shims().mach_port_info();
+        if (const auto *sp = daemon.shims().lookup_mach_port(local_port)) {
             if (sp->callback != 0) {
                 target_handle = sp->handle;
                 target_cb = sp->callback;
@@ -6413,16 +6424,16 @@ class FairPlayRuntime {
         } else {
             // Request targets the primary checked-in service port (bootstrap_check_in returned port 1).
             // Rewrite msgh_local_port from the real iOS Mach port name (e.g. 0x4503) to port 1 so
-            // fairplayd's MIG 1202 port lookup recognizes the primary port instead of returning KERN_FAILURE (5).
+            // the daemon's MIG port lookup recognizes the primary port instead of returning KERN_FAILURE (5).
             store_le32(msg.data() + 12, 1u);
         }
         size_t cap = std::max(msg.size(), receive_cap);
         uint64_t msg_addr = g.scratch(ByteSpan(), cap);
         g.engine().mem_write(msg_addr, msg);
-        fairplay_->shims().clear_mach_reply();
-        (void)fairplay_->invoke(target_cb, {target_handle, msg_addr, call_size, target_info});
-        Bytes rep = fairplay_->shims().mach_reply();
-        if (rep.empty()) bail("fairplayd returned no Mach reply");
+        daemon.shims().clear_mach_reply();
+        (void)daemon.invoke(target_cb, {target_handle, msg_addr, call_size, target_info});
+        Bytes rep = daemon.shims().mach_reply();
+        if (rep.empty()) bail(std::string(daemon_name) + " returned no Mach reply");
         if (remap_1203 && rep.size() >= 24 && le32(rep.data() + 20) == 1304u) {
             store_le32(rep.data() + 20, 1303u);
         }
@@ -6443,8 +6454,8 @@ class FairPlayRuntime {
                     if (addr != 0 && sz > 0 && sz <= kMaxBlob) {
                         blob = g.engine().mem_read(addr, sz);
                     }
-                    if (dealloc && addr != 0 && fairplay_->shims().is_allocated(addr)) {
-                        fairplay_->shims().release_host(g.engine(), addr);
+                    if (dealloc && addr != 0 && daemon.shims().is_allocated(addr)) {
+                        daemon.shims().release_host(g.engine(), addr);
                     }
                     store_le64(rep.data() + doff, 0);
                     out_ools.emplace_back(i, std::move(blob));
@@ -6515,7 +6526,8 @@ class FairPlayRuntime {
 
     bool has_lskdd() {
         std::lock_guard<std::mutex> lk(mu_);
-        return lskdd_ != nullptr && lskdd_->shims().xpc_listener_conn() != 0;
+        return lskdd_ != nullptr &&
+               (lskdd_->shims().mach_port_callback() != 0 || lskdd_->shims().xpc_listener_conn() != 0);
     }
 
     std::string last_trace() {
@@ -7250,6 +7262,38 @@ int oneios_fairplay_rt_load_lskdd(void *rt, const uint8_t *lskdd_image, size_t l
     } catch (...) {
         oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
         oneios::nac_arm64::log_unknown("fairplay_load_lskdd");
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_lskd_mach_rpc_envelope(void *rt, const uint8_t *env, size_t env_len, size_t receive_cap,
+                                              uint8_t **out_env, size_t *out_len, char *err_buf, size_t err_cap) {
+    if (!rt || !env || env_len < 12 || !out_env || !out_len) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay lskd_mach_rpc_envelope arguments");
+        return -1;
+    }
+    *out_env = nullptr;
+    *out_len = 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        oneios::nac_arm64::Bytes rep =
+            r->lskd_mach_rpc_envelope(oneios::nac_arm64::ByteSpan(env, env_len), receive_cap);
+        uint8_t *buf = static_cast<uint8_t *>(std::malloc(rep.empty() ? 1 : rep.size()));
+        if (!buf) {
+            oneios::nac_arm64::write_err_buf(err_buf, err_cap, "out of memory");
+            return -1;
+        }
+        if (!rep.empty()) std::memcpy(buf, rep.data(), rep.size());
+        *out_env = buf;
+        *out_len = rep.size();
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::log_error("fairplay_lskd_mach_rpc_env", e);
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::log_unknown("fairplay_lskd_mach_rpc_env");
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
         return -1;
     }
 }

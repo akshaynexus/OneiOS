@@ -982,8 +982,8 @@ fn classify_service_dylibs(
     let mut n = 0usize;
     if sapd_on && is_system_guest_binary(path) {
         let leaf = program_base(path);
-        // fairplayd gets only the FairPlay shim; never the catalog or Apple ID client.
-        if leaf == b"fairplayd.H2" && avail.fairplay {
+        // fairplayd and lskdP7d/lskdd get only the FairPlay shim; never the catalog or Apple ID client.
+        if matches!(leaf, b"fairplayd.H2" | b"lskdP7d" | b"lskdd") && avail.fairplay {
             out[0] = kFairPlayDylibPath.to_bytes();
             return 1;
         }
