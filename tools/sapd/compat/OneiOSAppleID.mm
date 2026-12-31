@@ -2252,7 +2252,7 @@ static NSURL *oneios_url_with_aligned_guid(NSURL *url, NSString *storeGuid)
 }
 
 static void oneios_log_store_alignment(const char *source, NSString *host, BOOL setUA, BOOL setGuid, BOOL setAMD,
-                                       BOOL hasAuth, BOOL hasXToken, BOOL hasDsid, BOOL hasCookie)
+                                       BOOL hadAMD, BOOL hasAuth, BOOL hasXToken, BOOL hasDsid, BOOL hasCookie)
 {
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     static NSMutableDictionary<NSString *, NSNumber *> *counts;
@@ -2272,10 +2272,10 @@ static void oneios_log_store_alignment(const char *source, NSString *host, BOOL 
     os_unfair_lock_unlock(&lock);
     if (shouldLog) {
         os_log(OS_LOG_DEFAULT,
-               "OneiOSAppleID: aligned %{public}s host=%{public}@ ua=%d guid=%d amd=%d auth=%d "
+               "OneiOSAppleID: aligned %{public}s host=%{public}@ ua=%d guid=%d amd=%d(had=%d) auth=%d "
                "xtok=%d dsid=%d ck=%d (#%lu)",
-               source ? source : "?", key, setUA ? 1 : 0, setGuid ? 1 : 0, setAMD ? 1 : 0, hasAuth ? 1 : 0,
-               hasXToken ? 1 : 0, hasDsid ? 1 : 0, hasCookie ? 1 : 0, static_cast<unsigned long>(n));
+               source ? source : "?", key, setUA ? 1 : 0, setGuid ? 1 : 0, setAMD ? 1 : 0, hadAMD ? 1 : 0,
+               hasAuth ? 1 : 0, hasXToken ? 1 : 0, hasDsid ? 1 : 0, hasCookie ? 1 : 0, static_cast<unsigned long>(n));
     }
 }
 #endif
@@ -2414,7 +2414,7 @@ static id oneios_maybe_rewrite_store_request(id request)
         }
     }
     if (didUA || didGuid || didAMD)
-        oneios_log_store_alignment("ams", host, didUA, didGuid, didAMD, hasStoreAuth, hasXToken, hasDsid,
+        oneios_log_store_alignment("ams", host, didUA, didGuid, didAMD, hasAMD, hasStoreAuth, hasXToken, hasDsid,
                                    hasStoreCookie);
 #else
     (void)didUA;
@@ -2628,7 +2628,7 @@ static id oneios_align_session_request_headers(id request)
             [rewritten setValue:amdHeaders[key] forHTTPHeaderField:key];
     }
 #if !ONEIOS_APPLEID_TEST
-    oneios_log_store_alignment("session", host, needUA, needGuidHeader || needGuidQuery, needAMD, hasStoreAuth,
+    oneios_log_store_alignment("session", host, needUA, needGuidHeader || needGuidQuery, needAMD, hasAMD, hasStoreAuth,
                                hasXToken, hasDsid, hasStoreCookie);
 #endif
     return rewritten;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OneiOS in-process FairPlay Streaming bridge for stock iOS Music.app.
 // Ported from UniXNU/scripts/music-bridge/MusicBridge.mm and adapted for iOS
-// MediaPlaybackCore (MPCModelGenericAVItem / MPAVItem) + sapd's native AArch64
-// corefp-helper (`POST http://127.0.0.1:8099/corefp/rpc`).
+// MediaPlaybackCore (MPCModelGenericAVItem / MPAVItem / MPCLeaseController) +
+// sapd's native AArch64 corefp-helper (`POST http://127.0.0.1:8099/corefp/rpc`).
 //
 // Replaces FairPlay-encrypted catalog/radio HLS AVURLAssets with local DRM-free
 // silent WAV assets of matching duration so native queue, lyrics, scrubber, and
@@ -21,6 +21,7 @@
 
 #include "MusicFairPlayController.hpp"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -47,6 +48,8 @@
 @property (nonatomic, assign) int64_t keyServerProtocolType;
 @property (nonatomic, assign) int64_t keyServerAdamID;
 @property (nonatomic, assign) int64_t secondaryAdamID;
+@property (nonatomic, assign) BOOL isStoreKeyServer;
+@property (nonatomic, assign) BOOL isLiveStream;
 @end
 
 @implementation OneiOSBridgedTrackMeta
@@ -54,6 +57,8 @@
     self = [super init];
     if (self) {
         _keyServerProtocolType = -1;
+        _isStoreKeyServer = YES;
+        _isLiveStream = NO;
     }
     return self;
 }
@@ -61,13 +66,20 @@
 
 namespace {
 
+const void *kBridgedTrackIDKey = &kBridgedTrackIDKey;
 const void *kBridgedAdamIDKey = &kBridgedAdamIDKey;
 const void *kBridgedDurationKey = &kBridgedDurationKey;
 const void *kBridgedTrackMetaKey = &kBridgedTrackMetaKey;
+const void *kMPAVPlayerItemKey = &kMPAVPlayerItemKey;
 
 thread_local __unsafe_unretained id tl_loadingMPAVItem = nil;
 thread_local int tl_creatingSilentAsset = 0;
 thread_local int tl_internalSeekDepth = 0;
+
+struct ScopedInternalSeek {
+    ScopedInternalSeek() { ++tl_internalSeekDepth; }
+    ~ScopedInternalSeek() { --tl_internalSeekDepth; }
+};
 
 struct UnfairLockGuard {
     os_unfair_lock *lk;
@@ -80,15 +92,39 @@ os_log_t bridgeLog() {
     return log;
 }
 
+double monotonicSeconds() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
+
+std::string resolveCoreFpEndpointUrl() {
+    if (const char *envUrl = getenv("ONEIOS_COREFP_URL"); envUrl && envUrl[0] != '\0') {
+        return std::string(envUrl);
+    }
+    return "http://127.0.0.1:8099/corefp/rpc";
+}
+
 os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 os_unfair_lock g_fpInitLock = OS_UNFAIR_LOCK_INIT;
+os_unfair_lock g_probeLock = OS_UNFAIR_LOCK_INIT;
 std::atomic<unixnu::music::MusicFairPlayController *> g_fpPtr{nullptr};
 std::atomic<bool> g_terminating{false};
+std::atomic<bool> g_terminationStopSent{false};
+std::atomic<int> g_corefpAvailState{0}; // 0=unknown, 1=ready, -1=unavailable
+double g_corefpLastProbeMono = -1000.0;
 
+int64_t g_activeTrackID = 0;
 std::string g_activeHlsUrl;
+bool g_activeIsLive = false;
 float g_desiredVolume = 1.0f;
 bool g_lastSentPlaying = false;
 bool g_hasSentPlayState = false;
+double g_targetStartSec = 0.0;
+double g_seekGraceUntilMono = 0.0;
+double g_lastLoadSentMono = 0.0;
+double g_playMismatchSinceMono = 0.0;
+double g_lastPlayStateResendMono = 0.0;
 
 struct WeakState {
     __weak AVPlayerItem *activePlayerItem = nil;
@@ -100,11 +136,275 @@ WeakState &weakStateLocked() {
     return *s;
 }
 
+// Clock sync, buffer hold, and play-state reconciliation (ported from UniXNU MusicBridge.mm).
+constexpr double kClockResyncThreshold = 0.45;
+constexpr double kClockResyncImmediateThreshold = 1.0;
+constexpr double kClockResyncPersistSeconds = 0.65;
+constexpr double kClockResyncGrace = 2.0;
+constexpr double kClockResyncCooldown = 6.0;
+constexpr double kClockPostPlayThreshold = 0.18;
+constexpr double kClockPostPlaySettle = 0.8;
+constexpr double kMaxSampleAge = 1.5;
+constexpr double kSeekLeadInitial = 0.5;
+constexpr double kSeekLeadMax = 1.2;
+constexpr double kClockFollowUpThreshold = 0.3;
+constexpr double kBufferHoldThreshold = 0.6;
+constexpr double kBufferHoldMinInterval = 0.8;
+constexpr double kBufferHoldSettleDelay = 0.5;
+constexpr double kBufferHoldMaxSeconds = 20.0;
+constexpr double kLoadResendInterval = 10.0;
+constexpr double kPlayStateMismatchSeconds = 3.0;
+constexpr double kPlayStateResendInterval = 5.0;
+
+struct ClockSyncState {
+    double lead = kSeekLeadInitial;
+    bool leadCheckPending = false;
+    bool followUpAllowed = false;
+    bool postPlaySyncPending = false;
+    double graceUntil = 0.0;
+    double cooldownUntil = 0.0;
+    double playingSince = -1.0;
+    double driftSince = -1.0;
+    int driftSign = 0;
+};
+
+struct BufferHoldState {
+    bool active = false;
+    double targetStart = 0.0;
+    double sinceMono = 0.0;
+    double lastPinMono = -1.0;
+};
+
+bool clockSyncStep(ClockSyncState &st, double localTime, double backendTime, double sampleAgeSec, bool backendPlaying,
+                   bool idMatch, double nowMono, double *target) {
+    if (!backendPlaying || !idMatch) {
+        st.postPlaySyncPending = true;
+        st.playingSince = -1.0;
+        st.leadCheckPending = false;
+        st.followUpAllowed = false;
+        st.driftSince = -1.0;
+        st.driftSign = 0;
+        return false;
+    }
+    if (st.playingSince < 0.0) {
+        st.playingSince = nowMono;
+    }
+    if (nowMono < st.graceUntil) {
+        st.driftSince = -1.0;
+        st.driftSign = 0;
+        return false;
+    }
+    if (!isfinite(localTime) || !isfinite(backendTime) || backendTime < 0.0 || !isfinite(sampleAgeSec) ||
+        sampleAgeSec < 0.0 || sampleAgeSec > kMaxSampleAge) {
+        return false;
+    }
+    double expected = backendTime + sampleAgeSec;
+    double residual = localTime - expected;
+    bool followUp = false;
+    if (st.leadCheckPending) {
+        double prevLead = st.lead;
+        st.lead = std::min(kSeekLeadMax, std::max(0.0, st.lead - residual));
+        st.leadCheckPending = false;
+        followUp = st.followUpAllowed && fabs(residual) > kClockFollowUpThreshold &&
+                   fabs(st.lead - prevLead) > 0.05;
+        st.followUpAllowed = false;
+    }
+    bool postPlaySync = false;
+    if (!followUp && st.postPlaySyncPending) {
+        if ((nowMono - st.playingSince) < kClockPostPlaySettle) {
+            st.driftSince = -1.0;
+            st.driftSign = 0;
+            return false;
+        }
+        st.postPlaySyncPending = false;
+        if (fabs(residual) > kClockPostPlayThreshold) {
+            postPlaySync = true;
+        }
+    }
+    bool steadySync = false;
+    if (!followUp && !postPlaySync) {
+        if (nowMono < st.cooldownUntil) {
+            st.driftSince = -1.0;
+            st.driftSign = 0;
+            return false;
+        }
+        double absRes = fabs(residual);
+        if (absRes <= kClockResyncThreshold) {
+            st.driftSince = -1.0;
+            st.driftSign = 0;
+            return false;
+        }
+        int sign = (residual > 0.0) ? 1 : -1;
+        if (absRes > kClockResyncImmediateThreshold) {
+            steadySync = true;
+        } else {
+            if (st.driftSign != sign || st.driftSince < 0.0) {
+                st.driftSign = sign;
+                st.driftSince = nowMono;
+                return false;
+            }
+            if ((nowMono - st.driftSince) < kClockResyncPersistSeconds) {
+                return false;
+            }
+            steadySync = true;
+        }
+    }
+    if (!followUp && !postPlaySync && !steadySync) {
+        return false;
+    }
+    st.postPlaySyncPending = false;
+    if (!followUp) {
+        st.followUpAllowed = true;
+        st.cooldownUntil = nowMono + kClockResyncCooldown;
+    } else {
+        st.cooldownUntil = std::max(st.cooldownUntil, nowMono + kClockResyncCooldown);
+    }
+    st.driftSince = -1.0;
+    st.driftSign = 0;
+    *target = expected + st.lead;
+    st.graceUntil = nowMono + kClockResyncGrace;
+    st.leadCheckPending = true;
+    return true;
+}
+
+bool bufferHoldStep(BufferHoldState &st, bool wantPlaying, bool backendPlayingThisTrack, bool trackEnded,
+                    bool backendError, double localTime, double nowMono, double *pinTarget) {
+    if (!st.active) {
+        return false;
+    }
+    if (!wantPlaying || backendPlayingThisTrack || trackEnded || backendError) {
+        st.active = false;
+        return false;
+    }
+    if ((nowMono - st.sinceMono) >= kBufferHoldMaxSeconds) {
+        st.active = false;
+        return false;
+    }
+    if ((nowMono - st.sinceMono) < kBufferHoldSettleDelay) {
+        return false;
+    }
+    if (st.lastPinMono >= 0.0 && (nowMono - st.lastPinMono) < kBufferHoldMinInterval) {
+        return false;
+    }
+    if (!isfinite(localTime) || localTime <= st.targetStart + kBufferHoldThreshold) {
+        return false;
+    }
+    st.lastPinMono = nowMono;
+    *pinTarget = st.targetStart;
+    return true;
+}
+
+enum class PlayStateAction { None = 0, Play = 1, Pause = 2 };
+enum class BackendPlayState { Other = 0, Playing = 1, Paused = 2 };
+
+PlayStateAction playStateAction(bool wantPlaying, bool idMatch, bool loading, BackendPlayState state,
+                                double mismatchSeconds, double secondsSinceLastResend) {
+    if (!idMatch || loading || mismatchSeconds < kPlayStateMismatchSeconds ||
+        secondsSinceLastResend < kPlayStateResendInterval) {
+        return PlayStateAction::None;
+    }
+    if (wantPlaying && state == BackendPlayState::Paused) {
+        return PlayStateAction::Play;
+    }
+    if (!wantPlaying && state == BackendPlayState::Playing) {
+        return PlayStateAction::Pause;
+    }
+    return PlayStateAction::None;
+}
+
+double sampleAgeSeconds(double sampledAt, double nowWall) {
+    return sampledAt > 0.0 ? nowWall - sampledAt : 0.0;
+}
+
+bool shouldResendLoad(bool authorized, bool idMatch, bool loading, bool wantPlaying, double secondsSinceLastLoad) {
+    return authorized && !idMatch && !loading && wantPlaying && secondsSinceLastLoad >= kLoadResendInterval;
+}
+
+ClockSyncState &clockSyncLocked() {
+    static ClockSyncState *s = new ClockSyncState();
+    return *s;
+}
+
+BufferHoldState &bufferHoldLocked() {
+    static BufferHoldState *s = new BufferHoldState();
+    return *s;
+}
+
+void armPlaybackSyncLocked(ClockSyncState &cs, BufferHoldState &bh, double targetStart, double nowMono,
+                           bool wantPlay, bool resetHoldTimer) {
+    cs.leadCheckPending = false;
+    cs.followUpAllowed = false;
+    cs.playingSince = -1.0;
+    cs.driftSince = -1.0;
+    cs.driftSign = 0;
+    if (wantPlay) {
+        cs.postPlaySyncPending = true;
+        cs.cooldownUntil = 0.0;
+        if (resetHoldTimer) {
+            bh.active = true;
+            bh.targetStart = targetStart;
+            bh.sinceMono = nowMono;
+            bh.lastPinMono = -1.0;
+        }
+    } else {
+        cs.postPlaySyncPending = false;
+        bh.active = false;
+        bh.sinceMono = 0.0;
+        bh.lastPinMono = -1.0;
+    }
+}
+
+void clearPlaybackSyncLocked(ClockSyncState &cs, BufferHoldState &bh) {
+    cs.leadCheckPending = false;
+    cs.followUpAllowed = false;
+    cs.postPlaySyncPending = false;
+    cs.playingSince = -1.0;
+    cs.driftSince = -1.0;
+    cs.driftSign = 0;
+    bh.active = false;
+    bh.sinceMono = 0.0;
+    bh.lastPinMono = -1.0;
+}
+
+// Probe sapd's native corefp-helper readiness with a bounded cache (5 s negative TTL).
+bool coreFpFairPlayAvailable() {
+    int st = g_corefpAvailState.load(std::memory_order_acquire);
+    if (st == 1) {
+        return true;
+    }
+    double now = monotonicSeconds();
+    {
+        UnfairLockGuard guard(g_probeLock);
+        st = g_corefpAvailState.load(std::memory_order_relaxed);
+        if (st == 1) {
+            return true;
+        }
+        if (st == -1 && (now - g_corefpLastProbeMono) < 5.0) {
+            return false;
+        }
+        g_corefpLastProbeMono = now;
+    }
+    double timeout = [NSThread isMainThread] ? 0.18 : 0.6;
+    bool avail = unixnu::music::probeCoreFpFairPlayAvailable(resolveCoreFpEndpointUrl(), timeout);
+    g_corefpAvailState.store(avail ? 1 : -1, std::memory_order_release);
+    if (avail) {
+        os_log(bridgeLog(), "OneiOS MusicBridge: sapd corefp-helper kd_fps_decrypt=ready");
+    }
+    return avail;
+}
+
 id invokeObjSelector(id obj, SEL sel) {
     if (!obj || !sel || ![obj respondsToSelector:sel]) {
         return nil;
     }
     return reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(obj, sel);
+}
+
+BOOL invokeBoolSelector(id obj, SEL sel) {
+    if (!obj || !sel || ![obj respondsToSelector:sel]) {
+        return NO;
+    }
+    return reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(obj, sel);
 }
 
 int64_t invokeInt64Selector(id obj, SEL sel) {
@@ -169,6 +469,22 @@ id safeReadObjIvar(id obj, const char *ivarName) {
     return object_getIvar(obj, iv);
 }
 
+BOOL safeReadBoolIvar(id obj, const char *ivarName) {
+    if (!obj || !ivarName) {
+        return NO;
+    }
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    if (!iv) {
+        return NO;
+    }
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (!enc || (enc[0] != 'B' && enc[0] != 'c')) {
+        return NO;
+    }
+    const uint8_t *base = reinterpret_cast<const uint8_t *>((__bridge const void *)obj);
+    return base[ivar_getOffset(iv)] != 0;
+}
+
 std::string nsToStd(NSString *s) {
     if (!s || s.length == 0) {
         return "";
@@ -177,69 +493,154 @@ std::string nsToStd(NSString *s) {
     return u ? std::string(u) : std::string();
 }
 
-NSURL *ensureSilentWavForDuration(double durationSec) {
-    int sec = static_cast<int>(ceil(std::clamp(durationSec, 10.0, 7200.0)));
-    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-music-bridge"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"silent_%ds.wav", sec]];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        return [NSURL fileURLWithPath:path];
+int64_t parseProtocolTypeObj(id val) {
+    if (!val) {
+        return -1;
     }
-    // 8 kHz mono 8-bit unsigned PCM (0x80 = silence): 8 KB/s, tiny and instant to write.
-    uint32_t sampleRate = 8000;
-    uint16_t channels = 1;
-    uint16_t bitsPerSample = 8;
-    uint32_t dataBytes = static_cast<uint32_t>(sec) * sampleRate * channels * (bitsPerSample / 8);
-    uint32_t chunkSize = 36 + dataBytes;
-    uint32_t byteRate = sampleRate * channels * (bitsPerSample / 8);
-    uint16_t blockAlign = channels * (bitsPerSample / 8);
+    if ([val isKindOfClass:[NSNumber class]]) {
+        return static_cast<NSNumber *>(val).longLongValue;
+    }
+    if ([val isKindOfClass:[NSString class]]) {
+        NSString *s = static_cast<NSString *>(val);
+        if (s.length == 0) return -1;
+        NSString *low = s.lowercaseString;
+        if ([low isEqualToString:@"1"] || [low containsString:@"enhanced"] || [low containsString:@"fps2"]) {
+            return 1;
+        }
+        if ([low isEqualToString:@"0"] || [low containsString:@"legacy"]) {
+            return 0;
+        }
+        char *end = nullptr;
+        long long n = strtoll(s.UTF8String, &end, 10);
+        if (end && end != s.UTF8String) {
+            return n;
+        }
+    }
+    return -1;
+}
 
-    uint8_t hdr[44];
-    memcpy(hdr + 0, "RIFF", 4);
-    memcpy(hdr + 4, &chunkSize, 4);
-    memcpy(hdr + 8, "WAVE", 4);
-    memcpy(hdr + 12, "fmt ", 4);
-    uint32_t sub1 = 16;
-    uint16_t audioFmt = 1;
-    memcpy(hdr + 16, &sub1, 4);
-    memcpy(hdr + 20, &audioFmt, 2);
-    memcpy(hdr + 22, &channels, 2);
-    memcpy(hdr + 24, &sampleRate, 4);
-    memcpy(hdr + 28, &byteRate, 4);
-    memcpy(hdr + 32, &blockAlign, 2);
-    memcpy(hdr + 34, &bitsPerSample, 2);
-    memcpy(hdr + 36, "data", 4);
-    memcpy(hdr + 40, &dataBytes, 4);
+int64_t syntheticTrackIdForUrl(NSString *urlStr) {
+    const char *s = urlStr ? urlStr.UTF8String : "";
+    uint64_t h = 1469598103934665603ULL;
+    while (*s) {
+        h ^= static_cast<uint8_t>(*s++);
+        h *= 1099511628211ULL;
+    }
+    // Keep positive and distinct from real catalog Adam IDs (set bit 61).
+    return static_cast<int64_t>((h & 0x1FFFFFFFFFFFFFFFULL) | (1ULL << 61));
+}
 
-    NSString *tmpPath = [path stringByAppendingFormat:@".tmp.%u", arc4random()];
-    int fd = open(tmpPath.fileSystemRepresentation, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+void pruneSilenceCacheDir(const std::string &dirPath) {
+    DIR *d = opendir(dirPath.c_str());
+    if (!d) {
+        return;
+    }
+    struct Entry {
+        std::string path;
+        time_t mtime;
+    };
+    std::vector<Entry> entries;
+    while (struct dirent *ent = readdir(d)) {
+        if (strncmp(ent->d_name, "silence_", 8) != 0) {
+            continue;
+        }
+        std::string full = dirPath + "/" + ent->d_name;
+        struct stat st {};
+        if (lstat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            entries.push_back({full, st.st_mtime});
+        }
+    }
+    closedir(d);
+    if (entries.size() <= 16) {
+        return;
+    }
+    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+        return a.mtime < b.mtime;
+    });
+    for (size_t i = 0; i + 16 < entries.size(); ++i) {
+        unlink(entries[i].path.c_str());
+    }
+}
+
+NSURL *ensureSilentWavForDuration(double seconds) {
+    if (!isfinite(seconds) || seconds <= 0.5) {
+        seconds = 240.0;
+    } else if (seconds > 14400.0) {
+        seconds = 14400.0;
+    }
+    uint32_t tenths = static_cast<uint32_t>(llround(seconds * 10.0));
+    if (tenths < 5) {
+        tenths = 5;
+    }
+    constexpr uint32_t kSampleRate = 8000;
+    uint32_t dataBytes = tenths * (kSampleRate / 10);
+    uint32_t totalBytes = 44 + dataBytes;
+
+    NSString *nsDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-music-bridge"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:nsDir withIntermediateDirectories:YES attributes:nil error:nil];
+    std::string dirPath = nsToStd(nsDir);
+    if (dirPath.empty()) {
+        return nil;
+    }
+
+    std::string wavPath = dirPath + "/silence_" + std::to_string(tenths) + ".wav";
+    struct stat fileSt {};
+    if (lstat(wavPath.c_str(), &fileSt) == 0 && S_ISREG(fileSt.st_mode) &&
+        static_cast<uint64_t>(fileSt.st_size) == totalBytes) {
+        return [NSURL fileURLWithPath:[NSString stringWithUTF8String:wavPath.c_str()]];
+    }
+
+    std::string tmpTpl = dirPath + "/.tmp_XXXXXX";
+    std::vector<char> tplBuf(tmpTpl.begin(), tmpTpl.end());
+    tplBuf.push_back('\0');
+    int fd = mkstemp(tplBuf.data());
     if (fd < 0) {
         return nil;
     }
-    bool ok = (write(fd, hdr, sizeof(hdr)) == static_cast<ssize_t>(sizeof(hdr)));
-    std::vector<uint8_t> zeros(65536, 0x80);
-    uint32_t rem = dataBytes;
-    while (ok && rem > 0) {
-        size_t n = std::min<size_t>(rem, zeros.size());
-        ssize_t w = write(fd, zeros.data(), n);
-        if (w <= 0) {
+    fchmod(fd, 0600);
+
+    uint8_t header[44];
+    uint32_t riffChunkSize = 36 + dataBytes;
+    uint32_t fmtSize = 16;
+    uint16_t audioFmt = 1;
+    uint16_t numChannels = 1;
+    uint32_t byteRate = kSampleRate;
+    uint16_t blockAlign = 1;
+    uint16_t bitsPerSample = 8;
+    memcpy(header + 0, "RIFF", 4);
+    memcpy(header + 4, &riffChunkSize, 4);
+    memcpy(header + 8, "WAVEfmt ", 8);
+    memcpy(header + 16, &fmtSize, 4);
+    memcpy(header + 20, &audioFmt, 2);
+    memcpy(header + 22, &numChannels, 2);
+    memcpy(header + 24, &kSampleRate, 4);
+    memcpy(header + 28, &byteRate, 4);
+    memcpy(header + 32, &blockAlign, 2);
+    memcpy(header + 34, &bitsPerSample, 2);
+    memcpy(header + 36, "data", 4);
+    memcpy(header + 40, &dataBytes, 4);
+
+    bool ok = (write(fd, header, sizeof(header)) == sizeof(header));
+    std::vector<uint8_t> chunk(std::min<uint32_t>(dataBytes, 65536u), 0x80u);
+    uint32_t remaining = dataBytes;
+    while (ok && remaining > 0) {
+        uint32_t piece = std::min<uint32_t>(remaining, static_cast<uint32_t>(chunk.size()));
+        ssize_t w = write(fd, chunk.data(), piece);
+        if (w != static_cast<ssize_t>(piece)) {
             ok = false;
             break;
         }
-        rem -= static_cast<uint32_t>(w);
+        remaining -= piece;
     }
     close(fd);
-    if (!ok) {
-        unlink(tmpPath.fileSystemRepresentation);
-        return nil;
-    }
-    if (rename(tmpPath.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
-        unlink(tmpPath.fileSystemRepresentation);
-        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+    if (!ok || rename(tplBuf.data(), wavPath.c_str()) != 0) {
+        unlink(tplBuf.data());
+        if (lstat(wavPath.c_str(), &fileSt) != 0 || static_cast<uint64_t>(fileSt.st_size) != totalBytes) {
             return nil;
         }
     }
-    return [NSURL fileURLWithPath:path];
+    pruneSilenceCacheDir(dirPath);
+    return [NSURL fileURLWithPath:[NSString stringWithUTF8String:wavPath.c_str()]];
 }
 
 unixnu::music::MusicFairPlayController *getOrCreateFairPlayController() {
@@ -251,10 +652,9 @@ unixnu::music::MusicFairPlayController *getOrCreateFairPlayController() {
         return p;
     }
     unixnu::music::FairPlayConfig cfg;
-    if (const char *envUrl = getenv("ONEIOS_COREFP_URL"); envUrl && envUrl[0] != '\0') {
-        cfg.corefpSocketPath = envUrl;
-    } else {
-        cfg.corefpSocketPath = "http://127.0.0.1:8099/corefp/rpc";
+    cfg.corefpSocketPath = resolveCoreFpEndpointUrl();
+    if (const char *v = getenv("ONEIOS_MUSIC_QUALITY"); v && v[0] != '\0') {
+        cfg.qualityPreference = v;
     }
     NSString *logFile = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-music-bridge.log"];
     cfg.logPath = nsToStd(logFile);
@@ -265,6 +665,28 @@ unixnu::music::MusicFairPlayController *getOrCreateFairPlayController() {
     os_log(bridgeLog(), "OneiOS MusicBridge: started MusicFairPlayController (endpoint=%{public}s)",
            cfg.corefpSocketPath.c_str());
     return ctrl;
+}
+
+void sendTerminationStopOnce() {
+    g_terminating.store(true, std::memory_order_release);
+    bool expected = false;
+    if (!g_terminationStopSent.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    {
+        UnfairLockGuard guard(g_lock);
+        g_activeTrackID = 0;
+        g_activeHlsUrl.clear();
+        g_activeIsLive = false;
+        weakStateLocked().activePlayerItem = nil;
+        g_hasSentPlayState = false;
+        g_lastSentPlaying = false;
+        g_playMismatchSinceMono = 0.0;
+        clearPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked());
+    }
+    if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
+        fp->shutdown();
+    }
 }
 
 bool isAppleMusicHlsUrl(NSURL *url) {
@@ -281,7 +703,8 @@ bool isAppleMusicHlsUrl(NSURL *url) {
     if ([path hasSuffix:@".m3u8"] || [abs containsString:@".m3u8"]) {
         if ([host containsString:@"apple.com"] || [host containsString:@"mzstatic.com"] ||
             [host containsString:@"itunes"] || [host containsString:@"aod"] ||
-            [host containsString:@"mvod"]) {
+            [host containsString:@"mvod"] || [host containsString:@"akamaized.net"] ||
+            [host containsString:@"apple-dns"]) {
             return true;
         }
     }
@@ -297,9 +720,43 @@ int64_t resolveAdamIDFromItem(id item) {
         idVal = invokeInt64Selector(item, sel_registerName("storeItemInt64ID"));
     }
     if (idVal <= 0) {
+        idVal = invokeInt64Selector(item, sel_registerName("_keyServerAdamID"));
+    }
+    if (idVal <= 0) {
         idVal = invokeInt64Selector(item, sel_registerName("storeAdamID"));
     }
     return idVal;
+}
+
+void populateMetaFromLoadResult(id loadResult, OneiOSBridgedTrackMeta *meta) {
+    if (!loadResult || !meta) {
+        return;
+    }
+    id assetUrl = invokeObjSelector(loadResult, sel_registerName("assetURL"));
+    if ([assetUrl isKindOfClass:[NSURL class]] && static_cast<NSURL *>(assetUrl).absoluteString.length > 0 &&
+        meta.hlsUrl.length == 0) {
+        meta.hlsUrl = static_cast<NSURL *>(assetUrl).absoluteString;
+    }
+    id certUrl = invokeObjSelector(loadResult, sel_registerName("streamingKeyCertificateURL"));
+    if ([certUrl isKindOfClass:[NSURL class]] && static_cast<NSURL *>(certUrl).absoluteString.length > 0) {
+        meta.certUrl = static_cast<NSURL *>(certUrl).absoluteString;
+    }
+    id ksmUrl = invokeObjSelector(loadResult, sel_registerName("streamingKeyServerURL"));
+    if ([ksmUrl isKindOfClass:[NSURL class]] && static_cast<NSURL *>(ksmUrl).absoluteString.length > 0) {
+        meta.ksmUrl = static_cast<NSURL *>(ksmUrl).absoluteString;
+    }
+    int64_t ksId = invokeInt64Selector(loadResult, sel_registerName("streamingKeyAdamID"));
+    if (ksId > 0) {
+        meta.keyServerAdamID = ksId;
+    }
+    id protoObj = invokeObjSelector(loadResult, sel_registerName("keyServerProtocolType"));
+    int64_t proto = parseProtocolTypeObj(protoObj);
+    if (proto >= 0) {
+        meta.keyServerProtocolType = proto;
+    }
+    if ([loadResult respondsToSelector:sel_registerName("isiTunesStoreStream")]) {
+        meta.isStoreKeyServer = invokeBoolSelector(loadResult, sel_registerName("isiTunesStoreStream"));
+    }
 }
 
 void populateMetaFromItem(id item, OneiOSBridgedTrackMeta *meta) {
@@ -311,14 +768,40 @@ void populateMetaFromItem(id item, OneiOSBridgedTrackMeta *meta) {
     if (itemID > 0 && subID > 0 && itemID != subID) {
         meta.secondaryAdamID = itemID;
     }
-    id ctx = safeReadObjIvar(item, "_storeRequestContext");
-    if (!ctx) {
-        ctx = invokeObjSelector(item, sel_registerName("storeRequestContext"));
+    if (meta.keyServerAdamID <= 0) {
+        int64_t ks = invokeInt64Selector(item, sel_registerName("_keyServerAdamID"));
+        if (ks > 0) {
+            meta.keyServerAdamID = ks;
+        }
     }
-    if (ctx) {
-        meta.storeRequestContext = ctx;
+    if (!meta.storeRequestContext) {
+        // MPCModelGenericAVItem stores its ICStoreRequestContext in `__storeRequestContext` (double underscore).
+        id ctx = safeReadObjIvar(item, "__storeRequestContext");
+        if (!ctx) ctx = safeReadObjIvar(item, "_storeRequestContext");
+        if (!ctx) ctx = invokeObjSelector(item, sel_registerName("storeRequestContext"));
+        if (ctx) {
+            meta.storeRequestContext = ctx;
+        }
     }
-    // Check ICStoreHLSAssetInfo if available on item or _storeAsset.
+    if (meta.certUrl.length == 0) {
+        id cert = safeReadObjIvar(item, "_streamingKeyCertificateURL");
+        if ([cert isKindOfClass:[NSURL class]] && static_cast<NSURL *>(cert).absoluteString.length > 0) {
+            meta.certUrl = static_cast<NSURL *>(cert).absoluteString;
+        }
+    }
+    if (meta.ksmUrl.length == 0) {
+        id ksm = safeReadObjIvar(item, "_streamingKeyServerURL");
+        if ([ksm isKindOfClass:[NSURL class]] && static_cast<NSURL *>(ksm).absoluteString.length > 0) {
+            meta.ksmUrl = static_cast<NSURL *>(ksm).absoluteString;
+        }
+    }
+    if (safeReadBoolIvar(item, "_radioStreamPlayback")) {
+        meta.isLiveStream = YES;
+    }
+    id liveNum = safeReadObjIvar(item, "_playerItemIsAlwaysLive");
+    if ([liveNum isKindOfClass:[NSNumber class]] && static_cast<NSNumber *>(liveNum).boolValue) {
+        meta.isLiveStream = YES;
+    }
     id hlsInfo = invokeObjSelector(item, sel_registerName("hlsAssetInfo"));
     if (!hlsInfo) {
         id storeAsset = safeReadObjIvar(item, "_storeAsset");
@@ -328,25 +811,46 @@ void populateMetaFromItem(id item, OneiOSBridgedTrackMeta *meta) {
     }
     if (hlsInfo) {
         NSURL *cert = invokeObjSelector(hlsInfo, sel_registerName("keyCertificateURL"));
-        if ([cert isKindOfClass:[NSURL class]] && cert.absoluteString.length > 0) {
+        if ([cert isKindOfClass:[NSURL class]] && cert.absoluteString.length > 0 && meta.certUrl.length == 0) {
             meta.certUrl = cert.absoluteString;
         }
         NSURL *ksm = invokeObjSelector(hlsInfo, sel_registerName("keyServerURL"));
-        if ([ksm isKindOfClass:[NSURL class]] && ksm.absoluteString.length > 0) {
+        if ([ksm isKindOfClass:[NSURL class]] && ksm.absoluteString.length > 0 && meta.ksmUrl.length == 0) {
             meta.ksmUrl = ksm.absoluteString;
         }
-        int64_t ksId = invokeInt64Selector(hlsInfo, sel_registerName("keyServerAdamID"));
-        if (ksId > 0) {
-            meta.keyServerAdamID = ksId;
+        if (meta.keyServerAdamID <= 0) {
+            int64_t ksId = invokeInt64Selector(hlsInfo, sel_registerName("keyServerAdamID"));
+            if (ksId > 0) {
+                meta.keyServerAdamID = ksId;
+            }
         }
-        int64_t proto = invokeInt64Selector(hlsInfo, sel_registerName("keyServerProtocolType"));
-        if (proto >= 0) {
-            meta.keyServerProtocolType = proto;
+        if (meta.keyServerProtocolType < 0) {
+            int64_t proto = parseProtocolTypeObj(invokeObjSelector(hlsInfo, sel_registerName("keyServerProtocolType")));
+            if (proto >= 0) {
+                meta.keyServerProtocolType = proto;
+            }
         }
     }
 }
 
-void activateBridgedPlayerItem(AVPlayerItem *pi, bool wantPlay) {
+void copyBridgedAssociations(id src, id dst) {
+    if (!src || !dst) return;
+    OneiOSBridgedTrackMeta *meta = objc_getAssociatedObject(src, kBridgedTrackMetaKey);
+    if (meta) {
+        objc_setAssociatedObject(dst, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (NSNumber *tid = objc_getAssociatedObject(src, kBridgedTrackIDKey)) {
+        objc_setAssociatedObject(dst, kBridgedTrackIDKey, tid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (NSNumber *adam = objc_getAssociatedObject(src, kBridgedAdamIDKey)) {
+        objc_setAssociatedObject(dst, kBridgedAdamIDKey, adam, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (NSNumber *dur = objc_getAssociatedObject(src, kBridgedDurationKey)) {
+        objc_setAssociatedObject(dst, kBridgedDurationKey, dur, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+void activateBridgedPlayerItem(AVPlayerItem *pi, bool wantPlay, bool isResend = false) {
     if (!pi) {
         return;
     }
@@ -354,40 +858,79 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, bool wantPlay) {
     if (!meta || meta.hlsUrl.length == 0) {
         return;
     }
+    NSNumber *trackIdNum = objc_getAssociatedObject(pi, kBridgedTrackIDKey);
     NSNumber *adamNum = objc_getAssociatedObject(pi, kBridgedAdamIDKey);
     NSNumber *durNum = objc_getAssociatedObject(pi, kBridgedDurationKey);
     int64_t adamID = adamNum ? adamNum.longLongValue : 0;
-    double dur = durNum ? durNum.doubleValue : 240.0;
+    int64_t trackID = (trackIdNum && trackIdNum.longLongValue > 0)
+                          ? trackIdNum.longLongValue
+                          : (adamID > 0 ? adamID : syntheticTrackIdForUrl(meta.hlsUrl));
+    double dur = durNum ? durNum.doubleValue : (meta.isLiveStream ? 3600.0 : 240.0);
     std::string hls = nsToStd(meta.hlsUrl);
 
-    double startSec = CMTimeGetSeconds(pi.currentTime);
+    double startSec = meta.isLiveStream ? 0.0 : CMTimeGetSeconds(pi.currentTime);
     if (!isfinite(startSec) || startSec < 0.0) {
         startSec = 0.0;
     }
     float vol = 1.0f;
+    bool needToggleOnly = false;
     {
         UnfairLockGuard guard(g_lock);
-        if (weakStateLocked().activePlayerItem == pi && g_activeHlsUrl == hls && g_hasSentPlayState) {
+        double now = monotonicSeconds();
+        bool sameItem = (g_activeTrackID == trackID && weakStateLocked().activePlayerItem == pi && g_activeHlsUrl == hls);
+        if (!isResend && sameItem && g_hasSentPlayState) {
             if (g_lastSentPlaying != wantPlay) {
                 g_lastSentPlaying = wantPlay;
-                if (auto *fp = getOrCreateFairPlayController()) {
-                    if (wantPlay) fp->play();
-                    else fp->pause();
+                g_seekGraceUntilMono = now + 0.5;
+                g_playMismatchSinceMono = 0.0;
+                if (wantPlay) {
+                    g_targetStartSec = startSec;
                 }
+                armPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked(), g_targetStartSec, now, wantPlay, wantPlay);
+                needToggleOnly = true;
+            } else {
+                return;
             }
-            return;
+        } else {
+            if (isResend && sameItem && bufferHoldLocked().active) {
+                startSec = g_targetStartSec;
+            }
+            g_activeTrackID = trackID;
+            g_activeHlsUrl = hls;
+            g_activeIsLive = (meta.isLiveStream != NO);
+            weakStateLocked().activePlayerItem = pi;
+            g_lastSentPlaying = wantPlay;
+            g_hasSentPlayState = true;
+            g_targetStartSec = startSec;
+            g_seekGraceUntilMono = now + 0.9;
+            g_lastLoadSentMono = now;
+            g_playMismatchSinceMono = 0.0;
+            bool resetHoldTimer = !isResend || !sameItem;
+            armPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked(), startSec, now, wantPlay,
+                                  !meta.isLiveStream && resetHoldTimer);
+            vol = g_desiredVolume;
         }
-        weakStateLocked().activePlayerItem = pi;
-        g_activeHlsUrl = hls;
-        g_lastSentPlaying = wantPlay;
-        g_hasSentPlayState = true;
-        vol = g_desiredVolume;
+    }
+
+    if (g_terminating.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto *fp = getOrCreateFairPlayController();
+    if (!fp) {
+        return;
+    }
+    if (needToggleOnly) {
+        if (wantPlay) fp->play();
+        else fp->pause();
+        return;
     }
 
     unixnu::music::FairPlayTrackRequest req;
-    req.adamId = adamID > 0 ? std::to_string(adamID) : "0";
+    req.adamId = std::to_string(trackID);
     if (meta.keyServerAdamID > 0) {
         req.keyServerAdamId = std::to_string(meta.keyServerAdamID);
+    } else if (adamID > 0) {
+        req.keyServerAdamId = std::to_string(adamID);
     }
     if (meta.secondaryAdamID > 0) {
         req.secondaryAdamId = std::to_string(meta.secondaryAdamID);
@@ -396,16 +939,46 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, bool wantPlay) {
     req.certUrl = nsToStd(meta.certUrl);
     req.ksmUrl = nsToStd(meta.ksmUrl);
     req.keyServerProtocolType = meta.keyServerProtocolType;
+    req.isStoreKeyServer = (meta.isStoreKeyServer != NO);
     req.durationSec = dur;
     req.startTimeSec = startSec;
     req.play = wantPlay;
     req.volume = static_cast<double>(vol);
     req.storeRequestContext = meta.storeRequestContext;
 
-    os_log(bridgeLog(), "OneiOS MusicBridge: activating FairPlay track adam=%lld dur=%.1fs play=%d hls=%{public}s",
-           static_cast<long long>(adamID), dur, wantPlay ? 1 : 0, hls.c_str());
-    if (auto *fp = getOrCreateFairPlayController()) {
-        fp->loadPlay(req);
+    os_log(bridgeLog(), "OneiOS MusicBridge: loadPlay id=%lld adam=%lld live=%d dur=%.1fs play=%d hls=%{public}s",
+           static_cast<long long>(trackID), static_cast<long long>(adamID), meta.isLiveStream ? 1 : 0, dur,
+           wantPlay ? 1 : 0, hls.c_str());
+    fp->loadPlay(req);
+}
+
+void stopActiveIfObserved(AVPlayer *player, AVPlayerItem *prevItem, bool rateZero) {
+    bool shouldStop = false;
+    {
+        UnfairLockGuard guard(g_lock);
+        AVPlayer *obs = weakStateLocked().observedPlayer;
+        if (obs == nil || player != obs) {
+            return;
+        }
+        AVPlayerItem *activeItem = weakStateLocked().activePlayerItem;
+        AVPlayerItem *cur = player.currentItem;
+        if (g_activeTrackID != 0 &&
+            (cur != nil || prevItem == activeItem || activeItem == nil || rateZero)) {
+            g_activeTrackID = 0;
+            g_activeHlsUrl.clear();
+            g_activeIsLive = false;
+            weakStateLocked().activePlayerItem = nil;
+            g_hasSentPlayState = false;
+            g_lastSentPlaying = false;
+            g_playMismatchSinceMono = 0.0;
+            clearPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked());
+            shouldStop = true;
+        }
+    }
+    if (shouldStop && !g_terminating.load(std::memory_order_acquire)) {
+        if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
+            fp->stop();
+        }
     }
 }
 
@@ -413,26 +986,64 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
     if (!player) {
         return;
     }
+    bool playing = (newRate > 0.01f);
     AVPlayerItem *cur = player.currentItem;
-    if (!cur) {
-        return;
-    }
-    OneiOSBridgedTrackMeta *meta = objc_getAssociatedObject(cur, kBridgedTrackMetaKey);
+    OneiOSBridgedTrackMeta *meta = cur ? objc_getAssociatedObject(cur, kBridgedTrackMetaKey) : nil;
     if (!meta || meta.hlsUrl.length == 0) {
+        // Guard against foreign AVPlayerLooper instances (animated album artwork) stopping bridged audio.
+        bool isMPItem = cur && (objc_getAssociatedObject(cur, kMPAVPlayerItemKey) != nil);
+        {
+            UnfairLockGuard guard(g_lock);
+            if (weakStateLocked().observedPlayer == nil && isMPItem) {
+                weakStateLocked().observedPlayer = player;
+            }
+        }
+        stopActiveIfObserved(player, nil, !playing);
         return;
     }
     {
         UnfairLockGuard guard(g_lock);
         weakStateLocked().observedPlayer = player;
     }
-    bool wantPlay = (newRate > 0.01f);
-    activateBridgedPlayerItem(cur, wantPlay);
+    activateBridgedPlayerItem(cur, playing);
+}
+
+void forwardVolume(float vol) {
+    if (!isfinite(vol)) {
+        return;
+    }
+    float clamped = std::clamp(vol, 0.0f, 1.0f);
+    {
+        UnfairLockGuard guard(g_lock);
+        if (fabsf(g_desiredVolume - clamped) < 0.002f) {
+            return;
+        }
+        g_desiredVolume = clamped;
+        if (g_activeTrackID <= 0) {
+            return;
+        }
+    }
+    if (!g_terminating.load(std::memory_order_acquire)) {
+        if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
+            fp->setVolume(static_cast<double>(clamped));
+        }
+    }
 }
 
 // --- Method hooks -----------------------------------------------------------
 
 using IMP_Void = void (*)(id, SEL);
+using IMP_Bool = BOOL (*)(id, SEL);
+using IMP_Int64 = int64_t (*)(id, SEL);
 using IMP_Obj1 = void (*)(id, SEL, id);
+using IMP_LoadTaskComp = void (*)(id, SEL, id, id);
+using IMP_CachableAsset = id (*)(id, SEL, NSURL *, BOOL, NSDictionary *);
+using IMP_PrepareHLS = void (*)(id, SEL, id, id, id, id, id, unsigned long long, BOOL);
+using IMP_PrepareLease2 = void (*)(id, SEL, BOOL, id);
+using IMP_PrepareLease3 = void (*)(id, SEL, BOOL, BOOL, id);
+using IMP_LeaseReq = void (*)(id, SEL, id, id);
+using IMP_ImportKB2 = void (*)(id, SEL, id, id);
+using IMP_ImportKB3 = void (*)(id, SEL, id, id, id);
 using IMP_UrlAssetCls = id (*)(id, SEL, NSURL *, NSDictionary *);
 using IMP_UrlAssetInit = id (*)(id, SEL, NSURL *, NSDictionary *);
 using IMP_PlayerItemInit = id (*)(id, SEL, AVAsset *, NSArray<NSString *> *);
@@ -440,10 +1051,27 @@ using IMP_Seek = void (*)(id, SEL, CMTime, CMTime, CMTime, void (^)(BOOL));
 using IMP_Float = void (*)(id, SEL, float);
 using IMP_ReplaceItem = void (*)(id, SEL, AVPlayerItem *);
 
-IMP_Obj1 g_orig_MPC_loadWithTask = nullptr;
-IMP_Void g_orig_MP_loadAsset = nullptr;
+IMP_LoadTaskComp g_orig_MPC_loadWithTaskComp = nullptr;
+IMP_LoadTaskComp g_orig_MP_loadWithTaskComp = nullptr;
+IMP_CachableAsset g_orig_MPC_cachableAsset = nullptr;
+IMP_PrepareHLS g_orig_MPC_prepareHLS = nullptr;
+IMP_Void g_orig_MPC_didBecomeActive = nullptr;
+IMP_Void g_orig_MPC_didResignActive = nullptr;
 IMP_Void g_orig_MP_didBecomeActive = nullptr;
 IMP_Void g_orig_MP_didResignActive = nullptr;
+
+// Lease prevention hooks (active only when corefp-helper is available)
+IMP_Bool g_orig_MPC_shouldPrevent = nullptr;
+IMP_Int64 g_orig_MPC_preventionState = nullptr;
+IMP_PrepareLease3 g_orig_MPC_prepareLease3 = nullptr;
+IMP_PrepareLease2 g_orig_MPC_prepareLease2 = nullptr;
+IMP_LeaseReq g_orig_LeaseCtrl_request = nullptr;
+IMP_LeaseReq g_orig_LeaseMgr_prepare = nullptr;
+IMP_Bool g_orig_LeaseStatus_takenPrev = nullptr;
+IMP_Bool g_orig_LeaseStatus_hasOnline = nullptr;
+IMP_ImportKB3 g_orig_FP_importKBLease = nullptr;
+IMP_ImportKB2 g_orig_FP_importKB = nullptr;
+
 IMP_UrlAssetCls g_orig_AVURLAsset_class = nullptr;
 IMP_UrlAssetInit g_orig_AVURLAsset_init = nullptr;
 IMP_Obj1 g_orig_CKS_addRecipient = nullptr;
@@ -459,59 +1087,26 @@ IMP_Void g_orig_AVQueuePlayer_advanceToNextItem = nullptr;
 IMP_Void g_orig_AVQueuePlayer_removeAllItems = nullptr;
 IMP_Float g_orig_MPC_setRelVol = nullptr;
 
-void swz_MPC_loadWithTask(id self, SEL _cmd, id task) {
-    id prev = tl_loadingMPAVItem;
-    tl_loadingMPAVItem = self;
-    g_orig_MPC_loadWithTask(self, _cmd, task);
-    tl_loadingMPAVItem = prev;
-}
-
-void swz_MP_loadAsset(id self, SEL _cmd) {
-    id prev = tl_loadingMPAVItem;
-    tl_loadingMPAVItem = self;
-    g_orig_MP_loadAsset(self, _cmd);
-    tl_loadingMPAVItem = prev;
-}
-
-void swz_MP_didBecomeActive(id self, SEL _cmd) {
-    g_orig_MP_didBecomeActive(self, _cmd);
-    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
-    if (pi && objc_getAssociatedObject(pi, kBridgedTrackMetaKey)) {
-        activateBridgedPlayerItem(pi, true);
-    }
-}
-
-void swz_MP_didResignActive(id self, SEL _cmd) {
-    g_orig_MP_didResignActive(self, _cmd);
-    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
-    if (pi) {
-        UnfairLockGuard guard(g_lock);
-        if (weakStateLocked().activePlayerItem == pi && g_lastSentPlaying) {
-            g_lastSentPlaying = false;
-            if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
-                fp->pause();
-            }
-        }
-    }
-}
-
-id interceptHlsAssetUrl(NSURL *url, id (^createSilent)(NSURL *silentURL)) {
-    if (tl_creatingSilentAsset > 0 || !isAppleMusicHlsUrl(url)) {
+id createSilentAssetForHlsUrl(id item, NSURL *url, id (^createSilent)(NSURL *silentURL)) {
+    if (tl_creatingSilentAsset > 0 || !url || url.isFileURL || !coreFpFairPlayAvailable()) {
         return nil;
     }
-    id item = tl_loadingMPAVItem;
     int64_t adamID = resolveAdamIDFromItem(item);
     double dur = item ? invokeDoubleSelector(item, sel_registerName("durationFromExternalMetadata")) : 0.0;
+    OneiOSBridgedTrackMeta *meta = item ? objc_getAssociatedObject(item, kBridgedTrackMetaKey) : nil;
+    if (!meta) {
+        meta = [[OneiOSBridgedTrackMeta alloc] init];
+    }
+    meta.hlsUrl = url.absoluteString;
+    populateMetaFromItem(item, meta);
     if (dur <= 0.5) {
-        dur = 240.0;
+        dur = meta.isLiveStream ? 3600.0 : 240.0;
     }
     NSURL *silentURL = ensureSilentWavForDuration(dur + 1.0);
     if (!silentURL) {
         return nil;
     }
-    OneiOSBridgedTrackMeta *meta = [[OneiOSBridgedTrackMeta alloc] init];
-    meta.hlsUrl = url.absoluteString;
-    populateMetaFromItem(item, meta);
+    int64_t trackID = (adamID > 0) ? adamID : syntheticTrackIdForUrl(meta.hlsUrl);
 
     ++tl_creatingSilentAsset;
     id silentAsset = createSilent(silentURL);
@@ -520,29 +1115,246 @@ id interceptHlsAssetUrl(NSURL *url, id (^createSilent)(NSURL *silentURL)) {
         return nil;
     }
     objc_setAssociatedObject(silentAsset, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(silentAsset, kBridgedTrackIDKey, @(trackID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(silentAsset, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(silentAsset, kBridgedDurationKey, @(dur), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    os_log(bridgeLog(), "OneiOS MusicBridge: intercepted HLS AVURLAsset adam=%lld dur=%.1fs url=%{public}s",
-           static_cast<long long>(adamID), dur, url.absoluteString.UTF8String ?: "");
+    if (item) {
+        copyBridgedAssociations(silentAsset, item);
+    }
+    os_log(bridgeLog(), "OneiOS MusicBridge: intercepted HLS asset id=%lld adam=%lld live=%d dur=%.1fs url=%{public}s",
+           static_cast<long long>(trackID), static_cast<long long>(adamID), meta.isLiveStream ? 1 : 0, dur,
+           url.absoluteString.UTF8String ?: "");
     return silentAsset;
 }
 
+id swz_MPC_cachableAsset(id self, SEL _cmd, NSURL *url, BOOL isHLS, NSDictionary *options) {
+    if (tl_creatingSilentAsset == 0 && url && !url.isFileURL && (isHLS || isAppleMusicHlsUrl(url))) {
+        id bridged = createSilentAssetForHlsUrl(self, url, ^id(NSURL *silentURL) {
+            return g_orig_MPC_cachableAsset(self, _cmd, silentURL, NO, nil);
+        });
+        if (bridged) {
+            return bridged;
+        }
+    }
+    return g_orig_MPC_cachableAsset(self, _cmd, url, isHLS, options);
+}
+
+void swz_MPC_prepareHLS(id self, SEL _cmd, id asset, id loadResult, id destURL, id storeCtx, id urlBag,
+                        unsigned long long accountID, BOOL isStoreKeyServer) {
+    OneiOSBridgedTrackMeta *meta = asset ? objc_getAssociatedObject(asset, kBridgedTrackMetaKey) : nil;
+    if (!meta) {
+        meta = objc_getAssociatedObject(self, kBridgedTrackMetaKey);
+    }
+    if (meta) {
+        populateMetaFromLoadResult(loadResult, meta);
+        populateMetaFromItem(self, meta);
+        if (storeCtx) {
+            meta.storeRequestContext = storeCtx;
+        }
+        meta.isStoreKeyServer = isStoreKeyServer;
+        if (asset) {
+            copyBridgedAssociations(self, asset);
+            objc_setAssociatedObject(asset, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        objc_setAssociatedObject(self, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        os_log(bridgeLog(),
+               "OneiOS MusicBridge: captured HLS loadResult metadata (cert=%d ksm=%d ctx=%d ksAdam=%lld) and skipped native AVContentKeySession",
+               meta.certUrl.length > 0 ? 1 : 0, meta.ksmUrl.length > 0 ? 1 : 0,
+               meta.storeRequestContext ? 1 : 0, static_cast<long long>(meta.keyServerAdamID));
+        return;
+    }
+    g_orig_MPC_prepareHLS(self, _cmd, asset, loadResult, destURL, storeCtx, urlBag, accountID, isStoreKeyServer);
+}
+
+void runLoadWithTaskComp(IMP_LoadTaskComp orig, id self, SEL _cmd, id task, id completion) {
+    id prev = tl_loadingMPAVItem;
+    tl_loadingMPAVItem = self;
+    id wrappedComp = completion;
+    if (completion) {
+        void (^origComp)(id, id) = [completion copy];
+        id itemRef = self;
+        wrappedComp = [^(id a, id b) {
+            AVPlayerItem *pi = invokeObjSelector(itemRef, sel_registerName("playerItem"));
+            if (pi) {
+                objc_setAssociatedObject(pi, kMPAVPlayerItemKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                copyBridgedAssociations(itemRef, pi);
+            }
+            origComp(a, b);
+        } copy];
+    }
+    orig(self, _cmd, task, wrappedComp);
+    tl_loadingMPAVItem = prev;
+}
+
+void swz_MPC_loadWithTaskComp(id self, SEL _cmd, id task, id completion) {
+    runLoadWithTaskComp(g_orig_MPC_loadWithTaskComp, self, _cmd, task, completion);
+}
+
+void swz_MP_loadWithTaskComp(id self, SEL _cmd, id task, id completion) {
+    runLoadWithTaskComp(g_orig_MP_loadWithTaskComp, self, _cmd, task, completion);
+}
+
+void handleItemDidBecomeActive(id self) {
+    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
+    if (!pi) return;
+    objc_setAssociatedObject(pi, kMPAVPlayerItemKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    copyBridgedAssociations(self, pi);
+    OneiOSBridgedTrackMeta *meta = objc_getAssociatedObject(pi, kBridgedTrackMetaKey);
+    if (!meta || meta.hlsUrl.length == 0) {
+        // Non-bridged local item became active: stop any active bridged track.
+        bool shouldStop = false;
+        {
+            UnfairLockGuard guard(g_lock);
+            if (g_activeTrackID != 0) {
+                g_activeTrackID = 0;
+                g_activeHlsUrl.clear();
+                g_activeIsLive = false;
+                weakStateLocked().activePlayerItem = nil;
+                g_hasSentPlayState = false;
+                g_lastSentPlaying = false;
+                g_playMismatchSinceMono = 0.0;
+                clearPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked());
+                shouldStop = true;
+            }
+        }
+        if (shouldStop && !g_terminating.load(std::memory_order_acquire)) {
+            if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
+                fp->stop();
+            }
+        }
+        return;
+    }
+    populateMetaFromItem(self, meta);
+    bool wantPlay = true;
+    {
+        UnfairLockGuard guard(g_lock);
+        AVPlayer *obs = weakStateLocked().observedPlayer;
+        if (obs != nil) {
+            wantPlay = (obs.rate > 0.01f);
+        }
+    }
+    activateBridgedPlayerItem(pi, wantPlay);
+}
+
+void handleItemDidResignActive(id self) {
+    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
+    if (!pi) return;
+    UnfairLockGuard guard(g_lock);
+    if (weakStateLocked().activePlayerItem == pi) {
+        weakStateLocked().activePlayerItem = nil;
+    }
+}
+
+void swz_MPC_didBecomeActive(id self, SEL _cmd) {
+    g_orig_MPC_didBecomeActive(self, _cmd);
+    handleItemDidBecomeActive(self);
+}
+
+void swz_MPC_didResignActive(id self, SEL _cmd) {
+    g_orig_MPC_didResignActive(self, _cmd);
+    handleItemDidResignActive(self);
+}
+
+void swz_MP_didBecomeActive(id self, SEL _cmd) {
+    g_orig_MP_didBecomeActive(self, _cmd);
+    handleItemDidBecomeActive(self);
+}
+
+void swz_MP_didResignActive(id self, SEL _cmd) {
+    g_orig_MP_didResignActive(self, _cmd);
+    handleItemDidResignActive(self);
+}
+
+// --- Lease prevention hooks (prevent local fairplayd keybag check from blocking MusicFairPlayController) ---
+
+BOOL swz_MPC_shouldPrevent(id self, SEL _cmd) {
+    if (coreFpFairPlayAvailable()) {
+        return NO;
+    }
+    return g_orig_MPC_shouldPrevent(self, _cmd);
+}
+
+int64_t swz_MPC_preventionState(id self, SEL _cmd) {
+    if (coreFpFairPlayAvailable()) {
+        return 0;
+    }
+    return g_orig_MPC_preventionState(self, _cmd);
+}
+
+id wrapErrorOnlyCompletion(id completion, const char *label) {
+    if (!completion) return nil;
+    void (^orig)(NSError *) = [completion copy];
+    return [^(NSError *err) {
+        if (err && coreFpFairPlayAvailable()) {
+            os_log(bridgeLog(), "OneiOS MusicBridge: %{public}s ignored local FairPlay/lease error %{public}@/%ld (corefp-helper active)",
+                   label, err.domain ?: @"?", static_cast<long>(err.code));
+            orig(nil);
+            return;
+        }
+        orig(err);
+    } copy];
+}
+
+void swz_MPC_prepareLease3(id self, SEL _cmd, BOOL req, BOOL sent, id completion) {
+    g_orig_MPC_prepareLease3(self, _cmd, req, sent, wrapErrorOnlyCompletion(completion, "prepareLease3"));
+}
+
+void swz_MPC_prepareLease2(id self, SEL _cmd, BOOL req, id completion) {
+    g_orig_MPC_prepareLease2(self, _cmd, req, wrapErrorOnlyCompletion(completion, "prepareLease2"));
+}
+
+void swz_LeaseCtrl_request(id self, SEL _cmd, id item, id completion) {
+    g_orig_LeaseCtrl_request(self, _cmd, item, wrapErrorOnlyCompletion(completion, "MPCLeaseController"));
+}
+
+void swz_LeaseMgr_prepare(id self, SEL _cmd, id account, id completion) {
+    g_orig_LeaseMgr_prepare(self, _cmd, account, wrapErrorOnlyCompletion(completion, "_MPCLeaseManager"));
+}
+
+BOOL swz_LeaseStatus_takenPrev(id self, SEL _cmd) {
+    if (coreFpFairPlayAvailable()) {
+        return NO;
+    }
+    return g_orig_LeaseStatus_takenPrev(self, _cmd);
+}
+
+BOOL swz_LeaseStatus_hasOnline(id self, SEL _cmd) {
+    if (coreFpFairPlayAvailable()) {
+        return YES;
+    }
+    return g_orig_LeaseStatus_hasOnline(self, _cmd);
+}
+
+void swz_FP_importKBLease(id self, SEL _cmd, id kbData, id leaseData, id completion) {
+    g_orig_FP_importKBLease(self, _cmd, kbData, leaseData, wrapErrorOnlyCompletion(completion, "importSubscriptionKeyBag+lease"));
+}
+
+void swz_FP_importKB(id self, SEL _cmd, id kbData, id completion) {
+    g_orig_FP_importKB(self, _cmd, kbData, wrapErrorOnlyCompletion(completion, "importSubscriptionKeyBag"));
+}
+
+// --- AVFoundation hooks -----------------------------------------------------
+
 id swz_AVURLAsset_class(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
-    id bridged = interceptHlsAssetUrl(url, ^id(NSURL *silentURL) {
-        return g_orig_AVURLAsset_class(self, _cmd, silentURL, nil);
-    });
-    if (bridged) {
-        return bridged;
+    if (tl_creatingSilentAsset == 0 && isAppleMusicHlsUrl(url)) {
+        id bridged = createSilentAssetForHlsUrl(tl_loadingMPAVItem, url, ^id(NSURL *silentURL) {
+            return g_orig_AVURLAsset_class(self, _cmd, silentURL, nil);
+        });
+        if (bridged) {
+            return bridged;
+        }
     }
     return g_orig_AVURLAsset_class(self, _cmd, url, options);
 }
 
 id swz_AVURLAsset_init(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
-    id bridged = interceptHlsAssetUrl(url, ^id(NSURL *silentURL) {
-        return g_orig_AVURLAsset_init(self, _cmd, silentURL, nil);
-    });
-    if (bridged) {
-        return bridged;
+    if (tl_creatingSilentAsset == 0 && isAppleMusicHlsUrl(url)) {
+        id bridged = createSilentAssetForHlsUrl(tl_loadingMPAVItem, url, ^id(NSURL *silentURL) {
+            return g_orig_AVURLAsset_init(self, _cmd, silentURL, nil);
+        });
+        if (bridged) {
+            return bridged;
+        }
     }
     return g_orig_AVURLAsset_init(self, _cmd, url, options);
 }
@@ -557,15 +1369,9 @@ void swz_CKS_addRecipient(id self, SEL _cmd, id recipient) {
 id swz_AVPlayerItem_init(id self, SEL _cmd, AVAsset *asset, NSArray<NSString *> *keys) {
     id pi = g_orig_AVPlayerItem_init(self, _cmd, asset, keys);
     if (pi && asset) {
-        OneiOSBridgedTrackMeta *meta = objc_getAssociatedObject(asset, kBridgedTrackMetaKey);
-        if (meta) {
-            objc_setAssociatedObject(pi, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            if (NSNumber *adam = objc_getAssociatedObject(asset, kBridgedAdamIDKey)) {
-                objc_setAssociatedObject(pi, kBridgedAdamIDKey, adam, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            if (NSNumber *dur = objc_getAssociatedObject(asset, kBridgedDurationKey)) {
-                objc_setAssociatedObject(pi, kBridgedDurationKey, dur, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
+        copyBridgedAssociations(asset, pi);
+        if (objc_getAssociatedObject(asset, kBridgedTrackMetaKey) != nil) {
+            objc_setAssociatedObject(pi, kMPAVPlayerItemKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
     return pi;
@@ -581,7 +1387,22 @@ void swz_AVPlayerItem_seek(id self, SEL _cmd, CMTime time, CMTime before, CMTime
         return;
     }
     double sec = CMTimeGetSeconds(time);
-    if (isfinite(sec) && sec >= 0.0) {
+    if (!isfinite(sec) || sec < 0.0) {
+        return;
+    }
+    bool isActive = false;
+    {
+        UnfairLockGuard guard(g_lock);
+        if (pi == weakStateLocked().activePlayerItem && g_activeTrackID > 0 && !g_activeIsLive) {
+            isActive = true;
+            double now = monotonicSeconds();
+            g_targetStartSec = sec;
+            g_seekGraceUntilMono = now + 0.85;
+            armPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked(), sec, now, g_lastSentPlaying,
+                                  g_lastSentPlaying);
+        }
+    }
+    if (isActive && !g_terminating.load(std::memory_order_acquire)) {
         if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
             fp->seek(sec);
         }
@@ -605,69 +1426,306 @@ void swz_AVPlayer_pause(id self, SEL _cmd) {
 
 void swz_AVPlayer_setVolume(id self, SEL _cmd, float vol) {
     g_orig_AVPlayer_setVolume(self, _cmd, vol);
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *cur = player ? player.currentItem : nil;
+    if (!cur || !objc_getAssociatedObject(cur, kBridgedTrackMetaKey)) {
+        return;
+    }
     {
         UnfairLockGuard guard(g_lock);
-        g_desiredVolume = std::clamp(vol, 0.0f, 1.0f);
+        AVPlayer *obs = weakStateLocked().observedPlayer;
+        if (obs != nil && player != obs) {
+            return;
+        }
     }
-    if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
-        fp->setVolume(static_cast<double>(std::clamp(vol, 0.0f, 1.0f)));
-    }
+    forwardVolume(vol);
 }
 
-void handlePlayerItemChanged(AVPlayer *player) {
+void handlePlayerItemChanged(AVPlayer *player, AVPlayerItem *prevItem) {
     if (!player) return;
     AVPlayerItem *cur = player.currentItem;
     if (cur && objc_getAssociatedObject(cur, kBridgedTrackMetaKey)) {
+        {
+            UnfairLockGuard guard(g_lock);
+            weakStateLocked().observedPlayer = player;
+        }
         activateBridgedPlayerItem(cur, player.rate > 0.01f);
         return;
     }
-    bool shouldStop = false;
-    {
-        UnfairLockGuard guard(g_lock);
-        if (weakStateLocked().observedPlayer == player && weakStateLocked().activePlayerItem != nil) {
-            weakStateLocked().activePlayerItem = nil;
-            g_activeHlsUrl.clear();
-            g_hasSentPlayState = false;
-            shouldStop = true;
-        }
-    }
-    if (shouldStop) {
-        if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
-            fp->stop();
-        }
-    }
+    stopActiveIfObserved(player, prevItem, player.rate <= 0.01f);
 }
 
 void swz_AVPlayer_replaceCurrentItem(id self, SEL _cmd, AVPlayerItem *item) {
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *prevItem = player ? player.currentItem : nil;
     g_orig_AVPlayer_replaceCurrentItem(self, _cmd, item);
-    handlePlayerItemChanged(static_cast<AVPlayer *>(self));
+    handlePlayerItemChanged(player, prevItem);
 }
 
 void swz_AVQueuePlayer_replaceCurrentItem(id self, SEL _cmd, AVPlayerItem *item) {
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *prevItem = player ? player.currentItem : nil;
     g_orig_AVQueuePlayer_replaceCurrentItem(self, _cmd, item);
-    handlePlayerItemChanged(static_cast<AVPlayer *>(self));
+    handlePlayerItemChanged(player, prevItem);
 }
 
 void swz_AVQueuePlayer_advanceToNextItem(id self, SEL _cmd) {
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *prevItem = player ? player.currentItem : nil;
     g_orig_AVQueuePlayer_advanceToNextItem(self, _cmd);
-    handlePlayerItemChanged(static_cast<AVPlayer *>(self));
+    handlePlayerItemChanged(player, prevItem);
 }
 
 void swz_AVQueuePlayer_removeAllItems(id self, SEL _cmd) {
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *prevItem = player ? player.currentItem : nil;
     g_orig_AVQueuePlayer_removeAllItems(self, _cmd);
-    handlePlayerItemChanged(static_cast<AVPlayer *>(self));
+    handlePlayerItemChanged(player, prevItem);
 }
 
 void swz_MPC_setRelVol(id self, SEL _cmd, float vol) {
     g_orig_MPC_setRelVol(self, _cmd, vol);
+    forwardVolume(vol);
+}
+
+// --- Poll & clock-sync loop (full UniXNU MusicBridge parity) ----------------
+
+dispatch_queue_t g_pollQueue = nil;
+dispatch_source_t g_pollTimer = nil;
+
+void pollFairPlayAndSyncClock() {
+    if (g_terminating.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto *fp = g_fpPtr.load(std::memory_order_acquire);
+    if (!fp) return;
+
+    int64_t activeTrack = 0;
+    bool initialWantPlaying = false;
+    bool initialHoldActive = false;
+    bool isLive = false;
     {
         UnfairLockGuard guard(g_lock);
-        g_desiredVolume = std::clamp(vol, 0.0f, 1.0f);
+        activeTrack = g_activeTrackID;
+        initialWantPlaying = g_lastSentPlaying;
+        initialHoldActive = bufferHoldLocked().active;
+        isLive = g_activeIsLive;
     }
-    if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
-        fp->setVolume(static_cast<double>(std::clamp(vol, 0.0f, 1.0f)));
+    if (activeTrack <= 0) {
+        return;
     }
+
+    unixnu::music::EmeStateSnapshot st = fp->getState();
+    bool stateOk = st.ok;
+    bool ready = stateOk && st.chromeReady;
+    bool authorized = stateOk && st.authorized;
+    std::string playStateStd = stateOk ? st.playbackState : "none";
+    double fpTime = stateOk ? st.currentTime : 0.0;
+    double sampledAt = stateOk ? st.timeSampledAt : 0.0;
+    std::string expectedID = std::to_string(activeTrack);
+    bool idMatch = stateOk && (st.nowPlayingId == expectedID);
+    bool loading = stateOk && (playStateStd == "loading");
+    bool backendError = stateOk && (playStateStd == "error") &&
+                        (st.adamId.empty() || st.adamId == expectedID);
+    bool fpPlaying = stateOk && (playStateStd == "playing");
+    bool trackEnded = !isLive && idMatch && (playStateStd == "ended" || playStateStd == "completed");
+
+    if (backendError) {
+        bool clearedHold = false;
+        {
+            UnfairLockGuard guard(g_lock);
+            if (g_activeTrackID == activeTrack && bufferHoldLocked().active) {
+                bufferHoldLocked().active = false;
+                clearedHold = true;
+            }
+        }
+        initialHoldActive = false;
+        if (clearedHold) {
+            os_log(bridgeLog(), "OneiOS MusicBridge: release playhead hold for %lld: FairPlay error (%{public}s)",
+                   static_cast<long long>(activeTrack), st.error.c_str());
+        }
+    }
+
+    // Re-send loadPlay if controller lost the track while Music is playing it.
+    if (stateOk) {
+        bool wantPlaying = false;
+        double sinceLoad = 0.0;
+        {
+            UnfairLockGuard guard(g_lock);
+            wantPlaying = g_lastSentPlaying;
+            sinceLoad = monotonicSeconds() - g_lastLoadSentMono;
+        }
+        if (shouldResendLoad(authorized, idMatch, loading, wantPlaying, sinceLoad)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_terminating.load(std::memory_order_acquire)) return;
+                AVPlayerItem *pi = nil;
+                {
+                    UnfairLockGuard guard(g_lock);
+                    if (g_activeTrackID != activeTrack || !g_lastSentPlaying ||
+                        monotonicSeconds() - g_lastLoadSentMono < kLoadResendInterval) {
+                        return;
+                    }
+                    pi = weakStateLocked().activePlayerItem;
+                }
+                if (pi) {
+                    os_log(bridgeLog(), "OneiOS MusicBridge: resending loadPlay for %lld (state=%{public}s)",
+                           static_cast<long long>(activeTrack), playStateStd.c_str());
+                    activateBridgedPlayerItem(pi, true, /*isResend=*/true);
+                }
+            });
+            return;
+        }
+    }
+
+    // Reconcile play/pause mismatch between Music.app and FairPlay controller.
+    if (stateOk && ready && authorized) {
+        BackendPlayState bps = BackendPlayState::Other;
+        if (fpPlaying) {
+            bps = BackendPlayState::Playing;
+        } else if (playStateStd == "paused" || playStateStd == "stopped") {
+            bps = BackendPlayState::Paused;
+        }
+        double now = monotonicSeconds();
+        PlayStateAction act = PlayStateAction::None;
+        {
+            UnfairLockGuard guard(g_lock);
+            bool wantPlaying = g_lastSentPlaying;
+            bool mismatch = g_hasSentPlayState && idMatch && !loading &&
+                            ((wantPlaying && bps == BackendPlayState::Paused) ||
+                             (!wantPlaying && bps == BackendPlayState::Playing));
+            if (!mismatch) {
+                g_playMismatchSinceMono = 0.0;
+            } else if (g_playMismatchSinceMono == 0.0) {
+                g_playMismatchSinceMono = now;
+            }
+            double mismatchFor = mismatch ? now - g_playMismatchSinceMono : 0.0;
+            act = playStateAction(wantPlaying, idMatch, loading, bps, mismatchFor, now - g_lastPlayStateResendMono);
+            if (act != PlayStateAction::None) {
+                g_lastPlayStateResendMono = now;
+                g_playMismatchSinceMono = 0.0;
+                if (act == PlayStateAction::Play) {
+                    clockSyncLocked().postPlaySyncPending = true;
+                }
+            }
+        }
+        if (act == PlayStateAction::Play && !g_terminating.load(std::memory_order_acquire)) {
+            os_log(bridgeLog(), "OneiOS MusicBridge: resending play for %lld", static_cast<long long>(activeTrack));
+            fp->play();
+        } else if (act == PlayStateAction::Pause && !g_terminating.load(std::memory_order_acquire)) {
+            os_log(bridgeLog(), "OneiOS MusicBridge: resending pause for %lld", static_cast<long long>(activeTrack));
+            fp->pause();
+        }
+    }
+
+    if (isLive) {
+        return;
+    }
+
+    if (!stateOk || !ready || !authorized) {
+        bool needMainHold = initialWantPlaying && initialHoldActive;
+        if (!needMainHold) {
+            UnfairLockGuard guard(g_lock);
+            ClockSyncState &cs = clockSyncLocked();
+            if (g_activeTrackID == activeTrack && cs.playingSince >= 0.0) {
+                cs.postPlaySyncPending = true;
+                cs.playingSince = -1.0;
+                cs.leadCheckPending = false;
+                cs.followUpAllowed = false;
+                cs.driftSince = -1.0;
+                cs.driftSign = 0;
+            }
+            return;
+        }
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_terminating.load(std::memory_order_acquire)) return;
+        AVPlayerItem *pi = nil;
+        bool wantPlaying = false;
+        bool holdActive = false;
+        double holdTarget = 0.0;
+        double holdSince = 0.0;
+        {
+            UnfairLockGuard guard(g_lock);
+            if (g_activeTrackID != activeTrack) return;
+            pi = weakStateLocked().activePlayerItem;
+            wantPlaying = g_lastSentPlaying;
+            const BufferHoldState &bh = bufferHoldLocked();
+            holdActive = bh.active;
+            holdTarget = bh.targetStart;
+            holdSince = bh.sinceMono;
+        }
+        if (!pi || !wantPlaying) return;
+
+        double now = monotonicSeconds();
+        double localTime = CMTimeGetSeconds(pi.currentTime);
+        if (!isfinite(localTime)) return;
+
+        bool fpPlayingThisTrack =
+            stateOk && ready && authorized && idMatch && fpPlaying &&
+            (!holdActive || fabs(fpTime - holdTarget) < 5.0 || (now - holdSince) >= 2.0);
+
+        double pinTarget = 0.0;
+        bool shouldPin = false;
+        {
+            UnfairLockGuard guard(g_lock);
+            if (g_activeTrackID != activeTrack) return;
+            shouldPin = bufferHoldStep(bufferHoldLocked(), wantPlaying, fpPlayingThisTrack, trackEnded,
+                                       backendError, localTime, now, &pinTarget);
+            if (shouldPin) {
+                g_seekGraceUntilMono = std::max(g_seekGraceUntilMono, now + 0.9);
+            }
+        }
+        if (shouldPin) {
+            ScopedInternalSeek seekGuard;
+            CMTime holdAt = CMTimeMakeWithSeconds(pinTarget, 1000);
+            [pi seekToTime:holdAt toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
+            return;
+        }
+
+        if (!stateOk || !ready || !authorized) {
+            UnfairLockGuard guard(g_lock);
+            ClockSyncState &cs = clockSyncLocked();
+            if (cs.playingSince >= 0.0) {
+                cs.postPlaySyncPending = true;
+                cs.playingSince = -1.0;
+                cs.leadCheckPending = false;
+                cs.followUpAllowed = false;
+                cs.driftSince = -1.0;
+                cs.driftSign = 0;
+            }
+            return;
+        }
+
+        double sampleAge = sampleAgeSeconds(sampledAt, [[NSDate date] timeIntervalSince1970]);
+        double target = 0.0;
+        bool realign = false;
+        {
+            UnfairLockGuard guard(g_lock);
+            if (g_activeTrackID != activeTrack) return;
+            ClockSyncState &cs = clockSyncLocked();
+            cs.graceUntil = std::max(cs.graceUntil, g_seekGraceUntilMono);
+            realign = clockSyncStep(cs, localTime, fpTime, sampleAge, fpPlayingThisTrack, idMatch, now, &target);
+            g_seekGraceUntilMono = std::max(g_seekGraceUntilMono, cs.graceUntil);
+        }
+        if (realign) {
+            ScopedInternalSeek seekGuard;
+            CMTime at = CMTimeMakeWithSeconds(target, 1000);
+            [pi seekToTime:at toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
+            return;
+        }
+        if (trackEnded) {
+            CMTime dur = pi.duration;
+            double durSec = CMTimeGetSeconds(dur);
+            if (isfinite(durSec) && durSec > 1.0 && localTime > 1.0 && (durSec - localTime) > 0.15) {
+                ScopedInternalSeek seekGuard;
+                [pi seekToTime:dur toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
+            }
+        }
+    });
 }
+
+// --- Hook installation ------------------------------------------------------
 
 template <typename FnPtr>
 bool hookInstanceMethod(Class cls, SEL sel, FnPtr replacement, FnPtr *origOut) {
@@ -687,79 +1745,132 @@ bool hookClassMethod(Class cls, SEL sel, FnPtr replacement, FnPtr *origOut) {
     return (*origOut != nullptr);
 }
 
-dispatch_queue_t g_pollQueue = nil;
-dispatch_source_t g_pollTimer = nil;
-
-void pollFairPlayAndSyncClock() {
-    auto *fp = g_fpPtr.load(std::memory_order_acquire);
-    if (!fp) return;
-    AVPlayerItem *pi = nil;
-    {
-        UnfairLockGuard guard(g_lock);
-        pi = weakStateLocked().activePlayerItem;
-    }
-    if (!pi) return;
-    unixnu::music::EmeStateSnapshot st = fp->getState();
-    bool fpPlaying = (st.playbackState == "playing");
-    bool fpEnded = (st.playbackState == "ended");
-    double fpTime = st.currentTime;
-    if (!fpPlaying && !fpEnded) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        AVPlayerItem *cur = nil;
-        {
-            UnfairLockGuard guard(g_lock);
-            cur = weakStateLocked().activePlayerItem;
-        }
-        if (cur != pi) return;
-        if (fpEnded) {
-            CMTime dur = pi.duration;
-            if (CMTIME_IS_NUMERIC(dur) && CMTimeGetSeconds(dur) > 0.5) {
-                ++tl_internalSeekDepth;
-                [pi seekToTime:dur toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
-                --tl_internalSeekDepth;
-            }
-            return;
-        }
-        double localTime = CMTimeGetSeconds(pi.currentTime);
-        if (isfinite(localTime) && isfinite(fpTime) && fabs(localTime - fpTime) > 0.65) {
-            ++tl_internalSeekDepth;
-            [pi seekToTime:CMTimeMakeWithSeconds(fpTime, 600)
-                toleranceBefore:kCMTimeZero
-                 toleranceAfter:kCMTimeZero
-              completionHandler:^(BOOL) {}];
-            --tl_internalSeekDepth;
-        }
-    });
-}
-
 void installHooks() {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        int hookedCount = 0;
         Class mpcItem = objc_getClass("MPCModelGenericAVItem");
         Class mpItem = objc_getClass("MPAVItem");
-        hookInstanceMethod(mpcItem ? mpcItem : mpItem,
-                           sel_registerName("loadAssetAndPlayerItemWithTask:"),
-                           swz_MPC_loadWithTask, &g_orig_MPC_loadWithTask);
-        hookInstanceMethod(mpItem, sel_registerName("loadAssetAndPlayerItem"),
-                           swz_MP_loadAsset, &g_orig_MP_loadAsset);
-        hookInstanceMethod(mpItem, sel_registerName("_didBecomeActivePlayerItem"),
-                           swz_MP_didBecomeActive, &g_orig_MP_didBecomeActive);
-        hookInstanceMethod(mpItem, sel_registerName("_didResignActivePlayerItem"),
-                           swz_MP_didResignActive, &g_orig_MP_didResignActive);
 
-        hookClassMethod([AVURLAsset class], @selector(URLAssetWithURL:options:),
-                        swz_AVURLAsset_class, &g_orig_AVURLAsset_class);
-        hookInstanceMethod([AVURLAsset class], @selector(initWithURL:options:),
-                           swz_AVURLAsset_init, &g_orig_AVURLAsset_init);
-        hookInstanceMethod(objc_getClass("AVContentKeySession"),
-                           sel_registerName("addContentKeyRecipient:"),
-                           swz_CKS_addRecipient, &g_orig_CKS_addRecipient);
-        hookInstanceMethod([AVPlayerItem class],
-                           @selector(initWithAsset:automaticallyLoadedAssetKeys:),
-                           swz_AVPlayerItem_init, &g_orig_AVPlayerItem_init);
-        hookInstanceMethod([AVPlayerItem class],
-                           @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
-                           swz_AVPlayerItem_seek, &g_orig_AVPlayerItem_seek);
+        // MPCModelGenericAVItem / MPAVItem asset load & HLS interception.
+        SEL loadCompSel = sel_registerName("loadAssetAndPlayerItemWithTask:completion:");
+        Method mpcLoadM = mpcItem ? class_getInstanceMethod(mpcItem, loadCompSel) : nullptr;
+        Method mpLoadM = mpItem ? class_getInstanceMethod(mpItem, loadCompSel) : nullptr;
+        if (mpcLoadM) {
+            if (hookInstanceMethod(mpcItem, loadCompSel, swz_MPC_loadWithTaskComp, &g_orig_MPC_loadWithTaskComp)) {
+                ++hookedCount;
+            }
+        }
+        if (mpLoadM && mpLoadM != mpcLoadM) {
+            if (hookInstanceMethod(mpItem, loadCompSel, swz_MP_loadWithTaskComp, &g_orig_MP_loadWithTaskComp)) {
+                ++hookedCount;
+            }
+        }
+        if (hookInstanceMethod(mpcItem, sel_registerName("cachableAssetWithURL:isHLS:options:"),
+                               swz_MPC_cachableAsset, &g_orig_MPC_cachableAsset)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(
+                mpcItem,
+                sel_registerName("_prepareAssetForHLSPlayback:loadResult:destinationURL:storeRequestContext:urlBag:accountIdentifier:isStoreKeyServer:"),
+                swz_MPC_prepareHLS, &g_orig_MPC_prepareHLS)) {
+            ++hookedCount;
+        }
+
+        SEL becomeSel = sel_registerName("_didBecomeActivePlayerItem");
+        SEL resignSel = sel_registerName("_didResignActivePlayerItem");
+        Method mpcBecome = mpcItem ? class_getInstanceMethod(mpcItem, becomeSel) : nullptr;
+        Method mpBecome = mpItem ? class_getInstanceMethod(mpItem, becomeSel) : nullptr;
+        if (mpcBecome && hookInstanceMethod(mpcItem, becomeSel, swz_MPC_didBecomeActive, &g_orig_MPC_didBecomeActive)) {
+            ++hookedCount;
+        }
+        if (mpBecome && mpBecome != mpcBecome &&
+            hookInstanceMethod(mpItem, becomeSel, swz_MP_didBecomeActive, &g_orig_MP_didBecomeActive)) {
+            ++hookedCount;
+        }
+        Method mpcResign = mpcItem ? class_getInstanceMethod(mpcItem, resignSel) : nullptr;
+        Method mpResign = mpItem ? class_getInstanceMethod(mpItem, resignSel) : nullptr;
+        if (mpcResign && hookInstanceMethod(mpcItem, resignSel, swz_MPC_didResignActive, &g_orig_MPC_didResignActive)) {
+            ++hookedCount;
+        }
+        if (mpResign && mpResign != mpcResign &&
+            hookInstanceMethod(mpItem, resignSel, swz_MP_didResignActive, &g_orig_MP_didResignActive)) {
+            ++hookedCount;
+        }
+
+        // Local fairplayd lease-prevention hooks (gated on corefp-helper availability).
+        if (hookInstanceMethod(mpcItem, sel_registerName("shouldPreventPlayback"),
+                               swz_MPC_shouldPrevent, &g_orig_MPC_shouldPrevent)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(mpcItem, sel_registerName("leasePlaybackPreventionState"),
+                               swz_MPC_preventionState, &g_orig_MPC_preventionState)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(
+                mpcItem,
+                sel_registerName("_prepareLeaseWithShouldRequireLeaseAcquisition:completesWhenRequestSent:completionHandler:"),
+                swz_MPC_prepareLease3, &g_orig_MPC_prepareLease3)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(
+                mpcItem,
+                sel_registerName("_prepareLeaseWithShouldRequireLeaseAcquisition:completionHandler:"),
+                swz_MPC_prepareLease2, &g_orig_MPC_prepareLease2)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(objc_getClass("MPCLeaseController"), sel_registerName("requestLeaseForItem:completion:"),
+                               swz_LeaseCtrl_request, &g_orig_LeaseCtrl_request)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(objc_getClass("_MPCLeaseManager"),
+                               sel_registerName("prepareForPlaybackWithAccount:completion:"),
+                               swz_LeaseMgr_prepare, &g_orig_LeaseMgr_prepare)) {
+            ++hookedCount;
+        }
+        Class leaseStatusCls = objc_getClass("ICMusicSubscriptionLeaseStatus");
+        if (hookInstanceMethod(leaseStatusCls, sel_registerName("isTakenDueToLeasePrevention"),
+                               swz_LeaseStatus_takenPrev, &g_orig_LeaseStatus_takenPrev)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(leaseStatusCls, sel_registerName("hasOnlinePlaybackKeys"),
+                               swz_LeaseStatus_hasOnline, &g_orig_LeaseStatus_hasOnline)) {
+            ++hookedCount;
+        }
+        Class fpCtrlCls = objc_getClass("ICMusicSubscriptionFairPlayController");
+        if (hookInstanceMethod(fpCtrlCls, sel_registerName("importSubscriptionKeyBagData:leaseInfoData:completionHandler:"),
+                               swz_FP_importKBLease, &g_orig_FP_importKBLease)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(fpCtrlCls, sel_registerName("importSubscriptionKeyBagData:completionHandler:"),
+                               swz_FP_importKB, &g_orig_FP_importKB)) {
+            ++hookedCount;
+        }
+
+        // AVFoundation fallback interception + playback state sync.
+        if (hookClassMethod([AVURLAsset class], @selector(URLAssetWithURL:options:),
+                            swz_AVURLAsset_class, &g_orig_AVURLAsset_class)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod([AVURLAsset class], @selector(initWithURL:options:),
+                               swz_AVURLAsset_init, &g_orig_AVURLAsset_init)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(objc_getClass("AVContentKeySession"),
+                               sel_registerName("addContentKeyRecipient:"),
+                               swz_CKS_addRecipient, &g_orig_CKS_addRecipient)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod([AVPlayerItem class],
+                               @selector(initWithAsset:automaticallyLoadedAssetKeys:),
+                               swz_AVPlayerItem_init, &g_orig_AVPlayerItem_init)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod([AVPlayerItem class],
+                               @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
+                               swz_AVPlayerItem_seek, &g_orig_AVPlayerItem_seek)) {
+            ++hookedCount;
+        }
 
         hookInstanceMethod([AVPlayer class], @selector(setRate:), swz_AVPlayer_setRate, &g_orig_AVPlayer_setRate);
         hookInstanceMethod([AVPlayer class], @selector(play), swz_AVPlayer_play, &g_orig_AVPlayer_play);
@@ -798,11 +1909,9 @@ void installHooks() {
                          queue:nil
                     usingBlock:^(NSNotification *note) {
                         (void)note;
-                        g_terminating.store(true, std::memory_order_release);
-                        if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
-                            fp->stop();
-                        }
+                        sendTerminationStopOnce();
                     }];
+        atexit(sendTerminationStopOnce);
 
         g_pollQueue = dispatch_queue_create("org.oneios.music-bridge.poll", DISPATCH_QUEUE_SERIAL);
         g_pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_pollQueue);
@@ -815,11 +1924,20 @@ void installHooks() {
         });
         dispatch_resume(g_pollTimer);
 
-        os_log(bridgeLog(), "OneiOS MusicBridge: installed iOS Music.app FairPlay Streaming hooks");
+        // Warm up corefp-helper probe off the main thread shortly after launch.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                           if (!g_terminating.load(std::memory_order_acquire) && coreFpFairPlayAvailable()) {
+                               (void)getOrCreateFairPlayController();
+                           }
+                       });
+
+        os_log(bridgeLog(), "OneiOS MusicBridge: installed %d iOS Music.app FairPlay Streaming & lease hooks",
+               hookedCount);
     });
 }
 
-}  // namespace
+} // namespace
 
 __attribute__((constructor))
 static void oneios_music_bridge_init(void) {
@@ -827,7 +1945,8 @@ static void oneios_music_bridge_init(void) {
     if (!prog || strcmp(prog, "Music") != 0) {
         return;
     }
-    if (getenv("ONEIOS_MUSIC_BRIDGE_DISABLE") != NULL) {
+    const char *disabled = getenv("ONEIOS_MUSIC_BRIDGE_DISABLE");
+    if (disabled && strcmp(disabled, "1") == 0) {
         return;
     }
     installHooks();

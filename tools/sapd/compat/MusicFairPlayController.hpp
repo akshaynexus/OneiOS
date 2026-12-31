@@ -148,6 +148,8 @@ struct M3u8Segment {
 
 struct M3u8Playlist {
     bool isMaster = false;
+    bool hasEndList = false;
+    uint64_t mediaSequence = 0;
     std::vector<M3u8Variant> variants;
     std::vector<M3u8Segment> segments;
     double totalDurationSec = 0.0;

@@ -489,7 +489,10 @@ impl<'a> SapdBuild<'a> {
             Some(dir) => dir.clone(),
             None => build_compat_with_jobs(self.root, Some(work.join("compat")), jobs)?,
         };
-        for name in oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB]) {
+        for name in oneios_ios::addon::COMPAT_DYLIBS
+            .into_iter()
+            .chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB, oneios_ios::addon::MUSICBRIDGE_COMPAT_DYLIB])
+        {
             copy_artifact(&compat_dir.join(name), &self.out.join("lib").join(name))?;
         }
         println!(

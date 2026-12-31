@@ -46,7 +46,7 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    StoreKit, and `installd` daemon allowlist (host-tested only, #574).
 2. After verifying the selected kit, sidecar or overlay, the tool refreshes all runtime-shipped
    compatibility shims (`liboneios-appleid.dylib`, `liboneios-activation.dylib`,
-   `liboneios-location.dylib`, `liboneios-fairplay.dylib`) and daemons (`oneios-anisetted`,
+   `liboneios-location.dylib`, `liboneios-fairplay.dylib`, `liboneios-musicbridge.dylib`) and daemons (`oneios-anisetted`,
    `oneios-fairplayd`) from the matching installed runtime even when the source already has every
    optional file.
    It uses the native root's `ProductBuildVersion` (the image manifest build if absent), preferring
@@ -310,14 +310,36 @@ fall back to serving `com.apple.lskdd` and `com.apple.lskdd.xpc` through `sapd`.
 
 For Apple Music FairPlay Streaming (`skd://`) audio decryption without hardware SEP, `sapd` also embeds
 `UniXNU`'s native AArch64 ELF loader + Bionic shim (`tools/sapd/corefp_helper/`, BSD-2-Clause-Patent) and
-exposes its framed `CFP1` IPC over `POST http://127.0.0.1:8099/corefp/rpc`. When the 16 KiB-aligned `arm64-v8a`
-Android Apple Music libraries (`libCoreFP.so`, `libCoreADI.so`, `libFPDIFor3P.so`, `libCoreLSKD.so`,
-`libstoreapi.so`, `libc++_shared.so`) are staged under `fp-engines` or `/private/var/db/unixnu-corefp/lib/`,
-`sapd` loads all six natively (`kd_fps: true`, `kd_fps_decrypt: true`). `liboneios-musicbridge.dylib`
-(`tools/sapd/compat/OneiOSMusicBridge.mm` + `MusicFairPlayController.mm`, injected into `Music.app` by
-`runtime/ikernel/src/proc.rs`) intercepts Apple Music HLS `AVURLAsset`s, runs native `ICSecureKeyDeliveryRequest`
-SPC/CKC exchange with `POST /corefp/rpc`, decrypts fMP4 audio sample batches, and renders clear AAC/ALAC via
-`AVSampleBufferAudioRenderer`.
+exposes its framed `CFP1` IPC over `POST http://127.0.0.1:8099/corefp/rpc` (up to 4 MiB payload for ALAC
+`KD_DECRYPT_BATCH`, with readiness reported in `GET /health` under `corefp_helper` and `GET /corefp/readyz`).
+`sapd` prebuilds the helper in the background at startup, sets a persistent per-device identity from
+`oneios-anisetted`'s `platform_uuid` (or a persisted `/private/var/oneios/adi/corefp/device_id` seed, never
+a static fallback), and loads all six 16 KiB-aligned `arm64-v8a` Android Apple Music libraries
+(`libCoreFP.so`, `libCoreADI.so`, `libFPDIFor3P.so`, `libCoreLSKD.so`, `libstoreapi.so`, `libc++_shared.so`)
+natively from `fp-engines` (or auto-staged from `/data/app/com.apple.android.music*` by `xnuhost`) with
+`kd_fps: true` and `kd_fps_decrypt: true`.
+
+`liboneios-musicbridge.dylib` (`tools/sapd/compat/OneiOSMusicBridge.mm` + `MusicFairPlayController.mm`,
+built by `oneios-tool build guest compat`, packed into runtime `gpuaddon` and `sapd-kit`, and injected into
+`Music.app` by `runtime/ikernel/src/proc.rs`) hooks iOS `MediaPlaybackCore` (`MPCModelGenericAVItem`
+`loadAssetAndPlayerItemWithTask:completion:`, `cachableAssetWithURL:isHLS:options:`,
+`_prepareAssetForHLSPlayback:...`, `_didBecomeActivePlayerItem`, `_didResignActivePlayerItem`) and
+`AVURLAsset`/`AVPlayer`, clears local-`fairplayd` lease prevention (`shouldPreventPlayback`,
+`leasePlaybackPreventionState`, `MPCLeaseController`, `_MPCLeaseManager`, `ICMusicSubscriptionLeaseStatus`,
+`ICMusicSubscriptionFairPlayController`) when `corefp-helper` is ready so playback reaches Apple's real KSM,
+activates iOS `AVAudioSessionCategoryPlayback` with interruption/reset handling, reloads live HLS playlists
+for Apple Music Radio, runs native `ICSecureKeyDeliveryRequest` SPC/CKC exchange with `POST /corefp/rpc`,
+decrypts fMP4 audio sample batches, and renders clear AAC/ALAC via `AVSampleBufferAudioRenderer` with
+UniXNU's clock-sync and buffer-hold state machine.
+
+Alongside MusicBridge, `OneiOSStoreMachine.mm` hooks iOS 27's real `ICMachineDataActionHandler` selectors
+(`processActionFromResponse:withRequestContext:withCompletionHandler:`,
+`processAction:data:withRequestContext:version:withCompletionHandler:`), `ICMachineData{Provision,Sync,Erase}Operation`,
+`ICADIProvisionSession`, and `+[ICADIUtilities generateMachineDataForAccountID:...]` (Type-1 `/md?dsid=` with
+Type-2 `/store` fallback), while `OneiOSStoreGuid.mm` aligns both `-[ICDeviceInfo deviceGUID]` and
+`-[ICDeviceInfo deviceFairPlayGUIDData]` to the provisioned 12-hex `store_guid`. Host-tested only; live
+phone playback on SM-S928B (`24C69`) requires staging the updated `sapd-ios`, `liboneios-appleid.dylib`, and
+`liboneios-musicbridge.dylib`.
 
 Signing happens on the phone's own Wi-Fi (sapd does the small SAP setup handshake with Apple once, then
 signs from then on; the NAC engine does the iCloud qualify handshake and re-establishes its session every
@@ -813,8 +835,8 @@ the remaining hooks of the same activator from being installed, and the activato
     said". The `reversePushSamplingPercentageForTask:` hook is only installed where that method returns a number.
     Phone-booted on the same phone; proof line in iOS's log: `Reverse push disabled by caller`.
   - In the Store and Music processes (`appstored`, `itunesstored`, `AppStore`, `amsaccountsd`, `itunescloudd`, `Music`,
-    `amsengagementd`, `storekitd`, and `accountsd`), `+[AMSDevice deviceGUID]`, `+[AMSDevice uniqueDeviceId]`, and
-    `-[ICDeviceInfo deviceGUID]` answer the provider's store GUID, 12 hex digits as on a Mac, instead of this phone's
+    `amsengagementd`, `storekitd`, and `accountsd`), `+[AMSDevice deviceGUID]`, `+[AMSDevice uniqueDeviceId]`,
+    `-[ICDeviceInfo deviceGUID]`, and `-[ICDeviceInfo deviceFairPlayGUIDData]` answer the provider's store GUID, 12 hex digits as on a Mac, instead of this phone's
     identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`). Their sign-in and subsequent Store
     requests carry the same GUID (aligning both `X-Guid` headers and
     `?guid=` URL query parameters whenever UA or AMD alignment applies) and the matching `MacAppStore/3.0 ... AMS/1 (dt:1)` `User-Agent` across

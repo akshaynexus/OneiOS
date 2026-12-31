@@ -37,6 +37,7 @@ struct CoreFpIpcHeader {
 unsafe extern "C" {
     fn corefp_ipc_server_create(adi_root: *const c_char) -> *mut c_void;
     fn corefp_ipc_server_destroy(srv: *mut c_void);
+    fn corefp_ipc_server_set_device_id(srv: *mut c_void, device_id: *const c_char);
     fn corefp_ipc_server_load_lib(
         srv: *mut c_void,
         lib_path: *const c_char,
@@ -80,10 +81,58 @@ fn default_adi_root() -> PathBuf {
         }
     }
     if cfg!(target_os = "ios") {
+        let persistent_parent = Path::new(crate::nac::ADI_STATE_DIR);
+        if persistent_parent.is_dir() {
+            let persistent = persistent_parent.join("corefp");
+            if std::fs::create_dir_all(&persistent).is_ok() {
+                return persistent;
+            }
+        }
         PathBuf::from("/private/var/mobile/Library/Caches/oneios-corefp-adi")
     } else {
         std::env::temp_dir().join("oneios-corefp-adi")
     }
+}
+
+#[cfg(has_corefp_helper)]
+fn resolve_persistent_device_id(adi_dir: &Path) -> Option<String> {
+    if let Ok(override_id) = std::env::var("ONEIOS_COREFP_DEVICE_ID") {
+        let trimmed = override_id.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(id) = crate::nac::load_identity(None) {
+        if !id.platform_uuid.is_empty() {
+            return Some(id.platform_uuid);
+        }
+    }
+    let id_file = adi_dir.join("device_id");
+    if let Ok(existing) = std::fs::read_to_string(&id_file) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() && trimmed.len() < 120 {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let mut rnd = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        if f.read_exact(&mut rnd).is_ok() {
+            let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+            #[cfg(unix)]
+            {
+                use std::io::Write as _;
+                use std::os::unix::fs::OpenOptionsExt as _;
+                if let Ok(mut out) =
+                    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&id_file)
+                {
+                    let _ = out.write_all(hex.as_bytes());
+                }
+            }
+            return Some(hex);
+        }
+    }
+    None
 }
 
 /// Stateful in-process Android CoreFP/CoreLSKD helper.
@@ -112,12 +161,23 @@ impl CoreFpHelper {
         {
             let adi_dir = default_adi_root();
             let _ = std::fs::create_dir_all(&adi_dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&adi_dir, std::fs::Permissions::from_mode(0o700));
+            }
             let c_adi = CString::new(adi_dir.to_string_lossy().as_bytes())
                 .map_err(|_| anyhow::anyhow!("invalid ADI root path"))?;
             // SAFETY: valid NUL-terminated path.
             let raw = unsafe { corefp_ipc_server_create(c_adi.as_ptr()) };
             if raw.is_null() {
                 bail!("corefp_ipc_server_create returned null");
+            }
+            if let Some(dev_id) = resolve_persistent_device_id(&adi_dir) {
+                if let Ok(c_id) = CString::new(dev_id.as_bytes()) {
+                    // SAFETY: `raw` is live and `c_id` is NUL-terminated.
+                    unsafe { corefp_ipc_server_set_device_id(raw, c_id.as_ptr()) };
+                }
             }
             let mut helper = Self { raw, loaded: false, lib_path: None };
             for cand in candidate_lib_paths(home_override) {
@@ -126,11 +186,14 @@ impl CoreFpHelper {
                 }
                 match helper.load_lib(&cand) {
                     Ok(()) => {
-                        eprintln!("sapd[corefp-helper]: loaded native Android CoreFP/LSKD from {}", cand.display());
+                        crate::service::log(&format!(
+                            "sapd[corefp-helper]: loaded native Android CoreFP/LSKD from {}",
+                            cand.display()
+                        ));
                         break;
                     }
                     Err(e) => {
-                        eprintln!("sapd[corefp-helper]: skipping {}: {e:#}", cand.display());
+                        crate::service::log(&format!("sapd[corefp-helper]: skipping {}: {e:#}", cand.display()));
                     }
                 }
             }
@@ -262,26 +325,50 @@ mod tests {
     use super::*;
 
     #[cfg(has_corefp_helper)]
+    fn make_frame(opcode: u16, session_id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut req = Vec::with_capacity(COREFP_IPC_HEADER_LEN + payload.len());
+        req.extend_from_slice(&COREFP_IPC_MAGIC.to_le_bytes());
+        req.extend_from_slice(&COREFP_IPC_VERSION.to_le_bytes());
+        req.extend_from_slice(&opcode.to_le_bytes());
+        req.extend_from_slice(&0u32.to_le_bytes());
+        req.extend_from_slice(&session_id.to_le_bytes());
+        req.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        req.extend_from_slice(&0u32.to_le_bytes());
+        req.extend_from_slice(payload);
+        req
+    }
+
+    #[cfg(has_corefp_helper)]
     #[test]
     fn status_opcode_responds_with_valid_cfp1_json() {
         let mut h = CoreFpHelper::try_new(None).expect("create corefp helper");
-        let mut req = Vec::with_capacity(COREFP_IPC_HEADER_LEN);
-        req.extend_from_slice(&COREFP_IPC_MAGIC.to_le_bytes());
-        req.extend_from_slice(&COREFP_IPC_VERSION.to_le_bytes());
-        req.extend_from_slice(&2u16.to_le_bytes()); // COREFP_OP_STATUS
-        req.extend_from_slice(&0u32.to_le_bytes());
-        req.extend_from_slice(&0u32.to_le_bytes());
-        req.extend_from_slice(&0u32.to_le_bytes());
-        req.extend_from_slice(&0u32.to_le_bytes());
+        let req = make_frame(2, 0, &[]); // COREFP_OP_STATUS
         let resp = h.dispatch_raw_frame(&req).expect("dispatch status");
         assert!(resp.len() >= COREFP_IPC_HEADER_LEN);
         assert_eq!(u32::from_le_bytes(resp[0..4].try_into().unwrap()), COREFP_IPC_MAGIC);
         let body = std::str::from_utf8(&resp[COREFP_IPC_HEADER_LEN..]).expect("utf8 json");
         assert!(body.contains("\"kd_fps\""), "unexpected status json: {body}");
+        assert!(
+            body.contains("\"device_id_source\":\"override\""),
+            "expected persistent device_id_source=override (not static fallback), got {body}"
+        );
         if std::env::var_os("ONEIOS_COREFP_LIB").is_some() {
             eprintln!("corefp-helper status: {body}");
             assert!(body.contains("\"kd_fps\":true"), "expected kd_fps:true, got {body}");
             assert!(body.contains("\"kd_fps_decrypt\":true"), "expected kd_fps_decrypt:true, got {body}");
+            assert!(body.contains("\"sap\":true"), "expected sap:true, got {body}");
+            assert!(body.contains("\"adi\":true"), "expected adi:true, got {body}");
+            assert!(body.contains("\"fpdi\":true"), "expected fpdi:true, got {body}");
+
+            // Exercise real SAP_INIT (9) + SAP_TEARDOWN (12) against loaded libCoreFP.so + libstoreapi.so.
+            let init_resp = h.dispatch_raw_frame(&make_frame(9, 0, &[])).expect("SAP_INIT");
+            let init_status = u32::from_le_bytes(init_resp[8..12].try_into().unwrap());
+            let sap_sid = u32::from_le_bytes(init_resp[12..16].try_into().unwrap());
+            assert_eq!(init_status, 0, "SAP_INIT returned status {init_status}");
+            assert_ne!(sap_sid, 0, "SAP_INIT returned zero session id");
+            let td_resp = h.dispatch_raw_frame(&make_frame(12, sap_sid, &[])).expect("SAP_TEARDOWN");
+            let td_status = u32::from_le_bytes(td_resp[8..12].try_into().unwrap());
+            assert_eq!(td_status, 0, "SAP_TEARDOWN returned status {td_status}");
         }
     }
 }

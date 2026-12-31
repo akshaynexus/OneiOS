@@ -20,6 +20,9 @@ use std::time::Duration;
 
 pub const LISTEN_ADDR: &str = "127.0.0.1:8099";
 const MAX_BODY: usize = 1 << 20;
+/// `POST /corefp/rpc` carries framed `CFP1` payloads (up to 4 MiB for ALAC `KD_DECRYPT_BATCH`).
+const MAX_COREFP_BODY: usize =
+    crate::corefp_helper::COREFP_IPC_HEADER_LEN + crate::corefp_helper::COREFP_IPC_MAX_PAYLOAD;
 /// The longest `POST /note` line kept.
 const MAX_NOTE: usize = 600;
 const WARM_WAIT_TIMEOUT: Duration = Duration::from_secs(95);
@@ -46,6 +49,15 @@ struct NacState {
 #[derive(Default)]
 struct FairPlayState {
     runtime: Option<FairPlayRuntime>,
+    degraded: Option<String>,
+}
+
+/// Native AArch64 ELF loader for Android Apple Music's `libCoreFP.so` + `libCoreLSKD.so` +
+/// `libstoreapi.so` (`POST /corefp/rpc`). Prebuilt in the background at startup when staged in
+/// `fp-engines`; missing `.so` libraries leave it unconfigured without affecting SAP or NAC.
+#[derive(Default)]
+struct CoreFpHelperState {
+    helper: Option<crate::corefp_helper::CoreFpHelper>,
     degraded: Option<String>,
 }
 
@@ -88,7 +100,7 @@ pub struct Service {
     ready: Condvar,
     nac: Mutex<NacState>,
     fairplay: Mutex<FairPlayState>,
-    corefp_helper: Mutex<Option<crate::corefp_helper::CoreFpHelper>>,
+    corefp_helper: Mutex<CoreFpHelperState>,
 }
 
 impl Service {
@@ -100,7 +112,7 @@ impl Service {
             ready: Condvar::new(),
             nac: Mutex::new(NacState::default()),
             fairplay: Mutex::new(FairPlayState::default()),
-            corefp_helper: Mutex::new(None),
+            corefp_helper: Mutex::new(CoreFpHelperState::default()),
         }
     }
 
@@ -334,12 +346,55 @@ impl Service {
             .corefp_helper
             .lock()
             .map_err(|_| SignError::Unavailable(anyhow::anyhow!("corefp-helper lock poisoned")))?;
-        if guard.is_none() {
-            let helper = crate::corefp_helper::CoreFpHelper::try_new(self.home_override.as_deref())
-                .map_err(SignError::Unavailable)?;
-            *guard = Some(helper);
+        if guard.helper.is_none() {
+            if let Some(reason) = &guard.degraded {
+                return Err(SignError::Unavailable(anyhow::anyhow!("{reason}")));
+            }
+            match crate::corefp_helper::CoreFpHelper::try_new(self.home_override.as_deref()) {
+                Ok(helper) => guard.helper = Some(helper),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    guard.degraded = Some(msg.clone());
+                    return Err(SignError::Unavailable(anyhow::anyhow!(msg)));
+                }
+            }
         }
-        guard.as_mut().unwrap().dispatch_raw_frame(body).map_err(SignError::Sign)
+        guard.helper.as_mut().unwrap().dispatch_raw_frame(body).map_err(SignError::Sign)
+    }
+
+    fn corefp_prebuild(&self) {
+        let Ok(mut guard) = self.corefp_helper.lock() else { return };
+        if guard.helper.is_some() || guard.degraded.is_some() {
+            return;
+        }
+        match crate::corefp_helper::CoreFpHelper::try_new(self.home_override.as_deref()) {
+            Ok(helper) => {
+                if let Some(path) = helper.lib_path() {
+                    log(&format!("sapd: native corefp-helper ready ({})", path.display()));
+                }
+                guard.helper = Some(helper);
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                log(&format!("warning: corefp-helper unavailable: {msg}"));
+                guard.degraded = Some(msg);
+            }
+        }
+    }
+
+    fn corefp_ready(&self) -> bool {
+        self.corefp_helper.try_lock().map(|g| g.helper.as_ref().is_some_and(|h| h.is_loaded())).unwrap_or(false)
+    }
+
+    fn corefp_degraded(&self) -> Option<String> {
+        self.corefp_helper.try_lock().ok().and_then(|g| g.degraded.clone())
+    }
+
+    fn corefp_lib_path(&self) -> Option<String> {
+        self.corefp_helper
+            .try_lock()
+            .ok()
+            .and_then(|g| g.helper.as_ref().and_then(|h| h.lib_path().map(|p| p.display().to_string())))
     }
 
     fn fairplay_reload_scinfo(&self, body: &[u8]) -> Result<usize, SignError> {
@@ -409,8 +464,20 @@ impl Service {
         } else {
             "\"ready\":false,\"available\":true".to_string()
         };
+        let corefp_ready = self.corefp_ready();
+        let corefp_reason = self.corefp_degraded();
+        let corefp_status = if corefp_ready {
+            match self.corefp_lib_path() {
+                Some(path) => format!("\"ready\":true,\"available\":true,\"lib_path\":{}", json_quote(&path)),
+                None => "\"ready\":true,\"available\":true".to_string(),
+            }
+        } else if let Some(reason) = corefp_reason {
+            format!("\"ready\":false,\"available\":false,\"reason\":{}", json_quote(&reason))
+        } else {
+            "\"ready\":false,\"available\":true".to_string()
+        };
         format!(
-            "{{\"mandatory\":true,\"sap\":{{{sap_status}}},\"nac\":{{{nac_status}}},\"fairplay\":{{{fp_status}}}}}\n"
+            "{{\"mandatory\":true,\"sap\":{{{sap_status}}},\"nac\":{{{nac_status}}},\"fairplay\":{{{fp_status}}},\"corefp_helper\":{{{corefp_status}}}}}\n"
         )
     }
 
@@ -481,6 +548,8 @@ impl Service {
         std::thread::spawn(move || nac_service.nac_prebuild());
         let fp_service = Arc::clone(&service);
         std::thread::spawn(move || fp_service.fairplay_prebuild());
+        let corefp_service = Arc::clone(&service);
+        std::thread::spawn(move || corefp_service.corefp_prebuild());
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
@@ -528,7 +597,11 @@ impl Service {
                 }
             }
         }
-        if content_length > MAX_BODY {
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let max_body = if path == "/corefp/rpc" { MAX_COREFP_BODY } else { MAX_BODY };
+        if content_length > max_body {
             return self.respond(&mut stream, 413, b"Body too large");
         }
         // Read the body (headers are followed by \r\n\r\n).
@@ -541,10 +614,6 @@ impl Service {
             request.extend_from_slice(&buf[..n]);
         }
         let body = &request[body_start..(body_start + content_length).min(request.len())];
-
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or("").to_string();
-        let path = parts.next().unwrap_or("").to_string();
 
         match (method.as_str(), path.as_str()) {
             ("POST", "/sign") => match self.sign(body) {
@@ -755,6 +824,13 @@ impl Service {
             },
             ("GET", "/fairplay/readyz") => {
                 if self.fairplay_ready() {
+                    self.respond(&mut stream, 200, b"ok\n")
+                } else {
+                    self.respond(&mut stream, 503, b"warming\n")
+                }
+            }
+            ("GET", "/corefp/readyz") => {
+                if self.corefp_ready() {
                     self.respond(&mut stream, 200, b"ok\n")
                 } else {
                     self.respond(&mut stream, 503, b"warming\n")
@@ -988,6 +1064,7 @@ mod tests {
         assert!(json.contains("\"sap\":{\"ready\":false"), "{json}");
         assert!(json.contains("\"nac\":{"), "{json}");
         assert!(json.contains("\"fairplay\":{\"ready\":false"), "{json}");
+        assert!(json.contains("\"corefp_helper\":{\"ready\":false"), "{json}");
     }
 
     #[test]

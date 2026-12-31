@@ -265,6 +265,22 @@ pub fn verify_materials(sapd_dir: &Path) -> Result<()> {
         }
     }
 
+    for name in [MUSICBRIDGE_DYLIB] {
+        let path = sapd_dir.join(name);
+        if path.is_file() {
+            let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            let slices = oneios_tweaks::macho::describe(&bytes)
+                .map_err(|e| anyhow::anyhow!("SAPD file is not a signed Mach-O: {}: {e}", path.display()))?;
+            if slices.is_empty()
+                || slices
+                    .iter()
+                    .any(|s| !matches!(s.arch.as_str(), "arm64" | "arm64e") || s.platform.as_deref() != Some("ios"))
+            {
+                bail!("SAPD file must be signed for arm64 or arm64e iOS: {}", path.display());
+            }
+        }
+    }
+
     for name in [ANISETTE_DAEMON, FAIRPLAYD_DAEMON] {
         let daemon = sapd_dir.join(name);
         if !daemon.is_file() {
@@ -343,6 +359,7 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
         (&sapd_dir.join(MESCAL_DYLIB), "oneios/sapd/lib/libhakios-mescal.dylib"),
         (&sapd_dir.join(STORE_DYLIB), "oneios/sapd/lib/libhakios-store.dylib"),
         (&sapd_dir.join(FAIRPLAY_DYLIB), "oneios/sapd/lib/liboneios-fairplay.dylib"),
+        (&sapd_dir.join(MUSICBRIDGE_DYLIB), "oneios/sapd/lib/liboneios-musicbridge.dylib"),
         (&sapd_dir.join(APPLEID_DYLIB), "oneios/sapd/lib/liboneios-appleid.dylib"),
         (&sapd_dir.join(ACTIVATION_DYLIB), "oneios/sapd/lib/liboneios-activation.dylib"),
         (&sapd_dir.join(LOCATION_DYLIB), "oneios/sapd/lib/liboneios-location.dylib"),
@@ -465,6 +482,7 @@ fn service_files(
         (sapd_dir.join(MESCAL_DYLIB), "oneios/sapd/lib/libhakios-mescal.dylib"),
         (sapd_dir.join(STORE_DYLIB), "oneios/sapd/lib/libhakios-store.dylib"),
         (sapd_dir.join(FAIRPLAY_DYLIB), "oneios/sapd/lib/liboneios-fairplay.dylib"),
+        (sapd_dir.join(MUSICBRIDGE_DYLIB), "oneios/sapd/lib/liboneios-musicbridge.dylib"),
         (sapd_dir.join(APPLEID_DYLIB), "oneios/sapd/lib/liboneios-appleid.dylib"),
         (sapd_dir.join(ACTIVATION_DYLIB), "oneios/sapd/lib/liboneios-activation.dylib"),
         (sapd_dir.join(LOCATION_DYLIB), "oneios/sapd/lib/liboneios-location.dylib"),
@@ -478,6 +496,7 @@ fn service_files(
     for (source, dest) in [
         (sapd_dir.join(MESCAL_DYLIB), MESCAL_ADDON_PATH),
         (sapd_dir.join(FAIRPLAY_DYLIB), FAIRPLAY_ADDON_PATH),
+        (sapd_dir.join(MUSICBRIDGE_DYLIB), MUSICBRIDGE_ADDON_PATH),
         (sapd_dir.join(APPLEID_DYLIB), APPLEID_ADDON_PATH),
         (sapd_dir.join(ACTIVATION_DYLIB), ACTIVATION_ADDON_PATH),
         (sapd_dir.join(LOCATION_DYLIB), LOCATION_ADDON_PATH),
@@ -528,6 +547,7 @@ fn is_sapd_entry(name: &str) -> bool {
             | "oneios/enabled/fairplayd"
             | MESCAL_ADDON_PATH
             | FAIRPLAY_ADDON_PATH
+            | MUSICBRIDGE_ADDON_PATH
             | APPLEID_ADDON_PATH
             | ACTIVATION_ADDON_PATH
             | LOCATION_ADDON_PATH

@@ -806,7 +806,7 @@ mod tests {
                 ],
             );
             assert_eq!(run().unwrap(), format!("ready ({source})"));
-            for rel in [APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB, FAIRPLAY_DYLIB] {
+            for rel in [APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB, FAIRPLAY_DYLIB, MUSICBRIDGE_DYLIB] {
                 assert_eq!(fs::read(scratch.join(rel)).unwrap(), new, "{source}: {rel}");
             }
             assert_eq!(fs::read(scratch.join(MESCAL_DYLIB)).unwrap(), *old);

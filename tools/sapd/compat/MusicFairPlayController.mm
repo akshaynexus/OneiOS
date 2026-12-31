@@ -11,6 +11,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
+#import <TargetConditionals.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -920,6 +921,12 @@ M3u8Playlist parseM3u8Playlist(const std::string &text, const std::string &baseU
             if (pendingRange.valid) {
                 lastRangeEnd = pendingRange.offset + pendingRange.length;
             }
+        } else if (line == "#EXT-X-ENDLIST") {
+            pl.hasEndList = true;
+        } else if (line.rfind("#EXT-X-MEDIA-SEQUENCE:", 0) == 0) {
+            try {
+                pl.mediaSequence = std::stoull(trimAscii(line.substr(22)));
+            } catch (...) {}
         } else if (line.rfind("#EXTINF:", 0) == 0) {
             std::string rest = line.substr(8);
             size_t comma = rest.find(',');
@@ -1601,6 +1608,10 @@ struct MusicFairPlayController::Impl {
     AVSampleBufferAudioRenderer *renderer = nil;
     AVSampleBufferRenderSynchronizer *synchronizer = nil;
     id flushObserver = nil;
+#if TARGET_OS_IPHONE
+    id interruptionObserver = nil;
+    id mediaResetObserver = nil;
+#endif
     // Protected by cmdMu (written by flushObserver / testing hook, consumed by runLoop)
     bool needsRequeueAfterFlush = false;
     double pendingFlushTimeSec = -1.0;
@@ -1621,6 +1632,9 @@ struct MusicFairPlayController::Impl {
     std::string activeAdamId;
     FairPlayTrackRequest activeTrackReq;
     M3u8Playlist mediaPlaylist;
+    std::string activeMediaPlaylistUrl;
+    uint64_t nextLiveMediaSeq = 0;
+    double lastLiveRefreshMono = 0.0;
     std::string activeInitUrl;
     M3u8ByteRange activeInitRange;
     Fmp4InitInfo initInfo;
@@ -1709,13 +1723,45 @@ struct MusicFairPlayController::Impl {
         fclose(f);
     }
 
+    void ensureAudioSessionActive() {
+#if TARGET_OS_IPHONE
+        if (config.disableAudioOutputForTesting) {
+            return;
+        }
+        @autoreleasepool {
+            NSError *err = nil;
+            AVAudioSession *session = [AVAudioSession sharedInstance];
+            if (![session.category isEqualToString:AVAudioSessionCategoryPlayback]) {
+                if (![session setCategory:AVAudioSessionCategoryPlayback error:&err] && err) {
+                    logLine("AVAudioSession setCategory(Playback) failed: " + formatNsErrorDetail(err));
+                }
+            }
+            err = nil;
+            if (![session setActive:YES error:&err] && err) {
+                logLine("AVAudioSession setActive(YES) failed: " + formatNsErrorDetail(err));
+            }
+        }
+#endif
+    }
+
     void setupAudioPipeline() {
+        ensureAudioSessionActive();
         dispatch_sync(audioQueue, ^{
             @autoreleasepool {
                 if (flushObserver) {
                     [[NSNotificationCenter defaultCenter] removeObserver:flushObserver];
                     flushObserver = nil;
                 }
+#if TARGET_OS_IPHONE
+                if (interruptionObserver) {
+                    [[NSNotificationCenter defaultCenter] removeObserver:interruptionObserver];
+                    interruptionObserver = nil;
+                }
+                if (mediaResetObserver) {
+                    [[NSNotificationCenter defaultCenter] removeObserver:mediaResetObserver];
+                    mediaResetObserver = nil;
+                }
+#endif
                 if (renderer && synchronizer) {
                     [synchronizer setRate:0.0f];
                     [renderer flush];
@@ -1744,6 +1790,46 @@ struct MusicFairPlayController::Impl {
                                 }
                                 selfPtr->notifyAutoFlush(flushSec);
                             }];
+#if TARGET_OS_IPHONE
+                AVAudioSession *session = [AVAudioSession sharedInstance];
+                interruptionObserver = [[NSNotificationCenter defaultCenter]
+                    addObserverForName:AVAudioSessionInterruptionNotification
+                                object:session
+                                 queue:nil
+                            usingBlock:^(NSNotification *note) {
+                                NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
+                                if (![typeNum isKindOfClass:[NSNumber class]]) return;
+                                NSUInteger itype = typeNum.unsignedIntegerValue;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                                if (itype == AVAudioSessionInterruptionTypeBegan) {
+                                    selfPtr->logLine("AVAudioSession interruption began; pausing renderer");
+                                    FpCmd c;
+                                    c.op = FpCmdOp::Pause;
+                                    selfPtr->submit(std::move(c), false);
+                                } else if (itype == AVAudioSessionInterruptionTypeEnded) {
+                                    NSNumber *optNum = note.userInfo[AVAudioSessionInterruptionOptionKey];
+                                    NSUInteger opts = [optNum isKindOfClass:[NSNumber class]] ? optNum.unsignedIntegerValue : 0;
+                                    if ((opts & AVAudioSessionInterruptionOptionShouldResume) != 0) {
+                                        selfPtr->logLine("AVAudioSession interruption ended (ShouldResume); resuming");
+                                        selfPtr->ensureAudioSessionActive();
+                                        FpCmd c;
+                                        c.op = FpCmdOp::Play;
+                                        selfPtr->submit(std::move(c), false);
+                                    }
+                                }
+#pragma clang diagnostic pop
+                            }];
+                mediaResetObserver = [[NSNotificationCenter defaultCenter]
+                    addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+                                object:session
+                                 queue:nil
+                            usingBlock:^(NSNotification *note) {
+                                (void)note;
+                                selfPtr->logLine("AVAudioSession media services reset; scheduling requeue");
+                                selfPtr->notifyAutoFlush(-1.0);
+                            }];
+#endif
             }
         });
     }
@@ -1756,6 +1842,16 @@ struct MusicFairPlayController::Impl {
                     [[NSNotificationCenter defaultCenter] removeObserver:flushObserver];
                     flushObserver = nil;
                 }
+#if TARGET_OS_IPHONE
+                if (interruptionObserver) {
+                    [[NSNotificationCenter defaultCenter] removeObserver:interruptionObserver];
+                    interruptionObserver = nil;
+                }
+                if (mediaResetObserver) {
+                    [[NSNotificationCenter defaultCenter] removeObserver:mediaResetObserver];
+                    mediaResetObserver = nil;
+                }
+#endif
                 if (synchronizer) {
                     [synchronizer setRate:0.0f];
                     if (renderer) {
@@ -1893,6 +1989,9 @@ struct MusicFairPlayController::Impl {
             virtualClockMono = now;
             virtualClockRunning = playing;
             return;
+        }
+        if (playing) {
+            ensureAudioSessionActive();
         }
         dispatch_sync(audioQueue, ^{
             if (!synchronizer) return;
@@ -3122,10 +3221,59 @@ struct MusicFairPlayController::Impl {
         return true;
     }
 
+    bool refreshLivePlaylistIfNeeded(uint64_t myGen) {
+        if (mediaPlaylist.hasEndList || activeMediaPlaylistUrl.empty()) {
+            return false;
+        }
+        double nowMono = monotonicNow();
+        if ((nowMono - lastLiveRefreshMono) < 2.0) {
+            return false;
+        }
+        lastLiveRefreshMono = nowMono;
+        std::vector<uint8_t> mediaBytes;
+        std::string err;
+        M3u8ByteRange none;
+        if (!httpGet(activeMediaPlaylistUrl, none, myGen, &mediaBytes, &err)) {
+            return false;
+        }
+        std::string mediaText(reinterpret_cast<const char *>(mediaBytes.data()), mediaBytes.size());
+        M3u8Playlist fresh = parseM3u8Playlist(mediaText, activeMediaPlaylistUrl);
+        if (fresh.hasEndList) {
+            mediaPlaylist.hasEndList = true;
+        }
+        if (fresh.segments.empty()) {
+            return false;
+        }
+        size_t appended = 0;
+        for (size_t i = 0; i < fresh.segments.size(); ++i) {
+            uint64_t seq = fresh.mediaSequence + static_cast<uint64_t>(i);
+            if (seq < nextLiveMediaSeq) {
+                continue;
+            }
+            M3u8Segment seg = std::move(fresh.segments[i]);
+            seg.startSec = mediaPlaylist.totalDurationSec;
+            mediaPlaylist.totalDurationSec += seg.durationSec;
+            mediaPlaylist.segments.push_back(std::move(seg));
+            nextLiveMediaSeq = seq + 1;
+            ++appended;
+        }
+        if (appended > 0) {
+            allSegmentsEnqueued = false;
+        }
+        return appended > 0;
+    }
+
     bool pumpOneSegment(uint64_t myGen, std::string *outErr) {
         if (nextSegmentIdx >= mediaPlaylist.segments.size()) {
-            allSegmentsEnqueued = true;
-            return true;
+            if (!mediaPlaylist.hasEndList) {
+                refreshLivePlaylistIfNeeded(myGen);
+            }
+            if (nextSegmentIdx >= mediaPlaylist.segments.size()) {
+                if (mediaPlaylist.hasEndList) {
+                    allSegmentsEnqueued = true;
+                }
+                return true;
+            }
         }
         const M3u8Segment &seg = mediaPlaylist.segments[nextSegmentIdx];
         if (!ensureInitLoaded(seg.initMap, myGen, outErr)) {
@@ -3151,7 +3299,7 @@ struct MusicFairPlayController::Impl {
             return false;
         }
         ++nextSegmentIdx;
-        if (nextSegmentIdx >= mediaPlaylist.segments.size()) {
+        if (nextSegmentIdx >= mediaPlaylist.segments.size() && mediaPlaylist.hasEndList) {
             allSegmentsEnqueued = true;
         }
         return true;
@@ -3172,6 +3320,9 @@ struct MusicFairPlayController::Impl {
         trackLoaded = false;
         activeAdamId.clear();
         mediaPlaylist = M3u8Playlist{};
+        activeMediaPlaylistUrl.clear();
+        nextLiveMediaSeq = 0;
+        lastLiveRefreshMono = 0.0;
         activeInitUrl.clear();
         activeInitRange = M3u8ByteRange{};
         initInfo = Fmp4InitInfo{};
@@ -3217,6 +3368,7 @@ struct MusicFairPlayController::Impl {
             return;
         }
         std::string m3u8Text(reinterpret_cast<const char *>(m3u8Bytes.data()), m3u8Bytes.size());
+        std::string mediaUrl = req.hlsUrl;
         M3u8Playlist pl = parseM3u8Playlist(m3u8Text, req.hlsUrl);
         if (pl.isMaster) {
             int varIdx = selectBestM3u8Variant(pl.variants, config.qualityPreference);
@@ -3235,6 +3387,7 @@ struct MusicFairPlayController::Impl {
                 return;
             }
             std::string mediaText(reinterpret_cast<const char *>(mediaBytes.data()), mediaBytes.size());
+            mediaUrl = v.url;
             pl = parseM3u8Playlist(mediaText, v.url);
         }
         if (pl.segments.empty()) {
@@ -3242,10 +3395,16 @@ struct MusicFairPlayController::Impl {
             return;
         }
 
+        activeMediaPlaylistUrl = mediaUrl;
         mediaPlaylist = std::move(pl);
+        nextLiveMediaSeq = mediaPlaylist.mediaSequence + mediaPlaylist.segments.size();
+        lastLiveRefreshMono = monotonicNow();
         double clampedStart = std::max(0.0, req.startTimeSec);
-        if (mediaPlaylist.totalDurationSec > 0.5 && clampedStart > mediaPlaylist.totalDurationSec - 0.5) {
+        if (mediaPlaylist.hasEndList && mediaPlaylist.totalDurationSec > 0.5 &&
+            clampedStart > mediaPlaylist.totalDurationSec - 0.5) {
             clampedStart = std::max(0.0, mediaPlaylist.totalDurationSec - 0.5);
+        } else if (!mediaPlaylist.hasEndList) {
+            clampedStart = 0.0;
         }
         nextSegmentIdx = findSegmentForTime(clampedStart);
         seekFloorSec = clampedStart;
@@ -3431,8 +3590,8 @@ struct MusicFairPlayController::Impl {
                     continue;
                 }
             }
-            if (allSegmentsEnqueued && !hasPendingSamples() && desiredPlay && mediaPlaylist.totalDurationSec > 0.0 &&
-                cur >= mediaPlaylist.totalDurationSec - 0.15) {
+            if (allSegmentsEnqueued && mediaPlaylist.hasEndList && !hasPendingSamples() && desiredPlay &&
+                mediaPlaylist.totalDurationSec > 0.0 && cur >= mediaPlaylist.totalDurationSec - 0.15) {
                 desiredPlay = false;
                 setPlaybackRateAndTime(false, false, 0.0);
                 updateSnapshot("ended");

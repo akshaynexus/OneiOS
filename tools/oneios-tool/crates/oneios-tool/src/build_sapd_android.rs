@@ -59,8 +59,10 @@ pub fn fetch_macos(sapd_bin: &Path, dir: &Path) -> Result<()> {
 pub fn fetch_android(fp_engines_dir: &Path, apk_url: &str, reuse: &[PathBuf]) -> Result<()> {
     std::fs::create_dir_all(fp_engines_dir)?;
 
-    // Reuse an already-verified staged pair.
-    if verify_staged_pair(fp_engines_dir).is_ok() {
+    // Reuse an already-verified staged set (including libCoreLSKD.so for native corefp-helper).
+    if verify_staged_pair(fp_engines_dir).is_ok()
+        && EXTRA_COREFP_LIBS.iter().all(|name| fp_engines_dir.join(name).is_file())
+    {
         eprintln!("sapd-android: using verified fp-engines already in {}", fp_engines_dir.display());
         return Ok(());
     }

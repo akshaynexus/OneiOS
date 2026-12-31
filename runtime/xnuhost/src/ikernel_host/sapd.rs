@@ -140,7 +140,7 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
 fn stage_android_apple_music_corefp(engines: &Path) -> usize {
     const LIBS: [&str; 6] =
         ["libCoreFP.so", "libCoreADI.so", "libFPDIFor3P.so", "libCoreLSKD.so", "libstoreapi.so", "libc++_shared.so"];
-    if engines.join("libCoreFP.so").is_file() && engines.join("libCoreLSKD.so").is_file() {
+    if LIBS.iter().all(|name| engines.join(name).is_file()) {
         return 0;
     }
     let Some(lib_dir) = find_android_apple_music_lib_dir(Path::new("/data/app")) else {
