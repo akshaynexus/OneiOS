@@ -85,7 +85,6 @@ os_unfair_lock g_fpInitLock = OS_UNFAIR_LOCK_INIT;
 std::atomic<unixnu::music::MusicFairPlayController *> g_fpPtr{nullptr};
 std::atomic<bool> g_terminating{false};
 
-int64_t g_activeAdamID = 0;
 std::string g_activeHlsUrl;
 float g_desiredVolume = 1.0f;
 bool g_lastSentPlaying = false;
@@ -379,7 +378,6 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, bool wantPlay) {
             return;
         }
         weakStateLocked().activePlayerItem = pi;
-        g_activeAdamID = adamID;
         g_activeHlsUrl = hls;
         g_lastSentPlaying = wantPlay;
         g_hasSentPlayState = true;
@@ -628,7 +626,6 @@ void handlePlayerItemChanged(AVPlayer *player) {
         UnfairLockGuard guard(g_lock);
         if (weakStateLocked().observedPlayer == player && weakStateLocked().activePlayerItem != nil) {
             weakStateLocked().activePlayerItem = nil;
-            g_activeAdamID = 0;
             g_activeHlsUrl.clear();
             g_hasSentPlayState = false;
             shouldStop = true;
