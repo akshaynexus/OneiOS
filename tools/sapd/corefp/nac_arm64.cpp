@@ -5575,6 +5575,7 @@ class FairPlayShims {
             std::vector<XpcEntry> rep_entries;
             std::string rep_note = "empty";
             bool handled_inproc = false;
+            (void)handled_inproc;
             if (!svc.empty() && s.xpc_sync_handler_) {
                 try {
                     if (s.xpc_sync_handler_(svc, req_entries, rep_entries)) {

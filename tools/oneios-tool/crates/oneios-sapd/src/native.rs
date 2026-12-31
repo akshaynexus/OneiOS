@@ -1,9 +1,10 @@
 //! Prepare the two read-only mounts used by one native iPhone session.
 //! The image set, the live launchd cache and its original backup are inputs only.
 use super::{
-    fairplay_fetch, kit, nac_fetch, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256,
+    fairplay_fetch, kit, nac_fetch, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, ADID_REL, AOSKIT_REL, AOSKIT_SHA256,
     AOSKIT_ZLIB_REL, APPLEID_ADDON_PATH, APPLEID_DYLIB, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_ADDON_PATH,
-    FAIRPLAY_DYLIB, FAIRPLAY_KEXT_REL, LOCATION_ADDON_PATH, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON,
+    FAIRPLAY_DYLIB, FAIRPLAY_KEXT_REL, LOCATION_ADDON_PATH, LOCATION_DYLIB, LSKDD_REL, MESCAL_DYLIB, SAPD_ASSETS_DIR,
+    SAPD_DAEMON,
 };
 use anyhow::{ensure, Context, Result};
 use oneios_common::{json, sha256_hex};
@@ -54,8 +55,8 @@ const OPTIONAL_COMPAT: [(&str, &str); 6] = [
     (FAIRPLAYD_DAEMON, FAIRPLAYD_ADDON_PATH),
 ];
 
-const OPTIONAL_NAC_ASSETS: [&str; 5] =
-    [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL];
+const OPTIONAL_NAC_ASSETS: [&str; 7] =
+    [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL, ADID_REL, LSKDD_REL];
 
 fn optional_compat_rel(name: &str) -> Option<&'static str> {
     OPTIONAL_COMPAT.into_iter().find_map(|(rel, addon_rel)| {
@@ -79,6 +80,10 @@ fn verify_nac_asset(rel: &str, data: &[u8]) -> Result<()> {
         let _ = fairplay_fetch::verify_fairplayd(data)?;
     } else if rel == FAIRPLAY_KEXT_REL {
         let _ = fairplay_fetch::verify_exported_fairplay_kext(data)?;
+    } else if rel == ADID_REL {
+        let _ = fairplay_fetch::verify_adid(data)?;
+    } else if rel == LSKDD_REL {
+        let _ = fairplay_fetch::verify_lskdd(data)?;
     }
     Ok(())
 }

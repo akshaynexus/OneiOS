@@ -39,6 +39,8 @@ pub const AOSKIT_ZLIB_REL: &str = "sapd-home/fp-engines/AOSKit_x86_64.zlib";
 pub const APPLE_ACCOUNT_REL: &str = "sapd-home/fp-engines/AppleAccount_26A434";
 pub const FAIRPLAYD_REL: &str = "sapd-home/fp-engines/fairplayd_26A434";
 pub const FAIRPLAY_KEXT_REL: &str = "sapd-home/fp-engines/FairPlayIOKit_26A434";
+pub const ADID_REL: &str = "sapd-home/fp-engines/adid_26A434";
+pub const LSKDD_REL: &str = "sapd-home/fp-engines/lskdd_26A434";
 /// Exact pinned SHA-256 of the OS X 10.9 AOSKit x86-64 Mach-O slice (mirrors `tools/sapd/src/nac.rs`).
 pub const AOSKIT_SHA256: &str = "86c2474b9fedd54e5624afb5907d5cae3b2b51c2cd012eeed1503eac30788a94";
 pub const MESCAL_DYLIB: &str = "lib/libhakios-mescal.dylib";
@@ -308,7 +310,7 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
         )?;
     }
     // Stage Absinthe/NAC and FairPlay Unicorn engine slices when present in sapd_dir.
-    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL] {
+    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL, ADID_REL, LSKDD_REL] {
         let src = sapd_dir.join(rel);
         if src.is_file() {
             copy_file(&src, &tree.join("oneios/sapd").join(rel))?;
@@ -417,7 +419,7 @@ fn service_files(
             0o644,
         )?;
     }
-    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL] {
+    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL, ADID_REL, LSKDD_REL] {
         let src = sapd_dir.join(rel);
         if src.is_file() {
             push(&mut files, &src, format!("oneios/sapd/{rel}"), 0o644)?;

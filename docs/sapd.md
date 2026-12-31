@@ -296,7 +296,13 @@ for `lskdP7d` (`appleid.rs` tracks `lskdP7d` and `lskdd` lookups and exits). In 
 `SAPD_HOME` is inside the read-only `/private/var/oneios/native-sapd` mount, or `$ONEIOS_FPSD_VFS_DIR`), normalizes `/private/var/` to
 `/var/`, implements `_lseek`/`_pread`/`_pwrite`/`_rename`/`_access`/`_fsync`, seeds `SC Info.sidb`/`SC Info.sids`
 from an imported `IPATFPA1` `.fpauth` file when present, and exposes `POST /fairplay/reload-scinfo` (called by
-`oneios-fairplayd` after importing `.fpauth`). Host-tested only; not booted.
+`oneios-fairplayd` after importing `.fpauth` and by `oneios-anisetted` after `auto_enroll`). When `adid_26A434`
+and `lskdd_26A434` (fetched by `oneios-tool sapd fairplay-fetch`) are staged beside `fairplayd_26A434`,
+`FairPlayRuntime` also boots paired macOS `adid` (handling `com.apple.adid` XPC sync in-process) and macOS
+`lskdd` (`POST /fairplay/lskd-xpc`) sharing the same `FairPlayIOKit_26A434` and `fpsd-vfs`. Verified on SM-S928B
+(iOS 27.3 `24C69`, iKernel): all four Unicorn daemons boot cleanly and `fairplayd_26A434` persists DVP state under
+`/private/var/mobile/Library/Caches/oneios-fpsd-vfs`; Apple Music Radio/streaming playback still awaits subscription
+`SC Info.sids`/`sido` provisioning and `com.apple.lskdd` bridging.
 
 Signing happens on the phone's own Wi-Fi (sapd does the small SAP setup handshake with Apple once, then
 signs from then on; the NAC engine does the iCloud qualify handshake and re-establishes its session every
