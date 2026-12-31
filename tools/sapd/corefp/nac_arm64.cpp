@@ -3379,6 +3379,10 @@ class FairPlayShims {
     }
 
     void set_host_uuid(const std::array<uint8_t, 16> &uuid) { host_uuid_ = uuid; }
+    void set_mac_override(const uint8_t mac[6]) {
+        std::memcpy(mac_override_.data(), mac, 6);
+        has_mac_override_ = true;
+    }
     static std::string canonical_vfs_path(std::string p) {
         while (p.size() > 1 && p.back() == '/') p.pop_back();
         if (p == "/private/var") return "/var";
@@ -4623,9 +4627,14 @@ class FairPlayShims {
                                      u[13], u[14], u[15]);
                        ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, uuid_str));
                    } else if (k == "IOMACAddress") {
-                       const auto &u = s.host_uuid_;
-                       const uint8_t mac[6] = {0x02, u[0], u[1], u[2], u[3], u[4]};
-                       ctx.reg_write(kRegX0, make_fp_cf_data(ctx, s, Bytes(mac, mac + 6)));
+                       if (s.has_mac_override_) {
+                           ctx.reg_write(
+                               kRegX0, make_fp_cf_data(ctx, s, Bytes(s.mac_override_.begin(), s.mac_override_.end())));
+                       } else {
+                           const auto &u = s.host_uuid_;
+                           const uint8_t mac[6] = {0x02, u[0], u[1], u[2], u[3], u[4]};
+                           ctx.reg_write(kRegX0, make_fp_cf_data(ctx, s, Bytes(mac, mac + 6)));
+                       }
                    } else if (k == "IOBuiltin") {
                        ctx.reg_write(kRegX0, kFpBoolTrueHandle);
                    } else if (k == "board-id") {
@@ -6033,6 +6042,8 @@ class FairPlayShims {
     FairPlayMachRpcHandler mach_rpc_handler_;
     std::array<uint8_t, 16> host_uuid_ = {0x4f, 0x6e, 0x65, 0x69, 0x4f, 0x53, 0x46, 0x50,
                                           0x26, 0x41, 0x34, 0x33, 0x34, 0x00, 0x00, 0x01};
+    std::array<uint8_t, 6> mac_override_ = {};
+    bool has_mac_override_ = false;
     std::string vfs_dir_;
     std::unordered_map<std::string, Bytes> adi_files_;
     uint64_t aes_vtable_ = 0;
@@ -6515,6 +6526,11 @@ class FairPlayRuntime {
         return fairplay_ ? fairplay_->shims().vfs_file_count() : 0;
     }
 
+    void set_mac_override(const uint8_t mac[6]) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fairplay_) fairplay_->shims().set_mac_override(mac);
+    }
+
     FairPlayIoReply iokit_call(uint32_t selector, ByteSpan input, ByteSpan indirect, size_t out_cap) {
         std::lock_guard<std::mutex> lk(mu_);
         Bytes in_vec(input.begin(), input.end());
@@ -6916,6 +6932,17 @@ size_t oneios_fairplay_rt_vfs_file_count(void *rt) {
         return r->vfs_file_count();
     } catch (...) {
         return 0;
+    }
+}
+
+int oneios_fairplay_rt_set_mac(void *rt, const uint8_t mac_6[6]) {
+    if (!rt || !mac_6) return -1;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        r->set_mac_override(mac_6);
+        return 0;
+    } catch (...) {
+        return -1;
     }
 }
 

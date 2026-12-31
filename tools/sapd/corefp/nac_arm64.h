@@ -192,6 +192,10 @@ int oneios_fairplay_rt_seed_vfs_file(void *rt,
 /* Return the number of files currently loaded in the Unicorn fairplayd VFS. */
 size_t oneios_fairplay_rt_vfs_file_count(void *rt);
 
+/* Override the 6-byte IOMACAddress returned to Unicorn fairplayd (e.g. from an
+ * imported IPATFPA1 .fpauth hardware binding) so SC Info.sidb binds cleanly. */
+int oneios_fairplay_rt_set_mac(void *rt, const uint8_t mac_6[6]);
+
 /* Forward an IOKit struct-method call (e.g. selector 26 with optional indirect buffer)
  * to the emulated FairPlayIOKit kext. Allocates `*out_buf` and optionally `*out_indirect`;
  * free non-NULL outputs with `oneios_nac_arm64_free_buf`. */

@@ -311,10 +311,13 @@ impl Service {
         Ok(out)
     }
 
-    fn fairplay_reload_scinfo(&self) -> Result<usize, SignError> {
+    fn fairplay_reload_scinfo(&self, body: &[u8]) -> Result<usize, SignError> {
         let mut guard =
             self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
         let rt = self.ensure_fairplay_locked(&mut guard)?;
+        if !body.is_empty() {
+            return rt.seed_from_fpauth_bytes(body).map_err(SignError::Sign);
+        }
         let fpauth = crate::fairplay_rt::resolve_fpauth_path();
         if !fpauth.is_file() {
             return Ok(0);
@@ -638,7 +641,7 @@ impl Service {
                     self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                 }
             },
-            ("POST", "/fairplay/reload-scinfo") => match self.fairplay_reload_scinfo() {
+            ("POST", "/fairplay/reload-scinfo") => match self.fairplay_reload_scinfo(body) {
                 Ok(n) => {
                     log(&format!("fairplay-reload-scinfo: seeded {n} SC Info file(s)"));
                     self.respond_bytes(&mut stream, 200, "application/json", format!("{{\"seeded\":{n}}}").as_bytes())

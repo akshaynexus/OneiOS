@@ -83,6 +83,7 @@ extern "C" {
         err_cap: usize,
     ) -> c_int;
     fn oneios_fairplay_rt_vfs_file_count(rt: *mut c_void) -> usize;
+    fn oneios_fairplay_rt_set_mac(rt: *mut c_void, mac_6: *const u8) -> c_int;
     fn oneios_fairplay_rt_iokit_call(
         rt: *mut c_void,
         selector: u32,
@@ -501,10 +502,12 @@ impl FairPlayRuntime {
         Ok(())
     }
 
-    /// Parse an `IPATFPA1` `.fpauth` file and seed its `SC Info` database(s) into the Unicorn `fairplayd` VFS.
-    pub fn seed_from_fpauth_path(&self, path: &Path) -> crate::Result<usize> {
-        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        let bundle = parse_fpauth_scinfo(&bytes)?;
+    /// Parse an `IPATFPA1` `.fpauth` buffer and seed its `SC Info` database(s) and 6-byte hardware MAC
+    /// into the Unicorn `fairplayd` VFS.
+    pub fn seed_from_fpauth_bytes(&self, bytes: &[u8]) -> crate::Result<usize> {
+        let bundle = parse_fpauth_scinfo(bytes)?;
+        // SAFETY: `self.raw` is a live runtime handle; `bundle.hardware` is 6 bytes.
+        let _ = unsafe { oneios_fairplay_rt_set_mac(self.raw, bundle.hardware.as_ptr()) };
         let mut seeded = 0usize;
         if let Some(primary) = bundle.databases.first() {
             self.seed_vfs_file("/var/db/fpsd/SC Info/SC Info.sidb", primary)?;
@@ -516,6 +519,13 @@ impl FairPlayRuntime {
             seeded += 1;
         }
         Ok(seeded)
+    }
+
+    /// Parse an `IPATFPA1` `.fpauth` file and seed its `SC Info` database(s) and 6-byte hardware MAC
+    /// into the Unicorn `fairplayd` VFS.
+    pub fn seed_from_fpauth_path(&self, path: &Path) -> crate::Result<usize> {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        self.seed_from_fpauth_bytes(&bytes)
     }
 
     /// Return the number of files currently present in the Unicorn `fairplayd` VFS.
