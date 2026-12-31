@@ -1333,6 +1333,59 @@ void swz_FP_importKB(id self, SEL _cmd, id kbData, id completion) {
     g_orig_FP_importKB(self, _cmd, kbData, wrapErrorOnlyCompletion(completion, "importSubscriptionKeyBag"));
 }
 
+void appendBridgeDiagLine(NSString *line) {
+    if (!line || line.length == 0) return;
+    NSString *logFile = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-music-bridge.log"];
+    int fd = open(logFile.fileSystemRepresentation, O_CREAT | O_WRONLY | O_APPEND, 0644);
+    if (fd < 0) return;
+    NSString *out = [NSString stringWithFormat:@"[bridge] %@\n", line];
+    const char *u = out.UTF8String;
+    if (u) {
+        (void)write(fd, u, strlen(u));
+    }
+    close(fd);
+}
+
+using IMP_ICURLRespInit = id (*)(id, SEL, id, id, id, id);
+IMP_ICURLRespInit g_orig_ICURLResp_init = nullptr;
+
+id swz_ICURLResp_init(id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id perf) {
+    id obj = g_orig_ICURLResp_init(self, _cmd, urlResp, urlReq, bodyData, perf);
+    if ([urlReq isKindOfClass:[NSURLRequest class]]) {
+        NSURL *u = static_cast<NSURLRequest *>(urlReq).URL;
+        NSString *host = u.host.lowercaseString ?: @"";
+        NSString *path = u.path ?: @"";
+        if ([host containsString:@"play.itunes.apple.com"] || [host containsString:@"radio.itunes.apple.com"]) {
+            NSInteger code = [urlResp isKindOfClass:[NSHTTPURLResponse class]]
+                                 ? static_cast<NSHTTPURLResponse *>(urlResp).statusCode
+                                 : 0;
+            NSData *bd = [bodyData isKindOfClass:[NSData class]] ? static_cast<NSData *>(bodyData) : nil;
+            id parsed = nil;
+            if (bd.length > 0) {
+                parsed = [NSJSONSerialization JSONObjectWithData:bd options:0 error:nil];
+                if (!parsed) {
+                    parsed = [NSPropertyListSerialization propertyListWithData:bd options:0 format:nil error:nil];
+                }
+            }
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *d = static_cast<NSDictionary *>(parsed);
+                id ft = d[@"failureType"] ?: d[@"errorNumber"] ?: d[@"status"];
+                id msg = d[@"customerMessage"] ?: d[@"dialog"] ?: d[@"message"];
+                BOOL hasAssets = (d[@"songList"] != nil || d[@"tracks"] != nil || d[@"stations"] != nil);
+                if (code != 200 || ft != nil || !hasAssets) {
+                    appendBridgeDiagLine([NSString stringWithFormat:@"ICURLResponse %@%@ http=%ld len=%lu ft=%@ msg=%@ keys=%@",
+                                          host, path, static_cast<long>(code), static_cast<unsigned long>(bd.length),
+                                          ft ?: @"-", msg ?: @"-", [[d allKeys] componentsJoinedByString:@","]]);
+                }
+            } else if (code != 200 || bd.length == 0) {
+                appendBridgeDiagLine([NSString stringWithFormat:@"ICURLResponse %@%@ http=%ld len=%lu (non-dict)",
+                                      host, path, static_cast<long>(code), static_cast<unsigned long>(bd.length)]);
+            }
+        }
+    }
+    return obj;
+}
+
 // --- AVFoundation hooks -----------------------------------------------------
 
 id swz_AVURLAsset_class(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
@@ -1844,6 +1897,11 @@ void installHooks() {
         }
         if (hookInstanceMethod(fpCtrlCls, sel_registerName("importSubscriptionKeyBagData:completionHandler:"),
                                swz_FP_importKB, &g_orig_FP_importKB)) {
+            ++hookedCount;
+        }
+        if (hookInstanceMethod(objc_getClass("ICURLResponse"),
+                               sel_registerName("initWithURLResponse:urlRequest:bodyData:performanceMetrics:"),
+                               swz_ICURLResp_init, &g_orig_ICURLResp_init)) {
             ++hookedCount;
         }
 
