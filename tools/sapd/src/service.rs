@@ -88,6 +88,7 @@ pub struct Service {
     ready: Condvar,
     nac: Mutex<NacState>,
     fairplay: Mutex<FairPlayState>,
+    corefp_helper: Mutex<Option<crate::corefp_helper::CoreFpHelper>>,
 }
 
 impl Service {
@@ -99,6 +100,7 @@ impl Service {
             ready: Condvar::new(),
             nac: Mutex::new(NacState::default()),
             fairplay: Mutex::new(FairPlayState::default()),
+            corefp_helper: Mutex::new(None),
         }
     }
 
@@ -325,6 +327,19 @@ impl Service {
         let reply = rt.lskd_xpc_rpc(body).map_err(SignError::Sign)?;
         let trace = rt.last_trace();
         Ok((reply, trace))
+    }
+
+    fn corefp_rpc(&self, body: &[u8]) -> Result<Vec<u8>, SignError> {
+        let mut guard = self
+            .corefp_helper
+            .lock()
+            .map_err(|_| SignError::Unavailable(anyhow::anyhow!("corefp-helper lock poisoned")))?;
+        if guard.is_none() {
+            let helper = crate::corefp_helper::CoreFpHelper::try_new(self.home_override.as_deref())
+                .map_err(SignError::Unavailable)?;
+            *guard = Some(helper);
+        }
+        guard.as_mut().unwrap().dispatch_raw_frame(body).map_err(SignError::Sign)
     }
 
     fn fairplay_reload_scinfo(&self, body: &[u8]) -> Result<usize, SignError> {
@@ -717,6 +732,15 @@ impl Service {
                     }
                 }
             }
+            ("POST", "/corefp/rpc") => match self.corefp_rpc(body) {
+                Ok(reply) => self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply),
+                Err(SignError::Warming) => self.respond(&mut stream, 503, b"corefp-helper warming up\n"),
+                Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                Err(SignError::Sign(e)) => {
+                    log(&format!("corefp-rpc({}B) failed: {e:#}", body.len()));
+                    self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                }
+            },
             ("POST", "/fairplay/reload-scinfo") => match self.fairplay_reload_scinfo(body) {
                 Ok(n) => {
                     log(&format!("fairplay-reload-scinfo: seeded {n} SC Info file(s)"));

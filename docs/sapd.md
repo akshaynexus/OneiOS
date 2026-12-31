@@ -306,6 +306,19 @@ fall back to serving `com.apple.lskdd` and `com.apple.lskdd.xpc` through `sapd`.
 (iOS 27.3 `24C69`, iKernel): all four Unicorn daemons boot cleanly and `fairplayd_26A434` persists DVP state under
 `/private/var/mobile/Library/Caches/oneios-fpsd-vfs`.
 
+## Native Android CoreFP/LSKD helper and MusicBridge
+
+For Apple Music FairPlay Streaming (`skd://`) audio decryption without hardware SEP, `sapd` also embeds
+`UniXNU`'s native AArch64 ELF loader + Bionic shim (`tools/sapd/corefp_helper/`, BSD-2-Clause-Patent) and
+exposes its framed `CFP1` IPC over `POST http://127.0.0.1:8099/corefp/rpc`. When the 16 KiB-aligned `arm64-v8a`
+Android Apple Music libraries (`libCoreFP.so`, `libCoreADI.so`, `libFPDIFor3P.so`, `libCoreLSKD.so`,
+`libstoreapi.so`, `libc++_shared.so`) are staged under `fp-engines` or `/private/var/db/unixnu-corefp/lib/`,
+`sapd` loads all six natively (`kd_fps: true`, `kd_fps_decrypt: true`). `liboneios-musicbridge.dylib`
+(`tools/sapd/compat/OneiOSMusicBridge.mm` + `MusicFairPlayController.mm`, injected into `Music.app` by
+`runtime/ikernel/src/proc.rs`) intercepts Apple Music HLS `AVURLAsset`s, runs native `ICSecureKeyDeliveryRequest`
+SPC/CKC exchange with `POST /corefp/rpc`, decrypts fMP4 audio sample batches, and renders clear AAC/ALAC via
+`AVSampleBufferAudioRenderer`.
+
 Signing happens on the phone's own Wi-Fi (sapd does the small SAP setup handshake with Apple once, then
 signs from then on; the NAC engine does the iCloud qualify handshake and re-establishes its session every
 nine minutes). Nothing runs on a host computer.

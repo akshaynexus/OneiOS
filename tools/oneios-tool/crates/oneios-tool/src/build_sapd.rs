@@ -513,7 +513,7 @@ struct CompatSpec {
     needs_mobile_gestalt: bool,
 }
 
-const COMPAT_SPECS: [CompatSpec; 4] = [
+const COMPAT_SPECS: [CompatSpec; 5] = [
     CompatSpec {
         source: "OneiOSAppleID.mm",
         // The iOS-27 clean sign-in/sign-out hooks (GPL-3.0, ported from tiann/iauth) ship in the
@@ -560,6 +560,15 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
         dylib: oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB,
         identifier: "org.oneios.compat.fairplay",
         frameworks: &["CoreFoundation", "IOKit"],
+        libraries: &[],
+        needs_mobile_gestalt: false,
+    },
+    CompatSpec {
+        source: "OneiOSMusicBridge.mm",
+        extra_sources: &["MusicFairPlayController.mm"],
+        dylib: oneios_ios::addon::MUSICBRIDGE_COMPAT_DYLIB,
+        identifier: "org.oneios.compat.musicbridge",
+        frameworks: &["Foundation", "CoreFoundation", "AVFoundation", "CoreMedia"],
         libraries: &[],
         needs_mobile_gestalt: false,
     },
@@ -625,7 +634,7 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
                 Command::new(root.join(if objc { "scripts/ios/ios-clang++" } else { "scripts/ios/ios-clang" }));
             clang.args(["-dynamiclib", "-O2", "-Wl,-not_for_dyld_shared_cache"]);
             if objc {
-                clang.args(["-Wall", "-Wextra", "-Werror", "-fobjc-arc"]);
+                clang.args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"]);
             }
             clang
                 .arg("-install_name")

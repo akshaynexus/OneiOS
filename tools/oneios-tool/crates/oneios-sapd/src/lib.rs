@@ -41,11 +41,18 @@ pub const FAIRPLAYD_REL: &str = "sapd-home/fp-engines/fairplayd_26A434";
 pub const FAIRPLAY_KEXT_REL: &str = "sapd-home/fp-engines/FairPlayIOKit_26A434";
 pub const ADID_REL: &str = "sapd-home/fp-engines/adid_26A434";
 pub const LSKDD_REL: &str = "sapd-home/fp-engines/lskdd_26A434";
+pub const ANDROID_COREFP_REL: &str = "sapd-home/fp-engines/libCoreFP.so";
+pub const ANDROID_STOREAPI_REL: &str = "sapd-home/fp-engines/libstoreapi.so";
+pub const ANDROID_CORELSKD_REL: &str = "sapd-home/fp-engines/libCoreLSKD.so";
+pub const ANDROID_COREADI_REL: &str = "sapd-home/fp-engines/libCoreADI.so";
+pub const ANDROID_FPDI_REL: &str = "sapd-home/fp-engines/libFPDIFor3P.so";
+pub const ANDROID_LIBCXX_REL: &str = "sapd-home/fp-engines/libc++_shared.so";
 /// Exact pinned SHA-256 of the OS X 10.9 AOSKit x86-64 Mach-O slice (mirrors `tools/sapd/src/nac.rs`).
 pub const AOSKIT_SHA256: &str = "86c2474b9fedd54e5624afb5907d5cae3b2b51c2cd012eeed1503eac30788a94";
 pub const MESCAL_DYLIB: &str = "lib/libhakios-mescal.dylib";
 pub const STORE_DYLIB: &str = "lib/libhakios-store.dylib";
 pub const FAIRPLAY_DYLIB: &str = "lib/liboneios-fairplay.dylib";
+pub const MUSICBRIDGE_DYLIB: &str = "lib/liboneios-musicbridge.dylib";
 pub const APPLEID_DYLIB: &str = "lib/liboneios-appleid.dylib";
 pub const ACTIVATION_DYLIB: &str = "lib/liboneios-activation.dylib";
 pub const LOCATION_DYLIB: &str = "lib/liboneios-location.dylib";
@@ -53,6 +60,7 @@ pub const LOCATION_DYLIB: &str = "lib/liboneios-location.dylib";
 /// allow every sandboxed daemon and app to read and `file-map-executable` them (unlike `/private/var/oneios/`).
 pub const MESCAL_ADDON_PATH: &str = "addons/libhakios-mescal.dylib";
 pub const FAIRPLAY_ADDON_PATH: &str = "addons/liboneios-fairplay.dylib";
+pub const MUSICBRIDGE_ADDON_PATH: &str = "addons/liboneios-musicbridge.dylib";
 pub const APPLEID_ADDON_PATH: &str = "addons/liboneios-appleid.dylib";
 pub const ACTIVATION_ADDON_PATH: &str = "addons/liboneios-activation.dylib";
 pub const LOCATION_ADDON_PATH: &str = "addons/liboneios-location.dylib";
@@ -310,7 +318,21 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
         )?;
     }
     // Stage Absinthe/NAC and FairPlay Unicorn engine slices when present in sapd_dir.
-    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL, ADID_REL, LSKDD_REL] {
+    for rel in [
+        AOSKIT_REL,
+        AOSKIT_ZLIB_REL,
+        APPLE_ACCOUNT_REL,
+        FAIRPLAYD_REL,
+        FAIRPLAY_KEXT_REL,
+        ADID_REL,
+        LSKDD_REL,
+        ANDROID_COREFP_REL,
+        ANDROID_STOREAPI_REL,
+        ANDROID_CORELSKD_REL,
+        ANDROID_COREADI_REL,
+        ANDROID_FPDI_REL,
+        ANDROID_LIBCXX_REL,
+    ] {
         let src = sapd_dir.join(rel);
         if src.is_file() {
             copy_file(&src, &tree.join("oneios/sapd").join(rel))?;
@@ -419,7 +441,21 @@ fn service_files(
             0o644,
         )?;
     }
-    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL, ADID_REL, LSKDD_REL] {
+    for rel in [
+        AOSKIT_REL,
+        AOSKIT_ZLIB_REL,
+        APPLE_ACCOUNT_REL,
+        FAIRPLAYD_REL,
+        FAIRPLAY_KEXT_REL,
+        ADID_REL,
+        LSKDD_REL,
+        ANDROID_COREFP_REL,
+        ANDROID_STOREAPI_REL,
+        ANDROID_CORELSKD_REL,
+        ANDROID_COREADI_REL,
+        ANDROID_FPDI_REL,
+        ANDROID_LIBCXX_REL,
+    ] {
         let src = sapd_dir.join(rel);
         if src.is_file() {
             push(&mut files, &src, format!("oneios/sapd/{rel}"), 0o644)?;

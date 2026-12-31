@@ -886,12 +886,14 @@ static HAVE_APPLEID: AtomicBool = AtomicBool::new(false);
 static HAVE_ACTIVATION: AtomicBool = AtomicBool::new(false);
 static HAVE_LOCATION: AtomicBool = AtomicBool::new(false);
 static HAVE_FAIRPLAY: AtomicBool = AtomicBool::new(false);
+static HAVE_MUSICBRIDGE: AtomicBool = AtomicBool::new(false);
 
 const kMescalDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/libhakios-mescal.dylib";
 const kAppleIdDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-appleid.dylib";
 const kActivationDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-activation.dylib";
 const kLocationDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-location.dylib";
 const kFairPlayDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-fairplay.dylib";
+const kMusicBridgeDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-musicbridge.dylib";
 const kStoreDownloadEnv: &CStr = c"ONEIOS_STORE_DOWNLOAD=1";
 const kStoreDownloadOffEnv: &CStr = c"ONEIOS_STORE_DOWNLOAD=0";
 
@@ -951,6 +953,7 @@ struct CompatAvail {
     activation: bool,
     location: bool,
     fairplay: bool,
+    musicbridge: bool,
     camera_zoom: bool,
     ultra_island: bool,
 }
@@ -1058,6 +1061,10 @@ fn classify_service_dylibs(
                 }
             } else if leaf == b"locationd" && avail.location {
                 out[n] = kLocationDylibPath.to_bytes();
+                n += 1;
+            }
+            if leaf == b"Music" && avail.musicbridge && n < out.len() {
+                out[n] = kMusicBridgeDylibPath.to_bytes();
                 n += 1;
             }
         }
@@ -1288,6 +1295,7 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots])
         activation: sapd_on && compat_on && HAVE_ACTIVATION.load(Ordering::Relaxed),
         location: sapd_on && compat_on && HAVE_LOCATION.load(Ordering::Relaxed),
         fairplay: sapd_on && HAVE_FAIRPLAY.load(Ordering::Relaxed),
+        musicbridge: sapd_on && HAVE_MUSICBRIDGE.load(Ordering::Relaxed),
         // ultra-island / camera-zoom existence stays a per-path short-circuited stat: it is only evaluated when the
         // program is SpringBoard or Camera (so every other spawn stats nothing), unchanged from before.
         camera_zoom: wants_camera_zoom(path, true).is_some() && camera_zoom_dylib_exists(),
@@ -1637,6 +1645,7 @@ pub fn init_first(pid: i32) {
         HAVE_ACTIVATION.store(guest_regular_file_exists(kActivationDylibPath), Ordering::Relaxed);
         HAVE_LOCATION.store(guest_regular_file_exists(kLocationDylibPath), Ordering::Relaxed);
         HAVE_FAIRPLAY.store(guest_regular_file_exists(kFairPlayDylibPath), Ordering::Relaxed);
+        HAVE_MUSICBRIDGE.store(guest_regular_file_exists(kMusicBridgeDylibPath), Ordering::Relaxed);
     }
     // The opt-in guest component is staged before launchd and uses the iPhone iOS 27 UI ABI.
     HAVE_PASSCODE.store(

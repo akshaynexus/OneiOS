@@ -31,6 +31,9 @@ pub const COMPAT_DYLIBS: [&str; 3] =
 /// The in-tree FairPlay daemon companion, not Apple's FairPlay executable.
 pub const FAIRPLAY_COMPAT_DYLIB: &str = "liboneios-fairplay.dylib";
 
+/// The in-tree Apple Music FairPlay Streaming bridge (ported from UniXNU MusicBridge).
+pub const MUSICBRIDGE_COMPAT_DYLIB: &str = "liboneios-musicbridge.dylib";
+
 /// The in-tree on-device Anisette/ADI provider (+ fpdec), clean-room C + mbedTLS (no Apple bytes).
 pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
 
