@@ -309,6 +309,10 @@ impl FairPlayRuntime {
         let (fp_bytes, kext_bytes) = load_images(home_override)?;
         let uuid = default_host_uuid();
         let rt = Self::from_bytes(&fp_bytes, &kext_bytes, Some(&uuid))?;
+        if let Some(mac) = crate::nac::load_store_guid_mac(None) {
+            // SAFETY: `rt.raw` is a live runtime handle; `mac` is 6 bytes matching `oneios-anisetted`'s `store_guid`.
+            let _ = unsafe { oneios_fairplay_rt_set_mac(rt.raw, mac.as_ptr()) };
+        }
         if let Some(vfs_dir) = resolve_vfs_dir(home_override) {
             if let Err(e) = rt.set_vfs_dir(&vfs_dir) {
                 eprintln!("sapd[fairplay]: warning: persistent fpsd-vfs disabled ({}): {e:#}", vfs_dir.display());
