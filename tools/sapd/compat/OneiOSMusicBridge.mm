@@ -1049,8 +1049,8 @@ using IMP_LeaseReq = void (*)(id, SEL, id, id);
 using IMP_ImportKB2 = void (*)(id, SEL, id, id);
 using IMP_ImportKB3 = void (*)(id, SEL, id, id, id);
 using IMP_UrlAssetCls = id (*)(id, SEL, NSURL *, NSDictionary *);
-using IMP_UrlAssetInit = id (*)(id, SEL, NSURL *, NSDictionary *);
-using IMP_PlayerItemInit = id (*)(id, SEL, AVAsset *, NSArray<NSString *> *);
+typedef NS_RETURNS_RETAINED id (*IMP_UrlAssetInit)(__attribute__((ns_consumed)) id, SEL, NSURL *, NSDictionary *);
+typedef NS_RETURNS_RETAINED id (*IMP_PlayerItemInit)(__attribute__((ns_consumed)) id, SEL, AVAsset *, NSArray<NSString *> *);
 using IMP_Seek = void (*)(id, SEL, CMTime, CMTime, CMTime, void (^)(BOOL));
 using IMP_Float = void (*)(id, SEL, float);
 using IMP_ReplaceItem = void (*)(id, SEL, AVPlayerItem *);
@@ -1623,7 +1623,7 @@ static id buildKeyStatusObj(uint64_t accountID, int32_t state) {
     SEL initSel = sel_registerName("initWithFairPlaySubscriptionInfo:");
     if ([obj respondsToSelector:initSel]) {
         OneiOSFPSubscriptionInfo info { accountID, state };
-        using InitFn = id (*)(id, SEL, OneiOSFPSubscriptionInfo);
+        typedef NS_RETURNS_RETAINED id (*InitFn)(__attribute__((ns_consumed)) id, SEL, OneiOSFPSubscriptionInfo);
         return reinterpret_cast<InitFn>(objc_msgSend)(obj, initSel, info);
     }
     return nil;
@@ -1950,10 +1950,10 @@ static NSString *resolveCatalogEnhancedHlsUrl(int64_t adamId, NSString *storefro
     return nil;
 }
 
-using IMP_ICURLRespInit = id (*)(id, SEL, id, id, id, id);
+typedef NS_RETURNS_RETAINED id (*IMP_ICURLRespInit)(__attribute__((ns_consumed)) id, SEL, id, id, id, id);
 IMP_ICURLRespInit g_orig_ICURLResp_init = nullptr;
 
-id swz_ICURLResp_init(id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id perf) {
+NS_RETURNS_RETAINED id swz_ICURLResp_init(__attribute__((ns_consumed)) id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id perf) {
     NSData *overrideBody = nil;
     if ([urlReq isKindOfClass:[NSURLRequest class]]) {
         NSURLRequest *rq = static_cast<NSURLRequest *>(urlReq);
@@ -2031,6 +2031,7 @@ id swz_ICURLResp_init(id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id 
                         NSString *enhancedHls = resolveCatalogEnhancedHlsUrl(reqAdamId, sfFromHdr);
                         if (enhancedHls.length > 0) {
                             NSDictionary *synth = @{
+                                @"leaseDuration": @3600,
                                 @"songList": @[
                                     @{
                                         @"songId": @(reqAdamId),
@@ -2057,6 +2058,17 @@ id swz_ICURLResp_init(id self, SEL _cmd, id urlResp, id urlReq, id bodyData, id 
                                                       static_cast<long long>(reqAdamId),
                                                       static_cast<unsigned long>(plData.length)]);
                             }
+                        }
+                    } else if ([path containsString:@"subPlaybackDispatch"] && reqAdamId == 0 && ft != nil &&
+                               coreFpFairPlayAvailable()) {
+                        NSDictionary *synthLease = @{ @"leaseDuration": @3600 };
+                        NSData *plData = [NSPropertyListSerialization dataWithPropertyList:synthLease
+                                                                                    format:NSPropertyListXMLFormat_v1_0
+                                                                                   options:0
+                                                                                     error:nil];
+                        if (plData.length > 0) {
+                            overrideBody = plData;
+                            appendBridgeDiagLine(@"subPlaybackDispatch synthesized lease-start OK");
                         }
                     }
                 }
@@ -2111,14 +2123,21 @@ id swz_AVURLAsset_class(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
     return g_orig_AVURLAsset_class(self, _cmd, url, options);
 }
 
-id swz_AVURLAsset_init(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
+NS_RETURNS_RETAINED id swz_AVURLAsset_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSURL *url, NSDictionary *options) {
     if (tl_creatingSilentAsset == 0 && isAppleMusicHlsUrl(url)) {
+        __block id consumedSelf = self;
         id bridged = createSilentAssetForHlsUrl(tl_loadingMPAVItem, url, ^id(NSURL *silentURL) {
-            return g_orig_AVURLAsset_init(self, _cmd, silentURL, nil);
+            id s = consumedSelf;
+            consumedSelf = nil;
+            return g_orig_AVURLAsset_init(s, _cmd, silentURL, nil);
         });
         if (bridged) {
             return bridged;
         }
+        if (consumedSelf) {
+            return g_orig_AVURLAsset_init(consumedSelf, _cmd, url, options);
+        }
+        return nil;
     }
     return g_orig_AVURLAsset_init(self, _cmd, url, options);
 }
@@ -2130,7 +2149,7 @@ void swz_CKS_addRecipient(id self, SEL _cmd, id recipient) {
     g_orig_CKS_addRecipient(self, _cmd, recipient);
 }
 
-id swz_AVPlayerItem_init(id self, SEL _cmd, AVAsset *asset, NSArray<NSString *> *keys) {
+NS_RETURNS_RETAINED id swz_AVPlayerItem_init(__attribute__((ns_consumed)) id self, SEL _cmd, AVAsset *asset, NSArray<NSString *> *keys) {
     id pi = g_orig_AVPlayerItem_init(self, _cmd, asset, keys);
     if (pi && asset) {
         copyBridgedAssociations(asset, pi);
