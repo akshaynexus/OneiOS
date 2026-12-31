@@ -270,21 +270,25 @@ pub fn parse_fpauth_scinfo(bytes: &[u8]) -> crate::Result<FpAuthBundle> {
 }
 
 /// Resolve the persistent VFS backing directory for Unicorn `fairplayd` (`/var/db/fpsd/SC Info`, `adi`, `dvp`).
+/// Avoids read-only native-sapd mounts (`/private/var/oneios/native-sapd/...`) by preferring
+/// `$ONEIOS_FPSD_VFS_DIR`, then a writable directory under `/private/var/mobile/Library/Caches/oneios-fpsd-vfs`
+/// (since `sapd` runs as `mobile`), before falling back to `<home>/fpsd-vfs`.
 pub fn resolve_vfs_dir(home_override: Option<&Path>) -> Option<std::path::PathBuf> {
     if let Ok(env_dir) = std::env::var("ONEIOS_FPSD_VFS_DIR") {
         if !env_dir.is_empty() {
             return Some(std::path::PathBuf::from(env_dir));
         }
     }
-    if let Some(home) = home_override {
-        return Some(home.join("fpsd-vfs"));
-    }
-    if let Ok(sapd_home) = std::env::var("SAPD_HOME") {
-        if !sapd_home.is_empty() {
-            return Some(std::path::PathBuf::from(sapd_home).join("fpsd-vfs"));
+    let home_candidate = home_override.map(|h| h.join("fpsd-vfs")).or_else(|| {
+        std::env::var("SAPD_HOME").ok().filter(|s| !s.is_empty()).map(|s| std::path::PathBuf::from(s).join("fpsd-vfs"))
+    });
+    if let Some(ref p) = home_candidate {
+        let s = p.to_string_lossy();
+        if !s.starts_with("/private/var/oneios/native-sapd/") && !s.starts_with("/var/oneios/native-sapd/") {
+            return Some(p.clone());
         }
     }
-    Some(std::path::PathBuf::from("/private/var/oneios/sapd-home/fpsd-vfs"))
+    Some(std::path::PathBuf::from("/private/var/mobile/Library/Caches/oneios-fpsd-vfs"))
 }
 
 /// Resolve the path to an imported `IPATFPA1` `.fpauth` file (if any).
@@ -651,6 +655,17 @@ mod tests {
         trailing.push(0);
         assert!(parse_fpauth_scinfo(&trailing).is_err());
         assert!(parse_fpauth_scinfo(&one[..one.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn resolve_vfs_dir_avoids_readonly_native_sapd_mount() {
+        let ro = Path::new("/private/var/oneios/native-sapd/sapd-home");
+        assert_eq!(
+            resolve_vfs_dir(Some(ro)),
+            Some(std::path::PathBuf::from("/private/var/mobile/Library/Caches/oneios-fpsd-vfs"))
+        );
+        let rw = Path::new("/private/var/oneios/sapd-home");
+        assert_eq!(resolve_vfs_dir(Some(rw)), Some(std::path::PathBuf::from("/private/var/oneios/sapd-home/fpsd-vfs")));
     }
 
     #[test]

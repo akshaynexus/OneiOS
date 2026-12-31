@@ -292,7 +292,8 @@ stable per-device derived value instead of `0xe00002c7`, and `iokit/fairplay.rs`
 `com_apple_driver_KeyDeliveryIOKit` (`com_apple_driver_KeyDeliveryIOKitUserClient`) beside `AvpFairPlayDriver`
 for `lskdP7d` (`appleid.rs` tracks `lskdP7d` and `lskdd` lookups and exits). In `sapd`, the paired Unicorn
 `fairplayd` VFS (`tools/sapd/corefp/nac_arm64.cpp`, `tools/sapd/src/fairplay_rt.rs`) persists `/var/db/fpsd/SC Info`,
-`adi`, and `dvp` files under `<SAPD_HOME>/fpsd-vfs` (or `$ONEIOS_FPSD_VFS_DIR`), normalizes `/private/var/` to
+`adi`, and `dvp` files under `<SAPD_HOME>/fpsd-vfs` (or `/private/var/mobile/Library/Caches/oneios-fpsd-vfs` when
+`SAPD_HOME` is inside the read-only `/private/var/oneios/native-sapd` mount, or `$ONEIOS_FPSD_VFS_DIR`), normalizes `/private/var/` to
 `/var/`, implements `_lseek`/`_pread`/`_pwrite`/`_rename`/`_access`/`_fsync`, seeds `SC Info.sidb`/`SC Info.sids`
 from an imported `IPATFPA1` `.fpauth` file when present, and exposes `POST /fairplay/reload-scinfo` (called by
 `oneios-fairplayd` after importing `.fpauth`). Host-tested only; not booted.
