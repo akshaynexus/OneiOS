@@ -97,6 +97,8 @@ static IMP oneios_original_ssv_signature_with_data;
 static IMP oneios_original_ssv_sign_data_completion;
 static IMP oneios_original_ic_sap_sign_data;
 static IMP oneios_original_ic_sap_verify_sig;
+static IMP oneios_original_ic_fpsap_init;
+static IMP oneios_original_ic_fpsap_exchange;
 static IMP oneios_original_ic_fpsap_sign_data;
 static IMP oneios_original_ic_fpsap_process_resp;
 static IMP oneios_original_ams_data_task_signpost;
@@ -127,6 +129,8 @@ static BOOL oneios_ssv_signature_with_data_hooked;
 static BOOL oneios_ssv_sign_data_completion_hooked;
 static BOOL oneios_ic_sap_sign_data_hooked;
 static BOOL oneios_ic_sap_verify_sig_hooked;
+static BOOL oneios_ic_fpsap_init_hooked;
+static BOOL oneios_ic_fpsap_exchange_hooked;
 static BOOL oneios_ic_fpsap_sign_data_hooked;
 static BOOL oneios_ic_fpsap_process_resp_hooked;
 static BOOL oneios_ams_data_task_signpost_hooked;
@@ -1776,13 +1780,14 @@ static void oneios_ic_sap_sign_data(id self, SEL selector, id data,
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(NSData *, NSError *))>(
         oneios_original_ic_sap_sign_data);
-    if (![data isKindOfClass:NSData.class] || !completionHandler) {
+    if (!completionHandler || (data != nil && ![data isKindOfClass:NSData.class])) {
         original(self, selector, data, completionHandler);
         return;
     }
-    NSUInteger inputLength = static_cast<NSData *>(data).length;
+    NSData *payload = (data != nil) ? static_cast<NSData *>(data) : [NSData data];
+    NSUInteger inputLength = payload.length;
     void (^cb)(NSData *, NSError *) = [completionHandler copy];
-    oneios_sapd_sign_async(data, 20.0, ^(NSData *signature, NSError *error) {
+    oneios_sapd_sign_async(payload, 20.0, ^(NSData *signature, NSError *error) {
         if (signature.length > 0) {
             os_log(OS_LOG_DEFAULT, "OneiOSAppleID: ICSAPSession signData %lu B -> sapd %lu B",
                    static_cast<unsigned long>(inputLength), static_cast<unsigned long>(signature.length));
@@ -1795,6 +1800,35 @@ static void oneios_ic_sap_sign_data(id self, SEL selector, id data,
                      static_cast<unsigned long>(inputLength), error);
         original(self, selector, data, cb);
     });
+}
+
+static NS_RETURNS_RETAINED id oneios_ic_fpsap_init(__attribute__((ns_consumed)) id self, SEL selector,
+                                                   NSError *__autoreleasing *errorOut)
+{
+    typedef NS_RETURNS_RETAINED id (*InitSuperFn)(struct objc_super *, SEL);
+    (void)selector;
+    struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
+    id obj = reinterpret_cast<InitSuperFn>(objc_msgSendSuper)(&sup, @selector(init));
+    if (errorOut)
+        *errorOut = nil;
+    return obj;
+}
+
+static BOOL oneios_ic_fpsap_exchange(id self, SEL selector, unsigned int sapVersion, id data,
+                                     NSData *__autoreleasing *outData, signed char *exchangeStatusOut,
+                                     NSError *__autoreleasing *errorOut)
+{
+    (void)self;
+    (void)selector;
+    (void)sapVersion;
+    (void)data;
+    if (outData)
+        *outData = nil;
+    if (exchangeStatusOut)
+        *exchangeStatusOut = 0; // complete
+    if (errorOut)
+        *errorOut = nil;
+    return YES;
 }
 
 static void oneios_ic_sap_verify_sig(id self, SEL selector, id signatureData, id data,
@@ -3017,6 +3051,23 @@ BOOL oneios_appleid_activate_ic_signing(Class icSAPSession, Class icFPSAPContext
                         @"-[ICSAPSession verifySignatureData:forData:withCompletionHandler:]");
     }
     if (icFPSAPContext) {
+        static const char *const kFpsapInitArgs[] = {"@", ":", "^@"};
+        static const char *const kFpsapExchArgs[] = {"@", ":", "INT", "@", "^@", "*", "^@"};
+        if (class_getInstanceMethod(icFPSAPContext, sel_registerName("initReturningError:"))) {
+            oneios_try_hook(&ok, &first, icFPSAPContext, "initReturningError:", "@", kFpsapInitArgs,
+                            sizeof(kFpsapInitArgs) / sizeof(kFpsapInitArgs[0]),
+                            reinterpret_cast<IMP>(oneios_ic_fpsap_init), &oneios_original_ic_fpsap_init,
+                            &oneios_ic_fpsap_init_hooked, @"-[ICFPSAPContext initReturningError:]");
+        }
+        if (class_getInstanceMethod(icFPSAPContext,
+                                    sel_registerName("exchangeWithSAPVersion:data:returningData:exchangeStatus:error:"))) {
+            oneios_try_hook(&ok, &first, icFPSAPContext,
+                            "exchangeWithSAPVersion:data:returningData:exchangeStatus:error:", "BOOL", kFpsapExchArgs,
+                            sizeof(kFpsapExchArgs) / sizeof(kFpsapExchArgs[0]),
+                            reinterpret_cast<IMP>(oneios_ic_fpsap_exchange), &oneios_original_ic_fpsap_exchange,
+                            &oneios_ic_fpsap_exchange_hooked,
+                            @"-[ICFPSAPContext exchangeWithSAPVersion:data:returningData:exchangeStatus:error:]");
+        }
         oneios_try_hook(&ok, &first, icFPSAPContext, "signData:returningSignatureData:error:", "BOOL", kFpsapSignArgs,
                         sizeof(kFpsapSignArgs) / sizeof(kFpsapSignArgs[0]),
                         reinterpret_cast<IMP>(oneios_ic_fpsap_sign_data), &oneios_original_ic_fpsap_sign_data,
@@ -3340,6 +3391,8 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_ssv_sign_data_completion = NULL;
     oneios_original_ic_sap_sign_data = NULL;
     oneios_original_ic_sap_verify_sig = NULL;
+    oneios_original_ic_fpsap_init = NULL;
+    oneios_original_ic_fpsap_exchange = NULL;
     oneios_original_ic_fpsap_sign_data = NULL;
     oneios_original_ic_fpsap_process_resp = NULL;
     oneios_original_ams_data_task_signpost = NULL;
@@ -3380,6 +3433,8 @@ void oneios_appleid_reset_for_test(void)
     oneios_ssv_sign_data_completion_hooked = NO;
     oneios_ic_sap_sign_data_hooked = NO;
     oneios_ic_sap_verify_sig_hooked = NO;
+    oneios_ic_fpsap_init_hooked = NO;
+    oneios_ic_fpsap_exchange_hooked = NO;
     oneios_ic_fpsap_sign_data_hooked = NO;
     oneios_ic_fpsap_process_resp_hooked = NO;
     oneios_ams_data_task_signpost_hooked = NO;
