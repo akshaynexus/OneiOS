@@ -1682,11 +1682,16 @@ void swz_FP_genLease(id self, SEL _cmd, uint64_t accountID, uint32_t txType, id 
         g_orig_FP_genLease(self, _cmd, accountID, txType, certData, assetData, completion);
         return;
     }
-    void (^cb)(NSData *, NSError *) = [completion copy];
+    // iTunesCloud's generateSubscriptionLeaseRequest completion takes 3 args:
+    //   void (^)(NSData *leaseRequestData, NSData *keybagRequestData, NSError *error)
+    void (^cb)(NSData *, NSData *, NSError *) = [completion copy];
     NSData *cert = [certData isKindOfClass:[NSData class]] ? [static_cast<NSData *>(certData) copy] : nil;
     NSData *asset = [assetData isKindOfClass:[NSData class]] ? [static_cast<NSData *>(assetData) copy] : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        (void)ensureCoreFpStoreAdiProvisioned();
+        if (!ensureCoreFpStoreAdiProvisioned()) {
+            cb(nil, nil, [NSError errorWithDomain:@"ICFairPlayError" code:-45061 userInfo:nil]);
+            return;
+        }
         uint32_t clen = static_cast<uint32_t>(cert.length);
         uint32_t alen = static_cast<uint32_t>(asset.length);
         std::vector<uint8_t> payload(20 + clen + alen);
@@ -1702,18 +1707,20 @@ void swz_FP_genLease(id self, SEL _cmd, uint64_t accountID, uint32_t txType, id 
             st == 0 && resp.size() >= 8) {
             uint32_t llen = 0;
             memcpy(&llen, resp.data() + 4, 4);
-            if (llen > 0 && 8 + llen <= resp.size()) {
-                NSData *leaseReq = [NSData dataWithBytes:resp.data() + 8 length:llen];
-                appendBridgeDiagLine([NSString stringWithFormat:@"FP_SUB_LEASE_REQ acct=%llu tx=%u -> %uB OK",
-                                      static_cast<unsigned long long>(accountID), txType, llen]);
-                cb(leaseReq, nil);
+            if (8 + llen <= resp.size()) {
+                uint32_t elen = static_cast<uint32_t>(resp.size() - 8 - llen);
+                NSData *leaseReq = (llen > 0) ? [NSData dataWithBytes:resp.data() + 8 length:llen] : nil;
+                NSData *kbReq = (elen > 0) ? [NSData dataWithBytes:resp.data() + 8 + llen length:elen] : nil;
+                appendBridgeDiagLine([NSString stringWithFormat:@"FP_SUB_LEASE_REQ acct=%llu tx=%u -> lease=%uB keybag=%uB OK",
+                                      static_cast<unsigned long long>(accountID), txType, llen, elen]);
+                cb(leaseReq, kbReq, nil);
                 return;
             }
         }
         int32_t rc = (resp.size() >= 4) ? *reinterpret_cast<const int32_t *>(resp.data()) : -42110;
         appendBridgeDiagLine([NSString stringWithFormat:@"FP_SUB_LEASE_REQ acct=%llu tx=%u FAILED st=%u rc=%d",
                               static_cast<unsigned long long>(accountID), txType, st, rc]);
-        cb(nil, [NSError errorWithDomain:@"ICFairPlayError" code:rc userInfo:nil]);
+        cb(nil, nil, [NSError errorWithDomain:@"ICFairPlayError" code:rc userInfo:nil]);
     });
 }
 

@@ -551,7 +551,20 @@ mod tests {
                 );
             }
 
-            // Decode a sample 60-byte MID to test V3lNO (FairPlayGenerateSubscriptionBagRequest).
+            // Also test FP_SUB_LEASE_REQ (40) with tx=310 right here on host!
+            {
+                let mut lp = Vec::new();
+                lp.extend_from_slice(&1168781276u64.to_le_bytes());
+                lp.extend_from_slice(&310u32.to_le_bytes());
+                lp.extend_from_slice(&0u32.to_le_bytes());
+                lp.extend_from_slice(&0u32.to_le_bytes());
+                let lr = h.dispatch_raw_frame(&make_frame(40, 0, &lp)).expect("FP_SUB_LEASE_REQ");
+                let l_st = u32::from_le_bytes(lr[8..12].try_into().unwrap());
+                let l_rc = if lr.len() >= 28 { i32::from_le_bytes(lr[24..28].try_into().unwrap()) } else { 0 };
+                let l_len = if lr.len() >= 32 { u32::from_le_bytes(lr[28..32].try_into().unwrap()) } else { 0 };
+                let e_len = lr.len().saturating_sub(32 + l_len as usize);
+                eprintln!("corefp-helper fp_sub_lease_req(tx=310): status={l_st} rc={l_rc} lease_len={l_len} extra_len={e_len} total={}", lr.len());
+            }
             let mid: [u8; 60] = [
                 0xaf, 0x09, 0x9f, 0xb3, 0x1e, 0xcd, 0x0d, 0xe8, 0x94, 0xef, 0x07, 0x2d, 0x9b, 0x83, 0xc8, 0xbb, 0xac,
                 0x82, 0x4f, 0x59, 0x7c, 0x89, 0x94, 0x42, 0x3d, 0x7e, 0xe2, 0x78, 0xb4, 0x5f, 0x7a, 0x1c, 0xb4, 0x64,
