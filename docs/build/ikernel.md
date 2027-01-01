@@ -46,7 +46,7 @@ Use `--guest-parts` to select a subset. Check the [guest SDK](guest.md) first.
   `oneios-tool build ikernel fwprep guest --guest-parts dns --fwprep-ref --out out/ikernel-ref`.
   Pass `--fwprep-ref` to both targets if built separately. The Go tool expects the
   [Mach listener](../port-handoff/airplay-resolver.md). V54 `--dns` requires the UDP helper.
-- On Linux, `metaltri`, `metalsurf`, `metalfetch`, `metalblur`, `metalroute` and `metalxr`
+- On Linux, [eight Metal tests](../../tools/oneios-tool/commands/sources.md)
   embed `metaltri.metal` in `__DATA,__oneios_msl` for compilation in a GPU-backed guest.
   `IOS_METALLIB=FILE` selects an offline library. macOS uses `xcrun`.
 - Explicit `netbench` needs the NDK and iOS toolchain. It builds `runtime/ikernel/tests/netbench.c`

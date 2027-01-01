@@ -79,10 +79,12 @@ re-export records and shortened version numbers. These checks cover linking only
 
 ## Build a hosted component
 
-Initialize the [AppleAuthStore and iOSStore](../references.md#account-and-store-sources) before
+Initialize [AppleAuthStore and iOSStore](../references.md#account-and-store-sources) before
 `oneios-tool build guest all --build 24B156` or standalone `anisette` and `fairplayd`
-builds. The complete kit uses `out/guest-24B156/` by default. Use `--out DIR` to
-isolate a candidate. Match `--build` to the guest. Use [image options](image.md)
+builds. The complete kit uses `out/guest-24B156/` by default. `--out DIR` redirects
+only the guest kit. The [builder](../../tools/oneios-tool/crates/oneios-tool/src/build_guest.rs)
+still shares `out/sapd`, `out/anisette` and `out/fairplayd` by default. Preserve
+any outputs you need first. Match `--build` to the guest. Use [image options](image.md)
 only when preparing a new image.
 
 <a id="the-capture-plug-in-the-camera"></a>

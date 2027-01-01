@@ -228,12 +228,18 @@ zero for an uncapped private export.
 ### Android app requests
 
 The [app protocol](../../oneos/protocol.md) describes `serve` request ordering,
-cancellation, cleanup, thermal limits and progress. For an offline copy of a stage
-with an image directory, verify its checksums with the local server.
+cancellation, cleanup, thermal limits and progress. For an offline checksum check, use a copy
+containing `image/` and its sibling `image.sha256`. Replace both paths with absolute
+paths without `..`.
 
 ```sh
-oneios-tool serve --stage DIR --request '{"id":"1","cmd":"sums","dir":"DIR/image"}'
+oneios-tool serve --stage /path/to/stage \
+  --request '{"id":"1","cmd":"sums","dir":"/path/to/stage/image"}'
 ```
+
+Require exit 0, an `ok` event and the expected file count. The default checks only
+listed paths. Add `"strict":true` to reject unlisted files. Keep the original stage
+intact and resolve missing files or mismatches before staging.
 
 [Linux host measurements](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/build/tools.md#android-app-requests)
 on four CPUs showed a 486 MB APFS copy to tmpfs falling from 1.39 s to 0.59 s

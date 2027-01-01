@@ -173,15 +173,16 @@ with stage-relative inputs. Its default steps start no child processes.
    directory and new list and archive paths. Budget for separate input and
    archive volumes. The CLI's single assembly estimate uses the output volume
    and reserves another 256 MiB where free space is available.
-2. Check the exact profile, kernel and plug-in targets. To assemble a local
-   test set from prepared 24A446 inputs, `RUNTIME` set to the matching
-   local runtime directory and repository pairing records, with no hook or service kits, use the following command.
-   It forces decoding the IPSW kernelcache and leaves the set unpacked.
+2. Check the profile, kernel and plug-in targets. Set `RUNTIME` to the unpacked
+   multi-profile runtime. The [default kernel](../../../kernel/release-kernel.txt)
+   targets 24B156. For custom packages, find the 24A446 entry in `runtime.json`.
+   This example uses local 24A446 inputs and repository pairing records, forces
+   kernelcache decoding and leaves an unpacked test set without hooks or service kits.
 
    ```sh
    oneios-tool build image 'profiles/ios-27.0.1-iPhone18,2.toml' --repo . \
      --indir inputs/24A446 --out out/image/24A446-test --no-fetch \
-     --xnu "$RUNTIME/kernel/xnu.macho" --kernelcache - \
+     --xnu "$RUNTIME/kernel/24A446/xnu.macho" --kernelcache - \
      --no-tweaks --no-fairplay --no-sapd
    ```
 
