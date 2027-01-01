@@ -5788,6 +5788,7 @@ pub fn port_get_attributes(name: u32, flavor: i32, info: u64, count_ptr: u64) ->
                 out[3] = qlimit;
                 out[4] = (*p).count as i32;
                 out[6] = i32::from((*p).srights > 0);
+                out[7] = i32::from((*p).pd_notify.is_set()); // mps_pdrequest
                 out[8] = i32::from((*p).ns_notify.is_set());
                 n = 10;
             }
@@ -8583,7 +8584,17 @@ mod tests {
         let service = port_allocate(1);
         let backup = port_allocate(1);
         assert_eq!(port_insert_right(service, service, 20), 0);
+        let page = vm::test_guest_page();
+        let requests = || {
+            assert!(trap::copy_out(page, 10u32.to_ne_bytes().as_ptr().cast(), 4));
+            assert_eq!(port_get_attributes(service, 2, page + 4, page), 0);
+            let mut words = [0i32; 2];
+            assert!(trap::copy_in(words.as_mut_ptr().cast(), page + 4 + 7 * 4, 8));
+            words
+        };
+        assert_eq!(requests(), [0, 0]);
         assert_eq!(port_request_notification(service, 69, 0, backup, 21, &mut 0), 0);
+        assert_eq!(requests(), [1, 0]);
         {
             let _h = IpcHold::new();
             // SAFETY: both names are live under the IPC lock.
@@ -8598,6 +8609,7 @@ mod tests {
         let addr = buf.as_mut_ptr() as u64;
         assert_eq!(receive_into(backup, 0, addr, 64, &mut 0), 0);
         assert_eq!((buf[5], buf[6], buf[7]), (69, 1, service));
+        assert_eq!(requests(), [0, 0]);
         assert_eq!(receive_into(service, 1 << 24, addr, 64, &mut 0), 0);
         assert_eq!((buf[5], buf[8], buf[11]), (70, 42, 0)); // sequence restarts at zero
     }
