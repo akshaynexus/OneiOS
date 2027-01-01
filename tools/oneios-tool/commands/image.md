@@ -1,399 +1,352 @@
 # Image and filesystem tools
 
-[CLI reference](../README.md)
+[CLI reference](../README.md) · [Prepare a new set](../../../docs/build/image.md) · [Image format](../../../docs/image-format.md) · [IPSW, archive and hook commands](package.md)
 
-Inspect local artifacts with `image`. Building a new image does not authorize deploying it to a phone.
+Use `oneios-tool image` to inspect an **offline copy** or prepare new local
+artifacts in ignored `inputs/` and `out/`. Keep Apple files out of Git and releases.
+A completed build says nothing about device startup.
 
-- [image](#image)
-- [apfs-check: compressed files as iOS reads them (2026-11-23)](#apfs-check-compressed-files-as-ios-reads-them-2026-11-23)
-- [udif-raw: iOS 16's OS image (2026-11-23)](#udif-raw-ios-16s-os-image-2026-11-23)
-- [aea-decrypt: the IPSW's AEA images, without an outside program (2026-11-21)](#aea-decrypt-the-ipsws-aea-images-without-an-outside-program-2026-11-21)
-- [seed-pack: where the time goes](#seed-pack-where-the-time-goes)
-- [image build: the whole set in one process (2026-11-21)](#image-build-the-whole-set-in-one-process-2026-11-21)
-- [The image set without Python's bytes (2026-11-21)](#the-image-set-without-pythons-bytes-2026-11-21)
+> [!WARNING]
+> For a hosted boot or component patch, preserve the installed `data.seed` and
+> its manifest entry. Equivalent files can produce different seed SHA-256s.
+> A verified mismatch (`the volume holds another seed`) can clear the Data
+> container header and request a restart (exit 3). Stop before switching and
+> preserve the original set and Data. See [seed handling](../../../docs/image-format.md#5-data-seed)
+> and [targeted staging](../../../docs/phone-staging-flow.md).
 
-## image
+## Image
 
-`oneios-tool image CMD ...`: the commands, options, output and exit status of `scripts/image/imagetool.py`
-(`docs/image-format.md`). In Rust: `profile`, `apfs-info`, `apfs-owners`, `hashes`, `tree-copy`, `seed-pack`,
-`manifest`, `verify` of a set folder, and `im4p`. `check-ipsw`, `fetch`, `record-plain`, `aea-info`, `pack` and
-`verify` of a `.tar.zst` start the Python tool (`IMAGETOOL_PY` names it). Only here:
+Prefix the commands below with `oneios-tool image`. Use new output names.
+Commands that produce files can overwrite existing outputs.
 
-```sh
-oneios-tool image apfs-ls IMAGE [PATH] [--volume N|NAME] [--newest] [--apfs own|fuse|auto]      # a folder's entries: mode, owner, size, name
-oneios-tool image apfs-copy IMAGE SRC DST [--volume N|NAME] [--newest] [--apfs own|fuse|auto]   # a file or a folder out of the image, no mount;
-                                                                                                # compressed files come out plain
-# both: --newest reads the newest checkpoint that passes the checks, --checkpoint XID that one (a used store; said on stderr)
-oneios-tool image apfs-checkpoints IMAGE     # a used store's checkpoints: at each, does the container pass, does each volume ("The APFS reader")
-oneios-tool image aea-decrypt IN OUT [...]   # an AEA image of the IPSW to its plain file, the key from Apple's key service ("aea-decrypt" below)
-oneios-tool image apfs-check IMAGE [PATH] [-v]   # every compressed file read as iOS reads it; exit 1 names the ones iOS cannot read ("apfs-check" below)
-oneios-tool image udif-raw IN OUT [--sha256 HEX] # a UDIF .dmg's Apple_APFS partition as raw APFS (iOS 16's OS image; "udif-raw" below)
-```
+| Command | Result |
+|---|---|
+| `profile PROFILE` | Check the profile and print JSON. Use `--shell` for assignments or `--members` for the member table. |
+| `im4p IN OUT` | Extract the payload. `lzfse_rust` decodes LZFSE in process. |
+| `hashes IMAGE OUT [--chunk BYTES]` | Write a chunk hash list (default 1 MiB), print `SHA256  BYTES  IMAGE`. |
+| `tree-copy SRC DST META [--owners-from IMAGE --owners-path DIR]` | Copy into an empty tree, recording owners, modes, times and xattrs. Check the skipped special-file count. APFS records supply original ownership for unprivileged macOS copies. |
+| `seed-pack TREE META OUT --epoch N [--owners FILE]` | Create a deterministic tar. Print JSON with format, root (`/private/var`), entries, added and changed. See [seed packing](#seed-packing). |
+| `manifest PROFILE SETDIR [--inputs FILE] [--seed-info FILE] [--tweaks FILE]` | Write `manifest.json` and hash lists. Supply the corresponding JSON records. |
+| `verify SETDIR [--quick]` | Check names, sizes and hash-list geometry. Full verification also checks every file and chunk digest and compressed files on all read-only raw APFS volumes. Mutable session configs are exempt. [Archive verification](package.md#pack-and-verify-a-private-image-set) does not inspect APFS contents. |
 
-**`apfs-copy` in threads (2026-11-15).** Our reader's copy lists the folders and reads the files' sizes in every
-thread of the pool, makes the folders in order, then reads, decodes and writes the files in every thread (one
-file is one thread's; at most 1 GiB of file contents is held in memory over all threads, and a larger file is
-copied alone), then makes the links. Before, one entry was copied after the other. The result is the same: the
-same files, bytes, links, counts and messages (a message about a compressed file that could not be decoded comes
-at the end, in the old order). `ONEIOS_APFS_COPY=serial` runs the old path, as does a volume that names one path
-twice. `ONEIOS_IMAGE_TIMING=1` prints the scan's and the files' time. Measured on the Linux PC (4 CPUs, other
-agents' builds running: each run had a CPU weight of its own, best of 2 or 3 runs), 24A446's `os.img`:
+### Read an APFS volume
 
-| Copy | Before (one by one) | `--jobs 1` | `--jobs 2` | `--jobs 4` | The same output |
-|---|---|---|---|---|---|
-| `/usr/libexec` onto tmpfs (644 files, 486,030,196 bytes, 637 kept compressed) | 1.45 s, 98% CPU | 1.39 s | 0.75 s, 184% | **0.59 s, 248%** (2.5 times) | yes: `diff -r` of each tree against the one the binary before gives; the SHA-256 over every file's SHA-256 `c6450f46...` both |
-| `/usr` onto the disk (2,658 files, 1,208,652,431 bytes, 2,505 kept compressed; SATA SSD, btrfs) | 3.15 s, 76% CPU | 2.83 s | 2.23 s | 2.65 s | yes: the same check, `20142944...` both |
+1. Use `apfs-info IMAGE` for container and volume UUIDs, `apfs-owners IMAGE [DIR]`
+   for ownership, modes and xattr names. For a used store, start with
+   `apfs-checkpoints IMAGE`. It tests the container and each volume at each
+   checkpoint. See [checkpoint recovery](ioslog.md#the-apfs-reader).
+2. List entries with `apfs-ls IMAGE [PATH]` (mode, UID, GID, size, name).
+   Copy a file, directory or link with `apfs-copy IMAGE SRC DST`. Use a fresh
+   destination. The copy decodes compressed files and can skip unreadable ones.
+   Check stderr and the final counts even after success.
+3. Both commands accept `--volume N` or `--volume NAME` (default first volume).
+   The built-in reader uses block 0 unless `--newest` selects the newest valid
+   checkpoint or `--checkpoint XID` selects a transaction. Check stderr for the
+   chosen state. Use `--apfs own` to require it. On Linux `--apfs auto` (default)
+   can fall back to `apfs-fuse` on refusal. `--apfs fuse` mounts directly,
+   may need a volume number and chooses its own checkpoint. [Serve](serve.md)
+   uses only the built-in reader.
 
-On that PC's disk the copy waits for the disk to take the bytes (its kernel lets 256 MiB wait to be written), so
-more threads gain little there; on tmpfs the threads are what counts. **Not measured on the phone.**
-`tests/image/apfs-read.sh` (the copy against apfs-fuse, an independent reader) and
-`crates/oneios-image/tests/apfs_copy.rs` (the threads' copy against the one-by-one copy on a made image, with 1, 2
-and 8 threads, parts of a volume, and a stop) check it.
+The [parallel copy](../crates/oneios-image/src/apfs_tools.rs) scans sizes,
+creates directories in order, copies one file per worker and creates links last.
+It budgets 1 GiB of file data across workers and copies a larger file alone.
+Skipped-file diagnostics retain traversal order. Duplicate paths or
+`ONEIOS_APFS_COPY=serial` select the serial path. `ONEIOS_IMAGE_TIMING=1`
+shows scan and copy times.
 
-`im4p IN OUT` decodes the LZFSE payload with `lzfse_rust` (imagetool.py starts the `lzfse` program). On
-`kernelcache.release.v54` of 24A446: 78,135,296 bytes, sha256 `349c4692...0c57e3`, which is the hash the kernel
-profile pins (made with the `lzfse` program on the Mac), in 0.7 s. Not done: the two decoders side by side on one
-host (the Linux box has no `lzfse` program).
+<a id="apfs-check-compressed-files-as-ios-reads-them-2026-11-23"></a>
 
-### apfs-check: compressed files as iOS reads them (2026-11-23)
+### Check compressed files
 
-```sh
+```text
 oneios-tool image apfs-check IMAGE [PATH] [--volume N|NAME] [--newest] [-v]
-# IMAGE: 258055 files, 228550 kept compressed, all readable                       exit 0
-# imagetool: IMAGE: 45044 files, 40179 kept compressed, 8340 that iOS cannot read:  exit 1, then the first 20:
-#   /usr/lib/dyld: kind 4: invalid resource map: the map (50 bytes) is not Apple's: 6 bytes differ, from byte 2 (...)
-# -v: each compressed file's layout on stderr (kind, sizes, the resource fork's header and map, or its chunk table)
 ```
 
-Every compressed (decmpfs) file below PATH, in every thread: its layout as iOS's reader (AppleFSCompression) needs it,
-then the whole decode to its plain size (`ApfsTree::compressed_problem`, `apfs/decmpfs.rs` `check_layout`). Our
-decoder reads only the place of a resource fork's data, so a file can decode here and not on iOS. The layout check:
-a kind 4 (zlib) fork's header, its data inside the fork, Apple's 50-byte resource map **byte for byte**, cmpf's chunk
-count for the plain size and each chunk inside cmpf; the other fork kinds' chunk table (first offset just after it,
-rising, not past the fork). `image verify` of a set folder runs it on each read-only volume (below).
+Exit 0 means `all readable` under the selected path. Exit 1 can list the first
+20 failures. `-v` writes each layout to stderr. A successful generic decode can
+miss an incompatible resource map. [The layout check](../crates/oneios-image/src/apfs/decmpfs.rs)
+validates the decmpfs fork before decoding to the expected size. For kind 4
+(zlib), it checks the header, data bounds, Apple's exact 50-byte resource map,
+`cmpf` chunk count and bounds. For other forks, offsets must start immediately
+after the table, increase and stay within the fork.
 
-**Why (OneiOS issue 73).** An A56 user's first start ended with `ChunkCompression.cpp:415: /usr/lib/dyld: invalid
-resource map`, then `newfs_apfs did not run: 13` and the panic `offline scratch Data mount failed: 13`. The image was
-the other A56 fork's (`Musicalista/OneiOS-A56` v1.0.0, `ios16.5-a56-image.tar.gz.part00/01`), whose `os.img` (2.47 GB,
-an unsealed volume `System`) and `systemos.img` (12.5 MB) its own APFS writer made. Read on the Linux PC, 2026-11-23:
+[Issue #73](https://github.com/akshaynexus/OneiOS/issues/73) reported
+`ChunkCompression.cpp:415: /usr/lib/dyld: invalid resource map`,
+`newfs_apfs did not run: 13` and `offline scratch Data mount failed: 13`
+on an A56 with Musicalista/OneiOS-A56 v1.0.0 (`ios16.5-a56-image.tar.gz.part00/01`).
+Linux checks on 20 CPUs on 2026-11-23 found the following.
 
-| Image | Compressed files | iOS cannot read | Time (20 CPUs) |
-|---|---|---|---|
-| 24A446 `os.img` (Apple's) | 228,550 of 258,055 | 0 | 3.2 s |
-| 24A446 `systemos.img`, `app.img` (Apple's) | 1,980, 930 | 0 | |
-| 20F66 `os.img` (Apple's, after `udif-raw`) | 165,519 of 179,361 | 0 | 3 s |
-| the other fork's `os.img` | 40,179 of 45,044 | **8,340** (all kind 4, `dyld` among them) | |
-| the other fork's `systemos.img` | 1,397 of 1,412 | **272** | |
-| the other fork's `app.img` (20F66's AppOS as Apple made it) | 608 of 884 | 0 | |
+| Image | Compressed / total files | Failures | Time |
+|---|---:|---:|---:|
+| Apple 24A446 OS | 228,550 / 258,055 | 0 | 3.2 s |
+| Apple 24A446 SystemOS and AppOS | 1,980 and 930 compressed | 0 | — |
+| Apple 20F66 OS after UDIF conversion | 165,519 / 179,361 | 0 | 3 s |
+| Rewritten OS (unsealed `System`, 2.47 GB) | 40,179 / 45,044 | 8,340 | — |
+| Rewritten SystemOS (12.5 MB) | 1,397 / 1,412 | 272 | — |
+| Original 20F66 AppOS in that set | 608 / 884 | 0 | — |
 
-Every one of the 8,612 differs from Apple's map in the same place: the map's first 16 bytes, which Apple's writer
-leaves zero, hold a copy of the fork's header (as the classic Resource Manager writes it). The rest of the fork is
-sound: our decoder decodes all of them. Apple's 20F66 `dyld` and theirs have the same plain size (922,912 bytes) and
-different forks (325,570 and 318,163 bytes): theirs was compressed again by their writer. That iOS refuses a file for
-those 16 bytes is inferred from this (the message names the map; no other difference was found), not read in Apple's
-code; a boot of a set that passes the check on an A56 would prove it.
+All 8,612 affected forks decoded locally but copied the header into the first
+16 map bytes that Apple leaves zero. The 922,912-byte `dyld` had a 325,570-byte
+original fork and a 318,163-byte rewritten fork. The common difference suggests
+the cause. An A56 boot with a passing replacement would test that inference.
 
-### udif-raw: iOS 16's OS image (2026-11-23)
+<a id="udif-raw-ios-16s-os-image-2026-11-23"></a>
+
+## Convert a UDIF disk image
+
+`oneios-tool image udif-raw IN OUT [--sha256 HEX]` extracts the single
+`Apple_APFS` partition and prints `SHA256  BYTES  OUT`. The [converter](../crates/oneios-image/src/udif.rs)
+decodes stored, zlib and LZFSE chunks in parallel. Zero and ignored chunks
+remain holes. ADC, bzip2 and LZMA fail. A final pass checks the table's CRC-32
+when present and the optional SHA-256 before renaming `OUT.part`.
+
+The 20F66 OS (`096-04088-077.dmg`, 4,728,546,953 bytes) had a `koly` trailer,
+six GPT partitions and stored and LZFSE chunks. CRC-32 **excludes** its 609,648
+ignored type-2 sectors (`3abcd8a4`, versus `60176318` if zero-filled). On Linux
+conversion took 6 s for 5,628,755,968 bytes, `9f430a58…`, volume
+`SydneyF20F66.D22D221OS`. The profile uses `udif = true`. The 24A446 images
+are already raw APFS after decryption.
+
+<a id="aea-decrypt-the-ipsws-aea-images-without-an-outside-program-2026-11-21"></a>
+
+## Read an Apple Encrypted Archive
+
+Use `oneios-tool image aea-decrypt` for a profile 1 IPSW member.
+This example checks SystemOS against the matching profile's plain SHA-256.
 
 ```sh
-oneios-tool image udif-raw IN OUT [--sha256 HEX]     # stdout: SHA256  BYTES  OUT
+oneios-tool image aea-decrypt inputs/24A446/043-70037-715.dmg.aea \
+  inputs/24A446/043-70037-715.dmg --profile 'profiles/ios-27.0.1-iPhone18,2.toml' \
+  --key-cache inputs/24A446/.aea-keys
 ```
 
-iOS 16's IPSWs ship the OS image as a UDIF disk image (20F66's `096-04088-077.dmg`, 4,728,546,953 bytes: a `koly`
-trailer, a GPT disk of six partitions, LZFSE and stored chunks); 24A446's are raw APFS already. `udif-raw` writes the
-one `Apple_APFS` partition as a raw image (`src/udif.rs`): its chunks decoded in every thread and written in place
-(zeros and ignored chunks left as holes), then the file read once for the partition table's CRC-32 and its SHA-256,
-against `--sha256` when given; `OUT.part` is renamed last, and a failure leaves nothing. Chunk types: zeros, ignored,
-stored, zlib, LZFSE; ADC, bzip2 and LZMA are refused. **The CRC-32 leaves out the ignored chunks (type 2)**: 20F66's
-table says `3abcd8a4`, which is the CRC-32 over its stored and LZFSE chunks; with its 609,648 ignored sectors counted
-as zeros it is `60176318` (the first version of the converter checked that, and refused Apple's image).
-20F66 on the Linux PC: 6 s, 5,628,755,968 bytes, SHA-256 `9f430a58...` (the profile's `plain_sha256`), volume
-`SydneyF20F66.D22D221OS`. A profile marks such a member `udif = true` (docs/image-format.md section 2): `image build`
-and `make-image` convert it in their `decrypt` step, record the raw image in `inputs.json` as an AEA member's plain
-image is, and remove the `.dmg`. Tests: `udif::tests` (every chunk kind on a made image, a wrong pin, a wrong CRC-32,
-no APFS inside, no trailer).
+| Option | Behavior |
+|---|---|
+| `--profile PROFILE` or `--sha256 HEX` | Match the input basename to `plain_sha256` or supply the 64-digit digest. A profile can lack a plain pin. Only a matching requested digest permits reuse of an existing output. |
+| `--key-cache DIR` | Save a service key by ID (0600). A cached key that cannot open the archive triggers a fresh request. The 24A446 OS (`043-69487-662.dmg.aea`) uses the same key as SystemOS. Keep keys private. |
+| `--key-file PEM` or `--key KEY` | Supply the service PEM or 32-byte archive key (`base64:` or `hex:`). Avoid exposing keys in process listings, history or logs. |
+| `-j N` | Override the default worker count (online CPUs up to eight). A reader walks cluster headers, workers process segments (1 MiB on 24A446), a writer orders them and a separate thread hashes the stream. The buffer pool targets 64 MiB. |
+| `--resume` | Keep `OUT.part` and `OUT.part.state` on interruption. Every 512 MiB, sync and save the archive header hash and plain byte count. Resume rehashes existing bytes, authenticates earlier headers and continues at the next segment. A different archive starts over. |
 
-### aea-decrypt: the IPSW's AEA images, without an outside program (2026-11-21)
+The [reader](../crates/oneios-image/src/aea_decrypt.rs) follows blacktop/ipsw's
+`pkg/aea` format. It supports an embedded `encryption_key` or Apple's
+`com.apple.wkms.fcs-key-url` (HTTPS, loopback HTTP for tests) and
+`com.apple.wkms.fcs-response`. The latter uses a P-256 PKCS#8 PEM (241 bytes
+observed) with HPKE base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and
+AES-256-GCM, empty info and AAD. The symmetric archive has no signature.
+It checks the declared size, root HMAC including auth data and salt, chained
+cluster headers, segment ciphertext and padding, then AES-256-CTR, exact
+decoded length and segment checksums. Supported compression includes LZFSE,
+LZVN, LZBITMAP, zlib and stored data. Checksums include SHA-256 (24A446),
+Murmur64A and none.
 
-The OS image and the SystemOS cryptex of the IPSW are Apple Encrypted Archives (`043-69487-662.dmg.aea`,
-`043-70037-715.dmg.aea` in 24A446). `image aea-decrypt` makes the plain image of one, here and on the phone (the
-`aea` request of `serve`); the `ipsw` CLI did this on the PC before (`oneios-tool build fetch` uses this command
-now; since 2026-11-21 no script needs `ipsw` at all: `ios tbds` makes the stubs it made).
+Expect `SHA256  BYTES  OUT` on stdout and key origin, layout and timing on stderr.
+Only verified output replaces the part. A plain pin mismatch deletes the part
+and state even with resume. Without resume, errors, stops and unwinding remove
+temporary files. A failure such as `segment 107 of cluster 9 (at byte 999501932)
+does not authenticate: the file was changed` identifies where to inspect the
+original input. Check its pin before retrying.
 
-```sh
-oneios-tool image aea-decrypt IN OUT [--key-cache DIR] [--key-file PEM | --key base64:..|hex:..]
-                                     [--sha256 HEX | --profile PROFILE] [--resume] [-j N]
-# e.g. the SystemOS image, checked against the profile's plain_sha256, the key kept for the OS image:
-oneios-tool image aea-decrypt inputs/24A446/043-70037-715.dmg.aea inputs/24A446/043-70037-715.dmg \
-    --profile 'profiles/ios-27.0.1-iPhone18,2.toml' --key-cache inputs/24A446/.aea-keys
-# stdout: SHA256  BYTES  OUT; stderr: the key's origin, the archive's layout and the time
-```
+`oneios_image::aea_decrypt::aea_decrypt(&str, &str, &AeaOptions)` returns
+`Result<AeaDone, Fail>`. Options include `key` (`Service` with optional cache,
+`Pem` or `Raw`), `jobs` (0 inherits), `resume`, `plain_sha256`, `log` and
+`embedded`. Standalone steps are `key`, `check` on resume, `decrypt` in plain
+bytes and `place`. Space covers remaining bytes. Embedded requests use the
+caller's space check and progress. Results include `out`, `bytes`, `sha256`,
+`encrypted`, `resumed_from`, `key_from` (`service`, `cache`, `archive`, `pem`,
+`given`, `none`), `compression`, `checksum`, `segment_size`,
+`segments_per_cluster`, `clusters` and `already`.
 
-- **The key.** The archive's auth data names Apple's key service: `com.apple.wkms.fcs-key-url` serves a P-256
-  private key (PKCS#8 PEM, 241 bytes), and `com.apple.wkms.fcs-response` holds the archive key sealed to it by HPKE
-  (base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, no info, no AAD), as blacktop/ipsw's
-  `pkg/aea` reads it. The key is fetched with the tool's own HTTP client (`transfer`: its tries, waits and give-up
-  time; https only, or 127.0.0.1 for tests), and kept only where `--key-cache DIR` says (file mode 0600, named by
-  the key's id; both images of 24A446 name the same key, so the second one needs no request). A cached key that does
-  not open the archive is fetched again. `--key-file` takes the PEM from a file, `--key` the archive key itself.
-  No key is in git or in the tool.
-- **Authenticated.** Profile 1 only (symmetric, unsigned: the IPSW's). Every byte is checked before it is used: the
-  root header's HMAC (over the auth data, the salt and the profile word through the main key: a wrong key, or any
-  changed byte of the header, fails here), each cluster header's HMAC (chained from the cluster before), each
-  segment's HMAC over its encrypted bytes, the padding's HMAC, then AES-256-CTR, the segment's decompression
-  (LZFSE in 24A446; LZVN, LZBITMAP, zlib and stored too) with its exact length, and its checksum (SHA-256 in 24A446).
-  The archive's size must be the root header's. A refusal names the place (`segment 107 of cluster 9 (at byte
-  999501932) does not authenticate: the file was changed`) and leaves no file.
-- **Bounded memory, in threads.** One reader walks the cluster headers, `-j N` workers (default: the online CPUs,
-  at most 8; `serve`: the request's) each read, check, decrypt and decompress one 1 MiB segment, one writer puts them
-  in order into `OUT.part` and one more thread hashes the plain stream. Buffers go round a fixed pool (at most 64 MiB),
-  whatever the archive's size. Every loop asks `job::check()`; the writer counts the bytes (`job::count`).
-- **The output.** `OUT.part`, renamed to `OUT` last, after the plain SHA-256 matched `--sha256` or the profile's
-  `plain_sha256` (of the member with IN's file name) when one is given (else the part is removed). An `OUT` that is
-  there is refused, unless it has the SHA-256 asked for (then nothing is done). The room (the plain size, less what a
-  resumed part holds) is checked before the first byte (`serve`: the `space` event and refusal).
-- **Resume.** Without `--resume`, a stop, an error or a panic removes the part. With it, the part and
-  `OUT.part.state` (the archive's id, the SHA-256 of its header, and the plain bytes in the part, written after an
-  fdatasync every 512 MiB) stay, and the next run hashes the part's bytes again and goes on from the next segment
-  (the cluster headers before it are still authenticated). A state of another archive starts over.
+<a id="image-build-the-whole-set-in-one-process-2026-11-21"></a>
 
-The library function (for `serve` and the image build in one request): `oneios_image::aea_decrypt::aea_decrypt(input:
-&str, out: &str, opts: &AeaOptions) -> Result<AeaDone, Fail>`, with `AeaOptions { key: AeaKey::Service { cache:
-Option<PathBuf> } | AeaKey::Pem(PathBuf) | AeaKey::Raw([u8; 32]), jobs: usize (0: job::jobs()), resume: bool,
-plain_sha256: Option<String>, log: &dyn Fn(String) + Sync, embedded: bool }` (`embedded`: a step of a larger request,
-`make-image`: it says no steps and asks for no room of its own, only the caller's `decrypt` progress); `AeaDone` has `out`, `bytes`, `sha256`, `encrypted`,
-`resumed_from`, `key_from` (`service`, `cache`, `archive`, `pem`, `given`, `none`), `compression`, `checksum`,
-`segment_size`, `segments_per_cluster`, `clusters`, `already`. Steps it says: `key`, `check` (a resume), `decrypt`
-(progress in plain bytes), `place`.
+## Build a local set
 
-Proof on the Linux PC (2026-11-21; i9-12900H, 20 CPUs with SHA-NI, NVMe with btrfs at 96% full; other agents' jobs
-ran): both members fetched again from Apple (`image fetch --only os,systemos`, 3 minutes, CRC-32 and the SHA-256s of
-inputs.json as before) and decrypted with the key from Apple's key service:
+`oneios-tool build image` and `oneios-tool image build` use
+[the same builder](../crates/oneios-imagebuild/src/lib.rs). Follow
+[image preparation](../../../docs/build/image.md) for a complete build.
+The app's [`make-image` request](serve.md#the-commands) uses the same library
+with stage-relative inputs. Its default steps start no child processes.
 
-| Image | Plain bytes | Plain SHA-256 (= inputs.json, = the `ipsw`-made file) | Time, CPU | Peak RSS |
-|---|---|---|---|---|
-| SystemOS, onto the disk | 6,157,238,272 | `a41d72a6...ba11a4b` | 17.6 s (the disk) | 56 MB |
-| SystemOS, onto tmpfs, 8 workers | | same | **3.1 s, 515%** (6.7 s with the box busy) | 53 MB |
-| SystemOS, onto tmpfs, `-j 1` | | same | 25.1 s, 101% | 19 MB |
-| OS, onto the disk | 10,359,930,880 | `bba6accc...3522ed4` (and `cmp` with inputs/24A446's file: the same) | 17.8 s, 150% (the disk) | 54 MB |
-| SystemOS by `serve` (`aea` request, key fetched, cached under the stage) | | same | 12.8 s | 57 MB |
+1. Choose a dedicated workspace on the destination filesystem. The builder
+   locks `WORK/.oneios-image-build.lock` and **deletes any existing `WORK/build`
+   before checking space**, even with `--keep-work`. Use a new or empty set
+   directory and new list and archive paths. Budget for separate input and
+   archive volumes. The CLI's single assembly estimate uses the output volume
+   and reserves another 256 MiB where free space is available.
+2. Check the exact profile, kernel and plug-in targets. To assemble a local
+   test set from prepared 24A446 inputs, `RUNTIME` set to the matching
+   local runtime directory and repository pairing records, with no hook or service kits, use the following command.
+   It forces decoding the IPSW kernelcache and leaves the set unpacked.
 
-Refusals on the real file: a wrong `--key` (the root header), and one byte flipped at offset 1,000,000,000 of the
-SystemOS archive (`segment 107 of cluster 9 ... does not authenticate`; flipped back after, the file's SHA-256 the
-pin again); neither left a file. The profile now pins both members' `sha256` (the fetch checks it) and
-`plain_sha256` (`--profile` and the manifest check it). Tests (`cargo test --release`): 14 in
-`crates/oneios-image/src/aea_tests.rs` on archives made by a small encoder in the crate (`aea_decrypt::testkit`, no
-Apple data): stored and LZFSE segments, three checksums, short and empty files, 1 and 4 workers; a wrong key; a
-changed byte in each part of the archive (the scrypt byte, the auth data, the salt, the root header, the first
-cluster's MAC, a segment header, a segment MAC, a segment, a later cluster, the padding), one byte less and more,
-another profile; the plain pin, an `OUT` that is there; resume from a part, a state of another archive, a part
-changed since; the HPKE unwrap with the right and a wrong P-256 key; the key from a PEM file, from a local HTTP
-server and from the cache (mode 0600); and a failure at the first of many segments with 1, 2 and 8 workers (it
-hung before the fix: the reader waited on a full queue of workers that had ended). `tests/serve.rs` has the `aea`
-request (the key over HTTP, the cache, the `exists`, `mismatch`, `auth` and `usage` refusals). **Not run on the
-phone.**
+   ```sh
+   oneios-tool build image 'profiles/ios-27.0.1-iPhone18,2.toml' --repo . \
+     --indir inputs/24A446 --out out/image/24A446-test --no-fetch \
+     --xnu "$RUNTIME/kernel/xnu.macho" --kernelcache - \
+     --no-tweaks --no-fairplay --no-sapd
+   ```
 
-Comparison with the Python tool:
+3. Require exit 0. Check the reported iOS build, file count, bytes,
+   `manifest.json`, `kernel.kc` and `data.seed` hashes, time and peak memory.
+   Exit 1 indicates failure, 2 a refusal with a code, 3 a usage error.
+   A pack or archive verification failure can leave the assembled set.
 
-The two comparisons below, `tests/image/parity.py` (stand-in files: 138 cases, all the same) and
-`tests/image/compare-python.sh` (the real set), ran the Python `imagetool.py` beside the tool; both were deleted
-with it on 2026-11-21. Their results stay as they were.
+### Inputs and options
 
-Result on Linux x86_64 (2026-11-12; the set built here from the fetched IPSW with `scripts/image/build.sh --no-kernel
---no-hook --no-pack`, 13 files, 17,766,460,758 bytes; `FULL_BUILD=1 BUILD_ARGS=--no-hook`, nothing skipped; run
-again in the third round after the seed's writer, the JSON writer and the encoders moved to libraries, with the
-same result: 35 the same, the full builds' sets among them, Python 253 s and Rust 152 s): **35
-items the same** (stdout, stderr, exit status and every file written, with `cmp`), and one that differs as
-documented: `apfs-info kernel.kc`, because this set has no `kernel.kc` (no kernel was built on the box), so both
-tools met a missing file, where Python ends with a traceback and the Rust tool prints one line (both exit 1; on a
-file that is there and is not APFS, the kernelcache, the two are the same to the byte).
+| Options | Resolution and limits |
+|---|---|
+| `PROFILE` or `--profile PROFILE` | One profile file. `duo`, `24B91034` and `ios-27.2.1-24B91034` select the iPhone19,4 profile. |
+| `--repo DIR`, `--indir DIR`, `--out SET`, `--work DIR` | Repository defaults are `inputs/BUILD` and `out/image/BUILD`. Explicit options win over `INPUTS` and `OUT/BUILD`. Without a repository, supply both paths. Work defaults to `.SETNAME.work` alongside the set. |
+| `--source URL` or file, `-j N` / `--jobs N`, `--resume` | Override IPSW source, fetch concurrency (default available CPUs) and retention of partial downloads. `--no-fetch` requires local inputs. Encrypted members can still require a key-service request. |
+| `--kernel-kc FILE` or `--kernel FILE` | Use an existing collection, default `out/kernel/BUILD/kernel.kc` with `--repo`. `--no-kernel` makes an unbootable set. `--xnu FILE` instead runs [prelink](#prelink-inputs). |
+| `--vm-backend` | `xnuhost` by default. `auto`, `kvm` and `gunyah` write `hw-backend=auto` and require an appropriate native VM kernel. Hosted records or `--xnu` normally fail. `--allow-hosted-kernel` is a test override. |
+| `--helpers DIR`, `--metal-plugin BUNDLE`, `--camera-plugin DIR`, `--no-camera` | Repository builds prefer matching `out/guest-BUILD` plug-ins for iPhone18,2 and iPhone19,4, then `out/userland`. Explicit paths override `ONEIOS_METAL_PLUGIN` and `ONEIOS_CAMERA_PLUGIN`. See [Metal target checks](package.md#hook-api-1). |
+| `--scale 2` or `3`, `--tweaks-config DIR`, repeated `--tweak-arg ARG` | Pass [hook options](package.md#image-tweaks). `--camera-most-compatible` needs camera and tweaks on 24A446, 24B156, 24C69 or 24B91034. |
+| `--no-tweaks` or `--no-hook` | Skip the hook. **Local kits have independent switches.** With `--repo`, supply [CoreFP and SAPD](corefp.md#placement-and-sapd) or explicitly omit them with `--no-fairplay` and `--no-sapd`. `--patch-fairplay [DIR]` uses `COREFP_SRC`, then `inputs/corefp` or `out/corefp` by default. `--patch-sapd [DIR]` defaults to `out/sapd` and leaves the OS launchd cache unchanged. |
+| `--hook FILE`, `--os-root DIR`, `--systemos-root DIR`, `--app-root DIR` | Run a trusted Hook API 1 executable. Supply readable trees or allow read-only mounts with Linux `apfs-fuse` or macOS `hdiutil`. `--os-root` can also replace direct OS reads. |
+| `--seed tar` (default) or `--seed apfs` | [Raw APFS seeds](../../../docs/image-format.md#optional-raw-apfs-seed) require macOS and root. |
+| `--pack`, `--no-pack` | Opt in to writing and verifying the profile-named archive beside the set. Requires `zstd`. A different set name can still resolve to the same archive path. |
 
-| Item | Same | Python | Rust |
-|---|---|---|---|
-| `profile` (JSON, `--shell`, `--members`) | yes (3) | 0.07-0.10 s | 0.00-0.02 s |
-| `hashes os.img` (10.4 GB), `systemos.img` (6.2 GB) | yes (2) | 63.2 s, 35.2 s | 45.7 s, 28.4 s |
-| `hashes app.img`, `app.img --chunk 4096` | yes (2) | 0.16-0.21 s | 0.09-0.10 s |
-| `apfs-info` of os, systemos, app | yes (3) | 0.07-0.10 s | 0.00 s |
-| `apfs-info kernel.kc` | the file is not in this set (above) | | |
-| `apfs-owners os.img private/var`, systemos, app, a folder that is not there | yes (4) | 0.08-12.96 s | 0.00-0.59 s |
-| `apfs-owners os.img` (the whole volume) | yes | 385.1 s | 2.7 s |
-| `tree-copy private/var` (meta and tree), and into a folder that is not empty | yes (2) | 11.4 s | 3.0 s |
-| `seed-pack` (copied tree; changed tree with owner rules; a bad owner rule) | yes (3) | 4.8 s, 7.7 s | 4.0 s, 3.6 s (while the comparison's other jobs ran; "seed-pack" below has the clean numbers) |
-| `manifest` (also the set's own `manifest.json`; a set with a stray file) | yes (3) | 83.9 s | 50.5 s |
-| `verify`, `verify --quick`, and 9 sets with one thing wrong each | yes (11) | 99.8 s | 50.3 s |
-| **`build.sh --no-pack` with each tool: every file of the two sets** | **yes** | 207.9 s | 131.3 s |
+### Prelink inputs
 
-The whole-volume `apfs-owners` and the two full builds were the open points of the first round (skipped, and
-stopped part way): both are the same. The box's disk and CPUs were shared with other jobs; the hashing commands gain less
-here (1.2 to 2.0 times) than on the Mac (1.9 to 2.9 times).
-`IMAGETOOL_IMPL=rust scripts/image/build.sh ...` uses the Rust tool; the default stays `python`.
+`--xnu FILE` takes **one** source of matching pairing records.
 
-### seed-pack: where the time goes
+- `--repo DIR` selects `kernel/unixnu/profiles/os/*-BUILD/profile.toml`,
+  `kernel/prelink/reviewed-BUILD-v54.json`, matching `lead/` then `user/`
+  records, `pairs-BUILD.json` and `stubs-BUILD.json`. XnuPrelink comes from
+  `external/XnuPrelink` or the Droid-VM-UniXNU kit.
+- `--kb DIR` reads `profile.toml`, `reviewed.json`, optional `lead.json` and
+  `user.json`, `pairs.json`, `stubs.json` and `match/`.
+- Override or supply all of `--prelink-profile`, `--reviewed`, `--pairs`,
+  `--stubs` and `--xnuprelink`. Repeated `--more-reviewed` replaces the
+  supplemental list. `--kernelcache FILE` selects decoded bytes. Otherwise
+  the builder can reuse `kb/kernelcache.macho` or
+  `out/kernel-inputs/BUILD/kernelcache.macho`. `--kernelcache -` forces
+  decoding. The [prelink](prelink.md) checks the profile pin.
 
-`data.seed` (24A446: 20,798 entries, 6,002 files, 1.2 GB; 243 files of 1 MiB or more hold 1.0 GB) is written in
-five steps, timed with `ONEIOS_IMAGE_TIMING=1`. Since the third Linux round the tar's members are written **in
-parallel, each at its own offset**: every member's place is known once the headers are made, so there is no single
-writer. A file of 1 MiB or more goes straight into its place with `copy_file_range` (Linux; `read` + `pwrite`
-where the kernel or the file system refuses, and on macOS); the headers and the smaller files are gathered in
-runs of about 4 MiB (one reused buffer per thread, one `pwrite` each). The padding of big files and the end of the
-archive are never written: the file is new, and its length is set first. The headers sit in one buffer (no copy
-per member), and the meta file is read while the tree is listed.
+### Stages and recovery
 
-The floor on this box (Linux x86_64, 4 CPUs, btrfs with `compress=zstd:3` on a SATA SSD, `vm.dirty_bytes` 256 MB;
-2026-11-12, the box idle, three runs each, the numbers are the three runs' range):
+| Progress | Writes and checks |
+|---|---|
+| `check`, `directory`, `download`, `decrypt` | Validate inputs and room, lock the input workspace, fetch or reuse members. Embedded AEA resumes, caching under `INDIR/.aea-keys`. For AEA or UDIF, record the plain image in `inputs.json`, then remove its `.aea` or `.dmg` source. This can happen with `--no-fetch`. |
+| `place`, `data` | Hard-link images and trust files where possible, else copy. Treat both names as immutable. Check APFS and extract OS `/private/var` with metadata in tree-copy order (0700 directories, 0600 files, whole-second times, links, three storage-only xattrs excluded). |
+| `tweaks`, `seed` | Apply policy and ownership, record hook and executable hash, summary and available repository commit and dirty state. Stage enabled kits, create `data.seed`, copy the overlay, discard the copied tree. |
+| `kernelcache`, `kernel-check` … `kernel-place` | Decode if needed, then run the 16 prelink stages including import audit and stub checks before accepting a new collection. |
+| `manifest`, `verify`, `lists` | Write hashes and manifest, verify the full set, then place the set and sorted lists. A56 adds owner trust before verification and the unlisted GPU sidecar after it. |
 
-| What | tmpfs (`/tmp`) | the disk |
+`--sums-list FILE` writes `SHA256  PATH` and `--ids-list FILE` writes
+`DEV:INODE:SIZE:MTIME PATH`, including `manifest.json`, present session files
+and applicable sidecars. Each replaces its destination via a 0600 part.
+Use distinct fresh files. Cleanup can restore an old list's length without
+restoring its contents.
+
+The builder renames a new set as a whole or moves entries into an existing
+empty directory individually. On failure or cancellation during assembly,
+cleanup attempts to remove placed files and temporary work. Completed
+inputs and conversions persist. `--keep-work` retains work until the next build.
+A pause interrupts fetch transfers and holds assembly between stages.
+
+<a id="seed-pack-where-the-time-goes"></a>
+
+## Seed packing
+
+`ONEIOS_IMAGE_TIMING=1` shows metadata, listing, stat, headers and write
+times. [Seed packing](../crates/oneios-image/src/seed.rs) reads metadata while
+listing the tree and computes member offsets up front. Workers group headers
+and small files into about 4 MiB per buffer. Files ≥1 MiB use Linux
+`copy_file_range` where possible, otherwise reads and positioned writes.
+Pre-sizing the fresh output leaves padding and the end blocks zeroed.
+
+`ONEIOS_SEED_SINK=write` is the default. `plain` forces the macOS-style
+fallback. `map` can parallelize writes to shared pages, but a full filesystem
+can terminate the process with `SIGBUS`. The three sinks produced the same
+`d9a7c0ae…` on the original 24A446 tree (20,798 entries, 6,002 files,
+243 large files holding 1.0 GB of 1.2 GB).
+
+[Three-run measurements](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/tools/oneios-tool/commands/image.md#L231-L279) on idle four-CPU Linux x86-64,
+2026-11-12, used a SATA SSD with btrfs `compress=zstd:3` and a 256 MB dirty
+limit. Buffered writes serialized on the output file lock. A cold read took
+5.9–6.4 s even with multiple readers. Cold seed creation to tmpfs took
+5.8–6.0 s in Rust and 8.2–9.7 s previously.
+
+| Warm-cache operation | tmpfs | Disk |
+|---|---:|---:|
+| Read all files | 0.19 s | — |
+| Copy finished seed without reflinks | 0.35 s | 2.4–3.0 s |
+| Original writer | 1.84–1.86 s | 3.8–4.3 s |
+| Single-writer Rust (`8cc763e`) | 0.53–0.56 s | 2.4–3.5 s |
+| Positioned writes | 0.43–0.45 s | 2.5–2.7 s |
+| Mapped output | 0.28–0.29 s | 2.3–3.7 s |
+
+## Historical validation
+
+These are 2026 host results under the stated conditions. See [test coverage](tests.md)
+for current checks. [APFS copy tests](../crates/oneios-image/tests/apfs_copy.rs)
+compare 1, 2 and 8 workers, partial trees and cancellation. UDIF fixtures cover
+each chunk type, bad pins and CRCs, absent APFS and missing trailers.
+[Service tests](../crates/oneios-tool/tests/serve.rs) cover free-space refusals, pause, cancel,
+resumption, cleanup and local AEA service requests with and without fetch.
+
+- [Nov 12 comparison](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/tools/oneios-tool/commands/image.md#L194-L230) on Linux matched 138 fixtures
+  and 35 real cases on a 13-file, 17,766,460,758-byte set. Missing `kernel.kc`
+  changed the diagnostic, both exits 1. Whole-volume `apfs-owners` went from
+  385.1 to 2.7 s. Complete runs took 207.9 vs 131.3 s, then 253 vs 152 s.
+- [Nov 15 APFS copy](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/tools/oneios-tool/commands/image.md#L32-L57) on four Linux CPUs matched
+  byte-for-byte. `/usr/libexec` to tmpfs (644 files, 486,030,196 bytes, 637
+  compressed, `c6450f46…`) took 1.45 s serial and 1.39/0.75/0.59 s with
+  1/2/4 jobs. `/usr` to SSD (2,658 files, 1,208,652,431 bytes, 2,505
+  compressed, `20142944…`) took 3.15 and 2.83/2.23/2.65 s. The 78,135,296-byte
+  24A446 IM4P matched the Mac pin (`349c4692…0c57e3`) in 0.7 s. No same-host
+  decoder comparison ran.
+- [Nov 21 AEA checks](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/tools/oneios-tool/commands/image.md#L163-L194) on Linux i9-12900H (20 CPUs,
+  SHA-NI, 96% full NVMe btrfs) matched both 24A446 plain images after a
+  three-minute fetch. A wrong key and one changed byte at offset 1,000,000,000
+  failed authentication and left no output. Fourteen synthetic tests covered
+  compression, checksums, authentication, size errors, keys and cache, pinning,
+  resumption and early worker failure with 1/2/8 workers. The service tested
+  `exists`, `mismatch`, `auth` and `usage`. No phone run.
+
+| AEA output | Wall time | Peak RSS |
+|---|---:|---:|
+| SystemOS, 6,157,238,272 bytes (`a41d72a6…ba11a4b`) to disk | 17.6 s | 56 MB |
+| SystemOS to tmpfs, 8 workers | 3.1 s at 515% CPU, 6.7 s under load | 53 MB |
+| SystemOS to tmpfs, 1 worker | 25.1 s at 101% | 19 MB |
+| OS, 10,359,930,880 bytes (`bba6accc…3522ed4`) to disk | 17.8 s at 150% | 54 MB |
+| SystemOS via `serve` with service key | 12.8 s | 57 MB |
+
+### Build results
+
+[Nov 21 Linux builds](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/tools/oneios-tool/commands/image.md#L315-L352) used 20 CPUs, 30 GB RAM,
+cached 24A446 inputs and the v0.1.12 kernel (`326e2144…`). Hard links reduced
+the space estimate to 3.2 GB. The seed took 1,231,912,960 bytes, collection
+96,206,848 bytes, temporary tree 1.2 GB and decoded kernelcache 78 MB.
+
+| Case | Time / peak RSS | Comparison |
 |---|---|---|
-| `cat` of the tree's 6,002 files to `/dev/null`, warm cache | 0.19 s | |
-| the same, cold cache (the tree's pages dropped with `posix_fadvise`) | | 5.9-6.4 s (4 and 16 readers at once: 5.9-6.0 s) |
-| `cp --reflink=never` of the finished 1.2 GB seed, warm | 0.35 s | 2.4-3.0 s (earlier, with other jobs on the disk: 3.9-11.8 s) |
+| Prepared inputs, no hook | 19.2 s (53 CPU s) / 1,066 MiB | All 16 files matched, including `276aadac…`. Separate prelink and assembly took ~14 + 15 s. |
+| Remote directory and CRC check | 29.8 s / 1,065 MiB | Same files, unchanged `inputs.json`. |
+| Simulated app stage | 37.6 s | 15 files identical. Only `profile.file` differed in the manifest (comma replaced with hyphen). One space event for 3,202,307,260 bytes. `bye` reported one thread, no children. |
+| With tweaks | 21.3 s / 1,061 MiB vs 25.2 s | Only hook provenance differed across 21 files. |
+| Encrypted members and supplied collection | 51.6 s / 1,041 MiB | OS service key reused from cache for SystemOS. All three images, chunk lists and trust files matched. |
 
-| `seed-pack`, warm cache | tmpfs | the disk |
-|---|---|---|
-| Python (`imagetool.py`) | 1.84-1.86 s | 3.8-4.3 s |
-| Rust before (`8cc763e`: one reader thread, one writer) | 0.53-0.56 s | 2.4-3.5 s |
-| **Rust now** | **0.43-0.45 s** | **2.5-2.7 s** |
-| Rust now, `ONEIOS_SEED_SINK=map` | 0.28-0.29 s | 2.3-3.7 s |
+<a id="the-image-set-without-pythons-bytes-2026-11-21"></a>
 
-Laps, warm, tmpfs: before `meta 0.031, list 0.032, lstat 0.009, headers 0.044, write 0.404-0.421 s`; now `meta +
-list + lstat 0.054, headers 0.025, write 0.335-0.349 s` (`map`: `write 0.195-0.201 s`).
+### Seed compatibility
 
-What the numbers say:
-- **On the disk every tool is at the disk's own speed**: writing 1.2 GB there takes what `cp` takes (the kernel
-  holds a writer back once 256 MB are waiting to be written). Python is 1.3 s above that, both Rust versions are
-  within the noise of `cp`. The "5.0-6.0 s against 8.8-9.2 s" of the round before was this disk under other
-  agents' jobs or with a cold cache, not the tool.
-- **With a cold cache every tool is at the disk's read speed** (about 6 s for the tree, the same with 1, 4 or 16
-  readers): Python 8.2-9.7 s, Rust before and now 5.8-6.0 s to tmpfs.
-- **Where the disk does not hold it back (tmpfs)**: 4.2 times Python, 1.25 times the Rust before, and 0.08 s above
-  `cp` of the finished file. Positioned writes do not run side by side on Linux: a buffered write holds the output
-  file's lock while it copies (seen on btrfs and tmpfs: four writers were no faster than one), so the gain is the kernel-side copy and the
-  smaller fixed parts, not four writers.
-- `ONEIOS_SEED_SINK=map` maps the output and reads every file straight into its pages, which does run side by
-  side: 0.28 s on tmpfs, below `cp`. It is **not the default**: on the disk it is no faster (and less even), and
-  a full file system ends the process with SIGBUS instead of an error message. `ONEIOS_SEED_SINK=plain` is the
-  path without `copy_file_range` (what macOS takes). The three write the same bytes (a unit test, and the real
-  tree: sha256 `d9a7c0ae...` from each and from Python).
-- Not measured: macOS (APFS has no 256 MB hold-back; the Mac's numbers of the first round were 1.4-1.5 s Python
-  against 0.56-0.98 s Rust).
+[The writer comparison](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/tools/oneios-tool/commands/image.md#L353-L399) across `e5cb74a` and the
+new JSON, tar and plist writers verified both 22-file sets (20.1 s / 1,019 MiB
+vs 17.5 s / 1,018 MiB). All 20,851 tree entries matched, including metadata.
+Three binary plists in `mobile/Library/Preferences` changed encoding only
+(`.GlobalPreferences`, `com.apple.springboard` and `com.apple.migration`).
+The seed changed from `27ec4e10…` to `5406d527…`, tweaks manifest
+`a62d5d80…` to `deacce95…` and manifest `f8320c5d…` to `a4c8bbd1…`.
+The collection and other 18 files matched. Verification also accepted the
+Nov 11 set (20 files, 17,859,859,715 bytes). The host unpacker handled xattrs,
+non-ASCII and 127-byte names and a link.
 
-### image build: the whole set in one process (2026-11-21)
-
-`oneios-tool image build` runs the retired `scripts/image/build.sh`'s steps in one process, as `prelink build` is `kernel/prelink/build.sh`:
-the phone has no bash, no apfs-fuse and no Python, and `serve` starts no program. `serve`'s `make-image` request is
-this (crate `crates/oneios-imagebuild`). The steps, in build.sh's order and with its checks:
-
-| Step | What | build.sh's |
-|---|---|---|
-| `check` | the profile (`image profile --shell`, `--members`), the inputs that are there, the kernel's inputs, the set folder (absent or empty), and **one** room check for everything the build writes (`serve`: one `space` event). What the tool cannot do is refused here, before anything is fetched or written (`not-ported`: nothing since 2026-11-21, the AEA decryption and the root tweaks are in it) | the tool and input checks at its top |
-| `directory`, `download` | `image fetch` of the profile's members into INDIR (resumable; a member that is there and whole is not fetched again; an AEA whose decrypted image `record-plain` recorded is not fetched) | `oneios-tool build fetch` before it |
-| `decrypt` | the AEA images into their plain images (`aea_decrypt` of oneios-image, since 2026-11-21: the key from Apple's key service kept in INDIR/.aea-keys/, the profile's `plain_sha256`, resumable; only this step's progress, no steps or room of its own), then `record-plain` and the `.aea` removed; a UDIF member (`udif = true`, iOS 16's OS image, since 2026-11-23) into its raw APFS image the same way (`udif-raw`: `<member>.raw`, the table's CRC-32 and `plain_sha256` checked), then `record-plain` and the `.dmg` removed | `oneios-tool image aea-decrypt` in fetch.sh (`ipsw fw aea` before 2026-11-21) |
-| `place` | the images and trust files into the set: hard links where the folder allows, else copies (`put`); each volume must pass `apfs-info` | `put`, `apfs-info` |
-| `data` | the OS volume's `/private/var` copied out with **our APFS reader** (`src/data.rs`), with tree-copy's meta file: the same folders (0700), files (0600, both times the source's whole seconds), links and meta entries, in tree-copy's order; the three xattrs that only say how APFS stores a file are left out, as tree-copy leaves them out | apfs-fuse (hdiutil on a Mac) and `tree-copy` |
-| `tweaks` | the root tweaks into the tree, the overlay and the owner rules: `oneios_tweaks::run_hook` ("image tweaks"), the OS volume read from `os.img` with our APFS reader; its record (`hook` `oneios-tool image tweaks`, `hook_sha256` of the tool's binary, `info`; no git) goes into the manifest. `--no-tweaks` (`"tweaks": false`) builds without them | the userland hook |
-| `seed` | `seed-pack` into `data.seed`; the overlay into `overlay/` | `seed-pack`, `cp -R` |
-| `kernelcache` | Apple's kernelcache member decoded (`im4p`), unless one is given (`--kernelcache`, the stage's `kb/kernelcache.macho`) | `kernel-inputs.sh` |
-| `kernel-check` ... `kernel-place` | `prelink build` of the runtime's `kernel/xnu.macho` with it: its sixteen steps, the audit and `stubs-check` before `kernel.kc` is taken (`audit` refuses); unless a `kernel.kc` is given (`--kernel-kc`) | `kernel/prelink/build.sh`, then `--kernel FILE` |
-| `manifest`, `verify` | `manifest` (the hash lists too) and `verify` of the set, every chunk, and every compressed file of the three volumes as iOS reads it (since 2026-11-23, "apfs-check") | the same |
-| `lists` | the stage's lists of the set (`SHA256  PATH` and `DEV:INODE:SIZE:MTIME PATH`, sorted, `manifest.json` included: what root's `receive` writes for an import), then the set into its folder | replacing `out/image/BUILD` |
-
-The image tool's commands run **in the process** (`oneios_image::run`, the standard output and error read back
-through a temporary file for the call: `src/cmd.rs`), so the files are the commands' own. A stop (a cancel, the heat
-and battery limits, the end of `serve`) or a failure removes what the build wrote: `WORK/build`, the set's files and
-the lists' new lines; the fetched members and the fetch's parts in INDIR stay (they are what a later run resumes).
-A `pause` holds the fetch's transfer at once and the build between any two steps.
-
-```sh
-oneios-tool image build PROFILE --indir DIR --out SET [--work DIR] [--no-fetch] [--source URL|FILE] [--resume] [--no-tweaks] \
-  (--kernel-kc FILE | --no-kernel | --xnu XNU (--kb KB | --repo CHECKOUT) [--kernelcache FILE|-]) [--sums-list F] [--ids-list F] [--keep-work] [-j N]
-# the PC: the v0.1.12 runtime's kernel, the pairing files as kernel/prelink/build.sh takes them, Apple's kernelcache decoded here
-oneios-tool image build 'profiles/ios-27.0.1-iPhone18,2.toml' --indir inputs/24A446 --out out/image/24A446-rust \
-  --no-tweaks --xnu RUNTIME/kernel/xnu.macho --repo . --kernelcache -
-```
-
-`--repo DIR` takes the pairing files of a OneiOS checkout (`kernel/unixnu/profiles/os/*-BUILD/profile.toml`,
-`kernel/prelink/reviewed-BUILD-v54.json`, `lead/` and `user/`, `pairs-BUILD.json`, `stubs-BUILD.json`, XnuPrelink as
-build.sh finds it); `--kb DIR` the stage's `kb/` as the OneOS app writes it (`profile.toml`, `reviewed.json`,
-`lead.json`, `user.json`, `pairs.json`, `stubs.json`, `match/`). Exit status: 0 done, 1 failed, 2 refused (the line
-says the code), 3 a wrong command line. The last lines say the set's files, bytes, the SHA-256 of `manifest.json`,
-`kernel.kc` and `data.seed`, the time and the peak memory (getrusage).
-
-**Compared (Linux PC, 2026-11-21; 20 CPUs, 30 GB RAM, NVMe, the images in the page cache).** Inputs: a hard-linked
-copy of `inputs/24A446` (the PC's own decrypted images: AEA is not in the tool yet), the v0.1.12 runtime package's
-`kernel/xnu.macho` (`326e2144...`), no root tweaks on both sides.
-
-| Way | Time | Peak memory | The set |
-|---|---|---|---|
-| `kernel/prelink/build.sh` (KERNEL= that xnu.macho), then `scripts/image/build.sh --kernel ... --no-hook --no-pack` | 15.0 s (the set; the prelink before it ~14 s) | not measured (no `time -v` on the box) | the reference |
-| `image build --no-fetch` (decodes the kernelcache, prelinks, builds) | 19.2 s, 53 s CPU | 1,066 MiB | **all 16 files the same SHA-256, `manifest.json` byte for byte, `kernel.kc` `276aadac...` = the prelink's** |
-| `image build` with the fetch from Apple's URL (the members there: the directory read and every member's CRC checked) | 29.8 s | 1,065 MiB | the same 16 files; `inputs.json` unchanged |
-| `serve` `make-image` with the app's keys and `"tweaks": false`, on a stand-in stage (the v0.1.12 runtime, the APK's `assets/kb/`, the members in `make/inputs`) | 37.6 s | | the same 15 files; `manifest.json` differs in one line, `profile.file`: the runtime package names the profile `ios-27.0.1-iPhone18-2.toml` (a package path has no comma), its SHA-256 is the same. One `space` event (need 3,202,307,260 bytes), the lists as `sums` reads them, `bye`: 1 thread, 0 children |
-| with the root tweaks: `scripts/image/build.sh --python-hook` (the frozen Python hook) against `image build --repo .` (the Rust tweaks via `oneios_tweaks::run_hook`, the OS volume read from `os.img`; image-hook's defaults from the checkout) | 25.2 s against 21.3 s | 1,061 MiB | **all 21 files but `manifest.json` the same SHA-256** (`data.seed` `27ec4e10...`, the five overlay files, `kernel.kc`); `manifest.json` differs only in the `tweaks` record: `hook` `oneios-tool image tweaks` and the binary's SHA-256 for `userland/image-hook` and its SHA-256, no `commit` and `dirty` (no git), `info.tool` |
-
-Disk: the images are hard links (no room); the set's own new files are `data.seed` (1,231,912,960 bytes),
-`kernel.kc` (96,206,848) and the hash lists; the work folder holds the copied tree (1.2 GB, removed after the seed),
-the seed, the decoded kernelcache (78 MB) and the prelink's work while they run. The room asked: 3.2 GB.
-**Not run on the phone.** The AEA decryption is `make-image`'s `decrypt` step since 2026-11-21 (the runs above had the
-PC's decrypted images). **From the encrypted
-members** (2026-11-21, the Linux PC): `image build PROFILE --indir DIR --no-fetch --no-tweaks --kernel-kc
-out/kernel/24A446/kernel.kc`, DIR holding the two `.aea` members fetched from Apple that day and the other members:
-the key fetched from Apple's key service for the OS image and taken from `DIR/.aea-keys/` for SystemOS, both
-decrypted to their pins, `verify` ok, 51.6 s, peak memory 1,041 MiB (the APFS copy's, not the decryption's);
-`os.img`, `systemos.img`, `app.img` (their chunk hash lists) and the trust files the same as `out/image/24A446`'s.
-On a stand-in IPSW whose OS and SystemOS members are AEA archives: `make_image_decrypts_the_aea_members_with_the_key_services_key`
-(with the fetch, and with `fetch` false and only the encrypted members there, which `--no-fetch` refused as
-missing inputs before).
-
-Tests: `tests/serve.rs` `make_image_*` (four, on a stand-in IPSW served by `rangeserve`: every refusal and that it
-writes nothing; one `space` event and the refusal when the room is short; pause, resume and cancel through the
-fetch, the next request going on from the part, and a failed step removing everything it wrote while the fetched
-members stay; the AEA members decrypted with a local key service's key, one `space` event, the decryption's progress
-under `decrypt` and no steps of its own); `oneios-imagebuild`'s unit tests (the prelink's step names, the shell values, base64, the times).
-
-### The image set without Python's bytes (2026-11-21)
-
-The owner let byte parity with the retired Python go on 2026-11-21: the JSON is serde_json's, the tars the `tar`
-crate's, the root tweaks' property lists the `plist` crate's ([todo_rust.md](../todo_rust.md) section 11 has every
-replacement and what was kept). Built on the Linux PC from `inputs/24A446` with the v0.1.12 runtime's
-`kernel/xnu.macho` (`326e2144...`), the root tweaks on, by the tool before the change (`e5cb74a`) and after it:
-
-```sh
-oneios-tool image build 'profiles/ios-27.0.1-iPhone18,2.toml' --indir inputs/24A446 --out SET --work WORK \
-  --no-fetch --xnu RUNTIME/kernel/xnu.macho --repo . --kernelcache -
-oneios-tool image verify SET
-```
-
-| | before (`e5cb74a`) | after |
-|---|---|---|
-| time, peak memory | 20.1 s, 1,019 MiB | 17.5 s, 1,018 MiB |
-| `data.seed` | `27ec4e10...`, 1,267,793,920 bytes | `5406d527...`, 1,265,063,424 bytes |
-| `kernel.kc` | `276aadac...` | `276aadac...` (its records the same but for the work folder's name) |
-| `manifest.json` | `f8320c5d...` | `a4c8bbd1...`: the seed's size and SHA-256, `tweaks.manifest.json`'s SHA-256 and the tool's own (`hook_sha256`) |
-| `overlay/userland/tweaks.manifest.json` | `a62d5d80...` | `deacce95...`: the SHA-256 of the three property lists below |
-| the other 18 files (the images, the hash lists, the trust files, `boot-contract.json`, `report.json`, `report.txt`, `owner-trust.json`, `xnuhost.conf`) | | the same SHA-256 |
-| `image verify` | ok, 22 files | ok, 22 files |
-
-The two seeds hold the same tree: GNU tar lists the same 20,851 entries in both (names, modes, numeric owners, sizes,
-times, link targets), no entry has xattrs, and unpacked the files are the same except the three binary property lists
-the tweaks write (`mobile/Library/Preferences/.GlobalPreferences.plist`, `com.apple.springboard.plist`,
-`com.apple.migration.plist`): other bytes from the `plist` crate's writer (same size), the same values (read back with
-the `plist` crate, a dictionary's order not counted). No property list of the seed or the overlay holds `&quot;` or
-`&apos;`. The seed of the unit test (`seed::tests::build`: a name that is not ASCII, one of 127 bytes, xattrs, a link)
-unpacks with `oneios-seed` built for the PC (`cc userland/helpers/oneios-seed.c`) to the same tree.
-
-**A set built before still works.** Nothing re-derives a manifest or a seed and compares bytes: `image verify`,
-`phone image-check`, the fork's verifier and xnuhost parse `manifest.json` and compare values; the phone's Data store
-is matched by the seed's SHA-256 in the manifest of the set that is staged. With the new tool `image verify
-out/image/24A446` (the set of 2026-11-11, from the Python chain: 20 files, 17,859,859,715 bytes) and `image verify`
-of the "before" set both say ok. A new set's seed has another SHA-256, so the first boot of a newly staged set starts
-the phone's Data store over (docs/image-format.md section 5); restaging the old set keeps its store.
-
-**The PC boot of the new set** (docs/building.md section 5's command: `qemu-aarch64 -cpu cortex-a710` of the v0.1.12
-runtime's `bin/xnuhost --mode bench --image SET --kernel SET/kernel.kc`, a new Data store, `--cpus 8 --ram 4G`, under
-`timeout 900`; the box had a load of 7 to 22 from other agents' jobs): `OneiOS Data: seed verified: 6032 files
-(1252792964 bytes), 14818 folders, 1 links, 0 extended attributes` at +158 s (the 20,851 entries; oneios-seed read the
-new headers), SpringBoard running at +257 s, `guest ready: first frame
-(it has content)` at +372 s and `session/ready` written (the boot of the old set on 2026-11-21, release3: SpringBoard
-+217 s, ready +314 s, a box less loaded). No panic in the 900 s (`timeout` ended it: xnuhost `exit 0` on the signal), no jetsam kill; at the end lsd and
-rapportd were the busy processes (rapportd's busy loop is the open item of the release-kernel entry in
-docs/agents.md, seen with the old set too).
+A historical **emulated host boot** with a new store, 8 CPUs and 4 GiB logged
+`OneiOS Data: seed verified` at +158 s (6,032 files, 1,252,792,964 bytes,
+14,818 directories, one link, no xattrs), SpringBoard +257 s and
+`guest ready: first frame (it has content)` and `session/ready` +372 s.
+The earlier set reached SpringBoard +217 s and ready +314 s under lighter load.
+The 900 s timeout ended the run cleanly without panic or jetsam. `lsd` and
+`rapportd` remained busy. The `rapportd` loop was unresolved in both runs.
