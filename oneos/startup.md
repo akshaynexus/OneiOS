@@ -71,7 +71,10 @@ Both normal and failsafe returns remove the file.
 <a id="4a-the-session-mode-hosted-or-the-opt-in-android-takeover-2026-11-23"></a>
 ## Session mode and takeover
 
-App overrides (`ONEIOS_ENGINE` and `ONEIOS_SESSION_MODE`) take precedence. Otherwise
+App overrides (`ONEIOS_ENGINE` and `ONEIOS_SESSION_MODE`) take precedence.
+[CLI launch](../docs/build/phone.md#boot-an-installed-system) omits the optional mode and
+engine arguments to `oneios_root.sh switch`, including `ikernel-metal`.
+Without an override,
 the last setting wins across `image/xnuhost.conf`, `image/overlay/userland/xnuhost.conf`
 and `config/xnuhost.conf`, in that order. App `do_conf` and `oneios-tool phone conf`
 edit the mutable file outside the image. Some legacy manifests retain an overlay entry

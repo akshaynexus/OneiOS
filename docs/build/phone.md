@@ -21,8 +21,12 @@ and staging steps. **Stop if a check fails or proposes work outside the request.
    oneios-tool phone status
    ```
 
-2. Confirm the manager's engine, guest, build and readiness. Inspect any open session
-   before proceeding. With iOS stopped, run **all applicable** checks below.
+2. Confirm the engine, guest, session mode, build and readiness. Inspect any open session.
+   [CLI switching](../../tools/oneios-tool/crates/oneios-phone/src/phone.rs) sends only
+   `switch VERSION_CODE 1`. It omits app overrides for takeover, engine and `ikernel-metal`.
+   Check [configuration resolution](../../oneos/startup.md#session-mode-and-takeover).
+   If only the manager can preserve the requested selection, use its verified launch path.
+   Stop on disagreement or ambiguity. With iOS stopped, run all applicable checks below.
 
    | Installation | Checks |
    | --- | --- |
@@ -34,10 +38,11 @@ and staging steps. **Stop if a check fails or proposes work outside the request.
    authorized, supported target, specify its exact prefix, for example
    `export ONEIOS_IKERNEL_MODELS=SM-S938` for the Galaxy S25 Ultra. This guard applies to the CLI.
 
-3. Run `oneios-tool phone preflight`. Read the full output including any
-   `iKernel root needs preparation before takeover` reason. The [switch](../../runtime/scripts/oneios_switch.sh)
-   can report `PREFLIGHT OK` and still perform writes before stopping Android.
-   A later refusal does not undo them.
+3. For a matching CLI path, run `oneios-tool phone preflight`. It checks the top-level
+   `oneios_switch.sh`. Before launching, the manager can replace both switch and return
+   scripts from the verified runtime. Confirm the effective scripts and read any
+   `iKernel root needs preparation before takeover` reason. Even `PREFLIGHT OK`
+   can precede [writes](../../runtime/scripts/oneios_switch.sh) that a later refusal leaves in place.
 
    | Preparation result | Effect of switching |
    | --- | --- |
@@ -47,7 +52,7 @@ and staging steps. **Stop if a check fails or proposes work outside the request.
    | `V54 guest update` | Replaces guest components. Confirm update scope and [backups](v54.md#update-a-stopped-native-v54-root) first. |
    | `interrupted V54 selection` | Recovery of a root and disk exchange. Preserve both pairs and the journal. Stop before recovery. |
 
-4. If the checks confirm the requested boot needs no other changes, run
+4. Only for a confirmed CLI boot with no unexpected changes, run
    `oneios-tool phone switch`. Use `oneios-tool phone log --follow --markers` to confirm
    a first frame. Verify input and the requested behavior separately. A switch acknowledgment
    only means startup began.
@@ -67,10 +72,15 @@ Return to discard session mounts. [Persistent updates](v54.md) are separate.
 
 ## Set the built-in speaker level
 
-With iOS stopped, `oneios-tool phone ios-volume` reads the built-in speaker level.
-Record it before setting a percentage (0–100). For silent playback use
-`oneios-tool phone ios-volume 0` and verify the live route and `ikernel: volume 0.00`.
-Restore the saved value after return. Bluetooth, AirPlay, ringer and Android levels are independent.
+After native iOS returns (`control/state=returned`), `oneios-tool phone ios-volume`
+reads the [existing preference](../../tools/oneios-tool/crates/oneios-phone/src/ios_volume.rs)
+in the standard `ikernel-root`. Save the value first. Writes accept whole percentages
+0–100 only. Preserve the original separately before changing a fractional level, or skip
+the change if you cannot restore it exactly.
+
+For an authorized mute test, use `oneios-tool phone ios-volume 0`. Verify the live route
+and `ikernel: volume 0.00`. Restore and read back the saved value after return.
+Bluetooth, AirPlay, ringer and Android levels are independent.
 
 ## First iKernel switch on iPhone18,2 24B156
 

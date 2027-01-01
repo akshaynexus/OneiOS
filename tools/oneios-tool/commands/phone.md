@@ -43,7 +43,10 @@ sentinel uses both volume keys for 1.5 seconds and normally returns by reboot.
    `interrupted V54 selection` means recovery and `V54 guest update` can replace components.
    These differ from routine storage or Android label refresh. [Stop before a switch](native.md#preparation)
    if the work exceeds the request. A later refusal does not undo preparation.
-2. Run `oneios-tool phone switch` only for a requested start. The launcher uses BusyBox
+2. Run `oneios-tool phone switch` only when the CLI resolves the requested guest,
+   engine and mode. It sends no app-only overrides. Check the
+   [actual launch path](../../../docs/build/phone.md#boot-an-installed-system).
+   The launcher uses BusyBox
    `setsid` and `oneios_root.sh switch VERSION_CODE 1`. It reads `com.akshaynexus.oneios`
    first, then legacy `com.fahadali.oneos`. `--version-code N` overrides that lookup.
    `@@REFUSED`, `@@ERROR` or `@@USAGE` fails with status 1. `@@OK switch` or a new
