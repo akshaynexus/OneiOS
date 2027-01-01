@@ -1,0 +1,108 @@
+diff --git a/graphics/arcturus/include/arcturus-engine/pm4.hpp b/graphics/arcturus/include/arcturus-engine/pm4.hpp
+index 004dcf6..03596f3 100644
+--- a/graphics/arcturus/include/arcturus-engine/pm4.hpp
++++ b/graphics/arcturus/include/arcturus-engine/pm4.hpp
+@@ -119,4 +119,26 @@ private:
+     std::vector<uint32_t> words_;
+ };
+ 
++// A7xx-only primitives for the A750 command path. These do not select a renderer.
++// Values are from Mesa adreno_pm4.xml and the A7xx freedreno_gpu_event.h table.
++enum class A7xxCacheEvent : uint8_t {
++    kInvalidateDepth = 0x18,
++    kInvalidateColor = 0x19,
++    kCleanResolve = 0x1a,
++    kCleanDepth = 0x20,
++    kCleanColor = 0x21,
++    kCleanUche = 0x31,
++    kInvalidateUche = 0x33,
++};
++
++// These events carry no writeback payload on A7xx. An event is not a barrier by itself:
++// the caller owns event ordering and the stream's completion wait.
++void a7xxCacheEvent(Stream& stream, A7xxCacheEvent event);
++// Select the render thread and disable concurrent binning before programming BR-only registers.
++void a7xxSelectRenderOnly(Stream& stream);
++// RB_DONE_TS in USER_32B mode writes value (not a clock sample) after the render backend is done.
++// The caller must provide owned GPU memory and wait for the value before consuming the result.
++// A zero/unaligned address is rejected without appending anything.
++bool a7xxWriteRenderDoneWord(Stream& stream, uint64_t address, uint32_t value);
++
+ }  // namespace arcturus::engine::pm4
+diff --git a/graphics/arcturus/src/pm4.cpp b/graphics/arcturus/src/pm4.cpp
+index 84d1c9d..710126f 100644
+--- a/graphics/arcturus/src/pm4.cpp
++++ b/graphics/arcturus/src/pm4.cpp
+@@ -120,4 +120,32 @@ void Stream::packet(uint32_t opcode, const uint32_t* words, uint32_t count) {
+     append(words_, type7(opcode, count), words, count);
+ }
+ 
++namespace {
++constexpr uint32_t kThreadControl7 = 0x17;
++constexpr uint32_t kEventWrite7 = 0x46;
++constexpr uint32_t kRenderThread7 = 1;
++constexpr uint32_t kDisableConcurrentBin7 = 1u << 27;
++constexpr uint32_t kRenderBackendDone7 = 0x16;
++constexpr uint32_t kEventWriteEnabled7 = 1u << 27;
++}  // namespace
++
++void a7xxCacheEvent(Stream& stream, A7xxCacheEvent event) {
++    const uint32_t payload = uint32_t(event);
++    stream.packet(kEventWrite7, &payload, 1);
++}
++
++void a7xxSelectRenderOnly(Stream& stream) {
++    const uint32_t payload = kRenderThread7 | kDisableConcurrentBin7;
++    stream.packet(kThreadControl7, &payload, 1);
++}
++
++bool a7xxWriteRenderDoneWord(Stream& stream, uint64_t address, uint32_t value) {
++    if (address == 0 || (address & 3u) != 0) return false;
++    // USER_32B and EV_DST_RAM are zero in CP_EVENT_WRITE7.
++    const uint32_t payload[] = {kRenderBackendDone7 | kEventWriteEnabled7, uint32_t(address),
++                                uint32_t(address >> 32), value};
++    stream.packet(kEventWrite7, payload, 4);
++    return true;
++}
++
+ }  // namespace arcturus::engine::pm4
+diff --git a/graphics/arcturus/validation/pm4_test.cpp b/graphics/arcturus/validation/pm4_test.cpp
+index d3780e8..21226aa 100644
+--- a/graphics/arcturus/validation/pm4_test.cpp
++++ b/graphics/arcturus/validation/pm4_test.cpp
+@@ -92,3 +92,35 @@ TEST(memcpy_layout_is_mesas) {
+     CHECK_EQ(w[4], 0x55667788u);     // DST_LO
+     CHECK_EQ(w[5], 0x11223344u);     // DST_HI
+ }
++
++TEST(a7xx_cache_events_use_generation_specific_event_ids_without_writeback) {
++    Stream s;
++    a7xxCacheEvent(s, A7xxCacheEvent::kCleanColor);
++    a7xxCacheEvent(s, A7xxCacheEvent::kCleanDepth);
++    a7xxCacheEvent(s, A7xxCacheEvent::kCleanResolve);
++    a7xxCacheEvent(s, A7xxCacheEvent::kInvalidateColor);
++    a7xxCacheEvent(s, A7xxCacheEvent::kInvalidateDepth);
++    a7xxCacheEvent(s, A7xxCacheEvent::kCleanUche);
++    a7xxCacheEvent(s, A7xxCacheEvent::kInvalidateUche);
++    CHECK(s.words() == (std::vector<uint32_t>{
++        mesaPkt7(0x46, 1), 0x21, mesaPkt7(0x46, 1), 0x20, mesaPkt7(0x46, 1), 0x1a,
++        mesaPkt7(0x46, 1), 0x19, mesaPkt7(0x46, 1), 0x18, mesaPkt7(0x46, 1), 0x31,
++        mesaPkt7(0x46, 1), 0x33,
++    }));
++}
++
++TEST(a7xx_render_only_selects_br_and_disables_concurrent_binning) {
++    Stream s;
++    a7xxSelectRenderOnly(s);
++    CHECK(s.words() == (std::vector<uint32_t>{mesaPkt7(0x17, 1), 0x08000001}));
++}
++
++TEST(a7xx_rb_done_enables_aligned_32_bit_writeback) {
++    Stream s;
++    CHECK(!a7xxWriteRenderDoneWord(s, 0, 0xdecafbad));
++    CHECK(!a7xxWriteRenderDoneWord(s, 0x9857654322ull, 0xdecafbad));
++    CHECK(s.words().empty());
++    CHECK(a7xxWriteRenderDoneWord(s, 0x9857654320ull, 0xdecafbad));
++    CHECK(s.words() == (std::vector<uint32_t>{mesaPkt7(0x46, 4), 0x08000016,
++                                              0x57654320, 0x98, 0xdecafbad}));
++}

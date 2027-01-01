@@ -1,0 +1,118 @@
+diff --git a/graphics/arcturus/include/arcturus-engine/render.hpp b/graphics/arcturus/include/arcturus-engine/render.hpp
+index e6b658b..ffcee5e 100644
+--- a/graphics/arcturus/include/arcturus-engine/render.hpp
++++ b/graphics/arcturus/include/arcturus-engine/render.hpp
+@@ -667,6 +667,15 @@ bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass&
+                   bool afterFetch = false, pm4::Stream* statics = nullptr, bool staticsCached = false);
+ void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& options = Options{});
+
++// FD750-only sysmem pass boundaries, for the standalone renderer under development.
++// Caller must have initialized FD750 static/attribute state and must not interleave
++// a GMEM pass. Neither function submits packets or modifies the legacy encoder.
++// An unsupported chip or invalid completion word leaves the stream untouched.
++bool beginFd750Sysmem(pm4::Stream& stream, uint64_t chipId);
++bool endFd750Sysmem(pm4::Stream& stream, uint64_t chipId, bool depthWritten,
++                    uint64_t completionWord, uint32_t seqno);
++
++
+ // A pass with no draw: the batch start, the pass begin, the Clear's fill, the tail. What -[MTLRenderCommandEncoder
+ // endEncoding] needs for an encoder that recorded nothing; any load action but kClear is refused (nothing to write).
+ bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why,
+diff --git a/graphics/arcturus/src/render.cpp b/graphics/arcturus/src/render.cpp
+index 4a94363..fd2c041 100644
+--- a/graphics/arcturus/src/render.cpp
++++ b/graphics/arcturus/src/render.cpp
+@@ -2313,6 +2313,48 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
+
+ void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) { passTail(stream, table, o, pass.depth != nullptr); }
+
++namespace {
++bool fd750SysmemChip(uint64_t chipId) {
++    // Exact KGSL and virtio FD750 rows from freedreno_devices.py. Do not accept
++    // all A7xx chips: the CCU cache layout below is specific to this device.
++    return chipId == 0x43051401 || chipId == 0x43051400;
++}
++}  // namespace
++
++bool beginFd750Sysmem(pm4::Stream& stream, uint64_t chipId) {
++    if (!fd750SysmemChip(chipId)) return false;
++    using Event = pm4::A7xxCacheEvent;
++    pm4::a7xxSelectRenderOnly(stream);
++    // Unknown prior CCU state: clean before invalidating, per tu6_emit_flushes.
++    pm4::a7xxCacheEvent(stream, Event::kCleanColor);
++    pm4::a7xxCacheEvent(stream, Event::kCleanDepth);
++    pm4::a7xxCacheEvent(stream, Event::kInvalidateColor);
++    pm4::a7xxCacheEvent(stream, Event::kInvalidateDepth);
++    pm4::a7xxCacheEvent(stream, Event::kInvalidateUche);
++
++    // fd6_calc_gmem_cache_offsets: full caches, depth at zero, color after
++    // six 256 KiB depth banks. A7xx COLOR_OFFSET lives in bits 23..31,
++    // in 4 KiB units. This is the pipelined cache register, not RB_CCU_CNTL.
++    constexpr uint32_t kFd750ColorOffset = 6 * 256 * 1024;
++    constexpr uint32_t kFd750CcuCacheCntl = (kFd750ColorOffset >> 12) << 23;
++    stream.registers(0x88e5, &kFd750CcuCacheCntl, 1);
++    return true;
++}
++
++bool endFd750Sysmem(pm4::Stream& stream, uint64_t chipId, bool depthWritten,
++                    uint64_t completionWord, uint32_t seqno) {
++    // Do not append a partial tail on an invalid address or the zero reset value.
++    if (!fd750SysmemChip(chipId) || completionWord == 0 || (completionWord & 3u) || !seqno) return false;
++    using Event = pm4::A7xxCacheEvent;
++    pm4::a7xxCacheEvent(stream, Event::kCleanColor);
++    if (depthWritten) pm4::a7xxCacheEvent(stream, Event::kCleanDepth);
++    pm4::a7xxCacheEvent(stream, Event::kCleanUche);
++    stream.waitForIdle();
++    // The caller still owns the BO and must wait for the actual transport fence
++    // before reading this marker or exposing the surface. No CP busy-wait here.
++    return pm4::a7xxWriteRenderDoneWord(stream, completionWord, seqno);
++}
++
+ void flushCcu(pm4::Stream& stream, uint64_t table, bool cacheFlush) {
+     stream.waitForIdle();
+     const uint64_t ts = table + kTableTimestampsAt;
+diff --git a/graphics/arcturus/validation/render_test.cpp b/graphics/arcturus/validation/render_test.cpp
+index 27c4c04..e249cbd 100644
+--- a/graphics/arcturus/validation/render_test.cpp
++++ b/graphics/arcturus/validation/render_test.cpp
+@@ -7290,3 +7290,40 @@ TEST(gmem_fd750_aligned_height_never_exceeds_its_tile_limit) {
+     CHECK(p.binH <= 2032u);
+     CHECK(p.rows * p.binH > area[3]);
+ }
++
++
++TEST(fd750_sysmem_boundaries_have_ordered_packets_and_cache_layout) {
++    for (uint64_t chip : {0x43051400ull, 0x43051401ull}) {
++        pm4::Stream stream;
++        CHECK(render::beginFd750Sysmem(stream, chip));
++        stream.nop(); // Draw packets are inserted here by a separate encoder.
++        CHECK(render::endFd750Sysmem(stream, chip, true, 0x9857654320ull, 23));
++        CHECK(stream.words() == (std::vector<uint32_t>{
++            0x70970001, 0x08000001,
++            0x70460001, 0x21, 0x70460001, 0x20,
++            0x70460001, 0x19, 0x70460001, 0x18, 0x70460001, 0x33,
++            0x4088e501, 0xc0000000,
++            0x70108000,
++            0x70460001, 0x21, 0x70460001, 0x20, 0x70460001, 0x31,
++            0x70268000, 0x70460004, 0x08000016, 0x57654320, 0x98, 23,
++        }));
++    }
++}
++
++TEST(fd750_sysmem_boundary_rejections_are_atomic_and_color_only_omits_depth) {
++    pm4::Stream stream;
++    stream.nop();
++    auto before = stream.words();
++    CHECK(!render::beginFd750Sysmem(stream, 0x06030500));
++    CHECK(!render::endFd750Sysmem(stream, 0x06030500, false, 0x4000, 1));
++    CHECK(!render::endFd750Sysmem(stream, 0x43051401, false, 0, 1));
++    CHECK(!render::endFd750Sysmem(stream, 0x43051401, false, 0x4001, 1));
++    CHECK(!render::endFd750Sysmem(stream, 0x43051401, false, 0x4000, 0));
++    CHECK(stream.words() == before);
++    stream.clear();
++    CHECK(render::endFd750Sysmem(stream, 0x43051401, false, 0x4000, 1));
++    CHECK(stream.words() == (std::vector<uint32_t>{
++        0x70460001, 0x21, 0x70460001, 0x31, 0x70268000,
++        0x70460004, 0x08000016, 0x4000, 0, 1,
++    }));
++}

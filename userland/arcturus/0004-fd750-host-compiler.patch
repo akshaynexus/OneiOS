@@ -1,0 +1,212 @@
+# Select the real FD750 IR3 target in an isolated host-only compiler smoke test.
+diff --git a/graphics/arcturus/Makefile b/graphics/arcturus/Makefile
+index 70e4762..ae341ea 100644
+--- a/graphics/arcturus/Makefile
++++ b/graphics/arcturus/Makefile
+@@ -87,2 +87,19 @@ test: $(HOSTOUT)/tests $(if $(strip $(MESA)),$(KERNEL_BC))
+
++# This does not change the renderer or produce an interchangeable device library.
++ifneq ($(strip $(MESA)),)
++FD750_SMOKE_KERN = out/host/kernels/fill_id.bc out/host/kernels/tri_color_vs.bc out/host/kernels/tri_color_fs.bc
++$(HOSTOUT)/compiler-fd750: $(HOST) validation/compiler_fd750.cpp $(wildcard include/arcturus-engine/*.hpp) $(MESA_BUILD)/src/compiler/air/libair.a
++	@mkdir -p $(dir $@)
++	$(CXX) $(CXXFLAGS) -DARCTURUS_ENGINE_HOST_FD750_COMPILER -DARCTURUS_ENGINE_CACHE_BUILD='"fd750-validation"' -pthread -o $@ $(HOST) validation/compiler_fd750.cpp $(HOSTLIBS)
++
++.PHONY: test-fd750-compiler
++test-fd750-compiler: $(HOSTOUT)/compiler-fd750 $(FD750_SMOKE_KERN)
++	$(HOSTOUT)/compiler-fd750 $(FD750_SMOKE_KERN)
++else
++.PHONY: test-fd750-compiler
++test-fd750-compiler:
++	@echo "test-fd750-compiler requires MESA=1 with the HakiOS AIR/IR3 host libraries" >&2
++	@exit 1
++endif
++
+ tsan:
+diff --git a/graphics/arcturus/include/arcturus-engine/compiler.hpp b/graphics/arcturus/include/arcturus-engine/compiler.hpp
+index 446c793..50635b0 100644
+--- a/graphics/arcturus/include/arcturus-engine/compiler.hpp
++++ b/graphics/arcturus/include/arcturus-engine/compiler.hpp
+@@ -116,2 +116,5 @@ struct CompiledProgram {
+ bool hasCompiler();
++// The chip written into this compiler build's IR3 device row, independent of the live renderer.
++uint32_t compilerChipId();
++
+
+diff --git a/graphics/arcturus/src/c_api.cpp b/graphics/arcturus/src/c_api.cpp
+index d407448..4017406 100644
+--- a/graphics/arcturus/src/c_api.cpp
++++ b/graphics/arcturus/src/c_api.cpp
+@@ -334,2 +334,6 @@ void bootProgressFrom(Transport& t) {
+ arcturus_engine_device* arcturus_engine_open(void) {
++    if (compilerChipId() != a6xx::kChipId) {
++        failed("this compiler-only build cannot open a live GPU");
++        return nullptr;
++    }
+ #ifdef __APPLE__
+diff --git a/graphics/arcturus/src/compiler.cpp b/graphics/arcturus/src/compiler.cpp
+index bcbf364..08786e0 100644
+--- a/graphics/arcturus/src/compiler.cpp
++++ b/graphics/arcturus/src/compiler.cpp
+@@ -1,2 +1,3 @@
+ #include "arcturus-engine/compiler.hpp"
++#include "arcturus-engine/a6xx.hpp"
+
+@@ -28,3 +29,2 @@
+ #include "util/ralloc.h"
+-#include "arcturus-engine/a6xx.hpp"
+ #endif
+@@ -33,2 +33,13 @@ namespace arcturus::engine {
+
++// The FD750 target is a host compiler-only build. Do not use the old renderer's
++// A635 packets with the shaders it produces. 0x43051401 is the SM8650 KGSL id
++// in the pinned Mesa device table (also used by the A750 floor test).
++uint32_t compilerChipId() {
++#ifdef ARCTURUS_ENGINE_HOST_FD750_COMPILER
++    return 0x43051401u;
++#else
++    return a6xx::kChipId;
++#endif
++}
++
+ namespace {
+@@ -133,3 +144,3 @@ struct ThreadCompiler {
+         id.gpu_id = 0;
+-        id.chip_id = a6xx::kChipId;
++        id.chip_id = compilerChipId();
+         // A framebuffer fetch (nir_texop_txf_ms_fb) through the FS's own texture table, at the slot after its last
+@@ -143,3 +154,4 @@ struct ThreadCompiler {
+         glsl_type_singleton_init_or_ref();
+-        compiler = ir3_compiler_create(nullptr, &id, fd_dev_info_raw(&id), &options);
++        if (const auto* info = fd_dev_info_raw(&id))
++            compiler = ir3_compiler_create(nullptr, &id, info, &options);
+     }
+@@ -1502,3 +1514,3 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
+     if (theCompiler() == nullptr) {
+-        refuse(why, "ir3 has no compiler for chip 0x06030500");
++        refuse(why, "ir3 has no compiler for the selected chip");
+         return nullptr;
+@@ -1589,7 +1601,13 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
+ // its 66 to 103 first compiles again. Without the define, the old key: a build is its own.
++#ifdef ARCTURUS_ENGINE_HOST_FD750_COMPILER
++#define ARCTURUS_CACHE_TARGET_SUFFIX ":fd750-43051401"
++#else
++#define ARCTURUS_CACHE_TARGET_SUFFIX ""
++#endif
+ #ifdef ARCTURUS_ENGINE_CACHE_BUILD
+-const char* const kCacheBuild = ARCTURUS_ENGINE_CACHE_BUILD;
++const char* const kCacheBuild = ARCTURUS_ENGINE_CACHE_BUILD ARCTURUS_CACHE_TARGET_SUFFIX;
+ #else
+-const char* const kCacheBuild = __DATE__ " " __TIME__;
++const char* const kCacheBuild = __DATE__ " " __TIME__ ARCTURUS_CACHE_TARGET_SUFFIX;
+ #endif
++#undef ARCTURUS_CACHE_TARGET_SUFFIX
+
+@@ -1793,3 +1811,3 @@ bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionCon
+                              std::vector<uint8_t>* mask, std::string* why) {
+-    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06030500");
++    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for the selected chip");
+     // the function's NIR as a specialisation starts from (the kept translation of the module), nothing folded
+@@ -2007,3 +2025,3 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
+     if (theCompiler() == nullptr) {
+-        refuse(why, "ir3 has no compiler for chip 0x06030500");
++        refuse(why, "ir3 has no compiler for the selected chip");
+         return nullptr;
+@@ -2276,3 +2294,3 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
+     if (theCompiler() == nullptr) {
+-        refuse(why, "ir3 has no compiler for chip 0x06030500");
++        refuse(why, "ir3 has no compiler for the selected chip");
+         return nullptr;
+diff --git a/graphics/arcturus/validation/compiler_fd750.cpp b/graphics/arcturus/validation/compiler_fd750.cpp
+new file mode 100644
+index 0000000..ddcdfda
+--- /dev/null
++++ b/graphics/arcturus/validation/compiler_fd750.cpp
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: MIT
++// Compile synthetic AIR through the real FD750 compiler. Do not open a GPU.
++#include "arcturus-engine/arcturus_engine.h"
++#include "arcturus-engine/compiler.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++
++using namespace arcturus::engine;
++
++namespace {
++
++std::vector<uint8_t> bitcode(const char* path) {
++    std::ifstream file(path, std::ios::binary);
++    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++}
++
++int fail(const char* label, const std::string& why = {}) {
++    std::fprintf(stderr, "%s: %s\n", label, why.c_str());
++    return 1;
++}
++
++struct Scratch {
++    std::filesystem::path path;
++    ~Scratch() {
++        std::error_code ec;
++        std::filesystem::remove_all(path, ec);
++    }
++};
++
++} // namespace
++
++int main(int argc, char** argv) {
++    if (argc != 4)
++        return fail("expected a compute, vertex, and fragment AIR module");
++    if (compilerChipId() != 0x43051401u || !hasCompiler() ||
++        std::string(compilerBuild()) != "fd750-validation:fd750-43051401")
++        return fail("the native FD750 IR3 compiler is not selected");
++    if (arcturus_engine_open() != nullptr ||
++        std::string(arcturus_engine_error()) != "this compiler-only build cannot open a live GPU")
++        return fail("compiler-only build did not refuse a live renderer");
++
++    std::string arm = (std::filesystem::temp_directory_path() / "arcturus-fd750-XXXXXX").string();
++    if (!mkdtemp(arm.data()))
++        return fail("cannot create an isolated shader cache");
++    Scratch scratch{arm};
++    if (setenv("ARCTURUS_ENGINE_CACHE", arm.c_str(), 1) ||
++        unsetenv("ARCTURUS_ENGINE_CACHE_SEED"))
++        return fail("cannot select an isolated shader cache");
++
++    const auto csAir = bitcode(argv[1]), vsAir = bitcode(argv[2]), fsAir = bitcode(argv[3]);
++    if (csAir.empty() || vsAir.empty() || fsAir.empty())
++        return fail("missing AIR test input");
++    std::string why;
++    const auto cs = compileAir(csAir.data(), csAir.size(), &why);
++    if (!cs || cs->words.empty())
++        return fail("FD750 compute compilation", why);
++    std::shared_ptr<CompiledStage> vs = compileStage(vsAir.data(), vsAir.size(), &why);
++    if (!vs || vs->words.empty())
++        return fail("FD750 vertex compilation", why);
++    std::shared_ptr<CompiledStage> fs = compileStage(fsAir.data(), fsAir.size(), &why);
++    if (!fs || fs->words.empty())
++        return fail("FD750 fragment compilation", why);
++    const auto pipe = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
++    if (!pipe)
++        return fail("FD750 stage link", why);
++
++    const auto cached = compileStageCached(fsAir.data(), fsAir.size());
++    if (!cached || cached->words != fs->words)
++        return fail("FD750 cached fragment differs");
++    const auto kernelAgain = compileAir(csAir.data(), csAir.size(), &why);
++    if (!kernelAgain || kernelAgain->words != cs->words)
++        return fail("FD750 cached kernel differs", why);
++    unsigned stages = 0, kernels = 0;
++    for (const auto& entry : std::filesystem::directory_iterator(scratch.path)) {
++        stages += entry.path().extension() == ".stage";
++        kernels += entry.path().extension() == ".kernel";
++    }
++    if (stages != 2 || kernels != 1)
++        return fail("the native compiler did not populate both shader caches");
++    std::printf("FD750 (0x%08x): compute %zu words, vertex %zu, fragment %zu; link and cache passed\n",
++                compilerChipId(), cs->words.size(), vs->words.size(), fs->words.size());
++    return 0;
++}

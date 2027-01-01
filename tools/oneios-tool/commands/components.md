@@ -48,6 +48,12 @@ of tiann/iauth's `idroid_fairplayd` uses the MIT iOSStore submodule under
 `userland/fairplay/`. The kit, runtime release and native staging use
 `oneios-fairplayd` or `addons/oneios-fairplayd`.
 
+## Build guest arcturus
+
+`oneios-tool build guest arcturus --guest-source PATH` runs the host fixture against the patched guest
+ticket handlers. PATH is `DroidVMVirtioGpu3D.cpp` with the V2 ticket patch from the experimental
+[Arcturus port](../../../userland/arcturus/README.md) applied.
+
 ## Build gunyah
 
 The [Galaxy S25 build](../../../docs/gunyah.md#the-build-in-order) ports Cris's

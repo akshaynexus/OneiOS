@@ -25,6 +25,10 @@ compilers but share the hosted transport.
    xnuhost calls the renderer in-process and submits to KGSL. For non-KGSL
    render nodes see the [Xclipse path](a56-gpu.md).
 
+The experimental [Arcturus connection](../userland/arcturus/README.md) treats a change to the MSM shared
+async-error counter as a failed draw even when the transport fence retires. It closes off further use of
+that context rather than presenting stale output. This does not change the shipping Metal path.
+
 ## 2. Host side (`runtime/xnuhost`)
 
 | Implementation | Responsibility |

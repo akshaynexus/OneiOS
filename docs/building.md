@@ -121,6 +121,10 @@ with the release number. Include APK fields when applicable.
 
 [Prepare the guest toolchain and plug-ins](build/guest.md).
 
+To run the experimental Arcturus ticket host fixture, use
+`oneios-tool build guest arcturus --guest-source PATH` after applying the ticket
+patch to the pinned guest source (see [Arcturus](../userland/arcturus/README.md)).
+
 ## 10. Rust tools (`oneios-tool`)
 
 See the [CLI reference](../tools/oneios-tool/README.md) for syntax and
