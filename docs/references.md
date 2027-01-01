@@ -1,4 +1,18 @@
-# External references: kernels and drivers that fit OneiOS's hardware
+# External references
+
+## Apple Music compatibility
+
+These are upstream reports and comparison projects. Neither is a build dependency or
+evidence of FairPlay playback on OneiOS. See [OneiOS limitations](../README.md#known-issues).
+
+- [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) targets macOS 27.3 on the
+  Xiaomi Pad 6S Pro 12.4 (SM8550). The project reports working Apple Music through
+  MusicBridge (EME) and describes native FairPlay as a separate option.
+- [cheditx/apple-music-rust](https://github.com/cheditx/apple-music-rust) is a Rust desktop
+  player for Apple Music subscribers on Windows and Linux. Its README describes playback
+  support but does not document which FairPlay or SAP components are implemented in Rust.
+
+## Kernel and driver survey
 
 Survey date: 2026-11-10. Owner of this file: the references agent. Fetch the pinned repos with
 `scripts/setup/get-references.sh` (`-l` lists them and their state; `external/` is git-ignored).
