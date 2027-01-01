@@ -420,14 +420,16 @@ fn open_package_appmount(flags: c_int) -> Sys {
 
 /// The microphone FIFOs beside the root (kernel/bsd.cpp open_microphone): `mic-pcm.fifo` carries 48 kHz stereo S16LE
 /// from xnuhost's mic link (ikernel_host/mic_link.rs) and `mic-demand.fifo` the driver's one-byte requests, one per
-/// input cycle. xnuhost makes both (0600, its own uid) before ikernel starts; iDroidAudio.driver opens them once, at
-/// its Initialize, and publishes the `DigitalMic` input device only when both opened. Guest processes share the host
+/// input cycle. xnuhost makes both (0600, its own uid). The driver probes again after unplug and publishes
+/// `DigitalMic` only while both FIFOs are present. Guest processes share the host
 /// uid, so only the audio server (audiomxd) of an iPhone gets them, read-only PCM and read-write demand, non-blocking.
 fn open_microphone(flags: c_int, demand: bool) -> Sys {
     let r = open_microphone_fifo(flags, demand);
-    // The driver looks once per boot and only says so in iOS's own log: one line here for each end.
+    // The volume reader retries every half second, including with the mic disabled.
+    // Keep each change in status visible without repeating the same failure forever.
+    static LAST: [AtomicU32; 2] = [const { AtomicU32::new(u32::MAX) }; 2];
     let exe = unsafe { cbuf(&*crate::g_exe_path.get()) };
-    if exe == c"/usr/libexec/audiomxd" {
+    if exe == c"/usr/libexec/audiomxd" && LAST[demand as usize].swap(r.err as u32, Ordering::Relaxed) != r.err as u32 {
         let end = if demand { c"demand" } else { c"pcm" };
         let state = if r.err == 0 { c"opened" } else { c"REFUSED: iOS has no microphone" };
         logf!("ikernel: mic: audiomxd: %s %s (errno %d)", end.as_ptr(), state.as_ptr(), r.err as c_int);
@@ -4293,6 +4295,17 @@ mod tests {
                 let mut st = zeroed::<libc::stat>();
                 assert_eq!(fstat(fd, &mut st), 0);
                 assert!(!private_mic_fifo(&st, getuid().wrapping_add(1)));
+                std::fs::remove_file(&fifo).unwrap();
+                assert_eq!(fstat(fd, &mut st), 0);
+                let mut guest = zeroed::<d::stat64_>();
+                d::stat_from_linux(&st, &mut guest);
+                assert_eq!(guest.nlink, 0, "mic_sync must see the withdrawn endpoint");
+                assert_eq!(open_device(flags).err, d::ENOENT_ as _);
+                assert_eq!(mkfifo(file.as_ptr(), 0o600), 0);
+                let replacement = open_device(flags);
+                assert_eq!(replacement.err, 0);
+                assert_ne!(replacement.v0 as c_int, fd);
+                assert_eq!(close(replacement.v0 as c_int), 0);
                 assert_eq!(close(fd), 0);
                 assert_eq!(chmod(file.as_ptr(), 0o644), 0);
                 assert_eq!(open_device(flags), denied);

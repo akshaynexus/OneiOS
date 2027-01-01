@@ -2970,11 +2970,36 @@ static bool speaker_record(int fd, const void *data, size_t size) {
 static int gSpeaker = -1;"#,
         "speaker descriptor",
     )?;
-    // Report which endpoint failed without recording audio content or exposing
-    // microphone access to other processes.
-    let source = replace_once(
-        &source,
-        r#"  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    // The hot-plug driver retries missing endpoints from the volume reader. Report
+    // startup failures once and let mic_sync publish and retire the descriptors.
+    let source = if source.contains("static void mic_sync(bool notify)") {
+        let source = replace_once(
+            &source,
+            "  if (mic < 0) return;",
+            r#"  if (mic < 0) {
+    if (!notify) mic_open_failed("PCM", errno);
+    return;
+  }"#,
+            "hot-plug microphone PCM",
+        )?;
+        let source = replace_once(
+            &source,
+            "  if (dem < 0 || !mic_fd_linked(mic)) {",
+            r#"  if (dem < 0 || !mic_fd_linked(mic) || !mic_fd_linked(dem)) {
+    if (!notify && dem < 0) mic_open_failed("demand", errno);"#,
+            "hot-plug microphone demand",
+        )?;
+        replace_once(
+            &source,
+            "      UInt32 n = --gIOClients[kInput];",
+            "      UInt32 n = --gIOClients[kInput];\n      if (n == 0) gStoppedHostTime[kInput] = mach_absolute_time();",
+            "unplugged microphone clock stop",
+        )?
+    } else {
+        // Keep the pre-hot-plug driver usable with --src.
+        replace_once(
+            &source,
+            r#"  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (gMic >= 0) {
     gDemand = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (gDemand < 0) {
@@ -2982,7 +3007,7 @@ static int gSpeaker = -1;"#,
       gMic = -1;
     }
   }"#,
-        r#"  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            r#"  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (gMic < 0) {
     mic_open_failed("PCM", errno);
   } else {
@@ -2996,8 +3021,9 @@ static int gSpeaker = -1;"#,
   }
   os_log(gLog, "device 'DigitalMic': %{public}s",
          mic_available() ? "input ready for publication (device 7, stream 6)" : "input not published");"#,
-        "microphone endpoints",
-    )?;
+            "microphone endpoints",
+        )?
+    };
     let source = replace_once(
         &source,
         "if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);",
@@ -3243,8 +3269,8 @@ fn patch_audio_mic(source: &str) -> Result<String> {
         ),
         (
             "mic gain helper",
-            "static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n",
-            concat!("static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n", "@MIC_GAIN@", "@MIC_SOURCES@"),
+            "static bool mic_available(void) {",
+            "@MIC_GAIN@@MIC_SOURCES@\nstatic bool mic_available(void) {",
         ),
     ];
     for (what, from, to) in edits {
@@ -6198,6 +6224,41 @@ int main(void) {
         let ran = built.success() && Command::new(dir.join("mic")).status().unwrap().success();
         let _ = fs::remove_dir_all(&dir);
         assert!(ran);
+    }
+
+    #[test]
+    fn hotplug_audio_keeps_publication_and_clocks_with_the_driver() {
+        let source = audio_source();
+        let (header, rest) = source.split_once("static bool mic_available(void)").unwrap();
+        let (_, tail) = rest.split_once("static const Format kFormat").unwrap();
+        let hotplug = format!(
+            r#"{header}static bool mic_available(void) {{ return atomic_load(&gMicPublished); }}
+static void mic_sync(bool notify) {{
+  int mic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (mic < 0) return;
+  int dem = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  if (dem < 0 || !mic_fd_linked(mic)) {{
+    if (dem >= 0) close(dem);
+    close(mic);
+    return;
+  }}
+  atomic_store(&gMicPublished, true);
+}}
+static void stop_unplugged(void) {{
+      UInt32 n = --gIOClients[kInput];
+}}
+static const Format kFormat{tail}"#
+        );
+        let patched = patch_audio_mic(&patch_audio_driver(&hotplug).unwrap()).unwrap();
+        assert!(patched.contains("return atomic_load(&gMicPublished);"));
+        assert!(patched.contains("if (!notify) mic_open_failed(\"PCM\", errno);"));
+        assert!(patched.contains("if (!notify && dem < 0) mic_open_failed(\"demand\", errno);"));
+        assert!(patched.contains("!mic_fd_linked(dem)"));
+        assert!(patched.contains("if (n == 0) gStoppedHostTime[kInput] = mach_absolute_time();"));
+        assert!(patched.contains("mic_gain((int16_t*)mainBuffer"));
+        assert!(patched.contains("gSpeakerFormat = kStereoFormat;"));
+        assert_eq!(patched.matches("atomic_store(&gMicPublished, true);").count(), 1);
+        assert!(patch_audio_driver(&hotplug.replace("if (mic < 0) return;", "")).is_err());
     }
 
     #[test]
