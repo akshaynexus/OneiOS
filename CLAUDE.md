@@ -1,191 +1,184 @@
 # Working on OneiOS
 
-Goal: iOS 27 (iPhone18,2, 27.0.1 `24A446`) booted next to One UI on a rooted Galaxy S24 Ultra (SM-S928, SM8650,
-KernelSU), switched to and back the way OneOS switches Androids. XNU runs as a Linux process (xnuhost) on One UI's
-kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs/architecture.md),
-[docs/building.md](docs/building.md).
+OneiOS runs iOS alongside One UI. The Galaxy S24 Ultra is the primary test phone.
+Check [current support](README.md), [architecture](docs/architecture.md) and
+[build instructions](docs/building.md) for the device, engine and build you are changing.
 
-## The owner's rules (read these first)
+## Fixes and verification
 
-> **Fix, do not only probe (2026-11-15).** Every attempt (a commit, a phone boot, a helper's task) is a **fix**, or a
-> fix plus a lasting debugging tool. Never a change that only adds log lines or switches "to see on the next boot".
-> 1. Start from the logs we already have: `out/session-logs/`, iOS's own log (`oneios-tool phone pull-log`,
->    `oneios-tool ioslog`), `xnuhost.log` (`oneios-tool log summary`), the `oneios-cpu`, `oneios-top`, `oneios-mem`,
->    `thermal` and `perf:` lines. Trace the fault to its cause in the code.
-> 2. Fix the cause in our code. Look for leaks, busy loops, polling without a sleep, the same event sent again and
->    again (iOS redraws or asks again), work repeated per frame or per key, and slow paths (a syscall here costs about
->    70 us, a page fault about 30 us: 20-30 times an iPhone).
-> 3. In the handoff, say what the fix changes, which host tests ran and which phone log lines prove it.
->
-> A lasting tool (an `oneios-tool` command, a cheap log line that stays on) is fine; a one-boot probe is not. Give
-> this rule to every helper you start. Do not leave a task half done: finish it, or say exactly what is left.
+1. Start with existing evidence in `out/session-logs/`, the iOS log and `xnuhost.log`.
+   Trace symptoms to code. For performance issues, check for leaks, busy loops, repeated events,
+   redundant redraws and per-frame or per-key work.
+2. Fix the cause. Add durable diagnostics alongside a fix when useful. Do not spend a commit,
+   helper task or phone boot solely on temporary instrumentation.
+3. Run relevant host checks, build the affected components and update their docs in the same commit.
+   Use `runtime/host-tests.sh`, `kernel/tests/host.sh` and applicable unit tests.
+   Skip QEMU boots (including `QEMU=1` and bench boots) unless the owner requests them.
+4. Report the change, host checks and remaining work. For each phone tested, give the model,
+   build and relevant log lines. Otherwise say **not booted** and list what to stage and how to verify it.
 
-> **iOS's RAM is never swapped (2026-11-15).** Fixed, locked RAM (`ram-giveback=0`, prefault, `mlock`) at the most
-> that fits, all CPU cores, no caps of ours on the GPU; keep only the headroom the way back needs
-> (`ram-session-reserve`).
+| Decision | Evidence required |
+| --- | --- |
+| Fix or close an issue | Phone testing is optional unless explicitly requested. Use the issue criteria below. |
+| Verify runtime behavior | Use an authorized phone. Host tests alone cannot establish device behavior. |
+| Ship a changed S24 Ultra default | Compare baseline and candidate boots on the phone using `frame:`, `touch:` and `thermal:` logs. Without that comparison, retain the current default. |
+| Change public device status | Use a phone boot with a public source. Follow the tracker rules below. |
 
-> **No `sleep`, no `until`/`for` wait loops (2026-11-22).** Start a long job (build, host tests, kernel build, copy)
-> with a background task and wait for its completion notice; follow a live log with `oneios-tool phone log --follow`
-> under a filter. Never a polling loop, in the foreground or the background.
+## Protect the return to One UI
 
-> **Follow long jobs via logs, not polling (2026-11-25).** Use the environment's job monitor when available.
-> Read the result and exit status before reporting success or failure.
+- Root phone tools must restore what they change. Keep `xnuhost` and helpers in their namespace
+  and cgroup. Never grab side keys (`event0`, `event2`, `event4`), lower OOM scores, write to
+  `/sys/power`, reboot or use realtime scheduling outside the exception below. See [the interface](oneos/interface.md).
+- In Android takeover on every device, battery temperature **≥55 °C** must request return to One UI
+  and hold CPU at **60% or lower** until return. Preserve stricter caps. Test the latched limit and
+  return with a cool case and with another cap active. Keep this enabled in all defaults.
+  Any exception requires an explicit user opt-out.
+- Keep guest RAM fixed, prefaulted and locked (`ram-giveback=0`, `mlock`). Allocate what fits
+  after `ram-session-reserve`. Use all CPU cores and avoid project GPU caps. Preserve thermal safeguards.
 
-> **Report live progress with `akcode-progress` when AK Code is available (2026-12-27).** When running under AK Code
-> (`T3CODE_PROGRESS_URL`, `AKCODE_PROGRESS_URL`, or `T3CODE_THREAD_ID` is set), run long-running `oneios-tool`
-> commands (`build`, `release`, `phone stage|pull-data|gsi flash`, `fwprep`) with progress reporting active — use the
-> default or `--progress text` (`oneios-tool build --progress text ...`, `oneios-tool release ... --progress text`) and
-> preserve the `T3CODE_*` / `AKCODE_*` environment variables so live stages, percentages, and ETAs stream automatically
-> to AK Code and emit throttled `[oneios progress]` lines on `stderr`. Do not pass `--progress off`, `--progress json`,
-> `--quiet`/`-q`, `--json`, or `AKCODE_PROGRESS=0` unless machine-readable output is required. Wire any new
-> long-running Rust subcommand or subprocess wrapper through `oneios_common::progress` (`akcode-progress`) rather than
-> running silent ad-hoc shell loops.
+### Realtime scheduling exception
 
-> **Always skip the tests lane in releases (2026-12-11).** Build releases with
-> `oneios-tool release VERSION --skip-tests`: host tests are run and fixed separately before the release,
-> never as a release lane. The runtime lane's own package and auth add-on checks still run.
+Only `--mode ikernel` may run iOS-designated realtime threads (Mach time-constraint or realtime
+`USER_INTERACTIVE`) at `SCHED_FIFO` 1–40. Only the return guard may run above that band, at FIFO 50.
+Enforce `RLIMIT_RTPRIO`, drop `CAP_SYS_NICE`, set `RLIMIT_RTTIME` to 200 ms and never write
+`sched_rt_runtime_us`. Disable with `ikernel-realtime=0`. See
+[realtime.rs](runtime/xnuhost/src/ikernel_host/realtime.rs).
 
-> **No qemu boots: test on the phone (2026-11-24).** Do not boot the kernel or the runtime under qemu (the 25-minute
-> test-kernel or `--mode bench` boots) to check a change, unless the owner asks for it. Run the fast host tests
-> (`runtime/host-tests.sh`, whose qemu `boot` part now runs only with `QEMU=1`; `kernel/tests/host.sh`, unit tests),
-> build, and test directly on the phone attached to this machine (`adb devices -l`, `oneios-tool phone`): the phone is
-> the test. If no phone is currently attached, say "not booted" in the handoff and list what to stage and the proof lines.
+## Runtime and kernel changes
 
-> **Device testing is non-mandatory for issue fixes; close fixed issues automatically (2026-12-21).** Do not block
-> fixing or closing issues on device/phone testing unless the owner explicitly asks for device testing in that session.
-> When a PR fixes issues, include GitHub closing keywords (`Closes #N` / `Fixes #N`) in the PR description so merging
-> closes them automatically. In PRs, technical docs and handoffs, distinguish host tests from phone boots.
-> Name the devices tested and include the evidence for each result.
+- Enable validated fixes in the applicable device or backend defaults so existing installs benefit
+  on update. Preserve explicit settings. Avoid new settings or image rebuilds unless necessary.
+  Provide a switch or documented rollback for risky changes. The S24 Ultra release check applies
+  to runtime config, display, Metal switches and capability flags.
+- Get owner approval before disabling a working capability or downgrading a shipping backend.
+  Releases default to `metal2vulkan-rt`. Publishing legacy `624bab3` also requires `ONEIOS_ALLOW_LEGACY_METAL=1`.
+- Run per-frame processing on the GPU. If CPU work is unavoidable, split scans, hashes, blits,
+  conversions and shader or buffer processing across workers such as `COPY_POOL`.
+- Put hosted kernel changes in numbered `#if XNU_HOSTED` patches. Fix panic causes and document
+  any assertion removal in the patch. Gate optional and diagnostic hooks **at the call site**
+  before evaluating arguments, casting or dereferencing IOKit or XNU pointers.
+- Keep upstream patches separate and ordered, including through rebases and conflict resolution.
+  Have `oneios-tool` fetch or reuse the pinned series, skip changes already upstream and identify
+  which patches local adaptations replace. Verify clean application from the pinned base before
+  committing or pushing. Combined diffs belong only in ignored build output.
+- For binary or hypervisor analysis, summarize the relevant symbols and selector chains. Omit raw disassembly dumps.
 
-> **Galaxy A series and iKernel (2026-12-27).** OneiOS does not officially support iKernel on Samsung Galaxy
-> A-series phones. During issue triage, including after releases, check the model, engine, latest comments and
-> linked PRs. Reply once that the device is unsupported and close individual A-series iKernel reports and
-> support requests as **not planned**. Verify the closure and unlink the issue. A community boot or an
-> automatic profile alone does not establish support.
->
-> Keep a report open when a project PR is adding support for that model. Review support PRs on their merits.
-> Once a support PR lands, check what it covers before applying this rule. Assess hosted XNU, mixed-device
-> trackers and bugs affecting supported phones separately. If the device or engine is unclear, check the
-> evidence before closing.
+## Builds and tooling
 
-> **Review open issues after every release (2026-12-26).** Once the release is public, automatically review all
-> open GitHub issues in this repository, including older reports. Read each report and its latest comments.
-> Compare the reported device, engine, build and symptoms with the fixes in the published tag and the assets
-> actually shipped, including the app revision when relevant. A commit on `main` or a mention in a changelog
-> alone is insufficient. Recheck the issue before closing it.
->
-> Close fully resolved reports as completed without asking again. Keep partially addressed reports, uncertain
-> matches, regressions reported on the new build and ongoing tracking issues open. Verify each closure on GitHub
-> and follow the T3 linking rules below. In the handoff, link closed issues to their fixes and briefly explain
-> what remains open. Keep this review out of the public release notes.
+- Use a supported local host or a runner you control. Never search for maintainer machines.
+  Only if an existing `gh api --hostname github.com user --jq .login` succeeds as exactly
+  `akshaynexus`, prefer suitable local Linux, then the configured Linux runner over Tailscale.
+  Use the configured Mac for macOS work. Use only endpoints already authorized for this session.
+  Do not install `gh`, sign in or switch accounts to activate this preference.
+- Check free space on the target volume before kernel builds or large copies. Preview cleanup
+  with `./clean.sh`. Preserve active jobs, uncommitted changes and rollback files.
+- Use `oneios-tool build all --profile 24B156` for a full build with that profile, or
+  `oneios-tool build <component>` for one stage. Implement new build steps in Rust under
+  `tools/oneios-tool`. Support both paths and route GUI builds through `build all`.
+  Include components by default and document opt-outs. Share caches and artifacts, build each
+  component once and use all CPUs unless `JOBS` or `--jobs` limits them.
+- Keep invocation, validation, staging and packaging in Rust. Migrate callers and remove obsolete
+  launchers in the same change. Use POSIX shell only for auxiliary scripts and `oneios-tool json`
+  for JSON. No Python in project files, CI or documented commands. Pinned dependencies may use it internally.
+- For supported apps, check `xtool sdk status` and `swift sdk list`. Prefer source builds with
+  the xtool Darwin SDK, Swift and Clang. Honor SDK overrides, document required alternatives
+  or prebuilts and verify the app bundle.
+- After each Rust edit run `cargo fmt --all` in each touched workspace. Run
+  `cargo fmt --all --check` before committing.
+- Keep Apple files and derivatives in ignored `inputs/` or `out/`. Never commit or release them.
+  Never send the owner's email to any service.
 
-> **No unbooted S24 Ultra default flips in releases (2026-11-29).** Never change an S24 Ultra default
-> (`runtime/xnuhost/src/config.rs`, `kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp`,
-> `userland/metal/rt/RtSwitches.inc`, `userland/metal/rt/bridge/src/abi/device.rs` capability flags) in a tagged release
-> without an A/B phone boot comparing `frame:`, `touch:`, and `thermal:` lines. Passing host tests does not justify
-> flipping a hardware default unbooted.
+### Long jobs
 
-> **Performance and reliability improvements ship enabled on update (2026-12-08).** Put improvements and fixes
-> in the applicable shipping device/backend defaults rather than leaving them opt-in indefinitely. Existing installs
-> should pick up the new behavior with the runtime update, without a new setting or image rebuild unless the change
-> actually requires one. Preserve explicit user settings; keep an off switch or documented rollback for higher-risk
-> changes, and record the devices and validation level in the handoff. Scope device-specific changes to the appropriate
-> profile. Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
+Run long jobs in the background with saved logs. Use the environment's completion notifications
+or `scripts/bg.sh NAME CMD` with tmux for persistent jobs. Follow filtered logs and verify the
+exit status. Do not poll or use sleep loops.
 
-> **Keep the battery safeguard on by default (2026-12-16).** In Android takeover, a battery reading at or above
-> 55 C must request return to One UI on every device and hold the 60% CPU ceiling (or a stricter cap) until
-> return. Never remove it or disable it in device defaults. Any future exception must require an explicit
-> user-set argument or config opt-out and preserve the default. Keep a regression test for the default return
-> and latched cap, including when the case is cool or another cap is already active.
+Under AK Code (`T3CODE_PROGRESS_URL`, `AKCODE_PROGRESS_URL` or `T3CODE_THREAD_ID`), preserve
+`T3CODE_*` and `AKCODE_*` variables. Keep default or `--progress text` output for long commands.
+Only suppress progress when machine-readable output requires it. Route new long-running commands
+and wrappers through `oneios_common::progress`.
 
-> **Owner approval before disabling capabilities or downgrading backends (2026-11-29).** Never disable a working
-> capability flag (`supportsExtendedXR10Formats`, etc.) or revert a release backend (`metal2vulkan-rt` -> legacy
-> `624bab3`) as a stopgap without asking the owner first. `oneios-tool release` defaults to `metal2vulkan-rt` and
-> refuses publishing legacy `624bab3` without `ONEIOS_ALLOW_LEGACY_METAL=1`.
+## Phone workflow
 
-> **Write short, categorized changelogs (2026-12-26).** For releases, tracker updates and user-facing summaries,
-> describe what changed for users and link each change to the relevant PR or commit whenever possible.
-> Keep host and device results in tracker updates and handoffs.
->
-> **Public GitHub release notes.** Write the main body in `docs/changelogs/v<VERSION>.md` and kit changes alone in
-> `docs/changelogs/sapd-kit-<VERSION>.md`. GitHub supplies the title. Use one sentence case `##` heading per relevant
-> topic and short, plain bullets with inline links. Keep important migration warnings and compatibility limits.
-> Omit emojis, duplicate headings, routine install or matching kit reminders, validation and phone status, test counts,
-> logs, checksums, build or CI metadata and raw commit lists.
-> Let the CLI add full comparison links. When an APK is present, it also adds one line for the Android updater
-> containing `versionName **<name>**, versionCode **<code>**`. Leave both out of the source files.
-> [Preview both bodies](docs/building.md#public-release-notes) with `oneios-tool release-notes` before publishing.
+1. Find the authorized phone with `adb devices -l` or `adb mdns services` on the connected host.
+   Use `oneios-tool phone`, `app` and `cycle`. For missing operations, document any direct adb
+   fallback and add CLI support.
+2. Save the previous kernel and its hash (`oneios-tool phone sums`). Stage runtime changes with
+   `oneios-tool phone stage runtime-asis DIR` and changed image files with
+   `oneios-tool phone manifest DIR --stage`. Include matching kernel hashes. Start with
+   `oneios-tool phone switch` and return with `oneios-tool phone return`.
+3. Use `oneios-tool phone conf` for session settings. The mutable
+   `/data/local/tmp/oneios/config/xnuhost.conf` overrides the legacy image overlay and needs
+   no manifest update. Remove diagnostic switches after testing the fix.
+4. Follow `oneios-tool phone log --follow --grep PATTERN`. Save host logs with
+   `oneios-tool phone log --save FILE` and collect iOS logs with `oneios-tool phone pull-log DIR`.
+   Analyze with `oneios-tool log summary` and `oneios-tool ioslog`. Pull the full store only
+   when needed. Avoid copying `data.img` for logs.
+5. Capture the GPU framebuffer with `oneios-tool phone screenshot --out PATH`
+   (`oneios_phone::snapshot::run`). Reserve `--photos` and `oneios_phone::screenshot::run`
+   for explicit tests of the iOS screenshot and Photos workflow.
 
-> **Run `cargo fmt` after every Rust edit (2026-12-08).** Immediately after modifying any Rust code, run
-> `cargo fmt --all` on each touched workspace (`runtime`, `tools/oneios-tool`, `tools/oneios-gui`, `tools/sapd`) using
-> the repo's `rustfmt.toml` (`max_width = 120`, `use_small_heuristics = "Max"`), and verify `cargo fmt --all --check`
-> passes before committing so `runtime/host-tests.sh` (`lint`) and CI never fail on formatting drift.
+## Git and collaboration
 
-> **No emojis in `README.md` or docs (2026-12-08).** Never put emojis in `README.md`, `scripts/tracker/sync-readme.sh`,
-> or project documentation. Keep status tables concise, professional, and plain text (`Works`, `In progress`,
-> `Not working`, etc.).
+- Split independent work among parallel helpers on the same branch and worktree. Assign disjoint
+  files. Use a separate worktree only for isolation. Apply the same verification rules to isolated work.
+  Run host tests before merging. Archive interrupted work, including untracked files,
+  before cleanup. Remove the temporary worktree and branch after merge.
+- Review each diff. Commit only your paths with `git commit -- <paths>`. Never use `git add -A`
+  or include someone else's changes. Before pushing to `main`, rebase onto or merge current `origin/main`.
+- For [device forks](docs/forks.md), follow [CONTRIBUTING.md](CONTRIBUTING.md). Target
+  `akshaynexus/OneiOS` on `main` and isolate device changes behind a profile or backend option.
+  Leave S24 Ultra defaults unchanged.
+- In T3 Code, link every issue you take on and PR you create, push to, review-fix or merge
+  (`link_issue`, `link_pull_request(s)`). Unlink closed issues and closed or merged PRs.
 
-> **Never do single-threaded GPU or frame-path work (2026-12-11).** Never put single-threaded per-frame CPU work
-> (such as full-frame pixel scans, tile hashing, blits, format conversions, or shader/buffer processing) on the GPU or
-> display hot path. Compute it directly on the GPU (Vulkan/KGSL/Metal) whenever possible, or split it across
-> multithreaded CPU workers (e.g. `COPY_POOL` / parallel strips) when CPU work is unavoidable — never single-threaded.
+## Releases
 
-> **Always use the direct GPU screenshot tool, never the in-iOS Photos chord (2026-12-30).** When capturing the
-> live iOS display from the host or inside `oneios-phone` tools/benchmarks, always use the direct GPU framebuffer
-> snapshot (`oneios-tool phone screenshot --out PATH`, backed by `oneios_phone::snapshot::run`). Never pass `--photos`
-> or call `oneios_phone::screenshot::run` (which injects the in-iOS screenshot button chord, flashes the screen, and
-> saves copies into iOS Photos) unless explicitly testing iOS's own screenshot/Photos workflow.
+1. Run and fix host tests separately. Check the S24 Ultra release requirement above.
+2. Before publishing, [preview both bodies](docs/building.md#public-release-notes) with
+   `oneios-tool release-notes`. Put main changes in `docs/changelogs/v<VERSION>.md` and
+   kit-only changes in `docs/changelogs/sapd-kit-<VERSION>.md`.
+3. Use `oneios-tool release VERSION --skip-tests`. Keep runtime package and auth add-on checks enabled.
+4. After publication, review all open issues using the rules below.
 
-- **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
-  diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
-  dereferencing any IOKit/XNU pointer (never pass `((IODataQueueInternal *) ...)->...` or `OSDynamicCast(...)` inside
-  an unguarded call site's argument list; enforced by `kernel/tests/host.sh` and `.github/scripts/check-invariants.sh`).
-- **Concise symbol/selector summaries for binary & hypervisor inspection (2026-11-29).** When analyzing Apple binaries
-  (`backboardd`, `SpringBoard`, dyld shared cache) or Samsung hypervisor/kernel interfaces, summarize symbol/selector
-  chains concisely—avoid large verbatim disassembly dumps and EL2/RKP bypass framing so automated safety classifiers do
-  not interrupt the session.
+Use short, user-facing bullets under sentence case `##` headings. Link each change to its PR
+or commit when possible. Keep migration warnings and compatibility limits. GitHub supplies the
+title and the CLI adds comparison links and APK updater metadata. Omit routine setup reminders,
+test and phone results, logs, checksums, build details, raw commit lists and issue triage.
 
-- **Never commit or push combined patches (2026-12-15).** Keep each logical change in a separate, reviewable
-  patch. Never squash a patch series into one diff, including during dependency updates, rebases or conflict
-  resolution. The `oneios-tool` build workflow must fetch or reuse the pinned upstream series and apply the
-  patches individually in a deterministic order. Keep local adaptations separate, record which upstream patches
-  they replace, and skip patches already included in the pinned source. If the workflow cannot apply the series,
-  fix the workflow or the affected individual patches. Verify the series applies cleanly from the pinned base
-  before committing or pushing. Any temporary combined diff must stay in ignored build output.
-- **Prefer xtool for cross-compilation.** When xtool and a compatible SDK are installed, use them to
-  cross-compile iOS and other supported apps from source. Check `xtool sdk status` and `swift sdk list`.
-  Keep app builds in `oneios-tool`, using the xtool Darwin SDK with Swift and Clang as appropriate.
-  Respect explicit SDK overrides. Document any target or component that still requires another toolchain
-  or a prebuilt dependency and verify the resulting app bundle.
-- **One Rust build interface (2026-12-04).** Every new build step and its orchestration belongs in the Rust
-  `tools/oneios-tool` crates. Do not add a Bash, Python, or second-language build entry point, and do not leave two
-  competing ways to build the same component. Each component must work both as a standalone
-  `oneios-tool build <component> ...` and through `oneios-tool build all` (included by default or with a documented
-  opt-out); the GUI's one-click build uses that same `build all` path. Share artifacts and caches, stream the common
-  phase/speed/ETA progress records, use all available CPUs by default (`JOBS`/`--jobs` can limit them), and never build
-  a component twice in one run. Pinned third-party build internals may remain in their upstream checkout, but OneiOS's
-  invocation, validation, staging and packaging belong to Rust. A compatibility launcher is temporary: migrate its
-  callers and retire it in the same change, with `docs/building.md` and `tools/oneios-tool/README.md` updated.
-- **No Python.** Retired 2026-11-21: no `.py` file, no `python3` in a script, CI or a doc's commands. Tools are
-  `oneios-tool` (Rust) or plain POSIX shell; JSON in a script is `oneios-tool json`. Only other projects' pinned code
-  (UniXNU, Droid-VM, Mesa) still runs Python inside the kernel and Metal builds (`tools/oneios-tool/todo_rust.md` 7).
-- **No Apple files in git or in releases.** IPSWs, cryptexes, kernelcaches, `kernel.kc`, the image set, device trees
-  and anything built from them stay in `out/` and `inputs/` (git-ignored). `oneios-tool build package` refuses them.
-- **The way back to One UI must always work.** xnuhost and its helpers never grab the side keys (event0, event2,
-  event4), run realtime threads, leave their namespace or cgroup, lower their OOM score, write under `/sys/power`, or
-  reboot (`oneos/interface.md`). Phone tools run as root beside One UI and restore what they change. The one
-  exception (owner decision 2026-12-12): realtime only in `--mode ikernel`, only for the threads iOS itself marks
-  realtime (Mach time-constraint, realtime USER_INTERACTIVE), SCHED_FIFO in the bounded band 1..40 (`RLIMIT_RTPRIO`,
-  `CAP_SYS_NICE` dropped), `RLIMIT_RTTIME` 200 ms, the kernel's RT throttling kept (`sched_rt_runtime_us` read, never
-  written), and xnuhost's return guard alone above the band (FIFO 50); `ikernel-realtime=0` turns it off
-  (`runtime/xnuhost/src/ikernel_host/realtime.rs`).
-- Do not send the owner's email address to any service.
+## Issues
 
-## Keep the docs up to date (same commit)
+- Include `Fixes #N` or `Closes #N` in PR descriptions for fully resolved issues.
+- After every public release, read every open report and latest comments, including older issues.
+  Match the device, engine, build and symptoms to the published tag and shipped assets, including
+  the app revision. A changelog entry or commit on `main` alone is insufficient.
+- Recheck before closing. Close confirmed fixes as completed. Keep partial fixes, uncertain matches,
+  regressions on the new build and active trackers open. Verify closures and report links to fixes
+  and reasons for leaving issues open.
+- **Galaxy A-series iKernel** is unsupported unless a merged support PR covers the model.
+  Check the engine, model, comments and linked PRs. Keep reports open during active support PRs
+  and review those PRs on merit. Otherwise reply once and close individual unsupported requests
+  and reports as **not planned**. Community boots and automatic profiles do not establish support.
+  Assess hosted XNU, mixed trackers and supported-device bugs separately. Resolve uncertainty first.
 
-A change is not done until the docs that describe it say so, in the same commit. Never leave a doc describing
-behaviour that is gone or a command that no longer works. Write facts: the exact commands, what was tested and what
-not; mark guesses as guesses.
+## Public device tracker
+
+Follow [the tracking guide](.claude/skills/track/SKILL.md) and the saved `auto`, `ask` or `off`
+preference in `~/.config/iosonand/agent-prefs.json` for [iOSOnAnd](https://hackios.appaiproxy.com).
+Use `akshaynexus/OneiOS` and `s24-ultra` for this port. Forks use their own phone and
+[generic tracker guide](skills/iosonand/SKILL.md).
+
+- After pushing the boot evidence, use `status-set` for each changed area with the observation,
+  device, date and public commit or doc. Ask before changing manual states or posting any media.
+- Read `cli.mjs` before first use. Use gist proof (`node cli.mjs login`), never `login --token`.
+  If `whoami` returns 401, skip the update and tell the owner to run `/track` once.
+  Do not upload personal details or Apple files.
+
+## Documentation
+
+Update affected docs with the code. Give working commands and separate verified results from
+assumptions. Keep status tables plain and concise. No emojis in docs, README or its sync script.
 
 | You changed | Update |
 |---|---|
@@ -204,106 +197,3 @@ not; mark guesses as guesses.
 | The runtime package, releases, CI, the `app/` submodule | `docs/releases.md` (and `oneos/interface.md` for the fork's ABI) |
 | `oneios-tool` (any command) | `tools/oneios-tool/README.md`, `docs/building.md` section 10 (phone and cycle: sections 6 and 7) |
 | A reference repo or pin | `docs/references.md`, `scripts/setup/get-references.sh` |
-
-## The build host and long jobs
-
-- **Default for contributors:** build and test on your own supported local machine or a runner you control.
-  Follow [Building OneiOS](docs/building.md) for platform requirements. Do not search for, contact, or
-  assume access to the maintainer's machines. If a job requires hardware or tooling you do not have,
-  run the checks you can and report what you could not verify.
-- **Optional maintainer preference (only for `akshaynexus`):** check the active GitHub.com account in
-  the current shell. Apply the preference below only if `gh` is installed, the request succeeds, and
-  the login is exactly `akshaynexus`. Otherwise keep the contributor default. Do not sign in, switch
-  accounts, or install `gh` to activate this preference.
-
-  ```sh
-  if command -v gh >/dev/null 2>&1 &&
-      oneios_login="$(gh api --hostname github.com user --jq .login 2>/dev/null)" &&
-      [ "$oneios_login" = akshaynexus ]; then
-      # The maintainer preferences below apply.
-      :
-  fi
-  ```
-
-  - For Linux build and test jobs, use the current machine if it is already a suitable Linux host.
-    Otherwise use the maintainer's configured Linux runner over Tailscale when it is available and
-    authorized. Use the configured macOS machine for macOS-specific tooling or other work it supports;
-    either machine may already be the current local machine. Use only endpoints already configured
-    and authorized for this session. The GitHub login check does not grant access to a machine or phone.
-  - Run device tests from whichever authorized host actually sees the test phone in `adb devices -l`.
-    If no suitable machine or phone is available, report the limitation rather than assuming a host.
-- **Build entry points:** `oneios-tool build all --profile 24B156` for the complete flow, or standalone
-  stages such as `oneios-tool build kernel --profile 24B156 --out <name>`, `build runtime`, `build guest`,
-  `build image` and `build package`. See [Building OneiOS](docs/building.md) and the
-  [prelink guide](kernel/prelink/README.md). Check free space on the actual build volume before a
-  kernel build or large copy. Avoid copying the sparse `data.img` just to read logs.
-- For long jobs, save output to a log and verify the exit status. Use the environment's job monitor
-  if available, or `scripts/bg.sh NAME CMD` on a host with tmux for jobs that must outlive the session.
-  Preview cleanup with `./clean.sh` and preserve active builds, uncommitted work, and rollback artifacts.
-
-## The phone
-
-Use an authorized test phone connected to your chosen host via `adb` (USB or wireless; check `adb devices -l` and
-`adb mdns services`) and `oneios-tool phone` (`status`, `switch --version-code N`, `return`, `stage
-runtime|runtime-asis|image`, `manifest DIR --stage`, `conf show|push|set|unset|clear`, `sums`, `log [--follow] [--grep] [--pen]`, `pull-log`,
-`display-restart`, `touch`, `pen`, `backlight`, `cpu`, `hw`, `procs`), `oneios-tool app` and `cycle`. Use adb only where the CLI has
-no command yet (say so, and add the command).
-
-- **Screenshots:** always use the direct GPU snapshot (`oneios-tool phone screenshot --out PATH`, i.e. `snapshot::run`
-  in Rust); never use `--photos` / `screenshot::run` (in-iOS button chord + Photos copy) unless specifically testing
-  iOS's screenshot UI.
-- **Logs:** `oneios-tool phone pull-log DIR` (iOS's log of a boot in seconds, beside an open session, with
-  `ioslog health`, `ioslog keyboard` and `ioslog haptics`); `phone log --save FILE` for `xnuhost.log`; then `oneios-tool log summary`,
-  `log stacks`, `log gpu|cpu|display|perf|pen`. `phone pull-data` (the whole store) only when the store itself is needed.
-- **A test boot:** stage the runtime (`phone stage runtime-asis DIR` for a copy of the phone's runtime with new
-  binaries) and the image's changed files (`phone manifest DIR --stage`, e.g. `kernel.kc`, `kernel.kc.hashes`),
-  then `phone switch`; keep the kernel you replace (its sha256 in `phone sums`) so you can stage it back.
-- **Settings of a session** live in the separate mutable config `/data/local/tmp/oneios/config/xnuhost.conf` (edited
-  via `oneios-tool phone conf set|push|unset|clear`, outside `image/` and `manifest.json` so changing them never needs
-  `phone manifest --stage` or breaks verification), overriding any legacy `image/overlay/userland/xnuhost.conf`. The
-  kernel's debugging switches (`oneios-ubt=`, `oneios-sysfail=`) are lasting tools: use them in a boot that tests a
-  fix, and take them out of the config again after.
-
-## Several agents and helpers
-
-- **Link the PRs and issues you work on in T3 Code (2026-12-25).** When working in T3 Code, link every PR you create,
-  push to, review-fix or merge into, and every issue you take on, to the thread (`link_pull_request(s)`, `link_issue`).
-  Once a linked PR is merged or closed, or a linked issue is closed, unlink it from the thread
-  (`unlink_pull_request(s)`, `unlink_issue`) so the thread shows only the open work.
-- **Parallelize multi-part work on the same worktree/branch (2026-11-30).** Once the work is figured out and involves
-  more than one independent part, split it across parallel subagents working on the **same worktree and branch** (with
-  disjoint file/module ownership so edits do not collide) instead of doing parts sequentially one by one or creating
-  duplicate worktrees.
-- Commit with a pathspec only (`git commit -- <paths>`), never `git add -A`; never commit another agent's hunks.
-  `git pull --rebase origin main` (or fetch and merge) before `git push origin main`.
-- A standalone helper that needs isolation may work in its own worktree and branch, then merge into `main` after host
-  tests pass (and a phone boot, when it changes what runs on the phone) and remove its worktree and branch.
-- **Preserve uncommitted patches before worktree cleanup (2026-11-29).** When a helper or subagent stops early on spend
-  or rate limits (or an unexpected error), archive its uncommitted work (`git status`, `git diff`) before removing its
-  worktree so follow-up agents do not have to reconstruct patches from transcripts.
-- Kernel changes go under `#if XNU_HOSTED` as a numbered patch in the series. Fix the cause of a panic; never silence
-  an assert without a reason written in the patch.
-- Forks for other phones send pull requests to `akshaynexus/OneiOS` `main` ([CONTRIBUTING.md](CONTRIBUTING.md)); keep
-  device code behind a backend option or a per-device profile, never change the S24 Ultra defaults. `docs/forks.md`
-  maps the forks.
-
-## The iOSOnAnd tracker (2026-11-24)
-
-The public per-phone status of every iOS-on-Android port is on the iOSOnAnd tracker
-(<https://hackios.appaiproxy.com>). This repo is tracked as `akshaynexus/OneiOS`, phone `s24-ultra`, maintained by
-the owner. The `/track` skill (`.claude/skills/track/SKILL.md`) has the commands and the rules.
-
-- **Agents update it.** As the owner chose at the setup (`auto`, `ask` or `off`, asked once and kept in
-  `~/.config/iosonand/agent-prefs.json`; the `/track` skill): when a phone boot proves an area works, or shows it
-  broken or changed (boot, touch, wifi, gpu, thermal, audio, ...), update that area's state with `status-set`: what was seen, the phone, the date, and a
-  public source (the pushed commit or doc that records the boot). Do it after the docs are pushed. A change that is
-  only built or host-tested changes no state.
-- **Only claim what the repo or a log shows.** Ask the owner before you change a state the owner set by hand.
-- **Ask before posting any image or video** to the tracker (`media-upload`, `--photo`, `update` with files), whatever
-  the setting.
-- **The skill for other ports:** `skills/iosonand/SKILL.md` is the generic `iosonand-tracker` skill (canonical copy at
-  `https://hackios.appaiproxy.com/SKILL.md`; link it from a fork's CLAUDE.md or AGENTS.md).
-- **Sign in with the gist proof only** (`node cli.mjs login`); never `login --token`. Read `cli.mjs` before the first
-  run. No email address, no personal detail, no Apple file in anything sent to the tracker.
-- Not signed in on this machine (`whoami` gives 401): skip the update and tell the owner to run `/track` once.
-- A contributor who ports a phone (CONTRIBUTING.md "Add a device") is pointed at `/track` for their own fork and phone.
