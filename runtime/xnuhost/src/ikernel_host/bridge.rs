@@ -430,6 +430,13 @@ impl Bridge {
             }
         }
         let mut bo = bright::Options::from_env();
+        if std::env::var_os("ONEIOS_NO_ALS").is_none()
+            && onebridges::hw::host_read("", "").is_ok_and(|f| f.model.starts_with("SM-G998"))
+        {
+            // Galaxy S21 Ultra's under-display TMD4912 ALS feeds back screen luminance into iOS CoreBrightness,
+            // causing physical backlight oscillation even with True Tone and Auto-Brightness disabled.
+            bo.no_als = true;
+        }
         bo.aot_enable &= self.paths.touch_wake != WakePolicy::Disabled;
         if self.paths.pen_enabled && PenReader::probe_present() {
             bo.pen_ic = true;
@@ -852,6 +859,13 @@ enum SysfsTorch {
 
 impl SysfsTorch {
     fn probe(root: &str) -> Option<Self> {
+        // Samsung devices with a dedicated s2mpb02 flash IC (`torch-sec1`) alongside unused Qualcomm PMIC
+        // `led:torch_N` / `led:switch_N` nodes (e.g. SM-G998U1) route the physical rear LED through `rear_flash`.
+        let sec_torch = join_sysfs(root, "/sys/class/leds/torch-sec1/brightness");
+        let rear_flash = join_sysfs(root, SYSFS_SAMSUNG_REAR_FLASH);
+        if Path::new(&sec_torch).is_file() && is_writable_file(&rear_flash) {
+            return Some(Self::RearFlash { path: rear_flash, active: false });
+        }
         let has_switch_file =
             SYSFS_TORCH_SWITCHES.iter().any(|dir| Path::new(&join_sysfs(root, &format!("{dir}/brightness"))).is_file());
         if has_switch_file {

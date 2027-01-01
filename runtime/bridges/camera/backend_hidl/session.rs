@@ -753,6 +753,7 @@ const MANAGER: &CStr = c"android.hidl.manager@1.0::IServiceManager";
 const MANAGER_GET: u32 = 1;
 const MANAGER_ADD: u32 = 2;
 const SENSOR_MANAGER: &CStr = c"android.frameworks.sensorservice@1.0::ISensorManager";
+const DISPLAY_CONFIG_2_0: &CStr = c"vendor.display.config@2.0::IDisplayConfig";
 /// `android.frameworks.sensorservice@1.0::Result::NOT_EXIST`.
 const SENSOR_NOT_EXIST: i32 = 1;
 /// `sizeof(SensorInfo)` of android.hardware.sensors@1.0 and the offsets of its four hidl_strings (name, vendor,
@@ -824,6 +825,77 @@ pub(super) fn register_sensor_stand_in(binder: &Binder, router: &Arc<Router>) ->
         return Ok(false);
     }
     let handler = Arc::new(SensorManager);
+    let pointer = Arc::as_ptr(&handler) as u64;
+    router.add(pointer, handler);
+    let mut add = HidlParcel::new();
+    add.put_token(MANAGER);
+    add.put_string(c"default");
+    add.put_binder(pointer, pointer);
+    match call((binder, &**router), 0, MANAGER_ADD, &add, false, CALL_TIMEOUT_MS, |c| c.u32().map(|v| v & 0xff != 0)) {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            router.remove(pointer);
+            Err(libc::EACCES)
+        }
+        Err(e) => {
+            router.remove(pointer);
+            Err(e)
+        }
+    }
+}
+
+/// Stand-in for `vendor.display.config@2.0::IDisplayConfig/default`.
+/// On SM8350 (Galaxy S21 Ultra), Samsung's camera provider blocks inside `open()` waiting for
+/// `IDisplayConfig/default` (normally served by `vendor.qti.hardware.display.composer`, which is stopped
+/// during DRM takeover). Serving a minimal stand-in unblocks `getService()` immediately.
+struct DisplayConfig;
+
+impl Handler for DisplayConfig {
+    fn transaction(&self, tr: Incoming<'_>) {
+        const CHAIN: [&CStr; 2] = [DISPLAY_CONFIG_2_0, BASE];
+        let Some(tr) = base_method(tr, &CHAIN) else { return };
+        let code = tr.code();
+        let mut r = HidlParcel::new();
+        r.put_i32(0); // HIDL status OK
+        match code {
+            // registerClient(string, IDisplayConfigCallback) generates (int32_t error, uint64_t clientHandle)
+            1 => {
+                r.put_i32(0);
+                // Two i32s after HIDL status (8 bytes) align uint64_t clientHandle=1 on 8-byte boundary (LE).
+                r.put_i32(1);
+                r.put_i32(0);
+            }
+            // perform(uint64_t, uint32_t, vec<uint8_t>, vec<handle>) generates (int32_t error, vec<uint8_t>, vec<handle>)
+            2 => {
+                r.put_i32(-libc::ENOSYS);
+                r.put_empty_vec();
+                r.put_empty_vec();
+            }
+            _ => {
+                tr.finish(Err(hidl::UNKNOWN_TRANSACTION));
+                return;
+            }
+        }
+        cam_log!("hidl: the stand-in IDisplayConfig answered call {code}");
+        tr.finish(Ok(&r));
+    }
+}
+
+pub(super) fn register_display_config_stand_in(binder: &Binder, router: &Arc<Router>) -> Result<bool, i32> {
+    let mut get = HidlParcel::new();
+    get.put_token(MANAGER);
+    get.put_string(DISPLAY_CONFIG_2_0);
+    get.put_string(c"default");
+    let existing = match call((binder, &**router), 0, MANAGER_GET, &get, false, CALL_TIMEOUT_MS, |c| c.binder_handle())
+    {
+        Ok(h) => h,
+        Err(libc::EPROTO) => 0,
+        Err(e) => return Err(e),
+    };
+    if existing != 0 {
+        return Ok(false);
+    }
+    let handler = Arc::new(DisplayConfig);
     let pointer = Arc::as_ptr(&handler) as u64;
     router.add(pointer, handler);
     let mut add = HidlParcel::new();

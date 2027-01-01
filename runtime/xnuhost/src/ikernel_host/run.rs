@@ -1221,6 +1221,14 @@ fn run_children(
             let argv =
                 gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"), output_mode, s.gpu_adapt);
             let mut gpu_base = env.clone();
+            if gpu_driver.is_some()
+                && !gpu_base.iter().any(|v| v.starts_with("TU_DEBUG="))
+                && host_read("", "").is_ok_and(|f| f.soc_model.eq_ignore_ascii_case("SM8350"))
+            {
+                // SM8350 (Adreno 660) exhibits black-box Home Screen glitches under Turnip GMEM;
+                // `sysmem` disables GMEM binning while keeping UBWC active.
+                gpu_base.push("TU_DEBUG=sysmem".to_owned());
+            }
             if profile == "xiaomi-mi-a3" && standalone {
                 let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
                 turnip_render_path(
