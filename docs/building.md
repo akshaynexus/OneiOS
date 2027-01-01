@@ -2209,6 +2209,9 @@ $T phone log --follow --markers    # kernel, launchd, backboardd, SpringBoard, t
 $T phone log --gpu --tail 200      # named filters: --panic --markers --display --gpu --wifi --hid --mem --pen; --grep REGEX; --since SECONDS
 $T phone log --follow --save-auto  # also into out/session-logs/DATE/live-HHMMSS.log; --analyze: timeline and stacks at the end
 $T phone log --list                # the logs by name: xnuhost, ioslog (live iOS os_log stream), treble-init, switch, return, outcome, display, bootui, watchdog, usb, logs/xnuhost-<epoch>.log
+$T phone log --file musicbridge --tail 100  # newest regular MusicBridge log under a UUID-named app container
+$T phone log --file musicbridge --tail 0    # check access without returning log lines
+$T phone log --file musicbridge --save out/private/radio.log  # new 0600 file, includes lines hidden by display filters
 $T phone ioslog --follow           # live iOS os_log stream (from guest oneios-oslog -> /dev/oneios-oslog -> session/ioslog.log) without returning to Android
 $T phone pull-log out/private/account --native --apple-account --since 2026-12-30T01:00:00Z
                                    # Apple Account entries from this boot at or after UTC, plus text and JSON reports

@@ -3404,6 +3404,7 @@ oneios-tool phone stage image DIR             # files of an image set at their p
                                               #   copy removed once received (from YumikoHayamato/OneiOS 1fadd759)
 oneios-tool phone status --watch [SECONDS]    # the same again every 5 s until Ctrl-C
 oneios-tool phone log --file cpu-cap           # takeover thermal limits and changes to CPU frequency ceilings
+oneios-tool phone log --file musicbridge [--tail N] [--grep RE] [--save F]  # newest regular MusicBridge log under a UUID-named app container, with symlinks rejected
 oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-auto] [filters] [--since S] [--analyze]
                                               #   resolves both OneOS (`session/xnuhost.log`, `session/ioslog.log`, `control/display.log`) and Treble (`logs/xnuhost.log`, `logs/ioslog.log`, `logs/treble-init.log`, `logs/display.log`)
 oneios-tool phone ioslog [--tail N] [--follow] [--grep REGEX] [--save PATH | --save-auto] [--since S]
@@ -3642,10 +3643,13 @@ What each does:
 
 - `log` reads one named file of the stage and runs beside a session (it only reads). `--file`: `xnuhost`
   (`session/xnuhost.log`, the default), `switch`, `return`, `outcome`, `display`, `bootui` (`control/bootui/renderer.log`),
-  `watchdog`, `usb` (the names of
-  `oneos/interface.md` section 3), or `logs/xnuhost-<epoch>.log` for an earlier session. `--list` prints each name
-  with its size and time (`stat` of the named files, and the earlier sessions as the fork's read-only
-  `oneios_root.sh logs` gives them): no folder of the phone is listed.
+  `watchdog`, `usb` (see `oneos/interface.md` section 3), or `logs/xnuhost-<epoch>.log` for an earlier session.
+  `--list` prints sizes and times for named stage files and earlier session logs.
+  - `--file musicbridge` separately selects the newest regular `<UUID>/tmp/oneios-music-bridge.log`
+    in the native app data directory. Each read verifies the open file's path and rejects links.
+    For this log, `--save F` and `--save-auto` create a new file with mode `0600` and reject
+    existing files and symlinks. They include all captured lines, even those hidden by display filters.
+  - A single `--tail 0` read checks access and emits zero log lines. With `--follow` it starts at the end.
   - `--tail N`; `--follow` (`tail -n +K -f` on the file's descriptor; before each connection one root script
     looks at the file: `stat %i %Z`, `wc -l`, its first line, and for `xnuhost` switch.log's last `epoch`):
     - after a switch only a log changed at or after it counts (the cycle's watch keeps the same rule): the switch
