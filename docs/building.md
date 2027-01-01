@@ -24,7 +24,9 @@ T=tools/oneios-tool/target/release/oneios-tool
 ```
 
 If you configured another Cargo target directory, adjust `T`. The examples below
-use profile `24B156`. Match the profile to the installed build before staging.
+use profile `24B156`. For commands shown as `oneios-tool`, add the CLI directory to
+`PATH` with `export PATH="$PWD/$(dirname "$T"):$PATH"` for the default relative `T`.
+Match the profile to the installed build before staging.
 
 | Desired output | Run one command |
 | --- | --- |
@@ -113,7 +115,9 @@ Preview the [main and kit notes](build/release.md#public-release-notes) separate
 `"$T" release-notes VERSION` and `"$T" release-notes VERSION --kit`. Replace `VERSION`
 with the release number. Include APK fields when applicable.
 
-## 9. iOS user-space code (executables, dylibs, bundles): Xcode on macOS, a cross toolchain on Linux
+<a id="9-ios-user-space-code-executables-dylibs-bundles-xcode-on-macos-a-cross-toolchain-on-linux"></a>
+
+## 9. Guest apps and plug-ins
 
 [Prepare the guest toolchain and plug-ins](build/guest.md).
 
