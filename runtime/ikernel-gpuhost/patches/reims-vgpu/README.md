@@ -128,6 +128,14 @@ static-wallpaper control and normal session return.
 Reims compares eight bytes together when reconciling copied buffers.
 It writes only the changed bytes that the other side has left untouched.
 
+### Distribute large GPU writebacks across disjoint Android memory ranges
+
+[Patch 0042](0042-join-large-writebacks-on-disjoint-page-ranges.patch)
+
+For contiguous file mappings, Android merges runs of at least 256 KiB
+on the completion thread and up to three helpers. All ranges finish before
+the baseline lock is released. Potentially aliased mappings stay ordered.
+
 ### Android memory pressure
 
 [0038](0038-android-reclaim-idle-memory-and-jemalloc.patch) exports the optional

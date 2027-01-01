@@ -320,6 +320,10 @@ Allocations still in use or awaiting retirement remain protected.
 Reims compares eight bytes together when reconciling copied buffers.
 It writes only the changed bytes that the other side has left untouched.
 
+For contiguous file mappings, Android merges runs of at least 256 KiB
+on the completion thread and up to three helpers. All ranges finish before
+the baseline lock is released. Potentially aliased mappings stay ordered.
+
 The separate [native power controls](port-handoff/ikernel-power.md) use guest
 display activity and thread QoS to release Android GPU and CPU boosts.
 These changes were host-tested separately from the graphics library boot.
