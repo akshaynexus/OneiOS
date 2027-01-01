@@ -137,17 +137,24 @@ Enforce `RLIMIT_RTPRIO`, drop `CAP_SYS_NICE`, set `RLIMIT_RTTIME` to 200 ms and 
 
 ## Commit and PR attribution
 
-Every AI-assisted commit, including documentation, fixes and squash commits, must credit
-each model that contributed to the changes. End the message with a blank line followed
-by one Git trailer per distinct model. Use the model ID reported by the session and the
-provider's public attribution address. For example, for GPT-6 in Codex:
+Credit **every model that contributed**, including helpers and earlier sessions. Track the
+model IDs as work changes hands. The model making the final commit may be only one of them.
+
+1. **Each AI-assisted commit** (including docs and fixes) ends with one `Co-authored-by`
+   trailer per contributing model after a blank line. Preserve human trailers.
+2. **Before pushing**, inspect all outgoing commits with
+   `git log --format='%h %s%n%(trailers:key=Co-authored-by)' BASE..HEAD`.
+   Compare with session records. Resolve missing IDs before committing. Never guess a
+   model, use a generic agent name alone or include a private email.
+3. **PR description** lists the union of model IDs across the PR. Update it on later pushes.
+4. **Squash or merge commit** retains one trailer for every distinct contributing model
+   across the included commits, even if another agent performs the merge.
+
+Example for two models from the same provider. Substitute the actual session IDs and
+each provider's public attribution address.
 
     Co-authored-by: GPT-6 (Codex) <noreply@openai.com>
-
-Keep human co-authors. Never guess a model, use a generic agent name alone or include a
-private email. If the ID is unavailable, resolve it before committing. Before pushing, check
-every outgoing commit with `git log --format='%h %s%n%(trailers:key=Co-authored-by)' BASE..HEAD`.
-List all contributing model IDs in the PR description and preserve them when squashing.
+    Co-authored-by: GPT-5.3-Codex (Codex) <noreply@openai.com>
 
 ## Project standards
 
