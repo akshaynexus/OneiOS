@@ -78,7 +78,8 @@ Without an override,
 the last setting wins across `image/xnuhost.conf`, `image/overlay/userland/xnuhost.conf`
 and `config/xnuhost.conf`, in that order. App `do_conf` and `oneios-tool phone conf`
 edit the mutable file outside the image. Some legacy manifests retain an overlay entry
-for compatibility with apps through 0.5.104. Verification skips both image config paths.
+for compatibility with apps through 0.5.104. [Manifest checks](staging.md) skip both
+image configs. The switch still enforces the separate `image.sha256` list.
 
 | Engine | Selection and session mode |
 | --- | --- |
@@ -98,8 +99,9 @@ bounded `Host profile: host-info:` and `Session mode:` lines against the
 The switch holds `oneios_session` awake and feeds Samsung's software watchdog.
 Android apps, zygotes, system_server and InputDispatcher stop. Kernel, init, storage,
 keystore, radio, vendor services and required audio/network services remain available.
-Read `/dev/input/event*` directly. Only the native touchscreen may use `EVIOCGRAB`.
-Closing the FD releases it. Never grab or intercept the return keys.
+Read `/dev/input/event*` directly. Only [hosted XNU](../runtime/xnuhost/src/input.rs) can grab
+Samsung's `sec_touchscreen` with `EVIOCGRAB`. Closing the descriptor releases it.
+Native iKernel never grabs input devices. Never grab or intercept return keys.
 
 1. Save CPU policy minima and maxima, Samsung QoS, GPU and KGSL limits. Once the
    framework stops, use hardware or profile ceilings. `clocks-top=oneui` preserves
@@ -122,7 +124,7 @@ Closing the FD releases it. Never grab or intercept the return keys.
    `takeover-swappiness` defaults to 0 for iKernel and `keep` otherwise. An explicit
    `keep` or 0–200 wins. Save the prior value in `control/base/swappiness` before
    writing. Both return paths restore and read it back, logging failure.
-5. In both modes the stop loop keeps zygotes, bootanim and recorded services stopped.
+5. The stop loop covers zygotes, bootanim and recorded services in `TAKEOVER_STOPPABLE`.
    `xnuhost --prop-wait 60 init.svc.NAME=running ...` waits on properties, with a 0.2 s
    delay on wake. Older runtimes, errors or `stop-loop=poll` fall back to one check
    per second. Return sets `control/stop-loop.off` and ends only the matching wait PID.
@@ -131,7 +133,8 @@ Closing the FD releases it. Never grab or intercept the return keys.
 `takeover-stops=default` selects `cameraserver`, `mediaextractor`, `media.tuner`,
 `perfmond` and `wificond`. Camera uses the provider HAL and Wi-Fi scans use nl80211.
 Use `none` or a comma-separated subset of the eight `TAKEOVER_STOPPABLE` names, each
-once. The three additional choices are `mediametrics` (stopping it blocks AMediaCodec
+once. DRM takeover independently adds SurfaceFlinger and any detected composer even
+with `none`. They fall outside the loop's service filter. The three additional choices are `mediametrics` (stopping it blocks AMediaCodec
 in libmediametrics), `netd` and `media` (join and encode without them remain unverified).
 [Return](recovery.md) restores the recorded set before zygote.
 

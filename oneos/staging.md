@@ -76,8 +76,10 @@ tools must restore on SIGTERM. Root also restores backlight and light-sensor `en
 
 Use a locally built or phone-built private image. Imported `.tar.zst` files follow
 the same archive rules and must fit the device. `manifest.json` describes verified
-files, including subdirectories. Image verification excludes mutable `xnuhost.conf` and
-`overlay/userland/xnuhost.conf` even if listed for older apps. The manager checks
+files, including subdirectories. `oneios-tool phone image-check` skips `xnuhost.conf` and
+`overlay/userland/xnuhost.conf` in that manifest, even if listed for older apps.
+Switch preflight still checks every `image.sha256` entry and rejects extra files.
+Use `oneios-tool phone conf` outside the image. The manager checks
 format, sizes and hashes during import.
 Root verifies each file as it writes it.
 
