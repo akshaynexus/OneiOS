@@ -182,6 +182,14 @@ usual reserves. Synchronous allocation retries still wait for their own pass.
 From the prepared Metal2Vulkan tree, run
 `cargo test -p metal2vulkan-runtime --lib pressure_requests_skip_busy_pending_and_stopped_pools`.
 
+### Release excess retired Vulkan allocations during continuous Android activity
+
+[Patch 0044](0044-android-age-excess-idle-allocations.patch)
+
+Android can release idle Vulkan allocations after three seconds when
+a memory class holds over 64 MiB of spare capacity beyond its reserve.
+Allocations still in use or awaiting retirement remain protected.
+
 ## Pinned source compatibility
 
 The runtime overlays apply in filename order after the pinned iDroid series.

@@ -313,6 +313,10 @@ A first notification requires 100 ms of GPU work in a second. Renewals
 within two seconds require 50 ms. A completion older than 500 ms cannot
 extend the boost. Long split buffers can therefore underreport demand.
 
+Android can release idle Vulkan allocations after three seconds when
+a memory class holds over 64 MiB of spare capacity beyond its reserve.
+Allocations still in use or awaiting retirement remain protected.
+
 The separate [native power controls](port-handoff/ikernel-power.md) use guest
 display activity and thread QoS to release Android GPU and CPU boosts.
 These changes were host-tested separately from the graphics library boot.
