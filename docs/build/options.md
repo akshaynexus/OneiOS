@@ -1,88 +1,54 @@
-# Build flags and outputs
+# Choose build components
 
-[Build guide](../building.md)
-
-These examples are independent. Start with the smallest component that covers your change.
+[Build the CLI](../building.md#build-from-one-cli) · [Prerequisites](host.md) · [Command reference](../../tools/oneios-tool/README.md)
 
 ## Build from one CLI
 
-Git keeps shell scripts, compiler wrappers, patch series and Dockerfiles at LF even
-when a shared checkout has `core.autocrlf=true`. The edk2 virtio patch keeps the
-original CRLF context required by its target. Leave its line endings intact.
+Use [a single target](../building.md#build-from-one-cli) for an individual component.
+For a complete local build with a new image, run `oneios-tool build all --profile 24B156`.
+[The orchestrator](../../tools/oneios-tool/crates/oneios-tool/src/build_all.rs) fetches
+once, runs independent builders in parallel, packages the Android runtime once and
+assembles the image from their outputs. The default version is `0.0.0-dev`.
+[Run tests separately](runtime.md).
 
-Build the CLI from the repository root. Choose a component before starting a full build.
+| `build all` option | Effect |
+| --- | --- |
+| `--no-fetch` | Use prepared IPSW members. Other dependencies and missing kernel inputs may still need network access. |
+| `--no-image` or `--no-pack` | Skip image assembly entirely or keep the unpacked image without its archive. |
+| `--no-package` | Write the standalone runtime to `out/runtime/VERSION/`. |
+| `--no-camera`, `--no-fairplay`, `--no-anisette` | Omit the selected default component. |
+| `--no-kit` or `--no-sapd` | Skip just the SAPD archive or both the kit and image service. |
+| `--with-ikernel` | Add the [native stack](ikernel.md) with Reims and NativeMetal. Incompatible with Metal fallbacks. |
+| `--with-gunyah-guest-kit` | Add [VM host, loaders and kernel seed](../gunyah.md#on-phone-setup-with-the-guest-kit). |
+| `--with-radeon` | Add the experimental iOS 16.5 [Radeon build](guest.md). |
 
-```sh
-cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
-T=tools/oneios-tool/target/release/oneios-tool
-$T build --help
-```
+### Check outputs
 
-For a complete 24B156 build including the image, run `$T build all --profile 24B156`.
+- Expect [hosted kernel and collection](kernel.md), `out/guest-24B156/`, core
+  helpers under `out/userland/helpers/` and [the image set](image.md).
+  Check `oneios-target` and the Metal runtime marker before using a cached bundle.
+  Hosted builds default to UniXNU/NativeMetal (`NativeAdrenoMetalV2`).
+- `oneios-tool build guest compat` writes three signed shims (Apple ID,
+  activation and location) **plus** the FairPlay companion to `out/compat/`.
+  [The four build specs](../../tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs)
+  include the companion even when CLI help counts only the shims. `build guest all`
+  reuses the SAPD build when enabled. `--no-compat` on that command omits them.
+  Releases [check the actual add-on CDHashes](../release-package.md#hosted-xnu-and-gpu-plug-ins).
+- For failures, read the failed phase and exit status before reusing earlier
+  results. Fix the input and rebuild the affected component. Keep the previous
+  verified files for rollback. Building alone never authorizes a phone update.
 
-`build all` fetches once, runs the kernel, guest, and core-helper lanes concurrently with the full available CPU
-allowance, packages the Android runtime once, then builds and packs the image. It reuses verified artifacts and
-existing build caches. Camera, sapd, FairPlay, helpers, and `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`) are on by
-default; test suites stay skipped.
-The package version defaults to the local-only `0.0.0-dev`. Choose individual examples below. Brackets indicate optional flags and a vertical bar separates alternatives.
+### Jobs and cache reuse
 
-```sh
-$T build kernel --profile 24B156 --out cli
-$T build runtime out/stage-24B156
-$T build guest all --build 24B156
-$T build guest nativemetal test                      # UniXNU/NativeMetal Rust workspace + xnuhost VirtGpuChannel tests
-$T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
-$T build guest anisette [--out FILE]                 # on-device Anisette/ADI provider oneios-anisetted + fpdec (default: out/anisette/oneios-anisetted)
-$T build guest fairplayd [--out FILE]                # on-device offline FairPlay IPA decrypt daemon oneios-fairplayd (:6968, userland/fairplay) (default: out/fairplayd/oneios-fairplayd)
-$T build guest sapd --flavor macos|android           # sapd signer + assets (default: macos with AOSKit NAC; android for arm64-v8a fp-engines)
-$T build helpers core
-$T build ikernel                                   # native runtime binaries (rust + gpuhost)
-$T build all --profile 24B156 --with-ikernel        # also build the native stack and paired TCP benchmark
-$T build package 0.0.0-dev
-$T build image --help
-$T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
-$T build all --no-camera --no-sapd --no-fairplay --no-anisette  # explicitly omit those default components
-$T build guest all --no-compat                        # explicitly omit the 4 compatibility dylibs from build guest all
-$T build guest metal --metal-rt                      # fallback: metal2vulkan-rt + Turnip
-$T build guest metal --no-metal-rt                   # legacy 624bab3 bridge (missing some current frontend ABI exports)
-```
+Pass `--jobs N` to limit workers per lane. Android divides its budget between
+static and dynamic builds. Camera sources compile independently. Fetch uses
+parallel ranges per member. Decryption processes one image at a time so the
+key cache and input records have a single writer.
 
-Run the runtime host suite explicitly with `$T build runtime --test`. The kernel command prints the path to pass as
-`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 4 signed compatibility dylibs
-(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, and the FairPlay companion
-`liboneios-fairplay.dylib` from `tools/sapd/fairplay_serve.c`, reusing the sapd build when sapd is enabled), and packs
-them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`). `build compat` compiles and signs all four;
-a hand-made addon may still omit the FairPlay companion, but a normal release must carry all four — the release gate
-(`oneios-tool ios check-release-addons`; [`docs/releases.md`](../releases.md)) recomputes each one's CDHash from the
-addon's bytes.
+Follow [job rules](../agent-workflows.md#long-jobs) and
+[progress output](../../tools/oneios-tool/commands/progress.md). With tmux,
+`scripts/bg.sh NAME COMMAND` saves `logs/NAME.log` and `logs/NAME.exit`.
+Check that the server passes through the required environment.
 
-The CLI prints build phases, completed work, speed, and the estimated time left for phases with a measurable
-total. Interactive `build all` defaults to `--progress bars`: one live bar per lane with phase, amount, speed,
-ETA, and elapsed time. `--progress text` selects plain lines, `--progress json` emits the same updates as JSON
-records prefixed with `@@BUILD_PROGRESS ` for the GUI and other clients, and `--progress off` hides progress
-while retaining tool output and errors. Non-terminal and agent (`T3CODE_THREAD_ID`) sessions avoid ANSI cursor
-redraws, report stages and ETA to AK Code (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL`) or OSC 9;4 terminals,
-and emit throttled `[oneios progress]` milestone lines on `stderr` (disabled by `--quiet`, `--json`,
-`--progress off`, `--progress json`, or `AKCODE_PROGRESS=0`).
-`scripts/bg.sh NAME "$T" build …` saves the output to `logs/NAME.log` for `tail -f`.
-
-Kernel and Android compilation use the CPUs available to the process. Android shares its job budget between
-the static and dynamic builds. Camera sources compile independently before linking. IPSW fetch uses parallel
-HTTP range requests, up to the available job budget per member. Decryption uses the CPU budget, one image at a time, so the key
-cache and input records have one writer.
-
-For a 24B156 image using local IPSW inputs:
-
-```sh
-$T build image profiles/ios-27.2.1-iPhone18,2.toml \
-  --indir inputs/24B156 --no-fetch --out out/image/24B156-cli --repo . \
-  --kernel-kc out/kernel/24B156-cli/kernel.kc \
-  --metal-plugin out/guest-24B156/NativeAdrenoMetal.bundle \
-  --camera-plugin out/guest-24B156/camera/H9ISP.mediacapture \
-  --patch-fairplay inputs/corefp --patch-sapd out/sapd
-```
-
-Camera, FairPlay, and sapd are included by default; use `--no-camera`, `--no-fairplay`, or `--no-sapd` to leave
-one out. The FairPlay bridge must be compiled into the supplied kernel and is enabled by default in this branch
-(`oneios-fairplay=0` disables it). The sapd kit is included by default in the new Data seed. It leaves the stock
-OS launchd cache intact and does not migrate an existing Data store.
+Keep [Git line endings](../../.gitattributes) intact. Scripts, wrappers, patches
+and Dockerfiles use LF. The edk2 virtio patch preserves CRLF source context.
