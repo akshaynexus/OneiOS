@@ -28,7 +28,7 @@ use crate::rgfx::{
 };
 use crate::rvg::{
     self, Rvg, RvgGraphicsCallbacks, RvgGraphicsDevice, RvgGraphicsDeviceConfig, RvgMemoryMap, RvgMemoryRange,
-    RvgWindowConfig,
+    RvgMemoryRangeFile, RvgWindowConfig,
 };
 use crate::scanout;
 use crate::wire::*;
@@ -1329,7 +1329,7 @@ impl Host {
     /// Starts the graphics device (`libreims_vgpu.so`), allocates optional surface RAM, finds the region memfd, and
     /// spawns the interrupt service thread.
     pub fn start(self: &Arc<Self>, display: Option<Arc<DisplayOut>>, surface_ram_bytes: u64) -> bool {
-        let (ram_fd, ram_size, ram_addr) = self.alloc_surface_ram(surface_ram_bytes);
+        let (ram_fd, ram_size, ram_addr, ram_file) = self.alloc_surface_ram(surface_ram_bytes);
         let ram_range =
             RvgMemoryRange { physical_address: K_SURFACE_RAM_BASE, physical_length: ram_size, host_address: ram_addr };
         let ram_map = RvgMemoryMap { ranges: &ram_range, range_count: 1 };
@@ -1372,6 +1372,9 @@ impl Host {
         }
         if ram_size != 0 {
             config.memory_map = &ram_map;
+            // One entry for the one MAP_SHARED range, live through device_create. Reims duplicates the fd
+            // and can import the pages of each surface on demand, subject to its Vulkan coherence checks.
+            config.memory_files = ram_file.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
         }
         let mut device: *mut RvgGraphicsDevice = std::ptr::null_mut();
         let status = unsafe { (rvg.graphics_device_create)(&config, &mut device) };
@@ -1385,15 +1388,40 @@ impl Host {
         self.finish_start(dev, region, size, None, display, ram_fd, ram_size)
     }
 
-    fn alloc_surface_ram(&self, surface_ram_bytes: u64) -> (RawFd, u64, *mut c_void) {
-        if surface_ram_bytes == 0 {
-            return (-1, 0, std::ptr::null_mut());
-        }
+    // udmabuf needs a fixed lower bound on the file length. Freeze the size and seal set before sharing
+    // the fd, leaving writes and the guest's KEEP_SIZE hole punching of retired IOSurfaces available.
+    fn surface_memfd(bytes: u64, seal: bool) -> RawFd {
+        let name = CString::new("idroid-surfaces").unwrap();
+        let flags = libc::MFD_CLOEXEC | if seal { libc::MFD_ALLOW_SEALING } else { 0 };
+        let seals = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: the name is NUL-terminated. The new descriptor is private until returned.
         unsafe {
-            let name = CString::new("idroid-surfaces").unwrap();
-            let fd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC as c_uint) as RawFd;
+            let fd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), flags as c_uint) as RawFd;
+            if fd >= 0
+                && (libc::ftruncate(fd, bytes as libc::off_t) != 0
+                    || (seal && libc::fcntl(fd, libc::F_ADD_SEALS, seals) != 0))
+            {
+                libc::close(fd);
+                return -1;
+            }
+            fd
+        }
+    }
+
+    fn alloc_surface_ram(&self, surface_ram_bytes: u64) -> (RawFd, u64, *mut c_void, Option<RvgMemoryRangeFile>) {
+        if surface_ram_bytes == 0 {
+            return (-1, 0, std::ptr::null_mut(), None);
+        }
+        let fd = Self::surface_memfd(surface_ram_bytes, true);
+        let (fd, file) = if fd >= 0 {
+            (fd, Some(RvgMemoryRangeFile { fd, flags: 0, offset: 0 }))
+        } else {
+            // Older kernels can still share the original, address-only range. Never register an unsealed file.
+            (Self::surface_memfd(surface_ram_bytes, false), None)
+        };
+        unsafe {
             let mut at = libc::MAP_FAILED;
-            if fd >= 0 && libc::ftruncate(fd, surface_ram_bytes as libc::off_t) == 0 {
+            if fd >= 0 {
                 at = libc::mmap(
                     std::ptr::null_mut(),
                     surface_ram_bytes as usize,
@@ -1412,9 +1440,9 @@ impl Host {
                 if fd >= 0 {
                     libc::close(fd);
                 }
-                (-1, 0, std::ptr::null_mut())
+                (-1, 0, std::ptr::null_mut(), None)
             } else {
-                (fd, surface_ram_bytes, at)
+                (fd, surface_ram_bytes, at, file)
             }
         }
     }
@@ -5638,8 +5666,7 @@ mod tests {
             }
             let dev = FakeDevice::new(region, region_size as u64, features);
             let host = Host::new(HostConfig::default(), quiet);
-            let (ram_fd, ram_size, ram) =
-                if with_surface_ram { host.alloc_surface_ram(1024 * 1024) } else { (-1, 0, std::ptr::null_mut()) };
+            let (ram_fd, ram_size, ram, _) = host.alloc_surface_ram(if with_surface_ram { 1024 * 1024 } else { 0 });
             let ok = host.finish_start(
                 Box::new(ArcDev(Arc::clone(&dev))),
                 region,
@@ -6759,6 +6786,40 @@ mod tests {
         let p = host.present_lock.lock().unwrap();
         assert_eq!(p.replies[&11], Some(PresentReply::Shown));
         assert_eq!((p.shown_surface, p.shown_block), (79, 0xc000));
+    }
+
+    #[test]
+    fn surface_ram_registers_a_fixed_size_writable_file_and_still_retires_pages() {
+        let host = Host::new(HostConfig::default(), quiet);
+        let (fd, len, at, file) = host.alloc_surface_ram(0);
+        assert!(fd < 0 && len == 0 && at.is_null() && file.is_none());
+
+        let (fd, len, at, file) = host.alloc_surface_ram(1 << 20);
+        let file = file.expect("a sealed memfd for the range");
+        assert_eq!((file.fd, file.flags, file.offset), (fd, 0, 0));
+        assert_eq!(len, 1 << 20);
+        // SAFETY: the new descriptor and its writable mapping belong to this test. The Reims duplicate
+        // and the host's mapping must see the same bytes in both directions, even after retirement.
+        unsafe {
+            let owner = OwnedFd::from_raw_fd(fd);
+            let reims = owner.try_clone().unwrap();
+            let seals = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+            let actual = libc::fcntl(fd, libc::F_GET_SEALS);
+            assert!(actual >= 0);
+            assert_eq!(actual & seals, seals);
+            assert_eq!(libc::ftruncate(reims.as_raw_fd(), 0), -1);
+            let byte = at.cast::<u8>();
+            byte.write_volatile(7);
+            let mut read = 0u8;
+            assert_eq!(libc::pread(reims.as_raw_fd(), std::ptr::addr_of_mut!(read).cast(), 1, 0), 1);
+            assert_eq!(read, 7);
+            let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+            assert_eq!(libc::fallocate(fd, punch, 0, len as libc::off_t), 0);
+            assert_eq!(byte.read_volatile(), 0);
+            assert_eq!(libc::pwrite(reims.as_raw_fd(), std::ptr::addr_of!(read).cast(), 1, 0), 1);
+            assert_eq!(byte.read_volatile(), 7);
+            assert_eq!(libc::munmap(at, len as usize), 0);
+        }
     }
 
     #[test]

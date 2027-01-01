@@ -303,6 +303,11 @@ On the S25 Ultra, verify `memory pressure: PSI reclaim armed`, repeat the
 Settings launch and close, and check for continued successful presents
 without allocation failures. This change has not been shown to resolve #324.
 
+The native GPU host registers its fixed-size, writable IOSurface memory
+file with Reims so eligible pages can be imported on demand. If the file
+cannot be sealed, Reims receives only the mapping. A driver that rejects
+the import still uses synchronized copies.
+
 The separate [native power controls](port-handoff/ikernel-power.md) use guest
 display activity and thread QoS to release Android GPU and CPU boosts.
 These changes were host-tested separately from the graphics library boot.

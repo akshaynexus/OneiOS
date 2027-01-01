@@ -109,13 +109,22 @@ pub struct RvgMemoryMap {
     pub range_count: usize,
 }
 
+/// One entry per range in the memory map. Reims duplicates the descriptor at device creation.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RvgMemoryRangeFile {
+    pub fd: i32,
+    pub flags: u32,
+    pub offset: u64,
+}
+
 #[repr(C)]
 pub struct RvgGraphicsDeviceConfig {
     pub struct_size: u32,
     pub callbacks: *const RvgGraphicsCallbacks,
     pub window: *const RvgWindowConfig,
     pub memory_map: *const RvgMemoryMap,
-    pub memory_files: *const c_void,
+    pub memory_files: *const RvgMemoryRangeFile,
     pub guest_arch: u32,
     pub doorbell_pages: u32,
     pub display_count: u32,
@@ -303,6 +312,7 @@ mod tests {
         assert_eq!(offset_of!(RvgGraphicsDeviceConfig, callbacks), RvgGraphicsDeviceConfig_callbacks.0);
         assert_eq!(offset_of!(RvgGraphicsDeviceConfig, window), RvgGraphicsDeviceConfig_window.0);
         assert_eq!(offset_of!(RvgGraphicsDeviceConfig, memory_map), RvgGraphicsDeviceConfig_memory_map.0);
+        assert_eq!(offset_of!(RvgGraphicsDeviceConfig, memory_files), RvgGraphicsDeviceConfig_memory_files.0);
         assert_eq!(offset_of!(RvgGraphicsDeviceConfig, guest_arch), RvgGraphicsDeviceConfig_guest_arch.0);
         assert_eq!(
             offset_of!(RvgGraphicsDeviceConfig, connected_displays),
@@ -315,5 +325,9 @@ mod tests {
 
         assert_eq!(size_of::<RvgMemoryRange>(), SIZEOF_RvgMemoryRange);
         assert_eq!(size_of::<RvgMemoryMap>(), SIZEOF_RvgMemoryMap);
+        assert_eq!(size_of::<RvgMemoryRangeFile>(), SIZEOF_RvgMemoryRangeFile);
+        assert_eq!(offset_of!(RvgMemoryRangeFile, fd), RvgMemoryRangeFile_fd.0);
+        assert_eq!(offset_of!(RvgMemoryRangeFile, flags), RvgMemoryRangeFile_flags.0);
+        assert_eq!(offset_of!(RvgMemoryRangeFile, offset), RvgMemoryRangeFile_offset.0);
     }
 }

@@ -43,6 +43,11 @@ Sessions without the requirement keep the ordinary listening handshake.
 
 ### Reims and guest connections
 
+The host supplies a matching `RvgMemoryRangeFile` for the IOSurface range
+when it can seal the memfd against resizing. Reims duplicates the descriptor.
+Retired ranges remain eligible for hole punching. The address-only fallback
+keeps the same wire version.
+
 The optional `rvg_android_reclaim_unused() -> uint32_t` export runs on
 the Android memory pressure worker. Bit 0 reports an idle pool trim
 request and bit 1 a successful jemalloc purge. Older libraries omit
