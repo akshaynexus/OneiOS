@@ -1,8 +1,10 @@
 # OneiOS to-do
 
-Work that is known and wanted but not on the critical path to a first phone boot. The boot itself and its
-blockers live in the board, [agents.md](agents.md), and the status in [../README.md](../README.md). Keep this list
-short: an item here has a one-line what and why, and points at the file or doc that describes it.
+Check [current issues](https://github.com/akshaynexus/OneiOS/issues) before picking up dated work.
+Use the [device list](../README.md#devices) for support status and the [Rust runtime guide](../runtime/RUST.md)
+for the host implementation. Keep new entries short and link the relevant test or code.
+
+[Camera](#camera) · [AirPlay](#airplay) · [Hardware bridges](#bridges-follow-project-treble--gsi-standards-where-a-hal-is-reachable)
 
 ## iDroid sync (PR #422)
 

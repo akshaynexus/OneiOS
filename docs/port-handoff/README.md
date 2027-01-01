@@ -1,35 +1,13 @@
-# ikernel port: state and handoff
+# iKernel port records
 
-The hosted-XNU execution core of xnuhost is being replaced by a one-to-one Rust port of iDroid's `ikernel`
-(tiann/iDroid `2340844`, GPL-3.0-or-later, built as separate executables). xnuhost becomes the driver bridge and
-session supervisor (`xnuhost --mode ikernel`). Branch: `native-runtime/ikernel-rust`
-([PR #275](https://github.com/akshaynexus/OneiOS/pull/275)). Owner decisions (2026-12-12): iOS gets the whole phone in
-ikernel mode (all cores, no OneiOS CPU/GPU caps, no RAM block or locked pool, like OneOS's Android GSI) and bounded
-realtime threads for the threads iOS marks realtime.
+Use the table to find the subsystem and its evidence. The entries describe the original
+[port](https://github.com/akshaynexus/OneiOS/pull/275) and subsequent updates. Check the
+[active runtime](../native-runtime.md) before relying on a dated result.
 
-## How to resume
+[Port conventions](AGENT-BRIEF.md) · [Upstream audit](idroid-1a7bdada.md) · [Earlier ledger](idroid-40914818.md) · [GPU patch replay](gpu-patches.md)
 
-The [current audit](idroid-1a7bdada.md) covers all upstream changes since the
-[previous ledger](idroid-40914818.md), including the gap before the old gitlink.
-See [GPU patch replay](gpu-patches.md) for the exact post-application trees.
-
-1. `git fetch origin && git checkout native-runtime/ikernel-rust` (worktree `out/wt-native-runtime`). Every agent reads `AGENT-BRIEF.md` first.
-2. Read the table below, then the handoff note of the part you take over (`docs/port-handoff/<part>.md`): what is done,
-   what is in progress, the next step, and the exact test commands.
-3. Work only in that part's paths. Commit with a pathspec, push after every finished unit (below).
-4. Uncommitted work of the stopped Codex run (2026-12-12) is archived in `out/session-logs/codex-wip-20261212/`
-   (not in git): a draft `build_ikernel.rs`, image mapping, shared-cache mapping, a self-test.
-
-## Rules for every part
-
-- After each finished unit (a module, a command, a test group): `cargo fmt`, tests, commit with a pathspec, update the
-  part's handoff note in the same commit, then `git push origin native-runtime/ikernel-rust`. All parts share
-  one worktree, so never `git pull --rebase`, `git stash` or `git checkout --` (they would touch other parts' uncommitted
-  files); only this worktree pushes the branch. If a push is rejected, do not force: say so in the handoff note. Never hold more than one unit uncommitted.
-- When a run is about to stop (usage limit, error, end of the task): commit what compiles, record the rest in the
-  handoff note (done, in progress, next step, failing tests), push.
-- One-to-one: same names, behaviour, constants and log text as the C++/Go so runs can be diffed.
-- Owner rules from `CLAUDE.md` apply (fix, do not only probe; no sleep or polling loops; no Python; no Apple files in git).
+Follow the [current project rules](../../CLAUDE.md) for branches, commits and validation.
+Record what changed, remaining work, failing checks and the exact test commands.
 
 ## Parts
 
