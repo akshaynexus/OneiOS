@@ -324,7 +324,7 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
     }
     // The ASIC id is shared by the Xclipse 530 (GFX 10.x) and 540 (GFX 11.x); use the
     // ring's queried IP version so the guest sees the correct device generation.
-    let marketing = marketing_name(driver, &d, gfx_ver);
+    let marketing = marketing_name(&driver, &d, gfx_ver);
     let n = marketing.len().min(cap::MARKETING_NAME_LEN - 1);
     c[cap::MARKETING_NAME..cap::MARKETING_NAME + n].copy_from_slice(&marketing.as_bytes()[..n]);
     let timelines = rings.iter().map(|r| r.1).sum();
