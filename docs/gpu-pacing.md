@@ -25,7 +25,7 @@ and reliability analysis.
 | `GPU (submission -> retired, N fences)` | Queued work, GPU execution and KGSL wake. See [clock policy](gpu-host.md#deadline-policy). |
 | `retired -> the guest's flush` | Interrupt and guest display-driver wake in `DroidVMVirtioGpuDisplay.cpp`. |
 | `the helper's answer` | Time the flush waited for acknowledgement. Early acknowledgement can precede the copy. |
-| `touch -> next flush` | Delivered samples to the next flush, potentially several per gesture. |
+| `touch -> next flush` | Time from the first delivered scan since the previous flush. Further touches before this flush add no samples. |
 
 `frame-slow: guest intervals over 8333 us` counts mostly pre-submit,
 mostly submit-to-flush and no in-window submit. The worst interval includes

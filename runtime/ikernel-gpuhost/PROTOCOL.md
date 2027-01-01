@@ -208,10 +208,13 @@ until it closes or transfers it.
 
 ```text
 ikernel-gpuhost [-v] --scanout SOCKET [--mode WxH] [--scanout-mode WxH]
-                [--scanout-images N] [--scanout-modifier HEX] GPU-SOCKET
+                [--scanout-turn 0|90|270] [--scanout-images N]
+                [--scanout-modifier HEX] GPU-SOCKET
 ```
 
-`--mode` sets the guest display. Independent scanout size avoids physical pipe
+`--mode` sets the guest display. `--scanout-turn` rotates clockwise. With no
+`--scanout-mode`, 90° and 270° exchange width and height. See the [Fold5 measurement](../../docs/foldables.md).
+Independent scanout size avoids physical pipe
 scaling on macOS. `--display RELAY` selects the mutually exclusive iDroid app link.
 
 [Scanout counters](src/scanout.rs) report on the first successful send
