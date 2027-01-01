@@ -820,9 +820,9 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   `cdpd`, `cloudd`, `apsd`, `com.apple.sbd`, `ProtectedCloudKeySyncing`, `TrustedPeersHelper`, `bird`, `cloudphotod`,
   `photolibraryd`, `dataaccessd`, `calaccessd`, `ckdiscretionaryd`, `fileproviderd`, `identityservicesd`, `Passwords`,
   `appleaccountd`, `Preferences`, `searchpartyd`, `audioaccessoryd`, `cloudpaird`, `appstored`, `itunesstored`,
-  `itunescloudd`, `AppStore`, `Music`, `amsaccountsd`, `amsengagementd`, `storekitd`), native `ikernel` (`proc.rs`)
-  inspects the Mach-O `LC_LOAD_*DYLIB` commands of system binaries at launch (excluding core boot/media/radio daemons
-  and user-installed third-party apps) and injects `libhakios-mescal.dylib` / `liboneios-appleid.dylib` automatically
+  `itunescloudd`, `AppStore`, `amsaccountsd`, `amsengagementd`, `storekitd`), native `ikernel` (`proc.rs`)
+  inspects the Mach-O `LC_LOAD_*DYLIB` commands of system binaries at launch (excluding Music, core boot/media/radio
+  daemons and user-installed third-party apps) and injects `libhakios-mescal.dylib` / `liboneios-appleid.dylib` automatically
   when a binary links Apple Store, Media, Account, iCloud, Find My, or AirPods frameworks (covering Podcasts, AppleTV,
   Books, News, Fitness, Maps, Freeform, Journal, Mail, Health, Notes, Reminders, Home, and system view services).
   Inside `OneiOSAppleID.mm`, hooks activate on demand through `_dyld_register_func_for_add_image` only when those
@@ -1826,12 +1826,12 @@ declined another silent sign-in and disabled sync. At 07:52:18,
 though Music logged “Successfully enabled Cloud Library”. Check the resulting
 library state before treating that message as success.
 
-The [Apple ID library](sapd.md) now runs its Store/Music role in `Music` and
-`itunescloudd` with native iOS User-Agent preserved for `buylite.itunes.apple.com` /
-`/buy/v1/confirmBuy`, `client-api.itunes.apple.com`, `buy.itunes.apple.com/commerce/...`,
-`genius-*.itunes.apple.com`, `librarydaap.itunes.apple.com`, and `xp.apple.com`,
-while aligning `-[ICDeviceInfo fairPlayDeviceType]` (`dt:1`), `+[ICADIUtilities]`
-Type-2 AMD headers, and store GUID.
+iKernel leaves requests and account data in the system Music app to iOS.
+For `/Applications/Music.app/Music` and both OS cryptex paths it selects
+only the [Radio observer](sapd.md#native-android-corefplskd-helper-and-musicbridge)
+when available. The framework scan skips Music so linking iTunesCloud cannot
+add the Store or Apple ID request handlers. The account daemons and
+`itunescloudd` keep their existing roles.
 
 Verified on the S24 Ultra (`SM-S928B`, iOS 27.3 `24C69`, 2026-12-30):
 - **App Store:** Strava (`com.strava.stravaride`) Get -> Install reaches native
@@ -1859,11 +1859,83 @@ Verified on the S24 Ultra (`SM-S928B`, iOS 27.3 `24C69`, 2026-12-30):
   armed: releasing the ports on those exits loses the requests racing them
   (every Apple-auth flow stalls at loading — App Store, Music, AirPlay), while
   the instant `KERN_FAILURE` lets the Apple ID shim's dt:1 fallback recover.
-  Protected playback itself still needs a phone boot to verify against Apple's
-  servers. DRM-free Purchased Music
+  Protected playback still failed in the January 1 phone tests below.
+  DRM-free Purchased Music
   redownload (`downloaddispatch.itunes.apple.com/r/redownload`) asks to confirm
   the Apple Account password (`MZCommerce.ASN.Redownload.BadPasswordToken_message`)
   when the session only has a silent PET cookie without a cached `passwordToken`.
+
+On 2027-01-01, the S24 Ultra (SM-S928B, iKernel, iOS 27.3 `24C69`,
+runtime `0.1.128-dev`) loaded the signed-in Library and Radio grid. Music
+reported `statusType:Enabled` and `reasonType:Individual` at 04:37:30 UTC.
+The [Radio benchmark](phone-benchmark.md#apple-music-radio-and-stream-check)
+tested Apple Music 1 (`ra.978194965`, 04:38:00 UTC) and Apple Music Club
+(`ra.1740613859`, 04:48:22 UTC). For each station, Music logged
+`failed to build URL request` with `ICError -7501` and underlying
+`ICFairPlayError -42003` and displayed “Unable to Play”. Both requests
+failed locally before transmission. Neither run produced a track list
+or evidence of playback.
+
+After the native playback change, the same S24 Ultra booted `24C69` with
+its installed iKernel. The only runtime files updated were the add-on,
+its CDHash list and the manifest. The test build used `70a0fa326` plus
+the Music catalog role and Radio observer, excluding unrelated local
+changes to the Apple ID library. The guest logged `guest ready: first frame`.
+Library songs and the New catalog populated. Music reported an enabled
+individual subscription.
+
+The full iOS log showed `ICFairPlayError -45061` during header generation
+on both station requests, followed by the same local `ICError -7501` and
+`ICFairPlayError -42003` at 05:08:46 UTC (Apple Music 1) and 05:09:29 UTC
+(Club). The earlier Apple Music 1 capture lacked `-45061`. The order of
+these errors does not establish whether one caused the other. A Library
+song and a song from New both failed with `MPCEnginePlayerError Code=20`
+(“Lease prevention error”). All four playback checks failed.
+
+The 05:28 UTC session-only iKernel update reduced Music's injected libraries
+from three to two. The generic Store client was absent. Music still populated
+the Radio grid, New and Library and received HTTP 200 responses. Both station
+requests still failed locally with `ICError -7501` and `ICFairPlayError -42003`.
+The Library and New tracks both returned error 20.
+
+The subsequent full switch on the same 24C69 installation updated only
+`bin/ikernel`, `bin/oneios-audio` and the runtime manifest. The Radio callbacks
+for Apple Music 1, Club and Hits (`ra.1498155548`) returned
+`ICFairPlayError -42018` with no track list. Each capture also contained
+`-45061`. The log gives no description for `-42018`. The 05:51 UTC requests
+for Apple Music 1 and Hits reproduced the failure after speaker recovery.
+Two subscription tracks entered preload and failed with error 20.
+A Store purchase failed with player error 13 (“Asset failed to load”) and
+displayed “Sign-In Required”. The test dismissed the prompt without entering
+credentials. The speaker received silence during the first subscription
+failure, then carried the [local stereo control](hardware.md#accounting-for-native-writes-during-recovery).
+
+At 06:12 UTC a session-only iKernel update on the same phone reduced the
+libraries injected into Music from two to one. The guest log showed
+`injecting 1 shim(s) into /Applications/Music.app/Music`. Music reported
+an enabled individual subscription, populated Home, New, Radio and Library,
+and logged 16 HTTP 200 responses through 06:16:28. No Apple ID add-on
+messages appeared in the Music process. Apple Music 1 and Club still
+failed to build their requests with `ICError -7501` and underlying
+`ICFairPlayError -42003`. The Library and New tracks entered preload,
+returned player error 20 and went idle. The Library run recorded a
+guest PCM peak of zero over 489,536 frames.
+
+On the full switch at 06:24 UTC, the same phone booted the installed
+change on `24C69`. Only `bin/ikernel` and `runtime.json` changed in
+`phone sums`. Music loaded one observer and populated Home, Radio, New
+and Library. Two HTTP 403 responses at 06:25:02 preceded the first
+station tap. Both Apple Music 1 and Hits failed locally with
+`ICFairPlayError -42018`. The Library and New tracks returned error 20
+and went idle. The Library check recorded zero guest PCM peak over
+481,280 frames with no dropped frames. Removing the app's additional
+request handlers preserved browsing. It did not restore playback.
+
+After confirming an active subscription, two 30-second checks reproduced
+the failures. Apple Music 1 returned `ICFairPlayError -42018` at 06:38 UTC.
+A different Library song passed the streaming eligibility check, entered
+preload and returned to idle after 2.16 seconds with player error 20.
+These results do not identify the cause of the authorization failure.
 
 ### Chrono startup on V54
 

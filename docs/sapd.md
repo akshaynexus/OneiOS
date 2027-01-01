@@ -64,7 +64,7 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    port, keepalive and a 30-second restart throttle. The original cache and its backup stay intact.
 3. After both mounts succeed, iKernel supplies `libhakios-mescal.dylib` to the specific
    App Store, Weather (`Weather`, `WeatherWidget`, `WeatherFace`, `weatherd`,
-   `com.apple.weatherkit.authservice`), Stocks, Music and related framework executables listed in
+   `com.apple.weatherkit.authservice`), Stocks and related framework executables listed in
    `runtime/ikernel/src/proc.rs` (`mescal_client`). Existing library entries are preserved. `fwprep`
    (`p1-2-v30`, ported from iDroid `#2592`) also preserves `com.apple.weatherd`'s firmware `LaunchEvents`
    on iOS (both fresh roots and upgraded existing roots) so `weatherd` can wake before Weather opens.
@@ -327,7 +327,11 @@ It never substitutes media, changes a lease result or runs a second player. The 
 `OneiOSMusicBridge.mm` and `MusicFairPlayController.mm` sources are excluded from the target.
 `ONEIOS_MUSIC_BRIDGE_DISABLE=1` turns off observation.
 
-The Apple ID library limits Music to its catalog role when loaded into the app.
+On iKernel the system Music executable, including both OS cryptex paths, receives only the
+Radio observer when available. Music handles its own URL requests and account data. The
+generic framework scan skips Music even when it links iTunesCloud. Account and Cloud Library
+daemons retain their existing roles. The Apple ID library still restricts itself to the
+catalog role if an older runtime loads it into Music.
 See the [S24 Ultra Radio results](userland.md#apple-music-subscription-lookup-on-the-s24-ultra)
 and the [benchmark criteria](phone-benchmark.md#apple-music-radio-and-stream-check).
 
@@ -498,15 +502,16 @@ committed, CLAUDE.md). OneiOS implements both halves natively:
     FairPlay VFS/stat shims (including `/var/db/fpsd/SC Info` and `.sids`), and records compact per-RPC shim traces
     (`oneios_fairplay_rt_last_trace`).
   - `POST /fairplay/iokit`: IOKit selector dispatch plus optional selector-26 indirect buffer.
-  **Validation:** host-tested with live `26A434` IPSW extraction (`fairplay-fetch`) and `tools/sapd` `cargo test`
+  **Earlier validation before the Music catalog role.** Host-tested with live `26A434` IPSW extraction (`fairplay-fetch`) and `tools/sapd` `cargo test`
   (63/63 passing against `out/fp-26a434`, including `"FPME"` MIG dispatch and `"FPXE"` XPC client-ID forwarding).
   On the Galaxy S24 Ultra (`SM-S928B`, iKernel iOS 27.3 `24C69`), selectors 21–23, primary bootstrap port `1`
   rewriting (`fairplay-mach` 100% `rc=0`), the `"FPXE"` `com.apple.fairplayd.xpc` bridge, caller `fairplay-client`
   + boolean entitlement-mask forwarding, and outbound XPC client forwarding to `com.apple.adid` are phone-verified
-  (`Music` clears `ICError -7500`, `ICError -7501` / `ICFairPlayError -42003`, and `SonicKit.FairPlay.Error Code=10`,
-  reaches `SC Info.sidb/.sidn/.sids/.sido` lookups + `xpc_sync(com.apple.adid:data)->data` + `AVContentKeySession`
-  creation; remaining playback blockers are `ICFairPlayError -42018` on missing `SC Info` keybag / `adid` reply
-  handling and `lskdP7d` exiting with `exit(92)`).
+  (on that boot `Music` cleared `ICError -7500`, `ICError -7501` / `ICFairPlayError -42003`, and `SonicKit.FairPlay.Error Code=10`,
+  reached `SC Info.sidb/.sidn/.sids/.sido` lookups + `xpc_sync(com.apple.adid:data)->data` + `AVContentKeySession`
+  creation). That boot also logged `ICFairPlayError -42018` and `lskdP7d` exiting with `exit(92)`.
+  The [later Radio checks](userland.md#apple-music-subscription-lookup-on-the-s24-ultra)
+  still failed. The logs do not establish the cause.
 
 ```sh
 oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]       # extract & verify AppleAccount_26A434
@@ -824,7 +829,7 @@ the remaining hooks of the same activator from being installed, and the activato
     `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not
     said". The `reversePushSamplingPercentageForTask:` hook is only installed where that method returns a number.
     Phone-booted on the same phone; proof line in iOS's log: `Reverse push disabled by caller`.
-  - In the Store and Music processes (`appstored`, `itunesstored`, `AppStore`, `amsaccountsd`, `itunescloudd`, `Music`,
+  - In the Store and Cloud Library processes (`appstored`, `itunesstored`, `AppStore`, `amsaccountsd`, `itunescloudd`,
     `amsengagementd`, `storekitd`, and `accountsd`), `+[AMSDevice deviceGUID]`, `+[AMSDevice uniqueDeviceId]`,
     `-[ICDeviceInfo deviceGUID]`, and `-[ICDeviceInfo deviceFairPlayGUIDData]` answer the provider's store GUID, 12 hex digits as on a Mac, instead of this phone's
     identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`). Their sign-in and subsequent Store
