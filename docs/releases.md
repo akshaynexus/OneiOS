@@ -1,83 +1,90 @@
 # OneiOS releases
 
-[Download a published release](https://github.com/akshaynexus/OneiOS/releases)
-or follow the [on-device setup guide](../README.md#using-a-release-on-device).
-For older builds, read the [release records](release-history.md) and match the exact
-tag, device, engine and app revision.
+[Download a release](https://github.com/akshaynexus/OneiOS/releases) ·
+[Install on a phone](../README.md#using-a-release-on-device) ·
+[Check a past release](release-history.md)
 
 ## What a release is
 
-| Asset | Purpose |
-| --- | --- |
-| `oneios-runtime-<version>-arm64.tar.zst` | Runtime, helpers and build-specific guest components. Inspect `runtime.json` for compatibility. |
-| `oneios-tool-<version>-android-arm64` | Standalone copy of the Android CLI from the runtime. |
-| `OneiOS-<versionName>-debug.apk` | Android manager. Installing it alone leaves the guest unchanged. |
-| `sapd-kit-<VERSION>.tar.zst` | Companion kit with a separate tag. |
+Check each asset against its `.sha256`. Match the device, engine and iOS build to
+[`runtime.json`](release-package.md#runtimejson) before updating.
 
-Check the matching SHA-256 file for each asset. An APK-only release must leave
-`releases/latest` pointing to a release with the runtime. The app checks its own version
-through the public notes.
+| Asset | Contents |
+| --- | --- |
+| `oneios-runtime-<version>-arm64.tar.zst` | Runtime, guest components, helpers and prelink pairing files |
+| `oneios-tool-<version>-android-arm64` | Same Android CLI as the runtime's `bin/oneios-tool` |
+| `OneiOS-<versionName>-debug.apk` | Android manager. Installing it alone leaves the guest unchanged. |
+| `sapd-kit-<version>.tar.zst` | Optional companion on a separate prerelease tag |
+
+APK-only updates keep `releases/latest` pointing to a runtime. The app reads its own
+version from the public notes. Check [signing compatibility](release-local.md#the-debug-key)
+before replacing an older manager.
 
 ## Cutting a release
 
-1. Confirm the requested version and artifacts, the source commit, the app revision and
-   the kernel pin. Resolve dirty files, existing tags or stale prelink pairing files first.
-2. Follow the [release checklist](agent-workflows.md#releases). Run the host tests
-   separately, including the runtime and kernel suites. Confirm [hardware validation](../CLAUDE.md#verification)
-   for any S24 Ultra default change.
-3. Write the main changes in `docs/changelogs/v<VERSION>.md` and companion changes in
-   `docs/changelogs/sapd-kit-<VERSION>.md`. [Preview the notes](building.md#public-release-notes)
-   with `oneios-tool release-notes VERSION` before publishing.
-4. Choose the [local](#releasing-from-a-build-machine) or [CI](#ci-and-releases) path for the
-   requested release. Check the actual assets, checksums and published revisions.
-5. After publication, [review open issues](agent-workflows.md#issues) against the shipped
-   artifacts. Report host and phone results separately in the handoff.
+1. Follow the [release checklist](agent-workflows.md#releases). Confirm the requested
+   assets, version, source and app revisions, [kernel pins](../kernel/release-kernel.txt)
+   and guest provenance. Never move a tag or replace an asset with different bytes.
+2. Run and fix host tests separately, including `runtime/host-tests.sh`,
+   `kernel/tests/host.sh` and applicable app tests. Before shipping an S24 Ultra
+   default change, [compare both phone boots](../CLAUDE.md#verification) for
+   `frame:`, `touch:` and `thermal:` results.
+3. Write [main and kit notes](build/release.md#public-release-notes) in
+   `docs/changelogs/v<VERSION>.md` and `docs/changelogs/sapd-kit-<VERSION>.md`.
+   Substitute the release number for `VERSION` to preview the text locally.
+   Neither command builds or publishes.
+
+   ```sh
+   oneios-tool release-notes VERSION
+   oneios-tool release-notes VERSION --kit
+   ```
+
+   For a main preview with an APK, add `--apk-version NAME --apk-code CODE` together.
+   Without a kit, use `--no-kit` on the main preview and skip the second command.
+4. Choose [local packaging](#releasing-from-a-build-machine) or [CI](#ci-and-releases).
+   Publish only when requested. Verify the public tag, assets, checksums and app revision.
+5. [Review all open issues](agent-workflows.md#issues) against the shipped files.
+   Report host results and device evidence separately.
 
 ### Releasing from a build machine
 
-Use a clean, committed tree. Replace `VERSION` with the target version.
-This command builds and checks the artifacts locally.
+Check [local prerequisites](release-local.md#releasing-from-a-build-machine) and save
+any existing `out/release-local/VERSION/` first. The CLI clears it, even for a local build.
 
 ```sh
 oneios-tool release VERSION --skip-tests --build-only
 ```
 
-For an authorized publication from `origin/main`, omit `--build-only`.
-The `--skip-tests` option skips the separate tests lane and Gradle unit tests.
-Package validation and APK signing checks still run. If publication fails, inspect
-existing drafts before retrying. Use a new version for a replacement asset.
-
-See [local build options](release-local.md) for platform-specific settings, source pins,
-signing checks and lane logs.
+Review `files/`, `logs/`, `notes.md` and, if built, `kit-notes.md`. For authorized publication,
+`oneios-tool release VERSION --skip-tests` **builds again and publishes**. Keep
+`--skip-tests` on both runs. It skips the tests lane and Gradle unit tests. Package,
+authentication add-on and APK signing checks still apply.
 
 ## CI and releases
 
-Confirm which artifacts the workflow will publish before dispatching it. Compare the job
-summary with the requested revisions, especially the app and pinned hosted guest files.
-Use the [CI reference](release-pipeline.md) for guest transfers, caching and packaging failures.
+Manual runs of [build and release](release-pipeline.md#ci-and-releases) **publish by default**.
+Clear **Publish** for a dry run. CI resolves the app branch once, reuses a pinned hosted
+guest and omits the separate SAPD kit.
 
 ## What is never in a release
 
-Keep Apple firmware, kernelcaches, cryptexes, trust caches, kexts, image sets and
-prelinked kernel collections outside Git and release assets. See the
-[package exclusions](release-package.md#what-is-never-in-a-release) and
-[kernel packaging reference](release-pipeline.md#the-kernel-in-a-release).
+Keep Apple firmware, kernelcaches, cryptexes, trust caches, kexts, `kernel.kc`, image
+sets, OEM packages and private session data out of Git and all assets. See [package exclusions](release-package.md#what-is-never-in-a-release)
+and [source-built kernels](release-pipeline.md#the-kernel-in-a-release).
 
 ## The SAPD kit
 
-Use the [companion packaging rules](release-package.md#the-sapd-kit) to verify the
-separate tag and checksum. Keep the native runtime executables aligned and private
-session files out of the release stage.
+Use the [kit reference](release-package.md#the-sapd-kit) to check the matching
+`sapd-kit-<version>` prerelease, runtime companions and private file exclusions.
 
 ## Built-in setup
 
-Local APK releases build the [Sileo bootstrap](jailbreak.md) before assembling the full app.
-Set `ONEIOS_SKIP_JAILBREAK=1` to omit it. In CI the iOS guest producer supplies the archive
-and manifest to combined runtime and app builds. APK-only CI builds and standalone Android
-checkouts without the archive offer computer setup. Probe builds never include it.
+Local full APK builds include the [Sileo bootstrap](jailbreak.md) unless
+`ONEIOS_SKIP_JAILBREAK=1`. Combined CI builds take it from the iOS guest producer.
+APK-only CI and standalone builds without it offer computer setup. Probe builds omit it.
 
-Gradle checks the size and SHA-256 against `out/ikernel-cache/jailbreak/manifest.txt`.
-Only `assets/oneios/jb.tgz` may carry that archive. The APK audit checks its digest again.
-The runtime ships the updated OneiOS app and signed `usr/libexec/idroid-installd`.
-Installing the APK alone leaves the guest unchanged. The Android setup and recovery changes
-adapt [#631](https://github.com/akshaynexus/OneiOS/pull/631) in the existing app.
+Gradle checks size and SHA-256 against `out/ikernel-cache/jailbreak/manifest.txt`.
+The [APK audit](../.github/scripts/check-apk.sh) accepts that digest only at
+`assets/oneios/jb.tgz`. The runtime supplies the guest app and signed
+`usr/libexec/idroid-installd`. The manager adapts setup and recovery from
+[#631](https://github.com/akshaynexus/OneiOS/pull/631).
