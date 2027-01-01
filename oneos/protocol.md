@@ -1,284 +1,244 @@
 # App protocol and log messages
 
-[Android manager and session ABI 1](interface.md)
-
-- [7. Overlay mode](#7-overlay-mode)
-- [8. Log lines the fork reads (Session logs, fork 0.4.76)](#8-log-lines-the-fork-reads-session-logs-fork-0476)
-- [9. oneios-tool in the app (fork branch `app-oneios-tool`, 2026-11-15; not run on the phone yet)](#9-oneios-tool-in-the-app-fork-branch-app-oneios-tool-2026-11-15-not-run-on-the-phone-yet)
-- [Native iOS restart and preflight](#native-ios-restart-and-preflight)
+[Session ABI 1](interface.md) · [Runtime package](staging.md) · [Tool protocol](../tools/oneios-tool/commands/serve.md)
 
 ## 7. Overlay mode
 
-Not part of this interface. The fork only does the takeover session.
+The Android manager runs takeover sessions. Overlay mode is outside this ABI.
 
-## 8. Log lines the fork reads (Session logs, fork 0.4.76)
+<a id="8-log-lines-the-fork-reads-session-logs-fork-0476"></a>
+## Session log markers
 
-The fork's **Session logs** screen (its `docs/oneios.md`, "Session logs"; `OneiosLogs.kt`, `oneios_root.sh logs` and
-`logfile`, both read only) shows `session/xnuhost.log` and `logs/xnuhost-*.log` and puts a summary above each: how
-far the boot got, the kernel panic, the processes that died, how the session ended. Its *Collect logs* takes the
-same files, redacted. It reads these lines and nothing else, so change one only together with the fork's
-`OneiosLogs.kt` and `OneiosLogsTest`. A line it does not find is simply not in the summary.
+[`OneiosLogs.kt`](https://github.com/akshaynexus/OneOS/blob/f09d40318bc2d952a2df67ad896db61481661b51/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosLogs.kt)
+summarizes `session/xnuhost.log` and rotated logs from root's read-only `logs` and
+`logfile` verbs. Missing markers leave gaps. **Collect logs** redacts the same files.
+Coordinate changes with `OneiosLogsTest`, the [switch feeder](../runtime/scripts/oneios_switch.sh)
+and `OneiosScriptTest`.
 
-- **The framing** of xnuhost's log (`runtime/core/src/log.rs`, xh-core): `[seconds.millis] xnuhost I|E|D text`, `[seconds.millis] guest
-  text` (the tag is `guest` padded to nine characters), and `xnuhost !! text 0x<16 hex> 0x<16 hex>` with no time.
-  Its chips are E (`xnuhost E`), !! (`xnuhost !!`), guest, and the word `panic`.
-- **Stages**, in this order, the furthest one seen being "how far the boot got":
-  `xnuhost I xnuhost: session ABI` (also the start of a new boot after a restart in place);
-  `xnuhost I cpu0: entering the kernel at`; console `Darwin Kernel Version`; console `BSD root: `;
-  console `load_init_program: attempting to load`; console `com.apple.xpc.launchd|`; the first console line with
-  `backboardd[`; the first with `SpringBoard[` or `crashed: SpringBoard.`; `xnuhost I guest ready: first frame`.
-- **The boot screen's twelve steps** (the switch's feeder, `oneios_switch.sh` `log_scan`, 2026-11-22; change one of
-  these only together with it and its `OneiosScriptTest`): 1 the switch itself (One UI stops); 2 the first
-  `oneios inner: ` line or `xnuhost I xnuhost: session ABI`; 3 `xnuhost I memory: the guest's RAM is held for the
-  session`; 4 `xnuhost I memory: the guest's RAM is held: `, `xnuhost I cpu0: entering the kernel at`, console
-  `Darwin Kernel Version` or `BSD root: `; 5 console `OneiOS Data: first start`; 6 console `OneiOS Data: unpacking
-  the seed` (5 and 6 on a first start only); 7 console `load_init_program: attempting to load`; 8 console
-  `com.apple.xpc.launchd|`; 9 the first console line with `SpringBoard[` or `crashed: SpringBoard.`; 10 the first
-  with `backboardd[`; 11 `xnuhost I display: the guest's first frame of its own`; 12 `xnuhost I guest ready: first
-  frame`.
-- **Panic:** console `panic(cpu N caller 0x...): TEXT`.
-- **Processes that died:** console `sheng-exit: NAME[PID] status 0xS reason ns N code 0xC` (the signal is S's low
-  7 bits), `Process[PID] crashed: NAME.`, `[NAME: killed] exiting with signal N`.
-- **The end:** `xnuhost I stopping: WHY (reason R, code C)` with WHY one of `signal N`, `the guest halted on cpuN`,
-  `PSCI SYSTEM_OFF`, `PSCI SYSTEM_RESET`, `kernel fault` (any other WHY is shown as it is) and R one of
-  `XH_HALT_*`; `xnuhost I exit N` with the exit codes of `docs/booter.md`; `xnuhost I the guest asked for a
-  restart: starting again`; `xnuhost E the guest restarted N times without getting ready`;
-  `xnuhost !! fault inside a host call: signal, address` and `fault on a host thread: signal, address` (the first
-  value is the signal); `xnuhost !! kernel fault with no exception upcall`; `xnuhost !! fatal signal N (NAME) on
-  thread 'T' (tid N): code C, sent by pid P uid U` or `..., address 0x...` (the runtime after v0.1.19: an abort, a bad
-  system call, a timer or another process's signal, and after the two fault lines above; `docs/booter.md`, "Log");
-  the inner shell's `oneios inner: DATE TIME xnuhost PID ended: exit N | killed by signal S (NAME)` (section 4),
-  the last line of every log from the OneOS app after 0.5.80.
+[Runtime framing](../runtime/core/src/log.rs) uses `[seconds.millis] xnuhost I|E|D text`,
+`[seconds.millis] guest text` (tag padded to nine characters), or untimed
+`xnuhost !! text 0x<16 hex> 0x<16 hex>`. Filters match `xnuhost E`, `xnuhost !!`,
+`guest` and `panic`. The table lists feeder steps, with the `xnuhost I` or guest
+prefix omitted. The app summary orders backboardd before SpringBoard and uses its
+furthest recognized stage. It does not count every feeder step.
 
-An exit with code 2 (setup) has no line of its own: the fork shows the last `xnuhost E` line of a log that never
-entered the kernel. A line that said so (`exit 2`) would be better, and the fork would read it as it is.
+| Step | Trigger |
+| --- | --- |
+| 1 | Switch begins stopping One UI |
+| 2 | `oneios inner: ` or `xnuhost: session ABI`. A new ABI line resets the boot. |
+| 3 | `memory: the guest's RAM is held for the session`, `ikernel: cpus=` or `ikernel: gpu engine:` |
+| 4 | `memory: the guest's RAM is held:`, `cpu0: entering the kernel at`, `Darwin Kernel Version`, `BSD root:`, `ikernel: gpu host:` or `ikernel: started, pid` |
+| 5–6 | `OneiOS Data: first start` then `OneiOS Data: unpacking the seed` on first use only |
+| 7–8 | `load_init_program: attempting to load` then `com.apple.xpc.launchd\|` |
+| 9 | `SpringBoard[` or `crashed: SpringBoard.` |
+| 10 | `backboardd[`, `ikernel: panel link on` or `ikernel: panel link: connected` |
+| 11 | `display: the guest's first frame of its own` or `ikernel: panel power on` |
+| 12 | `guest ready: first frame`. Check the [black-frame timeout](startup.md#5-what-xnuhost-must-do-for-the-switch). |
+
+### Failures and exit records
+
+- Guest panic uses `panic(cpu N caller 0x...): TEXT`. Process deaths use
+  `sheng-exit: NAME[PID] status 0xS reason ns N code 0xC` (signal in the low seven
+  status bits), `Process[PID] crashed: NAME.` or `[NAME: killed] exiting with signal N`.
+- `stopping: WHY (reason R, code C)` reports `signal N`, `the guest halted on cpuN`,
+  `PSCI SYSTEM_OFF`, `PSCI SYSTEM_RESET`, `kernel fault` or the verbatim reason.
+  `R` maps to `XH_HALT_*`. Use `xnuhost I exit N` or, for setup failure before
+  kernel entry with no exit line, the last `xnuhost E`. See [exit codes](../docs/booter.md).
+- `xnuhost !!` reports `fault inside a host call: signal, address` or
+  `fault on a host thread: signal, address` (signal first),
+  `kernel fault with no exception upcall` or `fatal signal N (NAME) on thread 'T' (tid N): code C`
+  with sender PID and UID or fault address.
+- The inner shell appends `oneios inner: DATE TIME xnuhost PID ended: exit N` or
+  `killed by signal S (NAME)`. Match `xnuhost.exit` by PID. Without a matching
+  record the watcher reports `how is not recorded`.
+- Before logs rotate, the watcher copies bounded evidence to `return.log`. Check
+  kernel OOM and low-memory kills (six lines), supervisor and `ikernel-gpuhos` matches
+  (four excluding binder `returned -11` so [GPU kills](https://github.com/akshaynexus/OneiOS/issues/551)
+  remain visible), lmkd or killinfo (three) and PID logcat (four). Correlate with
+  `MemAvailable`, `SwapTotal`, `SwapFree`, memory PSI and cgroup `memory.events`
+  where the controller exists.
 
 ### Current switch progress
 
-The OneOS launcher keeps `@@OK switch` as a dispatch acknowledgement. Immediately before this
-reply it sends `@@RESULT switch-attempt EPOCH.PID OFFSET`, where the decimal byte offset precedes
-the new header in `switch.log`. A separate read-only `switchlog OFFSET` request follows only that
-file after verifying its type and links. After `@@OK switchlog`, every complete line starts with
-`| ` and is log data. The app waits for the matching `=== OneOS switch attempt EPOCH.PID ===`
-and stops interpreting records on a new switch, a refusal, a recognized failure or launch.
-The follower is independently limited to five minutes and 1 MiB. Closing it cannot stop the session.
+1. Match `@@RESULT switch-attempt EPOCH.PID OFFSET` immediately before `@@OK switch`.
+   The latter acknowledges dispatch only. `OFFSET` is the byte position before the
+   new header in `switch.log`.
+2. `switchlog OFFSET` checks file type and links. After `@@OK switchlog`, treat
+   complete `| `-prefixed lines as data. Start at the matching
+   `=== OneOS switch attempt EPOCH.PID ===`. Stop on another attempt, refusal,
+   recognized failure or launch. Closing the reader (5 min, 1 MiB limits) leaves
+   the session running.
+3. Recognize `CHECKING:`, `PREFLIGHT REFUSED:`, five session stages and V54
+   `step` and `progress BYTES FILES` messages. File counts reset per volume. Share
+   only filtered, bounded details unless the full file was explicitly requested.
+   Avoid automatic `status` after dispatch. Even `prepare-v54 --check` competes
+   for the preparation lock. Evidence covers host tests and S24 Ultra log replay,
+   with live screen verification still pending.
 
-The app recognizes `CHECKING:`, `PREFLIGHT REFUSED:`, the five session stages and the V54
-installer's `step` and `progress BYTES FILES` records. File counts restart per volume.
-The live dialog copies or shares only filtered, bounded details. The full file remains opt-in.
-Do not issue a second automatic `status` after a successful dispatch. Even the read-only
-`prepare-v54 --check` takes the same exclusive lock as the detached preparation.
-Host tests and an S24 Ultra log replay passed. The new app screen has not been phone-tested.
+<a id="9-oneios-tool-in-the-app-fork-branch-app-oneios-tool-2026-11-15-not-run-on-the-phone-yet"></a>
+## Tool requests from OneOS
 
-## 9. oneios-tool in the app (fork branch `app-oneios-tool`, 2026-11-15; not run on the phone yet)
+[OneOS](https://github.com/akshaynexus/OneOS/blob/f09d40318bc2d952a2df67ad896db61481661b51/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosTool.kt)
+runs the staged `bin/oneios-tool` once per flow. Paths below are relative to
+`/data/local/tmp/oneios` unless absolute.
 
-**Performance sharing.** The engine and version in a `telemetry-sessions` preview can be
-null when the end of a large log lacks the boot records. Keep the entry in order and send
-its ID and fingerprint to `report-attest` in performance mode. Check any known preview
-values against the full log's attested metrics and send the metrics bytes unchanged.
-Never fill in a missing engine from the current settings.
+- `oneios_root.sh tool work` and `tool read` require the stage, runtime and
+  matching `runtime.sha256` entry. Work refuses during a session. After `@@OK tool <mode>`
+  root runs `nice -n 10 runtime/bin/oneios-tool serve --stage /data/local/tmp/oneios`
+  with `TMPDIR` under `tool/`. Exchange one JSON object per line.
+- Require `hello.proto=1`. Use `cmds` for capabilities and `kb` for pairing format.
+  Missing `kb` implies format 1 (through 0.1.13). Format 2 contains reviewed `match/`
+  fixtures only. An old reader blocks kernel update and counts as lacking `make-image`.
+  `tool` is display-only. Before 0.1.17 it could show crate version 0.1.0
+  ([#75](https://github.com/akshaynexus/OneiOS/issues/75)).
+- Standard reads include strict `sums` against runtime and image lists, `cpu`,
+  `log-list`, `log` (`file=xnuhost`), `ioslog-boots` and `ioslog-show`
+  (`source=data/data.img`, `boot=last` for hosted logs).
+- Send `{"cmd":"cancel","id":...}` to cancel. On pipe close the tool cancels
+  active work, cleans temporary files, sends `bye` and exits. After 10 s the
+  app can run `untool` to end matching serve processes and descendants four
+  levels deep (SIGTERM, then SIGKILL after 2 s) before closing `su`.
+- When advertised, `pause` and `resume` with the same ID handle user requests
+  and network loss. Track `paused`, `resumed`, `net` (`state` waiting or resumed,
+  `next`, `text`) and ID-specific errors. Reissue the same request to reuse saved
+  parts after app termination.
 
-**Configuration checks and recovery (host-tested).** The editor correlates
-`conf check` results with the exact draft that produced them. A refused write
-can include a separate `show` reply for the unchanged saved file. The editor
-keeps the draft in that case. It reads both `switches` and `keys` from the
-version 1 catalog, so a config-only entry such as `native-cellular` can offer
-on and off choices. Choosing a value edits one line in memory and requests a
-new check. Only an explicit save writes through the existing root contract.
-Warnings are advisory. Missing rules and ambiguous lines require review.
-This works with the 0.1.88 catalog and does not require a new root verb.
-The independent CLI commands `conf lint` and `conf fix` are described in
-[the command reference](../tools/oneios-tool/README.md).
+### Image creation
 
-**Failure details.** Keep the failed step and available refusal or error code
-with the suggested remedy. The app filters the diagnostic before display and
-copy. A configuration error uses line and rule information instead of quoting
-the draft. Copying neither restarts the job nor sends a report.
+Use this contract only for a requested image build. It can replace an installation.
+Match changes to `OneiosTool.makeImageRequest` and `OneiosMakeImage`.
 
-The runtime package carries the Rust tools for the phone as `bin/oneios-tool` (`docs/releases.md`, "oneios-tool for
-the phone": why there and not in the APK). The fork runs it for one flow at a time, as root, with One UI up:
+1. Check `status`, an actual staged kernel and the pairing inputs via `kbinput`
+   (nine for the original fixture set). A missing kernel, placeholder or older
+   capability can trigger one runtime update attempt. A missing kernel or pairing
+   input yields `not-found`.
+2. Root starts `begin image` and `tool work`. Send one `make-image` request with
+   `profile` under `runtime/lib/profiles/`, `indir=make/inputs`, `work=make`,
+   `out=image.new`, `sums_list=image.new.sha256`, `ids_list=image.new.ids` and
+   `resume=true`. Use the selected build, e.g. `ios-27.3-iPhone18-2.toml` for
+   24C69. The older default request names 27.0.1. Supply matching `xnu` and `kb`
+   for additional builds. Explicit profiles avoid ambiguous older readers.
+3. Let `make-image` check space **before** fetching. It resumes pinned inputs,
+   authenticates and verifies the images, reads APFS `/private/var` without mounting,
+   applies root tweaks, packs the seed and prelinks against the matching Apple
+   kernelcache. Require audit and stub checks, manifest verification and complete,
+   sorted digest and identity lists including `manifest.json`.
+4. Accept `start` with the [defined steps](../tools/oneios-tool/crates/oneios-imagebuild/src/lib.rs),
+   one `space` event (`need`, `free`), byte progress and pause/resume events.
+   Handle `space`, `auth`, `mismatch`, `audit`, `not-ported`, `not-found`, `usage`
+   and `exists` refusals. On cancel or failure retain `make/inputs` and discard
+   incomplete build outputs. Never publish an empty set or lists.
+5. On `ok` pass `files`, `format`, `version` and `build` to `finish image` in order.
+   The response also gives `out`, `bytes`, `manifest_sha256`, `seed_sha256`, `metal`
+   and `kernel_sha256` when available.
 
-- `oneios_root.sh tool work|read`: refuses without a stage or a staged runtime, when the runtime has no
-  `bin/oneios-tool` ("get a newer runtime"), when that file is not the one whose SHA-256 root recorded in
-  `runtime.sha256` at staging, and (`work` only) during a session. Then it prints `@@OK tool <mode>` and
-  `exec`s `nice -n 10 runtime/bin/oneios-tool serve --stage /data/local/tmp/oneios` with `TMPDIR=<stage>/tool`, on
-  the app's pipe. From there the lines are the tool's protocol (`tools/oneios-tool/README.md`, "serve": protocol 1,
-  one JSON object a line; the fork's `OneiosTool.kt` reads them). The fork reads `hello`'s `proto` and refuses
-  another one. `hello`'s `tool` is the release's version (runtime/package.sh builds with `ONEIOS_VERSION`; up to
-  v0.1.16 every release said the crate's `0.1.0`, which the app shows as "0.1.0 · 8 threads": issue 75); the fork
-  only shows it. `hello`'s `kb` (2 since 2026-11-22; absent in runtimes up to 0.1.13, which read 1) is the format of
-  the pairing files the tool's prelink reads, the fork's `kb.json` `kb`: format 2 is `match/` with the reviewed
-  fixtures alone, format 1 also had XnuPrelink's three Python sources. With a tool below the app's format, Update
-  the kernel stops before any request ("get the latest OneiOS runtime") and Make iOS image counts the tool as one
-  without `make-image` (the newest runtime is staged once).
-- The app writes requests and `{"cmd":"cancel","id":...}`, and ends the flow by closing the pipe; the tool cancels
-  what runs, removes what it wrote, says `bye` and exits. When it has not ended 10 s after the pipe closed, the app
-  runs `oneios_root.sh untool`: every process whose command line holds `<stage>/runtime/bin/oneios-tool serve`, and
-  their children four levels down, get SIGTERM, then SIGKILL after 2 s; then it ends its `su`.
-- What the fork sends (`OneiosToolJob.kt`): `sums` of `runtime/` and `image/` against `runtime.sha256` and
-  `image.sha256` (`strict`), `cpu`, `log-list` and `log` (`file` `xnuhost`), `ioslog-boots` and `ioslog-show`
-  (`source` `<stage>/data/data.img`, `boot` `last`), and for Make iOS image root's `begin image`, then
-  `make-image` with `profile` `<stage>/runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml`, `out` `<stage>/image.new`,
-  `sums_list` `<stage>/image.new.sha256`, `ids_list` `<stage>/image.new.ids` and `work` `<stage>/make`, then root's `finish image <files> <format> <version> <build>`
-  with those four fields of `make-image`'s `ok`.
-  **`make-image` is in the tool since 2026-11-21** (`tools/oneios-tool/README.md`, "serve" (the commands) and
-  "image build"): the request the app sends is taken as it is, no key of it changed. It fetches the profile's
-  members itself (resumable, `resume` defaults to true; the app's `fetch` before it is then only a quicker first
-  pass and may stay), decrypts, copies `/private/var` with the tool's own APFS reader, packs the seed, prelinks the
-  staged runtime's `kernel/xnu.macho` (`runtime.json` `kernel.path`) with Apple's kernelcache and the pairing files
-  in `<stage>/kb/` (the audit and `stubs-check` decide), writes `manifest.json`, checks the set (`verify`) and writes
-  `image.new.sha256` and `image.new.ids` whole (sorted, `manifest.json` included, the lines root's `receive` writes).
-  Events: the steps of `start` (`check`, `directory`, `download`, `decrypt`, `place`, `data`, `tweaks`, `seed`,
-  `kernelcache`, `kernel-check` ... `kernel-place`, `manifest`, `verify`, `lists`), **one `space` event** at `check`
-  (`refused` `space` before anything is fetched or written), `progress` with bytes, `paused`/`resumed` (it is
-  pausable). `ok`: `files`, `format`, `version`, `build` (root's four), and `out`, `bytes`, `manifest_sha256`,
-  `seed_sha256`, `kernel_sha256`. A cancel or a failure leaves `image.new` empty and both lists empty, removes
-  `make/build/`, keeps `make/inputs/`.
-  **What the app has to do for it:** (1) write the pairing files into `kb/` (root's `kbinput` ×9, as Update the
-  kernel does) before `make-image`, or it is refused `not-found` naming them; (2) stage a runtime with a kernel
-  (v0.1.12 or newer), or it is refused `not-found` ("the staged runtime has no kernel"). The root tweaks run in its
-  `tweaks` step (oneios-tweaks, the OS volume read from its image; the manifest's `tweaks` record is
-  `{"hook": "oneios-tool image tweaks", "hook_sha256": <the tool's binary>, "info": ...}`, no `commit`). The AEA decryption
-  is in it since 2026-11-21 (`decrypt`: the key from Apple's key service, kept in `<indir>/.aea-keys/`, every byte
-  authenticated, the plain image checked against the profile's `plain_sha256`, resumable; a wrong key or a changed
-  byte: `refused` `auth`). The same decryption alone is the request `aea` (`in`, `out`, `sha256`, `key_cache`,
-  `key_file`, `resume`; steps `key`, `check`, `decrypt`, `place`; `ok` with `out`, `bytes`, `sha256`, `key`): the fork
-  need not send it, `make-image` runs it.
-  `"tweaks": false` makes a set without the root tweaks (as `build.sh --no-hook`; whether such a set boots was not
-  tried, the tweaks turn off launchd jobs the guest is known to need off): for tests only, the app should not send
-  it. `profile`: the app sends `<stage>/runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml` (fork `62a2383`, 2026-11-23:
-  issue 75). Without it, a tool up to v0.1.16 takes a default only from a `lib/profiles/` of one file, and every
-  released runtime packs four or more (v0.1.16: five), so it refused `usage` ("holds 5 profiles: give \"profile\"") and the app said
-  "OneOS and the runtime don't agree"; the tool after v0.1.16 takes, of the IPSW profiles there (host profiles are
-  not), the staged kernel's iOS build (`runtime.json` `kernel.profile`) for iPhone18,2. Optional keys the app need
-  not send:
-  `xnu`, `kb`, `kernelcache`, `kc`, `no_kernel`, `fetch`, `source`, `keep_work`, and the tweaks' `helpers`,
-  `metal_plugin`, `camera_plugin`, `scale`, `tweaks_config`, `tweak_args`.
-- Make iOS image (fork `7e34fa4`, not run on a phone; no PC needed): root's `status`; when the staged runtime has no
-  kernel (or is a placeholder), the latest release's runtime is staged first (as Get the runtime; nothing is
-  downloaded when the latest is the staged version); root's `kbinput` ×9; `begin image`; `tool work`. When `hello`'s
-  `cmds` lack `make-image`, the tool is closed, the latest runtime staged once and the tool opened again. Then one
-  `make-image` with `indir` `<stage>/make/inputs`, `out` `<stage>/image.new`, `sums_list` `<stage>/image.new.sha256`,
-  `ids_list` `<stage>/image.new.ids`, `work` `<stage>/make`, `resume` true, `profile`
-  `<stage>/runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml` (since fork `62a2383`; before, none: issue 75), and nothing
-  else (`xnu`, `kb` and `tweaks` are the tool's defaults), then root's `finish image <files> <format> <version> <build>` with those four
-  fields of its `ok`. No `fetch` before it (it would download about 11 GB before `make-image`'s room check) and no
-  `tweaks` after it. The fork relies on: those keys; the `start` step list; one `space` event with `need` and `free`;
-  the refusal codes `space`, `auth`, `mismatch`, `audit`, `not-ported`, `not-found`, `usage`, `exists`; `ok`'s
-  `files`, `format`, `version`, `build`, `bytes`, `manifest_sha256`; and `make/inputs` being kept after a stop. Change
-  these only together with the fork's `OneiosTool.makeImageRequest` and `OneiosMakeImage`.
-- `tweaks` (in the tool since 2026-11-21; `tools/oneios-tool/README.md` "serve" (the commands) and "image
-  tweaks"): the root tweaks and the image build's userland hook in the tool, no Python, the OS volume read from its
-  image (`os_image`) without a mount. Keys: `data` (the copied Data tree), `overlay`, `os_root` or `os_image`
-  (`os_volume`), and optionally `build`, `helpers`, `metal_plugin`, `camera_plugin`, `scale` (2 or 3), `config`,
-  `args` (a list of more `apply` options), `owners`, `info`. Steps `tweaks`, `place`; one `space` event. `ok`:
-  `out`, `build`, `disabled_jobs`, `owner_cdhashes`, `first_start_unpacker`, `off`, `not_found`. A wrong input:
-  `refused` `input`. It no longer answers `not-ported`. In the Make iOS image flow `make-image` runs the tweaks
-  itself (its `tweaks` step), so the app does not need to send `tweaks` on its own: the keyless `tweaks` that
-  Make iOS image sends after `make-image` (fork `OneiosToolJob.kt`, "Drop it when make-image comes") is now
-  refused `usage` (`tweaks: "data" is missing`) instead of `not-ported`; the fork no longer sends it (`7e34fa4`).
-- Update the kernel (fork `53abb04`, not run on a phone; no PC needed): root's `status` and `kbinput` ×9, then in one
-  `tool work` session, unless `kb/kernelcache.macho` is the pin of the fork's `kb/kb.json`: `fetch` with `profile`
-  `<stage>/runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml`, `indir` `<stage>/make-kernel/inputs`, `only`
-  `["kernelcache"]`, `resume`; `im4p` with `in` `<stage>/make-kernel/inputs/kernelcache.release.v54`, `out`
-  `<stage>/make-kernel/kernelcache.macho`; root's `kbcache <bytes> <sha256>`. Then `prelink` (`out`
-  `<stage>/make-kernel/out`) and, on the user's Activate, root's `finish kernel` (the old set kept as `kernel.prev`,
-  every hash and list rewritten). The fork relies on: `fetch` taking `only` as a list of roles, the profile's role
-  `kernelcache` and member `kernelcache.release.v54`, `im4p`'s `ok` carrying `bytes` and `sha256`, and the runtime
-  package's `kernel/xnu.macho` (`runtime.json` `kernel`). Change these only together with the fork's
-  `OneiosTool.kernelcacheFetchRequest` and `kernelcacheDecodeRequest`. Measured on the Linux PC: fetch 12.4 s, im4p
-  0.1 s, 78,135,296 bytes, sha256 `349c4692...` (the pin).
-- Pause and Resume: the fork sends `{"cmd":"pause","id":...}` and `{"cmd":"resume","id":...}` (the user's buttons;
-  and Android's default network lost and back) and shows `paused`, `resumed` and `net` (`state` `waiting`|`resumed`,
-  `next`, `text`; an `error` with the id and a code), only when `hello`'s `cmds` lists `pause` and `resume`. These follow
-  the tool's README of branch `tool-download-resume` ("Downloads on a mobile network"). A flow the
-  app was ended in is started again with the same requests; the tool goes on from what `resume` kept.
+[Request options](../tools/oneios-tool/crates/oneios-serve/src/cmds.rs) include
+`kernelcache`, `kc`, `no_kernel`, `fetch`, `source`, `keep_work`, `helpers`,
+`metal_plugin`, `camera_plugin`, `runtime_plugins`, `scale`, `tweaks_config` and
+`tweak_args`. Reserve `tweaks=false` for tests. Required launchd changes may be absent.
+Do not send redundant `fetch`, `aea` or keyless `tweaks` requests.
+
+| Separate request | Contract |
+| --- | --- |
+| `aea` | `in`, `out`, `sha256`, `key_cache`, `key_file`, `resume`. Steps `key`, `check`, `decrypt`, `place`. Verify `plain_sha256` and keep `.aea-keys/` private. Authentication failure refuses the request. Result includes `out`, `bytes`, `sha256` and `key`. |
+| `tweaks` | `data`, `overlay` and one of `os_root` or `os_image` with optional `os_volume`. Options include `build`, `device`, `helpers`, `metal_plugin`, `camera_plugin`, `scale` (2 or 3), `config`, `args`, `owners` and `info`. Expect a space check, `tweaks` and `place`. Invalid inputs can yield `input` or `usage`. |
+| `tweaks` result | `out`, `build`, `disabled_jobs`, `owner_cdhashes`, `first_start_unpacker`, `off` and `not_found`. The manifest records `hook` (`oneios-tool image tweaks`), tool digest `hook_sha256` and `info`. |
+
+### Hosted kernel update
+
+`OneiosTool.kernelcacheFetchRequest` and `kernelcacheDecodeRequest` coordinate this
+flow. After `status` and matching `kbinput`, reuse the decoded cache only when it
+matches `kb.json`. Otherwise `fetch` the selected profile's `["kernelcache"]` role
+with resume into `make-kernel/inputs`. Decode `kernelcache.release.v54` via `im4p` to
+`make-kernel/kernelcache.macho` and pass its `bytes` and `sha256` to `kbcache`.
+
+`prelink` writes `make-kernel/out`. Activation via `finish kernel` can update hashes,
+lists, manifest and associated add-on state, retaining `kernel.prev`. The manager can
+automate activation. For a scoped change use the [hosted patch procedure](../docs/phone-staging-flow.md).
+[Historical Linux result](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/oneos/protocol.md)
+measured 12.4 s fetch and 0.1 s decode for 78,135,296 bytes (`349c4692…`).
+
+### Configuration and reporting
+
+- Match `conf check` to the exact draft. A refused write can include `show` for
+  unchanged settings. Retain the draft. Catalog v1 `switches` and `keys` support
+  config-only choices such as `native-cellular` (including catalog 0.1.88).
+  Edit in memory and recheck. Only explicit save writes. Warnings are advisory.
+  Review missing rules and ambiguous lines. See [CLI checks](../tools/oneios-tool/commands/configuration.md).
+- Keep the failed step, refusal code and remedy. Filter diagnostics before display
+  or copy. Show config rule and line without quoting private drafts. Copying cannot
+  restart a job or authorize reporting.
+- In authorized performance sharing, a truncated `telemetry-sessions` preview may
+  lack engine or version. Preserve order, ID and fingerprint for `report-attest`.
+  Match known values to full-log metrics. Send the attested bytes unchanged.
+  Never infer missing values from current settings.
 
 ### Native iOS 27.3 update
 
-OneOS reads the installed iKernel build separately from the hosted image.
-If retained, the hosted manifest stays on 24B156 after a native upgrade. For a stopped,
-standard V54 installation, `status` runs the verified runtime tool's
-`phone ikernel update-v54 --local STAGE --check`. The optional
-`@@RESULT native` record carries one of these values.
+Root uses `phone ikernel update-v54 --local STAGE --check` on stopped standard
+installations. Read `@@RESULT native` separately from the hosted manifest.
 
-| Value | OneOS behavior |
+| Result | Meaning |
 | --- | --- |
-| `24B156` | Offer **Update to iOS 27.3** for an eligible native installation. |
-| `24C69` | Report iOS 27.3 as installed when iKernel is selected. |
-| `runtime` | The tool lacks this command. Check for a newer runtime and repeat detection before downloading firmware. |
+| `24B156` | Eligible native base. Check for `native-companion missing`. |
+| `24C69` | Installed 27.3. `native-old 1` can indicate an older copy or leftover transfers. |
+| `unprepared` | No native root. The app can first prepare the staged 24B156 image. This is installation. |
+| `runtime` | Update command unavailable. Check runtime compatibility and repeat detection before downloading. |
 
-An absent or unrecognized result gives no permission to upgrade. The
-`update-ikernel` root verb accepts no arguments. It checks the selected engine,
-session, staged image and runtime tools, then invokes
-`phone ikernel update-v54 --local STAGE`. The installer uses the pinned
-iPhone18,2 profile and the same locked preparation and selection as the
-[host-assisted upgrade](../docs/building.md#stage-a-native-273-upgrade).
-It copies iOS data into the candidate root, verifies the selected root and
-disk, and retains the previous pair in the slot. Later writes to one
-installation do not propagate to the other.
-
-The app displays `@@STEP` progress. The `iKernel: checking copied iOS data`
-step compares the independent copy with both stopped guest volumes. The
-installer checks the signed OneiOS companion before downloading and verifies
-its installed files against the runtime before selecting the new root.
-Success requires a zero exit, a
-`@@RESULT native 24C69` record and `@@OK update-ikernel`. Refresh status
-before offering to boot. The update itself never starts a session. **Later**
-leaves One UI running. A user-requested switch uses the usual switch checks.
-OneOS explains that first boot may require setup and warns that removing iOS
-deletes both installations and their data.
+Absent or unknown results grant no permission. For a requested [full update](../docs/build/v54.md#stage-a-native-273-upgrade),
+`update-ikernel` takes no arguments. It verifies selection, tools and stopped state,
+can prepare a missing base, checks the installed 24B156 and invokes `update-v54 --local STAGE`.
+Track `@@STEP` including `iKernel: checking copied iOS data`. Require exit 0,
+`@@RESULT native 24C69` and `@@OK update-ikernel`. Selection keeps independent Data
+copies. Refresh status and preflight before a separately authorized boot.
 
 ### Native iPhone storage
 
-The OneOS storage editor uses the verified phone tool through the root script's
-`ikernel-storage` verb. The local command is
-`oneios-tool phone ikernel storage --local STAGE --json [--gib N | --auto]`.
-The single `@@RESULT storage` JSON record has `used_bytes` (the sum of `system_bytes`,
-`data_bytes` and `update_bytes`), `available_bytes`,
-`capacity_bytes`, `max_bytes`, `host_available_bytes`, `reserve_bytes`, `limit_bytes`
-(zero selects automatic sizing) and `live`. Changes require One UI, the standard
-24B156 root and the preparation lock. Refuse out-of-range totals without modifying
-the previous setting. The value covers the OS and its data together. Automatic
-leaves 2 GiB of shared storage for Android. The next launch applies the reported
-capacity without allocating a partition. See [storage reporting](../docs/native-runtime.md#native-iphone-storage-reporting).
+In One UI with native iOS selected, `ikernel-storage show` uses
+`oneios-tool phone ikernel storage --local STAGE --json`. Require one `@@RESULT storage`
+JSON record. `used_bytes` sums `system_bytes`, `data_bytes` and `update_bytes`. Also read
+`available_bytes`, `capacity_bytes`, `max_bytes`, `host_available_bytes`, `reserve_bytes`,
+`limit_bytes` and `live`. The root verb refuses an open session. Standalone CLI live
+figures are estimates. For a standard 24B156 or 24C69 root, `auto` or a whole GiB
+value changes [reported capacity](../docs/build/phone.md#native-ios-storage) under
+the preparation lock. Invalid totals leave the old setting intact. Zero limit means
+automatic, with 2 GiB reserved for One UI.
 
 ### What iOS uses on the phone
 
-`oneios_root.sh storage show` answers `@@RESULT storage-item <id> <KiB>` per part (`image`, `runtime`, `other`, `gunyah`,
-`old-ios`, `kernel-backup`, `downloads`) and `@@RESULT storage-free <KiB>`. A file linked into two places counts once, in
-the part that uses it. `storage clean <downloads|kernel-backup>...` deletes those two only. The old iOS copy goes with
-`remove-old-ios`, the Gunyah guest with `gunyah-reset`. All of them refuse during a session.
+`oneios_root.sh storage show` reports `@@RESULT storage-item <id> <KiB>` and
+`@@RESULT storage-free <KiB>`. Shared hard links count once. The IDs include `image`,
+`runtime`, `ikernel`, `hosted-data`, `remove-macos`, `gunyah`, `old-ios`, `kernel-backup`,
+`downloads`, `old-builds` and `other`.
+
+**`storage clean` can delete user data and rollback files.** It accepts downloads,
+old builds and the kernel backup, plus guarded installation, hosted Data and macOS
+removals. Hosted image deletion requires a fresh `storage-hosted` confirmation key
+and verified native installation. `remove-old-ios` and `gunyah-reset` are separate
+destructive verbs. Require explicit authorization, verified backups and an idle
+stage. Never change the selected engine to get past a refusal.
 
 ### iKernel firmware repair
 
-The companion app may run `oneios-tool phone ikernel prepare-v54 --local STAGE --repair`
-as root while One UI is running. A missing or empty root needs normal first-time
-preparation. For an existing standard 24B156 root with a missing or
-invalid dyld cache, it verifies the original staged OS image, restores only
-the firmware cryptex, and checks the result. It leaves `private/var` and
-`disks` alone, keeps replaced firmware in `.ikernel-cryptex-repair/OS`,
-and restores the old layout if the check fails. Allow 10 GiB of free space
-for the cryptex repair. A missing /sbin/launchd in an otherwise recognizable
-standard 24B156 installation is restored from the hash-verified staged System
-image. That repair needs 1 GiB free, never overwrites an existing path, and
-rolls back the added file if the full root check still fails.
-
-A custom path, different installed build, unrelated failing check, or previous
-repair backup is not overwritten. Show the exact refusal and keep Hosted XNU
-available; do not clear data automatically. After the command exits, run
-`prepare-v54 --local STAGE --check` and claim readiness only on
-`iKernel root ready`. Repair never starts iOS.
-Preparation releases the stage lock on every return, so a follow-up check
-does not need a delay. Concurrent operations still fail with a busy message.
+[Repair](../docs/build/phone.md#repair-native-system-files) uses `prepare-v54 --local STAGE --repair`.
+It needs a matching verified image, preserves displaced firmware in
+`.ikernel-cryptex-repair/OS` and rolls back the restored cryptex or added launchd
+if verification fails. Preserve custom roots, prior backups, `private/var` and disks.
+Repair may also apply pending guest, storage and label changes. Recheck immediately
+with `--check` and require `iKernel root ready`. A busy lock signals concurrent work.
+Repair never starts iOS.
 
 ## Native iOS restart and preflight
 
-The session owner advertises restart support with `control/restart-v1`.
-After readiness, exit 3 requests a native relaunch. A host-requested clean
-exit 0 requires a matching `control/restart.PID/ready`. Only the host writes
-this directory. The inner shell mounts replacements read-only in the private
-namespace. A missing child after the bounded handoff triggers normal recovery.
-Preflight batches metadata and SHA-256 checks and requires complete results.
-During return, a stopped SurfaceFlinger needs no old-process grace period.
-Audio startup can overlap display registration. Both readiness checks still apply.
+`control/restart-v1` advertises support. After readiness, exit 3 or a clean exit 0
+with host-owned `control/restart.PID/ready` can restart native iOS up to 16 times.
+A pending return wins. The shell clears readiness and bind-mounts any session patches
+read-only. The watcher accepts only the inner shell's new `xnuhost` child in the
+original namespace during a bounded handoff. Otherwise it returns. Verify
+`watcher: native restart OLD -> NEW` and a fresh first frame.
+
+[Hosted restarts](../runtime/xnuhost/src/session.rs) instead exec the supervisor
+in place, retaining PID, cgroup and namespace. `the guest asked for a restart: starting again`
+marks the new boot. `XNUHOST_RESTARTS` resets on readiness. Eight restarts without
+readiness lead to `the guest restarted N times without getting ready` and exit 3.
+Full preflight requires complete metadata and hash results on either path.
