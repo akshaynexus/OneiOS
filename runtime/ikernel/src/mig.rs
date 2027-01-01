@@ -1191,16 +1191,27 @@ pub fn serve(
             };
             return 0;
         }
-        MIG_mach_port_get_context_from_user => {
-            // (name) -> context (this task's own ports)
-            let mut ctx: u64 = 0;
-            let kr = ipc::port_get_context(arg(rq, 0), &mut ctx);
-            *n = if kr != 0 { r.simple(kr, &[]) } else { r.simple(KERN_SUCCESS, &ctx.to_ne_bytes()) };
-            return 0;
-        }
-        MIG_mach_port_set_context => {
-            // (name: u32, context: u64 at offset 4 after NDR)
-            *n = r.simple(ipc::port_set_context(arg(rq, 0), arg(rq, 4)), &[]);
+        MIG_mach_port_get_context_from_user | MIG_mach_port_set_context => {
+            // The name belongs to the destination task. A number from a
+            // different space must never select one of the caller's ports.
+            let set = rq.id == MIG_mach_port_set_context;
+            *n = if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size != if set { 12 } else { 4 } {
+                r.simple(-304, &[]) // MIG_BAD_ARGUMENTS
+            } else if kind != Kobj::kTask {
+                r.simple(16, &[]) // KERN_INVALID_TASK
+            } else if rq.kobj_data != ipc::current_task() as u64 {
+                r.simple(KERN_INVALID_ARGUMENT, &[])
+            } else if set {
+                r.simple(ipc::port_set_context(arg(rq, 0), arg(rq, 4)), &[])
+            } else {
+                let mut context = 0;
+                let kr = ipc::port_get_context(arg(rq, 0), &mut context);
+                if kr == 0 {
+                    r.simple(kr, &context.to_ne_bytes())
+                } else {
+                    r.simple(kr, &[])
+                }
+            };
             return 0;
         }
         MIG_host_request_notification => {
@@ -1921,9 +1932,14 @@ mod tests {
     use super::*;
 
     fn wire_reply(id: u32, kind: Kobj, kobj_data: u64, inputs: &[u32]) -> Vec<u32> {
+        wire_reply_bits(id, kind, kobj_data, inputs, 0)
+    }
+
+    fn wire_reply_bits(id: u32, kind: Kobj, kobj_data: u64, inputs: &[u32], bits: u32) -> Vec<u32> {
         let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
         let rq = Request {
             id,
+            bits,
             kobj_data,
             data: inputs.as_ptr().cast(),
             data_size: core::mem::size_of_val(inputs) as u32,
@@ -1946,6 +1962,28 @@ mod tests {
         assert_eq!(words[5], id + 100);
         assert_eq!(words[1], n);
         words[..n as usize / 4].to_vec()
+    }
+
+    #[test]
+    fn port_context_requires_an_exact_simple_request_to_the_caller() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        let task = ipc::current_task() as u64;
+        let port = ipc::port_allocate(1);
+        let get = MIG_mach_port_get_context_from_user;
+        let set = MIG_mach_port_set_context;
+        assert_eq!(&wire_reply(get, Kobj::kTask, task, &[0])[8..], &[15]);
+        assert_eq!(wire_reply(set, Kobj::kTask, task, &[port, 12, 34])[8], 0);
+        for (id, args) in [(get, &[port][..]), (set, &[port, 56, 78][..])] {
+            let reply = |input: &[u32]| wire_reply(id, Kobj::kTask, task, input)[8] as i32;
+            assert_eq!(reply(&args[..args.len() - 1]), -304);
+            assert_eq!(reply(&[args, &[0]].concat()), -304);
+            assert_eq!(wire_reply_bits(id, Kobj::kTask, task, args, MACH_MSGH_BITS_COMPLEX)[8] as i32, -304);
+            assert_eq!(wire_reply(id, Kobj::kHost, task, args)[8], 16);
+            assert_eq!(wire_reply(id, Kobj::kTask, task + 1, args)[8], KERN_INVALID_ARGUMENT as u32);
+        }
+        assert_eq!(&wire_reply(get, Kobj::kTask, task, &[port])[8..], &[0, 12, 34]);
     }
 
     #[test]
