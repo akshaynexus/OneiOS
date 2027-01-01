@@ -27,7 +27,8 @@ and [command registry](../tools/oneios-tool/crates/oneios-tool/src/main.rs).
 ### Phone commands
 
 Use [the installed-system procedure](../CLAUDE.md#existing-phone-installations) for backup,
-component selection, verification and rollback. `oneios-tool cycle` can build, test, stage,
+component selection, verification and rollback. Check the [Gunyah preflight exception](../oneos/startup.md#4c-gunyah-readiness)
+before checking a VM stage. `oneios-tool cycle` can build, test, stage,
 switch, return and collect logs. Reserve it for an authorized full cycle.
 
 | Goal | Command after `oneios-tool phone` |

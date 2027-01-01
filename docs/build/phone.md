@@ -5,6 +5,10 @@
 <a id="6-on-the-phone"></a>
 ## Boot an installed system
 
+This procedure covers hosted XNU and iKernel iOS. For a Gunyah installation, read
+[VM readiness and return](../../oneos/startup.md#4c-gunyah-readiness) before checking
+the stage. Its preflight can load modules and reserve memory.
+
 A normal boot uses the existing engine, guest, image and Data. Skip all build, installation
 and staging steps. **Stop if a check fails or proposes work outside the request.**
 
@@ -39,7 +43,7 @@ and staging steps. **Stop if a check fails or proposes work outside the request.
    | --- | --- |
    | `iKernel root ready` | The installed root passed the loader check. |
    | `refresh iOS storage` or `refresh Android labels` | Routine capacity or SELinux maintenance on the existing installation. |
-   | `local image` or `Apple device tree download required` | First installation. Stop on a boot-only request. |
+   | `local image`, `Apple device tree download required` or an Apple firmware download | First installation. Stop on a boot-only request. |
    | `V54 guest update` | Replaces guest components. Confirm update scope and [backups](v54.md#update-a-stopped-native-v54-root) first. |
    | `interrupted V54 selection` | Recovery of a root and disk exchange. Preserve both pairs and the journal. Stop before recovery. |
 

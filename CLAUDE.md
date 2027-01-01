@@ -26,6 +26,9 @@ gap and add support when implementing that workflow. Never bypass a safety check
 
 ## Existing phone installations
 
+These checks cover hosted XNU and native iOS. For [Gunyah](oneos/startup.md#4c-gunyah-readiness),
+review the module, memory and reboot effects **before** invoking stage checks.
+
 1. Confirm authorization, model, engine and build. Export `ANDROID_SERIAL` for the intended
    phone. ADB-backed `phone ikernel` commands require a named device.
    Read `oneios-tool phone status`. Check `phone ikernel status` for native roots and
