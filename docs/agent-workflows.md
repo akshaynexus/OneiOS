@@ -85,7 +85,7 @@ Use `oneios-tool` with these arguments. Keep private traces local.
 | Saved host log | `phone log --save FILE`, then `log summary FILE` or `log stacks FILE` |
 | Guest events | `phone ioslog` for live output. For a hosted boot use `phone pull-log DIR`. For native takeover add `--native` while running or `--native --stopped` after exit, before the next switch. |
 | Saved guest log | `ioslog health DIR/ioslog.txt`. Use `phone pull-data` only if the store itself is needed. |
-| Native screen | `phone screenshot --out PATH` uses `oneios_phone::snapshot::run`. Reserve `--photos` and `oneios_phone::screenshot::run` for explicit tests of the Photos workflow. |
+| Live iOS display | Use the direct GPU snapshot (`phone screenshot --out PATH` or `oneios_phone::snapshot::run`), including in tools and benchmarks. Use `--photos` or `oneios_phone::screenshot::run` only to test iOS’s own screenshot and Photos workflow explicitly. |
 
 ## Git and collaboration
 

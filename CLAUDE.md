@@ -21,8 +21,9 @@ triage, tracker updates and documentation. These rules apply to helpers too.
 
 Use the checkout's [Rust CLI](docs/agent-workflows.md#command-index) and check
 `oneios-tool COMMAND --help` against source. Correct stale instructions. Use adb for
-discovery (`adb devices -l`, `adb mdns services`). For anything else, explain any CLI
-gap and add support when implementing that workflow. Never bypass a safety check.
+discovery (`adb devices -l`, `adb mdns services`). Use direct adb otherwise only for an
+operation the CLI lacks. Explain the gap and add support when implementing that workflow.
+Never bypass a safety check.
 
 ## Existing phone installations
 
@@ -33,9 +34,9 @@ review the module, memory and reboot effects **before** invoking stage checks.
    phone. ADB-backed `phone ikernel` commands require a named device.
    Read `oneios-tool phone status`. Check `phone ikernel status` for native roots and
    `phone sums` for hosted images. Resolve ambiguity before writing.
-2. For persistent changes, stop iOS, verify One UI recovered, identify the exact files and
-   rollback method, and save originals and hashes separately. Use only the relevant row below.
-3. Read back the changed files and recheck readiness. If verification fails, do not boot.
+2. For persistent changes, stop iOS, verify One UI recovered, state which files will change
+   and how to roll back, and save originals and hashes separately. Use only the relevant row below.
+3. After staging, compare readback hashes and recheck readiness. If verification fails, do not boot.
    Save logs before retrying. Roll back only your changes from verified originals.
 
 Commands below follow `oneios-tool phone`. See [session checks](docs/building.md#6-on-the-phone).

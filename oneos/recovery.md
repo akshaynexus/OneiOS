@@ -19,6 +19,10 @@ expire before recovery finishes. Inspect `oneios-tool phone log --file return` a
 `One UI was never stopped` cleanup and a failsafe reboot from successful in-place return.
 Preserve logs. A failed return never authorizes a wipe, reinstall or engine change.
 
+On Samsung, if normal return does nothing and the phone stays unresponsive, hold
+**Power + Volume Down** until it restarts (about 7 seconds). This last resort can
+lose unflushed writes. Check One UI after restart and record a reboot, not in-place return.
+
 ### Return gates
 
 The return guard allows 600 seconds overall. A failed mandatory gate or expired guard

@@ -40,7 +40,9 @@ and staging steps. **Stop if a check fails or proposes work outside the request.
    authorized, supported target, specify its exact prefix, for example
    `export ONEIOS_IKERNEL_MODELS=SM-S938` for the Galaxy S25 Ultra. This guard applies to the CLI.
 
-3. For a matching CLI path, run `oneios-tool phone preflight`. It checks the top-level
+3. Check both volume keys, at least 2 GiB free on `/data` and readable battery values
+   below 42 °C and at least 30% charge (less only if Charging or Full).
+   For a matching CLI path, run `oneios-tool phone preflight`. It checks the top-level
    `oneios_switch.sh`. Before launching, the manager can replace both switch and return
    scripts from the verified runtime. Confirm the effective scripts and read any
    `iKernel root needs preparation before takeover` reason. Even `PREFLIGHT OK`
@@ -56,8 +58,9 @@ and staging steps. **Stop if a check fails or proposes work outside the request.
 
 4. Only for a confirmed CLI boot with no unexpected changes, run
    `oneios-tool phone switch`. Use `oneios-tool phone log --follow --markers` to confirm
-   a first frame. Verify input and the requested behavior separately. A switch acknowledgment
-   only means startup began.
+   a first frame. Hosted `guest ready: first frame` can report an all-black timeout.
+   Verify visible content, input and the requested behavior separately. A switch
+   acknowledgment only means startup began.
 5. For return, hold both volume keys for three seconds or use `oneios-tool phone return`.
    Check for a **fresh** `One UI restored in place`, an `inplace` outcome and responsive Android.
    On failure [collect logs](../agent-workflows.md#phone-diagnostics) before another switch.
