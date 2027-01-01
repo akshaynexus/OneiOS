@@ -126,8 +126,8 @@ The reader checks DeviceTree padding, IPSW sections, APFS extents and slide mapp
    user wants cellular enabled and the existing line lacks a value, run
    `oneios-tool conf fix FILE native-cellular=1 --runtime DIR`. Use `0` for off.
    Resolve all errors together. Unknown, repeated, valid or ambiguous targets need
-   review. Exit status 1 means refused, 2 means bad syntax. A successful write
-   preserves mode, owner and SELinux label. Recheck, or undo with
+   review. Exit status 1 means refused, 2 means bad syntax. Recheck mode, owner
+   and SELinux label. Ownership and labels are best effort. Undo with
    `oneios-tool conf restore FILE`, which swaps in `FILE.bak`.
 4. `oneios-tool image patches --stage DIR` reports 16 rows. Look for
    `sheng-gpu-addon=0` or `--disable-sapd` in `conf`. Check signed Mach-O platform

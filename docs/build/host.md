@@ -42,9 +42,10 @@ Preview cleanup with `./clean.sh`. It lists the paths and sizes without removing
 Choose `build`, `kernel`, `tests`, `release` or `logs` to limit the preview. The `all` category
 excludes `images` and `worktrees`. Removing files requires `--yes`.
 
-Keep active jobs, rollback files and uncommitted work. Use `./clean.sh worktrees` to inspect
-worktrees before cleanup. The script skips tracked changes. Merged worktrees can qualify
+Keep active jobs, rollback files and uncommitted work. Use `git worktree list --porcelain`
+for read-only inventory. Even without `--yes`, [`./clean.sh worktrees`](../../clean.sh)
+fetches from origin and prunes stale registrations. It skips tracked changes. Merged worktrees can qualify
 immediately. Other pushed or remotely reachable detached worktrees need two days
-of inactivity. Removal can delete the local branch. It archives non-ignored
+of inactivity. `--yes` permits worktree removal and local branch deletion. It archives non-ignored
 untracked files under `out/worktree-archive-DATE/`, so back up any ignored
 artifacts you need separately.
