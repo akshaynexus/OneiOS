@@ -34,16 +34,16 @@ of a released build, use the [known issues](../README.md#known-issues) and relea
 
 | Area | Documents |
 | --- | --- |
-| Account services | [Integration plan](research/appleauthstore-integration-plan.md), [Anisette](../userland/anisette/README.md), [guest service](../userland/fairplay/README.md) |
+| Account services | [Integration and defaults](research/appleauthstore-integration-plan.md), [Anisette](../userland/anisette/README.md), [guest service](../userland/fairplay/README.md) |
 | Kernel references | [Service interface](../kernel/patches/oneios-hosted/fairplay/README.md), [pager](../kernel/patches/oneios-hosted/fairplay-pager/README.md) |
 | ABI records | [Media services](../kernel/patches/oneios-hosted/fairplay/ABI-applemediaservices.md), [daemon](../kernel/patches/oneios-hosted/fairplay/ABI-fairplayd.md), [identity](../kernel/patches/oneios-hosted/fairplay/ABI-identityd-lockdownd.md) |
-| Historical workstreams | [Local service](research/stream-A-notes.md), [signer](research/stream-B-notes.md), [compatibility libraries](research/stream-C-notes.md), [hosted kernel](research/stream-D-notes.md), [iKernel](research/stream-E-notes.md), [account dependencies](research/stream-F-notes.md) |
+| Account service history | [Decisions and evidence](research/appleauthstore-integration-plan.md#implementation-records), [hosted patch checks](research/stream-D-notes.md) |
 
 ## Historical records
 
 - [Hosted design](plan.md), [Android service costs](plan-ios-first-session.md), [first boot investigation](newtodo.md) and [project board](agents.md)
 - [23 November handoff](HANDOFF-2026-11-23.md) and [25 November handoff](HANDOFF-2026-11-25.md)
-- [Apple Music plan](apple-music-attestation-plan.md) and [research records](research/)
+- [Apple Music and attestation](apple-music-attestation-plan.md) and [research records](research/)
 - [Release history](release-history.md) and [published note sources](changelogs/), including [0.1.69](changelogs/v0.1.69.md) and [0.1.72](changelogs/v0.1.72.md)
 
 For tracker changes, follow the [project policy](agent-workflows.md#public-device-tracker).
