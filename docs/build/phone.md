@@ -25,8 +25,10 @@ and staging steps. **Stop if a check fails or proposes work outside the request.
    [CLI switching](../../tools/oneios-tool/crates/oneios-phone/src/phone.rs) sends only
    `switch VERSION_CODE 1`. It omits app overrides for takeover, engine and `ikernel-metal`.
    Check [configuration resolution](../../oneos/startup.md#session-mode-and-takeover).
-   If only the manager can preserve the requested selection, use its verified launch path.
-   Stop on disagreement or ambiguity. With iOS stopped, run all applicable checks below.
+   The [manager’s Switch action](../../oneos/startup.md#cli-and-manager-launch-paths)
+   may stage boot files and refresh add-ons before root preflight. Never use it as an
+   automatic fallback. Stop on ambiguity or out-of-scope writes. With iOS stopped,
+   run all applicable checks below.
 
    | Installation | Checks |
    | --- | --- |

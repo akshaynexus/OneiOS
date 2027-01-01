@@ -9,6 +9,23 @@ One UI. **Read pending preparation messages even after `PREFLIGHT OK`.** A real 
 can modify the guest before a later refusal. Check the installed selection and scope
 before switching. Never infer permission to install, repair or change engines.
 
+### CLI and manager launch paths
+
+- [`oneios-tool phone switch`](../tools/oneios-tool/crates/oneios-phone/src/phone.rs)
+  calls `oneios_root.sh switch VERSION_CODE 1`. It skips the Kotlin add-on checks
+  and omits optional app arguments. Verify the effective guest, engine and mode.
+- The pinned [manager's Switch action](https://github.com/akshaynexus/OneOS/blob/f09d40318bc2d952a2df67ad896db61481661b51/app-android/app/src/full/kotlin/com/fahadali/oneos/session/OneiosJob.kt#L1299-L1325)
+  first attempts to stage session scripts and boot-screen files. For iOS outside
+  Gunyah, [add-on checks](https://github.com/akshaynexus/OneOS/blob/f09d40318bc2d952a2df67ad896db61481661b51/app-android/app/src/full/kotlin/com/fahadali/oneos/session/OneiosJob.kt#L1166-L1219)
+  with an installed image can merge hosted plug-ins, place CoreFP or refresh SAPD
+  before root preflight. A native kit can change independently of hosted plug-ins.
+- Both paths can synchronize `oneios_switch.sh` and `oneios_return.sh` from the
+  verified runtime. `phone preflight` checks the current top-level script directly.
+  An earlier preflight cannot guarantee identical scripts or rule out extra writes.
+
+For boot-only work, stop if the matching path would also install, update or repair
+components outside the request.
+
 ### Process and mount contract
 
 After stopping zygote, the detached switch runs `--inner` as root in a new mount
