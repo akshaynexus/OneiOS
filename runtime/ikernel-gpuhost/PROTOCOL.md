@@ -127,6 +127,8 @@ kind, ordering or fd count.
 ### `HELLO`: `magic = 0x4c48534f` ("OSHL")
 
 First packet only. Send `width`, `height`, `fourcc` and `refresh_mhz`. No fd.
+[HELLO](src/scanout.rs) always advertises AB24 (`DRM_FORMAT_ABGR8888`).
+Use `BUFFER.fourcc` for the actual layout.
 
 ### `BUFFER`: `magic = 0x4642534f` ("OSBF")
 
@@ -143,6 +145,8 @@ a disposable AB30 `BUFFER` with nonzero id and `flags=2`. Import, run atomic
 `TEST_ONLY` for SDR and candidate transfers, destroy and reply `READY` with the
 id and passing bits. Wait at most 250 ms. No ring entry or `RELEASED` results.
 A retained swapchain may retest the first real AB30 buffer on reconnect.
+HDR requires an AB30 buffer and a transfer that passed [the KMS test](../xnuhost/src/ikernel_host/scanout_link.rs).
+An advertised transfer alone is insufficient.
 
 ### `FRAME`: `magic = 0x5246534f` ("OSFR")
 

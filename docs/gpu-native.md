@@ -155,7 +155,9 @@ takeover ([iDroid #3081](https://github.com/tiann/iDroid/pull/3081),
 [#3623](https://github.com/tiann/iDroid/pull/3623)). An off-path worker uses
 Android `performance_hint` or vendor `IPower/default` via `onehal::power` when
 system_server stops. Rank active vGPU workers ahead of sleeping queues.
-The session takes up to 31 thread ids. The report queue holds 32 entries.
+Limit each host and guest hint session to **31 thread IDs**. A vendor HAL’s
+128-byte field holds a count and 31 IDs. Exceeding this limit caused a kernel
+panic. Keep the guard in `onehal::power` too. The report queue holds 32 entries.
 Keep the latest SpringBoard main thread beside the compositor, guard against
 unexpected realtime promotion, and close on SIGHUP (return) or SIGTERM.
 [Placement scans](https://github.com/tiann/iDroid/commit/2578e0cbf5ba4a7b3e6709dd72a511e160aec3bf)
