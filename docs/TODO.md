@@ -4,6 +4,16 @@ Work that is known and wanted but not on the critical path to a first phone boot
 blockers live in the board, [agents.md](agents.md), and the status in [../README.md](../README.md). Keep this list
 short: an item here has a one-line what and why, and points at the file or doc that describes it.
 
+## S24 Ultra playback and performance (PR #708)
+
+[PR #708](https://github.com/akshaynexus/OneiOS/pull/708) tracks the SM-S928B on iKernel, iOS 27.3 `24C69`.
+
+- [x] Confirm [native Radio and Library failures](userland.md#apple-music-subscription-lookup-on-the-s24-ultra) separately from local speaker playback.
+- [x] Recover Video Filter and finish a Geekbench 7.1.0 Metal run with eight nonzero workloads. The score rose from 149 to 325.
+- [ ] Rerun all 11 workloads after the [GPU memory and writeback changes](gpu.md). Check Photo Filter, Feature Matching and Path Tracer for zero throughput and recheck Fluid Simulation.
+- [ ] Measure single-core and multi-core performance after the [worker changes](../runtime/ikernel/PORTING.md#dispatch-worker-reuse) under comparable thermal conditions.
+- [ ] Verify authorized Radio and Library playback with nonzero speaker output.
+
 ## iDroid sync (PR #422)
 
 [PR #422](https://github.com/akshaynexus/OneiOS/pull/422), branch `ikernel/idroid-sync`. It ports
