@@ -10,8 +10,8 @@ Install only the extra tools required by the selected build.
 | Component | Requirements |
 | --- | --- |
 | Android runtime | Android NDK 28.2.13676358, SDK build-tools with `d8`, JDK with `javac` and the Rust targets below |
-| Hosted kernel on Linux | Clang, libdispatch, BlocksRuntime, CMake, make, flex, bison, autoconf, automake and pkg-config. The kernel scripts set up ld64. |
-| Image preparation | Read-only apfs-fuse on Linux or `hdiutil` on macOS |
+| Hosted kernel on Linux | Clang, libdispatch, BlocksRuntime, CMake, make, flex, bison, autoconf, automake and pkg-config. The kernel build sets up ld64. |
+| Image preparation | For mounts, use read-only apfs-fuse on Linux or `hdiutil` on macOS. `image apfs-ls`, `image apfs-copy` and `ioslog` use the built-in reader first. Linux `--apfs auto` can fall back to apfs-fuse with `fusermount3`. |
 | iOS guest | Xcode 27 with the iOS platform on macOS, or xtool with a compatible Xcode archive on Linux |
 | Guest Metal | Rust 1.98 with `rust-src`, Meson, Ninja, glslang, glslc, spirv-val, bison, flex and LLVM tools including `llvm-as`, `llvm-objcopy` and `llvm-ar` |
 | Runtime checks on macOS | Apple's `container` tool with the service running |
@@ -43,6 +43,8 @@ Choose `build`, `kernel`, `tests`, `release` or `logs` to limit the preview. The
 excludes `images` and `worktrees`. Removing files requires `--yes`.
 
 Keep active jobs, rollback files and uncommitted work. Use `./clean.sh worktrees` to inspect
-worktrees before cleanup. Eligible worktrees must be inactive for two days with clean tracked
-files and recoverable commits on the remote. The script archives untracked files under
-`out/worktree-archive-DATE/` before removal.
+worktrees before cleanup. The script skips tracked changes. Merged worktrees can qualify
+immediately. Other pushed or remotely reachable detached worktrees need two days
+of inactivity. Removal can delete the local branch. It archives non-ignored
+untracked files under `out/worktree-archive-DATE/`, so back up any ignored
+artifacts you need separately.
