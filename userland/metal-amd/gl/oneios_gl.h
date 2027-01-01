@@ -198,7 +198,7 @@ void ngl_shader_deleted(struct ngl_state *st, GLuint shader);
 const char *ngl_extensions(const char *mesa);
 
 /* view.c: CAEAGLLayer drawables */
-void ngl_flush(void);                   /* copy-back flushes the context; otherwise glFlush */
+void ngl_flush(void);                   /* copy surfaces back, then preserve GL's glFlush semantics */
 bool ngl_view_bind(struct ngl_gli *g, void *native_window, unsigned colorformat, unsigned retained);
 void ngl_view_unbind(struct ngl_gli *g);        /* no GL calls */
 bool ngl_view_present(struct ngl_gli *g, unsigned after_minimum, double t);

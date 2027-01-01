@@ -80,10 +80,8 @@ void
 ngl_flush(void)
 {
 	unsigned back = ngl_surf_write_back();
-	/* A copied-surface write-back already flushes this context and blocks while mapping the rendered resource. */
-	if (back == 0 || ngl_cur == NULL) {
-		glFlush();
-	}
+	/* Keep GL's front-buffer notification/flush semantics after the copied IOSurface has been written back. */
+	glFlush();
 	struct ngl_state *st = ngl_cur ? ngl_cur->st : NULL;
 	if (st == NULL || st->writes == 0) {
 		return;

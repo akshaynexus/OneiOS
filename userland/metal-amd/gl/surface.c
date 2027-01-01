@@ -18,8 +18,7 @@
  *                        one per surface per process, shared by every context): filled from the surface when the
  *                        surface's seed moved since (at the bind and before each draw that samples it), and
  *                        written back into the surface at the flush that follows a draw or clear into it (view.c
- *                        ngl_flush: the present and glFinish; copy-back flushes the current context itself. This is
- *                        the Metal layer's IOSurface way too
+ *                        ngl_flush: glFlush, the present, glFinish). This is the Metal layer's IOSurface way too
  *                        ("as copies", section 4). Its cost is the bytes: a 720x1560 BGRA frame is 4.5 MB each way.
  *   ONEIOS_GL_SURFACE=copy takes the copied way on softpipe as well (the host test runs both).
  *

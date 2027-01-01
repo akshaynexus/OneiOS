@@ -341,8 +341,7 @@ ngl_h_FramebufferTexture2D(void *rctx, GLenum target, GLenum attachment, GLenum 
 }
 
 /*
- * The flushes (view.c ngl_flush): copied surfaces go back into their IOSurfaces; their blocking readback has already
- * flushed the context, so the outer path does not issue a second glFlush.
+ * The flushes (view.c ngl_flush): the copied surfaces drawn into go back into their IOSurfaces, then glFlush.
  * CoreAnimation ends a frame with glFlush and then swaps; on the A56 the display reads the surface after that.
  */
 void
