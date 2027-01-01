@@ -1,36 +1,32 @@
 # Native iKernel runtime
 
-In a native session, `xnuhost` supervises iKernel and the GPU host. iKernel runs iOS
-processes on Linux. Hosted XNU uses a separate kernel collection. Check [engine selection](architecture.md#engine-selection)
-before choosing a procedure.
+[Check the selected engine](architecture.md#engine-selection). In native sessions,
+xnuhost supervises iKernel and the GPU host. iKernel runs iOS processes on Linux.
+Hosted XNU uses a separate kernel collection.
 
 ## Check the current session
 
-1. Confirm the target and installed build with `oneios-tool phone status` and
-   `oneios-tool phone ikernel status`.
-2. For a failure, collect the [native trace](agent-workflows.md#phone-commands) and identify
-   the last successful stage. Compare evidence from the same device and firmware.
-3. For a requested binary change, follow the [component update and rollback guide](../CLAUDE.md#existing-phone-installations).
-   Preserve the existing root, settings and data.
-4. Verify the change in the relevant process. Check first frame, input and return separately.
+With an authorized phone and matching CLI, run `oneios-tool phone status` and
+`oneios-tool phone ikernel status`. For a failure, read the [native trace](agent-workflows.md#phone-commands)
+from that device and build. Identify the last successful stage, then check the
+first frame, input and return independently.
 
-Use the [port ledger](port-handoff/README.md) for upstream comparisons. The [build guide](build/ikernel.md)
-covers staging and testing.
+For an existing installation [update only the requested component](../CLAUDE.md#existing-phone-installations).
+Keep the root, settings, Data and rollback files. See [builds](build/ikernel.md)
+and [upstream comparisons](port-handoff/README.md).
 
 ## Find a reference
 
-| Topic | What it covers |
+| Topic | Start here |
 | --- | --- |
-| [iKernel implementation and ownership](native-implementation.md) | Process loading, upstream pins, licensing and timer costs. |
-| [Native storage and software updates](native-storage.md) | Capacity reporting, passcode state, firmware selection and update results. |
-| [Native session startup](native-startup.md) | Cutover milestones, prerequisites, launch and Android integration. |
-| [Process supervision and display](native-supervision.md) | Scheduling, teardown, hardware adapters, SpringBoard, app startup and scanout. |
-| [Native runtime validation records](native-validation.md) | Dated device evidence, backports and S24 Ultra measurements. |
-| [Native process and network services](native-services.md) | Process identifiers, Settings, Bluetooth, event delivery and networking. |
+| Processes, pins, licensing and timers | [Implementation](native-implementation.md) |
+| Capacity, passcode and software updates | [Storage](native-storage.md) |
+| First switch, loader and Android integration | [Startup](native-startup.md) |
+| Scheduling, display and teardown | [Supervision](native-supervision.md) |
+| Backports and device results | [Validation](native-validation.md) |
+| Process identity, Bluetooth and networking | [Services](native-services.md) |
 
 ## Section links
-
-Use these links to open individual topics in the full reference.
 
 - <a id="always-on-display-on-existing-v54-and-v68-registries"></a>[Always-On Display on existing V54 and V68 registries](native-supervision.md#always-on-display-on-existing-v54-and-v68-registries)
 - <a id="android-boot-and-selinux-labels"></a>[Android boot and SELinux labels](native-startup.md#android-boot-and-selinux-labels)

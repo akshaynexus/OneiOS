@@ -1,127 +1,98 @@
 # iKernel implementation and ownership
 
-[Native iKernel runtime](native-runtime.md)
-
-- [Dyld image information](#dyld-image-information)
-- [Goal and licensing decision](#goal-and-licensing-decision)
-- [Timer and message costs](#timer-and-message-costs)
-- [Code ownership after cutover](#code-ownership-after-cutover)
-
-## Dyld image information
-
-On exec, iKernel records the address and size of dyld's `__all_image_info`
-section. `TASK_DYLD_INFO` returns this task's anchor and the 64-bit format.
-When dyld enters the shared cache, `PROC_INFO_CALL_SET_DYLD_IMAGES` replaces
-the disk anchor with the live in-cache anchor once. Fork inherits the anchor
-until the child executes a new image. Clients such as Sentry can then read
-the live image information during startup.
-
-On V54, guest updates restore the seven parked wallpaper apps for Settings.
-See [wallpaper testing and IOSurface ownership](port-handoff/wallpaper-guest.md)
-for the memory-pressure report and verification steps.
+[Native runtime](native-runtime.md) · [Source comparisons](port-handoff/README.md)
 
 ## Goal and licensing decision
 
-The target is a Rust implementation of ikernel as the primary iOS runtime.
-It replaces the hosted Apple XNU execution core; it does not replace working
-OneiOS drivers or the One UI recovery path. During migration, the existing
-hosted build remains unchanged. It is removed only after the replacement is
-phone-validated with the required hardware features and safe return.
+Native iOS uses [Rust iKernel](../runtime/ikernel/Cargo.toml), a separate
+GPL-3.0-or-later executable. OneiOS retains the MIT-licensed drivers, supervisor
+and bridge protocol. Hosted XNU remains an independent engine. Retiring it requires
+device evidence for hardware coverage and safe return to One UI.
 
-The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/1a7bdada05131e92e64c99215f5cbeb6381c6528).
-The GPL-3.0-or-later submodule, C++ reference and guest builder use `1a7bdada`.
-The [per-commit ledger](port-handoff/idroid-1a7bdada.md) records native ports and differences.
-The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
-The [December 20 reference update](https://github.com/tiann/iDroid/compare/ab9709aa20dbaf95ee869b212f636d0078855cc0...60710777dd401b5d7846961d7ba6aebc6b7b0851)
-ports the applicable upstream kernel, GPU host, host bridge, DNS bridge, and `fwprep` changes to OneiOS. Its [port notes](port-handoff/idroid-225b97ce.md)
-list every change and the few macOS-only or superseded items not taken.
-The [December 18 reference update](https://github.com/tiann/iDroid/compare/c554e1d05e7e70794c91dd455c6fee82175e46c1...ab9709aa20dbaf95ee869b212f636d0078855cc0)
-follows the [December 16 update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1).
-It also ports eight upstream C++ syscall fixes to the Rust kernel. The
-[port notes](port-handoff/idroid-ab9709aa.md) list them and the fixes not ported.
-The Rust kernel remains separately maintained.
-The upstream C++ runtime provides a comparison target. A Rust
-translation or other derivative of that implementation belongs in a
-separately licensed GPL project and runs as an independent executable.
-The MIT OneiOS tree contains its own driver code, supervision, and the bridge
-protocol; it does not link iDroid or the derivative into an MIT executable.
-A submodule or a process boundary alone does not settle distribution terms.
-Before distributing a combined build, verify the licensing arrangement and
-provide the applicable corresponding source, notices, and build materials.
+The [original Rust baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
+predates the [active iDroid pin](https://github.com/tiann/iDroid/tree/1a7bdada05131e92e64c99215f5cbeb6381c6528).
+The [builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs),
+`external/ikernel-oneios` gitlink, C++ reference, guest components and
+[GPU inputs](port-handoff/gpu-patches.md) use `1a7bdada`. See the
+[compatibility audit](port-handoff/idroid-1a7bdada.md) for ports and differences,
+including earlier [syscall](port-handoff/idroid-ab9709aa.md) and
+[bridge updates](port-handoff/idroid-225b97ce.md). The [December 16 comparison](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1)
+records an intermediate source revision. Normal builds can fetch the
+[pinned reference](references.md#native-runtime-reference-pin) directly. The
+comparison executable stays out of the runtime package.
 
-The [reference checkout](references.md#native-runtime-reference-pin) is optional.
-Normal builds can fetch the pinned commits directly. The C++ comparison binary
-stays out of the runtime package.
-
-## Timer and message costs
-
-RunningBoard uses `MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB` when applications
-change state. Following [XNU's memory-limit query](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus.c#L8148-L8174),
-iKernel returns positive limits in MiB and resolves nonpositive limits
-to the same default used by task memory reporting. Exited or missing tasks
-return `ESRCH`. This leaves live memory pressure, the return reserve and
-jetsam unchanged. On SM-S928B, 24C69 logged 88 conversion errors in the
-ten seconds starting at 07:51:00 UTC during app switching.
-
-On the native phone runtime, `MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES`
-updates the process's reclaim priority. Only guest root or a caller with
-`com.apple.private.memorystatus` can set it. A pressure sample still selects
-the same eligible processes and uses the same budget. Within each tier,
-lower bands go first, with the task role as a fallback until the first
-update. See [lock-screen reclaim under pressure](port-handoff/wallpaper-guest.md#lock-screen-reclaim-under-pressure).
-
-On 24B156, BackBoard asks IOSurfaceRoot for each surface's transaction
-list while preparing frames. Selector 58 now returns an empty list for
-valid local mappings because iKernel has no transaction producers. Invalid
-requests still fail. See the [guest log counts and host tests](port-handoff/iosurface-transaction-query.md).
-
-The native kqueue timer thread tracks armed deadlines in a bitmap under
-the existing event lock. It skips unrelated knotes, walks full words in
-slot order and retains disabled timers so they accumulate missed ticks.
-One-shot expiry, deletion and child reset clear membership. Mach message
-bodies of 1–24 bytes now use space inside the same 128-byte arena class,
-avoiding a second allocation and free. The layout is private to a fresh
-iKernel session. Neither change requires an image rebuild.
-
-The framebuffer swap resolver can encounter a release flag of `0x1`.
-The IPC object and port-type lookups reject impossible name encodings
-before locking the shared arena. Valid port names still take the normal
-rights and dead-name checks.
-
-Mach and kqueue timer helpers publish their next wake under the timer lock. A rearm at the same or a later deadline avoids a redundant futex wake. Earlier deadlines still wake the worker, and already-expired waits go directly to expiry processing.
-
-Run the isolated deadline selection comparison on the host with
-`cargo test --release --locked --manifest-path runtime/ikernel/Cargo.toml timer_scan_bench -- --ignored --nocapture`.
-The median of seven 50,000-iteration batches on x86-64 with four future
-timers in 256 occupied slots went from 174.8 to 10.3 ns per scan.
-With all 256 timers armed it went from 339.8 to 194.1 ns. This excludes
-registration, thread wakeups and delivery. The workload is synthetic.
-
-A follow-up thermal and CPU/GPU efficiency pass ([ikernel-thermal-efficiency.md](port-handoff/ikernel-thermal-efficiency.md),
-host-tested only) sharded `shm` into 16 per-size-class locks with `MADV_REMOVE` tail
-reclaim for `>= 64 KiB` blocks, replaced raw spinlocks and `sched_yield()` loops with
-futex locks, eliminated redundant `lstat()` and `/proc/self/maps` walks, ported O(1)
-`kevent`/`ipc`/`sysctl` hot paths and upstream QoS/jetsam/GPU-host (`rvg-compile-*`
-`nice +4`, ADPF `#4390`, `DisplayPace` `#4240`, O(1) display events `#3107`) updates,
-demand-gated `PowerMode::On` SSC sensors, fixed `kgsl_boost` 20 Hz PMIC reads and
-`scanout_link`/`strips` leaks, enabled Turnip disk shader cache across all devices,
-honored `clocks-top=oneui` in `ikernel` mode where configured, pruned 15 crash-loop
-and Apple Intelligence daemons (`p1-2-v32`), and time-weighted `soc_avg_c` in
-`oneios-log`.
+Keep iDroid derivatives separate from MIT executables. Before distributing a
+combined build, verify terms and include applicable source, build materials and
+notices. A process or submodule boundary alone cannot settle distribution terms.
 
 ## Code ownership after cutover
 
-| Component | Owner |
-|---|---|
-| iOS process loading, Darwin ABI, Mach services, VM and threads | The separate Rust ikernel |
-| Device-specific Android HAL and hardware access | Existing Rust code in `runtime/bridges/` and the hardware-facing pieces extracted from `xnuhost` |
-| Session supervision, thermal guards and recovery to One UI | OneiOS, preserving `oneos/interface.md` |
-| GPU command processing and display | Default: Metal2Vulkan + Reims (`reims-graphics.bundle` + `ikernel-gpuhost`, `ikernel-gpu-engine=reims`); opt-in on Adreno 740/750 (SM8550/SM8650): `UniXNU/NativeMetal` direct KGSL `0x4147` backend inside `ikernel` (`ikernel-gpu-engine=nativemetal`, falls back to `reims` when unsupported or absent; host-tested only) |
+| Owner | Responsibility |
+| --- | --- |
+| Rust iKernel | iOS process loading, Darwin ABI, Mach services, VM and threads |
+| [Hardware bridges](../runtime/bridges/) | Android HAL access and privileged handles, independent of hosted XNU memory and vCPUs |
+| [xnuhost](native-supervision.md) | Sessions, thermal guards and [return to One UI](../oneos/interface.md) |
+| [GPU path](../runtime/xnuhost/src/ikernel_host/options.rs) | Default Metal2Vulkan/Reims (`reims-graphics.bundle` and `ikernel-gpuhost`). Opt-in `ikernel-gpu-engine=nativemetal` uses UniXNU/NativeMetal direct KGSL `0x4147` on Adreno 740/750. Missing or unsupported targets fall back to Reims. The opt-in path has host coverage only. |
 
-The driver service must not depend on a running XNU, guest vCPUs, or hosted
-guest memory. Start with small, typed control messages and explicit resource
-ownership. Keep privileged handles in the hardware service. Pass only
-necessary bounded data or explicitly authorized buffer handles, not an arbitrary
-syscall, device ioctl, or address-space proxy. Keep large buffers off the
-control channel and preserve their lifetime through fence completion.
+Use bounded, typed control messages and explicitly authorized buffer handles.
+Keep bulk data off the control channel. Retain buffers through fence completion.
+Do not expose arbitrary syscalls, ioctls or address spaces to the guest.
+
+## Dyld image information
+
+On exec [iKernel](../runtime/ikernel/src/proc.rs) records the address and size of
+dyld's `__all_image_info`. [`TASK_DYLD_INFO`](../runtime/ikernel/src/mig.rs) returns
+four 32-bit words and the 64-bit format in a fifth word if space permits.
+`PROC_INFO_CALL_SET_DYLD_IMAGES` replaces the disk address once when dyld enters
+the shared cache. Fork inherits it until exec. Startup clients such as Sentry
+can read the live image list.
+
+## Timer and message costs
+
+- [kqueue](../runtime/ikernel/src/kevent.rs) scans a bitmap of armed timers in slot
+  order under the event lock. Disabled timers accumulate missed ticks. One-shot
+  expiry, deletion and child reset clear membership. Mach and kqueue timers publish
+  the next wake under lock. Only an earlier deadline needs a futex wake. Expired
+  waits go directly to expiry.
+- [Mach IPC](../runtime/ikernel/src/ipc.rs) keeps 1–24 byte bodies in the same
+  128-byte arena class, avoiding a second allocation. Port lookups reject impossible
+  names such as a swap release flag `0x1` before locking. Valid names retain rights
+  and dead-name checks. This private layout changes with the process.
+- [IOSurfaceRoot selector 58](port-handoff/iosurface-transaction-query.md) returns
+  an empty transaction list for valid local mappings. There are no transaction
+  producers. Invalid requests still fail.
+
+The isolated x86-64 release benchmark used seven batches of 50,000 scans and 256
+occupied slots. Median cost with four timers fell from 174.8 to 10.3 ns and with
+256 from 339.8 to 194.1 ns. This excludes registration, wake and delivery. To
+repeat just the host comparison from the repository root, run
+
+```sh
+cargo test --release --locked --manifest-path runtime/ikernel/Cargo.toml timer_scan_bench -- --ignored --nocapture
+```
+
+## Memory and power
+
+RunningBoard logged 88 limit conversion errors in ten seconds during app switching
+on SM-S928B 24C69. Following [XNU](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus.c#L8148-L8174),
+[`MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB`](../runtime/ikernel/src/bsd_misc.rs) returns
+positive MiB values, the task default for nonpositive limits and `ESRCH` for missing
+or exited tasks. Only root or `com.apple.private.memorystatus` may use
+`MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES`. Lower bands reclaim first within a tier,
+falling back to task role until updated. [Eligibility, budget and return reserve](port-handoff/wallpaper-guest.md#lock-screen-reclaim-under-pressure)
+remain unchanged.
+
+[PR #508 measurements](port-handoff/ikernel-thermal-efficiency.md) include an S24 Ultra
+24B156 takeover and host benchmarks. First frame went from 15.8 to 13.6 s under
+different loads and starting temperatures. S23, S25 and S26 had host coverage only.
+The [allocator](../runtime/ikernel/src/shm.rs) uses 16 class locks. The initial
+64 KiB tail-discard experiment was [superseded](https://github.com/akshaynexus/OneiOS/commit/874e348e28c2a62e45d6be341af2f838e0ba8c8f).
+Only blocks **above 1 MiB** discard tail pages on free. Smaller IPC blocks stay
+warm to avoid TLB shootdowns and page faults.
+
+For a log reading `busy >= 10% or steady 20/70%`, see [interactive power control](port-handoff/ikernel-power.md).
+During steady unattended flips the GPU needs 20% busy to keep a hold and 70%
+to reenter. SoC-only changes at 86, 92 and 97 °C require 5 s dwell and 6 °C
+recovery hysteresis. Case and battery thresholds act immediately. At 55 °C
+battery temperature the takeover guard requests return and holds the CPU
+ceiling at 60% or lower until return.
