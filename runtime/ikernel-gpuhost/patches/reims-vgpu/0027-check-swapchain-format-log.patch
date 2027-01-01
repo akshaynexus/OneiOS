@@ -8,11 +8,11 @@ Subject: [PATCH] Test the Android swapchain format diagnostic
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
-index 5dc5446..5708094 100644
+index 6824ce2..a0b100f 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
-@@ -1584,7 +1584,7 @@ mod tests {
-         };
+@@ -2045,7 +2045,7 @@ mod tests {
+         let mode = present_mode_name(swapchain.mode);
          let start = format!("a window's swapchain presents with {mode}, {images} images (");
          assert!(
 -            told.len() == 1 && told[0].starts_with(&start) && told[0].ends_with(" asked for)"),

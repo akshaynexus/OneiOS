@@ -13,30 +13,45 @@ rebuild a compatible pass on demand (iDroid manifest entries 72 and
 The device tests distinguish direct texture slots from an indirect
 read declaration when checking every feedback-enable transition.
 
+---
+ crates/metal2vulkan-runtime/src/render_encoder.rs  | 24 ++++++++++++---
+ crates/metal2vulkan-runtime/src/tests/draw.rs      | 36 +++++++++++++---------
+ .../src/tests/held_loop_reads.rs                   | 36 +++++++++++++++++-----
+ crates/metal2vulkan-runtime/src/tests/layouts.rs   |  9 ++++--
+ 4 files changed, 75 insertions(+), 30 deletions(-)
+
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 5af1098eeb77010fdb7cde4e52d984a16bfaf02a..91319589e2f5710bac601bce9439bc6a9f7a1923 100644
+index 8588984..c2a1960 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -6904,12 +6904,17 @@ impl RenderCommandEncoder {
-         }
-         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-         let named = self.names_looped();
-+        // Indirect draws can also sample an attachment without naming it in a
-+        // pushed slot. Recompute that case from the actual resource declarations.
+@@ -7747,11 +7747,25 @@ impl RenderCommandEncoder {
+             true => self.names_looped(),
+             false => looped,
+         };
++        // The actual resource declarations provide an independent check of
++        // feedback through an argument buffer or command execution.
 +        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-+        let indirect = (commands || self.pipeline.as_ref().is_some_and(|p| p.inner.compiled.draws.reads_unbound))
-+            && self.pass.colors.iter().flatten().any(|c| self.declared.reads(&c.texture));
++        let indirect = (commands
++            || self
++                .pipeline
++                .as_ref()
++                .is_some_and(|p| p.inner.compiled.draws.reads_unbound))
++            && self
++                .pass
++                .colors
++                .iter()
++                .flatten()
++                .any(|c| self.declared.reads(&c.texture));
          let core = &*self.core;
          let device = &core.device;
-         let building = (self.building.as_deref_mut())
-             .expect("an encoder holds its command buffer's recording until it ends");
+         let building = recording(&mut self.building);
          // For the device tests, on every draw they make: the enable the command buffer holds is
 -        // the colour aspect exactly where the elements the draw's push bytes name hold an
 +        // the colour aspect where a directly named element or a read declaration covers an
          // attachment in the feedback layout, a read through the loop found apart from the
          // encoder's decision; a draw that reads through the loop with none set reads what Vulkan
          // leaves undefined.
-@@ -6924,9 +6929,9 @@ impl RenderCommandEncoder {
+@@ -7766,9 +7780,9 @@ impl RenderCommandEncoder {
                  let bits = held.map(vk::ImageAspectFlags::as_raw);
                  assert_eq!(
                      held == Some(vk::ImageAspectFlags::COLOR),
@@ -48,7 +63,7 @@ index 5af1098eeb77010fdb7cde4e52d984a16bfaf02a..91319589e2f5710bac601bce9439bc6a
                  );
              }
          }
-@@ -10347,7 +10352,9 @@ pub(crate) fn pre_feedback_move(
+@@ -12951,7 +12965,9 @@ pub(crate) fn pre_feedback_move(
      }
      match home {
          vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
@@ -60,10 +75,10 @@ index 5af1098eeb77010fdb7cde4e52d984a16bfaf02a..91319589e2f5710bac601bce9439bc6a
      }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
-index da82219d2cd370e5c836802264037e821b60ab2b..cd4e58ff74f0166419cedda469f3af1778935433 100644
+index db1203f..64c4e20 100644
 --- a/crates/metal2vulkan-runtime/src/tests/draw.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
-@@ -4601,7 +4601,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+@@ -4491,7 +4491,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
          let whole = color.whole();
          match home {
              vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
@@ -72,22 +87,17 @@ index da82219d2cd370e5c836802264037e821b60ab2b..cd4e58ff74f0166419cedda469f3af17
                  whole.level_count == 1 && whole.layer_count == 1
              }
              _ => false,
-@@ -4679,12 +4679,13 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
-                 let color = readable(&device, PixelFormat::RGBA8Unorm, 1, index);
-                 let in_place =
-                     device.core().render_pass_inputs && case == "own pixel" && color.takes_input();
+@@ -4568,7 +4568,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 let in_place = device.core().capabilities.render_pass_inputs()
+                     && case == "own pixel"
+                     && color.takes_input();
 -                let looped = feedback && !in_place;
-                 // The reading pipeline orders its read after earlier draws: no barrier does.
-                 let orders = device.core().raster_order
-                     && !device.core().separate_input_stores
-                     && !device.core().raster_order_writes;
-                 let ordered = u64::from(in_place && orders);
 +                let looped = feedback && !in_place && color.looped();
 +                let early = starts_in_feedback(&device, &color);
-                 // The upload that moves the new target to its home layout, in a submission apart.
-                 let upload = queue.command_buffer().expect("a command buffer");
-                 (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
-@@ -4796,17 +4797,19 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 // The reading pipeline orders its read after earlier draws: no barrier does.
+                 let orders = device.core().capabilities.raster_order
+                     && !device
+@@ -4691,17 +4692,19 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                  let own_pixel = case == "own pixel";
                  assert_eq!(
                      after.in_pass_barriers - before.in_pass_barriers,
@@ -114,8 +124,8 @@ index da82219d2cd370e5c836802264037e821b60ab2b..cd4e58ff74f0166419cedda469f3af17
                      (true, false, false) => 2,
                      (false, false, _) => 1,
                  };
-@@ -4976,8 +4979,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
-             run(name, &command_buffer);
+@@ -4869,8 +4872,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+             ran(name, &command_buffer);
              assert_eq!(read(&color, 4), blue, "{name}: the ordinary pass's blue");
              // A pass whose reading draw reads the attachment, blue under it: its plain draw sets
 -            // none; its reading draw ends the rendering for its move and sets the colour aspect
@@ -125,17 +135,17 @@ index da82219d2cd370e5c836802264037e821b60ab2b..cd4e58ff74f0166419cedda469f3af17
              let reading_pass = |encoder: &mut RenderCommandEncoder| {
                  draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
                  draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
-@@ -4989,7 +4992,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+@@ -4882,7 +4885,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                  draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
              };
-             let in_place = device.core().render_pass_inputs && color.takes_input();
+             let in_place = device.core().capabilities.render_pass_inputs() && color.takes_input();
 -            let through_loop = looped && !in_place;
 +            let through_loop = looped && !in_place && color.looped();
 +            let early = starts_in_feedback(&device, &color);
              let one_pass = |first: bool, extra: bool| {
                  let mut events = Vec::new();
                  // A later pass keeps the previous pass's final enable.
-@@ -4998,7 +5002,10 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+@@ -4891,7 +4895,10 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                  }
                  events.push(drew(false));
                  if through_loop {
@@ -147,21 +157,32 @@ index da82219d2cd370e5c836802264037e821b60ab2b..cd4e58ff74f0166419cedda469f3af17
                  }
                  events.push(drew(through_loop));
                  if extra {
+@@ -6590,8 +6597,7 @@ fn pre_feedback_move_starts_eligible_color_attachments_in_feedback_layout() {
+                                 && unique
+                                 && match home {
+                                     vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
+-                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+-                                    | vk::ImageLayout::GENERAL => single,
++                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => single,
+                                     _ => false,
+                                 };
+                             assert_eq!(got, expected);
 diff --git a/crates/metal2vulkan-runtime/src/tests/held_loop_reads.rs b/crates/metal2vulkan-runtime/src/tests/held_loop_reads.rs
-index c488bf74539b01f8a25786557ab2195a1860d765..d583a8c87a9fe8850d72a8216196b1d49700445a 100644
+index dcb3c2c..2624922 100644
 --- a/crates/metal2vulkan-runtime/src/tests/held_loop_reads.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/held_loop_reads.rs
-@@ -44,7 +44,8 @@ mod on_device {
-     /// of its own. The slot reads in place where possible, otherwise through the feedback
-     /// loop or a copy. Only the feedback path sets the colour aspect and moves the image
-     /// away from its home layout on a device with unified layouts. The argument-buffer draw
--    /// never sets the colour aspect and counts one unslotted read only away from home.
-+    /// sets the colour aspect when the target is declared for reading on a feedback
-+    /// device. It counts an unslotted read only away from home.
-     ///
-     /// A control draw through an entry naming a separate green texture counts no such read.
-     /// Its first pixel is green, so the triangle covers it and the fragment reads the entry's
-@@ -169,12 +170,32 @@ mod on_device {
+@@ -47,8 +47,8 @@ mod on_device {
+     /// same way through an entry naming a green texture, which is no attachment: it counts none,
+     /// and the target's first pixel is green, so the entry's triangle covers it and the fragment
+     /// function runs and reads its texture. On a device with the loop, the slot's read sets the
+-    /// loop's enable to the colour aspect, and the argument-buffer draw, which reads nothing
+-    /// through a slot, sets none. The layer's messages, where it has any, fail the test as any
++    /// loop's enable to the colour aspect. The argument-buffer draw also sets it when
++    /// its read declaration covers the target. The layer's messages fail the test as any
+     /// other does; it does not check a run-time-indexed element's layout.
+     #[test]
+     fn every_device_reads_its_attachment_through_an_argument_buffer_in_its_own_pass() {
+@@ -154,12 +154,32 @@ mod on_device {
                  let set = |aspects| looped.then_some(LoopEvent::Set(aspects));
                  let none = vk::ImageAspectFlags::NONE.as_raw();
                  let colour = vk::ImageAspectFlags::COLOR.as_raw();
@@ -201,10 +222,10 @@ index c488bf74539b01f8a25786557ab2195a1860d765..d583a8c87a9fe8850d72a8216196b1d4
                  .into_iter()
                  .flatten()
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index 41c3d0f1f301fd1b073028719c206a05ea52a6ab..6e1044158ebf527b0e8ed3898d168669dc43737a 100644
+index 16857bd..e8ccf9e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-@@ -2368,7 +2368,8 @@ mod on_device {
+@@ -2479,7 +2479,8 @@ mod on_device {
      /// shader-read and render-target usage, through a replace, a blit copy, a mipmap chain, a pass
      /// that clears the target and a read, counted against the moves the device's table saw
      /// (`crate::counters::home_moves` telling them). The work reads no attachment through the
@@ -214,28 +235,16 @@ index 41c3d0f1f301fd1b073028719c206a05ea52a6ab..6e1044158ebf527b0e8ed3898d168669
      /// (`floor::Capabilities::unified_layouts`) none is recorded, and every layout a command names
      /// for the four textures is the general one but a first move's undefined old layout and the
      /// feedback layout the target's second element names, through the loop; on a device without
-@@ -2458,8 +2459,8 @@ mod on_device {
+@@ -2560,8 +2561,10 @@ mod on_device {
              }
              assert_eq!(
                  feedback_moves(handle) - looped_before,
 -                0,
 -                "{name}: no barrier names the feedback layout"
-+                2 * u64::from(crate::tests::draw::on_device::starts_in_feedback(&device, &target)),
++                2 * u64::from(crate::tests::draw::on_device::starts_in_feedback(
++                    &device, &target
++                )),
 +                "{name}: feedback moves for a clear with no sampled reads"
              );
              drop((a, b, chain, target, command_buffer, queue));
          });
-diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
-index da9f91a7f08a3aa2b6ebe3cbdb66e6226ee1906e..884416eac84ca672f1a944bdd597048e2aa7ab9a 100644
---- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
-+++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
-@@ -65,8 +65,7 @@ fn pre_feedback_move_starts_eligible_color_attachments_in_feedback_layout() {
-                                 && unique
-                                 && match home {
-                                     vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
--                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
--                                    | vk::ImageLayout::GENERAL => single,
-+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => single,
-                                     _ => false,
-                                 };
-                             assert_eq!(got, expected);

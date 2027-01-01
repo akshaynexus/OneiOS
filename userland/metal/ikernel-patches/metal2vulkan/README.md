@@ -7,9 +7,10 @@ applies these mail patches in filename order after the
 [iDroid manifest and runtime overlays](../../../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md).
 Each patch contributes to the source stamp and stays a separate commit.
 
-At iDroid 1a7bdada / Metal2Vulkan 2d78d33a, 0002–0003 follow the new barrier
-implementation, 0004 tests `OverCopy.layout` and 0005 registers beside newer
-modules. 0006 preserves GENERAL through clears until a feedback read.
+At iDroid `6f3c0a6f`, scoped barriers replace 0002 and upstream range tracking
+replaces 0004. Patch 0003 uses the new pass and feedback layout tracking. Patch
+0005 preserves read access for swizzled texture buffers with unspecified usage.
+Patch 0006 preserves GENERAL through clears until a feedback read.
 Upstream replaced 0007. 0008 resets submission history on Vulkan device handle
 reuse. Later patches 0009–0013 address XR channel order, unused texture checks,
 repeated inputs, ordered subpasses and linear BGRA copies.

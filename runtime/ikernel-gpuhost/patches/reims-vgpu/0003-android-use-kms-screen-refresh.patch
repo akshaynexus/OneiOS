@@ -6,11 +6,18 @@ Take the READY rate before device creation through an Android host-only entry po
 60 Hz fallback for Android hosts without KMS and support the explicit legacy rollback.
 
 ---
+ crates/reims-vgpu-c/src/window.rs              |  7 +++++
+ crates/reims-vgpu-window/src/lib.rs            |  2 +-
+ crates/reims-vgpu-window/src/native.rs         |  2 +-
+ crates/reims-vgpu-window/src/native/android.rs | 36 +++++++++++++++++++-------
+ crates/reims-vgpu/src/lib.rs                   |  2 ++
+ 5 files changed, 38 insertions(+), 11 deletions(-)
+
 diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
-index 53ba7dacd00bbb335deb5aacff1912650331223e..4c796f8fc8a3af03d852386dcbd00ebd6e009ff0 100644
+index 4ded128..0b8928d 100644
 --- a/crates/reims-vgpu-c/src/window.rs
 +++ b/crates/reims-vgpu-c/src/window.rs
-@@ -397,6 +397,13 @@ pub unsafe extern "C" fn rvg_android_set_native_window(a_native_window: *mut c_v
+@@ -381,6 +381,13 @@ pub unsafe extern "C" fn rvg_android_set_native_window(a_native_window: *mut c_v
      })
  }
 
@@ -25,36 +32,36 @@ index 53ba7dacd00bbb335deb5aacff1912650331223e..4c796f8fc8a3af03d852386dcbd00ebd
  /// result means the old swapchain and Vulkan surface are gone. The host keeps the
  /// new reader alive while in use. On other hosts or without an active display,
 diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
-index c3133e3202a9420f556a6cfb716a50dafebbc1b3..eeaee2a4a5080f5350db5d9e193131d70882cbc0 100644
+index 0fc6a6a..5d2e181 100644
 --- a/crates/reims-vgpu-window/src/lib.rs
 +++ b/crates/reims-vgpu-window/src/lib.rs
-@@ -105,6 +105,8 @@ pub use native::replace_native_window;
+@@ -134,7 +134,7 @@ pub use keys::{guest_resumed, guest_started};
+ /// On Android, the host's `ANativeWindow` for the window of the next display that opens one
  /// (`native/android.rs`).
  #[cfg(target_os = "android")]
- pub use native::set_native_window;
-+#[cfg(target_os = "android")]
-+pub use native::set_kms_refresh_mhz;
- pub use present::{Drawn, Look, Presenter, VulkanTarget, WindowSystem};
+-pub use native::{replace_native_window, set_ahb_sink, set_native_window};
++pub use native::{replace_native_window, set_ahb_sink, set_kms_refresh_mhz, set_native_window};
+ pub use present::{Drawn, Look, PresentTimes, Presenter, Screened, VulkanTarget, WindowSystem};
  pub use screens::HostScreen;
-
+ pub use touch::{HALF_HEIGHT as TOUCH_HALF_HEIGHT, HALF_WIDTH as TOUCH_HALF_WIDTH};
 diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
-index f8e2bf6b9ee2d6470bbb793974a779563d59ff56..83ac02d4b5b0dd824967da566246f8770a277e6c 100644
+index aa31423..e85997c 100644
 --- a/crates/reims-vgpu-window/src/native.rs
 +++ b/crates/reims-vgpu-window/src/native.rs
 @@ -42,7 +42,7 @@ pub(crate) use android::{
-     Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
+     pointer_dropped, standing_changed,
  };
  #[cfg(target_os = "android")]
--pub use android::{replace_native_window, set_native_window};
-+pub use android::{replace_native_window, set_kms_refresh_mhz, set_native_window};
- #[cfg(all(target_os = "macos", feature = "macos-sdl"))]
- pub(crate) use macos::sdl as sdl_os;
+-pub use android::{replace_native_window, set_ahb_sink, set_native_window};
++pub use android::{replace_native_window, set_ahb_sink, set_kms_refresh_mhz, set_native_window};
+ #[cfg(all(test, target_os = "macos"))]
+ pub(crate) use macos::a_target;
  #[cfg(target_os = "macos")]
 diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
-index acb2e7e9352307793e67e2891988cd52f4d4da63..81405341ac9d20b8f858d7709dcb3e04c619591b 100644
+index aa2f6d0..e048e0d 100644
 --- a/crates/reims-vgpu-window/src/native/android.rs
 +++ b/crates/reims-vgpu-window/src/native/android.rs
-@@ -37,6 +37,8 @@
+@@ -39,6 +39,8 @@
  use std::ffi::c_void;
  use std::ptr::NonNull;
  use std::sync::{Arc, Weak, mpsc};
@@ -63,7 +70,7 @@ index acb2e7e9352307793e67e2891988cd52f4d4da63..81405341ac9d20b8f858d7709dcb3e04
  use std::time::Duration;
 
  use ash::vk;
-@@ -56,8 +58,27 @@ use crate::told;
+@@ -59,8 +61,27 @@ use crate::told;
  /// (`native/sdl_thread/render.rs`): a presenter's first swapchain is made on it.
  const STACK: usize = 8 << 20;
 
@@ -93,7 +100,7 @@ index acb2e7e9352307793e67e2891988cd52f4d4da63..81405341ac9d20b8f858d7709dcb3e04
 
  // The NDK's `ANativeWindow` calls (`android/native_window.h`), in `libnativewindow.so` from API
  // level 26.
-@@ -403,16 +424,13 @@ pub(crate) fn now() -> MonoTime {
+@@ -460,16 +481,13 @@ pub(crate) fn now() -> MonoTime {
  }
 
  /// The host's screens: one of the size the window the host gave last had when it was given, a
@@ -115,15 +122,15 @@ index acb2e7e9352307793e67e2891988cd52f4d4da63..81405341ac9d20b8f858d7709dcb3e04
          .into_iter()
          .collect()
 diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
-index 339ebaa3c4545f296ad078f3222f7613a305c973..200258fe6c1c5360e80baf211fc1ecec7c8cff98 100644
+index 748f208..2e2ab8e 100644
 --- a/crates/reims-vgpu/src/lib.rs
 +++ b/crates/reims-vgpu/src/lib.rs
-@@ -68,6 +68,8 @@ pub use reims_vgpu_window::replace_native_window as replace_android_native_windo
- /// `rvg_android_set_native_window`.
+@@ -82,6 +82,8 @@ pub use reims_vgpu_window::geometry::{SHAPE_STEP_MAX, Shape, ShapeRefused};
+ pub use reims_vgpu_window::replace_native_window as replace_android_native_window;
  #[cfg(target_os = "android")]
- pub use reims_vgpu_window::set_native_window as set_android_native_window;
+ pub use reims_vgpu_window::set_ahb_sink as set_android_ahb_sink;
 +#[cfg(target_os = "android")]
 +pub use reims_vgpu_window::set_kms_refresh_mhz as set_android_kms_refresh_mhz;
- pub use reims_vgpu_window::{
-     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
-     MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
+ /// On Android, gives the library the host's `ANativeWindow`, which the window of the next
+ /// device made with one draws into (`reims-vgpu-window`'s `native/android.rs`); the C API's
+ /// `rvg_android_set_native_window`.

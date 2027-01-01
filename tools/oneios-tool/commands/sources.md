@@ -5,8 +5,8 @@
 ## Native iDroid and Metal source selection
 
 `oneios-tool build ikernel ref`, the `fwprep --fwprep-ref` target and upstream guest
-helpers use [iDroid 1a7bdada](https://github.com/tiann/iDroid/commit/1a7bdada05131e92e64c99215f5cbeb6381c6528).
-See the [port ledger](../../../docs/port-handoff/idroid-1a7bdada.md) for overlays now upstream.
+helpers use [iDroid 6f3c0a6f](https://github.com/tiann/iDroid/commit/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127).
+See the [port tracker](../../../idroid_todo.md) and [overlay mapping](../../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md).
 
 1. The builder searches `IDROID_REF`, `external/ikernel-oneios`, `out/ref/idroid` and
    `out/ikernel-cache/idroid.git`. It fetches missing revisions and archives exact commits.
@@ -23,7 +23,8 @@ See the [port ledger](../../../docs/port-handoff/idroid-1a7bdada.md) for overlay
 
 | After `oneios-tool build ikernel` | Source and output |
 | --- | --- |
-| `gpu --gpu-parts lib` | [Reims 3b899cbd, its compiler and Metal2Vulkan 2d78d33a](../../../docs/references.md#native-runtime-reference-pin). Locked builds use NDK binutils and 16 KiB jemalloc pages. iOS and macOS bundles include the MPS caller. |
+| `gpu --gpu-parts sources` | Replays all five series, including PanVK. This leaves driver selection unchanged. |
+| `gpu --gpu-parts lib` | [Reims 54088c08, its compiler and Metal2Vulkan 9d1c797c](../../../docs/references.md#native-runtime-reference-pin). Locked builds use NDK binutils and 16 KiB jemalloc pages. Both guest bundle builds include the new pass and command units and key OpenGL variants to the four lowering sources. |
 | `gpu --gpu-parts driver` | Links the Vulkan shim and adapter. Standalone `host` or `record` refreshes matching headers and library through Cargo. |
 | `guest --guest-parts tests` | Linux xtool builds `metaltri`, `metalsurf`, `metalblur`, `metalfetch`, `metalroute`, `metalxr`, `metalphoto` and `metalmoon` with embedded MSL for guest compilation. `IOS_METALLIB=FILE` selects a prebuilt library. Signed `metalrecord` links Metal, IOSurface and CoreVideo. Network and pipe ABI tests supply Darwin 27 declarations for older SDKs. |
 

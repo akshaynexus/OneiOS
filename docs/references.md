@@ -72,7 +72,7 @@ uses `0x4147` for a different ABI.
 | Hosted default (`NativeAdrenoMetalV2`) | `objc/NativeAdrenoMetalV2`, `cpp/air-to-nir`, `cpp/pm4-a740`, `rust/metal-plan`, `rust/backend-xnu-adreno`, `rust/native-metal-v2-ffi` + `userland/metal/nativemetal/patches/` | `UniXNU-NativeMetal` `24d15979` ([UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)) | BSD-2-Clause-Patent | Standalone Adreno 740/750 AIR → NIR → IR3 + PM4 via `0001-xnuhost-virtgpu-transport.patch` (`0x4149` / drm2kgsl). No metal2vulkan, Turnip or libLLVM. The initial `arm64e-apple-ios27.0` cross-build had host tests only. |
 | Static NIR/IR3 | `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a` | `mesa-unixnu` `85fda3b36405` ([Mesa](https://gitlab.freedesktop.org/mesa/mesa)) | MIT | Static compiler dependencies of `cpp/air-to-nir`. Excludes the Vulkan driver. |
 | Plug-in (fallback `rt`/`624bab3`) | `NativeAdrenoMetalPlugin.mm`, `NativeBridgeMetalFrontend.mm`, `bridge/`, `shaders/`, `tools/` | `NativeMetal` b0d6a07 (= `drivers/AdrenoMetal` of the kernel base) | MIT | Re-identify QuartzCore and RenderBox hooks per [iPhone shared cache](gpu-metal.md#quartzcore-hook-identity). Upstream method in `macOS-DroidVM/docs/TODO-gpu.md`. |
-| Native iKernel translator | metal2vulkan `2d78d33a` | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a) | GPL-2.0 / LGPL-3.0 parts | Built by `oneios-tool build ikernel gpu` from the [iDroid GPU lock and manifests](#native-runtime-reference-pin). |
+| Native iKernel translator | metal2vulkan `9d1c797c` | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan/commit/9d1c797cecca18753654ff53e7e088c65bd083f1) | GPL-2.0 / LGPL-3.0 parts | Built by `oneios-tool build ikernel gpu` from the [iDroid GPU lock and manifests](#native-runtime-reference-pin). |
 | Legacy translator | metal2vulkan `624bab3` (`development`), initial `patches/metal2vulkan/0001..0038` | steelbrain/metal2vulkan, `Droid-VM-UniXNU` 62d0b11 `scripts/data/gpu-metal-vulkan-inputs.json` | GPL-2.0 / LGPL-3.0 parts | `external/metal2vulkan` (~1.8 GB with fixtures). OneiOS adds `userland/metal/m2v-spare-command-pools.patch` and `m2v-idle-memory.patch`. |
 | `rt` translator | `metal2vulkan-runtime` 0.2, `userland/metal/rt/patches` (initially 0001–0038) | steelbrain/metal2vulkan `d8735b75` (`development`) | GPL-2.0 / LGPL-3.0 parts | `oneios-tool build guest metal-rt source` uses the same clone and a worktree in `out/m2v-rt/src`. See [rt](../userland/metal/rt/README.md). |
 | Turnip | `patches/mesa/*`, including `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, `-virtgpu-resets`, `-lazy-bos`, `-bo-slot-before-reuse` and A8xx backports | [Droid-VM/mesa](https://github.com/Droid-VM/mesa) `cecc0e9` (`mesa-droidvm`, `droidvm`), `scripts/data/adreno-compiler-inputs.json`. `gpu-metal-vulkan-inputs.json` references upstream `c823a83e` and 30 patches in `Droid-VM-UniXNU`. | MIT | Mesa lists A750 (`0x43051400` family). Check for phone-side `9452b5e9090` (BR-only `RB_CCU` writes) if KGSL reports `CP: AHB bus error` each frame. See `plans/ACCEPTANCE_REPORT_20260816.md`. |
@@ -375,9 +375,9 @@ predated the hosted port. Use these references for current limits.
 
 ## Native runtime reference pin
 
-The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/1a7bdada05131e92e64c99215f5cbeb6381c6528)
+The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127)
 at `external/ikernel-oneios` and [IDROID_COMMIT](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)
-both pin `1a7bdada05131e92e64c99215f5cbeb6381c6528`. Update the gitlink and constant together.
+both pin `6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127`. Update the gitlink and constant together.
 These supply the C++ reference, iOS guest sources and tests, and optional Go firmware tool.
 The runtime uses Rust `bin/ikernel`. `oneios-tool build ikernel ref` separately
 builds the C++ reference. For a stale submodule URL or missing checkout,
@@ -393,10 +393,11 @@ from `IDROID_REF`, the submodule, `out/ref/idroid` or `out/ikernel-cache/idroid.
 Missing revisions are shallow-fetched from upstream into the last store. A checkout is optional.
 
 The [GPU builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
-reads [the lock at 1a7bdada](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/sources.lock).
-It pairs [Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a)
-with [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a).
-Mesa remains at `fe24cbae` and libadrenotools at `8fae8ce2`. Each upstream patch is applied
+reads [the lock at 6f3c0a6f](https://github.com/tiann/iDroid/blob/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127/gpu/sources.lock).
+It pairs [Reims 54088c08](https://github.com/steelbrain/reims-vgpu/commit/54088c083375e137b27a1cc341d1333e0948c391)
+with [Metal2Vulkan 9d1c797c](https://github.com/steelbrain/metal2vulkan/commit/9d1c797cecca18753654ff53e7e088c65bd083f1).
+Mesa remains at `fe24cbae` and libadrenotools at `8fae8ce2`. Explicit source
+replay also checks PanVK at `f4343750`. Each upstream patch is applied
 in [manifest order](port-handoff/gpu-patches.md), followed by the numbered Android
 and userland patches. Hosted XNU bridges have separate pins. See
 [Native iOS runtime](native-runtime.md) for licensing and driver boundaries.
@@ -409,4 +410,5 @@ and userland patches. Hosted XNU bridges have separate pins. See
 | [December 21 rebase](https://github.com/tiann/iDroid/pull/4215) | Replaced six local patches and kept ReplayKit, AirPlay, Maps and XR10 fixes in manifest order. |
 | [First 117 commits](port-handoff/idroid-2ec513e1.md) after `60710777` | Native ports, earlier equivalents and integration limits. |
 | [25 commits after the AirPlay sender](port-handoff/idroid-40914818.md) | Native scheduler, IOKit, motion and GPU helpers. |
-| [Next 440 changes](port-handoff/idroid-1a7bdada.md) | Ten through the previous gitlink and 430 more to the current pin. |
+| [Next 440 changes](port-handoff/idroid-1a7bdada.md) | Ten through the previous gitlink and 430 more to the December 26 pin. |
+| [January 1 checkpoint](../idroid_todo.md) | 497 changes through `6f3c0a6f`. The [GPU replay](port-handoff/gpu-patches.md) covers all five sources. Native parity checks are in progress. |

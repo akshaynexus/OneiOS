@@ -9,8 +9,14 @@ bounded, single-level 2D color images when direct placement is unavailable.
 Keep the caller's actual pitch, offset and final short row on the wire.
 
 ---
+ guest/bundle/src/RgfxBuffer.mm                  | 20 +++++++++-----
+ guest/bundle/src/RgfxManagedLayout.hpp          | 19 +++++++++++++
+ guest/bundle/tests/rgfx_linear_layout_tests.hpp | 36 +++++++++++++++++++++++++
+ guest/bundle/tests/shell_tests.mm               |  6 +++++
+ 4 files changed, 75 insertions(+), 6 deletions(-)
+
 diff --git a/guest/bundle/src/RgfxBuffer.mm b/guest/bundle/src/RgfxBuffer.mm
-index c6833697..b365e73c 100644
+index bd8f9ef..a3b391a 100644
 --- a/guest/bundle/src/RgfxBuffer.mm
 +++ b/guest/bundle/src/RgfxBuffer.mm
 @@ -9,6 +9,7 @@
@@ -21,7 +27,7 @@ index c6833697..b365e73c 100644
  #include <mach/mach.h>
  #include <mach/mach_vm.h>
  #include <os/lock.h>
-@@ -1018,8 +1019,8 @@ RGFX_RESOURCE_SPI
+@@ -1132,8 +1133,8 @@ RGFX_ANSWERS(BOOL, rgfxOverCallerBytes, _noCopy)
  	return YES;
  }
 
@@ -32,7 +38,7 @@ index c6833697..b365e73c 100644
  // (minimumLinearTextureAlignmentForPixelFormat:): Metal's rule for both forms of a 2D texture over
  // a buffer of either storage, the public one and the linear SPI. Off it the AMD 5300M answers nil and the Intel 630 ends the process at
  // its validation's failed assertion (measured under macOS 26.7.1: `oracle_storage AMD linalign`, a
-@@ -1041,6 +1042,13 @@ RGFX_RESOURCE_SPI
+@@ -1155,6 +1156,13 @@ RGFX_ANSWERS(BOOL, rgfxOverCallerBytes, _noCopy)
  	        : [device minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat];
  	if (alignment <= 1 || (offset % alignment == 0 && bytesPerRow % alignment == 0))
  		return YES;
@@ -46,7 +52,7 @@ index c6833697..b365e73c 100644
  	os_log_debug(rgfxLog(),
  	             "RGFX: a texture over buffer 0x%llx at offset %lu, %lu bytes a row (format %lu): "
  	             "not at the device's linear texture alignment, %lu: answered nil",
-@@ -1068,8 +1076,8 @@ RGFX_RESOURCE_SPI
+@@ -1182,8 +1190,8 @@ RGFX_ANSWERS(BOOL, rgfxOverCallerBytes, _noCopy)
  // 4064 of a 4096-byte buffer; dgpu-oracle.md Q11), and so does the host's platform, its texels
  // past the buffer's bytes in a tail of the texture's own. A block-compressed format answers nil
  // (below). A texture buffer or 2D texture past an Apple GPU's allocation of the buffer is nil, as
@@ -57,7 +63,7 @@ index c6833697..b365e73c 100644
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                      offset:(NSUInteger)offset
                                 bytesPerRow:(NSUInteger)bytesPerRow
-@@ -1254,8 +1262,8 @@ RGFX_RESOURCE_SPI
+@@ -1389,8 +1397,8 @@ RGFX_ANSWERS(BOOL, rgfxOverCallerBytes, _noCopy)
  // bundle (rgfxEndAtLinearLevels), and at rows of fewer bytes than its texels' (rgfxEndAtShortRows).
  // One whose texels run past the buffer's
  // bytes is made, as by the public form, and one whose texels end past an Apple GPU's allocation of
@@ -69,10 +75,10 @@ index c6833697..b365e73c 100644
                                            offset:(NSUInteger)offset
                                       bytesPerRow:(NSUInteger)bytesPerRow
 diff --git a/guest/bundle/src/RgfxManagedLayout.hpp b/guest/bundle/src/RgfxManagedLayout.hpp
-index cef84584..e9b289c0 100644
+index e89f1ab..919ff3b 100644
 --- a/guest/bundle/src/RgfxManagedLayout.hpp
 +++ b/guest/bundle/src/RgfxManagedLayout.hpp
-@@ -96,6 +96,25 @@ inline bool rgfxPixelFormatBlock(uint32_t format, RgfxFormatBlock *out)
+@@ -105,6 +105,25 @@ inline bool rgfxPixelFormatBlock(uint32_t format, RgfxFormatBlock *out)
  	return false;
  }
 
@@ -100,7 +106,7 @@ index cef84584..e9b289c0 100644
  /// format a texture over a buffer can have, the shapes a texture over a buffer takes, as the
 diff --git a/guest/bundle/tests/rgfx_linear_layout_tests.hpp b/guest/bundle/tests/rgfx_linear_layout_tests.hpp
 new file mode 100644
-index 00000000..df30f51f
+index 0000000..df30f51
 --- /dev/null
 +++ b/guest/bundle/tests/rgfx_linear_layout_tests.hpp
 @@ -0,0 +1,36 @@
@@ -141,18 +147,18 @@ index 00000000..df30f51f
 +	CHECK(!rgfxCanCopyLinear2D(d, 1048576, 0, 2048));
 +}
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index 7c373a8e..8f11b6fd 100644
+index 2f59b7c..befd050 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
-@@ -106,6 +106,7 @@
+@@ -114,6 +114,7 @@
  #include "reims_graphics_wire.h"
  #include "rgfx_argument_reply.hpp"
  #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing, expectMessage
 +#include "rgfx_linear_layout_tests.hpp"
+ #include "texture_words.hpp"
  #import "rgfx_test_sdk_compat.hpp" // the macOS 27 SDK's names on an older SDK
 
-
-@@ -15311,6 +15312,7 @@ void test_buffer_texture_slices()
+@@ -19122,6 +19123,7 @@ void test_buffer_texture_slices()
  // texture buffer takes no part of the rule, nor the tiled SPI, which takes any offset and pitch.
  void test_buffer_texture_linear_alignment()
  {
@@ -160,7 +166,7 @@ index 7c373a8e..8f11b6fd 100644
  	Fixture fx;
  	std::vector<uint8_t> mem(0x800000, 0);
  	RgfxRegion region(mem.data(), mem.size());
-@@ -15342,7 +15344,11 @@ void test_buffer_texture_linear_alignment()
+@@ -19153,7 +19155,11 @@ void test_buffer_texture_linear_alignment()
  			for (const NSUInteger offset : offsets) {
  				for (const NSUInteger pitch : pitches) {
  					drainRing(fx.ring); // the last place's textures' destroys

@@ -3,93 +3,71 @@ From: OneiOS <oneios@localhost>
 Date: Tue, 15 Dec 2026 21:10:00 +0530
 Subject: [PATCH] Reduce instructions for bounded render table loads
 
-Read aligned byte and halfword entries directly where the device
-supports them. Put one zero vector after each uploaded table so an
-out-of-bounds load up to 16 bytes needs only an address selection.
-Preserve the existing value check for wider reads.
+Read aligned byte and halfword entries directly on supported devices.
+Keep the translator’s contained-load check and exact ConstantData ABI.
+Other consumers do not allocate a trailing vector.
 
 ---
+ crates/metal2vulkan/src/lower/access/blob.rs | 31 ++++++++++++++++++++++------
+ 1 file changed, 25 insertions(+), 6 deletions(-)
+
 diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/src/lower/access/blob.rs
+index d3759ca..95fee1b 100644
 --- a/crates/metal2vulkan/src/lower/access/blob.rs
 +++ b/crates/metal2vulkan/src/lower/access/blob.rs
-@@ -318,7 +318,11 @@
-
- pub enum Source {
-     Module(ModuleWords),
--    Device { base: SValue, bytes: u32 },
-+    Device {
-+        base: SValue,
-+        bytes: u32,
-+        units: leaf::Units,
-+    },
+@@ -271,16 +271,27 @@ pub fn select(
+     }))
  }
 
- /// Fetch the stage address in a block dominating all arms of a mixed-root load.
-@@ -332,6 +336,7 @@
-         BlobDecl::Device(bytes) => Source::Device {
-             base: cx.push_field(fb, PushField::RenderConstantAddress(bytes))?,
-             bytes,
-+            units: cx.plan.families.access.psb_units,
-         },
-     })
- }
-@@ -348,16 +353,37 @@
-             let size = k32(fb, words.words.saturating_mul(4))?;
-             contained(fb, &mut words, leaf, off, size)
-         }
--        Source::Device { base, bytes } => {
--            let size = k32(fb, bytes)?;
--            let inb = contain::in_bounds(fb, off, size, u64::from(leaf.bytes))?;
--            let zero = k32(fb, 0)?;
--            let at = fb.select(inb, off, zero)?;
-+        Source::Device { base, bytes, units } => {
-+            let Some(last) = bytes.checked_sub(leaf.bytes) else {
-+                return leaf::zero(fb, leaf);
-+            };
-+            let last = k32(fb, last)?;
-+            let inb = fb.binary(BinOp::ULessThanEqual, off, last)?;
-+            // The runtime clears one full vector beyond the table. A rejected load
-+            // of at most that width can read zeros directly, avoiding a second select.
-+            let guarded = leaf.bytes <= 16;
-+            let outside = k32(
-+                fb,
-+                if guarded {
-+                    bytes.next_multiple_of(16)
-+                } else {
-+                    0
-+                },
-+            )?;
-+            let at = fb.select(inb, off, outside)?;
-+            if leaf.path == leaf::Path::OneWord && units.has(leaf.bytes) {
-+                let mut mem = psb::PsbMem::at(base).read_only(true).with_units(units);
-+                return leaf::load(fb, &mut mem, leaf, at);
-+            }
-             // Whole-word loads expect the address of the word containing the access.
-             // Pass only the remaining low bits to the leaf, including for mixed roots.
-             let access = psb::prepare_at(fb, base, at)?;
-             let v = leaf::load(fb, &mut access.mem.read_only(true), leaf, access.off)?;
--            leaf::contained(fb, leaf, inb, v)
-+            if guarded {
-+                Ok(v)
-+            } else {
-+                leaf::contained(fb, leaf, inb, v)
-+            }
-         }
+-/// The declared blob's words as the open function reaches them: where the pipeline holds them, at
+-/// the function's placed address of them.
+-pub(super) fn words_of(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<BlobWords> {
++/// The physical base and supported narrow loads are available only for pipeline data.
++/// Obtain the base before entering the arms of a mixed-root load.
++#[derive(Clone, Copy)]
++pub(super) struct Source {
++    words: BlobWords,
++    narrow: Option<(SValue, leaf::Units)>,
++}
++
++pub(super) fn words_of(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<Source> {
+     let Some(mut words) = cx.decl.families.access.blob else {
+         return Err(cx.fail("the constant blob is not declared"));
+     };
++    let mut narrow = None;
+     if let BlobPlace::Device(_) = words.place {
+         words.place = BlobPlace::Device(Some(cx.constant_data(fb)?));
++        let units = cx.plan.families.access.psb_units;
++        if units.u8 || units.u16 {
++            narrow = Some((cx.push_field(fb, PushField::ConstantDataAddress)?, units));
++        }
      }
+-    Ok(words)
++    Ok(Source { words, narrow })
  }
-diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
---- a/crates/metal2vulkan-runtime/src/ring.rs
-+++ b/crates/metal2vulkan-runtime/src/ring.rs
-@@ -737,7 +737,8 @@
-         bytes: &[u8],
-     ) -> Result<Placed, Error> {
-         let len = bytes.len() as u64;
--        let tail = len.next_multiple_of(16) - len;
-+        // A failed bounds check can read one zero vector immediately after the table.
-+        let tail = len.next_multiple_of(16) - len + 16;
-         self.write_at(core, bytes, core.ring.align, (tail, tail))
-     }
 
+ /// The leaf `l` loads, contained.
+@@ -305,13 +316,21 @@ pub fn load_at(
+ }
 
---
-2.51.0
+ /// Load `leaf` at byte offset `off` of the declared blob `words`, contained.
+-pub fn load_decl(
++pub(super) fn load_decl(
+     fb: &mut FunctionBuilder<'_>,
+-    mut words: BlobWords,
++    Source { mut words, narrow }: Source,
+     leaf: &Leaf,
+     off: SValue,
+ ) -> BResult<SValue> {
+     // The blob is read-only: its words are the same on every load, which stay plain.
+     let size = fb.u32_value(words.words.saturating_mul(4))?;
++    if let Some((base, units)) =
++        narrow.filter(|(_, units)| leaf.path == leaf::Path::OneWord && units.has(leaf.bytes))
++    {
++        let mut mem = super::psb::PsbMem::at(base)
++            .read_only(true)
++            .with_units(units);
++        return contained(fb, &mut mem, leaf, off, size);
++    }
+     contained(fb, &mut words, leaf, off, size)
+ }

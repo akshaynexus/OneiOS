@@ -1,11 +1,11 @@
 # Reims overlays for Android
 
-[iDroid #4631](https://github.com/tiann/iDroid/pull/4631) pins
-[Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a).
+[The iDroid GPU lock](https://github.com/tiann/iDroid/blob/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127/gpu/sources.lock) pins
+[Reims 54088c08](https://github.com/steelbrain/reims-vgpu/commit/54088c083375e137b27a1cc341d1333e0948c391).
 The [builder](../../../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
-enables Android at Linux configuration sites, then applies 55 [manifest entries](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/patches/reims-vgpu/series),
-28 runtime patches and three [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
-Keep numbering gaps and one commit per patch. See the [December 26 replay](../../../../docs/port-handoff/gpu-patches.md).
+enables Android at Linux configuration sites, then applies 73 [manifest entries](https://github.com/tiann/iDroid/blob/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127/gpu/patches/reims-vgpu/series),
+29 runtime patches and two [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
+Keep numbering gaps and one commit per patch. See the [January 1 replay](../../../../docs/port-handoff/gpu-patches.md).
 
 Build matching components with `oneios-tool build ikernel gpuhost gpu --gpu-parts sources,lib`.
 For automatic profiles [0029](0029-android-require-hardware-metal.patch) filters Vulkan
@@ -23,6 +23,7 @@ See the [startup handshake](../../PROTOCOL.md#automatic-profile-startup).
 | 0016–0019, 0021 | Retain Turnip heap reclaim and speculative compile limits alongside upstream memory limits and wake scheduling. |
 | [0025](0025-android-turn-the-direct-window.patch) | `rvg_android_set_panel_turn` before device creation swaps window and guest dimensions for 90° or 270° clockwise. Turn texture coordinates in the existing full-viewport pass. No extra copy, pass or CPU work. |
 | 0027, 0028 | Check swapchain format suffix, host fallback copy and both blit directions. Isolated Radeon Vulkan tests passed. No boot. |
+| [0038](0038-initialize-blit-wire-padding.patch) | Explicitly zero the reserved fields of typed blit records in the guest encoder. |
 
 [0022](0022-ios-preflight-private-xr-srgb-textures.patch) preflights private,
 device-placed BGR10_XR_sRGB scratch images before object allocation. For cached
@@ -69,6 +70,12 @@ foreground deadlines and visible motion separately with pacing off/on and
 a static control. Verify normal return. Admission counts cannot establish FPS.
 
 ## Superseded patches and replay evidence
+
+At iDroid `6f3c0a6f`, upstream carries scoped render-target barriers through
+the decoder and translator. Retire userland 0002 with its [Metal2Vulkan
+counterpart](../metal2vulkan-base/README.md). Adapt 0023 to the segmented
+encoder and 0034 to the compiler worker's `entry::run()`. The Android
+hardware-only selection in 0029 and bounded replay in 0035 still apply.
 
 | Local change | Replacement at the indicated migration |
 | --- | --- |

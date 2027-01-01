@@ -11,11 +11,20 @@ pressure test. Keep all workers and the first finish; the first draw
 already makes any missing variant, with the same retry and error paths.
 Do not change the A840-specific allocator purge or other drivers.
 
+---
+ crates/reims-vgpu-vulkan/src/os.rs                 |   2 +-
+ crates/reims-vgpu-vulkan/src/os/compile_helper.rs  |   4 +-
+ crates/reims-vgpu-vulkan/src/os/linux.rs           |   2 +-
+ crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs | 134 ++++++++++++++++++++-
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs |   9 +-
+ .../src/rt_platform/render_pipeline.rs             |   8 +-
+ 6 files changed, 148 insertions(+), 11 deletions(-)
+
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index d46ff36cd2235f5c629f02cdadae55eff6fd8495..2b6a9ff9fc31aa4950167c9fdc0e52008494fd34 100644
+index 6d99fe4..81ba7e0 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
-@@ -100,7 +100,7 @@ pub fn lower_this_thread() {
+@@ -170,7 +170,7 @@ pub fn lower_this_thread() {
      }
  }
  #[cfg(target_os = "android")]
@@ -23,12 +32,12 @@ index d46ff36cd2235f5c629f02cdadae55eff6fd8495..2b6a9ff9fc31aa4950167c9fdc0e5200
 +pub(crate) use host_os::{finish_render_if_room, set_turnip_policy};
  /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
  /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
- /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
+ /// on macOS, and from a process thread snapshot and `GetThreadTimes` on Windows
 diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
-index fc3f63dd4be811af05329621bce10cef2b9c4bf0..b3d4491ab9912f970cff0af92f0097576603705f 100644
+index 8c4ee7e..53980b0 100644
 --- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
-@@ -159,8 +159,8 @@ use crate::core::platform::os::{Clock, Deadline, MonoTime};
+@@ -182,8 +182,8 @@ use crate::core::raise::refusals::refusing;
  use crate::core::sync::{Condvar, Mutex, MutexGuard};
  use crate::os::OsClock;
 
@@ -40,20 +49,20 @@ index fc3f63dd4be811af05329621bce10cef2b9c4bf0..b3d4491ab9912f970cff0af92f009757
  pub(super) fn reclaim_headroom() -> Option<u64> {
      host::free_memory()
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
-index 66a242445855ec7232f062c9fa87f32ab6e0eadc..51631e2de3be68e22cb87e022fe3d5f9f0f36fc3 100644
+index 2f82f70..c88f83d 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
-@@ -30,7 +30,7 @@ pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
- #[cfg(any(target_env = "gnu", target_os = "android"))]
- pub use heap_trim::make_ended;
+@@ -35,7 +35,7 @@ pub(crate) use device_lend::{dma_buf_of_members, dma_bufs_of_host, runs_behind,
+ #[cfg(test)]
+ pub(crate) use dma_buf::scattered::Scattered;
  #[cfg(target_os = "android")]
 -pub(crate) use heap_trim::set_purge_enabled;
 +pub(crate) use heap_trim::{finish_render_if_room, set_turnip_policy};
+ pub(crate) use hints::give_wake_slice;
+ pub use hints::{WAKE_SLICE_NS, ask_wake_slice};
  #[cfg(test)]
- pub(crate) use hints::own_slice;
- pub use hints::{WAKE_SLICE_NS, ask_wake_slice, keep_kernel_slice};
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
-index 11d3d18a7db68e6ebf24016c7d0c9c8732f64db5..af62af82bb573a005c8c688e695e2cf11426d431 100644
+index 55bf043..9924a98 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
 @@ -66,10 +66,14 @@
@@ -215,19 +224,19 @@ index 11d3d18a7db68e6ebf24016c7d0c9c8732f64db5..af62af82bb573a005c8c688e695e2cf1
      fn android_purge_requires_the_selected_device_and_high_anonymous_rss() {
          // 1 GiB anonymous, 2 GiB shared. Both Android page sizes give the same answer.
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 96889983f0a9cf04a4386e224b19d2d8e3fea980..6d793ee651b0b5d20099f6d2b8823c0374adfd63 100644
+index bcb46c4..206ecfe 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2950,7 +2950,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
-     // helper's device takes too, leaves it out.
-     options.host_memory_limit = host_memory_limit;
+@@ -1491,7 +1491,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     let memory_limit = options.host_memory_limit;
+     let shared_limit = memory_limit.filter(|_| shares);
      #[cfg(target_os = "android")]
 -    let reclaim_heap = {
 +    let (turnip, reclaim_heap) = {
          // Use the physical device that will actually render. No model name
          // heuristic, and no changes to CPU count, shader features or clocks.
          let mut driver = vk::PhysicalDeviceDriverProperties::default();
-@@ -2958,12 +2958,15 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -1499,7 +1499,10 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
          // SAFETY: the chosen device belongs to this live Vulkan 1.3 instance.
          unsafe { raw.get_physical_device_properties2(physical.raw(), &mut props) };
          let id = props.properties.device_id;
@@ -238,6 +247,9 @@ index 96889983f0a9cf04a4386e224b19d2d8e3fea980..6d793ee651b0b5d20099f6d2b8823c03
 +        )
      };
      let device = rt::Device::new(physical, options)?;
+     // A guest's commit waits for rt's submit thread, which runs none of the platform's code to ask
+@@ -1508,7 +1511,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     crate::os::give_wake_slice(SUBMIT_THREAD);
      #[cfg(target_os = "android")]
      {
 -        crate::os::set_purge_enabled(reclaim_heap);
@@ -246,10 +258,10 @@ index 96889983f0a9cf04a4386e224b19d2d8e3fea980..6d793ee651b0b5d20099f6d2b8823c03
              eprintln!("reims-vgpu: Turnip A840 active, Android heap reclaim under memory pressure");
          }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-index caab381f7f80fd11476d9771b85cb6b9a99ed71c..f429531dc24b0cfcd40f17c45fc528776c6b11d0 100644
+index 2cc58f0..9b8a62a 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-@@ -874,7 +874,13 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+@@ -930,7 +930,13 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
      /// the make (rt's `Metrics::first_use_unfinished_waits`), failing as a draw rt refuses where
      /// that make fails too.
      fn finish(&self) -> Result<(), String> {
@@ -262,5 +274,5 @@ index caab381f7f80fd11476d9771b85cb6b9a99ed71c..f429531dc24b0cfcd40f17c45fc52877
 +        #[cfg(not(target_os = "android"))]
 +        finish()
      }
- }
 
+     /// Held beside rt's state, in the object every command buffer that set it keeps

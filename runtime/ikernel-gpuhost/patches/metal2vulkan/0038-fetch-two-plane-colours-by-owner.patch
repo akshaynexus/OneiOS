@@ -12,17 +12,17 @@ Use the owner already used by the push data and the plane store.
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index fe0971db6bcee0e77a3d190660eed6d08d5c1d09..fa1b85fe858362c6a6f83707cd8e07d0db06dd0b 100644
+index 3cd6c38..cee7c55 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -7871,7 +7871,9 @@ impl RenderCommandEncoder {
+@@ -9811,7 +9811,9 @@ impl RenderCommandEncoder {
                      }
                  }
              }
--            if texture.ensure_fetched_element()?.is_none() {
-+            // A two-plane target publishes the float backing in its second descriptor.
-+            // The backing itself has no texture index.
-+            if target.texture.ensure_fetched_element()?.is_none() {
+-            if texture.ensure_fetched_element_at(a)?.is_none() {
++            // A two-plane target publishes its float backing in the owner's second
++            // descriptor. Only the owner has a bindless texture index.
++            if target.texture.ensure_fetched_element_at(a)?.is_none() {
                  return fetched();
              }
              if !texture.looped() {

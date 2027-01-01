@@ -3,7 +3,7 @@
 //! `oneios-tool build ikernel gpu`: builds the pinned iDroid GPU stack from
 //! `IDROID_COMMIT`'s `gpu/sources.lock` and `gpu/patches` (docs/port-handoff/gpu-patches.md):
 //!
-//! - `sources`: clones/fetches `reims-vgpu`, `metal2vulkan`, `libadrenotools`, and `mesa` into sibling
+//! - `sources`: clones/fetches `reims-vgpu`, `metal2vulkan`, `libadrenotools`, `mesa` and `panvk` into sibling
 //!   working copies under `out/ikernel-cache/gpu/src` (override with `IDROID_GPU_SRC`), runs the mechanical
 //!   `reims-vgpu` Linux->Android rewrite in Rust (no Python glue), and applies each upstream manifest before OneiOS's numbered patches.
 //! - `lib`: cross-builds `libreims_vgpu.so` and `reims-vgpu-compile` for `aarch64-linux-android`.
@@ -36,12 +36,14 @@ const LINUX_CFG: &str = r#"target_os = "linux""#;
 const LINUX_AND_ANDROID_CFG: &str = r#"any(target_os = "linux", target_os = "android")"#;
 const REIMS_PREPARE_CRATES: [&str; 5] =
     ["reims-vgpu", "reims-vgpu-c", "reims-vgpu-graphics", "reims-vgpu-video", "reims-vgpu-vulkan"];
-const BUNDLE_CORE_CPP: [&str; 28] = [
+const BUNDLE_CORE_CPP: [&str; 32] = [
     "RgfxObjectModel",
     "RgfxCaps",
     "RgfxRingWriter",
     "RgfxSerializer",
     "RgfxEncoder",
+    "RgfxPassState",
+    "RgfxPieces",
     "RgfxWireLayout",
     "RgfxRegion",
     "RgfxReplyReader",
@@ -65,6 +67,8 @@ const BUNDLE_CORE_CPP: [&str; 28] = [
     "RgfxVideoH264",
     "RgfxVideoH265",
     "RgfxMpsCaller",
+    "RgfxGLCaller",
+    "RgfxAngleCaller",
 ];
 const ADRENOTOOLS_HOOKS: [&str; 4] = ["main_hook", "hook_impl", "file_redirect_hook", "gsl_alloc_hook"];
 const DEFAULT_PARTS: [GpuPart; 6] =
@@ -546,9 +550,7 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
         "--target",
         ANDROID_TARGET,
         "-p",
-        "reims-vgpu-c",
-        "-p",
-        "reims-vgpu-vulkan",
+        "reims-vgpu",
         "--no-default-features",
         "--locked",
         "--bin",
@@ -1163,6 +1165,17 @@ pub(crate) struct BundleUnit {
     pub kind: BundleUnitKind,
 }
 
+/// Match the Reims Makefile's OpenGL variant cache key on both Apple targets.
+fn gl_lowering_flag(src: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    for file in ["RgfxGLLowering.cpp", "RgfxGLLowering.hpp", "RgfxMetallibWriter.cpp", "RgfxMetallibWriter.hpp"] {
+        let path = src.join(file);
+        hash.update(fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?);
+    }
+    let digest = format!("{:x}", hash.finalize());
+    Ok(format!("-DRGFX_GL_LOWERING_DIGEST=\"{}\"", &digest[..32]))
+}
+
 /// Collect the compilation units for `reims-graphics.bundle` in deterministic order:
 /// Reims C++ core sources, Reims Objective-C++ sources, iDroid's SpringBoard Home Screen
 /// clock-icon ticking hook (`gpu/bundle/clock_icon_ticks.m`, iDroid #2808), and OneiOS's
@@ -1290,6 +1303,7 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     let progress = job::Progress::new("compile reims-graphics.bundle", "objects", units.len() as u64);
     let wire_inc = rvg.join("crates/reims-vgpu-graphics/include");
     let src_inc = bundle_src.join("src");
+    let gl_flag = gl_lowering_flag(&src_inc)?;
     let prefix_hdr = compat.join("RgfxIOSPrefix.h");
     let sdk_compat_hdr = src_inc.join("RgfxSdkCompat.h");
     let sdk_compat = sdk_compat_hdr.is_file().then_some(sdk_compat_hdr.as_path());
@@ -1306,6 +1320,9 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
         let (driver, args) =
             bundle_compile_spec(unit, &compat, &src_inc, &wire_inc, &prefix_hdr, sdk_compat, &sdk_flags, &obj);
         let mut cmd = ios_cmd(driver);
+        if stem == "RgfxGLLowering" {
+            cmd.arg(&gl_flag);
+        }
         cmd.args(&args);
         logged(&mut cmd, &log, &format!("{driver} ({stem})"), |_| {})?;
         progress.add(1);
@@ -1476,6 +1493,7 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
         .map_err(|e| format!("create macOS Reims resource envelope: {e:#}"))?;
     let units = mac_bundle_units(&bundle_src)?;
     let src_inc = bundle_src.join("src");
+    let gl_flag = gl_lowering_flag(&src_inc)?;
     let sdk_compat_hdr = src_inc.join("RgfxSdkCompat.h");
     let sdk_compat = sdk_compat_hdr.is_file().then_some(sdk_compat_hdr.as_path());
 
@@ -1532,6 +1550,9 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
                 if let Some(compat) = sdk_compat {
                     cmd.arg("-include").arg(compat);
                 }
+            }
+            if stem == "RgfxGLLowering" {
+                cmd.arg(&gl_flag);
             }
             cmd.arg("-c").arg(&unit.source).arg("-o").arg(&obj);
             logged(&mut cmd, &log, &format!("clang++ macOS {arch} ({stem})"), |_| {})?;
@@ -1664,6 +1685,11 @@ pub(crate) fn resolve_parts(requested: &[GpuPart]) -> (Vec<GpuPart>, Vec<&'stati
             sources.push("mesa");
         }
     }
+    // Explicit replay verifies both driver series. Building the Turnip package
+    // alone should not fetch a second Mesa checkout or change the chosen driver.
+    if parts.contains(&GpuPart::Sources) {
+        sources.push("panvk");
+    }
     (parts, sources)
 }
 
@@ -1675,7 +1701,9 @@ fn gpu_source_pins(idroid_src: &Path) -> Result<BTreeMap<String, (SourcePin, Vec
     for pin in parse_sources_lock(&lock_text)? {
         let dir = idroid_src.join("gpu/patches").join(&pin.name);
         let patches = upstream_series(&dir)?;
-        if patches.is_empty() && matches!(pin.name.as_str(), "reims-vgpu" | "metal2vulkan" | "mesa") {
+        if patches.is_empty()
+            && matches!(pin.name.as_str(), "reims-vgpu" | "metal2vulkan" | "mesa" | "libadrenotools" | "panvk")
+        {
             return Err(format!("{}: missing pinned GPU series", dir.display()));
         }
         plans.insert(pin.name.clone(), (pin, patches));
@@ -1964,10 +1992,11 @@ int main() {}
         let m2v = sorted_patch_files(&m2v_dir).unwrap();
         let expected = [
             ("0001-OneiOS-set-rasterization-order-blend-flag-on-dynamic.patch", "color_blend_flags"),
-            ("0002-OneiOS-add-RenderCommandEncoder-texture_barrier-rt-0.patch", "pub fn texture_barrier"),
             ("0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch", "clear_owed"),
-            ("0004-OneiOS-protect-active-pass-attachments-from-mid-pass.patch", "before_skipping"),
-            ("0005-OneiOS-allow-swizzled-unknown-usage-textures-and-1D-.patch", "view_type_check"),
+            (
+                "0005-allow-swizzled-texture-buffers-with-unknown-usage.patch",
+                "d.texture_type == TextureType::TextureBuffer",
+            ),
             (
                 "0006-keep-general-layout-until-a-feedback-read.patch",
                 "let looped = feedback && !in_place && color.looped()",
@@ -2000,11 +2029,10 @@ int main() {}
             rvg_names,
             [
                 "0001-OneiOS-map-nil-MTLStencilDescriptor-to-Always-instea.patch",
-                "0002-OneiOS-route-MTLBarrierScopeRenderTargets-to-RenderC.patch",
                 "0003-gate-submission-time-presents.patch",
             ]
         );
-        for (patch, marker) in rvg.iter().zip(["MTLCompareFunctionAlways", "texture_barrier", "submission_presents"]) {
+        for (patch, marker) in rvg.iter().zip(["MTLCompareFunctionAlways", "submission_presents"]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
             assert!(body.contains(marker), "{}: {marker}", patch.display());
@@ -2046,10 +2074,28 @@ int main() {}
         assert!(sources.contains(&"reims-vgpu"));
         assert!(sources.contains(&"metal2vulkan"));
         assert!(sources.contains(&"libadrenotools"));
+        assert!(!sources.contains(&"panvk"));
+
+        let (_, sources) = resolve_parts(&[GpuPart::Sources]);
+        assert_eq!(sources, ["reims-vgpu", "metal2vulkan", "libadrenotools", "mesa", "panvk"]);
+        assert!(!resolve_parts(&[GpuPart::Driver]).1.contains(&"panvk"));
 
         let (parts, sources) = resolve_parts(&[GpuPart::Bundle]);
         assert_eq!(parts, [GpuPart::Bundle]);
         assert_eq!(sources, ["reims-vgpu"]);
+    }
+
+    #[test]
+    fn bundle_gl_key_tracks_all_four_lowering_sources_in_makefile_order() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-gl-key-{}", std::process::id()));
+        let _cleanup = job::temp(root.clone());
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("RgfxGLLowering.cpp"), "a").unwrap();
+        fs::write(root.join("RgfxGLLowering.hpp"), "b").unwrap();
+        fs::write(root.join("RgfxMetallibWriter.cpp"), "c").unwrap();
+        assert!(gl_lowering_flag(&root).unwrap_err().contains("RgfxMetallibWriter.hpp"));
+        fs::write(root.join("RgfxMetallibWriter.hpp"), "d").unwrap();
+        assert_eq!(gl_lowering_flag(&root).unwrap(), "-DRGFX_GL_LOWERING_DIGEST=\"88d4266fd4e6338d13b845fcf289579d\"");
     }
 
     #[test]
@@ -2078,9 +2124,12 @@ int main() {}
 
         let units = bundle_units(&repo_root, &idroid_src, &bundle_src, &obj_dir).unwrap();
         assert_eq!(units.len(), BUNDLE_CORE_CPP.len() + 2 + 1 + 1);
-        let mps = bundle_src.join("src/RgfxMpsCaller.cpp");
-        assert!(units.iter().any(|u| u.source == mps));
-        assert!(mac_bundle_units(&bundle_src).unwrap().iter().any(|u| u.source == mps));
+        let mac_units = mac_bundle_units(&bundle_src).unwrap();
+        for stem in ["RgfxMpsCaller", "RgfxPassState", "RgfxPieces", "RgfxGLCaller", "RgfxAngleCaller"] {
+            let cpp = bundle_src.join(format!("src/{stem}.cpp"));
+            assert!(units.iter().any(|u| u.source == cpp));
+            assert!(mac_units.iter().any(|u| u.source == cpp));
+        }
         assert!(units[..BUNDLE_CORE_CPP.len()].iter().all(|u| u.kind == BundleUnitKind::Cpp));
 
         let clock_unit = units.iter().find(|u| u.source == clock_src).expect("clock_icon_ticks.m included");

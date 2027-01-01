@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 01 Jan 2027 11:52:51 +0300
+Subject: [PATCH] Test feedback reuse separately from ordered input attachments
+
+iDroid allows feedback and ordered render-pass inputs on the same
+device. Explicit render passes restore their image layouts. Run the
+dynamic reuse tests with the raster order extension hidden and check
+the actual default in a second fixture, including the rendered pixel.
+---
+ crates/metal2vulkan-runtime/src/tests/loops.rs | 33 +++++++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/loops.rs b/crates/metal2vulkan-runtime/src/tests/loops.rs
+index f642207..2c70c70 100644
+--- a/crates/metal2vulkan-runtime/src/tests/loops.rs
++++ b/crates/metal2vulkan-runtime/src/tests/loops.rs
+@@ -14,7 +14,7 @@
+ mod on_device {
+     use crate::loops::LOOPS;
+     use crate::tests::blit::on_device::settled;
+-    use crate::tests::command::on_device::{each_device, private_heap, ran};
++    use crate::tests::command::on_device::{each_device, each_device_with, private_heap, ran};
+     use crate::tests::draw::on_device::{
+         examples, floats, kernel_state, library, state, Buffers, BLUE, GREEN,
+     };
+@@ -136,10 +136,37 @@ mod on_device {
+         });
+     }
+
+-    /// The cases on each device.
++    /// Test the dynamic rendering path even on devices that prefer ordered
++    /// input attachments. A VkRenderPass always restores the attachment's
++    /// layout because its next use may have different pass compatibility.
+     fn each(body: impl Fn(&Kit<'_>)) {
+         let _recording = Recording::start();
+-        each_device(|name, _, device| body(&Kit::new(name, &device)));
++        each_device_with(
++            || crate::DeviceOptions {
++                without: crate::floor::RASTER_ORDER_EXTENSIONS,
++                ..crate::DeviceOptions::default()
++            },
++            |name, _, device| body(&Kit::new(name, &device)),
++        );
++    }
++
++    #[test]
++    fn default_passes_reuse_only_compatible_feedback_layouts() {
++        let _recording = Recording::start();
++        each_device(|name, _, device| {
++            let kit = Kit::new(name, &device);
++            let x = kit.target(8);
++            let counts = if device.core().use_inputs(1) {
++                [4, 0]
++            } else {
++                [2, 1]
++            };
++            case(&kit, "consecutive readers", counts, &[(&x, GREEN8)], |cb| {
++                halved(&kit, cb, &x, GREEN);
++                spread(&kit, cb, &x);
++                spread(&kit, cb, &x);
++            });
++        });
+     }
+
+     /// Passes that read their target find it where the last left it; one that draws into it and

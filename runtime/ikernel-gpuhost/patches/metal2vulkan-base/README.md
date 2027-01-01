@@ -1,11 +1,23 @@
 # Metal2Vulkan patch mapping
 
 The [native GPU builder](../../../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
-applies all 92 [iDroid 1a7bdada manifest entries](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/patches/metal2vulkan/series)
-to [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a),
+applies all 128 [iDroid 6f3c0a6f manifest entries](https://github.com/tiann/iDroid/blob/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127/gpu/patches/metal2vulkan/series)
+to [Metal2Vulkan 9d1c797c](https://github.com/steelbrain/metal2vulkan/commit/9d1c797cecca18753654ff53e7e088c65bd083f1),
 then the [runtime](../metal2vulkan/README.md) and [rendering](../../../../userland/metal/ikernel-patches/metal2vulkan/README.md)
 series in filename order, one commit per patch. This directory records replacements.
 See the [replay trees](../../../../docs/port-handoff/gpu-patches.md) for the exact set at each check.
+
+## iDroid 6f3c0a6f update (January 1)
+
+| Local patches | Resolution at this pin |
+| --- | --- |
+| Runtime 0000-1, 0000-2, 0029 | Retire duplicate policy. Upstream separates Qualcomm attachment reads, stale array bindings and compute visibility. Host imports on ARM proprietary and PanVK still require the coherence and mapping checks. Only capable ARM proprietary devices use unconditional subpass ordering. |
+| Runtime 0006, 0014 | `wait_or_loss` polls semaphore waits for loss every 100 ms. The [drawable load change](https://github.com/tiann/iDroid/commit/2a34b633) preserves `DontCare` and checks scanout coverage. Keep guest scratch clears. |
+| Runtime 0018–0021 | Upstream `ConstantDataAddress` covers large and typed constants across stages at 4 KiB. `SharedDraws` keeps uploads alive. The harness dropped the old labels. Keep the two-plane fixture in 0015 and table tests and loads in 0022–0024. |
+| Rendering 0002 and Reims userland 0002 | Both sides now carry scoped barriers through `memory_barrier_with_scope`. Remove the former private texture barrier entry point and caller together. |
+| Rendering 0004 | `Overs::before` and `Outside::DrawReads` track active images and overlapping spans. A stale buffer excludes stale image copies. Runtime 0039 retains coverage for disjoint reads. |
+| Rendering 0005 | Upstream handles ordinary swizzled images and 1D and multisample array views. Limit the replacement to swizzled texture buffers with unknown usage. |
+| Runtime 0043 | Exercise both the forced dynamic rendering path and the device's default choice. A device may expose both ordered input attachments and feedback layouts. Check pixels and barrier counts. |
 
 ## iDroid 1a7bdada update (December 26)
 

@@ -8,50 +8,64 @@ RGB8 code formats render to an RGBA16Float image until the plane store.
 Fetch that image in place or through the existing feedback-loop slot.
 Keep ordinary plane sampling and unsupported formats unchanged.
 
+---
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 39 ++++++++++++++-------
+ crates/metal2vulkan-runtime/src/tests/fetch.rs    | 42 +++++++++++++++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs        | 22 +++++++++---
+ crates/metal2vulkan/src/pipeline/link/graphics.rs |  9 +++--
+ 4 files changed, 93 insertions(+), 19 deletions(-)
+
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..174e63129912678c6197e2f4b31f8a85b4b5aad9 100644
+index 11dee8b..3cd6c38 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -7774,7 +7774,13 @@ impl RenderCommandEncoder {
-             // tile-image reads (`Core::tile_image_color_read`), a colour attachment the
-             // pass renders itself, not through a stand-in, of one plane, is read so through its
-             // tile image, which needs no usage and no layout of its image.
--            let held = target.texture.emulation();
-+            // RGB8 two-plane fetches read the live RGBA16Float backing before its store.
+@@ -9471,8 +9471,13 @@ impl RenderCommandEncoder {
+     /// layer, whatever slices of its texture the pass renders. Fixed for a pass, so the state set
+     /// in it takes no content for a read of an array (`RenderCompiled::layered_fetches`).
+     fn fetches_in_place(&self, draws: &Draws, color: u32, target: &Target) -> bool {
+-        let format = target.texture.descriptor().pixel_format;
+-        let held = target.texture.emulation();
++        let texture = target
++            .ycbcr
++            .as_ref()
++            .and_then(|y| y.floats.as_ref())
++            .unwrap_or(&target.texture);
++        let format = texture.descriptor().pixel_format;
++        let held = texture.emulation();
+         self.reads_in_place(target)
+             && (self.own_inputs() || draws.planes_fetched.binary_search(&color).is_err())
+             && draws.in_place_colors.binary_search(&color).is_ok()
+@@ -9734,9 +9739,14 @@ impl RenderCommandEncoder {
+                 }
+                 continue;
+             }
+-            let texture = &target.texture;
++            // RGB8 two-plane fetches read the live float backing before the plane store.
 +            let texture = target
 +                .ycbcr
 +                .as_ref()
 +                .and_then(|y| y.floats.as_ref())
 +                .unwrap_or(&target.texture);
-+            let held = texture.emulation();
-             let in_place_pass = (self.own_inputs() && crate::render_pass::own_input(target))
-                 || (self.core.tile_reads(self.pass.samples.as_raw())
-                     && target.stand_in.is_none()
-@@ -7801,9 +7807,8 @@ impl RenderCommandEncoder {
-                 }
-                 continue;
-             }
--            let texture = &target.texture;
              let a = &target.attachment;
 -            let bytes = texture.texel_bytes_in();
 +            let bytes = target.texture.texel_bytes_in();
              let planes = (self.pass.planes.iter())
                  .filter(|p| bytes.meet(&p.texture))
                  .count();
-@@ -7819,10 +7824,10 @@ impl RenderCommandEncoder {
-             };
+@@ -9757,10 +9767,10 @@ impl RenderCommandEncoder {
+                 whole || texture.looped() && draws.planes_fetched.binary_search(&color).is_err();
              let readable = shaped
                  && target.stand_in.is_none()
 -                && target.ycbcr.is_none()
 +                && (target.ycbcr.is_none() || target.texture.ycbcr_loop(texture))
                  && texture.attachment_reads()
-                 && texture.base() == [a.level, a.layer]
+                 && placed
 -                && texture.second_resource_id().index != 0
 +                && target.texture.second_resource_id().index != 0
                  && ((self.pass.targets())
                      .filter(|t| bytes.meet(&t.texture))
                      .count()
-@@ -9066,10 +9071,10 @@ impl RenderCommandEncoder {
+@@ -11435,10 +11445,10 @@ impl RenderCommandEncoder {
                      false => vk::AttachmentLoadOp::LOAD,
                  };
                  let moved = || (y.planes.iter()).filter(|a| a.home == shader);
@@ -64,7 +78,7 @@ index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..174e63129912678c6197e2f4b31f8a85
                      .map(|a| layout_barrier(a.image, crate::pass::range(a), attachment, shader))
                      .collect();
                  let planes = y.planes.each_ref().map(|a| {
-@@ -9079,10 +9084,15 @@ impl RenderCommandEncoder {
+@@ -11448,10 +11458,15 @@ impl RenderCommandEncoder {
                          .load_op(load)
                          .store_op(vk::AttachmentStoreOp::STORE)
                  });
@@ -85,20 +99,18 @@ index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..174e63129912678c6197e2f4b31f8a85
                      if !into.is_empty() {
                          device.cmd_pipeline_barrier2(
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index bc09833bcd8b13c4f11f5b09fabb88429c532feb..7b00ccf3b4776e58e0a11e9160b19b82fb835430 100644
+index 77aac9a..2df25d9 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -48,6 +48,50 @@ pub(crate) mod on_device {
+@@ -44,6 +44,48 @@ pub(crate) mod on_device {
      #[cfg(not(unix))]
      const HANDLES: [ExportHandle; 1] = [OPAQUE];
 
 +    #[test]
 +    fn fetch_two_plane_codes_reads_the_render_target() {
 +        for format in [PixelFormat::RGB84442P, PixelFormat::RGB84202P] {
-+            let Some(d) = fetching("fragment_fetch", "fetch_ordered", format) else {
-+                return;
-+            };
-+            each_device("fetch_two_plane_codes", |name, _, device| {
++            let d = fetching("fragment_fetch", "fetch_ordered", format);
++            each_device(|name, _, device| {
 +                if !device.core().translator.profile().second_planes() {
 +                    return;
 +                }
@@ -136,14 +148,14 @@ index bc09833bcd8b13c4f11f5b09fabb88429c532feb..7b00ccf3b4776e58e0a11e9160b19b82
 +        }
 +    }
 +
-     /// `colored_vertex` with `fragment` of the owned fixture `engine/<fixture>.ll`, into one
-     /// colour attachment of `format`; `None` where `llvm-as` is missing.
-     fn fetching(
+     /// `colored_vertex` with `fragment` of the owned fixture `engine/<fixture>.ll`, into one colour
+     /// attachment of `format`.
+     fn fetching(fixture: &str, fragment: &str, format: PixelFormat) -> RenderPipelineDescriptor {
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index ef37b0dd4cc52d34a0a9661ccc9526fd24f4efd0..4bc4d98d5adcbcc5ae5f425f1718d420b8a84431 100644
+index 529bd97..4833602 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -8975,9 +8975,8 @@ impl Texture {
+@@ -10489,9 +10489,8 @@ impl Texture {
      /// the first pass that renders the texture and kept for its life: an `RGBA16Float` texture of
      /// the runtime's of the texture's size, its 16-bit floats the pass's values as Metal's tile
      /// holds them (`metal::format::FormatEmulation::YCbCrRendered`), whose sampled view becomes
@@ -155,28 +167,27 @@ index ef37b0dd4cc52d34a0a9661ccc9526fd24f4efd0..4bc4d98d5adcbcc5ae5f425f1718d420
      ///
      /// Err: [`Gap::YCbCrPlanes`] of [`YCbCrPlanesGap::RenderTarget`] for a texture without one
      /// ([`ycbcr_target`](Self::ycbcr_target) answers `None`), and where the image has no sampled
-@@ -9009,11 +9008,14 @@ impl Texture {
-         let view = (image.sampled).ok_or_else(gap)?;
-         let core = &self.inner.core;
-         if let Some(at) = self.inner.index {
--            // SAFETY: set 1 holds every index's second element; the view is of the image the
--            // texture keeps until its index is vacated with its second element (its drop), at
--            // home whenever work reads it there; the element is written where the texture still
--            // owns the index.
--            unsafe { (core.arrays).place_shadow(&core.device, at, (view, image.home)) };
-+            let layout = if self.ycbcr_loop(&texture) {
-+                vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
-+            } else {
-+                image.home
-+            };
-+            // SAFETY: the texture retains the view until it vacates the second element.
-+            // Fetch and store both read the backing in this layout.
-+            unsafe { (core.arrays).place_shadow(&core.device, at, (view, layout)) };
-         }
-         core.counters.rise(Gauge::YCbCrFloatImages);
-         core.counters
-@@ -9022,6 +9024,14 @@ impl Texture {
-         Ok(texture)
+@@ -10520,11 +10519,16 @@ impl Texture {
+             let view = (image.sampled).ok_or_else(gap)?;
+             let core = &self.inner.core;
+             if let Some(at) = self.inner.index {
++                let layout = if self.ycbcr_loop(&texture) {
++                    vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
++                } else {
++                    image.home
++                };
+                 // SAFETY: set 1 holds every index's second element; the view is of the image the
+                 // texture keeps until its index is vacated with its second element (its drop), at
+-                // home whenever work reads it there; the element is written where the texture still
++                // this layout whenever work reads it there; the element is written where the texture still
+                 // owns the index.
+-                unsafe { (core.arrays).place_shadow(&core.device, at, (view, image.home)) };
++                unsafe { (core.arrays).place_shadow(&core.device, at, (view, layout)) };
+             }
+             core.counters.rise(Gauge::YCbCrFloatImages);
+             core.counters
+@@ -10653,6 +10657,14 @@ impl Texture {
+         self.inner.imaged().bytes
      }
 
 +    /// The two code formats can fetch the backing through the feedback loop.
@@ -191,31 +202,29 @@ index ef37b0dd4cc52d34a0a9661ccc9526fd24f4efd0..4bc4d98d5adcbcc5ae5f425f1718d420
      /// own, not those of a texture made at the index later.
      pub(crate) fn owns_index(&self) -> bool {
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 067e977877a012c1edfc4d46d12588b0d56f7d7f..5476dfd46aa0839ff86d5f4b410188450fac799b 100644
+index 6ce5fde..d1bfc4d 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -217,8 +217,9 @@ fn output_format(pf: metal::PixelFormat) -> metal::PixelFormat {
- /// identity domains' form), each such attachment
+@@ -217,7 +217,8 @@ fn output_format(pf: metal::PixelFormat) -> metal::PixelFormat {
  /// checked as an input attachment of it is: the pipeline has it, its view holds Metal's channels
- /// or the UNORM codes of a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment's bits, which
--/// the stage decodes. A rotated format, a two-plane YCbCr format, a packed 10-bit code stream
--/// or an extended-range format held raw has no such view. Check too that its format's
-+/// the stage decodes (`lower::fragment::color`). The two RGB8 code formats read the live
-+/// RGBA16Float target before its store. Other two-plane, rotated and raw extended-range
-+/// formats have no matching view. The format's
+ /// or the codes the stage decodes: the UNORM codes of a `BGR10_XR`, `BGRA10_XR` or
+ /// `RGB10A8_2P_XR10` attachment's bits, or a padded 10-bit format's raw words. A rotated format, a
+-/// two-plane YCbCr format, a packed 10-bit code stream or another extended-range format held raw has
++/// two-plane YCbCr format other than the two RGB8 formats rendered through RGBA16Float,
++/// a packed 10-bit code stream or another extended-range format held raw has
+ /// no such view. Check too that its format's
  /// numeric class is the one the stage reads, else Metal's pipeline error.
  fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result<bool, Error> {
-     let mut any = false;
-@@ -241,7 +242,11 @@ fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result
-             return Err(refused.at_attachment(Attachment::Color(color)).into());
+@@ -243,7 +244,11 @@ fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result
          }
-         if metal::format::rotated_channels(pf)
--            || metal::format::ycbcr_renders(pf)
-+            || (metal::format::ycbcr_renders(pf)
-+                && !matches!(
-+                    pf,
-+                    metal::PixelFormat::RGB84442P | metal::PixelFormat::RGB84202P
-+                ))
+         let cause = if metal::format::rotated_channels(pf) {
+             Some(FormatCause::RotatedRead)
+-        } else if metal::format::ycbcr_renders(pf)
++        } else if (metal::format::ycbcr_renders(pf)
++            && !matches!(
++                pf,
++                metal::PixelFormat::RGB84442P | metal::PixelFormat::RGB84202P
++            ))
              || metal::format::ycbcr_pass_refused(pf)
              || metal::format::packed_codes(pf)
          {

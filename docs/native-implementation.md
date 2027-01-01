@@ -10,11 +10,11 @@ and bridge protocol. Hosted XNU remains an independent engine. Retiring it requi
 device evidence for hardware coverage and safe return to One UI.
 
 The [original Rust baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [active iDroid pin](https://github.com/tiann/iDroid/tree/1a7bdada05131e92e64c99215f5cbeb6381c6528).
+predates the [active iDroid pin](https://github.com/tiann/iDroid/tree/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127).
 The [builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs),
 `external/ikernel-oneios` gitlink, C++ reference, guest components and
-[GPU inputs](port-handoff/gpu-patches.md) use `1a7bdada`. See the
-[compatibility audit](port-handoff/idroid-1a7bdada.md) for ports and differences,
+[GPU inputs](port-handoff/gpu-patches.md) use `6f3c0a6f`. See the
+[port tracker](../idroid_todo.md) and [December 26 audit](port-handoff/idroid-1a7bdada.md) for coverage,
 including earlier [syscall](port-handoff/idroid-ab9709aa.md) and
 [bridge updates](port-handoff/idroid-225b97ce.md). The [December 16 comparison](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1)
 records an intermediate source revision. Normal builds can fetch the

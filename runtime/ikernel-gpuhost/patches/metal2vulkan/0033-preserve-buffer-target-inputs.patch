@@ -5,13 +5,17 @@ Subject: [PATCH] Runtime: preserve input attachments for sampled 2D targets
  over buffers
 
 
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 47 +++++++++++++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 1 deletion(-)
+
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 4bc4d98d5adcbcc5ae5f425f1718d420b8a84431..74126b1324c804f0e32a05d675b7d40a57774505 100644
+index 4833602..69b0233 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3160,7 +3160,23 @@ impl Device {
+@@ -4133,7 +4133,23 @@ impl Device {
                      }
-                     Unplaced::Copy | Unplaced::Refuse => {
+                     Unplaced::Copy | Unplaced::Plane | Unplaced::Refuse => {
                          let (ground, rows) = (Ground::of(core, buffer), (*offset, *bytes_per_row));
 -                        let checked = check_over(core, &d, &shape, &mut plan, &ground, rows)?;
 +                        let mut checked = check_over(core, &d, &shape, &mut plan, &ground, rows)?;
@@ -34,8 +38,8 @@ index 4bc4d98d5adcbcc5ae5f425f1718d420b8a84431..74126b1324c804f0e32a05d675b7d40a
                          if let (Err(cause), Unplaced::Refuse) = (checked, unplaced) {
                              return Err(Error::Refused(Refusal::TextureNotInPlace { cause }));
                          }
-@@ -13508,3 +13524,32 @@ mod explicit_in_block_tests {
-         ));
+@@ -16144,3 +16160,32 @@ mod explicit_in_block_tests {
+         assert!(in_reach(&layout, required, Some(verified_span.min(taller_rest))));
      }
  }
 +

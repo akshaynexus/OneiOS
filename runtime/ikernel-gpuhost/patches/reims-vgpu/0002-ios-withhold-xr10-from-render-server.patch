@@ -20,23 +20,15 @@ Switch to a backboardd-only denylist so backboardd stays off two-plane XR10 targ
 poster extensions, and other apps can use the host's supported XR10 formats.
 tests/protocol_members.txt lists the member as implemented.
 ---
- guest/bundle/src/RgfxMetalDevice.mm     | 16 ++++++++++++++++
+ guest/bundle/src/RgfxMetalDevice.mm     | 15 +++++++++++++++
  guest/bundle/tests/protocol_members.txt |  2 +-
- 2 files changed, 17 insertions(+), 1 deletion(-)
+ 2 files changed, 16 insertions(+), 1 deletion(-)
 
 diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
-index dbd520b..272c586 100644
+index 1eb1b99..6c11244 100644
 --- a/guest/bundle/src/RgfxMetalDevice.mm
 +++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -31,6 +31,7 @@
- #include <mach/mach_vm.h>
- #include <memory>
- #include <mutex>
-+#include <stdlib.h>
- #include <time.h>
- #include <vector>
- 
-@@ -2240,6 +2241,21 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2116,6 +2116,21 @@ RGFX_ANSWERS(NSUInteger, maxVertexAmplificationCount,
  	return _caps.valid() && _caps.supportsPrimitiveType(static_cast<uint32_t>(primitiveType));
  }
  
@@ -59,13 +51,13 @@ index dbd520b..272c586 100644
  // The IOGPU base answers each `supports*` query of MTLDeviceSPI from the IOGPU device info, which
  // the kext gives all zero, so it answered NO to every one where the M3 Max, the AMD 5300M and the
 diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
-index 26015f6..2d7370a 100644
+index 5e8ca63..e6e8c9d 100644
 --- a/guest/bundle/tests/protocol_members.txt
 +++ b/guest/bundle/tests/protocol_members.txt
-@@ -851,7 +851,7 @@ supportsExplicitVisibilityGroups base %base-spi
+@@ -845,7 +845,7 @@ supportsExplicitVisibilityGroups base %base-spi
  supportsExtendedIndirectRenderCommand base %base-spi
  supportsExtendedSamplerLODBiasRange base %base-spi
- supportsExtendedVertexFormats gap %spi-unverified
+ supportsExtendedVertexFormats base %spi-unverified
 -supportsExtendedXR10Formats base %base-spi
 +supportsExtendedXR10Formats implemented
  supportsExtendedYUVFormats base %base-spi

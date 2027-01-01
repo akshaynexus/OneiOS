@@ -36,13 +36,13 @@ Other Reims sessions use `listening`. These checks have host coverage. Verify
 
 ### Reims and guest connections
 
-The following guest operations use a separate link. OneiOS leaves [Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a)'s
+The following guest operations use a separate link. OneiOS leaves [Reims 54088c08](https://github.com/steelbrain/reims-vgpu/commit/54088c083375e137b27a1cc341d1333e0948c391)'s
 optional `scanout_written` dirty callback unset.
 
 - Validate type, size and context of **all** lifecycle records before posting a batch.
   `RGFX_CMD_BUFFER_CREATE` takes 48 bytes. Zero means standalone. Rejection blocks the
   next synchronous pipeline creation while the guest flushes. The [wire test](tests/wire.rs)
-  compares sizes against the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/3b899cbdf39314775630789ea9969b660c89e82a/guest/kext/src/RgfxSubmitGate.hpp).
+  compares sizes against the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/54088c083375e137b27a1cc341d1333e0948c391/guest/kext/src/RgfxSubmitGate.hpp).
 - On guest exit the [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)
   wakes completion and shared-event waits. Watcher or epoll registration failure restores
   peer checks every 200 ms or at the earlier guest deadline. Finish pending device

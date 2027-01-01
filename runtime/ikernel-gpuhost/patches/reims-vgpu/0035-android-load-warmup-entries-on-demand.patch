@@ -5,11 +5,17 @@ Subject: [PATCH] Android: load and replay warmup entries in priority order
 
 Parse the bounded hot list before touching entry files, then validate and replay one key at a time. A lower-priority read can no longer deny already ready work to an earlier key; stop reading once the shared deadline expires or admission stops.
 
+---
+ crates/reims-vgpu/src/graphics.rs            | 154 ++++++++++++++--------
+ crates/reims-vgpu/src/graphics/precompile.rs | 189 ++++++++++++++++-----------
+ crates/reims-vgpu/src/graphics/tests.rs      |  91 +++++++++----
+ 3 files changed, 276 insertions(+), 158 deletions(-)
+
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 356917c0227563d67a8536df01b297c3b0123f19..f34d98875a8617093a03700835cbf6034a943faa 100644
+index 893000d..4672530 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -284,34 +284,68 @@ fn finish_replayed_pipeline(
+@@ -299,34 +299,68 @@ fn finish_replayed_pipeline(
  }
 
  struct ReplayAttempt {
@@ -95,7 +101,7 @@ index 356917c0227563d67a8536df01b297c3b0123f19..f34d98875a8617093a03700835cbf603
  }
 
  /// Wait for guest graphics work to drain, remaining cancellable while it does.
-@@ -6446,39 +6480,44 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6803,39 +6837,44 @@ impl<P: ApiPlatform> GraphicsControl<P> {
      /// Replays only the request's ordered journal keys, once, until its monotonic deadline.
      fn precompile(weak: &Weak<Self>, warmup: precompile::Warmup) {
          const BATCH: usize = 32;
@@ -157,8 +163,8 @@ index 356917c0227563d67a8536df01b297c3b0123f19..f34d98875a8617093a03700835cbf603
 -                    .expect("admitted precompile device");
                  let mut driver_overrun_ns = 0;
                  let mut expired_before_admit = false;
-                 let outcome = entry::run(|_| {
-@@ -6504,21 +6543,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 let outcome = entry::run(|| {
+@@ -6861,21 +6900,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  let outcome = match outcome {
                      Some(outcome) => outcome,
                      None => {
@@ -186,7 +192,7 @@ index 356917c0227563d67a8536df01b297c3b0123f19..f34d98875a8617093a03700835cbf603
                      }
                      Ok(Replayed::Made) => {
                          made += 1;
-@@ -6537,18 +6572,18 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6894,18 +6929,18 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                          "deferred_driver"
                      }
                  };
@@ -207,7 +213,7 @@ index 356917c0227563d67a8536df01b297c3b0123f19..f34d98875a8617093a03700835cbf603
          if overrun_ns > 0 {
              eprintln!(
                  "reims-vgpu: precompile request {}: in-flight work overran deadline by {overrun_ns} ns",
-@@ -6558,9 +6593,6 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6915,9 +6950,6 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          if let Some(me) = weak.upgrade() {
              me.precompile_let_go();
          }
@@ -217,7 +223,7 @@ index 356917c0227563d67a8536df01b297c3b0123f19..f34d98875a8617093a03700835cbf603
          precompile::request_progress(
              &warmup.id,
              if partial { "partial" } else { "done" },
-@@ -6569,14 +6601,22 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6926,14 +6958,22 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              skipped,
          );
          let reported = outcomes.len();
@@ -248,7 +254,7 @@ index 356917c0227563d67a8536df01b297c3b0123f19..f34d98875a8617093a03700835cbf603
          let result = if partial {
              "partial"
 diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
-index 0c93db507ed170df72e30354185c405690fe5864..006fe4c538143fa70fe233ae9fc8f6a234725ab8 100644
+index 0c93db5..006fe4c 100644
 --- a/crates/reims-vgpu/src/graphics/precompile.rs
 +++ b/crates/reims-vgpu/src/graphics/precompile.rs
 @@ -85,14 +85,19 @@ pub(crate) struct Entry {
@@ -507,10 +513,10 @@ index 0c93db507ed170df72e30354185c405690fe5864..006fe4c538143fa70fe233ae9fc8f6a2
          let _ = fs::remove_dir_all(dir);
      }
 diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
-index 6d0bdb9156bc9f2c220b3fde8922246d3623c194..8ac52d6b791dfb1698a9f1815c581d9c174900f9 100644
+index 9d1b876..15e80d5 100644
 --- a/crates/reims-vgpu/src/graphics/tests.rs
 +++ b/crates/reims-vgpu/src/graphics/tests.rs
-@@ -66,75 +66,80 @@ fn precompile_wait_continues_when_the_pool_becomes_idle_before_deadline() {
+@@ -69,75 +69,80 @@ fn precompile_wait_continues_when_the_pool_becomes_idle_before_deadline() {
 
  #[test]
  fn a_late_final_driver_call_is_partial_and_reports_overrun() {
@@ -614,7 +620,7 @@ index 6d0bdb9156bc9f2c220b3fde8922246d3623c194..8ac52d6b791dfb1698a9f1815c581d9c
                      continue_pass: true,
                      driver_overrun_ns: 0,
                  }
-@@ -144,9 +149,43 @@ fn a_late_library_driver_call_does_not_start_its_pipeline() {
+@@ -147,9 +152,43 @@ fn a_late_library_driver_call_does_not_start_its_pipeline() {
      assert!(library_started);
      assert!(!pipeline_started);
      assert!(!next_entry_started);

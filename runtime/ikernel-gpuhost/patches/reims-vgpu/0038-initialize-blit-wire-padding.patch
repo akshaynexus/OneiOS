@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 01 Jan 2027 11:44:28 +0300
+Subject: [PATCH] iOS: explicitly zero reserved fields in typed blit records
+
+The new typed records specify zero padding. Set it at both call sites
+to satisfy Clang's designated initializer checks under -Werror.
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 6e581a7..080cab0 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -7638,7 +7638,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+ 	_enc->put(RGFX_OP_BLIT_FILL_BUFFER,
+ 	          RgfxBlitOpFillBuffer{.buffer_obj_id = rgfxWrites(_enc, buffer),
+ 	                               .range_location = range.location, .range_length = range.length,
+-	                               .value = value});
++	                               .value = value, .reserved_19 = {}});
+ }
+ - (void)updateFence:(id<MTLFence>)fence
+ {
+@@ -7700,7 +7700,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+ {
+ 	_enc->put(RGFX_OP_BLIT_SYNCHRONIZE_RESOURCE,
+ 	          RgfxBlitOpSynchronizeResource{.resource_obj_id = rgfxWrites(_enc, resource),
+-	                                        .resource_kind = rgfxResourceKind(resource)});
++	                                        .resource_kind = rgfxResourceKind(resource), .reserved_0c = 0});
+ }
+ - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+ {

@@ -10,11 +10,16 @@ the same memory. Admit one cold large shader build per device. Keep the
 cache-hit path open and acquire the cache only within each driver call.
 Use the existing storage floor and kernel weight bound for the decision.
 
+---
+ crates/metal2vulkan-runtime/src/device.rs |   7 ++
+ crates/metal2vulkan-runtime/src/render.rs | 174 ++++++++++++++++++++++++++----
+ 2 files changed, 161 insertions(+), 20 deletions(-)
+
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 7c4c0b5071ccc98017953dea09b9a016d298c8fb..815ece8e7d0fa7ca52432ef545a5f3ac2df8dd38 100644
+index ed837f6..342726b 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -254,6 +254,7 @@ type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
+@@ -278,6 +278,7 @@ type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
  pub(crate) struct Core {
      pub(crate) instance: Instance,
      pub(crate) physical: vk::PhysicalDevice,
@@ -22,7 +27,7 @@ index 7c4c0b5071ccc98017953dea09b9a016d298c8fb..815ece8e7d0fa7ca52432ef545a5f3ac
      pub(crate) device: ash::Device,
      /// The family of the device's queue, which ownership transfers name as the device's own.
      pub(crate) family: u32,
-@@ -804,6 +805,9 @@ const HALTED_LATE: u8 = 3;
+@@ -570,6 +571,9 @@ const HALTED_LATE: u8 = 3;
  #[non_exhaustive]
  #[derive(Clone, Default)]
  pub struct DeviceOptions {
@@ -32,7 +37,7 @@ index 7c4c0b5071ccc98017953dea09b9a016d298c8fb..815ece8e7d0fa7ca52432ef545a5f3ac
      /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
      /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
      /// mapping of its own.
-@@ -1526,6 +1530,9 @@ impl Device {
+@@ -1243,6 +1247,9 @@ impl Device {
          let core = Arc::new(Core {
              instance,
              physical: raw,
@@ -43,53 +48,39 @@ index 7c4c0b5071ccc98017953dea09b9a016d298c8fb..815ece8e7d0fa7ca52432ef545a5f3ac
              family,
              extensions,
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 05688ee853e915c9b3efc06e26782336d79f237d..25610e32752243d89f8251eb7e888c6a6d5a2965 100644
+index 3b0731c..ae11cf6 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -123,18 +123,18 @@ use crate::ring::CHUNK;
- use crate::sampler::constexpr_notes;
- use crate::times::host_time;
- use ash::vk;
-+use metal2vulkan::Budget;
- use metal2vulkan::cache::{Hash256, VariantKey};
- use metal2vulkan::device::EnabledCaps;
- use metal2vulkan::metal::{
-     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
- };
- use metal2vulkan::pipeline::{
--    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, LinkedFunctions,
-+    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState, LinkedFunctions,
-     MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline,
--    RenderPipelineDescriptor, RenderStageInputs, RuntimeFact, SamplerRef, SlotClass, SlotInterface,
-+    RenderPipelineDescriptor, RenderPipelineKeys, RenderStageInputs, RuntimeFact, SamplerRef, SlotClass, SlotInterface,
-     SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
- };
--use metal2vulkan::Budget;
- use std::ffi::CString;
- use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
- use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-@@ -781,6 +781,7 @@ pub(crate) struct RenderCompiled {
+@@ -987,6 +987,7 @@ pub(crate) struct RenderCompiled {
      /// The translator's notes of where the pipeline's answers may differ from Metal's, and its
      /// functions' constexpr samplers' (`constexpr_notes`).
      notes: Vec<PrecisionNote>,
 +    large_compile: bool,
-     /// The translator's content digest of the pipeline (`RenderPipeline::content_digest`).
-     digest: Hash256,
-     /// Metal's `allocatedSize` of the content: the bytes of its stages' translated SPIR-V,
-@@ -3379,6 +3380,7 @@ impl RenderCompiled {
-                 || content.class == PrimitiveTopologyClass::Point,
-             interpolates_at_sample: pipeline.graphics.interpolates_at_sample,
+     /// The translator's content digest of the pipeline (`RenderPipeline::content_digest`), once a
+     /// caller has asked for it ([`RenderPipelineState::content_digest`]); a mesh state's from its
+     /// making, as the state keeps no descriptor to translate again.
+@@ -3970,6 +3971,7 @@ impl RenderCompiled {
+             shows_vertex_order: pipeline.graphics.reads_flat_input
+                 || pipeline.graphics.reads_barycentric_coord,
              reads_position_depth: content.reads_position_depth,
 +            large_compile: large_compile(&notes, heaviest),
              notes,
-             digest: pipeline.content_digest(),
-             allocated_size: (pipeline.stages.iter())
-@@ -4292,25 +4294,33 @@ impl RenderCompiled {
-         if kept {
-             eprintln!("metal2vulkan: pipeline: {}", described());
-         }
+             digest: match mesh {
+                 Some(_) => pipeline.content_digest().into(),
+@@ -4301,6 +4303,7 @@ impl RenderCompiled {
+             usual: self.usual,
+             shows_vertex_order: self.shows_vertex_order,
+             reads_position_depth: self.reads_position_depth,
++            large_compile: self.large_compile,
+             notes: self.notes.clone(),
+             digest: OnceLock::new(),
+             allocated_size: self.allocated_size,
+@@ -5276,26 +5279,30 @@ impl RenderCompiled {
+             .render_compile
+             .as_ref()
+             .map(|lock| lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
 -        let made = if subset.is_empty() {
--            made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
+-            made_through_cache(core, &self.origin, key, CREATE, |cache, feedback| {
 -                let info = info.push_next(feedback);
 -                // SAFETY: the modules, the layout and the cache are the device's; each module
 -                // holds its constants fixed; the formats are the attachments' the translator maps
@@ -100,21 +91,19 @@ index 05688ee853e915c9b3efc06e26782336d79f237d..25610e32752243d89f8251eb7e888c6a
 -        } else {
 -            let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
 -            let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
--            created_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
+-            let of = (&self.origin, PipelinePart::Library);
+-            created_through_cache(core, of, key, CREATE, |cache, feedback| {
 -                let info = info.push_next(feedback);
 -                // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
--                // libraries (`Core::pipeline_libraries`), whose subset this is.
+-                // libraries (`floor::Capabilities::pipeline_libraries`), whose subset this is.
 -                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
 -            })
 -        };
-+        let gate = core
-+            .large_render_compile
-+            .as_ref()
-+            .filter(|_| self.large_compile);
++        let gate = core.large_render_compile.as_ref().filter(|_| self.large_compile);
 +        let made = compile_render(gate, |flags| {
 +            let info = info.flags(info.flags | flags);
 +            if subset.is_empty() {
-+                made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
++                made_through_cache(core, &self.origin, key, CREATE, |cache, feedback| {
 +                    let info = info.push_next(feedback);
 +                    // SAFETY: the modules, the layout and the cache are the device's; each module
 +                    // holds its constants fixed; the formats are the attachments' the translator maps
@@ -124,12 +113,12 @@ index 05688ee853e915c9b3efc06e26782336d79f237d..25610e32752243d89f8251eb7e888c6a
 +                })
 +            } else {
 +                let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
-+                let info =
-+                    (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
-+                created_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
++                let info = (info.flags(info.flags | vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
++                let of = (&self.origin, PipelinePart::Library);
++                created_through_cache(core, of, key, CREATE, |cache, feedback| {
 +                    let info = info.push_next(feedback);
 +                    // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
-+                    // libraries (`Core::pipeline_libraries`), whose subset this is.
++                    // libraries (`floor::Capabilities::pipeline_libraries`), whose subset this is.
 +                    unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
 +                })
 +            }
@@ -137,8 +126,8 @@ index 05688ee853e915c9b3efc06e26782336d79f237d..25610e32752243d89f8251eb7e888c6a
          if made.is_err() {
              eprintln!("metal2vulkan: pipeline not made: {}", described());
          }
-@@ -4318,6 +4328,133 @@ impl RenderCompiled {
-     }
+@@ -5308,6 +5315,133 @@ pub(crate) fn spirv_dump_dir() -> Option<std::ffi::OsString> {
+     std::env::var_os("M2V_DUMP_SPIRV")
  }
 
 +// Beyond the normal private-storage floor or the inlined kernel weight bound,

@@ -6,11 +6,15 @@ Subject: [PATCH] Verify one in-place exchange of BGRA10_XR channels
 Upstream dropped InPlaceSwizzle::SwapRb. Keep the OneiOS regression
 on the remaining single exchange in color_texel.
 
+---
+ crates/metal2vulkan/src/tests/engine_fragment.rs | 48 ++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
 diff --git a/crates/metal2vulkan/src/tests/engine_fragment.rs b/crates/metal2vulkan/src/tests/engine_fragment.rs
-index bf0ac49f8643c42966b0499f7aef83661a812c6e..85412e2c4d0b12fb6509a1ddd3846612cbb3ae1b 100644
+index c253dd3..32d5d0c 100644
 --- a/crates/metal2vulkan/src/tests/engine_fragment.rs
 +++ b/crates/metal2vulkan/src/tests/engine_fragment.rs
-@@ -613,6 +613,56 @@ fn xr_srgb_blend_and_color_input_share_the_fetch_plan() {
+@@ -727,6 +727,54 @@ fn xr_srgb_blend_and_color_input_share_the_fetch_plan() {
      }
  }
 
@@ -18,9 +22,7 @@ index bf0ac49f8643c42966b0499f7aef83661a812c6e..85412e2c4d0b12fb6509a1ddd3846612
 +#[test]
 +fn an_in_place_xr_colour_exchanges_red_and_blue_once() {
 +    use crate::metal::BlendFactor;
-+    let Some(bc) = fixture("exf_fetch_blend") else {
-+        return;
-+    };
++    let bc = engine_fixture("exf_fetch_blend");
 +    // `OpVectorShuffle` (79) of four components 2, 1, 0, 3: red and blue exchanged.
 +    let exchanges = |words: &[u32]| {
 +        let mut at = 5;

@@ -12,56 +12,68 @@ threads and the background shader compile pool:
   and poster / background queues (0x4f49_0002 / 0x4f49_0003) to
   Background. Keep the guest's command-buffer count plus host room for
   split buffers in each case.
-- Allow QueueRate::poster() to pace at min_out = 1 part ahead so
+- Allow a poster QueueRate to pace at min_out = 1 part ahead so
   multi-encoder wallpaper walks yield between parts once > 8 ms ahead.
 - Set <= 15-byte Android PR_SET_NAME comms (rgfx-ctrl, rgfx-vbl,
   rgfx-ring0, rgfx-q-ui, rgfx-lane-ui, rgfx-q-bg, rgfx-lane-bg,
   rgfx-q-app, rgfx-lane-app) and CFS nice values after the upstream
   thread-start hook. Keep Reims's Rust names and compile-pool policy.
 
+---
+ crates/reims-vgpu-graphics/src/device.rs           | 20 +++++------
+ crates/reims-vgpu-graphics/src/threads.rs          | 33 ++++++++++++++++++
+ .../reims-vgpu-vulkan/src/core/platform/device.rs  |  8 +++++
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 26 +++++++++++++--
+ crates/reims-vgpu/src/graphics/decode/lane.rs      | 35 ++++++++++++++++---
+ crates/reims-vgpu/src/graphics/decode/mod.rs       | 22 +++++++-----
+ crates/reims-vgpu/src/graphics/decode/split.rs     | 39 ++++++++++++++++++++--
+ .../src/graphics/decode/surface_cache.rs           |  2 +-
+ crates/reims-vgpu/src/graphics/sink.rs             |  4 ++-
+ 9 files changed, 160 insertions(+), 29 deletions(-)
+
 diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
-index ac355c32deb682ce43aa7d166e144cd7f83869bd..94053608c9cae4a64db9f3193213a4c5dae9ec85 100644
+index 1513aeb..3b79d46 100644
 --- a/crates/reims-vgpu-graphics/src/device.rs
 +++ b/crates/reims-vgpu-graphics/src/device.rs
-@@ -2784,6 +2784,8 @@ impl Device {
-             .name("reims-vgpu.graphics-control".to_owned())
-             .spawn(move || {
-                 crate::threads::started();
-+                #[cfg(target_os = "android")]
-+                crate::threads::android_name_thread(c"rgfx-ctrl", -8);
-                 control.control_thread();
-             })
-             .ok()?;
-@@ -2795,6 +2797,8 @@ impl Device {
+@@ -3068,6 +3068,8 @@ impl Device {
+         }
+         let control = Arc::clone(&shared);
+         crate::threads::spawn("reims-vgpu.graphics-control", move || {
++            #[cfg(target_os = "android")]
++            crate::threads::android_name_thread(c"rgfx-ctrl", -8);
+             control.control_thread();
+         })
+         .ok()?;
+@@ -3078,6 +3080,8 @@ impl Device {
+                 _ => format!("reims-vgpu.graphics-refresh-{display}"),
              };
-             let started = std::thread::Builder::new().name(name).spawn(move || {
-                 crate::threads::started();
+             let started = crate::threads::spawn(name, move || {
 +                #[cfg(target_os = "android")]
 +                crate::threads::android_name_thread(c"rgfx-vbl", -8);
                  refresh.refresh_thread(display);
              });
              if started.is_err() {
-@@ -4327,6 +4331,8 @@ impl Shared {
-                 .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
-                 .spawn(move || {
-                     crate::threads::started();
+@@ -4726,6 +4730,8 @@ impl Shared {
+             let started = crate::threads::spawn(
+                 format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id),
+                 move || {
 +                    #[cfg(target_os = "android")]
 +                    crate::threads::android_queue_thread(service.create.priority, false);
                      me.queue_served(&service, &me.queue_poster(&service));
-                 });
-             if started.is_err() {
-@@ -5577,6 +5583,8 @@ impl Shared {
-             .name(lanes::thread_name(index))
-             .spawn(move || {
-                 crate::threads::started();
-+                #[cfg(target_os = "android")]
-+                crate::threads::android_name_thread(c"rgfx-ring0", -6);
-                 serve_ring0(&lanes, &shared, index, key);
-             });
+                 },
+             );
+@@ -6234,6 +6240,8 @@ impl Shared {
+         let lanes = Arc::clone(&self.lanes);
+         let shared = self.weak_self.get().cloned().unwrap_or_default();
+         let started = crate::threads::spawn(lanes::thread_name(index), move || {
++            #[cfg(target_os = "android")]
++            crate::threads::android_name_thread(c"rgfx-ring0", -6);
+             serve_ring0(&lanes, &shared, index, key);
+         });
          if let Err(e) = started {
-@@ -6444,17 +6452,7 @@ impl Shared {
-             .spawn(move || {
-                 crate::threads::started();
+@@ -7187,17 +7195,7 @@ impl Shared {
+             format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id),
+             move || {
                  #[cfg(target_os = "android")]
 -                {
 -                    let nice = match service.create.priority {
@@ -76,15 +88,15 @@ index ac355c32deb682ce43aa7d166e144cd7f83869bd..94053608c9cae4a64db9f3193213a4c5
 -                }
 +                crate::threads::android_queue_thread(service.create.priority, false);
                  me.queue_service(&service);
-             });
-         if started.is_err() {
+             },
+         );
 diff --git a/crates/reims-vgpu-graphics/src/threads.rs b/crates/reims-vgpu-graphics/src/threads.rs
-index a3eff0f622b0548d3117b3032ea5fc5ee11900a0..3a4755141f669587b30f88ead9c7e6887d8a5203 100644
+index 91bd844..6a1753c 100644
 --- a/crates/reims-vgpu-graphics/src/threads.rs
 +++ b/crates/reims-vgpu-graphics/src/threads.rs
-@@ -22,3 +22,36 @@ pub(crate) fn started() {
-         f();
-     }
+@@ -37,3 +37,36 @@ pub(crate) fn spawn(
+             body();
+         })
  }
 +
 +/// Android native host only: names the calling queue service (`lane == false`) or lane thread by the
@@ -120,25 +132,29 @@ index a3eff0f622b0548d3117b3032ea5fc5ee11900a0..3a4755141f669587b30f88ead9c7e688
 +    }
 +}
 diff --git a/crates/reims-vgpu-vulkan/src/core/platform/device.rs b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
-index 4d45dbaa70c837ede8c2b23fed6459d865890f5d..cc78866bb0c36c21990ed29ee505ca8664f179c7 100644
+index 21b54a4..9af3ca1 100644
 --- a/crates/reims-vgpu-vulkan/src/core/platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
-@@ -339,6 +339,10 @@ pub trait GpuDevice<P: Platform>: Handle {
+@@ -231,6 +231,14 @@ pub trait GpuDevice<P: Platform>: Handle {
          &self,
          max_command_buffer_count: u32,
      ) -> Option<P::CommandQueue>;
-+    /// A wallpaper queue with the same guest and host capacity as an ordinary queue.
-+    fn new_command_queue_background(&self, max_command_buffer_count: u32) -> Option<P::CommandQueue> {
-+        self.new_command_queue_with_max_command_buffer_count(max_command_buffer_count)
++    /// The display and surface transfers share the compositor's priority.
++    fn new_command_queue_high(&self, count: u32) -> Option<P::CommandQueue> {
++        self.new_command_queue_with_max_command_buffer_count(count)
++    }
++    /// A background queue retains the same guest capacity.
++    fn new_command_queue_background(&self, count: u32) -> Option<P::CommandQueue> {
++        self.new_command_queue_with_max_command_buffer_count(count)
 +    }
      /// No Metal counterpart: how many times the platform recovered the device's GPU so far, its
-     /// lost device made again behind the same device object (the Vulkan platform's runtime makes
-     /// a new `VkDevice`, `device-recovered`). The textures, pipelines and pooled buffers made
+     /// lost device made again behind the same device object (a new `VkDevice` on Vulkan). The
+     /// textures, pipelines and pooled buffers made before a recovery do not carry the host's own
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..72b9fba80d8d5a51634feba884e47181b2a11af9 100644
+index bb734ab..7c66564 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -3484,8 +3484,12 @@ fn rt_queue(
+@@ -2108,8 +2108,12 @@ fn rt_queue(
      device: &RtObj<RtDevice>,
      sel: &'static str,
      max_command_buffer_count: u32,
@@ -151,11 +167,11 @@ index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..72b9fba80d8d5a51634feba884e47181
 +    {
          Ok(queue) => Some(RtObj::new(RtQueue::new(queue, device.clone_ref()))),
          Err(error) => {
-             rt_refused_create(sel, &error);
-@@ -3809,7 +3813,12 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+             rt_refused(sel, &error);
+@@ -2363,7 +2367,12 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+     /// rt's queue, of Metal's default `maxCommandBufferCount`; nil where rt refuses it.
      fn new_command_queue(&self) -> Option<RtObj<RtQueue>> {
-         let recorded_call = crate::recorder::rec_call!("newCommandQueue", self);
-         let recorded_answer = crate::recorder::run(|| -> Option<RtObj<RtQueue>> {
+         recorded!(("newCommandQueue", self), || -> Option<RtObj<RtQueue>> {
 -            rt_queue(self, "newCommandQueue", METAL_MAX_COMMAND_BUFFER_COUNT)
 +            rt_queue(
 +                self,
@@ -163,81 +179,39 @@ index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..72b9fba80d8d5a51634feba884e47181
 +                METAL_MAX_COMMAND_BUFFER_COUNT,
 +                rt::QueuePriority::Normal,
 +            )
-         });
-         crate::recorder::rec_done!(recorded_call, recorded_answer);
-         recorded_answer
-@@ -3832,18 +3841,48 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
-                 self,
-                 "newCommandQueueWithMaxCommandBufferCount:",
-                 max_command_buffer_count,
-+                rt::QueuePriority::Normal,
-             )
-         });
-         crate::recorder::rec_done!(recorded_call, recorded_answer);
-         recorded_answer
+         })
      }
 
--    /// [`new_command_queue`](GpuDevice::new_command_queue)'s: rt submits every command queue's
--    /// work to its one GPU queue.
-+    /// High-priority queue on rt's shared `VkQueue` for compositor, display sink, and surface
-+    /// transfer work so interactive frames bypass queued background work.
-     fn new_command_queue_unshared(&self) -> Option<RtObj<RtQueue>> {
-         let recorded_call = crate::recorder::rec_call!("m2v.newCommandQueueUnshared", self);
--        let recorded_answer =
--            crate::recorder::run(|| -> Option<RtObj<RtQueue>> { self.new_command_queue() });
-+        let recorded_answer = crate::recorder::run(|| -> Option<RtObj<RtQueue>> {
-+            rt_queue(
-+                self,
-+                "newCommandQueue",
-+                METAL_MAX_COMMAND_BUFFER_COUNT,
-+                rt::QueuePriority::High,
-+            )
-+        });
-+        crate::recorder::rec_done!(recorded_call, recorded_answer);
-+        recorded_answer
+@@ -2385,11 +2394,24 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+                     self,
+                     "newCommandQueueWithMaxCommandBufferCount:",
+                     max_command_buffer_count,
++                    rt::QueuePriority::Normal,
+                 )
+             }
+         )
+     }
+
++    fn new_command_queue_high(&self, count: u32) -> Option<RtObj<RtQueue>> {
++        recorded!(("m2v.newCommandQueueHigh", self, count), || -> Option<RtObj<RtQueue>> {
++            rt_queue(self, "newCommandQueue", count, rt::QueuePriority::High)
++        })
 +    }
 +
-+    /// Background-priority queue on rt's shared `VkQueue` (capped to one in-flight submission so
-+    /// wallpaper/thumbnail passes do not stack ahead of compositor frames).
-+    fn new_command_queue_background(
-+        &self,
-+        max_command_buffer_count: u32,
-+    ) -> Option<RtObj<RtQueue>> {
-+        let recorded_call = crate::recorder::rec_call!(
-+            "m2v.newCommandQueueBackground",
-+            self,
-+            max_command_buffer_count
-+        );
-+        let recorded_answer = crate::recorder::run(|| -> Option<RtObj<RtQueue>> {
-+            rt_queue(
-+                self,
-+                "newCommandQueueWithMaxCommandBufferCount:",
-+                max_command_buffer_count,
-+                rt::QueuePriority::Background,
-+            )
-+        });
-         crate::recorder::rec_done!(recorded_call, recorded_answer);
-         recorded_answer
-     }
-@@ -3860,7 +3899,12 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
-             max_command_buffer_count
-         );
-         let recorded_answer = crate::recorder::run(|| -> Option<RtObj<RtQueue>> {
--            self.new_command_queue_with_max_command_buffer_count(max_command_buffer_count)
-+            rt_queue(
-+                self,
-+                "newCommandQueueWithMaxCommandBufferCount:",
-+                max_command_buffer_count,
-+                rt::QueuePriority::High,
-+            )
-         });
-         crate::recorder::rec_done!(recorded_call, recorded_answer);
-         recorded_answer
++    fn new_command_queue_background(&self, count: u32) -> Option<RtObj<RtQueue>> {
++        recorded!(("m2v.newCommandQueueBackground", self, count), || -> Option<RtObj<RtQueue>> {
++            rt_queue(self, "newCommandQueue", count, rt::QueuePriority::Background)
++        })
++    }
++
+     /// Its own [`RtDevice::is_lost`].
+     fn is_lost(&self) -> bool {
+         RtDevice::is_lost(self)
 diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
-index ff31c94312895667acbed76bef3a3fa7a1600707..1cbfe0e1c7b15662eadae09726b4eccba882d330 100644
+index 6a80591..2389892 100644
 --- a/crates/reims-vgpu/src/graphics/decode/lane.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
-@@ -262,6 +262,10 @@ pub(crate) struct Lane {
+@@ -263,6 +263,10 @@ pub(crate) struct Lane {
      /// whose begin failed holds no command buffer, and its job still waits for its turn to post its
      /// failure.
      most: usize,
@@ -248,7 +222,7 @@ index ff31c94312895667acbed76bef3a3fa7a1600707..1cbfe0e1c7b15662eadae09726b4eccb
      /// The device's budget of extra threads.
      budget: Arc<Budget>,
      /// How long a thread of the lane's stays with no job before it goes:
-@@ -283,10 +287,16 @@ impl Lane {
+@@ -284,10 +288,16 @@ impl Lane {
      /// The lane of queue `queue`, which holds `count` command buffers made and not completed (its
      /// `maxCommandBufferCount`, [`Lane::most`]), with no thread yet, its extra threads from
      /// `budget`.
@@ -267,7 +241,7 @@ index ff31c94312895667acbed76bef3a3fa7a1600707..1cbfe0e1c7b15662eadae09726b4eccb
              usize::try_from(count).unwrap_or(usize::MAX),
              budget,
              keep,
-@@ -303,15 +313,27 @@ impl Lane {
+@@ -304,15 +314,27 @@ impl Lane {
 
      /// The lane of queue `queue`, of `most` threads at most, whose threads go once they have
      /// waited `keep` with no job.
@@ -295,7 +269,7 @@ index ff31c94312895667acbed76bef3a3fa7a1600707..1cbfe0e1c7b15662eadae09726b4eccb
              budget,
              idle_for: keep,
              spin: reims_vgpu_graphics::keep::Keep::new(EXPECT_SPIN),
-@@ -325,6 +347,7 @@ impl Lane {
+@@ -326,6 +348,7 @@ impl Lane {
          Arc::new(Lane {
              queue,
              most: DEFAULT_LANE_MOST,
@@ -303,16 +277,20 @@ index ff31c94312895667acbed76bef3a3fa7a1600707..1cbfe0e1c7b15662eadae09726b4eccb
              budget,
              idle_for: reims_vgpu_graphics::keep::Keep::new(reims_vgpu_graphics::keep::KEEP),
              spin: reims_vgpu_graphics::keep::Keep::new(spin),
-@@ -469,6 +492,8 @@ impl Lane {
-                     reims_vgpu_vulkan::pacing::name_this_thread();
-                     // Long work, off the guest's wake path, started from a thread on it.
-                     reims_vgpu_vulkan::os::keep_kernel_slice();
+@@ -466,7 +489,11 @@ impl Lane {
+             let lane = Arc::clone(self);
+             let spawned = crate::singleton::spawn_off_wake_path(
+                 format!("reims-vgpu.graphics-lane-{:#x}", self.queue),
+-                move || lane.serve(),
++                move || {
 +                    #[cfg(target_os = "android")]
 +                    reims_vgpu_graphics::threads::android_queue_thread(lane.android_priority, true);
-                     lane.serve()
-                 });
++                    lane.serve()
++                },
+             );
              state = self.state.lock();
-@@ -1102,7 +1127,7 @@ mod tests {
+             if spawned.is_ok() {
+@@ -1105,7 +1132,7 @@ mod tests {
              let jobs = most + 8;
              let budget = Budget::new(jobs);
              let lane = match count {
@@ -322,90 +300,78 @@ index ff31c94312895667acbed76bef3a3fa7a1600707..1cbfe0e1c7b15662eadae09726b4eccb
              };
              let gate = Arc::new(Gate::default());
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 99263baf82e2ca4e0547b66b21f864462751a8b9..cfdfa2ac772139e6ba34993f61dc143f837f41e9 100644
+index 7d93729..11ae15f 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -5808,8 +5808,14 @@ impl<P: Platform> GraphicsDecoder<P> {
-                     return Ok(Err(DecodeError::Malformed));
-                 };
+@@ -5564,19 +5564,25 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 Ok(())
+             }
+             RGFX_CMD_QUEUE_CREATE => {
+-                use reims_vgpu_graphics::wire::RGFX_QUEUE_CREATE_FLAGS_OFFSET;
++                use reims_vgpu_graphics::wire::{RGFX_QUEUE_CREATE_FLAGS_OFFSET, RGFX_QUEUE_UNSHARED};
+                 let m = message_of::<RgfxQueueCreate>(message)?;
+                 // The ring pair this message places (`submit_offset`, `complete_offset`, the data
+                 // sizes and the vector) is the device's; here the queue handle is made so later
+-                // command buffers can name it. A queue whose tail holds `RGFX_QUEUE_UNSHARED`
+-                // (the device took it only where the driver took its feature, and the kext asks it
+-                // for WindowServer's queues) is made as any other, as the platform submits every
+-                // queue's work to one GPU queue.
++                // command buffers can name it. WindowServer's unshared flag and the
++                // native Android host's private tags set priority on the shared GPU queue.
+                 let tail = read_at::<RgfxQueueCreateFlags>(message, RGFX_QUEUE_CREATE_FLAGS_OFFSET)
+                     .unwrap_or_default();
+                 let count = guest_queue_count(tail).ok_or(DecodeError::Malformed)?;
                  let held = host_queue_count(count);
--                let made = if unshared {
-+                let high_priority =
-+                    unshared || (cfg!(target_os = "android") && m.priority == 0x4f49_0001);
-+                let background_priority = cfg!(target_os = "android")
-+                    && matches!(m.priority, 0x4f49_0002 | 0x4f49_0003);
-+                let made = if high_priority {
-                     device.new_command_queue_unshared_with_max_command_buffer_count(held)
-+                } else if background_priority {
+-                match device.new_command_queue_with_max_command_buffer_count(held) {
++                let priority = if cfg!(target_os = "android") { m.priority } else { 0 };
++                let made = if tail.flags & RGFX_QUEUE_UNSHARED != 0 || priority == 0x4f49_0001 {
++                    device.new_command_queue_high(held)
++                } else if matches!(priority, 0x4f49_0002 | 0x4f49_0003) {
 +                    device.new_command_queue_background(held)
-                 } else {
-                     device.new_command_queue_with_max_command_buffer_count(held)
-                 };
-@@ -5843,7 +5849,12 @@ impl<P: Platform> GraphicsDecoder<P> {
++                } else {
++                    device.new_command_queue_with_max_command_buffer_count(held)
++                };
++                match made {
+                     Some(queue) => {
+                         // Its surface timeline and its device caches' end event (and the caches'
+                         // transfer queue, made with the first queue) are made here, on the queue's
+@@ -5597,9 +5603,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                          if let Some(spare) = spare {
                              drop_refused(m.obj_id, spare);
                          }
 -                        let lane = Lane::holding(m.obj_id, count, Arc::clone(&self.shared.lanes));
-+                        let lane = Lane::holding(
-+                            m.obj_id,
-+                            count,
-+                            Arc::clone(&self.shared.lanes),
-+                            m.priority,
-+                        );
-                         let mut counts = QueueCounts::on(lane, order);
-                         if cfg!(target_os = "android") && m.priority == 0x4f49_0002 {
-                             counts.rate = Arc::new(split::QueueRate::poster());
++                        let lane = Lane::holding(m.obj_id, count, Arc::clone(&self.shared.lanes), priority);
+                         let mut rate = split::QueueRate::of(Arc::clone(&self.shared.thread_rate));
+-                        rate.poster = cfg!(target_os = "android") && m.priority == 0x4f49_0002;
++                        rate.poster = priority == 0x4f49_0002;
+                         entry.queue = Some(QueueCounts::on(lane, order, rate));
+                         self.store(m.obj_id, entry);
+                         Ok(())
 diff --git a/crates/reims-vgpu/src/graphics/decode/split.rs b/crates/reims-vgpu/src/graphics/decode/split.rs
-index af35ce50686b8cf958d0c6d482b3d5edfdc8d383..2080849c9b7eca5ad9b4425a74917a8a9c691632 100644
+index 359ad51..bf5f3ce 100644
 --- a/crates/reims-vgpu/src/graphics/decode/split.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/split.rs
-@@ -395,11 +395,18 @@ impl Estimate {
-     /// part out never holds a walk: the GPU runs it while the walk walks the next.
-     #[cfg(test)]
-     pub(crate) fn waits(self, out: usize, walked: Duration, oldest: Duration) -> bool {
--        self.waits_with_budget(out, walked, oldest, PACE_AHEAD)
-+        self.waits_with_budget(out, walked, oldest, PACE_AHEAD, 2)
-     }
-
--    fn waits_with_budget(self, out: usize, walked: Duration, oldest: Duration, budget: Duration) -> bool {
--        if out < 2 {
-+    fn waits_with_budget(
-+        self,
-+        out: usize,
-+        walked: Duration,
-+        oldest: Duration,
-+        budget: Duration,
-+        min_out: usize,
-+    ) -> bool {
-+        if out < min_out {
+@@ -713,7 +713,8 @@ impl Pace {
+     /// buffer is a long one. One part out never holds a walk: the GPU runs it while the walk walks
+     /// the next.
+     pub(crate) fn waits(self, out: impl ExactSizeIterator<Item = Part>, oldest: Duration) -> bool {
+-        if out.len() < 2 || self.walk == Estimate::Untimed {
++        let min_out = if self.poster { 1 } else { 2 };
++        if out.len() < min_out || self.walk == Estimate::Untimed {
              return false;
          }
-         match self {
-@@ -467,6 +474,10 @@ impl QueueRate {
-         if self.poster { PACE_AHEAD / 2 } else { PACE_AHEAD }
+         if self.long.is_some() {
+@@ -1294,7 +1295,8 @@ mod tests {
+         let pace = Parts::on(Arc::new(rate)).pace();
+         assert!(pace.cuts(part));
+         assert!(pace.waits(out.into_iter(), Duration::ZERO));
+-        assert!(!pace.waits([part].into_iter(), PACE_AHEAD));
++        assert!(pace.waits([part].into_iter(), PACE_AHEAD));
++        assert!(!pace.waits([by_walk(Duration::from_micros(500))].into_iter(), Duration::ZERO));
      }
 
-+    fn pace_min_out(&self) -> usize {
-+        if self.poster { 1 } else { 2 }
-+    }
-+
-     /// The last rate measured, where one was.
-     pub(crate) fn get(&self) -> Option<f64> {
-         let bits = self.rate.load(Ordering::Relaxed);
-@@ -808,7 +819,11 @@ impl Parts {
-             let oldest = (ahead.out_at.front())
-                 .map_or(Duration::ZERO, |&at| now().saturating_duration_since(at));
-             if !ahead.estimate(&self.rate).waits_with_budget(
--                ahead.out, ahead.out_walk, oldest, self.rate.pace_ahead_budget(),
-+                ahead.out,
-+                ahead.out_walk,
-+                oldest,
-+                self.rate.pace_ahead_budget(),
-+                self.rate.pace_min_out(),
-             ) {
-                 return true;
-             }
-@@ -1296,4 +1311,36 @@ mod tests {
+     /// Whether a walk waits with `out` parts out, walked `walk` summed, the oldest `oldest` old.
+@@ -1989,4 +1991,37 @@ mod tests {
          });
          assert!(!parts.wait_ahead(|| AT, |_| false), "a part failed");
      }
@@ -415,10 +381,10 @@ index af35ce50686b8cf958d0c6d482b3d5edfdc8d383..2080849c9b7eca5ad9b4425a74917a8a
 +    #[test]
 +    fn poster_rate_paces_at_one_part_out() {
 +        let ms = Duration::from_millis;
-+        let rate = Arc::new(QueueRate::poster());
++        let rate = Arc::new(QueueRate { poster: true, ..QueueRate::default() });
 +        rate.set(10.0);
 +        let parts = Arc::new(Parts::on(rate));
-+        let first = parts.part_handler((), Some((ms(1), AT)));
++        let first = parts.part_handler((), Some((by_walk(ms(1)), AT)));
 +        // 1 part out, 10 ms estimated (> 8 ms poster budget): waits until that part finishes.
 +        let (went, looks) = (AtomicBool::new(false), AtomicU64::new(0));
 +        let over = |_: u64| {
@@ -437,8 +403,37 @@ index af35ce50686b8cf958d0c6d482b3d5edfdc8d383..2080849c9b7eca5ad9b4425a74917a8a
 +                status: CommandBufferStatus::COMPLETED,
 +                error: None,
 +                gpu_times_ns: Some((0, 10_000_000)),
++                submitted_ns: None,
 +            });
 +        });
 +        assert!(went.load(Ordering::Acquire));
 +    }
  }
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 6753fbb..c02112f 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -3165,7 +3165,7 @@ impl<P: Platform> Transfer<P> {
+     /// A transfer queue and its event, its fills telling `hook`; `None` where the platform makes
+     /// either not.
+     fn new(device: &P::Device, hook: &Arc<OnceLock<FillHook>>) -> Option<Self> {
+-        let made = || device.new_command_queue_with_max_command_buffer_count(NO_MOST);
++        let made = || device.new_command_queue_high(NO_MOST);
+         let queue = made()?;
+         let event = device.new_event()?;
+         Some(Transfer {
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index 3be4d37..8092d6e 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -919,7 +919,9 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         presented: &Arc<Presented<P>>,
+     ) -> Option<ScanoutDraw<P>> {
+         let device = platform.metal_device(None)?;
+-        let queue = device.new_command_queue()?;
++        let queue = device.new_command_queue_high(
++            reims_vgpu_vulkan::core::platform::device::METAL_MAX_COMMAND_BUFFER_COUNT,
++        )?;
+         Some(Self::made(
+             platform, device, queue, region, shown, presented,
+         ))
