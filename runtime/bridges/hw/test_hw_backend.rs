@@ -88,6 +88,7 @@ fn host_device() {
                     | "ios16-serial"
                     | "pen"
                     | "encoder"
+                    | "decoder"
                     | "decoder-av1-seq"
                     | "session-mode"
                     | "wifi"
@@ -303,8 +304,20 @@ fn host_device() {
     // iOS 16.5's About says this phone's serial, not the A56's default ONEIOS16A56
     assert!(a55.config.contains(&"ios16-serial=ONEIOS16A55"));
     assert!(a55.config.contains(&"ram-heap=1"), "its sgpu cannot import a udmabuf");
+    assert!(a55.config.contains(&"encoder=auto"));
+    assert!(a55.config.contains(&"decoder=off"));
     assert!(!host_find("galaxy-a56").unwrap().config.iter().any(|c| c.starts_with("ios16-serial")));
-    assert!(!a55.config.iter().any(|c| c.starts_with("hw-backend")) && a55.env.is_empty() && !a55.takeover);
+    let mut a55_hw = HwSettings::default();
+    for pair in a55.config.iter().filter(|p| p.starts_with("hw-backend")) {
+        let (key, value) = pair.split_once('=').expect("A55 HW setting is KEY=VALUE");
+        assert!(a55_hw.setting(key, value).is_ok(), "{pair}");
+    }
+    assert_eq!(a55_hw.choose(Bridge::Battery, Backend::Unset).0, Backend::Treble);
+    assert_eq!(a55_hw.choose(Bridge::Thermal, Backend::Unset).0, Backend::Treble);
+    assert_eq!(a55_hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Samsung);
+    assert_eq!(a55_hw.choose(Bridge::Backlight, Backend::Unset).0, Backend::Samsung);
+    assert!(a55_hw.fallback_allowed(), "A55 keeps Samsung node fallback");
+    assert!(a55.env.is_empty() && !a55.takeover, "A55 stays hosted and uses no unverified env tuning");
     // Xiaomi Mi A3 (laurel_sprout) on 4.14 / LineageOS where ro.soc.model is often empty: matched by model, codename, or platform.
     let p = phone(&tmp, "mia3-nosoc", "", "laurel_sprout", "trinket", "", "");
     assert_eq!(detect(&p, &empty), ("xiaomi-mi-a3", "matched by ro.product.device=laurel_sprout".to_owned()));

@@ -883,8 +883,13 @@ static TABLE: [HostDevice; 27] = [
     // /dev/dma_heap/system instead, which have the op (4 MiB: measured 2026-12-08, a late chunk's page map 5.2 us
     // against 11.4 us at 16 MiB).
     // Haptics: sec_vibrator_inputff is an evdev force-feedback device [F], so the default evdev search stays and the
-    // A56's treble haptics is not set. Touch, battery and thermal node names [U]: samsung stays. ARMv8.2 with no PAC
-    // [F] (cpuinfo has no paca/pacg), so non-pac-emu=auto turns on.
+    // A56's Treble haptics is not set. Battery and thermal use generic Treble AIDL/sysfs readers, with the Samsung
+    // paths retained as fallback; their live A55 values still need a device boot. Wi-Fi/BT, audio and camera keep the
+    // existing auto-discovery paths. encoder=auto offers MediaCodec encode to VideoToolbox; decoder=off is deliberate:
+    // ram-heap=1 gives xnuhost multiple dma-bufs, while the helper's current zero-copy decode pool accepts one memfd.
+    // Re-enable decode only after multi-chunk pool handoff exists and is tested. A55 codec/encode behavior remains
+    // unverified. Touch, backlight and haptic input stay on the measured Samsung paths.
+    // ARMv8.2 with no PAC [F] (cpuinfo has no paca/pacg), so non-pac-emu=auto turns on.
     HostDevice {
         name: "galaxy-a55",
         label: "Galaxy A55 (SM-A556, Exynos 1480)",
@@ -899,10 +904,16 @@ static TABLE: [HostDevice; 27] = [
             "height=1560",
             "scale=2",
             "hz=60",
+            "cpu-ui-hold-ms=100",
             "return-graceful-ms=4000",
             "astc=0",
             "ios16-serial=ONEIOS16A55",
             "ram-heap=1",
+            "encoder=auto",
+            "decoder=off",
+            "hw-backend-battery=treble",
+            "hw-backend-thermal=treble",
+            "hw-backend-fallback=1",
         ],
         env: NONE,
         takeover: false,

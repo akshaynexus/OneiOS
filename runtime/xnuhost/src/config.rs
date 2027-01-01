@@ -2340,6 +2340,9 @@ impl Config {
             self.touch_rotate = device.touch_rotate;
         }
         take!(self, image, "decoder", decoder);
+        if !self.given("decoder") && !image.given("decoder") && device.given("decoder") {
+            self.decoder = device.decoder;
+        }
         take!(self, image, "decoder-codecs", decoder_codecs);
         take!(self, image, "decoder-av1-seq", decoder_av1_seq);
         if !self.given("decoder-av1-seq") && !image.given("decoder-av1-seq") && device.given("decoder-av1-seq") {
@@ -3489,6 +3492,7 @@ fn device_key(key: &str) -> bool {
             | "ios16-serial"
             | "pen"
             | "encoder"
+            | "decoder"
             | "decoder-av1-seq"
             | "session-mode"
             | "wifi"

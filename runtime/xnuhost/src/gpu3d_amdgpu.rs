@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! virtio-gpu 3D on amdgpu: the DRM native context of the amdgpu protocol (virglrenderer's src/drm/amdgpu), served on
-//! an amdgpu render node by raw ioctls: the Galaxy A56's Xclipse 540 (RDNA3, Linux amdgpu, /dev/dri/renderD128). No
-//! libdrm and no C renderer: this is a Rust rewrite of
+//! an amdgpu render node by raw ioctls: Samsung Xclipse on the Galaxy A55 (530 / GFX10.3, sgpu) and A56
+//! (540 / GFX11, amdgpu), exposed at /dev/dri/renderD128. No libdrm and no C renderer: this is a Rust rewrite of
 //!   - virglrenderer's src/drm/amdgpu/amdgpu_renderer.c (external/virglrenderer, Droid-VM's 7e17c8e: upstream's
 //!     file; Copyright 2024 Advanced Micro Devices, Inc., MIT: "Permission is hereby granted, free of charge, to any
 //!     person obtaining a copy of this software ... The above copyright notice and this permission notice shall be
@@ -57,11 +57,9 @@ use xh_core::bytes::le;
 use crate::gpu3d::{self, Chunk, Entry, Errno, Gpu3d, LogFn, Pages, Retire};
 use uapi::*;
 
-/// The render node used unless the session's gpu-node= names another (the Galaxy A56's, [F] the fork's
-/// docs/a56-guide.md).
+/// The render node used unless the session's gpu-node= names another (the A55 and A56 Xclipse hosts).
 pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
-/// The DRM driver names taken: "amdgpu" ([F] the A56 fork's docs/a56-guide.md: "amdgpu (v3.49.0) over
-/// /dev/dri/renderD128"); "sgpu", Samsung's own name for its Xclipse driver in its kernel sources, is a guess.
+/// The DRM driver names taken: "amdgpu" (A56 host) and "sgpu" (A55 host, Samsung's name for Xclipse).
 pub const DRIVERS: [&str; 2] = ["amdgpu", "sgpu"];
 /// The pool's first bytes that are never handed out (drm2kgsl's base guard: the same guest-visible layout).
 use crate::gpu3d::{Pool, POOL_GUARD};
@@ -194,6 +192,22 @@ pub struct Probe {
     pub marketing: String,
 }
 
+/// Name the Samsung Xclipse variants using the probed GFX IP generation rather than the shared device ID.
+/// The A55 Xclipse 530 and A56 Xclipse 540 both report 0x73a0 / family 147, but are GFX 10.x and 11.x respectively.
+fn marketing_name(driver: &str, d: &InfoDevice, gfx_ver: (u32, u32)) -> String {
+    if driver == "sgpu" || d.family == AMDGPU_FAMILY_XCLIPSE {
+        match (d.device_id, gfx_ver.0) {
+            (0x73a0, 10) => "Samsung Xclipse 530 (73a0)".to_owned(),
+            (0x73a0, 11) => "Samsung Xclipse 540 (73a0)".to_owned(),
+            (0x73a0, _) => format!("Samsung Xclipse (73a0, GFX {}.{})", gfx_ver.0, gfx_ver.1),
+            (_, _) if driver == "sgpu" => "Samsung Xclipse".to_owned(),
+            _ => format!("Samsung Xclipse ({:04x})", d.device_id),
+        }
+    } else {
+        format!("AMD Radeon ({:04x})", d.device_id)
+    }
+}
+
 /// libdrm's amdgpu_query_sw_info(address32_hi) after amdgpu_va_manager_init2: the high 32-bit range's top when the
 /// device has a high VA range, else the low one's.
 pub fn address32_hi(d: &InfoDevice) -> u32 {
@@ -292,20 +306,6 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
     le::put_u32(&mut c, cap::FLAGS, 0); // has_vm_always_valid = 0 (K2: see the file's head)
     le::put_u64(&mut c, cap::SIZE_LOCAL, d.pte_fragment_size as u64); // libdrm's amdgpu_query_buffer_size_alignment
     le::put_u64(&mut c, cap::SIZE_REMOTE, d.gart_page_size as u64);
-    // libdrm names the GPU from its amdgpu.ids table, which this host does not have: the driver's own name.
-    let marketing = if driver == "sgpu" || d.family == AMDGPU_FAMILY_XCLIPSE {
-        if d.device_id == 0x73a0 {
-            "Samsung Xclipse 540 (73a0)".to_owned()
-        } else if driver == "sgpu" {
-            "Samsung Xclipse".to_owned()
-        } else {
-            format!("Samsung Xclipse ({:04x})", d.device_id)
-        }
-    } else {
-        format!("AMD Radeon ({:04x})", d.device_id)
-    };
-    let n = marketing.len().min(cap::MARKETING_NAME_LEN - 1);
-    c[cap::MARKETING_NAME..cap::MARKETING_NAME + n].copy_from_slice(&marketing.as_bytes()[..n]);
     // The rings (amdgpu_renderer_create: HW_IP_INFO of each IP type, instance 0).
     let mut rings = Vec::new();
     let mut gfx_ver = (0u32, 0u32);
@@ -322,6 +322,11 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
             rings.push((ip, hw.available_rings.count_ones()));
         }
     }
+    // The ASIC id is shared by the Xclipse 530 (GFX 10.x) and 540 (GFX 11.x); use the
+    // ring's queried IP version so the guest sees the correct device generation.
+    let marketing = marketing_name(&driver, &d, gfx_ver);
+    let n = marketing.len().min(cap::MARKETING_NAME_LEN - 1);
+    c[cap::MARKETING_NAME..cap::MARKETING_NAME + n].copy_from_slice(&marketing.as_bytes()[..n]);
     let timelines = rings.iter().map(|r| r.1).sum();
     if timelines == 0 {
         return Err("no IP has rings (AMDGPU_INFO_HW_IP_INFO)".into());

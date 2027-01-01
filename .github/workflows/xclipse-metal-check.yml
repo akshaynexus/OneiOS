@@ -1,0 +1,64 @@
+# Validate the Xclipse Metal host path and the full pinned Mesa patch series without Apple binaries or a phone.
+name: xclipse-metal-check
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/xclipse-metal-check.yml"
+      - "runtime/Cargo.toml"
+      - "runtime/xnuhost/**"
+      - "runtime/bridges/**"
+      - "tools/oneios-tool/crates/oneios-phone/**"
+      - "tools/oneios-tool/Cargo.toml"
+      - "tools/oneios-tool/Cargo.lock"
+      - "profiles/host-galaxy-a55-s5e8845.toml"
+      - "userland/metal-amd/**"
+      - "docs/a55.md"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Format and test the Rust host runtime
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path runtime/Cargo.toml --all --check
+          cargo test --manifest-path runtime/Cargo.toml --locked --workspace
+      - name: Check phone host profile parity
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path tools/oneios-tool/Cargo.toml --all --check
+          cargo test --manifest-path tools/oneios-tool/Cargo.toml --locked -p oneios-phone
+      - name: Apply the complete Mesa patch series at the pinned commit
+        run: |
+          set -euo pipefail
+          pin=$(awk '$1 == "mesa-droidvm" { print $3 }' scripts/setup/get-references.sh)
+          test "$pin" = "cecc0e96d7193c72356a31abb0cc589e4fc0415e"
+          mesa="$RUNNER_TEMP/mesa-droidvm"
+          git clone --filter=blob:none --no-checkout https://github.com/Droid-VM/mesa.git "$mesa"
+          git -C "$mesa" fetch --filter=blob:none --depth 1 origin "$pin"
+          git -C "$mesa" checkout --detach "$pin"
+          for patch in userland/metal-amd/patches/mesa/*.patch; do
+            echo "== $patch"
+            git -C "$mesa" apply --check "$GITHUB_WORKSPACE/$patch"
+            git -C "$mesa" apply "$GITHUB_WORKSPACE/$patch"
+          done
+      - name: Run Metal bundle and patch-fixture host checks
+        run: |
+          set -euo pipefail
+          bash -n userland/metal-amd/build.sh
+          bash userland/metal-amd/tests/host.sh
+      - name: Build and run the Radeon GLES IOSurface host tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build bison flex python3-mako python3-yaml python3-pip
+          python3 -m pip install --user --break-system-packages 'meson==1.4.2'
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          test "$(meson --version)" = "1.4.2"
+          scripts/setup/get-references.sh mesa-droidvm
+          bash userland/metal-amd/gl/host-test.sh

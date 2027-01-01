@@ -14,7 +14,11 @@ on:
   workflow_call:
     outputs:
       guest_toolchain:
+        description: Xcode, iPhoneOS SDK and Rust toolchain identity used for the Reims guest.
         value: ${{ jobs.reims.outputs.guest_toolchain }}
+      producer:
+        description: Build environment that produced the verified guest artifacts.
+        value: ${{ jobs.reims.outputs.producer }}
     inputs:
       reims_only:
         description: Build only the native iKernel guest bundle for the runtime job
@@ -65,6 +69,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       guest_toolchain: ${{ steps.toolchain.outputs.guest_toolchain }}
+      producer: ${{ steps.toolchain.outputs.producer }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,6 +89,7 @@ jobs:
           rust_build=$(rustc +stable --version | awk '{ print substr($3, 2) }')
           [[ $rust_build =~ ^[0-9a-f]{9}$ ]]
           echo "guest_toolchain=$xcode_build-$sdk_build-$rust_build" >> "$GITHUB_OUTPUT"
+          echo "producer=xcode-27" >> "$GITHUB_OUTPUT"
           echo "sdk_build=$sdk_build" >> "$GITHUB_OUTPUT"
           echo "GUEST_TOOLCHAIN=$xcode_build-$sdk_build-$rust_build" >> "$GITHUB_ENV"
           echo "REIMS_TOOLCHAIN_KEY=$xcode_build-$sdk_build" >> "$GITHUB_ENV"

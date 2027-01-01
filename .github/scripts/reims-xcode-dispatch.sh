@@ -38,11 +38,18 @@ fi
 
 dispatch_workflow() {
   local ref=$1
-  gh api -X POST "repos/${repo}/actions/workflows/metal-plugin.yml/dispatches" \
+  local response
+  if response=$(gh api -X POST "repos/${repo}/actions/workflows/metal-plugin.yml/dispatches" \
     -f ref="$ref" \
     -f "inputs[reims_only]=true" \
     -f "inputs[commit_sha]=${commit_sha}" \
-    -f "inputs[dispatch_id]=${dispatch_id}" >/dev/null 2>&1
+    -f "inputs[dispatch_id]=${dispatch_id}" 2>&1); then
+    return 0
+  fi
+  # Keep the actual API reason visible without ever printing request headers or credentials.
+  response=$(printf '%s' "$response" | tr '\n' ' ' | cut -c1-600)
+  echo "::warning::workflow_dispatch for metal-plugin.yml on ref '$ref' failed: $response"
+  return 1
 }
 
 if ! dispatch_workflow "$dispatch_ref"; then

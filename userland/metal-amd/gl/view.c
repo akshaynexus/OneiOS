@@ -80,6 +80,7 @@ void
 ngl_flush(void)
 {
 	unsigned back = ngl_surf_write_back();
+	/* Keep GL's front-buffer notification/flush semantics after the copied IOSurface has been written back. */
 	glFlush();
 	struct ngl_state *st = ngl_cur ? ngl_cur->st : NULL;
 	if (st == NULL || st->writes == 0) {
@@ -95,9 +96,12 @@ ngl_flush(void)
 		struct ngl_surf_stats s;
 		ngl_surf_stats(&s);
 		double secs = (now - first_frame_ms) / 1e3;
+		double back_mean_ms = s.write_back_batches ? (double)s.write_back_ns_total / s.write_back_batches / 1e6 : 0.0;
 		ngl_logc('I', "GLI", "%u frames, %.1f a second since the first; copies: %u surfaces, %u uploads (%llu MB), "
-		    "%u write backs (%llu MB)", n, secs > 0 ? (double)(n - 1) / secs : 0.0, s.surfaces, s.uploads,
-		    (unsigned long long)(s.upload_bytes >> 20), s.write_backs, (unsigned long long)(s.write_back_bytes >> 20));
+		    "%u write backs (%llu MB), copy-back %u batches mean %.2f ms max %.2f ms", n,
+		    secs > 0 ? (double)(n - 1) / secs : 0.0, s.surfaces, s.uploads, (unsigned long long)(s.upload_bytes >> 20),
+		    s.write_backs, (unsigned long long)(s.write_back_bytes >> 20), s.write_back_batches, back_mean_ms,
+		    (double)s.write_back_ns_max / 1e6);
 	}
 }
 
@@ -277,9 +281,12 @@ frame_line(unsigned n, bool ok, uint32_t mode, struct ngl_gli *g)
 		struct ngl_surf_stats s;
 		ngl_surf_stats(&s);
 		double secs = (now - first_present_ms) / 1e3;
+		double back_mean_ms = s.write_back_batches ? (double)s.write_back_ns_total / s.write_back_batches / 1e6 : 0.0;
 		ngl_logc('I', "VIEW", "%u presents, %.1f a second since the first; copies: %u surfaces, %u uploads "
-		    "(%llu MB), %u write backs (%llu MB)", n, secs > 0 ? (double)(n - 1) / secs : 0.0, s.surfaces, s.uploads,
-		    (unsigned long long)(s.upload_bytes >> 20), s.write_backs, (unsigned long long)(s.write_back_bytes >> 20));
+		    "(%llu MB), %u write backs (%llu MB), copy-back %u batches mean %.2f ms max %.2f ms", n,
+		    secs > 0 ? (double)(n - 1) / secs : 0.0, s.surfaces, s.uploads, (unsigned long long)(s.upload_bytes >> 20),
+		    s.write_backs, (unsigned long long)(s.write_back_bytes >> 20), s.write_back_batches, back_mean_ms,
+		    (double)s.write_back_ns_max / 1e6);
 	}
 }
 

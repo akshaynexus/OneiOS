@@ -297,21 +297,34 @@ mod tests {
                 r#"
                 saved=7 live=15
                 svc_state="{initial_state}" svc_pid="{initial_pid}" seen_cmd=""
+                SF_OLD=100
                 getprop() {{
                     case "$1" in
                         init.svc.audioserver) echo "$svc_state" ;;
                         init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
                     esac
                 }}
-                pidof() {{ [ "$1" = audioserver ] && echo "$svc_pid"; }}
+                pidof() {{
+                    case "$1" in
+                        audioserver) echo "$svc_pid" ;;
+                        surfaceflinger) echo 200 ;;
+                    esac
+                }}
+                wait_found() {{ [ "$1" = SurfaceFlinger ]; }}
+                say() {{ :; }}
                 sleep() {{ :; }}
                 failsafe() {{ exit 9; }}
                 setprop() {{
-                    [ "$2" = audioserver ] || exit 1
-                    seen_cmd="$1"
-                    case "$1:$svc_state:$live" in
-                        ctl.restart:running:15) svc_state=running; svc_pid=202; live=fresh ;;
-                        ctl.start:stopped:15) svc_state=running; svc_pid=202; live=fresh ;;
+                    case "$1:$2" in
+                        ctl.restart:audioserver)
+                            seen_cmd=ctl.restart
+                            [ "$svc_state:$live" = running:15 ] || exit 1
+                            svc_state=running; svc_pid=202; live=fresh ;;
+                        ctl.start:audioserver)
+                            seen_cmd=ctl.start
+                            [ "$svc_state:$live" = stopped:15 ] || exit 1
+                            svc_state=running; svc_pid=202; live=fresh ;;
+                        service.bootanim.exit:0|ctl.start:bootanim) ;;
                         *) exit 1 ;;
                     esac
                 }}
@@ -327,14 +340,21 @@ mod tests {
         // If audioserver keeps its old PID instead of restarting, the script must failsafe before zygote.
         let stuck_sim = format!(
             r#"
-            svc_state=running svc_pid=101
+            svc_state=running svc_pid=101 SF_OLD=100
             getprop() {{
                 case "$1" in
                     init.svc.audioserver) echo "$svc_state" ;;
                     init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
                 esac
             }}
-            pidof() {{ [ "$1" = audioserver ] && echo "$svc_pid"; }}
+            pidof() {{
+                case "$1" in
+                    audioserver) echo "$svc_pid" ;;
+                    surfaceflinger) echo 200 ;;
+                esac
+            }}
+            wait_found() {{ [ "$1" = SurfaceFlinger ]; }}
+            say() {{ :; }}
             sleep() {{ :; }}
             failsafe() {{ exit 42; }}
             setprop() {{ :; }}

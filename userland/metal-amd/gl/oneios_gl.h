@@ -198,7 +198,7 @@ void ngl_shader_deleted(struct ngl_state *st, GLuint shader);
 const char *ngl_extensions(const char *mesa);
 
 /* view.c: CAEAGLLayer drawables */
-void ngl_flush(void);                   /* copied surfaces written back, then glFlush */
+void ngl_flush(void);                   /* copy surfaces back, then preserve GL's glFlush semantics */
 bool ngl_view_bind(struct ngl_gli *g, void *native_window, unsigned colorformat, unsigned retained);
 void ngl_view_unbind(struct ngl_gli *g);        /* no GL calls */
 bool ngl_view_present(struct ngl_gli *g, unsigned after_minimum, double t);
@@ -215,7 +215,7 @@ void ngl_surf_refresh(struct ngl_state *st, int unit, int *active);   /* before 
 void ngl_surf_note_write(struct ngl_state *st);         /* a draw or clear into the bound framebuffer */
 unsigned ngl_surf_write_back(void);                     /* every copied surface drawn into: back into it */
 void ngl_set_swizzle(struct ngl_state *st, GLenum target, bool argb);
-struct ngl_surf_stats { unsigned surfaces, uploads, write_backs; uint64_t upload_bytes, write_back_bytes; };
+struct ngl_surf_stats { unsigned surfaces, uploads, write_backs, write_back_batches; uint64_t upload_bytes, write_back_bytes, write_back_ns_total, write_back_ns_max; };
 void ngl_surf_stats(struct ngl_surf_stats *out);
 
 /* Mesa functions without a GLES entry point (called with the context current) */

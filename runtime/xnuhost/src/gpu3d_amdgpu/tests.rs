@@ -1338,6 +1338,39 @@ fn opengl_es_needs_a_kernel_that_reads_its_switch() {
 }
 
 #[test]
+fn galaxy_a55_xclipse_530_probe_capset_and_heap_renderer_path() {
+    // The captured A55 path is sgpu 3.42.0 with Xclipse family 147, device 0x73a0 and GFX 10.3.
+    // Rig::open_chunks(heap=true) exercises the RAM-heap renderer path; the stand-in memfd is not a real dma-heap.
+    let stand = Stand::new_a55(Chunks::PerSegment);
+    let rig = Rig::open_chunks(stand.clone(), true, 0, 1);
+    let g = &rig.gpu;
+    let mut c = [0u8; cap::SIZE];
+    assert_eq!(g.capset(gpu3d::CAPSET_DRM, 0, &mut c), cap::SIZE);
+    let w = |at: usize| le::u32(&c, at);
+    assert_eq!((w(cap::VERSION_MAJOR), w(cap::VERSION_MINOR), w(cap::VERSION_PATCHLEVEL)), (3, 42, 0));
+    assert_eq!(w(cap::CONTEXT_TYPE), cap::CONTEXT_AMDGPU);
+    assert_eq!(w(cap::FLAGS), 0);
+    let i = |at: usize| le::u32(&c, cap::GPU_INFO + at);
+    assert_eq!(i(cap::info::ASIC_ID), 0x73a0);
+    assert_eq!(i(cap::info::FAMILY_ID), AMDGPU_FAMILY_XCLIPSE);
+    assert_eq!(i(cap::info::CHIP_EXTERNAL_REV), 0);
+    let name = xh_core::text::nul_text(&c[cap::MARKETING_NAME..cap::MARKETING_NAME + cap::MARKETING_NAME_LEN]);
+    assert_eq!(name, "Samsung Xclipse 530 (73a0)");
+    assert_eq!(g.probe().driver, "sgpu");
+    assert_eq!(g.probe().version, [3, 42, 0]);
+    assert_eq!(g.probe().gfx_ver, (10, 3));
+    assert_eq!(gfx_ring(g.probe()), Some(1));
+    assert!(said("sgpu 3.42.0, device 0x73a0"));
+    let mut guest = rig.ctx(1, "xnu:a55");
+    let mem_sz = std::mem::size_of::<MemoryInfo>();
+    let r = guest
+        .one(ccmd::QUERY_INFO, &body::query_info(AMDGPU_INFO_MEMORY, mem_sz as u32, [0; 4]), RSP + mem_sz)
+        .unwrap();
+    assert_eq!(ret(&r), 0);
+    assert_eq!(le::u64(&r, RSP), 512 << 20);
+}
+
+#[test]
 fn galaxy_a56_xclipse_540_probe_capset_memory_fallback_and_selftest() {
     let stand = Stand::new_a56(Chunks::PerSegment);
     let rig = Rig::with_stand(stand.clone());
