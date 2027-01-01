@@ -3492,6 +3492,7 @@ fn device_key(key: &str) -> bool {
             | "ios16-serial"
             | "pen"
             | "encoder"
+            | "decoder"
             | "decoder-av1-seq"
             | "session-mode"
             | "wifi"
