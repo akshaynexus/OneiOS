@@ -8,11 +8,13 @@ successful host test does not establish that a feature works on the phone.
 
 | Target | Evidence and next checks |
 | --- | --- |
+| S22 and S23 | [S22 and S22+](s22.md), [S22 Ultra](s22-ultra.md), [S23 variants and Android 17 return failures](s23.md) |
 | S24 Ultra | [Frame timing](phone-benchmark.md), [standby](phone-standby.md), [heat and camera](s24-fps-heat-camera.md), [validation plan](s24-ultra-performance-validation.md) |
+| S24 Exynos | [SM-S921B results](s24-exynos.md) |
 | S25 family | [Device variants](s25.md), [performance backport](s25-ultra-performance-backport.md), [UI geometry](../userland/s25u-ui/README.md), [Gunyah patches](../kernel/native-vm/gunyah/README.md) |
 | S26 family | [Profiles](s26.md), [backport audit](s26-ultra-backport-audit.md) |
-| Galaxy A series | [A56 hosted port](a56.md), [app proposal](a56-oneos-fork.md), [Xclipse test candidate](xclipse-test-candidate.md) |
-| Other phones | [Model list](../README.md#devices), [Treble](treble.md), [foldables](foldables.md), [fork surveys](forks.md) |
+| Galaxy A series | [A35](a35.md), [A55](a55.md), [A56](a56.md), [A56 manager](a56-oneos-fork.md), [Xclipse test candidate](xclipse-test-candidate.md) |
+| Other phones | [Model list](../README.md#devices), [Treble](treble.md), [Mi A3](laurel-sprout.md), [Pixel 6 Pro](pixel6pro.md), [REDMAGIC](redmagic.md), [foldables](foldables.md), [fork surveys](forks.md) |
 
 ## Implementation notes
 
@@ -35,11 +37,11 @@ of a released build, use the [known issues](../README.md#known-issues) and relea
 | Account services | [Integration plan](research/appleauthstore-integration-plan.md), [Anisette](../userland/anisette/README.md), [guest service](../userland/fairplay/README.md) |
 | Kernel references | [Service interface](../kernel/patches/oneios-hosted/fairplay/README.md), [pager](../kernel/patches/oneios-hosted/fairplay-pager/README.md) |
 | ABI records | [Media services](../kernel/patches/oneios-hosted/fairplay/ABI-applemediaservices.md), [daemon](../kernel/patches/oneios-hosted/fairplay/ABI-fairplayd.md), [identity](../kernel/patches/oneios-hosted/fairplay/ABI-identityd-lockdownd.md) |
-| Historical workstreams | [A](research/stream-A-notes.md), [B](research/stream-B-notes.md), [C](research/stream-C-notes.md), [D](research/stream-D-notes.md), [E](research/stream-E-notes.md), [F](research/stream-F-notes.md) |
+| Historical workstreams | [Local service](research/stream-A-notes.md), [signer](research/stream-B-notes.md), [compatibility libraries](research/stream-C-notes.md), [hosted kernel](research/stream-D-notes.md), [iKernel](research/stream-E-notes.md), [account dependencies](research/stream-F-notes.md) |
 
 ## Historical records
 
-- [Original plan](plan.md), [first boot investigation](newtodo.md) and [project board](agents.md)
+- [Hosted design](plan.md), [Android service costs](plan-ios-first-session.md), [first boot investigation](newtodo.md) and [project board](agents.md)
 - [23 November handoff](HANDOFF-2026-11-23.md) and [25 November handoff](HANDOFF-2026-11-25.md)
 - [Apple Music plan](apple-music-attestation-plan.md) and [research records](research/)
 - [Release history](release-history.md) and [published note sources](changelogs/), including [0.1.69](changelogs/v0.1.69.md) and [0.1.72](changelogs/v0.1.72.md)
@@ -48,4 +50,4 @@ For tracker changes, follow the [project policy](agent-workflows.md#public-devic
 The [tracker integration](../.claude/skills/iosonand-tracker/SKILL.md) covers the shared CLI.
 
 Use the [current project rules](../CLAUDE.md) for active work. Older records can refer to
-retired scripts, different defaults or superseded work assignments.
+retired commands or different defaults.
