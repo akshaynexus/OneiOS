@@ -326,9 +326,11 @@ covered `addon::tests` and package tests on host.
 
 To assemble a **new local** combined file, `oneios-tool ios addon OUT --metal BUNDLE --camera CAMERA_DIR`
 writes `OUT` and `OUT.cdhashes` including `camera/MediaCapture/H9ISP.mediacapture`.
-Use `--merge` to preserve unrelated payloads, including GL, compatibility and
-`oneios/` services. `--replace` permits collisions and replaces all `camera/`
-when updating it. [Phone staging and rollback](phone-staging-flow.md)
+[Merge the existing sidecar](../tools/oneios-tool/commands/ios.md#boot-add-ons) with
+`--merge FILE` to keep unrelated GL, compatibility and `oneios/` payloads.
+With `--replace`, supply each affected `addons/NAME.bundle/` in full. The builder
+drops all old members, including names absent from the replacement. Updating the
+camera this way also replaces the entire `camera/` tree. [Phone staging and rollback](phone-staging-flow.md)
 require separate authorization. `phone addon FILE` replaces the entire
 sidecar. Back up both add-on and owner trust first. Removal alone cannot
 restore trust. Never replace `data.seed` to update a plug-in.

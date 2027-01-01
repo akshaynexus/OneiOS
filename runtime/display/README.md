@@ -316,8 +316,10 @@ First confirm that xnuhost is still flushing and return has not begun.
 [Replacement options](../../tools/oneios-tool/crates/oneios-phone/src/session.rs)
 `--lib PATH` and `--dex PATH` **install files**. They require separate
 authorization. They check local types and SHA-256 against staged copies,
-update `runtime.sha256` and `runtime.ids` and affect future preflight.
-Preserve originals. Reverting to a complete matching runtime package after
+update `runtime.sha256` and any existing `runtime.ids` and affect future preflight.
+Preserve originals. Each replacement can persist even if the next write or
+[restart](../../tools/oneios-tool/commands/session.md#restart-the-display-helper) fails.
+Check both files and the lists before retrying. Reverting to a complete matching runtime package after
 return is a separate staging operation. Historical restart testing used
 a stand-in phone.
 
