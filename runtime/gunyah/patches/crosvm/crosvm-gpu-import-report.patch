@@ -1,0 +1,32 @@
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -114,13 +114,24 @@
+ }
+ 
+ /// Falling back to the CPU copy path costs a full-frame copy on every present, and every way
+-/// into it used to be silent. Say why, once, so a display backend that quietly refuses the
+-/// import is visible instead of just slow.
++/// into it used to be silent. Say why, once per distinct reason (up to a handful), so a display
++/// backend that quietly refuses the import is visible instead of just slow -- the first failure
++/// on a boot (the firmware's 2D frame) is not the one that decides whether the compositor's
++/// guest-pool scanout can be imported.
+ fn note_no_import(reason: &str) {
+-    static LOGGED: AtomicBool = AtomicBool::new(false);
+-    if !LOGGED.swap(true, Ordering::Relaxed) {
+-        base::warn!("zero-copy display import unavailable ({reason}); using CPU copy");
++    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
++    let mut seen = match SEEN.lock() {
++        Ok(seen) => seen,
++        Err(_) => return,
++    };
++    if seen.iter().any(|r| r == reason) {
++        return;
+     }
++    if seen.len() >= 8 {
++        return;
++    }
++    seen.push(reason.to_owned());
++    base::warn!("zero-copy display import unavailable ({reason}); using CPU copy");
+ }
+ 
+ /// Take the rutabaga transfer_read path for scanouts instead of mapping the exported blob.

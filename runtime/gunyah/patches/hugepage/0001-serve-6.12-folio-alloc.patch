@@ -1,0 +1,135 @@
+diff --git a/parts/gh_hooks.c.inc b/parts/gh_hooks.c.inc
+index 9c5b3ca..ceb6dff 100644
+--- a/parts/gh_hooks.c.inc
++++ b/parts/gh_hooks.c.inc
+@@ -18,8 +18,9 @@ module_param_named(vm_destroy_sym, gh_vm_destroy_sym, charp, 0400);
+ module_param_named(vm_reclaim_sym, gh_vm_reclaim_sym, charp, 0400);
+ 
+ static struct kretprobe gh_kretp;
++static struct kretprobe gh_kretp_folio;
+ static struct kprobe gh_vm_create_kp, gh_vm_destroy_kp, gh_vm_reclaim_kp;
+-static bool gh_hook_active, gh_detect_active, gh_destroy_active, gh_reclaim_active;
++static bool gh_hook_active, gh_folio_hook_active, gh_detect_active, gh_destroy_active, gh_reclaim_active;
+ static struct tracepoint *gh_free_tp, *gh_exit_tp;
+ static bool gh_free_intercept_active;
+ static DEFINE_MUTEX(gh_hook_mutex);
+@@ -116,6 +117,45 @@ static int gh_serve_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+ 	return 0;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++/* 6.12's __folio_alloc_noprof() inlines __alloc_pages_noprof() (page_alloc.c, same
++ * translation unit), so the kretprobe above never fires for khugepaged/THP faults
++ * (MADV_COLLAPSE, do_huge_pmd_anonymous_page -> vma_alloc_folio -> folio_alloc). This
++ * second probe on the exported __folio_alloc_noprof() catches that path and serves the
++ * pool page as the folio result. */
++static bool gh_page_is_served_pool(struct page *pg)
++{
++	u32 idx = gh_idx_of_pfn(page_to_pfn(pg));
++	struct gh_slot *s;
++
++	if (idx == GH_NIL)
++		return false;
++	s = gh_slot_at(idx);
++	return s && GH_READ_ONCE(s->state) == GH_SERVED;
++}
++
++static int gh_serve_ret_folio(struct kretprobe_instance *ri, struct pt_regs *regs)
++{
++	struct page *orig, *pool_page;
++
++	orig = (struct page *)regs_return_value(regs);
++	/* If __alloc_pages_noprof() was not inlined here, the inner hook already served
++	 * a pool page; leave it (its caller's page_rmappable_folio() still runs). */
++	if (orig && gh_page_is_served_pool(orig))
++		return 0;
++	pool_page = gh_pool_avail_to_served(current->mm, current->tgid);
++	if (!pool_page)
++		return 0;
++	if (folio_test_large((struct folio *)pool_page))
++		folio_set_large_rmappable((struct folio *)pool_page);
++	regs_set_return_value(regs, (unsigned long)pool_page);
++	atomic_long_inc(&gh_dbg_total_served);
++	if (orig)
++		__free_pages(orig, GH_PAGE_ORDER);	/* not in table, no bookkeeping */
++	return 0;
++}
++#endif
++
+ /* ── VM create / destroy / unshare kprobes ─────────────── */
+ static int gh_vm_create_pre(struct kprobe *p, struct pt_regs *regs)
+ {
+@@ -194,6 +234,29 @@ static int gh_register_kretp(void)
+ 	}
+ 	return ret;
+ }
++static int gh_register_folio_kretp(void)
++{
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++	static const char * const syms[] = {
++		"__folio_alloc_noprof", "__folio_alloc", NULL,
++	};
++	int i, ret = -ENOENT;
++
++	gh_kretp_folio.handler = gh_serve_ret_folio;
++	gh_kretp_folio.entry_handler = gh_serve_entry;
++	gh_kretp_folio.maxactive = 20;
++	for (i = 0; syms[i]; i++) {
++		gh_kretp_folio.kp.symbol_name = syms[i];
++		ret = register_kretprobe(&gh_kretp_folio);
++		if (ret == 0)
++			return 0;
++	}
++	return ret;
++#else
++	return -ENOENT;
++#endif
++}
++
+ static int gh_register_kprobe_any(struct kprobe *kp, int (*h)(struct kprobe *, struct pt_regs *),
+ 				  const char *override, const char * const *syms)
+ {
+@@ -223,6 +286,7 @@ static void gh_hooks_attach(void)
+ 
+ 	mutex_lock(&gh_hook_mutex);
+ 	gh_hook_active = (gh_register_kretp() == 0);
++	gh_folio_hook_active = (gh_register_folio_kretp() == 0);
+ 	gh_detect_active = (gh_register_kprobe_any(&gh_vm_create_kp, gh_vm_create_pre, gh_vm_create_sym, create_syms) == 0);
+ 	gh_destroy_active = (gh_register_kprobe_any(&gh_vm_destroy_kp, gh_vm_destroy_pre, gh_vm_destroy_sym, destroy_syms) == 0);
+ 	gh_reclaim_active = (gh_register_kprobe_any(&gh_vm_reclaim_kp, gh_vm_reclaim_pre, gh_vm_reclaim_sym, reclaim_syms) == 0);
+@@ -233,11 +297,13 @@ static void gh_hooks_attach(void)
+ 	pr_info("hooks: serve=%d create=%d destroy=%d reclaim=%d exit=%d free=%d\n",
+ 		gh_hook_active, gh_detect_active, gh_destroy_active,
+ 		gh_reclaim_active, gh_exit_tp != NULL, gh_free_intercept_active);
++	pr_info("hooks: folio_alloc=%d\n", gh_folio_hook_active);
+ }
+ static void gh_hooks_detach(void)	/* rmmod: hooks FIRST (§8) */
+ {
+ 	mutex_lock(&gh_hook_mutex);
+ 	if (gh_hook_active) { unregister_kretprobe(&gh_kretp); gh_hook_active = false; }
++	if (gh_folio_hook_active) { unregister_kretprobe(&gh_kretp_folio); gh_folio_hook_active = false; }
+ 	if (gh_detect_active) { unregister_kprobe(&gh_vm_create_kp); gh_detect_active = false; }
+ 	if (gh_destroy_active) { unregister_kprobe(&gh_vm_destroy_kp); gh_destroy_active = false; }
+ 	if (gh_reclaim_active) { unregister_kprobe(&gh_vm_reclaim_kp); gh_reclaim_active = false; }
+@@ -248,7 +314,7 @@ static void gh_hooks_detach(void)	/* rmmod: hooks FIRST (§8) */
+ 
+ /* ── hook_enable / reclaim_enable plumbing (§10) ───────── */
+ static int gh_reclaim_want = 1;			/* desired free-hook state */
+-bool gh_hooks_serve_active(void) { return gh_hook_active; }
++bool gh_hooks_serve_active(void) { return gh_hook_active || gh_folio_hook_active; }
+ bool gh_hooks_reclaim_active(void) { return gh_free_hook_active(); }
+ 
+ int gh_hooks_serve_set(int enable)		/* returns 0 / -errno */
+@@ -265,6 +331,12 @@ int gh_hooks_serve_set(int enable)		/* returns 0 / -errno */
+ 		unregister_kretprobe(&gh_kretp);
+ 		gh_hook_active = false;
+ 	}
++	if (enable && !gh_folio_hook_active) {
++		gh_folio_hook_active = (gh_register_folio_kretp() == 0);
++	} else if (!enable && gh_folio_hook_active) {
++		unregister_kretprobe(&gh_kretp_folio);
++		gh_folio_hook_active = false;
++	}
+ 	mutex_unlock(&gh_hook_mutex);
+ 	return ret;
+ }

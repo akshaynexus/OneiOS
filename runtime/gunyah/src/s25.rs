@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The Galaxy S25 Gunyah session's crosvm launch (the KMS session by Cris: crisazas/OneOS branch ios,
+//! The Galaxy S25 and S26 Ultra Gunyah session's crosvm launch (the KMS session by Cris: crisazas/OneOS branch ios,
 //! `ios/scripts/oneos-ios-kms.sh`): UEFI (`edk2-gunyah.fd`) boots DarwinBoot from the EFI disk, the iOS images are
 //! virtio-mmio blocks, the guest's GPU scans out directly on the panel (`--kms-display`), and the host bridges of
 //! `oneios-gunyah hw-bridge` and `wifi-bridge` are attached when they are ready.
@@ -10,6 +10,28 @@
 //! vCPU tables for the script, so each value has one home.
 
 use std::path::{Path, PathBuf};
+
+/// The phone's SoC: the host CPU layout, the clock tables and the GPU differ between the Galaxy S25
+/// (SM8750) and the Galaxy S26 Ultra (SM8850). The phone's `ro.soc.model` names it; the session script passes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Soc {
+    /// The Galaxy S25 family's SM8750 (two clusters of four, Prime cores last).
+    #[default]
+    Sm8750,
+    /// The Galaxy S26 Ultra's SM8850 (two clusters: six cores, then two Prime cores).
+    Sm8850,
+}
+
+impl Soc {
+    /// `sm8750`/`SM8750` or `sm8850`/`SM8850` (the phone's `ro.soc.model`).
+    pub fn parse(name: &str) -> Option<Soc> {
+        Some(match name {
+            "sm8750" | "SM8750" => Soc::Sm8750,
+            "sm8850" | "SM8850" => Soc::Sm8850,
+            _ => return None,
+        })
+    }
+}
 
 /// One thermal profile: crosvm's clock-hold environment and the session's CPU/GPU caps per thermal level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,10 +47,12 @@ pub struct Thermal {
     pub battery_mc: [u32; 4],
 }
 
-/// `auto` (full clocks, XNU CLPC by virt-cpufreq), `cool` or `max`.
-pub fn thermal(name: &str) -> Option<Thermal> {
-    Some(match name {
-        "auto" => Thermal {
+/// `auto` (full clocks, XNU CLPC by virt-cpufreq), `cool` or `max`, for the phone's SoC. Every clock is one the
+/// phone's own `scaling_available_frequencies` / `gpu_freq_table` lists; the battery levels keep the emergency stop
+/// far below the 55 C safeguard.
+pub fn thermal(soc: Soc, name: &str) -> Option<Thermal> {
+    Some(match (soc, name) {
+        (Soc::Sm8750, "auto") => Thermal {
             nctx_pwr_constraint: 0,
             nctx_pwr_enter: 200,
             nctx_pwr_hold_ms: 95,
@@ -42,7 +66,7 @@ pub fn thermal(name: &str) -> Option<Thermal> {
             ],
             battery_mc: [41500, 44500, 46500, 48500],
         },
-        "cool" => Thermal {
+        (Soc::Sm8750, "cool") => Thermal {
             nctx_pwr_constraint: 0,
             nctx_pwr_enter: 350,
             nctx_pwr_hold_ms: 95,
@@ -56,7 +80,7 @@ pub fn thermal(name: &str) -> Option<Thermal> {
             ],
             battery_mc: [41000, 44000, 46000, 48000],
         },
-        "max" => Thermal {
+        (Soc::Sm8750, "max") => Thermal {
             nctx_pwr_constraint: 0,
             nctx_pwr_enter: 130,
             nctx_pwr_hold_ms: 150,
@@ -70,21 +94,73 @@ pub fn thermal(name: &str) -> Option<Thermal> {
             ],
             battery_mc: [46000, 48000, 49500, 51000],
         },
+        // SM8850 (Galaxy S26 Ultra): policy0 cpu0-5 384 MHz..3628.8 MHz, policy6 cpu6-7 768 MHz..4396.8 MHz
+        // (4742.4 MHz is the boost ceiling, not a scaling_available frequency), GPU 160..1300 MHz.
+        (Soc::Sm8850, "auto") => Thermal {
+            nctx_pwr_constraint: 0,
+            nctx_pwr_enter: 200,
+            nctx_pwr_hold_ms: 95,
+            drm2kgsl_pwr_min_rate: 12,
+            drm2kgsl_uclamp_min: 768,
+            levels: [
+                (3628800, 4396800, 1300),
+                (3187200, 3974400, 1100),
+                (2745600, 3398400, 902),
+                (2227200, 2880000, 726),
+            ],
+            battery_mc: [41500, 44500, 46500, 48500],
+        },
+        (Soc::Sm8850, "cool") => Thermal {
+            nctx_pwr_constraint: 0,
+            nctx_pwr_enter: 350,
+            nctx_pwr_hold_ms: 95,
+            drm2kgsl_pwr_min_rate: 150,
+            drm2kgsl_uclamp_min: 256,
+            levels: [
+                (3187200, 3974400, 1100),
+                (2745600, 3398400, 902),
+                (2227200, 2880000, 726),
+                (1785600, 2438400, 578),
+            ],
+            battery_mc: [41000, 44000, 46000, 48000],
+        },
+        (Soc::Sm8850, "max") => Thermal {
+            nctx_pwr_constraint: 0,
+            nctx_pwr_enter: 130,
+            nctx_pwr_hold_ms: 150,
+            drm2kgsl_pwr_min_rate: 0,
+            drm2kgsl_uclamp_min: 1024,
+            levels: [
+                (3628800, 4396800, 1300),
+                (3398400, 4262400, 1200),
+                (3187200, 3974400, 1100),
+                (2745600, 3398400, 902),
+            ],
+            battery_mc: [46000, 48000, 49500, 51000],
+        },
         _ => return None,
     })
 }
 
-/// The vCPU layout for 4, 6 or 8 vCPUs on SM8750 (two clusters, Prime cores first): crosvm's `--cpu-capacity`, its
-/// `--cpu-cluster` groups, and the default `--cpu-affinity`.
-pub fn topology(vcpus: u32) -> Option<(&'static str, &'static [&'static str], &'static str)> {
-    Some(match vcpus {
-        8 => (
+/// The vCPU layout for 4, 6 or 8 vCPUs on the phone's SoC: crosvm's `--cpu-capacity`, its `--cpu-cluster`
+/// groups, and the default `--cpu-affinity` (the Prime cores first where the topology has them).
+pub fn topology(soc: Soc, vcpus: u32) -> Option<(&'static str, &'static [&'static str], &'static str)> {
+    Some(match (soc, vcpus) {
+        (Soc::Sm8750, 8) => (
             "0=512,1=512,2=512,3=512,4=1024,5=1024,6=1024,7=1024",
             &["0,1,2,3", "4,5,6,7"],
             "0=0:1=1:2=2:3=3:4=6:5=7:6=4:7=5",
         ),
-        6 => ("0=512,1=512,2=512,3=1024,4=1024,5=1024", &["0,1,2", "3,4,5"], "0=0:1=1:2=2:3=6:4=7:5=4"),
-        4 => ("0=512,1=512,2=1024,3=1024", &["0,1", "2,3"], "0=2:1=3:2=6:3=7"),
+        (Soc::Sm8750, 6) => ("0=512,1=512,2=512,3=1024,4=1024,5=1024", &["0,1,2", "3,4,5"], "0=0:1=1:2=2:3=6:4=7:5=4"),
+        (Soc::Sm8750, 4) => ("0=512,1=512,2=1024,3=1024", &["0,1", "2,3"], "0=2:1=3:2=6:3=7"),
+        // SM8850: cpu0-5 (one cluster, capacity 741 each), cpu6-7 (the Prime cluster, capacity 1024).
+        (Soc::Sm8850, 8) => (
+            "0=512,1=512,2=512,3=512,4=512,5=512,6=1024,7=1024",
+            &["0,1,2,3,4,5", "6,7"],
+            "0=0:1=1:2=2:3=3:4=4:5=5:6=6:7=7",
+        ),
+        (Soc::Sm8850, 6) => ("0=512,1=512,2=512,3=512,4=1024,5=1024", &["0,1,2,3", "4,5"], "0=0:1=1:2=2:3=3:4=6:5=7"),
+        (Soc::Sm8850, 4) => ("0=512,1=512,2=1024,3=1024", &["0,1", "2,3"], "0=0:1=1:2=6:3=7"),
         _ => return None,
     })
 }
@@ -99,6 +175,8 @@ pub struct Launch {
     pub firmware: Option<PathBuf>,
     pub mem_mib: u64,
     pub vcpus: u32,
+    /// The phone's SoC: the thermal and vCPU tables and the default `--cpu-affinity` follow it.
+    pub soc: Soc,
     /// `auto`, `none` or crosvm's `--cpu-affinity` value.
     pub cpu_affinity: String,
     pub thermal: String,
@@ -124,6 +202,7 @@ impl Default for Launch {
             firmware: None,
             mem_mib: 0,
             vcpus: 8,
+            soc: Soc::Sm8750,
             cpu_affinity: "auto".into(),
             thermal: "auto".into(),
             planes: "single".into(),
@@ -159,9 +238,9 @@ pub fn plan(
 ) -> Result<Plan, String> {
     let st = |name: &str| l.stage.join(name);
     let s = |p: PathBuf| p.display().to_string();
-    let th = thermal(&l.thermal).ok_or_else(|| format!("thermal '{}' is not auto, cool or max", l.thermal))?;
+    let th = thermal(l.soc, &l.thermal).ok_or_else(|| format!("thermal '{}' is not auto, cool or max", l.thermal))?;
     let (capacity, clusters, default_affinity) =
-        topology(l.vcpus).ok_or_else(|| format!("vCPUs {} is not 4, 6 or 8", l.vcpus))?;
+        topology(l.soc, l.vcpus).ok_or_else(|| format!("vCPUs {} is not 4, 6 or 8", l.vcpus))?;
     if l.mem_mib < 1024 {
         return Err(format!("guest RAM {} MiB is below 1024 MiB", l.mem_mib));
     }
@@ -314,9 +393,10 @@ pub fn plan(
 }
 
 /// `oneios-gunyah profile THERMAL VCPUS`: the tables as shell assignments for `oneios_gunyah.sh`.
-pub fn profile_vars(thermal_name: &str, vcpus: u32) -> Result<String, String> {
-    let th = thermal(thermal_name).ok_or_else(|| format!("thermal '{thermal_name}' is not auto, cool or max"))?;
-    let (capacity, clusters, affinity) = topology(vcpus).ok_or_else(|| format!("vCPUs {vcpus} is not 4, 6 or 8"))?;
+pub fn profile_vars(soc: Soc, thermal_name: &str, vcpus: u32) -> Result<String, String> {
+    let th = thermal(soc, thermal_name).ok_or_else(|| format!("thermal '{thermal_name}' is not auto, cool or max"))?;
+    let (capacity, clusters, affinity) =
+        topology(soc, vcpus).ok_or_else(|| format!("vCPUs {vcpus} is not 4, 6 or 8"))?;
     let mut out = String::new();
     for (i, (p0, p6, gpu)) in th.levels.iter().enumerate() {
         out.push_str(&format!("CPU_L{i}_P0={p0}\nCPU_L{i}_P6={p6}\nGPU_L{i}_MHZ={gpu}\n"));
@@ -335,10 +415,11 @@ pub fn profile_vars(thermal_name: &str, vcpus: u32) -> Result<String, String> {
 }
 
 fn usage() -> &'static str {
-    "usage: oneios-gunyah launch --stage DIR --crosvm FILE [--firmware FILE] --mem MIB [--cpus 4|6|8] [--cpu-affinity auto|none|SPEC]\n\
-     \x20      [--thermal auto|cool|max] [--planes single|split] [--guest-size WxH] [--parcel-mb N] [--media-pool-mb N]\n\
-     \x20      [--no-audio] [--no-media] [--direct-io] [--io-uring] [--touch DEV] [--wifi-tap NAME] [--dry-run]\n\
-     \x20      oneios-gunyah profile THERMAL VCPUS\n"
+    "usage: oneios-gunyah launch --stage DIR --crosvm FILE [--firmware FILE] --mem MIB [--cpus 4|6|8] [--soc sm8750|sm8850]\n\
+     \x20      [--cpu-affinity auto|none|SPEC] [--thermal auto|cool|max] [--planes single|split] [--guest-size WxH]\n\
+     \x20      [--parcel-mb N] [--media-pool-mb N] [--no-audio] [--no-media] [--direct-io] [--io-uring] [--touch DEV]\n\
+     \x20      [--wifi-tap NAME] [--dry-run]\n\
+     \x20      oneios-gunyah profile THERMAL VCPUS [sm8750|sm8850]\n"
 }
 
 fn parse(args: Vec<String>) -> Result<(Launch, bool), String> {
@@ -354,6 +435,7 @@ fn parse(args: Vec<String>) -> Result<(Launch, bool), String> {
             "--firmware" => l.firmware = Some(PathBuf::from(v()?)),
             "--mem" => l.mem_mib = num(v()?)?,
             "--cpus" => l.vcpus = num(v()?)? as u32,
+            "--soc" => l.soc = Soc::parse(&v()?).ok_or_else(|| "soc is sm8750 or sm8850".to_string())?,
             "--cpu-affinity" => l.cpu_affinity = v()?,
             "--thermal" => l.thermal = v()?,
             "--planes" => l.planes = v()?,
@@ -418,7 +500,17 @@ pub fn run_launch(args: Vec<String>) -> i32 {
 pub fn run_profile(args: Vec<String>) -> i32 {
     let thermal_name = args.first().map(String::as_str).unwrap_or("auto");
     let vcpus = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(8);
-    match profile_vars(thermal_name, vcpus) {
+    let soc = match args.get(2) {
+        None => Soc::Sm8750,
+        Some(name) => match Soc::parse(name) {
+            Some(soc) => soc,
+            None => {
+                eprintln!("oneios-gunyah profile: soc '{name}' is not sm8750 or sm8850");
+                return crate::EXIT_REFUSED;
+            }
+        },
+    };
+    match profile_vars(soc, thermal_name, vcpus) {
         Ok(text) => {
             print!("{text}");
             crate::EXIT_OK
@@ -510,6 +602,7 @@ mod tests {
         assert!(ok(&Launch { thermal: "hot".into(), ..launch() }).is_err());
         assert!(ok(&Launch { planes: "auto".into(), ..launch() }).is_err());
         assert!(ok(&Launch { mem_mib: 512, ..launch() }).is_err());
+        assert!(parse(vec!["--soc".into(), "bogus".into()]).is_err());
         assert!(plan(&launch(), &|_| false, &|_| None).unwrap_err().contains("not staged"));
         // A malformed MAC leaves the network out.
         let files = staged(&["wifi.ready"]);
@@ -519,7 +612,7 @@ mod tests {
 
     #[test]
     fn profile_prints_one_table() {
-        let v = profile_vars("cool", 6).unwrap();
+        let v = profile_vars(Soc::Sm8750, "cool", 6).unwrap();
         assert!(
             v.contains("CPU_L0_P0=2745600\n")
                 && v.contains("GPU_L3_MHZ=389\n")
@@ -528,7 +621,24 @@ mod tests {
         assert!(
             v.contains("CPU_CLUSTERS='0,1,2 3,4,5'\n") && v.contains("CPU_AFFINITY_AUTO='0=0:1=1:2=2:3=6:4=7:5=4'\n")
         );
-        assert!(profile_vars("x", 8).is_err() && profile_vars("auto", 7).is_err());
+        assert!(profile_vars(Soc::Sm8750, "x", 8).is_err() && profile_vars(Soc::Sm8750, "auto", 7).is_err());
+    }
+
+    #[test]
+    fn the_s26_ultra_uses_its_own_soc_tables() {
+        let files = staged(&[]);
+        let p = plan(&Launch { soc: Soc::Sm8850, ..launch() }, &|f| files.contains(f), &|_| None).unwrap();
+        let a = joined(&p);
+        assert!(a.contains("--cpu-capacity 0=512,1=512,2=512,3=512,4=512,5=512,6=1024,7=1024"));
+        assert!(
+            a.contains("--cpu-cluster 0,1,2,3,4,5 --cpu-cluster 6,7 --cpu-affinity 0=0:1=1:2=2:3=3:4=4:5=5:6=6:7=7")
+        );
+        let v = profile_vars(Soc::Sm8850, "auto", 8).unwrap();
+        assert!(v.contains("CPU_L0_P0=3628800\n") && v.contains("CPU_L0_P6=4396800\n"));
+        assert!(v.contains("GPU_L0_MHZ=1300\n") && v.contains("GPU_L3_MHZ=726\n"));
+        assert!(profile_vars(Soc::Sm8850, "auto", 5).is_err());
+        assert_eq!(Soc::parse("SM8850"), Some(Soc::Sm8850));
+        assert_eq!(Soc::parse("m3q"), None);
     }
 
     #[test]
@@ -542,6 +652,7 @@ mod tests {
         assert!(
             dry && !l.audio && l.vcpus == 4 && l.guest_width == 1320 && l.guest_height == 2868 && l.mem_mib == 4096
         );
+        assert_eq!(l.soc, Soc::Sm8750);
         assert!(parse(vec!["--bogus".into()]).is_err());
     }
 }
