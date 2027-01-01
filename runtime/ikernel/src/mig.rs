@@ -612,6 +612,31 @@ pub fn serve(
     let mut r = Reply::new(rq, out, cap);
     let n = out_size;
     let mut buf = [0i32; 128];
+    // kobj_data is a task slot only on a task port. Other port kinds
+    // routinely carry the same numbers (eventlink end zero, for example).
+    if matches!(
+        rq.id,
+        MIG_task_get_special_port_from_user
+            | MIG_task_set_special_port_from_user
+            | MIG_mach_ports_register
+            | MIG_mach_ports_lookup
+            | MIG_task_suspend
+            | MIG_task_resume
+            | MIG_mach_vm_map
+            | MIG_vm_remap
+            | MIG_mach_vm_remap
+            | MIG_vm_remap_new
+            | MIG_mach_vm_remap_new
+            | MIG_mach_vm_copy
+            | MIG_mach_vm_allocate
+            | MIG_mach_vm_deallocate
+            | MIG_mach_vm_protect
+            | MIG_mach_port_extract_right
+    ) && (kind != Kobj::kTask || rq.kobj_data >= ipc::kMaxTasks as u64)
+    {
+        *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+        return 0;
+    }
     match rq.id {
         MIG_host_processor_info => {
             *n = if matches!(kind, Kobj::kHost | Kobj::kHostPriv) && rq.data_size >= 4 {
@@ -1962,6 +1987,33 @@ mod tests {
         assert_eq!(words[5], id + 100);
         assert_eq!(words[1], n);
         words[..n as usize / 4].to_vec()
+    }
+
+    #[test]
+    fn task_operations_do_not_treat_unrelated_port_data_as_a_task_slot() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        let task = ipc::current_task() as u64;
+        for id in [
+            MIG_task_get_special_port_from_user,
+            MIG_task_set_special_port_from_user,
+            MIG_mach_ports_register,
+            MIG_mach_ports_lookup,
+            MIG_task_resume,
+            MIG_task_suspend,
+            MIG_mach_vm_map,
+            MIG_mach_vm_remap,
+            MIG_vm_remap_new,
+            MIG_mach_port_extract_right,
+        ] {
+            for kind in [Kobj::kEventlink, Kobj::kMemEntry, Kobj::kFileport] {
+                assert_eq!(&wire_reply(id, kind, task, &[1])[8..], &[KERN_INVALID_ARGUMENT as u32]);
+            }
+        }
+        let got = wire_reply(MIG_task_get_special_port_from_user, Kobj::kTask, task, &[1]);
+        assert_eq!((got[6], got[7], (got[9] >> 16) & 255), (1, ipc::kTaskName, MACH_MSG_TYPE_MOVE_SEND));
+        ipc::port_deallocate(got[7]);
     }
 
     #[test]
