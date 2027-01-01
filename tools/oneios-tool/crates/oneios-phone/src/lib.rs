@@ -993,9 +993,16 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
         Command::Screenshot { local: true, .. } => snapshot::local(),
-        Command::Screenshot { out: Some(out), photos, .. } => screenshot::validate_out(&out)
-            .and_then(|()| Adb::connect(serial))
-            .and_then(|adb| if photos { screenshot::run(&adb, &out) } else { snapshot::run(&adb, &out) }),
+        Command::Screenshot { out: Some(out), photos, .. } => {
+            screenshot::validate_out(&out).and_then(|()| Adb::connect(serial)).and_then(|adb| {
+                if photos {
+                    return screenshot::run(&adb, &out);
+                }
+                let (width, height) = snapshot::run(&adb, &out)?;
+                println!("Screen snapshot saved to {} ({width}x{height} sRGB).", out.display());
+                Ok(())
+            })
+        }
         Command::Screenshot { out: None, .. } => unreachable!("clap requires --out on the host"),
         Command::CameraModes { backend } => Adb::connect(serial).and_then(|adb| {
             let script = camera_modes_script(&backend)?;

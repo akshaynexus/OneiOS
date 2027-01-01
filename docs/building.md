@@ -2245,7 +2245,8 @@ $T phone screenshot --out out/private/shot.png  # private PNG from an awake, upr
 $T phone screenshot --photos --out out/private/shot.png  # guest gesture capture, original stays in iOS Photos
 $T phone benchmark apple-account run out/private/account-check  # one test from the focused manual sign-in form on the S24 Ultra
 $T phone benchmark apple-account collect out/private/account-check  # scoped logs after Settings responds
-$T phone benchmark apple-music out/bench-radio --mode radio --tap-xy 18,19 --wait-secs 6  # fast Radio/stream check (cached uuidtext, direct GPU snapshot)
+$T phone benchmark apple-music out/bench-radio --mode radio --tap-xy 18,19  # 12 s window and direct GPU snapshot
+$T phone benchmark apple-music --analyze out/bench-radio --mode radio --json  # offline verdict from saved logs
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
@@ -3134,6 +3135,16 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 See [native restart and temporary patches](#restart-native-ios-while-one-ui-stays-stopped) for `phone restart-ios`.
 For stopped native speaker settings see [phone controls](#6-on-the-phone).
+The [Apple Music benchmark](phone-benchmark.md#apple-music-radio-and-stream-check)
+requires a playing state from Music and a speaker report with played frames and
+a nonzero guest PCM peak. Use `--mode observe` for a capture without taps.
+The CLI saves new MusicBridge entries in `bridge.log` when the log exists
+at the start of the run. Radio reports show the request error and its
+underlying causes. An explicit station failure or a callback with zero tracks
+fails the request check even if another request in the same window succeeds.
+The summary prioritizes a direct station failure or native player error
+13 or 20 over a concurrent header warning. All failed checks remain visible.
+A queue replacement only clears when that Music process later reports playing.
 
 Use UTF-8 for paths in build environment variables. On startup, `oneios-tool`
 drops variables with invalid UTF-8 names and replaces invalid bytes in values

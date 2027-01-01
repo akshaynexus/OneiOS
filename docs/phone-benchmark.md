@@ -39,40 +39,128 @@ observed in that window. Check the Settings dialog for the user-facing result.
 
 ## Apple Music radio and stream check
 
-On a live iKernel session with Apple Music open, `benchmark apple-music` runs a
-fast fix-and-verify check for Radio or catalog stream playback without pulling a
-full log archive:
+Open Apple Music in a live iKernel session. Select the Radio tab for the
+station check or queue a song for the stream check. Use a fresh, private
+output directory for each run.
 
 ```sh
-oneios-tool phone --serial SERIAL benchmark apple-music out/bench-radio --mode radio --tap-xy 18,19 --wait-secs 6
-oneios-tool phone --serial SERIAL benchmark apple-music out/bench-stream --mode stream --tap-xy 79,88.5 --wait-secs 6
-oneios-tool phone --serial SERIAL benchmark apple-music out/bench-obs --mode observe --wait-secs 4
-oneios-tool phone benchmark apple-music --analyze out/bench-radio [--json]
+oneios-tool phone --serial SERIAL benchmark apple-music out/bench-radio --mode radio
+oneios-tool phone --serial SERIAL benchmark apple-music out/bench-stream --mode stream
+oneios-tool phone --serial SERIAL benchmark apple-music out/bench-obs --mode observe --no-screenshots
+oneios-tool phone benchmark apple-music --analyze out/bench-radio --mode radio --json
 ```
 
-Options: `--mode radio|stream|observe` (default `radio`), `--tap-xy X,Y`
-(screen percentage; defaults `18,19` for `radio` and `79,88.5` for `stream`),
-`--dismiss-alert` (tap OK at `50,55.5` first), `--wait-secs N` (`1..=30`,
-default `4`), `--dyld-cache MAIN` (auto-detected if present), `--no-screenshots`
-(screenshots use the direct GPU framebuffer snapshot, never `--photos`), and
-`--json`.
+Radio is the default mode. The tap coordinates are screen percentages, `18,19`
+for Radio and `79,88.5` for stream. Override them with `--tap-xy X,Y` or use
+`--dismiss-alert` to tap OK at `50,55.5` first. Observe mode rejects both tap
+options. The CLI captures a direct GPU snapshot unless you pass `--no-screenshots`.
+`--json` writes one verdict to stdout. A failed check exits nonzero.
 
-Before tapping, the command batches the session PID, `oneios-sapd.log` and
-`xnuhost.log` byte offsets, phone UTC clock, and `sapd /health` into a single
-ADB call. After the wait window, it pulls only the newest `.tracev3` files from
+Radio tiles can move. Check the grid with `oneios-tool phone screenshot --out
+out/private/radio-grid.png` first. On the S24 Ultra on 2027-01-01 the default
+tap selected Club. Apple Music 1 was the center tile at `--tap-xy 50,19`.
+
+The default window is 12 seconds because the speaker reports every 10 seconds
+and when it stops. `--wait-secs N` accepts 1 through 30 seconds. Shorter runs
+can miss the speaker report. `playback_active` requires both of these signals
+in the captured logs, with no playback errors.
+
+- The last recognized player state from Music is playing.
+- The speaker report shows played frames and a nonzero guest PCM peak.
+
+Music sometimes cancels the previous queue as it switches tracks. A recognized
+`MPCEnginePlayerError Code=8` cancellation with the exact `[Queue replaced]`
+reason clears only when the same Music process subsequently reports playing.
+An unresolved cancellation, a mixed error, a different process or a later idle
+state still fails the check. A direct station failure or a native player error
+13 (asset load) or 20 (lease prevention) takes precedence over an AMD header
+warning in the summary. The warning still fails its own check. An asset error
+alone does not imply that Music displayed “Sign-In Required”.
+
+Microphone input, a successful request, a synthetic lease response and a
+requested playback rate do not establish playback. A failed check can mean a
+signal was missing from the capture. The speaker report covers all guest audio
+and cannot establish what was audible at the device.
+
+The command records the session PID, phone UTC clock, service health and starting
+offsets for the host, service and MusicBridge logs in one ADB call. When the
+MusicBridge log exists at the start, the CLI saves new entries in `bridge.log`.
+`phone log --file musicbridge` selects the newest regular
+`<UUID>/tmp/oneios-music-bridge.log` under the native app data directory and
+rejects symlinks. A Radio request failure there supplies the domain, code
+and up to two underlying errors even if `ioslog.txt` is empty. A station
+failure or a callback with no tracks fails the request check even when a
+different request in the same window succeeds. A positive track count alone
+cannot establish playback. Offline analysis accepts older captures without
+`bridge.log` and leaves the original reports unchanged.
+
+After the wait window, the CLI pulls only the newest `.tracev3` files from
 both `diagnostics/Persist` and `diagnostics/Special` and caches `uuidtext/`
 locally per live session PID under `<out_parent>/.oneios-uuidtext-cache/<pid>/`
-(symlinked into `native/db/uuidtext`), then decodes only Music, FairPlay,
-`lskd`, and audio processes since the start timestamp. It classifies
-`sapd_health`, `fairplay_mach`, `amd_headers`, `radio_get_tracks`, `lskd_drm`
-(`SIGILL` and premature `exit(...)`), and `playback_active` (excluding
-microphone-only audio lines).
+(symlinked into `native/db/uuidtext`), then decodes selected processes since
+the start timestamp. Use `--dyld-cache MAIN` to supply a local cache for
+string recovery if the default cache is unavailable.
 
 On the Galaxy S24 Ultra (`SM-S928B`, iKernel iOS 27.3 `24C69`), a cold run
 transferred ~90 MB in ~19 s; subsequent runs in the same boot session reused the
 cached `uuidtext/` tree and transferred ~6 MB in ~10.8 s total (including a 6 s
-playback wait). Host unit tests (`cargo test -p oneios-phone` `apple_music` and
-`pulllog::native`) cover the offline classifier and window-pull cache layout.
+playback wait). Run `cargo test -p oneios-phone` from `tools/oneios-tool` to
+check the classifier, file handling and window-pull cache layout.
+
+On 2027-01-01, offline replay of 13 Radio, seven stream and one observe
+capture removed two false `playback_active` passes based on microphone input.
+All 21 overall verdicts remained failures. A separate 12-second observe run
+on the S24 Ultra (iKernel, `24C69`) produced a single JSON verdict identical
+to the saved report. It recorded no playing state or nonzero speaker PCM.
+That run issued no taps and did not test Radio or Library playback.
+
+On the same device, [two live Radio tests](userland.md#apple-music-subscription-lookup-on-the-s24-ultra)
+failed at request construction with `ICError -7501` and underlying
+`ICFairPlayError -42003`. For Apple Music 1 (`--tap-xy 50,19`), the
+callback error appeared in `bridge.log` while `ioslog.txt` was empty.
+A subsequent `phone pull-log out/private/radio-session --native` with the
+local `--dyld-cache MAIN` recovered the matching Music error. For Club
+(`--dismiss-alert` and the default tap), both logs showed the error
+within the 12-second window.
+
+After installing the [Radio observer](userland.md#apple-music-subscription-lookup-on-the-s24-ultra),
+the same two taps returned the same station IDs and error chain. The first
+short capture included a header generation error (`-45061`). The Club
+capture missed it. Replaying the matching 12-second Music windows from a
+later full log showed this error for both stations. A check saying no
+errors were observed describes only the captured lines. A Library track
+and a New catalog track also failed the stream check.
+
+On the same S24 Ultra, a session-only iKernel update excluded the generic
+Store request handler from Music. The same two stations returned `-7501`
+with underlying `-42003`. After a full switch on 24C69, both station callbacks
+returned `ICFairPlayError -42018`. Apple Music Hits (`--tap-xy 81,19`) returned
+the same error after speaker recovery. Two subscription tracks returned player
+error 20. A Store purchase returned player error 13 and displayed “Sign-In
+Required”. The [speaker control](hardware.md#accounting-for-native-writes-during-recovery)
+played a 40-second WAV through the recovered mixer. None of these Music tests
+reached playback.
+
+With just the Radio observer loaded in Music, the same phone returned
+`ICError -7501` with underlying `ICFairPlayError -42003` for Apple Music 1,
+Club and two stations under International Broadcasters (Virgin Radio Italy
+and Nova 100). These stations all issued `ICRadioGetTracksRequest`. Use
+`--mode radio` for them. The Virgin Radio Italy run used `--mode stream`
+first, then `--analyze DIR --mode radio` identified the station failure
+from the saved callback. The Library and New tracks both returned error 20.
+Replaying all six captures in their original modes reproduced each verdict.
+
+After a full switch with the same update installed, Apple Music 1 and Hits
+returned `-42018` and both stream checks returned error 20. The four reports
+matched offline reanalysis apart from the elapsed time. The station error
+varied between a session restart and a full switch with both versions of the
+Music process policy. Record the boot method when comparing results.
+
+Two further 30-second checks after confirming an active subscription reproduced
+the failures. Apple Music 1 returned `-42018`. A different Library song went
+from preload to idle in 2.16 seconds with player error 20.
+
+## Other display workloads
 
 `--boot` starts a verified staged guest for idle or lock/wake, only at 38°C case or cooler, and requests and verifies One UI restoration on exit. Runs stop above 55°C case (40°C before 2026-12-12, raised by the owner; the runtime thermal steps and CPU cap still apply). Other phases require a running guest and a known portrait initial screen: Safari and apps start on Home, and Safari must have the test page preloaded. Audio starts on the prepared Safari page. Coordinates are screen percentages. Use the actual built command; no shell wrappers.
 
