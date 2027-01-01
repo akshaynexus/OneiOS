@@ -55,6 +55,10 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y meson ninja-build bison flex python3-mako python3-yaml
+          sudo apt-get install -y ninja-build bison flex python3-mako python3-yaml python3-pip
+          python3 -m pip install --user --break-system-packages 'meson==1.4.2'
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          test "$(meson --version)" = "1.4.2"
           scripts/setup/get-references.sh mesa-droidvm
           bash userland/metal-amd/gl/host-test.sh
