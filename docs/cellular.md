@@ -39,8 +39,10 @@ the return path available. Do not stop or reconfigure `rild` or `imsd`.
 ## Native radio eligibility
 
 Both engines require Takeover. `native-cellular=0` overrides even
-`s26-cellular=1` and `ONEIOS_IKERNEL_BASEBAND=1`. The latter requests an
-iKernel listener for debugging. It cannot by itself grant packet data.
+`s26-cellular=1` and `ONEIOS_IKERNEL_BASEBAND=1`. The environment override
+can start a **live modem bridge** and make physically matched S25 and S26 Ultra
+phones eligible for WDS. S23 Ultra, S24 Ultra and REDMAGIC also require explicit
+`native-cellular=1` for WDS. A simulated baseband or `wifi=cell` excludes it.
 `--baseband-socket` can name a path with no listener. Check
 `ikernel: baseband: disabled (<reason>)`. The app can show `Off (opt-in)`
 while `telemetry.json` retains `disabled`.

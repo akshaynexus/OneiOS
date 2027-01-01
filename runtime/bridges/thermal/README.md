@@ -63,9 +63,11 @@ outside the thermal lock.
 - File backends read each CPU/GPU/DDR zone's lowest passive trip at 60–129.9 °C
   and lowest hot/critical trip at 60–149.9 °C. Take the median of each across
   zones. This excludes Qualcomm's 135 °C passive placeholder.
-- `ONEIOS_THERMAL_SOC_TRIPS=1` raises heavy to passive + 10 °C and trapping to
-  hot − 5 °C (passive + 15 °C without a hot trip), with floors of 95 and 105 °C.
-  Passive 105 and hot 125 give 115 and 120 °C. `ONEIOS_THERMAL_SOC` takes precedence.
+- `ONEIOS_THERMAL_SOC_TRIPS=1` needs a valid passive trip. Heavy is passive + 10 °C.
+  For trapping, use hot − 5 °C only if it exceeds passive + 10 °C. Otherwise use
+  passive + 15 °C. Apply floors of 95 and 105 °C respectively. If trapping is
+  still no higher than heavy, use heavy + 5 °C. Passive 105 and hot 125 give
+  115 and 120 °C. `ONEIOS_THERMAL_SOC` takes precedence.
 - `ONEIOS_THERMAL_SOC_SAMPLES=1` through `4` selects the lowest of up to that
   many recent readings. Missing samples preserve the window. Check
   `thermal: the SoC rule:` for effective limits.

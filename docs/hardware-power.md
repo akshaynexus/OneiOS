@@ -27,7 +27,11 @@ over `battery.sock`. It waits up to 2 s for the first reading before launchd.
 | `charge_full`, `charge_full_design` | `NominalChargeCapacity`, `AppleRawMaxCapacity`, `DesignCapacity` | Convert ≥100000 µAh to mAh. Either can supply the other. Default 5000 mAh if both missing. |
 | Full mAh × percent / 100 | `AppleRawCurrentCapacity` | Integer mAh |
 | `cycle_count`, else Samsung `battery_cycle` | `CycleCount` | Default 0 |
-| Charge needed or remaining / current | `TimeRemaining` | Minutes to full at ≥50 mA or empty at ≤−25 mA. Unknown or over seven days maps to `0xFFFF`. |
+| 60 × needed or remaining mAh / absolute mA | `TimeRemaining` | Requires a present battery. Charging at ≥50 mA gives minutes to full, discharging at ≤−25 mA gives minutes to empty. Unknown or over seven days maps to `0xFFFF`. |
+
+The [wire format](../drivers/bridge/oneios_bridge_proto.h) uses `INT32_MIN`
+for unknown temperature, current and thermal readings, zero for unknown
+voltage and cycle count, and −1 for unknown minutes.
 
 The S24 Ultra on USB (2026-11-11) reported Full, 100%, 38.9 °C, 4294000 µV,
 5000000 µAh full and design, and `battery_cycle=1103`. `current_now=74` alone
@@ -74,7 +78,10 @@ a stricter cap active. The S26 junction policy recovers independently after
 `cpu-hw-trip-*` threshold nodes. Three failed GPU cap writes or readbacks
 under this policy request return. The [native safeguard](../runtime/xnuhost/src/ikernel_host/thermal_link.rs)
 also requests return at 55 °C and latches `uclamp.max=614` or lower across session
-threads. Keep both safeguards enabled.
+threads. If the battery sample is unknown, it tries the Treble temperature
+file. At the trip point a failed or missing return callback (including standalone
+GSI) sends `SIGTERM` to the supervisor itself for clean shutdown. Keep both
+safeguards enabled.
 
 The switch saves CPU floors, ceilings and GPU limits before stopping services.
 Samsung's `cpufreq_max_limit` holds a separate QoS request that can block a

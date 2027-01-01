@@ -155,9 +155,11 @@ runtime and configuration. `--image` replaces a whole image set.
 Choose **one** route from the [GSI reference](../tools/oneios-tool/commands/gsi.md).
 
 - **Live test.** `oneios-tool phone gsi standalone start` stops Android
-  and HWC without writing a partition. Check `standalone status`. Use
-  `oneios-tool phone gsi standalone stop` to restore Android, HWC and
-  saved backlight. Confirm the framework and panel recover.
+  and HWC without writing a partition. It can unblank the panel and raise
+  a backlight below 25% to half brightness. Check `standalone status`.
+  `oneios-tool phone gsi standalone stop` can force termination after 12 s.
+  It restarts HWC and Android and restores only a saved nonzero brightness.
+  Verify the framework and panel, especially if the display was dark.
 - **Fastboot.** For Android on A and a replaceable B, inspect
   `oneios-tool phone gsi flash --image out/treble/oneios-ikernel-27.3-gsi.img --slot b --dry-run`.
   Confirm the image separately. Removing `--dry-run` writes B and selects

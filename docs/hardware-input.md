@@ -81,9 +81,14 @@ settings to firmware. [Observed capabilities and status](https://github.com/aksh
    with a boot keyboard. Apple's IOHIDFamily and IOHIDEventDriver deliver
    `handleReportWithTime` scan times to backboardd. See [HID and latency](../kernel/patches/oneios-hosted/hid/README.md).
 
-Each axis maps to 0–32767 across the display (1440 × 3120 panel). The
-bottom 4% snaps to the edge for Home swipes. SpringBoard needs the edge
-flag. Letterboxing needs a separate offset.
+Each axis maps to 0–32767 on the S24 Ultra's 1440 × 3120 panel.
+Account for letterboxing separately. For SpringBoard edge gestures,
+[hosted NativeHidInput](../tools/oneios-tool/crates/oneios-kernel/src/staged/mod.rs)
+flags about 3 mm on each edge (54/1320 on X, 54/2868 on Y).
+[Native iKernel](../runtime/xnuhost/src/ikernel_host/touch.rs) snaps only
+the rotated DOWN position at the top and bottom (5 mm of 157 on SM-S948).
+MOVE stays raw and UP repeats the last position. Unknown panel height
+disables snapping.
 
 ### Firmware double-tap to wake
 
