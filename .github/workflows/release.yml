@@ -477,12 +477,15 @@ jobs:
     uses: ./.github/workflows/metal-plugin.yml
     with:
       reims_only: true
+      a55_radeon: true
       commit_sha: ${{ github.sha }}
       dispatch_id: ${{ github.run_id }}-${{ github.run_attempt }}
 
   a55-radeon:
     needs: [plan, reims-cache, reims]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    # Reims builds the A55 payload on its already-acquired Xcode runner. Keep this
+    # standalone job only for the verified-cache path, where Reims is skipped.
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true' }}
     # The iOS 16.5 A55/A56 guest uses a different RadeonSI Metal stack from the
     # iOS 27 Adreno plug-in. Build it on Xcode after Reims so only one Xcode job
     # waits for the hosted macOS runner at a time.
@@ -1317,7 +1320,7 @@ jobs:
 
   runtime-package:
     needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, a55-radeon, macos-guest]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) && needs.a55-radeon.result == 'success' }}
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) && (needs.reims.result == 'success' || needs.a55-radeon.result == 'success') }}
     runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
