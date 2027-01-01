@@ -1,25 +1,19 @@
-| `galaxy-s25-plus` | `SM-S936*`, `pa2q`, `SM8750` [F], platform `sun` [I] (Clysmic590/OneIOS-s25plus, 2026-11-29; record `profiles/host-galaxy-s25-plus-sm8750.toml`) | `panel-fallback=1440x3120@120`, `boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1`, `ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3` | [F] a QHD+ 1440x3120 panel up to 120 Hz (the fork's row had the base S25's 1080x2340: not taken); the built-in side keys as the base S25 [I]; the SoC rule as the S25 Ultra's [I]. Not taken: the fork's RAM share, reaper and `vm_compressor` swap (iOS's RAM is never swapped), its skin/battery thresholds. Before this row an S25+ got the S25 Ultra's by its SoC. Not booted on this tree ([s25.md](s25.md) "Galaxy S25+") |
-# Hardware: what the Galaxy S24 Ultra has and how iOS reaches it
+# Hardware bridges
 
-Owner of this file: the bridges agent (`drivers/`, `runtime/bridges/`). Date: 2026-11-10.
+Use the [device list](../README.md#devices) to check tested models. The sections below
+combine implementation details with dated measurements. Check the engine, hardware
+and build before applying a result to another phone.
 
-iOS 27 runs on a source-built XNU inside xnuhost, a process on One UI's kernel. One UI's kernel, init services,
-vendor HALs, audioserver, cameraserver and surfaceflinger keep running in a session; zygote, system_server and every
-app are gone. So each device has two halves:
+| Area | Sections |
+| --- | --- |
+| Compute and display | [CPU](#1-cpu), [GPU](#2-gpu), [thermal controls](#7d-thermal-thermal-2026-11-12) |
+| Connectivity | [Wi-Fi](#3-wi-fi-and-network), [Bluetooth](#4-bluetooth), [AirDrop](airdrop.md) |
+| Input and media | [Haptics](#5-vibration-and-haptics), [audio](#6-audio), [camera checklist](camera-todo.md) |
 
-- a **driver in the kernel** (`drivers/`, or one taken unchanged from UniXNU-droidvm) that iOS's daemons talk to;
-- a **host bridge** in xnuhost (`runtime/bridges/`) that uses the Linux or Android interface. The host side (xnuhost,
-  the bridges, the helpers) is Rust since 2026-11-23 (`runtime/RUST.md`: a port of the C, one module per C file, every
-  log line byte for byte); **no phone run of the Rust runtime yet**: every phone result in this file is of the C build.
-  So are the host-test names and check counts given with a date (`test_bridges` 377, `test_wifi` 301, `test_xnuhost`,
-  ASan and UBSan, `make test`): each C test is now a Rust test with the same cases (`cd runtime && cargo test -p
-  onebridges`, `-p xnuhost`, ...; `runtime/tests/host.sh` runs them all), and the C files named in dated records are
-  now the Rust modules of the same names (`hci.c` -> `runtime/bridges/bt/hci.rs`).
-
-Marks: **[F]** read in a source at a pinned commit, or reported from the owner's phone (SM-S928B, kernel
-`6.1.162-android14-11`, board notes of 2026-11-10 in `docs/agents.md`). **[I]** inference. **[U]** unknown until tried
-on the phone. **Nothing in this file has run on the phone**: the host bridges pass their unit tests on the PC, build
-for Android, and the kernel-side drivers compile and link-check against the kernel build.
+Hosted XNU pairs [guest drivers](../drivers/README.md) with [host bridges](../runtime/bridges/README.md).
+For native sessions see [iKernel](native-runtime.md). Older records use C filenames from
+before the [Rust port](../runtime/RUST.md). **[F]** marks a source or device observation,
+**[I]** an inference and **[U]** an unverified claim.
 
 Mac guests can receive [trackpad and pointer reports](../runtime/ikernel/PORTING.md#mac-panel-motion)
 over the native panel socket. The Mac registry advertises Trackpad pointer and scroll controls.

@@ -1,9 +1,16 @@
+# Graphics and display
 
-**iOS 27.3 (24C69)** (2026-12-19, the same way; `userland/metal/hooks/iPhone18,2-24C69.json`, cache UUID
-`5ECB9505-32B9-32AF-BB5B-EEE0FF200944`): everything moved again, the two option numbers are 24B156's, and
+Follow the path for your session. [Automatic profiles](#automatic-profile-graphics) require
+hardware Metal. [Hosted XNU](#hosted-xnu-graphics) uses the virtio GPU path.
+See the [GPU host protocol](../runtime/ikernel-gpuhost/PROTOCOL.md) for native sessions
+and [display helper](../runtime/display/README.md) for scanout.
+
+## Gunyah guest plug-in
+
+**iOS 27.3 (24C69)** (2026-12-19; `userland/metal/hooks/iPhone18,2-24C69.json`, cache UUID
+`5ECB9505-32B9-32AF-BB5B-EEE0FF200944`): the two option numbers match 24B156 and
 `CA_FP16_MIN_HEADROOM` is `debug_values[83]` (81 before). Only the Gunyah guest kit carries this plug-in. Built, the
 hooks file checked against the pinned plug-in source; **not run in a guest**.
-# GPU: virtio-gpu 3D on the phone's Adreno
 
 ## Automatic profile graphics
 

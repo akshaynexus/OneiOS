@@ -1,43 +1,27 @@
 # The booter: xnuhost and the loader
 
-Native iOS can request a restart after the first frame. The inner session shell
-waits for xnuhost teardown, clears readiness and starts a fresh child in the same
-namespace and cgroup. The watcher checks the parent, namespace and process name
-before adopting the new PID. Return requests take precedence. The host can supply
-[session-only executable patches](building.md#restart-native-ios-while-one-ui-stays-stopped).
-The companion's runtime tail skips incomplete leading lines after a burst or log rotation.
+Start with [usage](#1-use), [architecture](#2-architecture) or [test evidence](#6-tests-and-what-they-prove).
+The [Rust host](../runtime/RUST.md) loads hosted XNU or supervises native iKernel.
+
+## Native restart
+
+After the first frame, native iOS can request a restart. The shell waits for teardown, clears
+readiness and starts the new child in the same namespace and cgroup. The watcher validates
+the parent, namespace and process name before adopting its PID. Return requests take priority.
+Use [session-only patches](building.md#restart-native-ios-while-one-ui-stays-stopped) for temporary tests.
+The companion skips incomplete leading log lines after bursts or rotation.
 
 See [frame handoff](idroid-frame-handoff.md) for how xnuhost wakes the DRM copy worker only on new mailbox work, keeps separate damage regions, and publishes grouped fence completions.
 
 For native iKernel sessions, the UI boost scan skips reading a thread name when policy, process and nice value already determine its tier. Thermal backoff matches previously capped threads by TID in a hash table. Both changes preserve the eligibility rules, temperature thresholds, caps and restoration checks.
 
-Owner: booter. Code: `runtime/loader/` (the loader, crate `xnuloader`), `runtime/xnuhost/` (the program, crate
-`xnuhost`), `runtime/build.sh` (what `runtime/package.sh` calls). Date: 2026-11-10.
-
-**The runtime is Rust (2026-11-23, branch `rust-runtime`).** xnuhost and the loader were C until then; every C file
-became a Rust module of the same name (`src/<name>.c` -> `src/<name>.rs`; `main.c` -> `src/session.rs` and
-`src/session/{board,bridges,host,memory}.rs`, `return.c` -> `src/ret.rs`, `arch_aarch64.S` -> `src/arch.rs`'s
-`global_asm!` thunks; xnuhost's `log.c`, `virtio.c`, `mmio.c` and `insn.c` -> the shared crate `xh-core`,
-`runtime/core/src/`), with the same settings, log lines and exit codes ([runtime/RUST.md](../runtime/RUST.md) has the
-crate map and the rules). The task stub is `runtime/xnuhost/stub` (no_std, `aarch64-unknown-none`),
-the test kernel `runtime/xnuhost/testkernel` (`testkernel/build.sh`), the loader's tools the bins `xnuloader-inspect`
-and `mkkernel`. What stays C: the guest-facing headers the kernel's C includes,
-`runtime/xnuhost/include/xnuhost/{hostcall,pixels,free_report,free_report_runs}.h`, each mirrored in Rust
-(`runtime/abi/src/`, `runtime/core/src/pixels.rs`) with a test that reads the header and checks every constant, size
-and offset; and the GPU's renderer (virglrenderer's drm2kgsl, pinned, built by `runtime/xnuhost/drm2kgsl/build.rs`
-with a small C glue). Function names below are the Rust ones (`module::function`) where the text names code; a record
-of a test or a measurement keeps the names of the tree it was made on. **The Rust xnuhost first booted iOS on the
-phone on 2026-11-23** (section 2.6a, "On the phone, Rust against C"); it also passes the host tests and boots the test
-kernel under qemu-aarch64 (`runtime/xnuhost/check-arm64.sh check`, the five boots: the fourth, xnuhost's last words on a SIGUSR1 from outside; the fifth, the task trim). Every other phone measurement
-below was made with the C xnuhost.
+See the [Rust crate map](../runtime/RUST.md#the-crates) for current paths. Older C names in dated measurements refer to the original implementation.
 
 xnuhost boots a source-built XNU **as a Linux process** on One UI's kernel: it loads the kernel collection
 into its own address space, gives it CPUs (host threads), interrupts and a timer (signals), devices
 (emulated in-process) and iOS tasks (other Linux processes whose system calls and faults it traps).
 
-**State, plainly, as of 2026-11-10** (today's: [README.md](../README.md) "Status"). Everything below is built and tested on the PC, including the whole program booting a
-test kernel under `qemu-aarch64`. Nothing has run on the phone, and iOS does not boot: the kernel that
-uses this host (the hosted machine layer inside XNU) does not exist yet. Section 8 lists what is missing.
+The early boot milestones in section 8 describe November 2026. See [current device results](../README.md#devices) for phone validation.
 
 ## 1. Use
 

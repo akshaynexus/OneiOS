@@ -1,11 +1,10 @@
 # kernel/patches/oneios-hosted: XNU as a process under xnuhost
 
-Owner: hosted-xnu. The machine layer that lets xnu-12377 run with no EL1 and no MMU, against xnuhost's
-host-call ABI (`runtime/xnuhost/include/xnuhost/hostcall.h`). Date: 2026-11-10.
-
-**State, plainly.** The hosted kernel builds on Linux and boots under xnuhost in `qemu-aarch64` through
-`arm_init`, the whole VM bootstrap and into the first kernel thread (`kernel_bootstrap_thread`). It stops in
-corecrypto's start-up self-test. No user-mode code path has run. Nothing has run on the phone. Details below.
+Hosted XNU runs in the [Rust host](../../../runtime/RUST.md) through the
+[host-call ABI](../../../runtime/xnuhost/include/xnuhost/hostcall.h).
+The [series](series) defines patch order. Use the [kernel build guide](../../../docs/building.md#2-the-kernel)
+for current commands and [device results](../../../README.md#devices) for phone status.
+The early QEMU milestones below describe the original port.
 
 The archives of this layer (the disks, software AES, the key store, the Wi-Fi, HID, audio, the GPU, the display) are
 each built by `oneios-tool kernel gen NAME` (`tools/oneios-tool/crates/oneios-kernel`, one module per archive), which
