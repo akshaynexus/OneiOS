@@ -2,6 +2,55 @@
 
 Use the section for the task you were given. The [scope and device rules](../CLAUDE.md) apply throughout.
 
+## Command index
+
+From the repository root, build the CLI if needed.
+
+```sh
+cargo build --locked --release --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+tools/oneios-tool/target/release/oneios-tool --help
+```
+
+Use the configured target directory if Cargo overrides it. The tables list command names,
+not sequences. Check arguments with `oneios-tool phone addon --help`, for example.
+See the [Rust command registry](../tools/oneios-tool/crates/oneios-tool/src/main.rs)
+and [CLI examples](../tools/oneios-tool/README.md). Keep this index current when commands change.
+
+| Work | Commands after `oneios-tool` |
+| --- | --- |
+| Build components | `build` followed by `kernel`, `runtime`, `ikernel`, `guest`, `helpers`, `gunyah`, `gsi`, `package` or `kit` |
+| Prepare inputs or a full build | `build fetch`, `build image`, `build all`. Full builds include image work. |
+| Work with local artifacts | `remotezip` for archive members, `image` for image sets, `kernel` for build internals, `prelink` for kernel collections, `package` for validation and archives |
+| Guest toolchains | `ios` for signing, Mach-O checks and add-ons, `a64` for ARM64 lowering, `corefp` for the Linux CoreFP tools |
+| Inspect logs and binaries | `log` for xnuhost, `ioslog` for saved iOS logs, `sym` for symbols, `debug` for comparison helpers, `warmup-select` for pipeline traces |
+| Check support and config | `devices`, `checks`, `switches`, `conf` for local image settings, `json` for scripts |
+| Android app | `app` followed by `version`, `doctor`, `build`, `install`, `stage-scripts`, `dir` or `kb` |
+| Device work | `phone` for individual operations, `cycle` for an end-to-end test |
+| Services | `serve` for the app protocol, `mcp` for phone controls, `rangeserve` for local files. `fwprep` is an internal firmware helper. |
+| Releases | `release-notes` for preview, `release` for packaging and optional publication |
+
+### Phone commands
+
+Prefix each entry with `oneios-tool phone`. Use [the existing installation workflow](../CLAUDE.md#existing-phone-installations)
+before making changes. Commands in the same row may have different side effects.
+
+| Work | Commands |
+| --- | --- |
+| Inspect installed state | `status`, `preflight`, `sums`, `image-check`, `pull-kernel` |
+| Control sessions | `switch`, `return`, `restart-ios`, `standby`, `display-restart` |
+| Stage selected components | `manifest`, `addon`, `refresh-addons`, `stage` |
+| Configure or install | `conf`, `identity`, `passcode`, `system-apps`, `install-ipa`, `oneinstaller` |
+| Capture evidence | `log`, `ioslog`, `pull-log`, `screenshot`, `procs`, `cpu`, `hw`, `benchmark` |
+| Test hardware | `touch`, `pen`, `backlight`, `ios-volume`, `camera-modes`, `camera-photo`, `wifi`, `sim`, `qrtr` |
+| Inspect media | `media-waits`, `media-sample` |
+| Engine and system workflows | `ikernel`, `gsi`. Check the engine-specific help before selecting an operation. |
+| Advanced operations | `shell`, `inject`, `pull-data`, `sparse-write`, `prune`. Check scope and side effects before use. |
+
+For native sessions, start with `oneios-tool phone ikernel status`. Use `phone ikernel update`
+for persistent binary updates. For an explicitly requested temporary test in a supported running
+session, `oneios-tool phone restart-ios --patch PATH` mounts a compatible executable until return
+to One UI. Confirm the first frame in logs. For a native trace use `oneios-tool phone pull-log DIR --native`.
+
 ## Builds and tooling
 
 - Use a supported local host or a runner you control. Never search for maintainer machines.
@@ -14,7 +63,8 @@ Use the section for the task you were given. The [scope and device rules](../CLA
 - Use `oneios-tool build <component>` for one stage. For a requested full build, use
   `oneios-tool build all` with the target profile. Implement new build steps in Rust under
   `tools/oneios-tool`. Support both paths and route GUI builds through `build all`.
-  Include components by default and document opt-outs. Share caches and artifacts, build each
+  Include components by default and document opt-outs. Never build a component twice in one run.
+  Share caches and artifacts, build each
   component once and use all CPUs unless `JOBS` or `--jobs` limits them.
 - Keep invocation, validation, staging and packaging in Rust. Migrate callers and remove obsolete
   launchers in the same change. Use POSIX shell only for auxiliary scripts and `oneios-tool json`
@@ -27,11 +77,13 @@ Use the section for the task you were given. The [scope and device rules](../CLA
 
 Run long jobs in the background with saved logs. Use the environment's completion notifications
 or `scripts/bg.sh NAME CMD` with tmux for persistent jobs. Follow filtered logs and verify the
-exit status. Do not poll or use sleep loops.
+exit status. Never use `sleep` or polling loops to wait for jobs. Check completion and exit status before reporting results.
 
 Under AK Code (`T3CODE_PROGRESS_URL`, `AKCODE_PROGRESS_URL` or `T3CODE_THREAD_ID`), preserve
 `T3CODE_*` and `AKCODE_*` variables. Keep default or `--progress text` output for long commands.
-Only suppress progress when machine-readable output requires it. Route new long-running commands
+For builds, releases, staging, data pulls, GSI flashing and firmware preparation, avoid
+`--quiet`, `-q`, `--json`, `--progress off`, `--progress json` and `AKCODE_PROGRESS=0`
+unless machine-readable output is required. Route new long-running commands
 and wrappers through `oneios_common::progress`.
 
 ## Phone diagnostics
@@ -46,10 +98,13 @@ and wrappers through `oneios_common::progress`.
 
 ## Git and collaboration
 
-- When parallel helpers are authorized, assign disjoint files on the same branch and worktree.
+- When delegation is authorized, split independent tasks across parallel helpers on the same
+  branch and worktree. Assign disjoint files.
   Give each helper the same scope and device limits. Use a separate worktree only for isolation.
   Apply the same verification rules to isolated work.
-  Run host tests before merging. Archive interrupted work, including untracked files,
+  Run host tests before merging isolated work. For isolated changes to phone executables,
+  boot on authorized hardware before merging the helper branch. This does not gate issue closure.
+  Archive interrupted work, including untracked files,
   before cleanup. Remove the temporary worktree and branch after merge.
 - Review each diff. Commit only your paths with `git commit -- <paths>`. Never use `git add -A`
   or include someone else's changes. Before pushing to `main`, rebase onto or merge current `origin/main`.
@@ -66,7 +121,7 @@ and wrappers through `oneios_common::progress`.
    `oneios-tool release-notes`. Put main changes in `docs/changelogs/v<VERSION>.md` and
    kit-only changes in `docs/changelogs/sapd-kit-<VERSION>.md`.
 3. Use `oneios-tool release VERSION --skip-tests`. Keep runtime package and auth add-on checks enabled.
-4. After publication, review all open issues using the rules below.
+4. After publication, automatically review all open issues using the rules below.
 
 Use short, user-facing bullets under sentence case `##` headings. Link each change to its PR
 or commit when possible. Keep migration warnings and compatibility limits. GitHub supplies the
@@ -79,7 +134,7 @@ test and phone results, logs, checksums, build details, raw commit lists and iss
 - After every public release, read every open report and latest comments, including older issues.
   Match the device, engine, build and symptoms to the published tag and shipped assets, including
   the app revision. A changelog entry or commit on `main` alone is insufficient.
-- Recheck before closing. Close confirmed fixes as completed. Keep partial fixes, uncertain matches,
+- Recheck before closing. Close confirmed fixes as completed without asking again. Keep partial fixes, uncertain matches,
   regressions on the new build and active trackers open. Verify closures and report links to fixes
   and reasons for leaving issues open.
 - **Galaxy A-series iKernel** is unsupported unless a merged support PR covers the model.
@@ -87,6 +142,11 @@ test and phone results, logs, checksums, build details, raw commit lists and iss
   and review those PRs on merit. Otherwise reply once and close individual unsupported requests
   and reports as **not planned**. Community boots and automatic profiles do not establish support.
   Assess hosted XNU, mixed trackers and supported-device bugs separately. Resolve uncertainty first.
+
+## User-facing summaries
+
+Use short, categorized changelogs for tracker updates and user summaries. Link fixes where possible.
+Keep host and phone evidence in tracker updates and handoffs.
 
 ## Public device tracker
 
