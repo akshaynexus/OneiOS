@@ -246,7 +246,13 @@ two proximity events and 60 guest barometer readings.
 |---|---|
 | Motion | Virtio `/arm-io/input-N`, `INPUT_PROP_ACCELEROMETER`, `oneios-motion=7` or 15 with compass. SPU acceleration `0xff00/3`, gyro `0xff00/9`, compass `0xff00/0x0a`, orientation `0x20/0x8a`. Commands through `AppleSPUHIDDeviceUserClient`. |
 | Light | Hub readings select `oneios-als-spu=1` unless overridden. The [driver](../drivers/brightness/README.md) publishes built-in SPU `0xff00/4`. |
-| Proximity and pressure | `oneios-prox=1` and `oneios-baro=1` are on in the S24 Ultra profile, off in the bare kernel. `OneiOSALSDevice` roles share `OB_CH_BRIGHT` (messages 6 and 7). SPU proximity `0xff00/8` uses Placement 1 (top). Barometer `0x20/0x31` includes a sequence for CMAltimeter. |
+| Proximity and pressure | `oneios-prox=1` and `oneios-baro=1` are on in the S24 Ultra profile, off in the bare kernel. `OneiOSALSDevice` uses [`OB_CH_BRIGHTNESS`](../drivers/bridge/oneios_bridge_proto.h) (channel 4). SPU proximity `0xff00/8` uses Placement 1 (top). Barometer `0x20/0x31` includes a sequence for CMAltimeter. |
+
+[Sensor payloads](../drivers/brightness/oneios_als_hid.h) contain four little-endian
+32-bit words (16 bytes). `OB_BRIGHT_PROXIMITY` (6) starts with near (0 far, 1 near)
+and the raw ADC count. `OB_BRIGHT_PRESSURE` (7) starts with pascals and signed
+hundredths of a degree Celsius. The [sender](../runtime/xnuhost/src/session/bridges.rs)
+supplies zero for temperature and [clears flags and the reserved word](../runtime/bridges/devices/bridge_dev.rs).
 
 If iOS sees no accelerometer despite HID reports, check these dependencies.
 
