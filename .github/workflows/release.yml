@@ -480,6 +480,106 @@ jobs:
       commit_sha: ${{ github.sha }}
       dispatch_id: ${{ github.run_id }}-${{ github.run_attempt }}
 
+  a55-radeon:
+    needs: [plan, reims-cache, reims]
+    if: \${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    # The iOS 16.5 A55/A56 guest uses a different RadeonSI Metal stack from the
+    # iOS 27 Adreno plug-in. Build it on Xcode after Reims so only one Xcode job
+    # waits for the hosted macOS runner at a time.
+    runs-on: xcode-27
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore executable bits
+        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+      - name: Select Xcode 27 and the 20F66 iOS target
+        run: |
+          set -euo pipefail
+          pick=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$pick" ]; then sudo xcode-select -s "$pick/Contents/Developer"; fi
+          xcodebuild -version
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          test -d "$sdk"
+          echo "IOS_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "IOS_TBD=$GITHUB_WORKSPACE/out/ios16-tbd" >> "$GITHUB_ENV"
+          echo "IOS_CODESIGN_ALLOCATE=$(xcrun --sdk iphoneos --find codesign_allocate)" >> "$GITHUB_ENV"
+          echo "IOS_MIN=16.5" >> "$GITHUB_ENV"
+          echo "IOS_TARGET=arm64-apple-ios16.5" >> "$GITHUB_ENV"
+      - name: Install Radeon build tools
+        run: |
+          set -euo pipefail
+          brew install coreutils meson ninja bison flex llvm uv
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+      - name: Python dependencies for Mesa
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12 "$RUNNER_TEMP/metal-amd-py"
+          uv pip install --python "$RUNNER_TEMP/metal-amd-py/bin/python" meson mako pyyaml packaging
+          echo "$RUNNER_TEMP/metal-amd-py/bin" >> "$GITHUB_PATH"
+      - name: Rust host tool
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup override set stable
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+      - name: Fetch only the 20F66 SystemOS member and derive guest stubs
+        run: |
+          set -euo pipefail
+          tool="$GITHUB_WORKSPACE/tools/oneios-tool/target/release/oneios-tool"
+          profile=profiles/ios-16.5-a56.toml
+          "$tool" build fetch "$profile" --only systemos -j 8
+          "$tool" image apfs-copy inputs/20F66/096-04666-078.dmg \
+            System/Library/Caches/com.apple.dyld out/ios16-cache
+          "$tool" ios tbds --cache out/ios16-cache --out out/ios16-tbd
+          test -s out/ios16-tbd/usr/lib/libSystem.B.tbd
+      - name: Fetch pinned Mesa and AIR sources
+        run: |
+          set -euo pipefail
+          scripts/setup/get-references.sh mesa-droidvm Jesvi-iOS
+          test -d external/mesa-droidvm/.git
+          test -f external/Jesvi-iOS/LICENSE
+          test -f external/Jesvi-iOS/NOTICE
+      - name: Build signed Xclipse 530 RadeonSI, Metal and OpenGL ES guest payload
+        env:
+          JOBS: '3'
+          METAL_AMD_OUT: out/metal-amd
+        run: |
+          set -euo pipefail
+          tools/oneios-tool/target/release/oneios-tool build guest radeon
+          metal=out/metal-amd/OneiOSRadeonMetal.bundle
+          gl=out/metal-amd/gl/OneiOSRadeonGL.bundle
+          test "$(cat "$metal/oneios-target")" = "iPhone10,3 20F66"
+          test "$(cat "$gl/oneios-target")" = "iPhone10,3 20F66"
+          test -s "$metal/OneiOSRadeonMetal"
+          test -s "$metal/libOneiOSRadeonAir.dylib"
+          test -s "$gl/OneiOSRadeonGL"
+          test -s out/metal-amd/OneiOSRadeonMetal.gpuaddon
+          test -s out/metal-amd/ios/liboneios_radeonsi.dylib
+          test -s out/metal-amd/OneiOSRadeonMetal.check.txt
+          test -s out/metal-amd/libdrm-2.4.133/amdgpu/amdgpu_bo.c
+      - name: Stage only guest binaries and the license source needed by packaging
+        run: |
+          set -euo pipefail
+          stage=out/a55-radeon-artifact
+          rm -rf "$stage"
+          mkdir -p "$stage/gl" "$stage/libdrm-2.4.133/amdgpu"
+          cp -R out/metal-amd/OneiOSRadeonMetal.bundle "$stage/"
+          cp -R out/metal-amd/gl/OneiOSRadeonGL.bundle "$stage/gl/"
+          cp out/metal-amd/libdrm-2.4.133/amdgpu/amdgpu_bo.c "$stage/libdrm-2.4.133/amdgpu/"
+          printf '%s\n' "$GITHUB_SHA" > "$stage/commit"
+          tar -czf out/a55-radeon.tar.gz -C "$stage" .
+          shasum -a 256 out/a55-radeon.tar.gz | awk '{print $1}' > out/a55-radeon.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-a55-radeon
+          path: |
+            out/a55-radeon.tar.gz
+            out/a55-radeon.sha256
+            out/a55-radeon-artifact/commit
+          if-no-files-found: error
+          retention-days: 14
+
   linux-tool:
     needs: plan
     if: needs.plan.outputs.runtime == 'true' || needs.plan.outputs.publish == 'true'
@@ -1216,8 +1316,8 @@ jobs:
           retention-days: 14
 
   runtime-package:
-    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, macos-guest]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, a55-radeon, macos-guest]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) && needs.a55-radeon.result == 'success' }}
     runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
@@ -1303,11 +1403,27 @@ jobs:
           tar -xf host.tar -C "$host"
           test -x "$host/crosvm"
           echo "GUNYAH_HOST_DIR=$host" >> "$GITHUB_ENV"
+      - name: Download and verify the 20F66 Radeon guest payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-a55-radeon
+          path: \${{ runner.temp }}/ci-a55-radeon
+      - name: Verify the A55 GPU artifact and stage it for runtime packaging
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-a55-radeon"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          echo "$(cat a55-radeon.sha256)  a55-radeon.tar.gz" | sha256sum --strict -c -
+          mkdir -p "$GITHUB_WORKSPACE/out/metal-amd"
+          tar -xzf a55-radeon.tar.gz -C "$GITHUB_WORKSPACE/out/metal-amd"
+          test "$(cat "$GITHUB_WORKSPACE/out/metal-amd/OneiOSRadeonMetal.bundle/oneios-target")" = "iPhone10,3 20F66"
+          test "$(cat "$GITHUB_WORKSPACE/out/metal-amd/gl/OneiOSRadeonGL.bundle/oneios-target")" = "iPhone10,3 20F66"
+          test -s "$GITHUB_WORKSPACE/out/metal-amd/libdrm-2.4.133/amdgpu/amdgpu_bo.c"
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
         # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
         run: |
           set -euo pipefail
-          scripts/setup/get-references.sh virglrenderer XnuPrelink
+          scripts/setup/get-references.sh virglrenderer XnuPrelink mesa-droidvm Jesvi-iOS
           test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
       - name: Download this run's Android iKernel and GPU binaries
@@ -1373,7 +1489,17 @@ jobs:
       - name: Package with native ikernel and the Gunyah runtime (refuses Apple files and what Android cannot load)
         env:
           IKERNEL_DIR: ${{ github.workspace }}/out/ikernel
+          METAL_AMD_DIR: ${{ github.workspace }}/out/metal-amd
+          REQUIRE_METAL_AMD: '1'
         run: '"$ONEIOS_TOOL" build package --with-ikernel --with-gunyah "$VERSION"'
+      - name: Require the signed 20F66 Radeon bundles in the Android runtime
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d); zstd -dc out/release/oneios-runtime-$VERSION-arm64.tar.zst | tar -x -C "$d"
+          test -s "$d/lib/guest/OneiOSRadeonMetal.bundle/OneiOSRadeonMetal"
+          test -s "$d/lib/guest/OneiOSRadeonMetal.bundle/libOneiOSRadeonAir.dylib"
+          test -s "$d/lib/guest/OneiOSRadeonGL.bundle/OneiOSRadeonGL"
+          jq -e '.metal_a56.target == "iPhone10,3 20F66" and (.metal_a56.cdhashes | length > 0)' "$d/runtime.json"
       - name: The package's xnuhost and gpuctl have drm2kgsl and include ikernel
         run: |
           set -euo pipefail
