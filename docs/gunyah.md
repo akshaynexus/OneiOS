@@ -296,7 +296,7 @@ for exact pins, outputs and prerequisites.
   (android14-6.1, android15-6.6, android16-6.12). For native Linux builds,
   `oneios-tool build gunyah host --no-docker` uses [verified archives](https://github.com/akshaynexus/OneiOS/commit/f3cd12e1b)
   and [omits module BTF](https://github.com/akshaynexus/OneiOS/commit/5550624d8) when `pahole` is missing. Both changes adapt
-  [NoNameBuilder's PR #561](https://github.com/akshaynexus/OneiOS/pull/561) ([`ec859354`](https://github.com/akshaynexus/OneiOS/commit/ec859354) and [`130c5f39`](https://github.com/akshaynexus/OneiOS/commit/130c5f39)).
+  [NoNameBuilder's PR #561](https://github.com/akshaynexus/OneiOS/pull/561) ([`ec859354`](https://github.com/akshaynexus/OneiOS/commit/ec85935415f8b2c4ccacac9ef926560742f3f819) and [`130c5f39`](https://github.com/akshaynexus/OneiOS/commit/130c5f3925305ca42ceec13d5d8e6a4c555df012)).
   Budget about 3.2 GB for the first x86-64 download under `out/gunyah/ddk`.
   Arm64 hosts need native Clang and LLVM.
 - The static `kapi_check` helper uses make, awk, AArch64 GCC, ar or llvm-ar,
