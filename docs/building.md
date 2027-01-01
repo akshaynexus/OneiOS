@@ -35,10 +35,10 @@ Match the profile to the installed build before staging.
 | Native iKernel and GPU host | `"$T" build ikernel` |
 | Guest components | `"$T" build guest all --build 24B156` |
 | Local development package | `"$T" build package 0.0.0-dev` |
-| Complete build including a new image | `"$T" build all --profile 24B156` |
+| Complete build with image assembly or reuse | `"$T" build all --profile 24B156` |
 
-Use [build options](build/options.md) for custom components, cache reuse, local inputs
-and progress. Builds check their outputs. Run tests separately.
+For a fresh set, pass `--image-out DIR` in a dedicated parent.
+See [build options and recovery](build/options.md#check-outputs) before reusing outputs. Builds check their outputs. Run tests separately.
 
 ## 1. The iOS 27 image set
 

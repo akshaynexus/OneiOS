@@ -14,11 +14,13 @@ Apple-derived files out of Git and releases.
 | Host | Compiler, SDK and linker |
 | --- | --- |
 | Apple Silicon macOS | Install Xcode 27 with the iOS platform. Check `xcrun --sdk iphoneos --show-sdk-path`. Xcode supplies Clang, ld and `codesign_allocate`. |
-| Linux | Check `xtool sdk status` and `swift sdk list`. Install an authorized SDK with `xtool sdk install Xcode.xip` if needed. Use LLVM 19+ and run `scripts/setup/ios-toolchain.sh --ld` once. |
+| Linux | Check `xtool sdk status` and `swift sdk list`. Install an authorized SDK with `xtool sdk install Xcode.xip` if needed. Install LLVM 19+ and `patchelf`, then run `scripts/setup/ios-toolchain.sh --ld` once. |
 
 The Linux setup follows macos_helios300's cross-build. It builds ld64-956.6 from the
-[kernel cctools pin](../../kernel/pins.sh) with apple-libtapi `2a57054` and relative
-library lookup under `out/ios-toolchain/`. The kernel's `out/toolchain` linker cannot
+[kernel cctools pin](../../kernel/pins.sh) with apple-libtapi `2a57054`.
+Only `patchelf` sets up relative lookup in `out/ios-toolchain/`. If moving
+between worktrees causes `libtapi.so.17: cannot open`, rerun setup with
+`patchelf` installed. The kernel's `out/toolchain` linker cannot
 read `.tbd`. [SDK selection](../../scripts/ios/env.sh) honors `IOS_SDK`, `IOS_LD`,
 `IOS_CLANG`, `IOS_CLANGXX`, `IOS_MIN`, `IOS_TARGET` and `IOS_TBD`. Verify the selected
 SDK in the build record. The default deployment target is `arm64e-apple-ios27.0`
@@ -49,8 +51,13 @@ even with newer headers.
 ### Check a custom binary
 
 The low-level wrappers use [ios-ld](../../scripts/ios/ios-ld) with guest stubs before
-the SDK and chained fixups by default. With sample sources `x.c` and `x.mm` in the
-repository root, build these outputs and verify the executable.
+the SDK. Non-relocatable links force chained fixups because Linux ld64
+otherwise emits `LC_DYLD_INFO`. On macOS, if neither allocator override
+is set, run `export IOS_CODESIGN_ALLOCATE="$(xcrun --sdk iphoneos --find codesign_allocate)"`
+in the shell that runs `ios sign`. The compiler cannot export it to its parent.
+
+With sample sources `x.c` and `x.mm` in the repository root, build these
+outputs and verify the executable.
 
 ```sh
 scripts/ios/ios-clang -O2 x.c -framework CoreFoundation -o x

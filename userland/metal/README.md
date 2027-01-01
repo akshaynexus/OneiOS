@@ -48,7 +48,8 @@ markers must agree. Run tests separately.
 | Run RT tests or build arm64e archive | `metal-rt test` or `metal-rt ios --out OUT.a` |
 
 `build guest all` also builds camera, compatibility shims, SAPD and Anisette
-and checks local FairPlay/CoreFP materials. Omit components explicitly with
-`--no-camera`, `--no-compat`, `--no-sapd`, `--no-anisette` or `--no-fairplay`.
+and checks local FairPlay/CoreFP materials. [Guest options](../../docs/build/options.md#check-outputs)
+are interdependent. A fresh compatibility payload needs both daemons, even
+when `--no-fairplay` skips the material check.
 Kernel and image wiring are separate. Follow
 [release policy](../../CLAUDE.md#runtime-and-kernel-changes) before any downgrade.

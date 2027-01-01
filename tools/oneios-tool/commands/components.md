@@ -34,8 +34,9 @@ local file and `--key-cache DIR`. Keep Apple assets private. The macOS 27.0.1
 `apple-auth-store-v1-md.patch` from `userland/anisette/AppleAuthStore` and MbedTLS
 3.6.2. It ad hoc signs with `userland/anisette/entitlements.plist`.
 Options include `--out FILE`, `--cache-dir DIR`, `--pagesize` (4096 or 16384)
-and `--no-sign`. `build guest all` and `build all` include it by default
-(`--no-anisette` opts out). With SAPD, `out/sapd/` receives a copy for kit and image
+and `--no-sign`. `build guest all` and `build all` include it by default.
+[Skipping both daemons](../../../docs/build/options.md#check-outputs) can leave an incomplete
+or stale compatibility payload. With SAPD, `out/sapd/` receives a copy for kit and image
 assembly. A new kit requires this signed binary.
 
 ## Build guest fairplayd
