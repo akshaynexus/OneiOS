@@ -146,3 +146,34 @@ to check the no-device purge and the unopened and busy device paths.
 An isolated Linux x86-64 test on lavapipe returned 2 before opening the device,
 3 with the device open and 2 after release. The Android arm64 debug library
 linked with the export and a local `_rjem_mallctl`. A subsequent SM-S928B boot logged idle trim requests and purges of both allocators under load.
+
+### Sparse region for single-display iKernel
+
+[0039](0039-android-opt-in-to-a-wide-shared-region.patch) gives the Android GPU
+host a 2 GiB shared address range for an arm64 guest with one display when
+`ONEIOS_GPU_WIDE_REGION=1` at device creation. Reims uses 1 GiB for every
+other value, including an unset variable, and for all other layouts. Restart
+with `ONEIOS_GPU_WIDE_REGION=0` in the host environment to revert. Check
+`gpu-host: wire 3, region 2048 MiB` or `region 1024 MiB` at startup.
+
+The extra space lets a contiguous grant cross 1 GiB. Only devices with an
+actual BAR 5 classify its range as secondary scanout memory. The memfd stays
+sparse until pages are touched or pinned. Live allocations can still exhaust
+RAM or fragment the region. Surface RAM, Metal capabilities, the working set
+and buffer size limits are unchanged.
+
+Rebuild the library with `oneios-tool build ikernel gpu --gpu-parts sources,lib`.
+In the prepared Reims tree on Linux x86-64, run
+`RVG_COMMITTED_METALLIBS=1 cargo test --locked --lib --no-default-features -p reims-vgpu -- wide_region a_buffer_s_bytes_are_named --test-threads=1`.
+The fake device grants 573,734,912 bytes across the old boundary and imports
+a 16 KiB buffer above it. This verifies the host layout. Only a phone run
+can show whether Geekbench completes the affected workloads on the driver.
+
+### 0040 keeps the original region cache budget
+
+The guest retains dedicated Shared and Managed slabs up to one sixteenth of
+the source capacity. A larger sparse address window does not add RAM. Use
+the original 1 GiB region less the same reserved prefix for this cache
+calculation. Smaller regions and other slab sources keep their existing
+limits. Live allocations can still span the wider window. Rebuild the
+guest with `oneios-tool build ikernel gpu --gpu-parts bundle`.

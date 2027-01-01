@@ -885,22 +885,60 @@ struct TraceState {
 #[derive(Default)]
 struct FreeBlocks {
     free: BTreeMap<u64, u64>,
+    // Includes grants awaiting the device's release acknowledgement and the zeroing pass.
+    live: u64,
+    meminfo: Option<std::fs::File>,
+    reserve: u64,
     #[cfg(test)]
     before_reclaim: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl FreeBlocks {
+    const ORIGINAL_ROOM: u64 = (1 << 30) - RGFX_CONTEXT_ALLOCATIONS_OFFSET - RGFX_CURSOR_SPAN;
+
+    // Fragmentation alone does not create a new physical commitment. Once live grants
+    // exceed the old window, cover the entire excess, even if the client has not
+    // faulted any of its previous extra grants in yet. The caller holds blocks_lock
+    // until take_block, never the completion lock while reading /proc.
+    fn additional(&self, bytes: u64) -> u64 {
+        self.live.saturating_add(bytes).saturating_sub(Self::ORIGINAL_ROOM)
+    }
+
+    fn check_headroom(&mut self, bytes: u64) -> Result<(), (u64, Option<u64>)> {
+        let extra = self.additional(bytes);
+        if extra == 0 {
+            return Ok(());
+        }
+        let sample = self.meminfo.as_mut().and_then(|f| crate::memory::Memory::read(f).ok().flatten());
+        if sample.is_some_and(|m| m.admits(extra, self.reserve)) {
+            Ok(())
+        } else {
+            Err((extra, sample.map(|m| m.available)))
+        }
+    }
+
+    // Search only the block map. Never relocate a live buffer or scan surface data.
     fn take_block(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let mut chosen = None;
+        let mut best_len = u64::MAX;
         for (&lo, &len) in &self.free {
+            // Reuse the tightest viable hole, leaving contiguous space for
+            // large dedicated buffers in the fixed-size shared region.
+            if len < bytes || len >= best_len {
+                continue;
+            }
             let at = lo.wrapping_add(align - 1) & !(align - 1);
             if at < lo || at - lo > len || len - (at - lo) < bytes {
                 continue;
             }
             chosen = Some((lo, len, at));
-            break;
+            best_len = len;
+            if len == bytes {
+                break;
+            }
         }
         let (lo, len, at) = chosen?;
+        self.live += bytes;
         self.free.remove(&lo);
         if at > lo {
             self.free.insert(lo, at - lo);
@@ -924,6 +962,7 @@ impl FreeBlocks {
                 std::ptr::write_bytes(at, 0, bytes as usize);
             }
         }
+        self.live -= bytes;
         if let Some((&next_off, &next_len)) = self.free.range(offset..).next() {
             if next_off == offset + bytes {
                 bytes += next_len;
@@ -1474,6 +1513,10 @@ impl Host {
         {
             let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
             blocks.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
+            if size > 1 << 30 {
+                blocks.meminfo = std::fs::File::open("/proc/meminfo").ok();
+                blocks.reserve = crate::memory::return_reserve();
+            }
         }
 
         if surfaces_in_place {
@@ -2860,6 +2903,15 @@ impl Host {
                 let bytes = (size + K_PAGE - 1) & !(K_PAGE - 1);
                 let (offset, context) = {
                     let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.size > 1 << 30 {
+                        if let Err((extra, available)) = blocks.check_headroom(bytes) {
+                            let live = blocks.live;
+                            let reserve = blocks.reserve;
+                            drop(blocks);
+                            self.say(&format!("region pressure: refused {bytes} bytes (live {live}, extra {extra}, available {available:?}, reserve {reserve})"));
+                            return K_IO_RETURN_NO_MEMORY;
+                        }
+                    }
                     let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                     if !cl.has_context {
@@ -2867,7 +2919,11 @@ impl Host {
                     }
                     let ctx = cl.context;
                     let Some(offset) = blocks.take_block(bytes, align) else {
-                        self.say(&format!("context {ctx}: no room for a block of {bytes} bytes"));
+                        let free = blocks.free.values().sum::<u64>();
+                        let largest = blocks.free.values().max().copied().unwrap_or(0);
+                        drop(st);
+                        drop(blocks);
+                        self.say(&format!("context {ctx}: no room for a block of {bytes} bytes (align {align}, free {free}, largest span {largest})"));
                         return K_IO_RETURN_NO_MEMORY;
                     };
                     st.clients.get_mut(&c.id).unwrap().blocks.insert(offset, bytes);
@@ -5748,6 +5804,68 @@ mod tests {
         assert!(last_library_chunk(&m));
         set(&mut m, RgfxLibraryFromRegion_chunk_offset, u64::MAX - 10);
         assert!(last_library_chunk(&m));
+    }
+
+    #[test]
+    fn wide_region_covers_fragmented_grants_and_preserves_the_cursor() {
+        let end = (2_u64 << 30) - RGFX_CURSOR_SPAN;
+        let mut blocks = FreeBlocks::default();
+        blocks.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
+        assert_eq!(
+            blocks.take_block(FreeBlocks::ORIGINAL_ROOM - 401_883_136, K_PAGE),
+            Some(RGFX_CONTEXT_ALLOCATIONS_OFFSET)
+        );
+        assert_eq!(blocks.additional(573_734_912), 171_851_776);
+        for bytes in [573_734_912, 84_836_352, 8_306_688, 33_177_600] {
+            let offset = blocks.take_block(bytes, K_PAGE).unwrap();
+            assert_eq!(offset % K_PAGE, 0);
+            assert!(offset + bytes <= end);
+        }
+        assert!(blocks.live > 1 << 30);
+        assert_eq!(blocks.live + blocks.free.values().sum::<u64>(), end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
+    }
+
+    #[test]
+    fn extra_grants_count_prior_reservations_and_fail_closed_without_a_fresh_sample() {
+        let mut blocks = FreeBlocks::default();
+        blocks.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, FreeBlocks::ORIGINAL_ROOM + (1 << 30));
+        assert!(blocks.check_headroom(FreeBlocks::ORIGINAL_ROOM).is_ok());
+        blocks.take_block(FreeBlocks::ORIGINAL_ROOM, K_PAGE).unwrap();
+        assert_eq!(blocks.check_headroom(K_PAGE), Err((K_PAGE, None)));
+        blocks.take_block(2 * K_PAGE, K_PAGE).unwrap();
+        assert_eq!(blocks.check_headroom(K_PAGE), Err((3 * K_PAGE, None)));
+    }
+
+    #[test]
+    fn smaller_blocks_preserve_contiguous_space_for_dedicated_buffers() {
+        let mut blocks = FreeBlocks::default();
+        let large = 40_239_104;
+        blocks.free.insert(0, large);
+        blocks.free.insert(64 << 20, 2 << 20);
+        assert_eq!(blocks.take_block(2 << 20, K_PAGE), Some(64 << 20));
+        assert_eq!(blocks.take_block(large, K_PAGE), Some(0));
+        assert!(blocks.free.is_empty());
+    }
+
+    #[test]
+    fn tightest_block_must_fit_after_alignment_and_keep_both_fragments() {
+        let mut blocks = FreeBlocks::default();
+        blocks.free.insert(K_PAGE, 2 * K_PAGE);
+        blocks.free.insert(7 * K_PAGE, 4 * K_PAGE);
+        blocks.free.insert(16 * K_PAGE, 8 * K_PAGE);
+        assert_eq!(blocks.take_block(2 * K_PAGE, 4 * K_PAGE), Some(8 * K_PAGE));
+        assert_eq!(
+            blocks.free,
+            BTreeMap::from([
+                (K_PAGE, 2 * K_PAGE),
+                (7 * K_PAGE, K_PAGE),
+                (10 * K_PAGE, K_PAGE),
+                (16 * K_PAGE, 8 * K_PAGE)
+            ])
+        );
+        let before = blocks.free.clone();
+        assert_eq!(blocks.take_block(9 * K_PAGE, K_PAGE), None);
+        assert_eq!(blocks.free, before);
     }
 
     #[test]

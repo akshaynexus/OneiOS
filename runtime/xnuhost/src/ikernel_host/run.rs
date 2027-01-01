@@ -1246,6 +1246,10 @@ fn run_children(
             }
             queue_display_env(&mut gpu_env, s);
             let has_kgsl = Path::new("/dev/kgsl-3d0").exists();
+            // A larger virtual aperture only. Keep the legacy layout for other drivers and
+            // hardware. The GPU host separately admits extra grants against actual headroom.
+            let wide = s.gpu_wide_region && bridge.is_s24_ultra() && gpu_driver.is_some() && has_kgsl;
+            set_env_var(&mut gpu_env, "ONEIOS_GPU_WIDE_REGION", if wide { "1" } else { "0" });
             let addfb2_modifiers = display::drm_addfb2_modifiers_supported();
             apply_scanout_ubwc_env(
                 &mut gpu_env,

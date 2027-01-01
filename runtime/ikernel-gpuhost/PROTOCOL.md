@@ -47,7 +47,8 @@ The optional `rvg_android_reclaim_unused() -> uint32_t` export runs on
 the Android memory pressure worker. Bit 0 reports an idle pool trim
 request and bit 1 a successful jemalloc purge. Older libraries omit
 the export and keep the independent bionic purge. No guest wire change
-is required.
+is required. Region blocks use the tightest free span that can satisfy
+their alignment, and retain both unused fragments for reuse.
 
 [Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a)
 has an optional `scanout_written` callback for framebuffer dirty tracking. OneiOS leaves it unset.

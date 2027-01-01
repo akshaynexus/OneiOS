@@ -273,6 +273,22 @@ each PSI notification. This keeps the headroom check independent of heap
 allocation. Missing or incomplete fields skip the purge. Without permission
 to arm PSI, Turnip's independent compile-time reclaim remains available.
 
+On SM-S928B, a Geekbench 7.1.0 Metal run exhausted a 40,239,104-byte
+allocation three times. Linux reported a global OOM kill of Geekbench
+on the retry while the GPU host was already purging bionic. The first
+run's log does not distinguish fragmentation from exhaustion. The host
+now chooses the smallest free span that fits the requested size and
+alignment in the shared Reims region. A refusal includes total free
+bytes, largest span and alignment. Live buffers stay in place.
+
+On the S24 Ultra with Turnip, KGSL and a single iKernel display, the host
+requests a sparse 2 GiB Reims region. This gives large contiguous buffers
+more address space. It does not reserve 2 GiB of physical RAM. The host
+counts outstanding grants beyond the original usable space against a fresh
+`MemAvailable` sample before admitting another. Both the One UI reserve
+and 12% free headroom must remain. An unavailable reading blocks extra
+grants. The guest keeps its original limit for caching idle slabs.
+
 The PSI worker checks the One UI return reserve as well as the 12%
 threshold. Where available, `rvg_android_reclaim_unused` requests an
 idle GPU pool trim and purges Reims' separate jemalloc heap. Bionic

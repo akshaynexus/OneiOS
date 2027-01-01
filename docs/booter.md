@@ -3018,6 +3018,12 @@ passes through to the helper for sender-timed HEVC. A word of `4294967295`
 still selects the backend default. Stage the guest, xnuhost and encoder
 from the same runtime. Host-tested only, phone not booted.
 
+`ikernel-gpu-wide-region=0` restores the original 1 GiB Reims layout on the next switch.
+The default requests 2 GiB of virtual address space only for S24 Ultra iKernel sessions with
+KGSL and a custom Vulkan driver. The Reims library restricts expansion to a single arm64
+display. Check `gpu-host: wire 3, region 2048 MiB` or `region 1024 MiB` in the host log.
+The physical admission limits are described in [the GPU guide](gpu.md).
+
 Set `ikernel-log=mach,launch` in the session configuration to enable both traces on the next boot.
 Both `ikernel-log` and `ikernel-log-only` accept up to 128 ASCII letters, digits and commas.
 The program filter also accepts periods in names such as `WebKit.GPU`.
