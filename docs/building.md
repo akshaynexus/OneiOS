@@ -75,69 +75,26 @@ Use the [stopped-root update guide](build/v54.md#update-a-stopped-native-v54-roo
 
 ## 6. On the phone
 
-Select the authorized device. From One UI, inspect the installed runtime and check
-its current selection without switching.
+For an existing system, follow [boot and return checks](build/phone.md#boot-an-installed-system).
+Keep the installed selection. Even `PREFLIGHT OK` can precede first-time preparation or
+a guest update. Stop if either is unexpected. For changes, choose the
+[component and rollback procedure](../CLAUDE.md#existing-phone-installations).
+A failed check never authorizes a restore, flash or reset.
 
-```sh
-adb devices -l
-"$T" phone status
-"$T" phone sums
-"$T" phone preflight
-```
-
-Stop writes if the target, profile or hashes disagree. Preserve the rollback files.
-Use the [component update table](../CLAUDE.md#existing-phone-installations) before staging.
-A failed check does not authorize a restore, flash or factory reset.
-
-For a requested boot, run `"$T" phone switch` after preflight passes. Verify the first frame
-and behavior under test in `"$T" phone log --follow`. Use `"$T" phone return` to return to
-One UI and verify recovery. For [settings](switches.md), [session checks](build/session.md)
-or [hardware reports](build/hardware.md), choose just the relevant procedure.
-
-### Restart native iOS while One UI stays stopped
-
-[Restart a running guest or try a temporary executable](build/phone.md#restart-native-ios-while-one-ui-stays-stopped).
-Session mounts disappear on return.
-
-### First iKernel switch on iPhone18,2 24B156
-
-[First-time setup](build/phone.md#first-ikernel-switch-on-iphone182-24b156) applies to a new native root.
-
-#### Android boot after iKernel installation
-
-[Check labels and Android startup](build/phone.md#android-boot-after-ikernel-installation).
-
-#### Native iOS storage
-
-[Inspect and adjust guest capacity](build/phone.md#native-ios-storage).
-
-### Stage a native 27.3 upgrade
-
-[Stage a separate firmware upgrade](build/v54.md#stage-a-native-273-upgrade) only when requested.
-
-### Update a stopped native V54 root
-
-[Update the selected files and retain rollback data](build/v54.md#update-a-stopped-native-v54-root).
-
-### Updating native V54 camera support
-
-[Match camera binaries to the guest and host](build/v54.md#updating-native-v54-camera-support).
-
-### Native phone validation
-
-[Check a live session](build/diagnostics.md#native-phone-validation) and collect evidence for the target phone.
-
-### Native companion icon
-
-[Verify the icon and companion installation](build/diagnostics.md#native-companion-icon).
-
-### OneInstaller and SSH on the running guest
-
-[Use guest management tools](build/session.md#oneinstaller-and-ssh-on-the-running-guest).
-
-### System apps after an iOS upgrade
-
-[Check app registration](build/session.md#system-apps-after-an-ios-upgrade) before considering recovery.
+| Task | Procedure |
+| --- | --- |
+| Hosted XNU | [Patch the kernel pair or replace a boot add-on](phone-staging-flow.md) |
+| <a id="restart-native-ios-while-one-ui-stays-stopped"></a>Running native guest | [Restart or test a temporary binary](build/phone.md#restart-native-ios-while-one-ui-stays-stopped) |
+| <a id="first-ikernel-switch-on-iphone182-24b156"></a>First iKernel switch | [Prepare iPhone18,2 on 24B156](build/phone.md#first-ikernel-switch-on-iphone182-24b156) |
+| <a id="android-boot-after-ikernel-installation"></a>Android startup | [Check SELinux labels](build/phone.md#android-boot-after-ikernel-installation) |
+| <a id="native-ios-storage"></a>Guest capacity | [Inspect storage or adjust the reported size](build/phone.md#native-ios-storage) |
+| <a id="stage-a-native-273-upgrade"></a>Native firmware | [Stage an independent 27.3 installation](build/v54.md#stage-a-native-273-upgrade) |
+| <a id="update-a-stopped-native-v54-root"></a>Installed V54 files | [Back up and update selected components](build/v54.md#update-a-stopped-native-v54-root) |
+| <a id="updating-native-v54-camera-support"></a>Native camera | [Match camera binaries and profile](build/v54.md#updating-native-v54-camera-support) |
+| <a id="native-phone-validation"></a>Session evidence | [Native validation](build/diagnostics.md#native-phone-validation), [hardware reports](build/hardware.md) and [session checks](build/session.md) |
+| <a id="native-companion-icon"></a>Companion app | [Verify installation and icon](build/diagnostics.md#native-companion-icon) |
+| <a id="oneinstaller-and-ssh-on-the-running-guest"></a>Guest management | [Use OneInstaller and SSH](build/session.md#oneinstaller-and-ssh-on-the-running-guest) |
+| <a id="system-apps-after-an-ios-upgrade"></a>Missing system apps | [Check registration](build/session.md#system-apps-after-an-ios-upgrade) |
 
 ## 7. The OneOS fork app
 

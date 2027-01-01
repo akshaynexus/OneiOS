@@ -26,22 +26,23 @@ gap and add support when implementing that workflow. Never bypass a safety check
 
 ## Existing phone installations
 
-1. Confirm authorization, model, engine and build. Set `ANDROID_SERIAL` if several phones
-   are connected. Read `oneios-tool phone status`. Check `phone ikernel status` for native
-   roots and `phone sums` for hosted images. Resolve ambiguity before writing.
+1. Confirm authorization, model, engine and build. Export `ANDROID_SERIAL` for the intended
+   phone. ADB-backed `phone ikernel` commands require a named device.
+   Read `oneios-tool phone status`. Check `phone ikernel status` for native roots and
+   `phone sums` for hosted images. Resolve ambiguity before writing.
 2. For persistent changes, stop iOS, verify One UI recovered, identify the exact files and
    rollback method, and save originals and hashes separately. Use only the relevant row below.
-3. Check the affected hashes and readiness again. If verification fails, do not boot.
+3. Read back the changed files and recheck readiness. If verification fails, do not boot.
    Save logs before retrying. Roll back only your changes from verified originals.
 
 Commands below follow `oneios-tool phone`. See [session checks](docs/building.md#6-on-the-phone).
 
 | Request | Action and scope |
 | --- | --- |
-| Boot | Run `preflight` with iOS stopped, then `switch` on the existing selection. Skip staging. For hosted XNU, check `image-check` and stop if the [Data store or seed](kernel/patches/oneios-hosted/0004-README.md) looks wrong. |
-| Patch hosted XNU | `pull-kernel BACKUP_DIR` saves the verified pair. Put only matching `kernel.kc` and `kernel.kc.hashes` in `PATCH_DIR`. Use `manifest PATCH_DIR --stage`, then `image-check`. Roll back with `manifest BACKUP_DIR --stage`. |
+| Boot | [Check the existing installation](docs/build/phone.md#boot-an-installed-system). Even `PREFLIGHT OK` can precede an install or update. Stop for unexpected preparation, recovery or a suspect Data store or seed. Use `switch` without staging only for a confirmed boot. |
+| [Patch hosted XNU](docs/phone-staging-flow.md#replace-the-kernel-pair) | `pull-kernel BACKUP_DIR` saves the verified pair. Put only matching `kernel.kc` and `kernel.kc.hashes` in `PATCH_DIR`. Use `manifest PATCH_DIR --stage`, then `image-check`. Roll back with `manifest BACKUP_DIR --stage`. |
 | Update native iKernel | On V54, use `ikernel backup --out BACKUP_DIR` and verify `SHA256SUMS` covers the changes. Use `ikernel update --ikernel PATH`. Include companions only for compatibility. [Restore the saved files](docs/build/v54.md#update-a-stopped-native-v54-root) with the same options. |
-| Replace the hosted boot add-on | Save the existing sidecar and trust file with `addon --backup ADDON_BACKUP`. Use `addon FILE` with `FILE.cdhashes` or `--cdhashes LIST`, then `image-check`. Restore both with `manifest ADDON_BACKUP --stage`. |
+| Replace the hosted boot add-on | `addon FILE` replaces the [whole sidecar](docs/phone-staging-flow.md#replace-a-hosted-add-on). Preserve other payloads. Save it and the trust file with `addon --backup ADDON_BACKUP`. Supply matching `FILE.cdhashes` or `--cdhashes LIST`, then `image-check`. Check for intervening changes before restoring both with `manifest ADDON_BACKUP --stage`. |
 | Replace a runtime | `stage runtime DIR` takes a package. `stage runtime-asis DIR` takes a complete local copy with modified binaries. Both stage the runtime independently of the image. |
 | Refresh installed plug-ins **and** SAPD | `refresh-addons --sapd-kit DIR` requires a hosted image, existing SAPD and a matching trusted unpacked kit and runtime. For one add-on, use a targeted operation or ask before expanding scope. |
 | Change a setting | `conf show`, then `conf set KEY=VALUE`. Restore the prior value or `conf unset KEY`. Leave the image manifest alone. |
