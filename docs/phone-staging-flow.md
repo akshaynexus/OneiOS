@@ -10,6 +10,10 @@ writes files individually. Determine which writes completed before retrying.
 
 ## Replace the kernel pair
 
+The CLI patch leaves `kernel.prev` and `image.conf` untouched. The manager’s build ID
+and kernel SHA can be stale. Verify the actual pair and keep a separate backup.
+[Restore kernel](../oneos/protocol.md) can undo unrelated changes.
+
 1. Check `oneios-tool phone sums` and `oneios-tool phone image-check`. Record the build,
    kernel and hash-list digests, manifest and `data.seed` line. Save the verified pair
    with `oneios-tool phone pull-kernel BACKUP_DIR`.

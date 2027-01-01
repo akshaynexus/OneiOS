@@ -152,9 +152,12 @@ matches `kb.json`. Otherwise `fetch` the selected profile's `["kernelcache"]` ro
 with resume into `make-kernel/inputs`. Decode `kernelcache.release.v54` via `im4p` to
 `make-kernel/kernelcache.macho` and pass its `bytes` and `sha256` to `kbcache`.
 
-`prelink` writes `make-kernel/out`. Activation via `finish kernel` can update hashes,
-lists, manifest and associated add-on state, retaining `kernel.prev`. The manager can
-automate activation. For a scoped change use the [hosted patch procedure](../docs/phone-staging-flow.md).
+`prelink` writes `make-kernel/out`. The manager can activate it automatically.
+Before `finish kernel`, preserve any previous fallback separately. Activation replaces
+the single `kernel.prev` with the current set. **Restore kernel** exchanges the kernel
+pair, manifest, image lists and `image.conf`. With `gpu.kept` it also restores the
+sidecar and owner trust, including prior absences. Check for unrelated updates before
+approving this swap. For a scoped change use the [hosted patch procedure](../docs/phone-staging-flow.md).
 [Historical Linux result](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/oneos/protocol.md)
 measured 12.4 s fetch and 0.1 s decode for 78,135,296 bytes (`349c4692…`).
 
