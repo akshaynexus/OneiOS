@@ -3512,6 +3512,7 @@ oneios-tool phone qrtr [--sensors] [--binary FILE] [--save FILE]
                                               #   attributes (no stream). --binary: this machine's sensorctl pushed to
                                               #   /data/local/tmp/oneios-sensorctl, run, removed (runtime/bridges/sensors/README.md)
 oneios-tool phone procs [--seconds 5] [--sort cpu|mem] [--top N] [--kernel] [--raw] [--from FILE]
+oneios-tool phone procs --memory PID
                                               # every process with its CPU share and RAM, with or without a session (read only):
                                               #   the session, the fork's watchers, the kernel's threads, and each Android or
                                               #   vendor process that still runs beside iOS ("The process list" below)
@@ -3805,20 +3806,30 @@ host PID to distinguish processes with the same name. The same formatting applie
 to saved `--raw` captures read with `--from`.
 
 `phone procs --threads PID --seconds 2 --top 10` reports the interval sample from Android
-`top` for one Linux PID. It verifies the process start time on both sides of the read.
+`top` for one Linux PID. The busiest rows include the allowed CPU list and requested
+`uclamp.min/max` at the end of the sample. A question mark means a field was
+unavailable. The command verifies the process start time on both sides of the read.
 The process table also checks start ticks before calculating deltas for a reused PID.
 Use `--threads PID --sample --seconds 2` to collect a private user-space call graph on
-an installed native iKernel guest. This requires `simpleperf` and accepts 1 to 10 seconds.
+an installed native iKernel guest or its GPU host. This requires `simpleperf` and accepts 1 to 10 seconds.
 The temporary recording is removed when the sampling shell exits.
+
+`phone procs --memory PID` reads `smaps` once for one installed native iKernel process or
+its GPU host. Use the Linux PID from the table. The phone checks the executable and the
+process lifetime and returns totals by mapping type in KiB. For the GPU host it also
+checks whether the `/dev/udmabuf` character device is visible in that process's
+mount namespace. Visibility alone does not establish a successful import. PSS apportions shared
+pages, including those inherited at fork. Private dirty and anonymous pages can overlap.
+The read can briefly delay mapping changes in the selected process. Use it between
+workloads. GPU driver allocations without a CPU mapping are outside these totals.
 
 - **What is read** (one script for root's shell, `procs.rs` `procs_script`): `/proc/stat` and every `/proc/PID/stat`
   (one `cat` of the files `ps -A -o PID=` names), the phone waits `--seconds`, the same again; then `grep -H` of six
   keys (`Uid`, `VmRSS`, `RssAnon`, `RssFile`, `RssShmem`, `VmSwap`) of every `/proc/PID/status`, `ps -A -w -o
   PID=,ARGS=`, `getprop` (init's services: `init.svc.NAME`, `init.svc_debug_pid.NAME`), `/proc/meminfo`, and the
   stage's `session/xnuhost.pid` and `control/display.pid`. Named files only: no glob, no directory walk, nothing
-  written, no signal. No `smaps` or `smaps_rollup`: that read walks a process's page tables under its mmap lock,
-  which would stall the maps and unmaps of iOS's tasks. So there is no PSS: `anon` (RssAnon) is a process's own
-  pages, and `rss` counts shared file pages once per process.
+  written, no signal. The process table skips `smaps` and `smaps_rollup`. Both `anon` (RssAnon)
+  and `rss` can count a shared page once per process.
 - **cpu%** measures each process's own user and system ticks (`utime + stime`) as a percentage of one CPU.
   The denominator is the change in the aggregate `/proc/stat` CPU counters divided by the online CPU count.
   A process that started inside the interval counts from zero. When a process such as `launchd` reaps a child,
@@ -3965,7 +3976,10 @@ own stdin for ever), one `exec-out` per binary. Named files only (`hw::tests::th
 unit tests). Run by the fork on an SM-S938B on 2026-11-20; not run here on the S24 Ultra. The files carry the
 handset's serial number: keep them in the git-ignored `logs/` or `out/`.
 
-**`phone cpu [--trace SECONDS] [--out FILE]`** (fix-host-overhead, 2026-11-15; `crates/oneios-phone/src/cpu.rs`). Read
+**`phone cpu [--trace SECONDS] [--out FILE]`** also reads optional Adreno KGSL fields on Android.
+The clock in MHz, busy percentage and power level indices are a snapshot. They do
+not report average utilization for the trace interval. Lower KGSL power level
+indices normally correspond to faster clocks. Read
 only, with or without a session: for each of cpu0-7 by name, the core (`regs/identification/midr_el1`), `cpu_capacity`,
 `topology/cluster_id`, the frequency domain (`cpufreq/related_cpus`), `cpuinfo_max_freq`, the table's top, the boost
 frequencies (`scaling_boost_frequencies`), `scaling_max_freq` (`CAPPED` when below the top), the governor and the current
@@ -5567,6 +5581,13 @@ The counters distinguish the current listener from saved log history where possi
 DNS failure counts remain visible after a later warm-up timeout. Live uplink status
 reports the type of connection and whether an address, gateway and DNS servers are
 available. The USB summary shows counts and a numeric error code when present.
+
+The same on-phone `dmesg` read reports the last three distinct `Android kernel OOM`
+victims in buffer order. Each line gives `host-pid`, optional kernel `time-s` and
+`rss-kib` (the sum of `anon-kib`, `file-kib` and `shmem-kib`). Only complete
+system or memory cgroup OOM kill records qualify. Task selection and reaper messages
+do not add victims. Raw lines and process names stay on the phone. Check PID and
+time against the session. A `SIGKILL` alone or missing kernel evidence is inconclusive.
 
 The same command reports the native Turnip and Reims cache sizes in KiB, including
 between sessions. Reims also shows the number of completed pipeline blobs and their

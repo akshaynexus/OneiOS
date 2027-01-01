@@ -1898,6 +1898,15 @@ by category, and shows address, gateway and DNS availability during takeover. Ke
 counts cover the available ring buffer and can include earlier sessions. Raw service output,
 network names and addresses stay on the phone.
 
+After an unexpected exit, run `oneios-tool phone ikernel status` promptly. Match the
+`Android kernel OOM` lines to the affected process's Linux host PID and exit time.
+The buffer can include other sessions and Android processes, and Linux can reuse PIDs.
+The phone reports up to three recent victims with their kernel timestamps in seconds
+when available. Each line shows total RSS in KiB and its anonymous, file and shared
+memory components. Process names and raw kernel messages stay on the phone.
+A `SIGKILL` alone cannot identify the cause. A missing match cannot rule out an OOM
+kill because the buffer may have rotated or been unreadable.
+
 Run `oneios-tool phone ikernel status` before and after a native session to compare the
 Turnip (`data/.cache/mesa_shader_cache*`) and Reims (`data/.cache/reims-vgpu-rt`) disk
 footprints in KiB. Reims also reports the count and total bytes of completed pipeline
@@ -2247,7 +2256,7 @@ $T phone benchmark apple-account run out/private/account-check  # one test from 
 $T phone benchmark apple-account collect out/private/account-check  # scoped logs after Settings responds
 $T phone benchmark apple-music out/bench-radio --mode radio --tap-xy 18,19  # 12 s window and direct GPU snapshot
 $T phone benchmark apple-music --analyze out/bench-radio --mode radio --json  # offline verdict from saved logs
-$T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
+$T phone cpu                       # CPU domains, caps, cpusets and threads, plus available KGSL clock and load
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
                                    # services.txt lists Binder and HIDL interfaces, telephony-features.txt lists radio and GPS features
@@ -2268,8 +2277,9 @@ $T phone qrtr                      # read only: whether a root process reaches t
 $T phone procs                     # every process with its CPU share and RAM (read only, with or without a session):
                                    #   what of One UI still runs beside iOS and what it costs (docs/plan-ios-first-session.md)
 $T phone procs --seconds 30 --raw > procs.raw; $T phone procs --from procs.raw --sort mem   # keep a capture; its report by RAM
-$T phone procs --threads PID --seconds 2 --top 10   # host Linux PID, interval thread CPU
-$T phone procs --threads PID --sample --seconds 2   # native iKernel guest, private simpleperf report
+$T phone procs --threads PID --seconds 2 --top 10   # Linux PID, interval CPU and current affinity and clamps
+$T phone procs --threads PID --sample --seconds 2   # native iKernel guest or GPU host, private simpleperf report
+$T phone procs --memory PID         # one native guest or GPU host, proportional and private memory in KiB
 $T phone pull-log DIR --native [--dyld-cache MAIN] [--keep]   # live iKernel takeover, host decode
 $T phone pull-log DIR               # hosted XNU, beside an open session: the runtime's oneios-tool
                                    #   reads the staged store on the phone (ioslog show), only the gzipped text crosses

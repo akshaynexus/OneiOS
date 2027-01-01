@@ -240,10 +240,13 @@ pub enum Command {
     /// the fork's watchers, the kernel's threads, and each Android or vendor process that still runs beside iOS (its
     /// init service, and which bridge needs it). docs/plan-ios-first-session.md
     Procs {
+        /// One native iKernel or GPU host PID's memory by mapping type (reads smaps once)
+        #[arg(long, value_name = "PID", conflicts_with_all = ["threads", "sample", "seconds", "top", "kernel", "raw", "from", "sort"])]
+        memory: Option<std::num::NonZeroU32>,
         /// Show the busiest threads of a Linux PID by interval CPU
         #[arg(long, value_name = "PID", conflicts_with_all = ["kernel", "raw", "from", "sort"])]
         threads: Option<std::num::NonZeroU32>,
-        /// Profile this native iKernel guest with simpleperf instead (1 to 10 seconds)
+        /// Profile this native iKernel guest or GPU host with simpleperf instead (1 to 10 seconds)
         #[arg(long, requires = "threads", conflicts_with = "top")]
         sample: bool,
         /// Seconds between the two CPU readings (0: one reading, no CPU figures)
@@ -960,6 +963,7 @@ pub fn main(cli: Cli) -> i32 {
             media_wait::run(serial, stacks, clock_stacks, client.as_deref())
         }
         Command::MediaSample => media_sample::run(serial),
+        Command::Procs { memory: Some(pid), .. } => Adb::connect(serial).and_then(|adb| procs::memory(&adb, pid)),
         Command::Procs { seconds, top, threads: Some(pid), sample, .. } => {
             Adb::connect(serial).and_then(|adb| procs::threads(&adb, pid, seconds, top, sample))
         }
