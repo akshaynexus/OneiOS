@@ -413,12 +413,17 @@ main(int argc, char **argv)
 	check("destroy", locks == 0, "every IOSurfaceLock was unlocked once the context was gone (%d left)", locks);
 	struct ngl_surf_stats ss;
 	ngl_surf_stats(&ss);
-	printf("oneios-gl-test: copies: %u surfaces, %u uploads (%llu bytes), %u write backs (%llu bytes); %u frames, %u "
-	    "presents\n", ss.surfaces, ss.uploads, (unsigned long long)ss.upload_bytes, ss.write_backs,
-	    (unsigned long long)ss.write_back_bytes, ngl_frames(), ngl_presents());
+	double back_mean_ms = ss.write_back_batches ? (double)ss.write_back_ns_total / ss.write_back_batches / 1e6 : 0.0;
+	printf("oneios-gl-test: copies: %u surfaces, %u uploads (%llu bytes), %u write backs (%llu bytes), copy-back %u "
+	    "batches mean %.3f ms max %.3f ms; %u frames, %u presents\n", ss.surfaces, ss.uploads,
+	    (unsigned long long)ss.upload_bytes, ss.write_backs, (unsigned long long)ss.write_back_bytes,
+	    ss.write_back_batches, back_mean_ms, (double)ss.write_back_ns_max / 1e6, ngl_frames(), ngl_presents());
 	if (!ngl_in_place()) {
 		check("copies", ss.uploads >= 3 && ss.write_backs >= 6, "the copied way did its uploads (%u) and write backs (%u)",
 		    ss.uploads, ss.write_backs);
+		check("copy-back timing", ss.write_back_batches > 0,
+		    "the copied path measured %u blocking write-back batches (mean %.3f ms, max %.3f ms)",
+		    ss.write_back_batches, back_mean_ms, (double)ss.write_back_ns_max / 1e6);
 	}
 	CFRelease(target);
 	CFRelease(inv);

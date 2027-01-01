@@ -18,7 +18,8 @@
  *                        one per surface per process, shared by every context): filled from the surface when the
  *                        surface's seed moved since (at the bind and before each draw that samples it), and
  *                        written back into the surface at the flush that follows a draw or clear into it (view.c
- *                        ngl_flush: glFlush, the present, glFinish). This is the Metal layer's IOSurface way too
+ *                        ngl_flush: the present and glFinish; copy-back flushes the current context itself. This is
+ *                        the Metal layer's IOSurface way too
  *                        ("as copies", section 4). Its cost is the bytes: a 720x1560 BGRA frame is 4.5 MB each way.
  *   ONEIOS_GL_SURFACE=copy takes the copied way on softpipe as well (the host test runs both).
  *
@@ -31,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
@@ -189,6 +191,16 @@ static pthread_mutex_t surf_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct ngl_surf *surfs;
 static unsigned nsurfs, rounds, nwritten;
 static struct ngl_surf_stats stats;
+
+static uint64_t
+surf_now_ns(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
+	}
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 #define SURF_KEEP_ROUNDS 600    /* an unreferenced surface not bound for this many flushes is let go */
 #define SURF_MAX 128
@@ -416,6 +428,7 @@ ngl_surf_write_back(void)
 	if (__atomic_load_n(&nwritten, __ATOMIC_RELAXED) == 0) {
 		return 0;
 	}
+	uint64_t started_ns = surf_now_ns();
 	if (ngl_cur != NULL) {
 		ngl_ctx_flush(ngl_cur->ctx);
 	}
@@ -435,6 +448,13 @@ ngl_surf_write_back(void)
 	}
 	nwritten = 0;
 	surf_evict();
+	uint64_t ended_ns = surf_now_ns();
+	uint64_t elapsed_ns = started_ns != 0 && ended_ns >= started_ns ? ended_ns - started_ns : 0;
+	stats.write_back_batches++;
+	stats.write_back_ns_total += elapsed_ns;
+	if (elapsed_ns > stats.write_back_ns_max) {
+		stats.write_back_ns_max = elapsed_ns;
+	}
 	pthread_mutex_unlock(&surf_lock);
 	return n;
 }
