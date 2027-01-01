@@ -75,7 +75,8 @@ side_keys = "gpio_keys / s2mpu15-power-keys (never grab)"
 vibrator = "sec_vibrator_inputff (evdev)"
 
 [peripherals]
-# [U] hardware bridge status until the phone boots iOS: Wi-Fi/BT, audio, charger, camera all unverified.
+# Generic Wi-Fi/BT, AAudio, camera, battery and thermal adapters exist in OneiOS. Their A55 HAL/service
+# availability and end-to-end operation are not established by code or the host probe; leave values unverified.
 wifi_bt = "[U] (unverified)"
 audio = "[U] (unverified)"
 charger = "[U] (unverified)"

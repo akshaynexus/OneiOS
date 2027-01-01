@@ -6,6 +6,8 @@ on:
       - ".github/workflows/xclipse-metal-check.yml"
       - "runtime/Cargo.toml"
       - "runtime/xnuhost/**"
+      - "runtime/bridges/**"
+      - "profiles/host-galaxy-a55-s5e8845.toml"
       - "userland/metal-amd/**"
       - "docs/a55.md"
   workflow_dispatch:
@@ -17,11 +19,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Format and test the Rust host renderer
+      - name: Format and test the Rust host runtime
         run: |
           set -euo pipefail
           cargo fmt --manifest-path runtime/Cargo.toml --all --check
-          cargo test --manifest-path runtime/Cargo.toml --locked -p xnuhost --lib
+          cargo test --manifest-path runtime/Cargo.toml --locked --workspace
       - name: Apply the complete Mesa patch series at the pinned commit
         run: |
           set -euo pipefail
