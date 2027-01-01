@@ -22,7 +22,7 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    Both `sapd-kit-<version>.tar.zst` (where `oneios-anisetted` is required) and `oneios-runtime`'s
    `kernel/{,24A446/,24C69/}gpuaddon` archives (checked by `check-release-addons`) carry
    `oneios-anisetted` (`addons/oneios-anisetted`) and `oneios-fairplayd` (`addons/oneios-fairplayd`, loopback
-   `127.0.0.1:6968`) alongside all four Apple ID / FairPlay compat shims.
+   `127.0.0.1:6968`) alongside the compatibility libraries and Music Radio observer.
    `oneios-tool sapd kit-fetch` also extracts and SHA-256 verifies Apple's `AOSKit_x86_64` NAC whitebox slice
    from the same `OSXUpd10.9.pkg` into `sapd-home/fp-engines/AOSKit_x86_64` for iCloud qualification (`/nac/sign`),
    then the arm64 `AppleAccount_26A434` beside it (as `sapd nac-fetch` does, about 55 MB of ranged reads) and the
@@ -319,27 +319,17 @@ a static fallback), and loads all six 16 KiB-aligned `arm64-v8a` Android Apple M
 natively from `fp-engines` (or auto-staged from `/data/app/com.apple.android.music*` by `xnuhost`) with
 `kd_fps: true` and `kd_fps_decrypt: true`.
 
-`liboneios-musicbridge.dylib` (`tools/sapd/compat/OneiOSMusicBridge.mm` + `MusicFairPlayController.mm`,
-built by `oneios-tool build guest compat`, packed into runtime `gpuaddon` and `sapd-kit`, and injected into
-`Music.app` by `runtime/ikernel/src/proc.rs`) hooks iOS `MediaPlaybackCore` (`MPCModelGenericAVItem`
-`loadAssetAndPlayerItemWithTask:completion:`, `cachableAssetWithURL:isHLS:options:`,
-`_prepareAssetForHLSPlayback:...`, `_didBecomeActivePlayerItem`, `_didResignActivePlayerItem`) and
-`AVURLAsset`/`AVPlayer`, clears local-`fairplayd` lease prevention (`shouldPreventPlayback`,
-`leasePlaybackPreventionState`, `MPCLeaseController`, `_MPCLeaseManager`, `ICMusicSubscriptionLeaseStatus`,
-`ICMusicSubscriptionFairPlayController`) when `corefp-helper` is ready so playback reaches Apple's real KSM,
-activates iOS `AVAudioSessionCategoryPlayback` with interruption/reset handling, reloads live HLS playlists
-for Apple Music Radio, runs native `ICSecureKeyDeliveryRequest` SPC/CKC exchange with `POST /corefp/rpc`,
-decrypts fMP4 audio sample batches, and renders clear AAC/ALAC via `AVSampleBufferAudioRenderer` with
-UniXNU's clock-sync and buffer-hold state machine.
+The MusicBridge add-on keeps its existing path, `liboneios-musicbridge.dylib`, in the runtime and
+SAPD kit. `oneios-tool build guest compat` builds it from `tools/sapd/compat/OneiOSRadioObserver.mm`.
+Only Music receives this observer. It forwards the original Radio response and error to the app and
+records a public station ID, the track count or the error chain in the app's temporary directory.
+It never substitutes media, changes a lease result or runs a second player. The older
+`OneiOSMusicBridge.mm` and `MusicFairPlayController.mm` sources are excluded from the target.
+`ONEIOS_MUSIC_BRIDGE_DISABLE=1` turns off observation.
 
-Alongside MusicBridge, `OneiOSStoreMachine.mm` hooks iOS 27's real `ICMachineDataActionHandler` selectors
-(`processActionFromResponse:withRequestContext:withCompletionHandler:`,
-`processAction:data:withRequestContext:version:withCompletionHandler:`), `ICMachineData{Provision,Sync,Erase}Operation`,
-`ICADIProvisionSession`, and `+[ICADIUtilities generateMachineDataForAccountID:...]` (Type-1 `/md?dsid=` with
-Type-2 `/store` fallback), while `OneiOSStoreGuid.mm` aligns both `-[ICDeviceInfo deviceGUID]` and
-`-[ICDeviceInfo deviceFairPlayGUIDData]` to the provisioned 12-hex `store_guid`. Host-tested only; live
-phone playback on SM-S928B (`24C69`) requires staging the updated `sapd-ios`, `liboneios-appleid.dylib`, and
-`liboneios-musicbridge.dylib`.
+The Apple ID library limits Music to its catalog role when loaded into the app.
+See the [S24 Ultra Radio results](userland.md#apple-music-subscription-lookup-on-the-s24-ultra)
+and the [benchmark criteria](phone-benchmark.md#apple-music-radio-and-stream-check).
 
 Signing happens on the phone's own Wi-Fi (sapd does the small SAP setup handshake with Apple once, then
 signs from then on; the NAC engine does the iCloud qualify handshake and re-establishes its session every

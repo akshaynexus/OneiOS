@@ -125,7 +125,7 @@ the client does not inherit your shell's PATH.
 Run the host tests separately before releasing. `oneios-tool release VERSION --skip-tests --build-only`
 builds and verifies the runtime, OneiOS APK and SAPD kit. It writes `notes.md` and, for the kit, `kit-notes.md`
 in `out/release-local/VERSION/`. The APK lane checks the full application ID `com.akshaynexus.oneios` and produces
-`OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The runtime lane compares all four shared compatibility libraries and `oneios-anisetted` and `oneios-fairplayd`
+`OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The runtime lane compares all five shared compatibility libraries and `oneios-anisetted` and `oneios-fairplayd`
 in every runtime add-on against the archive-verified kit. A mismatch stops publication even if both
 copies pass their individual signature checks. The runtime includes Hosted
 XNU, iKernel, Gunyah host files, the pinned kernels and guest plug-ins by default. Add `--gunyah-guest-kit`
@@ -1348,7 +1348,7 @@ oneios-tool ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--gl GLBUNDLE] [--
 oneios-tool ios addon OUTPUT --merge STAGED.gpuaddon --camera DIR --replace   # rebuild one component of a staged addon: the files given replace the same paths (--camera: all of camera/), the rest (Metal, compat shims, sapd, inject dylibs, services) is kept; without --replace a duplicate path is refused (2026-12-06)
 # Local SAPD preflight rejects incomplete kits; public release validation does not install SAPD.
 oneios-tool ios check-release-addons STAGE --source REPO  # read-only archive, CDHash and kernel provenance verification
-oneios-tool build guest compat [--out DIR]   # compile and sign the four in-tree compatibility companions (Apple ID, activation, location, and the FairPlay fallback) into DIR (default: `out/compat`) with `ios sign` (fallback `ldid -S`) and verify each arm64e Mach-O + CDHash
+oneios-tool build guest compat [--out DIR]   # compile, sign and verify the Apple ID, activation, location, FairPlay and Music Radio libraries (default: out/compat)
 ```
 
 | Command | Was | Needs | Compared with the script (Linux PC, 2026-11-21) |

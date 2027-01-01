@@ -200,7 +200,7 @@ struct AllOutput {
     /// Omit the camera plugin explicitly (it is built by default).
     #[arg(long)]
     no_camera: bool,
-    /// Omit the 3 compatibility shim dylibs explicitly (built by default).
+    /// Omit the compatibility shims and companions (built by default).
     #[arg(long)]
     no_compat: bool,
     /// Omit the complete sapd host/iOS/assets/injection kit explicitly.
@@ -239,7 +239,7 @@ enum Action {
     },
     /// Build the camera plugin and camera-only GPU addon.
     Camera(CameraOutput),
-    /// Build and sign the 3 OneiOS compatibility shim dylibs (AppleID, Activation, Location).
+    /// Build and sign the Apple ID, activation, location, FairPlay and Music Radio add-ons.
     Compat(CompatOutput),
     /// Assemble the existing components into a combined GPU addon.
     Addon(AddonOutput),

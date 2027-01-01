@@ -25,6 +25,8 @@ enum OneiOSAppleIDRole {
     kOneiOSAppleIDRoleStore = 1u << 3,
     /* installd verifies decrypted Mach-O code signatures (OneiOSFairPlayCompat.mm). */
     kOneiOSAppleIDRoleInstall = 1u << 4,
+    /* Music uses catalog and storefront compatibility. iOS owns its playback requests. */
+    kOneiOSAppleIDRoleMusicCatalog = 1u << 5,
 };
 
 enum OneiOSKeychainDowngradeAction {
@@ -61,8 +63,10 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
     // normalization run there alongside the keychain downgrade.
     if (!strcmp(progname, "accountsd"))
         return kOneiOSAppleIDRoleKeychain | kOneiOSAppleIDRoleStore;
+    if (!strcmp(progname, "Music"))
+        return kOneiOSAppleIDRoleBagShim | kOneiOSAppleIDRoleMusicCatalog;
     if (!strcmp(progname, "appstored") || !strcmp(progname, "itunesstored") || !strcmp(progname, "AppStore") ||
-        !strcmp(progname, "amsaccountsd") || !strcmp(progname, "itunescloudd") || !strcmp(progname, "Music") ||
+        !strcmp(progname, "amsaccountsd") || !strcmp(progname, "itunescloudd") ||
         !strcmp(progname, "amsengagementd") || !strcmp(progname, "storekitd"))
         return kOneiOSAppleIDRoleBagShim | kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore;
     // installd gets only the offline FairPlay signature-verification fallback for binaries just
@@ -70,6 +74,14 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
     if (!strcmp(progname, "installd"))
         return kOneiOSAppleIDRoleInstall;
     return kOneiOSAppleIDRoleNone;
+}
+
+/* Re-evaluated as images load. Loading iTunesCloud in Music must never widen its explicit roles. */
+static inline int oneios_appleid_discover_roles_c(const char *name, unsigned roles)
+{
+    return name && !(roles & kOneiOSAppleIDRoleMusicCatalog) && strcmp(name, "fairplayd.H2") &&
+           strcmp(name, "mobileactivationd") && strcmp(name, "locationd") && strcmp(name, "installd") &&
+           strcmp(name, "akd") && strcmp(name, "adid") && strcmp(name, "accountsd");
 }
 
 /*

@@ -38,7 +38,7 @@ pub const DEFAULT_APK_URL: &str = "https://apps.mzstatic.com/content/android-app
 pub const CORE_FP: &str = "libCoreFP.so";
 pub const STORE_API: &str = "libstoreapi.so";
 /// Additional Android Apple Music FairPlay/LSKD/ADI/FPDI libraries extracted when present
-/// (for native AArch64 `corefp-helper` + `OneiOSMusicBridge` FairPlay Streaming playback).
+/// for the native AArch64 helper. The Music Radio observer does not load these libraries.
 pub const EXTRA_COREFP_LIBS: [&str; 4] = ["libCoreLSKD.so", "libCoreADI.so", "libFPDIFor3P.so", "libc++_shared.so"];
 /// Accepted store libraries, in preference order (staged as `libstoreapi.so`).
 const STORE_CANDIDATES: [&str; 2] = ["libstoreapi.so", "libstoreservicescore.so"];

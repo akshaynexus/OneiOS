@@ -38,7 +38,7 @@ $T build kernel --profile 24B156 --out cli
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
 $T build guest nativemetal test                      # UniXNU/NativeMetal Rust workspace + xnuhost VirtGpuChannel tests
-$T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
+$T build guest compat [--out DIR]                     # 5 signed compatibility dylibs including the Music Radio observer (default: out/compat)
 $T build guest anisette [--out FILE]                 # on-device Anisette/ADI provider oneios-anisetted + fpdec (default: out/anisette/oneios-anisetted)
 $T build guest fairplayd [--out FILE]                # on-device offline FairPlay IPA decrypt daemon oneios-fairplayd (:6968, userland/fairplay) (default: out/fairplayd/oneios-fairplayd)
 $T build guest sapd --flavor macos|android           # sapd signer + assets (default: macos with AOSKit NAC; android for arm64-v8a fp-engines)
@@ -49,19 +49,18 @@ $T build package 0.0.0-dev
 $T build image --help
 $T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
 $T build all --no-camera --no-sapd --no-fairplay --no-anisette  # explicitly omit those default components
-$T build guest all --no-compat                        # explicitly omit the 4 compatibility dylibs from build guest all
+$T build guest all --no-compat                        # explicitly omit the compatibility libraries from build guest all
 $T build guest metal --metal-rt                      # fallback: metal2vulkan-rt + Turnip
 $T build guest metal --no-metal-rt                   # legacy 624bab3 bridge (missing some current frontend ABI exports)
 ```
 
 Run the runtime host suite explicitly with `$T build runtime --test`. The kernel command prints the path to pass as
-`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 4 signed compatibility dylibs
-(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, and the FairPlay companion
-`liboneios-fairplay.dylib` from `tools/sapd/fairplay_serve.c`, reusing the sapd build when sapd is enabled), and packs
-them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`). `build compat` compiles and signs all four;
-a hand-made addon may still omit the FairPlay companion, but a normal release must carry all four — the release gate
-(`oneios-tool ios check-release-addons`; [`docs/releases.md`](releases.md)) recomputes each one's CDHash from the
-addon's bytes.
+`--kernel-kc`. The guest command packs the Metal bundle, camera plugin and five signed libraries into
+the combined boot add-on (`kernel.kc.gpuaddon` and `.cdhashes`). `build guest compat` builds
+`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`,
+`liboneios-fairplay.dylib` and `liboneios-musicbridge.dylib`. The last library observes Radio
+results in Music. It has no player of its own. The guest build reuses the libraries from the SAPD
+build when enabled. The [release gate](releases.md) recomputes all five CDHashes from the add-on.
 
 The CLI prints build phases, completed work, speed, and the estimated time left for phases with a measurable
 total. Interactive `build all` defaults to `--progress bars`: one live bar per lane with phase, amount, speed,

@@ -567,17 +567,18 @@ const COMPAT_SPECS: [CompatSpec; 5] = [
         needs_mobile_gestalt: false,
     },
     CompatSpec {
-        source: "OneiOSMusicBridge.mm",
-        extra_sources: &["MusicFairPlayController.mm"],
+        // Preserve the add-on name used by both the kit and iKernel. Music owns the player.
+        source: "OneiOSRadioObserver.mm",
+        extra_sources: &[],
         dylib: oneios_ios::addon::MUSICBRIDGE_COMPAT_DYLIB,
         identifier: "org.oneios.compat.musicbridge",
-        frameworks: &["Foundation", "CoreFoundation", "AVFoundation", "CoreMedia"],
+        frameworks: &["Foundation"],
         libraries: &[],
         needs_mobile_gestalt: false,
     },
 ];
 
-/// Compile and sign the three in-tree compatibility shims and FairPlay companion into `out`
+/// Compile and sign the three in-tree compatibility shims, FairPlay companion and Radio observer into `out`
 /// (default: `out/compat`). Uses OneiOS's built-in Rust signer (`oneios_ios::sign::sign`,
 /// falling back to `ldid -S` only if `codesign_allocate` is absent) and verifies every output
 /// via `oneios_tweaks::macho::describe`.
@@ -1450,6 +1451,15 @@ fn copy_artifact(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_addon_only_builds_the_radio_observer() {
+        let music = COMPAT_SPECS.iter().find(|s| s.dylib == oneios_ios::addon::MUSICBRIDGE_COMPAT_DYLIB).unwrap();
+        assert_eq!(music.source, "OneiOSRadioObserver.mm");
+        assert!(music.extra_sources.is_empty());
+        assert_eq!(music.frameworks, &["Foundation"]);
+        assert!(music.libraries.is_empty());
+    }
 
     fn scratch(name: &str) -> job::Temp {
         let path = std::env::temp_dir().join(format!("oneios-unicorn-{name}-{}", std::process::id()));

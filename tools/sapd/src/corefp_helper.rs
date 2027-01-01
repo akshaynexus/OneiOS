@@ -2,10 +2,8 @@
 //! In-process native AArch64 ELF loader for Android Apple Music's `libCoreFP.so` +
 //! `libCoreLSKD.so` + `libstoreapi.so` (`UniXNU`'s `corefp-helper`, ported into `sapd`).
 //!
-//! Exposes the 24-byte framed `CFP1` IPC protocol over `sapd`'s loopback HTTP endpoint
-//! `POST /corefp/rpc` so sandboxed iOS `Music.app` (`liboneios-musicbridge.dylib`) can
-//! generate FairPlay Streaming SPCs, process CKCs, and decrypt fMP4 audio sample batches
-//! at native ARM64 speed without Unicorn overhead or Seatbelt Unix-socket restrictions.
+//! Exposes the 24-byte framed `CFP1` IPC protocol over `sapd`'s loopback HTTP endpoint.
+//! The Music Radio observer has no dependency on this helper.
 
 #[cfg(has_corefp_helper)]
 use std::ffi::{CStr, CString};

@@ -5576,6 +5576,8 @@ static void oneios_appleid_apply(void)
             if (!oneios_appleid_activate_ic_signing(objc_getClass("ICSAPSession"), objc_getClass("ICFPSAPContext"),
                                                     &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(ic-signing): %{public}@", error);
+        }
+        if (roles & (kOneiOSAppleIDRoleStore | kOneiOSAppleIDRoleMusicCatalog)) {
             /* 2. Store User-Agent alignment (MacAppStore dt:1 for auth/v1/native/fast and consumer
              *    Store/Music sessions, Configurator/2.21 for volumeStoreDownloadProduct/buyProduct)
              *    plus genuine storefront JWT capture & AMSMediaTokenService fallback. */
@@ -5589,6 +5591,8 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_appleid_activate_session_headers(objc_getClass("NSURLSession"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(session-headers): %{public}@", error);
+        }
+        if (roles & kOneiOSAppleIDRoleStore) {
             error = nil;
             if (!oneios_store_guid_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-guid): %{public}@", error);
@@ -5598,12 +5602,16 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_store_review_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-review): %{public}@", error);
+        }
+        if (roles & (kOneiOSAppleIDRoleStore | kOneiOSAppleIDRoleMusicCatalog)) {
             /* 3. Storefront normalization (,13, ,32 and ,34 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;
             if (!oneios_appleid_activate_storefront(objc_getClass("ACAccount"), objc_getClass("NSHTTPURLResponse"),
                                                     &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
+        }
+        if (roles & kOneiOSAppleIDRoleStore) {
             /* 4. APSR reverse-push disable (kills a 30 s IDS timeout on buyProduct). */
             error = nil;
             if (!oneios_appleid_activate_reverse_push(objc_getClass("AMSPurchaseProtocolHandler"),
@@ -5650,12 +5658,8 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
     /* Processes injected on demand by ikernel's Mach-O dependency scanner (e.g., Podcasts, AppleTV,
      * Books, News, Fitness, Maps, Freeform, Mail, FindMy, Notes, Reminders, Home, Health, Preferences)
      * activate Store/Keychain roles dynamically when dyld loads AppleMediaServices/iTunesCloud/Accounts/CloudKit.
-     * Keep core auth/install/activation/location daemons strictly on their explicit roles. */
-    oneios_active_on_demand = NO;
-    if (name && strcmp(name, "fairplayd.H2") && strcmp(name, "mobileactivationd") && strcmp(name, "locationd") &&
-        strcmp(name, "installd") && strcmp(name, "akd") && strcmp(name, "adid") && strcmp(name, "accountsd")) {
-        oneios_active_on_demand = YES;
-    }
+     * Keep the Music catalog and core auth/install/activation/location daemons on their explicit roles. */
+    oneios_active_on_demand = oneios_appleid_discover_roles_c(name, roles) ? YES : NO;
     if (roles & (kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore)) {
         BOOL hasBridge = oneios_kernel_has_fairplay_bridge();
         BOOL hasDaemons = oneios_fp_daemon_plists_effectively_present() ? YES : NO;

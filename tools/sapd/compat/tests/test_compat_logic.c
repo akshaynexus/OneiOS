@@ -56,7 +56,13 @@ static void test_appleid_roles(void)
     assert(oneios_appleid_roles_for_process_c("AppStore") == store_roles);
     assert(oneios_appleid_roles_for_process_c("amsaccountsd") == store_roles);
     assert(oneios_appleid_roles_for_process_c("itunescloudd") == store_roles);
-    assert(oneios_appleid_roles_for_process_c("Music") == store_roles);
+    unsigned music = oneios_appleid_roles_for_process_c("Music");
+    assert(music == (kOneiOSAppleIDRoleBagShim | kOneiOSAppleIDRoleMusicCatalog));
+    assert(!oneios_appleid_discover_roles_c("Music", music));
+    assert(oneios_appleid_discover_roles_c("AppStore", store_roles));
+    assert(oneios_appleid_discover_roles_c("MusicRecognition", kOneiOSAppleIDRoleNone));
+    assert(!oneios_appleid_discover_roles_c("accountsd", oneios_appleid_roles_for_process_c("accountsd")));
+    assert(!oneios_appleid_discover_roles_c(NULL, kOneiOSAppleIDRoleNone));
     assert(oneios_appleid_roles_for_process_c("amsengagementd") == store_roles);
     assert(oneios_appleid_roles_for_process_c("storekitd") == store_roles);
 
