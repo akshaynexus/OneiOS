@@ -3724,6 +3724,31 @@ lens roles and geometry before building the guest profile.
 On SM-S928, iOS and the control report use the [enclosure warning](../runtime/bridges/thermal/README.md#native-s24-ultra-enclosure-warning).
 Background backoff and the host thermal log retain the aggregate pressure.
 
+Native background backoff evaluates sustained pressure and proactive SoC pacing
+separately for each thread. For example, `bg backoff heavy (uclamp.max 320 sustained,
+192 soc-pace` means an unboosted default daemon can receive 320. After boot only
+eligible lower-priority work (nice +5 and up) and GPU housekeeping can also receive
+192 from SoC pacing. The 28 s boot window still includes shader compilation.
+
+iKernel assigns nice -4 to app main threads and helpers, 0 to default workers
+and +4 to utility workers. The host groups existing scheduler readings by Linux PID.
+A negative nice or boosted process leader, a missing leader, or a normal-policy
+thread at -4, +4 or +14 protects that process's normal and utility workers.
+Explicit background and maintenance work in the same app remains eligible.
+This estimates the scheduling tier. Without a frontmost-app signal, an app with
+only nice 0 threads looks like a default daemon. A reused worker's new priority
+takes effect at the next scan.
+
+Before changing a ceiling the host rechecks the task's start time and scheduler
+attributes. On promotion or cooldown it restores only a matching task and maximum.
+A concurrent floor change can cause `sched_setattr` to return `EINVAL`. The host
+rechecks that thread once and continues the scan. The 55 °C battery return and
+the latched 60% ceiling or any stricter limit still take precedence. Host-tested
+with `cargo test --locked -p xnuhost --lib -- ikernel_host::thermal_link:: ikernel_host::realtime:: ikernel_host::kgsl_boost::`
+in `runtime/`. The SM-S928B boot on iOS 27.3 `24C69` reached the post-boot
+backoff scan. A CPU trace during multi-core work showed all eight CPUs active.
+The trace alone cannot attribute a score change to this policy.
+
 On SM-S938 or pa3q, the [native S25 Ultra background policy](../runtime/bridges/thermal/README.md#native-s25-ultra-background-work)
 requests a 1 s sensor interval. The 0.1.92 report with this profile's detailed
 CPU accounting showed the SoC rising from 60.2 to 103.8 °C between 5 s
