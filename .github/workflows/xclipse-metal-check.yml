@@ -7,6 +7,9 @@ on:
       - "runtime/Cargo.toml"
       - "runtime/xnuhost/**"
       - "runtime/bridges/**"
+      - "tools/oneios-tool/crates/oneios-phone/**"
+      - "tools/oneios-tool/Cargo.toml"
+      - "tools/oneios-tool/Cargo.lock"
       - "profiles/host-galaxy-a55-s5e8845.toml"
       - "userland/metal-amd/**"
       - "docs/a55.md"
@@ -24,6 +27,11 @@ jobs:
           set -euo pipefail
           cargo fmt --manifest-path runtime/Cargo.toml --all --check
           cargo test --manifest-path runtime/Cargo.toml --locked --workspace
+      - name: Check phone host profile parity
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path tools/oneios-tool/Cargo.toml --all --check
+          cargo test --manifest-path tools/oneios-tool/Cargo.toml --locked -p oneios-phone
       - name: Apply the complete Mesa patch series at the pinned commit
         run: |
           set -euo pipefail
