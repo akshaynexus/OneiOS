@@ -5,6 +5,13 @@ waits for xnuhost teardown, clears readiness and starts a fresh child in the sam
 namespace and cgroup. The watcher checks the parent, namespace and process name
 before adopting the new PID. Return requests take precedence. The host can supply
 [session-only executable patches](building.md#restart-native-ios-while-one-ui-stays-stopped).
+With the panel on, a fresh `gpu-host: compute demand` record can briefly
+raise GPU and matching application CPU floors between display flips. The
+host accepts these records only from the GPU child. Existing thermal
+limits, screen-off handling and the One UI return guard take precedence.
+The `gpu-host: memory totals` line preserves numeric import and copy
+counters from Reims reports that exceed the normal log line length.
+
 The companion's runtime tail skips incomplete leading lines after a burst or log rotation.
 
 See [frame handoff](idroid-frame-handoff.md) for how xnuhost wakes the DRM copy worker only on new mailbox work, keeps separate damage regions, and publishes grouped fence completions.

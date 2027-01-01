@@ -170,6 +170,16 @@ fn is_background_gpu_comm(comm: &str) -> bool {
     matches!(comm, "iconservicesage" | "WidgetRenderer_" | "cameracaptured" | "chronod")
 }
 
+/// Drop the procfs terminator only. A task name can itself contain newlines.
+fn peer_comm(line: &str) -> &str {
+    let comm = line.strip_suffix('\n').unwrap_or(line);
+    if comm.trim().is_empty() || comm.chars().any(char::is_control) {
+        "?"
+    } else {
+        comm
+    }
+}
+
 fn native_queue_priority(enabled: bool, compositor: bool, draws_poster: bool, name: &str, guest: u32) -> u32 {
     let comm = comm_of(name);
     if enabled && (compositor || comm == "SpringBoard") {
@@ -295,7 +305,12 @@ impl Default for HostConfig {
 
 /// Writes a line of the host's log (`gpu-host: ...`).
 pub fn say(msg: &str) {
-    eprintln!("gpu-host: {msg}");
+    // Guest-supplied diagnostic text (e.g. a pipeline name) must stay on its own line.
+    if msg.contains(['\r', '\n']) {
+        eprintln!("gpu-host: {}", msg.replace(['\r', '\n'], " "));
+    } else {
+        eprintln!("gpu-host: {msg}");
+    }
 }
 
 #[inline]
@@ -798,6 +813,92 @@ struct ClientShared {
     wakes_changed: Arc<Condvar>,
 }
 
+/// Only the service thread writes this. Keep the global rate limit across client opens and
+/// defer the actual line until all completion waiters have been woken and the host lock is free.
+#[derive(Default)]
+struct ComputeNotice {
+    pid: Option<i32>,
+    at_ns: u64,
+}
+
+/// GPU work can continue without a single present. Track one conservative second of
+/// non-overlapping GPU time across the client's queues, independent of verbose statistics.
+struct ComputeDemand {
+    pid: i32,
+    through_ns: u64,
+    since_ns: u64,
+    busy_ns: u64,
+    sent_ns: u64,
+}
+
+impl ComputeDemand {
+    fn for_peer(pid: i32, comm: &str) -> Option<Self> {
+        if pid <= 0
+            || is_background_gpu_comm(comm)
+            || is_poster_comm(comm)
+            || comm.ends_with("Poster")
+            || comm.starts_with("Wallpaper")
+            || matches!(
+                comm,
+                "" | "?"
+                    | "backboardd"
+                    | "SpringBoard"
+                    | "WindowServer"
+                    | "UIKitSystem"
+                    | "launchd"
+                    | "runningboardd"
+                    | "CommCenter"
+                    | "mediaserverd"
+                    | "mediaremoted"
+                    | "MediaRemoteUI"
+                    | "audiomxd"
+                    | "coreaudiod"
+                    | "avconferenced"
+                    | "ikernel"
+                    | "ikernel-gpuhost"
+                    | "xnuhost"
+            )
+        {
+            return None;
+        }
+        Some(Self { pid, through_ns: 0, since_ns: 0, busy_ns: 0, sent_ns: 0 })
+    }
+
+    fn record(&mut self, created: u64, start: u64, end: u64, now: u64, notice: &mut ComputeNotice) {
+        const SECOND: u64 = 1_000_000_000;
+        // The delivery histogram can retain the duration of a misplaced sample. Demand
+        // requires an actual placement and a recent end, even for a multi-second buffer.
+        if created == 0 || start < created || end > now || now - end > SECOND / 2 {
+            return;
+        }
+        let floor = now.saturating_sub(SECOND);
+        let from = start.max(self.through_ns).max(floor);
+        if end <= from {
+            return;
+        }
+        // Expire at most one ns of work per elapsed ns, assuming the oldest work was
+        // contiguous. This can undercount sparse runs but never carries stale credit.
+        if self.since_ns < floor {
+            self.busy_ns = self.busy_ns.saturating_sub(floor - self.since_ns);
+            self.since_ns = floor;
+        }
+        if self.busy_ns == 0 {
+            self.since_ns = from;
+        }
+        self.busy_ns += end - from;
+        self.through_ns = end;
+        let renewing = self.sent_ns != 0 && now.saturating_sub(self.sent_ns) <= 2 * SECOND;
+        let threshold = if renewing { 50_000_000 } else { 100_000_000 };
+        if self.busy_ns < threshold || (notice.at_ns != 0 && now.saturating_sub(notice.at_ns) < SECOND) {
+            return;
+        }
+        self.busy_ns = 0;
+        self.sent_ns = now;
+        notice.pid = Some(self.pid);
+        notice.at_ns = now;
+    }
+}
+
 struct Client {
     shared: Arc<ClientShared>,
     connections: i32,
@@ -805,6 +906,7 @@ struct Client {
     has_context: bool,
     context: u32,
     context_created_ns: u64,
+    compute_demand: Option<ComputeDemand>,
     first_unit: u32,
     units: u32,
     blocks: BTreeMap<u64, u64>,
@@ -1697,6 +1799,7 @@ impl Host {
         let data = RGFX_CONTROL_RING_DATA_SIZE;
         let mut serviced: u64 = 0;
         let mut posted_scratch: Vec<u8> = Vec::new();
+        let mut notice = ComputeNotice::default();
         let s = self.started();
 
         loop {
@@ -1798,7 +1901,7 @@ impl Host {
                         if producer == c.queues[qi].last_producer {
                             continue;
                         }
-                        completed |= self.note_completed_idx(c, qi, complete, producer);
+                        completed |= self.note_completed_idx(c, qi, complete, producer, &mut notice);
                         c.queues[qi].last_producer = producer;
                         if producer != unsafe { load64(complete.add(K_CONSUMER)) } {
                             c.wakes += 1;
@@ -1813,6 +1916,14 @@ impl Host {
                     self.queues_changed.notify_all();
                 }
             }
+            self.send_compute_notice(&mut notice);
+        }
+    }
+
+    fn send_compute_notice(&self, notice: &mut ComputeNotice) {
+        if let Some(pid) = notice.pid.take() {
+            let now = notice.at_ns;
+            self.say(&format!("compute demand {pid} {now}"));
         }
     }
 
@@ -2492,29 +2603,27 @@ impl Host {
 
     // ---- Clients ------------------------------------------------------------------------------------------------
 
-    fn identify_peer(fd: RawFd) -> (String, bool, bool) {
+    fn identify_peer(fd: RawFd) -> (i32, String) {
         let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         let ok = unsafe {
             libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut c_void, &mut len) == 0
         };
-        if !ok {
-            return ("?".to_string(), false, false);
+        if !ok || cred.pid <= 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+            return (0, "?".to_string());
         }
-        let comm = std::fs::read_to_string(format!("/proc/{}/comm", cred.pid))
-            .ok()
-            .and_then(|s| s.lines().next().map(|l| l.to_string()))
-            .unwrap_or_else(|| "?".to_string());
-        let name = format!("{} {comm}", cred.pid);
+        let line = std::fs::read_to_string(format!("/proc/{}/comm", cred.pid)).unwrap_or_default();
+        (cred.pid, peer_comm(&line).to_owned())
+    }
+
+    fn new_client(&self, peer: RawFd) -> Arc<ClientShared> {
+        let (pid, comm) = Self::identify_peer(peer);
+        let compute_demand = ComputeDemand::for_peer(pid, &comm);
+        let name = if pid > 0 { format!("{pid} {comm}") } else { comm.clone() };
         // Linux comm keeps only the first 15 bytes of MercuryPosterExtension (and other *PosterEx* extensions).
         let draws_poster = is_poster_comm(&comm);
         // backboardd can import the poster before its first present or while the panel is blank.
         let compositor = comm == "backboardd";
-        (name, draws_poster, compositor)
-    }
-
-    fn new_client(&self, peer: RawFd) -> Arc<ClientShared> {
-        let (name, draws_poster, compositor) = Self::identify_peer(peer);
         let mut key: u64 = 0;
         unsafe {
             let fd = libc::open(c"/dev/urandom".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
@@ -2546,6 +2655,7 @@ impl Host {
             has_context: false,
             context: 0,
             context_created_ns: 0,
+            compute_demand,
             first_unit: 0,
             units: 0,
             blocks: BTreeMap::new(),
@@ -4737,7 +4847,14 @@ impl Host {
         tr.kinds.insert(obj_id, if memoryless { kind.to_ascii_uppercase() } else { kind });
     }
 
-    fn note_completed_idx(&self, c: &mut Client, qi: usize, complete: *const u8, producer: u64) -> bool {
+    fn note_completed_idx(
+        &self,
+        c: &mut Client,
+        qi: usize,
+        complete: *const u8,
+        producer: u64,
+        notice: &mut ComputeNotice,
+    ) -> bool {
         let data = c.queues[qi].create.complete_data_size as u64;
         let last_producer = c.queues[qi].last_producer;
         if data == 0 || producer.wrapping_sub(last_producer) > data {
@@ -4746,14 +4863,14 @@ impl Host {
         let queue_obj = c.queues[qi].create.obj_id;
         let mut moved = false;
         let mut at = last_producer;
-        while at + 8 <= producer {
+        while producer.saturating_sub(at) >= 8 {
             let off = (at % data) as usize;
             let rec = unsafe { complete.add(RGFX_RING_HEADER_SIZE as usize + off) };
             let mut words = [0u8; 8];
             unsafe { std::ptr::copy_nonoverlapping(rec, words.as_mut_ptr(), 8) };
             let w0 = u32::from_le_bytes(words[0..4].try_into().unwrap());
             let w1 = u32::from_le_bytes(words[4..8].try_into().unwrap());
-            if w1 < 8 || w1 % 8 != 0 || (w1 as u64) > data - (at % data) {
+            if w1 < 8 || w1 % 8 != 0 || (w1 as u64) > data - (at % data) || (w1 as u64) > producer - at {
                 break;
             }
             if self.config.trace && (w1 as usize) >= SIZEOF_RgfxMsgHeader {
@@ -4770,19 +4887,26 @@ impl Host {
                 self.say(&format!("rec {c_name}: seq {seqno} {kind} at {:.2}", trace_now_ms()));
             }
             if w0 == RGFX_EVT_CB_COMPLETE && (w1 as usize) >= SIZEOF_RgfxMsgHeader {
-                let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
-                unsafe { std::ptr::copy_nonoverlapping(rec, hdr.as_mut_ptr(), hdr.len()) };
-                let seqno = get(&hdr, RgfxMsgHeader_seqno);
-                if seqno > c.queues[qi].completed {
+                let mut done = [0u8; SIZEOF_RgfxCbComplete];
+                unsafe { std::ptr::copy_nonoverlapping(rec, done.as_mut_ptr(), done.len().min(w1 as usize)) };
+                let seqno = get(&done, RgfxMsgHeader_seqno);
+                let advanced = seqno > c.queues[qi].completed;
+                if advanced {
                     c.queues[qi].completed = seqno;
                     moved = true;
                 }
                 if (w1 as usize) >= SIZEOF_RgfxCbComplete {
-                    let mut done = [0u8; SIZEOF_RgfxCbComplete];
-                    unsafe { std::ptr::copy_nonoverlapping(rec, done.as_mut_ptr(), done.len()) };
                     let start_ns = get(&done, RgfxCbComplete_gpu_start_ns);
                     let end_ns = get(&done, RgfxCbComplete_gpu_end_ns);
-                    self.note_delivery(c, start_ns, end_ns);
+                    let now = record_now_ns();
+                    self.note_delivery_at(c, start_ns, end_ns, now);
+                    // RgfxCbComplete ends with u32 status (RGFX_CB_OK) and u32 error_code, both zero on success.
+                    const CB_RESULT: F = F(RgfxCbComplete_gpu_end_ns.0 + RgfxCbComplete_gpu_end_ns.1, 8);
+                    if let Some(demand) = &mut c.compute_demand {
+                        if advanced && get(&done, CB_RESULT) == 0 && !c.shared.closed.load(Ordering::Relaxed) {
+                            demand.record(c.context_created_ns, start_ns, end_ns, now, notice);
+                        }
+                    }
                     if self.config.verbose {
                         self.note_gpu_time(c, start_ns, end_ns);
                         if self.config.trace {
@@ -5146,10 +5270,6 @@ impl Host {
     /// GPU's waits between parts (`wire.rs` `RgfxCbComplete`), so a gap measured from it counts those waits too.
     /// The host cannot tell such a buffer apart: it does not offer `RGFX_FEATURE_CB_PARTS`, so no
     /// `RGFX_CMD_COMMAND_BUFFER_PART` reaches it.
-    fn note_delivery(&self, c: &mut Client, start_ns: u64, end_ns: u64) {
-        self.note_delivery_at(c, start_ns, end_ns, record_now_ns());
-    }
-
     fn note_delivery_at(&self, c: &mut Client, start_ns: u64, end_ns: u64, now: u64) {
         if start_ns == 0 || end_ns < start_ns {
             return; // The producer did not provide a run.
@@ -7279,6 +7399,123 @@ mod tests {
     }
 
     #[test]
+    fn compute_demand_excludes_unknown_system_and_background_peers() {
+        for name in [
+            "",
+            "?",
+            "backboardd",
+            "SpringBoard",
+            "WindowServer",
+            "UIKitSystem",
+            "mediaserverd",
+            "runningboardd",
+            "PosterBoard",
+            "MercuryPosterEx",
+            "AegirPoster",
+            "WeatherPoster",
+            "WallpaperAgent",
+            "iconservicesage",
+            "WidgetRenderer_",
+            "cameracaptured",
+            "chronod",
+            "app\ngpu-host: compute demand 42 77\n",
+            "app\rname\n",
+        ] {
+            assert!(ComputeDemand::for_peer(71, peer_comm(name)).is_none(), "{name:?}");
+        }
+        assert!(ComputeDemand::for_peer(0, "Editor").is_none());
+        assert!(ComputeDemand::for_peer(-1, "Editor").is_none());
+        assert_eq!(peer_comm("My Editor\n"), "My Editor");
+        assert_eq!(ComputeDemand::for_peer(71, "123 456").unwrap().pid, 71);
+    }
+
+    #[test]
+    fn compute_demand_counts_only_recent_distinct_gpu_time_and_renews_at_most_once_a_second() {
+        const MS: u64 = 1_000_000;
+        let mut app = ComputeDemand::for_peer(71, "My Editor").unwrap();
+        let mut notice = ComputeNotice::default();
+        let mut run = |start: u64, end: u64, now: u64| {
+            app.record(100 * MS, start * MS, end * MS, now * MS, &mut notice);
+            notice.pid.take()
+        };
+        // Invalid, missing, zero, reversed, future and stale placements contribute nothing.
+        assert_eq!(run(0, 300, 300), None);
+        assert_eq!(run(99, 300, 300), None);
+        assert_eq!(run(300, 300, 300), None);
+        assert_eq!(run(300, 200, 300), None);
+        assert_eq!(run(100, 301, 300), None);
+        assert_eq!(run(100, 300, 801), None);
+        // Overlaps on separate queues and replays can only extend the credited interval.
+        assert_eq!(run(800, 860, 860), None);
+        assert_eq!(run(800, 860, 861), None);
+        assert_eq!(run(800, 899, 900), None);
+        assert_eq!(run(880, 900, 900), Some(71));
+        assert_eq!(run(910, 970, 970), None);
+        assert_eq!(run(1880, 1899, 1899), None);
+        assert_eq!(run(1899, 1900, 1900), Some(71)); // 80 ms, enough to renew
+        assert_eq!(run(1950, 1999, 2000), None);
+        assert_eq!(run(4000, 4050, 4050), None); // the previous run and renewal discount both expired
+        assert_eq!(run(4800, 4849, 4849), None);
+        assert_eq!(run(4900, 4901, 4901), Some(71));
+        assert_eq!(run(5000, 7500, 7501), Some(71)); // a long command with a recent end
+        assert_eq!(run(7500, 7501, 7502), None);
+        assert_eq!(run(8501, 8502, 8502), None); // no leftover credit from the long command
+        let mut another = ComputeDemand::for_peer(72, "Renderer").unwrap();
+        another.record(1, 7502 * MS, 7800 * MS, 7800 * MS, &mut notice);
+        assert_eq!(notice.pid, None);
+        assert_eq!(notice.at_ns, 7501 * MS);
+    }
+
+    #[test]
+    fn compute_demand_uses_socket_pid_and_successful_new_completion_without_verbose_or_present() {
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let host = Host::new(HostConfig::default(), |line| LINES.lock().unwrap().push(line.into()));
+        let (_app, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let shared = host.new_client(server.as_raw_fd());
+        let mut st = host.lock.lock().unwrap();
+        let c = st.clients.get_mut(&shared.id).unwrap();
+        c.has_context = true;
+        c.context_created_ns = 1;
+        let len = SIZEOF_RgfxCbComplete;
+        c.queues.push(Queue {
+            create: QueueInfo {
+                obj_id: 1,
+                submit_offset: 0,
+                complete_offset: 0,
+                submit_data_size: 0,
+                complete_data_size: len as u32,
+            },
+            last_producer: 0,
+            completed: 0,
+            posted_seen: 0,
+        });
+        let mut notice = ComputeNotice::default();
+        let mut ring = vec![0u8; RGFX_RING_HEADER_SIZE as usize + len];
+        let end = record_now_ns();
+        let mut complete = |seq, status, published, notice: &mut ComputeNotice| {
+            let done = &mut ring[RGFX_RING_HEADER_SIZE as usize..];
+            set(done, RgfxMsgHeader_type, RGFX_EVT_CB_COMPLETE as u64);
+            set(done, RgfxMsgHeader_size, len as u64);
+            set(done, RgfxMsgHeader_seqno, seq);
+            set(done, RgfxCbComplete_gpu_start_ns, end - 120_000_000);
+            set(done, RgfxCbComplete_gpu_end_ns, end);
+            set(done, F(40, 4), status);
+            host.note_completed_idx(c, 0, ring.as_ptr(), published as u64, notice)
+        };
+        assert!(!complete(1, 0, len - 8, &mut notice)); // record not fully published
+        assert!(complete(1, 1, len, &mut notice)); // error still advances surface waiters
+        assert!(!complete(1, 0, len, &mut notice)); // replayed seqno
+        assert_eq!(notice.pid, None);
+        assert!(complete(2, 0, len, &mut notice));
+        drop(st);
+        assert!(LINES.lock().unwrap().is_empty());
+        assert!((end..=record_now_ns()).contains(&notice.at_ns));
+        host.send_compute_notice(&mut notice);
+        host.send_compute_notice(&mut notice);
+        assert_eq!(*LINES.lock().unwrap(), [format!("compute demand {} {}", std::process::id(), notice.at_ns)]);
+    }
+
+    #[test]
     fn delivery_latency_computes_percentiles_and_resets() {
         static DELIVER_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
         fn capture(s: &str) {
@@ -7303,6 +7540,7 @@ mod tests {
             has_context: false,
             context: 0,
             context_created_ns: 0,
+            compute_demand: None,
             first_unit: 0,
             units: 0,
             blocks: BTreeMap::new(),

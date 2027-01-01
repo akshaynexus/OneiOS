@@ -308,6 +308,11 @@ file with Reims so eligible pages can be imported on demand. If the file
 cannot be sealed, Reims receives only the mapping. A driver that rejects
 the import still uses synchronized copies.
 
+The GPU host counts nonoverlapping, recently completed work by app.
+A first notification requires 100 ms of GPU work in a second. Renewals
+within two seconds require 50 ms. A completion older than 500 ms cannot
+extend the boost. Long split buffers can therefore underreport demand.
+
 The separate [native power controls](port-handoff/ikernel-power.md) use guest
 display activity and thread QoS to release Android GPU and CPU boosts.
 These changes were host-tested separately from the graphics library boot.
