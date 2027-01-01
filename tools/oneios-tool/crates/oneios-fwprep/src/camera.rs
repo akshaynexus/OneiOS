@@ -142,6 +142,9 @@ const DISABLED_BOOL_SETTINGS: &[&str] = &[
     "StereoPhotoCaptureSupported",
     "StereoVideoCaptureSupported",
     "GeometricDistortionCorrectionSupported",
+    // The name in the sealed V54 profile, on "Back Ultra Wide Camera" only. With it on, CMCapture wants an output that
+    // corrects the lens for video, finds none in our provider and drops the whole rear graph (-12780).
+    "geometricDistortionCorrection",
     "CinematicFramingSupported",
     "CinematicVideoSupported",
     "ActionModeSupported",
@@ -1699,6 +1702,29 @@ mod tests {
         fs::write(id_dir.join(crate::identity::IDENTITY_FILE), b"machine=iPhone18,2\ntarget_type=V54\n").unwrap();
         fs::write(&v54_plist, b"v54").unwrap();
         assert_eq!(camera_profile_path(root), v54_plist);
+    }
+
+    #[test]
+    fn ultra_wide_distortion_correction_is_off() {
+        // V54's sealed profile asks for it on this one camera, under this name.
+        let src = marshal_binary(&dict([(
+            "AVCaptureDevices",
+            PlistValue::Array(vec![
+                dict([("uniqueName", s("Back Camera"))]),
+                dict([("uniqueName", s("Back Ultra Wide Camera")), ("geometricDistortionCorrection", b(true))]),
+            ]),
+        )]))
+        .unwrap();
+        let lens = CameraLens { width: 4000, height: 3000, ..Default::default() };
+        let lenses =
+            HashMap::from([("Back Camera".to_owned(), lens.clone()), ("Back Ultra Wide Camera".to_owned(), lens)]);
+        let profile = unmarshal(&configure_camera_profile(&src, &lenses, "SM-S918B").unwrap()).unwrap();
+        let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+        let device = |name: &str| {
+            devices.iter().filter_map(|d| d.as_dictionary()).find(|d| d.get("uniqueName") == Some(&s(name))).unwrap()
+        };
+        assert_eq!(device("Back Ultra Wide Camera")["geometricDistortionCorrection"], b(false));
+        assert!(!device("Back Camera").contains_key("geometricDistortionCorrection"));
     }
 
     #[test]

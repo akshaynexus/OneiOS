@@ -341,8 +341,9 @@ impl Payload {
         };
         let manifest_hash = oneios_common::sha256_hex(manifest.as_bytes());
         let mut stamp = guest_stamp(&runtime, &files, &manifest, model, os_build)?;
-        // Regenerate V54 profiles that still advertise the iPhone recording array on the PCM bridge.
-        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam3-muted" } else { ":cam3" });
+        // Regenerate V54 profiles that still advertise the iPhone recording array on the PCM bridge (cam3) or the
+        // ultra-wide's distortion correction, which our provider does not have (cam4).
+        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam4-muted" } else { ":cam4" });
         if nativemetal {
             stamp.push_str(":nm");
         }
@@ -1112,7 +1113,7 @@ mod tests {
         member(&root, CAM, b"previous profile");
         for build in ["24B156", "24C69"] {
             let payload = Payload::load(&stage, "", "SM-S928B", build).unwrap();
-            assert!(payload.stamp.contains(":cam3"));
+            assert!(payload.stamp.contains(":cam4"));
             assert!(payload.nativemetal && payload.stamp.contains(":nm"));
             member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
             fs::set_permissions(
@@ -1121,7 +1122,7 @@ mod tests {
             )
             .unwrap();
             member(&root, NATIVEMETAL_PUBLISH, b"1\n");
-            member(&root, STAMP, payload.stamp.replace(":cam3", ":cam2").as_bytes());
+            member(&root, STAMP, payload.stamp.replace(":cam4", ":cam3").as_bytes());
             assert!(!payload.current(&root).unwrap());
             member(&root, STAMP, payload.stamp.as_bytes());
             assert!(payload.current(&root).unwrap());
@@ -1211,7 +1212,7 @@ mod tests {
         assert!(!unsupported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
         let newer_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
         assert!(!newer_build.camera_zoom);
-        assert!(newer_build.stamp.contains(":cam3"));
+        assert!(newer_build.stamp.contains(":cam4"));
         assert!(!newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
 
         let root = stage.join("root");
