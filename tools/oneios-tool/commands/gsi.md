@@ -2,56 +2,88 @@
 
 [CLI reference](../README.md)
 
-These commands apply to GSI installations. Flashing, deleting partitions and changing slots require explicit authorization. For an ordinary boot use [phone controls](native.md#phone).
+For a normal [boot beside One UI](phone.md), leave slots and partitions alone.
+This reference covers native iKernel iOS 27.3 (`24C69`) on unmodified `/vendor` HALs,
+with direct CPU, RAM and GPU access and no Gunyah VM.
 
 ## Project Treble iKernel GSI builder & flasher (`build gsi`, `phone gsi`)
 
-Initial V54 preparation from host firmware includes any regular `.key` file
-beside each selected volume in the private transfer to the phone. These
-files stay out of the GSI and repository.
+### Host artifacts
 
-OneiOS's Project Treble GSI system targets **iOS 27.3 (`24C69`)** with the native **iKernel** runtime (full CPU/RAM/GPU
-resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, replacing the retired
-`scripts/treble/build-gsi.sh` and `scripts/phone/treble-standalone.sh` shell scripts:
+| After `oneios-tool build gsi` | Effect |
+| --- | --- |
+| `assets --out DIR` | Renders `oneios-treble.rc` and `oneios-treble-init` for inspection. |
+| `transform ROOTFS_DIR` | **Modifies the tree in place.** Use a disposable copy. Removes Android UI, `lmkd.rc` and `com.android.virt`, edits `init.rc` and `build.prop` idempotently and installs FBE-aware startup files. |
+| `image --base BASE.img --out OUT.img` | On Linux without root, converts sparse or raw ext4 or EROFS to ext4. Use `fakeroot` and `e2fsdroid` for ownership and labels. `--size-mib N` sets size. `--stage-runtime DIR` embeds a package checked for Apple files. |
 
-- `oneios-tool build gsi transform <ROOTFS_DIR>` — strips Android UI, `lmkd.rc`, and `com.android.virt` (Gunyah),
-  patches `init.rc`, installs FBE-safe `oneios-treble.rc` + `oneios-treble-init` for iKernel 27.3, and sets
-  `build.prop` idempotently.
-- `oneios-tool build gsi image --base <BASE_GSI.img> --out <OUT.img> [--raw] [--size-mib N] [--stage-runtime DIR]` —
-  builds a flashable sparse (or raw) ext4 GSI from any base sparse/raw ext4 or EROFS GSI on Linux without root
-  (refusing any Apple files via `oneios-package` checks), emitting `.sha256` and `.json` metadata.
-  Install `fakeroot` and `e2fsdroid` for root ownership and Android file context labeling.
-- `oneios-tool build gsi assets --out <DIR>` — renders `oneios-treble.rc` and `oneios-treble-init` for inspection.
-- `oneios-tool phone gsi probe [--json]` — inspects ADB or Fastboot/Fastbootd devices (slots, dynamic `super`, FBE,
-  GPU class, DRM, VINTF HALs, staged iKernel 27.3 root).
-- `oneios-tool phone gsi stage --runtime DIR [--profile 24C69] [--firmware DIR | --image DIR] [--config FILE]` —
-  stages the iKernel runtime with verified `runtime.sha256`, prepares a direct first-time 24C69 `ikernel-root` +
-  `disks/disk0s1` (no hosted XNU image or prior 24B156 root required), and configures `hw-backend=auto`.
-- `oneios-tool phone gsi flash --image IMG [--slot b|a|current] [--vbmeta IMG --disable-verity] [--delete-product] [--allow-slot-a] [--reboot] [--dry-run]` —
-  flashes over Fastboot / userspace Fastbootd (dynamic `super` or static A/B, keeping slot `_a` protected by default).
-- `oneios-tool phone gsi install-slot-b [--reboot]` — safe on-device A/B slot `_b` clone + transform (legacy static A/B).
-- `oneios-tool phone gsi switch-ios [--reboot]`, `switch-android [--reboot]`, `mark-good`, `export-img <OUT.img> [--raw]`.
-- `oneios-tool phone gsi service <start|stop|status>` controls Android init's `oneios_treble` service on a booted
-  OneiOS GSI. Start and stop requests are asynchronous. Status reports the init state, slot, uptime and boot reasons.
-  No command in this group changes the boot slot or its successful flag.
-- The Mi A3 GSI defaults to iDroid's uncompressed Turnip and a conventional notch.
-  Use `ikernel-turnip-uncompressed=0` or `ikernel-dynamic-island=1` for rollback.
-  `oneios-tool phone gsi service start --turnip-sysmem-once` requests iDroid's
-  `sysmem,noubwc` preset on a stopped Mi A3 iKernel GSI on B. Requires a matching
-  runtime, staged Turnip and no explicit `TU_DEBUG`. Verify the GPU host log.
-  To measure automatic tile selection for a single launch under those same
-  conditions, use `oneios-tool phone gsi service start --turnip-auto-once`.
-  Expect `TU_DEBUG=noubwc`. The two one-shot options are mutually exclusive.
-- `oneios-tool phone -s SERIAL gsi recover --slot b [--pstore FILE]` waits once for root ADB
-  and requests a service stop on the expected slot only. It requires an active OneiOS GSI service
-  definition and checks its init rc entry if the standalone property is still missing at early boot.
-  A connected device is handled immediately. Confirm the stop using `gsi service status`.
-  The optional previous console capture writes up to 4 MiB to a new private host file.
-- After a `GSI held after TZ-xpu-uio reset` message, `oneios-tool phone pull-log OUT --native --stopped`
-  uses the previous native launch window from Treble init. It refuses missing or inconsistent
-  launch records. Pull the logs before starting the service again.
-- `oneios-tool phone gsi stacks HOST_PID` lists thread waits when available and requests a guest stack
-  dump in `xnuhost.log`. Use the host Linux PID of launchd or its direct iKernel child. The command
-  checks the active GSI session, executable paths, parentage, start ticks and caught SIGPWR before
-  signaling. Keep the dump private.
-- `oneios-tool phone gsi standalone <start|stop|status> [--engine ikernel|xnu]` — live ADB standalone Treble Boot.
+Check `OUT.img.sha256` and `OUT.img.json`. Output is sparse with `img2simg`,
+raw with `--raw` or without the converter.
+
+### Installed state and partitions
+
+**Get explicit authorization for each replacement, partition write, slot change or reboot.**
+Record the original slot and preserve recovery files. `switch-android` only selects A.
+It cannot recover overwritten partitions. These commands after `oneios-tool phone gsi` are alternatives.
+
+| Command | Effect and limits |
+| --- | --- |
+| `probe` | Inspects adb or Fastboot/Fastbootd state. Output can include slots, dynamic `super`, FBE, GPU, DRM, VINTF HALs and root readiness. Supports `--json`. |
+| `stage --runtime DIR` | Requires root and stopped iOS. Updates runtime and `runtime.sha256` **before** root preparation. Keeps the existing root without firmware or image arguments. `--config FILE` pushes settings. Otherwise fills missing `engine=ikernel`, `hw-backend=auto` and `hw-backend-fallback=1`. |
+| `export-img OUT.img` | Copies `system_b` to the host. `--raw` skips sparse conversion. |
+| `flash --image IMG --slot b --dry-run` | Queries Fastboot and prints the plan. Skips file existence checks. Without `--dry-run`, writes system and activates the A/B target even without `--reboot`. Dynamic partitions may require a reboot into Fastbootd. |
+| `install-slot-b` | Legacy static A/B with A running. Overwrites B from A, transforms B and activates it without marking it successful. Read [write order](#partition-write-order) first. |
+| `switch-ios`, `switch-android` | Select B or A through bootctl or Fastboot. These and both installation commands accept `--reboot`. |
+| `mark-good` | Marks the current slot successful, clearing rollback attempts. Verify boot and recovery first. |
+| `standalone start` | Stops Android and HWC for a live adb launch without flashing. Uses `--conf FILE` on the phone or the stage config. Only the legacy `--engine xnu` test path consumes `--cpus` and `--ram`. |
+
+For authorized first setup, `stage --firmware DIR` with the required runtime prepares
+`ikernel-root` and `disks/disk0s1` directly, without a hosted image or `24B156` root.
+Adjacent regular `.key` files transfer privately. Keep them out of Git and the GSI.
+`--image DIR` stages a **whole image** first. The [stage code](../crates/oneios-phone/src/gsi.rs)
+targets `24C69` even with a different `--profile` and ignores `--skip-root-check`.
+If `ikernel --check-root` reports `incomplete iKernel root` during preparation,
+preserve the root and [check repair prerequisites](native.md#preparation) before retrying.
+
+For a live launch, preserve `logs/xnuhost.log` before `standalone start`
+clears it. `standalone stop` can force termination after 12 s or signal
+xnuhost processes by name if the PID is missing. It attempts to restore
+brightness, HWC, SurfaceFlinger and Android. Confirm `standalone status`
+and functional Android UI. The flashed service has separate recovery controls.
+
+### Partition write order
+
+`install-slot-b` first recreates `/data/local/tmp/oneios-gsi-work`.
+It requires static partitions, root and an accepted source AVB state.
+The [installer](../crates/oneios-phone/src/gsi.rs) mirrors boot, vendor,
+dtbo and vbmeta **before** checking whether `system_b` is mounted.
+A refusal there leaves those four writes in place. It then copies and
+modifies system, including removal of Android UI files. `bootctl` selects B.
+`--ios-build` sets the advertised build (default `24C69`). `--seclabel auto`
+resolves to the init label on this path because no policy tree is supplied.
+
+The [flash plan](../crates/oneios-gsi/src/flash.rs) defaults to B, also accepts `a` or `current`
+and rejects a reported locked bootloader. `current` falls back to B on A/B when the
+current slot is empty. A or single-slot `system` requires `--allow-slot-a`.
+`--delete-product` removes a logical partition. `--vbmeta IMG` writes AVB metadata.
+`--disable-verity` also passes `--disable-verification` to Fastboot and requires
+`--vbmeta`. AVB writes precede any Fastbootd transition. Failure can leave partial changes.
+
+### Service recovery
+
+1. On a booted GSI, `service status` shows init state, slot, uptime and boot reasons.
+   `service start` and `service stop` request asynchronous changes to `oneios_treble`
+   without changing the slot or successful flag. Check status again.
+2. For recovery, `oneios-tool phone -s SERIAL gsi recover --slot b` waits once for root adb,
+   checks the expected slot and service definition (including init rc during early boot),
+   then requests a stop. `--pstore FILE` saves up to 4 MiB in a new private host file.
+3. After `GSI held after TZ-xpu-uio reset`, collect `oneios-tool phone pull-log OUT --native --stopped`
+   before restarting. Missing or inconsistent launch records block collection.
+
+`stacks HOST_PID` reports waits and signals launchd or its direct guest child for a private
+`xnuhost.log` dump after checking session, executable, parent, start ticks and caught SIGPWR.
+
+Mi A3 defaults to uncompressed Turnip and a conventional notch. Roll back with
+`ikernel-turnip-uncompressed=0` or `ikernel-dynamic-island=1`. For one stopped Mi A3 slot B
+start with matching runtime, staged Turnip and no explicit `TU_DEBUG`, choose one
+`service start` option. Verify `sysmem,noubwc` for `--turnip-sysmem-once` or
+`noubwc` for `--turnip-auto-once` in the GPU host log.
