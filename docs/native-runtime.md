@@ -1131,7 +1131,7 @@ the earlier standalone protocol/policy crates written before `xnuhost --mode ike
   for Android ARM64. The owner confirmed the iOS screen, the Lock Screen clock, and telemetry in the
   OneiOS app. Hands-on testing also showed display flashes, a lock-button crash in SpringBoard and
   backboardd, a cellular error, and a rear-camera regression.
-- The app and release entry points still default to hosted XNU (`engine=xnu`).
+- This test predates the current [engine selection rules](architecture.md#engine-selection).
 
 Boot 23 exercised the native Bluetooth controller with BLE advertisements, speaker PCM, haptic
 effects, gyroscope readings and both landscape orientations. Native Wi-Fi association and DHCP

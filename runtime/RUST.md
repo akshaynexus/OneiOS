@@ -1,13 +1,18 @@
 # The runtime in Rust
 
-The host side of OneiOS (xnuhost, its loader, the bridges, the camera and encoder helpers, the display helper, the
-package's small programs) is Rust: the Cargo workspace `runtime/Cargo.toml`, plus the task stub and the test kernel,
-two bare-metal programs with workspaces of their own. It was ported from C on branch `rust-runtime` (2026-11-23), one C
-file to one Rust module, keeping the behaviour, the settings, the protocols and the log lines. Each port commit
-(`git log --oneline main..rust-runtime`) names the C files it replaced, the C tests it carried over and the C bugs it
-fixed on the way.
+The [Cargo target](xnuhost/Cargo.toml) builds `xnuhost` from [main.rs](xnuhost/src/main.rs).
+It calls [session::main](xnuhost/src/session.rs). The Rust port replaced the C executable
+on 23 November 2026. Historical references to `main.c` describe the former implementation.
 
-**What has run:** every workspace test passes (`cargo test --workspace`), `cargo fmt --check` and `cargo clippy
+The remaining C sources under `xnuhost/` support the Rust host. Four files in
+[drm2kgsl/glue](xnuhost/drm2kgsl/glue/) handle renderer integration and checks.
+[layout.c](xnuhost/src/gpu3d_amdgpu/layout.c) checks AMD GPU layouts on the host.
+[awdl_core.c](xnuhost/src/ikernel_host/awdl_core.c) adapts the wireless cores.
+See the [host](xnuhost/build.rs) and [renderer](xnuhost/drm2kgsl/build.rs) build scripts.
+
+## Port validation in November 2026
+
+At the time of the port, workspace tests passed (`cargo test --workspace`), `cargo fmt --check` and `cargo clippy
 --workspace --all-targets -- -D warnings` are clean, `runtime/xnuhost/check-arm64.sh check`'s three boots of the test
 kernel pass with the Rust xnuhost under qemu-aarch64, and the trap path was benchmarked against the C build under qemu
 (docs/booter.md 2.6a, docs/building.md section 4). **On the phone** (2026-11-23 13:03, xnuhost `58a378e2...` from

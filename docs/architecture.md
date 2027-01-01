@@ -7,22 +7,20 @@ is stopped. Inside iOS the OneiOS Apps tab submits confirmed user-app installati
 the [guest installer's private inbox](userland.md#install-user-apps). Both sides of that inbox
 check the read-only boot policy `kern.oneios_jailbreak`.
 
-## The idea in one paragraph
+## Engine selection
 
-OneOS switches a rooted Galaxy into another Android by stopping One UI's framework (zygote, system_server) and
-starting the guest's framework on the same Linux kernel, with Samsung's vendor half (kernel modules, HALs,
-audioserver, cameraserver, the display composer) left running (Project Treble). `xnuhost` offers two runtime engines
-on One UI's kernel:
+The [session switch](../runtime/scripts/oneios_switch.sh) reads the app selection and
+`xnuhost.conf`. Preserve explicit settings when testing an existing installation.
 
-1. **Hosted XNU (`engine=xnu`, default / stable):** Runs Apple's **XNU 12377** kernel as an ordinary Linux process
-   (`xnuhost`). iOS's own processes are Linux processes whose system calls and faults go to that XNU. Slower due to
-   full kernel emulation, with mature hardware support across supported devices.
-2. **Native iKernel (`engine=ikernel`, Alpha — based on the iDroid runtime):** Runs iOS processes natively as Linux
-   processes under `runtime/ikernel` (Darwin syscall/Mach/IOKit translation + `runtime/ikernel-gpuhost` Turnip/Vulkan
-   Metal acceleration), supervised and bridged to `onebridges` / Project Treble HALs by `xnuhost`. Significantly
-   faster and cooler, currently in Alpha.
+| Configuration | Engine |
+| --- | --- |
+| Automatic device profile | Requires iKernel and hardware Metal. An incompatible selection stops startup. |
+| Explicit choice on a supported profile | Use the selected engine. Gunyah requires explicit selection. |
+| No choice, image `20F66` or no executable `bin/ikernel` | Hosted XNU |
+| Other profiles with an executable `bin/ikernel` and no choice | Native iKernel |
 
-The image, the switch and the way back stay OneOS-shaped across both engines.
+Hosted XNU routes guest calls to XNU running in a Linux process. Native iKernel translates
+Darwin calls in Linux processes. Both use the [Rust host](../runtime/RUST.md) for session management.
 
 In the native engine, [CarPlay touch](carplay.md#receiver-touch) travels from
 the guest's `airplayd` to `backboardd` through a shared reports queue.
@@ -144,14 +142,14 @@ by the return); later the stages of [plan-ios-first-session.md](plan-ios-first-s
 same in both: the chord and the in-place return first, a restart only where the in-place return cannot put One UI
 back. xnuhost's part: [booter.md](booter.md) 2.9d.
 
-## Engine mode: `xnu` (default) and `ikernel` (`xnuhost --mode ikernel`)
+## Native session supervision
 
 Native iPhone sessions reuse the owner's enabled [SAPD kit](sapd.md#native-ikernel).
 The packaged CLI prepares its payload and a session copy of the launchd cache. xnuhost mounts
 both read-only, launchd supervises the guest service, and iKernel selects the catalog clients.
 The service and mounts share the lifetime of the native session.
 
-`engine=xnu` is the default hosted XNU path described above. Selecting `engine=ikernel` (or `xnuhost --mode ikernel`)
+Selecting `engine=ikernel` (or `xnuhost --mode ikernel`)
 switches `xnuhost` into a session supervisor and MIT driver bridge for the separate GPL `ikernel` and `ikernel-gpuhost`
 executables ([booter.md](booter.md) 2.10, [native-runtime.md](native-runtime.md)):
 
