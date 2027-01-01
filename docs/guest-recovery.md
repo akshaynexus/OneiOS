@@ -1,226 +1,171 @@
-# Native guest behavior and recovery
+# Native guest recovery and diagnostics
 
-[iOS userland](userland.md)
+<a id="native-guest-behavior-and-recovery"></a>
 
-- [Persistent icon recovery](#persistent-icon-recovery)
-- [Ambient clock recovery](#ambient-clock-recovery)
+[Userland](userland.md) · [Update a stopped V54 root](build/v54.md#update-a-stopped-native-v54-root)
+
+Use matching host and staged Android tools. Before any repair, verify the selected
+device and stop iOS. Return to One UI on a takeover phone. Retain the printed
+backups until you verify the result. Each repair below addresses one symptom.
 
 ## Persistent icon recovery
 
-For persistent placeholders or the same icon on unrelated apps, return to One UI.
-Use matching host and staged Android tools. Run `oneios-tool phone ikernel rebuild-icons`
-once on a stopped, verified V54 root and switch normally. The command takes the
-preparation lock and moves the complete `com.apple.IconsCache` directory, index
-and bitmaps together, from
-`private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches`
-to `/data/local/tmp/oneios/icon-recovery/com.apple.IconsCache`. It refuses linked
-paths, a custom root, interrupted firmware selection and an existing backup.
-It leaves SpringBoard layouts, installed apps and GPU access untouched. Check
-the affected icons after the next unlocked launch and again after a restart.
+Use this only for persistent placeholders or unrelated apps sharing one icon on
+a verified default V54 root. A GPU access failure can cause similar symptoms.
 
-To roll back while stopped, run `oneios-tool phone ikernel rebuild-icons --restore`.
-If iOS has already built a replacement this exchanges the two directories, so
-the printed backup then holds the replacement. Keep that directory until the
-restored cache is verified. This adapts [iDroid #4126](https://github.com/tiann/iDroid/commit/2a991cbc)
-without its one-boot GPU restriction. A denied `iconservicesagent` device previously
-left OneiOS with missing icons. The Linux phone suite passed 288 tests, four
-ignored, including backup collision, atomic rollback, symlinks and unknown roots.
-Host tested only, no claim that every rendering issue is a stale cache.
+1. Run `oneios-tool phone ikernel rebuild-icons` once. The [repair](../tools/oneios-tool/crates/oneios-phone/src/ikernel/prepare_v54/repair.rs)
+   locks preparation and moves the index and bitmaps together from
+   `private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache`
+   to `/data/local/tmp/oneios/icon-recovery/com.apple.IconsCache`. It refuses linked
+   paths, custom roots, interrupted firmware selection and backup collisions.
+2. Switch normally. Check the icons after unlocking and after a restart.
+3. To roll back, stop iOS and run `oneios-tool phone ikernel rebuild-icons --restore`.
+   If a new cache exists, the directories exchange places. The backup now holds
+   the replacement.
+
+This adapts [iDroid #4126](https://github.com/tiann/iDroid/commit/2a991cbc) while
+preserving GPU access, installed apps and SpringBoard layouts. Restricting
+iconservicesagent previously lost icons. Backup and rollback have host coverage only.
 
 ## Ambient clock recovery
 
-Boot 29 on the S24 Ultra (24B156) recorded 38 PosterBoard assertions in ambient role setup.
-All five ClockPoster configurations lacked `com.apple.posterkit.provider.descriptor.identifier`.
-SQLite passed integrity and foreign key checks. None of the five clocks was selected. The
-initial cause of the missing files is unknown.
+Check selection first. The command never reads selection state or edits the poster
+database. On S24 Ultra 24B156 boot 29, all five clocks were unselected, all lacked
+`com.apple.posterkit.provider.descriptor.identifier`, and PosterBoard asserted 38 times.
+SQLite integrity and foreign keys passed. The cause of the missing files remains unknown.
 
-With iOS stopped, `oneios-tool phone ikernel repair-ambient-clock` checks the last session log
-for repeated `descriptors must have descriptorIdentifiers` failures matching a stored ambient UUID.
-It refuses non-ambient configurations, existing descriptor sidecars and populated descriptor
-directories. It moves only `com.apple.ClockPoster.ClockPosterExtension` into the printed private
-backup directory. It does not inspect selection state or edit the poster database. Check selection
-before using this on another root. To roll back with iOS stopped, move any regenerated extension
-aside, then move the saved extension back under the native root's
-`private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/61/Extensions/`.
+1. Confirm at least two `descriptors must have descriptorIdentifiers` lines in the
+   last `session/xnuhost.log` for the same stored ambient UUID.
+2. With iOS stopped, run `oneios-tool phone ikernel repair-ambient-clock`.
+   [The command](../tools/oneios-tool/crates/oneios-phone/src/ikernel.rs) refuses
+   non-ambient configurations, existing sidecars and nonempty descriptor directories.
+   It moves only `com.apple.ClockPoster.ClockPosterExtension` to a private backup.
+3. Check for regenerated descriptors and identifiers after a normal launch and a
+   power-key test. Boot 30 rebuilt all five pairs and stopped the assertion.
+   A separate chronod abort preceded scanout.
+4. To roll back, stop iOS, move any replacement aside and return the saved extension
+   to `private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/61/Extensions/`
+   under the native root.
 
-On Boot 30 the system rebuilt five descriptors and all five identifier files. The repeated
-assertion stopped through a power-key test. A separate chronod abort preceded first scanout.
+## Native setup preferences after migration
 
-### V54 rear camera on Boot 48
+On a Mi A3 test root, migration left a 90-byte `com.apple.purplebuddy.plist` with only
+a two-element `lastPrepareLaunchSentinel`. For that exact state, stop the GSI service
+and guest before using `oneios-tool phone ikernel repair-setup-seed --allow-treble`.
+The [repair](../tools/oneios-tool/crates/oneios-phone/src/ikernel/setup_seed.rs)
+verifies the prepared root and unchanged file, saves the original, keeps the sentinel
+and restores installer defaults. Additional keys or linked paths stop the repair.
 
-The 24B156 still coordinator accepts the primary stream and an optional
-telephoto stream in the rear graph. Boot 47 passed a third preview source
-to a missing still input. The [camera provider](../userland/ikernel-camera/still_ports.inc)
-limits the still sink's source dictionary to the recognized inputs, leaving
-the preview graph and unknown configurations unchanged.
+## V54 camera profile
 
-The reverse occurs on the S22 Ultra. The coordinator has a telephoto output only
-when the device has a telephoto stream and the session's sources include it, but
-`isBravoVariant` alone makes the sink join that output, and `cameracaptured`
-aborts with `Output can't be nil`. Where the two disagree, the provider hides the
-telephoto stream from that one sink while it is built.
+[Camera preparation](../tools/oneios-tool/crates/oneios-fwprep/src/camera.rs) starts from
+the original firmware profile. It retains supported wide 4:3 MultiCam formats and
+clears unsupported vision delivery. [Choose the affected component](build/v54.md#updating-native-v54-camera-support)
+before changing a stopped installation.
 
-On SM-S928B, Boot 48 enumerated the four rear lenses and front camera.
-The earlier `Input can't be nil` abort did not recur in the captured attempt.
-The preview connection from `BWDockKitNode` to `BWPreviewStitcherNode`
-then lacked a format for `SynchronizedSlaveFrame`. Graph construction
-returned `-16401` before a rear stream opened. No rear photo was saved.
+- **Microphone.** On 24B156 and 24C69 the driver's input FIFO keeps microphone presets
+  and stereo support. iDroidAudio duplicates one 48 kHz mono signal across both channels,
+  so the profile omits cinematic array processing. `ONEIOS_IKERNEL_MIC=0` omits the input.
+- **SM-S948 rear wide.** Fixed-rate video uses a separate transport from 4:3 Photo
+  preview. The ISP drains the previous stream and honors Stop during the format change.
+- **Registry.** A [native refresh](port-handoff/fwprep.md) clears stale mobile and
+  SystemGroup MobileGestalt caches once. Cache-only migration preserves valid custom
+  V54 services and subsequently regenerated caches.
 
-On 24C69 the SM-S928B reproduced this error on 240 graph builds in one session.
-The [preview adapter](../userland/ikernel-camera/preview.inc) selects single-stream
-processing for the rear preview and its zoom inset. The provider routes one physical
-sensor at a time. There is no second frame to stitch. The adapter checks the exact
-initializer signature and leaves other signatures and front-only graphs untouched.
-The ISP looks up pixel pitch, focal length and f-number by selected role, including
-the second telephoto on the shared V54 port. Aperture values describe the lens.
+## V54 rear camera on Boot 48
 
-The provider maps smooth continuous focus to the Android video mode and ordinary
-continuous focus to picture mode. An explicit near range on `AutoFocusRangeRestriction`
-selects MACRO for the next single-shot scan. Reopening a stream restores the region
-before starting a new single-shot scan. The bridge resolves unavailable modes per lens.
-These translations have host coverage. Stock Camera does not expose every mode as a button.
+| Evidence | Cause and response |
+| --- | --- |
+| 24B156 boot 47, `Input can't be nil` | A third preview source reached a still coordinator with primary and optional telephoto inputs. [Still routing](../userland/ikernel-camera/still_ports.inc) filters only recognized still sinks. On S22 Ultra, the reverse mismatch caused `Output can't be nil`. Hide telephoto from that sink when `isBravoVariant` requests a missing output. |
+| S24 Ultra SM-S928B boot 48 | All five lenses enumerated. The input abort stopped, but `BWDockKitNode` → `BWPreviewStitcherNode` lacked `SynchronizedSlaveFrame`. Error `-16401` preceded any rear stream or saved photo. |
+| Same phone, 24C69, 240 failed graph builds | A single active sensor has no secondary frame. The [preview adapter](../userland/ikernel-camera/preview.inc) matches the exact rear initializer and zoom inset, preserving unknown signatures and front-only graphs. |
+| `420f` pool rejected | Aligning all eight Fig formats still left missing output fields. The ISP fills missing rear preview and still values on readback, retaining explicit pools, dimensions and formats. Same-size NV12 copies complete in parallel before unlock. |
 
-The first single-stream run passed graph construction. At startup the shared
-buffer allocator read a missing pixel format on a rear output and rejected the
-`420f` pool. A second run resolved all eight named formats after aligning the
-rear Fig stream geometry, but still hit this exception. The ISP now fills
-missing rear preview and still configuration fields on readback, keeping the
-explicit pool, format and dimensions supplied by the graph. Matching-size
-NV12 copies use synchronous parallel strips before unlocking the pixel buffer.
+Only Back stays active in the multiplexed group. On 24C69 the selector converts
+virtual zoom using the wide base before overscan. The host selects the lens and
+remaining digital zoom. Later scaler writes cannot override it. Standalone streams
+keep stock selection. Lens role supplies pitch, focal length and aperture, including
+the second telephoto on a shared port.
 
-The rear group keeps one active source, Back. The stream selector on 24C69
-receives virtual zoom before the scaler applies its overscan adjustment.
-For the multiplexed rear stream it keeps the current source, converts zoom
-using the group's wide base, and requests the lens and remaining digital zoom
-from the host. Later scaler writes cannot override that choice. Standalone
-streams and unfamiliar selector signatures retain their original path.
-See the [phone measurements](port-handoff/rear-hal.md).
+Smooth continuous focus maps to video and ordinary continuous focus to picture.
+A near restriction requests MACRO on the next single scan. Reopening restores the
+region first. The bridge resolves unsupported modes per lens. Single-shot focus also
+meters exposure unless separately set. Continuous focus clears only a linked exposure
+point. HAL feedback supplies lens position, scan, exposure search and measured EXIF
+compensation in EV. Until then the ISP converts requested Fig gain. Mode translations
+have host coverage. See the [original sequence](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/guest-recovery.md#L47-L100) and [later phone results](port-handoff/rear-hal.md).
 
-When available, HAL feedback supplies the measured lens position, focus
-scan and exposure search state. The ISP uses the measured compensation
-in EV for EXIF. Before that reading it converts the requested Fig gain
-to EV. A single-shot focus rectangle also meters exposure unless the
-client set a separate exposure point. Returning to continuous autofocus
-clears only the exposure point that followed focus.
+## Native sensor still processing
 
-### Native sensor still processing
+The ISP receives [RAW16](booter.md#native-camera-stream-changes) in sensor coordinates,
+separately from NV12 preview. A [4096-byte DNG header](../userland/ikernel-camera/dng.inc)
+describes Bayer pattern, levels, orientation, neutral point and calibration in memory.
+There is no embedded JPEG or second photo.
 
-The OneiOS V54 provider asks the host for unprocessed Bayer stills. It
-receives the [RAW16 record](booter.md#native-camera-stream-changes) in
-sensor coordinates. The preview continues to use a separate NV12 stream.
-The provider writes a 4096-byte [DNG header](../userland/ikernel-camera/dng.inc)
-ahead of the samples in memory. This single-image DNG has no JPEG preview.
-It describes the sensor pattern, black and white levels, orientation,
-neutral point and color calibration. It is not saved as a second photo.
+1. The [system renderer](../userland/ikernel-camera/system_raw.inc) tries Apple's
+   [CIRAWFilter](https://developer.apple.com/documentation/coreimage/cirawfilter?language=objc),
+   then CIImage's DNG reader. Core Image frames the result for zoom and the Fig buffer.
+2. If both fail, the [guest converter](../userland/ikernel-camera/raw.inc) uses
+   parallel vImage or software strips. Devices without compatible RAW use Android YUV.
+3. Match the render acknowledgement and physical lens to a new Photos file. Camera
+   encodes the processed still. This path supplies neither Apple ProRAW nor Neural
+   Engine processing.
 
-The [system renderer](../userland/ikernel-camera/system_raw.inc) first
-asks Apple's [CIRAWFilter](https://developer.apple.com/documentation/coreimage/cirawfilter?language=objc)
-to develop the sensor data with its default adjustments. If no filtered
-image is available, the provider tries the operating system's CIImage
-DNG reader. Core Image frames the output for the selected zoom and Fig
-pixel buffer. A completion acknowledgement requires a successful render.
-The [guest fallback](../userland/ikernel-camera/raw.inc) uses parallel
-CPU strips with vImage or software conversion if Apple cannot render
-the DNG. These are distinct results in the host log. Devices without a
-compatible RAW configuration retain the Android YUV still path.
+On SM-S928B 24C69, an earlier session saved JPEGs from all five routes. A later run
+logged `RAW16 guest render ok (Apple CIRAWFilter)` twice on ultrawide and once on wide.
+[Telephoto and front RAW rendering and post-render saves remain open](camera-todo.md).
 
-The system Camera app still receives a processed still from the ISP and
-controls the encoded photo. This does not publish an Apple ProRAW format,
-implement an Apple sensor driver or enable Apple Neural Engine processing.
+## Native phone artwork
 
-### Native phone artwork
+V54 keeps 3× metadata on disk. Conventional-notch 720×1560 at 2× uses subtype
+2340, scale 2 and a 75-pixel radius in memory. UIKit sees 360×780 points while
+touch axes, backing dimensions and saved icon and widget positions stay unchanged.
+See [split status bar](guest-platform.md#split-status-bar).
 
-The V54 firmware kit retains the original 3x product metadata on disk. In
-memory, the 720x1560 at 2x conventional-notch mode uses artwork subtype 2340
-and scale 2. The radius descriptor uses 75 pixels at scale 2. This keeps
-the native backing size and touch axes while supplying UIKit with a screen
-shape for the 360x780-point grid. The setting leaves the saved icon order
-and widget positions alone. See [the boot settings](booter.md).
+## Native GPS daemon selection
 
-### Native GPS daemon selection
+Mi A3 GSI 24C69 failed Android GNSS discovery. Stock gpsd asserted twice in
+`GnssHalCommSpi.cpp` about 11 s apart looking for Apple SPI hardware.
+With a nonempty `--gnss-socket`, [iKernel](../runtime/ikernel/src/gnss.rs) redirects
+`/usr/libexec/gpsd` to installed `/usr/libexec/ikernel-gpsd` even before the socket
+exists. Automatic discovery requires a socket. The stock binary and job stay intact.
 
-On the Mi A3 GSI with iOS 27.3 (`24C69`), the Android GNSS HAL lookup failed.
-The stock `gpsd` tried to find Apple SPI hardware and asserted twice in
-`GnssHalCommSpi.cpp` about eleven seconds apart. When xnuhost supplies a nonempty
-`--gnss-socket` path, iKernel now runs the installed executable
-`/usr/libexec/ikernel-gpsd` for launchd's `/usr/libexec/gpsd` request even if
-the socket is absent. The stock file and launchd job stay intact. Without a
-configured path, automatic discovery still requires an existing socket.
+The [bridge](../userland/ikernel-gpsd/ikernel-gpsd.m) opens GNSS on CoreGPS `START`.
+Normal and emergency subscriptions and replies belong to each XPC connection.
+Idle clients cannot keep GNSS open. Read-source failures close the descriptor.
+Stale CoreLocation status is discarded and missing status retains best accuracy.
+Host checks cover selection. Device access to status and appstatus under
+`com.apple.coregps` is unverified. Check for `listening on Mach service com.apple.gpsd`,
+no SPI repeats and a [separate location fix](hardware-radio.md#native-gnss-availability).
 
-The [guest bridge](../userland/ikernel-gpsd/ikernel-gpsd.m) waits for a CoreGPS
-`START` request before opening [the GNSS device](hardware.md#native-gnss-availability).
-Each XPC connection owns its normal and emergency subscriptions. Replies
-go to the requester. Idle clients receive no fixes and cannot keep the
-device open. A failed read source closes the descriptor before reporting
-unavailability. The helper samples read-only CoreLocation status during
-active requests and discards stale results. Visibility of status and
-appstatus under the existing `com.apple.coregps` entitlement still needs
-device verification. A missing result keeps best accuracy.
-Host tests passed with `runtime/ikernel/test-host.sh --bin ikernel -- gnss`.
-On a phone, check for `ikernel-gpsd: listening on Mach service com.apple.gpsd`
-and no repeated SPI assertion. A listening daemon alone does not confirm a location fix.
+## Native cellular call services
 
-### Native cellular call services
+- **Radio manager.** On S24 Ultra 24B156, [#316](https://github.com/akshaynexus/OneiOS/issues/316)
+  and [#317](https://github.com/akshaynexus/OneiOS/issues/317) showed 10 and 13
+  `Unable to communicate with AppleBaseband driver` exceptions about 15 s apart.
+  Without a socket [iKernel](../runtime/ikernel/src/baseband.rs) adds an unclaimed
+  `com.apple.WirelessRadioManager` disable to prepared V54 XML and marks ownership in
+  `/private/var/oneios/wireless-radio-manager-no-baseband`. It removes only its own
+  override when the bridge returns or profile changes. Explicit entries and binary
+  plists stay intact. Only `bin/ikernel` changes on a prepared root. The no-bridge
+  path has host coverage. The enabled boot logged `baseband: guest QMUX iface 5 tx 256 rx 309`.
+- **CallKit.** Boot 33 retained CommCenter but lost callservicesd and
+  `com.apple.callkit.service`. [Native cellular migration](build/v54.md#native-cellular-migration)
+  restores the job on demand from the stock cache, without launch events, KeepAlive
+  or automatic startup. Boot 36's display discovery abort required a
+  [first-launch wait](native-supervision.md#call-services-and-backboard-startup).
+  Both caches retained `com.apple.CARenderServer`. A migrated root needs no repeat
+  sync for the wait. Verify modem startup and a call separately.
+- **Messages.** Cellular also restores imagent, StatusKitAgent and cmfsyncagent.
+  Preparation fills a missing build marker from the installed system and preserves
+  other preferences. Upgrades operate on verified Data copies. Disabling cellular
+  restores disabled policy. S26 Ultra 24C69 [#580](https://github.com/akshaynexus/OneiOS/pull/580)
+  confirmed SMS both ways, lock-screen notification and volume-chord return on the
+  earlier build. Later policy transitions and upgrades have host coverage only.
 
-On iPhone18,2 24B156, WirelessRadioManagerd retried roughly every 15 seconds
-when AppleBaseband was absent. The S24 Ultra reports [#316](https://github.com/akshaynexus/OneiOS/issues/316)
-and [#317](https://github.com/akshaynexus/OneiOS/issues/317) recorded 10 and 13
-`Unable to communicate with AppleBaseband driver` exceptions. Before launchd starts,
-iKernel now adds a `com.apple.WirelessRadioManager` disable to the prepared XML
-`disabled.plist` only when there is no baseband socket and no existing override.
-It records ownership in `/private/var/oneios/wireless-radio-manager-no-baseband`
-and removes its own disable when the bridge returns or the guest profile changes.
-Existing explicit overrides and binary plists are left alone. On a prepared root
-this needs only the updated `bin/ikernel`. Host tests passed with
-`cd runtime/ikernel && cargo test --locked baseband::`. The S24 Ultra boot with the bridge enabled logged
-`baseband: guest QMUX iface 5 tx 256 rx 309`. The no-bridge path is host-tested only. Verify the
-repeated exception stops with cellular off, then check normal radio manager
-startup with the bridge enabled.
+## DeviceConfiguration services
 
-The Boot 33 launchd cache retained CommCenter but omitted the stock 24B156
-`com.apple.telephonyutilities.callservicesd` job. This removed `com.apple.callkit.service`
-and the phone call controller listeners. With `native-cellular=1`, run
-`oneios-tool phone ikernel sync-v54` while iOS is stopped to restore the missing
-job from the original cache without its launch events, keep-alive or automatic start.
-The disabled policy applies again after syncing with cellular off. The migration
-test covers both settings, a repeat sync and listener preservation. The updated
-cache was staged for Boot 34. Listener availability alone proves neither modem
-startup nor a working call.
-
-Native cellular also restores `com.apple.imagent`, `com.apple.StatusKitAgent`
-and `com.apple.cmfsyncagent`. Guest preparation seeds the missing Messages
-migration build marker from the installed System version without replacing an
-existing marker or other preferences; firmware upgrades apply it to the verified
-Data copy. With cellular disabled, these jobs follow the disabled policy. On the
-Galaxy S26 Ultra with iOS 27.3 (24C69), the owner confirmed SMS send and receive,
-a lock-screen notification and a physical volume-chord return with the earlier
-[#580](https://github.com/akshaynexus/OneiOS/pull/580) build. The updated policy
-transitions and upgrade path are host-tested only.
-
-On Boot 36 the restored daemon aborted while discovering displays. Both the
-stock and prepared 24B156 launchd caches retain BackBoard's
-`com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
-is in ikernel. It leaves CallKit listeners and cellular policy intact and
-requires no further launchd migration on an already synced root.
-### DeviceConfiguration services
-
-The V54 iPhone launchd migration restores com.apple.deviceconfigurationd
-and com.apple.DeviceConfigurationAgent on demand, including roots where
-the previous policy suppressed them. The watch policy and UsageTrackingAgent
-remain unchanged. Host migration tests cover previously disabled jobs.
-
-### V54 camera profile
-
-Rebuild from the original firmware profile so the Microphone device and
-its audio presets survive when the installed driver has the input FIFO.
-The wide camera gains supported 4:3 MultiCam formats. The profile clears
-unsupported vision data delivery in device and common settings.
-[Camera setup](building.md#6-on-the-phone) covers updating existing roots.
-
-### Native setup preferences after migration
-
-On a freshly prepared Mi A3 test root, the setup migrator left only the two-element
-`lastPrepareLaunchSentinel` value. For this specific state, stop the guest and run
-`oneios-tool phone ikernel repair-setup-seed --allow-treble`. The command backs up
-the original, keeps the sentinel and reapplies the installer defaults. It refuses a
-domain with additional keys. The backup path is printed on success.
+The [iPhone launchd migration](../tools/oneios-tool/crates/oneios-fwprep/src/launchd.rs)
+restores deviceconfigurationd and DeviceConfigurationAgent on demand, including
+previously suppressed jobs. Watch policy and UsageTrackingAgent remain unchanged.
+Host migration tests cover that transition.

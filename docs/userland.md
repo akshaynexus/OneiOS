@@ -1,37 +1,27 @@
 # iOS userland
 
-Userland includes guest apps, startup services, preferences and helper binaries.
-Check the session type before changing any files. For a device that already boots,
-start with [installed component updates](../CLAUDE.md#existing-phone-installations).
+Check the [engine and build](architecture.md#engine-selection) first. Hosted XNU uses an
+image set. Native iKernel uses a prepared root. For an existing installation, follow the
+[component update guide](../CLAUDE.md#existing-phone-installations).
 
 ## Choose the right layer
 
-- **App or Home Screen problem**. Check the [installed app and guest UI](guest-apps.md)
-  and [startup evidence](guest-startup.md) before changing the image.
-- **Image build**. The [image builder](image-format.md) runs the guest hook. Inspect policy
-  with `oneios-tool image tweaks daemons`. Keep image generation separate from phone staging.
-- **Native service problem**. Check the [native supervisor](native-supervision.md) and
-  [hardware bridge](hardware.md). A dated hosted XNU result does not establish native support.
-
-## Find a reference
-
-| Topic | What it covers |
+| Task | Reference |
 | --- | --- |
-| [Guest apps and Home Screen](guest-apps.md) | Installation, wallpaper behavior and recording. |
-| [Guest layout and daemon policy](guest-layout.md) | Image hook, paths, root tweaks and daemon selection. |
-| [App Store and FairPlay records](guest-store.md) | Service integration history and test scope. |
-| [Guest platform differences](guest-platform.md) | Device identity, iPadOS differences, Wi-Fi import and VPN consent. |
-| [Guest startup and helpers](guest-startup.md) | Boot contract, helper processes, early boot tests and performance records. |
-| [Guest service records](guest-services.md) | Service policy, historical service checks and extensions. |
-| [Native guest behavior and recovery](guest-recovery.md) | Icons, clock, camera, location and migration behavior. |
+| Check an app, wallpaper or recording | [Guest apps](guest-apps.md) and the [companion](../userland/OneiOSApp/README.md) |
+| Inspect hosted policy with `oneios-tool image tweaks daemons` | [Layouts and tweaks](guest-layout.md), [image format](image-format.md) |
+| Diagnose launchd or helper startup | [Boot contract](guest-startup.md), [native supervisor](native-supervision.md) |
+| Investigate account or playback failures | [App Store and FairPlay](guest-store.md), [service dependencies](guest-services.md) |
+| Compare display, identity, Wi-Fi and VPN behavior | [Platform differences](guest-platform.md) |
+| Trace icon, clock, camera, GPS or call problems | [Native recovery](guest-recovery.md), [hardware bridges](hardware.md) |
+
+<a id="find-a-reference"></a>
 
 ## Section links
 
-Use these links to open individual topics in the full reference.
-
-- <a id="1-how-to-run-it"></a>[1. How to run it](guest-layout.md#1-how-to-run-it)
-- <a id="2-layouts"></a>[2. Layouts](guest-layout.md#2-layouts)
-- <a id="3-the-tweaks"></a>[3. The tweaks](guest-layout.md#3-the-tweaks)
+- <a id="1-how-to-run-it"></a>[Inspect or apply the hosted hook](guest-layout.md#1-how-to-run-it)
+- <a id="2-layouts"></a>[Layouts](guest-layout.md#2-layouts)
+- <a id="3-the-tweaks"></a>[Root and Data changes](guest-layout.md#3-the-tweaks)
 - <a id="ambient-clock-recovery"></a>[Ambient clock recovery](guest-recovery.md#ambient-clock-recovery)
 - <a id="apple-music-subscription-lookup-on-the-s24-ultra"></a>[Apple Music subscription lookup on the S24 Ultra](guest-services.md#apple-music-subscription-lookup-on-the-s24-ultra)
 - <a id="chrono-startup-on-v54"></a>[Chrono startup on V54](guest-services.md#chrono-startup-on-v54)
