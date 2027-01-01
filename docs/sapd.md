@@ -34,8 +34,8 @@ inside the switch namespace. Keep `bin/xnuhost`, `bin/ikernel` and
    `addons/oneios-anisetted` alone leave the overlay eligible. The read-only
    `/data/sapd-kit` can supply missing services or supersede an older image
    when it adds a daemon, NAC support or the paired runtime. Without a
-   signer kit the runtime can still provide Anisette. A `ready (runtime
-   anisette)` message does not establish SAPD availability.
+   signer kit the runtime can still provide Anisette. A
+   `ready (runtime anisette)` message does not establish SAPD availability.
 3. **Validate the source.** Check service configuration, iOS Mach-O types,
    sidecar CDHashes against manifest-listed owner trust, overlay digests
    against the manifest and four required asset sizes and SHA-256 pins.
@@ -85,6 +85,15 @@ The [client selection tests](../tools/sapd/compat/tests/test_compat_logic.c)
 distinguish Store processes from Music. `accountsd` selects by the requesting
 client. iOS shares a session, so switching clients can prompt again.
 Never log credentials, headers, account identifiers or session material.
+
+[Compatibility policy](../tools/sapd/compat/OneiOSCompatLogic.h) coalesces
+identical sign-in requests for 30 s. Keep account boundaries and reject
+cache entries after a clock reversal. A silent refresh must not overwrite
+a still-valid interactive result. When comparing logs, record whether
+`ONEIOS_STORE_AUTH_MODE` or `ONEIOS_STORE_AUTH_FAST` overrode the
+per-program policy. [The shim](../tools/sapd/compat/OneiOSAppleID.mm)
+checks method arity and return and argument encodings. A refused hook
+leaves the original method in place.
 
 - [S26 Ultra #623](https://github.com/akshaynexus/OneiOS/issues/623)
   (SM-S948B, OneOS 0.5.243, runtime 0.1.121, 24C69) showed catalog access
@@ -187,8 +196,9 @@ Today and Music catalog browsing. Keep these regression checks:
 - Blocking Mescal fallback triggered Weather watchdog `0x2182BAD2`.
   The [guest build](../tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs)
   keeps asynchronous promises, a dedicated ephemeral loopback session and
-  a 20 s synchronous limit. Register late clients after Objective-C class
-  loading. Cache console access denial to avoid repeated sandbox errors.
+  a 20 s synchronous limit. Use `pthread_cond_timedwait` because Autobox
+  denies Mach trap 38. Register late clients after Objective-C class
+  loading (`MESCAL_LATE_ARM`). Cache console access denial to avoid repeated sandbox errors.
 - Boot 13 verified four-byte status replies for selectors 22 and 23.
   A daemon returning after 4,993 ms previously caused a 10.5 s respawn
   loop. Exit handling and receive-right validation kept the service
