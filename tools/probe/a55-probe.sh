@@ -106,7 +106,7 @@ run gpu_drm sh -c '
   done'
 run gpu_modules sh -c 'grep -iE "^(sgpu|amdgpu|drm|udmabuf|dma_heap|dma_buf)" /proc/modules 2>&1'
 run dma_heap sh -c '
-  for file in /sys/kernel/dma_heap/system/available /sys/kernel/dmabuf/buffers /sys/module/udmabuf/parameters/size_limit /sys/module/udmabuf/parameters/list_limit; do
+  for file in /sys/kernel/dma_heap/system/available /sys/module/udmabuf/parameters/size_limit /sys/module/udmabuf/parameters/list_limit; do
     [ -r "$file" ] && { echo "== $file"; head -c 1200 "$file"; echo; }
   done
   for file in /sys/kernel/dma_heap/system/total_bytes /sys/kernel/dma_heap/system/total_allocated_bytes; do
@@ -170,7 +170,7 @@ run thermal_inventory sh -c '
     [ -d "$dir" ] || continue
     printf "%s: %s temp=%s\n" "$dir" "$(cat "$dir/type" 2>&1)" "$(cat "$dir/temp" 2>&1)"
   done'
-run selinux_denials sh -c 'dmesg 2>&1 | grep -i "avc: *denied" | grep -iE "oneios|xnuhost|sgpu|amdgpu|dma_heap|binder|evdev" | tail -40'
+# Do not dump dmesg or logcat: they may contain unrelated process names and user activity.
 
 # Existing install check is only an inventory; it does not start or repair a session.
 run existing_oneios sh -c '
