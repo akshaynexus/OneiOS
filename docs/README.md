@@ -3,6 +3,8 @@
 Check [your device](../README.md#devices) and installed engine before choosing a procedure.
 For an existing installation, keep the current image and data unless the task explicitly calls for replacement.
 
+For contributors, [AGENTS.md](../AGENTS.md) links to the [shared instructions](../CLAUDE.md).
+
 ## Start here
 
 | Goal | Read first | Details |

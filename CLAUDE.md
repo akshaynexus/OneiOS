@@ -155,8 +155,8 @@ model IDs as work changes hands. The model making the final commit may be only o
 4. **Squash or merge commit** retains one trailer for every distinct contributing model
    across the included commits, even if another agent performs the merge.
 
-Example for two models from the same provider. Substitute the actual session IDs and
-each provider's public attribution address.
+Example for two models from the same provider. Use the actual model IDs and
+each provider's public attribution address. Keep private session IDs out of commits.
 
     Co-authored-by: GPT-6 (Codex) <noreply@openai.com>
     Co-authored-by: GPT-5.3-Codex (Codex) <noreply@openai.com>

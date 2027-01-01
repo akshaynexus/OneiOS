@@ -123,7 +123,8 @@ Follow [model attribution](../CLAUDE.md#commit-and-pr-attribution) for each comm
 
 1. Run and fix host tests separately. Apply the [S24 Ultra release check](../CLAUDE.md#verification).
 2. Before publishing, [preview both bodies](building.md#public-release-notes) with
-   `oneios-tool release-notes`. Put main changes in `docs/changelogs/v<VERSION>.md` and
+   `oneios-tool release-notes VERSION` and `oneios-tool release-notes VERSION --kit`.
+   Put main changes in `docs/changelogs/v<VERSION>.md` and
    kit-only changes in `docs/changelogs/sapd-kit-<VERSION>.md`.
 3. Use `oneios-tool release VERSION --skip-tests`. Keep runtime package and auth add-on checks enabled.
 4. After publication, automatically review all open issues using the rules below.
