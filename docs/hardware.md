@@ -1,50 +1,46 @@
 # Hardware bridges
 
-Start with the [tested devices](../README.md#devices) and the [engine selection rules](architecture.md#engine-selection).
-The same phone can run different hardware paths. Hosted XNU pairs [guest drivers](../drivers/README.md)
-with [host bridges](../runtime/bridges/README.md). Native sessions use [iKernel](native-runtime.md).
+Check [device coverage](../README.md#devices) and [engine selection](architecture.md#engine-selection).
+Hosted XNU uses [guest drivers](../drivers/README.md) with [host bridges](../runtime/bridges/README.md).
+[iKernel](native-runtime.md) uses native adapters for the same phone hardware.
 
 ## Diagnose a device report
 
-1. Record the exact model, chipset, engine, iOS build and runtime version. Check the
-   [device profile and backend](hardware-platform.md) before comparing another phone.
-2. Use existing logs first. For an authorized phone, inspect the installed state with
-   `oneios-tool phone status`. Use `oneios-tool phone ikernel status` for native sessions.
-   See [log collection](agent-workflows.md#phone-diagnostics) for commands.
-3. Match the symptom to one section below. Check both the guest request and the host response.
-   Keep the current image and unrelated settings intact. Use the [targeted update guide](../CLAUDE.md#existing-phone-installations)
-   only when the task includes a change.
-4. Report the observed result, the test conditions and what remains unverified. A host test
-   cannot establish device behavior. If you ran a session, include the return to One UI.
+1. Record the model, chipset, [profile and backend](hardware-platform.md),
+   engine, iOS build and runtime version.
+2. Compare guest requests with host responses in [existing logs](agent-workflows.md#phone-diagnostics).
+   For authorized inspection use `oneios-tool phone status` and, for a native
+   session, `oneios-tool phone ikernel status`.
+3. Follow the relevant symptom below. Keep the installation and settings
+   intact unless the request includes a [specific update](../AGENTS.md#existing-phone-installations).
+4. Separate host checks from device observations. For a device run include
+   conditions, evidence, return to One UI and any unverified behavior.
 
 ## Find the failing component
 
-| Symptom | Read first | Check separately |
+| Symptom | Start here | Related checks |
 | --- | --- | --- |
-| Wrong device profile or CPU topology | [Host detection and backends](hardware-platform.md) | [Porting a new device](porting.md) |
-| Black screen or uneven frame pacing | [Graphics and display](gpu.md) | [Display helper](../runtime/display/README.md) |
-| Wi-Fi fails to join or loses the network | [Wi-Fi association and DHCP](hardware-wifi.md) | [Earlier startup and packet-loss investigations](hardware-wifi-history.md) |
-| Bluetooth starts but pairing fails | [Controller and pairing](hardware-bluetooth.md) | [H4 callbacks on 24C69](hardware-bluetooth.md#native-bluetooth-h4-callback-on-24c69) |
-| Peers appear but transfers fail | [AirDrop and AirPlay](airdrop.md) | [AWDL transport](hardware-airdrop.md) |
-| Mobile data or location is missing | [Data slot and GNSS](hardware-radio.md) | [Modem transport](cellular.md) |
-| Missing taps or keyboard feedback | [Haptic routing](hardware-haptics.md) | [Touch and S Pen input](hardware-input.md) |
-| Speaker stops or audio breaks up | [Playback and latency](hardware-audio.md) | [Volume and microphone capture](hardware-audio-capture.md) |
-| Camera opens but capture fails | [Preview and capture paths](hardware-camera.md) | [Per-lens results](camera-todo.md) |
-| Video freezes or fails to play | [Encoding and decoding](hardware-video.md) | [Encoder implementation](../runtime/bridges/encoder/README.md) |
-| Screen brightness, rotation or stylus events are wrong | [Input and sensors](hardware-input.md) | [Sensor bridge](../runtime/bridges/sensors/README.md) |
-| Phone gets hot or display fails to sleep | [Battery, thermal and panel behavior](hardware-power.md) | [Return safeguards](../CLAUDE.md#protect-the-return-to-one-ui) |
-| USB pairing fails | [Native USB transport](usb.md) | [Guest and host requirements](hardware-platform.md) |
+| Wrong profile or CPU topology | [Host detection](hardware-platform.md) | [Porting](porting.md) |
+| Black screen or uneven frames | [GPU](gpu.md) | [Display](../runtime/display/README.md) |
+| Failed join or packet loss | [Wi-Fi and DHCP](hardware-wifi.md) | [Startup and drop counters](hardware-wifi-history.md) |
+| Pairing fails | [Bluetooth](hardware-bluetooth.md) | [H4 on 24C69](hardware-bluetooth.md#native-bluetooth-h4-callback-on-24c69) |
+| Peers visible, transfer fails | [AirDrop and AirPlay](airdrop.md) | [AWDL](hardware-airdrop.md) |
+| Missing mobile data or location | [Data slot and GNSS](hardware-radio.md) | [Modem](cellular.md) |
+| Missing taps or keyboard feedback | [Haptics](hardware-haptics.md) | [Touch and S Pen](hardware-input.md) |
+| Speaker or microphone failure | [Playback](hardware-audio.md) | [Volume and recording](hardware-audio-capture.md) |
+| Preview works, capture fails | [Camera](hardware-camera.md) | [Per-lens results](camera-todo.md) |
+| Video stalls | [Video codecs](hardware-video.md) | [MediaCodec bridge](../runtime/bridges/encoder/README.md) |
+| Brightness or rotation errors | [Input](hardware-input.md) | [Sensors](../runtime/bridges/sensors/README.md) |
+| Heat or display sleep failure | [Power](hardware-power.md) | [Return safeguards](../AGENTS.md#protect-the-return-to-one-ui) |
+| USB pairing failure | [USB](usb.md) | [Host requirements](hardware-platform.md) |
 
 ## Reading the evidence
 
-The subsystem notes preserve measurements for specific builds. An old command or test
-result describes its own run. Check [current commands](agent-workflows.md#command-index)
-before using it. Earlier C filenames refer to the implementation before the [Rust port](../runtime/RUST.md).
-In older notes, **[F]** marks an observation, **[I]** an inference and **[U]** an unverified claim.
+Measurements apply to the named build. Use [current commands](agent-workflows.md#command-index).
+Older C paths predate the [Rust port](../runtime/RUST.md). Earlier notes
+mark observations [F], inferences [I] and unverified claims [U].
 
 ## Section directory
-
-These links preserve the earlier section numbers and cited device tests.
 
 ### Device profiles and shared bridges
 
@@ -52,7 +48,7 @@ These links preserve the earlier section numbers and cited device tests.
 - <a id="1-cpu"></a>[1. CPU](hardware-platform.md#1-cpu)
 - <a id="2-gpu"></a>[2. GPU](hardware-platform.md#2-gpu)
 - <a id="7e-hardware-backends-samsung-the-default-treble-and-auto-hw-backend-2026-11-15-expanded-2026-11-29"></a>[7e. Samsung, Treble and automatic backends](hardware-platform.md#7e-samsung-treble-and-automatic-backends)
-- <a id="7h-the-host-device-host-device-2026-11-21"></a>[7h. The host device](hardware-platform.md#7h-the-host-device-host-device-2026-11-21)
+- <a id="7h-the-host-device-host-device-2026-11-21"></a>[7h. The host device](hardware-platform.md#7h-the-host-device)
 - <a id="8-sources"></a>[8. Sources](hardware-platform.md#8-sources)
 - <a id="galaxy-s25-sm-s931b-sm8750"></a>[Galaxy S25](hardware-platform.md#galaxy-s25-sm-s931b-sm8750)
 
@@ -83,8 +79,6 @@ These links preserve the earlier section numbers and cited device tests.
 - <a id="recovering-a-disconnected-native-speaker"></a>[Recovering a disconnected native speaker](hardware-audio.md#recovering-a-disconnected-native-speaker)
 - <a id="quiet-gaps-between-native-sounds"></a>[Quiet gaps between native sounds](hardware-audio.md#quiet-gaps-between-native-sounds)
 
-### Volume, underruns and microphone capture
-
 - <a id="ikernel-takeover-speaker-handoff"></a>[iKernel takeover speaker handoff](hardware-audio-capture.md#ikernel-takeover-speaker-handoff)
 
 ### Camera preview, photos and recording
@@ -103,8 +97,8 @@ These links preserve the earlier section numbers and cited device tests.
 
 ### Battery, thermals and display power
 
-- <a id="7c-battery-battery-bridge-2026-11-11"></a>[7c. Battery](hardware-power.md#7c-battery-battery-bridge-2026-11-11)
-- <a id="7d-thermal-thermal-2026-11-12"></a>[7d. Thermal](hardware-power.md#7d-thermal-thermal-2026-11-12)
+- <a id="7c-battery-battery-bridge-2026-11-11"></a>[7c. Battery](hardware-power.md#7c-battery)
+- <a id="7d-thermal-thermal-2026-11-12"></a>[7d. Thermal](hardware-power.md#7d-thermal)
 - <a id="oled-lock-fades-and-always-on-display"></a>[OLED lock fades and Always On Display](hardware-power.md#oled-lock-fades-and-always-on-display)
 - <a id="s24-ultra-panel-policy-boot-35"></a>[S24 Ultra panel policy, Boot 35](hardware-power.md#s24-ultra-panel-policy-boot-35)
 

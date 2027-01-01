@@ -20,38 +20,45 @@ For driver provenance and upstream patch names, see the [original source table](
 
 ## Build
 
+Run these separately from the checkout root. The [builder](../tools/oneios-tool/crates/oneios-kernel/src/drivers_build.rs)
+uses the newest XNU object records under `out/kernel/unixnu/oneios/`.
+Pass `--records DIR` to choose the matching `ios-obj/<CONFIG>` explicitly.
+
 ```sh
-oneios-tool kernel drivers            # out/drivers/liboneiosdrivers.a + objects.json (the sources: drivers/sources.txt)
-oneios-tool kernel drivers --check    # compile only, a few seconds
+oneios-tool kernel drivers --check
+oneios-tool kernel drivers
 ```
 
-It needs the kernel build's compile records (`kernel/build-linux.sh` leaves them under
-`out/kernel/unixnu/oneios/*/oneios/tree/build/xnu/ios-obj/<CONFIG>/`) and compiles each source with the recorded
-command of its universe (Mach, BSD, IOKit) plus `-Wall -Wextra -Werror`. No Apple file is read.
+`--check` compiles only. The full command writes `liboneiosdrivers.a` and
+`objects.json` under `out/drivers/`. Check paths and source hashes against
+[sources.txt](sources.txt). Each Mach, BSD or IOKit source uses its own
+recorded command plus `-Wall -Wextra -Werror`. If a record is missing, check
+the selected [kernel build](../kernel/README.md). Neither command deploys.
 
-## Into the kernel (drivers -> release-kernel)
+## Board integration
 
-1. Link `out/drivers/liboneiosdrivers.a` with `CONFIG_XNU_EXTRA_LD_ARCHIVES` (`-Wl,-force_load,...`).
-2. Call `oneios_drivers_start()` once from the board's late probe, after the IOKit bootstrap (where
-   `native_source_storage_start()` is called): it starts the bridge transport, haptics and Bluetooth. Each part
-   prints one `ONEIOS <PART>: on|off: <why>` line and does nothing when its device or its host is missing.
-   Its last call is `oneios_hid_input_start()`: the touch screen, the buttons and the light sensor's HID device,
-   which subclass a class of the kernel collection and live in the hosted kernel's own archive
-   (`kernel/patches/oneios-hosted/hid`); `OneiOSBridge.c` has an empty weak default for a kernel without it.
-   The hosted bridge clears channel 7 key requests after the host returns their TX slots and clears replies
-   after dispatch, before reposting the RX slots. See [KeyMint wrapping](../docs/keystore-tee.md).
-3. Symbols it needs from the rest of the board: `armcpu_spi_attach` (ArmCpu). Everything else is XNU's.
-4. For the CPU: `droidvm-amp.patch` in the series and `DroidVMCpufreq.c` in the board's devices archive
-   (`cpu/README.md`).
-5. No KernelConfigTables entry, no patch to XNU's `conf/files`: the vibrator service is made by hand.
+[Board generation](../tools/oneios-tool/crates/oneios-kernel/src/build_oneios_board.rs)
+builds the drivers and a separate [cpufreq archive](cpu/README.md). Link
+through `CONFIG_XNU_EXTRA_LD_ARCHIVES` with `-force_load`. The late board
+probe calls `oneios_drivers_start()` once after IOKit bootstrap.
+[Startup order](bridge/OneiOSBridge.c) keeps backlight ahead of HID so
+the light sensor can subscribe. HID, network, audio, codec and baseband
+provide separate implementations of weak hooks. ArmCpu supplies
+`armcpu_spi_attach`. The vibrator registers directly without a
+KernelConfigTables entry or a `conf/files` patch.
 
-Boot arguments: `oneios-bridge=0`, `oneios_haptic=0`, `oneios_haptic_ui=0`, `oneios_haptic_report=0` (no `ONEIOS HAPTIC: counters:` line), `oneios-button-haptics=1` (on; default 0), `oneios-button-haptics-slots=N`, `oneios_vib_cap=0`, `oneios_bt=0`, `oneios-bt-hci=0` (bluetoothd: the tree's transport-encoding as published and no `BT_HCI_TRANSPORT`; `=TRANSPORT:DRIVER` another of bluetoothd's pairs; default `H4:POSIX` with transport-encoding 10: `docs/hardware.md` 4, "Bluetooth powers on"), `oneios_bl=0`,
-`oneios_bl_conform=0`, `oneios_battery=0`; `oneios-hid=0` (the HID archive: no touch, buttons or light sensor device).
+[The device tree](../runtime/loader/src/machine.rs) maps `/arm-io/bridge`
+(`oneios,bridge`) with one coherent 4 KiB virtio-mmio window and SPI.
+Check `ONEIOS BRIDGE` and the host channel mask before individual drivers.
+Clear [channel 7 key buffers](../docs/keystore-tee.md) on TX return and
+after RX dispatch before reposting. [Wi-Fi](net/README.md) and
+[audio](audio/README.md) use `/arm-io/net` and `/arm-io/virtio-snd`.
 
-## Device tree (drivers -> booter)
+### Boot arguments
 
-- `/arm-io/bridge`: `compatible = "oneios,bridge"`, `reg` (one 4 KiB virtio-mmio window), `interrupts` (its SPI),
-  `dma-coherent`. Host device: `br_bridge_create()`.
-- `/arm-io/cpufreq`, cpu nodes: `cpu/README.md`. `/arm-io/net`, `/arm-io/virtio-snd`: as booter's
-  `runtime/loader/src/machine.rs` already names them.
-- Bluetooth node: `docs/hardware.md` section 4, "Missing".
+| Subsystem | Controls |
+|---|---|
+| Channel and HID | `oneios-bridge=0` disables transport. `oneios-hid=0` removes touch, button and light devices. |
+| [Haptics](../docs/hardware-haptics.md) | `oneios_haptic=0`, `oneios_haptic_ui=0`, `oneios_vib_cap=0`. `oneios_haptic_report=0` suppresses counters. `oneios-button-haptics=1` enables button feedback with `oneios-button-haptics-slots=N`. |
+| [Bluetooth](../docs/hardware-bluetooth.md) | `oneios_bt=0` disables it. `oneios-bt-hci=0` keeps the published transport without `BT_HCI_TRANSPORT`. Otherwise use `TRANSPORT:DRIVER`, default `H4:POSIX` with encoding 10. |
+| Panel and battery | `oneios_bl=0`, `oneios_bl_conform=0` and `oneios_battery=0`. |
