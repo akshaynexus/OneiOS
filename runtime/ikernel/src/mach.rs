@@ -138,7 +138,8 @@ fn mach_msg2(c: &mut Ctx, a: &[u64]) -> u64 {
     };
     let mut receive = 0;
     if m.options & 0x100000000 != 0 {
-        let n = m.send_size.max(m.rcv_size);
+        let receive_count = m.rcv_size;
+        let n = m.send_size.max(receive_count);
         let bad = if m.options & 1 == 0 {
             0x10004013
         } else if n == 0 {
@@ -148,7 +149,7 @@ fn mach_msg2(c: &mut Ctx, a: &[u64]) -> u64 {
         };
         let mut vectors = [[0u64; 3]; 2];
         let size = if n > 1 { 48 } else { 24 };
-        if !crate::trap::copy_in(vectors.as_mut_ptr().cast(), a[0], size) {
+        if n == 0 || !crate::trap::copy_in(vectors.as_mut_ptr().cast(), a[0], size) {
             return bad as u64;
         }
         let [v0, v1] = vectors;
@@ -156,7 +157,8 @@ fn mach_msg2(c: &mut Ctx, a: &[u64]) -> u64 {
         receive = v0[1];
         m.send_size = v0[2] as u32;
         m.rcv_size = (v0[2] >> 32) as u32;
-        if n > 1 && v1[2] >> 32 >= 8 {
+        // A second send vector does not grant a second receive buffer.
+        if m.options & 2 != 0 && receive_count > 1 && v1[2] >> 32 >= 8 {
             m.aux = if v1[1] != 0 { v1[1] } else { v1[0] }
         }
     }
@@ -571,8 +573,21 @@ mod tests {
             out
         };
         let mut args = [page, 0x100000000 | 2 | 0x100, 2 << 32 | 20, port as u64, 0, (port as u64) << 32, 2, 0];
+        // The vectors are readable and point to valid storage. Empty arrays
+        // must still fail without sending or consuming a message.
+        let mut empty = args;
+        empty[2] = 20;
+        empty[6] = 0;
+        assert_eq!(mach_msg2(&mut c, &empty), 0x10004013);
+        empty[1] = 0x100000000 | 1;
+        assert_eq!(mach_msg2(&mut c, &empty), ipc::MACH_SEND_MSG_TOO_SMALL as u64);
         assert_eq!(mach_msg2(&mut c, &args), ipc::MACH_RCV_TIMED_OUT as u64);
         assert_eq!(aux(), [0xa5; 16]);
+        args[1] |= 1;
+        args[6] = 1;
+        assert_eq!(mach_msg2(&mut c, &args), 0);
+        assert_eq!(aux(), [0xa5; 16]);
+        args[6] = 2;
         args[1] = 0x100000000 | 1;
         assert_eq!(mach_msg2(&mut c, &args), 0);
         assert_eq!(aux(), [0xa5; 16]);
