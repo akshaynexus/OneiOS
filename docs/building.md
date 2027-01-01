@@ -1,17 +1,22 @@
 # Building and testing OneiOS
 
-Everything builds on a Linux x86_64 PC, iOS user-space code included (section 9); no Mac is needed. The runtime
-(section 4: xnuhost, the helpers, the phone tools, the package) also builds on a Mac, and its host tests run from
-the Mac in an arm64 Linux container. Long steps run in tmux with `scripts/bg.sh NAME CMD...` (log in `logs/NAME.log`, exit
-code in `logs/NAME.exit`, state with `scripts/bg.sh -s NAME`). tmux does not pass environment variables: put them
-inside the command (`scripts/bg.sh x env VAR=1 cmd`).
+Start with the [host requirements](#0-prerequisites). Linux x86_64 supports the full build.
+macOS also supports runtime builds and host tests in an ARM64 Linux container.
 
-Nothing of Apple's is ever committed or released: the IPSW parts, the image set and `kernel.kc` stay in `inputs/`
-and `out/`.
+| Goal | Start here |
+| --- | --- |
+| Build one change | [Kernel](#2-the-kernel), [kernel collection](#3-the-kernel-collection-kernelkc) or [runtime](#4-the-runtime-xnuhost-helpers-phone-tools) |
+| Test an existing installation | [Choose a targeted update](../CLAUDE.md#existing-phone-installations) and [verify on the phone](#6-on-the-phone) |
+| Prepare a new image | [Inputs and image set](#1-the-ios-27-image-set) |
+| Package or publish | [Release process](#8-releases) and [public notes](#public-release-notes) |
+| Find a command | [CLI index](agent-workflows.md#command-index) and [full reference](../tools/oneios-tool/README.md) |
 
-#Experimental iOS 16.5 Xclipse plug-ins build with `oneios-tool build guest radeon`.
-Use `oneios-tool build all --with-radeon` to include the validated Radeon artifacts in a local
-runtime package; this does not change standard release defaults.
+Keep Apple inputs and derivatives under `inputs/` and `out/`. Never commit or publish them.
+For persistent jobs use `scripts/bg.sh NAME CMD...`. Pass environment variables inside the command
+with `env`. Inspect `logs/NAME.log` and `logs/NAME.exit` on completion.
+
+Experimental iOS 16.5 Xclipse plug-ins use `oneios-tool build guest radeon`.
+Use `build all --with-radeon` to include them in a local package.
 
 ## Build from one CLI
 
@@ -19,13 +24,15 @@ Git keeps shell scripts, compiler wrappers, patch series and Dockerfiles at LF e
 when a shared checkout has `core.autocrlf=true`. The edk2 virtio patch keeps the
 original CRLF context required by its target. Leave its line endings intact.
 
-Build the host tool once, then run the complete flow from a OneiOS checkout:
+Build the CLI from the repository root. Choose a component before starting a full build.
 
 ```sh
 cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
 T=tools/oneios-tool/target/release/oneios-tool
-$T build all --profile 24B156
+$T build --help
 ```
+
+For a complete 24B156 build including the image, run `$T build all --profile 24B156`.
 
 `build all` fetches once, runs the kernel, guest, and core-helper lanes concurrently with the full available CPU
 allowance, packages the Android runtime once, then builds and packs the image. It reuses verified artifacts and

@@ -1,41 +1,28 @@
-# Switches: every recent change, one setting each
+# Runtime settings
 
-The owner (2026-11-23): "Merge it all with switches so we can test everything at once." One build has every change.
-Each change that alters what runs can be turned back by **one** setting in the image's
-`overlay/userland/xnuhost.conf` (or a kernel boot-arg there, through `boot-args-add=`). One boot tests everything; a
-fault is pinned by turning one switch off.
+Use `oneios-tool phone conf show` to inspect an installed phone. Save existing values before
+testing. Change one setting with `oneios-tool phone conf set KEY=VALUE`. Restore the original
+value afterward, or use `oneios-tool phone conf unset KEY` if it was previously absent.
 
-Rules for a switch (and for every helper that lands a behaviour change from now on, `docs/HANDOFF-2026-11-23.md` 5):
+The mutable file `/data/local/tmp/oneios/config/xnuhost.conf` overrides the legacy image
+overlay. Editing it requires no image rebuild or manifest update. Use `oneios-tool conf`
+for offline configuration. See [engine selection](architecture.md#engine-selection) for
+`engine=xnu` and `engine=ikernel`. Native `ikernel-hdr=1` requests [HDR scanout](hdr.md)
+on compatible hardware. It defaults to 0 and has host validation only.
 
-- One key, read once at the start, cheap where it acts (one relaxed load, or a value fixed at the start).
-- The default is the new behaviour (main's). The other value is the behaviour before the change, as close as the
-  code allows; the table says where it is not exact.
-- A row in this table in the same commit: key, values, default, what it changes, the commit, whether a phone ran it.
-  And its row in the switch catalog, `runtime/switches/src/lib.rs` (`SWITCHES`: where, the rule of its values,
-  default, off value, group, a short title, one or two sentences of help, the phone state, a warning), in the same
-  commit: xnuhost's `switches:` line is made from that list, and `config::tests::the_catalog` fails when it and
-  xnuhost's parser disagree.
-- No switch for pure logging, and none for a crash fix whose "off" would be the abort again.
+The `switches:` log line follows `versions:`. Its `not at the default` suffix lists overrides.
+Kernel flags come from `boot-args`. See the [sample configuration](#a-sample-xnuhostconf-fragment).
 
-**The OneOS app's Switches screen reads this catalog** (since 2026-11-25): `bin/oneios-tool switches --json
---runtime DIR` (the staged runtime's `lib/switches.json`) lists every switch with its title, help, group, values and
-phone state, and `bin/oneios-tool conf show|set|unset|check|write|restore` reads and changes the image's
-`overlay/userland/xnuhost.conf` (a boot-arg switch as a word of its one `boot-args-add=` line), checking every value
-as xnuhost does, so a file xnuhost would refuse is not written without the user's `--force`
-([tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf"). The app keeps no list of its own:
-a new switch is on the screen with the runtime that has it. The checked config key `engine=xnu|ikernel` selects the
-iOS backend (default `xnu`); it is not a switch exposed on that screen. See "ikernel mode" in the [booter guide](booter.md).
-The native-only `ikernel-hdr=0|1` setting defaults to 0. Setting it to 1 requests
-[negotiated BT.2020 PQ/HLG scanout](hdr.md) on compatible hardware. Host-tested only.
+## Adding a switch
 
-xnuhost logs every switch once, after the `versions:` line:
-
-```text
-switches: session-mode=hosted stop-loop=wait takeover-reclaim=1 takeover-swappiness=keep task-trim=1 timer-coalesce=1 ram-fit-terms=tasks ram-ondemand=0 uclamp-rule=work gpu-down=governor gpu-kgsl-ui-rb=0 gpu-off-level=1 gpu-blob-entries=65532 gpu-anim-hold-ms=0 cpu-ui-hold-ms=0 frame-gap-probe=0 wifi-ring-wait=1 wifi-send-wait=1 wifi-buffers=1 wifi-joined-scan=cache encoder-10bit=main10 encoder-warmup=1 display-post=apart display-present=ahb display-ack=done decoder=auto decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 oneios-telemetry-jobs=0 oneios-pool-cut=1 oneios-pressure-big=512 oneios-disable-allowed=1 oneios-nested-exact=1 oneios-upgrade-flush=0 oneios-fill-fast-fault=1 oneios-audio-rt=1 oneios-audio-curve=1 oneios-codec-irq=1 oneios-idle-spares=1 oneios-bo-cache-idle=1 oneios-keep-room=8 oneios-dl-full=1 sheng-vsync-min=60 sheng-vsync-fixed=1 oneios-compile-s=120 oneios-snapshot-astc=0 oneios-camera-notify=1 oneios-m2v-shader-fix=1 oneios-dont-care=0 oneios-queue-priority=1 oneios-complete-on-post=0 oneios-audio-zero-step=0 oneios-gpu-role=0 oneios-display-trim-layers=0 oneios-screenrec=0 oneios-prewarm=0 oneios-prewarm-archive=0 oneios-client-cache=persistent oneios-hid-lock-key-delay=0 oneios-awdl=1 oneios-protect-runs=0 oneios-errno-summary=0 oneios-cpu-diag=0 (docs/switches.md); all at their defaults
-```
-
-When some are changed, the end says which: `not at the default: wifi-send-wait gpu-down`. Kernel switches are read
-from `boot-args` there (the kernel's default when the boot-args do not name them).
+- Read the value once at startup and keep hot-path access cheap. Skip switches for pure
+  logging or for reverting a crash fix to a known abort.
+- Document the values, default, rollback behavior, commit and phone evidence in the table.
+  Follow the [release checks](../CLAUDE.md#verification) for hardware defaults.
+- Update `runtime/switches/src/lib.rs` in the same commit. Include group, title, help, allowed
+  values, default, off value, validation and warnings. Check `config::tests::the_catalog`.
+- The app reads `lib/switches.json` from the runtime. Inspect it with
+  `oneios-tool switches --json --runtime DIR`.
 
 ## The table
 

@@ -1,5 +1,10 @@
 # iOS 27 userland for OneiOS
 
+For native sessions, start with [setup](jailbreak.md), [app installation](#install-user-apps)
+or [Home Screen behavior](#home-on-native-ios). For image changes, check the
+[layouts](#2-layouts), [tweaks](#3-the-tweaks) and [image format](image-format.md).
+Keep changes to an installed guest separate from new image builds.
+
 ## Install user apps
 
 The UIKit [OneiOS app](../userland/OneiOSApp/README.md) and the signed iDroid installer

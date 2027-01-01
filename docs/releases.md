@@ -1,5 +1,12 @@
 # Releases
 
+For downloads use [published releases](https://github.com/akshaynexus/OneiOS/releases).
+To prepare a release, follow the [release checklist](agent-workflows.md#releases)
+and [preview both public notes](building.md#public-release-notes).
+
+[Package contents](#what-a-release-is) · [Excluded files](#what-is-never-in-a-release) ·
+[SAPD kit](#the-sapd-kit) · [CI](#ci-and-releases) · [Release procedure](#cutting-a-release)
+
 ## Built-in setup
 
 Local APK releases build the [Sileo bootstrap](jailbreak.md) before assembling the full app.

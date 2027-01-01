@@ -1,13 +1,13 @@
-# Phone staging flow: a published release to a running iOS session
+# S24 Ultra staging example for v0.1.49
 
-This runbook takes a published release (`vX.Y.Z`) to a booted iOS session on the Galaxy S24 Ultra (`SM-S928B`, KernelSU)
-from the Mac, without the app's buttons. Every command below ran end to end on 2026-11-29 for `v0.1.49` (`fe85b695`)
-on phone `R5CX315X6FT`, OneOS app `0.5.100` (versionCode 229), image set iOS 27.2.1 `24B156`. The results of that
-boot are in [releases.md](releases.md) (the `v0.1.49` row). The app's own flow (Get the runtime, Update the kernel,
-Activate) does the same steps; [building.md](building.md) section 6 has every `oneios-tool phone` option.
+This historical walkthrough used iOS 27.2.1 (24B156), OneOS 0.5.100 and runtime v0.1.49
+on 29 November 2026. See [release evidence](releases.md). For an existing installation,
+[choose the requested component](../CLAUDE.md#existing-phone-installations) and check the
+[current phone commands](building.md#6-on-the-phone) before staging anything.
+
+The example starts at the repository root.
 
 ```sh
-cd ~/Documents/GitRepos/OneiOS
 T=tools/oneios-tool/target/release/oneios-tool    # cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
 V=0.1.49; D=/tmp/v0149                              # the release and a work folder outside the checkout
 ROOT='sh /data/local/tmp/oneios/bin/oneios_root.sh' # the phone's root script ($STAGE=/data/local/tmp/oneios)

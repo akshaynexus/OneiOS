@@ -1,9 +1,19 @@
-# oneios-tool: OneiOS's host tools in Rust
+# oneios-tool
 
-`oneios-tool build all --profile 24C69 --with-ikernel` (or `--profile 24B156`) runs the complete fetch, kernel,
-guest, helper, runtime-package, SAPD-kit and image flow with shared caches and full available-CPU parallelism.
-`oneios-tool build --help` also lists every standalone fetch, kernel, runtime, ikernel, gsi, guest, image, package,
-helper and kit builder.
+Build the [host CLI](../../docs/agent-workflows.md#command-index) once. Run `oneios-tool --help`
+for command groups and `oneios-tool phone --help` for device operations.
+
+| Task | Reference |
+| --- | --- |
+| Build a component | [Build and tests](#build-and-tests) · [Arguments](#the-command-line) |
+| Update a running installation | [Select a component](../../CLAUDE.md#existing-phone-installations) · [Phone](#phone) |
+| Test a complete session | [Cycle](#cycle) · [Android app](#app) |
+| Diagnose a failure | [Host logs](#log) · [iOS logs](#ioslog-ioss-unified-log-from-the-phones-data-store) · [Kernel symbols](#sym-kernel) |
+| Prepare artifacts | [Kernel](#kernel) · [Prelink](#prelink) · [Image](#image) |
+
+For a full build, `oneios-tool build all --profile 24C69 --with-ikernel` prepares inputs,
+kernel, guest components, helpers, runtime, SAPD kit and image. Select `24B156` for that
+profile. Use `oneios-tool build --help` to choose individual components.
 
 Before starting build tools, `oneios-tool` drops environment variables whose names
 contain invalid UTF-8. For valid names, it replaces invalid UTF-8 in values with
