@@ -1,155 +1,96 @@
 # Review forks and backport changes
 
-An audit ends with a list of candidates. Apply, push, merge or release changes only when
-requested. Follow [project rules](../CLAUDE.md) and compare with the [previous survey](forks.md).
+A survey produces a candidate list. Applying patches, publishing, merging and
+releasing require separate scope. Check the [previous survey](forks.md) and
+[project rules](../CLAUDE.md) first.
 
-## Collect candidates
+## 1. Collect candidates
 
-Start at the repository root with an authenticated GitHub CLI and `jq`. Use the date of
-the previous survey in UTC. The commands below collect public metadata in ignored output.
+Use an authenticated GitHub CLI for public metadata and a fresh directory
+under ignored `out/`. Set `LAST` to the prior survey's UTC timestamp in ISO 8601.
+The example collects direct forks of both repositories and their child forks.
 
-```bash
+```sh
 P=out/fork-pass/$(date -u +%F)
 mkdir -p "$P"
 : "${LAST:?Set LAST to the previous survey timestamp in UTC}"
+list_oneios_forks() {
+  gh api --paginate "repos/$1/forks?per_page=100" \
+    --jq '.[] | [.full_name, .pushed_at, .default_branch, .forks_count] | @tsv'
+}
+{
+  list_oneios_forks akshaynexus/OneiOS
+  list_oneios_forks akshaynexus/OneOS
+} > "$P/direct.tsv"
+awk -F '\t' '$4 > 0 {print $1}' "$P/direct.tsv" |
+  while read -r repo; do list_oneios_forks "$repo"; done > "$P/children.tsv"
+awk -F '\t' -v last="$LAST" '$2 >= last' "$P/direct.tsv" "$P/children.tsv" |
+  sort -u > "$P/recent.tsv"
 ```
 
-### Direct forks and depth-2 subforks
+Check errors and pagination before treating the list as complete. Repeat for
+deeper forks with children. Search independent copies too. For example,
+`Clysmic590/OneIOS-s25plus` and `SuperManzDev/OneiOS` were outside the network.
 
-```bash
-for root in akshaynexus/OneiOS akshaynexus/OneOS; do
-  gh api "repos/$root/forks?per_page=100" --paginate \
-    --jq '.[] | [.full_name, .pushed_at, .default_branch, .parent.full_name // "", (.forks_count|tostring)] | @tsv'
-done | sort -u > "$P/forks-1.tsv"
-
-# the forks of every fork that has any (forks_count > 0)
-awk -F'\t' '$5 > 0 { print $1 }' "$P/forks-1.tsv" | while read -r r; do
-  gh api "repos/$r/forks?per_page=100" --paginate \
-    --jq '.[] | [.full_name, .pushed_at, .default_branch, .parent.full_name // "", (.forks_count|tostring)] | @tsv'
-done | sort -u > "$P/forks-2.tsv"
-
-cat "$P/forks-1.tsv" "$P/forks-2.tsv" | awk -F'\t' -v last="$LAST" '$2 >= last' > "$P/pushed-since.tsv"
+```sh
+gh api --paginate -X GET search/repositories -f q='oneios in:name,description,readme' \
+  -f per_page=100 --jq '.items[] | select(.fork == false) | .full_name'
+gh search code xnuhost --limit 100 --json repository --jq '.[].repository.nameWithOwner'
 ```
 
-A depth-3 fork is rare; repeat the second block on `forks-2.tsv` when any of its rows has `forks_count > 0`.
+Repeat with `"iOS on Android" galaxy`, `OneOS oneios` and `xnuhost` in READMEs,
+and `drm2kgsl`, `oneios-tool` and `OneiOSDisplay` in code. Deduplicate names
+case-insensitively. Exclude owner repositories and known forks from the independent
+list. Check both projects for open issues, open PRs and PRs merged since `LAST`.
+Prefer existing PRs and preserve the authors' work.
 
-### Non-fork repos (the gap a fork listing misses)
+## 2. Compare candidate commits
 
-A port that was uploaded as a fresh repo (a copy, not "Fork" on GitHub) never shows up in 1a. That is how
-`Clysmic590/OneIOS-s25plus` (Galaxy S25+) and `SuperManzDev/OneiOS` were found only on 2026-11-29. Search names,
-descriptions, READMEs and code:
+Use a disposable audit checkout with current origin refs for the corresponding
+project. Fetching writes local refs. Set `REPO` to a reviewed `owner/repository`
+and `BRANCH` to the branch to compare. Check all active branches, including
+non-default branches. OneOS normally targets `oneios` and OneiOS targets `main`.
 
-```bash
-for q in 'oneios in:name' 'oneios in:description' 'xnuhost in:readme' 'oneios in:readme' \
-         '"iOS on Android" galaxy in:readme' 'OneOS oneios in:readme'; do
-  gh api -X GET search/repositories -f q="$q" -f per_page=100 \
-    --jq '.items[] | select(.fork | not) | [.full_name, .pushed_at, .default_branch, (.description // "" | gsub("[\t\n]"; " "))] | @tsv'
-done | sort -u -t "$(printf '\t')" -k1,1 > "$P/search-repos.tsv"
-
-# code search finds repos whose name and README say nothing (needs gh signed in)
-for q in xnuhost drm2kgsl oneios-tool OneiOSDisplay; do
-  gh search code "$q" --limit 100 --json repository --jq '.[].repository.nameWithOwner'
-done | sort -u > "$P/search-code.txt"
+```sh
+git fetch --no-tags "https://github.com/$REPO.git" "refs/heads/$BRANCH"
+git log --since="$LAST" --oneline FETCH_HEAD --not --remotes=origin
+git diff --stat origin/main FETCH_HEAD -- runtime kernel userland tools
 ```
 
-Drop `akshaynexus/*` and the repos 1a already has:
-
-```bash
-cut -f1 "$P/forks-1.tsv" "$P/forks-2.tsv" | tr 'A-Z' 'a-z' | sort -u > "$P/known-forks.txt"
-{ cut -f1 "$P/search-repos.tsv"; cat "$P/search-code.txt"; } | tr 'A-Z' 'a-z' | sort -u \
-  | grep -v '^akshaynexus/' | comm -23 - "$P/known-forks.txt" > "$P/non-forks.txt"
-```
-
-### Open and recent PRs and issues
-
-```bash
-for r in akshaynexus/OneiOS akshaynexus/OneOS; do
-  gh pr list -R "$r" --state open --limit 100 --json number,title,author,headRepositoryOwner,updatedAt \
-    --jq ".[] | [\"$r\", .number, .author.login, .updatedAt, .title] | @tsv"
-  gh pr list -R "$r" --state merged --search "merged:>=${LAST%T*}" --limit 100 --json number,title \
-    --jq ".[] | [\"$r merged\", .number, .title] | @tsv"
-  gh issue list -R "$r" --state open --limit 100 --json number,title,updatedAt \
-    --jq ".[] | [\"$r issue\", .number, .updatedAt, .title] | @tsv"
-done > "$P/prs-issues.tsv"
-```
-
-Review existing PRs with their authors. Skip duplicate backports.
-
-### Compare candidate commits
-
-The next step adds local Git remotes and fetches branches. Use a disposable audit checkout
-if you need the existing checkout to remain unchanged.
-
-```bash
-cut -f1 "$P/pushed-since.tsv" | cat - "$P/non-forks.txt" | sort -u | while read -r r; do
-  remote=f-$(printf '%s' "$r" | tr '/A-Z' '-a-z')
-  git remote get-url "$remote" >/dev/null 2>&1 || git remote add "$remote" "https://github.com/$r.git"
-  git fetch --quiet --no-tags "$remote" || { echo "$r	fetch-failed"; continue; }
-  git for-each-ref --format='%(refname:short)' "refs/remotes/$remote" | while read -r b; do
-    n=$(git rev-list --count --since="$LAST" "$b" --not --remotes=origin)
-    [ "$n" = 0 ] || printf '%s\t%s\t%s\n' "$r" "$b" "$n"
-  done
-done > "$P/new-commits.tsv"
-```
-
-A non-fork repo often shares no history with `origin` (a fresh `git init` of a copied tree): `rev-list --not` then
-counts every commit. Compare trees instead: `git diff --stat origin/main "$b" -- runtime kernel userland tools`,
-and read the repo's own commits after its first.
-
-Then the cross-check, so nothing already ported or refused is audited twice:
-
-```bash
-: > "$P/candidates.tsv"
-while IFS=$'\t' read -r r b n; do
-  printf '%s\t%s\t%s\tforks.md mentions the repo: %s\n' "$r" "$b" "$n" "$(grep -ci -- "$r" docs/forks.md || true)"
-  # each new commit: named in forks.md already (Ported, Already here, Not taken), or in a commit message of main?
-  git log --format='%h%x09%s' --since="$LAST" "$b" --not --remotes=origin | while IFS=$'\t' read -r h s; do
-    if grep -q -- "$h" docs/forks.md; then v=known
-    elif [ -n "$(git log origin/main --oneline --grep="$h" -1)" ]; then v=in-main
-    else v=NEW; fi
-    printf '%s\t%s\t%s\t%s\t%s\n' "$v" "$r" "$b" "$h" "$s" >> "$P/candidates.tsv"
-  done
-done < "$P/new-commits.tsv" > "$P/census.tsv"
-sort -u "$P/candidates.tsv" | awk -F'\t' '$1 == "NEW"' | cut -f2- > "$P/new.tsv"   # candidates to review
-```
-
-Short SHAs are matched as text: a fork that rewrote its history gets new SHAs for old work, so read each NEW
-commit's subject against the last section of `docs/forks.md` before calling it new. A candidate refused in an earlier pass is skipped unless its reason no longer holds; say so.
-
-## Review each change
-
-Read the source diff before deciding. Verify the upstream revision, target branch, license,
-affected models and any phone evidence. Check for equivalent code under a different SHA.
-Record the decision, reason and source link in the survey.
+The last command compares OneiOS trees. For independent histories every commit
+may look new. Compare the tree and read changes since the import. Check the
+[survey](forks.md), [credits](../CREDITS.md) and upstream history for equivalent
+patches under different hashes. Review the diff, license, affected hardware
+and reported builds before recording a decision and source link. Revisit
+rejections only when the original reason changes.
 
 | Candidate | Decision |
 | --- | --- |
-| Existing implementation | Link the matching commit and skip the duplicate. |
-| Shared bug fix | Isolate the fix and include a regression test. |
-| New device | Follow the [porting checklist](porting.md). Keep the profile hardware-specific. |
-| Timing, GPU or display default | Preserve the current S24 Ultra default until [A/B validation](../CLAUDE.md#verification). |
-| Unrelated VM or scheduling experiment | Defer to a separate review. |
-| Apple files, swap, temporary probes or incompatible licensing | Exclude and record why. |
+| Equivalent implementation | Cite it and skip the duplicate. |
+| Shared bug | Isolate the fix and add a regression test. |
+| Device support | Follow the [porting guide](porting.md). |
+| Timing, GPU or display defaults | Require [S24 Ultra A/B evidence](../CLAUDE.md#verification) before shipping changes there. |
+| VM or scheduling experiment | Review separately. |
+| Apple files, hosted guest swap, probe-only changes, incompatible licenses | Exclude and record why. |
 
-## Apply an approved backport
+## 3. Apply an approved backport
 
-1. Keep each logical patch separate. Preserve author credit, licensing and upstream links.
-   Port C runtime changes to the [matching Rust module](../runtime/RUST.md).
-2. Keep hosted kernel changes under `#if XNU_HOSTED`. Check diagnostic gates before evaluating
-   arguments. Follow the [kernel and GPU rules](../CLAUDE.md#runtime-and-kernel-changes).
-3. Review `git diff origin/main...HEAD` and the working diff. Check the affected profiles,
-   recovery path, thermal guards and packaging. Run the relevant host tests and repository checks.
+1. Preserve author, license and source links per logical patch. Translate C runtime
+   changes to the [Rust equivalent](../runtime/RUST.md). Keep hosted kernel work
+   under `#if XNU_HOSTED` and [guard diagnostic arguments](../CLAUDE.md#runtime-and-kernel-changes).
+2. Keep [OneOS app](https://github.com/akshaynexus/OneOS/tree/oneios) changes separate.
+   Review submodule pins and [ABI changes](../oneos/interface.md) explicitly.
+3. Review `git diff origin/main...HEAD` and the working diff. Check profile scope,
+   thermal limits, recovery and packaging. Run relevant host tests,
+   `.github/scripts/check-tracked-files.sh` and `.github/scripts/check-invariants.sh`.
+4. Record device results separately from host checks. Follow the
+   [model attribution rules](../CLAUDE.md#commit-and-pr-attribution).
 
-```bash
-.github/scripts/check-tracked-files.sh
-.github/scripts/check-invariants.sh
-```
+## 4. Record verified results
 
-4. Keep OneOS changes in the [app fork](https://github.com/akshaynexus/OneOS/tree/oneios).
-   Review any submodule update separately and update the [interface](../oneos/interface.md)
-   for ABI changes. Avoid importing unrelated README text, pins and remote URLs.
-5. Update the survey with the result, outstanding tests and device evidence. Credit every
-   contributing model using the [commit rules](../CLAUDE.md#commit-and-pr-attribution).
-   Use the [tracker policy](agent-workflows.md#public-device-tracker) for phone results.
-
-[Original survey procedure and historical assignments](https://github.com/akshaynexus/OneiOS/blob/06aefb0ae31653b13d43756cb82443c01aa40c97/docs/fork-backport.md)
+Update the survey with decisions and remaining checks. Follow the
+[tracker policy](agent-workflows.md#public-device-tracker) after a documented
+phone result. For an authorized README sync, preview with
+`scripts/tracker/sync-readme.sh --dry-run` and use `--write` only for the generated
+blocks. `--check` reports drift. [Original workflow](https://github.com/akshaynexus/OneiOS/blob/06aefb0ae31653b13d43756cb82443c01aa40c97/docs/fork-backport.md)
+and [batch comparison commands](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/fork-backport.md#L63-L118) provide the earlier survey details.
