@@ -4,7 +4,7 @@
 //! queues, mk_timer ports. One task for now (P1); everything is reachable through ids
 //! rather than pointers so the tables can move to memory shared between processes (P2).
 //!
-//! C++ default arguments are explicit here: task_port_name(task, -1), kernel_send(..., 0), kobject_of(name, None),
+//! C++ default arguments are explicit here: kernel_send(..., 0), kobject_of(name, None),
 //! peek(name, size, None).
 
 use core::cell::{Cell, UnsafeCell};
@@ -429,6 +429,7 @@ struct Task {
     used: bool,
     pid: i32,
     task_port: u32,              // port id of its task port
+    task_name_port: u32,         // task identity and basic info, no task control
     special: [u64; 16],          // special ports (port keys, a send right each)
     registered: [u64; 3],        // mach_ports_register / PSPA_REGISTERED_PORTS
     exc: [ExcAction; kExcSlots], // task exception handlers, by exception type
@@ -930,7 +931,7 @@ fn try_alloc_port(kind: Kind) -> u32 {
 #[cold]
 fn out_of_ports() -> ! {
     // Who holds the table: ports by kind and kernel-object type, and those nobody can name.
-    let mut by = [[0u32; Kobj::kAuditSession.0 as usize + 1]; 4];
+    let mut by = [[0u32; Kobj::kTaskName.0 as usize + 1]; 4];
     let mut orphans = 0u32;
     for pid in 1..kMaxPorts as u32 {
         let p = port_ptr(pid);
@@ -3658,6 +3659,10 @@ fn new_task(pid: i32) -> c_int {
             let tp = port_ptr((*tk).task_port);
             (*tp).kobj = Kobj::kTask;
             (*tp).kobj_data = t as u64;
+            (*tk).task_name_port = alloc_port(Kind::kKobj);
+            let name_port = port_ptr((*tk).task_name_port);
+            (*name_port).kobj = Kobj::kTaskName;
+            (*name_port).kobj_data = t as u64;
             let fixed = [
                 (kTaskName, (*tk).task_port),
                 (kHostName, (*ig).host_port),
@@ -3880,6 +3885,7 @@ pub fn task_destroy(t: c_int, pid: i32) {
         }
         (*tk).owned = 0;
         kill_port((*tk).task_port, true);
+        kill_port((*tk).task_name_port, true);
         drain_fileport_cleanup(ptr::replace(&raw mut (*tk).fileport_cleanup, ptr::null_mut()), false);
         iosurface::task_gone(t, gone_surface_enqueue);
         (*tk).used = false;
@@ -3906,10 +3912,37 @@ pub fn pid_of_task(t: c_int) -> i32 {
     }
 }
 
-/// A send right to task t's task port, inserted into this task's space; with a pid (not -1), only
-/// while task t is that process's (0 when it is not).
+/// Read a task's pid before either its port or its slot can be reused.
+pub fn pid_for_task_port(name: u32) -> Option<i32> {
+    let _h = IpcHold::new();
+    let e = entry(name);
+    // SAFETY: the IPC lock protects the live right and the destination task.
+    unsafe {
+        if e.is_null() || (*e).send_urefs == 0 || !port_alive((*e).port, (*e).port_gen) {
+            return None;
+        }
+        let p = port_ptr((*e).port);
+        if (*p).kind != Kind::kKobj
+            || !matches!((*p).kobj, Kobj::kTask | Kobj::kTaskName)
+            || (*p).kobj_data >= kMaxTasks as u64
+        {
+            return None;
+        }
+        let tk = task_ptr((*p).kobj_data as c_int);
+        (*tk).used.then_some((*tk).pid)
+    }
+}
+
+/// A send right to the task identified by both its slot and its pid.
 pub fn task_port_name(t: c_int, pid: i32) -> u32 {
-    // A send right to task t's task port in this task's space.
+    insert_task_port(t, pid, false)
+}
+
+pub fn task_name_port_name(t: c_int, pid: i32) -> u32 {
+    insert_task_port(t, pid, true)
+}
+
+fn insert_task_port(t: c_int, pid: i32, restricted: bool) -> u32 {
     let _h = IpcHold::new();
     if !(0..kMaxTasks).contains(&t) {
         return 0;
@@ -3917,14 +3950,17 @@ pub fn task_port_name(t: c_int, pid: i32) -> u32 {
     let tk = task_ptr(t);
     // SAFETY: hold g->lock.
     let id = unsafe {
-        if !(*tk).used || (pid >= 0 && (*tk).pid != pid) {
+        if !(*tk).used || pid < 0 || (*tk).pid != pid {
             return 0;
         }
-        let id = (*tk).task_port;
+        let id = if restricted { (*tk).task_name_port } else { (*tk).task_port };
         (*port_ptr(id)).srights += 1;
         id
     };
-    insert(id, R_SEND)
+    match insert(id, R_SEND) {
+        kDead => 0,
+        name => name,
+    }
 }
 
 /// Task special ports (TASK_BOOTSTRAP_PORT 4, ...): get inserts a send right into this
@@ -3939,8 +3975,10 @@ pub fn special_port_get(t: c_int, which: c_int, name: &mut u32) -> c_int {
     let id = unsafe {
         let tk = task_ptr(t);
         let mut id = right_for_key((*tk).special[which as usize]);
-        // TASK_KERNEL_PORT, TASK_NAME_PORT, TASK_INSPECT_PORT, TASK_READ_PORT: the task port
-        if which == 1 || which == 3 || which == 5 || which == 6 {
+        if which == 3 {
+            id = (*tk).task_name_port; // TASK_NAME_PORT
+        }
+        if which == 1 || which == 5 || which == 6 {
             id = (*tk).task_port;
         }
         if which == 2 {
@@ -5213,6 +5251,7 @@ fn fixed_kobj(p: *const Port) -> bool {
         (*p).kind == Kind::kKobj
             && (*p).kobj != Kobj::kThread
             && (*p).kobj != Kobj::kSemaphore
+            && (*p).kobj != Kobj::kTaskName
             && !handle_object((*p).kobj)
     }
 }

@@ -45,6 +45,7 @@ impl Kobj {
     pub const kEventlink: Kobj = Kobj(17);
     pub const kTaskIdentityToken: Kobj = Kobj(18);
     pub const kAuditSession: Kobj = Kobj(19);
+    pub const kTaskName: Kobj = Kobj(20);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -612,6 +613,10 @@ pub fn serve(
     let mut r = Reply::new(rq, out, cap);
     let n = out_size;
     let mut buf = [0i32; 128];
+    if kind == Kobj::kTaskName && rq.id != MIG_task_info_from_user {
+        *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+        return 0;
+    }
     // kobj_data is a task slot only on a task port. Other port kinds
     // routinely carry the same numbers (eventlink end zero, for example).
     if matches!(
@@ -743,7 +748,18 @@ pub fn serve(
             return 0;
         }
         MIG_task_info_from_user => {
+            if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size != 8 {
+                *n = r.simple(-304 /* MIG_BAD_ARGUMENTS */, &[]);
+                return 0;
+            }
             let flavor: i32 = arg(rq, 0);
+            if !matches!(kind, Kobj::kTask | Kobj::kTaskName)
+                || rq.kobj_data >= ipc::kMaxTasks as u64
+                || (kind == Kobj::kTaskName && flavor == 17)
+            {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
             let mut cnt: u32 = arg(rq, 4);
             if cnt > 128 {
                 cnt = 128;
@@ -1958,6 +1974,33 @@ mod tests {
 
     fn wire_reply(id: u32, kind: Kobj, kobj_data: u64, inputs: &[u32]) -> Vec<u32> {
         wire_reply_bits(id, kind, kobj_data, inputs, 0)
+    }
+
+    #[test]
+    fn task_names_only_answer_well_formed_basic_task_info() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(42);
+        proc::init_first(42);
+        let basic = [15, 8];
+        let reply = wire_reply(MIG_task_info_from_user, Kobj::kTaskName, 0, &basic);
+        assert_eq!((reply[8], reply[9], reply[15]), (0, 8, 42));
+        for (id, kind, args) in [
+            (MIG_task_get_special_port_from_user, Kobj::kTaskName, [1, 0]),
+            (MIG_task_info_from_user, Kobj::kTaskName, [17, 5]),
+            (MIG_task_info_from_user, Kobj::kHost, basic),
+            (MIG_task_create_identity_token, Kobj::kTaskName, [0, 0]),
+            (MIG_mach_vm_allocate, Kobj::kTaskName, [0, 0]),
+        ] {
+            assert_eq!(wire_reply(id, kind, 0, &args)[8] as i32, KERN_INVALID_ARGUMENT);
+        }
+        for args in [&[15][..], &[15, 8, 0]] {
+            assert_eq!(wire_reply(MIG_task_info_from_user, Kobj::kTaskName, 0, args)[8] as i32, -304);
+        }
+        assert_eq!(
+            wire_reply_bits(MIG_task_info_from_user, Kobj::kTask, 0, &basic, MACH_MSGH_BITS_COMPLEX)[8] as i32,
+            -304
+        );
     }
 
     fn wire_reply_bits(id: u32, kind: Kobj, kobj_data: u64, inputs: &[u32], bits: u32) -> Vec<u32> {

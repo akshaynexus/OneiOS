@@ -6859,6 +6859,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn task_for_pid_checks_guest_uid_and_task_name_cannot_control_the_target() {
+        use crate::gen::{M_pid_for_task, M_task_for_pid, M_task_name_for_pid};
+        use crate::mig::Kobj;
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init_first(1);
+        let child = ipc::task_create_for_spawn(42, 0);
+        assert!(child > 0);
+        // SAFETY: the test owns the two fresh process slots and the guest output page.
+        unsafe {
+            let p = addr_of_mut!((*table_ptr()).procs[1]);
+            (*p).used = true;
+            (*p).pid = 42;
+            (*p).task = child;
+            (*self_ptr()).cred.euid = 501;
+        }
+        let page = vm::test_guest_page();
+        let mut c = Ctx { uc: null_mut(), th: null_mut() };
+        let mut call = |trap, arg: u32| {
+            // SAFETY: this test holds the shared-memory lock and owns the guest page.
+            unsafe { (page as *mut u32).write(u32::MAX) };
+            let args =
+                if trap == M_pid_for_task { [arg as u64, page, 0] } else { [ipc::kTaskName as u64, arg as u64, page] };
+            let status = crate::mach::mach(&mut c, trap, &args);
+            // SAFETY: same private test page.
+            (status, unsafe { (page as *const u32).read() })
+        };
+        assert_eq!(call(M_task_for_pid, 1), (0, ipc::kTaskName));
+        assert_eq!(call(M_task_for_pid, 42), (5, 0));
+        let (rc, name) = call(M_task_name_for_pid, 42);
+        assert_eq!(rc, 0);
+        assert_eq!(ipc::kobject_of(name, None), Kobj::kTaskName);
+        assert_eq!(call(M_pid_for_task, name), (0, 42));
+        let mut special = 0;
+        assert_eq!(ipc::special_port_get(child, 3, &mut special), 0);
+        assert_eq!(special, name);
+        assert_eq!(ipc::port_deallocate(special), 0);
+        assert_eq!(ipc::port_deallocate(name), 0);
+        assert_eq!(ipc::kobject_of(name, None), Kobj::kNone);
+        // SAFETY: only this test accesses the guest credentials.
+        unsafe { (*self_ptr()).cred.euid = 0 };
+        let (rc, control) = call(M_task_for_pid, 42);
+        assert_eq!(rc, 0);
+        assert_eq!(ipc::kobject_of(control, None), Kobj::kTask);
+        assert_eq!(call(M_pid_for_task, control), (0, 42));
+        for pid in [-1, 43] {
+            assert_eq!(ipc::task_port_name(child, pid), 0);
+            assert_eq!(ipc::task_name_port_name(child, pid), 0);
+        }
+        let restricted = ipc::task_name_port_name(child, 42);
+        ipc::task_destroy(child, 42);
+        assert_eq!(ipc::task_create_for_spawn(43, 0), child);
+        assert_eq!(call(M_task_for_pid, 42), (5, 0));
+        assert_eq!(call(M_task_name_for_pid, 42), (5, 0));
+        assert_eq!(call(M_pid_for_task, restricted).0, 5);
+        assert_eq!(call(M_pid_for_task, control).0, 5);
+    }
+
+    #[test]
     fn executable_uuid_tracks_target_exec_and_reaped_slots() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();

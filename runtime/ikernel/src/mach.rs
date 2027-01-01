@@ -9,7 +9,6 @@ use core::ffi::c_int;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gen::*;
-use crate::mig::Kobj;
 use crate::trap::{mach_name, Ctx};
 use crate::{commpage, ipc, proc, vm};
 
@@ -368,18 +367,13 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
         }
         M_pid_for_task => {
             // (task, int* pid)
-            let mut t: u64 = 0;
             if a[0] as u32 == ipc::kTaskName {
                 put::<i32>(a[1], proc::self_pid());
                 return KERN_SUCCESS;
             }
-            if ipc::kobject_of(a[0] as u32, Some(&mut t)) != Kobj::kTask {
+            let Some(pid) = ipc::pid_for_task_port(a[0] as u32) else {
                 return KERN_FAILURE;
-            }
-            let pid = ipc::pid_of_task(t as c_int);
-            if pid < 0 {
-                return KERN_FAILURE;
-            }
+            };
             put::<i32>(a[1], pid);
             KERN_SUCCESS
         }
@@ -387,7 +381,15 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
             // (target_tport, pid, mach_port_name_t* t): launchd watches its jobs through these
             let pid = a[1] as i32;
             let t = proc::task_of_pid(pid);
-            let name = if t >= 0 { ipc::task_port_name(t, -1) } else { 0 };
+            // A task name lets launchd observe a job. Only the task itself or
+            // guest root may obtain a control right by looking up the pid.
+            let name = if n == M_task_name_for_pid {
+                ipc::task_name_port_name(t, pid)
+            } else if t >= 0 && (t == ipc::current_task() || proc::cred_copy().euid == 0) {
+                ipc::task_port_name(t, pid)
+            } else {
+                0
+            };
             put::<u32>(a[2], name);
             if name != 0 {
                 KERN_SUCCESS
@@ -501,6 +503,7 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mig::Kobj;
 
     #[test]
     fn persona_modification_retains_the_copied_bank_holder() {
