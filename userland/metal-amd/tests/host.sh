@@ -4,6 +4,11 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../build-test-candidate.sh"
 bash -n "$script"
+xclipse_patch="$here/../patches/mesa/0008-amdgpu-xclipse530-drm-342.patch"
+git apply --numstat "$xclipse_patch" >/dev/null
+grep -Fq 'device_info.family == FAMILY_XCLIPSE ? 42' "$xclipse_patch"
+grep -Fq 'info->is_virtio ? 49 : 54' "$xclipse_patch"
+grep -Fq 'AMDGPU_INFO_DEV_INFO' "$xclipse_patch"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"

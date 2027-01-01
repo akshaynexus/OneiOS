@@ -1,5 +1,5 @@
-OneiOS 0007: support the Galaxy A56's Samsung Xclipse 540 (Exynos 1580 s5e8855,
-RDNA3 / GFX11) over the amdgpu virtio native context.
+OneiOS 0007: support Samsung Exynos Xclipse GPUs (family 147, including the A55 530 / GFX10.3
+and A56 540 / GFX11) over the amdgpu virtio native context.
 
 Real SM-A566E hardware values from GitHub Issue #98 (`xnuhost.log`):
   amdgpu 3.49.0, device 0x73a0 rev 0x00 external_rev 0x00 family 147 (0x93),

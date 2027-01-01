@@ -72,6 +72,7 @@ pub struct State {
 
 pub struct Stand {
     pub driver: &'static str,
+    pub drm_version: (i32, i32, i32),
     pub chunks: Chunks,
     pub dev_info: InfoDevice,
     pub gb_addr_config: u32,
@@ -141,6 +142,18 @@ pub fn a56_device() -> InfoDevice {
     }
 }
 
+/// The A55 fixture uses captured identity/shape values; ring masks and VA details remain stand-in values.
+pub fn a55_device() -> InfoDevice {
+    let mut d = device();
+    d.device_id = 0x73a0;
+    d.external_rev = 0;
+    d.family = AMDGPU_FAMILY_XCLIPSE;
+    d.num_shader_engines = 1;
+    d.num_shader_arrays_per_engine = 1;
+    d.cu_active_number = 2;
+    d
+}
+
 pub const GB_ADDR_CONFIG: u32 = 0x0000_0544;
 pub const A56_GB_ADDR_CONFIG: u32 = 0x0000_0142;
 /// GFX 1 ring, COMPUTE 4, DMA 2 (an RDNA3's shape): virtio rings 1, 2-5, 6-7
@@ -152,6 +165,7 @@ impl Stand {
     pub fn new(driver: &'static str, chunks: Chunks) -> Arc<Stand> {
         Arc::new(Stand {
             driver,
+            drm_version: (3, 49, 0),
             chunks,
             dev_info: device(),
             gb_addr_config: GB_ADDR_CONFIG,
@@ -165,11 +179,28 @@ impl Stand {
     pub fn new_a56(chunks: Chunks) -> Arc<Stand> {
         Arc::new(Stand {
             driver: "amdgpu",
+            drm_version: (3, 49, 0),
             chunks,
             dev_info: a56_device(),
             gb_addr_config: A56_GB_ADDR_CONFIG,
             gfx_ver: (11, 0),
             rings: A56_RINGS.to_vec(),
+            st: Mutex::new(State::default()),
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A55 host facts: sgpu 3.42.0, Xclipse family 147 / device 0x73a0, GFX 10.3, 2 CUs and 1 shader engine.
+    /// The single GFX ring is a stand-in capability for test execution, not a measured A55 ring count.
+    pub fn new_a55(chunks: Chunks) -> Arc<Stand> {
+        Arc::new(Stand {
+            driver: "sgpu",
+            drm_version: (3, 42, 0),
+            chunks,
+            dev_info: a55_device(),
+            gb_addr_config: 0,
+            gfx_ver: (10, 3),
+            rings: vec![(0, 1)],
             st: Mutex::new(State::default()),
             held: Mutex::new(HashMap::new()),
         })
@@ -297,7 +328,7 @@ impl Dev for Stand {
             match request {
                 DRM_IOCTL_VERSION => {
                     let v = at::<DrmVersion>(arg);
-                    (v.version_major, v.version_minor, v.version_patchlevel) = (3, 49, 0);
+                    (v.version_major, v.version_minor, v.version_patchlevel) = self.drm_version;
                     let n = self.driver.len().min(v.name_len);
                     if !v.name.is_null() {
                         std::ptr::copy_nonoverlapping(self.driver.as_ptr(), v.name, n);

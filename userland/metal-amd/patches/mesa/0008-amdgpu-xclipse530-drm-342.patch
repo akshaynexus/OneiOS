@@ -1,0 +1,49 @@
+OneiOS 0008: admit the Galaxy A55's measured sgpu DRM 3.42.0 only for
+Samsung Xclipse family 147 on the virtio AMDGPU path.
+
+The SM-A556E reports DRM 3.42.0, device 0x73a0, family 147
+(AMDGPU_FAMILY_XCLIPSE), with Xclipse 530 / GFX 10.3. The Xclipse 540
+(A56) uses the same family/device ID but its captured host reports 3.49.0.
+The preceding 0007 patch lowered the virtio gate to 3.49, so the A55
+was rejected before Mesa queried its device family.
+
+Query DEV_INFO before applying the version gate, then allow 3.42 only
+when the device is a virtio Xclipse. Keep 3.49 for other virtio AMDGPU
+devices and 3.54 for non-virtio AMDGPU. Move the existing DEV_INFO query
+rather than issuing an extra ioctl.
+
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 9f756a8..d9d3e61 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -1471,7 +1471,15 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
+    assert(info->drm_major == 3);
+    info->is_amdgpu = true;
+
+-   const uint32_t min_drm_minor = info->is_virtio ? 49 : 54;
++   /* Samsung's Exynos 1480 Xclipse 530 ships an sgpu DRM 3.42 host.
++    * Do not weaken the version floor for other virtual or native AMDGPU devices. */
++   r = ac_drm_query_info(dev, AMDGPU_INFO_DEV_INFO, sizeof(device_info), &device_info);
++   if (r) {
++      fprintf(stderr, "amdgpu: ac_drm_query_info(dev_info) failed.\n");
++      return AC_QUERY_GPU_INFO_FAIL;
++   }
++   const uint32_t min_drm_minor = info->is_virtio && device_info.family == FAMILY_XCLIPSE ? 42 :
++                                  info->is_virtio ? 49 : 54;
+    if (info->drm_minor < min_drm_minor) {
+       fprintf(stderr, "amdgpu: DRM version is %u.%u.%u, but this driver is "
+                       "only compatible with 3.%u.0 or later.\n",
+@@ -1486,13 +1494,7 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
+    r = ac_drm_query_gpu_info(dev, &amdinfo);
+    if (r) {
+       fprintf(stderr, "amdgpu: ac_drm_query_gpu_info failed.\n");
+       return AC_QUERY_GPU_INFO_FAIL;
+    }
+
+-   r = ac_drm_query_info(dev, AMDGPU_INFO_DEV_INFO, sizeof(device_info), &device_info);
+-   if (r) {
+-      fprintf(stderr, "amdgpu: ac_drm_query_info(dev_info) failed.\n");
+-      return AC_QUERY_GPU_INFO_FAIL;
+-   }
+
+    info->userq_ip_mask = debug_get_bool_option("AMD_USERQ", false) ? device_info.userq_ip_mask : 0;

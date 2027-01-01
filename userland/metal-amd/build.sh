@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build Mesa's radeonsi for the Galaxy A56's iOS 16.5 (20F66, iPhone X: arm64-apple-ios16.5), over the amdgpu virtio
-# native context and the Darwin vdrm backend (docs/a56-gpu.md section 3), and the guest tool oneios-amdgpu-probe.
+# Build Mesa's radeonsi Metal plug-in for the Galaxy A55 (Xclipse 530) and A56 (Xclipse 540), targeting the shared
+# iOS 16.5 (20F66, iPhone X: arm64-apple-ios16.5) guest over the amdgpu virtio native context and Darwin vdrm backend
+# (docs/a55.md and docs/a56-gpu.md section 3), plus the guest tool oneios-amdgpu-probe.
 #
 #   userland/metal-amd/build.sh            mesa, then probe (about 10 minutes the first time on the build laptop)
 #   userland/metal-amd/build.sh mesa       Mesa set up and liboneios_radeonsi.dylib built (and the Metal layer's hook)
