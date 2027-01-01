@@ -54,7 +54,6 @@ for older kernels). An existing word takes precedence over an addition.
   [original switch-by-switch measurements and provenance](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/switches.md#L27-L140)
   for the tested builds. They predate some profile changes.
 
-
 ## Configuration keys
 
 ### Android takeover
@@ -262,7 +261,7 @@ output (YumikoHayamato/OneiOS `5da0d970`, `64cf85c3`, `d80d0198`).
 | `oneios-idle-spares` | 0, 1 | `1` | Legacy checks parked images and buffers every 2 s (1 s age, 10 s for spare dedicated image blocks). Zero ages them only on cache activity. |
 | `oneios-bo-cache-idle` | 0, 1 | `1` | When supported, return idle Turnip BOs after 30 s, or 10 s when the process name contains `Poster`. Check at that interval. CP and GM reports stay at 60 s. |
 | `oneios-keep-room` | 0–1024 | `8` | Legacy caps contiguous reserve per pool in MiB. Zero restores the half-block policy (440 MiB pooled for 264 MiB placed). `/private/var/ngpu/debug/keep-room-mib` wins. |
-| `oneios-compile-s` | 0, 1–600 | `120` | Unset gives backboardd 20 s and other clients 120 s. Explicit seconds apply to every client. Zero gives all 20 s. S22+ sets 120 ([#485](https://github.com/akshaynexus/OneiOS/issues/485), [#551](https://github.com/akshaynexus/OneiOS/pull/551)). |
+| `oneios-compile-s` | 0, 1–600 | `120` | Unset gives backboardd 20 s and other clients 120 s. Explicit seconds apply to every client. Zero gives all 20 s. S22+ sets 120 ([#485](https://github.com/akshaynexus/OneiOS/issues/485), [#551](https://github.com/akshaynexus/OneiOS/issues/551)). |
 | `oneios-m2v-shader-fix` | 0, 1 | `1` | Share dynamically indexed constant tables over 4 KiB instead of allocating per fiber. Lower blob pointer casts and constant GEPs. The translator fingerprints this per-process choice. |
 | `oneios-dont-care` | 0, 1 | `0` | RT preserves attachments across interrupted render passes. Enabling DONT_CARE can make a later LOAD see discarded contents. Check both correctness and cost (Droid-VM 0021 measured 37 vs 9 ms for 64 blended 4× draws). |
 | `oneios-queue-priority` | 0, 1 | `1` | RT requests high global priority for render-server queues. Zero uses the driver default. |

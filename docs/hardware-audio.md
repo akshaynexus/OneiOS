@@ -114,8 +114,11 @@ microphone reader.
 
 ### When AAudio stalls
 
-[Reports #517, #486, #503 and #524](https://github.com/akshaynexus/OneiOS/issues/551)
-include 30 s to multi-minute opens on Android 13–17. Nubia report 91 saw
+The [log audit](https://github.com/akshaynexus/OneiOS/issues/551) found speaker opens taking
+30 s to several minutes on Android 13–17. See the device reports for
+[Nubia](https://github.com/akshaynexus/OneiOS/issues/517), [POCO X6 Pro](https://github.com/akshaynexus/OneiOS/issues/486),
+[S24 Ultra](https://github.com/akshaynexus/OneiOS/issues/503) and [POCO F7](https://github.com/akshaynexus/OneiOS/issues/524).
+Nubia report 91 saw
 110,528 queued and 1,258,816 rejected frames in 134 s. The old synchronous
 open blocked the receive loop and filled the socket (`EAGAIN`). Service
 registration timing remains a hypothesis. [Report details](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/hardware-audio-capture.md#L639-L687).

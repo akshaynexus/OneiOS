@@ -129,8 +129,8 @@ Startup lists skipped candidates, axes and protocol. Without
   1080 × 2340 at 120 Hz) predates this selection. Automatic discovery
   does not establish A-series iKernel support.
 
-These routes have host regressions. [Reports 80, 87 and 92](https://github.com/akshaynexus/OneiOS/issues/551)
-used runtime 0.1.114. [Original logs and test names](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/hardware-input.md#L223-L272).
+Host regression tests cover these paths. Reports 80, 87 and 92 in the
+[log audit](https://github.com/akshaynexus/OneiOS/issues/551) used runtime 0.1.114. [Original logs and test names](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/hardware-input.md#L223-L272).
 
 ## 7f. S Pen
 
