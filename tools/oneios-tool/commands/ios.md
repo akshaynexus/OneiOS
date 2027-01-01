@@ -1,133 +1,234 @@
 # Guest toolchain and test helpers
 
-[CLI reference](../README.md)
+[CLI reference](../README.md) · [Build guest code](../../../docs/build/guest.md) · [Guest components](components.md)
 
-Use `ios` for guest artifacts and `debug` for test fixtures and comparisons.
+Use `oneios-tool ios` for local sign, link and packaging checks. These checks
+cannot confirm that a plug-in loads on a device. Keep Apple caches, libraries
+and assets out of Git and public packages.
 
-- [ios: the iOS user-space toolchain's steps (2026-11-21)](#ios-the-ios-user-space-toolchains-steps-2026-11-21)
-- [debug: the tests' helpers](#debug-the-tests-helpers)
+<a id="ios-the-ios-user-space-toolchains-steps-2026-11-21"></a>
 
-## ios: the iOS user-space toolchain's steps (2026-11-21)
+## iOS toolchain
 
-`oneios-tool ios` (crate `crates/oneios-ios`) is what `scripts/ios/{ios-sign,macho-check,make-tbds}.py`,
-`userland/metal/shim/codesign` and the three inline Python blocks of `userland/metal/build.sh` did, until 2026-11-21
-(the owner retired Python from the repository). The toolchain itself (clang, ld64, the SDK) is docs/building.md
-section 9. `ios tbds` defaults to `out/image/24B156/systemos.img` when it must extract a cache;
-it reuses `out/ios27-cache` if present and keeps existing stubs in `out/ios27-tbd`. For another guest
-build, supply its own `--cache` and a separate `--out` directory, then select it with `IOS_TBD`.
-Changing `--image` alone does not replace an existing cache or stub tree.
+1. Match the SDK, cache and architecture to the target. For a separate guest
+   build use its own existing cache and a fresh stub directory.
+
+   ```sh
+   oneios-tool ios tbds --cache out/ios16-cache --out out/ios16-tbd
+   IOS_TBD=out/ios16-tbd oneios-tool ios macho-check --arch arm64 "$FILE"
+   ```
+
+2. Use `ios sign` only on outputs you intend to change. Check every binary
+   against the selected stubs, including companion dylibs via `--local`.
+3. Package the verified components into a **new** output pair, then review
+   [hosted backup and staging](phone.md) separately.
+
+| After `oneios-tool ios` | Behavior |
+| --- | --- |
+| `tbds [NAME...] [--cache DIR] [--image IMG] [--out DIR]` | All images or matching install names/basenames. A cache directory or main file determines `arm64e-ios` or `arm64-ios`. Reuses `out/ios27-cache` and **keeps existing stubs** under `out/ios27-tbd`. Only without the default cache or explicit `--cache` does it copy ~7 GB from SystemOS (default `out/image/24B156/systemos.img`), clearing `out/ios27-cache.part` first. Changing `--image` alone cannot refresh either tree. |
+| `tbd-diff A B [--a-listed] [--show N]` | Compare install names, re-exports and linker-visible exports. `--a-listed` limits A to listed symbols without expanding Objective-C lists. Show up to 20 differences by default. |
+| `sign FILE... [--identifier ID] [--entitlements PLIST] [--json]` | Ad hoc sign **in place** using cctools `codesign_allocate` (`IOS_CODESIGN_ALLOCATE`, `IOS_CCTOOLS` or `out/ios-toolchain/cctools/bin`). ID defaults to filename. Sign XML/binary entitlements as supplied and DER. Prints `CDHASH ARCH pages=4096 IDENTIFIER FILE` or JSON. |
+| `macho-check FILE...` | Check iOS platform, architecture (default arm64e), 4 KiB signature pages, libraries and imported symbols. `--tbd DIR` overrides `IOS_TBD` and default stubs. `--sdk` selects `IOS_SDK`. Repeat `--local FILE` for shipped libraries. Exit 1 for a failed check. |
+| `codesign ARGS...` | Metal compatibility shim for `--force --sign - --pagesize 4096`, `--verify --strict`, `--display --verbose=4` (stderr) and `-d --entitlements :-` (stdout). Operates on `CFBundleExecutable` without creating a bundle seal. |
+
+The reader accepts TBD v4 YAML, rejects v5 JSON and reads dyld export tries
+directly. The writer uses `LC_ID_DYLIB` versions (e.g. CoreFoundation
+5027.0.69), separate weak and thread-local lists and `objc-classes` only
+when both class and metaclass export. It writes `tbd.json` and versionless
+library links.
+
+### Metal build records
+
+- `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]` edits the staged copy.
+  Set `KNOWS` to 1 for compilers supporting `-Wunused-but-set-global`.
+  A mismatched hooks revision can fail after staging begins. `--rt` links
+  the prepared `metal2vulkan-rt` bridge. [The ordered edits](../crates/oneios-ios/src/metal.rs)
+  include spare pools, idle memory, shader fixes 90101/90102 and switch
+  90110 (`oneios-m2v-shader-fix=0` rolls back), compile deadline, Turnip
+  idle BO cache and split submits, camera reflection lifetime (NativeMetal
+  `3c46b5e`), command pool and GPU memory reporting.
+- `ios metal-record ROOT BUNDLE RECORD HOOKS TARGET` writes
+  `NativeAdrenoMetal.build.json` with the iOS toolchain environment.
+  `ios bundle-record ROOT BUNDLE RECORD TARGET [NAME[=COMMIT]...]`
+  records CDHashes and pins for A56 Metal/GL. Quote targets such as
+  `"iPhone10,3 20F66"`. A bare source name uses `external/NAME`'s HEAD.
+
+## Boot add-ons
+
+`oneios-tool ios gpuaddon BUNDLE OUTPUT [--gl GLBUNDLE]` writes just the
+GPU archive. `oneios-tool ios addon OUTPUT` composes components and writes
+`OUTPUT.cdhashes` (`CDHASH NAME` per signed slice). The two files use
+**separate** atomic renames. Verify both after any interruption.
+
+| Input to `ios addon` | Archive contents |
+| --- | --- |
+| `--metal BUNDLE` | `addons/NativeAdrenoMetal.bundle` and publish marker (hosted 0031). A folder named `OneiOSRadeonMetal.bundle` keeps that name and marker. |
+| `--gl OneiOSRadeonGL.bundle` | A56 OpenGL ES beside Metal, without marker. A GL bundle cannot substitute for Metal. GL alone does not satisfy the input requirement. |
+| `--camera DIR` | `camera/MediaCapture/H9ISP.mediacapture` (0090). Accepts the file itself. |
+| `--compat DIR` | Six signed files under `addons/`, mode 0755. Missing or unsigned members fail. |
+| `--service-tree DIR` | Validated `DIR/oneios` services for hosted 0121. Symlinks are refused. |
+| `--merge EXISTING` | Read and validate an existing archive first. Duplicate paths fail unless `--replace` is present. |
+
+`oneios-tool build guest compat [--out DIR]` builds and checks **four**
+`liboneios-{appleid,activation,location,fairplay}.dylib` files (default
+`out/compat`, signer fallback `ldid -S`). `ios addon --compat` also requires
+`oneios-anisetted` and `oneios-fairplayd` in that directory. A default
+`build guest all` assembles all six. Check the selected output before reuse.
+
+For a camera-only rebuild, set `BASE` to a saved complete sidecar, `CAMERA`
+to the rebuilt plug-in and `NEW` to a separate output path.
 
 ```sh
-oneios-tool ios sign [--identifier ID] [--entitlements PLIST] [--json] FILE...   # ad hoc, in place; CDHASH ARCH pages=4096 ID FILE
-oneios-tool ios macho-check [--tbd DIR | --sdk] [--local DYLIB]... [--arch A] FILE...  # will it load in the guest? exit 1 if not
-oneios-tool ios tbds [--cache DIR] [--image systemos.img] [--out DIR] [NAME...]   # the guest's .tbd stubs (out/ios27-tbd; an arm64 cache, iOS 16.5's, gives arm64-ios stubs)
-oneios-tool ios tbd-diff [--a-listed] [--show N] A B                            # two stub trees, by what the linker reads
-oneios-tool ios codesign ARGS...                         # `codesign` for the Metal build's scripts (shim/codesign runs it)
-oneios-tool ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]   # userland/metal/build.sh stage: the staged copy's changes (since 2026-11-23 also: m2v-spare-command-pools.patch and m2v-idle-memory.patch in the bridge's list; since 2026-11-25 the shader fixes 90101, 90102 and their switch 90110 after them, on unless oneios-m2v-shader-fix=0 (since 2026-11-25), then m2v-compile-deadline.patch; turnip-idle-bo-cache.patch and turnip-submit-split.patch in the Mesa list; the camera edits of the frontend (since 2026-11-25 also NativeMetal 3c46b5e: the rebuilt compute function kept until the reflection is read); the command pool and GPU memory rows' calls in the plug-in; with --rt, METAL_RUNTIME=rt: the plug-in script links userland/metal/rt's bridge and does not build the old one)
-oneios-tool ios metal-record ROOT BUNDLE RECORD HOOKS TARGET   # build.sh finish: NativeAdrenoMetal.build.json
-oneios-tool ios bundle-record ROOT BUNDLE RECORD TARGET [NAME[=COMMIT]...]   # package.sh 3c: an A56 bundle's build record (CDHashes, pins)
-oneios-tool image a56-gpu-place --stage STAGE --out DIR   # the app at Update the kernel: an iOS 16.5 set's kernel.kc.gpuaddon, owner-trust.json, manifest.json
-oneios-tool image patches [--stage DIR]   # the app's status screen: whether the FairPlay / Apple ID / SAPD pieces are
-                                            #  applied to the staged set (default stage /data/local/tmp/oneios): one
-                                            #  `@@PATCH <id> <applied|missing|unknown> <detail>` line per item (kernel,
-                                            #  kernel-fairplay, kernel-service-addon, kernel-sapd-inject,
-                                            #  kernel-appleid-compat, addon, shim-appleid, shim-activation, shim-location,
-                                            #  shim-fairplay, sapd-service, sapd-mescal, sapd-assets, corefp-kit, conf,
-                                            #  boot), then `@@PATCHES done: N items, A applied, M missing, U unknown`;
-                                            #  `@@PATCHES error: WHY` (exit 1) for an unreadable stage, exit 3 for a wrong
-                                            #  command line. Reads only: the kernel image in 1 MiB chunks, the add-on in
-                                            #  play (image/kernel.kc.gpuaddon, else the runtime's), the set's manifest and
-                                            #  owner trust, the three config files xnuhost reads (image/xnuhost.conf,
-                                            #  image/overlay/userland/xnuhost.conf, config/xnuhost.conf, in that order;
-                                            #  the `conf` item names the file a kill-switch came from) and the newest
-                                            #  session log. The same row also flags sheng-gpu-addon=0 and an image
-                                            #  sidecar or overlay prepared with --disable-sapd.
-oneios-tool image addon-merge --stage STAGE --out DIR [--replace]   # the app, on the phone: the staged runtime's boot add-on
-                                            #  (runtime/kernel/<build>/gpuaddon, else runtime/kernel/gpuaddon) reaches an
-                                            #  image set that already has its own kernel.kc.gpuaddon: every member the
-                                            #  sidecar lacks is added, a member both hold differently is refused by name
-                                            #  (--replace takes the runtime's newer members instead: a runtime update's
-                                            #  plug-ins win over the sidecar's stale ones);
-                                            #  DIR/kernel.kc.gpuaddon, DIR/owner-trust.json, DIR/manifest.json, then
-                                            #  `@@ADDON placed: kernel.kc.gpuaddon SHA BYTES; owner-trust.json SHA;
-                                            #  manifest.json SHA`; `@@ADDON none: WHY` (exit 0, DIR empty);
-                                            #  `@@ADDON error: WHY` (exit 1); usage exit 3
-oneios-tool image sapd-place --stage STAGE --out DIR --kit KITDIR
-                                            #  the app, on the phone: the SAPD service add-on from an out/sapd-shaped
-                                            #  KITDIR (sapd-ios, the four Apple asset files, the six dylibs, the signed
-                                            #  arm64e oneios-init), built by oneios-sapd's own verification and add-on
-                                            #  builder, with addons/libhakios-store.dylib added to its addons/. A set
-                                            #  with its own kernel.kc.gpuaddon keeps it as the base; a set without one
-                                            #  starts from the staged runtime's add-on (runtime/kernel/<build>/gpuaddon,
-                                            #  else runtime/kernel/gpuaddon, xnuhost's oneios-target rule), so the
-                                            #  runtime's plug-ins keep reaching the guest; the same
-                                            #  three files in DIR and `@@SAPD placed: ...` / `@@SAPD none: WHY` (exit 0) /
-                                            #  `@@SAPD error: WHY` (exit 1, also for a staged runtime add-on that cannot
-                                            #  be read); usage exit 3
-oneios-tool ios gpuaddon BUNDLE OUTPUT [--gl GLBUNDLE]   # build.sh addon: the kernel.kc.gpuaddon sidecar (NGPUADD2); addons/NativeAdrenoMetal.bundle, or addons/OneiOSRadeonMetal.bundle for a folder of that name (the A56, userland/metal-amd); --gl: the A56's OneiOSRadeonGL.bundle beside it (userland/metal-amd/gl)
-oneios-tool ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--gl GLBUNDLE] [--compat DIR]   # the boot addon with the Metal and/or the capture plug-in, the A56's OpenGL ES, and/or the signed compatibility companions (`build guest compat`), plus OUTPUT.cdhashes (hosted 0031, 0090)
-oneios-tool ios addon OUTPUT --merge STAGED.gpuaddon --camera DIR --replace   # rebuild one component of a staged addon: the files given replace the same paths (--camera: all of camera/), the rest (Metal, compat shims, sapd, inject dylibs, services) is kept; without --replace a duplicate path is refused (2026-12-06)
-# Local SAPD preflight rejects incomplete kits; public release validation does not install SAPD.
-oneios-tool ios check-release-addons STAGE --source REPO  # read-only archive, CDHash and kernel provenance verification
-oneios-tool build guest compat [--out DIR]   # compile and sign the four in-tree compatibility companions (Apple ID, activation, location, and the FairPlay fallback) into DIR (default: `out/compat`) with `ios sign` (fallback `ldid -S`) and verify each arm64e Mach-O + CDHash
+oneios-tool ios addon "$NEW" --merge "$BASE" --camera "$CAMERA" --replace
 ```
 
-| Command | Was | Needs | Compared with the script (Linux PC, 2026-11-21) |
-|---|---|---|---|
-| `sign` | `scripts/ios/ios-sign.py` | cctools' `codesign_allocate` (as before: it makes the room) | 96 of 96 byte for byte: 24 made-up files (an executable, a dylib, a bundle, a 300 KB file; three identifier lengths; with and without entitlements), each signed and signed again, their `--json` records and lines; `userland/helpers/build.sh`'s five helpers byte for byte |
-| `macho-check` | `scripts/ios/macho-check.py` | nothing (the script ran `llvm-nm`, `llvm-objdump` and needed PyYAML) | 11 of 11 reports line for line (with `--local`, `--sdk`, an unsigned file, a missing stub, the Metal bundle's two binaries); the one changed text: an unsigned file's hint names `oneios-tool ios sign`. 0.3 s for all 11 |
-| `tbds` | `scripts/ios/make-tbds.py` over `ipsw dyld tbd` | nothing: the cache with oneios-sym's reader, each image's export trie read here, the cache's folder copied out of `systemos.img` with the APFS reader of `image apfs-copy` when `out/ios27-cache` is missing | 24A446 (4696 images): 4723 stubs in 4.5 s (about 6 minutes before). `tbd-diff --a-listed out/ios27-tbd NEW`: every exported name of every file the same; 4705 files equal in full, 18 differ only in that the documents of re-exported libraries copied into a file now list their own re-exported libraries (as those libraries' own stubs do). Without `--a-listed`: `ipsw` also listed 1,338,142 Objective-C classes and ivars that the images do not export (from their metadata; nothing can bind to them). Versions are `LC_ID_DYLIB`'s (CoreFoundation 5027.0.69; `ipsw` wrote 5027). `hello` and a bundle linked against each set bind the same symbols to the same libraries; `macho-check` gives the same 11 reports with either set |
-| `codesign` | `userland/metal/shim/codesign` (Python) | `sign` | the four forms the base's scripts use; `--display` reads what `image tweaks cdhash` reads (the shim read it with roottweak's `macho.py`) |
-| `metal-stage-edit` | build.sh `stage`'s inline Python | nothing | on copies of the pinned Droid-VM-UniXNU and NativeMetal trees, with and without the clang-23 warning: the same staged tree (`diff -r`) and the same lines; a hooks file of another revision is refused with the same message |
-| `metal-record` | build.sh `finish`'s inline Python | scripts/ios/env.sh's variables | the same record and lines on the bundle in `out/userland`, but for its `check` text (`ios macho-check`) |
-| `gpuaddon` | build.sh `addon`'s inline Python | nothing | the same sidecar byte for byte (12,286,344 bytes, 5 files: flate2's zlib-rs writes zlib's level 9 stream). Since 2026-11-24 a bundle folder named `OneiOSRadeonMetal.bundle` (the Galaxy A56's plug-in, `userland/metal-amd`) keeps its name: `addons/OneiOSRadeonMetal.bundle/...` and `addons/OneiOSRadeonMetal.publish`; any other folder is `NativeAdrenoMetal` as before (unit test `the_a56_bundle_keeps_its_name_in_the_sidecar`). Since 2026-11-25 `--gl OneiOSRadeonGL.bundle` (also `ios addon --gl`) adds the A56's OpenGL ES after it: `addons/OneiOSRadeonGL.bundle/...`, no marker; a GL bundle given as the Metal one, or another folder as `--gl`, is refused (unit test `the_a56_gl_bundle_goes_beside_the_metal_plugin`) |
-| `addon` | nothing (new, 2026-11-23) | `image tweaks cdhash`'s Mach-O reader (oneios-tweaks) | new: its Metal part is `gpuaddon`'s byte for byte (unit test); the capture plug-in goes to `camera/MediaCapture/H9ISP.mediacapture`, which hosted 0090 mounts; `--compat DIR` (since 2026-12-07) packs the required three signed compatibility companions and the FairPlay fallback when available from `build guest compat` (`addons/liboneios-{appleid,activation,location}.dylib`, mode `0755`, each verified signed via `oneios-tweaks::macho::describe`, refusing missing or unsigned files); `OUTPUT.cdhashes` has one `CDHASH NAME` line for each Mach-O file in it, for `phone addon` and release `kernel/gpuaddon.cdhashes`. `userland/camera/build.sh` makes `H9ISP.gpuaddon` with it |
+`--replace` requires `--merge`. It drops matching paths, every old member
+of each replaced `addons/NAME.bundle/` and **all of `camera/`** when given
+`--camera`. Other components survive. Review the printed omissions.
+[Phone staging](phone.md) then replaces a **whole sidecar**.
+`phone refresh-addons` is a separate combined runtime and SAPD update.
 
-`tbds` writes TBD v4 as the 24A446 stubs were laid out (one item per line); weak definitions and thread-local
-variables in their own lists (the `ipsw` stubs had them in `symbols`), an Objective-C class in `objc-classes` when
-both its class and metaclass are exported. `macho-check` reads TBD v4 with its own reader of the YAML part TBD uses
-(`tbd.rs`: the 705 stubs of the iPhoneOS 26.5 SDK and every stub `tbds` writes); a TBD v5 (JSON) is refused.
-Tests: 13 unit tests (DER integers and lengths as Python wrote them, the entitlements' DER, the TBD reader on an
-SDK-shaped file, the writer's layout, the export trie, the links, versions, the Metal address replacement, a sidecar
-read back) and 3 integration tests: `tests/synthetic.rs` (the signature of a made-up executable, without and with
-entitlements, is the SHA-256 and CDHash `ios-sign.py`'s `signature()` gave for the same file; `macho-check` against
-stubs written by the writer: bound, weak, local, flat, unexported and unstubbed symbols) and `tests/tbds.rs` (a
-made-up split cache: the whole file of an image that re-exports another, the link, the record, an existing stub
-kept, a name that is not there). Not run on a Mac (the Python ran there on 2026-11-12: docs/building.md section 9).
+### NGPUADD2 format
 
-## debug: the tests' helpers
+[The codec](../crates/oneios-ios/src/addon.rs) accepts 1–4,096 unique files
+and a total of 64 MiB at most. The 24-byte little-endian header holds the
+eight-byte magic, u32 count, reserved u32 zero and u64 total size. Each
+entry has u32 name length including NUL, u32 mode, u64 raw and compressed
+lengths, then NUL-terminated name and level-9 zlib data padded separately to
+eight bytes. Lengths must fit signed 32-bit file limits. Names use 2–159 bytes
+before NUL and exclude absolute paths, `..` and embedded NUL. Modes stay
+within 0777. Reject truncation, extra data and incomplete stream consumption.
 
-`oneios-tool debug NAME` (crate `crates/oneios-testkit`): what the comparison scripts under `tests/` need beside
-the tool itself. Five of them were Python scripts beside their tests until 2026-11-13 (CLAUDE.md: no new Python);
-each module has the script's name and description, takes what it took and prints what it printed.
+Files land under `/private/var/ngpu`. The `oneios/` namespace overlays
+`/private/var/oneios`. `services.d/NAME.conf` is nonempty 0644,
+`enabled/NAME` empty 0644, `sapd/` payloads 0644 or 0755. Names use ASCII
+alphanumerics, hyphens, underscores and periods without a leading dot.
+Service names are under 48 bytes. Only nonempty signed arm64e `bin/oneios-init`
+and `bin/oneios-oslog` are accepted under `bin/`, mode 0755.
 
-| Command | Was | Used by | The same as the script |
-|---|---|---|---|
-| `debug kcmap members\|forward\|own ...` | `tests/ksym/kcmap.py` | `ksym-make-log`, `ksym-compare` (the test's own reader of a collection, apart from the tool's) | stdout and status of the three subcommands on the `pc` and `pc2` pairs, and of a wrong command line: 7 of 7 |
-| `debug ksym-make-log KC KERNEL [--expect FILE]` | `tests/ksym/make-log.py` | `tests/ksym/compare.sh` | the log and the expect list, byte for byte, on both pairs: 4 of 4 |
-| `debug ksym-compare --tool ... --kc ... --kernel ... --log ... --ref ... --index ...` | `tests/ksym/compare.py` | `tests/ksym/compare.sh` | `compare.sh` on the `pc` pair before and after: the same output line for line (the scratch folder's name and the times aside), 57 `same` lines, 31,605 of 31,605 addresses twice, `PASS` |
-| `debug kernel-diff A.macho B.macho` | `tests/kernelgen/kernel-diff.py` | the check of two kernel builds ("kernel", below) | stdout and status on three pairs (two kernels of other sources, a kernel with itself, two sizes): 3 of 3 |
-| `debug mkstream KIND [MIB DATA]` | `tests/phone/mkstream.py` | `tests/phone/sparse-compare.sh` | the SHA-256 of every stream (`runs`, `tail`, `zero`, `empty`, `lastbyte`, `dense`, `phone 64 8`, `phone 300 40`, `phone 4096 280`) and the status of a wrong kind: 10 of 10; `sparse-compare.sh` before and after: 35 `ok` lines, the same output |
-| `debug stub-kc OUT GOOD BAD [NOTE]` | new | `tests/cycle/run.sh`, `tests/prelinkpy` | a made-up kernel collection for `prelink stubs-check` |
-| `debug mkapfs OUT.img NAME=FOLDER... [--stale-block0]` | `tests/ioslog/mkapfs.py` (2026-11-21) | `tests/ioslog/compare.sh`; the code, `tests/support/mkapfs.rs`, is included by the tests of `oneios-image` (`apfs_files`, `apfs_copy`, `apfs_checkpoints`) and `oneios-tool` (`ioslog_checkpoints`), which ran the script | the image byte for byte, the line and the status: 6 of 6 cases (one volume of 1,003 files, two links and a file in two extents; three volumes with an empty one and `--stale-block0` twice; an empty volume; a non-ASCII name refused, status 1); a wrong command line ends with status 1 and another usage text; apfs-fuse reads the Rust image as its folder (`diff -r`) |
-| `debug mkapk OUT.apk CERT.der [TEXT]` | `tests/app/mkapk.py` (2026-11-21) | `tests/app/run.sh` | 3 of 3 the same bytes but the 8 of the zip's DOS time stamp (the script wrote the time it ran, the command 1980-01-01, so two runs are the same) |
-| `debug ioslog-filters TOOL SOURCE REF.csv WORK` | `tests/ioslog/filters.py` (2026-11-21) | `tests/ioslog/compare.sh` step 8 | stdout and status on a made-up 400-row reference (quoted commas, a message over two lines, text outside ASCII, two boots) with a stand-in tool, twice (with and without a failing `--grep`): 14 of 14 lines and the status the same. Not run on Mandiant's archives (not on this box) |
-| `debug sym-make-log DSC_DIR OUT.log [--slide HEX] [--stacks N] [--seed N]`, `debug sym-cases WORK LOG...` | `tests/sym/make-log.py` and the address-set block of `tests/sym/compare-golden.sh` (2026-11-21) | `tests/sym/compare-golden.sh` | on the 24A446 cache: 4 of 4 logs the same after the version line (which names the command now), the same stdout and status, both errors status 1; the 12 set files the same; `compare-golden.sh` with them: **18 of 18** sets the same as the frozen golden (so the argument hashes, and the addresses drawn, are the script's) |
-| `debug mktar [--format pax\|gnu] OUT < SPEC` | new (2026-11-21): the tar `userland/tests/test_helpers.py`'s `seed()` wrote with Python's tarfile | `userland/tests/host.sh` (the oneios-seed cases) | 16 of 16 archives byte for byte with `seed()` (8 cases, pax and GNU: long names, modes, owners, xattrs, `..`, `/abs`, a file under a link, a hard link, a cut archive) |
-| `debug holes FILE [--map]` | new (2026-11-21): an inline block of `tests/phone/sparse-compare.sh` | `tests/phone/sparse-compare.sh` | the length, the blocks after an fsync, the SEEK_DATA/SEEK_HOLE regions; a unit test |
-| `debug fixture guest-bundle\|guest-dylib\|guest-execute\|apple-dylib OUT` | new (2026-11-24) | `runtime/package/test.sh` part 5; `signed_macho` in `crates/oneios-testkit/src/fixture.rs` is the fixture of `oneios-package`'s lib/guest/ tests | made-up signed arm64e Mach-Os for iOS 27 (ad hoc bundle, library, executable; one library not ad hoc and `com.apple.*`): what the runtime package takes under `lib/guest/` and what it refuses. `oneios-tweaks`' macho reader reads their CDHash back (the tests) |
+### Inspect or prepare a staged set
 
-The sample of `ksym-compare` and the streams of `mkstream` are the ones the Python helpers drew: `pyrandom.rs` is
-CPython's `random.Random` on the `rand_mt` crate's MT19937 (`random`, `getrandbits(32)`, `randrange`, `choice`,
-`choices`, `randbytes`; a unit test holds six values of CPython 3.14). The strings that named the scripts name the
-commands now (`3. ksym-make-log's list`, `kcmap with the segment's move`, the stand-in log's version line), so a
-stand-in log is not byte for byte the one `make-log.py` wrote; the 24 comparisons above were made before that change.
+`oneios-tool image patches [--stage DIR]` reads the local stage (default
+`/data/local/tmp/oneios`) without starting services or using the network.
+Exit 0 means a report, **even when rows are missing or unknown**. An unreadable
+stage returns 1, bad usage 3.
 
-No Python is left under `tests/` of the image, phone, app, cycle, ioslog, log and sym areas since 2026-11-21: the
-helpers above, `tests/phone/sparsewrite.py` (the frozen original of `phone sparse-write`; `sparse-compare.sh` now
-checks the copies against the stream itself and GNU `cp --sparse=always`'s copy, and reads the file system with
-`debug holes`), `tests/image/parity.py`, `tests/image/compare-python.sh`, `tests/imagepy/` and
-`tests/tweakspy/compare-python.sh` (the comparisons with the deleted Python tools; their results stay below) are
-gone, and the inline `python3` of `tests/phone/lib.sh`, `run.sh`, `tests/cycle/run.sh` and `tests/log/run.sh` is
-`oneios-tool json` and shell. `tests/compare-python.sh` is `tests/compare-all.sh` (its two Python parts, `parity`
-and `image`, are gone).
+```text
+@@PATCH <id> <applied|missing|unknown> <detail>
+@@PATCHES done: N items, A applied, M missing, U unknown
+@@PATCHES error: WHY
+```
+
+[The 16 rows](../crates/oneios-imagebuild/src/patches.rs) appear in this order.
+
+1. `kernel`, `kernel-fairplay`, `kernel-service-addon`, `kernel-sapd-inject`,
+   `kernel-appleid-compat` check file presence and boot-argument literals
+   in 1 MiB chunks.
+2. `addon`, `shim-appleid`, `shim-activation`, `shim-location`,
+   `shim-fairplay` inspect the selected archive and image owner trust.
+   `image/kernel.kc.gpuaddon` wins. Runtime fallback uses
+   `runtime/kernel/BUILD/gpuaddon` then `runtime/kernel/gpuaddon`,
+   requiring its hash list and matching `oneios-target`.
+3. `sapd-service`, `sapd-mescal`, `sapd-assets` and `corefp-kit` check
+   staged material. Native selection can include an enabled overlay or
+   `sapd-kit/` supplying missing daemons or NAC. Respect explicit disable.
+4. `conf` checks `image/xnuhost.conf`, `image/overlay/userland/xnuhost.conf`
+   and `config/xnuhost.conf` in order, later keys winning. It names disabling
+   switches including `sheng-gpu-addon=0` and detects a sidecar or overlay
+   prepared with `--disable-sapd`. `boot` checks the newest session log.
+   A detected marker cannot establish successful account or service use.
+
+These local `oneios-tool image` commands take `--stage STAGE --out DIR`.
+They **prepare files only**. The app separately applies the result.
+Use an empty directory (it can be absent except for A56). A placed result
+contains `kernel.kc.gpuaddon`, merged `owner-trust.json` and `manifest.json`
+with updated trust size and hash. The sidecar itself stays outside the manifest.
+
+| Command | Selection and failure behavior | Prefix |
+| --- | --- | --- |
+| `addon-merge [--replace]` | Copy the runtime archive if the set lacks one. Otherwise add missing members, accepting overlaps only for identical bytes and mode. `--replace` favors runtime contents, including whole bundles and camera when present. Wrong target fails. | `@@ADDON` |
+| `sapd-place --kit KITDIR` | Use the image sidecar, else matching runtime add-on, else SAPD alone. Wrong-target runtime plug-ins are omitted. An unreadable, invalid or oversized base fails. Replace SAPD entries and `addons/libhakios-store.dylib` while preserving unrelated members. | `@@SAPD` |
+| `a56-gpu-place` | Use `runtime.json` `metal_a56` bundles only on the matching hosted iOS 16.5 set (`iPhone10,3 20F66`). No matching target or bundles yields `none`. This says nothing about A-series iKernel support. | `@@A56GPU` |
+
+The last line uses the command prefix then `placed: kernel.kc.gpuaddon SHA BYTES; owner-trust.json SHA; manifest.json SHA`,
+`none: WHY` (both exit 0, no output for `none`) or `error: WHY` (1).
+Usage returns 3, except A56 (2). Discard incomplete outputs on error.
+
+[Local kit verification](../crates/oneios-sapd/src/lib.rs) requires signed
+arm64/arm64e iOS `sapd-ios`, both daemons and six libraries under `lib/`
+(the four above plus `libhakios-{mescal,store}.dylib`). Supply signed
+arm64e `oneios-init` and optionally `oneios-oslog`. Keep `CommerceKit`,
+`CommerceCore`, `CoreFP` and `CoreFP.icxs` private under
+`sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/`. Assets stay in
+the service tree. See [kit selection](corefp.md#placement-and-sapd).
+
+### Prepare a local SAPD update
+
+Use `oneios-tool image sapd-patch` only with a verified local kit
+(`--sapd-dir DIR`, default `out/sapd`). **Specify an output.** The parser
+accepts `SET` or `--set SET`, but [the writer](../crates/oneios-sapd/src/lib.rs)
+ignores that path. With no output options, valid inputs can produce `staged`
+and exit 0 without changing a file. Usage exits 2 and failure exits 1.
+Back up each target. A later error can leave earlier writes in place.
+
+| Target | What changes |
+| --- | --- |
+| `--no-launchd --addon OUT --merge EXISTING` | For existing Data, write the new [sidecar and CDHashes](#ngpuadd2-format) separately. Merge keeps unrelated services, Metal and camera. Omitting `--merge` starts without those members. Unlike `sapd-place`, this does not add a separate store library under `addons/`. |
+| `--seed-tree DIR`, `--overlay DIR` | Write service files under `DIR/oneios` or `DIR/userland/sapd/oneios` respectively. These are tree edits. [Build the new seed](image.md#build-a-local-set) separately. |
+| `--os-root DIR` | Edits `System/Library/xpc/launchd.plist` **in place** for matching store jobs on a writable OS tree. `--procs "LABEL ..."` selects jobs. Missing matches can succeed with a skip warning. `--no-launchd` suppresses this write. An active cache edit conflicts with `--addon`. |
+
+For an add-on the signed manager defaults to `out/userland/helpers/oneios-init`.
+`--service-manager FILE` selects another copy with optional adjacent `oneios-oslog`.
+Use `--no-service-manager` only when retaining a manager already available.
+`--store-conf 'K=V;K=V'` sets `store.conf` lines. `--disable-sapd` keeps the
+payload without its service markers. The hosted add-on uses the enabled marker
+and patch 0124 at exec. Check [service evidence and rollback](../../../docs/sapd.md)
+after a separate deployment. File verification alone cannot establish service startup.
+
+### Check release add-ons
+
+`oneios-tool ios check-release-addons STAGE --source REPO` reads an unpacked
+runtime. It checks 24A446 and 24B156 plus 24C69 when present, determining
+the default from `kernel/xnu.macho.build.json`. Each must record current
+patches 0118, 0124 and 0136–0139 once and provide one signed slice and one
+matching CDHash entry per required compatibility member. Treat `SKIPPED`
+as a failure. This validation neither installs SAPD nor includes private
+Apple assets.
+
+<a id="debug-the-tests-helpers"></a>
+
+## Debug fixtures
+
+Use `oneios-tool debug NAME --help` and disposable output paths.
+[The testkit](../crates/oneios-testkit/src) generates stand-ins. A fixture
+result cannot substantiate a device boot.
+
+| Command | Purpose |
+| --- | --- |
+| `kcmap` | Independent collection reader. Use `members KC`, `forward KC KERNEL NAME...` or `own KC NAME...`. |
+| `ksym-make-log KC KERNEL [--expect FILE]`, `ksym-compare` | Panic comparison with `--tool`, `--kc`, `--kernel`, `--log`, `--ref`, `--index` and optional `--expect`, `--dsym`, `--sample` (20,000) and `--symbolizer`. |
+| `kernel-diff A B`, `stub-kc OUT GOOD BAD [NOTE]` | Classify kernel byte changes or generate a collection for stub checks. |
+| `mkstream KIND [MIB DATA]`, `holes FILE [--map]` | Sparse fixtures (`runs`, `tail`, `zero`, `empty`, `lastbyte`, `dense`, `phone`). Report length, synced allocation and SEEK_DATA/SEEK_HOLE regions. |
+| `mkapfs OUT NAME=FOLDER... [--stale-block0]`, `ioslog-filters TOOL SOURCE REF.csv WORK` | Multivolume images and independent decoder comparison |
+| `mkapk OUT CERT.der [TEXT]`, `mktar OUT [--format FORMAT]` | Deterministic APK v2 fixture or pax (default)/GNU tar from stdin records for files, directories, symlinks and hard links |
+| `sym-make-log DSC_DIR OUT [--slide HEX] [--stacks N] [--seed N]`, `sym-cases WORK LOG...` | Shared-cache traces and frozen address sets |
+| `fixture NAME OUT` | `hosted-kernel`, `kdk-pkg`, `guest-bundle`, `guest-dylib`, `guest-execute` or `apple-dylib`. The last is a synthetic package rejection case. |
+
+### Historical host comparisons
+
+On Linux (2026-11-21), 96 signing checks, five helpers, 11 link reports
+(0.3 s), four codesign forms and a 12,286,344-byte five-file Metal archive
+matched reference behavior. The 24A446 cache yielded 4,723 stubs from
+4,696 images in 4.5 s (previously ~6 minutes). 4,705 matched completely
+and 18 differed only in nested re-exports. All exports matched with
+`--a-listed`. The old metadata also listed 1,338,142 unexported Objective-C
+names. Two linked samples bound identically. Tests included 705 SDK 26.5
+stubs, DER, export tries, partial trees, bad bindings and mismatched hooks.
+This comparison did not run on macOS.
+
+Fixture sampling preserves CPython MT19937 choices through `rand_mt`.
+The original comparisons covered 31,605 kernel addresses twice, ten stream
+cases, six APFS cases, three APKs (eight timestamp bytes normalized to
+1980-01-01), a 400-row CSV with multiline messages, 18 address sets and
+16 tar archives. See [full toolchain and testkit results](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/tools/oneios-tool/commands/ios.md#L75-L133)
+for individual timings, exceptions and counts.

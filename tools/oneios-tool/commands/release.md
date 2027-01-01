@@ -2,44 +2,39 @@
 
 [CLI reference](../README.md)
 
-Use `release-notes` to check the public text without a build. Keep `--build-only` for local validation.
-
-- [Local releases](#local-releases)
-- [Preview release notes](#preview-release-notes)
+Use [release-notes](#preview-release-notes) to read public text without building or publishing.
 
 ## Local releases
 
-Run the host tests separately before releasing. `oneios-tool release VERSION --skip-tests --build-only`
-builds and verifies the runtime, OneiOS APK and SAPD kit. It writes `notes.md` and, for the kit, `kit-notes.md`
-in `out/release-local/VERSION/`. The APK lane checks the full application ID `com.akshaynexus.oneios` and produces
-`OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The runtime lane compares all four shared compatibility libraries and `oneios-anisetted` and `oneios-fairplayd`
-in every runtime add-on against the archive-verified kit. A mismatch stops publication even if both
-copies pass their individual signature checks. The runtime includes Hosted
-XNU, iKernel, Gunyah host files, the pinned kernels and guest plug-ins by default. Add `--gunyah-guest-kit`
-for the optional guest seed. Omit `--build-only` to
-[publish from a build machine](../../../docs/releases.md#releasing-from-a-build-machine).
-The terminal shows live per-lane progress. Each lane also writes a log.
+1. Run host tests separately. Use a clean tracked checkout and meet the
+   [release prerequisites](../../../docs/releases.md#releasing-from-a-build-machine).
+   Save any previous `out/release-local/VERSION/` first. Even a local run clears that directory.
+2. Run `oneios-tool release VERSION --skip-tests --build-only`. Keep `--build-only` for
+   local work. Omitting it requests **publication**. `--skip-tests` skips the test lane and
+   Gradle unit tests. Package and add-on checks still run.
+3. Inspect `logs/`, `files/`, `notes.md` and `kit-notes.md` under the version directory.
 
-Use `oneios-tool release VERSION --skip-tests --apk-only --no-kit` to publish just the Android app
-and checksum. Publishing the draft preserves the latest runtime release for existing clients.
+| Lane | Default result and checks |
+| --- | --- |
+| Runtime | Hosted XNU, iKernel, Gunyah host, pinned kernels and guest plug-ins. `--gunyah-guest-kit` adds the guest seed. |
+| SAPD | Compares all four compatibility libraries, `oneios-anisetted` and `oneios-fairplayd` in every runtime add-on with the verified kit. A byte mismatch blocks publication even when signatures pass. |
+| APK | Checks `com.akshaynexus.oneios`, version and signer. Writes `OneiOS-<app-version>-debug.apk` and SHA-256. |
+
+For an APK-only release add **both** `--apk-only --no-kit`. When explicitly published,
+the draft promotion keeps the latest runtime release in place.
 
 ## Preview release notes
-
-`oneios-tool release-notes` prints Markdown to stdout without building or publishing. The first command
-previews the main release with an APK. The second previews just the SAPD kit.
 
 ```sh
 oneios-tool release-notes 0.1.121 --apk-version 0.5.259 --apk-code 388
 oneios-tool release-notes 0.1.121 --kit
 ```
 
-The main release reads `docs/changelogs/v<VERSION>.md`. The `--kit` option reads
-`docs/changelogs/sapd-kit-<VERSION>.md` for kit changes alone. A missing file triggers a short summary
-grouped into fixes and updates. The CLI adds a comparison link to the main notes and a link back to
-them from the kit. Use `--no-kit` to omit the companion link. Supply `--apk-version` and `--apk-code` together
-only for a release with an APK. In this example the CLI adds one line containing
-`versionName **0.5.259**, versionCode **388**` for the Android updater.
+The CLI prints Markdown from `docs/changelogs/v<VERSION>.md` or
+`docs/changelogs/sapd-kit-<VERSION>.md`. Missing or empty bodies use a fixes and updates
+summary when a previous tag exists. The main footer links the comparison or source and
+the kit unless `--no-kit` is set. Kit notes link back to the main release.
 
-GitHub supplies the title. Follow the [release notes example](../../../docs/building.md#public-release-notes)
-for migration warnings, sentence case `##` headings and short bullets linking changes to PRs or commits.
-Keep host and device evidence in PRs, technical docs and handoffs.
+Pass both APK arguments only for main notes with an APK. The updater reads
+`versionName **0.5.259**, versionCode **388**`. The CLI rejects `versionCode` in source text.
+GitHub supplies the title. Follow the [public notes format](../../../docs/building.md#public-release-notes).
