@@ -191,7 +191,8 @@ changing Island preferences or taking over an owner-installed library.
 `phone conf unset ikernel-home-grid` restores automatic selection.
 
 **Full `phone ikernel sync-v54` changes the guest even without file flags.** It applies
-v31 policy, rebuilds identity and `registry.bin`, merges preferences and jobs, adapts
+[iPhone launchd policy v35](../../../tools/oneios-tool/crates/oneios-fwprep/src/launchd.rs),
+rebuilds identity and `registry.bin`, merges preferences and jobs, adapts
 camera settings and can patch 24B156 preferredScale to @3x. Registry changes include
 stripping exclaves, sRGB, a 256-byte linear display pipe and `IOMFBNumLayers`. Only
 missing SystemConfiguration seeds are created. Existing `com.apple.wifi.plist`,

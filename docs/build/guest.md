@@ -79,7 +79,7 @@ re-export records and shortened version numbers. These checks cover linking only
 
 ## Build a hosted component
 
-Initialize the [pinned submodules](../references.md#native-runtime-reference-pin) before
+Initialize the [AppleAuthStore and iOSStore](../references.md#account-and-store-sources) before
 `oneios-tool build guest all --build 24B156` or standalone `anisette` and `fairplayd`
 builds. The complete kit uses `out/guest-24B156/` by default. Use `--out DIR` to
 isolate a candidate. Match `--build` to the guest. Use [image options](image.md)

@@ -25,8 +25,8 @@ oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
 | `jailbreak` | Opt-in Sileo bootstrap at `out/ikernel-cache/jailbreak/jb.tar.gz`. See [refresh, replacement and rollback](../jailbreak.md). |
 
 Check the exit status and each target's output. `--rust-optional` can report a Rust
-failure without failing the build. Use the [source pins and submodule instructions](../references.md#native-runtime-reference-pin)
-for iDroid `1a7bdada`, iOSStore and AppleAuthStore. The builder archives the pinned
+failure without failing the build. Use the pinned sources for [iDroid `1a7bdada`](../references.md#native-runtime-reference-pin)
+and [iOSStore and AppleAuthStore](../references.md#account-and-store-sources). The builder archives the pinned
 source once per combined build. For edited iDroid sources, pass `--src DIR`. Changing
 source trees resets stale CMake state. Verify the [ordered GPU patches](../port-handoff/gpu-patches.md)
 and [guest compatibility](../port-handoff/idroid-guest-c5efe1f5.md).

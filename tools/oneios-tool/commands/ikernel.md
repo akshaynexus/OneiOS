@@ -14,7 +14,7 @@ or `gpuhost` failed. Check both results and file provenance before packaging.
 
 | After `oneios-tool build ikernel` | Use |
 | --- | --- |
-| `fwprep` | Rust `host/fwprep` and `bin/fwprep` apply launchd policy v31 and enforce [IPSW and APFS bounds](../../../docs/port-handoff/fwprep.md#image-read-boundaries). A [stopped takeover root](../../../docs/building.md#update-a-stopped-native-v54-root) needs only the host CLI for sync. |
+| `fwprep` | Rust `host/fwprep` and `bin/fwprep` apply [iPhone launchd policy v35](../crates/oneios-fwprep/src/launchd.rs) (`p1-2-v35` or `p1-2-v35-noapp`) and enforce [IPSW and APFS bounds](../../../docs/port-handoff/fwprep.md#image-read-boundaries). A [stopped takeover root](../../../docs/building.md#update-a-stopped-native-v54-root) needs only the host CLI for sync. |
 | `gpu --gpu-parts bundle` | Selects Reims Metal declarations by compiling against the chosen iPhoneOS SDK. |
 | `gpu --gpu-parts lib,driver` | Builds the [Reims memory policy](../../../docs/port-handoff/s26-compile.md) and [Turnip shader loop fix](../../../docs/port-handoff/turnip-loop-expansion.md). A `TURNIP` override must already include the fix. |
 | `guest --guest-parts oneios-app,installer` | Builds the Apps tab and installer together. Check `xtool sdk status` and `swift sdk list` first. The installer strips debug symbols so Linux needs no `dsymutil`. |
