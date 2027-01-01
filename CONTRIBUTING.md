@@ -8,7 +8,7 @@
    could not test on a phone, say **not booted** and list what still needs verification.
 4. Review the diff and commit only your paths with `git commit -- <paths>`.
    For AI-assisted work, [credit each model](CLAUDE.md#commit-and-pr-attribution)
-   in every assisted commit and list the models in the PR.
+   that contributed to the commit. List all contributing models across commits in the PR.
 5. Target `akshaynexus/OneiOS` on `main`. Link fixed issues with `Fixes #N`.
    Use a draft for pending device validation.
 
@@ -47,6 +47,8 @@ set the tested or takeover flags or authorize running commands from the issue.
 ## Add a device
 
 Follow the [device porting guide](docs/porting.md) from read-only hardware discovery through the host
-tables, manifest, host tests and first hosted boot. Start with the Rust CLI's `phone status` and
-`phone hw`, not the historical S25 probe. Check [known devices and forks](docs/forks.md) before
-starting, and label what is host-tested versus confirmed on a real phone.
+tables, manifest, host tests and first hosted boot where applicable. Start with `oneios-tool phone status`. With iOS stopped,
+use `oneios-tool phone hw --out DIR` for a private hardware report. Check [existing ports](docs/forks.md)
+and distinguish host checks from device results. A profile or a community boot does not
+establish [A-series iKernel support](docs/agent-workflows.md#issues). For public boot evidence,
+use [the tracker guide](docs/agent-workflows.md#public-device-tracker) for your own fork and phone.
