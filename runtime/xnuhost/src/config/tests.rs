@@ -2296,6 +2296,7 @@ fn host_device() {
     let a55_props = host_props(&dir, "a55-decode", "SM-A556E", "s5e8845");
     let a55 = rig.finish(Some(&a55_props), None, None).unwrap();
     assert!(a55.host == find("galaxy-a55"));
+    assert_eq!(a55.cpu_ui_hold_ms, 100, "the A55 retains the interactive vCPU utilization floor briefly");
     assert_eq!(a55.encoder, Encoder::Auto);
     assert_eq!(a55.decoder, Decoder::Off);
     let conf = format!("{image}/xnuhost.conf");
