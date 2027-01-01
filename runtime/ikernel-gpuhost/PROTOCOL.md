@@ -22,11 +22,16 @@ specific missing Vulkan requirements start with `PREFLIGHT REFUSED: ONEIOS_GPU_U
 The switch selects the reason before OneOS's 400-character limit. Missing libraries,
 timeouts and generic creation errors stop startup with their own diagnostics.
 
-With `ONEIOS_REQUIRE_METAL=1` the supervisor waits for
+Automatic profiles require `ikernel-gpu-host=auto` and the bundled binary during
+[configuration](../xnuhost/src/config.rs). Supported NativeMetal sessions use
+[direct KGSL](../xnuhost/src/ikernel_host/run.rs) without starting this process or
+waiting for its readiness markers.
+
+For Reims with `ONEIOS_REQUIRE_METAL=1` the supervisor waits for
 `gpu-host: hardware Metal ready on @oneios-ikernel-gpu` before starting iKernel.
 This precedes `listening` and requires the scanout window, Reims hardware
 confirmation API, hardware Vulkan and device handshake. Match the host and library.
-Other sessions use `listening`. These checks have host coverage. Verify
+Other Reims sessions use `listening`. These checks have host coverage. Verify
 [the first visible frame and recovery](../../docs/gpu.md#automatic-profile-graphics) separately.
 
 ### Reims and guest connections

@@ -18,7 +18,7 @@ See the [port ledger](../../../docs/port-handoff/idroid-1a7bdada.md) for overlay
    Each upstream series precedes [GPU host patches](../../../runtime/ikernel-gpuhost/patches)
    and [userland patches](../../../userland/metal/ikernel-patches).
 3. In `tools/oneios-tool`, `cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`
-   checks the eight ordered Metal2Vulkan patches, including feedback layout,
+   checks the ordered userland Metal2Vulkan and Reims patches, including feedback layout,
    in-place XR channel order and submission tracking across device reuse.
 
 | After `oneios-tool build ikernel` | Source and output |

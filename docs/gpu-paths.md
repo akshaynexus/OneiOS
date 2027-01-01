@@ -3,7 +3,8 @@
 [Graphics and display](gpu.md) · [Device coverage](../README.md#devices) · [Engine selection](architecture.md#engine-selection)
 
 Identify the installed path before interpreting logs. Build defaults describe new
-artifacts. A boot request leaves engines, settings, images and add-ons in place.
+artifacts. A boot request authorizes no engine, setting, image or add-on changes.
+Check [switch behavior](build/phone.md#boot-an-installed-system) for automatic updates.
 
 | Path | Guest and host |
 | --- | --- |

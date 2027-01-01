@@ -5,8 +5,8 @@
 For a running iKernel session, match the GPU service, guest connection and
 [committed flip](gpu.md#automatic-profile-graphics) before investigating stalls.
 For a requested update use [stopped-root replacement](build/v54.md#update-a-stopped-native-v54-root).
-Keep the original binaries, libraries and hashes for rollback. A boot alone
-changes none of them.
+Keep the original binaries, libraries and hashes for rollback. A [boot request](build/phone.md#boot-an-installed-system)
+grants no permission to update them. Check the manager’s planned writes first.
 
 ## Native iKernel GPU startup and completions
 
