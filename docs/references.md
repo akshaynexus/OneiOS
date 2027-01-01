@@ -242,7 +242,7 @@ the same day on fix/audio-volume-rt, section 2 "Audio" above).
   runs beside One UI.
 - **Emulator forks** (`lgrachov/ios-qemu`, `alxb421/ios-vm`, `MRHRTZ/ios-emulator`): iOS 16 on QEMU's virt board.
 - The ports iOSPlus10 lists (ios-flame, ios-sailfish, Bergamota/Chlorophyll, hackios, ios-topaz, ios-apollo,
-  UniXNU-pong, UniXNU-zeta) are pinned in `/home/akshay/Documents/GitHub/iOSPlus10/scripts/setup/get-references.sh`
+  UniXNU-pong, UniXNU-zeta) are pinned in `iOSPlus10/scripts/setup/get-references.sh`
   and are not repeated here. For OneiOS: UniXNU-zeta is the non-PAC shared-cache rewrite the owner ruled out;
   sailfish/flame/hackios GPU work is Mesa freedreno + EAGL shims for iOS 16 on bare metal (superseded by row 4);
   UniXNU-pong (A730) and UniXNU-sheng (A740) are the native Turnip-on-XNU precedents the Droid-VM stack grew from.

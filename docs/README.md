@@ -29,7 +29,22 @@ For an existing installation, keep the current image and data unless the task ex
 - **Tools**. Use the [command index](agent-workflows.md#command-index), [CLI reference](../tools/oneios-tool/README.md),
   [desktop GUI](../tools/oneios-gui/README.md) or [app interface](../oneos/interface.md).
 
+## Look up a symptom
+
+| Symptom | Start with |
+| --- | --- |
+| No first frame | [Session checks](booter.md) and [graphics](gpu.md) |
+| No touch, pen or backlight | [Input and panel](hardware-input.md) |
+| Stutter or heat | [Frame pacing](gpu-pacing.md) and [power](hardware-power.md) |
+| Camera or video problems | [Camera](hardware-camera.md) and [video](hardware-video.md) |
+| Audio or microphone problems | [Output](hardware-audio.md) and [capture](hardware-audio-capture.md) |
+| Wi-Fi, Bluetooth or cellular | [Wi-Fi](hardware-wifi.md), [Bluetooth](hardware-bluetooth.md) and [cellular](cellular.md) |
+| App launch or guest startup | [Guest apps](guest-apps.md), [startup](guest-startup.md) and [native supervision](native-supervision.md) |
+| Return to One UI fails | [Recovery contract](../oneos/recovery.md) |
+
 ## Evidence and history
+
+Use the [reference directory](directory.md) for device reports, component notes and earlier investigations.
 
 [Release notes](changelogs/) describe shipped changes. [Port records](port-handoff/README.md)
 and [research notes](research/) capture individual experiments. Check each record's date,

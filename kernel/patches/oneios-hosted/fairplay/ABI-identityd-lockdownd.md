@@ -1,7 +1,7 @@
 # ABI evidence: fairplaydeviceidentityd and lockdownd vs the FairPlayIOKit user client
 
 Static recovery pass of 2026-12-03 (corefp-darwin stage 2, identity-provider leg). Inputs: the extracted
-Apple binaries `/home/akshay/Documents/GitHub/OneiOS/out/tmp-fairplay/fairplaydeviceidentityd` (6.6 MB,
+Apple binaries `out/tmp-fairplay/fairplaydeviceidentityd` (6.6 MB,
 arm64e, iOS 27.0 iphoneos27.0.internal, SDK 24A413 — from its `__info_plist`) and
 `.../lockdownd` (968 KB, arm64e). Tools: `llvm-objdump` (`-d`, `--macho --indirect-symbols`,
 `--macho --private-headers`, `-s --section=...`), `llvm-nm`, `strings`; import-slot mapping by decoding the

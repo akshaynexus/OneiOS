@@ -1,19 +1,22 @@
-# drivers: the kernel side of OneiOS's hardware
+# Hosted XNU drivers
 
-Owner: the bridges agent. What each device is, on the phone and for iOS: `docs/hardware.md`.
+The guest driver speaks to a [host bridge](../runtime/bridges/README.md) through a virtual
+device. Android retains control of the physical hardware. For a symptom on a real phone,
+start with [hardware diagnostics](../docs/hardware.md).
 
-These sources are built into the kernel (not loaded later). Each talks to its host bridge in xnuhost
-(`runtime/bridges/`), never to hardware: One UI's kernel keeps the hardware.
+| Guest component | Responsibility | Host or test reference |
+| --- | --- | --- |
+| [Bridge](bridge/) | Channel protocol and message transport | [Host bridges](../runtime/bridges/README.md) |
+| [Haptics](haptics/) | Actuator samples, vibration and button feedback | [Haptics](../docs/hardware-haptics.md) |
+| [Bluetooth](bluetooth/) | Controller transport, framing and virtual devices | [Bluetooth](../docs/hardware-bluetooth.md) |
+| [Brightness](brightness/README.md) | Backlight requests and ambient light reports | [Panel bridge](../runtime/bridges/brightness/README.md) |
+| [Battery](battery/README.md) | Charge level and external power | [Power bridge](../runtime/bridges/battery/README.md) |
+| [Camera](camera/README.md) | NV12 frames and camera control | [Camera bridge](../runtime/bridges/camera/README.md) |
+| [Network](net/README.md) | Wi-Fi and AWDL | [Connectivity](../docs/hardware-wifi.md) |
+| [Audio](audio/README.md) | Capture and speaker transport | [Audio](../docs/hardware-audio.md) |
+| [CPU](cpu/README.md) and [GPU](gpu/README.md) | Execution and presentation | [Hardware platform](../docs/hardware-platform.md) |
 
-| Folder | What | From |
-|---|---|---|
-| `bridge/` | `oneios_bridge_proto.h` (the message protocol, shared with xnuhost), `OneiOSBridge.c` (the guest end of the `oneios,bridge` virtio-mmio device), `oneios_bridge.h` (the API the drivers below use) | new; the transport follows UniXNU-droidvm's `DroidVMVirtioNet.c` |
-| `haptics/` | `OneiOSVibrator.cpp` (the `vibrator` IOService and the closed-loop node), `OneiOSButtonHaptics.cpp` (off by default, `oneios-button-haptics=1`: a stand-in `AppleSPUHapticsAudioDriver` with the "Button Haptics Asset Interface", so that ButtonResolver gets ready; `docs/hardware.md` 5), `oneios_haptic.c` (the Actuator: the audio archive's Actuator IOAudio2Device and the stream node, requests to the host), `oneios_actuator.h` (samples to requests; host test `test_actuator.c`) | iOSPlus10 `2700-laurel-pmi632-haptics.patch`: the iOS side as is, the PMI632 motor replaced by the host |
-| `bluetooth/` | bluetoothd's transport: `oneios_bt_sk.c` (the kernel control `com.apple.uart.sk.bluetooth` and its Skywalk kernel pipe: what iOS 27's bluetoothd opens; after UniXNU/QcaBluetooth's `qbt_transport.c`, APSL-2.0), `oneios_bt_ctl.c` (iOS 16's kernel control), `oneios_bt_dev.c` (`/dev` nodes), `oneios_bt_h4.c` (framing, answers; vendor commands as bluetoothd's own virtual controller answers them while bluetoothd is told `BT_HCI_TRANSPORT`), `oneios_bt_ios.c` (core), `oneios_bt.c` (start: the result line at the board's probe, bluetoothd's transport-encoding 10 and `BT_HCI_TRANSPORT=H4:POSIX` (`oneios_bt_env.h`, added at its exec by hosted 0087), the core, the controls and the nodes after the root mount), `OneiOSBluetooth.cpp` (device-tree nub: the address, transport-encoding), `test_bt_env.c` (host test, `drivers/tests/host.sh`) | iOSPlus10 `2600-laurel-bluetooth-wcn3990.patch`: the iOS side as is, UART/firmware/power replaced by the host |
-| `brightness/` | `OneiOSBacklight.cpp` (the backlight service CoreBrightness drives; the host's light readings), `oneios_als_hid.h` and `OneiOSALSDevice.cpp` (the light sensor as a HID device; built into the hosted kernel's HID archive, `kernel/patches/oneios-hosted/hid`, not into this one) | iOSPlus10 `2201-laurel-backlight-panel-power.patch`, `9005-laurel-backlight-calibration.patch`: the iOS side as is, the DSI panel replaced by the host |
-| `battery/` | `OneiOSBattery.cpp` (the `IOPMPowerSource` powerd reads: level, charging, power connected), `oneios_battery_props.h` (what is published for a host state and when powerd is told; host test `test_battery_props.c`) | new; shaped like UniXNU-droidvm's `DroidVMBattery.cpp`, fed by the host's messages instead of a goldfish device; `battery/README.md` |
-| `camera/` | `oneios_camera.c` (the guest end of the `oneios,camera` virtio device: whole NV12 frames), `oneios_camera_dev.c` (`/dev/oneios-camera`), `oneios_camera_abi.h` (what the capture plug-in reads) | new; the node's layout is iOSPlus10's `/dev/negronicam` (HakiOS's, MIT) with finished pictures; `camera/README.md` |
-| `cpu/`, `net/`, `audio/`, `gpu/` | notes only: these use UniXNU-droidvm's drivers unchanged, or are not built yet | `README.md` in each |
+For driver provenance and upstream patch names, see the [original source table](https://github.com/akshaynexus/OneiOS/blob/06aefb0ae31653b13d43756cb82443c01aa40c97/drivers/README.md).
 
 ## Build
 

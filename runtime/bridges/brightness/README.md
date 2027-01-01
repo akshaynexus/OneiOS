@@ -1,12 +1,12 @@
 # runtime/bridges/brightness: the panel's backlight and the light sensor
 
-Owner: fable-brightness. The iOS side: `drivers/brightness/`. The phone's facts: `docs/hardware.md` section 7a.
+See the [guest driver](../../../drivers/brightness/README.md) and [panel diagnostics](../../../docs/hardware-input.md).
 
 iOS's brightness (Control Center, Settings, the dim before the display sleeps, auto-brightness) arrives as one
 message on the bridge channel (`OB_CH_BRIGHTNESS`, `drivers/bridge/oneios_bridge_proto.h`); this bridge writes the
 panel. The phone's light sensor goes the other way.
 
-**Never run on the phone.** Host tests pass; the first run is `brightctl` below.
+The initial host tests passed. The device procedure below checks the panel and sensor separately.
 
 `brightctl inspect` is a *passive*, read-only sysfs probe and may run while One UI is up (it opens nodes
 `O_RDONLY`, never calls the bridge, and touches neither the touch IC nor ALS). The historical `brightctl info`
@@ -191,27 +191,29 @@ sensor's `enable`, `/dev/input/event*` as today.
 
 ## The phone test: `brightctl`
 
-As root, One UI running. Nothing is installed; the panel's value is restored at the end and on Ctrl-C.
+Check `oneios-tool phone backlight --help` first. The low-level panel test below requires
+root with One UI running. It temporarily stages a helper and restores brightness on exit or Ctrl-C.
 
 ```sh
-runtime/build.sh STAGE        # or the one tool: runtime/bridges/README.md
-adb -s R5CX315X6FT push STAGE/bin/brightctl /data/local/tmp/brightctl
-adb -s R5CX315X6FT shell su -c 'chmod 0755 /data/local/tmp/brightctl'
+oneios-tool build runtime STAGE
+: "${ANDROID_SERIAL:?Select a test phone first}"
+adb -s "$ANDROID_SERIAL" push STAGE/bin/brightctl /data/local/tmp/brightctl
+adb -s "$ANDROID_SERIAL" shell su -c 'chmod 0755 /data/local/tmp/brightctl'
 
 # 1. What is there: the node, its range, One UI's value, the light sensor
-adb -s R5CX315X6FT shell su -c '/data/local/tmp/brightctl info'
+adb -s "$ANDROID_SERIAL" shell su -c '/data/local/tmp/brightctl info'
 
 # 2. The panel: slider 5, 25, 50, 75, 100, 10 percent, 2 s each, then One UI's value again
-adb -s R5CX315X6FT shell su -c '/data/local/tmp/brightctl levels'
+adb -s "$ANDROID_SERIAL" shell su -c '/data/local/tmp/brightctl levels'
 
 # 3. The light sensor, live for 15 s: cover the back of the phone, then point it at a lamp
-adb -s R5CX315X6FT shell su -c '/data/local/tmp/brightctl als 15'
+adb -s "$ANDROID_SERIAL" shell su -c '/data/local/tmp/brightctl als 15'
 
 # the raw facts, for docs/hardware.md
-adb -s R5CX315X6FT shell su -c 'ls -l /sys/class/backlight/; for d in /sys/class/backlight/*; do echo $d $(cat $d/max_brightness) $(cat $d/brightness); done; getevent -pl /dev/input/event9; ls /sys/class/input/event9/device/'
+adb -s "$ANDROID_SERIAL" shell su -c 'ls -l /sys/class/backlight/; for d in /sys/class/backlight/*; do echo $d $(cat $d/max_brightness) $(cat $d/brightness); done; getevent -pl /dev/input/event9; ls /sys/class/input/event9/device/'
 
 # clean up
-adb -s R5CX315X6FT shell su -c 'rm /data/local/tmp/brightctl'
+adb -s "$ANDROID_SERIAL" shell su -c 'rm /data/local/tmp/brightctl'
 ```
 
 What to see: in `levels` the screen steps from very dim to full and back to dim, each with a short fade, and

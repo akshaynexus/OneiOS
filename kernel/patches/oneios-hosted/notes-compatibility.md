@@ -173,7 +173,7 @@ it: the fault, the rule, the sandbox, the lines).
   - To release it, on the Mac's say:
     1. `git push origin a56gpu/release-kernel-a56:release-kernel-a56`.
     2. `kernel/publish.sh --hosted a56gpu-rel --upload` in that worktree
-       (`/home/akshay/Documents/GitHub/OneiOS/out/a56gpu-relwt`).
+       (`out/a56gpu-relwt`).
     3. On main, `kernel/release-kernel.txt` gets
        `kernel-xnu-12377.121.6-ios-27.0.1-24A446-f8def7dad866 <the archive's SHA-256>`, and docs/releases.md its paragraph.
   - Not booted.

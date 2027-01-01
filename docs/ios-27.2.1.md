@@ -1,15 +1,12 @@
 # iOS 27.2.1 (24B156) beside 27.0.1 (24A446)
 
-The owner's goal (2026-11-25): iOS 27.2.1 (24B156, iPhone18,2, the only build Apple signs since 2026-11-09) as the
-default build on the S24 Ultra and every phone the app offers iOS 27 on (not the A56), with 27.0.1
-(24A446) remaining as the other shipped build. One runtime release serves both. The 27.2.1 phone boot
-has since passed (README: 27.2.1 to Home Screen), and since v0.1.73 the release layout, the Metal
-plug-in targets and the toolchain stubs all default to 24B156.
+This is the migration record for adding iOS 27.2.1 alongside 27.0.1. The S24 Ultra later
+reached the Home Screen. See [migration results](migration-24b156-2026-12-04.md) and
+[current profiles](build/image.md) before applying any dated command.
 
 ## State at the hand-off of 2026-11-25
 
-Branch `ios272/base` (worktree `/home/akshay/Documents/GitHub/OneiOS-wt/ios272` on the build laptop; `external`,
-`inputs`, `out` are links to the main checkout's). Nothing is merged to main. Nothing booted.
+The initial `ios272/base` branch had not been merged or booted at this point.
 
 Done:
 - `profiles/ios-27.2.1-iPhone18,2.toml` (commit `9abcce7`): pins from Apple's ZIP directory and BuildManifest
@@ -42,14 +39,15 @@ Done:
   reviewed files, the layouts) from 24A446 to 24B156 and reads every check again from 24B156's bytes. Rules in the
   file's header (shape, walk, slot, order; inside-function addresses by the same offset or the shapes' LCS).
 
-Helpers started 2026-11-25 (T3 delegate tasks, each on its own branch; they report to the agent that started them):
-- app: fork akshaynexus/OneOS, worktree `/home/akshay/Documents/GitHub/OneiOS-wt/ios272-app`, branch
+### Parallel changes on 25 November 2026
+
+- app: fork akshaynexus/OneOS, branch
   `ios272/app`: Make iOS image offers both builds (sizes 10.59 / 10.91 GiB, room 30 / 32 GiB), Update the kernel
   pairs the staged set's build's kb, names follow the staged set.
   **Stopped at the hand-off**, just before its own commit: saved as `38dc4f1` on the fork's `ios272/app` (pushed,
   not reviewed). Its last report: `./gradlew test` 750 tests, 0 failures (80 skipped), the app compiles. Not merged
   into `oneios`; the OneiOS submodule is not bumped.
-- userland: worktree `/home/akshay/Documents/GitHub/OneiOS-wt/ios272-user`, branch `ios272/userland`: per-build
+- userland: branch `ios272/userland`: per-build
   userland tables (`scale_fixups`, the Metal plug-in's staged edits, the camera plug-in, both targets in the
   package, make-image's target pick), from 24B156's SystemOS image.
   **Stopped at the hand-off**: its uncommitted edits are saved as `430ebe3` on `ios272/userland` (pushed; not

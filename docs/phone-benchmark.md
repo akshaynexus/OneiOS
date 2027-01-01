@@ -138,8 +138,7 @@ configured 120 Hz are not by themselves proof of 120 presented frames per second
 CPU traces (`oneios-tool phone cpu --trace 30 --out ...`), GPU/fence timing, and `thermal: 30 s:` SoC, case, and
 battery readings across the matched runs.
 
-No benchmark was run for this update: `adb devices -l` listed no connected phone, and the prescribed build host
-(`ssh -o BatchMode=yes -o ConnectTimeout=7 akshay@100.76.16.53 exit`) timed out.
+This update had no benchmark result. No phone was connected and the build host was unavailable.
 
 ## Safari background audio
 

@@ -1,7 +1,7 @@
 # drivers/brightness: iOS's backlight service and light sensor
 
-Owner: fable-brightness. The host side: `runtime/bridges/brightness/`. No kernel patch: the service is made by
-hand from `oneios_drivers_start()`, like the vibrator.
+The [host bridge](../../runtime/bridges/brightness/README.md) receives brightness requests
+and returns light readings. `oneios_drivers_start()` creates the guest service directly.
 
 Marks: [V] read in a file here, [I] inference, [U] unknown. The service has run on the phone (sessions of
 2026-11-12): backboardd finds it; the slider did not reach it until the fix below (not yet run).

@@ -5,7 +5,7 @@ Source material: `SM-S928B_4_20260920035540_tjiwm69uku_fac.zip` (One UI 8,
 OU9 downloads exist but were not needed. Everything mined locally with
 `simg2img`, `lpunpack`, and a locally built `erofs-utils` (see §Tools).
 Non-git artifacts (parsed extracts, decompiled DTs, tool sources) live in
-`/home/akshay/Documents/GitHub/OneiOS/out/s24u-fw-mine/` (git-ignored):
+`out/s24u-fw-mine/` (git-ignored):
 `keys/*.txt` are the parsed key=value extracts quoted below; `dtbo/ent*.dtb/.dts`
 are the decompiled overlays; `live/` is the runtime `oneios-tool phone hw` dump
 used as cross-evidence. Nothing from the firmware ships in git.

@@ -1,5 +1,18 @@
 # runtime/bridges: the host side of OneiOS's hardware
 
+To investigate a phone report, identify the [engine](../../docs/architecture.md#engine-selection)
+and open the relevant [hardware chapter](../../docs/hardware.md).
+The [guest driver map](../../drivers/README.md) covers the other end of hosted XNU requests.
+
+| Component | Implementation notes |
+| --- | --- |
+| Camera and video | [Camera](camera/README.md) · [Codec](encoder/README.md) |
+| Light and motion | [Brightness](brightness/README.md) · [Sensors](sensors/README.md) |
+| Power and return | [Battery](battery/README.md) · [Temperature](thermal/README.md) |
+| Connectivity | [Wi-Fi](../../docs/hardware-wifi.md) · [Baseband](baseband/README.md) |
+
+## Wi-Fi service selection
+
 If the AIDL supplicant is missing during a join session, the bridge also asks
 hwservicemanager for the vendor HIDL station. The bridge tries the 1.4 callbacks first and falls
 back to 1.0. It uses the newest available network setters and rejects SAE
@@ -200,11 +213,12 @@ devices::virtio_snd::create(base2, spi2, audio);         // /arm-io/virtio-snd
 
 ## On the phone
 
-The passes quoted in this section were runs of the C tools (the same commands and the same lines); the Rust tools
-have not been run on a phone yet.
+Start with `oneios-tool phone hw --out DIR` and `oneios-tool phone cpu`. The following
+helper examples cover low-level diagnostics on an authorized test phone. The dated C runs
+are historical. Check the current helper and CLI before using a fallback.
 
 ```sh
-runtime/build.sh STAGE                                       # from the checkout's root: STAGE/bin/bridgectl, oneios-audio, ...
+oneios-tool build runtime STAGE
 adb push STAGE/bin/bridgectl STAGE/bin/oneios-audio /data/local/tmp/
 adb shell su -c '/data/local/tmp/bridgectl host'           # read only: the properties, the table entry xnuhost would take, the table
 adb shell su -c '/data/local/tmp/bridgectl cpu'

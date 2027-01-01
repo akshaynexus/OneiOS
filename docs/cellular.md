@@ -1,9 +1,11 @@
-# Cellular: mobile data, SIM, SMS, calls and eSIM for iOS (feasibility and plan, 2026-12-05)
+# Cellular services
 
-The owner, 2026-12: "see if we can enable SIM control and eSIMs and SIM data and whatnot". This file holds what the
-phone and iOS 27 have, what of it is feasible on the hosted design, in what order, and what was built. Marks: **[F]**
-read on the phone or in a file with the command given; **[I]** inference; **[U]** unknown until a phone session;
-**[E]** an effort estimate (a guess, in working days of one agent with phone access).
+Start with the [native iKernel boundary](#native-ikernel-euicc-boundary-takeover) for takeover
+sessions. The hosted observations below describe the December 2026 baseline. Verify
+mobile data, calls, messaging and eSIM separately for each device.
+
+**[F]** identifies a source or phone observation, **[I]** an inference, **[U]** an
+unverified result and **[E]** an estimate in working days with phone access.
 
 **Hosted status (2026-12-06).** For native Takeover see [the eUICC boundary](#native-ikernel-euicc-boundary-takeover).
 In the original hosted configuration iOS has no Apple baseband node in the device tree, so CommCenter runs as

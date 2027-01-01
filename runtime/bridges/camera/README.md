@@ -308,42 +308,46 @@ A missing telephoto cannot silently turn into a wide capture labeled telephoto.
 
 ## On the phone: camctl (root, One UI running)
 
+Start with `oneios-tool phone camera-modes --help`. Use the low-level examples below
+only for HAL behavior that the [phone CLI](../../../tools/oneios-tool/commands/phone.md) cannot inspect.
+
 ```sh
-cd /home/akshay/Documents/GitHub/OneiOS && runtime/build.sh STAGE
-adb -s R5CX315X6FT push STAGE/bin/camctl STAGE/bin/oneios-camera /data/local/tmp/
-adb -s R5CX315X6FT shell chmod 755 /data/local/tmp/camctl /data/local/tmp/oneios-camera
+oneios-tool build runtime STAGE
+: "${ANDROID_SERIAL:?Select a test phone first}"
+adb -s "$ANDROID_SERIAL" push STAGE/bin/camctl STAGE/bin/oneios-camera /data/local/tmp/
+adb -s "$ANDROID_SERIAL" shell chmod 755 /data/local/tmp/camctl /data/local/tmp/oneios-camera
 
 # 1. The cameras: by cameraserver, then by the HAL (the HAL lists more ids: every sensor and Samsung's hidden ones).
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl --backend ndk list'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl --backend hal list'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl --backend ndk list'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl --backend hal list'"
 
 # 2. 90 frames from the wide camera, one written as a PNG, the frame rate reported. Both back ends.
 #    -v: the steps and the session's callbacks. -vv: every capture callback and every picture.
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera wide --frames 90 capture'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl -v --backend hal --camera wide --frames 90 --out /data/local/tmp/oneios-camera-wide-hal.png capture'"
-adb -s R5CX315X6FT pull /data/local/tmp/oneios-camera-wide.png
-adb -s R5CX315X6FT pull /data/local/tmp/oneios-camera-wide-hal.png
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera wide --frames 90 capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl -v --backend hal --camera wide --frames 90 --out /data/local/tmp/oneios-camera-wide-hal.png capture'"
+adb -s "$ANDROID_SERIAL" pull /data/local/tmp/oneios-camera-wide.png
+adb -s "$ANDROID_SERIAL" pull /data/local/tmp/oneios-camera-wide-hal.png
 
 # 3. The other cameras, 1920x1080, 60 fps. A role the list does not show: use --camera id:<id> from the list.
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl --backend hal --camera front --size 1920x1080 capture'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl --backend hal --camera ultrawide capture'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl --backend hal --camera tele3 capture'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl --backend hal --camera tele5 capture'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl --backend hal --camera wide --fps 60 --frames 180 capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl --backend hal --camera front --size 1920x1080 capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl --backend hal --camera ultrawide capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl --backend hal --camera tele3 capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl --backend hal --camera tele5 capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl --backend hal --camera wide --fps 60 --frames 180 capture'"
 
 # 3a. The telephotos through cameraserver: physical cameras of logical camera 0 (the list shows them after the
 #     four listed cameras, with their roles). If the physical stream is refused: the logical camera with a zoom ratio.
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl -v --backend ndk list'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera tele3 capture'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera tele5 capture'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera wide --zoom 3 --out /data/local/tmp/oneios-camera-zoom3.png capture'"
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera wide --zoom 5 --out /data/local/tmp/oneios-camera-zoom5.png capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl -v --backend ndk list'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera tele3 capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera tele5 capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera wide --zoom 3 --out /data/local/tmp/oneios-camera-zoom3.png capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl -v --backend ndk --camera wide --zoom 5 --out /data/local/tmp/oneios-camera-zoom5.png capture'"
 
 # 4. Through the helper process, as xnuhost uses it (socket, ring descriptor, frame notes).
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl --camera wide helper /data/local/tmp/oneios-camera'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl --camera wide helper /data/local/tmp/oneios-camera'"
 
 # No camera at all: the transport alone.
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl --backend test capture'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl --backend test capture'"
 ```
 
 ### When no frame arrives: the diagnostic run
@@ -352,10 +356,10 @@ Everything at once: every callback and picture from camctl (`-vv`), cameraserver
 run (`dumpsys media.camera`: the client, the stream, its buffer counts), and the log. Three files to send back:
 
 ```sh
-adb -s R5CX315X6FT shell "su -c '/data/local/tmp/camctl -vv --backend ndk --camera wide --frames 90 capture > /data/local/tmp/camctl-ndk.txt 2>&1 & sleep 6; dumpsys media.camera > /data/local/tmp/camctl-dumpsys.txt 2>&1; wait; logcat -d -t 20000 > /data/local/tmp/camctl-logcat.txt'"
-adb -s R5CX315X6FT pull /data/local/tmp/camctl-ndk.txt
-adb -s R5CX315X6FT pull /data/local/tmp/camctl-dumpsys.txt
-adb -s R5CX315X6FT pull /data/local/tmp/camctl-logcat.txt
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/camctl -vv --backend ndk --camera wide --frames 90 capture > /data/local/tmp/camctl-ndk.txt 2>&1 & sleep 6; dumpsys media.camera > /data/local/tmp/camctl-dumpsys.txt 2>&1; wait; logcat -d -t 20000 > /data/local/tmp/camctl-logcat.txt'"
+adb -s "$ANDROID_SERIAL" pull /data/local/tmp/camctl-ndk.txt
+adb -s "$ANDROID_SERIAL" pull /data/local/tmp/camctl-dumpsys.txt
+adb -s "$ANDROID_SERIAL" pull /data/local/tmp/camctl-logcat.txt
 ```
 
 On the phone alone (a root shell, the staged runtime's `bin/camctl` or `/data/local/tmp/camctl`), the same line
@@ -399,9 +403,9 @@ What can go wrong, and what it means:
 
 ## In a session (system_server stopped): still to check [U]
 
-A quick stand-in for a session, over USB adb only: `adb -s R5CX315X6FT shell "su -c stop"` stops zygote and
-system_server (also surfaceflinger, audioserver and netd: the screen goes dark; cameraserver and the HALs stay);
-`adb -s R5CX315X6FT shell "su -c start"` brings One UI back. Between the two, or in a real session:
+Use the supported [session workflow](../../../docs/booter.md) on an authorized test phone.
+Do not manually stop Android services to imitate a session. The following expectations
+belong to the original HAL test. Check the active backend and model first.
 
 1. `camctl --backend ndk --camera wide capture`: expected `permission denied` after about 10 s. If it captures,
    Samsung's cameraserver differs from AOSP here and the NDK route works everywhere.

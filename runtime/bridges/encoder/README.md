@@ -5,9 +5,9 @@ The [S25 Ultra AV1 fix](../../../docs/hardware.md#galaxy-s25-ultra-av1-playback)
 xnuhost configures sequence header filtering. Async open, adding temporal delimiters and rewriting
 OBU sizes remain off by default.
 
-Owner: the encoder agent. The iOS/guest side: `kernel/patches/oneios-hosted/codec`. The whole path and the route:
-`docs/hardware.md` section 7g ("Video encoder"). This is the host end of iOS's paravirtualized VideoToolbox
-encoder, so CMPhoto writes HEIC: chronod's widget snapshots, screenshots, the photo library (then video later).
+The [guest codec](../../../kernel/patches/oneios-hosted/codec/README.md) sends VideoToolbox
+requests to the Android encoder. See the [video path](../../../docs/hardware-video.md) for
+frame transport, supported formats and phone results.
 
 The native iKernel VideoToolbox bridge converts packed BGRA compositor frames to NV12 before
 submitting 8-bit streaming input to this helper. The conversion respects the IOSurface's crop,
