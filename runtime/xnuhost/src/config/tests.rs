@@ -2289,6 +2289,26 @@ fn host_device() {
     assert!(c.host.is_none() && c.gpu == Gpu::Auto);
     assert!(rig.finish(Some(&props), Some("auto"), None).unwrap().host == find("galaxy-a56")); // and the command line on
     fs::remove_file(&conf).unwrap();
+
+    // The A55 uses chunked system-heap DMA-BUF RAM. The current MediaCodec helper
+    // receives a single memfd pool for zero-copy decode, so its decoder must stay
+    // disabled until multi-chunk pool handoff is implemented. Encoding remains available.
+    let a55_props = host_props(&dir, "a55-decode", "SM-A556E", "s5e8845");
+    let a55 = rig.finish(Some(&a55_props), None, None).unwrap();
+    assert!(a55.host == find("galaxy-a55"));
+    assert_eq!(a55.encoder, Encoder::Auto);
+    assert_eq!(a55.decoder, Decoder::Off);
+    let conf = format!("{image}/xnuhost.conf");
+    write(&conf, "decoder=auto\n");
+    assert_eq!(rig.finish(Some(&a55_props), None, None).unwrap().decoder, Decoder::Auto);
+    write(&conf, "decoder=off\n");
+    assert_eq!(
+        rig.finish(Some(&a55_props), None, Some("decoder=auto")).unwrap().decoder,
+        Decoder::Auto,
+        "an explicit command-line override must still win"
+    );
+    fs::remove_file(&conf).unwrap();
+
     // Forced: a name wins over the phone's properties; a name that is not in the table is refused, and so is a
     // property file that cannot be read.
     let props = host_props(&dir, "s24u", "SM-S928B", "SM8650");
@@ -2334,6 +2354,7 @@ fn host_device() {
                 "astc" => assert_eq!(c.astc, want.astc),
                 "pen" => assert_eq!(c.pen, want.pen),
                 "encoder" => assert_eq!(c.encoder, want.encoder),
+                "decoder" => assert_eq!(c.decoder, want.decoder),
                 "session-mode" => assert_eq!(c.session_mode, want.session_mode),
                 "display-ack" => assert_eq!(c.display_ack_send, want.display_ack_send),
                 "cpu-pin" => assert_eq!(c.cpu_pin, want.cpu_pin),

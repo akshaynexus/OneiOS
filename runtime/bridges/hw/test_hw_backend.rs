@@ -88,6 +88,7 @@ fn host_device() {
                     | "ios16-serial"
                     | "pen"
                     | "encoder"
+                    | "decoder"
                     | "decoder-av1-seq"
                     | "session-mode"
                     | "wifi"
@@ -304,6 +305,7 @@ fn host_device() {
     assert!(a55.config.contains(&"ios16-serial=ONEIOS16A55"));
     assert!(a55.config.contains(&"ram-heap=1"), "its sgpu cannot import a udmabuf");
     assert!(a55.config.contains(&"encoder=auto"));
+    assert!(a55.config.contains(&"decoder=off"));
     assert!(!host_find("galaxy-a56").unwrap().config.iter().any(|c| c.starts_with("ios16-serial")));
     let mut a55_hw = HwSettings::default();
     for pair in a55.config.iter().filter(|p| p.starts_with("hw-backend")) {
