@@ -71,7 +71,8 @@ consecutive readings, release one level. A missing reading preserves the level.
 **Battery level 3 never releases during the session**, even after cooling or with
 a stricter cap active. The S26 junction policy recovers independently after
 24 quarter-second readings at or below 83, 76 or 68 °C. It excludes
-`cpu-hw-trip-*` threshold nodes. The [native safeguard](../runtime/xnuhost/src/ikernel_host/thermal_link.rs)
+`cpu-hw-trip-*` threshold nodes. Three failed GPU cap writes or readbacks
+under this policy request return. The [native safeguard](../runtime/xnuhost/src/ikernel_host/thermal_link.rs)
 also requests return at 55 °C and latches `uclamp.max=614` or lower across session
 threads. Keep both safeguards enabled.
 
@@ -84,7 +85,10 @@ target, no active cap and no dependency on the global fallback.
 releases floors to `cpuinfo_min_freq` and `cpufreq_min_limit=-1`, then restores
 saved ceilings for `clocks-top=oneui` or releases marked hardware ceilings
 (`control/base/clocks-release`). An unresolved takeover CPU cap can trigger
-[recovery](../oneos/recovery.md). The scripts leave thermal zones and `/sys/power` untouched.
+[recovery](../oneos/recovery.md). Leave thermal zones untouched. Only the external
+[switch](../runtime/scripts/oneios_switch.sh) and return scripts acquire and release
+`oneios_session` and `oneios_return` via `/sys/power/wake_lock` and `wake_unlock`.
+Never let xnuhost or its helpers write there.
 
 **Why release floors?** On SM-S918B (One UI 9, 2026-12-29), restoring transient
 limits pinned policy 0/3/7 minima and maxima at 1555200/1286400/1593600 kHz
