@@ -96,7 +96,7 @@ fn set_image(manifest: &Value) -> String {
 /// nothing to place (no plug-ins, another image), Ok(Ok(placed)) with the three new files, Err on a fault.
 pub fn for_set(set: &Path, plugins: Option<&Plugins>) -> Result<Result<Placed, String>, String> {
     let mpath = set.join(MANIFEST);
-    let mut manifest = json::load(&mpath).map_err(|e| format!("{}: {e:#}", mpath.display()))?;
+    let manifest = json::load(&mpath).map_err(|e| format!("{}: {e:#}", mpath.display()))?;
     let image = set_image(&manifest);
     let Some(p) = plugins else {
         return Ok(Err("the staged runtime carries no A56 GPU plug-ins (runtime.json metal_a56)".into()));
@@ -106,17 +106,7 @@ pub fn for_set(set: &Path, plugins: Option<&Plugins>) -> Result<Result<Placed, S
     }
     let (addon, cdhashes) =
         oneios_ios::metal::a56_addon(&p.metal, p.gl.as_deref()).map_err(|e| format!("the A56 addon: {e:#}"))?;
-    let tpath = set.join(TRUST);
-    let text = std::fs::read_to_string(&tpath).map_err(|e| format!("{}: {e}", tpath.display()))?;
-    let (trust, new) = trust_with(&text, &cdhashes)?;
-    let files = manifest.get_mut("files").ok_or("manifest.json has no \"files\" list")?;
-    let Value::List(list) = files else { return Err("manifest.json \"files\" is not a list".into()) };
-    let entry = list
-        .iter_mut()
-        .find(|f| f.get("path").and_then(Value::as_str) == Some(TRUST))
-        .ok_or("manifest.json lists no overlay/userland/owner-trust.json: the addon's code would not be trusted")?;
-    entry.set("size", trust.len() as u64);
-    entry.set("sha256", sha256_hex(trust.as_bytes()));
+    let (trust, manifest, new) = crate::addonmerge::finish_trust(set, manifest, &cdhashes)?;
     let manifest = json::dumps(&manifest, Some(2), false) + "\n";
     Ok(Ok(Placed { addon, trust, manifest, cdhashes: cdhashes.len(), new }))
 }

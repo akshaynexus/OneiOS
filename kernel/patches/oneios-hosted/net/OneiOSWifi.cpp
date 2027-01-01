@@ -69,6 +69,7 @@ int droidvm_net_tx_frame(const void *frame, unsigned length);   // DroidVMVirtio
 void droidvm_net_start(void);                                   // DroidVMVirtioNet.c
 int droidvm_net_if_attach(const uint8_t mac[6]);                 // called by the transport's worker
 void droidvm_net_if_input(const void *frame, unsigned length);   // the transport's worker, one frame at a time
+void droidvm_net_if_flush(void);                                 // flush queued RX frames once per batch
 void oneios_net_start(void);                                     // oneios_drivers_start (drivers/bridge/OneiOSBridge.c)
 // For a debugger or a memory read: how far the start got, the requests, the frames.
 volatile uint32_t oneios_wifi_stage, oneios_wifi_requests, oneios_wifi_refused, oneios_wifi_last_refused;
@@ -914,7 +915,7 @@ static int answer(bool set, apple80211req &rq) {
     case kPower: { uint32_t w[6] = { 1, 1, power ? 1u : 0u, 0, 0, 0 }; return copy_out(rq, w, sizeof w); }
     case kState: return answer_value(rq, static_cast<uint32_t>(map_state(state)));
     case kOpMode: return answer_value(rq, 1);   // station
-    case kAuthType: { uint32_t w[4] = { 1, 1, keyed && state >= kStaAuth ? 0x10u : 0u, 0 }; return copy_out(rq, w, sizeof w); }   // {version, lower: open system, upper: WPA2 personal or none, extension}
+    case kAuthType: { uint32_t w[4] = { 1, 1, keyed && state >= kStaAuth ? 0x8u : 0u, 0 }; return copy_out(rq, w, sizeof w); }   // {version, lower: open system, upper: WPA2 PSK (1 << 3; 0x10 is FT PSK) or none, extension}
     case kPowerSave: return answer_value(rq, 0);
     case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval
         static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
@@ -1172,6 +1173,7 @@ class OneiOSWifiController : public IO80211Controller {
     IONetworkInterface *interface;
     IONetworkMedium *medium;
     bool enabled;
+    uint32_t queuedInput;
 
     static OneiOSWifiController *gSelf;
     // The medium stays the IEEE 802.11 one while the link is down: IO80211.framework lists an interface as Wi-Fi by
@@ -1249,6 +1251,7 @@ public:
     IOReturn setMulticastMode(bool active) override { (void)active; return kIOReturnSuccess; }
     IOReturn setMulticastList(IOEthernetAddress *addresses, UInt32 count) override { (void)addresses; (void)count; return kIOReturnSuccess; }
     // A frame from the transport (its one receive thread, so inputPacket calls are serialized).
+    // Queue onto the interface's input queue and let droidvm_net_if_flush() submit the batch once per poll pass.
     void input(const void *frame, unsigned length) {
         if (!interface || !enabled || length < ETHER_HDR_LEN || length > WIFI_FRAME) return;
         if (__atomic_load_n(&oneios_wifi::gState, __ATOMIC_RELAXED) != oneios_wifi::kStaUp) { oneios_wifi_dropped = oneios_wifi_dropped + 1; return; }
@@ -1256,7 +1259,14 @@ public:
         if (!packet) return;
         if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) { freePacket(packet); return; }
         oneios_wifi_rx = oneios_wifi_rx + 1;
-        interface->inputPacket(packet, length);
+        interface->inputPacket(packet, length, IONetworkInterface::kInputOptionQueuePacket);
+        ++queuedInput;
+    }
+    void flushInput() {
+        if (interface && queuedInput) {
+            queuedInput = 0;
+            interface->flushInputQueue();
+        }
     }
 };
 OSDefineMetaClassAndStructors(OneiOSWifiController, IO80211Controller)
@@ -1360,6 +1370,10 @@ void droidvm_net_if_input(const void *frame, unsigned length) {
         return;   // never iOS's: a frame of this type from the radio is dropped here
     }
     if (gController) gController->input(frame, length);
+}
+
+void droidvm_net_if_flush(void) {
+    if (gController) gController->flushInput();
 }
 
 void oneios_net_start(void) {

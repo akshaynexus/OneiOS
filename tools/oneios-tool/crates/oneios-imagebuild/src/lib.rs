@@ -1166,6 +1166,7 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
                 oneios_commit: None,
                 xnuprelink_commit: None,
                 remove_work: true,
+                native: false,
             };
             let built = {
                 let _prefix = job::step_prefix(PRELINK_PREFIX);
@@ -1467,15 +1468,24 @@ pub fn main(args: &[String]) -> i32 {
         }
         Ok(())
     };
+    let stage_names: Vec<&str> = if archive.is_some() {
+        vec!["Assemble & verify iOS image set", "Pack & verify image archive"]
+    } else {
+        vec!["Assemble & verify iOS image set"]
+    };
+    let stage = oneios_common::progress::stage_pipeline("Build iOS image", &stage_names);
+    stage.enter_stage(0);
     match build_with_kits(&parsed, &space, &kits, &host) {
         Ok(built) => {
             if let Some(archive) = archive {
+                stage.enter_stage(1);
                 job::step("pack");
                 let result = oneios_image::pack_archive(&parsed.out, &archive).and_then(|_| {
                     job::step("verify-archive");
                     oneios_image::check_archive(&archive)
                 });
                 if let Err(error) = result {
+                    stage.fail(error.to_string());
                     eprintln!("image build: {error}");
                     return 1;
                 }
@@ -1492,13 +1502,16 @@ pub fn main(args: &[String]) -> i32 {
                 built.kernel_sha256.as_deref().unwrap_or("none"),
                 built.seed_sha256
             );
+            stage.finish();
             0
         }
         Err(Stop::Refused(code, text)) => {
+            stage.fail(format!("refused ({code}): {text}"));
             eprintln!("image build: refused ({code}): {text}");
             2
         }
         Err(e) => {
+            stage.fail(e.to_string());
             eprintln!("image build: {e}");
             1
         }
@@ -1574,6 +1587,9 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
             "--xnu" => xnu = Some(value!(a)?),
             "--kb" => kb = Some(value!(a)?),
             "--repo" => repo = Some(value!(a)?),
+            "--profile" if profile.is_none() => profile = Some(value!(a)?),
+            "--profile" => return Err("one profile at a time".into()),
+            "--camera-most-compatible" => t_args.push(a.clone()),
             "--kernelcache" => cache = Some(value!(a)?),
             "--prelink-profile" => pprofile = Some(value!(a)?),
             "--reviewed" => reviewed = Some(value!(a)?),
@@ -1639,6 +1655,13 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
         }
     }
     let profile = profile.ok_or("no PROFILE")?;
+    let profile = match profile.as_str() {
+        "duo" | "24B91034" | "ios-27.2.1-24B91034" => Path::new(repo.as_deref().unwrap_or("."))
+            .join("profiles/ios-27.2.1-iPhone19,4.toml")
+            .to_string_lossy()
+            .into_owned(),
+        _ => profile,
+    };
     let patch_fairplay = patch_fairplay || (repo.is_some() && !fairplay_opt_out);
     let patch_sapd = patch_sapd || (repo.is_some() && !sapd_opt_out);
     let host_profile =
@@ -1770,7 +1793,7 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
     let mut tweak = repo_for_tweaks.as_deref().map(Tweak::from_repo).unwrap_or_default();
     if let Some((repo, p)) = repo_for_tweaks.as_deref().zip(host_profile.as_ref()) {
         let build = p.var("P_BUILD");
-        if p.var("P_DEVICE") == "iPhone18,2" {
+        if matches!(p.var("P_DEVICE"), "iPhone18,2" | "iPhone19,4") {
             // This is the default output of `oneios-tool build guest all`. Keep the older
             // checkout layout as a fallback for callers with a previously built bundle.
             let guest = Path::new(repo).join("out").join(format!("guest-{build}"));
@@ -1796,6 +1819,20 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
     ] {
         if given.is_some() {
             *slot = given;
+        }
+    }
+    if t_args.iter().any(|arg| arg == "--camera-most-compatible") {
+        if !camera || !tweaks {
+            return Err("--camera-most-compatible requires image tweaks and the camera plug-in".into());
+        }
+        if host_profile
+            .as_ref()
+            .is_some_and(|p| !matches!(p.var("P_BUILD"), "24A446" | "24B156" | "24C69" | "24B91034"))
+        {
+            return Err(
+                "--camera-most-compatible is limited to the iOS 27 camera profiles (24A446, 24B156, 24C69 and 24B91034)"
+                    .into(),
+            );
         }
     }
     if !camera {
@@ -1833,6 +1870,51 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_duo_profile() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        for spec in ["duo", "24B91034"] {
+            let args = [
+                "--profile",
+                spec,
+                "--repo",
+                root.to_str().unwrap(),
+                "--no-fairplay",
+                "--no-sapd",
+                "--no-kernel",
+                "--camera-most-compatible",
+            ]
+            .map(String::from);
+            let parsed = parse(&args).unwrap().unwrap();
+            assert!(parsed.0.profile.ends_with("profiles/ios-27.2.1-iPhone19,4.toml"));
+            assert_eq!(parsed.0.tweak.args, ["--camera-most-compatible"]);
+        }
+    }
+
+    #[test]
+    fn camera_24c69_profile() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let repo = std::env::temp_dir().join(format!("oneios-imagebuild-24c69-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join("out/guest-24C69/camera/H9ISP.mediacapture")).unwrap();
+        let profile = root.join("profiles/ios-27.3-iPhone18,2.toml").to_string_lossy().into_owned();
+        let args = [
+            "--profile",
+            &profile,
+            "--repo",
+            repo.to_str().unwrap(),
+            "--no-fairplay",
+            "--no-sapd",
+            "--no-kernel",
+            "--camera-most-compatible",
+        ]
+        .map(String::from);
+        let parsed = parse(&args).unwrap().unwrap();
+        assert!(parsed.0.profile.ends_with("profiles/ios-27.3-iPhone18,2.toml"));
+        assert_eq!(parsed.0.tweak.args, ["--camera-most-compatible"]);
+        let _ = std::fs::remove_dir_all(repo);
+    }
 
     #[test]
     fn host_compatibility_options_parse() {
@@ -1889,6 +1971,17 @@ mod tests {
                 .unwrap();
         assert_eq!((parsed.1.corefp, parsed.1.sapd), (None, None));
         assert_eq!(parsed.0.tweak.camera_plugin, None);
+        let base = [&profile[..], "--repo", &repo_text, "--tweak-arg", "--camera-most-compatible"];
+        let parsed = parse(&args(&base)).unwrap().unwrap();
+        assert_eq!(parsed.0.tweak.args, ["--camera-most-compatible"]);
+        for flag in ["--no-camera", "--no-tweaks"] {
+            let mut blocked = base.to_vec();
+            blocked.push(flag);
+            assert_eq!(
+                parse(&args(&blocked)).err().unwrap(),
+                "--camera-most-compatible requires image tweaks and the camera plug-in"
+            );
+        }
         let _ = std::fs::remove_dir_all(repo);
     }
 

@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 15:31:00 +0300
+Subject: [PATCH] Test exact attachment ordering and feedback counts
+
+An eligible target enters the feedback layout before rendering (userland
+0003). Its clear still needs a barrier. Ordered inputs may take precedence
+even on devices that support feedback, and a linear retry may retain input
+usage on both colours. Cross-pixel reads still owe global ordering.
+
+Derive the expected path from the fixture's image usage, layout and device
+features. Keep exact counts for the late layout move and the shadow path,
+and require the clear barrier when opening directly. Count the XR10 alpha
+descriptor for render-only feedback too (0032). Keep all pixel comparisons.
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index 4aefbc5df374cb6e3a7cada6e7c4f10ecfa5a10e..da82219d2cd370e5c836802264037e821b60ab2b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -4587,6 +4587,27 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+         });
+     }
+
++    /// These fixtures have one unique sampled colour, no stand-in or planes. Decide
++    /// whether its first read needs a layout move from the actual image properties,
++    /// independently of the encoder's move list and counters.
++    pub(crate) fn starts_in_feedback(device: &Device, color: &Texture) -> bool {
++        if !device.core().feedback_loop || !color.looped() {
++            return false;
++        }
++        let home = color
++            .attachment(0, 0, None, 1)
++            .expect("colour attachment")
++            .home;
++        let whole = color.whole();
++        match home {
++            vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL => {
++                whole.level_count == 1 && whole.layer_count == 1
++            }
++            _ => false,
++        }
++    }
++
+     /// A shader-read render target of `format`, `SIDE` a side and `levels` levels, at `index`.
+     pub(crate) fn readable(
+         device: &Device,
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index b2d1114d5c369b36e53a04971aacd93785242215..781ff21db9760f9d025ededec1d98b7209306030 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -11,9 +11,8 @@
+ //!   attachment it is the pass's own object.
+ //! - The device keeps the last 64 objects: past them the least recently used goes.
+ //!
+-//! Under a device cfg, on every device of the cfg's kind (lavapipe through the driver shim that
+-//! hides the loop for the form without it; a device with the loop holds no render pass object or
+-//! framebuffer):
++//! Under a device cfg, render pass objects also cover ordered inputs on devices
++//! that retain feedback as a fallback.
+ //!
+ //! - A device without the loop keeps a pass's framebuffer for its views: 200 passes over the same
+ //!   target make one, the gauge 1 at the 100th and the 200th, 0 at the device's drop.
+@@ -383,8 +382,8 @@ mod on_device {
+     use crate::render_pass::{begun, Begun, KEPT};
+     use crate::tests::command::on_device::{each_device, finished, shared_event, within, PATIENCE};
+     use crate::tests::draw::on_device::{
+-        descriptor, examples, library, pass, read, run, state, target, texels, vertices, Buffers,
+-        BLACK, BLUE, GREEN, SIDE,
++        descriptor, examples, library, pass, read, run, starts_in_feedback, state, target, texels,
++        vertices, Buffers, BLACK, BLUE, GREEN, SIDE,
+     };
+     use crate::tests::labels::Label;
+     use crate::texture::TextureObject;
+@@ -1084,8 +1083,9 @@ mod on_device {
+             );
+
+             // 3. Draw-0 in-place read: opens directly in `own_inputs` with 0 interrupts.
+-            // On feedback-loop devices, `feedback_moves` opens the cleared pass before moving the
+-            // attachment into the feedback layout, which counts 1 interruption.
++            // A cleared feedback read interrupts only for a late layout move. An
++            // attachment prepared at begin needs an in-pass barrier for the clear.
++            let early = starts_in_feedback(&device, &color);
+             let before = counters.metrics();
+             let cb = queue.command_buffer().expect("cb");
+             let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
+@@ -1112,10 +1112,17 @@ mod on_device {
+             } else if looped {
+                 assert_eq!(
+                     after.rendering_interrupts - before.rendering_interrupts,
+-                    1,
++                    u64::from(!early),
+                     "{name}: draw-0 cleared feedback-loop fetch interrupts"
+                 );
+             }
++            if uses_own || early {
++                assert_eq!(
++                    after.in_pass_barriers - before.in_pass_barriers,
++                    1,
++                    "{name}: order the clear before the draw-0 fetch"
++                );
++            }
+             assert_eq!(
+                 read(&color, 4),
+                 texels(|_, _| BLUE),

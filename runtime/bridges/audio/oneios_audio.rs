@@ -8,7 +8,9 @@
 
 #[cfg(target_os = "android")]
 mod ndk {
-    use onebridges::audio::aaudio_helper::{AAudio, AStream, StreamRequest, VolumeCalls};
+    use onebridges::audio::aaudio_helper::{
+        AAudio, AStream, AudioServices, StreamRequest, VolumeCalls, AAUDIO_ERROR_DISCONNECTED, AUDIO_SERVICE_NAMES,
+    };
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -37,10 +39,14 @@ mod ndk {
         fn AAudioStreamBuilder_setUsage(b: *mut AAudioStreamBuilder, v: i32);
         fn AAudioStreamBuilder_setContentType(b: *mut AAudioStreamBuilder, v: i32);
         fn AAudioStreamBuilder_setInputPreset(b: *mut AAudioStreamBuilder, v: i32);
+        fn AAudioStreamBuilder_setBufferCapacityInFrames(b: *mut AAudioStreamBuilder, frames: i32);
         fn AAudioStreamBuilder_openStream(b: *mut AAudioStreamBuilder, stream: *mut *mut AAudioStream) -> i32;
         fn AAudioStreamBuilder_delete(b: *mut AAudioStreamBuilder) -> i32;
         fn AAudioStream_requestStart(s: *mut AAudioStream) -> i32;
+        fn AAudioStream_requestPause(s: *mut AAudioStream) -> i32;
         fn AAudioStream_requestStop(s: *mut AAudioStream) -> i32;
+        fn AAudioStream_getState(s: *mut AAudioStream) -> i32;
+        fn AAudioStream_waitForStateChange(s: *mut AAudioStream, state: i32, next: *mut i32, timeout_ns: i64) -> i32;
         fn AAudioStream_close(s: *mut AAudioStream) -> i32;
         fn AAudioStream_write(s: *mut AAudioStream, buffer: *const c_void, frames: i32, timeout_ns: i64) -> i32;
         fn AAudioStream_read(s: *mut AAudioStream, buffer: *mut c_void, frames: i32, timeout_ns: i64) -> i32;
@@ -97,6 +103,33 @@ mod ndk {
         (p != 0).then(|| unsafe { std::mem::transmute::<usize, MmapUsed>(p) })
     }
 
+    // ---- servicemanager's look at audioserver's services (#551) -------------------------------------------------
+    type CheckService = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type DecStrong = unsafe extern "C" fn(*mut c_void);
+
+    /// libbinder_ndk's AServiceManager_checkService and AIBinder_decStrong (libbinder's ProcessState, the one
+    /// libaudioclient uses: no second binder descriptor). None on a system without them (before Android 11).
+    fn service_check() -> Option<(CheckService, DecStrong)> {
+        static F: OnceLock<(usize, usize)> = OnceLock::new();
+        let (c, d) = *F.get_or_init(|| {
+            // SAFETY: dlopen/dlsym with NUL-terminated names; the library stays loaded for the process.
+            unsafe {
+                let h = libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW);
+                if h.is_null() {
+                    return (0, 0);
+                }
+                (
+                    libc::dlsym(h, c"AServiceManager_checkService".as_ptr()) as usize,
+                    libc::dlsym(h, c"AIBinder_decStrong".as_ptr()) as usize,
+                )
+            }
+        });
+        // SAFETY: the NDK's signatures of these two functions (android/binder_manager.h, binder_ibinder.h).
+        (c != 0 && d != 0).then(|| unsafe {
+            (std::mem::transmute::<usize, CheckService>(c), std::mem::transmute::<usize, DecStrong>(d))
+        })
+    }
+
     // ---- libaudioclient's AudioSystem (fix-audio-volume) -------------------------------------------------------
     /// system/audio.h's audio_attributes_t.
     #[repr(C, packed)]
@@ -113,6 +146,9 @@ mod ndk {
     type GetMax = unsafe extern "C" fn(*const Attributes, *mut i32) -> i32;
     type SetIndex = unsafe extern "C" fn(*const Attributes, i32, u32) -> i32;
     type SetIndexMuted = unsafe extern "C" fn(*const Attributes, i32, bool, u32) -> i32;
+    /// AudioSystem::initStreamVolume(audio_stream_type_t, int indexMin, int indexMax).
+    type InitStream = unsafe extern "C" fn(u32, i32, i32) -> i32;
+    const STREAM_MUSIC: u32 = 3;
 
     #[derive(Clone, Copy)]
     struct Volume {
@@ -120,6 +156,7 @@ mod ndk {
         max: usize,
         set: usize,
         set_muted: usize,
+        init: usize,
     }
 
     fn volume() -> Volume {
@@ -145,6 +182,7 @@ mod ndk {
                 set_muted: f(
                     c"_ZN7android11AudioSystem27setVolumeIndexForAttributesERK18audio_attributes_tib15audio_devices_t",
                 ),
+                init: f(c"_ZN7android11AudioSystem16initStreamVolumeE19audio_stream_type_tii"),
             }
         })
     }
@@ -193,6 +231,48 @@ mod ndk {
             performance_mode => AAudioStream_getPerformanceMode -> i32,
             frames_written => AAudioStream_getFramesWritten -> i64,
             frames_read => AAudioStream_getFramesRead -> i64,
+        }
+        fn pause_output(&self) -> Result<bool, i32> {
+            const PAUSING: i32 = 5;
+            const PAUSED: i32 = 6;
+            // SAFETY: only the writer pauses or restarts output. Close joins it first.
+            let rc = unsafe { AAudioStream_requestPause(self.s) };
+            if rc == AAUDIO_ERROR_DISCONNECTED {
+                return Err(rc);
+            }
+            if rc != 0 {
+                return Ok(false);
+            }
+            let mut next = PAUSING;
+            // SAFETY: the stream stays live until the writer exits. Check the actual destination
+            // state, as leaving PAUSING alone also covers a disconnected device.
+            let rc = unsafe { AAudioStream_waitForStateChange(self.s, PAUSING, &mut next, 100_000_000) };
+            if rc != 0 {
+                Err(rc)
+            } else if next != PAUSED {
+                Err(AAUDIO_ERROR_DISCONNECTED)
+            } else {
+                Ok(true)
+            }
+        }
+        fn input_stopped(&self) -> bool {
+            onebridges::audio::aaudio_helper::wait_for_input_stopped(
+                std::time::Duration::from_millis(200),
+                || {
+                    // SAFETY: the reader has joined (or never started). No other thread can close this stream.
+                    unsafe { AAudioStream_getState(self.s) }
+                },
+                |state, timeout_ns| {
+                    let mut next = state;
+                    // SAFETY: as above; `next` is a valid out-pointer.
+                    let rc = unsafe { AAudioStream_waitForStateChange(self.s, state, &mut next, timeout_ns) };
+                    if rc == 0 {
+                        Ok(next)
+                    } else {
+                        Err(rc)
+                    }
+                },
+            )
         }
         fn close(&self) {
             if !self.closed.swap(true, Ordering::AcqRel) {
@@ -246,6 +326,9 @@ mod ndk {
                     AAudioStreamBuilder_setContentType(b, CONTENT_TYPE_MUSIC);
                 } else {
                     AAudioStreamBuilder_setInputPreset(b, r.input_preset);
+                    if r.capacity_frames > 0 {
+                        AAudioStreamBuilder_setBufferCapacityInFrames(b, r.capacity_frames);
+                    }
                 }
                 let mut s = std::ptr::null_mut();
                 let rc = AAudioStreamBuilder_openStream(b, &mut s);
@@ -271,7 +354,13 @@ mod ndk {
         }
         fn volume_calls(&self) -> VolumeCalls {
             let v = volume();
-            VolumeCalls { get: v.get != 0, max: v.max != 0, set: v.set != 0, set_muted: v.set_muted != 0 }
+            VolumeCalls {
+                get: v.get != 0,
+                max: v.max != 0,
+                set: v.set != 0,
+                set_muted: v.set_muted != 0,
+                init: v.init != 0,
+            }
         }
         fn volume_index(&self) -> (i32, i32) {
             let mut index = -1;
@@ -285,6 +374,48 @@ mod ndk {
             // SAFETY: as above.
             let rc = unsafe { std::mem::transmute::<usize, GetMax>(volume().max)(&MEDIA, &mut max) };
             (rc, max)
+        }
+        fn init_volume(&self) -> (i32, i32) {
+            // AudioService's maximum of STREAM_MUSIC: ro.config.media_vol_steps, else its default of 15.
+            let mut value = [0 as c_char; 92];
+            // SAFETY: a NUL-terminated name and a PROP_VALUE_MAX (92) byte value, as __system_property_get requires.
+            let n = unsafe { libc::__system_property_get(c"ro.config.media_vol_steps".as_ptr(), value.as_mut_ptr()) };
+            // SAFETY: __system_property_get NUL-terminates what it wrote.
+            let steps = (n > 0)
+                .then(|| unsafe { CStr::from_ptr(value.as_ptr()) }.to_str().ok()?.trim().parse::<i32>().ok())
+                .flatten()
+                .filter(|s| (1..=100).contains(s))
+                .unwrap_or(15);
+            // SAFETY: the function found under its mangled name (the signature it names).
+            let rc = unsafe { std::mem::transmute::<usize, InitStream>(volume().init)(STREAM_MUSIC, 0, steps) };
+            (rc, steps)
+        }
+        fn audio_services(&self) -> Option<AudioServices> {
+            let (check, dec) = service_check()?;
+            let mut there = [false; 3];
+            for (name, slot) in AUDIO_SERVICE_NAMES.iter().zip(there.iter_mut()) {
+                let Ok(cname) = std::ffi::CString::new(*name) else { continue };
+                // SAFETY: AServiceManager_checkService (API 30) with a NUL-terminated name: a binder with a strong
+                // reference of ours, or null; never waits. The reference is given back at once.
+                unsafe {
+                    let b = check(cname.as_ptr());
+                    if !b.is_null() {
+                        *slot = true;
+                        dec(b);
+                    }
+                }
+            }
+            Some(AudioServices { flinger: there[0], policy: there[1], aaudio: there[2] })
+        }
+        fn set_speaker_index_only(&self, index: i32) -> i32 {
+            let v = volume();
+            // No live mute getter once One UI stops. Even a compatibility overload on
+            // a newer device might forward an implicit false, so refuse mixed exports.
+            if v.set == 0 || v.set_muted != 0 {
+                return -libc::ENOTSUP;
+            }
+            // SAFETY: the non-null three-argument symbol above names this exact signature.
+            unsafe { std::mem::transmute::<usize, SetIndex>(v.set)(&MEDIA, index, DEVICE_OUT_SPEAKER) }
         }
         fn set_volume_index(&self, index: i32) -> i32 {
             let v = volume();

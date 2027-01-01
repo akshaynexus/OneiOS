@@ -34,6 +34,14 @@ root = "KernelSU LKM on a locked bootloader: gone after any reboot (the return's
 # running before takeover), /dev/block/zram0 12582908 KiB (~12 GiB).
 mem_total_kb = 11379712
 zram_kb = 12582908
+# [F] SM-S938B sessions zm32-zm93 (2026-12-10/11, PR #291, hosted XNU measurements): MemTotal 11113 MiB,
+# MemAvailable at xnuhost's start 8857-9270 MiB (RbinFree + RbinCached, about 397 MiB, counted in it [inference]; the
+# camera's Rbin heap takes them), ram=auto 5120-5632 MiB with ram-session-reserve=2048M. With the Camera open a session needed
+# 2970-3216 MiB beside the guest (median, most), lowest MemAvailable 502-1003 MiB with host swap-ins at most 3.2 MB/s.
+# At the lowest: unreclaimable slab +0.9-1.1 GiB and page tables +0.4-0.6 GiB (the iOS tasks' VMAs and tables), the
+# camera provider's dma-bufs (system +385, Rbin +394 MiB) and anonymous memory (+250-450 MiB).
+ram_session_reserve = "2048M"   # Measured session setting, not a native runtime override.
+fault_around = "8"   # Hosted XNU only. See docs/s25.md for the zm92 and zm94 comparison.
 
 [cpu]
 # Snapdragon 8 Elite: 8x Oryon. [F] bridgectl cpu (SM-S938B and SM-S938U): cpu0-5 capacity 765 (384000..3532800 kHz,
@@ -95,3 +103,15 @@ hals = "AIDL: health, thermal, power (v5), vibrator (+ VibratorManager), lights,
 [switch]
 stage = "/data/local/tmp/oneios"
 session_abi = 1
+
+[native_vm]
+# iOS 27 in native EL1 on Gunyah, from the Galaxy S25 stack by Cris (crisazas/OneOS branch ios; docs/gunyah.md section 9;
+# runtime/gunyah). Cris verified it on the base S25 (SM-S931B, pa1q) only. On the S25 Ultra it is an option to try, not the
+# default: the app offers the Gunyah engine marked "not tested on this phone". The S25 Ultra shares the SoC, kernel line
+# and Gunyah host modules [I]; its panel differs. Not booted on an S25 Ultra yet.
+vm_backend_default = "xnuhost"
+gunyah = "option_untested"
+gunyah_device = "/dev/gunyah"   # [I] from SM-S931B; no S25 Ultra probe of /dev/gunyah yet
+kms_planes = "split"            # 1440x3120 QHD+ needs two SDE pipes (runtime/scripts/oneios_gunyah.sh, --planes auto)
+simplefb = "1440x3120"          # runtime/scripts/oneios_gunyah.sh panel size for SM-S938*
+guest_resolution = "1179x2556"  # the same @3x iOS framebuffer as on the base S25, scaled by the SDE planes

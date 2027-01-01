@@ -34,6 +34,9 @@ fn full_files() -> Vec<AddonFile> {
     let manager = signed_macho("org.oneios.test.oneios-init", MH_EXECUTE, true, b"oneios-init").0;
     files.push((addon::SERVICE_MANAGER.into(), 0o755, manager));
     files.push(("oneios/sapd/sapd-ios".into(), 0o755, b"sapd-ios binary".to_vec()));
+    files.push((format!("oneios/sapd/{}", oneios_sapd::ANISETTE_DAEMON), 0o755, b"oneios-anisetted binary".to_vec()));
+    files.push((format!("oneios/sapd/{}", oneios_sapd::FAIRPLAYD_DAEMON), 0o755, b"oneios-fairplayd binary".to_vec()));
+    files.push((format!("oneios/sapd/{}", oneios_sapd::AOSKIT_REL), 0o644, b"aoskit nac slice".to_vec()));
     for name in oneios_sapd::ASSET_NAMES {
         files.push((
             format!("oneios/sapd/{}/{name}", oneios_sapd::SAPD_ASSETS_DIR),
@@ -275,6 +278,62 @@ fn a_kill_switch_in_the_config() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #468. The updater uses the existing conf row to decide whether it may repair a missing native kit.
+#[test]
+fn native_sapd_boot_switches_follow_the_effective_config() {
+    let root = tmp("native-sapd-switches");
+    for key in ["oneios-service-addon", "oneios-sapd-inject", "sheng-gpu-addon"] {
+        conf(&root, "image/xnuhost.conf", &format!("boot-args-add={key}=0\n"));
+        conf(&root, "config/xnuhost.conf", "engine=ikernel\n");
+        let items = scan(&root).unwrap();
+        assert_eq!(state_of(&items, "conf"), State::Missing);
+        assert_eq!(detail_of(&items, "conf"), format!("kill-switch: {key}=0 in image/xnuhost.conf"));
+        conf(&root, "config/xnuhost.conf", &format!("boot-args={key}=1\n"));
+        assert_eq!(state_of(&scan(&root).unwrap(), "conf"), State::Applied);
+        // A bare name blocks boot-args-add, but does not replace the last explicit value.
+        conf(&root, "config/xnuhost.conf", &format!("boot-args={key}=0 {key}\n"));
+        assert_eq!(state_of(&scan(&root).unwrap(), "conf"), State::Missing);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn disabled_sapd_sidecar_is_an_opt_out_even_with_a_downloaded_kit() {
+    let mut files = full_files();
+    files.retain(|(name, _, _)| name != "oneios/enabled/sapd");
+    let root = image_stage("disabled-sapd", &files, &hashes_of(&files));
+    conf(&root, "sapd-kit/sapd-ios", "already fetched");
+    conf(&root, "sapd-kit/oneios-anisetted", "already fetched");
+    conf(&root, "sapd-kit/oneios-fairplayd", "already fetched");
+    conf(&root, "sapd-kit/sapd-home/fp-engines/AOSKit_x86_64", "already fetched");
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "conf"), State::Missing);
+    assert!(detail_of(&items, "conf").contains("oneios/enabled/sapd"));
+    assert_eq!(state_of(&items, "sapd-service"), State::Missing);
+    assert_eq!(state_of(&items, "sapd-assets"), State::Unknown);
+    assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), IDS);
+
+    // A GPU-only sidecar carries no owner decision about the native kit.
+    files.retain(|(name, _, _)| name.starts_with("addons/"));
+    std::fs::write(root.join("image/kernel.kc.gpuaddon"), addon::pack(&files).unwrap()).unwrap();
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "conf"), State::Applied);
+    assert_eq!(state_of(&items, "sapd-service"), State::Applied);
+
+    // --disable-sapd writes the same configuration without its marker into a staged overlay.
+    conf(&root, "image/overlay/userland/sapd/oneios/services.d/sapd.conf", "disabled");
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "conf"), State::Missing);
+    assert!(detail_of(&items, "conf").contains("image/overlay/userland/sapd"));
+    assert_eq!(state_of(&items, "sapd-service"), State::Missing);
+    // An explicitly enabled image sidecar remains authoritative over the overlay.
+    std::fs::write(root.join("image/kernel.kc.gpuaddon"), addon::pack(&full_files()).unwrap()).unwrap();
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "conf"), State::Applied);
+    assert_eq!(state_of(&items, "sapd-service"), State::Applied);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A kill-switch in the image set's own `image/xnuhost.conf`, which xnuhost reads as well, is reported with its file.
 #[test]
 fn a_kill_switch_in_the_image_sets_own_conf() {
@@ -350,11 +409,116 @@ fn the_boot_evidence_of_the_newest_session_log() {
     assert_eq!(state_of(&items, "boot"), State::Applied);
     assert!(detail_of(&items, "boot").contains("session/xnuhost.log"));
     assert!(detail_of(&items, "boot").contains("fairplay"));
-    // a log without any of the three lines
+    // a log without any expected lines
     std::fs::write(session.join("xnuhost.log"), "kernel: 24A446\nlaunchd: started\n").unwrap();
     let items = scan(&root).unwrap();
     assert_eq!(state_of(&items, "boot"), State::Missing);
-    assert!(detail_of(&items, "boot").contains("none of the three lines"));
+    assert!(detail_of(&items, "boot").contains("none of the expected boot lines"));
+    // native iKernel SAPD boot evidence
+    std::fs::write(
+        session.join("xnuhost.log"),
+        "ikernel: sapd: sapd-native: ready (staged kit): org.oneios.sapd and Mescal client mounted read-only\n\
+         ikernel: sapd: Mescal client requested for /Applications/Weather.app/Weather\n",
+    )
+    .unwrap();
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "boot"), State::Applied);
+    assert!(detail_of(&items, "boot").contains("ikernel-sapd"));
+    assert!(detail_of(&items, "boot").contains("ikernel-mescal"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A 24C69 iKernel-only stage without `kernel.kc.gpuaddon` recognizes SAPD staged in `sapd-kit/` or
+/// `image/overlay/userland/sapd/`.
+#[test]
+fn native_ikernel_24c69_stage_reports_sapd_kit_and_overlay() {
+    let root = tmp("ikernel-24c69");
+    std::fs::create_dir_all(root.join("image")).unwrap();
+    std::fs::write(root.join("image/manifest.json"), "{\"build\": \"24C69\", \"files\": []}\n").unwrap();
+    conf(&root, "config/xnuhost.conf", "engine=ikernel\n");
+    let before = scan(&root).unwrap();
+    assert_eq!(state_of(&before, "conf"), State::Applied);
+    assert_eq!(state_of(&before, "addon"), State::Missing);
+    for id in ["sapd-service", "sapd-mescal", "sapd-assets"] {
+        assert_eq!(state_of(&before, id), State::Unknown);
+    }
+    let kit = root.join("sapd-kit");
+    std::fs::create_dir_all(kit.join("lib")).unwrap();
+    std::fs::create_dir_all(kit.join(oneios_sapd::SAPD_ASSETS_DIR)).unwrap();
+    std::fs::write(kit.join(oneios_sapd::SAPD_DAEMON), b"sapd-ios").unwrap();
+    std::fs::write(kit.join(oneios_sapd::MESCAL_DYLIB), b"mescal").unwrap();
+    for name in oneios_sapd::ASSET_NAMES {
+        std::fs::write(kit.join(oneios_sapd::SAPD_ASSETS_DIR).join(name), b"asset").unwrap();
+    }
+    // A pre-v0.1.115 sapd-kit without oneios-anisetted flags sapd-service as Missing so the app refreshes it.
+    let stale = scan(&root).unwrap();
+    assert_eq!(state_of(&stale, "sapd-service"), State::Missing);
+    assert!(detail_of(&stale, "sapd-service").contains("oneios-anisetted"));
+    assert_eq!(state_of(&stale, "sapd-mescal"), State::Applied);
+    assert_eq!(state_of(&stale, "sapd-assets"), State::Applied);
+
+    std::fs::write(kit.join(oneios_sapd::ANISETTE_DAEMON), b"oneios-anisetted").unwrap();
+    // Missing oneios-fairplayd also flags sapd-service as Missing.
+    let stale_fp = scan(&root).unwrap();
+    assert_eq!(state_of(&stale_fp, "sapd-service"), State::Missing);
+    assert!(detail_of(&stale_fp, "sapd-service").contains("oneios-fairplayd"));
+    std::fs::write(kit.join(oneios_sapd::FAIRPLAYD_DAEMON), b"oneios-fairplayd").unwrap();
+    // Missing AOSKit NAC slice also flags sapd-service as Missing so OneOS refreshes the kit atomically.
+    let stale_nac = scan(&root).unwrap();
+    assert_eq!(state_of(&stale_nac, "sapd-service"), State::Missing);
+    assert!(detail_of(&stale_nac, "sapd-service").contains("oneios-anisetted"));
+
+    let nac_path = kit.join(oneios_sapd::AOSKIT_REL);
+    std::fs::create_dir_all(nac_path.parent().unwrap()).unwrap();
+    std::fs::write(&nac_path, b"aoskit").unwrap();
+    let items = scan(&root).unwrap();
+    for id in ["sapd-service", "sapd-mescal", "sapd-assets"] {
+        assert_eq!(state_of(&items, id), State::Applied, "{id}: {}", detail_of(&items, id));
+        assert!(detail_of(&items, id).contains("sapd-kit"), "{id}: {}", detail_of(&items, id));
+    }
+    // Missing asset in sapd-kit reports Missing.
+    std::fs::remove_file(kit.join(oneios_sapd::SAPD_ASSETS_DIR).join("CoreFP")).unwrap();
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "sapd-assets"), State::Missing);
+    assert!(detail_of(&items, "sapd-assets").contains("CoreFP"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A legacy image sidecar without oneios-anisetted/fairplayd/NAC flags sapd-service as Missing so the app
+/// auto-fetches sapd-kit, and once sapd-kit is staged it supersedes the legacy sidecar in the report.
+#[test]
+fn legacy_image_sidecar_missing_nac_triggers_refresh_and_yields_to_staged_kit() {
+    let mut legacy = full_files();
+    legacy.retain(|(name, _, _)| {
+        !name.contains("oneios-anisetted") && !name.contains("oneios-fairplayd") && !name.contains("AOSKit_x86_64")
+    });
+    let root = image_stage("legacy-sidecar-nac", &legacy, &hashes_of(&legacy));
+    let before = scan(&root).unwrap();
+    assert_eq!(state_of(&before, "sapd-service"), State::Missing);
+    assert!(detail_of(&before, "sapd-service").contains("oneios-anisetted"));
+    assert!(detail_of(&before, "sapd-service").contains("AOSKit_x86_64"));
+    assert_eq!(state_of(&before, "sapd-mescal"), State::Applied);
+    assert_eq!(state_of(&before, "sapd-assets"), State::Applied);
+
+    let kit = root.join("sapd-kit");
+    std::fs::create_dir_all(kit.join("lib")).unwrap();
+    std::fs::create_dir_all(kit.join(oneios_sapd::SAPD_ASSETS_DIR)).unwrap();
+    std::fs::write(kit.join(oneios_sapd::SAPD_DAEMON), b"sapd-ios").unwrap();
+    std::fs::write(kit.join(oneios_sapd::ANISETTE_DAEMON), b"oneios-anisetted").unwrap();
+    std::fs::write(kit.join(oneios_sapd::FAIRPLAYD_DAEMON), b"oneios-fairplayd").unwrap();
+    std::fs::write(kit.join(oneios_sapd::MESCAL_DYLIB), b"mescal").unwrap();
+    for name in oneios_sapd::ASSET_NAMES {
+        std::fs::write(kit.join(oneios_sapd::SAPD_ASSETS_DIR).join(name), b"asset").unwrap();
+    }
+    let nac = kit.join(oneios_sapd::AOSKIT_REL);
+    std::fs::create_dir_all(nac.parent().unwrap()).unwrap();
+    std::fs::write(&nac, b"aoskit").unwrap();
+
+    let after = scan(&root).unwrap();
+    for id in ["sapd-service", "sapd-mescal", "sapd-assets"] {
+        assert_eq!(state_of(&after, id), State::Applied, "{id}: {}", detail_of(&after, id));
+        assert!(detail_of(&after, id).contains("sapd-kit"), "{id}: {}", detail_of(&after, id));
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

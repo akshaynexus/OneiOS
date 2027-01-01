@@ -1,23 +1,48 @@
-# tools/sapd
+# SAPD service
 
-The App Store's storefront-signing service, in Rust (OneiOS's port of ipatool v2.7.0's SAP engine;
-docs/sapd.md). On the iOS boot it listens on `127.0.0.1:8099` and signs the App Store / Weather chain's
-requests so the catalog can be browsed without an Apple ID.
+[Build and verify](../../docs/sapd.md#the-build) · [Guest policy](../../docs/guest-services.md#native-iphone-storefront-jobs) · [Dependencies](../../docs/references.md#account-and-store-sources)
 
-Build and everything else: `docs/sapd.md`, `oneios-tool build guest sapd`, `scripts/sapd/host-test.sh`.
-The legacy `scripts/sapd/build.sh` entry point only dispatches to the Rust build.
+[The Rust service](src/service.rs) listens on `127.0.0.1:8099`. Keep it on
+loopback. `GET /healthz` checks the listener. `GET /health` reports the
+three engines. An unavailable engine can return 503 while others work.
 
-Subcommands: `sapd serve` (the HTTP service, default), `sapd assets fetch DIR` (verify and reuse a complete
-cache of the four pinned Apple files, downloading only when it is absent or invalid).
+| Health field | Implementation and readiness |
+| --- | --- |
+| `sap` | [Storefront signer](src/signer.rs) and Mescal clients. `/readyz` reports signer readiness. |
+| `nac` | [Account engine](src/nac.rs) with AOSKit x86-64 or AppleAccount arm64e. Check `/nac/healthz` and `/nac/readyz` independently. |
+| `fairplay` | [Paired runtime](src/fairplay_rt.rs) uses matching macOS 26A434 components. `/fairplay/readyz` reports local readiness only. |
 
-**Boundary (docs/sapd.md): it signs, it does not decrypt or bypass.** Apple's servers decide what a
-signature may buy; content/install/streaming stay server-gated.
+[Engine discovery](src/engines.rs) uses the first existing directory in
+order, `ONEIOS_FP_ENGINES`, `<sapd-home>/fp-engines`,
+`/private/var/oneios/fp-engines`, then `/usr/libexec/oneios-fp-engines`.
+The default macOS flavor and the [Android flavor](src/android_sap.rs)
+have different file and ABI checks. Keep all Apple files private.
 
-The four Apple files (CoreFP, CommerceKit, CommerceCore, CoreFP.icxs) and the Unicorn build output are
-**Apple's / GPL code and are never committed** — they live only in git-ignored `out/` and `inputs/`.
-Everything in this directory is source, scripts and docs.
+## Native takeover DNS
 
-Credit: the engine is a clean Rust re-implementation of `github.com/majd/ipatool/v2@v2.7.0`
-`internal/sap` (MIT); the iOS patch in `patches/` is ipatool's; the inject libraries it pairs with
-(`inject_mescal.m`, `inject_store.c`) are `oosexgang/hakios-xnu-kernel`'s (MIT for its own work) and are
-built from a pinned hakios commit by `oneios-tool build guest sapd --component inject` (docs/references.md).
+On iOS, the native launchd job sets `SAPD_HOME=/private/var/oneios/native-sapd/sapd-home`.
+With this exact setting, sapd skips the hosted mDNSResponder wait and requests IPv4 addresses
+from iKernel through `net.idroid.resolve4` for each new connection. iKernel selects the DNS
+servers using its live resolver configuration. An empty answer or lookup error fails that attempt.
+The next warm-up retries without a cached answer or a second resolver in sapd. TLS still verifies
+the original URL hostname. Hosted XNU and host builds keep the system resolver.
+
+Build with `oneios-tool build guest sapd --component ios` and update the installed kit with the
+signed `sapd-ios` using the [kit placement instructions](../../docs/sapd.md#native-ikernel).
+The runtime package alone does not replace the installed daemon. To roll back, reinstall the
+previous kit. On the next takeover, check `/private/var/tmp/oneios-sapd.log` for
+`sapd: signer ready` and a successful signature after Wi-Fi connects, then check the catalog.
+
+Offline host tests cover multiple IPv4 addresses, empty and malformed replies, lookup errors
+and numeric addresses. The signed arm64 iOS build passed. Phone validation is pending.
+
+## Provenance
+
+OneiOS ports [ipatool](https://github.com/majd/ipatool) v2.7.0 `internal/sap`
+(MIT) to Rust. The [iOS Unicorn patch](patches/unicorn-ios.patch) is
+ipatool's. Unicorn 2.1.4 is GPL-2.0 for its own code. The pinned
+oosexgang/hakios-xnu-kernel supplies `inject_mescal.m` and `inject_store.c`
+(MIT for its own work). [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin)
+(MIT, copyright 2026 dipa-studio) supplied the `Xar::open_file_at` range
+seek. It opens the bzip2 payload without downloading skipped bytes.
+OneiOS retained its existing `SAP_HARDWARE_ID` for compatibility.

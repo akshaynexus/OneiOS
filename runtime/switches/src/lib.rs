@@ -66,6 +66,8 @@ pub enum Kind {
     Size { min: u64, max: u64 },
     /// any text shorter than max_len bytes (0: any length)
     Text { max_len: usize },
+    /// A 3GPP access point name, validated before contacting the modem.
+    Apn,
 }
 
 /// One switch of docs/switches.md.
@@ -141,6 +143,33 @@ const MIB: u64 = 1 << 20;
 /// xnuhost's TAKEOVER_STOPPABLE (config.rs; a test checks they agree).
 pub const TAKEOVER_STOPPABLE: [&str; 8] =
     ["cameraserver", "mediaextractor", "mediametrics", "media.tuner", "perfmond", "wificond", "netd", "media"];
+
+/// Valid tokens for `ikernel-features=LIST` (`name` enables, `-name` disables; last word wins).
+pub const IKERNEL_FEATURES: &[&str] = &[
+    "port-limit",
+    "-port-limit",
+    "fault-handlers",
+    "-fault-handlers",
+    "export-remap",
+    "-export-remap",
+    "queued-present",
+    "-queued-present",
+    "qos-policy",
+    "-qos-policy",
+    "compass-motion",
+    "-compass-motion",
+    "soft-pacga",
+    "-soft-pacga",
+    "home-cores",
+    "-home-cores",
+    "tsd-reads",
+    "-tsd-reads",
+    "frame-hint",
+    "-frame-hint",
+    // xnuhost's own (not passed to ikernel): iOS's process tree ahead of the GPU host in the OOM killer's order (#551).
+    "guest-oom-first",
+    "-guest-oom-first",
+];
 
 /// The switches, in the order of xnuhost's `switches:` line (takeover-stops, which the line does not have, after
 /// session-mode).
@@ -512,6 +541,16 @@ pub const SWITCHES: &[Switch] = &[
              This does not change touch power or firmware settings. 0: do not forward wake events.",
         )
     },
+    Switch {
+        line: false,
+        ..text(
+            conf("touch-rotate", Kind::Choice(&["0", "90", "180", "270"]), "0", None),
+            "Input",
+            "Touchscreen rotation (iKernel)",
+            "Clockwise degrees (0, 90, 180, 270) applied to iKernel touchscreen coordinates when the digitizer axes \
+             are rotated relative to the iOS display. 0: no rotation (default).",
+        )
+    },
     text(
         conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
         "Input",
@@ -581,8 +620,87 @@ pub const SWITCHES: &[Switch] = &[
             conf("gunyah-force", BOOL, "0", None),
             "VM",
             "Force Gunyah VM start",
-            "1: bypass host probe checks when testing Gunyah on an experimental unlocked kernel. 0: respect probe \
-             verdict (default).",
+            "1: try Gunyah again after a start that was refused or restarted the phone. Locked Galaxy S24 firmware stays \
+             blocked. 0: respect the probe (default).",
+        )
+    },
+    Switch {
+        also: &[""],
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-features", Kind::List { items: IKERNEL_FEATURES, unique: false, trim: true }, "", None),
+            "iKernel",
+            "iDroid features",
+            "Comma-separated iDroid features to disable (-name) or re-enable (name): port-limit, fault-handlers, \
+             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint. \
+             Empty leaves every feature on by default.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-realtime", BOOL, "1", Some("0")),
+            "iKernel",
+            "iKernel realtime threads",
+            "1: give threads iOS marks realtime a bounded SCHED_FIFO band (1..40, RLIMIT_RTTIME 200 ms, return guard \
+             above at FIFO 50). 0: run every iKernel thread under normal CFS.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-hdr", BOOL, "0", None),
+            "iKernel",
+            "iKernel HDR scanout",
+            "1: request negotiated BT.2020 PQ/HLG scanout on compatible DRM connectors. 0: SDR scanout (default).",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        warning: Some(
+            "Experimental opt-in for Adreno 740/750 (SM8550/SM8650) only; unsupported GPUs or a missing \
+             UniXNU/NativeMetal bundle fall back to Reims/metal2vulkan.",
+        ),
+        ..text(
+            conf("ikernel-gpu-engine", Kind::Choice(&["reims", "nativemetal"]), "reims", None),
+            "iKernel",
+            "iKernel GPU engine",
+            "reims: default Metal2Vulkan + Reims GPU host runtime (all supported GPUs). nativemetal: opt-in \
+             UniXNU/NativeMetal (direct AIR->IR3 + PM4 on KGSL) on supported Adreno 740/750 models.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        auto: Some(
+            "Automatic in Takeover on Galaxy S25 Ultra with iKernel, and on matched S24 Ultra or S25 Ultra with hosted XNU.",
+        ),
+        ..text(
+            conf("native-cellular", BOOL, "0", None),
+            "Cellular",
+            "Native cellular baseband",
+            "1: request the native Qualcomm QMUX/QRTR baseband bridge in Takeover. 0: disable it, including on S25 Ultra \
+             and when s26-cellular=1. Re-run sync-v54 after changing iKernel settings.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            conf("s26-cellular", BOOL, "0", None),
+            "Cellular",
+            "Galaxy S26 Ultra: native cellular",
+            "Experimental, Takeover only on SM-S948B (m3q / SM8850): opt in to the native baseband bridge (re-run \
+             sync-v54 after changing). 0: off (default). Explicit native-cellular=0 always wins; other devices ignore \
+             this switch.",
         )
     },
     Switch {
@@ -952,8 +1070,87 @@ pub const SWITCHES: &[Switch] = &[
             arg("oneios-appleid-compat", BOOL, "1", Some("0")),
             "iOS",
             "Apple ID & activation shims",
-            "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 for \
-             akd/accountsd/store daemons, mobileactivationd, and locationd (default, gated on each dylib existing). \
+            "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 or native \
+             iKernel SAPD staging for akd/adid/accountsd/store daemons, mobileactivationd, and locationd (default, \
+             gated on each dylib existing). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-auth-compat", BOOL, "1", Some("0")),
+            "iOS",
+            "Account-daemon shim injection (XNU)",
+            "1: at exec, inject OneiOS's Apple ID shims and allow AMFI library insertion for the account daemons \
+             (akd, adid, accountsd, cdpd, cloudd, apsd) on hosted XNU (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-store-compat", BOOL, "1", Some("0")),
+            "iOS",
+            "Store-daemon shim injection (XNU)",
+            "1: at exec, inject OneiOS's store shims and allow AMFI library insertion for the store daemons \
+             (appstored, itunesstored, amsaccountsd, AppStore) on hosted XNU (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-anisette", BOOL, "1", Some("0")),
+            "iOS",
+            "On-device Anisette/ADI provider",
+            "1: run the on-device oneios-anisetted GrandSlam Anisette/ADI provider on 127.0.0.1:6969 so Apple ID and \
+             store sign-in get Type 1 and Type 2 (AMD) headers without an external server (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-fairplay", BOOL, "1", Some("0")),
+            "iOS",
+            "Software FairPlayIOKit bridge",
+            "1: publish the software FairPlayIOKit device-identity service (native iKernel iokit/fairplay.rs; hosted \
+             0118) so adid/fairplayd get device-identity and Anisette provisioning selectors; content-key DRM is \
+             never faked (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-fp-pager", BOOL, "1", Some("0")),
+            "iOS",
+            "FairPlay kernel pager driver (XNU)",
+            "1: load the hosted XNU FairPlay pager driver (/dev/oneios_fp, kern.oneios_fp_stats) for FairPlay-backed \
+             memory mappings (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-fpdec", BOOL, "1", Some("0")),
+            "iOS",
+            "Offline FairPlay decryptor endpoint",
+            "1: expose the fpdec offline FairPlay decryptor through oneios-anisetted's /v1/fairplay endpoints \
+             (default; compiled in and available). 0: disable the endpoint.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-store-download", BOOL, "1", Some("0")),
+            "iOS",
+            "App Store free/redownload path",
+            "1: enable STDQ free-claim and STDRDL owned-redownload volumeStoreDownloadProduct handling in accountsd, \
+             appstored, itunesstored, amsaccountsd, and AppStore when SAPD and Apple ID shims are staged (default). \
              0: off.",
         )
     },
@@ -991,6 +1188,34 @@ const fn atoi(name: &'static str) -> Key {
 pub const KEYS: &[Key] = &[
     atoi("session-abi"),
     key("mode", Kind::Text { max_len: 16 }),
+    key("engine", Kind::Choice(&["xnu", "ikernel"])),
+    key("ikernel-os", Kind::Choice(&["auto", "ios", "macos"])),
+    key("ikernel-panel", Kind::Text { max_len: 16 }),
+    key("ikernel-input", Kind::Choice(&["auto", "trackpad", "touch-mouse"])),
+    path("ikernel-bin"),
+    path("ikernel-root"),
+    path("ikernel-scratch"),
+    path("ikernel-program"),
+    path("ikernel-gpu-host"),
+    path("ikernel-gpu-driver"),
+    flag("ikernel-gpu-adapt"),
+    int("ikernel-panel-port", 1024, 65534),
+    int("ikernel-ppi", 120, 1000),
+    flag("ikernel-vsync"),
+    flag("ikernel-swap-release"),
+    flag("ikernel-swap-pacing"),
+    flag("ikernel-home-grid"),
+    flag("ikernel-dynamic-island"),
+    flag("ikernel-turnip-uncompressed"),
+    key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),
+    flag("ikernel-gpu-deadline-submit"),
+    flag("ikernel-scanout-ubwc"),
+    flag("ikernel-jailbreak"),
+    flag("ikernel-tweaks"),
+    flag("ikernel-carplay"),
+    key("ikernel-carplay-display-uuid", Kind::Text { max_len: 37 }),
+    key("ikernel-log", Kind::Text { max_len: 129 }),
+    key("ikernel-log-only", Kind::Text { max_len: 129 }),
     path("runtime"),
     path("image"),
     path("data"),
@@ -1033,6 +1258,7 @@ pub const KEYS: &[Key] = &[
     atoi("height"),
     Key { also: &["0"], ..int("hz", 24, 240) },
     key("panel-fallback", Kind::Text { max_len: 0 }),
+    key("panel-rotate", Kind::Choice(&["auto", "0", "90", "270"])),
     key("scale", Kind::Choice(&["2", "3"])),
     flag("scale-fixup"),
     int("corner-radius", 0, 200),
@@ -1075,12 +1301,13 @@ pub const KEYS: &[Key] = &[
     int("perf-log", 0, 86400),
     int("spin-host", 0, 1000),
     int("spin-task", 0, 1000),
+    int("touch-rim-mm", 0, 20),
     Key { also: &["2"], ..flag("cpu-pin") },
     flag("cpu-fast-first"),
     flag("cpu-pin-core-ctl"),
     flag("wifi-cell-if-no-wifi"),
     flag("cell-iradio"),
-    flag("native-cellular"),
+    key("native-cellular-apn", Kind::Apn),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
@@ -1090,11 +1317,14 @@ pub const KEYS: &[Key] = &[
     flag("s26-gpu-refresh-budget"),
     flag("s26-gpu-blob-prep"),
     flag("s24-motion-coalesce"),
+    flag("motion-coalesce"),
     flag("gpu-frame-offload"),
+    flag("decoder-av1-seq"),
     flag("task-trim-pacing"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),
+    key("ipsw-profile", Kind::Text { max_len: 32 }),
     key("host-props", Kind::Text { max_len: 256 }),
     key("host-root", Kind::Text { max_len: 256 }),
     atoi("log-level"),
@@ -1121,6 +1351,7 @@ pub fn key_named(name: &str) -> Option<&'static Key> {
 /// A rule's kind, as the JSON names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleKind {
+    Apn,
     Bool,
     Choice,
     Int,
@@ -1184,13 +1415,30 @@ impl Rule {
                 (rule.min, rule.max) = (min.into(), max.into());
             }
             Kind::Text { max_len } => rule.max_len = max_len,
+            Kind::Apn => {
+                rule.kind = RuleKind::Apn;
+                rule.max_len = APN_LIMIT + 1;
+            }
         }
         rule
+    }
+
+    /// Actionable feedback for a known setting. Do not echo the supplied value.
+    pub fn value_error(&self, key: &str, missing: bool) -> String {
+        let problem = if missing { "needs a value" } else { "has an invalid value" };
+        if self.kind == RuleKind::Bool {
+            format!("{key} {problem}. Use {key}=1 (on) or {key}=0 (off).")
+        } else {
+            format!("{key} {problem}. Set {key} to {}.", self.describe())
+        }
     }
 
     /// The values it takes, in words (for a refusal).
     pub fn describe(&self) -> String {
         let mut text = match self.kind {
+            RuleKind::Apn => {
+                "an APN up to 100 bytes with 1 to 63 ASCII letters, digits or internal hyphens per label".to_owned()
+            }
             RuleKind::Bool if self.place == Place::BootArg => "0 or 1".to_string(),
             RuleKind::Bool => "1, yes, true, 0, no or false".to_string(),
             RuleKind::Choice => format!("one of {}", self.values.join(", ")),
@@ -1234,6 +1482,19 @@ pub fn is_word(value: &str) -> bool {
     !value.is_empty() && value.len() < 128 && !value.contains(|c: char| c.is_whitespace() || c == '=')
 }
 
+pub const APN_LIMIT: usize = 100;
+
+/// Matches the modem bridge's apn_bytes_valid in pdn.c.
+pub fn valid_apn(value: &str) -> bool {
+    value.len() <= APN_LIMIT
+        && value.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Whether `value` follows `rule`; Err says what it takes.
 pub fn check(rule: &Rule, value: &str) -> Result<(), String> {
     let refused = || Err(rule.describe());
@@ -1265,6 +1526,7 @@ pub fn check(rule: &Rule, value: &str) -> Result<(), String> {
             })
         }
         RuleKind::Size => size(value).is_some_and(|n| (rule.min..=rule.max).contains(&i128::from(n))),
+        RuleKind::Apn => valid_apn(value),
         RuleKind::Text => rule.max_len == 0 || value.len() < rule.max_len,
     };
     if ok {
@@ -1434,6 +1696,44 @@ mod tests {
         assert!(!compat.line);
         assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
         assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());
+        // AppleAuthStore integration: default-on compat boot-args with a documented off switch.
+        for name in [
+            "oneios-auth-compat",
+            "oneios-store-compat",
+            "oneios-anisette",
+            "oneios-fairplay",
+            "oneios-fp-pager",
+            "oneios-fpdec",
+            "oneios-store-download",
+        ] {
+            let s = switch(name).unwrap_or_else(|| panic!("{name} missing from SWITCHES"));
+            assert_eq!(s.place, Place::BootArg, "{name}");
+            assert_eq!(s.default, "1", "{name}");
+            assert_eq!(s.off, Some("0"), "{name}");
+            assert!(!s.line, "{name}");
+            assert!(check(&s.rule(), "0").is_ok() && check(&s.rule(), "1").is_ok(), "{name}");
+            assert!(check(&s.rule(), "yes").is_err() && check(&s.rule(), "2").is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn cellular_switches_are_opt_in_conf_booleans() {
+        for name in ["native-cellular", "s26-cellular"] {
+            let s = switch(name).unwrap_or_else(|| panic!("{name} missing from SWITCHES"));
+            assert_eq!(s.place, Place::Conf);
+            assert_eq!(s.default, "0");
+            assert_eq!(s.group, "Cellular");
+            assert!(!s.line);
+            assert!(key_named(name).is_none());
+            let rule = s.rule();
+            assert_eq!(rule.kind, RuleKind::Bool);
+            for ok in ["0", "1", "yes", "no", "true", "false"] {
+                assert!(check(&rule, ok).is_ok(), "{name}={ok}");
+            }
+            assert!(check(&rule, "auto").is_err(), "{name}=auto");
+            assert!(check(&rule, "2").is_err(), "{name}=2");
+        }
+        assert!(switch("native-cellular").unwrap().auto.is_some());
     }
 
     #[test]

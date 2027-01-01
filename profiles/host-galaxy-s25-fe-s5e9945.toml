@@ -1,0 +1,80 @@
+# Host profile for OneiOS on the Galaxy S25 FE (SM-S731*, r13s, Samsung Exynos 2400 / s5e9945, Xclipse 940).
+# Not Apple's IPSW profile. A hardware record for the port docs; no code reads it. What xnuhost does differently
+# on this phone comes from its row in runtime/bridges/hw/host_device.rs (galaxy-s25-fe, the source of truth:
+# docs/hardware.md 7h).
+#
+# Strict identity match: requires ro.product.model=SM-S731*, ro.product.device=r13s, and ro.soc.model=s5e9945
+# together so other Exynos 2400 phones (S24/S24+/S24 FE/Flip7 FE) and the documented A56 model spoof
+# (SM-S731B on a56x/s5e8855) never pick this profile. Aligned with galaxy-s24-exynos (same s5e9945 / Xclipse 940 /
+# card1 exynos-drm / 8 GB RAM): iKernel uses treble display/haptics, linear FB pitch scanout, and proactive reclaim;
+# hosted XNU stays 2D.
+#
+# Marks as in docs/s25.md and docs/port-handoff/s25-fe.md: [F] read on a phone or in a source, [I] inferred,
+# [U] unknown until a mainline boot confirms it.
+
+[host]
+name = "galaxy-s25-fe"
+label = "Galaxy S25 FE (SM-S731, Exynos 2400)"
+models = ["SM-S731"]                 # [F] SM-S731* prefix required alongside codename and SoC
+devices = ["r13s"]                   # [F] ro.product.device
+socs = ["s5e9945"]                   # [F] ro.hardware / ro.soc.model (Exynos 2400)
+platforms = ["erd9945"]              # [F] ro.board.platform
+takeover = false                     # Experimental; awaiting first mainline phone boot
+form = "bar"
+kernel = "6.1.162-android14-11"      # [F] confirmed on issue #432
+root = "[U] (rooted Android required; not a port default)"
+
+[session]
+# Experimental iKernel target aligned with galaxy-s24-exynos: iPhone18,2 iOS 27.3 (24C69) or 27.2.1 (24B156).
+# Hosted XNU stays gpu=2d.
+engine = "ikernel"
+ios_profile = "24C69"
+
+[cpu]
+# [F] Exynos 2400 ten-core cluster (1x Cortex-X4 + 5x Cortex-A720 + 4x Cortex-A520) with hardware PAC.
+topology = "x4-1 + a720-5 + a520-4"
+nvcpu_default = 8
+pac = true
+
+[memory]
+# [F] 8 GB RAM. iOS's RAM is never swapped (docs/booter.md); keep built-in ram=auto locked-RAM fit until measured.
+mem_total_gb = 8
+ram = "auto"
+
+[gpu]
+# [F] No Qualcomm /dev/kgsl-3d0 on Exynos. Samsung Xclipse 940 on Vulkan 1.3.304 (ANGLE) / sgpu amdgpu UAPI.
+# Force 2D software composition (gpu=2d) until hosted Metal / Xclipse 940 support is built and verified separately.
+chip_name = "Samsung Xclipse 940"
+vulkan = "1.3.304 (ANGLE)"
+kgsl_device = "none"
+backend = "2d"
+
+[panel]
+# [F] DRM card1-DSI-1 modes: 1080x2340@120hs, 1080x2340@60hs, 1080x2340@60phs.
+# Guest renders at 720x1560 @2x, 60 Hz for 2D CPU composition; display helper scales to the physical panel.
+drm_connector = "card1-DSI-1"
+native_resolution = "1080x2340"
+refresh_hz = 120
+fallback = "1080x2340@120"
+modes = ["1080x2340@120hs", "1080x2340@60hs", "1080x2340@60phs"]
+guest_width = 720
+guest_height = 1560
+guest_scale = 2
+guest_hz = 60
+
+[input]
+# [U] Mainline evdev paths unverified until first phone boot; never grab side keys (event0, event2, event4).
+touch = "[U] sec_touchscreen (unverified on mainline)"
+side_keys = "[U] (never grab)"
+vibrator = "[U] (unverified)"
+
+[peripherals]
+# [U] Hardware bridge status until the phone boots iOS on mainline.
+wifi_bt = "[U] (unverified)"
+audio = "[U] (unverified)"
+charger = "[U] (unverified)"
+camera = "[U] (unverified)"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1

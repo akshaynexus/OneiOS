@@ -87,6 +87,8 @@ int         qmi_client_fd(const qmi_client *c);
 // Sends the request in req (built with qmi_msg_begin ... qmi_msg_end; its transaction id is set here) and waits for
 // the response: 0 with *resp parsed in rbuf (valid while rbuf is); -ETIMEDOUT; -errno. The QMI result is not looked at.
 int         qmi_call(qmi_client *c, qmi_buf *req, qmi_buf *rbuf, qmi_msg *resp, int timeout_ms);
+// Goes on waiting for the answer to the client's last request (msg) after qmi_call gave -ETIMEDOUT; sends nothing.
+int qmi_wait_response(qmi_client *c, uint16_t msg, qmi_buf *rbuf, qmi_msg *resp, int timeout_ms);
 // qmi_call, and the result TLV checked: -EREMOTEIO with *qmi_err the QMI error when the modem refused.
 int         qmi_call_ok(qmi_client *c, qmi_buf *req, qmi_buf *rbuf, qmi_msg *resp, int timeout_ms, uint16_t *qmi_err);
 // Waits up to timeout_ms for one packet; an indication goes to the callback (returns 1), anything else is dropped (2);
@@ -142,10 +144,14 @@ typedef struct { int nslots; struct { int card_state, slot_state, logical; char 
 int qmi_uim_get_slot_status(qmi_client *c, qmi_uim_slots *out, uint16_t *qmi_err);
 
 int qmi_wds_get_packet_status(qmi_client *c, int *connection_status, uint16_t *qmi_err);   // 1 disconnected, 2 connected, 3 suspended, 4 authenticating
+int qmi_wds_get_lte_attach_apn(qmi_client *c, char *out, size_t size, uint16_t *qmi_err); // 0x0085, read-only attach APN
 typedef struct { bool have_ipv4; char profile[32], apn[64]; int pdp_type; char ipv4[16], gateway[16], mask[16], dns1[16], dns2[16]; unsigned mtu; } qmi_wds_settings;
 int qmi_wds_get_current_settings(qmi_client *c, qmi_wds_settings *out, uint16_t *qmi_err);
 typedef struct { int n; struct { int type, index; char name[32]; } p[16]; } qmi_wds_profiles;
 int qmi_wds_get_profile_list(qmi_client *c, qmi_wds_profiles *out, uint16_t *qmi_err);
+// libqmi QmiSubscriptionType: default=0, primary=1, secondary=2.
+// Internal GW indices are zero-based. Never select default for an unknown SIM.
+static inline int qmi_wds_subscription_id(int sub) { return sub == 0 || sub == 1 ? sub + 1 : -1; }
 int qmi_wds_bind_subscription(qmi_client *c, int subscription, uint16_t *qmi_err);        // 0 primary, 1 secondary: this client only
 
 int qmi_wms_get_smsc(qmi_client *c, char *out, size_t size, uint16_t *qmi_err);           // 0x0034, not in libqmi's JSON: Qualcomm's WMS_GET_SMSC_ADDRESS
@@ -208,6 +214,8 @@ int qmi_voice_decode_calls(const qmi_msg *m, qmi_voice_calls *out);
 typedef struct { uint32_t handle; uint16_t end_reason, verbose_type; int verbose_reason; bool have_reason; } qmi_wds_started;
 int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, int ip_family, qmi_wds_started *out, uint16_t *qmi_err);
 int qmi_wds_stop_network(qmi_client *c, uint32_t handle, uint16_t *qmi_err);
+// After it gave -ETIMEDOUT: the same request's late answer. A call that is already gone counts as stopped.
+int qmi_wds_stop_network_late(qmi_client *c, int timeout_ms, uint16_t *qmi_err);
 // Per client: the endpoint (type 4 = embedded, interface 1) and mux id of the rmnet link its calls use; the IP family (4 or 6).
 int qmi_wds_bind_mux_data_port(qmi_client *c, uint32_t ep_type, uint32_t iface, int mux_id, uint16_t *qmi_err);
 int qmi_wds_set_ip_family(qmi_client *c, int family, uint16_t *qmi_err);

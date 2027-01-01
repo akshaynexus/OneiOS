@@ -62,7 +62,21 @@ pub struct Config<'a> {
 }
 
 fn run_command(command: &mut Command, what: &str) -> Result<()> {
-    let status = command.status().with_context(|| format!("start {what}"))?;
+    let status = if let Some(stage) = oneios_common::progress::active_stage() {
+        oneios_common::progress::run_command_with_stage(command, &stage, true)
+    } else if !oneios_common::progress::is_cli_suppressed() {
+        let task = oneios_common::progress::TaskProgress::new(what);
+        let res = oneios_common::progress::run_command_with_progress(command, &task, true);
+        match &res {
+            Ok(s) if s.success() => task.finish(),
+            Ok(s) => task.fail(format!("{what}: {s}")),
+            Err(e) => task.fail(e.to_string()),
+        }
+        res
+    } else {
+        command.status()
+    }
+    .with_context(|| format!("start {what}"))?;
     if !status.success() {
         bail!("{what} failed ({status})");
     }
@@ -110,6 +124,17 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The AppleKeyStoreState submodule pin: `AKS_COMMIT=<40 hex>` in kernel/pins.sh.
+pub fn aks_commit(root: &Path) -> Result<String> {
+    let pins = std::fs::read_to_string(root.join("kernel/pins.sh")).context("kernel/pins.sh")?;
+    pins.lines()
+        .find_map(|line| line.strip_prefix("AKS_COMMIT="))
+        .map(str::trim)
+        .filter(|commit| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("kernel/pins.sh: missing or malformed AKS_COMMIT"))
+}
+
 fn stage_sources(root: &Path, profile: &str) -> Result<PathBuf> {
     run_command(Command::new(root.join("kernel/fetch.sh")).current_dir(root), "kernel source fetch")?;
     let unixnu = root.join("external/Droid-VM-UniXNU");
@@ -121,6 +146,31 @@ fn stage_sources(root: &Path, profile: &str) -> Result<PathBuf> {
         let mut args = vec!["submodule", "--quiet", "update", "--init", "--force", "--"];
         args.extend(modules);
         run_command(&mut git(&unixnu, &args), "UniXNU submodule checkout")?;
+    }
+    // The key store component is pinned to AKS_COMMIT (kernel/pins.sh), newer than Droid-VM-UniXNU's recorded
+    // submodule commit: fetch the pin by hash from the component's repository when the checkout is elsewhere.
+    let aks = unixnu.join("drivers/AppleKeyStoreState");
+    let aks_head = || -> Result<String> {
+        let output = git(&aks, &["rev-parse", "HEAD"]).output().context("read AppleKeyStoreState commit")?;
+        if !output.status.success() {
+            bail!("could not read AppleKeyStoreState's commit");
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    let pin = aks_commit(root)?;
+    if aks_head()? != pin {
+        run_command(
+            &mut git(&aks, &["fetch", "--quiet", "--depth", "1", "origin", &pin]),
+            "fetch AppleKeyStoreState pin",
+        )?;
+        run_command(
+            &mut git(&aks, &["checkout", "--quiet", "--detach", "FETCH_HEAD"]),
+            "checkout AppleKeyStoreState pin",
+        )?;
+    }
+    let head = aks_head()?;
+    if head != pin {
+        bail!("stage: drivers/AppleKeyStoreState is at {head}, the pin is {pin}");
     }
     for module in ["drivers/ArmCpu", "drivers/ArmDTPlatform", "kits/XnuPrelink"] {
         let path = unixnu.join(module);
@@ -204,7 +254,8 @@ fn linux_toolchain(root: &Path, jobs: usize) -> Result<PathBuf> {
     let toolchain =
         std::env::var_os("XNU_LINUX_PREFIX").map(PathBuf::from).unwrap_or_else(|| root.join("out/toolchain"));
     let layout = toolchain.join("unixnu");
-    let fresh = executable(&layout.join("CommandLineTools/usr/bin/xnu-host-cc"))
+    let fresh = executable(&layout.join("bin/xcrun"))
+        && executable(&layout.join("CommandLineTools/usr/bin/xnu-host-cc"))
         && executable(&layout.join("CommandLineTools/usr/bin/ld"))
         && !newer(&root.join("kernel/linux/unixnu-layout.sh"), &layout)
         && !newer(&root.join("kernel/linux/clang-wrapper"), &layout);
@@ -308,34 +359,6 @@ impl Driver<'_> {
         command
             .arg("./unixnu")
             .args(arguments)
-            .arg("-D")
-            .arg(self.device)
-            .arg("--out")
-            .arg(self.out)
-            .current_dir(self.unixnu)
-            .envs(self.environment.iter().cloned());
-        command
-    }
-
-    fn wrapped_build(&self, toolchain: &Path, arguments: &[OsString]) -> Command {
-        if cfg!(target_os = "macos")
-            || (executable(Path::new("/usr/bin/xcrun"))
-                && executable(Path::new("/usr/bin/plutil"))
-                && executable(Path::new("/usr/bin/codesign"))
-                && executable(Path::new("/bin/csh")))
-        {
-            return self.command(arguments);
-        }
-        let mut command = Command::new("bwrap");
-        command.args(["--dev-bind", "/", "/", "--overlay-src", "/usr/bin", "--tmp-overlay", "/usr/bin"]);
-        for shim in ["xcrun", "plutil", "codesign", "csh"] {
-            let target = Path::new("/usr/bin").join(shim);
-            if !target.exists() {
-                command.arg("--ro-bind").arg(toolchain.join("unixnu/usrbin").join(shim)).arg(target);
-            }
-        }
-        command.arg("--").arg("python3").arg("./unixnu").args(arguments);
-        command
             .arg("-D")
             .arg(self.device)
             .arg("--out")
@@ -451,7 +474,7 @@ fn build(config: &Config<'_>) -> Result<PathBuf> {
         OsString::from("-j"),
         OsString::from(config.jobs.to_string()),
     ];
-    if let Err(error) = run_command(&mut driver.wrapped_build(&toolchain, &build_args), "UniXNU hosted kernel build") {
+    if let Err(error) = run_command(&mut driver.command(&build_args), "UniXNU hosted kernel build") {
         eprintln!("build-hosted: FAILED. Logs: {}/logs", work.display());
         if let Ok(log) = std::fs::read_to_string(work.join("logs/kernel.log")) {
             for line in log
@@ -567,6 +590,13 @@ mod tests {
         let board = "# board\nos_profile = \"old\"\nname = \"oneios\"\n";
         assert_eq!(set_os_profile(board, "new").unwrap(), "# board\nos_profile = \"new\"\nname = \"oneios\"\n");
         assert!(set_os_profile("name = \"oneios\"\n", "new").is_err());
+    }
+
+    #[test]
+    fn the_aks_pin_is_read_from_pins_sh() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let commit = aks_commit(&repo).unwrap();
+        assert_eq!(commit, "25b0619fcd700be9e3d0289c7a6b7404a6f69df5");
     }
 
     #[test]

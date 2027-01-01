@@ -141,6 +141,16 @@ fn make_root(top: &Path) {
 
 /// fakeroot.signed_macho: a minimal arm64 Mach-O with an embedded signature and one SHA-256 code directory.
 fn signed_macho(identifier: &str, arm64e: bool, page_shift: u8, payload: &[u8]) -> (Vec<u8>, String) {
+    signed_with_commands(identifier, arm64e, page_shift, payload, &[&[0x32, 24, 2, 27 << 16, 27 << 16, 0]])
+}
+
+fn signed_with_commands(
+    identifier: &str,
+    arm64e: bool,
+    page_shift: u8,
+    payload: &[u8],
+    commands: &[&[u32]],
+) -> (Vec<u8>, String) {
     let mut ident = identifier.as_bytes().to_vec();
     ident.push(0);
     let hash_offset = 44 + ident.len() as u32;
@@ -163,14 +173,16 @@ fn signed_macho(identifier: &str, arm64e: bool, page_shift: u8, payload: &[u8]) 
     }
     superblob.extend_from_slice(&directory);
     let mut build = Vec::new();
-    for v in [0x32u32, 24, 2, 27 << 16, 27 << 16, 0] {
-        build.extend_from_slice(&v.to_le_bytes());
+    for command in commands {
+        for word in *command {
+            build.extend_from_slice(&word.to_le_bytes());
+        }
     }
     let commands_size = build.len() as u32 + 16;
     let signature_offset = 32 + commands_size + payload.len() as u32;
     let mut data = Vec::new();
     let subtype = if arm64e { 0x8000_0002u32 } else { 0 };
-    for v in [0xFEEDFACFu32, 0x0100000C, subtype, 2, 2, commands_size, 0, 0] {
+    for v in [0xFEEDFACFu32, 0x0100000C, subtype, 2, commands.len() as u32 + 1, commands_size, 0, 0] {
         data.extend_from_slice(&v.to_le_bytes());
     }
     data.extend_from_slice(&build);
@@ -1086,6 +1098,49 @@ fn sealed_the_camera_plugin_goes_to_the_mediacapture_view() {
 }
 
 #[test]
+fn sealed_camera_compatible_format_seeds_only_a_missing_choice() {
+    const PATH: &str = "mobile/Library/Preferences/com.apple.camera.plist";
+    const FORMAT: &str = "CAMUserPreferenceCaptureEncodingBehavior";
+    const MIGRATION: &str = "CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade";
+    let mut c = Case::new("camera-format");
+    let file = c.data.join(PATH);
+    let folder = c.top.join("camera");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("H9ISP.mediacapture"), signed("com.oneios.H9ISP").0).unwrap();
+    let f = folder.to_str().unwrap();
+    c.apply_fails(&["--camera-plugin", f, "--camera-most-compatible"]); // fixture's unsupported 24A999 build
+    put(&c.root.join("System/Library/CoreServices/SystemVersion.plist"), &version_plist("24A446", "27.0.1"));
+    c.apply_fails(&["--camera-most-compatible"]);
+    c.apply_fails(&["--camera-plugin", f, "--camera-most-compatible", "--only", "version"]);
+    assert_eq!(fs::read_dir(&c.data).unwrap().count(), 0, "invalid flags must fail before modifying the Data tree");
+    assert!(!c.out.exists(), "invalid flags must not create output");
+    c.apply(&["--camera-plugin", f]);
+    assert!(!file.exists(), "normal image builds leave Camera formats alone");
+
+    let args = ["--camera-plugin", f, "--camera-most-compatible"];
+    c.apply(&args);
+    let fresh = read_plist(&c.data, PATH);
+    assert!(matches!(fresh.get(FORMAT), Some(P::Int(1))));
+
+    let mut prefs = P::dict();
+    prefs.set("UnrelatedCameraSetting", P::Bool(true));
+    fs::write(&file, plist::dumps_binary(&prefs).unwrap()).unwrap();
+    c.apply(&args);
+    let seeded = read_plist(&c.data, PATH);
+    assert!(matches!(seeded.get(FORMAT), Some(P::Int(1))));
+    assert!(matches!(seeded.get(MIGRATION), Some(P::Bool(true))));
+    assert!(matches!(seeded.get("UnrelatedCameraSetting"), Some(P::Bool(true))));
+    assert_eq!(str_of(&c.entry("data", PATH), "mode"), "0600");
+    let mut explicit = seeded;
+    explicit.set(FORMAT, P::Int(0));
+    explicit.set(MIGRATION, P::Bool(false));
+    let saved = plist::dumps_binary(&explicit).unwrap();
+    fs::write(&file, &saved).unwrap();
+    c.apply(&args);
+    assert_eq!(fs::read(&file).unwrap(), saved, "never rewrite an existing choice or migration marker");
+}
+
+#[test]
 fn sealed_the_app_cryptex_is_carried_on_the_data_volume() {
     let mut c = Case::new("appos");
     let appos = c.top.join("appos");
@@ -1190,6 +1245,49 @@ fn sealed_refusals() {
     c.root = empty;
     c.apply_fails(&[]);
     assert!(c.log.contains("not an iOS root"), "{}", c.log);
+}
+
+#[test]
+fn sealed_listed_builds_24b156_and_24c69_apply_without_any_version() {
+    // Issue #442: iOS 27.3 (24C69) and iOS 27.2.1 (24B156) are listed in device-iphone18,2.toml [builds], so
+    // `make-image`'s tweaks step accepts them without `--any-version`.
+    for (build, version, scale_offset) in [("24B156", "27.2.1", "0x3f9d6f4"), ("24C69", "27.3", "0x3fd8e44")] {
+        let mut c = Case::new(&format!("listed-{build}"));
+        fs::write(c.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist(build, version))
+            .unwrap();
+        c.apply(&[]);
+        let report = fs::read_to_string(c.out.join("report.txt")).unwrap();
+        assert!(
+            report.contains(&format!(
+                "kept      version: iPhone OS {version} ({build}), a build the device profile lists"
+            )),
+            "{report}"
+        );
+        let contract = c.contract();
+        assert_eq!(str_of(&contract, "build"), build);
+        assert!(
+            str_of(contract.get("display").unwrap(), "scale_note").contains(scale_offset),
+            "scale_note should cite {build}'s QuartzCore offset {scale_offset}"
+        );
+    }
+
+    // Mismatched ProductVersion for a listed build is still refused without --any-version.
+    let mut bad = Case::new("listed-24C69-mismatch");
+    fs::write(bad.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist("24C69", "27.2.1"))
+        .unwrap();
+    bad.apply_fails(&[]);
+    assert!(bad.log.contains("--any-version"), "{}", bad.log);
+
+    // 24C69 also accepts --camera-most-compatible with a signed guest camera plug-in.
+    let mut cam = Case::new("listed-24C69-camera");
+    let folder = cam.top.join("camera");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("H9ISP.mediacapture"), signed("com.oneios.H9ISP").0).unwrap();
+    fs::write(cam.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist("24C69", "27.3"))
+        .unwrap();
+    cam.apply(&["--camera-plugin", folder.to_str().unwrap(), "--camera-most-compatible"]);
+    let prefs = read_plist(&cam.data, "mobile/Library/Preferences/com.apple.camera.plist");
+    assert!(matches!(prefs.get("CAMUserPreferenceCaptureEncodingBehavior"), Some(P::Int(1))));
 }
 
 #[test]
@@ -1596,6 +1694,29 @@ fn bootcheck_no_log_and_the_command() {
 }
 
 // ---------------------------------------------------------------- MachO
+
+#[test]
+fn macho_legacy_ios_version_and_unrelated_data_in_code() {
+    let legacy = [0x25, 16, 0x0009_0301, 0x000a_0000];
+    let modern = [0x32, 24, 7, 0x0011_0200, 0x0012_0000, 0];
+    let version = |commands: &[&[u32]]| {
+        let slice = macho::describe(&signed_with_commands("legacy", true, 12, b"code", commands).0).unwrap().remove(0);
+        (slice.platform, slice.minos)
+    };
+    assert_eq!(version(&[&legacy]), (Some("ios".to_owned()), Some("9.3".to_owned())));
+    assert_eq!(version(&[&[0x29, 16, 0, 0]]), (None, None));
+    let simulator = (Some("iossimulator".to_owned()), Some("17.2".to_owned()));
+    assert_eq!(version(&[&modern, &legacy]), simulator);
+    assert_eq!(version(&[&legacy, &modern]), simulator);
+}
+
+#[test]
+fn macho_rejects_truncated_version_commands() {
+    for command in [&[0x25, 8][..], &[0x25, 64, 0, 0], &[0x32, 16, 2, 0]] {
+        let data = signed_with_commands("legacy", true, 12, b"code", &[command]).0;
+        assert!(macho::describe(&data).is_err());
+    }
+}
 
 #[test]
 fn macho_the_cdhash_is_the_hash_of_the_code_directory() {

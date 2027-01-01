@@ -759,8 +759,8 @@ fn synthetic_xiaomi_mi_a3_laurel_sprout_treble_integration() {
     assert!(s24.config.contains(&"pen=auto"));
     assert!(s24.config.contains(&"encoder=auto"));
     assert!(s24.config.contains(&"session-mode=takeover"));
-    assert!(s24.config.contains(&"thermal-cap-uclamp-max=448"));
-    assert!(s24.config.contains(&"thermal-cap-dwell-ms=120000"));
+    assert!(s24.config.contains(&"thermal-cap-uclamp-max=640"));
+    assert!(s24.config.contains(&"thermal-cap-dwell-ms=30000"));
     assert_eq!(s24.env, ["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"]);
 }
 
@@ -776,4 +776,29 @@ fn dt2w_touchscreen_with_power_key_is_touchscreen_and_never_grab() {
     assert_eq!(role, InputRole::Touchscreen);
     assert!(never_grab, "DT2W touchscreen carrying KEY_POWER must remain never_grab");
     assert_eq!(side_keys, vec!["KEY_POWER"]);
+}
+
+#[test]
+fn discover_touch_names_scans_up_to_64_matches_honor_keywords_and_mt_caps() {
+    let tmp = TempDir::new("touch-discover");
+    let root = tmp.at("root");
+    // High event numbers (>= 32) and HONOR/Synaptics keywords.
+    tmp.put("root/sys/class/input/event0/device/name", "gpio-keys\n");
+    tmp.put("root/sys/class/input/event35/device/name", "thp\n");
+    tmp.put("root/sys/class/input/event42/device/name", "ts_kit\n");
+    tmp.put("root/sys/class/input/event50/device/name", "honor_ts_main\n");
+    tmp.put("root/sys/class/input/event63/device/name", "syna_tcm\n");
+    assert_eq!(discover_touch_names(&root), vec!["thp", "ts_kit", "honor_ts_main", "syna_tcm"]);
+
+    // Unrecognized vendor name that advertises ABS_MT_POSITION_X (53) + ABS_MT_POSITION_Y (54) in capabilities/abs.
+    let root2 = tmp.at("root2");
+    tmp.put("root2/sys/class/input/event12/device/name", "custom_panel_ic\n");
+    tmp.put("root2/sys/class/input/event12/device/capabilities/abs", "60000000000000\n");
+    // 32-bit two-word format for ABS_MT_POSITION_X/Y (bits 21 and 22 of upper 32-bit word).
+    tmp.put("root2/sys/class/input/event44/device/name", "custom_panel_32\n");
+    tmp.put("root2/sys/class/input/event44/device/capabilities/abs", "600000 00000000\n");
+    // Non-MT ABS_X/ABS_Y device must not match.
+    tmp.put("root2/sys/class/input/event15/device/name", "joystick_only\n");
+    tmp.put("root2/sys/class/input/event15/device/capabilities/abs", "3\n");
+    assert_eq!(discover_touch_names(&root2), vec!["custom_panel_ic", "custom_panel_32"]);
 }

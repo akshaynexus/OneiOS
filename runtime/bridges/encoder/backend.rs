@@ -11,7 +11,17 @@
 //! 10-bit pictures (2026-11-23): the guest sends iOS's 10-bit surfaces (x420, xf20) as P010. A backend codes them as
 //! HEVC Main10 when its encoder offers Main10 at that size, and else as 8-bit (each sample's high byte, NV12): the
 //! session says which ([`Coding`]).
-use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+
+/// OCDC and helper OPEN reserve this for the AVConference video-range
+/// screen stream. VideoToolbox and V4L2 numeric GOPs fit a signed int.
+pub const AIRPLAY_SCREEN_GOP: u32 = u32::MAX - 1;
+
+/// OCDC and helper OPEN reserve this for iPhone `airplayd`'s low-latency
+/// H.264 display stream (`ftvc`, iDroid mode 11: BT.709, CBR with VBR
+/// fallback, 2.5-5.5 Mbps, 30 fps operating rate, 5 s fallback IDR).
+/// VideoToolbox and V4L2 numeric GOPs fit a signed int.
+pub const AIRPLAY_DISPLAY_AVC_GOP: u32 = u32::MAX - 2;
 
 /// Rate control mode for an encoder session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,7 +57,8 @@ pub struct EncoderConfig {
     pub bitrate_bps: u32,
     /// Keyframe interval in frames (`V4L2_CID_MPEG_VIDEO_GOP_SIZE` / `V4L2_CID_MPEG_VIDEO_H264_I_PERIOD`).
     /// `None` = backend default; `Some(0)` or `Some(1)` = all-intra (`i-frame-interval = 0`); `Some(n)` = GOP of `n`
-    /// frames.
+    /// frames. [`AIRPLAY_SCREEN_GOP`] leaves keyframe timing to the sender; [`AIRPLAY_DISPLAY_AVC_GOP`] selects the
+    /// low-latency H.264 display profile (5 s fallback IDR).
     pub gop_frames: Option<u32>,
     /// Frames per second (`VIDIOC_S_PARM` `timeperframe`), 0 = backend default (30).
     pub fps: u32,
@@ -76,6 +87,31 @@ impl EncoderConfig {
             || self.fps > 0
             || codec == MEDIA_PIXFMT_H264
     }
+
+    /// Whether this session selects the dedicated low-latency H.264 display profile
+    /// (iDroid mode 11) for iPhone `airplayd` (`ftvc`).
+    pub fn is_airplay_display_avc(&self, codec: u32) -> bool {
+        codec == MEDIA_PIXFMT_H264
+            && self.gop_frames == Some(AIRPLAY_DISPLAY_AVC_GOP)
+            && self.bitrate_mode != BitrateMode::Cq
+    }
+
+    /// [`EncoderConfig::is_streaming`] for a session of `width` x `height`: also an HEVC session that set nothing (the
+    /// guest's VideoToolbox host sends no control) whose picture is a camera recording's (1280x720, 1920x1080,
+    /// 3840x2160, and a Live Photo's 1440x1080 and 1920x1440, either way up). CMPhoto's HEIC stills come as 512x512 tiles
+    /// and keep the still-image settings. A recording with those settings has every frame an IDR at quality 90: far
+    /// above a recording's rate at 4K (a guess from the settings, not measured on the phone).
+    pub fn is_streaming_at(&self, codec: u32, width: u32, height: u32) -> bool {
+        self.is_streaming(codec)
+            || (codec == MEDIA_PIXFMT_HEVC && *self == EncoderConfig::default() && video_size(width, height))
+    }
+}
+
+/// A camera recording's picture size (either way up): 1280x720, 1920x1080, 3840x2160, and a Live Photo's 1440x1080 and
+/// 1920x1440.
+pub fn video_size(width: u32, height: u32) -> bool {
+    let (long, short) = (width.max(height), width.min(height));
+    matches!((long, short), (1280, 720) | (1920, 1080) | (3840, 2160) | (1440, 1080) | (1920, 1440))
 }
 
 /// What a poll gave: `bytes` of one coded access unit (0: none ready yet), whether it is a keyframe, its pts, and
@@ -130,6 +166,11 @@ pub trait Session: Send {
     fn drain(&mut self) -> Result<(), i32>;
     /// One coded access unit, Annex-B (start codes), into `buf`, or an errno.
     fn poll(&mut self, buf: &mut [u8]) -> Result<Polled, i32>;
+    /// The helper also needs to know if this is a standalone codec configuration.
+    /// It forwards those bytes, but the submitted picture is still outstanding.
+    fn poll_with_config(&mut self, buf: &mut [u8]) -> Result<(Polled, bool), i32> {
+        self.poll(buf).map(|unit| (unit, false))
+    }
     /// How this session codes its pictures.
     fn coding(&self) -> Coding {
         Coding::Eight
@@ -147,6 +188,39 @@ pub trait Session: Send {
     /// Updates the running session's target bitrate in bits/sec (e.g. `V4L2_CID_MPEG_VIDEO_BITRATE` mid-stream).
     fn set_bitrate(&mut self, _bitrate_bps: u32) -> Result<(), i32> {
         Ok(())
+    }
+}
+
+/// Why an open was refused ([`Backend::open_checked`]), so a caller knows what it may remember (issue #551: after the
+/// helper's give-up a guest asked again for the same HEVC 96x96 encoder 137 times in 5.6 s, and each open was asked of
+/// the backend and logged again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The encoder answered no to this configuration: the same open is refused again this session.
+    Config,
+    /// The encoder hung in this open, or its helper died in it (the helper was killed): the same open would hang again.
+    Hung,
+    /// Not now (a killed helper not gone yet, no free session, a helper that did not start or took no message): a
+    /// later open may work.
+    Busy,
+    /// No encoder for the rest of this session (the helper hung [`crate::backend_helper::HELPER_HANGS`] times).
+    Off,
+}
+
+impl Refusal {
+    /// The words for a log line.
+    pub fn text(self) -> &'static str {
+        match self {
+            Refusal::Config => "refused the configuration",
+            Refusal::Hung => "hung in the open",
+            Refusal::Busy => "busy",
+            Refusal::Off => "off for this session",
+        }
+    }
+
+    /// Whether the same open gets the same answer for the rest of the session (worth remembering).
+    pub fn lasting(self) -> bool {
+        self != Refusal::Busy
     }
 }
 
@@ -168,6 +242,23 @@ pub trait Backend: Send + Sync {
     ) -> Option<Box<dyn Session>> {
         let _ = config;
         self.open(codec, input, width, height)
+    }
+    /// Like [`Self::open_with_config`], saying why it was refused. Backends that do not override it say
+    /// [`Refusal::Config`] for every refusal.
+    fn open_checked(
+        &self,
+        codec: u32,
+        input: u32,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+    ) -> Result<Box<dyn Session>, Refusal> {
+        self.open_with_config(codec, input, width, height, config).ok_or(Refusal::Config)
+    }
+    /// What a refusal line may add (the helper: the Android media services that were not registered when it started,
+    /// the likely reason its MediaCodec open waited). None: nothing to add.
+    fn refusal_note(&self) -> Option<String> {
+        None
     }
     /// A guest opened a virtio-media session (a vCPU calls it): the backend may get ready for an encoder's open (the
     /// helper backend starts its helper, which loads MediaCodec then). Never waits long.
@@ -201,5 +292,21 @@ mod tests {
         assert_eq!(Coding::from_u32(Coding::Main10 as u32), Coding::Main10);
         assert_eq!(Coding::from_u32(Coding::TenAsEight as u32), Coding::TenAsEight);
         assert_eq!(Coding::from_u32(7), Coding::Eight);
+    }
+
+    #[test]
+    fn airplay_display_avc_hint_is_distinct_and_h264_only() {
+        assert_ne!(AIRPLAY_DISPLAY_AVC_GOP, AIRPLAY_SCREEN_GOP);
+        assert_ne!(AIRPLAY_DISPLAY_AVC_GOP, u32::MAX);
+        assert!(AIRPLAY_DISPLAY_AVC_GOP > i32::MAX as u32);
+        let cfg = EncoderConfig { gop_frames: Some(AIRPLAY_DISPLAY_AVC_GOP), ..Default::default() };
+        assert!(cfg.is_airplay_display_avc(MEDIA_PIXFMT_H264));
+        assert!(cfg.is_streaming(MEDIA_PIXFMT_H264));
+        assert!(!cfg.is_airplay_display_avc(MEDIA_PIXFMT_HEVC));
+        let cq = EncoderConfig { bitrate_mode: BitrateMode::Cq, ..cfg };
+        assert!(!cq.is_airplay_display_avc(MEDIA_PIXFMT_H264));
+        let screen = EncoderConfig { gop_frames: Some(AIRPLAY_SCREEN_GOP), ..Default::default() };
+        assert!(!screen.is_airplay_display_avc(MEDIA_PIXFMT_H264));
+        assert!(!screen.is_airplay_display_avc(MEDIA_PIXFMT_HEVC));
     }
 }

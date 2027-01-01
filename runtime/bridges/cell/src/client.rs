@@ -15,7 +15,7 @@ use onebridges::hal::aidl::{self, Connection, Parcel, Reader};
 use onebridges::hal::{self, SERVICE_MANAGER, SM_GET_SERVICE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 // Local binder object cookies for each callback interface (slot offset added so slot1 & slot2 stay distinct).
@@ -182,6 +182,8 @@ pub struct RadioSlotState {
     pub slot: Option<RadioSlot>,
     pub ril_connected: bool,
     pub radio_state: RadioState,
+    /// True once `rild` sent `radioStateChanged`; before it `radio_state` is only the default, not a reading.
+    pub radio_state_reported: bool,
     pub baseband_version: Option<String>,
     pub card: Option<CardStatus>,
     pub operator: Option<OperatorInfo>,
@@ -195,6 +197,19 @@ pub struct RadioSlotState {
 }
 
 impl RadioSlotState {
+    /// The radio's state as the log says it. `rild` reports it only by `radioStateChanged`, which a fresh client
+    /// may not have had yet (report 68: `radio unavailable` beside `data home, LTE-CA`): a registration in service
+    /// proves the radio on; otherwise the line says it is unreported rather than a made-up `unavailable`.
+    pub fn radio_word(&self) -> &'static str {
+        if self.radio_state_reported {
+            return self.radio_state.word();
+        }
+        match self.data_reg.as_ref().map(|r| r.reg_state) {
+            Some(RegState::RegHome | RegState::RegRoaming) => "on (registered; no radioStateChanged yet)",
+            _ => "unreported",
+        }
+    }
+
     /// One-line privacy-safe summary suitable for `xnuhost.log` or `cellctl status`.
     pub fn summary_line(&self) -> String {
         let slot_label = self.slot.map_or_else(|| "slot?".into(), |s| format!("SIM{}", s.number()));
@@ -228,7 +243,7 @@ impl RadioSlotState {
         let bb_part = self.baseband_version.as_deref().map(|b| format!("; baseband {b}")).unwrap_or_default();
         format!(
             "cell: iradio {slot_label}: radio {}; card {card_part}; data {reg_part}{op_part}{sig_part}{data_part}{bb_part}",
-            self.radio_state.word()
+            self.radio_word()
         )
     }
 }
@@ -244,6 +259,8 @@ struct DispatcherInner {
     state: RadioSlotState,
     replies: BTreeMap<i32, SolicitedReply>,
     acks_sent: u64,
+    /// The client closed: a request still waiting returns at once (the way back never waits out a timeout).
+    closed: bool,
 }
 
 impl RadioDispatcher {
@@ -254,6 +271,7 @@ impl RadioDispatcher {
                 state: RadioSlotState { slot: Some(slot), ..Default::default() },
                 replies: BTreeMap::new(),
                 acks_sent: 0,
+                closed: false,
             }),
             wake: Condvar::new(),
         })
@@ -277,6 +295,12 @@ impl RadioDispatcher {
         self.wake.notify_all();
     }
 
+    /// Wakes every waiter with [`RadioClientError::Closed`] (called by [`RadioClient::close`]).
+    pub fn on_close(&self) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        self.wake.notify_all();
+    }
+
     /// Waits on `Condvar` (zero polling!) until a solicited reply with `serial` arrives or `timeout` elapses.
     pub fn wait_reply(&self, serial: i32, timeout: Duration) -> Result<SolicitedReply, RadioClientError> {
         let deadline = Instant::now() + timeout;
@@ -287,6 +311,9 @@ impl RadioDispatcher {
             }
             if g.state.hal_died {
                 return Err(RadioClientError::HalDied);
+            }
+            if g.closed {
+                return Err(RadioClientError::Closed);
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(RadioClientError::Timeout);
@@ -395,7 +422,9 @@ impl RadioDispatcher {
                     if r.is_bad() {
                         return Err(aidl::BAD_TYPE);
                     }
-                    self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.radio_state = st;
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.state.radio_state = st;
+                    g.state.radio_state_reported = true;
                 }
                 MODEM_IND_MODEM_RESET => {
                     let _reason = r.string(128);
@@ -576,6 +605,7 @@ pub enum RadioClientError {
     RadioError(i32),
     Timeout,
     HalDied,
+    Closed,
     UnexpectedPayload,
 }
 
@@ -588,6 +618,7 @@ impl std::fmt::Display for RadioClientError {
             RadioClientError::RadioError(e) => write!(f, "rild returned RadioError {e}"),
             RadioClientError::Timeout => write!(f, "timed out waiting for rild callback"),
             RadioClientError::HalDied => write!(f, "rild binder died"),
+            RadioClientError::Closed => write!(f, "the client closed"),
             RadioClientError::UnexpectedPayload => write!(f, "unexpected response payload for serial"),
         }
     }
@@ -612,6 +643,31 @@ impl Handles {
     }
 }
 
+// The looper owns its callback, so the callback must never keep its Connection alive.
+// Holding the slot during an ACK also lets close wait out that ACK before releasing its handle.
+struct AckConnection<T>(Mutex<Weak<T>>);
+
+impl<T> AckConnection<T> {
+    fn new() -> Self {
+        Self(Mutex::new(Weak::new()))
+    }
+
+    fn set(&self, connection: &Arc<T>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(connection);
+    }
+
+    fn with(&self, f: impl FnOnce(&T)) {
+        let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(conn) = slot.upgrade() {
+            f(&conn);
+        }
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Weak::new();
+    }
+}
+
 /// Active AIDL `IRadio*` v2 client for one logical slot (`slot1` or `slot2`).
 ///
 /// Only open inside a session (when `com.android.phone` is stopped) or against a fake binder HAL in tests:
@@ -619,6 +675,7 @@ impl Handles {
 pub struct RadioClient {
     slot: RadioSlot,
     conn: Arc<Connection>,
+    ack: Arc<AckConnection<Connection>>,
     handles: Arc<Mutex<Handles>>,
     dispatcher: Arc<RadioDispatcher>,
     serial: AtomicI32,
@@ -630,11 +687,11 @@ impl RadioClient {
     pub fn open(device: Option<&str>, slot: RadioSlot) -> Result<RadioClient, RadioClientError> {
         let dispatcher = RadioDispatcher::new(slot);
         let handles: Arc<Mutex<Handles>> = Arc::default();
-        let conn_slot: Arc<Mutex<Option<Arc<Connection>>>> = Arc::default();
+        let ack = Arc::new(AckConnection::<Connection>::new());
 
         let disp_cb = Arc::clone(&dispatcher);
         let handles_cb = Arc::clone(&handles);
-        let conn_cb = Arc::clone(&conn_slot);
+        let ack_cb = Arc::clone(&ack);
         let disp_death = Arc::clone(&dispatcher);
 
         let conn = Connection::open(
@@ -642,12 +699,20 @@ impl RadioClient {
             Some(Box::new(move |obj, code, _one_way, r| {
                 let (reply, ack_domain) = disp_cb.dispatch(obj, code, r)?;
                 if let Some(domain) = ack_domain {
-                    let h = handles_cb.lock().unwrap_or_else(PoisonError::into_inner).get(domain);
-                    let c = conn_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                    if let (Some(handle), Some(conn)) = (h, c) {
-                        let _ = conn.oneway(handle, domain.ack_code(), &encode_response_ack(domain.descriptor()));
-                        disp_cb.record_ack_sent();
-                    }
+                    ack_cb.with(|conn| {
+                        let handle = handles_cb.lock().unwrap_or_else(PoisonError::into_inner).get(domain);
+                        // An incoming call can be dispatched during a synchronous transaction. Use the binder
+                        // directly, since Connection's call lock may be held by that same transaction.
+                        if let Some(handle) = handle {
+                            if conn
+                                .binder()
+                                .oneway(handle, domain.ack_code(), &encode_response_ack(domain.descriptor()))
+                                .is_ok()
+                            {
+                                disp_cb.record_ack_sent();
+                            }
+                        }
+                    });
                 }
                 Ok(reply)
             })),
@@ -660,7 +725,7 @@ impl RadioClient {
             RadioClientError::BinderOpen(format!("{path}: {}", onebridges::hal::binder::strerror(e.errno())))
         })?;
         let conn = Arc::new(conn);
-        *conn_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&conn));
+        ack.set(&conn);
 
         let bind_one = |domain: RadioDomain, resp_base: u64, ind_base: u64| -> Option<u32> {
             let desc = domain.descriptor();
@@ -693,6 +758,7 @@ impl RadioClient {
             data: bind_one(RadioDomain::Data, OBJ_DATA_RESP, OBJ_DATA_IND),
         };
         if bound.modem.is_none() && bound.sim.is_none() && bound.network.is_none() && bound.data.is_none() {
+            ack.clear();
             return Err(RadioClientError::ServiceMissing(format!(
                 "no android.hardware.radio.*/{} AIDL service registered",
                 slot.suffix()
@@ -703,6 +769,7 @@ impl RadioClient {
         Ok(RadioClient {
             slot,
             conn,
+            ack,
             handles,
             dispatcher,
             serial: AtomicI32::new(1),
@@ -815,7 +882,19 @@ impl RadioClient {
         match self.request(RadioDomain::Data, DATA_SETUP_DATA_CALL, &p, s, timeout)? {
             ResponsePayload::SetupDataCall(dc) => {
                 if dc.cause == 0 && dc.cid >= 0 {
-                    self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).insert(dc.cid);
+                    let mut owned = self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner);
+                    if self.closed.load(Ordering::Acquire) {
+                        // The reply raced close(), which already deactivated what it knew of: take this one back too.
+                        // (Its handles may be released already; then One UI's phone process reconciles the call.)
+                        drop(owned);
+                        if let Ok(handle) = self.handle(RadioDomain::Data) {
+                            let s = self.next_serial();
+                            let p = encode_deactivate_data_call(s, dc.cid, DataRequestReason::Shutdown);
+                            let _ = self.conn.oneway(handle, DATA_DEACTIVATE_DATA_CALL, &p);
+                        }
+                        return Err(RadioClientError::Closed);
+                    }
+                    owned.insert(dc.cid);
                 }
                 Ok(dc)
             }
@@ -851,11 +930,16 @@ impl RadioClient {
     /// `setResponseFunctions(null, null)`, and releases all binder handles so One UI's `com.android.phone`
     /// recovers cleanly at session return.
     pub fn close(&self) {
+        // The owned-call lock across the flag: a setupDataCall reply either lands in the list read here or sees the
+        // flag (and deactivates its call itself while the data handle is still bound).
+        let mut owned = self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner);
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.dispatcher.on_close();
         // 1. Deactivate only data calls opened by this client.
-        let cids: Vec<i32> = self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
+        let cids: Vec<i32> = std::mem::take(&mut *owned).into_iter().collect();
+        drop(owned);
         if let Ok(data_handle) = self.handle(RadioDomain::Data) {
             for cid in cids {
                 let s = self.next_serial();
@@ -863,15 +947,15 @@ impl RadioClient {
                 let _ = self.conn.oneway(data_handle, DATA_DEACTIVATE_DATA_CALL, &p);
             }
         }
-        self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).clear();
 
         // 2. Detach callbacks on every bound domain and release remote handles.
-        let mut h = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ack.clear();
+        let h = std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
         for (domain, slot_handle) in [
-            (RadioDomain::Modem, h.modem.take()),
-            (RadioDomain::Sim, h.sim.take()),
-            (RadioDomain::Network, h.network.take()),
-            (RadioDomain::Data, h.data.take()),
+            (RadioDomain::Modem, h.modem),
+            (RadioDomain::Sim, h.sim),
+            (RadioDomain::Network, h.network),
+            (RadioDomain::Data, h.data),
         ] {
             if let Some(handle) = slot_handle {
                 let clear = encode_set_response_functions(domain.descriptor(), None, None);
@@ -885,5 +969,62 @@ impl RadioClient {
 impl Drop for RadioClient {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radio_state_is_not_called_unavailable_before_rild_reports_it() {
+        // Report 68 (SM-S942W): `radio unavailable` beside `data home, LTE-CA`, the default before radioStateChanged.
+        let mut st = RadioSlotState {
+            slot: Some(RadioSlot::Slot1),
+            data_reg: Some(RegStateResult {
+                reg_state: RegState::RegHome,
+                rat: RadioTech::LteCa,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(st.radio_word(), "on (registered; no radioStateChanged yet)");
+        assert!(st.summary_line().starts_with("cell: iradio SIM1: radio on (registered; no radioStateChanged yet);"));
+        st.data_reg = None;
+        assert_eq!(st.radio_word(), "unreported");
+        st.radio_state_reported = true; // rild's own word wins, `unavailable` included
+        assert_eq!(st.radio_word(), "unavailable");
+        st.radio_state = RadioState::Off;
+        assert_eq!(st.radio_word(), "off");
+    }
+
+    #[test]
+    fn close_wakes_a_waiting_request() {
+        let d = RadioDispatcher::new(RadioSlot::Slot1);
+        let waiter = {
+            let d = Arc::clone(&d);
+            std::thread::spawn(move || d.wait_reply(7, Duration::from_secs(60)))
+        };
+        d.on_close();
+        assert_eq!(waiter.join().unwrap(), Err(RadioClientError::Closed));
+        assert_eq!(d.wait_reply(8, Duration::from_secs(60)), Err(RadioClientError::Closed));
+    }
+
+    #[test]
+    fn ack_callback_neither_owns_nor_uses_a_retired_connection() {
+        let ack = Arc::new(AckConnection::new());
+        let callback = ack.clone();
+        let owner = Arc::new(42);
+        ack.set(&owner);
+        callback.with(|connection| assert_eq!(*connection, 42));
+        assert_eq!(Arc::strong_count(&owner), 1, "the looper must not keep the connection alive");
+
+        ack.clear(); // explicit close or the post-Binder failure path in open
+        callback.with(|_| panic!("ACK on a detached connection"));
+        ack.set(&owner);
+        let connection = Arc::downgrade(&owner);
+        drop(owner);
+        assert!(connection.upgrade().is_none());
+        callback.with(|_| panic!("ACK after owner drop"));
     }
 }

@@ -9,10 +9,12 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::thread;
 
 use clap::{Parser, ValueEnum};
 use oneios_common::job;
+use oneios_common::progress::{self, StageTracker};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -22,8 +24,12 @@ const DEFAULT_VERSION: &str = "0.0.0-dev";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Profile {
+    #[value(name = "24C69", alias = "27.3")]
+    C69,
     #[value(name = "24B156")]
     B156,
+    #[value(name = "24B91034", alias = "duo")]
+    B91034,
     #[value(name = "24A446")]
     A446,
 }
@@ -31,14 +37,18 @@ enum Profile {
 impl Profile {
     fn build(self) -> &'static str {
         match self {
+            Self::C69 => "24C69",
             Self::B156 => "24B156",
+            Self::B91034 => "24B91034",
             Self::A446 => "24A446",
         }
     }
 
     fn file(self) -> &'static str {
         match self {
+            Self::C69 => "ios-27.3-iPhone18,2.toml",
             Self::B156 => "ios-27.2.1-iPhone18,2.toml",
+            Self::B91034 => "ios-27.2.1-iPhone19,4.toml",
             Self::A446 => "ios-27.0.1-iPhone18,2.toml",
         }
     }
@@ -85,6 +95,24 @@ struct Options {
     /// Build the experimental iOS 16.5 Radeon kit as an additional guest lane.
     #[arg(long)]
     with_radeon: bool,
+    /// Also assemble the separate rootless setup archive with Sileo.
+    #[arg(long)]
+    with_jailbreak: bool,
+    /// Build and stage both Rust iKernel ports, the GPU stack and 24B156 native guest services.
+    #[arg(long)]
+    with_ikernel: bool,
+    /// Include experimental software passcode support in the local iKernel package.
+    #[arg(long, requires = "with_ikernel", conflicts_with = "no_package")]
+    with_ikernel_passcode: bool,
+    /// Include experimental camera-based Face ID with the software passcode.
+    #[arg(long, requires = "with_ikernel_passcode", conflicts_with = "no_package")]
+    with_ikernel_face_id: bool,
+    /// Include the Gunyah host stack and phone setup kit in a 24A446 runtime package.
+    #[arg(long, requires = "profile", conflicts_with = "no_package")]
+    with_gunyah_guest_kit: bool,
+    /// Build Gunyah host modules directly from the verified DDK archives, without Docker.
+    #[arg(long)]
+    no_docker: bool,
     /// Omit the camera plugin from the guest kit and image.
     #[arg(long)]
     no_camera: bool,
@@ -97,9 +125,40 @@ struct Options {
     /// Omit the local FairPlay/CoreFP kit and image patch.
     #[arg(long)]
     no_fairplay: bool,
-    /// Explicitly use the legacy 624bab3 Metal bridge instead of metal2vulkan-rt.
+    /// Omit the on-device Anisette/ADI provider oneios-anisetted (+ fpdec).
+    #[arg(long)]
+    no_anisette: bool,
+    /// Metal runtime backend for xnuhost (default: UniXNU/NativeMetal).
+    #[arg(long, default_value = "nativemetal", value_parser = ["nativemetal", "rt", "624bab3"], conflicts_with_all = ["metal_rt", "no_metal_rt"])]
+    metal_runtime: String,
+    /// Explicitly select the metal2vulkan-rt + Turnip fallback instead of UniXNU/NativeMetal.
+    #[arg(long, conflicts_with = "no_metal_rt")]
+    metal_rt: bool,
+    /// Explicitly use the legacy 624bab3 Metal bridge instead of UniXNU/NativeMetal.
     #[arg(long)]
     no_metal_rt: bool,
+}
+
+impl Options {
+    fn resolved_metal_runtime(&self) -> &str {
+        if self.no_metal_rt {
+            "624bab3"
+        } else if self.metal_rt {
+            "rt"
+        } else {
+            self.metal_runtime.as_str()
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.with_ikernel && self.resolved_metal_runtime() != "nativemetal" {
+            return Err(
+                "--with-ikernel requires UniXNU/NativeMetal (--metal-runtime nativemetal) so both Reims and NativeMetal are packaged; omit --metal-rt / --no-metal-rt"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 struct Plan {
@@ -113,6 +172,9 @@ struct Plan {
     sapd: PathBuf,
     kit: PathBuf,
     radeon: PathBuf,
+    ikernel: PathBuf,
+    mac_guest: bool,
+    gunyah: PathBuf,
     image_out: PathBuf,
     runtime_stage: PathBuf,
 }
@@ -120,7 +182,11 @@ struct Plan {
 impl Plan {
     fn new(root: &Path, options: Options) -> Self {
         let build = options.profile.build();
-        let suffix = if options.no_metal_rt { "-legacy" } else { "" };
+        let suffix = match options.resolved_metal_runtime() {
+            "624bab3" => "-legacy",
+            "rt" => "-rt",
+            _ => "",
+        };
         let image_out = options.image_out.clone().unwrap_or_else(|| root.join("out/image").join(build));
         let runtime_stage = root.join("out/runtime").join(&options.package_version);
         Self {
@@ -134,6 +200,18 @@ impl Plan {
             sapd: root.join("out/sapd"),
             kit: root.join("out/kit").join(&options.package_version),
             radeon: root.join("out/metal-amd"),
+            // Separate output sets so a previous opt-in build cannot affect the default package.
+            ikernel: root.join(if options.with_ikernel_face_id {
+                crate::build_ikernel::FACE_ID_OUT
+            } else if options.with_ikernel_passcode {
+                crate::build_ikernel::PASSCODE_OUT
+            } else {
+                "out/ikernel"
+            }),
+            mac_guest: options.with_ikernel
+                && !options.no_package
+                && crate::build_ikernel::resolve_macos_sdk(root).is_ok(),
+            gunyah: root.join("out/gunyah"),
             image_out,
             runtime_stage,
             options,
@@ -218,22 +296,39 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
     if plan.options.no_fairplay {
         guest_args.push("--no-fairplay".into());
     }
-    if plan.options.no_metal_rt {
-        guest_args.push("--no-metal-rt".into());
+    if plan.options.no_anisette {
+        guest_args.push("--no-anisette".into());
+    }
+    match plan.options.resolved_metal_runtime() {
+        "624bab3" => guest_args.push("--no-metal-rt".into()),
+        "rt" => guest_args.push("--metal-rt".into()),
+        _ => {}
     }
     let guest = Lane::new("guest", jobs, guest_args);
     let helpers = Lane::new("helpers", jobs, vec!["helpers".into(), "core".into(), text(&plan.helpers)]);
 
     let runtime_or_package = if plan.options.no_package {
-        Lane::new("runtime", jobs, vec!["runtime".into(), text(&plan.runtime_stage)])
+        let mut runtime_args = vec!["runtime".into()];
+        if plan.options.with_ikernel {
+            runtime_args.push("--with-ikernel".into());
+        }
+        runtime_args.push(text(&plan.runtime_stage));
+        Lane::new("runtime", jobs, runtime_args)
     } else {
-        let mut package =
-            Lane::new("package", jobs, vec!["package".into(), "all".into(), plan.options.package_version.clone()])
-                .env("KERNEL_DIR", text(&plan.hosted_kernel))
-                .env("METAL_DIR", text(&plan.guest))
-                .env("ONEIOS_GPUADDON", text(&plan.guest.join("kernel.kc.gpuaddon")))
-                .env("REQUIRE_KERNEL", "1")
-                .env("REQUIRE_METAL", "1");
+        let mut package_args = vec!["package".into()];
+        if plan.options.with_ikernel {
+            package_args.push("--with-ikernel".into());
+        }
+        if plan.options.with_gunyah_guest_kit {
+            package_args.push("--with-gunyah".into());
+        }
+        package_args.extend(["all".into(), plan.options.package_version.clone()]);
+        let mut package = Lane::new("package", jobs, package_args)
+            .env("KERNEL_DIR", text(&plan.hosted_kernel))
+            .env("METAL_DIR", text(&plan.guest))
+            .env("ONEIOS_GPUADDON", text(&plan.guest.join("kernel.kc.gpuaddon")))
+            .env("REQUIRE_KERNEL", "1")
+            .env("REQUIRE_METAL", "1");
         if plan.options.no_camera {
             // An inherited CAMERA_DIR must not undo an explicit opt-out.
             package.remove_env.push("CAMERA_DIR");
@@ -243,14 +338,60 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         if plan.options.with_radeon {
             package = package.env("METAL_AMD_DIR", text(&plan.radeon)).env("REQUIRE_METAL_AMD", "1");
         }
+        if plan.options.with_ikernel {
+            package = package.env("IKERNEL_DIR", text(&plan.ikernel));
+        }
+        if plan.options.with_gunyah_guest_kit {
+            package = package
+                .env("GUNYAH_HOST_DIR", text(&plan.gunyah.join("host")))
+                .env("GUNYAH_LOADERS_DIR", text(&plan.gunyah.join("loaders")))
+                .env("GUNYAH_KERNEL_SEED_DIR", text(&plan.gunyah.join("kernel-seed")));
+        }
         package
     };
     let mut lanes = vec![kernel, guest, helpers];
+    if plan.options.with_jailbreak {
+        lanes.push(Lane::new("jailbreak", jobs, vec!["ikernel".into(), "jailbreak".into()]));
+    }
+    if plan.options.with_gunyah_guest_kit {
+        let mut args = vec!["gunyah".into(), "host".into(), "guest-kit".into(), "--build".into(), build.into()];
+        args.extend(crate::build_gunyah::ModuleBuilder::select(plan.options.no_docker).flag().map(str::to_owned));
+        lanes.push(Lane::new("gunyah", jobs, args).env("ONEIOS_GUNYAH_OUT", text(&plan.gunyah)));
+    }
     if plan.options.with_radeon {
         lanes.push(Lane::new(
             "radeon",
             jobs,
             vec!["guest".into(), "radeon".into(), "--out".into(), text(&plan.radeon)],
+        ));
+    }
+    if plan.options.with_ikernel && !plan.options.no_package {
+        let (gpu, mut guest) = crate::build_ikernel::runtime_parts(plan.mac_guest);
+        guest.extend(plan.options.with_ikernel_passcode.then_some(crate::build_ikernel::GuestPart::Passcode));
+        guest.extend(plan.options.with_ikernel_face_id.then_some(crate::build_ikernel::GuestPart::FaceId));
+        fn part_names<T: ValueEnum>(parts: &[T]) -> String {
+            parts
+                .iter()
+                .map(|part| part.to_possible_value().unwrap().get_name().to_owned())
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+        lanes.push(Lane::new(
+            "ikernel",
+            jobs,
+            vec![
+                "ikernel".into(),
+                "rust".into(),
+                "gpuhost".into(),
+                "gpu".into(),
+                "guest".into(),
+                "--guest-parts".into(),
+                part_names(&guest),
+                "--gpu-parts".into(),
+                part_names(&gpu),
+                "--out".into(),
+                text(&plan.ikernel),
+            ],
         ));
     }
     lanes.push(runtime_or_package);
@@ -320,6 +461,7 @@ fn command(tool: &Path, root: &Path, inputs: &Path, lane: &Lane, mode: Mode) -> 
         .env("JOBS", lane.jobs.to_string())
         .env("CARGO_BUILD_JOBS", lane.jobs.to_string())
         .env("RAYON_NUM_THREADS", lane.jobs.to_string())
+        .env("AKCODE_PROGRESS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -366,8 +508,21 @@ fn text_progress(value: &Value) -> String {
     line
 }
 
-fn emit_line(lane: &str, mode: Mode, stderr: bool, line: &str) {
+fn emit_line(
+    lane: &str,
+    mode: Mode,
+    stderr: bool,
+    line: &str,
+    stage: Option<&StageTracker>,
+    lane_handle: Option<&progress::LaneHandle>,
+) {
     if let Some(value) = transformed_progress(lane, line) {
+        if let Some(stage) = stage {
+            let _ = stage.feed_line(&format!("{PROGRESS}{value}"));
+        }
+        if let Some(lh) = lane_handle {
+            progress::apply_build_progress_json(lh, &value);
+        }
         match mode {
             Mode::Json => {
                 let _ = writeln!(io::stderr().lock(), "{PROGRESS}{value}");
@@ -379,6 +534,12 @@ fn emit_line(lane: &str, mode: Mode, stderr: bool, line: &str) {
             Mode::Off => {}
         }
         return;
+    }
+    if let Some(stage) = stage {
+        let _ = stage.feed_line(line);
+    }
+    if let Some(lh) = lane_handle {
+        let _ = lh.feed_line(line);
     }
     if matches!(mode, Mode::Bars) {
         crate::build_bars::shared().line(lane, stderr, line);
@@ -392,7 +553,14 @@ fn emit_line(lane: &str, mode: Mode, stderr: bool, line: &str) {
     let _ = if stderr { io::stderr().lock().flush() } else { io::stdout().lock().flush() };
 }
 
-fn stream_output<R: Read>(reader: R, lane: &'static str, mode: Mode, stderr: bool) {
+fn stream_output<R: Read>(
+    reader: R,
+    lane: &'static str,
+    mode: Mode,
+    stderr: bool,
+    stage: Option<Arc<StageTracker>>,
+    lane_handle: Option<progress::LaneHandle>,
+) {
     let mut reader = BufReader::new(reader);
     let mut bytes = Vec::new();
     loop {
@@ -403,7 +571,7 @@ fn stream_output<R: Read>(reader: R, lane: &'static str, mode: Mode, stderr: boo
                 while matches!(bytes.last(), Some(b'\n' | b'\r')) {
                     bytes.pop();
                 }
-                emit_line(lane, mode, stderr, &String::from_utf8_lossy(&bytes));
+                emit_line(lane, mode, stderr, &String::from_utf8_lossy(&bytes), stage.as_deref(), lane_handle.as_ref());
             }
             Err(error) => {
                 let _ = writeln!(io::stderr().lock(), "[{lane}] could not read child output: {error}");
@@ -413,15 +581,33 @@ fn stream_output<R: Read>(reader: R, lane: &'static str, mode: Mode, stderr: boo
     }
 }
 
-fn run_lane(tool: &Path, root: &Path, inputs: &Path, lane: Lane, mode: Mode) -> Result<(), String> {
+fn run_lane(
+    tool: &Path,
+    root: &Path,
+    inputs: &Path,
+    lane: Lane,
+    mode: Mode,
+    stage: Option<Arc<StageTracker>>,
+    lane_handle: Option<progress::LaneHandle>,
+) -> Result<(), String> {
     println!("build all: starting {} ({} jobs)", lane.name, lane.jobs);
+    if let Some(lh) = &lane_handle {
+        lh.set_detail(format!("starting ({} jobs)", lane.jobs));
+    }
     let mut child =
         command(tool, root, inputs, &lane, mode).spawn().map_err(|error| format!("could not start: {error}"))?;
+    if let Some(lh) = &lane_handle {
+        lh.set_pid(child.id());
+    }
     let stdout = child.stdout.take().expect("piped child stdout");
     let stderr = child.stderr.take().expect("piped child stderr");
     let name = lane.name;
-    let out = thread::spawn(move || stream_output(stdout, name, mode, false));
-    let err = thread::spawn(move || stream_output(stderr, name, mode, true));
+    let out_stage = stage.clone();
+    let err_stage = stage;
+    let out_lh = lane_handle.clone();
+    let err_lh = lane_handle.clone();
+    let out = thread::spawn(move || stream_output(stdout, name, mode, false, out_stage, out_lh));
+    let err = thread::spawn(move || stream_output(stderr, name, mode, true, err_stage, err_lh));
     let status = child.wait().map_err(|error| format!("wait: {error}"))?;
     if out.join().is_err() || err.join().is_err() {
         return Err("an output reader panicked".into());
@@ -430,9 +616,16 @@ fn run_lane(tool: &Path, root: &Path, inputs: &Path, lane: Lane, mode: Mode) -> 
         crate::build_bars::shared().finish(name);
     }
     if status.success() {
+        if let Some(lh) = &lane_handle {
+            lh.finish();
+        }
         Ok(())
     } else {
-        Err(status_text(status))
+        let err = status_text(status);
+        if let Some(lh) = &lane_handle {
+            lh.fail(err.clone());
+        }
+        Err(err)
     }
 }
 
@@ -452,12 +645,31 @@ fn wait_for_lanes(
     inputs: &Path,
     lanes: Vec<Lane>,
     mode: Mode,
+    stage: Option<Arc<StageTracker>>,
+    build_reporter: Option<&progress::BuildReporter>,
 ) -> Vec<(&'static str, String)> {
+    let total = lanes.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
     thread::scope(|scope| {
         let mut tasks = Vec::new();
         for lane in lanes {
             let name = lane.name;
-            tasks.push((name, scope.spawn(move || run_lane(tool, root, inputs, lane, mode))));
+            let stage_clone = stage.clone();
+            let lane_handle = build_reporter.map(|b| b.lane(name, name));
+            let done_ref = &done;
+            tasks.push((
+                name,
+                scope.spawn(move || {
+                    let result = run_lane(tool, root, inputs, lane, mode, stage_clone.clone(), lane_handle);
+                    if result.is_ok() {
+                        let finished = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if let Some(stage) = &stage_clone {
+                            stage.set_stage_counts(finished as u64, total as u64, "lanes");
+                        }
+                    }
+                    result
+                }),
+            ));
         }
         let mut failures = Vec::new();
         for (name, task) in tasks {
@@ -471,7 +683,15 @@ fn wait_for_lanes(
     })
 }
 
-fn run_build_lanes(tool: &Path, root: &Path, inputs: &Path, lanes: Vec<Lane>, mode: Mode) -> i32 {
+fn run_build_lanes(
+    tool: &Path,
+    root: &Path,
+    inputs: &Path,
+    lanes: Vec<Lane>,
+    mode: Mode,
+    stage: Option<(&Arc<StageTracker>, usize, Option<usize>)>,
+    build_reporter: Option<&progress::BuildReporter>,
+) -> i32 {
     // Package and the SAPD kit read the kernel, guest and helper outputs. They start once the input lanes are
     // done, and run beside each other.
     let mut input_lanes = lanes;
@@ -479,7 +699,11 @@ fn run_build_lanes(tool: &Path, root: &Path, inputs: &Path, lanes: Vec<Lane>, mo
     while input_lanes.last().is_some_and(|lane| matches!(lane.name, "package" | "kit")) {
         dependents.insert(0, input_lanes.pop().expect("the last lane was just there"));
     }
-    let mut failures = wait_for_lanes(tool, root, inputs, input_lanes, mode);
+    let stage_ref = stage.map(|(s, _, _)| s);
+    if let Some((stage, input_stage_idx, _)) = stage {
+        stage.enter_stage(input_stage_idx);
+    }
+    let mut failures = wait_for_lanes(tool, root, inputs, input_lanes, mode, stage_ref.cloned(), build_reporter);
     if !failures.is_empty() {
         if !dependents.is_empty() {
             let names = dependents.iter().map(|lane| lane.name).collect::<Vec<_>>().join(", ");
@@ -489,7 +713,10 @@ fn run_build_lanes(tool: &Path, root: &Path, inputs: &Path, lanes: Vec<Lane>, mo
         return 1;
     }
     if !dependents.is_empty() {
-        failures = wait_for_lanes(tool, root, inputs, dependents, mode);
+        if let Some((stage, _, Some(dep_stage_idx))) = stage {
+            stage.enter_stage(dep_stage_idx);
+        }
+        failures = wait_for_lanes(tool, root, inputs, dependents, mode, stage_ref.cloned(), build_reporter);
     }
     if failures.is_empty() {
         0
@@ -516,7 +743,7 @@ fn input_stamp(plan: &Plan) -> PathBuf {
 }
 
 fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
-    let files = [
+    let mut files = vec![
         plan.kernel_kc.clone(),
         plan.guest.join("NativeAdrenoMetal.build.json"),
         plan.guest.join("camera/H9ISP.mediacapture"),
@@ -526,8 +753,27 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
         Path::new("out/sapd/lib/libhakios-mescal.dylib").to_path_buf(),
         Path::new("out/sapd/lib/libhakios-store.dylib").to_path_buf(),
         Path::new("out/sapd/lib/liboneios-fairplay.dylib").to_path_buf(),
+        Path::new("out/sapd/lib/liboneios-appleid.dylib").to_path_buf(),
+        Path::new("out/sapd/lib/liboneios-activation.dylib").to_path_buf(),
+        Path::new("out/sapd/lib/liboneios-location.dylib").to_path_buf(),
         plan.profile.clone(),
     ];
+    if !plan.options.no_sapd {
+        for rel in [oneios_sapd::AOSKIT_REL, oneios_sapd::AOSKIT_ZLIB_REL, oneios_sapd::APPLE_ACCOUNT_REL] {
+            let path = root.join("out/sapd").join(rel);
+            if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    if !plan.options.no_anisette && !plan.options.no_sapd {
+        for daemon in [oneios_sapd::ANISETTE_DAEMON, oneios_sapd::FAIRPLAYD_DAEMON] {
+            let path = root.join("out/sapd").join(daemon);
+            if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     for path in files {
@@ -595,7 +841,13 @@ fn reuse_image(plan: &Plan, root: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-fn image(plan: &Plan, root: &Path, tool: &Path) -> i32 {
+fn image(
+    plan: &Plan,
+    root: &Path,
+    tool: &Path,
+    stage: Option<Arc<StageTracker>>,
+    lane_handle: Option<progress::LaneHandle>,
+) -> i32 {
     let result = (|| -> Result<i32, String> {
         if reuse_image(plan, root)? {
             return Ok(0);
@@ -615,7 +867,7 @@ fn image(plan: &Plan, root: &Path, tool: &Path) -> i32 {
         let mode = crate::build_progress::mode();
         let lane_args = std::iter::once("image".to_owned()).chain(args).collect();
         let lane = Lane::new("image", thread::available_parallelism().map_or(1, usize::from), lane_args);
-        run_lane(tool, root, &plan.inputs, lane, mode)?;
+        run_lane(tool, root, &plan.inputs, lane, mode, stage, lane_handle)?;
         if target != plan.image_out {
             let previous = parent.join(format!(".{name}.previous-{}", std::process::id()));
             fs::rename(&plan.image_out, &previous)
@@ -675,6 +927,17 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         eprintln!("build all: --package-version must not be empty");
         return 2;
     }
+    if options.with_gunyah_guest_kit && crate::build_gunyah::ios_build(options.profile.build()).is_none() {
+        eprintln!("build all: the Gunyah guest kit has no kernel for this profile");
+        return 2;
+    }
+    if options.with_gunyah_guest_kit {
+        let builder = crate::build_gunyah::ModuleBuilder::select(options.no_docker);
+        if let Err(error) = crate::build_gunyah::ensure_build_dependencies(Some(builder), true, true) {
+            eprintln!("build all: {error}");
+            return 1;
+        }
+    }
     let top_level = job::jobs_given().then(job::jobs);
     let jobs = match resolve_jobs(
         options.jobs,
@@ -695,6 +958,16 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
             return 1;
         }
     };
+    if let Err(error) = options.validate() {
+        eprintln!("build all: {error}");
+        return 2;
+    }
+    if options.with_ikernel {
+        if let Err(error) = crate::build_ikernel::check_rust_ports(&root) {
+            eprintln!("build all: {error}");
+            return 1;
+        }
+    }
     let plan = Plan::new(&root, options);
     let tool = match stable_tool(&root) {
         Ok(tool) => tool,
@@ -706,22 +979,98 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
     let tool = tool.0.clone();
     let mode = crate::build_progress::mode();
 
-    if !plan.options.no_fetch {
+    let lanes = build_lanes(&plan, jobs);
+    let has_dependents = lanes.iter().any(|lane| matches!(lane.name, "package" | "kit"));
+    let mut stage_names: Vec<&str> = Vec::new();
+    let fetch_idx = (!plan.options.no_fetch).then(|| {
+        let idx = stage_names.len();
+        stage_names.push("Fetch IPSW inputs");
+        idx
+    });
+    let input_idx = stage_names.len();
+    stage_names.push("Build component lanes");
+    let dep_idx = has_dependents.then(|| {
+        let idx = stage_names.len();
+        stage_names.push("Package runtime & SAPD kit");
+        idx
+    });
+    let image_idx = (!plan.options.no_image).then(|| {
+        let idx = stage_names.len();
+        stage_names.push("Assemble & pack iOS image");
+        idx
+    });
+    let build_reporter = progress::build_reporter(
+        format!("oneios-build-all-{}", plan.options.profile.build()),
+        format!("oneios-tool · Build All ({})", plan.options.profile.build()),
+        "oneios-build-all",
+    );
+    let stage = if build_reporter.is_some() {
+        progress::stage_pipeline_milestones_only(
+            format!("OneiOS build all ({})", plan.options.profile.build()),
+            &stage_names,
+        )
+    } else {
+        progress::stage_pipeline(format!("OneiOS build all ({})", plan.options.profile.build()), &stage_names)
+    };
+
+    if let Some(idx) = fetch_idx {
+        stage.enter_stage(idx);
         let lane = fetch_lane(&plan, jobs);
-        if let Err(error) = run_lane(&tool, &root, &plan.inputs, lane, mode) {
-            report_failures(&[("fetch", error)]);
+        let fetch_lh = build_reporter.as_ref().map(|b| b.lane("fetch", "Fetch IPSW"));
+        if let Err(error) = run_lane(&tool, &root, &plan.inputs, lane, mode, Some(stage.stage().clone()), fetch_lh) {
+            report_failures(&[("fetch", error.clone())]);
+            if let Some(b) = &build_reporter {
+                b.fail(format!("fetch failed: {error}"));
+            }
+            stage.fail(format!("fetch failed: {error}"));
             return 1;
         }
     }
-    let code = run_build_lanes(&tool, &root, &plan.inputs, build_lanes(&plan, jobs), mode);
+    let code = run_build_lanes(
+        &tool,
+        &root,
+        &plan.inputs,
+        lanes,
+        mode,
+        Some((stage.stage(), input_idx, dep_idx)),
+        build_reporter.as_ref(),
+    );
     if code != 0 {
+        if let Some(b) = &build_reporter {
+            b.fail("component lane failed");
+        }
+        stage.fail("component lane failed");
         return code;
     }
-    if plan.options.no_image {
-        println!("build all: components finished (image disabled)");
-        0
+    if let Some(idx) = image_idx {
+        stage.enter_stage(idx);
+        let image_lh = build_reporter.as_ref().map(|b| b.lane("image", "Image"));
+        let image_code = image(&plan, &root, &tool, Some(stage.stage().clone()), image_lh.clone());
+        if image_code != 0 {
+            if let Some(lh) = &image_lh {
+                lh.fail("image build failed");
+            }
+            if let Some(b) = &build_reporter {
+                b.fail("image build failed");
+            }
+            stage.fail("image build failed");
+        } else {
+            if let Some(lh) = &image_lh {
+                lh.finish();
+            }
+            if let Some(b) = &build_reporter {
+                b.finish();
+            }
+            stage.finish();
+        }
+        image_code
     } else {
-        image(&plan, &root, &tool)
+        println!("build all: components finished (image disabled)");
+        if let Some(b) = &build_reporter {
+            b.finish();
+        }
+        stage.finish();
+        0
     }
 }
 
@@ -745,16 +1094,25 @@ mod tests {
         assert!(!options.no_package);
         assert!(!options.no_image);
         assert!(!options.no_pack);
+        assert!(!options.with_ikernel);
         assert!(!options.no_camera);
         assert!(!options.no_sapd);
         assert!(!options.no_kit);
         assert!(!options.no_fairplay);
+        assert!(!options.no_anisette);
         assert!(!options.no_metal_rt);
     }
 
     #[test]
-    fn parser_accepts_both_profiles_and_every_opt_out() {
-        for (word, profile) in [("24B156", Profile::B156), ("24A446", Profile::A446)] {
+    fn parser_accepts_all_profiles_and_every_opt_out() {
+        for (word, profile) in [
+            ("24C69", Profile::C69),
+            ("27.3", Profile::C69),
+            ("24B156", Profile::B156),
+            ("24A446", Profile::A446),
+            ("24B91034", Profile::B91034),
+            ("duo", Profile::B91034),
+        ] {
             let options = parse(&[
                 "--profile",
                 word,
@@ -774,6 +1132,7 @@ mod tests {
                 "--no-sapd",
                 "--no-kit",
                 "--no-fairplay",
+                "--no-anisette",
                 "--no-metal-rt",
             ])
             .unwrap();
@@ -784,7 +1143,7 @@ mod tests {
             assert_eq!(options.jobs, Some(3));
             assert!(options.no_fetch && options.no_package && options.no_image);
             assert!(options.no_pack && options.no_camera && options.no_sapd);
-            assert!(options.no_kit && options.no_fairplay && options.no_metal_rt);
+            assert!(options.no_kit && options.no_fairplay && options.no_anisette && options.no_metal_rt);
         }
         assert!(parse(&["--profile", "24C999"]).is_err());
         assert!(parse(&["--jobs", "0"]).is_err());
@@ -817,6 +1176,92 @@ mod tests {
             assert!(!lanes.iter().any(|lane| lane.name == "runtime"));
             assert_eq!(fetch_lane(&plan, jobs).jobs, jobs);
         }
+    }
+
+    #[test]
+    fn native_ddk_is_opt_in_and_only_affects_gunyah() {
+        for (flags, native) in [(&[][..], false), (&["--no-docker"][..], true)] {
+            let args = [&["--profile", "24C69", "--with-gunyah-guest-kit"][..], flags].concat();
+            let lanes = build_lanes(&Plan::new(Path::new("/repo"), parse(&args).unwrap()), 4);
+            let task = lanes.iter().find(|lane| lane.name == "gunyah").unwrap();
+            assert_eq!(task.args.iter().any(|arg| arg == "--no-docker"), native);
+            assert!(task.args.iter().any(|arg| arg == "host"));
+            assert!(task.args.iter().any(|arg| arg == "guest-kit"));
+            assert!(lanes.iter().filter(|l| l.name != "gunyah").all(|l| !l.args.iter().any(|a| a == "--no-docker")));
+        }
+        let plain = Plan::new(Path::new("/repo"), parse(&["--no-docker"]).unwrap());
+        assert!(!build_lanes(&plain, 4).iter().any(|lane| lane.name == "gunyah"));
+    }
+
+    #[test]
+    fn ikernel_runs_once_only_when_requested() {
+        let setup = Plan::new(Path::new("/repo"), parse(&["--with-jailbreak"]).unwrap());
+        assert_eq!(build_lanes(&setup, 12).iter().filter(|l| l.name == "jailbreak").count(), 1);
+        let default_plan = Plan::new(Path::new("/repo"), parse(&[]).unwrap());
+        let default_lanes = build_lanes(&default_plan, 12);
+        assert!(!default_lanes.iter().any(|lane| lane.name == "ikernel"));
+        let pkg = default_lanes.iter().find(|lane| lane.name == "package").unwrap();
+        assert!(!pkg.args.contains(&"--with-ikernel".to_owned()));
+        assert!(!pkg.env.iter().any(|(k, _)| *k == "IKERNEL_DIR"));
+
+        let mut pkg_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel"]).unwrap());
+        pkg_plan.mac_guest = false;
+        let pkg_lanes = build_lanes(&pkg_plan, 12);
+        let native: Vec<_> = pkg_lanes.iter().filter(|lane| lane.name == "ikernel").collect();
+        assert_eq!(native.len(), 1);
+        assert_eq!(
+            native[0].args,
+            [
+                "ikernel",
+                "rust",
+                "gpuhost",
+                "gpu",
+                "guest",
+                "--guest-parts",
+                "audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer,netbench",
+                "--gpu-parts",
+                "lib,driver,bundle",
+                "--out",
+                "/repo/out/ikernel"
+            ]
+        );
+        assert_eq!(native[0].jobs, 12);
+        let pkg = pkg_lanes.iter().find(|lane| lane.name == "package").unwrap();
+        assert!(pkg.args.contains(&"--with-ikernel".to_owned()));
+        assert!(pkg.env.contains(&("IKERNEL_DIR", "/repo/out/ikernel".into())));
+
+        pkg_plan.mac_guest = true;
+        let lanes = build_lanes(&pkg_plan, 12);
+        let mut native = lanes.iter().filter(|lane| lane.name == "ikernel");
+        let args = &native.next().unwrap().args;
+        assert!(native.next().is_none());
+        assert!(args.iter().any(|arg| arg.ends_with(",netbench,audio-mac,dns-mac,mac-input")));
+        assert!(args.iter().any(|arg| arg == "lib,driver,bundle,bundle-mac"));
+
+        let rt_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel", "--no-package"]).unwrap());
+        let rt_lanes = build_lanes(&rt_plan, 12);
+        assert!(!rt_lanes.iter().any(|lane| lane.name == "ikernel"));
+        let rt = rt_lanes.iter().find(|lane| lane.name == "runtime").unwrap();
+        assert_eq!(rt.args, ["runtime", "--with-ikernel", "/repo/out/runtime/0.0.0-dev"]);
+
+        assert!(parse(&["--with-ikernel"]).unwrap().validate().is_ok());
+        assert!(parse(&["--with-ikernel", "--metal-rt"]).unwrap().validate().is_err());
+        assert!(parse(&["--with-ikernel", "--no-metal-rt"]).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn ikernel_passcode_uses_the_same_guest_lane_with_separate_outputs() {
+        assert!(parse(&["--with-ikernel-passcode"]).is_err());
+        assert!(parse(&["--with-ikernel", "--with-ikernel-passcode", "--no-package"]).is_err());
+        let plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel", "--with-ikernel-passcode"]).unwrap());
+        let lanes = build_lanes(&plan, 4);
+        let native: Vec<_> = lanes.iter().filter(|lane| lane.name == "ikernel").collect();
+        assert_eq!(native.len(), 1);
+        assert_eq!(plan.ikernel, Path::new("/repo/out/ikernel-passcode"));
+        let parts = native[0].args.windows(2).find(|pair| pair[0] == "--guest-parts").unwrap()[1].as_str();
+        assert_eq!(parts.split(',').filter(|part| *part == "passcode").count(), 1);
+        let package = lanes.iter().find(|lane| lane.name == "package").unwrap();
+        assert!(package.env.contains(&("IKERNEL_DIR", "/repo/out/ikernel-passcode".into())));
     }
 
     #[test]
@@ -920,11 +1365,13 @@ mod tests {
 
     #[test]
     fn component_opt_outs_reach_guest_package_and_image() {
-        let options = parse(&["--no-camera", "--no-sapd", "--no-fairplay", "--no-metal-rt", "--no-pack"]).unwrap();
+        let options =
+            parse(&["--no-camera", "--no-sapd", "--no-fairplay", "--no-anisette", "--no-metal-rt", "--no-pack"])
+                .unwrap();
         let plan = Plan::new(Path::new("/repo"), options);
         assert_eq!(plan.guest, Path::new("/repo/out/guest-24B156-legacy"));
         let lanes = build_lanes(&plan, 4);
-        for flag in ["--no-camera", "--no-sapd", "--no-fairplay", "--no-metal-rt"] {
+        for flag in ["--no-camera", "--no-sapd", "--no-fairplay", "--no-anisette", "--no-metal-rt"] {
             assert!(lanes[1].args.contains(&flag.into()));
         }
         assert!(lanes[3].remove_env.contains(&"CAMERA_DIR"));
@@ -938,6 +1385,20 @@ mod tests {
             .windows(2)
             .any(|args| args == ["--metal-plugin", "/repo/out/guest-24B156-legacy/NativeAdrenoMetal.bundle"]));
         assert!(!image.iter().any(|arg| arg == "--camera-plugin"));
+    }
+
+    #[test]
+    fn metal_runtime_defaults_to_nativemetal_with_rt_fallback() {
+        let default_plan = Plan::new(Path::new("/repo"), parse(&[]).unwrap());
+        assert_eq!(default_plan.guest, Path::new("/repo/out/guest-24B156"));
+        let default_lanes = build_lanes(&default_plan, 4);
+        assert!(!default_lanes[1].args.contains(&"--metal-rt".into()));
+        assert!(!default_lanes[1].args.contains(&"--no-metal-rt".into()));
+
+        let rt_plan = Plan::new(Path::new("/repo"), parse(&["--metal-rt"]).unwrap());
+        assert_eq!(rt_plan.guest, Path::new("/repo/out/guest-24B156-rt"));
+        let rt_lanes = build_lanes(&rt_plan, 4);
+        assert!(rt_lanes[1].args.contains(&"--metal-rt".into()));
     }
 
     #[test]
@@ -968,6 +1429,13 @@ mod tests {
         assert_ne!(input_fingerprint(&plan, &root).unwrap(), first);
         fs::write(&plan.kernel_kc, b"same".to_vec()).unwrap();
         assert_eq!(input_fingerprint(&plan, &root).unwrap(), first);
+        // Optional on-device Anisette provider is tracked when staged into out/sapd.
+        let anisetted = root.join("out/sapd").join(oneios_sapd::ANISETTE_DAEMON);
+        fs::write(&anisetted, b"v1".to_vec()).unwrap();
+        let with_ani = input_fingerprint(&plan, &root).unwrap();
+        assert_ne!(with_ani, first);
+        fs::write(&anisetted, b"v2".to_vec()).unwrap();
+        assert_ne!(input_fingerprint(&plan, &root).unwrap(), with_ani);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -995,7 +1463,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let log = root.join("calls");
         let (tool, lanes) = fake_lanes(&root, &log, false);
-        assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off), 0);
+        assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off, None, None), 0);
         let calls = fs::read_to_string(&log).unwrap();
         let lines = calls.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 5);
@@ -1016,7 +1484,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let log = root.join("calls");
         let (tool, lanes) = fake_lanes(&root, &log, true);
-        assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off), 1);
+        assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off, None, None), 1);
         let calls = fs::read_to_string(&log).unwrap();
         for name in ["kernel", "guest", "helpers"] {
             assert!(calls.lines().any(|line| line.ends_with(&format!(" {name}"))));

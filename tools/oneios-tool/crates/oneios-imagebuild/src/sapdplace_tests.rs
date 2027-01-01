@@ -61,6 +61,11 @@ fn kit(root: &Path, with_oslog: bool) -> (PathBuf, Vec<String>) {
         std::fs::write(k.join(rel), data).unwrap();
         hashes.push(hash);
     }
+    for name in [oneios_sapd::ANISETTE_DAEMON, oneios_sapd::FAIRPLAYD_DAEMON] {
+        let (daemon, hash) = signed_macho(&format!("org.oneios.{name}"), MH_EXECUTE, true, name.as_bytes());
+        std::fs::write(k.join(name), daemon).unwrap();
+        hashes.push(hash);
+    }
     let (manager, hash) = signed_macho("org.oneios.oneios-init", MH_EXECUTE, true, b"oneios-init");
     std::fs::write(k.join(SERVICE_MANAGER), manager).unwrap();
     hashes.push(hash);
@@ -570,6 +575,7 @@ fn the_placed_line_is_the_apps_seven_words() {
         manifest: "{}".into(),
         members: 20,
         added: 20,
+        replaced: 0,
         cdhashes: 8,
         new: 8,
     };

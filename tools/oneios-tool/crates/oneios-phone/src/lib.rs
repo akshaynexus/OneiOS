@@ -12,23 +12,40 @@ pub mod checks;
 pub mod cpu;
 pub mod cycle;
 pub mod devices;
+pub mod gsi;
 pub mod host;
 pub mod hw;
 pub mod identity;
+pub mod ikernel;
 mod install_ipa;
+mod ios_volume;
 pub mod kb;
 pub mod local;
 pub mod log;
+mod media_sample;
+mod media_wait;
+mod oneinstaller;
+mod passcode;
 pub mod phone;
 pub mod procs;
+mod prune;
 pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
+mod refresh_addons;
+mod restart_ios;
 pub mod screenshot;
 pub mod session;
 pub mod sim;
+mod snapshot;
 pub mod sparse;
+pub mod speed;
 pub mod standby;
+mod typing;
+/// Send a bounded line through the native keyboard link without exposing it in process arguments.
+pub fn send_text(serial: Option<&str>, text: &str) -> anyhow::Result<()> {
+    typing::send_text(serial, text)
+}
 pub mod wifi;
 
 pub use checks::{checks_main, ChecksCli};
@@ -47,6 +64,32 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Recover the native iKernel software screen passcode
+    Passcode {
+        #[command(subcommand)]
+        command: passcode::Command,
+    },
+    /// Install or remove apps through OneInstaller on the running iOS guest
+    Oneinstaller {
+        #[command(subcommand)]
+        command: oneinstaller::CommandArgs,
+    },
+    /// Open an SSH shell on the running iOS guest
+    Shell {
+        /// Optional command and arguments to run instead of an interactive shell
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// iDroid's ikernel beside One UI (native runtime bring-up): stage, prepare-root, run, boot, stop, diff, status, log
+    Ikernel {
+        #[command(subcommand)]
+        command: ikernel::Command,
+    },
+    /// Project Treble GSI lifecycle (iOS 27.3 iKernel): probe, stage, flash (fastboot/fastbootd), install-slot-b, switch-ios, switch-android, mark-good, export-img, standalone
+    Gsi {
+        #[command(subcommand)]
+        command: gsi::Command,
+    },
     /// Install a signed IPA on an explicitly selected, already paired iOS device, using ideviceinstaller
     InstallIpa {
         /// Path to a local .ipa archive
@@ -80,11 +123,23 @@ pub enum Command {
     Log(LogArgs),
     /// Live iOS os_log stream (alias for `phone log --file ioslog`): print, filter, follow live, save (runs beside a session: read only)
     Ioslog(IoslogArgs),
+    /// Run the installed switch script's full read-only checks and show its shell diagnostics.
+    Preflight,
     /// Start a session: `oneios_root.sh switch <the app's versionCode> 1`
     Switch {
         /// Instead of the installed app's versionCode
         #[arg(long)]
         version_code: Option<u64>,
+    },
+    /// Read the stopped native iOS speaker media volume or set it to a percentage (0-100).
+    IosVolume {
+        #[arg(value_parser=clap::value_parser!(u8).range(0..=100))]
+        percent: Option<u8>,
+    },
+    /// Restart native iOS in place. Optional session-only ARM64 binaries named xnuhost, ikernel or ikernel-gpuhost.
+    RestartIos {
+        #[arg(long, value_name = "FILE")]
+        patch: Vec<String>,
     },
     /// End the session (session/return.request) and wait for One UI's restore line
     Return {
@@ -140,9 +195,8 @@ pub enum Command {
         #[arg(long, value_name = "DIR", default_value = "phone-hw")]
         out: String,
     },
-    /// The staged runtime's wifictl as root beside One UI (docs/hardware.md 4a): `p2p` (read only: every radio, Google's
-    /// Wonder radio, the verdicts for AirDrop) and `wonder` (a session on Wonder's raw 802.11 path beside wlan0, AWDL's
-    /// frames counted, everything closed after it and wlan0's link checked)
+    /// Wi-Fi checks as root. Bonjour checks multicast and optionally browses through native iOS.
+    /// The staged wifictl provides p2p and wonder (docs/hardware.md 4a).
     Wifi {
         #[command(subcommand)]
         command: WifiCommand,
@@ -168,10 +222,30 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
     },
+    /// One snapshot of native media daemons, their I/O counters and grouped thread waits
+    MediaWaits {
+        /// Include one guest media client by its exact process name, with private TCP and UDP queue counters
+        #[arg(long, value_name = "NAME", value_parser = media_wait::client_name)]
+        client: Option<String>,
+        /// Also request mediaplaybackd guest stacks in the private xnuhost log
+        #[arg(long)]
+        stacks: bool,
+        /// Request clocksyncd guest stacks when investigating a synchronous TimeSync wait
+        #[arg(long, conflicts_with = "stacks")]
+        clock_stacks: bool,
+    },
+    /// Offer a quiet generated WAV on a temporary adb loopback URL for a direct Safari playback check
+    MediaSample,
     /// Every process with its CPU share and RAM, read only, with or without a session: the session's own processes,
     /// the fork's watchers, the kernel's threads, and each Android or vendor process that still runs beside iOS (its
     /// init service, and which bridge needs it). docs/plan-ios-first-session.md
     Procs {
+        /// Show the busiest threads of a Linux PID by interval CPU
+        #[arg(long, value_name = "PID", conflicts_with_all = ["kernel", "raw", "from", "sort"])]
+        threads: Option<std::num::NonZeroU32>,
+        /// Profile this native iKernel guest with simpleperf instead (1 to 10 seconds)
+        #[arg(long, requires = "threads", conflicts_with = "top")]
+        sample: bool,
         /// Seconds between the two CPU readings (0: one reading, no CPU figures)
         #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(0..=600))]
         seconds: u64,
@@ -191,17 +265,36 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         from: Option<String>,
     },
-    /// Only during a session: a touch written into the touch screen's evdev node (sendevent), as a finger would give
-    /// it: tap X Y or swipe X1 Y1 X2 Y2, in percent of the screen (x across, y down). For driving iOS from the computer
+    /// Drive a live iOS session with touches, power or native iKernel keyboard input
     Inject {
         #[command(subcommand)]
         command: InjectCommand,
     },
-    /// Take the guest's standard iOS screenshot in native takeover and save the new PNG.
+    /// Capture the native iKernel display into a PNG on this computer.
     Screenshot {
         /// A new PNG output path on this computer.
-        #[arg(long)]
-        out: std::path::PathBuf,
+        #[arg(long, required_unless_present = "local", conflicts_with = "local")]
+        out: Option<std::path::PathBuf>,
+        /// Use the guest's screenshot gesture and save the original in iOS Photos.
+        #[arg(long, conflicts_with = "local")]
+        photos: bool,
+        /// Stream the raw GPU snapshot on Android.
+        #[arg(long, hide = true)]
+        local: bool,
+    },
+    /// List the installed camctl's advertised sensor modes and controls while One UI is active.
+    CameraModes {
+        /// Camera provider to enumerate. No stream is opened.
+        #[arg(long, value_parser = ["hal", "ndk"], default_value = "hal")]
+        backend: String,
+    },
+    /// With Camera open in native iOS, tap the shutter once and copy the one new photo privately.
+    CameraPhoto {
+        /// New local path without an extension. The command appends .HEIC or .JPG.
+        output_base: std::path::PathBuf,
+        /// Shutter coordinates in screen percentages, X across and Y down.
+        #[arg(long, required = true, num_args = 2, value_names = ["X", "Y"], action = clap::ArgAction::Set, value_parser = session::parse_percent)]
+        tap: Vec<f64>,
     },
     /// Only during a session: the panel's level (/sys/class/backlight/panel0-backlight/brightness)
     Backlight {
@@ -215,6 +308,21 @@ pub enum Command {
         kind: String,
         /// An unpacked runtime package, or files of an image set at their paths
         dir: String,
+    },
+    /// Update the installed image's runtime plug-ins and existing SAPD kit through OneOS with iOS stopped.
+    RefreshAddons {
+        /// Trusted unpacked SAPD kit for the staged release. Private assets stay on the phone.
+        #[arg(long)]
+        sapd_kit: String,
+    },
+    /// Preview obsolete OneOS stage files. Removing kernel.prev discards Restore kernel's fallback.
+    Prune {
+        /// Delete only the exact names specified, after checking the live installation
+        #[arg(long, requires = "names")]
+        apply: bool,
+        /// Stage-relative names printed by the preview
+        #[arg(value_name = "NAME", value_parser = prune::parse_name)]
+        names: Vec<String>,
     },
     /// The sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf and the runtime
     Sums,
@@ -296,7 +404,8 @@ pub enum Command {
         #[arg(long)]
         ioslog: bool,
     },
-    /// iOS's own log of one boot without copying the Data store: the runtime's oneios-tool reads the staged store on
+    /// Pull one boot of iOS logs. Standalone iKernel GSIs select native logs automatically for the latest
+    /// boot, including after exit. For a live iKernel takeover use --native. On hosted XNU the runtime reads the store on
     /// the phone (`ioslog show`), only the gzipped text crosses adb, then `ioslog health`, `ioslog keyboard` and
     /// `ioslog haptics` here (OUT_DIR/ioslog.txt, ioslog-health.txt, ioslog-keyboard.txt, ioslog-haptics.txt). Works beside an
     /// open session (its newest checkpoint, falling back to the live os_log stream if needed; or pass `--live` directly)
@@ -305,12 +414,27 @@ pub enum Command {
         /// The boot: last, or the start of a boot UUID (`ioslog boots`)
         #[arg(long, default_value = "last")]
         boot: String,
-        /// Keep the gzipped text on the phone (STAGE/logs/pull-log.txt.gz)
+        /// Keep the hosted gzip on the phone or the private native archive in OUT_DIR/native on the host
         #[arg(long)]
         keep: bool,
         /// Pull the live os_log stream (session/ioslog.log or logs/ioslog.log) directly without reading data.img
         #[arg(long)]
         live: bool,
+        /// Read only the live iKernel takeover traces newer than session/xnuhost.pid and decode locally
+        #[arg(long, conflicts_with_all = ["boot", "live"])]
+        native: bool,
+        /// Read the last terminated native takeover before another switch replaces its session files
+        #[arg(long, requires = "native")]
+        stopped: bool,
+        /// Use the matching local dyld_shared_cache_arm64e and its siblings to recover missing strings
+        #[arg(long, requires = "native", value_name = "MAIN")]
+        dyld_cache: Option<std::path::PathBuf>,
+        /// Export native Apple Account logs and the sign-in report only
+        #[arg(long, requires = "native")]
+        apple_account: bool,
+        /// Earliest UTC timestamp to include in the Apple Account export
+        #[arg(long, requires = "apple_account", value_name = "UTC")]
+        since: Option<String>,
     },
     /// stdin to OUT with zero runs as holes (no phone needed)
     SparseWrite {
@@ -401,6 +525,51 @@ pub enum TouchCommand {
 
 #[derive(clap::Subcommand)]
 pub enum WifiCommand {
+    /// iOS's download speed: Safari opens fast.com (taps, iOS's own keyboard), wlan0's counters once a second, fast.com's
+    /// result as a screenshot and the bridge's `wifi:` lines, all in OUT (docs/hardware.md 3, "Measuring the speed")
+    Speed {
+        /// Where speed.tsv, summary.txt, wifi.log and fast.png go
+        out: String,
+        /// How long wlan0 is sampled (5 to 300)
+        #[arg(long, default_value_t = 45)]
+        seconds: u32,
+        /// Safari's icon on the Home Screen or the dock, X and Y in percent of the screen
+        #[arg(long, num_args = 2, value_names = ["X", "Y"], default_values_t = [38.0, 92.0])]
+        safari: Vec<f64>,
+        /// Do not open fast.com (a test already started by hand): only measure
+        #[arg(long)]
+        no_open: bool,
+        /// No screenshot of the result at the end
+        #[arg(long)]
+        no_screenshot: bool,
+    },
+    /// Measure a fixed 64 MiB download over the local network from this host to wlan0.
+    Lan {
+        /// Let the PC initiate the connection to a temporary single-use wlan0 listener.
+        #[arg(long)]
+        phone_listen: bool,
+    },
+    /// Read numeric Wi-Fi and transport counters. Compare two snapshots over a foreground transfer.
+    Throughput {
+        /// Measure the interval from a previous --save on this interface and boot
+        #[arg(long, value_name = "FILE")]
+        since: Option<std::path::PathBuf>,
+        /// Write a numeric JSON baseline without device, network or peer names
+        #[arg(long, value_name = "FILE")]
+        save: Option<std::path::PathBuf>,
+    },
+    /// Read wlan0 mDNS memberships and wildcard UDP 5353 counts. No browse unless requested.
+    Bonjour {
+        /// Ask native iOS mDNSResponder to browse AirPlay and RAOP on en0
+        #[arg(long)]
+        browse: bool,
+        /// Browse window in seconds (1 to 30, default 5)
+        #[arg(long, requires = "browse", value_parser = clap::value_parser!(u64).range(1..=30))]
+        seconds: Option<u64>,
+        /// Match an exact receiver name locally. Repeat for more names. Output uses one-based indices.
+        #[arg(long, requires = "browse", value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        receiver: Vec<String>,
+    },
     /// `wifictl p2p`: every radio and interface, the Wonder block, the verdicts, Wonder's files (read only), then a summary
     P2p {
         /// The station whose radio the verdicts are for
@@ -438,9 +607,9 @@ pub enum SimCommand {
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
     },
-    /// Pre-switch eSIM & eUICC readiness check (eUICC state, slot-switch mode, active/stored counts, LPA services)
+    /// Show One UI eUICC state and profile counts. Native iOS eSIM provisioning is unavailable
     Esim,
-    /// Read eSIM profile counts in a running iOS Takeover session (no changes)
+    /// Read shared host eUICC profile counts during Takeover (no changes)
     Profiles {
         /// Physical modem slot to query; this does not select or change the active SIM
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
@@ -468,21 +637,52 @@ pub enum SimCommand {
 
 #[derive(clap::Subcommand)]
 pub enum InjectCommand {
+    /// Type one hidden line into the focused native iOS or macOS field (US ASCII).
+    /// Check focus and try harmless text first. The tool cannot identify a password field.
+    Text {
+        /// Verify the live iKernel keyboard path without prompting or typing
+        #[arg(long)]
+        check: bool,
+        /// Send Return after the text (off by default)
+        #[arg(long)]
+        enter: bool,
+        /// Internal receiver in the installed phone tool
+        #[arg(long, hide = true)]
+        local: bool,
+    },
     /// Press and release the guest's power key once (takeover only).
     Power,
     /// One tap at X Y (percent of the screen)
-    Tap { x: f64, y: f64 },
+    Tap {
+        #[arg(value_parser = session::parse_percent)]
+        x: f64,
+        #[arg(value_parser = session::parse_percent)]
+        y: f64,
+    },
     /// A swipe from X1 Y1 to X2 Y2 (percent) in STEPS moves over MS milliseconds (defaults 12 and 200: a quick
     /// flick, as a page swipe needs; a slow drag that the page takes back is --ms 1500)
     Swipe {
+        #[arg(value_parser = session::parse_percent)]
         x1: f64,
+        #[arg(value_parser = session::parse_percent)]
         y1: f64,
+        #[arg(value_parser = session::parse_percent)]
         x2: f64,
+        #[arg(value_parser = session::parse_percent)]
         y2: f64,
-        #[arg(long, default_value_t = 12)]
+        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..))]
         steps: u32,
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..))]
         ms: u32,
+    },
+    /// Check all taps, swipes, pinches, drags, waits and repeats before running one on-device script.
+    /// A one-point drag holds for HOLD_MS and lifts in place, e.g. "drag 600 0 50,25" (percent).
+    Seq {
+        /// Optional path to a `.seq` workload script (e.g. bench/extreme-home.seq)
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
+        /// Optional inline sequence steps (e.g. "tap 50 50" "wait 300")
+        steps: Vec<String>,
     },
 }
 
@@ -496,7 +696,7 @@ pub enum BacklightCommand {
 
 #[derive(clap::Args)]
 pub struct LogArgs {
-    /// Which log: xnuhost (default, session/ or Treble logs/), ioslog (live iOS os_log), treble-init, switch, return, outcome, display, bootui, watchdog, usb, or logs/xnuhost-<epoch>.log
+    /// Which log: xnuhost (default, session/ or Treble logs/), ioslog (live iOS os_log), treble-init, switch, return, outcome, display, bootui, cpu-cap, watchdog, usb, or logs/xnuhost-<epoch>.log
     #[arg(long, default_value = "xnuhost")]
     file: String,
     /// The named logs with their sizes, and the earlier sessions' (the fork's `oneios_root.sh logs`)
@@ -619,10 +819,52 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
     log::log(&adb, &log::Options { file: a.file, tail: a.tail, follow: a.follow, save, analyze: a.analyze }, filter)
 }
 
+fn camera_modes_script(backend: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(matches!(backend, "hal" | "ndk"), "unsupported camera backend");
+    Ok(format!(
+        r#"
+if pidof xnuhost ikernel >/dev/null 2>&1; then echo "return to One UI first" >&2; exit 2; fi
+ctl={}/runtime/bin/camctl
+if [ ! -x "$ctl" ] || [ -L "$ctl" ]; then echo "missing staged camctl" >&2; exit 2; fi
+exec toybox timeout -k 1 15 "$ctl" --backend {backend} modes
+"#,
+        adb::STAGE
+    ))
+}
+
 /// Run a parsed command; the exit status.
 pub fn main(cli: Cli) -> i32 {
-    let serial = cli.serial.as_deref();
-    let result = match cli.command {
+    let Cli { serial: named, command } = cli;
+    let serial = named.as_deref();
+    let command = match command {
+        Command::Oneinstaller { command } => {
+            return guest_result(serial, oneinstaller::Request::Oneinstaller(command));
+        }
+        Command::Shell { command } => {
+            return guest_result(serial, oneinstaller::Request::Shell(command));
+        }
+        Command::Ikernel { command } => {
+            return match ikernel::main(serial, command) {
+                Ok(status) => status,
+                Err(e) => {
+                    eprintln!("oneios-tool phone ikernel: {e:#}");
+                    1
+                }
+            };
+        }
+        Command::Gsi { command } => {
+            return match gsi::run(serial, command) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("oneios-tool phone gsi: {e:#}");
+                    1
+                }
+            };
+        }
+        other => other,
+    };
+    let result = match command {
+        Command::Passcode { command } => Adb::connect(serial).and_then(|adb| passcode::run(&adb, command)),
         Command::InstallIpa { ipa, ios_udid } => {
             if serial.is_some() {
                 Err(anyhow::anyhow!("install-ipa does not use --serial; choose the paired iOS target with --ios-udid"))
@@ -650,9 +892,12 @@ pub fn main(cli: Cli) -> i32 {
         }),
         Command::Log(args) => phone_log(serial, args),
         Command::Ioslog(args) => phone_ioslog(serial, args),
+        Command::Preflight => Adb::connect(serial).and_then(|adb| phone::preflight(&adb)),
         Command::Switch { version_code } => {
             Adb::connect(serial).and_then(|adb| phone::switch(&adb, version_code).map(|_| ()))
         }
+        Command::IosVolume { percent } => Adb::connect(serial).and_then(|adb| ios_volume::run(&adb, percent)),
+        Command::RestartIos { patch } => Adb::connect(serial).and_then(|adb| restart_ios::run(&adb, &patch)),
         Command::Return { timeout, note } => {
             Adb::connect(serial).and_then(|adb| phone::do_return(&adb, &note, timeout))
         }
@@ -670,8 +915,31 @@ pub fn main(cli: Cli) -> i32 {
         Command::Pen { command: TouchCommand::Wake } => Adb::connect(serial).and_then(|adb| session::pen_wake(&adb)),
         Command::Cpu { trace, out } => Adb::connect(serial).and_then(|adb| cpu::cpu(&adb, trace, out.as_deref())),
         Command::Hw { out } => Adb::connect(serial).and_then(|adb| hw::hw(&adb, &out)),
+        Command::Wifi { command: WifiCommand::Lan { phone_listen } } => {
+            Adb::connect(serial).and_then(|adb| wifi::lan::run(&adb, phone_listen))
+        }
+        Command::Wifi { command: WifiCommand::Throughput { since, save } } => {
+            Adb::connect(serial).and_then(|adb| wifi::throughput::run(&adb, since.as_deref(), save.as_deref()))
+        }
+        Command::Wifi { command: WifiCommand::Bonjour { browse, seconds, receiver } } => {
+            Adb::connect(serial).and_then(|adb| wifi::bonjour::run(&adb, browse, seconds.unwrap_or(5), &receiver))
+        }
         Command::Wifi { command: WifiCommand::P2p { station, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save))
+        }
+        Command::Wifi { command: WifiCommand::Speed { out, seconds, safari, no_open, no_screenshot } } => {
+            Adb::connect(serial).and_then(|adb| {
+                speed::run(
+                    &adb,
+                    &speed::Speed {
+                        out: out.into(),
+                        seconds,
+                        safari: (safari[0], safari[1]),
+                        open: !no_open,
+                        screenshot: !no_screenshot,
+                    },
+                )
+            })
         }
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))
@@ -688,7 +956,14 @@ pub fn main(cli: Cli) -> i32 {
         Command::Qrtr { sensors, binary, save } => {
             Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save))
         }
-        Command::Procs { seconds, sort, top, kernel, raw, from } => {
+        Command::MediaWaits { stacks, clock_stacks, client } => {
+            media_wait::run(serial, stacks, clock_stacks, client.as_deref())
+        }
+        Command::MediaSample => media_sample::run(serial),
+        Command::Procs { seconds, top, threads: Some(pid), sample, .. } => {
+            Adb::connect(serial).and_then(|adb| procs::threads(&adb, pid, seconds, top, sample))
+        }
+        Command::Procs { seconds, sort, top, kernel, raw, from, .. } => {
             let o = procs::Options { seconds, sort, top, kernel, raw, from };
             if o.from.is_some() {
                 procs::procs(None, &o)
@@ -696,12 +971,20 @@ pub fn main(cli: Cli) -> i32 {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
         }
+        Command::Inject { command: InjectCommand::Text { check, enter, local } } => {
+            typing::run(serial, check, enter, local)
+        }
         Command::Inject { command: InjectCommand::Power } => {
             Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
         }
+        Command::Inject { command: InjectCommand::Seq { file, steps } } => {
+            session::dispatch_seq(serial, file.as_deref(), steps)
+        }
         Command::Inject { command } => {
             let g = match command {
-                InjectCommand::Power => unreachable!("power is handled above"),
+                InjectCommand::Text { .. } | InjectCommand::Power | InjectCommand::Seq { .. } => {
+                    unreachable!("handled above")
+                }
                 InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
                 InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
                     session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }
@@ -709,7 +992,24 @@ pub fn main(cli: Cli) -> i32 {
             };
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
-        Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
+        Command::Screenshot { local: true, .. } => snapshot::local(),
+        Command::Screenshot { out: Some(out), photos, .. } => screenshot::validate_out(&out)
+            .and_then(|()| Adb::connect(serial))
+            .and_then(|adb| if photos { screenshot::run(&adb, &out) } else { snapshot::run(&adb, &out) }),
+        Command::Screenshot { out: None, .. } => unreachable!("clap requires --out on the host"),
+        Command::CameraModes { backend } => Adb::connect(serial).and_then(|adb| {
+            let script = camera_modes_script(&backend)?;
+            let report = adb.root_ok(&script, "reading the staged camera modes")?;
+            anyhow::ensure!(
+                report.lines().any(|s| s.starts_with("oneios-camera-modes-v1 ")),
+                "no camera modes returned, stage an updated runtime/bin/camctl"
+            );
+            print!("{report}");
+            Ok(())
+        }),
+        Command::CameraPhoto { output_base, tap } => screenshot::validate_camera_photo_base(&output_base)
+            .and_then(|()| Adb::connect(serial))
+            .and_then(|adb| screenshot::camera_photo(&adb, &output_base, tap[0], tap[1])),
         Command::Backlight { command: BacklightCommand::Status } => {
             Adb::connect(serial).and_then(|adb| session::backlight_status(&adb))
         }
@@ -717,6 +1017,10 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level))
         }
         Command::Stage { kind, dir } => Adb::connect(serial).and_then(|adb| phone::stage(&adb, &kind, &dir)),
+        Command::RefreshAddons { sapd_kit } => {
+            Adb::connect(serial).and_then(|adb| refresh_addons::refresh(&adb, &sapd_kit))
+        }
+        Command::Prune { names, apply } => Adb::connect(serial).and_then(|adb| prune::run(&adb, &names, apply)),
         Command::Sums => Adb::connect(serial).and_then(|adb| phone::sums_text(&adb).map(|text| print!("{text}"))),
         Command::PullKernel { dir } => Adb::connect(serial).and_then(|adb| phone::pull_kernel(&adb, &dir)),
         Command::ImageCheck => Adb::connect(serial).and_then(|adb| {
@@ -760,7 +1064,15 @@ pub fn main(cli: Cli) -> i32 {
                 (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
             })
         }
-        Command::PullLog { out_dir, boot, keep, live } => {
+        Command::PullLog { out_dir, native: true, apple_account: true, since, stopped, keep, dyld_cache, .. } => {
+            Adb::connect(serial).and_then(|adb| {
+                pulllog::pull_apple_account(&adb, &out_dir, since.as_deref(), stopped, keep, dyld_cache.as_deref())
+            })
+        }
+        Command::PullLog { out_dir, native: true, stopped, keep, dyld_cache, .. } => {
+            pulllog::pull_native(serial, std::path::Path::new(&out_dir), keep, dyld_cache.as_deref(), stopped)
+        }
+        Command::PullLog { out_dir, boot, keep, live, .. } => {
             Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live))
         }
         Command::PullData { out, chunk, retries, backoff, stall, verify, restart, ioslog } => Adb::connect(serial)
@@ -769,9 +1081,22 @@ pub fn main(cli: Cli) -> i32 {
                 log::catch_stop();
                 pull::pull_data(&adb, &out, &pull::Options { chunk, retries, backoff, stall, verify, restart, ioslog })
             }),
+        Command::Ikernel { .. } | Command::Gsi { .. } | Command::Oneinstaller { .. } | Command::Shell { .. } => {
+            unreachable!("command is dispatched above")
+        }
     };
     match result {
         Ok(()) => 0,
+        Err(e) => {
+            eprintln!("oneios-tool phone: {e:#}");
+            1
+        }
+    }
+}
+
+fn guest_result(serial: Option<&str>, request: oneinstaller::Request) -> i32 {
+    match oneinstaller::run(serial, request) {
+        Ok(status) => status,
         Err(e) => {
             eprintln!("oneios-tool phone: {e:#}");
             1
@@ -807,16 +1132,16 @@ pub enum AppCommand {
     },
     /// The build's prerequisites: JDK 21, an Android SDK with platform 37, the GitHub Packages login
     Doctor,
-    /// adb install -r of the built APK, of APK, or of the CI prerelease oneios-VERSION; refuses another certificate
+    /// Install the manager with adb install -r. OneiOS installs alongside legacy OneOS
     Install {
         /// An APK file (default: the checkout's build output)
         apk: Option<String>,
-        /// The CI prerelease oneios-VERSION, downloaded with gh
-        #[arg(long)]
+        /// OneiOS release tag (v0.1.121) or legacy OneOS app version (0.4.86). Requires gh and a matching .sha256
+        #[arg(long, value_name = "TAG_OR_VERSION")]
         release: Option<String>,
-        /// The GitHub repository of --release
-        #[arg(long, default_value = "akshaynexus/OneOS")]
-        repo: String,
+        /// Override akshaynexus/OneiOS for v-tags or akshaynexus/OneOS for legacy versions
+        #[arg(long)]
+        repo: Option<String>,
         /// Where --release puts the download
         #[arg(long, default_value = "out/app")]
         dir: String,
@@ -839,6 +1164,12 @@ pub enum AppCommand {
     },
 }
 
+/// Run the Rust fwprep with `args` (`oneios-tool fwprep ...`); the exit status. On the phone, `prepare-macos --local`
+/// uses it when the runtime has no `bin/fwprep`.
+pub fn fwprep_main(args: &[String]) -> i32 {
+    oneios_fwprep::run(args)
+}
+
 /// Run a parsed `app` command; the exit status.
 pub fn app_main(cli: AppCli) -> i32 {
     let (oneos, serial) = (cli.oneos.as_deref(), cli.serial.as_deref());
@@ -851,7 +1182,14 @@ pub fn app_main(cli: AppCli) -> i32 {
             // the checkout is needed only for its build output
             let f = if apk.is_none() && release.is_none() { fork().map(Some) } else { Ok(None) };
             f.and_then(|f| {
-                app::install(f.as_ref(), serial, apk.as_deref(), release.as_deref(), &repo, std::path::Path::new(&dir))
+                app::install(
+                    f.as_ref(),
+                    serial,
+                    apk.as_deref(),
+                    release.as_deref(),
+                    repo.as_deref(),
+                    std::path::Path::new(&dir),
+                )
             })
         }
         AppCommand::StageScripts => fork().and_then(|f| app::stage_scripts(&f, serial)),
@@ -878,6 +1216,59 @@ mod cli_tests {
     struct TestPhoneCli {
         #[command(flatten)]
         cli: Cli,
+    }
+
+    #[test]
+    fn guest_shell_and_oneinstaller_commands_parse() {
+        let parsed = TestPhoneCli::try_parse_from(["phone", "shell"]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::Shell { command } if command.is_empty()));
+        let parsed = TestPhoneCli::try_parse_from(["phone", "shell", "printf", "%s", "-n"]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::Shell { command } if command == ["printf", "%s", "-n"]));
+        let parsed = TestPhoneCli::try_parse_from(["phone", "oneinstaller", "install", "App.ipa", "--force"]).unwrap();
+        assert!(matches!(
+            parsed.cli.command,
+            Command::Oneinstaller { command: oneinstaller::CommandArgs::Install { force: true, .. } }
+        ));
+        assert!(TestPhoneCli::try_parse_from(["phone", "oneinstaller", "remove", "com.example.app"]).is_ok());
+    }
+
+    #[test]
+    fn touch_arguments_are_checked_by_clap_before_adb_discovery() {
+        let parse =
+            |args: &str| TestPhoneCli::try_parse_from(["phone", "inject"].into_iter().chain(args.split_whitespace()));
+        for bad in [
+            "tap 0 NaN",
+            "tap inf 10",
+            "tap 101 10",
+            "tap 0",
+            "swipe 10 20 30 100.1",
+            "swipe NaN 20 30 40",
+            "swipe 10 20 30 40 --ms 0",
+            "swipe 10 20 30 40 --steps 0",
+            "swipe 10 20 30 40 --ms 1.2.3",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(parse("tap 100 0").is_ok());
+        assert!(matches!(
+            parse("swipe 0 99.5 100 0").unwrap().cli.command,
+            Command::Inject { command: InjectCommand::Swipe { steps: 12, ms: 200, .. } }
+        ));
+    }
+
+    #[test]
+    fn media_waits_is_one_snapshot_without_raw_output() {
+        let cli = TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "media-waits"]).unwrap();
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: false, clock_stacks: false, client: None }));
+        let cli = TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks"]).unwrap();
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: true, clock_stacks: false, client: None }));
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--client", "YouTube"]).is_ok());
+        for invalid in ["", "mediaplaybackd", "com.apple.WebKi", "too-long-for-comm", "a b", "a;id", "*", "a/b", "a'"] {
+            assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--client", invalid]).is_err());
+        }
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--clock-stacks"]).is_ok());
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks", "--clock-stacks"]).is_err());
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--raw"]).is_err());
     }
 
     #[test]
@@ -939,14 +1330,60 @@ mod cli_tests {
 
         let pull_live = TestPhoneCli::try_parse_from(["phone", "pull-log", "out/live", "--live", "--keep"]).unwrap();
         match pull_live.cli.command {
-            Command::PullLog { out_dir, boot, keep, live } => {
+            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache, stopped, .. } => {
+                assert!(!stopped);
                 assert_eq!(out_dir, "out/live");
+                assert!(!native && dyld_cache.is_none());
                 assert_eq!(boot, "last");
                 assert!(keep);
                 assert!(live);
             }
             _ => panic!("expected Command::PullLog"),
         }
+    }
+
+    #[test]
+    fn camera_modes_only_accepts_read_only_device_backends() {
+        for backend in ["hal", "ndk"] {
+            let script = camera_modes_script(backend).unwrap();
+            assert!(script.contains("pidof xnuhost ikernel"));
+            assert!(script.contains(&format!("--backend {backend} modes")));
+            assert!(TestPhoneCli::try_parse_from(["phone", "camera-modes", "--backend", backend]).is_ok());
+        }
+        assert!(camera_modes_script("test").is_err());
+        assert!(TestPhoneCli::try_parse_from(["phone", "camera-modes", "--backend", "test"]).is_err());
+    }
+
+    #[test]
+    fn camera_photo_requires_a_single_shutter_position() {
+        let parse = |flags: &[&str]| {
+            TestPhoneCli::try_parse_from(["phone", "camera-photo", "out/shot"].into_iter().chain(flags.iter().copied()))
+        };
+        let parsed = parse(&["--tap", "50", "82.5"]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::CameraPhoto { output_base, tap }
+            if output_base == std::path::Path::new("out/shot") && tap == [50.0, 82.5]));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--tap", "45"]).is_err());
+        assert!(parse(&["--tap", "NaN", "82"]).is_err());
+        assert!(parse(&["--tap", "50", "110"]).is_err());
+        assert!(parse(&["--tap", "50", "82", "--tap", "50", "82"]).is_err());
+    }
+
+    #[test]
+    fn phone_pull_log_native_args_parse() {
+        let parse = |flags: &[&str]| {
+            TestPhoneCli::try_parse_from(["phone", "pull-log", "out/native"].into_iter().chain(flags.iter().copied()))
+        };
+        let cli = parse(&["--native", "--keep", "--dyld-cache", "cache"]).unwrap();
+        assert!(
+            matches!(cli.cli.command, Command::PullLog { native: true, keep: true, dyld_cache: Some(p), .. } if p == std::path::Path::new("cache"))
+        );
+        assert!(parse(&["--native"]).is_ok());
+        assert!(parse(&["--native", "--stopped"]).is_ok());
+        assert!(parse(&["--stopped"]).is_err());
+        assert!(parse(&["--dyld-cache", "cache"]).is_err());
+        assert!(parse(&["--native", "--boot", "last"]).is_err());
+        assert!(parse(&["--native", "--live"]).is_err());
     }
 
     #[test]

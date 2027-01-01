@@ -3,19 +3,25 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use oneios_common::job;
 use oneios_ios::{macho::MachO, metal, sign};
 use rayon::prelude::*;
 
+#[path = "build_anisette.rs"]
+mod anisette_build;
 #[path = "build_arcturus.rs"]
 mod arcturus_build;
 #[path = "build_fairplay.rs"]
 mod fairplay_build;
+#[path = "build_fairplayd.rs"]
+mod fairplayd_build;
 #[path = "build_metal.rs"]
 mod metal_build;
+#[path = "build_nativemetal.rs"]
+mod nativemetal_build;
 #[path = "build_sapd.rs"]
 mod sapd_build;
 
@@ -35,6 +41,11 @@ enum Build {
     A446,
     #[value(name = "24B156")]
     B156,
+    /// iOS 27.3: the Gunyah guest's GPU boot add-on.
+    #[value(name = "24C69")]
+    C69,
+    #[value(name = "24B91034", alias = "duo")]
+    B91034,
 }
 
 impl Build {
@@ -42,25 +53,83 @@ impl Build {
         match self {
             Self::A446 => "24A446",
             Self::B156 => "24B156",
+            Self::C69 => "24C69",
+            Self::B91034 => "24B91034",
+        }
+    }
+
+    fn device(self) -> &'static str {
+        match self {
+            Self::B91034 => "iPhone19,4",
+            Self::A446 | Self::B156 | Self::C69 => "iPhone18,2",
         }
     }
 
     fn target(self) -> String {
-        format!("iPhone18,2 {}", self.id())
+        format!("{} {}", self.device(), self.id())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum MetalRuntime {
+    /// Standalone UniXNU/NativeMetal (NativeAdrenoMetalV2: AIR -> NIR -> IR3 + PM4, default).
+    #[value(name = "nativemetal", alias = "v2")]
+    NativeMetal,
+    /// Fallback metal2vulkan-rt bridge + Mesa Turnip.
+    #[value(name = "rt")]
+    Rt,
+    /// Legacy 624bab3 bridge + Mesa Turnip (explicit fallback only).
+    #[value(name = "624bab3", alias = "legacy")]
+    Legacy,
+}
+
+impl MetalRuntime {
+    fn id(self) -> &'static str {
+        match self {
+            Self::NativeMetal => "nativemetal",
+            Self::Rt => "rt",
+            Self::Legacy => "624bab3",
+        }
+    }
+
+    fn out_suffix(self) -> &'static str {
+        match self {
+            Self::NativeMetal => "",
+            Self::Rt => "-rt",
+            Self::Legacy => "-legacy",
+        }
     }
 }
 
 #[derive(Args)]
 struct GuestOutput {
-    /// Target iPhone18,2 firmware build.
-    #[arg(long, value_enum, default_value = "24B156")]
+    /// Target iPhone firmware build.
+    #[arg(long, alias = "profile", value_enum, default_value = "24B156")]
     build: Build,
     /// Directory for generated guest components.
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Explicitly select the legacy 624bab3 bridge instead of metal2vulkan-rt.
+    /// Metal runtime backend for xnuhost (default: UniXNU/NativeMetal).
+    #[arg(long, value_enum, default_value = "nativemetal", conflicts_with_all = ["metal_rt", "no_metal_rt"])]
+    metal_runtime: MetalRuntime,
+    /// Explicitly select the metal2vulkan-rt + Turnip fallback instead of UniXNU/NativeMetal.
+    #[arg(long, conflicts_with = "no_metal_rt")]
+    metal_rt: bool,
+    /// Explicitly select the legacy 624bab3 bridge instead of UniXNU/NativeMetal.
     #[arg(long)]
     no_metal_rt: bool,
+}
+
+impl GuestOutput {
+    fn resolved_runtime(&self) -> MetalRuntime {
+        if self.no_metal_rt {
+            MetalRuntime::Legacy
+        } else if self.metal_rt {
+            MetalRuntime::Rt
+        } else {
+            self.metal_runtime
+        }
+    }
 }
 
 #[derive(Args)]
@@ -85,6 +154,16 @@ struct MetalOutput {
     /// Reference checkout directory (default: external).
     #[arg(long)]
     external: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct NativeMetalOutput {
+    /// NativeMetal action: source (stage + apply patches) or test (run workspace tests).
+    #[arg(value_enum, default_value = "test")]
+    action: nativemetal_build::NativeMetalAction,
+    /// Work directory (default: out/nativemetal).
+    #[arg(long)]
+    work: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -132,9 +211,15 @@ struct AllOutput {
     /// Omit validation/manifesting of the local FairPlay kit explicitly.
     #[arg(long)]
     no_fairplay: bool,
+    /// Omit the on-device Anisette/ADI provider oneios-anisetted (+ fpdec) explicitly.
+    #[arg(long)]
+    no_anisette: bool,
     /// sapd kit destination (default: out/sapd).
     #[arg(long)]
     sapd_out: Option<PathBuf>,
+    /// oneios-anisetted output path (default: out/anisette/oneios-anisetted).
+    #[arg(long)]
+    anisette_out: Option<PathBuf>,
     /// Local FairPlay source directory or APK/XAPK.
     #[arg(long)]
     fairplay_source: Option<PathBuf>,
@@ -142,10 +227,13 @@ struct AllOutput {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Build the default kit: Metal RT, camera, compat shims, sapd, FairPlay materials and addon.
+    /// Build the default kit: UniXNU/NativeMetal, camera, compat shims, sapd, FairPlay materials and addon.
     All(AllOutput),
-    /// Build the Metal bundle with the metal2vulkan-rt bridge (default).
+    /// Build the Metal bundle (default: UniXNU/NativeMetal; use --metal-rt for metal2vulkan-rt).
     Metal(MetalOutput),
+    /// Prepare UniXNU/NativeMetal patched source or run its Rust workspace tests.
+    #[command(name = "nativemetal", alias = "native-metal")]
+    NativeMetal(NativeMetalOutput),
     /// Build and verify the experimental Xclipse Radeon Metal and GL kit for iOS 16.5 (20F66).
     Radeon {
         #[arg(long)]
@@ -169,6 +257,10 @@ enum Action {
     Sapd(sapd_build::Options),
     /// Validate and manifest local FairPlay/CoreFP materials (no network).
     Fairplay(fairplay_build::Options),
+    /// Build the on-device Anisette/ADI provider oneios-anisetted (+ fpdec).
+    Anisette(anisette_build::Options),
+    /// Build the on-device offline FairPlay decrypt daemon oneios-fairplayd.
+    Fairplayd(fairplayd_build::Options),
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
@@ -196,6 +288,9 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     if let Action::Radeon { out } = &action {
         return build_radeon(root, out.as_deref());
     }
+    if let Action::NativeMetal(options) = &action {
+        return nativemetal_build::run_action(root, options.action, options.work.clone());
+    }
     if let Action::MetalRt(options) = &action {
         return metal_build::run_rt(root, options.action, options.work.clone(), options.out.clone());
     }
@@ -210,6 +305,14 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     if let Action::Fairplay(options) = &action {
         return fairplay_build::prepare(root, options.source.as_deref(), options.out.as_deref()).map(|_| ());
     }
+    if let Action::Anisette(options) = &action {
+        anisette_build::build(root, options)?;
+        return Ok(());
+    }
+    if let Action::Fairplayd(options) = &action {
+        fairplayd_build::build(root, options)?;
+        return Ok(());
+    }
 
     let settings = match &action {
         Action::All(settings) => &settings.guest,
@@ -217,16 +320,21 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         Action::Addon(settings) => &settings.guest,
         Action::Metal(settings) => &settings.guest,
         Action::Compat(_)
+        | Action::NativeMetal(_)
         | Action::MetalRt(_)
         | Action::Sapd(_)
         | Action::Fairplay(_)
+        | Action::Anisette(_)
+        | Action::Fairplayd(_)
         | Action::Arcturus { .. }
         | Action::Radeon { .. } => {
             unreachable!()
         }
     };
     let build = settings.build;
-    let (runtime, suffix) = if settings.no_metal_rt { ("624bab3", "-legacy") } else { ("rt", "") };
+    let metal_runtime = settings.resolved_runtime();
+    let runtime = metal_runtime.id();
+    let suffix = metal_runtime.out_suffix();
     let out = settings.out.clone().unwrap_or_else(|| root.join("out").join(format!("guest-{}{suffix}", build.id())));
     fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
@@ -236,8 +344,18 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     };
     let bundle = out.join("NativeAdrenoMetal.bundle");
 
+    let guest_stage = matches!(action, Action::All(_)).then(|| {
+        oneios_common::progress::stage_pipeline(
+            format!("Build guest kit ({})", build.id()),
+            &["Build Metal bundle", "Build camera plugin", "Build SAPD, Anisette & compat", "Assemble GPU addon"],
+        )
+    });
+
     if matches!(action, Action::All(_) | Action::Metal(_)) {
-        if settings.no_metal_rt {
+        if let Some(stage) = &guest_stage {
+            stage.enter_stage(0);
+        }
+        if metal_runtime == MetalRuntime::Legacy {
             eprintln!(
                 "Metal: explicitly using legacy 624bab3. Frontends requiring the rt barrier or swizzle ABI will fail to link."
             );
@@ -270,16 +388,43 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         _ => false,
     };
     if with_camera {
+        if let Some(stage) = &guest_stage {
+            stage.enter_stage(1);
+        }
         build_camera(root, &camera)?;
     }
     let mut compat_dir: Option<PathBuf> = None;
     if let Action::All(options) = &action {
+        if let Some(stage) = &guest_stage {
+            stage.enter_stage(2);
+        }
         let sapd_dir =
             if !options.no_sapd { Some(sapd_build::full_kit(root, options.sapd_out.clone())?) } else { None };
+        if !options.no_anisette {
+            let anisetted =
+                anisette_build::build(root, &anisette_build::Options::with_out(options.anisette_out.clone()))?;
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
+                let dst = sapd_dir.join(oneios_sapd::ANISETTE_DAEMON);
+                if dst != anisetted {
+                    fs::copy(&anisetted, &dst)?;
+                    fs::set_permissions(&dst, fs::metadata(&anisetted)?.permissions())?;
+                }
+            }
+            // The offline FairPlay daemon ships with the Anisette provider (both are Apple ID / FairPlay
+            // default components); build it into out/fairplayd and copy beside oneios-anisetted.
+            let fairplayd = fairplayd_build::build(root, &fairplayd_build::Options::with_out(None))?;
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
+                let dst = sapd_dir.join(oneios_sapd::FAIRPLAYD_DAEMON);
+                if dst != fairplayd {
+                    fs::copy(&fairplayd, &dst)?;
+                    fs::set_permissions(&dst, fs::metadata(&fairplayd)?.permissions())?;
+                }
+            }
+        }
         if !options.no_compat {
             let dest = out.join("compat");
-            if let Some(sapd_dir) = sapd_dir {
-                fs::create_dir_all(&dest)?;
+            fs::create_dir_all(&dest)?;
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
                 for name in
                     oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB])
                 {
@@ -290,6 +435,35 @@ fn execute(root: &Path, action: Action) -> Result<()> {
                 }
             } else {
                 sapd_build::build_compat(root, Some(dest.clone()))?;
+            }
+            // The two Apple ID / FairPlay daemons belong in the compat directory with the shims, so an
+            // addon assembled from out/compat carries them even when sapd itself is omitted.
+            if !options.no_anisette {
+                let anisette =
+                    options.anisette_out.clone().unwrap_or_else(|| root.join("out/anisette/oneios-anisetted"));
+                let fairplayd = root.join("out/fairplayd/oneios-fairplayd");
+                for (name, src) in
+                    [(oneios_sapd::ANISETTE_DAEMON, anisette), (oneios_sapd::FAIRPLAYD_DAEMON, fairplayd)]
+                {
+                    if src.is_file() {
+                        let dst = dest.join(name);
+                        if dst != src {
+                            fs::copy(&src, &dst)?;
+                            fs::set_permissions(&dst, fs::metadata(&src)?.permissions())?;
+                        }
+                    }
+                }
+            }
+            // The SAPD kit dir (out/sapd) carries the daemons too.
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
+                for name in [oneios_sapd::ANISETTE_DAEMON, oneios_sapd::FAIRPLAYD_DAEMON] {
+                    let src = dest.join(name);
+                    let dst = sapd_dir.join(name);
+                    if src.is_file() && dst != src {
+                        fs::copy(&src, &dst)?;
+                        fs::set_permissions(&dst, fs::metadata(&src)?.permissions())?;
+                    }
+                }
             }
             compat_dir = Some(dest);
         }
@@ -310,6 +484,9 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             });
     }
     if matches!(action, Action::All(_) | Action::Addon(_)) {
+        if let Some(stage) = &guest_stage {
+            stage.enter_stage(3);
+        }
         job::step("guest addon");
         check_metal_target(&bundle, build, runtime)?;
         metal::addon_with(
@@ -322,6 +499,9 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             false,
             None,
         )?;
+    }
+    if let Some(stage) = guest_stage {
+        stage.finish();
     }
     Ok(())
 }
@@ -382,7 +562,21 @@ fn require_radeon_member(path: &Path) -> Result<()> {
 }
 
 fn checked(command: &mut Command, step: &str) -> Result<()> {
-    let status = command.status().map_err(|error| format!("{step}: {error}"))?;
+    let status = if let Some(stage) = oneios_common::progress::active_stage() {
+        oneios_common::progress::run_command_with_stage(command, &stage, true)
+    } else if !oneios_common::progress::is_cli_suppressed() {
+        let task = oneios_common::progress::TaskProgress::new(step);
+        let res = oneios_common::progress::run_command_with_progress(command, &task, true);
+        match &res {
+            Ok(s) if s.success() => task.finish(),
+            Ok(s) => task.fail(format!("{step}: {s}")),
+            Err(e) => task.fail(e.to_string()),
+        }
+        res
+    } else {
+        command.status()
+    }
+    .map_err(|error| format!("{step}: {error}"))?;
     if !status.success() {
         return Err(format!("{step}: {status}").into());
     }
@@ -418,6 +612,32 @@ fn build_jobs() -> usize {
             .filter(|jobs| *jobs > 0)
             .map_or(available, |jobs| jobs.min(available))
     }
+}
+
+fn default_linux_clang(candidates: [&Path; 2]) -> Result<PathBuf> {
+    for clang in candidates {
+        if Command::new(clang)
+            .args([
+                "-target",
+                "arm64e-apple-ios27.0",
+                "-Werror",
+                "-fno-objc-msgsend-selector-stubs",
+                "-x",
+                "objective-c",
+                "-c",
+                "/dev/null",
+                "-o",
+                "/dev/null",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return Ok(clang.to_path_buf());
+        }
+    }
+    Err("ios toolchain: no clang supports -fno-objc-msgsend-selector-stubs for arm64e iOS (install a compatible system clang or set IOS_CLANG)".into())
 }
 
 /// Rust form of scripts/ios/env.sh. The compiler wrappers still use that file;
@@ -551,6 +771,7 @@ impl IosEnv {
                 Command::new("xcrun").args(["--sdk", "iphoneos", "--find", "clang"]),
                 "find the iPhoneOS clang",
             )?),
+            None if host == "Linux" => default_linux_clang([Path::new("/usr/bin/clang"), Path::new("clang")])?,
             None => PathBuf::from("clang"),
         };
         Ok(Self { host, sdk, sdk_version, ld, ld_version, cctools, tbd, min, target, clang, dir, repo })
@@ -690,4 +911,39 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
     metal::addon(&out.join("H9ISP.gpuaddon"), None, Some(&out), None)?;
     println!("built {}", plugin.display());
     Ok(())
+}
+
+#[test]
+fn duo_profile() {
+    for spec in ["duo", "24B91034"] {
+        assert_eq!(Build::from_str(spec, false).unwrap().target(), "iPhone19,4 24B91034");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_clang_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn guest_clang_checks_the_flag_and_prefers_the_system_compiler() {
+        let dir = std::env::temp_dir().join(format!("oneios-guest-clang-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let stub = |name, script| {
+            let path = dir.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let incompatible = stub("swiftly-clang", "#!/bin/sh\nexit 1\n");
+        let script = "#!/bin/sh\n[ \"$*\" = '-target arm64e-apple-ios27.0 -Werror -fno-objc-msgsend-selector-stubs -x objective-c -c /dev/null -o /dev/null' ]\n";
+        let system = stub("system-clang", script);
+        let path = stub("path-clang", script);
+
+        assert_eq!(default_linux_clang([&system, &path]).unwrap(), system);
+        assert_eq!(default_linux_clang([&system, &incompatible]).unwrap(), system);
+        assert_eq!(default_linux_clang([&incompatible, &path]).unwrap(), path);
+        assert!(default_linux_clang([&incompatible, &dir.join("missing")]).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

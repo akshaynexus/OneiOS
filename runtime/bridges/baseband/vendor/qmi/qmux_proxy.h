@@ -67,21 +67,29 @@ typedef struct {
   // 0 or 1, QMUX_BIND_AUTO (the subscription whose USIM is ready, from UIM card status), QMUX_BIND_OTHER (the other one),
   // QMUX_BIND_NONE.
   int bind_subscription;
+  struct br_pdn *pdn; // borrowed by guest QMUX only, owned by the native S25 Ultra session
   // The message ids of the bind requests, NAS, Voice, WMS, PBM, WDS in that order (a port's modem.bind_*); -1 = that service has no bind
   // request on this modem. bind_ids_set false: the built-in ids (0x45, 0x44, 0x4c, 0x1a, 0xaf).
   bool bind_ids_set;
   int16_t bind_id[5];
   const qmux_rule *policy; size_t npolicy;      // consulted before the default table
   bool no_default_policy;
+  bool block_euicc_management;                  // native guest cannot use ISD-R logical channels or raw APDUs
   const uint8_t *fake_services; size_t nfake_services;   // service types that "exist" and answer every request with not supported
   unsigned max_clients_per_service;             // 0: 254 (client ids 1..254)
   const char *name;                             // label in the log ("qmux1"); NULL: "qmux"
   FILE *log;                                    // one line per frame and decision; never TLV payloads. NULL: none
   const char *trace_path;                       // every frame hex-dumped here (append, mode 0600). NULL: none
+  FILE *wds_metadata_log;                       // selected WDS message IDs/results only, never payloads
+  unsigned wds_metadata_interface;             // 4 or 5: guest QMUX interface
   // The calls of a subscription each time the modem lists them (on every VOICE client of that subscription: the same list
   // may come more than once). From the reader thread with the proxy's lock held: must not block or call back in. NULL: none.
   void (*calls)(void *ctx, const qmux_calls *calls);
   void *calls_ctx;
+  bool register_voice;                          // native QMUX requests call events when opening a VOICE endpoint
+  // Initial QRTR NAS availability and changes, using the to_guest context.
+  // This is transport discovery only. It says nothing about carrier registration.
+  void (*nas_available)(void *ctx, bool available);
 } qmux_proxy_config;
 
 void qmux_proxy_config_default(qmux_proxy_config *cfg);     // bind NONE, everything else zero
@@ -90,6 +98,9 @@ void qmux_proxy_config_default(qmux_proxy_config *cfg);     // bind NONE, everyt
 // the name service announces them.
 qmux_proxy *qmux_proxy_create(const qmux_proxy_config *cfg, void (*to_guest)(void *ctx, const uint8_t *frame, size_t len), void *ctx);
 void qmux_proxy_from_guest(qmux_proxy *p, const uint8_t *bytes, size_t len);
+// Refresh cached SIM identities and subscription-to-slot mapping after native radio-on.
+// The call serializes with proxy traffic and leaves the PDN map unchanged on failure.
+void qmux_proxy_refresh_slot_map(qmux_proxy *p);
 void qmux_proxy_destroy(qmux_proxy *p);
 
 // For the tests and tools.

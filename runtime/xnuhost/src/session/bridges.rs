@@ -3,8 +3,8 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -71,11 +71,37 @@ fn current_place_mask(vcpu: usize) -> u64 {
     PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()).map_or(0, |p| place_mask(p, vcpu))
 }
 
+/// The host refused `mask`: try the vCPU's cluster mask `wide`, then `all`, the CPUs of every vCPU of the plan. The
+/// mask that `set` took and what it is, or None.
+fn widen(mask: u64, wide: u64, all: u64, mut set: impl FnMut(u64) -> bool) -> Option<(u64, &'static str)> {
+    if wide != 0 && wide != mask && set(wide) {
+        return Some((wide, "cluster mask"));
+    }
+    (all != 0 && all != mask && all != wide && set(all)).then_some((all, "plan's CPUs"))
+}
+
 fn place(tid: i32, vcpu: usize) {
     let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
     let mask = place_mask(p, vcpu);
     if let Err(e) = bcpu::set_affinity(tid, mask) {
-        if tid == 0 {
+        // The single core, or the whole cluster, can be isolated by Qualcomm core_ctl (EINVAL): widen the mask.
+        let wide = p.plan.v[vcpu].affinity();
+        let all = p.plan.v.iter().fold(0, |m, v| m | v.affinity());
+        if let Some((to, what)) = widen(mask, wide, all, |m| bcpu::set_affinity(tid, m).is_ok()) {
+            // Every vCPU thread says so (tid 0); iOS threads are placed all the time, so only their first one does.
+            static TASK_LOGGED: AtomicBool = AtomicBool::new(false);
+            if tid == 0 || !TASK_LOGGED.swap(true, Relaxed) {
+                logi!(
+                    "cpu: vCPU {} on host CPUs {:#x}: {} -> placed on the {} {:#x} instead{}",
+                    vcpu,
+                    mask,
+                    xh_core::sys::error_text(&e),
+                    what,
+                    to,
+                    if tid == 0 { "" } else { " (an iOS thread; logged once)" }
+                );
+            }
+        } else if tid == 0 {
             loge!("cpu: vCPU {} on host CPUs {:#x}: {}", vcpu, mask, xh_core::sys::error_text(&e));
         }
     }
@@ -785,7 +811,7 @@ fn net_device(slots: &mut Slots, net: &NetConfig, open: onebridges::net::NetOpen
 
 /// Match a physical model, board and chip together. A forced host profile or a
 /// saved property dump must not opt a different phone in to native radio.
-fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
+pub(crate) fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
     match host {
         "galaxy-s24-ultra" => {
             facts.model.eq_ignore_ascii_case("SM-S928B")
@@ -796,6 +822,16 @@ fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
             facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
                 && facts.device == "pa3q"
                 && facts.soc_model.eq_ignore_ascii_case("SM8750")
+        }
+        "galaxy-s26" => {
+            facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S942"))
+                && facts.device == "m1q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8850")
+        }
+        "galaxy-s26-ultra" => {
+            facts.model.eq_ignore_ascii_case("SM-S948B")
+                && facts.device == "m3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8850")
         }
         _ => false,
     }
@@ -813,7 +849,7 @@ pub(super) fn native_cellular_host_status(config: &Config) -> Result<(), &'stati
         .as_ref()
         .is_some_and(|host| hw::host_read("", "").is_ok_and(|facts| native_cellular_host(host.0.name, &facts)));
     if !supported_host {
-        return Err("requires a matched SM-S928B or S25 Ultra");
+        return Err("requires a matched SM-S928B, S25 Ultra, S26 (SM-S942), or S26 Ultra (SM-S948B)");
     }
     let android_17 = std::process::Command::new("getprop")
         .arg("ro.build.version.release")
@@ -825,6 +861,15 @@ pub(super) fn native_cellular_host_status(config: &Config) -> Result<(), &'stati
     let framework_running = std::process::Command::new("pidof").arg("system_server").status();
     if !matches!(framework_running, Ok(s) if s.code() == Some(1)) {
         return Err("requires exclusive Takeover with system_server stopped");
+    }
+    if std::process::Command::new("getprop")
+        .arg("ril.cs_svc")
+        .output()
+        .is_ok_and(|r| r.status.success() && String::from_utf8_lossy(&r.stdout).trim() == "0")
+    {
+        logi!(
+            "cellular: VoNR/IMS-only network detected (ril.cs_svc=0): CS voice dial (0x005a) and host-held IMS PDN (0x000e) apply while imsd holds IMS"
+        );
     }
     Ok(())
 }
@@ -1019,7 +1064,7 @@ impl Bridges {
         let native_args = if self.native_cellular_candidate {
             match native_cellular_args(&config.boot_args) {
                 Some(args) => Some(args),
-                None if config.native_cellular == Some(true) => return Err(BootFailed),
+                None if config.native_cellular_request() == Some(true) => return Err(BootFailed),
                 None => None,
             }
         } else {
@@ -1032,20 +1077,21 @@ impl Bridges {
                     Ok(cellular) => {
                         self.cellular = Some(cellular);
                         machine.native_cellular = true;
+                        machine.s26_baseband_node = config.s26_ultra_cellular_profile();
                         config.boot_args = args;
                         config.wifi_cell_if_no_wifi = Some(false);
                         logi!("cellular: native modem bridge enabled");
                     }
                     Err(e) => {
                         loge!("cellular: could not start modem worker: {e}");
-                        if config.native_cellular == Some(true) {
+                        if config.native_cellular_request() == Some(true) {
                             return Err(BootFailed);
                         }
                     }
                 }
                 slots.add(DeviceKind::Bridge);
                 true
-            } else if config.native_cellular == Some(true) {
+            } else if config.native_cellular_request() == Some(true) {
                 return Err(BootFailed);
             } else {
                 false
@@ -1485,11 +1531,21 @@ pub fn request_shutdown() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr,
+        clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr, widen,
         SCHED_FLAG_UCLAMP_BOTH, SCHED_FLAG_UCLAMP_MAX,
     };
     use crate::cpu;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_refused_mask_widens_to_the_cluster_and_then_the_plan() {
+        let (core, cluster, all) = (0x08, 0x78, 0xff);
+        assert_eq!(widen(core, cluster, all, |_| true), Some((cluster, "cluster mask")));
+        assert_eq!(widen(core, cluster, all, |m| m == all), Some((all, "plan's CPUs")));
+        // core_ctl already gave the cluster mask: only the plan's CPUs are left to try
+        assert_eq!(widen(cluster, cluster, all, |m| m == all), Some((all, "plan's CPUs")));
+        assert_eq!(widen(core, cluster, all, |_| false), None);
+    }
 
     #[test]
     fn native_cellular_boot_args_keep_user_jobs_or_leave_input_unchanged() {
@@ -1528,7 +1584,31 @@ mod tests {
         facts.soc_model = "SM8750".into();
         assert!(native_cellular_host("galaxy-s25-ultra", &facts));
         assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
+        assert!(!native_cellular_host("galaxy-s26", &facts));
+        facts.model = "SM-S942U1".into();
+        facts.device = "m1q".into();
+        facts.soc_model = "SM8850".into();
+        assert!(native_cellular_host("galaxy-s26", &facts));
+        assert!(!native_cellular_host("galaxy-s25-ultra", &facts));
+        facts.device = "m1s".into();
+        assert!(!native_cellular_host("galaxy-s26", &facts));
+        facts.device = "m1q".into();
+        facts.soc_model = "s5e9965".into();
+        assert!(!native_cellular_host("galaxy-s26", &facts));
         assert!(!native_cellular_host("", &facts));
+        facts.model = "SM-S948B".into();
+        facts.device = "m3q".into();
+        facts.soc_model = "SM8850".into();
+        assert!(native_cellular_host("galaxy-s26-ultra", &facts));
+        assert!(!native_cellular_host("galaxy-s26", &facts));
+        facts.model = "SM-S948U".into();
+        assert!(!native_cellular_host("galaxy-s26-ultra", &facts));
+        facts.model = "SM-S948B".into();
+        facts.device = "m1q".into();
+        assert!(!native_cellular_host("galaxy-s26-ultra", &facts));
+        facts.device = "m3q".into();
+        facts.soc_model = "SM8750".into();
+        assert!(!native_cellular_host("galaxy-s26-ultra", &facts));
     }
 
     #[test]

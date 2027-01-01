@@ -42,6 +42,55 @@ grep -q 'scripts/linux/xcrun is missing' "$t/err" || fail "unixnu-layout.sh: no 
 rm -rf "$t"
 ok "clean checkout: UniXNU fetched before its shims are laid out, the old layout kept when an input is missing"
 
+# Build the layout from a complete fake toolchain, with no host shims installed.
+if [ "$(uname -s)" = Linux ]; then
+  t=$(mktemp -d)
+  mkdir -p "$t/tc/cctools/bin" "$t/tc/cctools/include" "$t/tc/bin" "$t/u/scripts/linux" "$t/bin"
+  for lib in macho stuff; do
+    libdir="$t/tc/src/cctools-port/cctools/lib$lib/.libs"
+    mkdir -p "$libdir"
+    touch "$libdir/lib$lib.a"
+  done
+  for f in "$t"/tc/bin/{csh,iig,lzfse,mig,migcom,tcsh,unifdef} "$t/tc/cctools/bin/ld" \
+    "$t"/u/scripts/linux/{cc,codesign,gm4,install,plutil,xcrun,setup-toolchain.py} \
+    "$t"/bin/{clang,clang++,dsymutil,oneios-tool}; do
+    printf '#!/bin/sh\nexit 0\n' > "$f"
+    chmod +x "$f"
+  done
+  PATH="$t/bin:$PATH" ONEIOS_TOOL="$t/bin/oneios-tool" XNU_LINUX_PREFIX="$t/tc" \
+    UNIXNU_LAYOUT_SRC="$t/u" XNU_LINUX_CLANG="$t/bin/clang" kernel/linux/unixnu-layout.sh
+  layout="$t/tc/unixnu"
+  clt="$layout/CommandLineTools/usr/bin"
+  for pair in "$layout/bin/xcrun" "$clt/plutil" "$clt/codesign" "$clt/csh"; do
+    [ -x "$pair" ] || fail "unixnu-layout.sh did not stage $pair"
+  done
+  [ ! -e "$layout/usrbin" ] || fail "unixnu-layout.sh still stages a fake /usr/bin"
+  rm -rf "$t"
+  ok "kernel host shims use the local UniXNU layout"
+fi
+
+
+# The Linux guest compiler must accept the camera provider flag, not just the target triple.
+(
+  . scripts/ios/clang-linux.sh
+  t=$(mktemp -d)
+  trap 'rm -rf "$t"' EXIT
+  printf '#!/bin/sh\nexit 1\n' > "$t/incompatible"
+  cat > "$t/compatible" <<'SH'
+#!/bin/sh
+[ "$*" = '-target arm64e-apple-ios27.0 -Werror -fno-objc-msgsend-selector-stubs -x objective-c -c /dev/null -o /dev/null' ]
+SH
+  chmod +x "$t"/{compatible,incompatible}
+  [ "$(ios_default_linux_clang "$t/compatible" "$t/incompatible")" = "$t/compatible" ] ||
+    fail "compatible system clang not preferred"
+  [ "$(ios_default_linux_clang "$t/incompatible" "$t/compatible")" = "$t/compatible" ] ||
+    fail "compatible fallback clang not selected"
+  if ios_default_linux_clang "$t/incompatible" "$t/missing" 2>"$t/err"; then
+    fail "incompatible guest clang accepted"
+  fi
+  grep -q -- '-fno-objc-msgsend-selector-stubs' "$t/err" || fail "missing required compiler flag in diagnostic"
+)
+ok "Linux guest clang selection rejects unsupported compilers"
 # The portable helpers (kernel/lib/host.sh) with this host's tools: GNU on Linux, BSD on macOS.
 . kernel/lib/host.sh
 t=$(mktemp -d)
@@ -62,6 +111,7 @@ for table in "$PINS_SOURCES" "$PINS_TOOLCHAIN"; do
   done
 done
 [[ $XNU_COMMIT =~ ^[0-9a-f]{40}$ ]] || fail "XNU_COMMIT"
+[[ $AKS_COMMIT =~ ^[0-9a-f]{40}$ ]] || fail "AKS_COMMIT"
 ok "pins are full commits"
 
 # The series and profile checks are `oneios-tool kernel series-check` (kernel/tests/series-check.py until 2026-11-13),
@@ -497,7 +547,7 @@ if command -v "${CXX:-c++}" > /dev/null; then
   "$t/tee" || fail "keystore TEE: gate, capacity, scope, failure or timeout"
   rm -rf "$t"
   ok "keystore migration: selectors 34 and 93 validate requests and return empty replies"
-  ok "keystore selectors: 8/23/31/32/40/100/102/103/107/115/139, bag UUID v8, notify latch and async release"
+  ok "keystore selectors: hosted dispatch 100/102/103/139 and adapter hooks, bag UUID v8, notify latch and async release"
   ok "keystore TEE: stock boot stays off and KeyMint errors preserve guest output"
 else
   echo "skipped: keystore migration test (no C++ compiler)"
@@ -626,6 +676,14 @@ EOF
   "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_logic.c -o "$t/test_compat_logic" ||
     fail "compat logic: build"
   "$t/test_compat_logic" || fail "compat logic: tests"
+  "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_signin_retry.c -o "$t/test_signin_retry" ||
+    fail "sign-in retry limits: build"
+  "$t/test_signin_retry" || fail "sign-in retry limits: tests"
+  # Vendored injected-compat policy helpers (launchd disabled.plist XML/bplist parser, FairPlay IOKit
+  # tri-state classifier, process role classifiers, loopback main-thread/backoff policy).
+  "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_policy.c -o "$t/test_compat_policy" ||
+    fail "compat policy: build"
+  "$t/test_compat_policy" || fail "compat policy: tests"
   rm -rf "$t"
 fi
 ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, scopes get-task-allow, and supports opt-in Apple ID/activation/location compat shims"
@@ -827,4 +885,10 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: 0129 test (no ${CC:-cc})"
 fi
+# On-device FairPlay stack: fpdec (with kernel-pager parity), the vendored iOSStore engine, and oneios-fairplayd.
+if [ "${FAIRPLAYD_HOST_TEST:-1}" = 1 ]; then
+  sh "$ROOT/userland/anisette/tests/host-test.sh" > /dev/null || fail "anisette/fairplay host tests (userland/anisette/tests/host-test.sh)"
+  ok "fpdec crypto/parity, oneios-fairplayd engine and daemon host tests"
+fi
+
 echo "all $pass tests passed"

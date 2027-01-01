@@ -1,0 +1,61 @@
+From 04a24f6edd2a36a91b2df3f3de82350958393f84 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 21:10:00 +0530
+Subject: [PATCH] Build device tests against the current runtime interfaces
+
+The optional Vulkan device suite still supplied a string to
+each_device and a Device to Pass::check. Register both two-plane
+cases with the test matrix and pass the expected Core reference.
+---
+ crates/metal2vulkan-runtime/src/tests/fetch.rs   | 7 +++++--
+ crates/metal2vulkan-runtime/src/tests/labels.rs  | 2 ++
+ crates/metal2vulkan-runtime/src/tests/present.rs | 2 +-
+ 3 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 7b00ccf3b4776e58e0a11e9160b19b82fb835430..b83403872fc0f527e35612453a02e58c8b67120c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -50,11 +50,14 @@ pub(crate) mod on_device {
+ 
+     #[test]
+     fn fetch_two_plane_codes_reads_the_render_target() {
+-        for format in [PixelFormat::RGB84442P, PixelFormat::RGB84202P] {
++        for (format, label) in [
++            (PixelFormat::RGB84442P, Label::FetchTwoPlane444),
++            (PixelFormat::RGB84202P, Label::FetchTwoPlane420),
++        ] {
+             let Some(d) = fetching("fragment_fetch", "fetch_ordered", format) else {
+                 return;
+             };
+-            each_device("fetch_two_plane_codes", |name, _, device| {
++            each_device(label, |name, _, device| {
+                 if !device.core().translator.profile().second_planes() {
+                     return;
+                 }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 9c74134fd2115881e84199f967d8c0c1e5aba84d..a648fffd3123d30824a5b925112eaa72e65b310a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -620,6 +620,8 @@ labels! {
+     FetchCommandsNoLoopRecords = "fetch_commands_no_loop_records",
+     FetchHeldRange = "fetch_held_range",
+     FetchModifierPlane = "fetch_modifier_plane",
++    FetchTwoPlane420 = "fetch_two_plane_420",
++    FetchTwoPlane444 = "fetch_two_plane_444",
+     FetchOrdered = "fetch_ordered",
+     FetchOrderedAdd = "fetch_ordered_add",
+     FetchNativeAdd = "fetch_native_add",
+diff --git a/crates/metal2vulkan-runtime/src/tests/present.rs b/crates/metal2vulkan-runtime/src/tests/present.rs
+index 1c0697d9e17e8009b0a79c400e89bbb5f4e6a624..34f55a7f0036c6f77a6597b864305f2ba870c060 100644
+--- a/crates/metal2vulkan-runtime/src/tests/present.rs
++++ b/crates/metal2vulkan-runtime/src/tests/present.rs
+@@ -517,7 +517,7 @@ mod on_device {
+                     ] {
+                         check.color_attachments[0].load_action = action;
+                         check.render_target_width = width;
+-                        let mapped = crate::pass::Pass::check(&device, &check).expect("pass");
++                        let mapped = crate::pass::Pass::check(device.core(), &check).expect("pass");
+                         assert!(mapped.colors[0].as_ref().unwrap().load == expected);
+                     }
+                     drop(check);

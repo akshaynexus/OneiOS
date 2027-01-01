@@ -18,9 +18,10 @@ use super::proto::{self, *};
 use super::wonder::{
     caps_reply, freq_ok, mac_reply, mac_tsf_reply, radiotap_rx, radiotap_tx, set_bssid_filter, set_channel_schedule,
     set_feature, set_fixed_tx_rate, set_frequency, set_regulatory, AwdlKind, ChannelScheduleReq, WonderMacTsf,
-    WonderOps, WonderScheduleEntry, AWDL_BSSID, WONDER_CMD_GET_CAP, WONDER_CMD_GET_IF_MAC_ADDR, WONDER_CMD_GET_MAC_TSF,
-    WONDER_CMD_SET_CHANNEL_SCHEDULE_REQ, WONDER_CMD_SET_FEATURES, WONDER_CMD_SET_FILTER, WONDER_CMD_SET_FIXED_TX_RATE,
-    WONDER_CMD_SET_FREQUENCY, WONDER_CMD_SET_REGULATORY, WONDER_FEATURE_CH_HOPPING,
+    WonderOps, WonderScheduleEntry, AWDL_BSSID, WONDER_BW_20, WONDER_CMD_GET_CAP, WONDER_CMD_GET_IF_MAC_ADDR,
+    WONDER_CMD_GET_MAC_TSF, WONDER_CMD_SET_CHANNEL_SCHEDULE_REQ, WONDER_CMD_SET_FEATURES, WONDER_CMD_SET_FILTER,
+    WONDER_CMD_SET_FIXED_TX_RATE, WONDER_CMD_SET_FREQUENCY, WONDER_CMD_SET_REGULATORY, WONDER_FEATURE_CH_HOPPING,
+    WONDER_ROLE_STA,
 };
 use crate::hal::binder::{last_errno, strerror};
 use crate::proto::wire::Wire;
@@ -33,6 +34,41 @@ use std::time::{Duration, Instant};
 use xh_core::thread::lock;
 
 const CMD_QUEUE_MAX: usize = 128;
+
+/// One AWDL channel sequence: 16 slots of 64 TU.
+pub const SEQ_SLOTS: usize = 16;
+const SLOT_TU: u32 = 64;
+const SLOT_US: u64 = SLOT_TU as u64 * 1024;
+const SEQ_US: u64 = SLOT_US * SEQ_SLOTS as u64;
+/// The driver asks for 50 ms before a schedule starts (`maximum_channel_switch_time_us`); the rest covers our calls.
+const PLAN_LEAD_US: u64 = 60_000;
+/// How far the sequence may move before the radio gets it again, and how often it is sent again for clock drift.
+const PLAN_DRIFT_US: u64 = 3_000;
+const PLAN_REFRESH: Duration = Duration::from_secs(30);
+
+/// The scheduler marks station-only slots as zero. A shared frequency alone cannot tell which role owns a slot.
+fn plan_entries(slots: &[u16; SEQ_SLOTS]) -> [WonderScheduleEntry; SEQ_SLOTS] {
+    std::array::from_fn(|i| {
+        let freq = slots[i];
+        if freq == 0 {
+            WonderScheduleEntry { freq_mhz: 0, bw: WONDER_BW_20, role: WONDER_ROLE_STA }
+        } else {
+            WonderScheduleEntry::nop_20mhz(u32::from(freq))
+        }
+    })
+}
+
+/// The first slot that begins at least [`PLAN_LEAD_US`] from now: its index and the microseconds until it begins.
+fn plan_start(into_us: u64) -> (u32, u64) {
+    let slot = (into_us + PLAN_LEAD_US).div_ceil(SLOT_US);
+    ((slot % SEQ_SLOTS as u64) as u32, slot * SLOT_US - into_us)
+}
+
+/// The distance between two positions in the repeating sequence.
+fn plan_drift(a_us: u64, b_us: u64) -> u64 {
+    let d = a_us.abs_diff(b_us) % SEQ_US;
+    d.min(SEQ_US - d)
+}
 
 /// Parse an incoming guest Ethernet control frame header, returning `(msg_kind, payload)`.
 pub fn parse_guest_control(frame: &[u8]) -> Option<(u16, &[u8])> {
@@ -74,6 +110,15 @@ fn valid_unicast_mac(mac: [u8; 6]) -> bool {
     mac != [0; 6] && (mac[0] & 1) == 0
 }
 
+/// The channel sequence the Wi-Fi firmware follows by itself.
+#[derive(Debug)]
+struct Plan {
+    entries: [WonderScheduleEntry; SEQ_SLOTS],
+    /// When a first slot of the sequence began.
+    origin: Instant,
+    sent: Instant,
+}
+
 #[derive(Debug)]
 struct Active {
     ifindex: u32,
@@ -85,6 +130,7 @@ struct Active {
     last_tsf_us: u64,
     has_tsf: bool,
     sched_enabled: bool,
+    plan: Option<Plan>,
     tune_err_logged: u32,
     tx_action: u64,
     tx_data: u64,
@@ -93,6 +139,11 @@ struct Active {
     rx_data: u64,
     rx_unicast_data: u64,
     rx_dropped: u64,
+    // Every AF_PACKET frame, our own echoed transmissions, and other 802.11 traffic: zero frames beyond the echoes
+    // means Wonder's receive path gave nothing at all; other frames without AWDL mean no AWDL peer on that channel.
+    rx_frames: u64,
+    rx_own: u64,
+    rx_other: u64,
     retunes: u64,
     retune_errors: u64,
     last_stats_at: Instant,
@@ -155,6 +206,8 @@ impl<O: WonderOps> AwdlSession<O> {
         self.active.as_ref().map(|a| a.handle)
     }
 
+    /// Last programmed target. A schedule ACK may precede the actual TSF
+    /// switch. A monitor's nl80211 WIPHY_FREQ is separate from Wondertap.
     pub fn active_freq(&self) -> u16 {
         self.active.as_ref().map_or(0, |a| a.freq_mhz)
     }
@@ -205,10 +258,12 @@ impl<O: WonderOps> AwdlSession<O> {
             if valid_unicast_mac(req.mac) {
                 a.guest_awdl_mac = req.mac;
             }
-            let freq = if freq_ok(u32::from(req.freq_mhz)) { req.freq_mhz } else { a.freq_mhz };
-            let cur_freq = a.freq_mhz;
-            if freq != cur_freq {
-                let _ = self.set_channel(freq);
+            if req.freq_mhz != a.freq_mhz && freq_ok(u32::from(req.freq_mhz)) {
+                if let Err(e) = self.set_channel(req.freq_mhz) {
+                    // A state error tells the guest the device stopped. Keep
+                    // the working session and report its unchanged frequency.
+                    self.log_tune_error("enable retune", req.freq_mhz, e);
+                }
             }
             if self.last_tsf_us() == 0 {
                 let _ = self.query_mac_tsf();
@@ -339,7 +394,9 @@ impl<O: WonderOps> AwdlSession<O> {
                     caps = Some(c);
                 }
             }
-            let mut ch_hop_enabled = caps.is_some_and(|c| c.ch_hopping);
+            // GET_CAP reports support. When SET_FEATURES exists, its success
+            // is what enables hopping in the provider's IFF_UP parameters.
+            let mut ch_hop_enabled = !has_features && caps.is_some_and(|c| c.ch_hopping);
             if has_features {
                 // On Samsung One UI 8 (`qca_cld3_kiwi_v2.ko` + `wonder.ko` 1.6.4), `__wlan_hdd_start_wondertap_intf`
                 // rejects same-band STA MCC (e.g. `wlan0` on 5220 MHz + Wonder on 5745 MHz) with `-EINVAL` (`-22`)
@@ -456,6 +513,7 @@ impl<O: WonderOps> AwdlSession<O> {
                 last_tsf_us: initial_tsf_us,
                 has_tsf,
                 sched_enabled,
+                plan: None,
                 tune_err_logged: 0,
                 tx_action: 0,
                 tx_data: 0,
@@ -464,6 +522,9 @@ impl<O: WonderOps> AwdlSession<O> {
                 rx_data: 0,
                 rx_unicast_data: 0,
                 rx_dropped: 0,
+                rx_frames: 0,
+                rx_own: 0,
+                rx_other: 0,
                 retunes: 0,
                 retune_errors: 0,
                 last_stats_at: Instant::now(),
@@ -579,6 +640,82 @@ impl<O: WonderOps> AwdlSession<O> {
         }
     }
 
+    /// Give the radio the whole channel sequence ahead of time. `slots` are the frequencies of one sequence (0: no AWDL
+    /// in that slot) and `into_us` how long ago its first slot began. The firmware then changes channel by itself, on
+    /// time. One request per slot cannot do that: the driver starts each request 50 ms later, and a slot lasts 65 ms.
+    /// `false`: this radio has no schedules, tune it slot by slot.
+    pub fn follow_sequence(&mut self, slots: &[u16; SEQ_SLOTS], into_us: u64) -> bool {
+        let Some(a) = self.active.as_mut() else { return false };
+        if !a.sched_enabled || !a.has_tsf {
+            return false;
+        }
+        let into_us = into_us % SEQ_US;
+        let entries = plan_entries(slots);
+        let now = Instant::now();
+        if let Some(plan) = a.plan.as_ref() {
+            let expected = now.saturating_duration_since(plan.origin).as_micros() as u64;
+            if plan.entries == entries
+                && plan_drift(expected, into_us) <= PLAN_DRIFT_US
+                && now.saturating_duration_since(plan.sent) < PLAN_REFRESH
+            {
+                let freq = slots[(into_us / SLOT_US) as usize];
+                if freq != 0 {
+                    a.freq_mhz = freq;
+                }
+                return true;
+            }
+        }
+        let ifindex = a.ifindex;
+        let Some(tsf) = self.query_mac_tsf() else {
+            return self.plan_failed("GET_MAC_TSF gave no time", -libc::EIO);
+        };
+        // The reply is at most this call old: take its middle.
+        let after = Instant::now();
+        let call_us = after.saturating_duration_since(now).as_micros() as u64;
+        let into_us = into_us + call_us / 2;
+        let (next_idx, wait_us) = plan_start(into_us);
+        let payload = set_channel_schedule(
+            1024,
+            &ChannelScheduleReq {
+                next_idx,
+                dwell_time_tu: SLOT_TU,
+                switch_time_tsf: Some((tsf.mac_tsf_us as u32).wrapping_add(wait_us as u32)),
+                tsf_offset_us: None,
+                entries: &entries,
+            },
+        )
+        .unwrap_or_default();
+        if let Err(e) = self.ops.vendor(ifindex, WONDER_CMD_SET_CHANNEL_SCHEDULE_REQ, &payload) {
+            return self.plan_failed("SET_CHANNEL_SCHEDULE_REQ failed", e);
+        }
+        if let Some(a) = self.active.as_mut() {
+            if a.plan.is_none() {
+                let own = entries.iter().filter(|e| e.role != WONDER_ROLE_STA).count();
+                br_info!("awdl: the radio follows the whole sequence: {own} of {SEQ_SLOTS} slots AWDL, the rest Wi-Fi");
+            }
+            let origin = now + Duration::from_micros(call_us / 2);
+            let origin = origin.checked_sub(Duration::from_micros(into_us)).unwrap_or(origin);
+            a.plan = Some(Plan { entries, origin, sent: after });
+            a.retunes += 1;
+            let freq = slots[(into_us / SLOT_US) as usize % SEQ_SLOTS];
+            if freq != 0 {
+                a.freq_mhz = freq;
+            }
+        }
+        true
+    }
+
+    /// This session goes back to one request per slot.
+    fn plan_failed(&mut self, what: &str, err: i32) -> bool {
+        br_error!("awdl: {what} ({}): the radio is tuned slot by slot, AirDrop may miss devices", strerror(err));
+        if let Some(a) = self.active.as_mut() {
+            a.plan = None;
+            a.has_tsf = false;
+            a.retune_errors += 1;
+        }
+        false
+    }
+
     fn maybe_log_stats(&mut self) {
         let Some(a) = self.active.as_mut() else {
             return;
@@ -598,7 +735,7 @@ impl<O: WonderOps> AwdlSession<O> {
         a.last_stats_rx_data = a.rx_data;
         a.last_stats_rx_unicast_data = a.rx_unicast_data;
         br_info!(
-            "awdl: 60 s: freq {} MHz, tx act {} data {} (total {}/{}, err {}), rx act {} data {} unicast {} (total {}/{}/{}, drop {}), retunes {} (err {})",
+            "awdl: 60 s: freq {} MHz, tx act {} data {} (total {}/{}, err {}), rx act {} data {} unicast {} (total {}/{}/{}, drop {}), frames {} (own {}, other {}), retunes {} (err {})",
             a.freq_mhz,
             dtx_act,
             dtx_data,
@@ -612,6 +749,9 @@ impl<O: WonderOps> AwdlSession<O> {
             a.rx_data,
             a.rx_unicast_data,
             a.rx_dropped,
+            a.rx_frames,
+            a.rx_own,
+            a.rx_other,
             a.retunes,
             a.retune_errors
         );
@@ -631,13 +771,12 @@ impl<O: WonderOps> AwdlSession<O> {
         if mpdu.is_empty() || mpdu.len() > OW_AWDL_MAX_FRAME {
             return Err(-libc::EMSGSIZE);
         }
-        if hdr.freq_mhz != 0 && freq_ok(u32::from(hdr.freq_mhz)) {
-            let need_tune = self.active.as_ref().is_some_and(|a| a.freq_mhz != hdr.freq_mhz);
-            if need_tune {
-                if let Err(e) = self.set_channel_with_dwell(hdr.freq_mhz, hdr.stay_us) {
-                    self.log_tune_error("tx retune", hdr.freq_mhz, e);
-                }
-            }
+        let planned = self.active.as_ref().is_some_and(|a| a.plan.is_some());
+        if hdr.freq_mhz != 0 && hdr.freq_mhz != self.active_freq() && !planned {
+            // Do not send on the previous channel and acknowledge a failed
+            // retune. tx_with_done maps transient errors to a retryable expiry.
+            self.set_channel_with_dwell(hdr.freq_mhz, hdr.stay_us)
+                .inspect_err(|&e| self.log_tune_error("tx retune", hdr.freq_mhz, e))?;
         }
         let Some(a) = self.active.as_mut() else {
             return Err(-libc::ENETDOWN);
@@ -687,18 +826,24 @@ impl<O: WonderOps> AwdlSession<O> {
     /// returning `None` for non-AWDL, malformed, bad-FCS, oversized, or self-echoed frames.
     pub fn filter_rx(&mut self, raw: &[u8]) -> Option<Vec<u8>> {
         let a = self.active.as_mut()?;
-        let rx = radiotap_rx(raw)?;
+        a.rx_frames += 1;
+        let Some(rx) = radiotap_rx(raw) else {
+            a.rx_other += 1;
+            return None;
+        };
         if rx.bad_fcs {
             a.rx_dropped += 1;
-            return None;
-        }
-        if !matches!(rx.frame.kind, AwdlKind::Action | AwdlKind::Data) {
             return None;
         }
         if (a.vdev_mac != [0; 6] && rx.frame.source == a.vdev_mac)
             || (a.guest_awdl_mac != [0; 6] && rx.frame.source == a.guest_awdl_mac)
         {
+            a.rx_own += 1;
             return None; // drop our own echoed transmissions
+        }
+        if !matches!(rx.frame.kind, AwdlKind::Action | AwdlKind::Data) {
+            a.rx_other += 1;
+            return None;
         }
         if rx.mpdu.len() > OW_AWDL_MAX_FRAME {
             a.rx_dropped += 1;
@@ -758,7 +903,7 @@ impl<O: WonderOps> AwdlSession<O> {
             }
             let _ = self.ops.del_iface(a.ifindex);
             br_info!(
-                "awdl: Wonder {} closed (tx act {} data {} err {}, rx act {} data {} unicast {} drop {}, retunes {} err {})",
+                "awdl: Wonder {} closed (tx act {} data {} err {}, rx act {} data {} unicast {} drop {}, frames {} own {} other {}, retunes {} err {})",
                 self.name,
                 a.tx_action,
                 a.tx_data,
@@ -767,6 +912,9 @@ impl<O: WonderOps> AwdlSession<O> {
                 a.rx_data,
                 a.rx_unicast_data,
                 a.rx_dropped,
+                a.rx_frames,
+                a.rx_own,
+                a.rx_other,
                 a.retunes,
                 a.retune_errors
             );
@@ -786,6 +934,24 @@ enum Cmd {
     Probe,
     Guest(Vec<u8>),
     Quit,
+}
+
+// Keep one extra slot for a validated stop behind already accepted TX (which may owe
+// completions). Once occupied, no more work can follow it until the worker catches up.
+fn enqueue(queue: &mut VecDeque<Cmd>, cmd: Cmd) -> bool {
+    if matches!(cmd, Cmd::Quit) {
+        queue.clear();
+    } else if matches!(queue.back(), Some(Cmd::Quit)) {
+        return false;
+    } else if queue.len() >= CMD_QUEUE_MAX {
+        let Cmd::Guest(frame) = &cmd else { return false };
+        let Some((OW_AWDL_ENABLE, payload)) = parse_guest_control(frame) else { return false };
+        if queue.len() > CMD_QUEUE_MAX || OwAwdlEnable::parse(payload).is_none_or(|en| en.enable != 0) {
+            return false;
+        }
+    }
+    queue.push_back(cmd);
+    true
 }
 
 /// Live Wonder 1.5 AWDL bridge worker for `Wlan`.
@@ -830,15 +996,9 @@ impl AwdlBridge {
     }
 
     fn push(&self, cmd: Cmd) {
-        let mut q = lock(&self.queue);
-        if matches!(cmd, Cmd::Quit) {
-            q.clear();
-            q.push_back(cmd);
-        } else if q.len() < CMD_QUEUE_MAX {
-            q.push_back(cmd);
+        if enqueue(&mut lock(&self.queue), cmd) {
+            self.kick();
         }
-        drop(q);
-        self.kick();
     }
 
     pub fn probe(&self) {
@@ -1013,6 +1173,9 @@ mod tests {
     const T_STA: u32 = 2;
     const T_MON: u32 = 6;
 
+    /// A schedule request: the next index, the switch TSF, and each entry's frequency and role.
+    type PlanSeen = (u32, u32, Vec<(u32, u32)>);
+
     #[derive(Default)]
     struct MockWonder {
         has_wonder: bool,
@@ -1021,9 +1184,12 @@ mod tests {
         sta_freq: u32,
         reject_same_band_mcc_without_ch_hop: bool,
         ch_hop_enabled: bool,
+        feature_fail: Option<i32>,
+        freq_fail: Option<i32>,
         sched_fail: Option<i32>,
         mac_tsf_us: u64,
         last_dwell_tu: u32,
+        last_plan: Option<PlanSeen>,
         pending_freq: u32,
         country: String,
         vdev_mac: [u8; 6],
@@ -1129,6 +1295,9 @@ mod tests {
         fn vendor(&mut self, _ifindex: u32, subcmd: u32, data: &[u8]) -> Result<Vec<u8>, i32> {
             self.calls.push(format!("vendor:{subcmd}"));
             if subcmd == 1 && data.len() >= 8 {
+                if let Some(err) = self.freq_fail {
+                    return Err(err);
+                }
                 let freq = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
                 self.pending_freq = freq;
                 self.freq_history.push(freq);
@@ -1137,6 +1306,14 @@ mod tests {
                 if let Some(err) = self.sched_fail {
                     return Err(err);
                 }
+                let field = |attrs: &[u8], kind: u16| {
+                    super::super::nl::attrs(attrs)
+                        .find(|(k, v)| *k == kind && v.len() == 4)
+                        .map_or(0, |(_, v)| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                };
+                let list = super::super::nl::attrs(data).find(|(k, _)| *k == 5).map_or(&[][..], |(_, v)| v);
+                let entries = super::super::nl::attrs(list).map(|(_, e)| (field(e, 1), field(e, 3))).collect();
+                self.last_plan = Some((field(data, 2), field(data, 4), entries));
                 for (k, v) in super::super::nl::attrs(data) {
                     if k == 3 && v.len() == 4 {
                         self.last_dwell_tu = u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
@@ -1165,6 +1342,9 @@ mod tests {
                 return Ok(reply);
             }
             if subcmd == 11 && data.len() >= 16 {
+                if let Some(err) = self.feature_fail {
+                    return Err(err);
+                }
                 // ATTR_FEATURE_ID (1, u32) = 0 (CH_HOPPING), ATTR_FEATURE_ENABLE (2, u8)
                 let feat = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
                 if feat == WONDER_FEATURE_CH_HOPPING {
@@ -1172,7 +1352,7 @@ mod tests {
                 }
             }
             if subcmd == 8 {
-                // GET_CAP reply: max_frame=8000, amsdu=1, ampdu=0, ch_hop=1, tx_status=1, nss=2, ra=0
+                // GET_CAP reply: max_frame=8000, amsdu=1, ampdu=0, ch_hop=1, hbs_support=1, nss=2, ra=0
                 return Ok(vec![
                     0x08, 0x00, 0x01, 0x00, 0x40, 0x1f, 0x00, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
                     0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00,
@@ -1257,6 +1437,25 @@ mod tests {
             f.extend_from_slice(&mpdu);
         }
         f
+    }
+
+    #[test]
+    fn saturated_queue_reserves_stop_and_quit_always_wins() {
+        let control = |enable| {
+            let req = OwAwdlEnable { enable, ..Default::default() };
+            Cmd::Guest(proto::frame(&OW_ADDRESS, &[2; 6], OW_AWDL_ENABLE, &[&req.to_bytes()]).unwrap())
+        };
+        let mut queue = VecDeque::from_iter((0..CMD_QUEUE_MAX).map(|_| Cmd::Probe));
+        assert!(!enqueue(&mut queue, control(1)));
+        assert!(!enqueue(&mut queue, Cmd::Guest(Vec::new())));
+        assert!(enqueue(&mut queue, control(0)));
+        assert!(!enqueue(&mut queue, control(0)));
+        assert_eq!(queue.len(), CMD_QUEUE_MAX + 1);
+        assert!(matches!(queue.back(), Some(Cmd::Guest(_))));
+        assert!(enqueue(&mut queue, Cmd::Quit));
+        assert!(!enqueue(&mut queue, control(1)));
+        assert!(matches!(queue.front(), Some(Cmd::Quit)));
+        assert_eq!(queue.len(), 1);
     }
 
     #[test]
@@ -1515,9 +1714,80 @@ mod tests {
         for _ in 0..3 {
             assert!(s.recv_once(0, &mut buf).unwrap().is_some());
         }
+        // Our own echoed action frame and a public action frame from the peer reach no guest but are counted.
+        s.ops_mut().rx_queue.push_back(make_radiotap_awdl(4000, 5745, -50, false, guest_awdl_mac, false));
+        let mut public = make_radiotap_awdl(5000, 5745, -50, false, peer_mac, false);
+        public[24 + 24] = 4;
+        s.ops_mut().rx_queue.push_back(public);
+        s.ops_mut().rx_queue.push_back(vec![1, 2, 3]);
+        for _ in 0..3 {
+            assert!(s.recv_once(0, &mut buf).unwrap().is_none());
+        }
         let a = s.active.as_ref().unwrap();
         assert_eq!((a.tx_action, a.tx_data), (1, 1));
         assert_eq!((a.rx_action, a.rx_data, a.rx_unicast_data), (1, 2, 1));
+        assert_eq!((a.rx_frames, a.rx_own, a.rx_other), (6, 1, 2));
+    }
+
+    #[test]
+    fn wonder16_rejected_feature_is_not_enabled_by_get_cap() {
+        let mut mock = MockWonder::with_wonder();
+        mock.has_wonder16 = true;
+        mock.sta_freq = 5220;
+        mock.feature_fail = Some(-libc::EINVAL);
+        let mut s = AwdlSession::new(mock, "wlan0", [2; 6]);
+        let st = s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5220, ..Default::default() });
+        assert_eq!((st.running, st.freq_mhz), (1, 5220));
+        assert!(!s.ops().ch_hop_enabled);
+        let n = s.ops().calls.len();
+        s.set_channel_with_dwell(2437, 65_536).unwrap();
+        s.set_channel_with_dwell(5220, 65_536).unwrap();
+        assert_eq!(s.ops().calls[n..], ["vendor:1", "vendor:1"]);
+        assert_eq!(s.ops().freq_history, [5220, 2437, 5220]);
+
+        // A fresh enable negotiates again. The earlier fallback is per-session.
+        s.disable();
+        s.ops_mut().feature_fail = None;
+        assert_eq!(s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5220, ..Default::default() }).running, 1);
+        s.set_channel_with_dwell(2437, 65_536).unwrap();
+        assert_eq!(s.ops().calls.last().unwrap(), "vendor:6");
+    }
+
+    #[test]
+    fn tx_never_sends_on_the_previous_channel_after_a_failed_retune() {
+        let mut mock = MockWonder::with_wonder();
+        mock.has_wonder16 = true;
+        let mut s = AwdlSession::new(mock, "wlan0", [2; 6]);
+        assert_eq!(s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5220, ..Default::default() }).running, 1);
+        let data = make_unicast_awdl_data([4; 6], [2; 6], 42, 64);
+        let hdr = OwAwdlTx { freq_mhz: 2437, flags: 0, stay_us: 65_536 };
+        s.ops_mut().sched_fail = Some(-libc::EBUSY);
+        s.ops_mut().freq_fail = Some(-libc::EBUSY);
+        let (rc, done) = s.tx_with_done(&hdr, &data);
+        assert_eq!(rc, Err(-libc::EBUSY));
+        let done = done.unwrap();
+        let (_, payload) = parse_guest_control(&done).unwrap();
+        let tx = OwAwdlTxDone::parse(payload).unwrap();
+        assert_eq!((tx.token, tx.outcome), (42, OW_AWDL_TX_EXPIRED));
+        assert_eq!(s.active_freq(), 5220);
+        assert!(s.ops().tx_frames.is_empty());
+        s.ops_mut().sched_fail = None;
+        s.tx(&hdr, &data).unwrap();
+        assert_eq!(s.active_freq(), 2437);
+        assert_eq!(s.ops().tx_frames.len(), 1);
+    }
+
+    #[test]
+    fn repeated_enable_reports_the_existing_channel_when_a_retune_fails() {
+        let mut s = AwdlSession::new(MockWonder::with_wonder(), "wlan0", [2; 6]);
+        let enable = |freq_mhz| OwAwdlEnable { enable: 1, freq_mhz, ..Default::default() };
+        assert_eq!(s.enable(&enable(5220)).running, 1);
+        s.ops_mut().freq_fail = Some(-libc::EBUSY);
+        let st = s.enable(&enable(2437));
+        assert_eq!((st.running, st.error, st.freq_mhz), (1, 0, 5220));
+        assert!(s.is_running());
+        s.ops_mut().freq_fail = None;
+        assert_eq!(s.enable(&enable(2437)).freq_mhz, 2437);
     }
 
     #[test]
@@ -1558,5 +1828,93 @@ mod tests {
         let calls_before = s.ops().calls.len();
         s.set_channel_with_dwell(5745, 32_768).unwrap();
         assert_eq!(s.ops().calls[calls_before..], ["vendor:1"]);
+    }
+
+    #[test]
+    fn the_radio_gets_the_whole_sequence_before_it_starts() {
+        let mut mock = MockWonder::with_wonder();
+        mock.has_wonder16 = true;
+        mock.mac_tsf_us = 0xffff_ff00; // the 32-bit TSF wraps before the schedule starts
+        let mut s = AwdlSession::new(mock, "wlan0", [2; 6]);
+        s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, ..Default::default() });
+
+        // The station on channel 44, peers active: 149, 6 and 44 where peers meet, Wi-Fi elsewhere.
+        let mut slots = std::array::from_fn(|i| if i % 8 < 4 { 5220 } else { 0 });
+        (slots[2], slots[8], slots[9], slots[11]) = (5745, 2437, 5745, 5745);
+        let into = 3 * SLOT_US + 1_000;
+        assert!(s.follow_sequence(&slots, into));
+        let (next, tsf, entries) = s.ops().last_plan.clone().unwrap();
+        // 64.5 ms are left in slot 3: enough for the driver's 50 ms, so the schedule starts with slot 4.
+        assert_eq!(next, 4);
+        let wait = tsf.wrapping_sub(0xffff_ff00);
+        assert!((50_000..=64_536).contains(&wait), "{wait}");
+        assert_eq!(s.ops().last_dwell_tu, 64);
+        assert_eq!(entries.len(), SEQ_SLOTS);
+        for (i, &(freq, role)) in entries.iter().enumerate() {
+            let want = if i % 8 >= 4 {
+                (0, WONDER_ROLE_STA)
+            } else {
+                (u32::from(slots[i]), super::super::wonder::WONDER_ROLE_NOP)
+            };
+            assert_eq!((freq, role), want, "slot {i}");
+        }
+
+        // The same sequence in the same phase is not sent again, and a frame does not retune the radio.
+        let calls = s.ops().calls.len();
+        assert!(s.follow_sequence(&slots, into + 500));
+        s.tx(&OwAwdlTx { freq_mhz: 2437, flags: 0, stay_us: 0 }, &[0xd0; 64]).unwrap();
+        assert!(!s.ops().calls[calls..].iter().any(|c| c.starts_with("vendor:")), "{:?}", &s.ops().calls[calls..]);
+
+        // Another phase (a new AWDL master) and another sequence are.
+        assert!(s.follow_sequence(&slots, into + 20_000));
+        slots[1] = 5745;
+        assert!(s.follow_sequence(&slots, into + 20_000));
+        assert_eq!(s.ops().calls.iter().filter(|c| *c == "vendor:6").count(), 3);
+
+        // A refused schedule leaves this session to the slot by slot path.
+        s.ops_mut().sched_fail = Some(-libc::EOPNOTSUPP);
+        slots[1] = 0;
+        assert!(!s.follow_sequence(&slots, into));
+        assert!(!s.follow_sequence(&slots, into));
+    }
+
+    #[test]
+    fn shared_channel_listens_in_both_halves_of_a_wildcard_search() {
+        let mut mock = MockWonder::with_wonder();
+        mock.has_wonder16 = true;
+        mock.mac_tsf_us = 100_000;
+        let mut s = AwdlSession::new(mock, "wlan0", [2; 6]);
+        s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, ..Default::default() });
+        for half in 0..2 {
+            let slots = std::array::from_fn(|i| if (i / 4) % 2 == half { 5220 } else { 0 });
+            assert!(s.follow_sequence(&slots, 0));
+            let (_, _, entries) = s.ops().last_plan.as_ref().unwrap();
+            assert_eq!(entries.len(), SEQ_SLOTS);
+            for (i, &entry) in entries.iter().enumerate() {
+                let expected =
+                    if slots[i] == 0 { (0, WONDER_ROLE_STA) } else { (5220, super::super::wonder::WONDER_ROLE_NOP) };
+                assert_eq!(entry, expected, "half {half}, slot {i}");
+            }
+        }
+        assert_eq!(s.ops().calls.iter().filter(|c| *c == "vendor:6").count(), 2);
+    }
+
+    #[test]
+    fn a_schedule_starts_at_a_slot_the_driver_can_still_meet() {
+        for into in (0..SEQ_US).step_by(997) {
+            let (slot, wait) = plan_start(into);
+            assert!((PLAN_LEAD_US..PLAN_LEAD_US + SLOT_US).contains(&wait));
+            assert_eq!((into + wait) % SEQ_US, u64::from(slot) * SLOT_US);
+        }
+        assert_eq!(plan_drift(SEQ_US - 1_000, 1_000), 2_000);
+    }
+
+    #[test]
+    fn a_station_on_another_channel_gets_every_slot_awdl_leaves_empty() {
+        let mut slots = [0u16; SEQ_SLOTS];
+        (slots[2], slots[8], slots[10]) = (5745, 2437, 5220);
+        let plan = plan_entries(&slots);
+        assert_eq!(plan.iter().filter(|e| e.role == WONDER_ROLE_STA).count(), 13);
+        assert_eq!((plan[2].freq_mhz, plan[8].freq_mhz, plan[10].freq_mhz), (5745, 2437, 5220));
     }
 }

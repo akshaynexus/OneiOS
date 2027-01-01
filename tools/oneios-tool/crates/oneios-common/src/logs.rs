@@ -5,7 +5,7 @@
 use anyhow::{bail, Result};
 
 /// The stage's named log files: the id (`phone log --file`), its path below the stage, and what it is.
-pub const FILES: [(&str, &str, &str); 10] = [
+pub const FILES: [(&str, &str, &str); 11] = [
     (
         "xnuhost",
         "session/xnuhost.log",
@@ -30,6 +30,7 @@ pub const FILES: [(&str, &str, &str); 10] = [
         "control/bootui/renderer.log",
         "the OneOS SurfaceControl boot-screen renderer (diagnostic for display=drm takeover)",
     ),
+    ("cpu-cap", "control/cpu-cap.log", "takeover CPU thermal limits and transitions"),
     ("watchdog", "control/watchdog_feeder.log", "the watchdog feeder"),
     ("usb", "control/usb.log", "the session's USB watcher: the gadget and adbd, its repairs"),
 ];
@@ -43,6 +44,24 @@ pub fn treble_alt_rel(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// The logs of `phone ikernel` (iDroid's ikernel beside One UI, below the stage's `ikernel/`): the id, its path, what it
+/// is. Not in [`FILES`]: they are not a session's, and `phone log --list` lists the session's.
+pub const IKERNEL_FILES: [(&str, &str, &str); 4] = [
+    ("ikernel", "ikernel/logs/boot.log", "phone ikernel boot: ikernel and launchd"),
+    ("ikernel-run", "ikernel/logs/run.log", "the last phone ikernel run (the Rust port)"),
+    ("ikernel-run-ref", "ikernel/logs/run-ref.log", "the last phone ikernel run --ref (the C++ reference)"),
+    ("ikernel-prepare", "ikernel/logs/prepare-root.log", "phone ikernel prepare-root: the download and fwprep install"),
+];
+
+/// The last Gunyah session's logs. Its stage (`oneos-ios`) is beside iOS's, so the paths leave the stage by one step.
+/// Not in [`FILES`]: a phone that never ran Gunyah has none.
+pub const GUNYAH_FILES: [(&str, &str, &str); 4] = [
+    ("gunyah-session", "../oneos-ios/logs/kms-session.log", "the Gunyah session's script"),
+    ("gunyah-crosvm", "../oneos-ios/logs/crosvm.log", "the Gunyah virtual machine"),
+    ("gunyah-console", "../oneos-ios/logs/console.log", "the Gunyah guest's console"),
+    ("gunyah-bridge", "../oneos-ios/logs/hw-bridge.log", "the Gunyah hardware bridge"),
+];
 
 /// Named previous-boot / Treble logs accepted explicitly under `logs/`.
 pub const EXTRA_TREBLE_LOGS: [&str; 8] = [
@@ -64,6 +83,12 @@ pub fn rel_path_of(name: &str) -> Result<String> {
         other => other,
     };
     if let Some((_, path, _)) = FILES.iter().find(|(n, _, _)| *n == name) {
+        return Ok(path.to_string());
+    }
+    if let Some((_, path, _)) = IKERNEL_FILES.iter().find(|(n, _, _)| *n == name) {
+        return Ok(path.to_string());
+    }
+    if let Some((_, path, _)) = GUNYAH_FILES.iter().find(|(n, _, _)| *n == name) {
         return Ok(path.to_string());
     }
     if EXTRA_TREBLE_LOGS.contains(&name) {
@@ -88,6 +113,7 @@ mod tests {
         assert_eq!(rel_path_of("xnuhost").unwrap(), "session/xnuhost.log");
         assert!(rel_path_of("session").is_err());
         assert_eq!(rel_path_of("switch").unwrap(), "switch.log");
+        assert_eq!(rel_path_of("cpu-cap").unwrap(), "control/cpu-cap.log");
         assert_eq!(rel_path_of("feeder").unwrap(), "control/watchdog_feeder.log");
         assert_eq!(rel_path_of("logs/xnuhost-1794000000.log").unwrap(), "logs/xnuhost-1794000000.log");
         assert!(rel_path_of("logs/xnuhost-day.log").is_err());

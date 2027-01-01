@@ -5,12 +5,16 @@
 //! audio/aaudio_helper.rs) is a small dynamic executable that plays what it is sent through One UI's audioserver,
 //! which keeps running in a session, and sends back what the microphone records.
 
+use super::aaudio_helper::OpenRetry;
 use super::proto::{
-    samples, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START, AU_STATE, AU_STOP, AU_TOLD,
+    samples, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PREPARE_INPUT, AU_PROBE, AU_START,
+    AU_START_PASSTHROUGH, AU_STATE, AU_STOP, AU_TOLD,
 };
 use crate::proto::Wire;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xh_core::sys::{errno, strerror};
 
@@ -46,6 +50,107 @@ pub trait AudioBackend: Send + Sync {
     fn told(&self, _frames: u32) {}
 }
 
+// ---- rejected periods, counted (#551) -----------------------------------------------------------
+/// What [`RejectTally::add`] or [`RejectTally::flush`] gives to log: one line for many rejected packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RejectSummary {
+    /// The first rejected packet of the run (its own line, as before).
+    pub first: bool,
+    /// Frames and packets rejected in this window (since the last line).
+    pub frames: u64,
+    pub packets: u64,
+    /// The window's length (ms).
+    pub window_ms: u64,
+    /// Frames rejected in all.
+    pub total_frames: u64,
+    /// The last error (an errno, or the helper's AAudio result).
+    pub error: i32,
+}
+
+/// Counts speaker periods that could not be queued and says so in one line per `every_s` instead of one per packet
+/// (#551: xnuhost rejected 1,258,816 frames, 26 s of sound, while the helper sat in AAudio's open on the Nubia). The
+/// first rejection is given at once; then a summary at most every `every_s` while rejections go on, and a last one when
+/// a packet is accepted again ([`RejectTally::flush`]).
+#[derive(Clone, Debug)]
+pub struct RejectTally {
+    every_s: f64,
+    total_frames: u64,
+    total_packets: u64,
+    window_frames: u64,
+    window_packets: u64,
+    window_start: f64,
+    error: i32,
+}
+
+impl RejectTally {
+    /// A summary line at most every `every_s` seconds.
+    pub fn new(every_s: f64) -> RejectTally {
+        RejectTally {
+            every_s,
+            total_frames: 0,
+            total_packets: 0,
+            window_frames: 0,
+            window_packets: 0,
+            window_start: 0.0,
+            error: 0,
+        }
+    }
+
+    /// `frames` rejected with `error` at `now` (s): Some when a line is due.
+    pub fn add(&mut self, frames: u64, error: i32, now: f64) -> Option<RejectSummary> {
+        self.error = error;
+        self.total_frames += frames;
+        self.total_packets += 1;
+        if self.total_packets == 1 {
+            self.window_start = now;
+            return Some(RejectSummary {
+                first: true,
+                frames,
+                packets: 1,
+                window_ms: 0,
+                total_frames: self.total_frames,
+                error,
+            });
+        }
+        self.window_frames += frames;
+        self.window_packets += 1;
+        if now - self.window_start >= self.every_s {
+            return self.flush(now);
+        }
+        None
+    }
+
+    /// What is counted since the last line (None: nothing), and a new window from `now`.
+    pub fn flush(&mut self, now: f64) -> Option<RejectSummary> {
+        if self.window_packets == 0 {
+            self.window_start = now;
+            return None;
+        }
+        let s = RejectSummary {
+            first: false,
+            frames: self.window_frames,
+            packets: self.window_packets,
+            window_ms: ((now - self.window_start).max(0.0) * 1000.0) as u64,
+            total_frames: self.total_frames,
+            error: self.error,
+        };
+        self.window_frames = 0;
+        self.window_packets = 0;
+        self.window_start = now;
+        Some(s)
+    }
+
+    /// Frames rejected in all.
+    pub fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    /// Packets rejected in all.
+    pub fn total_packets(&self) -> u64 {
+        self.total_packets
+    }
+}
+
 // ---- null ---------------------------------------------------------------------------------------
 /// A backend that drops output and gives silence (no helper, tests).
 #[derive(Debug, Default)]
@@ -75,6 +180,7 @@ impl AudioBackend for NullAudio {
 pub struct AudioHelper {
     fd: OwnedFd,
     pid: libc::pid_t,
+    recording: Option<Arc<AtomicU8>>,
 }
 
 /// Maximum packet size received from the helper (header + mono capture period).
@@ -94,7 +200,7 @@ impl AudioHelper {
             Ok(pid) => {
                 drop(theirs);
                 crate::br_info!("audio: on: helper {path} (pid {pid})");
-                return Some(AudioHelper { fd: mine, pid });
+                return Some(AudioHelper { fd: mine, pid, recording: None });
             }
             Err(rc) => rc,
         };
@@ -102,15 +208,35 @@ impl AudioHelper {
         None
     }
 
+    /// Only this dedicated process prepares input. AudioRecord construction is slow on
+    /// takeover, so let it run in parallel with guest boot. AU_START still owns capture.
+    pub fn spawn_native_mic(path: &str) -> Option<Self> {
+        Self::spawn(path)?.prepare_native_mic().ok()
+    }
+
+    pub(super) fn prepare_native_mic(mut self) -> Result<Self, i32> {
+        self.send_control(AuHeader { kind: AU_PREPARE_INPUT, channels: 1, value: 48_000, ..Default::default() })?;
+        self.recording = Some(Arc::new(AtomicU8::new(0)));
+        Ok(self)
+    }
+
     /// A helper whose other end is `fd` (tests: a fake helper on the other end of a socket pair).
     #[cfg(test)]
     pub(crate) fn from_fd(fd: OwnedFd) -> AudioHelper {
-        AudioHelper { fd, pid: 0 }
+        AudioHelper { fd, pid: 0, recording: None }
     }
 
     /// The helper's process id.
     pub fn pid(&self) -> libc::pid_t {
         self.pid
+    }
+
+    /// A second handle to the same helper socket for the independent microphone receive path.
+    pub fn try_clone(&self) -> Result<AudioHelper, i32> {
+        self.fd
+            .try_clone()
+            .map(|fd| AudioHelper { fd, pid: self.pid, recording: self.recording.clone() })
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
     }
 
     fn send(&self, header: AuHeader, pcm: &[i16]) -> Result<(), i32> {
@@ -158,32 +284,72 @@ impl AudioHelper {
         }
     }
 
+    /// Called once, on the first complete IDAU frame. Never affects hosted virtio-snd or capture.
+    pub fn start_native_stereo(&self) -> Result<(), i32> {
+        self.send_control(AuHeader {
+            kind: AU_START,
+            output: 1,
+            channels: 2,
+            reserved: AU_START_PASSTHROUGH,
+            value: 48_000,
+        })
+    }
+
+    /// IDAU has a dedicated reader. Keep a whole packet on short helper stalls instead of
+    /// silently losing a period to EAGAIN. The hosted vCPU continues to use nonblocking write().
+    pub fn write_native_packet(&self, pcm: &[i16]) -> Result<(), i32> {
+        self.write_native_with_gain(pcm, None)
+    }
+
+    /// Some(gain) is raw, unscaled native stereo: the helper chooses one volume owner.
+    pub fn write_native_with_gain(&self, pcm: &[i16], gain: Option<f32>) -> Result<(), i32> {
+        if pcm.is_empty() || !pcm.len().is_multiple_of(2) || pcm.len() / 2 > AU_MAX_FRAMES as usize {
+            return Err(libc::EINVAL);
+        }
+        let (kind, value) = match gain {
+            Some(g) if (0.0..=1.0).contains(&g) => (super::proto::AU_NATIVE_LEVEL_PCM, g.to_bits()),
+            Some(_) => return Err(libc::EINVAL),
+            None => (AU_PCM, (pcm.len() / 2) as u32),
+        };
+        let header = AuHeader { kind, output: 1, channels: 2, value, reserved: 0 };
+        match self.send(header, pcm) {
+            Err(libc::EAGAIN | libc::EINTR) => self.send_bounded(header, pcm, Duration::from_millis(20)),
+            result => result,
+        }
+    }
+
     /// A control packet (START, STOP): never dropped silently (fix-mic-open-thread, 2026-12-06). S24 Ultra Boot 15b:
     /// the helper's main loop sat 5 s in AAudio's microphone open, the speaker's periods filled the socket, and the
     /// microphone's STOP went out with MSG_DONTWAIT into the full socket and was lost: the helper kept the microphone
     /// running for 4500 s. A full socket now gets up to 50 ms for the helper to read, then a logged error.
     fn send_control(&self, header: AuHeader) -> Result<(), i32> {
-        let deadline = Instant::now() + Duration::from_millis(CONTROL_WAIT_MS);
+        let result = self.send_bounded(header, &[], Duration::from_millis(CONTROL_WAIT_MS));
+        if let Err(e) = result {
+            crate::br_error!("audio: helper: {} lost: {}", control_name(&header), strerror(e));
+        }
+        result
+    }
+
+    fn send_bounded(&self, header: AuHeader, pcm: &[i16], timeout: Duration) -> Result<(), i32> {
+        let deadline = Instant::now() + timeout;
         loop {
-            match self.send(header, &[]) {
-                Err(libc::EAGAIN) => {}
-                Err(e) => {
-                    crate::br_error!("audio: helper: {} lost: {}", control_name(&header), strerror(e));
-                    return Err(e);
-                }
-                ok => return ok,
+            match self.send(header, pcm) {
+                Err(libc::EAGAIN | libc::EINTR) => {}
+                other => return other,
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                crate::br_error!(
-                    "audio: helper: {} lost: its socket stayed full {CONTROL_WAIT_MS} ms (the helper is not reading)",
-                    control_name(&header)
-                );
                 return Err(libc::EAGAIN);
             }
             let mut p = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
             // SAFETY: one valid pollfd.
-            unsafe { libc::poll(&mut p, 1, left.as_micros().div_ceil(1000) as i32) };
+            let n = unsafe { libc::poll(&mut p, 1, left.as_nanos().div_ceil(1_000_000) as i32) };
+            if n < 0 {
+                let e = errno();
+                if e != libc::EINTR {
+                    return Err(e);
+                }
+            }
         }
     }
 
@@ -275,7 +441,13 @@ impl AudioBackend for AudioHelper {
             output: output.into(),
             channels: channels as u8,
             value: rate,
-            ..Default::default()
+            // A final period can still arrive after the drain and before STOP
+            // reaches the helper. Never return it to the next recording.
+            reserved: self.recording.as_ref().filter(|_| !output).map_or(0, |seq| {
+                let next = seq.load(Ordering::Relaxed).wrapping_add(1).max(1);
+                seq.store(next, Ordering::Release);
+                next
+            }),
         };
         self.send_control(header)
     }
@@ -305,9 +477,15 @@ impl AudioBackend for AudioHelper {
                 Ok(None) => return 0,
                 Err(e) => return -e,
             };
+            if self.recording.as_ref().is_some_and(|seq| header.reserved != seq.load(Ordering::Acquire)) {
+                continue;
+            }
             if header.kind == AU_STATE {
                 if header.value != 0 {
                     AudioHelper::state_line(&header);
+                    if header.output == 0 {
+                        return -(header.value.min(i32::MAX as u32) as i32).max(1);
+                    }
                 }
                 continue;
             }
@@ -351,15 +529,210 @@ impl AudioBackend for AudioHelper {
 }
 // Dropping the helper closes its socket: the helper exits when its socket closes.
 
+/// The iKernel speaker has its own helper, independent of the microphone. The IDAU
+/// connection can outlive a failed helper, so each socket needs its own START.
+pub struct NativeSpeaker {
+    path: String,
+    helper: Option<AudioHelper>,
+    started: bool,
+    retry: OpenRetry,
+}
+
+impl NativeSpeaker {
+    pub fn new(path: String) -> Self {
+        Self { path, helper: None, started: false, retry: OpenRetry::default() }
+    }
+
+    /// Prewarm the process on format negotiation. Only a whole PCM packet opens AAudio.
+    pub fn prepare(&mut self) {
+        if self.helper.is_none() && self.retry.failures == 0 {
+            self.helper = AudioHelper::spawn(&self.path);
+        }
+    }
+
+    pub fn write(&mut self, rate: u32, passthrough: bool, pcm: &[i16], gain: Option<f32>) -> Result<(), i32> {
+        self.write_with(rate, passthrough, pcm, gain, xh_core::time::monotonic_s, AudioHelper::spawn)
+    }
+
+    fn write_with(
+        &mut self,
+        rate: u32,
+        passthrough: bool,
+        pcm: &[i16],
+        gain: Option<f32>,
+        now: impl FnOnce() -> f64,
+        spawn: impl FnOnce(&str) -> Option<AudioHelper>,
+    ) -> Result<(), i32> {
+        let send = |a: &AudioHelper, started: &mut bool| {
+            if !*started {
+                if passthrough {
+                    a.start_native_stereo()?;
+                } else {
+                    a.start(true, rate, 2)?;
+                }
+                *started = true;
+            }
+            a.write_native_with_gain(pcm, gain)
+        };
+        if let Some(a) = &self.helper {
+            match send(a, &mut self.started) {
+                Err(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN) => {
+                    crate::br_error!("ikernel: audio: speaker helper disconnected, replacing it on PCM");
+                    self.helper = None;
+                    self.started = false;
+                }
+                // Backpressure and bad packets do not mean the helper has exited.
+                result => return result,
+            }
+        }
+        // Retry this same packet once. Even a process which accepts a START and exits
+        // immediately must not trigger a fork per packet. Only incoming PCM drives retries.
+        let now = now();
+        if now < self.retry.next_at {
+            return Err(libc::EPIPE);
+        }
+        if now - self.retry.next_at >= OpenRetry::MAX_S {
+            self.retry = OpenRetry::default();
+        }
+        self.retry.failed(now);
+        self.helper = spawn(&self.path);
+        let a = self.helper.as_ref().ok_or(libc::ENODEV)?;
+        send(a, &mut self.started)?;
+        crate::br_info!("ikernel: audio: replacement speaker helper accepted {} frames", pcm.len() / 2);
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        if std::mem::take(&mut self.started) {
+            if let Some(a) = &self.helper {
+                let _ = a.stop(true);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn native_speaker_replaces_a_broken_pipe_and_replays_the_rejected_packet_once() {
+        fn pair() -> (AudioHelper, AudioHelper) {
+            let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+            (AudioHelper::from_fd(a), AudioHelper::from_fd(b))
+        }
+        fn disconnect(peer: &AudioHelper) {
+            // SAFETY: the test owns the receiving socket. Shutdown also covers concurrent forks.
+            assert_eq!(unsafe { libc::shutdown(peer.fd.as_raw_fd(), libc::SHUT_RDWR) }, 0);
+        }
+        let (old, first) = pair();
+        let mut speaker = NativeSpeaker::new("oneios-audio".into());
+        speaker.helper = Some(old);
+        let pcm = [i16::MIN, i16::MAX, -1001, 101];
+        let mut buf = [0; RECV_BUF];
+        speaker.write(48_000, true, &pcm, None).unwrap();
+        assert_eq!(first.recv(&mut buf).unwrap().unwrap().0.kind, AU_START);
+        assert_eq!(first.recv(&mut buf).unwrap().unwrap().0.kind, AU_PCM);
+        disconnect(&first);
+
+        let (fresh, second) = pair();
+        speaker.write_with(48_000, true, &pcm, Some(0.5), || 100.0, |_| Some(fresh)).unwrap();
+        let (start, _) = second.recv(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            (start.kind, start.output, start.channels, start.value, start.reserved),
+            (AU_START, 1, 2, 48_000, AU_START_PASSTHROUGH)
+        );
+        let (data, len) = second.recv(&mut buf).unwrap().unwrap();
+        assert_eq!((data.kind, data.value), (super::super::proto::AU_NATIVE_LEVEL_PCM, 0.5f32.to_bits()));
+        assert!(samples(&buf[AU_HEADER..AU_HEADER + len]).eq(pcm));
+        assert!(second.recv(&mut buf).unwrap().is_none());
+        speaker.write(48_000, true, &pcm, Some(0.0)).unwrap();
+        assert_eq!(second.recv(&mut buf).unwrap().unwrap().0.value, 0.0f32.to_bits());
+        assert_eq!(speaker.write(48_000, true, &pcm[..1], None), Err(libc::EINVAL));
+        assert!(speaker.started);
+
+        disconnect(&second);
+        let before_due = speaker.write_with(48_000, true, &pcm, None, || 100.1, |_| panic!("restart storm"));
+        assert_eq!(before_due, Err(libc::EPIPE));
+        assert_eq!(speaker.write_with(48_000, true, &pcm, None, || 100.5, |_| None), Err(libc::ENODEV));
+        assert_eq!(speaker.retry.next_at, 101.5);
+        let (fresh, last) = pair();
+        speaker.write_with(48_000, true, &pcm, None, || 101.5, |_| Some(fresh)).unwrap();
+        speaker.stop();
+        for kind in [AU_START, AU_PCM, AU_STOP] {
+            assert_eq!(last.recv(&mut buf).unwrap().unwrap().0.kind, kind);
+        }
+        assert!(last.recv(&mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn native_start_and_pcm_preserve_exact_samples_without_changing_hosted_output() {
+        let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let tx = AudioHelper::from_fd(a);
+        let rx = AudioHelper::from_fd(b);
+        tx.start_native_stereo().unwrap();
+        let mut buf = [0u8; RECV_BUF];
+        let (start, len) = rx.recv(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            (start.kind, start.output, start.channels, start.value, start.reserved, len),
+            (AU_START, 1, 2, 48_000, AU_START_PASSTHROUGH, 0)
+        );
+        let pcm = [i16::MIN, i16::MAX, -1, 0, 1, -1234];
+        tx.write_native_packet(&pcm).unwrap();
+        let (data, len) = rx.recv(&mut buf).unwrap().unwrap();
+        assert_eq!((data.kind, data.channels, data.value, data.reserved, len), (AU_PCM, 2, 3, 0, 12));
+        assert!(samples(&buf[AU_HEADER..AU_HEADER + len]).eq(pcm));
+        for gain in [0.0f32, 0.5, 1.0] {
+            tx.write_native_with_gain(&pcm, Some(gain)).unwrap();
+            let (data, len) = rx.recv(&mut buf).unwrap().unwrap();
+            assert_eq!((data.kind, data.value), (super::super::proto::AU_NATIVE_LEVEL_PCM, gain.to_bits()));
+            assert!(samples(&buf[AU_HEADER..AU_HEADER + len]).eq(pcm));
+        }
+        assert_eq!(tx.write_native_with_gain(&pcm, Some(f32::NAN)), Err(libc::EINVAL));
+        assert_eq!(tx.write_native_packet(&pcm[..5]), Err(libc::EINVAL));
+        assert_eq!(tx.write_native_packet(&[0; AU_MAX_FRAMES as usize * 2 + 2]), Err(libc::EINVAL));
+        tx.start(true, 48_000, 2).unwrap();
+        assert_eq!(rx.recv(&mut buf).unwrap().unwrap().0.reserved, 0);
+        // Shut the receiving end down before closing it: a test that forks at the same moment (hal::test_c, the audio
+        // helper tests) holds a copy of this descriptor until its exec, and a plain close left the peer open, so the
+        // send below could still succeed (CI run 50392275097). Shutdown acts on the socket, not the descriptor.
+        // The forked child's copy, held across the check (the race made deterministic).
+        let child_copy = rx.fd.try_clone().unwrap();
+        // SAFETY: an open socket of ours.
+        assert_eq!(unsafe { libc::shutdown(rx.fd.as_raw_fd(), libc::SHUT_RDWR) }, 0);
+        drop(rx);
+        assert_eq!(tx.write_native_packet(&pcm), Err(libc::EPIPE));
+        drop(child_copy);
+    }
+
+    #[test]
+    fn native_capture_discards_a_late_packet_from_the_previous_recording() {
+        let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let capture = AudioHelper::from_fd(a).prepare_native_mic().unwrap();
+        let driver = AudioHelper::from_fd(b);
+        let mut buf = [0u8; RECV_BUF];
+        let next = |buf: &mut [u8; RECV_BUF]| driver.recv(buf).unwrap().unwrap().0;
+        assert_eq!(next(&mut buf).kind, AU_PREPARE_INPUT);
+        capture.start(false, 48_000, 1).unwrap();
+        let first = next(&mut buf);
+        capture.stop(false).unwrap();
+        assert_eq!(next(&mut buf).kind, AU_STOP);
+        capture.start(false, 48_000, 1).unwrap();
+        let second = next(&mut buf);
+        assert_ne!(first.reserved, second.reserved);
+        driver.send(AuHeader { kind: AU_PCM, value: 1, ..first }, &[42]).unwrap();
+        driver.send(AuHeader { kind: AU_STATE, value: libc::EIO as u32, ..first }, &[]).unwrap();
+        driver.send(AuHeader { kind: AU_PCM, value: 1, ..second }, &[789]).unwrap();
+        let mut pcm = [0; 1];
+        assert_eq!(capture.read(&mut pcm), 1);
+        assert_eq!(pcm, [789]);
+    }
+
+    #[test]
     fn helper_send_and_recv_roundtrip() {
         let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
-        let tx = AudioHelper { fd: a, pid: 0 };
-        let rx = AudioHelper { fd: b, pid: 0 };
+        let tx = AudioHelper::from_fd(a);
+        let rx = AudioHelper::from_fd(b);
         let pcm: [i16; 8] = [-32768, -1, 0, 1, 256, 12345, -12345, 32767];
         let hdr = AuHeader { kind: AU_PCM, output: 0, channels: 1, value: pcm.len() as u32, ..Default::default() };
         tx.send(hdr, &pcm).unwrap();
@@ -379,8 +752,8 @@ mod tests {
     #[test]
     fn control_packets_wait_for_room_in_a_full_socket() {
         let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
-        let tx = AudioHelper { fd: a, pid: 0 };
-        let rx = AudioHelper { fd: b, pid: 0 };
+        let tx = AudioHelper::from_fd(a);
+        let rx = AudioHelper::from_fd(b);
         let pcm = [0i16; AU_MAX_FRAMES as usize * 2];
         let mut periods = 0;
         while tx.write(&pcm) != 0 {
@@ -407,5 +780,48 @@ mod tests {
         drop(tx);
         let kinds = reader.join().unwrap();
         assert_eq!(kinds.last(), Some(&(AU_STOP, 0)));
+    }
+
+    /// #551: a run of rejected periods is one line at once, then one per window, then a last one at recovery; never
+    /// one per packet.
+    #[test]
+    fn reject_tally_logs_the_first_then_one_summary_per_window() {
+        let mut t = RejectTally::new(10.0);
+        assert_eq!(t.flush(0.0), None, "nothing rejected: no line");
+        let first = t.add(960, libc::EAGAIN, 1.0).expect("the first rejection is said at once");
+        assert!(first.first);
+        assert_eq!((first.frames, first.total_frames, first.error), (960, 960, libc::EAGAIN));
+        // 5 ms periods for 9.99 s: no line.
+        let mut lines = 0;
+        let mut now = 1.0;
+        for _ in 0..1998 {
+            now += 0.005;
+            lines += usize::from(t.add(240, libc::EAGAIN, now).is_some());
+        }
+        assert_eq!(lines, 0, "one line per packet");
+        let s = t.add(240, libc::EAGAIN, 11.0).expect("a summary after 10 s");
+        assert!(!s.first);
+        assert_eq!(s.packets, 1999);
+        assert_eq!(s.frames, 1999 * 240);
+        assert_eq!(s.window_ms, 10_000);
+        assert_eq!(s.total_frames, 960 + 1999 * 240);
+        // Accepted again 2 s later: the rest of the window, once.
+        assert_eq!(t.add(240, libc::EPIPE, 12.0), None);
+        let last = t.flush(13.0).expect("the tail of the run");
+        assert_eq!((last.packets, last.frames, last.error, last.window_ms), (1, 240, libc::EPIPE, 2000));
+        assert_eq!(t.flush(14.0), None, "said once");
+        assert_eq!((t.total_frames(), t.total_packets()), (960 + 2000 * 240, 2001));
+    }
+
+    #[test]
+    fn microphone_state_error_reaches_the_native_reader() {
+        let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let reader = AudioHelper::from_fd(a);
+        let duplicate = reader.try_clone().unwrap();
+        let writer = AudioHelper::from_fd(b);
+        writer
+            .send(AuHeader { kind: AU_STATE, output: 0, value: libc::EIO as u32, ..Default::default() }, &[])
+            .unwrap();
+        assert_eq!(duplicate.read(&mut [0i16; 240]), -libc::EIO);
     }
 }

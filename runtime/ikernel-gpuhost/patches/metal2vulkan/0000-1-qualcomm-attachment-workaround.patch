@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 23:27:00 +0530
+Subject: [PATCH] Use the driver table for Qualcomm attachment ordering
+
+Keep iDroid's two-subpass and array-rebind workarounds on Qualcomm's
+proprietary driver across all versions. Test each driver's rows separately
+so the open-source Turnip path stays independent.
+
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..fb3c05984d51de93f8e30b573b378e3408107c8f 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1435,7 +1435,7 @@ impl Device {
+             max_vertex_stride: limits.max_vertex_input_binding_stride,
+         };
+         let driver = vulkan12.driver_id;
+-        let qualcomm = driver == vk::DriverId::QUALCOMM_PROPRIETARY;
++        let qualcomm = capabilities.driver_bugs.contains(&DriverBug::InputAttachmentReads);
+         let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;
+         let rebinds_arrays = qualcomm;
+         let adreno_drain_compute_bda = qualcomm;

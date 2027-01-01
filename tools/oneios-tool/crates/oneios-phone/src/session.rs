@@ -11,7 +11,7 @@
 //! `max_brightness`, `/sys/fs/cgroup/oneios_session/cgroup.procs`. Nothing is listed and nothing under /sys/power.
 
 use crate::adb::{last_lines, session_check_script, Adb, BUSYBOX, STAGE};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::time::{Duration, Instant};
@@ -527,18 +527,45 @@ pub enum Gesture {
         steps: u32,
         ms: u32,
     },
+    /// Two fingers on a horizontal line through `x` `y`, `from` percent of the screen's width apart to `to` apart
+    /// (to > from: apart, a zoom in; to < from: together, a zoom out), in `steps` moves over `ms` milliseconds.
+    Pinch {
+        x: f64,
+        y: f64,
+        from: f64,
+        to: f64,
+        steps: u32,
+        ms: u32,
+    },
+    /// One finger held at the first point for `hold_ms` milliseconds. With one point it lifts there, with no moves.
+    /// With more points it moves through the others
+    /// in turn, each leg in `steps` moves over `ms` milliseconds, then lifted: a long press that becomes a drag
+    /// (Instagram's and Telegram's hold-to-record, where the held finger slid up zooms in and back down zooms out).
+    Drag {
+        points: Vec<(f64, f64)>,
+        hold_ms: u32,
+        steps: u32,
+        ms: u32,
+    },
+}
+
+fn percent(p: f64) -> Result<f64> {
+    ensure!((0.0..=100.0).contains(&p), "{p} is outside 0..100 (percent of the screen)");
+    Ok(p)
+}
+
+/// CLI and sequence positions can be checked without knowing the phone's evdev range.
+pub(super) fn parse_percent(raw: &str) -> Result<f64> {
+    percent(raw.parse().with_context(|| format!("{raw:?} is not a number"))?)
 }
 
 /// A percent of an axis whose largest value is `max` (Samsung's touch screen: 4095).
 fn axis(p: f64, max: i32) -> Result<i32> {
-    if !(0.0..=100.0).contains(&p) || p.is_nan() {
-        bail!("{p} is outside 0..100 (percent of the screen)");
-    }
-    Ok((p / 100.0 * f64::from(max)).round() as i32)
+    Ok((percent(p)? / 100.0 * f64::from(max)).round() as i32)
 }
 
 /// Finds the touch screen's evdev node by its name (Samsung's `sec_touchscreen`) and prints `NODE MAX_X MAX_Y`.
-const INJECT_PROBE: &str = "for n in /sys/class/input/event*; do [ \"$(cat $n/device/name 2>/dev/null)\" = sec_touchscreen ] && D=/dev/input/${n##*/}; done\n\
+pub(crate) const INJECT_PROBE: &str = "for n in /sys/class/input/event*; do [ \"$(cat $n/device/name 2>/dev/null)\" = sec_touchscreen ] && D=/dev/input/${n##*/}; done\n\
 [ -n \"$D\" ] || { echo 'no sec_touchscreen input device' >&2; exit 2; }\n\
 P=$(getevent -pl $D)\n\
 mx() { echo \"$P\" | awk -v a=$1 '$0 ~ a { for (i = 1; i <= NF; i++) if ($i == \"max\") print $(i + 1) }' | tr -d ,; }\n\
@@ -546,7 +573,7 @@ echo $D $(mx ABS_MT_POSITION_X) $(mx ABS_MT_POSITION_Y)\n";
 
 /// One `struct input_event` (arm64: a 16-byte timeval the kernel fills in, type, code, value) as mksh `print`
 /// octal escapes.
-fn event(out: &mut String, kind: u16, code: u16, value: i32) {
+pub(crate) fn event(out: &mut String, kind: u16, code: u16, value: i32) {
     let mut b = [0u8; 24];
     b[16..18].copy_from_slice(&kind.to_le_bytes());
     b[18..20].copy_from_slice(&code.to_le_bytes());
@@ -556,53 +583,162 @@ fn event(out: &mut String, kind: u16, code: u16, value: i32) {
     }
 }
 
+/// The moves of a leg of `ms` milliseconds: the `steps` asked, or more where those would leave a moving finger's frames
+/// further apart than the S25 Ultra's panel reports them (120 a second: `input: touch: ... a frame every 7.5..8.8 ms`
+/// for a real finger), from `min` to 200. ig5's and perf2's home.seq (6 moves in 80-120 ms) put iOS's gesture-driven
+/// frames only as close as the injected ones (2026-12-13).
+fn moves(steps: u32, ms: u32, min: u32) -> u32 {
+    steps.max((u64::from(ms) * 3).div_ceil(25) as u32).clamp(min, 200)
+}
+
+fn check_drag(points: usize, hold_ms: u32, ms: u32) -> Result<()> {
+    ensure!((1..=50).contains(&points), "a drag needs 1 to 50 points");
+    if points == 1 {
+        ensure!((1..=60_000).contains(&hold_ms), "a stationary press needs 1 to 60000 ms");
+    } else {
+        ensure!(ms > 0, "drag movement needs a positive duration");
+    }
+    Ok(())
+}
+
+/// The pace of the injected frames, defined once at the top of a script (2026-12-13): `a` takes the time, `w C P`
+/// sleeps until C microseconds after it. A pause was a forked toybox `usleep` of its nominal length, and the fork
+/// added up behind every frame: ig5's and perf2's home.seq swipes of 6 moves in 80-120 ms took 170-291 ms, a frame
+/// every 23-50 ms (xnuhost's `input: touch:` lines), so iOS redrew a dragged page only as often. Now mksh's
+/// `EPOCHREALTIME` (no fork) gives the time, each pause ends at its deadline from the gesture's start (a late wake
+/// shortens the next pause instead of adding up), and the sleep is mksh's builtin (toybox's where the shell has none:
+/// the deadline still holds the pace). A shell without `EPOCHREALTIME` sleeps each pause's nominal P microseconds. The
+/// shell's arithmetic is 32-bit: the clock is microseconds from the script's start, good for 35 minutes.
+const PACE: &str = "P=0; t=$EPOCHREALTIME; case $t in *[.,]*) P=1; S0=${t%[.,]*};; esac\n\
+a() { [ $P = 1 ] || return 0; t=$EPOCHREALTIME; A=$(( (${t%[.,]*} - S0) * 1000000 + 10#${t#*[.,]} )); }\n\
+w() { if [ $P = 1 ]; then t=$EPOCHREALTIME; l=$(( A + $1 - (${t%[.,]*} - S0) * 1000000 - 10#${t#*[.,]} )); else l=$2; fi; \
+[ $l -gt 0 ] || return 0; u=$(( 1000000 + l % 1000000 )); sleep $(( l / 1000000 )).${u#1}; }\n";
+
 /// The script that writes one gesture into node `dev` (multitouch protocol B, slot 0). Each frame (its events and
 /// SYN_REPORT) is one write by the shell's builtin `print` on a descriptor opened once, so the frames arrive whole and
-/// at the pace asked (`usleep` between moves), not one forked `sendevent` per event at whatever speed the forks
+/// at the pace asked ([`PACE`] between moves), not one forked `sendevent` per event at whatever speed the forks
 /// allow. A write reaches xnuhost even while it holds the device (EVIOCGRAB: an event written to the node goes to the
 /// grabber).
 pub fn inject_script(g: &Gesture, dev: &str, max_x: i32, max_y: i32) -> Result<String> {
+    let (body, frames) = gesture_lines(g, dev, max_x, max_y)?;
+    Ok(format!("{PACE}{body}echo \"injected {frames} frames on {dev} (range {max_x} x {max_y})\"\n"))
+}
+
+/// A gesture's lines (after [`PACE`]) and its frame count, the lift's included.
+fn gesture_lines(g: &Gesture, dev: &str, max_x: i32, max_y: i32) -> Result<(String, usize)> {
     if !dev.starts_with("/dev/input/event") || dev.contains(|c: char| c.is_whitespace() || c == '\'' || c == '"') {
         bail!("{dev:?} is not an evdev node");
     }
-    let (points, pause_us) = match *g {
-        Gesture::Tap { x, y } => (vec![(axis(x, max_x)?, axis(y, max_y)?)], 60_000),
-        Gesture::Swipe { x1, y1, x2, y2, steps, ms } => {
+    // each frame: one point a finger
+    // each frame's pause after it, in microseconds
+    let (frames, pauses): (Vec<Vec<(i32, i32)>>, Vec<u64>) = match g {
+        Gesture::Tap { x, y } => (vec![vec![(axis(*x, max_x)?, axis(*y, max_y)?)]], vec![60_000]),
+        &Gesture::Swipe { x1, y1, x2, y2, steps, ms } => {
             let (a, b, c, d) = (axis(x1, max_x)?, axis(y1, max_y)?, axis(x2, max_x)?, axis(y2, max_y)?);
-            let n = steps.clamp(2, 200) as i32;
-            let pts = (0..=n).map(|i| (a + (c - a) * i / n, b + (d - b) * i / n)).collect();
-            (pts, u64::from(ms.clamp(20, 10_000)) * 1000 / n as u64)
+            let ms = ms.clamp(20, 10_000);
+            let n = moves(steps, ms, 2) as i32;
+            let pts: Vec<Vec<(i32, i32)>> = (0..=n).map(|i| vec![(a + (c - a) * i / n, b + (d - b) * i / n)]).collect();
+            let k = pts.len();
+            (pts, vec![u64::from(ms) * 1000 / n as u64; k])
+        }
+        Gesture::Drag { points, hold_ms, steps, ms } => {
+            check_drag(points.len(), *hold_ms, *ms)?;
+            let p = points.iter().map(|&(x, y)| Ok((axis(x, max_x)?, axis(y, max_y)?))).collect::<Result<Vec<_>>>()?;
+            let ms = (*ms).clamp(20, 60_000);
+            let n = moves(*steps, ms, 1) as i32;
+            let leg = u64::from(ms) * 1000 / n as u64;
+            let mut pts = vec![vec![p[0]]];
+            let mut pauses = vec![u64::from((*hold_ms).min(60_000)) * 1000];
+            for w in p.windows(2) {
+                let ((a, b), (c, d)) = (w[0], w[1]);
+                for i in 1..=n {
+                    pts.push(vec![(a + (c - a) * i / n, b + (d - b) * i / n)]);
+                    pauses.push(leg);
+                }
+            }
+            (pts, pauses)
+        }
+        &Gesture::Pinch { x, y, from, to, steps, ms } => {
+            if !(from > 0.0 && to > 0.0) {
+                bail!("a pinch's distances must be above 0 (percent of the screen's width)");
+            }
+            let ms = ms.clamp(20, 10_000);
+            let n = moves(steps, ms, 2);
+            let mut pts = Vec::new();
+            for i in 0..=n {
+                let half = (from + (to - from) * f64::from(i) / f64::from(n)) / 2.0;
+                pts.push(vec![(axis(x - half, max_x)?, axis(y, max_y)?), (axis(x + half, max_x)?, axis(y, max_y)?)]);
+            }
+            let k = pts.len();
+            (pts, vec![u64::from(ms) * 1000 / u64::from(n); k])
         }
     };
+    let fingers = frames[0].len();
+    // A long press can outlive the ADB connection. Install the release on the phone before sending the down.
+    let drag = matches!(g, Gesture::Drag { .. });
+    let tool = if fingers == 1 { 325 } else { 333 };
+    let mut lift = String::new();
+    for j in 0..fingers {
+        if fingers > 1 || drag {
+            event(&mut lift, 3, 47, j as i32); // reselect the held slot in case another contact changed it
+        }
+        event(&mut lift, 3, 57, -1);
+    }
+    event(&mut lift, 1, 330, 0);
+    event(&mut lift, 1, tool, 0);
+    event(&mut lift, 0, 0, 0);
     let id = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1)
         % 60_000) as i32;
+    // `a` before the first frame: each pause ends `at` microseconds after it ([`PACE`])
     let mut s = format!("exec 3>{dev} || exit 2\n");
-    for (i, &(x, y)) in points.iter().enumerate() {
+    if drag {
+        // EXIT covers a truncated input script as well as a failed write or timer. Disarm the trap
+        // inside the release so that the success path and an interrupted hold cannot both lift.
+        s.push_str(&format!(
+            r#"release_drag() {{
+    trap '' HUP INT TERM
+    trap - EXIT
+    print -nu3 "{lift}" || exit 2
+    exec 3>&-
+    trap - HUP INT TERM
+}}
+trap 'release_drag; exit 2' EXIT
+trap 'exit 2' HUP INT TERM
+"#
+        ));
+    }
+    s.push_str("a\n");
+    let check = if drag { " || exit 2" } else { "" };
+    let mut at = 0u64;
+    for (i, frame) in frames.iter().enumerate() {
         let mut f = String::new();
-        if i == 0 {
-            event(&mut f, 3, 47, 0); // ABS_MT_SLOT
-            event(&mut f, 3, 57, id); // ABS_MT_TRACKING_ID
+        for (j, &(x, y)) in frame.iter().enumerate() {
+            if i == 0 || fingers > 1 {
+                event(&mut f, 3, 47, j as i32); // ABS_MT_SLOT
+            }
+            if i == 0 {
+                event(&mut f, 3, 57, id + j as i32); // ABS_MT_TRACKING_ID
+            }
+            event(&mut f, 3, 53, x); // ABS_MT_POSITION_X
+            event(&mut f, 3, 54, y); // ABS_MT_POSITION_Y
+            if i == 0 {
+                event(&mut f, 3, 48, 8); // ABS_MT_TOUCH_MAJOR
+            }
         }
-        event(&mut f, 3, 53, x); // ABS_MT_POSITION_X
-        event(&mut f, 3, 54, y); // ABS_MT_POSITION_Y
         if i == 0 {
-            event(&mut f, 3, 48, 8); // ABS_MT_TOUCH_MAJOR
             event(&mut f, 1, 330, 1); // BTN_TOUCH
-            event(&mut f, 1, 325, 1); // BTN_TOOL_FINGER
+            event(&mut f, 1, tool, 1); // BTN_TOOL_FINGER or BTN_TOOL_DOUBLETAP
         }
         event(&mut f, 0, 0, 0); // SYN_REPORT
-        s.push_str(&format!("print -nu3 \"{f}\"\nusleep {pause_us}\n"));
+        at += pauses[i];
+        s.push_str(&format!("print -nu3 \"{f}\"{check}\nw {at} {}{check}\n", pauses[i]));
     }
-    let mut lift = String::new();
-    event(&mut lift, 3, 57, -1);
-    event(&mut lift, 1, 330, 0);
-    event(&mut lift, 1, 325, 0);
-    event(&mut lift, 0, 0, 0);
-    s.push_str(&format!(
-        "print -nu3 \"{lift}\"\nexec 3>&-\necho \"injected {} frames on {dev} (range {max_x} x {max_y})\"\n",
-        points.len() + 1
-    ));
-    Ok(s)
+    if drag {
+        s.push_str("release_drag\n");
+    } else {
+        s.push_str(&format!("print -nu3 \"{lift}\"\nexec 3>&-\n"));
+    }
+    Ok((s, frames.len() + 1))
 }
 
 /// `phone inject tap|swipe`: only during a session (One UI's own input is not touched while it runs).
@@ -619,6 +755,163 @@ pub fn inject(adb: &Adb, g: &Gesture) -> Result<()> {
     println!("inject: {g:?}: {}", out.trim());
     Ok(())
 }
+
+/// One step of `phone inject seq`: a gesture, or a pause between gestures.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Gesture(Gesture),
+    Wait(u32),
+}
+
+/// Parses `phone inject seq` steps, one a line or argument (`#` starts a comment; blank lines are skipped):
+/// `tap X Y`, `swipe X1 Y1 X2 Y2 [MS [STEPS]]`, `pinch X Y FROM TO [MS [STEPS]]`, `drag HOLD_MS MS X,Y X,Y ...`,
+/// `wait MS`, and `repeat N` ... `end` around steps to run N times.
+pub fn parse_steps(lines: &[String]) -> Result<Vec<Step>> {
+    let mut stack: Vec<(u32, Vec<Step>)> = vec![(1, Vec::new())];
+    for raw in lines.iter().flat_map(|l| l.split('#').next().unwrap_or("").split(';')) {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        // A float-to-integer cast silently turns negative and NaN timings into zero.
+        let integer =
+            |s: &str| s.parse::<u32>().with_context(|| format!("{s:?} in {line:?} must be a nonnegative integer"));
+        let position = |s: &str| parse_percent(s).with_context(|| format!("invalid position in {line:?}"));
+        let step = match w[0] {
+            "repeat" => {
+                ensure!(w.len() == 2, "{line:?}: repeat N");
+                let n: u32 = w
+                    .get(1)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&n| (1..=100).contains(&n))
+                    .with_context(|| format!("{line:?}: repeat needs a count of 1 to 100"))?;
+                stack.push((n, Vec::new()));
+                continue;
+            }
+            "end" => {
+                ensure!(w.len() == 1, "{line:?}: end takes no arguments");
+                if stack.len() < 2 {
+                    bail!("{line:?} without a repeat");
+                }
+                let (n, body) = stack.pop().unwrap();
+                let top = &mut stack.last_mut().unwrap().1;
+                if body.len().saturating_mul(n as usize) > 2000usize.saturating_sub(top.len()) {
+                    bail!("a sequence may contain at most 2000 steps");
+                }
+                for _ in 0..n {
+                    top.extend(body.iter().cloned());
+                }
+                continue;
+            }
+            "wait" => {
+                ensure!(w.len() == 2, "{line:?}: wait MS");
+                Step::Wait(integer(w[1])?)
+            }
+            "tap" => {
+                ensure!(w.len() == 3, "{line:?}: tap X Y");
+                Step::Gesture(Gesture::Tap { x: position(w[1])?, y: position(w[2])? })
+            }
+            "swipe" | "pinch" => {
+                let (usage, default_ms, default_steps) = match w[0] {
+                    "swipe" => ("swipe X1 Y1 X2 Y2 [MS [STEPS]]", 200, 12),
+                    _ => ("pinch X Y FROM TO [MS [STEPS]]", 600, 20),
+                };
+                ensure!((5..=7).contains(&w.len()), "{line:?}: {usage}");
+                let (x, y) = (position(w[1])?, position(w[2])?);
+                let (a, b) = (position(w[3])?, position(w[4])?);
+                let ms = w.get(5).copied().map(integer).transpose()?.unwrap_or(default_ms);
+                let steps = w.get(6).copied().map(integer).transpose()?.unwrap_or(default_steps);
+                ensure!(ms > 0 && steps > 0, "{line:?}: MS and STEPS must be positive");
+                if w[0] == "swipe" {
+                    Step::Gesture(Gesture::Swipe { x1: x, y1: y, x2: a, y2: b, ms, steps })
+                } else {
+                    ensure!(a > 0.0 && b > 0.0, "{line:?}: pinch distances must be positive");
+                    // Both fingers must fit at the widest end of the linear interpolation.
+                    let half = a.max(b) / 2.0;
+                    ensure!(x - half >= 0.0 && x + half <= 100.0, "{line:?}: pinch reaches outside the screen");
+                    Step::Gesture(Gesture::Pinch { x, y, from: a, to: b, ms, steps })
+                }
+            }
+            "drag" => {
+                ensure!(w.len() >= 4, "{line:?}: drag HOLD_MS MS X,Y [X,Y ...]");
+                let (hold_ms, ms) = (integer(w[1])?, integer(w[2])?);
+                check_drag(w.len() - 3, hold_ms, ms).with_context(|| format!("invalid drag in {line:?}"))?;
+                let points = w[3..]
+                    .iter()
+                    .map(|p| {
+                        let (x, y) = p.split_once(',').with_context(|| format!("{p:?} is not X,Y"))?;
+                        Ok((position(x)?, position(y)?))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Step::Gesture(Gesture::Drag { points, hold_ms, steps: 30, ms })
+            }
+            other => bail!("{other:?}: not a step (tap, swipe, pinch, drag, wait, repeat, end)"),
+        };
+        stack.last_mut().unwrap().1.push(step);
+    }
+    if stack.len() != 1 {
+        bail!("a repeat without its end");
+    }
+    let steps = stack.pop().unwrap().1;
+    if steps.is_empty() || steps.len() > 2000 {
+        bail!("a sequence needs 1 to 2000 steps, not {}", steps.len());
+    }
+    Ok(steps)
+}
+
+/// The script for a whole sequence: each gesture's own script in turn (each lifts its finger before the next) with
+/// the waits paced as its frames ([`PACE`]), run as one shell on the phone, so the steps follow each other at the pace asked and not at
+/// an adb round trip's (about 100 ms) each.
+pub fn seq_script(steps: &[Step], dev: &str, max_x: i32, max_y: i32) -> Result<String> {
+    // mksh arithmetic is 32-bit: nanoseconds since 1970 overflow it, so awk takes the difference
+    let mut s = format!("T0=$(date +%s.%N)\n{PACE}");
+    let mut n = 0;
+    for st in steps {
+        match st {
+            Step::Wait(ms) => {
+                let us = u64::from((*ms).min(60_000)) * 1000;
+                s.push_str(&format!("a\nw {us} {us}\n"));
+            }
+            Step::Gesture(g) => {
+                // one summary line for the whole sequence, not one a gesture
+                s.push_str(&gesture_lines(g, dev, max_x, max_y)?.0);
+                n += 1;
+            }
+        }
+    }
+    s.push_str(&format!("echo \"injected {n} gestures on {dev} in $(awk -v a=$T0 -v b=$(date +%s.%N) 'BEGIN {{ printf \"%d\", (b - a) * 1000 }}') ms\"\n"));
+    Ok(s)
+}
+
+/// Read file steps before inline arguments and validate before opening a device connection.
+pub fn dispatch_seq(serial: Option<&str>, file: Option<&str>, steps: Vec<String>) -> Result<()> {
+    let mut lines = Vec::new();
+    if let Some(path) = file {
+        lines.extend(
+            std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?.lines().map(String::from),
+        );
+    }
+    lines.extend(steps);
+    let parsed = parse_steps(&lines)?;
+    inject_seq(&Adb::connect(serial)?, &parsed)
+}
+
+/// `phone inject seq`: only during a session.
+pub fn inject_seq(adb: &Adb, steps: &[Step]) -> Result<()> {
+    need_session(adb, "the touch screen")?;
+    let probe = adb.root_ok(INJECT_PROBE, "finding the touch screen's evdev node")?;
+    let f: Vec<&str> = probe.split_whitespace().collect();
+    let [dev, mx, my] = f[..] else { bail!("the touch screen probe said {probe:?}, not NODE MAX_X MAX_Y") };
+    let (mx, my) = (
+        mx.parse::<i32>().with_context(|| format!("max x {mx:?}"))?,
+        my.parse::<i32>().with_context(|| format!("max y {my:?}"))?,
+    );
+    let out = adb.root_ok(&seq_script(steps, dev, mx, my)?, "writing the sequence to the touch screen")?;
+    println!("inject seq: {}", out.trim());
+    Ok(())
+}
+
 /// Inject only KEY_POWER on the S24 Ultra PMIC power-key node, never volume keys or an Android key.
 fn power_script() -> String {
     format!(
@@ -626,6 +919,9 @@ fn power_script() -> String {
         session_check_script(),
         r#"
 [ "$OPEN" = open ] || { echo 'guest session closed'; exit 2; }
+p=$(cat /data/local/tmp/oneios/session/xnuhost.pid 2>/dev/null)
+case "$p" in ""|*[!0-9]*) exit 2 ;; esac
+grep -q "xnuhost: session ABI 1, mode takeover, pid ${p}$" /data/local/tmp/oneios/session/xnuhost.log ||
 grep -q 'session: Android takeover' /data/local/tmp/oneios/session/xnuhost.log ||
     { echo 'power injection requires Android takeover'; exit 2; }
 D=
@@ -652,6 +948,14 @@ pub fn inject_power(adb: &Adb) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_power_requires_a_live_takeover_with_the_current_pid() {
+        let script = super::power_script();
+        assert!(script.contains("mode takeover, pid ${p}$"));
+        assert!(script.contains("session: Android takeover"));
+        assert!(script.contains("pmic_pwrkey"));
+        assert!(!script.contains("mode bench"));
+    }
     use super::*;
 
     /// The helper's start is the switch script's line (OneOS `switcher/assets/oneios_switch.sh`, "The guest's
@@ -789,10 +1093,11 @@ mod inject_tests {
         assert_eq!(down[0], (3, 47, 0));
         assert_eq!(&down[2..], &[(3, 53, 2048), (3, 54, 4095), (3, 48, 8), (1, 330, 1), (1, 325, 1), (0, 0, 0)]);
         assert_eq!(events(&f[1]), vec![(3, 57, -1), (1, 330, 0), (1, 325, 0), (0, 0, 0)]);
-        assert!(tap.starts_with("exec 3>/dev/input/event7"));
+        assert!(tap.starts_with(PACE) && tap.contains("\nexec 3>/dev/input/event7 || exit 2\na\n"));
+        assert!(tap.contains("\nw 60000 60000\n")); // the press, then the lift
 
         let swipe = inject_script(
-            &Gesture::Swipe { x1: 90.0, y1: 50.0, x2: 10.0, y2: 50.0, steps: 4, ms: 200 },
+            &Gesture::Swipe { x1: 90.0, y1: 50.0, x2: 10.0, y2: 50.0, steps: 4, ms: 30 },
             "/dev/input/event7",
             4095,
             4095,
@@ -801,9 +1106,220 @@ mod inject_tests {
         let f = frames(&swipe);
         assert_eq!(f.len(), 6, "{swipe}"); // down, 4 moves, lift
         assert_eq!(events(&f[4]), vec![(3, 53, 410), (3, 54, 2048), (0, 0, 0)]);
-        assert_eq!(swipe.matches("usleep 50000").count(), 5); // 200 ms over 4 moves
+        // 30 ms over 4 moves, each pause ending at its deadline from the press
+        for at in [7500, 15000, 22500, 30000, 37500] {
+            assert!(swipe.contains(&format!("\nw {at} 7500\n")), "{swipe}");
+        }
+        // 4 moves asked over 200 ms: 24, a frame every 8.3 ms as the panel reports a finger
+        let slow = Gesture::Swipe { x1: 90.0, y1: 50.0, x2: 10.0, y2: 50.0, steps: 4, ms: 200 };
+        let slow = inject_script(&slow, "/dev/input/event7", 4095, 4095).unwrap();
+        assert_eq!(frames(&slow).len(), 26);
+        assert!(slow.contains("\nw 199992 8333\n") && slow.contains("injected 26 frames"));
+        assert_eq!(
+            (moves(6, 80, 2), moves(6, 120, 2), moves(40, 100, 2), moves(0, 20, 1), moves(9, 60_000, 1)),
+            (10, 15, 40, 3, 200)
+        );
         assert!(inject_script(&Gesture::Tap { x: 101.0, y: 0.0 }, "/dev/input/event7", 4095, 4095).is_err());
         assert!(inject_script(&Gesture::Tap { x: f64::NAN, y: 0.0 }, "/dev/input/event7", 4095, 4095).is_err());
         assert!(inject_script(&Gesture::Tap { x: 1.0, y: 0.0 }, "/dev/input/event7; reboot", 4095, 4095).is_err());
+    }
+
+    #[test]
+    fn check_the_entire_sequence_before_probing_the_touchscreen() {
+        for invalid in [
+            "tap NaN 1",
+            "tap 101 0",
+            "swipe 1 2 3 -1",
+            "swipe 0 0 100 100 0",
+            "swipe 0 0 100 100 5 0",
+            "swipe 1 2 3 4 inf",
+            "swipe 1 2 3 4 1.2.3",
+            "swipe 1 2 3 4 20 1.5",
+            "pinch 10 50 20 21",
+            "pinch 90 50 21 20",
+            "pinch 50 50 0 1",
+            "pinch 50 50 5 10 -1",
+            "drag -1 25 50,50",
+            "drag 30 0 0,0 20,30",
+            "drag 0 25 0,0 50,inf",
+            "wait -1",
+            "wait NaN",
+            "wait 4294967296",
+            "wait 0 1",
+            "repeat 1 2; wait 1; end",
+            "repeat 2; wait 1; end now",
+        ] {
+            assert!(parse_steps(&["tap 10 20".into(), format!("repeat 2; {invalid}; end")]).is_err(), "{invalid}");
+        }
+        assert!(parse_steps(&[format!("drag 100 20 {}", "50,25 ".repeat(51))]).is_err());
+        let steps =
+            parse_steps(&["wait 0; pinch 50 100 5 100; swipe 0 0 100 100; drag 0 25 0,0 100,100".into()]).unwrap();
+        assert!(matches!(steps[1], Step::Gesture(Gesture::Pinch { steps: 20, ms: 600, .. })));
+        assert!(matches!(steps[2], Step::Gesture(Gesture::Swipe { steps: 12, ms: 200, .. })));
+        seq_script(&steps, "/dev/input/event7", 4095, 4095).unwrap();
+    }
+
+    #[test]
+    fn the_bench_scenarios_parse() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../bench");
+        let mut n = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "seq") {
+                let lines: Vec<String> = std::fs::read_to_string(&p).unwrap().lines().map(String::from).collect();
+                let st = parse_steps(&lines).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+                seq_script(&st, "/dev/input/event7", 4095, 4095).unwrap();
+                n += 1;
+            }
+        }
+        assert!(n >= 9);
+    }
+
+    #[test]
+    fn oversized_nested_repeat_is_rejected() {
+        assert!(parse_steps(&["repeat 100; repeat 100; tap 1 2; end; end".into()]).is_err());
+    }
+
+    #[test]
+    fn a_sequence_runs_its_steps_back_to_back_with_repeats() {
+        let lines: Vec<String> =
+            ["# app spam", "repeat 2", "tap 84.7 70.9; wait 150", "swipe 50 99.5 50 60 120 6", "end", "wait 40"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        let st = parse_steps(&lines).unwrap();
+        assert_eq!(st.len(), 7);
+        assert_eq!(st[1], Step::Wait(150));
+        let s = seq_script(&st, "/dev/input/event7", 4095, 4095).unwrap();
+        assert_eq!(s.matches("exec 3>/dev/input/event7").count(), 4);
+        assert_eq!(s.matches("\na\nw 150000 150000\n").count(), 2);
+        assert_eq!(s.matches("EPOCHREALTIME; case").count(), 1); // the pace defined once
+        assert!(s.contains("\na\nw 40000 40000\n") && !s.contains("usleep"));
+        assert!(s.contains("injected 4 gestures"));
+        assert!(!s.contains("injected 1 frames"));
+        for bad in ["repeat 2", "end", "hop 1 2", "tap 1", "repeat 0", "swipe 1 2 3 x"] {
+            assert!(parse_steps(&[bad.to_string()]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_point_drag_holds_until_the_deadline_and_releases_once_even_on_interruption() {
+        for invalid in ["0", "-1", "1.2.3", "NaN", "inf", "60001"] {
+            assert!(parse_steps(&[format!("drag {invalid} 0 50,25")]).is_err(), "{invalid}");
+            assert!(parse_steps(&[format!("drag {invalid} 200 50,25")]).is_err(), "{invalid}");
+        }
+        for (hold_ms, leg_ms) in [(600, 0), (600, 200), (1200, 0)] {
+            let steps = parse_steps(&[format!("drag {hold_ms} {leg_ms} 50,25; tap 1 2")]).unwrap();
+            let Step::Gesture(g) = &steps[0] else { panic!("missing press") };
+            let (body, count) = gesture_lines(g, "/dev/input/event7", 4095, 4095).unwrap();
+            assert_eq!(count, 2);
+            // Exercise the generated shell with a fake timer and event sink. No waiting or device access.
+            let body = body.replace("exec 3>/dev/input/event7", "exec 3>&1");
+            assert!(!body.contains("/dev/input/"));
+            for timer in [":", "return 1", "kill -TERM $$", "kill -HUP $$", "kill -INT $$"] {
+                let script = format!(
+                    r#"a() {{ :; }}
+print() {{ printf 'print -nu3 "%s"\n' "$2" >&3; }}
+w() {{ printf 'w %s %s\n' "$1" "$2"; {timer}; }}
+{body}echo next
+"#
+                );
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", &script]);
+                // Non-interactive harnesses may ignore SIGHUP/SIGINT; POSIX sh cannot trap
+                // signals inherited as SIG_IGN, so restore default dispositions before exec.
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    cmd.pre_exec(|| {
+                        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                            libc::signal(sig, libc::SIG_DFL);
+                        }
+                        Ok(())
+                    });
+                }
+                let output = cmd.output().unwrap();
+                let text = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(output.status.success(), timer == ":", "{timer}: {text}");
+                assert_eq!(text.ends_with("next\n"), timer == ":", "{timer}: {text}");
+                assert_eq!(text.lines().nth(1).unwrap(), format!("w {hold_ms}000 {hold_ms}000"));
+                let f = frames(&text);
+                assert_eq!(f.len(), 2, "{timer}: {text}");
+                let down = events(&f[0]);
+                assert_eq!(down[0], (3, 47, 0));
+                assert_eq!((down[1].0, down[1].1), (3, 57));
+                assert!(down[1].2 >= 0);
+                assert_eq!(
+                    &down[2..],
+                    &[(3, 53, 2048), (3, 54, 1024), (3, 48, 8), (1, 330, 1), (1, 325, 1), (0, 0, 0)]
+                );
+                assert_eq!(events(&f[1]), [(3, 47, 0), (3, 57, -1), (1, 330, 0), (1, 325, 0), (0, 0, 0)]);
+            }
+        }
+        // A failed write mid-drag also releases the held slot exactly once and stops the sequence.
+        let drag = Gesture::Drag { points: vec![(50.0, 25.0), (50.0, 75.0)], hold_ms: 600, steps: 2, ms: 20 };
+        let (body, _) = gesture_lines(&drag, "/dev/input/event7", 4095, 4095).unwrap();
+        let body = body.replace("exec 3>/dev/input/event7", "exec 3>&1");
+        let script = format!(
+            r#"n=0
+a() {{ :; }}
+print() {{ n=$((n + 1)); if [ "$n" -eq 2 ]; then return 1; fi; printf 'print -nu3 "%s"\n' "$2" >&3; }}
+w() {{ :; }}
+{body}echo next
+"#
+        );
+        let output = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success(), "{text}");
+        assert!(!text.ends_with("next\n"), "{text}");
+        let f = frames(&text);
+        assert_eq!(f.len(), 2, "{text}");
+        assert_eq!(events(&f[1]), [(3, 47, 0), (3, 57, -1), (1, 330, 0), (1, 325, 0), (0, 0, 0)]);
+    }
+
+    #[test]
+    fn a_drag_holds_then_moves_through_its_points() {
+        let g =
+            Gesture::Drag { points: vec![(50.0, 80.0), (50.0, 50.0), (50.0, 80.0)], hold_ms: 1500, steps: 3, ms: 24 };
+        let s = inject_script(&g, "/dev/input/event3", 4095, 4095).unwrap();
+        // the press held 1.5 s, then 2 legs of 3 moves each 8 ms apart, then the lift
+        assert!(s.contains("\nw 1500000 1500000 || exit 2\n"));
+        assert_eq!(s.matches(" 8000 || exit 2\n").count(), 6);
+        assert!(s.contains("\nw 1548000 8000 || exit 2\n"));
+        assert!(s.contains("injected 8 frames"));
+        assert!(inject_script(
+            &Gesture::Drag { points: vec![], hold_ms: 0, steps: 1, ms: 20 },
+            "/dev/input/event3",
+            1,
+            1
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_pinch_moves_two_slots_apart() {
+        let pinch = inject_script(
+            &Gesture::Pinch { x: 50.0, y: 50.0, from: 20.0, to: 60.0, steps: 3, ms: 20 },
+            "/dev/input/event7",
+            4095,
+            4095,
+        )
+        .unwrap();
+        let f = frames(&pinch);
+        assert_eq!(f.len(), 5, "{pinch}"); // down, 3 moves, lift
+        let down = events(&f[0]);
+        assert_eq!(down[0], (3, 47, 0));
+        assert_eq!(&down[2..6], &[(3, 53, 1638), (3, 54, 2048), (3, 48, 8), (3, 47, 1)]);
+        assert_eq!(&down[down.len() - 3..], &[(1, 330, 1), (1, 333, 1), (0, 0, 0)]);
+        // the last move: 60% apart, at 20% and 80% across
+        assert_eq!(
+            events(&f[3]),
+            vec![(3, 47, 0), (3, 53, 819), (3, 54, 2048), (3, 47, 1), (3, 53, 3276), (3, 54, 2048), (0, 0, 0)]
+        );
+        assert_eq!(
+            events(&f[4]),
+            vec![(3, 47, 0), (3, 57, -1), (3, 47, 1), (3, 57, -1), (1, 330, 0), (1, 333, 0), (0, 0, 0)]
+        );
+        let wide = Gesture::Pinch { x: 50.0, y: 50.0, from: 20.0, to: 120.0, steps: 2, ms: 100 };
+        assert!(inject_script(&wide, "/dev/input/event7", 4095, 4095).is_err());
     }
 }
