@@ -222,9 +222,11 @@ stage. Never change the selected engine to get past a refusal.
 
 [Repair](../docs/build/phone.md#repair-native-system-files) uses `prepare-v54 --local STAGE --repair`.
 It needs a matching verified image, preserves displaced firmware in
-`.ikernel-cryptex-repair/OS` and rolls back the restored cryptex or added launchd
-if verification fails. Preserve custom roots, prior backups, `private/var` and disks.
-Repair may also apply pending guest, storage and label changes. Recheck immediately
+`.ikernel-cryptex-repair/OS` and attempts to undo only the firmware publication on
+immediate loader failure. Check for rollback failure. Preserve custom roots, prior backups,
+`private/var` and disks. Repair can first recover an interrupted exchange, then apply
+guest, storage, label and retired-directory changes. Obtain approval for the full scope.
+Recheck immediately
 with `--check` and require `iKernel root ready`. A busy lock signals concurrent work.
 Repair never starts iOS.
 

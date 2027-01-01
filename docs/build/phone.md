@@ -126,13 +126,20 @@ not establish OTA compatibility.
 
 ### Repair native system files
 
-Only for authorized repair, stop iOS and preserve the installation. The [repair code](../../tools/oneios-tool/crates/oneios-phone/src/ikernel/prepare_v54/repair.rs)
-requires a standard default root and a verified staged image for that exact build.
-A retained `24B156` image cannot repair `24C69`. Allow 1 GiB free for missing `launchd`
-or 10 GiB for the OS cryptex. Review pending guest, label and storage work first.
+Stop iOS and save the root, matching disks and any journal before authorized repair.
+Run `oneios-tool phone ikernel prepare-v54 --check`. Stop on a pending exchange
+unless recovery was also approved. Require a nonempty standard root and verified
+image for that exact firmware repair. A retained `24B156` image cannot repair `24C69`.
+Allow 1 GiB free for missing `launchd` or 10 GiB for the OS cryptex.
 
-Use **Repair iKernel** or `oneios-tool phone ikernel prepare-v54 --repair`. It can
-also apply the pending work. It restores missing `launchd` or, if absent, stock `/sbin`,
-refuses unsafe directories and existing entries, and checks the loader before accepting
-the repair. Preserve any displaced cryptex and rerun the read-only checks. On failure,
-retain the final restore or verify message for [#327](https://github.com/akshaynexus/OneiOS/issues/327).
+**Repair iKernel** or `oneios-tool phone ikernel prepare-v54 --repair`
+[recovers an interrupted root and disk exchange first](../../tools/oneios-tool/crates/oneios-phone/src/ikernel/prepare_v54.rs).
+It can install the guest kit, refresh labels and capacity and clear retired
+[`dirs_cleaner` trees](../../tools/oneios-tool/crates/oneios-fwprep/src/data.rs).
+Confirm scope before writing.
+
+[Firmware repair](../../tools/oneios-tool/crates/oneios-phone/src/ikernel/prepare_v54/repair.rs)
+can restore missing `launchd` or stock `/sbin` if absent. It attempts rollback of
+that publication or a cryptex replacement only if the immediate loader check fails.
+Rollback can fail. Later errors leave earlier writes in place. Preserve both firmware
+copies and the last diagnostic, then repeat `--check`. See [#327](https://github.com/akshaynexus/OneiOS/issues/327).
