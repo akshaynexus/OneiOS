@@ -9,15 +9,19 @@ connects the guest to the phone. Diagnose those choices separately.
 
 ## Engine selection
 
-The [session switch](../runtime/scripts/oneios_switch.sh) reads the app selection and
-`xnuhost.conf`. Preserve explicit settings when testing an existing installation.
+The [session switch](../runtime/scripts/oneios_switch.sh) uses the app's explicit engine,
+then the last `engine=` across [configuration files](booter-options.md#check-settings).
+Preserve the selected engine and data on an existing installation.
 
 | Configuration | Engine |
 | --- | --- |
 | Automatic device profile | Requires iKernel and hardware Metal. An incompatible selection stops startup. |
-| Explicit choice on a supported profile | Use the selected engine. Gunyah requires explicit selection. |
+| Explicit choice on a named profile | Use the selected engine. Gunyah requires explicit selection. |
 | No choice, image `20F66` or no executable `bin/ikernel` | Hosted XNU |
 | Other profiles with an executable `bin/ikernel` and no choice | Native iKernel |
+
+[Automatic detection](porting.md) describes a trial. It grants no support guarantee.
+[Galaxy A-series iKernel reports](agent-workflows.md#issues) remain unsupported.
 
 Hosted XNU routes guest calls to XNU running in a Linux process. Native iKernel translates
 Darwin calls in Linux processes. Both use the [Rust host](../runtime/RUST.md) for session management.
@@ -48,95 +52,54 @@ for a native root. For app install policy see [optional setup](jailbreak.md) and
 [installer inbox](guest-apps.md#install-user-apps). External receiver input follows the
 [CarPlay touch path](carplay.md#receiver-touch).
 
-## The backend layer: samsung, treble and auto
+## Device profiles and bridge selection
 
-Each hardware bridge has two forms of its Linux or Android side, chosen at start by the setting `hw-backend`
-(`samsung`, the default, `treble`, or `auto`) and, per bridge, `hw-backend-<bridge>` (`docs/booter.md` 1,
-[treble.md](treble.md)):
+[Host detection](../runtime/bridges/hw/host_device.rs) matches Android product model,
+device, board platform and SoC properties. It can also read `soc0/machine` and the
+device tree's `compatible`. The [CLI mirror](../tools/oneios-tool/crates/oneios-phone/src/host.rs)
+has a parity test. Compare `oneios-tool phone status`, `host:` logs and
+`xnuhost --host-info`. The switch warns on untested takeover before stopping services.
 
-- **samsung**: today's paths on the Galaxy S24 Ultra (Samsung's nodes and device names), unchanged;
-- **treble**: the vendor-neutral interfaces of any Treble/GSI phone: VINTF manifest discovery (`hw/treble.rs`), the
-  stable AIDL HALs through servicemanager (health, thermal, vibrator, camera provider instances), evdev found by its
-  capabilities, named-path backlight/LED/DRM/GPU/Wi-Fi probing, and multi-SoC thermal/power_supply classifiers;
-- **auto**: resolves to `samsung` on known/Samsung hosts and `treble` on non-Samsung Project Treble / GSI devices
-  (`hw::treble::resolve_auto_backend`); when unset, the default remains `samsung`.
-
-The choice lives in one place, `onebridges::hw` (`runtime/bridges/hw/hw_backend.rs`, pure, `hw/treble.rs`, and
-`hw/hw_log.rs`), which xnuhost's `config.rs` fills and its session (`session/bridges.rs`) hands to the bridges
-(`hw::hw_configure`) before any opens. Each bridge asks it once at open (`hw::select`: one log line with the backend
-and why) and builds its samsung or treble source behind the same API, so the bridge device, the drivers and iOS do not
-know which one runs. A treble interface that is missing is one line (`hw::missing`); the bridge then stays off, or with
-`hw-backend-fallback=1` uses its fallback form. Touch and the side keys have one lookup for both (evdev by capabilities,
-never grabbed). The audit table of every path, and each bridge's status: [hardware.md](hardware.md) 7e; full Project
-Treble / GSI design and capability probe (`bridgectl treble`): [treble.md](treble.md).
-
-## The host device table: one tree, many phones
-
-Which phone xnuhost runs on is found at its start, not built in: `runtime/bridges/hw/host_device.rs` reads the
-properties `ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`, `ro.soc.manufacturer` (and as
-fallbacks soc0's `machine` and the device tree's `compatible`) and matches them against one compiled-in table of known
-hosts: the Galaxy S24 Ultra (the home device, every `SM-S928*` model number: B, U, U1, W, N, 0; no defaults of its own:
-today's behaviour), S25 Ultra, S25, S26 Ultra, A56 and
-A55. An entry holds only settings that already exist as options (an xnuhost setting `config.rs` merges as a device
-default, or an environment variable a bridge reads), and goes under every explicit setting: the command line > the
-image set's `xnuhost.conf` > the table > the built-in default. `host-device=NAME` forces an entry, `host-device=none`
-turns detection off. With a complete, unmatched Android model and codename, the runtime generates an untested
-profile in memory for the session. It picks the vendor backend, reads the panel and GPU nodes and requires
-iKernel, DRM and a hardware Metal device. Only incomplete identities reach the chipset fallback.
-The trial creates no host row or Android ROM profile. xnuhost logs one `host: ...` line at its start (the
-entry, the property that matched, each default taken or not); the bridges' ctl tools and `oneios-tool phone status`
-use the same table (oneios-tool's copy, `crates/oneios-phone/src/host.rs`, is checked against the bridges' by a test). A new phone is a new table row plus its
-record, never a fork: [hardware.md](hardware.md) 7h has the table, what is marked unverified per phone, and the tests.
-The `takeover` flag records whether takeover was tested. The switch checks
-`xnuhost --host-info` before it stops anything and warns for untested phones.
+- A named row supplies defaults below explicit settings. Use `host-device=NAME` to request
+  a matching profile or `none` to disable lookup. See [device profiles](hardware.md#device-profiles-and-shared-bridges).
+- A complete, unlisted model and codename can produce a temporary profile from panel
+  and GPU probes. This creates no host row or ROM profile. Only incomplete identities
+  use chipset fallback.
+- [Bridge selection](../runtime/bridges/hw/hw_backend.rs) runs before opening devices.
+  `hw-backend` defaults to `samsung` unless overridden. `auto` resolves to Samsung for
+  known or Samsung hosts and [Treble](treble.md) for other compatible hosts. Use
+  `hw-backend-BRIDGE` per interface. Check `hw:` for the selected source and reason.
+  Missing interfaces stay off unless [fallback](booter-options.md#profiles-and-bridges)
+  applies. Both paths identify evdev capabilities and protect the return keys.
 
 ## Session mode and display ownership
 
-`session-mode` controls Android resources and display ownership. `engine` controls how
-guest calls execute. A hosted session and the hosted XNU engine are different choices.
-Native iKernel uses takeover. Check the app selection and the active
-[switch script](../runtime/scripts/oneios_switch.sh) for the device-specific path.
-Both modes require recovery to remain available. See the [startup contract](../oneos/startup.md).
+`session-mode` controls Android services and display ownership. Hosted XNU supports
+hosted and takeover sessions. Native iKernel requires takeover and DRM. The optional
+[Gunyah VM](gunyah.md) manages its own session and normally reboots on return.
+Its stage preflight can load a module and reserve memory.
 
 ## Native session supervision
 
-Native iPhone sessions reuse the owner's enabled [SAPD kit](sapd.md#native-ikernel).
-The packaged CLI prepares its payload and a session copy of the launchd cache. xnuhost mounts
-both read-only, launchd supervises the guest service, and iKernel selects the catalog clients.
-The service and mounts share the lifetime of the native session.
+The MIT [Rust supervisor](../runtime/RUST.md) manages separate GPL iKernel and GPU host
+processes. iKernel inherits all online CPUs and allocates Linux memory on demand.
+There is no hosted vCPU, virtio, locked RAM block or `memory.max`. Preserve
+`ram-session-reserve` for return and the [takeover safeguards](hardware-power.md#takeover-clock-and-return-policy).
 
-Selecting `engine=ikernel` (or `xnuhost --mode ikernel`)
-switches `xnuhost` into a session supervisor and MIT driver bridge for the separate GPL `ikernel` and `ikernel-gpuhost`
-executables ([booter.md](booter.md) 2.10, [native-runtime.md](native-runtime.md)):
-
-- **No XNU or RAM block:** no vCPUs, no virtio devices, no guest RAM allocation, no prefault or `mlock`, no `memory.max`,
-  and no OneiOS CPU/GPU frequency caps. `xnuhost` widens its affinity to every online CPU before spawning children so
-  iOS inherits all cores and allocates Linux RAM on demand, while the OneOS switch keeps `ram-session-reserve` for the
-  way back.
-- **Bounded realtime:** children receive `RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` (200 ms soft / 1 s hard), `RLIMIT_NICE=-8`,
-  and drop `CAP_SYS_NICE`; Linux kernel RT throttling (`sched_rt_runtime_us`) is left enabled and never written. `xnuhost`'s
-  main return-guard thread runs at `SCHED_FIFO` 50 (`SCHED_RESET_ON_FORK`) when granted so stop signals always preempt
-  guest realtime threads (`ikernel-realtime=0` disables the RT band).
-- **Hardware adapters:** `xnuhost` owns the DRM panel (`display::init`) and OneiOS hardware bridges: `IDFB` fallback
-  frames converted in parallel on a persistent strip pool, `IDPW` panel power wired to `onebridges::brightness`, touch
-  and side keys (evdev without `EVIOCGRAB`, power key wakes the touch IC), motion sensors (`onebridges::sensors`),
-  battery (`onebridges::battery` -> `IDBT`), torch (`IDTR`/`IDTS` -> `bin/oneios-camera`), and audio/volume (`IDAU` +
-  frame-aligned PCM -> `bin/oneios-audio`, scaled by `IDVL`).
-- **Native camera:** V54 uses the Android lens inventory to populate the camera profile.
-  The guest ISP keeps one active rear source while `xnuhost` switches physical cameras.
-  The HAL helper reads inline and shared-queue capture results for focus, exposure and shutter timing.
-  For a calibrated RAW16 still, the guest ISP presents unmodified Bayer data
-  to [Core Image](userland.md#native-sensor-still-processing) in an in-memory DNG.
-  Preview, stills, control requests and optional sensor feedback share
-  [the native camera socket](booter.md#native-camera-stream-changes).
-- **Zero-copy DMA-BUF scanout:** before starting `ikernel-gpuhost`, `xnuhost` listens on `@oneios-scanout`
-  (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`; [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md)).
-  Each gralloc buffer is imported once (`PRIME_FD_TO_HANDLE` + `ADDFB2` with modifier, cached by buffer id) and flipped
-  via non-blocking atomic KMS carrying plane `IN_FENCE_FD` and CRTC/connector out-fence (`RELEASED` carries the
-  replacing commit's out-fence). No pixel is read, written, or copied on the CPU.
-- **Teardown:** `xnuhost` sets `PR_SET_CHILD_SUBREAPER` and `PR_SET_PDEATHSIG(SIGKILL)` on children; on stop or
-  `launchd` exit it notifies `READY` without `SHOWING`, releases held scanout frames, restores the dumb framebuffer and
-  destroys imported framebuffers, stops bridges, kills and reaps every descendant, and releases DRM master.
+- The [realtime band](native-supervision.md#full-resources-and-bounded-realtime) applies to
+  eligible guest threads only. The GPU host stays on the fair scheduler.
+- [Hardware adapters](native-supervision.md#hardware-adapters) connect panel power,
+  fallback frames, input, sensors, battery, torch and audio. The [camera socket](booter.md#native-camera-stream-changes)
+  carries preview, stills and control feedback. A single rear source follows lens switches.
+  [RAW16 processing](userland.md#native-sensor-still-processing) preserves Bayer data in memory.
+- On [DMA-BUF scanout](../runtime/ikernel-gpuhost/PROTOCOL.md), `xnuhost` imports
+  gralloc buffers once per ID and flips them without CPU pixel copies. Standard DRM
+  releases the previous buffer with the replacing commit's fence. Qualcomm SDE
+  self-release can use the previous frame's own `output_fence`.
+- An enabled [native SAPD kit](sapd.md#native-ikernel) uses read-only session mounts
+  for its payload and launchd cache. Guest launchd supervises the service.
+- [Teardown](native-supervision.md#process-supervision-and-teardown) releases scanout,
+  restores the framebuffer, stops bridges, reaps descendants and drops DRM master.
 
 ## A session, step by step
 
@@ -162,25 +125,24 @@ comparing results from different engines.
 
 ## Platform limits
 
-- The optional [native VM](gunyah.md) is a separate path for compatible hosts.
-
-- Data protection relies on One UI's protection of the store file. The default software keystore has publicly
-  derivable keys. The optional [KeyMint bridge](keystore-tee.md) lets Android's TEE wrap new keys and preserves
-  software reads of legacy entries. Guest passcode behavior depends on the engine. See [native passcode state](native-storage.md#native-iphone-passcode-state).
-- Not Apple's kernel binary: XNU is built from Apple's open source; only Apple's kexts and userland are Apple's,
-  taken from the owner's own IPSW download and never redistributed.
+One UI protects the data store. Default software keys are publicly derivable.
+[KeyMint](keystore-tee.md) can wrap new keys in Android's TEE while preserving
+legacy reads. Check [native passcode behavior](native-storage.md#native-iphone-passcode-state)
+separately. Build XNU from open source. Apple's kexts and userland come from the
+owner's IPSW and must never be redistributed.
 
 ## Native memory and CPU accounting
 
-For private read-write anonymous memory iKernel caches up to 64 recent ranges per process.
-The BSD mmap path supplies mach_vm_region and the Mach allocation path supplies VM_SHARE.
-Mapping replacement, protection changes, fork and exec discard notes. Overlapping memory entries
-and cache misses use the normal host map walk. This targets allocation overhead in rendering workloads
-([iDroid #3738](https://github.com/tiann/iDroid/pull/3738), [#3773](https://github.com/tiann/iDroid/pull/3773)).
-Host-tested only.
+[iKernel](../runtime/ikernel/src/regions.rs) tracks private anonymous read-write memory
+in **two 64-entry rings per process**. BSD `mmap` and out-of-line IPC mappings supply
+`mach_vm_region`. Mach allocations supply `VM_SHARE` without evicting those mappings.
+Replacement, protection changes, fork and exec invalidate notes. Overlap with a tracked
+memory entry or a miss uses [host regions](../runtime/ikernel/src/memobj.rs) via
+`PROCMAP_QUERY` or a generation-checked map snapshot. The original rendering optimization
+was host-tested ([iDroid #3738](https://github.com/tiann/iDroid/pull/3738),
+[#3773](https://github.com/tiann/iDroid/pull/3773)).
 
-iKernel answers host_processor_info with per-CPU basic information and load
-ticks. It uses /proc/stat where available. The per-thread cpuidle fallback
-starts a new baseline after fork and credits frozen low-frequency idle
-intervals until the kernel reports the corresponding sleep on wake. It
-does not change thread affinity to wake cores for measurement.
+[Processor reporting](../runtime/ikernel/src/mig/processor.rs) answers `host_processor_info`
+with per-CPU information and load ticks. It prefers `/proc/stat`. The per-thread cpuidle
+fallback resets after fork and credits low-frequency idle intervals until Linux accounts
+for sleep on wake. It leaves affinity unchanged.
