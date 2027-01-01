@@ -482,7 +482,7 @@ jobs:
 
   a55-radeon:
     needs: [plan, reims-cache, reims]
-    if: \${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     # The iOS 16.5 A55/A56 guest uses a different RadeonSI Metal stack from the
     # iOS 27 Adreno plug-in. Build it on Xcode after Reims so only one Xcode job
     # waits for the hosted macOS runner at a time.
@@ -1407,7 +1407,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-a55-radeon
-          path: \${{ runner.temp }}/ci-a55-radeon
+          path: ${{ runner.temp }}/ci-a55-radeon
       - name: Verify the A55 GPU artifact and stage it for runtime packaging
         run: |
           set -euo pipefail
