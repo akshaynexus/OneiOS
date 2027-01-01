@@ -33,7 +33,7 @@ index 9f756a8..d9d3e61 100644
     if (info->drm_minor < min_drm_minor) {
        fprintf(stderr, "amdgpu: DRM version is %u.%u.%u, but this driver is "
                        "only compatible with 3.%u.0 or later.\n",
-@@ -1486,13 +1494,7 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
+@@ -1486,13 +1494,8 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
     r = ac_drm_query_gpu_info(dev, &amdinfo);
     if (r) {
        fprintf(stderr, "amdgpu: ac_drm_query_gpu_info failed.\n");
