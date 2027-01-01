@@ -19,7 +19,7 @@ index 9f756a8..d9d3e61 100644
 @@ -1471,7 +1471,15 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
     assert(info->drm_major == 3);
     info->is_amdgpu = true;
-
+ 
 -   const uint32_t min_drm_minor = info->is_virtio ? 49 : 54;
 +   /* Samsung's Exynos 1480 Xclipse 530 ships an sgpu DRM 3.42 host.
 +    * Do not weaken the version floor for other virtual or native AMDGPU devices. */
@@ -39,11 +39,11 @@ index 9f756a8..d9d3e61 100644
        fprintf(stderr, "amdgpu: ac_drm_query_gpu_info failed.\n");
        return AC_QUERY_GPU_INFO_FAIL;
     }
-
+ 
 -   r = ac_drm_query_info(dev, AMDGPU_INFO_DEV_INFO, sizeof(device_info), &device_info);
 -   if (r) {
 -      fprintf(stderr, "amdgpu: ac_drm_query_info(dev_info) failed.\n");
 -      return AC_QUERY_GPU_INFO_FAIL;
 -   }
-
+ 
     info->userq_ip_mask = debug_get_bool_option("AMD_USERQ", false) ? device_info.userq_ip_mask : 0;
