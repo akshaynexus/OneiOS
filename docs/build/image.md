@@ -48,6 +48,20 @@ A new Data seed does not migrate or repair an existing store.
    output, correct the input and retry in a fresh directory. Do not stage an
    incomplete set. An archive has a separate `.sha256` file.
 
+### Transfer a verified archive
+
+Keep Apple content on authorized systems. For a requested private transfer, copy
+the local archive over a trusted connection and compare its SHA-256 with the
+original before selecting it in the manager. Installing it is a separate decision.
+
+[Range serving](../../tools/oneios-tool/commands/package.md#serve-local-test-files)
+binds to loopback. [serve-image.sh](../../scripts/serve/serve-image.sh) can expose the
+archive through public Cloudflare tunnels. Random URLs provide no authentication.
+Do not use them for private images. For an existing authorized test with disposable
+public files, `logs/serve-urls.txt` lists the URLs and `logs/serve-tN.log` records
+each tunnel. `scripts/serve/serve-image.sh --stop` stops **all** matching tmux
+sessions. Coordinate shutdown and confirm the endpoints are closed.
+
 ### Image options
 
 | Input | Selection |

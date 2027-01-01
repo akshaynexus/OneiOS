@@ -53,7 +53,7 @@ format in `image_formats`. The following illustrates the fields with a placehold
 | --- | --- |
 | `kernel` | Default `path`, `build_id`, `sha256`, `xnu`, `profile` and `record`. `kernels` adds `build` for each, default first or empty if absent. Extra builds use `kernel/<build>/xnu.macho` and their own records. |
 | `metal`, `camera` | Default `lib/guest/` plug-ins or null. Metal records `bundle`, `record`, `target` and `cdhashes`. Camera records `path` and `cdhash`. `metals` and `cameras` list all targets, default first, with camera targets from adjacent Metal bundles. Extra builds use `lib/guest/<build>/`. |
-| `make-image` | The phone tool selects matching plug-ins, kernel and `kb-<build>/` unless explicitly supplied. The app can name `xnu` and `kb` for 24B156. All bundled files, including `NativeAdrenoMetal.bundle`, `camera/H9ISP.mediacapture` and notices, undergo normal verification. |
+| `make-image` | Unless supplied explicitly, the tool selects matching plug-ins and kernel. [Pairing lookup](../docs/image-format.md#the-metal-plug-in-of-an-image-made-on-the-phone) tries runtime-relative `kbs[build].path`, then `runtime/lib/kb/<build>/`, then legacy `kb/` (default) or `kb-<build>/` (alternate). The app can name `xnu` and `kb` for 24B156. All bundled files, including `NativeAdrenoMetal.bundle`, `camera/H9ISP.mediacapture` and notices, undergo normal verification. |
 | `--with-ikernel` | [Packaging](../tools/oneios-tool/crates/oneios-tool/src/build_package.rs) requires executable `bin/ikernel` and `bin/ikernel-gpuhost`, `LICENSE.ikernel` (GPL-3.0-or-later), the guest kit, verified Reims GPU stack and UniXNU/NativeMetal bundle and record. Retain `lib/LICENSES.ikernel-gpu.txt` and `NOTICE`. |
 
 ### Hardware check interface
