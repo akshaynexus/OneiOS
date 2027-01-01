@@ -24,10 +24,16 @@ a CPU ceiling of 60% or lower until return.
 
 [Realtime scheduling](../runtime/xnuhost/src/ikernel_host/realtime.rs) requires
 readable, enabled kernel throttling. xnuhost never writes `sched_rt_runtime_us`.
-Only threads marked realtime by iOS can use FIFO 1–40. Children get
-`RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` 200 ms soft and 1 s hard, `RLIMIT_NICE=-8`
-and drop `CAP_SYS_NICE` before exec. The return guard alone runs at FIFO 50
-with `SCHED_RESET_ON_FORK` when granted. `ikernel-realtime=0` disables the band.
+Only iOS time-constraint and realtime `USER_INTERACTIVE` threads can use FIFO 1–40.
+The iKernel tree gets `RLIMIT_RTPRIO=40` when granted (otherwise 0), `RLIMIT_RTTIME`
+200 ms soft and 1 s hard, and `RLIMIT_NICE=28` (nice −8). Children drop
+`CAP_SYS_NICE` before exec. Only the return guard can run at FIFO 50 with
+`SCHED_RESET_ON_FORK`. Set `ikernel-realtime=0` to disable the band.
+
+[The GPU host](../runtime/xnuhost/src/ikernel_host/run.rs) always uses the fair
+scheduler. `cfs_only()` preserves the nice limit, sets `RLIMIT_RTPRIO=0` and
+leaves `RLIMIT_RTTIME` unlimited so shader compilation cannot enter FIFO or
+trigger the realtime CPU limit.
 
 <a id="process-supervision-and-teardown-runrs-supervisorrs-childlogrs"></a>
 

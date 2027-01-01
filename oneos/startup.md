@@ -192,7 +192,9 @@ See [Gunyah setup](../docs/gunyah.md#the-build-in-order).
   before restoring the panel.
 - Hosted threads cannot run realtime. In iKernel only guest time-constraint or realtime
   USER_INTERACTIVE threads can use FIFO 1–40. Drop `CAP_SYS_NICE` in children,
-  set `RLIMIT_RTPRIO=40` and `RLIMIT_RTTIME` to 200 ms (SIGXCPU, SIGKILL at 1 s).
+  set `RLIMIT_RTPRIO=40` and `RLIMIT_RTTIME` to 200 ms (SIGXCPU, SIGKILL at 1 s)
+  for the eligible guest tree. The [GPU host](../docs/native-supervision.md#full-resources-and-bounded-realtime)
+  stays on the fair scheduler with `RLIMIT_RTPRIO=0`.
   Check kernel RT throttling without writing it. No throttling means no realtime.
   Reserve FIFO 50 for the blocking return guard. Roll back with `ikernel-realtime=0`.
 - Create `session/ready` for the first guest frame. Hosted XNU waits for nonblack
