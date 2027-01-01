@@ -136,6 +136,15 @@ For contiguous file mappings, Android merges runs of at least 256 KiB
 on the completion thread and up to three helpers. All ranges finish before
 the baseline lock is released. Potentially aliased mappings stay ordered.
 
+### Merge only writable buffer slots on Metal compute dispatch
+
+[Patch 0043](0043-merge-only-writable-compute-slots.patch)
+
+Compute dispatches use the shader's writable slots to limit writeback
+within a shared allocation. Unbound writes still cover every slot.
+A host regression with a 4 KiB output reduced completion comparisons
+from 270,336 bytes to 4,096 bytes.
+
 ### Android memory pressure
 
 [0038](0038-android-reclaim-idle-memory-and-jemalloc.patch) exports the optional

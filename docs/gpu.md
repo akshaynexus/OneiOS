@@ -324,6 +324,11 @@ For contiguous file mappings, Android merges runs of at least 256 KiB
 on the completion thread and up to three helpers. All ranges finish before
 the baseline lock is released. Potentially aliased mappings stay ordered.
 
+Compute dispatches use the shader's writable slots to limit writeback
+within a shared allocation. Unbound writes still cover every slot.
+A host regression with a 4 KiB output reduced completion comparisons
+from 270,336 bytes to 4,096 bytes.
+
 The separate [native power controls](port-handoff/ikernel-power.md) use guest
 display activity and thread QoS to release Android GPU and CPU boosts.
 These changes were host-tested separately from the graphics library boot.
