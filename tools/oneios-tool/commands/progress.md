@@ -2,39 +2,33 @@
 
 [CLI reference](../README.md)
 
-Use text progress for unattended jobs. Preserve AK Code environment variables unless a machine-readable protocol requires different output.
+Use `oneios-tool build --progress text COMPONENT` for unattended jobs. Preserve
+`T3CODE_*` and `AKCODE_*` variables. Interactive `build all` normally uses `bars`.
 
-`build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
-Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
-Long-running build, release, fetch, GSI, image, fwprep, and phone commands also report live progress, stages,
-and ETA through `akcode-progress` (`oneios-common/src/progress.rs`):
-- In AK Code (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL` / `T3CODE_THREAD_ID`) and interactive OSC 9;4
-  terminals, every pipeline, task, and parallel orchestrator (`build all`, `release`) streams `akcode-progress`
-  v0.3.2 `BuildReporter` / `LaneHandle` updates via HTTP or OSC 9;4 (per-stage or parallel-lane
-  progress, EWMA ETAs, child PIDs, and live process-tree CPU/RAM/Disk I/O telemetry) with RAII cleanup on
-  drop or failure.
-- For a local AK Code server bound to a specific network interface, keep the thread's environment intact.
-  The reporter verifies that the local listener matches `T3CODE_HOST`, `T3CODE_PORT` and the progress URL
-  before sending the session token. Loopback listeners continue to work without a host override.
-- When `stderr` is non-interactive or `T3CODE_THREAD_ID` is set, throttled plain-text single-line milestones
-  go to `stderr` only on stage transitions, every >=10% step or >=15s elapsed, and on done/error
-  (`[oneios progress] 42% | Stage 2/4: ... | ... | ETA ...`), keeping `stdout` clean and forwarding child
-  subprocess output (`curl`, `git`, `ninja`, `cmake`, `cargo`, `adb`, `fastboot`).
-- Passing `--quiet` / `-q`, `--json`, `--progress off`, `--progress json`, or setting `AKCODE_PROGRESS=0`
-  disables AK Code and agent progress emission so machine-readable output and `serve`/`mcp` protocols stay
-  untouched.
-The guest builder uses `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`) by default for `xnuhost` (zero `metal2vulkan`/Turnip
-linkage). `--metal-rt` (or `--metal-runtime rt`) selects the `metal2vulkan-rt` + Turnip fallback, and `--no-metal-rt`
-explicitly selects the legacy `624bab3` backend. Run `oneios-tool build guest nativemetal test` for the
-`UniXNU/NativeMetal` Rust workspace and `xnuhost` `VirtGpuChannel` unit tests. Build commands skip test suites
-by default and still validate the artifacts they produce. `build image` and `image build` accept
-`--patch-fairplay DIR` and `--patch-sapd DIR` to include local materials in the new Data seed and overlay.
-The sapd option enables the boot service without editing the OS launchd cache; on the addon path the store/AMS
-daemons load the Mescal hook from hosted patch 0124 (exec-time `DYLD_INSERT_LIBRARIES`, gated on the sapd
-enabled marker), not from the launchd cache. See docs/sapd.md.
-Run `oneios-tool build guest metal-rt test` for the pinned Metal RT host tests and the large
-render-constant shader regression. The regression requires `llvm-as` (LLVM with opaque-pointer
-IR support) and `spirv-val` (SPIRV-Tools with Vulkan 1.3 validation). This command does not
-require a handset or iOS SDK.
+| Consumer | Output |
+| --- | --- |
+| Desktop GUI | `build --progress json` writes `@@BUILD_PROGRESS ` records to stderr with phase, completed units, measured rate and ETA when available. |
+| AK Code and interactive terminals | [Shared reporter](../crates/oneios-common/src/progress.rs) uses `akcode-progress` 0.3.2 (`BuildReporter`, `LaneHandle`) over HTTP or OSC 9;4 for stages, parallel lanes, smoothed ETAs, child PIDs and process-tree CPU, RAM and disk I/O. Dropping the reporter clears progress even on failure. |
+| Captured stderr or `T3CODE_THREAD_ID` | `[oneios progress]` milestones at transitions, increments of at least 10%, after 15 s or at completion or error. Child tool output still passes through. |
 
-See [Building and testing OneiOS](../../../docs/building.md#build-from-one-cli).
+Builds, releases, fetches, GSI, image, firmware preparation and long phone operations
+share reporting. For non-loopback local listeners the reporter checks `T3CODE_HOST`,
+`T3CODE_PORT` and `T3CODE_PROGRESS_URL` or `AKCODE_PROGRESS_URL` before sending a session token.
+Loopback needs no host override. `--quiet`, `-q`, `--json`, `--progress off`, `--progress json`
+and `AKCODE_PROGRESS=0` suppress AK Code and milestone output. Keep stdout clean for `serve` and `mcp`.
+
+## Guest builds
+
+[Build commands](../../../docs/building.md#build-from-one-cli) validate artifacts and normally skip test suites.
+Hosted `xnuhost` uses UniXNU/NativeMetal (`NativeAdrenoMetalV2`) without metal2vulkan or Turnip linkage.
+`--metal-rt` or `--metal-runtime rt` selects metal2vulkan-rt with Turnip.
+`--no-metal-rt` selects legacy `624bab3`. A shipping downgrade requires owner approval.
+
+- `oneios-tool build guest nativemetal test` checks NativeMetal and `xnuhost`'s `VirtGpuChannel`.
+- `oneios-tool build guest metal-rt test` includes the large render-constant shader regression.
+  It needs `llvm-as` with opaque pointers and `spirv-val` with Vulkan 1.3 support, no phone or iOS SDK.
+
+`build image` and `image build` accept `--patch-fairplay DIR` and `--patch-sapd DIR`
+for a new Data seed and overlay. [SAPD](../../../docs/sapd.md) enables the service without
+editing the OS launchd cache. Hosted patch 0124 gates the add-on Mescal hook for Store
+and AMS daemons on the enabled marker and sets `DYLD_INSERT_LIBRARIES` at exec.

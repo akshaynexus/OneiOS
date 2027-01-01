@@ -2,106 +2,81 @@
 
 [CLI reference](../README.md)
 
-Run the workspace tests on the host. Phone harnesses below are separate device tests and can write to the device.
-
-- [Build and tests](#build-and-tests)
-- [The command line](#the-command-line)
-
 ## Build and tests
 
-```sh
-cargo build --release --manifest-path tools/oneios-tool/Cargo.toml     # -> tools/oneios-tool/target/release/oneios-tool
-cargo test  --release --manifest-path tools/oneios-tool/Cargo.toml     # unit tests: synthetic data only, no Apple file
-tools/oneios-tool/tests/compare-all.sh [PART...]                       # every comparison below whose inputs are named (its header)
-```
+1. Use Rust 1.95 or newer (`apk-info-zip` 1.1.1 requires 1.95, `macos-unifiedlogs` 1.88).
+   [Build and test the workspace](../README.md#build-and-tests) with synthetic fixtures.
+2. For comparisons, run `tools/oneios-tool/tests/compare-all.sh` with the desired part names,
+   for example `tools/oneios-tool/tests/compare-all.sh units log sym`. Omit names for all.
+   See the [input variables](../tests/compare-all.sh). Keep private inputs in ignored `inputs/` or `out/`.
+3. Read the passed, skipped and failed lists. Missing inputs can skip a comparison.
+   Exit 0 covers only parts that ran. The phone, app and cycle comparisons use stand-ins.
 
-Rust 1.95 or newer (apk-info-zip 1.1.1 needs 1.95, macos-unifiedlogs 1.88; built with 1.98.0, and 1.99.1 on the Mac). Linux x86_64 (2026-11-12): clean build 1 min 20 s
-with two jobs, 51 unit tests pass (`oneios-common` 3, `oneios-image` 29 + 1, `oneios-ioslog` 4, `oneios-log` 7, `oneios-sym` 7),
-`parity.py` (the image tool against the Python `imagetool.py`; both deleted on 2026-11-21): 138 cases, all the same. macOS arm64: the three first tools were built and compared there on 2026-11-12
-(the numbers in [todo_rust.md](../todo_rust.md)). On 2026-11-16 the complete release workspace built on macOS arm64,
-`oneios-common` passed 16 tests, `prelink` audited a phone kernel, and `image apfs-copy` read the real SystemOS image there.
-One portability fix was needed: Linux/Android's `sched_getscheduler`/`sched_setscheduler` is guarded out of other hosts;
-`set_nice` still sets the nice value everywhere.
+| Comparison | Fixture or recovery check |
+| --- | --- |
+| [Host logs](../tests/log/run.sh) | Point `ONEIOS_LOG_DIR` at private logs or set `ONEIOS_LOGS` to a space-separated list. Compare repeated output in `out/rustport-log/`. Use `ONEIOS_DSC_DIR` for symbols. |
+| [APFS fallback](../tests/image/apfs-fuse.sh) | `APFS_IMAGES` takes `IMAGE[:VOLUME]` entries. The Linux fixture needs `apfs-fuse` and uses `ONEIOS_APFS_TEST_REFUSE=1` to exercise a refused read. |
+| [Interrupted log capture](../tests/cycle/run.sh) | `FAKE_DROP_NEW=1` tests reconnection after rotation. The cycle fixture needs the OneOS checkout, tmux and zstd. |
+| [Damaged transfer](../tests/phone/session-cmds.sh) | `FAKE_PUSH_CORRUPT=1` makes the stand-in append a byte. The integrity check must reject the copy. |
 
-2026-11-15, Linux x86_64, with `serve` (branch `tool-app-progress`): `cargo test --release`, **175 tests pass, none
-fail** (`oneios-common` 15, of them `job` 8; `oneios-image` 34 and its `tests/` 5 + 1 + 1, the new one
-`apfs_copy.rs`; `oneios-ioslog` 4; `oneios-kernel` 5 + 12; `oneios-ksym` 4 + 9; `oneios-log` 8; `oneios-package` 6;
-`oneios-phone` 29, of them the local forms 3; `oneios-prelink` 3; `oneios-serve` 8; `oneios-sym` 7;
-`oneios-testkit` 2; `oneios-tool` 1 + `tests/serve.rs` 21). The box ran other agents' builds: a build took 10 to
-22 minutes.
+### Android binary
 
-**For the phone itself (Android arm64, 2026-11-15; the first step of `docs/TODO.md`, "Make the iOS image on the
-phone").** With the NDK's clang as the linker (API 30), from the Mac:
+The runtime package includes `bin/oneios-tool` and produces `oneios-tool-VERSION-android-arm64`
+and its `.sha256`. The [Android app](../../../oneos/interface.md) runs one root
+[serve process](serve.md) per flow. For a standalone cross-build from the repository root,
+set `ANDROID_NDK` and select `linux-x86_64` or `darwin-x86_64`.
 
 ```sh
-N=$ANDROID_NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin      # linux-x86_64 on Linux
+N="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 rustup target add aarch64-linux-android
-CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$N/aarch64-linux-android30-clang \
-CC_aarch64_linux_android=$N/aarch64-linux-android30-clang AR_aarch64_linux_android=$N/llvm-ar \
-  cargo build --release --target aarch64-linux-android -p oneios-tool --manifest-path tools/oneios-tool/Cargo.toml
-$N/llvm-strip -o oneios-tool-android tools/oneios-tool/target/aarch64-linux-android/release/oneios-tool
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$N/aarch64-linux-android30-clang" \
+CC_aarch64_linux_android="$N/aarch64-linux-android30-clang" AR_aarch64_linux_android="$N/llvm-ar" \
+  cargo build --locked --release --target aarch64-linux-android -p oneios-tool --manifest-path tools/oneios-tool/Cargo.toml
+"$N/llvm-strip" --strip-all -o oneios-tool-android tools/oneios-tool/target/aarch64-linux-android/release/oneios-tool
 ```
 
-It built in 26 s on the Mac (13.9 MB stripped, a PIE for `/system/bin/linker64`). One change was needed:
-`oneios-image`'s in-kernel copy calls the `copy_file_range` system call itself, because the libc crate has no wrapper
-for Android. Run as root on the S24 Ultra, on the staged files of `/data/local/tmp/oneios` (One UI up, no session):
-`ioslog boots data/data.img` 3.1 s, `ioslog show data/data.img --boot last -o FILE` 4.0 s (540,553 entries),
-`image apfs-ls image/os.img /` 0.07 s. Not run on the phone yet: `prelink`, `remotezip`, `image apfs-copy`, the
-`package` check. **In the runtime package** (branch `app-oneios-tool`): `runtime/package.sh` builds it this way
-(API 30 linker, `llvm-strip --strip-all`) into `bin/oneios-tool` and beside the package as
-`oneios-tool-VERSION-android-arm64` with its `.sha256`, in CI and in the release (`docs/releases.md`, "oneios-tool for
-the phone"); the OneOS app runs that file as root, one `serve` per flow (`oneos/interface.md` section 9). On the
-4-CPU Linux PC the first Android build took 23 min with `-j 2`.
+Android uses the `copy_file_range` syscall directly and bionic's `SCHED_NORMAL`.
+Only Linux and Android call `sched_getscheduler` and `sched_setscheduler`.
 
-With `serve` (2026-11-15, "serve" below) the same lines build on the Linux PC (NDK r28c, `linux-x86_64`, API 30;
-`rustup target add aarch64-linux-android`): **14,556,592 bytes stripped** (13.9 MB before), a PIE for
-`/system/bin/linker64`; 12 to 22 min on that PC while other agents' builds ran (270 to 480 s of CPU). One change was needed:
-bionic calls the time-sharing class `SCHED_NORMAL` (the libc crate for Android has no `SCHED_OTHER`). **This build
-was not run**: no phone on that box. On Android the tool puts itself at nice 10 (every command; `--nice` 10 to 19).
-The measurement to run on the phone, as root with One UI up and no session:
+**Separate device test.** [serve-on-phone.sh](../tests/phone/serve-on-phone.sh) requires root,
+One UI running and iOS stopped. It deletes `STAGE/work`, `work.out` and `work.err`.
+The optional `prelink` test also removes `STAGE/work-prelink`. Preserve existing files first.
+The `fetch URL` variant reads the IPSW directory and BuildManifest over the network.
+Compare the last two timings of the one/all/one thread sequence after cache warmup.
+Check hashes, copied trees, SIGTERM cleanup and `bye` (`threads=1`, `children=0`).
+A host rehearsal uses `S=DIR`, `T=TOOL` and `NOT_ROOT_OK=1` with disposable data.
 
-```sh
-adb push oneios-tool-android /data/local/tmp/oneios-tool && adb shell chmod 755 /data/local/tmp/oneios-tool
-adb push tools/oneios-tool/tests/phone/serve-on-phone.sh /data/local/tmp/serve-on-phone.sh
-adb shell su -c 'sh /data/local/tmp/serve-on-phone.sh' 2>&1 | tee serve-on-phone.txt     # the readings, sums, hashes, verify, apfs-copy, ioslog, a SIGTERM
-adb shell su -c 'sh /data/local/tmp/serve-on-phone.sh prelink' 2>&1 | tee serve-on-phone-prelink.txt   # after its inputs were pushed (the script's header)
-adb shell su -c "sh /data/local/tmp/serve-on-phone.sh fetch 'https://updates.cdn-apple.com/.../iPhone18,2_27.0.1_24A446_Restore.ipsw'"   # the profile's url
-```
+### Recorded results
 
-Each request runs with one thread, with all, and with one again (the first run also reads the files into the page
-cache), under the shell's `time`; the script prints each request's last event and its `bye` line (`threads` 1,
-`children` 0), compares the hash list with the staged one and the two copies with each other, and removes
-`/data/local/tmp/oneios/work` at the end. A dry run of it on the PC, on a stand-in stage of the real set, is where
-the PC's numbers in "serve" come from.
+| System and date in 2026 | Evidence |
+| --- | --- |
+| Linux x86_64, Nov 12 and 15 | Rust 1.98.0. First clean build 80 s with two jobs, 51 tests and 138 parity cases. With `serve`, 175 tests passed. Concurrent builds took 10–22 min. |
+| macOS arm64, Nov 12 and 16 | Rust 1.99.1. Initial three tools compared. Complete workspace built, 16 common tests passed, phone kernel audited and real SystemOS read with `image apfs-copy`. |
+| Android arm64, Nov 15 | Mac cross-build 26 s, 13.9 MB stripped PIE using `/system/bin/linker64`. Linux four-core NDK r28c build took 23 min with two jobs. With `serve`, 14,556,592 bytes, 12–22 min, 270–480 CPU s. Linux binary untested on device. |
+| Galaxy S24 Ultra, Nov 15 | Root, One UI active, no guest. `ioslog boots` 3.1 s, `ioslog show --boot last` 4.0 s for 540,553 entries, `image apfs-ls` 0.07 s. This run did not cover prelink, remotezip, APFS copy or package checks. |
 
-No Apple file is in the repository: the tests make their own stand-in caches, images and logs, and the comparison
-scripts read Apple's files in place (`inputs/`, `out/`, both git-ignored).
+[Original test breakdown and measurements](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/tools/oneios-tool/commands/tests.md)
 
 ## The command line
 
-Check the subcommand help before scripting. Invalid invocations of `image` and `sym` exit 1.
-Missing subcommands for `log` and `prelink` exit 2, while invalid arguments exit 1.
-The top-level parser and `ioslog` use 2. Compatibility behavior includes the following cases.
+Put global options before the group, as in `oneios-tool --jobs 4 --nice 15 image verify SET`.
+Use separate [serve options](serve.md) after `serve`.
 
-- `image`: arguments after the ones a command reads are taken and ignored, and an option given twice counts
-  the first time, as in imagetool.py (it reads its arguments by position and its options by name).
-- `sym`: an address may be negative (`dsc.py`'s `int()` takes `-0x20`), so its words may start with a hyphen;
-  clap then hands an option that follows a word over as a word, and `sym` reads it as the option it is.
-- `log`: every subcommand takes every option (one it has no use for is ignored).
-The help text is clap's now (`--help`); `image`'s old usage text is still what a wrong `image` command prints.
+| Option | Behavior |
+| --- | --- |
+| `--jobs N` | 1–8 workers for hash lists, verification, APFS copy and parallel prelink work. Also sets range concurrency for `image fetch` and `remotezip get` without `-j`. Standalone defaults use Rayon's CPU count and eight ranges. |
+| `--nice N` | 10–19 before spawning threads. Leaves realtime scheduling on Linux and Android. Android and `serve` default to 10. Never raises priority. |
+| `--quiet` or `-q` | Suppresses [progress reporting](progress.md). |
 
-**`--jobs N` and `--nice N` (2026-11-15), before the tool's name:** `oneios-tool --jobs 4 --nice 15 image apfs-copy ...`.
-- `--jobs N` (1 to 8) is the number of threads of the work that splits: the hash lists and the set's `verify`, the
-  APFS copy, the prelink (the kexts' scans, and the steps of `prelink build` that run at the same time), and the
-  range requests of `image fetch` and `remotezip get` when they name no `-j`. Without it a command that runs alone
-  keeps the threads it always had (rayon's default: every CPU; 8 range requests), so the builds on a PC do not
-  change. `oneios-tool serve` has its own `--jobs`, whose default is the online CPUs, at most 8.
-- `--nice N` (10 to 19) puts the process at that nice value before its first thread starts (on Linux a nice value is
-  a thread's, and a new thread takes its maker's) and out of a realtime class if it was started in one. **On
-  Android the tool does this without the option, at nice 10;** `serve` does it everywhere. It never raises its
-  priority and never asks for a realtime class.
-- A wrong value is said on standard error, with exit status 2 (`--jobs 0`, `--jobs 9`, `--nice 5`).
+[Job controls](../crates/oneios-common/src/job.rs) add cancellation, progress, temporary file
+tracking and heat and battery checks for `serve` requests. Standalone checks cost one atomic load.
 
-The code is `oneios-common/src/job.rs`: the thread count, the nice value, and what a request of `serve` adds (its
-stop, its progress, its temporary files, the heat and battery limits). A command that runs alone sees none of the
-latter: every check is one atomic load.
+Invalid global options and most parser errors exit 2, including `ioslog`.
+The [dispatcher](../crates/oneios-tool/src/main.rs) has compatibility exceptions.
+
+| Group | Argument handling |
+| --- | --- |
+| `image` | Classic parser prints usage and exits 1. Extra positional arguments may be ignored. First repeated option wins. |
+| `sym` | Exits 1. Accepts negative addresses such as `-0x20` and options after addresses. `kernel` and `macho` parse separately. |
+| `log`, `prelink` | Missing or unknown subcommand exits 2, other argument errors 1. Log subcommands can ignore unused common options. |
+| `serve` | Invalid command line exits 3. See [protocol completion](serve.md#how-it-ends). |

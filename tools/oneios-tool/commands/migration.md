@@ -1,36 +1,56 @@
 # Rust CLI migration record
 
-[CLI reference](../README.md)
+[CLI reference](../README.md) · [Test scope](tests.md) · [Decisions and open checks](../todo_rust.md)
 
-Historical parity results compare the Rust commands with previous scripts. Use the [command index](../../../docs/agent-workflows.md#command-index) for current operations.
+Use this index to interpret 2026 comparisons. The [original results](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/tools/oneios-tool/commands/migration.md)
+identify the retired implementations. Current builds use `oneios-tool`.
+The counts below belong to specific runs. Later changes to JSON, tar and plist
+[changed file hashes](../todo_rust.md#11-format-compatibility).
 
-One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
-script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](../todo_rust.md).
+## Host comparisons
 
-| Tool | Replaces | State | Same output as the old tool |
-|---|---|---|---|
-| `sym` | `scripts/debug/dsc.py` (**retired 2026-11-12**: deleted, its output frozen in `tests/sym/golden/`) | done | yes: byte for byte on 18 of 18 address sets (Linux, 2026-11-12; the Mac's run: 18 of 18) |
-| `sym kernel`, `log panic` | naming a kernel panic's frames by hand (`atos -o xnu.macho` on the Mac, with each segment's move subtracted) | done; **not run on the Mac's log and kernel of the 2026-11-12 panic** (not on the Linux box) | compared with `llvm-symbolizer --inlining` on three Linux-built pairs: the stand-in panic's 19 addresses and 31,605 more per pair (311,605 on one) name the same function, file:line and inlined frames |
-| `log` | nothing (new) | done | not applicable; 33 commands end with status 0, two runs equal |
-| `image`, `remotezip`, `rangeserve` | `scripts/image/imagetool.py`, `scripts/fetch/remotezip.py` (**retired 2026-11-21**: deleted), `scripts/serve/rangeserve.py` (retired) | all 15 subcommands in Rust since 2026-11-13, and the image scripts run them | yes: 138 stand-in cases; on the real set 35 of 36 items and the two full builds, byte for byte (the 36th: the Linux set has no `kernel.kc`); the six last subcommands and `remotezip`: 25 of 25 side by side, the archive byte for byte, the real IPSW over HTTP (the section at the end) |
-| `ioslog` | the manual steps of `docs/newtodo.md` "How to resume" step 2 (mount, copy, `unifiedlog_iterator`) | Hosted Data store reading uses verified APFS checkpoints. Native [Boot 40](../../../docs/building.md#native-phone-validation) also decoded live iKernel traces on the host. | yes on 7 archives: CSV byte for byte from a `.logarchive`, from a Data-store image and from a mounted volume; stores with a cut-off newest checkpoint give the checkpoint before's log |
-| `prelink` | the steps of `kernel/prelink/build.sh` | all 12 steps (`PRELINK_IMPL=rust`) | yes: every step's files and stdout byte for byte on two Linux-built kernels, `kernel.kc` `ffbe95f7...` and `cdd98e7e...` |
-| `kernel` | the board archive generators of the kernel build (`build-oneios-*.py`, nine), `kernel/build-record.py`, the two `layout.py` and `port-legacy-display.py` | all ported, and the scripts **retired 2026-11-13** (deleted, their outputs frozen in `tests/kernelgen/golden/`): the kernel builds run the commands | yes: every file of the nine archives byte for byte (261 files, one line of two `objects.json` aside), the build record, the three kernelcache records, and `kernel/build-hosted.sh` gives the same kernel either way but for the build time it carries (2,074 bytes of time stamps and the UUID; Linux, 2026-11-13) |
-| `kernel hosted-fixup`, `kdk-headers`, `iig-fix`, `series-check`, `drivers`; `prelink classes`, `stubs-check`, `unmapped`, `port-fixture`, `lead-between`, `lead-imports` | `kernel/hosted-fixup.py`, `kernel/kdk-headers.py`, `kernel/linux/iig-fix.py`, `kernel/tests/series-check.py`, `drivers/build.py`; `kernel/prelink/{classes,stubs-check,unmapped,port-fixture}.py`, `kernel/prelink/lead/{between,imports}.py` | all ported, and the scripts **retired 2026-11-13** (deleted, their output frozen in `tests/kernelpy/golden` and `tests/prelinkpy/golden`); **`kdk-headers` not run on a real Kernel Debug Kit or a Mac** | yes: 20 of 20 and 18 of 18 frozen cases, 10 of 10 on real inputs, and `kernel/build-hosted.sh` gives the same kernel but for the build time, the UUID and the `N_OSO` times (2,037 bytes; the section at the end) |
-| `kernel hosted-series`, `hosted-archives`, `host-cc`, `display-capture` | the inline Python of `kernel/build-hosted.sh` and `kernel/linux/unixnu-layout.sh`, and `kernel/patches/oneios-hosted/display/display-capture.py` (**retired 2026-11-21**) | done; the kernel scripts run them | yes: the device copy's `board.toml` and defconfig and `host-cc`'s three files byte for byte; a kernel built with the new `build-hosted.sh` is main's but for the build time, the UUID and `N_OSO` (2,060 bytes; "kernel", below). `display-capture` not run beside a real boot |
-| `package` | `runtime/package/pack.py` (the runtime package's Apple-file check, its manifest and archive) | ported, and the script **retired 2026-11-13**; `runtime/package.sh` and CI run the command | yes: 91 of 91 frozen cases (every refusal rule), `runtime/package/test.sh` 19 of 19 with the same output |
-| `debug` | the Python helpers of the tests (`tests/ksym/{compare,kcmap,make-log}.py`, `tests/kernelgen/{kernel-diff,drivers-command}.py`, `tests/phone/mkstream.py`; on 2026-11-21 `tests/ioslog/{mkapfs,filters}.py`, `tests/app/mkapk.py`, `tests/sym/make-log.py` and the old helpers' test's tars: `mkapfs`, `ioslog-filters`, `mkapk`, `sym-make-log`, `sym-cases`, `mktar`, and the new `holes`) | done; the helpers deleted | yes: 24 of 24 comparisons, and each test before and after: the same output; the 2026-11-21 ones each against its script before it went ("debug", below) |
-| `phone` | `scripts/phone/stage.sh`, the adb lines of `docs/building.md` section 6, the Mac's `sparsewrite.py` | S24 Ultra staging and switch checks ran on 2026-11-16. See [Boot 40](../../../docs/building.md#native-phone-validation) for the native checks. | `stage` and `sums`: the same output and the same stage as `stage.sh` on a stand-in phone; 257 checks pass (2026-11-21: `tests/phone/run.sh`, the host phone's `status` line and `hw-backend.sh`'s host-device checks among them, 30 of them the fork scripts' USB steps, `usb.sh`, with a fork checkout that has them); `sparse-write`: the bytes and length of `sparsewrite.py` on 7 streams and a 32 GiB one, not more blocks, a quarter of the CPU (`tests/phone/sparse-compare.sh`) |
-| `app` | the app lines of `docs/building.md` section 7 (new) | `app stage-scripts` ran on the S24 Ultra on 2026-11-16; the app was not built or installed with it | not applicable; 103 checks pass with a stand-in checkout (also as the submodule `app/` of a stand-in OneiOS checkout), gradlew, gh and phone (`tests/app/run.sh`); `app version` runs on the real clone |
-| `serve` | nothing (new, 2026-11-15): the one process the OneOS app starts as root for every iOS step on the phone (requests in, JSON lines out; "serve", below) | written; **not run on the phone** (the Android arm64 binary builds, 14.6 MB, and was not run). Since 2026-11-21 in it: the image build (`make-image`), the root tweaks (`tweaks`) and the AEA decryption (`aea`, and `make-image`'s `decrypt`) | not applicable (new). 21 tests of the process on stand-in inputs, 12 checks on the stand-in phone; on the real set and kernel on the Linux PC: `prelink` gives build.sh's `kernel.kc` and work files (24 of 24), `apfs-copy` the tree the copy before gave and apfs-fuse gives, `hashes` the set's list, `sums` `sha256sum`'s sums |
-| `image tweaks` | `userland/roottweak` and `userland/image-hook` (the root tweaks and the image build's userland hook; **retired 2026-11-21**: deleted with their tests, `userland/tweak` and build.sh's `--python-hook`) | done 2026-11-21 (`apply`, `hook`, `daemons`, `cdhash`, `boot-check`, and `serve`'s `tweaks`); `oneios-tool build image` runs it; **not run on the phone** | yes: 33 of 33 cases of `tests/tweakspy/compare-python.sh`, and build.sh on 24A446's real inputs with each hook: `data.seed` (`27ec4e10...`) and the six overlay files byte for byte ("image tweaks", below) |
-| `cycle` | the test cycle of `docs/building.md` section 6 by hand (new) | written; **not run as a whole cycle on the phone or with real builds** (`phone log` itself ran on 2026-11-16) | not applicable; 117 checks pass with a stand-in checkout and phone (`tests/cycle/run.sh`) |
-| `ios` | `scripts/ios/{ios-sign,macho-check,make-tbds}.py` (over the `ipsw` program), `userland/metal/shim/codesign` and `userland/metal/build.sh`'s inline Python (**retired 2026-11-21**: deleted) | done; the callers (`scripts/setup/ios-toolchain.sh`, `userland/helpers`, `userland/camera`, `userland/metal`) run it | yes: `sign` 96 of 96 byte for byte, `macho-check` 11 of 11 reports, `tbds` every exported name of 24A446's 4723 stubs (4.5 s; no `ipsw`), the Metal steps' tree, record and sidecar ("ios", below) |
-| `json` | the inline `python3 -c 'import json ...'` lines of the shell scripts (new, 2026-11-21) | done | not applicable; 4 unit tests (the edited file as Python's `json.dump(indent=2)` wrote it) |
-| `a64` | ported from `akshaynexus/iOSPlus10` `op10tool` (`laurel-sprout`, MIT) for non-PAC ARMv8.0–8.2 Project Treble targets | host-tested only (`census`, `lower`, `verify`, `preflight`, `selftest`) | unit tests + `a64 selftest` (`qemu-aarch64` native `-cpu max` vs lowered `-cpu cortex-a53`); S24 Ultra defaults untouched |
-| `corefp` (2026-12-03) | nothing (new): Apple Music Android's libCoreFP.so set — unpack, deps (the ELF surface: an ARM64 Android ELF, bionic-only, BIND_NOW), run (load + init under the bootstrap stub, qemu-aarch64), boot (the Store/FairPlay chain of a log, incl. the bridge's selector map), fetch (Apple Music's APKs from APKPure, for `corefp-place --apk` when Apple Music is not installed), and `image fairplay-patch` (the App Store/FairPlay patch of an already-built set, local materials only) | host-tested only; the patch is a canary for evaluation, not booted on a phone | 8 unit tests + `tests/corefp/run.sh` (28 checks: synthetic object, the real Apple cores, a fake set, a synthetic fairplay boot — incl. the device-type and scoped-identity-sign selectors; no S24 Ultra default changes) |
-| `image sapd-patch` (2026-12-03, crate oneios-sapd) | the storefront-signing kit (default on in this branch's image builder) (`docs/sapd.md`): stage into `out/image/24B156` by default: `tools/sapd` (the Rust SAP/signing service, built by `scripts/sapd/build.sh` into `out/sapd`) and hakios's Mescal inject library into an already-built set — a `oneios-init` service under `/private/var/oneios`, the binary + four Apple files + dylibs, an optional `store.conf`, and (with `--os-root`) the launchd-cache `DYLD_INSERT_LIBRARIES` env for the store daemons; on the `--no-launchd --addon` path the daemons instead get that env at exec from hosted patch 0124 (gated on the sapd enabled marker) | host-tested here (a fake seed tree + the real out/sapd materials); the iOS cross-link and a boot are not | `oneios-sapd`: stage-file layout + material verification; the port's host tests live in `tools/sapd` (`scripts/sapd/host-test.sh`) |
+| Command or group | What matched | Limit |
+| --- | --- | --- |
+| [`sym`](symbols.md#the-comparison) | Output and exit status on 18/18 address sets on each host. | Mac used real logs. Linux used synthetic chains in the real 24A446 cache. |
+| [`sym kernel` and `log panic`](symbols.md#sym-kernel) | `llvm-symbolizer --inlining` on three Linux kernel pairs, 19 panic addresses and 31,605 other addresses per pair (311,605 on one). | The Nov 12 Mac panic and a real phone panic remained open. |
+| [`log`](log.md#recorded-evidence) | Two repeatable runs each of 67 commands on four real Mac logs and 33 on two Linux fixtures. | No previous implementation. Fixture coverage varied by report. |
+| [`image`](image.md#historical-validation), [`remotezip` and `rangeserve`](package.md#ipsw-inputs) | 138 fixtures, 35/36 Linux cases and two full builds, then 25/25 additional cases including an archive and IPSW over HTTP. | Linux lacked `kernel.kc`. Its missing-file diagnostic differed. |
+| [`ioslog`](ioslog.md#the-comparison) | Seven archives compared with Mandiant CSV across archive, image and mounted inputs. APFS recovered earlier valid checkpoints. | [Device traces](../../../docs/build/diagnostics.md#native-phone-validation) provide separate evidence. |
+| [`prelink`](prelink.md#historical-validation) | All 12 steps matched on two Linux kernels, including stdout and collections `ffbe95f7…` and `cdd98e7e…`. | The Mac-built collection was outside this comparison. |
+| [`kernel`](kernel.md#the-comparison) | Nine board archives (261 files), build and three layout records, 20 kernel and 18 prelink helper fixtures, ten real inputs, board, defconfig and three `host-cc` files. | Two `objects.json` source references changed. Three kernel comparisons differed in 2,074, 2,037 and 2,060 metadata bytes. No live display capture or real KDK extraction. |
+| [`package`](package.md#runtime-package-checks) | 91 fixture cases including every refusal rule then present, 19 runtime package checks. | Host checks only. |
+| [`ios`](ios.md#historical-host-comparisons) | 96 signing cases, 11 Mach-O reports, every export in 4,723 stubs (4.5 s), Metal tree, build record and sidecar. | Linux, 24A446. |
+| [`debug`](ios.md#debug-fixtures) and [`json`](configuration.md#json) | 24 early helper comparisons, then APFS, logs, APK, sparse and tar fixtures. Four JSON unit tests included indentation after edits. | Synthetic inputs. |
+| [`image tweaks`](package.md#the-comparison) | 33 cases plus 24A446 seed `27ec4e10…` and six overlay files before the format change. | Root ownership and a phone boot required separate checks. |
 
-Experimental iOS 16.5 Xclipse plug-ins build with `oneios-tool build guest radeon`.
-Use `oneios-tool build all --with-radeon` to include the validated Radeon artifacts in a local
-runtime package; this does not change standard release defaults.
+## Stand-ins and devices
+
+- [Phone](phone.md#evidence-and-limitations) comparisons matched output and
+  staged files for runtime, runtime-as-is and image cases. The Nov 21 suite
+  passed 257 checks. [Sparse copies](transfer.md#transfer-evidence) matched
+  seven streams and a 32 GiB input using about a quarter of the prior CPU.
+  [Stand-in design and macOS results](../todo_rust.md#6-phone-app-and-cycle)
+  explain the different totals.
+- [App and cycle](cycle.md#test-coverage) passed 103 and 117 checks respectively.
+  The S24 Ultra ran staging, switching and `app stage-scripts` in November.
+  That evidence excludes a real Gradle build, APK install and complete Rust cycle.
+- [`serve`](serve.md#historical-validation) initially passed 21 process and
+  12 stand-in checks. Host prelink matched 24/24 files. APFS trees, hashes
+  and sums matched independent readers. The [Android builds](tests.md#recorded-results)
+  and selected S24 Ultra reads do not validate a full on-device image build.
+
+## Additional ports
+
+- [`a64`](a64.md) came from `akshaynexus/iOSPlus10` (`op10tool`,
+  `laurel-sprout`, MIT). Unit tests and the QEMU user-mode instruction
+  comparison covered non-PAC ARMv8.0–8.2 Treble targets on the host.
+- [CoreFP](corefp.md#recorded-checks) had eight unit tests and 28 host checks
+  on Dec 3, including real Apple Music libraries, a synthetic object,
+  a mock set and selector traces. [SAPD](ios.md#prepare-a-local-sapd-update)
+  tested file layout and real kit materials in a mock tree, including
+  [hakios's Mescal library](../../../docs/sapd.md). The [host tests](../../../scripts/sapd/host-test.sh)
+  established neither an iOS cross-link nor a boot.
+- Experimental iOS 16.5 Xclipse plug-ins build locally with
+  `oneios-tool build guest radeon`. `oneios-tool build all --with-radeon`
+  includes the validated pair in a local runtime package. Standard release
+  defaults and A-series iKernel support remain unchanged.
