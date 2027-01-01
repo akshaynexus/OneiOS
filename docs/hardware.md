@@ -3311,7 +3311,7 @@ rewinding into its 72,000-frame ring. The shared mixer opened, then the speaker 
 The guest kept sending audio. xnuhost rejected another 5,989,376 frames with `EPIPE`.
 The trace does not establish why the helper disconnected.
 
-On fallback the writer now requeues at most one MMAP buffer of accepted audio (6,144 frames
+On fallback the writer requeues at most one MMAP buffer of accepted audio (6,144 frames
 on this phone) plus any unwritten suffix and the PCM still in the ring. A retryable mixer
 open failure inside the initial wait now preserves the request and queued playback.
 If the socket breaks, xnuhost starts a replacement on demand and retries just the rejected
@@ -3324,6 +3324,30 @@ On the SM-S948B with `s26-cellular=1`, play short sounds across a pause and list
 Check that played frames advance after fallback. If the helper disconnects, look for
 `replacement speaker helper accepted` and no sustained growth in rejected frames.
 Check the iOS slider and mute, then verify One UI returns to its saved Media volume.
+
+#### Accounting for native writes during recovery
+
+On a Galaxy S24 Ultra SM-S928B with iKernel 24C69 and runtime 0.1.128-dev, the
+3,072-frame MMAP endpoint stalled after an idle pause. The speaker reported one
+overflow and 72,320 dropped frames at mixer fallback. The log does not show the
+individual write positions. In a host replay with a full ring and 300 accepted
+chunks of 240 frames at the same reported position, the old helper counted
+72,000 dropped frames during recovery.
+
+The writer now uses the number of frames each write accepted to keep guest ranges
+distinct when the reported position repeats or goes backwards. Helper silence uses
+endpoint space but contributes no guest samples. Recovery uses the last valid MMAP
+capacity and keeps the exact unwritten tail of the interrupted chunk separately.
+In the full-ring replay the helper counts 3,072 drops.
+
+On 2027-01-01 the same S24 Ultra booted the updated `bin/oneios-audio` on
+24C69. The MMAP reader again stopped for 300 ms. At fallback the speaker
+reported 259,696 played frames, zero overflows and zero drops. The mixer's
+first 10-second window overlapped a failed Music Library request and contained
+485,440 silent guest frames. The separate `oneios-tool phone media-sample` WAV
+then played to 00:40 in Safari. The four speaker reports showed nonzero left
+and right peaks, 1,268,960 through 2,710,880 played frames, zero drops and zero
+xruns. This verifies output after recovery. The underlying MMAP stall remains.
 
 #### Quiet gaps between native sounds
 

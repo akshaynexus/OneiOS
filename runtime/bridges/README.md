@@ -367,7 +367,11 @@ output. Hosted STOP linger is independent. Run `cargo test --locked -p onebridge
 in `runtime/` to exercise the policy and both output paths.
 
 On [MMAP fallback](../../docs/hardware.md#recovering-a-disconnected-native-speaker) the writer
-bounds unread accepted frames by the endpoint capacity, even when the read counter is stale.
+bounds unread accepted frames by the last valid endpoint capacity. It tracks successful
+writes across [stale positions](../../docs/hardware.md#accounting-for-native-writes-during-recovery),
+excludes helper silence from the replay and keeps any unsent guest tail separately.
+Run `cargo test --locked -p onebridges --lib -- native_mmap_ native_recovery_` in `runtime/`
+to check repeated and backwards positions, partial writes and normal recovery.
 Retryable open failures keep the requested stream and use the same backoff whether they
 arrive before or after the initial wait. If the speaker socket breaks, `NativeSpeaker`
 starts a new helper on PCM demand and resends START and the rejected packet once.
