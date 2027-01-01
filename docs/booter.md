@@ -3019,6 +3019,8 @@ still selects the backend default. Stage the guest, xnuhost and encoder
 from the same runtime. Host-tested only, phone not booted.
 
 Set `ikernel-log=mach,launch` in the session configuration to enable both traces on the next boot.
+Both `ikernel-log` and `ikernel-log-only` accept up to 128 ASCII letters, digits and commas.
+The program filter also accepts periods in names such as `WebKit.GPU`.
 `mach` records Mach messages and port ownership with a shared limit of 24,000 entries. `launch` records
 image entry and process spawn. Both are off by default; with `ikernel-log-only=PROG,PROG` the detail
 kinds apply to the named programs alone (for example `ikernel-log=enter,launch,mach` with
