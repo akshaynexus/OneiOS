@@ -103,7 +103,7 @@ logs. Limit rollback to changes made in this task, using the saved originals. Fo
   and hold CPU at **60% or lower** until return. Preserve stricter caps. Test the latched limit and
   return with a cool case and with another cap active. Keep this enabled in all defaults.
   Any exception requires an explicit user opt-out.
-- Keep guest RAM fixed, prefaulted and locked (`ram-giveback=0`, `mlock`). Allocate what fits
+- For hosted XNU, keep guest RAM fixed, prefaulted and locked (`ram-giveback=0`, `mlock`). Allocate what fits
   after `ram-session-reserve`. Use all CPU cores and do not add GPU caps. Preserve thermal safeguards.
 
 ### Realtime scheduling exception
@@ -135,6 +135,20 @@ Enforce `RLIMIT_RTPRIO`, drop `CAP_SYS_NICE`, set `RLIMIT_RTTIME` to 200 ms and 
   committing or pushing. Combined diffs belong only in ignored build output.
 - For binary or hypervisor analysis, summarize the relevant symbols and selector chains. Omit raw disassembly dumps.
 
+## Commit and PR attribution
+
+Every AI-assisted commit, including documentation, fixes and squash commits, must credit
+each model that contributed to the changes. End the message with a blank line followed
+by one Git trailer per distinct model. Use the model ID reported by the session and the
+provider's public attribution address. For example, for GPT-6 in Codex:
+
+    Co-authored-by: GPT-6 (Codex) <noreply@openai.com>
+
+Keep human co-authors. Never guess a model, use a generic agent name alone or include a
+private email. If the ID is unavailable, resolve it before committing. Before pushing, check
+every outgoing commit with `git log --format='%h %s%n%(trailers:key=Co-authored-by)' BASE..HEAD`.
+List all contributing model IDs in the PR description and preserve them when squashing.
+
 ## Project standards
 
 - Use Rust in `tools/oneios-tool` for build orchestration. Keep one build entry point.
@@ -143,7 +157,8 @@ Enforce `RLIMIT_RTPRIO`, drop `CAP_SYS_NICE`, set `RLIMIT_RTTIME` to 200 ms and 
 - Keep Apple files and derivatives in ignored `inputs/` or `out/`. Never commit or release them.
   Never send the owner's email to any service.
 - Preserve others' work. Use `git commit -- <paths>`, never `git add -A`.
-  Update affected docs in the same commit.
+  Update affected docs in the same commit. Lead with the task and result, link to existing
+  instructions and keep dated experiments out of setup steps.
 - Follow the relevant [task reference](docs/agent-workflows.md) for builds, long jobs, phone
   diagnostics, Git, releases, issue triage, tracker updates and documentation. These procedures
   apply only when performing that task.

@@ -1,22 +1,20 @@
 # Contributing to OneiOS
 
-PRs welcome — especially ports to other phones. This file is the whole process; [CLAUDE.md](CLAUDE.md) has the
-working rules agents and humans both follow, [docs/forks.md](docs/forks.md) maps every known fork.
-
 ## How to send a PR
 
-1. Fork, branch from `main`, keep the branch focused (one device or one fix).
-2. Commit with a pathspec (`git commit -- <your paths>`), never `git add -A`.
-3. Every change updates its docs in the same commit — [CLAUDE.md](CLAUDE.md) has the change-to-doc table
-   (tl;dr: code + its README/section + tests, together).
-4. Prove it: host tests (`runtime/host-tests.sh` and friends), and hardware validation for device changes.
-   Say what ran and what didn't — "not run on the phone" is honest, silence is not.
-5. Open the PR against `akshaynexus/OneiOS` `main`. Draft is fine while the phone proof is pending; mark what the
-   phone run must show.
+1. Branch from `main`. Keep one fix or one device port per PR.
+2. Update [the affected docs](docs/agent-workflows.md#documentation) with the code and tests.
+3. Run relevant host checks. Give the device, build and results for hardware tests. If you
+   could not test on a phone, say **not booted** and list what still needs verification.
+4. Review the diff and commit only your paths with `git commit -- <paths>`.
+   For AI-assisted work, [credit each model](CLAUDE.md#commit-and-pr-attribution)
+   in every assisted commit and list the models in the PR.
+5. Target `akshaynexus/OneiOS` on `main`. Link fixed issues with `Fixes #N`.
+   Use a draft for pending device validation.
 
-Hard nos: no Apple files in git (IPSWs, kernelcaches, kexts, `kernel.kc` — fetch scripts pull them to `out/` and
-`inputs/`, both gitignored); no new Python (use `oneios-tool`, the Rust tool, or plain POSIX shell); no changing
-the S24 Ultra defaults for another device's sake.
+Keep Apple inputs and derivatives in ignored `inputs/` or `out/`. Use Rust for builds and
+POSIX shell for auxiliary scripts. Keep ports isolated from S24 Ultra defaults.
+See the [project rules](CLAUDE.md) and [fork map](docs/forks.md).
 
 ## Report a device test
 
