@@ -570,13 +570,11 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > "$stage/commit"
           tar -czf out/a55-radeon.tar.gz -C "$stage" .
           shasum -a 256 out/a55-radeon.tar.gz | awk '{print $1}' > out/a55-radeon.sha256
+          cp out/a55-radeon.tar.gz out/a55-radeon.sha256 "$stage/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-a55-radeon
-          path: |
-            out/a55-radeon.tar.gz
-            out/a55-radeon.sha256
-            out/a55-radeon-artifact/commit
+          path: out/a55-radeon-artifact/
           if-no-files-found: error
           retention-days: 14
 
