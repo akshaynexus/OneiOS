@@ -208,7 +208,7 @@ no_screen(void)
 {
 	const char *why = NULL;
 	bool open = ngl_gate("backboardd", NULL, &why);
-	check("no-screen", !open && why != NULL && strstr(why, "softpipe not allowed") != NULL,
+	check("no-screen", !open && why != NULL && strstr(why, "softpipe off in this process") != NULL,
 	    "the gate closes without a screen: %s", why ? why : "(no reason)");
 	return failed ? 1 : 0;
 }
