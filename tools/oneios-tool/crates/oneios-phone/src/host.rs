@@ -290,6 +290,7 @@ pub const TABLE: &[HostDevice] = &[
             "height=1560",
             "scale=2",
             "hz=60",
+            "cpu-ui-hold-ms=100",
             "return-graceful-ms=4000",
             "astc=0",
             "ios16-serial=ONEIOS16A55",
