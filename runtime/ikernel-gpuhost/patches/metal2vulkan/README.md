@@ -168,6 +168,20 @@ passed 91 Vulkan tests on lavapipe and 91 in the desktop GPU run. The build
 tool also checks the order and contents of all eight userland patches that
 follow this series.
 
+## Idle memory under host pressure
+
+[0043](0043-request-an-idle-pass-without-waiting.patch) adds
+`Device::request_idle_reclaim()` for [Reims 0038](../reims-vgpu/README.md#android-memory-pressure).
+It tries the pool lock once and returns true only after queuing a new request
+on the existing block-maker thread. A closed device, stopped or busy pool,
+or pending request returns false. The pressure caller never waits for GPU work.
+
+The request uses the same idle pass as `Pool::free_idle_now`. The worker
+rechecks ownership and completion before freeing an allocation and keeps the
+usual reserves. Synchronous allocation retries still wait for their own pass.
+From the prepared Metal2Vulkan tree, run
+`cargo test -p metal2vulkan-runtime --lib pressure_requests_skip_busy_pending_and_stopped_pools`.
+
 ## Pinned source compatibility
 
 The runtime overlays apply in filename order after the pinned iDroid series.

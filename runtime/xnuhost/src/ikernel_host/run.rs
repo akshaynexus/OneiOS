@@ -1235,6 +1235,9 @@ fn run_children(
             let mut gpu_env = gpu_host_env_for_settings(&gpu_base, &config.runtime, gpu_driver.is_some(), s, &|d| {
                 std::path::Path::new(d).is_dir()
             });
+            // Reclaim idle graphics resources on pressure as soon as the session
+            // enters the same return reserve that iKernel reports to applications.
+            set_env_var(&mut gpu_env, "ONEIOS_RETURN_RESERVE_BYTES", &config.ram_session_reserve.to_string());
             if config.require_metal {
                 set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
             }

@@ -3106,9 +3106,12 @@ machine runs):
    `ikernel: end: N process(es) killed, exit C` and releases the panel.
 
    Android GPU hosts also register a memory PSI trigger (100 ms of some stalls over two seconds).
-   On a notification the worker rechecks MemAvailable. Below 12% of MemTotal, the first iKernel jetsam
-   threshold, it asks bionic to return unused heap pages with M_PURGE even between shader compilations.
-   An unavailable trigger leaves compile-time reclaim in place. Live GPU allocations are unaffected.
+   On notification the worker rechecks MemAvailable. It acts at or below the configured
+   `ram-session-reserve` or below 12% of MemTotal. xnuhost passes the same reserve in bytes
+   to both native processes via `ONEIOS_RETURN_RESERVE_BYTES`. The GPU host asks Reims to
+   trim retired resources and its own allocator separately from bionic's `M_PURGE`.
+   An older library still gets the bionic pass. An unavailable trigger leaves compile-time
+   reclaim in place. Live GPU allocations are unaffected.
    A client that disconnects during a surface import now retains its waiter until the device replies.
    Context teardown releases accepted imports and refused imports return their blocks immediately.
 

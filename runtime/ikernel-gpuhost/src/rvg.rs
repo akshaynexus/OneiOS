@@ -166,6 +166,8 @@ pub type HeapTextureSizeFn = unsafe extern "C" fn(
 ) -> RvgStatus;
 pub type SetNativeWindowFn = unsafe extern "C" fn(a_native_window: *mut c_void);
 pub type HardwareGpuOpenedFn = unsafe extern "C" fn() -> bool;
+/// Bit 0 requests retirement of idle pool blocks. Bit 1 reports a jemalloc purge.
+pub type ReclaimUnusedFn = unsafe extern "C" fn() -> u32;
 pub type ReplaceNativeWindowFn = unsafe extern "C" fn(a_native_window: *mut c_void) -> bool;
 pub type QuiesceForExitFn = unsafe extern "C" fn(timeout_ms: u64) -> bool;
 pub type DisplayFrameAtFn = unsafe extern "C" fn(
@@ -188,6 +190,7 @@ pub struct Rvg {
     pub graphics_device_heap_texture_size: Option<HeapTextureSizeFn>,
     pub android_set_native_window: Option<SetNativeWindowFn>,
     pub android_hardware_gpu_opened: Option<HardwareGpuOpenedFn>,
+    pub android_reclaim_unused: Option<ReclaimUnusedFn>,
     pub android_replace_native_window: Option<ReplaceNativeWindowFn>,
     pub graphics_device_display_frame_at: Option<DisplayFrameAtFn>,
     pub display_frame_release: Option<DisplayFrameReleaseFn>,
@@ -263,6 +266,7 @@ fn load_table() -> Result<Rvg, String> {
             graphics_device_heap_texture_size: opt!(c"rvg_graphics_device_heap_texture_size", HeapTextureSizeFn),
             android_set_native_window: opt!(c"rvg_android_set_native_window", SetNativeWindowFn),
             android_hardware_gpu_opened: opt!(c"rvg_android_hardware_gpu_opened", HardwareGpuOpenedFn),
+            android_reclaim_unused: opt!(c"rvg_android_reclaim_unused", ReclaimUnusedFn),
             android_replace_native_window: opt!(c"rvg_android_replace_native_window", ReplaceNativeWindowFn),
             graphics_device_display_frame_at: opt!(c"rvg_graphics_device_display_frame_at", DisplayFrameAtFn),
             display_frame_release: opt!(c"rvg_display_frame_release", DisplayFrameReleaseFn),

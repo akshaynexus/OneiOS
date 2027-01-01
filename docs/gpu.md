@@ -273,6 +273,13 @@ each PSI notification. This keeps the headroom check independent of heap
 allocation. Missing or incomplete fields skip the purge. Without permission
 to arm PSI, Turnip's independent compile-time reclaim remains available.
 
+The PSI worker checks the One UI return reserve as well as the 12%
+threshold. Where available, `rvg_android_reclaim_unused` requests an
+idle GPU pool trim and purges Reims' separate jemalloc heap. Bionic
+reclaim still runs independently. A trim request does not measure
+bytes freed. To verify a fix, check the complete Metal result and the
+host and kernel logs for allocation refusals and OOM victims.
+
 The worker passed host tests and an Android compile check. The SM-S928B
 boot of 0.1.92 logged `memory pressure: PSI reclaim armed`. That line
 confirms registration. No forced out-of-memory test was performed.

@@ -4,7 +4,7 @@
 [Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a).
 The GPU builder enables Linux configuration sites for Android, applies all 55 patches
 in [iDroid manifest order](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/patches/reims-vgpu/series),
-then the 28 numbered patches here, then the three
+then the numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable. The [December 26 replay](../../../../docs/port-handoff/gpu-patches.md)
 keeps the local queue policy and precompile budgets. Warm-up waits on Reims' shared idle
@@ -120,3 +120,29 @@ wallpaper FPS fix. For a device comparison, keep the runtime, wallpaper and star
 temperature matched; repeat the same marked gesture with the option off/on. Compare
 foreground frame deadlines separately from visible wallpaper motion, and verify a
 static-wallpaper control and normal session return.
+
+### Android memory pressure
+
+[0038](0038-android-reclaim-idle-memory-and-jemalloc.patch) exports the optional
+`uint32_t rvg_android_reclaim_unused(void)` from the Android arm64 and x86-64
+library. Call it from the GPU host's pressure worker. The return value has two
+independent bits.
+
+| Bit | Set when |
+| --- | --- |
+| 0 (1) | The existing device accepted a new [Metal2Vulkan idle pass](../metal2vulkan/README.md#idle-memory-under-host-pressure). The pass runs asynchronously. |
+| 1 (2) | The library's own prefixed jemalloc returned success for `arena.4096.purge` (all arenas). |
+
+The call skips missing, busy or closing devices and leaves pending passes alone.
+It drops the device and pool locks before purging jemalloc, even when no pass
+was queued. The allocator call can take time. Neither bit measures bytes freed.
+The host still purges bionic separately for the Android driver. This call cannot
+enlarge the guest's shared region or release live allocations.
+
+Rebuild with `oneios-tool build ikernel gpuhost gpu --gpu-parts sources,lib`.
+In the prepared Reims tree on Linux x86-64, run
+`RVG_COMMITTED_METALLIBS=1 cargo test --locked --lib --no-default-features -p reims-vgpu-c -p reims-vgpu-vulkan pressure_ -- --test-threads=1`
+to check the no-device purge and the unopened and busy device paths.
+An isolated Linux x86-64 test on lavapipe returned 2 before opening the device,
+3 with the device open and 2 after release. The Android arm64 debug library
+linked with the export and a local `_rjem_mallctl`. A subsequent SM-S928B boot logged idle trim requests and purges of both allocators under load.
