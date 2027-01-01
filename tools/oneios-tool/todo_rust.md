@@ -1,4 +1,6 @@
-# oneios-tool: state and what is left (2026-11-12, after the third Linux round)
+# Rust CLI migration record
+
+Use the [CLI guide](README.md) for current commands. The following comparison records the 2026 migration and includes retired scripts.
 
 Branch: `rustport`. Commands, crates and every comparison with its result: [README.md](README.md). This file is
 the hand-over: what is done, what is open, and the notes behind the decisions.
@@ -73,7 +75,7 @@ cargo test  --release --manifest-path tools/oneios-tool/Cargo.toml      # unit t
 
 The rule for the next round: **use a maintained library for every format and every generic job. Keep hand-written
 code only where no library exists, or where ours is measured to be faster or more efficient** (say the numbers in
-a comment). Model: iOSPlus10's `tools/op10tool` (/Users/akshaycm/Documents/GitRepos/iOSPlus10/tools/op10tool):
+a comment). Model: iOSPlus10's `tools/op10tool`:
 1,347 lines for 6 tools, one crate, one small file per subcommand, each a thin wrapper around a library
 (`im4p.rs` is 30 lines on simple_asn1 + lzfse_rust; `ipsw.rs` 164 on zip + ureq; `img2simg.rs` 172 on
 android-sparse), clap derive, and `tests/compare-python.sh` with the Python versions as references. This branch is

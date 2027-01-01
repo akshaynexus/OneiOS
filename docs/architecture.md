@@ -1,11 +1,11 @@
 # Architecture
 
-How OneiOS runs iOS 27 next to One UI, and which part does what. Detail lives in the per-part docs linked below.
+OneiOS runs an iOS session on an Android device. The Android manager selects a runtime
+and prepares the return path. The engine handles iOS system calls. The hardware backend
+connects the guest to the phone. Diagnose those choices separately.
 
-In native iOS the Android app offers [optional rootless setup](jailbreak.md) while the guest
-is stopped. Inside iOS the OneiOS Apps tab submits confirmed user-app installations through
-the [guest installer's private inbox](userland.md#install-user-apps). Both sides of that inbox
-check the read-only boot policy `kern.oneios_jailbreak`.
+[Choose an engine](#engine-selection) · [Find a component](#the-parts) ·
+[Follow a session](#a-session-step-by-step) · [Check a device](porting.md)
 
 ## Engine selection
 
@@ -22,74 +22,31 @@ The [session switch](../runtime/scripts/oneios_switch.sh) reads the app selectio
 Hosted XNU routes guest calls to XNU running in a Linux process. Native iKernel translates
 Darwin calls in Linux processes. Both use the [Rust host](../runtime/RUST.md) for session management.
 
-In the native engine, [CarPlay touch](carplay.md#receiver-touch) travels from
-the guest's `airplayd` to `backboardd` through a shared reports queue.
-Its external IOHIDEventService is visible only for an attached receiver
-in an opted-in session.
-
-The native iPhone18,2 root and its APFS metadata disk can be selected
-together from a [verified full-firmware installation](native-runtime.md#staged-native-273-upgrade).
-The hosted image manifest still identifies the hosted XNU image. The
-selected native build comes from the native root's SystemVersion.
-
-On a verified native V54 iPhone, OneOS and the CLI share a [storage setting](building.md#native-ios-storage).
-The phone tool measures the stopped guest tree. iKernel reads that measurement at launch
-and reports one capacity through IOKit and filesystem calls. The whole disk
-has a block storage provider. System, Data, Update, Preboot, Hardware and xART
-share the same free pool and have separate usage totals. The files remain on shared
-Android storage. See [native storage reporting](native-runtime.md#native-iphone-storage-reporting)
-and [guest passcode state](native-runtime.md#native-iphone-passcode-state).
-
-```
- One UI's Linux kernel (unchanged, KernelSU root)          Samsung vendor half keeps running
- ├─ surfaceflinger + composer HAL ◄── oneios-display (layer with iOS's frames)
- ├─ /dev/kgsl-3d0, /dev/udmabuf  ◄── xnuhost's virtio-gpu 3D (drm2kgsl)
- ├─ audioserver, camera HAL, BT HAL, vibrator evdev, backlight sysfs, ALS, MediaCodec ◄── bridges in xnuhost
- ├─ wlan0 (AF_PACKET, nl80211) + the vendor's wpa_supplicant (AIDL) ◄── the Wi-Fi bridge: iOS's en0, no NAT
- └─ xnuhost  (one Linux process; mount namespace with the stage over /data; its own cgroup)
-     ├─ one host thread per vCPU, GICv3 model, timer, PSCI, EL1 system registers emulated
-     ├─ virtio-mmio devices: block (the image set), input (evdev), GPU, sound, net, camera, bridge channel
-     ├─ XNU 12377 (UniXNU / Droid-VM fork + OneiOS hosted patches) + Apple's iPhone18,2 kexts = kernel.kc
-     └─ iOS tasks = Linux processes forked from one factory (one PAC key set); a stub traps svc and faults
-         └─ launchd → daemons → backboardd → SpringBoard  (iOS 27.2.1 by default; 27.0.1 also supported)
-```
-
 ## The parts
 
-| Part | Where | What it does | Doc |
-|---|---|---|---|
-| Image set | `profiles/`, `scripts/fetch/`, `scripts/image/` | Fetches only the needed members of Apple's iPhone18,2 27.2.1 IPSW by default (27.0.1 remains selectable) from Apple's CDN, decrypts the AEA images (`oneios-tool image aea-decrypt`, the key from Apple's key service; on the phone `serve`'s `aea`), and builds `out/image/24B156/`: `os.img`, `systemos.img`, `app.img` (Apple's APFS images, unchanged), trust caches, the Data seed, the overlay, `kernel.kc`, `manifest.json`, packed as a `.tar.zst`. Never published. | [image-format.md](image-format.md) |
-| Userland tweaks | `userland/` | The image hook: iOS 27 root and Data tweaks for this host (identity, daemon policy, preferences), applied to the Data seed and overlay; Apple's images stay unchanged. | [userland.md](userland.md) |
-| Kernel | `kernel/` | XNU 12377 from Droid-VM's UniXNU fork, built on Linux (`build-linux.sh` / `build-native-vm.sh`, the non-hosted native-EL1 virtio VM kernel in `out/kernel-native-vm/` for unlocked KVM/Gunyah hosts; `build-hosted.sh`, the kernel for xnuhost with `kernel/patches/oneios-hosted/`). Every hosted change is under `XNU_HOSTED`: the kernel runs at `0x2000000000` (the S24's user VA ends at 2^39), with no MMU of its own, interrupts as host upcalls. Hardware the phone cannot give the guest is stood in for in software inside the kernel: the AES accelerator (`aes/`) and the key store (`keystore/`: the AppleKeyStore service with no passcode, class keys from a constant, key wrap in software; there is no Secure Enclave, and this is **not a security boundary**). | [kernel/README.md](../kernel/README.md), [hosted patches](../kernel/patches/oneios-hosted/README.md) |
-| Kernel collection | `kernel/prelink/` | `kernel.kc`: the hosted kernel prelinked with Apple's iPhone18,2 kexts (about 154; those for absent hardware are left out with a reason). Apple's kexts call Apple's kernel; the prelink pairs each called function with ours (matchers, a RELEASE reference build, vtables, reviewed records). Unpaired calls go to a panic stub. Built locally; never committed or released (Apple's kexts). | [kernel/prelink/README.md](../kernel/prelink/README.md) |
-| xnuhost | `runtime/xnuhost/`, `runtime/loader/` (Rust: [runtime/RUST.md](../runtime/RUST.md)) | The host: loads `kernel.kc` (DarwinBoot's loader, ported), builds the device tree and `boot_args`, runs vCPUs as host threads, emulates the interrupt controller, timer and privileged registers, serves the virtio devices, runs iOS tasks and hands their traps to XNU (`hostcall.h`, ABI 1). Checks every 1 MiB of the iOS images against the manifest as it is read. | [booter.md](booter.md) |
-| GPU | `runtime/xnuhost` (virtio-gpu 3D), `kernel/patches/oneios-hosted/gpu/` | DRM native context served by Droid-VM's drm2kgsl on the Adreno 750 through KGSL, guest pages shared by udmabuf; the 2D scanout where there is no renderer. On the Galaxy A56 (Xclipse, no KGSL) the amdgpu native context instead, in Rust on `/dev/dri/renderD128` (`gpu3d_amdgpu`, [a56-gpu.md](a56-gpu.md) 2), when the gpuaddon carries the A56's Metal plug-in and its self-test passes. In the kernel: the virtio-gpu 3D driver and NativeAdreno's `AGXAccelerator` (under the collection's `IOAcceleratorES`) with the user client the Metal plug-in opens. | [gpu.md](gpu.md) |
-| iOS user-space builds | `scripts/ios/`, `scripts/setup/ios-toolchain.sh`, `userland/metal/` | The cross toolchain on Linux (clang, the xtool SDK's headers, ld64, stubs made from the guest's own iOS 27 shared cache, an ad-hoc signer, a link check) and the build of the Metal plug-in `NativeAdrenoMetal.bundle` (NativeMetal, metal2vulkan, Turnip) for the iPhone18,2 cache. The image hook places the bundle and lists its CDHashes for the owner trust cache. | [building.md](building.md) section 9, [gpu.md](gpu.md) section 7 |
-| Display driver (guest) | `kernel/patches/oneios-hosted/display/` | iOS's framebuffer: UniXNU's NativeMobileDisplay as a subclass of the collection's original `IOMobileFramebufferLegacy`, started on the boot video (the phone panel's native mode, 1440x3120; `/chosen display-scale` 3 or 2), with a vsync tick at the panel's 120 Hz and the refresh properties of a 24 to 120 Hz panel; `backboardd`'s swaps go to xnuhost's virtio-gpu scanout surface by surface and from there to `session/display.sock`. | [display/README.md](../kernel/patches/oneios-hosted/display/README.md) |
-| Display | `runtime/display/` | `oneios-display`: on One UI's side, an `app_process` helper that puts xnuhost's frames (`session/display.sock`) on a full-screen surfaceflinger layer at the panel's mode, the buffers tagged with the frame's dataspace (8-bit sRGB by default; half floats, linear extended sRGB, with xnuhost's `display-format=rgba16f`). | [runtime/display/README.md](../runtime/display/README.md) |
-| Touch and buttons | `runtime/xnuhost/src/input.rs`, `kernel/patches/oneios-hosted/hid/` | The touchscreen and the three side keys, read from evdev without a grab, through xnuhost's virtio-input device to two HID devices in the kernel (UniXNU's NativeHidInput under the collection's `IOHIDDevice`): a Digitizer / Touch Screen service and the buttons, which Apple's HID stack and backboardd take as an iPhone's. | [hardware.md](hardware.md) 7b, [the archive's README](../kernel/patches/oneios-hosted/hid/README.md) |
-| Touch and buttons | `runtime/xnuhost/src/input.rs`, `kernel/patches/oneios-hosted/hid/` | The touchscreen and the three side keys, read from evdev without a grab, through xnuhost's virtio-input device to two HID devices in the kernel (UniXNU's NativeHidInput under the collection's `IOHIDDevice`): a Digitizer / Touch Screen service and the buttons, which Apple's HID stack hands to backboardd as an iPhone's. | [hardware.md](hardware.md) 7b, [the archive's README](../kernel/patches/oneios-hosted/hid/README.md) |
-| Pen (S Pen as an Apple Pencil; off by default) | `runtime/xnuhost/src/pen.rs`, `kernel/patches/oneios-hosted/hid/` (`staged/hid_pen.rs` of `oneios-tool kernel gen hid`) | With `pen=auto`: the phone's pen digitizer (`sec_e-pen`), found by its bits through one replaceable lookup (`pen::lookup`), read from evdev without a grab, as a second virtio-input device (`/arm-io/input-1`, fixed ranges) to a third NativeHidInput device, Digitizer / Stylus, which backboardd takes as its pencil digitizer and UIKit types as `UITouchTypePencil`; guest boot argument `oneios-pen=1` (xnuhost adds it). | [hardware.md](hardware.md) 7f, [the archive's README](../kernel/patches/oneios-hosted/hid/README.md) "Pen" |
-| Hardware bridges | `runtime/bridges/`, `drivers/` | Host halves (in xnuhost or small helpers) and iOS-side drivers for: CPU topology and clocks, network (`en0` over a tap with its own routing), Bluetooth (the HIDL HAL over hwbinder), haptics (the CS40L26 force-feedback device), audio (AAudio), brightness (backlight sysfs) and the light sensor, the motion sensors and the front light sensor (the sensor hub over QRTR, `runtime/bridges/sensors`; off by default, `sensors=auto`), the battery (`power_supply` sysfs), camera (the camera provider HAL in a session, the NDK on One UI; in iOS, `AppleH9CamIn` and the capture plug-in `H9ISP.mediacapture` that CMCapture loads for it), and the video encoder and decoder (iOS's paravirtualized VideoToolbox over Android's MediaCodec, so CMPhoto writes HEIC and, since 2026-11-24, Safari's video is decoded by the phone's hardware: `runtime/bridges/encoder`, `kernel/patches/oneios-hosted/codec`). | [hardware.md](hardware.md) |
-| Cellular | `runtime/bridges/cell/`, `runtime/bridges/baseband/`, `runtime/ikernel/src/baseband.rs` | Native Takeover connects operating QMUX channels to the host Qualcomm radio. Firmware ownership requires a live NAS reply. On matched S25 Ultra and S26 Ultra devices the native session owns the [packet data fallback](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra) across guest channel closes. Android data after return is unverified. The separate `wifi=cell` path shares an existing uplink over NAT. | [cellular.md](cellular.md#host-managed-modem-startup) |
-| Runtime package | `oneios-tool build package`, `.github/workflows/` | `oneios-runtime-<ver>-arm64.tar.zst` has xnuhost, phone helpers, a manifest and source-built hosted kernels when selected. With `--with-gunyah`, it also carries the Gunyah launcher, crosvm, EFI firmware and host modules. The optional guest kit adds EFI loaders, virtual hardware and a native kernel seed. The phone builds its own guest from pinned IPSW inputs and stages it separately. | [releases.md](releases.md), [Gunyah setup](gunyah.md#on-phone-setup-with-the-guest-kit) |
-| Opt-in Native VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah` workaround) | `kernel/build-native-vm.sh`, `oneios-tool build image`, `runtime/switches/`, `runtime/gunyah/`, `oneios-tool build runtime`, `oneios-tool build package` | Experimental opt-in native-EL1 virtio XNU + Project Treble (`hw-backend=auto\|treble`) VM acceleration (`vm-backend=auto\|kvm\|gunyah`, `bin/oneios-gunyah`): `/dev/kvm` primary for most unlocked Android phones (no Gunyah needed), `/dev/gunyah` workaround for unlocked/permissive Snapdragon devices. Off by default (`vm-backend=xnuhost` untouched for locked Galaxy S24 Ultra); **host-tested only — not yet booted on a phone**. | [gunyah.md](gunyah.md) |
-| ikernel mode (`xnuhost --mode ikernel`, Alpha) | `runtime/xnuhost/src/ikernel_host/`, `runtime/xnuhost/src/display.rs`, `runtime/ikernel/`, `runtime/ikernel-gpuhost/` | Opt-in fast native engine (`engine=ikernel`, default stays `engine=xnu`) based on the iDroid runtime: MIT `xnuhost` acts as session supervisor and `onebridges` / Project Treble hardware bridge for separate GPL `ikernel` and `ikernel-gpuhost` executables. Gives iOS all online CPUs, zero-swap Linux RAM (`memory.swap.max=0` / `swappiness=0`; the 8 GB Galaxy S24 Exynos reclaims into zram instead, [s24-exynos.md](s24-exynos.md)), no CPU/GPU caps, bounded realtime (`SCHED_FIFO` 1..40, `RLIMIT_RTTIME`, FIFO 50 return guard), hardware bridges (panel/120 Hz VRR, brightness/ALS, touch/keys/DT2W/AOD, S Pen, sensors, battery, torch, audio/volume, Wi-Fi, Bluetooth, Camera, GNSS, Baseband), and zero-copy DMA-BUF KMS scanout (`@oneios-scanout`). The DRM path now keeps a KMS-native OneiOS progress splash visible until the first guest frame. Also supports standalone macOS roots on Galaxy S24 Ultra with landscape DRM rotation, trackpad/touch-mouse input, and hotplugged USB/BT keyboard and mouse forwarding ([macos-ikernel.md](macos-ikernel.md), **host-tested only**). **iOS Alpha; S24 Ultra phone-booted (in active parity validation)**. | [native-runtime.md](native-runtime.md), [macos-ikernel.md](macos-ikernel.md), [booter.md](booter.md) 2.10, [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md) |
-| OneOS fork | `akshaynexus/OneOS`, branch `oneios` | The "iOS 27 (OneiOS)" card (S24 Ultra only): downloads the runtime, imports and verifies the image set, Hardware checks, and the session scripts: arm the way back, stop zygote, start xnuhost and the display helper, return in place or by reboot. | [oneos/interface.md](../oneos/interface.md), the fork's `docs/oneios.md` |
+| Responsibility | Implementation | Read next |
+| --- | --- | --- |
+| Select a profile and prepare a session | Android manager and `runtime/scripts/` | [Session contract](../oneos/interface.md) |
+| Supervise guest processes | `runtime/xnuhost/` | [Boot guide](booter.md) |
+| Translate native system calls | `runtime/ikernel/` | [Native runtime](native-runtime.md) |
+| Build and load hosted XNU | `kernel/`, `kernel/prelink/`, `runtime/loader/` | [Hosted kernel](../kernel/README.md) |
+| Prepare guest files and services | `profiles/`, `userland/` | [Image format](image-format.md) and [guest services](userland.md) |
+| Present frames | `runtime/ikernel-gpuhost/` or the hosted GPU path | [Graphics](gpu.md) and [display](../runtime/display/README.md) |
+| Exchange input, audio and sensor data | `runtime/bridges/`, `drivers/` | [Hardware](hardware.md) |
+| Connect cellular services | `runtime/bridges/baseband/` and native guest services | [Cellular](cellular.md) |
+| Build and package artifacts | `tools/oneios-tool/` | [CLI](../tools/oneios-tool/README.md) and [releases](releases.md) |
 
 ## The runtime's code
 
-Everything that runs on One UI's side (xnuhost, the loader, the bridges and their helpers, the camera and encoder
-helpers, the display helper, the phone checks) is Rust, one Cargo workspace, `runtime/Cargo.toml` (ported from C on
-2026-11-23; it first booted iOS on the phone that day, docs/booter.md 2.6a). Its crates: `xh-core` (the log, the virtio-mmio transport, the
-MMIO bus, the shared helpers), `xnuhost-abi` (the host-call ABI), `xnuloader`, `xnuhost` (with `drm2kgsl-sys`, Droid-VM's
-renderer built from its pinned C), `onebridges`, `onecamera`, `oneencoder`, `oneios-display`, `oneios-switches` (the switch
-catalog, which oneios-tool builds too); the task stub and the
-test kernel are bare-metal Rust programs of their own. What stays C is what the guest side or another project owns:
-the headers the hosted kernel and the guest drivers include (`runtime/xnuhost/include/xnuhost/*.h`,
-`drivers/*/*_proto.h`, each mirrored in Rust and checked against the header by a test), drm2kgsl and its glue, and
-`kernel/`, `drivers/`, `userland/`. The crate map, the conventions and the commands:
-[runtime/RUST.md](../runtime/RUST.md).
+The [Rust workspace](../runtime/RUST.md) contains the host, loader and bridges. The
+[hosted machine model](booter-machine.md) supplies virtual CPUs, timers, interrupts and
+virtio devices to XNU. Native iKernel instead uses [process supervision](native-supervision.md).
+
+The native build comes from the selected root's SystemVersion. The hosted manifest
+identifies the hosted image only. Check [storage and passcode state](native-storage.md)
+for a native root. For app install policy see [optional setup](jailbreak.md) and the
+[installer inbox](guest-apps.md#install-user-apps). External receiver input follows the
+[CarPlay touch path](carplay.md#receiver-touch).
 
 ## The backend layer: samsung, treble and auto
 
@@ -133,14 +90,13 @@ record, never a fork: [hardware.md](hardware.md) 7h has the table, what is marke
 The `takeover` flag records whether takeover was tested. The switch checks
 `xnuhost --host-info` before it stops anything and warns for untested phones.
 
-## Two session modes: hosted (the default) and the opt-in Android takeover
+## Session mode and display ownership
 
-`session-mode=hosted` is the session below. `session-mode=takeover` (the app's box on the Switch sheet, or the image's
-`xnuhost.conf`; [oneos/interface.md](../oneos/interface.md) 4a) is the same session with more of the phone given to
-iOS: today the native touchscreen grabbed for iOS alone and a CPU cap of the fork's from the case temperature (put back
-by the return); later the stages of [plan-ios-first-session.md](plan-ios-first-session.md) (5a). The way back is the
-same in both: the chord and the in-place return first, a restart only where the in-place return cannot put One UI
-back. xnuhost's part: [booter.md](booter.md) 2.9d.
+`session-mode` controls Android resources and display ownership. `engine` controls how
+guest calls execute. A hosted session and the hosted XNU engine are different choices.
+Native iKernel uses takeover. Check the app selection and the active
+[switch script](../runtime/scripts/oneios_switch.sh) for the device-specific path.
+Both modes require recovery to remain available. See the [startup contract](../oneos/startup.md).
 
 ## Native session supervision
 
@@ -184,44 +140,37 @@ executables ([booter.md](booter.md) 2.10, [native-runtime.md](native-runtime.md)
 
 ## A session, step by step
 
-1. **Stage** (in the app, One UI running): the runtime package and the image set are verified against their
-   manifests and staged as root under `/data/local/tmp/oneios/{runtime,image,data,session,control}`.
-2. **Arm the way back:** the watcher, the Volume Up + Volume Down readers and a wakelock start before anything stops.
-3. **Stop One UI's framework:** zygote (and so system_server). The kernel, vendor HALs, surfaceflinger and the
-   composer keep running. With UsbDeviceManager gone, the session's USB watcher keeps adb on the USB gadget across
-   unplug and replug ([oneos/interface.md](../oneos/interface.md) 6a; repairs are on by default, opt out with
-   `usb-repair.off` in the stage or `ONEIOS_USB_REPAIR=0`).
-4. **Start xnuhost** in a mount namespace with the stage over `/data`, in its own cgroup, then `oneios-display`. xnuhost
-   sizes the guest's RAM from the host's MemAvailable less what the session needs beside it at its peak (the iOS
-   tasks' page tables and kernel memory, KGSL's own, a headroom for the host; the GPU's blobs are the guest's own
-   pages) and holds it prefaulted and locked for the session (`docs/booter.md` 2.2, "What fits", "Fixed RAM").
-5. **Boot:** xnuhost loads `kernel.kc`; XNU mounts the OS volume (verified by xnuhost), on first start formats the
-   Data volume and unpacks the seed, mounts the cryptexes, starts launchd; backboardd draws on the guest's framebuffer, and at its first frame that is not all black (not the boot console's; since 2026-11-15, `docs/booter.md` 2.8)
-   xnuhost writes `session/ready`.
-6. **Return:** Volume Up + Volume Down for 3 s, a return request from inside iOS, xnuhost exiting, or no `ready` in
-   time. The return ends xnuhost (SIGTERM, then SIGKILL), restores One UI's backlight, restarts the composer and
-   surfaceflinger, puts the USB gadget back as One UI had it, restarts zygote, and re-arms `adbd` and the USB gadget
-   after One UI's framework comes up (both plugged and unplugged); any failed check reboots into One UI instead. Power + Volume Down (Samsung's
-   forced restart) is the backstop below all software.
+1. **Verify the installation.** A normal boot uses the selected runtime and guest data.
+   [Staging](../oneos/staging.md) is a separate step for installation or an explicit update.
+2. **Arm recovery.** The watcher, volume-key readers and wakelock start before Android services stop.
+3. **Hand over the hardware.** The switch applies the selected session policy. The Linux
+   kernel continues running. The [USB watcher](../oneos/recovery.md#6a-usb-and-adb-during-a-session)
+   handles ADB while Android services are unavailable.
+4. **Launch the guest.** The supervisor runs in a private mount namespace and cgroup.
+   Hosted XNU loads `kernel.kc` into locked memory. Native sessions start the GPU host and
+   iKernel. Verify launch, first frame and responsive input separately.
+5. **Return to Android.** Hold both volume keys for three seconds or request a return.
+   The supervisor shuts down and restores the display, framework and USB state.
+   A failed recovery check can restart the phone. See [return checks](../oneos/recovery.md#6-stop-and-return).
 
-## Why it is fast where it is fast, and slow where it is slow
+## Hosted execution costs
 
-- iOS code runs **natively** on the Cortex-X4/A720/A520 (PAC and all): no instruction emulation.
-- Every iOS system call and Mach trap is caught (seccomp on the phone) and handed to XNU in another thread: each costs
-  a round trip, so trap-heavy work is slower than on an iPhone.
-- iOS signs code in 16 KiB pages and this kernel runs 4 KiB pages: at the first boot of a session the dyld shared
-  cache's signatures are re-derived once (UniXNU's `cs_native4k_prepare`, parallel since `0014`): seconds on the
-  phone's hardware SHA, minutes under qemu on a PC.
+On the S24 Ultra, guest instructions run on the phone's CPU. Hosted XNU incurs a round trip
+for each trapped syscall or Mach call. The hosted kernel also adapts 16 KiB code signatures
+to 4 KiB pages during startup. See the [measured costs](booter-measurements.md) before
+comparing results from different engines.
 
-## What it is not
+## Platform limits
 
-- Not a VM by default: on the locked Galaxy S24 Ultra there is no hypervisor and no bootloader unlock (OEM QTVM refuses unsigned images with `VM_AUTH_IMAGE` error 6; `vm-backend=xnuhost` stays the default). Experimental opt-in native-EL1 virtio XNU + Project Treble VM tooling for unlocked Android hosts (`/dev/kvm` primary, `/dev/gunyah` Qualcomm/Samsung workaround) is documented separately in [gunyah.md](gunyah.md) (**host-tested only — not yet booted on a phone**).
-- Not an emulator: no instruction translation (that is the vphone app's QEMU path).
+- The optional [native VM](gunyah.md) is a separate path for compatible hosts.
+
 - Data protection relies on One UI's protection of the store file. The default software keystore has publicly
   derivable keys. The optional [KeyMint bridge](keystore-tee.md) lets Android's TEE wrap new keys and preserves
-  software reads of legacy entries. The guest has no Secure Enclave, passcode or lock semantics.
+  software reads of legacy entries. Guest passcode behavior depends on the engine. See [native passcode state](native-storage.md#native-iphone-passcode-state).
 - Not Apple's kernel binary: XNU is built from Apple's open source; only Apple's kexts and userland are Apple's,
   taken from the owner's own IPSW download and never redistributed.
+
+## Native memory and CPU accounting
 
 For private read-write anonymous memory iKernel caches up to 64 recent ranges per process.
 The BSD mmap path supplies mach_vm_region and the Mach allocation path supplies VM_SHARE.

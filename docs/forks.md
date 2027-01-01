@@ -1,12 +1,9 @@
-# Devices and forks (2026-12-08)
+# Device fork surveys
 
-One project, many phones. This file maps every known OneiOS device fork: what runs where,
-what already flowed back into `main`, and what is still fork-only. Status as of 2026-12-07;
-fork contents move fast and this file will go stale — the dates say when it was true.
-
-Our own target stays the rooted Galaxy S24 Ultra (the owner's SM-S928B, SM8650; every SM-S928 model, the Canadian
-SM-S928W too, takes the same path: `docs/hardware.md` 7h, "The S24 Ultra's models"); everything below is
-judged by what it teaches `main` or what runs on more phones without breaking the S24 Ultra.
+These dated comparisons record upstream revisions, changes accepted into OneiOS and
+remaining differences. Use the [device table](../README.md#devices) for current support.
+For a new audit, follow the [fork review procedure](fork-backport.md). A fork's boot
+report applies only to its tested model, engine and build.
 
 ## S25 Ultra / S26 Ultra fork review (2026-12-08, `port/s25u-s26u-fork-review`)
 

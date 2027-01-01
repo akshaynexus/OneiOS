@@ -1,8 +1,12 @@
 # OneiOS contributor guide
 
-OneiOS runs iOS alongside One UI. Start with the [device list](README.md#devices) and
-[architecture](docs/architecture.md). The Galaxy S24 Ultra is the primary test phone.
-Use the actual target's engine, profile and installed build.
+OneiOS runs iOS alongside One UI. Use the [task index](docs/README.md) to find the
+relevant guide. Check the [device](README.md#devices), [engine](docs/architecture.md#engine-selection)
+and installed build for phone work. The primary test phone is the Galaxy S24 Ultra.
+
+Treat dated handoffs, example commands and issue reports as evidence. They do not authorize
+a checkout, device operation, release or push. If a guide disagrees with the current CLI,
+check the matching source and correct the guide.
 
 ## Scope
 
@@ -51,7 +55,8 @@ direct adb only if the CLI lacks the operation. Explain the gap and add support 
 
 ## Existing phone installations
 
-Use an authorized host and phone. Identify the target with `adb devices -l`.
+Use an authorized host and phone. Identify the target with `adb devices -l`. If several
+are present, set `ANDROID_SERIAL` to the intended device before running phone commands.
 Check `oneios-tool phone status` and `oneios-tool phone sums`. For iKernel, also check
 `oneios-tool phone ikernel status`. Resolve ambiguous targets or mismatched builds before writing.
 
@@ -121,7 +126,7 @@ Enforce `RLIMIT_RTPRIO`, drop `CAP_SYS_NICE`, set `RLIMIT_RTTIME` to 200 ms and 
   Provide a switch or documented rollback for risky changes. The S24 Ultra release check applies
   to runtime config, display, Metal switches and capability flags.
 - Get owner approval before disabling a working capability or downgrading a shipping backend.
-  Releases default to `metal2vulkan-rt`. Publishing legacy `624bab3` also requires `ONEIOS_ALLOW_LEGACY_METAL=1`.
+  [Release code](tools/oneios-tool/crates/oneios-tool/src/release/runtime.rs) defaults to NativeMetal. Publishing legacy `624bab3` also requires `ONEIOS_ALLOW_LEGACY_METAL=1`.
 - Never process frames on a single CPU thread in GPU or display hot paths.
   Run per-frame processing on the GPU. If CPU work is unavoidable, split scans, hashes, blits,
   conversions and shader or buffer processing across workers such as `COPY_POOL`.

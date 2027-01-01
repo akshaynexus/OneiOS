@@ -1,12 +1,15 @@
-# kernel/prelink: `kernel.kc`
+# Hosted kernel collection
 
-Owner: fable-prelink. The hosted XNU (`kernel/build-hosted.sh`) prelinked with the kexts of the iPhone18,2
-iOS 27.2.1 (24B156) kernelcache by default (24A446's beside it), as one `MH_FILESET` that xnuhost loads.
+Prelink combines the hosted XNU build with matching firmware extensions into one
+`MH_FILESET`. The loader consumes `kernel.kc`. Keep the collection and its matching
+`kernel.kc.hashes` together.
 
-```sh
-scripts/bg.sh prelink env REFERENCE=out/kernel/current-hosted/reference.macho kernel/prelink/build.sh
-# BUILD=24A446 for iOS 27.0.1's collection.
-```
+Use [the kernel builder](../../docs/build/kernel.md) for normal builds. Use
+`oneios-tool prelink --help` to inspect individual stages. For a phone update, first
+[save the verified kernel pair](../../CLAUDE.md#existing-phone-installations).
+
+The following input and output layout uses profile 24B156. The older 24A446 paths
+belong to iOS 27.0.1.
 
 | Input | From |
 |---|---|

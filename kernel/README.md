@@ -1,21 +1,23 @@
-# kernel/: the OneiOS XNU
+# Build the OneiOS kernel
 
-The optional Galaxy S25 Gunyah guest kit uses `oneios-tool build gunyah kernel-seed`. It builds the native
-24A446 kernel with the pinned storage submodules, requires a distributable kernel build record, and stages
-the matching native prelink inputs. The phone assembles the final guest collection. See the
-[Gunyah setup guide](../docs/gunyah.md#on-phone-setup-with-the-guest-kit).
-
-Owner: release-kernel. The XNU that xnuhost runs: **xnu-12377.121.6, arm64e with PAC, 4 KiB pages, iOS 27.0.1 /
-iPhone18,2 profile**, built from Apple's open source with UniXNU's and Droid-VM's patches.
-
-State (2026-11-10): **it compiles and links on this Linux PC in 91 s (clean, 20 cores), with the board's drivers of `drivers/` inside. It has never run.**
+| Target | Use |
+| --- | --- |
+| Hosted XNU | [Hosted patches](patches/oneios-hosted/README.md) and [prelink](prelink/README.md) |
+| Native iKernel | [Rust runtime build](../docs/build/ikernel.md) |
+| Gunyah guest | [Guest kit and on-phone setup](../docs/gunyah.md#on-phone-setup-with-the-guest-kit) |
 
 ## Build
 
-```sh
-scripts/bg.sh kernel kernel/build-linux.sh       # Linux, no Mac. Or: kernel/build-macos.sh on a Mac
-scripts/bg.sh -s kernel                          # state; log in logs/kernel.log
-```
+For hosted XNU, use the [kernel builder](../docs/build/kernel.md) with the matching profile.
+For example, `oneios-tool build kernel --profile 24B156 --out cli` builds and prelinks
+the kernel locally. [Installing the pair](../CLAUDE.md#existing-phone-installations)
+is a separate operation.
+
+The optional Galaxy S25 Gunyah guest kit uses `oneios-tool build gunyah kernel-seed`.
+It builds the native 24A446 kernel with pinned storage submodules. The phone assembles
+the final guest collection from matching inputs.
+
+### Native VM build internals
 
 For Android devices using the opt-in native-EL1 VM path (`/dev/kvm` primary generic path, host-tested only; or
 `/dev/gunyah` Qualcomm/Samsung path, phone-verified on Galaxy S25 `SM-S931B` via `crosvm` — see

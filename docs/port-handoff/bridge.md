@@ -35,7 +35,7 @@ config/tests.rs,session.rs,session/bridges.rs}`, `runtime/native/`, `docs/booter
 ## In progress / next
 
 - All host-side units (1-4 and docs) are complete, host-tested, and Android ARM64 compile-checked.
-- Next gate (not run in this task): phone boot on SM-S928B (`ANDROID_SERIAL=R5CX315X6FT`) once the Rust `ikernel` and
+- Next gate (not run in this task): phone boot on SM-S928B once the Rust `ikernel` and
   `ikernel-gpuhost` binaries are ready, verifying `ikernel: cpus=...`, UBWC modifier import on the S24 Ultra panel,
   zero-copy 120 Hz KMS flips, touch/audio/brightness, and safe return to One UI.
 

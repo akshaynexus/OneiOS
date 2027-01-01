@@ -1,6 +1,10 @@
 # OneiOS task reference
 
-Use the section for the task you were given. The [scope and device rules](../CLAUDE.md) apply throughout.
+Use only the section for your task. The [scope and device rules](../CLAUDE.md) apply throughout.
+
+[Commands](#command-index) · [Phone](#phone-commands) · [Builds](#builds-and-tooling) ·
+[Diagnostics](#phone-diagnostics) · [Git](#git-and-collaboration) · [Releases](#releases) ·
+[Issues](#issues) · [Tracker](#public-device-tracker) · [Docs](#documentation)
 
 ## Command index
 
@@ -64,8 +68,7 @@ to One UI. Confirm the first frame in logs. For a native trace use `oneios-tool 
   `oneios-tool build all` with the target profile. Implement new build steps in Rust under
   `tools/oneios-tool`. Support both paths and route GUI builds through `build all`.
   Include components by default and document opt-outs. Never build a component twice in one run.
-  Share caches and artifacts, build each
-  component once and use all CPUs unless `JOBS` or `--jobs` limits them.
+  Share caches and artifacts. Use all CPUs unless `JOBS` or `--jobs` limits them.
 - Keep invocation, validation, staging and packaging in Rust. Migrate callers and remove obsolete
   launchers in the same change. Use POSIX shell only for auxiliary scripts and `oneios-tool json`
   for JSON. No Python in project files, CI or documented commands. Pinned dependencies may use it internally.
@@ -77,7 +80,7 @@ to One UI. Confirm the first frame in logs. For a native trace use `oneios-tool 
 
 Run long jobs in the background with saved logs. Use the environment's completion notifications
 or `scripts/bg.sh NAME CMD` with tmux for persistent jobs. Follow filtered logs and verify the
-exit status. Never use `sleep` or polling loops to wait for jobs. Check completion and exit status before reporting results.
+exit status. Never use `sleep` or polling loops to wait for jobs.
 
 Under AK Code (`T3CODE_PROGRESS_URL`, `AKCODE_PROGRESS_URL` or `T3CODE_THREAD_ID`), preserve
 `T3CODE_*` and `AKCODE_*` variables. Keep default or `--progress text` output for long commands.
@@ -97,6 +100,8 @@ and wrappers through `oneios_common::progress`.
   for explicit tests of the iOS screenshot and Photos workflow.
 
 ## Git and collaboration
+
+Follow [model attribution](../CLAUDE.md#commit-and-pr-attribution) for each commit and PR update.
 
 - When delegation is authorized, split independent tasks across parallel helpers on the same
   branch and worktree. Assign disjoint files.
@@ -166,9 +171,21 @@ Use `akshaynexus/OneiOS` and `s24-ultra` for this port. Forks use their own phon
 Update affected docs with the code. Give working commands and separate verified results from
 assumptions. Keep status tables plain and concise. No emojis in docs, README or its sync script.
 
+### Choose where to write
+
+- For a task, start with prerequisites, then the smallest working command and a success check.
+  Put the effect and rollback before commands that change installed state.
+- For a reference, group related options and use a table for exact values. Keep one canonical
+  explanation. Link to it from the other guides.
+- For a test record, include the build, engine, device, date and measured result. Separate
+  historical commands from current procedures. Remove temporary assignments, machine paths,
+  serial numbers and copied chat prompts.
+- For split guides, edit the relevant chapter. Keep its index short. Check relative links and
+  preserve existing section links when moving content.
+
 | You changed | Update |
 |---|---|
-| How far the boot gets | `README.md` "Status", `kernel/patches/oneios-hosted/README.md` "How far it boots" |
+| How far the boot gets | [Device results](../README.md#devices) and the relevant [hosted boot notes](../kernel/patches/oneios-hosted/README.md) |
 | A build or run step, a script's options, an output path | `docs/building.md` (and the script's header comment) |
 | How the parts fit together | `docs/architecture.md` |
 | xnuhost, the loader (`runtime/loader`, the device tree), `hostcall.h` | `docs/booter.md` |
@@ -181,5 +198,5 @@ assumptions. Keep status tables plain and concise. No emojis in docs, README or 
 | The GPU path | `docs/gpu.md` |
 | The display helper | `runtime/display/README.md` |
 | The runtime package, releases, CI, the `app/` submodule | `docs/releases.md` (and `oneos/interface.md` for the fork's ABI) |
-| `oneios-tool` (any command) | `tools/oneios-tool/README.md`, `docs/building.md` section 10 (phone and cycle: sections 6 and 7) |
-| A reference repo or pin | `docs/references.md`, `scripts/setup/get-references.sh` |
+| `oneios-tool` (any command) | `tools/oneios-tool/README.md`, [build guide](building.md) and the command index above |
+| A reference repo or pin | [References](references.md) and, for fetched dependencies, `scripts/setup/get-references.sh` |

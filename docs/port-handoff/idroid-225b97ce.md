@@ -204,7 +204,7 @@ and thermal limits, the realtime bounds and the way back to One UI are unchanged
 
 ## GPU patches
 
-The [patch inventory](gpu-patches.md#gpu-compatibility-at-the-december-19-idroid-update) has the
+The [patch inventory](gpu-patches.md#gpu-compatibility-at-the-december-20-idroid-update) has the
 counts and trees. The upstream bases did not change. Six Metal2Vulkan overlays were rebased; the
 Reims and Mesa overlays apply as they are. With the pin come, for Mali phones on PanVK, colour images without
 AFBC [#3818](https://github.com/tiann/iDroid/commit/7f70cb6) (by `VK_EXT_image_compression_control`, or the old

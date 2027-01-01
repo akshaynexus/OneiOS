@@ -1,17 +1,19 @@
 # The OneiOS image set (format 1)
 
-Owner: image-build. Code: `profiles/`, `scripts/image/`, `tools/oneios-tool/crates/oneios-image{,build}/`. Tests: `cargo test -p oneios-image -p oneios-imagebuild -p oneios-tweaks` (section 9).
+A hosted image set combines the OS volumes, kernel collection, guest overlay and data
+seed. Its [profile](#2-profile) selects the firmware. The [manifest](#3-manifestjson)
+records sizes and hashes. Native installations use a [separate root](native-storage.md).
 
-The image set is to OneiOS what `system.raw` plus its overlays are to OneOS: the guest system, built on the
-owner's machine from the vendor's firmware, pinned by size and SHA-256, staged in a folder on the phone. For
-OneOS the firmware is an Android OTA and the builder is MysticGSI. Here it is Apple's restore file (IPSW) for
-iPhone18,2, iOS 27.0.1 (24A446), and the builder is `oneios-tool build image` (also accepted as `oneios-tool image
-build`; `serve`'s `make-image` uses the same Rust library on the phone). The former `scripts/image/build.sh`
-compatibility builder is retired: hosted tar seeds, custom roots and hooks, VM backends, kits, packing and macOS
-APFS seed orchestration all run in the Rust builder.
+## Choose the operation
 
-Nothing of the set is in git or in a release: it is Apple's software. A release carries the scripts; each
-owner fetches from Apple and builds.
+- To **boot or patch** a phone, use the [existing installation](../CLAUDE.md#existing-phone-installations).
+  A session setting or kernel update does not require rebuilding the image.
+- For a **new image**, check [inputs](build/image.md) and run `oneios-tool build image`
+  with the requested profile. The app uses the same Rust builder.
+- For a **format change**, review the [guest hook](#6-the-userland-hook) and run the
+  [format tests](#9-tests). Keep Apple inputs and generated files in ignored local storage.
+
+The example below targets iPhone18,2 build 24B156. Confirm the profile and disk budget first.
 
 ```sh
 oneios-tool build fetch --list 'profiles/ios-27.2.1-iPhone18,2.toml'      # compare the profile with Apple's file, about 1 MiB

@@ -12,14 +12,13 @@ See the [host](xnuhost/build.rs) and [renderer](xnuhost/drm2kgsl/build.rs) build
 
 ## Port validation in November 2026
 
-At the time of the port, workspace tests passed (`cargo test --workspace`), `cargo fmt --check` and `cargo clippy
---workspace --all-targets -- -D warnings` are clean, `runtime/xnuhost/check-arm64.sh check`'s three boots of the test
-kernel pass with the Rust xnuhost under qemu-aarch64, and the trap path was benchmarked against the C build under qemu
-(docs/booter.md 2.6a, docs/building.md section 4). **On the phone** (2026-11-23 13:03, xnuhost `58a378e2...` from
-`00c174d`): iOS booted to the Home Screen, first frame with content 50.1 s after xnuhost's start (the C: 51.9 s on the
-same kernel and image); touch, the GPU, Wi-Fi, audio and haptics ran; the trap path is level with the C
-(docs/booter.md 2.6a, "On the phone, Rust against C"). The return to One UI was clean (`exit 0`, gates A-C, One UI in place after 67 s). Not checked yet: the camera's
-picture, the pen. Every other phone result in the docs dated before 2026-11-23 is of the C runtime.
+On 23 November 2026, build `58a378e2` from `00c174d` reached the Home Screen.
+The first frame took 50.1 seconds versus 51.9 seconds for C on the same kernel and image.
+Touch, graphics, Wi-Fi, audio and haptics worked. One UI returned in 67 seconds after
+a clean exit. That run did not verify the camera image or pen.
+
+The Rust workspace tests, formatting and Clippy checks passed at the time of the port.
+See the [original benchmark records](../docs/booter-measurements.md) for host comparisons.
 
 ## The crates
 
@@ -45,24 +44,17 @@ commands and what a good run prints.
 
 ## Building and testing
 
-Prerequisites (docs/building.md section 0): rustup's stable toolchain with `rustfmt` and `clippy`, the targets
-`aarch64-linux-android` and `aarch64-unknown-none`, and the NDK 28.2. Cargo links `aarch64-linux-android` with
-`runtime/ndk-cc` (`runtime/.cargo/config.toml`), the NDK's `aarch64-linux-android30-clang`, found from `$NDK`, else
-`$ANDROID_NDK_ROOT`, else `$ANDROID_NDK_HOME`, else the SDK's `ndk/28.2.13676358`.
+Check [host prerequisites](../docs/build/host.md) and [runtime targets](../docs/build/runtime.md).
+Run only the steps needed for the task from the repository root.
 
 ```sh
-runtime/build.sh STAGE                 # the phone's programs, stripped, into STAGE (static and dynamic), then elf-check
-runtime/host-tests.sh                  # the whole host suite: workspace, lint, boot, port, links, package
-runtime/tests/host.sh                  # what CI runs: cargo test, fmt, clippy, check-arm64.sh smoke check
-cd runtime
-cargo test --workspace                 # every crate's tests
-cargo test -p onebridges thermal       # one crate, tests whose names contain "thermal"
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release --target aarch64-linux-android -p xnuhost --bin xnuhost \
-  --config 'target.aarch64-linux-android.rustflags=["-C","target-feature=+crt-static"]'  # a static phone program
-xnuhost/check-arm64.sh smoke check     # the static xnuhost under qemu-aarch64: the machinery, the test kernel's boots
-xnuhost/check-arm64.sh bench | rpc | parallel | ab   # the trap path's costs (docs/building.md section 4)
+oneios-tool build runtime out/stage
+runtime/host-tests.sh
 ```
+
+For a targeted test, run `(cd runtime && cargo test -p onebridges thermal)`.
+Use `(cd runtime && cargo fmt --all --check)` to check formatting. Host tests skip
+QEMU boots by default. Only run [QEMU checks](../docs/build/qemu.md) on explicit request.
 
 - Static programs (xnuhost, gpuctl, the phone checks) build with `crt-static` in a target dir of their own
   (`runtime/target/android-static` in `build.sh`); the dynamic ones (`oneios-audio`, `oneios-camera`, `camctl`,

@@ -1,15 +1,17 @@
 # Port OneiOS to a new Android phone
 
-Start with a **hosted session**: iOS runs alongside Android, and you can test boot, graphics and input before changing who owns the phone's display and input. Adding a host-table row is not proof that the phone boots. Takeover and standalone Treble are separate milestones.
+Start with read-only discovery. A device row identifies hardware. Document each confirmed
+milestone separately, including first frame, input, takeover and recovery.
 
 ## 1. Record the exact device and collect a baseline
 
-For a phone already running the automatic profile, start with the owner's
-[device test report](../CONTRIBUTING.md#report-a-device-test). Keep acceleration and
-return evidence tied to the same model, codename, firmware, image and runtime version.
-The automatic session requires iKernel and hardware Metal, including on non-Adreno GPUs.
-
-Check the [supported devices](../README.md), [forks](forks.md), and [tracker](https://hackios.appaiproxy.com) before duplicating a port. Record the retail model **and** Android codename, SoC/GPU, Android build, kernel version, amount of RAM and panel modes. Snapdragon and Exynos versions of the same retail phone are different targets. Use an authorized test phone with a known recovery path and backups. The commands below assume Android is running normally, no iOS session is open, and ADB is authorized. The hardware snapshot requires working root on the test phone; it does not obtain it.
+1. Check [device support](../README.md#devices), [forks](forks.md) and
+   [existing results](https://hackios.appaiproxy.com). Record model, codename, SoC, GPU,
+   firmware, kernel version, RAM and panel modes. Separate Snapdragon and Exynos variants.
+2. For an automatic profile, use the [device report](../CONTRIBUTING.md#report-a-device-test).
+   Preserve iKernel and hardware Metal. Use the same device, image and runtime when comparing results.
+3. Use an authorized rooted test phone with a backup and a known recovery path. Start in Android
+   with iOS stopped. Select the correct serial before gathering data.
 
 From the repository root, build the CLI from the same checkout you plan to test:
 
@@ -17,6 +19,7 @@ From the repository root, build the CLI from the same checkout you plan to test:
 cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml
 T=tools/oneios-tool/target/release/oneios-tool
 adb devices -l
+# With multiple devices, set ANDROID_SERIAL to the target serial before continuing.
 mkdir -p out/port-baseline
 "$T" phone status > out/port-baseline/status.txt
 "$T" phone hw --out out/port-baseline/hw
