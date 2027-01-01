@@ -317,6 +317,9 @@ Android can release idle Vulkan allocations after three seconds when
 a memory class holds over 64 MiB of spare capacity beyond its reserve.
 Allocations still in use or awaiting retirement remain protected.
 
+Reims compares eight bytes together when reconciling copied buffers.
+It writes only the changed bytes that the other side has left untouched.
+
 The separate [native power controls](port-handoff/ikernel-power.md) use guest
 display activity and thread QoS to release Android GPU and CPU boosts.
 These changes were host-tested separately from the graphics library boot.

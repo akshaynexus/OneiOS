@@ -121,6 +121,13 @@ temperature matched; repeat the same marked gesture with the option off/on. Comp
 foreground frame deadlines separately from visible wallpaper motion, and verify a
 static-wallpaper control and normal session return.
 
+### Select changed GPU writeback bytes eight at a time
+
+[Patch 0041](0041-select-changed-bytes-in-one-word.patch)
+
+Reims compares eight bytes together when reconciling copied buffers.
+It writes only the changed bytes that the other side has left untouched.
+
 ### Android memory pressure
 
 [0038](0038-android-reclaim-idle-memory-and-jemalloc.patch) exports the optional
