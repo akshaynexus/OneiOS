@@ -48,7 +48,8 @@ run() {
     ro.build.version.sem_platform_minor ro.build.PDA ro.build.AP \
     ro.kernel.version ro.bootloader ro.boot.hardware.revision \
     ro.boot.verifiedbootstate ro.boot.flash.locked ro.boot.vbmeta.device_state \
-    ro.boot.warranty_bit ro.oem_unlock_supported sys.oem_unlock_allowed \
+    ro.boot.warranty_bit ro.boot.kg ro.boot.kg_state ro.boot.rmm ro.boot.rmm_state \
+    ro.boot.secureboot ro.oem_unlock_supported sys.oem_unlock_allowed \
     ro.product.cpu.abilist ro.zygote ro.vendor.api_level ro.product.first_api_level \
     ro.sf.lcd_density; do
     printf '%s=%s\n' "$key" "$(getprop "$key" 2>/dev/null)"
