@@ -265,7 +265,7 @@ jobs:
           tool="$GITHUB_WORKSPACE/tools/oneios-tool/target/release/oneios-tool"
           profile=profiles/ios-16.5-a56.toml
           "$tool" build fetch "$profile" --only systemos -j 8
-          "$tool" image apfs-copy inputs/20F66/096-04666-078.dmg \\
+          "$tool" image apfs-copy inputs/20F66/096-04666-078.dmg \
             System/Library/Caches/com.apple.dyld out/ios16-cache
           "$tool" ios tbds --cache out/ios16-cache --out out/ios16-tbd
           test -s out/ios16-tbd/usr/lib/libSystem.B.tbd
@@ -306,7 +306,7 @@ jobs:
           cp -R out/metal-amd/OneiOSRadeonMetal.bundle "$stage/"
           cp -R out/metal-amd/gl/OneiOSRadeonGL.bundle "$stage/gl/"
           cp out/metal-amd/libdrm-2.4.133/amdgpu/amdgpu_bo.c "$stage/libdrm-2.4.133/amdgpu/"
-          printf '%s\\n' "$GITHUB_SHA" > "$stage/commit"
+          printf '%s\n' "$GITHUB_SHA" > "$stage/commit"
           tar -czf out/a55-radeon.tar.gz -C "$stage" .
           shasum -a 256 out/a55-radeon.tar.gz | awk '{print $1}' > out/a55-radeon.sha256
           cp out/a55-radeon.tar.gz out/a55-radeon.sha256 "$stage/"
