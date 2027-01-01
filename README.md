@@ -1,7 +1,7 @@
 # OneiOS
 
 > [!WARNING]
-> Apple ID Login and iCloud now work but fairplay services like Apple Music still dont work
+> Apple ID sign-in and iCloud can work. FairPlay playback, including Apple Music, remains unavailable.
 
 [![Join the OneiOS Discord](https://img.shields.io/badge/Discord-Join%20community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/wpWrNSDP7v)
 [![CI status on main](https://img.shields.io/github/actions/workflow/status/akshaynexus/OneiOS/release.yml?branch=main&event=push&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml?query=branch%3Amain+event%3Apush)
@@ -10,9 +10,11 @@
 [![GitHub stars](https://img.shields.io/github/stars/akshaynexus/OneiOS?label=Stars&style=flat-square&color=D97706)](https://github.com/akshaynexus/OneiOS/stargazers)
 [![Contributors](https://img.shields.io/github/contributors/akshaynexus/OneiOS?label=Contributors&style=flat-square&color=7957D5)](https://github.com/akshaynexus/OneiOS/graphs/contributors)
 
-Run **iOS 27** alongside One UI on a rooted **Samsung Galaxy S24 Ultra** (`SM-S928B`), OneiOS's primary test device. Other phones have different levels of support; check the [device list](#devices) for your exact model and iOS version. Nothing is flashed: the iOS image lives in a folder and Android's Linux kernel keeps running.
-The Galaxy A55 port is experimental; see the [A55 boot notes](docs/a55.md).
-The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone Duo, `iPhone19,4` / `24B91034`), Z Flip5 and Flip7, S23+ and S23 Ultra. These new profiles have not been booted.
+Run **iOS 27** alongside One UI on a rooted Android phone. The primary test device is the
+Galaxy S24 Ultra (`SM-S928B`). Check your [model and chipset](#devices) before installing.
+The standard setup stores iOS in a directory and keeps the Android kernel running.
+
+**Return to One UI** by holding both volume keys together for three seconds.
 
 ![Device](https://img.shields.io/badge/Primary-Galaxy%20S24%20Ultra%20%7C%20SM8650-555555?style=flat-square)
 ![iOS](https://img.shields.io/badge/iOS-27.2.1%20%2F%2027.0.1-007AFF?style=flat-square&logo=apple&logoColor=white)
@@ -20,26 +22,22 @@ The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone 
 [![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-[What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
+[Documentation](docs/README.md) · [What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
 
 ---
 
 ## How it works
 
-Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS userland requires Darwin / XNU syscalls and Mach IPC. `runtime/xnuhost` (written in Rust) supports **two runtime engines** selectable via `engine=` in `xnuhost.conf`:
+The Rust `xnuhost` process connects iOS to Android hardware. The selected engine determines
+how iOS system calls run.
 
-1. **Hosted XNU (`engine=xnu`, stable; set `engine=xnu` to use it):** Runs a source-built **XNU 12377** kernel as a userspace Linux process (`xnuhost`) with `virtio-mmio` devices. Slower due to full kernel emulation, but has the most mature hardware coverage across supported phones.
-2. **Native iKernel (`engine=ikernel`, the default on every phone when `engine=` is unset; Alpha, based on the iDroid runtime):** Runs iOS processes natively as Linux processes under `ikernel` (`runtime/ikernel`, with `runtime/ikernel-gpuhost` using Turnip / Vulkan + `reims-vgpu` + `metal2vulkan`) supervised and bridged by `xnuhost` and `onebridges`. Significantly faster with lower thermals and zero-copy KMS scanout; currently in Alpha / active development.
+| Engine | How it works |
+| --- | --- |
+| Native iKernel (alpha) | Runs iOS processes on Linux and translates Darwin system calls. |
+| Hosted XNU | Runs the XNU kernel in a Linux process and routes guest system calls to it. |
 
-Both engines share:
-
-- **Zero flashing:** The iOS image set stays in a directory alongside One UI; One UI's kernel and partitions remain untouched.
-- **Hardware bridges (`onebridges` + Project Treble):** Shared host drivers for `/dev/kgsl-3d0` (Turnip + Metal acceleration), DRM/KMS 120 Hz VRR takeover, evdev touch & S Pen, AAudio, Wi-Fi, Bluetooth, Camera (`ICameraProvider` AIDL + NDK), GNSS (`IGnss` AIDL), Baseband (QRTR/QMUX), brightness/ALS, haptics, and HEVC hardware codecs.
-- **Safe return to One UI:** Hold **Volume Up + Volume Down** (with a `SIGKILL` backstop) to return in place to One UI. `xnuhost` never grabs side keys exclusively, never runs realtime threads, and never writes `/sys/power`.
-
-Native macOS under iKernel reached its visible desktop on a Galaxy S25 Ultra (`SM-S938B`). The phone log recorded
-WindowServer startup, a successful first KMS flip, and subsequent scanout with zero dropped frames. This is one S25
-phone boot; the S24 Ultra has not been validated for macOS.
+[Engine selection](docs/architecture.md#engine-selection) depends on the installed runtime,
+image and explicit settings. See [macOS testing](docs/macos-ikernel.md) for the separate S25 Ultra experiment.
 
 [Architecture](docs/architecture.md) · [Native iKernel runtime (Alpha)](docs/native-runtime.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S24 Ultra Samsung-firmware facts (panel VRR, thermal ladder, camera inventory)](docs/s24u-firmware-mining.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
 
@@ -67,22 +65,18 @@ Live status of the Galaxy S24 Ultra on the [iOSOnAnd tracker](https://hackios.ap
 Updated with `scripts/tracker/sync-readme.sh --write`; the tracker is the source of truth ([docs/fork-backport.md](docs/fork-backport.md) Phase 4).
 <!-- tracker:s24-ultra:end -->
 
-On 2026-12-16, the S24 Ultra reached the Home Screen on **iOS 27.3 (24C69)**
-with native iKernel and returned to One UI. This was a [full firmware stage](docs/building.md#stage-a-native-273-upgrade)
-using a local copy of the previous Data volume. The [Settings update](docs/native-runtime.md#native-iphone-software-update)
-still stops at the installed-system check. [Modem health passed](docs/cellular.md#native-preboot-across-ios-27-updates)
-with both SIM slots reporting absent.
-
-On 2026-12-04, the S24 Ultra upgraded an existing 27.0.1 Data store to 27.2.1 in 479 seconds. A subsequent
-recovery boot re-registered the stock Safari, Camera, and App Store bundles from the staged system image.
-See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-result) and
-[app recovery steps](docs/building.md#system-apps-after-an-ios-upgrade).
+The S24 Ultra reached the Home Screen and returned to One UI on iOS 27.3 after a
+[full firmware stage](docs/building.md#stage-a-native-273-upgrade). The [Settings updater](docs/native-runtime.md#native-iphone-software-update)
+still stops at the installed-system check. See [27.2.1 migration results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-result)
+and [app recovery](docs/building.md#system-apps-after-an-ios-upgrade) for earlier installations.
 
 [Hardware bridge details](docs/hardware.md) · [Release history](docs/releases.md) · [Kernel patch series](kernel/patches/oneios-hosted/README.md)
 
 ---
 
 ## Devices
+
+See the [A55 notes](docs/a55.md) and [experimental foldable and Galaxy profiles](docs/foldables.md) for additional models.
 
 **Trying an unlisted phone (unreleased)**
 
@@ -206,13 +200,14 @@ Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/on
 | Area | Current status | Details |
 |---|---|---|
 | **Camera** | Working for still photos on the S24 Ultra, iOS 27.3. All four rear cameras and the front saved JPEGs. Apple RAW development was verified on wide and ultrawide. | [Phone evidence](docs/port-handoff/rear-hal.md) and [remaining checks](docs/camera-todo.md) |
-| **App Store, Apple ID, and FairPlay** | In progress (host-tested only, not yet phone-booted). On-device `oneios-anisetted` (`:6969`, with `fpdec`), mandatory `sapd` (`:8099`, SAP + Absinthe/NAC), iOS 27 sign-in/sign-out compat shims, `oneios-fairplayd` (`:6968`, offline FairPlay IPA decrypt + install hooks), hosted XNU `0136`–`0139` (AMFI inject + FairPlay pager), and native iKernel FairPlayIOKit + registered-page decryptor are integrated in source; hardware sign-in and FairPlay launch still await phone-boot validation. | [docs/userland.md](docs/userland.md), [docs/sapd.md](docs/sapd.md) |
+| **Apple services** | Sign-in and iCloud support do not guarantee App Store downloads, purchases or FairPlay playback. | [Userland](docs/userland.md), [SAPD](docs/sapd.md) |
 | **Audio & Safari video** | Speaker, volume keys, and HEVC encode work; slight audio crackles and Safari YouTube preroll stalls still being tuned | [docs/hardware.md](docs/hardware.md) §6 |
 | **Motion sensors** | Auto-brightness & flashlight work; general motion sensors bridge is still WIP | [docs/hardware.md](docs/hardware.md) §7 |
 | **Galaxy A56 GPU (`AMFI`)** | Boots iOS 16.5 to Lock Screen/SpringBoard; `OneiOSRadeonGL` `AMFI ns25/0xdd` fix tracked in [#98](https://github.com/akshaynexus/OneiOS/issues/98) | [docs/a56.md](docs/a56.md) |
 | **Out of scope** | Face ID, Apple Wallet / Apple Pay, and native cellular calls/SMS are not planned | — |
 
-Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay failures are known limitations. Please do not open issues for them. If you encounter a separate bug, report it on its own without the known Apple ID, App Store, or FairPlay symptoms. To see where an Apple ID sign-in stops and its error codes, run `oneios-tool phone pull-log DIR` and read `DIR/ioslog-appleid.txt` ([docs/userland.md](docs/userland.md) 4d).
+Please avoid duplicate reports for known sign-in, purchase or FairPlay issues.
+For sign-in diagnostics, run `oneios-tool phone pull-log DIR` and inspect `DIR/ioslog-appleid.txt` locally.
 
 Resolved historical bringup issues and per-release test notes are tracked in [docs/releases.md](docs/releases.md) and [docs/hardware.md](docs/hardware.md).
 
@@ -236,14 +231,8 @@ Resolved historical bringup issues and per-release test notes are tracked in [do
 
 ## Contributing and project rules
 
-- **No Apple files in git or releases.** IPSWs, cryptexes, kernelcaches, kexts, `kernel.kc`, and generated images stay in git-ignored `inputs/` and `out/`. Releases contain only OneiOS's own code and an Apple-free `ONEIOS_CRYPTO=original` `xnu.macho`.
-- **Keep S24 Ultra defaults intact.** Device ports live behind host profiles and runtime/kernel switches.
-- **No new Python.** Repo tooling is written in Rust (`oneios-tool`) or plain POSIX shell.
-- **Docs travel with code.** Update the corresponding doc in the same commit ([CLAUDE.md](CLAUDE.md)).
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) to port a new device or submit a PR, and [docs/fork-backport.md](docs/fork-backport.md) for the multi-agent fork backport workflow.
-
----
+Read the [contribution guide](CONTRIBUTING.md) for tests, commits and device reports.
+See [project standards](CLAUDE.md) and [fork backports](docs/fork-backport.md).
 
 ## Credits
 
@@ -281,5 +270,3 @@ Commit-by-commit attribution: [CREDITS.md](CREDITS.md) · Upstream pins and lice
 OneiOS's own code is licensed under the **MIT License** ([LICENSE](LICENSE)). Third-party and upstream components — including XNU patches under APSL-2.0 in `kernel/` and borrowed drivers/renderers listed in [docs/references.md](docs/references.md) and [kernel/NOTICE.kernel](kernel/NOTICE.kernel) — remain under their respective licenses.
 
 *OneiOS is an independent open-source project and is not affiliated with Apple Inc. or Samsung Electronics.*
-
-*perf-s24u-120fps (2026-12-03, not booted): native-120 fps opt-in switches built and host-tested for the S24 Ultra — `display-ack=send` (xnuhost conf: a direct frame's flush is answered at the send, the helper's copy beside the guest's next frame) and the `sheng-vsync-grid=1` boot-arg it stages with it (the vsync tick stays on its absolute 1/hz grid after a late fire); defaults untouched until the A/B phone boot (`frame:`/`touch:`/`thermal:` lines, oneios-display-report=10) — docs/switches.md "display-ack", docs/gpu.md "Frame pacing to 120 Hz".*

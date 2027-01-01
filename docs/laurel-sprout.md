@@ -297,7 +297,7 @@ shows iOS's Apple-logo boot screen on the panel. Open, in order:
 
 Running beside LineageOS (`oneios-display` + `--cpus 4`) leaves Android (`zygote`, `system_server`, `surfaceflinger`,
 `vendor.hwcomposer-2-4`) holding ~2.5 GiB of RAM and `/dev/dri/card0`. To give iOS 27 the full Mi A3 hardware without
-the OneOS app, use [`scripts/phone/treble-standalone.sh`](../scripts/phone/treble-standalone.sh):
+the OneOS app, this test used a retired script. The commands below are historical. For current guidance see [Treble](treble.md).
 
 ```sh
 # 1. Generate the A64T v1 runtime patch table from the extracted dyld shared cache (once, on build host):

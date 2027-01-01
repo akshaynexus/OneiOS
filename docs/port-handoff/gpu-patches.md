@@ -193,7 +193,10 @@ images backing shared surfaces. The 56-patch Reims tree was `d4da5f00`.
 adds a GPU decode pass for the refused wallpaper capture. The signed arm64e
 bundle built on Linux from tree `f17c52c1`. A host harness passed 171 checks,
 including the capture command order and lifetime tests.
-[Metal2Vulkan 0025](../../runtime/ikernel-gpuhost/patches/metal2vulkan/0025-skip-inactive-xr-filter-arithmetic.patch)
+
+#### XR filter arithmetic
+
+The historical Metal2Vulkan patch 0025
 skips inactive XR math for fixed texture slots with constexpr fragment samplers.
 It preserves derivatives by keeping the sample outside the branch. The Android
 library and compiler built from tree `1257ef51` with cache semantics 2479.

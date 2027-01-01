@@ -47,7 +47,7 @@ This directory is a kernel source archive like `fairplay/`. 0138 only provides t
 from compiling `FairPlayPager.c` here into the kernel link. The one-line registration the orchestrator
 must add (new `fairplay-pager` archive: Rust builder, `board.toml` archive entry, hosted defconfig
 force-load, and the `kernel/build-hosted.sh` / `kernel/tests/host.sh` archive-list + count) is
-recorded in [`../../../docs/research/stream-D-notes.md`](../../../docs/research/stream-D-notes.md).
+recorded in [stream D notes](../../../../docs/research/stream-D-notes.md).
 
 ## Licensing
 

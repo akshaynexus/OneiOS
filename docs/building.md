@@ -1288,7 +1288,7 @@ skip the label pass.
 
 In OneOS select **iOS → On this phone → iOS storage**. With every engine it shows what the iOS image, its data, the
 runtime, the Gunyah guest and old files use, and deletes the old ones you tick
-([../app/docs/oneios.md](../app/docs/oneios.md)). In iKernel mode, **Change how much space iOS can use** opens the size.
+([Android app guide](https://github.com/akshaynexus/OneOS/blob/f09d40318bc2d952a2df67ad896db61481661b51/docs/oneios.md)). In iKernel mode, **Change how much space iOS can use** opens the size.
 Choose automatic sizing or enter a total in whole GiB. The host CLI uses the same setting.
 
 ```sh

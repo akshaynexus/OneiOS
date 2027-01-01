@@ -3577,7 +3577,7 @@ kept retrying a 480 by 1040 `w30r` wallpaper capture with Core Video error
 `-6684`. SpringBoard used about 95% of the available GPU time.
 
 The [GPU capture decoder](../runtime/ikernel-gpuhost/patches/reims-vgpu/0023-ios-decode-xr-capture.patch)
-and [shader change](../runtime/ikernel-gpuhost/patches/metal2vulkan/0025-skip-inactive-xr-filter-arithmetic.patch)
+and [historical shader change](port-handoff/gpu-patches.md#xr-filter-arithmetic)
 booted together on 24C69. The next guest trace showed Glass Cursive startup
 and no BGRA creation errors. The same windows had 167, 156, 176 and 168 flips.
 From 20 to 60 seconds after first frame, the 95th percentile KMS interval
