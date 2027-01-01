@@ -23,7 +23,8 @@ Use the checkout's [Rust CLI](docs/agent-workflows.md#command-index) and check
 `oneios-tool COMMAND --help` against source. Correct stale instructions. Use adb for
 discovery (`adb devices -l`, `adb mdns services`). Use direct adb otherwise only for an
 operation the CLI lacks. Explain the gap and add support when implementing that workflow.
-Never bypass a safety check.
+Never bypass a safety check. For live captures use only the [direct GPU snapshot](docs/phone-takeover-screenshot.md),
+including benchmarks. Never trigger Photos unless explicitly testing iOS’s screenshot workflow.
 
 ## Existing phone installations
 

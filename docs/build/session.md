@@ -107,8 +107,9 @@ A successful switch request alone cannot prove a frame or clean return.
 For targeted checks use [session controls](../../tools/oneios-tool/commands/session.md),
 [private log capture](../../tools/oneios-tool/commands/phone.md#capture-a-session) or
 [store transfer](../../tools/oneios-tool/commands/transfer.md). Prefer `phone pull-log`
-over a full Data copy. Use `oneios-tool phone screenshot --out out/private/shot.png`
-for direct GPU capture. Reserve `--photos` for explicit testing of iOS Photos.
+over a full Data copy. For an awake, upright SDR iKernel session, use
+[direct GPU capture](../phone-takeover-screenshot.md). Reserve `--photos` for explicit
+tests of iOS’s own screenshot and Photos workflow.
 
 <a id="apple-id-sign-in-check-the-runtime-kernel-and-boot-add-on"></a>
 

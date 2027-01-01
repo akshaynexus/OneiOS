@@ -44,8 +44,9 @@ allocation-free host tests. Its own helper log integration remains open.
 
 On Linux `oneios-tool kernel display-capture --session DIR --out PREFIX`
 can watch an existing PC session in place of the helper and write changed
-PNGs. For an authorized live phone capture use
-`oneios-tool phone screenshot --out PATH`.
+PNGs. [Direct phone snapshots](../../docs/phone-takeover-screenshot.md) require
+an awake, upright SDR iKernel session with `ikernel-gpuhost`. They cannot capture
+this hosted helper’s screen.
 
 <a id="how-the-layer-is-made-and-why"></a>
 ## Create the SurfaceFlinger layer

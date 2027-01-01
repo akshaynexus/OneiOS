@@ -47,7 +47,8 @@ oneios-tool phone wifi throughput --since before.json --save during.json
   The phone temporarily accepts a connection from the PC.
 - For an authorized Internet test, open Fast.com in Safari manually, run
   `oneios-tool phone wifi speed OUT --seconds 45 --no-open --no-screenshot`
-  and capture with `oneios-tool phone screenshot --out OUT/fast.png`.
+  and, for an awake, upright SDR iKernel guest only, capture the result with
+  `oneios-tool phone screenshot --out OUT/fast.png`.
   Keep `--no-screenshot` to avoid the Photos gesture. Automated Safari taps
   (`--safari 38 92` in percent) use an uncalibrated keyboard map.
   [`speed.rs`](../tools/oneios-tool/crates/oneios-phone/src/speed.rs)

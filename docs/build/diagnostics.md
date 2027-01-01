@@ -50,7 +50,7 @@ verified iKernel iOS 24B156 or 24C69 root. Partial stages still require image ch
 | eSIM | Compare `oneios-tool phone sim esim` under One UI and takeover. `guest_qmux=bidirectional` proves modem traffic. [Provisioning](../port-handoff/esim-settings.md) remains blocked. |
 | Playback stall | Compare [`oneios-tool phone media-waits`](../port-handoff/media-waits.md) before and during the stall. Match PID and start time. `--client YouTube` or `--client Music` adds queue snapshots. Use `--stacks` for mediaplaybackd or `--clock-stacks` for clocksyncd. Save the private host log after the dump. |
 | Safari buffering | `oneios-tool phone media-sample` serves a 40 s stereo WAV over temporary adb reverse. Open its loopback URL. `contiguous_bytes=7680044` proves socket delivery. Check [playback and replay](../port-handoff/boot45-playback.md) separately. |
-| Display contents | For an awake, upright SDR guest, `oneios-tool phone screenshot --out out/private/current.png` writes a private sRGB PNG before panel calibration and brightness. Capture outside timing runs. Reserve `--photos` for explicit [Photos tests](../port-handoff/native-screenshot.md). |
+| Display contents | For an awake, upright SDR iKernel guest, `oneios-tool phone screenshot --out out/private/current.png` writes a private sRGB PNG before panel calibration and brightness. Capture outside timing runs. Reserve `--photos` for explicit [Photos tests](../port-handoff/native-screenshot.md). |
 | USB | Check [USB mux prerequisites and rollback](../usb.md) before changing the runtime, scripts or `usb-mux.on`. |
 
 ### Flashed standalone GSI
