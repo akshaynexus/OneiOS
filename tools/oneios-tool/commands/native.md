@@ -80,8 +80,8 @@ pass streams progress for several minutes and retries once per root.
   either verified default build stopped, choose `--gib N` **or** `--auto` (default,
   One UI keeps 2 GiB). Neither setter imposes a quota, deletes or resizes files.
 - `phone ios-volume [PERCENT]` reads or sets saved speaker media volume (0 mute,
-  100 maximum), verifying the original and reading back the result. Android volume
-  and other routes stay unchanged.
+  100 maximum) after native return on the standard root. Inputs are whole percentages.
+  Follow [speaker rollback](../../../docs/build/phone.md#set-the-built-in-speaker-level) for fractional originals.
 
 ### Standalone root
 
@@ -139,7 +139,7 @@ needs the installed runtime CLI. `--ipsw` accepts HTTPS or an absolute
 | Update option | Destination and checks |
 |---|---|
 | `--ikernel FILE`, `--xnuhost FILE`, `--gpuhost FILE` | Installed `runtime/bin/` executable, including `ikernel-gpuhost`. |
-| `--runtime-file REL=PATH` (repeatable) | Relative to `runtime/`. Switch and return scripts, Reims and Turnip libraries, `lib/guest/reims-graphics.bundle/reims-graphics` and guest executables use 0755 even from a private backup. `lib/guest/reims-graphics.build.json`, icons and plists use 0644. |
+| `--runtime-file REL=PATH` (repeatable) | Relative to `runtime/`. [Three helper paths](../../../docs/build/v54.md#authentication-helpers) also write the guest. Back up both copies separately. Switch and return scripts, Reims and Turnip libraries, `lib/guest/reims-graphics.bundle/reims-graphics` and guest executables use 0755 even from a private backup. `lib/guest/reims-graphics.build.json`, icons and plists use 0644. |
 | `--bundle FILE`, `--registry FILE` | Guest Reims executable under `System/Library/Extensions` or `System/Library/Caches/idroid/registry.bin`. |
 | `--ultra-island FILE` | Existing `ikernel-root/usr/local/lib/liboneios-ultra-island.dylib` only. Checks Ultra model, 24B156 cache UUID, Mach-O and installed file. Use the backup's same path to revert. `phone ikernel island` reads SHA-256, mode, top offset, scale and activity preference. |
 | `--vpn-auth FILE` | Signed guest VPN helper. |
