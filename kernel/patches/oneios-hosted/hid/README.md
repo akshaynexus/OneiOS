@@ -91,7 +91,7 @@ accepted reports but counted zero contacts. The kernel driver attached after abo
 The transport also accepts buttons without touch. Never grab side-key nodes.
 Both iOS and the Volume Up + Volume Down return watcher must receive events.
 
-| Report 2 bit | Usage | Host key (evdev code) | On the S24 Ultra |
+| Report 2 bit | Usage | Host key (evdev code) | One S24 Ultra session (nodes vary) |
 |---|---|---|---|
 | 0 | Consumer / Menu (Home) | `KEY_HOMEPAGE` 172 | No such key. Swipe from the bottom edge for Home. |
 | 1 | Consumer / Power | `KEY_POWER` 116 | event2 |
