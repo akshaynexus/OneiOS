@@ -385,11 +385,10 @@ impl Session {
         );
         let phys = m.phys; // physical = where it is mapped (mem.rs)
         let media_pool_pa = phys + window + pool_bytes; // after the GPU pool, before the framebuffer
-                                                        // A direct display helper copies frames from the memfd: it maps the file from offset 0, which is m.head bytes
-                                                        // below the window (mem.rs, fix-ram-hugepages), so the address of offset 0 is fd_phys, not phys. With phys,
-                                                        // every page of a frame was read 16 KiB too low, from another guest page: the screen showed stripes.
+                                                        // A direct display helper indexes the full file from offset 0, including HEAD_ROOM. Its physical base is fd_phys,
+                                                        // not phys (the guest RAM window); passing phys shifts every scanout address by HEAD_ROOM.
         if m.chunks != 0 {
-            display::set_ram_chunks(&mem::chunk_fds(), mem::RAM_CHUNK as u32, m.head + m.size);
+            display::set_ram_chunks(&mem::chunk_fds(), mem::RAM_CHUNK as u32, m.fd_phys, m.head + m.size);
         } else {
             display::set_ram(m.fd, m.fd_phys, m.head + m.size);
         }

@@ -988,13 +988,18 @@ pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
 }
 
 /// Direct frames from ram-heap guest RAM: one XHDM table packet and sequential XHDC DMA-BUF batches.
-pub fn set_ram_chunks(chunks: &[RawFd], chunk_bytes: u32, size: u64) {
+/// `phys` is the guest physical address corresponding to file offset zero (mem::Mem::fd_phys, including HEAD_ROOM).
+pub fn set_ram_chunks(chunks: &[RawFd], chunk_bytes: u32, phys: u64, size: u64) {
     let Some(d) = DISPLAY.get() else { return };
     if d.drm.is_some() || d.backend != DisplayBackend::Shm || !d.direct_enabled {
         return;
     }
     if chunks.is_empty() || chunk_bytes == 0 || chunks.len() > 1024 || chunks.iter().any(|fd| *fd < 0) {
         loge!("display: invalid chunked RAM layout ({} chunks, {} bytes per chunk)", chunks.len(), chunk_bytes);
+        return;
+    }
+    if phys.checked_add(size).is_none() {
+        loge!("display: chunked guest RAM physical range overflows");
         return;
     }
     let needed = size.div_ceil(u64::from(chunk_bytes));
@@ -1011,11 +1016,19 @@ pub fn set_ram_chunks(chunks: &[RawFd], chunk_bytes: u32, size: u64) {
     };
     let mut c = client(d);
     (c.ram_fd, c.ram_phys, c.ram_size, c.ram_chunks, c.ram_chunk_bytes, c.table) =
-        (-1, 0, size, chunks.to_vec(), chunk_bytes, Some(table));
+        (-1, phys, size, chunks.to_vec(), chunk_bytes, Some(table));
     if let Some(fd) = c.fd.as_ref().map(|f| f.as_raw_fd()) {
         // SAFETY: the active client's socket is held by `c`.
         c.send_memory(unsafe { BorrowedFd::borrow_raw(fd) }, d.direct_enabled);
     }
+}
+
+/// Translate a guest physical frame address into the DMA-BUF file offset used by XHDM/XHDC.
+/// The base must be fd_phys, the start of the chunked file including HEAD_ROOM, not Mem::phys.
+fn direct_ram_offset(ram_phys: u64, ram_size: u64, pa: u64, len: u64) -> Option<u64> {
+    if len == 0 || len > ram_size { return None; }
+    let offset = pa.checked_sub(ram_phys)?;
+    (offset <= ram_size - len).then_some(offset)
 }
 
 /// Whether a helper that copies frames from guest RAM itself is connected and has the RAM.
@@ -1112,10 +1125,9 @@ fn post_locked(
     let mut last: Option<Seg> = None;
     for e in entries {
         let (pa, len) = (e.addr, e.length as u64);
-        if pa < ram_phys || len > ram_size || pa - ram_phys > ram_size - len {
+        let Some(at) = direct_ram_offset(ram_phys, ram_size, pa, len) else {
             return (false, false); // not RAM: the copy here instead
-        }
-        let at = pa - ram_phys;
+        };
         if let Some(l) = last.as_mut().filter(|l| l.offset + l.length == at) {
             l.length += len;
             segs[(count - 1) * Seg::BYTES..count * Seg::BYTES].copy_from_slice(&l.encode());
