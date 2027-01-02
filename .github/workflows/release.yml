@@ -477,29 +477,24 @@ jobs:
     uses: ./.github/workflows/metal-plugin.yml
     with:
       reims_only: true
-      a55_radeon: true
       commit_sha: ${{ github.sha }}
       dispatch_id: ${{ github.run_id }}-${{ github.run_attempt }}
 
   a55-radeon:
-    needs: [plan, reims-cache, reims]
-    # Reims builds the A55 payload on its already-acquired Xcode runner. Keep this
-    # standalone job only for the verified-cache path, where Reims is skipped.
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true' }}
-    # The iOS 16.5 A55/A56 guest uses a different RadeonSI Metal stack from the
-    # iOS 27 Adreno plug-in. Build it on Xcode after Reims so only one Xcode job
-    # waits for the hosted macOS runner at a time.
-    runs-on: xcode-27
+    needs: [plan]
+    # The A55 uses a hosted iOS 16.5 arm64 guest, not the iOS 27 arm64e toolchain.
+    # Xcode 26.6 on the standard macOS 26 runner supplies its SDK, linker and signer.
+    # Keep this independent of Reims' Xcode 27 queue so the A55 GPU can build in parallel.
+    if: needs.plan.outputs.runtime == 'true'
+    runs-on: macos-26
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Restore executable bits
         run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
-      - name: Select Xcode 27 and the 20F66 iOS target
+      - name: Select the macOS 26 Xcode toolchain and 20F66 target
         run: |
           set -euo pipefail
-          pick=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
-          if [ -n "$pick" ]; then sudo xcode-select -s "$pick/Contents/Developer"; fi
           xcodebuild -version
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           test -d "$sdk"
@@ -508,6 +503,12 @@ jobs:
           echo "IOS_CODESIGN_ALLOCATE=$(xcrun --sdk iphoneos --find codesign_allocate)" >> "$GITHUB_ENV"
           echo "IOS_MIN=16.5" >> "$GITHUB_ENV"
           echo "IOS_TARGET=arm64-apple-ios16.5" >> "$GITHUB_ENV"
+      - name: Rust host tool
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup override set stable
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
       - name: Install Radeon build tools
         run: |
           set -euo pipefail
