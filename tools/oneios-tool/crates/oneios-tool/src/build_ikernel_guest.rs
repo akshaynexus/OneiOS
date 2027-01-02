@@ -77,12 +77,22 @@ fn is_mac_guest_part(part: GuestPart) -> bool {
     matches!(part, GuestPart::AudioMac | GuestPart::DnsMac | GuestPart::MacInput)
 }
 
-const SHADER_TESTS: [&str; 8] =
-    ["metaltri", "metalsurf", "metalblur", "metalfetch", "metalroute", "metalxr", "metalphoto", "metalmoon"];
+const SHADER_TESTS: [&str; 9] = [
+    "metaltri",
+    "metalsurf",
+    "metalblur",
+    "metalfetch",
+    "metalroute",
+    "metalxr",
+    "metalphoto",
+    "metalmoon",
+    "metalpvrtc",
+];
 
-const INSTALLER_HEADERS: [&str; 7] = [
+const INSTALLER_HEADERS: [&str; 8] = [
     "guest/installer/adhoc_sign.h",
     "guest/installer/clipboard_restore.h",
+    "guest/installer/install_choice.h",
     "guest/installer/install_registration.h",
     "guest/installer/install_transaction.h",
     "guest/installer/jb_sync.h",
@@ -147,8 +157,10 @@ extern int dup3(int, int, int);
 /// Returns `None` when a shader-carrying Metal test needs `metaltri.metallib` and none is available.
 pub(crate) fn test_extra_flags(name: &str, metallib: Option<&Path>) -> Option<Vec<String>> {
     match name {
+        "bootfixes" => Some(vec!["-lobjc".to_owned()]),
+        "dnslookup" => Some(frameworks(["CoreFoundation", "SystemConfiguration"])),
         "surfaceport" => Some(frameworks(["CoreFoundation", "IOSurface"])),
-        "metaldev" | "metalpvrtc" => Some(frameworks(["Metal"])),
+        "metaldev" | "metalevent" | "metalheap" => Some(frameworks(["Metal"])),
         "metalrecord" => Some(frameworks(["Metal", "IOSurface", "CoreVideo"])),
         "motionattitude" => Some(frameworks(["UIKit", "CoreMotion", "CoreLocation"])),
         "postersnapshot" => Some(frameworks(["UIKit", "QuartzCore", "CoreGraphics"])),
@@ -175,9 +187,11 @@ fn frameworks(names: impl IntoIterator<Item = &'static str>) -> Vec<String> {
 fn runtime_shader_test(src: &Path, cache: &Path, name: &str) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let size = if name == "metalblur" { "lib_size" } else { "size" };
-    let bytes = if matches!(name, "metalroute" | "metalphoto" | "metalmoon") { "bytes" } else { "lib" };
+    let bytes = if matches!(name, "metalroute" | "metalphoto" | "metalmoon" | "metalpvrtc") { "bytes" } else { "lib" };
     let data = format!("dispatch_data_create({bytes}, {size}, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT)");
-    let (input, argument) = if matches!(name, "metaltri" | "metalroute" | "metalxr" | "metalphoto" | "metalmoon") {
+    let (input, argument) = if name == "metalpvrtc" {
+        (replace_once(&raw, &format!("dispatch_data_t libraryData = {data};"), "", name)?, "libraryData")
+    } else if matches!(name, "metaltri" | "metalroute" | "metalxr" | "metalphoto" | "metalmoon") {
         (replace_once(&raw, &format!("dispatch_data_t data = {data};"), "", name)?, "data")
     } else {
         (raw, data.as_str())
@@ -243,6 +257,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     }
     let bgra = source.contains("#include \"nv12.h\"");
     let metering = source.contains("static void start_controls(");
+    // iDroid #5801 (9ff6d1fb) moved optical/digital zoom handling into provider.m
+    // with CAMERA_CMD_OPTICAL_ZOOM (tag 7) and stillZooms. OneiOS selects physical
+    // lenses over ONEIOS_OP_SELECT_ROLE and keeps zoom on its v3 control path.
+    let upstream_zoom = source.contains("static bool supports_zoom(");
     // #722 added a third stream device. The OneiOS host selects all rear
     // lenses on its existing back stream with ONEIOS_OP_SELECT_ROLE. Keep
     // the two-device --src layout as well as the current port-aware one.
@@ -398,6 +416,57 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "StreamState fields",
     )?;
+    if upstream_zoom {
+        // Strip iDroid #5801's stream-level optical/digital zoom hooks so OneiOS's v3
+        // lens selection and zoom protocol remain authoritative on both rear and front
+        // cameras, while keeping #5801's ownership-aware torch handling intact.
+        out = replace_once(
+            &out,
+            section(&out, "static bool supports_zoom(", "static int stream_copy(")?,
+            "",
+            "upstream zoom helpers",
+        )?;
+        out = replace_once(
+            &out,
+            section(&out, "\n  if (supports_zoom(state)) {\n", "\n  NSDictionary *empty = [NSDictionary dictionary];")?,
+            "",
+            "upstream stream_copy zoom",
+        )?;
+        out = replace_once(
+            &out,
+            section(&out, "\n    if (supports_zoom(state)) {\n", "\n    for (NSString *name in @[@\"AEWindowParams\"")?,
+            "",
+            "upstream SupportedPropertiesDictionary zoom",
+        )?;
+        out = replace_once(
+            &out,
+            section(
+                &out,
+                "\n  if (supports_zoom(state) &&\n",
+                "\n  if (CFEqual(k, CFSTR(\"TorchLevel\")))\n    return torch_set_level(state, v);",
+            )?,
+            "",
+            "upstream set() zoom",
+        )?;
+        out = replace_once(
+            &out,
+            "if (state->control && state->hasStillOutput && send_zoom_locked(state)) {",
+            "if (state->control && state->hasStillOutput) {",
+            "still capture without upstream zoom barrier",
+        )?;
+        out = replace_once(
+            &out,
+            concat!(
+                "      if (n == 1) {\n",
+                "        if (!state->stillZooms) state->stillZooms = [[NSMutableArray alloc] init];\n",
+                "        [state->stillZooms addObject:@(state->requestedZoom)];\n",
+                "        err = 0;\n",
+                "      }"
+            ),
+            "      if (n == 1) err = 0;",
+            "still capture without upstream zoom queue",
+        )?;
+    }
     out = replace_once(
         &out,
         "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
@@ -659,7 +728,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  int32_t region[5] = {0};\n",
             "  pthread_mutex_lock(&state->lock);\n",
             "  int fd = state->control ? state->control - 1 : -1;\n",
-            "  if (CFEqual(k, CFSTR(\"ZoomFactor\")) || CFEqual(k, CFSTR(\"VideoZoomFactor\"))) {\n",
+            "  if (CFEqual(k, CFSTR(\"ZoomFactor\")) || CFEqual(k, CFSTR(\"VideoZoomFactor\")) ||\n",
+            "      CFEqual(k, CFSTR(\"CMIOVideoZoomFactor\"))) {\n",
             "    if (!state->clientZoom && oneios_num_double((id)v, &d) && d > 0.0) {\n",
             "      float z = (float)(d < 0.5 ? 0.5 : (d > 100.0 ? 100.0 : d));\n",
             "      state->zoomFactor = z;\n",
@@ -1645,7 +1715,15 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         "pump monotonic PTS, still queue, and MetadataDictionary",
     )?;
     if bgra {
+        let zoom_crop = source.contains("float zoom, uint16_t *cropW, uint16_t *cropH");
         let crop = source.contains("uint16_t *cropW, uint16_t *cropH");
+        let extra_args = if zoom_crop {
+            ", 1.0f, &cropW, &cropH"
+        } else if crop {
+            ", &cropW, &cropH"
+        } else {
+            ""
+        };
         let fill = r#"          } else {
             OSType format = CVPixelBufferGetPixelFormatType(pixel);
             bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
@@ -1658,7 +1736,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
           }
           if (CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA)
   "#
-        .replace("$CROP", if crop { ", &cropW, &cropH" } else { "" });
+        .replace("$CROP", extra_args);
         out = replace_once(
             &out,
             section(
@@ -3142,7 +3220,11 @@ fn patch_audio_mic(source: &str) -> Result<String> {
         } else {
             ("mic volume id", "kObjMic, kObjInput, kObjSource\n};", "kObjMic, kObjInput, kObjSource, kObjMicVolume\n};")
         },
-        ("mic headers", "#include <stdatomic.h>\n", "#include <math.h>\n#include <stdatomic.h>\n"),
+        if source.contains("#include <math.h>\n") {
+            ("mic headers", "#include <stdatomic.h>\n", "#include <stdatomic.h>\n")
+        } else {
+            ("mic headers", "#include <stdatomic.h>\n", "#include <math.h>\n#include <stdatomic.h>\n")
+        },
         (
             "mic volume scope",
             "object == kObjInput || object == kObjMic || object == kObjSource;",
@@ -3300,8 +3382,13 @@ fn patch_dns_bridge(src: &str) -> Result<String> {
     {
         return Err("unexpected iDroid DNS transports".into());
     }
-    let (udp, publisher) = udp.split_once("// Sets en0's service (lease)").ok_or("missing DNS service publisher")?;
-    if !publisher.contains("static void publish_service(void) {") || !publisher.contains("still_published(store") {
+    let (udp, publisher) = udp
+        .split_once("// Sets en0's service (lease)")
+        .or_else(|| udp.split_once("static bool store_matches("))
+        .ok_or("missing DNS service publisher")?;
+    if !publisher.contains("static void publish_service(void) {")
+        || !(publisher.contains("still_published(store") || publisher.contains("store_matches(store,"))
+    {
         return Err("unexpected iDroid DNS publisher".into());
     }
     // Drop the obsolete two-transport description while retaining the license and includes.
@@ -3342,8 +3429,11 @@ enum {{ kDnsHeader{udp}"#
     );
     out = replace_once(&out, "dev.idroid.dns.udp", oneios_phone::ikernel::DNS_UDP_MARKER, "UDP-only bridge marker")?;
     // reply() validates label boundaries and appends the root dot.
+    let resolve6 = resolver.contains("resolve_addresses(");
     let guard = if resolver.is_empty() {
         "if (!rcode && type == 1 && qclass == 1 && name_len) {"
+    } else if resolve6 {
+        "if (!rcode && qclass == kClassIN && name_len && (type == kTypeA || type == kTypeAAAA)) {"
     } else {
         "if (!rcode && qclass == kClassIN && name_len) {"
     };
@@ -3359,6 +3449,7 @@ enum {{ kDnsHeader{udp}"#
         "local DNS boundary",
     )?;
     // A lookup error is SERVFAIL. Zero addresses on success is NODATA.
+    // On a kernel without net.idroid.resolve6 (ENOENT), treat AAAA as NODATA rather than SERVFAIL.
     if resolver.is_empty() {
         out = replace_once(
             &out,
@@ -3367,6 +3458,19 @@ enum {{ kDnsHeader{udp}"#
       out[3] |= 2;  // SERVFAIL
       size = 0;
     }"#,
+            "DNS lookup failure",
+        )?;
+    } else if resolve6 {
+        out = replace_once(
+            &out,
+            "  if (sysctlbyname(key, addresses, &bytes, (void*)name, len) || bytes > capacity || bytes % width)\n    return 0;",
+            "  if (sysctlbyname(key, addresses, &bytes, (void*)name, len)) {\n    if (type == kTypeAAAA && errno == ENOENT) return 0;\n    return (size_t)-1;\n  }\n  if (bytes > capacity || bytes % width)\n    return (size_t)-1;",
+            "DNS resolver failure",
+        )?;
+        out = replace_once(
+            &out,
+            "size_t found = resolve_addresses(name, name_len, type, addresses);",
+            "size_t found = resolve_addresses(name, name_len, type, addresses);\n    if (found == (size_t)-1) { out[3] |= 2; found = 0; }",
             "DNS lookup failure",
         )?;
     } else {
@@ -3387,13 +3491,27 @@ enum {{ kDnsHeader{udp}"#
         "struct in_addr addr, mask, router;\n  int cellular;",
         "DNS lease",
     )?;
-    out = replace_once(
-        &out,
-        r#"    if (strcmp(i->ifa_name, "en0") || !i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+    if out.contains("if (i->ifa_addr->sa_family == AF_INET6)") {
+        out = replace_once(
+            &out,
+            r#"    if (strcmp(i->ifa_name, "en0") || !i->ifa_addr) continue;
+    if (i->ifa_addr->sa_family == AF_INET6) {
+      if (usable_ipv6(&((const struct sockaddr_in6*)i->ifa_addr)->sin6_addr)) has_ipv6 = true;
+      continue;
+    }
+    if (i->ifa_addr->sa_family != AF_INET) continue;
     lease->addr = ((struct sockaddr_in*)i->ifa_addr)->sin_addr;
+    if (!lease->addr.s_addr) continue;
     if (i->ifa_netmask) lease->mask = ((struct sockaddr_in*)i->ifa_netmask)->sin_addr;
     break;"#,
-        r#"    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_name) continue;
+            r#"    if (!i->ifa_addr || !i->ifa_name) continue;
+    if (i->ifa_addr->sa_family == AF_INET6) {
+      if (!strcmp(i->ifa_name, "en0") &&
+          usable_ipv6(&((const struct sockaddr_in6*)i->ifa_addr)->sin6_addr))
+        has_ipv6 = true;
+      continue;
+    }
+    if (i->ifa_addr->sa_family != AF_INET) continue;
     int cell = !strcmp(i->ifa_name, "pdp_ip0");
     if (!cell && strcmp(i->ifa_name, "en0")) continue;
     struct in_addr ip = ((struct sockaddr_in*)i->ifa_addr)->sin_addr;
@@ -3403,24 +3521,53 @@ enum {{ kDnsHeader{udp}"#
     lease->addr = ip;
     lease->mask = i->ifa_netmask ? ((struct sockaddr_in*)i->ifa_netmask)->sin_addr : (struct in_addr){0};
     if (!cell) break;"#,
-        "DNS interface selection",
-    )?;
+            "DNS interface selection",
+        )?;
+    } else {
+        out = replace_once(
+            &out,
+            r#"    if (strcmp(i->ifa_name, "en0") || !i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+    lease->addr = ((struct sockaddr_in*)i->ifa_addr)->sin_addr;
+    if (i->ifa_netmask) lease->mask = ((struct sockaddr_in*)i->ifa_netmask)->sin_addr;
+    break;"#,
+            r#"    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_name) continue;
+    int cell = !strcmp(i->ifa_name, "pdp_ip0");
+    if (!cell && strcmp(i->ifa_name, "en0")) continue;
+    struct in_addr ip = ((struct sockaddr_in*)i->ifa_addr)->sin_addr;
+    uint32_t v4 = ntohl(ip.s_addr);
+    if (!v4 || (v4 >> 24) == 127 || (v4 >> 16) == 0xa9fe || (v4 >> 28) >= 14) continue;
+    lease->cellular = cell;
+    lease->addr = ip;
+    lease->mask = i->ifa_netmask ? ((struct sockaddr_in*)i->ifa_netmask)->sin_addr : (struct in_addr){0};
+    if (!cell) break;"#,
+            "DNS interface selection",
+        )?;
+    }
     out = replace_once(
         &out,
         r#"if_nametoindex("en0")"#,
         r#"if_nametoindex(lease->cellular ? "pdp_ip0" : "en0")"#,
         "DNS gateway",
     )?;
-    // iDroid #2317 publishes the host's IPv4 resolvers from net.idroid.dns4. The Rust
-    // iKernel has no such sysctl, and lease.inc publishes the loopback bridge alone.
-    for (start, end) in [
-        ("struct DnsServers {", "// 1 for a complete lease"),
-        ("static CFArrayRef server_addresses(", "static CFDictionaryRef dictionary("),
+    // lease.inc defines struct DnsServers, read_host_dns4 and server_addresses.
+    // Remove only the duplicate upstream definitions while keeping PF_ROUTE/NECP/IPv6 helpers.
+    for (start, ends) in [
+        ("struct DnsServers {", &["static bool is_zero_netmask(", "// 1 for a complete lease"][..]),
+        ("static CFArrayRef server_addresses(", &["static CFDictionaryRef dictionary("][..]),
     ] {
         if let Some(from) = out.find(start) {
-            let to = out[from..].find(end).ok_or("missing end of an unused iDroid DNS helper")?;
+            let to = ends
+                .iter()
+                .find_map(|end| out[from..].find(end))
+                .ok_or("missing end of an unused iDroid DNS helper")?;
             out.replace_range(from..from + to, "");
         }
+    }
+    if out.contains("int read_lease(struct Lease* lease, unsigned necp_routed_ifindex)") {
+        out.push_str("#define ONEIOS_DNS_NECP_IFINDEX 1\n");
+    }
+    if out.contains("static CFArrayRef one_address(int family, const void* addr)") {
+        out.push_str("#define ONEIOS_DNS_IPV6_LEASE 1\n");
     }
     out.push_str(include_str!("../../../../../userland/ikernel-dns/lease.inc"));
     Ok(out)
@@ -4177,8 +4324,11 @@ pub(crate) fn plan_units(
                     let bin_name = format!("abi-{name}");
                     let mut extra_inputs = if abi_header.is_file() { vec![abi_header.clone()] } else { Vec::new() };
                     let mut flags = vec!["-O1".to_owned(), "-g".to_owned()];
-                    if name == "exec_pipe" {
+                    if matches!(name.as_str(), "exec_pipe" | "exec_cloexec") {
                         include_darwin27_fd_declarations(cache, &mut flags, &mut extra_inputs)?;
+                    }
+                    if name == "iomatch" {
+                        flags.extend(frameworks(["IOKit", "CoreFoundation"]));
                     }
                     units.push(GuestUnit {
                         cache_key: format!("abi-{name}"),
@@ -4287,11 +4437,13 @@ pub(crate) fn plan_mac_units(idroid_src: &Path, parts: &[GuestPart]) -> Result<V
             }
             GuestPart::MacInput => {
                 let src = require_file(&idroid_src.join("guest/panel/mac-input.c"))?;
+                let io_header = idroid_src.join("guest/panel/mac_input_io.h");
+                let extra_inputs = if io_header.is_file() { vec![io_header] } else { Vec::new() };
                 units.push(GuestUnit {
                     cache_key: "mac-input".into(),
                     label: "idroid-mac-input (macOS)".into(),
                     sources: vec![src],
-                    extra_inputs: vec![],
+                    extra_inputs,
                     entitlements: None,
                     plist_copy: None,
                     dest_rel: PathBuf::from("guest-mac/usr/libexec/idroid-mac-input"),
@@ -5123,13 +5275,27 @@ static void publish_service(void) { still_published(store); }
         let source = fs::read_to_string(path).unwrap();
         let patched = patch_dns_bridge(&source).unwrap();
         if source.contains("static bool localhost_name(") {
-            for token in [
-                "static bool localhost_name(",
-                "htonl(INADDR_LOOPBACK)",
-                "type == kTypeAAAA && local",
-                "found == (size_t)-1",
-            ] {
+            for token in ["static bool localhost_name(", "htonl(INADDR_LOOPBACK)", "found == (size_t)-1"] {
                 assert!(patched.contains(token), "{token}");
+            }
+            if source.contains("resolve_addresses(") {
+                for token in [
+                    "resolve_addresses(",
+                    "if (type == kTypeAAAA && errno == ENOENT) return 0;",
+                    "ONEIOS_DNS_NECP_IFINDEX",
+                    "ONEIOS_DNS_IPV6_LEASE",
+                    "parse_default_router(",
+                    "necp_result_routed_ifindex(",
+                    "read_ipv6_lease(",
+                    "one_prefix(",
+                ] {
+                    assert!(patched.contains(token), "{token}");
+                }
+                assert_eq!(patched.matches("struct DnsServers {").count(), 1);
+                assert_eq!(patched.matches("read_host_dns4(").count(), 2);
+                assert_eq!(patched.matches("server_addresses(").count(), 3);
+            } else {
+                assert!(patched.contains("type == kTypeAAAA && local"));
             }
         }
         assert!(!patched.contains("xpc_connection_t"));
@@ -5666,12 +5832,18 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
 
     #[test]
     fn test_extra_flags_matches_idroid_script() {
+        assert_eq!(test_extra_flags("bootfixes", None).unwrap(), ["-lobjc"]);
+        assert_eq!(
+            test_extra_flags("dnslookup", None).unwrap(),
+            ["-framework", "CoreFoundation", "-framework", "SystemConfiguration"]
+        );
         assert_eq!(
             test_extra_flags("surfaceport", None).unwrap(),
             ["-framework", "CoreFoundation", "-framework", "IOSurface"]
         );
         assert_eq!(test_extra_flags("metaldev", None).unwrap(), ["-framework", "Metal"]);
-        assert_eq!(test_extra_flags("metalpvrtc", None).unwrap(), ["-framework", "Metal"]);
+        assert_eq!(test_extra_flags("metalevent", None).unwrap(), ["-framework", "Metal"]);
+        assert_eq!(test_extra_flags("metalheap", None).unwrap(), ["-framework", "Metal"]);
         assert_eq!(
             test_extra_flags("motionattitude", None).unwrap(),
             ["-framework", "UIKit", "-framework", "CoreMotion", "-framework", "CoreLocation"]
@@ -6543,6 +6715,23 @@ int main(void) {
         assert!(!patched.contains("/dev/idroid-camera-ultrawide-stream"));
         assert!(patched.contains("/dev/idroid-camera-front-stream"));
         assert!(patched.contains("/dev/idroid-camera-stream"));
+        if raw.contains("static bool supports_zoom(") {
+            assert!(!patched.contains("static bool supports_zoom("));
+            assert!(!patched.contains("send_zoom_locked("));
+            assert!(!patched.contains("[state->stillZooms addObject:"));
+            assert!(patched.contains("if (state->control && state->hasStillOutput) {"));
+            assert!(patched.contains("CMIOVideoZoomFactor"));
+            assert!(patched.contains("torch_retains_request"));
+            assert!(patched.contains("state->torchRequestedLevel"));
+            assert!(patched.contains("fill_nv12(pixel, buf + 8, frameWidth, frameHeight, 1.0f, &cropW, &cropH)"));
+            assert!(
+                patched.contains("fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch, 1.0f, &cropW, &cropH)")
+            );
+        }
+        if raw.contains("torch_poll_wait(") {
+            assert!(patched.contains("torch_poll_wait("));
+            assert!(patched.contains("torch_poll_until("));
+        }
         if raw.contains("VideoMaxIntegrationTime") {
             assert!(patched.contains("VideoMaxIntegrationTime"));
         }
@@ -6676,6 +6865,36 @@ int main(void) {
     }
 
     #[test]
+    fn upstream_audio_and_installer_patch_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let audio = root.join("external/ikernel-oneios/guest/audio/idroid_audio.c");
+        if audio.is_file() {
+            let raw = fs::read_to_string(&audio).unwrap();
+            let patched = patch_audio_mic(&patch_audio_driver(&raw).unwrap()).unwrap();
+            assert_eq!(patched.matches("#include <math.h>\n").count(), 1);
+            assert!(patched.contains("gSpeakerFormat = kStereoFormat;"));
+            assert!(patched.contains("speaker_record("));
+            assert!(patched.contains("kObjMicVolume"));
+            assert!(patched.contains("mic_gain((int16_t*)mainBuffer"));
+            assert!(patched.contains("!mic_fd_linked(dem)"));
+            assert!(patched.contains("gStoppedHostTime[kInput] = mach_absolute_time();"));
+            assert!(patched.contains("gHapticWriters"));
+        }
+        let installer = root.join("external/ikernel-oneios/guest/installer/idroid-installd.m");
+        if installer.is_file() {
+            let cache = std::env::temp_dir().join(format!("oneios-inst-patch-{}", std::process::id()));
+            let _cleanup = job::temp(&cache);
+            let dst = prepare_installer(&cache, &installer).unwrap();
+            let code = fs::read_to_string(dst).unwrap();
+            assert!(code.contains("org.oneios.installer.receipt"));
+            assert!(code.contains("kern.oneios_jailbreak"));
+            assert!(code.contains("/Library/OneiOSInbox"));
+            assert!(!code.contains("/Media/iDroidInbox"));
+            assert!(code.contains("#include \"install_choice.h\""));
+        }
+    }
+
+    #[test]
     fn unit_stamp_changes_when_inputs_or_toolchain_change() {
         let dir = std::env::temp_dir().join(format!("oneios-ikernel-guest-stamp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -6722,6 +6941,7 @@ int main(void) {
             ("guest/dns/idroid-dns.c", "// dns\n"),
             ("guest/dns/idroid-dns.entitlements", "<plist><dict/></plist>"),
             ("guest/panel/mac-input.c", "// mac-input\n"),
+            ("guest/panel/mac_input_io.h", "// mac-input io\n"),
         ] {
             let p = dir.join(rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -6751,6 +6971,7 @@ int main(void) {
         assert_eq!(input.cache_key, "mac-input");
         assert_eq!(input.dest_rel, Path::new("guest-mac/usr/libexec/idroid-mac-input"));
         assert_eq!(input.expected_arch, "arm64");
+        assert_eq!(input.extra_inputs, [dir.join("guest/panel/mac_input_io.h")]);
 
         let _ = fs::remove_dir_all(&dir);
     }

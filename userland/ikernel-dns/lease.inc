@@ -12,7 +12,13 @@
 #endif
 #define OWNER CFSTR("OneiOSHostLease")
 #define SETUP_PATTERN "^" SETUP_PREFIX "[^/]+/(Interface|IPv4|DNS)$"
+#ifdef ONEIOS_DNS_IPV6_LEASE
+#define STATE_PATTERN "^" STATE_PREFIX "([[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}|dev[.]idroid[.]en0)/(IPv4|IPv6|DNS)$"
+static CFArrayRef lease_v4_address(struct in_addr addr) { return one_address(AF_INET, &addr); }
+#else
 #define STATE_PATTERN "^" STATE_PREFIX "([[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}|dev[.]idroid[.]en0)/(IPv4|DNS)$"
+static CFArrayRef lease_v4_address(struct in_addr addr) { return one_address(addr); }
+#endif
 
 struct DnsServers {
   size_t count;
@@ -96,8 +102,12 @@ invalid:
 }
 
 static int bridge_value(CFStringRef key, CFTypeRef value) {
-  // Pre-upgrade versions owned the two exact fallback keys without a marker.
-  return CFEqual(key, CFSTR(SERVICE_KEY "IPv4")) || CFEqual(key, CFSTR(SERVICE_KEY "DNS")) ||
+  // Pre-upgrade versions owned the fallback keys without a marker.
+  return CFEqual(key, CFSTR(SERVICE_KEY "IPv4")) ||
+#ifdef ONEIOS_DNS_IPV6_LEASE
+         CFEqual(key, CFSTR(SERVICE_KEY "IPv6")) ||
+#endif
+         CFEqual(key, CFSTR(SERVICE_KEY "DNS")) ||
          property(value, OWNER) == kCFBooleanTrue;
 }
 
@@ -126,10 +136,61 @@ static void plan_lease(CFDictionaryRef snapshot, const struct Lease* lease, cons
   if (id) {
     CFStringRef ip_key = service_key(CFSTR(STATE_PREFIX), id, CFSTR("IPv4"));
     CFStringRef dns_key = service_key(CFSTR(STATE_PREFIX), id, CFSTR("DNS"));
+#ifdef ONEIOS_DNS_IPV6_LEASE
+    if (!lease->addr.s_addr && lease->prefix6 > 0) {
+      CFStringRef v6_key = service_key(CFSTR(STATE_PREFIX), id, CFSTR("IPv6"));
+      CFTypeRef v6_cur = CFDictionaryGetValue(snapshot, v6_key);
+      if (!v6_cur || bridge_value(v6_key, v6_cur)) {
+        CFArrayRef addresses = one_address(AF_INET6, &lease->addr6);
+        CFArrayRef masks = one_prefix(lease->prefix6);
+        const void* v6_keys[] = {OWNER, CFSTR("Addresses"), CFSTR("PrefixLength"),
+                                 CFSTR("InterfaceName"), CFSTR("Router")};
+        const void* v6_values[] = {kCFBooleanTrue, addresses, masks,
+                                   CFSTR("en0"), CFArrayGetValueAtIndex(addresses, 0)};
+        CFDictionaryRef ipv6 = dictionary(v6_keys, v6_values, 5);
+        CFTypeRef existing = dns ? CFDictionaryGetValue(snapshot, dns_key) : NULL;
+        int mirror_private = dns && !CFEqual(id, CFSTR(FALLBACK_ID)) &&
+                             (!existing || bridge_value(dns_key, existing));
+        if (mirror_private) {
+          const void* scoped_keys[] = {OWNER, CFSTR("Addresses"), CFSTR("PrefixLength"),
+                                       CFSTR("InterfaceName"), CFSTR("Router"), CFSTR("PrimaryRank")};
+          const void* scoped_values[] = {kCFBooleanTrue, addresses, masks,
+                                         CFSTR("en0"), CFArrayGetValueAtIndex(addresses, 0), CFSTR("Never")};
+          CFDictionaryRef scoped_ipv6 = dictionary(scoped_keys, scoped_values, 6);
+          CFDictionarySetValue(changes->set, v6_key, scoped_ipv6);
+          CFRelease(scoped_ipv6);
+        } else {
+          CFDictionarySetValue(changes->set, v6_key, ipv6);
+        }
+        CFRelease(masks);
+        CFRelease(addresses);
+        if (dns) {
+          CFArrayRef servers = server_addresses(NULL);
+          const void* keys[] = {OWNER, CFSTR("ServerAddresses")};
+          const void* values[] = {kCFBooleanTrue, servers};
+          CFDictionaryRef resolver = dictionary(keys, values, 2);
+          CFDictionarySetValue(changes->set, dns_key, resolver);
+          if (mirror_private) {
+            CFDictionarySetValue(changes->set, CFSTR(SERVICE_KEY "IPv6"), ipv6);
+            CFDictionarySetValue(changes->set, CFSTR(SERVICE_KEY "DNS"), resolver);
+          }
+          CFRelease(resolver);
+          CFRelease(servers);
+        }
+        CFRelease(ipv6);
+      }
+      CFRelease(v6_key);
+      CFRelease(dns_key);
+      CFRelease(ip_key);
+      CFRelease(id);
+      CFDictionaryApplyFunction(snapshot, reconcile, changes);
+      return;
+    }
+#endif
     CFTypeRef ip = CFDictionaryGetValue(snapshot, ip_key);
     if (!ip || bridge_value(ip_key, ip)) {
-      CFArrayRef addresses = one_address(lease->addr), masks = one_address(lease->mask);
-      CFArrayRef router = one_address(lease->router);
+      CFArrayRef addresses = lease_v4_address(lease->addr), masks = lease_v4_address(lease->mask);
+      CFArrayRef router = lease_v4_address(lease->router);
       const void* ip_keys[] = {OWNER, CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("InterfaceName"), CFSTR("Router")};
       const void* ip_values[] = {kCFBooleanTrue, addresses, masks,
           lease->cellular ? CFSTR("pdp_ip0") : CFSTR("en0"), CFArrayGetValueAtIndex(router, 0)};
@@ -385,6 +446,9 @@ static int publish_proxy(SCDynamicStoreRef store) {
 
 // A single serial queue owns the session, changes and recovery timer.
 static SCDynamicStoreRef current_store;
+#ifdef ONEIOS_DNS_NECP_IFINDEX
+static unsigned current_necp_routed_ifindex;
+#endif
 static void refresh(SCDynamicStoreRef store, CFArrayRef keys, void* context) {
   (void)keys;
   (void)context;
@@ -395,11 +459,15 @@ static void refresh(SCDynamicStoreRef store, CFArrayRef keys, void* context) {
   (void)publish_proxy(store);
 #endif
   struct Lease now;
+#ifdef ONEIOS_DNS_NECP_IFINDEX
+  int up = read_lease(&now, current_necp_routed_ifindex);
+#else
   int up = read_lease(&now);
+#endif
   if (up < 0) return;  // No snapshot. Preserve the last working lease.
   struct DnsServers dns;
   memset(&dns, 0, sizeof dns);
-  if (up) read_host_dns4(&dns);
+  if (up && now.addr.s_addr) read_host_dns4(&dns);
   const void* patterns[] = {CFSTR(SETUP_PATTERN), CFSTR(STATE_PATTERN)};
   CFArrayRef query = CFArrayCreate(NULL, patterns, 2, &kCFTypeArrayCallBacks);
   CFDictionaryRef snapshot = store_snapshot(store, NULL, query);
@@ -431,10 +499,17 @@ static void publish_service(void) {
       if (!current_store) return;
       // Do not subscribe to our own service writes. Keep the existing recovery
       // interval for lost notifications, configd restarts and route-only changes.
-      const void* keys[] = {CFSTR("State:/Network/Interface/en0/IPv4"), CFSTR("State:/Network/Interface/en0/Link"),
-          CFSTR("State:/Network/Interface/en0/IPConfigurationBusy"), CFSTR("State:/Network/Interface/pdp_ip0/IPv4")};
+      const void* keys[] = {
+          CFSTR("State:/Network/Interface/en0/IPv4"),
+#ifdef ONEIOS_DNS_IPV6_LEASE
+          CFSTR("State:/Network/Interface/en0/IPv6"),
+#endif
+          CFSTR("State:/Network/Interface/en0/Link"),
+          CFSTR("State:/Network/Interface/en0/IPConfigurationBusy"),
+          CFSTR("State:/Network/Interface/pdp_ip0/IPv4"),
+      };
       const void* pattern = CFSTR(SETUP_PATTERN);
-      CFArrayRef watch = CFArrayCreate(NULL, keys, 4, &kCFTypeArrayCallBacks);
+      CFArrayRef watch = CFArrayCreate(NULL, keys, (CFIndex)(sizeof keys / sizeof keys[0]), &kCFTypeArrayCallBacks);
       CFArrayRef setup = CFArrayCreate(NULL, &pattern, 1, &kCFTypeArrayCallBacks);
       if (store_watch(current_store, watch, setup)) store_schedule(current_store, queue);
       CFRelease(watch);
@@ -461,7 +536,11 @@ static void publish_service(void) {
           int result = -1;
           if (buf) {
             while ((result = necp_client_action(necp_fd, 16 /* COPY_UPDATED_RESULT */, client_id,
-                                                sizeof client_id, buf, 65536)) > 0) {}
+                                                sizeof client_id, buf, 65536)) > 0) {
+#ifdef ONEIOS_DNS_NECP_IFINDEX
+              current_necp_routed_ifindex = necp_result_routed_ifindex(buf, (size_t)result);
+#endif
+            }
             free(buf);
           }
           // A failed copy leaves the descriptor readable. Stop watching it so
