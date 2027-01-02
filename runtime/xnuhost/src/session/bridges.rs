@@ -1787,8 +1787,6 @@ mod uplink_tests {
     }
 }
 
-/// Keep existing job choices and expose hardware only to the guest telephony stack.
-/// Existing activation, signing and sandbox decisions are not involved.
 #[cfg(test)]
 mod media_pool_dma_tests {
     use super::{media_pool_dma_segments_with, MediaPool};
@@ -1842,6 +1840,8 @@ mod media_pool_dma_tests {
     }
 }
 
+/// Keep existing job choices and expose hardware only to the guest telephony stack.
+/// Existing activation, signing and sandbox decisions are not involved.
 fn native_cellular_args(boot_args: &str) -> Option<String> {
     const JOBS: &[&str] =
         &["com.apple.imagent", "com.apple.StatusKitAgent", "com.apple.cmfsyncagent", "com.apple.carkitd"];

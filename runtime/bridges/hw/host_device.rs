@@ -1800,6 +1800,27 @@ mod tests {
     }
 
     #[test]
+    fn galaxy_a55_selects_xclipse_chunked_memory_and_media_defaults() {
+        let (row, why) = host_match(&facts("SM-A556E", "a55x", "s5e8845", "s5e8845"))
+            .expect("Galaxy A55's model, codename, platform and SoC must match");
+        assert_eq!(row.name, "galaxy-a55");
+        assert_eq!(why, "ro.product.model=SM-A556E");
+        assert!(!row.takeover);
+        for setting in [
+            "gpu=auto",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "ram-heap=1",
+            "encoder=auto",
+            "decoder=auto",
+        ] {
+            assert!(row.config.contains(&setting), "Galaxy A55 is missing {setting}");
+        }
+    }
+
+    #[test]
     fn redmagic_requires_the_reported_tuple() {
         let mut f = facts("NX809J", "NX809J", "canoe", "SM8850");
         let lookup = |f: &HostFacts| host_match(f).map(|(row, _)| row);

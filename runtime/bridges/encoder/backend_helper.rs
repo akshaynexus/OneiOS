@@ -226,6 +226,7 @@ impl Shared {
             if segment.fd < 0 || segment.size == 0 || segment.offset % page != 0 || segment.size % page != 0 {
                 return Err(libc::EINVAL);
             }
+            segment.offset.checked_add(segment.size).ok_or(libc::EOVERFLOW)?;
             let next = logical.checked_add(segment.size).ok_or(libc::EOVERFLOW)?;
             payload.extend_from_slice(&PoolSegment { fd_offset: segment.offset, pool_offset: logical, bytes: segment.size }.encode());
             // SAFETY: xnuhost owns each RAM descriptor for the helper's lifetime.
