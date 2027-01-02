@@ -71,7 +71,6 @@ fn decode_backend(pool: PoolMem, link: &Link) -> Box<dyn DecodeBackend> {
 /// ENC_MSG_POOL arrives immediately after HELLO. Each SCM_RIGHTS descriptor backs one page-aligned logical range;
 /// the reserved virtual mapping makes several DMA-BUF chunks appear as one contiguous MediaCodec pool.
 fn receive_pool(socket: &File, link: &Link) -> Option<PoolMem> {
-    const MAX_POOL_BYTES: u64 = 512 << 20;
     let mut header = EncMsg::default();
     let got = match xh_core::fd::recv_with_fds(socket.as_fd(), header.as_bytes_mut(), MAX_POOL_SEGMENTS, libc::MSG_WAITALL) {
         Ok(got) => got,
@@ -87,7 +86,12 @@ fn receive_pool(socket: &File, link: &Link) -> Option<PoolMem> {
         say(link, true, "decoder: empty media pool has descriptors or a table"); return None;
     }
     let expected_len = count.checked_mul(PoolSegment::LEN)?;
-    if size > MAX_POOL_BYTES || count == 0 || count > MAX_POOL_SEGMENTS || header.len as usize != expected_len || got.fds.len() != count {
+    if size > MAX_POOL_BYTES
+        || count == 0
+        || count > MAX_POOL_SEGMENTS
+        || header.len as usize != expected_len
+        || got.fds.len() != count
+    {
         say(link, true, &format!("decoder: invalid pool descriptor table ({} bytes, {count} segments, {} fds)", size, got.fds.len()));
         return None;
     }

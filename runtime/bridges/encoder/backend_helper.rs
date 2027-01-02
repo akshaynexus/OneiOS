@@ -214,13 +214,16 @@ impl Shared {
     fn send_pool(&self, to: &UnixStream) -> Result<(), i32> {
         let pool = lock(&self.pool).clone();
         let (size, segments) = pool.map_or_else(|| (0, Vec::new()), |p| (p.size, p.segments));
-        if segments.len() > MAX_POOL_SEGMENTS || (size == 0) != segments.is_empty() { return Err(libc::EINVAL); }
+        if segments.len() > MAX_POOL_SEGMENTS || size > MAX_POOL_BYTES || (size == 0) != segments.is_empty() {
+            return Err(libc::EINVAL);
+        }
+        let page = xh_core::sys::page_size();
+        if page == 0 { return Err(libc::EINVAL); }
         let mut payload = Vec::with_capacity(segments.len() * PoolSegment::LEN);
         let mut fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(segments.len());
         let mut logical = 0u64;
         for segment in &segments {
-            let page = xh_core::sys::page_size();
-            if page == 0 || segment.fd < 0 || segment.size == 0 || segment.offset % page != 0 || segment.size % page != 0 {
+            if segment.fd < 0 || segment.size == 0 || segment.offset % page != 0 || segment.size % page != 0 {
                 return Err(libc::EINVAL);
             }
             let next = logical.checked_add(segment.size).ok_or(libc::EOVERFLOW)?;
