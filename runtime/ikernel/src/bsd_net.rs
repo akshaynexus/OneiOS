@@ -1225,7 +1225,11 @@ fn parse_resolv_conf_nameserver(line: &[u8]) -> Option<&[u8]> {
     (end > 0).then_some(&rest[..end])
 }
 
-fn dns_build_query(host: &[u8], txid: u16, pkt: &mut [u8; 512]) -> Option<usize> {
+fn is_ipv6_link_scoped(addr: &[u8]) -> bool {
+    addr.len() >= 2 && addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80
+}
+
+fn dns_build_query_type(host: &[u8], txid: u16, qtype: u8, pkt: &mut [u8; 512]) -> Option<usize> {
     pkt[..12].fill(0);
     pkt[0] = (txid >> 8) as u8;
     pkt[1] = (txid & 0xff) as u8;
@@ -1246,10 +1250,15 @@ fn dns_build_query(host: &[u8], txid: u16, pkt: &mut [u8; 512]) -> Option<usize>
     }
     pkt[qlen] = 0;
     pkt[qlen + 1] = 0;
-    pkt[qlen + 2] = 1; // QTYPE = A
+    pkt[qlen + 2] = qtype; // QTYPE = A (1) or AAAA (28)
     pkt[qlen + 3] = 0;
     pkt[qlen + 4] = 1; // QCLASS = IN
     Some(qlen + 5)
+}
+
+#[cfg(test)]
+fn dns_build_query(host: &[u8], txid: u16, pkt: &mut [u8; 512]) -> Option<usize> {
+    dns_build_query_type(host, txid, 1, pkt)
 }
 
 fn dns_skip_name(buf: &[u8], mut off: usize) -> usize {
@@ -1315,7 +1324,9 @@ enum DnsOutcome {
     RetryNext,          // malformed, TC, SERVFAIL, REFUSED, etc.
 }
 
-fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) -> DnsOutcome {
+fn dns_parse_response_family(family: c_int, pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) -> DnsOutcome {
+    let want_type: u16 = if family == AF_INET6 { 28 } else { 1 };
+    let width: usize = if family == AF_INET6 { 16 } else { 4 };
     if resp.len() < 12 {
         return DnsOutcome::RetryNext;
     }
@@ -1357,13 +1368,13 @@ fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) 
         if off + rdlen > resp.len() {
             return DnsOutcome::RetryNext;
         }
-        if rtype == 1 && rclass == 1 {
-            if rdlen != 4 {
+        if rtype == want_type && rclass == 1 {
+            if rdlen != width {
                 return DnsOutcome::RetryNext;
             }
-            if written + 4 <= out.len() {
-                out[written..written + 4].copy_from_slice(&resp[off..off + 4]);
-                written += 4;
+            if !(family == AF_INET6 && is_ipv6_link_scoped(&resp[off..off + width])) && written + width <= out.len() {
+                out[written..written + width].copy_from_slice(&resp[off..off + width]);
+                written += width;
             }
         }
         off += rdlen;
@@ -1375,6 +1386,11 @@ fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) 
     } else {
         DnsOutcome::AuthoritativeEmpty
     }
+}
+
+#[cfg(test)]
+fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) -> DnsOutcome {
+    dns_parse_response_family(AF_INET, pkt, resp, out, len)
 }
 
 fn dns_server(token: &[u8]) -> Option<SocketAddr> {
@@ -1698,27 +1714,43 @@ fn dns_exchange_for(server: SocketAddr, query: &[u8], resp: &mut [u8], budget: s
     }
 }
 
-fn resolve4_linux_dns(
+fn resolve_linux_dns(
+    family: c_int,
     mut name: &[u8],
     out: &mut [u8],
     servers: &[SocketAddr],
     mut exchange: impl FnMut(SocketAddr, &[u8], &mut [u8]) -> Option<usize>,
 ) -> Option<usize> {
+    let qtype: u8 = if family == AF_INET6 { 28 } else { 1 };
+    let width: usize = if family == AF_INET6 { 16 } else { 4 };
     // A fully qualified name can have a final dot after its 253 characters.
     if let Some(stripped) = name.strip_suffix(b".") {
         name = stripped;
     }
-    if out.len() < 4 || name.is_empty() || name.len() > 253 {
+    if out.len() < width || name.is_empty() || name.len() > 253 {
         return None;
     }
     if name.eq_ignore_ascii_case(b"localhost") {
-        out[..4].copy_from_slice(&[127, 0, 0, 1]);
-        return Some(4);
+        if family == AF_INET6 {
+            out[..16].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        } else {
+            out[..4].copy_from_slice(&[127, 0, 0, 1]);
+        }
+        return Some(width);
     }
     let host_str = core::str::from_utf8(name).ok();
-    if let Some(v4) = host_str.and_then(|s| s.parse::<Ipv4Addr>().ok()) {
-        out[..4].copy_from_slice(&v4.octets());
-        return Some(4);
+    if family == AF_INET {
+        if let Some(v4) = host_str.and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+            out[..4].copy_from_slice(&v4.octets());
+            return Some(4);
+        }
+    } else if let Some(v6) = host_str.and_then(|s| s.parse::<Ipv6Addr>().ok()) {
+        let octets = v6.octets();
+        if is_ipv6_link_scoped(&octets) {
+            return Some(0);
+        }
+        out[..16].copy_from_slice(&octets);
+        return Some(16);
     }
 
     if servers.is_empty() {
@@ -1729,13 +1761,13 @@ fn resolve4_linux_dns(
         return None;
     }
     let mut pkt = [0u8; 512];
-    let qlen = dns_build_query(name, u16::from_ne_bytes(txid_bytes), &mut pkt)?;
+    let qlen = dns_build_query_type(name, u16::from_ne_bytes(txid_bytes), qtype, &mut pkt)?;
     let query = &pkt[..qlen];
     for &server in servers {
         let mut resp = [0u8; 512];
         let Some(n) = exchange(server, query, &mut resp) else { continue };
         let mut written = 0;
-        match dns_parse_response(query, &resp[..n], out, &mut written) {
+        match dns_parse_response_family(family, query, &resp[..n], out, &mut written) {
             DnsOutcome::Answers | DnsOutcome::AuthoritativeEmpty => return Some(written),
             DnsOutcome::RetryNext => {}
         }
@@ -1743,14 +1775,24 @@ fn resolve4_linux_dns(
     None
 }
 
+#[cfg(test)]
+fn resolve4_linux_dns(
+    name: &[u8],
+    out: &mut [u8],
+    servers: &[SocketAddr],
+    exchange: impl FnMut(SocketAddr, &[u8], &mut [u8]) -> Option<usize>,
+) -> Option<usize> {
+    resolve_linux_dns(AF_INET, name, out, servers, exchange)
+}
+
 // Parse a connected Android dnsproxyd stream after sending a getaddrinfo query.
 // Presence, flags, family, type, protocol, address length, and canon_len are big-endian;
-// the sockaddr payload itself is native. Drains ai_canonname and non-IPv4 records cleanly.
-unsafe fn query_dnsproxyd_stream(fd: c_int, name: &[u8], stage: &mut [u8]) -> Option<usize> {
+// the sockaddr payload itself is native. Drains ai_canonname and records of the other family cleanly.
+unsafe fn query_dnsproxyd_stream_family(fd: c_int, name: &[u8], stage: &mut [u8], family: c_int) -> Option<usize> {
     let mut query = Vec::with_capacity(name.len() + 32);
     query.extend_from_slice(b"getaddrinfo ");
     query.extend_from_slice(name);
-    query.extend_from_slice(b" ^ 0 2 1 6 0\0");
+    query.extend_from_slice(format!(" ^ 0 {family} 1 6 0\0").as_bytes());
     let recv_exact = |dst: &mut [u8]| -> bool {
         let mut got = 0usize;
         while got < dst.len() {
@@ -1814,7 +1856,17 @@ unsafe fn query_dnsproxyd_stream(fd: c_int, name: &[u8], stage: &mut [u8]) -> Op
         if canon_len > 1024 || (canon_len != 0 && !discard_exact(canon_len)) {
             break;
         }
-        if addr_len >= size_of::<sockaddr_in>() && c_int::from(sa.ss_family) == AF_INET && written + 4 <= stage.len() {
+        if c_int::from(sa.ss_family) != family {
+            continue;
+        }
+        if family == AF_INET6 && addr_len >= size_of::<sockaddr_in6>() && written + 16 <= stage.len() {
+            let sin6 = &*ptr::from_ref(&sa).cast::<sockaddr_in6>();
+            if is_ipv6_link_scoped(&sin6.sin6_addr.s6_addr) {
+                continue;
+            }
+            stage[written..written + 16].copy_from_slice(&sin6.sin6_addr.s6_addr);
+            written += 16;
+        } else if family == AF_INET && addr_len >= size_of::<sockaddr_in>() && written + 4 <= stage.len() {
             let sin = &*ptr::from_ref(&sa).cast::<sockaddr_in>();
             stage[written..written + 4].copy_from_slice(&sin.sin_addr.s_addr.to_ne_bytes());
             written += 4;
@@ -1823,7 +1875,12 @@ unsafe fn query_dnsproxyd_stream(fd: c_int, name: &[u8], stage: &mut [u8]) -> Op
     Some(written)
 }
 
-unsafe fn resolve4_android_dnsproxyd(name: &[u8], out: &mut [u8]) -> Option<usize> {
+#[cfg(test)]
+unsafe fn query_dnsproxyd_stream(fd: c_int, name: &[u8], stage: &mut [u8]) -> Option<usize> {
+    query_dnsproxyd_stream_family(fd, name, stage, AF_INET)
+}
+
+unsafe fn resolve_android_dnsproxyd(family: c_int, name: &[u8], out: &mut [u8]) -> Option<usize> {
     let fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if fd < 0 {
         return None;
@@ -1838,7 +1895,7 @@ unsafe fn resolve4_android_dnsproxyd(name: &[u8], out: &mut [u8]) -> Option<usiz
         close(fd);
         return None;
     }
-    let written = query_dnsproxyd_stream(fd, name, out).unwrap_or(0);
+    let written = query_dnsproxyd_stream_family(fd, name, out, family).unwrap_or(0);
     close(fd);
     Some(written)
 }
@@ -1867,7 +1924,7 @@ fn resolve4_with(
     direct(out, selected)
 }
 
-pub fn resolve4(a: &[u64]) -> Sys {
+fn resolve_address(a: &[u64], family: c_int) -> Sys {
     use crate::bsd_sysctl::{copy_in, copy_out};
     if a[5] == 0 || a[5] > 254 {
         return Sys::fail(d::EINVAL_);
@@ -1896,18 +1953,41 @@ pub fn resolve4(a: &[u64]) -> Sys {
     if !vm::range_in_guest(a[2], cap as u64) {
         return Sys::fail(d::EFAULT_);
     }
-    // Short-circuit IPv4 literals (with or without trailing root dot) without opening sockets.
+    // Short-circuit address literals (with or without trailing root dot) without opening sockets.
     let trimmed = name.strip_suffix(b".").unwrap_or(name);
-    if let Some(v4) = core::str::from_utf8(trimmed).ok().and_then(|s| s.parse::<Ipv4Addr>().ok()) {
-        if cap >= 4 {
-            let out_len = 4usize;
-            if !copy_out(a[2], v4.octets().as_ptr().cast(), 4)
-                || !copy_out(a[3], ptr::from_ref(&out_len).cast(), size_of::<usize>())
-            {
-                return Sys::fail(d::EFAULT_);
+    if let Ok(text) = core::str::from_utf8(trimmed) {
+        if family == AF_INET {
+            if let Ok(v4) = text.parse::<Ipv4Addr>() {
+                if cap >= 4 {
+                    let out_len = 4usize;
+                    if !copy_out(a[2], v4.octets().as_ptr().cast(), 4)
+                        || !copy_out(a[3], ptr::from_ref(&out_len).cast(), size_of::<usize>())
+                    {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                }
+                return Sys::ok(0);
+            }
+            if text.parse::<Ipv6Addr>().is_ok() {
+                return Sys::ok(0);
+            }
+        } else {
+            if let Ok(v6) = text.parse::<Ipv6Addr>() {
+                let octets = v6.octets();
+                if !is_ipv6_link_scoped(&octets) && cap >= 16 {
+                    let out_len = 16usize;
+                    if !copy_out(a[2], octets.as_ptr().cast(), 16)
+                        || !copy_out(a[3], ptr::from_ref(&out_len).cast(), size_of::<usize>())
+                    {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                }
+                return Sys::ok(0);
+            }
+            if text.parse::<Ipv4Addr>().is_ok() {
+                return Sys::ok(0);
             }
         }
-        return Sys::ok(0);
     }
     let mut stage = [0u8; 256];
     let stage_cap = cap.min(stage.len());
@@ -1917,10 +1997,10 @@ pub fn resolve4(a: &[u64]) -> Sys {
         name,
         &mut stage[..stage_cap],
         selected.as_deref(),
-        |out| unsafe { resolve4_android_dnsproxyd(name, out) },
+        |out| unsafe { resolve_android_dnsproxyd(family, name, out) },
         |out, selected| {
             let servers = dns_servers(selected, Path::new(OsStr::from_bytes(path::root().to_bytes())));
-            resolve4_linux_dns(name, out, &servers, dns_exchange)
+            resolve_linux_dns(family, name, out, &servers, dns_exchange)
         },
     ) else {
         // The length was cleared before the lookup. A transient upstream failure
@@ -1934,6 +2014,14 @@ pub fn resolve4(a: &[u64]) -> Sys {
         return Sys::fail(d::EFAULT_);
     }
     Sys::ok(0)
+}
+
+pub fn resolve4(a: &[u64]) -> Sys {
+    resolve_address(a, AF_INET)
+}
+
+pub fn resolve6(a: &[u64]) -> Sys {
+    resolve_address(a, AF_INET6)
 }
 
 #[repr(C)]
@@ -2504,6 +2592,13 @@ impl Address {
             }
             let mut host = path::root().to_bytes().to_vec();
             host.extend_from_slice(before_nul(&resolved));
+            // A socket address names a file the caller creates (bind) or opens (connect), so the
+            // policy every other path-taking call asks applies to it too.
+            if let Ok(host_cstr) = CString::new(host.as_slice()) {
+                if crate::bsd::sandbox::host_path_denied(&host_cstr, for_bind) {
+                    return d::EPERM_;
+                }
+            }
             if let Some(len) = set_unix_path(un, &host) {
                 self.len = len;
                 return 0;
@@ -7121,6 +7216,7 @@ mod tests {
     #[test]
     fn recvmsg_copy_fault_closes_undelivered_rights() {
         use std::os::fd::AsRawFd;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
         with_guest_page(|header_page| {
             with_guest_page(|data| unsafe {
@@ -7157,6 +7253,9 @@ mod tests {
                         Sys::fail(d::EFAULT_)
                     );
                     // The pipe reaches EOF only after the last copy of the write end is closed.
+                    // Wait briefly for any concurrent Command::new() child's CLOEXEC close.
+                    let mut pfd = libc::pollfd { fd: pipe[0], events: libc::POLLIN, revents: 0 };
+                    let _ = libc::poll(&raw mut pfd, 1, 500);
                     let mut byte = 0u8;
                     assert_eq!(read(pipe[0], ptr::from_mut(&mut byte).cast(), 1), 0);
                     close(pipe[0]);

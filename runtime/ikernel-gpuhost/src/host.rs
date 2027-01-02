@@ -19,12 +19,12 @@ use crate::gpulink;
 use crate::rgfx::{
     block_grant, block_release, bytes, get, get32, message, object_destroy, rgfx_context_base, rgfx_context_slots_give,
     rgfx_context_slots_take, rgfx_context_units_for, rgfx_id_chunk_grant, rgfx_id_chunks_hand,
-    rgfx_port_ids_in_context, rgfx_queue_flags_granted, rgfx_queue_flags_sent, rgfx_queue_publish, rgfx_region_spans,
-    rgfx_shared_event_import_message, rgfx_shared_event_name_message, rgfx_shared_event_unname_message,
-    rgfx_submit_admitted, rgfx_submit_batch_size, rgfx_submit_destroys_behind, rgfx_submit_is_pipeline_create,
-    rgfx_submit_routes_queue_destroy, set, IdOwners, PublishRing, RgfxContextSlots, RgfxRegionSpan,
-    K_RGFX_CONTEXT_SLOTS_EMPTY, K_RGFX_MAX_REGION_SPANS, RGFX_FEATURE_COMMIT_ORDER, RGFX_FEATURE_SURFACE_ORDER,
-    RGFX_FEATURE_UNSHARED_QUEUES,
+    rgfx_queue_flags_granted, rgfx_queue_flags_sent, rgfx_queue_publish, rgfx_region_spans,
+    rgfx_shared_event_ids_in_context, rgfx_shared_event_import_message, rgfx_shared_event_name_message,
+    rgfx_shared_event_unname_message, rgfx_submit_admitted, rgfx_submit_batch_size, rgfx_submit_destroys_behind,
+    rgfx_submit_is_pipeline_create, rgfx_submit_routes_queue_destroy, set, IdOwners, PublishRing, RgfxContextSlots,
+    RgfxRegionSpan, K_RGFX_CONTEXT_SLOTS_EMPTY, K_RGFX_MAX_REGION_SPANS, RGFX_FEATURE_COMMIT_ORDER,
+    RGFX_FEATURE_SURFACE_ORDER, RGFX_FEATURE_UNSHARED_QUEUES,
 };
 use crate::rvg::{
     self, Rvg, RvgGraphicsCallbacks, RvgGraphicsDevice, RvgGraphicsDeviceConfig, RvgMemoryMap, RvgMemoryRange,
@@ -1474,6 +1474,8 @@ impl Host {
         }
         if ram_size != 0 {
             config.memory_map = &ram_map;
+            // ram_map holds only the IOSurface RAM slab, not the guest's full RAM (no VM).
+            config.memory_map_is_partial = 1;
             // One entry for the one MAP_SHARED range, live through device_create. Reims duplicates the fd
             // and can import the pages of each surface on demand, subject to its Vulkan coherence checks.
             config.memory_files = ram_file.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
@@ -2935,7 +2937,11 @@ impl Host {
                 rp.out[1] = kRgfxKextFeatureZeroedBlocks
                     | kRgfxKextFeatureContextSpan
                     | self.batch_features
-                    | if s.taken & RGFX_FEATURE_SHARED_EVENT_NAMES != 0 { kRgfxKextFeatureSharedEvents } else { 0 };
+                    | if s.taken & RGFX_FEATURE_SHARED_EVENT_NAMES != 0 {
+                        kRgfxKextFeatureSharedEventTokens
+                    } else {
+                        0
+                    };
                 rp.out[2] = kRgfxSelectorMap;
                 K_IO_RETURN_SUCCESS
             }
@@ -3687,7 +3693,7 @@ impl Host {
             return K_IO_RETURN_BAD_ARGUMENT;
         }
         let (name, ctx, event, listen) = (rq.input[0], rq.input[1], rq.input[2], rq.input[3]);
-        if !rgfx_port_ids_in_context(ctx, event, listen) {
+        if !rgfx_shared_event_ids_in_context(ctx, event, listen) {
             return K_IO_RETURN_BAD_ARGUMENT;
         }
         let context = {
@@ -4743,8 +4749,6 @@ impl Host {
         };
         if h_type == RGFX_CMD_HEAP_OVER_HOST_MEMORY && msg.len() >= SIZEOF_RgfxHeapOverHostMemory {
             return place(obj_id, get(msg, RgfxHeapOverHostMemory_region_offset));
-        } else if h_type == RGFX_CMD_HEAP_OVER_PAGES && msg.len() >= SIZEOF_RgfxHeapOverPages {
-            return place(obj_id, get(msg, RgfxHeapOverPages_block_offset));
         } else if h_type == RGFX_CMD_BUFFER_OVER_HOST_MEMORY && msg.len() >= SIZEOF_RgfxBufferOverHostMemory {
             return place(obj_id, get(msg, RgfxBufferOverHostMemory_region_offset));
         } else if h_type == RGFX_CMD_BUFFER_OVER_PAGES && msg.len() >= SIZEOF_RgfxBufferOverPages {
@@ -4752,11 +4756,6 @@ impl Host {
         } else if h_type == RGFX_CMD_BUFFER_AT_OFFSET && msg.len() >= SIZEOF_RgfxBufferAtOffset {
             if let Some(heap) = placed(get(msg, RgfxBufferAtOffset_heap_obj_id)) {
                 place(obj_id, heap + get(msg, RgfxBufferAtOffset_offset));
-            }
-            return;
-        } else if h_type == RGFX_CMD_BUFFER_MANAGED_AT_OFFSET && msg.len() >= SIZEOF_RgfxBufferManagedAtOffset {
-            if let Some(heap) = placed(get(msg, RgfxBufferManagedAtOffset_heap_obj_id)) {
-                place(obj_id, heap + get(msg, RgfxBufferManagedAtOffset_offset));
             }
             return;
         }
@@ -6068,7 +6067,7 @@ mod tests {
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         assert_ne!(rp.out[1] & kRgfxKextFeatureSubmitBatch, 0);
-        assert_ne!(rp.out[1] & kRgfxKextFeatureSharedEvents, 0);
+        assert_ne!(rp.out[1] & kRgfxKextFeatureSharedEventTokens, 0);
         assert_eq!(rp.out[2], kRgfxSelectorMap);
 
         // OpenContext (6 outputs)

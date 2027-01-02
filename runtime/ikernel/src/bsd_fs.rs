@@ -928,6 +928,67 @@ pub(crate) fn event_created(host: &CStr) {
     post_change(kind, Some(&file), None);
 }
 
+pub(crate) fn post_document_event(host_path: Option<&CStr>, fd: c_int, from: u64, to: u64, id: u32) {
+    let kind = if from != 0 { fsevents::kDocidChanged } else { fsevents::kDocidCreated };
+    if !fsevents::wanted(kind) {
+        return;
+    }
+    let mut link = [0u8; path::kMax];
+    let host = if let Some(h) = host_path {
+        h.to_bytes()
+    } else if fd >= 0 {
+        let proc_fd = format!("/proc/self/fd/{fd}\0");
+        // SAFETY: readlink into local buffer.
+        let n = unsafe { libc::readlink(proc_fd.as_ptr().cast(), link.as_mut_ptr().cast(), link.len() - 1) };
+        if n <= 0 {
+            return;
+        }
+        &link[..n as usize]
+    } else {
+        return;
+    };
+    let root = path::root().to_bytes();
+    let guest = if root == b"/" {
+        host
+    } else {
+        let Some(g) = host.strip_prefix(root) else { return };
+        g
+    };
+    let dev = mount_of(guest).fsid;
+    fsevents::post_document(kind, proc::self_pid(), crate::commpage::absolute_time(), dev, from, to, id);
+}
+
+fn post_provider_xattr(kind: i32, by_fd: bool, fd: c_int, hp: &CStr) {
+    if !fsevents::wanted(kind) {
+        return;
+    }
+    let mut link = [0u8; path::kMax];
+    let target: &CStr = if by_fd {
+        let proc_fd = format!("/proc/self/fd/{fd}\0");
+        // SAFETY: readlink into NUL-padded local buffer.
+        let n = unsafe { libc::readlink(proc_fd.as_ptr().cast(), link.as_mut_ptr().cast(), link.len() - 1) };
+        if n <= 0 {
+            return;
+        }
+        cbuf(&link)
+    } else {
+        hp
+    };
+    let root = path::root().to_bytes();
+    let Some(guest) = (if root == b"/" { Some(target.to_bytes()) } else { target.to_bytes().strip_prefix(root) })
+    else {
+        return;
+    };
+    if !guest.starts_with(b"/private/var/mobile/Library/Mobile Documents/")
+        && !guest.starts_with(b"/private/var/mobile/Library/CloudStorage/")
+    {
+        return;
+    }
+    if let Some(file) = event_file(kind, target) {
+        post_change(kind, Some(&file), None);
+    }
+}
+
 fn mount_in(guest: &[u8], mounts: &[Mount]) -> Mount {
     let mut best = mounts[0];
     for &mount in &mounts[1..] {
@@ -4862,6 +4923,9 @@ unsafe fn change_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
         } else {
             libc::setxattr(path, attr, value, size, flags)
         };
+        if result == 0 {
+            post_provider_xattr(fsevents::kXattrModified, by_fd, fd, cbuf(hp));
+        }
         return if result < 0 && errno() == libc::EOPNOTSUPP { Sys::ok(0) } else { host(result) };
     }
     let result = if by_fd {
@@ -4872,6 +4936,7 @@ unsafe fn change_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
         libc::removexattr(path, attr)
     };
     if result == 0 {
+        post_provider_xattr(fsevents::kXattrRemoved, by_fd, fd, cbuf(hp));
         return Sys::ok(0);
     }
     let saved = errno();

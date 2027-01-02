@@ -69,6 +69,8 @@ pub struct CameraLens {
     pub lens_f_number: Option<f64>,
     pub has_auto_focus: Option<bool>,
     pub minimum_focus_distance_mm: Option<i64>,
+    /// Maximum optical zoom ratio advertised to the shared in-stream zoom protocol (1..=128).
+    pub optical_zoom_max: f64,
     pub telephoto: TelephotoRoute,
 }
 
@@ -410,9 +412,7 @@ fn preset_format(preset: &str, available: &[(i64, i64, u32)]) -> Option<String> 
         &[(3840, 2160)]
     } else if ["1920x1080", "1080"].iter().any(|term| lower.contains(term)) {
         &[(1920, 1080)]
-    } else if ["1280x720", "720"].iter().any(|term| lower.contains(term)) {
-        &[(1280, 720)]
-    } else if ["medium", "low", "640", "352"].iter().any(|term| lower.contains(term)) {
+    } else if ["1280x720", "720", "medium", "low", "640", "352"].iter().any(|term| lower.contains(term)) {
         &[(1280, 720)]
     } else {
         &[(3840, 2160), (1920, 1080), (1280, 720)]
@@ -688,6 +688,8 @@ fn parse_lenses(inventory: &[u8]) -> Result<HashMap<String, CameraLens>> {
             } else if k.eq_ignore_ascii_case("hasautofocus") {
                 lens.has_auto_focus =
                     Some(v.as_bool().ok_or_else(|| errorf!("json: invalid hasAutoFocus for {name}"))?);
+            } else if k.eq_ignore_ascii_case("opticalzoommax") {
+                lens.optical_zoom_max = v.as_f64().ok_or_else(|| errorf!("json: invalid opticalZoomMax for {name}"))?;
             }
         }
         lenses.insert(name.clone(), lens);
@@ -1048,6 +1050,8 @@ pub fn configure_camera_profile_with_input(
             // V54 calibrates its 4032-pixel readout and GDC corrections against iPhone optics.
             // The passthrough uses explicit zoom factors and the Android camera's own correction.
             device.remove("synchronizedStreamsBaseZoomFactorCalibrations");
+            device.remove("geometricDistortionCorrection");
+            device.remove("GeometricDistortionCorrectionExpandsImageDimensions");
             device.insert("mediaType".into(), s("vide"));
             device.insert("baseCaptureDeviceUniqueName".into(), s("Back Camera"));
             device.insert("stillImageNoiseReductionAndFusionScheme".into(), int(0));
@@ -1123,6 +1127,10 @@ pub fn configure_camera_profile_with_input(
         // Strip sidecar deviceInfoBase on ALL kept lenses (both Back and Front): on V54 (iOS 27)
         // sidecar plists otherwise re-inject dozens of unconfigured stream formats, SensorRaw, and ANE features.
         device.remove("deviceInfoBase");
+        // Camera2 delivers processed buffers. The provider has no Apple ISP lens
+        // calibration, so the guest must not plan a second geometric correction pass.
+        device.remove("geometricDistortionCorrection");
+        device.remove("GeometricDistortionCorrectionExpandsImageDimensions");
         if !device.contains_key("mediaType") {
             device.insert("mediaType".into(), s("vide"));
         }
@@ -1186,6 +1194,12 @@ pub fn configure_camera_profile_with_input(
         device.insert("manualFocusSupported".into(), b(has_af));
         device.insert("manualExposureSupported".into(), b(true));
         device.insert("iDroidLensProperties".into(), lens.optics());
+        // Presence opts the matching provider into the in-stream zoom protocol.
+        // An older host would close the stream on an unknown control byte.
+        device.remove("iDroidOpticalZoomMax");
+        if name != "Front Camera" && (1.0..=128.0).contains(&lens.optical_zoom_max) {
+            device.insert("iDroidOpticalZoomMax".into(), PlistValue::Real(lens.optical_zoom_max));
+        }
         if let TelephotoRoute::Shared { five } = &lens.telephoto {
             device.insert("iDroidTele5LensProperties".into(), five.optics());
         } else {
@@ -1281,10 +1295,9 @@ pub fn disable_s26_smart_framing(root: &Path) -> Result<()> {
     let video_configuration_key = "CAMUserPreferenceVideoConfiguration";
     let stale_forced_video_preferences = prefs.get(video_control_key).and_then(PlistValue::as_boolean) == Some(false)
         && prefs.get(video_configuration_key).and_then(PlistValue::as_signed_integer) == Some(13);
-    let already_configured =
-        bool_keys.iter().all(|key| prefs.get(*key).and_then(PlistValue::as_boolean) == Some(false))
-            && prefs.get(crop_key).and_then(PlistValue::as_signed_integer) == Some(0)
-            && !stale_forced_video_preferences;
+    let already_configured = bool_keys.iter().all(|key| prefs.get(key).and_then(PlistValue::as_boolean) == Some(false))
+        && prefs.get(crop_key).and_then(PlistValue::as_signed_integer) == Some(0)
+        && !stale_forced_video_preferences;
     if already_configured {
         return Ok(());
     }
@@ -2793,4 +2806,69 @@ fn rear_multicam_and_firmware_audio_follow_inventory() {
         assert_eq!(formats["1440x1080"].as_dictionary().unwrap()["MultiCamSupported"], b(true));
         assert!(!formats.contains_key("1920x1440"));
     }
+}
+
+#[test]
+fn strips_apple_isp_gdc_and_emits_rear_optical_zoom_max() {
+    let source = marshal_binary(&dict([(
+        "AVCaptureDevices",
+        PlistValue::Array(vec![
+            dict([
+                ("uniqueName", s("Back Camera")),
+                ("geometricDistortionCorrection", dict([("Enabled", b(true))])),
+                ("GeometricDistortionCorrectionExpandsImageDimensions", b(true)),
+                ("iDroidOpticalZoomMax", PlistValue::Real(9.0)),
+            ]),
+            dict([
+                ("uniqueName", s("Front Camera")),
+                ("geometricDistortionCorrection", dict([("Enabled", b(true))])),
+                ("GeometricDistortionCorrectionExpandsImageDimensions", b(true)),
+                ("iDroidOpticalZoomMax", PlistValue::Real(2.0)),
+            ]),
+            dict([
+                ("uniqueName", s("Back Ultra Wide Camera")),
+                ("geometricDistortionCorrection", dict([("Enabled", b(true))])),
+                ("GeometricDistortionCorrectionExpandsImageDimensions", b(true)),
+            ]),
+            dict([
+                ("uniqueName", s("Back Dual Wide Camera")),
+                ("geometricDistortionCorrection", dict([("Enabled", b(true))])),
+                ("GeometricDistortionCorrectionExpandsImageDimensions", b(true)),
+            ]),
+        ]),
+    )]))
+    .unwrap();
+    let lenses = HashMap::from([
+        (
+            "Back Camera".to_string(),
+            CameraLens { width: 4000, height: 3000, optical_zoom_max: 10.0, ..Default::default() },
+        ),
+        (
+            "Front Camera".to_string(),
+            CameraLens { width: 3200, height: 2400, optical_zoom_max: 2.0, ..Default::default() },
+        ),
+        (
+            "Back Ultra Wide Camera".to_string(),
+            CameraLens { width: 4000, height: 3000, optical_zoom_max: 0.5, ..Default::default() },
+        ),
+    ]);
+
+    let bytes = configure_camera_profile(&source, &lenses, "SM-S928B").unwrap();
+    let profile = unmarshal(&bytes).unwrap().into_dictionary().unwrap();
+    let devices = profile["AVCaptureDevices"].as_array().unwrap();
+    assert_eq!(devices.len(), 4);
+    for dev in devices {
+        let d = dev.as_dictionary().unwrap();
+        assert!(!d.contains_key("geometricDistortionCorrection"));
+        assert!(!d.contains_key("GeometricDistortionCorrectionExpandsImageDimensions"));
+        match d["uniqueName"].as_string().unwrap() {
+            "Back Camera" => assert_eq!(d.get("iDroidOpticalZoomMax"), Some(&PlistValue::Real(10.0))),
+            "Front Camera" | "Back Ultra Wide Camera" => assert!(!d.contains_key("iDroidOpticalZoomMax")),
+            _ => {}
+        }
+    }
+
+    // parse_lenses parses opticalZoomMax case-insensitively.
+    let parsed = parse_lenses(br#"{"Back Camera":{"width":4000,"height":3000,"opticalZoomMax":5.5}}"#).unwrap();
+    assert_eq!(parsed["Back Camera"].optical_zoom_max, 5.5);
 }

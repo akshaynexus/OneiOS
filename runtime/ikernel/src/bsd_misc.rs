@@ -171,6 +171,24 @@ fn audit_write_addr(s: AuditSession, dst: u64, len: usize) -> Sys {
     zero_guest(dst + n as u64, len - n)
 }
 
+/// auditpinfo_addr_t (56 bytes on 64-bit Darwin) inserts 4 bytes of alignment padding
+/// between ap_asid (offset 40) and uint64_t ap_flags (offset 48). Caller passes dst = a[1] + 4
+/// and len = buffer_len - 4 (at least 52 bytes).
+fn audit_write_pinfo_addr(s: AuditSession, dst: u64, len: usize) -> Sys {
+    let mut buf = [0u8; 52];
+    buf[0..4].copy_from_slice(&s.auid.to_ne_bytes());
+    buf[4..8].copy_from_slice(&s.mask_s.to_ne_bytes());
+    buf[8..12].copy_from_slice(&s.mask_f.to_ne_bytes());
+    buf[12..36].copy_from_slice(&s.termid);
+    buf[36..40].copy_from_slice(&s.asid.to_ne_bytes());
+    buf[44..52].copy_from_slice(&s.flags.to_ne_bytes());
+    let n = len.min(buf.len());
+    if !crate::trap::copy_out(dst, buf.as_ptr().cast(), n) {
+        return Sys::fail(d::EFAULT_);
+    }
+    zero_guest(dst + n as u64, len - n)
+}
+
 fn persona_fill(info: &mut [u8; 348], id: u32, kind: i32, uid: u32, name: &[u8]) {
     info.fill(0);
     info[..4].copy_from_slice(&2u32.to_ne_bytes()); // PERSONA_INFO_V2
@@ -194,17 +212,23 @@ fn personas() -> *mut PersonaTable {
         unsafe {
             let _hold = Hold::new(&(*t).lock);
             if (*t).n == 0 {
-                // usermanagerd derives UID 501's personal persona unique string as this UUID and skips
-                // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it
-                // and rejects mismatches with INVALID_PERSONA (76) during _container_init().
-                persona_fill(&mut (*t).info[0], 1000, 5, 501, b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
-                persona_fill(&mut (*t).info[1], 1001, 6, 0, b"systemproxy");
-                (*t).n = 2;
+                // iOS 27's usermanagerd derives UID 501's personal persona unique string as this UUID and skips
+                // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
+                // Older iOS (e.g. 18.6.2) names the persona by a UUID it made up on first boot and must
+                // find none preset so it registers its own.
+                let mut n = 0usize;
+                if !identity::older() {
+                    persona_fill(&mut (*t).info[n], 1000, 5, 501, b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
+                    n += 1;
+                }
+                persona_fill(&mut (*t).info[n], 1001, 6, 0, b"systemproxy");
+                n += 1;
                 (*t).next_id = 502;
                 if identity::watch() {
-                    persona_fill(&mut (*t).info[2], proc::kSystemPersona, 4, 0, b"system");
-                    (*t).n = 3;
+                    persona_fill(&mut (*t).info[n], proc::kSystemPersona, 4, 0, b"system");
+                    n += 1;
                 }
+                (*t).n = n as i32;
             }
         }
         PERSONAS.store(t, Ordering::Release);
@@ -779,7 +803,7 @@ fn auditon(cmd: i32, addr: u64, len: usize) -> Sys {
             }
             28 => {
                 // A_GETPINFO_ADDR
-                if addr == 0 || len < 44 {
+                if addr == 0 || len < 56 {
                     return Sys::fail(d::EINVAL_);
                 }
                 let mut pid = 0i32;
@@ -794,7 +818,7 @@ fn auditon(cmd: i32, addr: u64, len: usize) -> Sys {
                 };
                 let snapshot = *s;
                 drop(_hold);
-                return audit_write_addr(snapshot, addr + 4, len - 4);
+                return audit_write_pinfo_addr(snapshot, addr + 4, len - 4);
             }
             _ => {}
         }

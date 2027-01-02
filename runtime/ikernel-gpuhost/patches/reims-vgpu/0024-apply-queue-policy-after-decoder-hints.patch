@@ -3,7 +3,7 @@ From: OneiOS <oneios@localhost>
 Date: Wed, 16 Dec 2026 14:00:00 +0530
 Subject: [PATCH] Android: apply queue policy after decoder hints
 
-iDroid manifest entry 35 sets all new decoder threads to render
+iDroid manifest entry 25 sets all new decoder threads to render
 priority in give_walk_hints. Keep that hint for otherwise untagged
 workers. Apply the Android queue-specific policy from 0007 last for
 each tagged lane, including after an idle restart. Explicitly restore
@@ -11,11 +11,15 @@ nice zero for ordinary apps, preserving the queue services' inherited
 niceness. No change to the CPU mask or scheduling class.
 
 ---
+ crates/reims-vgpu-graphics/src/threads.rs     | 11 +++++++++--
+ crates/reims-vgpu/src/graphics/decode/lane.rs |  8 +++-----
+ 2 files changed, 12 insertions(+), 7 deletions(-)
+
 diff --git a/crates/reims-vgpu-graphics/src/threads.rs b/crates/reims-vgpu-graphics/src/threads.rs
-index 3a4755141f669587b30f88ead9c7e6887d8a5203..f3111902dbc1d4f2330bb8f36594ca788c375a2c 100644
+index 6a1753c..211c177 100644
 --- a/crates/reims-vgpu-graphics/src/threads.rs
 +++ b/crates/reims-vgpu-graphics/src/threads.rs
-@@ -40,17 +40,24 @@ pub fn android_queue_thread(priority: u32, lane: bool) {
+@@ -55,17 +55,24 @@ pub fn android_queue_thread(priority: u32, lane: bool) {
          (_, false) => (c"rgfx-q-app", 0),
          (_, true) => (c"rgfx-lane-app", 0),
      };
@@ -24,7 +28,7 @@ index 3a4755141f669587b30f88ead9c7e6887d8a5203..f3111902dbc1d4f2330bb8f36594ca78
 +    // for app lanes. Queue services with tag zero still inherit their nice.
 +    configure_android_thread(comm, (lane || nice != 0).then_some(nice));
  }
- 
+
  /// Android native host only: sets the calling thread's 15-byte comm and, where `nice` is not 0, its
  /// CFS niceness (never a realtime policy).
  #[cfg(target_os = "android")]
@@ -43,19 +47,23 @@ index 3a4755141f669587b30f88ead9c7e6887d8a5203..f3111902dbc1d4f2330bb8f36594ca78
          }
      }
 diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
-index be8f8d2bdcc054408fee965b0d87632130ccd9cd..34972b65ed5bc46de8d92c5acd4468db57ee0b94 100644
+index 2389892..9a666d1 100644
 --- a/crates/reims-vgpu/src/graphics/decode/lane.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
-@@ -492,8 +492,6 @@ impl Lane {
-                     reims_vgpu_vulkan::pacing::name_this_thread();
-                     // Long work, off the guest's wake path, started from a thread on it.
-                     reims_vgpu_vulkan::os::keep_kernel_slice();
+@@ -489,11 +489,7 @@ impl Lane {
+             let lane = Arc::clone(self);
+             let spawned = crate::singleton::spawn_off_wake_path(
+                 format!("reims-vgpu.graphics-lane-{:#x}", self.queue),
+-                move || {
 -                    #[cfg(target_os = "android")]
 -                    reims_vgpu_graphics::threads::android_queue_thread(lane.android_priority, true);
-                     lane.serve()
-                 });
+-                    lane.serve()
+-                },
++                move || lane.serve(),
+             );
              state = self.state.lock();
-@@ -569,6 +567,8 @@ impl Lane {
+             if spawned.is_ok() {
+@@ -567,6 +563,8 @@ impl Lane {
          if let Some(threads) = &self.budget.hints {
              threads.give_walk_hints();
          }

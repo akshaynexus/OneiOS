@@ -174,6 +174,11 @@ See [AudioRecord lifecycle and opt-out](../drivers/audio/README.md#native-ikerne
   (`ONEIOS_IKERNEL_MIC_HEADROOM_DB`, 0–60), 10 ms silence and 1 ms fade-in.
   Limit queued audio to two observed cycles (10–100 ms). Drain oldest
   whole frames on delay. Inspect `read away` versus `frames to iOS`.
+- The hot-plug driver from iDroid `f9f2c6fd` checks the two FIFO links
+  when it reads volume. It publishes `DigitalMic` only while both are
+  linked. After an unplug it waits for the last client and reader before
+  reopening them. OneiOS keeps stereo 16-bit output, input gain and source
+  controls. Older drivers check once at startup.
 
 `DigitalMic` uses the same four logical sources as hosted Mic. The driver
 accepts changed lists and reports `DigitalMic: N data source(s) selected`.

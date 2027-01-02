@@ -7,11 +7,14 @@ Use the physical driver selected for heap reclaim. A first-use draw can
 compile outside Reims workers, so share one admission point in the runtime.
 
 ---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 3b4d5aacf80d8e5aa96e3198152d5868af731458..35a49cc5dfb529cc8c0aecb00c669400b9cc864a 100644
+index 01f0121..018d201 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2658,7 +2658,9 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -1492,7 +1492,9 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
          let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
          // SAFETY: the chosen device belongs to this live Vulkan 1.3 instance.
          unsafe { raw.get_physical_device_properties2(physical.raw(), &mut props) };
@@ -21,4 +24,4 @@ index 3b4d5aacf80d8e5aa96e3198152d5868af731458..35a49cc5dfb529cc8c0aecb00c669400
 +        selected
      };
      let device = rt::Device::new(physical, options)?;
-     #[cfg(target_os = "android")]
+     // A guest's commit waits for rt's submit thread, which runs none of the platform's code to ask

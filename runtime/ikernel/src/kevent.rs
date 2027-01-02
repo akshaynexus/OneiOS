@@ -11,7 +11,7 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_long, c_uint, c_ulonglong, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use crate::bsd_net;
 use crate::bsd_sysctl::{copy_in, copy_out};
@@ -106,6 +106,7 @@ struct Knote {
     fired: i64,    // timers: expirations; user: pending
     deadline: u64, // timers (mach absolute)
     interval: u64, // timers, in absolute ticks (0: one-shot)
+    leeway: u64,   // timers: leeway in absolute ticks (0: strict / critical)
     in_epoll: bool,
     edge_fd: c_int,
     port_key: u64,    // EVFILT_MACHPORT: the port or set it watches, whatever the name stands for later
@@ -142,6 +143,7 @@ impl Knote {
         fired: 0,
         deadline: 0,
         interval: 0,
+        leeway: 0,
         in_epoll: false,
         edge_fd: -1,
         port_key: 0,
@@ -364,7 +366,13 @@ static g_state: Global<State> = Global::new(State {
 /// thundering-herding every thread sleeping on any workloop in the process.
 static g_wl_seq: [AtomicU32; kMaxKnotes] = [const { AtomicU32::new(0) }; kMaxKnotes];
 static g_lock: Lock = Lock::new();
+static g_edge_lock: Lock = Lock::new();
 static g_timer_seq: AtomicU32 = AtomicU32::new(0);
+static g_timer_fd: AtomicI32 = AtomicI32::new(-1);
+static g_timer_wake_fd: AtomicI32 = AtomicI32::new(-1);
+static g_timer_fd_tried: AtomicBool = AtomicBool::new(false);
+static g_timer_in_poll: AtomicBool = AtomicBool::new(false);
+static g_timer_using_fds: AtomicU32 = AtomicU32::new(0);
 static g_busy_seq: AtomicU32 = AtomicU32::new(0);
 // Sticky across exec. A forked child has a different guest pid, so it starts parked.
 static g_proc_watch_pid: AtomicU32 = AtomicU32::new(0);
@@ -1334,8 +1342,11 @@ fn expire_timers(now: u64, timers: impl Iterator<Item = c_int>) -> u64 {
             activate(i);
         }
         let k = kn(i);
-        if k.deadline != 0 && k.deadline < next {
-            next = k.deadline;
+        if k.deadline != 0 {
+            let latest = k.deadline.saturating_add(k.leeway).min(u64::MAX - 1);
+            if latest < next {
+                next = latest;
+            }
         }
     }
 
@@ -1364,13 +1375,14 @@ impl TimerSchedule {
     // Called with g_lock held. No timer, workloop or NECP descriptor means
     // an indefinite futex wait. A new source wakes the thread via g_timer_seq.
     fn scan(&mut self, now: u64, necp: bool) -> (u64, bool) {
+        let (next, route_due, _) = self.scan_inner(now, necp, false);
+        (next, route_due)
+    }
+
+    fn scan_inner(&mut self, now: u64, necp: bool, allow_boottime: bool) -> (u64, bool, bool) {
         const SEC: u64 = commpage::kFrequency;
         let mut next = expire_armed(now);
-        // A host relative futex wait can lag the guest counter after suspend.
-        // Bound rechecks only when there is a pending guest timer.
-        if next != u64::MAX {
-            next = next.min(now.saturating_add(SEC));
-        }
+        let has_guest_timer = next != u64::MAX;
         if st().wl_watch_armed {
             let due = self.watchdog.get_or_insert_with(|| now.saturating_add(SEC));
             if now >= *due {
@@ -1394,9 +1406,59 @@ impl TimerSchedule {
         } else {
             self.network = None;
         }
+        // Lazily allocate a high-fd (>= kEdgeFdMin) CLOCK_BOOTTIME timerfd + eventfd pair
+        // the first time a sleep exceeds 1 s so long idle timers sleep across suspend/resume
+        // with zero 1 s polling wakeups.
+        if allow_boottime
+            && !route_due
+            && next != u64::MAX
+            && next.saturating_sub(now) > SEC
+            && !g_timer_fd_tried.load(Ordering::Relaxed)
+        {
+            g_timer_fd_tried.store(true, Ordering::Relaxed);
+            g_edge_lock.lock();
+            // SAFETY: plain Linux timerfd/eventfd/fcntl/close syscalls.
+            unsafe {
+                let tfd = libc::timerfd_create(libc::CLOCK_BOOTTIME, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC);
+                let efd = if tfd >= 0 { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) } else { -1 };
+                if tfd >= 0 && efd >= 0 {
+                    let hi_t = libc::fcntl(tfd, libc::F_DUPFD_CLOEXEC, kEdgeFdMin);
+                    libc::close(tfd);
+                    let hi_e = if hi_t >= 0 { libc::fcntl(efd, libc::F_DUPFD_CLOEXEC, kEdgeFdMin) } else { -1 };
+                    libc::close(efd);
+                    if hi_t >= 0 && hi_e >= 0 {
+                        g_timer_fd.store(hi_t, Ordering::Release);
+                        g_timer_wake_fd.store(hi_e, Ordering::Release);
+                    } else {
+                        if hi_t >= 0 {
+                            libc::close(hi_t);
+                        }
+                        if hi_e >= 0 {
+                            libc::close(hi_e);
+                        }
+                    }
+                } else {
+                    if tfd >= 0 {
+                        libc::close(tfd);
+                    }
+                    if efd >= 0 {
+                        libc::close(efd);
+                    }
+                }
+            }
+            g_edge_lock.unlock();
+        }
+        let have_boottime =
+            allow_boottime && g_timer_fd.load(Ordering::Relaxed) >= 0 && g_timer_wake_fd.load(Ordering::Relaxed) >= 0;
+        let use_boottime = !route_due && have_boottime && next != u64::MAX && next.saturating_sub(now) > SEC;
+        // A host relative futex wait can lag the guest counter after suspend.
+        // Bound rechecks to 1 s when sleeping via futex on a pending guest timer.
+        if !use_boottime && has_guest_timer && next != u64::MAX {
+            next = next.min(now.saturating_add(SEC));
+        }
         st().timer_next = next;
         st().timer_wake_ns = (next != u64::MAX).then(|| wake_bound(now, next, monotonic_ns()));
-        (next, route_due)
+        (next, route_due, use_boottime)
     }
 }
 
@@ -1405,10 +1467,23 @@ extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
     loop {
         // Read the sequence before checking NECP: the first open signals
         // without g_lock and can race us all the way up to FUTEX_WAIT.
-        let seq = g_timer_seq.load(Ordering::Acquire);
-        let (next, route_due) = {
+        let seq = g_timer_seq.load(Ordering::SeqCst);
+        let (next, route_due, poll_tfd, poll_efd) = {
             kev_hold!();
-            schedule.scan(commpage::absolute_time(), bsd_net::necp_opened())
+            let (next, route_due, use_boottime) =
+                schedule.scan_inner(commpage::absolute_time(), bsd_net::necp_opened(), true);
+            if use_boottime {
+                let tfd = g_timer_fd.load(Ordering::Acquire);
+                let efd = g_timer_wake_fd.load(Ordering::Acquire);
+                if tfd >= 0 && efd >= 0 {
+                    g_timer_using_fds.store(1, Ordering::Release);
+                    (next, route_due, tfd, efd)
+                } else {
+                    (next, route_due, -1, -1)
+                }
+            } else {
+                (next, route_due, -1, -1)
+            }
         };
         if route_due {
             // NECP may call watch_network with its lock held.
@@ -1420,7 +1495,52 @@ extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
         if next != u64::MAX {
             let now = commpage::absolute_time();
             if next <= now {
+                if poll_tfd >= 0 {
+                    g_timer_using_fds.store(0, Ordering::Release);
+                    futex_call(g_timer_using_fds.as_ptr().cast(), FUTEX_WAKE_PRIVATE, c_int::MAX, ptr::null());
+                }
                 continue;
+            }
+            if poll_tfd >= 0 {
+                let mut polled = false;
+                let delay = commpage::tick_time(next - now, true);
+                if delay.tv_sec >= 1 && g_timer_seq.load(Ordering::SeqCst) == seq {
+                    const MAX_TIMER_SEC: libc::time_t = 365 * 86400;
+                    let (s, rns) =
+                        if delay.tv_sec > MAX_TIMER_SEC { (MAX_TIMER_SEC, 0) } else { (delay.tv_sec, delay.tv_nsec) };
+                    let its = libc::itimerspec {
+                        it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+                        it_value: libc::timespec { tv_sec: s, tv_nsec: rns },
+                    };
+                    // SAFETY: poll_tfd/poll_efd are pinned by g_timer_using_fds == 1.
+                    unsafe {
+                        if libc::timerfd_settime(poll_tfd, 0, &its, ptr::null_mut()) == 0 {
+                            let mut drain = 0u64;
+                            while libc::read(poll_efd, (&raw mut drain).cast(), 8) > 0 {}
+                            g_timer_in_poll.store(true, Ordering::SeqCst);
+                            if g_timer_seq.load(Ordering::SeqCst) == seq {
+                                let mut pfds = [
+                                    libc::pollfd { fd: poll_tfd, events: libc::POLLIN, revents: 0 },
+                                    libc::pollfd { fd: poll_efd, events: libc::POLLIN, revents: 0 },
+                                ];
+                                libc::poll(pfds.as_mut_ptr(), 2, -1);
+                                if pfds[0].revents & libc::POLLIN != 0 {
+                                    while libc::read(poll_tfd, (&raw mut drain).cast(), 8) > 0 {}
+                                }
+                                if pfds[1].revents & libc::POLLIN != 0 {
+                                    while libc::read(poll_efd, (&raw mut drain).cast(), 8) > 0 {}
+                                }
+                            }
+                            g_timer_in_poll.store(false, Ordering::SeqCst);
+                            polled = true;
+                        }
+                    }
+                }
+                g_timer_using_fds.store(0, Ordering::Release);
+                futex_call(g_timer_using_fds.as_ptr().cast(), FUTEX_WAKE_PRIVATE, c_int::MAX, ptr::null());
+                if polled || g_timer_seq.load(Ordering::Acquire) != seq {
+                    continue;
+                }
             }
             ts = commpage::tick_time(next - now, true);
             tp = &ts;
@@ -1625,8 +1745,16 @@ fn start_threads_with(mut spawn: impl FnMut(HelperMain) -> Option<libc::pthread_
 }
 
 fn kick_timers() {
-    g_timer_seq.fetch_add(1, Ordering::Release);
+    g_timer_seq.fetch_add(1, Ordering::SeqCst);
     queue_wake(&g_timer_seq, false);
+    if g_timer_in_poll.load(Ordering::SeqCst) {
+        let efd = g_timer_wake_fd.load(Ordering::Acquire);
+        if efd >= 0 {
+            let one = 1u64;
+            // SAFETY: efd is our eventfd while timer_main is in poll.
+            unsafe { libc::write(efd, (&raw const one).cast(), 8) };
+        }
+    }
 }
 
 /// NECP's first open can happen while the timer thread is parked indefinitely.
@@ -1652,6 +1780,8 @@ fn epoll_arm(i: c_int) {
 }
 
 const NOTE_ABSOLUTE: u32 = 0x8;
+const NOTE_LEEWAY: u32 = 0x10;
+const NOTE_CRITICAL: u32 = 0x20;
 const NOTE_MACHTIME: u32 = 0x100;
 
 // XNU filt_timervalidate: a signed negative interval is an immediate one-shot.
@@ -1697,18 +1827,38 @@ fn timer_set(i: c_int, params: (u64, u64)) {
     if k.kev.fflags & NOTE_ABSOLUTE != 0 {
         k.kev.flags |= EV_ONESHOT;
     }
+    // Honor XNU EVFILT_TIMER NOTE_LEEWAY (0x10; ext[1], same units as data) unless
+    // NOTE_CRITICAL (0x20) is set. NOTE_BACKGROUND (0x40) alone does not supply ext[1].
+    let f = k.kev.fflags;
+    k.leeway = if (f & NOTE_LEEWAY != 0) && (f & NOTE_CRITICAL == 0) && k.kev.ext[1] > 0 {
+        let lv = k.kev.ext[1];
+        if f & NOTE_MACHTIME != 0 {
+            lv
+        } else if f & 0x4 != 0 {
+            ns_to_abs(lv)
+        } else if f & 0x2 != 0 {
+            ns_to_abs(lv.saturating_mul(1_000))
+        } else if f & 0x1 != 0 {
+            ns_to_abs(lv.saturating_mul(1_000_000_000))
+        } else {
+            ns_to_abs(lv.saturating_mul(1_000_000))
+        }
+    } else {
+        0
+    };
+    let latest = k.deadline.saturating_add(k.leeway).min(u64::MAX - 1);
     k.fired = 0;
     k.active = false;
     sync_active(i);
     st().timers[i as usize / 64] |= 1 << (i % 64);
-    let earlier = params.0 < st().timer_next
+    let have_boottime = g_timer_fd.load(Ordering::Relaxed) >= 0 && g_timer_wake_fd.load(Ordering::Relaxed) >= 0;
+    let earlier = latest < st().timer_next
         || st().timer_wake_ns.is_some_and(|bound| {
             // Suspend can advance the counter while CLOCK_MONOTONIC is paused.
             let now = commpage::absolute_time();
             let mono = monotonic_ns();
-            st().timer_next <= now
-                || bound <= mono
-                || wake_bound(now, params.0.min(now.saturating_add(commpage::kFrequency)), mono) < bound
+            let target = if have_boottime { latest } else { latest.min(now.saturating_add(commpage::kFrequency)) };
+            st().timer_next <= now || bound <= mono || wake_bound(now, target, mono) < bound
         });
     if earlier {
         // A wake is queued, so further registrations need no second wake
@@ -2087,6 +2237,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         if c.filter == EVFILT_TIMER {
             k.kev.fflags = c.fflags;
             k.kev.data = c.data;
+            k.kev.ext[1] = c.ext[1];
             timer_set(i, timer);
         } else if matches!(c.filter, EVFILT_READ | EVFILT_WRITE) && c.flags & EV_DISABLE == 0 && k.enabled && !k.active
         {
@@ -2111,7 +2262,10 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
     if c.flags & EV_DISABLE != 0 {
         kn(i).enabled = false;
     }
-    if c.flags & EV_ENABLE != 0 || (c.filter == EVFILT_SOCK && c.flags & (EV_ADD | EV_DISABLE) == EV_ADD) {
+    if c.flags & EV_ENABLE != 0
+        || ((c.filter == EVFILT_SOCK || (c.filter == EVFILT_MACHPORT && kn(i).enabled))
+            && c.flags & (EV_ADD | EV_DISABLE) == EV_ADD)
+    {
         let k = kn(i);
         k.enabled = true;
         if k.kev.filter == EVFILT_READ
@@ -2125,12 +2279,14 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             epoll_arm(i);
         }
         if k.kev.filter == EVFILT_MACHPORT {
+            kqp(kq).active_refs += 1;
             let mut sz = 0u32;
             let name = k.kev.ident as u32;
             let (cookie, key) = (k.watch_token, k.port_key);
             temp_unlock();
             let ready = ipc::peek_watched(name, key, &mut sz, None);
             g_lock.lock();
+            kqp(kq).active_refs -= 1;
             if !mach_watch_is_live(i, cookie) {
                 return 0;
             }
@@ -3383,6 +3539,55 @@ pub fn fd_replaced(fd: c_int) {
     }
 }
 
+/// Relocate or retire g_timer_fd / g_timer_wake_fd if a guest close/dup2/dup3 targets fd.
+/// Caller holds g_lock. Waits for timer_main to leave poll before relocating the slot.
+fn release_timer_fd_locked(fd: c_int) {
+    let tfd = g_timer_fd.load(Ordering::Relaxed);
+    let efd = g_timer_wake_fd.load(Ordering::Relaxed);
+    if fd != tfd && fd != efd {
+        return;
+    }
+    g_timer_seq.fetch_add(1, Ordering::SeqCst);
+    while g_timer_using_fds.load(Ordering::Acquire) != 0 {
+        if efd >= 0 {
+            let one = 1u64;
+            // SAFETY: efd is our eventfd while timer_main holds g_timer_using_fds.
+            unsafe { libc::write(efd, (&raw const one).cast(), 8) };
+        }
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+        futex_call(g_timer_using_fds.as_ptr().cast(), FUTEX_WAIT_PRIVATE, 1, &ts);
+    }
+    g_edge_lock.lock();
+    // SAFETY: relocating or closing our private timerfd/eventfd.
+    unsafe {
+        let moved = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, kEdgeFdMin);
+        if moved >= 0 {
+            if fd == tfd {
+                g_timer_fd.store(moved, Ordering::Release);
+            } else {
+                g_timer_wake_fd.store(moved, Ordering::Release);
+            }
+        } else {
+            if fd == tfd {
+                g_timer_fd.store(-1, Ordering::Release);
+                let other = g_timer_wake_fd.swap(-1, Ordering::AcqRel);
+                if other >= 0 {
+                    libc::close(other);
+                }
+            } else {
+                g_timer_wake_fd.store(-1, Ordering::Release);
+                let other = g_timer_fd.swap(-1, Ordering::AcqRel);
+                if other >= 0 {
+                    libc::close(other);
+                }
+            }
+            g_timer_fd_tried.store(false, Ordering::Release);
+        }
+    }
+    g_edge_lock.unlock();
+    kick_timers();
+}
+
 /// Before close or replacement: leave fd intact if moving an internal watch fails.
 pub fn fd_closed(fd: c_int) -> c_int {
     if fd < 0 {
@@ -3392,9 +3597,10 @@ pub fn fd_closed(fd: c_int) -> c_int {
         return 0;
     }
     kev_hold!();
-    // A guest close or dup2 can target the private duplicate. Move the watch
+    // A guest close or dup2 can target a private edge or timer descriptor. Move it
     // while fd is still occupied, then leave fd itself to the caller.
     if fd >= kEdgeFdMin {
+        release_timer_fd_locked(fd);
         for i in 0..st().knote_end {
             let k = kn(i);
             if !k.used || k.edge_fd != fd {
@@ -3432,8 +3638,22 @@ pub fn fd_closed(fd: c_int) -> c_int {
 pub fn reset_after_fork() {
     // The fork's only remaining thread resets the inherited lock word.
     g_lock.reset();
+    g_edge_lock.reset();
     g_kev_wakes.with(|c| c.set(ptr::null_mut()));
     reset_queues();
+    let tfd = g_timer_fd.swap(-1, Ordering::Relaxed);
+    if tfd >= 0 {
+        // SAFETY: inherited private timerfd.
+        unsafe { libc::close(tfd) };
+    }
+    let efd = g_timer_wake_fd.swap(-1, Ordering::Relaxed);
+    if efd >= 0 {
+        // SAFETY: inherited private eventfd.
+        unsafe { libc::close(efd) };
+    }
+    g_timer_fd_tried.store(false, Ordering::Relaxed);
+    g_timer_in_poll.store(false, Ordering::Relaxed);
+    g_timer_using_fds.store(0, Ordering::Relaxed);
     let s = st();
     if s.epoll >= 0 {
         // SAFETY: this process's epoll fd.
@@ -3449,29 +3669,40 @@ pub fn reset_after_fork() {
 /// exec: no knotes or kqueues of the old image, whose guest threads have ended. The host's helper threads and their
 /// epoll instance stay, so each watch is taken off the epoll first.
 pub fn reset_after_exec() {
-    kev_hold!();
-    for i in 0..st().knote_end {
-        if !kn(i).used {
-            continue;
+    let mut hooks: Vec<(u32, u64)> = Vec::new();
+    {
+        kev_hold!();
+        for i in 0..st().knote_end {
+            if !kn(i).used {
+                continue;
+            }
+            if kn(i).kev.filter == EVFILT_MACHPORT {
+                hooks.push((kn(i).kev.ident as u32, kn(i).watch_token));
+            }
+            remove_process_watch(i);
+            if kn(i).edge_fd >= 0 {
+                unwatch_edge(i);
+            }
+            if kn(i).in_epoll && kn(i).kev.ident >= kSockBits as u64 {
+                set_epoll_events(kn(i).kev.ident as c_int, 0);
+            }
         }
-        remove_process_watch(i);
-        if kn(i).edge_fd >= 0 {
-            unwatch_edge(i);
+        // Include disarmed registrations, whose knotes no longer have in_epoll set.
+        for word in 0..kSockBits / 64 {
+            let mut bits = st().registered.0[word];
+            while bits != 0 {
+                set_epoll_events((word * 64 + bits.trailing_zeros() as usize) as c_int, 0);
+                bits &= bits - 1;
+            }
         }
-        if kn(i).in_epoll && kn(i).kev.ident >= kSockBits as u64 {
-            set_epoll_events(kn(i).kev.ident as c_int, 0);
-        }
+        reset_queues();
+        kick_timers();
     }
-    // Include disarmed registrations, whose knotes no longer have in_epoll set.
-    for word in 0..kSockBits / 64 {
-        let mut bits = st().registered.0[word];
-        while bits != 0 {
-            set_epoll_events((word * 64 + bits.trailing_zeros() as usize) as c_int, 0);
-            bits &= bits - 1;
-        }
+    // The task and its port names survive exec, so clear the old image's Mach port hooks
+    // outside g_lock (as drop_knote does) so repeated execs do not leave stale watches behind.
+    for (name, cookie) in hooks {
+        ipc::clear_ready_hook(name, cookie);
     }
-    reset_queues();
-    kick_timers();
 }
 
 /// Empties the tables. Called with g_lock held, or in a process with one thread.
@@ -3840,14 +4071,21 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
                 libc::timespec { tv_sec: (left / 1000000000) as libc::time_t, tv_nsec: (left % 1000000000) as c_long };
             tp = &rel;
         }
-        if crate::signals::thread_ending() {
+        // A signal the thread takes ends the wait, as in XNU, where kevent gives EINTR
+        // and is not restarted, SA_RESTART or not.
+        crate::signals::set_wait_word(c.th, Some(word.cast()));
+        let signal_pending = !c.th.is_null() && crate::signals::guest_signal_has_pending(c.th);
+        if !crate::signals::thread_ending() && !signal_pending {
+            futex_call(word.cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
+        }
+        crate::signals::set_wait_word(c.th, None);
+        if crate::signals::thread_ending() || (!c.th.is_null() && crate::signals::guest_signal_has_pending(c.th)) {
             // The events stay for the queue's other threads, and the queue may go.
             kev_hold!();
             kqp(kq).waiters -= 1;
             put_queue(kq);
             return Sys::fail(d::EINTR_);
         }
-        futex_call(word.cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
         waiting = true;
     }
 }
@@ -5660,6 +5898,44 @@ pub(crate) mod tests {
         sock_event(kq, &[], None);
         assert_eq!(fd_closed(fd), 0);
         assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn timer_leeway_coalesces_unless_critical_and_exec_clears_mach_hooks() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        {
+            kev_hold!();
+            let i = free_knote();
+            attach_knote(i, 0);
+            kn(i).kev.filter = EVFILT_TIMER;
+            kn(i).kev.fflags = NOTE_MACHTIME | NOTE_LEEWAY;
+            kn(i).kev.ext[1] = 500;
+            timer_set(i, (1000, 0));
+            assert_eq!(kn(i).leeway, 500);
+            assert_eq!(expire_armed(500), 1500);
+
+            // NOTE_CRITICAL suppresses leeway.
+            kn(i).kev.fflags = NOTE_MACHTIME | NOTE_LEEWAY | NOTE_CRITICAL;
+            timer_set(i, (1000, 0));
+            assert_eq!(kn(i).leeway, 0);
+            assert_eq!(expire_armed(500), 1000);
+            detach_knote(i);
+        }
+        // 98d6e2f2: reset_after_exec clears Mach port hooks on surviving port names.
+        let q = kqueue_create();
+        assert_eq!(q.err, 0);
+        let kq = q.v0 as c_int;
+        let port = ipc::port_allocate(1);
+        let watch = Kev { ident: u64::from(port), filter: EVFILT_MACHPORT, flags: EV_ADD, ..Kev::ZERO };
+        assert_eq!(kevent_call(kq, &[watch], &mut [], 0), Sys::ok(0));
+        reset_after_exec();
+        assert_eq!(ipc::port_mod_refs(port, 1, -1), 0);
         unsafe { libc::close(kq) };
     }
 }

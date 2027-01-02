@@ -36,7 +36,7 @@ and preserve the matching rollback files.
 ### Native iKernel
 
 The [builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs) pins iDroid
-[`1a7bdada`](port-handoff/idroid-1a7bdada.md). [`c5efe1f5`](port-handoff/idroid-guest-c5efe1f5.md)
+[`3d85d8fe`](../idroid_todo.md). [`c5efe1f5`](port-handoff/idroid-guest-c5efe1f5.md)
 records earlier V54 lens selection and stereo PCM work. The V54 kit includes audio,
 camera, DNS, GPS, Ultra Island, VPN, boot guard, status bar, camera zoom, the companion
 and installer. `oneios-tool build ikernel guest --guest-parts clipboard` builds

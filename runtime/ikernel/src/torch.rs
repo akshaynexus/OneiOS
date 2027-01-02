@@ -943,8 +943,13 @@ mod tests {
         assert_eq!(gen, 1);
 
         // Send OFF followed immediately by close(fd) (as provider.m does): OFF must be applied before EOF.
+        // Shut down the write half first so a concurrent fork() in another test thread cannot keep
+        // pair[1] alive and delay EOF past recv_request().
         send_req(pair[1], kRequestOff, 0.0);
-        unsafe { libc::close(pair[1]) };
+        unsafe {
+            libc::shutdown(pair[1], libc::SHUT_WR);
+            libc::close(pair[1]);
+        }
         assert!(!recv_request(pair[0], 7));
         assert!(desired(Some(&mut op), Some(&mut level), Some(&mut gen), None));
         assert_eq!(op, kRequestOff);

@@ -9,11 +9,37 @@ image's storage class and pixel format when widening it for a reader so
 the transfer copies identical bytes and both views keep their indices.
 
 ---
+ .../src/graphics/decode/surface_cache.rs           | 10 ++-
+ .../src/graphics/decode/surface_cache/shapes.rs    | 63 ++++++++++++---
+ .../src/graphics/decode/surface_shapes.rs          | 94 +++++++++++++++++++++-
+ 3 files changed, 149 insertions(+), 18 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index c02112f..0ece5f5 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -10990,9 +10990,13 @@ impl<P: Platform> Caches<P> {
+         }
+     }
+
+-    /// The usage of the image of the shape `reference` names of the block at `block`'s cache,
+-    /// where it lies in place over the pages ([`shapes`]' "In place"); `None` for any other.
+-    pub(crate) fn in_place_usage(&self, block: u64, reference: &shapes::ShapeRef) -> Option<u64> {
++    /// The usage and actual key of the shape in place over the pages. A plain
++    /// texture can have found the storage shape of its extent.
++    pub(crate) fn in_place_info(
++        &self,
++        block: u64,
++        reference: &shapes::ShapeRef,
++    ) -> Option<(u64, ShapeKey)> {
+         let state = self.lock();
+         (state.by_block.get(&block)).and_then(|c| c.shapes.in_place_of(reference.id()))
+     }
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
-index 6d2f2bf..296010b 100644
+index 4a95963..99090b2 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
-@@ -1151,6 +1151,18 @@ pub(crate) struct HeldImage<T> {
+@@ -1297,6 +1297,18 @@ pub(crate) struct HeldImage<T> {
  }
 
  impl<T> Shape<T> {
@@ -32,7 +58,7 @@ index 6d2f2bf..296010b 100644
      /// Its image, and the plain images promoted into it that it holds (the module doc,
      /// "Promotion"): what goes with it.
      pub(crate) fn into_images(self) -> impl Iterator<Item = T> {
-@@ -1347,9 +1359,20 @@ impl<T> ShapeTable<T> {
+@@ -1509,11 +1521,22 @@ impl<T> ShapeTable<T> {
              into.video = false;
          }
          into.dirty |= gone.dirty;
@@ -42,6 +68,8 @@ index 6d2f2bf..296010b 100644
 +            tag.into.store(storage, Ordering::Release);
 +        }
          gone.tag.into.store(storage, Ordering::Release);
+         // Its copies are the storage shape's from here on, and so is what they cost.
+         into.tag.cost(gone.tag.copy_ns.load(Ordering::Relaxed));
          into.took.push(Arc::clone(&gone.tag));
 -        into.took.extend(gone.took.iter().cloned());
 +        into.took.extend(gone.took);
@@ -54,7 +82,7 @@ index 6d2f2bf..296010b 100644
          into.bytes += gone.bytes;
          into.held.push(HeldImage {
              image: gone.image,
-@@ -1448,14 +1471,7 @@ impl<T> ShapeTable<T> {
+@@ -1613,14 +1636,7 @@ impl<T> ShapeTable<T> {
      /// one, and their formats ([`Shape::formats`]).
      pub(crate) fn asked(&mut self, id: u64, usage: u64, format: u64) {
          if let Some(shape) = self.shapes.iter_mut().find(|s| s.id() == id) {
@@ -70,7 +98,7 @@ index 6d2f2bf..296010b 100644
          }
      }
 
-@@ -1525,11 +1541,12 @@ impl<T> ShapeTable<T> {
+@@ -1700,11 +1716,12 @@ impl<T> ShapeTable<T> {
          Some((shape.id(), shape.key, &shape.image, shape.asked?))
      }
 
@@ -86,7 +114,7 @@ index 6d2f2bf..296010b 100644
      }
 
      /// Whether one of its shapes lies in place over the surface's pages.
-@@ -2515,6 +2532,28 @@ mod tests {
+@@ -2686,6 +2703,28 @@ mod tests {
          );
      }
 
@@ -109,38 +137,17 @@ index 6d2f2bf..296010b 100644
 +        table.refused(storage.id(), "no-pages");
 +        table.promote(plain.id(), storage.id(), true).unwrap();
 +        assert_eq!(table.view_formats(storage.id()), [70, 80]);
-+        assert_eq!(table.movable(|_| true).unwrap().3, 0x7);
++        assert_eq!(table.movable(0, |_| true).unwrap().3, 0x7);
 +    }
 +
      #[test]
      fn a_promotion_moves_a_plain_shapes_references_and_write_into_the_storage_shape() {
          let mut table: ShapeTable<u32> = ShapeTable::default();
-diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index c730987..b9e7855 100644
---- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-+++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-@@ -10392,9 +10392,13 @@ impl<P: Platform> Caches<P> {
-         }
-     }
-
--    /// The usage of the image of the shape `reference` names of the block at `block`'s cache,
--    /// where it lies in place over the pages ([`shapes`]' "In place"); `None` for any other.
--    pub(crate) fn in_place_usage(&self, block: u64, reference: &shapes::ShapeRef) -> Option<u64> {
-+    /// The usage and actual key of the shape in place over the pages. A plain
-+    /// texture can have found the storage shape of its extent.
-+    pub(crate) fn in_place_info(
-+        &self,
-+        block: u64,
-+        reference: &shapes::ShapeRef,
-+    ) -> Option<(u64, ShapeKey)> {
-         let state = self.lock();
-         (state.by_block.get(&block)).and_then(|c| c.shapes.in_place_of(reference.id()))
-     }
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-index 30c5d5c..db0294b 100644
+index 54a4a7e..7346eff 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-@@ -325,7 +325,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -252,7 +252,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          };
          // An in-place image that does not take the texture's usage, or its format, moves to an
          // image of its kind's usage (`shapes`, "In place").
@@ -149,7 +156,7 @@ index 30c5d5c..db0294b 100644
              && widens(
                  in_place,
                  u64::from(d.usage),
-@@ -333,9 +333,20 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -260,9 +260,20 @@ impl<P: Platform> GraphicsDecoder<P> {
                  pixel_format,
              )
          {
@@ -171,7 +178,7 @@ index 30c5d5c..db0294b 100644
                  return unshaped(|_| {});
              };
              held = moved;
-@@ -7190,6 +7201,83 @@ mod tests {
+@@ -9321,6 +9332,83 @@ mod tests {
          );
      }
 
@@ -255,10 +262,10 @@ index 30c5d5c..db0294b 100644
      /// A texture whose usage the in-place image of its shape lacks (a render target, over an
      /// image made of `ShaderRead` alone) moves the shape to an image of its kind's usage, the
      /// platform's own: the in-place image copied into it, the earlier texture's view made a view
-@@ -7959,7 +8047,7 @@ mod tests {
+@@ -10746,7 +10834,7 @@ mod tests {
                      generation: Some(0),
                  };
-                 let held = caches.shape(&*p, &device, BLOCK, key, (&image, ask));
+                 let held = caches.shape(&device, BLOCK, key, (&image, ask));
 -                held.and_then(|(shape, _)| caches.in_place_usage(BLOCK, &shape))
 +                held.and_then(|(shape, _)| caches.in_place_info(BLOCK, &shape))
              });

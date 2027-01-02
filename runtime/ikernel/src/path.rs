@@ -920,18 +920,56 @@ fn publish_blob(fd: c_int, src: &CStr, dst: &CStr) -> c_int {
     }
 }
 
+fn is_uuid_bytes(s: &[u8]) -> bool {
+    s.len() == 36
+        && s.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Matches target-independent hidden sibling temp files used for atomic no-clobber
+/// publication: `os.CreateTemp(dir, ".<prefix>-*")` produces `.<prefix>-<decimal random>`,
+/// UUID-templated hidden staging names end in `-<uuid>`, and temporary suffixes sit at a dot
+/// boundary or trailing `~`. Persistent dotfiles (`.profile`, `.state-v2.db`, `.template`,
+/// `.partitions`) keep shared-inode hard-link semantics.
+fn hidden_tmp_publish_name(src: &[u8], dst: &[u8]) -> bool {
+    if src.len() < 2 || src[0] != b'.' || src[1] == b'.' {
+        return false;
+    }
+    if matches!(dst, b"" | b"." | b"..") {
+        return false;
+    }
+    if let Some(dash) = src.iter().rposition(|&b| b == b'-') {
+        if dash > 1 && dash + 1 < src.len() {
+            let suffix = &src[dash + 1..];
+            if suffix.len() >= 6 && suffix.iter().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if src.len() > 37 && src[src.len() - 37] == b'-' && is_uuid_bytes(&src[src.len() - 36..]) {
+        return true;
+    }
+    src.ends_with(b".tmp")
+        || src.ends_with(b".temp")
+        || src.ends_with(b".part")
+        || src.ends_with(b".partial")
+        || src.ends_with(b".new")
+        || src.ends_with(b".download")
+        || src.ends_with(b"~")
+}
+
 fn staged_name(src: &[u8], dst: &[u8]) -> bool {
     if matches!(dst, b"" | b"." | b"..") {
         return false;
     }
+    if hidden_tmp_publish_name(src, dst) {
+        return true;
+    }
     // Some clients use <target>.<uuid> with no .tmp suffix.
     if let Some(uuid) = src.strip_prefix(dst).and_then(|tail| tail.strip_prefix(b".")) {
-        if uuid.len() == 36
-            && uuid.iter().enumerate().all(|(i, b)| match i {
-                8 | 13 | 18 | 23 => *b == b'-',
-                _ => b.is_ascii_hexdigit(),
-            })
-        {
+        if is_uuid_bytes(uuid) {
             return true;
         }
     }
@@ -1192,11 +1230,11 @@ pub fn link_fallback(src: &CStr, dst: &CStr, error: c_int) -> c_int {
             return error;
         }
         let source = &src_guest[slash + 1..];
-        if staged_name(source, target) {
-            return publish_staged(src, dst, error, false).err().unwrap_or(0);
-        }
         if darwin::g_macos_ssv.load(Ordering::Relaxed) && source.starts_with(b".BC.") {
             return publish_staged(src, dst, error, true).err().unwrap_or(0);
+        }
+        if staged_name(source, target) {
+            return publish_staged(src, dst, error, false).err().unwrap_or(0);
         }
         return error;
     }
@@ -2811,7 +2849,9 @@ mod tests {
         for yes in ["a.tmp", ".a.tmp", "a.01.tmp", ".a.abc.01.tmp"] {
             assert!(staged_name(yes.as_bytes(), b"a"));
         }
-        for no in ["ordinary", "aa.tmp", "a..tmp", "a..abc.tmp", "a.abc..tmp", ".aa.tmp"] {
+        for no in
+            ["ordinary", "aa.tmp", "a..tmp", "a..abc.tmp", "a.abc..tmp", ".state-v2.db", ".template", ".partitions"]
+        {
             assert!(!staged_name(no.as_bytes(), b"a"));
         }
         assert!(!staged_name(b"a.tmp.tmp", b"a.tmp"));
@@ -2855,5 +2895,38 @@ mod tests {
         assert!(!network_cache_link(b"/r/NetworkCache/v/Blobs/abc", b"/r/NetworkCache/v/Records/x/y"));
         assert!(!network_cache_link(b"/r/NetworkCache/v/abc", b"/r/NetworkCache/v/Records/x-blob"));
         assert!(!network_cache_link(b"/r/NetworkCache/v/Blobs/abc", b"/s/NetworkCache/v/Records/x-blob"));
+    }
+
+    #[test]
+    fn hidden_sibling_temp_publication_names() {
+        for good in [
+            b".crychic-123456".as_slice(),
+            b".stage-12345678-1234-5678-9abc-def012345678",
+            b".secret.tmp",
+            b".secret.temp",
+            b".secret.part",
+            b".secret.partial",
+            b".secret.new",
+            b".secret.download",
+            b".secret~",
+        ] {
+            assert!(hidden_tmp_publish_name(good, b"secrets.id"), "expected staged: {:?}", core::str::from_utf8(good));
+        }
+        for bad in [
+            b".profile".as_slice(),
+            b".state-v2.db",
+            b".template",
+            b".partitions",
+            b".crychic-12345",
+            b"crychic-123456",
+            b"..",
+            b".",
+        ] {
+            assert!(
+                !hidden_tmp_publish_name(bad, b"secrets.id"),
+                "expected non-staged: {:?}",
+                core::str::from_utf8(bad)
+            );
+        }
     }
 }

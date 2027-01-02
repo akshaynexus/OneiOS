@@ -12,24 +12,32 @@ Use the existing background worker and one deadline per burst. Preserve
 the high private-RSS requirement for purging and the one-second cooldown.
 All driver calls and reclamation run outside the bookkeeping locks.
 
+---
+ crates/reims-vgpu-vulkan/src/os.rs                 |   2 +
+ crates/reims-vgpu-vulkan/src/os/compile_helper.rs  |   6 +
+ crates/reims-vgpu-vulkan/src/os/linux.rs           |   2 +
+ crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs | 231 ++++++++++++++++-----
+ crates/reims-vgpu/src/graphics/compile.rs          |   4 +
+ 5 files changed, 193 insertions(+), 52 deletions(-)
+
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index c7ccf0a1c9c6184f4639e2d63ef1ce5fdf11d859..fc862538c0282571e59bb0e6a04a0f4d405def58 100644
+index 395d346..9640c5a 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
-@@ -74,6 +74,8 @@ pub(crate) use host_os::keep_thread_name;
- /// A compile-pool make of 250 ms or more can request a background heap trim on glibc
- /// and on Android with Turnip under memory pressure (`os/linux/heap_trim.rs`).
+@@ -141,6 +141,8 @@ pub(crate) use host_os::keep_thread_name;
+ /// more is followed by a trim of the heap on another, which hands back to Linux the memory the
+ /// make's translation left free (`os/linux/heap_trim.rs`). Nothing on other hosts.
  pub use host_os::make_ended;
 +#[cfg(target_os = "android")]
 +pub use host_os::make_started;
- /// The calling thread's CPU slice, for the tests of the threads that ask for the wake slice, on
- /// Linux (`os/linux/hints.rs`).
- #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+ /// How many files the process may have open, which a dma-buf's import takes one of for as long as it
+ /// lives (`os/linux.rs`).
+ #[cfg(any(target_os = "linux", target_os = "android"))]
 diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
-index b3d4491ab9912f970cff0af92f0097576603705f..bc3fb399d00d2a531d6dfbab22bf2e29c56728a6 100644
+index 53980b0..23035b4 100644
 --- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
-@@ -166,6 +166,12 @@ pub(super) fn reclaim_headroom() -> Option<u64> {
+@@ -189,6 +189,12 @@ pub(super) fn reclaim_headroom() -> Option<u64> {
      host::free_memory()
  }
 
@@ -43,20 +51,20 @@ index b3d4491ab9912f970cff0af92f0097576603705f..bc3fb399d00d2a531d6dfbab22bf2e29
  const MEMORY_MOST: u64 = 3 << 30;
 
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
-index 51631e2de3be68e22cb87e022fe3d5f9f0f36fc3..d1e663cc3c94ceb6307c962f3ad4fb090a454f5e 100644
+index c88f83d..420e2d5 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
-@@ -30,6 +30,8 @@ pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
- #[cfg(any(target_env = "gnu", target_os = "android"))]
- pub use heap_trim::make_ended;
+@@ -35,6 +35,8 @@ pub(crate) use device_lend::{dma_buf_of_members, dma_bufs_of_host, runs_behind,
+ #[cfg(test)]
+ pub(crate) use dma_buf::scattered::Scattered;
  #[cfg(target_os = "android")]
 +pub use heap_trim::make_started;
 +#[cfg(target_os = "android")]
  pub(crate) use heap_trim::{finish_render_if_room, set_turnip_policy};
- #[cfg(test)]
- pub(crate) use hints::own_slice;
+ pub(crate) use hints::give_wake_slice;
+ pub use hints::{WAKE_SLICE_NS, ask_wake_slice};
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
-index 22fd62940d2333e88e0061ed1cdff5817d0eedc1..68af964cb8d3f4c2eb4d702349487d58d8379b33 100644
+index f8d060c..bb0f336 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
 @@ -2,6 +2,8 @@
@@ -175,7 +183,7 @@ index 22fd62940d2333e88e0061ed1cdff5817d0eedc1..68af964cb8d3f4c2eb4d702349487d58
                  )
              },
              finish,
-@@ -225,6 +226,12 @@ pub fn make_ended(took: Duration) {
+@@ -225,6 +226,12 @@ pub(super) fn make_ended(took: Duration) {
      }
  }
 
@@ -187,7 +195,7 @@ index 22fd62940d2333e88e0061ed1cdff5817d0eedc1..68af964cb8d3f4c2eb4d702349487d58
 +
  /// Starts the trim thread, with `stack` bytes of stack, where `started` says it does not run;
  /// whether it runs. The process goes on without it where the system refuses it (the module docs,
- /// "Where"). It drops the hints it inherited, as a display window's thread does.
+ /// "Where"). It drops the floor it inherited, as a display window's thread does.
 @@ -272,10 +279,18 @@ fn serve() {
      }
  }
@@ -433,11 +441,11 @@ index 22fd62940d2333e88e0061ed1cdff5817d0eedc1..68af964cb8d3f4c2eb4d702349487d58
 
      /// A trim thread the system refuses, here for a stack larger than the address space, as one
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index 4a73f832819f66bfc4e694d43a8b103f151aa52a..bddf2ef6e2a7f8efdfaaabe5379fbc068a642a2b 100644
+index b1c6077..0439553 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
-@@ -1180,7 +1180,11 @@ fn run(shared: &Shared, queued: Queued) {
-         .and_then(|_| rt_platform::device::render_make_parts());
+@@ -1332,7 +1332,11 @@ fn run(shared: &Shared, queued: Queued) {
+     let text = in_flight_text(of, &what);
      trace::event("cmpstart", &[of.obj_id]);
      let in_flight = InFlight::set(&text);
 +    #[cfg(target_os = "android")]
@@ -447,4 +455,4 @@ index 4a73f832819f66bfc4e694d43a8b103f151aa52a..bddf2ef6e2a7f8efdfaaabe5379fbc06
 +    drop(making);
      drop(in_flight);
      trace::event("cmpend", &[of.obj_id]);
-     let others = pipeline.map(|begun| shared.pipelines.end(begun));
+     let ended = (shared.now)();

@@ -26,6 +26,10 @@ pub const kCreateFile: i32 = 0;
 pub const kDelete: i32 = 1;
 pub const kRename: i32 = 3;
 pub const kCreateDir: i32 = 7;
+pub const kXattrModified: i32 = 9;
+pub const kXattrRemoved: i32 = 10;
+pub const kDocidCreated: i32 = 11;
+pub const kDocidChanged: i32 = 12;
 pub const kModeHardLink: u32 = 1 << 31;
 pub const kPathMax: usize = 1024;
 const DROPPED: i32 = 999;
@@ -187,8 +191,12 @@ fn endpoint(shared: &'static Shared) -> Result<Endpoint, c_int> {
     Ok(Endpoint { shared, fd: private_copy(sock.as_raw_fd())?, addr, len })
 }
 
+pub fn active() -> bool {
+    d::g_macos_ssv.load(Relaxed) || crate::identity::ios()
+}
+
 pub fn init() {
-    if d::g_macos_ssv.load(Relaxed) && ENDPOINT.get().is_none() {
+    if active() && ENDPOINT.get().is_none() {
         let slot = proc::shared_slot(c"fsevents", size_of::<Shared>()).cast::<Shared>();
         // SAFETY: init is called once before the first fork. The arena lives for this boot.
         match unsafe { slot.as_ref() }.ok_or(d::ENOMEM_).and_then(endpoint) {
@@ -438,6 +446,25 @@ impl Watcher {
             let mut at = head + size_of::<Header>() as u64;
             let whole = out.len();
             let kind = h.kind | if self.extended && h.cut != 0 { 0x2000 } else { 0 };
+            if matches!(h.kind, kDocidCreated | kDocidChanged) {
+                // fseventsd takes the first INT64 as the document ID; omit the timestamp.
+                let document = u64::from(h.info[0].document);
+                out.extend_from_slice(&h.kind.to_ne_bytes());
+                out.extend_from_slice(&h.pid.to_ne_bytes());
+                arg(out, 9, &h.info[0].dev.to_ne_bytes()); // FSE_ARG_DEV
+                arg(out, 7, &h.info[0].ino.to_ne_bytes()); // FSE_ARG_INO (from)
+                arg(out, 7, &h.info[1].ino.to_ne_bytes()); // FSE_ARG_INO (to)
+                arg(out, 5, &document.to_ne_bytes()); // FSE_ARG_INT64
+                out.extend_from_slice(&0xb33fu16.to_ne_bytes());
+                if out.len() > cap {
+                    out.truncate(whole);
+                    return whole != 0;
+                }
+                head = at;
+                self.head.store(head, Release);
+                self.count = self.count.saturating_sub(1);
+                continue;
+            }
             out.extend_from_slice(&kind.to_ne_bytes());
             out.extend_from_slice(&h.pid.to_ne_bytes());
             for (i, &len) in h.len.iter().enumerate() {
@@ -480,9 +507,18 @@ impl Watcher {
     fn settle(&mut self, fd: c_int, sender: c_int, lost: bool) {
         if name_of(fd) == self.name.load(Relaxed) {
             let mut byte = 0u8;
-            // Drain ready datagrams only. Re-arm after partial reads so an
+            // Drain ready datagrams only, retrying EINTR. Re-arm after partial reads so an
             // edge-triggered kqueue also observes the remaining records.
-            while unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT) } > 0 {}
+            loop {
+                let r = unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT) };
+                if r > 0 {
+                    continue;
+                }
+                if r < 0 && errno() == libc::EINTR {
+                    continue;
+                }
+                break;
+            }
         }
         self.dropped |= lost;
         if self.head.load(Relaxed) != self.tail.load(Relaxed) || self.dropped {
@@ -525,6 +561,34 @@ pub fn post(kind: i32, pid: i32, time: u64, from: &File, to: Option<&File>) {
                 && w.types & (1 << kind) != 0
                 && !w.devices[..w.ndevices].contains(&dev)
                 && !w.append(ep.fd.as_raw_fd(), &h, from, to)
+            {
+                w.release();
+                changed = true;
+            }
+        }
+        if changed {
+            ep.shared.update_wanted(slots);
+        }
+    });
+}
+
+/// Document events carry device, old inode, new inode and ID, without a path.
+pub fn post_document(kind: i32, pid: i32, time: u64, dev: i32, from: u64, to: u64, document: u32) {
+    if !wanted(kind) {
+        return;
+    }
+    let Some(ep) = ENDPOINT.get() else { return };
+    let mut h = Header { time, kind, pid, ..Default::default() };
+    h.info[0] = Info { ino: from, dev, mode: 0, uid: 0, document };
+    h.info[1].ino = to;
+    let empty = File { path: Vec::new(), info: None, cut: false };
+    ep.shared.with_slots(|slots| {
+        let mut changed = false;
+        for w in &mut *slots {
+            if w.name.load(Relaxed) != 0
+                && w.types & (1 << kind) != 0
+                && !w.devices[..w.ndevices].contains(&dev)
+                && !w.append(ep.fd.as_raw_fd(), &h, &empty, None)
             {
                 w.release();
                 changed = true;
@@ -589,15 +653,15 @@ struct CloneArgs {
 }
 
 fn clone_watcher(device: c_int, arg: u64) -> Result<(), c_int> {
-    let mac = d::g_macos_ssv.load(Relaxed);
-    if mac && !is_device(device) {
+    let live = active();
+    if live && !is_device(device) {
         return Err(d::ENOTTY_);
     }
     let mut args = CloneArgs::default();
     if !copy_in((&raw mut args).cast(), arg, size_of::<CloneArgs>()) {
         return Err(d::EFAULT_);
     }
-    if !mac {
+    if !live {
         if args.fd == 0 {
             return Err(d::EINVAL_);
         }
@@ -657,7 +721,7 @@ fn watcher_ioctl(fd: c_int, req: u32, arg: u64) -> Result<(), c_int> {
     if req == kGetCurrentId {
         let id = if name != 0 {
             ENDPOINT.get().ok_or(d::ENOTTY_)?.shared.with_watcher(name, |w| w.last)?
-        } else if !d::g_macos_ssv.load(Relaxed) && is_device(fd) {
+        } else if !active() && is_device(fd) {
             0
         } else {
             return Err(d::ENOTTY_);
@@ -797,7 +861,7 @@ mod tests {
         shm::init();
         proc::init_first(1);
         init();
-        assert_eq!(ENDPOINT.get().is_some(), mac);
+        assert_eq!(ENDPOINT.get().is_some(), active());
         true
     }
 
@@ -847,27 +911,39 @@ mod tests {
     }
 
     #[test]
-    fn ios_clone_stays_idle_and_closes_failed_results() {
+    fn ios_clone_delivers_directory_and_document_events() {
         if !setup(false) {
             return;
         }
+        assert!(active());
         let reader = new_reader(8);
         let fd = reader.as_raw_fd();
-        let page = crate::vm::test_guest_page();
+        assert!(wanted(kCreateFile));
+        assert!(wanted(kDocidCreated));
+        assert_ne!(watcher(fd), 0);
         post(kCreateFile, 1, 5, &sample(), None);
-        assert!(!ready(fd));
-        assert!(!wanted(kCreateFile));
-        assert_eq!(watcher(fd), 0);
-        store(page, &u64::MAX);
-        assert_eq!(ioctl(fd, kGetCurrentId, page), Sys::ok(0));
-        assert_eq!(unsafe { (page as *const u64).read() }, 0);
-        store(page, &CloneArgs { fd: u64::MAX, ..Default::default() });
-        assert_eq!(ioctl(fd, kClone, page), Sys::fail(d::EFAULT_));
-        assert_eq!(local().idle_writers.len(), 1);
-        forget(fd);
+        assert!(ready(fd));
+        let bytes = read(fd);
+        assert_eq!(&bytes[..4], &kCreateFile.to_ne_bytes());
+
+        post_document(kDocidCreated, 2, 9, 7, 0, 55, 123);
+        assert!(ready(fd));
+        let doc = read(fd);
+        assert_eq!(&doc[..4], &kDocidCreated.to_ne_bytes());
+        assert_eq!(&doc[4..8], &2i32.to_ne_bytes());
+        // FSE_ARG_DEV (9), len 4, dev 7
+        assert_eq!(&doc[8..12], &[9, 0, 4, 0]);
+        assert_eq!(&doc[12..16], &7i32.to_ne_bytes());
+        // FSE_ARG_INO (7) from=0, to=55
+        assert_eq!(&doc[16..20], &[7, 0, 8, 0]);
+        assert_eq!(&doc[20..28], &0u64.to_ne_bytes());
+        assert_eq!(&doc[28..32], &[7, 0, 8, 0]);
+        assert_eq!(&doc[32..40], &55u64.to_ne_bytes());
+        // FSE_ARG_INT64 (5) document=123, then FSE_ARG_DONE (0xb33f)
+        assert_eq!(&doc[40..44], &[5, 0, 8, 0]);
+        assert_eq!(&doc[44..52], &123u64.to_ne_bytes());
+        assert_eq!(&doc[52..54], &0xb33fu16.to_ne_bytes());
         drop(reader);
-        let _other = new_reader(8);
-        assert_eq!(local().idle_writers.len(), 1);
     }
 
     #[test]
@@ -1196,24 +1272,33 @@ mod tests {
     #[test]
     fn only_a_cloned_descriptor_and_its_duplicates_have_a_current_id() {
         const GET: u64 = kGetCurrentId as u64;
-        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::shm::init();
-        crate::proc::init_first(1);
+        if !setup(false) {
+            return;
+        }
         let page = crate::vm::test_guest_page();
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let pipe = fds[0] as u64;
         unsafe { (page as *mut u64).write(u64::MAX) };
         assert_eq!(syscall(B_ioctl, &[pipe, GET, page]), Sys::fail(d::ENOTTY_));
+        // Uncloned /dev/fsevents descriptors track dup/close but do not answer kGetCurrentId on active iOS.
         note(fds[0]);
-        let copy = syscall(B_dup, &[pipe]).v0;
+        let dev_copy = syscall(B_dup, &[pipe]).v0;
+        assert_eq!(syscall(B_ioctl, &[dev_copy, GET, page]), Sys::fail(d::ENOTTY_));
+        assert_eq!(syscall(B_close, &[dev_copy]), Sys::ok(0));
+        assert!(!watched(dev_copy as c_int) && watched(fds[0]));
+        assert_eq!(syscall(B_close, &[pipe]), Sys::ok(0));
+        assert!(!watched(fds[0]));
+        assert_eq!(syscall(B_close, &[fds[1] as u64]), Sys::ok(0));
+
+        // A cloned watcher and its duplicate both answer kGetCurrentId.
+        let reader = subscribe(16, [1; 16]);
+        let rfd = reader.as_raw_fd() as u64;
+        let copy = syscall(B_dup, &[rfd]).v0;
         assert_eq!(syscall(B_ioctl, &[copy, GET, page]), Sys::ok(0));
         assert_eq!(unsafe { (page as *const u64).read() }, 0);
         assert_eq!(syscall(B_ioctl, &[copy, GET, 0]), Sys::fail(d::EFAULT_));
         assert_eq!(syscall(B_close, &[copy]), Sys::ok(0));
-        assert!(!watched(copy as c_int) && watched(fds[0]));
-        assert_eq!(syscall(B_close, &[pipe]), Sys::ok(0));
-        assert!(!watched(fds[0]));
-        assert_eq!(syscall(B_close, &[fds[1] as u64]), Sys::ok(0));
+        assert_eq!(syscall(B_ioctl, &[rfd, GET, page]), Sys::ok(0));
     }
 }

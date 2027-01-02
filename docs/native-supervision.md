@@ -107,13 +107,14 @@ had 37 underruns, 2,848 dropped frames and `slips +14794/-815`. Host tests
 checked opposite-channel ramps through the driver and socket reconnects.
 [Playback quality needs separate phone evidence](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/native-supervision.md#L78-L104).
 
-Only iPhone audiomxd opens the private PCM and demand FIFOs. `DigitalMic`
-requires both at startup. [MicLink](hardware-audio-capture.md#native-microphone)
+Only iPhone audiomxd opens the private PCM and demand FIFOs. The updated
+driver publishes `DigitalMic` when both are linked and withdraws it if either
+disappears. [MicLink](hardware-audio-capture.md#native-microphone)
 prepares stopped input, duplicates mono in 5 ms periods, queues at most two
 cycles and drains unread audio on stop. **The helper can keep capturing and
 discarding for 60 s after STOP.** See [privacy controls](../drivers/audio/README.md#native-ikernel-recording-on-the-s24-and-s26-ultra).
-`ONEIOS_IKERNEL_MIC=0` omits input. An existing DigitalMic driver needs only the
-matching runtime routing fix. For driver changes build
+`ONEIOS_IKERNEL_MIC=0` omits input. Older drivers still check only at startup.
+For hot-plug support build
 `oneios-tool build ikernel rust guest --guest-parts audio`. Review the broader
 effects of [guest synchronization](build/v54.md) before using `--audio-driver`.
 

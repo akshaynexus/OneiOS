@@ -1130,6 +1130,18 @@ pub fn build_registry_with_identity(dt: &DtNode, camera: bool, profile: &Identit
             children: Vec::new(),
         });
     }
+    // No Apple Exclaves or hardware Secure Indicator Light exist on Android
+    // (kernel reports kern.exclaves_status = 0xFF).
+    if let Some(node) = find_mut(&mut tree, "backlight") {
+        node.props.del("sil-enabled");
+    }
+    if let Some(prod) = find_mut(&mut tree, "product") {
+        prod.props.del("has-exclaves");
+        prod.props.del("exclaves-enabled");
+        if let Some(audio) = find_mut(prod, "audio") {
+            audio.props.del("supports-secure-microphone");
+        }
+    }
     if lcd(dt) {
         if let Some(node) = find_mut(&mut tree, "backlight") {
             let svc = backlight_service(node, &mut id, false);
@@ -1283,6 +1295,10 @@ fn backlight_service(node: &RegNode, id: &mut Ids, oled_defaults: bool) -> RegNo
                 kv("lMidPanel", Num(mid)),
                 kv("lMinPanel", Num(least)),
                 kv("milliAmps2NitsScaleFactor", Num(1 << 16)),
+                // iOS 18's CoreBrightness takes these three without checking whether they are present.
+                kv("current-for-max-backlight", Num(max_cur)),
+                kv("current-for-mid-backlight", Num(mid_cur)),
+                kv("hardware-max-current-limit", Num(max_cur)),
             ])),
         ),
     ]);
@@ -1467,8 +1483,8 @@ pub fn make_registry(devicetree: &Path, out: &Path, camera: bool) -> Result<()> 
 
 pub const REGISTRY_VERSION: &str = "9\n";
 pub const WATCH_REGISTRY_VERSION: &str = "3.3\n";
-pub const MAC_REGISTRY_VERSION: &str = "mac-8\n";
-pub const PAD_REGISTRY_VERSION: &str = "3\n";
+pub const MAC_REGISTRY_VERSION: &str = "mac-9\n";
+pub const PAD_REGISTRY_VERSION: &str = "4\n";
 
 fn stamp_for(dt: &DtNode) -> &'static str {
     let model = dt.prop("model").unwrap_or_default();
@@ -1517,7 +1533,10 @@ pub fn refresh_registry(root: &Path, tree: &Path) -> Result<bool> {
     );
     if valid
         && version == MAC_REGISTRY_VERSION
-        && matches!(stamp.as_slice(), b"mac-2\n" | b"mac-3\n" | b"mac-4\n" | b"mac-5\n" | b"mac-6\n" | b"mac-7\n")
+        && matches!(
+            stamp.as_slice(),
+            b"mac-2\n" | b"mac-3\n" | b"mac-4\n" | b"mac-5\n" | b"mac-6\n" | b"mac-7\n" | b"mac-8\n"
+        )
     {
         let mut tree = current?;
         crate::macos::migrate_mac_storage(&mut tree)?;
@@ -2590,5 +2609,65 @@ identity-regulatory-model=A3257
         let migrated = crate::registry_migrate::read_registry(&dir.join(REGISTRY_FILE)).unwrap();
         assert!(!has_node(&migrated, "ane"), "migrated legacy registry still contains ane");
         assert!(has_node(&migrated, "arm-io") && has_node(&migrated, "isp"));
+    }
+
+    #[test]
+    fn strips_exclave_and_sil_properties_and_populates_ios18_backlight_params() {
+        let dt = DtNode {
+            props: vec![
+                DtProp { name: "name".into(), value: b"device-tree\0".to_vec(), placeholder: false },
+                DtProp { name: "model".into(), value: b"iPad14,1\0".to_vec(), placeholder: false },
+            ],
+            children: vec![
+                DtNode {
+                    props: vec![
+                        DtProp { name: "name".into(), value: b"backlight\0".to_vec(), placeholder: false },
+                        DtProp { name: "sil-enabled".into(), value: u32(1), placeholder: false },
+                        DtProp { name: "milliAmps2DACTablePart1".into(), value: u32(1), placeholder: false },
+                        DtProp { name: "LmaxProduct".into(), value: u32(500 << 16), placeholder: false },
+                        DtProp { name: "LmidProduct".into(), value: u32(140 << 16), placeholder: false },
+                        DtProp { name: "LminProduct".into(), value: u32(2 << 16), placeholder: false },
+                        DtProp { name: "calibratedMaxCurrent".into(), value: u32(25 << 16), placeholder: false },
+                        DtProp { name: "calibratedMidCurrent".into(), value: u32(12 << 16), placeholder: false },
+                    ],
+                    children: Vec::new(),
+                },
+                DtNode {
+                    props: vec![
+                        DtProp { name: "name".into(), value: b"product\0".to_vec(), placeholder: false },
+                        DtProp { name: "has-exclaves".into(), value: u32(1), placeholder: false },
+                        DtProp { name: "exclaves-enabled".into(), value: u32(1), placeholder: false },
+                        DtProp { name: "keep-prop".into(), value: u32(7), placeholder: false },
+                    ],
+                    children: vec![DtNode {
+                        props: vec![
+                            DtProp { name: "name".into(), value: b"audio\0".to_vec(), placeholder: false },
+                            DtProp { name: "supports-secure-microphone".into(), value: u32(1), placeholder: false },
+                            DtProp { name: "speaker-count".into(), value: u32(2), placeholder: false },
+                        ],
+                        children: Vec::new(),
+                    }],
+                },
+            ],
+        };
+
+        let mut reg = build_registry(&dt, false);
+        let bl = find_mut(&mut reg, "backlight").expect("backlight node");
+        assert!(bl.props.get("sil-enabled").is_none());
+        let bl_svc = bl.children.iter().find(|c| c.class == "AppleARMBacklight").expect("backlight service");
+        let Value::Dict(cal) = bl_svc.props.get("backlight-calibration-parameters").expect("cal params") else {
+            panic!("expected cal dict");
+        };
+        assert_eq!(cal.get("current-for-max-backlight"), Some(&Value::Num(25 << 16)));
+        assert_eq!(cal.get("current-for-mid-backlight"), Some(&Value::Num(12 << 16)));
+        assert_eq!(cal.get("hardware-max-current-limit"), Some(&Value::Num(25 << 16)));
+
+        let prod = find_mut(&mut reg, "product").expect("product node");
+        assert!(prod.props.get("has-exclaves").is_none());
+        assert!(prod.props.get("exclaves-enabled").is_none());
+        assert!(prod.props.get("keep-prop").is_some());
+        let audio = find_mut(prod, "audio").expect("product/audio node");
+        assert!(audio.props.get("supports-secure-microphone").is_none());
+        assert!(audio.props.get("speaker-count").is_some());
     }
 }

@@ -9,12 +9,21 @@ dispatch in the consuming command buffer after earlier writers and
 waits. Keep the guest's shared surface and normal ordering intact.
 
 ---
+ guest/bundle/src/RgfxCommandObjects.mm  |   4 +
+ guest/bundle/src/RgfxEncoder.cpp        |  44 +++++++++++
+ guest/bundle/src/RgfxEncoder.hpp        |  13 ++++
+ guest/bundle/src/RgfxIOSurface.h        |   6 +-
+ guest/bundle/src/RgfxIOSurface.mm       | 130 +++++++++++++++++++++++++++++++-
+ guest/bundle/src/RgfxPassState.cpp      |   1 +
+ guest/bundle/tests/serializer_tests.cpp |  74 ++++++++++++++++++
+ 7 files changed, 270 insertions(+), 2 deletions(-)
+
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index a0bb8444570785acc5e28a272a05386632fedf80..b71b4c627cb6f70af385aa255a55fdccf6a0ae3b 100644
+index 166fd7c..6e581a7 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
-@@ -322,6 +322,10 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
- 		if (!surface && !shadows)
+@@ -361,6 +361,10 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
+ 		if (!surface && !shadows && !copies)
  			enc->namedNote((__bridge const void *)obj, id);
  	}
 +	if (how == kRgfxBinds && surface && r->_rgfxSurfaceRoot == obj &&
@@ -23,39 +32,36 @@ index a0bb8444570785acc5e28a272a05386632fedf80..b71b4c627cb6f70af385aa255a55fdcc
 +	}
  	return id;
  }
- 
+
 diff --git a/guest/bundle/src/RgfxEncoder.cpp b/guest/bundle/src/RgfxEncoder.cpp
-index 329ba0f6844329e7e32bdeb8e1a2bcae7d2e957b..6091d73ac34b457070e3de47557be4c61e700207 100644
+index 85a3def..df6637c 100644
 --- a/guest/bundle/src/RgfxEncoder.cpp
 +++ b/guest/bundle/src/RgfxEncoder.cpp
-@@ -276,6 +276,8 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
-                                   const RgfxRenderPassRateMap *rate_map)
+@@ -652,6 +652,7 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
  {
- 	m_encoderOpen = true;
+ 	opened();
+ 	m_renders = true;
 +	m_capturePass = true;
-+	m_passStart = m_cur - m_ops;
  	desc.color_count = color_count;
  	desc.flags &= ~(RGFX_PASS_FLAG_SAMPLE_POSITIONS | RGFX_PASS_FLAG_VISIBILITY_RESULT |
  	                RGFX_PASS_FLAG_RATE_MAP);
-@@ -317,6 +319,8 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
+@@ -693,6 +694,7 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
  void RgfxEncoder::beginComputePass()
  {
- 	m_encoderOpen = true;
+ 	opened();
 +	m_capturePass = true;
-+	m_passStart = m_cur - m_ops;
  	appendOp(RGFX_OP_ENCODER_BEGIN_COMPUTE); // empty body: Metal's default pass
  }
- 
-@@ -326,6 +330,8 @@ void RgfxEncoder::beginComputePass(uint32_t dispatch_type)
+
+@@ -702,6 +704,7 @@ void RgfxEncoder::beginComputePass(uint32_t dispatch_type)
  	d.dispatch_type = dispatch_type;
  	d.flags = RGFX_COMPUTE_PASS_FLAG_DISPATCH_TYPE;
- 	m_encoderOpen = true;
+ 	opened();
 +	m_capturePass = true;
-+	m_passStart = m_cur - m_ops;
  	appendOp(RGFX_OP_ENCODER_BEGIN_COMPUTE, &d, sizeof(d));
  }
- 
-@@ -385,9 +391,34 @@ void RgfxEncoder::appendVideoDecode(uint16_t tag, const void *body, size_t n,
+
+@@ -761,9 +764,50 @@ void RgfxEncoder::appendVideoDecode(uint16_t tag, const void *body, size_t n,
  void RgfxEncoder::endEncoder()
  {
  	m_encoderOpen = false;
@@ -63,7 +69,7 @@ index 329ba0f6844329e7e32bdeb8e1a2bcae7d2e957b..6091d73ac34b457070e3de47557be4c6
 +	m_captureSource = m_captureResult = 0;
  	appendOp(RGFX_OP_ENCODER_END);
  }
- 
+
 +void RgfxEncoder::decodeCapture(RgfxObjId pipeline, RgfxObjId src, RgfxObjId dst,
 +                                uint32_t width, uint32_t height)
 +{
@@ -71,87 +77,105 @@ index 329ba0f6844329e7e32bdeb8e1a2bcae7d2e957b..6091d73ac34b457070e3de47557be4c6
 +	// don't move this dispatch ahead of an earlier writer or event wait.
 +	RgfxEncoder decode(SegmentOf{*this});
 +	decode.beginComputePass();
-+	decode.computeSetComputePipelineState(pipeline);
-+	decode.computeSetTexture(src, 0);
-+	decode.computeSetTexture(dst, 1);
-+	decode.computeDispatchThreadgroups((width + 7) / 8, (height + 7) / 8, 1, 8, 8, 1);
++	decode.put(RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE, RgfxOpSetPipelineState{.pipeline_obj_id = pipeline});
++	decode.put(RGFX_OP_COMPUTE_SET_TEXTURE, RgfxOpSetTexture{.texture_obj_id = src, .index = 0});
++	decode.put(RGFX_OP_COMPUTE_SET_TEXTURE, RgfxOpSetTexture{.texture_obj_id = dst, .index = 1});
++	decode.put(RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS,
++	           RgfxComputeOpDispatchThreadgroups{.threadgroups_width = (width + 7) / 8,
++	                                             .threadgroups_height = (height + 7) / 8,
++	                                             .threadgroups_depth = 1, .threads_width = 8,
++	                                             .threads_height = 8, .threads_depth = 1});
 +	decode.endEncoder();
 +	const size_t bytes = decode.opBytes();
-+	const size_t tail = static_cast<size_t>(m_cur - m_ops) - m_passStart;
-+	reserve(bytes);
-+	uint8_t *start = m_ops + m_passStart;
++	// Only the unsent suffix is mutable. A grow may move it into a region block,
++	// leaving just the last piece at m_ops. Bring it together before inserting.
++	if (!canDecodeCapture())
++		return;
++	endPieces();
++	if (!m_inBlock && static_cast<size_t>(m_end - m_cur) < bytes)
++		grow(bytes);
++	if (m_inBlock)
++		backToStore(bytes);
++	uint8_t *start = m_ops + (m_encoderAt - m_pieced);
++	const size_t tail = static_cast<size_t>(m_cur - start);
++	m_cur += bytes;
 +	std::memmove(start + bytes, start, tail);
 +	std::memcpy(start, decode.ops(), bytes);
-+	m_passStart += bytes;
++	for (auto &draw : m_drawn)
++		if (draw.at != kNoNaming && draw.at >= m_encoderAt)
++			draw.at += bytes;
++	m_encoderAt += bytes;
 +	m_captureSource = src;
 +	m_captureResult = dst;
 +}
 +
- void RgfxEncoder::signalEvent(RgfxObjId event, uint64_t value)
- {
- 	RgfxOpEvent b = {};
+ // --- render ops -------------------------------------------------------------
+
+ void RgfxEncoder::renderSetViewport(double origin_x, double origin_y, double width, double height,
 diff --git a/guest/bundle/src/RgfxEncoder.hpp b/guest/bundle/src/RgfxEncoder.hpp
-index 1547e610af14ac05efd22a7892262015f7152046..058ec517c92ff5b1e44564188bb20b35f8d158ff 100644
+index 3c18ae9..499c474 100644
 --- a/guest/bundle/src/RgfxEncoder.hpp
 +++ b/guest/bundle/src/RgfxEncoder.hpp
-@@ -192,6 +192,14 @@ public:
+@@ -269,6 +269,17 @@ public:
  	/// Whether an encoder is open on the stream: a begin op written and its end not yet. The
  	/// command buffer's event calls end the process then, as Metal's do.
  	bool encoderOpen() const { return m_encoderOpen; }
 +	// Place the conversion after the previous encoder and event waits, before
 +	// the first read in this pass. The destination belongs to this buffer.
-+	bool canDecodeCapture() const { return m_ring && m_encoderOpen && m_keep && m_capturePass; }
++	bool canDecodeCapture() const
++	{
++		return m_ring && m_encoderOpen && m_keep && m_capturePass && m_encoderAt >= m_pieced;
++	}
 +	RgfxObjId decodedCapture(RgfxObjId source) const
 +	{
 +		return source == m_captureSource ? m_captureResult : 0;
 +	}
 +	void decodeCapture(RgfxObjId pipeline, RgfxObjId src, RgfxObjId dst, uint32_t width, uint32_t height);
- 	/// The buffer signals `event` (an event or a shared event) to `value`
- 	/// (`encodeSignalEvent:value:`), between encoders.
- 	void signalEvent(RgfxObjId event, uint64_t value);
-@@ -847,6 +855,9 @@ private:
- 	uint32_t m_renderStateSet = 0;
- 	// Whether an encoder is open (encoderOpen).
- 	bool m_encoderOpen = false;
+
+ 	// --- video ops (RGFX_OP_VIDEO_*, group 4) ----------------------------------
+
+@@ -849,6 +860,8 @@ private:
+ 	// before its own first op (hasOps).
+ 	uint64_t m_encoderAt = 0;
+ 	uint64_t m_startBytes = 0;
 +	bool m_capturePass = false;
-+	size_t m_passStart = 0;
 +	RgfxObjId m_captureSource = 0, m_captureResult = 0;
  	uint64_t m_keepStamp;
  	std::vector<std::shared_ptr<void>> m_surfaceWrites;
  	std::vector<std::shared_ptr<void>> m_surfaceUses;
 diff --git a/guest/bundle/src/RgfxIOSurface.h b/guest/bundle/src/RgfxIOSurface.h
-index 9527ccf002fdeab74a6bf995f00a782d1a4ecfaa..40c51cbc56c73a170671eff3748fa116c301eb61 100644
+index c377d46..8ef3aee 100644
 --- a/guest/bundle/src/RgfxIOSurface.h
 +++ b/guest/bundle/src/RgfxIOSurface.h
-@@ -163,7 +163,11 @@ class RgfxSerializer;
- 
+@@ -162,7 +162,11 @@ class RgfxSerializer;
+
  NS_ASSUME_NONNULL_BEGIN
- 
+
 -@interface RgfxIOSurfaceTexture : RgfxTexture
 +@interface RgfxIOSurfaceTexture : RgfxTexture {
 +@package
 +	id<MTLComputePipelineState> _Nullable _captureDecode;
 +}
 +- (uint64_t)rgfxCaptureSample:(RgfxEncoder *_Nonnull)enc;
- 
+
  /// A texture of shape `descriptor` over plane `plane` of `surface`, over the plane's GPU
  /// view, taken on first use: the surface's pages in place, else a copy in its shared block or a
 diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
-index 37189e72da42d4c20050b907d195ecef749c320f..b469b70ea23f4ace5c4c92e0a9e23efd6341539a 100644
+index 6e28ed2..bf74f76 100644
 --- a/guest/bundle/src/RgfxIOSurface.mm
 +++ b/guest/bundle/src/RgfxIOSurface.mm
-@@ -7,6 +7,7 @@
- #include "RgfxLogOnce.hpp"
- 
+@@ -8,6 +8,7 @@
+
  #import "RgfxBuffer.h"
+ #import "RgfxInterop.h"
 +#import <objc/runtime.h>
- 
+
  #include <algorithm>
  #include <atomic>
-@@ -1713,6 +1714,90 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
+@@ -1921,6 +1922,90 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
  	gSurfaceSeeds.store(on ? 1 : 0, std::memory_order_relaxed);
  }
- 
+
 +// CVMetalTextureCache asks for a sampled sRGB view of the compositor's packed
 +// w30r capture. Decode before filtering. The native BGR10_XR read is the signed
 +// code offset divided by 510. The measured transfer steps below are from
@@ -239,10 +263,10 @@ index 37189e72da42d4c20050b907d195ecef749c320f..b469b70ea23f4ace5c4c92e0a9e23efd
  @interface RgfxIOSurfaceTexture ()
  - (std::shared_ptr<RgfxSurfaceShadow>)rgfxShadow;
  - (uint64_t)rgfxOffsetInPlane;
-@@ -1807,8 +1892,29 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
+@@ -2028,8 +2113,29 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
  	RgfxCreated created = serializer->createTextureFromIOSurface(
  	    [(RgfxResource *)shadow->buffer rgfxObjId], p.offset + offset, p.pitch, shadow->surfaceId,
- 	    static_cast<uint32_t>(plane), hostDesc, shadow->writersAt, shadow->facts(), shadow->cached);
+ 	    static_cast<uint32_t>(plane), hostDesc, shadow->writersAt, facts, shadow->cached);
 +	id<MTLComputePipelineState> decoder = nil;
 +	// Restrict the emulation to SpringBoard's read of a single-plane w30r
 +	// wallpaper capture. Leave producers, other formats, views and native
@@ -260,7 +284,7 @@ index 37189e72da42d4c20050b907d195ecef749c320f..b469b70ea23f4ace5c4c92e0a9e23efd
 +		    (decoder = captureDecoder(device))) {
 +			created = serializer->createTextureFromIOSurface(
 +			    [(RgfxResource *)shadow->buffer rgfxObjId], p.offset, p.pitch, shadow->surfaceId,
-+			    0, hostDesc, shadow->writersAt, shadow->facts(), true);
++			    0, hostDesc, shadow->writersAt, facts, true);
 +		}
 +	}
  	if (!created.posted && created.status == RGFX_STATUS_REFUSED) {
@@ -270,15 +294,15 @@ index 37189e72da42d4c20050b907d195ecef749c320f..b469b70ea23f4ace5c4c92e0a9e23efd
  		return nil;
  	}
  	if (created.resource_id == 0) {
-@@ -1835,10 +1941,32 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
- 	t->_plane = plane;
+@@ -2057,10 +2163,32 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
  	t->_offset = offset;
  	t->_rgfxSurfaceRoot = t;
+ 	[t rgfxTakeSurfaceFacts:facts];
 +	t->_captureDecode = decoder;
  	[t rgfxTakeDescriptor:descriptor];
  	return t;
  }
- 
+
 +- (uint64_t)rgfxCaptureSample:(RgfxEncoder *)enc
 +{
 +	if (const RgfxObjId cached = enc->decodedCapture(_objId))
@@ -303,14 +327,26 @@ index 37189e72da42d4c20050b907d195ecef749c320f..b469b70ea23f4ace5c4c92e0a9e23efd
  // The state answers as any texture's (RgfxTexture); a volatile or empty one, which lets the
  // surface's pages be purged, also lets its view go from the keep at once, and keeps it out until
  // a texture over the surface is set non-volatile again.
+diff --git a/guest/bundle/src/RgfxPassState.cpp b/guest/bundle/src/RgfxPassState.cpp
+index 8419505..07c3aa0 100644
+--- a/guest/bundle/src/RgfxPassState.cpp
++++ b/guest/bundle/src/RgfxPassState.cpp
+@@ -396,6 +396,7 @@ const char *RgfxEncoder::cut(RgfxEncoder &rest)
+ 			return "its encoder is of another kind";
+ 		}
+ 		state.put(rest);
++		rest.m_capturePass = m_capturePass;
+ 		endEncoder();
+ 	}
+
 diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
-index 750f26641227154048a22a712bbbc1503f6c56ea..bb643607ca442864daa88fd1a2d801458287f4aa 100644
+index ab3c581..bbb3cd7 100644
 --- a/guest/bundle/tests/serializer_tests.cpp
 +++ b/guest/bundle/tests/serializer_tests.cpp
-@@ -2073,6 +2073,45 @@ struct OpWalk {
+@@ -2437,6 +2437,54 @@ struct OpWalk {
  // `tag >> 12`, the op's group, as the host splits it.
  uint16_t opGroup(uint16_t tag) { return static_cast<uint16_t>(tag >> 12); }
- 
+
 +void test_capture_decode()
 +{
 +	TestRing ring(0x8000);
@@ -318,13 +354,16 @@ index 750f26641227154048a22a712bbbc1503f6c56ea..bb643607ca442864daa88fd1a2d80145
 +	RgfxEncoder enc(writer, 1, 2);
 +	enc.setKeeper([](void *, const void *, bool) {}, nullptr);
 +	CHECK(!enc.canDecodeCapture());
-+	enc.waitEvent(3, 19);
++	enc.put(RGFX_OP_WAIT_EVENT, RgfxOpEvent{.event_obj_id = 3, .value = 19});
 +	std::vector<uint8_t> wait(enc.ops(), enc.ops() + enc.opBytes());
 +	RgfxRenderPassDesc pass = {};
 +	RgfxRenderPassColorAttachment color = {};
 +	color.texture_obj_id = 4;
 +	enc.beginRenderPass(pass, &color, 1);
-+	enc.renderSetRenderPipelineState(5);
++	const uint64_t naming = enc.streamBytes() + RGFX_OP_BODY_OFFSET;
++	enc.noteDrawn(&ring, naming);
++	enc.noteDrawn(&writer, RgfxEncoder::kNoNaming);
++	enc.put(RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE, RgfxOpSetPipelineState{.pipeline_obj_id = 5});
 +	std::vector<uint8_t> tail(enc.ops() + wait.size(), enc.ops() + enc.opBytes());
 +	CHECK(enc.canDecodeCapture() && enc.decodedCapture(11) == 0);
 +	enc.decodeCapture(10, 11, 12, 481, 1040);
@@ -333,11 +372,17 @@ index 750f26641227154048a22a712bbbc1503f6c56ea..bb643607ca442864daa88fd1a2d80145
 +	CHECK(!std::memcmp(wait.data(), enc.ops(), wait.size()));
 +	RgfxEncoder want(RgfxEncoder::SegmentOf{enc});
 +	want.beginComputePass();
-+	want.computeSetComputePipelineState(10);
-+	want.computeSetTexture(11, 0);
-+	want.computeSetTexture(12, 1);
-+	want.computeDispatchThreadgroups(61, 130, 1, 8, 8, 1);
++	want.put(RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE, RgfxOpSetPipelineState{.pipeline_obj_id = 10});
++	want.put(RGFX_OP_COMPUTE_SET_TEXTURE, RgfxOpSetTexture{.texture_obj_id = 11, .index = 0});
++	want.put(RGFX_OP_COMPUTE_SET_TEXTURE, RgfxOpSetTexture{.texture_obj_id = 12, .index = 1});
++	want.put(RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS,
++	         RgfxComputeOpDispatchThreadgroups{.threadgroups_width = 61, .threadgroups_height = 130,
++	                                           .threadgroups_depth = 1, .threads_width = 8,
++	                                           .threads_height = 8, .threads_depth = 1});
 +	want.endEncoder();
++	const auto drawn = enc.takeDrawn();
++	CHECK(drawn.size() == 2 && drawn[0].at == naming + want.opBytes());
++	CHECK(drawn[1].at == RgfxEncoder::kNoNaming);
 +	CHECK(enc.opBytes() == wait.size() + want.opBytes() + tail.size());
 +	CHECK(!std::memcmp(want.ops(), enc.ops() + wait.size(), want.opBytes()));
 +	CHECK(!std::memcmp(tail.data(), enc.ops() + enc.opBytes() - tail.size(), tail.size()));
@@ -353,11 +398,43 @@ index 750f26641227154048a22a712bbbc1503f6c56ea..bb643607ca442864daa88fd1a2d80145
  // The object and mesh stages' ops and the mesh draws, each in its own body.
  void test_mesh_ops()
  {
-@@ -6249,6 +6288,7 @@ int main(int argc, char **argv)
+@@ -2862,6 +2910,30 @@ struct TestBlocks final : RgfxMessageBlocks {
+ 	void giveBack(const RgfxMessageBlock &block) override { given.push_back(block); }
+ };
+
++void test_capture_in_region_block()
++{
++	TestRing ring(0x1000);
++	RgfxRingWriter writer(ring.base(), ring.dataSize, 1, TestRing::doorbell, nullptr);
++	auto blocks = std::make_shared<TestBlocks>();
++	RgfxEncoder enc(writer, 1, 2);
++	enc.setKeeper([](void *, const void *, bool) {}, nullptr);
++	enc.setMessageBlocks(blocks, 0);
++	enc.put(RGFX_OP_WAIT_EVENT, RgfxOpEvent{.event_obj_id = 3, .value = 19});
++	const size_t wait = enc.streamBytes();
++	enc.beginComputePass();
++	while (enc.streamBytes() < 600 * 1024)
++		enc.put(RGFX_OP_COMPUTE_SET_TEXTURE, RgfxOpSetTexture{.texture_obj_id = 20, .index = 2});
++	CHECK(!blocks->taken.empty());
++	const size_t original = enc.streamBytes();
++	enc.decodeCapture(10, 11, 12, 481, 1040);
++	CHECK(enc.streamBytes() > original && enc.decodedCapture(11) == 12);
++	CHECK(blocks->given.size() == blocks->taken.size());
++	RgfxOpHeader op = {};
++	std::memcpy(&op, enc.ops() + wait + enc.streamBytes() - original, sizeof(op));
++	CHECK(op.tag == RGFX_OP_ENCODER_BEGIN_COMPUTE);
++	enc.endEncoder();
++}
++
+ // A command buffer's message is built in the builder's own buffer and posted from it on the ring
+ // while it fits half of it. Past that the buffer grows to the queue's guess at once, and is copied
+ // whole at the commit into one block, from its start. Past 512 KiB the message goes to a block as it
+@@ -8548,6 +8620,8 @@ int main(int argc, char **argv)
  	test_library_message();
  	test_pipeline_messages();
  	test_mesh_pipeline_messages();
 +	test_capture_decode();
++	test_capture_in_region_block();
  	test_mesh_ops();
  	test_ring_wrap_and_no_room();
  	test_ring_doorbell_follows_the_mark();

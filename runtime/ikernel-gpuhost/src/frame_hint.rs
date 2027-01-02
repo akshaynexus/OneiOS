@@ -520,6 +520,8 @@ struct Sessions {
     launch_tid: i32,
     last_report_at: i64,
     sparse_since: i64,
+    idle_boost_spent: bool,
+    idle_suppressed: bool,
     since: i64,
     times: Vec<i64>,
 }
@@ -558,6 +560,8 @@ impl Sessions {
             launch_tid: 0,
             last_report_at: -1,
             sparse_since: -1,
+            idle_boost_spent: false,
+            idle_suppressed: false,
             since: 0,
             times: Vec::new(),
         }
@@ -658,15 +662,32 @@ impl Sessions {
                 self.guest_target_ns = target;
             }
         }
-        // The Home Screen can keep sending small updates at 10 Hz. No single gap reaches the idle threshold there.
-        // Request headroom once when the cadence picks up, never for the idle updates themselves. A slow frame that
-        // spent most of the interval drawing is still work, so it breaks the idle run.
+        // The Home Screen can keep sending small updates at 10 Hz (below K_IDLE_GAP_NS) or 0.2-2 Hz
+        // (above K_IDLE_GAP_NS, e.g. Clock icon second hand or status bar updates). Give the first
+        // frame after an idle gap one headroom boost in case an interaction just started, but
+        // suppress repeated boosts across sustained slow cheap ticks until active or busy work
+        // actually resumes.
         let gap = if self.last_report_at < 0 { 0 } else { now - self.last_report_at };
         let active = gap > 0 && gap <= 50_000_000; // 30 Hz animation, not the idle Home Screen's ~100 ms updates
-        let busy = actual_ns > gap / 2;
-        let resume = gap > K_IDLE_GAP_NS
-            || (active && self.sparse_since >= 0 && self.last_report_at - self.sparse_since > K_IDLE_GAP_NS);
-        if gap <= 0 || active || gap > K_IDLE_GAP_NS || busy {
+        let busy = gap > 0 && actual_ns > gap / 2;
+        let idle_gap = gap > K_IDLE_GAP_NS;
+        let resume = (idle_gap && (!self.idle_boost_spent || busy))
+            || (active
+                && (self.idle_suppressed
+                    || (self.sparse_since >= 0 && self.last_report_at - self.sparse_since > K_IDLE_GAP_NS)));
+        if active || busy {
+            self.sparse_since = -1;
+            self.idle_boost_spent = false;
+            self.idle_suppressed = false;
+        } else if idle_gap {
+            if !self.idle_boost_spent {
+                self.idle_boost_spent = true;
+                self.idle_suppressed = false;
+                self.sparse_since = now;
+            } else {
+                self.idle_suppressed = true;
+            }
+        } else if gap <= 0 {
             self.sparse_since = -1;
         } else if self.sparse_since < 0 {
             self.sparse_since = self.last_report_at;
@@ -1586,6 +1607,23 @@ mod tests {
         (0..6).for_each(|_| r.frame(100_000_000, 60_000_000));
         r.frame(8_000_000, 3_000_000);
         assert_eq!(r.w().increases, 1);
+    }
+
+    #[test]
+    fn sustained_slow_idle_ticks_boost_once_until_active_resumes() {
+        let mut r = Rig::hosts(1..=1, 1);
+        r.frame(0, 3_000_000);
+        assert_eq!(r.w().increases, 0);
+        // First 1 Hz idle tick gets one speculative boost; subsequent cheap 1 Hz ticks stay quiet.
+        r.frame(1_000_000_000, 3_000_000);
+        assert_eq!(r.w().increases, 1);
+        (0..4).for_each(|_| r.frame(1_000_000_000, 3_000_000));
+        assert_eq!(r.w().increases, 1, "sustained 1 Hz cheap ticks must not repeatedly boost");
+        // Resuming active 120 Hz interaction boosts once.
+        r.frame(8_000_000, 3_000_000);
+        assert_eq!((r.w().increases, r.w().reports.last().copied()), (2, Some(12_000_000)));
+        r.frame(8_000_000, 3_000_000);
+        assert_eq!(r.w().increases, 2);
     }
 
     #[test]

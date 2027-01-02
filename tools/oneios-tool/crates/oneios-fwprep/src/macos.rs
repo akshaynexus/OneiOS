@@ -3,6 +3,7 @@
 //! macOS firmware registry and offline Data preparation (macos.go).
 
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -13,6 +14,7 @@ use hmac::{Hmac, Mac};
 use plist::{Date, Dictionary, Value};
 use sha2::{Digest, Sha256, Sha512};
 
+use crate::flags::FlagSet;
 use crate::plistx::{b, dict, int, marshal_binary, marshal_xml, s, strs, unmarshal, write_plist, write_xml_plist};
 use crate::registry::{
     cat, cstr, hid_service, kv, service, strs as reg_strs, u32 as le_u32, u64 as le_u64, v_str, DtNode, Ids, RegNode,
@@ -20,7 +22,7 @@ use crate::registry::{
 };
 use crate::util::{
     chmod, copy_file, errorf, exists, lexists, mkdir_all, path_err, read_file, remove, remove_all, rename, stat,
-    symlink, write_file, write_file_atomic, write_file_atomic_mode, Result, UmaskGuard,
+    symlink, write_file, write_file_atomic, write_file_atomic_mode, Error, Result, UmaskGuard,
 };
 
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
@@ -203,7 +205,16 @@ fn upgrade_mac_media(old: &mut RegValue, template: &RegNode) -> Result<()> {
         if entry.k == b"VolGroupUUID" {
             continue;
         }
-        if entry.k.starts_with(b"BSD ") || props.get(&entry.k).is_none() {
+        // Refresh generated partition geometry (Base, Partition ID) and iSC container
+        // volume sizes (512 MiB on disk2s*) alongside BSD identifiers (iDroid #5771).
+        let force_isc_size = entry.k == b"Size"
+            && template.class == "AppleAPFSVolume"
+            && template.props.get("BSD Unit") == Some(&RegValue::Num(2));
+        if entry.k.starts_with(b"BSD ")
+            || matches!(entry.k.as_slice(), b"Base" | b"Partition ID")
+            || force_isc_size
+            || props.get(&entry.k).is_none()
+        {
             props.set(&entry.k, entry.v.clone());
         }
     }
@@ -308,6 +319,7 @@ fn mac_storage(id: &mut Ids) -> RegNode {
         let bsd = format!("disk{unit}s{slice}");
         let minor = next_minor;
         next_minor += 1;
+        let size = if unit == 2 { 512u64 << 20 } else { 64u64 << 30 };
         let sealed_str = if sealed { "Yes" } else { "No" };
         let mut props = VDict(vec![
             kv("BSD Name", v_str(&bsd)),
@@ -327,7 +339,7 @@ fn mac_storage(id: &mut Ids) -> RegNode {
             kv("Removable", Bool(false)),
             kv("Ejectable", Bool(false)),
             kv("Encrypted", Bool(false)),
-            kv("Size", Num(64u64 << 30)),
+            kv("Size", Num(size)),
             kv("Preferred Block Size", Num(4096)),
             kv("Open", Bool(true)),
             kv("Status", v_str("Online")),
@@ -428,6 +440,10 @@ fn mac_storage(id: &mut Ids) -> RegNode {
             }],
         }
     };
+    // DiskManagement takes a disk's IOMedia for partitions only if they say where they start
+    // (Base) and which entry of the map they are (Partition ID): without, disk0 had none, and
+    // Settings' Storage found no volume and loaded forever (iDroid #5771).
+    const PARTITIONS_BASE: u64 = 24576;
     let media_chain = cat(MEDIA, &[]);
     let apfs_container_guid = APFS_CONTENT.replacen("41504653", "7C3457EF", 1);
     let physical_id = id.take();
@@ -481,6 +497,8 @@ fn mac_storage(id: &mut Ids) -> RegNode {
                     kv("Preferred Block Size", Num(4096)),
                     kv("Whole", Bool(false)),
                     kv("Size", Num(128u64 << 30)),
+                    kv("Base", Num(PARTITIONS_BASE + (512u64 << 20))),
+                    kv("Partition ID", Num(1)),
                 ]),
                 children: vec![apfs_disk(id, 1, 128 << 30, container)],
             },
@@ -504,6 +522,8 @@ fn mac_storage(id: &mut Ids) -> RegNode {
                     kv("Preferred Block Size", Num(4096)),
                     kv("Whole", Bool(false)),
                     kv("Size", Num(512u64 << 20)),
+                    kv("Base", Num(PARTITIONS_BASE)),
+                    kv("Partition ID", Num(2)),
                 ]),
                 children: vec![apfs_disk(id, 2, 512 << 20, isc_container)],
             },
@@ -511,7 +531,8 @@ fn mac_storage(id: &mut Ids) -> RegNode {
     }
 }
 
-// Bind the built-in pointer and scroll filters to Trackpad settings.
+// Bind the built-in pointer and scroll filters to Trackpad settings and expose the
+// built-in trackpad to macOS System Settings (iDroid #6052).
 fn mac_trackpad_properties() -> VDict {
     use RegValue::{Array, Bool, Dict, Num, U32};
     let element = |page, usage, relative| {
@@ -520,13 +541,18 @@ fn mac_trackpad_properties() -> VDict {
     let mut pointer = vec![element(1, 0x30, true), element(1, 0x31, true)];
     pointer.extend((1..=5).map(|button| element(9, button, false)));
     let scroll = vec![element(1, 0x38, true), element(0x0c, 0x238, true)];
-    let pair = |usage| Dict(VDict(vec![kv("DeviceUsagePage", Num(1)), kv("DeviceUsage", Num(usage))]));
+    let pair = |page, usage| Dict(VDict(vec![kv("DeviceUsagePage", Num(page)), kv("DeviceUsage", Num(usage))]));
     VDict(vec![
-        kv("DeviceUsagePairs", Array(vec![pair(2), pair(1)])),
+        kv("DeviceUsagePairs", Array(vec![pair(1, 2), pair(1, 1), pair(0x0d, 0x05)])),
+        kv("TrackpadEmbedded", Bool(true)),
         kv("RelativePointer", Dict(VDict(vec![kv("Elements", Array(pointer))]))),
         kv("Scroll", Dict(VDict(vec![kv("Elements", Array(scroll))]))),
         kv("SupportedHIDEventMask", Num(1 << 17 | 1 << 6)),
         kv("HIDPointerButtonCount", U32(5)),
+        // PreferencePanesSupport matches both keys on the existing pointer
+        // service to discover a trackpad. Keep its event usages and reports.
+        kv("ApplePreferenceIdentifier", v_str("com.apple.AppleMultitouchTrackpad")),
+        kv("ApplePreferenceCapability", Num(2)),
         kv("HIDPointerAccelerationType", v_str("HIDTrackpadAcceleration")),
         kv("HIDScrollAccelerationType", v_str("HIDTrackpadScrollAcceleration")),
         kv("HIDPointerResolution", U32(400 << 16)),
@@ -534,11 +560,71 @@ fn mac_trackpad_properties() -> VDict {
     ])
 }
 
+fn mac_multitouch_device(id: &mut Ids) -> RegNode {
+    use RegValue::{Array, Bool, Dict, Num};
+    let device_id = id.take();
+    RegNode {
+        name: "AppleMultitouchDevice".into(),
+        class: "AppleMultitouchDevice".into(),
+        chain: cat(BASE, &["AppleMultitouchDevice"]),
+        planes: 1,
+        id: device_id,
+        props: VDict(vec![
+            kv("IOClass", v_str("AppleMultitouchDevice")),
+            kv("IOUserClientClass", v_str("AppleMultitouchDeviceUserClient")),
+            kv("Product", v_str("Apple Internal Trackpad")),
+            kv("MTHIDDevice", Bool(true)),
+            kv("MT Built-In", Bool(true)),
+            kv("DisplayIntegrated", Bool(false)),
+            kv("HSTouchHIDService", Bool(true)),
+            kv("Transport", v_str("SPI")),
+            kv("Multitouch ID", Num(device_id)),
+            kv("PrimaryUsagePage", Num(13)),
+            kv("PrimaryUsage", Num(5)),
+            kv(
+                "DeviceUsagePairs",
+                Array(vec![Dict(VDict(vec![kv("DeviceUsagePage", Num(13)), kv("DeviceUsage", Num(5))]))]),
+            ),
+            kv("Family ID", Num(111)),
+            kv("Sensor Rows", Num(22)),
+            kv("Sensor Columns", Num(30)),
+            kv("ReportInterval", Num(8000)),
+            kv("Sensor Surface Width", Num(11161)),
+            kv("Sensor Surface Height", Num(5878)),
+        ]),
+        children: Vec::new(),
+    }
+}
+
+fn mac_trackpad_service(id: &mut Ids) -> RegNode {
+    let mut driver = hid_service(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, mac_trackpad_properties());
+    driver.class = "AppleMultitouchTrackpadHIDEventDriver".into();
+    driver.chain.insert(0, driver.class.clone());
+    driver.props.set("IOClass", v_str(&driver.class));
+    driver.children.push(mac_multitouch_device(id));
+    driver
+}
+
 pub(crate) fn migrate_mac_trackpad(tree: &mut RegValue) {
-    let RegValue::Dict(node) = tree else { return };
-    if node.get("class") == Some(&v_str("IOHIDEventDriver")) {
-        if let Some(RegValue::Dict(props)) = node.get_mut("props") {
-            if props.get("Product") == Some(&v_str("Apple Internal Trackpad")) {
+    let mut ids = Ids { next: crate::registry_migrate::max_registry_id(tree).saturating_add(1) };
+    fn visit(tree: &mut RegValue, ids: &mut Ids) {
+        let RegValue::Dict(node) = tree else { return };
+        let is_trackpad_class = matches!(
+            node.get("class"),
+            Some(v) if *v == v_str("IOHIDEventDriver") || *v == v_str("AppleMultitouchTrackpadHIDEventDriver")
+        );
+        let is_trackpad = is_trackpad_class
+            && matches!(node.get("props"), Some(RegValue::Dict(p)) if p.get("Product") == Some(&v_str("Apple Internal Trackpad")));
+        if is_trackpad {
+            const DRIVER_CLS: &str = "AppleMultitouchTrackpadHIDEventDriver";
+            node.set("class", v_str(DRIVER_CLS));
+            if let Some(RegValue::Array(chain)) = node.get_mut("chain") {
+                if !chain.contains(&v_str(DRIVER_CLS)) {
+                    chain.insert(0, v_str(DRIVER_CLS));
+                }
+            }
+            if let Some(RegValue::Dict(props)) = node.get_mut("props") {
+                props.set("IOClass", v_str(DRIVER_CLS));
                 for entry in mac_trackpad_properties().0 {
                     if entry.k == b"DeviceUsagePairs" {
                         if let (Some(RegValue::Array(current)), RegValue::Array(pairs)) =
@@ -557,13 +643,22 @@ pub(crate) fn migrate_mac_trackpad(tree: &mut RegValue) {
                     }
                 }
             }
+            if let Some(RegValue::Array(children)) = node.get_mut("children") {
+                let has_mt = children
+                    .iter()
+                    .any(|c| matches!(c, RegValue::Dict(d) if d.get("class") == Some(&v_str("AppleMultitouchDevice"))));
+                if !has_mt {
+                    children.push(crate::registry::node_value(&mac_multitouch_device(ids)));
+                }
+            }
+        }
+        if let Some(RegValue::Array(children)) = node.get_mut("children") {
+            for child in children {
+                visit(child, ids);
+            }
         }
     }
-    if let Some(RegValue::Array(children)) = node.get_mut("children") {
-        for child in children {
-            migrate_mac_trackpad(child);
-        }
-    }
+    visit(tree, &mut ids);
 }
 
 /// Build the IOKit registry for an Apple Silicon Mac firmware.
@@ -655,7 +750,7 @@ pub fn build_mac_registry(dt: &DtNode) -> RegNode {
     // HID services: desktop keyboard (0x01/0x06), trackpad pointer (0x01/0x02), consumer buttons (0x0C/0x01),
     // and integrated touchscreen (0x0D/0x04).
     services.push(hid_service(&mut id, "keyboard", "Apple Internal Keyboard", 0x01, 0x06, VDict::default()));
-    services.push(hid_service(&mut id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, mac_trackpad_properties()));
+    services.push(mac_trackpad_service(&mut id));
     services.push(hid_service(&mut id, "buttons", "Buttons", 0x0C, 0x01, VDict::default()));
     services.push(hid_service(
         &mut id,
@@ -935,13 +1030,11 @@ pub(crate) const MAC_DISABLED_DAEMONS: &[&str] = &[
     "com.apple.osanalytics.osanalyticshelper",
     "com.apple.systemstats.daily",
     "com.apple.systemstats.analysis",
-    "com.apple.mobileassetd",
     "com.apple.wifid",
     "com.apple.wifiFirmwareLoader",
     "com.apple.bluetoothd",
     "com.apple.CommCenter",
     "com.apple.locationd",
-    "com.apple.cloudd",
     "com.apple.apsd",
     "com.apple.backupd",
     "com.apple.homed",
@@ -967,9 +1060,11 @@ pub(crate) const MAC_DISABLED_DAEMONS: &[&str] = &[
     "com.apple.sirittsd",
     "com.apple.SiriTTSTrainingAgent",
     "com.apple.sysextd",
+    // No EndpointSecurityDriver kext exists under ikernel (and ES syscalls return ENOSYS);
+    // without pruning, endpointsecurityd times out after 30 s and respawn-loops (iDroid #6435).
+    "com.apple.endpointsecurity.endpointsecurityd",
     "com.apple.mdmclient.daemon",
     "com.apple.mdmclient.daemon.runatboot",
-    "com.apple.systemkeychain",
     "com.apple.metadata.mds",
     "com.apple.metadata.mds.index",
     "com.apple.metadata.mds.scan",
@@ -997,8 +1092,7 @@ pub(crate) const MAC_DISABLED_DAEMONS: &[&str] = &[
     "com.apple.symptomsd-diag",
     "com.apple.spindump",
     "com.apple.SubmitDiagInfo",
-    // Keep suhelperd on demand. Software Update needs it to create the download directory.
-    "com.apple.dasd",
+    // Keep suhelperd, mobileassetd, systemkeychain, dasd, and system cloudd on demand.
     "com.apple.coreduetd",
     "com.apple.biomed",
     "com.apple.ospredictiond",
@@ -1022,6 +1116,9 @@ const MAC_CORE_AGENTS: &[&str] = &[
     "com.apple.MenuBarAgent",
     "com.apple.controlcenter",
     "com.apple.controlcenter.PreloginSystemBannerRenderer",
+    // Publish device availability at login and after HID changes so System Settings
+    // can offer its Trackpad and Mouse panes (iDroid #6052).
+    "com.apple.systemsettingsagent",
     // Wi-Fi status UI; its KeepAlive PathState fires when airportd creates /private/var/run/wifi.
     "com.apple.wifi.WiFiAgent",
     "com.apple.notificationcenterui",
@@ -1087,6 +1184,11 @@ const MAC_DISABLED_AGENTS: &[&str] = &[
     "com.apple.AirPlayUIAgent",
     "com.apple.rapportd",
     "com.apple.audioaccessoryd",
+    // On macOS, /System/Library/CoreServices/audioaccessoryd is launched by
+    // com.apple.cloudpaird.plist under Label com.apple.BTServer.cloudpairing (iDroid #6435).
+    "com.apple.cloudpaird",
+    "com.apple.BTServer.cloudpairing",
+    "com.apple.accessibility.heard",
     "com.apple.routined",
     "com.apple.amsaccountsd",
     "com.apple.amsengagementd",
@@ -1109,6 +1211,7 @@ const MAC_DISABLED_AGENTS: &[&str] = &[
     "com.apple.managedcorespotlightd",
     "com.apple.spotlightknowledged.importer",
     "com.apple.spotlightknowledged.updater",
+    "com.apple.metadata.mdwrite",
     "com.apple.findmy.findmylocateagent",
     "com.apple.findmymacmessenger",
     "com.apple.ScreenTimeSettingsAgent",
@@ -1120,7 +1223,6 @@ const MAC_DISABLED_AGENTS: &[&str] = &[
     "com.apple.appleseed.seedusaged.postinstall",
     "com.apple.StatusKitAgent",
     "com.apple.PowerUIAgent",
-    "com.apple.replayd",
     "com.apple.syncdefaultsd",
     "com.apple.sociallayerd",
     "com.apple.SecureBackupDaemon",
@@ -1134,6 +1236,9 @@ const MAC_DISABLED_AGENTS: &[&str] = &[
     "com.apple.GameController.gamecontrolleragentd",
     "com.apple.spindump_agent",
     "com.apple.symptomsd-diag.agent",
+    "com.apple.analyticsagent",
+    "com.apple.diagnostics_agent",
+    "com.apple.metrickitd",
     "com.apple.accessibility.axassetsd",
 ];
 
@@ -1163,7 +1268,203 @@ fn mac_job_program(job: &Dictionary) -> &str {
         .unwrap_or("")
 }
 
-pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-16\n";
+pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-23\n";
+
+pub fn has_mac_app_cryptex(root: &Path) -> bool {
+    exists(root.join("System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
+}
+
+pub(crate) fn mac_launchd_prune_stamp(root: &Path) -> String {
+    if has_mac_app_cryptex(root) {
+        format!("{}+app\n", MAC_LAUNCHD_PRUNE_VERSION.trim_end_matches('\n'))
+    } else {
+        MAC_LAUNCHD_PRUNE_VERSION.to_string()
+    }
+}
+
+/// Remove macOS's MobileSoftwareUpdate restore log at boot so CleanupPreparePathService
+/// does not spend seconds redacting an ever-growing log (iDroid #5643).
+pub fn remove_mac_restore_log(root: &Path) -> Result<()> {
+    match remove(root.join("System/Volumes/Data/MobileSoftwareUpdate/restore.log")) {
+        Ok(()) => Ok(()),
+        Err(err) if err.is_not_exist() => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Writable firmlink roots matching `kernel/path.cpp`'s `firmlink_root()` list so physical
+/// paths returned via `F_GETPATH_NOFIRMLINK` (`/System/Volumes/Data/...`) reopen the same inode.
+const MAC_FIRMLINK_ROOTS: &[&str] = &[
+    "Users",
+    "private",
+    "Applications",
+    "Library",
+    "opt",
+    "AppleInternal",
+    "cores",
+    "pkg",
+    "System/Library/Caches",
+    "System/Library/Assets",
+    "System/Library/PreinstalledAssets",
+    "System/Library/AssetsV2",
+    "System/Library/PreinstalledAssetsV2",
+    "System/Library/CoreServices/CoreTypes.bundle/Contents/Library",
+    "System/Library/Speech",
+    "usr/local",
+    "usr/libexec/cups",
+    "usr/share/snmp",
+];
+
+fn clear_guest_mode_xattr(path: &Path) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(cpath) = CString::new(path.as_os_str().as_encoded_bytes()) {
+        // SAFETY: `cpath` and the attribute name are NUL-terminated strings.
+        unsafe {
+            libc::removexattr(cpath.as_ptr(), c"user.idroid.mode".as_ptr());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = path;
+}
+
+/// Keep `/Applications` `0775` without a stale restrictive guest-mode xattr so admin users
+/// (`darwin`) can install apps.
+pub fn ensure_mac_applications_permissions(root: &Path) -> Result<()> {
+    let _umask = UmaskGuard::set(0);
+    let apps_dir = root.join("Applications");
+    mkdir_all(&apps_dir, 0o775)?;
+    chmod(&apps_dir, 0o775)?;
+    clear_guest_mode_xattr(&apps_dir);
+    Ok(())
+}
+
+/// Provision `/System/Volumes/Data/<firmlink>` symlinks pointing back to `/<firmlink>`.
+pub fn ensure_mac_firmlink_data_aliases(root: &Path) -> Result<()> {
+    for rel in MAC_FIRMLINK_ROOTS {
+        let dst = root.join("System/Volumes/Data").join(rel);
+        match fs::symlink_metadata(&dst) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(path_err("lstat", &dst)(err)),
+        }
+        if let Some(parent) = dst.parent() {
+            mkdir_all(parent, 0o755)?;
+        }
+        symlink(format!("/{rel}"), &dst)?;
+    }
+    Ok(())
+}
+
+/// Fix `0700`/`0600` modes under `System/Library/AssetsV2` left by Android's `0077` umask,
+/// and reset `UAFAssetSubscriptions.db` (plus modelcatalog's `tokenStore`) when no
+/// `UnifiedAssetFramework` entry exists in `AutoSetConfigurations` (iDroid #5164).
+pub fn repair_mac_assets_v2_permissions_and_uaf(root: &Path) -> Result<()> {
+    fn walk_fix(dir: &Path) -> Result<()> {
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(path_err("lstat", dir)(err)),
+        };
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let perm = meta.permissions().mode() & 0o777;
+        if meta.is_dir() {
+            if (perm & 0o055) != 0o055 {
+                if let Err(err) = chmod(dir, perm | 0o755) {
+                    if !err.is_not_exist() {
+                        return Err(err);
+                    }
+                }
+            }
+            let entries = match fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(path_err("readdir", dir)(err)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(path_err("readdir", dir))?;
+                walk_fix(&entry.path())?;
+            }
+        } else if meta.is_file() && (perm & 0o044) != 0o044 {
+            if let Err(err) = chmod(dir, perm | 0o644) {
+                if !err.is_not_exist() {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let assets_dir = root.join("System/Library/AssetsV2");
+    match fs::read_dir(&assets_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(path_err("readdir", &assets_dir))?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("com_apple_MobileAsset_") || name == "locks" {
+                    walk_fix(&entry.path())?;
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(path_err("readdir", &assets_dir)(err)),
+    }
+
+    for rel in ["private/var/db/assetsubscriptiond", "private/var/db/com.apple.modelcatalog"] {
+        let dir = root.join(rel);
+        match stat(&dir) {
+            Ok(info) if info.is_dir() => {
+                let perm = info.permissions().mode() & 0o777;
+                if (perm & 0o055) != 0o055 {
+                    chmod(&dir, perm | 0o755)?;
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.is_not_exist() => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let uaf_db = root.join("private/var/db/assetsubscriptiond/UAFAssetSubscriptions.db");
+    match stat(&uaf_db) {
+        Ok(_) => {
+            let cfg_dir = root.join("System/Library/AssetsV2/persisted/AutoSetConfigurations");
+            let mut has_uaf = false;
+            match fs::read_dir(&cfg_dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry.map_err(path_err("readdir", &cfg_dir))?;
+                        if entry.file_name().to_string_lossy().contains("UnifiedAssetFramework") {
+                            has_uaf = true;
+                            break;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(path_err("readdir", &cfg_dir)(err)),
+            }
+            if !has_uaf {
+                for p in [
+                    uaf_db.clone(),
+                    Path::new(&format!("{}-wal", uaf_db.display())).to_path_buf(),
+                    Path::new(&format!("{}-shm", uaf_db.display())).to_path_buf(),
+                ] {
+                    if let Err(err) = remove(&p) {
+                        if !err.is_not_exist() {
+                            return Err(err);
+                        }
+                    }
+                }
+                remove_all(root.join("private/var/db/com.apple.modelcatalog/tokenStore"))?;
+            }
+        }
+        Err(err) if err.is_not_exist() => {}
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
 
 /// Enables the macOS 27 MenuBarAgent (`MenuBarQFA = true`) so right-side menu bar status
 /// items and third-party AppKit NSStatusItem scenes appear.
@@ -1290,6 +1591,9 @@ fn apply_mac_launchd_pruning(root: &Path) -> Result<()> {
     disable_mac_bluetooth_audio_plugin(root)?;
     consolidate_mac_xpc_info_plists(root)?;
     remove_legacy_mac_desktop_backdrop(root)?;
+    repair_mac_assets_v2_permissions_and_uaf(root)?;
+    ensure_mac_applications_permissions(root)?;
+    ensure_mac_firmlink_data_aliases(root)?;
     // Flush the batch of plain job writes before the new stamp can survive
     // a restart. On Android and Linux this only needs the guest filesystem.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1305,7 +1609,8 @@ fn apply_mac_launchd_pruning(root: &Path) -> Result<()> {
     unsafe {
         libc::sync()
     };
-    write_file_atomic_mode(&stamp_path, MAC_LAUNCHD_PRUNE_VERSION.as_bytes(), 0o444)?;
+    let stamp = mac_launchd_prune_stamp(root);
+    write_file_atomic_mode(&stamp_path, stamp.as_bytes(), 0o444)?;
     dir.sync_all().map_err(path_err("fsync", &xpc))
 }
 
@@ -1372,9 +1677,8 @@ pub fn refresh_mac_launchd(root: &Path) -> Result<()> {
         Err(err) => return Err(err),
     }
     let stamp_path = root.join("System/Library/xpc/.launchd.pruned");
-    if read_file(&stamp_path).as_deref().ok() == Some(MAC_LAUNCHD_PRUNE_VERSION.as_bytes())
-        && !mac_launch_job_lost(root)
-    {
+    let want_stamp = mac_launchd_prune_stamp(root);
+    if read_file(&stamp_path).as_deref().ok() == Some(want_stamp.as_bytes()) && !mac_launch_job_lost(root) {
         return Ok(());
     }
     apply_mac_launchd_pruning(root)
@@ -1423,7 +1727,7 @@ pub fn ensure_mac_guest_jobs(root: &Path) -> Result<()> {
     let dns_plist_path = root.join("System/Library/LaunchDaemons/dev.idroid.dns.plist");
     let mdns_plist_path = root.join("System/Library/LaunchDaemons/com.apple.mDNSResponder.plist");
 
-    let bin_present = match stat(&root.join("usr/libexec/idroid-dns")) {
+    let bin_present = match stat(root.join("usr/libexec/idroid-dns")) {
         Ok(_) => true,
         Err(err) if err.is_not_exist() => false,
         Err(err) => return Err(err),
@@ -1759,14 +2063,22 @@ fn prune_mac_launch_dir(root: &Path, rel_dir: &str, core: &[&str], reabsorb_disa
 const MAC_DEFAULT_USER: &str = "darwin";
 const MAC_DEFAULT_PASSWORD: &str = "darwin";
 const MAC_PASSWORD_HINT: &str = "Password: darwin";
+const MAC_SHADOW_HASH_AUTH: &str = ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>";
+const MAC_DISABLED_SECURE_TOKEN_AUTH: &str = ";DisabledTags;SecureToken";
 const MAC_DARWIN_GUID: &str = "DAC00501-0000-4000-8000-000000000501";
 const MAC_ADMIN_GROUP_GUID: &str = "DAC00080-0000-4000-8000-000000000080";
+const MAC_DEVELOPER_GROUP_GUID: &str = "DAC00204-0000-4000-8000-000000000204";
 const MAC_LOGIN_HINT_STAMP: &str = "System/Library/Caches/idroid/login-hint.version";
 const MAC_LOGIN_HINT_VERSION: &str = "1\n";
 const MAC_ADMIN_GROUP_STAMP: &str = "System/Library/Caches/idroid/admin-group.version";
 const MAC_ADMIN_GROUP_VERSION: &str = "1\n";
+const MAC_DEVELOPER_GROUP_STAMP: &str = "System/Library/Caches/idroid/developer-group.version";
+const MAC_DEVELOPER_GROUP_VERSION: &str = "1\n";
 const MAC_SETUID_STAMP: &str = "System/Library/Caches/idroid/setuid-modes.version";
 const MAC_SETUID_VERSION: &str = "1\n";
+const MAC_DOCK_APPS_STAMP: &str = "System/Library/Caches/idroid/dock-apps.version";
+const MAC_DOCK_SAFARI_STAMP: &str = "System/Library/Caches/idroid/dock-safari.version";
+const MAC_SAFARI_APP_URL: &str = "file:///System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app";
 
 fn plist_string_vec(v: Option<&Value>) -> Vec<String> {
     let Some(arr) = v.and_then(Value::as_array) else {
@@ -1827,6 +2139,523 @@ pub fn ensure_mac_admin_group(root: &Path) -> Result<()> {
         mkdir_all(parent, 0o755)?;
     }
     write_file_atomic(&stamp_path, MAC_ADMIN_GROUP_VERSION.as_bytes())
+}
+
+pub fn refresh_mac_admin_group(root: &Path) -> Result<()> {
+    if !crate::launchd::is_mac(root) {
+        return Ok(());
+    }
+    ensure_mac_admin_group(root)
+}
+
+/// Adds the seeded local user (`darwin`) to `_developer` (GID 204) so Xcode,
+/// Command Line Tools, Instruments, and lldb debugging authorize cleanly (iDroid #5164).
+pub fn ensure_mac_developer_group(root: &Path) -> Result<()> {
+    let stamp_path = root.join(MAC_DEVELOPER_GROUP_STAMP);
+    if read_file(&stamp_path).as_deref().ok() == Some(MAC_DEVELOPER_GROUP_VERSION.as_bytes()) {
+        return Ok(());
+    }
+
+    const REL: &str = "private/var/db/dslocal/nodes/Default/groups/_developer.plist";
+    let path = root.join(REL);
+    let mut rec = match read_file(&path) {
+        Ok(raw) => unmarshal(&raw)
+            .map_err(|err| err.wrap(format!("decode {REL}")))?
+            .into_dictionary()
+            .ok_or_else(|| errorf!("decode {REL}: expected dictionary"))?,
+        Err(err) if err.is_not_exist() => {
+            let mut d = Dictionary::new();
+            d.insert("name".into(), strs(&["_developer"]));
+            d.insert("realname".into(), strs(&["Developer Group"]));
+            d.insert("gid".into(), strs(&["204"]));
+            d.insert("passwd".into(), strs(&["*"]));
+            d.insert("generateduid".into(), strs(&[MAC_DEVELOPER_GROUP_GUID]));
+            d.insert("record_daemon_version".into(), strs(&["10070000"]));
+            d
+        }
+        Err(err) => return Err(err.wrap(format!("read {REL}"))),
+    };
+
+    let mut add = |key: &str, value: &str| {
+        let mut list = plist_string_vec(rec.get(key));
+        if !list.iter().any(|item| item == value) {
+            list.push(value.to_owned());
+        }
+        rec.insert(key.into(), Value::Array(list.into_iter().map(Value::String).collect()));
+    };
+    add("users", MAC_DEFAULT_USER);
+    add("groupmembers", MAC_DARWIN_GUID);
+
+    let bytes = marshal_binary(&Value::Dictionary(rec))?;
+    if let Some(parent) = path.parent() {
+        mkdir_all(parent, 0o755)?;
+    }
+    write_file_atomic_mode(&path, &bytes, 0o644)?;
+    if let Some(parent) = stamp_path.parent() {
+        mkdir_all(parent, 0o755)?;
+    }
+    write_file_atomic(&stamp_path, MAC_DEVELOPER_GROUP_VERSION.as_bytes())
+}
+
+pub fn refresh_mac_developer_group(root: &Path) -> Result<()> {
+    if !crate::launchd::is_mac(root) {
+        return Ok(());
+    }
+    ensure_mac_developer_group(root)
+}
+
+fn mac_default_shadow_hash() -> Result<Vec<u8>> {
+    let salt = Sha256::digest(b"idroid-macos-darwin-501");
+    const ITERATIONS: usize = 40000;
+    let entropy = pbkdf2_sha512(MAC_DEFAULT_PASSWORD.as_bytes(), &salt, ITERATIONS, 128);
+    marshal_binary(&dict([(
+        "SALTED-SHA512-PBKDF2",
+        dict([
+            ("entropy", Value::Data(entropy)),
+            ("iterations", int(ITERATIONS as i64)),
+            ("salt", Value::Data(salt.to_vec())),
+        ]),
+    )]))
+}
+
+fn mac_default_account_policy() -> Vec<u8> {
+    concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+        "<plist version=\"1.0\">\n<dict>\n",
+        "\t<key>failedLoginCount</key>\n\t<integer>0</integer>\n",
+        "\t<key>failedLoginTimestamp</key>\n\t<integer>0</integer>\n",
+        "</dict>\n</plist>\n",
+    )
+    .as_bytes()
+    .to_vec()
+}
+
+fn mac_default_user_record() -> Result<Value> {
+    let shadow_bytes = mac_default_shadow_hash()?;
+    Ok(dict([
+        ("name", strs(&[MAC_DEFAULT_USER])),
+        ("realname", strs(&["Darwin"])),
+        ("uid", strs(&["501"])),
+        ("gid", strs(&["20"])),
+        ("home", strs(&["/Users/darwin"])),
+        ("shell", strs(&["/bin/zsh"])),
+        ("passwd", strs(&["********"])),
+        ("hint", strs(&[MAC_PASSWORD_HINT])),
+        ("generateduid", strs(&[MAC_DARWIN_GUID])),
+        ("record_daemon_version", strs(&["10070000"])),
+        ("authentication_authority", strs(&[MAC_SHADOW_HASH_AUTH, MAC_DISABLED_SECURE_TOKEN_AUTH])),
+        ("ShadowHashData", Value::Array(vec![Value::Data(shadow_bytes)])),
+        ("accountPolicyData", Value::Array(vec![Value::Data(mac_default_account_policy())])),
+    ]))
+}
+
+fn mac_user_has_valid_shadow_hash(user_rec: &Dictionary) -> bool {
+    let Some(blobs) = user_rec.get("ShadowHashData").and_then(Value::as_array) else {
+        return false;
+    };
+    for blob in blobs {
+        let Some(raw) = blob.as_data() else { continue };
+        let Ok(shadow_val) = unmarshal(raw) else { continue };
+        let Some(pbkdf) =
+            shadow_val.as_dictionary().and_then(|d| d.get("SALTED-SHA512-PBKDF2")).and_then(Value::as_dictionary)
+        else {
+            continue;
+        };
+        let Some(salt) = pbkdf.get("salt").and_then(Value::as_data) else { continue };
+        let Some(entropy) = pbkdf.get("entropy").and_then(Value::as_data) else { continue };
+        let Some(iter) = pbkdf.get("iterations").and_then(Value::as_unsigned_integer).map(|n| n as usize) else {
+            continue;
+        };
+        if iter > 0 && iter <= 1_000_000 && !salt.is_empty() && !entropy.is_empty() && entropy.len() <= 256 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Repairs missing or damaged local credentials for the seeded `darwin` user on boot
+/// without clobbering a valid password set by the user, and ensures `;DisabledTags;SecureToken`
+/// is present so `passwd` does not segfault on unencrypted APFS volumes (iDroid #5164, #6374).
+pub fn refresh_mac_darwin_shadow_hash(root: &Path) -> Result<()> {
+    if !crate::launchd::is_mac(root) {
+        return Ok(());
+    }
+    let _umask = UmaskGuard::set(0);
+
+    let passwd_path = root.join("private/etc/passwd");
+    if let Ok(mut passwd_bytes) = read_file(&passwd_path) {
+        if !passwd_bytes.split(|&byte| byte == b'\n').any(|line| line.starts_with(b"darwin:")) {
+            if !passwd_bytes.is_empty() && !passwd_bytes.ends_with(b"\n") {
+                passwd_bytes.push(b'\n');
+            }
+            passwd_bytes.extend_from_slice(b"darwin:*:501:20:Darwin:/Users/darwin:/bin/zsh\n");
+            let _ = write_file_atomic_mode(&passwd_path, &passwd_bytes, 0o644);
+        }
+    }
+    let sys_keychain = root.join("Library/Keychains/System.keychain");
+    if stat(&sys_keychain).is_err_and(|err| err.is_not_exist()) {
+        let root_certs = root.join("System/Library/Keychains/SystemRootCertificates.keychain");
+        if exists(&root_certs) {
+            if let Some(parent) = sys_keychain.parent() {
+                let _ = mkdir_all(parent, 0o755);
+            }
+            let _ = copy_file(&root_certs, &sys_keychain);
+            let _ = chmod(&sys_keychain, 0o644);
+        }
+    }
+
+    let darwin_plist = root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist");
+    let raw_user = match read_file(&darwin_plist) {
+        Ok(raw) => raw,
+        Err(err) if err.is_not_exist() => {
+            let rec = mac_default_user_record()?;
+            if let Some(parent) = darwin_plist.parent() {
+                mkdir_all(parent, 0o755)?;
+            }
+            let bytes = marshal_binary(&rec)?;
+            return write_file_atomic_mode(&darwin_plist, &bytes, 0o600);
+        }
+        Err(err) => return Err(err.wrap("read darwin.plist")),
+    };
+    let mut user_rec = unmarshal(&raw_user)
+        .map_err(|err| err.wrap("decode darwin.plist"))?
+        .into_dictionary()
+        .ok_or_else(|| errorf!("decode darwin.plist: expected dictionary"))?;
+    if user_rec.is_empty() {
+        return Err(errorf!("decode darwin.plist: empty user record"));
+    }
+
+    let mut changed = false;
+    let mut auths = plist_string_vec(user_rec.get("authentication_authority"));
+    let has_shadow = auths.iter().any(|a| a.contains(";ShadowHash;"));
+    let has_disabled_secure_token = auths.iter().any(|a| a.starts_with(";DisabledTags;") && a.contains("SecureToken"));
+    if !has_shadow {
+        auths.push(MAC_SHADOW_HASH_AUTH.to_string());
+        changed = true;
+    }
+    if !has_disabled_secure_token {
+        auths.push(MAC_DISABLED_SECURE_TOKEN_AUTH.to_string());
+        changed = true;
+    }
+    if changed {
+        user_rec
+            .insert("authentication_authority".into(), Value::Array(auths.into_iter().map(Value::String).collect()));
+    }
+    if !mac_user_has_valid_shadow_hash(&user_rec) {
+        let shadow_bytes = mac_default_shadow_hash()?;
+        user_rec.insert("ShadowHashData".into(), Value::Array(vec![Value::Data(shadow_bytes)]));
+        user_rec.insert("passwd".into(), strs(&["********"]));
+        user_rec.insert("accountPolicyData".into(), Value::Array(vec![Value::Data(mac_default_account_policy())]));
+        if !plist_non_empty_string_slice(user_rec.get("hint")) {
+            user_rec.insert("hint".into(), strs(&[MAC_PASSWORD_HINT]));
+        }
+        changed = true;
+    }
+    if plist_string_vec(user_rec.get("generateduid")).is_empty() {
+        user_rec.insert("generateduid".into(), strs(&[MAC_DARWIN_GUID]));
+        changed = true;
+    }
+    if !changed {
+        let _ = chmod(&darwin_plist, 0o600);
+        return Ok(());
+    }
+    let bytes = marshal_binary(&Value::Dictionary(user_rec))?;
+    write_file_atomic_mode(&darwin_plist, &bytes, 0o600)
+}
+
+/// Restores the seeded `darwin` account's login and sudo password back to `"darwin"`,
+/// clears lockout counters, and re-verifies group membership and sudo setuid bits.
+pub fn reset_mac_darwin_password(root: &Path) -> Result<()> {
+    if !crate::launchd::is_mac(root) {
+        return Err(errorf!("not a macOS root"));
+    }
+    let _umask = UmaskGuard::set(0);
+
+    let darwin_plist = root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist");
+    let mut existing: Option<Dictionary> = None;
+    match read_file(&darwin_plist) {
+        Ok(raw) => match unmarshal(&raw).ok().and_then(Value::into_dictionary) {
+            Some(dict) if !dict.is_empty() => existing = Some(dict),
+            _ => {
+                if !raw.is_empty() {
+                    let bak = Path::new(&format!("{}.bak", darwin_plist.display())).to_path_buf();
+                    write_file_atomic_mode(&bak, &raw, 0o600).map_err(|e| e.wrap("backup darwin.plist"))?;
+                }
+            }
+        },
+        Err(err) if err.is_not_exist() => {}
+        Err(err) => return Err(err.wrap("read darwin.plist")),
+    }
+    let rec = match existing {
+        None => mac_default_user_record()?,
+        Some(mut user_rec) => {
+            let shadow_bytes = mac_default_shadow_hash()?;
+            user_rec.insert("name".into(), strs(&[MAC_DEFAULT_USER]));
+            user_rec.insert("uid".into(), strs(&["501"]));
+            user_rec.insert("gid".into(), strs(&["20"]));
+            if plist_string_vec(user_rec.get("home")).is_empty() {
+                user_rec.insert("home".into(), strs(&[&format!("/Users/{MAC_DEFAULT_USER}")]));
+            }
+            if plist_string_vec(user_rec.get("shell")).is_empty() {
+                user_rec.insert("shell".into(), strs(&["/bin/zsh"]));
+            }
+            user_rec.insert("passwd".into(), strs(&["********"]));
+            user_rec.insert("hint".into(), strs(&[MAC_PASSWORD_HINT]));
+            if plist_string_vec(user_rec.get("generateduid")).is_empty() {
+                user_rec.insert("generateduid".into(), strs(&[MAC_DARWIN_GUID]));
+            }
+            user_rec.insert(
+                "authentication_authority".into(),
+                strs(&[MAC_SHADOW_HASH_AUTH, MAC_DISABLED_SECURE_TOKEN_AUTH]),
+            );
+            user_rec.insert("ShadowHashData".into(), Value::Array(vec![Value::Data(shadow_bytes)]));
+            user_rec.insert("accountPolicyData".into(), Value::Array(vec![Value::Data(mac_default_account_policy())]));
+            Value::Dictionary(user_rec)
+        }
+    };
+    if let Some(parent) = darwin_plist.parent() {
+        mkdir_all(parent, 0o755)?;
+    }
+    let bytes = marshal_binary(&rec)?;
+    write_file_atomic_mode(&darwin_plist, &bytes, 0o600)?;
+    for stamp in [MAC_ADMIN_GROUP_STAMP, MAC_DEVELOPER_GROUP_STAMP, MAC_SETUID_STAMP, MAC_LOGIN_HINT_STAMP] {
+        let _ = remove(root.join(stamp));
+    }
+    ensure_mac_admin_group(root)?;
+    ensure_mac_developer_group(root)?;
+    ensure_mac_setuid_modes(root)?;
+    apply_mac_login_hint(root)
+}
+
+pub fn mac_password_cmd(args: &[String]) -> Result<()> {
+    let mut fl = FlagSet::new("mac-password");
+    fl.string("root", "", "macOS root directory");
+    fl.parse(args)?;
+    let root = fl.get_str("root");
+    if root.is_empty() || fl.narg() != 0 {
+        return Err(Error::Usage);
+    }
+    reset_mac_darwin_password(Path::new(&root))
+}
+
+/// Maintains `System/Cryptexes/{OS,App}` symlinks, `/Applications/Safari.app`, and links
+/// in `/Applications` and `/Applications/Utilities` to the apps in `/System/Applications`
+/// so Finder lists bundled apps in Applications (iDroid #5166).
+pub fn ensure_mac_applications_links(root: &Path) -> Result<()> {
+    let _umask = UmaskGuard::set(0);
+
+    let ensure_traversable_dir = |p: &Path| -> Result<()> {
+        mkdir_all(p, 0o755)?;
+        if let Ok(st) = stat(p) {
+            if st.is_dir() {
+                let perm = st.permissions().mode() & 0o777;
+                if (perm | 0o755) != perm {
+                    let _ = chmod(p, perm | 0o755);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for d in [
+        "System/Volumes",
+        "System/Volumes/Preboot",
+        "System/Volumes/Preboot/Cryptexes",
+        "System/Volumes/Preboot/Cryptexes/OS",
+        "System/Volumes/Preboot/Cryptexes/App",
+    ] {
+        let p = root.join(d);
+        if stat(&p).is_ok_and(|st| st.is_dir()) {
+            let _ = chmod(&p, 0o755);
+        }
+    }
+
+    let cryptex_link_dir = root.join("System/Cryptexes");
+    if exists(root.join("System/Volumes/Preboot/Cryptexes/OS")) {
+        ensure_traversable_dir(&cryptex_link_dir)?;
+        let os_link = cryptex_link_dir.join("OS");
+        if fs::symlink_metadata(&os_link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            symlink("../Volumes/Preboot/Cryptexes/OS", &os_link)?;
+        }
+    }
+    if has_mac_app_cryptex(root) {
+        ensure_traversable_dir(&cryptex_link_dir)?;
+        let app_link = cryptex_link_dir.join("App");
+        if fs::read_link(&app_link).ok().as_deref() != Some(Path::new("../Volumes/Preboot/Cryptexes/App")) {
+            if fs::symlink_metadata(&app_link).is_ok() {
+                let _ = remove_all(&app_link);
+            }
+            symlink("../Volumes/Preboot/Cryptexes/App", &app_link)?;
+        }
+        let apps_dir = root.join("Applications");
+        ensure_traversable_dir(&apps_dir)?;
+        let safari_link = apps_dir.join("Safari.app");
+        const WANT_SAFARI: &str = "../System/Cryptexes/App/System/Applications/Safari.app";
+        match fs::symlink_metadata(&safari_link) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                symlink(WANT_SAFARI, &safari_link)?;
+            }
+            Ok(st) if st.file_type().is_symlink() => {
+                let target = fs::read_link(&safari_link).ok();
+                let target_str = target.as_ref().and_then(|t| t.to_str());
+                let mut replace = matches!(
+                    target_str,
+                    None | Some("../System/Applications/Safari.app") | Some("/System/Applications/Safari.app")
+                );
+                if !replace && target_str != Some(WANT_SAFARI) {
+                    if let Some(t) = target_str {
+                        let resolved =
+                            if let Some(abs) = t.strip_prefix('/') { root.join(abs) } else { apps_dir.join(t) };
+                        if stat(&resolved).is_err() {
+                            replace = true;
+                        }
+                    }
+                }
+                if replace {
+                    let _ = remove(&safari_link);
+                    symlink(WANT_SAFARI, &safari_link)?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let link_bundled_apps = |src_rel: &str, dst_rel: &str, rel_prefix: &str| -> Result<()> {
+        let src_dir = root.join(src_rel);
+        let entries = match fs::read_dir(&src_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(path_err("readdir", &src_dir)(err)),
+        };
+        let dst_dir = root.join(dst_rel);
+        mkdir_all(&dst_dir, 0o755)?;
+        for entry in entries {
+            let entry = entry.map_err(path_err("readdir", &src_dir))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with('.') || !name.ends_with(".app") {
+                continue;
+            }
+            let dst = dst_dir.join(name);
+            if fs::symlink_metadata(&dst).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                let _ = symlink(format!("{rel_prefix}/{name}"), &dst);
+            }
+        }
+        Ok(())
+    };
+    link_bundled_apps("System/Applications", "Applications", "../System/Applications")?;
+    link_bundled_apps("System/Applications/Utilities", "Applications/Utilities", "../../System/Applications/Utilities")
+}
+
+/// Upgrades older macOS roots' `com.apple.dock.plist` once to expose `Apps.app` and
+/// (once App Cryptex is present) `Safari.app` without overwriting user-customized tiles
+/// (iDroid #5166).
+pub fn refresh_mac_dock_defaults(root: &Path) -> Result<()> {
+    if !crate::launchd::is_mac(root) {
+        return Ok(());
+    }
+    let dock_plist = root.join("Users/darwin/Library/Preferences/com.apple.dock.plist");
+    let raw = match read_file(&dock_plist) {
+        Ok(raw) => raw,
+        Err(err) if err.is_not_exist() => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let Ok(Value::Dictionary(mut dock)) = unmarshal(&raw) else {
+        return Ok(());
+    };
+    let mut tiles = dock.get("persistent-apps").and_then(Value::as_array).cloned().unwrap_or_default();
+    let has_url = |tiles: &[Value], want: &str| -> bool {
+        let want = want.trim_end_matches('/');
+        tiles.iter().any(|item| {
+            item.as_dictionary()
+                .and_then(|m| m.get("tile-data"))
+                .and_then(Value::as_dictionary)
+                .and_then(|td| td.get("file-data"))
+                .and_then(Value::as_dictionary)
+                .and_then(|fd| fd.get("_CFURLString"))
+                .and_then(Value::as_string)
+                .is_some_and(|u| u.trim_end_matches('/') == want)
+        })
+    };
+    let make_tile = |guid: i64, label: &str, url: &str| -> Value {
+        dict([
+            ("GUID", int(guid)),
+            ("tile-type", s("file-tile")),
+            (
+                "tile-data",
+                dict([
+                    ("file-label", s(label)),
+                    ("file-type", int(41)),
+                    ("file-data", dict([("_CFURLString", s(url)), ("_CFURLStringType", int(15))])),
+                ]),
+            ),
+        ])
+    };
+
+    let mut changed = false;
+    let apps_stamp = root.join(MAC_DOCK_APPS_STAMP);
+    if exists(root.join("System/Applications/Apps.app")) && !exists(&apps_stamp) {
+        if !has_url(&tiles, "file:///System/Applications/Apps.app") {
+            tiles.insert(0, make_tile(1901, "Apps", "file:///System/Applications/Apps.app"));
+            changed = true;
+        }
+        if let Some(parent) = apps_stamp.parent() {
+            let _ = mkdir_all(parent, 0o755);
+        }
+        let _ = write_file_atomic(&apps_stamp, b"1\n");
+    }
+    let safari_stamp = root.join(MAC_DOCK_SAFARI_STAMP);
+    if has_mac_app_cryptex(root) {
+        for item in &mut tiles {
+            let Some(td) =
+                item.as_dictionary_mut().and_then(|m| m.get_mut("tile-data")).and_then(Value::as_dictionary_mut)
+            else {
+                continue;
+            };
+            let is_legacy_safari = td
+                .get("file-data")
+                .and_then(Value::as_dictionary)
+                .and_then(|fd| fd.get("_CFURLString"))
+                .and_then(Value::as_string)
+                .is_some_and(|u| {
+                    let trimmed = u.trim_end_matches('/');
+                    trimmed == "file:///Applications/Safari.app"
+                        || trimmed == "file:///System/Cryptexes/App/System/Applications/Safari.app"
+                });
+            if is_legacy_safari {
+                if let Some(fd) = td.get_mut("file-data").and_then(Value::as_dictionary_mut) {
+                    fd.insert("_CFURLString".into(), s(MAC_SAFARI_APP_URL));
+                }
+                td.insert("file-type".into(), int(41));
+                td.remove("book");
+                td.remove("file-mod-date");
+                td.remove("parent-mod-date");
+                changed = true;
+            }
+        }
+        if !exists(&safari_stamp) {
+            if !has_url(&tiles, MAC_SAFARI_APP_URL) {
+                let insert_at =
+                    usize::from(!tiles.is_empty() && has_url(&tiles, "file:///System/Applications/Apps.app"));
+                tiles.insert(insert_at, make_tile(1902, "Safari", MAC_SAFARI_APP_URL));
+                changed = true;
+            }
+            if let Some(parent) = safari_stamp.parent() {
+                let _ = mkdir_all(parent, 0o755);
+            }
+            let _ = write_file_atomic(&safari_stamp, b"1\n");
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    dock.insert("persistent-apps".into(), Value::Array(tiles));
+    if let Some(mc) = dock.get("mod-count").and_then(Value::as_signed_integer) {
+        dock.insert("mod-count".into(), int(mc + 1));
+    }
+    let out = marshal_binary(&Value::Dictionary(dock))?;
+    write_file_atomic_mode(&dock_plist, &out, 0o600)
 }
 
 /// Restores set-id bits that older fwprep extraction and system sealing dropped (`/usr/bin/sudo`).
@@ -2043,12 +2872,12 @@ pub fn apply_mac_default_wallpaper(root: &Path) -> Result<()> {
     if read_file(&stamp_path).as_deref().ok() == Some(MAC_WALLPAPER_DEFAULT_VERSION.as_bytes()) {
         return Ok(());
     }
-    match stat(&root.join(MAC_DEFAULT_WALLPAPER_REL_PATH)) {
+    match stat(root.join(MAC_DEFAULT_WALLPAPER_REL_PATH)) {
         Ok(_) => {}
         Err(err) if err.is_not_exist() => return Ok(()),
         Err(err) => return Err(err),
     }
-    match stat(&root.join("Users").join(MAC_DEFAULT_USER)) {
+    match stat(root.join("Users").join(MAC_DEFAULT_USER)) {
         Ok(info) if info.is_dir() => {}
         Ok(_) => return Ok(()),
         Err(err) if err.is_not_exist() => return Ok(()),
@@ -2224,7 +3053,7 @@ pub fn mac_scale_resolutions(w: u32, h: u32) -> Vec<[u32; 2]> {
         let d = (i64::from(w) * i64::from(sh) - i64::from(h) * i64::from(sw)).abs();
         d * 1000 <= 12 * i64::from(h) * i64::from(sw)
     };
-    let candidates: Vec<[u32; 2]> = if same_shape(4, 3) {
+    let mut candidates: Vec<[u32; 2]> = if same_shape(4, 3) {
         vec![
             [2560, 1920],
             [2400, 1800],
@@ -2291,6 +3120,9 @@ pub fn mac_scale_resolutions(w: u32, h: u32) -> Vec<[u32; 2]> {
         };
         factors.iter().map(|&[mul, div]| [even_round(w, mul, div), even_round(h, mul, div)]).collect()
     };
+    // Always include the panel's own pixel size so high-resolution 3:2, 4:3, and 16:10
+    // panels larger than the fixed table entries still expose their native 2.0x HiDPI mode (iDroid #6281).
+    candidates.push([w, h]);
 
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(candidates.len());
@@ -2350,18 +3182,18 @@ pub fn ensure_mac_display_override(root: &Path) -> Result<()> {
     chmod(&dst, 0o644)
 }
 
-/// Make regular System files read-only while keeping the Data tree writable, preserving
-/// setuid/setgid/sticky bits.
+/// Make regular System files read-only while keeping the Data tree and writable firmlinks
+/// writable, preserving setuid/setgid/sticky bits.
 pub fn seal_mac_system_files(root: &Path) -> Result<()> {
-    fn seal(path: &Path, data: &Path) {
-        if path == data {
+    fn seal(path: &Path, skip_dirs: &HashSet<std::path::PathBuf>) {
+        if skip_dirs.contains(path) {
             return;
         }
         let Ok(info) = fs::symlink_metadata(path) else { return };
         if info.is_dir() {
             if let Ok(entries) = fs::read_dir(path) {
                 for entry in entries.flatten() {
-                    seal(&entry.path(), data);
+                    seal(&entry.path(), skip_dirs);
                 }
             }
         } else if info.is_file() {
@@ -2372,9 +3204,24 @@ pub fn seal_mac_system_files(root: &Path) -> Result<()> {
         }
     }
 
-    let data = root.join("System/Volumes/Data");
+    let skip_dirs: HashSet<std::path::PathBuf> = [
+        "System/Volumes/Data",
+        "System/Library/Caches",
+        "System/Library/Assets",
+        "System/Library/PreinstalledAssets",
+        "System/Library/AssetsV2",
+        "System/Library/PreinstalledAssetsV2",
+        "System/Library/CoreServices/CoreTypes.bundle/Contents/Library",
+        "System/Library/Speech",
+        "usr/local",
+        "usr/libexec/cups",
+        "usr/share/snmp",
+    ]
+    .into_iter()
+    .map(|rel| root.join(rel))
+    .collect();
     for top in ["System", "usr", "bin", "sbin"] {
-        seal(&root.join(top), &data);
+        seal(&root.join(top), &skip_dirs);
     }
     Ok(())
 }
@@ -2514,12 +3361,7 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
     let _ = remove(&tz);
     let _ = symlink("/usr/share/zoneinfo/UTC", tz);
 
-    for name in ["Users", "Applications", "Library", "private", "opt"] {
-        let dst = root.join("System/Volumes/Data").join(name);
-        if fs::symlink_metadata(&dst).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
-            symlink(format!("/{name}"), dst)?;
-        }
-    }
+    ensure_mac_firmlink_data_aliases(root)?;
 
     let passwd_path = root.join("private/etc/passwd");
     let mut passwd_bytes = read_file(&passwd_path).unwrap_or_default();
@@ -2540,48 +3382,15 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
         }
     }
 
-    let salt = Sha256::digest(b"idroid-macos-darwin-501");
-    const ITERATIONS: usize = 40000;
-    let entropy = pbkdf2_sha512(MAC_DEFAULT_PASSWORD.as_bytes(), &salt, ITERATIONS, 128);
-    let shadow_bytes = marshal_binary(&dict([(
-        "SALTED-SHA512-PBKDF2",
-        dict([
-            ("entropy", Value::Data(entropy)),
-            ("iterations", int(ITERATIONS as i64)),
-            ("salt", Value::Data(salt.to_vec())),
-        ]),
-    )]))?;
-    let account_policy = concat!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
-        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
-        "<plist version=\"1.0\">\n<dict>\n",
-        "\t<key>failedLoginCount</key>\n\t<integer>0</integer>\n",
-        "\t<key>failedLoginTimestamp</key>\n\t<integer>0</integer>\n",
-        "</dict>\n</plist>\n",
-    );
-    let user_rec = dict([
-        ("name", strs(&[MAC_DEFAULT_USER])),
-        ("realname", strs(&["Darwin"])),
-        ("uid", strs(&["501"])),
-        ("gid", strs(&["20"])),
-        ("home", strs(&["/Users/darwin"])),
-        ("shell", strs(&["/bin/zsh"])),
-        ("passwd", strs(&["********"])),
-        ("hint", strs(&[MAC_PASSWORD_HINT])),
-        ("generateduid", strs(&[MAC_DARWIN_GUID])),
-        ("record_daemon_version", strs(&["10070000"])),
-        (
-            "authentication_authority",
-            strs(&[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>"]),
-        ),
-        ("ShadowHashData", Value::Array(vec![Value::Data(shadow_bytes)])),
-        ("accountPolicyData", Value::Array(vec![Value::Data(account_policy.as_bytes().to_vec())])),
-    ]);
+    let user_rec = mac_default_user_record()?;
     let darwin_plist = root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist");
     write_plist_if_missing(&darwin_plist, &user_rec)?;
     let _ = chmod(&darwin_plist, 0o600);
     ensure_mac_admin_group(root)?;
+    ensure_mac_developer_group(root)?;
+    ensure_mac_applications_permissions(root)?;
     apply_mac_login_hint(root)?;
+    ensure_mac_applications_links(root)?;
 
     let prefs_dir = root.join("Users/darwin/Library/Preferences");
     let lw = dict([
@@ -2816,6 +3625,11 @@ pub fn repair_macos_data(root: &Path) -> Result<()> {
     }
     let _ = chmod(root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist"), 0o600);
     ensure_mac_admin_group(root)?;
+    ensure_mac_developer_group(root)?;
+    refresh_mac_darwin_shadow_hash(root)?;
+    ensure_mac_applications_permissions(root)?;
+    ensure_mac_firmlink_data_aliases(root)?;
+    ensure_mac_applications_links(root)?;
     let _ = chmod(root.join("Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600);
 
     let _ = remove(root.join("Library/LaunchDaemons/com.apple.postfixsetup.plist"));
@@ -2963,11 +3777,14 @@ mod tests {
         assert_eq!(tree, once);
         let Dict(node) = tree else { panic!() };
         let Some(Dict(props)) = node.get("props") else { panic!() };
+        assert_eq!(node.get("class"), Some(&v_str("AppleMultitouchTrackpadHIDEventDriver")));
         assert_eq!(props.get("HIDPointerResolution"), Some(&U32(300 << 16)));
         assert_eq!(props.get("HIDScrollResolution"), Some(&U32(9 << 16)));
         assert_eq!(props.get("HIDPointerAccelerationType"), Some(&v_str("HIDTrackpadAcceleration")));
         assert_eq!(props.get("HIDScrollAccelerationType"), Some(&v_str("HIDTrackpadScrollAcceleration")));
-        assert!(matches!(props.get("DeviceUsagePairs"),Some(Array(pairs)) if pairs.len()==2));
+        assert_eq!(props.get("TrackpadEmbedded"), Some(&RegValue::Bool(true)));
+        assert!(matches!(props.get("DeviceUsagePairs"), Some(Array(pairs)) if pairs.len() == 3));
+        assert!(matches!(node.get("children"), Some(Array(children)) if children.len() == 1));
         for (key, count) in [("RelativePointer", 7), ("Scroll", 2)] {
             let Some(Dict(group)) = props.get(key) else { panic!() };
             assert!(matches!(group.get("Elements"),Some(Array(elements)) if elements.len()==count));
@@ -3771,5 +4588,241 @@ mod tests {
             .and_then(Value::as_dictionary)
             .unwrap();
         assert!(cached.contains_key("MachServices"));
+    }
+
+    #[test]
+    fn mac_disabled_and_core_lists_match_upstream_ports() {
+        // 19cd15c6: replayd enabled on demand
+        assert!(!MAC_DISABLED_AGENTS.contains(&"com.apple.replayd"));
+        // 46619081: mobileassetd, systemkeychain, dasd enabled on demand
+        for kept in ["com.apple.mobileassetd", "com.apple.systemkeychain", "com.apple.dasd"] {
+            assert!(!MAC_DISABLED_DAEMONS.contains(&kept), "{kept} must not be disabled");
+        }
+        // c209d0e5: cloudd enabled as daemon, disabled as agent
+        assert!(!MAC_DISABLED_DAEMONS.contains(&"com.apple.cloudd"));
+        assert!(MAC_DISABLED_AGENTS.contains(&"com.apple.cloudd"));
+        // ffed8629: mdwrite disabled
+        assert!(MAC_DISABLED_AGENTS.contains(&"com.apple.metadata.mdwrite"));
+        // 90cdafb6: systemsettingsagent is core agent
+        assert!(MAC_CORE_AGENTS.contains(&"com.apple.systemsettingsagent"));
+        // 9bd87243: endpointsecurityd + dead macOS agents pruned
+        assert!(MAC_DISABLED_DAEMONS.contains(&"com.apple.endpointsecurity.endpointsecurityd"));
+        for dead in [
+            "com.apple.cloudpaird",
+            "com.apple.BTServer.cloudpairing",
+            "com.apple.accessibility.heard",
+            "com.apple.analyticsagent",
+            "com.apple.diagnostics_agent",
+            "com.apple.metrickitd",
+        ] {
+            assert!(MAC_DISABLED_AGENTS.contains(&dead), "{dead} missing from MAC_DISABLED_AGENTS");
+        }
+        assert_eq!(MAC_LAUNCHD_PRUNE_VERSION, "mac-23\n");
+    }
+
+    #[test]
+    fn mac_storage_trackpad_and_native_scale_resolutions() {
+        // 253a795c: disk0s1/disk0s2 Base + Partition ID, iSC volume size 512 MiB
+        let mut id = Ids::default();
+        let gpt = mac_storage(&mut id);
+        let s1 = &gpt.children[0];
+        let s2 = &gpt.children[1];
+        assert_eq!(s1.props.get("Partition ID"), Some(&RegValue::Num(1)));
+        assert_eq!(s1.props.get("Base"), Some(&RegValue::Num(24576 + (512 << 20))));
+        assert_eq!(s2.props.get("Partition ID"), Some(&RegValue::Num(2)));
+        assert_eq!(s2.props.get("Base"), Some(&RegValue::Num(24576)));
+        let isc_vol = &s2.children[0].children[0].children[0].children[0];
+        assert_eq!(isc_vol.props.get("Size"), Some(&RegValue::Num(512 << 20)));
+
+        // 90cdafb6: AppleMultitouchTrackpadHIDEventDriver + TrackpadEmbedded + AppleMultitouchDevice child
+        let tp = mac_trackpad_service(&mut id);
+        assert_eq!(tp.class, "AppleMultitouchTrackpadHIDEventDriver");
+        assert_eq!(tp.props.get("TrackpadEmbedded"), Some(&RegValue::Bool(true)));
+        assert_eq!(tp.props.get("ApplePreferenceIdentifier"), Some(&v_str("com.apple.AppleMultitouchTrackpad")));
+        assert_eq!(tp.children.len(), 1);
+        assert_eq!(tp.children[0].class, "AppleMultitouchDevice");
+
+        // 171c366b: native resolution always included even when larger than presets
+        let custom = mac_scale_resolutions(3072, 1920);
+        assert!(custom.contains(&[3072, 1920]));
+        let exact = mac_scale_resolutions(2560, 1600);
+        assert_eq!(exact.iter().filter(|&&r| r == [2560, 1600]).count(), 1);
+    }
+
+    #[test]
+    fn mac_applications_links_dock_defaults_and_app_cryptex_stamp() {
+        let _lock = crate::util::testutil::lock_umask();
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        mkdir_all(root.join("System/Library/CoreServices"), 0o755).unwrap();
+        write_file(
+            root.join("System/Library/CoreServices/SystemVersion.plist"),
+            &marshal_xml(&dict([("ProductName", s("macOS"))])).unwrap(),
+            0o644,
+        )
+        .unwrap();
+        mkdir_all(root.join("System/Applications/Apps.app"), 0o755).unwrap();
+        mkdir_all(root.join("System/Applications/Utilities/Terminal.app"), 0o755).unwrap();
+        mkdir_all(root.join("System/Volumes/Preboot/Cryptexes/OS"), 0o755).unwrap();
+
+        assert!(!has_mac_app_cryptex(root));
+        assert_eq!(mac_launchd_prune_stamp(root), MAC_LAUNCHD_PRUNE_VERSION);
+
+        ensure_mac_applications_links(root).unwrap();
+        assert_eq!(
+            fs::read_link(root.join("System/Cryptexes/OS")).unwrap(),
+            Path::new("../Volumes/Preboot/Cryptexes/OS")
+        );
+        assert_eq!(
+            fs::read_link(root.join("Applications/Apps.app")).unwrap(),
+            Path::new("../System/Applications/Apps.app")
+        );
+        assert_eq!(
+            fs::read_link(root.join("Applications/Utilities/Terminal.app")).unwrap(),
+            Path::new("../../System/Applications/Utilities/Terminal.app")
+        );
+
+        // Install App cryptex sentinel: stamp gains "+app" and Safari.app links to Cryptexes/App.
+        let safari_info =
+            root.join("System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist");
+        mkdir_all(safari_info.parent().unwrap(), 0o755).unwrap();
+        write_file(&safari_info, b"<plist/>", 0o644).unwrap();
+        assert!(has_mac_app_cryptex(root));
+        assert_eq!(mac_launchd_prune_stamp(root), format!("{}+app\n", MAC_LAUNCHD_PRUNE_VERSION.trim_end()));
+        ensure_mac_applications_links(root).unwrap();
+        assert_eq!(
+            fs::read_link(root.join("Applications/Safari.app")).unwrap(),
+            Path::new("../System/Cryptexes/App/System/Applications/Safari.app")
+        );
+
+        // Dock refresh adds Apps and Safari once without clobbering existing user tiles.
+        let dock_plist = root.join("Users/darwin/Library/Preferences/com.apple.dock.plist");
+        mkdir_all(dock_plist.parent().unwrap(), 0o755).unwrap();
+        write_plist(
+            &dock_plist,
+            &dict([
+                ("mod-count", int(3)),
+                (
+                    "persistent-apps",
+                    Value::Array(vec![dict([(
+                        "tile-data",
+                        dict([
+                            ("file-label", s("Notes")),
+                            ("file-data", dict([("_CFURLString", s("file:///System/Applications/Notes.app"))])),
+                        ]),
+                    )])]),
+                ),
+            ]),
+        )
+        .unwrap();
+        refresh_mac_dock_defaults(root).unwrap();
+        let dock = unmarshal(&read_file(&dock_plist).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(dock["mod-count"], int(4));
+        let tiles = dock["persistent-apps"].as_array().unwrap();
+        assert_eq!(tiles.len(), 3);
+        assert_eq!(tiles[0].as_dictionary().unwrap()["tile-data"].as_dictionary().unwrap()["file-label"], s("Apps"));
+        assert_eq!(tiles[1].as_dictionary().unwrap()["tile-data"].as_dictionary().unwrap()["file-label"], s("Safari"));
+        assert_eq!(tiles[2].as_dictionary().unwrap()["tile-data"].as_dictionary().unwrap()["file-label"], s("Notes"));
+    }
+
+    #[test]
+    fn mac_firmlinks_developer_group_assets_v2_and_restore_log() {
+        let _lock = crate::util::testutil::lock_umask();
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        mkdir_all(root.join("System/Library/CoreServices"), 0o755).unwrap();
+        write_file(
+            root.join("System/Library/CoreServices/SystemVersion.plist"),
+            &marshal_xml(&dict([("ProductName", s("macOS"))])).unwrap(),
+            0o644,
+        )
+        .unwrap();
+
+        // Firmlink Data aliases + writable firmlink skipped by seal_mac_system_files.
+        mkdir_all(root.join("Library/Caches"), 0o755).unwrap();
+        mkdir_all(root.join("System/Library/Caches"), 0o755).unwrap();
+        mkdir_all(root.join("System/Library/CoreServices"), 0o755).unwrap();
+        write_file(root.join("System/Library/Caches/mutable.db"), b"rw", 0o644).unwrap();
+        write_file(root.join("System/Library/CoreServices/sealed.bin"), b"ro", 0o644).unwrap();
+        ensure_mac_firmlink_data_aliases(root).unwrap();
+        assert_eq!(fs::read_link(root.join("System/Volumes/Data/Library")).unwrap(), Path::new("/Library"));
+        seal_mac_system_files(root).unwrap();
+        let mutable_mode = fs::metadata(root.join("System/Library/Caches/mutable.db")).unwrap().permissions().mode();
+        assert_ne!(mutable_mode & 0o200, 0, "writable firmlink file must not be sealed read-only");
+        let sealed_mode =
+            fs::metadata(root.join("System/Library/CoreServices/sealed.bin")).unwrap().permissions().mode();
+        assert_eq!(sealed_mode & 0o222, 0, "non-firmlink System file must be sealed read-only");
+
+        // _developer group adds darwin.
+        ensure_mac_developer_group(root).unwrap();
+        let dev_group =
+            unmarshal(&read_file(root.join("private/var/db/dslocal/nodes/Default/groups/_developer.plist")).unwrap())
+                .unwrap()
+                .into_dictionary()
+                .unwrap();
+        assert_eq!(dev_group["users"], strs(&["darwin"]));
+        assert_eq!(dev_group["groupmembers"], strs(&[MAC_DARWIN_GUID]));
+
+        // AssetsV2 permissions (0700 -> 0755) + stale UAF db reset when AutoSetConfigurations lacks UAF.
+        let font_dir = root.join("System/Library/AssetsV2/com_apple_MobileAsset_Font");
+        mkdir_all(&font_dir, 0o700).unwrap();
+        chmod(&font_dir, 0o700).unwrap();
+        let uaf_db = root.join("private/var/db/assetsubscriptiond/UAFAssetSubscriptions.db");
+        mkdir_all(uaf_db.parent().unwrap(), 0o755).unwrap();
+        write_file(&uaf_db, b"stale-uaf", 0o644).unwrap();
+        repair_mac_assets_v2_permissions_and_uaf(root).unwrap();
+        let font_mode = fs::metadata(&font_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(font_mode, 0o755);
+        assert!(!uaf_db.exists());
+
+        // 3489e170: remove_mac_restore_log removes System/Volumes/Data/MobileSoftwareUpdate/restore.log.
+        let restore_log = root.join("System/Volumes/Data/MobileSoftwareUpdate/restore.log");
+        mkdir_all(restore_log.parent().unwrap(), 0o755).unwrap();
+        write_file(&restore_log, b"stale", 0o644).unwrap();
+        remove_mac_restore_log(root).unwrap();
+        assert!(!restore_log.exists());
+    }
+
+    #[test]
+    fn mac_darwin_shadow_hash_and_password_reset_include_disabled_secure_token() {
+        let _lock = crate::util::testutil::lock_umask();
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        mkdir_all(root.join("System/Library/CoreServices"), 0o755).unwrap();
+        write_file(
+            root.join("System/Library/CoreServices/SystemVersion.plist"),
+            &marshal_xml(&dict([("ProductName", s("macOS"))])).unwrap(),
+            0o644,
+        )
+        .unwrap();
+
+        // Default user record includes both ShadowHash and ;DisabledTags;SecureToken.
+        let rec = mac_default_user_record().unwrap().into_dictionary().unwrap();
+        let auths = plist_string_vec(rec.get("authentication_authority"));
+        assert!(auths.iter().any(|a| a.contains(";ShadowHash;")));
+        assert!(auths.iter().any(|a| a == MAC_DISABLED_SECURE_TOKEN_AUTH));
+
+        // Legacy darwin.plist lacking ;DisabledTags;SecureToken gets it appended by refresh.
+        let darwin_plist = root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist");
+        mkdir_all(darwin_plist.parent().unwrap(), 0o755).unwrap();
+        write_plist(
+            &darwin_plist,
+            &dict([("name", strs(&["darwin"])), ("authentication_authority", strs(&[MAC_SHADOW_HASH_AUTH]))]),
+        )
+        .unwrap();
+        refresh_mac_darwin_shadow_hash(root).unwrap();
+        let upgraded = unmarshal(&read_file(&darwin_plist).unwrap()).unwrap().into_dictionary().unwrap();
+        let auths = plist_string_vec(upgraded.get("authentication_authority"));
+        assert!(auths.iter().any(|a| a == MAC_DISABLED_SECURE_TOKEN_AUTH));
+        assert!(mac_user_matches_password(&upgraded, MAC_DEFAULT_PASSWORD));
+
+        // reset_mac_darwin_password resets password and keeps ;DisabledTags;SecureToken.
+        write_plist(&darwin_plist, &dict([("name", strs(&["darwin"])), ("ShadowHashData", Value::Array(vec![]))]))
+            .unwrap();
+        reset_mac_darwin_password(root).unwrap();
+        let reset = unmarshal(&read_file(&darwin_plist).unwrap()).unwrap().into_dictionary().unwrap();
+        assert!(mac_user_matches_password(&reset, MAC_DEFAULT_PASSWORD));
+        let auths = plist_string_vec(reset.get("authentication_authority"));
+        assert!(auths.iter().any(|a| a == MAC_DISABLED_SECURE_TOKEN_AUTH));
     }
 }

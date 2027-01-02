@@ -73,6 +73,36 @@ pub(crate) const MAC_CODE_PATCHES: &[CodePatch] = &[
         sum: "8827bb009e0a8b6285424166efa0775023ce98505b067fdfddf8131cb9ad65ca",
         words: &[0xf941_6e68, 0xfd40_1101],
     },
+    // QuartzCore's non-SCL hardware cursor path (CA_DISABLE_SCL_CURSOR=1) caps cursorSize
+    // and set_cursor_surface to 128x128 px. Raise the limit to 512x512 so macOS
+    // "Shake mouse pointer to locate" stays on the hardware cursor overlay instead of
+    // dropping to full-desktop software compositing (iDroid #6327).
+    CodePatch {
+        addr: 0x1_8e0c_8a64,
+        expect: &[],
+        sum: "fd596f24f98f6177a769434a6086043b75f6e166d744ce242edce06f0c2f96f6",
+        words: &[0xd2e8_1008],
+    },
+    CodePatch {
+        addr: 0x1_8e0b_55ec,
+        expect: &[],
+        sum: "68f275b64a4fc9ed9daa096833e39bc07ae5f2829aa4853eb74ee29d6ffc0518",
+        words: &[0x5280_4008],
+    },
+    CodePatch {
+        addr: 0x1_8e0b_5600,
+        expect: &[],
+        sum: "68f275b64a4fc9ed9daa096833e39bc07ae5f2829aa4853eb74ee29d6ffc0518",
+        words: &[0x5280_4008],
+    },
+];
+
+// iOS 18.6.2 (22G100, iPhone14,7): QuartzCore CPU fallback for a boot without a GPU,
+// restored in memory by ikernel when a GPU is present (iDroid #6238).
+pub const PHONE18_CACHE_UUID: &str = "e8c275c2b8ac307592b611fa15d0b5c3";
+const PHONE18_CODE_PATCHES: &[CodePatch] = &[
+    CodePatch { addr: 0x1_8476_b7c4, expect: &[0xd503_237f], sum: "", words: &[branch(0x1_8476_b7c4, 0x1_849c_f1a0)] },
+    CodePatch { addr: 0x1_8488_cfe4, expect: &[], sum: "", words: &[0xd280_0000, 0xd65f_03c0] },
 ];
 
 // iOS 27.2.1 (24B156, iPhone18,2 / V54AP): shares QuartzCore's AccelServer::renderer and
@@ -93,7 +123,7 @@ pub(crate) const IPHONE18_2_24B156_CODE_PATCHES: &[CodePatch] = &[
 
 // The D27 24B156 SpringBoard and PosterBoard layouts differ from the V54 and iPad builds.
 const D27_CACHE_UUID: &str = "2031cc2ca338374fac86d04d7e4b2b5c";
-const D27_CACHE_PATCH_VERSION: &str = "d27-2\n";
+const D27_CACHE_PATCH_VERSION: &str = "d27-3\n";
 const FULL_SCREEN_PC: u64 = 0x2_26a1_9290;
 const CLASSIC_MODE: u64 = 0x2_26a1_92e8;
 const POSTER_URL: u64 = 0x2_22ce_8d74;
@@ -146,6 +176,15 @@ const D27_CODE_PATCHES: &[CodePatch] = &[
             0xf940_0100 | (((POSTER_CLASS as u32 & 4095) / 8) << 10),
         ],
     },
+    // FileProviderDaemon (24B156): when an iCloud Drive domain cannot start (ENODEV
+    // without write generation counts), have -[FPDDomain shouldDisconnectWithStartupError]
+    // disconnect instead of retrying ~18 times a second (iDroid #6249).
+    CodePatch {
+        addr: 0x1_d89d_fa94,
+        expect: &[],
+        sum: "374e02cecb3dbb63f0d12ee1f8dcdee3cb950884bd9b75a5f0db587f2cbc8ecf",
+        words: &[cbz64(0x1_d89d_fa94, 0, 0x1_d89d_fa6c)],
+    },
 ];
 
 const WATCH_CACHE_UUID: &str = "5d2c3c24243038ad87c8de1e45cab89c";
@@ -155,13 +194,14 @@ fn patches_by_cache(id: &str) -> Option<&'static [CodePatch]> {
     match id {
         WATCH_CACHE_UUID => Some(WATCH_CODE_PATCHES),
         MAC_CACHE_UUID => Some(MAC_CODE_PATCHES),
+        PHONE18_CACHE_UUID => Some(PHONE18_CODE_PATCHES),
         IPHONE18_2_24B156_CACHE_UUID => Some(IPHONE18_2_24B156_CODE_PATCHES),
         _ => None,
     }
 }
 
 fn restore_for_gpu_by_cache(id: &str) -> bool {
-    id == WATCH_CACHE_UUID
+    matches!(id, WATCH_CACHE_UUID | PHONE18_CACHE_UUID)
 }
 
 pub const RESTORE_FILE: &str = "idroid-restore";
@@ -1208,7 +1248,7 @@ impl NativeDualSimPatch {
     }
 
     fn matches(self, bytes: &[u8], at: usize) -> bool {
-        if at < 20 || at.checked_add(4).map_or(true, |end| end > bytes.len()) {
+        if at < 20 || at.checked_add(4).is_none_or(|end| end > bytes.len()) {
             return false;
         }
         let word = u32_le(bytes, at);
@@ -1345,10 +1385,8 @@ fn cache_image_addresses<const N: usize>(
         let name =
             std::str::from_utf8(&main[path_offset..path_end]).map_err(|_| errorf!("invalid dyld cache image path"))?;
         for index in 0..N {
-            if matches(index, name) {
-                if found[index].replace(address).is_some() {
-                    ambiguous[index] = true;
-                }
+            if matches(index, name) && found[index].replace(address).is_some() {
+                ambiguous[index] = true;
             }
         }
     }
@@ -1374,7 +1412,7 @@ fn native_dual_sim_sections(
         .checked_add(image_addr - mapping.addr)
         .and_then(|offset| usize::try_from(offset).ok())
         .ok_or_else(|| errorf!("dyld image header offset overflow"))?;
-    if header.checked_add(32).map_or(true, |end| end as u64 > map_end)
+    if header.checked_add(32).is_none_or(|end| end as u64 > map_end)
         || u32_le(b, header) != MACH_MAGIC_64
         || u32_le(b, header + 4) != CPU_TYPE_ARM64
     {
@@ -1390,7 +1428,7 @@ fn native_dual_sim_sections(
     let mut commands = Vec::new();
     let mut command = header + 32;
     for _ in 0..command_count {
-        if command.checked_add(8).map_or(true, |end| end > commands_end) {
+        if command.checked_add(8).is_none_or(|end| end > commands_end) {
             return Err(errorf!("{} Mach-O command table is malformed", patch.label()));
         }
         let size = u64::from(u32_le(b, command + 4));
@@ -1417,7 +1455,7 @@ fn native_dual_sim_sections(
         let section_count = u32_le(b, lc + 64) as usize;
         let mut section = lc + 72;
         for _ in 0..section_count {
-            if section.checked_add(80).map_or(true, |end| end as u64 > lc as u64 + size) {
+            if section.checked_add(80).is_none_or(|end| end as u64 > lc as u64 + size) {
                 return Err(errorf!("malformed {} section table", patch.label()));
             }
             let address = u64_le(b, section + 32);
@@ -1586,7 +1624,7 @@ fn native_dual_sim_word(site: &NativeDualSimSite) -> Result<u32> {
     let file = fs::File::open(&site.file).map_err(path_err("open", &site.file))?;
     // SAFETY: read-only mapping of the regular cache file found above.
     let mapped = unsafe { Mmap::map(&file) }.map_err(path_err("mmap", &site.file))?;
-    if site.offset.checked_add(4).map_or(true, |end| end > mapped.len()) {
+    if site.offset.checked_add(4).is_none_or(|end| end > mapped.len()) {
         return Err(errorf!("native dual-SIM patch is outside {}", site.file.display()));
     }
     Ok(u32_le(&mapped, site.offset))
@@ -1843,8 +1881,32 @@ fn patch_cache_with(dir: &Path, ctx: PatchContext) -> Result<()> {
     ctx.save_restore_files(dir)
 }
 
+/// Flush every dyld shared cache file in `dir` before writing a patch version stamp.
+/// Cache patches are written through shared memory mappings while the stamp is fsynced
+/// atomically; without flushing the cache first, a sudden restart can leave a current
+/// stamp alongside unpatched cache pages (iDroid #5278).
+pub(crate) fn sync_cache(dir: &Path) -> Result<()> {
+    let entries = fs::read_dir(dir).map_err(path_err("open", dir))?;
+    for entry in entries {
+        let entry = entry.map_err(path_err("readdirent", dir))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !is_cache_file_name(&name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let file = fs::File::open(&path).map_err(path_err("open", &path))?;
+        file.sync_all().map_err(|err| path_err("fsync", &path)(err).wrap(format!("flush {name_str}")))?;
+    }
+    Ok(())
+}
+
 /// Refresh the stopped D27 guest only when its exact cache is installed.
 pub(crate) fn refresh_d27_cache_patches(root: &Path) -> Result<()> {
+    refresh_d27_cache_patches_with(root, sync_cache)
+}
+
+fn refresh_d27_cache_patches_with(root: &Path, sync: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let state = root.join("System/Library/Caches/idroid");
     let stamp = state.join("cache-patches.version");
     for rel in ["private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld", crate::install::IOS_CACHE_DIR] {
@@ -1863,6 +1925,7 @@ pub(crate) fn refresh_d27_cache_patches(root: &Path) -> Result<()> {
             return Ok(());
         }
         patch_cache_with(&dir, ctx)?;
+        sync(&dir)?;
         return write_file_atomic(stamp, D27_CACHE_PATCH_VERSION.as_bytes());
     }
     Ok(())
@@ -1871,6 +1934,10 @@ pub(crate) fn refresh_d27_cache_patches(root: &Path) -> Result<()> {
 const WATCH_CACHE_PATCH_VERSION: &str = "2\n"; // 1: the empty face gallery; 2: appsRestoreFile
 
 pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
+    refresh_watch_cache_patches_with(root, sync_cache)
+}
+
+fn refresh_watch_cache_patches_with(root: &Path, sync: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     if !crate::launchd::is_watch(root) {
         return Ok(());
     }
@@ -1885,6 +1952,7 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
         }
     }
     patch_cache(&dir)?;
+    sync(&dir)?;
     if let Some(parent) = stamp.parent() {
         mkdir_all(parent, 0o755)?;
     }
@@ -1895,7 +1963,8 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
 // mac-3: display/cursor prefs; mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
 // mac-6: opacity of vibrant text in inactive windows.
 // mac-7: reduce BluetoothAudio controller retries while bluetoothd is pruned.
-pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-7\n";
+// mac-8: 512x512 non-SCL hardware cursor cap.
+pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-8\n";
 
 const MAC_ICON_RETRY: &str = "System/Library/Caches/idroid/mac-icon-index-retry.json";
 
@@ -2007,6 +2076,10 @@ pub fn clear_mac_icon_indexes(root: &Path) -> Result<()> {
 }
 
 pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
+    refresh_mac_cache_patches_with(root, sync_cache)
+}
+
+fn refresh_mac_cache_patches_with(root: &Path, sync: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     if !crate::launchd::is_mac(root) {
         return Ok(());
     }
@@ -2032,16 +2105,17 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
     let ctx = PatchContext::select_code_patches(&dir);
     let has_glyph_fix = ctx.patches.iter().any(|p| p.addr == MAC_NATIVE_GLYPH_ADDR);
     patch_cache_with(&dir, ctx)?;
+    sync(&dir)?;
     // mac-4 already has the data repairs. Later code-only upgrades need not
     // rewrite preferences or rebuild the launchd directories a second time.
-    if !matches!(previous.as_slice(), b"mac-4\n" | b"mac-5\n" | b"mac-6\n") {
+    if !matches!(previous.as_slice(), b"mac-4\n" | b"mac-5\n" | b"mac-6\n" | b"mac-7\n") {
         crate::macos::repair_macos_data(root)?;
     }
     if matches!(previous.as_slice(), b"" | b"mac-1\n" | b"mac-2\n" | b"mac-3\n" | b"mac-4\n") && has_glyph_fix {
         if let Err(err) = clear_mac_icon_indexes(root) {
             eprintln!("fwprep: cannot refresh macOS icon indexes: {err}");
         }
-    } else if matches!(previous.as_slice(), b"mac-5\n" | b"mac-6\n") {
+    } else if matches!(previous.as_slice(), b"mac-5\n" | b"mac-6\n" | b"mac-7\n") {
         if let Err(err) = refresh_mac_icon_indexes(root, false) {
             eprintln!("fwprep: cannot retry macOS icon indexes: {err}");
         }
@@ -2561,7 +2635,8 @@ mod tests {
             mutate(&mut b);
             b
         };
-        let cases: &[(&str, fn(&mut [u8]))] = &[
+        type MutateCase<'a> = (&'a str, fn(&mut [u8]));
+        let cases: &[MutateCase<'_>] = &[
             ("slide mapping table", |b| {
                 put_u32_le(b, 0x138, 0x10000);
                 put_u32_le(b, 0x13c, 1);
@@ -3613,5 +3688,162 @@ mod tests {
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed"));
         assert!(result.stderr.is_empty(), "unexpected check output: {}", String::from_utf8_lossy(&result.stderr));
+    }
+
+    #[test]
+    fn sync_cache_flushes_files_and_failure_blocks_stamp_write() {
+        let tmp = TempDir::new();
+        assert!(sync_cache(&tmp.join("missing")).is_err());
+
+        // Valid cache directory flushes cleanly.
+        let dyld = tmp.join("dyld");
+        mkdir_all(&dyld, 0o755).unwrap();
+        write_file(dyld.join("dyld_shared_cache_arm64e"), b"dyld_v1", 0o644).unwrap();
+        write_file(dyld.join("dyld_shared_cache_arm64e.01"), b"dyld_v1", 0o644).unwrap();
+        write_file(dyld.join("unrelated.txt"), b"skip", 0o644).unwrap();
+        sync_cache(&dyld).unwrap();
+
+        // Watch refresh: sync failure prevents writing cache-patches.version.
+        let watch_root = tmp.join("watch");
+        mkdir_all(watch_root.join("System/Library/CoreServices"), 0o755).unwrap();
+        write_file(
+            watch_root.join("System/Library/CoreServices/SystemVersion.plist"),
+            &crate::plistx::marshal_xml(&crate::plistx::dict([("ProductName", crate::plistx::s("Watch OS"))])).unwrap(),
+            0o644,
+        )
+        .unwrap();
+        let watch_cache = watch_root.join("System/Library/Caches/com.apple.dyld");
+        mkdir_all(&watch_cache, 0o755).unwrap();
+        write_main_cache(&watch_cache, WATCH_CACHE_UUID);
+        let watch_stamp = watch_root.join("System/Library/Caches/idroid/cache-patches.version");
+        let err = refresh_watch_cache_patches_with(&watch_root, |_| Err(errorf!("injected fsync failure")));
+        assert!(err.is_err());
+        assert!(!watch_stamp.exists(), "stamp must not be written when cache flush fails");
+        refresh_watch_cache_patches_with(&watch_root, sync_cache).unwrap();
+        assert_eq!(read_file(&watch_stamp).unwrap(), WATCH_CACHE_PATCH_VERSION.as_bytes());
+
+        // macOS refresh: sync failure prevents writing cache-patches.version.
+        let mac_root = tmp.join("mac");
+        mkdir_all(mac_root.join("System/Library/CoreServices"), 0o755).unwrap();
+        write_file(
+            mac_root.join("System/Library/CoreServices/SystemVersion.plist"),
+            &crate::plistx::marshal_xml(&crate::plistx::dict([("ProductName", crate::plistx::s("macOS"))])).unwrap(),
+            0o644,
+        )
+        .unwrap();
+        let mac_cache = mac_root.join("System/Library/dyld");
+        mkdir_all(&mac_cache, 0o755).unwrap();
+        write_main_cache(&mac_cache, MAC_CACHE_UUID);
+        let mac_stamp = mac_root.join("System/Library/Caches/idroid/cache-patches.version");
+        let err = refresh_mac_cache_patches_with(&mac_root, |_| Err(errorf!("injected fsync failure")));
+        assert!(err.is_err());
+        assert!(!mac_stamp.exists(), "macOS stamp must not be written when cache flush fails");
+    }
+
+    #[test]
+    fn phone18_cache_patches_apply_and_save_gpu_restore_files() {
+        let dir = TempDir::new();
+        assert!(restore_for_gpu_by_cache(PHONE18_CACHE_UUID));
+        let mut main = vec![0u8; 0x3000];
+        main[..15].copy_from_slice(b"dyld_v1  arm64e");
+        main[0x58..0x68].copy_from_slice(&decode_hex(PHONE18_CACHE_UUID));
+        const TBL: usize = 0x100;
+        put_u32_le(&mut main, 0x10, TBL as u32);
+        put_u32_le(&mut main, 0x14, 2);
+        // Mapping 0 covers 0x1_8476_b7c4
+        put_u64_le(&mut main, TBL, 0x1_8476_b000);
+        put_u64_le(&mut main, TBL + 8, 0x1000);
+        put_u64_le(&mut main, TBL + 16, 0x1000);
+        put_u32_le(&mut main, 0x17c4, 0xd503_237f);
+        // Mapping 1 covers 0x1_8488_cfe4
+        put_u64_le(&mut main, TBL + 32, 0x1_8488_c000);
+        put_u64_le(&mut main, TBL + 40, 0x1000);
+        put_u64_le(&mut main, TBL + 48, 0x2000);
+        put_u32_le(&mut main, 0x2fe4, 0xd503_237f);
+        put_u32_le(&mut main, 0x2fe8, 0xa9be_4ff4);
+        let main_path = dir.join("dyld_shared_cache_arm64e");
+        write_file(&main_path, &main, 0o644).unwrap();
+
+        patch_cache(dir.path()).unwrap();
+        let patched = read_file(&main_path).unwrap();
+        assert_eq!(u32_le(&patched, 0x17c4), branch(0x1_8476_b7c4, 0x1_849c_f1a0));
+        assert_eq!(u32_le(&patched, 0x2fe4), 0xd280_0000);
+        assert_eq!(u32_le(&patched, 0x2fe8), 0xd65f_03c0);
+        assert!(dir.join(RESTORE_FILE).is_file(), "iOS 18 GPU restore file missing");
+        assert_eq!(
+            read_file(dir.join(APPS_RESTORE_FILE)).unwrap(),
+            format!("uuid {PHONE18_CACHE_UUID}\n").as_bytes(),
+            "iOS 18 apps restore file should contain only the uuid header"
+        );
+    }
+
+    #[test]
+    fn mac_cursor_cap_patches_and_mac7_to_mac8_upgrade_skip_data_repair() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        mkdir_all(root.join("System/Library/CoreServices"), 0o755).unwrap();
+        write_file(
+            root.join("System/Library/CoreServices/SystemVersion.plist"),
+            &crate::plistx::marshal_xml(&crate::plistx::dict([("ProductName", crate::plistx::s("macOS"))])).unwrap(),
+            0o644,
+        )
+        .unwrap();
+
+        let dyld_dir = root.join("System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld");
+        mkdir_all(&dyld_dir, 0o755).unwrap();
+        let mut b = vec![0u8; 0x3000];
+        b[..15].copy_from_slice(b"dyld_v1  arm64e");
+        b[0x58..0x68].copy_from_slice(&decode_hex(MAC_CACHE_UUID));
+        const TBL: usize = 0x100;
+        put_u32_le(&mut b, 0x10, TBL as u32);
+        put_u32_le(&mut b, 0x14, 2);
+        // Mapping 0: 0x1_8e0c_8a64 (already patched word 0xd2e8_1008)
+        put_u64_le(&mut b, TBL, 0x1_8e0c_8000);
+        put_u64_le(&mut b, TBL + 8, 0x1000);
+        put_u64_le(&mut b, TBL + 16, 0x1000);
+        put_u32_le(&mut b, 0x1a64, 0xd2e8_1008);
+        // Mapping 1: 0x1_8e0b_55ec and 0x1_8e0b_5600 (already patched word 0x5280_4008)
+        put_u64_le(&mut b, TBL + 32, 0x1_8e0b_5000);
+        put_u64_le(&mut b, TBL + 40, 0x1000);
+        put_u64_le(&mut b, TBL + 48, 0x2000);
+        put_u32_le(&mut b, 0x25ec, 0x5280_4008);
+        put_u32_le(&mut b, 0x2600, 0x5280_4008);
+        write_file(dyld_dir.join("dyld_shared_cache_arm64e"), &b, 0o644).unwrap();
+
+        // Corrupt word at any cursor cap site must be rejected by SHA-256 check.
+        let mut bad = b.clone();
+        put_u32_le(&mut bad, 0x1a64, 0xdead_beef);
+        assert!(PatchContext::select_code_patches(&dyld_dir).apply_code_patches(&mut bad).is_err());
+
+        // mac-7 -> mac-8 upgrade advances stamp without calling repair_macos_data (so an
+        // undecodable .GlobalPreferences.plist that repair_macos_data would reject stays untouched).
+        let gp = root.join("Library/Preferences/.GlobalPreferences.plist");
+        mkdir_all(gp.parent().unwrap(), 0o755).unwrap();
+        write_file(&gp, b"sentinel-untouched", 0o644).unwrap();
+        let stamp = root.join("System/Library/Caches/idroid/cache-patches.version");
+        mkdir_all(stamp.parent().unwrap(), 0o755).unwrap();
+        write_file(&stamp, b"mac-7\n", 0o644).unwrap();
+
+        refresh_mac_cache_patches(root).unwrap();
+        assert_eq!(read_file(&stamp).unwrap(), MAC_CACHE_PATCH_VERSION.as_bytes());
+        assert_eq!(read_file(&gp).unwrap(), b"sentinel-untouched");
+    }
+
+    #[test]
+    fn d27_code_patches_include_fileprovider_disconnect_patch() {
+        let fp = D27_CODE_PATCHES.iter().find(|p| p.addr == 0x1_d89d_fa94).expect("missing FileProviderDaemon patch");
+        assert_eq!(fp.words, &[cbz64(0x1_d89d_fa94, 0, 0x1_d89d_fa6c)]);
+        assert_eq!(D27_CACHE_PATCH_VERSION, "d27-3\n");
+
+        let dir = TempDir::new();
+        write_main_cache(dir.path(), D27_CACHE_UUID);
+        let ctx = PatchContext::select_code_patches(dir.path());
+        assert_eq!(ctx.d27_patches.len(), 5);
+        let mut sub = patch_cache_file(0x1000);
+        put_u64_le(&mut sub, 0x40, 0x1_d89d_f000);
+        put_u32_le(&mut sub, 0x1a94, fp.words[0]);
+        assert_eq!(ctx.apply_code_patches(&mut sub).unwrap(), 1);
+        put_u32_le(&mut sub, 0x1a94, 0xdead_beef);
+        assert!(ctx.apply_code_patches(&mut sub).is_err());
     }
 }

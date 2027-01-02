@@ -1,6 +1,6 @@
 # iKernel port conventions
 
-Compare [each subsystem](README.md#parts) with the [pinned upstream](idroid-1a7bdada.md)
+Compare [each subsystem](README.md#parts) with the [pinned upstream](../../idroid_todo.md)
 under the [project rules](../../CLAUDE.md). The initial port used iDroid `2340844`.
 
 1. Preserve behavior, constants, layouts, failures and log text. Use Rust names.

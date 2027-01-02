@@ -31,19 +31,17 @@ pub type RvgGraphicsScanoutWrittenFn =
 pub struct RvgGraphicsCallbacks {
     pub struct_size: u32,
     pub ctx: *mut c_void,
-    pub destroy: Option<RvgDestroyFn>,
     pub raise_interrupt: Option<RvgGraphicsRaiseFn>,
     pub cursor_glyph: *const c_void,
     pub cursor_show: *const c_void,
     pub cursor_move: *const c_void,
     pub route_doorbell: *const c_void,
-    pub route_doorbell_page: *const c_void,
-    pub cursor_glyph_at: *const c_void,
-    pub cursor_show_at: *const c_void,
-    pub cursor_move_at: *const c_void,
     pub pool_add: *const c_void,
     pub pool_remove: *const c_void,
     pub scanout_written: Option<RvgGraphicsScanoutWrittenFn>,
+    pub guest_sets_clock: *const c_void,
+    pub pool_add_fd: *const c_void,
+    pub pool_watch_sync: *const c_void,
 }
 
 impl Default for RvgGraphicsCallbacks {
@@ -51,20 +49,18 @@ impl Default for RvgGraphicsCallbacks {
         Self {
             struct_size: std::mem::size_of::<Self>() as u32,
             ctx: std::ptr::null_mut(),
-            destroy: None,
             raise_interrupt: None,
             cursor_glyph: std::ptr::null(),
             cursor_show: std::ptr::null(),
             cursor_move: std::ptr::null(),
             route_doorbell: std::ptr::null(),
-            route_doorbell_page: std::ptr::null(),
-            cursor_glyph_at: std::ptr::null(),
-            cursor_show_at: std::ptr::null(),
-            cursor_move_at: std::ptr::null(),
             pool_add: std::ptr::null(),
             pool_remove: std::ptr::null(),
             // KMS presents surfaces. We have no dirty-page log for the fallback framebuffer.
             scanout_written: None,
+            guest_sets_clock: std::ptr::null(),
+            pool_add_fd: std::ptr::null(),
+            pool_watch_sync: std::ptr::null(),
         }
     }
 }
@@ -126,7 +122,6 @@ pub struct RvgGraphicsDeviceConfig {
     pub memory_map: *const RvgMemoryMap,
     pub memory_files: *const RvgMemoryRangeFile,
     pub guest_arch: u32,
-    pub doorbell_pages: u32,
     pub display_count: u32,
     pub display_windows: *const c_void,
     pub pool_physical_address: u64,
@@ -136,6 +131,9 @@ pub struct RvgGraphicsDeviceConfig {
     pub headless_mode_height: u16,
     pub headless_modes: *const c_void,
     pub connected_displays: u32,
+    pub loads_snapshot: u32,
+    pub guest_cpu_emulated: u32,
+    pub memory_map_is_partial: u32,
 }
 
 impl Default for RvgGraphicsDeviceConfig {
@@ -147,7 +145,6 @@ impl Default for RvgGraphicsDeviceConfig {
             memory_map: std::ptr::null(),
             memory_files: std::ptr::null(),
             guest_arch: 0,
-            doorbell_pages: 0,
             display_count: 0,
             display_windows: std::ptr::null(),
             pool_physical_address: 0,
@@ -157,6 +154,9 @@ impl Default for RvgGraphicsDeviceConfig {
             headless_mode_height: 0,
             headless_modes: std::ptr::null(),
             connected_displays: 0,
+            loads_snapshot: 0,
+            guest_cpu_emulated: 0,
+            memory_map_is_partial: 0,
         }
     }
 }
@@ -306,6 +306,9 @@ mod tests {
         assert_eq!(offset_of!(RvgGraphicsCallbacks, ctx), RvgGraphicsCallbacks_ctx.0);
         assert_eq!(offset_of!(RvgGraphicsCallbacks, raise_interrupt), RvgGraphicsCallbacks_raise_interrupt.0);
         assert_eq!(offset_of!(RvgGraphicsCallbacks, scanout_written), RvgGraphicsCallbacks_scanout_written.0);
+        assert_eq!(offset_of!(RvgGraphicsCallbacks, guest_sets_clock), RvgGraphicsCallbacks_guest_sets_clock.0);
+        assert_eq!(offset_of!(RvgGraphicsCallbacks, pool_add_fd), RvgGraphicsCallbacks_pool_add_fd.0);
+        assert_eq!(offset_of!(RvgGraphicsCallbacks, pool_watch_sync), RvgGraphicsCallbacks_pool_watch_sync.0);
         assert!(RvgGraphicsCallbacks::default().scanout_written.is_none());
 
         assert_eq!(size_of::<RvgGraphicsDeviceConfig>(), SIZEOF_RvgGraphicsDeviceConfig);
@@ -317,6 +320,15 @@ mod tests {
         assert_eq!(
             offset_of!(RvgGraphicsDeviceConfig, connected_displays),
             RvgGraphicsDeviceConfig_connected_displays.0
+        );
+        assert_eq!(offset_of!(RvgGraphicsDeviceConfig, loads_snapshot), RvgGraphicsDeviceConfig_loads_snapshot.0);
+        assert_eq!(
+            offset_of!(RvgGraphicsDeviceConfig, guest_cpu_emulated),
+            RvgGraphicsDeviceConfig_guest_cpu_emulated.0
+        );
+        assert_eq!(
+            offset_of!(RvgGraphicsDeviceConfig, memory_map_is_partial),
+            RvgGraphicsDeviceConfig_memory_map_is_partial.0
         );
 
         assert_eq!(size_of::<RvgWindowConfig>(), SIZEOF_RvgWindowConfig);

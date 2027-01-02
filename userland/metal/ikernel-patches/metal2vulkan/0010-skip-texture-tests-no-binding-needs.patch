@@ -17,48 +17,46 @@ are the same.
 Off by default. The choice is part of the device profile, so the two never
 share a cached translation; the new field compiles everything once more.
 ---
- crates/metal2vulkan-runtime/src/device.rs     |  1 +
- crates/metal2vulkan-runtime/src/floor.rs      | 40 +++++++++++
- crates/metal2vulkan-runtime/src/render.rs     | 70 +++++++++++++++++--
- .../src/render_encoder.rs                     | 26 ++++++-
- .../src/tests/one_path.rs                     |  5 ++
- crates/metal2vulkan/src/cache/codec.rs        |  1 +
- crates/metal2vulkan/src/device/derive.rs      |  1 +
- crates/metal2vulkan/src/device/description.rs |  8 +++
- crates/metal2vulkan/src/device/profile.rs     |  3 +
- crates/metal2vulkan/src/lower/sampler/emit.rs |  3 +-
- .../src/lower/texture/extended_unorm.rs       | 29 +++++++-
- crates/metal2vulkan/src/lower/texture/mod.rs  |  3 +
- crates/metal2vulkan/src/lower/texture/slot.rs |  2 +
- .../metal2vulkan/src/metal/resource_word.rs   |  8 +++
- crates/metal2vulkan/src/pipeline/sym.rs       |  8 +++
- .../src/tests/engine_ordinary_textures.ll     | 57 +++++++++++++++
- .../src/tests/engine_ordinary_textures.rs     | 70 +++++++++++++++++++
- crates/metal2vulkan/src/tests/mod.rs          |  1 +
- 18 files changed, 326 insertions(+), 10 deletions(-)
- create mode 100644 crates/metal2vulkan/src/tests/engine_ordinary_textures.ll
- create mode 100644 crates/metal2vulkan/src/tests/engine_ordinary_textures.rs
+ crates/metal2vulkan-runtime/src/device.rs          |  1 +
+ crates/metal2vulkan-runtime/src/floor.rs           | 40 +++++++++++
+ crates/metal2vulkan-runtime/src/render.rs          | 82 ++++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/render_encoder.rs  | 12 +---
+ crates/metal2vulkan-runtime/src/tests/one_path.rs  |  5 ++
+ crates/metal2vulkan/src/cache/codec.rs             |  1 +
+ crates/metal2vulkan/src/device/derive.rs           |  1 +
+ crates/metal2vulkan/src/device/description.rs      |  8 +++
+ crates/metal2vulkan/src/device/profile.rs          |  3 +
+ crates/metal2vulkan/src/lower/sampler/emit.rs      |  3 +-
+ .../src/lower/texture/extended_unorm.rs            | 31 +++++++-
+ crates/metal2vulkan/src/lower/texture/mod.rs       |  3 +
+ crates/metal2vulkan/src/lower/texture/slot.rs      |  2 +
+ crates/metal2vulkan/src/metal/resource_word.rs     |  8 +++
+ crates/metal2vulkan/src/pipeline/sym.rs            |  8 +++
+ .../src/tests/engine_ordinary_textures.ll          | 57 +++++++++++++++
+ .../src/tests/engine_ordinary_textures.rs          | 61 ++++++++++++++++
+ crates/metal2vulkan/src/tests/mod.rs               |  1 +
+ 18 files changed, 309 insertions(+), 18 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 4783712f076949a0fdd05b3fc83ce2a7de28347e..c0e27b9c4fa5ac9006e2a3d0a93c16c291e1ec05 100644
+index 342726b..82ae6b8 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -2551,6 +2551,7 @@ unsafe fn description(
-             // A host of the small floor takes raster order groups unordered on a device
-             // without the fragment interlock ([`floor::small`]).
-             description.unordered_raster_order_groups = floor::small();
+@@ -2421,6 +2421,7 @@ unsafe fn description(
+                 description.limits.max_fragment_dual_src_attachments =
+                     description.limits.max_fragment_dual_src_attachments.min(1);
+             }
 +            description.ordinary_textures = floor::ordinary_textures();
              description
          })
          .map_err(Error::translation)
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 83428be394dcbdc43608c365cc085b8f684fb693..c4487dc6f516f6b62045794d800a7a0774e09216 100644
+index 5ae44e9..61ce769 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1066,6 +1066,46 @@ pub(crate) fn small() -> bool {
+@@ -1275,6 +1275,46 @@ pub(crate) fn small() -> bool {
      *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())
  }
- 
+
 +/// OneiOS: whether a render content's plain `VkPipeline`s take only ordinary textures and samplers,
 +/// for a device A/B, from `METAL2VULKAN_PLAIN_TEXTURES=1` in the host's environment, read once
 +/// (`SpecKey::UnusualTextures`): a draw whose fragment function's slots hold an extended-range
@@ -100,16 +98,16 @@ index 83428be394dcbdc43608c365cc085b8f684fb693..c4487dc6f516f6b62045794d800a7a07
 +}
 +
  /// A compute workgroup's threads, in all and along each of the first two axes, under the
- /// small floor ([`small`]).
- pub(crate) const SMALL_WORKGROUP: u32 = 512;
+ /// small floor ([`small`]): what ARM's Mali-G76 has (its G78 has 512).
+ pub(crate) const SMALL_WORKGROUP: u32 = 384;
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index a5f69548b63607dfd4e79261b3fa2eb576bc578f..ca75dbb37eebd7d889f1984019011cfc6ad7a254 100644
+index 8d4c699..ab31fda 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -713,6 +713,27 @@ pub(crate) struct Draws {
-     pub(crate) stencil_bit: Option<u32>,
+@@ -894,6 +894,27 @@ impl Draws {
+     }
  }
- 
+
 +impl Draws {
 +    /// The fragment function's texture slots and its sampler slots, each once.
 +    fn fragment_slots(&self) -> (Vec<u32>, Vec<u32>) {
@@ -134,21 +132,18 @@ index a5f69548b63607dfd4e79261b3fa2eb576bc578f..ca75dbb37eebd7d889f1984019011cfc
  /// The state Vulkan 1.3 lets a draw set, which every render `VkPipeline` takes as dynamic.
  const DYNAMIC: [vk::DynamicState; 17] = [
      vk::DynamicState::VIEWPORT_WITH_COUNT,
-@@ -1206,6 +1227,13 @@ struct RenderWords {
-     /// A stage reaches a texture buffer through a handle (an argument buffer's texture), which no
-     /// slot names.
-     handles: bool,
-+    /// OneiOS: the fragment function's texture and sampler slots, where its plain module takes
-+    /// ordinary textures and samplers alone (`SpecKey::UnusualTextures`): a draw that binds
-+    /// another at one runs the twin.
+@@ -948,6 +969,10 @@ pub(crate) struct RenderCompiled {
+     /// Whether a stage reaches a texture buffer through a handle (an argument buffer's texture),
+     /// which no slot names, where the content has a words twin ([`FormSets::words`]).
+     word_handles: bool,
++    /// Fragment slots that can require a twin with the full format and coordinate tests.
 +    ordinary: Option<(Vec<u32>, Vec<u32>)>,
-+    /// Whether the twin is made beside the plain `VkPipeline`: where a stage declares
-+    /// `SpecKey::TexelBufferWords`. A twin for unusual textures alone waits for a draw of one.
-+    eager: bool,
- }
- 
- /// A render content's `VkPipeline`s of the no inputs form, on a device without the attachment
-@@ -3373,8 +3401,10 @@ impl RenderCompiled {
++    /// Only texture-buffer variants must be ready ahead of their first draw.
++    eager_words: bool,
+     /// Whether a draw may reach more than its slots hold: a texture whose kind asks another content
+     /// or the words twin, through a handle, which what lives on the device and what the encoder
+     /// declares may ask of the next draw though nothing bound changed ([`stands`](Self::stands));
+@@ -3877,8 +3902,10 @@ impl RenderCompiled {
          // Where a stage declares `SpecKey::TexelBufferWords`, whether one reaches a texture buffer
          // through a handle: the content's words twin is made beside it.
          let mut handles = None;
@@ -159,73 +154,95 @@ index a5f69548b63607dfd4e79261b3fa2eb576bc578f..ca75dbb37eebd7d889f1984019011cfc
                  if let SpecKey::TexelBufferWords { handles: h, .. } = constant.key {
                      handles = Some(handles.unwrap_or(false) | h);
                  }
-@@ -3389,9 +3419,11 @@ impl RenderCompiled {
+@@ -3886,12 +3913,14 @@ impl RenderCompiled {
              notes.extend(stage.precision_notes.iter().copied());
          }
          // The words twin's modules: each stage's specialized with the constant true.
 -        let words = match handles {
--            Some(handles) => {
+-            Some(_) => {
 -                core.counters.count(Metric::WordContents);
 +        let words = match (handles, ordinary) {
 +            (Some(_), _) | (None, true) => {
 +                if handles.is_some() {
 +                    core.counters.count(Metric::WordContents);
 +                }
-                 let mut twin = Vec::new();
-                 for stage in &pipeline.stages {
-                     match stage_module(core, stage, (samples, mesh), true) {
-@@ -3406,10 +3438,12 @@ impl RenderCompiled {
-                 Some(Box::new(RenderWords {
-                     stages: twin,
-                     cells: Cells::default(),
--                    handles,
-+                    handles: handles.unwrap_or(false),
-+                    ordinary: ordinary.then(|| draws.fragment_slots()),
-+                    eager: handles.is_some(),
-                 }))
+                 Some(Set::of(modules(true)?))
              }
 -            None => None,
 +            (None, false) => None,
          };
          notes.sort_unstable();
          notes.dedup();
-@@ -3778,6 +3812,25 @@ impl RenderCompiled {
-         WordsRun::of(&self.core, bound, twin.handles, heaps)
+@@ -3956,6 +3985,8 @@ impl RenderCompiled {
+             parts: Parts::default(),
+             named,
+             word_handles: handles.unwrap_or(false),
++            ordinary: ordinary.then(|| draws.fragment_slots()),
++            eager_words: handles.is_some(),
+             past_slots,
+             looks_again: past_slots || !draws.slots_alone,
+             rasterizes_points: pipeline.graphics.writes_point_size
+@@ -4296,6 +4327,8 @@ impl RenderCompiled {
+             parts: Parts::default(),
+             named: self.named,
+             word_handles: self.word_handles,
++            ordinary: self.ordinary.clone(),
++            eager_words: self.eager_words,
+             past_slots: self.past_slots,
+             looks_again: self.looks_again,
+             rasterizes_points: self.rasterizes_points,
+@@ -4516,6 +4549,40 @@ impl RenderCompiled {
+             && WordsRun::of(&self.core, false, words, heaps) == WordsRun::Plain
      }
- 
-+    /// OneiOS: whether a draw binds a texture or a sampler the content's plain `VkPipeline`s do not
-+    /// take (`SpecKey::UnusualTextures`), so runs the twin: `extended` answers whether a texture
-+    /// slot of the fragment function holds an extended-range texture, `pixel` whether a sampler
-+    /// slot of it holds a sampler of pixel coordinates.
-+    pub(crate) fn binds_unusual(
+
++    /// Choose the same specialization for direct draws and indirect command execution.
++    pub(crate) fn bound_words(
 +        &self,
-+        extended: impl Fn(u32) -> bool,
-+        pixel: impl Fn(u32) -> bool,
-+    ) -> bool {
-+        let Some((textures, samplers)) = self.words.as_ref().and_then(|t| t.ordinary.as_ref())
-+        else {
-+            return false;
-+        };
-+        let extended = textures.iter().any(|&slot| extended(slot));
-+        let pixel = samplers.iter().any(|&slot| pixel(slot));
-+        crate::floor::count_ordinary(extended, pixel);
-+        extended || pixel
++        heaps: bool,
++        tables: &[crate::tables::Tables; TABLES],
++    ) -> WordsRun {
++        use metal2vulkan::metal::resource_word::TextureWord;
++        use metal2vulkan::metal::sampler::SamplerWord;
++        if let Some((textures, samplers)) = &self.ordinary {
++            let fragment = &tables[FRAGMENT];
++            let extended = textures.iter().any(|&slot| {
++                fragment
++                    .texture(slot)
++                    .is_some_and(|t| TextureWord(t.gpu_resource_id().word).names_extended_range())
++            });
++            let pixel = samplers.iter().any(|&slot| {
++                fragment
++                    .samplers
++                    .get(slot as usize)
++                    .and_then(Option::as_ref)
++                    .is_some_and(|s| s.gpu_resource_id().word & SamplerWord::PIXEL_COORDINATES != 0)
++            });
++            crate::floor::count_ordinary(extended, pixel);
++            if extended || pixel {
++                return WordsRun::Held;
++            }
++        }
++        self.binds_words(heaps, |table, slot| {
++            tables[table]
++                .texture(slot)
++                .is_some_and(|t| t.held_as_words())
++        })
 +    }
 +
      /// The `VkPipeline` of `cells` for `class` under `raster`, made by `make` where it is not, by
      /// [`Main::pipeline`]: a main one's cell, or another's ([`Cells::later`]), made by the first
      /// draw that takes it, a first-use wait, as [`RenderCompiled::pipeline`] counts them.
-@@ -3838,6 +3891,9 @@ impl RenderCompiled {
-         let (_, Some(cells)) = self.cells_of(inputs) else {
+@@ -4595,6 +4662,9 @@ impl RenderCompiled {
+         let Some(twin) = &self.of_form(inputs).words else {
              return Ok(plain);
          };
-+        if !self.words.as_ref().is_some_and(|twin| twin.eager) {
++        if !self.eager_words {
 +            return Ok(plain);
 +        }
          let make = || self.make_twin(class, raster, inputs);
-         combine_companion(Ok(plain), self.ahead(cells, (class, raster), make), |p| {
-             (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
-@@ -4598,7 +4654,9 @@ fn stage_module(
+         combine_companion(
+             Ok(plain),
+@@ -5513,7 +5583,9 @@ fn stage_module(
          let value: u32 = match (constant.key, constant.size) {
              (SpecKey::SampleCount, 4) => samples,
              (SpecKey::AmplificationCount, 4) => 1,
@@ -233,44 +250,14 @@ index a5f69548b63607dfd4e79261b3fa2eb576bc578f..ca75dbb37eebd7d889f1984019011cfc
 +            (SpecKey::TexelBufferWords { .. } | SpecKey::UnusualTextures { .. }, 4) => {
 +                u32::from(words)
 +            }
-             (SpecKey::ObjectLocalSize(Axis::X) | SpecKey::ObjectFlatLocalSize, 4) if object > 0 => {
-                 object
-             }
+             (key @ (SpecKey::PointClass | SpecKey::PolygonPoints), 4) => {
+                 points.push(values.len());
+                 u32::from(key == SpecKey::PolygonPoints)
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 222e62da2f5ca1607cb6125e8d8d37cfea015a22..6d46b483c9aba0e3d11f5425d53df3735cccecae 100644
+index eaf66f2..ec7184c 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -195,6 +195,8 @@ use crate::visibility::Results;
- use ash::vk;
- use metal2vulkan::bind::{alpha_test_code, tessellation_factor_scale};
- use metal2vulkan::metal::format::{integer_channels_word, FormatEmulation, BICUBIC_TEXELS_UNBOUND};
-+use metal2vulkan::metal::resource_word::TextureWord;
-+use metal2vulkan::metal::sampler::SamplerWord;
- use metal2vulkan::metal::state::{self, input_assembly, DepthStencilDescriptor};
- use metal2vulkan::metal::{
-     CullMode, DepthClipMode, IndexType, PrimitiveType, TessellationControlPointIndexType,
-@@ -992,6 +994,20 @@ impl Tables {
-         self.textures.get(slot as usize)?.as_deref()
-     }
- 
-+    /// Whether the texture bound at `slot` is of an extended-range format held as UNORM codes, as
-+    /// the word of its resource ID a shader tests says.
-+    fn extended_range(&self, slot: u32) -> bool {
-+        self.texture(slot)
-+            .is_some_and(|t| TextureWord(t.gpu_resource_id().word).names_extended_range())
-+    }
-+
-+    /// Whether the sampler bound at `slot` reads pixel coordinates, as the word of its resource ID
-+    /// a shader tests says.
-+    fn pixel_sampler(&self, slot: u32) -> bool {
-+        (self.samplers.get(slot as usize).and_then(Option::as_ref))
-+            .is_some_and(|s| s.gpu_resource_id().word & SamplerWord::PIXEL_COORDINATES != 0)
-+    }
-+
-     /// The address of buffer slot `slot`: the buffer's plus its offset, or the bytes' copy; `nil`
-     /// where none is bound.
-     fn address(&self, slot: u32, nil: u64) -> u64 {
-@@ -6353,11 +6369,18 @@ impl RenderCommandEncoder {
+@@ -7151,11 +7151,7 @@ impl RenderCommandEncoder {
          // Points Metal does not rasterize: the vertex function runs, behind an empty scissor.
          let hidden = topology == vk::PrimitiveTopology::POINT_LIST && !compiled.rasterizes_points();
          let tables = &self.tables;
@@ -279,50 +266,28 @@ index 222e62da2f5ca1607cb6125e8d8d37cfea015a22..6d46b483c9aba0e3d11f5425d53df373
 -                .texture(slot)
 -                .is_some_and(|t| t.held_as_words())
 -        });
-+        let run = if compiled.binds_unusual(
-+            |slot| tables[FRAGMENT].extended_range(slot),
-+            |slot| tables[FRAGMENT].pixel_sampler(slot),
-+        ) {
-+            WordsRun::Held
-+        } else {
-+            compiled.binds_words(!self.declared.heaps.is_empty(), |table, slot| {
-+                tables[table]
-+                    .texture(slot)
-+                    .is_some_and(|t| t.held_as_words())
-+            })
-+        };
++        let run = compiled.bound_words(!self.declared.heaps.is_empty(), tables);
          // Both pipelines of a draw recorded with its words twin take the same form.
          // An execution takes the same form here and in `execution_part`, where its
          // commands' reads are not known. A direct draw knows what it reads in place.
-@@ -7502,11 +7525,18 @@ impl RenderCommandEncoder {
-         let kinds = (buffer.draws()).executed(state, indirect.limits.tessellation_stages)?;
-         let (topology, _) = self.executed_topology(primitive_type);
+@@ -9257,11 +9253,7 @@ impl RenderCommandEncoder {
+         }
+         let (topology, _) = self.executed_topology(primitives.primitive_type);
          let tables = &self.tables;
 -        let words = compiled.binds_words(!self.declared.heaps.is_empty(), |table, slot| {
 -            tables[table]
 -                .texture(slot)
 -                .is_some_and(|t| t.held_as_words())
 -        });
-+        let words = if compiled.binds_unusual(
-+            |slot| tables[FRAGMENT].extended_range(slot),
-+            |slot| tables[FRAGMENT].pixel_sampler(slot),
-+        ) {
-+            WordsRun::Held
-+        } else {
-+            compiled.binds_words(!self.declared.heaps.is_empty(), |table, slot| {
-+                tables[table]
-+                    .texture(slot)
-+                    .is_some_and(|t| t.held_as_words())
-+            })
-+        };
-         let pipeline =
-             compiled.pipeline(topology, self.raster, words.twin(false), self.own_inputs())?;
++        let words = compiled.bound_words(!self.declared.heaps.is_empty(), tables);
+         let raster = self.raster.drawn(true);
+         let pipeline = compiled.pipeline(topology, raster, words.twin(false), self.own_inputs())?;
          let of = (&**compiled, pipeline);
 diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
-index 571e8e8dbcd58a2e1fe7283a982820df37667854..ac10c8d453ed7c3027fa86bdd00039bfbbad89e1 100644
+index 5a84b59..afe9320 100644
 --- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
-@@ -225,6 +225,11 @@ const ALLOWED: &[(&str, &str)] = &[
+@@ -249,6 +249,11 @@ const ALLOWED: &[(&str, &str)] = &[
          "DriverId(i32) = \"VkDriverId\" {",
      ),
      ("metal2vulkan/src/ash_interop/convert.rs", "DriverId,"),
@@ -335,19 +300,19 @@ index 571e8e8dbcd58a2e1fe7283a982820df37667854..ac10c8d453ed7c3027fa86bdd00039bf
      // diagnostics, never a translation's branch.
      (
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
-index 27f78f66a5f1754e6d3eec499fffbe51b6814ff8..6344da1a6f718f338b09cd80b3d22a34e889dbaa 100644
+index a635274..063a662 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
 +++ b/crates/metal2vulkan/src/cache/codec.rs
-@@ -851,6 +851,7 @@ codec_enum! {
+@@ -853,6 +853,7 @@ codec_enum! {
          DeepThreadgroup,
          WorkgroupSize(f0), TexelBufferWords { stage, handles },
-         TextureRows { stage },
+         TextureRows { stage }, PointClass, PolygonPoints, CountedGroups,
 +        UnusualTextures { stage },
      }
      PushField {
          DispatchRegion,
 diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
-index c5ae62985c008cf5157391cf278099b646fed7ae..1fb6b0578c5230c6f723c92ee35a42fcf8c7b313 100644
+index 6b3a64a..b9bbee2 100644
 --- a/crates/metal2vulkan/src/device/derive.rs
 +++ b/crates/metal2vulkan/src/device/derive.rs
 @@ -201,6 +201,7 @@ fn derive_fields(desc: &DeviceDescription) -> ProfileFields {
@@ -357,12 +322,12 @@ index c5ae62985c008cf5157391cf278099b646fed7ae..1fb6b0578c5230c6f723c92ee35a42fc
 +        ordinary_textures: desc.ordinary_textures,
          barycentric: has(VkFeature::FragmentShaderBarycentric),
          stencil_export: ext(VkExtension::ExtShaderStencilExport),
-         sample_rate_shading: has(VkFeature::SampleRateShading),
+         post_depth_coverage: ext(VkExtension::ExtPostDepthCoverage),
 diff --git a/crates/metal2vulkan/src/device/description.rs b/crates/metal2vulkan/src/device/description.rs
-index ed9a4bf75452e6f8042004f0f90a526d8e90468a..054f830f64a5a284faa19fe29563c6d1ffa6a0c7 100644
+index 4a04a96..ad34e21 100644
 --- a/crates/metal2vulkan/src/device/description.rs
 +++ b/crates/metal2vulkan/src/device/description.rs
-@@ -71,6 +71,13 @@ pub struct DeviceDescription {
+@@ -75,6 +75,13 @@ pub struct DeviceDescription {
      /// the two choices differ.
      #[cfg_attr(feature = "serde", serde(default))]
      pub unordered_raster_order_groups: bool,
@@ -374,21 +339,21 @@ index ed9a4bf75452e6f8042004f0f90a526d8e90468a..054f830f64a5a284faa19fe29563c6d1
 +    #[cfg_attr(feature = "serde", serde(default))]
 +    pub ordinary_textures: bool,
  }
- 
+
  /// A device's allocation sizes, [`DeviceDescription::allocation`]: device facts that size
-@@ -118,6 +125,7 @@ impl DeviceDescription {
-             rgba4_opaque_black_swizzled: false,
+@@ -120,6 +127,7 @@ impl DeviceDescription {
+             formats: FormatSupport::default(),
              khr_format_feature_flags2: false,
              unordered_raster_order_groups: false,
 +            ordinary_textures: false,
              allocation: AllocationLimits::default(),
+             quantize_to_f16_unusable: false,
          }
-     }
 diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
-index e6ba659fb86d43b33b5f6c2da794292e996b5810..80da35c4b0200f6a27f957c332e827b430c85a80 100644
+index c7586ee..28c276e 100644
 --- a/crates/metal2vulkan/src/device/profile.rs
 +++ b/crates/metal2vulkan/src/device/profile.rs
-@@ -652,6 +652,9 @@ pub struct FragmentCaps {
+@@ -643,6 +643,9 @@ pub struct FragmentCaps {
      /// [`unordered_raster_order_groups`](crate::device::DeviceDescription), on a device without
      /// `pixel_interlock` (false where it has one, which orders the groups).
      pub unordered_raster_order: bool,
@@ -397,12 +362,12 @@ index e6ba659fb86d43b33b5f6c2da794292e996b5810..80da35c4b0200f6a27f957c332e827b4
 +    pub ordinary_textures: bool,
      pub barycentric: bool,
      pub stencil_export: bool,
-     pub sample_rate_shading: bool,
+     pub post_depth_coverage: bool,
 diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
-index 7d42739ded5b72f9354ad35d0a39443a0fde234b..91148f62528f9fd378287341737260a1c75fd31f 100644
+index ab8d022..5b26b5c 100644
 --- a/crates/metal2vulkan/src/lower/sampler/emit.rs
 +++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
-@@ -1293,7 +1293,8 @@ fn pair_test(
+@@ -1399,7 +1399,8 @@ fn pair_test(
  ) -> BResult<SValue> {
      cx.pixel_pair(fb, (texture, n, 0, part), |cx, fb| {
          let word = sampler_word(cx, fb, Pixel::Spec(n))?;
@@ -411,12 +376,21 @@ index 7d42739ded5b72f9354ad35d0a39443a0fde234b..91148f62528f9fd378287341737260a1
 +        crate::lower::texture::extended_unorm::unusual(cx, fb, states)
      })
  }
- 
+
 diff --git a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
-index 51badaa42bbcef8251b0050ebda06c3a539c99b8..ea9674357892da29d6c5657b4799cdba40f50598 100644
+index 7daffb6..4f511b2 100644
 --- a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
 +++ b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
-@@ -478,7 +478,8 @@ pub(crate) fn decoded<'c>(
+@@ -84,7 +84,7 @@ use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{FuncId, TypeId, Value as SValue};
+-use crate::spirv::ir::{BinOp, Constant, ConvOp, GlslOp, Type as SType, UnOp};
++use crate::spirv::ir::{BinOp, ConstBits, Constant, ConvOp, GlslOp, Type as SType, UnOp};
+
+ use crate::metal::resource_word::TextureWord;
+
+@@ -480,7 +480,8 @@ pub(crate) fn decoded<'c>(
              let srgb = slot.is_some_and(|s| s.xr_srgb);
              let value = cx.extended_decode(fb, (index, NAMES_EXTENDED, 1, 1), |cx, fb| {
                  let w = super::identity_word(cx, fb, index)?;
@@ -426,7 +400,7 @@ index 51badaa42bbcef8251b0050ebda06c3a539c99b8..ea9674357892da29d6c5657b4799cdba
              })?;
              let [test] = value[..] else {
                  return Err(cx.fail("a format's test without its value"));
-@@ -1453,3 +1454,30 @@ mod tests {
+@@ -1606,3 +1607,29 @@ mod tests {
          );
      }
  }
@@ -456,12 +430,11 @@ index 51badaa42bbcef8251b0050ebda06c3a539c99b8..ea9674357892da29d6c5657b4799cdba
 +    let may = fb.module().const_value(may)?;
 +    fb.binary(BinOp::LogicalAnd, may, test)
 +}
-+
 diff --git a/crates/metal2vulkan/src/lower/texture/mod.rs b/crates/metal2vulkan/src/lower/texture/mod.rs
-index 919d83b2a1b3927bf2a79afce4da37d2e5e9a9b5..88ff24b655b5fdfaa1cbbd3711007d6872f2fef9 100644
+index 0dc5fb7..fcbaaad 100644
 --- a/crates/metal2vulkan/src/lower/texture/mod.rs
 +++ b/crates/metal2vulkan/src/lower/texture/mod.rs
-@@ -918,6 +918,9 @@ impl TextureStrategy {
+@@ -961,6 +961,9 @@ impl TextureStrategy {
  /// The texture family's part of the per-function plan (`select::FamilyPlans`).
  #[derive(Clone, Debug, Default, PartialEq, Eq)]
  pub struct TexturePlan {
@@ -472,12 +445,12 @@ index 919d83b2a1b3927bf2a79afce4da37d2e5e9a9b5..88ff24b655b5fdfaa1cbbd3711007d68
      pub slots: BTreeMap<u32, SlotPlan>,
      /// The texture slots a fragment function reads only at the fragment's own pixel that it
 diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
-index 0d2ca7b0ba520568ff588c6ac455ff2f60b834d1..a2dd5e9932251d839183a4a0ce125766cf08f418 100644
+index 4036009..a300601 100644
 --- a/crates/metal2vulkan/src/lower/texture/slot.rs
 +++ b/crates/metal2vulkan/src/lower/texture/slot.rs
-@@ -1223,6 +1223,8 @@ pub(crate) fn depth_comparison(cx: &mut SelectCx<'_>) {
- /// queries, or whose faces it fetches, and contribute its descriptors and runtime facts.
+@@ -1372,6 +1372,8 @@ fn held_uses(
  pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     merged_uses(cx)?;
      cx.families.texture.check_occupancy = !cx.profile.fields().descriptors.null_descriptor;
 +    cx.families.texture.ordinary =
 +        cx.stage == Stage::Fragment && cx.profile.fields().fragment.ordinary_textures;
@@ -485,13 +458,13 @@ index 0d2ca7b0ba520568ff588c6ac455ff2f60b834d1..a2dd5e9932251d839183a4a0ce125766
      let mut push = Vec::new();
      let mut decls = Vec::new();
 diff --git a/crates/metal2vulkan/src/metal/resource_word.rs b/crates/metal2vulkan/src/metal/resource_word.rs
-index 3a4aeec0096f086caf2743cf47b1e1a516eb507a..79545b043aa68f9a7c55dfa2f22f6915e95694b3 100644
+index ac9304f..feab655 100644
 --- a/crates/metal2vulkan/src/metal/resource_word.rs
 +++ b/crates/metal2vulkan/src/metal/resource_word.rs
 @@ -98,6 +98,14 @@ impl TextureWord {
      /// The pixel format's bits.
      pub const PIXEL_FORMAT: u32 = 0xffff << Self::PIXEL_FORMAT_SHIFT;
- 
+
 +    /// Whether it names an extended-range format held as UNORM codes, whose texels a shader decodes
 +    /// (`lower::texture::extended_unorm`).
 +    pub const fn names_extended_range(self) -> bool {
@@ -504,13 +477,13 @@ index 3a4aeec0096f086caf2743cf47b1e1a516eb507a..79545b043aa68f9a7c55dfa2f22f6915
      /// (`Invalid`, `Unspecialized`) and the formats of which the translator holds no texture or
      /// which it only copies, which no shader reads.
 diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
-index ff89b1012f6884d599b5d80c995f7721e57819c4..2bc060950bcbbc156fe813d56d9d6c3c7adf70f0 100644
+index 0157190..c6296fa 100644
 --- a/crates/metal2vulkan/src/pipeline/sym.rs
 +++ b/crates/metal2vulkan/src/pipeline/sym.rs
-@@ -374,6 +374,14 @@ pub enum SpecKey {
-     /// of a `sample` or `read` slot) or storage one (a `write` or `read_write` slot, or a storage
-     /// handle) at the texture's index, at texel `y * pitch + x`.
-     TextureRows { stage: Stage },
+@@ -382,6 +382,14 @@ pub enum SpecKey {
+     /// where it is false each workgroup is one of Metal's threadgroups, the address is not read,
+     /// and the loop of the rounds runs once by constants alone, so a driver compiles none.
+     CountedGroups,
 +    /// Boolean: a draw may bind an extended-range texture held as UNORM codes
 +    /// (`TextureWord::names_extended_range`) or a sampler of pixel coordinates
 +    /// (`SamplerWord::PIXEL_COORDINATES`) at a slot of the stage (default true). Declared only by a
@@ -520,11 +493,11 @@ index ff89b1012f6884d599b5d80c995f7721e57819c4..2bc060950bcbbc156fe813d56d9d6c3c
 +    /// Argument buffers' textures and samplers are tested at run time whatever it is.
 +    UnusualTextures { stage: Stage },
  }
- 
+
  impl SpecKey {
 diff --git a/crates/metal2vulkan/src/tests/engine_ordinary_textures.ll b/crates/metal2vulkan/src/tests/engine_ordinary_textures.ll
 new file mode 100644
-index 0000000000000000000000000000000000000000..47e35bd55ee890ecadc97690e201ce4896748bcb
+index 0000000..47e35bd
 --- /dev/null
 +++ b/crates/metal2vulkan/src/tests/engine_ordinary_textures.ll
 @@ -0,0 +1,57 @@
@@ -587,10 +560,10 @@ index 0000000000000000000000000000000000000000..47e35bd55ee890ecadc97690e201ce48
 +!178 = !{ptr @vtx, !175, !177}
 diff --git a/crates/metal2vulkan/src/tests/engine_ordinary_textures.rs b/crates/metal2vulkan/src/tests/engine_ordinary_textures.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6aefa421ee330aa70f7824838c069325985f2f93
+index 0000000..7a092be
 --- /dev/null
 +++ b/crates/metal2vulkan/src/tests/engine_ordinary_textures.rs
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,61 @@
 +//! OneiOS: the consumer's fragment choices of a device A/B (`DeviceDescription::ordinary_textures`
 +//! and its neighbours), each on one layer shader (`engine_ordinary_textures.ll`: a half texel
 +//! through a slot's texture and sampler, times a half varying, over the pixel it covers). Off, the
@@ -607,23 +580,16 @@ index 0000000000000000000000000000000000000000..6aefa421ee330aa70f7824838c069325
 +    ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
 +};
 +use crate::pipeline::sym::{SpecKey, Stage};
-+use crate::pipeline::testing::{description, llvm_assemble, AssembleError};
++use crate::pipeline::testing::{description, llvm_assemble};
 +use crate::spirv::testing::check_words_valid;
 +use crate::vk;
 +
 +/// The shader's fragment module on lavapipe's profile as `choose` leaves its description, and
-+/// whether it is valid; `None` (printed) where `llvm-as` is missing.
-+fn layer(choose: impl FnOnce(&mut DeviceDescription)) -> Option<(StageModule, Result<(), String>)> {
++/// whether it is valid.
++fn layer(choose: impl FnOnce(&mut DeviceDescription)) -> (StageModule, Result<(), String>) {
 +    let ll = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
 +        .join("src/tests/engine_ordinary_textures.ll");
-+    let bitcode = match llvm_assemble(&ll) {
-+        Ok(bitcode) => bitcode,
-+        Err(AssembleError::Missing(why)) => {
-+            eprintln!("SKIPPED: {why}");
-+            return None;
-+        }
-+        Err(e) => panic!("{}: {e:?}", ll.display()),
-+    };
++    let bitcode = llvm_assemble(&ll);
 +    let library = Library::from_air(&bitcode).expect("the library");
 +    let mut desc = description("lavapipe").unwrap_or_else(|e| panic!("{e}"));
 +    choose(&mut desc);
@@ -642,14 +608,12 @@ index 0000000000000000000000000000000000000000..6aefa421ee330aa70f7824838c069325
 +        .find(|m| m.stage == vk::ShaderStage::FRAGMENT)
 +        .expect("a fragment stage");
 +    let valid = check_words_valid(&m.spirv, &p.requirements, device.profile());
-+    Some((m.clone(), valid.map_err(|e| e.to_string())))
++    (m.clone(), valid.map_err(|e| e.to_string()))
 +}
 +
 +#[test]
 +fn a_fragment_functions_word_tests_wait_on_unusual_textures_where_the_consumer_asks() {
-+    let (Some((off, _)), Some((on, valid))) = (layer(|_| ()), layer(|d| d.ordinary_textures = true)) else {
-+        return;
-+    };
++    let ((off, _), (on, valid)) = (layer(|_| ()), layer(|d| d.ordinary_textures = true));
 +    let gates = |m: &StageModule| {
 +        let key = SpecKey::UnusualTextures {
 +            stage: Stage::Fragment,
@@ -662,14 +626,14 @@ index 0000000000000000000000000000000000000000..6aefa421ee330aa70f7824838c069325
 +    assert_eq!(valid, Ok(()));
 +}
 diff --git a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
-index 3a876d911cc8562849938675f06738b9b80d0d91..f006c27fa3fd9bea8a5850387e8c1f1b3754e72e 100644
+index 13227d6..1e0e203 100644
 --- a/crates/metal2vulkan/src/tests/mod.rs
 +++ b/crates/metal2vulkan/src/tests/mod.rs
-@@ -92,6 +92,7 @@ mod engine_identity_domain;
- mod engine_identity_flow;
- mod engine_identity_icb;
- mod engine_identity_interlock;
+@@ -145,6 +145,7 @@ mod engine_object_arrays;
+ mod engine_offset_arms;
+ mod engine_offsets_to_2gib;
+ mod engine_opencl_mode;
 +mod engine_ordinary_textures;
- mod engine_identity_pointers;
- mod engine_identity_render;
- mod engine_identity_spill;
+ mod engine_padded_blends;
+ mod engine_parked_handles;
+ mod engine_partial_threadgroups;

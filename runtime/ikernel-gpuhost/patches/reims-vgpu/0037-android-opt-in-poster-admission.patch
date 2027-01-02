@@ -5,43 +5,25 @@ Subject: [PATCH] Android: opt in to pacing wallpaper poster command buffers
 
 Limit the start of whole, tagged poster buffers on their own lane when explicitly enabled. Recent tagged compositor dispatches select a longer interval. Leave FIFO jobs in place until eligible, so overdue workers cannot admit a catch-up burst. Do not change waits on the shared service thread or untagged queues.
 ---
- crates/reims-vgpu/src/graphics.rs             |  24 +-
- crates/reims-vgpu/src/graphics/decode/lane.rs | 275 +++++++++++++++++-
- crates/reims-vgpu/src/graphics/decode/mod.rs  |   7 +-
- 3 files changed, 284 insertions(+), 22 deletions(-)
+ crates/reims-vgpu/src/graphics.rs             |   6 +
+ crates/reims-vgpu/src/graphics/decode/lane.rs | 275 +++++++++++++++++++++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   2 +-
+ 3 files changed, 272 insertions(+), 11 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index f34d98875a8617093a03700835cbf6034a943faa..a33d68d1cc2ae97f63cccd7cb9b504f261897102 100644
+index 4672530..e406fc2 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -6130,15 +6130,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
-         let lane = decoder.lane();
-         let expected = walk.to_lane;
-         let begun_whole = matches!(&begun, Ok(Ok(_)));
--        let here = match &begun {
--            Ok(Ok(_)) if !walk.made || !walk.awaited.is_empty() => false,
--            Ok(Ok(b)) if b.ordered() => decoder.turn_is_next(),
--            Ok(Ok(_)) => {
--                (message.len() <= self.inline_walk_max.load(Ordering::Relaxed) || walk.alone)
--                    && decoder.commits_at_once()
--            }
--            _ => false,
--        };
-+        // A tagged and opted-in poster always queues; only its lane worker paces it.
-+        let here = !lane.as_ref().is_some_and(|lane| lane.is_paced_poster())
-+            && match &begun {
-+                Ok(Ok(_)) if !walk.made || !walk.awaited.is_empty() => false,
-+                Ok(Ok(b)) if b.ordered() => decoder.turn_is_next(),
-+                Ok(Ok(_)) => {
-+                    (message.len() <= self.inline_walk_max.load(Ordering::Relaxed) || walk.alone)
-+                        && decoder.commits_at_once()
-+                }
-+                _ => false,
-+            };
+@@ -6400,6 +6400,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             }
+             _ => false,
+         };
++        // Only the lane worker paces an opted-in poster. Keep its work off the inline path.
++        let here = here && !lane.as_ref().is_some_and(|lane| lane.is_paced_poster());
          let control = Arc::clone(self);
-         let (made, read_on_lane) = (walk.made, walk.read_on_lane);
+         let read_on_lane = walk.read_on_lane;
          let (awaited, compiling) = (walk.awaited, walk.compiling);
-@@ -6152,7 +6154,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6413,7 +6415,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          } else {
              0
          };
@@ -54,7 +36,7 @@ index f34d98875a8617093a03700835cbf6034a943faa..a33d68d1cc2ae97f63cccd7cb9b504f2
              // walk's, the wait for the pipelines it names among it (`present`).
              let walked = control.presents.late_now();
 diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
-index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad90a46309c 100644
+index 9a666d1..3265437 100644
 --- a/crates/reims-vgpu/src/graphics/decode/lane.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
 @@ -87,8 +87,8 @@ use std::cell::Cell;
@@ -65,13 +47,13 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
 -use std::time::Duration;
 +use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 +use std::time::{Duration, Instant};
- 
+
+ use reims_vgpu_graphics::open_wait::OpenWait;
  use reims_vgpu_vulkan::core::platform::device::METAL_MAX_COMMAND_BUFFER_COUNT;
- use reims_vgpu_vulkan::core::platform::os::Threads;
-@@ -122,6 +122,64 @@ pub(crate) const DEFAULT_LANE_MOST: usize = METAL_MAX_COMMAND_BUFFER_COUNT as us
- /// m3-max-30453; measured).
+@@ -123,6 +123,64 @@ pub(crate) const DEFAULT_LANE_MOST: usize = METAL_MAX_COMMAND_BUFFER_COUNT as us
+ /// job 30453; measured).
  pub(crate) const EXPECT_SPIN: Duration = Duration::from_micros(50);
- 
+
 +const QUEUE_COMPOSITOR: u32 = 0x4f49_0001;
 +const QUEUE_POSTER: u32 = 0x4f49_0002;
 +
@@ -133,7 +115,7 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
  thread_local! {
      /// The address of the lane whose job the thread runs and walks; 0 while the job waits
      /// ([`Lane::waiting`]), and on a thread that runs no lane's job.
-@@ -136,6 +194,7 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
+@@ -137,6 +195,7 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
  pub(crate) struct Budget {
      limit: usize,
      taken: AtomicUsize,
@@ -141,7 +123,7 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
      /// The platform's threads, whose walk hints each lane thread gives itself as it starts
      /// ([`Threads::give_walk_hints`]); none in the tests that make no platform.
      hints: Option<Arc<dyn Threads>>,
-@@ -157,22 +216,38 @@ impl Budget {
+@@ -158,22 +217,38 @@ impl Budget {
      /// turns ([`Lane::waiting`]), which take no core; its lanes' threads give themselves `threads`'
      /// walk hints. So a device holds a thread of each lane with work and the budget's at most,
      /// whatever its processes do.
@@ -162,14 +144,14 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
 +        });
 +        Budget::with_hints(2 * cores + DEFAULT_LANE_MOST, Some(threads), clock)
      }
- 
+
      /// A budget of `limit` threads, whose lanes' threads give themselves no hints (for the tests).
      #[cfg(test)]
      pub(crate) fn new(limit: usize) -> Arc<Budget> {
 -        Budget::with_hints(limit, None)
 +        Budget::with_hints(limit, None, None)
      }
- 
+
      /// A budget of `limit` threads, whose lanes' threads give themselves `hints`' walk hints.
 -    fn with_hints(limit: usize, hints: Option<Arc<dyn Threads>>) -> Arc<Budget> {
 +    fn with_hints(
@@ -184,7 +166,7 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
              hints,
          })
      }
-@@ -201,6 +276,8 @@ impl Budget {
+@@ -202,6 +277,8 @@ impl Budget {
  /// What a lane's lock guards.
  #[derive(Default)]
  struct State {
@@ -193,10 +175,10 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
      /// The jobs not yet started, in the order they came.
      jobs: VecDeque<Job>,
      /// The lane has its own thread.
-@@ -557,6 +634,38 @@ impl Lane {
+@@ -553,6 +630,38 @@ impl Lane {
          wait()
      }
- 
+
 +    pub(crate) fn is_paced_poster(&self) -> bool {
 +        self.android_priority == QUEUE_POSTER && self.budget.poster_clock.is_some()
 +    }
@@ -232,7 +214,7 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
      /// A lane thread: the walk hints, then the jobs, in the order they came, each once fewer
      /// than [`LANE_THREADS`] of the lane's threads walk, until the lane closes with none left or
      /// none comes for the lane's `idle_for`. It goes as one of the budget's where the lane has
-@@ -578,9 +687,21 @@ impl Lane {
+@@ -574,9 +683,21 @@ impl Lane {
          // Made for a job ([`Self::start`]).
          state.woken -= 1;
          loop {
@@ -257,10 +239,10 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
                  state.walking += 1;
                  // The closed lane's last job: its idle threads go.
                  if state.closed && state.jobs.is_empty() {
-@@ -774,6 +895,140 @@ mod tests {
- 
+@@ -777,6 +898,140 @@ mod tests {
+
      use super::*;
- 
+
 +    #[test]
 +    fn poster_admission_requires_literal_android_opt_in() {
 +        use std::ffi::OsStr;
@@ -398,7 +380,7 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
      /// A turn is next once every turn before it has passed, whichever order they pass in.
      #[test]
      fn a_turn_is_next_once_every_turn_before_it_has_passed() {
-@@ -1364,7 +1619,7 @@ mod tests {
+@@ -1363,7 +1618,7 @@ mod tests {
      fn each_thread_gives_itself_the_walk_hints_before_its_first_job() {
          let log = Arc::new(Mutex::new(Vec::new()));
          let threads: Arc<dyn Threads> = Arc::new(HintLog(Arc::clone(&log)));
@@ -408,34 +390,15 @@ index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad9
          let running = Arc::new(AtomicUsize::new(0));
          for _ in 0..3 {
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 2382199921862c023be6a4055ac44a1cc9ced420..54c29804adc2673cc12e2c71b2de606207c51221 100644
+index e876781..a0c80d0 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -1311,7 +1311,7 @@ pub(crate) struct Shared<P: Platform> {
-     completed_ahead: Arc<surface_order::CompletedAhead>,
-     /// The device's resets, which end every wait for another queue's buffers
-     /// ([`commit_order`]), and a walk's end's wait for its pre-pass's makes ([`prepass`]).
--    commit_cancel: commit_order::Cancel,
-+    commit_cancel: Arc<commit_order::Cancel>,
-     /// The pre-passes whose close waits for makes still running, which a reset wakes as it begins
-     /// ([`prepass::Closes`]).
-     prepass_closes: prepass::Closes<P>,
-@@ -2059,7 +2059,8 @@ impl<P: Platform> GraphicsDecoder<P> {
-         };
-         let let_go_views =
-             views_let_go::ViewsLetGo::bounded(most_jobs, most_bytes, Arc::clone(&views_now));
+@@ -2176,7 +2176,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             most_bytes,
+             Arc::clone(&views_now),
+         ));
 -        let lanes = lane::Budget::of_host(platform.threads().handle());
-+        let commit_cancel = Arc::new(commit_order::Cancel::default());
 +        let lanes = lane::Budget::of_host(platform.threads().handle(), &commit_cancel);
          let helpers = helpers::Helpers::new(Some(platform.threads().handle()));
          let shared = Arc::new(Shared {
-             waits: waits::WaitWatch::new(Arc::clone(&platform)),
-@@ -2117,7 +2118,7 @@ impl<P: Platform> GraphicsDecoder<P> {
-             split_gate: Arc::default(),
-             surface_order: Mutex::new(surface_order::SurfaceOrder::new()),
-             completed_ahead: Arc::default(),
--            commit_cancel: commit_order::Cancel::default(),
-+            commit_cancel,
-             prepass_closes: prepass::Closes::default(),
-             release_queue: OnceLock::new(),
-             shares: Arc::default(),
+             platform,

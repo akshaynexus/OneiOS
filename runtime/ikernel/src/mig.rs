@@ -45,6 +45,7 @@ impl Kobj {
     pub const kEventlink: Kobj = Kobj(17);
     pub const kTaskIdentityToken: Kobj = Kobj(18);
     pub const kAuditSession: Kobj = Kobj(19);
+    pub const kTaskName: Kobj = Kobj(20);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +60,7 @@ pub struct Request {
     // Filled by parse(): inline data after the descriptors and the NDR record, and the
     // port names carried by port descriptors (in order).
     pub kobj_data: u64, // the destination kernel object's data (task index, ...)
+    pub kobj_pid: i32,  // target task PID captured under IPC lock (-1 if not a task port)
     pub(crate) bank: Option<ipc::BankVoucher>, // copied under the IPC lock for voucher queries
     pub data: *const u8,
     pub data_size: u32,
@@ -78,6 +80,7 @@ impl Default for Request {
             id: 0,
             body: core::ptr::null(),
             kobj_data: 0,
+            kobj_pid: -1,
             bank: None,
             data: core::ptr::null(),
             data_size: 0,
@@ -391,11 +394,73 @@ fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
     }
 }
 
+/// host_statistics[64] flavors other than the VM ones (host_info.h).
+/// Their numbers overlap host_info's: 1 and 3 are load averages and CPU ticks here,
+/// basic and scheduling info there. Returns 0 when `cap` is too small.
+fn host_statistics(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
+    let cap = cap.min(out.len() as u32);
+    match flavor {
+        1 => {
+            // HOST_LOAD_INFO: avenrun[3], mach_factor[3], in thousandths (LOAD_SCALE)
+            if cap < 6 {
+                return 0;
+            }
+            // SAFETY: sysinfo writes a local struct.
+            let mut si: libc::sysinfo = unsafe { core::mem::zeroed() };
+            unsafe { libc::sysinfo(&mut si) };
+            let cpus = i64::from(ncpu()).max(1);
+            for i in 0..3 {
+                let load = ((si.loads[i] as u64).saturating_mul(1000) >> libc::SI_LOAD_SHIFT) as i64;
+                out[i] = load as i32;
+                out[3 + i] = if load <= cpus * 1000 {
+                    (cpus * 1000 - load) as i32
+                } else {
+                    (cpus * 1_000_000 / (load + 1000)) as i32
+                };
+            }
+            6
+        }
+        3 => {
+            // HOST_CPU_LOAD_INFO: user, system, idle, nice ticks summed across all CPUs
+            if cap < 4 {
+                return 0;
+            }
+            let sum = processor::cpu_ticks_sum();
+            for i in 0..4 {
+                out[i] = sum[i] as i32;
+            }
+            4
+        }
+        _ => {
+            let n = cap.min(64);
+            out[..n as usize].fill(0);
+            ilog!(kMissing, "host_statistics flavor %d: zeroes", flavor);
+            n
+        }
+    }
+}
+
 fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
     let cap = cap.min(out.len() as u32);
     out[..cap as usize].fill(0);
     match flavor {
         4 | 5 | 18 | 20 | 22 | 23 => memory::task_info(task, flavor, &mut out[..cap as usize]),
+        14 => 0, // TASK_SCHED_INFO (obsolete in XNU osfmk/kern/task.c -> KERN_INVALID_ARGUMENT)
+        19 => {
+            // TASK_EXTMOD_INFO: 16-byte executable UUID + vm_extmod_statistics_data_t (6 * i64) = 16 words
+            if cap < 16 {
+                return 0;
+            }
+            let pid = ipc::pid_of_task(task);
+            let mut info = proc::Info::default();
+            if pid < 0 || !proc::info_of_pid(pid, &mut info) {
+                return 0;
+            }
+            for (dst, chunk) in out[..4].iter_mut().zip(info.uuid.chunks_exact(4)) {
+                *dst = i32::from_ne_bytes(chunk.try_into().unwrap());
+            }
+            16
+        }
         15 => {
             // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
             if cap < 8 {
@@ -612,6 +677,35 @@ pub fn serve(
     let mut r = Reply::new(rq, out, cap);
     let n = out_size;
     let mut buf = [0i32; 128];
+    if kind == Kobj::kTaskName && rq.id != MIG_task_info_from_user {
+        *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+        return 0;
+    }
+    // kobj_data is a task slot only on a task port. Other port kinds
+    // routinely carry the same numbers (eventlink end zero, for example).
+    if matches!(
+        rq.id,
+        MIG_task_get_special_port_from_user
+            | MIG_task_set_special_port_from_user
+            | MIG_mach_ports_register
+            | MIG_mach_ports_lookup
+            | MIG_task_suspend
+            | MIG_task_resume
+            | MIG_mach_vm_map
+            | MIG_vm_remap
+            | MIG_mach_vm_remap
+            | MIG_vm_remap_new
+            | MIG_mach_vm_remap_new
+            | MIG_mach_vm_copy
+            | MIG_mach_vm_allocate
+            | MIG_mach_vm_deallocate
+            | MIG_mach_vm_protect
+            | MIG_mach_port_extract_right
+    ) && (kind != Kobj::kTask || rq.kobj_data >= ipc::kMaxTasks as u64)
+    {
+        *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+        return 0;
+    }
     match rq.id {
         MIG_host_processor_info => {
             *n = if matches!(kind, Kobj::kHost | Kobj::kHostPriv) && rq.data_size >= 4 {
@@ -644,8 +738,13 @@ pub fn serve(
                     };
                     got
                 }
-                _ => host_info(flavor, &mut buf, cnt),
+                (MIG_host_info, _) => host_info(flavor, &mut buf, cnt),
+                _ => host_statistics(flavor, &mut buf, cnt),
             };
+            if rq.id != MIG_host_info && got == 0 && (1..=4).contains(&flavor) {
+                *n = r.simple(KERN_FAILURE, &[]);
+                return 0;
+            }
             if rq.id == MIG_host_info && got == 0 && matches!(flavor, 3 | 11 | 12) {
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
                 return 0;
@@ -681,7 +780,11 @@ pub fn serve(
             return 0;
         }
         MIG_host_get_special_port_from_user => {
-            // (node, which): a send right moved into the reply
+            // (node, which): a send right moved into the reply; host or host_priv port only.
+            if !matches!(kind, Kobj::kHost | Kobj::kHostPriv) {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
             let mut name: u32 = 0;
             let disp = MACH_MSG_TYPE_MOVE_SEND;
             let which: i32 = arg(rq, 4);
@@ -718,7 +821,18 @@ pub fn serve(
             return 0;
         }
         MIG_task_info_from_user => {
+            if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size != 8 {
+                *n = r.simple(-304 /* MIG_BAD_ARGUMENTS */, &[]);
+                return 0;
+            }
             let flavor: i32 = arg(rq, 0);
+            if !matches!(kind, Kobj::kTask | Kobj::kTaskName)
+                || rq.kobj_data >= ipc::kMaxTasks as u64
+                || (kind == Kobj::kTaskName && flavor == 17)
+            {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
             let mut cnt: u32 = arg(rq, 4);
             if cnt > 128 {
                 cnt = 128;
@@ -943,6 +1057,11 @@ pub fn serve(
             return 0;
         }
         MIG_host_get_io_main => {
+            // (host): host or host_priv port only.
+            if !matches!(kind, Kobj::kHost | Kobj::kHostPriv) {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
             // Single boot-time IOKit main port: a task that asks again gets its existing name + 1 ref (iDroid #4295).
             let name = ipc::io_main_port();
             let disp = MACH_MSG_TYPE_MOVE_SEND;
@@ -962,7 +1081,11 @@ pub fn serve(
             return 0;
         }
         MIG_host_set_special_port_from_user => {
-            // (which, port descriptor)
+            // (which, port descriptor): host/host_priv port and root caller only.
+            if !matches!(kind, Kobj::kHost | Kobj::kHostPriv) || proc::cred_copy().euid != 0 {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
             *n = r.simple(ipc::host_special_set(arg(rq, 0), if rq.nports != 0 { rq.ports[0] } else { 0 }), &[]);
             return 0;
         }
@@ -1191,16 +1314,27 @@ pub fn serve(
             };
             return 0;
         }
-        MIG_mach_port_get_context_from_user => {
-            // (name) -> context (this task's own ports)
-            let mut ctx: u64 = 0;
-            let kr = ipc::port_get_context(arg(rq, 0), &mut ctx);
-            *n = if kr != 0 { r.simple(kr, &[]) } else { r.simple(KERN_SUCCESS, &ctx.to_ne_bytes()) };
-            return 0;
-        }
-        MIG_mach_port_set_context => {
-            // (name: u32, context: u64 at offset 4 after NDR)
-            *n = r.simple(ipc::port_set_context(arg(rq, 0), arg(rq, 4)), &[]);
+        MIG_mach_port_get_context_from_user | MIG_mach_port_set_context => {
+            // The name belongs to the destination task. A number from a
+            // different space must never select one of the caller's ports.
+            let set = rq.id == MIG_mach_port_set_context;
+            *n = if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size != if set { 12 } else { 4 } {
+                r.simple(-304, &[]) // MIG_BAD_ARGUMENTS
+            } else if kind != Kobj::kTask {
+                r.simple(16, &[]) // KERN_INVALID_TASK
+            } else if rq.kobj_data != ipc::current_task() as u64 {
+                r.simple(KERN_INVALID_ARGUMENT, &[])
+            } else if set {
+                r.simple(ipc::port_set_context(arg(rq, 0), arg(rq, 4)), &[])
+            } else {
+                let mut context = 0;
+                let kr = ipc::port_get_context(arg(rq, 0), &mut context);
+                if kr == 0 {
+                    r.simple(kr, &context.to_ne_bytes())
+                } else {
+                    r.simple(kr, &[])
+                }
+            };
             return 0;
         }
         MIG_host_request_notification => {
@@ -1568,21 +1702,26 @@ pub fn serve(
     // Routines that only need success: set-calls and policy hints.
     match rq.id {
         MIG_mach_port_set_attributes => {
-            // (name, flavor, port_infoCnt, port_info[port_infoCnt])
+            // (name, flavor, port_infoCnt, port_info[port_infoCnt]) in the space of the task the
+            // request was sent to (including another task's space via its task port).
             let count: u32 = arg(rq, 8);
             let well_formed = rq.bits & MACH_MSGH_BITS_COMPLEX == 0 && count <= 10 && rq.data_size == 12 + 4 * count;
             let kr = if !well_formed {
                 -304 // MIG_BAD_ARGUMENTS
             } else if kind != Kobj::kTask {
                 16 // KERN_INVALID_TASK
-            } else if rq.kobj_data as c_int != ipc::current_task() {
-                KERN_INVALID_ARGUMENT
             } else {
                 let mut info = [0i32; 10];
                 for (i, v) in info[..count as usize].iter_mut().enumerate() {
                     *v = arg(rq, 12 + 4 * i as u32);
                 }
-                ipc::port_set_attributes(arg(rq, 0), arg(rq, 4), &info[..count as usize])
+                ipc::port_set_attributes_task(
+                    rq.kobj_data as c_int,
+                    rq.kobj_pid,
+                    arg(rq, 0),
+                    arg(rq, 4),
+                    &info[..count as usize],
+                )
             };
             *n = r.simple(kr, &[]);
             return 0;
@@ -1921,9 +2060,41 @@ mod tests {
     use super::*;
 
     fn wire_reply(id: u32, kind: Kobj, kobj_data: u64, inputs: &[u32]) -> Vec<u32> {
+        wire_reply_bits(id, kind, kobj_data, inputs, 0)
+    }
+
+    #[test]
+    fn task_names_only_answer_well_formed_basic_task_info() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(42);
+        proc::init_first(42);
+        let basic = [15, 8];
+        let reply = wire_reply(MIG_task_info_from_user, Kobj::kTaskName, 0, &basic);
+        assert_eq!((reply[8], reply[9], reply[15]), (0, 8, 42));
+        for (id, kind, args) in [
+            (MIG_task_get_special_port_from_user, Kobj::kTaskName, [1, 0]),
+            (MIG_task_info_from_user, Kobj::kTaskName, [17, 5]),
+            (MIG_task_info_from_user, Kobj::kHost, basic),
+            (MIG_task_create_identity_token, Kobj::kTaskName, [0, 0]),
+            (MIG_mach_vm_allocate, Kobj::kTaskName, [0, 0]),
+        ] {
+            assert_eq!(wire_reply(id, kind, 0, &args)[8] as i32, KERN_INVALID_ARGUMENT);
+        }
+        for args in [&[15][..], &[15, 8, 0]] {
+            assert_eq!(wire_reply(MIG_task_info_from_user, Kobj::kTaskName, 0, args)[8] as i32, -304);
+        }
+        assert_eq!(
+            wire_reply_bits(MIG_task_info_from_user, Kobj::kTask, 0, &basic, MACH_MSGH_BITS_COMPLEX)[8] as i32,
+            -304
+        );
+    }
+
+    fn wire_reply_bits(id: u32, kind: Kobj, kobj_data: u64, inputs: &[u32], bits: u32) -> Vec<u32> {
         let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
         let rq = Request {
             id,
+            bits,
             kobj_data,
             data: inputs.as_ptr().cast(),
             data_size: core::mem::size_of_val(inputs) as u32,
@@ -1946,6 +2117,55 @@ mod tests {
         assert_eq!(words[5], id + 100);
         assert_eq!(words[1], n);
         words[..n as usize / 4].to_vec()
+    }
+
+    #[test]
+    fn task_operations_do_not_treat_unrelated_port_data_as_a_task_slot() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        let task = ipc::current_task() as u64;
+        for id in [
+            MIG_task_get_special_port_from_user,
+            MIG_task_set_special_port_from_user,
+            MIG_mach_ports_register,
+            MIG_mach_ports_lookup,
+            MIG_task_resume,
+            MIG_task_suspend,
+            MIG_mach_vm_map,
+            MIG_mach_vm_remap,
+            MIG_vm_remap_new,
+            MIG_mach_port_extract_right,
+        ] {
+            for kind in [Kobj::kEventlink, Kobj::kMemEntry, Kobj::kFileport] {
+                assert_eq!(&wire_reply(id, kind, task, &[1])[8..], &[KERN_INVALID_ARGUMENT as u32]);
+            }
+        }
+        let got = wire_reply(MIG_task_get_special_port_from_user, Kobj::kTask, task, &[1]);
+        assert_eq!((got[6], got[7], (got[9] >> 16) & 255), (1, ipc::kTaskName, MACH_MSG_TYPE_MOVE_SEND));
+        ipc::port_deallocate(got[7]);
+    }
+
+    #[test]
+    fn port_context_requires_an_exact_simple_request_to_the_caller() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        let task = ipc::current_task() as u64;
+        let port = ipc::port_allocate(1);
+        let get = MIG_mach_port_get_context_from_user;
+        let set = MIG_mach_port_set_context;
+        assert_eq!(&wire_reply(get, Kobj::kTask, task, &[0])[8..], &[15]);
+        assert_eq!(wire_reply(set, Kobj::kTask, task, &[port, 12, 34])[8], 0);
+        for (id, args) in [(get, &[port][..]), (set, &[port, 56, 78][..])] {
+            let reply = |input: &[u32]| wire_reply(id, Kobj::kTask, task, input)[8] as i32;
+            assert_eq!(reply(&args[..args.len() - 1]), -304);
+            assert_eq!(reply(&[args, &[0]].concat()), -304);
+            assert_eq!(wire_reply_bits(id, Kobj::kTask, task, args, MACH_MSGH_BITS_COMPLEX)[8] as i32, -304);
+            assert_eq!(wire_reply(id, Kobj::kHost, task, args)[8], 16);
+            assert_eq!(wire_reply(id, Kobj::kTask, task + 1, args)[8], KERN_INVALID_ARGUMENT as u32);
+        }
+        assert_eq!(&wire_reply(get, Kobj::kTask, task, &[port])[8..], &[0, 12, 34]);
     }
 
     #[test]
@@ -2693,5 +2913,125 @@ mod tests {
             let buf = unsafe { &*cell.get() };
             assert_eq!(buf.capacity(), 0);
         });
+    }
+
+    #[test]
+    fn foreign_space_set_attributes_distinguishes_equal_names_and_stale_task_slots() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        let parent = ipc::current_task();
+        let child = ipc::task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+
+        // Allocate the first normal receive right in both tasks so both get the same name.
+        let p_name = ipc::port_allocate(1);
+        ipc::become_task(child);
+        let c_name = ipc::port_allocate(1);
+        ipc::become_task(parent);
+        assert_eq!(p_name, c_name);
+
+        let mut body = [0u8; 24];
+        body[8..12].copy_from_slice(&c_name.to_ne_bytes());
+        body[12..16].copy_from_slice(&1i32.to_ne_bytes()); // MACH_PORT_LIMITS_INFO
+        body[16..20].copy_from_slice(&1u32.to_ne_bytes()); // count = 1
+        body[20..24].copy_from_slice(&1i32.to_ne_bytes()); // qlimit = 1
+
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        let mut out = [0u8; 64];
+        let mut n = 0u32;
+        let rq = Request {
+            id: MIG_mach_port_set_attributes,
+            data: body[8..].as_ptr(),
+            data_size: 16,
+            kobj_data: child as u64,
+            kobj_pid: 2,
+            ..Request::default()
+        };
+        serve(&mut ctx, Kobj::kTask, &rq, out.as_mut_ptr(), out.len() as u32, &mut n, &mut 0);
+        assert_eq!(i32::from_ne_bytes(out[32..36].try_into().unwrap()), KERN_SUCCESS);
+
+        // Parent's port with the same name must keep default qlimit (5), while child's became 1.
+        let page = crate::vm::test_guest_page();
+        let read_limit = |name: u32| {
+            let cnt = 1u32;
+            assert!(crate::trap::copy_out(page, (&raw const cnt).cast(), 4));
+            assert_eq!(ipc::port_get_attributes(name, 1, page + 4, page), 0);
+            let mut limit = 0i32;
+            assert!(crate::trap::copy_in((&raw mut limit).cast(), page + 4, 4));
+            limit
+        };
+        assert_eq!(read_limit(p_name), 5);
+        ipc::become_task(child);
+        assert_eq!(read_limit(c_name), 1);
+        ipc::become_task(parent);
+
+        // Stale task slot (wrong kobj_pid after slot reuse) must return KERN_INVALID_TASK (16).
+        let stale = Request { kobj_pid: 99, ..rq };
+        serve(&mut ctx, Kobj::kTask, &stale, out.as_mut_ptr(), out.len() as u32, &mut n, &mut 0);
+        assert_eq!(i32::from_ne_bytes(out[32..36].try_into().unwrap()), 16);
+
+        ipc::task_destroy(child, 2);
+    }
+
+    #[test]
+    fn host_statistics_and_task_extmod_info_and_host_special_port_guards() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        proc::publish_image(c"/sbin/launchd", [0x5a; 16], false);
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        let mut out = [0u8; 256];
+        let mut n = 0u32;
+
+        // HOST_LOAD_INFO (flavor 1, 6 words) and HOST_CPU_LOAD_INFO (flavor 3, 4 words).
+        for (flavor, words) in [(1i32, 6u32), (3i32, 4u32)] {
+            let mut args = [0u8; 8];
+            args[0..4].copy_from_slice(&flavor.to_ne_bytes());
+            args[4..8].copy_from_slice(&words.to_ne_bytes());
+            let rq =
+                Request { id: MIG_host_statistics_from_user, data: args.as_ptr(), data_size: 8, ..Request::default() };
+            serve(&mut ctx, Kobj::kHost, &rq, out.as_mut_ptr(), out.len() as u32, &mut n, &mut 0);
+            assert_eq!(i32::from_ne_bytes(out[32..36].try_into().unwrap()), KERN_SUCCESS);
+            assert_eq!(u32::from_ne_bytes(out[36..40].try_into().unwrap()), words);
+        }
+
+        // TASK_EXTMOD_INFO (flavor 19, 16 words) returns the published executable UUID in words 0..4.
+        let mut ti_args = [0u8; 8];
+        ti_args[0..4].copy_from_slice(&19i32.to_ne_bytes());
+        ti_args[4..8].copy_from_slice(&16u32.to_ne_bytes());
+        let rq = Request {
+            id: MIG_task_info_from_user,
+            data: ti_args.as_ptr(),
+            data_size: 8,
+            kobj_data: ipc::current_task() as u64,
+            ..Request::default()
+        };
+        serve(&mut ctx, Kobj::kTask, &rq, out.as_mut_ptr(), out.len() as u32, &mut n, &mut 0);
+        assert_eq!(i32::from_ne_bytes(out[32..36].try_into().unwrap()), KERN_SUCCESS);
+        assert_eq!(u32::from_ne_bytes(out[36..40].try_into().unwrap()), 16);
+        assert_eq!(&out[40..56], &[0x5a; 16]);
+
+        // TASK_SCHED_INFO (flavor 14) returns KERN_INVALID_ARGUMENT (4).
+        ti_args[0..4].copy_from_slice(&14i32.to_ne_bytes());
+        let rq_sched = Request { data: ti_args.as_ptr(), ..rq };
+        serve(&mut ctx, Kobj::kTask, &rq_sched, out.as_mut_ptr(), out.len() as u32, &mut n, &mut 0);
+        assert_eq!(i32::from_ne_bytes(out[32..36].try_into().unwrap()), KERN_INVALID_ARGUMENT);
+
+        // host_get_special_port_from_user and host_get_io_main reject non-host ports (e.g. kTask).
+        let sp_args = [0i32, 4i32]; // node=0, which=4
+        let rq_sp = Request {
+            id: MIG_host_get_special_port_from_user,
+            data: sp_args.as_ptr().cast(),
+            data_size: 8,
+            ..Request::default()
+        };
+        serve(&mut ctx, Kobj::kTask, &rq_sp, out.as_mut_ptr(), out.len() as u32, &mut n, &mut 0);
+        assert_eq!(i32::from_ne_bytes(out[32..36].try_into().unwrap()), KERN_INVALID_ARGUMENT);
+
+        let rq_iom = Request { id: MIG_host_get_io_main, ..Request::default() };
+        serve(&mut ctx, Kobj::kTask, &rq_iom, out.as_mut_ptr(), out.len() as u32, &mut n, &mut 0);
+        assert_eq!(i32::from_ne_bytes(out[32..36].try_into().unwrap()), KERN_INVALID_ARGUMENT);
     }
 }

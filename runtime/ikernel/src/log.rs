@@ -210,6 +210,9 @@ macro_rules! fatal {
         logf!("ikernel: fatal:");
         logf!($fmt $(, $arg)*);
         // SAFETY: _exit has no precondition.
-        unsafe { ::libc::_exit(134) }
+        #[allow(unused_unsafe)]
+        unsafe {
+            ::libc::_exit(134)
+        }
     }};
 }

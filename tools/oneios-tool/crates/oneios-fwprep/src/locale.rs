@@ -194,9 +194,27 @@ pub fn apply_locale(root: &Path, want: &LocaleSettings) -> Result<()> {
         Ok::<(), Error>(())
     };
     let v = root.join("private/var");
+    let prefs = v.join("mobile/Library/Preferences");
+    let global_path = prefs.join(".GlobalPreferences.plist");
     let mut global = Dictionary::new();
     if !want.locale.is_empty() && want.locale != last.locale {
-        global.insert("AppleLocale".into(), s(&want.locale));
+        let want_canon = canonical_locale(&want.locale);
+        if want_canon != canonical_locale(&last.locale) {
+            global.insert("AppleLocale".into(), s(&want.locale));
+        } else if want.locale == want_canon {
+            match read_file(&global_path) {
+                Ok(raw) => {
+                    let doc = unmarshal(&raw)?
+                        .into_dictionary()
+                        .ok_or_else(|| errorf!("{}: expected dictionary", global_path.display()))?;
+                    if doc.get("AppleLocale").and_then(Value::as_string) == Some(last.locale.as_str()) {
+                        global.insert("AppleLocale".into(), s(&want.locale));
+                    }
+                }
+                Err(err) if err.is_not_exist() => {}
+                Err(err) => return Err(err),
+            }
+        }
         next.locale.clone_from(&want.locale);
     }
     if !want.languages.is_empty() && want.languages != last.languages {
@@ -208,8 +226,6 @@ pub fn apply_locale(root: &Path, want: &LocaleSettings) -> Result<()> {
         global.insert("AppleICUForce12HourTime".into(), b(want.hour24 == "no"));
         next.hour24.clone_from(&want.hour24);
     }
-    let prefs = v.join("mobile/Library/Preferences");
-    let global_path = prefs.join(".GlobalPreferences.plist");
     if !want.keyboards.is_empty() && want.keyboards != last.keyboards {
         next.keyboards.clone_from(&want.keyboards);
         let mut have: Vec<Value> = read_file(&global_path)
@@ -312,6 +328,23 @@ pub fn apply_locale(root: &Path, want: &LocaleSettings) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Normalize legacy Java/Android ISO 639-1 prefixes so migrating an older stamp
+/// (`in`, `iw`, `ji`) to its modern code (`id`, `he`, `yi`) does not overwrite a
+/// locale chosen inside iOS.
+fn canonical_locale(s: &str) -> String {
+    let (lang, rest) = match s.find(['_', '-', '@']) {
+        Some(i) => (&s[..i], &s[i..]),
+        None => (s, ""),
+    };
+    let mapped = match lang {
+        "in" => "id",
+        "iw" => "he",
+        "ji" => "yi",
+        _ => return s.to_string(),
+    };
+    format!("{mapped}{rest}")
 }
 
 fn uk_locale(locale: &str) -> bool {
@@ -710,5 +743,34 @@ mod tests {
         let stamp = LocaleSettings::from_json(&fs::read(root.join(LOCALE_STAMP)).unwrap()).unwrap();
         assert_eq!(stamp.dark, "yes");
         assert_eq!(stamp.locale, "de_DE");
+    }
+
+    #[test]
+    fn test_legacy_iso639_migration_updates_unchanged_and_preserves_ios_override() {
+        for (legacy, modern) in [("iw_IL", "he_IL"), ("ji_001", "yi_001"), ("in_ID", "id_ID")] {
+            // Case 1: AppleLocale still matches the legacy stamp -> migrated to modern code.
+            let root = TempDir::new();
+            let global = root.join("private/var/mobile/Library/Preferences/.GlobalPreferences.plist");
+            apply_locale(root.path(), &LocaleSettings { locale: legacy.into(), ..Default::default() }).unwrap();
+            assert_eq!(read_dict(&global)["AppleLocale"], s(legacy));
+
+            apply_locale(root.path(), &LocaleSettings { locale: modern.into(), ..Default::default() }).unwrap();
+            assert_eq!(read_dict(&global)["AppleLocale"], s(modern));
+            let stamp = LocaleSettings::from_json(&fs::read(root.join(LOCALE_STAMP)).unwrap()).unwrap();
+            assert_eq!(stamp.locale, modern);
+
+            // Case 2: user changed AppleLocale inside iOS -> keep user override, advance stamp.
+            let root2 = TempDir::new();
+            let global2 = root2.join("private/var/mobile/Library/Preferences/.GlobalPreferences.plist");
+            apply_locale(root2.path(), &LocaleSettings { locale: legacy.into(), ..Default::default() }).unwrap();
+            let mut doc = read_dict(&global2);
+            doc.insert("AppleLocale".into(), s("fr_FR"));
+            write_plist(&global2, &Value::Dictionary(doc)).unwrap();
+
+            apply_locale(root2.path(), &LocaleSettings { locale: modern.into(), ..Default::default() }).unwrap();
+            assert_eq!(read_dict(&global2)["AppleLocale"], s("fr_FR"));
+            let stamp2 = LocaleSettings::from_json(&fs::read(root2.join(LOCALE_STAMP)).unwrap()).unwrap();
+            assert_eq!(stamp2.locale, modern);
+        }
     }
 }

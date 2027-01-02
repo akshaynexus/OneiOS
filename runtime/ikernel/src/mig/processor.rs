@@ -9,6 +9,7 @@ struct Sample {
     pid: libc::pid_t,
     words: Vec<u32>,
     cores: Vec<Idle>,
+    last_at: Option<u64>,
 }
 #[derive(Default, Clone)]
 struct Idle {
@@ -18,8 +19,31 @@ struct Idle {
     estimated: u64,
     carry: u64,
     credited: u64,
+    slow_khz: Option<u64>, // core counts as at its slowest clock up to here; None: not read yet
 }
 impl Idle {
+    // The limits do not change; read cpuinfo_{min,max}_freq once per core and cache the threshold.
+    fn is_slow(
+        &mut self,
+        read_cur: impl FnOnce() -> Option<u64>,
+        read_limits: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> bool {
+        let Some(cur) = read_cur() else { return false };
+        let limit = match self.slow_khz {
+            Some(v) => v,
+            None => {
+                let Some((min, max)) = read_limits() else { return false };
+                if max <= min {
+                    return false;
+                }
+                let v = min + (max - min) / 10;
+                self.slow_khz = Some(v);
+                v
+            }
+        };
+        cur <= limit
+    }
+
     fn update(&mut self, now: u64, raw: u64, usage: u64, slow: impl FnOnce() -> bool) {
         let Some((at, last, entries)) = self.previous.replace((now, raw, usage)) else {
             self.idle = raw.min(now);
@@ -84,11 +108,23 @@ fn parse_stat(stat: &str, words: &mut [u32]) -> bool {
     }
     found
 }
-fn fallback(cores: &mut [Idle], words: &mut [u32]) {
+fn fallback(cores: &mut [Idle], words: &mut [u32], last_at: &mut Option<u64>) {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: ts is writable for the duration of the call.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     let now = ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000;
+    if last_at.is_some_and(|at| now.saturating_sub(at) < 10_000) {
+        // Less than a tick later: reuse the cached counters so rapid consecutive queries do not wake sleeping cores.
+        for (cpu, row) in cores.iter().zip(words.chunks_exact_mut(4)) {
+            if cpu.previous.is_none() {
+                continue;
+            }
+            row[0] = (cpu.busy / 10_000) as u32;
+            row[2] = (cpu.idle / 10_000) as u32;
+        }
+        return;
+    }
+    *last_at = Some(now);
     for (i, (cpu, row)) in cores.iter_mut().zip(words.chunks_exact_mut(4)).enumerate() {
         let read = |key: &str| {
             std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{i}/{key}")).ok()?.trim().parse::<u64>().ok()
@@ -107,21 +143,56 @@ fn fallback(cores: &mut [Idle], words: &mut [u32]) {
             }
             cpu.previous = Some((now, u64::MAX, u64::MAX));
         } else if time != 0 || usage != 0 {
+            let mut slow_khz = cpu.slow_khz;
             cpu.update(now, time, usage, || {
-                match (
-                    read("cpufreq/scaling_cur_freq"),
-                    read("cpufreq/cpuinfo_min_freq"),
-                    read("cpufreq/cpuinfo_max_freq"),
-                ) {
-                    (Some(cur), Some(min), Some(max)) if max > min => cur <= min + (max - min) / 10,
-                    _ => false,
-                }
+                let mut tmp = Idle { slow_khz, ..Idle::default() };
+                let slow = tmp.is_slow(
+                    || read("cpufreq/scaling_cur_freq"),
+                    || Some((read("cpufreq/cpuinfo_min_freq")?, read("cpufreq/cpuinfo_max_freq")?)),
+                );
+                slow_khz = tmp.slow_khz;
+                slow
             });
+            cpu.slow_khz = slow_khz;
         }
         row[0] = (cpu.busy / 10_000) as u32;
         row[2] = (cpu.idle / 10_000) as u32;
     }
 }
+
+/// Summed [user, system, idle, nice] CPU ticks across all CPUs for HOST_CPU_LOAD_INFO.
+pub(super) fn cpu_ticks_sum() -> [u32; 4] {
+    let count = ncpu();
+    if count <= 0 {
+        return [0; 4];
+    }
+    SAMPLE.with_borrow_mut(|s| {
+        // SAFETY: getpid takes no pointers. A fork needs a fresh baseline.
+        let pid = unsafe { libc::getpid() };
+        if pid != s.pid {
+            s.cores.clear();
+            s.last_at = None;
+            s.pid = pid;
+        }
+        s.words.clear();
+        s.words.resize(count as usize * 4, 0);
+        if !std::fs::read_to_string("/proc/stat").is_ok_and(|stat| parse_stat(&stat, &mut s.words)) {
+            if s.cores.len() != count as usize {
+                s.cores.resize(count as usize, Idle::default());
+                s.last_at = None;
+            }
+            fallback(&mut s.cores, &mut s.words, &mut s.last_at);
+        }
+        let mut sum = [0u32; 4];
+        for row in s.words.chunks_exact(4) {
+            for k in 0..4 {
+                sum[k] = sum[k].wrapping_add(row[k]);
+            }
+        }
+        sum
+    })
+}
+
 pub(super) fn reply(r: &mut Reply, flavor: i32) -> u32 {
     let count = ncpu();
     if count <= 0 || !matches!(flavor, 1 | 2) {
@@ -132,6 +203,7 @@ pub(super) fn reply(r: &mut Reply, flavor: i32) -> u32 {
         let pid = unsafe { libc::getpid() };
         if pid != s.pid {
             s.cores.clear();
+            s.last_at = None;
             s.pid = pid;
         }
         s.words.clear();
@@ -142,8 +214,11 @@ pub(super) fn reply(r: &mut Reply, flavor: i32) -> u32 {
         } else {
             s.words.resize(count as usize * 4, 0);
             if !std::fs::read_to_string("/proc/stat").is_ok_and(|stat| parse_stat(&stat, &mut s.words)) {
-                s.cores.resize(count as usize, Idle::default());
-                fallback(&mut s.cores, &mut s.words);
+                if s.cores.len() != count as usize {
+                    s.cores.resize(count as usize, Idle::default());
+                    s.last_at = None;
+                }
+                fallback(&mut s.cores, &mut s.words, &mut s.last_at);
             }
         }
         let mut sp = ReplySpec {
@@ -167,4 +242,21 @@ fn cpu_rows_and_deferred_idle() {
     c.update(200, 50, 1, || true);
     c.update(300, 190, 2, || false);
     assert_eq!((c.busy, c.idle), (110, 190));
+
+    let mut limit_reads = 0;
+    assert!(c.is_slow(
+        || Some(400),
+        || {
+            limit_reads += 1;
+            Some((300, 2300))
+        },
+    ));
+    assert!(!c.is_slow(
+        || Some(600),
+        || {
+            limit_reads += 1;
+            Some((300, 2300))
+        },
+    ));
+    assert_eq!(limit_reads, 1, "clock limits must be read once per core");
 }

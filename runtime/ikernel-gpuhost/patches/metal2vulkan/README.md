@@ -41,10 +41,8 @@ both baseline and candidate differed in 82 cells from the 2489 table (translator
 
 ## Driver selection
 
-[0029](0029-table-mali-subpass-ordering.patch) moves proprietary Mali ordering
-into the driver table with the same versions and rasterization-order gate.
-Driver tests and `tests::one_path` passed without exceptions. At iDroid 1a7bdada
-0000-1 uses Qualcomm's `InputAttachmentReads` row.
+The new device code selects proprietary Mali ordering and separate Qualcomm
+workarounds directly. See [retired overlays](../metal2vulkan-base/README.md).
 
 ## Maps rendering, XR10 alpha, and buffer-backed framebuffer fetch
 
@@ -58,14 +56,15 @@ feedback. The device log did not identify the submitting app.
 | [0033](0033-preserve-buffer-target-inputs.patch), [0035](0035-keep-fetch-on-linear-retry.patch) | Buffer-backed targets retain input attachment usage through linear retries. |
 | [0037](0037-match-pixel-barriers-to-the-subpass.patch), rendering 0003 | Select layouts before render-pass capture. Historical entry 73 matches dependency flags and read masks, including sampled arrays. Repeat the indexed draw. |
 | [0038](0038-fetch-two-plane-colours-by-owner.patch) | Read float backing with the original RGB8 descriptor. Both 4:4:4 and 4:2:0 previously stopped at `FetchedAttachment`. |
-| [0039](0039-copy-live-targets-for-bound-buffer-reads.patch), rendering 0004 | For overlapping explicit vertex, index or shader reads, copy live bytes from the actual attachment layout between renderings. Prevent unbound overwrites. Check visible clear, final store and a disjoint buffer in the same allocation. |
+| [0039](0039-copy-live-targets-for-bound-buffer-reads.patch) | Upstream tracks active writes by range. Check an overlapping read and a disjoint range in the same buffer. |
+| [0045](0045-cover-ordered-and-dynamic-feedback-layouts.patch) | Check layout reuse under dynamic rendering and verify the native choice of ordered inputs or dynamic rendering against pixel data and barrier counts. |
 | [0040](0040-check-attachment-ordering-and-feedback-counts.patch) | Check pixel values and exact input, feedback and shadow counts including render-only XR10 alpha. Same-pixel read after clear needs an in-pass barrier for initial feedback or input. A later layout move interrupts once. Another pixel needs global ordering even after ordering the first. |
 
 ```sh
 RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 \
-  tests::fetch:: tests::render_pass:: tests::texture_barrier:: tests::one_path:: tests::in_place_reads:: tests::pass_counts::
+  tests::fetch:: tests::render_pass:: tests::loops:: tests::one_path:: tests::in_place_reads:: tests::pass_counts::
 RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 \
-  tests::fetch:: tests::render_pass:: tests::texture_barrier:: tests::one_path:: tests::in_place_reads:: tests::pass_counts::
+  tests::fetch:: tests::render_pass:: tests::loops:: tests::one_path:: tests::in_place_reads:: tests::pass_counts::
 ```
 
 Both runs passed 57 tests. Only lavapipe had raster order for ordered instances.

@@ -9,15 +9,28 @@
 #include <string.h>
 
 #define ONEIOS_LEASE_TEST
+#define ONEIOS_DNS_IPV6_LEASE 1
 #define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
-struct Lease { struct in_addr addr, mask, router; int cellular; };
+struct Lease {
+  struct in_addr addr, mask, router;
+  int cellular;
+  struct in6_addr addr6;
+  int prefix6;
+};
 
-static CFArrayRef one_address(struct in_addr addr) {
-  char text[INET_ADDRSTRLEN];
-  assert(inet_ntop(AF_INET, &addr, text, sizeof text));
+static CFArrayRef one_address(int family, const void* addr) {
+  char text[INET6_ADDRSTRLEN];
+  assert(inet_ntop(family, addr, text, sizeof text));
   CFStringRef value = CFStringCreateWithCString(NULL, text, kCFStringEncodingASCII);
   CFArrayRef array = CFArrayCreate(NULL, (const void**)&value, 1, &kCFTypeArrayCallBacks);
   CFRelease(value);
+  return array;
+}
+
+static CFArrayRef one_prefix(int prefix) {
+  CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &prefix);
+  CFArrayRef array = CFArrayCreate(NULL, (const void**)&n, 1, &kCFTypeArrayCallBacks);
+  CFRelease(n);
   return array;
 }
 
@@ -30,8 +43,10 @@ static CFDictionaryRef dictionary(const void** keys, const void** values, CFInde
 #define WIFI "ABcdEF12-1234-5678-9012-1234567890ab"
 #define OTHER "abcdef22-1234-5678-9012-1234567890ab"
 #define WIFI_IP CFSTR(STATE_PREFIX WIFI "/IPv4")
+#define WIFI_IP6 CFSTR(STATE_PREFIX WIFI "/IPv6")
 #define WIFI_DNS CFSTR(STATE_PREFIX WIFI "/DNS")
 #define PRIVATE_IP CFSTR(SERVICE_KEY "IPv4")
+#define PRIVATE_IP6 CFSTR(SERVICE_KEY "IPv6")
 #define PRIVATE_DNS CFSTR(SERVICE_KEY "DNS")
 #define IP_SETUP CFSTR(SETUP_PREFIX WIFI "/IPv4")
 #define IF_SETUP CFSTR(SETUP_PREFIX WIFI "/Interface")
@@ -77,9 +92,11 @@ int main(void) {
   assert(!regcomp(&pattern, STATE_PATTERN, REG_EXTENDED));
   assert(!regexec(&pattern, STATE_PREFIX WIFI "/DNS", 0, NULL, 0));
   assert(!regexec(&pattern, STATE_PREFIX WIFI "/IPv4", 0, NULL, 0));
+  assert(!regexec(&pattern, STATE_PREFIX WIFI "/IPv6", 0, NULL, 0));
+  assert(!regexec(&pattern, SERVICE_KEY "IPv6", 0, NULL, 0));
   assert(!regexec(&pattern, SERVICE_KEY "DNS", 0, NULL, 0));
   assert(regexec(&pattern, SETUP_PREFIX WIFI "/IPv4", 0, NULL, 0));
-  assert(regexec(&pattern, STATE_PREFIX WIFI "/IPv6", 0, NULL, 0));
+  assert(regexec(&pattern, STATE_PREFIX WIFI "/Proxies", 0, NULL, 0));
   assert(regexec(&pattern, STATE_PREFIX WIFI "/IPv4/subkey", 0, NULL, 0));
   regfree(&pattern);
 
@@ -141,7 +158,7 @@ int main(void) {
   lease.cellular = 0;
   run(snapshot, &lease, 3, 0);
 
-  CFArrayRef custom = one_address((struct in_addr){htonl(0xc0000235)});
+  CFArrayRef custom = lease_v4_address((struct in_addr){htonl(0xc0000235)});
   put(snapshot, DNS_SETUP, CFSTR("ServerAddresses"), custom);
   run(snapshot, &lease, 1, 3); // user supplied servers: drop PrimaryRank=Never on WIFI_IP
   assert(!VALUE(WIFI_DNS) && !VALUE(PRIVATE_IP) && !VALUE(PRIVATE_DNS));
@@ -190,6 +207,23 @@ int main(void) {
   servers = property(VALUE(WIFI_DNS), CFSTR("ServerAddresses"));
   assert(servers && CFArrayGetCount(servers) == 1);
   assert(CFEqual(CFArrayGetValueAtIndex(servers, 0), CFSTR("127.0.0.1")));
+  // Switching to an IPv6-only lease publishes IPv6 with 127.0.0.1 DNS and withdraws stale IPv4.
+  struct Lease v6_lease = {0};
+  assert(inet_pton(AF_INET6, "2001:db8::42", &v6_lease.addr6) == 1);
+  v6_lease.prefix6 = 64;
+  run_dns(snapshot, &v6_lease, &host_dns, 2, 2);
+  assert(!VALUE(WIFI_IP) && !VALUE(PRIVATE_IP));
+  assert(VALUE(WIFI_IP6) && VALUE(PRIVATE_IP6));
+  assert(CFEqual(property(VALUE(WIFI_IP6), CFSTR("PrimaryRank")), CFSTR("Never")));
+  assert(!property(VALUE(PRIVATE_IP6), CFSTR("PrimaryRank")));
+  assert(CFEqual(property(VALUE(PRIVATE_IP6), CFSTR("Router")), CFSTR("2001:db8::42")));
+  assert(CFEqual(CFArrayGetValueAtIndex(property(VALUE(PRIVATE_IP6), CFSTR("Addresses")), 0), CFSTR("2001:db8::42")));
+  servers = property(VALUE(PRIVATE_DNS), CFSTR("ServerAddresses"));
+  assert(servers && CFArrayGetCount(servers) == 1);
+  assert(CFEqual(CFArrayGetValueAtIndex(servers, 0), CFSTR("127.0.0.1")));
+  // Switching back to IPv4 restores IPv4 and withdraws stale IPv6.
+  run_dns(snapshot, &lease, &empty_dns, 2, 2);
+  assert(VALUE(WIFI_IP) && VALUE(PRIVATE_IP) && !VALUE(WIFI_IP6) && !VALUE(PRIVATE_IP6));
   CFRelease(snapshot);
 
   // Proxy preferences selection & global proxy dictionary (#3358).

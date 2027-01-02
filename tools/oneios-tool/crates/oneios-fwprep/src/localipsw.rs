@@ -153,7 +153,7 @@ pub fn parse_local_ipsw(source: Arc<dyn ReadAt>, size: u64, members: &[IpswMembe
             let length = u16_at(extra, 2) as usize;
             let Some(field) = extra.get(4..4 + length) else { break };
             if id == 1 {
-                let mut large = field.chunks_exact(8);
+                let mut large = field.as_chunks::<8>().0.iter();
                 for value in [&mut member.size, &mut member.compressed, &mut member.header] {
                     if *value == u32::MAX as u64 {
                         let bytes = large.next().ok_or_else(|| Error::msg(BAD_ZIP))?;

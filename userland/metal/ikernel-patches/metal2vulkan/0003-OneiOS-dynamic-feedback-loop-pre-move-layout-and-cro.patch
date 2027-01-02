@@ -10,37 +10,47 @@ read, and retain global ordering for cross-pixel and unslotted reads.
 Choose feedback layouts before caching a render pass on devices that
 also support ordered input attachments.
 ---
- .../src/render_encoder.rs                     | 90 +++++++++++++++++--
- .../src/render_encoder/pass_cut.rs            |  1 +
- .../src/tests/texture_barrier.rs              | 38 ++++++++
- crates/metal2vulkan-runtime/src/texture.rs    |  4 +
- 4 files changed, 127 insertions(+), 6 deletions(-)
+ crates/metal2vulkan-runtime/src/render_encoder.rs  | 100 ++++++++++++++++++++-
+ .../src/render_encoder/pass_cut.rs                 |   1 +
+ crates/metal2vulkan-runtime/src/tests/draw.rs      |  38 ++++++++
+ crates/metal2vulkan-runtime/src/texture.rs         |   4 +
+ 4 files changed, 139 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 32e08e6fbcd3862367440d2d2f81cf7e9ac963b9..913178d27c7054b3d20d5587e7cb179715d6fb75 100644
+index cee7c55..8588984 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1379,6 +1379,8 @@ struct Declarations {
+@@ -1439,6 +1439,8 @@ struct Declarations {
      /// draw tests it alone; once set it holds for the pass, whose declarations and moves last
      /// until its end.
      held: bool,
 +    /// A read declaration covers a color attachment, including one already at home.
 +    attachment_read: bool,
  }
- 
+
  impl Declarations {
-@@ -1686,6 +1688,7 @@ impl CommandBuffer {
-         let mut pass = building.gpu_kept().pass.take().unwrap_or_default();
-         let begun = begin(&mut building, &core, &source, &mut pass);
+@@ -1840,6 +1842,8 @@ impl CommandBuffer {
+                     state,
+                 } = joined;
+                 let opened = Opened {
++                    moved: Vec::new(),
++                    clear_owed: false,
+                     command,
+                     visibility: None,
+                     away_deferred: false,
+@@ -1866,6 +1870,8 @@ impl CommandBuffer {
+             }
+         };
          let Opened {
-+            moved, clear_owed,
++            moved,
++            clear_owed,
              command,
              visibility,
              away_deferred,
-@@ -1771,13 +1774,13 @@ impl CommandBuffer {
-             begun: false,
-             away_deferred,
-             took_back: false,
+@@ -1971,13 +1977,13 @@ impl CommandBuffer {
+             early,
+             began: state.began,
+             took_back: state.took_back,
 -            owed: false,
 -            moved: Vec::new(),
 +            owed: clear_owed,
@@ -49,12 +59,12 @@ index 32e08e6fbcd3862367440d2d2f81cf7e9ac963b9..913178d27c7054b3d20d5587e7cb1797
              shadowed: Vec::new(),
              shadow_slots: Vec::new(),
              in_place: InPlace::default(),
--            pixel_owed: false,
-+            pixel_owed: clear_owed,
-             cleared: 0,
-             in_place_first_pending: true,
-             fetch_hazards: FETCH_RESTART,
-@@ -1879,6 +1882,8 @@ impl InlineBarriers {
+-            pixel_owed: state.pixel_owed,
++            pixel_owed: state.pixel_owed || clear_owed,
+             first: First::None,
+             earlier: EarlierSlots::of(looped),
+             drawn_since: Vec::new(),
+@@ -2105,6 +2111,8 @@ impl InlineBarriers {
  /// visibility result buffer borrowed, and the state of the pass's first barrier, the encoder's
  /// fields of the same names.
  struct Opened {
@@ -63,142 +73,135 @@ index 32e08e6fbcd3862367440d2d2f81cf7e9ac963b9..913178d27c7054b3d20d5587e7cb1797
      command: vk::CommandBuffer,
      visibility: Option<Lent<Buffer>>,
      away_deferred: bool,
-@@ -1984,6 +1989,39 @@ fn begin(
-             wider_clear |= t.load == vk::AttachmentLoadOp::CLEAR && y.reach != pass.reach;
+@@ -2219,6 +2227,36 @@ fn begin(
+             }
          }
      }
-+    // Select the layouts before creating any render pass object. Its initial and final
-+    // layouts must agree with the barriers and descriptor writes for this pass.
-+    let looped_layout = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++    // Choose the layout before creating the pass object. Never take ownership
++    // of a layout carried over by an earlier pass.
 +    let mut moved = Vec::new();
 +    let mut clear_owed = false;
-+    if core.feedback_loop {
-+        let hazards: Vec<u32> = pass.targets().map(|t| t.texture.hazard_id()).collect();
++    if core.capabilities.feedback_loop {
++        let hazards: Vec<_> = pass.targets().map(|t| t.texture.hazard_id()).collect();
 +        for t in pass.colors.iter_mut().flatten() {
-+            if t.stand_in.is_some() || t.ycbcr.is_some() {
++            if t.stand_in.is_some()
++                || t.ycbcr.is_some()
++                || building.loops().holds(t.attachment.image)
++            {
 +                continue;
 +            }
 +            let hazard = t.texture.hazard_id();
 +            let unique = hazards.iter().filter(|&&h| h == hazard).count() == 1;
 +            let whole = t.texture.whole();
-+            let single_subresource = whole.level_count == 1 && whole.layer_count == 1;
 +            if pre_feedback_move(
 +                true,
 +                true,
 +                t.texture.looped(),
 +                unique,
 +                t.attachment.home,
-+                single_subresource,
++                whole.level_count == 1 && whole.layer_count == 1,
 +            ) {
-+                t.layout = looped_layout;
++                t.layout = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
 +                clear_owed |= t.load == vk::AttachmentLoadOp::CLEAR;
-+                moved.push(Moved {
-+                    image: t.attachment.image,
-+                    whole,
-+                    home: t.attachment.home,
-+                });
++                moved.push(Moved::of(&t.texture));
 +            }
 +        }
 +    }
      // Input attachments require render pass objects (`crate::render_pass`).
      if core.use_inputs(pass.samples.as_raw()) {
          let prefer_inputs = matches!(source, Source::New(d) if d.prefer_own_inputs);
-@@ -2165,6 +2203,7 @@ fn begin(
-             building.unordered().unseen.narrowed();
+@@ -2441,6 +2479,8 @@ fn begin(
          }
+         let taken = building.uses().0.taken();
          return Ok(Opened {
-+            moved, clear_owed,
-             command,
-             visibility,
-             away_deferred: false,
-@@ -2180,6 +2219,7 @@ fn begin(
-             }
-         }
-         return Ok(Opened {
-+            moved, clear_owed,
++            moved,
++            clear_owed,
              command,
              visibility,
              away_deferred: true,
-@@ -2297,6 +2337,7 @@ fn begin(
+@@ -2558,6 +2598,8 @@ fn begin(
          }
      }
      Ok(Opened {
-+        moved, clear_owed,
++        moved,
++        clear_owed,
          command,
          visibility,
          away_deferred: false,
-@@ -5183,6 +5224,7 @@ impl RenderCommandEncoder {
-             access.reads() && (self.pass.held()).any(|attachment| attachment.hazard_id() == id[0]);
-         let declared = &mut self.declared;
-         declared.held |= held;
-+        declared.attachment_read |= access.reads() && self.pass.colors.iter().flatten().any(|t| t.texture.hazard_id() == id[0]);
-         // The facts a draw holds take the declared writes alone (`Facts::find`, `overs_after`), and
-         // one that adds nothing to those made leaves them as they are; each draw looks at the
-         // declared reads itself.
-@@ -5239,6 +5281,7 @@ impl RenderCommandEncoder {
+@@ -5996,6 +6038,13 @@ impl RenderCommandEncoder {
+         // A read of an attachment the pass holds out of its home layout: of it, of a view of its
+         // image or of the buffer it lies over in place, all of which name its hazard id.
+         let (id, access) = added.resource;
++        declared.attachment_read |= access.reads()
++            && self
++                .pass
++                .colors
++                .iter()
++                .flatten()
++                .any(|t| t.texture.hazard_id() == id);
+         declared.held |=
+             access.reads() && (self.pass.held()).any(|attachment| attachment.hazard_id() == id);
+         self.facts.placed = None;
+@@ -6048,6 +6097,12 @@ impl RenderCommandEncoder {
              // An attachment in the heap that the pass holds out of its home layout.
              self.declared.held |= (self.pass.held())
                  .any(|attachment| TextureObject::object(attachment).heap_block() == Some(heap));
-+            self.declared.attachment_read |= self.pass.colors.iter().flatten().any(|t| TextureObject::object(&t.texture).heap_block() == Some(heap));
++            self.declared.attachment_read |= self
++                .pass
++                .colors
++                .iter()
++                .flatten()
++                .any(|t| TextureObject::object(&t.texture).heap_block() == Some(heap));
          }
-         Ok(())
-     }
-@@ -6257,7 +6300,8 @@ impl RenderCommandEncoder {
+         let building = recording(&mut self.building);
+         // SAFETY: as in `use_resource`.
+@@ -7057,7 +7112,10 @@ impl RenderCommandEncoder {
          let still = (reads.as_ref()).map_or(vk::ImageAspectFlags::empty(), |reads| reads.still);
          // Whether the draw reads an attachment through the feedback loop, which sets the loop's
          // enable to the colour aspect, and every other draw to none.
 -        let looped = reads.as_ref().is_some_and(|reads| reads.looped);
-+        let unslotted_read = self.core.feedback_loop && self.declared.attachment_read && (draws.reads_unbound || matches!(call, Call::Commands { .. }));
++        let unslotted_read = self.core.capabilities.feedback_loop
++            && self.declared.attachment_read
++            && (draws.reads_unbound || executes || matches!(call, Call::MeshCommand(_)));
 +        let looped = unslotted_read || reads.as_ref().is_some_and(|reads| reads.looped);
          if !self.facts.held {
-             // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
-             // load outside its buffer the zero range (`Ring::zero`). The slots an
-@@ -6487,6 +6531,10 @@ impl RenderCommandEncoder {
+             let holds = !executes;
+             self.check_facts(binds)?;
+@@ -7280,6 +7338,12 @@ impl RenderCommandEncoder {
          {
              self.building().count(Metric::ColorlessAttachmentReads);
          }
 +        if self.owed && (unslotted_read || reads.as_ref().is_some_and(|r| r.reads)) {
 +            self.rendering();
-+            if unslotted_read { self.ordered()?; }
++            if unslotted_read {
++                self.ordered()?;
++            }
 +        }
-         match each {
-             true => self.draw_reaches(reads, read, overs, commands)?,
-             false => {
-@@ -6676,6 +6724,10 @@ impl RenderCommandEncoder {
-             self.fetch_colors = fetch_colors;
-         }
-         self.fetch_tail = separate_fetches && !split_piece;
-+        self.owed |= !self.moved.is_empty();
-+        // A sampled own-pixel read also needs visibility after a normal draw.
-+        // Paying it by region must leave the cross-pixel dependency outstanding.
-+        self.pixel_owed |= !self.moved.is_empty();
-         let (bind, first) =
-             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
-         // Set 2 before the first draw of the command buffer whose pipeline reads it.
-@@ -8977,7 +9029,7 @@ impl RenderCommandEncoder {
-                 back.push(t.barrier(t.layout, t.attachment.home));
+         match asks || overs {
+             true => {
+                 let [patch_indices, control_points] = patch_buffers;
+@@ -7418,6 +7482,10 @@ impl RenderCommandEncoder {
+                 }
              }
          }
--        let loops = (moved.iter()).map(|m| layout_barrier(m.image, m.whole, looped, m.home));
-+        let loops = (moved.iter()).filter(|m| !self.away_deferred && m.home != looped).map(|m| layout_barrier(m.image, m.whole, looped, m.home));
-         back.extend(loops.chain(self.away.back()));
-         if self.pass.resolving {
-             for r in self.pass.resolves() {
-@@ -9925,7 +9977,12 @@ pub(crate) struct BarrierPlan {
- /// moved an image to the feedback layout (`moved`): of memory, a split where a draw wrote it;
- /// of the render targets alone (`render_targets`, `textureBarrier`), never a split, as Metal
- /// orders no buffer or storage write by it.
--pub(crate) fn barrier_plan(render_targets: bool, wrote: bool, drew: bool, moved: bool) -> BarrierPlan {
-+pub(crate) fn barrier_plan(
-+    render_targets: bool,
-+    wrote: bool,
-+    drew: bool,
-+    moved: bool,
-+) -> BarrierPlan {
-     let split = wrote && !render_targets;
-     BarrierPlan {
-         clear_shadows: drew,
-@@ -10228,3 +10285,24 @@ mod scissor_tests {
++        // A region barrier pays the own-pixel read, leaving the cross-pixel
++        // dependency outstanding for a later draw.
++        self.owed |= !self.moved.is_empty();
++        self.pixel_owed |= !self.moved.is_empty();
+         // Any interruption before the draw starts a new rendering. Its first split
+         // always has to order the load, even if no earlier scissor overlaps it.
+         let ordinary = track_ordinary && self.drew_here && !self.wrote && !self.owed;
+@@ -11230,6 +11298,9 @@ impl RenderCommandEncoder {
+                 })
+         };
+         self.moved.retain(|m| {
++            if self.away_deferred || m.home == m.to {
++                return false;
++            }
+             let left = building.loops().holds(m.image)
+                 || stays(m) && building.loops().leave(m.image, m.whole, m.home);
+             !left || m.to != looped
+@@ -12863,3 +12934,24 @@ mod scissor_tests {
          }
      }
  }
@@ -224,23 +227,23 @@ index 32e08e6fbcd3862367440d2d2f81cf7e9ac963b9..913178d27c7054b3d20d5587e7cb1797
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs b/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
-index 198e039429f8eadce92b8ec8b1de8b19d86e14b9..84f21d289faa2db66f473331b5da1d16ac5c32a5 100644
+index d05243e..3536565 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
-@@ -221,5 +221,6 @@ fn carried(from: &Declarations, building: &mut Building, before: &mut Building)
-         unstored_write: from.unstored_write,
+@@ -328,5 +328,6 @@ fn carried(from: &Declarations, building: &mut Building) -> Declarations {
+         all: DeclaredResources::again(each, &from.all),
          heaps: from.heaps.clone(),
          held: from.held,
 +        attachment_read: from.attachment_read,
      }
  }
-diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
-index 22abe728fcaf76102a6027e8f773011f2774c04b..da9f91a7f08a3aa2b6ebe3cbdb66e6226ee1906e 100644
---- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
-+++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
-@@ -39,3 +39,41 @@ fn a_memory_barrier_splits_after_a_draw_that_wrote_memory_as_before() {
-     let plan = barrier_plan(false, false, false, true);
-     assert!(!plan.split && !plan.clear_shadows && !plan.owe);
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index 99fa6b7..db1203f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -6564,3 +6564,41 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+         crate::tests::budget::report(added);
+     }
  }
 +
 +#[test]
@@ -281,11 +284,11 @@ index 22abe728fcaf76102a6027e8f773011f2774c04b..da9f91a7f08a3aa2b6ebe3cbdb66e622
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 356944c79a05530157ccac70bae75b2c45aaacd0..b534e057bd405270426a8e804d459135d5982b3c 100644
+index 4ca653f..2938e89 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3379,6 +3379,10 @@ impl Device {
-                 shadow: Mutex::new(None),
+@@ -4381,6 +4381,10 @@ impl Device {
+                 shadow: Made::default(),
              })
          });
 +        // A looped render-only image has no sampled or storage layout to restore.

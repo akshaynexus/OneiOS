@@ -245,6 +245,8 @@ const kRgfxSelectorMap: u32 = 1;
 const kRgfxSelDoorbell: u32 = 0;
 const kRgfxSelSubmitBatch: u32 = 5;
 const kRgfxSelFeatures: u32 = 3;
+const kRgfxSelSharedEventTokenExport: u32 = 28;
+const kRgfxSelSharedEventTokenImport: u32 = 29;
 const kRgfxSelOpenContext: u32 = 0x100;
 const kRgfxSelFree: u32 = 0x102;
 const kRgfxSelWaitCompletions: u32 = 0x107;
@@ -1329,7 +1331,10 @@ fn host_method(
         if !iosurface::pages_for_gpu(in_[4] as u32, in_[0], in_[1], &mut at, &mut length) {
             return kIOReturnUnsupported;
         }
-        expanded = [in_[0], in_[1], in_[2], in_[3], in_[4], in_[5], at, length];
+        // The bundle passes 1 for cacheable or 2 to offer a list of resident pages.
+        // gpu-host checks shared RAM directly, so both non-zero offers mean cacheable.
+        let cache_flags = u64::from(in_[5] != 0);
+        expanded = [in_[0], in_[1], in_[2], in_[3], in_[4], cache_flags, at, length];
         &expanded[..]
     } else {
         in_
@@ -1942,6 +1947,18 @@ pub fn method(
     }
 
     if !host_empty() {
+        if selector == kRgfxSelSharedEventTokenExport || selector == kRgfxSelSharedEventTokenImport {
+            let exporting = selector == kRgfxSelSharedEventTokenExport;
+            if in_.len() != 4
+                || in_[3] > u64::from(u32::MAX)
+                || out.len() != if exporting { 1 } else { 2 }
+                || !struct_in.is_empty()
+                || struct_out_max != 0
+            {
+                return kIOReturnBadArgument;
+            }
+            return iosurface::event_token(in_[3] as u32, exporting, &in_[..3], out);
+        }
         if g_opens.load(Ordering::Acquire) == 0 {
             return kIOReturnNotOpen;
         }
@@ -2020,9 +2037,8 @@ pub fn method(
         kRgfxSelOpenContext => {
             // The context's number, its object-id and GPU-address bases, and its window: the
             // range of this process where its parts of the region lie, nothing of it mapped yet.
-            // Five outputs: a client that asks for the span or a doorbell page reads a kext
-            // feature this one does not offer.
-            if !in_.is_empty() || out.len() != 5 {
+            // The bundle asks for the span and a doorbell page even on a recorded device.
+            if !in_.is_empty() || !(5..=7).contains(&out.len()) {
                 return kIOReturnBadArgument;
             }
             let _hold = g_mem_lock.hold();
@@ -2063,6 +2079,12 @@ pub fn method(
             out[2] = kRgfxContextVaBase + slot as u64 * kRgfxContextVaSpan;
             out[3] = *g!(g_window);
             out[4] = record.region_size;
+            if out.len() >= 6 {
+                out[5] = kRgfxContextVaSpan;
+            }
+            if out.len() == 7 {
+                out[6] = 0;
+            }
             0
         }
         kRgfxSelWaitCompletions => {
@@ -2109,18 +2131,19 @@ pub fn event_port_open() -> u64 {
     name
 }
 
+pub const kEventExport: u32 = 10;
+pub const kEventImport: u32 = 11;
+
 /// A call on the port `name`. Returns an IOReturn; out keeps the count asked for.
 pub fn event_method(name: u64, selector: u32, in_: &[u64], out: &mut [u64]) -> i32 {
     // reims-vgpu's kRgfxSharedEventMethodExport and kRgfxSharedEventMethodImport: the context,
     // the event's id and its listen queue's in; the device's status out, and the value for an
     // import.
-    const kExport: u32 = 10;
-    const kImport: u32 = 11;
     if host_empty() {
         return kIOReturnUnsupported;
     }
-    let exporting = selector == kExport;
-    if (!exporting && selector != kImport) || in_.len() != 3 || out.len() != (if exporting { 1 } else { 2 }) {
+    let exporting = selector == kEventExport;
+    if (!exporting && selector != kEventImport) || in_.len() != 3 || out.len() != (if exporting { 1 } else { 2 }) {
         return kIOReturnUnsupported;
     }
     if g_opens.load(Ordering::Acquire) == 0 {

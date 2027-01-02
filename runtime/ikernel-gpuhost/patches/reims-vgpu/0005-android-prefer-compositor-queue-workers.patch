@@ -7,13 +7,17 @@ ready command decoding and submission before wallpaper queues contend for the sh
 queue. Preserve per-queue order and all Reims and Vulkan dependency tracking.
 
 ---
+ crates/reims-vgpu-graphics/src/device.rs | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
 diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index e41a7b2..1513aeb 100644
 --- a/crates/reims-vgpu-graphics/src/device.rs
 +++ b/crates/reims-vgpu-graphics/src/device.rs
-@@ -5430,6 +5430,18 @@
-             .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
-             .spawn(move || {
-                 crate::threads::started();
+@@ -7186,6 +7186,18 @@ impl Shared {
+         let started = crate::threads::spawn(
+             format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id),
+             move || {
 +                #[cfg(target_os = "android")]
 +                {
 +                    let nice = match service.create.priority {
@@ -27,5 +31,5 @@ diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphi
 +                    }
 +                }
                  me.queue_service(&service);
-             });
-         if started.is_err() {
+             },
+         );

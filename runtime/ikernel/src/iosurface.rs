@@ -92,14 +92,45 @@ const kStAttachSeed: u64 = 0x20;
 const kStAttachSize: u64 = 0x28;
 const kMaxAttachments: usize = 4 << 20;
 const kStDisplayable: u64 = 0x2d;
-// IOSurfaceColorAndSpatialKeys (132 bytes) read directly from state_page + 0x34 by
-// IOSurfaceClientGetBulkAttachments and updated/cleared via selector 27 / trap 9.
-const kStBulkAttachments: u64 = 0x34;
-const kBulkAttachmentsSize: usize = 132;
-const kBulkSetStructMin: usize = 0x9c; // 156 bytes (iOS 27 sends 0xa0 = 160)
-const kBulkSetSizeOff: usize = 0x88; // u64 payload size (<= 132)
-const kBulkSetMaskOff: usize = 0x90; // u64 dirty bitmask
-const kBulkSetIdOff: usize = 0x98; // u32 IOSurfaceID
+// IOSurfaceColorAndSpatialKeys read directly from state_page by IOSurfaceClientGetBulkAttachments
+// and updated/cleared via selector 27 / trap 8 / trap 9.
+#[derive(Clone, Copy)]
+struct BulkLayout {
+    state: u64,
+    size: usize,
+    request_min: usize,
+    size_off: usize,
+    mask_off: usize,
+    id_off: usize,
+}
+const kBulk27: BulkLayout = BulkLayout {
+    state: 0x34,
+    size: 132,
+    request_min: 0x9c, // iOS 27 sends 0xa0 (160)
+    size_off: 0x88,
+    mask_off: 0x90,
+    id_off: 0x98,
+};
+// iOS 18 has all but the last of the fields (IOSurfaceClientSetBulkAttachments of 22G100).
+const kBulk18: BulkLayout =
+    BulkLayout { state: 0x30, size: 0x74, request_min: 0x8c, size_off: 0x78, mask_off: 0x80, id_off: 0x88 };
+fn bulk() -> BulkLayout {
+    if crate::identity::older() {
+        kBulk18
+    } else {
+        kBulk27
+    }
+}
+#[cfg(test)]
+const kStBulkAttachments: u64 = kBulk27.state;
+#[cfg(test)]
+const kBulkAttachmentsSize: usize = kBulk27.size;
+#[cfg(test)]
+const kBulkSetSizeOff: usize = kBulk27.size_off;
+#[cfg(test)]
+const kBulkSetMaskOff: usize = kBulk27.mask_off;
+#[cfg(test)]
+const kBulkSetIdOff: usize = kBulk27.id_off;
 
 // (offset, len) inside IOSurfaceColorAndSpatialKeys for dirty_mask bit 0..=21, matching
 // IOSurface.framework _getDirtyMask (iOS 27.2.1 24B156). Bit 14 (offset 100) carries
@@ -152,6 +183,8 @@ struct Surface {
     // No longer a surface (find passes it by): its part of the surface RAM is not given out
     // again until the GPU's host uses it no more.
     dying: bool,
+    event: u64,   // the host's name for a shared Metal event, reserved during export
+    named: bool,  // the host accepted the export
     on_gpu: bool, // the GPU was asked to work on it in place
     ram_at: u64,
     ram_len: u64,
@@ -599,9 +632,10 @@ fn layout_rows(
         return true;
     }
     // A caller may size the buffer to the last row's elements without trailing stride padding
-    // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row).
+    // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row), and without the lead
+    // an IOSurfaceOffset puts before the rows: layout_at backs that lead on top of the rows.
     let min_extent = if rows != 0 { (rows - 1) * *stride + row_bytes } else { 0 };
-    lead <= *size && min_extent <= *size - lead
+    min_extent <= *size
 }
 
 // The video formats IOSurface lays out itself as two planes: luma, then chroma.
@@ -1354,6 +1388,7 @@ fn release_ref(id: u32, client: Option<c_int>) {
     let mut gone = false;
     let mut in_ram = false;
     let mut on_gpu = false;
+    let mut event = 0u64;
 
     {
         let t = table();
@@ -1368,6 +1403,8 @@ fn release_ref(id: u32, client: Option<c_int>) {
                 shm::free(core::mem::replace(&mut s.attachments, core::ptr::null_mut()).cast());
                 s.attachment_len = 0;
                 s.attachment_seed = 0;
+                event = core::mem::replace(&mut s.event, 0);
+                s.named = false;
                 gone = true;
                 in_ram = s.in_ram;
                 on_gpu = s.on_gpu;
@@ -1383,6 +1420,9 @@ fn release_ref(id: u32, client: Option<c_int>) {
     }
     if !gone {
         return;
+    }
+    if event != 0 {
+        gpu::event_port_gone(event);
     }
     if !in_ram {
         let mut f = [0u8; path::kMax + 64];
@@ -1459,6 +1499,7 @@ fn word(l: &Local, off: u64) -> &'static AtomicU32 {
 }
 
 fn apply_bulk_attachments(id: u32, src: Option<&[u8]>, size: usize, mask: u64) -> i32 {
+    let at = bulk();
     // Same order as keyed_attachments. Hold the local mapping through all
     // writes, including the publication of the attachment dictionary size.
     let _local = local_hold();
@@ -1466,12 +1507,12 @@ fn apply_bulk_attachments(id: u32, src: Option<&[u8]>, size: usize, mask: u64) -
     let base = l.addr;
     let t = table();
     let _h = shm::Hold::new(&t.lock);
-    // SAFETY: base + kStBulkAttachments..+kBulkAttachmentsSize lies inside the caller's live
-    // 4 KiB state page, and every (off, len) entry satisfies off + len <= kBulkAttachmentsSize.
+    // SAFETY: base + at.state..+at.size lies inside the caller's live 4 KiB state page,
+    // and we bound every (off, len) to `at.size`.
     unsafe {
-        let dst = (base + kStBulkAttachments) as *mut u8;
+        let dst = (base + at.state) as *mut u8;
         for (bit, &(off, len)) in kBulkAttachmentFields.iter().enumerate() {
-            if (mask & (1u64 << bit)) == 0 {
+            if (mask & (1u64 << bit)) == 0 || off + len > at.size {
                 continue;
             }
             if let Some(bytes) = src {
@@ -1483,8 +1524,7 @@ fn apply_bulk_attachments(id: u32, src: Option<&[u8]>, size: usize, mask: u64) -
             }
         }
     }
-    if src.is_some() && mask != 0 && size == kBulkAttachmentsSize && word(l, kStAttachSize).load(Ordering::Acquire) == 0
-    {
+    if src.is_some() && mask != 0 && size == at.size && word(l, kStAttachSize).load(Ordering::Acquire) == 0 {
         // IOSurfaceClientCopyAllValues treats size zero as NULL. Selector
         // 10 can already serialize an empty dictionary without allocating
         // persistent storage. The first subsequent keyed set must bump its seed.
@@ -1765,6 +1805,8 @@ pub fn method(
                         p,
                         in_ram,
                         dying: false,
+                        event: 0,
+                        named: false,
                         on_gpu: false,
                         ram_at,
                         ram_len,
@@ -1796,7 +1838,8 @@ pub fn method(
                 word(&l, kStAttachSeed).store(0, Ordering::Release);
                 word(&l, kStAttachSize).store(0, Ordering::Release);
                 (*((l.addr + kStDisplayable) as *const AtomicU8)).store(1, Ordering::Release);
-                core::ptr::write_bytes((l.addr + kStBulkAttachments) as *mut u8, 0, kBulkAttachmentsSize);
+                let at = bulk();
+                core::ptr::write_bytes((l.addr + at.state) as *mut u8, 0, at.size);
             }
             word(&l, kStSeed).store(1, Ordering::SeqCst);
             reply(&p, id, &l, struct_out);
@@ -1881,14 +1924,15 @@ pub fn method(
         }
         9..=11 => keyed_attachments(selector, struct_in, struct_out),
         27 => {
-            // IOSurfaceClientSetBulkAttachments: masked write into state_page + 0x34 (132 bytes).
-            if struct_in.len() < kBulkSetStructMin {
+            // IOSurfaceClientSetBulkAttachments: masked write into state_page + bulk().state.
+            let at = bulk();
+            if struct_in.len() < at.request_min {
                 return kIOReturnBadArgument;
             }
-            let size = u64::from_le_bytes(struct_in[kBulkSetSizeOff..kBulkSetSizeOff + 8].try_into().unwrap()) as usize;
-            let mask = u64::from_le_bytes(struct_in[kBulkSetMaskOff..kBulkSetMaskOff + 8].try_into().unwrap());
-            let id = u32::from_le_bytes(struct_in[kBulkSetIdOff..kBulkSetIdOff + 4].try_into().unwrap());
-            if size > kBulkAttachmentsSize {
+            let size = u64::from_le_bytes(struct_in[at.size_off..at.size_off + 8].try_into().unwrap()) as usize;
+            let mask = u64::from_le_bytes(struct_in[at.mask_off..at.mask_off + 8].try_into().unwrap());
+            let id = u32::from_le_bytes(struct_in[at.id_off..at.id_off + 4].try_into().unwrap());
+            if size > at.size {
                 return kIOReturnBadArgument;
             }
             apply_bulk_attachments(id, Some(&struct_in[..size]), size, mask)
@@ -2005,13 +2049,17 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             drop_global(id);
             0
         }
-        8 => 0, // remove bridged values
+        8 => {
+            // remove bridged values: clear YCbCr matrix / primaries / transfer (0xe0) so
+            // CoreVideo repopulates decoded frame colorimetry when recycling a surface.
+            apply_bulk_attachments(id, None, bulk().size, 0xe0) as u32 as u64
+        }
         9 => {
-            // IOSurfaceClientRemoveBulkAttachments(id, mask): masked zero in state_page + 0x34.
+            // IOSurfaceClientRemoveBulkAttachments(id, mask): masked zero in state_page + bulk().state.
             if p.len() < 2 {
                 return kIOReturnBadArgument as u32 as u64;
             }
-            apply_bulk_attachments(id, None, kBulkAttachmentsSize, p[1]) as u32 as u64
+            apply_bulk_attachments(id, None, bulk().size, p[1]) as u32 as u64
         }
         _ => {
             ilog!(kMissing, "IOSurface trap %u", index as c_uint);
@@ -2072,7 +2120,7 @@ fn hold_inner(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void, tra
         let _guard = shm::Hold::new(&table().lock);
         // SAFETY: attach pinned the state page. Selector 27 and trap 9 use this
         // same lock for masked writes, so both bytes belong to the same snapshot.
-        let keys = (l.addr + kStBulkAttachments) as *const u8;
+        let keys = (l.addr + bulk().state) as *const u8;
         *out = unsafe { rgb_transfer(&p, keys.add(59).read(), keys.add(60).read()) };
     }
     *layout_out = p;
@@ -2084,6 +2132,81 @@ pub fn unhold(id: u32) {
     if detach(id) {
         drop_global(id);
     }
+}
+
+/// Published host shared-event name attached to IOSurface `id`, or 0 if not yet exported.
+pub fn event_name(id: u32) -> u64 {
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
+    find(&mut t.data, id).filter(|s| s.named).map_or(0, |s| s.event)
+}
+
+/// Accelerator shared-event token export/import (selectors 28 and 29).
+/// Requires a local reference to IOSurface `id` and holds neither table nor local lock
+/// while communicating with gpu-host.
+pub fn event_token(id: u32, exporting: bool, in_: &[u64], out: &mut [u64]) -> i32 {
+    event_token_with(id, exporting, in_, out, gpu::event_port_open, gpu::event_method, gpu::event_port_gone)
+}
+
+fn event_token_with(
+    id: u32,
+    exporting: bool,
+    in_: &[u64],
+    out: &mut [u64],
+    open_port: impl FnOnce() -> u64,
+    call_event: impl FnOnce(u64, u32, &[u64], &mut [u64]) -> i32,
+    retire_port: impl FnOnce(u64),
+) -> i32 {
+    const kIOReturnNoResources: i32 = 0xe00002beu32 as i32;
+    const kIOReturnExclusiveAccess: i32 = 0xe00002c5u32 as i32;
+    const kIOReturnNotReady: i32 = 0xe00002d8u32 as i32;
+
+    let Some(_pin) = LockPin::new(id) else {
+        return kIOReturnNotFound;
+    };
+    if !exporting {
+        let name = event_name(id);
+        return if name != 0 { call_event(name, gpu::kEventImport, in_, out) } else { kIOReturnNotReady };
+    }
+
+    // Reserve the token before posting to the host. A concurrent export must not replace
+    // the first name, and imports and display swaps must not see it until the host agrees.
+    let name = open_port();
+    if name == 0 {
+        return kIOReturnNoResources;
+    }
+    let reserved = {
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        match find(&mut t.data, id) {
+            Some(s) if s.event == 0 => {
+                s.event = name;
+                true
+            }
+            _ => false,
+        }
+    };
+    if !reserved {
+        retire_port(name);
+        return kIOReturnExclusiveAccess;
+    }
+    let result = call_event(name, gpu::kEventExport, in_, out);
+    let named = result == 0 && out.first().copied() == Some(0); // RGFX_STATUS_OK
+    {
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        if let Some(s) = find(&mut t.data, id) {
+            if named {
+                s.named = true;
+            } else if s.event == name {
+                s.event = 0;
+            }
+        }
+    }
+    if !named {
+        retire_port(name);
+    }
+    result
 }
 
 /// For the GPU (the bundle's ask for a surface's block in place): where the pixels of surface
@@ -2656,7 +2779,7 @@ mod tests {
         let mut out = Vec::new();
         reply(&p, 1, &Local::default(), &mut out);
         assert_eq!(u64::from_le_bytes(out[0x40..0x48].try_into().unwrap()), source.offset);
-        let mut short = Props { alloc_size: source.offset + 359 * 3072 + 640 * 4 - 1, ..source };
+        let mut short = Props { alloc_size: 359 * 3072 + 640 * 4 - 1, ..source };
         assert!(!layout(&mut short));
         let mut overflow = Props { offset: u64::MAX, ..source };
         assert!(!layout(&mut overflow));
@@ -3405,5 +3528,147 @@ mod tests {
         let mut bad_flat = flat;
         bad_flat.planes[0].ext_right = i32::MAX as u32 + 1;
         assert!(!layout(&mut bad_flat));
+    }
+
+    #[test]
+    fn offset_is_backed_on_top_of_creator_sized_rows_and_trap8_clears_color_tags() {
+        // 79db3231: 'L008' 1512x2304, stride 1536, size 0x360000 (rows alone), offset 0x200.
+        let mut luma = Props {
+            width: 1512,
+            height: 2304,
+            pixel_format: u32::from_be_bytes(*b"L008"),
+            bytes_per_row: 1536,
+            offset: 0x200,
+            alloc_size: 0x360000,
+            ..Default::default()
+        };
+        assert!(layout(&mut luma));
+        assert_eq!(luma.offset, 0x200);
+        assert_eq!(luma.alloc_size, vm::round_up(0x360200));
+        // Too small for the rows themselves is still refused.
+        let mut short = Props { alloc_size: 0x35f000, ..luma };
+        assert!(!layout(&mut short));
+    }
+
+    #[test]
+    fn shared_event_token_lifecycle_and_trap8_color_tag_clear() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ikernel-iosurf-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dir_c = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        path::set_shm_parent(&dir_c);
+        shm::init();
+        ipc::init(1);
+        init();
+
+        // Create a minimal local surface for testing event_token and trap 8.
+        let mut p = Props {
+            width: 4,
+            height: 4,
+            bytes_per_element: 4,
+            pixel_format: u32::from_be_bytes(*b"BGRA"),
+            ..Default::default()
+        };
+        assert!(layout(&mut p));
+        let mut struct_out = Vec::new();
+        let mut out_scal = Vec::new();
+        let mut dict = Vec::new();
+        dict.extend_from_slice(&0x0000_00d3u32.to_le_bytes());
+        dict.extend_from_slice(&(0x8100_0003u32).to_le_bytes());
+        // Minimal OSSerializeBinary dict with IOSurfaceWidth=4, IOSurfaceHeight=4, IOSurfaceBytesPerElement=4.
+        let mut add_num = |key: &str, val: u64, last: bool| {
+            dict.extend_from_slice(&(0x0800_0000u32 | (key.len() as u32 + 1)).to_le_bytes());
+            dict.extend_from_slice(key.as_bytes());
+            dict.push(0);
+            while dict.len() % 4 != 0 {
+                dict.push(0);
+            }
+            let hdr = 0x0400_0008u32 | if last { 0x8000_0000 } else { 0 };
+            dict.extend_from_slice(&hdr.to_le_bytes());
+            dict.extend_from_slice(&val.to_le_bytes());
+        };
+        add_num("IOSurfaceWidth", 4, false);
+        add_num("IOSurfaceHeight", 4, false);
+        add_num("IOSurfaceBytesPerElement", 4, true);
+        assert_eq!(method(0, &[], &dict, Some(&p), &mut out_scal, &mut struct_out), 0);
+        let id = u32::from_le_bytes(struct_out[0x18..0x1c].try_into().unwrap());
+        let state_addr = u64::from_le_bytes(struct_out[0x08..0x10].try_into().unwrap());
+
+        // Set bytes 58..60 (color tags, mask 0xe0) and byte 100 (alpha, mask 0x4000), then trap 8.
+        let mut bulk_req = [0u8; 0xa0];
+        bulk_req[58] = 1;
+        bulk_req[59] = 2;
+        bulk_req[60] = 3;
+        bulk_req[100] = 1;
+        bulk_req[0x88..0x90].copy_from_slice(&(132u64).to_le_bytes());
+        bulk_req[0x90..0x98].copy_from_slice(&(0x40e0u64).to_le_bytes());
+        bulk_req[0x98..0x9c].copy_from_slice(&id.to_le_bytes());
+        assert_eq!(method(27, &[], &bulk_req, None, &mut Vec::new(), &mut Vec::new()), 0);
+        assert_eq!(trap(8, &[u64::from(id)]), 0);
+        let at = bulk().state;
+        let state = unsafe { core::slice::from_raw_parts((state_addr + at) as *const u8, 132) };
+        assert_eq!((state[58], state[59], state[60], state[100]), (0, 0, 0, 1));
+
+        // 356c5014: shared-event token lifecycle.
+        let mut out_imp = [0u64; 2];
+        assert_eq!(
+            event_token_with(id, false, &[1, 2, 3], &mut out_imp, || 0, |_, _, _, _| 0, |_| {}),
+            0xe00002d8u32 as i32 // kIOReturnNotReady before export
+        );
+        // Failed export clears reservation and retires port.
+        let mut retired = Vec::new();
+        let mut out_exp = [1u64]; // non-zero RGFX_STATUS
+        assert_eq!(event_token_with(id, true, &[1, 2, 3], &mut out_exp, || 77, |_, _, _, _| 0, |n| retired.push(n)), 0);
+        assert_eq!(retired, [77]);
+        assert_eq!(event_name(id), 0);
+
+        // Successful export publishes event_name; duplicate export returns kIOReturnExclusiveAccess.
+        out_exp[0] = 0;
+        assert_eq!(
+            event_token_with(
+                id,
+                true,
+                &[1, 2, 3],
+                &mut out_exp,
+                || 88,
+                |n, sel, _, out| {
+                    assert_eq!((n, sel), (88, gpu::kEventExport));
+                    out[0] = 0;
+                    0
+                },
+                |_| panic!("should not retire on success")
+            ),
+            0
+        );
+        assert_eq!(event_name(id), 88);
+        assert_eq!(
+            event_token_with(id, true, &[1, 2, 3], &mut out_exp, || 89, |_, _, _, _| 0, |n| retired.push(n)),
+            0xe00002c5u32 as i32 // kIOReturnExclusiveAccess
+        );
+        assert_eq!(retired, [77, 89]);
+        // Import sees published host name 88.
+        assert_eq!(
+            event_token_with(
+                id,
+                false,
+                &[1, 2, 3],
+                &mut out_imp,
+                || 0,
+                |n, sel, _, out| {
+                    assert_eq!((n, sel), (88, gpu::kEventImport));
+                    out[0] = 0;
+                    out[1] = 42;
+                    0
+                },
+                |_| {}
+            ),
+            0
+        );
+        assert_eq!(out_imp, [0, 42]);
+        assert_eq!(trap(5, &[u64::from(id)]), 0);
+        assert_eq!(event_name(id), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

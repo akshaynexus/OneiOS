@@ -4,8 +4,10 @@
 //! plus parallel tree extraction (`ls`, `extract`, `decrypt` from iDroid's `image.go`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::Write;
+use std::ffi::CString;
+use std::fs::{self, DirBuilder, File, FileTimes, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -15,8 +17,8 @@ use std::time::Duration;
 use crate::aea::{read_metadata, Reader as AeaReader, DEFAULT_DIAL};
 use crate::readat::ReadAt;
 use crate::util::{
-    chmod, copy_file, errno_text, errorf, mkdir_all, num_cpu, path_err, quote, read_file, symlink, write_file, Error,
-    Result, UmaskGuard,
+    chmod, errno_text, errorf, mkdir_all, num_cpu, path_err, quote, read_file, symlink, write_file, Error, Result,
+    UmaskGuard,
 };
 
 // APFS constants (Apple File System Reference).
@@ -1545,19 +1547,208 @@ fn unlink_for_link(path: &Path) -> Result<()> {
     }
 }
 
-/// Android may deny hard links to an app. A copy needs the complete file too.
+/// Android may deny hard links to an app. A copy needs the complete file too,
+/// along with guest extended attributes (`user.*`) and modification time.
 fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
-    match fs::hard_link(from, to) {
+    link_or_copy_with(from, to, |a, b| fs::hard_link(a, b))
+}
+
+fn link_or_copy_with(from: &Path, to: &Path, link_fn: impl Fn(&Path, &Path) -> io::Result<()>) -> Result<()> {
+    match link_fn(from, to) {
         Ok(()) => Ok(()),
         Err(err) => {
             // A denied link may not have checked whether the destination exists.
             unlink_for_link(to)?;
-            if err.kind() == std::io::ErrorKind::AlreadyExists && fs::hard_link(from, to).is_ok() {
+            if err.kind() == std::io::ErrorKind::AlreadyExists && link_fn(from, to).is_ok() {
                 return Ok(());
             }
-            copy_file(from, to)
+            copy_file_meta(from, to)
         }
     }
+}
+
+const MAX_COPY_XATTR_SIZE: usize = 64 << 10;
+
+/// Copies a regular file along with its guest extended attributes (`user.*`) and
+/// modification time. Extended attributes are applied via `fsetxattr` before `chmod`
+/// so read-only guest modes (e.g. `0444`) do not fail Linux/Android `MAY_WRITE` checks.
+fn copy_file_meta(from: &Path, to: &Path) -> Result<()> {
+    copy_file_meta_with(from, to, copy_user_xattrs)
+}
+
+fn copy_file_meta_with(from: &Path, to: &Path, copy_xattrs: impl FnOnce(i32, i32) -> Result<()>) -> Result<()> {
+    let mut input = File::open(from).map_err(path_err("open", from))?;
+    let info = input.metadata().map_err(path_err("stat", from))?;
+    let mode = info.permissions().mode() & 0o7777;
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode((mode & 0o777) | 0o600)
+        .open(to)
+        .map_err(path_err("open", to))?;
+    let copy_res = (|| -> Result<()> {
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = input.read(&mut buf).map_err(path_err("read", from))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(path_err("write", to))?;
+        }
+        copy_xattrs(input.as_raw_fd(), out.as_raw_fd())?;
+        out.set_permissions(fs::Permissions::from_mode(mode)).map_err(path_err("chmod", to))?;
+        if let Ok(mt) = info.modified() {
+            let _ = out.set_times(FileTimes::new().set_accessed(mt).set_modified(mt));
+        }
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        drop(out);
+        let _ = fs::remove_file(to);
+        return Err(err);
+    }
+    if let Err(err) = out.flush() {
+        drop(out);
+        let _ = fs::remove_file(to);
+        return Err(path_err("write", to)(err));
+    }
+    Ok(())
+}
+
+fn is_no_xattr_errno(raw: Option<i32>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        raw == Some(libc::ENOATTR)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        raw == Some(libc::ENODATA)
+    }
+}
+
+fn read_user_xattr(fd: i32, name: &CString) -> io::Result<Vec<u8>> {
+    let mut last_err = io::Error::from_raw_os_error(libc::ERANGE);
+    for _ in 0..4 {
+        #[cfg(target_os = "macos")]
+        let n = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+        #[cfg(not(target_os = "macos"))]
+        let n = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let size = n as usize;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        if size > MAX_COPY_XATTR_SIZE {
+            return Err(io::Error::from_raw_os_error(libc::E2BIG));
+        }
+        let mut buf = vec![0u8; size];
+        #[cfg(target_os = "macos")]
+        let got = unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
+        #[cfg(not(target_os = "macos"))]
+        let got = unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if got < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ERANGE) {
+                last_err = err;
+                continue;
+            }
+            return Err(err);
+        }
+        buf.truncate(got as usize);
+        return Ok(buf);
+    }
+    Err(last_err)
+}
+
+fn is_enotsup_errno(raw: Option<i32>) -> bool {
+    raw == Some(libc::ENOTSUP) || raw == Some(libc::EOPNOTSUPP)
+}
+
+fn copy_user_xattrs(src_fd: i32, dst_fd: i32) -> Result<()> {
+    let mut names = Vec::new();
+    let mut last_err = None;
+    for _ in 0..4 {
+        #[cfg(target_os = "macos")]
+        let n = unsafe { libc::flistxattr(src_fd, std::ptr::null_mut(), 0, 0) };
+        #[cfg(not(target_os = "macos"))]
+        let n = unsafe { libc::flistxattr(src_fd, std::ptr::null_mut(), 0) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if is_enotsup_errno(err.raw_os_error()) || err.raw_os_error() == Some(libc::ENOSYS) {
+                return Ok(());
+            }
+            return Err(errorf!("flistxattr: {}", errno_text(&err)));
+        }
+        let size = n as usize;
+        if size == 0 {
+            return Ok(());
+        }
+        if size > (1 << 20) {
+            return Err(errorf!("extended attribute list too large ({size} bytes)"));
+        }
+        names = vec![0u8; size];
+        #[cfg(target_os = "macos")]
+        let got = unsafe { libc::flistxattr(src_fd, names.as_mut_ptr().cast(), names.len(), 0) };
+        #[cfg(not(target_os = "macos"))]
+        let got = unsafe { libc::flistxattr(src_fd, names.as_mut_ptr().cast(), names.len()) };
+        if got < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ERANGE) {
+                last_err = Some(err);
+                continue;
+            }
+            return Err(errorf!("flistxattr: {}", errno_text(&err)));
+        }
+        names.truncate(got as usize);
+        last_err = None;
+        break;
+    }
+    if let Some(err) = last_err {
+        return Err(errorf!("flistxattr: {}", errno_text(&err)));
+    }
+    for raw in names.split(|&b| b == 0) {
+        if raw.is_empty() || !raw.starts_with(b"user.") {
+            continue;
+        }
+        let name = String::from_utf8_lossy(raw);
+        let Ok(cname) = CString::new(raw) else {
+            continue;
+        };
+        let val = match read_user_xattr(src_fd, &cname) {
+            Ok(v) => v,
+            Err(err) if name == "user.idroid.owner" => {
+                return Err(errorf!("read {name}: {}", errno_text(&err)));
+            }
+            Err(err)
+                if is_no_xattr_errno(err.raw_os_error())
+                    || is_enotsup_errno(err.raw_os_error())
+                    || matches!(err.raw_os_error(), Some(libc::E2BIG | libc::ENOSPC | libc::ERANGE)) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(errorf!("read {name}: {}", errno_text(&err))),
+        };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::fsetxattr(dst_fd, cname.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) };
+        #[cfg(not(target_os = "macos"))]
+        let rc = unsafe { libc::fsetxattr(dst_fd, cname.as_ptr(), val.as_ptr().cast(), val.len(), 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if name == "user.idroid.owner" {
+                return Err(errorf!("set {name}: {}", errno_text(&err)));
+            }
+            if is_enotsup_errno(err.raw_os_error())
+                || matches!(err.raw_os_error(), Some(libc::E2BIG | libc::ENOSPC | libc::ERANGE))
+            {
+                continue;
+            }
+            return Err(errorf!("set {name}: {}", errno_text(&err)));
+        }
+    }
+    Ok(())
 }
 
 fn extract_file(
@@ -2521,5 +2712,62 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("/firmware/cryptex.dmg.aea:"), "missing archive path in error: {msg}");
         assert!(msg.contains("invalid segment #0 HMAC"), "missing underlying error: {msg}");
+    }
+
+    #[test]
+    fn link_or_copy_fallback_preserves_user_xattrs_readonly_mode_and_mtime() {
+        let tmp = TempDir::new();
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        write_file(&src, b"guest payload", 0o644).unwrap();
+
+        let owner_val = [64u32.to_le_bytes(), 64u32.to_le_bytes()].concat();
+        let mut xattr_supported = true;
+        {
+            let f = File::open(&src).unwrap();
+            let c_owner = CString::new("user.idroid.owner").unwrap();
+            let c_extra = CString::new("user.custom.tag").unwrap();
+            #[cfg(target_os = "macos")]
+            let rc1 = unsafe {
+                libc::fsetxattr(f.as_raw_fd(), c_owner.as_ptr(), owner_val.as_ptr().cast(), owner_val.len(), 0, 0)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let rc1 = unsafe {
+                libc::fsetxattr(f.as_raw_fd(), c_owner.as_ptr(), owner_val.as_ptr().cast(), owner_val.len(), 0)
+            };
+            if rc1 < 0 {
+                xattr_supported = false;
+            } else {
+                #[cfg(target_os = "macos")]
+                let rc2 = unsafe { libc::fsetxattr(f.as_raw_fd(), c_extra.as_ptr(), b"ok".as_ptr().cast(), 2, 0, 0) };
+                #[cfg(not(target_os = "macos"))]
+                let rc2 = unsafe { libc::fsetxattr(f.as_raw_fd(), c_extra.as_ptr(), b"ok".as_ptr().cast(), 2, 0) };
+                assert_eq!(rc2, 0);
+            }
+        }
+
+        // Set read-only mode (0444) and a distinct past mtime before triggering copy fallback.
+        let past = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::open(&src).unwrap().set_times(FileTimes::new().set_accessed(past).set_modified(past)).unwrap();
+        chmod(&src, 0o444).unwrap();
+
+        link_or_copy_with(&src, &dst, |_, _| Err(io::Error::from_raw_os_error(libc::EACCES))).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), b"guest payload");
+        let meta = fs::metadata(&dst).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+        assert_eq!(meta.modified().unwrap(), past);
+        if xattr_supported {
+            let f = File::open(&dst).unwrap();
+            let got_owner = read_user_xattr(f.as_raw_fd(), &CString::new("user.idroid.owner").unwrap()).unwrap();
+            assert_eq!(got_owner, owner_val);
+            let got_extra = read_user_xattr(f.as_raw_fd(), &CString::new("user.custom.tag").unwrap()).unwrap();
+            assert_eq!(got_extra, b"ok");
+        }
+
+        // Copy failure removes partial destination file.
+        let dst_fail = tmp.join("dst_fail");
+        assert!(copy_file_meta_with(&src, &dst_fail, |_, _| Err(errorf!("xattr boom"))).is_err());
+        assert!(!dst_fail.exists());
     }
 }

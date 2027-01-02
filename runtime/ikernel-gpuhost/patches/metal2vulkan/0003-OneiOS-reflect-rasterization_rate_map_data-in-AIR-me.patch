@@ -5,52 +5,31 @@ Subject: [PATCH] OneiOS: reflect rasterization_rate_map_data in AIR metadata
  (rt 0034)
 
 ---
- crates/metal2vulkan/src/reflection/derive.rs | 15 ++++++
- crates/metal2vulkan/src/reflection/tests.rs  | 48 ++++++++++++++++++++
- 2 files changed, 63 insertions(+)
+ crates/metal2vulkan/src/reflection/derive.rs |  4 +++
+ crates/metal2vulkan/src/reflection/tests.rs  | 40 ++++++++++++++++++++++++++++
+ crates/metal2vulkan/src/reflection/types.rs  |  6 ++++-
+ 3 files changed, 49 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan/src/reflection/derive.rs b/crates/metal2vulkan/src/reflection/derive.rs
-index ebd79bd..ba13bfa 100644
+index dc1b087..5ddc0d8 100644
 --- a/crates/metal2vulkan/src/reflection/derive.rs
 +++ b/crates/metal2vulkan/src/reflection/derive.rs
-@@ -278,10 +278,22 @@ impl Cx<'_> {
-             .ok_or_else(|| self.gap(Some(param), None))
-     }
- 
-+    /// Whether `ty` is `metal::rasterization_rate_map_data`, an opaque constant-buffer parameter
-+    /// whose AIR metadata omits `air.arg_type_size` and `air.arg_type_align_size`.
-+    fn is_rate_map_data(ty: &ArgTypeInfo) -> bool {
-+        ty.name
-+            .as_ref()
-+            .is_some_and(|n| n.to_string() == "metal::rasterization_rate_map_data")
-+    }
-+
-     /// The size and alignment of a pointee.
-     fn size_align(&self, param: u32, ty: &ArgTypeInfo) -> Result<(u64, u64), Error> {
+@@ -390,6 +390,10 @@ impl Cx<'_> {
          match (ty.size, ty.align) {
              (Some(size), Some(align)) => Ok((u64::from(size), u64::from(align))),
-+            _ if Self::is_rate_map_data(ty) => Ok((
+             (None, None) if self.type_name(param, ty)? == NO_POINTEE => Ok((0, 0)),
++            _ if self.type_name(param, ty)? == super::types::RATE_MAP_DATA => Ok((
 +                u64::from(ty.size.unwrap_or(0)),
 +                u64::from(ty.align.unwrap_or(1)),
 +            )),
              _ => Err(self.gap(Some(param), ty.name.as_ref())),
          }
      }
-@@ -479,6 +491,9 @@ impl Cx<'_> {
-             )),
-             None => {
-                 let name = self.type_name(arg, ty)?;
-+                if name == "metal::rasterization_rate_map_data" {
-+                    return Ok((DataType::None, TypeDetail::Plain));
-+                }
-                 let dt = data_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
-                 Ok((dt, TypeDetail::Plain))
-             }
 diff --git a/crates/metal2vulkan/src/reflection/tests.rs b/crates/metal2vulkan/src/reflection/tests.rs
-index 622f703..3565faa 100644
+index a23a55c..58579de 100644
 --- a/crates/metal2vulkan/src/reflection/tests.rs
 +++ b/crates/metal2vulkan/src/reflection/tests.rs
-@@ -2104,3 +2104,51 @@ fn a_merge_a_branch_decides_leaves_every_function_unknown() {
+@@ -2318,3 +2318,43 @@ fn a_merge_a_branch_decides_leaves_every_function_unknown() {
          }
      }
  }
@@ -80,16 +59,8 @@ index 622f703..3565faa 100644
 +!5 = !{i32 2, i32 8, i32 0}
 +!6 = !{!"Metal", i32 4, i32 0, i32 0}
 +"#;
-+    let library = match metal2vulkan_devtools::llvm_assemble_text(ir) {
-+        Ok(bitcode) => Library::from_air(&bitcode).expect("the module decodes"),
-+        Err(metal2vulkan_devtools::AssembleError::Missing(why)) => {
-+            eprintln!("SKIPPED: {why}");
-+            return;
-+        }
-+        Err(metal2vulkan_devtools::AssembleError::Rejected(why)) => {
-+            panic!("llvm-as rejected the module: {why}")
-+        }
-+    };
++    let bitcode = metal2vulkan_devtools::llvm_assemble_text(ir);
++    let library = Library::from_air(&bitcode).expect("the module decodes");
 +    let f = library.function("rate_map_reflect").expect("function");
 +    let d = ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(f)));
 +    let r = d.reflection(&Budget::standard()).expect("reflection succeeds");
@@ -102,6 +73,27 @@ index 622f703..3565faa 100644
 +    assert_eq!(buf.buffer_data_size(), 0);
 +    assert_eq!(buf.buffer_data_type(), DataType::None);
 +}
+diff --git a/crates/metal2vulkan/src/reflection/types.rs b/crates/metal2vulkan/src/reflection/types.rs
+index eb75a00..e655c9c 100644
+--- a/crates/metal2vulkan/src/reflection/types.rs
++++ b/crates/metal2vulkan/src/reflection/types.rs
+@@ -80,11 +80,15 @@ pub(crate) fn data_type(name: &str) -> Option<DataType> {
+ /// and no alignment.
+ pub(super) const NO_POINTEE: &str = "void";
+
++/// Opaque constant-buffer parameter used by WeatherPoster. Its AIR may
++/// omit the pointee size and alignment.
++pub(super) const RATE_MAP_DATA: &str = "metal::rasterization_rate_map_data";
++
+ /// The `MTLDataType` of the type a pointer that is no struct's points at: `None` for `void`, as
+ /// Metal answers (the conformance case `function-bindings-void-buffers`), else [`data_type`]'s.
+ pub(super) fn pointee_type(name: &str) -> Option<DataType> {
+     match name {
+-        NO_POINTEE => Some(DataType::None),
++        NO_POINTEE | RATE_MAP_DATA => Some(DataType::None),
+         name => data_type(name),
+     }
+ }
 -- 
 2.56.1
 

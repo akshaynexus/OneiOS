@@ -431,10 +431,13 @@ struct Table {
     pressure_note: AtomicU32,
     mem_level: AtomicI32, // host memory pressure for every guest process (in the arena,
     // so forks and other processes read pid 1's live value)
-    sched_setattr_logged: AtomicU32, // 1 once sched_setattr failure errno has been logged
+    panel_hidden: AtomicBool,         // shared spin-suppression flag while panel is hidden
+    panel_vis_state: AtomicU32,       // packed (generation << 1) | visible (starts at gen=1, visible=true)
+    panel_vis_wake: AtomicU32,        // futex wake counter for wait_panel_visible()
+    sched_setattr_logged: AtomicU32,  // 1 once sched_setattr failure errno has been logged
     sched_readback_logged: AtomicU32, // 1 once UI sched nice/uclamp readback has been logged
-    transfers: Transfers,            // shared disk/network I/O counters
-    procs: [Proc; kMaxProcs],        // a slot stays taken until the process is reaped
+    transfers: Transfers,             // shared disk/network I/O counters
+    procs: [Proc; kMaxProcs],         // a slot stays taken until the process is reaped
 }
 
 static g: AtomicPtr<Table> = AtomicPtr::new(null_mut());
@@ -452,6 +455,106 @@ pub fn transfers() -> &'static Transfers {
     } else {
         // SAFETY: table lives in shm for the session's lifetime.
         unsafe { &(*t).transfers }
+    }
+}
+
+fn panel_boottime_ns() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: local writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    (ts.tv_sec as i64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as i64)
+}
+
+/// Notify spin-suppression and panel-visibility watchers whether the display panel is attached/visible.
+pub fn set_panel_visible(visible: bool) {
+    let t = table_ptr();
+    if t.is_null() {
+        return;
+    }
+    // SAFETY: t lives in shm for the session's lifetime.
+    unsafe {
+        (*t).panel_hidden.store(!visible, Ordering::Release);
+        let mut cur = (*t).panel_vis_state.load(Ordering::Acquire);
+        loop {
+            if ((cur & 1) != 0) == visible {
+                break;
+            }
+            let mut next_gen = (cur >> 1).wrapping_add(1);
+            if next_gen == 0 || (next_gen & 0x8000_0000) != 0 {
+                next_gen = 1;
+            }
+            let next = (next_gen << 1) | u32::from(visible);
+            match (*t).panel_vis_state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    (*t).panel_vis_wake.fetch_add(1, Ordering::AcqRel);
+                    shm::futex_wake_all(&(*t).panel_vis_wake);
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// Current shared panel visibility and generation (starts visible=true, generation=1).
+pub fn panel_visible() -> (bool, u32) {
+    let t = table_ptr();
+    if t.is_null() {
+        return (true, 1);
+    }
+    // SAFETY: t lives in shm for the session's lifetime.
+    let state = unsafe { (*t).panel_vis_state.load(Ordering::Acquire) };
+    let gen = state >> 1;
+    ((state & 1) != 0, if gen != 0 { gen } else { 1 })
+}
+
+/// Block until panel visibility generation differs from `seen_generation`, `timeout_ms` expires
+/// (< 0: indefinite, 0: non-blocking poll), or `th` has a pending guest signal.
+pub fn wait_panel_visible(
+    seen_generation: u32,
+    timeout_ms: i32,
+    th: *mut crate::signals::ThreadHost,
+) -> Option<(bool, u32)> {
+    let t = table_ptr();
+    if t.is_null() {
+        return (seen_generation != 1).then_some((true, 1));
+    }
+    // SAFETY: t lives in shm for the session's lifetime.
+    unsafe {
+        if timeout_ms != 0 {
+            let word = &(*t).panel_vis_wake;
+            crate::signals::set_wait_word(th, Some(core::ptr::from_ref(word)));
+            let deadline = if timeout_ms < 0 {
+                -1
+            } else {
+                panel_boottime_ns().saturating_add(i64::from(timeout_ms).saturating_mul(1_000_000))
+            };
+            loop {
+                let seq = word.load(Ordering::Acquire);
+                let cur_gen = (*t).panel_vis_state.load(Ordering::Acquire) >> 1;
+                if cur_gen != seen_generation
+                    || crate::signals::thread_ending()
+                    || (!th.is_null() && crate::signals::guest_signal_has_pending(th))
+                {
+                    break;
+                }
+                let left = if deadline < 0 { -1 } else { deadline - panel_boottime_ns() };
+                if deadline >= 0 && left <= 0 {
+                    break;
+                }
+                let mut interrupted = false;
+                if !shm::wait(word, seq, left, Some(&mut interrupted)) || interrupted {
+                    break;
+                }
+            }
+            crate::signals::set_wait_word(th, None);
+        }
+        let state = (*t).panel_vis_state.load(Ordering::Acquire);
+        let gen = state >> 1;
+        if gen == seen_generation {
+            return None;
+        }
+        Some(((state & 1) != 0, if gen != 0 { gen } else { 1 }))
     }
 }
 
@@ -504,6 +607,31 @@ pub fn record_net(is_tcp: bool, write: bool, is_lo: bool, bytes: u64, packets: u
 #[inline]
 fn table_ptr() -> *mut Table {
     g.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_peer_proc(slot: usize, pid: i32, task: i32, cred: Option<Cred>) {
+    let t = table_ptr();
+    if t.is_null() || slot >= kMaxProcs {
+        return;
+    }
+    // SAFETY: test-only helper serialized by shm::TEST_LOCK.
+    unsafe {
+        let p = addr_of_mut!((*t).procs[slot]);
+        match cred {
+            Some(c) => {
+                (*p).used = true;
+                (*p).pid = pid;
+                (*p).task = task;
+                (*p).cred = c;
+            }
+            None => {
+                (*p).used = false;
+                (*p).pid = 0;
+                (*p).task = -1;
+            }
+        }
+    }
 }
 
 #[inline]
@@ -639,7 +767,7 @@ unsafe fn set_comm(p: *mut Proc, full_path: &CStr) {
 }
 
 #[cfg(test)]
-fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
+pub(crate) fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
     publish_exec(path, uuid, ExecArgs::capture([]), replacing);
 }
 
@@ -1685,6 +1813,10 @@ pub fn init_first(pid: i32) {
         (*t).springboard_guard.store(u32::from(guard), Ordering::Relaxed);
         (*t).pressure_note.store(PRESSURE_NORMAL, Ordering::SeqCst);
         (*t).mem_level.store(80, Ordering::SeqCst); // until the first pressure look, as this level always answered
+        (*t).panel_hidden.store(false, Ordering::Relaxed);
+        (*t).panel_vis_state.store((1u32 << 1) | 1u32, Ordering::Relaxed);
+        (*t).panel_vis_wake.store(0, Ordering::Relaxed);
+        shm::set_spin_suppressed(core::ptr::addr_of!((*t).panel_hidden));
         shared_slot(c"personas", 32 * 1024);
         shared_slot(c"fileports", 64 * 1024);
         shared_slot(c"audit", 16 * 1024);
@@ -2653,9 +2785,11 @@ pub fn pressure_note() -> u32 {
 }
 
 fn protected_daemon(path: &[u8]) -> bool {
-    const kProtectedPaths: [&[u8]; 4] = [
+    const kProtectedPaths: [&[u8]; 6] = [
         b"/usr/libexec/idroid-installd",
         b"/usr/libexec/idroid-dns",
+        b"/usr/libexec/idroid-anisetted",
+        b"/usr/libexec/idroid-nacd",
         b"/usr/libexec/cameracaptured",
         b"/usr/libexec/ikernel-gpsd",
     ];
@@ -2671,7 +2805,7 @@ fn protected_daemon(path: &[u8]) -> bool {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    const kCore: [&[u8]; 44] = [
+    const kCore: [&[u8]; 46] = [
         b"launchd",
         b"SpringBoard",
         b"backboardd",
@@ -2713,6 +2847,8 @@ fn protected_daemon(path: &[u8]) -> bool {
         b"checkerboard",
         b"idroid-installd",
         b"idroid-dns",
+        b"idroid-anisetted",
+        b"idroid-nacd",
         b"cameracaptured",
         b"ikernel-gpsd",
         // Its packet pumps carry the utun sockets it hands to other daemons.
@@ -6902,6 +7038,77 @@ pub(crate) mod tests {
         exec();
         assert_eq!(words(), [4, 1, 2, 0, 0]);
         g_self.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn task_for_pid_checks_guest_uid_and_task_name_cannot_control_the_target() {
+        use crate::gen::{M_pid_for_task, M_task_for_pid, M_task_name_for_pid};
+        use crate::mig::Kobj;
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init_first(1);
+        let child = ipc::task_create_for_spawn(42, 0);
+        assert!(child > 0);
+        // SAFETY: the test owns the two fresh process slots and the guest output page.
+        unsafe {
+            let p = addr_of_mut!((*table_ptr()).procs[1]);
+            (*p).used = true;
+            (*p).pid = 42;
+            (*p).task = child;
+            (*self_ptr()).cred.euid = 501;
+        }
+        let page = vm::test_guest_page();
+        let mut c = Ctx { uc: null_mut(), th: null_mut() };
+        let mut call = |trap, arg: u32| {
+            // SAFETY: this test holds the shared-memory lock and owns the guest page.
+            unsafe { (page as *mut u32).write(u32::MAX) };
+            let args =
+                if trap == M_pid_for_task { [arg as u64, page, 0] } else { [ipc::kTaskName as u64, arg as u64, page] };
+            let status = crate::mach::mach(&mut c, trap, &args);
+            // SAFETY: same private test page.
+            (status, unsafe { (page as *const u32).read() })
+        };
+        assert_eq!(call(M_task_for_pid, 1), (0, ipc::kTaskName));
+        assert_eq!(call(M_task_for_pid, 42), (5, 0));
+        // a69b6d58: non-root (501) cannot name a root (0/0) target task.
+        assert_eq!(call(M_task_name_for_pid, 42), (5, 0));
+        // With matching euid/ruid, task_name_for_pid succeeds while task_for_pid still denies.
+        // SAFETY: only this test accesses the guest credentials.
+        unsafe {
+            let p = addr_of_mut!((*table_ptr()).procs[1]);
+            (*p).cred.euid = 501;
+            (*p).cred.ruid = 501;
+            (*self_ptr()).cred.ruid = 501;
+        }
+        assert_eq!(call(M_task_for_pid, 42), (5, 0));
+        let (rc, name) = call(M_task_name_for_pid, 42);
+        assert_eq!(rc, 0);
+        assert_eq!(ipc::kobject_of(name, None), Kobj::kTaskName);
+        assert_eq!(call(M_pid_for_task, name), (0, 42));
+        let mut special = 0;
+        assert_eq!(ipc::special_port_get(child, 3, &mut special), 0);
+        assert_eq!(special, name);
+        assert_eq!(ipc::port_deallocate(special), 0);
+        assert_eq!(ipc::port_deallocate(name), 0);
+        assert_eq!(ipc::kobject_of(name, None), Kobj::kNone);
+        // SAFETY: only this test accesses the guest credentials.
+        unsafe { (*self_ptr()).cred.euid = 0 };
+        let (rc, control) = call(M_task_for_pid, 42);
+        assert_eq!(rc, 0);
+        assert_eq!(ipc::kobject_of(control, None), Kobj::kTask);
+        assert_eq!(call(M_pid_for_task, control), (0, 42));
+        for pid in [-1, 43] {
+            assert_eq!(ipc::task_port_name(child, pid), 0);
+            assert_eq!(ipc::task_name_port_name(child, pid), 0);
+        }
+        let restricted = ipc::task_name_port_name(child, 42);
+        ipc::task_destroy(child, 42);
+        assert_eq!(ipc::task_create_for_spawn(43, 0), child);
+        assert_eq!(call(M_task_for_pid, 42), (5, 0));
+        assert_eq!(call(M_task_name_for_pid, 42), (5, 0));
+        assert_eq!(call(M_pid_for_task, restricted).0, 5);
+        assert_eq!(call(M_pid_for_task, control).0, 5);
     }
 
     #[test]

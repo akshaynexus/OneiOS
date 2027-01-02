@@ -31,7 +31,7 @@ index bb5da2e23017f9e918eef399d1906a1346e3aad5..f4d2ce04997982086aeeea713329c051
 +                        .unwrap();
 +                }
                  enc.end_encoding();
-                 run(name, &cmd);
+                 ran(name, &cmd);
                  let contents = buffer.contents().unwrap();
 @@ -117,7 +119,7 @@ pub(crate) mod on_device {
                      .flat_map(|r| &r[..SIDE as usize * 16])

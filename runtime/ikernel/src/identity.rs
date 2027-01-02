@@ -84,8 +84,15 @@ impl Identity {
 }
 
 static IDENTITY: Global<Identity> = Global::new(Identity::new());
+static OS_RELEASE: Global<[u8; 16]> = Global::new(c_array(b"27.2.0"));
 static LOADED: Once = Once::new();
 static SCALE: AtomicU32 = AtomicU32::new(3);
+
+fn parse_os_release(kern_version: &[u8]) -> Option<&[u8]> {
+    let tail = kern_version.strip_prefix(b"Darwin Kernel Version ")?;
+    let end = tail.iter().take_while(|b| b.is_ascii_digit() || **b == b'.').count();
+    (end > 0).then_some(&tail[..end.min(15)])
+}
 
 fn set(dst: &mut [u8], value: &CStr) {
     copy_cstr(dst, value.to_bytes());
@@ -150,6 +157,10 @@ pub fn get() -> &'static Identity {
             }
         }
 
+        if let Some(rel) = parse_os_release(id.kern_version().to_bytes()) {
+            // SAFETY: single-threaded inside LOADED.call_once before os_release() reads it.
+            copy_cstr(unsafe { &mut *OS_RELEASE.get() }, rel);
+        }
         if id.panel_width == 0 || id.panel_height == 0 || id.panel_ppi == 0 {
             let phone = Identity::new();
             id.panel_width = phone.panel_width;
@@ -293,4 +304,34 @@ pub fn mac() -> bool {
 
 pub fn ios() -> bool {
     phone() || get().machine.starts_with(b"iPad")
+}
+
+/// kern.osrelease: the release that kern_version names (e.g. "27.2.0" or "24.6.0").
+pub fn os_release() -> &'static CStr {
+    let _ = get();
+    // SAFETY: populated once inside LOADED.call_once in get().
+    cbuf(unsafe { &*OS_RELEASE.get() })
+}
+
+fn major_version(version: &[u8]) -> u32 {
+    let end = version.iter().take_while(|b| b.is_ascii_digit()).count();
+    core::str::from_utf8(&version[..end]).ok().and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// Whether the root is an older iOS generation than iOS 27 (e.g. iOS 18.6.2).
+pub fn older() -> bool {
+    ios() && major_version(get().os_version().to_bytes()) < 27
+}
+
+#[test]
+fn parses_kernel_release_and_major_version() {
+    assert_eq!(
+        parse_os_release(b"Darwin Kernel Version 24.6.0: Tue Jul 15 21:00:00 PDT 2025; root:xnu"),
+        Some(b"24.6.0".as_slice())
+    );
+    assert_eq!(parse_os_release(b"something else"), None);
+    assert_eq!(major_version(b"18.6.2"), 18);
+    assert_eq!(major_version(b"27.2.1"), 27);
+    assert_eq!(os_release(), c"27.2.0");
+    assert!(!older());
 }

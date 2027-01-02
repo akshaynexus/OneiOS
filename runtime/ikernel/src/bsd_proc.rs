@@ -771,8 +771,8 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
             Sys::ok(0)
         }
         8 => proc::dirty_control(pid, flavor, a[3] as u32),
-        // SETCONTROL, SET_DYLD_IMAGES, UDATA_INFO
-        5 | 0xf | 0xe => Sys::ok(0),
+        // SETCONTROL, UDATA_INFO (15 / 0xf is handled above)
+        5 | 0xe => Sys::ok(0),
         _ => {
             ilog!(kMissing, "proc_info call %d flavor %d", call, flavor);
             Sys::fail(d::ENOTSUP_)

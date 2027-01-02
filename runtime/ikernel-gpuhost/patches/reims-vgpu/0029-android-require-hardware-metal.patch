@@ -6,11 +6,16 @@ Subject: [PATCH] Android: require hardware Vulkan for automatic Metal sessions
 Filter the render candidates before device selection when the host requests
 hardware Metal. Signal success only after rt creates the device.
 
+---
+ crates/reims-vgpu-c/src/window.rs                  |  7 +++
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 63 +++++++++++++++++++++-
+ 2 files changed, 68 insertions(+), 2 deletions(-)
+
 diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
-index eec72e17007a97e22e0da3dad0cb8c5c2dfb36bd..2c077e2942901261f0fe87752618e196db0db340 100644
+index 21ef36b..a8d7ac6 100644
 --- a/crates/reims-vgpu-c/src/window.rs
 +++ b/crates/reims-vgpu-c/src/window.rs
-@@ -404,6 +404,13 @@ pub extern "C" fn rvg_android_set_kms_draw(callback: extern "C" fn(u32)) -> bool
+@@ -388,6 +388,13 @@ pub extern "C" fn rvg_android_set_kms_draw(callback: extern "C" fn(u32)) -> bool
      reims_vgpu_vulkan::swapchain::KMS_DRAW.set(callback).is_ok()
  }
 
@@ -25,10 +30,10 @@ index eec72e17007a97e22e0da3dad0cb8c5c2dfb36bd..2c077e2942901261f0fe87752618e196
  #[cfg(target_os = "android")]
  #[unsafe(no_mangle)]
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index e2aefaa446bcaac7db8a6e90fa554d4d8de68ae4..5723cb0ad2c444e36b08c1d1a01b30fea032e645 100644
+index 018d201..20e9570 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2839,9 +2839,49 @@ fn turnip(driver: vk::DriverId) -> bool {
+@@ -1365,9 +1365,49 @@ fn turnip(driver: vk::DriverId) -> bool {
      driver == vk::DriverId::MESA_TURNIP
  }
 
@@ -79,8 +84,8 @@ index e2aefaa446bcaac7db8a6e90fa554d4d8de68ae4..5723cb0ad2c444e36b08c1d1a01b30fe
 
      #[test]
      fn pressure_policy_follows_the_driver() {
-@@ -2858,6 +2898,8 @@ mod compiler_tests {
- /// on there ([`RtForms`]), then, at warn, the library's build and the device's Shared memory type
+@@ -1386,6 +1426,8 @@ mod compiler_tests {
+ /// there ([`RtForms`]), then, at warn, the library's build and the device's Shared memory type
  /// ([`BuildLine`]).
  pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDevice>, Unopened> {
 +    #[cfg(target_os = "android")]
@@ -88,7 +93,7 @@ index e2aefaa446bcaac7db8a6e90fa554d4d8de68ae4..5723cb0ad2c444e36b08c1d1a01b30fe
      let instance = crate::os::rt_instance(&crate::os::rt_instance_extensions())?;
      let listed = instance.physical_devices()?;
      let (_, raw) = instance.raw();
-@@ -2870,7 +2912,6 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -1398,7 +1440,6 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
              .map(|name| name.to_string_lossy().into_owned())
              .unwrap_or_default();
          match physical.check() {
@@ -96,7 +101,7 @@ index e2aefaa446bcaac7db8a6e90fa554d4d8de68ae4..5723cb0ad2c444e36b08c1d1a01b30fe
              Err(why) => {
                  let mut driver = vk::PhysicalDeviceDriverProperties::default();
                  let mut asked = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
-@@ -2879,6 +2920,20 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -1407,6 +1448,20 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
                  unsafe { raw.get_physical_device_properties2(physical.raw(), &mut asked) };
                  below.push(below_floor_line(&name, driver.driver_id, &why));
              }
@@ -117,8 +122,8 @@ index e2aefaa446bcaac7db8a6e90fa554d4d8de68ae4..5723cb0ad2c444e36b08c1d1a01b30fe
          }
      }
      for line in &below {
-@@ -2958,6 +3013,10 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
-     let device = rt::Device::new(physical, options)?;
+@@ -1503,6 +1558,10 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     crate::os::give_wake_slice(SUBMIT_THREAD);
      #[cfg(target_os = "android")]
      {
 +        if strict {

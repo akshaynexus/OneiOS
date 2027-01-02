@@ -119,12 +119,19 @@ struct HidDeviceMotionEvent {
 }
 const _: () = assert!(core::mem::size_of::<HidDeviceMotionEvent>() == 116);
 
+// Idle ReportInterval threshold (us) matching MotionAxes.IDLE_US: only idle-rate
+// DeviceMotion subscriptions allow stationary FastPath retention.
+const kDeviceMotionIdleUs: u32 = 200_000;
+
 // The latest device motion, for the FastPath clients of every process (shared memory, made
 // before the first fork). time_ns: when, on the host's monotonic clock.
 #[repr(C)]
 struct LatestMotion {
     lock: shm::Lock,
     time_ns: u64,
+    timestamp_floor: u64,
+    stationary: bool,
+    stationary_source: u32,
     event: HidDeviceMotionEvent,
 }
 static g_latest_motion: Global<*mut LatestMotion> = Global::new(core::ptr::null_mut());
@@ -4816,6 +4823,9 @@ fn swap_release_on() -> bool {
 /// What a port of a swap's state names, from its kernel object (`kind`, `data`): a GPU shared
 /// event's host name, a semaphore of the caller's (release only, `extended`), or 0: none.
 fn classify_swap_port(port: u32, kind: Kobj, data: u64, signal: bool, extended: bool) -> u64 {
+    if kind == Kobj::kIoSurface {
+        return iosurface::event_name(data as u32);
+    }
     if kind == Kobj::kIoConnect && data & gpu::kEventPortTag != 0 {
         return data & !gpu::kEventPortTag;
     }
@@ -5725,6 +5735,16 @@ fn hid_enqueue(d: &HidService, data: &[u8]) {
     if d.queue.is_null() || d.notify_port == 0 {
         return;
     }
+    let mut older_buf = [0u8; 2048];
+    let data = if identity::older() {
+        let n = hid_report_ios18(data, &mut older_buf);
+        if n == 0 {
+            return;
+        }
+        &older_buf[..n]
+    } else {
+        data
+    };
     let size = data.len() as u32;
     let entry = size + 4;
     // SAFETY: d.queue is a kHidQueueBytes-byte guest mapping laid out as IODataQueueMemory.
@@ -5862,6 +5882,155 @@ struct HidPointerEventData {
     pad: u32,
 }
 const _: () = assert!(core::mem::size_of::<HidPointerEventData>() == 48);
+
+// iOS 18's IOKit uses 16.16 fixed point for digitizer and pointer coordinates and a single
+// header for the whole report instead of one header per event.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidDigitizerEventData18 {
+    size: u32,
+    type_: u32,
+    options: u32,
+    depth: u8,
+    reserved: [u8; 3],
+    x: i32,
+    y: i32,
+    z: i32,
+    transducer_index: u32,
+    transducer_type: u32,
+    identity: u32,
+    event_mask: u32,
+    child_event_mask: u32,
+    button_mask: u32,
+    tip_pressure: i32,
+    barrel_pressure: i32,
+    twist: i32,
+    orientation_type: u32,
+    quality: i32,
+    density: i32,
+    irregularity: i32,
+    major_radius: i32,
+    minor_radius: i32,
+    accuracy: i32,
+    generation: u32,
+    will_update_mask: u32,
+    did_update_mask: u32,
+}
+const _: () = assert!(core::mem::size_of::<HidDigitizerEventData18>() == 104);
+const _: () = assert!(core::mem::offset_of!(HidDigitizerEventData18, transducer_index) == 0x1c);
+const _: () = assert!(core::mem::offset_of!(HidDigitizerEventData18, orientation_type) == 0x40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidPointerEventData18 {
+    size: u32,
+    type_: u32,
+    options: u32,
+    depth: u8,
+    reserved: [u8; 3],
+    x: i32,
+    y: i32,
+    z: i32,
+    button_mask: u32,
+}
+const _: () = assert!(core::mem::size_of::<HidPointerEventData18>() == 32);
+
+fn hid_report_ios18(input: &[u8], out: &mut [u8]) -> usize {
+    let hdr_len = core::mem::size_of::<HidEventHeader>();
+    if input.len() < hdr_len || out.len() < hdr_len {
+        return 0;
+    }
+    // SAFETY: HidEventHeader is packed Copy and input.len() >= hdr_len.
+    let h: HidEventHeader = unsafe { core::ptr::read_unaligned(input.as_ptr().cast()) };
+    out[..hdr_len].copy_from_slice(&input[..hdr_len]);
+    let fixed = |v: f64| -> i32 {
+        if v.is_finite() {
+            (v * 65536.0).clamp(-2147483648.0, 2147483647.0) as i32
+        } else {
+            0
+        }
+    };
+    let mut from = 0usize;
+    let mut to = hdr_len;
+    for _ in 0..h.event_count {
+        from += hdr_len;
+        if from + 8 > input.len() {
+            return 0;
+        }
+        let ev_size = u32::from_ne_bytes(input[from..from + 4].try_into().unwrap()) as usize;
+        let ev_type = u32::from_ne_bytes(input[from + 4..from + 8].try_into().unwrap());
+        if ev_size < 8 || ev_size > input.len() - from {
+            return 0;
+        }
+        if ev_type == 11 && ev_size == core::mem::size_of::<HidDigitizerEventData>() {
+            // SAFETY: ev_size matches HidDigitizerEventData.
+            let d: HidDigitizerEventData = unsafe { core::ptr::read_unaligned(input.as_ptr().add(from).cast()) };
+            let conv = HidDigitizerEventData18 {
+                size: core::mem::size_of::<HidDigitizerEventData18>() as u32,
+                type_: d.type_,
+                options: d.options,
+                depth: d.depth,
+                reserved: [0; 3],
+                x: fixed(d.x),
+                y: fixed(d.y),
+                z: fixed(d.z),
+                transducer_index: d.transducer_index,
+                transducer_type: d.transducer_type,
+                identity: d.identity,
+                event_mask: d.event_mask,
+                child_event_mask: d.child_event_mask,
+                button_mask: d.button_mask,
+                tip_pressure: fixed(d.tip_pressure),
+                barrel_pressure: fixed(d.barrel_pressure),
+                twist: fixed(d.twist),
+                orientation_type: d.orientation_type,
+                quality: fixed(d.quality),
+                density: fixed(d.density),
+                irregularity: fixed(d.irregularity),
+                major_radius: fixed(d.major_radius),
+                minor_radius: fixed(d.minor_radius),
+                accuracy: fixed(d.accuracy),
+                generation: d.generation,
+                will_update_mask: d.will_update_mask,
+                did_update_mask: d.did_update_mask,
+            };
+            let bytes = as_bytes(&conv);
+            if bytes.len() > out.len() - to {
+                return 0;
+            }
+            out[to..to + bytes.len()].copy_from_slice(bytes);
+            to += bytes.len();
+        } else if ev_type == 17 && ev_size == core::mem::size_of::<HidPointerEventData>() {
+            // SAFETY: ev_size matches HidPointerEventData.
+            let p: HidPointerEventData = unsafe { core::ptr::read_unaligned(input.as_ptr().add(from).cast()) };
+            let conv = HidPointerEventData18 {
+                size: core::mem::size_of::<HidPointerEventData18>() as u32,
+                type_: p.type_,
+                options: p.options,
+                depth: p.depth,
+                reserved: [0; 3],
+                x: fixed(p.x),
+                y: fixed(p.y),
+                z: fixed(p.z),
+                button_mask: p.button_mask,
+            };
+            let bytes = as_bytes(&conv);
+            if bytes.len() > out.len() - to {
+                return 0;
+            }
+            out[to..to + bytes.len()].copy_from_slice(bytes);
+            to += bytes.len();
+        } else {
+            if ev_size > out.len() - to {
+                return 0;
+            }
+            out[to..to + ev_size].copy_from_slice(&input[from..from + ev_size]);
+            to += ev_size;
+        }
+        from += ev_size;
+    }
+    to
+}
 
 const kHidOptAbsolute: u32 = 1;
 
@@ -6448,7 +6617,8 @@ fn motion_window_ns(interval_us: Option<u32>) -> u64 {
 fn copy_latest_motion(cn_node: c_int, fast_path: *mut u32) {
     let Some(m) = motion_sensor_of_node(cn_node) else { return };
     let now = now_ns();
-    let window = motion_window_ns(hostlink::sensor_interval_of(m.sensor));
+    let rate_us = hostlink::sensor_interval_of(m.sensor);
+    let window = motion_window_ns(rate_us);
     let fresh = |at: u64| at != 0 && now.saturating_sub(at) < window;
     let put = |event: Option<&[u8]>| {
         // SAFETY: the caller retains the kFastPathBytes mapping; both events are far smaller.
@@ -6469,21 +6639,44 @@ fn copy_latest_motion(cn_node: c_int, fast_path: *mut u32) {
         } else {
             let latest = *g_latest_motion.get();
             let _hold = shm::Hold::new(&(*latest).lock);
-            let event = fresh((*latest).time_ns).then_some((*latest).event);
+            let is_fresh = fresh((*latest).time_ns);
+            let retain_stationary =
+                (*latest).time_ns != 0 && (*latest).stationary && rate_us.is_some_and(|r| r >= kDeviceMotionIdleUs);
+            let event = if is_fresh || retain_stationary {
+                let mut ev = (*latest).event;
+                if !is_fresh {
+                    let cur_mach = commpage::absolute_time().max((*latest).timestamp_floor);
+                    if cur_mach > ev.h.timestamp {
+                        ev.h.timestamp = cur_mach;
+                    }
+                    (*latest).timestamp_floor = ev.h.timestamp;
+                } else if ev.h.timestamp < (*latest).timestamp_floor {
+                    ev.h.timestamp = (*latest).timestamp_floor;
+                }
+                Some(ev)
+            } else {
+                None
+            };
             put(event.as_ref().map(|e| as_bytes(e)));
         }
     }
 }
 
-fn device_motion_from_host(st: &mut HidState, node: c_int, m: &[f32; 18], time_ns: u64) {
-    let ts = mach_time_of(&mut st.device_motion_floor, time_ns);
+fn device_motion_from_host(
+    st: &mut HidState,
+    node: c_int,
+    m: &[f32; 18],
+    time_ns: u64,
+    stationary: bool,
+    source: c_int,
+) {
     let mut report = DeviceMotionReport { version: 3, status_high: 1, ..Default::default() };
     report.attitude.copy_from_slice(&m[0..4]);
     report.rotation_rate.copy_from_slice(&m[4..7]);
     report.user_acceleration.copy_from_slice(&m[7..10]);
-    let e = HidDeviceMotionEvent {
+    let mut e = HidDeviceMotionEvent {
         h: HidEventHeader {
-            timestamp: ts,
+            timestamp: 0,
             sender: g_nodes()[node as usize].id,
             options: 1,
             attribute_length: 0,
@@ -6503,9 +6696,16 @@ fn device_motion_from_host(st: &mut HidState, node: c_int, m: &[f32; 18], time_n
     // SAFETY: g_latest_motion is allocated in shared memory by init() before the first fork.
     unsafe {
         let lm = *g_latest_motion.get();
-        let _hold = shm::Hold::new(&(*lm).lock);
-        (*lm).time_ns = sample_time(time_ns);
-        (*lm).event = e;
+        if !lm.is_null() {
+            let _hold = shm::Hold::new(&(*lm).lock);
+            e.h.timestamp = mach_time_of(&mut (*lm).timestamp_floor, time_ns);
+            (*lm).time_ns = sample_time(time_ns);
+            (*lm).stationary = stationary;
+            (*lm).stationary_source = if stationary { source as u32 } else { 0 };
+            (*lm).event = e;
+        } else {
+            e.h.timestamp = mach_time_of(&mut st.device_motion_floor, time_ns);
+        }
     }
     for h in &st.hid {
         if h.node == node {
@@ -6710,6 +6910,20 @@ fn motion_sensor_of_node(node: c_int) -> Option<&'static MotionSensor> {
 // Sets how often a motion service's clients want samples, and says how often its sensor then runs.
 fn set_motion_interval(m: &MotionSensor, us: u32) -> u32 {
     let Some(i) = kCompassUsages.iter().position(|&u| u == m.usage && m.sensor == hostlink::kCompassMotion) else {
+        if m.sensor == hostlink::kDeviceMotion {
+            // SAFETY: g_latest_motion is allocated in shared memory by init() before the first fork.
+            let lm = unsafe { *g_latest_motion.get() };
+            if !lm.is_null() {
+                let prev = hostlink::sensor_interval_of(m.sensor);
+                if us == 0 || us < kDeviceMotionIdleUs || prev != Some(us) {
+                    // SAFETY: lm is a live shared LatestMotion.
+                    unsafe {
+                        let _hold = shm::Hold::new(&(*lm).lock);
+                        (*lm).stationary = false;
+                    }
+                }
+            }
+        }
         hostlink::sensor_interval(m.sensor, us);
         return us;
     };
@@ -6809,6 +7023,16 @@ fn input_from_host(in_: &hostlink::Input) {
     }
     let mut st = hid_lock();
     if in_.kind == hostlink::input::kDisconnected {
+        // SAFETY: g_latest_motion is allocated in shared memory by init() before the first fork.
+        let lm = unsafe { *g_latest_motion.get() };
+        if !lm.is_null() {
+            unsafe {
+                let _hold = shm::Hold::new(&(*lm).lock);
+                if (*lm).stationary && (*lm).stationary_source == in_.source as u32 {
+                    (*lm).stationary = false;
+                }
+            }
+        }
         if st.stylus.in_range && st.stylus.source == in_.source {
             if let Some(s_idx) = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageStylus) {
                 stylus_from_host(&mut st, s_idx, environment_hid::StylusSample::default(), true, 0);
@@ -7020,7 +7244,14 @@ fn input_from_host(in_: &hostlink::Input) {
         let node =
             *st.device_motion_node.get_or_insert_with(|| hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion));
         if node >= 0 {
-            device_motion_from_host(&mut st, node, &in_.motion, in_.time_ns);
+            device_motion_from_host(
+                &mut st,
+                node,
+                &in_.motion,
+                in_.time_ns,
+                (in_.b & hostlink::kDeviceMotionStationary) != 0,
+                in_.source,
+            );
         }
     } else if in_.kind == hostlink::input::kCompassMotion {
         compass_motion_from_host(&mut st, &in_.motion, in_.b, in_.time_ns);
@@ -7949,6 +8180,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             if rq.id == 2873 || rq.id == 2880 {
                 out.ports.push(object_port(found.first().copied().unwrap_or(-1)));
+            } else if found.is_empty() {
+                // No iterator where nothing matches, as XNU: clients take one as "the device is there".
+                out.ports.push(0);
             } else {
                 out.ports.push(iterator_port(found));
             }
@@ -9147,6 +9381,67 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 };
                 obytes[..2].copy_from_slice(&role.to_le_bytes());
                 inband_out = 2;
+            } else if cls == b"AppleAPFSContainer" && matches!(selector, 13 | 14 | 19 | 55) {
+                let container = &g_nodes()[cn.node as usize];
+                let has_volume = |idx: u32| apfs_members(g_nodes(), container).nth(idx as usize).is_some();
+                match selector {
+                    19 => {
+                        // APFSVolumeGetVEKState: 4-byte 0-based volume index -> 2-byte VEK state (0 = unencrypted).
+                        if inband.len() < 4 || inband_out < 2 {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        let idx = u32::from_le_bytes(inband[0..4].try_into().unwrap());
+                        if !has_volume(idx) {
+                            out.ret = kIOReturnNotFound;
+                            return true;
+                        }
+                        obytes[..2].copy_from_slice(&0u16.to_le_bytes());
+                        inband_out = 2;
+                    }
+                    55 => {
+                        // APFSVolumeListUUIDsOfUnlockRecords count query: 4-byte vol_index -> u64 count (0).
+                        if inband.len() < 4 || inband_out < 8 {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        let idx = u32::from_le_bytes(inband[0..4].try_into().unwrap());
+                        if !has_volume(idx) {
+                            out.ret = kIOReturnNotFound;
+                            return true;
+                        }
+                        obytes[..8].copy_from_slice(&0u64.to_le_bytes());
+                        inband_out = 8;
+                    }
+                    14 => {
+                        // APFSVolumeListUUIDsOfUnlockRecords UUID list query: 8-byte header -> u64 count (0).
+                        if inband.len() < 8 || inband_out < 8 {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        let idx = u32::from_le_bytes(inband[0..4].try_into().unwrap());
+                        if !has_volume(idx) {
+                            out.ret = kIOReturnNotFound;
+                            return true;
+                        }
+                        obytes[..8].copy_from_slice(&0u64.to_le_bytes());
+                        inband_out = 8;
+                    }
+                    _ => {
+                        // APFSVolumeGetUnlockRecord (selector 13): 24-byte header -> unix_err(ENOENT) (0x0000c002).
+                        if inband.len() < 24 {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        let idx = u32::from_le_bytes(inband[0..4].try_into().unwrap());
+                        if !has_volume(idx) {
+                            out.ret = kIOReturnNotFound;
+                            return true;
+                        }
+                        out.ret = 0x0000c002;
+                        return true;
+                    }
+                }
             } else if cls == b"AppleAPFSContainer" && selector == 44 {
                 match apfs_group(g_nodes(), &g_nodes()[cn.node as usize], &inband, &mut obytes) {
                     Ok(length) => inband_out = length,
@@ -9446,7 +9741,6 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                                 return true;
                             }
                             ool_written = reply.len() as u64;
-                            inband_out = 0;
                             reply = Vec::new();
                         } else if reply.len() > inband_out as usize {
                             out.ret = kIOReturnNoSpace;
@@ -13010,4 +13304,43 @@ fn kgsl_samples_round_and_expire_at_idle() {
     assert_eq!(sample_gpu_utilization(&mut st, 2_300_000_000, true, || Some("50 100\n".into())), 50);
     // Valid 0/total drops immediately to 0.
     assert_eq!(sample_gpu_utilization(&mut st, 2_600_000_000, true, || Some("0 100\n".into())), 0);
+}
+
+#[test]
+fn ios18_hid_report_converts_digitizer_and_pointer_and_empty_match_returns_null_port() {
+    // ca32bf59: digitizer 160 -> 104 bytes, pointer 48 -> 32 bytes, 16.16 fixed point.
+    let hdr = HidEventHeader { timestamp: 123, sender: 456, options: 1, attribute_length: 0, event_count: 1 };
+    let dig = HidDigitizerEventData {
+        size: core::mem::size_of::<HidDigitizerEventData>() as u32,
+        type_: 11,
+        x: 0.5,
+        y: 0.25,
+        tip_pressure: 1.0,
+        ..Default::default()
+    };
+    let mut input = Vec::new();
+    input.extend_from_slice(as_bytes(&hdr));
+    input.extend_from_slice(as_bytes(&dig));
+    let mut out = [0u8; 256];
+    let n = hid_report_ios18(&input, &mut out);
+    assert_eq!(n, core::mem::size_of::<HidEventHeader>() + core::mem::size_of::<HidDigitizerEventData18>());
+    let conv: HidDigitizerEventData18 =
+        unsafe { core::ptr::read_unaligned(out[core::mem::size_of::<HidEventHeader>()..].as_ptr().cast()) };
+    assert_eq!((conv.size, conv.type_, conv.x, conv.y, conv.tip_pressure), (104, 11, 32768, 16384, 65536));
+
+    // f62c0416: IOServiceGetMatchingServices (2804) returns MACH_PORT_NULL (0) when nothing matches.
+    let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    shm::init();
+    ipc::init(1);
+    let mut payload = Vec::new();
+    let xml = b"<dict><key>IOProviderClass</key><string>NonExistentDeviceXYZ</string></dict>\0";
+    payload.extend_from_slice(&0u32.to_ne_bytes()); // MIG c_string offset
+    payload.extend_from_slice(&(xml.len() as u32).to_ne_bytes());
+    payload.extend_from_slice(xml);
+    let rq =
+        crate::mig::Request { id: 2804, data: payload.as_ptr(), data_size: payload.len() as u32, ..Default::default() };
+    let mut reply = crate::mig::ReplySpec::default();
+    assert!(serve(Kobj::kIoMain, &rq, &mut reply));
+    assert_eq!(reply.ret, 0);
+    assert_eq!(reply.ports, [0]);
 }

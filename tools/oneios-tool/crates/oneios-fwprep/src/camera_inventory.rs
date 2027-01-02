@@ -133,6 +133,7 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
         lens_f_number: optical("aperture")?,
         has_auto_focus: diopters.map(|d| d > 0.0),
         minimum_focus_distance_mm,
+        optical_zoom_max: 0.0,
         telephoto: TelephotoRoute::Standard,
     };
     Ok(Record { role, id, parent, logical, lens })

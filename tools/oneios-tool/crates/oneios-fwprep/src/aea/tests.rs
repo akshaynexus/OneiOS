@@ -63,15 +63,14 @@ fn get_private_key_falls_back_to_ipv4_after_reset() {
 
     let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_cb = Arc::clone(&seen);
-    let resolve: &'static (dyn Fn(&str, &str, u16) -> io::Result<Vec<SocketAddr>> + Sync) =
-        Box::leak(Box::new(move |network: &str, _host: &str, _port: u16| {
-            seen_cb.lock().unwrap().push(network.to_string());
-            if network == "tcp" {
-                Ok(vec![reset_addr])
-            } else {
-                Ok(vec![ok_addr])
-            }
-        }));
+    let resolve: &'static FcsResolveFn = Box::leak(Box::new(move |network: &str, _host: &str, _port: u16| {
+        seen_cb.lock().unwrap().push(network.to_string());
+        if network == "tcp" {
+            Ok(vec![reset_addr])
+        } else {
+            Ok(vec![ok_addr])
+        }
+    }));
     let dial = FcsDial { resolve, retry_delay: Duration::ZERO };
 
     let url = format!("http://{ok_addr}/key");
@@ -91,18 +90,17 @@ fn get_private_key_retries_dual_stack_on_ipv6_only_transient_failure() {
     let calls = Arc::new(AtomicUsize::new(0));
     let seen_cb = Arc::clone(&seen);
     let calls_cb = Arc::clone(&calls);
-    let resolve: &'static (dyn Fn(&str, &str, u16) -> io::Result<Vec<SocketAddr>> + Sync) =
-        Box::leak(Box::new(move |network: &str, _host: &str, _port: u16| {
-            let n = calls_cb.fetch_add(1, Ordering::SeqCst) + 1;
-            seen_cb.lock().unwrap().push(network.to_string());
-            if n == 1 {
-                return Err(io::Error::other("temporary reset"));
-            }
-            if network == "tcp4" {
-                return Err(io::Error::other("network is unreachable"));
-            }
-            Ok(vec![ok_addr])
-        }));
+    let resolve: &'static FcsResolveFn = Box::leak(Box::new(move |network: &str, _host: &str, _port: u16| {
+        let n = calls_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        seen_cb.lock().unwrap().push(network.to_string());
+        if n == 1 {
+            return Err(io::Error::other("temporary reset"));
+        }
+        if network == "tcp4" {
+            return Err(io::Error::other("network is unreachable"));
+        }
+        Ok(vec![ok_addr])
+    }));
     let dial = FcsDial { resolve, retry_delay: Duration::ZERO };
 
     let url = format!("http://{ok_addr}/key");

@@ -10,7 +10,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::cache::{discard_cache_file, host_options, is_cache_file_name, patch_cache, prepare_cache_file};
+use crate::cache::{discard_cache_file, host_options, is_cache_file_name, patch_cache, prepare_cache_file, Options};
 use crate::data::prepare_data;
 use crate::flags::FlagSet;
 use crate::image::{
@@ -39,6 +39,8 @@ pub const APP_CRYPTEX_IMAGE: &str = "141-08824-252.dmg";
 pub const APP_CRYPTEX_SIZE: u64 = 16_777_216;
 
 pub const PHONE_DEVICE: &str = "iPhone14,7";
+pub const PHONE18_DEVICE: &str = "iPhone14,7@18.6.2";
+pub const PHONE18_BUILD: &str = "22G100";
 pub const PHONE_V54_DEVICE: &str = "iPhone18,2";
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
 
@@ -103,6 +105,18 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             device_tree: DEVICE_TREE,
             device_tree_size: DEVICE_TREE_SIZE,
         }),
+        // iOS 18.6.2 (22G100), the last iOS 18 for iPhone14,7 (iDroid #6238).
+        PHONE18_DEVICE => Some(FirmwareSet {
+            ipsw_size: 9_178_153_651,
+            system_image: "043-19442-102.dmg.aea",
+            system_size: 6_979_321_856,
+            cryptex_image: "043-19195-102.dmg.aea",
+            cryptex_size: 1_677_721_600,
+            app_cryptex_image: "043-18958-102.dmg",
+            app_cryptex_size: 16_777_216,
+            device_tree: DEVICE_TREE,
+            device_tree_size: 50_862,
+        }),
         // iPhone 17 Pro Max (V54AP): iOS 27.2.1 (24B156), OneiOS's S24 Ultra target.
         PHONE_V54_DEVICE => Some(FirmwareSet {
             ipsw_size: 13_155_803_124,
@@ -165,6 +179,7 @@ pub fn firmware_for_build(model: &str, build: &str) -> Option<FirmwareSet> {
         (PHONE_V54_DEVICE, V54_24C69_BUILD) => Some(V54_24C69_FIRMWARE),
         (PHONE_V54_DEVICE, V54_24B156_BUILD) => firmware_for(PHONE_V54_DEVICE),
         (PHONE_DEVICE, V54_24B156_BUILD) => firmware_for(PHONE_DEVICE),
+        (PHONE_DEVICE, PHONE18_BUILD) => firmware_for(PHONE18_DEVICE),
         ("iPad14,1", V54_24B156_BUILD) => firmware_for("iPad14,1"),
         (MAC_DEVICE, "26B131") => firmware_for(MAC_DEVICE),
         _ => None,
@@ -215,10 +230,13 @@ pub(crate) fn install_entries(system: bool, cache_dir: &str) -> EntryFilter {
 /// Rebase and rewrite each subcache while its pages are still hot. Waiting for the
 /// entire volume to be written can cost a second read of several GB on a phone.
 pub(crate) fn install_options(dest: &Path, system: bool, cache_dir: &str) -> ExtractOptions {
+    install_options_for_host(dest, system, cache_dir, host_options())
+}
+
+pub(crate) fn install_options_for_host(dest: &Path, system: bool, cache_dir: &str, host: Options) -> ExtractOptions {
     let filter = Some(install_entries(system, cache_dir));
     let after_write = if !cache_dir.is_empty() {
         let prefix_dir = dest.join(cache_dir);
-        let host = host_options();
         Some(Box::new(move |path: &Path| -> Result<()> {
             if let Ok(rel) = path.strip_prefix(&prefix_dir) {
                 if let Some(name) = rel.to_str() {
@@ -233,6 +251,31 @@ pub(crate) fn install_options(dest: &Path, system: bool, cache_dir: &str) -> Ext
         None
     };
     ExtractOptions { filter, after_write }
+}
+
+/// Flush the filesystem containing `root` before deleting firmware images so a sudden
+/// device restart right after install cannot leave zero-filled files with no images
+/// remaining (iDroid #5277).
+pub(crate) fn sync_root(root: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let dir = File::open(root).map_err(path_err("open", root))?;
+        // SAFETY: `dir` is an open file descriptor for this entire call.
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(path_err("syncfs", root)(io::Error::last_os_error()).wrap(format!("flush {}", root.display())));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = root;
+        // SAFETY: `sync` takes no arguments and has no memory preconditions.
+        unsafe {
+            libc::sync();
+        }
+        Ok(())
+    }
 }
 
 fn format_duration_ms(d: Duration) -> String {
@@ -289,7 +332,12 @@ pub fn install(args: &[String]) -> Result<()> {
     flags.string("local-ipsw-socket", "", "private Unix socket for IPSW descriptor");
     flags.bool("keep", false, "keep the images afterwards");
     flags.string("device", PHONE_DEVICE, "the device the firmware is for");
+    flags.string("version", "", "an older system of the device's (iPhone14,7: 18.6.2)");
     flags.string("build", "", "optional Apple build identifier (e.g. 24C69 for iPhone18,2)");
+    let mut host = host_options();
+    flags.bool("ldar", host.ldar, "rewrite LDAPR to LDAR, for a device without RCpc");
+    flags.bool("nopauth", host.no_pauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth");
+    flags.bool("nolse2", host.no_lse2, "guard objc_msgSend against torn 16-byte reads, for a device without LSE2");
     flags.parse(args)?;
 
     let firmware = flags.get_str("firmware");
@@ -299,16 +347,21 @@ pub fn install(args: &[String]) -> Result<()> {
     let socket = flags.get_str("local-ipsw-socket");
     let keep = flags.get_bool("keep");
     let device = flags.get_str("device");
+    let version = flags.get_str("version");
     let build = flags.get_str("build");
+    host.ldar = flags.get_bool("ldar");
+    host.no_pauth = flags.get_bool("nopauth");
+    host.no_lse2 = flags.get_bool("nolse2");
 
     if firmware.is_empty() || root_str.is_empty() || ikernel.is_empty() || flags.narg() != 0 {
         return Err(Error::Usage);
     }
-    let Some(fw) = firmware_for_build(&device, &build) else {
+    let lookup_device = if !version.is_empty() { format!("{device}@{version}") } else { device.clone() };
+    let Some(fw) = firmware_for_build(&lookup_device, &build) else {
         if build.is_empty() {
-            return Err(errorf!("no firmware known for {device}"));
+            return Err(errorf!("no firmware known for {lookup_device}"));
         }
-        return Err(errorf!("no firmware known for {device} build {build}"));
+        return Err(errorf!("no firmware known for {lookup_device} build {build}"));
     };
 
     let firmware_dir = Path::new(&firmware);
@@ -387,14 +440,16 @@ pub fn install(args: &[String]) -> Result<()> {
             }
         }
     };
-    install_root(
+    install_root_with(
         root,
         &ikernel,
         &device,
         local_tree_cleanup.0.as_deref().unwrap_or(&tree),
+        host,
         || open(fw.system_image, "os.img"),
         (!fw.cryptex_image.is_empty()).then_some(|| open(fw.cryptex_image, "systemos.img")),
         (!fw.app_cryptex_image.is_empty()).then_some(|| open(fw.app_cryptex_image, "app.img")),
+        sync_root,
         cleanup,
     )
 }
@@ -748,6 +803,7 @@ pub(crate) fn mkdir_in_root(root: &Path, dir: &Path) -> Result<()> {
 
 /// Open one volume at a time for the standalone installer, which may need an
 /// AEA decryption cache. The hosted set supplies already opened APFS images.
+#[allow(clippy::too_many_arguments)]
 fn install_root(
     root: &Path,
     ikernel: &str,
@@ -756,6 +812,33 @@ fn install_root(
     open_system: impl FnOnce() -> Result<Image>,
     open_cryptex: Option<impl FnOnce() -> Result<Image>>,
     open_app_cryptex: Option<impl FnOnce() -> Result<Image>>,
+    cleanup: impl FnOnce(),
+) -> Result<()> {
+    install_root_with(
+        root,
+        ikernel,
+        device,
+        tree_path,
+        host_options(),
+        open_system,
+        open_cryptex,
+        open_app_cryptex,
+        sync_root,
+        cleanup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_root_with(
+    root: &Path,
+    ikernel: &str,
+    device: &str,
+    tree_path: &Path,
+    host: Options,
+    open_system: impl FnOnce() -> Result<Image>,
+    open_cryptex: Option<impl FnOnce() -> Result<Image>>,
+    open_app_cryptex: Option<impl FnOnce() -> Result<Image>>,
+    sync_fn: impl FnOnce(&Path) -> Result<()>,
     cleanup: impl FnOnce(),
 ) -> Result<()> {
     // CI and the app's fwprep.log both capture stderr. Keep the progress
@@ -793,7 +876,7 @@ fn install_root(
     let system_cache = if open_cryptex.is_none() { IOS_CACHE_DIR } else { "" };
     {
         let im = open_system()?;
-        extract(&im, "", root, install_options(root, true, system_cache), Some(&progress_bytes))
+        extract(&im, "", root, install_options_for_host(root, true, system_cache, host), Some(&progress_bytes))
             .map_err(|err| err.wrap("system volume"))?;
     }
 
@@ -809,8 +892,14 @@ fn install_root(
             (root.join("private/preboot/Cryptexes/OS"), IOS_CACHE_DIR)
         };
         mkdir_in_root(root, &cryptex_root)?;
-        extract(&im, "", &cryptex_root, install_options(&cryptex_root, false, cryptex_cache), Some(&progress_bytes))
-            .map_err(|err| err.wrap("OS cryptex"))?;
+        extract(
+            &im,
+            "",
+            &cryptex_root,
+            install_options_for_host(&cryptex_root, false, cryptex_cache, host),
+            Some(&progress_bytes),
+        )
+        .map_err(|err| err.wrap("OS cryptex"))?;
         drop(im);
         cache_dir = cryptex_root.join(cryptex_cache);
         if device == MAC_DEVICE {
@@ -838,12 +927,7 @@ fn install_root(
                 .map_err(|err| err.wrap("App cryptex"))?;
             drop(im);
             if device == MAC_DEVICE {
-                let link_dir = root.join("System/Cryptexes");
-                mkdir_in_root(root, &link_dir)?;
-                let link = link_dir.join("App");
-                if fs::symlink_metadata(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                    symlink("../Volumes/Preboot/Cryptexes/App", &link)?;
-                }
+                crate::macos::ensure_mac_applications_links(root)?;
             }
         }
     }
@@ -869,6 +953,9 @@ fn install_root(
     for marker in [".system-volume", "private/var/.data-volume"] {
         write_file(root.join(marker), &[], 0o644)?;
     }
+    // Flush the installed root before deleting the firmware images: a sudden restart
+    // must not leave zero-filled files with no images left to reinstall from.
+    sync_fn(root)?;
     cleanup();
     step("done");
     stage.finish();
@@ -1191,5 +1278,24 @@ mod tests {
             .contains("empty staging root"));
         assert_eq!(fs::read(aea_dir.join(V54_24C69_SYSTEM_IMAGE)).unwrap(), b"os");
         assert_eq!(fs::read(root.join("keep")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn phone18_firmware_set_resolves_by_version_and_build() {
+        let by_ver = firmware_for(PHONE18_DEVICE).expect("iPhone14,7@18.6.2 firmware");
+        let by_build = firmware_for_build(PHONE_DEVICE, PHONE18_BUILD).expect("iPhone14,7 build 22G100");
+        assert_eq!(by_ver, by_build);
+        assert_eq!(by_ver.system_image, "043-19442-102.dmg.aea");
+        assert_eq!(by_ver.cryptex_image, "043-19195-102.dmg.aea");
+        assert_eq!(by_ver.app_cryptex_image, "043-18958-102.dmg");
+        assert_eq!(by_ver.device_tree, DEVICE_TREE);
+    }
+
+    #[test]
+    fn sync_root_flushes_existing_dir_and_errors_on_missing_path() {
+        let tmp = TempDir::new();
+        sync_root(tmp.path()).unwrap();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(sync_root(&tmp.join("does-not-exist")).is_err());
     }
 }

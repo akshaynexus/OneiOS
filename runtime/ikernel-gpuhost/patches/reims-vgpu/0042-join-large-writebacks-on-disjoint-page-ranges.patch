@@ -13,14 +13,22 @@ completion order, untouched bytes and uninitialized baseline holes.
 Use a private rayon-core pool for safe scoped borrowing of the separate
 ranges. No thread or pool is created per merge. A refused pool or a view
 that might alias retains the existing ordered path.
+---
+ Cargo.lock                                    |  36 +++
+ crates/reims-vgpu-vulkan/Cargo.toml           |   5 +
+ crates/reims-vgpu-vulkan/src/os.rs            |  10 +
+ .../src/rt_platform/copied.rs                 | 241 +++++++++++++++---
+ 4 files changed, 259 insertions(+), 33 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
+index 72448b1..367eb3a 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -76,6 +76,31 @@
+@@ -75,6 +75,31 @@ dependencies = [
+  "libc",
  ]
-
- [[package]]
+ 
++[[package]]
 +name = "crossbeam-deque"
 +version = "0.8.8"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -45,14 +53,14 @@ diff --git a/Cargo.lock b/Cargo.lock
 +source = "registry+https://github.com/rust-lang/crates.io-index"
 +checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 +
-+[[package]]
+ [[package]]
  name = "crypto-common"
  version = "0.2.2"
- source = "registry+https://github.com/rust-lang/crates.io-index"
-@@ -356,6 +381,16 @@
+@@ -355,6 +380,16 @@ dependencies = [
+  "proc-macro2",
  ]
-
- [[package]]
+ 
++[[package]]
 +name = "rayon-core"
 +version = "1.13.0"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -62,25 +70,25 @@ diff --git a/Cargo.lock b/Cargo.lock
 + "crossbeam-utils",
 +]
 +
-+[[package]]
+ [[package]]
  name = "redox_syscall"
  version = "0.5.18"
- source = "registry+https://github.com/rust-lang/crates.io-index"
-@@ -456,6 +491,7 @@
+@@ -473,6 +508,7 @@ dependencies = [
   "objc2-foundation",
   "objc2-metal",
   "parking_lot",
 + "rayon-core",
   "reims-vgpu-vulkan",
   "sha2",
-  "windows-sys",
+  "windows",
 diff --git a/crates/reims-vgpu-vulkan/Cargo.toml b/crates/reims-vgpu-vulkan/Cargo.toml
+index bd0ebc0..2a9fb36 100644
 --- a/crates/reims-vgpu-vulkan/Cargo.toml
 +++ b/crates/reims-vgpu-vulkan/Cargo.toml
-@@ -45,6 +45,10 @@
+@@ -45,6 +45,10 @@ libc.workspace = true
  [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
  libc.workspace = true
-
+ 
 +[target.'cfg(target_os = "android")'.dependencies]
 +# Scoped CPU workers for disjoint chunks of copied GPU output.
 +rayon-core = "1.13"
@@ -88,18 +96,19 @@ diff --git a/crates/reims-vgpu-vulkan/Cargo.toml b/crates/reims-vgpu-vulkan/Carg
  # On Windows the OS services are this crate's own (`os/windows.rs`): threads, clocks, and the
  # views of guest pages over pagefile-backed sections, with the exception handler that holds a
  # thread across a view's remap, the user's local application data folder (the shell's), and a
-@@ -71,6 +75,7 @@
+@@ -91,6 +95,7 @@ windows = { version = "0.62.2", features = [
  sha2.workspace = true
-
+ 
  [dev-dependencies]
 +rayon-core = "1.13"
  # core's testkit for the integration tests (`tests/`), which link the library as other
  # crates do.
  reims-vgpu-vulkan = { path = ".", features = ["testkit"] }
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 9640c5a..fd28bef 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
-@@ -32,6 +32,16 @@
+@@ -50,6 +50,16 @@ pub fn kept_for_host(host: Option<u64>) -> u64 {
  pub use compile_helper::TIME_MOST as COMPILE_HELPER_TIME_MOST;
  #[cfg(any(any(target_os = "linux", target_os = "android"), windows))]
  mod files;
@@ -113,16 +122,23 @@ diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/o
 +    files::each_stretch(first, len, |_, _, size| contiguous = size == len) && contiguous
 +}
 +
+ mod helper_work;
  #[cfg(unix)]
  mod home;
- #[cfg(any(target_os = "linux", target_os = "android"))]
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index c472bd9..1545151 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-@@ -1900,6 +1900,38 @@
+@@ -2125,6 +2125,44 @@ mod base {
      }
-
+ 
      impl Base {
++        /// Number of chunk slots backed by the allocated base tables (0 before `room()`).
++        #[cfg(any(target_os = "android", test))]
++        pub(super) fn given_len(&self) -> usize {
++            self.given.len()
++        }
++
 +        /// Disjoint groups of initialized chunks. Neither a worker nor its
 +        /// caller may interpret an unwritten part of the baseline as u64s.
 +        #[cfg(any(target_os = "android", test))]
@@ -155,13 +171,13 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
 +                })
 +        }
 +
-         /// The base of `chunks` chunks, none given its base: its words taken, none written, so the
-         /// host backs none of their pages until a chunk is given its base where it backs a page at
-         /// its first write. `None` where the process has no memory for it.
-@@ -1969,6 +2001,33 @@
-
+         /// The base of `chunks` chunks, none given its base, with no memory until [`Self::room`]
+         /// takes it. `None` where `chunks * WORDS` overflows `usize`.
+         pub(super) fn new(chunks: usize) -> Option<Base> {
+@@ -2224,6 +2262,33 @@ mod base {
+ 
  use base::Base;
-
+ 
 +/// At least 256 KiB per parallel merge. Smaller completions do not hand work to
 +/// another thread. The caller takes a stripe alongside up to three helpers.
 +#[cfg(any(target_os = "android", test))]
@@ -189,10 +205,10 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
 +    .as_ref()
 +}
 +
- /// A copy of pages and its base (the module's docs).
- pub struct Copied {
-     /// The pages' first byte.
-@@ -2000,6 +2059,10 @@
+ /// Where a [`Copied`]'s host pages live: one contiguous virtual range, or one 4 KiB pointer per
+ /// chunk directly into non-contiguous guest RAM runs.
+ enum Home {
+@@ -2277,6 +2342,10 @@ pub struct Copied {
      /// When `true`, cache read-only chunks in CPU-cached [`Self::base`] on first sync instead of
      /// repeatedly reading from `self.copy` (avoids ~20x slower uncached/WC `vkMapMemory` reads).
      shadow_reads: bool,
@@ -201,21 +217,34 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
 +    #[cfg(any(target_os = "android", test))]
 +    linear: bool,
  }
-
+ 
  // SAFETY: the pointers are to the pages, which stay mapped until the copy's release runs, and to
-@@ -2087,6 +2150,11 @@
+@@ -2388,6 +2457,15 @@ impl Copied {
+             }
+             copy.as_ptr().add(len).write_bytes(0, cap - len);
+         }
++        #[cfg(target_os = "android")]
++        let linear = chunks >= MIN_PARALLEL_CHUNKS
++            && matches!(
++                &home,
++                Home::Contiguous(first)
++                    if crate::os::single_file_stretch(first.as_ptr().addr().to_u64(), len.to_u64())
++            );
++        #[cfg(all(test, not(target_os = "android")))]
++        let linear = false;
+         Some(Copied {
+             home,
+             copy,
+@@ -2399,6 +2477,8 @@ impl Copied {
              gpu_dirty: AtomicBool::new(false),
              writers_in_flight: AtomicUsize::new(0),
              shadow_reads: false,
-+            #[cfg(target_os = "android")]
-+            linear: chunks >= MIN_PARALLEL_CHUNKS
-+                && crate::os::single_file_stretch(home.as_ptr().addr().to_u64(), len.to_u64()),
-+            #[cfg(all(test, not(target_os = "android")))]
-+            linear: false,
++            #[cfg(any(target_os = "android", test))]
++            linear,
          })
      }
-
-@@ -2262,46 +2330,94 @@
+ 
+@@ -2601,46 +2681,94 @@ impl Copied {
          let mut base = self.base.lock();
          let mut written = 0;
          let mut scanned = 0;
@@ -245,8 +274,8 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
 -                    // SAFETY: `8 * i` lies within the chunk in `self.copy`.
 -                    let gpu = unsafe { read_word(copy_at.add(8 * i)) };
 -                    if gpu != *was {
--                        // SAFETY: `at + 8 * i` lies in `self.home`, 8-byte aligned and writable.
--                        let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
+-                        // SAFETY: `8 * i` lies in `chunk`'s home page, 8-byte aligned and writable.
+-                        let to = unsafe { self.home.chunk_ptr(chunk).add(8 * i) };
 -                        // SAFETY: as above.
 -                        let cpu = unsafe { read_word(to) };
 -                        // SAFETY: as above.
@@ -256,7 +285,7 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
 +            #[cfg(any(target_os = "android", test))]
 +            if self.linear
 +                && run.len() >= MIN_PARALLEL_CHUNKS
-+                && run.end <= self.len / CHUNK
++                && run.end <= base.given_len()
 +                && let Some(pool) = merge_pool()
 +            {
 +                let stripe = run.len().div_ceil(pool.current_num_threads() + 1);
@@ -269,10 +298,10 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
 +                pool.in_place_scope(|scope| {
 +                    for (pages, count) in lanes {
 +                        scope.spawn(move |_| *count = self.merge_pages(pages));
-+                    }
+                     }
 +                    if let Some((pages, count)) = first {
 +                        *count = self.merge_pages(pages);
-                     }
++                    }
 +                });
 +                for (bytes, span) in sums {
 +                    written += bytes;
@@ -289,7 +318,7 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
          }
          (written, scanned)
      }
-
+ 
 +    #[cfg(any(target_os = "android", test))]
 +    fn merge_pages<'a>(
 +        &self,
@@ -327,8 +356,8 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
 +                // SAFETY: `8 * i` lies within the chunk in `self.copy`.
 +                let gpu = unsafe { read_word(copy_at.add(8 * i)) };
 +                if gpu != *was {
-+                    // SAFETY: `at + 8 * i` lies in `self.home`, 8-byte aligned and writable.
-+                    let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
++                    // SAFETY: `8 * i` lies in `chunk`'s home page, 8-byte aligned and writable.
++                    let to = unsafe { self.home.chunk_ptr(chunk).add(8 * i) };
 +                    // SAFETY: as above.
 +                    let cpu = unsafe { read_word(to) };
 +                    // SAFETY: as above.
@@ -343,10 +372,10 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
      /// Writes the whole of the pages into the copy again, the GPU's writes to it put back ("Writes
      /// dropped", "Unchanging pages"); the pages are never written: the bytes written.
      fn copy_whole(&self) -> u64 {
-@@ -3499,6 +3615,53 @@
+@@ -3864,6 +3992,54 @@ mod tests {
          assert_eq!(word[0], u64::from_ne_bytes(kept));
      }
-
+ 
 +    /// The completion joins all stripes, skips missing bases and preserves
 +    /// concurrent CPU bytes, uneven ends and gaps between runs.
 +    #[test]
@@ -361,7 +390,8 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-v
 +        let gap = MIN_PARALLEL_CHUNKS + 3;
 +        let runs = || [1..gap, gap + 2..n - 1].into_iter();
 +        let used = || [0..missing, missing + 1..n].into_iter();
-+        copied.copy_in_use(used(), Some(&Ranges::All));
++        let room = copied.room().expect("memory");
++        copied.copy_in_use(used(), Some((&Ranges::All, room)));
 +        for (page, words) in home.chunks_exact_mut(WORDS).enumerate() {
 +            words[0] = 0x77;
 +            // SAFETY: one aligned word within each distinct test page.

@@ -1,7 +1,7 @@
 # Native GPU patch inventory
 
 The [Rust builder](../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
-uses the [1a7bdada source lock](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/sources.lock). Keep host, compiler, library, recorder,
+uses the [3d85d8fe source lock](https://github.com/tiann/iDroid/blob/3d85d8fed41edc7f99511dcf7dd9962d912ae1be/gpu/sources.lock). Keep host, compiler, library, recorder,
 Vulkan shim and guest headers on the same checkout. Build and deployment
 are separate. Keep the previous matching set for rollback.
 
@@ -34,6 +34,46 @@ cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool 
    repository. Set `REIMS_VGPU_SRC` accordingly. Reuse requires a clean
    tree, matching applied HEAD and a stamp covering the pin, preparation
    and all series.
+
+## January 2 sync at iDroid 3d85d8fe
+
+The five pinned repositories take 213 manifest entries and 88 local patches
+(including the `#708` memory-pressure, wide-region, and writeback overlays
+rebased onto Reims `54088c08` and Metal2Vulkan `9d1c797c`, plus iDroid's
+`bundle-name-the-tensors-error-domain-by-its-string.patch`). Reims includes
+Android preparation before the manifest. Compare tree IDs because replay
+commit timestamps can differ.
+
+| Source | Manifest + runtime + userland | After manifest | After local patches |
+| --- | --- | --- | --- |
+| [Reims 54088c08](https://github.com/steelbrain/reims-vgpu/commit/54088c083375e137b27a1cc341d1333e0948c391) | 74 + 35 + 2 | `cce301e697e21040bd3d9681285650ec7174cee6` | `b9eff3acc2e5999f21557d1956cb4cd95890e09b` |
+| [Metal2Vulkan 9d1c797c](https://github.com/steelbrain/metal2vulkan/commit/9d1c797cecca18753654ff53e7e088c65bd083f1) | 128 + 28 + 10 | `58b3724d4aef13d9f170d0c703649d1c95766be9` | `44989375de0ec8f655db232d525eab3636b96109` |
+| [Mesa fe24cbae](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | 5 + 13 + 0 | `74faf371c8ca5602879f0b0eb29146bfc5f085a7` | `df711d39f96cdf3ce589755b28fb6eddcf025c8a` |
+| [libadrenotools 8fae8ce2](https://github.com/bylaws/libadrenotools/commit/8fae8ce254dfc1344527e05301e43f37dea2df80) | 1 + 0 + 0 | `86524456367b3d8808cdab3d0d35a60b9830cc34` | Same |
+| [PanVK f4343750](https://github.com/JimVulkan/mali-panvk/commit/f43437501d8cd8c0733327adaf87d818d86ce64b) | 5 + 0 + 0 | `7820f3bf3ed0e1b3fe380711da40e5a6df2db4b2` | Same |
+
+Explicit `--gpu-parts sources` checks PanVK as well as Turnip. Building a
+driver alone keeps the existing selection. The [Metal2Vulkan mapping](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md)
+records which overlays upstream now covers.
+
+## January 1 checkpoint at iDroid 6f3c0a6f
+
+The five pinned repositories take 212 manifest entries and 80 local patches.
+Reims includes Android preparation before the manifest. Compare tree IDs
+because replay commit timestamps can differ. Check [remaining build and
+wire issues](../../idroid_todo.md) before using these sources together.
+
+| Source | Manifest + runtime + userland | After manifest | After local patches |
+| --- | --- | --- | --- |
+| [Reims 54088c08](https://github.com/steelbrain/reims-vgpu/commit/54088c083375e137b27a1cc341d1333e0948c391) | 73 + 29 + 2 | `545ee5a94472d84631eebc71bd90c14cd1f76c86` | `205439bb9d6bc1507c18a560795101eac21e37f6` |
+| [Metal2Vulkan 9d1c797c](https://github.com/steelbrain/metal2vulkan/commit/9d1c797cecca18753654ff53e7e088c65bd083f1) | 128 + 26 + 10 | `58b3724d4aef13d9f170d0c703649d1c95766be9` | `c18836a70f94ccab6579ab9e8b467c2dd5ec6d67` |
+| [Mesa fe24cbae](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | 5 + 13 + 0 | `74faf371c8ca5602879f0b0eb29146bfc5f085a7` | `df711d39f96cdf3ce589755b28fb6eddcf025c8a` |
+| [libadrenotools 8fae8ce2](https://github.com/bylaws/libadrenotools/commit/8fae8ce254dfc1344527e05301e43f37dea2df80) | 1 + 0 + 0 | `86524456367b3d8808cdab3d0d35a60b9830cc34` | Same |
+| [PanVK f4343750](https://github.com/JimVulkan/mali-panvk/commit/f43437501d8cd8c0733327adaf87d818d86ce64b) | 5 + 0 + 0 | `7820f3bf3ed0e1b3fe380711da40e5a6df2db4b2` | Same |
+
+Explicit `--gpu-parts sources` checks PanVK as well as Turnip. Building a
+driver alone keeps the existing selection. The [Metal2Vulkan mapping](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md)
+records which overlays upstream now covers.
 
 ## Snapdragon S22 Ultra integration
 

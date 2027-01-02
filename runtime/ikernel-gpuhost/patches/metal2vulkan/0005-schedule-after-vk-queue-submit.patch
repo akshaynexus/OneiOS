@@ -40,139 +40,146 @@ Fix:
    - Add `every_device_runs_scheduled_handlers_only_after_vk_queue_submit`.
 Rebased onto iDroid ab9709aa: a command buffer with no GPU work that joins an open group now defers its submitted handlers (iDroid's add_submitted_handler) with its scheduled ones.
 
+---
+ crates/metal2vulkan-runtime/src/command.rs       |  2 ++
+ crates/metal2vulkan-runtime/src/submit.rs        | 42 +++++++++---------------
+ crates/metal2vulkan-runtime/src/tests/command.rs | 35 ++++++++++++++++++++
+ 3 files changed, 53 insertions(+), 26 deletions(-)
+
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index b48f73eec5c33f9eeefa7bb3f545357783046c9c..ab9b7ce09c6477b46c909ba24b3cc0872f813694 100644
+index 389cf22..cd74e60 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -1597,6 +1597,9 @@ impl CommandBuffer {
-     pub fn wait_until_scheduled(&self) -> Result<(), Error> {
-         not_in_scheduled_handler()?;
-         let own = self.on_completion_thread();
-+        if !own {
-+            self.send();
-+        }
+@@ -1927,6 +1927,8 @@ impl CommandBuffer {
+         if complete::inside_one_of(&self.inner.queue) || self.on_submit_thread() {
+             return Err(Error::Refused(Refusal::WaitOnOwnThread));
+         }
++        // A group held for more work must reach the driver before scheduling.
++        self.send();
+         complete::waits_inside();
          let mut state = self.state();
-         while !(state.scheduled_ran
-             || matches!(
+         while !ran(&state) {
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index beff058759ebbb829d3ad3285e028b93a807b502..eda12548fee1dfb298541b1b1f3b029caa61eff2 100644
+index d23ed17..1e5ae75 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -2723,12 +2723,12 @@ impl WorkState {
-         }
+@@ -3122,18 +3122,17 @@ impl WorkState {
+             .unwrap_or(u64::MAX)
      }
 
 -    /// The first command buffer not yet scheduled of the FIFO at `index`, whose head waits for
 -    /// room, every wait of its met: scheduled now, as it would be in a group held, its scheduled
 -    /// handlers going to `joined`, and counted. One that presents a drawable (scheduled once
--    /// submitted), has nothing for the GPU, or ended has the queue sent through to it instead,
--    /// as its group would go at once.
--    fn hold(&mut self, index: usize, now: u64, counters: &Counters, joined: &mut Vec<Joined>) {
-+    /// The first command buffer not yet held of the FIFO at `index`, whose head waits for
-+    /// room, every wait of its met: marked held for room and counted, without firing its
-+    /// scheduled handlers until `vkQueueSubmit2` succeeds. One that presents a drawable, has
-+    /// nothing for the GPU, or ended has the queue sent through to it instead, as its group
-+    /// would go at once.
-+    fn hold(&mut self, index: usize, _now: u64, counters: &Counters, _joined: &mut Vec<Joined>) {
++    /// Mark the first command buffer not yet held of this FIFO without firing its
++    /// scheduled handlers. One that presents a drawable (scheduled once
+     /// submitted), has nothing for the GPU, or ended ([`unscheduled`]) has the
+     /// queue sent through to it instead, as its group would go at once.
+-    fn hold(&mut self, index: usize, now: u64, counters: &Counters, joined: &mut Vec<Told>) {
++    fn hold(&mut self, index: usize, counters: &Counters) {
          let captured = &self.changes.captured;
          let fifo = &mut self.fifos[index];
-         let Some(entry) = fifo.entries.iter_mut().find(|entry| entry.held.is_none()) else {
-@@ -2742,11 +2742,6 @@ impl WorkState {
-             fifo.send_through = fifo.send_through.max(entry.place);
+         let Some(entry) = (fifo.entries.iter_mut()).find(|entry| entry.held().is_none()) else {
              return;
+         };
+-        let Some((cb, pending)) = &mut entry.committed else {
++        let Some((_, pending)) = &mut entry.committed else {
+             return;
+         };
+         if unscheduled(captured, pending) {
+@@ -3142,8 +3141,6 @@ impl WorkState {
          }
--        let scheduled = std::mem::take(&mut pending.handlers.scheduled);
--        entry.cb.scheduled(now, !scheduled.is_empty());
--        if !scheduled.is_empty() {
--            joined.push(Joined::Scheduled(Arc::clone(&entry.cb), scheduled));
--        }
+         // Before its status reads scheduled, so a host that has seen it scheduled reads the count.
+         counters.count(Metric::HeldForRoom);
+-        let spent = (&fifo.spent, &self.spent);
+-        joined.extend(schedules(cb, pending, now, spent));
          self.holds += 1;
-         entry.held = Some(self.holds);
-         counters.held_for_room();
-@@ -2851,14 +2846,18 @@ impl WorkState {
+         pending.held = Some(self.holds);
+     }
+@@ -3220,11 +3217,8 @@ impl WorkState {
+     }
+
+     /// Stages the next ready segment, in commit order, into its queue's group, or ends the next
+-    /// ended command buffer behind its queue's work. A command buffer whose last segment joins a
+-    /// group is scheduled at `now`, its scheduled handlers going to `joined`, but one that
+-    /// presents a drawable, which `submit` schedules once its submission has passed
+-    /// `vkQueueSubmit2`; one ended with nothing held goes to `ended`. Behind a head that waits
+-    /// for room, the next command buffer is scheduled instead ([`hold`](Self::hold)).
++    /// ended command buffer behind its queue's work. Only an empty command buffer
++    /// with no group can be scheduled here. Members of a group wait for its submit.
+     fn step(
+         &mut self,
+         now: u64,
+@@ -3242,7 +3236,7 @@ impl WorkState {
+             return Step::Staged;
+         }
+         if waits {
+-            self.hold(index, now, counters, joined);
++            self.hold(index, counters);
+             return Step::Staged;
+         }
+         let stop = self.closed;
+@@ -3311,10 +3305,12 @@ impl WorkState {
                  ..
              }) = fifo.entries.pop_front()
              {
--                let scheduled = std::mem::take(&mut pending.handlers.scheduled);
--                cb.scheduled(now, !scheduled.is_empty());
--                if !scheduled.is_empty() {
--                    joined.push(Joined::Scheduled(Arc::clone(&cb), scheduled));
--                }
--                if !pending.handlers.submitted.is_empty() {
--                    let submitted = std::mem::take(&mut pending.handlers.submitted);
--                    joined.push(Joined::Empty(Arc::clone(&cb), submitted));
-+                // Empty command buffers joining an open submission run both sets of handlers
-+                // with that group. Those on their own keep the distinct empty-submit path.
+-                let spent = (&fifo.spent, &self.spent);
+-                joined.extend(schedules(&cb, &mut pending, now, spent));
+                 // Another queue's submission took the pieces that a group was to take ahead of it.
+                 fifo.group.take_if(|group| group.pieces);
 +                if fifo.group.is_none() {
-+                    let scheduled = std::mem::take(&mut pending.handlers.scheduled);
-+                    cb.scheduled(now, !scheduled.is_empty());
-+                    if !scheduled.is_empty() {
-+                        joined.push(Joined::Scheduled(Arc::clone(&cb), scheduled));
-+                    }
-+                    if !pending.handlers.submitted.is_empty() {
-+                        let submitted = std::mem::take(&mut pending.handlers.submitted);
-+                        joined.push(Joined::Empty(Arc::clone(&cb), submitted));
-+                    }
-                 }
-                 fifo.behind_held(cb, pending, None, ended);
++                    let spent = (&fifo.spent, &self.spent);
++                    joined.extend(schedules(&cb, &mut pending, now, spent));
++                }
+                 fifo.behind_held(cb, pending, ended);
              }
-@@ -3011,20 +3010,12 @@ impl WorkState {
+             return Step::Staged;
+@@ -3492,16 +3488,12 @@ impl WorkState {
+             };
          }
          let Some(Entry {
-             cb,
--            pending: Some(mut pending),
--            held,
-+            pending: Some(pending),
+-            committed: Some((cb, mut pending)),
++            committed: Some((cb, pending)),
              ..
          }) = fifo.entries.pop_front()
          else {
              return Step::Staged;
          };
--        if held.is_none() && !pending.gpu.presents() {
--            let scheduled = std::mem::take(&mut pending.handlers.scheduled);
--            cb.scheduled(now, !scheduled.is_empty());
--            if !scheduled.is_empty() {
--                joined.push(Joined::Scheduled(Arc::clone(&cb), scheduled));
--            }
+-        if pending.held.is_none() && !pending.gpu.presents() {
+-            let spent = (&fifo.spent, &self.spent);
+-            joined.extend(schedules(&cb, &mut pending, now, spent));
 -        }
-         group.finished.push((cb, pending, None));
+         group.finished.push((cb, pending));
          group.parts_of.push(group.starts.len());
-         group.partial = false;
-@@ -4353,21 +4344,19 @@ fn submit(
-     }
+         group.count += 1;
+@@ -4983,11 +4975,9 @@ fn submit(
+     let mut went = true;
      match ok {
          Ok(()) => {
 -            // A command buffer that presents a drawable is scheduled now that the submission that
 -            // signals the consumer's semaphores has passed `vkQueueSubmit2`: a present made from
--            // here, its own scheduled handlers' included, waits on a submitted signal. They run
--            // before the completion thread learns of it below, so before its completed handlers.
--            // One whose submission failed, or that was withdrawn from it, is not scheduled; its
--            // scheduled handlers run as it retires. Its kernel end is the host time before the
--            // calls, not after them, as the GPU may have run it by their return: no command
--            // buffer an Apple M3 Max ran ended on the GPU before its kernel end (probe
--            // `command_buffer_time_order.m` in the conformance crate).
-+            // Every non-error command buffer in the batch is scheduled strictly after
-+            // `vkQueueSubmit2` succeeds: scheduled handlers (including CoreAnimation's
-+            // IOSurface display-hold / RESOURCE_FLUSH and drawable presents) then observe the
-+            // submitted GPU work rather than the prior frame, and run before the completion
-+            // thread learns of the submission below (so always before completed handlers).
-+            // One whose submission failed or was withdrawn is not scheduled; its scheduled handlers run as it
-+            // retires.
-             for (cb, pending, error) in &mut finished {
-                 if error.is_none() && withdrawn.contains(&pending.seq) {
-                     *error = Some(CommandBufferError::OutOfMemory);
-                     core.counters.count(Metric::CommandBuffersOutOfMemory);
+-            // here on, its own scheduled handlers' included, waits on a submitted signal. They are
+-            // told before the submission is handed over below, so its completed handlers come
+-            // behind them.
++            // CoreAnimation may release a scanout surface from a scheduled handler.
++            // Tell every member only once the driver has accepted its submission,
++            // before handing it to completion below.
+             // One whose submission failed, or that was withdrawn from it, is not scheduled; its
+             // scheduled handlers run as it retires. Its kernel end is the host time before the
+             // calls, not after them, as the GPU may have run it by their return: no command
+@@ -5001,7 +4991,7 @@ fn submit(
+                 if let Some(first) = pending.withdrawn {
+                     pending.out_of_memory(first, &core.counters);
                  }
--                if error.is_none() && pending.gpu.presents() {
-+                if error.is_none() {
-                     let scheduled = std::mem::take(&mut pending.handlers.scheduled);
-                     cb.scheduled(called, !scheduled.is_empty());
-                     if !scheduled.is_empty() {
+-                if pending.error.is_none() && pending.gpu.presents() {
++                if pending.error.is_none() {
+                     let (committed, since) = (pending.committed, pending.since);
+                     told.extend(scheduled(cb, pending, called, || {
+                         unsubmitted::cause(called.saturating_sub(committed), &since, &spent)
 diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
-index 1cbf290dc0544ea5e55f25046696dc1057eb1047..a5f5f576f66866f9791a1a502aeeb614e54c4b43 100644
+index 627bf80..680ce05 100644
 --- a/crates/metal2vulkan-runtime/src/tests/command.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/command.rs
-@@ -6901,4 +6901,39 @@ pub(crate) mod on_device {
+@@ -7608,4 +7608,39 @@ pub(crate) mod on_device {
              drop((written, arena, device));
          });
      }
@@ -181,7 +188,7 @@ index 1cbf290dc0544ea5e55f25046696dc1057eb1047..a5f5f576f66866f9791a1a502aeeb614
 +    /// strictly after `vkQueueSubmit2` succeeds (never before submission or while held for room).
 +    #[test]
 +    fn every_device_runs_scheduled_handlers_only_after_vk_queue_submit() {
-+        each_device(Label::CommandScheduledAfterSubmit, |name, _, device| {
++        each_device(|name, _, device| {
 +            let mut arena = Arena::new(&device);
 +            let written = arena.buffer();
 +            let queue = queue(&device);
@@ -212,15 +219,3 @@ index 1cbf290dc0544ea5e55f25046696dc1057eb1047..a5f5f576f66866f9791a1a502aeeb614
 +        });
 +    }
  }
-diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 77fce54c633f3e6fa82041d7ec20fc75bf3d02cc..e0f692b5108cb048f734322eb04853905b9b98d4 100644
---- a/crates/metal2vulkan-runtime/src/tests/labels.rs
-+++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -245,6 +245,7 @@ labels! {
-     CoherenceWroteBlock = "coherence_wrote_block",
-     CoherentTexels = "coherent_texels",
-     CoherentTexelsBetweenThreadgroups = "coherent_texels_between_threadgroups",
-+    CommandScheduledAfterSubmit = "command_scheduled_after_submit",
-     CommandAbandon = "command_abandon",
-     CommandBurst = "command_burst",
-     CommandCalibration = "command_calibration",
