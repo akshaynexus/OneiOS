@@ -244,17 +244,17 @@ impl Direct {
             return;
         };
         let table_bytes = u64::from(slots) * u64::from(slot_bytes);
-        if table_bytes > table_file as u64 { self.memory = None; return; }
-        let Ok(table_len) = usize::try_from(table_bytes) else { self.memory = None; return; };
-        let Ok(table) = Map::new(fds[table_index].as_fd(), table_len, false) else { self.memory = None; return; };
+        if table_bytes > table_file as u64 { self.memory = None; self.pending = None; return; }
+        let Ok(table_len) = usize::try_from(table_bytes) else { self.memory = None; self.pending = None; return; };
+        let Ok(table) = Map::new(fds[table_index].as_fd(), table_len, false) else { self.memory = None; self.pending = None; return; };
         let ram_map = if fds.len() == 2 {
-            let Ok((ram_file, _)) = sys::file_size(fds[0].as_fd()) else { self.memory = None; return; };
-            if ram > ram_file as u64 { self.memory = None; return; }
-            let Ok(ram_len) = usize::try_from(ram) else { self.memory = None; return; };
-            let Ok(map) = Map::new(fds[0].as_fd(), ram_len, false) else { self.memory = None; return; };
+            let Ok((ram_file, _)) = sys::file_size(fds[0].as_fd()) else { self.memory = None; self.pending = None; return; };
+            if ram > ram_file as u64 { self.memory = None; self.pending = None; return; }
+            let Ok(ram_len) = usize::try_from(ram) else { self.memory = None; self.pending = None; return; };
+            let Ok(map) = Map::new(fds[0].as_fd(), ram_len, false) else { self.memory = None; self.pending = None; return; };
             RamMap::Single(map)
         } else {
-            let Ok(ram_len) = usize::try_from(ram) else { self.memory = None; return; };
+            let Ok(ram_len) = usize::try_from(ram) else { self.memory = None; self.pending = None; return; };
             RamMap::Chunked(ChunkedRam::pending(ram_len))
         };
         self.memory = Some(Memory { ram: ram_map, table, slots, slot_bytes, _fds: fds });
