@@ -417,42 +417,113 @@ jobs:
 
   reims-cache:
     needs: plan
-    if: needs.plan.outputs.guest_cache_key != ''
+    if: needs.plan.outputs.runtime == 'true'
     runs-on: ${{ needs.plan.outputs.fast_runner }}
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     outputs:
       available: ${{ steps.forward.outcome == 'success' }}
       reused_parent: ${{ steps.restore-parent.outputs.cache-hit == 'true' && steps.forward.outcome == 'success' }}
+      reused_prior: ${{ steps.prior.outputs.run_id != '' && steps.forward.outcome == 'success' }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
       - name: Restore guest files verified on main
         id: restore
+        if: needs.plan.outputs.guest_cache_key != ''
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out/ikernel/guest
           key: ${{ needs.plan.outputs.guest_cache_key }}
+
       - name: Restore the exact equivalent previous main cache
         id: restore-parent
-        if: needs.plan.outputs.guest_cache_parent_key != '' && steps.restore.outcome == 'success' && steps.restore.outputs.cache-hit != 'true'
+        if: needs.plan.outputs.guest_cache_parent_key != '' && steps.restore.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out/ikernel/guest
           key: ${{ needs.plan.outputs.guest_cache_parent_key }}
+
+      - name: Find a source-equivalent successful Reims build from this PR
+        id: prior
+        if: github.event_name == 'pull_request' && steps.restore.outputs.cache-hit != 'true' && steps.restore-parent.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.head_ref }}
+          CURRENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ -n "$BRANCH" && "$CURRENT_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          response=$(gh api "repos/$REPO/actions/runs?branch=$BRANCH&event=pull_request&per_page=100")
+          while IFS=$'\t' read -r run_id source_sha; do
+            [[ "$run_id" =~ ^[0-9]+$ && "$source_sha" =~ ^[0-9a-f]{40}$ ]] || continue
+            [ "$source_sha" != "$CURRENT_HEAD" ] || continue
+            git fetch --no-tags origin "$source_sha" >/dev/null 2>&1 || continue
+            git merge-base --is-ancestor "$source_sha" "$CURRENT_HEAD" || continue
+            changed=$(git diff --name-only --no-renames "$source_sha" "$CURRENT_HEAD")
+            safe=true
+            if [ -n "$changed" ]; then
+              while IFS= read -r changed_path; do
+                [ "$changed_path" = ".github/workflows/release.yml" ] || safe=false
+              done <<< "$changed"
+            fi
+            [ "$safe" = true ] || continue
+            jobs=$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" 2>/dev/null) || continue
+            jq -e 'any(.jobs[]; .name == "reims / reims" and .conclusion == "success")' <<< "$jobs" >/dev/null || continue
+            artifacts=$(gh api "repos/$REPO/actions/runs/$run_id/artifacts?per_page=100" 2>/dev/null) || continue
+            jq -e '([.artifacts[] | select(.expired == false) | .name] | index("ikernel-guest")) != null and ([.artifacts[] | select(.expired == false) | .name] | index("ikernel-reims")) != null' <<< "$artifacts" >/dev/null || continue
+            printf 'run_id=%s\nsource_sha=%s\n' "$run_id" "$source_sha" >> "$GITHUB_OUTPUT"
+            echo "::notice::Reusing the verified Reims artifacts from run $run_id; only release-workflow orchestration changed."
+            exit 0
+          done < <(jq -r '.workflow_runs[] | [.id, .head_sha] | @tsv' <<< "$response")
+          echo "::notice::No source-equivalent verified Reims artifact is available; the Xcode build will run."
+
+      - name: Restore the prior Reims graphics bundle
+        id: prior-reims
+        if: steps.prior.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ikernel-reims
+          path: out/ikernel/guest/System/Library/Extensions
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.prior.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Restore the prior native guest files
+        id: prior-guest
+        if: steps.prior.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ikernel-guest
+          path: out/ikernel/guest
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.prior.outputs.run_id }}
+          github-token: ${{ github.token }}
+
       - name: Verify cached guest manifests
         id: verify
-        if: (steps.restore.outcome == 'success' && steps.restore.outputs.cache-hit == 'true') || (steps.restore-parent.outcome == 'success' && steps.restore-parent.outputs.cache-hit == 'true')
+        if: (steps.restore.outputs.cache-hit == 'true') || (steps.restore-parent.outputs.cache-hit == 'true') || (steps.prior-reims.outcome == 'success' && steps.prior-guest.outcome == 'success')
         continue-on-error: true
         working-directory: out/ikernel/guest
         run: |
           set -euo pipefail
-          # A pre-status-bar manifest can verify without covering the new helper.
-          grep -Eq '^[[:xdigit:]]{64} [ *]usr/libexec/idroid-status-bar\.dylib$' guest.sha256
+          grep -Eq '^[[:xdigit:]]{64} [ *]usr/libexec/idroid-status-bar\\.dylib$' guest.sha256
           grep -Eq '^[[:xdigit:]]{64} [ *]usr/libexec/idroid-installd$' guest.sha256
           test -s setup/jb.tar.gz
           test "$(sha256sum setup/jb.tar.gz | cut -d' ' -f1)" = "$(sed -n 's/^archive_sha256=//p' setup/manifest.txt)"
           sha256sum --strict -c guest.sha256
           (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
+
       - name: Forward verified guest files into this run
         id: forward
         if: steps.verify.outcome == 'success'
@@ -464,10 +535,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Note missing or invalid main guest cache before falling back to reims
+      - name: Note missing or invalid guest cache before falling back to Reims
         if: always() && needs.plan.outputs.guest_reuse_required == 'true' && steps.forward.outcome != 'success'
-        run: echo "::notice::No verified exact main guest cache yet; falling back to reims."
-
+        run: echo "::notice::No verified source-equivalent guest cache is available; falling back to Reims."
   reims:
     needs: [plan, reims-cache, linux-tool]
     if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
