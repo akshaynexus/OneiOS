@@ -418,7 +418,7 @@ jobs:
   reims-cache:
     needs: plan
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ${{ needs.plan.outputs.fast_runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       actions: read
