@@ -27,8 +27,8 @@
 //! [`Backend::refusal_note`] names the missing ones for the refusal line.
 //!
 //! The decoder (2026-11-24) is the same helper's: [`HelperBackend`] is a [`DecodeBackend`] too. Right after the HELLO
-//! the device sends the media pool (ENC_MSG_POOL, the RAM's memfd by SCM_RIGHTS, [`HelperBackend::set_pool`]): the
-//! helper writes the decoded pictures straight into the guest's CAPTURE buffers there, and says each one
+//! the device sends the media pool (ENC_MSG_POOL, one SCM_RIGHTS descriptor per segment, [`HelperBackend::set_pool_segments`]):
+//! the helper maps the segments contiguously and writes decoded pictures straight into the guest's CAPTURE buffers there.
 //! (DEC_MSG_FRAME), which the receive thread hands to the session's [`DecodeSink`]; the frames go over the socket
 //! (they are small).
 use crate::backend::{Backend, Coding, EncoderConfig, Polled, Refusal, Session, Wakeup};
@@ -756,5 +756,59 @@ impl Drop for HelperSession {
         if let Some(s) = self.shared.lock().slot_of(self.id) {
             *s = Slot::default();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod pool_wire_tests {
+    use super::*;
+    use crate::link::{EncMsg, PoolSegment, ENC_MSG_POOL, MAX_POOL_SEGMENTS};
+    use std::io::Read;
+    use std::os::fd::AsFd;
+
+    #[test]
+    fn sends_segment_table_and_matching_dma_buf_descriptors() {
+        let page = xh_core::sys::page_size();
+        let first = xh_core::fd::memfd(c"oneios-pool-first", 0).expect("first memfd");
+        let second = xh_core::fd::memfd(c"oneios-pool-second", 0).expect("second memfd");
+        let backend = HelperBackend::new("unused-helper-for-wire-test");
+        backend.set_pool_segments(
+            vec![
+                PoolFdSegment { fd: first.as_raw_fd(), offset: 0, size: page },
+                PoolFdSegment { fd: second.as_raw_fd(), offset: 0, size: page },
+            ],
+            page * 2,
+        );
+
+        let (sender, receiver) = UnixStream::pair().expect("socket pair");
+        backend.shared.send_pool(&sender).expect("send segmented pool");
+
+        let mut header = EncMsg::default();
+        let got = xh_core::fd::recv_with_fds(
+            receiver.as_fd(),
+            header.as_bytes_mut(),
+            MAX_POOL_SEGMENTS,
+            libc::MSG_WAITALL,
+        )
+        .expect("receive segmented pool");
+        assert!(!got.truncated);
+        assert_eq!(got.length, std::mem::size_of::<EncMsg>());
+        assert_eq!(header.type_, ENC_MSG_POOL);
+        assert_eq!(u64::from(header.a) | (u64::from(header.b) << 32), page * 2);
+        assert_eq!(header.c, 2);
+        assert_eq!(header.len as usize, 2 * PoolSegment::LEN);
+        assert_eq!(got.fds.len(), 2);
+
+        let mut payload = vec![0u8; header.len as usize];
+        (&receiver).read_exact(&mut payload).expect("read segment table");
+        assert_eq!(
+            PoolSegment::decode(&payload[..PoolSegment::LEN]),
+            Some(PoolSegment { fd_offset: 0, pool_offset: 0, bytes: page }),
+        );
+        assert_eq!(
+            PoolSegment::decode(&payload[PoolSegment::LEN..]),
+            Some(PoolSegment { fd_offset: 0, pool_offset: page, bytes: page }),
+        );
     }
 }
