@@ -2,7 +2,7 @@
 
 //! The plain headers of reims-vgpu's `guest/kext/src` that gpu-host.cpp builds (prepared by
 //! `oneios-tool build ikernel gpu --gpu-parts sources`): RgfxContextSlots.hpp, RgfxIdChunks.hpp,
-//! RgfxRegionSpans.hpp, RgfxSubmitGate.hpp, RgfxQueuePublish.hpp, RgfxSharedEventPorts.hpp and RgfxFeatures.hpp's
+//! RgfxRegionSpans.hpp, RgfxSubmitGate.hpp, RgfxQueuePublish.hpp, RgfxSharedEventNames.hpp and RgfxFeatures.hpp's
 //! rgfxQueueFlagsGranted, ported one to one (snake_case names). The wire's structs are bytes here: each field is
 //! read and written at its place and size as `wire.rs` (generated from the headers) gives them.
 
@@ -210,22 +210,14 @@ pub struct RgfxIdGrant {
     pub first_id: u64,
 }
 
-/// Takes a chunk of `owners` for `owner`, as the guest's taken features `features` say: one unit, granted by
-/// RESOURCE_ID_SMALL_CHUNK, where they hold RGFX_FEATURE_SMALL_ID_CHUNKS; else four aligned, granted by
-/// RESOURCE_ID_CHUNK, which every host knows.
-pub fn rgfx_id_chunk_grant(owners: &mut [u64], features: u64, owner: u64) -> RgfxIdGrant {
-    let small = features & RGFX_FEATURE_SMALL_ID_CHUNKS != 0;
-    let run = if small { 1 } else { (RGFX_RESOURCE_ID_CHUNK / RGFX_RESOURCE_ID_SMALL_CHUNK) as u32 };
-    let mut g = RgfxIdGrant {
-        type_: if small { RGFX_CMD_RESOURCE_ID_SMALL_CHUNK } else { RGFX_CMD_RESOURCE_ID_CHUNK },
-        units: run,
-        ..Default::default()
-    };
-    g.first = rgfx_id_chunk_take(owners, owner, run);
+/// Takes one small chunk of `owners` for `owner` (`RgfxIdChunks.hpp` in Reims 54088c08+).
+pub fn rgfx_id_chunk_grant(owners: &mut [u64], _features: u64, owner: u64) -> RgfxIdGrant {
+    let mut g = RgfxIdGrant { type_: RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, units: 1, ..Default::default() };
+    g.first = rgfx_id_chunk_take(owners, owner, 1);
     if g.first < 0 {
         return g;
     }
-    g.chunk = g.first as u32 / run;
+    g.chunk = g.first as u32;
     g.first_id = 1 + g.first as u64 * RGFX_RESOURCE_ID_SMALL_CHUNK;
     g
 }
@@ -283,13 +275,6 @@ pub fn rgfx_region_spans(type_: u32, message: &[u8], spans: &mut [RgfxRegionSpan
                 return -1;
             }
             spans[0] = span(RgfxBufferOverPages_block_offset, RgfxBufferOverPages_block_size);
-            1
-        }
-        RGFX_CMD_HEAP_OVER_PAGES => {
-            if size < SIZEOF_RgfxHeapOverPages {
-                return -1;
-            }
-            spans[0] = span(RgfxHeapOverPages_block_offset, RgfxHeapOverPages_block_size);
             1
         }
         RGFX_CMD_LIBRARY_FROM_REGION => {
@@ -367,8 +352,6 @@ pub fn rgfx_submit_makes(type_: u32) -> bool {
             | RGFX_CMD_BUFFER_CREATE
             | RGFX_CMD_BUFFER_OVER_HOST_MEMORY
             | RGFX_CMD_BUFFER_AT_OFFSET
-            | RGFX_CMD_BUFFER_MANAGED_AT_OFFSET
-            | RGFX_CMD_HEAP_OVER_PAGES
             | RGFX_CMD_HEAP_OVER_POOL
             | RGFX_CMD_TEXTURE_CREATE
             | RGFX_CMD_TEXTURE_FROM_BUFFER
@@ -457,9 +440,6 @@ pub fn rgfx_queue_flags_granted(wanted: u32, word: u64) -> u32 {
     if word & RGFX_FEATURE_QUIET_SCHEDULED != 0 {
         allowed |= RGFX_QUEUE_QUIET_SCHEDULED;
     }
-    if word & RGFX_FEATURE_CONSUMED_DOORBELL != 0 {
-        allowed |= RGFX_QUEUE_CONSUMED_DOORBELL;
-    }
     wanted & allowed
 }
 
@@ -473,11 +453,11 @@ pub fn rgfx_queue_flags_sent(granted: u32, unshared_client: bool, word: u64) -> 
     }
 }
 
-// ---- RgfxSharedEventPorts.hpp ----------------------------------------------------------------------------------
+// ---- RgfxSharedEventNames.hpp ----------------------------------------------------------------------------------
 
 /// Whether an Export's or an Import's ids lie in the caller's context `ctx`: the shared event's and the listen
 /// queue's, neither the context's base, 0 within it.
-pub fn rgfx_port_ids_in_context(ctx: u64, event_id: u64, listen_queue: u64) -> bool {
+pub fn rgfx_shared_event_ids_in_context(ctx: u64, event_id: u64, listen_queue: u64) -> bool {
     let within = (1u64 << RGFX_CONTEXT_OBJ_ID_SHIFT) - 1;
     ctx != 0
         && (event_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) == ctx
@@ -547,11 +527,11 @@ mod tests {
     fn id_chunks() {
         let mut owners: IdOwners = [0; RGFX_RESOURCE_ID_SMALL_CHUNKS as usize];
         let g = rgfx_id_chunk_grant(&mut owners, 0, 7);
-        assert_eq!((g.type_, g.first, g.units, g.chunk, g.first_id), (RGFX_CMD_RESOURCE_ID_CHUNK, 0, 4, 0, 1));
+        assert_eq!((g.type_, g.first, g.units, g.chunk, g.first_id), (RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, 0, 1, 0, 1));
         let g = rgfx_id_chunk_grant(&mut owners, RGFX_FEATURE_SMALL_ID_CHUNKS, 8);
-        assert_eq!((g.type_, g.first, g.chunk, g.first_id), (RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, 4, 4, 65));
-        assert_eq!(rgfx_id_chunks_held(&owners), 5);
-        assert_eq!(rgfx_id_chunks_hand(&mut owners, 7, 0), 4);
+        assert_eq!((g.type_, g.first, g.chunk, g.first_id), (RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, 1, 1, 17));
+        assert_eq!(rgfx_id_chunks_held(&owners), 2);
+        assert_eq!(rgfx_id_chunks_hand(&mut owners, 7, 0), 1);
         assert_eq!(rgfx_id_chunks_held(&owners), 1);
     }
 
@@ -607,9 +587,9 @@ mod tests {
     #[test]
     fn port_ids() {
         let c = 3u64 << RGFX_CONTEXT_OBJ_ID_SHIFT;
-        assert!(rgfx_port_ids_in_context(3, c | 1, c | 2));
-        assert!(!rgfx_port_ids_in_context(3, c, c | 2));
-        assert!(!rgfx_port_ids_in_context(0, 1, 2));
+        assert!(rgfx_shared_event_ids_in_context(3, c | 1, c | 2));
+        assert!(!rgfx_shared_event_ids_in_context(3, c, c | 2));
+        assert!(!rgfx_shared_event_ids_in_context(0, 1, 2));
     }
 
     #[test]

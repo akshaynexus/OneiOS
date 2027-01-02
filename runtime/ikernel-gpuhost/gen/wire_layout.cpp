@@ -22,7 +22,7 @@
 #include "RgfxIdChunks.hpp"
 #include "RgfxQueuePublish.hpp"
 #include "RgfxRegionSpans.hpp"
-#include "RgfxSharedEventPorts.hpp"
+#include "RgfxSharedEventNames.hpp"
 #include "RgfxSubmitGate.hpp"
 #include "RgfxUserClientABI.hpp"
 
@@ -57,13 +57,14 @@ int main(int argc, char **argv) {
   C32(RGFX_DOORBELL_ASKS); C32(RGFX_CONSUMER_ASLEEP); C32(RGFX_CONSUMER_WALKING);
   // Features.
   C64(RGFX_FEATURE_SHARED_EVENT_NAMES); C64(RGFX_FEATURE_SURFACE_PAGES); C64(RGFX_FEATURE_SURFACE_CACHE);
-  C64(RGFX_FEATURE_SMALL_ID_CHUNKS); C64(RGFX_FEATURE_QUIET_SCHEDULED); C64(RGFX_FEATURE_CONSUMED_DOORBELL);
-  C32(RGFX_QUEUE_QUIET_SCHEDULED); C32(RGFX_QUEUE_CONSUMED_DOORBELL);
+  C64(RGFX_FEATURE_SMALL_ID_CHUNKS); C64(RGFX_FEATURE_QUIET_SCHEDULED);
+  C32(RGFX_QUEUE_QUIET_SCHEDULED); C32(RGFX_QUEUE_COUNT); C32(RGFX_FEATURE_EXT_QUEUE_COUNT);
+  C32(RGFX_REG_DRIVER_FEATURES_EXT);
   // The region.
   C64(RGFX_CONTROL_SUBMIT_OFFSET); C64(RGFX_CONTROL_COMPLETE_OFFSET); C64(RGFX_CONTROL_RING_DATA_SIZE);
   C32(RGFX_CONTROL_RING_ID); C32(RGFX_CONTROL_VECTOR); C64(RGFX_CURSOR_SPAN); C64(RGFX_CONTEXT_ALLOCATIONS_OFFSET);
   C64(RGFX_CONTEXT_OBJ_ID_SHIFT); C64(RGFX_CONTEXT_VA_BASE); C64(RGFX_CONTEXT_VA_UNIT); C64(RGFX_CONTEXT_VA_UNITS);
-  C64(RGFX_CONTEXT_VA_SPAN); C64(RGFX_RESOURCE_ID_CHUNK); C64(RGFX_RESOURCE_ID_SMALL_CHUNK);
+  C64(RGFX_CONTEXT_VA_SPAN); C64(RGFX_RESOURCE_ID_SMALL_CHUNK);
   C64(RGFX_RESOURCE_ID_SMALL_CHUNKS); C64(RGFX_RING_HEADER_SIZE); C64(RGFX_DEVICE_INFO_OFFSET);
   C32(RGFX_DEVICE_INFO_VERSION); C64(RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH); C64(RGFX_SURFACE_HOLD_ROOM);
   C32(RGFX_SURFACE_PAGES_CACHED); C64(RGFX_SURFACE_PAGES_CACHE_OFFSET); C64(RGFX_SURFACE_PAGES_LAYOUT_OFFSET);
@@ -74,11 +75,11 @@ int main(int argc, char **argv) {
   // Messages.
   C32(RGFX_MSG_PAD);
   C32(RGFX_CMD_ARGUMENT_LAYOUT); C32(RGFX_CMD_BLOCK_GRANT); C32(RGFX_CMD_BLOCK_RELEASE); C32(RGFX_CMD_BLOCK_SHARE);
-  C32(RGFX_CMD_BLOCK_UNSHARE); C32(RGFX_CMD_BUFFER_AT_OFFSET); C32(RGFX_CMD_BUFFER_MANAGED_AT_OFFSET);
+  C32(RGFX_CMD_BLOCK_UNSHARE); C32(RGFX_CMD_BUFFER_AT_OFFSET);
   C32(RGFX_CMD_BUFFER_OVER_HOST_MEMORY); C32(RGFX_CMD_BUFFER_OVER_PAGES); C32(RGFX_CMD_COMMAND_BUFFER);
   C32(RGFX_CMD_COMMAND_BUFFER_IN_REGION); C32(RGFX_CMD_COMPUTE_PIPELINE_CREATE); C32(RGFX_CMD_CONTEXT_CLOSE);
   C32(RGFX_CMD_DYNAMIC_LIBRARY_CREATE); C32(RGFX_CMD_FUNCTION_HANDLE_CREATE); C32(RGFX_CMD_FUNCTION_TABLE_CREATE);
-  C32(RGFX_CMD_HEAP_OVER_HOST_MEMORY); C32(RGFX_CMD_HEAP_OVER_PAGES); C32(RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN);
+  C32(RGFX_CMD_HEAP_OVER_HOST_MEMORY); C32(RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN);
   C32(RGFX_CMD_ICB_CREATE); C32(RGFX_CMD_LIBRARY_CREATE); C32(RGFX_CMD_LIBRARY_FROM_REGION);
   C32(RGFX_CMD_LIBRARY_LOOKUP); C32(RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER); C32(RGFX_CMD_MANAGED_TEXTURE_CREATE);
   C32(RGFX_CMD_OBJECT_DESTROY); C32(RGFX_CMD_PAGES_BUFFER_ADDRESS); C32(RGFX_CMD_PRESENT_SURFACE);
@@ -87,7 +88,7 @@ int main(int argc, char **argv) {
   C32(RGFX_CMD_SHARED_EVENT_SET_VALUE); C32(RGFX_CMD_SHARED_TEXTURE_CREATE); C32(RGFX_CMD_SHARED_TEXTURE_IMPORT);
   C32(RGFX_CMD_SURFACE_DOWNLOAD); C32(RGFX_CMD_SURFACE_PAGES); C32(RGFX_CMD_TEXTURE_CREATE);
   C32(RGFX_CMD_TEXTURE_FROM_BUFFER); C32(RGFX_CMD_TEXTURE_FROM_IOSURFACE); C32(RGFX_CMD_TEXTURE_VIEW);
-  C32(RGFX_CMD_RESOURCE_ID_CHUNK); C32(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK); C32(RGFX_CMD_SHARED_EVENT_NAME);
+  C32(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK); C32(RGFX_CMD_SHARED_EVENT_NAME);
   C32(RGFX_CMD_SHARED_EVENT_IMPORT); C32(RGFX_CMD_SHARED_EVENT_UNNAME); C32(RGFX_CMD_SHARED_TEXTURE_NAME);
   C32(RGFX_CMD_SHARED_TEXTURE_UNNAME); C32(RGFX_CMD_MANAGED_BUFFER_CREATE); C32(RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
   C32(RGFX_CMD_BUFFER_ESCAPED); C32(RGFX_CMD_MESH_RENDER_PIPELINE_CREATE); C32(RGFX_CMD_HEAP_CREATE);
@@ -111,7 +112,7 @@ int main(int argc, char **argv) {
   C32(kRgfxAccelMethodSubmit); C32(kRgfxAccelMethodSubmitBatch); C32(kRgfxAccelMethodSurfaceBlock);
   C32(kRgfxAccelMethodSurfaceBlockRelease); C32(kRgfxAccelMethodSurfaceRetire); C32(kRgfxAccelMethodSurfaceWrites);
   C32(kRgfxAccelMethodWaitCompletions);
-  C64(kRgfxKextFeatureContextSpan); C64(kRgfxKextFeatureQueuePublish); C64(kRgfxKextFeatureSharedEvents);
+  C64(kRgfxKextFeatureContextSpan); C64(kRgfxKextFeatureQueuePublish); C64(kRgfxKextFeatureSharedEventTokens);
   C64(kRgfxKextFeatureSubmitBatch); C64(kRgfxKextFeatureZeroedBlocks);
   C64(kRgfxSelectorMap); C64(kRgfxSubmitBatchBytes); C64(kRgfxPublishFlags); C64(kRgfxPublishAnswered);
   C64(kRgfxPublishAsks); C32(kRgfxContextUnits); C32(kRgfxContextOldSpanUnits); C32(kRgfxContextReservedUnits);
@@ -192,8 +193,6 @@ int main(int argc, char **argv) {
   SIZE(RgfxHeapOverHostMemory);
   FIELD(RgfxHeapOverHostMemory, "region_offset", region_offset);
   FIELD(RgfxHeapOverHostMemory, "size_bytes", size_bytes);
-  SIZE(RgfxHeapOverPages);
-  FIELD(RgfxHeapOverPages, "block_offset", block_offset); FIELD(RgfxHeapOverPages, "block_size", block_size);
   SIZE(RgfxBufferOverHostMemory);
   FIELD(RgfxBufferOverHostMemory, "region_offset", region_offset);
   FIELD(RgfxBufferOverHostMemory, "length", length);
@@ -204,8 +203,6 @@ int main(int argc, char **argv) {
   FIELD(RgfxBufferCreate, "obj_id", obj_id);
   SIZE(RgfxBufferAtOffset);
   FIELD(RgfxBufferAtOffset, "heap_obj_id", heap_obj_id); FIELD(RgfxBufferAtOffset, "offset", offset);
-  SIZE(RgfxBufferManagedAtOffset);
-  FIELD(RgfxBufferManagedAtOffset, "heap_obj_id", heap_obj_id); FIELD(RgfxBufferManagedAtOffset, "offset", offset);
   SIZE(RgfxTextureCreate);
   FIELD(RgfxTextureCreate, "desc", desc); FIELD(RgfxTextureCreate, "heap_obj_id", heap_obj_id);
   SIZE(RgfxTextureFromIOSurface);
@@ -274,12 +271,18 @@ int main(int argc, char **argv) {
   SIZE(RvgGraphicsCallbacks);
   FIELD(RvgGraphicsCallbacks, "ctx", ctx); FIELD(RvgGraphicsCallbacks, "raise_interrupt", raise_interrupt);
   FIELD(RvgGraphicsCallbacks, "scanout_written", scanout_written);
+  FIELD(RvgGraphicsCallbacks, "guest_sets_clock", guest_sets_clock);
+  FIELD(RvgGraphicsCallbacks, "pool_add_fd", pool_add_fd);
+  FIELD(RvgGraphicsCallbacks, "pool_watch_sync", pool_watch_sync);
   SIZE(RvgGraphicsDeviceConfig);
   FIELD(RvgGraphicsDeviceConfig, "callbacks", callbacks); FIELD(RvgGraphicsDeviceConfig, "window", window);
   FIELD(RvgGraphicsDeviceConfig, "memory_map", memory_map);
   FIELD(RvgGraphicsDeviceConfig, "memory_files", memory_files);
   FIELD(RvgGraphicsDeviceConfig, "guest_arch", guest_arch);
   FIELD(RvgGraphicsDeviceConfig, "connected_displays", connected_displays);
+  FIELD(RvgGraphicsDeviceConfig, "loads_snapshot", loads_snapshot);
+  FIELD(RvgGraphicsDeviceConfig, "guest_cpu_emulated", guest_cpu_emulated);
+  FIELD(RvgGraphicsDeviceConfig, "memory_map_is_partial", memory_map_is_partial);
   SIZE(RvgWindowConfig);
   FIELD(RvgWindowConfig, "mode_width", mode_width); FIELD(RvgWindowConfig, "mode_height", mode_height);
   SIZE(RvgMemoryRange);
