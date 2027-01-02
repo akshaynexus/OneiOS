@@ -5,7 +5,7 @@
 //! card, ENUM_FRAMESIZES, S_FMT and REQBUFS of OUTPUT, STREAMON (the decoder opens), the SOURCE_CHANGE, G_FMT, G_CTRL,
 //! REQBUFS and QBUF of CAPTURE, the frames, the pictures in the guest's CAPTURE buffers, a drain to its EOS, a start
 //! after it, CLOSE, every pool buffer given back, the counters. Through the oneios-encoder helper process (the phone's
-//! arrangement: the pool is a memfd the helper maps, the stand-in decoder in MediaCodec's place) and with the stand-in
+//! arrangement: the pool is a memfd or segmented DMA-BUF pool the helper maps, the stand-in decoder in MediaCodec's place) and with the stand-in
 //! inside the device's process (xnuhost's PC boots). Then decoder=off: the device is an encoder only.
 use oneencoder::backend::Backend;
 use oneencoder::backend_helper::HelperBackend;
