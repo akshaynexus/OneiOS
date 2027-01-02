@@ -375,9 +375,9 @@ predated the hosted port. Use these references for current limits.
 
 ## Native runtime reference pin
 
-The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127)
+The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/3d85d8fed41edc7f99511dcf7dd9962d912ae1be)
 at `external/ikernel-oneios` and [IDROID_COMMIT](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)
-both pin `6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127`. Update the gitlink and constant together.
+both pin `3d85d8fed41edc7f99511dcf7dd9962d912ae1be`. Update the gitlink and constant together.
 These supply the C++ reference, iOS guest sources and tests, and optional Go firmware tool.
 The runtime uses Rust `bin/ikernel`. `oneios-tool build ikernel ref` separately
 builds the C++ reference. For a stale submodule URL or missing checkout,
@@ -393,7 +393,7 @@ from `IDROID_REF`, the submodule, `out/ref/idroid` or `out/ikernel-cache/idroid.
 Missing revisions are shallow-fetched from upstream into the last store. A checkout is optional.
 
 The [GPU builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
-reads [the lock at 6f3c0a6f](https://github.com/tiann/iDroid/blob/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127/gpu/sources.lock).
+reads [the lock at 3d85d8fe](https://github.com/tiann/iDroid/blob/3d85d8fed41edc7f99511dcf7dd9962d912ae1be/gpu/sources.lock).
 It pairs [Reims 54088c08](https://github.com/steelbrain/reims-vgpu/commit/54088c083375e137b27a1cc341d1333e0948c391)
 with [Metal2Vulkan 9d1c797c](https://github.com/steelbrain/metal2vulkan/commit/9d1c797cecca18753654ff53e7e088c65bd083f1).
 Mesa remains at `fe24cbae` and libadrenotools at `8fae8ce2`. Explicit source
@@ -411,4 +411,4 @@ and userland patches. Hosted XNU bridges have separate pins. See
 | [First 117 commits](port-handoff/idroid-2ec513e1.md) after `60710777` | Native ports, earlier equivalents and integration limits. |
 | [25 commits after the AirPlay sender](port-handoff/idroid-40914818.md) | Native scheduler, IOKit, motion and GPU helpers. |
 | [Next 440 changes](port-handoff/idroid-1a7bdada.md) | Ten through the previous gitlink and 430 more to the December 26 pin. |
-| [January 1 checkpoint](../idroid_todo.md) | 497 changes through `6f3c0a6f`. The [GPU replay](port-handoff/gpu-patches.md) covers all five sources. Native parity checks are in progress. |
+| [January 2 sync](../idroid_todo.md) | 575 changes through `3d85d8fe` (497 to `6f3c0a6f` + 78 through `3d85d8fe`). The [GPU replay](port-handoff/gpu-patches.md) covers all five sources alongside Rust iKernel, GPU host, guest and firmware parity updates. |

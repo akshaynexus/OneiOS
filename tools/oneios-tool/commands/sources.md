@@ -5,7 +5,7 @@
 ## Native iDroid and Metal source selection
 
 `oneios-tool build ikernel ref`, the `fwprep --fwprep-ref` target and upstream guest
-helpers use [iDroid 6f3c0a6f](https://github.com/tiann/iDroid/commit/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127).
+helpers use [iDroid 3d85d8fe](https://github.com/tiann/iDroid/commit/3d85d8fed41edc7f99511dcf7dd9962d912ae1be).
 See the [port tracker](../../../idroid_todo.md) and [overlay mapping](../../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md).
 
 1. The builder searches `IDROID_REF`, `external/ikernel-oneios`, `out/ref/idroid` and

@@ -12,7 +12,7 @@ capture the evidence available at each revision.
 | Area | Implementation and evidence |
 | --- | --- |
 | Port verification | [Conventions](AGENT-BRIEF.md), [function survey](coverage.md), [host tests](host-tests.md), [runtime lint](runtime-lint.md) |
-| Upstream | [6f3c0a6f port tracker](../../idroid_todo.md), [1a7bdada audit](idroid-1a7bdada.md), [40914818 and earlier](idroid-40914818.md), [GPU replay](gpu-patches.md) |
+| Upstream | [3d85d8fe port tracker](../../idroid_todo.md), [1a7bdada audit](idroid-1a7bdada.md), [40914818 and earlier](idroid-40914818.md), [GPU replay](gpu-patches.md) |
 | Build | [CLI](tooling.md), [firmware preparation](fwprep.md), [guest helpers](guest.md), [pairing fixtures](kb-fixtures.md) |
 | Startup | [Entry points](base.md), [CPU and identity](small-ports.md), [loading and traps](g7.md), [indexing](boot41-index.md), [WebKit memory](boot42-webkit.md) |
 | Guest services | [BSD dispatch](g1.md), [filesystem and sockets](g2.md), [Mach IPC](g3.md), [memory and processes](g4.md), [events and threads](g5.md) |

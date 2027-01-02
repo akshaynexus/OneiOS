@@ -62,7 +62,7 @@ display measured 119.8 FPS after wake. [Physical self-refresh remains unmeasured
 
 ## iDroid backports
 
-The active pin is `6f3c0a6f`. See the [open checks](../idroid_todo.md) and
+The active pin is `3d85d8fe`. See the [port checklist](../idroid_todo.md) and
 [December 26 audit](port-handoff/idroid-1a7bdada.md) for coverage and exceptions.
 
 | Record | Coverage |
