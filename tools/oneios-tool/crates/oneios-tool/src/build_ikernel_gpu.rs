@@ -620,12 +620,23 @@ fn build_host(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>> 
     Ok(vec![dest])
 }
 
+/// Adapt upstream `gpu/record/record-device.c` for Reims 54088c08+, which removed `doorbell_pages` from
+/// `RvgGraphicsDeviceConfig`. Leaves the upstream checkout clean by rewriting only the build copy.
+fn adapt_record_device_source(src: &str) -> String {
+    src.lines().filter(|line| line.trim() != "c.doorbell_pages = 1;").map(|line| format!("{line}\n")).collect()
+}
+
 fn build_record(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>> {
     let (_, tools) = ndk_bin()?;
     let cc = tools.join(format!("aarch64-linux-android{GPU_API}-clang"));
     let dist = ctx.cache.join("gpu/dist");
     let host_cache = ctx.cache.join("gpu/host");
     fs::create_dir_all(&host_cache).map_err(|e| e.to_string())?;
+    let src_in = idroid_src.join("gpu/record/record-device.c");
+    let raw_src = fs::read_to_string(&src_in).map_err(|e| format!("{}: {e}", src_in.display()))?;
+    let adapted_src = host_cache.join("record-device.c");
+    fs::write(&adapted_src, adapt_record_device_source(&raw_src))
+        .map_err(|e| format!("{}: {e}", adapted_src.display()))?;
     let built = host_cache.join("record-device");
 
     job::step("compile record-device");
@@ -635,7 +646,7 @@ fn build_record(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
         .arg(dist.join("include"))
         .arg("-I")
         .arg(rvg.join("crates/reims-vgpu-graphics/include"))
-        .arg(idroid_src.join("gpu/record/record-device.c"))
+        .arg(&adapted_src)
         .arg("-o")
         .arg(&built)
         .arg("-L")
@@ -2197,5 +2208,17 @@ int main() {}
         let (mac_parts, sources) = resolve_parts(&[GpuPart::BundleMac]);
         assert_eq!(mac_parts, [GpuPart::BundleMac]);
         assert_eq!(sources, ["reims-vgpu"]);
+    }
+
+    #[test]
+    fn adapt_record_device_drops_removed_doorbell_pages_assignment() {
+        let sample =
+            "    c.guest_arch = RVG_GUEST_ARCH_ARM64;\n    c.doorbell_pages = 1;\n    RvgGraphicsDevice *d = NULL;\n";
+        let adapted = adapt_record_device_source(sample);
+        assert!(!adapted.contains("doorbell_pages"));
+        assert!(adapted.contains("c.guest_arch = RVG_GUEST_ARCH_ARM64;"));
+        assert!(adapted.contains("RvgGraphicsDevice *d = NULL;"));
+        // Idempotent once upstream drops the field too.
+        assert_eq!(adapt_record_device_source(&adapted), adapted);
     }
 }

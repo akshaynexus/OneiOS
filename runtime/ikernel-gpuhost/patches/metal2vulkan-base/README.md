@@ -1,13 +1,13 @@
 # Metal2Vulkan patch mapping
 
 The [native GPU builder](../../../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
-applies all 128 [iDroid 6f3c0a6f manifest entries](https://github.com/tiann/iDroid/blob/6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127/gpu/patches/metal2vulkan/series)
+applies all 128 [iDroid 3d85d8fe manifest entries](https://github.com/tiann/iDroid/blob/3d85d8fed41edc7f99511dcf7dd9962d912ae1be/gpu/patches/metal2vulkan/series)
 to [Metal2Vulkan 9d1c797c](https://github.com/steelbrain/metal2vulkan/commit/9d1c797cecca18753654ff53e7e088c65bd083f1),
 then the [runtime](../metal2vulkan/README.md) and [rendering](../../../../userland/metal/ikernel-patches/metal2vulkan/README.md)
 series in filename order, one commit per patch. This directory records replacements.
 See the [replay trees](../../../../docs/port-handoff/gpu-patches.md) for the exact set at each check.
 
-## iDroid 6f3c0a6f update (January 1)
+## iDroid 3d85d8fe update (January 1–2)
 
 | Local patches | Resolution at this pin |
 | --- | --- |
@@ -17,7 +17,7 @@ See the [replay trees](../../../../docs/port-handoff/gpu-patches.md) for the exa
 | Rendering 0002 and Reims userland 0002 | Both sides now carry scoped barriers through `memory_barrier_with_scope`. Remove the former private texture barrier entry point and caller together. |
 | Rendering 0004 | `Overs::before` and `Outside::DrawReads` track active images and overlapping spans. A stale buffer excludes stale image copies. Runtime 0039 retains coverage for disjoint reads. |
 | Rendering 0005 | Upstream handles ordinary swizzled images and 1D and multisample array views. Limit the replacement to swizzled texture buffers with unknown usage. |
-| Runtime 0043 | Exercise both the forced dynamic rendering path and the device's default choice. A device may expose both ordered input attachments and feedback layouts. Check pixels and barrier counts. |
+| Runtime 0045 | Exercise both the forced dynamic rendering path and the device's default choice. A device may expose both ordered input attachments and feedback layouts. Check pixels and barrier counts. (Renumbered from 0043 after `#708` added 0043–0044.) |
 
 ## iDroid 1a7bdada update (December 26)
 

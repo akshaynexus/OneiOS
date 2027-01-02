@@ -7,7 +7,7 @@ applies these mail patches in filename order after the
 [iDroid manifest and runtime overlays](../../../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md).
 Each patch contributes to the source stamp and stays a separate commit.
 
-At iDroid `6f3c0a6f`, scoped barriers replace 0002 and upstream range tracking
+At iDroid `3d85d8fe` (following `6f3c0a6f`), scoped barriers replace 0002 and upstream range tracking
 replaces 0004. Patch 0003 uses the new pass and feedback layout tracking. Patch
 0005 preserves read access for swizzled texture buffers with unspecified usage.
 Patch 0006 preserves GENERAL through clears until a feedback read.

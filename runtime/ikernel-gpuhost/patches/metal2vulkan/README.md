@@ -57,7 +57,7 @@ feedback. The device log did not identify the submitting app.
 | [0037](0037-match-pixel-barriers-to-the-subpass.patch), rendering 0003 | Select layouts before render-pass capture. Historical entry 73 matches dependency flags and read masks, including sampled arrays. Repeat the indexed draw. |
 | [0038](0038-fetch-two-plane-colours-by-owner.patch) | Read float backing with the original RGB8 descriptor. Both 4:4:4 and 4:2:0 previously stopped at `FetchedAttachment`. |
 | [0039](0039-copy-live-targets-for-bound-buffer-reads.patch) | Upstream tracks active writes by range. Check an overlapping read and a disjoint range in the same buffer. |
-| [0043](0043-cover-ordered-and-dynamic-feedback-layouts.patch) | Check layout reuse under dynamic rendering and verify the native choice of ordered inputs or dynamic rendering against pixel data and barrier counts. |
+| [0045](0045-cover-ordered-and-dynamic-feedback-layouts.patch) | Check layout reuse under dynamic rendering and verify the native choice of ordered inputs or dynamic rendering against pixel data and barrier counts. |
 | [0040](0040-check-attachment-ordering-and-feedback-counts.patch) | Check pixel values and exact input, feedback and shadow counts including render-only XR10 alpha. Same-pixel read after clear needs an in-pass barrier for initial feedback or input. A later layout move interrupts once. Another pixel needs global ordering even after ordering the first. |
 
 ```sh

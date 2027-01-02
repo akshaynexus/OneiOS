@@ -137,7 +137,7 @@ index 4a95963..99090b2 100644
 +        table.refused(storage.id(), "no-pages");
 +        table.promote(plain.id(), storage.id(), true).unwrap();
 +        assert_eq!(table.view_formats(storage.id()), [70, 80]);
-+        assert_eq!(table.movable(|_| true).unwrap().3, 0x7);
++        assert_eq!(table.movable(0, |_| true).unwrap().3, 0x7);
 +    }
 +
      #[test]
