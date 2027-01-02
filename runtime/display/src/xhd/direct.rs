@@ -4,7 +4,7 @@
 use super::protocol::Message;
 use super::Rect;
 use crate::sys::{self, Errno, Map, Result};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use xh_core::bytes::le;
 

@@ -5,7 +5,9 @@
 //! and from the helper, straight after connecting (xnuhost waits for it before it sizes the frame in a session):
 //!   panel  { "XHDP", width, height, hz, flags }      flags bit 0 (PANEL_DIRECT): frames may come as "frame" below
 //! Direct frames (runtime/xnuhost/src/display.rs): the helper copies the guest's scanout from guest RAM itself.
-//!   memory { "XHDM", RAM bytes low, high, slots, slot bytes } + the RAM memfd and the table memfd (SCM_RIGHTS)
+//!   memory { "XHDM", RAM bytes low, high, slots, slot bytes } + RAM memfd and table memfd
+//!          (or, for chunked RAM, the table memfd only)
+//!   chunks { "XHDC", first chunk, count, chunk bytes, 0 } + up to four DMA-BUFs (SCM_RIGHTS)
 //!   frame  { "XHDS", slot, seq low, seq high, sent } described by that slot of the table ([`Slot`], then segments);
 //!          sent: the low 32 bits of xnuhost's CLOCK_MONOTONIC in us when it sent this (0 from an xnuhost before
 //!          2026-11-22)
@@ -307,12 +309,16 @@ pub fn drain_direct(
         };
         let m = if got.length == Message::BYTES { Message::parse(&packet) } else { None };
         if let Some(d) = direct.as_deref_mut() {
-            if let Some(m) = m.filter(|m| m.is(Kind::Memory)) {
-                if got.truncated { d.take_memory(&m, Vec::new()); }
-                else { d.take_memory(&m, got.fds); } // the descriptors it owns; the rest are closed here
-            } else if let Some(m) = m.filter(|m| m.is(Kind::MemoryChunks)) {
-                if got.truncated { d.take_memory_chunks(&m, Vec::new()); }
-                else { d.take_memory_chunks(&m, got.fds); }
+            match m {
+                Some(m) if m.is(Kind::Memory) => {
+                    if got.truncated { d.take_memory(&m, Vec::new()); }
+                    else { d.take_memory(&m, got.fds); } // the descriptors it owns; the rest are closed here
+                }
+                Some(m) if m.is(Kind::MemoryChunks) => {
+                    if got.truncated { d.take_memory_chunks(&m, Vec::new()); }
+                    else { d.take_memory_chunks(&m, got.fds); }
+                }
+                _ => {}
             }
         }
         if got.length == 0 {

@@ -1586,34 +1586,32 @@ fn test_direct_chunked_ram() {
     let mut second_map = Map::new(second.as_fd(), PAGE, true).unwrap();
     first_map.bytes_mut().fill(0x31);
     second_map.bytes_mut().fill(0x72);
+
+    let mut table = Map::new(table_fd.as_fd(), SLOTS * SLOT, true).unwrap();
+    let slot = Slot {
+        seq: 1, offset: 0, stride: PAGE as u32, width: 1, height: 2, nsegs: 1,
+        x: 0, y: 0, w: 1, h: 2, format: 1,
+    };
+    table.bytes_mut()[..Slot::BYTES].copy_from_slice(&slot.encode());
+    table.bytes_mut()[Slot::BYTES..Slot::BYTES + Seg::BYTES]
+        .copy_from_slice(&Seg { offset: 0, length: (PAGE * 2) as u64 }.encode());
+
     let (host, helper) = sys::seqpacket_pair().unwrap();
     let mut d = Direct::new();
     let mut damage = Rect::EMPTY;
-    let memory = Message::new(Kind::Memory, (PAGE * 2) as u32, 0, SLOTS as u32, SLOT as u32);
-    memory.send(host.as_fd(), &[table_fd.as_fd()], 0).unwrap();
-    let mut got = sys::recv_packet(host.as_fd(), &mut [0u8; Message::BYTES], 0).unwrap();
-    assert_eq!(got.length, 0); // the peer has no message to send; discard this dummy receive below
-    drop(got.fds.drain(..));
-    // Send two chunk descriptors in one XHDC packet, matching the logical offsets 0 and PAGE.
-    let chunks = Message::new(Kind::MemoryChunks, 0, 2, PAGE as u32, 0);
-    chunks.send(host.as_fd(), &[first.as_fd(), second.as_fd()], 0).unwrap();
-    let mut frame = Message::new(Kind::Frame, 0, 1, 0, 0);
-    let _ = &mut frame;
+    Message::new(Kind::Memory, (PAGE * 2) as u32, 0, SLOTS as u32, SLOT as u32)
+        .send(host.as_fd(), &[table_fd.as_fd()], 0).unwrap();
+    Message::new(Kind::MemoryChunks, 0, 2, PAGE as u32, 0)
+        .send(host.as_fd(), &[first.as_fd(), second.as_fd()], 0).unwrap();
+    Message::new(Kind::Frame, 0, 1, 0, 0).send(host.as_fd(), &[], 0).unwrap();
+
     assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut d)));
     assert!(d.is_mapped());
     assert_eq!(d.ram_size(), (PAGE * 2) as u64);
-    assert_eq!(d.pending, None);
-    let mut socket_buf = [0u8; Message::BYTES];
-    // The helper-side Direct object now exposes a fully contiguous read-only RAM mapping to its frame walker.
-    let (ram_table, ram_helper) = sys::seqpacket_pair().unwrap();
-    let table_map = Map::new(table_fd.as_fd(), SLOTS * SLOT, true).unwrap();
-    let mut guest = Guest { ram: Map::new(first.as_fd(), PAGE, true).unwrap(), table: table_map };
-    let _ = (&mut guest, &mut socket_buf, &ram_table, &ram_helper);
-    // Read the mapped data through the direct model using a valid full-width scanout row.
-    // This verifies both the first and last byte of each independently backed page.
-    let mut dst = vec![0u8; PAGE * 2];
-    let (a, b) = (0x31, 0x72);
-    assert_eq!(a, first_map.bytes()[0]);
-    assert_eq!(b, second_map.bytes()[PAGE - 1]);
-    drop(frame);
+    assert_eq!(d.pending, Some(PendingFrame { slot: 0, seq: 1, sent_us: 0 }));
+
+    let mut dst = [0u8; 8];
+    assert_eq!(d.copy_direct(&mut dst, 4, 1, 2, false, None).unwrap(), Rect::new(0, 0, 1, 2));
+    assert_eq!(&dst[..4], &[0x31; 4]);
+    assert_eq!(&dst[4..], &[0x72; 4]);
 }
