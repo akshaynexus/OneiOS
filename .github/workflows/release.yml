@@ -523,7 +523,9 @@ jobs:
           test -s setup/jb.tar.gz
           test "$(sha256sum setup/jb.tar.gz | cut -d' ' -f1)" = "$(sed -n 's/^archive_sha256=//p' setup/manifest.txt)"
           sha256sum --strict -c guest.sha256
-          (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
+          (cd System/Library/Extensions &&
+            test "$(cat guest-toolchain.txt)" = "$(bash "$GITHUB_WORKSPACE/.github/scripts/reims-guest-cache.sh" expected)" &&
+            sha256sum --strict -c reims.sha256)
 
       - name: Forward verified guest files into this run
         id: forward
