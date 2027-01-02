@@ -1615,3 +1615,21 @@ fn test_direct_chunked_ram() {
     assert_eq!(&dst[..4], &[0x31; 4]);
     assert_eq!(&dst[4..], &[0x72; 4]);
 }
+
+
+#[test]
+fn test_direct_chunked_ram_rejects_out_of_order_batch() {
+    const PAGE: usize = 4096;
+    let first = memfd("test-ram-out-of-order-0", PAGE).unwrap();
+    let table_fd = memfd("test-table-out-of-order", SLOTS * SLOT).unwrap();
+    let (host, helper) = sys::seqpacket_pair().unwrap();
+    Message::new(Kind::Memory, (PAGE * 2) as u32, 0, SLOTS as u32, SLOT as u32)
+        .send(host.as_fd(), &[table_fd.as_fd()], 0).unwrap();
+    Message::new(Kind::MemoryChunks, 1, 1, PAGE as u32, 0)
+        .send(host.as_fd(), &[first.as_fd()], 0).unwrap();
+    let mut d = Direct::new();
+    let mut damage = Rect::EMPTY;
+    assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut d)));
+    assert!(!d.is_mapped());
+    assert_eq!(d.ram_size(), 0); // an incomplete or out-of-order map is discarded, never advertised
+}

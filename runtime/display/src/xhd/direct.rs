@@ -145,7 +145,9 @@ impl ChunkedRam {
         }
         // Determine and reserve the virtual range on the first batch. The last DMA-BUF may be shorter than a chunk.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page <= 0 || u64::from(chunk_size) % page as u64 != 0 { return false; }
+        if page <= 0 || self.len == 0 || self.len as u64 % page as u64 != 0 || u64::from(chunk_size) % page as u64 != 0 {
+            return false;
+        }
         if self.chunk_size == 0 {
             let count = (self.len as u64).div_ceil(u64::from(chunk_size));
             if count == 0 || count > u64::from(MAX_CHUNKS) { return false; }
@@ -257,7 +259,7 @@ impl Direct {
 
     /// XHDC supplies up to four DMA-BUF descriptors for one contiguous run of the guest's RAM file.
     pub(crate) fn take_memory_chunks(&mut self, m: &Message, fds: Vec<OwnedFd>) {
-        let result = self.memory.as_mut().is_some_and(|memory| match &mut memory.ram {
+        let result = m.d == 0 && m.b as usize == fds.len() && self.memory.as_mut().is_some_and(|memory| match &mut memory.ram {
             RamMap::Chunked(ram) => ram.add_batch(m.a, m.c, fds),
             RamMap::Single(_) => false,
         });
