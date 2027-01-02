@@ -1,6 +1,9 @@
 # Host profile for OneiOS on the Galaxy A55 5G (SM-A556, Samsung Exynos 1480 / s5e8845, Xclipse 530).
 # Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
 # comes from its row in runtime/bridges/hw/host_device.rs (galaxy-a55, the source of truth: docs/hardware.md 7h).
+# Current row defaults: Treble display/battery/thermal with Samsung fallback, encoder=auto, decoder=auto and ram-heap=1.
+# The decoder's version-4 pool protocol maps page-aligned spans across multiple DMA-BUF chunks; codec operation is
+# still unverified on a real A55. The Treble display path is also awaiting a complete iOS-on-device validation.
 #
 # One file for every A55 model number: there is no separate config for the B/E/0. They all match the same row by
 # ro.product.model's prefix "SM-A556" (host-tested: tools/oneios-tool/crates/oneios-phone/src/host.rs, scripts/port/
