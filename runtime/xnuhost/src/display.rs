@@ -25,7 +25,7 @@
 //! The direct path, only to a helper that set that flag:
 //! ```text
 //!   memory { "XHDM", u32 RAM bytes low, high, u32 slots, u32 slot bytes } + RAM memfd and table memfd
-//!          (or, for chunked RAM, the table memfd only)
+//!          (or, after helper-advertised PANEL_CHUNKED_RAM, the table memfd only)
 //!   chunks { "XHDC", u32 first chunk, u32 count, u32 chunk bytes, 0 } + up to four DMA-BUFs
 //!   frame  { "XHDS", u32 slot, u32 seq low, u32 seq high, u32 sent } the frame described in that slot of the table;
 //!          sent: the low 32 bits of CLOCK_MONOTONIC in us at the send (the helper logs its delay to the first read)

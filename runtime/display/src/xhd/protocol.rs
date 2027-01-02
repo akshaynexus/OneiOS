@@ -3,7 +3,8 @@
 //!   hello  { "XHD1", width, height, stride, format } + the frame memfd (SCM_RIGHTS)
 //!   flush  { "XHDF", x, y, w, h }
 //! and from the helper, straight after connecting (xnuhost waits for it before it sizes the frame in a session):
-//!   panel  { "XHDP", width, height, hz, flags }      flags bit 0 (PANEL_DIRECT): frames may come as "frame" below
+//!   panel  { "XHDP", width, height, hz, flags }      bit 0 accepts direct frames; bit 1 (PANEL_CHUNKED_RAM) says
+//!          the helper accepts a chunked XHDM table plus XHDC DMA-BUF batches
 //! Direct frames (runtime/xnuhost/src/display.rs): the helper copies the guest's scanout from guest RAM itself.
 //!   memory { "XHDM", RAM bytes low, high, slots, slot bytes } + RAM memfd and table memfd
 //!          (or, for chunked RAM, the table memfd only)

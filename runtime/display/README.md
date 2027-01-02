@@ -104,11 +104,12 @@ is 20 bytes, magic plus four little-endian u32 words. Pass fds by `SCM_RIGHTS`.
 
 | Magic | Sender | Words and descriptors |
 | --- | --- | --- |
-| `XHDP` panel | helper | Width, height, Hz, flags. Bit 0 accepts direct frames. Sent before xnuhost sizes the guest. |
+| `XHDP` panel | helper | Width, height, Hz, flags. Bit 0 accepts direct frames; bit 1 (`PANEL_CHUNKED_RAM`) declares support for chunked RAM hand-off. Sent before xnuhost sizes the guest. |
 | `XHD1` hello | xnuhost | Width, height, byte stride, format. Frame memfd. |
 | `XHDO` options | xnuhost | Flags, 0, 0, 0. Bit 0 serializes posts, bit 1 requests AHB. Follows hello. Older readers ignore it. |
 | `XHDF` flush | xnuhost | x, y, width, height in memfd. No completion handshake. |
-| `XHDM` memory | xnuhost | RAM bytes low/high, slots, bytes per slot. RAM and table memfds. |
+| `XHDM` memory | xnuhost | RAM bytes low/high, slots, bytes per slot. Legacy: RAM + table memfds; chunked: table memfd only, followed by `XHDC`. |
+| `XHDC` chunks | xnuhost | First chunk, descriptor count, chunk size, 0; up to four DMA-BUFs in `SCM_RIGHTS`, sent in order. |
 | `XHDS` frame | xnuhost | Slot, sequence low/high, low 32 bits of monotonic send time in µs (0 before November 22). |
 | `XHDA` done | helper | Sequence low/high, flags, 0. Through this sequence. Bit 0 failed, bit 1 unchanged. |
 
@@ -117,9 +118,15 @@ ignore unknown messages, clip damage and map only read-only. Each hello
 dimension is 1–16,384. Require pixel-aligned stride covering one row,
 at most 131,072 bytes, and a full image within the memfd.
 
-[Direct tables](src/xhd/direct.rs) accept one memory announcement with two
-sufficiently large fds, nonzero RAM, 1–64 slots of 64 bytes to 64 MiB each,
-8-byte aligned. xnuhost uses four slots with at most 16,384 segments each.
+[Direct tables](src/xhd/direct.rs) accept either the legacy two-descriptor
+XHDM (RAM and table) or the negotiated chunked form (one table descriptor,
+then ordered XHDC batches of up to four DMA-BUFs). The helper reserves one
+contiguous read-only virtual range for chunked RAM and maps each page-aligned
+DMA-BUF into its matching chunk slot. A missing, truncated, out-of-order or
+incomplete batch discards the mapping; it is never marked ready. The legacy
+single-memfd path is unchanged. Both forms require nonzero RAM, 1–64 slots of
+64 bytes to 64 MiB each, and 8-byte-aligned slot sizes. xnuhost uses four slots
+with at most 16,384 segments each.
 
 - A 64-byte header carries u64 sequence and offset, then u32 stride, width,
   height, segment count, x, y, w, h and format. Each 16-byte segment gives

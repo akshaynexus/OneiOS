@@ -238,7 +238,11 @@ impl Direct {
             || (slot_bytes as usize) < Slot::BYTES || slot_bytes > 64 << 20 || slot_bytes % 8 != 0 || ram == 0
         { self.memory = None; self.pending = None; return; }
         let table_index = if fds.len() == 2 { 1 } else { 0 };
-        let (Ok((table_file, _))) = (sys::file_size(fds[table_index].as_fd()),) else { self.memory = None; return; };
+        let Ok((table_file, _)) = sys::file_size(fds[table_index].as_fd()) else {
+            self.memory = None;
+            self.pending = None;
+            return;
+        };
         let table_bytes = u64::from(slots) * u64::from(slot_bytes);
         if table_bytes > table_file as u64 { self.memory = None; return; }
         let Ok(table_len) = usize::try_from(table_bytes) else { self.memory = None; return; };
