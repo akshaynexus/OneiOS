@@ -112,9 +112,9 @@ deadlocks. Set close-on-exec and discard traffic from a killed helper.
    checked services. Send `ENC_MSG_POOL` with total pool size in `a/b`,
    segment count in `c`, and a 24-byte-per-segment table in the payload. Each
    table row is `(fd_offset, pool_offset, bytes)` in little endian and has one
-   matching SCM_RIGHTS descriptor. The helper maps the slices into one
-   contiguous virtual address range, supporting both one memfd and chunked
-   system-heap DMA-BUF RAM.
+   matching SCM_RIGHTS descriptor (maximum 56, imposed by the shared FD control
+   buffer). The helper maps the slices into one contiguous virtual address range,
+   supporting both one memfd and chunked system-heap DMA-BUF RAM.
 2. Encode OPEN carries FourCC, width and height. Its 24-byte payload is six
    little-endian u32s (input FourCC, bit/s, GOP frames, fps, mode, prepend
    headers). Header values are 0 auto, 1 no, 2 yes. A four-byte input-only

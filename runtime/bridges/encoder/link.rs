@@ -65,6 +65,9 @@ impl PoolSegment {
 /// device -> helper, right after the HELLO, always: total pool size in a/b, segment count in c and a table of
 /// PoolSegment records in the payload. One SCM_RIGHTS fd accompanies each segment; zero segments means no pool.
 /// The helper maps the segments into one contiguous address range for MediaCodec's decoder CAPTURE buffers.
+/// The core FD-passing control buffer has room for at most 56 SCM_RIGHTS descriptors.
+/// A55's 48 MiB media pool spans at most 13 of its 4 MiB DMA-BUF chunks.
+pub const MAX_POOL_SEGMENTS: usize = 56;
 pub const ENC_MSG_POOL: u32 = 11;
 /// device -> helper: session, a = codec FourCC (H264, HEVC, VP90, AV01), b = width, c = height; ENC_MSG_OPEN_REPLY
 pub const DEC_MSG_OPEN: u32 = 12;

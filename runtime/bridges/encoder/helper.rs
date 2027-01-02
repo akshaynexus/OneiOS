@@ -71,14 +71,13 @@ fn decode_backend(pool: PoolMem, link: &Link) -> Box<dyn DecodeBackend> {
 /// ENC_MSG_POOL arrives immediately after HELLO. Each SCM_RIGHTS descriptor backs one page-aligned logical range;
 /// the reserved virtual mapping makes several DMA-BUF chunks appear as one contiguous MediaCodec pool.
 fn receive_pool(socket: &File, link: &Link) -> Option<PoolMem> {
-    const MAX_POOL_SEGMENTS: usize = 64;
     const MAX_POOL_BYTES: u64 = 512 << 20;
     let mut header = EncMsg::default();
     let got = match xh_core::fd::recv_with_fds(socket.as_fd(), header.as_bytes_mut(), MAX_POOL_SEGMENTS, libc::MSG_WAITALL) {
         Ok(got) => got,
         Err(e) => { say(link, true, &format!("decoder: could not receive media-pool header: {e}")); return None; }
     };
-    if got.length != std::mem::size_of::<EncMsg>() || header.type_ != ENC_MSG_POOL {
+    if got.truncated || got.length != std::mem::size_of::<EncMsg>() || header.type_ != ENC_MSG_POOL {
         say(link, true, "decoder: the device sent no media-pool header"); return None;
     }
     let size = u64::from(header.a) | (u64::from(header.b) << 32);
