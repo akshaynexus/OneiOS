@@ -24,9 +24,9 @@
 //!   (`encoder: helper: media services: media.resource_manager=MISSING, ...`, an error line when one is missing).
 //!
 //! Since 2026-11-24 it decodes too (README.md "The decoder"): right after its HELLO the device sends the media pool
-//! (ENC_MSG_POOL: the RAM's memfd by SCM_RIGHTS), which the helper maps; a decoder session (DEC_MSG_OPEN) is MediaCodec
-//! in asynchronous mode on Android ([`crate::decode_ndk`]; the stand-in on a host), which writes each picture straight
-//! into a CAPTURE buffer the device gave it (DEC_MSG_CAPTURE) and says it (DEC_MSG_FRAME) from MediaCodec's own thread.
+//! (ENC_MSG_POOL: a table of contiguous logical ranges backed by SCM_RIGHTS memfd or DMA-BUF descriptors), which the
+//! helper maps into one contiguous address range; a decoder session (DEC_MSG_OPEN) is MediaCodec in asynchronous mode
+//! on Android ([`crate::decode_ndk`]; the stand-in on a host), writing pictures straight into CAPTURE buffers.
 use crate::backend::{Backend, Polled, Session};
 use crate::backend_stub::StubBackend;
 use crate::decoder::{DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
@@ -34,7 +34,7 @@ use crate::link::*;
 use crate::pod::Pod;
 use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -68,45 +68,69 @@ fn decode_backend(pool: PoolMem, link: &Link) -> Box<dyn DecodeBackend> {
     Box::new(StubDecodeBackend::new(pool))
 }
 
-/// ENC_MSG_POOL, the device's first message after the HELLO (one recvmsg of its header, the memfd with it): the pool
-/// mapped, or None (no pool, or it could not be mapped: the line says why).
+/// ENC_MSG_POOL arrives immediately after HELLO. Each SCM_RIGHTS descriptor backs one page-aligned logical range;
+/// the reserved virtual mapping makes several DMA-BUF chunks appear as one contiguous MediaCodec pool.
 fn receive_pool(socket: &File, link: &Link) -> Option<PoolMem> {
+    const MAX_POOL_SEGMENTS: usize = 64;
+    const MAX_POOL_BYTES: u64 = 512 << 20;
     let mut header = EncMsg::default();
-    let got = xh_core::fd::recv_with_fds(socket.as_fd(), header.as_bytes_mut(), 1, libc::MSG_WAITALL).ok()?;
-    if got.length != std::mem::size_of::<EncMsg>() || header.type_ != ENC_MSG_POOL {
-        say(link, true, "decoder: the device sent no pool: nothing is decoded");
-        return None;
-    }
-    let size = u64::from(header.a) | u64::from(header.b) << 32;
-    let fd = got.fds.into_iter().next()?;
-    if size == 0 {
-        return None;
-    }
-    // The offset rounded down to a page (the pool lies 2 MiB aligned in the memfd today; nothing here relies on it).
-    let page = 4096u64;
-    let offset = header.pts as u64;
-    let skip = offset % page;
-    // SAFETY: a new shared mapping of the device's memfd, kept for the process's life (the decoders write into it).
-    let at = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            (size + skip) as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd.as_raw_fd(),
-            (offset - skip) as libc::off_t,
-        )
+    let got = match xh_core::fd::recv_with_fds(socket.as_fd(), header.as_bytes_mut(), MAX_POOL_SEGMENTS, libc::MSG_WAITALL) {
+        Ok(got) => got,
+        Err(e) => { say(link, true, &format!("decoder: could not receive media-pool header: {e}")); return None; }
     };
-    if at == libc::MAP_FAILED {
-        say(
-            link,
-            true,
-            &format!("decoder: the pool ({} MiB) could not be mapped: {}", size >> 20, std::io::Error::last_os_error()),
-        );
+    if got.length != std::mem::size_of::<EncMsg>() || header.type_ != ENC_MSG_POOL {
+        say(link, true, "decoder: the device sent no media-pool header"); return None;
+    }
+    let size = u64::from(header.a) | (u64::from(header.b) << 32);
+    let count = header.c as usize;
+    if size == 0 {
+        if count == 0 && header.len == 0 && got.fds.is_empty() { return None; }
+        say(link, true, "decoder: empty media pool has descriptors or a table"); return None;
+    }
+    let expected_len = count.checked_mul(PoolSegment::LEN)?;
+    if size > MAX_POOL_BYTES || count == 0 || count > MAX_POOL_SEGMENTS || header.len as usize != expected_len || got.fds.len() != count {
+        say(link, true, &format!("decoder: invalid pool descriptor table ({} bytes, {count} segments, {} fds)", size, got.fds.len()));
         return None;
     }
-    // SAFETY: the mapping above, size bytes past skip, never unmapped.
-    unsafe { PoolMem::new(at.cast::<u8>().add(skip as usize), size) }
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page <= 0 || size % page as u64 != 0 { say(link, true, "decoder: media-pool size is not page aligned"); return None; }
+    let mut payload = vec![0u8; header.len as usize];
+    let mut socket_reader = socket;
+    if let Err(e) = socket_reader.read_exact(&mut payload) { say(link, true, &format!("decoder: could not read pool table: {e}")); return None; }
+    let mut segments = Vec::with_capacity(count);
+    let mut next = 0u64;
+    for (index, fd) in got.fds.iter().enumerate() {
+        let at = index.checked_mul(PoolSegment::LEN)?;
+        let Some(segment) = PoolSegment::decode(&payload[at..at + PoolSegment::LEN]) else { say(link, true, "decoder: malformed pool segment"); return None; };
+        let end = segment.pool_offset.checked_add(segment.bytes)?;
+        let file_end = segment.fd_offset.checked_add(segment.bytes)?;
+        let file_offset = match libc::off_t::try_from(segment.fd_offset) {
+            Ok(v) => v,
+            Err(_) => { say(link, true, "decoder: DMA-BUF offset does not fit off_t"); return None; }
+        };
+        if segment.bytes == 0 || segment.pool_offset != next || end > size || segment.pool_offset % page as u64 != 0
+            || segment.fd_offset % page as u64 != 0 || segment.bytes % page as u64 != 0 || file_end < segment.fd_offset
+        { say(link, true, &format!("decoder: invalid pool segment {index}")); return None; }
+        segments.push((segment, file_offset, fd.as_raw_fd()));
+        next = end;
+    }
+    if next != size { say(link, true, "decoder: pool segments do not cover the requested range"); return None; }
+    let map_len = usize::try_from(size).ok()?;
+    // SAFETY: reserve one private contiguous range, then replace validated subranges with shared DMA-BUF mappings.
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+    if base == libc::MAP_FAILED { say(link, true, &format!("decoder: reserving {} MiB for the media pool failed: {}", size >> 20, std::io::Error::last_os_error())); return None; }
+    for (segment, file_offset, fd) in segments {
+        let Some(segment_len) = usize::try_from(segment.bytes).ok() else { unsafe { libc::munmap(base, map_len) }; return None; };
+        let target = unsafe { base.cast::<u8>().add(segment.pool_offset as usize) };
+        // SAFETY: target and length are inside the reservation; DMA-BUF offset and length are page aligned.
+        let mapped = unsafe { libc::mmap(target.cast(), segment_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, file_offset) };
+        if mapped == libc::MAP_FAILED || mapped != target.cast() {
+            let error = std::io::Error::last_os_error(); unsafe { libc::munmap(base, map_len) };
+            say(link, true, &format!("decoder: mapping a media-pool DMA-BUF failed: {error}")); return None;
+        }
+    }
+    // SAFETY: the contiguous mapping lives until this helper exits; all segments are shared writable RAM.
+    unsafe { PoolMem::new(base.cast::<u8>(), size) }
 }
 
 /// A decoder session's results onto the link (from whatever thread the decoder runs on).
@@ -644,4 +668,49 @@ pub fn main() -> i32 {
         }
     }
     0
+}
+
+
+#[cfg(test)]
+mod pool_mapping_tests {
+    use super::*;
+    use crate::link::PoolSegment;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    fn page_memfd(name: &std::ffi::CStr, byte: u8, page: usize) -> std::os::fd::OwnedFd {
+        let fd = xh_core::fd::memfd(name, 0).expect("memfd");
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), page as libc::off_t) }, 0);
+        let data = vec![byte; page];
+        assert_eq!(unsafe { libc::pwrite(fd.as_raw_fd(), data.as_ptr().cast(), data.len(), 0) }, page as isize);
+        fd
+    }
+
+    #[test]
+    fn maps_multiple_dma_bufs_into_one_contiguous_pool() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(page > 0);
+        let page = page as usize;
+        let first = page_memfd(c"pool-segment-a", 0x31, page);
+        let second = page_memfd(c"pool-segment-b", 0x72, page);
+        let pool_size = (page * 2) as u64;
+        let rows = [PoolSegment { fd_offset: 0, pool_offset: 0, bytes: page as u64 }, PoolSegment { fd_offset: 0, pool_offset: page as u64, bytes: page as u64 }];
+        let mut payload = Vec::new();
+        for row in rows { payload.extend_from_slice(&row.encode()); }
+        let header = EncMsg { a: pool_size as u32, c: 2, len: payload.len() as u32, ..EncMsg::new(ENC_MSG_POOL, 0) };
+        let (receiver, sender) = UnixStream::pair().expect("socket pair");
+        let (log_receiver, log_sender) = UnixStream::pair().expect("log socket pair");
+        let link = Arc::new(Mutex::new(File::from(log_sender)));
+        let fds = [first.as_fd(), second.as_fd()];
+        let sent = xh_core::fd::send_with_fds(sender.as_fd(), &[std::io::IoSlice::new(header.as_bytes())], &fds, libc::MSG_NOSIGNAL)
+            .expect("send pool header and descriptors");
+        assert_eq!(sent, std::mem::size_of::<EncMsg>());
+        sender.write_all(&payload).expect("send segment table");
+        let socket = File::from(receiver);
+        let pool = receive_pool(&socket, &link).expect("mapped pool");
+        let bytes = unsafe { pool.slice(0, pool_size) }.expect("pool bytes");
+        assert_eq!(bytes[0], 0x31);
+        assert_eq!(bytes[page], 0x72);
+        drop(log_receiver);
+    }
 }

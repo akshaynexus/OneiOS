@@ -108,9 +108,13 @@ Both engines multiplex [helper sessions](backend_helper.rs) over the
 and receive state under separate locks to avoid bidirectional backpressure
 deadlocks. Set close-on-exec and discard traffic from a killed helper.
 
-1. Require HELLO version 3. Fields `b` and `c` identify registered and
-   checked services. Send `ENC_MSG_POOL` with the pool memfd via SCM_RIGHTS
-   when present, file offset in `pts` and low/high size words in `a/b`.
+1. Require HELLO version 4. Fields `b` and `c` identify registered and
+   checked services. Send `ENC_MSG_POOL` with total pool size in `a/b`,
+   segment count in `c`, and a 24-byte-per-segment table in the payload. Each
+   table row is `(fd_offset, pool_offset, bytes)` in little endian and has one
+   matching SCM_RIGHTS descriptor. The helper maps the slices into one
+   contiguous virtual address range, supporting both one memfd and chunked
+   system-heap DMA-BUF RAM.
 2. Encode OPEN carries FourCC, width and height. Its 24-byte payload is six
    little-endian u32s (input FourCC, bit/s, GOP frames, fps, mode, prepend
    headers). Header values are 0 auto, 1 no, 2 yes. A four-byte input-only

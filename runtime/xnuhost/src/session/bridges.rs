@@ -38,6 +38,34 @@ pub struct MediaPool {
     pub bytes: u64,
 }
 
+/// Split the media-pool range across the A55's 4 MiB system-heap DMA-BUFs. Offsets are relative to fd_phys,
+/// the beginning of the chunked file including HEAD_ROOM, not the guest RAM's base address.
+fn media_pool_dma_segments(pool: MediaPool, memory: crate::mem::Mem) -> Option<Vec<oneencoder::backend_helper::PoolFdSegment>> {
+    if !memory.heap || memory.chunks == 0 || pool.bytes == 0 { return None; }
+    let file_offset = pool.pa.checked_sub(memory.fd_phys)?;
+    let file_end = file_offset.checked_add(pool.bytes)?;
+    let file_len = memory.head.checked_add(memory.size)?;
+    if file_offset < memory.head || file_end > file_len { return None; }
+    let page = xh_core::sys::page_size();
+    let mut cursor = file_offset;
+    let mut remaining = pool.bytes;
+    let mut segments = Vec::new();
+    while remaining != 0 {
+        let index = u32::try_from(cursor / crate::mem::RAM_CHUNK).ok()?;
+        if index >= memory.chunks { return None; }
+        let within = cursor % crate::mem::RAM_CHUNK;
+        let chunk_bytes = crate::mem::chunk_len(file_len, index);
+        let available = chunk_bytes.checked_sub(within)?;
+        let bytes = remaining.min(available);
+        let fd = crate::mem::chunk_fd(index);
+        if fd < 0 || bytes == 0 || within % page != 0 || bytes % page != 0 { return None; }
+        segments.push(oneencoder::backend_helper::PoolFdSegment { fd, offset: within, size: bytes });
+        cursor = cursor.checked_add(bytes)?;
+        remaining -= bytes;
+    }
+    Some(segments)
+}
+
 // ---- CPU placement (the hooks cpu.rs calls: plain fns, so the plan is the process's) -----------------------------
 
 /// The CPU plan as made: the thermal steps narrow `plan` within `base`.
@@ -1337,15 +1365,17 @@ impl Bridges {
                 Some(helper) => {
                     onebridges::hw::select(Bridge::Encoder, Backend::Unset);
                     let helper = oneencoder::backend_helper::HelperBackend::new(&helper);
-                    // the decoder's pictures go straight into the pool: the helper maps it from the RAM's memfd
+                    // The helper maps one contiguous virtual pool. Ordinary RAM uses one memfd; ram-heap=1 sends
+                    // one descriptor for each 4 MiB DMA-BUF slice touched by the pool (Galaxy A55).
                     let m = crate::mem::state();
                     if m.chunks != 0 {
-                        // ram-heap: the pool spans several of the RAM's dma-bufs, and the helper maps one file from an
-                        // offset (mem.rs): no direct pool with the heap RAM.
-                        logi!(
-                            "encoder: the pool is not handed to the helper: the guest's RAM is {} dma-bufs (ram-heap=1)",
-                            m.chunks
-                        );
+                        match media_pool_dma_segments(pool, m) {
+                            Some(segments) => {
+                                logi!("encoder: handing {} MiB media pool to helper in {} DMA-BUF segments", pool.bytes >> 20, segments.len());
+                                helper.set_pool_segments(segments, pool.bytes);
+                            }
+                            None => loge!("encoder: could not split the media pool across {} DMA-BUF chunks", m.chunks),
+                        }
                     } else if m.fd >= 0 && pool.pa >= m.fd_phys {
                         helper.set_pool(m.fd, pool.pa - m.fd_phys, pool.bytes);
                     }

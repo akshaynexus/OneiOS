@@ -9,9 +9,10 @@ use crate::pod::Pod;
 use crate::proto::MEDIA_PIXFMT_NV12;
 use std::io::{self, Read, Write};
 
-/// 2 (2026-11-23): the OPEN's input format, the OPEN_REPLY's coding, ENC_MSG_LOG. 3 (2026-11-24): the decoder (the
-/// pool, DEC_MSG_*). xnuhost and the helper ship together; a HELLO of another version is refused.
-pub const ENC_LINK_VERSION: u32 = 3;
+/// 2 (2026-11-23): the OPEN's input format, the OPEN_REPLY's coding, ENC_MSG_LOG. 3 (2026-11-24): the decoder.
+/// 4 (2027-01-02): the media pool can contain several DMA-BUF segments. xnuhost and the helper ship together;
+/// a HELLO of another version is refused.
+pub const ENC_LINK_VERSION: u32 = 4;
 
 /// helper -> device at start: a = ENC_LINK_VERSION, b = the Android media services registered when it started
 /// ([`MEDIA_SERVICES`] bits), c = the ones it could ask about (0: none asked: an older helper, the stand-in, a host)
@@ -36,11 +37,34 @@ pub const ENC_MSG_ERROR: u32 = 9;
 /// binder threads, its warm-up, an open that takes long and where it waits)
 pub const ENC_MSG_LOG: u32 = 10;
 
-// The decoder (2026-11-24, version 3). A decoder session's id is from the same counter as an encoder's; ENC_MSG_DRAIN,
-// ENC_MSG_CLOSE, ENC_MSG_OPEN_REPLY and ENC_MSG_EOS serve both.
-/// device -> helper, right after the HELLO, always: the media pool, as the RAM's memfd (SCM_RIGHTS on this header;
-/// none when there is no pool), its file offset in pts, its size in a and b (low, high 32 bits). The helper maps it and writes the
-/// decoded pictures into it.
+// The decoder (2026-11-24, version 3; pool segmentation in version 4). A decoder session's id is from the same
+// counter as an encoder's; ENC_MSG_DRAIN, ENC_MSG_CLOSE, ENC_MSG_OPEN_REPLY and ENC_MSG_EOS serve both.
+/// One media-pool segment (24 bytes, little endian): file offset, logical pool offset and length. One SCM_RIGHTS fd
+/// accompanies each segment, in the same order. The mapped ranges must cover the logical pool exactly, without gaps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolSegment { pub fd_offset: u64, pub pool_offset: u64, pub bytes: u64 }
+impl PoolSegment {
+    pub const LEN: usize = 24;
+    pub fn encode(self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..8].copy_from_slice(&self.fd_offset.to_le_bytes());
+        out[8..16].copy_from_slice(&self.pool_offset.to_le_bytes());
+        out[16..24].copy_from_slice(&self.bytes.to_le_bytes());
+        out
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::LEN { return None; }
+        Some(Self {
+            fd_offset: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
+            pool_offset: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            bytes: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+        })
+    }
+}
+
+/// device -> helper, right after the HELLO, always: total pool size in a/b, segment count in c and a table of
+/// PoolSegment records in the payload. One SCM_RIGHTS fd accompanies each segment; zero segments means no pool.
+/// The helper maps the segments into one contiguous address range for MediaCodec's decoder CAPTURE buffers.
 pub const ENC_MSG_POOL: u32 = 11;
 /// device -> helper: session, a = codec FourCC (H264, HEVC, VP90, AV01), b = width, c = height; ENC_MSG_OPEN_REPLY
 pub const DEC_MSG_OPEN: u32 = 12;
