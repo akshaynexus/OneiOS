@@ -7,7 +7,7 @@
 //! symbol ANativeWindow_getBuffersDataSpace"); the library is built for 30, so they are there. build.rs links the
 //! cdylib with -z defs, so a symbol no named library has is a link error here, not on the phone.
 use crate::sys;
-use crate::xhd::{self, run, Direct, Frame, DATASPACE_UNKNOWN, PANEL_DIRECT};
+use crate::xhd::{self, run, Direct, Frame, DATASPACE_UNKNOWN, PANEL_CHUNKED_RAM, PANEL_DIRECT};
 use std::ffi::{c_char, c_void, CStr};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -274,7 +274,7 @@ pub extern "C" fn Java_OneiOSDisplay_nHello(
 ) -> Jboolean {
     // SAFETY: the Java half passes the handle nOpen gave it.
     let c = unsafe { context(handle) };
-    let flags = if direct != 0 { PANEL_DIRECT } else { 0 };
+    let flags = if direct != 0 { PANEL_DIRECT | PANEL_CHUNKED_RAM } else { 0 };
     c.hz = hz;
     if let Err(e) = xhd::send_panel(c.fd.as_fd(), width as u32, height as u32, hz as u32, flags) {
         eprintln!("oneios-display: the panel's mode could not be sent: {e}");

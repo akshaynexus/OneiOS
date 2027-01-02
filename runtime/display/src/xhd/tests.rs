@@ -651,8 +651,9 @@ fn serve(path: PathBuf, delay_ms: u64, width: u32, height: u32, mode: Serve) {
 #[test]
 fn test_panel_report() {
     let (a, b) = sys::seqpacket_pair().unwrap();
-    assert_eq!(send_panel(a.as_fd(), 1440, 3120, 120, PANEL_DIRECT), Ok(()));
-    assert_eq!(recv_message(b.as_fd()), Message::new(Kind::Panel, 1440, 3120, 120, 1));
+    let flags = PANEL_DIRECT | PANEL_CHUNKED_RAM;
+    assert_eq!(send_panel(a.as_fd(), 1440, 3120, 120, flags), Ok(()));
+    assert_eq!(recv_message(b.as_fd()), Message::new(Kind::Panel, 1440, 3120, 120, flags));
 }
 
 /// The first post waits for SESSION/ready (2026-11-15: the layer covers the OneOS boot screen, and the frames before

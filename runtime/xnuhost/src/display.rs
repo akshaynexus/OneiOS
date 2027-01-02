@@ -42,7 +42,7 @@ use xh_core::bytes::le;
 
 use oneios_display::sys::{self as dsys, Errno, Map};
 use oneios_display::xhd::{
-    Kind, Message, Seg, Slot, DONE_FAILED, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, PANEL_DIRECT,
+    Kind, Message, Seg, Slot, DONE_FAILED, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, PANEL_CHUNKED_RAM, PANEL_DIRECT,
 };
 use xh_core::{loge, logi, pixels};
 
@@ -178,6 +178,7 @@ struct Client {
     fd: Option<OwnedFd>,
     gen: u64,
     direct: bool,
+    chunked_ram: bool,
     memory: bool,
     ram_fd: RawFd,
     ram_phys: u64,
@@ -900,7 +901,9 @@ impl Client {
     /// The RAM and the table go to a direct helper once the RAM is known (set_ram).
     fn send_memory(&mut self, fd: BorrowedFd<'_>, direct_enabled: bool) {
         let Some(table) = self.table.as_ref() else { return };
-        if !self.direct || self.memory || !direct_enabled || (self.ram_fd < 0 && self.ram_chunks.is_empty()) {
+        if !self.direct || self.memory || !direct_enabled || (self.ram_fd < 0 && self.ram_chunks.is_empty())
+            || (!self.ram_chunks.is_empty() && !self.chunked_ram)
+        {
             return;
         }
         let m = Message::new(
@@ -948,6 +951,7 @@ impl Client {
         self.fd = None;
         self.gen += 1;
         self.direct = false;
+        self.chunked_ram = false;
         self.memory = false;
     }
 }
@@ -989,7 +993,7 @@ pub fn set_ram_chunks(chunks: &[RawFd], chunk_bytes: u32, size: u64) {
     if d.drm.is_some() || d.backend != DisplayBackend::Shm || !d.direct_enabled {
         return;
     }
-    if chunks.is_empty() || chunk_bytes == 0 || chunks.len() > 1024 {
+    if chunks.is_empty() || chunk_bytes == 0 || chunks.len() > 1024 || chunks.iter().any(|fd| *fd < 0) {
         loge!("display: invalid chunked RAM layout ({} chunks, {} bytes per chunk)", chunks.len(), chunk_bytes);
         return;
     }
@@ -1203,6 +1207,7 @@ fn reader_main(fd: OwnedFd, gen: u64) {
                         let mut c = client(d);
                         if gen == c.gen && !c.direct {
                             c.direct = true;
+                            c.chunked_ram = m.d & PANEL_CHUNKED_RAM != 0;
                             c.send_memory(fd.as_fd(), d.direct_enabled);
                         }
                     }
@@ -1309,6 +1314,7 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
         c.gen += 1;
         d.headless.store(false, Ordering::Release);
         c.direct = d.direct_enabled && flags & PANEL_DIRECT != 0;
+        c.chunked_ram = flags & PANEL_CHUNKED_RAM != 0;
         c.memory = false;
         let raw = c.fd.as_ref().unwrap().as_raw_fd();
         // SAFETY: the client's descriptor, held by `c`.
@@ -1318,7 +1324,7 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
         if started.is_none() {
             c.direct = false; // nobody would read its answers
         }
-        c.direct
+        c.direct && c.memory
     };
     done.answer();
     logi!("display: a helper connected{}", if direct { " (it copies frames directly)" } else { "" });
@@ -7221,6 +7227,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
             fd: None,
             gen: 0,
             direct: false,
+            chunked_ram: false,
             memory: false,
             ram_fd: -1,
             ram_phys: 0,

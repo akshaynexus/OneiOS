@@ -62,6 +62,8 @@ impl Kind {
 
 /// The panel report's flag: direct frames are welcome.
 pub const PANEL_DIRECT: u32 = 1;
+/// The helper can map chunked guest RAM from a table descriptor plus XHDC DMA-BUF batches.
+pub const PANEL_CHUNKED_RAM: u32 = 2;
 /// The done's flags: the last frame could not be copied (xnuhost copies the next ones itself).
 pub const DONE_FAILED: u32 = 1;
 /// The frame was what the layer showed: nothing was posted.
