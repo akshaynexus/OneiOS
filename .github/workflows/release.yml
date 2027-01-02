@@ -503,12 +503,6 @@ jobs:
           echo "IOS_CODESIGN_ALLOCATE=$(xcrun --sdk iphoneos --find codesign_allocate)" >> "$GITHUB_ENV"
           echo "IOS_MIN=16.5" >> "$GITHUB_ENV"
           echo "IOS_TARGET=arm64-apple-ios16.5" >> "$GITHUB_ENV"
-      - name: Rust host tool
-        run: |
-          set -euo pipefail
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup override set stable
-          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
       - name: Install Radeon build tools
         run: |
           set -euo pipefail
@@ -1321,7 +1315,7 @@ jobs:
 
   runtime-package:
     needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, a55-radeon, macos-guest]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) && (needs.reims.result == 'success' || needs.a55-radeon.result == 'success') }}
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) && needs.a55-radeon.result == 'success' }}
     runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
